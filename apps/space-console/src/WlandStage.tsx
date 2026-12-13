@@ -9,6 +9,7 @@ import {
 import {
   createWland,
   createWsLink,
+  ROLE_TOPLEVEL,
   type ViewWindow,
   type WindowEntry,
   type Wland,
@@ -1024,15 +1025,22 @@ function syncAllWindows(
         const vpH = browserBridge.viewportEl.clientHeight;
         const surfW = item.vw.element.offsetWidth;
         const surfH = item.vw.element.offsetHeight;
-        if (vpW > 0 && vpH > 0 && surfW > 0 && surfH > 0 && (surfW > vpW + 2 || surfH > vpH + 2)) {
-          const s = Math.min(1, vpW / surfW, vpH / surfH);
-          const ox = Math.max(0, Math.round((vpW - surfW * s) / 2));
-          const oy = Math.max(0, Math.round((vpH - surfH * s) / 2));
-          item.vw.element.style.transformOrigin = 'top left';
-          item.vw.element.style.transform = `translate3d(${ox}px, ${oy}px, 0) scale(${s})`;
-        } else {
-          item.vw.element.style.transform = '';
-          item.vw.element.style.transformOrigin = '';
+        if (vpW > 0 && vpH > 0 && surfW > 0 && surfH > 0) {
+          if (surfW > vpW + 2 || surfH > vpH + 2) {
+            const s = Math.min(1, vpW / surfW, vpH / surfH);
+            const ox = Math.max(0, Math.round((vpW - surfW * s) / 2));
+            const oy = Math.max(0, Math.round((vpH - surfH * s) / 2));
+            item.vw.element.style.transformOrigin = 'top left';
+            item.vw.element.style.transform = `translate3d(${ox}px, ${oy}px, 0) scale(${s})`;
+          } else if (isAgentReadOnly && (surfW < vpW - 2 || surfH < vpH - 2)) {
+            const ox = Math.max(0, Math.round((vpW - surfW) / 2));
+            const oy = Math.max(0, Math.round((vpH - surfH) / 2));
+            item.vw.element.style.transformOrigin = 'top left';
+            item.vw.element.style.transform = `translate3d(${ox}px, ${oy}px, 0)`;
+          } else {
+            item.vw.element.style.transform = '';
+            item.vw.element.style.transformOrigin = '';
+          }
         }
       } else {
         if (isClosing && hostEl && item.vw.element.parentElement !== hostEl) {
@@ -1937,6 +1945,8 @@ export function WlandStage({
     let instance: Wland | null = null;
     let retryTimer: number | undefined;
     let resizeObserver: ResizeObserver | null = null;
+    const surfaceLogicalSizes = new Map<string, string>();
+    let commitRefitRaf = 0;
     initializedKnownKeysRef.current = false;
     knownKeysRef.current.clear();
     pendingSnapsRef.current.clear();
@@ -2182,6 +2192,23 @@ export function WlandStage({
             publish(instance);
             if (!isAgentControlRef.current) {
               hydrateManualLayouts(instance);
+              requestAnimationFrame(() => {
+                if (!cancelled) fitActiveBrowserTabRef.current(true);
+              });
+            }
+          }
+        } else if (ev.type === 'commit') {
+          if (ev.role === ROLE_TOPLEVEL && ev.logicalWidth > 0 && ev.logicalHeight > 0) {
+            const key = `${ev.conn}:${ev.surface}`;
+            const sig = `${ev.logicalWidth}x${ev.logicalHeight}`;
+            if (surfaceLogicalSizes.get(key) !== sig) {
+              surfaceLogicalSizes.set(key, sig);
+              if (instance && !commitRefitRaf) {
+                commitRefitRaf = requestAnimationFrame(() => {
+                  commitRefitRaf = 0;
+                  if (!cancelled && instance) publish(instance);
+                });
+              }
             }
           }
         } else if (ev.type === 'maximize' || ev.type === 'fullscreen') {
@@ -2255,6 +2282,11 @@ export function WlandStage({
       window.removeEventListener('online', onWakeOrVisible);
       document.removeEventListener('visibilitychange', onWakeOrVisible);
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+      if (commitRefitRaf) {
+        cancelAnimationFrame(commitRefitRaf);
+        commitRefitRaf = 0;
+      }
+      surfaceLogicalSizes.clear();
       if (windowReportTimerRef.current !== null) {
         window.clearTimeout(windowReportTimerRef.current);
         windowReportTimerRef.current = null;
@@ -2328,42 +2360,79 @@ export function WlandStage({
     return () => window.clearInterval(timer);
   }, [hasBrowserWindow, browserMinimized, liveBrowserTabs.length, isAgentControl]);
 
-  // Re-sync Wayland tab mounting whenever Hi0BrowserWindow mounts or active tab / visibility changes
+  // Re-sync Wayland tab mounting and fit guest Chromium whenever Hi0BrowserWindow mounts,
+  // switches tabs, exits minimization, or finishes Wayland sync.
   useEffect(() => {
-    if (!hasBrowserWindow) return;
-    const raf = requestAnimationFrame(() => publishCurrent());
+    if (!hasBrowserWindow || browserMinimized) {
+      browserViewportSizeRef.current = null;
+      return;
+    }
+    const raf = requestAnimationFrame(() => {
+      publishCurrent();
+      fitActiveBrowserTabRef.current(true);
+    });
     return () => cancelAnimationFrame(raf);
-  }, [hasBrowserWindow, browserActiveTabId, browserMinimized, browserMaximized, liveBrowserTabs.length]);
+  }, [hasBrowserWindow, browserActiveTabId, browserMinimized, browserMaximized, liveBrowserTabs.length, linkStatus]);
 
   const fitActiveBrowserTab = (force = false, tabIdOverride?: string | null) => {
     if (isAgentControlRef.current) return;
     if (document.visibilityState !== 'visible') return;
     if (!force && clientId !== 'mcp-console' && !document.hasFocus()) return;
     const wl = wlandRef.current;
-    const size = browserViewportSizeRef.current;
+    const vpEl = browserViewportRef.current;
+    const measured =
+      vpEl && vpEl.clientWidth >= 240 && vpEl.clientHeight >= 160
+        ? { width: Math.round(vpEl.clientWidth), height: Math.round(vpEl.clientHeight) }
+        : null;
+    const size = browserViewportSizeRef.current ?? measured;
     if (!wl || !size || size.width < 240 || size.height < 160) return;
+    if (!browserViewportSizeRef.current && measured) {
+      browserViewportSizeRef.current = measured;
+    }
     const activeId = tabIdOverride ?? browserActiveTabIdRef.current ?? liveBrowserTabs[0]?.id;
     const vw =
       wl.view.windows().find((v) => parseBrowserTabId(v.appId) === activeId) ??
       wl.view.windows().find((v) => parseBrowserTabId(v.appId) !== null);
     if (!vw) return;
     if (
+      vw.maximized ||
+      vw.fullscreen ||
       Math.abs(vw.element.offsetWidth - size.width) > 2 ||
       Math.abs(vw.element.offsetHeight - size.height) > 2
     ) {
+      // Hosted browser tabs size to Hi0BrowserWindow's viewport; Wayland xdg_toplevel ignores
+      // requestResize while maximized/fullscreen, so clear those flags before resizing.
+      if (vw.maximized) {
+        wl.engine.setMaximized(vw.conn, vw.surface, false);
+      }
+      if (vw.fullscreen) {
+        wl.engine.setFullscreen(vw.conn, vw.surface, false);
+      }
       wl.engine.requestResize(vw.conn, vw.surface, size.width, size.height);
     }
   };
   fitActiveBrowserTabRef.current = fitActiveBrowserTab;
 
-  // Re-fit active browser tab cleanly when this viewer regains window focus
+  // Re-fit active browser tab cleanly when this viewer regains window focus or tab visibility
   useEffect(() => {
     if (!hasBrowserWindow) return;
     const onWinFocus = () => {
       fitActiveBrowserTab(true);
     };
+    const onVisChange = () => {
+      if (document.visibilityState === 'visible') {
+        requestAnimationFrame(() => {
+          publishCurrent();
+          fitActiveBrowserTab(true);
+        });
+      }
+    };
     window.addEventListener('focus', onWinFocus);
-    return () => window.removeEventListener('focus', onWinFocus);
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => {
+      window.removeEventListener('focus', onWinFocus);
+      document.removeEventListener('visibilitychange', onVisChange);
+    };
   }, [hasBrowserWindow]);
 
   const handleBrowserViewportResize = (width: number, height: number) => {
@@ -2590,7 +2659,7 @@ export function WlandStage({
       const vpW = browserViewportRef.current.clientWidth;
       const vpH = browserViewportRef.current.clientHeight;
       if (surfW > 0 && surfH > 0 && vpW > 0 && vpH > 0) {
-        const s = surfW > vpW + 1 || surfH > vpH + 1 ? Math.min(1, vpW / surfW, vpH / surfH) : 1;
+        const s = surfW > vpW + 2 || surfH > vpH + 2 ? Math.min(1, vpW / surfW, vpH / surfH) : 1;
         const ox = Math.max(0, Math.round((vpW - surfW * s) / 2));
         const oy = Math.max(0, Math.round((vpH - surfH * s) / 2));
         const geom = agentWindowGeoms[matchedBrowser.key];

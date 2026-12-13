@@ -196,8 +196,12 @@ export function Hi0BrowserWindow({
     let lastH = 0;
     const report = () => {
       raf = 0;
-      const w = Math.max(280, Math.round(el.clientWidth));
-      const h = Math.max(200, Math.round(el.clientHeight));
+      const rawW = Math.round(el.clientWidth);
+      const rawH = Math.round(el.clientHeight);
+      // Never send bogus tiny resize requests while hidden or 0x0 during initial embed layout
+      if (rawW < 100 || rawH < 100) return;
+      const w = Math.max(280, rawW);
+      const h = Math.max(200, rawH);
       if (w === lastW && h === lastH) return;
       lastW = w;
       lastH = h;
