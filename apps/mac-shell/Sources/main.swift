@@ -23,11 +23,11 @@ private struct ShellStrings {
         switch locale {
         case "zh-Hans":
             return ShellStrings(
-                openSpace: "打开 Hi0 Computer",
-                hideWindow: "隐藏窗口",
-                runtimeRunning: "Runtime 运行中",
-                runtimeRunningPort: "Runtime 运行中 · :17700",
-                runtimeStarting: "正在启动 Runtime…",
+                openSpace: "打开 Hi0 窗口",
+                hideWindow: "隐藏 Hi0 窗口",
+                runtimeRunning: "后台运行中",
+                runtimeRunningPort: "后台运行中 · :17700",
+                runtimeStarting: "正在启动后台服务…",
                 openInBrowser: "在浏览器中打开",
                 reload: "重新加载",
                 quitHi0: "退出 Hi0 Computer",
@@ -41,11 +41,11 @@ private struct ShellStrings {
             )
         default:
             return ShellStrings(
-                openSpace: "Open Hi0 Computer",
-                hideWindow: "Hide Window",
-                runtimeRunning: "Runtime Running",
-                runtimeRunningPort: "Runtime Running · :17700",
-                runtimeStarting: "Starting Runtime…",
+                openSpace: "Open Hi0 Window",
+                hideWindow: "Hide Hi0 Window",
+                runtimeRunning: "Running in Background",
+                runtimeRunningPort: "Running in Background · :17700",
+                runtimeStarting: "Starting Background Service…",
                 openInBrowser: "Open in Browser",
                 reload: "Reload",
                 quitHi0: "Quit Hi0 Computer",
@@ -82,11 +82,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var statusQuitItem: NSMenuItem?
     private var hubPort: Int = Int(ProcessInfo.processInfo.environment["HI0_HUB_PORT"] ?? "") ?? 17700
     private var hubURL: URL { URL(string: "http://127.0.0.1:\(hubPort)")! }
-    private var loadedHub = false
+    private var hubReady = false
+    private var webViewLoadedHub = false
     private var loadingStarted = false
     private var hubRestartAttempts = 0
     private var isTerminating = false
     private var currentLocale: String = ShellStrings.normalizeLocale(Locale.preferredLanguages.first)
+    private let forceShowWindowOnLaunch: Bool = {
+        let env = ProcessInfo.processInfo.environment["HI0_SHOW_WINDOW"] ?? ""
+        return env == "1" || env.lowercased() == "true" || CommandLine.arguments.contains("--show-window")
+    }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         logShell("applicationDidFinishLaunching")
@@ -228,10 +233,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.minSize = NSSize(width: 960, height: 640)
         window.center()
         window.contentView = webView
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
 
-        showBootPage()
+        if forceShowWindowOnLaunch {
+            showMainWindow()
+        }
         ensureHubAndLoad()
     }
 
@@ -247,7 +252,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        sender.orderOut(nil)
+        hideMainWindow()
         return false
     }
 
@@ -285,7 +290,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         guard frameInfo.isMainFrame else { return false }
         if isTrustedHubOrigin(frameInfo.securityOrigin) { return true }
         // Allow built-in boot/retry inline HTML loaded via loadHTMLString(baseURL: nil) before Hub loads
-        if !loadedHub && frameInfo.securityOrigin.host.isEmpty {
+        if !webViewLoadedHub && frameInfo.securityOrigin.host.isEmpty {
             return true
         }
         return false
@@ -297,7 +302,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.hubRestartAttempts = 0
-                self.loadedHub = false
+                self.hubReady = false
+                self.webViewLoadedHub = false
                 self.loadingStarted = false
                 self.showBootPage()
                 self.ensureHubAndLoad()
@@ -493,10 +499,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        logShell("webContentProcessDidTerminate — reloading")
+        logShell("webContentProcessDidTerminate — reloading if visible")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             guard let self, !self.isTerminating else { return }
-            if self.loadedHub {
+            guard self.window.isVisible else {
+                self.webViewLoadedHub = false
+                return
+            }
+            if self.hubReady {
+                self.webViewLoadedHub = true
                 self.webView.load(URLRequest(url: self.hubURL))
             } else {
                 self.loadingStarted = false
@@ -586,7 +597,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: s.quitHi0, action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: s.quitHi0, action: #selector(quitApplication), keyEquivalent: "")
+        quitItem.target = self
         statusQuitItem = quitItem
         menu.addItem(quitItem)
 
@@ -655,7 +667,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let s = ShellStrings.forLocale(currentLocale)
         let visible = window?.isVisible == true && window?.isMiniaturized == false
         statusToggleWindowItem?.title = visible ? s.hideWindow : s.openSpace
-        statusRuntimeItem?.title = loadedHub ? "\(s.runtimeRunning) · :\(hubPort)" : s.runtimeStarting
+        statusRuntimeItem?.title = hubReady ? "\(s.runtimeRunning) · :\(hubPort)" : s.runtimeStarting
         statusBrowserItem?.title = s.openInBrowser
         statusReloadItem?.title = s.reload
         statusQuitItem?.title = s.quitHi0
@@ -665,17 +677,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         refreshStatusMenuTitles()
     }
 
+    private func loadHubIntoWindowIfNeeded() {
+        if hubReady {
+            if !webViewLoadedHub {
+                webViewLoadedHub = true
+                logShell("loading hubURL=\(hubURL.absoluteString)")
+                webView.load(URLRequest(url: hubURL))
+            }
+        } else {
+            showBootPage()
+        }
+    }
+
     private func showMainWindow() {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        loadHubIntoWindowIfNeeded()
         if window.isMiniaturized {
             window.deminiaturize(nil)
         }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        refreshStatusMenuTitles()
     }
 
     @objc private func toggleMainWindow() {
         if window.isVisible && !window.isMiniaturized && NSApp.isActive {
-            window.orderOut(nil)
+            hideMainWindow()
         } else {
             showMainWindow()
         }
@@ -692,7 +721,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         appMenu.addItem(withTitle: s.reload, action: #selector(reloadPage), keyEquivalent: "r")
         appMenu.addItem(withTitle: s.hideWindow, action: #selector(hideMainWindow), keyEquivalent: "w")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: s.quitHi0, action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        // Intentionally no Cmd+Q shortcut on the standalone window so dismissing the window never
+        // accidentally kills the background Hub / MCP runtime; use explicit Quit menu item instead.
+        let quitMenuItem = NSMenuItem(title: s.quitHi0, action: #selector(quitApplication), keyEquivalent: "")
+        quitMenuItem.target = self
+        appMenu.addItem(quitMenuItem)
         appItem.submenu = appMenu
 
         let editItem = NSMenuItem()
@@ -712,6 +745,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc private func hideMainWindow() {
         window.orderOut(nil)
+        // Release hidden WebContent & local-console /ws/display viewer when tucked back into menu bar
+        if webViewLoadedHub {
+            webViewLoadedHub = false
+            webView.load(URLRequest(url: URL(string: "about:blank")!))
+        }
+        if NSApp.activationPolicy() != .accessory {
+            NSApp.setActivationPolicy(.accessory)
+        }
+        refreshStatusMenuTitles()
+    }
+
+    @objc private func quitApplication() {
+        isTerminating = true
+        NSApp.terminate(nil)
     }
 
     @objc private func openInBrowser() {
@@ -719,8 +766,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc private func reloadPage() {
-        if loadedHub {
-            webView.reloadFromOrigin()
+        if hubReady {
+            if !window.isVisible {
+                showMainWindow()
+            } else if webViewLoadedHub {
+                webView.reloadFromOrigin()
+            } else {
+                loadHubIntoWindowIfNeeded()
+            }
         } else {
             loadingStarted = false
             ensureHubAndLoad()
@@ -755,6 +808,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func showStartupErrorPage(title: String, detail: String) {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        if !window.isVisible {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
         let safeTitle = title
             .replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
@@ -938,7 +998,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func ensureHubAndLoad() {
-        checkStatus { [weak self] alive in
+        checkStatus { [weak self] alive, _ in
             guard let self else { return }
             if !alive {
                 // If default port is occupied by an unrelated non-Hi0 process, pick a free port automatically
@@ -1017,13 +1077,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     self.hubRestartAttempts += 1
                     let delay = Double(self.hubRestartAttempts) * 0.8
                     self.logShell("restarting hi0-hub attempt=\(self.hubRestartAttempts) in \(delay)s")
-                    self.loadedHub = false
+                    self.hubReady = false
+                    self.webViewLoadedHub = false
                     self.loadingStarted = false
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                         self?.ensureHubAndLoad()
                     }
                 } else {
-                    self.loadedHub = false
+                    self.hubReady = false
+                    self.webViewLoadedHub = false
                     self.loadingStarted = false
                     self.showStartupErrorPage(
                         title: self.currentLocale.hasPrefix("en") ? "Hi0 Computer Service Stopped" : "Hi0 Computer 本地服务意外停止",
@@ -1050,36 +1112,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
-    private func checkStatus(_ completion: @escaping (Bool) -> Void) {
+    private func checkStatus(_ completion: @escaping (Bool, Bool) -> Void) {
         let statusURL = hubURL.appendingPathComponent("api/status")
         var req = URLRequest(url: statusURL)
         req.timeoutInterval = 1.0
         URLSession.shared.dataTask(with: req) { data, response, _ in
             var ok = false
+            var needsOnboarding = false
             if (response as? HTTPURLResponse)?.statusCode == 200,
                let data,
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                (json["ok"] as? Bool) == true,
                json["control"] != nil {
                 ok = true
+                if let bootstrap = json["bootstrap"] as? [String: Any],
+                   let ready = bootstrap["ready"] as? Bool,
+                   !ready {
+                    let phase = (bootstrap["phase"] as? String ?? "").lowercased()
+                    // Only auto-open the standalone window for real first-run setup/error phases,
+                    // never for normal transient boot phases (idle/checking/starting_engine/starting_vm).
+                    if phase == "need_container_cli" || phase == "downloading" || phase == "verifying" || phase == "importing" || phase == "error" {
+                        needsOnboarding = true
+                    }
+                }
             }
             DispatchQueue.main.async {
-                completion(ok)
+                completion(ok, needsOnboarding)
             }
         }.resume()
     }
 
     private func waitForHubAndLoad(attemptsRemaining: Int) {
-        if loadedHub || loadingStarted { return }
-        checkStatus { [weak self] alive in
+        if hubReady || loadingStarted { return }
+        checkStatus { [weak self] alive, needsOnboarding in
             guard let self else { return }
             if alive {
-                if !self.loadedHub && !self.loadingStarted {
+                if !self.hubReady && !self.loadingStarted {
                     self.loadingStarted = true
-                    self.loadedHub = true
+                    self.hubReady = true
                     self.hubRestartAttempts = 0
-                    self.logShell("loading hubURL=\(self.hubURL.absoluteString)")
-                    self.webView.load(URLRequest(url: self.hubURL))
+                    self.logShell("hub ready port=\(self.hubPort) needsOnboarding=\(needsOnboarding)")
+                    self.refreshStatusMenuTitles()
+                    if self.window.isVisible || needsOnboarding || self.forceShowWindowOnLaunch {
+                        self.showMainWindow()
+                    }
                 }
                 return
             }
@@ -1101,7 +1177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 }
 
 let app = NSApplication.shared
-app.setActivationPolicy(.regular)
+app.setActivationPolicy(.accessory)
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()
