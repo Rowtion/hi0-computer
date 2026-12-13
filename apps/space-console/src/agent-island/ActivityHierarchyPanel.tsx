@@ -1,16 +1,27 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/react';
 import {
   ArrowUpRight,
   Check,
   ChevronRight,
+  Clock,
   Copy,
+  Eye,
+  FilePenLine,
+  FileSearch,
   FileText,
+  FlaskConical,
+  Globe,
+  Hand,
+  MousePointerClick,
+  Search,
+  Terminal,
 } from 'lucide-react';
 import type {
   LiveActivityEntry,
   LiveActivityHierarchy,
   LiveTracePhase,
+  LiveTracePhaseKind,
 } from '../types/activity';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
@@ -30,6 +41,7 @@ export interface ActivityHierarchyPanelProps {
   onOpenRun?: (traceId: string) => void;
   onOpenOutput: (path: string) => void;
   onRenamedSession?: (traceId: string, nextTitle: string) => void;
+  /** Embedded inside standalone Activity window: show all phases, omit "Open run" footer, allow selecting Session/Phase/Step */
   embedded?: boolean;
   selectedTraceId?: string | null;
   selectedPhaseId?: string | null;
@@ -39,19 +51,48 @@ export interface ActivityHierarchyPanelProps {
   onSelectStep?: (entry: LiveActivityEntry) => void;
 }
 
-const CHECK_SPRING = { type: 'spring' as const, stiffness: 520, damping: 28, mass: 0.65 };
-const EXPAND_SPRING = { type: 'spring' as const, stiffness: 380, damping: 34, mass: 0.78 };
+function formatClockElapsed(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return `${min}:${String(sec).padStart(2, '0')}`;
+}
 
 function formatPhaseElapsed(ms: number, running: boolean): string {
-  if (running && ms < 100) return '0.0s';
-  if (ms < 1000) {
-    return running ? `${(ms / 1000).toFixed(1)}s` : `${Math.max(1, Math.round(ms))}ms`;
-  }
+  if (running && ms < 1000) return '0s';
+  if (ms < 1000) return `${Math.max(1, Math.round(ms))}ms`;
   const sec = ms / 1000;
   if (sec < 60) return `${sec.toFixed(1)}s`;
   const min = Math.floor(sec / 60);
   const rem = Math.round(sec % 60);
   return `${min}m ${rem}s`;
+}
+
+function PhaseKindIcon({ kind, size = 14 }: { kind: LiveTracePhaseKind; size?: number }) {
+  switch (kind) {
+    case 'read':
+      return <FileSearch size={size} aria-hidden="true" />;
+    case 'search':
+      return <Search size={size} aria-hidden="true" />;
+    case 'edit':
+      return <FilePenLine size={size} aria-hidden="true" />;
+    case 'test':
+      return <FlaskConical size={size} aria-hidden="true" />;
+    case 'browse':
+      return <Globe size={size} aria-hidden="true" />;
+    case 'gui':
+      return <MousePointerClick size={size} aria-hidden="true" />;
+    case 'inspect':
+      return <Eye size={size} aria-hidden="true" />;
+    case 'wait':
+      return <Clock size={size} aria-hidden="true" />;
+    case 'takeover':
+      return <Hand size={size} aria-hidden="true" />;
+    case 'run':
+      return <Terminal size={size} aria-hidden="true" />;
+    default:
+      return <FileText size={size} aria-hidden="true" />;
+  }
 }
 
 function AgentAvatarSmall({ userId, client, color }: { userId?: string; client: string; color?: string }) {
@@ -73,159 +114,14 @@ function AgentAvatarSmall({ userId, client, color }: { userId?: string; client: 
   return (
     <span
       style={{
-        width: 9,
-        height: 9,
+        width: 10,
+        height: 10,
         borderRadius: 999,
         backgroundColor: color || 'var(--hi0-accent, #1868c4)',
         display: 'block',
       }}
       aria-hidden="true"
     />
-  );
-}
-
-function IslandProgressRing({
-  segments,
-  status,
-  reducedMotion,
-}: {
-  segments: ReadonlyArray<'done' | 'active' | 'error' | 'pending'>;
-  status: LiveActivityHierarchy['turnStatus'];
-  reducedMotion: boolean;
-}) {
-  if (status === 'ok') {
-    return (
-      <motion.span
-        className="hi0-hier__ring-badge hi0-hier__ring-badge--ok"
-        initial={reducedMotion ? false : { scale: 0.75, opacity: 0 }}
-        animate={{ scale: 1, opacity: 1 }}
-        transition={reducedMotion ? { duration: 0 } : CHECK_SPRING}
-        aria-hidden="true"
-      >
-        <svg width="22" height="22" viewBox="0 0 22 22" fill="none">
-          <circle cx="11" cy="11" r="9.5" fill="currentColor" fillOpacity="0.15" />
-          <circle cx="11" cy="11" r="8.8" stroke="currentColor" strokeWidth="1.65" strokeOpacity="0.88" />
-          <path
-            d="M7.4 11.3L9.8 13.7L14.8 8.6"
-            stroke="currentColor"
-            strokeWidth="1.8"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
-      </motion.span>
-    );
-  }
-
-  if (status === 'error' || status === 'blocked') {
-    const tone = status === 'error' ? 'error' : 'blocked';
-    return (
-      <span className={`hi0-hier__ring-badge hi0-hier__ring-badge--${tone}`} aria-hidden="true">
-        <svg width="22" height="22" viewBox="0 0 22 22" fill="none">
-          <circle cx="11" cy="11" r="9.5" fill="currentColor" fillOpacity="0.15" />
-          <circle cx="11" cy="11" r="8.8" stroke="currentColor" strokeWidth="1.65" strokeOpacity="0.88" />
-          {status === 'error' ? (
-            <path d="M8.5 8.5L13.5 13.5M13.5 8.5L8.5 13.5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
-          ) : (
-            <path d="M11 7.6V11.5M11 14.3H11.01" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" />
-          )}
-        </svg>
-      </span>
-    );
-  }
-
-  const count = Math.max(1, Math.min(8, segments.length || 1));
-  const r = 8.75;
-  const c = 2 * Math.PI * r;
-  const gapDeg = count === 1 ? 72 : Math.min(28, 128 / count);
-  const segDeg = 360 / count - gapDeg;
-  const segLen = Math.max(2.2, (segDeg / 360) * c);
-
-  return (
-    <span className="hi0-hier__ring" aria-hidden="true">
-      <svg width="22" height="22" viewBox="0 0 22 22" fill="none">
-        {Array.from({ length: count }, (_, idx) => {
-          const segState = segments[idx] ?? 'pending';
-          const rot = -90 + idx * (360 / count) + gapDeg / 2;
-          return (
-            <circle
-              key={idx}
-              cx="11"
-              cy="11"
-              r={r}
-              fill="none"
-              strokeWidth="2.15"
-              strokeLinecap="round"
-              strokeDasharray={`${segLen} ${c}`}
-              transform={`rotate(${rot} 11 11)`}
-              className={`hi0-hier__ring-seg hi0-hier__ring-seg--${segState}`}
-            />
-          );
-        })}
-      </svg>
-    </span>
-  );
-}
-
-function PhaseCheckGlyph({
-  status,
-  kind,
-  reducedMotion,
-}: {
-  status: LiveTracePhase['status'];
-  kind: LiveTracePhase['kind'];
-  reducedMotion: boolean;
-}) {
-  if (status === 'running') {
-    return (
-      <span className="hi0-hier__check-slot" aria-hidden="true">
-        <PixelStatusMatrix
-          variant={resolvePixelVariantForPhase(kind)}
-          color="var(--hi0-accent, #1868c4)"
-          size={13}
-        />
-      </span>
-    );
-  }
-
-  if (status === 'error') {
-    return (
-      <span className="hi0-hier__check-circle hi0-hier__check-circle--error" aria-hidden="true">
-        <svg width="9" height="9" viewBox="0 0 10 10" fill="none">
-          <path d="M2.8 2.8L7.2 7.2M7.2 2.8L2.8 7.2" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
-        </svg>
-      </span>
-    );
-  }
-
-  if (status === 'blocked') {
-    return (
-      <span className="hi0-hier__check-circle hi0-hier__check-circle--blocked" aria-hidden="true">
-        <svg width="9" height="9" viewBox="0 0 10 10" fill="none">
-          <path d="M5 2.4V5.5M5 7.6H5.01" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
-        </svg>
-      </span>
-    );
-  }
-
-  return (
-    <motion.span
-      className="hi0-hier__check-circle hi0-hier__check-circle--ok"
-      initial={reducedMotion ? false : { scale: 0.68, opacity: 0 }}
-      animate={{ scale: 1, opacity: 1 }}
-      transition={reducedMotion ? { duration: 0 } : CHECK_SPRING}
-      aria-hidden="true"
-    >
-      <svg width="9.5" height="9.5" viewBox="0 0 10 10" fill="none">
-        <path
-          d="M2.15 5.2L4.1 7.15L7.95 3.1"
-          stroke="currentColor"
-          strokeWidth="1.8"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-      </svg>
-    </motion.span>
   );
 }
 
@@ -245,8 +141,7 @@ export function ActivityHierarchyPanel({
   const { t, tp, locale } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
   const copyTimerRef = useRef<number | null>(null);
-
-  const [internalTraceId] = useState<string | null>(null);
+  const [internalTraceId, setInternalTraceId] = useState<string | null>(null);
   const effectiveTraceId = controlledTraceId !== undefined ? controlledTraceId : internalTraceId;
   const [expandedPhaseId, setExpandedPhaseId] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
@@ -308,33 +203,19 @@ export function ActivityHierarchyPanel({
   const elapsedMs = isRunning
     ? Math.max(active.turnElapsedMs, nowTick - active.turnStartedAt)
     : active.turnElapsedMs;
-  const elapsedLabel = formatPhaseElapsed(elapsedMs, Boolean(isRunning));
-
   const localizedActivePhaseTitle = activePhase ? formatTracePhaseTitle(activePhase, locale) : '';
-  const heroTitle =
-    active.traceTitle?.trim() ||
-    active.turnTitle?.trim() ||
-    localizedActivePhaseTitle ||
-    'Agent Run';
-
-  const visiblePhases = embedded ? active.phases : active.phases.slice(-7);
-  const ringSegments: Array<'done' | 'active' | 'error' | 'pending'> = active.phases
-    .slice(-8)
-    .map((p) =>
-      p.status === 'ok'
-        ? 'done'
-        : p.status === 'running'
-          ? 'active'
-          : p.status === 'error' || p.status === 'blocked'
-            ? 'error'
-            : 'pending',
-    );
-
-  const donePhases = active.phases.filter((p) => p.status === 'ok').length;
-  const progressMeta =
-    isRunning && active.phases.length > 0
-      ? `${donePhases}/${active.phases.length}`
-      : tp('activity.run.steps', active.stepCount);
+  const heroTitle = isRunning
+    ? localizedActivePhaseTitle || active.turnTitle || active.traceTitle
+    : active.traceTitle || active.turnTitle || localizedActivePhaseTitle;
+  const showTurnSubtitle =
+    active.turnTitle &&
+    active.turnTitle !== active.traceTitle &&
+    active.turnTitle !== heroTitle;
+  const visiblePhases = embedded ? active.phases : active.phases.slice(-8);
+  const segmentPhases = active.phases.slice(-12);
+  const showBreadcrumbSessionTitle = Boolean(
+    active.traceTitle && active.traceTitle.trim() && active.traceTitle.trim() !== heroTitle.trim(),
+  );
 
   const handleCopy = (cmd: string) => {
     void navigator.clipboard?.writeText(cmd).catch(() => null);
@@ -348,192 +229,353 @@ export function ActivityHierarchyPanel({
 
   return (
     <div className="hi0-hier">
-      {/* Compact Hero Row: Title + Agent Subline on left | Elapsed + Segmented Ring on right */}
+      {/* Multi-Session Switcher Pills — shown ONLY inside standalone Activity window, never in Dynamic Island */}
+      {embedded && hierarchies.length > 1 ? (
+        <div className="hi0-hier__switcher" role="tablist" aria-label={t('activity.run.activeSessionsAria')}>
+          {hierarchies.map((h) => {
+            const isSel = h.traceId === active.traceId;
+            return (
+              <button
+                key={h.traceId}
+                type="button"
+                role="tab"
+                aria-selected={isSel}
+                className="hi0-hier__session-pill"
+                data-active={isSel}
+                onClick={() => {
+                  setInternalTraceId(h.traceId);
+                  setExpandedPhaseId(null);
+                  onSelectSession?.(h);
+                }}
+              >
+                <span
+                  className="hi0-hier__dot"
+                  style={{ backgroundColor: h.userColor || 'var(--hi0-accent, #1868c4)' }}
+                  aria-hidden="true"
+                />
+                <span>{h.userDisplayName || h.client}</span>
+                <span style={{ opacity: 0.55 }}>·</span>
+                <span style={{ maxWidth: 110, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {h.traceTitle}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+
+      {/* Hero Bar: Agent Avatar + Semantic Kind Glyph / Pixel Matrix + Morphing Title + Rolling Clock */}
       <div
         className="hi0-hier__hero"
         data-clickable={Boolean(embedded && onSelectSession)}
+        data-selected={Boolean(embedded && onSelectSession && !selectedPhaseId && !selectedActionId)}
+        role={embedded && onSelectSession ? 'button' : undefined}
+        tabIndex={embedded && onSelectSession ? 0 : undefined}
         onClick={embedded && onSelectSession ? () => onSelectSession(active) : undefined}
+        onKeyDown={
+          embedded && onSelectSession
+            ? (ev) => {
+                if (ev.key === 'Enter' || ev.key === ' ') {
+                  ev.preventDefault();
+                  onSelectSession(active);
+                }
+              }
+            : undefined
+        }
       >
-        <div className="hi0-hier__hero-main">
-          <MorphingLabel text={heroTitle} className="hi0-hier__hero-title" title={heroTitle} multiline />
-          <div className="hi0-hier__hero-sub">
+        <div className="hi0-hier__hero-left">
+          <div className="hi0-hier__avatar-ring" data-running={isRunning}>
             <AgentAvatarSmall userId={active.userId} client={active.client} color={active.userColor} />
-            <span className="hi0-hier__agent-name">{displayAgent}</span>
-            <span className="hi0-hier__sep">·</span>
-            <span>{progressMeta}</span>
           </div>
+          {isRunning ? (
+            <span className="hi0-hier__hero-icon" aria-hidden="true">
+              <PixelStatusMatrix
+                variant={resolvePixelVariantForPhase(activePhase?.kind)}
+                color="var(--hi0-accent-text, var(--hi0-accent, #1868c4))"
+                size={14}
+              />
+            </span>
+          ) : activePhase ? (
+            <span className="hi0-hier__hero-icon">
+              <PhaseKindIcon kind={activePhase.kind} size={14} />
+            </span>
+          ) : null}
+          <MorphingLabel text={heroTitle} className="hi0-hier__hero-title" title={heroTitle} multiline />
         </div>
-
-        <div className="hi0-hier__hero-right">
-          <span className="hi0-hier__clock" data-running={isRunning}>
-            <RollingNumber value={elapsedLabel} />
-          </span>
-          <IslandProgressRing
-            segments={ringSegments}
-            status={active.turnStatus}
-            reducedMotion={reducedMotion}
-          />
-        </div>
+        <RollingNumber value={formatClockElapsed(elapsedMs)} className="hi0-hier__clock" />
       </div>
 
-      {/* Borderless Checklist & Subway-Line Phase Drill-Down */}
-      <ul className="hi0-hier__phases">
-        {visiblePhases.map((phase) => {
-          const isExp = expandedPhaseId === phase.id;
-          const isPhaseSelected = Boolean(embedded && selectedPhaseId === phase.id && !selectedActionId);
-          const phaseSteps = stepsByPhase.get(phase.id) ?? [];
-          const phaseRunning = phase.status === 'running';
-          const phaseTitle = formatTracePhaseTitle(phase, locale);
+      {/* Subbar: Agent Name (plus non-duplicate Session Title when running a sub-phase) | Phase Count */}
+      <div className="hi0-hier__subbar">
+        <div className="hi0-hier__breadcrumb">
+          <span className="hi0-hier__agent-name">{displayAgent}</span>
+          {showBreadcrumbSessionTitle ? (
+            <>
+              <span className="hi0-hier__sep">›</span>
+              <span className="hi0-hier__session-title-text" title={active.traceTitle}>
+                {active.traceTitle}
+              </span>
+            </>
+          ) : null}
+        </div>
+        <span className="hi0-hier__step-counter">
+          {isRunning
+            ? tp('activity.run.phasesRecorded', active.phases.length)
+            : tp('activity.run.phases', active.phases.length)}
+        </span>
+      </div>
 
-          return (
-            <li
-              key={phase.id}
-              className="hi0-hier__phase-item"
-              data-status={phase.status}
-              data-expanded={isExp}
-              data-selected={isPhaseSelected}
-            >
+      {/* Interactive Segmented Progress Bar (click any segment to jump & expand that phase) */}
+      {segmentPhases.length > 0 ? (
+        <div
+          className="hi0-hier__segments"
+          style={{ gridTemplateColumns: `repeat(${segmentPhases.length}, minmax(0, 1fr))` }}
+          aria-label={t('activity.run.phaseProgressAria')}
+        >
+          {segmentPhases.map((p) => {
+            const segStatus =
+              p.status === 'running'
+                ? 'active'
+                : p.status === 'error'
+                  ? 'error'
+                  : p.status === 'blocked'
+                    ? 'blocked'
+                    : 'done';
+            const segTitle = formatTracePhaseTitle(p, locale);
+            return (
               <button
+                key={p.id}
                 type="button"
-                className="hi0-hier__phase-btn"
-                data-status={phase.status}
-                aria-expanded={isExp}
+                className="hi0-hier__segment"
+                data-status={segStatus}
+                data-active={expandedPhaseId === p.id}
+                title={`${segTitle} (${formatPhaseElapsed(p.elapsedMs, p.status === 'running')})`}
+                aria-label={segTitle}
                 onClick={() => {
-                  setExpandedPhaseId((cur) => (cur === phase.id ? null : phase.id));
-                  onSelectPhase?.(active, phase);
+                  setExpandedPhaseId((cur) => (cur === p.id ? null : p.id));
+                  onSelectPhase?.(active, p);
                 }}
+              />
+            );
+          })}
+        </div>
+      ) : (
+        <div className="hi0-hier__flow-bar" aria-hidden="true">
+          <div className="hi0-hier__flow-fill" data-running={isRunning} />
+        </div>
+      )}
+
+      {/* L2 Turn / Subtask subtitle when distinct */}
+      {showTurnSubtitle ? (
+        <div className="hi0-hier__turn-note" title={active.turnTitle}>
+          {active.turnTitle}
+        </div>
+      ) : null}
+
+      {/* L3 Semantic Phase Milestones (monochrome glyphs + step pills + subway L4 drill-down) */}
+      <LayoutGroup id={`hi0-hier-${embedded ? 'win' : 'di'}-${active.traceId}`}>
+        <ul className="hi0-hier__phases">
+          {visiblePhases.map((phase) => {
+            const isExp = expandedPhaseId === phase.id;
+            const isPhaseSelected = Boolean(embedded && selectedPhaseId === phase.id && !selectedActionId);
+            const phaseSteps = stepsByPhase.get(phase.id) ?? [];
+            const phaseRunning = phase.status === 'running';
+            const phaseTitle = formatTracePhaseTitle(phase, locale);
+            return (
+              <motion.li
+                key={phase.id}
+                layout={reducedMotion ? false : 'position'}
+                transition={{ type: 'spring', stiffness: 380, damping: 34, mass: 0.8 }}
+                className="hi0-hier__phase-item"
+                data-expanded={isExp}
+                data-selected={isPhaseSelected}
+                data-status={phase.status}
               >
-                <PhaseCheckGlyph
-                  status={phase.status}
-                  kind={phase.kind}
-                  reducedMotion={reducedMotion}
-                />
-                <span className="hi0-hier__phase-title" title={phaseTitle}>
-                  {phaseTitle}
-                </span>
-                <span className="hi0-hier__phase-elapsed">
-                  {formatPhaseElapsed(phase.elapsedMs, phaseRunning)}
-                </span>
-                <ChevronRight
-                  size={12}
-                  className="hi0-hier__phase-chev"
-                  data-open={isExp}
-                  aria-hidden="true"
-                />
-              </button>
-
-              <AnimatePresence initial={false}>
-                {isExp ? (
-                  <motion.div
-                    key={`l4-${phase.id}`}
-                    className="hi0-hier__l4-wrap"
-                    initial={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
-                    animate={reducedMotion ? { opacity: 1 } : { height: 'auto', opacity: 1 }}
-                    exit={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
-                    transition={
-                      reducedMotion
-                        ? { duration: 0.1 }
-                        : {
-                            height: EXPAND_SPRING,
-                            opacity: { duration: 0.15, ease: [0.16, 1, 0.3, 1] },
-                          }
+                <button
+                  type="button"
+                  className="hi0-hier__phase-btn"
+                  data-status={phase.status}
+                  aria-expanded={isExp}
+                  onClick={() => {
+                    if (embedded && onSelectPhase) {
+                      if (!isExp) {
+                        setExpandedPhaseId(phase.id);
+                      } else if (isPhaseSelected) {
+                        setExpandedPhaseId(null);
+                      }
+                      onSelectPhase(active, phase);
+                    } else {
+                      setExpandedPhaseId((cur) => (cur === phase.id ? null : phase.id));
                     }
-                  >
-                    <div className="hi0-hier__l4">
-                      {phaseSteps.length > 0 ? (
-                        phaseSteps.map((step) => (
-                          <div
-                            key={step.actionId}
-                            className="hi0-hier__l4-row"
-                            data-selected={selectedActionId === step.actionId}
-                            onClick={onSelectStep ? () => onSelectStep(step) : undefined}
-                          >
-                            <span className="hi0-hier__l4-dot" data-status={step.status} aria-hidden="true" />
-                            <div className="hi0-hier__l4-head">
-                              <span className="hi0-hier__l4-summary" title={step.summary}>
-                                {formatActivitySummary(step, locale)}
-                              </span>
-                              <span className="hi0-hier__l4-tool" title={step.tool}>
-                                {formatMcpToolName(step.tool, locale)}
-                              </span>
-                              {typeof step.elapsedMs === 'number' ? (
-                                <span className="hi0-hier__l4-ms">
-                                  {formatPhaseElapsed(step.elapsedMs, false)}
+                  }}
+                >
+                  <span className="hi0-hier__phase-icon">
+                    {phaseRunning ? (
+                      <PixelStatusMatrix
+                        variant={resolvePixelVariantForPhase(phase.kind)}
+                        color="var(--hi0-accent-text, var(--hi0-accent, #1868c4))"
+                        size={13}
+                      />
+                    ) : (
+                      <PhaseKindIcon kind={phase.kind} size={14} />
+                    )}
+                  </span>
+                  <span className="hi0-hier__phase-title" title={phaseTitle}>
+                    {phaseTitle}
+                  </span>
+                  {phase.status === 'error' || phase.status === 'blocked' ? (
+                    <span
+                      className="hi0-hier__phase-alert-dot"
+                      data-status={phase.status}
+                      aria-hidden="true"
+                    />
+                  ) : null}
+                  {phase.stepCount > 1 ? (
+                    <span className="hi0-hier__phase-count">
+                      <RollingNumber value={phase.stepCount} />
+                    </span>
+                  ) : null}
+                  <span className="hi0-hier__phase-elapsed">
+                    {formatPhaseElapsed(phase.elapsedMs, phaseRunning)}
+                  </span>
+                  <ChevronRight
+                    size={12}
+                    className="hi0-hier__phase-chev"
+                    data-open={isExp}
+                    aria-hidden="true"
+                  />
+                </button>
+
+                {/* L4 Raw Steps Drill-Down with Subway Track Expansion */}
+                <AnimatePresence initial={false}>
+                  {isExp ? (
+                    <motion.div
+                      key={`l4-${phase.id}`}
+                      className="hi0-hier__l4-wrap"
+                      initial={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
+                      animate={reducedMotion ? { opacity: 1 } : { height: 'auto', opacity: 1 }}
+                      exit={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
+                      transition={
+                        reducedMotion
+                          ? { duration: 0.1 }
+                          : {
+                              height: { type: 'spring', stiffness: 360, damping: 34, mass: 0.8 },
+                              opacity: { duration: 0.16, ease: [0.16, 1, 0.3, 1] },
+                            }
+                      }
+                    >
+                      <div className="hi0-hier__l4">
+                        {phaseSteps.length > 0 ? (
+                          phaseSteps.map((step, idx) => (
+                            <motion.div
+                              key={step.actionId}
+                              className="hi0-hier__l4-row"
+                              data-selected={selectedActionId === step.actionId}
+                              data-clickable={Boolean(onSelectStep)}
+                              onClick={onSelectStep ? () => onSelectStep(step) : undefined}
+                              initial={reducedMotion ? false : { opacity: 0, y: -4 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              transition={
+                                reducedMotion
+                                  ? { duration: 0.08 }
+                                  : {
+                                      duration: 0.18,
+                                      delay: Math.min(idx, 6) * 0.028,
+                                      ease: [0.16, 1, 0.3, 1],
+                                    }
+                              }
+                            >
+                              <div className="hi0-hier__l4-head">
+                                <span className="hi0-hier__l4-tool" title={step.tool}>
+                                  {formatMcpToolName(step.tool, locale)}
                                 </span>
-                              ) : null}
-                            </div>
-
-                            {step.command ? (
-                              <div className="hi0-hier__l4-cmd">
-                                <code>$ {step.command}</code>
-                                <button
-                                  type="button"
-                                  className="hi0-hier__copy-btn"
-                                  aria-label={t('activity.copyCommand')}
-                                  onClick={(ev) => {
-                                    ev.stopPropagation();
-                                    handleCopy(step.command!);
-                                  }}
-                                >
-                                  {copiedCmd === step.command ? (
-                                    <Check size={11} aria-hidden="true" />
-                                  ) : (
-                                    <Copy size={11} aria-hidden="true" />
-                                  )}
-                                </button>
+                                <span className="hi0-hier__l4-summary" title={step.summary}>
+                                  {formatActivitySummary(step, locale)}
+                                </span>
+                                {typeof step.elapsedMs === 'number' ? (
+                                  <span className="hi0-hier__l4-ms">
+                                    {formatPhaseElapsed(step.elapsedMs, false)}
+                                  </span>
+                                ) : null}
                               </div>
-                            ) : null}
-
-                            {step.workspaceDiff && step.workspaceDiff.length > 0 ? (
-                              <div className="hi0-hier__l4-files">
-                                {step.workspaceDiff.slice(0, 3).map((p) => (
+                              {step.command ? (
+                                <div className="hi0-hier__l4-cmd">
+                                  <code>{step.command}</code>
                                   <button
-                                    key={p}
                                     type="button"
-                                    className="hi0-hier__l4-file"
+                                    className="hi0-hier__copy-btn"
+                                    aria-label={t('activity.copyCommand')}
                                     onClick={(ev) => {
                                       ev.stopPropagation();
-                                      onOpenOutput(p.replace(/^[+-~?]\s+/, '').trim());
+                                      handleCopy(step.command!);
                                     }}
                                   >
-                                    <FileText size={10.5} aria-hidden="true" />
-                                    <span>{p.replace(/^[+-~?]\s+/, '').split('/').pop() || p}</span>
+                                    {copiedCmd === step.command ? (
+                                      <Check size={11} aria-hidden="true" />
+                                    ) : (
+                                      <Copy size={11} aria-hidden="true" />
+                                    )}
                                   </button>
-                                ))}
-                              </div>
-                            ) : null}
+                                </div>
+                              ) : null}
+                              {step.workspaceDiff && step.workspaceDiff.length > 0 ? (
+                                <div className="hi0-hier__l4-files">
+                                  {step.workspaceDiff.slice(0, 4).map((rawPath) => {
+                                    const cleanPath = rawPath.replace(/^[+-~?]\s+/, '').trim();
+                                    return (
+                                      <button
+                                        key={rawPath}
+                                        type="button"
+                                        className="hi0-hier__l4-file"
+                                        onClick={(ev) => {
+                                          ev.stopPropagation();
+                                          onOpenOutput(cleanPath);
+                                        }}
+                                      >
+                                        <FileText size={10.5} aria-hidden="true" />
+                                        <span>{cleanPath.split('/').pop() || cleanPath}</span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              ) : null}
+                            </motion.div>
+                          ))
+                        ) : (
+                          <div className="hi0-hier__l4-row">
+                            <span className="hi0-hier__l4-summary">
+                              {phase.targets.length > 0
+                                ? phase.targets.join(', ')
+                                : tp('activity.run.actionsCompleted', phase.stepCount)}
+                            </span>
                           </div>
-                        ))
-                      ) : (
-                        <div className="hi0-hier__l4-row">
-                          <span className="hi0-hier__l4-dot" data-status={phase.status} aria-hidden="true" />
-                          <span className="hi0-hier__l4-summary">
-                            {phase.targets.length > 0
-                              ? phase.targets.join(' · ')
-                              : tp('activity.run.actionsCompleted', phase.stepCount)}
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                  </motion.div>
-                ) : null}
-              </AnimatePresence>
-            </li>
-          );
-        })}
-      </ul>
+                        )}
+                      </div>
+                    </motion.div>
+                  ) : null}
+                </AnimatePresence>
+              </motion.li>
+            );
+          })}
+        </ul>
+      </LayoutGroup>
 
-      {/* Compact Footer → Open Full Activity Window */}
-      {!embedded && onOpenRun ? (
+      {/* Bottom Action Footer: Step Summary + Open run ↗ (omitted when already inside Activity window) */}
+      {!embedded ? (
         <div className="hi0-hier__footer">
-          <button
-            type="button"
-            className="hi0-hier__open-run"
-            onClick={() => onOpenRun(active.traceId)}
-          >
-            <span>{t('activity.openWindow')}</span>
-            <ArrowUpRight size={13} aria-hidden="true" />
-          </button>
+          <span className="hi0-hier__footer-meta">
+            {tp('activity.run.steps', active.stepCount)}
+          </span>
+          {onOpenRun ? (
+            <button
+              type="button"
+              className="hi0-hier__open-run"
+              onClick={() => onOpenRun(active.traceId)}
+            >
+              <span>{t('activity.run.openRun')}</span>
+              <ArrowUpRight size={13} aria-hidden="true" />
+            </button>
+          ) : null}
         </div>
       ) : null}
     </div>
