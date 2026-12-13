@@ -377,6 +377,60 @@
   border-radius: 0 !important;
 }
 
+/* Host GPU Browser live JPEG canvas viewport (solid matte Cloud & Abyss, glassBlur: 0px) */
+.hi0-host-browser-viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--hi0-canvas);
+}
+
+.hi0-host-browser-canvas {
+  position: absolute;
+  display: block;
+  outline: none;
+  user-select: none;
+  touch-action: none;
+  background: var(--hi0-canvas);
+}
+
+.hi0-host-browser-canvas[data-interactive='false'] {
+  pointer-events: none;
+}
+
+.hi0-host-browser-canvas:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--hi0-accent);
+}
+
+.hi0-host-browser-status {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: var(--radius-md, 12px);
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-border);
+  box-shadow: var(--hi0-shadow-raised);
+  color: var(--hi0-ink-secondary);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.hi0-host-browser-status__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--hi0-accent);
+  flex-shrink: 0;
+}
+
 /* Edge / corner resize handles */
 .hi0-browser-resize {
   position: absolute;

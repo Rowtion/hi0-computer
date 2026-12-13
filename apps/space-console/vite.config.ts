@@ -20,6 +20,7 @@ export default defineConfig({
       '/api': 'http://127.0.0.1:17700',
       '/ws/display': { target: 'ws://127.0.0.1:17700', ws: true },
       '/ws/control': { target: 'ws://127.0.0.1:17700', ws: true },
+      '/ws/host-browser': { target: 'ws://127.0.0.1:17700', ws: true },
     },
   },
   plugins: [react()],
