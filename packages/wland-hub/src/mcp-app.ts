@@ -431,7 +431,7 @@ export function buildMcpAppResourceDescriptors(httpOrigin: string): Array<{
       mimeType: MCP_APP_MIME_TYPE,
       _meta: {
         ui: {
-          csp: { connectDomains },
+          csp: { connectDomains, frameDomains },
           prefersBorder: false,
         },
       },
@@ -482,10 +482,7 @@ export function readHi0McpAppResourceByUri(
     return null;
   }
   const { httpOrigin: cspHttpOrigin, connectDomains } = resolveMcpAppCspDomains(httpOrigin);
-  const csp: Record<string, unknown> =
-    uri === HI0_MCP_PRESENT_RESOURCE_URI
-      ? { connectDomains, frameDomains: [cspHttpOrigin] }
-      : { connectDomains };
+  const csp: Record<string, unknown> = { connectDomains, frameDomains: [cspHttpOrigin] };
   return {
     contents: [
       {
@@ -680,13 +677,14 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
   const updateAgentCursorLabel = (label: string, agentName?: string, agentColor?: string): void => {
     const fresh = getFreshCursor();
     if (!fresh) return;
+    // Never overwrite a stale static pointer with unrelated code-mode phase text or extend its TTL
+    if (Date.now() - fresh.at > 1_200) return;
     const next: ViewerAgentCursor = {
       ...fresh,
       seq: ++cursorSeq,
       label: label.trim().slice(0, 80),
       ...(agentName ? { agentName: agentName.trim().slice(0, 40) } : {}),
       ...(agentColor ? { agentColor: agentColor.slice(0, 24) } : {}),
-      at: Date.now(),
     };
     latestCursor = next;
     broadcastCursorToSockets(next);

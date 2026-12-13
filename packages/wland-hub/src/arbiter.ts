@@ -240,6 +240,9 @@ export class InputArbiter {
     if (this.state !== 'HUMAN_TAKEOVER' && this.state !== 'AWAITING_HUMAN') {
       return false;
     }
+    if (this.state === 'HUMAN_TAKEOVER' && !this.locked && this.idleYielded) {
+      return true;
+    }
     return this.controllerClientId === null || this.controllerClientId === clientId;
   }
 

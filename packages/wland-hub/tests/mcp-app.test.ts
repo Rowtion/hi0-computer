@@ -294,7 +294,9 @@ test('MCP Apps SEP-1865 negotiation, token isolation, WS viewer stream, and take
     assert.ok(
       appDescriptor._meta?.ui?.csp?.connectDomains?.includes(`ws://127.0.0.1:${hub.port}`),
     );
-    assert.equal(appDescriptor._meta?.ui?.csp?.frameDomains, undefined);
+    assert.ok(
+      appDescriptor._meta?.ui?.csp?.frameDomains?.includes(`http://127.0.0.1:${hub.port}`),
+    );
     const presentDescriptor = resListBody.result.resources.find(
       (r) => r.uri === HI0_MCP_PRESENT_RESOURCE_URI,
     );
@@ -332,7 +334,7 @@ test('MCP Apps SEP-1865 negotiation, token isolation, WS viewer stream, and take
     assert.equal(appContent?.mimeType, MCP_APP_MIME_TYPE);
     assert.ok(appContent.text.startsWith('<!doctype html>'));
     assert.ok(Buffer.byteLength(appContent.text, 'utf8') < 10 * 1024 * 1024);
-    assert.doesNotMatch(appContent.text, /<iframe/i);
+    assert.match(appContent.text, /id="console-frame"/i);
     assert.doesNotMatch(appContent.text, /<script[^>]+src=/i);
     assert.ok(appContent._meta?.ui?.csp?.connectDomains?.includes(`http://127.0.0.1:${hub.port}`));
 
@@ -1665,5 +1667,120 @@ test('MCP App live viewer pushes frames immediately via ShadowCompositor.onCommi
     liveCtrl.closeAll();
     wss.close();
     await new Promise<void>((r) => wsServer.close(() => r()));
+  }
+});
+
+test('/embed-desktop gates Space Console framing behind viewerToken while keeping / locked and allowing hi0.localhost', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-embed-desktop-'));
+  const staticDir = join(tmp, 'static');
+  mkdirSync(staticDir, { recursive: true });
+  writeFileSync(join(staticDir, 'index.html'), '<!doctype html><html><body>Space Console</body></html>', 'utf8');
+
+  const hub = await createHubServer({
+    port: 0,
+    staticDir,
+    baseDataDir: join(tmp, 'data'),
+  });
+  try {
+    // 1. Plain / remains locked against framing
+    const rootRes = await fetch(`${hub.url}/`);
+    assert.equal(rootRes.status, 200);
+    assert.equal(rootRes.headers.get('x-frame-options'), 'DENY');
+    assert.equal(rootRes.headers.get('content-security-policy'), "frame-ancestors 'none'");
+
+    // 2. /embed-desktop rejects missing or bogus token with 403 + DENY
+    const missingRes = await fetch(`${hub.url}/embed-desktop`);
+    assert.equal(missingRes.status, 403);
+    assert.equal(missingRes.headers.get('x-frame-options'), 'DENY');
+    const badRes = await fetch(`${hub.url}/embed-desktop?token=bogus`);
+    assert.equal(badRes.status, 403);
+
+    // 3. Register test user and issue a real viewer grant via MCP initialize + hi0_execute entrypoint
+    const regRes = await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'antigravity-embed', displayName: 'Antigravity Embed' }),
+    });
+    assert.equal(regRes.status, 200);
+
+    const initRes = await fetch(`${hub.url}/mcp?user=antigravity-embed`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          clientInfo: { name: 'antigravity', version: '1.0' },
+          capabilities: { extensions: { [MCP_APP_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] } } },
+        },
+      }),
+    });
+    const sid = initRes.headers.get('mcp-session-id') ?? '';
+    assert.ok(sid);
+
+    const launchRes = await fetch(`${hub.url}/mcp?user=antigravity-embed`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'hi0_execute', arguments: {} },
+      }),
+    });
+    const launchBody = (await launchRes.json()) as {
+      result?: { _meta?: { 'hi0/viewer'?: { token?: string } } };
+    };
+    const token = launchBody.result?._meta?.['hi0/viewer']?.token ?? '';
+    assert.ok(token.length > 10);
+
+    // 4. Valid viewerToken serves Space Console HTML without X-Frame-Options: DENY
+    const embedRes = await fetch(`${hub.url}/embed-desktop?embed=1&mcp=1&token=${encodeURIComponent(token)}`);
+    assert.equal(embedRes.status, 200);
+    assert.equal(embedRes.headers.get('x-frame-options'), null);
+    assert.equal(embedRes.headers.get('cache-control'), 'no-store');
+    assert.equal(embedRes.headers.get('referrer-policy'), 'no-referrer');
+    assert.match(await embedRes.text(), /Space Console/);
+
+    // 5. hi0.localhost:<port> is accepted as a trusted Hub Host and Origin
+    const hi0OriginRes = await fetch(`http://hi0.localhost:${hub.port}/api/status`, {
+      headers: { Origin: `http://hi0.localhost:${hub.port}` },
+    });
+    assert.equal(hi0OriginRes.status, 200);
+
+    // 6. Connecting /ws/control?clientId=mcp-console registers liveViewerOpen
+    const controlWs = new WebSocket(`ws://127.0.0.1:${hub.port}/ws/control?clientId=mcp-console`, {
+      headers: { Origin: `http://hi0.localhost:${hub.port}` },
+    });
+    await new Promise<void>((resolve, reject) => {
+      controlWs.once('open', () => resolve());
+      controlWs.once('error', reject);
+    });
+    try {
+      const searchRes = await fetch(`${hub.url}/mcp?user=antigravity-embed`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'hi0_search', arguments: { includeSdk: false } },
+        }),
+      });
+      const searchBody = (await searchRes.json()) as {
+        result?: { content?: Array<{ text?: string }> };
+      };
+      const parsed = JSON.parse(searchBody.result?.content?.[0]?.text ?? '{}') as {
+        data?: { liveViewerOpen?: boolean };
+      };
+      assert.equal(parsed.data?.liveViewerOpen, true);
+    } finally {
+      controlWs.close();
+    }
+  } finally {
+    await hub.close();
+    rmSync(tmp, { recursive: true, force: true });
   }
 });

@@ -928,7 +928,7 @@ test('computeExternalAgentIdleYieldMs holds AGENT_CONTROL briefly mid-task and y
       deliveredOutputsCount: 0,
       callSucceeded: true,
     }),
-    15_000,
+    45_000,
   );
   // Trailing verification calls on a turn that already delivered outputs yield promptly (8s)
   assert.equal(
@@ -993,7 +993,7 @@ test('computeExternalAgentIdleYieldMs holds AGENT_CONTROL briefly mid-task and y
       deliveredOutputsCount: 0,
       callSucceeded: true,
     }),
-    15_000,
+    45_000,
   );
   assert.equal(
     computeExternalAgentIdleYieldMs({

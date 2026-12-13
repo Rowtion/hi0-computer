@@ -753,6 +753,28 @@ const html = `<!doctype html>
   }
   .handoff-reason { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
   #ime-sink { position: absolute; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+  .console-frame {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    border: 0;
+    display: none;
+    background: var(--stage-bg);
+    z-index: 40;
+  }
+  .shell.is-embed-loading .bar,
+  .shell.is-embed-loading .stage {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .shell.is-embedded .bar,
+  .shell.is-embedded .stage {
+    display: none !important;
+  }
+  .shell.is-embedded .console-frame {
+    display: block;
+  }
   @media (prefers-reduced-motion: reduce) {
     .agent-cursor, .agent-target-box, .screen-intent { transition: none; }
     .agent-ripple, .dot-awaiting, .screen-intent-dot { animation: none; }
@@ -760,7 +782,8 @@ const html = `<!doctype html>
 </style>
 </head>
 <body>
-<div class="shell">
+<div id="live-shell" class="shell">
+  <iframe id="console-frame" class="console-frame" allow="clipboard-read; clipboard-write" title="Hi0 Computer"></iframe>
   <div class="bar">
     <div class="bar-left">
       <span class="status-chip"><span id="status-dot" class="dot"></span><span id="status-label">Idle</span></span>

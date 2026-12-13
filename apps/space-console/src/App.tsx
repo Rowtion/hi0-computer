@@ -195,10 +195,25 @@ interface DesktopNotificationPayload {
 }
 
 export function App() {
-  const { t, locale } = useI18n();
+  const { t, locale, setLocale } = useI18n();
+
+  const mcpEmbedMode = useMemo(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      return params.get('mcp') === '1';
+    } catch {
+      return false;
+    }
+  }, []);
+  const consoleClientId = mcpEmbedMode ? 'mcp-console' : 'local-console';
 
   const [themePreference, setThemePreference] = useState<ThemePreference>(() => {
     try {
+      const params = new URLSearchParams(window.location.search);
+      const queryTheme = params.get('theme');
+      if (params.get('mcp') === '1' && (queryTheme === 'light' || queryTheme === 'dark')) {
+        return queryTheme;
+      }
       const saved = localStorage.getItem('hi0.theme');
       if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
     } catch {
@@ -226,12 +241,47 @@ export function App() {
     document.documentElement.dataset.hi0Theme = theme;
     document.documentElement.style.colorScheme = theme;
     window.hi0Native?.setTheme?.(theme);
-    try {
-      localStorage.setItem('hi0.theme', themePreference);
-    } catch {
-      // Ignore
+    if (!mcpEmbedMode) {
+      try {
+        localStorage.setItem('hi0.theme', themePreference);
+      } catch {
+        // Ignore
+      }
     }
-  }, [theme, themePreference]);
+  }, [theme, themePreference, mcpEmbedMode]);
+
+  useEffect(() => {
+    if (!mcpEmbedMode) return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const queryLocale = params.get('locale');
+      if (queryLocale) {
+        void setLocale(queryLocale, { persist: false });
+      }
+    } catch {
+      // Ignore invalid query string
+    }
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'hi0-mcp-console-ready' }, '*');
+      }
+    } catch {
+      // Ignore cross-origin postMessage failures
+    }
+    const onHostMessage = (ev: MessageEvent) => {
+      if (ev.source !== window.parent) return;
+      const msg = ev.data as { type?: unknown; theme?: unknown; locale?: unknown } | null;
+      if (!msg || typeof msg !== 'object' || msg.type !== 'hi0-mcp-host-context') return;
+      if (msg.theme === 'light' || msg.theme === 'dark') {
+        setThemePreference(msg.theme);
+      }
+      if (typeof msg.locale === 'string' && msg.locale.trim()) {
+        void setLocale(msg.locale.trim(), { persist: false });
+      }
+    };
+    window.addEventListener('message', onHostMessage);
+    return () => window.removeEventListener('message', onHostMessage);
+  }, [mcpEmbedMode, setLocale]);
 
   useEffect(() => {
     const shell = window.hi0Native;
@@ -904,7 +954,8 @@ export function App() {
     const connect = () => {
       if (cancelled) return;
       const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-      const sock = new WebSocket(`${protocol}://${window.location.host}/ws/control`);
+      const controlQuery = mcpEmbedMode ? `?clientId=${encodeURIComponent(consoleClientId)}` : '';
+      const sock = new WebSocket(`${protocol}://${window.location.host}/ws/control${controlQuery}`);
       ws = sock;
       wsRef.current = sock;
       sock.onopen = () => {
@@ -1013,7 +1064,7 @@ export function App() {
       wsRef.current = null;
       ws?.close();
     };
-  }, []);
+  }, [mcpEmbedMode, consoleClientId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1254,16 +1305,16 @@ export function App() {
       lastHumanInputAtRef.current = Date.now();
       setControlState('HUMAN_TAKEOVER');
       setControlLocked(locked);
-      const sent = sendControl({ type: 'control.takeover', clientId: 'local-console', locked });
+      const sent = sendControl({ type: 'control.takeover', clientId: consoleClientId, locked });
       if (!sent) {
         void fetch('/api/control/takeover', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ clientId: 'local-console', locked }),
+          body: JSON.stringify({ clientId: consoleClientId, locked }),
         }).catch(() => null);
       }
     },
-    [sendControl],
+    [sendControl, consoleClientId],
   );
 
   const handleTemporaryTakeover = useCallback(() => {
@@ -1281,26 +1332,26 @@ export function App() {
   const handleHandback = useCallback(() => {
     const sent = sendControl({
       type: 'control.handback',
-      clientId: 'local-console',
+      clientId: consoleClientId,
       clearClipboard: true,
     });
     if (!sent) {
       void fetch('/api/control/handback', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ clientId: 'local-console' }),
+        body: JSON.stringify({ clientId: consoleClientId }),
       }).catch(() => null);
     }
-  }, [sendControl]);
+  }, [sendControl, consoleClientId]);
 
   function handlePause() {
     if (controlState === 'PAUSED') {
-      const sent = sendControl({ type: 'control.resume', clientId: 'local-console' });
+      const sent = sendControl({ type: 'control.resume', clientId: consoleClientId });
       if (!sent) {
         void fetch('/api/control/resume', { method: 'POST' }).catch(() => null);
       }
     } else {
-      const sent = sendControl({ type: 'control.pause', clientId: 'local-console' });
+      const sent = sendControl({ type: 'control.pause', clientId: consoleClientId });
       if (!sent) {
         void fetch('/api/control/pause', { method: 'POST' }).catch(() => null);
       }
@@ -2306,6 +2357,7 @@ export function App() {
       <WlandStage
         waylandReady={waylandReady}
         controlState={controlState}
+        clientId={consoleClientId}
         bootstrapIssue={bootstrapIssue}
         retryingBootstrap={retryingBootstrap}
         onRetryBootstrap={() => void handleRetryBootstrapFromStage()}

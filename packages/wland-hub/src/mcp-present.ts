@@ -745,7 +745,10 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
       const hostLow = parsed.hostname.toLowerCase();
       if (
         parsed.protocol === 'http:' &&
-        (hostLow === '127.0.0.1' || hostLow === 'localhost' || hostLow.endsWith('.hi0.localhost'))
+        (hostLow === '127.0.0.1' ||
+          hostLow === 'localhost' ||
+          hostLow === 'hi0.localhost' ||
+          hostLow.endsWith('.hi0.localhost'))
       ) {
         const portSuffix = parsed.port ? `:${parsed.port}` : '';
         return `http://${slug}.hi0.localhost${portSuffix}${normalizedEntry}`;
@@ -1557,15 +1560,17 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
     try {
       const originUrl = new URL(trimmed);
       const hubUrl = new URL(activeHub);
+      const originHost = originUrl.hostname.toLowerCase();
       if (
         originUrl.protocol === 'http:' &&
-        originUrl.hostname.toLowerCase().endsWith('.hi0.localhost') &&
+        (originHost === 'hi0.localhost' || originHost.endsWith('.hi0.localhost')) &&
         originUrl.port === hubUrl.port &&
         (hubUrl.hostname === '127.0.0.1' ||
           hubUrl.hostname === 'localhost' ||
+          hubUrl.hostname === 'hi0.localhost' ||
           hubUrl.hostname.endsWith('.hi0.localhost'))
       ) {
-        return 'portless_local';
+        return originHost === 'hi0.localhost' ? 'hub' : 'portless_local';
       }
     } catch {
       // Fall through to forbidden

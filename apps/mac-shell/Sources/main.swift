@@ -6,7 +6,6 @@ private struct ShellStrings {
     let openSpace: String
     let hideWindow: String
     let runtimeRunning: String
-    let runtimeRunningPort: String
     let runtimeStarting: String
     let openInBrowser: String
     let reload: String
@@ -26,7 +25,6 @@ private struct ShellStrings {
                 openSpace: "打开 Hi0 窗口",
                 hideWindow: "隐藏 Hi0 窗口",
                 runtimeRunning: "后台运行中",
-                runtimeRunningPort: "后台运行中 · :17700",
                 runtimeStarting: "正在启动后台服务…",
                 openInBrowser: "在浏览器中打开",
                 reload: "重新加载",
@@ -44,7 +42,6 @@ private struct ShellStrings {
                 openSpace: "Open Hi0 Window",
                 hideWindow: "Hide Hi0 Window",
                 runtimeRunning: "Running in Background",
-                runtimeRunningPort: "Running in Background · :17700",
                 runtimeStarting: "Starting Background Service…",
                 openInBrowser: "Open in Browser",
                 reload: "Reload",
@@ -82,6 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var statusQuitItem: NSMenuItem?
     private var hubPort: Int = Int(ProcessInfo.processInfo.environment["HI0_HUB_PORT"] ?? "") ?? 17700
     private var hubURL: URL { URL(string: "http://127.0.0.1:\(hubPort)")! }
+    private var hubBrowserURL: URL { URL(string: "http://hi0.localhost:\(hubPort)")! }
     private var hubReady = false
     private var webViewLoadedHub = false
     private var loadingStarted = false
@@ -277,10 +275,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    private func isLocalHubHost(_ host: String) -> Bool {
+        host == "127.0.0.1" || host == "localhost" || host == "hi0.localhost"
+    }
+
     private func isTrustedHubOrigin(_ origin: WKSecurityOrigin) -> Bool {
         let host = origin.host.lowercased()
         let proto = origin.protocol.lowercased()
-        if proto == "http" && (host == "127.0.0.1" || host == "localhost") && origin.port == hubPort {
+        if proto == "http" && isLocalHubHost(host) && origin.port == hubPort {
             return true
         }
         return false
@@ -451,7 +453,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let scheme = url.scheme?.lowercased() ?? ""
             if scheme == "http" || scheme == "https" {
                 let host = url.host?.lowercased() ?? ""
-                let isLocalHub = (host == "127.0.0.1" || host == "localhost")
+                let isLocalHub = isLocalHubHost(host) || host.hasSuffix(".hi0.localhost")
                 if navigationAction.navigationType == .linkActivated && !isLocalHub {
                     NSWorkspace.shared.open(url)
                     decisionHandler(.cancel)
@@ -473,7 +475,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         let host = url.host?.lowercased() ?? ""
         let port = url.port ?? (scheme == "https" ? 443 : 80)
-        if scheme == "http" && (host == "127.0.0.1" || host == "localhost") && port == hubPort {
+        if scheme == "http" && isLocalHubHost(host) && port == hubPort {
             decisionHandler(.allow)
             return
         }
@@ -667,7 +669,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let s = ShellStrings.forLocale(currentLocale)
         let visible = window?.isVisible == true && window?.isMiniaturized == false
         statusToggleWindowItem?.title = visible ? s.hideWindow : s.openSpace
-        statusRuntimeItem?.title = hubReady ? "\(s.runtimeRunning) · :\(hubPort)" : s.runtimeStarting
+        statusRuntimeItem?.title = hubReady ? s.runtimeRunning : s.runtimeStarting
         statusBrowserItem?.title = s.openInBrowser
         statusReloadItem?.title = s.reload
         statusQuitItem?.title = s.quitHi0
@@ -762,7 +764,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc private func openInBrowser() {
-        NSWorkspace.shared.open(hubURL)
+        NSWorkspace.shared.open(hubBrowserURL)
     }
 
     @objc private func reloadPage() {

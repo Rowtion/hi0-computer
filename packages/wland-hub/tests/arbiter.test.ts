@@ -39,3 +39,14 @@ test('handback increments epoch, requests clipboard clear, and invalidates stale
   const fresh = arbiter.guardMcpTool('ui_act', { ref: '@e1:snap2:n2' });
   assert.equal(fresh, null);
 });
+
+test('unlocked idleYield permits any local human console client while locked takeover stays exclusive', () => {
+  const arbiter = new InputArbiter();
+  arbiter.takeover('local-console', { locked: false, idleYield: true });
+  assert.equal(arbiter.canForwardClientDisplayCall('local-console'), true);
+  assert.equal(arbiter.canForwardClientDisplayCall('mcp-console'), true);
+
+  arbiter.takeover('mcp-console', { locked: true, idleYield: false });
+  assert.equal(arbiter.canForwardClientDisplayCall('mcp-console'), true);
+  assert.equal(arbiter.canForwardClientDisplayCall('local-console'), false);
+});

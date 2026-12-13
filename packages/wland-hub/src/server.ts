@@ -330,7 +330,7 @@ function parseCsvList(raw: string | undefined): string[] {
 
 function matchesHostPattern(hostname: string, extraPatterns: readonly string[]): boolean {
   const lower = hostname.toLowerCase();
-  if (lower === '127.0.0.1' || lower === 'localhost') return true;
+  if (lower === '127.0.0.1' || lower === 'localhost' || lower === 'hi0.localhost') return true;
   for (const pat of extraPatterns) {
     if (pat === '*') return true;
     if (pat.startsWith('.')) {
@@ -360,7 +360,7 @@ function isAllowedOrigin(
         : 80;
     // Localhost origins MUST match this Hub's exact bound port (prevents cross-port CSRF/WS hijacking
     // from untrusted dev servers running on other local ports, e.g. 127.0.0.1:3000).
-    if (lowerHost === '127.0.0.1' || lowerHost === 'localhost') {
+    if (lowerHost === '127.0.0.1' || lowerHost === 'localhost' || lowerHost === 'hi0.localhost') {
       if (serverPort > 0 && effectivePort === serverPort) return true;
       const devConsolePort = Number(process.env.HI0_CONSOLE_PORT ?? '');
       if (Number.isInteger(devConsolePort) && devConsolePort > 0 && effectivePort === devConsolePort) {
@@ -634,6 +634,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
   });
   const recentMcpClients = new Map<string, number>();
   const mcpSessionUserIds = new Map<string, string>();
+  const activeMcpConsoleSockets = new Set<WebSocket>();
   const behaviorGovernor = new McpBehaviorGovernor();
   let traceRecorderRef: VisualTraceRecorder | null = null;
 
@@ -1627,7 +1628,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     onAgentPhaseLabel: (label, agentName, agentColor) => {
       mcpAppLiveRef?.updateAgentCursorLabel(label, agentName, agentColor);
     },
-    getLiveViewerCount: () => mcpAppLiveRef?.activeViewerCount() ?? 0,
+    getLiveViewerCount: () => activeMcpConsoleSockets.size + (mcpAppLiveRef?.activeViewerCount() ?? 0),
   });
 
   const demoDirector = demoMode
@@ -4519,6 +4520,35 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
+    if (staticDir && req.method === 'GET' && url.pathname === '/embed-desktop') {
+      const grant = mcpViewerGrants.validate(url.searchParams.get('token'));
+      if (!grant) {
+        res.writeHead(403, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Content-Security-Policy': "frame-ancestors 'none'",
+        });
+        res.end(JSON.stringify({ ok: false, error: 'INVALID_VIEWER_TOKEN' }));
+        return;
+      }
+      const indexFile = join(staticDir, 'index.html');
+      if (existsSync(indexFile)) {
+        // Capability-gated embed entry for the Hi0 Computer MCP App side pane:
+        // serves the exact Space Console UI without X-Frame-Options: DENY while plain `/`
+        // remains locked down with frame-ancestors 'none'.
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Referrer-Policy': 'no-referrer',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        pipeline(createReadStream(indexFile), res, () => {});
+        return;
+      }
+    }
+
     if (staticDir && req.method === 'GET') {
       const reqPath = url.pathname === '/' ? '/index.html' : url.pathname;
       const safeRel = normalize(reqPath).replace(/^(\.\.(\/|\\|$))+/, '');
@@ -4776,7 +4806,16 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
     if (url.pathname === '/ws/control') {
       console.log(`[hi0-hub] WS upgrade /ws/control origin=${String(req.headers.origin)}`);
+      const isMcpConsole = url.searchParams.get('clientId') === 'mcp-console';
       controlWss.handleUpgrade(req, socket, head, (ws) => {
+        if (isMcpConsole) {
+          activeMcpConsoleSockets.add(ws);
+          const detachMcpConsole = () => {
+            activeMcpConsoleSockets.delete(ws);
+          };
+          ws.on('close', detachMcpConsole);
+          ws.on('error', detachMcpConsole);
+        }
         controlWss.emit('connection', ws, req);
       });
       return;

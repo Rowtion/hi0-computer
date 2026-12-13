@@ -45,7 +45,7 @@ export function computeExternalAgentIdleYieldMs(ctx: ExternalAgentIdleYieldConte
   if (ctx.tool === 'hi0_search' || ctx.tool === 'app_list' || ctx.tool === 'ui_observe') {
     return 90_000;
   }
-  return 15_000;
+  return 45_000;
 }
 
 function inferTakeoverKind(reason: string): TakeoverKind {

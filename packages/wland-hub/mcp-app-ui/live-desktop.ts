@@ -94,6 +94,8 @@ interface FrameToolPayload {
   viewer?: ViewerGrantMeta;
 }
 
+const elShell = document.getElementById('live-shell') as HTMLDivElement;
+const elConsoleFrame = document.getElementById('console-frame') as HTMLIFrameElement;
 const elDot = document.getElementById('status-dot') as HTMLSpanElement;
 const elStatusLabel = document.getElementById('status-label') as HTMLSpanElement;
 const elSubLabel = document.getElementById('sub-label') as HTMLSpanElement;
@@ -193,6 +195,112 @@ let elapsedTickTimer: number | null = null;
 let lastScreenIntentAt = 0;
 let hostLocale = '';
 let launchingQuickApp: string | null = null;
+let embedState: 'idle' | 'loading' | 'ready' | 'failed' = 'idle';
+let embeddedOrigin = '';
+let embedFallbackTimer: number | null = null;
+let embedRetryCount = 0;
+
+function clearEmbedTimer(): void {
+  if (embedFallbackTimer !== null) {
+    window.clearTimeout(embedFallbackTimer);
+    embedFallbackTimer = null;
+  }
+}
+
+function postHostContextToConsole(): void {
+  if (embedState !== 'ready' || !elConsoleFrame.contentWindow) return;
+  try {
+    elConsoleFrame.contentWindow.postMessage(
+      {
+        type: 'hi0-mcp-host-context',
+        theme: currentTheme,
+        locale: resolveUiLocale(),
+      },
+      embeddedOrigin || '*',
+    );
+  } catch {
+    // Ignore cross-origin postMessage errors while frame is navigating
+  }
+}
+
+function mountEmbeddedSpaceConsole(grant: ViewerGrantMeta): boolean {
+  if (embedState === 'failed') return false;
+  if (!grant.httpUrl || !grant.token) return false;
+  const cleanHttp = grant.httpUrl.replace(/\/+$/, '');
+  if (embedState === 'ready' && embeddedOrigin === cleanHttp) {
+    postHostContextToConsole();
+    return true;
+  }
+  if (embedState === 'loading' && embeddedOrigin === cleanHttp) {
+    return true;
+  }
+  embeddedOrigin = cleanHttp;
+  embedState = 'loading';
+  elShell.classList.add('is-embed-loading');
+  const params = new URLSearchParams({
+    embed: '1',
+    mcp: '1',
+    token: grant.token,
+    theme: currentTheme,
+    locale: resolveUiLocale(),
+  });
+  const targetUrl = `${cleanHttp}/embed-desktop?${params.toString()}`;
+  clearEmbedTimer();
+  elConsoleFrame.src = targetUrl;
+  embedFallbackTimer = window.setTimeout(() => {
+    embedFallbackTimer = null;
+    if (embedState === 'ready') return;
+    if (embedRetryCount < 1 && canCallServerTools) {
+      embedRetryCount += 1;
+      embedState = 'idle';
+      embeddedOrigin = '';
+      void refreshViewerGrant(true).then((refreshed) => {
+        if (!refreshed && embedState !== 'ready') {
+          embedState = 'failed';
+          elShell.classList.remove('is-embed-loading', 'is-embedded');
+          elConsoleFrame.removeAttribute('src');
+          if (currentGrant?.wsUrl && currentGrant?.token) {
+            connectWebSocket(currentGrant);
+          } else {
+            startPollingFallback();
+          }
+        }
+      });
+      return;
+    }
+    embedState = 'failed';
+    elShell.classList.remove('is-embed-loading', 'is-embedded');
+    elConsoleFrame.removeAttribute('src');
+    if (currentGrant?.wsUrl && currentGrant?.token) {
+      connectWebSocket(currentGrant);
+    } else {
+      startPollingFallback();
+    }
+  }, 3_500);
+  return true;
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('message', (ev: MessageEvent) => {
+    if (ev.source !== elConsoleFrame.contentWindow) return;
+    const msg = ev.data as { type?: unknown; url?: unknown } | null;
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'hi0-mcp-console-ready') {
+      clearEmbedTimer();
+      embedState = 'ready';
+      embedRetryCount = 0;
+      elShell.classList.remove('is-embed-loading');
+      elShell.classList.add('is-embedded');
+      closeWebSocket();
+      stopPolling();
+      postHostContextToConsole();
+      return;
+    }
+    if (msg.type === 'hi0-mcp-open-url' && typeof msg.url === 'string' && canOpenLinks) {
+      void app.openLink({ url: msg.url });
+    }
+  });
+}
 
 function resolveUiLocale(): 'zh-Hans' | 'en' {
   const candidates = [
@@ -273,6 +381,7 @@ if (typeof window !== 'undefined' && window.matchMedia) {
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'theme', theme: currentTheme }));
       }
+      postHostContextToConsole();
       renderAgentCursor(false);
     }
   });
@@ -295,12 +404,14 @@ function applyHostContext(hostCtx: McpUiHostContext | undefined): void {
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'theme', theme: currentTheme }));
       }
+      postHostContextToConsole();
       renderAgentCursor(false);
     }
   }
   if (hostCtx.styles?.variables) {
     applyHostStyleVariables(hostCtx.styles.variables);
   }
+  postHostContextToConsole();
   renderChrome();
 }
 
@@ -323,6 +434,7 @@ function resolveCursorAccent(rawColor?: string): string {
 }
 
 function hideAgentCursor(): void {
+  activeCursor = null;
   elCursor.classList.remove('visible');
   elTargetBox.classList.remove('visible');
   if (cursorFadeTimer !== null) {
@@ -364,7 +476,12 @@ function spawnClickRipple(px: number, py: number): void {
 }
 
 function renderAgentCursor(triggerRipple = false): void {
-  if (!hasFrame || isInteractive() || !activeCursor) {
+  if (
+    !hasFrame ||
+    isInteractive() ||
+    !activeCursor ||
+    Date.now() - activeCursor.at > CURSOR_FADE_MS
+  ) {
     elOverlay.style.display = 'none';
     hideAgentCursor();
     return;
@@ -411,7 +528,11 @@ function renderAgentCursor(triggerRipple = false): void {
   elCursor.style.transform = `translate3d(${Math.round(clampedX)}px, ${Math.round(clampedY)}px, 0)`;
   elCursor.classList.add('visible');
 
-  if (activeCursor.width > 8 && activeCursor.height > 8) {
+  if (
+    activeCursor.width > 8 &&
+    activeCursor.height > 8 &&
+    activeCursor.kind.toLowerCase() !== 'move'
+  ) {
     const bx = (activeCursor.x - activeCursor.width * 0.5 - frameOffsetX) * box.scale;
     const by = (activeCursor.y - activeCursor.height * 0.5 - frameOffsetY) * box.scale;
     const bw = activeCursor.width * box.scale;
@@ -1085,6 +1206,9 @@ function adoptGrant(grant: ViewerGrantMeta | null | undefined): void {
     };
   }
   renderChrome();
+  if (mountEmbeddedSpaceConsole(currentGrant)) {
+    return;
+  }
   const wsAlive = Boolean(ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING));
   if (currentGrant.wsUrl && currentGrant.token && (changed || !wsAlive)) {
     connectWebSocket(currentGrant);
@@ -1459,16 +1583,20 @@ async function bootstrap(): Promise<void> {
     renderChrome();
 
     window.setTimeout(async () => {
+      if (embedState === 'ready' || embedState === 'loading') return;
       if (transportMode !== 'idle' || !canCallServerTools) return;
+      if (currentGrant?.httpUrl && currentGrant?.token && mountEmbeddedSpaceConsole(currentGrant)) {
+        return;
+      }
       if (currentGrant?.wsUrl && currentGrant?.token) {
         connectWebSocket(currentGrant);
         return;
       }
       const refreshed = await refreshViewerGrant(true);
-      if (!refreshed && transportMode === 'idle') {
+      if (!refreshed && embedState !== 'ready' && embedState !== 'loading' && transportMode === 'idle') {
         startPollingFallback();
       }
-    }, 200);
+    }, 120);
   } catch {
     renderChrome();
   }
@@ -1480,8 +1608,15 @@ if (typeof document !== 'undefined') {
       stopPolling();
       return;
     }
+    if (embedState === 'ready' || embedState === 'loading') {
+      postHostContextToConsole();
+      return;
+    }
     const wsAlive = Boolean(ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING));
     if (!wsAlive) {
+      if (currentGrant?.httpUrl && currentGrant?.token && mountEmbeddedSpaceConsole(currentGrant)) {
+        return;
+      }
       if (currentGrant?.wsUrl && currentGrant?.token) {
         connectWebSocket(currentGrant);
       } else {

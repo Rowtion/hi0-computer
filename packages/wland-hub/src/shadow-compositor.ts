@@ -1233,7 +1233,7 @@ export class ShadowCompositor {
     if (!win || win.minimized || win.hidden) return null;
     const now = Date.now();
     const cached = this.windowPreviewCache.get(windowKey);
-    if (cached && (cached.seq === this.commitSeq || now - cached.at < 260)) {
+    if (cached && (cached.seq === this.commitSeq || now - cached.at < 80)) {
       return cached.png;
     }
     try {

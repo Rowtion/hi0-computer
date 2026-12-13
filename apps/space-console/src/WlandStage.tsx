@@ -77,6 +77,7 @@ export interface StageBootstrapIssue {
 export interface WlandStageProps {
   waylandReady: boolean;
   controlState: ControlState;
+  clientId?: string;
   bootstrapIssue?: StageBootstrapIssue | null;
   retryingBootstrap?: boolean;
   onRetryBootstrap?: () => void;
@@ -1075,6 +1076,7 @@ function syncAllWindows(
 export function WlandStage({
   waylandReady,
   controlState,
+  clientId = 'local-console',
   bootstrapIssue = null,
   retryingBootstrap = false,
   onRetryBootstrap,
@@ -1825,7 +1827,7 @@ export function WlandStage({
       void pullStage();
     };
     void pullStage();
-    const id = window.setInterval(() => void pullStage(), 220);
+    const id = window.setInterval(() => void pullStage(), 110);
     return () => {
       cancelled = true;
       pullAgentStageRef.current = null;
@@ -2169,7 +2171,7 @@ export function WlandStage({
     };
 
     const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const wsUrl = `${protocol}://${window.location.host}/ws/display?clientId=local-console`;
+    const wsUrl = `${protocol}://${window.location.host}/ws/display?clientId=${encodeURIComponent(clientId)}`;
 
     const publish = (wl: Wland) => {
       if (cancelled) return;
@@ -2374,7 +2376,7 @@ export function WlandStage({
       onWindowsChangeRef.current?.([], { webgl: 0, canvas2d: 0 });
       instance?.dispose();
     };
-  }, [hasEverBeenReady, isAgentControl, reconnectTick]);
+  }, [hasEverBeenReady, isAgentControl, reconnectTick, clientId]);
 
   const snapPreviewRect = (() => {
     if (!dragSnapZone) return null;
