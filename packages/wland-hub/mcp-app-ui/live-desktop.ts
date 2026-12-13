@@ -158,6 +158,9 @@ let wsConnectTimer: number | null = null;
 let wsReconnectTimer: number | null = null;
 let pollTimer: number | null = null;
 let pollInFlight = false;
+let grantRefreshInFlight: Promise<boolean> | null = null;
+let grantRefreshCooldownUntil = 0;
+let grantRefreshFailures = 0;
 let lastCommitSeq = -1;
 let frameWidth = 0;
 let frameHeight = 0;
@@ -840,31 +843,82 @@ function closeWebSocket(): void {
   }
 }
 
+async function refreshViewerGrant(force = false): Promise<boolean> {
+  if (!canCallServerTools) return false;
+  if (typeof document !== 'undefined' && document.hidden) return false;
+  const now = Date.now();
+  if (!force && now < grantRefreshCooldownUntil) return false;
+  if (grantRefreshInFlight) return grantRefreshInFlight;
+  grantRefreshInFlight = (async () => {
+    try {
+      const res = await app.callServerTool({
+        name: 'hi0_execute',
+        arguments: {},
+      });
+      const payload = extractFramePayload(res);
+      if (payload?.state) mergeState(payload.state);
+      if (payload?.viewer?.token && payload.viewer.wsUrl) {
+        grantRefreshFailures = 0;
+        grantRefreshCooldownUntil = Date.now() + 2_000;
+        adoptGrant(payload.viewer);
+        return true;
+      }
+    } catch {
+      // Back off gently when host or Hub is restarting
+    }
+    grantRefreshFailures = Math.min(grantRefreshFailures + 1, 4);
+    const backoffMs = Math.min(15_000, 2_000 * Math.pow(2, grantRefreshFailures - 1));
+    grantRefreshCooldownUntil = Date.now() + backoffMs;
+    return false;
+  })().finally(() => {
+    grantRefreshInFlight = null;
+  });
+  return grantRefreshInFlight;
+}
+
 function startPollingFallback(): void {
   if (!canCallServerTools) return;
   transportMode = 'poll';
   stopPolling();
   const schedule = (delayMs: number) => {
     stopPolling();
+    if (typeof document !== 'undefined' && document.hidden) return;
     pollTimer = window.setTimeout(() => {
       void pollOnce();
     }, delayMs);
   };
   const pollOnce = async () => {
     if (transportMode !== 'poll' || pollInFlight) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
     pollInFlight = true;
     let changed = false;
     try {
+      if (!currentGrant?.token) {
+        const refreshed = await refreshViewerGrant();
+        if (refreshed || transportMode !== 'poll') return;
+        return;
+      }
       const res = await app.callServerTool({
         name: 'hi0_app_frame',
         arguments: {
           sinceSeq: lastCommitSeq,
-          quality: 78,
+          quality: 74,
           theme: currentTheme,
+          viewerToken: currentGrant.token,
           ...(selectedWindowId ? { windowId: selectedWindowId } : {}),
         },
       });
+      const resObj = res as { isError?: boolean } | null | undefined;
       const payload = extractFramePayload(res);
+      const errText =
+        payload && typeof (payload as { error?: unknown }).error === 'string'
+          ? String((payload as { error?: unknown }).error)
+          : '';
+      if (resObj?.isError || /INVALID_VIEWER_TOKEN/i.test(errText)) {
+        const refreshed = await refreshViewerGrant();
+        if (refreshed || transportMode !== 'poll') return;
+        return;
+      }
       if (payload) {
         if (payload.viewer) adoptGrant(payload.viewer);
         if (payload.state) mergeState(payload.state);
@@ -893,7 +947,7 @@ function startPollingFallback(): void {
       pollInFlight = false;
       if (transportMode === 'poll') {
         schedule(
-          changed || isInteractive() || currentState.liveActivity?.status === 'running' ? 220 : 800,
+          changed || isInteractive() || currentState.liveActivity?.status === 'running' ? 420 : 1500,
         );
       }
     }
@@ -976,26 +1030,40 @@ function connectWebSocket(grant: ViewerGrantMeta): void {
     };
 
     socket.onerror = () => {
-      if (!opened) {
-        closeWebSocket();
-        startPollingFallback();
-      }
+      // Let onclose handle unified reconnect / grant refresh cleanly
     };
 
     socket.onclose = () => {
       if (ws !== socket) return;
       ws = null;
+      if (wsConnectTimer !== null) {
+        window.clearTimeout(wsConnectTimer);
+        wsConnectTimer = null;
+      }
+      transportMode = 'idle';
+      if (typeof document !== 'undefined' && document.hidden) {
+        return;
+      }
       if (!opened) {
-        startPollingFallback();
+        // Stale token after Hub restart -> request a fresh scoped grant before degrading to poll
+        void refreshViewerGrant().then((refreshed) => {
+          if (!refreshed && transportMode === 'idle') {
+            startPollingFallback();
+          }
+        });
         return;
       }
       wsReconnectTimer = window.setTimeout(() => {
+        wsReconnectTimer = null;
+        if (typeof document !== 'undefined' && document.hidden) return;
         if (currentGrant?.wsUrl && currentGrant?.token) {
           connectWebSocket(currentGrant);
         } else {
-          startPollingFallback();
+          void refreshViewerGrant().then((refreshed) => {
+            if (!refreshed && transportMode === 'idle') startPollingFallback();
+          });
         }
-      }, 1500);
+      }, 1200);
     };
   } catch {
     startPollingFallback();
@@ -1017,7 +1085,8 @@ function adoptGrant(grant: ViewerGrantMeta | null | undefined): void {
     };
   }
   renderChrome();
-  if (changed && currentGrant.wsUrl && currentGrant.token && transportMode !== 'ws') {
+  const wsAlive = Boolean(ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING));
+  if (currentGrant.wsUrl && currentGrant.token && (changed || !wsAlive)) {
     connectWebSocket(currentGrant);
   }
 }
@@ -1391,38 +1460,35 @@ async function bootstrap(): Promise<void> {
 
     window.setTimeout(async () => {
       if (transportMode !== 'idle' || !canCallServerTools) return;
-      try {
-        const res = await app.callServerTool({
-          name: 'hi0_app_frame',
-          arguments: { sinceSeq: -1, quality: 78, theme: currentTheme },
-        });
-        const payload = extractFramePayload(res);
-        if (payload?.state) mergeState(payload.state);
-        if (payload?.viewer) adoptGrant(payload.viewer);
-        if (typeof payload?.commitSeq === 'number') lastCommitSeq = payload.commitSeq;
-        if (typeof payload?.offsetX === 'number') frameOffsetX = payload.offsetX;
-        if (typeof payload?.offsetY === 'number') frameOffsetY = payload.offsetY;
-        if (typeof payload?.windowId === 'string') activeWindowId = payload.windowId;
-        if (typeof payload?.dataBase64 === 'string' && payload.dataBase64.length > 0) {
-          await renderBlobFrame(
-            base64ToBlob(payload.dataBase64, payload.mimeType || 'image/jpeg'),
-          );
-        }
-        renderChrome();
-        if (transportMode === 'idle') {
-          if (currentGrant?.wsUrl && currentGrant?.token) {
-            connectWebSocket(currentGrant);
-          } else {
-            startPollingFallback();
-          }
-        }
-      } catch {
-        // Leave clean empty state if server unreachable
+      if (currentGrant?.wsUrl && currentGrant?.token) {
+        connectWebSocket(currentGrant);
+        return;
+      }
+      const refreshed = await refreshViewerGrant(true);
+      if (!refreshed && transportMode === 'idle') {
+        startPollingFallback();
       }
     }, 200);
   } catch {
     renderChrome();
   }
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopPolling();
+      return;
+    }
+    const wsAlive = Boolean(ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING));
+    if (!wsAlive) {
+      if (currentGrant?.wsUrl && currentGrant?.token) {
+        connectWebSocket(currentGrant);
+      } else {
+        void refreshViewerGrant(true);
+      }
+    }
+  });
 }
 
 void bootstrap();

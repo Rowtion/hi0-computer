@@ -38,11 +38,54 @@ class _StudioNamespace:
         with open(script_path, "w", encoding="utf-8") as f:
             f.write(script_code)
 
-        _hi0_subprocess.run(["pkill", "-f", script_path], check=False)
-        time.sleep(0.2)
+        def _kill_proc_tree(_pid, _sig):
+            if not isinstance(_pid, int) or _pid <= 1 or _pid == os.getpid():
+                return
+            try:
+                _pgid = os.getpgid(_pid)
+                if _pgid > 1 and _pgid != os.getpgrp():
+                    os.killpg(_pgid, _sig)
+                    return
+            except Exception:
+                pass
+            try:
+                os.kill(_pid, _sig)
+            except Exception:
+                pass
+
+        def _kill_matching_scripts(_script_path):
+            if not _script_path:
+                return
+            _my_pid = os.getpid()
+            _my_pgrp = os.getpgrp()
+            _matched = []
+            try:
+                for _e in os.listdir("/proc"):
+                    if not _e.isdigit():
+                        continue
+                    _p = int(_e)
+                    if _p <= 1 or _p == _my_pid:
+                        continue
+                    try:
+                        with open(f"/proc/{_p}/cmdline", "rb") as _cf:
+                            _cmd = _cf.read().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+                        if _script_path in _cmd:
+                            _matched.append(_p)
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+            for _p in _matched:
+                _kill_proc_tree(_p, 15)
+            if _matched:
+                time.sleep(0.25)
+                for _p in _matched:
+                    _kill_proc_tree(_p, 9)
+
+        _kill_matching_scripts(script_path)
 
         # Enforce container-side LRU cap (max 3 concurrent studio backends) and evict any stale
-        # studio previously bound to the exact same port!
+        # studio previously bound to the exact same port (killing full process group incl. workers!).
         reg_path = "/tmp/hi0-studios-registry.json"
         reg = {}
         try:
@@ -51,25 +94,29 @@ class _StudioNamespace:
                     reg = json.load(rf) or {}
         except Exception:
             reg = {}
+        # Drop entries whose process already exited so LRU only counts live backends
+        for _k, _v in list(reg.items()):
+            if not isinstance(_v, dict):
+                reg.pop(_k, None)
+                continue
+            _pid = _v.get("pid")
+            if isinstance(_pid, int) and _pid > 1 and not os.path.exists(f"/proc/{_pid}"):
+                reg.pop(_k, None)
         for _k, _v in list(reg.items()):
             if isinstance(_v, dict) and int(_v.get("port") or 0) == port_i:
-                _sp = _v.get("scriptPath")
-                if _sp:
-                    _hi0_subprocess.run(["pkill", "-f", str(_sp)], check=False)
-                _pid = _v.get("pid")
-                if isinstance(_pid, int) and _pid > 1:
-                    try:
-                        os.kill(_pid, 15)
-                    except Exception:
-                        pass
+                _kill_matching_scripts(_v.get("scriptPath"))
+                _kill_proc_tree(_v.get("pgid") or _v.get("pid"), 15)
+                time.sleep(0.15)
+                _kill_proc_tree(_v.get("pgid") or _v.get("pid"), 9)
                 reg.pop(_k, None)
         reg = {k: v for k, v in reg.items() if isinstance(v, dict) and v.get("scriptPath") != script_path}
         while len(reg) >= 3:
             oldest_k = min(reg.keys(), key=lambda k: float(reg[k].get("ts") or 0))
             victim = reg.pop(oldest_k, None) or {}
-            v_sp = victim.get("scriptPath")
-            if v_sp:
-                _hi0_subprocess.run(["pkill", "-f", str(v_sp)], check=False)
+            _kill_matching_scripts(victim.get("scriptPath"))
+            _kill_proc_tree(victim.get("pgid") or victim.get("pid"), 15)
+            time.sleep(0.15)
+            _kill_proc_tree(victim.get("pgid") or victim.get("pid"), 9)
 
         # Pure-Python /proc/net/tcp port-owner eviction so unregistered stale servers on port_i
         # can NEVER hijack health checks and serve the wrong Studio!
@@ -152,7 +199,13 @@ class _StudioNamespace:
                 start_new_session=True,
             )
 
-        reg[safe] = {"port": port_i, "scriptPath": script_path, "pid": proc.pid, "ts": time.time()}
+        reg[safe] = {
+            "port": port_i,
+            "scriptPath": script_path,
+            "pid": proc.pid,
+            "pgid": proc.pid,
+            "ts": time.time(),
+        }
         try:
             with open(reg_path, "w", encoding="utf-8") as wf:
                 json.dump(reg, wf)

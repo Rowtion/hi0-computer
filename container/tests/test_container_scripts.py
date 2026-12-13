@@ -89,7 +89,11 @@ class TestContainerScriptsAndCanvas(unittest.TestCase):
             "/home/guiuser/.local",
         ):
             self.assertRegex(text, rf"chmod -R go-w[^\n]*{re.escape(bin_dir)}")
-        self.assertRegex(text, r"exec su -s /bin/sh guiuser -c '\s*set -eu\s+umask 0022\b")
+        self.assertRegex(
+            text,
+            r"(?:exec su -s /bin/sh guiuser -c '|<<'HI0_GUI_SESSION_EOF')\s*set -eu\s+umask 0022\b",
+        )
+        self.assertIn("chmod 0755 /run/hi0-gui-session.sh", text)
 
         with open(INSTALL_APP_SH, "r", encoding="utf-8") as f:
             install_text = f.read()
@@ -240,6 +244,15 @@ class TestContainerScriptsAndCanvas(unittest.TestCase):
             content = f.read()
         self.assertIn("COPY guest_launcher.py /usr/local/lib/hi0/guest_launcher.py", content)
         self.assertIn("COPY hi0_guest /usr/local/lib/hi0/hi0_guest", content)
+
+    def test_entrypoint_wraps_session_with_pid1_zombie_reaper(self) -> None:
+        entrypoint_path = os.path.join(CONTAINER_DIR, "entrypoint.sh")
+        res = subprocess.run(["sh", "-n", entrypoint_path], capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, f"entrypoint.sh syntax check failed: {res.stderr}")
+        with open(entrypoint_path, "r", encoding="utf-8") as f:
+            script = f.read()
+        self.assertIn("os.waitpid(-1, 0)", script)
+        self.assertIn("/run/hi0-gui-session.sh", script)
 
 
 if __name__ == "__main__":

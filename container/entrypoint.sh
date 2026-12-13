@@ -484,81 +484,111 @@ if [ -f /opt/hi0-apps/capabilities.json ] && [ -x /usr/local/sbin/hi0-capability
   ) >/tmp/hi0-capability-replay.log 2>&1 &
 fi
 
-exec su -s /bin/sh guiuser -c '
+cat >/run/hi0-gui-session.sh <<'HI0_GUI_SESSION_EOF'
+set -eu
+umask 0022
+export HOME=/home/guiuser
+export PATH="/opt/hi0-apps/user/bin:/opt/hi0-apps/user/python/bin:/opt/hi0-apps/user/npm-global/bin:/opt/hi0-apps/user/pnpm:/opt/hi0-apps/user/bun/bin:/opt/hi0-apps/user/cargo/bin:/opt/hi0-apps/user/go/bin:/opt/hi0-apps/user/mise/shims:/home/guiuser/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/games"
+export CARGO_HOME=/opt/hi0-apps/user/cargo
+export RUSTUP_HOME=/opt/hi0-apps/user/rustup
+export GOPATH=/opt/hi0-apps/user/go
+export GOMODCACHE=/opt/hi0-apps/user/go/pkg/mod
+export PNPM_HOME=/opt/hi0-apps/user/pnpm
+export MISE_DATA_DIR=/opt/hi0-apps/user/mise
+export XDG_CONFIG_HOME=/home/guiuser/.config
+export XDG_RUNTIME_DIR=/run/hi0-gui
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=GNOME
+export XDG_SESSION_DESKTOP=gnome
+export DESKTOP_SESSION=gnome
+export WAYLAND_DISPLAY=wayland-0
+export LANG=C.UTF-8
+export LC_ALL=C.UTF-8
+export GTK_A11Y=atspi
+export GTK_MODULES=gail:atk-bridge
+export NO_AT_BRIDGE=0
+export QT_ACCESSIBILITY=1
+export QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1
+export ACCESSIBILITY_ENABLED=1
+export MOZ_ENABLE_WAYLAND=1
+export GDK_BACKEND=wayland
+export GSK_RENDERER=cairo
+export ADW_DISABLE_PORTAL=1
+export ELECTRON_OZONE_PLATFORM_HINT=auto
+export APPIMAGE_EXTRACT_AND_RUN=1
+export QT_QPA_PLATFORM=wayland
+export SDL_VIDEODRIVER=wayland
+
+exec dbus-run-session -- sh -c '
   set -eu
-  umask 0022
-  export HOME=/home/guiuser
-  export PATH="/opt/hi0-apps/user/bin:/opt/hi0-apps/user/python/bin:/opt/hi0-apps/user/npm-global/bin:/opt/hi0-apps/user/pnpm:/opt/hi0-apps/user/bun/bin:/opt/hi0-apps/user/cargo/bin:/opt/hi0-apps/user/go/bin:/opt/hi0-apps/user/mise/shims:/home/guiuser/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/games"
-  export CARGO_HOME=/opt/hi0-apps/user/cargo
-  export RUSTUP_HOME=/opt/hi0-apps/user/rustup
-  export GOPATH=/opt/hi0-apps/user/go
-  export GOMODCACHE=/opt/hi0-apps/user/go/pkg/mod
-  export PNPM_HOME=/opt/hi0-apps/user/pnpm
-  export MISE_DATA_DIR=/opt/hi0-apps/user/mise
-  export XDG_CONFIG_HOME=/home/guiuser/.config
-  export XDG_RUNTIME_DIR=/run/hi0-gui
-  export XDG_SESSION_TYPE=wayland
-  export XDG_CURRENT_DESKTOP=GNOME
-  export XDG_SESSION_DESKTOP=gnome
-  export DESKTOP_SESSION=gnome
-  export WAYLAND_DISPLAY=wayland-0
-  export LANG=C.UTF-8
-  export LC_ALL=C.UTF-8
-  export GTK_A11Y=atspi
-  export GTK_MODULES=gail:atk-bridge
-  export NO_AT_BRIDGE=0
-  export QT_ACCESSIBILITY=1
-  export QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1
-  export ACCESSIBILITY_ENABLED=1
-  export MOZ_ENABLE_WAYLAND=1
-  export GDK_BACKEND=wayland
-  export GSK_RENDERER=cairo
-  export ADW_DISABLE_PORTAL=1
-  export ELECTRON_OZONE_PLATFORM_HINT=auto
-  export APPIMAGE_EXTRACT_AND_RUN=1
-  export QT_QPA_PLATFORM=wayland
-  export SDL_VIDEODRIVER=wayland
-
-  exec dbus-run-session -- sh -c '\''
-    set -eu
-    if command -v gsettings >/dev/null 2>&1; then
-      gsettings set org.gnome.desktop.interface color-scheme prefer-dark >/dev/null 2>&1 || true
-      gsettings set org.gnome.desktop.interface toolkit-accessibility true >/dev/null 2>&1 || true
-      gsettings set org.gnome.desktop.interface accent-color blue >/dev/null 2>&1 || true
-      gsettings set org.gnome.desktop.interface font-name "Inter 10" >/dev/null 2>&1 || true
-      gsettings set org.gnome.desktop.interface document-font-name "Inter 10.5" >/dev/null 2>&1 || true
-      gsettings set org.gnome.desktop.interface monospace-font-name "JetBrains Mono 10" >/dev/null 2>&1 || true
-      gsettings set org.gnome.desktop.interface font-antialiasing grayscale >/dev/null 2>&1 || true
-      gsettings set org.gnome.desktop.interface font-hinting slight >/dev/null 2>&1 || true
-      gsettings set org.gnome.desktop.wm.preferences button-layout ":" >/dev/null 2>&1 || true
+  if command -v gsettings >/dev/null 2>&1; then
+    gsettings set org.gnome.desktop.interface color-scheme prefer-dark >/dev/null 2>&1 || true
+    gsettings set org.gnome.desktop.interface toolkit-accessibility true >/dev/null 2>&1 || true
+    gsettings set org.gnome.desktop.interface accent-color blue >/dev/null 2>&1 || true
+    gsettings set org.gnome.desktop.interface font-name "Inter 10" >/dev/null 2>&1 || true
+    gsettings set org.gnome.desktop.interface document-font-name "Inter 10.5" >/dev/null 2>&1 || true
+    gsettings set org.gnome.desktop.interface monospace-font-name "JetBrains Mono 10" >/dev/null 2>&1 || true
+    gsettings set org.gnome.desktop.interface font-antialiasing grayscale >/dev/null 2>&1 || true
+    gsettings set org.gnome.desktop.interface font-hinting slight >/dev/null 2>&1 || true
+    gsettings set org.gnome.desktop.wm.preferences button-layout ":" >/dev/null 2>&1 || true
+  fi
+  if [ -x /usr/libexec/at-spi-bus-launcher ]; then
+    /usr/libexec/at-spi-bus-launcher --launch-immediately >/tmp/hi0-atspi.log 2>&1 &
+    sleep 0.2
+    dbus-send --session --dest=org.a11y.Bus --print-reply /org/a11y/bus org.freedesktop.DBus.Properties.Set string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
+    dbus-send --session --dest=org.a11y.Bus --print-reply /org/a11y/bus org.freedesktop.DBus.Properties.Set string:org.a11y.Status string:ScreenReaderEnabled variant:boolean:true >/dev/null 2>&1 || true
+  fi
+  if [ -x /usr/libexec/xdg-desktop-portal ]; then
+    /usr/libexec/xdg-desktop-portal >/tmp/hi0-portal.log 2>&1 &
+  fi
+  if command -v pulseaudio >/dev/null 2>&1; then
+    pulseaudio --start --exit-idle-time=-1 --disallow-exit --log-target=file:/tmp/hi0-pulse.log >/dev/null 2>&1 || true
+    if command -v pactl >/dev/null 2>&1; then
+      pactl list short sinks 2>/dev/null | grep -q hi0_dummy || pactl load-module module-null-sink sink_name=hi0_dummy sink_properties=device.description=Hi0_Dummy_Audio >/dev/null 2>&1 || true
+      pactl set-default-sink hi0_dummy >/dev/null 2>&1 || true
     fi
-    if [ -x /usr/libexec/at-spi-bus-launcher ]; then
-      /usr/libexec/at-spi-bus-launcher --launch-immediately >/tmp/hi0-atspi.log 2>&1 &
-      sleep 0.2
-      dbus-send --session --dest=org.a11y.Bus --print-reply /org/a11y/bus org.freedesktop.DBus.Properties.Set string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
-      dbus-send --session --dest=org.a11y.Bus --print-reply /org/a11y/bus org.freedesktop.DBus.Properties.Set string:org.a11y.Status string:ScreenReaderEnabled variant:boolean:true >/dev/null 2>&1 || true
-    fi
-    if [ -x /usr/libexec/xdg-desktop-portal ]; then
-      /usr/libexec/xdg-desktop-portal >/tmp/hi0-portal.log 2>&1 &
-    fi
-    if command -v pulseaudio >/dev/null 2>&1; then
-      pulseaudio --start --exit-idle-time=-1 --disallow-exit --log-target=file:/tmp/hi0-pulse.log >/dev/null 2>&1 || true
-      if command -v pactl >/dev/null 2>&1; then
-        pactl list short sinks 2>/dev/null | grep -q hi0_dummy || pactl load-module module-null-sink sink_name=hi0_dummy sink_properties=device.description=Hi0_Dummy_Audio >/dev/null 2>&1 || true
-        pactl set-default-sink hi0_dummy >/dev/null 2>&1 || true
-      fi
-    fi
+  fi
 
-    wlandr --profile session --lodpi --host 0.0.0.0 --port "${HI0_DISPLAY_PORT:-48080}" --display wayland-0 --xwayland off >/tmp/hi0-wlandr.log 2>&1 &
+  wlandr --profile session --lodpi --host 0.0.0.0 --port "${HI0_DISPLAY_PORT:-48080}" --display wayland-0 --xwayland off >/tmp/hi0-wlandr.log 2>&1 &
 
-    i=0
-    while [ ! -S /run/hi0-gui/wayland-0 ] && [ "$i" -lt 100 ]; do
-      sleep 0.1
-      i=$((i + 1))
-    done
+  i=0
+  while [ ! -S /run/hi0-gui/wayland-0 ] && [ "$i" -lt 100 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
 
-    rm -f /var/lib/hi0-browser-profile/SingletonLock /var/lib/hi0-browser-profile/SingletonSocket /var/lib/hi0-browser-profile/SingletonCookie
+  rm -f /var/lib/hi0-browser-profile/SingletonLock /var/lib/hi0-browser-profile/SingletonSocket /var/lib/hi0-browser-profile/SingletonCookie
 
-    exec env HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_URL="http://127.0.0.1:${HI0_LAUNCHER_PORT:-48081}" HI0_GPU="${HI0_GPU:-auto}" HI0_CHROMIUM_GPU="${HI0_CHROMIUM_GPU:-1}" HI0_CHROMIUM_LODPI="${HI0_CHROMIUM_LODPI:-auto}" python3 /usr/local/lib/hi0/guest_launcher.py
-  '\''
+  exec env HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_URL="http://127.0.0.1:${HI0_LAUNCHER_PORT:-48081}" HI0_GPU="${HI0_GPU:-auto}" HI0_CHROMIUM_GPU="${HI0_CHROMIUM_GPU:-1}" HI0_CHROMIUM_LODPI="${HI0_CHROMIUM_LODPI:-auto}" python3 /usr/local/lib/hi0/guest_launcher.py
+'
+HI0_GUI_SESSION_EOF
+chmod 0755 /run/hi0-gui-session.sh
+
+# Reap all reparented orphan/zombie processes cleanly as PID 1 (plain `su` leaks zombies forever)
+if command -v tini >/dev/null 2>&1; then
+  exec tini -s -- su -s /bin/sh guiuser -c 'exec /bin/sh /run/hi0-gui-session.sh'
+fi
+
+exec python3 -c '
+import os, signal, subprocess, sys
+child = subprocess.Popen(["su", "-s", "/bin/sh", "guiuser", "-c", "exec /bin/sh /run/hi0-gui-session.sh"])
+def _forward(sig, _frame):
+    try:
+        child.send_signal(sig)
+    except OSError:
+        pass
+for _s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(_s, _forward)
+exit_code = 0
+while True:
+    try:
+        pid, status = os.waitpid(-1, 0)
+    except InterruptedError:
+        continue
+    except ChildProcessError:
+        break
+    if pid == child.pid:
+        exit_code = os.waitstatus_to_exitcode(status)
+        break
+sys.exit(exit_code)
 '

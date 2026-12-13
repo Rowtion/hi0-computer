@@ -68,7 +68,7 @@ if (typeof window !== 'undefined' && window.matchMedia) {
   });
 }
 
-const VIEWPORT_SLEEP_DELAY_MS = 120_000;
+const VIEWPORT_SLEEP_DELAY_MS = 15_000;
 
 function withInitialThemeParam(rawUrl: string, theme: 'dark' | 'light'): string {
   const sep = rawUrl.includes('?') ? '&' : '?';
@@ -277,7 +277,7 @@ if (typeof IntersectionObserver !== 'undefined') {
   const io = new IntersectionObserver(
     (entries) => {
       const visible = entries.some((e) => e.isIntersecting);
-      if (visible) {
+      if (visible && !(typeof document !== 'undefined' && document.hidden)) {
         cancelViewportSleep();
         if (viewportAsleep && currentStudio?.hasApp && studioOnline && !userClosed && currentStudio.frameUrl) {
           viewportAsleep = false;
@@ -288,9 +288,22 @@ if (typeof IntersectionObserver !== 'undefined') {
         scheduleViewportSleep();
       }
     },
-    { threshold: 0.01, rootMargin: '320px' },
+    { threshold: 0.01, rootMargin: '160px' },
   );
   io.observe(elShell);
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      scheduleViewportSleep();
+    } else if (viewportAsleep && currentStudio?.hasApp && studioOnline && !userClosed && currentStudio.frameUrl) {
+      cancelViewportSleep();
+      viewportAsleep = false;
+      loadedUrl = '';
+      render();
+    }
+  });
 }
 
 function render(): void {

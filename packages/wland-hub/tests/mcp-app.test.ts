@@ -1611,7 +1611,12 @@ test('MCP App live viewer pushes frames immediately via ShadowCompositor.onCommi
     assert.ok(html.includes('id="idle-stage"'), 'Live desktop UI must include calm idle stage');
     assert.ok(html.includes('data-quick-app="chromium"'), 'Idle stage must include quick-launch dock');
     assert.ok(!html.includes('<html lang="en">'), 'Live desktop HTML must not hardcode lang="en" over host locale');
+    assert.ok(html.includes('visibilitychange'), 'Live desktop UI must pause hidden-tab polling');
     assert.ok(!html.includes('id="activity-card"'), 'Live desktop UI must remove stale debug activity-card');
+
+    const presentRes = readHi0McpAppResourceByUri(HI0_MCP_PRESENT_RESOURCE_URI, 'http://127.0.0.1:17799');
+    const presentHtml = presentRes?.contents?.[0]?.text ?? '';
+    assert.ok(presentHtml.includes('visibilitychange'), 'Present card must sleep hidden tabs');
 
     // Studio HTML bridge injection must include dark/light scrollbar & color-scheme hygiene CSS
     const injectedStudio = injectHi0BridgeIntoHtml(
@@ -1622,6 +1627,39 @@ test('MCP App live viewer pushes frames immediately via ShadowCompositor.onCommi
     assert.ok(injectedStudio.includes('data-hi0-frame-hygiene'));
     assert.ok(injectedStudio.includes('color-scheme:dark'));
     assert.ok(injectedStudio.includes('::-webkit-scrollbar'));
+
+    // Verify McpPresentController invokes reconcileOrphanedStudios cleanly with activePorts
+    const orphanCalls: Array<{ activePorts: number[]; idleTimeoutMs: number; maxActiveStudios: number }> = [];
+    const orphanCtrl = createMcpPresentController({
+      devPortProxy: {
+        resolveGuestBackendPort: async ({ port }) => port ?? null,
+        requestGuestJson: async () => ({ ok: true, status: 200 }),
+        requestGuestHttp: async () => ({
+          ok: true,
+          status: 200,
+          contentType: 'application/json',
+          body: Buffer.from('{"ok":true}'),
+        }),
+      },
+      grantStore: new McpPresentGrantStore(),
+      getWorkspaceDir: () => undefined,
+      getHttpOrigin: () => 'http://127.0.0.1:17799',
+      readJsonBody: async () => ({}),
+      idleTimeoutMs: 60_000,
+      maxActiveStudios: 3,
+      reconcileOrphanedStudios: async (opts) => {
+        orphanCalls.push(opts);
+        return 2;
+      },
+    });
+    try {
+      const reaped = await orphanCtrl.reconcileOrphans(true);
+      assert.equal(reaped, 2);
+      assert.equal(orphanCalls.length, 1);
+      assert.equal(orphanCalls[0]?.maxActiveStudios, 3);
+    } finally {
+      orphanCtrl.dispose();
+    }
   } finally {
     client.close();
     liveCtrl.closeAll();

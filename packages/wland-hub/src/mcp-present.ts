@@ -597,6 +597,11 @@ export interface McpPresentControllerDeps {
     getSnapshot: () => { state: string; locked?: boolean; idleYielded?: boolean };
   };
   stopStudioBackend?: (target: { port: number; scriptPath?: string }) => Promise<void>;
+  reconcileOrphanedStudios?: (opts: {
+    activePorts: number[];
+    idleTimeoutMs: number;
+    maxActiveStudios: number;
+  }) => Promise<number>;
   wakeStudioBackend?: (target: {
     port: number;
     scriptPath: string;
@@ -888,16 +893,46 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
     return stopped;
   };
 
+  let lastOrphanReconcileAt = 0;
+  const ORPHAN_RECONCILE_MIN_INTERVAL_MS = 120_000;
+
+  const reconcileOrphans = async (force = false): Promise<number> => {
+    if (!deps.reconcileOrphanedStudios || idleTimeoutMs <= 0) return 0;
+    const now = Date.now();
+    if (!force && now - lastOrphanReconcileAt < ORPHAN_RECONCILE_MIN_INTERVAL_MS) return 0;
+    lastOrphanReconcileAt = now;
+    try {
+      return await deps.reconcileOrphanedStudios({
+        activePorts: [...activeStudios.keys()],
+        idleTimeoutMs,
+        maxActiveStudios,
+      });
+    } catch {
+      return 0;
+    }
+  };
+
   const sweepTimer =
-    deps.stopStudioBackend && idleTimeoutMs > 0
+    (deps.stopStudioBackend || deps.reconcileOrphanedStudios) && idleTimeoutMs > 0
       ? setInterval(() => {
           sweepIdleStudios();
+          void reconcileOrphans(false);
         }, Math.min(60_000, Math.max(1_000, Math.floor(idleTimeoutMs / 2))))
       : null;
   sweepTimer?.unref?.();
 
+  // Reap orphaned Studio/Blender processes left over across Hub restarts once runtime settles
+  const bootReconcileTimer =
+    deps.reconcileOrphanedStudios && idleTimeoutMs > 0
+      ? setTimeout(() => {
+          void reconcileOrphans(true);
+        }, 6_000)
+      : null;
+  bootReconcileTimer?.unref?.();
+
   const dispose = (): void => {
     if (sweepTimer) clearInterval(sweepTimer);
+    if (bootReconcileTimer) clearTimeout(bootReconcileTimer);
   };
 
   const listActiveStudios = () => [...activeStudios.values()];
@@ -2392,6 +2427,7 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
   return {
     listActiveStudios,
     sweepIdleStudios,
+    reconcileOrphans,
     revokeSession,
     openStudioForConsole,
     dispose,
