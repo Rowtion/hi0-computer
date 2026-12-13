@@ -203,7 +203,7 @@ const presentStudioCss = `
 `;
 
 const html = `<!doctype html>
-<html lang="en">
+<html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -564,28 +564,97 @@ const html = `<!doctype html>
     margin-left: 2px;
   }
 
-  /* Quiet Ready State & Active Live Console Viewport (zero stale debug history box) */
+  /* Calm Matte Idle Stage & Active Live Console Viewport (zero stale debug history box) */
   .empty-state {
     position: absolute;
     inset: 0;
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 20px;
+    padding: 24px;
     pointer-events: none;
+  }
+  .idle-stage {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    max-width: 340px;
+    text-align: center;
+    pointer-events: auto;
   }
   .idle-badge {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    padding: 8px 15px;
+    gap: 7px;
+    padding: 6px 13px;
     border-radius: 999px;
     background: var(--card-bg);
     border: 1px solid var(--border);
     box-shadow: inset 0 1px 0 var(--rim);
+    color: var(--fg);
+    font-size: 12px;
+    font-weight: 560;
+    letter-spacing: -0.01em;
+  }
+  .idle-hint {
+    margin: 0;
     color: var(--fg-muted);
     font-size: 12px;
-    font-weight: 540;
+    line-height: 1.5;
+  }
+  .idle-dock {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 999px;
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    box-shadow: inset 0 1px 0 var(--rim), 0 10px 26px rgba(0, 0, 0, 0.24);
+  }
+  [data-hi0-theme="light"] .idle-dock,
+  [data-theme="light"] .idle-dock {
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.94), 0 8px 22px rgba(17, 19, 24, 0.08);
+  }
+  .idle-launch-btn {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 12px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--fg-muted);
+    font: 540 11.5px/1 var(--font);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+  .idle-launch-btn:hover:not(:disabled) {
+    background: var(--btn-bg-hover);
+    color: var(--fg);
+  }
+  .idle-launch-btn:focus-visible {
+    outline: 2px solid #3888f0;
+    outline-offset: 1px;
+  }
+  .idle-launch-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  .idle-launch-btn svg {
+    width: 13px;
+    height: 13px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.75;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex: none;
   }
   .live-console {
     display: none;
@@ -651,6 +720,18 @@ const html = `<!doctype html>
     word-break: break-word;
     max-height: 260px;
     overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(196, 226, 248, 0.16) transparent;
+  }
+  .console-stream::-webkit-scrollbar { width: 6px; height: 6px; }
+  .console-stream::-webkit-scrollbar-track { background: transparent; }
+  .console-stream::-webkit-scrollbar-thumb {
+    background: rgba(196, 226, 248, 0.16);
+    border-radius: 999px;
+  }
+  [data-hi0-theme="light"] .console-stream::-webkit-scrollbar-thumb,
+  [data-theme="light"] .console-stream::-webkit-scrollbar-thumb {
+    background: rgba(17, 19, 24, 0.16);
   }
 
   .handoff-bar {
@@ -715,7 +796,15 @@ const html = `<!doctype html>
       <span id="screen-intent-time" class="screen-intent-time" style="display:none"></span>
     </div>
     <div id="empty-state" class="empty-state">
-      <div id="idle-badge" class="idle-badge"><span class="dot dot-offline"></span><span id="empty-label">Hi0 Computer</span></div>
+      <div id="idle-stage" class="idle-stage">
+        <div id="idle-badge" class="idle-badge"><span id="idle-dot" class="dot dot-offline"></span><span id="empty-label">Hi0 Computer</span></div>
+        <p id="idle-hint" class="idle-hint"></p>
+        <div id="idle-dock" class="idle-dock" role="toolbar" aria-label="Quick launch">
+          <button class="idle-launch-btn" type="button" data-quick-app="chromium"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/></svg><span data-quick-label="chromium">Browser</span></button>
+          <button class="idle-launch-btn" type="button" data-quick-app="foot"><svg viewBox="0 0 24 24"><path d="m5 8 5 4-5 4"/><path d="M12 16h7"/></svg><span data-quick-label="foot">Terminal</span></button>
+          <button class="idle-launch-btn" type="button" data-quick-app="nautilus"><svg viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg><span data-quick-label="nautilus">Files</span></button>
+        </div>
+      </div>
       <div id="live-console" class="live-console">
         <div class="console-head">
           <div class="console-head-left">
@@ -741,30 +830,31 @@ const html = `<!doctype html>
 `;
 
 const presentHtml = `<!doctype html>
-<html lang="en">
+<html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Hi0 Studio</title>
 <style>
   :root {
-    --bg: var(--color-background-primary, #0b0e13);
-    --bar-bg: var(--color-background-secondary, #0b0e13);
-    --stage-bg: #05070a;
+    --bg: var(--color-background-primary, #111317);
+    --bar-bg: var(--color-background-secondary, #14171d);
+    --stage-bg: #0c0e12;
     --fg: var(--color-text-primary, #eaf0f7);
     --fg-muted: var(--color-text-secondary, #92a2b4);
-    --border: var(--color-border-primary, rgba(196, 226, 248, 0.08));
+    --border: var(--color-border-primary, rgba(196, 226, 248, 0.09));
     --btn-bg: rgba(196, 226, 248, 0.065);
     --btn-bg-hover: rgba(196, 226, 248, 0.12);
     --warn: #f2a63b;
     --live: #2bc268;
     --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif);
+    color-scheme: dark;
   }
   [data-hi0-theme="light"],
   [data-theme="light"] {
     --bg: var(--color-background-primary, #ffffff);
-    --bar-bg: var(--color-background-secondary, #ffffff);
-    --stage-bg: #f9f9fa;
+    --bar-bg: var(--color-background-secondary, #fafafa);
+    --stage-bg: #f7f7f9;
     --fg: var(--color-text-primary, #111318);
     --fg-muted: var(--color-text-secondary, #525866);
     --border: var(--color-border-primary, rgba(17, 19, 24, 0.085));
@@ -772,6 +862,7 @@ const presentHtml = `<!doctype html>
     --btn-bg-hover: rgba(17, 19, 24, 0.095);
     --warn: #a65d08;
     --live: #16803f;
+    color-scheme: light;
   }
   * { box-sizing: border-box; }
   html, body {

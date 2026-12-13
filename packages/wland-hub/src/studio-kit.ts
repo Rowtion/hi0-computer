@@ -1024,8 +1024,86 @@ html, body {
 .hi0-status[data-tone="ok"] { color: var(--hi0-ok); }
 .hi0-status[data-tone="err"] { color: var(--hi0-err); }
 
-/* Responsive stack for narrow inline cards */
-@media (max-width: 600px) {
+/* ---------- 4. Narrow-Column Single-Scroll Editorial Grammar (Briefings, Digests, Tables) ---------- */
+.hi0-editorial {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  background: var(--hi0-bg);
+  color: var(--hi0-fg);
+  overflow: hidden;
+}
+
+.hi0-toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 42px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--hi0-border);
+  background: var(--hi0-bg);
+}
+
+.hi0-seg-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--hi0-sunken);
+  border: 1px solid var(--hi0-border-subtle);
+}
+
+.hi0-seg-tabs button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--hi0-muted);
+  border-radius: 6px;
+  height: 24px;
+  padding: 0 9px;
+  font: 540 11.5px/1 var(--hi0-font);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.hi0-seg-tabs button:hover { color: var(--hi0-fg); }
+.hi0-seg-tabs button[aria-pressed="true"],
+.hi0-seg-tabs button.active {
+  background: var(--hi0-control);
+  color: var(--hi0-fg);
+  box-shadow: var(--hi0-control-shadow);
+}
+
+.hi0-list {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 0 18px;
+}
+
+.hi0-row {
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--hi0-border-subtle);
+  cursor: pointer;
+  transition: background-color 110ms ease;
+}
+
+.hi0-row:hover {
+  background: var(--hi0-sunken);
+}
+
+.hi0-row[data-open="true"] {
+  background: var(--hi0-sunken);
+}
+
+/* Responsive stack for narrow inline cards (~600-680px chat columns) */
+@media (max-width: 680px) {
   .hi0-studio {
     grid-template-columns: 1fr;
     grid-template-rows: minmax(250px, 1fr) auto;

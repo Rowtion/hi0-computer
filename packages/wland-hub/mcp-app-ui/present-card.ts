@@ -9,6 +9,7 @@ import {
   postBridgeCommand,
   postBridgeInit,
   renderFallbackSnapshot,
+  setStudioHostLocale,
   st,
   wireStudioIframeBridge,
   type ActiveStudioPayload,
@@ -92,6 +93,9 @@ function showToast(msg: string): void {
 
 function applyHostContext(hostCtx: McpUiHostContext | undefined): void {
   if (!hostCtx) return;
+  if (typeof hostCtx.locale === 'string' && hostCtx.locale.trim()) {
+    setStudioHostLocale(hostCtx.locale);
+  }
   if (hostCtx.theme) {
     hostThemeDriven = true;
     applyDocumentTheme(hostCtx.theme);
@@ -103,6 +107,7 @@ function applyHostContext(hostCtx: McpUiHostContext | undefined): void {
   if (hostCtx.styles?.variables) {
     applyHostStyleVariables(hostCtx.styles.variables);
   }
+  render();
 }
 
 function revealDeliverableInFinder(explicitPath?: string): void {

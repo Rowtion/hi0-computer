@@ -56,12 +56,29 @@ function basenameOf(p: string): string {
   return parts[parts.length - 1] || p;
 }
 
+let studioHostLocale = '';
+
+export function setStudioHostLocale(raw?: string | null): void {
+  const clean = (raw || '').trim();
+  if (!clean) return;
+  studioHostLocale = clean;
+  if (typeof document !== 'undefined') {
+    document.documentElement.lang = /^zh/i.test(clean) ? 'zh-Hans' : 'en';
+  }
+}
+
 export function resolveStudioUiLocale(): 'zh-Hans' | 'en' {
-  const raw =
-    (typeof document !== 'undefined' ? document.documentElement.lang : '') ||
-    (typeof navigator !== 'undefined' ? navigator.language : '') ||
-    'en';
-  return /^zh/i.test(raw.trim()) ? 'zh-Hans' : 'en';
+  const candidates = [
+    studioHostLocale,
+    typeof navigator !== 'undefined' ? navigator.language : '',
+    typeof document !== 'undefined' ? document.documentElement.lang : '',
+  ];
+  for (const raw of candidates) {
+    const clean = (raw || '').trim();
+    if (!clean) continue;
+    return /^zh/i.test(clean) ? 'zh-Hans' : 'en';
+  }
+  return 'en';
 }
 
 function isWindowsHost(): boolean {

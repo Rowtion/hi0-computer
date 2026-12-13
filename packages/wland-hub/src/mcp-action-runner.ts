@@ -123,6 +123,7 @@ export function createMcpActionRunner(deps: {
     label?: string;
   }) => void;
   onAgentPhaseLabel?: (label: string, agentName?: string, agentColor?: string) => void;
+  getLiveViewerCount?: () => number;
 }) {
   let actionSeq = 0;
   let cachedBootApps: { at: number; apps: GuestAppInfo[] } | null = null;
@@ -865,6 +866,7 @@ export function createMcpActionRunner(deps: {
                 allowedDomains: egressPolicy.allowedDomains,
               },
               vmReady: appListRes.ok,
+              liveViewerOpen: (deps.getLiveViewerCount?.() ?? 0) > 0,
               ...(!appListRes.ok && appListRes.error?.message
                 ? { vmNote: appListRes.error.message }
                 : {}),

@@ -203,7 +203,7 @@ export const HI0_PRESENT_TOOL_DEFINITION = {
   name: HI0_MCP_PRESENT_TOOL_NAME,
   title: 'Hi0 Studio App',
   description:
-    'Present a deliverable or mount an interactive Studio App inline in the conversation (with one-click pop-out to a full browser tab). Pass `app: { port, path, scriptPath }` pointing to your container HTTP server — Hi0 serves the offline Hi0 Studio Kit (`./__hi0/studio.css` & `./__hi0/studio.js`, Stage + Inspector layout + 60fps instant preview controls + explicit async action buttons for heavy compute/render/export jobs + automatic Undo/Redo via `window.hi0.kit.mount`) and injects `window.hi0` (`revealFile`, `askAI`, `sendMessage`, `openDesktopApp`, `switchToDesktop`, `theme`). Use a single clean `title` without redundant metadata clutter. Passing `scriptPath` enables Scale-to-Zero idle sleep with 0.3s Click-to-Wake. Always include `imagePath` and `files` so history stays viewable offline.',
+    'Present a deliverable or mount an interactive Studio App inline in the conversation (with one-click pop-out to a full browser tab). Pass `app: { port, path, scriptPath }` pointing to your container HTTP server — Hi0 serves the offline Hi0 Studio Kit (`./__hi0/studio.css` & `./__hi0/studio.js`, with explicit async action buttons for heavy compute/export jobs and Undo/Redo via `window.hi0.kit.mount`) and injects `window.hi0` (`revealFile`, `askAI`, `sendMessage`, `openDesktopApp`, `switchToDesktop`, `theme`) plus native dark/light scrollbars. Narrow inline craft rules (~640px wide): NEVER render a second title header inside the HTML (the outer card already renders the title bar); keep fixed top controls to one compact bar (<=44px); use clean hairline editorial rows (`.hi0-editorial`) or Studio Kit stage+inspector without box-in-box clutter. Passing `scriptPath` enables Scale-to-Zero idle sleep with 0.3s Click-to-Wake. Always include `imagePath` and `files` so history stays viewable offline.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -470,6 +470,7 @@ var defaultTheme=explicitTheme||(sysLight?'light':'dark');
 function stampTheme(t){
   document.documentElement.dataset.theme=t;
   document.documentElement.dataset.hi0Theme=t;
+  document.documentElement.style.colorScheme=t==='light'?'light':'dark';
 }
 stampTheme(defaultTheme);
 var hi0={
@@ -526,7 +527,19 @@ window.addEventListener('message',function(ev){
 window.hi0=hi0;
 try{window.parent.postMessage({type:'hi0:bridge:ready'},'*');}catch(_){}
 })();`;
-  return `<base href="${safeBaseHref}"><script>${bridgeJs}</script>`;
+  const hygieneCss = [
+    ':root{color-scheme:dark;}',
+    ':root[data-theme="light"],:root[data-hi0-theme="light"]{color-scheme:light;}',
+    '*{scrollbar-width:thin;scrollbar-color:rgba(196,226,248,0.18) transparent;}',
+    ':root[data-theme="light"] *,:root[data-hi0-theme="light"] *{scrollbar-color:rgba(17,19,24,0.16) transparent;}',
+    '*::-webkit-scrollbar{width:6px;height:6px;}',
+    '*::-webkit-scrollbar-track{background:transparent;}',
+    '*::-webkit-scrollbar-thumb{background:rgba(196,226,248,0.18);border-radius:999px;}',
+    '*::-webkit-scrollbar-thumb:hover{background:rgba(196,226,248,0.3);}',
+    ':root[data-theme="light"] *::-webkit-scrollbar-thumb,:root[data-hi0-theme="light"] *::-webkit-scrollbar-thumb{background:rgba(17,19,24,0.16);}',
+    ':root[data-theme="light"] *::-webkit-scrollbar-thumb:hover,:root[data-hi0-theme="light"] *::-webkit-scrollbar-thumb:hover{background:rgba(17,19,24,0.28);}',
+  ].join('');
+  return `<base href="${safeBaseHref}"><style data-hi0-frame-hygiene>${hygieneCss}</style><script>${bridgeJs}</script>`;
 }
 
 export function injectHi0BridgeIntoHtml(

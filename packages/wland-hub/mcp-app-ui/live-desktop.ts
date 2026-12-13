@@ -110,8 +110,14 @@ const elCursorName = document.getElementById('agent-cursor-name') as HTMLSpanEle
 const elCursorSep = document.getElementById('agent-cursor-sep') as HTMLSpanElement;
 const elCursorAction = document.getElementById('agent-cursor-action') as HTMLSpanElement;
 const elEmpty = document.getElementById('empty-state') as HTMLDivElement;
-const elIdleBadge = document.getElementById('idle-badge') as HTMLDivElement;
+const elIdleStage = document.getElementById('idle-stage') as HTMLDivElement;
+const elIdleDot = document.getElementById('idle-dot') as HTMLSpanElement;
 const elEmptyLabel = document.getElementById('empty-label') as HTMLSpanElement;
+const elIdleHint = document.getElementById('idle-hint') as HTMLParagraphElement;
+const elIdleDock = document.getElementById('idle-dock') as HTMLDivElement;
+const elQuickButtons = Array.from(
+  document.querySelectorAll<HTMLButtonElement>('[data-quick-app]'),
+);
 const elScreenIntent = document.getElementById('screen-intent') as HTMLDivElement;
 const elScreenIntentDot = document.getElementById('screen-intent-dot') as HTMLSpanElement;
 const elScreenIntentAgent = document.getElementById('screen-intent-agent') as HTMLSpanElement;
@@ -182,13 +188,21 @@ let cursorFadeTimer: number | null = null;
 let intentFadeTimer: number | null = null;
 let elapsedTickTimer: number | null = null;
 let lastScreenIntentAt = 0;
+let hostLocale = '';
+let launchingQuickApp: string | null = null;
 
 function resolveUiLocale(): 'zh-Hans' | 'en' {
-  const raw =
-    document.documentElement.lang ||
-    (typeof navigator !== 'undefined' ? navigator.language : '') ||
-    'en';
-  return /^zh/i.test(raw.trim()) ? 'zh-Hans' : 'en';
+  const candidates = [
+    hostLocale,
+    typeof navigator !== 'undefined' ? navigator.language : '',
+    document.documentElement.lang,
+  ];
+  for (const raw of candidates) {
+    const clean = (raw || '').trim();
+    if (!clean) continue;
+    return /^zh/i.test(clean) ? 'zh-Hans' : 'en';
+  }
+  return 'en';
 }
 
 const LIVE_I18N = {
@@ -205,6 +219,12 @@ const LIVE_I18N = {
     takeOverTitle: '点击画面或按此按钮直接接管',
     confirmNeeded: '需要人工确认',
     readyFull: 'Hi0 Computer · 就绪',
+    idleHint: '应用窗口运行后将在此实时直播，也可随时手动启动',
+    idleOfflineHint: '等待隔离桌面容器就绪',
+    quickBrowser: '浏览器',
+    quickTerminal: '终端',
+    quickFiles: '文件',
+    launchingApp: '正在启动…',
     openInBrowser: '在浏览器中打开 Hi0',
     pinnedHint: '（已固定 — 点击恢复自动跟随）',
     clickToPin: '（点击固定）',
@@ -222,6 +242,12 @@ const LIVE_I18N = {
     takeOverTitle: 'Click window or press to take over',
     confirmNeeded: 'Human confirmation needed',
     readyFull: 'Hi0 Computer · Ready',
+    idleHint: 'Live desktop streams here when GUI apps run, or open one below',
+    idleOfflineHint: 'Waiting for isolated desktop runtime',
+    quickBrowser: 'Browser',
+    quickTerminal: 'Terminal',
+    quickFiles: 'Files',
+    launchingApp: 'Launching…',
     openInBrowser: 'Open Hi0 in browser',
     pinnedHint: ' (pinned — click to auto-follow)',
     clickToPin: ' (click to pin)',
@@ -251,6 +277,10 @@ if (typeof window !== 'undefined' && window.matchMedia) {
 
 function applyHostContext(hostCtx: McpUiHostContext | undefined): void {
   if (!hostCtx) return;
+  if (typeof hostCtx.locale === 'string' && hostCtx.locale.trim()) {
+    hostLocale = hostCtx.locale.trim();
+    document.documentElement.lang = resolveUiLocale();
+  }
   if (hostCtx.theme) {
     hostThemeDriven = true;
     applyDocumentTheme(hostCtx.theme);
@@ -268,6 +298,7 @@ function applyHostContext(hostCtx: McpUiHostContext | undefined): void {
   if (hostCtx.styles?.variables) {
     applyHostStyleVariables(hostCtx.styles.variables);
   }
+  renderChrome();
 }
 
 function isInteractive(): boolean {
@@ -530,16 +561,35 @@ function syncElapsedTicker(): void {
 function renderHeadlessStage(): void {
   const live = currentState.liveActivity?.status === 'running' ? currentState.liveActivity : null;
 
-  // Never linger with a stale debug log box when idle or finished — show quiet ready pill only.
+  // Never linger with a stale debug log box when idle or finished — show calm matte ready stage.
   if (!live) {
     elLiveConsole.style.display = 'none';
-    elIdleBadge.style.display = 'inline-flex';
-    elEmptyLabel.textContent = currentState.vmRunning ? lt('readyFull') : 'Hi0 Computer';
+    elIdleStage.style.display = 'flex';
+    const ready = Boolean(currentState.vmRunning);
+    elIdleDot.className = ready ? 'dot dot-live' : 'dot dot-offline';
+    elEmptyLabel.textContent = launchingQuickApp
+      ? lt('launchingApp')
+      : ready
+        ? lt('readyFull')
+        : 'Hi0 Computer';
+    elIdleHint.textContent = ready ? lt('idleHint') : lt('idleOfflineHint');
+    elIdleDock.style.display = ready ? 'inline-flex' : 'none';
+    const labels: Record<string, string> = {
+      chromium: lt('quickBrowser'),
+      foot: lt('quickTerminal'),
+      nautilus: lt('quickFiles'),
+    };
+    for (const btn of elQuickButtons) {
+      const appId = btn.dataset.quickApp || '';
+      const span = btn.querySelector<HTMLElement>('[data-quick-label]');
+      if (span && labels[appId]) span.textContent = labels[appId];
+      btn.disabled = Boolean(launchingQuickApp) || !ready;
+    }
     syncElapsedTicker();
     return;
   }
 
-  elIdleBadge.style.display = 'none';
+  elIdleStage.style.display = 'none';
   elLiveConsole.style.display = 'flex';
 
   const accent = resolveCursorAccent(live.agentColor);
@@ -657,6 +707,7 @@ function renderChrome(): void {
   }
 
   if (hasFrame) {
+    launchingQuickApp = null;
     elCanvas.style.display = 'block';
     elEmpty.style.display = 'none';
     renderScreenIntent();
@@ -1125,9 +1176,50 @@ async function ensureInteractiveOnFirstClick(): Promise<void> {
   await takeoverInFlight;
 }
 
+async function sendQuickLaunchApp(appId: string): Promise<void> {
+  if (!appId || launchingQuickApp) return;
+  launchingQuickApp = appId;
+  renderChrome();
+  const clearTimer = window.setTimeout(() => {
+    if (launchingQuickApp === appId) {
+      launchingQuickApp = null;
+      renderChrome();
+    }
+  }, 6000);
+  try {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'launch_app', appId }));
+      return;
+    }
+    if (!canCallServerTools) return;
+    const res = await app.callServerTool({
+      name: 'hi0_app_control',
+      arguments: {
+        action: 'launch_app',
+        appId,
+        ...(currentGrant?.token ? { viewerToken: currentGrant.token } : {}),
+      },
+    });
+    const payload = extractFramePayload(res);
+    if (payload?.viewer) adoptGrant(payload.viewer);
+    if (payload?.state) mergeState(payload.state);
+  } catch {
+    window.clearTimeout(clearTimer);
+    launchingQuickApp = null;
+    renderChrome();
+  }
+}
+
 elBtnTakeover.addEventListener('click', () => {
   void sendControlAction(isInteractive() ? 'handback' : 'takeover');
 });
+
+for (const btn of elQuickButtons) {
+  btn.addEventListener('click', () => {
+    const appId = btn.dataset.quickApp;
+    if (appId) void sendQuickLaunchApp(appId);
+  });
+}
 
 elBtnHandoffDone.addEventListener('click', () => {
   void sendControlAction('handback');

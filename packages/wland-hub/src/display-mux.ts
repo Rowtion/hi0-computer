@@ -285,7 +285,7 @@ export interface DisplayMuxOptions {
   log?: (msg: string) => void;
   /**
    * Max ms to hold a ShadowCompositor FRAME_ACK waiting for a real UI viewer before flushing it.
-   * Prevents occluded/App-Napped macOS WKWebView tabs from throttling Wayland to <1 FPS (default 35ms).
+   * Prevents occluded/App-Napped macOS WKWebView tabs from throttling Wayland to <1 FPS (default 32ms).
    */
   deferredShadowAckDeadlineMs?: number;
 }
@@ -320,7 +320,7 @@ export class DisplayMux {
       typeof options.deferredShadowAckDeadlineMs === 'number' &&
       Number.isFinite(options.deferredShadowAckDeadlineMs)
         ? Math.max(0, Math.round(options.deferredShadowAckDeadlineMs))
-        : 45;
+        : 32;
   }
 
   viewerCount(): number {

@@ -105,8 +105,9 @@ const APP_ONLY_TOOL_DEFINITIONS: readonly McpAppToolListItem[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['takeover', 'handback', 'focus_window'] },
+        action: { type: 'string', enum: ['takeover', 'handback', 'focus_window', 'launch_app'] },
         windowId: { type: 'string' },
+        appId: { type: 'string', enum: ['chromium', 'foot', 'nautilus'] },
         viewerToken: { type: 'string' },
       },
       required: ['action'],
@@ -550,6 +551,7 @@ export interface McpAppLiveControllerDeps {
   };
   performHumanTakeover: (clientId: string, locked?: boolean) => void;
   performHumanHandback: (clientId: string, clearClipboard?: boolean) => Promise<{ clipboardCleared: boolean }>;
+  launchQuickApp?: (appId: 'chromium' | 'foot' | 'nautilus') => Promise<{ ok: boolean; error?: string }>;
 }
 
 interface ViewerWindowBadge {
@@ -583,11 +585,34 @@ export interface McpAppStateSnapshot {
 }
 
 const CURSOR_TTL_MS = 5_500;
+const ALLOWED_QUICK_LAUNCH_APPS = new Set<'chromium' | 'foot' | 'nautilus'>([
+  'chromium',
+  'foot',
+  'nautilus',
+]);
 
 export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
   const activeSockets = new Set<WebSocket>();
+  const statePushers = new Set<() => void>();
+  let statePushTimer: ReturnType<typeof setTimeout> | null = null;
   let cursorSeq = 0;
   let latestCursor: ViewerAgentCursor | null = null;
+
+  const notifyStateChanged = (): void => {
+    if (statePushers.size === 0) return;
+    if (statePushTimer) return;
+    statePushTimer = setTimeout(() => {
+      statePushTimer = null;
+      for (const push of statePushers) {
+        try {
+          push();
+        } catch {
+          // Ignore individual socket failure
+        }
+      }
+    }, 24);
+    statePushTimer.unref?.();
+  };
 
   const getFreshCursor = (): ViewerAgentCursor | null => {
     if (!latestCursor) return null;
@@ -877,6 +902,7 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
     action: string,
     clientId: string,
     windowId?: string,
+    appId?: string,
   ): Promise<{ ok: boolean; state: McpAppStateSnapshot; error?: string }> => {
     const snap = deps.arbiter.getSnapshot();
     if (action === 'takeover') {
@@ -929,6 +955,31 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
       }
       if (deps.shadow && windowId) {
         await deps.shadow.windowAction({ windowId }, 'focus').catch(() => undefined);
+      }
+    } else if (action === 'launch_app') {
+      if (!canViewerAccessLiveStage(clientId)) {
+        return {
+          ok: false,
+          state: await buildStateSnapshot(),
+          error: 'HUMAN_IN_CONTROL: Another human controller holds active takeover.',
+        };
+      }
+      const cleanApp = (appId ?? '').trim() as 'chromium' | 'foot' | 'nautilus';
+      if (!ALLOWED_QUICK_LAUNCH_APPS.has(cleanApp) || !deps.launchQuickApp) {
+        return {
+          ok: false,
+          state: await buildStateSnapshot(),
+          error: `Unsupported quick-launch app: ${appId ?? ''}`,
+        };
+      }
+      invalidateVmStatusCache();
+      const launched = await deps.launchQuickApp(cleanApp);
+      if (!launched.ok) {
+        return {
+          ok: false,
+          state: await buildStateSnapshot(),
+          error: launched.error || `Failed to launch ${cleanApp}`,
+        };
       }
     } else {
       return {
@@ -1040,7 +1091,8 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
     if (toolName === 'hi0_app_control') {
       const action = typeof args.action === 'string' ? args.action : '';
       const windowId = typeof args.windowId === 'string' ? args.windowId : undefined;
-      const res = await applyControlAction(action, clientId, windowId);
+      const appId = typeof args.appId === 'string' ? args.appId : undefined;
+      const res = await applyControlAction(action, clientId, windowId, appId);
       const nextViewerMeta = toViewerMeta(grant);
       return {
         isError: !res.ok,
@@ -1219,6 +1271,11 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
     const unsubscribeCommit = deps.shadow?.onCommit?.(() => {
       scheduleCommitPump();
     });
+    const pushStateNow = () => {
+      if (closed || ws.readyState !== ws.OPEN) return;
+      void pushStateIfChanged(false);
+    };
+    statePushers.add(pushStateNow);
 
     void (async () => {
       if (deps.shadow && !deps.shadow.isConnected()) {
@@ -1287,6 +1344,16 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
           await applyControlAction(type, clientId);
           await pushStateIfChanged(true);
         });
+      } else if (type === 'launch_app') {
+        const appId = typeof msg.appId === 'string' ? msg.appId : undefined;
+        enqueueWsTask(async () => {
+          const r = await applyControlAction('launch_app', clientId, undefined, appId);
+          if (!r.ok && r.error) {
+            sendJsonMsg({ type: 'error', error: r.error });
+          }
+          await pushStateIfChanged(true);
+          await pumpTick(true);
+        });
       } else if (type === 'input') {
         enqueueWsTask(async () => {
           const r = await dispatchTakeoverGatedInput(msg, clientId);
@@ -1301,6 +1368,7 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
       if (closed) return;
       closed = true;
       activeSockets.delete(ws);
+      statePushers.delete(pushStateNow);
       clearInterval(interval);
       if (commitPumpTimer) {
         clearTimeout(commitPumpTimer);
@@ -1340,10 +1408,16 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
     handleEntrypointLaunch,
     handleHiddenToolCall,
     attachWebSocket,
+    notifyStateChanged,
     notifyAgentCursor,
     updateAgentCursorLabel,
     activeViewerCount: () => activeSockets.size,
     closeAll: () => {
+      if (statePushTimer) {
+        clearTimeout(statePushTimer);
+        statePushTimer = null;
+      }
+      statePushers.clear();
       for (const ws of [...activeSockets]) {
         try {
           ws.close();

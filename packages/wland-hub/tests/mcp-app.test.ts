@@ -1527,16 +1527,22 @@ test('MCP App live viewer pushes frames immediately via ShadowCompositor.onCommi
     windowAction: async () => ({ ok: true }),
   };
 
+  let activePhase = 'Browsing GitHub Trending';
+  const launchedApps: string[] = [];
   const liveCtrl = createMcpAppLiveController({
     arbiter,
     shadow: fakeShadow as unknown as ShadowCompositor,
     grantStore,
     getHttpOrigin: () => 'http://127.0.0.1:17799',
-    getActivePhase: () => 'Browsing GitHub Trending',
+    getActivePhase: () => activePhase,
     performHumanTakeover: (clientId, locked) => arbiter.takeover(clientId, { locked: locked ?? true }),
     performHumanHandback: async (clientId) => {
       arbiter.handback(clientId);
       return { clipboardCleared: true };
+    },
+    launchQuickApp: async (appId) => {
+      launchedApps.push(appId);
+      return { ok: true };
     },
   });
 
@@ -1562,7 +1568,7 @@ test('MCP App live viewer pushes frames immediately via ShadowCompositor.onCommi
     await client.nextJson((m) => m.type === 'frame_meta' && m.commitSeq === 1);
     assert.equal(commitListeners.size, 1, 'Live WS viewer must subscribe to ShadowCompositor.onCommit');
 
-    // Wait past MIN_FRAME_INTERVAL_MS then emit commit=2 and confirm immediate push (<100ms, beating 180ms heartbeat!)
+    // Wait past MIN_FRAME_INTERVAL_MS then emit commit=2 and confirm immediate push (<120ms, beating 180ms heartbeat!)
     await new Promise((r) => setTimeout(r, 35));
     const t0 = Date.now();
     commitSeq = 2;
@@ -1570,11 +1576,52 @@ test('MCP App live viewer pushes frames immediately via ShadowCompositor.onCommi
     await client.nextJson((m) => m.type === 'frame_meta' && m.commitSeq === 2);
     assert.ok(Date.now() - t0 < 120, 'Commit event must push frame immediately instead of waiting for heartbeat');
 
+    // notifyStateChanged() must immediately push updated phase without waiting for 180ms poll heartbeat
+    const tPhase = Date.now();
+    activePhase = 'Reading Hacker News front page';
+    liveCtrl.notifyStateChanged();
+    await client.nextJson(
+      (m) =>
+        m.type === 'state' &&
+        (m.state as { activePhase?: string } | undefined)?.activePhase ===
+          'Reading Hacker News front page',
+    );
+    assert.ok(Date.now() - tPhase < 120, 'notifyStateChanged must push phase updates immediately');
+
+    // Quick-launch app whitelist via hidden control tool
+    const okLaunch = await liveCtrl.handleHiddenToolCall(
+      'hi0_app_control',
+      { action: 'launch_app', appId: 'chromium', viewerToken: grant.token },
+      { sessionKey: 'sess-commit', userId: 'antigravity-user' },
+    );
+    assert.equal(okLaunch.isError, false);
+    assert.deepEqual(launchedApps, ['chromium']);
+
+    const badLaunch = await liveCtrl.handleHiddenToolCall(
+      'hi0_app_control',
+      { action: 'launch_app', appId: 'rm -rf /', viewerToken: grant.token },
+      { sessionKey: 'sess-commit', userId: 'antigravity-user' },
+    );
+    assert.equal(badLaunch.isError, true);
+
     const res = readHi0McpAppResourceByUri(HI0_MCP_APP_RESOURCE_URI, 'http://127.0.0.1:17799');
     const html = res?.contents?.[0]?.text ?? '';
     assert.ok(html.includes('id="screen-intent"'), 'Live desktop UI must include screen-bound intent pill');
     assert.ok(html.includes('id="live-console"'), 'Live desktop UI must include active live console viewport');
+    assert.ok(html.includes('id="idle-stage"'), 'Live desktop UI must include calm idle stage');
+    assert.ok(html.includes('data-quick-app="chromium"'), 'Idle stage must include quick-launch dock');
+    assert.ok(!html.includes('<html lang="en">'), 'Live desktop HTML must not hardcode lang="en" over host locale');
     assert.ok(!html.includes('id="activity-card"'), 'Live desktop UI must remove stale debug activity-card');
+
+    // Studio HTML bridge injection must include dark/light scrollbar & color-scheme hygiene CSS
+    const injectedStudio = injectHi0BridgeIntoHtml(
+      '<!doctype html><html><head></head><body>ok</body></html>',
+      '/api/mcp-app-proxy/frame/tok/',
+      { initialTheme: 'dark' },
+    );
+    assert.ok(injectedStudio.includes('data-hi0-frame-hygiene'));
+    assert.ok(injectedStudio.includes('color-scheme:dark'));
+    assert.ok(injectedStudio.includes('::-webkit-scrollbar'));
   } finally {
     client.close();
     liveCtrl.closeAll();

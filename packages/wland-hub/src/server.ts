@@ -610,6 +610,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         client.send(payload);
       }
     }
+    mcpAppLiveRef?.notifyStateChanged();
   }
 
   function makeStateEvent(): HubServerEvent {
@@ -1626,6 +1627,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     onAgentPhaseLabel: (label, agentName, agentColor) => {
       mcpAppLiveRef?.updateAgentCursorLabel(label, agentName, agentColor);
     },
+    getLiveViewerCount: () => mcpAppLiveRef?.activeViewerCount() ?? 0,
   });
 
   const demoDirector = demoMode
@@ -2270,6 +2272,16 @@ export async function createHubServer(options: HubServerOptions = {}) {
     performHumanTakeover,
     performHumanHandback: (clientId, clearClipboard) =>
       performHumanHandback(clientId, clearClipboard),
+    launchQuickApp: async (appId) => {
+      const res = await mcpRuntime.executeTool(
+        'app_launch',
+        { app: appId, layout: 'maximize' },
+        { userId: 'local-human' },
+      );
+      return res.ok
+        ? { ok: true }
+        : { ok: false, error: res.error?.message || `Failed to launch ${appId}` };
+    },
   });
   mcpAppLiveRef = mcpAppLive;
 
