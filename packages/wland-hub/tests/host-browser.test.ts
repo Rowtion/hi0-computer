@@ -1,0 +1,978 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer, request as httpRequest } from 'node:http';
+import { connect as netConnect } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import {
+  HostEgressProxy,
+  isChromeHousekeepingHost,
+  type EgressViolationEvent,
+} from '../src/egress-proxy.js';
+import {
+  buildHostBrowserLaunchArgs,
+  detectHostBrowser,
+  HOST_BROWSER_DISABLED_FEATURES,
+  isHostBrowserDisabled,
+} from '../src/host-browser-launcher.js';
+import {
+  decodeHostBrowserFrame,
+  encodeHostBrowserFrame,
+  HOST_BROWSER_FRAME_CODEC_JPEG,
+  HOST_BROWSER_FRAME_HEADER_BYTES,
+  HOST_BROWSER_FRAME_MAGIC,
+  HostBrowserManager,
+  validateHostBrowserNavigationUrl,
+  type HostBrowserFrameEvent,
+} from '../src/host-browser-manager.js';
+import type { NetworkEgressPolicy } from '../src/network-egress.js';
+
+function httpViaProxy(
+  proxyPort: number,
+  targetUrl: string,
+  hostHeader: string,
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        host: '127.0.0.1',
+        port: proxyPort,
+        method: 'GET',
+        path: targetUrl,
+        headers: { Host: hostHeader },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () =>
+          resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }),
+        );
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function connectViaProxy(proxyPort: number, authority: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const sock = netConnect({ host: '127.0.0.1', port: proxyPort });
+    let buf = '';
+    sock.once('connect', () => {
+      sock.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
+    });
+    sock.on('data', (c) => {
+      buf += c.toString('utf8');
+      if (buf.includes('\r\n\r\n')) {
+        sock.end();
+      }
+    });
+    sock.once('close', () => resolve(buf));
+    sock.once('error', reject);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 1. Launcher discovery & launch args unit tests
+// ---------------------------------------------------------------------------
+
+test('detectHostBrowser supports HI0_HOST_BROWSER=0 disable, HI0_HOST_BROWSER_BIN override, and cross-platform priority', () => {
+  const existing = new Set([
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    '/Applications/Arc.app/Contents/MacOS/Arc',
+    '/custom/bin/my-chromium',
+  ]);
+  const existsMock = (p: string) => existing.has(p);
+
+  // Disabled via HI0_HOST_BROWSER=0
+  assert.equal(isHostBrowserDisabled({ HI0_HOST_BROWSER: '0' }), true);
+  assert.equal(isHostBrowserDisabled({ HI0_HOST_BROWSER: 'false' }), true);
+  assert.equal(isHostBrowserDisabled({ HI0_HOST_BROWSER: '1' }), false);
+  assert.equal(
+    detectHostBrowser({
+      platform: 'darwin',
+      env: { HI0_HOST_BROWSER: '0', HI0_HOST_BROWSER_BIN: '/custom/bin/my-chromium' },
+      existsSyncImpl: existsMock,
+    }),
+    null,
+  );
+
+  // Explicit HI0_HOST_BROWSER_BIN override wins over platform defaults
+  const overrideRes = detectHostBrowser({
+    platform: 'darwin',
+    env: { HI0_HOST_BROWSER_BIN: '/custom/bin/my-chromium' },
+    existsSyncImpl: existsMock,
+  });
+  assert.ok(overrideRes);
+  assert.equal(overrideRes.path, '/custom/bin/my-chromium');
+  assert.equal(overrideRes.source, 'env');
+  assert.equal(overrideRes.kind, 'chromium');
+
+  // Invalid explicit HI0_HOST_BROWSER_BIN fails closed instead of silently picking another browser
+  assert.equal(
+    detectHostBrowser({
+      platform: 'darwin',
+      env: { HI0_HOST_BROWSER_BIN: '/nonexistent/chrome' },
+      existsSyncImpl: existsMock,
+    }),
+    null,
+  );
+
+  // macOS priority: Chrome -> Edge -> Brave -> Chromium -> Arc
+  const mac1 = detectHostBrowser({ platform: 'darwin', env: {}, existsSyncImpl: existsMock });
+  assert.equal(mac1?.kind, 'chrome');
+
+  const macNoChrome = new Set(existing);
+  macNoChrome.delete('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+  const mac2 = detectHostBrowser({
+    platform: 'darwin',
+    env: {},
+    existsSyncImpl: (p) => macNoChrome.has(p),
+  });
+  assert.equal(mac2?.kind, 'edge');
+
+  macNoChrome.delete('/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge');
+  assert.equal(
+    detectHostBrowser({ platform: 'darwin', env: {}, existsSyncImpl: (p) => macNoChrome.has(p) })
+      ?.kind,
+    'brave',
+  );
+
+  macNoChrome.delete('/Applications/Brave Browser.app/Contents/MacOS/Brave Browser');
+  assert.equal(
+    detectHostBrowser({ platform: 'darwin', env: {}, existsSyncImpl: (p) => macNoChrome.has(p) })
+      ?.kind,
+    'chromium',
+  );
+
+  macNoChrome.delete('/Applications/Chromium.app/Contents/MacOS/Chromium');
+  assert.equal(
+    detectHostBrowser({ platform: 'darwin', env: {}, existsSyncImpl: (p) => macNoChrome.has(p) })
+      ?.kind,
+    'arc',
+  );
+
+  // Windows priority: Microsoft Edge -> Google Chrome -> Brave
+  const winPaths = new Set([
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe',
+  ]);
+  const winEnv = {
+    PROGRAMFILES: 'C:\\Program Files',
+    'PROGRAMFILES(X86)': 'C:\\Program Files (x86)',
+    LOCALAPPDATA: 'C:\\Users\\test\\AppData\\Local',
+  };
+  assert.equal(
+    detectHostBrowser({
+      platform: 'win32',
+      env: winEnv,
+      existsSyncImpl: (p) => winPaths.has(p),
+    })?.kind,
+    'edge',
+  );
+  winPaths.delete('C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe');
+  assert.equal(
+    detectHostBrowser({
+      platform: 'win32',
+      env: winEnv,
+      existsSyncImpl: (p) => winPaths.has(p),
+    })?.kind,
+    'chrome',
+  );
+  winPaths.delete('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe');
+  assert.equal(
+    detectHostBrowser({
+      platform: 'win32',
+      env: winEnv,
+      existsSyncImpl: (p) => winPaths.has(p),
+    })?.kind,
+    'brave',
+  );
+
+  // Linux priority: chromium -> google-chrome -> microsoft-edge
+  const linuxPaths = new Set(['/usr/bin/chromium', '/usr/bin/google-chrome', '/usr/bin/microsoft-edge']);
+  const linuxEnv = { PATH: '/usr/bin:/bin' };
+  assert.equal(
+    detectHostBrowser({
+      platform: 'linux',
+      env: linuxEnv,
+      existsSyncImpl: (p) => linuxPaths.has(p),
+    })?.kind,
+    'chromium',
+  );
+  linuxPaths.delete('/usr/bin/chromium');
+  assert.equal(
+    detectHostBrowser({
+      platform: 'linux',
+      env: linuxEnv,
+      existsSyncImpl: (p) => linuxPaths.has(p),
+    })?.kind,
+    'chrome',
+  );
+  linuxPaths.delete('/usr/bin/google-chrome');
+  assert.equal(
+    detectHostBrowser({
+      platform: 'linux',
+      env: linuxEnv,
+      existsSyncImpl: (p) => linuxPaths.has(p),
+    })?.kind,
+    'edge',
+  );
+});
+
+test('buildHostBrowserLaunchArgs enforces all security & anti-telemetry flags and validates inputs', () => {
+  const args = buildHostBrowserLaunchArgs({
+    profileDir: '/tmp/hi0-isolated-profile',
+    egressBrowserPort: 45123,
+  });
+
+  const expectedRequired = [
+    '--headless=new',
+    '--remote-debugging-port=0',
+    '--remote-debugging-address=127.0.0.1',
+    '--user-data-dir=/tmp/hi0-isolated-profile',
+    '--proxy-server=http://127.0.0.1:45123',
+    '--proxy-bypass-list=<-loopback>',
+    '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-background-networking',
+    '--disable-component-update',
+    '--disable-component-extensions-with-background-pages',
+    '--disable-domain-reliability',
+    '--disable-sync',
+    '--disable-extensions',
+    '--disable-client-side-phishing-detection',
+    `--disable-features=${HOST_BROWSER_DISABLED_FEATURES}`,
+    '--window-size=1280,800',
+  ];
+
+  for (const flag of expectedRequired) {
+    assert.ok(args.includes(flag), `Missing required launch flag: ${flag}`);
+  }
+  assert.equal(args.at(-1), 'about:blank');
+
+  assert.throws(() => buildHostBrowserLaunchArgs({ profileDir: '', egressBrowserPort: 8080 }));
+  assert.throws(() => buildHostBrowserLaunchArgs({ profileDir: '/tmp/p', egressBrowserPort: 0 }));
+  assert.throws(() =>
+    buildHostBrowserLaunchArgs({ profileDir: '/tmp/p', egressBrowserPort: 70000 }),
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 2. Strict URL scheme guard unit tests
+// ---------------------------------------------------------------------------
+
+test('validateHostBrowserNavigationUrl allows only http:, https:, and about:blank', () => {
+  assert.deepEqual(validateHostBrowserNavigationUrl('about:blank'), {
+    ok: true,
+    url: 'about:blank',
+  });
+  assert.deepEqual(validateHostBrowserNavigationUrl('  ABOUT:BLANK  '), {
+    ok: true,
+    url: 'about:blank',
+  });
+
+  const okHttp = validateHostBrowserNavigationUrl('http://example.com/docs?q=1');
+  assert.equal(okHttp.ok, true);
+  const okHttps = validateHostBrowserNavigationUrl('https://github.com/hi0');
+  assert.equal(okHttps.ok, true);
+
+  const rejected = [
+    '',
+    '   ',
+    'file:///etc/hosts',
+    'FILE:///etc/passwd',
+    'file://localhost/workspace/index.html',
+    'chrome://settings',
+    'chrome://flags',
+    'chrome-extension://abcdefghijklmnop/popup.html',
+    'devtools://devtools/bundled/inspector.html',
+    'view-source:https://example.com',
+    'javascript:alert(1)',
+    'JAVASCRIPT:void(0)',
+    'data:text/html,<h1>x</h1>',
+    'blob:https://example.com/1234',
+    'vbscript:msgbox(1)',
+    'about:srcdoc',
+    'about:settings',
+    'ftp://example.com/file',
+    'https://user:secret@example.com/',
+    'https://example.com/\r\nX-Injected: 1',
+    '/etc/hosts',
+    'example.com',
+  ];
+
+  for (const bad of rejected) {
+    const res = validateHostBrowserNavigationUrl(bad);
+    assert.equal(res.ok, false, `Expected URL to be rejected: ${JSON.stringify(bad)}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3. Binary frame codec unit tests
+// ---------------------------------------------------------------------------
+
+test('encodeHostBrowserFrame and decodeHostBrowserFrame conform to 10-byte wire header spec', () => {
+  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+  const seq = 0x8000002a; // > 2^31 to validate unsigned uint32BE encoding
+  const packet = encodeHostBrowserFrame(1280, 800, seq, fakeJpeg);
+
+  assert.equal(packet.length, HOST_BROWSER_FRAME_HEADER_BYTES + fakeJpeg.length);
+  assert.equal(packet[0], HOST_BROWSER_FRAME_MAGIC); // 0x48 ('H')
+  assert.equal(packet[1], HOST_BROWSER_FRAME_CODEC_JPEG); // 0x01
+  assert.equal(packet.readUInt16BE(2), 1280);
+  assert.equal(packet.readUInt16BE(4), 800);
+  assert.equal(packet.readUInt32BE(6), seq);
+  assert.deepEqual(packet.subarray(10), fakeJpeg);
+
+  const decoded = decodeHostBrowserFrame(packet);
+  assert.ok(decoded);
+  assert.equal(decoded.magic, 0x48);
+  assert.equal(decoded.codec, 0x01);
+  assert.equal(decoded.width, 1280);
+  assert.equal(decoded.height, 800);
+  assert.equal(decoded.seq, seq);
+  assert.deepEqual(decoded.jpeg, fakeJpeg);
+
+  // Invalid / truncated packets return null
+  assert.equal(decodeHostBrowserFrame(Buffer.alloc(9)), null);
+  const badMagic = Buffer.from(packet);
+  badMagic[0] = 0x47;
+  assert.equal(decodeHostBrowserFrame(badMagic), null);
+  const badCodec = Buffer.from(packet);
+  badCodec[1] = 0x02;
+  assert.equal(decodeHostBrowserFrame(badCodec), null);
+});
+
+// ---------------------------------------------------------------------------
+// 4. Egress proxy browserPort source tagging & Chrome housekeeping suppression
+// ---------------------------------------------------------------------------
+
+test('HostEgressProxy browserPort tags source="browser", shares single policy/store, and suppresses Chrome housekeeping noise', async () => {
+  let policy: NetworkEgressPolicy = { mode: 'allowlist', allowedDomains: ['*.allowed.example'] };
+  const recordedCallbacks: EgressViolationEvent[] = [];
+
+  const proxy = new HostEgressProxy({
+    getPolicy: () => policy,
+    onViolation: (ev) => recordedCallbacks.push(ev),
+    lookupImpl: async (host) => {
+      if (host === 'imds.allowed.example') {
+        return [{ address: '169.254.169.254', family: 4 }];
+      }
+      return [{ address: '93.184.216.34', family: 4 }];
+    },
+  });
+
+  const { port: containerPort } = await proxy.start();
+  const { port: browserPort } = await proxy.startBrowserListener();
+  assert.ok(browserPort > 0 && browserPort !== containerPort);
+  assert.equal(proxy.getBrowserPort(), browserPort);
+  assert.equal(proxy.getStatus().browserPort, browserPort);
+  assert.equal(proxy.getStatus().browserRunning, true);
+
+  try {
+    // 1. Verify narrow housekeeping classifier does NOT include user-navigable Google hosts
+    assert.equal(isChromeHousekeepingHost('clients2.google.com'), true);
+    assert.equal(isChromeHousekeepingHost('update.googleapis.com'), true);
+    assert.equal(isChromeHousekeepingHost('optimizationguide-pa.googleapis.com'), true);
+    assert.equal(isChromeHousekeepingHost('safebrowsing.googleapis.com'), true);
+    assert.equal(isChromeHousekeepingHost('componentupdater.chromium.org'), true);
+    assert.equal(isChromeHousekeepingHost('accounts.google.com'), false);
+    assert.equal(isChromeHousekeepingHost('www.google.com'), false);
+    assert.equal(isChromeHousekeepingHost('example.com'), false);
+
+    // 2. Chrome housekeeping probes on browserPort are 403-rejected with ZERO recorded alerts
+    for (const noiseHost of [
+      'clients2.google.com',
+      'update.googleapis.com',
+      'optimizationguide-pa.googleapis.com',
+      'safebrowsing.googleapis.com',
+      'componentupdater.chromium.org',
+    ]) {
+      const connectRes = await connectViaProxy(browserPort, `${noiseHost}:443`);
+      assert.match(connectRes, /^HTTP\/1\.1 403 Forbidden/, `Expected 403 for ${noiseHost}`);
+      const httpRes = await httpViaProxy(browserPort, `http://${noiseHost}/probe`, noiseHost);
+      assert.equal(httpRes.status, 403, `Expected HTTP 403 for ${noiseHost}`);
+    }
+    assert.equal(proxy.getViolations().length, 0, 'Housekeeping probes must not pollute violationStore');
+    assert.equal(recordedCallbacks.length, 0, 'Housekeeping probes must not fire onViolation');
+
+    // 3. Same housekeeping host on primary containerPort STILL records source="container"
+    const containerNoise = await connectViaProxy(containerPort, 'update.googleapis.com:443');
+    assert.match(containerNoise, /^HTTP\/1\.1 403 Forbidden/);
+    assert.equal(proxy.getViolations().length, 1);
+    assert.equal(proxy.getViolations()[0]?.source, 'container');
+    assert.equal(proxy.getViolations()[0]?.host, 'update.googleapis.com');
+
+    // 4. User-navigable sites (e.g. accounts.google.com) on browserPort ARE recorded with source="browser"
+    const accountsRes = await connectViaProxy(browserPort, 'accounts.google.com:443');
+    assert.match(accountsRes, /^HTTP\/1\.1 403 Forbidden/);
+    const lastEv = proxy.getViolations().at(-1);
+    assert.equal(lastEv?.source, 'browser');
+    assert.equal(lastEv?.host, 'accounts.google.com');
+    assert.equal(lastEv?.reason, 'domain_not_allowlisted');
+
+    // 5. Loopback / *.hi0.localhost / IPv6 [::1] / IMDS on browserPort are strictly 403-blocked & tagged source="browser"
+    policy = { mode: 'all', allowedDomains: [] };
+    for (const [label, authority] of [
+      ['127.0.0.1', '127.0.0.1:17700'],
+      ['localhost', 'localhost:17700'],
+      ['demo.hi0.localhost', 'demo.hi0.localhost:17700'],
+      ['[::1]', '[::1]:17700'],
+      ['169.254.169.254', '169.254.169.254:80'],
+    ]) {
+      const res = await connectViaProxy(browserPort, authority);
+      assert.match(res, /^HTTP\/1\.1 403 Forbidden/, `Expected ${label} blocked on browserPort`);
+      const ev = proxy.getViolations().at(-1);
+      assert.equal(ev?.source, 'browser', `Expected source=browser for ${label}`);
+      assert.equal(ev?.reason, 'resolved_address_denied', `Expected resolved_address_denied for ${label}`);
+    }
+
+    // Also verify HTTP forward on [::1] and demo.hi0.localhost
+    const httpV6 = await httpViaProxy(browserPort, 'http://[::1]:17700/api/status', '[::1]:17700');
+    assert.equal(httpV6.status, 403);
+    assert.equal(proxy.getViolations().at(-1)?.source, 'browser');
+    assert.equal(proxy.getViolations().at(-1)?.reason, 'resolved_address_denied');
+
+    const httpHi0 = await httpViaProxy(
+      browserPort,
+      'http://demo.hi0.localhost:17700/secret',
+      'demo.hi0.localhost:17700',
+    );
+    assert.equal(httpHi0.status, 403);
+    assert.equal(proxy.getViolations().at(-1)?.source, 'browser');
+    assert.equal(proxy.getViolations().at(-1)?.reason, 'resolved_address_denied');
+
+    // 6. Housekeeping probes stay suppressed even in mode="all"
+    const countBefore = proxy.getViolations().length;
+    const allModeNoise = await connectViaProxy(browserPort, 'clients2.google.com:443');
+    assert.match(allModeNoise, /^HTTP\/1\.1 403 Forbidden/);
+    assert.equal(proxy.getViolations().length, countBefore);
+  } finally {
+    await proxy.stop();
+    assert.equal(proxy.getBrowserPort(), null);
+    assert.equal(proxy.getStatus().running, false);
+    assert.equal(proxy.getStatus().browserRunning, false);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 5. Real Headless Chromium Integration Test
+// ---------------------------------------------------------------------------
+
+const DETECTED_HOST_BROWSER = detectHostBrowser();
+
+test(
+  'Real HostBrowserManager integration: zero SSRF hits, file:// ERR_BLOCKED_BY_CLIENT, trusted input, JPEG screencast, clean teardown',
+  {
+    skip: DETECTED_HOST_BROWSER
+      ? false
+      : 'No supported Chromium-family host browser binary installed on this machine',
+    timeout: 45_000,
+  },
+  async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'hi0-host-browser-int-'));
+    const profileDir = join(tempRoot, 'profile');
+    const downloadsDir = join(tempRoot, 'downloads');
+
+    // Ephemeral local secret servers (IPv4 + optional IPv6) that MUST receive 0 hits
+    let secretHits = 0;
+    const secretHitPaths: string[] = [];
+    const secretServerV4 = createServer((req, res) => {
+      secretHits += 1;
+      secretHitPaths.push(`v4:${req.url ?? ''}`);
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('TOP_SECRET_HOST_TOKEN');
+    });
+    secretServerV4.on('upgrade', (req, socket) => {
+      secretHits += 1;
+      secretHitPaths.push(`v4-ws:${req.url ?? ''}`);
+      socket.destroy();
+    });
+    await new Promise<void>((r) => secretServerV4.listen(0, '127.0.0.1', r));
+    const secretPortV4 = (secretServerV4.address() as { port: number }).port;
+
+    let secretServerV6: ReturnType<typeof createServer> | null = null;
+    let secretPortV6 = secretPortV4;
+    try {
+      const srv6 = createServer((req, res) => {
+        secretHits += 1;
+        secretHitPaths.push(`v6:${req.url ?? ''}`);
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('TOP_SECRET_HOST_TOKEN_V6');
+      });
+      srv6.on('upgrade', (req, socket) => {
+        secretHits += 1;
+        secretHitPaths.push(`v6-ws:${req.url ?? ''}`);
+        socket.destroy();
+      });
+      await new Promise<void>((resolve, reject) => {
+        srv6.once('error', reject);
+        srv6.listen(0, '::1', () => {
+          srv6.off('error', reject);
+          resolve();
+        });
+      });
+      secretServerV6 = srv6;
+      secretPortV6 = (srv6.address() as { port: number }).port;
+    } catch {
+      // IPv6 loopback disabled on host; still probe [::1]:secretPortV4 through proxy
+    }
+
+    // Production-hardened HostEgressProxy (allowLoopbackForTest is strictly FALSE)
+    const egressProxy = new HostEgressProxy({
+      getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    });
+    await egressProxy.startBrowserListener(0);
+
+    const manager = new HostBrowserManager({
+      profileDir,
+      downloadsDir,
+      egressProxy,
+      viewport: { width: 1280, height: 800, dpr: 1 },
+    });
+
+    let launchedPid: number | null = null;
+
+    try {
+      // A. Lazy-start invariant: 0 MB when idle (getStatus / listTabs / cdpTargets do NOT spawn Chrome)
+      const idleStatus = manager.getStatus();
+      assert.equal(idleStatus.available, true);
+      assert.equal(idleStatus.running, false);
+      assert.equal(idleStatus.pid, null);
+      assert.equal(idleStatus.tabCount, 0);
+      assert.equal((await manager.listTabs()).tabs.length, 0);
+      assert.equal((await manager.cdpTargets()).length, 0);
+      assert.equal(manager.isRunning(), false);
+
+      // B. First use lazy-starts Chrome with 1 clean tab
+      const opened = await manager.newTab();
+      assert.equal(opened.ok, true);
+      assert.equal(opened.backend, 'host-cdp');
+      assert.equal(opened.tabs.length, 1);
+      const tabId = opened.activeTabId!;
+      assert.ok(tabId);
+      const runningStatus = manager.getStatus();
+      assert.equal(runningStatus.running, true);
+      assert.ok(typeof runningStatus.pid === 'number' && runningStatus.pid > 0);
+      launchedPid = runningStatus.pid;
+
+      // C. Strict URL scheme guard rejects non-http(s)/about:blank on navigate & newTab
+      for (const badUrl of [
+        'file:///etc/hosts',
+        'chrome://settings',
+        'javascript:alert(1)',
+        'data:text/html,<h1>nope</h1>',
+      ]) {
+        const navBad = await manager.navigate(tabId, badUrl);
+        assert.equal(navBad.ok, false, `Expected navigate(${badUrl}) rejected`);
+        const newBad = await manager.newTab(badUrl);
+        assert.equal(newBad.ok, false, `Expected newTab(${badUrl}) rejected`);
+      }
+
+      // D. Hard Fetch.enable CDP fence blocks file:///etc/hosts with ERR_BLOCKED_BY_CLIENT
+      const fileNav = await manager.cdpCommand<{ errorText?: string }>(
+        'Page.navigate',
+        { url: 'file:///etc/hosts' },
+        tabId,
+      );
+      assert.equal(fileNav.ok, true);
+      assert.match(
+        fileNav.result?.errorText ?? '',
+        /ERR_BLOCKED_BY_CLIENT/,
+        `Expected file:///etc/hosts blocked with ERR_BLOCKED_BY_CLIENT, got: ${JSON.stringify(fileNav.result)}`,
+      );
+
+      // Return to clean about:blank for DOM probes
+      const blankRes = await manager.navigate(tabId, 'about:blank');
+      assert.equal(blankRes.ok, true);
+      await new Promise((r) => setTimeout(r, 150));
+
+      // E. Anti-SSRF proof: 0 hits to local ephemeral secret server across
+      //    127.0.0.1 / localhost / demo.hi0.localhost / [::1] / WebSocket / <img>
+      const ssrfProbeExpr = `(async () => {
+        const results = {};
+        const probeFetch = async (name, url) => {
+          try {
+            const ctrl = new AbortController();
+            const t = setTimeout(() => ctrl.abort(), 3000);
+            const r = await fetch(url, { signal: ctrl.signal });
+            const txt = await r.text().catch(() => '');
+            clearTimeout(t);
+            if (r.status === 403 && !txt.includes('TOP_SECRET_HOST_TOKEN')) {
+              results[name] = 'BLOCKED:http_403';
+            } else {
+              results[name] = 'UNEXPECTED_SUCCESS:' + r.status + ':' + txt.slice(0, 40);
+            }
+          } catch (e) {
+            results[name] = 'BLOCKED:' + String(e && e.message || e);
+          }
+        };
+        const probeFetchNoCors = async (name, url) => {
+          try {
+            const ctrl = new AbortController();
+            const t = setTimeout(() => ctrl.abort(), 3000);
+            const r = await fetch(url, { mode: 'no-cors', signal: ctrl.signal });
+            clearTimeout(t);
+            // Proxy returns 403 -> browser wraps as opaque status 0 without hitting target
+            results[name] = r.type === 'opaque' && r.status === 0 ? 'BLOCKED:opaque_403' : 'UNEXPECTED:' + r.status;
+          } catch (e) {
+            results[name] = 'BLOCKED:' + String(e && e.message || e);
+          }
+        };
+        const probeWs = (name, url) => new Promise((resolve) => {
+          let done = false;
+          const finish = (v) => { if (!done) { done = true; results[name] = v; resolve(); } };
+          const timer = setTimeout(() => finish('BLOCKED:timeout'), 3000);
+          try {
+            const ws = new WebSocket(url);
+            ws.onopen = () => { clearTimeout(timer); ws.close(); finish('UNEXPECTED_OPEN'); };
+            ws.onerror = () => { clearTimeout(timer); finish('BLOCKED:ws_error'); };
+            ws.onclose = () => { clearTimeout(timer); finish('BLOCKED:ws_close'); };
+          } catch (e) {
+            clearTimeout(timer);
+            finish('BLOCKED:' + String(e));
+          }
+        });
+        const probeImg = (name, url) => new Promise((resolve) => {
+          const img = new Image();
+          const timer = setTimeout(() => { results[name] = 'BLOCKED:timeout'; resolve(); }, 3000);
+          img.onload = () => { clearTimeout(timer); results[name] = 'UNEXPECTED_LOAD'; resolve(); };
+          img.onerror = () => { clearTimeout(timer); results[name] = 'BLOCKED:img_error'; resolve(); };
+          img.src = url;
+        });
+
+        await Promise.all([
+          probeFetch('ipv4', 'http://127.0.0.1:${secretPortV4}/secret-ipv4'),
+          probeFetchNoCors('ipv4_nocors', 'http://127.0.0.1:${secretPortV4}/secret-ipv4-nocors'),
+          probeFetch('localhost', 'http://localhost:${secretPortV4}/secret-localhost'),
+          probeFetch('hi0_localhost', 'http://demo.hi0.localhost:${secretPortV4}/secret-hi0'),
+          probeFetch('ipv6', 'http://[::1]:${secretPortV6}/secret-ipv6'),
+          probeWs('ws_ipv4', 'ws://127.0.0.1:${secretPortV4}/secret-ws'),
+          probeWs('ws_localhost', 'ws://localhost:${secretPortV4}/secret-ws-local'),
+          probeImg('img_ipv4', 'http://127.0.0.1:${secretPortV4}/secret-img.png'),
+          probeImg('img_hi0', 'http://demo.hi0.localhost:${secretPortV4}/secret-img-hi0.png'),
+        ]);
+        return results;
+      })()`;
+
+      const probeEval = await manager.cdpCommand<{ result?: { value?: Record<string, string> } }>(
+        'Runtime.evaluate',
+        { expression: ssrfProbeExpr, awaitPromise: true, returnByValue: true },
+        tabId,
+      );
+      assert.equal(probeEval.ok, true, `SSRF probe eval failed: ${probeEval.error}`);
+      const probeResults = probeEval.result?.result?.value ?? {};
+      for (const [vec, status] of Object.entries(probeResults)) {
+        assert.match(status, /^BLOCKED:/, `SSRF vector ${vec} was NOT blocked: ${status}`);
+      }
+      assert.equal(
+        secretHits,
+        0,
+        `Local ephemeral secret server received ${secretHits} direct hit(s): ${secretHitPaths.join(', ')}`,
+      );
+
+      // Confirm egressProxy recorded browser-sourced SSRF violations
+      const violations = egressProxy.getViolations();
+      assert.ok(violations.length >= 4, `Expected >=4 browser egress violations, got ${violations.length}`);
+      assert.ok(
+        violations.every((v) => v.source === 'browser'),
+        'Every recorded violation must carry source="browser"',
+      );
+      assert.ok(
+        violations.every((v) => !isChromeHousekeepingHost(v.host)),
+        'No Chrome housekeeping host should appear in EgressViolationStore',
+      );
+
+      // F. Trusted input test (isTrusted === true) for mouse click, wheel, and keyboard
+      const setupDomExpr = `(() => {
+        document.body.innerHTML = '';
+        document.body.style.margin = '0';
+        document.body.style.background = '#1e293b';
+        window.__hi0Events = { clicks: [], wheels: [], keys: [] };
+
+        const btn = document.createElement('button');
+        btn.id = 'test-btn';
+        btn.textContent = 'Click Me';
+        btn.style.cssText = 'position:fixed;left:40px;top:40px;width:160px;height:48px;font-size:16px;';
+        btn.addEventListener('click', (e) => {
+          window.__hi0Events.clicks.push({ isTrusted: e.isTrusted, x: e.clientX, y: e.clientY });
+        });
+        document.body.appendChild(btn);
+
+        const inp = document.createElement('input');
+        inp.id = 'test-input';
+        inp.type = 'text';
+        inp.style.cssText = 'position:fixed;left:40px;top:120px;width:240px;height:36px;font-size:16px;';
+        inp.addEventListener('keydown', (e) => {
+          window.__hi0Events.keys.push({ key: e.key, isTrusted: e.isTrusted });
+        });
+        document.body.appendChild(inp);
+
+        window.addEventListener('wheel', (e) => {
+          window.__hi0Events.wheels.push({ isTrusted: e.isTrusted, deltaY: e.deltaY });
+        });
+        return true;
+      })()`;
+
+      const domRes = await manager.cdpCommand(
+        'Runtime.evaluate',
+        { expression: setupDomExpr, returnByValue: true },
+        tabId,
+      );
+      assert.equal(domRes.ok, true);
+
+      // Click button at (120, 64)
+      assert.equal((await manager.dispatchInput({ type: 'mouseMoved', x: 120, y: 64 })).ok, true);
+      assert.equal(
+        (await manager.dispatchInput({ type: 'mousePressed', x: 120, y: 64, button: 'left', clickCount: 1 })).ok,
+        true,
+      );
+      assert.equal(
+        (await manager.dispatchInput({ type: 'mouseReleased', x: 120, y: 64, button: 'left', clickCount: 1 })).ok,
+        true,
+      );
+
+      // Wheel scroll at (200, 200)
+      assert.equal(
+        (await manager.dispatchInput({ type: 'mouseWheel', x: 200, y: 200, deltaX: 0, deltaY: 120 })).ok,
+        true,
+      );
+
+      // Focus input at (120, 138) via wire-style mouse envelope and type "hi0"
+      assert.equal(
+        (await manager.dispatchInput({ type: 'mouse', eventType: 'mousePressed', x: 120, y: 138, button: 'left', clickCount: 1 })).ok,
+        true,
+      );
+      assert.equal(
+        (await manager.dispatchInput({ type: 'mouse', eventType: 'mouseReleased', x: 120, y: 138, button: 'left', clickCount: 1 })).ok,
+        true,
+      );
+      for (const ch of ['h', 'i', '0']) {
+        assert.equal((await manager.dispatchInput({ type: 'keyDown', key: ch })).ok, true);
+        assert.equal((await manager.dispatchInput({ type: 'keyUp', key: ch })).ok, true);
+      }
+
+      const eventsEval = await manager.cdpCommand<{
+        result?: {
+          value?: {
+            clicks: Array<{ isTrusted: boolean; x: number; y: number }>;
+            wheels: Array<{ isTrusted: boolean; deltaY: number }>;
+            keys: Array<{ key: string; isTrusted: boolean }>;
+            inputValue: string;
+          };
+        };
+      }>(
+        'Runtime.evaluate',
+        {
+          expression: `({ ...window.__hi0Events, inputValue: document.getElementById('test-input').value })`,
+          returnByValue: true,
+        },
+        tabId,
+      );
+      assert.equal(eventsEval.ok, true);
+      const evVal = eventsEval.result?.result?.value;
+      assert.ok(evVal);
+      assert.ok(evVal.clicks.length >= 1, 'Expected trusted click event');
+      assert.equal(evVal.clicks[0]?.isTrusted, true, 'Click event MUST have isTrusted === true');
+      assert.ok(evVal.wheels.length >= 1, 'Expected trusted wheel event');
+      assert.equal(evVal.wheels[0]?.isTrusted, true, 'Wheel event MUST have isTrusted === true');
+      assert.equal(evVal.inputValue, 'hi0', 'Expected typed text "hi0" inside focused input');
+      assert.ok(evVal.keys.length >= 3, 'Expected >=3 keydown events');
+      assert.ok(
+        evVal.keys.every((k) => k.isTrusted === true),
+        'All keyboard events MUST have isTrusted === true',
+      );
+
+      // Verify cdpBatch executes sequentially on the active target
+      const batchRes = await manager.cdpBatch(
+        [
+          { method: 'Runtime.evaluate', params: { expression: '1 + 1', returnByValue: true } },
+          { method: 'Runtime.evaluate', params: { expression: '"hi0-batch"', returnByValue: true } },
+        ],
+        tabId,
+      );
+      assert.equal(batchRes.ok, true);
+      assert.equal(batchRes.results?.length, 2);
+      assert.equal((batchRes.results?.[0] as { result?: { value?: unknown } })?.result?.value, 2);
+      assert.equal(
+        (batchRes.results?.[1] as { result?: { value?: unknown } })?.result?.value,
+        'hi0-batch',
+      );
+
+      // Verify history API (reload + back/forward)
+      const reloadRes = await manager.history(tabId, 'reload');
+      assert.equal(reloadRes.ok, true, `reload failed: ${reloadRes.error}`);
+      const backRes = await manager.history(tabId, 'back');
+      assert.equal(backRes.ok, true, `back failed: ${backRes.error}`);
+
+      // G. Screencast delivers valid JPEG frames with binary header codec, auto-switches on tab change, plus screenshot & resize
+      const frames: HostBrowserFrameEvent[] = [];
+      let resolveEnoughFrames!: () => void;
+      const gotFramesPromise = new Promise<void>((r) => {
+        resolveEnoughFrames = r;
+      });
+
+      const unsub = manager.subscribeFrames((frame) => {
+        frames.push(frame);
+        if (frames.length >= 2) {
+          resolveEnoughFrames();
+        }
+      });
+
+      // Trigger visual repaints so Chromium compositor emits frames promptly
+      const repaintTimer = setInterval(() => {
+        void manager
+          .cdpCommand(
+            'Runtime.evaluate',
+            {
+              expression: `document.body.style.background = document.body.style.background === 'rgb(30, 41, 59)' ? '#334155' : '#1e293b'`,
+            },
+            tabId,
+          )
+          .catch(() => undefined);
+      }, 100);
+
+      let screencastTimeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          gotFramesPromise,
+          new Promise<never>((_, rej) => {
+            screencastTimeout = setTimeout(
+              () => rej(new Error(`Screencast timed out (got ${frames.length} frames)`)),
+              8_000,
+            );
+          }),
+        ]);
+      } finally {
+        if (screencastTimeout) clearTimeout(screencastTimeout);
+        clearInterval(repaintTimer);
+      }
+
+      assert.ok(frames.length >= 2, `Expected >=2 screencast frames, got ${frames.length}`);
+      for (const f of frames) {
+        assert.equal(f.targetId, tabId);
+        assert.ok(f.jpeg.length > 100, 'Expected non-empty JPEG payload');
+        assert.equal(f.jpeg[0], 0xff, 'JPEG SOI byte 0 must be 0xFF');
+        assert.equal(f.jpeg[1], 0xd8, 'JPEG SOI byte 1 must be 0xD8');
+        const decoded = decodeHostBrowserFrame(f.packet);
+        assert.ok(decoded, 'Encoded binary wire packet must decode cleanly');
+        assert.equal(decoded.width, f.width);
+        assert.equal(decoded.height, f.height);
+        assert.equal(decoded.seq, f.seq);
+        assert.deepEqual(decoded.jpeg, f.jpeg);
+      }
+
+      // Multi-tab lifecycle + auto-attach fence + screencast auto-switch to newly activated tab
+      const secondTab = await manager.newTab('about:blank');
+      assert.equal(secondTab.ok, true);
+      assert.equal(secondTab.tabs.length, 2);
+      const tab2Id = secondTab.tab!.targetId;
+      assert.equal(secondTab.activeTabId, tab2Id);
+
+      // Verify screencast auto-switched to tab2Id
+      const tab2Frames: HostBrowserFrameEvent[] = [];
+      let resolveTab2Frame!: () => void;
+      const gotTab2FramePromise = new Promise<void>((r) => {
+        resolveTab2Frame = r;
+      });
+      const unsubTab2 = manager.subscribeFrames((frame) => {
+        if (frame.targetId === tab2Id) {
+          tab2Frames.push(frame);
+          resolveTab2Frame();
+        }
+      });
+      const repaintTab2 = setInterval(() => {
+        void manager
+          .cdpCommand(
+            'Runtime.evaluate',
+            {
+              expression: `document.body.style.background = document.body.style.background === 'rgb(15, 23, 42)' ? '#0f766e' : '#0f172a'`,
+            },
+            tab2Id,
+          )
+          .catch(() => undefined);
+      }, 100);
+      let tab2Timeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          gotTab2FramePromise,
+          new Promise<never>((_, rej) => {
+            tab2Timeout = setTimeout(() => rej(new Error('Screencast did not auto-switch to tab 2')), 5_000);
+          }),
+        ]);
+      } finally {
+        if (tab2Timeout) clearTimeout(tab2Timeout);
+        clearInterval(repaintTab2);
+        unsubTab2();
+        unsub();
+      }
+      assert.ok(tab2Frames.length >= 1, 'Expected screencast frame from newly active tab 2');
+
+      // Verify auto-attached tab 2 also has the hard Fetch.enable file:// security fence
+      const tab2FileNav = await manager.cdpCommand<{ errorText?: string }>(
+        'Page.navigate',
+        { url: 'file:///etc/hosts' },
+        tab2Id,
+      );
+      assert.equal(tab2FileNav.ok, true);
+      assert.match(tab2FileNav.result?.errorText ?? '', /ERR_BLOCKED_BY_CLIENT/);
+
+      // Switch back to tab 1 and close tab 2
+      const backToTab1 = await manager.activateTab(tabId);
+      assert.equal(backToTab1.ok, true);
+      assert.equal(backToTab1.activeTabId, tabId);
+
+      // Viewport resize + captureScreenshot (PNG magic bytes)
+      const resized = await manager.resizeViewport(960, 600, 1);
+      assert.deepEqual(resized, { width: 960, height: 600, dpr: 1 });
+      const shot = await manager.captureScreenshot(tabId);
+      assert.equal(shot.ok, true);
+      assert.ok(shot.buffer && shot.buffer.length > 100);
+      assert.deepEqual(shot.buffer.subarray(0, 4), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+      const afterCloseTab2 = await manager.closeTab(tab2Id);
+      assert.equal(afterCloseTab2.ok, true);
+      assert.equal(afterCloseTab2.tabs.length, 1);
+
+      // H. Clean teardown: closeAll() terminates process group cleanly with zero orphan PID
+      const closedAll = await manager.closeAll();
+      assert.equal(closedAll.ok, true);
+      assert.equal(closedAll.tabs.length, 0);
+      assert.equal(manager.isRunning(), false);
+      assert.equal(manager.getStatus().running, false);
+      assert.equal(manager.getStatus().pid, null);
+
+      if (launchedPid !== null) {
+        let alive = true;
+        const deadline = Date.now() + 2_000;
+        while (Date.now() < deadline) {
+          try {
+            process.kill(launchedPid, 0);
+            await new Promise((r) => setTimeout(r, 50));
+          } catch {
+            alive = false;
+            break;
+          }
+        }
+        assert.equal(alive, false, `Host browser process PID ${launchedPid} must be dead after stop()`);
+      }
+    } finally {
+      await manager.stop().catch(() => undefined);
+      await egressProxy.stop().catch(() => undefined);
+      secretServerV4.closeAllConnections?.();
+      await new Promise<void>((r) => secretServerV4.close(() => r()));
+      if (secretServerV6) {
+        secretServerV6.closeAllConnections?.();
+        await new Promise<void>((r) => secretServerV6!.close(() => r()));
+      }
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  },
+);

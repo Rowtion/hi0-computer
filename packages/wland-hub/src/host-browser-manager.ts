@@ -1,0 +1,2050 @@
+import { mkdirSync } from 'node:fs';
+import WebSocket, { type RawData } from 'ws';
+import type { HostEgressProxy } from './egress-proxy.js';
+import {
+  detectHostBrowser,
+  launchHostBrowser,
+  type HostBrowserBinary,
+  type HostBrowserKind,
+  type LaunchedHostBrowser,
+} from './host-browser-launcher.js';
+import type {
+  CdpBatchCommand,
+  CdpBatchResult,
+  CdpCommandResult,
+  CdpTarget,
+} from './vm-driver.js';
+
+export const HOST_BROWSER_FRAME_MAGIC = 0x48; // 'H'
+export const HOST_BROWSER_FRAME_CODEC_JPEG = 0x01;
+export const HOST_BROWSER_FRAME_HEADER_BYTES = 10;
+
+export const HOST_BROWSER_BLOCKED_FETCH_PATTERNS: ReadonlyArray<{ urlPattern: string }> = [
+  { urlPattern: 'file://*' },
+  { urlPattern: 'chrome://*' },
+  { urlPattern: 'chrome-extension://*' },
+  { urlPattern: 'devtools://*' },
+  { urlPattern: 'view-source:*' },
+];
+
+/**
+ * Encode a JPEG screencast frame into the frozen `/ws/host-browser` binary wire packet:
+ * Byte 0: 0x48 ('H')
+ * Byte 1: 0x01 (JPEG)
+ * Bytes 2-3: uint16BE width
+ * Bytes 4-5: uint16BE height
+ * Bytes 6-9: uint32BE seq
+ * Bytes 10..end: JPEG bytes
+ */
+export function encodeHostBrowserFrame(
+  width: number,
+  height: number,
+  seq: number,
+  jpegBuf: Buffer | Uint8Array,
+): Buffer {
+  const w = Math.max(0, Math.min(0xffff, Math.round(Number.isFinite(width) ? width : 0)));
+  const h = Math.max(0, Math.min(0xffff, Math.round(Number.isFinite(height) ? height : 0)));
+  const s = (Math.floor(Number.isFinite(seq) ? seq : 0) >>> 0);
+  const body = Buffer.isBuffer(jpegBuf)
+    ? jpegBuf
+    : Buffer.from(jpegBuf.buffer, jpegBuf.byteOffset, jpegBuf.byteLength);
+  const out = Buffer.allocUnsafe(HOST_BROWSER_FRAME_HEADER_BYTES + body.length);
+  out[0] = HOST_BROWSER_FRAME_MAGIC;
+  out[1] = HOST_BROWSER_FRAME_CODEC_JPEG;
+  out.writeUInt16BE(w, 2);
+  out.writeUInt16BE(h, 4);
+  out.writeUInt32BE(s, 6);
+  body.copy(out, HOST_BROWSER_FRAME_HEADER_BYTES);
+  return out;
+}
+
+export interface DecodedHostBrowserFrame {
+  magic: number;
+  codec: number;
+  width: number;
+  height: number;
+  seq: number;
+  jpeg: Buffer;
+}
+
+export function decodeHostBrowserFrame(packet: Buffer | Uint8Array): DecodedHostBrowserFrame | null {
+  const buf = Buffer.isBuffer(packet)
+    ? packet
+    : Buffer.from(packet.buffer, packet.byteOffset, packet.byteLength);
+  if (buf.length < HOST_BROWSER_FRAME_HEADER_BYTES) return null;
+  const magic = buf[0]!;
+  const codec = buf[1]!;
+  if (magic !== HOST_BROWSER_FRAME_MAGIC || codec !== HOST_BROWSER_FRAME_CODEC_JPEG) {
+    return null;
+  }
+  const width = buf.readUInt16BE(2);
+  const height = buf.readUInt16BE(4);
+  const seq = buf.readUInt32BE(6);
+  const jpeg = buf.subarray(HOST_BROWSER_FRAME_HEADER_BYTES);
+  return { magic, codec, width, height, seq, jpeg };
+}
+
+/**
+ * Strict top-level navigation URL guard for the Host GPU Browser.
+ * Allows ONLY `http:`, `https:`, and exact `about:blank`.
+ * Rejects `file:`, `chrome:`, `chrome-extension:`, `devtools:`, `view-source:`,
+ * `javascript:`, `data:`, `blob:`, `vbscript:`, control chars, and userinfo spoofing.
+ */
+export function validateHostBrowserNavigationUrl(
+  rawUrl: string,
+): { ok: true; url: string } | { ok: false; error: string } {
+  if (typeof rawUrl !== 'string') {
+    return { ok: false, error: 'URL must be a string' };
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'URL must not be empty' };
+  }
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    return { ok: false, error: 'URL contains forbidden control characters' };
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === 'about:blank') {
+    return { ok: true, url: 'about:blank' };
+  }
+  if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
+    const schemeMatch = /^([a-z][a-z0-9+.-]*):/i.exec(trimmed);
+    const scheme = schemeMatch ? `${schemeMatch[1]!.toLowerCase()}:` : 'relative/unknown';
+    return {
+      ok: false,
+      error: `Disallowed URL scheme (${scheme}): only http:, https:, and about:blank are permitted`,
+    };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: `Malformed URL: ${trimmed}` };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      ok: false,
+      error: `Disallowed URL protocol (${parsed.protocol}): only http:, https:, and about:blank are permitted`,
+    };
+  }
+  if (!parsed.hostname) {
+    return { ok: false, error: 'URL hostname must not be empty' };
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    return { ok: false, error: 'URLs with embedded credentials (userinfo) are not permitted' };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+export interface HostBrowserTabItem {
+  id: string;
+  appId: string;
+  targetId: string;
+  title: string;
+  url: string;
+  canGoBack: boolean;
+  canGoForward: boolean;
+}
+
+export interface HostBrowserViewport {
+  width: number;
+  height: number;
+  dpr: number;
+}
+
+export interface HostBrowserStatus {
+  ok: true;
+  backend: 'host-cdp';
+  available: boolean;
+  running: boolean;
+  activeTabId: string | null;
+  tabCount: number;
+  viewport: HostBrowserViewport;
+  binary: { name: string; kind: HostBrowserKind; path: string } | null;
+  pid: number | null;
+  debugPort: number | null;
+}
+
+export interface HostBrowserTabsResponse {
+  ok: boolean;
+  backend: 'host-cdp';
+  activeTabId: string | null;
+  tabs: HostBrowserTabItem[];
+  tab?: HostBrowserTabItem;
+  error?: string;
+}
+
+export interface HostBrowserNavigateResult {
+  ok: boolean;
+  backend: 'host-cdp';
+  tabId: string;
+  url?: string;
+  frameId?: string;
+  errorText?: string;
+  error?: string;
+}
+
+export interface HostBrowserHistoryResult {
+  ok: boolean;
+  backend: 'host-cdp';
+  action: 'back' | 'forward' | 'reload';
+  noop?: boolean;
+  error?: string;
+}
+
+export interface HostBrowserScreenshotResult {
+  ok: boolean;
+  targetId: string | null;
+  format: 'png' | 'jpeg';
+  data?: string;
+  buffer?: Buffer;
+  width: number;
+  height: number;
+  error?: string;
+}
+
+export interface HostBrowserFrameEvent {
+  targetId: string;
+  width: number;
+  height: number;
+  seq: number;
+  jpeg: Buffer;
+  /** Pre-encoded binary packet matching /ws/host-browser wire contract. */
+  packet: Buffer;
+  timestamp: number;
+}
+
+export interface HostBrowserStateEvent {
+  type: 'state';
+  backend: 'host-cdp';
+  running: boolean;
+  tabs: HostBrowserTabItem[];
+  activeTabId: string | null;
+  viewport: HostBrowserViewport;
+}
+
+export type HostBrowserMouseButton = 'none' | 'left' | 'middle' | 'right' | 'back' | 'forward';
+
+export type HostBrowserInputEvent =
+  | {
+      type: 'mouseMoved' | 'mousePressed' | 'mouseReleased';
+      x: number;
+      y: number;
+      button?: HostBrowserMouseButton;
+      buttons?: number;
+      clickCount?: number;
+      modifiers?: number;
+    }
+  | {
+      type: 'mouse';
+      eventType: 'mouseMoved' | 'mousePressed' | 'mouseReleased';
+      x: number;
+      y: number;
+      button?: HostBrowserMouseButton;
+      buttons?: number;
+      clickCount?: number;
+      modifiers?: number;
+    }
+  | {
+      type: 'mouseWheel';
+      x: number;
+      y: number;
+      deltaX: number;
+      deltaY: number;
+      modifiers?: number;
+    }
+  | {
+      type: 'wheel';
+      x: number;
+      y: number;
+      deltaX: number;
+      deltaY: number;
+      modifiers?: number;
+    }
+  | {
+      type: 'keyDown' | 'keyUp' | 'char';
+      key?: string;
+      code?: string;
+      text?: string;
+      unmodifiedText?: string;
+      windowsVirtualKeyCode?: number;
+      nativeVirtualKeyCode?: number;
+      modifiers?: number;
+      autoRepeat?: boolean;
+      isKeypad?: boolean;
+    }
+  | {
+      type: 'key';
+      eventType: 'keyDown' | 'keyUp' | 'char';
+      key?: string;
+      code?: string;
+      text?: string;
+      unmodifiedText?: string;
+      windowsVirtualKeyCode?: number;
+      nativeVirtualKeyCode?: number;
+      modifiers?: number;
+      autoRepeat?: boolean;
+      isKeypad?: boolean;
+    };
+
+export interface HostBrowserManagerOptions {
+  /** Isolated per-space Chromium profile directory (never user's personal profile). */
+  profileDir: string;
+  /** Workspace downloads directory passed to Browser.setDownloadBehavior. */
+  downloadsDir: string;
+  /** Shared HostEgressProxy instance (preferred single source of truth). */
+  egressProxy?: HostEgressProxy;
+  /** Explicit loopback egress browser port (if not passing egressProxy). */
+  egressBrowserPort?: number;
+  /** Lazy provider for egress browser port. */
+  getEgressBrowserPort?: () => Promise<number> | number;
+  viewport?: { width?: number; height?: number; dpr?: number };
+  binary?: HostBrowserBinary;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  startupTimeoutMs?: number;
+  commandTimeoutMs?: number;
+  extraLaunchArgs?: readonly string[];
+  launchImpl?: typeof launchHostBrowser;
+}
+
+interface CdpTargetInfo {
+  targetId: string;
+  type: string;
+  title?: string;
+  url?: string;
+  attached?: boolean;
+}
+
+interface PendingCdpRequest {
+  method: string;
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface TrackedTab {
+  targetId: string;
+  title: string;
+  url: string;
+  canGoBack: boolean;
+  canGoForward: boolean;
+}
+
+const BROWSER_SCOPE_PREFIXES = ['Browser.', 'SystemInfo.'];
+const BROWSER_SCOPE_METHODS = new Set([
+  'Target.getTargets',
+  'Target.createTarget',
+  'Target.closeTarget',
+  'Target.activateTarget',
+  'Target.attachToTarget',
+  'Target.detachFromTarget',
+  'Target.setAutoAttach',
+  'Target.setDiscoverTargets',
+  'Target.createBrowserContext',
+  'Target.disposeBrowserContext',
+  'Target.getBrowserContexts',
+]);
+
+function isBrowserScopeMethod(method: string): boolean {
+  if (BROWSER_SCOPE_METHODS.has(method)) return true;
+  return BROWSER_SCOPE_PREFIXES.some((prefix) => method.startsWith(prefix));
+}
+
+function clampViewportDimension(val: number, min: number, max: number, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(val)));
+}
+
+function clampDpr(val: number | undefined, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return fallback;
+  return Math.max(1, Math.min(3, Math.round(val * 100) / 100));
+}
+
+function buttonToButtonsBitmask(button: HostBrowserMouseButton): number {
+  switch (button) {
+    case 'left':
+      return 1;
+    case 'right':
+      return 2;
+    case 'middle':
+      return 4;
+    case 'back':
+      return 8;
+    case 'forward':
+      return 16;
+    default:
+      return 0;
+  }
+}
+
+function toAppId(targetId: string): string {
+  return `host-browser:${targetId}`;
+}
+
+/**
+ * Host GPU Browser engine managing a lazy-started, isolated headless-new Chromium
+ * instance over browser-level CDP with hard security fences (egress-only routing,
+ * Fetch.enable blocking local/internal schemes before execution, download sandboxing,
+ * and file-chooser interception), real-time JPEG screencasting, and trusted input.
+ */
+export class HostBrowserManager {
+  private readonly profileDir: string;
+  private readonly downloadsDir: string;
+  private readonly egressProxy?: HostEgressProxy;
+  private readonly explicitEgressPort?: number;
+  private readonly getEgressBrowserPortFn?: () => Promise<number> | number;
+  private readonly platform: NodeJS.Platform;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly explicitBinary?: HostBrowserBinary;
+  private readonly startupTimeoutMs: number;
+  private readonly commandTimeoutMs: number;
+  private readonly extraLaunchArgs?: readonly string[];
+  private readonly launchImpl: typeof launchHostBrowser;
+
+  private viewport: HostBrowserViewport;
+  private detectedBinary: HostBrowserBinary | null | undefined = undefined;
+  private browser: LaunchedHostBrowser | null = null;
+  private ws: WebSocket | null = null;
+  private startPromise: Promise<void> | null = null;
+  private stopPromise: Promise<void> | null = null;
+  private nextCmdId = 1;
+  private readonly pending = new Map<number, PendingCdpRequest>();
+
+  private readonly tabs = new Map<string, TrackedTab>();
+  private readonly targetToSession = new Map<string, string>();
+  private readonly sessionToTarget = new Map<string, string>();
+  private readonly sessionReady = new Map<string, Promise<void>>();
+  private activeTabId: string | null = null;
+
+  private readonly frameSubscribers = new Set<(frame: HostBrowserFrameEvent) => void>();
+  private readonly stateSubscribers = new Set<(state: HostBrowserStateEvent) => void>();
+  private screencastSessionId: string | null = null;
+  private screencastTargetId: string | null = null;
+  private screencastSyncQueue: Promise<void> = Promise.resolve();
+  private frameSeq = 0;
+
+  constructor(options: HostBrowserManagerOptions) {
+    if (!options.profileDir || !options.profileDir.trim()) {
+      throw new Error('HostBrowserManager requires a non-empty profileDir');
+    }
+    if (!options.downloadsDir || !options.downloadsDir.trim()) {
+      throw new Error('HostBrowserManager requires a non-empty downloadsDir');
+    }
+    this.profileDir = options.profileDir;
+    this.downloadsDir = options.downloadsDir;
+    this.egressProxy = options.egressProxy;
+    this.explicitEgressPort = options.egressBrowserPort;
+    this.getEgressBrowserPortFn = options.getEgressBrowserPort;
+    this.platform = options.platform ?? process.platform;
+    this.env = options.env ?? process.env;
+    this.explicitBinary = options.binary;
+    this.startupTimeoutMs = options.startupTimeoutMs ?? 15_000;
+    this.commandTimeoutMs = Math.max(1_000, Math.min(60_000, options.commandTimeoutMs ?? 15_000));
+    this.extraLaunchArgs = options.extraLaunchArgs;
+    this.launchImpl = options.launchImpl ?? launchHostBrowser;
+    this.viewport = {
+      width: clampViewportDimension(options.viewport?.width ?? 1280, 100, 4096, 1280),
+      height: clampViewportDimension(options.viewport?.height ?? 800, 100, 4096, 800),
+      dpr: clampDpr(options.viewport?.dpr, 1),
+    };
+  }
+
+  private resolveBinary(): HostBrowserBinary | null {
+    if (this.explicitBinary) return this.explicitBinary;
+    if (this.detectedBinary === undefined) {
+      this.detectedBinary = detectHostBrowser({ platform: this.platform, env: this.env });
+    }
+    return this.detectedBinary;
+  }
+
+  isAvailable(): boolean {
+    return this.resolveBinary() !== null;
+  }
+
+  isRunning(): boolean {
+    return (
+      this.browser !== null &&
+      this.browser.isAlive() &&
+      this.ws !== null &&
+      this.ws.readyState === WebSocket.OPEN
+    );
+  }
+
+  getStatus(): HostBrowserStatus {
+    const bin = this.resolveBinary();
+    const running = this.isRunning();
+    return {
+      ok: true,
+      backend: 'host-cdp',
+      available: bin !== null,
+      running,
+      activeTabId: running ? this.activeTabId : null,
+      tabCount: running ? this.tabs.size : 0,
+      viewport: { ...this.viewport },
+      binary: bin ? { name: bin.name, kind: bin.kind, path: bin.path } : null,
+      pid: running && this.browser ? this.browser.pid : null,
+      debugPort: running && this.browser ? this.browser.debugPort : null,
+    };
+  }
+
+  private snapshotTabs(): HostBrowserTabItem[] {
+    const out: HostBrowserTabItem[] = [];
+    for (const tab of this.tabs.values()) {
+      out.push({
+        id: tab.targetId,
+        appId: toAppId(tab.targetId),
+        targetId: tab.targetId,
+        title: tab.title,
+        url: tab.url,
+        canGoBack: tab.canGoBack,
+        canGoForward: tab.canGoForward,
+      });
+    }
+    return out;
+  }
+
+  private emitState(): void {
+    if (this.stateSubscribers.size === 0) return;
+    const running = this.isRunning();
+    const event: HostBrowserStateEvent = {
+      type: 'state',
+      backend: 'host-cdp',
+      running,
+      tabs: running ? this.snapshotTabs() : [],
+      activeTabId: running ? this.activeTabId : null,
+      viewport: { ...this.viewport },
+    };
+    for (const cb of this.stateSubscribers) {
+      try {
+        cb(event);
+      } catch {
+        // Ignore subscriber errors
+      }
+    }
+  }
+
+  subscribeState(cb: (state: HostBrowserStateEvent) => void): () => void {
+    this.stateSubscribers.add(cb);
+    return () => {
+      this.stateSubscribers.delete(cb);
+    };
+  }
+
+  private async resolveEgressBrowserPort(): Promise<number> {
+    if (this.egressProxy) {
+      const existing = this.egressProxy.getBrowserPort();
+      if (existing !== null) return existing;
+      const started = await this.egressProxy.startBrowserListener();
+      return started.port;
+    }
+    if (this.getEgressBrowserPortFn) {
+      const port = await this.getEgressBrowserPortFn();
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error(`Invalid egressBrowserPort from provider: ${String(port)}`);
+      }
+      return port;
+    }
+    if (this.explicitEgressPort !== undefined) {
+      if (
+        !Number.isInteger(this.explicitEgressPort) ||
+        this.explicitEgressPort < 1 ||
+        this.explicitEgressPort > 65535
+      ) {
+        throw new Error(`Invalid egressBrowserPort: ${String(this.explicitEgressPort)}`);
+      }
+      return this.explicitEgressPort;
+    }
+    throw new Error('HostBrowserManager requires egressProxy or egressBrowserPort to start safely');
+  }
+
+  /**
+   * Lazy-start the host browser if not already running. Single-flight deduplicated.
+   */
+  async ensureStarted(): Promise<void> {
+    if (this.isRunning()) return;
+    if (this.stopPromise) {
+      await this.stopPromise;
+    }
+    if (this.startPromise) {
+      return this.startPromise;
+    }
+    this.startPromise = this.doStart().finally(() => {
+      this.startPromise = null;
+    });
+    return this.startPromise;
+  }
+
+  private async doStart(): Promise<void> {
+    const binary = this.resolveBinary();
+    if (!binary) {
+      throw new Error('Host browser binary is unavailable or disabled');
+    }
+    const egressBrowserPort = await this.resolveEgressBrowserPort();
+    mkdirSync(this.downloadsDir, { recursive: true });
+
+    const launched = await this.launchImpl({
+      profileDir: this.profileDir,
+      egressBrowserPort,
+      width: this.viewport.width,
+      height: this.viewport.height,
+      binary,
+      platform: this.platform,
+      env: this.env,
+      startupTimeoutMs: this.startupTimeoutMs,
+      extraArgs: this.extraLaunchArgs,
+    });
+
+    this.browser = launched;
+    launched.onExit(() => {
+      if (this.browser === launched) {
+        this.cleanupDisconnectedState();
+      }
+    });
+
+    try {
+      const ws = await this.connectWebSocket(launched.wsUrl);
+      this.ws = ws;
+      ws.on('message', (data) => this.handleWsMessage(data));
+      ws.on('close', () => {
+        if (this.ws === ws) {
+          this.cleanupDisconnectedState();
+        }
+      });
+      ws.on('error', () => {
+        // Error is followed by close; prevent unhandled EventEmitter error
+      });
+
+      // 1. Restrict browser downloads strictly to workspace downloadsDir
+      await this.sendRaw('Browser.setDownloadBehavior', {
+        behavior: 'allow',
+        downloadPath: this.downloadsDir,
+        eventsEnabled: true,
+      });
+
+      // 2. Discover targets so tab lifecycle stays synchronized
+      await this.sendRaw('Target.setDiscoverTargets', { discover: true });
+
+      // 3. Auto-attach ALL current & future targets paused on start so security fences
+      //    are installed BEFORE any page/iframe/worker executes or loads resources
+      await this.sendRaw('Target.setAutoAttach', {
+        autoAttach: true,
+        waitForDebuggerOnStart: true,
+        flatten: true,
+      });
+
+      // Ensure at least the initial page target is attached & fenced
+      await this.ensureInitialTargetsAttached();
+
+      if (!this.activeTabId || !this.tabs.has(this.activeTabId)) {
+        const firstTab = this.tabs.keys().next().value as string | undefined;
+        this.activeTabId = firstTab ?? null;
+      }
+
+      // If any frame subscribers connected before lazy start, kick off screencast now
+      if (this.frameSubscribers.size > 0 && this.activeTabId) {
+        await this.syncScreencast();
+      }
+      this.emitState();
+    } catch (err) {
+      await this.stop().catch(() => undefined);
+      throw err;
+    }
+  }
+
+  private connectWebSocket(wsUrl: string): Promise<WebSocket> {
+    return new Promise<WebSocket>((resolve, reject) => {
+      const ws = new WebSocket(wsUrl, {
+        handshakeTimeout: Math.min(10_000, this.startupTimeoutMs),
+        perMessageDeflate: false,
+      });
+      const onOpen = () => {
+        ws.off('error', onError);
+        resolve(ws);
+      };
+      const onError = (err: Error) => {
+        ws.off('open', onOpen);
+        reject(new Error(`CDP WebSocket connection failed (${wsUrl}): ${err.message}`));
+      };
+      ws.once('open', onOpen);
+      ws.once('error', onError);
+    });
+  }
+
+  private async ensureInitialTargetsAttached(): Promise<void> {
+    const res = (await this.sendRaw('Target.getTargets', {})) as { targetInfos?: CdpTargetInfo[] } | undefined;
+    const infos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
+    for (const info of infos) {
+      if (info.type === 'page' && info.targetId && !info.url?.startsWith('devtools://')) {
+        if (!this.tabs.has(info.targetId)) {
+          this.tabs.set(info.targetId, {
+            targetId: info.targetId,
+            title: info.title ?? '',
+            url: info.url ?? 'about:blank',
+            canGoBack: false,
+            canGoForward: false,
+          });
+        }
+        if (!this.targetToSession.has(info.targetId)) {
+          try {
+            const attached = (await this.sendRaw('Target.attachToTarget', {
+              targetId: info.targetId,
+              flatten: true,
+            })) as { sessionId?: string } | undefined;
+            if (attached?.sessionId && !this.sessionReady.has(attached.sessionId)) {
+              this.onAttachedToTarget({
+                sessionId: attached.sessionId,
+                targetInfo: info,
+                waitingForDebugger: false,
+              });
+            }
+          } catch {
+            // Target may already be auto-attached or closed
+          }
+        }
+      }
+    }
+    const pendingReady = [...this.sessionReady.values()];
+    if (pendingReady.length > 0) {
+      await Promise.allSettled(pendingReady);
+    }
+  }
+
+  private cleanupDisconnectedState(): void {
+    this.ws = null;
+    this.screencastSessionId = null;
+    this.screencastTargetId = null;
+    this.tabs.clear();
+    this.targetToSession.clear();
+    this.sessionToTarget.clear();
+    this.sessionReady.clear();
+    this.activeTabId = null;
+
+    for (const req of this.pending.values()) {
+      clearTimeout(req.timer);
+      req.reject(new Error(`CDP connection closed while awaiting ${req.method}`));
+    }
+    this.pending.clear();
+    this.emitState();
+  }
+
+  async stop(graceMs?: number): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
+    this.stopPromise = (async () => {
+      const ws = this.ws;
+      const browser = this.browser;
+
+      // Best-effort graceful stop of screencast & browser before terminating process group
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        if (this.screencastSessionId) {
+          await this.sendRaw('Page.stopScreencast', {}, this.screencastSessionId, 1_000).catch(
+            () => undefined,
+          );
+        }
+        await this.sendRaw('Browser.close', {}, undefined, 1_500).catch(() => undefined);
+        try {
+          ws.close();
+        } catch {
+          // Ignore
+        }
+      }
+
+      this.browser = null;
+      this.cleanupDisconnectedState();
+
+      if (browser) {
+        await browser.stop(graceMs).catch(() => undefined);
+      }
+    })().finally(() => {
+      this.stopPromise = null;
+    });
+    return this.stopPromise;
+  }
+
+  private sendRaw(
+    method: string,
+    params?: Record<string, unknown>,
+    sessionId?: string,
+    timeoutMs = this.commandTimeoutMs,
+  ): Promise<unknown> {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error(`CDP WebSocket is not connected (method=${method})`));
+    }
+    const id = this.nextCmdId++;
+    const payload: Record<string, unknown> = { id, method };
+    if (params !== undefined) payload.params = params;
+    if (sessionId) payload.sessionId = sessionId;
+
+    return new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP command timed out after ${timeoutMs}ms: ${method}`));
+      }, timeoutMs);
+      timer.unref?.();
+
+      this.pending.set(id, { method, resolve, reject, timer });
+      try {
+        ws.send(JSON.stringify(payload), (err) => {
+          if (err) {
+            const entry = this.pending.get(id);
+            if (entry) {
+              this.pending.delete(id);
+              clearTimeout(entry.timer);
+              entry.reject(new Error(`CDP send failed (${method}): ${err.message}`));
+            }
+          }
+        });
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  private handleWsMessage(raw: RawData): void {
+    let msg: {
+      id?: number;
+      method?: string;
+      params?: Record<string, unknown>;
+      sessionId?: string;
+      result?: unknown;
+      error?: { code?: number; message?: string; data?: string };
+    };
+    try {
+      const text =
+        typeof raw === 'string'
+          ? raw
+          : Array.isArray(raw)
+            ? Buffer.concat(raw).toString('utf8')
+            : Buffer.from(raw as Buffer).toString('utf8');
+      msg = JSON.parse(text);
+    } catch {
+      return;
+    }
+
+    if (typeof msg.id === 'number') {
+      const pending = this.pending.get(msg.id);
+      if (!pending) return;
+      this.pending.delete(msg.id);
+      clearTimeout(pending.timer);
+      if (msg.error) {
+        const detail = msg.error.data ? ` (${msg.error.data})` : '';
+        pending.reject(
+          new Error(`CDP ${pending.method} failed: ${msg.error.message ?? 'unknown error'}${detail}`),
+        );
+      } else {
+        pending.resolve(msg.result ?? {});
+      }
+      return;
+    }
+
+    if (typeof msg.method === 'string') {
+      this.handleCdpEvent(msg.method, msg.params ?? {}, msg.sessionId);
+    }
+  }
+
+  private handleCdpEvent(
+    method: string,
+    params: Record<string, unknown>,
+    sessionId?: string,
+  ): void {
+    switch (method) {
+      case 'Target.attachedToTarget': {
+        this.onAttachedToTarget(
+          params as {
+            sessionId?: string;
+            targetInfo?: CdpTargetInfo;
+            waitingForDebugger?: boolean;
+          },
+        );
+        return;
+      }
+      case 'Target.detachedFromTarget': {
+        const sid = typeof params.sessionId === 'string' ? params.sessionId : undefined;
+        if (sid) {
+          const tid = this.sessionToTarget.get(sid);
+          this.sessionToTarget.delete(sid);
+          this.sessionReady.delete(sid);
+          if (tid && this.targetToSession.get(tid) === sid) {
+            this.targetToSession.delete(tid);
+          }
+          if (this.screencastSessionId === sid) {
+            this.screencastSessionId = null;
+            this.screencastTargetId = null;
+          }
+        }
+        return;
+      }
+      case 'Target.targetCreated': {
+        const info = params.targetInfo as CdpTargetInfo | undefined;
+        if (info?.type === 'page' && info.targetId && !info.url?.startsWith('devtools://')) {
+          if (!this.tabs.has(info.targetId)) {
+            this.tabs.set(info.targetId, {
+              targetId: info.targetId,
+              title: info.title ?? '',
+              url: info.url ?? 'about:blank',
+              canGoBack: false,
+              canGoForward: false,
+            });
+            if (!this.activeTabId) {
+              this.activeTabId = info.targetId;
+            }
+            this.emitState();
+          }
+        }
+        return;
+      }
+      case 'Target.targetInfoChanged': {
+        const info = params.targetInfo as CdpTargetInfo | undefined;
+        if (info?.type === 'page' && info.targetId && !info.url?.startsWith('devtools://')) {
+          const existing = this.tabs.get(info.targetId);
+          if (existing) {
+            const changed =
+              existing.title !== (info.title ?? existing.title) ||
+              existing.url !== (info.url ?? existing.url);
+            existing.title = info.title ?? existing.title;
+            existing.url = info.url ?? existing.url;
+            if (changed) this.emitState();
+          } else {
+            this.tabs.set(info.targetId, {
+              targetId: info.targetId,
+              title: info.title ?? '',
+              url: info.url ?? 'about:blank',
+              canGoBack: false,
+              canGoForward: false,
+            });
+            this.emitState();
+          }
+        }
+        return;
+      }
+      case 'Target.targetDestroyed': {
+        const tid = typeof params.targetId === 'string' ? params.targetId : undefined;
+        if (tid && this.tabs.has(tid)) {
+          this.tabs.delete(tid);
+          const sid = this.targetToSession.get(tid);
+          if (sid) {
+            this.targetToSession.delete(tid);
+            this.sessionToTarget.delete(sid);
+            this.sessionReady.delete(sid);
+          }
+          if (this.screencastTargetId === tid) {
+            this.screencastSessionId = null;
+            this.screencastTargetId = null;
+          }
+          if (this.activeTabId === tid) {
+            const next = this.tabs.keys().next().value as string | undefined;
+            this.activeTabId = next ?? null;
+            if (this.frameSubscribers.size > 0) {
+              void this.syncScreencast();
+            }
+          }
+          this.emitState();
+        }
+        return;
+      }
+      case 'Fetch.requestPaused': {
+        // Hard security fence: every paused request matches a forbidden local/internal URL pattern.
+        const requestId = typeof params.requestId === 'string' ? params.requestId : null;
+        if (requestId && sessionId) {
+          void this.sendRaw(
+            'Fetch.failRequest',
+            { requestId, errorReason: 'BlockedByClient' },
+            sessionId,
+            5_000,
+          ).catch(() => undefined);
+        }
+        return;
+      }
+      case 'Page.frameNavigated': {
+        if (!sessionId) return;
+        const tid = this.sessionToTarget.get(sessionId);
+        const frame = params.frame as { parentId?: string; url?: string } | undefined;
+        if (tid && frame && !frame.parentId && typeof frame.url === 'string') {
+          const tab = this.tabs.get(tid);
+          if (tab) {
+            tab.url = frame.url;
+            void this.refreshTabHistoryFlags(tid).finally(() => this.emitState());
+          }
+        }
+        return;
+      }
+      case 'Page.navigatedWithinDocument': {
+        if (!sessionId) return;
+        const tid = this.sessionToTarget.get(sessionId);
+        const url = typeof params.url === 'string' ? params.url : undefined;
+        if (tid && url) {
+          const tab = this.tabs.get(tid);
+          if (tab) {
+            tab.url = url;
+            void this.refreshTabHistoryFlags(tid).finally(() => this.emitState());
+          }
+        }
+        return;
+      }
+      case 'Page.screencastFrame': {
+        this.handleScreencastFrame(params, sessionId);
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  private onAttachedToTarget(params: {
+    sessionId?: string;
+    targetInfo?: CdpTargetInfo;
+    waitingForDebugger?: boolean;
+  }): void {
+    const sessionId = params.sessionId;
+    const info = params.targetInfo;
+    if (!sessionId || !info?.targetId) return;
+
+    if (this.sessionReady.has(sessionId)) {
+      if (params.waitingForDebugger) {
+        void this.sendRaw('Runtime.runIfWaitingForDebugger', {}, sessionId).catch(() => undefined);
+      }
+      return;
+    }
+
+    const targetId = info.targetId;
+    this.sessionToTarget.set(sessionId, targetId);
+    if (info.type === 'page' && !info.url?.startsWith('devtools://')) {
+      this.targetToSession.set(targetId, sessionId);
+      if (!this.tabs.has(targetId)) {
+        this.tabs.set(targetId, {
+          targetId,
+          title: info.title ?? '',
+          url: info.url ?? 'about:blank',
+          canGoBack: false,
+          canGoForward: false,
+        });
+      }
+      if (!this.activeTabId) {
+        this.activeTabId = targetId;
+      }
+    }
+
+    const ready = this.installTargetSecurityFence(
+      sessionId,
+      info,
+      Boolean(params.waitingForDebugger),
+    );
+    this.sessionReady.set(sessionId, ready);
+  }
+
+  /**
+   * Install the mandatory per-target security fence BEFORE `Runtime.runIfWaitingForDebugger`:
+   * 1. `Fetch.enable` blocking file://, chrome://, chrome-extension://, devtools://, view-source:*
+   * 2. `Page.enable` + `Page.setInterceptFileChooserDialog({ enabled: true })` (page targets)
+   * 3. Viewport device metrics emulation matching current HostBrowserViewport (page targets)
+   * 4. `Runtime.runIfWaitingForDebugger` to safely resume execution
+   */
+  private async installTargetSecurityFence(
+    sessionId: string,
+    info: CdpTargetInfo,
+    waitingForDebugger: boolean,
+  ): Promise<void> {
+    try {
+      // Layer 1: Block forbidden local/internal URL schemes on EVERY target (pages, iframes, workers)
+      await this.sendRaw(
+        'Fetch.enable',
+        { patterns: HOST_BROWSER_BLOCKED_FETCH_PATTERNS as unknown as Record<string, unknown>[] },
+        sessionId,
+      ).catch(() => undefined);
+
+      if (info.type === 'page') {
+        // Layer 2: Auto-attach child OOPIFs & dedicated workers paused so they inherit Fetch fence
+        await this.sendRaw(
+          'Target.setAutoAttach',
+          { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
+          sessionId,
+        ).catch(() => undefined);
+
+        // Layer 3: Enable Page domain & intercept native OS file chooser dialogs
+        await this.sendRaw('Page.enable', {}, sessionId).catch(() => undefined);
+        await this.sendRaw(
+          'Page.setInterceptFileChooserDialog',
+          { enabled: true },
+          sessionId,
+        ).catch(() => undefined);
+
+        // Layer 4: Align viewport metrics immediately
+        await this.sendRaw(
+          'Emulation.setDeviceMetricsOverride',
+          {
+            width: this.viewport.width,
+            height: this.viewport.height,
+            deviceScaleFactor: this.viewport.dpr,
+            mobile: false,
+          },
+          sessionId,
+        ).catch(() => undefined);
+      }
+    } finally {
+      if (waitingForDebugger) {
+        await this.sendRaw('Runtime.runIfWaitingForDebugger', {}, sessionId).catch(() => undefined);
+      }
+    }
+  }
+
+  private async waitForTargetSession(targetId: string, timeoutMs = 5_000): Promise<string> {
+    const existing = this.targetToSession.get(targetId);
+    if (existing) {
+      const ready = this.sessionReady.get(existing);
+      if (ready) await ready;
+      return existing;
+    }
+
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && this.isRunning()) {
+      const sid = this.targetToSession.get(targetId);
+      if (sid) {
+        const ready = this.sessionReady.get(sid);
+        if (ready) await ready;
+        return sid;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    // Fallback: explicitly attach if auto-attach raced
+    const attached = (await this.sendRaw('Target.attachToTarget', {
+      targetId,
+      flatten: true,
+    })) as { sessionId?: string };
+    if (!attached.sessionId) {
+      throw new Error(`Unable to attach CDP session for target ${targetId}`);
+    }
+    if (!this.sessionReady.has(attached.sessionId)) {
+      const tab = this.tabs.get(targetId);
+      this.onAttachedToTarget({
+        sessionId: attached.sessionId,
+        targetInfo: {
+          targetId,
+          type: 'page',
+          title: tab?.title ?? '',
+          url: tab?.url ?? 'about:blank',
+        },
+        waitingForDebugger: false,
+      });
+    }
+    const ready = this.sessionReady.get(attached.sessionId);
+    if (ready) await ready;
+    return attached.sessionId;
+  }
+
+  private async resolveActiveOrTargetSession(
+    targetId?: string,
+  ): Promise<{ targetId: string; sessionId: string }> {
+    let tid = targetId && targetId.trim() ? targetId.trim() : this.activeTabId;
+    if (!tid || !this.tabs.has(tid)) {
+      tid = (this.tabs.keys().next().value as string | undefined) ?? null;
+    }
+    if (!tid) {
+      // No open page target left; create a clean about:blank page
+      const created = (await this.sendRaw('Target.createTarget', { url: 'about:blank' })) as {
+        targetId: string;
+      };
+      tid = created.targetId;
+      this.activeTabId = tid;
+    }
+    const sessionId = await this.waitForTargetSession(tid);
+    return { targetId: tid, sessionId };
+  }
+
+  private async refreshTabHistoryFlags(targetId: string): Promise<void> {
+    const sid = this.targetToSession.get(targetId);
+    const tab = this.tabs.get(targetId);
+    if (!sid || !tab || !this.isRunning()) return;
+    try {
+      const hist = (await this.sendRaw('Page.getNavigationHistory', {}, sid, 3_000)) as {
+        currentIndex?: number;
+        entries?: Array<{ id: number; url?: string; title?: string }>;
+      };
+      const idx = typeof hist.currentIndex === 'number' ? hist.currentIndex : 0;
+      const entries = Array.isArray(hist.entries) ? hist.entries : [];
+      tab.canGoBack = idx > 0;
+      tab.canGoForward = idx >= 0 && idx < entries.length - 1;
+      const current = entries[idx];
+      if (current?.url && !tab.url) tab.url = current.url;
+      if (current?.title && !tab.title) tab.title = current.title;
+    } catch {
+      // Ignore transient navigation/close errors
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // McpVmController-compatible CDP API
+  // ---------------------------------------------------------------------------
+
+  /**
+   * List live CDP page targets. Does NOT lazy-start Chrome when idle (0 MB when idle).
+   */
+  async cdpTargets(): Promise<CdpTarget[]> {
+    if (!this.isRunning()) {
+      return [];
+    }
+    try {
+      const res = (await this.sendRaw('Target.getTargets', {})) as {
+        targetInfos?: CdpTargetInfo[];
+      };
+      const infos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
+      const out: CdpTarget[] = [];
+      for (const info of infos) {
+        if (info.type !== 'page' || !info.targetId) continue;
+        if (info.url?.startsWith('devtools://')) continue;
+        const tab = this.tabs.get(info.targetId);
+        if (tab) {
+          tab.title = info.title ?? tab.title;
+          tab.url = info.url ?? tab.url;
+        }
+        out.push({
+          targetId: info.targetId,
+          type: info.type,
+          title: info.title ?? '',
+          url: info.url ?? '',
+          attached: this.targetToSession.has(info.targetId),
+          tabId: info.targetId,
+          appId: toAppId(info.targetId),
+        });
+      }
+      return out;
+    } catch {
+      return this.snapshotTabs().map((t) => ({
+        targetId: t.targetId,
+        type: 'page',
+        title: t.title,
+        url: t.url,
+        attached: this.targetToSession.has(t.targetId),
+        tabId: t.id,
+        appId: t.appId,
+      }));
+    }
+  }
+
+  async cdpCommand<T = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+    targetId?: string,
+  ): Promise<CdpCommandResult<T>> {
+    try {
+      await this.ensureStarted();
+      if (!targetId && isBrowserScopeMethod(method)) {
+        const result = (await this.sendRaw(method, params)) as T;
+        return { ok: true, targetId: null, sessionId: null, result };
+      }
+      const resolved = await this.resolveActiveOrTargetSession(targetId);
+      const result = (await this.sendRaw(method, params, resolved.sessionId)) as T;
+      return {
+        ok: true,
+        targetId: resolved.targetId,
+        sessionId: resolved.sessionId,
+        result,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        targetId: targetId ?? this.activeTabId,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async cdpBatch(
+    commands: readonly CdpBatchCommand[],
+    targetId?: string,
+  ): Promise<CdpBatchResult> {
+    try {
+      await this.ensureStarted();
+      const resolved = await this.resolveActiveOrTargetSession(targetId);
+      const results: unknown[] = [];
+      for (const cmd of commands) {
+        const sessionForCmd =
+          !targetId && isBrowserScopeMethod(cmd.method) ? undefined : resolved.sessionId;
+        const res = await this.sendRaw(cmd.method, cmd.params, sessionForCmd);
+        results.push(res);
+      }
+      return {
+        ok: true,
+        targetId: resolved.targetId,
+        sessionId: resolved.sessionId,
+        results,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        targetId: targetId ?? this.activeTabId,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tab / Navigation / Viewport / Screenshot API
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Return current tabs without forcing a browser launch when idle.
+   */
+  async listTabs(): Promise<HostBrowserTabsResponse> {
+    if (!this.isRunning()) {
+      return {
+        ok: true,
+        backend: 'host-cdp',
+        activeTabId: null,
+        tabs: [],
+      };
+    }
+
+    // Reconcile metadata & history flags against live targets
+    try {
+      const liveTargets = await this.cdpTargets();
+      const liveIds = new Set(liveTargets.map((t) => t.targetId));
+      for (const tid of [...this.tabs.keys()]) {
+        if (!liveIds.has(tid)) {
+          this.tabs.delete(tid);
+        }
+      }
+      for (const target of liveTargets) {
+        const existing = this.tabs.get(target.targetId);
+        if (existing) {
+          existing.title = target.title;
+          existing.url = target.url;
+        } else {
+          this.tabs.set(target.targetId, {
+            targetId: target.targetId,
+            title: target.title,
+            url: target.url,
+            canGoBack: false,
+            canGoForward: false,
+          });
+        }
+      }
+      if (this.activeTabId && !this.tabs.has(this.activeTabId)) {
+        this.activeTabId = (this.tabs.keys().next().value as string | undefined) ?? null;
+      }
+      await Promise.all([...this.tabs.keys()].map((tid) => this.refreshTabHistoryFlags(tid)));
+    } catch {
+      // Use cached state if reconciling races with close
+    }
+
+    return {
+      ok: true,
+      backend: 'host-cdp',
+      activeTabId: this.activeTabId,
+      tabs: this.snapshotTabs(),
+    };
+  }
+
+  async newTab(url?: string): Promise<HostBrowserTabsResponse> {
+    let targetUrl = 'about:blank';
+    if (url !== undefined && url.trim() !== '') {
+      const checked = validateHostBrowserNavigationUrl(url);
+      if (!checked.ok) {
+        return {
+          ok: false,
+          backend: 'host-cdp',
+          activeTabId: this.isRunning() ? this.activeTabId : null,
+          tabs: this.isRunning() ? this.snapshotTabs() : [],
+          error: checked.error,
+        };
+      }
+      targetUrl = checked.url;
+    }
+
+    const wasRunning = this.isRunning();
+    await this.ensureStarted();
+
+    // If this call just lazy-started the browser with its single fresh about:blank tab,
+    // reuse that initial tab instead of spawning a redundant blank tab.
+    let targetId: string;
+    const onlyInitialTab =
+      !wasRunning &&
+      this.tabs.size === 1 &&
+      (() => {
+        const only = this.tabs.values().next().value as TrackedTab | undefined;
+        return only && (!only.url || only.url === 'about:blank');
+      })();
+
+    if (onlyInitialTab) {
+      targetId = this.tabs.keys().next().value as string;
+      const sessionId = await this.waitForTargetSession(targetId);
+      if (targetUrl !== 'about:blank') {
+        await this.sendRaw('Page.navigate', { url: targetUrl }, sessionId);
+        const tab = this.tabs.get(targetId);
+        if (tab) tab.url = targetUrl;
+      }
+    } else {
+      const created = (await this.sendRaw('Target.createTarget', { url: targetUrl })) as {
+        targetId: string;
+      };
+      targetId = created.targetId;
+      if (!this.tabs.has(targetId)) {
+        this.tabs.set(targetId, {
+          targetId,
+          title: '',
+          url: targetUrl,
+          canGoBack: false,
+          canGoForward: false,
+        });
+      }
+      await this.waitForTargetSession(targetId);
+    }
+
+    this.activeTabId = targetId;
+    await this.sendRaw('Target.activateTarget', { targetId }).catch(() => undefined);
+    const sid = this.targetToSession.get(targetId);
+    if (sid) {
+      await this.sendRaw('Page.bringToFront', {}, sid).catch(() => undefined);
+    }
+
+    if (this.frameSubscribers.size > 0) {
+      await this.syncScreencast();
+    }
+
+    const list = await this.listTabs();
+    const tab = list.tabs.find((t) => t.targetId === targetId);
+    this.emitState();
+    return {
+      ok: true,
+      backend: 'host-cdp',
+      tab,
+      activeTabId: list.activeTabId,
+      tabs: list.tabs,
+    };
+  }
+
+  async activateTab(targetId: string): Promise<HostBrowserTabsResponse> {
+    if (!this.isRunning()) {
+      return {
+        ok: false,
+        backend: 'host-cdp',
+        activeTabId: null,
+        tabs: [],
+        error: 'Host browser is not running',
+      };
+    }
+    if (!this.tabs.has(targetId)) {
+      await this.listTabs();
+    }
+    if (!this.tabs.has(targetId)) {
+      return {
+        ok: false,
+        backend: 'host-cdp',
+        activeTabId: this.activeTabId,
+        tabs: this.snapshotTabs(),
+        error: `Browser tab ${targetId} not found`,
+      };
+    }
+
+    this.activeTabId = targetId;
+    await this.sendRaw('Target.activateTarget', { targetId }).catch(() => undefined);
+    const sid = await this.waitForTargetSession(targetId).catch(() => null);
+    if (sid) {
+      await this.sendRaw('Page.bringToFront', {}, sid).catch(() => undefined);
+      await this.sendRaw(
+        'Emulation.setDeviceMetricsOverride',
+        {
+          width: this.viewport.width,
+          height: this.viewport.height,
+          deviceScaleFactor: this.viewport.dpr,
+          mobile: false,
+        },
+        sid,
+      ).catch(() => undefined);
+    }
+
+    if (this.frameSubscribers.size > 0) {
+      await this.syncScreencast();
+    }
+    const list = await this.listTabs();
+    this.emitState();
+    return list;
+  }
+
+  async closeTab(targetId: string): Promise<HostBrowserTabsResponse> {
+    if (!this.isRunning()) {
+      return {
+        ok: true,
+        backend: 'host-cdp',
+        activeTabId: null,
+        tabs: [],
+      };
+    }
+
+    const remainingIds = [...this.tabs.keys()].filter((id) => id !== targetId);
+    if (remainingIds.length === 0) {
+      return this.closeAll();
+    }
+
+    const prevIndex = [...this.tabs.keys()].indexOf(targetId);
+    await this.sendRaw('Target.closeTarget', { targetId }).catch(() => undefined);
+    this.tabs.delete(targetId);
+
+    const closedSid = this.targetToSession.get(targetId);
+    if (closedSid) {
+      this.targetToSession.delete(targetId);
+      this.sessionToTarget.delete(closedSid);
+      this.sessionReady.delete(closedSid);
+    }
+    if (this.screencastTargetId === targetId) {
+      this.screencastSessionId = null;
+      this.screencastTargetId = null;
+    }
+
+    if (this.activeTabId === targetId) {
+      const nextIdx = Math.min(Math.max(prevIndex, 0), remainingIds.length - 1);
+      const nextId = remainingIds[nextIdx] ?? null;
+      this.activeTabId = nextId;
+      if (nextId) {
+        await this.sendRaw('Target.activateTarget', { targetId: nextId }).catch(() => undefined);
+      }
+      if (this.frameSubscribers.size > 0) {
+        await this.syncScreencast();
+      }
+    }
+
+    const list = await this.listTabs();
+    this.emitState();
+    return list;
+  }
+
+  async navigate(targetId: string, url: string): Promise<HostBrowserNavigateResult> {
+    const checked = validateHostBrowserNavigationUrl(url);
+    if (!checked.ok) {
+      return {
+        ok: false,
+        backend: 'host-cdp',
+        tabId: targetId,
+        error: checked.error,
+      };
+    }
+
+    if (!this.isRunning()) {
+      if (targetId) {
+        return {
+          ok: false,
+          backend: 'host-cdp',
+          tabId: targetId,
+          error: 'Host browser is not running',
+        };
+      }
+      await this.ensureStarted();
+    }
+
+    const resolvedTid = targetId && this.tabs.has(targetId) ? targetId : this.activeTabId;
+    if (!resolvedTid || !this.tabs.has(resolvedTid)) {
+      return {
+        ok: false,
+        backend: 'host-cdp',
+        tabId: targetId,
+        error: `Browser tab ${targetId} not found`,
+      };
+    }
+
+    try {
+      const sessionId = await this.waitForTargetSession(resolvedTid);
+      const navRes = (await this.sendRaw('Page.navigate', { url: checked.url }, sessionId)) as {
+        frameId?: string;
+        errorText?: string;
+      };
+      const tab = this.tabs.get(resolvedTid);
+      if (tab) {
+        tab.url = checked.url;
+      }
+      await this.refreshTabHistoryFlags(resolvedTid);
+      this.emitState();
+      return {
+        ok: true,
+        backend: 'host-cdp',
+        tabId: resolvedTid,
+        url: checked.url,
+        frameId: navRes.frameId,
+        ...(navRes.errorText ? { errorText: navRes.errorText } : {}),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        backend: 'host-cdp',
+        tabId: resolvedTid,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async history(
+    targetId: string,
+    action: 'back' | 'forward' | 'reload',
+  ): Promise<HostBrowserHistoryResult> {
+    if (!this.isRunning()) {
+      return {
+        ok: false,
+        backend: 'host-cdp',
+        action,
+        error: 'Host browser is not running',
+      };
+    }
+    const resolvedTid = targetId && this.tabs.has(targetId) ? targetId : this.activeTabId;
+    if (!resolvedTid || !this.tabs.has(resolvedTid)) {
+      return {
+        ok: false,
+        backend: 'host-cdp',
+        action,
+        error: `Browser tab ${targetId} not found`,
+      };
+    }
+
+    try {
+      const sessionId = await this.waitForTargetSession(resolvedTid);
+      if (action === 'reload') {
+        await this.sendRaw('Page.reload', {}, sessionId);
+        return { ok: true, backend: 'host-cdp', action };
+      }
+
+      let hist: {
+        currentIndex?: number;
+        entries?: Array<{ id: number; url?: string }>;
+      } | null = null;
+      let lastHistErr: unknown;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        try {
+          hist = (await this.sendRaw('Page.getNavigationHistory', {}, sessionId)) as {
+            currentIndex?: number;
+            entries?: Array<{ id: number; url?: string }>;
+          };
+          break;
+        } catch (err) {
+          lastHistErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.includes('Not attached to an active page') || attempt === 3) {
+            throw err;
+          }
+          await new Promise((r) => setTimeout(r, 80 * (attempt + 1)));
+        }
+      }
+      if (!hist) {
+        throw lastHistErr ?? new Error('Unable to query navigation history');
+      }
+      const idx = typeof hist.currentIndex === 'number' ? hist.currentIndex : 0;
+      const entries = Array.isArray(hist.entries) ? hist.entries : [];
+      const nextIdx = action === 'back' ? idx - 1 : idx + 1;
+      if (nextIdx >= 0 && nextIdx < entries.length && entries[nextIdx]) {
+        const entry = entries[nextIdx]!;
+        if (entry.url) {
+          const check = validateHostBrowserNavigationUrl(entry.url);
+          if (!check.ok) {
+            return {
+              ok: false,
+              backend: 'host-cdp',
+              action,
+              error: check.error,
+            };
+          }
+        }
+        await this.sendRaw(
+          'Page.navigateToHistoryEntry',
+          { entryId: entry.id },
+          sessionId,
+        );
+        await this.refreshTabHistoryFlags(resolvedTid);
+        this.emitState();
+        return { ok: true, backend: 'host-cdp', action };
+      }
+      return { ok: true, backend: 'host-cdp', action, noop: true };
+    } catch (err) {
+      return {
+        ok: false,
+        backend: 'host-cdp',
+        action,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async closeAll(): Promise<HostBrowserTabsResponse> {
+    await this.stop();
+    return {
+      ok: true,
+      backend: 'host-cdp',
+      activeTabId: null,
+      tabs: [],
+    };
+  }
+
+  async resizeViewport(width: number, height: number, dpr?: number): Promise<HostBrowserViewport> {
+    const nextW = clampViewportDimension(width, 100, 4096, this.viewport.width);
+    const nextH = clampViewportDimension(height, 100, 4096, this.viewport.height);
+    const nextDpr = clampDpr(dpr, this.viewport.dpr);
+    const changed =
+      nextW !== this.viewport.width ||
+      nextH !== this.viewport.height ||
+      nextDpr !== this.viewport.dpr;
+
+    this.viewport = { width: nextW, height: nextH, dpr: nextDpr };
+
+    if (this.isRunning() && this.activeTabId) {
+      const sid = this.targetToSession.get(this.activeTabId);
+      if (sid) {
+        await this.sendRaw(
+          'Emulation.setDeviceMetricsOverride',
+          {
+            width: this.viewport.width,
+            height: this.viewport.height,
+            deviceScaleFactor: this.viewport.dpr,
+            mobile: false,
+          },
+          sid,
+        ).catch(() => undefined);
+      }
+      if (changed && this.frameSubscribers.size > 0) {
+        await this.syncScreencast(true);
+      }
+    }
+
+    if (changed) {
+      this.emitState();
+    }
+    return { ...this.viewport };
+  }
+
+  async captureScreenshot(
+    targetId?: string,
+    options?: { format?: 'png' | 'jpeg'; quality?: number },
+  ): Promise<HostBrowserScreenshotResult> {
+    const format = options?.format ?? 'png';
+    try {
+      await this.ensureStarted();
+      const resolved = await this.resolveActiveOrTargetSession(targetId);
+      const params: Record<string, unknown> = { format };
+      if (format === 'jpeg') {
+        params.quality = Math.max(10, Math.min(100, Math.round(options?.quality ?? 80)));
+      }
+      const res = (await this.sendRaw('Page.captureScreenshot', params, resolved.sessionId)) as {
+        data?: string;
+      };
+      if (!res?.data) {
+        return {
+          ok: false,
+          targetId: resolved.targetId,
+          format,
+          width: this.viewport.width,
+          height: this.viewport.height,
+          error: 'Empty screenshot returned from CDP',
+        };
+      }
+      return {
+        ok: true,
+        targetId: resolved.targetId,
+        format,
+        data: res.data,
+        buffer: Buffer.from(res.data, 'base64'),
+        width: this.viewport.width,
+        height: this.viewport.height,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        targetId: targetId ?? this.activeTabId,
+        format,
+        width: this.viewport.width,
+        height: this.viewport.height,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Real-time Screencast + Trusted Input Streaming API
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Subscribe to real-time JPEG screencast frames (quality 80, everyNthFrame 1).
+   * - Starts `Page.startScreencast` ONLY when >= 1 subscriber exists and browser is running
+   * - Automatically switches screencast target when `activeTabId` changes
+   * - Immediately acknowledges every incoming frame via `Page.screencastFrameAck`
+   * - Stops screencast automatically when the last subscriber unsubscribes
+   */
+  subscribeFrames(cb: (frame: HostBrowserFrameEvent) => void): () => void {
+    const wasEmpty = this.frameSubscribers.size === 0;
+    this.frameSubscribers.add(cb);
+
+    if (wasEmpty && this.isRunning() && this.activeTabId) {
+      void this.syncScreencast();
+    }
+
+    let unsubscribed = false;
+    return () => {
+      if (unsubscribed) return;
+      unsubscribed = true;
+      this.frameSubscribers.delete(cb);
+      if (this.frameSubscribers.size === 0) {
+        void this.syncScreencast();
+      }
+    };
+  }
+
+  private syncScreencast(forceRestart = false): Promise<void> {
+    this.screencastSyncQueue = this.screencastSyncQueue
+      .then(() => this.doSyncScreencast(forceRestart))
+      .catch(() => undefined);
+    return this.screencastSyncQueue;
+  }
+
+  private async doSyncScreencast(forceRestart: boolean): Promise<void> {
+    const shouldStream =
+      this.frameSubscribers.size > 0 && this.isRunning() && this.activeTabId !== null;
+
+    if (!shouldStream) {
+      const oldSid = this.screencastSessionId;
+      this.screencastSessionId = null;
+      this.screencastTargetId = null;
+      if (oldSid && this.isRunning()) {
+        await this.sendRaw('Page.stopScreencast', {}, oldSid, 2_000).catch(() => undefined);
+      }
+      return;
+    }
+
+    const desiredTargetId = this.activeTabId!;
+    const desiredSid = await this.waitForTargetSession(desiredTargetId).catch(() => null);
+    if (!desiredSid || !this.isRunning() || this.frameSubscribers.size === 0) {
+      return;
+    }
+
+    if (!forceRestart && this.screencastSessionId === desiredSid) {
+      return;
+    }
+
+    const oldSid = this.screencastSessionId;
+    if (oldSid) {
+      this.screencastSessionId = null;
+      this.screencastTargetId = null;
+      await this.sendRaw('Page.stopScreencast', {}, oldSid, 2_000).catch(() => undefined);
+    }
+
+    if (!this.isRunning() || this.frameSubscribers.size === 0) return;
+
+    this.screencastSessionId = desiredSid;
+    this.screencastTargetId = desiredTargetId;
+
+    const maxWidth = Math.min(3840, Math.round(this.viewport.width * this.viewport.dpr));
+    const maxHeight = Math.min(2400, Math.round(this.viewport.height * this.viewport.dpr));
+
+    await this.sendRaw('Page.bringToFront', {}, desiredSid, 2_000).catch(() => undefined);
+    await this.sendRaw(
+      'Page.startScreencast',
+      {
+        format: 'jpeg',
+        quality: 80,
+        maxWidth,
+        maxHeight,
+        everyNthFrame: 1,
+      },
+      desiredSid,
+      5_000,
+    ).catch(() => {
+      if (this.screencastSessionId === desiredSid) {
+        this.screencastSessionId = null;
+        this.screencastTargetId = null;
+      }
+    });
+  }
+
+  private handleScreencastFrame(params: Record<string, unknown>, cdpSessionId?: string): void {
+    const ackId = typeof params.sessionId === 'number' ? params.sessionId : null;
+    // Immediately ACK the screencast frame so Chromium's compositor never stalls
+    if (ackId !== null && cdpSessionId) {
+      void this.sendRaw(
+        'Page.screencastFrameAck',
+        { sessionId: ackId },
+        cdpSessionId,
+        2_000,
+      ).catch(() => undefined);
+    }
+
+    if (this.frameSubscribers.size === 0) return;
+    if (!cdpSessionId || cdpSessionId !== this.screencastSessionId) return;
+
+    const dataB64 = typeof params.data === 'string' ? params.data : '';
+    if (!dataB64) return;
+
+    const meta = (params.metadata ?? {}) as {
+      deviceWidth?: number;
+      deviceHeight?: number;
+      timestamp?: number;
+    };
+    const width = clampViewportDimension(
+      meta.deviceWidth ?? this.viewport.width,
+      1,
+      0xffff,
+      this.viewport.width,
+    );
+    const height = clampViewportDimension(
+      meta.deviceHeight ?? this.viewport.height,
+      1,
+      0xffff,
+      this.viewport.height,
+    );
+    const jpeg = Buffer.from(dataB64, 'base64');
+    if (jpeg.length === 0) return;
+
+    const seq = ++this.frameSeq;
+    const packet = encodeHostBrowserFrame(width, height, seq, jpeg);
+    const event: HostBrowserFrameEvent = {
+      targetId: this.screencastTargetId ?? this.activeTabId ?? '',
+      width,
+      height,
+      seq,
+      jpeg,
+      packet,
+      timestamp: Date.now(),
+    };
+
+    for (const cb of this.frameSubscribers) {
+      try {
+        cb(event);
+      } catch {
+        // Ignore subscriber errors
+      }
+    }
+  }
+
+  /**
+   * Dispatch a native trusted CDP input event (`isTrusted === true`) to the active
+   * (or specified) page target without moving the host cursor or stealing focus.
+   */
+  async dispatchInput(
+    inputEvent: HostBrowserInputEvent,
+    targetId?: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!this.isRunning()) {
+      return { ok: false, error: 'Host browser is not running' };
+    }
+    try {
+      const resolved = await this.resolveActiveOrTargetSession(targetId);
+
+      if (
+        inputEvent.type === 'mouse' ||
+        inputEvent.type === 'mouseMoved' ||
+        inputEvent.type === 'mousePressed' ||
+        inputEvent.type === 'mouseReleased'
+      ) {
+        const eventType = inputEvent.type === 'mouse' ? inputEvent.eventType : inputEvent.type;
+        const x = Number.isFinite(inputEvent.x) ? inputEvent.x : 0;
+        const y = Number.isFinite(inputEvent.y) ? inputEvent.y : 0;
+        const defaultBtn: HostBrowserMouseButton = eventType === 'mouseMoved' ? 'none' : 'left';
+        const button = inputEvent.button ?? defaultBtn;
+        const clickCount =
+          typeof inputEvent.clickCount === 'number'
+            ? inputEvent.clickCount
+            : eventType === 'mouseMoved'
+              ? 0
+              : 1;
+        const buttons =
+          typeof inputEvent.buttons === 'number'
+            ? inputEvent.buttons
+            : eventType === 'mousePressed'
+              ? buttonToButtonsBitmask(button)
+              : 0;
+        const modifiers = typeof inputEvent.modifiers === 'number' ? inputEvent.modifiers : 0;
+
+        await this.sendRaw(
+          'Input.dispatchMouseEvent',
+          {
+            type: eventType,
+            x,
+            y,
+            button,
+            buttons,
+            clickCount,
+            modifiers,
+          },
+          resolved.sessionId,
+        );
+        return { ok: true };
+      }
+
+      if (inputEvent.type === 'wheel' || inputEvent.type === 'mouseWheel') {
+        const x = Number.isFinite(inputEvent.x) ? inputEvent.x : 0;
+        const y = Number.isFinite(inputEvent.y) ? inputEvent.y : 0;
+        const deltaX = Number.isFinite(inputEvent.deltaX) ? inputEvent.deltaX : 0;
+        const deltaY = Number.isFinite(inputEvent.deltaY) ? inputEvent.deltaY : 0;
+        const modifiers = typeof inputEvent.modifiers === 'number' ? inputEvent.modifiers : 0;
+
+        await this.sendRaw(
+          'Input.dispatchMouseEvent',
+          {
+            type: 'mouseWheel',
+            x,
+            y,
+            deltaX,
+            deltaY,
+            modifiers,
+          },
+          resolved.sessionId,
+        );
+        return { ok: true };
+      }
+
+      if (
+        inputEvent.type === 'key' ||
+        inputEvent.type === 'keyDown' ||
+        inputEvent.type === 'keyUp' ||
+        inputEvent.type === 'char'
+      ) {
+        const eventType = inputEvent.type === 'key' ? inputEvent.eventType : inputEvent.type;
+        const modifiers = typeof inputEvent.modifiers === 'number' ? inputEvent.modifiers : 0;
+        const hasCommandMod = (modifiers & (1 | 2 | 4)) !== 0;
+
+        const params: Record<string, unknown> = {
+          type: eventType,
+          modifiers,
+        };
+        if (inputEvent.key !== undefined) params.key = inputEvent.key;
+        if (inputEvent.code !== undefined) params.code = inputEvent.code;
+
+        let text = inputEvent.text;
+        if (text === undefined && (eventType === 'keyDown' || eventType === 'char') && !hasCommandMod) {
+          if (inputEvent.key === 'Enter') {
+            text = '\r';
+          } else if (typeof inputEvent.key === 'string' && inputEvent.key.length === 1) {
+            text = inputEvent.key;
+          }
+        }
+        if (text !== undefined) {
+          params.text = text;
+          params.unmodifiedText = inputEvent.unmodifiedText ?? text;
+        }
+
+        const vk =
+          inputEvent.windowsVirtualKeyCode ??
+          (inputEvent.key === 'Enter'
+            ? 13
+            : inputEvent.key === 'Backspace'
+              ? 8
+              : inputEvent.key === 'Tab'
+                ? 9
+                : inputEvent.key === 'Escape'
+                  ? 27
+                  : undefined);
+        if (typeof vk === 'number') {
+          params.windowsVirtualKeyCode = vk;
+          params.nativeVirtualKeyCode = inputEvent.nativeVirtualKeyCode ?? vk;
+        }
+        if (typeof inputEvent.autoRepeat === 'boolean') params.autoRepeat = inputEvent.autoRepeat;
+        if (typeof inputEvent.isKeypad === 'boolean') params.isKeypad = inputEvent.isKeypad;
+
+        await this.sendRaw('Input.dispatchKeyEvent', params, resolved.sessionId);
+        return { ok: true };
+      }
+
+      return { ok: false, error: 'Unsupported input event type' };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+}

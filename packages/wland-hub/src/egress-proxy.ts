@@ -35,6 +35,8 @@ export type EgressViolationReason =
   | 'dns_lookup_failed'
   | 'resolved_address_denied';
 
+export type EgressViolationSource = 'container' | 'browser';
+
 export interface EgressViolationEvent {
   id: number;
   timestamp: number;
@@ -43,6 +45,45 @@ export interface EgressViolationEvent {
   port: number;
   reason: EgressViolationReason;
   detail: string;
+  source?: EgressViolationSource;
+}
+
+/**
+ * Narrow allow-drop list of pure Chromium-family background telemetry, component-updater,
+ * and SafeBrowsing probe hosts. On the host-browser egress listener these are still
+ * 403-rejected (unless explicitly allowlisted), without flooding EgressViolationStore
+ * with noisy alerts. Never includes user-navigable sites such as www.google.com or
+ * accounts.google.com.
+ */
+export const CHROME_HOUSEKEEPING_HOSTS: ReadonlySet<string> = new Set([
+  'clients2.google.com',
+  'clients2.googleusercontent.com',
+  'update.googleapis.com',
+  'optimizationguide-pa.googleapis.com',
+  'safebrowsing.googleapis.com',
+  'safebrowsingohttpgateway.googleapis.com',
+  'sb-ssl.google.com',
+  'clientservices.googleapis.com',
+  'content-autofill.googleapis.com',
+  'chromefeedcontentsuggestions-pa.googleapis.com',
+  'componentupdater.chromium.org',
+  'edgedl.me.gvt1.com',
+  'redirector.gvt1.com',
+  'mtalk.google.com',
+  'msedge.api.cdp.microsoft.com',
+  'componentupdater.brave.com',
+  'go-updater.brave.com',
+]);
+
+const CHROME_MTALK_ALT_RE = /^alt\d+-mtalk\.google\.com$/;
+
+export function isChromeHousekeepingHost(rawHost: string): boolean {
+  const host = canonicalizeHostname(rawHost);
+  if (!host) return false;
+  if (CHROME_HOUSEKEEPING_HOSTS.has(host)) return true;
+  if (host.endsWith('.componentupdater.chromium.org')) return true;
+  if (CHROME_MTALK_ALT_RE.test(host)) return true;
+  return false;
 }
 
 /**
@@ -67,6 +108,7 @@ export class EgressViolationStore {
       port: input.port,
       reason: input.reason,
       detail: sanitizeViolationText(input.detail, 220),
+      source: input.source ?? 'container',
     };
     this.totalCount += 1;
     this.events.push(ev);
@@ -367,6 +409,7 @@ export interface HostEgressProxyOptions {
   getPolicy: () => NetworkEgressPolicy;
   host?: string;
   port?: number;
+  browserPort?: number;
   allowLoopbackForTest?: boolean;
   lookupImpl?: DnsLookupFn;
   onViolation?: (event: EgressViolationEvent) => void;
@@ -376,6 +419,9 @@ export interface HostEgressProxyStatus {
   running: boolean;
   url: string | null;
   port: number | null;
+  browserRunning?: boolean;
+  browserUrl?: string | null;
+  browserPort?: number | null;
   violationCount: number;
   totalViolations: number;
 }
@@ -391,21 +437,47 @@ export class HostEgressProxy {
   private readonly getPolicy: () => NetworkEgressPolicy;
   private readonly bindHost: string;
   private readonly requestedPort: number;
+  private readonly requestedBrowserPort: number;
   private readonly allowLoopbackForTest: boolean;
   private readonly lookupImpl?: DnsLookupFn;
   private readonly onViolation?: (event: EgressViolationEvent) => void;
   private readonly violations = new EgressViolationStore(100);
   private server: Server | null = null;
   private boundPort: number | null = null;
+  private browserServer: Server | null = null;
+  private browserBoundPort: number | null = null;
   private readonly activeSockets = new Set<Duplex>();
 
   constructor(options: HostEgressProxyOptions) {
     this.getPolicy = options.getPolicy;
     this.bindHost = options.host ?? '127.0.0.1';
     this.requestedPort = options.port ?? 0;
+    this.requestedBrowserPort = options.browserPort ?? 0;
     this.allowLoopbackForTest = Boolean(options.allowLoopbackForTest);
     this.lookupImpl = options.lookupImpl;
     this.onViolation = options.onViolation;
+  }
+
+  private createListenerServer(source: EgressViolationSource): Server {
+    const server = createServer((req, res) => {
+      void this.handleHttpForward(req, res, source);
+    });
+    server.on('connect', (req, clientSocket, head) => {
+      void this.handleConnect(req, clientSocket, head, source);
+    });
+    server.on('upgrade', (_req, socket) => {
+      try {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      } catch {
+        // Ignore
+      }
+      socket.destroy();
+    });
+    server.on('connection', (sock) => {
+      this.activeSockets.add(sock);
+      sock.once('close', () => this.activeSockets.delete(sock));
+    });
+    return server;
   }
 
   async start(): Promise<{ port: number; url: string }> {
@@ -413,16 +485,7 @@ export class HostEgressProxy {
       return { port: this.boundPort, url: `http://${this.bindHost}:${this.boundPort}` };
     }
 
-    const server = createServer((req, res) => {
-      void this.handleHttpForward(req, res);
-    });
-    server.on('connect', (req, clientSocket, head) => {
-      void this.handleConnect(req, clientSocket, head);
-    });
-    server.on('connection', (sock) => {
-      this.activeSockets.add(sock);
-      sock.once('close', () => this.activeSockets.delete(sock));
-    });
+    const server = this.createListenerServer('container');
 
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
@@ -438,10 +501,60 @@ export class HostEgressProxy {
     return { port: this.boundPort, url: `http://${this.bindHost}:${this.boundPort}` };
   }
 
+  /**
+   * Start a secondary loopback-only listener (`127.0.0.1`) on the same HostEgressProxy
+   * instance dedicated to the Host GPU Browser. Shares the exact same policy,
+   * allowedDomains, DNS-rebinding guard, and EgressViolationStore while tagging
+   * violations with `source: 'browser'` and silently rejecting noisy Chrome
+   * internal housekeeping probes.
+   */
+  async startBrowserListener(port?: number): Promise<{ port: number; url: string }> {
+    if (this.browserServer && this.browserBoundPort !== null) {
+      return { port: this.browserBoundPort, url: `http://127.0.0.1:${this.browserBoundPort}` };
+    }
+
+    const listenPort = port ?? this.requestedBrowserPort;
+    const server = this.createListenerServer('browser');
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(listenPort, '127.0.0.1', () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+
+    const addr = server.address();
+    this.browserServer = server;
+    this.browserBoundPort = typeof addr === 'object' && addr ? addr.port : listenPort;
+    return { port: this.browserBoundPort, url: `http://127.0.0.1:${this.browserBoundPort}` };
+  }
+
+  getBrowserPort(): number | null {
+    return this.browserBoundPort;
+  }
+
+  getBrowserUrl(): string | null {
+    return this.browserBoundPort !== null ? `http://127.0.0.1:${this.browserBoundPort}` : null;
+  }
+
+  async stopBrowserListener(): Promise<void> {
+    const srv = this.browserServer;
+    this.browserServer = null;
+    this.browserBoundPort = null;
+    if (!srv) return;
+    await new Promise<void>((resolve) => {
+      srv.close(() => resolve());
+    });
+  }
+
   async stop(): Promise<void> {
     const srv = this.server;
+    const browserSrv = this.browserServer;
     this.server = null;
     this.boundPort = null;
+    this.browserServer = null;
+    this.browserBoundPort = null;
     for (const sock of this.activeSockets) {
       try {
         sock.destroy();
@@ -450,10 +563,16 @@ export class HostEgressProxy {
       }
     }
     this.activeSockets.clear();
-    if (!srv) return;
-    await new Promise<void>((resolve) => {
-      srv.close(() => resolve());
-    });
+    const closes: Array<Promise<void>> = [];
+    if (srv) {
+      closes.push(new Promise<void>((resolve) => srv.close(() => resolve())));
+    }
+    if (browserSrv) {
+      closes.push(new Promise<void>((resolve) => browserSrv.close(() => resolve())));
+    }
+    if (closes.length > 0) {
+      await Promise.all(closes);
+    }
   }
 
   getStatus(): HostEgressProxyStatus {
@@ -461,6 +580,9 @@ export class HostEgressProxy {
       running: this.server !== null && this.boundPort !== null,
       port: this.boundPort,
       url: this.boundPort !== null ? `http://${this.bindHost}:${this.boundPort}` : null,
+      browserRunning: this.browserServer !== null && this.browserBoundPort !== null,
+      browserPort: this.browserBoundPort,
+      browserUrl: this.browserBoundPort !== null ? `http://127.0.0.1:${this.browserBoundPort}` : null,
       violationCount: this.violations.list().length,
       totalViolations: this.violations.getTotalCount(),
     };
@@ -489,11 +611,30 @@ export class HostEgressProxy {
     method: 'CONNECT' | 'HTTP',
     rawHost: string,
     port: number,
+    source: EgressViolationSource = 'container',
   ): Promise<
     | { ok: true; canonicalHost: string; resolvedIp: string; family: 4 | 6 }
     | { ok: false; status: number; message: string }
   > {
     const policy = this.getPolicy();
+    const canonical = canonicalizeHostname(rawHost);
+
+    // Silently reject (403, zero noisy alerts) pure Chromium-family background
+    // telemetry/component-updater probes arriving from the host browser unless
+    // explicitly allowlisted by the user.
+    if (
+      source === 'browser' &&
+      canonical &&
+      isChromeHousekeepingHost(canonical) &&
+      !(policy.mode === 'allowlist' && matchesAllowedDomain(canonical, policy.allowedDomains))
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        message: `Connection blocked: suppressed browser housekeeping host (${canonical})`,
+      };
+    }
+
     if (policy.mode === 'none') {
       this.recordViolation({
         method,
@@ -501,11 +642,11 @@ export class HostEgressProxy {
         port,
         reason: 'egress_offline',
         detail: 'Network egress is set to offline (none)',
+        source,
       });
       return { ok: false, status: 403, message: 'Connection blocked: egress mode is offline' };
     }
 
-    const canonical = canonicalizeHostname(rawHost);
     if (!canonical) {
       this.recordViolation({
         method,
@@ -513,6 +654,7 @@ export class HostEgressProxy {
         port,
         reason: 'invalid_host',
         detail: 'Malformed target hostname',
+        source,
       });
       return { ok: false, status: 400, message: 'Invalid target host' };
     }
@@ -524,6 +666,7 @@ export class HostEgressProxy {
         port,
         reason: 'domain_not_allowlisted',
         detail: `Domain ${canonical} is not in allowlist`,
+        source,
       });
       return { ok: false, status: 403, message: 'Connection blocked by network allowlist' };
     }
@@ -539,6 +682,7 @@ export class HostEgressProxy {
         port,
         reason: guarded.reason,
         detail: guarded.detail,
+        source,
       });
       return {
         ok: false,
@@ -553,7 +697,12 @@ export class HostEgressProxy {
     return guarded;
   }
 
-  private async handleConnect(req: IncomingMessage, clientSocket: Duplex, head: Buffer): Promise<void> {
+  private async handleConnect(
+    req: IncomingMessage,
+    clientSocket: Duplex,
+    head: Buffer,
+    source: EgressViolationSource = 'container',
+  ): Promise<void> {
     const parsed = parseConnectAuthority(req.url ?? '');
     if (!parsed) {
       clientSocket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
@@ -561,7 +710,7 @@ export class HostEgressProxy {
       return;
     }
 
-    const decision = await this.evaluateDestination('CONNECT', parsed.host, parsed.port);
+    const decision = await this.evaluateDestination('CONNECT', parsed.host, parsed.port, source);
     if (clientSocket.destroyed) return;
     if (!decision.ok) {
       const phrase = decision.status === 502 ? 'Bad Gateway' : decision.status === 400 ? 'Bad Request' : 'Forbidden';
@@ -605,7 +754,11 @@ export class HostEgressProxy {
     clientSocket.once('close', () => upstream.destroy());
   }
 
-  private async handleHttpForward(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async handleHttpForward(
+    req: IncomingMessage,
+    res: ServerResponse,
+    source: EgressViolationSource = 'container',
+  ): Promise<void> {
     let targetUrl: URL;
     try {
       const rawUrl = req.url ?? '';
@@ -625,7 +778,7 @@ export class HostEgressProxy {
     }
 
     const port = targetUrl.port ? Number.parseInt(targetUrl.port, 10) : 80;
-    const decision = await this.evaluateDestination('HTTP', targetUrl.hostname, port);
+    const decision = await this.evaluateDestination('HTTP', targetUrl.hostname, port, source);
     if (req.destroyed || res.destroyed) return;
     if (!decision.ok) {
       res.writeHead(decision.status, {
