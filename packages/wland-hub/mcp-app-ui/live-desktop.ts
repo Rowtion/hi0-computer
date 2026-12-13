@@ -199,6 +199,8 @@ let embedState: 'idle' | 'loading' | 'ready' | 'failed' = 'idle';
 let embeddedOrigin = '';
 let embedFallbackTimer: number | null = null;
 let embedRetryCount = 0;
+let embedFailedAt = 0;
+const EMBED_RETRY_COOLDOWN_MS = 10_000;
 
 function clearEmbedTimer(): void {
   if (embedFallbackTimer !== null) {
@@ -223,8 +225,15 @@ function postHostContextToConsole(): void {
   }
 }
 
-function mountEmbeddedSpaceConsole(grant: ViewerGrantMeta): boolean {
-  if (embedState === 'failed') return false;
+function mountEmbeddedSpaceConsole(grant: ViewerGrantMeta, forceRetry = false): boolean {
+  if (embedState === 'failed') {
+    if (!forceRetry && Date.now() - embedFailedAt < EMBED_RETRY_COOLDOWN_MS) {
+      return false;
+    }
+    embedState = 'idle';
+    embeddedOrigin = '';
+    embedRetryCount = 0;
+  }
   if (!grant.httpUrl || !grant.token) return false;
   const cleanHttp = grant.httpUrl.replace(/\/+$/, '');
   if (embedState === 'ready' && embeddedOrigin === cleanHttp) {
@@ -250,6 +259,13 @@ function mountEmbeddedSpaceConsole(grant: ViewerGrantMeta): boolean {
   embedFallbackTimer = window.setTimeout(() => {
     embedFallbackTimer = null;
     if (embedState === 'ready') return;
+    if (typeof document !== 'undefined' && document.hidden) {
+      // Background/occluded global sidebar panel: pause without permanently failing
+      embedState = 'idle';
+      embeddedOrigin = '';
+      elShell.classList.remove('is-embed-loading');
+      return;
+    }
     if (embedRetryCount < 1 && canCallServerTools) {
       embedRetryCount += 1;
       embedState = 'idle';
@@ -257,6 +273,7 @@ function mountEmbeddedSpaceConsole(grant: ViewerGrantMeta): boolean {
       void refreshViewerGrant(true).then((refreshed) => {
         if (!refreshed && embedState !== 'ready') {
           embedState = 'failed';
+          embedFailedAt = Date.now();
           elShell.classList.remove('is-embed-loading', 'is-embedded');
           elConsoleFrame.removeAttribute('src');
           if (currentGrant?.wsUrl && currentGrant?.token) {
@@ -269,6 +286,7 @@ function mountEmbeddedSpaceConsole(grant: ViewerGrantMeta): boolean {
       return;
     }
     embedState = 'failed';
+    embedFailedAt = Date.now();
     elShell.classList.remove('is-embed-loading', 'is-embedded');
     elConsoleFrame.removeAttribute('src');
     if (currentGrant?.wsUrl && currentGrant?.token) {
@@ -276,7 +294,7 @@ function mountEmbeddedSpaceConsole(grant: ViewerGrantMeta): boolean {
     } else {
       startPollingFallback();
     }
-  }, 3_500);
+  }, 6_000);
   return true;
 }
 
@@ -1225,7 +1243,7 @@ function adoptGrant(grant: ViewerGrantMeta | null | undefined): void {
     };
   }
   renderChrome();
-  if (mountEmbeddedSpaceConsole(currentGrant)) {
+  if (mountEmbeddedSpaceConsole(currentGrant, changed)) {
     return;
   }
   const wsAlive = Boolean(ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING));
@@ -1631,11 +1649,11 @@ if (typeof document !== 'undefined') {
       postHostContextToConsole();
       return;
     }
+    if (currentGrant?.httpUrl && currentGrant?.token && mountEmbeddedSpaceConsole(currentGrant, true)) {
+      return;
+    }
     const wsAlive = Boolean(ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING));
     if (!wsAlive) {
-      if (currentGrant?.httpUrl && currentGrant?.token && mountEmbeddedSpaceConsole(currentGrant)) {
-        return;
-      }
       if (currentGrant?.wsUrl && currentGrant?.token) {
         connectWebSocket(currentGrant);
       } else {

@@ -363,6 +363,7 @@ export function resolveMcpAppCspDomains(httpOrigin: string): {
   httpOrigin: string;
   wsOrigin: string;
   connectDomains: string[];
+  frameDomains: string[];
 } {
   let cleanHttp = httpOrigin.replace(/\/+$/, '');
   if (!/^https?:\/\//i.test(cleanHttp)) {
@@ -370,16 +371,21 @@ export function resolveMcpAppCspDomains(httpOrigin: string): {
   }
   const wsOrigin = cleanHttp.replace(/^http/i, 'ws');
   const connectDomains = new Set<string>([cleanHttp, wsOrigin]);
+  const frameDomains = new Set<string>([cleanHttp]);
   try {
     const parsed = new URL(cleanHttp);
-    if (parsed.hostname === '127.0.0.1') {
-      const alt = `${parsed.protocol}//localhost${parsed.port ? `:${parsed.port}` : ''}`;
-      connectDomains.add(alt);
-      connectDomains.add(alt.replace(/^http/i, 'ws'));
-    } else if (parsed.hostname === 'localhost') {
-      const alt = `${parsed.protocol}//127.0.0.1${parsed.port ? `:${parsed.port}` : ''}`;
-      connectDomains.add(alt);
-      connectDomains.add(alt.replace(/^http/i, 'ws'));
+    const portSuffix = parsed.port ? `:${parsed.port}` : '';
+    const isLocalHost =
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === 'hi0.localhost';
+    if (isLocalHost) {
+      for (const host of ['127.0.0.1', 'localhost', 'hi0.localhost']) {
+        const alt = `${parsed.protocol}//${host}${portSuffix}`;
+        frameDomains.add(alt);
+        connectDomains.add(alt);
+        connectDomains.add(alt.replace(/^http/i, 'ws'));
+      }
     }
   } catch {
     // Keep base origins
@@ -388,6 +394,7 @@ export function resolveMcpAppCspDomains(httpOrigin: string): {
     httpOrigin: cleanHttp,
     wsOrigin,
     connectDomains: Array.from(connectDomains),
+    frameDomains: Array.from(frameDomains),
   };
 }
 
@@ -420,8 +427,7 @@ export function buildMcpAppResourceDescriptors(httpOrigin: string): Array<{
   mimeType: string;
   _meta: Record<string, unknown>;
 }> {
-  const { httpOrigin: cspHttpOrigin, connectDomains } = resolveMcpAppCspDomains(httpOrigin);
-  const frameDomains = [cspHttpOrigin];
+  const { connectDomains, frameDomains } = resolveMcpAppCspDomains(httpOrigin);
   return [
     {
       uri: HI0_MCP_APP_RESOURCE_URI,
@@ -481,8 +487,8 @@ export function readHi0McpAppResourceByUri(
   } catch {
     return null;
   }
-  const { httpOrigin: cspHttpOrigin, connectDomains } = resolveMcpAppCspDomains(httpOrigin);
-  const csp: Record<string, unknown> = { connectDomains, frameDomains: [cspHttpOrigin] };
+  const { connectDomains, frameDomains } = resolveMcpAppCspDomains(httpOrigin);
+  const csp: Record<string, unknown> = { connectDomains, frameDomains };
   return {
     contents: [
       {
