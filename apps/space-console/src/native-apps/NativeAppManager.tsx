@@ -1,4 +1,5 @@
-import { Suspense, lazy } from 'react';
+import { Suspense } from 'react';
+import { lazyWithReload } from '../lib/lazy-with-reload';
 import type {
   LiveActivityEntry,
   LiveActivityHierarchy,
@@ -10,10 +11,10 @@ import type { RuntimeGpuInfo, RuntimeResourcesInfo } from '../chat/SettingsModal
 import { useI18n, type MessageKey } from '../i18n';
 import { Hi0NativeWindow } from './Hi0NativeWindow';
 
-const Hi0ActivityApp = lazy(() =>
+const Hi0ActivityApp = lazyWithReload(() =>
   import('./Hi0ActivityApp').then((m) => ({ default: m.Hi0ActivityApp })),
 );
-const Hi0FilesApp = lazy(() =>
+const Hi0FilesApp = lazyWithReload(() =>
   import('./Hi0FilesApp').then((m) => ({ default: m.Hi0FilesApp })),
 );
 

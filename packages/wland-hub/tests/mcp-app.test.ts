@@ -1673,12 +1673,15 @@ test('MCP App live viewer pushes frames immediately via ShadowCompositor.onCommi
 test('/embed-desktop gates Space Console framing behind viewerToken while keeping / locked and allowing hi0.localhost', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'hi0-embed-desktop-'));
   const staticDir = join(tmp, 'static');
+  const wsDir = join(tmp, 'workspace');
   mkdirSync(staticDir, { recursive: true });
+  mkdirSync(wsDir, { recursive: true });
   writeFileSync(join(staticDir, 'index.html'), '<!doctype html><html><body>Space Console</body></html>', 'utf8');
 
   const hub = await createHubServer({
     port: 0,
     staticDir,
+    workspaceDir: wsDir,
     baseDataDir: join(tmp, 'data'),
   });
   try {

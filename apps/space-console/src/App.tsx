@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LayoutGroup, motion } from 'motion/react';
 import type { ActivitySummaryI18n, ControlState, HubServerEvent } from '@hi0/protocol';
 import type { WindowEntry, Wland } from 'wland/client';
@@ -71,10 +71,12 @@ import { classifyWorkspaceFile } from './native-apps/file-types';
 import type { ThemePreference } from './onboarding/Hi0Onboarding';
 import type { HostMcpClientStatus } from './onboarding/ai-agents';
 
-const SettingsModal = lazy(() =>
+import { lazyWithReload } from './lib/lazy-with-reload';
+
+const SettingsModal = lazyWithReload(() =>
   import('./chat/SettingsModal').then((m) => ({ default: m.SettingsModal })),
 );
-const Hi0Onboarding = lazy(() =>
+const Hi0Onboarding = lazyWithReload(() =>
   import('./onboarding/Hi0Onboarding').then((m) => ({ default: m.Hi0Onboarding })),
 );
 import {

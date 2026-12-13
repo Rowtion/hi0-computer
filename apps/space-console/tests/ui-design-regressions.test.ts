@@ -319,3 +319,17 @@ test('allowBlockedEgressDomainViaApi preserves saved allowlist on failed GET and
   assert.equal(deleteCalled, true);
   assert.deepEqual(savedPayloads.at(-1)?.network?.allowedDomains, ['github.com', 'api.stripe.com']);
 });
+
+test('stale lazy chunks are detected for reload and main.tsx wires AppErrorBoundary + vite:preloadError', async () => {
+  const { isStaleChunkError } = await import('../src/lib/lazy-with-reload');
+  assert.equal(
+    isStaleChunkError(new TypeError('Failed to fetch dynamically imported module: http://127.0.0.1:17700/assets/SettingsModal-old.js')),
+    true,
+  );
+  assert.equal(isStaleChunkError(new Error('Importing a module script failed.')), true);
+  assert.equal(isStaleChunkError(new Error('Regular runtime bug')), false);
+
+  const mainSrc = readFileSync(resolve(consoleRoot, 'src/main.tsx'), 'utf8');
+  assert.match(mainSrc, /<AppErrorBoundary>/, 'main.tsx must wrap the root tree in AppErrorBoundary');
+  assert.match(mainSrc, /vite:preloadError/, 'main.tsx must recover cleanly from Vite preload errors');
+});

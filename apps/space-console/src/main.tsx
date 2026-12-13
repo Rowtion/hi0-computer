@@ -1,18 +1,27 @@
-import { StrictMode, Suspense, lazy } from 'react';
+import { StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles/global.css';
 import '@hi0/ui/styles.css';
 import './console.css';
 import './chat/chat.css';
 import { App } from './App';
+import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { I18nProvider } from './i18n';
+import { lazyWithReload, requestAppReload } from './lib/lazy-with-reload';
 import { applyFirstPaintWallpaperHint } from './wallpapers';
 
-const DesignSystemShowcase = lazy(() =>
+const DesignSystemShowcase = lazyWithReload(() =>
   import('./design-system/DesignSystemShowcase').then((m) => ({
     default: m.DesignSystemShowcase,
   })),
 );
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('vite:preloadError', (ev) => {
+    ev.preventDefault();
+    requestAppReload(false);
+  });
+}
 
 function applyInitialTheme(): void {
   if (typeof document === 'undefined' || typeof window === 'undefined') return;
@@ -47,14 +56,16 @@ const isDesignSystemView =
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <I18nProvider>
-      {isDesignSystemView ? (
-        <Suspense fallback={null}>
-          <DesignSystemShowcase />
-        </Suspense>
-      ) : (
-        <App />
-      )}
-    </I18nProvider>
+    <AppErrorBoundary>
+      <I18nProvider>
+        {isDesignSystemView ? (
+          <Suspense fallback={null}>
+            <DesignSystemShowcase />
+          </Suspense>
+        ) : (
+          <App />
+        )}
+      </I18nProvider>
+    </AppErrorBoundary>
   </StrictMode>,
 );

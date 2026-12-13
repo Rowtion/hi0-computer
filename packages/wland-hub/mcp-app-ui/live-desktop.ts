@@ -296,6 +296,25 @@ if (typeof window !== 'undefined') {
       postHostContextToConsole();
       return;
     }
+    if (msg.type === 'hi0-mcp-console-reload') {
+      clearEmbedTimer();
+      embedState = 'idle';
+      embeddedOrigin = '';
+      embedRetryCount = 0;
+      elShell.classList.remove('is-embedded');
+      if (canCallServerTools) {
+        void refreshViewerGrant(true).then((refreshed) => {
+          if (refreshed && currentGrant) {
+            mountEmbeddedSpaceConsole(currentGrant);
+          } else if (currentGrant) {
+            mountEmbeddedSpaceConsole(currentGrant);
+          }
+        });
+      } else if (currentGrant) {
+        mountEmbeddedSpaceConsole(currentGrant);
+      }
+      return;
+    }
     if (msg.type === 'hi0-mcp-open-url' && typeof msg.url === 'string' && canOpenLinks) {
       void app.openLink({ url: msg.url });
     }
