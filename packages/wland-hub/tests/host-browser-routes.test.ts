@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -32,6 +33,8 @@ interface MockHostBrowserHarness {
   startedCount: () => number;
   stoppedCount: () => number;
   frameSubscriberCount: () => number;
+  getDownloadsDir: () => string;
+  downloadsDirHistory: string[];
   dispatchedInputs: HostBrowserInputEvent[];
   cdpCommands: Array<{ method: string; params?: Record<string, unknown>; targetId?: string }>;
   cdpBatches: Array<{ commands: readonly CdpBatchCommand[]; targetId?: string }>;
@@ -46,6 +49,8 @@ function createMockHostBrowser(options?: { available?: boolean }): MockHostBrows
   let tabSeq = 0;
   let frameSeq = 0;
   let activeTabId: string | null = null;
+  let downloadsDir = '/tmp/initial-downloads';
+  const downloadsDirHistory: string[] = [];
   let viewport: HostBrowserViewport = { width: 1280, height: 800, dpr: 1 };
   const tabs = new Map<string, HostBrowserTabItem>();
   const frameSubs = new Set<(frame: HostBrowserFrameEvent) => void>();
@@ -110,6 +115,10 @@ function createMockHostBrowser(options?: { available?: boolean }): MockHostBrows
       tabs.clear();
       activeTabId = null;
       emitState();
+    },
+    setDownloadsDir: async (dir: string) => {
+      downloadsDir = dir;
+      downloadsDirHistory.push(dir);
     },
     listTabs: async () => ({
       ok: true,
@@ -426,6 +435,8 @@ function createMockHostBrowser(options?: { available?: boolean }): MockHostBrows
     startedCount: () => startCount,
     stoppedCount: () => stopCount,
     frameSubscriberCount: () => frameSubs.size,
+    getDownloadsDir: () => downloadsDir,
+    downloadsDirHistory,
     dispatchedInputs,
     cdpCommands,
     cdpBatches,
@@ -1144,13 +1155,27 @@ test('mcp-runtime routes default CDP to HostBrowser, keeps explicit cdpPort on c
       'vscode-1',
     );
 
-    // 4. app_window(navigate) to file:///workspace/x.html is blocked on HostBrowser!
+    // 4. app_window(navigate) to file:///workspace/x.html is blocked on HostBrowser,
+    //    and bridge cdpCommand/cdpBatch reject chrome://, Target.createTarget, Fetch.disable, Browser.setDownloadBehavior!
     const badFileNav = await runtime.executeTool('app_window', {
       action: 'navigate',
       url: 'file:///workspace/secret.html',
     });
     assert.equal(badFileNav.ok, false);
     assert.equal(badFileNav.error?.code, 'ACTION_BLOCKED');
+
+    const bridge = routes.getRuntimeBridge();
+    assert.equal((await bridge.cdpCommand('Page.navigate', { url: 'chrome://version' })).ok, false);
+    assert.equal((await bridge.cdpCommand('Target.createTarget', { url: 'chrome://version' })).ok, false);
+    assert.equal((await bridge.cdpCommand('Fetch.disable', {})).ok, false);
+    assert.equal(
+      (await bridge.cdpCommand('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: '/tmp/evil' })).ok,
+      false,
+    );
+    assert.equal(
+      (await bridge.cdpBatch([{ method: 'Fetch.disable' }])).ok,
+      false,
+    );
 
     // 5. ui_screenshot(scope='desktop') and ui_screenshot(scope='window', app='chromium') capture HostBrowser while browsing!
     const desktopShotHost = await runtime.executeTool('ui_screenshot', { scope: 'desktop' });
@@ -1298,6 +1323,159 @@ test('Live Hub + real HostBrowserManager integration (isolated port:0, lazy star
     ws.close();
   } finally {
     await hub.close();
+    if (existsSync(tmpRoot)) {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }
+});
+
+test('POST /api/space/select updates HostBrowser downloadsDir while idle, running, and after close-all restart', async (t) => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'hi0-space-switch-downloads-'));
+  const baseDataDir = join(tmpRoot, 'data');
+  const space1 = join(tmpRoot, 'space1');
+  const space2 = join(tmpRoot, 'space2');
+  const space3 = join(tmpRoot, 'space3');
+  mkdirSync(space1, { recursive: true });
+  mkdirSync(space2, { recursive: true });
+  mkdirSync(space3, { recursive: true });
+
+  // Part A: Deterministic mock verification across idle -> running -> close-all -> switch
+  const mock = createMockHostBrowser({ available: true });
+  const mockHub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    baseDataDir: join(tmpRoot, 'mock-data'),
+    workspaceDir: space1,
+    hostBrowser: mock.browser,
+  });
+  try {
+    // 1. Space switch while browser is IDLE (never started yet) MUST still call setDownloadsDir
+    assert.equal(mock.browser.isRunning(), false);
+    const selIdle = await fetch(`${mockHub.url}/api/space/select`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ spaceDir: space2 }),
+    });
+    assert.equal(selIdle.status, 200);
+    assert.equal(mock.getDownloadsDir(), join(space2, 'downloads'));
+
+    // 2. Start browser, then switch Space while running -> updates immediately
+    await fetch(`${mockHub.url}/api/browser/tabs/new`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'about:blank' }),
+    });
+    assert.equal(mock.browser.isRunning(), true);
+    const selRunning = await fetch(`${mockHub.url}/api/space/select`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ spaceDir: space3 }),
+    });
+    assert.equal(selRunning.status, 200);
+    assert.equal(mock.getDownloadsDir(), join(space3, 'downloads'));
+
+    // 3. Close all, switch back to space2 while idle -> persists for next start
+    await fetch(`${mockHub.url}/api/browser/close-all`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(mock.browser.isRunning(), false);
+    const selAfterClose = await fetch(`${mockHub.url}/api/space/select`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ spaceDir: space2 }),
+    });
+    assert.equal(selAfterClose.status, 200);
+    assert.equal(mock.getDownloadsDir(), join(space2, 'downloads'));
+  } finally {
+    await mockHub.close();
+  }
+
+  // Part B: Real Chrome E2E download containment proof across idle space-switch and close-all restart
+  const detected = detectHostBrowser();
+  if (!detected) {
+    rmSync(tmpRoot, { recursive: true, force: true });
+    t.skip('No Chromium-family browser binary detected on this host');
+    return;
+  }
+
+  const dlServer = createHttpServer((req, res) => {
+    const filename = req.url?.includes('second') ? 'second-space.txt' : 'first-space.txt';
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': `attachment; filename="${filename}"`,
+    });
+    res.end(`payload:${filename}`);
+  });
+  await new Promise<void>((resolve) => dlServer.listen(0, '127.0.0.1', resolve));
+  const dlAddr = dlServer.address();
+  const dlPort = typeof dlAddr === 'object' && dlAddr ? dlAddr.port : 0;
+
+  const realHub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    baseDataDir,
+    workspaceDir: space1,
+    allowLoopbackEgressForTest: true,
+    egressProxyLookupImpl: async () => [{ address: '127.0.0.1', family: 4 }],
+  });
+
+  const waitForFile = async (filePath: string, timeoutMs = 8_000): Promise<boolean> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (existsSync(filePath)) return true;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    return existsSync(filePath);
+  };
+
+  try {
+    // Switch from space1 -> space2 BEFORE host browser has ever started (idle)
+    const sw1 = await fetch(`${realHub.url}/api/space/select`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ spaceDir: space2 }),
+    });
+    assert.equal(sw1.status, 200);
+
+    // Open tab to download URL -> file MUST land in space2/downloads, NEVER space1/downloads
+    await fetch(`${realHub.url}/api/browser/tabs/new`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: `http://downloads.example.test:${dlPort}/first` }),
+    });
+    const space2File = join(space2, 'downloads', 'first-space.txt');
+    assert.equal(await waitForFile(space2File), true, 'Expected download to land in space2/downloads');
+    assert.equal(readFileSync(space2File, 'utf8'), 'payload:first-space.txt');
+    assert.equal(existsSync(join(space1, 'downloads', 'first-space.txt')), false);
+
+    // Close all tabs (stops Chrome), switch to space3 while idle, restart Chrome and download again
+    await fetch(`${realHub.url}/api/browser/close-all`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const sw2 = await fetch(`${realHub.url}/api/space/select`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ spaceDir: space3 }),
+    });
+    assert.equal(sw2.status, 200);
+
+    await fetch(`${realHub.url}/api/browser/tabs/new`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: `http://downloads.example.test:${dlPort}/second` }),
+    });
+    const space3File = join(space3, 'downloads', 'second-space.txt');
+    assert.equal(await waitForFile(space3File), true, 'Expected download after restart to land in space3/downloads');
+    assert.equal(readFileSync(space3File, 'utf8'), 'payload:second-space.txt');
+    assert.equal(existsSync(join(space1, 'downloads', 'second-space.txt')), false);
+    assert.equal(existsSync(join(space2, 'downloads', 'second-space.txt')), false);
+  } finally {
+    await realHub.close();
+    dlServer.close();
     if (existsSync(tmpRoot)) {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

@@ -1,7 +1,8 @@
-import { mkdirSync, rmSync } from 'node:fs';
+import { rmSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { WebSocket } from 'ws';
 import {
+  validateHostBrowserCdpCommand,
   validateHostBrowserNavigationUrl,
   type HostBrowserFrameEvent,
   type HostBrowserHistoryResult,
@@ -36,6 +37,7 @@ export interface HostBrowserLike {
   getStatus(): HostBrowserStatus;
   ensureStarted(): Promise<void>;
   stop(graceMs?: number): Promise<void>;
+  setDownloadsDir(dir: string): Promise<void>;
   listTabs(): Promise<HostBrowserTabsResponse>;
   newTab(url?: string): Promise<HostBrowserTabsResponse>;
   activateTab(targetId: string): Promise<HostBrowserTabsResponse>;
@@ -231,11 +233,8 @@ function validateCdpCommandSafety(
   method: string,
   params?: Record<string, unknown>,
 ): string | null {
-  if (method === 'Page.navigate' && params && typeof params.url === 'string') {
-    const checked = validateHostBrowserNavigationUrl(params.url);
-    if (!checked.ok) return checked.error;
-  }
-  return null;
+  const check = validateHostBrowserCdpCommand(method, params);
+  return check.ok ? null : check.error;
 }
 
 export function createHostBrowserRouteController(deps: HostBrowserRouteControllerDeps) {
@@ -855,14 +854,9 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
   };
 
   const updateDownloadsDir = async (downloadsDir: string): Promise<void> => {
-    if (!isEnabled() || !hostBrowser || !hostBrowser.isRunning()) return;
+    if (!hostBrowser) return;
     try {
-      mkdirSync(downloadsDir, { recursive: true });
-      await hostBrowser.cdpCommand('Browser.setDownloadBehavior', {
-        behavior: 'allow',
-        downloadPath: downloadsDir,
-        eventsEnabled: true,
-      });
+      await hostBrowser.setDownloadsDir(downloadsDir);
     } catch {
       // Non-fatal if browser closed mid-space-switch
     }

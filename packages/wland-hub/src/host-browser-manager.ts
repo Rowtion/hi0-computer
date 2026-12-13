@@ -22,10 +22,82 @@ export const HOST_BROWSER_FRAME_HEADER_BYTES = 10;
 export const HOST_BROWSER_BLOCKED_FETCH_PATTERNS: ReadonlyArray<{ urlPattern: string }> = [
   { urlPattern: 'file://*' },
   { urlPattern: 'chrome://*' },
+  { urlPattern: 'chrome-untrusted://*' },
   { urlPattern: 'chrome-extension://*' },
   { urlPattern: 'devtools://*' },
   { urlPattern: 'view-source:*' },
 ];
+
+const BLOCKED_EXTERNAL_CDP_METHODS = new Set([
+  'Fetch.disable',
+  'Fetch.enable',
+  'Browser.setDownloadBehavior',
+  'Page.setDownloadBehavior',
+]);
+
+const FORBIDDEN_INTERNAL_TARGET_PREFIXES = [
+  'chrome://',
+  'chrome-untrusted://',
+  'chrome-extension://',
+  'devtools://',
+  'file://',
+  'view-source:',
+] as const;
+
+export function isForbiddenHostBrowserTargetUrl(rawUrl: string | undefined): boolean {
+  if (typeof rawUrl !== 'string') return false;
+  const lower = rawUrl.trim().toLowerCase();
+  if (!lower || lower.startsWith('chrome-error://')) return false;
+  return FORBIDDEN_INTERNAL_TARGET_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
+/**
+ * Central security guard for external CDP commands dispatched to HostBrowserManager.
+ * - Rejects tampering with the Fetch security fence (`Fetch.disable` / `Fetch.enable`)
+ *   and download sandbox (`Browser.setDownloadBehavior` / `Page.setDownloadBehavior`).
+ * - Enforces `validateHostBrowserNavigationUrl` on `Page.navigate` and `Target.createTarget`
+ *   so internal WebUI schemes (`chrome://`, `chrome-untrusted://`, etc.) that bypass
+ *   Chromium's `Fetch.enable` cannot be opened via CDP.
+ */
+export function validateHostBrowserCdpCommand(
+  method: string,
+  params?: Record<string, unknown>,
+): { ok: true } | { ok: false; error: string } {
+  const cleanMethod = typeof method === 'string' ? method.trim() : '';
+  if (!cleanMethod) {
+    return { ok: false, error: 'CDP method must not be empty' };
+  }
+  if (BLOCKED_EXTERNAL_CDP_METHODS.has(cleanMethod)) {
+    return {
+      ok: false,
+      error: `CDP method ${cleanMethod} is blocked by Host GPU Browser security policy`,
+    };
+  }
+  if (cleanMethod === 'Page.navigate') {
+    const rawUrl = params?.url;
+    if (typeof rawUrl !== 'string') {
+      return { ok: false, error: 'Page.navigate requires a string url' };
+    }
+    const checked = validateHostBrowserNavigationUrl(rawUrl);
+    if (!checked.ok) {
+      return { ok: false, error: checked.error };
+    }
+  } else if (cleanMethod === 'Target.createTarget') {
+    const rawUrl = params?.url;
+    if (rawUrl !== undefined) {
+      if (typeof rawUrl !== 'string') {
+        return { ok: false, error: 'Target.createTarget url must be a string' };
+      }
+      if (rawUrl.trim() !== '') {
+        const checked = validateHostBrowserNavigationUrl(rawUrl);
+        if (!checked.ok) {
+          return { ok: false, error: checked.error };
+        }
+      }
+    }
+  }
+  return { ok: true };
+}
 
 /**
  * Encode a JPEG screencast frame into the frozen `/ws/host-browser` binary wire packet:
@@ -390,7 +462,7 @@ function toAppId(targetId: string): string {
  */
 export class HostBrowserManager {
   private readonly profileDir: string;
-  private readonly downloadsDir: string;
+  private downloadsDir: string;
   private readonly egressProxy?: HostEgressProxy;
   private readonly explicitEgressPort?: number;
   private readonly getEgressBrowserPortFn?: () => Promise<number> | number;
@@ -419,6 +491,7 @@ export class HostBrowserManager {
 
   private readonly frameSubscribers = new Set<(frame: HostBrowserFrameEvent) => void>();
   private readonly stateSubscribers = new Set<(state: HostBrowserStateEvent) => void>();
+  private readonly neutralizingTargets = new Set<string>();
   private screencastSessionId: string | null = null;
   private screencastTargetId: string | null = null;
   private screencastSyncQueue: Promise<void> = Promise.resolve();
@@ -469,6 +542,27 @@ export class HostBrowserManager {
       this.ws !== null &&
       this.ws.readyState === WebSocket.OPEN
     );
+  }
+
+  getDownloadsDir(): string {
+    return this.downloadsDir;
+  }
+
+  async setDownloadsDir(dir: string): Promise<void> {
+    const nextDir = typeof dir === 'string' ? dir.trim() : '';
+    if (!nextDir) {
+      throw new Error('HostBrowserManager requires a non-empty downloadsDir');
+    }
+    this.downloadsDir = nextDir;
+    if (!this.isRunning()) {
+      return;
+    }
+    mkdirSync(this.downloadsDir, { recursive: true });
+    await this.sendRaw('Browser.setDownloadBehavior', {
+      behavior: 'allow',
+      downloadPath: this.downloadsDir,
+      eventsEnabled: true,
+    });
   }
 
   getStatus(): HostBrowserStatus {
@@ -718,6 +812,7 @@ export class HostBrowserManager {
     this.targetToSession.clear();
     this.sessionToTarget.clear();
     this.sessionReady.clear();
+    this.neutralizingTargets.clear();
     this.activeTabId = null;
 
     for (const req of this.pending.values()) {
@@ -880,6 +975,10 @@ export class HostBrowserManager {
       case 'Target.targetCreated': {
         const info = params.targetInfo as CdpTargetInfo | undefined;
         if (info?.type === 'page' && info.targetId && !info.url?.startsWith('devtools://')) {
+          if (isForbiddenHostBrowserTargetUrl(info.url)) {
+            this.neutralizeForbiddenTarget(info.targetId);
+            return;
+          }
           if (!this.tabs.has(info.targetId)) {
             this.tabs.set(info.targetId, {
               targetId: info.targetId,
@@ -899,6 +998,10 @@ export class HostBrowserManager {
       case 'Target.targetInfoChanged': {
         const info = params.targetInfo as CdpTargetInfo | undefined;
         if (info?.type === 'page' && info.targetId && !info.url?.startsWith('devtools://')) {
+          if (isForbiddenHostBrowserTargetUrl(info.url)) {
+            this.neutralizeForbiddenTarget(info.targetId);
+            return;
+          }
           const existing = this.tabs.get(info.targetId);
           if (existing) {
             const changed =
@@ -963,6 +1066,10 @@ export class HostBrowserManager {
         const tid = this.sessionToTarget.get(sessionId);
         const frame = params.frame as { parentId?: string; url?: string } | undefined;
         if (tid && frame && !frame.parentId && typeof frame.url === 'string') {
+          if (isForbiddenHostBrowserTargetUrl(frame.url)) {
+            this.neutralizeForbiddenTarget(tid, sessionId);
+            return;
+          }
           const tab = this.tabs.get(tid);
           if (tab) {
             tab.url = frame.url;
@@ -991,6 +1098,43 @@ export class HostBrowserManager {
       default:
         return;
     }
+  }
+
+  /**
+   * Defense-in-depth fallback: if any page target somehow enters a forbidden internal
+   * scheme (e.g. Chromium's WebUIURLLoaderFactory bypassing Fetch.enable), immediately
+   * stop loading and redirect back to `about:blank` (or close a rogue extra popup).
+   */
+  private neutralizeForbiddenTarget(targetId: string, sessionId?: string): void {
+    if (!this.isRunning() || this.neutralizingTargets.has(targetId)) return;
+    this.neutralizingTargets.add(targetId);
+
+    const sid = sessionId ?? this.targetToSession.get(targetId);
+    const task = (async () => {
+      if (!this.tabs.has(targetId) && this.tabs.size > 0) {
+        await this.sendRaw('Target.closeTarget', { targetId }, undefined, 3_000).catch(() => undefined);
+        return;
+      }
+      const targetSid = sid ?? (await this.waitForTargetSession(targetId, 2_000).catch(() => null));
+      if (!targetSid) {
+        if (this.tabs.size > 1) {
+          await this.sendRaw('Target.closeTarget', { targetId }, undefined, 3_000).catch(() => undefined);
+        }
+        return;
+      }
+      await this.sendRaw('Page.stopLoading', {}, targetSid, 2_000).catch(() => undefined);
+      await this.sendRaw('Page.navigate', { url: 'about:blank' }, targetSid, 3_000).catch(() => undefined);
+      const tab = this.tabs.get(targetId);
+      if (tab) {
+        tab.url = 'about:blank';
+        tab.title = '';
+        this.emitState();
+      }
+    })();
+
+    void task.finally(() => {
+      this.neutralizingTargets.delete(targetId);
+    });
   }
 
   private onAttachedToTarget(params: {
@@ -1229,6 +1373,14 @@ export class HostBrowserManager {
     params?: Record<string, unknown>,
     targetId?: string,
   ): Promise<CdpCommandResult<T>> {
+    const check = validateHostBrowserCdpCommand(method, params);
+    if (!check.ok) {
+      return {
+        ok: false,
+        targetId: targetId ?? this.activeTabId,
+        error: check.error,
+      };
+    }
     try {
       await this.ensureStarted();
       if (!targetId && isBrowserScopeMethod(method)) {
@@ -1256,6 +1408,16 @@ export class HostBrowserManager {
     commands: readonly CdpBatchCommand[],
     targetId?: string,
   ): Promise<CdpBatchResult> {
+    for (const cmd of commands) {
+      const check = validateHostBrowserCdpCommand(cmd.method, cmd.params);
+      if (!check.ok) {
+        return {
+          ok: false,
+          targetId: targetId ?? this.activeTabId,
+          error: check.error,
+        };
+      }
+    }
     try {
       await this.ensureStarted();
       const resolved = await this.resolveActiveOrTargetSession(targetId);

@@ -19,10 +19,13 @@ import {
 import {
   decodeHostBrowserFrame,
   encodeHostBrowserFrame,
+  HOST_BROWSER_BLOCKED_FETCH_PATTERNS,
   HOST_BROWSER_FRAME_CODEC_JPEG,
   HOST_BROWSER_FRAME_HEADER_BYTES,
   HOST_BROWSER_FRAME_MAGIC,
   HostBrowserManager,
+  isForbiddenHostBrowserTargetUrl,
+  validateHostBrowserCdpCommand,
   validateHostBrowserNavigationUrl,
   type HostBrowserFrameEvent,
 } from '../src/host-browser-manager.js';
@@ -314,6 +317,48 @@ test('validateHostBrowserNavigationUrl allows only http:, https:, and about:blan
   }
 });
 
+test('validateHostBrowserCdpCommand, blocked fetch patterns, and forbidden target URL guard block chrome:// and fence tampering', () => {
+  const patterns = HOST_BROWSER_BLOCKED_FETCH_PATTERNS.map((p) => p.urlPattern);
+  assert.ok(patterns.includes('file://*'));
+  assert.ok(patterns.includes('chrome://*'));
+  assert.ok(patterns.includes('chrome-untrusted://*'));
+  assert.ok(patterns.includes('chrome-extension://*'));
+  assert.ok(patterns.includes('devtools://*'));
+  assert.ok(patterns.includes('view-source:*'));
+
+  assert.equal(validateHostBrowserCdpCommand('Page.navigate', { url: 'https://example.com' }).ok, true);
+  assert.equal(validateHostBrowserCdpCommand('Page.navigate', { url: 'about:blank' }).ok, true);
+  assert.equal(validateHostBrowserCdpCommand('Target.createTarget', { url: 'https://example.com' }).ok, true);
+  assert.equal(validateHostBrowserCdpCommand('Runtime.evaluate', { expression: '1+1' }).ok, true);
+
+  for (const [method, params] of [
+    ['Page.navigate', { url: 'chrome://version' }],
+    ['Page.navigate', { url: 'chrome://settings' }],
+    ['Page.navigate', { url: 'chrome-untrusted://media-app' }],
+    ['Page.navigate', { url: 'file:///etc/hosts' }],
+    ['Page.navigate', { url: 'javascript:alert(1)' }],
+    ['Target.createTarget', { url: 'chrome://version' }],
+    ['Target.createTarget', { url: 'file:///etc/hosts' }],
+    ['Fetch.disable', {}],
+    ['Fetch.enable', { patterns: [] }],
+    ['Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: '/tmp/escape' }],
+    ['Page.setDownloadBehavior', { behavior: 'allow', downloadPath: '/tmp/escape' }],
+  ] as Array<[string, Record<string, unknown>]>) {
+    const res = validateHostBrowserCdpCommand(method, params);
+    assert.equal(res.ok, false, `Expected ${method}(${JSON.stringify(params)}) to be rejected`);
+  }
+
+  assert.equal(isForbiddenHostBrowserTargetUrl('chrome://version'), true);
+  assert.equal(isForbiddenHostBrowserTargetUrl('chrome-untrusted://print'), true);
+  assert.equal(isForbiddenHostBrowserTargetUrl('file:///etc/hosts'), true);
+  assert.equal(isForbiddenHostBrowserTargetUrl('devtools://devtools/bundled/inspector.html'), true);
+  assert.equal(isForbiddenHostBrowserTargetUrl('chrome-extension://abc/index.html'), true);
+  assert.equal(isForbiddenHostBrowserTargetUrl('view-source:https://example.com'), true);
+  assert.equal(isForbiddenHostBrowserTargetUrl('chrome-error://chromewebdata/'), false);
+  assert.equal(isForbiddenHostBrowserTargetUrl('about:blank'), false);
+  assert.equal(isForbiddenHostBrowserTargetUrl('https://example.com/'), false);
+});
+
 // ---------------------------------------------------------------------------
 // 3. Binary frame codec unit tests
 // ---------------------------------------------------------------------------
@@ -576,18 +621,62 @@ test(
         assert.equal(newBad.ok, false, `Expected newTab(${badUrl}) rejected`);
       }
 
-      // D. Hard Fetch.enable CDP fence blocks file:///etc/hosts with ERR_BLOCKED_BY_CLIENT
-      const fileNav = await manager.cdpCommand<{ errorText?: string }>(
-        'Page.navigate',
-        { url: 'file:///etc/hosts' },
+      // D. Central CDP security guard blocks chrome://, file://, Target.createTarget, Fetch.disable,
+      //    and external Browser.setDownloadBehavior BEFORE dispatching to Chrome
+      for (const [method, params] of [
+        ['Page.navigate', { url: 'file:///etc/hosts' }],
+        ['Page.navigate', { url: 'chrome://version' }],
+        ['Page.navigate', { url: 'chrome://settings' }],
+        ['Page.navigate', { url: 'chrome-untrusted://media-app' }],
+        ['Target.createTarget', { url: 'chrome://version' }],
+        ['Fetch.disable', {}],
+        ['Fetch.enable', { patterns: [] }],
+        ['Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: '/tmp/escape' }],
+      ] as Array<[string, Record<string, unknown>]>) {
+        const blocked = await manager.cdpCommand(method, params, tabId);
+        assert.equal(
+          blocked.ok,
+          false,
+          `Expected cdpCommand(${method}, ${JSON.stringify(params)}) rejected`,
+        );
+      }
+      const blockedBatch = await manager.cdpBatch(
+        [{ method: 'Page.navigate', params: { url: 'chrome://version' } }],
         tabId,
       );
-      assert.equal(fileNav.ok, true);
-      assert.match(
-        fileNav.result?.errorText ?? '',
-        /ERR_BLOCKED_BY_CLIENT/,
-        `Expected file:///etc/hosts blocked with ERR_BLOCKED_BY_CLIENT, got: ${JSON.stringify(fileNav.result)}`,
+      assert.equal(blockedBatch.ok, false, 'Expected cdpBatch with chrome://version rejected');
+
+      // Also verify the live in-page Fetch.enable fence blocks file:///etc/hosts reads on tab 1
+      const tab1FileFetch = await manager.cdpCommand<{ result?: { value?: string } }>(
+        'Runtime.evaluate',
+        {
+          expression: `(async () => {
+            try {
+              const r = await fetch('file:///etc/hosts');
+              return 'UNEXPECTED:' + r.status;
+            } catch (e) {
+              return 'BLOCKED:' + String(e && e.message || e);
+            }
+          })()`,
+          returnByValue: true,
+          awaitPromise: true,
+        },
+        tabId,
       );
+      assert.equal(tab1FileFetch.ok, true);
+      assert.ok(
+        String(tab1FileFetch.result?.result?.value ?? '').startsWith('BLOCKED:'),
+        `Expected in-page file:///etc/hosts fetch blocked on tab 1, got ${JSON.stringify(tab1FileFetch.result)}`,
+      );
+
+      // Verify current URL never escaped to chrome://
+      const urlCheck = await manager.cdpCommand<{ result?: { value?: string } }>(
+        'Runtime.evaluate',
+        { expression: 'window.location.href', returnByValue: true },
+        tabId,
+      );
+      assert.equal(urlCheck.ok, true);
+      assert.equal(urlCheck.result?.result?.value, 'about:blank');
 
       // Return to clean about:blank for DOM probes
       const blankRes = await manager.navigate(tabId, 'about:blank');
@@ -915,14 +1004,42 @@ test(
       }
       assert.ok(tab2Frames.length >= 1, 'Expected screencast frame from newly active tab 2');
 
-      // Verify auto-attached tab 2 also has the hard Fetch.enable file:// security fence
-      const tab2FileNav = await manager.cdpCommand<{ errorText?: string }>(
+      // Verify auto-attached tab 2 also enforces central CDP security guard & in-page file:// block
+      const tab2FileNav = await manager.cdpCommand(
         'Page.navigate',
         { url: 'file:///etc/hosts' },
         tab2Id,
       );
-      assert.equal(tab2FileNav.ok, true);
-      assert.match(tab2FileNav.result?.errorText ?? '', /ERR_BLOCKED_BY_CLIENT/);
+      assert.equal(tab2FileNav.ok, false);
+      const tab2ChromeNav = await manager.cdpCommand(
+        'Page.navigate',
+        { url: 'chrome://version' },
+        tab2Id,
+      );
+      assert.equal(tab2ChromeNav.ok, false);
+      const tab2FileFetch = await manager.cdpCommand<{ result?: { value?: string } }>(
+        'Runtime.evaluate',
+        {
+          expression: `(async () => {
+            try {
+              const r = await fetch('file:///etc/hosts');
+              return 'UNEXPECTED:' + r.status;
+            } catch (e) {
+              return 'BLOCKED:' + String(e && e.message || e);
+            }
+          })()`,
+          returnByValue: true,
+          awaitPromise: true,
+        },
+        tab2Id,
+      );
+      assert.equal(tab2FileFetch.ok, true);
+      assert.ok(String(tab2FileFetch.result?.result?.value ?? '').startsWith('BLOCKED:'));
+
+      // Verify setDownloadsDir updates cleanly while running and persists across closeAll()
+      const altDownloadsDir = join(tempRoot, 'downloads-space-2');
+      await manager.setDownloadsDir(altDownloadsDir);
+      assert.equal(manager.getDownloadsDir(), altDownloadsDir);
 
       // Switch back to tab 1 and close tab 2
       const backToTab1 = await manager.activateTab(tabId);
