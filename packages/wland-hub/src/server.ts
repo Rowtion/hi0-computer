@@ -55,6 +55,11 @@ import {
   resolveBundledSkillSourceDir,
   resolveStdioScriptPath,
 } from './hi0-cli.js';
+import { HostBrowserManager } from './host-browser-manager.js';
+import {
+  createHostBrowserRouteController,
+  type HostBrowserLike,
+} from './host-browser-routes.js';
 import { inspectHostAgentClient } from './host-agent-inspector.js';
 import {
   getHostMcpOpenApps,
@@ -277,6 +282,12 @@ export interface HubServerOptions {
   allowLoopbackCredentialProxyForTest?: boolean;
   /** Test-only DNS lookup override for credential proxy / hi0.net.fetch tests. */
   credentialProxyLookupImpl?: DnsLookupFn;
+  /** Optional Host GPU Browser override (pass null to force container-wayland fallback in tests). */
+  hostBrowser?: HostBrowserLike | null;
+  /** Test-only override enabling loopback targets on HostEgressProxy. */
+  allowLoopbackEgressForTest?: boolean;
+  /** Test-only DNS lookup override on HostEgressProxy. */
+  egressProxyLookupImpl?: DnsLookupFn;
   openInFinder?: (args: string[]) => Promise<void>;
   /**
    * Online private preview mode (`HI0_DEMO_MODE=1`): locks resource quotas,
@@ -890,6 +901,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
           mode: systemPreferences.network.mode,
           allowedDomains: systemPreferences.network.allowedDomains,
         }),
+        allowLoopbackForTest: options.allowLoopbackEgressForTest,
+        lookupImpl: options.egressProxyLookupImpl,
       })
     : null;
 
@@ -1078,6 +1091,58 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return arbiter.canForwardClientDisplayCall(clientId);
     },
     log: (msg) => console.log(msg),
+  });
+
+  const ownedEphemeralHostBrowserProfileDir =
+    options.hostBrowser === undefined && !demoMode && !options.baseDataDir
+      ? join(osTmpdir(), `hi0-host-browser-${randomBytes(6).toString('hex')}`)
+      : null;
+  const hostBrowserProfileDir = options.baseDataDir
+    ? join(resolve(options.baseDataDir), 'host-browser-profile')
+    : (ownedEphemeralHostBrowserProfileDir ?? join(osTmpdir(), 'hi0-host-browser-profile'));
+  const hostBrowserDownloadsDir = join(
+    currentSpaceState.spaceDir || options.workspaceDir || hostBrowserProfileDir,
+    'downloads',
+  );
+  const hostBrowserInstance: HostBrowserLike | null =
+    options.hostBrowser !== undefined
+      ? options.hostBrowser
+      : !demoMode && egressProxy
+        ? new HostBrowserManager({
+            profileDir: hostBrowserProfileDir,
+            downloadsDir: hostBrowserDownloadsDir,
+            egressProxy,
+          })
+        : null;
+  const hostBrowserRoutes = createHostBrowserRouteController({
+    demoMode,
+    hostBrowser: hostBrowserInstance,
+    vm: options.vm
+      ? {
+          browserRequest:
+            'browserRequest' in options.vm && typeof options.vm.browserRequest === 'function'
+              ? (
+                  options.vm.browserRequest as (
+                    method: 'GET' | 'POST',
+                    subpath: string,
+                    body?: Record<string, unknown>,
+                  ) => Promise<Record<string, unknown>>
+                ).bind(options.vm)
+              : undefined,
+          closeAllBrowser:
+            'closeAllBrowser' in options.vm && typeof options.vm.closeAllBrowser === 'function'
+              ? (options.vm.closeAllBrowser as () => Promise<Record<string, unknown>>).bind(
+                  options.vm,
+                )
+              : undefined,
+        }
+      : undefined,
+    canForwardInput: (clientId) => arbiter.canForwardClientDisplayCall(clientId),
+    shadowClientId: SHADOW_CLIENT_ID,
+    isValidShadowAuthToken,
+    readJsonBody: (req) => readJsonBody(req),
+    sendJson,
+    cleanupProfileDir: ownedEphemeralHostBrowserProfileDir,
   });
 
   const pendingFolderLinkRequests = new Map<string, PendingFolderLinkItem>();
@@ -1509,6 +1574,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       arbiter,
       vm: options.vm,
       shadow,
+      hostBrowser: hostBrowserRoutes.getRuntimeBridge(),
       workspaceDir: workspaceDir || undefined,
       getLinkedFolders: () => currentSpaceState.linkedFolders,
       getHarnessRoots: (sessionId) => {
@@ -1624,6 +1690,24 @@ export async function createHubServer(options: HubServerOptions = {}) {
     broadcastActivityEvent,
     onAgentCursor: (cursor) => {
       mcpAppLiveRef?.notifyAgentCursor(cursor);
+      if (
+        hostBrowserRoutes.isEnabled() &&
+        hostBrowserRoutes.getRuntimeBridge().isRunning() &&
+        (!cursor.windowKey || cursor.windowKey.startsWith('host-browser'))
+      ) {
+        const cx = cursor.to
+          ? cursor.to.x
+          : cursor.x + (typeof cursor.width === 'number' && cursor.width > 0 ? cursor.width / 2 : 0);
+        const cy = cursor.to
+          ? cursor.to.y
+          : cursor.y +
+            (typeof cursor.height === 'number' && cursor.height > 0 ? cursor.height / 2 : 0);
+        hostBrowserRoutes.broadcastCursor({
+          x: cx,
+          y: cy,
+          action: cursor.kind,
+        });
+      }
     },
     onAgentPhaseLabel: (label, agentName, agentColor) => {
       mcpAppLiveRef?.updateAgentCursorLabel(label, agentName, agentColor);
@@ -2033,7 +2117,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   const mcpViewerGrants = new McpViewerGrantStore();
   const mcpPresentGrants = new McpPresentGrantStore();
-  const launchGuestApp = options.vm?.launchApp?.bind(options.vm);
+  const launchGuestApp =
+    options.vm?.launchApp || hostBrowserRoutes.isEnabled()
+      ? async (app: string, args?: string[]) => {
+          const hostLaunched = await hostBrowserRoutes.tryLaunchApp(app, args);
+          if (hostLaunched) return hostLaunched;
+          if (!options.vm?.launchApp) {
+            return { ok: false, error: 'VM driver not configured' };
+          }
+          return options.vm.launchApp(app, args);
+        }
+      : undefined;
   const execStudioShell = options.vm?.execShell?.bind(options.vm);
   const mcpPresent = createMcpPresentController({
     devPortProxy,
@@ -2493,6 +2587,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       });
       mcpRuntime.close();
       mcpRuntime = buildMcpRuntime(spaceDir);
+      void hostBrowserRoutes.updateDownloadsDir(join(spaceDir, 'downloads'));
     },
     openInFinder,
     makeStateEvent,
@@ -2968,56 +3063,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
-    if (req.method === 'POST' && url.pathname === '/api/browser/close-all') {
-      if (!options.vm) {
-        sendJson(res, 501, { ok: false, error: 'Browser controller not configured', tabs: [] });
-        return;
-      }
-      try {
-        if ('closeAllBrowser' in options.vm && typeof options.vm.closeAllBrowser === 'function') {
-          const result = await options.vm.closeAllBrowser();
-          sendJson(res, result.ok ? 200 : 400, result);
-        } else if ('browserRequest' in options.vm && typeof options.vm.browserRequest === 'function') {
-          const result = await options.vm.browserRequest('POST', '/browser/close-all', {});
-          sendJson(res, result.ok ? 200 : 400, result);
-        } else {
-          sendJson(res, 501, { ok: false, error: 'Browser controller not configured', tabs: [] });
-        }
-      } catch (err) {
-        sendJson(res, 500, { ok: false, error: (err as Error).message });
-      }
-      return;
-    }
-
-    if (
-      (req.method === 'GET' && url.pathname === '/api/browser/tabs') ||
-      (req.method === 'POST' &&
-        (url.pathname === '/api/browser/tabs/new' ||
-          url.pathname === '/api/browser/tabs/activate' ||
-          url.pathname === '/api/browser/tabs/close' ||
-          url.pathname === '/api/browser/tabs/navigate' ||
-          url.pathname === '/api/browser/tabs/history'))
-    ) {
-      if (!options.vm || !('browserRequest' in options.vm) || typeof options.vm.browserRequest !== 'function') {
-        sendJson(res, 501, { ok: false, error: 'Browser tab controller not configured', tabs: [] });
-        return;
-      }
-      try {
-        const subpath = url.pathname.replace(/^\/api/, '');
-        const body = req.method === 'POST' ? await readJsonBody(req) : undefined;
-        const result = await options.vm.browserRequest(req.method as 'GET' | 'POST', subpath, body);
-        sendJson(res, result.ok ? 200 : 400, result);
-      } catch (err) {
-        sendJson(res, 500, { ok: false, error: (err as Error).message });
-      }
+    if (await hostBrowserRoutes.handleHttp(req, res, url)) {
       return;
     }
 
     if (req.method === 'POST' && url.pathname === '/api/apps/launch') {
-      if (!options.vm) {
-        sendJson(res, 501, { ok: false, error: 'VM driver not configured' });
-        return;
-      }
       try {
         const body = await readJsonBody(req);
         const app = typeof body.app === 'string' ? body.app.trim() : '';
@@ -3026,6 +3076,15 @@ export async function createHubServer(options: HubServerOptions = {}) {
           return;
         }
         const args = Array.isArray(body.args) ? body.args.map(String) : undefined;
+        const hostLaunched = await hostBrowserRoutes.tryLaunchApp(app, args);
+        if (hostLaunched) {
+          sendJson(res, hostLaunched.ok ? 200 : 400, { ...hostLaunched, backend: 'host-cdp' });
+          return;
+        }
+        if (!options.vm) {
+          sendJson(res, 501, { ok: false, error: 'VM driver not configured' });
+          return;
+        }
         if (app === 'canvas' || app === 'draw-guess' || app === 'webapp-draw-guess') {
           syncWorkspaceLocaleFileForCanvas();
         }
@@ -4608,6 +4667,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const displayWss = new WebSocketServer({ noServer: true });
   const activityWss = new WebSocketServer({ noServer: true });
   const mcpViewerWss = new WebSocketServer({ noServer: true });
+  const hostBrowserWss = new WebSocketServer({ noServer: true });
 
   activityWss.on('connection', (ws) => {
     ws.on('error', () => {
@@ -4834,6 +4894,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
       });
       return;
     }
+    if (url.pathname === '/ws/host-browser') {
+      console.log(`[hi0-hub] WS upgrade /ws/host-browser origin=${String(req.headers.origin)}`);
+      hostBrowserWss.handleUpgrade(req, socket, head, (ws) => {
+        hostBrowserRoutes.attachWebSocket(ws, url);
+      });
+      return;
+    }
 
     socket.destroy();
   });
@@ -4864,6 +4931,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
   }
   if (egressProxy) {
     await egressProxy.start().catch(() => null);
+    await egressProxy.startBrowserListener().catch(() => null);
   }
   if (credentialProxy) {
     await credentialProxy.start().catch(() => null);
@@ -4883,6 +4951,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     requestHumanHandoff,
     async close() {
       egressRefresher.stop();
+      await hostBrowserRoutes.close();
       await credentialProxy?.stop();
       await egressProxy?.stop();
       demoDirector?.stop();
@@ -4907,6 +4976,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       displayWss.close();
       activityWss.close();
       mcpViewerWss.close();
+      hostBrowserWss.close();
       httpServer.closeIdleConnections?.();
       httpServer.closeAllConnections?.();
       await new Promise<void>((resolveClose, rejectClose) => {

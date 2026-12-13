@@ -20,6 +20,7 @@ import {
   formatCompactWindows,
   resolveCompactWindowRef,
 } from './compact-snapshot.js';
+import type { HostBrowserRuntimeBridge } from './host-browser-routes.js';
 import type { HarnessRootEntry } from './hostfs-relay.js';
 import type { CropRegion } from './image-codec.js';
 import { MCP_TOOL_DEFINITIONS, type McpToolSchemaDescriptor } from './mcp-tool-schemas.js';
@@ -761,6 +762,7 @@ export function createMcpRuntime(options: {
   arbiter: InputArbiter;
   vm?: McpVmController;
   shadow?: ShadowCompositor;
+  hostBrowser?: HostBrowserRuntimeBridge;
   workspaceDir?: string;
   getLinkedFolders?: () => LinkedHostFolder[];
   requestHostFolderLink?: (req: {
@@ -797,8 +799,50 @@ export function createMcpRuntime(options: {
     clipboardCleared: boolean;
   }>;
 }) {
-  const { arbiter, vm, shadow } = options;
+  const { arbiter, vm, shadow, hostBrowser } = options;
   const MAX_CDP_BATCH_SLICE = 32;
+
+  async function resolveUseHostBrowserForCdp(
+    cdpPort?: number,
+    targetId?: string,
+  ): Promise<boolean> {
+    if (cdpPort !== undefined) return false;
+    if (!hostBrowser?.shouldRouteDefaultCdp()) return false;
+    if (hostBrowser.isRunning()) {
+      if (targetId && vm?.cdpTargets) {
+        const hostTargets = await hostBrowser.cdpTargets().catch(() => []);
+        if (!hostTargets.some((t) => t.targetId === targetId)) {
+          const vmTargets = await vm.cdpTargets().catch(() => []);
+          if (vmTargets.some((t) => t.targetId === targetId)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    if (vm?.cdpTargets) {
+      const vmTargets = await vm.cdpTargets().catch(() => []);
+      if (vmTargets.length > 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async function listCdpTargets(cdpPort?: number): Promise<CdpTarget[]> {
+    if (cdpPort !== undefined) {
+      return vm?.cdpTargets ? vm.cdpTargets(cdpPort) : [];
+    }
+    if (hostBrowser?.shouldRouteDefaultCdp() && hostBrowser.isRunning()) {
+      const hostTargets = await hostBrowser.cdpTargets().catch(() => []);
+      if (!vm?.cdpTargets) return hostTargets;
+      const vmTargets = await vm.cdpTargets().catch(() => []);
+      if (vmTargets.length === 0) return hostTargets;
+      const seen = new Set(hostTargets.map((t) => t.targetId));
+      return [...hostTargets, ...vmTargets.filter((t) => !seen.has(t.targetId))];
+    }
+    return vm?.cdpTargets ? vm.cdpTargets() : [];
+  }
 
   const snapshotStore = createGuiSnapshotStore({
     arbiter,
@@ -997,10 +1041,23 @@ export function createMcpRuntime(options: {
   }
 
   async function requireCdp(): Promise<NonNullable<McpVmController['cdpCommand']>> {
-    if (!vm?.cdpCommand) {
+    if (!vm?.cdpCommand && !hostBrowser?.shouldRouteDefaultCdp()) {
       throw new Error('CDP bridge is not configured');
     }
-    return vm.cdpCommand.bind(vm);
+    return async <T = unknown>(
+      method: string,
+      params?: Record<string, unknown>,
+      targetId?: string,
+      cdpPort?: number,
+    ): Promise<CdpCommandResult<T>> => {
+      if (await resolveUseHostBrowserForCdp(cdpPort, targetId)) {
+        return hostBrowser!.cdpCommand<T>(method, params, targetId);
+      }
+      if (!vm?.cdpCommand) {
+        throw new Error('CDP bridge is not configured');
+      }
+      return vm.cdpCommand<T>(method, params, targetId, cdpPort);
+    };
   }
 
   async function cdpBatchOrSequential(
@@ -1009,6 +1066,22 @@ export function createMcpRuntime(options: {
     cdpPort?: number,
   ): Promise<{ targetId?: string | null; results: unknown[] }> {
     if (commands.length === 0) return { targetId, results: [] };
+    if (await resolveUseHostBrowserForCdp(cdpPort, targetId)) {
+      const allResults: unknown[] = [];
+      let resolvedTargetId: string | null | undefined = targetId;
+      for (let i = 0; i < commands.length; i += MAX_CDP_BATCH_SLICE) {
+        const slice = commands.slice(i, i + MAX_CDP_BATCH_SLICE);
+        const batchRes = await hostBrowser!.cdpBatch(slice, resolvedTargetId ?? undefined);
+        if (!batchRes.ok) {
+          throw new Error(batchRes.error ?? 'CDP batch command failed');
+        }
+        resolvedTargetId = batchRes.targetId ?? resolvedTargetId;
+        if (Array.isArray(batchRes.results)) {
+          allResults.push(...batchRes.results);
+        }
+      }
+      return { targetId: resolvedTargetId, results: allResults };
+    }
     if (vm?.cdpBatch) {
       const allResults: unknown[] = [];
       let resolvedTargetId: string | null | undefined = targetId;
@@ -1200,14 +1273,14 @@ export function createMcpRuntime(options: {
     ctx: { app?: string; win?: { appId: string; title: string } },
   ): Promise<string | undefined> {
     if (explicitTargetId) return explicitTargetId;
-    if (!vm?.cdpTargets) return undefined;
+    if (!hostBrowser?.shouldRouteDefaultCdp() && !vm?.cdpTargets) return undefined;
     const shouldResolve =
       Boolean(cdpRoute.isBrowserUrl) ||
       Boolean(cdpRoute.storeApp) ||
       Boolean(ctx.win?.appId?.toLowerCase().startsWith('chrome-')) ||
       Boolean(ctx.win?.title?.trim());
     if (!shouldResolve) return undefined;
-    const targets = await vm.cdpTargets(cdpRoute.cdpPort).catch(() => []);
+    const targets = await listCdpTargets(cdpRoute.cdpPort).catch(() => []);
     const picked = selectCdpTargetForApp(targets, {
       app: ctx.app,
       win: ctx.win,
@@ -1221,6 +1294,7 @@ export function createMcpRuntime(options: {
     cdpPort: number | undefined,
     hint?: { windowId?: string; app?: string; win?: ReturnType<ShadowCompositor['findWindow']> },
   ): Promise<ReturnType<ShadowCompositor['findWindow']>> {
+    if (await resolveUseHostBrowserForCdp(cdpPort, resolvedTargetId)) return undefined;
     if (!shadow) return hint?.win;
     await shadow.ensureConnected().catch(() => null);
     const list = shadow.windows();
@@ -1983,10 +2057,22 @@ export function createMcpRuntime(options: {
 
     try {
       if (tool === 'app_list') {
-        if (!vm) return makeFail('INTERNAL_ERROR', 'VM controller not configured');
+        if (!vm && !hostBrowser?.isEnabled()) {
+          return makeFail('INTERNAL_ERROR', 'VM controller not configured');
+        }
         const [st, targets, atspiApps, devPorts] = await Promise.all([
-          vm.status(),
-          vm.cdpTargets ? vm.cdpTargets().catch(() => []) : Promise.resolve([]),
+          vm
+            ? vm.status()
+            : Promise.resolve<VmStatus>({
+                runtime: 'apple-container',
+                vmName: 'host-browser',
+                image: 'host-cdp',
+                vmRunning: false,
+                waylandReady: false,
+                workspaceDir: options.workspaceDir ?? '',
+                apps: [],
+              }),
+          listCdpTargets().catch(() => []),
           getCachedAtspiApps(),
           options.listDevPorts ? options.listDevPorts().catch(() => []) : Promise.resolve([]),
         ]);
@@ -2006,7 +2092,7 @@ export function createMcpRuntime(options: {
           }
         }
         const portTargetsMap = new Map<number, CdpTarget[]>();
-        if (activePorts.size > 0 && vm.cdpTargets) {
+        if (activePorts.size > 0 && vm?.cdpTargets) {
           await Promise.all(
             Array.from(activePorts).map(async (p) => {
               const list = await vm.cdpTargets!(p).catch(() => []);
@@ -2065,6 +2151,9 @@ export function createMcpRuntime(options: {
           return r.useCdp && r.cdpPort === undefined;
         });
         const reconciledApps = st.apps.map((a) => {
+          if (a.id === 'chromium' && hostBrowser?.isRunning()) {
+            return { ...a, running: true };
+          }
           if (a.id === 'chromium' && a.running && shadow && !hasChromiumWindow && !hasCdpTargets) {
             return { ...a, running: false, pid: null };
           }
@@ -2126,13 +2215,24 @@ export function createMcpRuntime(options: {
       }
 
       if (tool === 'app_launch') {
-        if (!vm) return makeFail('INTERNAL_ERROR', 'VM controller not configured');
         invalidateAtspiAppsCache();
         const app = String(input.app ?? '').trim();
         if (!app) {
           return makeFail('ACTION_BLOCKED', 'app id is required');
         }
         const args = Array.isArray(input.args) ? input.args.map(String) : undefined;
+        if (hostBrowser?.isEnabled()) {
+          const hostRes = await hostBrowser.launchApp(app, args);
+          if (hostRes) {
+            if (!hostRes.ok) {
+              return makeFail('ACTION_BLOCKED', hostRes.error ?? `Failed to launch ${app}`);
+            }
+            options.onAgentAppLaunch?.(app, hooks?.userId);
+            return makeOk({ ...hostRes, backend: 'host-cdp' }, { settled: true });
+          }
+        }
+        if (!vm) return makeFail('INTERNAL_ERROR', 'VM controller not configured');
+        hostBrowser?.markWaylandActive();
         const installIfMissing = Boolean(input.installIfMissing);
         const st =
           installIfMissing || shadow ? await vm.status().catch(() => null) : null;
@@ -2277,7 +2377,7 @@ export function createMcpRuntime(options: {
               partiallyOffscreen: vis.partiallyOffscreen,
             };
           });
-          const targets = vm?.cdpTargets ? await vm.cdpTargets(reqCdpPort).catch(() => []) : [];
+          const targets = await listCdpTargets(reqCdpPort).catch(() => []);
           const windowsText = formatCompactWindows(windows).text;
           return makeOk({ windows, windowsText, targets });
         }
@@ -2435,7 +2535,13 @@ export function createMcpRuntime(options: {
         if (shadow && (reqWindowId || reqApp || reqChannel === 'atspi')) {
           await shadow.ensureConnected().catch(() => null);
         }
-        let matchedWin = findMatchingWindow({ windowId: reqWindowId, app: reqApp });
+        let matchedWin =
+          !reqWindowId &&
+          !reqApp &&
+          reqChannel === 'auto' &&
+          hostBrowser?.shouldPreferForDesktopScreenshot(1)
+            ? undefined
+            : findMatchingWindow({ windowId: reqWindowId, app: reqApp });
         const cdpRoute = resolveCdpRoute(reqApp, matchedWin, reqCdpPort);
 
         const useAtspi =
@@ -2447,6 +2553,7 @@ export function createMcpRuntime(options: {
             !cdpRoute.useCdp);
 
         const runAtspiObserve = async () => {
+          hostBrowser?.markWaylandActive();
           if (!vm?.atspiObserve) {
             return makeFail('SEMANTIC_UNAVAILABLE', 'AT-SPI bridge is not configured');
           }
@@ -3337,6 +3444,7 @@ export function createMcpRuntime(options: {
               Boolean(reqWindowId || reqApp || matchedActWin)));
 
         if (useCompositor && shadow) {
+          hostBrowser?.markWaylandActive();
           const reqCoordSpace = typeof input.coordinateSpace === 'string' ? input.coordinateSpace : 'desktop';
           let coordWinOrigin: { x: number; y: number } | undefined;
           let targetWin = shadow.findWindow({
@@ -3808,7 +3916,10 @@ export function createMcpRuntime(options: {
             });
             pointCount += stroke.length;
             let prev = stroke[0];
-            if (stepDelayMs === 0 && vm?.cdpBatch) {
+            if (
+              stepDelayMs === 0 &&
+              (vm?.cdpBatch || (await resolveUseHostBrowserForCdp(ptrCdpPort, targetId)))
+            ) {
               const batchCmds: CdpBatchCommand[] = [
                 {
                   method: 'Input.dispatchMouseEvent',
@@ -4226,10 +4337,23 @@ export function createMcpRuntime(options: {
           let winRef: string | undefined;
           let winBounds: { x: number; y: number; width: number; height: number } | undefined;
           let fallbackToCdp = false;
+          if (scope === 'desktop' && hostBrowser?.isRunning()) {
+            const visibleWaylandWins = shadow
+              .windows()
+              .filter((w) => !w.minimized && w.width > 0 && w.height > 0);
+            if (hostBrowser.shouldPreferForDesktopScreenshot(visibleWaylandWins.length)) {
+              fallbackToCdp = true;
+            }
+          }
           if (scope === 'window') {
             const win = findMatchingWindow({ windowId, app });
             if (!win) {
-              const implicitCdp = !explicitScope && !windowId && resolveCdpRoute(app, undefined, reqCdpPort).useCdp;
+              const appCdpRoute = resolveCdpRoute(app, undefined, reqCdpPort);
+              const implicitCdp =
+                !windowId &&
+                appCdpRoute.useCdp &&
+                (!explicitScope ||
+                  (await resolveUseHostBrowserForCdp(reqCdpPort ?? appCdpRoute.cdpPort, targetId)));
               if (implicitCdp) {
                 fallbackToCdp = true;
               } else {
@@ -4421,7 +4545,14 @@ export function createMcpRuntime(options: {
           coordinateSpace: input.fullPage ? 'cdp_full_page' : 'cdp_viewport',
           targetId: shot.targetId ?? targetId ?? null,
           ...(shotCdpPort !== undefined ? { cdpPort: shotCdpPort } : {}),
-          ...(vp ? { viewport: { width: vp.width, height: vp.height }, devicePixelRatio: vp.dpr } : {}),
+          ...(vp
+            ? {
+                width: vp.width,
+                height: vp.height,
+                viewport: { width: vp.width, height: vp.height },
+                devicePixelRatio: vp.dpr,
+              }
+            : {}),
           ...(cdpRegion ? { croppedRegion: cdpRegion } : {}),
           ...(matchedShotWin
             ? { bounds: { x: matchedShotWin.x, y: matchedShotWin.y, width: matchedShotWin.width, height: matchedShotWin.height } }
