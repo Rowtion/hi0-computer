@@ -258,6 +258,15 @@ export function App() {
       if (queryLocale) {
         void setLocale(queryLocale, { persist: false });
       }
+      if (params.has('token')) {
+        params.delete('token');
+        const nextSearch = params.toString();
+        window.history.replaceState(
+          null,
+          '',
+          `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`,
+        );
+      }
     } catch {
       // Ignore invalid query string
     }
@@ -1830,6 +1839,14 @@ export function App() {
       if (res.ok) return;
     } catch {
       // Fallback below
+    }
+    if (mcpEmbedMode && window.parent && window.parent !== window) {
+      try {
+        window.parent.postMessage({ type: 'hi0-mcp-open-url', url }, '*');
+        return;
+      } catch {
+        // Fall through to window.open
+      }
     }
     window.open(url, '_blank', 'noopener,noreferrer');
   }

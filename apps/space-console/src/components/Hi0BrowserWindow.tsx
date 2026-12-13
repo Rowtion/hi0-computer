@@ -37,6 +37,7 @@ export interface Hi0BrowserWindowProps {
   focused: boolean;
   zIndex: number;
   viewportRef: React.RefObject<HTMLDivElement | null>;
+  viewportOverlay?: React.ReactNode;
   onFocus: () => void;
   onRectChange: (next: BrowserRect) => void;
   onToggleMaximize: () => void;
@@ -138,6 +139,7 @@ export function Hi0BrowserWindow({
   focused,
   zIndex,
   viewportRef,
+  viewportOverlay,
   onFocus,
   onRectChange,
   onToggleMaximize,
@@ -313,10 +315,10 @@ export function Hi0BrowserWindow({
       const dy = mv.clientY - startY;
       let { x, y, width, height } = orig;
       if (edges.includes('e')) {
-        width = Math.max(380, Math.min(window.innerWidth - x - 8, orig.width + dx));
+        width = Math.max(320, Math.min(window.innerWidth - x - 8, orig.width + dx));
       }
       if (edges.includes('w')) {
-        const nextW = Math.max(380, orig.width - dx);
+        const nextW = Math.max(320, orig.width - dx);
         x = orig.x + (orig.width - nextW);
         width = nextW;
       }
@@ -645,7 +647,9 @@ export function Hi0BrowserWindow({
       </div>
 
       {/* Direct edge-to-edge live Chromium Wayland surface */}
-      <div ref={viewportRef} className="hi0-browser-viewport" />
+      <div ref={viewportRef} className="hi0-browser-viewport">
+        {viewportOverlay}
+      </div>
 
       {!maximized && (
         <>

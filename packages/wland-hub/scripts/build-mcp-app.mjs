@@ -759,7 +759,9 @@ const html = `<!doctype html>
     width: 100%;
     height: 100%;
     border: 0;
-    display: none;
+    display: block;
+    visibility: hidden;
+    pointer-events: none;
     background: var(--stage-bg);
     z-index: 40;
   }
@@ -773,7 +775,8 @@ const html = `<!doctype html>
     display: none !important;
   }
   .shell.is-embedded .console-frame {
-    display: block;
+    visibility: visible;
+    pointer-events: auto;
   }
   @media (prefers-reduced-motion: reduce) {
     .agent-cursor, .agent-target-box, .screen-intent { transition: none; }

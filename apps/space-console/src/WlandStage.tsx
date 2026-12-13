@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Hand,
@@ -114,28 +114,12 @@ interface OpenCapsuleState {
   pinned: boolean;
 }
 
-interface AgentStageWindow {
+interface AgentWindowGeometry {
   key: string;
-  appId: string;
-  title: string;
   x: number;
   y: number;
   width: number;
   height: number;
-  focused: boolean;
-  minimized: boolean;
-  maximized: boolean;
-  floating?: boolean;
-  parentKey?: string | null;
-  order: number;
-  commitSeq: number;
-}
-
-interface AgentStageState {
-  viewport: { width: number; height: number };
-  focusedKey: string | null;
-  commitSeq: number;
-  windows: AgentStageWindow[];
 }
 
 const TITLEBAR_HEIGHT = 34;
@@ -778,7 +762,7 @@ function syncAllWindows(
   const viewByKey = new Map(wl.view.windows().map((vw) => [vw.key, vw]));
   const wasInitialized = initializedKnownKeys.current;
 
-  if (initializedKnownKeys.current) {
+  if (initializedKnownKeys.current && controlState !== 'AGENT_CONTROL') {
     const visibleEntries = entries.filter(
       (e) => !parseBrowserTabId(e.appId) && !e.minimized && !hiddenKeys.has(e.key),
     );
@@ -935,6 +919,36 @@ function syncAllWindows(
       onToggleCapsule,
       onDragSnapChange,
     );
+    const isAgentReadOnly = controlState === 'AGENT_CONTROL';
+    const stageVp = hostEl ? getStageViewport(hostEl) : null;
+    if (isAgentReadOnly && !isHidden && stageVp) {
+      const surfW = vw.element.offsetWidth;
+      const surfH = vw.element.offsetHeight;
+      const availW = Math.max(240, stageVp.width - 24);
+      const availH = Math.max(200, stageVp.height - 136);
+      const rawLeft = vw.element.offsetLeft;
+      const rawTop = vw.element.offsetTop;
+      const needsFit =
+        surfW > availW + 2 ||
+        surfH > availH + 2 ||
+        rawLeft < 8 ||
+        rawLeft + surfW > stageVp.width - 8 ||
+        rawTop < 56 ||
+        rawTop + surfH > stageVp.height - 68;
+      if (needsFit && surfW > 0 && surfH > 0) {
+        const s = Math.min(1, availW / surfW, availH / surfH);
+        const targetLeft = Math.round((stageVp.width - surfW * s) / 2);
+        const targetTop = Math.max(60, Math.round(60 + (availH - surfH * s) / 2));
+        vw.element.style.transformOrigin = 'top left';
+        vw.element.style.transform = `translate3d(${targetLeft - rawLeft}px, ${targetTop - rawTop}px, 0) scale(${s})`;
+      } else {
+        vw.element.style.transform = '';
+        vw.element.style.transformOrigin = '';
+      }
+    } else {
+      vw.element.style.transform = '';
+      vw.element.style.transformOrigin = '';
+    }
     vw.element.style.zIndex = String(zCoord.effectiveZ(baseZ, isPinned));
     vw.element.style.display = isHidden ? 'none' : '';
     vw.element.dataset.minimized = String(isHidden);
@@ -983,16 +997,19 @@ function syncAllWindows(
         ? browserBridge.activeTabId
         : visibleBrowserTabs[0]?.id) ?? null;
 
+    const isAgentReadOnly = controlState === 'AGENT_CONTROL';
     for (const item of liveBrowserTabs) {
       const isClosing = browserBridge.closingTabIds.has(item.id);
       const isActive = !isClosing && !browserBridge.minimized && item.id === effectiveTabId;
-      const prevVis = browserBridge.tabVisibleMap.get(item.key);
-      if (prevVis !== isActive) {
-        browserBridge.tabVisibleMap.set(item.key, isActive);
-        try {
-          wl.engine.setVisible(item.vw.conn, item.vw.surface, isActive);
-        } catch {
-          // Ignore closing surface
+      if (!isAgentReadOnly) {
+        const prevVis = browserBridge.tabVisibleMap.get(item.key);
+        if (prevVis !== isActive) {
+          browserBridge.tabVisibleMap.set(item.key, isActive);
+          try {
+            wl.engine.setVisible(item.vw.conn, item.vw.surface, isActive);
+          } catch {
+            // Ignore closing surface
+          }
         }
       }
       if (isActive && browserBridge.viewportEl) {
@@ -1003,11 +1020,27 @@ function syncAllWindows(
         item.vw.element.style.left = '0px';
         item.vw.element.style.top = '0px';
         item.vw.element.dataset.minimized = 'false';
+        const vpW = browserBridge.viewportEl.clientWidth;
+        const vpH = browserBridge.viewportEl.clientHeight;
+        const surfW = item.vw.element.offsetWidth;
+        const surfH = item.vw.element.offsetHeight;
+        if (vpW > 0 && vpH > 0 && surfW > 0 && surfH > 0 && (surfW > vpW + 2 || surfH > vpH + 2)) {
+          const s = Math.min(1, vpW / surfW, vpH / surfH);
+          const ox = Math.max(0, Math.round((vpW - surfW * s) / 2));
+          const oy = Math.max(0, Math.round((vpH - surfH * s) / 2));
+          item.vw.element.style.transformOrigin = 'top left';
+          item.vw.element.style.transform = `translate3d(${ox}px, ${oy}px, 0) scale(${s})`;
+        } else {
+          item.vw.element.style.transform = '';
+          item.vw.element.style.transformOrigin = '';
+        }
       } else {
         if (isClosing && hostEl && item.vw.element.parentElement !== hostEl) {
           hostEl.appendChild(item.vw.element);
         }
         item.vw.element.style.display = 'none';
+        item.vw.element.style.transform = '';
+        item.vw.element.style.transformOrigin = '';
         item.vw.element.dataset.minimized = 'true';
       }
     }
@@ -1290,16 +1323,31 @@ export function WlandStage({
   const [browserPinned, setBrowserPinned] = useState(false);
   const [browserFocused, setBrowserFocused] = useState(true);
   const [browserZIndex, setBrowserZIndex] = useState(100);
-  const [browserRect, setBrowserRect] = useState<BrowserRect>(() => {
-    const w = Math.min(1120, Math.max(760, window.innerWidth - 64));
-    const h = Math.min(640, Math.max(460, window.innerHeight - 168));
+  const userPositionedBrowserRef = useRef(false);
+  const computeDefaultBrowserRect = (vw: number, vh: number, isMcpPane: boolean): BrowserRect => {
+    const safeW = vw >= 200 ? vw : 1280;
+    const safeH = vh >= 200 ? vh : 800;
+    const pad = isMcpPane || safeW < 960 ? 14 : 24;
+    const top = 66;
+    const bottomReserve = isMcpPane ? 86 : 96;
+    const availW = Math.max(320, safeW - pad * 2);
+    const availH = Math.max(320, safeH - top - bottomReserve);
+    const w = isMcpPane ? Math.min(1280, availW) : Math.min(1160, Math.max(680, Math.min(availW, Math.round(safeW * 0.88))));
+    const h = isMcpPane ? availH : Math.min(740, availH);
     return {
-      x: Math.max(20, Math.round((window.innerWidth - w) / 2)),
-      y: 78,
-      width: w,
-      height: h,
+      x: Math.max(pad, Math.round((safeW - w) / 2)),
+      y: top,
+      width: Math.min(w, availW),
+      height: Math.min(h, availH),
     };
-  });
+  };
+  const [browserRect, setBrowserRect] = useState<BrowserRect>(() =>
+    computeDefaultBrowserRect(
+      typeof window !== 'undefined' ? window.innerWidth : 1280,
+      typeof window !== 'undefined' ? window.innerHeight : 800,
+      clientId === 'mcp-console',
+    ),
+  );
 
   const browserActiveTabIdRef = useRef(browserActiveTabId);
   const browserMinimizedRef = useRef(browserMinimized);
@@ -1360,7 +1408,7 @@ export function WlandStage({
             if (prev && filtered.some((t) => t.id === prev)) return prev;
             return data.activeTabId ?? filtered[0]?.id ?? null;
           });
-          if (shouldAdoptServer && !isAgentControlRef.current) {
+          if (shouldAdoptServer) {
             requestAnimationFrame(() => publishCurrent());
           }
         }
@@ -1657,40 +1705,13 @@ export function WlandStage({
   const isAgentControl = controlState === 'AGENT_CONTROL';
   isAgentControlRef.current = isAgentControl;
   const wasAgentControlRef = useRef(false);
-  const lastAgentFocusedKeyRef = useRef<string | null>(null);
-  const [agentStage, setAgentStage] = useState<AgentStageState | null>(null);
-  const agentStageRef = useRef<AgentStageState | null>(null);
-  agentStageRef.current = agentStage;
-  const pullAgentStageRef = useRef<(() => void) | null>(null);
-  const [agentStageHandoff, setAgentStageHandoff] = useState<'idle' | 'holding' | 'fading'>('idle');
   const [liveSurfaceCount, setLiveSurfaceCount] = useState(0);
-  const [windowPreviews, setWindowPreviews] = useState<Record<string, string>>({});
-  const [windowPreviewAspects, setWindowPreviewAspects] = useState<Record<string, number>>({});
-  const windowPreviewMetaRef = useRef<Map<string, { seq: number; url: string }>>(new Map());
+  const [agentWindowGeoms, setAgentWindowGeoms] = useState<Record<string, AgentWindowGeometry>>({});
+  const agentGeomFetchedKeyRef = useRef<string | null>(null);
   const [stageViewport, setStageViewport] = useState<ViewportSize>(() => ({
     width: typeof window !== 'undefined' ? window.innerWidth : 1280,
     height: typeof window !== 'undefined' ? window.innerHeight : 800,
   }));
-
-  const clearAgentStagePreviews = useCallback(() => {
-    for (const item of windowPreviewMetaRef.current.values()) {
-      URL.revokeObjectURL(item.url);
-    }
-    windowPreviewMetaRef.current.clear();
-    setWindowPreviews({});
-    setWindowPreviewAspects({});
-    setAgentStage(null);
-    setAgentStageHandoff('idle');
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      for (const item of windowPreviewMetaRef.current.values()) {
-        URL.revokeObjectURL(item.url);
-      }
-      windowPreviewMetaRef.current.clear();
-    };
-  }, []);
 
   useEffect(() => {
     const updateSize = () => {
@@ -1709,207 +1730,135 @@ export function WlandStage({
     };
   }, []);
 
+  // Keep Hi0 Browser window comfortably sized & centered until user manually drags/resizes,
+  // and always clamp inside narrow viewports so it never clips off-screen or gets stuck tiny after 0x0 mount.
   useEffect(() => {
+    if (browserMaximized) return;
+    const vw = stageViewport.width;
+    const vh = stageViewport.height;
+    if (vw < 320 || vh < 260) return;
+    if (!userPositionedBrowserRef.current) {
+      const next = computeDefaultBrowserRect(vw, vh, clientId === 'mcp-console');
+      setBrowserRect((prev) =>
+        prev.x === next.x && prev.y === next.y && prev.width === next.width && prev.height === next.height
+          ? prev
+          : next,
+      );
+      return;
+    }
+    const pad = clientId === 'mcp-console' || vw < 960 ? 14 : 20;
+    const maxW = Math.max(320, vw - pad * 2);
+    const maxH = Math.max(260, vh - 152);
+    setBrowserRect((prev) => {
+      const nextW = Math.min(prev.width, maxW);
+      const nextH = Math.min(prev.height, maxH);
+      const nextX = Math.max(pad, Math.min(vw - nextW - pad, prev.x));
+      const nextY = Math.max(66, Math.min(vh - nextH - 84, prev.y));
+      if (
+        nextW === prev.width &&
+        nextH === prev.height &&
+        nextX === prev.x &&
+        nextY === prev.y
+      ) {
+        return prev;
+      }
+      return { x: nextX, y: nextY, width: nextW, height: nextH };
+    });
+  }, [stageViewport.width, stageViewport.height, browserMaximized, clientId]);
+
+  // Continuous 120 FPS /ws/display across AGENT_CONTROL <-> HUMAN_TAKEOVER (zero PNG polling, zero reconnects)
+  useEffect(() => {
+    const wl = wlandRef.current;
+    const el = containerRef.current;
     if (isAgentControl) {
       wasAgentControlRef.current = true;
       userPickedBrowserTabRef.current = false;
-    }
-  }, [isAgentControl]);
-
-  useEffect(() => {
-    if (!isAgentControl) {
-      // Carry the Agent Stage's active window/tab seamlessly into Human Mode (e.g. Co-draw handoff)
-      const stageSnap = agentStageRef.current;
-      if (stageSnap?.focusedKey) {
-        lastAgentFocusedKeyRef.current = stageSnap.focusedKey;
-        const focusedStageWin = stageSnap.windows.find((w) => w.key === stageSnap.focusedKey);
-        const focusedTabId = focusedStageWin ? parseBrowserTabId(focusedStageWin.appId) : null;
-        if (focusedTabId && !browserClosingIdsRef.current.has(focusedTabId)) {
-          lastServerActiveTabIdRef.current = focusedTabId;
-          browserActiveTabIdRef.current = focusedTabId;
-          setBrowserActiveTabId(focusedTabId);
-        }
-      }
-      // Hold the last rendered Agent Stage previews as a zero-flicker bridge while
-      // the live Wayland WebSocket reconnects and paints its first interactive frame.
-      if ((agentStageRef.current?.windows.length ?? 0) > 0 && windowPreviewMetaRef.current.size > 0) {
-        setAgentStageHandoff((cur) => (cur === 'idle' ? 'holding' : cur));
-      } else {
-        clearAgentStagePreviews();
-      }
+      requestAnimationFrame(() => publishCurrent());
       return;
     }
 
-    setAgentStageHandoff('idle');
-    setLiveSurfaceCount(0);
-
-    let cancelled = false;
-    let inFlight = false;
-
-    const pullStage = async () => {
-      if (cancelled || inFlight) return;
-      inFlight = true;
-      try {
-        const res = await fetch('/api/agent/stage', { cache: 'no-store' });
-        if (cancelled || !res.ok) return;
-        const data = (await res.json()) as {
-          ok?: boolean;
-          active?: boolean;
-          viewport?: { width: number; height: number };
-          focusedKey?: string | null;
-          commitSeq?: number;
-          windows?: AgentStageWindow[];
-        };
-        if (cancelled || !data.ok || !data.active) {
-          setAgentStage(null);
-          return;
-        }
-        const wins = Array.isArray(data.windows) ? data.windows : [];
-        const liveKeys = new Set(wins.map((w) => w.key));
-        setAgentStage({
-          viewport: data.viewport ?? { width: 1280, height: 800 },
-          focusedKey: data.focusedKey ?? null,
-          commitSeq: data.commitSeq ?? 0,
-          windows: wins,
-        });
-
-        // Prune closed windows from preview cache
-        let cacheDirty = false;
-        for (const [k, meta] of windowPreviewMetaRef.current.entries()) {
-          if (!liveKeys.has(k)) {
-            URL.revokeObjectURL(meta.url);
-            windowPreviewMetaRef.current.delete(k);
-            cacheDirty = true;
+    agentGeomFetchedKeyRef.current = null;
+    if (wasAgentControlRef.current) {
+      wasAgentControlRef.current = false;
+      if (wl && el) {
+        syncStageBounds(wl, el);
+        const vp = getStageViewport(el);
+        let cascadeIdx = 0;
+        for (const vw of wl.view.windows()) {
+          vw.element.style.transform = '';
+          vw.element.style.transformOrigin = '';
+          if (parseBrowserTabId(vw.appId) || vw.maximized || vw.fullscreen) continue;
+          const rawLeft = parseFloat(vw.element.style.left);
+          const rawTop = parseFloat(vw.element.style.top);
+          const winW = vw.element.offsetWidth || 720;
+          const winH = vw.element.offsetHeight || 520;
+          const maxW = Math.max(320, vp.width - 24);
+          const maxH = Math.max(260, vp.height - 156);
+          const needsResize = winW > maxW || winH > maxH;
+          const clampedW = Math.min(winW, maxW);
+          const clampedH = Math.min(winH, maxH);
+          const offscreen =
+            !Number.isFinite(rawLeft) ||
+            rawLeft < 8 ||
+            rawLeft + clampedW > vp.width - 8;
+          const safeTop = Number.isFinite(rawTop)
+            ? Math.max(58, Math.min(vp.height - 180, rawTop))
+            : 58 + cascadeIdx * 24;
+          const safeLeft = offscreen
+            ? Math.max(12, Math.min(vp.width - clampedW - 12, 16 + cascadeIdx * 24))
+            : rawLeft;
+          if (offscreen || safeTop !== rawTop) {
+            vw.element.style.left = `${safeLeft}px`;
+            vw.element.style.top = `${safeTop}px`;
+            wl.engine.setWindowPosition(vw.conn, vw.surface, safeLeft, safeTop);
+            cascadeIdx += 1;
+          }
+          if (needsResize) {
+            wl.engine.requestResize(vw.conn, vw.surface, clampedW, clampedH);
           }
         }
-
-        // Fetch updated PNGs for windows whose commitSeq advanced or have no cached frame yet
-        await Promise.all(
-          wins.map(async (win) => {
-            const cached = windowPreviewMetaRef.current.get(win.key);
-            if (cached && cached.seq === win.commitSeq) return;
-            try {
-              const imgRes = await fetch(
-                `/api/agent/window-preview.png?key=${encodeURIComponent(win.key)}&seq=${win.commitSeq}`,
-                { cache: 'no-store' },
-              );
-              if (cancelled || imgRes.status === 204 || !imgRes.ok) return;
-              const blob = await imgRes.blob();
-              if (cancelled || blob.size === 0) return;
-              const nextUrl = URL.createObjectURL(blob);
-              const prevUrl = cached?.url;
-              windowPreviewMetaRef.current.set(win.key, { seq: win.commitSeq, url: nextUrl });
-              cacheDirty = true;
-              if (prevUrl) {
-                window.setTimeout(() => URL.revokeObjectURL(prevUrl), 180);
-              }
-            } catch {
-              // Ignore transient per-window fetch errors
-            }
-          }),
-        );
-
-        if (!cancelled && cacheDirty) {
-          const nextMap: Record<string, string> = {};
-          for (const [k, meta] of windowPreviewMetaRef.current.entries()) {
-            nextMap[k] = meta.url;
-          }
-          setWindowPreviews(nextMap);
-        }
-      } catch {
-        // Ignore transient network errors while polling
-      } finally {
-        inFlight = false;
+        publishCurrent();
+        requestAnimationFrame(() => fitActiveBrowserTabRef.current(true));
+        void refreshBrowserTabsRef.current();
       }
-    };
-
-    pullAgentStageRef.current = () => {
-      void pullStage();
-    };
-    void pullStage();
-    const id = window.setInterval(() => void pullStage(), 110);
-    return () => {
-      cancelled = true;
-      pullAgentStageRef.current = null;
-      window.clearInterval(id);
-    };
-  }, [isAgentControl, clearAgentStagePreviews]);
-
-  // Smoothly crossfade out the frozen Agent Stage curtain once live Wayland surfaces are synced & painted.
-  useEffect(() => {
-    if (isAgentControl || agentStageHandoff === 'idle') return;
-    if (agentStageHandoff === 'holding') {
-      const expectedCount = agentStage?.windows.length ?? 0;
-      const ready = linkStatus === 'synced' && (expectedCount === 0 || liveSurfaceCount > 0);
-      if (ready) {
-        let raf1 = 0;
-        let raf2 = 0;
-        const timer = window.setTimeout(() => {
-          raf1 = window.requestAnimationFrame(() => {
-            raf2 = window.requestAnimationFrame(() => {
-              setAgentStageHandoff('fading');
-            });
-          });
-        }, 180);
-        return () => {
-          window.clearTimeout(timer);
-          if (raf1) window.cancelAnimationFrame(raf1);
-          if (raf2) window.cancelAnimationFrame(raf2);
-        };
-      }
-      // Safety ceiling so the handoff curtain can never linger if reconnect stalls
-      const fallback = window.setTimeout(() => {
-        setAgentStageHandoff('fading');
-      }, 3600);
-      return () => window.clearTimeout(fallback);
     }
+  }, [isAgentControl]);
 
-    // agentStageHandoff === 'fading'
-    const cleanupTimer = window.setTimeout(() => {
-      clearAgentStagePreviews();
-    }, 230);
-    return () => window.clearTimeout(cleanupTimer);
-  }, [
-    isAgentControl,
-    agentStageHandoff,
-    linkStatus,
-    liveSurfaceCount,
-    agentStage?.windows.length,
-    clearAgentStagePreviews,
-  ]);
-
-  useEffect(() => {
-    const count = isAgentControl ? (agentStage?.windows.length ?? 0) : 0;
-    onAgentStageCountChange?.(count);
-  }, [isAgentControl, agentStage?.windows.length, onAgentStageCountChange]);
-
+  // Re-fit read-only scaled Wayland surfaces whenever viewport or browser frame changes during AGENT_CONTROL
   useEffect(() => {
     if (!isAgentControl) return;
-    const targetKey = actionHighlight?.windowKey;
-    if (targetKey && targetKey !== agentStageRef.current?.focusedKey) {
-      pullAgentStageRef.current?.();
-    }
-  }, [isAgentControl, actionHighlight?.windowKey]);
+    const raf = requestAnimationFrame(() => publishCurrent());
+    return () => cancelAnimationFrame(raf);
+  }, [isAgentControl, stageViewport.width, stageViewport.height, browserRect, browserMaximized, liveSurfaceCount]);
 
-  const handleFocusAgentWindow = (key: string) => {
-    void fetch('/api/agent/stage/focus', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ key }),
-    })
+  useEffect(() => {
+    onAgentStageCountChange?.(isAgentControl ? liveSurfaceCount : 0);
+  }, [isAgentControl, liveSurfaceCount, onAgentStageCountChange]);
+
+  // On-demand single lightweight JSON geometry lookup (zero polling, zero PNGs) for exact Agent pointer coordinates
+  useEffect(() => {
+    if (!isAgentControl || !actionHighlight) return;
+    const targetKey = actionHighlight.windowKey || '__active__';
+    if (agentGeomFetchedKeyRef.current === targetKey) return;
+    agentGeomFetchedKeyRef.current = targetKey;
+    let cancelled = false;
+    void fetch('/api/agent/stage', { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
-      .then((data: { ok?: boolean; viewport?: { width: number; height: number }; focusedKey?: string | null; commitSeq?: number; windows?: AgentStageWindow[] } | null) => {
-        if (data?.ok && Array.isArray(data.windows)) {
-          setAgentStage({
-            viewport: data.viewport ?? { width: 1280, height: 800 },
-            focusedKey: data.focusedKey ?? key,
-            commitSeq: data.commitSeq ?? 0,
-            windows: data.windows,
-          });
+      .then((data: { ok?: boolean; windows?: AgentWindowGeometry[] } | null) => {
+        if (cancelled || !data?.ok || !Array.isArray(data.windows)) return;
+        const map: Record<string, AgentWindowGeometry> = {};
+        for (const w of data.windows) {
+          if (w.key && w.width > 0 && w.height > 0) {
+            map[w.key] = { key: w.key, x: w.x, y: w.y, width: w.width, height: w.height };
+          }
         }
+        setAgentWindowGeoms(map);
       })
-      .catch(() => null);
-  };
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [isAgentControl, actionHighlight?.windowKey, actionHighlight?.actionId]);
 
   useEffect(() => {
     if (isAgentControl || !hasEverBeenReady) return;
@@ -1982,7 +1931,7 @@ export function WlandStage({
 
   useEffect(() => {
     const el = containerRef.current;
-    if (!el || !hasEverBeenReady || isAgentControl) return;
+    if (!el || !hasEverBeenReady) return;
 
     let cancelled = false;
     let instance: Wland | null = null;
@@ -1995,6 +1944,7 @@ export function WlandStage({
     setTakenOver(false);
 
     const syncBounds = (wl: Wland) => {
+      if (isAgentControlRef.current) return;
       syncStageBounds(wl, el);
     };
 
@@ -2229,65 +2179,9 @@ export function WlandStage({
           setLinkStatus('synced');
           if (instance) {
             syncBounds(instance);
-            if (wasAgentControlRef.current) {
-              wasAgentControlRef.current = false;
-              const vp = getStageViewport(el);
-              let cascadeIdx = 0;
-              for (const vw of instance.view.windows()) {
-                if (parseBrowserTabId(vw.appId) || vw.maximized || vw.fullscreen) continue;
-                const rawLeft = parseFloat(vw.element.style.left);
-                const rawTop = parseFloat(vw.element.style.top);
-                const winW = vw.element.offsetWidth || 720;
-                const winH = vw.element.offsetHeight || 520;
-                const maxW = Math.max(420, vp.width - 32);
-                const maxH = Math.max(320, vp.height - 156);
-                const needsResize = winW > maxW || winH > maxH;
-                const clampedW = Math.min(winW, maxW);
-                const clampedH = Math.min(winH, maxH);
-                const offscreen =
-                  !Number.isFinite(rawLeft) ||
-                  rawLeft < 8 ||
-                  rawLeft + clampedW > vp.width - 8;
-                const safeTop = Number.isFinite(rawTop) ? Math.max(58, Math.min(vp.height - 180, rawTop)) : 58 + cascadeIdx * 24;
-                const safeLeft = offscreen
-                  ? Math.max(16, Math.min(vp.width - clampedW - 16, 24 + cascadeIdx * 28))
-                  : rawLeft;
-                if (offscreen || safeTop !== rawTop) {
-                  vw.element.style.left = `${safeLeft}px`;
-                  vw.element.style.top = `${safeTop}px`;
-                  instance.engine.setWindowPosition(vw.conn, vw.surface, safeLeft, safeTop);
-                  cascadeIdx += 1;
-                }
-                if (needsResize) {
-                  instance.engine.requestResize(vw.conn, vw.surface, clampedW, clampedH);
-                }
-              }
-            }
             publish(instance);
-            hydrateManualLayouts(instance);
-            const liveWins = instance.windows();
-            const handoffKey =
-              lastAgentFocusedKeyRef.current ??
-              liveWins.find((w) => w.focused && !w.minimized)?.key ??
-              null;
-            lastAgentFocusedKeyRef.current = null;
-            if (handoffKey) {
-              const targetVw = instance.view.windows().find((w) => w.key === handoffKey);
-              if (targetVw) {
-                const handoffTabId = parseBrowserTabId(targetVw.appId);
-                if (handoffTabId) {
-                  focusActiveBrowserSurface(handoffTabId);
-                } else {
-                  setBrowserFocused(false);
-                  raiseWindowKey(targetVw.key, targetVw.element, pinnedKeysRef.current.has(targetVw.key), true);
-                  const liveWin = liveWins.find((w) => w.key === targetVw.key);
-                  if (liveWin) {
-                    if (liveWin.minimized) liveWin.restore();
-                    liveWin.raise();
-                  }
-                }
-                publish(instance);
-              }
+            if (!isAgentControlRef.current) {
+              hydrateManualLayouts(instance);
             }
           }
         } else if (ev.type === 'maximize' || ev.type === 'fullscreen') {
@@ -2376,7 +2270,7 @@ export function WlandStage({
       onWindowsChangeRef.current?.([], { webgl: 0, canvas2d: 0 });
       instance?.dispose();
     };
-  }, [hasEverBeenReady, isAgentControl, reconnectTick, clientId]);
+  }, [hasEverBeenReady, reconnectTick, clientId]);
 
   const snapPreviewRect = (() => {
     if (!dragSnapZone) return null;
@@ -2420,18 +2314,19 @@ export function WlandStage({
     return out;
   })();
 
-  const hasBrowserWindow = !isAgentControl && liveBrowserTabs.length > 0;
+  const hasBrowserWindow = liveBrowserTabs.length > 0;
 
   // Poll /api/browser/tabs while Hi0 Browser is visible so titles, URLs, and history stay fresh
   useEffect(() => {
     if (!hasBrowserWindow || browserMinimized) return;
     void refreshBrowserTabsRef.current();
+    const intervalMs = isAgentControl ? 900 : 1500;
     const timer = window.setInterval(() => {
       if (document.visibilityState !== 'visible' || browserMinimizedRef.current) return;
       void refreshBrowserTabsRef.current();
-    }, 1500);
+    }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [hasBrowserWindow, browserMinimized, liveBrowserTabs.length]);
+  }, [hasBrowserWindow, browserMinimized, liveBrowserTabs.length, isAgentControl]);
 
   // Re-sync Wayland tab mounting whenever Hi0BrowserWindow mounts or active tab / visibility changes
   useEffect(() => {
@@ -2441,8 +2336,9 @@ export function WlandStage({
   }, [hasBrowserWindow, browserActiveTabId, browserMinimized, browserMaximized, liveBrowserTabs.length]);
 
   const fitActiveBrowserTab = (force = false, tabIdOverride?: string | null) => {
+    if (isAgentControlRef.current) return;
     if (document.visibilityState !== 'visible') return;
-    if (!force && !document.hasFocus()) return;
+    if (!force && clientId !== 'mcp-console' && !document.hasFocus()) return;
     const wl = wlandRef.current;
     const size = browserViewportSizeRef.current;
     if (!wl || !size || size.width < 240 || size.height < 160) return;
@@ -2670,366 +2566,150 @@ export function WlandStage({
   const hasNarration = isAgentWorking || agentRecentSteps.length > 0;
   const activeAgentLabel = agentIdentity?.label?.trim() || '';
   const activeAgentColor = agentIdentity?.color || '';
-  const showAgentStrip = isAgentControl || agentStageHandoff !== 'idle';
 
-  const agentStripLayout = (() => {
-    const allWins = agentStage?.windows ?? [];
-    if (!showAgentStrip || allWins.length === 0) return null;
-    const primaryWins = allWins.filter((w) => !w.floating);
-    const wins = primaryWins.length > 0 ? primaryWins : allWins;
-    const floatingWins = primaryWins.length > 0 ? allWins.filter((w) => w.floating) : [];
-    const activeFloating =
-      floatingWins.find((w) => w.key === agentStage?.focusedKey || w.focused) ??
-      (actionHighlight?.windowKey
-        ? floatingWins.find((w) => w.key === actionHighlight.windowKey)
-        : undefined) ??
-      null;
-    const sw = Math.max(480, stageViewport.width);
-    const sh = Math.max(360, stageViewport.height);
-    const top = 82;
-    const hasRail = wins.length > 1;
-    const bottom = hasNarration ? (hasRail ? 114 : 88) : hasRail ? 68 : 36;
-    const gap = 24;
-    const titlebarH = 34;
-    const maxCardHeight = Math.max(240, sh - top - bottom);
-    const maxCardWidth =
-      wins.length === 1
-        ? Math.round(Math.min(sw - 128, sw * 0.84))
-        : Math.round(Math.min(sw * 0.66, 900));
-    const computeCardSize = (win: AgentStageWindow, capW: number, capH: number) => {
-      const measured = windowPreviewAspects[win.key];
-      const fallback = win.width > 0 && win.height > 0 ? win.width / win.height : 1280 / 800;
-      const aspect =
-        typeof measured === 'number' && Number.isFinite(measured) && measured > 0.2 && measured < 6
-          ? measured
-          : fallback;
-      const maxBH = Math.max(140, capH - titlebarH);
-      let bodyW = capW;
-      let bodyH = Math.round(bodyW / aspect);
-      if (bodyH > maxBH) {
-        bodyH = maxBH;
-        bodyW = Math.round(bodyH * aspect);
+  const livePointerPlacement = (() => {
+    if (!isAgentControl || !actionHighlight) return null;
+    const wl = wlandRef.current;
+    if (!wl) return null;
+    const allViewWins = wl.view.windows();
+    const targetKey = actionHighlight.windowKey ?? null;
+    const activeBrowserEntry =
+      liveBrowserTabs.find((item) => item.id === browserActiveTabId) ?? liveBrowserTabs[0] ?? null;
+
+    const matchedBrowser =
+      hasBrowserWindow && !browserMinimized
+        ? (targetKey
+            ? liveBrowserTabs.find((item) => item.key === targetKey)
+            : activeBrowserEntry) ?? null
+        : null;
+
+    if (matchedBrowser && browserViewportRef.current) {
+      const vw = allViewWins.find((v) => v.key === matchedBrowser.key);
+      const surfW = vw?.element.offsetWidth || 0;
+      const surfH = vw?.element.offsetHeight || 0;
+      const vpW = browserViewportRef.current.clientWidth;
+      const vpH = browserViewportRef.current.clientHeight;
+      if (surfW > 0 && surfH > 0 && vpW > 0 && vpH > 0) {
+        const s = surfW > vpW + 1 || surfH > vpH + 1 ? Math.min(1, vpW / surfW, vpH / surfH) : 1;
+        const ox = Math.max(0, Math.round((vpW - surfW * s) / 2));
+        const oy = Math.max(0, Math.round((vpH - surfH * s) / 2));
+        const geom = agentWindowGeoms[matchedBrowser.key];
+        return {
+          kind: 'browser' as const,
+          box: { left: ox, top: oy, width: Math.round(surfW * s), height: Math.round(surfH * s) },
+          logicalWin: geom
+            ? { x: geom.x, y: geom.y, width: geom.width, height: geom.height }
+            : { x: 0, y: 0, width: surfW, height: surfH },
+        };
       }
-      const width = Math.max(280, Math.min(capW, bodyW));
-      const height = Math.max(180 + titlebarH, Math.min(capH, bodyH + titlebarH));
-      return { width, height };
-    };
-    const cardSizes = wins.map((win) => computeCardSize(win, maxCardWidth, maxCardHeight));
-    const preferredPrimaryKey =
-      activeFloating?.parentKey ??
-      (agentStage?.focusedKey && wins.some((w) => w.key === agentStage.focusedKey)
-        ? agentStage.focusedKey
-        : null);
-    const byFocusedKey = preferredPrimaryKey
-      ? wins.findIndex((w) => w.key === preferredPrimaryKey)
-      : -1;
-    const focusedIdx =
-      byFocusedKey >= 0 ? byFocusedKey : Math.max(0, wins.findIndex((w) => w.focused));
-    let offsetBeforeFocused = 0;
-    for (let i = 0; i < focusedIdx; i += 1) {
-      offsetBeforeFocused += cardSizes[i].width + gap;
     }
-    const focusedWidth = cardSizes[focusedIdx]?.width ?? maxCardWidth;
-    const trackOffsetX = Math.round(sw / 2 - (offsetBeforeFocused + focusedWidth / 2));
-    const activeFloatingSize = activeFloating
-      ? computeCardSize(
-          activeFloating,
-          Math.round(Math.min(maxCardWidth * 0.78, Math.max(360, activeFloating.width || 640))),
-          Math.round(Math.min(maxCardHeight * 0.84, Math.max(260, (activeFloating.height || 480) + titlebarH))),
-        )
-      : null;
+
+    const stageEl = stageRef.current;
+    if (!stageEl) return null;
+    const targetVw =
+      (targetKey ? allViewWins.find((v) => v.key === targetKey && !parseBrowserTabId(v.appId)) : undefined) ??
+      allViewWins.find((v) => !parseBrowserTabId(v.appId) && v.element.style.display !== 'none');
+    if (!targetVw) return null;
+    const stageRect = stageEl.getBoundingClientRect();
+    const winRect = targetVw.element.getBoundingClientRect();
+    if (winRect.width <= 0 || winRect.height <= 0) return null;
+    const geom = agentWindowGeoms[targetVw.key];
     return {
-      wins,
-      top,
-      maxCardHeight,
-      cardSizes,
-      gap,
-      focusedIdx,
-      trackOffsetX,
-      activeFloating,
-      activeFloatingSize,
+      kind: 'stage' as const,
+      box: {
+        left: Math.round(winRect.left - stageRect.left),
+        top: Math.round(winRect.top - stageRect.top),
+        width: Math.round(winRect.width),
+        height: Math.round(winRect.height),
+      },
+      logicalWin: geom
+        ? { x: geom.x, y: geom.y, width: geom.width, height: geom.height }
+        : {
+            x: targetVw.element.offsetLeft,
+            y: targetVw.element.offsetTop,
+            width: targetVw.element.offsetWidth || Math.round(winRect.width),
+            height: targetVw.element.offsetHeight || Math.round(winRect.height),
+          },
     };
   })();
 
+  const browserViewportOverlay =
+    livePointerPlacement?.kind === 'browser' && actionHighlight ? (
+      <div
+        style={{
+          position: 'absolute',
+          left: `${livePointerPlacement.box.left}px`,
+          top: `${livePointerPlacement.box.top}px`,
+          width: `${livePointerPlacement.box.width}px`,
+          height: `${livePointerPlacement.box.height}px`,
+          pointerEvents: 'none',
+          zIndex: 30,
+        }}
+      >
+        <AgentPointerOverlay highlight={actionHighlight} win={livePointerPlacement.logicalWin} />
+      </div>
+    ) : null;
+
   return (
     <div className="hi0-live-stage" ref={stageRef}>
-      {!isAgentControl ? (
+      <div
+        className="hi0-wland-canvas-host"
+        ref={containerRef}
+        aria-label={t('stage.canvasAria')}
+      />
+
+      {livePointerPlacement?.kind === 'stage' && actionHighlight ? (
         <div
-          className="hi0-wland-canvas-host"
-          data-handoff-holding={agentStageHandoff === 'holding' ? 'true' : 'false'}
-          ref={containerRef}
-          aria-label={t('stage.canvasAria')}
-        />
+          style={{
+            position: 'absolute',
+            left: `${livePointerPlacement.box.left}px`,
+            top: `${livePointerPlacement.box.top}px`,
+            width: `${livePointerPlacement.box.width}px`,
+            height: `${livePointerPlacement.box.height}px`,
+            pointerEvents: 'none',
+            zIndex: 3800,
+          }}
+        >
+          <AgentPointerOverlay highlight={actionHighlight} win={livePointerPlacement.logicalWin} />
+        </div>
       ) : null}
 
-      {showAgentStrip && agentStripLayout ? (
-          <div
-            className="hi0-agent-strip"
-            data-working={isAgentControl && isAgentWorking}
-            data-handoff={agentStageHandoff}
-            aria-label={t('stage.agentStrip.aria')}
-          >
-            <div
-              className="hi0-agent-strip__track"
-              style={{
-                top: `${agentStripLayout.top}px`,
-                height: `${agentStripLayout.maxCardHeight}px`,
-                gap: `${agentStripLayout.gap}px`,
-                transform: `translate3d(${agentStripLayout.trackOffsetX}px, 0, 0)`,
-              }}
-            >
-              {agentStripLayout.wins.map((win, idx) => {
-                const isFocused = idx === agentStripLayout.focusedIdx;
-                const cardSize = agentStripLayout.cardSizes[idx];
-                const imgSrc = windowPreviews[win.key];
-                const highlightMatchesWin = actionHighlight?.windowKey
-                  ? actionHighlight.windowKey === win.key
-                  : isFocused && !agentStripLayout.activeFloating;
-                const showPointerOverlay =
-                  isAgentControl && highlightMatchesWin && Boolean(actionHighlight) && win.width > 0 && win.height > 0;
-
-                const stripBadge = resolveWindowAppBadge(win.appId, apps, win.title, locale);
-                const stripFirstPartySvg = renderFirstPartyTitlebarIconSvg(
-                  stripBadge.id,
-                  18,
-                  stripBadge.url,
-                );
-                const statusLabel = isAgentWorking
-                  ? activeAgentLabel
-                    ? t('stage.agentStrip.workingNamed', { name: activeAgentLabel })
-                    : t('stage.agentStrip.working')
-                  : activeAgentLabel
-                    ? t('stage.agentStrip.managingNamed', { name: activeAgentLabel })
-                    : t('stage.agentStrip.managing');
-
-                return (
-                  <div
-                    key={win.key}
-                    className="hi0-agent-strip__card"
-                    data-focused={isFocused}
-                    data-working={isAgentControl && isFocused && isAgentWorking}
-                    style={{
-                      width: `${cardSize.width}px`,
-                      height: `${cardSize.height}px`,
-                    }}
-                  >
-                    <div className="hi0-agent-strip__bar">
-                      <span className="hi0-win-brand">
-                        {stripFirstPartySvg ? (
-                          <span
-                            className="hi0-win-app-svg"
-                            aria-hidden="true"
-                            dangerouslySetInnerHTML={{ __html: stripFirstPartySvg }}
-                          />
-                        ) : stripBadge.iconUrl ? (
-                          <img
-                            className="hi0-win-app-icon hi0-win-app-icon--visible"
-                            src={stripBadge.iconUrl}
-                            alt=""
-                            draggable={false}
-                            onError={(ev) => {
-                              ev.currentTarget.style.display = 'none';
-                            }}
-                          />
-                        ) : null}
-                        <span className="hi0-agent-strip__title">{stripBadge.label}</span>
-                      </span>
-                      <span
-                        className="hi0-agent-strip__pill"
-                        data-focused={isFocused}
-                        data-working={isAgentControl && isFocused && isAgentWorking}
-                        aria-hidden="true"
-                      />
-                      {isAgentControl && isFocused ? (
-                        <span className="hi0-agent-strip__status" data-working={isAgentWorking}>
-                          <span
-                            className="hi0-agent-strip__status-dot"
-                            style={activeAgentColor ? { backgroundColor: activeAgentColor } : undefined}
-                            aria-hidden="true"
-                          />
-                          <span>{statusLabel}</span>
-                        </span>
-                      ) : null}
-                    </div>
-                    <div className="hi0-agent-strip__body">
-                      {imgSrc ? (
-                        <img
-                          className="hi0-agent-strip__img"
-                          src={imgSrc}
-                          alt={win.title}
-                          draggable={false}
-                          onLoad={(ev) => {
-                            const { naturalWidth, naturalHeight } = ev.currentTarget;
-                            if (naturalWidth > 0 && naturalHeight > 0) {
-                              const nextAspect = naturalWidth / naturalHeight;
-                              setWindowPreviewAspects((prev) => {
-                                const cur = prev[win.key];
-                                if (cur !== undefined && Math.abs(cur - nextAspect) < 0.005) {
-                                  return prev;
-                                }
-                                return { ...prev, [win.key]: nextAspect };
-                              });
-                            }
-                          }}
-                        />
-                      ) : (
-                        <div className="hi0-agent-strip__loading">
-                          <span>{win.title}</span>
-                        </div>
-                      )}
-                      {showPointerOverlay && actionHighlight ? (
-                        <AgentPointerOverlay highlight={actionHighlight} win={win} />
-                      ) : null}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {agentStripLayout.activeFloating && agentStripLayout.activeFloatingSize ? (() => {
-              const fWin = agentStripLayout.activeFloating;
-              const fSize = agentStripLayout.activeFloatingSize;
-              const fImg = windowPreviews[fWin.key];
-              const fBadge = resolveWindowAppBadge(fWin.appId, apps, fWin.title, locale);
-              const fSvg = renderFirstPartyTitlebarIconSvg(fBadge.id, 18, fBadge.url);
-              const showFloatingPointer =
-                isAgentControl &&
-                Boolean(actionHighlight) &&
-                (!actionHighlight?.windowKey || actionHighlight.windowKey === fWin.key) &&
-                fWin.width > 0 &&
-                fWin.height > 0;
-              return (
-                <div
-                  className="hi0-agent-strip__modal-wrap"
-                  style={{
-                    top: `${agentStripLayout.top}px`,
-                    height: `${agentStripLayout.maxCardHeight}px`,
-                  }}
-                >
-                  <div
-                    className="hi0-agent-strip__card hi0-agent-strip__modal"
-                    data-focused="true"
-                    data-working={isAgentControl && isAgentWorking}
-                    style={{
-                      width: `${fSize.width}px`,
-                      height: `${fSize.height}px`,
-                    }}
-                  >
-                    <div className="hi0-agent-strip__bar">
-                      <span className="hi0-win-brand">
-                        {fSvg ? (
-                          <span
-                            className="hi0-win-app-svg"
-                            aria-hidden="true"
-                            dangerouslySetInnerHTML={{ __html: fSvg }}
-                          />
-                        ) : fBadge.iconUrl ? (
-                          <img
-                            className="hi0-win-app-icon hi0-win-app-icon--visible"
-                            src={fBadge.iconUrl}
-                            alt=""
-                            draggable={false}
-                            onError={(ev) => {
-                              ev.currentTarget.style.display = 'none';
-                            }}
-                          />
-                        ) : null}
-                        <span className="hi0-agent-strip__title">{fBadge.label}</span>
-                      </span>
-                      <span
-                        className="hi0-agent-strip__pill"
-                        data-focused="true"
-                        data-working={isAgentControl && isAgentWorking}
-                        aria-hidden="true"
-                      />
-                    </div>
-                    <div className="hi0-agent-strip__body">
-                      {fImg ? (
-                        <img
-                          className="hi0-agent-strip__img"
-                          src={fImg}
-                          alt={fWin.title}
-                          draggable={false}
-                        />
-                      ) : (
-                        <div className="hi0-agent-strip__loading">
-                          <span>{fWin.title}</span>
-                        </div>
-                      )}
-                      {showFloatingPointer && actionHighlight ? (
-                        <AgentPointerOverlay highlight={actionHighlight} win={fWin} />
-                      ) : null}
-                    </div>
-                  </div>
-                </div>
-              );
-            })() : null}
-
-            {/* Grounded Live Agent Status & Reasoning Strip directly beneath the centered window */}
-            {isAgentControl ? (
-            <div className="hi0-agent-bottom">
-              {agentStripLayout.wins.length > 1 ? (
-                <div
-                  className="hi0-agent-rail"
-                  role="tablist"
-                  aria-label={t('stage.agentStrip.switchWindowAria')}
-                >
-                  {agentStripLayout.wins.map((win, idx) => {
-                    const isFocused = idx === agentStripLayout.focusedIdx;
-                    const badge = resolveWindowAppBadge(win.appId, apps, win.title, locale);
-                    return (
-                      <span
-                        key={win.key}
-                        role="presentation"
-                        aria-label={badge.label}
-                        className="hi0-agent-rail__pager"
-                        data-active={isFocused}
-                      />
-                    );
-                  })}
-                </div>
-              ) : null}
-
-              {hasNarration ? (
-                <div
-                  className="hi0-agent-narration"
-                  data-working={isAgentWorking}
-                >
-                  <span
-                    className="hi0-agent-narration__dot"
-                    data-working={isAgentWorking}
-                    style={activeAgentColor ? { backgroundColor: activeAgentColor } : undefined}
-                    aria-hidden="true"
-                  />
-                  {isAgentWorking ? (
-                    <>
-                      <span className="hi0-agent-narration__who">
-                        {activeAgentLabel || 'Agent'}
-                      </span>
-                      <span className="hi0-agent-narration__text">
-                        {agentIdentity?.actionSummary || t('stage.agentStrip.executingFallback')}
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <span className="hi0-agent-narration__who">
-                        {agentRecentSteps[0].userLabel}
-                      </span>
-                      <span className="hi0-agent-narration__text">
-                        {agentRecentSteps[0].summary}
-                      </span>
-                      {agentRecentSteps.length > 1 ? (
-                        <span className="hi0-agent-narration__trail">
-                          {agentRecentSteps[1].summary}
-                        </span>
-                      ) : null}
-                    </>
-                  )}
-                </div>
-              ) : null}
-            </div>
-            ) : null}
+      {/* Grounded Live Agent Status & Narration Pill over live 120 FPS Wayland stage */}
+      {isAgentControl && hasNarration ? (
+        <div className="hi0-agent-bottom">
+          <div className="hi0-agent-narration" data-working={isAgentWorking}>
+            <span
+              className="hi0-agent-narration__dot"
+              data-working={isAgentWorking}
+              style={activeAgentColor ? { backgroundColor: activeAgentColor } : undefined}
+              aria-hidden="true"
+            />
+            {isAgentWorking ? (
+              <>
+                <span className="hi0-agent-narration__who">
+                  {activeAgentLabel || 'Agent'}
+                </span>
+                <span className="hi0-agent-narration__text">
+                  {agentIdentity?.actionSummary || t('stage.agentStrip.executingFallback')}
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="hi0-agent-narration__who">
+                  {agentRecentSteps[0].userLabel}
+                </span>
+                <span className="hi0-agent-narration__text">
+                  {agentRecentSteps[0].summary}
+                </span>
+                {agentRecentSteps.length > 1 ? (
+                  <span className="hi0-agent-narration__trail">
+                    {agentRecentSteps[1].summary}
+                  </span>
+                ) : null}
+              </>
+            )}
           </div>
+        </div>
       ) : null}
 
       {hasBrowserWindow && !browserMinimized && containerRef.current
@@ -3043,11 +2723,15 @@ export function WlandStage({
               focused={browserFocused}
               zIndex={browserZIndex}
               viewportRef={browserViewportRef}
+              viewportOverlay={browserViewportOverlay}
               onFocus={() => {
                 focusActiveBrowserSurface();
                 fitActiveBrowserTab(true);
               }}
-              onRectChange={setBrowserRect}
+              onRectChange={(next) => {
+                userPositionedBrowserRef.current = true;
+                setBrowserRect(next);
+              }}
               onToggleMaximize={() => setBrowserMaximized((v) => !v)}
               onMinimize={() => buildBrowserBridge().onMinimizeBrowser()}
               onCloseAll={() => buildBrowserBridge().onCloseBrowser()}
@@ -3243,7 +2927,7 @@ export function WlandStage({
             <span className="hi0-pill-dot" />
             <span>{t('stage.status.waking')}</span>
           </div>
-      ) : !isAgentControl && linkStatus === 'error' ? (
+      ) : linkStatus === 'error' ? (
         <div className="hi0-stage-pill hi0-stage-pill--action" role="status">
           <span>{takenOver ? t('stage.status.takenOver') : t('stage.status.disconnected')}</span>
           <button
@@ -3258,7 +2942,7 @@ export function WlandStage({
             {t('stage.status.reconnect')}
           </button>
         </div>
-      ) : !isAgentControl && linkStatus === 'reconnecting' ? (
+      ) : linkStatus === 'reconnecting' ? (
         <div className="hi0-stage-pill" role="status">
           <span className="hi0-pill-dot" />
           <span>{t('stage.status.reconnecting')}</span>
