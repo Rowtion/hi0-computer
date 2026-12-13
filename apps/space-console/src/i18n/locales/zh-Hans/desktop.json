@@ -56,6 +56,7 @@
   "browser.forward": "前进",
   "browser.urlPlaceholder": "输入网址或搜索…",
   "browser.enterUrl": "输入网址",
+  "browser.viewportAria": "浏览器视口",
   "notifications.closeAria": "关闭通知",
   "drawer.islandAria": "Agent 灵动岛",
   "drawer.requestSummary": "请求 {{summary}}",

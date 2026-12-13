@@ -1,0 +1,1404 @@
+import { useEffect, useRef, useState } from 'react';
+import type { WindowEntry } from 'wland/client';
+import type { BrowserTabItem } from './Hi0BrowserWindow';
+import type { LiveActivityHighlight } from '../types/activity';
+import { useI18n } from '../i18n';
+
+export const HOST_BROWSER_FRAME_MAGIC = 0x48; // 'H'
+export const HOST_BROWSER_FRAME_FORMAT_JPEG = 0x01;
+export const HOST_BROWSER_FRAME_HEADER_BYTES = 10;
+
+export const MIN_MEASURED_VIEWPORT_PX = 100;
+export const MIN_BROWSER_VIEWPORT_WIDTH = 280;
+export const MIN_BROWSER_VIEWPORT_HEIGHT = 200;
+export const MAX_BROWSER_VIEWPORT_WIDTH = 3840;
+export const MAX_BROWSER_VIEWPORT_HEIGHT = 2160;
+
+export type BrowserBackendKind = 'host-cdp' | 'container-wayland';
+
+export interface HostBrowserViewportSize {
+  width: number;
+  height: number;
+  dpr: number;
+}
+
+export interface HostBrowserStatusResponse {
+  ok: boolean;
+  backend: BrowserBackendKind;
+  available: boolean;
+  running: boolean;
+  activeTabId: string | null;
+  tabCount: number;
+  viewport: HostBrowserViewportSize;
+}
+
+export interface HostBrowserStateMessage {
+  type: 'state';
+  backend: 'host-cdp';
+  running: boolean;
+  tabs: BrowserTabItem[];
+  activeTabId: string | null;
+  viewport: HostBrowserViewportSize;
+}
+
+export interface HostBrowserCursorMessage {
+  type: 'cursor';
+  x: number;
+  y: number;
+  action?: string;
+  ts: number;
+}
+
+export interface DecodedHostBrowserFrame {
+  magic: number;
+  format: number;
+  width: number;
+  height: number;
+  seq: number;
+  jpegBytes: Uint8Array<ArrayBuffer>;
+}
+
+export interface RectLike {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface ViewportSizeLike {
+  width: number;
+  height: number;
+}
+
+export interface ContainedRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  scale: number;
+}
+
+export type HostBrowserMouseButton = 'left' | 'right' | 'middle';
+
+export interface HostBrowserResizeMessage {
+  type: 'resize';
+  width: number;
+  height: number;
+  dpr?: number;
+}
+
+export interface HostBrowserMouseMessage {
+  type: 'mouse';
+  eventType: 'mouseMoved' | 'mousePressed' | 'mouseReleased';
+  x: number;
+  y: number;
+  button?: HostBrowserMouseButton;
+  clickCount?: number;
+  modifiers?: number;
+}
+
+export interface HostBrowserWheelMessage {
+  type: 'wheel';
+  x: number;
+  y: number;
+  deltaX: number;
+  deltaY: number;
+  modifiers?: number;
+}
+
+export interface HostBrowserKeyMessage {
+  type: 'key';
+  eventType: 'keyDown' | 'keyUp' | 'char';
+  key?: string;
+  code?: string;
+  text?: string;
+  windowsVirtualKeyCode?: number;
+  modifiers?: number;
+}
+
+export type HostBrowserClientMessage =
+  | HostBrowserResizeMessage
+  | HostBrowserMouseMessage
+  | HostBrowserWheelMessage
+  | HostBrowserKeyMessage;
+
+export interface HostBrowserViewportProps {
+  /** Forward mouse/wheel/keyboard & resize events ONLY when true (false in read-only AGENT_CONTROL). */
+  interactive: boolean;
+  /** Console client ID forwarded to /ws/host-browser for server-side arbiter gating. */
+  clientId?: string;
+  /** Optional explicit WebSocket URL override (defaults to ws(s)://<host>/ws/host-browser). */
+  wsUrl?: string;
+  /** Latest known remote CSS viewport dimensions from /api/browser/status or WS state. */
+  remoteViewport?: HostBrowserViewportSize | null;
+  /** Called whenever the server pushes a { type: 'state', ... } update. */
+  onStateChange?: (state: HostBrowserStateMessage) => void;
+  /** Called whenever the server pushes a { type: 'cursor', ... } update. */
+  onAgentCursor?: (cursor: HostBrowserCursorMessage) => void;
+  /** Called when the user interacts with the canvas so the parent window can raise/focus. */
+  onInteract?: () => void;
+}
+
+/**
+ * Decode a binary Host GPU Browser screencast frame:
+ * Byte 0: 0x48 ('H'), Byte 1: 0x01 (jpeg), Bytes 2-3: uint16BE width,
+ * Bytes 4-5: uint16BE height, Bytes 6-9: uint32BE seq, Bytes 10..end: JPEG bytes.
+ */
+export function decodeHostBrowserFrame(
+  buf: ArrayBuffer | Uint8Array,
+): DecodedHostBrowserFrame | null {
+  let bytes: Uint8Array;
+  if (buf instanceof ArrayBuffer) {
+    bytes = new Uint8Array(buf);
+  } else if (buf instanceof Uint8Array) {
+    bytes = buf;
+  } else {
+    return null;
+  }
+
+  if (bytes.byteLength <= HOST_BROWSER_FRAME_HEADER_BYTES) {
+    return null;
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const magic = view.getUint8(0);
+  const format = view.getUint8(1);
+  if (magic !== HOST_BROWSER_FRAME_MAGIC || format !== HOST_BROWSER_FRAME_FORMAT_JPEG) {
+    return null;
+  }
+
+  const width = view.getUint16(2, false);
+  const height = view.getUint16(4, false);
+  const seq = view.getUint32(6, false);
+  if (width === 0 || height === 0) {
+    return null;
+  }
+
+  const payloadLen = bytes.byteLength - HOST_BROWSER_FRAME_HEADER_BYTES;
+  let jpegBytes: Uint8Array<ArrayBuffer>;
+  if (bytes.buffer instanceof ArrayBuffer) {
+    jpegBytes = new Uint8Array(
+      bytes.buffer,
+      bytes.byteOffset + HOST_BROWSER_FRAME_HEADER_BYTES,
+      payloadLen,
+    );
+  } else {
+    const copy = new Uint8Array(payloadLen);
+    copy.set(bytes.subarray(HOST_BROWSER_FRAME_HEADER_BYTES));
+    jpegBytes = copy;
+  }
+
+  return {
+    magic,
+    format,
+    width,
+    height,
+    seq,
+    jpegBytes,
+  };
+}
+
+/**
+ * Clamp raw container CSS measurements into a valid browser viewport size.
+ * Returns null for transient collapsed/hidden (< 100px) or non-finite measurements.
+ */
+export function clampBrowserViewportSize(
+  width: number,
+  height: number,
+): ViewportSizeLike | null {
+  if (!Number.isFinite(width) || !Number.isFinite(height)) {
+    return null;
+  }
+  const rawW = Math.round(width);
+  const rawH = Math.round(height);
+  if (rawW < MIN_MEASURED_VIEWPORT_PX || rawH < MIN_MEASURED_VIEWPORT_PX) {
+    return null;
+  }
+  return {
+    width: Math.min(MAX_BROWSER_VIEWPORT_WIDTH, Math.max(MIN_BROWSER_VIEWPORT_WIDTH, rawW)),
+    height: Math.min(MAX_BROWSER_VIEWPORT_HEIGHT, Math.max(MIN_BROWSER_VIEWPORT_HEIGHT, rawH)),
+  };
+}
+
+/**
+ * Compute centered contain-fit display rect for a remote browser viewport inside a container.
+ */
+export function computeContainedRect(
+  containerWidth: number,
+  containerHeight: number,
+  contentWidth: number,
+  contentHeight: number,
+): ContainedRect {
+  if (
+    !Number.isFinite(containerWidth) ||
+    !Number.isFinite(containerHeight) ||
+    containerWidth <= 0 ||
+    containerHeight <= 0
+  ) {
+    return { left: 0, top: 0, width: 0, height: 0, scale: 1 };
+  }
+  if (
+    !Number.isFinite(contentWidth) ||
+    !Number.isFinite(contentHeight) ||
+    contentWidth <= 0 ||
+    contentHeight <= 0
+  ) {
+    return {
+      left: 0,
+      top: 0,
+      width: Math.round(containerWidth),
+      height: Math.round(containerHeight),
+      scale: 1,
+    };
+  }
+
+  const scale = Math.min(containerWidth / contentWidth, containerHeight / contentHeight);
+  const width = Math.max(1, Math.round(contentWidth * scale));
+  const height = Math.max(1, Math.round(contentHeight * scale));
+  const left = Math.max(0, Math.round((containerWidth - width) / 2));
+  const top = Math.max(0, Math.round((containerHeight - height) / 2));
+  return { left, top, width, height, scale };
+}
+
+/**
+ * Map a DOM client pointer coordinate (clientX, clientY) relative to the rendered canvas rect
+ * into remote browser CSS viewport pixel coordinates, clamped to [0, viewport].
+ */
+export function mapClientPointToViewport(
+  clientX: number,
+  clientY: number,
+  rect: RectLike,
+  viewport: ViewportSizeLike,
+): { x: number; y: number } {
+  if (
+    !Number.isFinite(clientX) ||
+    !Number.isFinite(clientY) ||
+    rect.width <= 0 ||
+    rect.height <= 0 ||
+    viewport.width <= 0 ||
+    viewport.height <= 0
+  ) {
+    return { x: 0, y: 0 };
+  }
+  const normX = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  const normY = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+  return {
+    x: Math.round(normX * viewport.width * 100) / 100,
+    y: Math.round(normY * viewport.height * 100) / 100,
+  };
+}
+
+/**
+ * Compute Chrome DevTools Protocol (CDP) Input modifier bitmask:
+ * Alt = 1, Ctrl = 2, Meta = 4, Shift = 8.
+ */
+export function computeCdpModifiers(ev: {
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  shiftKey?: boolean;
+}): number {
+  return (
+    (ev.altKey ? 1 : 0) |
+    (ev.ctrlKey ? 2 : 0) |
+    (ev.metaKey ? 4 : 0) |
+    (ev.shiftKey ? 8 : 0)
+  );
+}
+
+export function mapMouseButton(button: number): HostBrowserMouseButton | undefined {
+  if (button === 0) return 'left';
+  if (button === 1) return 'middle';
+  if (button === 2) return 'right';
+  return undefined;
+}
+
+export function mapMouseButtonsMask(buttons: number): HostBrowserMouseButton | undefined {
+  if ((buttons & 1) !== 0) return 'left';
+  if ((buttons & 2) !== 0) return 'right';
+  if ((buttons & 4) !== 0) return 'middle';
+  return undefined;
+}
+
+const SPECIAL_VK_MAP: Record<string, number> = {
+  Backspace: 8,
+  Tab: 9,
+  Enter: 13,
+  Shift: 16,
+  Control: 17,
+  Alt: 18,
+  Pause: 19,
+  CapsLock: 20,
+  Escape: 27,
+  ' ': 32,
+  Spacebar: 32,
+  PageUp: 33,
+  PageDown: 34,
+  End: 35,
+  Home: 36,
+  ArrowLeft: 37,
+  ArrowUp: 38,
+  ArrowRight: 39,
+  ArrowDown: 40,
+  Insert: 45,
+  Delete: 46,
+  Meta: 91,
+  ContextMenu: 93,
+  F1: 112,
+  F2: 113,
+  F3: 114,
+  F4: 115,
+  F5: 116,
+  F6: 117,
+  F7: 118,
+  F8: 119,
+  F9: 120,
+  F10: 121,
+  F11: 122,
+  F12: 123,
+};
+
+export function resolveWindowsVirtualKeyCode(
+  key: string,
+  code?: string,
+  keyCode?: number,
+): number | undefined {
+  if (typeof keyCode === 'number' && Number.isFinite(keyCode) && keyCode > 0) {
+    return keyCode;
+  }
+  if (key in SPECIAL_VK_MAP) {
+    return SPECIAL_VK_MAP[key];
+  }
+  if (code) {
+    if (/^Key([A-Z])$/.test(code)) {
+      return code.charCodeAt(3);
+    }
+    if (/^Digit([0-9])$/.test(code)) {
+      return code.charCodeAt(5);
+    }
+  }
+  if (key.length === 1) {
+    const upper = key.toUpperCase().charCodeAt(0);
+    if ((upper >= 65 && upper <= 90) || (upper >= 48 && upper <= 57)) {
+      return upper;
+    }
+  }
+  return undefined;
+}
+
+export function buildHostBrowserKeyMessage(
+  eventType: 'keyDown' | 'keyUp',
+  ev: {
+    key: string;
+    code?: string;
+    keyCode?: number;
+    which?: number;
+    altKey?: boolean;
+    ctrlKey?: boolean;
+    metaKey?: boolean;
+    shiftKey?: boolean;
+  },
+): HostBrowserKeyMessage {
+  const modifiers = computeCdpModifiers(ev);
+  const vk = resolveWindowsVirtualKeyCode(ev.key, ev.code, ev.keyCode || ev.which);
+  let text: string | undefined;
+  if (eventType === 'keyDown' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+    if (ev.key === 'Enter') {
+      text = '\r';
+    } else if (ev.key.length === 1) {
+      text = ev.key;
+    }
+  }
+  return {
+    type: 'key',
+    eventType,
+    key: ev.key,
+    ...(ev.code ? { code: ev.code } : {}),
+    ...(text !== undefined ? { text } : {}),
+    ...(vk !== undefined ? { windowsVirtualKeyCode: vk } : {}),
+    modifiers,
+  };
+}
+
+export function computeReconnectDelayMs(attempt: number): number {
+  const safeAttempt = Math.max(0, Math.floor(Number.isFinite(attempt) ? attempt : 0));
+  return Math.min(5000, Math.round(400 * Math.pow(2, Math.min(safeAttempt, 4))));
+}
+
+export function buildHostBrowserWsUrl(
+  protocol: string,
+  host: string,
+  clientId?: string,
+): string {
+  const wsProto = protocol === 'https:' || protocol === 'wss:' ? 'wss' : 'ws';
+  const query = clientId ? `?clientId=${encodeURIComponent(clientId)}` : '';
+  return `${wsProto}://${host}/ws/host-browser${query}`;
+}
+
+export function reconcileHostBrowserTabs(
+  incomingTabs: readonly BrowserTabItem[],
+  closingIds: Set<string>,
+  currentActiveTabId: string | null,
+  serverActiveTabId: string | null | undefined,
+  lastServerActiveTabId: string | null,
+  userPickedTab = false,
+): {
+  tabs: BrowserTabItem[];
+  activeTabId: string | null;
+  nextLastServerActiveTabId: string | null;
+} {
+  const incomingIds = new Set(incomingTabs.map((tab) => tab.id));
+  for (const id of Array.from(closingIds)) {
+    if (!incomingIds.has(id)) {
+      closingIds.delete(id);
+    }
+  }
+  const tabs = incomingTabs.filter((tab) => !closingIds.has(tab.id));
+  if (tabs.length === 0) {
+    return {
+      tabs: [],
+      activeTabId: null,
+      nextLastServerActiveTabId: lastServerActiveTabId,
+    };
+  }
+  if (serverActiveTabId && !closingIds.has(serverActiveTabId) && tabs.some((t) => t.id === serverActiveTabId)) {
+    const isInitial = lastServerActiveTabId === null;
+    const serverChanged = lastServerActiveTabId !== null && lastServerActiveTabId !== serverActiveTabId;
+    const shouldAdopt =
+      serverChanged ||
+      (isInitial && !userPickedTab) ||
+      !currentActiveTabId ||
+      !tabs.some((t) => t.id === currentActiveTabId);
+    return {
+      tabs,
+      activeTabId: shouldAdopt ? serverActiveTabId : currentActiveTabId,
+      nextLastServerActiveTabId: serverActiveTabId,
+    };
+  }
+  const keepCurrent = Boolean(currentActiveTabId && tabs.some((t) => t.id === currentActiveTabId));
+  return {
+    tabs,
+    activeTabId: keepCurrent ? currentActiveTabId : tabs[0].id,
+    nextLastServerActiveTabId: lastServerActiveTabId,
+  };
+}
+
+export function createHostBrowserWindowEntry(opts: {
+  key: string;
+  title: string;
+  focused: boolean;
+  maximized: boolean;
+  minimized: boolean;
+  onRestore: () => void;
+  onMinimize: () => void;
+  onClose: () => void;
+  onSetMaximized: (maximized: boolean) => void;
+}): WindowEntry {
+  return {
+    key: opts.key,
+    appId: 'chromium',
+    title: opts.title || 'Chromium',
+    decorated: false,
+    focused: opts.focused,
+    maximized: opts.maximized,
+    fullscreen: false,
+    minimized: opts.minimized,
+    raise: opts.onRestore,
+    restore: opts.onRestore,
+    minimize: opts.onMinimize,
+    setMaximized: opts.onSetMaximized,
+    setFullscreen() {
+      // Host GPU browser uses maximize/restore rather than Wayland fullscreen
+    },
+    close: opts.onClose,
+    setVisible(visible: boolean) {
+      if (visible) {
+        opts.onRestore();
+      } else {
+        opts.onMinimize();
+      }
+    },
+  };
+}
+
+export function resolveHostBrowserPointerHighlight(opts: {
+  isHostBrowserMode: boolean;
+  browserVisible: boolean;
+  isAgentControl: boolean;
+  actionHighlight: LiveActivityHighlight | null;
+  targetsNonBrowserWayland: boolean;
+  hostBrowserCursor: HostBrowserCursorMessage | null;
+  agentLabel?: string;
+  agentColor?: string;
+}): LiveActivityHighlight | null {
+  if (!opts.isHostBrowserMode || !opts.browserVisible) {
+    return null;
+  }
+  if (opts.isAgentControl && opts.actionHighlight && !opts.targetsNonBrowserWayland) {
+    return opts.actionHighlight;
+  }
+  if (opts.hostBrowserCursor) {
+    const isClick =
+      opts.hostBrowserCursor.action === 'click' ||
+      opts.hostBrowserCursor.action === 'mousePressed';
+    return {
+      actionId: `host-browser-cursor-${opts.hostBrowserCursor.ts}`,
+      x: opts.hostBrowserCursor.x,
+      y: opts.hostBrowserCursor.y,
+      width: 0,
+      height: 0,
+      space: 'viewport_logical',
+      kind: isClick ? 'click' : 'move',
+      to: { x: opts.hostBrowserCursor.x, y: opts.hostBrowserCursor.y },
+      userDisplayName: opts.agentLabel || 'Agent',
+      userColor: opts.agentColor || undefined,
+      ...(opts.hostBrowserCursor.action ? { summary: opts.hostBrowserCursor.action } : {}),
+    };
+  }
+  return null;
+}
+
+export interface UseHostBrowserControllerOptions {
+  isAgentControl: boolean;
+  hasVisibleBrowserWindow: boolean;
+  isClosingAll: () => boolean;
+  onClearClosingState: () => void;
+  closingIdsRef: React.MutableRefObject<Set<string>>;
+  apiTabsRef: React.MutableRefObject<BrowserTabItem[]>;
+  activeTabIdRef: React.MutableRefObject<string | null>;
+  lastServerActiveTabIdRef: React.MutableRefObject<string | null>;
+  userPickedTabRef: React.MutableRefObject<boolean>;
+  onTabsSynced: (tabs: BrowserTabItem[], activeTabId: string | null, becameNonEmpty: boolean) => void;
+  onRefreshTabs: () => Promise<void>;
+  watchKey: string;
+}
+
+export function useHostBrowserController(opts: UseHostBrowserControllerOptions) {
+  const [backend, setBackend] = useState<BrowserBackendKind>('container-wayland');
+  const [available, setAvailable] = useState(false);
+  const [viewport, setViewport] = useState<HostBrowserViewportSize>({
+    width: 1280,
+    height: 800,
+    dpr: 1,
+  });
+  const [cursor, setCursor] = useState<HostBrowserCursorMessage | null>(null);
+  const cursorTimerRef = useRef<number | null>(null);
+
+  const isHostBrowserMode = backend === 'host-cdp' && available;
+  const isHostBrowserModeRef = useRef(isHostBrowserMode);
+  isHostBrowserModeRef.current = isHostBrowserMode;
+
+  const optsRef = useRef(opts);
+  optsRef.current = opts;
+
+  const markHostBrowserMode = () => {
+    isHostBrowserModeRef.current = true;
+    setBackend('host-cdp');
+    setAvailable(true);
+  };
+
+  const updateViewport = (next?: HostBrowserViewportSize | null) => {
+    if (!next || next.width <= 0 || next.height <= 0) return;
+    setViewport((prev) =>
+      prev.width === next.width && prev.height === next.height && prev.dpr === next.dpr
+        ? prev
+        : next,
+    );
+  };
+
+  const refreshStatusRef = useRef<() => Promise<void>>(async () => {});
+  refreshStatusRef.current = async () => {
+    try {
+      const res = await fetch('/api/browser/status', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as Partial<HostBrowserStatusResponse>;
+      if (!data.ok) return;
+      if (data.backend === 'host-cdp' && data.available) {
+        markHostBrowserMode();
+        updateViewport(data.viewport);
+        const cur = optsRef.current;
+        if (cur.isClosingAll()) return;
+        const tabCount = typeof data.tabCount === 'number' ? data.tabCount : 0;
+        if (data.running && tabCount > 0) {
+          const needsTabSync =
+            cur.apiTabsRef.current.length !== tabCount ||
+            (Boolean(data.activeTabId) && data.activeTabId !== cur.activeTabIdRef.current);
+          if (needsTabSync) {
+            void cur.onRefreshTabs();
+          }
+        } else if (cur.apiTabsRef.current.length > 0) {
+          cur.onTabsSynced([], null, false);
+        }
+      } else if (data.backend === 'container-wayland') {
+        isHostBrowserModeRef.current = false;
+        setBackend('container-wayland');
+        setAvailable(false);
+      }
+    } catch {
+      // Ignore transient Hub startup errors
+    }
+  };
+
+  useEffect(() => {
+    void refreshStatusRef.current();
+    const retry = window.setTimeout(() => void refreshStatusRef.current(), 1500);
+    return () => window.clearTimeout(retry);
+  }, []);
+
+  useEffect(() => {
+    if (!isHostBrowserMode || opts.hasVisibleBrowserWindow) return;
+    void refreshStatusRef.current();
+    const timer = window.setInterval(
+      () => {
+        if (document.visibilityState === 'visible') {
+          void refreshStatusRef.current();
+        }
+      },
+      opts.isAgentControl ? 750 : 1200,
+    );
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshStatusRef.current();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [isHostBrowserMode, opts.hasVisibleBrowserWindow, opts.isAgentControl]);
+
+  useEffect(() => {
+    if (!isHostBrowserMode) return;
+    void refreshStatusRef.current();
+  }, [isHostBrowserMode, opts.watchKey]);
+
+  useEffect(() => {
+    return () => {
+      if (cursorTimerRef.current !== null) {
+        window.clearTimeout(cursorTimerRef.current);
+        cursorTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleStateChange = (state: HostBrowserStateMessage) => {
+    updateViewport(state.viewport);
+    const cur = optsRef.current;
+    if (cur.isClosingAll()) {
+      if (!state.running || state.tabs.length === 0) {
+        cur.onClearClosingState();
+        cur.closingIdsRef.current.clear();
+      }
+      return;
+    }
+    const hadTabs = cur.apiTabsRef.current.length > 0;
+    const reconciled = reconcileHostBrowserTabs(
+      state.tabs,
+      cur.closingIdsRef.current,
+      cur.activeTabIdRef.current,
+      state.activeTabId,
+      cur.lastServerActiveTabIdRef.current,
+      cur.userPickedTabRef.current,
+    );
+    cur.lastServerActiveTabIdRef.current = reconciled.nextLastServerActiveTabId;
+    cur.onTabsSynced(reconciled.tabs, reconciled.activeTabId, !hadTabs && reconciled.tabs.length > 0);
+  };
+
+  const handleAgentCursor = (msg: HostBrowserCursorMessage) => {
+    setCursor(msg);
+    if (cursorTimerRef.current !== null) {
+      window.clearTimeout(cursorTimerRef.current);
+    }
+    cursorTimerRef.current = window.setTimeout(() => {
+      cursorTimerRef.current = null;
+      setCursor(null);
+    }, 2200);
+  };
+
+  return {
+    isHostBrowserMode,
+    isHostBrowserModeRef,
+    viewport,
+    cursor,
+    markHostBrowserMode,
+    handleStateChange,
+    handleAgentCursor,
+  };
+}
+
+function normalizeWheelDelta(
+  delta: number,
+  deltaMode: number,
+  pageExtent: number,
+): number {
+  if (!Number.isFinite(delta)) return 0;
+  if (deltaMode === 1) return delta * 16;
+  if (deltaMode === 2) return delta * Math.max(200, pageExtent);
+  return delta;
+}
+
+export function HostBrowserViewport({
+  interactive,
+  clientId = 'local-console',
+  wsUrl,
+  remoteViewport = null,
+  onStateChange,
+  onAgentCursor,
+  onInteract,
+}: HostBrowserViewportProps) {
+  const { t } = useI18n();
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+
+  const interactiveRef = useRef(interactive);
+  interactiveRef.current = interactive;
+  const onStateChangeRef = useRef(onStateChange);
+  onStateChangeRef.current = onStateChange;
+  const onAgentCursorRef = useRef(onAgentCursor);
+  onAgentCursorRef.current = onAgentCursor;
+  const onInteractRef = useRef(onInteract);
+  onInteractRef.current = onInteract;
+
+  const [connectionState, setConnectionState] = useState<'connecting' | 'connected' | 'reconnecting'>(
+    'connecting',
+  );
+  const [hasFrame, setHasFrame] = useState(false);
+  const hasFrameRef = useRef(false);
+
+  const [containerSize, setContainerSize] = useState<ViewportSizeLike>({ width: 0, height: 0 });
+  const [serverViewport, setServerViewport] = useState<HostBrowserViewportSize | null>(remoteViewport);
+  const [lastFrameSize, setLastFrameSize] = useState<ViewportSizeLike | null>(null);
+
+  const serverViewportRef = useRef<HostBrowserViewportSize | null>(remoteViewport);
+  const lastSentResizeRef = useRef<HostBrowserViewportSize | null>(null);
+  const lastSentResizeSigRef = useRef<string>('');
+  const lastFrameSizeRef = useRef<ViewportSizeLike | null>(null);
+
+  // Sync external remoteViewport updates (from /api/browser/status or parent)
+  useEffect(() => {
+    if (remoteViewport && remoteViewport.width > 0 && remoteViewport.height > 0) {
+      serverViewportRef.current = remoteViewport;
+      setServerViewport((prev) =>
+        prev &&
+        prev.width === remoteViewport.width &&
+        prev.height === remoteViewport.height &&
+        prev.dpr === remoteViewport.dpr
+          ? prev
+          : remoteViewport,
+      );
+    }
+  }, [remoteViewport?.width, remoteViewport?.height, remoteViewport?.dpr]);
+
+  const sendMessage = (msg: HostBrowserClientMessage): boolean => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      ws.send(JSON.stringify(msg));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const getLogicalViewport = (): ViewportSizeLike => {
+    const sv = serverViewportRef.current;
+    if (sv && sv.width > 0 && sv.height > 0) {
+      return { width: sv.width, height: sv.height };
+    }
+    const sent = lastSentResizeRef.current;
+    if (sent && sent.width > 0 && sent.height > 0) {
+      return { width: sent.width, height: sent.height };
+    }
+    const canvas = canvasRef.current;
+    if (canvas && canvas.clientWidth > 0 && canvas.clientHeight > 0) {
+      return { width: canvas.clientWidth, height: canvas.clientHeight };
+    }
+    const fs = lastFrameSizeRef.current;
+    if (fs && fs.width > 0 && fs.height > 0) {
+      return fs;
+    }
+    return { width: 1280, height: 800 };
+  };
+
+  const sendCurrentViewportResize = (force = false) => {
+    if (!interactiveRef.current) return;
+    const wrapper = wrapperRef.current;
+    if (!wrapper) return;
+    const clamped = clampBrowserViewportSize(wrapper.clientWidth, wrapper.clientHeight);
+    if (!clamped) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const sig = `${clamped.width}x${clamped.height}@${dpr}`;
+    if (!force && sig === lastSentResizeSigRef.current) return;
+    if (sendMessage({ type: 'resize', width: clamped.width, height: clamped.height, dpr })) {
+      lastSentResizeSigRef.current = sig;
+      lastSentResizeRef.current = { width: clamped.width, height: clamped.height, dpr };
+    }
+  };
+  const sendCurrentViewportResizeRef = useRef(sendCurrentViewportResize);
+  sendCurrentViewportResizeRef.current = sendCurrentViewportResize;
+
+  // ResizeObserver on viewport container (debounced ~80ms, ignoring transient < 100px sizes)
+  useEffect(() => {
+    const wrapper = wrapperRef.current;
+    if (!wrapper) return;
+
+    let debounceTimer: number | null = null;
+    const measureAndSync = () => {
+      const rawW = Math.round(wrapper.clientWidth);
+      const rawH = Math.round(wrapper.clientHeight);
+      if (rawW >= MIN_MEASURED_VIEWPORT_PX && rawH >= MIN_MEASURED_VIEWPORT_PX) {
+        setContainerSize((prev) =>
+          prev.width === rawW && prev.height === rawH ? prev : { width: rawW, height: rawH },
+        );
+      }
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
+        sendCurrentViewportResizeRef.current(false);
+      }, 80);
+    };
+
+    measureAndSync();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(measureAndSync);
+      ro.observe(wrapper);
+    }
+    return () => {
+      ro?.disconnect();
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+    };
+  }, []);
+
+  // When transitioning from read-only AGENT_CONTROL -> interactive HUMAN_TAKEOVER, sync viewport size
+  useEffect(() => {
+    if (interactive) {
+      sendCurrentViewportResizeRef.current(false);
+    }
+  }, [interactive]);
+
+  // WebSocket stream connection, latest-frame-only JPEG decoder, and clean backoff reconnect
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+
+    let disposed = false;
+    let activeSocket: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let attempt = 0;
+
+    let pendingFrame: DecodedHostBrowserFrame | null = null;
+    let decoding = false;
+
+    const drawDecodedFrame = async (frame: DecodedHostBrowserFrame) => {
+      const canvas = canvasRef.current;
+      if (!canvas || disposed) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const blob = new Blob([frame.jpegBytes], { type: 'image/jpeg' });
+      if (typeof createImageBitmap === 'function') {
+        let bitmap: ImageBitmap | null = null;
+        try {
+          bitmap = await createImageBitmap(blob);
+          if (disposed) return;
+          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+            canvas.width = bitmap.width;
+            canvas.height = bitmap.height;
+          }
+          ctx.drawImage(bitmap, 0, 0);
+        } catch {
+          // Fallback below if createImageBitmap fails on a platform/browser quirk
+          bitmap = null;
+        } finally {
+          bitmap?.close();
+        }
+        if (bitmap) {
+          if (
+            !lastFrameSizeRef.current ||
+            lastFrameSizeRef.current.width !== frame.width ||
+            lastFrameSizeRef.current.height !== frame.height
+          ) {
+            lastFrameSizeRef.current = { width: frame.width, height: frame.height };
+            setLastFrameSize(lastFrameSizeRef.current);
+          }
+          if (!hasFrameRef.current) {
+            hasFrameRef.current = true;
+            setHasFrame(true);
+          }
+          return;
+        }
+      }
+
+      // Fallback decode path via Blob URL + HTMLImageElement
+      const url = URL.createObjectURL(blob);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const img = new Image();
+          img.onload = () => {
+            if (!disposed && canvasRef.current) {
+              const target = canvasRef.current;
+              const targetCtx = target.getContext('2d');
+              if (targetCtx) {
+                const w = img.naturalWidth || frame.width;
+                const h = img.naturalHeight || frame.height;
+                if (target.width !== w || target.height !== h) {
+                  target.width = w;
+                  target.height = h;
+                }
+                targetCtx.drawImage(img, 0, 0);
+              }
+            }
+            resolve();
+          };
+          img.onerror = () => reject(new Error('Host browser frame image decode failed'));
+          img.src = url;
+        });
+        if (!disposed) {
+          if (
+            !lastFrameSizeRef.current ||
+            lastFrameSizeRef.current.width !== frame.width ||
+            lastFrameSizeRef.current.height !== frame.height
+          ) {
+            lastFrameSizeRef.current = { width: frame.width, height: frame.height };
+            setLastFrameSize(lastFrameSizeRef.current);
+          }
+          if (!hasFrameRef.current) {
+            hasFrameRef.current = true;
+            setHasFrame(true);
+          }
+        }
+      } catch {
+        // Ignore single corrupt/aborted frame
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    };
+
+    const drainFrames = async () => {
+      if (decoding) return;
+      decoding = true;
+      try {
+        while (!disposed && pendingFrame) {
+          const next = pendingFrame;
+          pendingFrame = null;
+          await drawDecodedFrame(next);
+        }
+      } finally {
+        decoding = false;
+      }
+    };
+
+    const enqueueBinaryBuffer = (buf: ArrayBuffer) => {
+      if (disposed) return;
+      const decoded = decodeHostBrowserFrame(buf);
+      if (!decoded) return;
+      // Overwrite any queued undecoded frame so slow decoders drop stale frames and stay real-time
+      pendingFrame = decoded;
+      if (!decoding) {
+        void drainFrames();
+      }
+    };
+
+    const scheduleReconnect = () => {
+      if (disposed || reconnectTimer !== null) return;
+      const delay = computeReconnectDelayMs(attempt);
+      attempt += 1;
+      setConnectionState('reconnecting');
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        if (!disposed) connect();
+      }, delay);
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      const targetUrl =
+        wsUrl ?? buildHostBrowserWsUrl(window.location.protocol, window.location.host, clientId);
+      let sock: WebSocket;
+      try {
+        sock = new WebSocket(targetUrl);
+      } catch {
+        scheduleReconnect();
+        return;
+      }
+      sock.binaryType = 'arraybuffer';
+      activeSocket = sock;
+      wsRef.current = sock;
+
+      sock.onopen = () => {
+        if (disposed || wsRef.current !== sock) return;
+        attempt = 0;
+        lastSentResizeSigRef.current = '';
+        setConnectionState('connected');
+        sendCurrentViewportResizeRef.current(true);
+      };
+
+      sock.onmessage = (ev: MessageEvent) => {
+        if (disposed || wsRef.current !== sock) return;
+        if (typeof ev.data === 'string') {
+          try {
+            const parsed = JSON.parse(ev.data) as Record<string, unknown>;
+            if (parsed.type === 'state' && parsed.backend === 'host-cdp') {
+              const stateMsg = parsed as unknown as HostBrowserStateMessage;
+              if (
+                stateMsg.viewport &&
+                stateMsg.viewport.width > 0 &&
+                stateMsg.viewport.height > 0
+              ) {
+                serverViewportRef.current = stateMsg.viewport;
+                setServerViewport((prev) =>
+                  prev &&
+                  prev.width === stateMsg.viewport.width &&
+                  prev.height === stateMsg.viewport.height &&
+                  prev.dpr === stateMsg.viewport.dpr
+                    ? prev
+                    : stateMsg.viewport,
+                );
+              }
+              onStateChangeRef.current?.(stateMsg);
+            } else if (
+              parsed.type === 'cursor' &&
+              typeof parsed.x === 'number' &&
+              typeof parsed.y === 'number'
+            ) {
+              onAgentCursorRef.current?.(parsed as unknown as HostBrowserCursorMessage);
+            }
+          } catch {
+            // Ignore malformed JSON control frame
+          }
+          return;
+        }
+        if (ev.data instanceof ArrayBuffer) {
+          enqueueBinaryBuffer(ev.data);
+        } else if (typeof Blob !== 'undefined' && ev.data instanceof Blob) {
+          void ev.data
+            .arrayBuffer()
+            .then((ab) => enqueueBinaryBuffer(ab))
+            .catch(() => undefined);
+        }
+      };
+
+      sock.onerror = () => {
+        try {
+          sock.close();
+        } catch {
+          // Ignore
+        }
+      };
+
+      sock.onclose = () => {
+        if (wsRef.current === sock) {
+          wsRef.current = null;
+        }
+        if (activeSocket === sock) {
+          activeSocket = null;
+        }
+        if (!disposed) {
+          scheduleReconnect();
+        }
+      };
+    };
+
+    const onWake = () => {
+      if (disposed || document.visibilityState === 'hidden') return;
+      if (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED) {
+        if (reconnectTimer !== null) {
+          window.clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        attempt = 0;
+        connect();
+      }
+    };
+
+    connect();
+    window.addEventListener('online', onWake);
+    document.addEventListener('visibilitychange', onWake);
+
+    return () => {
+      disposed = true;
+      pendingFrame = null;
+      window.removeEventListener('online', onWake);
+      document.removeEventListener('visibilitychange', onWake);
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (activeSocket) {
+        activeSocket.onopen = null;
+        activeSocket.onmessage = null;
+        activeSocket.onerror = null;
+        activeSocket.onclose = null;
+        try {
+          activeSocket.close();
+        } catch {
+          // Ignore
+        }
+        activeSocket = null;
+      }
+      wsRef.current = null;
+    };
+  }, [clientId, wsUrl]);
+
+  // Native non-passive wheel listener to prevent host page scrolling while wheeling inside canvas
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const onWheel = (ev: WheelEvent) => {
+      if (!interactiveRef.current) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const vp = getLogicalViewport();
+      const pt = mapClientPointToViewport(ev.clientX, ev.clientY, canvas.getBoundingClientRect(), vp);
+      const deltaX = normalizeWheelDelta(ev.deltaX, ev.deltaMode, vp.width);
+      const deltaY = normalizeWheelDelta(ev.deltaY, ev.deltaMode, vp.height);
+      sendMessage({
+        type: 'wheel',
+        x: pt.x,
+        y: pt.y,
+        deltaX,
+        deltaY,
+        modifiers: computeCdpModifiers(ev),
+      });
+    };
+
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      canvas.removeEventListener('wheel', onWheel);
+    };
+  }, []);
+
+  // Throttled mouseMoved + window drag tracking cleanup
+  const moveRafRef = useRef<number | null>(null);
+  const queuedMoveRef = useRef<HostBrowserMouseMessage | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  const flushQueuedMove = () => {
+    if (moveRafRef.current !== null) {
+      window.cancelAnimationFrame(moveRafRef.current);
+      moveRafRef.current = null;
+    }
+    const pending = queuedMoveRef.current;
+    queuedMoveRef.current = null;
+    if (pending && interactiveRef.current) {
+      sendMessage(pending);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (moveRafRef.current !== null) {
+        window.cancelAnimationFrame(moveRafRef.current);
+        moveRafRef.current = null;
+      }
+      queuedMoveRef.current = null;
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  const scheduleMouseMove = (
+    clientX: number,
+    clientY: number,
+    buttons: number,
+    modifiers: number,
+  ) => {
+    if (!interactiveRef.current) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const pt = mapClientPointToViewport(
+      clientX,
+      clientY,
+      canvas.getBoundingClientRect(),
+      getLogicalViewport(),
+    );
+    const heldButton = mapMouseButtonsMask(buttons);
+    queuedMoveRef.current = {
+      type: 'mouse',
+      eventType: 'mouseMoved',
+      x: pt.x,
+      y: pt.y,
+      ...(heldButton ? { button: heldButton } : {}),
+      modifiers,
+    };
+    if (moveRafRef.current === null) {
+      moveRafRef.current = window.requestAnimationFrame(() => {
+        moveRafRef.current = null;
+        const msg = queuedMoveRef.current;
+        queuedMoveRef.current = null;
+        if (msg && interactiveRef.current) {
+          sendMessage(msg);
+        }
+      });
+    }
+  };
+
+  const handleMouseDown = (ev: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!interactiveRef.current) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    ev.preventDefault();
+    onInteractRef.current?.();
+    if (document.activeElement !== canvas) {
+      canvas.focus({ preventScroll: true });
+    }
+
+    flushQueuedMove();
+    const pt = mapClientPointToViewport(
+      ev.clientX,
+      ev.clientY,
+      canvas.getBoundingClientRect(),
+      getLogicalViewport(),
+    );
+    const button = mapMouseButton(ev.button);
+    const clickCount = Math.max(1, ev.detail || 1);
+    const modifiers = computeCdpModifiers(ev);
+
+    sendMessage({
+      type: 'mouse',
+      eventType: 'mousePressed',
+      x: pt.x,
+      y: pt.y,
+      ...(button ? { button } : {}),
+      clickCount,
+      modifiers,
+    });
+
+    // Track drag & release cleanly even if cursor leaves the canvas bounds
+    dragCleanupRef.current?.();
+    const pressedButton = ev.button;
+    const onWinMove = (mv: MouseEvent) => {
+      scheduleMouseMove(mv.clientX, mv.clientY, mv.buttons, computeCdpModifiers(mv));
+    };
+    const onWinUp = (up: MouseEvent) => {
+      if (up.button !== pressedButton) return;
+      cleanup();
+      if (!interactiveRef.current || !canvasRef.current) return;
+      flushQueuedMove();
+      const upPt = mapClientPointToViewport(
+        up.clientX,
+        up.clientY,
+        canvasRef.current.getBoundingClientRect(),
+        getLogicalViewport(),
+      );
+      const upBtn = mapMouseButton(up.button);
+      sendMessage({
+        type: 'mouse',
+        eventType: 'mouseReleased',
+        x: upPt.x,
+        y: upPt.y,
+        ...(upBtn ? { button: upBtn } : {}),
+        clickCount: Math.max(1, up.detail || 1),
+        modifiers: computeCdpModifiers(up),
+      });
+    };
+    const cleanup = () => {
+      window.removeEventListener('mousemove', onWinMove);
+      window.removeEventListener('mouseup', onWinUp);
+      if (dragCleanupRef.current === cleanup) {
+        dragCleanupRef.current = null;
+      }
+    };
+    dragCleanupRef.current = cleanup;
+    window.addEventListener('mousemove', onWinMove);
+    window.addEventListener('mouseup', onWinUp);
+  };
+
+  const handleMouseMove = (ev: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!interactiveRef.current) return;
+    // Skip duplicate moves while window drag listener is already tracking the pressed pointer
+    if (dragCleanupRef.current) return;
+    scheduleMouseMove(ev.clientX, ev.clientY, ev.buttons, computeCdpModifiers(ev));
+  };
+
+  const handleKeyDown = (ev: React.KeyboardEvent<HTMLCanvasElement>) => {
+    if (!interactiveRef.current) return;
+    if (ev.nativeEvent.isComposing || ev.keyCode === 229) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    sendMessage(buildHostBrowserKeyMessage('keyDown', ev));
+  };
+
+  const handleKeyUp = (ev: React.KeyboardEvent<HTMLCanvasElement>) => {
+    if (!interactiveRef.current) return;
+    if (ev.nativeEvent.isComposing || ev.keyCode === 229) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    sendMessage(buildHostBrowserKeyMessage('keyUp', ev));
+  };
+
+  const handleContextMenu = (ev: React.MouseEvent<HTMLCanvasElement>) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+  };
+
+  // Compute exact display box matching the remote viewport aspect ratio
+  const contentDims: ViewportSizeLike | null =
+    serverViewport && serverViewport.width > 0 && serverViewport.height > 0
+      ? { width: serverViewport.width, height: serverViewport.height }
+      : lastFrameSize && lastFrameSize.width > 0 && lastFrameSize.height > 0
+        ? lastFrameSize
+        : null;
+
+  const displayBox =
+    containerSize.width > 0 && containerSize.height > 0 && contentDims
+      ? computeContainedRect(
+          containerSize.width,
+          containerSize.height,
+          contentDims.width,
+          contentDims.height,
+        )
+      : null;
+
+  const canvasStyle: React.CSSProperties = displayBox
+    ? {
+        left: `${displayBox.left}px`,
+        top: `${displayBox.top}px`,
+        width: `${displayBox.width}px`,
+        height: `${displayBox.height}px`,
+      }
+    : {
+        left: 0,
+        top: 0,
+        width: '100%',
+        height: '100%',
+      };
+
+  return (
+    <div
+      ref={wrapperRef}
+      className="hi0-host-browser-viewport"
+      data-interactive={String(interactive)}
+      data-connection={connectionState}
+      data-has-frame={String(hasFrame)}
+    >
+      <canvas
+        ref={canvasRef}
+        className="hi0-host-browser-canvas"
+        tabIndex={interactive ? 0 : -1}
+        aria-label={t('browser.viewportAria')}
+        data-interactive={String(interactive)}
+        style={canvasStyle}
+        onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMove}
+        onKeyDown={handleKeyDown}
+        onKeyUp={handleKeyUp}
+        onContextMenu={handleContextMenu}
+      />
+
+      {connectionState === 'reconnecting' ? (
+        <div className="hi0-host-browser-status" role="status">
+          <span className="hi0-host-browser-status__dot" aria-hidden="true" />
+          <span>{t('stage.status.reconnecting')}</span>
+        </div>
+      ) : null}
+    </div>
+  );
+}

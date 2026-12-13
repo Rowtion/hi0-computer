@@ -806,6 +806,7 @@ export function App() {
   );
 
   const wlandRef = useRef<Wland | null>(null);
+  const hostBrowserOpenRef = useRef<(() => Promise<boolean>) | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const handoffAutoRaisedRef = useRef(false);
@@ -1614,6 +1615,16 @@ export function App() {
     const existing = findMatchingWindows(windows, entry ?? id);
     if (existing.length > 0) {
       existing[0].raise();
+    } else if (id === 'chromium' && !options?.forceContainer && hostBrowserOpenRef.current) {
+      markLaunching(id);
+      try {
+        const opened = await hostBrowserOpenRef.current();
+        if (!opened) {
+          clearLaunching(id);
+        }
+      } catch {
+        clearLaunching(id);
+      }
     } else {
       markLaunching(id);
       try {
@@ -2129,7 +2140,7 @@ export function App() {
       const target = ev.target instanceof HTMLElement ? ev.target : null;
       if (
         target?.closest(
-          '.hi0-window, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-dock-stack-popover, .hi0-launcher, .hi0-ctx-menu, .hi0-chat-shell, .hi0-chat-fab, .hi0-wallpaper-credit, [role="dialog"]',
+          '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-dock-stack-popover, .hi0-launcher, .hi0-ctx-menu, .hi0-chat-shell, .hi0-chat-fab, .hi0-wallpaper-credit, [role="dialog"]',
         )
       ) {
         return;
@@ -2409,6 +2420,9 @@ export function App() {
         onAgentStageCountChange={setAgentStageWindowCount}
         onWlandReady={(wl) => {
           wlandRef.current = wl;
+        }}
+        onHostBrowserOpenReady={(openHostBrowser) => {
+          hostBrowserOpenRef.current = openHostBrowser;
         }}
         onWindowsChange={(list) => {
           setWindows(list);

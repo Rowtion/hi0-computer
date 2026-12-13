@@ -37,6 +37,7 @@ export interface Hi0BrowserWindowProps {
   focused: boolean;
   zIndex: number;
   viewportRef: React.RefObject<HTMLDivElement | null>;
+  viewportSlot?: React.ReactNode;
   viewportOverlay?: React.ReactNode;
   onFocus: () => void;
   onRectChange: (next: BrowserRect) => void;
@@ -55,6 +56,7 @@ export interface Hi0BrowserWindowProps {
 function splitDisplayUrl(rawUrl: string): { host: string; path: string; editable: string } {
   if (
     !rawUrl ||
+    rawUrl === 'about:blank' ||
     rawUrl.startsWith('http://127.0.0.1:48081/browser/t/') ||
     rawUrl.startsWith('http://127.0.0.1:8081/browser/t/')
   ) {
@@ -86,6 +88,7 @@ function splitDisplayUrl(rawUrl: string): { host: string; path: string; editable
 function faviconUrlFor(rawUrl: string): string | null {
   if (
     !rawUrl ||
+    rawUrl === 'about:blank' ||
     rawUrl.startsWith('http://127.0.0.1:48081/browser/t/') ||
     rawUrl.startsWith('http://127.0.0.1:8081/browser/t/')
   ) {
@@ -139,6 +142,7 @@ export function Hi0BrowserWindow({
   focused,
   zIndex,
   viewportRef,
+  viewportSlot,
   viewportOverlay,
   onFocus,
   onRectChange,
@@ -426,8 +430,8 @@ export function Hi0BrowserWindow({
         >
           {tabs.map((tab) => {
             const isActive = tab.id === activeTab?.id;
-            const fallbackHost = splitDisplayUrl(tab.url).host;
-            const tabLabel = tab.title || fallbackHost || t('browser.newTab');
+            const tabDisplay = splitDisplayUrl(tab.url);
+            const tabLabel = tab.title || tabDisplay.host || t('browser.newTab');
             return (
               <div
                 key={tab.id}
@@ -436,7 +440,7 @@ export function Hi0BrowserWindow({
                 aria-selected={isActive}
                 className="hi0-browser-tab"
                 data-active={String(isActive)}
-                title={tab.url ? `${tabLabel} — ${tab.url}` : tabLabel}
+                title={tabDisplay.editable ? `${tabLabel} — ${tabDisplay.editable}` : tabLabel}
                 onPointerDown={(ev) => {
                   ev.stopPropagation();
                   if (ev.button === 1) {
@@ -635,7 +639,7 @@ export function Hi0BrowserWindow({
             <button
               type="button"
               className="hi0-browser-omnibar"
-              title={activeTab?.url || t('browser.enterUrl')}
+              title={display.editable || t('browser.enterUrl')}
               onPointerDown={(ev) => ev.stopPropagation()}
               onClick={(ev) => {
                 ev.stopPropagation();
@@ -650,8 +654,9 @@ export function Hi0BrowserWindow({
         </div>
       </div>
 
-      {/* Direct edge-to-edge live Chromium Wayland surface */}
+      {/* Direct edge-to-edge live browser surface (Wayland or Host GPU CDP canvas) */}
       <div ref={viewportRef} className="hi0-browser-viewport">
+        {viewportSlot}
         {viewportOverlay}
       </div>
 
