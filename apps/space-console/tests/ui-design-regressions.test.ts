@@ -172,6 +172,26 @@ test('AgentActivityDrawer wires Working + Stop, single Locked takeover state (no
   assert.match(unlockedIdleHtml, /data-state="ready"/, 'Unlocked HUMAN_TAKEOVER is quiet idle ready state, never redundant Manual');
   assert.doesNotMatch(unlockedIdleHtml, /data-action="hand-back"/, 'Unlocked idle must not nag with a Resume/Hand Back button');
 
+  const emptyReadyHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: false,
+      onOpenChange: () => undefined,
+      controlState: 'HUMAN_TAKEOVER',
+      controlLocked: false,
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 1,
+      mcpClientsLoaded: true,
+      connectedAgentCount: 1,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(emptyReadyHtml, /data-state="ready"/, 'Dynamic Island must remain persistently visible in Ready state even before any activity runs');
+
   const lockedHtml = renderToStaticMarkup(
     React.createElement(AgentActivityDrawer, {
       open: false,

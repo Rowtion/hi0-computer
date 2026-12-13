@@ -478,13 +478,6 @@ export function AgentActivityDrawer({
       : { id: 'admin', label: recentClientCount > 0 ? 'Agent' : 'Hi0', color: '#14b8a6' };
 
   const reducedMotion = useReducedMotion() ?? false;
-  const hasVisibleToasts = toasts.length > 0;
-  const hideIslandShell =
-    islandState === 'ready' && !isUnconnectedSystem && entries.length === 0 && !agentStageActive && !open;
-
-  if (hideIslandShell && !hasVisibleToasts) {
-    return null;
-  }
 
   // Kites Motion Dynamic Island spring (zeta ~ 0.84: fluid Apple-grade diagonal bloom, interruptible)
   const diSpring = reducedMotion
@@ -578,7 +571,6 @@ export function AgentActivityDrawer({
     >
       <div className="hi0-di-cluster">
         {/* Foreground Morphing Island + Detached Unlock Satellite Orb */}
-        {!hideIslandShell ? (
         <div className="hi0-di-row">
         <motion.div
           layout={!reducedMotion}
@@ -1211,7 +1203,6 @@ export function AgentActivityDrawer({
           ) : null}
         </AnimatePresence>
         </div>
-        ) : null}
 
         {/* Unified Dynamic Island Toast Capsules (emerge smoothly from beneath the island) */}
         <div className="hi0-di-toast-tray" aria-live="polite" aria-label={t('desktop.notifications.aria')}>
