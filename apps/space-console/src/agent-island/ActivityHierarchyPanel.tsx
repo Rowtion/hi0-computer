@@ -4,24 +4,13 @@ import {
   ArrowUpRight,
   Check,
   ChevronRight,
-  Clock,
   Copy,
-  Eye,
-  FilePenLine,
-  FileSearch,
   FileText,
-  FlaskConical,
-  Globe,
-  Hand,
-  MousePointerClick,
-  Search,
-  Terminal,
 } from 'lucide-react';
 import type {
   LiveActivityEntry,
   LiveActivityHierarchy,
   LiveTracePhase,
-  LiveTracePhaseKind,
 } from '../types/activity';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
@@ -29,10 +18,9 @@ import { formatMcpToolName, formatTracePhaseTitle } from '../lib/trace-i18n';
 import { BUILTIN_AGENT_META, type BuiltinClientId } from '../onboarding/ai-agents';
 import {
   MorphingLabel,
-  PixelStatusMatrix,
   RollingNumber,
-  resolvePixelVariantForPhase,
 } from './MotionPrimitives';
+import { PhaseKindIcon, PhaseStatusCircle, RunCompletionRing } from './PhaseGlyphs';
 import './activity-hierarchy.css';
 
 export interface ActivityHierarchyPanelProps {
@@ -66,33 +54,6 @@ function formatPhaseElapsed(ms: number, running: boolean): string {
   const min = Math.floor(sec / 60);
   const rem = Math.round(sec % 60);
   return `${min}m ${rem}s`;
-}
-
-function PhaseKindIcon({ kind, size = 14 }: { kind: LiveTracePhaseKind; size?: number }) {
-  switch (kind) {
-    case 'read':
-      return <FileSearch size={size} aria-hidden="true" />;
-    case 'search':
-      return <Search size={size} aria-hidden="true" />;
-    case 'edit':
-      return <FilePenLine size={size} aria-hidden="true" />;
-    case 'test':
-      return <FlaskConical size={size} aria-hidden="true" />;
-    case 'browse':
-      return <Globe size={size} aria-hidden="true" />;
-    case 'gui':
-      return <MousePointerClick size={size} aria-hidden="true" />;
-    case 'inspect':
-      return <Eye size={size} aria-hidden="true" />;
-    case 'wait':
-      return <Clock size={size} aria-hidden="true" />;
-    case 'takeover':
-      return <Hand size={size} aria-hidden="true" />;
-    case 'run':
-      return <Terminal size={size} aria-hidden="true" />;
-    default:
-      return <FileText size={size} aria-hidden="true" />;
-  }
 }
 
 function AgentAvatarSmall({ userId, client, color }: { userId?: string; client: string; color?: string }) {
@@ -213,6 +174,17 @@ export function ActivityHierarchyPanel({
     active.turnTitle !== heroTitle;
   const visiblePhases = embedded ? active.phases : active.phases.slice(-8);
   const segmentPhases = active.phases.slice(-12);
+  const ringSegments: Array<'done' | 'active' | 'error' | 'pending'> = active.phases
+    .slice(-8)
+    .map((p) =>
+      p.status === 'ok'
+        ? 'done'
+        : p.status === 'running'
+          ? 'active'
+          : p.status === 'error' || p.status === 'blocked'
+            ? 'error'
+            : 'pending',
+    );
   const showBreadcrumbSessionTitle = Boolean(
     active.traceTitle && active.traceTitle.trim() && active.traceTitle.trim() !== heroTitle.trim(),
   );
@@ -287,22 +259,17 @@ export function ActivityHierarchyPanel({
           <div className="hi0-hier__avatar-ring" data-running={isRunning}>
             <AgentAvatarSmall userId={active.userId} client={active.client} color={active.userColor} />
           </div>
-          {isRunning ? (
-            <span className="hi0-hier__hero-icon" aria-hidden="true">
-              <PixelStatusMatrix
-                variant={resolvePixelVariantForPhase(activePhase?.kind)}
-                color="var(--hi0-accent-text, var(--hi0-accent, #1868c4))"
-                size={14}
-              />
-            </span>
-          ) : activePhase ? (
-            <span className="hi0-hier__hero-icon">
-              <PhaseKindIcon kind={activePhase.kind} size={14} />
-            </span>
-          ) : null}
           <MorphingLabel text={heroTitle} className="hi0-hier__hero-title" title={heroTitle} multiline />
         </div>
-        <RollingNumber value={formatClockElapsed(elapsedMs)} className="hi0-hier__clock" />
+        <div className="hi0-hier__hero-right">
+          <RollingNumber value={formatClockElapsed(elapsedMs)} className="hi0-hier__clock" />
+          <RunCompletionRing
+            segments={ringSegments}
+            status={active.turnStatus}
+            size={22}
+            reducedMotion={reducedMotion}
+          />
+        </div>
       </div>
 
       {/* Subbar: Agent Name (plus non-duplicate Session Title when running a sub-phase) | Phase Count */}
@@ -409,27 +376,20 @@ export function ActivityHierarchyPanel({
                     }
                   }}
                 >
+                  <span className="hi0-hier__phase-status">
+                    <PhaseStatusCircle
+                      status={phase.status}
+                      kind={phase.kind}
+                      size={16}
+                      reducedMotion={reducedMotion}
+                    />
+                  </span>
                   <span className="hi0-hier__phase-icon">
-                    {phaseRunning ? (
-                      <PixelStatusMatrix
-                        variant={resolvePixelVariantForPhase(phase.kind)}
-                        color="var(--hi0-accent-text, var(--hi0-accent, #1868c4))"
-                        size={13}
-                      />
-                    ) : (
-                      <PhaseKindIcon kind={phase.kind} size={14} />
-                    )}
+                    <PhaseKindIcon kind={phase.kind} size={13.5} />
                   </span>
                   <span className="hi0-hier__phase-title" title={phaseTitle}>
                     {phaseTitle}
                   </span>
-                  {phase.status === 'error' || phase.status === 'blocked' ? (
-                    <span
-                      className="hi0-hier__phase-alert-dot"
-                      data-status={phase.status}
-                      aria-hidden="true"
-                    />
-                  ) : null}
                   {phase.stepCount > 1 ? (
                     <span className="hi0-hier__phase-count">
                       <RollingNumber value={phase.stepCount} />

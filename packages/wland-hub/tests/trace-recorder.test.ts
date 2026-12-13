@@ -1008,8 +1008,50 @@ test('Phase 1 fixes: absorbs lone initial app_list, ignores screenshot/lock outp
     assert.equal(h2.phases.length, 2);
     assert.equal(h2.phases[0].status, 'ok');
     assert.ok(h2.phases[0].elapsedMs >= 2_000);
+    assert.equal(h2.phases[0].kind, 'edit'); // inferred from '构建 SaaS 收入模型'
     assert.equal(h2.phases[1].title, longEnglishPhase);
     assert.equal(h2.phases[1].status, 'running');
+    assert.equal(h2.phases[1].kind, 'browse'); // inferred from Hacker News / Chromium
+
+    // 3. Nested real RPC upgrades declared phase kind from default 'run' to ground truth ('read' -> 'gui')
+    const h3 = rec.declareLivePhase('Step 3 generic milestone', {
+      sessionId: 'cursor_cm',
+      client: 'Cursor',
+      userId: 'cursor',
+      now: t0 + 54_000,
+    });
+    assert.ok(h3);
+    assert.equal(h3.phases[2].kind, 'run');
+
+    rec.recordCompletedActivity(
+      makeEntry({
+        client: 'Cursor',
+        tool: 'workspace_files',
+        tier: 'T0',
+        summary: 'List /workspace',
+        startedAt: t0 + 54_100,
+        finishedAt: t0 + 54_150,
+        elapsedMs: 50,
+      }),
+      { sessionId: 'cursor_cm', input: { action: 'list', path: '/workspace' } },
+    );
+    const liveAfterRead = rec.getLiveHierarchies().find((h) => h.client === 'Cursor');
+    assert.equal(liveAfterRead?.phases[2]?.kind, 'read');
+
+    rec.recordCompletedActivity(
+      makeEntry({
+        client: 'Cursor',
+        tool: 'ui_act',
+        tier: 'T2',
+        summary: 'Click primary button',
+        startedAt: t0 + 54_200,
+        finishedAt: t0 + 54_320,
+        elapsedMs: 120,
+      }),
+      { sessionId: 'cursor_cm', input: { action: 'click', ref: '@e1', app: 'chromium' } },
+    );
+    const liveAfterGui = rec.getLiveHierarchies().find((h) => h.client === 'Cursor');
+    assert.equal(liveAfterGui?.phases[2]?.kind, 'gui');
   } finally {
     await rec.flush();
     rmSync(tmp, { recursive: true, force: true });

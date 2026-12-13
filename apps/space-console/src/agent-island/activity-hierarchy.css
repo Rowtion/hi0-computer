@@ -152,8 +152,15 @@
   overflow-wrap: anywhere;
 }
 
+.hi0-hier__hero-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding-top: 2px;
+  flex-shrink: 0;
+}
+
 .hi0-hier__clock {
-  margin-top: 5px;
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
@@ -366,23 +373,36 @@
   outline-offset: -1.5px;
 }
 
-.hi0-hier__phase-icon {
-  width: 16px;
-  height: 16px;
+.hi0-hier__phase-status {
   margin-top: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.hi0-hier__phase-icon {
+  width: 15px;
+  height: 15px;
+  margin-top: 1.5px;
+  margin-left: -2px;
   display: grid;
   place-items: center;
   flex-shrink: 0;
-  color: var(--hi0-ink-secondary, #525866);
+  color: var(--hi0-ink-tertiary, #616775);
+  opacity: 0.85;
 }
 .hi0-hier__phase-btn[data-status='running'] .hi0-hier__phase-icon {
   color: var(--hi0-accent-text, var(--hi0-accent, #1868c4));
+  opacity: 1;
 }
 .hi0-hier__phase-btn[data-status='error'] .hi0-hier__phase-icon {
   color: var(--hi0-danger, #c93838);
+  opacity: 0.95;
 }
 .hi0-hier__phase-btn[data-status='blocked'] .hi0-hier__phase-icon {
   color: var(--hi0-warning, #b5660a);
+  opacity: 0.95;
 }
 
 .hi0-hier__phase-title {

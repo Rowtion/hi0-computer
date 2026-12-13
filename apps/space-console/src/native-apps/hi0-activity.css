@@ -588,10 +588,81 @@
   transform: translate(1px, -1px);
 }
 
+/* Interactive Horizontal Segmented Phase Progress Bar (synced with Dynamic Island) */
+.hi0-act-segments {
+  margin-top: 14px;
+  display: grid;
+  gap: 5px;
+}
+
+.hi0-act-segment {
+  height: 4px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: var(--hi0-border-strong, rgba(17, 19, 24, 0.14));
+  overflow: hidden;
+  position: relative;
+  cursor: pointer;
+  transition: transform 120ms ease;
+}
+
+.hi0-act-segment:hover {
+  transform: scaleY(1.35);
+}
+
+.hi0-act-segment:focus-visible {
+  outline: 1.5px solid var(--hi0-accent, #1868c4);
+  outline-offset: 2px;
+}
+
+.hi0-act-segment[data-status='done'] {
+  background: var(--hi0-accent, #1868c4);
+}
+
+:root[data-theme='dark'] .hi0-act-segment[data-status='done'] {
+  background: #3888f0;
+}
+
+.hi0-act-segment[data-status='active'] {
+  background: color-mix(in srgb, var(--hi0-accent, #1868c4) 40%, var(--hi0-border-strong, rgba(17, 19, 24, 0.14)));
+}
+
+.hi0-act-segment[data-status='active']::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: var(--hi0-accent, #1868c4);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hi0-act-segment[data-status='active']::after {
+    animation: hi0-act-pulse-seg 1.5s ease-in-out infinite;
+  }
+}
+
+.hi0-act-segment[data-status='error'] {
+  background: var(--hi0-danger, #c93838);
+}
+
+.hi0-act-segment[data-status='blocked'] {
+  background: var(--hi0-warning, #b5660a);
+}
+
+@keyframes hi0-act-pulse-seg {
+  0%, 100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
 /* ── 5. Borderless Checklist & Subway-Line Step Expansion ────────────────── */
 
 .hi0-act-checklist {
-  margin-top: 20px;
+  margin-top: 14px;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -646,6 +717,33 @@
 .hi0-act-phase__row:focus-visible {
   outline: 2px solid var(--hi0-accent, #1868c4);
   outline-offset: -2px;
+}
+
+/* Subtle monochrome semantic phase kind glyph beside the status checkmark */
+.hi0-act-phase__kind {
+  width: 16px;
+  height: 16px;
+  margin-left: -3px;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: var(--hi0-ink-tertiary, #666d7c);
+  opacity: 0.84;
+}
+
+.hi0-act-phase__kind[data-status='running'] {
+  color: var(--hi0-accent, #1868c4);
+  opacity: 1;
+}
+
+.hi0-act-phase__kind[data-status='error'] {
+  color: var(--hi0-danger, #c93838);
+  opacity: 0.95;
+}
+
+.hi0-act-phase__kind[data-status='blocked'] {
+  color: var(--hi0-warning, #b5660a);
+  opacity: 0.95;
 }
 
 /* Solid filled status circle / pixel matrix slot */

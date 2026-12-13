@@ -20,6 +20,11 @@ export {
   type IslandCustomAgentUser,
 } from './DynamicIslandConnectView';
 export {
+  PhaseKindIcon,
+  PhaseStatusCircle,
+  RunCompletionRing,
+} from './PhaseGlyphs';
+export {
   MorphingLabel,
   PixelStatusMatrix,
   RollingNumber,

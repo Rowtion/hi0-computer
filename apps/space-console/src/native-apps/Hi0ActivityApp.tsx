@@ -25,9 +25,10 @@ import '../chat/settings-macos.css';
 import './hi0-activity.css';
 import {
   MorphingLabel,
-  PixelStatusMatrix,
+  PhaseKindIcon,
+  PhaseStatusCircle,
   RollingNumber,
-  resolvePixelVariantForPhase,
+  RunCompletionRing,
 } from '../agent-island';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
@@ -104,7 +105,6 @@ interface RunStory {
 const RAIL_SPRING = { type: 'spring' as const, stiffness: 420, damping: 36, mass: 0.8 };
 const PILL_SPRING = { type: 'spring' as const, stiffness: 480, damping: 35, mass: 0.72 };
 const EXPAND_SPRING = { type: 'spring' as const, stiffness: 380, damping: 34, mass: 0.78 };
-const CHECK_POP_SPRING = { type: 'spring' as const, stiffness: 520, damping: 28, mass: 0.65 };
 
 const ANSI_SGR_RE = /\x1b\[([0-9;]*)m/g;
 const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
@@ -225,172 +225,6 @@ function AgentBrandMark({
       <circle cx="8" cy="8" r="5.4" stroke={c} strokeWidth="1.4" opacity="0.45" />
       <circle cx="8" cy="8" r="2.2" fill={c} />
     </svg>
-  );
-}
-
-/**
- * Kites Motion `onboarding-checklist-286937`:
- * Segmented circular SVG progress ring that morphs into a soft filled badge when completed.
- */
-function SegmentedProgressRing({
-  segments,
-  status,
-  reducedMotion,
-}: {
-  segments: ReadonlyArray<'done' | 'active' | 'error' | 'pending'>;
-  status: RunStory['status'];
-  reducedMotion: boolean;
-}) {
-  if (status === 'ok') {
-    return (
-      <motion.span
-        key="ring-done"
-        className="hi0-act-ring-badge hi0-act-ring-badge--ok"
-        initial={reducedMotion ? false : { scale: 0.76, opacity: 0 }}
-        animate={{ scale: 1, opacity: 1 }}
-        transition={reducedMotion ? { duration: 0 } : CHECK_POP_SPRING}
-        aria-hidden="true"
-      >
-        <svg width="26" height="26" viewBox="0 0 26 26" fill="none">
-          <circle cx="13" cy="13" r="11" fill="currentColor" fillOpacity="0.14" />
-          <circle cx="13" cy="13" r="10.25" stroke="currentColor" strokeWidth="1.8" strokeOpacity="0.88" />
-          <motion.path
-            d="M8.8 13.3L11.6 16.1L17.4 10.2"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            initial={reducedMotion ? false : { pathLength: 0 }}
-            animate={{ pathLength: 1 }}
-            transition={reducedMotion ? { duration: 0 } : { duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
-          />
-        </svg>
-      </motion.span>
-    );
-  }
-
-  if (status === 'error' || status === 'blocked') {
-    const tone = status === 'error' ? 'error' : 'blocked';
-    return (
-      <span className={`hi0-act-ring-badge hi0-act-ring-badge--${tone}`} aria-hidden="true">
-        <svg width="26" height="26" viewBox="0 0 26 26" fill="none">
-          <circle cx="13" cy="13" r="11" fill="currentColor" fillOpacity="0.14" />
-          <circle cx="13" cy="13" r="10.25" stroke="currentColor" strokeWidth="1.8" strokeOpacity="0.88" />
-          {status === 'error' ? (
-            <path
-              d="M10 10L16 16M16 10L10 16"
-              stroke="currentColor"
-              strokeWidth="1.9"
-              strokeLinecap="round"
-            />
-          ) : (
-            <path
-              d="M13 9V13.6M13 16.8H13.01"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-            />
-          )}
-        </svg>
-      </span>
-    );
-  }
-
-  const count = Math.max(1, Math.min(8, segments.length || 1));
-  const r = 10.25;
-  const c = 2 * Math.PI * r;
-  const gapDeg = count === 1 ? 72 : Math.min(28, 128 / count);
-  const segDeg = 360 / count - gapDeg;
-  const segLen = Math.max(2.5, (segDeg / 360) * c);
-
-  return (
-    <span className="hi0-act-ring" aria-hidden="true">
-      <svg width="26" height="26" viewBox="0 0 26 26" fill="none">
-        {Array.from({ length: count }, (_, idx) => {
-          const segState = segments[idx] ?? 'pending';
-          const rot = -90 + idx * (360 / count) + gapDeg / 2;
-          return (
-            <circle
-              key={idx}
-              cx="13"
-              cy="13"
-              r={r}
-              fill="none"
-              strokeWidth="2.35"
-              strokeLinecap="round"
-              strokeDasharray={`${segLen} ${c}`}
-              transform={`rotate(${rot} 13 13)`}
-              className={`hi0-act-ring__seg hi0-act-ring__seg--${segState}`}
-            />
-          );
-        })}
-      </svg>
-    </span>
-  );
-}
-
-/**
- * Solid filled status dot/check matching `onboarding-checklist-286937` & `ai-task-list-771709`.
- */
-function ChecklistStatusGlyph({
-  status,
-  kind,
-  reducedMotion,
-}: {
-  status: 'running' | 'ok' | 'error' | 'blocked';
-  kind?: string | null;
-  reducedMotion: boolean;
-}) {
-  if (status === 'running') {
-    return (
-      <span className="hi0-act-check-slot hi0-act-check-slot--running" aria-hidden="true">
-        <PixelStatusMatrix
-          variant={resolvePixelVariantForPhase(kind)}
-          color="var(--hi0-accent, #1868c4)"
-          size={15}
-        />
-      </span>
-    );
-  }
-
-  if (status === 'error') {
-    return (
-      <span className="hi0-act-check-circle hi0-act-check-circle--error" aria-hidden="true">
-        <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
-          <path d="M2.8 2.8L7.2 7.2M7.2 2.8L2.8 7.2" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" />
-        </svg>
-      </span>
-    );
-  }
-
-  if (status === 'blocked') {
-    return (
-      <span className="hi0-act-check-circle hi0-act-check-circle--blocked" aria-hidden="true">
-        <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
-          <path d="M5 2.4V5.5M5 7.6H5.01" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
-        </svg>
-      </span>
-    );
-  }
-
-  return (
-    <motion.span
-      className="hi0-act-check-circle hi0-act-check-circle--ok"
-      initial={reducedMotion ? false : { scale: 0.65, opacity: 0 }}
-      animate={{ scale: 1, opacity: 1 }}
-      transition={reducedMotion ? { duration: 0 } : CHECK_POP_SPRING}
-      aria-hidden="true"
-    >
-      <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
-        <path
-          d="M2.15 5.2L4.1 7.15L7.95 3.1"
-          stroke="currentColor"
-          strokeWidth="1.75"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-      </svg>
-    </motion.span>
   );
 }
 
@@ -1030,9 +864,10 @@ export function Hi0ActivityApp({
           }
         >
           {standalone ? (
-            <ChecklistStatusGlyph
+            <PhaseStatusCircle
               status={step.status}
               kind={step.tool.includes('exec') ? 'run' : undefined}
+              size={18}
               reducedMotion={reducedMotion}
             />
           ) : (
@@ -1242,11 +1077,16 @@ export function Hi0ActivityApp({
                     aria-expanded={open}
                     onClick={() => togglePhase(story, phase, open)}
                   >
-                    <ChecklistStatusGlyph
+                    <PhaseStatusCircle
                       status={phase.status}
                       kind={phase.kind}
+                      size={18}
                       reducedMotion={reducedMotion}
                     />
+
+                    <span className="hi0-act-phase__kind" data-status={phase.status}>
+                      <PhaseKindIcon kind={phase.kind} size={14} />
+                    </span>
 
                     <span className="hi0-act-phase__title">
                       {phaseRunning ? <MorphingLabel text={phaseTitle} /> : phaseTitle}
@@ -1387,9 +1227,10 @@ export function Hi0ActivityApp({
               </span>
             ) : null}
 
-            <SegmentedProgressRing
+            <RunCompletionRing
               segments={ringSegments}
               status={story.status}
+              size={26}
               reducedMotion={reducedMotion}
             />
 
@@ -1403,6 +1244,40 @@ export function Hi0ActivityApp({
             ) : null}
           </div>
         </header>
+
+        {story.phases.length > 0 ? (
+          <div
+            className="hi0-act-segments"
+            style={{
+              gridTemplateColumns: `repeat(${Math.min(12, story.phases.length)}, minmax(0, 1fr))`,
+            }}
+            aria-label={t('activity.run.phaseProgressAria')}
+          >
+            {story.phases.slice(-12).map((p) => {
+              const segStatus =
+                p.status === 'running'
+                  ? 'active'
+                  : p.status === 'error'
+                    ? 'error'
+                    : p.status === 'blocked'
+                      ? 'blocked'
+                      : 'done';
+              const segTitle = formatTracePhaseTitle(p, locale);
+              const open = isPhaseOpen(story, p);
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  className="hi0-act-segment"
+                  data-status={segStatus}
+                  title={`${segTitle} (${formatDurationMs(p.elapsedMs, p.status === 'running')})`}
+                  aria-label={segTitle}
+                  onClick={() => togglePhase(story, p, open)}
+                />
+              );
+            })}
+          </div>
+        ) : null}
 
         {renderRunBody(story)}
       </section>
@@ -1428,7 +1303,7 @@ export function Hi0ActivityApp({
             setExpandedHistoryRuns((prev) => ({ ...prev, [story.traceId]: !open }))
           }
         >
-          <ChecklistStatusGlyph status={story.status} reducedMotion={reducedMotion} />
+          <PhaseStatusCircle status={story.status} size={18} reducedMotion={reducedMotion} />
           <AgentBrandMark id={story.userId} color={story.agentColor} size={15} colored />
           <span className="hi0-act-history-item__title">{story.title}</span>
 

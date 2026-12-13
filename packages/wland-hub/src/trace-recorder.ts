@@ -19,7 +19,9 @@ import {
   classifyStepForPhase,
   finalizePlanOnTurnEnd,
   formatCoalescedPhaseTitle,
+  inferPhaseKindFromTitle,
   isNoisePhaseArtifact,
+  resolveDeclaredPhaseKind,
   type VisualTracePhase,
   type VisualTracePhaseKind,
   type VisualTracePlan,
@@ -1437,7 +1439,7 @@ export class VisualTraceRecorder {
         lastPhase.stepCount <= 2
       ) {
         lastPhase.source = 'declared';
-        lastPhase.kind = 'run';
+        lastPhase.kind = inferPhaseKindFromTitle(cleanTitle);
         lastPhase.title = cleanTitle;
         lastPhase.groupKey = groupKey;
         lastPhase.status = 'running';
@@ -1446,7 +1448,7 @@ export class VisualTraceRecorder {
         activePhase = {
           id: `phase_${turn.phases.length + 1}`,
           index: turn.phases.length + 1,
-          kind: 'run',
+          kind: inferPhaseKindFromTitle(cleanTitle),
           title: cleanTitle,
           groupKey,
           source: 'declared',
@@ -2018,11 +2020,16 @@ export class VisualTraceRecorder {
     if (pin.declaredPhaseKey && pin.declaredPhaseTitle) {
       if (lastPhase && lastPhase.source === 'declared' && lastPhase.groupKey === pin.declaredPhaseKey) {
         phase = lastPhase;
+        phase.kind = resolveDeclaredPhaseKind(phase.kind, classification.kind, phase.stepCount);
       } else {
+        const declaredKind =
+          classification.kind === 'run'
+            ? inferPhaseKindFromTitle(pin.declaredPhaseTitle)
+            : classification.kind;
         phase = {
           id: `phase_${turn.phases.length + 1}`,
           index: turn.phases.length + 1,
-          kind: classification.kind,
+          kind: declaredKind,
           title: pin.declaredPhaseTitle,
           groupKey: pin.declaredPhaseKey,
           source: 'declared',

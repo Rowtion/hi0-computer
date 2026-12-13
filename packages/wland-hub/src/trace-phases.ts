@@ -652,3 +652,69 @@ export function finalizePlanOnTurnEnd(plan: VisualTracePlan | undefined, turnSta
     }
   }
 }
+
+/**
+ * Infer an initial semantic phase kind from a declared Code Mode `hi0.phase(title)` label
+ * so phases do not all collapse to the generic terminal (`run`) icon before or without nested RPCs.
+ */
+export function inferPhaseKindFromTitle(rawTitle: string): VisualTracePhaseKind {
+  const title = rawTitle.trim();
+  if (!title) return 'run';
+  if (/\b(takeover|human|login|sign\s*in|captcha|2fa|otp)\b|接管|人工|登录|验证码/i.test(title)) {
+    return 'takeover';
+  }
+  if (/\b(click|scroll|drag|draw|fill|type|submit|canvas|press|hover)\b|点击|滚屏|滚动|拖拽|输入|填写|绘制|画板|切换标签/i.test(title)) {
+    return 'gui';
+  }
+  if (/\b(https?:\/\/|github|hacker\s*news|trending|browser|chromium|webpage|website|navigate|url|web)\b|浏览|网页|网址|网站|热榜|访问|打开.*页|浏览器/i.test(title)) {
+    return 'browse';
+  }
+  if (/\b(search|grep|find|query|lookup)\b|搜索|查找|检索|筛选/i.test(title)) {
+    return 'search';
+  }
+  if (/\b(test|verify|validate|lint|typecheck|audit|pytest|unittest|vitest|jest)\b|测试|校验|验证|核验|审计/i.test(title)) {
+    return 'test';
+  }
+  if (/\b(write|edit|create|build|generate|update|fix|patch|refactor|export|render|produce|save)\b|写入|编辑|生成|创建|修改|重构|修复|构建|制作|导出|渲染|保存/i.test(title)) {
+    return 'edit';
+  }
+  if (/\b(read|list|workspace|folder|directory|files?)\b|读取|列出|文件|目录|工作区/i.test(title)) {
+    return 'read';
+  }
+  if (/\b(observe|screenshot|snapshot|inspect|preview|view|status)\b|观察|截屏|截图|查看|预览|页面状态/i.test(title)) {
+    return 'inspect';
+  }
+  if (/\b(wait|sleep|poll)\b|等待|轮询/i.test(title)) {
+    return 'wait';
+  }
+  return 'run';
+}
+
+const STRONG_ACTION_PHASE_KINDS = new Set<VisualTracePhaseKind>([
+  'browse',
+  'gui',
+  'edit',
+  'test',
+  'takeover',
+]);
+
+/**
+ * Promote a declared phase's `kind` using real executed nested RPCs (ground truth) while
+ * preserving title-inferred semantic kinds when only a generic `hi0_execute` (`run`) wrapper closes.
+ */
+export function resolveDeclaredPhaseKind(
+  currentKind: VisualTracePhaseKind,
+  stepKind: VisualTracePhaseKind,
+  existingSteps: number,
+): VisualTracePhaseKind {
+  if (stepKind === 'run' || stepKind === 'wait' || stepKind === 'custom') {
+    return currentKind;
+  }
+  if (existingSteps === 0 || currentKind === 'run' || currentKind === 'custom') {
+    return stepKind;
+  }
+  if ((currentKind === 'inspect' || currentKind === 'read') && STRONG_ACTION_PHASE_KINDS.has(stepKind)) {
+    return stepKind;
+  }
+  return currentKind;
+}
