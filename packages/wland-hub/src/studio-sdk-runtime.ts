@@ -10,6 +10,7 @@
 
 export const HI0_PYTHON_STUDIO_SDK_SOURCE = String.raw`
 import re as _hi0_re
+import socket as _hi0_socket
 import subprocess as _hi0_subprocess
 import urllib.error as _hi0_urllib_err
 import urllib.request as _hi0_urllib_req
@@ -40,7 +41,8 @@ class _StudioNamespace:
         _hi0_subprocess.run(["pkill", "-f", script_path], check=False)
         time.sleep(0.2)
 
-        # Enforce container-side LRU cap (max 3 concurrent studio backends)
+        # Enforce container-side LRU cap (max 3 concurrent studio backends) and evict any stale
+        # studio previously bound to the exact same port!
         reg_path = "/tmp/hi0-studios-registry.json"
         reg = {}
         try:
@@ -49,6 +51,18 @@ class _StudioNamespace:
                     reg = json.load(rf) or {}
         except Exception:
             reg = {}
+        for _k, _v in list(reg.items()):
+            if isinstance(_v, dict) and int(_v.get("port") or 0) == port_i:
+                _sp = _v.get("scriptPath")
+                if _sp:
+                    _hi0_subprocess.run(["pkill", "-f", str(_sp)], check=False)
+                _pid = _v.get("pid")
+                if isinstance(_pid, int) and _pid > 1:
+                    try:
+                        os.kill(_pid, 15)
+                    except Exception:
+                        pass
+                reg.pop(_k, None)
         reg = {k: v for k, v in reg.items() if isinstance(v, dict) and v.get("scriptPath") != script_path}
         while len(reg) >= 3:
             oldest_k = min(reg.keys(), key=lambda k: float(reg[k].get("ts") or 0))
@@ -57,8 +71,71 @@ class _StudioNamespace:
             if v_sp:
                 _hi0_subprocess.run(["pkill", "-f", str(v_sp)], check=False)
 
+        # Pure-Python /proc/net/tcp port-owner eviction so unregistered stale servers on port_i
+        # can NEVER hijack health checks and serve the wrong Studio!
+        def _is_port_listening(_p):
+            try:
+                _s = _hi0_socket.socket(_hi0_socket.AF_INET, _hi0_socket.SOCK_STREAM)
+                _s.settimeout(0.25)
+                try:
+                    return _s.connect_ex(("127.0.0.1", _p)) == 0
+                finally:
+                    _s.close()
+            except Exception:
+                return False
+
+        def _evict_port_owners(_p, _sig=15):
+            try:
+                _hex_port = f"{_p:04X}"
+                _inodes = set()
+                for _tbl in ("/proc/net/tcp", "/proc/net/tcp6"):
+                    if not os.path.exists(_tbl):
+                        continue
+                    with open(_tbl, "r", encoding="utf-8", errors="ignore") as _tf:
+                        for _line in list(_tf)[1:]:
+                            _cols = _line.split()
+                            if len(_cols) >= 10 and _cols[3] == "0A" and _cols[1].endswith(":" + _hex_port):
+                                _inodes.add(_cols[9])
+                if not _inodes:
+                    return
+                _my_pid = os.getpid()
+                for _entry in os.listdir("/proc"):
+                    if not _entry.isdigit():
+                        continue
+                    _pid = int(_entry)
+                    if _pid == _my_pid or _pid <= 1:
+                        continue
+                    _fd_dir = f"/proc/{_pid}/fd"
+                    try:
+                        for _fd in os.listdir(_fd_dir):
+                            _link = os.readlink(f"{_fd_dir}/{_fd}")
+                            if _link.startswith("socket:[") and _link[8:-1] in _inodes:
+                                try:
+                                    os.kill(_pid, _sig)
+                                except Exception:
+                                    pass
+                                break
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+
+        if _is_port_listening(port_i):
+            _evict_port_owners(port_i, 15)
+            _wait_term = time.time() + 1.5
+            while _is_port_listening(port_i) and time.time() < _wait_term:
+                time.sleep(0.1)
+            if _is_port_listening(port_i):
+                _evict_port_owners(port_i, 9)
+                _wait_kill = time.time() + 1.5
+                while _is_port_listening(port_i) and time.time() < _wait_kill:
+                    time.sleep(0.1)
+        if _is_port_listening(port_i):
+            raise RuntimeError(f"Port {port_i} is still occupied by another process; choose a different port for Studio '{safe}'.")
+
         cmd = [executable or "python3"] + list(args or []) + [script_path]
         run_env = os.environ.copy()
+        run_env["PORT"] = str(port_i)
         kit_dir = "/workspace/.hi0/studio-kit"
         if os.path.isdir(kit_dir):
             prev_pp = run_env.get("PYTHONPATH", "")
@@ -96,7 +173,7 @@ class _StudioNamespace:
                 try:
                     with _hi0_urllib_req.urlopen(f"http://127.0.0.1:{port_i}{pp}", timeout=1.0) as r:
                         raw = r.read(65536).decode("utf-8", errors="replace")
-                        if 200 <= r.status < 400:
+                        if 200 <= r.status < 400 and proc.poll() is None:
                             ready = True
                             try:
                                 health = json.loads(raw)

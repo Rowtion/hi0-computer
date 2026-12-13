@@ -136,6 +136,29 @@ function buildDeniedV6BlockList(): BlockList {
 
 const DEFAULT_DENIED_V4 = buildDeniedV4BlockList();
 const DEFAULT_DENIED_V6 = buildDeniedV6BlockList();
+const FAKE_IP_TUN_SUBNET = (() => {
+  const bl = new BlockList();
+  bl.addSubnet('198.18.0.0', 15, 'ipv4');
+  return bl;
+})();
+
+function hasActiveFakeIpTunInterface(): boolean {
+  try {
+    const ifaces = networkInterfaces();
+    for (const [name, entries] of Object.entries(ifaces)) {
+      if (!entries) continue;
+      if (!/^(?:utun|tun|meta|clash|surge|wintun|sing)/i.test(name)) continue;
+      for (const item of entries) {
+        if (item.family === 'IPv4' && item.address && FAKE_IP_TUN_SUBNET.check(item.address, 'ipv4')) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    // Ignore restricted environments
+  }
+  return false;
+}
 
 function collectLocalInterfaceIps(): Set<string> {
   const ips = new Set<string>();
@@ -170,7 +193,7 @@ export function canonicalizeHostname(raw: string): string | null {
  */
 export function classifyResolvedAddress(
   rawIp: string,
-  options?: { allowLoopbackForTest?: boolean; localIps?: ReadonlySet<string> },
+  options?: { allowLoopbackForTest?: boolean; allowFakeIpTun?: boolean; localIps?: ReadonlySet<string> },
 ): { allowed: true; ip: string; family: 4 | 6 } | { allowed: false; reason: string } {
   const ip = rawIp.trim().replace(/^\[|\]$/g, '').split('%', 1)[0]?.toLowerCase() ?? '';
   const ver = isIP(ip);
@@ -180,7 +203,11 @@ export function classifyResolvedAddress(
   if (options?.allowLoopbackForTest && (ip === '127.0.0.1' || ip === '::1')) {
     return { allowed: true, ip, family: ver };
   }
-  const denied = ver === 4 ? DEFAULT_DENIED_V4.check(ip, 'ipv4') : DEFAULT_DENIED_V6.check(ip, 'ipv6');
+  const isHostFakeIp =
+    Boolean(options?.allowFakeIpTun) && ver === 4 && FAKE_IP_TUN_SUBNET.check(ip, 'ipv4');
+  const denied =
+    !isHostFakeIp &&
+    (ver === 4 ? DEFAULT_DENIED_V4.check(ip, 'ipv4') : DEFAULT_DENIED_V6.check(ip, 'ipv6'));
   if (denied) {
     return { allowed: false, reason: `non-public or reserved address (${ip})` };
   }
@@ -226,7 +253,7 @@ export type DnsLookupFn = (host: string) => Promise<Array<{ address: string; fam
  */
 export async function resolveAndGuardHost(
   rawHost: string,
-  options?: { allowLoopbackForTest?: boolean; lookupImpl?: DnsLookupFn },
+  options?: { allowLoopbackForTest?: boolean; allowFakeIpTun?: boolean; lookupImpl?: DnsLookupFn },
 ): Promise<
   | { ok: true; canonicalHost: string; resolvedIp: string; family: 4 | 6 }
   | { ok: false; reason: EgressViolationReason; detail: string }
@@ -238,7 +265,10 @@ export async function resolveAndGuardHost(
 
   const literalVer = isIP(host);
   if (literalVer === 4 || literalVer === 6) {
-    const check = classifyResolvedAddress(host, options);
+    // Bare IP literals must NEVER inherit allowFakeIpTun (only DNS-resolved public hostnames may use host Fake-IP TUN).
+    const check = classifyResolvedAddress(host, {
+      allowLoopbackForTest: options?.allowLoopbackForTest,
+    });
     if (!check.allowed) {
       return { ok: false, reason: 'resolved_address_denied', detail: check.reason };
     }
@@ -270,10 +300,15 @@ export async function resolveAndGuardHost(
   }
 
   const localIps = collectLocalInterfaceIps();
+  const allowFakeIpTun =
+    typeof options?.allowFakeIpTun === 'boolean'
+      ? options.allowFakeIpTun
+      : !options?.lookupImpl && hasActiveFakeIpTunInterface();
   let firstAllowed: { ip: string; family: 4 | 6 } | null = null;
   for (const ans of answers) {
     const check = classifyResolvedAddress(ans.address, {
       allowLoopbackForTest: options?.allowLoopbackForTest,
+      allowFakeIpTun,
       localIps,
     });
     if (!check.allowed) {

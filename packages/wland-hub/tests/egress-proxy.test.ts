@@ -310,3 +310,25 @@ test('P0-6 & P0-7: HI0_EGRESS_FIREWALL_APPLY_PY syncs all blocked IPv4/IPv6 CIDR
     await new Promise<void>((r) => slowUpstream.close(() => r()));
   }
 });
+
+test('resolveAndGuardHost permits DNS-resolved Fake-IP TUN addresses for public hostnames while still blocking bare IP literals and loopback', async () => {
+  const dnsFakeIp = await resolveAndGuardHost('github.com', {
+    allowFakeIpTun: true,
+    lookupImpl: async () => [{ address: '198.18.0.42', family: 4 }],
+  });
+  assert.equal(dnsFakeIp.ok, true);
+  if (dnsFakeIp.ok) {
+    assert.equal(dnsFakeIp.resolvedIp, '198.18.0.42');
+  }
+
+  // Bare IP literal inside 198.18.0.0/15 MUST remain blocked even when allowFakeIpTun is enabled
+  const bareLiteral = await resolveAndGuardHost('198.18.0.42', { allowFakeIpTun: true });
+  assert.equal(bareLiteral.ok, false);
+
+  // Loopback & RFC1918 MUST remain blocked even when allowFakeIpTun is enabled
+  const loopbackDns = await resolveAndGuardHost('evil.example.com', {
+    allowFakeIpTun: true,
+    lookupImpl: async () => [{ address: '127.0.0.1', family: 4 }],
+  });
+  assert.equal(loopbackDns.ok, false);
+});

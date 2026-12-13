@@ -1201,6 +1201,16 @@ export const HI0_STUDIO_KIT_JS = `/* Hi0 Studio Kit v2 — Declarative Shell, St
   }
 
   function mount(rootOrSelector, spec) {
+    // Support both canonical mount(rootOrSelector, spec) and single-object mount({ root, ...spec })
+    if (
+      spec === undefined &&
+      rootOrSelector &&
+      typeof rootOrSelector === 'object' &&
+      typeof rootOrSelector.appendChild !== 'function'
+    ) {
+      spec = rootOrSelector;
+      rootOrSelector = spec.root || '#app';
+    }
     var root = typeof rootOrSelector === 'string'
       ? document.querySelector(rootOrSelector)
       : (rootOrSelector || document.body);
@@ -1330,6 +1340,9 @@ export const HI0_STUDIO_KIT_JS = `/* Hi0 Studio Kit v2 — Declarative Shell, St
     }
 
     var stageCanvas = el('div', 'hi0-stage-canvas');
+    if (spec.stage && typeof spec.stage === 'object' && spec.stage.nodeType === 1) {
+      stageCanvas.appendChild(spec.stage);
+    }
     stage.appendChild(stageCanvas);
 
     var captionWrap = el('div', 'hi0-caption');
@@ -1877,6 +1890,16 @@ export const HI0_STUDIO_KIT_JS = `/* Hi0 Studio Kit v2 — Declarative Shell, St
         }
         if (typeof spec.onAction === 'function') {
           spec.onAction(act.id, Object.assign({}, state), api);
+        } else if (typeof act.onClick === 'function') {
+          Promise.resolve(act.onClick(Object.assign({}, state), api))
+            .then(function (res) {
+              if (res && typeof res === 'object' && res.status) {
+                api.setStatus(String(res.status), res.tone || 'ok');
+              }
+            })
+            .catch(function (err) {
+              api.setStatus(String((err && err.message) || err || 'Error'), 'err');
+            });
         }
       });
     }

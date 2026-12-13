@@ -1613,8 +1613,8 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
     } else if (originKind === 'portless_local' && req.headers.origin) {
       res.setHeader('Access-Control-Allow-Origin', req.headers.origin.trim());
       res.setHeader('Vary', 'Origin');
-    } else if (originKind === 'sandbox_null' && token) {
-      // Sandboxed Studio iframe (`Origin: null`) verified by valid 256-bit path token
+    } else if (originKind === 'sandbox_null' && (token || grant.token)) {
+      // Sandboxed Studio iframe or Portless Studio (`Origin: null` from CSP sandbox) verified by active grant
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Vary', 'Origin');
     }

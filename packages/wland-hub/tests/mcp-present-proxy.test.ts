@@ -15,6 +15,8 @@ import {
   McpPresentGrantStore,
 } from '../src/mcp-present.js';
 import { createHubServer } from '../src/server.js';
+import { HI0_STUDIO_KIT_JS } from '../src/studio-kit.js';
+import { HI0_PYTHON_STUDIO_SDK_SOURCE } from '../src/studio-sdk-runtime.js';
 
 function createLocalProxyTestHarness(options: {
   wsDir: string;
@@ -686,6 +688,118 @@ test('createHubServer end-to-end WebSocket upgrade passthrough over /api/mcp-app
     });
     assert.match(hubEcho, /HUB_ECHO:STUDIO_MSG/);
     assert.equal(lastUpstreamWsUrl, '/ws?channel=live');
+  } finally {
+    await hub.close();
+    backend.closeAllConnections?.();
+    await new Promise<void>((r) => backend.close(() => r()));
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('Portless *.hi0.localhost proxy sets CORS for Origin: null sandboxed iframes, and Studio Kit/SDK guard against mount & port-hijack bugs', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-portless-cors-'));
+  const backend = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ ok: true, items: 3 }));
+  });
+  await new Promise<void>((r) => backend.listen(0, '127.0.0.1', r));
+  const backendPort = (backend.address() as net.AddressInfo).port;
+
+  const devPortProxy = new DevPortProxyManager({
+    getLauncherPort: () => null,
+    getHubPort: () => 0,
+    openTunnel: async (guestPort: number) =>
+      new Promise((resolveTunnel, rejectTunnel) => {
+        const socket = net.createConnection({ host: '127.0.0.1', port: guestPort });
+        socket.once('connect', () => resolveTunnel({ socket, initialData: Buffer.alloc(0) }));
+        socket.once('error', rejectTunnel);
+      }),
+  });
+
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    workspaceDir: wsDir,
+    devPortProxy,
+    initialControlState: 'AGENT_CONTROL',
+  });
+  const hubPort = Number(new URL(hub.url).port);
+
+  try {
+    await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'cors-agent', displayName: 'CORS Agent' }),
+    });
+    const initRes = await fetch(`${hub.url}/mcp?user=cors-agent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          clientInfo: { name: 'antigravity' },
+          capabilities: { extensions: { [MCP_APP_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] } } },
+        },
+      }),
+    });
+    const sid = initRes.headers.get('mcp-session-id')!;
+
+    const presRes = await fetch(`${hub.url}/mcp?user=cors-agent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'hi0_present',
+          arguments: { title: 'Daily Digest', app: { port: backendPort, path: '/' } },
+        },
+      }),
+    });
+    const presBody = (await presRes.json()) as {
+      result: { structuredContent?: { openUrl?: string } };
+    };
+    const openUrl = presBody.result.structuredContent?.openUrl ?? '';
+    const slugHost = new URL(openUrl).host;
+    assert.ok(slugHost.includes('.hi0.localhost'));
+
+    const rawResp = await new Promise<string>((resolveHttp, rejectHttp) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: hubPort,
+          path: '/api/items',
+          method: 'GET',
+          headers: {
+            Host: slugHost,
+            Origin: 'null',
+          },
+        },
+        (res) => {
+          let body = '';
+          res.on('data', (c) => {
+            body += c.toString('utf8');
+          });
+          res.on('end', () => {
+            resolveHttp(`${res.statusCode}|${res.headers['access-control-allow-origin'] ?? ''}|${body}`);
+          });
+        },
+      );
+      req.on('error', rejectHttp);
+      req.end();
+    });
+    assert.match(rawResp, /^200\|\*\|/);
+    assert.match(rawResp, /"items":3/);
+
+    assert.ok(HI0_STUDIO_KIT_JS.includes("typeof rootOrSelector.appendChild !== 'function'"));
+    assert.ok(HI0_STUDIO_KIT_JS.includes("typeof act.onClick === 'function'"));
+    assert.ok(HI0_PYTHON_STUDIO_SDK_SOURCE.includes('/proc/net/tcp'));
+    assert.ok(HI0_PYTHON_STUDIO_SDK_SOURCE.includes('run_env["PORT"] = str(port_i)'));
+    assert.ok(HI0_PYTHON_STUDIO_SDK_SOURCE.includes('proc.poll() is None'));
   } finally {
     await hub.close();
     backend.closeAllConnections?.();
