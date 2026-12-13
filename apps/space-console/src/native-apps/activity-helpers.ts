@@ -1,4 +1,4 @@
-import type { LiveActivityEntry, LiveWorkspaceOutput } from '../AgentActivityDrawer';
+import type { LiveActivityEntry, LiveWorkspaceOutput } from '../types/activity';
 import { t } from '../i18n';
 import { classifyWorkspaceFile } from './file-types';
 

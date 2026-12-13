@@ -2206,20 +2206,37 @@ export async function createHubServer(options: HubServerOptions = {}) {
         }
       : undefined,
   });
+  const sanitizeViewerText = (raw: string | undefined): string => {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) return '';
+    if (/^(?:ui_act|ui_observe|ui_screenshot|shell_exec|hi0_execute|hi0_search)\b/i.test(trimmed)) {
+      return '';
+    }
+    return trimmed;
+  };
   const toViewerActivitySummary = (ent: ActivityEntry): ViewerActivitySummary => {
     const rawCode = (ent.code || ent.command || ent.inputPreview || '').trim();
-    const codeLines = rawCode ? rawCode.split('\n').slice(0, 6).join('\n').slice(0, 320) : undefined;
+    const codeLines =
+      rawCode && !rawCode.startsWith('{')
+        ? rawCode.split('\n').slice(0, 8).join('\n').slice(0, 420)
+        : undefined;
     const rawOut = (ent.outputTail || ent.resultPreview || ent.errorMessage || '').trim();
-    const outLines = rawOut ? rawOut.split('\n').slice(-7).join('\n').slice(-420) : undefined;
+    const outLines =
+      rawOut && !rawOut.startsWith('{')
+        ? rawOut.split('\n').slice(-10).join('\n').slice(-640)
+        : undefined;
     const delivered = ent.deliveredOutputs;
+    const cleanPhase = sanitizeViewerText(ent.phaseTitle);
+    const cleanSummary = sanitizeViewerText(ent.summary);
     return {
       actionId: ent.actionId,
       agentName: (ent.userDisplayName || ent.client || 'Agent').slice(0, 40),
       ...(ent.userColor ? { agentColor: ent.userColor } : {}),
       tool: ent.tool,
       status: ent.status,
-      ...(ent.phaseTitle ? { phase: ent.phaseTitle.slice(0, 80) } : {}),
-      summary: (ent.summary || ent.tool).slice(0, 120),
+      ...(cleanPhase ? { phase: cleanPhase.slice(0, 80) } : {}),
+      summary: (cleanPhase || cleanSummary || '').slice(0, 120),
       ...(ent.language ? { language: ent.language } : {}),
       ...(codeLines ? { codePreview: codeLines } : {}),
       ...(outLines ? { outputTail: outLines } : {}),
@@ -2237,14 +2254,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getHttpOrigin: getMcpAppHttpOrigin,
     getActivePhase: () => {
       const running = activityLog.find((ent) => ent.status === 'running');
-      return running?.phaseTitle || running?.summary || running?.tool || null;
+      if (!running) return null;
+      return sanitizeViewerText(running.phaseTitle) || sanitizeViewerText(running.summary) || null;
     },
     getActivitySnapshot: () => {
-      const visible = activityLog.filter((ent) => ent.tier !== 'T0' || ent.tool === 'hi0_present');
+      const visible = activityLog.filter(
+        (ent) => ent.tier !== 'T0' && ent.tool !== 'hi0_present',
+      );
       const running = visible.find((ent) => ent.status === 'running') ?? null;
       return {
         liveActivity: running ? toViewerActivitySummary(running) : null,
-        recentActivities: visible.slice(0, 4).map(toViewerActivitySummary),
+        recentActivities: [],
       };
     },
     performHumanTakeover,

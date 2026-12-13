@@ -81,6 +81,7 @@ export interface RuntimeHighlightPayload {
   to?: ActivityHighlightPoint;
   points?: ActivityHighlightPoint[];
   durationMs?: number;
+  label?: string;
 }
 
 function sampleStrokeHighlightPoints(
@@ -3081,13 +3082,29 @@ export function createMcpRuntime(options: {
           windowKey?: string;
           offsetX?: number;
           offsetY?: number;
+          fallbackCenter?: { x: number; y: number };
+          labelOverride?: string;
         }) => {
-          if (highlightEmitted || cx === undefined || cy === undefined) return;
+          const baseX = cx ?? opts?.fallbackCenter?.x;
+          const baseY = cy ?? opts?.fallbackCenter?.y;
+          if (highlightEmitted || baseX === undefined || baseY === undefined) return;
           highlightEmitted = true;
-          const hx = cx + (opts?.offsetX ?? 0);
-          const hy = cy + (opts?.offsetY ?? 0);
+          const hx = baseX + (opts?.offsetX ?? 0);
+          const hy = baseY + (opts?.offsetY ?? 0);
           const hw = resolvedNode?.width && resolvedNode.width > 8 ? resolvedNode.width : 44;
           const hh = resolvedNode?.height && resolvedNode.height > 8 ? resolvedNode.height : 32;
+          const nodeName = resolvedNode?.name?.trim().slice(0, 48);
+          const derivedLabel =
+            opts?.labelOverride ||
+            (nodeName
+              ? action === 'fill' || action === 'type'
+                ? `Typing into ${nodeName}`
+                : action === 'hover'
+                  ? `Hovering ${nodeName}`
+                  : `Clicking ${nodeName}`
+              : action === 'scroll'
+                ? (typeof input.deltaY === 'number' && input.deltaY < 0 ? 'Scrolling up' : 'Scrolling down')
+                : undefined);
           hooks?.onHighlight?.({
             x: Math.max(0, Math.round(hx - hw / 2)),
             y: Math.max(0, Math.round(hy - hh / 2)),
@@ -3096,6 +3113,7 @@ export function createMcpRuntime(options: {
             ...(opts?.windowKey ? { windowKey: opts.windowKey } : {}),
             kind: opts?.kindOverride ?? (action === 'click' || action === 'dblclick' ? 'click' : 'element'),
             to: { x: Math.round(hx), y: Math.round(hy) },
+            ...(derivedLabel ? { label: derivedLabel } : {}),
           });
         };
 
@@ -3357,8 +3375,15 @@ export function createMcpRuntime(options: {
             }
           }
           emitActHighlight({
-            kindOverride: action === 'hover' ? 'move' : undefined,
+            kindOverride: action === 'hover' || action === 'scroll' ? 'move' : undefined,
             windowKey: targetWin?.key,
+            fallbackCenter:
+              action === 'scroll' && targetWin
+                ? {
+                    x: Math.round(targetWin.x + targetWin.width * 0.5),
+                    y: Math.round(targetWin.y + targetWin.height * 0.5),
+                  }
+                : undefined,
           });
           const windowsBefore = shadow.windows();
 
@@ -3443,10 +3468,17 @@ export function createMcpRuntime(options: {
           win: matchedActWin,
         });
         emitActHighlight({
-          kindOverride: action === 'hover' ? 'move' : undefined,
+          kindOverride: action === 'hover' || action === 'scroll' ? 'move' : undefined,
           windowKey: cdpActWin?.key,
           offsetX: cdpActWin?.x ?? 0,
           offsetY: cdpActWin?.y ?? 0,
+          fallbackCenter:
+            action === 'scroll'
+              ? {
+                  x: cdpActWin ? Math.round(cdpActWin.width * 0.5) : 560,
+                  y: cdpActWin ? Math.round(cdpActWin.height * 0.5) : 340,
+                }
+              : undefined,
         });
         const before =
           input.returnDelta !== false

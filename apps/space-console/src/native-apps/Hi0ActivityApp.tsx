@@ -17,7 +17,7 @@ import type {
   LiveActivityHierarchy,
   LiveTracePhase,
   LiveWorkspaceOutput,
-} from '../AgentActivityDrawer';
+} from '../types/activity';
 import type { RuntimeGpuInfo, RuntimeResourcesInfo } from '../chat/SettingsModal';
 import { McpSettingsSection } from '../chat/McpSettingsSection';
 import { ResourcesSettingsSection } from '../chat/ResourcesSettingsSection';
@@ -28,7 +28,7 @@ import {
   PixelStatusMatrix,
   RollingNumber,
   resolvePixelVariantForPhase,
-} from '../components/MotionPrimitives';
+} from '../agent-island';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { formatMcpToolName, formatTracePhaseTitle } from '../lib/trace-i18n';

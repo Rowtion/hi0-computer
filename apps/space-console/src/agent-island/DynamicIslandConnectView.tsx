@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Bot, Check, ChevronLeft, Copy, LoaderCircle, Plus, X } from 'lucide-react';
-import { Hi0Wordmark } from './Hi0BootLogo';
+import { Hi0Wordmark } from '../components/Hi0BootLogo';
 import { useI18n } from '../i18n';
 import {
   BUILTIN_AGENT_META,

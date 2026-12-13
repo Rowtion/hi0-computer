@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { LiveActivityHighlight } from '../AgentActivityDrawer';
+import type { LiveActivityHighlight } from '../types/activity';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
 

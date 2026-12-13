@@ -3,7 +3,7 @@ import type {
   LiveActivityEntry,
   LiveActivityHierarchy,
   LiveWorkspaceOutput,
-} from '../AgentActivityDrawer';
+} from '../types/activity';
 import { AppIcon } from '../AppIcon';
 import type { GuestAppInfo } from '../app-catalog';
 import type { RuntimeGpuInfo, RuntimeResourcesInfo } from '../chat/SettingsModal';

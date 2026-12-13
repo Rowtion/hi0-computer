@@ -1073,8 +1073,12 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
     let focusCandidateId: string | null = null;
     let focusCandidateSince = 0;
     let lastReconnectAttemptAt = 0;
+    let lastFrameSentAt = 0;
+    let commitPumpTimer: ReturnType<typeof setTimeout> | null = null;
     let pumping = false;
+    let pendingCommitWhilePumping = false;
     let closed = false;
+    const MIN_FRAME_INTERVAL_MS = 28;
 
     const sendJsonMsg = (obj: Record<string, unknown>) => {
       if (closed || ws.readyState !== ws.OPEN) return;
@@ -1162,6 +1166,7 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
           });
           if (!closed && ws.readyState === ws.OPEN) {
             lastFrameSig = frameSig;
+            lastFrameSentAt = Date.now();
             if (captured) {
               sendJsonMsg({
                 type: 'frame_meta',
@@ -1180,8 +1185,40 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
         }
       } finally {
         pumping = false;
+        if (pendingCommitWhilePumping && !closed) {
+          pendingCommitWhilePumping = false;
+          scheduleCommitPump();
+        }
       }
     };
+
+    const scheduleCommitPump = () => {
+      if (closed || ws.readyState !== ws.OPEN) return;
+      if (pumping) {
+        pendingCommitWhilePumping = true;
+        return;
+      }
+      const elapsed = Date.now() - lastFrameSentAt;
+      if (elapsed >= MIN_FRAME_INTERVAL_MS) {
+        if (commitPumpTimer) {
+          clearTimeout(commitPumpTimer);
+          commitPumpTimer = null;
+        }
+        void pumpTick(false);
+        return;
+      }
+      if (!commitPumpTimer) {
+        commitPumpTimer = setTimeout(() => {
+          commitPumpTimer = null;
+          void pumpTick(false);
+        }, MIN_FRAME_INTERVAL_MS - elapsed);
+        commitPumpTimer.unref?.();
+      }
+    };
+
+    const unsubscribeCommit = deps.shadow?.onCommit?.(() => {
+      scheduleCommitPump();
+    });
 
     void (async () => {
       if (deps.shadow && !deps.shadow.isConnected()) {
@@ -1192,9 +1229,10 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
       await pumpTick(true);
     })();
 
+    // Fallback heartbeat for activity/window state sync and reconnect checks (commits push immediately!)
     const interval = setInterval(() => {
       void pumpTick(false);
-    }, 33);
+    }, 180);
     interval.unref?.();
 
     let wsTaskChain: Promise<void> = Promise.resolve();
@@ -1264,6 +1302,11 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
       closed = true;
       activeSockets.delete(ws);
       clearInterval(interval);
+      if (commitPumpTimer) {
+        clearTimeout(commitPumpTimer);
+        commitPumpTimer = null;
+      }
+      unsubscribeCommit?.();
     };
     ws.on('close', cleanup);
     ws.on('error', cleanup);

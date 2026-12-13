@@ -167,6 +167,7 @@ test('DisplayMux serves two concurrent viewers over one upstream without takenOv
   const mux = new DisplayMux({
     upstreamWsUrl: `ws://127.0.0.1:${upPort}/ws`,
     canForwardInput: () => true,
+    deferredShadowAckDeadlineMs: 500,
   });
 
   const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
@@ -270,6 +271,7 @@ test('DisplayMux isolates per-viewer bounds and replays active viewer bounds bef
   const mux = new DisplayMux({
     upstreamWsUrl: `ws://127.0.0.1:${upPort}/ws`,
     canForwardInput: () => true,
+    deferredShadowAckDeadlineMs: 500,
   });
 
   const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
@@ -504,6 +506,7 @@ test('DisplayMux paces FRAME_ACK off real UI viewers so shadow viewer cannot flo
   const mux = new DisplayMux({
     upstreamWsUrl: `ws://127.0.0.1:${upPort}/ws`,
     canForwardInput: () => true,
+    deferredShadowAckDeadlineMs: 500,
   });
 
   const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
@@ -619,6 +622,91 @@ test('DisplayMux allows wland CALL 41 (set_keymap) in read-only mode while strip
     assert.deepEqual(receivedOps, [41, 39, 35], 'Interactive mode must forward all viewer CALL opcodes');
   } finally {
     viewer.close();
+    mux.close();
+    await new Promise<void>((r) => frontWss.close(() => r()));
+    await new Promise<void>((r) => mockUpstream.close(() => r()));
+  }
+});
+
+test('DisplayMux releases deferred shadow FRAME_ACK immediately when a real viewer suspends (op=5) and on occluded watchdog deadline', async () => {
+  const upstreamAcks: Array<{ conn: number; serial: number }> = [];
+  const upstreamSuspendOps: number[] = [];
+
+  const mockUpstream = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => mockUpstream.once('listening', r));
+  const upPort = (mockUpstream.address() as { port: number }).port;
+
+  mockUpstream.on('connection', (ws) => {
+    ws.on('message', (data) => {
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      for (const f of splitStreamV2Frames(buf)) {
+        if (f[0] === FRAME_CALL && f.readUInt16LE(1) === 1) {
+          ws.send(encodeEvent(13), { binary: true });
+        } else if (f[0] === FRAME_CALL && f.readUInt16LE(1) === 5 && f.length >= 11) {
+          upstreamSuspendOps.push(f.readUInt32LE(7));
+        } else if (f[0] === FRAME_ACK && f.length >= 9) {
+          upstreamAcks.push({ conn: f.readUInt32LE(1), serial: f.readUInt32LE(5) });
+        }
+      }
+    });
+  });
+
+  const mux = new DisplayMux({
+    upstreamWsUrl: `ws://127.0.0.1:${upPort}/ws`,
+    canForwardInput: () => true,
+    deferredShadowAckDeadlineMs: 30,
+  });
+
+  const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => frontWss.once('listening', r));
+  const frontPort = (frontWss.address() as { port: number }).port;
+  frontWss.on('connection', (ws, req) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    mux.attachViewer(ws, u.searchParams.get('clientId') ?? 'local-console');
+  });
+
+  const connectAndSync = (clientId: string) =>
+    new Promise<WebSocket>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${frontPort}/ws/display?clientId=${clientId}`);
+      ws.on('open', () => ws.send(encodeCall(1, Buffer.alloc(12)), { binary: true }));
+      ws.on('message', (d) => {
+        const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+        if (splitStreamV2Frames(b).some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13)) {
+          resolve(ws);
+        }
+      });
+    });
+
+  const encodeSuspend = (flag: number) => {
+    const p = Buffer.alloc(4);
+    p.writeUInt32LE(flag, 0);
+    return encodeCall(5, p);
+  };
+
+  let humanWs: WebSocket | null = null;
+  let shadowWs: WebSocket | null = null;
+  try {
+    humanWs = await connectAndSync('local-console');
+    shadowWs = await connectAndSync('__hi0_shadow__');
+
+    // 1. Occluded real viewer (neither suspends nor ACKs): watchdog deadline flushes shadow ACK
+    const t0 = Date.now();
+    shadowWs.send(encodeAck(7, 200), { binary: true });
+    await waitForCondition(() => upstreamAcks.some((a) => a.serial === 200), 500);
+    assert.ok(Date.now() - t0 >= 20, 'Watchdog should allow foreground window a brief pacing window before flushing');
+
+    // 2. Hidden/suspended real viewer (op=5 suspend=1): shadow ACK flushes immediately & upstream is NOT suspended
+    humanWs.send(encodeSuspend(1), { binary: true });
+    shadowWs.send(encodeAck(7, 201), { binary: true });
+    await waitForCondition(() => upstreamAcks.some((a) => a.serial === 201), 500);
+    assert.deepEqual(upstreamSuspendOps, [], 'Background tab suspend must never suspend shared upstream');
+
+    // Subsequent shadow ACKs pass through immediately while real viewer stays suspended
+    shadowWs.send(encodeAck(7, 202), { binary: true });
+    await waitForCondition(() => upstreamAcks.some((a) => a.serial === 202), 500);
+  } finally {
+    humanWs?.close();
+    shadowWs?.close();
     mux.close();
     await new Promise<void>((r) => frontWss.close(() => r()));
     await new Promise<void>((r) => mockUpstream.close(() => r()));

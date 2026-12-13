@@ -15,7 +15,7 @@ import {
 } from 'wland/client';
 import wasmUrl from 'wland/wland.wasm?url';
 import type { ControlState } from '@hi0/protocol';
-import type { LiveActivityHighlight } from './AgentActivityDrawer';
+import type { LiveActivityHighlight } from './types/activity';
 import { AgentPointerOverlay } from './components/AgentPointerOverlay';
 import { renderFirstPartyTitlebarIconSvg } from './AppIcon';
 import {

@@ -44,12 +44,15 @@ import {
 } from './AppIcon';
 import {
   AgentActivityDrawer,
-  type BlockedAgentNotice,
-  type LiveActivityEntry,
-  type LiveActivityHierarchy,
-  type LiveActivityHighlight,
-  type LiveWorkspaceOutput,
-} from './AgentActivityDrawer';
+  type IslandCustomAgentUser,
+} from './agent-island';
+import type {
+  BlockedAgentNotice,
+  LiveActivityEntry,
+  LiveActivityHierarchy,
+  LiveActivityHighlight,
+  LiveWorkspaceOutput,
+} from './types/activity';
 import {
   SystemContextMenu,
   type ContextMenuEntry,
@@ -67,7 +70,6 @@ import {
 import { classifyWorkspaceFile } from './native-apps/file-types';
 import type { ThemePreference } from './onboarding/Hi0Onboarding';
 import type { HostMcpClientStatus } from './onboarding/ai-agents';
-import type { IslandCustomAgentUser } from './components/DynamicIslandConnectView';
 
 const SettingsModal = lazy(() =>
   import('./chat/SettingsModal').then((m) => ({ default: m.SettingsModal })),

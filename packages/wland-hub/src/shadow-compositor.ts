@@ -385,6 +385,7 @@ export class ShadowCompositor {
   private lastCommitAt = 0;
   private commitSeq = 0;
   private commitWaiters = new Set<() => void>();
+  private commitListeners = new Set<(seq: number) => void>();
   private windowChangeWaiters = new Set<() => void>();
   private previewCache: { seq: number; at: number; png: Buffer } | null = null;
   private windowPreviewCache = new Map<string, { seq: number; at: number; png: Buffer }>();
@@ -518,6 +519,17 @@ export class ShadowCompositor {
 
   getCommitSeq(): number {
     return this.commitSeq;
+  }
+
+  /**
+   * Subscribe to Wayland surface commits for event-driven MCP live viewer streaming.
+   * Returns an unsubscribe function.
+   */
+  onCommit(listener: (seq: number) => void): () => void {
+    this.commitListeners.add(listener);
+    return () => {
+      this.commitListeners.delete(listener);
+    };
   }
 
   private windowCropScratch: Uint8Array<ArrayBuffer> | null = null;
@@ -829,6 +841,15 @@ export class ShadowCompositor {
                 const list = Array.from(this.commitWaiters);
                 this.commitWaiters.clear();
                 for (const wake of list) wake();
+              }
+              if (this.commitListeners.size > 0) {
+                for (const listener of this.commitListeners) {
+                  try {
+                    listener(this.commitSeq);
+                  } catch {
+                    // Never allow a viewer callback to break the compositor loop
+                  }
+                }
               }
             } else if (ev.type === 'close') {
               this.synced = false;

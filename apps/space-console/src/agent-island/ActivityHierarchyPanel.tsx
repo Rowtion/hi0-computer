@@ -11,7 +11,7 @@ import type {
   LiveActivityEntry,
   LiveActivityHierarchy,
   LiveTracePhase,
-} from '../AgentActivityDrawer';
+} from '../types/activity';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { formatMcpToolName, formatTracePhaseTitle } from '../lib/trace-i18n';

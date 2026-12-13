@@ -16,6 +16,7 @@ import {
   MCP_APP_EXTENSION_ID,
   MCP_APP_MIME_TYPE,
   McpViewerGrantStore,
+  readHi0McpAppResourceByUri,
 } from '../src/mcp-app.js';
 import {
   createMcpPresentController,
@@ -1464,6 +1465,116 @@ test('Live Desktop side pane: named AI cursor streaming, headless activity conso
 
     const humanSnap = await liveCtrl.buildStateSnapshot();
     assert.equal(humanSnap.cursor, null);
+  } finally {
+    client.close();
+    liveCtrl.closeAll();
+    wss.close();
+    await new Promise<void>((r) => wsServer.close(() => r()));
+  }
+});
+
+test('MCP App live viewer pushes frames immediately via ShadowCompositor.onCommit and renders screen-bound intent pill without stale debug card', async () => {
+  const arbiter = new InputArbiter('AGENT_CONTROL');
+  const grantStore = new McpViewerGrantStore();
+  let commitSeq = 1;
+  const commitListeners = new Set<(seq: number) => void>();
+
+  const fakeShadow = {
+    isConnected: () => true,
+    ensureConnected: async () => undefined,
+    getViewport: () => ({ width: 1280, height: 800 }),
+    getCommitSeq: () => commitSeq,
+    onCommit: (fn: (seq: number) => void) => {
+      commitListeners.add(fn);
+      return () => {
+        commitListeners.delete(fn);
+      };
+    },
+    getStageSnapshot: () => ({
+      viewport: { width: 1280, height: 800 },
+      focusedKey: 'win-browser',
+      commitSeq,
+      windows: [
+        {
+          key: 'win-browser',
+          appId: 'chromium',
+          title: 'GitHub Trending',
+          x: 0,
+          y: 0,
+          width: 1280,
+          height: 800,
+          focused: true,
+          minimized: false,
+          maximized: true,
+          order: 0,
+          commitSeq,
+        },
+      ],
+    }),
+    captureActiveWindowJpegAsync: async () => ({
+      data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+      width: 1280,
+      height: 800,
+      offsetX: 0,
+      offsetY: 0,
+      windowId: 'win-browser',
+      title: 'GitHub Trending',
+      appId: 'chromium',
+      commitSeq,
+    }),
+    pointerAction: async () => ({ ok: true }),
+    typeText: async () => ({ ok: true }),
+    windowAction: async () => ({ ok: true }),
+  };
+
+  const liveCtrl = createMcpAppLiveController({
+    arbiter,
+    shadow: fakeShadow as unknown as ShadowCompositor,
+    grantStore,
+    getHttpOrigin: () => 'http://127.0.0.1:17799',
+    getActivePhase: () => 'Browsing GitHub Trending',
+    performHumanTakeover: (clientId, locked) => arbiter.takeover(clientId, { locked: locked ?? true }),
+    performHumanHandback: async (clientId) => {
+      arbiter.handback(clientId);
+      return { clipboardCleared: true };
+    },
+  });
+
+  const wsServer = createServer();
+  const { WebSocketServer } = await import('ws');
+  const wss = new WebSocketServer({ server: wsServer });
+  wss.on('connection', (sock, req) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const grant = grantStore.validate(u.searchParams.get('token') ?? undefined);
+    if (!grant) {
+      sock.close(1008, 'Forbidden');
+      return;
+    }
+    liveCtrl.attachWebSocket(sock, grant);
+  });
+  await new Promise<void>((r) => wsServer.listen(0, '127.0.0.1', () => r()));
+  const wsPort = (wsServer.address() as net.AddressInfo).port;
+
+  const grant = grantStore.issue('sess-commit', 'antigravity-user');
+  const client = await connectWs(`ws://127.0.0.1:${wsPort}/ws/mcp-viewer?token=${grant.token}`);
+  try {
+    // Wait for initial frame_meta (commitSeq=1)
+    await client.nextJson((m) => m.type === 'frame_meta' && m.commitSeq === 1);
+    assert.equal(commitListeners.size, 1, 'Live WS viewer must subscribe to ShadowCompositor.onCommit');
+
+    // Wait past MIN_FRAME_INTERVAL_MS then emit commit=2 and confirm immediate push (<100ms, beating 180ms heartbeat!)
+    await new Promise((r) => setTimeout(r, 35));
+    const t0 = Date.now();
+    commitSeq = 2;
+    for (const fn of commitListeners) fn(commitSeq);
+    await client.nextJson((m) => m.type === 'frame_meta' && m.commitSeq === 2);
+    assert.ok(Date.now() - t0 < 120, 'Commit event must push frame immediately instead of waiting for heartbeat');
+
+    const res = readHi0McpAppResourceByUri(HI0_MCP_APP_RESOURCE_URI, 'http://127.0.0.1:17799');
+    const html = res?.contents?.[0]?.text ?? '';
+    assert.ok(html.includes('id="screen-intent"'), 'Live desktop UI must include screen-bound intent pill');
+    assert.ok(html.includes('id="live-console"'), 'Live desktop UI must include active live console viewport');
+    assert.ok(!html.includes('id="activity-card"'), 'Live desktop UI must remove stale debug activity-card');
   } finally {
     client.close();
     liveCtrl.closeAll();

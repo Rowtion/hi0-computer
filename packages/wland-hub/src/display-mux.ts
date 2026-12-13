@@ -269,6 +269,8 @@ interface ViewerRecord {
   clientId: string;
   ws: WebSocket;
   syncedSent: boolean;
+  /** True when the viewer sent wland set_suspended(1) (e.g. hidden tab or backgrounded Hi0.app). */
+  suspended: boolean;
   /** True only if this viewer was attached before any upstream frames were ingested. */
   receivesInitialStream: boolean;
   lastDprFrame?: Buffer;
@@ -281,6 +283,11 @@ export interface DisplayMuxOptions {
   canForwardInput: (clientId: string) => boolean;
   createUpstream?: (url: string) => WebSocket;
   log?: (msg: string) => void;
+  /**
+   * Max ms to hold a ShadowCompositor FRAME_ACK waiting for a real UI viewer before flushing it.
+   * Prevents occluded/App-Napped macOS WKWebView tabs from throttling Wayland to <1 FPS (default 35ms).
+   */
+  deferredShadowAckDeadlineMs?: number;
 }
 
 export class DisplayMux {
@@ -288,6 +295,7 @@ export class DisplayMux {
   private readonly canForwardInput: (clientId: string) => boolean;
   private readonly createUpstream: (url: string) => WebSocket;
   private readonly log: (msg: string) => void;
+  private readonly deferredShadowAckDeadlineMs: number;
 
   private upstream: WebSocket | null = null;
   private upstreamInitSent = false;
@@ -298,6 +306,7 @@ export class DisplayMux {
   private activeViewportViewerId: number | null = null;
   private ackedSerials = new Set<string>();
   private deferredShadowAcks = new Map<string, Buffer>();
+  private deferredShadowAckTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private pendingBackpressureAcks: Array<{ timer: ReturnType<typeof setTimeout>; viewerId: number }> = [];
   private nextViewerId = 1;
   private closing = false;
@@ -307,6 +316,11 @@ export class DisplayMux {
     this.canForwardInput = options.canForwardInput;
     this.createUpstream = options.createUpstream ?? ((url) => new WebSocket(url));
     this.log = options.log ?? (() => {});
+    this.deferredShadowAckDeadlineMs =
+      typeof options.deferredShadowAckDeadlineMs === 'number' &&
+      Number.isFinite(options.deferredShadowAckDeadlineMs)
+        ? Math.max(0, Math.round(options.deferredShadowAckDeadlineMs))
+        : 45;
   }
 
   viewerCount(): number {
@@ -328,6 +342,7 @@ export class DisplayMux {
       clientId,
       ws,
       syncedSent: false,
+      suspended: false,
       receivesInitialStream: !this.upstreamFramesReceived && !this.ledger.isSynced(),
     };
     this.viewers.set(viewer.id, viewer);
@@ -385,16 +400,33 @@ export class DisplayMux {
 
   private hasSyncedRealViewer(): boolean {
     for (const v of this.viewers.values()) {
-      if (!this.isShadowViewer(v.clientId) && v.syncedSent && v.ws.readyState === WebSocket.OPEN) {
+      if (
+        !this.isShadowViewer(v.clientId) &&
+        v.syncedSent &&
+        !v.suspended &&
+        v.ws.readyState === WebSocket.OPEN
+      ) {
         return true;
       }
     }
     return false;
   }
 
+  private clearDeferredShadowAckTimers(): void {
+    for (const timer of this.deferredShadowAckTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.deferredShadowAckTimers.clear();
+  }
+
   private markAcked(key: string): void {
     this.ackedSerials.add(key);
     this.deferredShadowAcks.delete(key);
+    const timer = this.deferredShadowAckTimers.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      this.deferredShadowAckTimers.delete(key);
+    }
     if (this.ackedSerials.size > 4096) {
       const oldest = this.ackedSerials.values().next().value;
       if (oldest) this.ackedSerials.delete(oldest);
@@ -409,9 +441,24 @@ export class DisplayMux {
       out.push(frame);
     }
     this.deferredShadowAcks.clear();
+    this.clearDeferredShadowAckTimers();
     if (out.length > 0) {
       this.sendToUpstream(out.length === 1 ? out[0] : Buffer.concat(out));
     }
+  }
+
+  private scheduleDeferredShadowAckFallback(key: string): void {
+    if (this.deferredShadowAckDeadlineMs <= 0 || this.deferredShadowAckTimers.has(key)) return;
+    const timer = setTimeout(() => {
+      this.deferredShadowAckTimers.delete(key);
+      if (this.closing || !this.upstream || this.ackedSerials.has(key)) return;
+      const frame = this.deferredShadowAcks.get(key);
+      if (!frame) return;
+      this.markAcked(key);
+      this.sendToUpstream(frame);
+    }, this.deferredShadowAckDeadlineMs);
+    timer.unref?.();
+    this.deferredShadowAckTimers.set(key, timer);
   }
 
   private clearBackpressureTimersForViewer(viewerId?: number): void {
@@ -517,6 +564,7 @@ export class DisplayMux {
     this.pendingUpstream = [];
     this.ackedSerials.clear();
     this.deferredShadowAcks.clear();
+    this.clearDeferredShadowAckTimers();
     this.clearBackpressureTimersForViewer();
 
     const up = this.createUpstream(this.upstreamWsUrl);
@@ -595,6 +643,7 @@ export class DisplayMux {
     this.activeViewportViewerId = null;
     this.ackedSerials.clear();
     this.deferredShadowAcks.clear();
+    this.clearDeferredShadowAckTimers();
     this.clearBackpressureTimersForViewer();
     this.ledger.reset();
     if (up) {
@@ -629,13 +678,22 @@ export class DisplayMux {
       if (t === FRAME_ACK && frame.length >= 9) {
         const key = `${frame.readUInt32LE(1)}:${frame.readUInt32LE(5)}`;
         if (this.ackedSerials.has(key)) continue;
-        // Never let the headless shadow viewer short-circuit frame pacing while a real UI viewer is attached
+        // Never let the headless shadow viewer short-circuit active foreground 60-120 FPS pacing,
+        // but always enforce a short deadline so occluded/App-Napped background tabs cannot stall Wayland.
         if (this.isShadowViewer(viewer.clientId) && this.hasSyncedRealViewer()) {
           if (!this.deferredShadowAcks.has(key)) {
             this.deferredShadowAcks.set(key, Buffer.from(frame));
+            this.scheduleDeferredShadowAckFallback(key);
             if (this.deferredShadowAcks.size > MAX_DEFERRED_SHADOW_ACKS) {
               const oldest = this.deferredShadowAcks.keys().next().value;
-              if (oldest) this.deferredShadowAcks.delete(oldest);
+              if (oldest) {
+                this.deferredShadowAcks.delete(oldest);
+                const t = this.deferredShadowAckTimers.get(oldest);
+                if (t) {
+                  clearTimeout(t);
+                  this.deferredShadowAckTimers.delete(oldest);
+                }
+              }
             }
           }
           continue;
@@ -669,9 +727,17 @@ export class DisplayMux {
           continue;
         }
 
-        // Prevent a background/hidden tab from suspending the shared upstream when other viewers are open
-        if (op === 5 && frame.length >= 11 && frame.readUInt32LE(7) !== 0 && this.viewers.size > 1) {
-          continue;
+        // Track per-viewer suspend state and prevent a background/hidden tab from suspending
+        // the shared upstream or holding ShadowCompositor ACKs hostage while other viewers are open.
+        if (op === 5 && frame.length >= 11) {
+          const isSuspended = frame.readUInt32LE(7) !== 0;
+          viewer.suspended = isSuspended;
+          if (isSuspended && !this.hasSyncedRealViewer() && this.deferredShadowAcks.size > 0) {
+            this.flushDeferredShadowAcks();
+          }
+          if (isSuspended && this.viewers.size > 1) {
+            continue;
+          }
         }
 
         // Cache per-viewer DPR/desktop-size/work-area bounds so secondary or narrow tabs

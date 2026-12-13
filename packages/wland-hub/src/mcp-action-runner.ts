@@ -1293,8 +1293,14 @@ export function createMcpActionRunner(deps: {
             deps.shellRuns.finishRun(jobId, info);
           },
           onHighlight: (rect) => {
-            const hl = { ...rect, space: 'viewport_logical' as const };
+            const { label: rectLabel, ...rectGeom } = rect;
+            const hl = { ...rectGeom, space: 'viewport_logical' as const };
             entry.highlight = hl;
+            const rawCursorLabel = (entry.phaseTitle || rectLabel || summary || '').trim();
+            const safeCursorLabel =
+              rawCursorLabel && !rawCursorLabel.startsWith('{') && !rawCursorLabel.startsWith('[')
+                ? rawCursorLabel
+                : rectLabel || '';
             deps.onAgentCursor?.({
               x: hl.x,
               y: hl.y,
@@ -1306,7 +1312,7 @@ export function createMcpActionRunner(deps: {
               windowKey: hl.windowKey,
               agentName: osUser.displayName || client,
               agentColor: osUser.color,
-              label: entry.phaseTitle || summary || tool,
+              label: safeCursorLabel,
             });
             deps.broadcastControlEvent({
               type: 'action.intent',

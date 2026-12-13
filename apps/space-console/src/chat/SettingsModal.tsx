@@ -23,7 +23,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { Badge, Button } from '../ui';
 import { Hi0Wordmark } from '../components/Hi0BootLogo';
-import { RollingNumber } from '../components/MotionPrimitives';
+import { RollingNumber } from '../agent-island';
 import {
   formatUpdateSpeed,
   openUpdateExternalUrl,

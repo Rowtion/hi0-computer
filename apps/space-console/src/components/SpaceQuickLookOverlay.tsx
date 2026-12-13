@@ -13,7 +13,7 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import type { LiveWorkspaceOutput } from '../AgentActivityDrawer';
+import type { LiveWorkspaceOutput } from '../types/activity';
 import { openInFinder } from '../chat/space-types';
 import { useI18n } from '../i18n';
 import { detectClientHostOs } from '../lib/host-platform';

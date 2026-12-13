@@ -112,13 +112,18 @@ const elCursorAction = document.getElementById('agent-cursor-action') as HTMLSpa
 const elEmpty = document.getElementById('empty-state') as HTMLDivElement;
 const elIdleBadge = document.getElementById('idle-badge') as HTMLDivElement;
 const elEmptyLabel = document.getElementById('empty-label') as HTMLSpanElement;
-const elActCard = document.getElementById('activity-card') as HTMLDivElement;
-const elActDot = document.getElementById('act-dot') as HTMLSpanElement;
-const elActAgent = document.getElementById('act-agent') as HTMLSpanElement;
-const elActPhase = document.getElementById('act-phase') as HTMLSpanElement;
-const elActMeta = document.getElementById('act-meta') as HTMLSpanElement;
-const elActStream = document.getElementById('act-stream') as HTMLPreElement;
-const elActSteps = document.getElementById('act-steps') as HTMLDivElement;
+const elScreenIntent = document.getElementById('screen-intent') as HTMLDivElement;
+const elScreenIntentDot = document.getElementById('screen-intent-dot') as HTMLSpanElement;
+const elScreenIntentAgent = document.getElementById('screen-intent-agent') as HTMLSpanElement;
+const elScreenIntentSep = document.getElementById('screen-intent-sep') as HTMLSpanElement;
+const elScreenIntentText = document.getElementById('screen-intent-text') as HTMLSpanElement;
+const elScreenIntentTime = document.getElementById('screen-intent-time') as HTMLSpanElement;
+const elLiveConsole = document.getElementById('live-console') as HTMLDivElement;
+const elConsoleDot = document.getElementById('console-dot') as HTMLSpanElement;
+const elConsoleAgent = document.getElementById('console-agent') as HTMLSpanElement;
+const elConsolePhase = document.getElementById('console-phase') as HTMLSpanElement;
+const elConsoleMeta = document.getElementById('console-meta') as HTMLSpanElement;
+const elConsoleStream = document.getElementById('console-stream') as HTMLPreElement;
 const elHandoffBar = document.getElementById('handoff-bar') as HTMLDivElement;
 const elHandoffReason = document.getElementById('handoff-reason') as HTMLSpanElement;
 const elBtnHandoffDone = document.getElementById('btn-handoff-done') as HTMLButtonElement;
@@ -174,7 +179,9 @@ document.documentElement.dataset.hi0Theme = currentTheme;
 let activeCursor: AgentCursorPayload | null = null;
 let lastRenderedCursorSeq = -1;
 let cursorFadeTimer: number | null = null;
+let intentFadeTimer: number | null = null;
 let elapsedTickTimer: number | null = null;
+let lastScreenIntentAt = 0;
 
 function resolveUiLocale(): 'zh-Hans' | 'en' {
   const raw =
@@ -353,7 +360,8 @@ function renderAgentCursor(triggerRipple = false): void {
   elOverlay.style.setProperty('--cursor-color', accent);
 
   elCursorName.textContent = activeCursor.agentName || 'Agent';
-  const actionLabel = (activeCursor.label || currentState.activePhase || '').trim();
+  const actionLabel =
+    sanitizeActionCopy(activeCursor.label) || sanitizeActionCopy(currentState.activePhase);
   if (actionLabel && actionLabel !== elCursorName.textContent) {
     elCursorSep.style.display = 'inline';
     elCursorAction.textContent = actionLabel;
@@ -396,12 +404,87 @@ function renderAgentCursor(triggerRipple = false): void {
   }, CURSOR_FADE_MS);
 }
 
+function sanitizeActionCopy(raw?: string | null): string {
+  const clean = (raw || '').trim();
+  if (!clean) return '';
+  if (clean.startsWith('{') || clean.startsWith('[')) return '';
+  if (/^(?:ui_act|ui_observe|ui_screenshot|shell_exec|hi0_execute|hi0_search)\b/i.test(clean)) {
+    return '';
+  }
+  return clean;
+}
+
+function hideScreenIntent(): void {
+  elScreenIntent.classList.remove('visible');
+  if (intentFadeTimer !== null) {
+    window.clearTimeout(intentFadeTimer);
+    intentFadeTimer = null;
+  }
+}
+
+function renderScreenIntent(): void {
+  if (!hasFrame || isInteractive() || currentState.controlState === 'AWAITING_HUMAN') {
+    hideScreenIntent();
+    return;
+  }
+  const live = currentState.liveActivity?.status === 'running' ? currentState.liveActivity : null;
+  const freshCursor =
+    activeCursor && Date.now() - activeCursor.at < CURSOR_FADE_MS ? activeCursor : null;
+  const text =
+    sanitizeActionCopy(live?.phase) ||
+    sanitizeActionCopy(live?.summary) ||
+    sanitizeActionCopy(freshCursor?.label) ||
+    sanitizeActionCopy(currentState.activePhase);
+  const agentName = (live?.agentName || freshCursor?.agentName || '').trim();
+  const isRunning = Boolean(live);
+
+  if (!text && !isRunning) {
+    if (Date.now() - lastScreenIntentAt > 3_400) {
+      hideScreenIntent();
+    }
+    return;
+  }
+
+  lastScreenIntentAt = Date.now();
+  const accent = resolveCursorAccent(live?.agentColor || freshCursor?.agentColor);
+  elScreenIntentDot.style.background = accent;
+  elScreenIntent.dataset.running = isRunning ? 'true' : 'false';
+  elScreenIntentAgent.textContent = agentName || 'Agent';
+  const showText = Boolean(text && text !== elScreenIntentAgent.textContent);
+  elScreenIntentSep.style.display = showText ? 'inline' : 'none';
+  elScreenIntentText.textContent = showText ? text : '';
+  elScreenIntentText.style.display = showText ? 'inline' : 'none';
+
+  if (isRunning && live) {
+    elScreenIntentTime.style.display = 'inline';
+    elScreenIntentTime.textContent = formatDurationMs(Math.max(0, Date.now() - live.startedAt));
+  } else {
+    elScreenIntentTime.style.display = 'none';
+    elScreenIntentTime.textContent = '';
+  }
+
+  elScreenIntent.classList.add('visible');
+  if (intentFadeTimer !== null) {
+    window.clearTimeout(intentFadeTimer);
+    intentFadeTimer = null;
+  }
+  if (!isRunning) {
+    intentFadeTimer = window.setTimeout(() => {
+      intentFadeTimer = null;
+      if (currentState.liveActivity?.status !== 'running') {
+        elScreenIntent.classList.remove('visible');
+      }
+    }, 3_400);
+  }
+}
+
 function ingestCursor(next: AgentCursorPayload | null | undefined): void {
   if (!next) return;
   const isNew = next.seq !== lastRenderedCursorSeq;
   lastRenderedCursorSeq = next.seq;
   activeCursor = next;
   renderAgentCursor(isNew);
+  renderScreenIntent();
 }
 
 function clearCanvas(): void {
@@ -413,25 +496,31 @@ function clearCanvas(): void {
   activeWindowId = null;
   elOverlay.style.display = 'none';
   hideAgentCursor();
+  hideScreenIntent();
   if (ctx2d && elCanvas.width > 0 && elCanvas.height > 0) {
     ctx2d.clearRect(0, 0, elCanvas.width, elCanvas.height);
   }
 }
 
 function syncElapsedTicker(): void {
-  const running = currentState.liveActivity?.status === 'running' && !hasFrame;
+  const running = currentState.liveActivity?.status === 'running';
   if (running && elapsedTickTimer === null) {
     elapsedTickTimer = window.setInterval(() => {
       const live = currentState.liveActivity;
-      if (!live || live.status !== 'running' || hasFrame) {
+      if (!live || live.status !== 'running') {
         if (elapsedTickTimer !== null) {
           window.clearInterval(elapsedTickTimer);
           elapsedTickTimer = null;
         }
         return;
       }
-      elActMeta.textContent = formatDurationMs(Math.max(0, Date.now() - live.startedAt));
-    }, 300);
+      const formatted = formatDurationMs(Math.max(0, Date.now() - live.startedAt));
+      if (hasFrame) {
+        elScreenIntentTime.textContent = formatted;
+      } else {
+        elConsoleMeta.textContent = formatted;
+      }
+    }, 250);
   } else if (!running && elapsedTickTimer !== null) {
     window.clearInterval(elapsedTickTimer);
     elapsedTickTimer = null;
@@ -439,12 +528,11 @@ function syncElapsedTicker(): void {
 }
 
 function renderHeadlessStage(): void {
-  const live = currentState.liveActivity ?? null;
-  const recents = currentState.recentActivities ?? [];
-  const primary = live ?? recents[0] ?? null;
+  const live = currentState.liveActivity?.status === 'running' ? currentState.liveActivity : null;
 
-  if (!primary && !currentState.activePhase) {
-    elActCard.style.display = 'none';
+  // Never linger with a stale debug log box when idle or finished — show quiet ready pill only.
+  if (!live) {
+    elLiveConsole.style.display = 'none';
     elIdleBadge.style.display = 'inline-flex';
     elEmptyLabel.textContent = currentState.vmRunning ? lt('readyFull') : 'Hi0 Computer';
     syncElapsedTicker();
@@ -452,48 +540,24 @@ function renderHeadlessStage(): void {
   }
 
   elIdleBadge.style.display = 'none';
-  elActCard.style.display = 'flex';
+  elLiveConsole.style.display = 'flex';
 
-  const isRunning = Boolean(live && live.status === 'running');
-  elActDot.className = `dot ${isRunning ? 'dot-awaiting' : primary?.status === 'error' ? 'dot-takeover' : 'dot-live'}`;
-  elActAgent.textContent = primary?.agentName || 'Agent';
-  elActPhase.textContent = primary?.phase || currentState.activePhase || primary?.summary || '';
-  elActMeta.textContent =
-    isRunning && live
-      ? formatDurationMs(Math.max(0, Date.now() - live.startedAt))
-      : typeof primary?.elapsedMs === 'number'
-        ? formatDurationMs(primary.elapsedMs)
-        : '';
+  const accent = resolveCursorAccent(live.agentColor);
+  elConsoleDot.className = 'dot dot-awaiting';
+  elConsoleDot.style.background = accent;
+  elConsoleAgent.textContent = live.agentName || 'Agent';
+  elConsolePhase.textContent =
+    sanitizeActionCopy(live.phase) || sanitizeActionCopy(live.summary) || lt('working');
+  elConsoleMeta.textContent = formatDurationMs(Math.max(0, Date.now() - live.startedAt));
 
-  const streamBody = (primary?.outputTail || primary?.codePreview || '').trim();
+  const streamBody = (live.outputTail || live.codePreview || '').trim();
   if (streamBody) {
-    elActStream.style.display = 'block';
-    elActStream.textContent = streamBody;
+    elConsoleStream.style.display = 'block';
+    elConsoleStream.textContent = streamBody;
+    elConsoleStream.scrollTop = elConsoleStream.scrollHeight;
   } else {
-    elActStream.style.display = 'none';
-    elActStream.textContent = '';
-  }
-
-  const historyRows = recents.filter((item) => item.actionId !== primary?.actionId).slice(0, 3);
-  elActSteps.innerHTML = '';
-  if (historyRows.length > 0) {
-    elActSteps.style.display = 'flex';
-    for (const item of historyRows) {
-      const row = document.createElement('div');
-      row.className = 'act-step';
-      const titleEl = document.createElement('span');
-      titleEl.className = 'act-step-title';
-      titleEl.textContent = item.phase || item.summary || item.tool;
-      const timeEl = document.createElement('span');
-      timeEl.className = 'act-step-time';
-      timeEl.textContent =
-        typeof item.elapsedMs === 'number' ? formatDurationMs(item.elapsedMs) : '';
-      row.appendChild(titleEl);
-      row.appendChild(timeEl);
-      elActSteps.appendChild(row);
-    }
-  } else {
-    elActSteps.style.display = 'none';
+    elConsoleStream.style.display = 'none';
+    elConsoleStream.textContent = '';
   }
   syncElapsedTicker();
 }
@@ -532,7 +596,9 @@ function renderChrome(): void {
   const sub =
     st === 'HUMAN_TAKEOVER' && currentState.locked
       ? activeWin?.title?.trim() || ''
-      : currentState.activePhase?.trim() || '';
+      : hasFrame
+        ? ''
+        : sanitizeActionCopy(currentState.activePhase);
   elSubLabel.textContent = sub;
   elSubLabel.style.display = sub && sub !== elStatusLabel.textContent ? 'inline' : 'none';
 
@@ -593,11 +659,13 @@ function renderChrome(): void {
   if (hasFrame) {
     elCanvas.style.display = 'block';
     elEmpty.style.display = 'none';
+    renderScreenIntent();
     syncElapsedTicker();
     renderAgentCursor(false);
   } else {
     elCanvas.style.display = 'none';
     elOverlay.style.display = 'none';
+    hideScreenIntent();
     elEmpty.style.display = 'flex';
     renderHeadlessStage();
   }

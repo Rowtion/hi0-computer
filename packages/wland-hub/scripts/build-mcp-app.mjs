@@ -496,7 +496,75 @@ const html = `<!doctype html>
     text-overflow: ellipsis;
   }
 
-  /* Cloud & Abyss Headless Execution Stage */
+  /* Screen-Bound On-Canvas Live Action Pill (Cloud & Abyss v2.2 solid matte, glassBlur: 0px) */
+  .screen-intent {
+    position: absolute;
+    left: 50%;
+    bottom: 14px;
+    z-index: 16;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    max-width: min(520px, calc(100% - 28px));
+    padding: 7px 13px;
+    border-radius: 999px;
+    background: var(--card-bg);
+    color: var(--fg);
+    border: 1px solid var(--rim);
+    box-shadow: inset 0 1px 0 var(--rim), 0 12px 30px rgba(0, 0, 0, 0.36);
+    pointer-events: none;
+    opacity: 0;
+    transform: translate(-50%, 8px);
+    transition: opacity 180ms var(--ease), transform 200ms var(--ease);
+  }
+  .screen-intent.visible {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+  [data-hi0-theme="light"] .screen-intent,
+  [data-theme="light"] .screen-intent {
+    border-color: rgba(17, 19, 24, 0.11);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.94), 0 10px 26px rgba(17, 19, 24, 0.12);
+  }
+  .screen-intent-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--live);
+    flex: 0 0 auto;
+  }
+  .screen-intent[data-running="true"] .screen-intent-dot {
+    animation: pulse 1.25s ease-in-out infinite;
+  }
+  .screen-intent-agent {
+    font-weight: 600;
+    font-size: 12px;
+    color: var(--fg);
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+  .screen-intent-sep {
+    color: var(--fg-faint);
+    flex: 0 0 auto;
+  }
+  .screen-intent-text {
+    font-size: 12px;
+    color: var(--fg-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+  .screen-intent-time {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+    color: var(--fg-faint);
+    flex: 0 0 auto;
+    margin-left: 2px;
+  }
+
+  /* Quiet Ready State & Active Live Console Viewport (zero stale debug history box) */
   .empty-state {
     position: absolute;
     inset: 0;
@@ -509,98 +577,80 @@ const html = `<!doctype html>
   .idle-badge {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
-    padding: 7px 13px;
+    gap: 8px;
+    padding: 8px 15px;
     border-radius: 999px;
     background: var(--card-bg);
     border: 1px solid var(--border);
+    box-shadow: inset 0 1px 0 var(--rim);
     color: var(--fg-muted);
     font-size: 12px;
-    font-weight: 550;
+    font-weight: 540;
   }
-  .activity-card {
+  .live-console {
     display: none;
     flex-direction: column;
     width: 100%;
-    max-width: 460px;
+    max-width: 560px;
     border-radius: 12px;
     background: var(--card-bg);
     border: 1px solid var(--border);
-    box-shadow: inset 0 1px 0 var(--rim), 0 14px 36px rgba(0, 0, 0, 0.2);
+    box-shadow: inset 0 1px 0 var(--rim), 0 16px 40px rgba(0, 0, 0, 0.24);
     overflow: hidden;
+    pointer-events: auto;
   }
-  .act-head {
+  [data-hi0-theme="light"] .live-console,
+  [data-theme="light"] .live-console {
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.94), 0 12px 32px rgba(17, 19, 24, 0.08);
+  }
+  .console-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 11px 14px;
+    height: 36px;
+    padding: 0 14px;
     border-bottom: 1px solid var(--border);
+    background: var(--bar-bg);
   }
-  .act-head-left {
+  .console-head-left {
     display: flex;
     align-items: center;
     gap: 8px;
     min-width: 0;
   }
-  .act-agent {
+  .console-agent {
     font-weight: 600;
-    font-size: 12.5px;
+    font-size: 12px;
     color: var(--fg);
     flex: 0 0 auto;
   }
-  .act-phase {
+  .console-phase {
     color: var(--fg-muted);
     font-size: 12px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .act-meta {
+  .console-meta {
     font-family: var(--mono);
     font-variant-numeric: tabular-nums;
     font-size: 11px;
     color: var(--fg-faint);
     flex: 0 0 auto;
   }
-  .act-stream {
+  .console-stream {
     margin: 0;
-    padding: 11px 14px;
+    padding: 13px 15px;
     background: var(--sunken-bg);
     color: var(--fg);
     font-family: var(--mono);
     font-size: 11.5px;
-    line-height: 1.5;
+    line-height: 1.58;
     white-space: pre-wrap;
     word-break: break-word;
-    max-height: 176px;
-    overflow: hidden;
-  }
-  .act-steps {
-    display: flex;
-    flex-direction: column;
-    padding: 6px 14px 10px;
-    gap: 6px;
-  }
-  .act-step {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: 11.5px;
-    color: var(--fg-muted);
-  }
-  .act-step-title {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .act-step-time {
-    font-family: var(--mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 11px;
-    color: var(--fg-faint);
-    flex: 0 0 auto;
+    max-height: 260px;
+    overflow-y: auto;
   }
 
   .handoff-bar {
@@ -623,8 +673,8 @@ const html = `<!doctype html>
   .handoff-reason { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
   #ime-sink { position: absolute; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
   @media (prefers-reduced-motion: reduce) {
-    .agent-cursor, .agent-target-box { transition: none; }
-    .agent-ripple, .dot-awaiting { animation: none; }
+    .agent-cursor, .agent-target-box, .screen-intent { transition: none; }
+    .agent-ripple, .dot-awaiting, .screen-intent-dot { animation: none; }
   }
 </style>
 </head>
@@ -657,19 +707,25 @@ const html = `<!doctype html>
         </div>
       </div>
     </div>
+    <div id="screen-intent" class="screen-intent" role="status" aria-live="polite">
+      <span id="screen-intent-dot" class="screen-intent-dot" aria-hidden="true"></span>
+      <span id="screen-intent-agent" class="screen-intent-agent">Agent</span>
+      <span id="screen-intent-sep" class="screen-intent-sep" aria-hidden="true">·</span>
+      <span id="screen-intent-text" class="screen-intent-text"></span>
+      <span id="screen-intent-time" class="screen-intent-time" style="display:none"></span>
+    </div>
     <div id="empty-state" class="empty-state">
       <div id="idle-badge" class="idle-badge"><span class="dot dot-offline"></span><span id="empty-label">Hi0 Computer</span></div>
-      <div id="activity-card" class="activity-card">
-        <div class="act-head">
-          <div class="act-head-left">
-            <span id="act-dot" class="dot dot-live"></span>
-            <span id="act-agent" class="act-agent">Agent</span>
-            <span id="act-phase" class="act-phase"></span>
+      <div id="live-console" class="live-console">
+        <div class="console-head">
+          <div class="console-head-left">
+            <span id="console-dot" class="dot dot-awaiting"></span>
+            <span id="console-agent" class="console-agent">Agent</span>
+            <span id="console-phase" class="console-phase"></span>
           </div>
-          <span id="act-meta" class="act-meta"></span>
+          <span id="console-meta" class="console-meta"></span>
         </div>
-        <pre id="act-stream" class="act-stream" style="display:none"></pre>
-        <div id="act-steps" class="act-steps" style="display:none"></div>
+        <pre id="console-stream" class="console-stream" style="display:none"></pre>
       </div>
     </div>
     <div id="handoff-bar" class="handoff-bar">

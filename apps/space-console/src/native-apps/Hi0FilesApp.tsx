@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LayoutGroup, motion, useReducedMotion } from 'motion/react';
 import { FolderOpen } from 'lucide-react';
-import type { LiveWorkspaceOutput } from '../AgentActivityDrawer';
+import type { LiveWorkspaceOutput } from '../types/activity';
 import { openInFinder } from '../chat/space-types';
 import { SpaceOutputsBoard, type OutputSortMode } from '../components/SpaceOutputsBoard';
 import { useI18n } from '../i18n';

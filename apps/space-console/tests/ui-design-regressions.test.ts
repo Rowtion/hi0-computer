@@ -107,7 +107,7 @@ test('Hi0Onboarding shows numeric % ONLY during downloading when real byte progr
 });
 
 test('AgentActivityDrawer wires Working + Stop, single Locked takeover state (no redundant Manual pill), and Blocked egress domain quick-allow', async () => {
-  const { AgentActivityDrawer } = await import('../src/AgentActivityDrawer');
+  const { AgentActivityDrawer } = await import('../src/agent-island');
   const workingHtml = renderToStaticMarkup(
     React.createElement(AgentActivityDrawer, {
       open: false,
@@ -264,7 +264,7 @@ test('Studio Kit v2 complies with Cloud & Abyss WCAG contrast, focus-visible, ar
 });
 
 test('allowBlockedEgressDomainViaApi preserves saved allowlist on failed GET and does not report success on failed PUT', async () => {
-  const { allowBlockedEgressDomainViaApi } = await import('../src/AgentActivityDrawer');
+  const { allowBlockedEgressDomainViaApi } = await import('../src/agent-island');
 
   let putCalled = false;
   const failedGetOk = await allowBlockedEgressDomainViaApi('api.stripe.com', 'en', (async (url, init) => {

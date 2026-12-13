@@ -10,11 +10,11 @@ import {
   Layers,
   SlidersHorizontal,
 } from 'lucide-react';
-import type { LiveWorkspaceOutput } from '../AgentActivityDrawer';
+import type { LiveWorkspaceOutput } from '../types/activity';
 import { useI18n } from '../i18n';
 import { Tooltip } from '../ui';
 import { MacScrollArea } from './MacScrollArea';
-import { RollingNumber } from './MotionPrimitives';
+import { RollingNumber } from '../agent-island';
 
 export interface DockOutputsStackProps {
   open: boolean;

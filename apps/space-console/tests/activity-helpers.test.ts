@@ -10,7 +10,7 @@ import {
   selectRegisteredActivityAgents,
   type ActivityOsUserSummary,
 } from '../src/native-apps/activity-helpers';
-import type { LiveActivityEntry, LiveWorkspaceOutput } from '../src/AgentActivityDrawer';
+import type { LiveActivityEntry, LiveWorkspaceOutput } from '../src/types/activity';
 
 test('formatClockTime formats same-day, yesterday, same-year, and prior-year timestamps clearly', async () => {
   await setLocale('zh-Hans', { persist: false });
