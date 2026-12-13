@@ -67,7 +67,6 @@
   "drawer.action.expandTitle": "在独立窗口中打开活动视图",
   "drawer.state.locked": "已锁定",
   "drawer.state.lockedBanner": "已锁定，禁止 Agent 操作",
-  "drawer.state.humanControl": "手动中",
   "drawer.state.agentManaging": "Agent 运行中",
   "drawer.state.hi0Ready": "空闲中",
   "drawer.meta.outputs_one": "{{count}} 产出",

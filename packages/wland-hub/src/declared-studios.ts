@@ -17,6 +17,7 @@ import { resolveSafeSpacePath, type LinkedHostFolder } from './space-config.js';
 
 export interface DeclaredStudioInput {
   presentationId: string;
+  slug?: string;
   title: string;
   subtitle?: string;
   port: number;
@@ -29,6 +30,7 @@ export interface DeclaredStudioInput {
 
 export interface DeclaredStudioRecord {
   studioId: string;
+  slug?: string;
   relPath: string;
   path: string;
   title: string;
@@ -57,6 +59,49 @@ interface PersistedDeclaredStudiosFile {
 const MAX_DECLARED_STUDIOS = 80;
 const MAX_PRESENTATION_IDS_PER_STUDIO = 16;
 const STUDIO_ID_RE = /^st_[0-9a-f]{16}$/;
+const PORTLESS_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
+
+function toAsciiSlug(raw: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32)
+    .replace(/-+$/g, '');
+  if (!cleaned || /^\d+$/.test(cleaned) || !PORTLESS_SLUG_RE.test(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
+export function deriveStudioPortlessSlug(params: {
+  alias?: string;
+  title?: string;
+  scriptPath?: string;
+  port: number;
+}): string {
+  if (params.alias) {
+    const fromAlias = toAsciiSlug(params.alias);
+    if (fromAlias) return fromAlias;
+  }
+  if (params.scriptPath) {
+    const parts = params.scriptPath.replace(/\\/g, '/').split('/').filter(Boolean);
+    if (parts.length >= 2) {
+      const parentDir = parts[parts.length - 2] ?? '';
+      if (parentDir !== '.hi0-studios' && parentDir !== '.hi0' && parentDir !== 'workspace') {
+        const fromDir = toAsciiSlug(parentDir);
+        if (fromDir) return fromDir;
+      }
+    }
+  }
+  if (params.title) {
+    const fromTitle = toAsciiSlug(params.title);
+    if (fromTitle && fromTitle !== 'studio' && fromTitle !== 'hi0-studio') {
+      return fromTitle;
+    }
+  }
+  return `studio-${params.port}`;
+}
 
 export function computeStudioId(params: {
   port: number;
@@ -307,9 +352,17 @@ export class DeclaredStudiosStore {
 
     const cleanTitle = input.title.replace(/\s+/g, ' ').trim().slice(0, 120) || 'Hi0 Studio';
     const cleanSubtitle = input.subtitle?.replace(/\s+/g, ' ').trim().slice(0, 160);
+    const effectiveScriptPath = input.scriptPath ?? existing?.scriptPath;
+    const slug = deriveStudioPortlessSlug({
+      alias: input.slug,
+      title: cleanTitle,
+      scriptPath: effectiveScriptPath,
+      port: input.port,
+    });
 
     const record: DeclaredStudioRecord = {
       studioId,
+      slug,
       relPath,
       path: `/workspace/${relPath}`,
       title: cleanTitle,
@@ -381,6 +434,29 @@ export class DeclaredStudiosStore {
       }
     }
     return null;
+  }
+
+  findBySlug(rawSlug: string): DeclaredStudioRecord | null {
+    this.ensureLoaded();
+    const target = rawSlug.trim().toLowerCase();
+    if (!target || !PORTLESS_SLUG_RE.test(target) || /^\d+$/.test(target)) return null;
+    let best: DeclaredStudioRecord | null = null;
+    for (const rec of this.records.values()) {
+      const recSlug =
+        rec.slug ||
+        deriveStudioPortlessSlug({
+          title: rec.title,
+          scriptPath: rec.scriptPath,
+          port: rec.port,
+        });
+      const titleSlug = toAsciiSlug(rec.title);
+      if (recSlug === target || (titleSlug && titleSlug !== 'studio' && titleSlug === target)) {
+        if (!best || rec.updatedAtMs > best.updatedAtMs) {
+          best = rec;
+        }
+      }
+    }
+    return best;
   }
 
   remove(rawPathOrId: string): boolean {

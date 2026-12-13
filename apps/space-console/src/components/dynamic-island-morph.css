@@ -163,7 +163,7 @@
     0 10px 24px rgb(0 0 0 / 48%);
 }
 
-/* Compact / Human / Idle / Locked Pill Inner Layout */
+/* Compact / Idle / Locked Pill Inner Layout */
 .hi0-di-pill-row {
   width: 100%;
   height: 100%;
@@ -173,11 +173,6 @@
   align-items: center;
   justify-content: space-between;
   gap: 7px;
-}
-
-.hi0-di-pill-row--human {
-  width: auto;
-  padding: 0 7px 0 13px;
 }
 
 .hi0-di-pill-main {

@@ -534,7 +534,6 @@ export function AgentActivityDrawer({
   const isVisuallyWorking = Boolean(runningEntry) || recentlyRunning;
   const isLockedMode =
     (controlState === 'HUMAN_TAKEOVER' && controlLocked) || controlState === 'AWAITING_HUMAN';
-  const isTemporaryHuman = controlState === 'HUMAN_TAKEOVER' && !controlLocked;
 
   const hasHistoryOrOutputs = entries.length > 0 || recentOutputs.length > 0;
   const isUnconnectedSystem = !demoMode && mcpClientsLoaded && connectedAgentCount === 0;
@@ -551,7 +550,7 @@ export function AgentActivityDrawer({
     prevOpenRef.current = open;
   }, [open, isEmptyUnconnected]);
 
-  const islandState: 'blocked' | 'working' | 'locked' | 'human' | 'unconnected' | 'ready' =
+  const islandState: 'blocked' | 'working' | 'locked' | 'unconnected' | 'ready' =
     activeBlockedDomain || isBlocked
       ? 'blocked'
       : isLockedMode
@@ -560,9 +559,7 @@ export function AgentActivityDrawer({
           ? 'working'
           : isUnconnectedSystem
             ? 'unconnected'
-            : isTemporaryHuman
-              ? 'human'
-              : 'ready';
+            : 'ready';
 
   // Collapse expanded Dynamic Island on outside click or Escape
   useEffect(() => {
@@ -676,7 +673,6 @@ export function AgentActivityDrawer({
   const morphMode:
     | 'idle'
     | 'unconnected'
-    | 'human'
     | 'locked'
     | 'compact'
     | 'expanded'
@@ -693,9 +689,7 @@ export function AgentActivityDrawer({
             ? 'compact'
             : isUnconnectedSystem
               ? 'unconnected'
-              : isTemporaryHuman
-                ? 'human'
-                : 'idle';
+              : 'idle';
 
   const targetWidth: number | 'auto' =
     morphMode === 'expanded'
@@ -848,39 +842,6 @@ export function AgentActivityDrawer({
                   onClick={onDismissBlocked}
                 >
                   <X size={13} aria-hidden="true" />
-                </button>
-              </motion.div>
-            ) : morphMode === 'human' ? (
-              <motion.div
-                key="mode-human-pill"
-                layout={reducedMotion ? false : 'position'}
-                className="hi0-di-pill-row hi0-di-pill-row--human"
-                initial={{ opacity: 0 }}
-                animate={{
-                  opacity: 1,
-                  transition: { delay: reducedMotion ? 0 : 0.04, duration: 0.16, ease: [0.16, 1, 0.3, 1] },
-                }}
-                exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
-              >
-                <button
-                  type="button"
-                  className="hi0-di-pill-main"
-                  aria-expanded={false}
-                  onClick={() => onOpenChange(true)}
-                >
-                  <span className="hi0-di-status-dot" data-tone="amber" aria-hidden="true" />
-                  <MorphingLabel
-                    text={t('drawer.state.humanControl')}
-                    className="hi0-di-pill-idle-text"
-                  />
-                </button>
-                <button
-                  type="button"
-                  className="hi0-di-pill-cta hi0-di-pill-cta--handback"
-                  data-action="hand-back"
-                  onClick={onHandback}
-                >
-                  {t('drawer.action.handback')}
                 </button>
               </motion.div>
             ) : morphMode === 'idle' || morphMode === 'locked' || morphMode === 'unconnected' ? (

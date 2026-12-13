@@ -7,6 +7,7 @@ import { dirname, extname, join, posix, resolve, sep } from 'node:path';
 import { pipeline, type Duplex } from 'node:stream';
 import type { DevPortProxyManager } from './dev-port-proxy.js';
 import { isLegacyTunnelUnsupportedError, isValidDevPort } from './dev-port-proxy.js';
+import { deriveStudioPortlessSlug } from './declared-studios.js';
 import { safeReadSharedFile, safeWriteSharedFile } from './space-config.js';
 import { HI0_STUDIO_KIT_CSS, HI0_STUDIO_KIT_JS } from './studio-kit.js';
 
@@ -405,6 +406,7 @@ export interface PersistedStudioKitState {
 export interface BridgeInjectionOptions {
   initialTheme?: 'light' | 'dark';
   initialKitState?: PersistedStudioKitState | null;
+  standaloneToken?: string;
 }
 
 function serializeInlineScriptJson(value: unknown): string {
@@ -452,12 +454,16 @@ function buildInjectedBridgeScript(baseHref: string, opts?: BridgeInjectionOptio
       ? JSON.stringify(opts.initialTheme)
       : 'null';
   const savedStateJson = serializeInlineScriptJson(opts?.initialKitState ?? null);
+  const explicitTokenJson =
+    typeof opts?.standaloneToken === 'string' && opts.standaloneToken
+      ? JSON.stringify(opts.standaloneToken)
+      : '""';
   const bridgeJs = `(function(){
 if(window.hi0&&window.hi0.__bridge)return;
 var pending={};var seq=0;var themeListeners=[];var cmdListeners=[];
 var standalone=(function(){try{return window.parent===window;}catch(_){return false;}})();
 var frameMatch=/^\\/api\\/mcp-app-proxy\\/frame\\/([^\\/]+)/.exec(location.pathname||'');
-var standaloneToken=frameMatch?decodeURIComponent(frameMatch[1]):'';
+var standaloneToken=frameMatch?decodeURIComponent(frameMatch[1]):${explicitTokenJson};
 var explicitTheme=${explicitThemeJson};
 var sysLight=Boolean(window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches);
 var defaultTheme=explicitTheme||(sysLight?'light':'dark');
@@ -586,6 +592,7 @@ export interface McpPresentControllerDeps {
   }) => Promise<{ ok: boolean; error?: string }>;
   onPresentDelivered?: (record: {
     presentationId: string;
+    slug?: string;
     kind: 'app' | 'card';
     title: string;
     subtitle?: string;
@@ -599,6 +606,13 @@ export interface McpPresentControllerDeps {
     userId: string;
   }) => void;
   resolvePersistedPresentation?: (presentationId: string) => {
+    port: number;
+    entryPath: string;
+    healthPath: string;
+    scriptPath?: string;
+    userId?: string;
+  } | null;
+  resolvePersistedStudioBySlug?: (slug: string) => {
     port: number;
     entryPath: string;
     healthPath: string;
@@ -691,7 +705,38 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
   const revokedPresentationIds = new Set<string>();
   const kitStateByKey = new Map<string, PersistedStudioKitState>();
   const activeStudios = new Map<number, { port: number; scriptPath?: string; lastActivityAt: number }>();
+  const studiosBySlug = new Map<
+    string,
+    {
+      port: number;
+      entryPath: string;
+      healthPath: string;
+      scriptPath?: string;
+      userId: string;
+    }
+  >();
   let syncedStudioKitWorkspace = '';
+
+  const buildLocalPortlessStudioUrl = (
+    httpOrigin: string,
+    slug: string,
+    normalizedEntry: string,
+  ): string | undefined => {
+    try {
+      const parsed = new URL(httpOrigin);
+      const hostLow = parsed.hostname.toLowerCase();
+      if (
+        parsed.protocol === 'http:' &&
+        (hostLow === '127.0.0.1' || hostLow === 'localhost' || hostLow.endsWith('.hi0.localhost'))
+      ) {
+        const portSuffix = parsed.port ? `:${parsed.port}` : '';
+        return `http://${slug}.hi0.localhost${portSuffix}${normalizedEntry}`;
+      }
+    } catch {
+      // Fall back to undefined on invalid/non-local origin
+    }
+    return undefined;
+  };
 
   const ensureWorkspaceStudioKitSynced = (wsDir: string | undefined): void => {
     if (!wsDir || !wsDir.trim() || syncedStudioKitWorkspace === wsDir || !existsSync(wsDir)) return;
@@ -954,6 +999,7 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
 
     let presentMeta: PresentAppMeta | undefined;
     let resolvedScriptPath: string | undefined;
+    let resolvedStudioSlug: string | undefined;
     let hasApp = false;
     let openUrl = sanitizeOpenUrl(args.openUrl);
 
@@ -1015,6 +1061,23 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
       const httpUrl = deps.getHttpOrigin().replace(/\/+$/, '');
       const normalizedEntry = entryPath.startsWith('/') ? entryPath : `/${entryPath}`;
       const frameUrl = `${httpUrl}/api/mcp-app-proxy/frame/${grant.token}${normalizedEntry}`;
+      const studioSlug = deriveStudioPortlessSlug({
+        alias: rawAlias,
+        title,
+        scriptPath,
+        port: resolvedPort,
+      });
+      resolvedStudioSlug = studioSlug;
+      studiosBySlug.set(studioSlug, {
+        port: resolvedPort,
+        entryPath: normalizedEntry,
+        healthPath,
+        ...(scriptPath ? { scriptPath } : {}),
+        userId: ctx.userId,
+      });
+      if (!openUrl) {
+        openUrl = buildLocalPortlessStudioUrl(httpUrl, studioSlug, normalizedEntry);
+      }
       presentMeta = {
         httpUrl,
         frameUrl,
@@ -1039,6 +1102,7 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
       typeof args.imagePath === 'string' && args.imagePath.trim() ? args.imagePath.trim() : undefined;
     deps.onPresentDelivered?.({
       presentationId,
+      ...(resolvedStudioSlug ? { slug: resolvedStudioSlug } : {}),
       kind,
       title,
       ...(subtitle ? { subtitle } : {}),
@@ -1435,12 +1499,29 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
 
   const classifyProxyOrigin = (
     originHeader: string | undefined,
-  ): 'none' | 'hub' | 'sandbox_null' | 'forbidden' => {
+  ): 'none' | 'hub' | 'portless_local' | 'sandbox_null' | 'forbidden' => {
     if (!originHeader) return 'none';
     const trimmed = originHeader.trim();
     if (!trimmed) return 'none';
     if (trimmed === 'null') return 'sandbox_null';
-    if (trimmed === getActiveHubOrigin()) return 'hub';
+    const activeHub = getActiveHubOrigin();
+    if (trimmed === activeHub) return 'hub';
+    try {
+      const originUrl = new URL(trimmed);
+      const hubUrl = new URL(activeHub);
+      if (
+        originUrl.protocol === 'http:' &&
+        originUrl.hostname.toLowerCase().endsWith('.hi0.localhost') &&
+        originUrl.port === hubUrl.port &&
+        (hubUrl.hostname === '127.0.0.1' ||
+          hubUrl.hostname === 'localhost' ||
+          hubUrl.hostname.endsWith('.hi0.localhost'))
+      ) {
+        return 'portless_local';
+      }
+    } catch {
+      // Fall through to forbidden
+    }
     return 'forbidden';
   };
 
@@ -1454,6 +1535,9 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
     const originKind = classifyProxyOrigin(req.headers.origin);
     if (originKind === 'hub') {
       res.setHeader('Access-Control-Allow-Origin', getActiveHubOrigin());
+      res.setHeader('Vary', 'Origin');
+    } else if (originKind === 'portless_local' && req.headers.origin) {
+      res.setHeader('Access-Control-Allow-Origin', req.headers.origin.trim());
       res.setHeader('Vary', 'Origin');
     } else if (originKind === 'sandbox_null' && hasValidToken) {
       res.setHeader('Access-Control-Allow-Origin', 'null');
@@ -1474,60 +1558,82 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
     res.setHeader('Cache-Control', 'no-store');
   };
 
-  const handleHttpProxyRequest = async (
+  const portlessGrantsBySlug = new Map<string, string>();
+
+  const resolveOrIssuePortlessStudioGrant = (slug: string) => {
+    const clean = slug.trim().toLowerCase();
+    if (!clean) return null;
+    const spec = studiosBySlug.get(clean) ?? deps.resolvePersistedStudioBySlug?.(clean) ?? null;
+    if (!spec) return null;
+    const cachedToken = portlessGrantsBySlug.get(clean);
+    if (cachedToken) {
+      const valid = deps.grantStore.validate(cachedToken);
+      if (valid && valid.targetPort === spec.port) {
+        return valid;
+      }
+    }
+    const normalizedEntry = spec.entryPath.startsWith('/') ? spec.entryPath : `/${spec.entryPath}`;
+    const normalizedHealth = spec.healthPath.startsWith('/') ? spec.healthPath : `/${spec.healthPath}`;
+    const validScript = sanitizeStudioScriptPath(deps.getWorkspaceDir(), spec.scriptPath);
+    const issued = deps.grantStore.issue({
+      sessionKey: `portless:${clean}`,
+      userId: spec.userId || 'local-space',
+      targetPort: spec.port,
+      entryPath: normalizedEntry,
+      healthPath: normalizedHealth,
+      ...(validScript ? { scriptPath: validScript } : {}),
+    });
+    portlessGrantsBySlug.set(clean, issued.token);
+    return issued;
+  };
+
+  const serveStudioGrantHttp = async (
     req: IncomingMessage,
     res: ServerResponse,
     url: URL,
+    grant: ReturnType<McpPresentGrantStore['issue']>,
+    subPathRaw: string,
+    framePrefix: string,
+    token: string,
+    injectStandaloneToken = false,
   ): Promise<boolean> => {
-    // 1. Token-scoped Open Hybrid App reverse proxy: /api/mcp-app-proxy/frame/<token>[/<subpath>]
-    const framePrefix = '/api/mcp-app-proxy/frame/';
-    if (url.pathname.startsWith(framePrefix)) {
-      setFrameSecurityHeaders(res);
+    setFrameSecurityHeaders(res);
 
-      const originKind = classifyProxyOrigin(req.headers.origin);
-      if (originKind === 'forbidden') {
-        res.statusCode = 403;
-        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        res.end('Forbidden cross-origin request to Hi0 Studio proxy.');
-        return true;
-      }
+    const originKind = classifyProxyOrigin(req.headers.origin);
+    if (originKind === 'forbidden') {
+      res.statusCode = 403;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.end('Forbidden cross-origin request to Hi0 Studio proxy.');
+      return true;
+    }
 
-      const rest = url.pathname.slice(framePrefix.length);
-      const slashIdx = rest.indexOf('/');
-      const token = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
-      const subPathRaw = slashIdx === -1 ? '/' : rest.slice(slashIdx);
-      const grant = deps.grantStore.validate(token);
-      if (!grant) {
-        res.statusCode = 403;
-        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        res.end('Invalid or expired Hi0 Studio session token.');
-        return true;
-      }
+    if (originKind === 'hub') {
+      res.setHeader('Access-Control-Allow-Origin', getActiveHubOrigin());
+      res.setHeader('Vary', 'Origin');
+    } else if (originKind === 'portless_local' && req.headers.origin) {
+      res.setHeader('Access-Control-Allow-Origin', req.headers.origin.trim());
+      res.setHeader('Vary', 'Origin');
+    } else if (originKind === 'sandbox_null' && token) {
+      // Sandboxed Studio iframe (`Origin: null`) verified by valid 256-bit path token
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Vary', 'Origin');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Range, X-Requested-With');
 
-      if (originKind === 'hub') {
-        res.setHeader('Access-Control-Allow-Origin', getActiveHubOrigin());
-        res.setHeader('Vary', 'Origin');
-      } else if (originKind === 'sandbox_null') {
-        // Sandboxed Studio iframe (`Origin: null`) verified by valid 256-bit path token
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Vary', 'Origin');
-      }
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Range, X-Requested-With');
+    if (req.method === 'OPTIONS') {
+      res.statusCode = 204;
+      res.end();
+      return true;
+    }
 
-      if (req.method === 'OPTIONS') {
-        res.statusCode = 204;
-        res.end();
-        return true;
-      }
-
-      const subPath = sanitizeBackendPath(subPathRaw, '/');
-      if (!subPath) {
-        res.statusCode = 400;
-        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        res.end('Invalid studio asset path.');
-        return true;
-      }
+    const subPath = sanitizeBackendPath(subPathRaw, '/');
+    if (!subPath) {
+      res.statusCode = 400;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.end('Invalid studio asset path.');
+      return true;
+    }
 
       // Built-in offline Hi0 Studio Kit assets served straight from Hub (zero container round-trip)
       if (subPath === '/__hi0/studio.css' || subPath.endsWith('/__hi0/studio.css')) {
@@ -1624,18 +1730,31 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
         let useLegacyFallback = false;
         try {
           tunnel = await deps.devPortProxy.openTunnel(grant.targetPort);
-        } catch (err) {
-          if (isLegacyTunnelUnsupportedError(err)) {
-            useLegacyFallback = true;
-            req.resume();
-          } else {
-            req.resume();
-            if (!res.writableEnded) {
-              res.statusCode = 502;
-              res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-              res.end(`Studio backend unavailable on port ${grant.targetPort}: ${(err as Error).message}`);
+        } catch (firstErr) {
+          let err = firstErr;
+          if (!isLegacyTunnelUnsupportedError(err) && grant.scriptPath && deps.wakeStudioBackend) {
+            const wakeRes = await executeRpcForGrant(grant.token, 'wake');
+            if (wakeRes.ok) {
+              try {
+                tunnel = await deps.devPortProxy.openTunnel(grant.targetPort);
+              } catch (retryErr) {
+                err = retryErr;
+              }
             }
-            return true;
+          }
+          if (!tunnel) {
+            if (isLegacyTunnelUnsupportedError(err)) {
+              useLegacyFallback = true;
+              req.resume();
+            } else {
+              req.resume();
+              if (!res.writableEnded) {
+                res.statusCode = 502;
+                res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+                res.end(`Studio backend unavailable on port ${grant.targetPort}: ${(err as Error).message}`);
+              }
+              return true;
+            }
           }
         }
 
@@ -1809,6 +1928,7 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
                   const injected = injectHi0BridgeIntoHtml(htmlText, baseHref, {
                     ...(requestedTheme ? { initialTheme: requestedTheme } : {}),
                     ...(savedKitState ? { initialKitState: savedKitState } : {}),
+                    ...(injectStandaloneToken ? { standaloneToken: grant.token } : {}),
                   });
                   res.setHeader('Content-Length', Buffer.byteLength(injected, 'utf8'));
                   res.end(injected, 'utf8');
@@ -1951,6 +2071,7 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
         const injected = injectHi0BridgeIntoHtml(htmlText, baseHref, {
           ...(requestedTheme ? { initialTheme: requestedTheme } : {}),
           ...(savedKitState ? { initialKitState: savedKitState } : {}),
+          ...(injectStandaloneToken ? { standaloneToken: grant.token } : {}),
         });
         res.end(injected, 'utf8');
         return true;
@@ -1958,6 +2079,37 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
 
       res.end(upstream.body);
       return true;
+  };
+
+  const handleHttpProxyRequest = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+  ): Promise<boolean> => {
+    // 1. Token-scoped Open Hybrid App reverse proxy: /api/mcp-app-proxy/frame/<token>[/<subpath>]
+    const framePrefix = '/api/mcp-app-proxy/frame/';
+    if (url.pathname.startsWith(framePrefix)) {
+      const originKind = classifyProxyOrigin(req.headers.origin);
+      if (originKind === 'forbidden') {
+        setFrameSecurityHeaders(res);
+        res.statusCode = 403;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.end('Forbidden cross-origin request to Hi0 Studio proxy.');
+        return true;
+      }
+      const rest = url.pathname.slice(framePrefix.length);
+      const slashIdx = rest.indexOf('/');
+      const token = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+      const subPathRaw = slashIdx === -1 ? '/' : rest.slice(slashIdx);
+      const grant = deps.grantStore.validate(token);
+      if (!grant) {
+        setFrameSecurityHeaders(res);
+        res.statusCode = 403;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.end('Invalid or expired Hi0 Studio session token.');
+        return true;
+      }
+      return await serveStudioGrantHttp(req, res, url, grant, subPathRaw, framePrefix, token, false);
     }
 
     // 2. Scoped JSON RPC helper endpoints: health / reveal / open-desktop / wake / sleep
@@ -1990,6 +2142,9 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
     if (req.method === 'OPTIONS') {
       if (originKind === 'hub') {
         res.setHeader('Access-Control-Allow-Origin', getActiveHubOrigin());
+        res.setHeader('Vary', 'Origin');
+      } else if (originKind === 'portless_local' && req.headers.origin) {
+        res.setHeader('Access-Control-Allow-Origin', req.headers.origin.trim());
         res.setHeader('Vary', 'Origin');
       } else if (originKind === 'sandbox_null') {
         res.setHeader('Access-Control-Allow-Origin', 'null');
@@ -2043,34 +2198,30 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
     return true;
   };
 
-  const handleWsUpgrade = async (
+  const handlePortlessHttp = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    slug: string,
+  ): Promise<boolean> => {
+    const grant = resolveOrIssuePortlessStudioGrant(slug);
+    if (!grant) {
+      return false;
+    }
+    if (url.pathname.startsWith('/api/mcp-app-proxy/')) {
+      return await handleHttpProxyRequest(req, res, url);
+    }
+    return await serveStudioGrantHttp(req, res, url, grant, url.pathname || '/', '', '', true);
+  };
+
+  const serveStudioGrantWs = async (
     req: IncomingMessage,
     socket: Duplex,
     head: Buffer,
     url: URL,
+    grant: ReturnType<McpPresentGrantStore['issue']>,
+    subPathRaw: string,
   ): Promise<boolean> => {
-    const framePrefix = '/api/mcp-app-proxy/frame/';
-    if (!url.pathname.startsWith(framePrefix)) {
-      return false;
-    }
-    const originKind = classifyProxyOrigin(req.headers.origin);
-    if (originKind === 'forbidden') {
-      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-      socket.destroy();
-      return true;
-    }
-
-    const rest = url.pathname.slice(framePrefix.length);
-    const slashIdx = rest.indexOf('/');
-    const token = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
-    const subPathRaw = slashIdx === -1 ? '/' : rest.slice(slashIdx);
-    const grant = deps.grantStore.validate(token);
-    if (!grant) {
-      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-      socket.destroy();
-      return true;
-    }
-
     const subPath = sanitizeBackendPath(subPathRaw, '/');
     if (!subPath) {
       socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
@@ -2131,6 +2282,56 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
     return true;
   };
 
+  const handleWsUpgrade = async (
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    url: URL,
+  ): Promise<boolean> => {
+    const framePrefix = '/api/mcp-app-proxy/frame/';
+    if (!url.pathname.startsWith(framePrefix)) {
+      return false;
+    }
+    const originKind = classifyProxyOrigin(req.headers.origin);
+    if (originKind === 'forbidden') {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return true;
+    }
+
+    const rest = url.pathname.slice(framePrefix.length);
+    const slashIdx = rest.indexOf('/');
+    const token = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+    const subPathRaw = slashIdx === -1 ? '/' : rest.slice(slashIdx);
+    const grant = deps.grantStore.validate(token);
+    if (!grant) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return true;
+    }
+    return await serveStudioGrantWs(req, socket, head, url, grant, subPathRaw);
+  };
+
+  const handlePortlessWsUpgrade = async (
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    url: URL,
+    slug: string,
+  ): Promise<boolean> => {
+    const grant = resolveOrIssuePortlessStudioGrant(slug);
+    if (!grant) {
+      return false;
+    }
+    const originKind = classifyProxyOrigin(req.headers.origin);
+    if (originKind === 'forbidden') {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return true;
+    }
+    return await serveStudioGrantWs(req, socket, head, url, grant, url.pathname || '/');
+  };
+
   const openStudioForConsole = async (spec: {
     port: number;
     entryPath: string;
@@ -2184,6 +2385,8 @@ export function createMcpPresentController(deps: McpPresentControllerDeps) {
     handlePresentToolCall,
     handlePresentRpcToolCall,
     handleHttpProxyRequest,
+    handlePortlessHttp,
     handleWsUpgrade,
+    handlePortlessWsUpgrade,
   };
 }

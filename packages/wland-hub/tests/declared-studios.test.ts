@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import * as http from 'node:http';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
@@ -245,10 +246,15 @@ test('End-to-end Hub: hi0_present enters Outputs Board, survives Hub restart via
       }),
     });
     const presBody = (await presRes.json()) as {
-      result: { structuredContent: { id: string } };
+      result: { structuredContent: { id: string; openUrl?: string } };
     };
     presId = presBody.result.structuredContent.id;
     assert.ok(presId.startsWith('pres_'));
+    assert.equal(
+      presBody.result.structuredContent.openUrl,
+      `http://synth.hi0.localhost:${new URL(hub1.url).port}/en`,
+      'hi0_present must assign readable *.hi0.localhost openUrl instead of raw token URL',
+    );
 
     // Verify container-local Studio Kit assets & sitecustomize.py were synced into workspace/.hi0/studio-kit/
     const kitDir = join(wsDir, '.hi0', 'studio-kit');
@@ -332,8 +338,42 @@ test('End-to-end Hub: hi0_present enters Outputs Board, survives Hub restart via
     assert.equal(hydrateBody.result.structuredContent.data?.canWake, true);
     assert.ok(hydrateBody.result.structuredContent.data?.token);
 
-    // 2. Standalone Hi0.app Quick Look POST /api/space/studios/open auto-wakes sleeping backend and serves injected HTML!
+    // 2. Direct Portless browser visit (`Host: synth.hi0.localhost:<port>`) after restart auto-wakes sleeping Studio and serves Studio Kit!
     assert.equal(backendOnline, false);
+    const hub2Port = Number(new URL(hub2.url).port);
+    const getWithPortlessHost = (reqPath: string): Promise<{ status: number; text: string }> =>
+      new Promise((resolveReq, rejectReq) => {
+        const r = http.get(
+          {
+            host: '127.0.0.1',
+            port: hub2Port,
+            path: reqPath,
+            agent: false,
+            headers: { Host: `synth.hi0.localhost:${hub2Port}`, Connection: 'close' },
+          },
+          (resp) => {
+            const chunks: Buffer[] = [];
+            resp.on('data', (c: Buffer) => chunks.push(c));
+            resp.on('end', () =>
+              resolveReq({
+                status: resp.statusCode ?? 0,
+                text: Buffer.concat(chunks).toString('utf8'),
+              }),
+            );
+          },
+        );
+        r.on('error', rejectReq);
+      });
+
+    const portlessCss = await getWithPortlessHost('/__hi0/studio.css');
+    assert.equal(portlessCss.status, 200);
+    const portlessHtml = await getWithPortlessHost('/en');
+    assert.equal(portlessHtml.status, 200);
+    assert.equal(backendOnline, true, 'Portless Studio URL must auto-wake sleeping Studio backend');
+    assert.ok(portlessHtml.text.includes('window.hi0'), 'Portless Studio HTML must inject window.hi0 bridge');
+
+    // 3. Standalone Hi0.app Quick Look POST /api/space/studios/open auto-wakes sleeping backend and serves injected HTML!
+    backendOnline = false;
     const openRes = await fetch(`${hub2.url}/api/space/studios/open`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -348,7 +388,7 @@ test('End-to-end Hub: hi0_present enters Outputs Board, survives Hub restart via
     };
     assert.equal(openBody.ok, true);
     assert.equal(openBody.woke, true);
-    assert.equal(wakeCalls, 1);
+    assert.equal(wakeCalls, 2);
     assert.equal(openBody.revealPath, 'out/track.wav');
 
     const frameHtml = await (await fetch(openBody.frameUrl)).text();

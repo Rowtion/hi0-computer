@@ -2064,6 +2064,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         declaredStudios.upsertStudio(
           {
             presentationId: delivered.presentationId,
+            ...(delivered.slug ? { slug: delivered.slug } : {}),
             title: delivered.title,
             ...(delivered.subtitle ? { subtitle: delivered.subtitle } : {}),
             port: delivered.port,
@@ -2105,6 +2106,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
     },
     resolvePersistedPresentation: (presentationId) => {
       const rec = declaredStudios.findByPresentationId(presentationId);
+      if (!rec) return null;
+      return {
+        port: rec.port,
+        entryPath: rec.entryPath,
+        healthPath: rec.healthPath,
+        ...(rec.scriptPath ? { scriptPath: rec.scriptPath } : {}),
+        ...(rec.ownerUserId ? { userId: rec.ownerUserId } : {}),
+      };
+    },
+    resolvePersistedStudioBySlug: (slug) => {
+      const rec = declaredStudios.findBySlug(slug);
       if (!rec) return null;
       return {
         port: rec.port,
@@ -2381,6 +2393,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (!demoMode) {
       const portlessTarget = parsePortlessHost(req.headers.host);
       if (portlessTarget) {
+        if (portlessTarget.directPort === null) {
+          let portlessUrl: URL | null = null;
+          try {
+            portlessUrl = new URL(req.url ?? '/', `http://${req.headers.host}`);
+          } catch {
+            portlessUrl = null;
+          }
+          if (portlessUrl && (await mcpPresent.handlePortlessHttp(req, res, portlessUrl, portlessTarget.label))) {
+            return;
+          }
+        }
         await devPortProxy.handlePortlessHttp(req, res, portlessTarget);
         return;
       }
@@ -4515,6 +4538,24 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (!demoMode) {
       const portlessTarget = parsePortlessHost(req.headers.host);
       if (portlessTarget) {
+        if (portlessTarget.directPort === null) {
+          let portlessWsUrl: URL | null = null;
+          try {
+            portlessWsUrl = new URL(req.url ?? '/', `http://${req.headers.host}`);
+          } catch {
+            portlessWsUrl = null;
+          }
+          if (portlessWsUrl) {
+            void mcpPresent
+              .handlePortlessWsUpgrade(req, socket, head, portlessWsUrl, portlessTarget.label)
+              .then((handled) => {
+                if (!handled) {
+                  void devPortProxy.handlePortlessUpgrade(req, socket, head, portlessTarget);
+                }
+              });
+            return;
+          }
+        }
         void devPortProxy.handlePortlessUpgrade(req, socket, head, portlessTarget);
         return;
       }

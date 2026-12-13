@@ -106,7 +106,7 @@ test('Hi0Onboarding shows numeric % ONLY during downloading when real byte progr
   );
 });
 
-test('AgentActivityDrawer wires Working + Stop, Human + Hand Back, and Blocked egress domain quick-allow', async () => {
+test('AgentActivityDrawer wires Working + Stop, single Locked takeover state (no redundant Manual pill), and Blocked egress domain quick-allow', async () => {
   const { AgentActivityDrawer } = await import('../src/AgentActivityDrawer');
   const workingHtml = renderToStaticMarkup(
     React.createElement(AgentActivityDrawer, {
@@ -140,13 +140,24 @@ test('AgentActivityDrawer wires Working + Stop, Human + Hand Back, and Blocked e
   );
   assert.match(workingHtml, /data-action="stop-agent"/, 'Working state must render Stop action');
 
-  const humanHtml = renderToStaticMarkup(
+  const unlockedIdleHtml = renderToStaticMarkup(
     React.createElement(AgentActivityDrawer, {
       open: false,
       onOpenChange: () => undefined,
       controlState: 'HUMAN_TAKEOVER',
       controlLocked: false,
-      entries: [],
+      entries: [
+        {
+          actionId: 'done-1',
+          client: 'claude-code',
+          tier: 'T1',
+          tool: 'hi0_execute',
+          summary: 'Completed script',
+          status: 'ok',
+          startedAt: Date.now() - 500,
+          outputTail: '',
+        },
+      ],
       recentOutputs: [],
       recentClientCount: 1,
       mcpClientsLoaded: true,
@@ -158,8 +169,29 @@ test('AgentActivityDrawer wires Working + Stop, Human + Hand Back, and Blocked e
       onOpenOutput: () => undefined,
     }),
   );
-  assert.match(humanHtml, /data-state="human"/, 'Temporary HUMAN_TAKEOVER must render human state, not ready');
-  assert.match(humanHtml, /data-action="hand-back"/, 'Temporary HUMAN_TAKEOVER must render Hand Back CTA');
+  assert.match(unlockedIdleHtml, /data-state="ready"/, 'Unlocked HUMAN_TAKEOVER is quiet idle ready state, never redundant Manual');
+  assert.doesNotMatch(unlockedIdleHtml, /data-action="hand-back"/, 'Unlocked idle must not nag with a Resume/Hand Back button');
+
+  const lockedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: false,
+      onOpenChange: () => undefined,
+      controlState: 'HUMAN_TAKEOVER',
+      controlLocked: true,
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 1,
+      mcpClientsLoaded: true,
+      connectedAgentCount: 1,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onUnlockHuman: () => undefined,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(lockedHtml, /data-state="locked"/, 'Explicit human lock must render locked state');
 
   const egressBlockedHtml = renderToStaticMarkup(
     React.createElement(AgentActivityDrawer, {
