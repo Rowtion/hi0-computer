@@ -1138,6 +1138,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
         }
       : undefined,
     canForwardInput: (clientId) => arbiter.canForwardClientDisplayCall(clientId),
+    canForwardResize: (clientId) => {
+      const snap = arbiter.getSnapshot();
+      if (snap.state === 'AGENT_CONTROL') return true;
+      return arbiter.canForwardClientDisplayCall(clientId);
+    },
     shadowClientId: SHADOW_CLIENT_ID,
     isValidShadowAuthToken,
     readJsonBody: (req) => readJsonBody(req),

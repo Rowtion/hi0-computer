@@ -41,6 +41,7 @@ import {
   HostBrowserViewport,
   reconcileHostBrowserTabs,
   resolveHostBrowserPointerHighlight,
+  shouldHideWaylandStatusPill,
   useHostBrowserController,
   type BrowserBackendKind,
 } from './components/HostBrowserViewport';
@@ -1185,6 +1186,7 @@ export function WlandStage({
   const onHostBrowserOpenReadyRef = useRef(onHostBrowserOpenReady);
   onHostBrowserOpenReadyRef.current = onHostBrowserOpenReady;
   const [containerReady, setContainerReady] = useState(false);
+  const [hostBrowserConnected, setHostBrowserConnected] = useState(false);
 
   useEffect(() => {
     if (containerRef.current) setContainerReady(true);
@@ -2954,12 +2956,23 @@ export function WlandStage({
       remoteViewport={hostBrowser.viewport}
       onStateChange={hostBrowser.handleStateChange}
       onAgentCursor={hostBrowser.handleAgentCursor}
+      onConnectionChange={(state) => setHostBrowserConnected(state === 'connected')}
       onInteract={() => {
         focusActiveBrowserSurface();
         requestAnimationFrame(() => publishCurrent());
       }}
     />
   ) : undefined;
+
+  const hasOpenWaylandSurfaces =
+    (wlandRef.current?.windows() ?? []).some((w) => !parseBrowserTabId(w.appId)) ||
+    apps.some((a) => a.running && a.id !== 'chromium');
+  const hideWaylandDisplayPill = shouldHideWaylandStatusPill({
+    isHostBrowserMode: hostBrowser.isHostBrowserMode,
+    browserVisible: hasBrowserWindow && !browserMinimized,
+    hostBrowserConnected,
+    hasOpenWaylandSurfaces,
+  });
 
   return (
     <div className="hi0-live-stage" ref={stageRef}>
@@ -3240,12 +3253,12 @@ export function WlandStage({
               ) : null}
             </div>
           );
-        })() : !hasEverBeenReady && !(hostBrowser.isHostBrowserMode && hasBrowserWindow && !browserMinimized) ? (
+        })() : !hasEverBeenReady && !hideWaylandDisplayPill && !(hostBrowser.isHostBrowserMode && hasBrowserWindow && !browserMinimized) ? (
           <div className="hi0-stage-pill" role="status">
             <span className="hi0-pill-dot" />
             <span>{t('stage.status.waking')}</span>
           </div>
-      ) : linkStatus === 'error' ? (
+      ) : linkStatus === 'error' && !hideWaylandDisplayPill ? (
         <div className="hi0-stage-pill hi0-stage-pill--action" role="status">
           <span>{takenOver ? t('stage.status.takenOver') : t('stage.status.disconnected')}</span>
           <button
@@ -3260,7 +3273,7 @@ export function WlandStage({
             {t('stage.status.reconnect')}
           </button>
         </div>
-      ) : linkStatus === 'reconnecting' ? (
+      ) : linkStatus === 'reconnecting' && !hideWaylandDisplayPill ? (
         <div className="hi0-stage-pill" role="status">
           <span className="hi0-pill-dot" />
           <span>{t('stage.status.reconnecting')}</span>

@@ -123,7 +123,7 @@ export type HostBrowserClientMessage =
   | HostBrowserKeyMessage;
 
 export interface HostBrowserViewportProps {
-  /** Forward mouse/wheel/keyboard & resize events ONLY when true (false in read-only AGENT_CONTROL). */
+  /** Forward mouse/wheel/keyboard events ONLY when true (false in read-only AGENT_CONTROL). */
   interactive: boolean;
   /** Console client ID forwarded to /ws/host-browser for server-side arbiter gating. */
   clientId?: string;
@@ -137,6 +137,8 @@ export interface HostBrowserViewportProps {
   onAgentCursor?: (cursor: HostBrowserCursorMessage) => void;
   /** Called when the user interacts with the canvas so the parent window can raise/focus. */
   onInteract?: () => void;
+  /** Called when the /ws/host-browser WebSocket connection state changes. */
+  onConnectionChange?: (state: 'connecting' | 'connected' | 'reconnecting') => void;
 }
 
 /**
@@ -521,6 +523,20 @@ export function createHostBrowserWindowEntry(opts: {
   };
 }
 
+export function shouldHideWaylandStatusPill(opts: {
+  isHostBrowserMode: boolean;
+  browserVisible: boolean;
+  hostBrowserConnected: boolean;
+  hasOpenWaylandSurfaces: boolean;
+}): boolean {
+  return (
+    opts.isHostBrowserMode &&
+    opts.browserVisible &&
+    opts.hostBrowserConnected &&
+    !opts.hasOpenWaylandSurfaces
+  );
+}
+
 export function resolveHostBrowserPointerHighlight(opts: {
   isHostBrowserMode: boolean;
   browserVisible: boolean;
@@ -746,6 +762,7 @@ export function HostBrowserViewport({
   onStateChange,
   onAgentCursor,
   onInteract,
+  onConnectionChange,
 }: HostBrowserViewportProps) {
   const { t } = useI18n();
   const wrapperRef = useRef<HTMLDivElement | null>(null);
@@ -760,10 +777,20 @@ export function HostBrowserViewport({
   onAgentCursorRef.current = onAgentCursor;
   const onInteractRef = useRef(onInteract);
   onInteractRef.current = onInteract;
+  const onConnectionChangeRef = useRef(onConnectionChange);
+  onConnectionChangeRef.current = onConnectionChange;
 
   const [connectionState, setConnectionState] = useState<'connecting' | 'connected' | 'reconnecting'>(
     'connecting',
   );
+  useEffect(() => {
+    onConnectionChangeRef.current?.(connectionState);
+  }, [connectionState]);
+  useEffect(() => {
+    return () => {
+      onConnectionChangeRef.current?.('connecting');
+    };
+  }, []);
   const [hasFrame, setHasFrame] = useState(false);
   const hasFrameRef = useRef(false);
 
@@ -823,7 +850,6 @@ export function HostBrowserViewport({
   };
 
   const sendCurrentViewportResize = (force = false) => {
-    if (!interactiveRef.current) return;
     const wrapper = wrapperRef.current;
     if (!wrapper) return;
     const clamped = clampBrowserViewportSize(wrapper.clientWidth, wrapper.clientHeight);
@@ -876,10 +902,10 @@ export function HostBrowserViewport({
     };
   }, []);
 
-  // When transitioning from read-only AGENT_CONTROL -> interactive HUMAN_TAKEOVER, sync viewport size
+  // When transitioning from read-only AGENT_CONTROL -> interactive HUMAN_TAKEOVER, force-sync viewport size
   useEffect(() => {
     if (interactive) {
-      sendCurrentViewportResizeRef.current(false);
+      sendCurrentViewportResizeRef.current(true);
     }
   }, [interactive]);
 
@@ -1037,6 +1063,11 @@ export function HostBrowserViewport({
         lastSentResizeSigRef.current = '';
         setConnectionState('connected');
         sendCurrentViewportResizeRef.current(true);
+        window.requestAnimationFrame(() => {
+          if (!disposed && wsRef.current === sock) {
+            sendCurrentViewportResizeRef.current(false);
+          }
+        });
       };
 
       sock.onmessage = (ev: MessageEvent) => {
@@ -1060,6 +1091,19 @@ export function HostBrowserViewport({
                     ? prev
                     : stateMsg.viewport,
                 );
+                if (stateMsg.running) {
+                  const wrapper = wrapperRef.current;
+                  const clamped = wrapper
+                    ? clampBrowserViewportSize(wrapper.clientWidth, wrapper.clientHeight)
+                    : null;
+                  if (
+                    clamped &&
+                    (clamped.width !== stateMsg.viewport.width ||
+                      clamped.height !== stateMsg.viewport.height)
+                  ) {
+                    sendCurrentViewportResizeRef.current(false);
+                  }
+                }
               }
               onStateChangeRef.current?.(stateMsg);
             } else if (

@@ -382,3 +382,53 @@ test('HostBrowserViewport and Hi0BrowserWindow render cleanly with interactive/r
   assert.doesNotMatch(vpSrc, /Sparkles|\u2728|backdrop-filter|#000000/i);
   assert.doesNotMatch(cssSrc, /backdrop-filter\s*:\s*[^;]*blur\s*\(|#000000/i);
 });
+
+test('shouldHideWaylandStatusPill suppresses Wayland reconnecting pill only when host browser is live with zero Wayland apps', async () => {
+  const { shouldHideWaylandStatusPill } = await import('../src/components/HostBrowserViewport');
+
+  assert.equal(
+    shouldHideWaylandStatusPill({
+      isHostBrowserMode: true,
+      browserVisible: true,
+      hostBrowserConnected: true,
+      hasOpenWaylandSurfaces: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldHideWaylandStatusPill({
+      isHostBrowserMode: true,
+      browserVisible: true,
+      hostBrowserConnected: true,
+      hasOpenWaylandSurfaces: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldHideWaylandStatusPill({
+      isHostBrowserMode: true,
+      browserVisible: true,
+      hostBrowserConnected: false,
+      hasOpenWaylandSurfaces: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldHideWaylandStatusPill({
+      isHostBrowserMode: true,
+      browserVisible: false,
+      hostBrowserConnected: true,
+      hasOpenWaylandSurfaces: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldHideWaylandStatusPill({
+      isHostBrowserMode: false,
+      browserVisible: true,
+      hostBrowserConnected: true,
+      hasOpenWaylandSurfaces: false,
+    }),
+    false,
+  );
+});

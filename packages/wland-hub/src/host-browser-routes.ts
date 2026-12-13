@@ -95,6 +95,7 @@ export interface HostBrowserRouteControllerDeps {
   hostBrowser: HostBrowserLike | null;
   vm?: FallbackBrowserVm;
   canForwardInput: (clientId: string) => boolean;
+  canForwardResize?: (clientId: string) => boolean;
   shadowClientId: string;
   isValidShadowAuthToken: (raw: string | null) => boolean;
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
@@ -239,12 +240,14 @@ function validateCdpCommandSafety(
 
 export function createHostBrowserRouteController(deps: HostBrowserRouteControllerDeps) {
   const { demoMode, hostBrowser, vm, canForwardInput, readJsonBody, sendJson } = deps;
+  const canForwardResize = deps.canForwardResize ?? canForwardInput;
 
   const wsClients = new Map<WebSocket, { clientId: string }>();
   let unsubFrames: (() => void) | null = null;
   let unsubState: (() => void) | null = null;
   let lastFramePacket: Buffer | null = null;
   let lastFrameTargetId: string | null = null;
+  let lastFrameViewportSig: string | null = null;
   let lastActiveSurface: 'host-browser' | 'wayland' | null = null;
   let closed = false;
 
@@ -282,6 +285,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       unsubFrames = hostBrowser.subscribeFrames((frame) => {
         lastFramePacket = frame.packet;
         lastFrameTargetId = frame.targetId;
+        lastFrameViewportSig = `${frame.width}x${frame.height}`;
         for (const client of wsClients.keys()) {
           if (client.readyState !== WebSocket.OPEN) continue;
           if (client.bufferedAmount > MAX_WS_BUFFERED_BYTES) continue;
@@ -295,9 +299,15 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     }
     if (!unsubState) {
       unsubState = hostBrowser.subscribeState((state) => {
-        if (!state.running || state.activeTabId !== lastFrameTargetId) {
+        const nextVpSig = `${state.viewport.width}x${state.viewport.height}`;
+        if (
+          !state.running ||
+          state.activeTabId !== lastFrameTargetId ||
+          (lastFrameViewportSig && lastFrameViewportSig !== nextVpSig)
+        ) {
           lastFramePacket = null;
           lastFrameTargetId = null;
+          lastFrameViewportSig = null;
         }
         if (!state.running || state.tabs.length === 0) {
           if (lastActiveSurface === 'host-browser') {
@@ -359,7 +369,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     const type = typeof msg.type === 'string' ? msg.type : '';
 
     if (type === 'resize') {
-      if (!canForwardInput(clientId)) return;
+      if (!canForwardResize(clientId)) return;
       const width = Number(msg.width);
       const height = Number(msg.height);
       if (!Number.isFinite(width) || !Number.isFinite(height) || width < 100 || height < 100) {
@@ -870,6 +880,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     unsubState = null;
     lastFramePacket = null;
     lastFrameTargetId = null;
+    lastFrameViewportSig = null;
 
     for (const client of Array.from(wsClients.keys())) {
       try {
