@@ -444,3 +444,252 @@ test('hidden background tabs sleep /ws/host-browser and /ws/display streams clea
   assert.equal(shouldSleepHostBrowserStream('visible'), false);
   assert.equal(shouldSleepHostBrowserStream('prerender'), false);
 });
+
+test('shouldSendHostBrowserResize blocks narrow MCP side-pane and read-only resizes (< 1024px)', async () => {
+  const {
+    MIN_UNATTENDED_BROWSER_RESIZE_WIDTH,
+    shouldSendHostBrowserResize,
+  } = await import('../src/components/HostBrowserViewport');
+
+  assert.equal(MIN_UNATTENDED_BROWSER_RESIZE_WIDTH, 1024);
+
+  // Narrow ~360px Antigravity MCP side pane must never crush the shared Host GPU Browser
+  assert.equal(
+    shouldSendHostBrowserResize({ width: 332, interactive: false, clientId: 'mcp-console' }),
+    false,
+  );
+  assert.equal(
+    shouldSendHostBrowserResize({ width: 332, interactive: true, clientId: 'mcp-console' }),
+    false,
+  );
+  assert.equal(
+    shouldSendHostBrowserResize({ width: 1023, interactive: true, clientId: 'mcp-console' }),
+    false,
+  );
+
+  // Narrow read-only AGENT_CONTROL desktop window must not crush the Agent viewport
+  assert.equal(
+    shouldSendHostBrowserResize({ width: 640, interactive: false, clientId: 'local-console' }),
+    false,
+  );
+
+  // Wide desktop viewports (>= 1024px) are allowed across both console modes
+  assert.equal(
+    shouldSendHostBrowserResize({ width: 1024, interactive: false, clientId: 'mcp-console' }),
+    true,
+  );
+  assert.equal(
+    shouldSendHostBrowserResize({ width: 1280, interactive: false, clientId: 'local-console' }),
+    true,
+  );
+
+  // Interactive local desktop HUMAN_TAKEOVER allows explicit narrow window resizes
+  assert.equal(
+    shouldSendHostBrowserResize({ width: 640, interactive: true, clientId: 'local-console' }),
+    true,
+  );
+
+  // Degenerate measurements are rejected
+  assert.equal(
+    shouldSendHostBrowserResize({ width: 0, interactive: true, clientId: 'local-console' }),
+    false,
+  );
+  assert.equal(
+    shouldSendHostBrowserResize({ width: Number.NaN, interactive: true, clientId: 'local-console' }),
+    false,
+  );
+
+  const vpSrc = readFileSync(resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'), 'utf8');
+  assert.match(vpSrc, /!shouldSendHostBrowserResize\(/);
+});
+
+test('HostBrowserViewport IME composition controller dispatches CJK/dead-key char events without duplicating ASCII or breaking shortcuts', async () => {
+  const {
+    HostBrowserViewport,
+    buildHostBrowserCharMessages,
+    createHostBrowserImeController,
+    isHostBrowserImeKeyEvent,
+  } = await import('../src/components/HostBrowserViewport');
+
+  assert.equal(isHostBrowserImeKeyEvent({ isComposing: true, key: 'a' }), true);
+  assert.equal(isHostBrowserImeKeyEvent({ keyCode: 229, key: 'Enter' }), true);
+  assert.equal(isHostBrowserImeKeyEvent({ key: 'Process' }), true);
+  assert.equal(isHostBrowserImeKeyEvent({ key: 'Dead' }), true);
+  assert.equal(isHostBrowserImeKeyEvent({ key: 'a', keyCode: 65 }), false);
+
+  // Multi-character CJK phrases & surrogate-pair emoji split per Unicode code point
+  assert.deepEqual(buildHostBrowserCharMessages('你好世界今天'), [
+    { type: 'key', eventType: 'char', text: '你' },
+    { type: 'key', eventType: 'char', text: '好' },
+    { type: 'key', eventType: 'char', text: '世' },
+    { type: 'key', eventType: 'char', text: '界' },
+    { type: 'key', eventType: 'char', text: '今' },
+    { type: 'key', eventType: 'char', text: '天' },
+  ]);
+  assert.deepEqual(buildHostBrowserCharMessages('é🚀\r\n'), [
+    { type: 'key', eventType: 'char', text: 'é' },
+    { type: 'key', eventType: 'char', text: '🚀' },
+    { type: 'key', eventType: 'char', text: '\r' },
+  ]);
+
+  let interactive = true;
+  let fakeNow = 1_000;
+  const sent: Array<Record<string, unknown>> = [];
+  const ime = createHostBrowserImeController({
+    isInteractive: () => interactive,
+    sendMessage: (msg) => {
+      sent.push(msg as unknown as Record<string, unknown>);
+      return true;
+    },
+    now: () => fakeNow,
+  });
+
+  const makeKeyEvent = (
+    overrides: Partial<{
+      key: string;
+      code: string;
+      keyCode: number;
+      altKey: boolean;
+      ctrlKey: boolean;
+      metaKey: boolean;
+      shiftKey: boolean;
+      isComposing: boolean;
+    }>,
+  ) => {
+    let prevented = false;
+    let stopped = false;
+    return {
+      key: 'a',
+      code: 'KeyA',
+      keyCode: 65,
+      ...overrides,
+      preventDefault: () => {
+        prevented = true;
+      },
+      stopPropagation: () => {
+        stopped = true;
+      },
+      get prevented() {
+        return prevented;
+      },
+      get stopped() {
+        return stopped;
+      },
+    };
+  };
+
+  // 1. Plain ASCII keystroke calls preventDefault and never duplicates via input
+  const asciiDown = makeKeyEvent({ key: 'a', code: 'KeyA', keyCode: 65 });
+  const asciiUp = makeKeyEvent({ key: 'a', code: 'KeyA', keyCode: 65 });
+  ime.onKeyDown(asciiDown);
+  ime.onKeyUp(asciiUp);
+  assert.equal(asciiDown.prevented, true);
+  assert.equal(asciiUp.prevented, true);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].eventType, 'keyDown');
+  assert.equal(sent[0].text, 'a');
+  assert.equal(sent[1].eventType, 'keyUp');
+
+  // 2. Keyboard shortcuts (Cmd+C / Ctrl+A) keep exact modifiers and no text payload
+  sent.length = 0;
+  const cmdC = makeKeyEvent({ key: 'c', code: 'KeyC', keyCode: 67, metaKey: true });
+  ime.onKeyDown(cmdC);
+  assert.equal(cmdC.prevented, true);
+  assert.deepEqual(sent, [
+    {
+      type: 'key',
+      eventType: 'keyDown',
+      key: 'c',
+      code: 'KeyC',
+      windowsVirtualKeyCode: 67,
+      modifiers: 4,
+    },
+  ]);
+
+  // 3. CJK IME composition: keydowns during composition are NOT prevented and NOT sent;
+  //    compositionend dispatches char events, clears sink, suppresses trailing WKWebView input & Enter keyUp
+  sent.length = 0;
+  const sink = { value: '' };
+  const pinyinN = makeKeyEvent({ key: 'Process', code: 'KeyN', keyCode: 229, isComposing: true });
+  ime.onKeyDown(pinyinN);
+  assert.equal(pinyinN.prevented, false);
+  ime.onCompositionStart();
+  assert.equal(ime.isComposing, true);
+  sink.value = 'ni';
+  ime.onInput({ isComposing: true, inputType: 'insertCompositionText', data: 'ni' }, sink);
+  assert.equal(sink.value, 'ni', 'must preserve preedit buffer while actively composing');
+
+  const commitEnterDown = makeKeyEvent({ key: 'Enter', code: 'Enter', keyCode: 229, isComposing: true });
+  ime.onKeyDown(commitEnterDown);
+  assert.equal(commitEnterDown.prevented, false);
+
+  sink.value = '你好';
+  ime.onCompositionEnd('你好', sink);
+  assert.equal(ime.isComposing, false);
+  assert.equal(sink.value, '');
+
+  // Trailing Safari/WKWebView insertFromComposition and immediate duplicate plain input must be ignored
+  ime.onInput({ isComposing: false, inputType: 'insertFromComposition', data: '你好' }, sink);
+  fakeNow += 5;
+  sink.value = '你好';
+  ime.onInput({ isComposing: false, inputType: 'insertText', data: '你好' }, sink);
+
+  // Stray Enter keyUp right after compositionend must be suppressed
+  const commitEnterUp = makeKeyEvent({ key: 'Enter', code: 'Enter', keyCode: 13, isComposing: false });
+  ime.onKeyUp(commitEnterUp);
+  assert.deepEqual(sent, [
+    { type: 'key', eventType: 'char', text: '你' },
+    { type: 'key', eventType: 'char', text: '好' },
+  ]);
+
+  // 4. Subsequent normal Enter submits cleanly
+  sent.length = 0;
+  const realEnterDown = makeKeyEvent({ key: 'Enter', code: 'Enter', keyCode: 13 });
+  const realEnterUp = makeKeyEvent({ key: 'Enter', code: 'Enter', keyCode: 13 });
+  ime.onKeyDown(realEnterDown);
+  ime.onKeyUp(realEnterUp);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].eventType, 'keyDown');
+  assert.equal(sent[0].text, '\r');
+  assert.equal(sent[1].eventType, 'keyUp');
+
+  // 5. Cancelled IME composition (Escape -> empty ev.data) must send nothing
+  sent.length = 0;
+  ime.onCompositionStart();
+  sink.value = 'ni';
+  ime.onCompositionEnd('', sink);
+  assert.equal(sent.length, 0);
+  assert.equal(sink.value, '');
+
+  // 6. Dead key (Option+e -> é) leaves Dead keydown unprevented and commits accented char
+  sent.length = 0;
+  const deadDown = makeKeyEvent({ key: 'Dead', code: 'KeyE', keyCode: 69, altKey: true });
+  ime.onKeyDown(deadDown);
+  assert.equal(deadDown.prevented, false);
+  ime.onKeyUp(makeKeyEvent({ key: 'e', code: 'KeyE', keyCode: 69 }));
+  fakeNow += 200;
+  sink.value = 'é';
+  ime.onInput({ isComposing: false, inputType: 'insertText', data: 'é' }, sink);
+  assert.deepEqual(sent, [{ type: 'key', eventType: 'char', text: 'é' }]);
+  assert.equal(sink.value, '');
+
+  // 7. Read-only AGENT_CONTROL blocks all IME/keyboard dispatch
+  sent.length = 0;
+  interactive = false;
+  ime.onCompositionStart();
+  ime.onCompositionEnd('测试', sink);
+  ime.onPaste('粘贴', sink);
+  assert.equal(sent.length, 0);
+
+  // 8. SSR includes accessible hidden IME textarea sink
+  const interactiveHtml = renderToStaticMarkup(
+    React.createElement(HostBrowserViewport, { interactive: true }),
+  );
+  assert.match(interactiveHtml, /<textarea[^>]*class="hi0-host-browser-ime-input"/);
+  assert.match(interactiveHtml, /data-ime-sink="true"/);
+
+  const readOnlyHtml = renderToStaticMarkup(
+    React.createElement(HostBrowserViewport, { interactive: false }),
+  );
+  assert.match(readOnlyHtml, /<textarea[^>]*class="hi0-host-browser-ime-input"[^>]*readonly=""/i);
+});

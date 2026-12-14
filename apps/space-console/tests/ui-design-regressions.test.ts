@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
@@ -12,7 +12,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 // Use node:module `register()` (Node 20.6+ / 22.14+) rather than `registerHooks()` (Node 22.15+).
 const assetLoaderSource = `
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export async function resolve(specifier, context, nextResolve) {
   if (specifier.endsWith('?raw')) {
@@ -420,4 +420,141 @@ test('stale lazy chunks and changed Hub consoleBuildId trigger clean reload', as
   const mainSrc = readFileSync(resolve(consoleRoot, 'src/main.tsx'), 'utf8');
   assert.match(mainSrc, /<AppErrorBoundary>/, 'main.tsx must wrap the root tree in AppErrorBoundary');
   assert.match(mainSrc, /vite:preloadError/, 'main.tsx must recover cleanly from Vite preload errors');
+});
+
+test('Cloud light-mode Dynamic Island defines WCAG AA CTA/accent tokens and matches blocked state selector', async () => {
+  const checkScriptUrl = pathToFileURL(
+    resolve(repoRoot, 'packages/design-system/scripts/check-design-system.mjs'),
+  ).href;
+  const { contrastRatio } = (await import(checkScriptUrl)) as {
+    contrastRatio: (a: string, b: string) => number;
+  };
+
+  const diCss = readFileSync(
+    resolve(consoleRoot, 'src/agent-island/dynamic-island-morph.css'),
+    'utf8',
+  );
+
+  // Strictly matte (glassBlur: 0px)
+  assert.doesNotMatch(diCss, /backdrop-filter\s*:\s*[^;]*blur\s*\(/i);
+
+  // Light-mode shell defines --hi0-accent-text: #1868c4 (>= 4.5:1 on white shell & #f5f6f8 card)
+  const lightShellBlock = diCss.match(/:root\[data-theme='light'\]\s+\.hi0-di-shell\s*\{([^}]*)\}/);
+  assert.ok(lightShellBlock, 'Cloud Dynamic Island must define :root[data-theme="light"] .hi0-di-shell');
+  assert.match(lightShellBlock[1], /--hi0-accent-text:\s*#1868c4\s*;/i);
+  assert.ok(contrastRatio('#1868c4', '#ffffff') >= 4.5);
+  assert.ok(contrastRatio('#1868c4', '#f5f6f8') >= 4.5);
+
+  // Light-mode alert selector matches both [data-state='alert'] and [data-state='blocked']
+  assert.match(
+    diCss,
+    /:root\[data-theme='light'\]\s+\.hi0-di-shell\[data-state='alert'\],\s*:root\[data-theme='light'\]\s+\.hi0-di-shell\[data-state='blocked'\]\s*\{/,
+  );
+
+  // Light-mode pill CTAs (base, --stop, --handback, plus hover) exist and satisfy WCAG AA >= 4.5:1
+  const extractPair = (selectorPattern: RegExp) => {
+    const m = diCss.match(selectorPattern);
+    assert.ok(m, `Missing Cloud Dynamic Island rule for ${selectorPattern}`);
+    const bg = m[1].match(/background:\s*(#[0-9a-fA-F]{6})/);
+    const fg = m[1].match(/color:\s*(#[0-9a-fA-F]{6})/);
+    assert.ok(bg && fg, `Rule ${selectorPattern} must specify matte hex background and color`);
+    return { bg: bg[1], fg: fg[1] };
+  };
+
+  for (const [label, re] of [
+    ['pill-cta', /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta\s*\{([^}]*)\}/],
+    ['pill-cta:hover', /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta:hover\s*\{([^}]*)\}/],
+    ['pill-cta--stop', /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta--stop\s*\{([^}]*)\}/],
+    ['pill-cta--stop:hover', /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta--stop:hover\s*\{([^}]*)\}/],
+    ['pill-cta--handback', /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta--handback\s*\{([^}]*)\}/],
+    ['pill-cta--handback:hover', /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta--handback:hover\s*\{([^}]*)\}/],
+  ] as const) {
+    const { fg, bg } = extractPair(re);
+    const ratio = contrastRatio(fg, bg);
+    assert.ok(ratio >= 4.5, `${label} (${fg} on ${bg}) contrast ${ratio.toFixed(2)}:1 < 4.5:1`);
+  }
+});
+
+test('Quick Look Studio iframe CSP allows loopback/hi0.localhost origins and MCP embed routes external opens via hi0-mcp-open-url', async () => {
+  const indexHtml = readFileSync(resolve(consoleRoot, 'index.html'), 'utf8');
+  assert.match(
+    indexHtml,
+    /frame-src\s+'self'\s+http:\/\/127\.0\.0\.1:\*\s+http:\/\/localhost:\*\s+http:\/\/hi0\.localhost:\*\s+http:\/\/\*\.hi0\.localhost:\*;/,
+    'index.html CSP must allow local loopback and hi0.localhost Studio iframes',
+  );
+
+  const qlSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'),
+    'utf8',
+  );
+  assert.doesNotMatch(
+    qlSrc,
+    /\bwindow\.open\s*\(/,
+    'SpaceQuickLookOverlay must route external opens via openQuickLookExternalUrl instead of raw window.open',
+  );
+
+  const { isMcpEmbedWindow, openQuickLookExternalUrl } = await import(
+    '../src/components/SpaceQuickLookOverlay'
+  );
+
+  assert.equal(isMcpEmbedWindow('?mcp=1&theme=light'), true);
+  assert.equal(isMcpEmbedWindow('?theme=light'), false);
+
+  // In MCP embed mode, posts hi0-mcp-open-url to parent (resolving relative URLs against location.href)
+  const posted: Array<{ msg: unknown; origin: string }> = [];
+  const opened: string[] = [];
+  const parentStub = {
+    postMessage: (msg: unknown, origin: string) => {
+      posted.push({ msg, origin });
+    },
+  };
+  openQuickLookExternalUrl('https://example.com/docs', {
+    win: {
+      location: { search: '?mcp=1', href: 'http://localhost:17700/?mcp=1' },
+      parent: parentStub,
+      open: (u) => opened.push(u),
+    },
+  });
+  openQuickLookExternalUrl('/api/mcp-app-proxy/frame/tok123?__hi0_theme=light', {
+    win: {
+      location: { search: '?mcp=1', href: 'http://hi0.localhost:17700/?mcp=1' },
+      parent: parentStub,
+      open: (u) => opened.push(u),
+    },
+  });
+  assert.deepEqual(posted, [
+    { msg: { type: 'hi0-mcp-open-url', url: 'https://example.com/docs' }, origin: '*' },
+    {
+      msg: {
+        type: 'hi0-mcp-open-url',
+        url: 'http://hi0.localhost:17700/api/mcp-app-proxy/frame/tok123?__hi0_theme=light',
+      },
+      origin: '*',
+    },
+  ]);
+  assert.equal(opened.length, 0);
+
+  // Outside MCP embed mode, opens directly in a new tab
+  posted.length = 0;
+  openQuickLookExternalUrl('http://127.0.0.1:17700/api/mcp-app-proxy/frame/tok123', {
+    win: {
+      location: { search: '', href: 'http://127.0.0.1:17700/' },
+      parent: parentStub,
+      open: (u) => opened.push(u),
+    },
+  });
+  assert.equal(posted.length, 0);
+  assert.deepEqual(opened, ['http://127.0.0.1:17700/api/mcp-app-proxy/frame/tok123']);
+
+  // Non-http(s) URLs are rejected
+  opened.length = 0;
+  openQuickLookExternalUrl('javascript:alert(1)', {
+    win: {
+      location: { search: '?mcp=1', href: 'http://127.0.0.1:17700/?mcp=1' },
+      parent: parentStub,
+      open: (u) => opened.push(u),
+    },
+  });
+  assert.equal(posted.length, 0);
+  assert.equal(opened.length, 0);
 });

@@ -11,6 +11,7 @@ export const HOST_BROWSER_FRAME_HEADER_BYTES = 10;
 export const MIN_MEASURED_VIEWPORT_PX = 100;
 export const MIN_BROWSER_VIEWPORT_WIDTH = 280;
 export const MIN_BROWSER_VIEWPORT_HEIGHT = 200;
+export const MIN_UNATTENDED_BROWSER_RESIZE_WIDTH = 1024;
 export const MAX_BROWSER_VIEWPORT_WIDTH = 3840;
 export const MAX_BROWSER_VIEWPORT_HEIGHT = 2160;
 
@@ -223,6 +224,27 @@ export function clampBrowserViewportSize(
 }
 
 /**
+ * Guard against narrow non-interactive viewers (AGENT_CONTROL) or narrow MCP side panes (< 1024px)
+ * resizing the shared Host GPU Browser viewport into a mobile strip mid-automation.
+ */
+export function shouldSendHostBrowserResize(opts: {
+  width: number;
+  interactive: boolean;
+  clientId?: string;
+}): boolean {
+  if (!Number.isFinite(opts.width) || opts.width <= 0) {
+    return false;
+  }
+  if (
+    (!opts.interactive || opts.clientId === 'mcp-console') &&
+    opts.width < MIN_UNATTENDED_BROWSER_RESIZE_WIDTH
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Compute centered contain-fit display rect for a remote browser viewport inside a container.
  */
 export function computeContainedRect(
@@ -386,6 +408,170 @@ export function resolveWindowsVirtualKeyCode(
     }
   }
   return undefined;
+}
+
+export function isHostBrowserImeKeyEvent(ev: {
+  isComposing?: boolean;
+  keyCode?: number;
+  key?: string;
+}): boolean {
+  return (
+    Boolean(ev.isComposing) ||
+    ev.keyCode === 229 ||
+    ev.key === 'Process' ||
+    ev.key === 'Dead'
+  );
+}
+
+/**
+ * Build CDP `char` key messages for IME-committed or pasted text.
+ * Dispatches one message per Unicode code point so multi-character CJK phrases
+ * never truncate against Blink's WebKeyboardEvent 4-code-unit text buffer.
+ */
+export function buildHostBrowserCharMessages(text: string): HostBrowserKeyMessage[] {
+  if (!text) return [];
+  const normalized = text.replace(/\r\n?/g, '\r').replace(/\n/g, '\r');
+  const messages: HostBrowserKeyMessage[] = [];
+  for (const ch of normalized) {
+    messages.push({
+      type: 'key',
+      eventType: 'char',
+      text: ch,
+    });
+  }
+  return messages;
+}
+
+export interface HostBrowserImeKeyboardEventLike {
+  key: string;
+  code?: string;
+  keyCode?: number;
+  which?: number;
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  shiftKey?: boolean;
+  isComposing?: boolean;
+  preventDefault: () => void;
+  stopPropagation: () => void;
+}
+
+export interface HostBrowserImeInputEventLike {
+  isComposing?: boolean;
+  inputType?: string;
+  data?: string | null;
+}
+
+/**
+ * Pure keyboard + IME composition controller shared by the interactive canvas
+ * and hidden IME textarea sink so CJK/dead-key input commits cleanly via CDP
+ * `char` events without duplicating ASCII keystrokes or breaking shortcuts.
+ */
+export function createHostBrowserImeController(opts: {
+  isInteractive: () => boolean;
+  sendMessage: (msg: HostBrowserClientMessage) => boolean;
+  now?: () => number;
+}) {
+  const now = opts.now ?? (() => Date.now());
+  let composing = false;
+  const suppressedImeKeys = new Set<string>();
+  let lastCompositionCommit: { text: string; ts: number } | null = null;
+
+  const dispatchCommittedText = (text: string) => {
+    if (!opts.isInteractive() || !text) return;
+    for (const msg of buildHostBrowserCharMessages(text)) {
+      opts.sendMessage(msg);
+    }
+  };
+
+  return {
+    get isComposing(): boolean {
+      return composing;
+    },
+    reset(sink?: { value: string } | null) {
+      composing = false;
+      suppressedImeKeys.clear();
+      lastCompositionCommit = null;
+      if (sink) sink.value = '';
+    },
+    onKeyDown(ev: HostBrowserImeKeyboardEventLike) {
+      if (!opts.isInteractive()) return;
+      const keyId = ev.code || ev.key;
+      if (composing || isHostBrowserImeKeyEvent(ev)) {
+        if (keyId) suppressedImeKeys.add(keyId);
+        return;
+      }
+      if (keyId) suppressedImeKeys.delete(keyId);
+      ev.preventDefault();
+      ev.stopPropagation();
+      opts.sendMessage(buildHostBrowserKeyMessage('keyDown', ev));
+    },
+    onKeyUp(ev: HostBrowserImeKeyboardEventLike) {
+      if (!opts.isInteractive()) return;
+      const keyId = ev.code || ev.key;
+      if (composing || isHostBrowserImeKeyEvent(ev)) {
+        if (keyId) suppressedImeKeys.delete(keyId);
+        return;
+      }
+      if (keyId && suppressedImeKeys.delete(keyId)) {
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      opts.sendMessage(buildHostBrowserKeyMessage('keyUp', ev));
+    },
+    onCompositionStart() {
+      if (!opts.isInteractive()) return;
+      composing = true;
+      lastCompositionCommit = null;
+    },
+    onCompositionEnd(data: string | null | undefined, sink?: { value: string } | null) {
+      composing = false;
+      const committed = typeof data === 'string' ? data : (sink?.value ?? '');
+      if (sink) sink.value = '';
+      if (!opts.isInteractive() || !committed) return;
+      lastCompositionCommit = { text: committed, ts: now() };
+      dispatchCommittedText(committed);
+    },
+    onInput(ev: HostBrowserImeInputEventLike, sink?: { value: string } | null) {
+      if (!opts.isInteractive()) {
+        if (sink) sink.value = '';
+        return;
+      }
+      if (composing || ev.isComposing) {
+        return;
+      }
+      const inputType = typeof ev.inputType === 'string' ? ev.inputType : '';
+      const text = sink?.value || (typeof ev.data === 'string' ? ev.data : '');
+      if (sink) sink.value = '';
+      if (!text) return;
+      if (inputType === 'insertFromComposition' || inputType === 'insertCompositionText') {
+        return;
+      }
+      if (inputType && !inputType.startsWith('insert')) {
+        return;
+      }
+      if (
+        lastCompositionCommit &&
+        lastCompositionCommit.text === text &&
+        now() - lastCompositionCommit.ts < 50
+      ) {
+        lastCompositionCommit = null;
+        return;
+      }
+      dispatchCommittedText(text);
+    },
+    onPaste(pastedText: string, sink?: { value: string } | null) {
+      if (sink) sink.value = '';
+      if (!opts.isInteractive() || !pastedText) return;
+      dispatchCommittedText(pastedText);
+    },
+    onBlur(sink?: { value: string } | null) {
+      composing = false;
+      suppressedImeKeys.clear();
+      if (sink) sink.value = '';
+    },
+  };
 }
 
 export function buildHostBrowserKeyMessage(
@@ -760,6 +946,25 @@ function normalizeWheelDelta(
   return delta;
 }
 
+const HOST_BROWSER_IME_SINK_STYLE: React.CSSProperties = {
+  position: 'absolute',
+  left: 8,
+  top: 8,
+  width: 1,
+  height: 1,
+  padding: 0,
+  margin: 0,
+  border: 0,
+  outline: 'none',
+  opacity: 0,
+  resize: 'none',
+  overflow: 'hidden',
+  pointerEvents: 'none',
+  background: 'transparent',
+  color: 'transparent',
+  caretColor: 'transparent',
+};
+
 export function HostBrowserViewport({
   interactive,
   clientId = 'local-console',
@@ -773,6 +978,7 @@ export function HostBrowserViewport({
   const { t } = useI18n();
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
   const interactiveRef = useRef(interactive);
@@ -834,6 +1040,16 @@ export function HostBrowserViewport({
       return false;
     }
   };
+  const sendMessageRef = useRef(sendMessage);
+  sendMessageRef.current = sendMessage;
+
+  const imeControllerRef = useRef<ReturnType<typeof createHostBrowserImeController> | null>(null);
+  if (!imeControllerRef.current) {
+    imeControllerRef.current = createHostBrowserImeController({
+      isInteractive: () => interactiveRef.current,
+      sendMessage: (msg) => sendMessageRef.current(msg),
+    });
+  }
 
   const getLogicalViewport = (): ViewportSizeLike => {
     const sv = serverViewportRef.current;
@@ -863,6 +1079,15 @@ export function HostBrowserViewport({
     if (!wrapper) return;
     const clamped = clampBrowserViewportSize(wrapper.clientWidth, wrapper.clientHeight);
     if (!clamped) return;
+    if (
+      !shouldSendHostBrowserResize({
+        width: clamped.width,
+        interactive: interactiveRef.current,
+        clientId,
+      })
+    ) {
+      return;
+    }
     const dpr = Math.min(Math.max(window.devicePixelRatio || 2, 1), 3);
     const sig = `${clamped.width}x${clamped.height}@${dpr}`;
     if (!force && sig === lastSentResizeSigRef.current) return;
@@ -911,10 +1136,17 @@ export function HostBrowserViewport({
     };
   }, []);
 
-  // When transitioning from read-only AGENT_CONTROL -> interactive HUMAN_TAKEOVER, force-sync viewport size
+  // When transitioning from read-only AGENT_CONTROL -> interactive HUMAN_TAKEOVER, force-sync viewport size;
+  // when returning to read-only, cleanly abort any active IME sink focus/composition state.
   useEffect(() => {
     if (interactive) {
       sendCurrentViewportResizeRef.current(true);
+      return;
+    }
+    const imeInput = imeInputRef.current;
+    imeControllerRef.current?.reset(imeInput);
+    if (imeInput && typeof document !== 'undefined' && document.activeElement === imeInput) {
+      imeInput.blur();
     }
   }, [interactive]);
 
@@ -1332,15 +1564,48 @@ export function HostBrowserViewport({
     }
   };
 
+  const positionImeAnchor = (clientX: number, clientY: number) => {
+    const imeInput = imeInputRef.current;
+    const wrapper = wrapperRef.current;
+    if (!imeInput || !wrapper) return;
+    const rect = wrapper.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const x = Math.max(0, Math.min(rect.width - 2, Math.round(clientX - rect.left)));
+    const y = Math.max(0, Math.min(rect.height - 2, Math.round(clientY - rect.top)));
+    imeInput.style.left = `${x}px`;
+    imeInput.style.top = `${y}px`;
+  };
+
+  const focusInputTarget = () => {
+    const imeInput = imeInputRef.current;
+    if (imeInput && interactiveRef.current) {
+      if (document.activeElement !== imeInput) {
+        imeInput.focus({ preventScroll: true });
+      }
+      return;
+    }
+    const canvas = canvasRef.current;
+    if (canvas && document.activeElement !== canvas) {
+      canvas.focus({ preventScroll: true });
+    }
+  };
+
+  const handleCanvasFocus = () => {
+    if (!interactiveRef.current) return;
+    const imeInput = imeInputRef.current;
+    if (imeInput && document.activeElement !== imeInput) {
+      imeInput.focus({ preventScroll: true });
+    }
+  };
+
   const handleMouseDown = (ev: React.MouseEvent<HTMLCanvasElement>) => {
     if (!interactiveRef.current) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     ev.preventDefault();
     onInteractRef.current?.();
-    if (document.activeElement !== canvas) {
-      canvas.focus({ preventScroll: true });
-    }
+    positionImeAnchor(ev.clientX, ev.clientY);
+    focusInputTarget();
 
     flushQueuedMove();
     const pt = mapClientPointToViewport(
@@ -1410,20 +1675,70 @@ export function HostBrowserViewport({
     scheduleMouseMove(ev.clientX, ev.clientY, ev.buttons, computeCdpModifiers(ev));
   };
 
-  const handleKeyDown = (ev: React.KeyboardEvent<HTMLCanvasElement>) => {
-    if (!interactiveRef.current) return;
-    if (ev.nativeEvent.isComposing || ev.keyCode === 229) return;
-    ev.preventDefault();
-    ev.stopPropagation();
-    sendMessage(buildHostBrowserKeyMessage('keyDown', ev));
+  const handleKeyDown = (ev: React.KeyboardEvent<HTMLElement>) => {
+    imeControllerRef.current?.onKeyDown({
+      key: ev.key,
+      code: ev.code,
+      keyCode: ev.keyCode,
+      which: ev.which,
+      altKey: ev.altKey,
+      ctrlKey: ev.ctrlKey,
+      metaKey: ev.metaKey,
+      shiftKey: ev.shiftKey,
+      isComposing: ev.nativeEvent.isComposing,
+      preventDefault: () => ev.preventDefault(),
+      stopPropagation: () => ev.stopPropagation(),
+    });
   };
 
-  const handleKeyUp = (ev: React.KeyboardEvent<HTMLCanvasElement>) => {
+  const handleKeyUp = (ev: React.KeyboardEvent<HTMLElement>) => {
+    imeControllerRef.current?.onKeyUp({
+      key: ev.key,
+      code: ev.code,
+      keyCode: ev.keyCode,
+      which: ev.which,
+      altKey: ev.altKey,
+      ctrlKey: ev.ctrlKey,
+      metaKey: ev.metaKey,
+      shiftKey: ev.shiftKey,
+      isComposing: ev.nativeEvent.isComposing,
+      preventDefault: () => ev.preventDefault(),
+      stopPropagation: () => ev.stopPropagation(),
+    });
+  };
+
+  const handleCompositionStart = () => {
+    imeControllerRef.current?.onCompositionStart();
+  };
+
+  const handleCompositionEnd = (ev: React.CompositionEvent<HTMLTextAreaElement>) => {
+    imeControllerRef.current?.onCompositionEnd(ev.data, imeInputRef.current);
+  };
+
+  const handleImeInput = (ev: React.FormEvent<HTMLTextAreaElement>) => {
+    const nativeEv = ev.nativeEvent as InputEvent;
+    imeControllerRef.current?.onInput(
+      {
+        isComposing: nativeEv.isComposing,
+        inputType: nativeEv.inputType,
+        data: nativeEv.data,
+      },
+      imeInputRef.current,
+    );
+  };
+
+  const handleImePaste = (ev: React.ClipboardEvent<HTMLTextAreaElement>) => {
     if (!interactiveRef.current) return;
-    if (ev.nativeEvent.isComposing || ev.keyCode === 229) return;
     ev.preventDefault();
     ev.stopPropagation();
-    sendMessage(buildHostBrowserKeyMessage('keyUp', ev));
+    imeControllerRef.current?.onPaste(
+      ev.clipboardData?.getData('text/plain') ?? '',
+      imeInputRef.current,
+    );
+  };
+
+  const handleImeBlur = () => {
+    imeControllerRef.current?.onBlur(imeInputRef.current);
   };
 
   const handleContextMenu = (ev: React.MouseEvent<HTMLCanvasElement>) => {
@@ -1478,11 +1793,32 @@ export function HostBrowserViewport({
         aria-label={t('browser.viewportAria')}
         data-interactive={String(interactive)}
         style={canvasStyle}
+        onFocus={handleCanvasFocus}
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onKeyDown={handleKeyDown}
         onKeyUp={handleKeyUp}
         onContextMenu={handleContextMenu}
+      />
+      <textarea
+        ref={imeInputRef}
+        className="hi0-host-browser-ime-input"
+        tabIndex={-1}
+        aria-label={t('browser.viewportAria')}
+        data-ime-sink="true"
+        autoCapitalize="off"
+        autoComplete="off"
+        autoCorrect="off"
+        spellCheck={false}
+        readOnly={!interactive}
+        style={HOST_BROWSER_IME_SINK_STYLE}
+        onKeyDown={handleKeyDown}
+        onKeyUp={handleKeyUp}
+        onCompositionStart={handleCompositionStart}
+        onCompositionEnd={handleCompositionEnd}
+        onInput={handleImeInput}
+        onPaste={handleImePaste}
+        onBlur={handleImeBlur}
       />
 
       {connectionState === 'reconnecting' ? (
