@@ -1,0 +1,114 @@
+name: Windows Smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Optional branch or ref (defaults to current branch)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-smoke:
+    name: Fast Windows Smoke (Edge Host Browser + MCP Apps + WinShell)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.29.3
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.14.0
+          cache: pnpm
+
+      - name: Setup Rust MSVC toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and win-shell target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            apps/win-shell/target
+          key: win-smoke-cargo-${{ hashFiles('apps/win-shell/Cargo.toml') }}
+          restore-keys: |
+            win-smoke-cargo-
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Hub and MCP packages
+        run: |
+          pnpm --filter @hi0/protocol build
+          pnpm --filter @hi0/wland-hub build
+          pnpm --filter @hi0/mcp-server build
+
+      - name: Run Rust win-shell tests and Windows compile check
+        shell: pwsh
+        run: |
+          Push-Location apps/win-shell
+          try {
+            cargo test --target x86_64-pc-windows-msvc
+            cargo check --release --target x86_64-pc-windows-msvc
+          } finally {
+            Pop-Location
+          }
+
+      - name: Run Windows platform, MCP Apps, stdio, and live Edge Host Browser smoke tests
+        shell: pwsh
+        env:
+          HI0_VAULT_KEYFILE_ONLY: '0'
+        run: |
+          $beforePids = @(Get-Process -Name msedge, chrome -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+          Write-Host "Pre-existing browser PIDs: $($beforePids -join ', ')"
+
+          Push-Location packages/wland-hub
+          try {
+            node --import tsx --test `
+              tests/windows-platform.test.ts `
+              tests/host-browser.test.ts `
+              tests/host-browser-routes.test.ts `
+              tests/mcp-app.test.ts `
+              tests/users-and-host-mcp.test.ts `
+              tests/hi0-cli.test.ts
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+          Push-Location packages/mcp-server
+          try {
+            node --import tsx --test tests/stdio.test.ts
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+          Start-Sleep -Seconds 2
+          $afterPids = @(Get-Process -Name msedge, chrome -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+          $leaked = @($afterPids | Where-Object { $beforePids -notcontains $_ })
+          if ($leaked.Count -gt 0) {
+            Write-Error "Leaked host browser process(es) survived after Windows smoke tests: $($leaked -join ', ')"
+            exit 1
+          }
+          Write-Host 'OK: Zero leaked msedge/chrome processes after live Windows host-browser smoke.'
