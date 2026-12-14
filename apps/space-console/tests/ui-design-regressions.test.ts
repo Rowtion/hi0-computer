@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { registerHooks } from 'node:module';
+import { register } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -9,40 +9,46 @@ import { renderToStaticMarkup } from 'react-dom/server';
 
 (globalThis as { React?: unknown }).React = React;
 
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier.endsWith('?raw')) {
-      return nextResolve(specifier.slice(0, -4), context);
-    }
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    if (/\.(svg|png|webp|jpg|jpeg|ico)(\?.*)?$/i.test(url)) {
-      return {
-        format: 'module',
-        shortCircuit: true,
-        source: `export default ${JSON.stringify(url)};`,
-      };
-    }
-    if (/\.css(\?.*)?$/i.test(url)) {
-      return {
-        format: 'module',
-        shortCircuit: true,
-        source: 'export default {};',
-      };
-    }
-    if (/\.md(\?.*)?$/i.test(url)) {
-      const cleanPath = fileURLToPath(url.split('?')[0]!);
-      const raw = readFileSync(cleanPath, 'utf8');
-      return {
-        format: 'module',
-        shortCircuit: true,
-        source: `export default ${JSON.stringify(raw)};`,
-      };
-    }
-    return nextLoad(url, context);
-  },
-});
+// Use node:module `register()` (Node 20.6+ / 22.14+) rather than `registerHooks()` (Node 22.15+).
+const assetLoaderSource = `
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+export async function resolve(specifier, context, nextResolve) {
+  if (specifier.endsWith('?raw')) {
+    return nextResolve(specifier.slice(0, -4), context);
+  }
+  return nextResolve(specifier, context);
+}
+
+export async function load(url, context, nextLoad) {
+  if (/\\.(svg|png|webp|jpg|jpeg|ico)(\\?.*)?$/i.test(url)) {
+    return {
+      format: 'module',
+      shortCircuit: true,
+      source: 'export default ' + JSON.stringify(url) + ';',
+    };
+  }
+  if (/\\.css(\\?.*)?$/i.test(url)) {
+    return {
+      format: 'module',
+      shortCircuit: true,
+      source: 'export default {};',
+    };
+  }
+  if (/\\.md(\\?.*)?$/i.test(url)) {
+    const cleanPath = fileURLToPath(url.split('?')[0]);
+    const raw = readFileSync(cleanPath, 'utf8');
+    return {
+      format: 'module',
+      shortCircuit: true,
+      source: 'export default ' + JSON.stringify(raw) + ';',
+    };
+  }
+  return nextLoad(url, context);
+}
+`;
+register(`data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').toString('base64')}`);
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1860,10 +1860,29 @@ test('/embed-desktop gates Space Console framing behind viewerToken while keepin
     assert.match(await embedRes.text(), /Space Console/);
 
     // 5. hi0.localhost:<port> is accepted as a trusted Hub Host and Origin
-    const hi0OriginRes = await fetch(`http://hi0.localhost:${hub.port}/api/status`, {
-      headers: { Origin: `http://hi0.localhost:${hub.port}` },
+    // Connect via 127.0.0.1 with explicit Host header because Windows OS DNS does not resolve *.localhost
+    // (Chromium/WebView2 resolves *.localhost natively per RFC 6761).
+    const hi0OriginStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
+      const req = httpRequest(
+        {
+          host: '127.0.0.1',
+          port: hub.port,
+          path: '/api/status',
+          method: 'GET',
+          headers: {
+            Host: `hi0.localhost:${hub.port}`,
+            Origin: `http://hi0.localhost:${hub.port}`,
+          },
+        },
+        (res) => {
+          res.resume();
+          res.once('end', () => resolveStatus(res.statusCode ?? 0));
+        },
+      );
+      req.once('error', rejectStatus);
+      req.end();
     });
-    assert.equal(hi0OriginRes.status, 200);
+    assert.equal(hi0OriginStatus, 200);
 
     // 6. Connecting /ws/control?clientId=mcp-console registers liveViewerOpen
     const controlWs = new WebSocket(`ws://127.0.0.1:${hub.port}/ws/control?clientId=mcp-console`, {

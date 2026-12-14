@@ -392,9 +392,23 @@ test('P0-6, P0-8 & P1-4: VmDriver boot HI0_EGRESS_* env vars, UTF-8 safe 4MiB ex
       }
     }
 
+    // Local stub launcher server returning 501 Not Implemented to CONNECT /dev/tunnel so
+    // DevPortProxyManager deterministically triggers its legacy stdin-piped Python fallback
+    // on every OS without depending on any real container running on port 18082.
+    const legacyLauncher = createServer((_req, res) => {
+      res.writeHead(501, { 'Content-Type': 'text/plain' });
+      res.end('Not Implemented');
+    });
+    legacyLauncher.on('connect', (_req, socket) => {
+      socket.end('HTTP/1.1 501 Not Implemented\r\nConnection: close\r\n\r\n');
+    });
+    await new Promise<void>((r) => legacyLauncher.listen(0, '127.0.0.1', () => r()));
+    const legacyLauncherPort = (legacyLauncher.address() as AddressInfo).port;
+
     const execDriver = new TestLocalExecDriver({
       baseDataDir: dir,
       workspaceDir: join(dir, 'space'),
+      launcherPort: legacyLauncherPort,
     });
     // Emit 1 byte 'A' + 1,050,000 4-byte emojis ('🚀') so byte 4,194,304 lands mid-emoji!
     const pyEmit =
@@ -524,6 +538,7 @@ test('P0-6, P0-8 & P1-4: VmDriver boot HI0_EGRESS_* env vars, UTF-8 safe 4MiB ex
       DevPortProxyManager.prototype.requestGuestJson = origReqJson;
       await hub.close();
       await new Promise<void>((r) => guestHttp.close(() => r()));
+      await new Promise<void>((r) => legacyLauncher.close(() => r()));
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -751,13 +751,27 @@ export async function launchHostBrowser(options: LaunchHostBrowserOptions): Prom
   mkdirSync(options.profileDir, { recursive: true, mode: 0o700 });
   const startupTimeoutMs = Math.max(2_000, Math.min(60_000, options.startupTimeoutMs ?? 15_000));
 
+  // On headless Linux hosts without an X11/Wayland display (e.g. remote servers, CI runners),
+  // Chromium's hardware GPU compositor and small /dev/shm can crash-loop in `--headless=new`,
+  // stalling screencast frames and navigations. Use software rendering + disk-backed /tmp shm
+  // while keeping Chromium's full OS sandbox intact.
+  const baseExtraArgs = [...(options.extraArgs ?? [])];
+  if (platform === 'linux' && !env.DISPLAY?.trim() && !env.WAYLAND_DISPLAY?.trim()) {
+    if (!baseExtraArgs.includes('--disable-gpu')) {
+      baseExtraArgs.push('--disable-gpu');
+    }
+    if (!baseExtraArgs.includes('--disable-dev-shm-usage')) {
+      baseExtraArgs.push('--disable-dev-shm-usage');
+    }
+  }
+
   const args = buildHostBrowserLaunchArgs({
     profileDir: options.profileDir,
     egressBrowserPort: options.egressBrowserPort,
     width: options.width,
     height: options.height,
     deviceScaleFactor: options.deviceScaleFactor,
-    extraArgs: options.extraArgs,
+    extraArgs: baseExtraArgs,
   });
 
   try {
@@ -768,12 +782,13 @@ export async function launchHostBrowser(options: LaunchHostBrowserOptions): Prom
       startupTimeoutMs,
     });
   } catch (err) {
-    // On headless Windows VMs / RDP sessions without hardware ANGLE/D3D11, Edge/Chrome can
-    // exit immediately on GPU process init. Retry once with --disable-gpu before failing over.
+    // On headless Windows VMs / RDP sessions or GPU-less Linux hosts, Chromium's GPU process
+    // can exit or crash-loop before CDP comes up. Retry once with --disable-gpu before failing over.
+    const errMsg = err instanceof Error ? err.message : String(err);
     const canRetrySoftwareGpu =
-      platform === 'win32' &&
+      (platform === 'win32' || platform === 'linux') &&
       !args.includes('--disable-gpu') &&
-      /exited before CDP became ready/i.test(err instanceof Error ? err.message : String(err));
+      (/exited before CDP became ready/i.test(errMsg) || /\[end of stack trace\]/i.test(errMsg));
     if (!canRetrySoftwareGpu) {
       throw err;
     }
@@ -783,7 +798,13 @@ export async function launchHostBrowser(options: LaunchHostBrowserOptions): Prom
       width: options.width,
       height: options.height,
       deviceScaleFactor: options.deviceScaleFactor,
-      extraArgs: [...(options.extraArgs ?? []), '--disable-gpu'],
+      extraArgs: [
+        ...baseExtraArgs,
+        '--disable-gpu',
+        ...(platform === 'linux' && !baseExtraArgs.includes('--disable-dev-shm-usage')
+          ? ['--disable-dev-shm-usage']
+          : []),
+      ],
     });
     return await spawnAndDiscoverHostBrowser(binary, fallbackArgs, {
       profileDir: options.profileDir,

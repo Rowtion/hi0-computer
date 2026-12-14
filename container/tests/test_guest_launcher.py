@@ -53,6 +53,9 @@ class GuestLauncherTests(unittest.TestCase):
             mock.patch.object(guest_launcher, "FIREWALL_STATUS_PATH", self.fw_path),
             mock.patch.object(guest_launcher, "PROCESSES", {}),
             mock.patch.object(guest_launcher, "RETIRED_PROCS", []),
+            # Isolate unit tests from the host Linux runner's real /proc/net/tcp (GitHub Actions
+            # ubuntu-latest runs as UID 1001, which otherwise collides with container SHELLUSER_UID).
+            mock.patch.object(guest_launcher, "PROC_NET_TCP_PATHS", (), create=True),
         ]
         for p in self.patches:
             p.start()
@@ -410,12 +413,13 @@ Exec={py_bin}
             f.write("super-long-bina\n")
         with open(os.path.join(proc_dir, "1234", "status"), "w", encoding="utf-8") as f:
             f.write(f"Name:\tsuper-long-bina\nState:\tS (sleeping)\nUid:\t{gui_uid}\t{gui_uid}\t{gui_uid}\t{gui_uid}\n")
-        # PID 1111: shelluser process with same comm (must be ignored!)
+        # PID 1111: shelluser (non-guiuser) process with same comm (must be ignored!)
+        other_uid = gui_uid + 1
         os.makedirs(os.path.join(proc_dir, "1111"), exist_ok=True)
         with open(os.path.join(proc_dir, "1111", "comm"), "w", encoding="utf-8") as f:
             f.write("super-long-bina\n")
         with open(os.path.join(proc_dir, "1111", "status"), "w", encoding="utf-8") as f:
-            f.write("Name:\tsuper-long-bina\nState:\tS (sleeping)\nUid:\t1001\t1001\t1001\t1001\n")
+            f.write(f"Name:\tsuper-long-bina\nState:\tS (sleeping)\nUid:\t{other_uid}\t{other_uid}\t{other_uid}\t{other_uid}\n")
         # PID 1050: zombie guiuser process (must be ignored!)
         os.makedirs(os.path.join(proc_dir, "1050"), exist_ok=True)
         with open(os.path.join(proc_dir, "1050", "comm"), "w", encoding="utf-8") as f:

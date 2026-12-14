@@ -492,6 +492,7 @@ export class HostBrowserManager {
   private readonly frameSubscribers = new Set<(frame: HostBrowserFrameEvent) => void>();
   private readonly stateSubscribers = new Set<(state: HostBrowserStateEvent) => void>();
   private readonly neutralizingTargets = new Set<string>();
+  private readonly closingTargets = new Set<string>();
   private screencastSessionId: string | null = null;
   private screencastTargetId: string | null = null;
   private screencastSyncQueue: Promise<void> = Promise.resolve();
@@ -814,6 +815,7 @@ export class HostBrowserManager {
     this.sessionToTarget.clear();
     this.sessionReady.clear();
     this.neutralizingTargets.clear();
+    this.closingTargets.clear();
     this.activeTabId = null;
 
     for (const req of this.pending.values()) {
@@ -976,6 +978,9 @@ export class HostBrowserManager {
       case 'Target.targetCreated': {
         const info = params.targetInfo as CdpTargetInfo | undefined;
         if (info?.type === 'page' && info.targetId && !info.url?.startsWith('devtools://')) {
+          if (this.closingTargets.has(info.targetId)) {
+            return;
+          }
           if (isForbiddenHostBrowserTargetUrl(info.url)) {
             this.neutralizeForbiddenTarget(info.targetId);
             return;
@@ -999,6 +1004,9 @@ export class HostBrowserManager {
       case 'Target.targetInfoChanged': {
         const info = params.targetInfo as CdpTargetInfo | undefined;
         if (info?.type === 'page' && info.targetId && !info.url?.startsWith('devtools://')) {
+          if (this.closingTargets.has(info.targetId)) {
+            return;
+          }
           if (isForbiddenHostBrowserTargetUrl(info.url)) {
             this.neutralizeForbiddenTarget(info.targetId);
             return;
@@ -1026,6 +1034,9 @@ export class HostBrowserManager {
       }
       case 'Target.targetDestroyed': {
         const tid = typeof params.targetId === 'string' ? params.targetId : undefined;
+        if (tid) {
+          this.closingTargets.delete(tid);
+        }
         if (tid && this.tabs.has(tid)) {
           this.tabs.delete(tid);
           const sid = this.targetToSession.get(tid);
@@ -1463,7 +1474,9 @@ export class HostBrowserManager {
 
     // Reconcile metadata & history flags against live targets
     try {
-      const liveTargets = await this.cdpTargets();
+      const liveTargets = (await this.cdpTargets()).filter(
+        (t) => !this.closingTargets.has(t.targetId),
+      );
       const liveIds = new Set(liveTargets.map((t) => t.targetId));
       for (const tid of [...this.tabs.keys()]) {
         if (!liveIds.has(tid)) {
@@ -1643,6 +1656,7 @@ export class HostBrowserManager {
     }
 
     const prevIndex = [...this.tabs.keys()].indexOf(targetId);
+    this.closingTargets.add(targetId);
     await this.sendRaw('Target.closeTarget', { targetId }).catch(() => undefined);
     this.tabs.delete(targetId);
 
@@ -1667,6 +1681,18 @@ export class HostBrowserManager {
       if (this.frameSubscribers.size > 0) {
         await this.syncScreencast();
       }
+    }
+
+    // Wait briefly for Chromium to finish destroying the closed target so subsequent
+    // Target.getTargets reconciliations do not briefly see a dying target.
+    const destroyDeadline = Date.now() + 600;
+    while (this.closingTargets.has(targetId) && Date.now() < destroyDeadline) {
+      const currentTargets = await this.cdpTargets().catch(() => null);
+      if (!currentTargets || !currentTargets.some((t) => t.targetId === targetId)) {
+        this.closingTargets.delete(targetId);
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 40));
     }
 
     const list = await this.listTabs();
