@@ -55,14 +55,32 @@ enum UserEvent {
     TrayClick,
 }
 
-fn should_force_show_window(cli_args: &[String], env_show: Option<&str>) -> bool {
+fn should_show_window_on_launch(
+    cli_args: &[String],
+    env_show: Option<&str>,
+    env_start_hidden: Option<&str>,
+) -> bool {
     if cli_args.iter().any(|a| a == "--show-window") {
         return true;
     }
-    matches!(
-        env_show.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+    if cli_args.iter().any(|a| a == "--background" || a == "--hidden") {
+        return false;
+    }
+    if let Some(raw) = env_show.map(|v| v.trim().to_ascii_lowercase()) {
+        if raw == "0" || raw == "false" {
+            return false;
+        }
+        if raw == "1" || raw == "true" {
+            return true;
+        }
+    }
+    if matches!(
+        env_start_hidden.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
         Some("1" | "true")
-    )
+    ) {
+        return false;
+    }
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -582,9 +600,11 @@ fn main() {
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         let _ = menu_proxy.send_event(UserEvent::TrayMenu(event.id.0));
     }));
-    let force_show_window =
-        should_force_show_window(&cli_args, env::var("HI0_SHOW_WINDOW").ok().as_deref())
-            || consume_show_window_once_marker();
+    let show_window_on_launch = should_show_window_on_launch(
+        &cli_args,
+        env::var("HI0_SHOW_WINDOW").ok().as_deref(),
+        env::var("HI0_START_HIDDEN").ok().as_deref(),
+    ) || consume_show_window_once_marker();
 
     let tray_proxy = proxy.clone();
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
@@ -605,7 +625,7 @@ fn main() {
         .with_min_inner_size(LogicalSize::new(960.0, 640.0))
         .with_decorations(false)
         .with_resizable(true)
-        .with_visible(force_show_window)
+        .with_visible(show_window_on_launch)
         .build(&event_loop)
         .expect("failed to create Hi0 main window");
 
@@ -695,7 +715,7 @@ fn main() {
     let tray_menu = Menu::new();
     let item_toggle = MenuItem::with_id(
         "toggle",
-        if force_show_window {
+        if show_window_on_launch {
             s.hide_window
         } else {
             s.open_space
@@ -733,7 +753,8 @@ fn main() {
         Arc::clone(&terminating),
     );
 
-    let mut is_window_visible = force_show_window;
+    let mut is_window_visible = show_window_on_launch;
+    let mut user_hid_window = false;
     let mut webview_loaded_hub = false;
     let mut hub_url: Option<String> = None;
 
@@ -746,6 +767,7 @@ fn main() {
                 ..
             } => {
                 // Hide to system tray and release hidden WebView2 display stream (mirrors macOS app behavior)
+                user_hid_window = true;
                 window.set_visible(false);
                 is_window_visible = false;
                 if webview_loaded_hub {
@@ -761,6 +783,7 @@ fn main() {
             } => {
                 // Handles second-instance Win32 ShowWindow wake-ups when hidden in the tray
                 if !is_window_visible {
+                    user_hid_window = false;
                     is_window_visible = true;
                     let loc = *locale_ref.lock().unwrap();
                     item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
@@ -782,7 +805,7 @@ fn main() {
                     let s = ShellStrings::for_locale(loc);
                     let port = hub_state.lock().unwrap().port;
                     item_runtime.set_text(format!("{} · :{port}", s.runtime_running));
-                    if is_window_visible || needs_onboarding || force_show_window {
+                    if is_window_visible || (!user_hid_window && (needs_onboarding || show_window_on_launch)) {
                         webview_loaded_hub = true;
                         let _ = webview.load_url(&url);
                         if !is_window_visible {
@@ -828,6 +851,7 @@ fn main() {
                         window.set_minimized(true);
                     }
                     IpcMessage::Close => {
+                        user_hid_window = true;
                         window.set_visible(false);
                         is_window_visible = false;
                         if webview_loaded_hub {
@@ -923,6 +947,7 @@ fn main() {
                     }
                 },
                 UserEvent::TrayClick => {
+                    user_hid_window = false;
                     let loc = *locale_ref.lock().unwrap();
                     if !webview_loaded_hub {
                         if let Some(ref url) = hub_url {
@@ -942,6 +967,7 @@ fn main() {
                     "toggle" => {
                         let loc = *locale_ref.lock().unwrap();
                         if is_window_visible {
+                            user_hid_window = true;
                             window.set_visible(false);
                             is_window_visible = false;
                             if webview_loaded_hub {
@@ -949,6 +975,7 @@ fn main() {
                                 let _ = webview.load_url("about:blank");
                             }
                         } else {
+                            user_hid_window = false;
                             if !webview_loaded_hub {
                                 if let Some(ref url) = hub_url {
                                     webview_loaded_hub = true;
@@ -1017,7 +1044,7 @@ fn main() {
 mod tests {
     use super::{
         boot_html, classify_main_frame_navigation, is_trusted_ipc_sender_uri,
-        should_force_show_window, startup_error_html, MainFrameNavPolicy,
+        should_show_window_on_launch, startup_error_html, MainFrameNavPolicy,
     };
     use crate::runtime::{
         build_terminate_stale_hub_ps_script, classify_hub_status_probe, parse_hub_status_probe,
@@ -1025,15 +1052,50 @@ mod tests {
     };
 
     #[test]
-    fn quiet_tray_startup_matches_macos_and_opens_on_first_run_or_explicit_flag() {
-        assert!(!should_force_show_window(&["Hi0.exe".into()], None));
-        assert!(should_force_show_window(
+    fn default_launch_shows_window_and_supports_explicit_background_flags() {
+        // Default launch opens the main window so users get immediate visual feedback
+        assert!(should_show_window_on_launch(&["Hi0.exe".into()], None, None));
+        assert!(should_show_window_on_launch(
             &["Hi0.exe".into(), "--show-window".into()],
+            Some("0"),
+            Some("1")
+        ));
+        assert!(should_show_window_on_launch(
+            &["Hi0.exe".into()],
+            Some("1"),
+            Some("1")
+        ));
+        assert!(should_show_window_on_launch(
+            &["Hi0.exe".into()],
+            Some("TRUE"),
             None
         ));
-        assert!(should_force_show_window(&["Hi0.exe".into()], Some("1")));
-        assert!(should_force_show_window(&["Hi0.exe".into()], Some("TRUE")));
-        assert!(!should_force_show_window(&["Hi0.exe".into()], Some("0")));
+        // Explicit silent/background flags opt back into tray-only startup
+        assert!(!should_show_window_on_launch(
+            &["Hi0.exe".into(), "--background".into()],
+            None,
+            None
+        ));
+        assert!(!should_show_window_on_launch(
+            &["Hi0.exe".into(), "--hidden".into()],
+            None,
+            None
+        ));
+        assert!(!should_show_window_on_launch(
+            &["Hi0.exe".into()],
+            Some("0"),
+            None
+        ));
+        assert!(!should_show_window_on_launch(
+            &["Hi0.exe".into()],
+            Some("false"),
+            None
+        ));
+        assert!(!should_show_window_on_launch(
+            &["Hi0.exe".into()],
+            None,
+            Some("1")
+        ));
 
         // Ready + initialized -> stay quiet in tray
         let steady = r#"{"ok":true,"appVersion":"0.3.0","control":{"state":"AGENT_CONTROL"},"bootstrap":{"ready":true,"phase":"ready"}}"#;

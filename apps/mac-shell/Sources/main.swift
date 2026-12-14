@@ -85,11 +85,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var loadingStarted = false
     private var hubRestartAttempts = 0
     private var isTerminating = false
+    private var userHidWindow = false
     private var currentLocale: String = ShellStrings.normalizeLocale(Locale.preferredLanguages.first)
-    private let forceShowWindowOnLaunch: Bool = {
-        let env = ProcessInfo.processInfo.environment["HI0_SHOW_WINDOW"] ?? ""
-        return env == "1" || env.lowercased() == "true" || CommandLine.arguments.contains("--show-window")
-    }()
+
+    static func resolveShowWindowOnLaunch(
+        arguments: [String] = CommandLine.arguments,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        if arguments.contains("--show-window") {
+            return true
+        }
+        if arguments.contains("--background") || arguments.contains("--hidden") {
+            return false
+        }
+        if let rawShow = environment["HI0_SHOW_WINDOW"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           !rawShow.isEmpty {
+            if rawShow == "0" || rawShow == "false" { return false }
+            if rawShow == "1" || rawShow == "true" { return true }
+        }
+        if let rawHidden = environment["HI0_START_HIDDEN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           rawHidden == "1" || rawHidden == "true" {
+            return false
+        }
+        return true
+    }
+
+    let showWindowOnLaunch: Bool = AppDelegate.resolveShowWindowOnLaunch()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         logShell("applicationDidFinishLaunching")
@@ -232,7 +257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.center()
         window.contentView = webView
 
-        if forceShowWindowOnLaunch {
+        if showWindowOnLaunch {
             showMainWindow()
         }
         ensureHubAndLoad()
@@ -243,9 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            showMainWindow()
-        }
+        showMainWindow()
         return true
     }
 
@@ -753,7 +776,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func showMainWindow() {
-        if NSApp.activationPolicy() != .regular {
+        userHidWindow = false
+        let wasAccessory = NSApp.activationPolicy() != .regular
+        if wasAccessory {
             NSApp.setActivationPolicy(.regular)
         }
         loadHubIntoWindowIfNeeded()
@@ -762,6 +787,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        if wasAccessory {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.window.isVisible else { return }
+                self.window.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
         refreshStatusMenuTitles()
     }
 
@@ -807,6 +839,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc private func hideMainWindow() {
+        userHidWindow = true
         window.orderOut(nil)
         // Release hidden WebContent & local-console /ws/display viewer when tucked back into menu bar
         if webViewLoadedHub {
@@ -1354,7 +1387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     self.hubRestartAttempts = 0
                     self.logShell("hub ready port=\(self.hubPort) needsOnboarding=\(needsOnboarding)")
                     self.refreshStatusMenuTitles()
-                    if self.window.isVisible || needsOnboarding || self.forceShowWindowOnLaunch {
+                    if self.window.isVisible || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch)) {
                         self.showMainWindow()
                     }
                 }
@@ -1378,7 +1411,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 }
 
 let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
 let delegate = AppDelegate()
+app.setActivationPolicy(delegate.showWindowOnLaunch ? .regular : .accessory)
 app.delegate = delegate
 app.run()
