@@ -356,7 +356,7 @@ fn classify_main_frame_navigation(uri: &str, hub_port: u16, hub_loaded: bool) ->
         if !is_untrusted_subframe_hub_path(path) {
             return MainFrameNavPolicy::Allow;
         }
-        return MainFrameNavPolicy::OpenExternal;
+        return MainFrameNavPolicy::Block;
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower == "about:blank" {
@@ -1680,7 +1680,7 @@ mod tests {
                 18123,
                 true
             ),
-            MainFrameNavPolicy::OpenExternal
+            MainFrameNavPolicy::Block
         );
         assert_eq!(
             classify_main_frame_navigation(
@@ -1688,7 +1688,7 @@ mod tests {
                 18123,
                 true
             ),
-            MainFrameNavPolicy::OpenExternal
+            MainFrameNavPolicy::Block
         );
         assert_eq!(
             classify_main_frame_navigation(
@@ -1696,7 +1696,7 @@ mod tests {
                 18123,
                 true
             ),
-            MainFrameNavPolicy::OpenExternal
+            MainFrameNavPolicy::Block
         );
         assert_eq!(
             classify_main_frame_navigation(
@@ -1704,7 +1704,7 @@ mod tests {
                 18123,
                 true
             ),
-            MainFrameNavPolicy::OpenExternal
+            MainFrameNavPolicy::Block
         );
         assert_eq!(
             classify_main_frame_navigation("https://example.com/docs", 18123, true),

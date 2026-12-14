@@ -1067,6 +1067,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         cancelPendingHideUnload()
         if hubReady {
             if !window.isVisible || window.isMiniaturized {
+                webViewLoadedHub = false
                 showMainWindow()
             } else {
                 webViewLoadedHub = true
