@@ -693,3 +693,329 @@ test('HostBrowserViewport IME composition controller dispatches CJK/dead-key cha
   );
   assert.match(readOnlyHtml, /<textarea[^>]*class="hi0-host-browser-ime-input"[^>]*readonly=""/i);
 });
+
+test('resolveHostBrowserTargetViewport computes aspect-matched >=1024px desktop viewport for narrow sidebars with zero black letterbox bars', async () => {
+  const {
+    computeContainedRect,
+    MAX_UNATTENDED_BROWSER_RESIZE_HEIGHT,
+    MIN_UNATTENDED_BROWSER_RESIZE_HEIGHT,
+    MIN_UNATTENDED_BROWSER_RESIZE_WIDTH,
+    resolveHostBrowserTargetViewport,
+    shouldSendHostBrowserResize,
+  } = await import('../src/components/HostBrowserViewport');
+
+  assert.equal(MIN_UNATTENDED_BROWSER_RESIZE_WIDTH, 1024);
+  assert.equal(MIN_UNATTENDED_BROWSER_RESIZE_HEIGHT, 640);
+  assert.equal(MAX_UNATTENDED_BROWSER_RESIZE_HEIGHT, 1800);
+
+  // Portrait Antigravity MCP sidebar (360 x 376.5) -> 1024 x 1071 (exact aspect ratio, desktop width >= 1024)
+  const sidebarTarget = resolveHostBrowserTargetViewport({
+    width: 360,
+    height: 376.5,
+    interactive: false,
+    clientId: 'mcp-console',
+  });
+  assert.deepEqual(sidebarTarget, { width: 1024, height: 1071 });
+  assert.equal(
+    shouldSendHostBrowserResize({
+      width: sidebarTarget!.width,
+      interactive: false,
+      clientId: 'mcp-console',
+    }),
+    true,
+  );
+  // Rendered inside 360x376 container -> zero top/bottom black bars!
+  const contained = computeContainedRect(360, 376, sidebarTarget!.width, sidebarTarget!.height);
+  assert.equal(contained.top, 0);
+  assert.equal(contained.height, 376);
+  assert.ok(contained.width >= 359);
+
+  // Tall narrow MCP sidebar clamps height cleanly at 1800
+  assert.deepEqual(
+    resolveHostBrowserTargetViewport({
+      width: 360,
+      height: 760,
+      interactive: true,
+      clientId: 'mcp-console',
+    }),
+    { width: 1024, height: 1800 },
+  );
+
+  // Short wide narrow pane clamps height cleanly at 640
+  assert.deepEqual(
+    resolveHostBrowserTargetViewport({
+      width: 800,
+      height: 300,
+      interactive: false,
+      clientId: 'mcp-app:desktop',
+    }),
+    { width: 1024, height: 640 },
+  );
+
+  // Narrow read-only AGENT_CONTROL local desktop window also preserves >=1024 desktop layout
+  assert.deepEqual(
+    resolveHostBrowserTargetViewport({
+      width: 640,
+      height: 760,
+      interactive: false,
+      clientId: 'local-console',
+    }),
+    { width: 1024, height: 1216 },
+  );
+
+  // Wide desktop viewports keep width >= 1024 and clamp height to [640, 1800]
+  assert.deepEqual(
+    resolveHostBrowserTargetViewport({
+      width: 1440,
+      height: 900,
+      interactive: false,
+      clientId: 'local-console',
+    }),
+    { width: 1440, height: 900 },
+  );
+  assert.deepEqual(
+    resolveHostBrowserTargetViewport({
+      width: 1280,
+      height: 480,
+      interactive: false,
+      clientId: 'mcp-console',
+    }),
+    { width: 1280, height: 640 },
+  );
+
+  // Interactive local desktop HUMAN_TAKEOVER keeps full interactive bounds (including < 1024)
+  assert.deepEqual(
+    resolveHostBrowserTargetViewport({
+      width: 640,
+      height: 480,
+      interactive: true,
+      clientId: 'local-console',
+    }),
+    { width: 640, height: 480 },
+  );
+
+  // Degenerate / transient < 100px measurements return null
+  assert.equal(
+    resolveHostBrowserTargetViewport({
+      width: 80,
+      height: 400,
+      interactive: false,
+      clientId: 'mcp-console',
+    }),
+    null,
+  );
+  assert.equal(
+    resolveHostBrowserTargetViewport({
+      width: Number.NaN,
+      height: 600,
+      interactive: true,
+      clientId: 'local-console',
+    }),
+    null,
+  );
+
+  const vpSrc = readFileSync(resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'), 'utf8');
+  assert.match(vpSrc, /resolveHostBrowserTargetViewport\(/);
+});
+
+test('resolveHostBrowserSurfaceHandoff coordinates Host Browser vs Wayland z-order and visibility on activeSurface', async () => {
+  const {
+    normalizeHostBrowserActiveSurface,
+    resolveHostBrowserSurfaceHandoff,
+  } = await import('../src/components/HostBrowserViewport');
+  const { Hi0BrowserWindow } = await import('../src/components/Hi0BrowserWindow');
+
+  assert.equal(normalizeHostBrowserActiveSurface('host-browser'), 'host-browser');
+  assert.equal(normalizeHostBrowserActiveSurface('wayland'), 'wayland');
+  assert.equal(normalizeHostBrowserActiveSurface(null), null);
+  assert.equal(normalizeHostBrowserActiveSurface('invalid'), undefined);
+  assert.equal(normalizeHostBrowserActiveSurface(undefined), undefined);
+
+  // 1. activeSurface === 'wayland' during AGENT_CONTROL -> yields & lowers strictly below Wayland apps
+  const yieldDecision = resolveHostBrowserSurfaceHandoff({
+    isHostBrowserMode: true,
+    hasBrowserTabs: true,
+    activeSurface: 'wayland',
+    isAgentControl: true,
+    visibleWaylandCount: 2,
+    waylandWindowZIndices: [104, 108],
+    currentBrowserZ: 112,
+    currentBrowserFocused: true,
+    currentBrowserMinimized: false,
+    currentBrowserYielded: false,
+  });
+  assert.equal(yieldDecision.action, 'yield');
+  assert.equal(yieldDecision.nextYielded, true);
+  assert.equal(yieldDecision.nextFocused, false);
+  assert.equal(yieldDecision.loweredZIndex, 103);
+
+  // 2. activeSurface === 'host-browser' -> restores from yielded/minimized & raises to front
+  const raiseDecision = resolveHostBrowserSurfaceHandoff({
+    isHostBrowserMode: true,
+    hasBrowserTabs: true,
+    activeSurface: 'host-browser',
+    isAgentControl: true,
+    visibleWaylandCount: 2,
+    waylandWindowZIndices: [104, 108],
+    currentBrowserZ: 103,
+    currentBrowserFocused: false,
+    currentBrowserMinimized: true,
+    currentBrowserYielded: true,
+  });
+  assert.equal(raiseDecision.action, 'raise');
+  assert.equal(raiseDecision.nextYielded, false);
+  assert.equal(raiseDecision.nextMinimized, false);
+  assert.equal(raiseDecision.nextFocused, true);
+
+  // 3. Non-browser Wayland window activates during AGENT_CONTROL even before activeSurface updates
+  const waylandActivateDecision = resolveHostBrowserSurfaceHandoff({
+    isHostBrowserMode: true,
+    hasBrowserTabs: true,
+    activeSurface: null,
+    isAgentControl: true,
+    visibleWaylandCount: 1,
+    waylandWindowZIndices: [101],
+    currentBrowserZ: 105,
+    currentBrowserFocused: true,
+    currentBrowserMinimized: false,
+    currentBrowserYielded: false,
+    waylandWindowActivatedInAgentControl: true,
+  });
+  assert.equal(waylandActivateDecision.action, 'yield');
+  assert.equal(waylandActivateDecision.nextYielded, true);
+  assert.equal(waylandActivateDecision.nextFocused, false);
+  assert.equal(waylandActivateDecision.loweredZIndex, 100);
+
+  // 4. Outside AGENT_CONTROL (HUMAN_TAKEOVER), activeSurface === 'wayland' lowers z-index without hiding browser
+  const humanLowerDecision = resolveHostBrowserSurfaceHandoff({
+    isHostBrowserMode: true,
+    hasBrowserTabs: true,
+    activeSurface: 'wayland',
+    isAgentControl: false,
+    visibleWaylandCount: 1,
+    waylandWindowZIndices: [110],
+    currentBrowserZ: 115,
+    currentBrowserFocused: true,
+    currentBrowserMinimized: false,
+    currentBrowserYielded: false,
+  });
+  assert.equal(humanLowerDecision.action, 'lower');
+  assert.equal(humanLowerDecision.nextYielded, false);
+  assert.equal(humanLowerDecision.nextFocused, false);
+  assert.equal(humanLowerDecision.loweredZIndex, 109);
+
+  // 5. All Wayland windows closed while yielded -> automatically restores browser
+  const restoreWhenWaylandEmpty = resolveHostBrowserSurfaceHandoff({
+    isHostBrowserMode: true,
+    hasBrowserTabs: true,
+    activeSurface: null,
+    isAgentControl: false,
+    visibleWaylandCount: 0,
+    waylandWindowZIndices: [],
+    currentBrowserZ: 99,
+    currentBrowserFocused: false,
+    currentBrowserMinimized: false,
+    currentBrowserYielded: true,
+  });
+  assert.equal(restoreWhenWaylandEmpty.action, 'raise');
+  assert.equal(restoreWhenWaylandEmpty.nextYielded, false);
+
+  // 6. SSR verification: yielded Hi0BrowserWindow stays mounted (WS alive) but hidden & non-interactive with lowered zIndex
+  const yieldedHtml = renderToStaticMarkup(
+    React.createElement(Hi0BrowserWindow, {
+      tabs: [{ id: 't1', appId: 'chromium', title: 'Example', url: 'https://example.com' }],
+      activeTabId: 't1',
+      rect: { x: 20, y: 66, width: 900, height: 600 },
+      maximized: false,
+      pinned: true,
+      focused: true,
+      yielded: true,
+      zIndex: 99,
+      viewportRef: { current: null },
+      onFocus: () => undefined,
+      onRectChange: () => undefined,
+      onToggleMaximize: () => undefined,
+      onMinimize: () => undefined,
+      onCloseAll: () => undefined,
+      onOpenCapsule: () => undefined,
+      onSelectTab: () => undefined,
+      onNewTab: () => undefined,
+      onCloseTab: () => undefined,
+      onNavigate: () => undefined,
+      onHistory: () => undefined,
+      onViewportResize: () => undefined,
+    }),
+  );
+  assert.match(yieldedHtml, /data-yielded="true"/);
+  assert.match(yieldedHtml, /data-focused="false"/);
+  assert.match(yieldedHtml, /aria-hidden="true"/);
+  assert.match(yieldedHtml, /visibility:hidden/i);
+  assert.match(yieldedHtml, /pointer-events:none/i);
+  assert.match(yieldedHtml, /z-index:99/i);
+});
+
+test('isHostBrowserMode strictly isolates Host Browser from container Chromium Wayland windows and masks space-preview tokens', async () => {
+  const { parseHostedWaylandBrowserTabId } = await import('../src/components/HostBrowserViewport');
+  const { Hi0BrowserWindow, splitDisplayUrl } = await import('../src/components/Hi0BrowserWindow');
+
+  const containerChromeAppId = 'chrome-127.0.0.1__browser_t_tab42-Default';
+  // Container-wayland fallback mode still hosts container browser tabs inside Hi0BrowserWindow
+  assert.equal(parseHostedWaylandBrowserTabId(containerChromeAppId, false), 'tab42');
+  assert.equal(parseHostedWaylandBrowserTabId('libreoffice-writer', false), null);
+
+  // Host GPU Browser mode MUST NEVER strip/hijack container Chromium Wayland surfaces
+  assert.equal(parseHostedWaylandBrowserTabId(containerChromeAppId, true), null);
+
+  // Preview URL bearer token MUST be masked from omnibar display, title, and editable draft
+  const secretToken = '0123456789abcdef0123456789abcdef0123456789abcdef';
+  const previewUrl = `http://127.0.0.1:19876/api/space-preview/${secretToken}/reports/q4%20summary.html?view=full#chart`;
+  const split = splitDisplayUrl(previewUrl);
+  assert.equal(split.host, 'workspace');
+  assert.equal(split.path, '/reports/q4 summary.html?view=full#chart');
+  assert.equal(split.editable, '/workspace/reports/q4 summary.html');
+  assert.ok(!split.host.includes(secretToken));
+  assert.ok(!split.path.includes(secretToken));
+  assert.ok(!split.editable.includes(secretToken));
+
+  const previewWinHtml = renderToStaticMarkup(
+    React.createElement(Hi0BrowserWindow, {
+      tabs: [{ id: 't-prev', appId: 'chromium', title: 'Q4 Summary', url: previewUrl }],
+      activeTabId: 't-prev',
+      rect: { x: 20, y: 66, width: 900, height: 600 },
+      maximized: false,
+      pinned: false,
+      focused: true,
+      zIndex: 120,
+      viewportRef: { current: null },
+      onFocus: () => undefined,
+      onRectChange: () => undefined,
+      onToggleMaximize: () => undefined,
+      onMinimize: () => undefined,
+      onCloseAll: () => undefined,
+      onOpenCapsule: () => undefined,
+      onSelectTab: () => undefined,
+      onNewTab: () => undefined,
+      onCloseTab: () => undefined,
+      onNavigate: () => undefined,
+      onHistory: () => undefined,
+      onViewportResize: () => undefined,
+    }),
+  );
+  assert.ok(
+    !previewWinHtml.includes(secretToken),
+    'space-preview token must never appear in rendered Hi0BrowserWindow markup',
+  );
+  assert.match(previewWinHtml, /workspace/);
+
+  // Structural regression checks on WlandStage.tsx
+  const stageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
+  assert.match(stageSrc, /parseHostedWaylandBrowserTabId\(/);
+  assert.match(stageSrc, /if \(browserBridge && !isHostBrowserMode\)/);
+  assert.match(stageSrc, /computeAgentStageWindowFits\(/);
+  assert.match(stageSrc, /resolveHostBrowserSurfaceHandoff\(/);
+  assert.doesNotMatch(
+    stageSrc,
+    /const targetLeft = Math\.round\(\(stageVp\.width - surfW \* s\) \/ 2\)/,
+    'per-window center collapse bug must stay removed',
+  );
+});

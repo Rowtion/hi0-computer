@@ -46,16 +46,22 @@ interface I18nSnapshot {
   loading: boolean;
 }
 
-function resolveInitialLocale(): LocaleId {
-  if (typeof window === 'undefined') return DEFAULT_LOCALE;
+function readStoredLocale(): LocaleId | null {
+  if (typeof window === 'undefined') return null;
   try {
-    const stored = normalizeLocale(window.localStorage.getItem(STORAGE_KEY));
-    if (stored) return stored;
+    return normalizeLocale(window.localStorage.getItem(STORAGE_KEY));
   } catch {
-    // Ignore restricted storage environments
+    return null;
   }
+}
+
+function resolveInitialLocale(): LocaleId {
+  const stored = readStoredLocale();
+  if (stored) return stored;
   return detectBrowserLocale();
 }
+
+let hubPersistedLocale: LocaleId | null = null;
 
 let currentSnapshot: I18nSnapshot = {
   locale: resolveInitialLocale(),
@@ -80,15 +86,17 @@ function updateSnapshot(patch: Partial<I18nSnapshot>): void {
   emitChange();
 }
 
-function syncEnvironmentLocale(locale: LocaleId): void {
+function syncEnvironmentLocale(locale: LocaleId, writeStorage = true): void {
   if (typeof document !== 'undefined') {
     document.documentElement.lang = locale;
   }
   if (typeof window !== 'undefined') {
-    try {
-      window.localStorage.setItem(STORAGE_KEY, locale);
-    } catch {
-      // Ignore storage errors
+    if (writeStorage) {
+      try {
+        window.localStorage.setItem(STORAGE_KEY, locale);
+      } catch {
+        // Ignore storage errors
+      }
     }
     try {
       const nativeBridge = (window as Window & { hi0Native?: { setLocale?: (loc: string) => void } }).hi0Native;
@@ -97,6 +105,47 @@ function syncEnvironmentLocale(locale: LocaleId): void {
       // Non-fatal if shell bridge does not support setLocale
     }
   }
+}
+
+/**
+ * Decide whether an IDE/MCP host-supplied locale hint (e.g. `?locale=en` or `hi0-mcp-host-context`)
+ * should apply. Never overrides an explicit user-saved or Hub-persisted Hi0 locale, and never lets
+ * an English-only host IDE fallback clobber a Chinese browser/OS environment before preferences save.
+ */
+export function shouldApplyHostSuggestedLocale(opts: {
+  suggestedLocale: string | null | undefined;
+  hasStoredLocale: boolean;
+  hasHubPersistedLocale: boolean;
+  browserLocale?: LocaleId | null;
+}): LocaleId | null {
+  const normalized = normalizeLocale(opts.suggestedLocale);
+  if (!normalized) return null;
+  if (opts.hasHubPersistedLocale || opts.hasStoredLocale) {
+    return null;
+  }
+  if (normalized === 'en' && opts.browserLocale === 'zh-Hans') {
+    return null;
+  }
+  return normalized;
+}
+
+/**
+ * Apply a host-supplied locale hint in MCP embed mode without writing to `localStorage` or
+ * overriding explicit Hi0 user/Hub language preferences.
+ */
+export function applyHostSuggestedLocale(rawLocale: string | null | undefined): LocaleId | null {
+  const target = shouldApplyHostSuggestedLocale({
+    suggestedLocale: rawLocale,
+    hasStoredLocale: readStoredLocale() !== null,
+    hasHubPersistedLocale: hubPersistedLocale !== null,
+    browserLocale: detectBrowserLocale(),
+  });
+  if (!target) return null;
+  if (target !== currentSnapshot.locale) {
+    updateSnapshot({ locale: target, loading: false });
+    syncEnvironmentLocale(target, false);
+  }
+  return target;
 }
 
 export async function preloadLocale(locale: LocaleId): Promise<MessageDict> {
@@ -109,21 +158,25 @@ export function getLocale(): LocaleId {
 
 export async function setLocale(
   next: LocaleId | string,
-  options?: { persist?: boolean },
+  options?: { persist?: boolean; syncStorage?: boolean },
 ): Promise<LocaleId> {
   const normalized = normalizeLocale(next) ?? DEFAULT_LOCALE;
+  const writeStorage = options?.syncStorage ?? true;
 
   updateSnapshot({ locale: normalized, loading: false });
-  syncEnvironmentLocale(normalized);
+  syncEnvironmentLocale(normalized, writeStorage);
 
-  if (options?.persist && typeof fetch === 'function') {
-    void fetch('/api/system/preferences', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ language: normalized }),
-    }).catch(() => {
-      // Non-fatal while booting or offline
-    });
+  if (options?.persist) {
+    hubPersistedLocale = normalized;
+    if (typeof fetch === 'function') {
+      void fetch('/api/system/preferences', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ language: normalized }),
+      }).catch(() => {
+        // Non-fatal while booting or offline
+      });
+    }
   }
 
   return normalized;
@@ -337,24 +390,40 @@ export function useI18n(): I18nContextValue {
 export function I18nProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const initial = getLocale();
-    syncEnvironmentLocale(initial);
+    syncEnvironmentLocale(initial, false);
 
     let cancelled = false;
-    void fetch('/api/system/preferences')
+    void fetch('/api/system/preferences', { cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { ok?: boolean; persisted?: boolean; preferences?: { language?: string } } | null) => {
         if (cancelled || !data?.ok || data.persisted === false) return;
         const serverLocale = normalizeLocale(data.preferences?.language);
-        if (serverLocale && serverLocale !== getLocale()) {
-          void setLocale(serverLocale, { persist: false });
+        if (serverLocale) {
+          hubPersistedLocale = serverLocale;
+          if (serverLocale !== getLocale()) {
+            void setLocale(serverLocale, { persist: false, syncStorage: true });
+          } else {
+            syncEnvironmentLocale(serverLocale, true);
+          }
         }
       })
       .catch(() => {
         // Ignore while booting
       });
 
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key !== STORAGE_KEY) return;
+      const synced = normalizeLocale(ev.newValue);
+      if (synced && synced !== getLocale()) {
+        updateSnapshot({ locale: synced, loading: false });
+        syncEnvironmentLocale(synced, false);
+      }
+    };
+    window.addEventListener('storage', onStorage);
+
     return () => {
       cancelled = true;
+      window.removeEventListener('storage', onStorage);
     };
   }, []);
 

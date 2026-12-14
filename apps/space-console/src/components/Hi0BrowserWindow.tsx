@@ -35,6 +35,7 @@ export interface Hi0BrowserWindowProps {
   maximized: boolean;
   pinned: boolean;
   focused: boolean;
+  yielded?: boolean;
   zIndex: number;
   viewportRef: React.RefObject<HTMLDivElement | null>;
   viewportSlot?: React.ReactNode;
@@ -53,7 +54,9 @@ export interface Hi0BrowserWindowProps {
   onViewportResize: (width: number, height: number) => void;
 }
 
-function splitDisplayUrl(rawUrl: string): { host: string; path: string; editable: string } {
+const SPACE_PREVIEW_PATH_RE = /^\/api\/space-preview\/[^/]+\/(.+)$/;
+
+export function splitDisplayUrl(rawUrl: string): { host: string; path: string; editable: string } {
   if (
     !rawUrl ||
     rawUrl === 'about:blank' ||
@@ -71,6 +74,29 @@ function splitDisplayUrl(rawUrl: string): { host: string; path: string; editable
         path: parts.length > 1 ? `/${parts.slice(0, -1).join('/')}` : '',
         editable: rawUrl,
       };
+    }
+    if (
+      (u.protocol === 'http:' || u.protocol === 'https:') &&
+      (u.hostname === '127.0.0.1' || u.hostname === 'localhost')
+    ) {
+      const previewMatch = u.pathname.match(SPACE_PREVIEW_PATH_RE);
+      if (previewMatch) {
+        let decodedRel = previewMatch[1];
+        try {
+          decodedRel = decodeURIComponent(decodedRel);
+        } catch {
+          // Preserve raw relative segment if malformed escape
+        }
+        const cleanRel = decodedRel.replace(/^\/+/, '');
+        const suffix = `${u.search}${u.hash}`;
+        const displayPath = cleanRel ? `/${cleanRel}${suffix}` : suffix;
+        // Never expose the per-boot space-preview bearer token in omnibar text, hover title, or editable draft
+        return {
+          host: 'workspace',
+          path: displayPath,
+          editable: cleanRel ? `/workspace/${cleanRel}` : '/workspace',
+        };
+      }
     }
     const host = u.hostname.replace(/^www\./, '');
     const portSuffix = u.port ? `:${u.port}` : '';
@@ -140,6 +166,7 @@ export function Hi0BrowserWindow({
   maximized,
   pinned,
   focused,
+  yielded = false,
   zIndex,
   viewportRef,
   viewportSlot,
@@ -357,7 +384,10 @@ export function Hi0BrowserWindow({
     onNavigate(activeTab.id, trimmed);
   };
 
-  const effectiveZIndex = pinned ? 3200 + (zIndex % 600) : zIndex;
+  const effectiveZIndex = yielded ? zIndex : pinned ? 3200 + (zIndex % 600) : zIndex;
+  const yieldedStyle: React.CSSProperties = yielded
+    ? { visibility: 'hidden', pointerEvents: 'none' }
+    : {};
   const boxStyle: React.CSSProperties = maximized
     ? {
         left: 12,
@@ -365,6 +395,7 @@ export function Hi0BrowserWindow({
         width: 'calc(100vw - 24px)',
         height: 'calc(100vh - 158px)',
         zIndex: effectiveZIndex,
+        ...yieldedStyle,
       }
     : {
         left: rect.x,
@@ -372,14 +403,17 @@ export function Hi0BrowserWindow({
         width: rect.width,
         height: rect.height,
         zIndex: effectiveZIndex,
+        ...yieldedStyle,
       };
 
   return (
     <div
       className="hi0-browser-win"
-      data-focused={String(focused)}
+      data-focused={String(focused && !yielded)}
       data-maximized={String(maximized)}
       data-pinned={String(pinned)}
+      data-yielded={String(yielded)}
+      aria-hidden={yielded ? 'true' : undefined}
       style={boxStyle}
       onPointerDownCapture={(ev) => {
         const target = ev.target as HTMLElement | null;

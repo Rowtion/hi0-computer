@@ -111,7 +111,7 @@ import {
   type GuestAppInfo,
   type UnifiedAppCategory,
 } from './app-catalog';
-import { useI18n } from './i18n';
+import { applyHostSuggestedLocale, useI18n } from './i18n';
 import {
   WlandStage,
   type CapsuleActionPayload,
@@ -199,7 +199,7 @@ interface DesktopNotificationPayload {
 }
 
 export function App() {
-  const { t, locale, setLocale } = useI18n();
+  const { t, locale } = useI18n();
 
   const mcpEmbedMode = useMemo(() => {
     try {
@@ -260,7 +260,7 @@ export function App() {
       const params = new URLSearchParams(window.location.search);
       const queryLocale = params.get('locale');
       if (queryLocale) {
-        void setLocale(queryLocale, { persist: false });
+        applyHostSuggestedLocale(queryLocale);
       }
       if (params.has('token')) {
         params.delete('token');
@@ -289,12 +289,12 @@ export function App() {
         setThemePreference(msg.theme);
       }
       if (typeof msg.locale === 'string' && msg.locale.trim()) {
-        void setLocale(msg.locale.trim(), { persist: false });
+        applyHostSuggestedLocale(msg.locale.trim());
       }
     };
     window.addEventListener('message', onHostMessage);
     return () => window.removeEventListener('message', onHostMessage);
-  }, [mcpEmbedMode, setLocale]);
+  }, [mcpEmbedMode]);
 
   useEffect(() => {
     const shell = window.hi0Native;

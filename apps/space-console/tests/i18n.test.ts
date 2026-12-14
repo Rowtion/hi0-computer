@@ -6,10 +6,12 @@ import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_LOCALE,
   SUPPORTED_LOCALES,
+  applyHostSuggestedLocale,
   getLocale,
   normalizeLocale,
   preloadLocale,
   setLocale,
+  shouldApplyHostSuggestedLocale,
   t,
   tp,
   type LocaleId,
@@ -177,4 +179,103 @@ test('hi0_present and hi0_present_rpc are localized in trace-i18n, activity.stat
   const enDesktop = readNamespace('en', 'desktop');
   assert.equal('desktop.launcher.noMatchDesc' in zhDesktop, false);
   assert.equal('desktop.launcher.noMatchDesc' in enDesktop, false);
+});
+
+test('MCP sidebar host locale hints never override saved/Hub-persisted locales or Chinese browser defaults', async () => {
+  // 1. Saved localStorage or Hub-persisted locale always wins over IDE host context hints
+  assert.equal(
+    shouldApplyHostSuggestedLocale({
+      suggestedLocale: 'en-US',
+      hasStoredLocale: true,
+      hasHubPersistedLocale: false,
+      browserLocale: 'en',
+    }),
+    null,
+  );
+  assert.equal(
+    shouldApplyHostSuggestedLocale({
+      suggestedLocale: 'en',
+      hasStoredLocale: false,
+      hasHubPersistedLocale: true,
+      browserLocale: 'en',
+    }),
+    null,
+  );
+  assert.equal(
+    shouldApplyHostSuggestedLocale({
+      suggestedLocale: 'zh-CN',
+      hasStoredLocale: true,
+      hasHubPersistedLocale: true,
+      browserLocale: 'zh-Hans',
+    }),
+    null,
+  );
+
+  // 2. Chinese browser/OS without saved preference must not be clobbered by English-only IDE fallback
+  assert.equal(
+    shouldApplyHostSuggestedLocale({
+      suggestedLocale: 'en',
+      hasStoredLocale: false,
+      hasHubPersistedLocale: false,
+      browserLocale: 'zh-Hans',
+    }),
+    null,
+  );
+
+  // 3. Fresh English browser with explicit Chinese host hint adopts zh-Hans cleanly
+  assert.equal(
+    shouldApplyHostSuggestedLocale({
+      suggestedLocale: 'zh-CN',
+      hasStoredLocale: false,
+      hasHubPersistedLocale: false,
+      browserLocale: 'en',
+    }),
+    'zh-Hans',
+  );
+
+  // 4. Runtime applyHostSuggestedLocale respects stored locale and never writes to localStorage
+  const originalLocale = getLocale();
+  const prevWindowDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const storage = new Map<string, string>();
+  try {
+    Object.defineProperty(globalThis, 'window', {
+      value: {
+        localStorage: {
+          getItem: (k: string) => storage.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            storage.set(k, v);
+          },
+          removeItem: (k: string) => {
+            storage.delete(k);
+          },
+        },
+      },
+      configurable: true,
+    });
+
+    await setLocale('zh-Hans', { persist: false, syncStorage: true });
+    assert.equal(storage.get('hi0.locale'), 'zh-Hans');
+    assert.equal(applyHostSuggestedLocale('en-US'), null);
+    assert.equal(getLocale(), 'zh-Hans');
+    assert.equal(storage.get('hi0.locale'), 'zh-Hans');
+
+    // Without stored locale, applying a host hint updates memory without polluting localStorage
+    storage.clear();
+    await setLocale('en', { persist: false, syncStorage: false });
+    assert.equal(storage.has('hi0.locale'), false);
+    assert.equal(applyHostSuggestedLocale('zh-CN'), 'zh-Hans');
+    assert.equal(getLocale(), 'zh-Hans');
+    assert.equal(storage.has('hi0.locale'), false);
+  } finally {
+    if (prevWindowDesc) {
+      Object.defineProperty(globalThis, 'window', prevWindowDesc);
+    } else {
+      delete (globalThis as { window?: unknown }).window;
+    }
+    await setLocale(originalLocale || DEFAULT_LOCALE, { persist: false, syncStorage: false });
+  }
+
+  const appSrc = readFileSync(join(__dirname, '../src/App.tsx'), 'utf8');
+  assert.match(appSrc, /applyHostSuggestedLocale\(queryLocale\)/);
+  assert.match(appSrc, /applyHostSuggestedLocale\(msg\.locale\.trim\(\)\)/);
 });

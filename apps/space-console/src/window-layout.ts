@@ -156,3 +156,172 @@ export function computeAutoTileRects(count: number, viewport: ViewportSize): Win
   }
   return rects;
 }
+
+export const AGENT_STAGE_FIT_INSETS = {
+  side: 12,
+  top: 60,
+  bottom: 76,
+} as const;
+
+export interface AgentStageFitInsets {
+  side: number;
+  top: number;
+  bottom: number;
+}
+
+export interface AgentStageWindowInput {
+  key: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** Visual server titlebar height sitting directly above the surface content box (0 if fullscreen/undecorated). */
+  titlebarHeight?: number;
+}
+
+export interface AgentStageWindowFit {
+  key: string;
+  scale: number;
+  translateX: number;
+  translateY: number;
+  renderedX: number;
+  renderedY: number;
+  renderedWidth: number;
+  renderedHeight: number;
+  renderedVisualTop: number;
+  needsTransform: boolean;
+}
+
+function roundSubpixel(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+/**
+ * Fit one or more visible Wayland windows into the read-only AGENT_CONTROL stage viewport
+ * using a single uniform affine transform computed over their combined visual bounding box.
+ *
+ * Unlike per-window centering (which drags split-screen left/right windows onto the same
+ * center point), transforming the combined bounding box uniformly preserves relative
+ * left/right/top/bottom positions and inter-window gaps across both desktop and narrow side panes.
+ */
+export function computeAgentStageWindowFits(
+  windows: readonly AgentStageWindowInput[],
+  stageViewport: ViewportSize,
+  insets?: Partial<AgentStageFitInsets>,
+): Map<string, AgentStageWindowFit> {
+  const result = new Map<string, AgentStageWindowFit>();
+  if (
+    !Number.isFinite(stageViewport.width) ||
+    !Number.isFinite(stageViewport.height) ||
+    stageViewport.width <= 0 ||
+    stageViewport.height <= 0
+  ) {
+    return result;
+  }
+
+  const valid = windows.filter(
+    (w) =>
+      Number.isFinite(w.x) &&
+      Number.isFinite(w.y) &&
+      Number.isFinite(w.width) &&
+      Number.isFinite(w.height) &&
+      w.width > 0 &&
+      w.height > 0,
+  );
+  if (valid.length === 0) return result;
+
+  const sideRaw = insets?.side ?? AGENT_STAGE_FIT_INSETS.side;
+  const topRaw = insets?.top ?? AGENT_STAGE_FIT_INSETS.top;
+  const bottomRaw = insets?.bottom ?? AGENT_STAGE_FIT_INSETS.bottom;
+
+  const safeLeft = Math.min(sideRaw, Math.max(0, Math.floor(stageViewport.width / 8)));
+  const safeTop = Math.min(topRaw, Math.max(0, Math.floor(stageViewport.height / 4)));
+  const safeBottom = Math.min(bottomRaw, Math.max(0, Math.floor(stageViewport.height / 3)));
+  const availW = Math.max(1, stageViewport.width - safeLeft * 2);
+  const availH = Math.max(1, stageViewport.height - safeTop - safeBottom);
+  const safeRight = safeLeft + availW;
+  const safeBottomY = safeTop + availH;
+
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+
+  for (const w of valid) {
+    const tb =
+      typeof w.titlebarHeight === 'number' && Number.isFinite(w.titlebarHeight) && w.titlebarHeight > 0
+        ? w.titlebarHeight
+        : 0;
+    const visLeft = w.x;
+    const visTop = w.y - tb;
+    const visRight = w.x + w.width;
+    const visBottom = w.y + w.height;
+    if (visLeft < minX) minX = visLeft;
+    if (visTop < minY) minY = visTop;
+    if (visRight > maxX) maxX = visRight;
+    if (visBottom > maxY) maxY = visBottom;
+  }
+
+  const boundsW = Math.max(1, maxX - minX);
+  const boundsH = Math.max(1, maxY - minY);
+  const alreadyFits =
+    minX >= safeLeft - 0.5 &&
+    maxX <= safeRight + 0.5 &&
+    minY >= safeTop - 0.5 &&
+    maxY <= safeBottomY + 0.5;
+
+  if (alreadyFits) {
+    for (const w of valid) {
+      const tb =
+        typeof w.titlebarHeight === 'number' && Number.isFinite(w.titlebarHeight) && w.titlebarHeight > 0
+          ? w.titlebarHeight
+          : 0;
+      result.set(w.key, {
+        key: w.key,
+        scale: 1,
+        translateX: 0,
+        translateY: 0,
+        renderedX: w.x,
+        renderedY: w.y,
+        renderedWidth: w.width,
+        renderedHeight: w.height,
+        renderedVisualTop: w.y - tb,
+        needsTransform: false,
+      });
+    }
+    return result;
+  }
+
+  const scale = Math.min(1, availW / boundsW, availH / boundsH);
+  const scaledW = boundsW * scale;
+  const scaledH = boundsH * scale;
+  const targetBoxLeft = safeLeft + (availW - scaledW) / 2;
+  const targetBoxTop = safeTop + (availH - scaledH) / 2;
+
+  for (const w of valid) {
+    const tb =
+      typeof w.titlebarHeight === 'number' && Number.isFinite(w.titlebarHeight) && w.titlebarHeight > 0
+        ? w.titlebarHeight
+        : 0;
+    const rawTargetX = targetBoxLeft + (w.x - minX) * scale;
+    const rawTargetY = targetBoxTop + (w.y - minY) * scale;
+    const translateX = roundSubpixel(rawTargetX - w.x);
+    const translateY = roundSubpixel(rawTargetY - w.y);
+    const renderedX = w.x + translateX;
+    const renderedY = w.y + translateY;
+    result.set(w.key, {
+      key: w.key,
+      scale,
+      translateX,
+      translateY,
+      renderedX,
+      renderedY,
+      renderedWidth: w.width * scale,
+      renderedHeight: w.height * scale,
+      renderedVisualTop: renderedY - tb * scale,
+      needsTransform: scale !== 1 || translateX !== 0 || translateY !== 0,
+    });
+  }
+
+  return result;
+}

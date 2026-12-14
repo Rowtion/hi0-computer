@@ -12,10 +12,13 @@ export const MIN_MEASURED_VIEWPORT_PX = 100;
 export const MIN_BROWSER_VIEWPORT_WIDTH = 280;
 export const MIN_BROWSER_VIEWPORT_HEIGHT = 200;
 export const MIN_UNATTENDED_BROWSER_RESIZE_WIDTH = 1024;
+export const MIN_UNATTENDED_BROWSER_RESIZE_HEIGHT = 640;
+export const MAX_UNATTENDED_BROWSER_RESIZE_HEIGHT = 1800;
 export const MAX_BROWSER_VIEWPORT_WIDTH = 3840;
 export const MAX_BROWSER_VIEWPORT_HEIGHT = 2160;
 
 export type BrowserBackendKind = 'host-cdp' | 'container-wayland';
+export type HostBrowserActiveSurface = 'host-browser' | 'wayland' | null;
 
 export interface HostBrowserViewportSize {
   width: number;
@@ -31,6 +34,7 @@ export interface HostBrowserStatusResponse {
   activeTabId: string | null;
   tabCount: number;
   viewport: HostBrowserViewportSize;
+  activeSurface?: HostBrowserActiveSurface;
 }
 
 export interface HostBrowserStateMessage {
@@ -40,6 +44,7 @@ export interface HostBrowserStateMessage {
   tabs: BrowserTabItem[];
   activeTabId: string | null;
   viewport: HostBrowserViewportSize;
+  activeSurface?: HostBrowserActiveSurface;
 }
 
 export interface HostBrowserCursorMessage {
@@ -223,9 +228,20 @@ export function clampBrowserViewportSize(
   };
 }
 
+function isProtectedHostBrowserViewer(opts: {
+  interactive: boolean;
+  clientId?: string;
+}): boolean {
+  return (
+    !opts.interactive ||
+    opts.clientId === 'mcp-console' ||
+    Boolean(opts.clientId && opts.clientId.startsWith('mcp-app:'))
+  );
+}
+
 /**
  * Guard against narrow non-interactive viewers (AGENT_CONTROL) or narrow MCP side panes (< 1024px)
- * resizing the shared Host GPU Browser viewport into a mobile strip mid-automation.
+ * sending sub-desktop resize widths to the shared Host GPU Browser mid-automation.
  */
 export function shouldSendHostBrowserResize(opts: {
   width: number;
@@ -236,12 +252,193 @@ export function shouldSendHostBrowserResize(opts: {
     return false;
   }
   if (
-    (!opts.interactive || opts.clientId === 'mcp-console') &&
+    isProtectedHostBrowserViewer(opts) &&
     opts.width < MIN_UNATTENDED_BROWSER_RESIZE_WIDTH
   ) {
     return false;
   }
   return true;
+}
+
+/**
+ * Resolve the target Host GPU Browser CSS viewport size for the measured container.
+ * - For narrow read-only (`!interactive`) or MCP side-pane (`mcp-console` / `mcp-app:*`) viewers
+ *   whose container width is `< 1024px`, upgrades width to `1024px` (preserving desktop layout)
+ *   and scales height to match the exact container aspect ratio clamped to `[640, 1800]` so the
+ *   2x Retina screencast fills portrait sidebars with zero top/bottom black letterbox bars.
+ * - For wide protected viewers (`>= 1024px`), clamps width to `[1024, 3840]` and height to `[640, 1800]`.
+ * - For interactive local desktop controllers (`HUMAN_TAKEOVER`), uses full clamped CSS bounds.
+ */
+export function resolveHostBrowserTargetViewport(opts: {
+  width: number;
+  height: number;
+  interactive: boolean;
+  clientId?: string;
+}): ViewportSizeLike | null {
+  if (!Number.isFinite(opts.width) || !Number.isFinite(opts.height)) {
+    return null;
+  }
+  const rawW = Math.round(opts.width);
+  const rawH = Math.round(opts.height);
+  if (rawW < MIN_MEASURED_VIEWPORT_PX || rawH < MIN_MEASURED_VIEWPORT_PX) {
+    return null;
+  }
+  if (isProtectedHostBrowserViewer(opts)) {
+    if (rawW < MIN_UNATTENDED_BROWSER_RESIZE_WIDTH) {
+      const targetWidth = MIN_UNATTENDED_BROWSER_RESIZE_WIDTH;
+      const scaledHeight = Math.round(targetWidth * (opts.height / opts.width));
+      const targetHeight = Math.min(
+        MAX_UNATTENDED_BROWSER_RESIZE_HEIGHT,
+        Math.max(MIN_UNATTENDED_BROWSER_RESIZE_HEIGHT, scaledHeight),
+      );
+      return { width: targetWidth, height: targetHeight };
+    }
+    return {
+      width: Math.min(MAX_BROWSER_VIEWPORT_WIDTH, rawW),
+      height: Math.min(
+        MAX_UNATTENDED_BROWSER_RESIZE_HEIGHT,
+        Math.max(MIN_UNATTENDED_BROWSER_RESIZE_HEIGHT, rawH),
+      ),
+    };
+  }
+  return clampBrowserViewportSize(opts.width, opts.height);
+}
+
+export function normalizeHostBrowserActiveSurface(
+  value: unknown,
+): HostBrowserActiveSurface | undefined {
+  if (value === 'host-browser' || value === 'wayland' || value === null) {
+    return value;
+  }
+  return undefined;
+}
+
+const WAYLAND_BROWSER_TAB_APP_ID_RE = /^chrome-127\.0\.0\.1__browser_t_([a-z0-9_-]+)-Default$/i;
+
+/**
+ * Parse a container Wayland Chromium tab `appId` ONLY when NOT in Host GPU Browser mode.
+ * When `isHostBrowserMode` is true, returns `null` so container Chromium Wayland windows
+ * render as normal standalone decorated Wayland windows and never hijack `<Hi0BrowserWindow>`.
+ */
+export function parseHostedWaylandBrowserTabId(
+  appId: string | undefined,
+  isHostBrowserMode: boolean,
+): string | null {
+  if (isHostBrowserMode) return null;
+  const m = (appId ?? '').trim().match(WAYLAND_BROWSER_TAB_APP_ID_RE);
+  return m ? m[1] : null;
+}
+
+export interface HostBrowserSurfaceHandoffInput {
+  isHostBrowserMode: boolean;
+  hasBrowserTabs: boolean;
+  activeSurface: HostBrowserActiveSurface;
+  isAgentControl: boolean;
+  visibleWaylandCount: number;
+  waylandWindowZIndices: readonly number[];
+  currentBrowserZ: number;
+  currentBrowserFocused: boolean;
+  currentBrowserMinimized: boolean;
+  currentBrowserYielded: boolean;
+  waylandWindowActivatedInAgentControl?: boolean;
+}
+
+export interface HostBrowserSurfaceHandoffDecision {
+  action: 'yield' | 'lower' | 'raise' | 'none';
+  nextYielded: boolean;
+  nextMinimized: boolean;
+  nextFocused: boolean;
+  loweredZIndex?: number;
+}
+
+/**
+ * Compute z-order & visibility handoff between the Host GPU Browser window (`<Hi0BrowserWindow>`)
+ * and Wayland Linux application windows based on Hub's `activeSurface` signal and control state.
+ */
+export function resolveHostBrowserSurfaceHandoff(
+  input: HostBrowserSurfaceHandoffInput,
+): HostBrowserSurfaceHandoffDecision {
+  if (!input.isHostBrowserMode || !input.hasBrowserTabs) {
+    return {
+      action: 'none',
+      nextYielded: false,
+      nextMinimized: input.currentBrowserMinimized,
+      nextFocused: input.currentBrowserFocused,
+    };
+  }
+
+  const validWaylandZs = input.waylandWindowZIndices.filter(
+    (z) => typeof z === 'number' && Number.isFinite(z) && z > 0,
+  );
+  const minWaylandZ = validWaylandZs.length > 0 ? Math.min(...validWaylandZs) : null;
+  const loweredZIndex =
+    minWaylandZ !== null
+      ? Math.max(1, minWaylandZ - 1)
+      : Math.max(1, Math.min(input.currentBrowserZ, 99));
+
+  if (input.activeSurface === 'host-browser') {
+    return {
+      action: 'raise',
+      nextYielded: false,
+      nextMinimized: false,
+      nextFocused: true,
+    };
+  }
+
+  const waylandDemandsStage =
+    input.activeSurface === 'wayland' ||
+    (input.isAgentControl && Boolean(input.waylandWindowActivatedInAgentControl));
+
+  if (waylandDemandsStage) {
+    if (input.isAgentControl) {
+      return {
+        action: 'yield',
+        nextYielded: true,
+        nextMinimized: input.currentBrowserMinimized,
+        nextFocused: false,
+        loweredZIndex,
+      };
+    }
+    if (input.visibleWaylandCount > 0) {
+      return {
+        action: 'lower',
+        nextYielded: input.currentBrowserYielded,
+        nextMinimized: input.currentBrowserMinimized,
+        nextFocused: false,
+        loweredZIndex,
+      };
+    }
+    if (input.currentBrowserYielded) {
+      return {
+        action: 'raise',
+        nextYielded: false,
+        nextMinimized: input.currentBrowserMinimized,
+        nextFocused: !input.currentBrowserMinimized,
+      };
+    }
+    return {
+      action: 'none',
+      nextYielded: false,
+      nextMinimized: input.currentBrowserMinimized,
+      nextFocused: input.currentBrowserFocused,
+    };
+  }
+
+  if (input.currentBrowserYielded && input.visibleWaylandCount === 0) {
+    return {
+      action: 'raise',
+      nextYielded: false,
+      nextMinimized: input.currentBrowserMinimized,
+      nextFocused: !input.currentBrowserMinimized,
+    };
+  }
+
+  return {
+    action: 'none',
+    nextYielded: input.currentBrowserYielded,
+    nextMinimized: input.currentBrowserMinimized,
+    nextFocused: input.currentBrowserFocused,
+  };
 }
 
 /**
@@ -777,6 +974,10 @@ export interface UseHostBrowserControllerOptions {
   lastServerActiveTabIdRef: React.MutableRefObject<string | null>;
   userPickedTabRef: React.MutableRefObject<boolean>;
   onTabsSynced: (tabs: BrowserTabItem[], activeTabId: string | null, becameNonEmpty: boolean) => void;
+  onActiveSurfaceChange?: (
+    surface: HostBrowserActiveSurface,
+    meta: { changed: boolean; source: 'status' | 'ws' },
+  ) => void;
   onRefreshTabs: () => Promise<void>;
   watchKey: string;
 }
@@ -789,6 +990,8 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
     height: 800,
     dpr: 2,
   });
+  const [activeSurface, setActiveSurface] = useState<HostBrowserActiveSurface>(null);
+  const activeSurfaceRef = useRef<HostBrowserActiveSurface>(null);
   const [cursor, setCursor] = useState<HostBrowserCursorMessage | null>(null);
   const cursorTimerRef = useRef<number | null>(null);
 
@@ -798,6 +1001,17 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
 
   const optsRef = useRef(opts);
   optsRef.current = opts;
+
+  const applyActiveSurface = (raw: unknown, source: 'status' | 'ws') => {
+    const normalized = normalizeHostBrowserActiveSurface(raw);
+    if (normalized === undefined) return;
+    const changed = activeSurfaceRef.current !== normalized;
+    activeSurfaceRef.current = normalized;
+    if (changed) {
+      setActiveSurface(normalized);
+    }
+    optsRef.current.onActiveSurfaceChange?.(normalized, { changed, source });
+  };
 
   const markHostBrowserMode = () => {
     isHostBrowserModeRef.current = true;
@@ -837,6 +1051,7 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
         } else if (cur.apiTabsRef.current.length > 0) {
           cur.onTabsSynced([], null, false);
         }
+        applyActiveSurface(data.activeSurface, 'status');
       } else if (data.backend === 'container-wayland') {
         isHostBrowserModeRef.current = false;
         setBackend('container-wayland');
@@ -898,6 +1113,7 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
         cur.onClearClosingState();
         cur.closingIdsRef.current.clear();
       }
+      applyActiveSurface(state.activeSurface, 'ws');
       return;
     }
     const hadTabs = cur.apiTabsRef.current.length > 0;
@@ -911,6 +1127,7 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
     );
     cur.lastServerActiveTabIdRef.current = reconciled.nextLastServerActiveTabId;
     cur.onTabsSynced(reconciled.tabs, reconciled.activeTabId, !hadTabs && reconciled.tabs.length > 0);
+    applyActiveSurface(state.activeSurface, 'ws');
   };
 
   const handleAgentCursor = (msg: HostBrowserCursorMessage) => {
@@ -928,6 +1145,8 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
     isHostBrowserMode,
     isHostBrowserModeRef,
     viewport,
+    activeSurface,
+    activeSurfaceRef,
     cursor,
     markHostBrowserMode,
     handleStateChange,
@@ -1077,11 +1296,16 @@ export function HostBrowserViewport({
     }
     const wrapper = wrapperRef.current;
     if (!wrapper) return;
-    const clamped = clampBrowserViewportSize(wrapper.clientWidth, wrapper.clientHeight);
-    if (!clamped) return;
+    const target = resolveHostBrowserTargetViewport({
+      width: wrapper.clientWidth,
+      height: wrapper.clientHeight,
+      interactive: interactiveRef.current,
+      clientId,
+    });
+    if (!target) return;
     if (
       !shouldSendHostBrowserResize({
-        width: clamped.width,
+        width: target.width,
         interactive: interactiveRef.current,
         clientId,
       })
@@ -1089,11 +1313,11 @@ export function HostBrowserViewport({
       return;
     }
     const dpr = Math.min(Math.max(window.devicePixelRatio || 2, 1), 3);
-    const sig = `${clamped.width}x${clamped.height}@${dpr}`;
+    const sig = `${target.width}x${target.height}@${dpr}`;
     if (!force && sig === lastSentResizeSigRef.current) return;
-    if (sendMessage({ type: 'resize', width: clamped.width, height: clamped.height, dpr })) {
+    if (sendMessage({ type: 'resize', width: target.width, height: target.height, dpr })) {
       lastSentResizeSigRef.current = sig;
-      lastSentResizeRef.current = { width: clamped.width, height: clamped.height, dpr };
+      lastSentResizeRef.current = { width: target.width, height: target.height, dpr };
     }
   };
   const sendCurrentViewportResizeRef = useRef(sendCurrentViewportResize);
@@ -1136,7 +1360,7 @@ export function HostBrowserViewport({
     };
   }, []);
 
-  // When transitioning from read-only AGENT_CONTROL -> interactive HUMAN_TAKEOVER, force-sync viewport size;
+  // When transitioning between read-only AGENT_CONTROL <-> interactive HUMAN_TAKEOVER, sync viewport size;
   // when returning to read-only, cleanly abort any active IME sink focus/composition state.
   useEffect(() => {
     if (interactive) {
@@ -1148,6 +1372,7 @@ export function HostBrowserViewport({
     if (imeInput && typeof document !== 'undefined' && document.activeElement === imeInput) {
       imeInput.blur();
     }
+    sendCurrentViewportResizeRef.current(false);
   }, [interactive]);
 
   // WebSocket stream connection, latest-frame-only JPEG decoder, and clean backoff reconnect
@@ -1358,13 +1583,18 @@ export function HostBrowserViewport({
                 );
                 if (stateMsg.running) {
                   const wrapper = wrapperRef.current;
-                  const clamped = wrapper
-                    ? clampBrowserViewportSize(wrapper.clientWidth, wrapper.clientHeight)
+                  const target = wrapper
+                    ? resolveHostBrowserTargetViewport({
+                        width: wrapper.clientWidth,
+                        height: wrapper.clientHeight,
+                        interactive: interactiveRef.current,
+                        clientId,
+                      })
                     : null;
                   if (
-                    clamped &&
-                    (clamped.width !== stateMsg.viewport.width ||
-                      clamped.height !== stateMsg.viewport.height)
+                    target &&
+                    (target.width !== stateMsg.viewport.width ||
+                      target.height !== stateMsg.viewport.height)
                   ) {
                     sendCurrentViewportResizeRef.current(false);
                   }

@@ -24,8 +24,10 @@ import {
   type GuestAppInfo,
 } from './app-catalog';
 import {
+  computeAgentStageWindowFits,
   computeSnapRect,
   LAYOUT_INSETS,
+  type AgentStageWindowInput,
   type SnapSide,
   type ViewportSize,
   type WindowRect,
@@ -40,12 +42,15 @@ import {
   createHostBrowserWindowEntry,
   HOST_BROWSER_HIDDEN_SLEEP_MS,
   HostBrowserViewport,
+  parseHostedWaylandBrowserTabId,
   reconcileHostBrowserTabs,
   resolveHostBrowserPointerHighlight,
+  resolveHostBrowserSurfaceHandoff,
   shouldHideWaylandStatusPill,
   shouldSleepHostBrowserStream,
   useHostBrowserController,
   type BrowserBackendKind,
+  type HostBrowserActiveSurface,
 } from './components/HostBrowserViewport';
 import { t, useI18n } from './i18n';
 
@@ -141,14 +146,9 @@ const DOCK_CLEARANCE = 96;
 const MAXIMIZE_TOP_OFFSET = 60;
 const MAXIMIZE_SIDE_INSET = 12;
 const BROWSER_CAPSULE_KEY = '__hi0_browser__';
-const BROWSER_TAB_APP_ID_RE = /^chrome-127\.0\.0\.1__browser_t_([a-z0-9_-]+)-Default$/i;
-
-function parseBrowserTabId(appId: string | undefined): string | null {
-  const m = (appId ?? '').trim().match(BROWSER_TAB_APP_ID_RE);
-  return m ? m[1] : null;
-}
 
 interface BrowserSyncBridge {
+  isHostBrowserMode: boolean;
   viewportEl: HTMLDivElement | null;
   activeTabId: string | null;
   minimized: boolean;
@@ -163,6 +163,11 @@ interface BrowserSyncBridge {
     topZ: number,
     anyBrowserFocused: boolean,
   ) => void;
+  onWaylandStageSync?: (info: {
+    visibleWaylandCount: number;
+    waylandWindowZIndices: number[];
+    waylandActivatedInAgentControl: boolean;
+  }) => void;
   onRestoreBrowser: () => void;
   onMinimizeBrowser: () => void;
   onCloseBrowser: () => void;
@@ -336,6 +341,7 @@ function attachWindowDecorations(
   onSnapKey: (key: string, side: SnapSide) => void,
   onToggleCapsule: (key: string, anchor: DOMRect) => void,
   onDragSnapChange: (zone: DragSnapZone) => void,
+  isAgentReadOnly = false,
 ): void {
   const el = viewWin.element;
   const hasChrome = !viewWin.fullscreen;
@@ -346,21 +352,23 @@ function attachWindowDecorations(
   el.dataset.maximized = String(viewWin.maximized);
   el.dataset.fullscreen = String(viewWin.fullscreen);
 
-  if (hasChrome && viewWin.maximized) {
-    wl.engine.setWindowPosition(
-      viewWin.conn,
-      viewWin.surface,
-      MAXIMIZE_SIDE_INSET,
-      MAXIMIZE_TOP_OFFSET + TITLEBAR_HEIGHT,
-    );
-  } else if (hasChrome && !viewWin.maximized) {
-    const minContentTop = MAXIMIZE_TOP_OFFSET + TITLEBAR_HEIGHT;
-    const rawTop = parseFloat(el.style.top);
-    if (Number.isFinite(rawTop) && rawTop < minContentTop) {
-      el.style.top = `${minContentTop}px`;
-      const x = parseFloat(el.style.left);
-      if (Number.isFinite(x)) {
-        wl.engine.setWindowPosition(viewWin.conn, viewWin.surface, x, minContentTop);
+  if (!isAgentReadOnly) {
+    if (hasChrome && viewWin.maximized) {
+      wl.engine.setWindowPosition(
+        viewWin.conn,
+        viewWin.surface,
+        MAXIMIZE_SIDE_INSET,
+        MAXIMIZE_TOP_OFFSET + TITLEBAR_HEIGHT,
+      );
+    } else if (hasChrome && !viewWin.maximized) {
+      const minContentTop = MAXIMIZE_TOP_OFFSET + TITLEBAR_HEIGHT;
+      const rawTop = parseFloat(el.style.top);
+      if (Number.isFinite(rawTop) && rawTop < minContentTop) {
+        el.style.top = `${minContentTop}px`;
+        const x = parseFloat(el.style.left);
+        if (Number.isFinite(x)) {
+          wl.engine.setWindowPosition(viewWin.conn, viewWin.surface, x, minContentTop);
+        }
       }
     }
   }
@@ -775,10 +783,27 @@ function syncAllWindows(
   const anyFocused = entries.some((e) => e.focused && !e.minimized && !hiddenKeys.has(e.key));
   const viewByKey = new Map(wl.view.windows().map((vw) => [vw.key, vw]));
   const wasInitialized = initializedKnownKeys.current;
+  const isHostBrowserMode = Boolean(browserBridge?.isHostBrowserMode);
+  const newlyMappedStandaloneKeys = new Set<string>();
+  if (wasInitialized) {
+    for (const e of entries) {
+      if (
+        !parseHostedWaylandBrowserTabId(e.appId, isHostBrowserMode) &&
+        !e.minimized &&
+        !hiddenKeys.has(e.key) &&
+        !knownKeys.has(e.key)
+      ) {
+        newlyMappedStandaloneKeys.add(e.key);
+      }
+    }
+  }
 
   if (initializedKnownKeys.current && controlState !== 'AGENT_CONTROL') {
     const visibleEntries = entries.filter(
-      (e) => !parseBrowserTabId(e.appId) && !e.minimized && !hiddenKeys.has(e.key),
+      (e) =>
+        !parseHostedWaylandBrowserTabId(e.appId, isHostBrowserMode) &&
+        !e.minimized &&
+        !hiddenKeys.has(e.key),
     );
     const newlyAppeared = visibleEntries.filter((e) => !knownKeys.has(e.key));
     const existingVisible = visibleEntries.filter((e) => knownKeys.has(e.key));
@@ -875,13 +900,17 @@ function syncAllWindows(
 
   const liveBrowserTabs: Array<{ id: string; appId: string; title: string; key: string; vw: ViewWindow }> = [];
   let anyBrowserFocused = false;
+  const isAgentReadOnly = controlState === 'AGENT_CONTROL';
+  const stageVp = hostEl ? getStageViewport(hostEl) : null;
+  const standaloneWindows: Array<{ vw: ViewWindow; isHidden: boolean; isFocused: boolean; effectiveZ: number }> = [];
 
   // Ensure BROWSER_CAPSULE_KEY claims its initial base z-index BEFORE standalone windows
-  // so standalone apps (like Canvas or VS Code) opened after the browser don't get buried behind it.
+  // (container-wayland browser hosting mode only; Host GPU Browser manages its own lifecycle).
   if (
     browserBridge &&
+    !isHostBrowserMode &&
     wl.view.windows().some((vw) => {
-      const tid = parseBrowserTabId(vw.appId);
+      const tid = parseHostedWaylandBrowserTabId(vw.appId, isHostBrowserMode);
       return tid !== null && !browserBridge.closingTabIds.has(tid);
     })
   ) {
@@ -894,7 +923,7 @@ function syncAllWindows(
       continue;
     }
     const raw = entries.find((e) => e.key === vw.key);
-    const browserTabId = parseBrowserTabId(vw.appId);
+    const browserTabId = parseHostedWaylandBrowserTabId(vw.appId, isHostBrowserMode);
     if (browserTabId) {
       liveBrowserTabs.push({
         id: browserTabId,
@@ -915,6 +944,15 @@ function syncAllWindows(
       continue;
     }
 
+    // Self-heal any container Chromium surface that was previously tagged/mounted before host-cdp mode settled
+    if (vw.element.classList.contains('hi0-window--browser-tab')) {
+      vw.element.classList.remove('hi0-window--browser-tab');
+      delete vw.element.dataset.browserTabId;
+    }
+    if (hostEl && vw.element.parentElement !== hostEl) {
+      hostEl.appendChild(vw.element);
+    }
+
     const isHidden = Boolean(raw?.minimized) || hiddenKeys.has(vw.key);
     const isFocused =
       !zCoord.nativeFocused &&
@@ -922,6 +960,7 @@ function syncAllWindows(
       (Boolean(raw?.focused) || (!anyFocused && vw.key === lastFocusedRef.current));
     const isPinned = pinnedKeys.has(vw.key);
     const baseZ = zCoord.getOrAssignKey(vw.key, wasInitialized && !isHidden);
+    const effectiveZ = zCoord.effectiveZ(baseZ, isPinned);
     zCoord.bindPointerRaise(vw);
     attachWindowDecorations(
       wl,
@@ -932,38 +971,9 @@ function syncAllWindows(
       snapKey,
       onToggleCapsule,
       onDragSnapChange,
+      isAgentReadOnly,
     );
-    const isAgentReadOnly = controlState === 'AGENT_CONTROL';
-    const stageVp = hostEl ? getStageViewport(hostEl) : null;
-    if (isAgentReadOnly && !isHidden && stageVp) {
-      const surfW = vw.element.offsetWidth;
-      const surfH = vw.element.offsetHeight;
-      const availW = Math.max(240, stageVp.width - 24);
-      const availH = Math.max(200, stageVp.height - 136);
-      const rawLeft = vw.element.offsetLeft;
-      const rawTop = vw.element.offsetTop;
-      const needsFit =
-        surfW > availW + 2 ||
-        surfH > availH + 2 ||
-        rawLeft < 8 ||
-        rawLeft + surfW > stageVp.width - 8 ||
-        rawTop < 56 ||
-        rawTop + surfH > stageVp.height - 68;
-      if (needsFit && surfW > 0 && surfH > 0) {
-        const s = Math.min(1, availW / surfW, availH / surfH);
-        const targetLeft = Math.round((stageVp.width - surfW * s) / 2);
-        const targetTop = Math.max(60, Math.round(60 + (availH - surfH * s) / 2));
-        vw.element.style.transformOrigin = 'top left';
-        vw.element.style.transform = `translate3d(${targetLeft - rawLeft}px, ${targetTop - rawTop}px, 0) scale(${s})`;
-      } else {
-        vw.element.style.transform = '';
-        vw.element.style.transformOrigin = '';
-      }
-    } else {
-      vw.element.style.transform = '';
-      vw.element.style.transformOrigin = '';
-    }
-    vw.element.style.zIndex = String(zCoord.effectiveZ(baseZ, isPinned));
+    vw.element.style.zIndex = String(effectiveZ);
     vw.element.style.display = isHidden ? 'none' : '';
     vw.element.dataset.minimized = String(isHidden);
     vw.element.dataset.focused = String(isFocused);
@@ -972,11 +982,63 @@ function syncAllWindows(
     const isAgentExecuting = Boolean(agentBusy && isFocused);
     vw.element.dataset.agentActive = String(isAgentExecuting);
     vw.element.dataset.agentBusy = String(isAgentExecuting);
+    standaloneWindows.push({ vw, isHidden, isFocused, effectiveZ });
   }
 
-  // Mount active Hi0 Browser tab inside Hi0BrowserWindow's viewport & throttle hidden tabs
+  // Uniformly fit all visible standalone Wayland windows during read-only AGENT_CONTROL
+  // using their combined visual bounding box so split-screen left/right layouts never collapse.
+  if (isAgentReadOnly && stageVp) {
+    const fitInputs: AgentStageWindowInput[] = [];
+    for (const item of standaloneWindows) {
+      if (item.isHidden) continue;
+      const surfW = item.vw.element.offsetWidth;
+      const surfH = item.vw.element.offsetHeight;
+      if (surfW <= 0 || surfH <= 0) continue;
+      fitInputs.push({
+        key: item.vw.key,
+        x: item.vw.element.offsetLeft,
+        y: item.vw.element.offsetTop,
+        width: surfW,
+        height: surfH,
+        titlebarHeight: item.vw.fullscreen ? 0 : TITLEBAR_HEIGHT,
+      });
+    }
+    const fits = computeAgentStageWindowFits(fitInputs, stageVp);
+    for (const item of standaloneWindows) {
+      const fit = item.isHidden ? undefined : fits.get(item.vw.key);
+      if (fit && fit.needsTransform) {
+        item.vw.element.style.transformOrigin = 'top left';
+        item.vw.element.style.transform = `translate3d(${fit.translateX}px, ${fit.translateY}px, 0) scale(${fit.scale})`;
+      } else {
+        item.vw.element.style.transform = '';
+        item.vw.element.style.transformOrigin = '';
+      }
+    }
+  } else {
+    for (const item of standaloneWindows) {
+      item.vw.element.style.transform = '';
+      item.vw.element.style.transformOrigin = '';
+    }
+  }
+
+  if (browserBridge?.onWaylandStageSync) {
+    const visibleStandalone = standaloneWindows.filter((item) => !item.isHidden);
+    const waylandActivatedInAgentControl =
+      isAgentReadOnly &&
+      visibleStandalone.some(
+        (item) => item.isFocused || newlyMappedStandaloneKeys.has(item.vw.key),
+      );
+    browserBridge.onWaylandStageSync({
+      visibleWaylandCount: visibleStandalone.length,
+      waylandWindowZIndices: visibleStandalone.map((item) => item.effectiveZ),
+      waylandActivatedInAgentControl,
+    });
+  }
+
+  // Mount active container Wayland Chromium tab inside Hi0BrowserWindow's viewport
+  // ONLY when NOT in Host GPU Browser mode.
   let visibleBrowserTabs = liveBrowserTabs;
-  if (browserBridge) {
+  if (browserBridge && !isHostBrowserMode) {
     const liveTabIdSet = new Set(liveBrowserTabs.map((t) => t.id));
     // Clean up closingTabIds that have actually disappeared from Wayland
     for (const closingId of Array.from(browserBridge.closingTabIds)) {
@@ -1011,7 +1073,6 @@ function syncAllWindows(
         ? browserBridge.activeTabId
         : visibleBrowserTabs[0]?.id) ?? null;
 
-    const isAgentReadOnly = controlState === 'AGENT_CONTROL';
     for (const item of liveBrowserTabs) {
       const isClosing = browserBridge.closingTabIds.has(item.id);
       const isActive = !isClosing && !browserBridge.minimized && item.id === effectiveTabId;
@@ -1073,7 +1134,7 @@ function syncAllWindows(
   }
 
   const nonBrowserEntries = entries
-    .filter((entry) => !parseBrowserTabId(entry.appId))
+    .filter((entry) => !parseHostedWaylandBrowserTabId(entry.appId, isHostBrowserMode))
     .map((entry) => {
       const isHidden = entry.minimized || hiddenKeys.has(entry.key);
       const isFocused =
@@ -1096,7 +1157,7 @@ function syncAllWindows(
       };
     });
 
-  if (visibleBrowserTabs.length > 0 && browserBridge) {
+  if (visibleBrowserTabs.length > 0 && browserBridge && !isHostBrowserMode) {
     const activeTabInfo =
       visibleBrowserTabs.find((t) => t.id === browserBridge.activeTabId) ?? visibleBrowserTabs[0];
     const baseEntry = entries.find((e) => e.key === activeTabInfo.key);
@@ -1354,6 +1415,7 @@ export function WlandStage({
   const [browserMaximized, setBrowserMaximized] = useState(false);
   const [browserPinned, setBrowserPinned] = useState(false);
   const [browserFocused, setBrowserFocused] = useState(true);
+  const [browserYielded, setBrowserYielded] = useState(false);
   const [browserZIndex, setBrowserZIndex] = useState(100);
   const userPositionedBrowserRef = useRef(false);
   const computeDefaultBrowserRect = (vw: number, vh: number, isMcpPane: boolean): BrowserRect => {
@@ -1386,6 +1448,8 @@ export function WlandStage({
   const browserMaximizedRef = useRef(browserMaximized);
   const browserPinnedRef = useRef(browserPinned);
   const browserFocusedRef = useRef(browserFocused);
+  const browserYieldedRef = useRef(browserYielded);
+  const browserZIndexRef = useRef(browserZIndex);
   const browserRectRef = useRef(browserRect);
   const apiBrowserTabsRef = useRef(apiBrowserTabs);
   const liveBrowserTabsRef = useRef(liveBrowserTabs);
@@ -1401,6 +1465,8 @@ export function WlandStage({
   browserMaximizedRef.current = browserMaximized;
   browserPinnedRef.current = browserPinned;
   browserFocusedRef.current = browserFocused;
+  browserYieldedRef.current = browserYielded;
+  browserZIndexRef.current = browserZIndex;
   browserRectRef.current = browserRect;
   apiBrowserTabsRef.current = apiBrowserTabs;
   liveBrowserTabsRef.current = liveBrowserTabs;
@@ -1413,6 +1479,19 @@ export function WlandStage({
     }
   };
 
+  const applyHostBrowserHandoffRef = useRef<
+    (
+      surface: HostBrowserActiveSurface,
+      opts?: {
+        changed?: boolean;
+        visibleWaylandCount?: number;
+        waylandWindowZIndices?: readonly number[];
+        waylandActivatedInAgentControl?: boolean;
+        fromSyncAllWindows?: boolean;
+      },
+    ) => void
+  >(() => {});
+
   const applyHostBrowserTabs = (
     tabs: BrowserTabItem[],
     activeTabId: string | null,
@@ -1424,6 +1503,10 @@ export function WlandStage({
     browserActiveTabIdRef.current = activeTabId;
     if (tabs.length === 0) {
       windowZMapRef.current.delete(BROWSER_CAPSULE_KEY);
+      if (browserYieldedRef.current) {
+        setBrowserYielded(false);
+        browserYieldedRef.current = false;
+      }
     } else if (becameNonEmpty) {
       setBrowserMinimized(false);
       browserMinimizedRef.current = false;
@@ -1432,7 +1515,27 @@ export function WlandStage({
       } catch {
         // Ignore
       }
-      setBrowserZIndex(getOrAssignWindowKey(BROWSER_CAPSULE_KEY, true));
+      const currentSurface = hostBrowser.activeSurfaceRef.current;
+      if (currentSurface === 'wayland' || currentSurface === 'host-browser') {
+        applyHostBrowserHandoffRef.current(currentSurface, { changed: true });
+      } else {
+        if (browserYieldedRef.current) {
+          setBrowserYielded(false);
+          browserYieldedRef.current = false;
+        }
+        const nextZ = raiseWindowKey(
+          BROWSER_CAPSULE_KEY,
+          null,
+          browserPinnedRef.current,
+          !nativeFocusedRef.current,
+        );
+        setBrowserZIndex(nextZ);
+        browserZIndexRef.current = nextZ;
+        if (!nativeFocusedRef.current) {
+          setBrowserFocused(true);
+          browserFocusedRef.current = true;
+        }
+      }
     }
     requestAnimationFrame(() => publishCurrent());
   };
@@ -1449,9 +1552,128 @@ export function WlandStage({
     lastServerActiveTabIdRef,
     userPickedTabRef: userPickedBrowserTabRef,
     onTabsSynced: applyHostBrowserTabs,
+    onActiveSurfaceChange: (surface, meta) => {
+      applyHostBrowserHandoffRef.current(surface, { changed: meta.changed });
+    },
     onRefreshTabs: () => refreshBrowserTabsRef.current(),
     watchKey: `${controlState}:${actionHighlight?.actionId ?? ''}:${apps.length}:${apps.some((a) => a.id === 'chromium' && a.running) ? 1 : 0}`,
   });
+
+  applyHostBrowserHandoffRef.current = (surface, opts) => {
+    if (!hostBrowser.isHostBrowserModeRef.current || apiBrowserTabsRef.current.length === 0) {
+      return;
+    }
+    const isAgent = isAgentControlRef.current;
+    // Outside AGENT_CONTROL, only apply explicit activeSurface transitions (or un-yield when all Wayland apps close)
+    // so we never fight manual human clicks on Chromium in the Dock.
+    if (!isAgent && !opts?.changed && !opts?.waylandActivatedInAgentControl && !browserYieldedRef.current) {
+      return;
+    }
+
+    let visibleWaylandCount = opts?.visibleWaylandCount;
+    let waylandWindowZIndices = opts?.waylandWindowZIndices;
+    if (visibleWaylandCount === undefined || waylandWindowZIndices === undefined) {
+      const wl = wlandRef.current;
+      const visibleStandalone = (wl?.windows() ?? []).filter(
+        (w) =>
+          !isLegacyLinuxFilesAppId(w.appId) &&
+          !parseHostedWaylandBrowserTabId(w.appId, true) &&
+          !w.minimized &&
+          !hiddenKeysRef.current.has(w.key),
+      );
+      visibleWaylandCount = visibleStandalone.length;
+      waylandWindowZIndices = visibleStandalone.map((w) =>
+        effectiveWindowZ(windowZMapRef.current.get(w.key) ?? 100, pinnedKeysRef.current.has(w.key)),
+      );
+    }
+
+    const decision = resolveHostBrowserSurfaceHandoff({
+      isHostBrowserMode: hostBrowser.isHostBrowserModeRef.current,
+      hasBrowserTabs: apiBrowserTabsRef.current.length > 0,
+      activeSurface: surface,
+      isAgentControl: isAgent,
+      visibleWaylandCount,
+      waylandWindowZIndices,
+      currentBrowserZ: browserZIndexRef.current,
+      currentBrowserFocused: browserFocusedRef.current,
+      currentBrowserMinimized: browserMinimizedRef.current,
+      currentBrowserYielded: browserYieldedRef.current,
+      waylandWindowActivatedInAgentControl: opts?.waylandActivatedInAgentControl,
+    });
+
+    if (decision.action === 'none') return;
+
+    let changedAny = false;
+    if (decision.action === 'yield' || decision.action === 'lower') {
+      if (browserYieldedRef.current !== decision.nextYielded) {
+        browserYieldedRef.current = decision.nextYielded;
+        setBrowserYielded(decision.nextYielded);
+        changedAny = true;
+      }
+      if (browserFocusedRef.current !== decision.nextFocused) {
+        browserFocusedRef.current = decision.nextFocused;
+        setBrowserFocused(decision.nextFocused);
+        changedAny = true;
+      }
+      if (
+        decision.loweredZIndex !== undefined &&
+        browserZIndexRef.current > decision.loweredZIndex
+      ) {
+        windowZMapRef.current.set(BROWSER_CAPSULE_KEY, decision.loweredZIndex);
+        browserZIndexRef.current = decision.loweredZIndex;
+        setBrowserZIndex(decision.loweredZIndex);
+        changedAny = true;
+      }
+    } else if (decision.action === 'raise') {
+      if (browserYieldedRef.current !== false) {
+        browserYieldedRef.current = false;
+        setBrowserYielded(false);
+        changedAny = true;
+      }
+      if (!decision.nextMinimized && browserMinimizedRef.current) {
+        browserMinimizedRef.current = false;
+        setBrowserMinimized(false);
+        try {
+          sessionStorage.removeItem('hi0.browser.minimized');
+        } catch {
+          // Ignore
+        }
+        changedAny = true;
+      }
+      const unpinnedWaylandZs = waylandWindowZIndices.filter((z) => z < 3200);
+      const maxUnpinnedWaylandZ =
+        unpinnedWaylandZs.length > 0 ? Math.max(...unpinnedWaylandZs) : 0;
+      const currentAssignedZ = windowZMapRef.current.get(BROWSER_CAPSULE_KEY);
+      const needsRaise =
+        currentAssignedZ === undefined ||
+        browserZIndexRef.current <= maxUnpinnedWaylandZ ||
+        currentAssignedZ !== topZ();
+      if (needsRaise) {
+        const nextZ = raiseWindowKey(
+          BROWSER_CAPSULE_KEY,
+          null,
+          browserPinnedRef.current,
+          !nativeFocusedRef.current,
+        );
+        browserZIndexRef.current = nextZ;
+        setBrowserZIndex(nextZ);
+        changedAny = true;
+      }
+      const nextFocused = decision.nextFocused && !nativeFocusedRef.current;
+      if (browserFocusedRef.current !== nextFocused) {
+        browserFocusedRef.current = nextFocused;
+        setBrowserFocused(nextFocused);
+        changedAny = true;
+      }
+      if (nextFocused) {
+        wlandRef.current?.input.blur();
+      }
+    }
+
+    if (changedAny && !opts?.fromSyncAllWindows) {
+      requestAnimationFrame(() => publishCurrent());
+    }
+  };
 
   refreshBrowserTabsRef.current = async () => {
     if (browserClosingAllRef.current) return;
@@ -1503,8 +1725,13 @@ export function WlandStage({
 
   const focusActiveBrowserSurface = (tabId?: string | null) => {
     const wl = wlandRef.current;
+    if (browserYieldedRef.current) {
+      browserYieldedRef.current = false;
+      setBrowserYielded(false);
+    }
     const nextZ = raiseWindowKey(BROWSER_CAPSULE_KEY, null, browserPinnedRef.current, true);
     setBrowserZIndex(nextZ);
+    browserZIndexRef.current = nextZ;
     setBrowserFocused(true);
     browserFocusedRef.current = true;
     if (hostBrowser.isHostBrowserModeRef.current) {
@@ -1516,8 +1743,8 @@ export function WlandStage({
     const tabWin =
       wl
         .windows()
-        .find((w) => parseBrowserTabId(w.appId) === targetTabId) ??
-      wl.windows().find((w) => parseBrowserTabId(w.appId) !== null);
+        .find((w) => parseHostedWaylandBrowserTabId(w.appId, false) === targetTabId) ??
+      wl.windows().find((w) => parseHostedWaylandBrowserTabId(w.appId, false) !== null);
     if (tabWin) {
       tabWin.setVisible(true);
       if (tabWin.minimized) tabWin.restore();
@@ -1526,6 +1753,7 @@ export function WlandStage({
   };
 
   const buildBrowserBridge = (): BrowserSyncBridge => ({
+    isHostBrowserMode: hostBrowser.isHostBrowserModeRef.current,
     viewportEl: browserViewportRef.current,
     activeTabId: browserActiveTabIdRef.current,
     minimized: browserMinimizedRef.current,
@@ -1535,6 +1763,15 @@ export function WlandStage({
     closingAll: browserClosingAllRef.current,
     tabVisibleMap: browserTabVisibleRef.current,
     onClearClosingState: clearBrowserClosingState,
+    onWaylandStageSync: (info) => {
+      if (!hostBrowser.isHostBrowserModeRef.current) return;
+      applyHostBrowserHandoffRef.current(hostBrowser.activeSurfaceRef.current, {
+        visibleWaylandCount: info.visibleWaylandCount,
+        waylandWindowZIndices: info.waylandWindowZIndices,
+        waylandActivatedInAgentControl: info.waylandActivatedInAgentControl,
+        fromSyncAllWindows: true,
+      });
+    },
     onSyncBrowser: (tabs, topZ, anyFocused) => {
       setLiveBrowserTabs((prev) => {
         if (
@@ -1557,6 +1794,8 @@ export function WlandStage({
     onRestoreBrowser: () => {
       setBrowserMinimized(false);
       browserMinimizedRef.current = false;
+      setBrowserYielded(false);
+      browserYieldedRef.current = false;
       try {
         sessionStorage.removeItem('hi0.browser.minimized');
       } catch {
@@ -1568,10 +1807,12 @@ export function WlandStage({
     onMinimizeBrowser: () => {
       setBrowserMinimized(true);
       browserMinimizedRef.current = true;
+      setBrowserYielded(false);
+      browserYieldedRef.current = false;
       const wl = wlandRef.current;
-      if (wl) {
+      if (wl && !hostBrowser.isHostBrowserModeRef.current) {
         for (const w of wl.windows()) {
-          if (parseBrowserTabId(w.appId)) {
+          if (parseHostedWaylandBrowserTabId(w.appId, false)) {
             w.setVisible(false);
             browserTabVisibleRef.current.set(w.key, false);
           }
@@ -1583,6 +1824,7 @@ export function WlandStage({
         // Ignore
       }
       setBrowserFocused(false);
+      browserFocusedRef.current = false;
       requestAnimationFrame(() => publishCurrent());
     },
     onCloseBrowser: () => {
@@ -1605,10 +1847,10 @@ export function WlandStage({
       for (const t of liveBrowserTabsRef.current) {
         browserClosingIdsRef.current.add(t.id);
       }
-      if (wl) {
+      if (wl && !hostBrowser.isHostBrowserModeRef.current) {
         const vwByKey = new Map(wl.view.windows().map((vw) => [vw.key, vw]));
         for (const w of wl.windows()) {
-          const tid = parseBrowserTabId(w.appId);
+          const tid = parseHostedWaylandBrowserTabId(w.appId, false);
           const isAnyChromium = Boolean(tid) || /^chrom/i.test((w.appId ?? '').trim());
           if (!isAnyChromium) continue;
           if (tid) browserClosingIdsRef.current.add(tid);
@@ -1638,9 +1880,11 @@ export function WlandStage({
       setLiveBrowserTabs([]);
       setBrowserActiveTabId(null);
       setBrowserMinimized(false);
+      setBrowserYielded(false);
       setBrowserFocused(false);
       browserFocusedRef.current = false;
       browserMinimizedRef.current = false;
+      browserYieldedRef.current = false;
       browserActiveTabIdRef.current = null;
       windowZMapRef.current.delete(BROWSER_CAPSULE_KEY);
       requestAnimationFrame(() => publishCurrent());
@@ -1744,20 +1988,21 @@ export function WlandStage({
     if (!hostBrowser.isHostBrowserModeRef.current || apiBrowserTabsRef.current.length === 0) {
       return entries;
     }
-    if (entries.some((e) => e.key === BROWSER_CAPSULE_KEY || e.appId === 'chromium')) {
+    if (entries.some((e) => e.key === BROWSER_CAPSULE_KEY)) {
       return entries;
     }
     const activeTab =
       apiBrowserTabsRef.current.find((tab) => tab.id === browserActiveTabIdRef.current) ??
       apiBrowserTabsRef.current[0];
+    const hidden = browserMinimizedRef.current || browserYieldedRef.current;
     return [
       ...entries,
       createHostBrowserWindowEntry({
         key: BROWSER_CAPSULE_KEY,
         title: activeTab?.title || 'Chromium',
-        focused: !browserMinimizedRef.current && browserFocusedRef.current && !nativeFocusedRef.current,
+        focused: !hidden && browserFocusedRef.current && !nativeFocusedRef.current,
         maximized: browserMaximizedRef.current,
-        minimized: browserMinimizedRef.current,
+        minimized: hidden,
         onRestore: () => buildBrowserBridge().onRestoreBrowser(),
         onMinimize: () => buildBrowserBridge().onMinimizeBrowser(),
         onClose: () => buildBrowserBridge().onCloseBrowser(),
@@ -1913,6 +2158,9 @@ export function WlandStage({
     if (isAgentControl) {
       wasAgentControlRef.current = true;
       userPickedBrowserTabRef.current = false;
+      if (hostBrowser.isHostBrowserModeRef.current && hostBrowser.activeSurfaceRef.current) {
+        applyHostBrowserHandoffRef.current(hostBrowser.activeSurfaceRef.current, { changed: true });
+      }
       requestAnimationFrame(() => publishCurrent());
       return;
     }
@@ -1923,11 +2171,14 @@ export function WlandStage({
       if (wl && el) {
         syncStageBounds(wl, el);
         const vp = getStageViewport(el);
+        const hostMode = hostBrowser.isHostBrowserModeRef.current;
         let cascadeIdx = 0;
         for (const vw of wl.view.windows()) {
           vw.element.style.transform = '';
           vw.element.style.transformOrigin = '';
-          if (parseBrowserTabId(vw.appId) || vw.maximized || vw.fullscreen) continue;
+          if (parseHostedWaylandBrowserTabId(vw.appId, hostMode) || vw.maximized || vw.fullscreen) {
+            continue;
+          }
           const rawLeft = parseFloat(vw.element.style.left);
           const rawTop = parseFloat(vw.element.style.top);
           const winW = vw.element.offsetWidth || 720;
@@ -2175,14 +2426,16 @@ export function WlandStage({
       if (pendingAgentLayouts.size === 0) return;
       const vp = getStageViewport(el);
       const viewWins = wl.view.windows();
+      const hostMode = hostBrowser.isHostBrowserModeRef.current;
       for (const [layoutKey, item] of Array.from(pendingAgentLayouts.entries())) {
         const targetNorm = (item.appId || '').trim().toLowerCase();
         const vw =
-          viewWins.find((v) => !parseBrowserTabId(v.appId) && v.key === item.key) ??
+          viewWins.find((v) => !parseHostedWaylandBrowserTabId(v.appId, hostMode) && v.key === item.key) ??
           (targetNorm
             ? viewWins.find(
                 (v) =>
-                  !parseBrowserTabId(v.appId) && (v.appId || '').trim().toLowerCase() === targetNorm,
+                  !parseHostedWaylandBrowserTabId(v.appId, hostMode) &&
+                  (v.appId || '').trim().toLowerCase() === targetNorm,
               )
             : undefined);
         if (!vw) continue;
@@ -2214,12 +2467,13 @@ export function WlandStage({
               return;
             }
             const layoutWins = Array.isArray(data.windows) ? data.windows : [];
+            const hostMode = hostBrowser.isHostBrowserModeRef.current;
             if (layoutWins.length > 0) {
               const vp = getStageViewport(el);
               let latestBrowserItem: HubManualWindowLayout | null = null;
               pendingAgentLayouts.clear();
               for (const item of layoutWins) {
-                if (parseBrowserTabId(item.appId)) {
+                if (parseHostedWaylandBrowserTabId(item.appId, hostMode)) {
                   if (!latestBrowserItem || item.updatedAt >= latestBrowserItem.updatedAt) {
                     latestBrowserItem = item;
                   }
@@ -2254,7 +2508,7 @@ export function WlandStage({
                   ? viewWins.find((w) => (w.appId || '').trim().toLowerCase() === focusTargetAppId)
                   : undefined);
               if (targetVw) {
-                const handoffTabId = parseBrowserTabId(targetVw.appId);
+                const handoffTabId = parseHostedWaylandBrowserTabId(targetVw.appId, hostMode);
                 if (handoffTabId) {
                   lastServerActiveTabIdRef.current = handoffTabId;
                   browserActiveTabIdRef.current = handoffTabId;
@@ -2529,6 +2783,7 @@ export function WlandStage({
     browserMinimized,
     browserMaximized,
     browserFocused,
+    browserYielded,
   ]);
 
   // Poll /api/browser/tabs while Hi0 Browser is visible so titles, URLs, and history stay fresh
@@ -2559,6 +2814,7 @@ export function WlandStage({
   }, [hasBrowserWindow, browserActiveTabId, browserMinimized, browserMaximized, liveBrowserTabs.length, linkStatus, hostBrowser.isHostBrowserMode]);
 
   const fitActiveBrowserTab = (force = false, tabIdOverride?: string | null) => {
+    if (hostBrowser.isHostBrowserModeRef.current) return;
     if (isAgentControlRef.current) return;
     if (document.visibilityState !== 'visible') return;
     if (!force && clientId !== 'mcp-console' && !document.hasFocus()) return;
@@ -2575,8 +2831,8 @@ export function WlandStage({
     }
     const activeId = tabIdOverride ?? browserActiveTabIdRef.current ?? liveBrowserTabs[0]?.id;
     const vw =
-      wl.view.windows().find((v) => parseBrowserTabId(v.appId) === activeId) ??
-      wl.view.windows().find((v) => parseBrowserTabId(v.appId) !== null);
+      wl.view.windows().find((v) => parseHostedWaylandBrowserTabId(v.appId, false) === activeId) ??
+      wl.view.windows().find((v) => parseHostedWaylandBrowserTabId(v.appId, false) !== null);
     if (!vw) return;
     if (
       vw.maximized ||
@@ -2717,9 +2973,9 @@ export function WlandStage({
     // Immediately suppress & hide the closed tab so it never flashes back while Chromium tears it down
     browserClosingIdsRef.current.add(tabId);
     const wl = wlandRef.current;
-    if (wl) {
+    if (wl && !hostBrowser.isHostBrowserModeRef.current) {
       for (const w of wl.windows()) {
-        if (parseBrowserTabId(w.appId) === tabId) {
+        if (parseHostedWaylandBrowserTabId(w.appId, false) === tabId) {
           browserTabVisibleRef.current.set(w.key, false);
           try {
             w.setVisible(false);
@@ -2865,7 +3121,7 @@ export function WlandStage({
 
   const hostBrowserHighlight = resolveHostBrowserPointerHighlight({
     isHostBrowserMode: hostBrowser.isHostBrowserMode,
-    browserVisible: hasBrowserWindow && !browserMinimized,
+    browserVisible: hasBrowserWindow && !browserMinimized && !browserYielded,
     isAgentControl,
     actionHighlight,
     targetsNonBrowserWayland: Boolean(
@@ -2873,7 +3129,11 @@ export function WlandStage({
         actionHighlight.windowKey !== BROWSER_CAPSULE_KEY &&
         wlandRef.current?.view
           .windows()
-          .some((v) => v.key === actionHighlight.windowKey && !parseBrowserTabId(v.appId)),
+          .some(
+            (v) =>
+              v.key === actionHighlight.windowKey &&
+              !parseHostedWaylandBrowserTabId(v.appId, hostBrowser.isHostBrowserMode),
+          ),
     ),
     hostBrowserCursor: hostBrowser.cursor,
     agentLabel: activeAgentLabel,
@@ -2937,8 +3197,18 @@ export function WlandStage({
     const stageEl = stageRef.current;
     if (!stageEl) return null;
     const targetVw =
-      (targetKey ? allViewWins.find((v) => v.key === targetKey && !parseBrowserTabId(v.appId)) : undefined) ??
-      allViewWins.find((v) => !parseBrowserTabId(v.appId) && v.element.style.display !== 'none');
+      (targetKey
+        ? allViewWins.find(
+            (v) =>
+              v.key === targetKey &&
+              !parseHostedWaylandBrowserTabId(v.appId, hostBrowser.isHostBrowserMode),
+          )
+        : undefined) ??
+      allViewWins.find(
+        (v) =>
+          !parseHostedWaylandBrowserTabId(v.appId, hostBrowser.isHostBrowserMode) &&
+          v.element.style.display !== 'none',
+      );
     if (!targetVw) return null;
     const stageRect = stageEl.getBoundingClientRect();
     const winRect = targetVw.element.getBoundingClientRect();
@@ -2986,7 +3256,7 @@ export function WlandStage({
 
   const hostBrowserViewportSlot = hostBrowser.isHostBrowserMode ? (
     <HostBrowserViewport
-      interactive={!isAgentControl}
+      interactive={!isAgentControl && !browserYielded}
       clientId={clientId}
       remoteViewport={hostBrowser.viewport}
       onStateChange={hostBrowser.handleStateChange}
@@ -3000,11 +3270,13 @@ export function WlandStage({
   ) : undefined;
 
   const hasOpenWaylandSurfaces =
-    (wlandRef.current?.windows() ?? []).some((w) => !parseBrowserTabId(w.appId)) ||
+    (wlandRef.current?.windows() ?? []).some(
+      (w) => !parseHostedWaylandBrowserTabId(w.appId, hostBrowser.isHostBrowserMode),
+    ) ||
     apps.some((a) => a.running && a.id !== 'chromium');
   const hideWaylandDisplayPill = shouldHideWaylandStatusPill({
     isHostBrowserMode: hostBrowser.isHostBrowserMode,
-    browserVisible: hasBrowserWindow && !browserMinimized,
+    browserVisible: hasBrowserWindow && !browserMinimized && !browserYielded,
     hostBrowserConnected,
     hasOpenWaylandSurfaces,
   });
@@ -3080,6 +3352,7 @@ export function WlandStage({
               maximized={browserMaximized}
               pinned={browserPinned}
               focused={browserFocused}
+              yielded={browserYielded}
               zIndex={browserZIndex}
               viewportRef={browserViewportRef}
               viewportSlot={hostBrowserViewportSlot}

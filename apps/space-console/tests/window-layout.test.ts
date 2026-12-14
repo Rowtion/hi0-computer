@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  AGENT_STAGE_FIT_INSETS,
+  computeAgentStageWindowFits,
   computeAutoTileRects,
   computeSnapRect,
   LAYOUT_INSETS,
+  type AgentStageWindowFit,
   type WindowRect,
 } from '../src/window-layout';
 
@@ -109,4 +112,103 @@ test('layout helpers remain positive on constrained viewports', () => {
   for (const r of grid) {
     assert.ok(r.width >= 1 && r.height >= 1);
   }
+});
+
+function fitRect(fit: AgentStageWindowFit): WindowRect {
+  return {
+    x: fit.renderedX,
+    y: fit.renderedVisualTop,
+    width: fit.renderedWidth,
+    height: fit.renderedY + fit.renderedHeight - fit.renderedVisualTop,
+  };
+}
+
+test('computeAgentStageWindowFits preserves left/right split-screen separation during AGENT_CONTROL (desktop and narrow MCP sidebar)', () => {
+  // Exact shadow-compositor split-screen coordinates for layout="left" and layout="right" on 1280x800
+  const splitWindows = [
+    { key: 'win-left', x: 8, y: 36, width: 628, height: 688, titlebarHeight: 34 },
+    { key: 'win-right', x: 644, y: 36, width: 628, height: 688, titlebarHeight: 34 },
+  ];
+
+  // 1. Desktop 1280x800 stage: must scale uniformly and preserve left/right split with zero overlap
+  const desktopFits = computeAgentStageWindowFits(splitWindows, { width: 1280, height: 800 });
+  const leftDesk = desktopFits.get('win-left');
+  const rightDesk = desktopFits.get('win-right');
+  assert.ok(leftDesk && rightDesk);
+  assert.equal(leftDesk.scale, rightDesk.scale, 'both split windows must share a uniform scale');
+  assert.ok(leftDesk.scale > 0 && leftDesk.scale <= 1);
+  assert.equal(leftDesk.needsTransform, true);
+  assert.ok(
+    rightDesk.renderedX > leftDesk.renderedX + leftDesk.renderedWidth + 1,
+    `right window (${rightDesk.renderedX}) must stay cleanly right of left window (${leftDesk.renderedX + leftDesk.renderedWidth})`,
+  );
+  assert.equal(rectsOverlap(fitRect(leftDesk), fitRect(rightDesk)), false);
+  assert.ok(leftDesk.renderedVisualTop >= AGENT_STAGE_FIT_INSETS.top - 0.5);
+  assert.ok(rightDesk.renderedVisualTop >= AGENT_STAGE_FIT_INSETS.top - 0.5);
+  assert.ok(leftDesk.renderedY + leftDesk.renderedHeight <= 800 - AGENT_STAGE_FIT_INSETS.bottom + 0.5);
+  assert.ok(rightDesk.renderedX + rightDesk.renderedWidth <= 1280 - AGENT_STAGE_FIT_INSETS.side + 0.5);
+
+  // 2. Narrow 360x700 Antigravity MCP sidebar: must shrink uniformly while keeping left & right side-by-side
+  const narrowFits = computeAgentStageWindowFits(splitWindows, { width: 360, height: 700 });
+  const leftNarrow = narrowFits.get('win-left');
+  const rightNarrow = narrowFits.get('win-right');
+  assert.ok(leftNarrow && rightNarrow);
+  assert.equal(leftNarrow.scale, rightNarrow.scale);
+  assert.ok(leftNarrow.scale < 0.35);
+  assert.ok(leftNarrow.renderedX >= AGENT_STAGE_FIT_INSETS.side - 0.5);
+  assert.ok(rightNarrow.renderedX > leftNarrow.renderedX + leftNarrow.renderedWidth);
+  assert.ok(rightNarrow.renderedX + rightNarrow.renderedWidth <= 360 - AGENT_STAGE_FIT_INSETS.side + 0.5);
+  assert.equal(rectsOverlap(fitRect(leftNarrow), fitRect(rightNarrow)), false);
+
+  // 3. Spacious 1600x1000 stage: y=36 with 34px titlebar only shifts downward at 1:1 scale (no blur/shrinking)
+  const wideFits = computeAgentStageWindowFits(splitWindows, { width: 1600, height: 1000 });
+  const leftWide = wideFits.get('win-left');
+  const rightWide = wideFits.get('win-right');
+  assert.ok(leftWide && rightWide);
+  assert.equal(leftWide.scale, 1);
+  assert.equal(rightWide.scale, 1);
+  assert.ok(Math.abs(rightWide.renderedX - (leftWide.renderedX + leftWide.renderedWidth) - 8) < 0.05);
+  assert.ok(leftWide.renderedVisualTop >= AGENT_STAGE_FIT_INSETS.top - 0.5);
+});
+
+test('computeAgentStageWindowFits preserves 3-window L+TR+BR tiled layout and skips transform when already inside safe bounds', () => {
+  const threeWindows = [
+    { key: 'left', x: 8, y: 36, width: 620, height: 688, titlebarHeight: 34 },
+    { key: 'top-right', x: 640, y: 36, width: 620, height: 320, titlebarHeight: 34 },
+    { key: 'bottom-right', x: 640, y: 404, width: 620, height: 320, titlebarHeight: 34 },
+  ];
+  const fits = computeAgentStageWindowFits(threeWindows, { width: 420, height: 640 });
+  const left = fits.get('left')!;
+  const topRight = fits.get('top-right')!;
+  const bottomRight = fits.get('bottom-right')!;
+  assert.ok(left && topRight && bottomRight);
+  assert.equal(left.scale, topRight.scale);
+  assert.equal(topRight.scale, bottomRight.scale);
+  assert.ok(topRight.renderedX > left.renderedX + left.renderedWidth);
+  assert.ok(bottomRight.renderedX > left.renderedX + left.renderedWidth);
+  assert.ok(bottomRight.renderedVisualTop > topRight.renderedY + topRight.renderedHeight);
+  assert.equal(rectsOverlap(fitRect(left), fitRect(topRight)), false);
+  assert.equal(rectsOverlap(fitRect(left), fitRect(bottomRight)), false);
+  assert.equal(rectsOverlap(fitRect(topRight), fitRect(bottomRight)), false);
+
+  // Already inside safe bounds -> zero transform (pixel-sharp 1:1)
+  const cleanWindows = [
+    { key: 'a', x: 24, y: 110, width: 460, height: 480, titlebarHeight: 34 },
+    { key: 'b', x: 504, y: 110, width: 460, height: 480, titlebarHeight: 34 },
+  ];
+  const noopFits = computeAgentStageWindowFits(cleanWindows, { width: 1280, height: 800 });
+  assert.equal(noopFits.get('a')?.needsTransform, false);
+  assert.equal(noopFits.get('b')?.needsTransform, false);
+  assert.equal(noopFits.get('a')?.translateX, 0);
+  assert.equal(noopFits.get('b')?.translateY, 0);
+
+  // Degenerate / empty inputs are ignored cleanly
+  assert.equal(computeAgentStageWindowFits([], { width: 1280, height: 800 }).size, 0);
+  assert.equal(
+    computeAgentStageWindowFits([{ key: 'zero', x: 0, y: 0, width: 0, height: 100 }], {
+      width: 1280,
+      height: 800,
+    }).size,
+    0,
+  );
 });
