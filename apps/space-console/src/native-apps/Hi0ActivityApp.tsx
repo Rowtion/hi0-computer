@@ -1551,10 +1551,6 @@ export function Hi0ActivityApp({
                   </>
                 ) : (
                   <div className="hi0-act-empty">
-                    <div className="hi0-act-empty__beacon" aria-hidden="true">
-                      <span className="hi0-act-empty__ring" />
-                      <span className="hi0-act-empty__core" />
-                    </div>
                     <p className="hi0-act-empty__title">{t('activity.stream.emptyAll')}</p>
                     {connectedClientCount === 0 ? (
                       <button

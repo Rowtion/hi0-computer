@@ -206,21 +206,33 @@ const ONBOARDING_TIER1_CLIENT_ORDER: readonly BuiltinClientId[] = [
   'claude-desktop',
 ];
 const ONBOARDING_TIER1_SET = new Set<string>(ONBOARDING_TIER1_CLIENT_ORDER);
+// Keep first-run onboarding calm and uncluttered (single balanced row of mainstream hosts);
+// the full 19-client directory remains available anytime in Settings → AI Apps.
+const ONBOARDING_FEATURED_CLIENT_ORDER: readonly BuiltinClientId[] = [
+  'antigravity',
+  'codex',
+  'claude-desktop',
+  'claude-code',
+  'cursor',
+  'openclaw',
+];
+const ONBOARDING_FEATURED_SET = new Set<string>(ONBOARDING_FEATURED_CLIENT_ORDER);
 
 export function selectOnboardingClients(
   clients: readonly HostMcpClientStatus[],
 ): HostMcpClientStatus[] {
-  return clients
-    .filter((c) => c.detected || c.connected)
-    .sort((a, b) => {
-      const aTier = ONBOARDING_TIER1_CLIENT_ORDER.indexOf(a.id);
-      const bTier = ONBOARDING_TIER1_CLIENT_ORDER.indexOf(b.id);
-      const aRank = aTier === -1 ? 999 : aTier;
-      const bRank = bTier === -1 ? 999 : bTier;
-      if (aRank !== bRank) return aRank - bRank;
-      if (a.connected !== b.connected) return a.connected ? -1 : 1;
-      return 0;
-    });
+  const active = clients.filter((c) => c.detected || c.connected);
+  const featured = active.filter((c) => ONBOARDING_FEATURED_SET.has(c.id));
+  const pool = featured.length > 0 ? featured : active.slice(0, 6);
+  return pool.sort((a, b) => {
+    const aRank = ONBOARDING_FEATURED_CLIENT_ORDER.indexOf(a.id);
+    const bRank = ONBOARDING_FEATURED_CLIENT_ORDER.indexOf(b.id);
+    const aOrder = aRank === -1 ? 999 : aRank;
+    const bOrder = bRank === -1 ? 999 : bRank;
+    if (aOrder !== bOrder) return aOrder - bOrder;
+    if (a.connected !== b.connected) return a.connected ? -1 : 1;
+    return 0;
+  });
 }
 
 export function computeDefaultSelectedClientIds(
@@ -708,7 +720,7 @@ export function Hi0Onboarding({
   );
   const showConnectChecklist = isReady && connectableClients.length > 0;
   const visibleConnectClients = useMemo(
-    () => (showAllConnectClients ? connectableClients : connectableClients.slice(0, 12)),
+    () => (showAllConnectClients ? connectableClients : connectableClients.slice(0, 6)),
     [connectableClients, showAllConnectClients],
   );
   const hiddenConnectCount = Math.max(0, connectableClients.length - visibleConnectClients.length);

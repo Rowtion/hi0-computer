@@ -683,3 +683,61 @@ test('blocking human_takeover waits for human handback, wipes guest clipboard, a
     rmSync(wsDir, { recursive: true, force: true });
   }
 });
+
+test('PUT /api/wallpaper/state persists shared wallpaper across standalone and plugin windows and broadcasts wallpaper.changed', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'hi0-wp-sync-'));
+  const hub = await createHubServer({ port: 0, baseDataDir: baseDir, wallpaperDir: join(baseDir, 'wp') });
+  try {
+    const ws = new WebSocket(`${hub.url.replace(/^http/, 'ws')}/ws/control?clientId=mcp-console`);
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+
+    const receivedEvent = new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for wallpaper.changed')), 3000);
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+        if (msg.type === 'wallpaper.changed') {
+          clearTimeout(timer);
+          resolve(msg);
+        }
+      });
+    });
+
+    const putRes = await fetch(`${hub.url}/api/wallpaper/state`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        selection: { kind: 'random' },
+        activePhoto: { id: '29', author: 'Go Wild', src: 'V0_3rY28m0E', w: 4000, h: 2670 },
+        fallbackPresetId: null,
+      }),
+    });
+    assert.equal(putRes.status, 200);
+    const putBody = (await putRes.json()) as {
+      ok: boolean;
+      state?: { selection?: { kind?: string }; activePhoto?: { id?: string } };
+    };
+    assert.equal(putBody.ok, true);
+    assert.equal(putBody.state?.activePhoto?.id, '29');
+
+    const ev = await receivedEvent;
+    assert.equal(ev.type, 'wallpaper.changed');
+    assert.equal((ev.state as { activePhoto?: { id?: string } })?.activePhoto?.id, '29');
+
+    const getRes = await fetch(`${hub.url}/api/wallpaper`);
+    const getBody = (await getRes.json()) as {
+      ok: boolean;
+      state?: { selection?: { kind?: string }; activePhoto?: { id?: string } };
+    };
+    assert.equal(getBody.ok, true);
+    assert.equal(getBody.state?.selection?.kind, 'random');
+    assert.equal(getBody.state?.activePhoto?.id, '29');
+
+    ws.close();
+  } finally {
+    await hub.close();
+    rmSync(baseDir, { recursive: true, force: true });
+  }
+});

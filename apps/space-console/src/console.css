@@ -12,6 +12,26 @@
   background: var(--hi0-canvas);
 }
 
+.hi0-hub-offline {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: #05070a;
+  color: rgba(234, 240, 247, 0.72);
+  font-size: 14px;
+  font-weight: 520;
+  letter-spacing: 0.01em;
+  text-align: center;
+  user-select: none;
+}
+
+.hi0-hub-offline__label {
+  line-height: 1.5;
+}
+
 .hi0-desktop-root[data-revealing='true'] .hi0-dock {
   animation: hi0-desktop-dock-in 520ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }

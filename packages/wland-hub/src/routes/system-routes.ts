@@ -133,6 +133,84 @@ async function readBinaryBody(req: IncomingMessage, maxBytes: number): Promise<B
 
 export type OnboardingSceneId = 'office' | 'dev' | 'research' | 'creative3d';
 
+export interface SharedWallpaperPhoto {
+  id: string;
+  author: string;
+  src: string;
+  w: number;
+  h: number;
+}
+
+export type SharedWallpaperSelection =
+  | { kind: 'random' }
+  | { kind: 'preset'; id: string }
+  | { kind: 'photo'; photo: SharedWallpaperPhoto }
+  | { kind: 'custom' };
+
+export interface SharedWallpaperState {
+  selection: SharedWallpaperSelection;
+  activePhoto?: SharedWallpaperPhoto | null;
+  fallbackPresetId?: string | null;
+  updatedAt: number;
+}
+
+const VALID_BUILTIN_WALLPAPER_IDS = new Set([
+  'abyss-sea',
+  'alpine-mist',
+  'amber-dusk',
+  'forest-veil',
+  'paper-morning',
+  'glacier-silk',
+]);
+
+function normalizeSharedWallpaperPhoto(raw: unknown): SharedWallpaperPhoto | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === 'string' ? obj.id.trim().slice(0, 64) : '';
+  const author = typeof obj.author === 'string' ? obj.author.trim().slice(0, 120) : '';
+  const src = typeof obj.src === 'string' ? obj.src.trim().slice(0, 120) : '';
+  const w = typeof obj.w === 'number' && Number.isFinite(obj.w) && obj.w > 0 ? Math.round(obj.w) : 0;
+  const h = typeof obj.h === 'number' && Number.isFinite(obj.h) && obj.h > 0 ? Math.round(obj.h) : 0;
+  if (!id || !author || !src || w <= 0 || h <= 0) return null;
+  return { id, author, src, w, h };
+}
+
+export function normalizeSharedWallpaperState(raw: unknown): SharedWallpaperState | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const sel = obj.selection;
+  if (!sel || typeof sel !== 'object' || Array.isArray(sel)) return null;
+  const selObj = sel as Record<string, unknown>;
+  const kind = selObj.kind;
+  let selection: SharedWallpaperSelection | null = null;
+  if (kind === 'random') {
+    selection = { kind: 'random' };
+  } else if (kind === 'custom') {
+    selection = { kind: 'custom' };
+  } else if (kind === 'preset' && typeof selObj.id === 'string' && VALID_BUILTIN_WALLPAPER_IDS.has(selObj.id)) {
+    selection = { kind: 'preset', id: selObj.id };
+  } else if (kind === 'photo') {
+    const photo = normalizeSharedWallpaperPhoto(selObj.photo);
+    if (photo) selection = { kind: 'photo', photo };
+  }
+  if (!selection) return null;
+  const activePhoto = normalizeSharedWallpaperPhoto(obj.activePhoto);
+  const fallbackPresetId =
+    typeof obj.fallbackPresetId === 'string' && VALID_BUILTIN_WALLPAPER_IDS.has(obj.fallbackPresetId)
+      ? obj.fallbackPresetId
+      : null;
+  const updatedAt =
+    typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) && obj.updatedAt > 0
+      ? Math.round(obj.updatedAt)
+      : Date.now();
+  return {
+    selection,
+    activePhoto: activePhoto ?? null,
+    fallbackPresetId,
+    updatedAt,
+  };
+}
+
 export interface SystemPreferences {
   language: string;
   resourceQuota: {
@@ -146,6 +224,7 @@ export interface SystemPreferences {
     cnMirror: boolean;
   };
   scenes: OnboardingSceneId[];
+  wallpaper?: SharedWallpaperState | null;
 }
 
 export function createSystemRouteHandler(deps: {
@@ -225,6 +304,12 @@ export function createSystemRouteHandler(deps: {
   buildUninstallerDeps: () => UninstallerDeps;
   abortActiveCodeModeRuns: () => void;
   setCurrentSpaceState: (next: SpaceState) => void;
+  broadcastWallpaperChanged?: (payload: {
+    hasCustom: boolean;
+    url: string | null;
+    updatedAt: number | null;
+    state: SharedWallpaperState | null;
+  }) => void;
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
   sendDemoModeLocked: (res: ServerResponse) => void;
@@ -239,11 +324,47 @@ export function createSystemRouteHandler(deps: {
     if (req.method === 'GET' && url.pathname === '/api/wallpaper') {
       const current = findCurrentWallpaper(deps.wallpaperDir);
       const updatedAt = current ? Math.round(current.mtimeMs) : null;
+      const wallpaperState = deps.getSystemPreferences().wallpaper ?? null;
       deps.sendJson(res, 200, {
         ok: true,
         hasCustom: Boolean(current),
         url: updatedAt !== null ? `/api/wallpaper/current?v=${updatedAt}` : null,
         updatedAt,
+        state: wallpaperState,
+      });
+      return true;
+    }
+
+    if (req.method === 'PUT' && url.pathname === '/api/wallpaper/state') {
+      const body = (await deps.readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
+      const normalized = normalizeSharedWallpaperState({
+        ...body,
+        updatedAt: Date.now(),
+      });
+      if (!normalized) {
+        deps.sendJson(res, 400, { ok: false, error: 'Invalid wallpaper state' });
+        return true;
+      }
+      const currentPrefs = deps.getSystemPreferences();
+      deps.saveSystemPreferences({
+        ...currentPrefs,
+        wallpaper: normalized,
+      });
+      const current = findCurrentWallpaper(deps.wallpaperDir);
+      const updatedAt = current ? Math.round(current.mtimeMs) : null;
+      const urlPath = updatedAt !== null ? `/api/wallpaper/current?v=${updatedAt}` : null;
+      deps.broadcastWallpaperChanged?.({
+        hasCustom: Boolean(current),
+        url: urlPath,
+        updatedAt,
+        state: normalized,
+      });
+      deps.sendJson(res, 200, {
+        ok: true,
+        hasCustom: Boolean(current),
+        url: urlPath,
+        updatedAt,
+        state: normalized,
       });
       return true;
     }
@@ -305,11 +426,29 @@ export function createSystemRouteHandler(deps: {
         }
 
         const updatedAt = Math.round(statSync(finalDest).mtimeMs);
+        const urlPath = `/api/wallpaper/current?v=${updatedAt}`;
+        const nextWpState: SharedWallpaperState = {
+          selection: { kind: 'custom' },
+          activePhoto: null,
+          updatedAt,
+        };
+        const currentPrefs = deps.getSystemPreferences();
+        deps.saveSystemPreferences({
+          ...currentPrefs,
+          wallpaper: nextWpState,
+        });
+        deps.broadcastWallpaperChanged?.({
+          hasCustom: true,
+          url: urlPath,
+          updatedAt,
+          state: nextWpState,
+        });
         deps.sendJson(res, 200, {
           ok: true,
           hasCustom: true,
-          url: `/api/wallpaper/current?v=${updatedAt}`,
+          url: urlPath,
           updatedAt,
+          state: nextWpState,
         });
       } catch (err) {
         if (err instanceof PayloadTooLargeError) {
@@ -327,7 +466,30 @@ export function createSystemRouteHandler(deps: {
         return true;
       }
       clearWallpapers(deps.wallpaperDir);
-      deps.sendJson(res, 200, { ok: true, hasCustom: false, url: null, updatedAt: null });
+      const currentPrefs = deps.getSystemPreferences();
+      const nextWpState =
+        currentPrefs.wallpaper?.selection.kind === 'custom'
+          ? { selection: { kind: 'random' as const }, activePhoto: null, updatedAt: Date.now() }
+          : (currentPrefs.wallpaper ?? null);
+      if (nextWpState !== (currentPrefs.wallpaper ?? null)) {
+        deps.saveSystemPreferences({
+          ...currentPrefs,
+          wallpaper: nextWpState,
+        });
+      }
+      deps.broadcastWallpaperChanged?.({
+        hasCustom: false,
+        url: null,
+        updatedAt: null,
+        state: nextWpState,
+      });
+      deps.sendJson(res, 200, {
+        ok: true,
+        hasCustom: false,
+        url: null,
+        updatedAt: null,
+        state: nextWpState,
+      });
       return true;
     }
 
@@ -898,6 +1060,7 @@ export function createSystemRouteHandler(deps: {
       const nextScenes = deps.normalizeScenes(body.scenes, currentPrefs.scenes);
 
       deps.saveSystemPreferences({
+        ...currentPrefs,
         language: nextLang,
         resourceQuota: { cpuCores: nextCpu, memoryGb: nextMem },
         network: nextNetwork,

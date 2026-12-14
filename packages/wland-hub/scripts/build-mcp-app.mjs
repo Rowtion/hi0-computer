@@ -778,6 +778,33 @@ const html = `<!doctype html>
     visibility: visible;
     pointer-events: auto;
   }
+  .hub-offline {
+    position: fixed;
+    inset: 0;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: #05070a;
+    color: rgba(234, 240, 247, 0.72);
+    font-size: 14px;
+    font-weight: 520;
+    letter-spacing: 0.01em;
+    text-align: center;
+    user-select: none;
+    z-index: 60;
+  }
+  .shell.is-hub-offline {
+    background: #05070a;
+  }
+  .shell.is-hub-offline .console-frame,
+  .shell.is-hub-offline .bar,
+  .shell.is-hub-offline .stage {
+    display: none !important;
+  }
+  .shell.is-hub-offline .hub-offline {
+    display: flex;
+  }
   @media (prefers-reduced-motion: reduce) {
     .agent-cursor, .agent-target-box, .screen-intent { transition: none; }
     .agent-ripple, .dot-awaiting, .screen-intent-dot { animation: none; }
@@ -786,6 +813,7 @@ const html = `<!doctype html>
 </head>
 <body>
 <div id="live-shell" class="shell">
+  <div id="hub-offline" class="hub-offline" role="status" aria-live="polite"><span id="hub-offline-label">Hi0 Computer is not running</span></div>
   <iframe id="console-frame" class="console-frame" allow="clipboard-read; clipboard-write" title="Hi0 Computer"></iframe>
   <div class="bar">
     <div class="bar-left">

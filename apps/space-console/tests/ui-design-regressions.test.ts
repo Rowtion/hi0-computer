@@ -118,7 +118,7 @@ test('Hi0Onboarding orders Tier-1 MCP Apps hosts first and pre-checks unconnecte
     computeDefaultSelectedClientIds,
   } = await import('../src/onboarding/Hi0Onboarding');
   const makeClient = (
-    id: 'claude-code' | 'codex' | 'antigravity' | 'claude-desktop' | 'cursor',
+    id: 'claude-code' | 'codex' | 'antigravity' | 'claude-desktop' | 'cursor' | 'windsurf' | 'kiro',
     detected: boolean,
     connected: boolean,
   ) => ({
@@ -135,6 +135,8 @@ test('Hi0Onboarding orders Tier-1 MCP Apps hosts first and pre-checks unconnecte
   });
 
   const sample = [
+    makeClient('windsurf', true, false),
+    makeClient('kiro', true, false),
     makeClient('claude-code', true, false),
     makeClient('cursor', false, false),
     makeClient('codex', true, false),
@@ -146,6 +148,16 @@ test('Hi0Onboarding orders Tier-1 MCP Apps hosts first and pre-checks unconnecte
   assert.deepEqual(
     ordered.map((c) => c.id),
     ['antigravity', 'codex', 'claude-desktop', 'claude-code'],
+  );
+
+  // When only secondary clients are detected, onboarding falls back cleanly (max 6)
+  const fallbackOnly = selectOnboardingClients([
+    makeClient('windsurf', true, false),
+    makeClient('kiro', true, false),
+  ]);
+  assert.deepEqual(
+    fallbackOnly.map((c) => c.id),
+    ['windsurf', 'kiro'],
   );
 
   // Only detected & unconnected Tier-1 hosts are pre-checked; already-connected claude-desktop and non-tier-1 claude-code are excluded
@@ -166,6 +178,18 @@ test('Hi0Onboarding orders Tier-1 MCP Apps hosts first and pre-checks unconnecte
   assert.doesNotMatch(onboardingSrc, /disabled=\{client\.connected/);
   assert.match(onboardingSrc, /role="checkbox"/);
   assert.match(onboardingSrc, /connectConnectedSummary/);
+
+  // Empty Activity state shows clean text without the legacy green bullseye beacon icon
+  const activitySrc = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/Hi0ActivityApp.tsx'),
+    'utf8',
+  );
+  assert.doesNotMatch(activitySrc, /hi0-act-empty__beacon/);
+
+  // Console offline fallback replaces live desktop with dark "Hi0 Computer 未启动" screen (no stale wallpaper/takeover pill)
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /hi0-hub-offline/);
+  assert.match(appSrc, /hi0-mcp-hub-offline/);
 });
 
 test('AgentActivityDrawer wires Working + Stop, single Locked takeover state (no redundant Manual pill), and Blocked egress domain quick-allow', async () => {

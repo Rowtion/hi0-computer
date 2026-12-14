@@ -122,6 +122,7 @@ import {
   nextRandomWallpaper,
   selectWallpaper,
   syncCustomWallpaper,
+  syncServerWallpaperState,
 } from './wallpapers';
 import { WallpaperCredit, WallpaperLayer } from './components/WallpaperLayer';
 
@@ -177,6 +178,7 @@ interface WallpaperResponse {
   ok: boolean;
   hasCustom: boolean;
   url: string | null;
+  state?: unknown;
 }
 
 function detectImageMime(file: File): string {
@@ -457,6 +459,8 @@ export function App() {
   const [uploadingWallpaper, setUploadingWallpaper] = useState(false);
 
   const [controlState, setControlState] = useState<ControlState>('AGENT_CONTROL');
+  const [hubOffline, setHubOffline] = useState(false);
+  const hubOfflineRef = useRef(false);
   const [controlLocked, setControlLocked] = useState<boolean>(false);
   const [waitingExternalTakeover, setWaitingExternalTakeover] = useState<boolean>(false);
   const lastHumanInputAtRef = useRef<number>(Date.now());
@@ -896,6 +900,10 @@ export function App() {
       if (!data.ok) return;
       setCustomWallpaperUrl(data.url);
       syncCustomWallpaper(data.url, Boolean(data.hasCustom));
+      syncServerWallpaperState(data.state ?? null, {
+        customUrl: data.url,
+        hasCustom: Boolean(data.hasCustom),
+      });
     } catch {
       // Ignore
     }
@@ -981,6 +989,19 @@ export function App() {
       wsRef.current = sock;
       sock.onopen = () => {
         attempt = 0;
+        if (hubOfflineRef.current) {
+          hubOfflineRef.current = false;
+          setHubOffline(false);
+          if (mcpEmbedMode && window.parent !== window) {
+            try {
+              window.parent.postMessage({ type: 'hi0-mcp-hub-offline', offline: false }, '*');
+            } catch {
+              // Ignore
+            }
+          }
+          void refreshStatus();
+          void refreshWallpaper();
+        }
       };
       sock.onmessage = (event) => {
         try {
@@ -1047,6 +1068,13 @@ export function App() {
             setAgentActivity(null);
           } else if (msg.type === 'takeover.requested') {
             setTakeoverReason(msg.reason);
+          } else if (msg.type === 'wallpaper.changed') {
+            setCustomWallpaperUrl(msg.url);
+            syncCustomWallpaper(msg.url, Boolean(msg.hasCustom));
+            syncServerWallpaperState(msg.state ?? null, {
+              customUrl: msg.url,
+              hasCustom: Boolean(msg.hasCustom),
+            });
           }
         } catch {
           // Ignore
@@ -1064,6 +1092,24 @@ export function App() {
           wsRef.current = null;
         }
         if (!cancelled) {
+          void fetch('/api/health', { cache: 'no-store' })
+            .then((r) => {
+              if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            })
+            .catch(() => {
+              if (cancelled) return;
+              if (!hubOfflineRef.current) {
+                hubOfflineRef.current = true;
+                setHubOffline(true);
+                if (mcpEmbedMode && window.parent !== window) {
+                  try {
+                    window.parent.postMessage({ type: 'hi0-mcp-hub-offline', offline: true }, '*');
+                  } catch {
+                    // Ignore
+                  }
+                }
+              }
+            });
           scheduleReconnect();
         }
       };
@@ -2387,6 +2433,14 @@ export function App() {
       })),
     [activityEntries, theme, locale],
   );
+
+  if (hubOffline) {
+    return (
+      <div className="hi0-hub-offline" role="status" aria-live="polite">
+        <span className="hi0-hub-offline__label">{t('hub.offline.title')}</span>
+      </div>
+    );
+  }
 
   return (
     <div

@@ -142,6 +142,14 @@ export const HubServerEventSchema = z.discriminatedUnion('type', [
     kind: TakeoverKindSchema,
     reason: z.string(),
   }),
+  z.object({
+    type: z.literal('wallpaper.changed'),
+    seq: z.number().int().nonnegative(),
+    hasCustom: z.boolean(),
+    url: z.string().nullable(),
+    updatedAt: z.number().nullable(),
+    state: z.unknown().nullable().optional(),
+  }),
 ]);
 export type HubServerEvent = z.infer<typeof HubServerEventSchema>;
 

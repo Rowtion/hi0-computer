@@ -55,6 +55,13 @@ export interface WallpaperPrefs {
   lastPhotoId: string | null;
 }
 
+interface SharedWallpaperState {
+  selection: WallpaperSelection;
+  activePhoto?: WallpaperPhoto | null;
+  fallbackPresetId?: BuiltinWallpaperId | null;
+  updatedAt?: number;
+}
+
 export interface WallpaperHint {
   css: string;
   light: boolean;
@@ -555,6 +562,86 @@ interface DecodedImage {
 }
 
 let loadSeq = 0;
+let suppressHubPublish = false;
+let lastSyncedRemoteFingerprint: string | null = null;
+let initialServerSyncResolved = false;
+let initialServerAppliedRemote = false;
+let resolveInitialServerSync: (() => void) | null = null;
+const initialServerSyncPromise = new Promise<void>((resolve) => {
+  resolveInitialServerSync = resolve;
+});
+
+function wallpaperStateFingerprint(remote: SharedWallpaperState): string {
+  return `${selectionKey(remote.selection)}|${remote.activePhoto?.id ?? ''}|${remote.fallbackPresetId ?? ''}`;
+}
+
+function parseRemoteSelection(raw: unknown): WallpaperSelection | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const sel = raw as { kind?: unknown; id?: unknown; photo?: unknown };
+  if (sel.kind === 'random') return { kind: 'random' };
+  if (sel.kind === 'custom') return { kind: 'custom' };
+  if (sel.kind === 'preset' && isBuiltinPresetId(sel.id)) {
+    return { kind: 'preset', id: sel.id };
+  }
+  if (sel.kind === 'photo') {
+    const photo = parsePhoto(sel.photo);
+    if (photo) return { kind: 'photo', photo };
+  }
+  return null;
+}
+
+function parseRemoteWallpaperState(raw: unknown): SharedWallpaperState | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const selection = parseRemoteSelection(obj.selection);
+  if (!selection) return null;
+  const activePhoto = parsePhoto(obj.activePhoto);
+  const fallbackPresetId = isBuiltinPresetId(obj.fallbackPresetId)
+    ? obj.fallbackPresetId
+    : null;
+  const updatedAt =
+    typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : undefined;
+  return {
+    selection,
+    activePhoto: activePhoto ?? null,
+    fallbackPresetId,
+    ...(updatedAt !== undefined ? { updatedAt } : {}),
+  };
+}
+
+function publishWallpaperStateToHub(
+  selection: WallpaperSelection,
+  activePhoto: WallpaperPhoto | null = null,
+  fallbackPresetId: BuiltinWallpaperId | null = null,
+): void {
+  if (suppressHubPublish || typeof fetch !== 'function' || typeof window === 'undefined') return;
+  const payload: SharedWallpaperState = {
+    selection,
+    activePhoto,
+    fallbackPresetId,
+  };
+  lastSyncedRemoteFingerprint = wallpaperStateFingerprint(payload);
+  void fetch('/api/wallpaper/state', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  }).catch(() => {
+    // Non-fatal in offline / test contexts
+  });
+}
+
+function showPresetById(id: BuiltinWallpaperId, isFallback: boolean): void {
+  const preset = findWallpaperPreset(id);
+  showWallpaper({
+    key: isFallback ? `fallback:${preset.id}` : `preset:${preset.id}`,
+    kind: 'preset',
+    url: preset.image,
+    css: preset.background,
+    luma: preset.luma,
+    bottomLuma: preset.bottomLuma ?? preset.luma,
+    isFallback,
+  });
+}
 
 function revokeLater(...urls: Array<string | undefined>): void {
   if (typeof URL === 'undefined' || typeof window === 'undefined') return;
@@ -793,17 +880,10 @@ function showWallpaper(next: ShownWallpaper): void {
   applyRootAttributes();
 }
 
-function showOfflineFallbackPreset(): void {
+function showOfflineFallbackPreset(): BuiltinWallpaperId {
   const preset = defaultOfflinePreset(state.resolvedTheme);
-  showWallpaper({
-    key: `fallback:${preset.id}`,
-    kind: 'preset',
-    url: preset.image,
-    css: preset.background,
-    luma: preset.luma,
-    bottomLuma: preset.bottomLuma ?? preset.luma,
-    isFallback: true,
-  });
+  showPresetById(preset.id, true);
+  return preset.id;
 }
 
 function showDecodedImage(decoded: DecodedImage): void {
@@ -879,6 +959,7 @@ async function rollFromCachedPool(seq: number, excludeIds: Array<string | null |
   const ok = await loadPhoto(hit.photo, seq, { cachedBlob: hit.blob, allowNetwork: false });
   if (ok) {
     commitPrefs({ lastPhotoId: hit.photo.id });
+    publishWallpaperStateToHub(state.prefs.selection, hit.photo, null);
   }
   return ok;
 }
@@ -930,6 +1011,7 @@ async function rollRandom(quiet = false): Promise<void> {
     const ok = await loadPhoto(picked, seq, { lowPriority: quiet });
     if (ok) {
       commitPrefs({ lastPhotoId: picked.id });
+      publishWallpaperStateToHub(state.prefs.selection, picked, null);
     }
   } catch {
     if (seq !== loadSeq) return;
@@ -962,16 +1044,8 @@ export async function selectWallpaper(selection: WallpaperSelection): Promise<vo
     ++loadSeq;
     patchState({ pending: null, error: null });
     commitPrefs({ selection });
-    const preset = findWallpaperPreset(selection.id);
-    showWallpaper({
-      key,
-      kind: 'preset',
-      url: preset.image,
-      css: preset.background,
-      luma: preset.luma,
-      bottomLuma: preset.bottomLuma ?? preset.luma,
-      isFallback: false,
-    });
+    showPresetById(selection.id, false);
+    publishWallpaperStateToHub(selection, null, selection.id);
     return;
   }
 
@@ -981,6 +1055,7 @@ export async function selectWallpaper(selection: WallpaperSelection): Promise<vo
     const seq = ++loadSeq;
     patchState({ pending: key, error: null });
     commitPrefs({ selection });
+    publishWallpaperStateToHub(selection, null, null);
     try {
       const decoded = await decodeCustomUrl(customUrl);
       if (seq !== loadSeq) return;
@@ -1009,6 +1084,7 @@ export async function selectWallpaper(selection: WallpaperSelection): Promise<vo
     ++loadSeq;
     patchState({ pending: null, error: null });
     commitPrefs({ selection });
+    publishWallpaperStateToHub(selection, selection.photo, null);
     return;
   }
 
@@ -1018,6 +1094,7 @@ export async function selectWallpaper(selection: WallpaperSelection): Promise<vo
     const ok = await loadPhoto(selection.photo, seq);
     if (ok) {
       commitPrefs({ selection });
+      publishWallpaperStateToHub(selection, selection.photo, null);
     }
   } catch {
     if (seq === loadSeq) {
@@ -1087,6 +1164,114 @@ export function syncCustomWallpaper(url: string | null, hasCustom: boolean): voi
 
   if (hasCustom && url && state.prefs.selection.kind === 'custom' && (url !== prevUrl || !state.shown)) {
     void selectWallpaper({ kind: 'custom' });
+  }
+}
+
+export function syncServerWallpaperState(
+  rawRemote: unknown,
+  opts?: { customUrl?: string | null; hasCustom?: boolean },
+): void {
+  const remote = parseRemoteWallpaperState(rawRemote);
+  if (opts && opts.hasCustom !== undefined) {
+    patchState({ customUrl: opts.hasCustom ? (opts.customUrl ?? null) : null });
+  }
+  const markInitialSynced = (applied: boolean) => {
+    if (!initialServerSyncResolved) {
+      initialServerSyncResolved = true;
+      initialServerAppliedRemote = applied;
+      resolveInitialServerSync?.();
+      resolveInitialServerSync = null;
+    }
+  };
+  if (!remote) {
+    markInitialSynced(false);
+    // Hub has no persisted wallpaper yet: publish our active wallpaper once ready so sibling windows match
+    if (state.shown) {
+      const shownFallbackId =
+        state.shown.kind === 'preset' && state.shown.key.startsWith('fallback:')
+          ? (state.shown.key.slice('fallback:'.length) as BuiltinWallpaperId)
+          : state.prefs.selection.kind === 'preset'
+            ? state.prefs.selection.id
+            : null;
+      publishWallpaperStateToHub(
+        state.prefs.selection,
+        state.shown.photo ?? null,
+        isBuiltinPresetId(shownFallbackId) ? shownFallbackId : null,
+      );
+    }
+    return;
+  }
+
+  const fp = wallpaperStateFingerprint(remote);
+  const alreadyMatches = lastSyncedRemoteFingerprint === fp && state.shown !== null;
+  markInitialSynced(true);
+  if (alreadyMatches) return;
+  lastSyncedRemoteFingerprint = fp;
+
+  suppressHubPublish = true;
+  try {
+    const sel = remote.selection;
+    if (sel.kind === 'preset') {
+      ++loadSeq;
+      patchState({ pending: null, error: null });
+      commitPrefs({ selection: sel });
+      showPresetById(sel.id, false);
+      return;
+    }
+    if (sel.kind === 'custom') {
+      const customUrl = opts?.customUrl ?? state.customUrl;
+      if (customUrl) {
+        void selectWallpaper({ kind: 'custom' });
+      } else if (remote.fallbackPresetId) {
+        showPresetById(remote.fallbackPresetId, true);
+      } else {
+        showOfflineFallbackPreset();
+      }
+      return;
+    }
+    if (sel.kind === 'photo') {
+      commitPrefs({ selection: sel });
+      if (state.shown?.key === selectionKey(sel)) return;
+      const seq = ++loadSeq;
+      void (async () => {
+        try {
+          await loadPhoto(sel.photo, seq, { lowPriority: true });
+        } catch {
+          if (seq === loadSeq && !state.shown) {
+            showOfflineFallbackPreset();
+          }
+        }
+      })();
+      return;
+    }
+    // Random mode synced from Hub: display the EXACT activePhoto (or fallbackPresetId) instead of rolling another photo
+    commitPrefs({
+      selection: { kind: 'random' },
+      ...(remote.activePhoto ? { lastPhotoId: remote.activePhoto.id } : {}),
+    });
+    if (remote.activePhoto) {
+      const targetPhoto = remote.activePhoto;
+      if (state.shown?.photo?.id === targetPhoto.id) return;
+      const seq = ++loadSeq;
+      void (async () => {
+        try {
+          await loadPhoto(targetPhoto, seq, { lowPriority: true });
+        } catch {
+          if (seq === loadSeq && !state.shown) {
+            if (remote.fallbackPresetId) showPresetById(remote.fallbackPresetId, true);
+            else showOfflineFallbackPreset();
+          }
+        }
+      })();
+    } else if (remote.fallbackPresetId) {
+      ++loadSeq;
+      showPresetById(remote.fallbackPresetId, true);
+    } else {
+      ++loadSeq;
+      showOfflineFallbackPreset();
+    }
+  } finally {
+    suppressHubPublish = false;
   }
 }
 
@@ -1167,21 +1352,33 @@ export function startWallpaperEngine(initialTheme: 'light' | 'dark' = 'dark'): v
     return;
   }
 
-  // Random mode: zero mid-session swap!
-  // 1) Immediately show a single stable wallpaper (cached photo for returning users,
-  //    or zero-network built-in studio preset for first-time visitors).
-  // 2) Never yank or crossfade to a second wallpaper right in front of the user;
-  //    silently prefetch a fresh photo into Cache API for the NEXT visit or Next Wallpaper click.
+  // Random mode: zero mid-session swap and deterministic cross-window sync!
+  // Wait briefly (<=220ms) for GET /api/wallpaper from Hub so standalone + plugin webviews
+  // never roll conflicting random photos; publish the chosen wallpaper to Hub if Hub had none.
   void (async () => {
+    if (!initialServerSyncResolved) {
+      await Promise.race([
+        initialServerSyncPromise,
+        new Promise<void>((r) => window.setTimeout(r, 220)),
+      ]);
+    }
+    if (initialServerAppliedRemote) {
+      if (isNavigatorOnline()) {
+        void prefetchNextRandomPhoto([state.prefs.lastPhotoId, state.shown?.photo?.id]);
+      }
+      return;
+    }
     const cachedList = await refreshCachedPhotosList();
     if (cachedList.length > 0 && !state.shown) {
       const seq = ++loadSeq;
       const ok = await rollFromCachedPool(seq, [state.prefs.lastPhotoId]);
       if (!ok && seq === loadSeq && !state.shown) {
-        showOfflineFallbackPreset();
+        const fbId = showOfflineFallbackPreset();
+        publishWallpaperStateToHub(state.prefs.selection, null, fbId);
       }
     } else if (!state.shown) {
-      showOfflineFallbackPreset();
+      const fbId = showOfflineFallbackPreset();
+      publishWallpaperStateToHub(state.prefs.selection, null, fbId);
     }
     if (isNavigatorOnline()) {
       void prefetchNextRandomPhoto([state.prefs.lastPhotoId, state.shown?.photo?.id]);

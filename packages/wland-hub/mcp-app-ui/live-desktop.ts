@@ -95,6 +95,7 @@ interface FrameToolPayload {
 }
 
 const elShell = document.getElementById('live-shell') as HTMLDivElement;
+const elHubOfflineLabel = document.getElementById('hub-offline-label') as HTMLSpanElement;
 const elConsoleFrame = document.getElementById('console-frame') as HTMLIFrameElement;
 const elDot = document.getElementById('status-dot') as HTMLSpanElement;
 const elStatusLabel = document.getElementById('status-label') as HTMLSpanElement;
@@ -204,6 +205,54 @@ let embedFallbackTimer: number | null = null;
 let embedRetryCount = 0;
 let embedFailedAt = 0;
 const EMBED_RETRY_COOLDOWN_MS = 10_000;
+let hubOffline = false;
+let hubOfflineRetryTimer: number | null = null;
+
+function stopHubOfflineRetry(): void {
+  if (hubOfflineRetryTimer !== null) {
+    window.clearTimeout(hubOfflineRetryTimer);
+    hubOfflineRetryTimer = null;
+  }
+}
+
+function scheduleHubOfflineRetry(): void {
+  stopHubOfflineRetry();
+  if (!hubOffline || (typeof document !== 'undefined' && document.hidden)) return;
+  hubOfflineRetryTimer = window.setTimeout(() => {
+    hubOfflineRetryTimer = null;
+    if (!hubOffline || (typeof document !== 'undefined' && document.hidden)) return;
+    void refreshViewerGrant(true).then((ok) => {
+      if (!ok && hubOffline) {
+        scheduleHubOfflineRetry();
+      }
+    });
+  }, 2_000);
+}
+
+function setHubOffline(offline: boolean): void {
+  elHubOfflineLabel.textContent = lt('hubNotRunning');
+  if (hubOffline === offline) {
+    if (offline && hubOfflineRetryTimer === null) {
+      scheduleHubOfflineRetry();
+    }
+    return;
+  }
+  hubOffline = offline;
+  elShell.classList.toggle('is-hub-offline', offline);
+  if (offline) {
+    clearEmbedTimer();
+    closeWebSocket();
+    stopPolling();
+    embedState = 'idle';
+    embeddedOrigin = '';
+    embedRetryCount = 0;
+    elShell.classList.remove('is-embed-loading', 'is-embedded');
+    elConsoleFrame.removeAttribute('src');
+    scheduleHubOfflineRetry();
+  } else {
+    stopHubOfflineRetry();
+  }
+}
 
 function clearEmbedTimer(): void {
   if (embedFallbackTimer !== null) {
@@ -275,28 +324,12 @@ function mountEmbeddedSpaceConsole(grant: ViewerGrantMeta, forceRetry = false): 
       embeddedOrigin = '';
       void refreshViewerGrant(true).then((refreshed) => {
         if (!refreshed && embedState !== 'ready') {
-          embedState = 'failed';
-          embedFailedAt = Date.now();
-          elShell.classList.remove('is-embed-loading', 'is-embedded');
-          elConsoleFrame.removeAttribute('src');
-          if (currentGrant?.wsUrl && currentGrant?.token) {
-            connectWebSocket(currentGrant);
-          } else {
-            startPollingFallback();
-          }
+          setHubOffline(true);
         }
       });
       return;
     }
-    embedState = 'failed';
-    embedFailedAt = Date.now();
-    elShell.classList.remove('is-embed-loading', 'is-embedded');
-    elConsoleFrame.removeAttribute('src');
-    if (currentGrant?.wsUrl && currentGrant?.token) {
-      connectWebSocket(currentGrant);
-    } else {
-      startPollingFallback();
-    }
+    setHubOffline(true);
   }, 6_000);
   return true;
 }
@@ -309,6 +342,7 @@ if (typeof window !== 'undefined') {
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'hi0-mcp-console-ready') {
       clearEmbedTimer();
+      setHubOffline(false);
       embedState = 'ready';
       embedRetryCount = 0;
       elShell.classList.remove('is-embed-loading');
@@ -316,6 +350,11 @@ if (typeof window !== 'undefined') {
       closeWebSocket();
       stopPolling();
       postHostContextToConsole();
+      return;
+    }
+    if (msg.type === 'hi0-mcp-hub-offline') {
+      const offline = Boolean((msg as { offline?: unknown }).offline);
+      setHubOffline(offline);
       return;
     }
     if (msg.type === 'hi0-mcp-console-reload') {
@@ -376,6 +415,7 @@ const LIVE_I18N = {
     takeOverTitle: '点击画面或按此按钮直接接管',
     confirmNeeded: '需要人工确认',
     readyFull: 'Hi0 Computer · 就绪',
+    hubNotRunning: 'Hi0 Computer 未启动',
     idleHint: '应用窗口运行后将在此实时直播，也可随时手动启动',
     idleOfflineHint: '等待隔离桌面容器就绪',
     quickBrowser: '浏览器',
@@ -399,6 +439,7 @@ const LIVE_I18N = {
     takeOverTitle: 'Click window or press to take over',
     confirmNeeded: 'Human confirmation needed',
     readyFull: 'Hi0 Computer · Ready',
+    hubNotRunning: 'Hi0 Computer is not running',
     idleHint: 'Live desktop streams here when GUI apps run, or open one below',
     idleOfflineHint: 'Waiting for isolated desktop runtime',
     quickBrowser: 'Browser',
@@ -438,6 +479,7 @@ function applyHostContext(hostCtx: McpUiHostContext | undefined): void {
   if (typeof hostCtx.locale === 'string' && hostCtx.locale.trim()) {
     hostLocale = hostCtx.locale.trim();
     document.documentElement.lang = resolveUiLocale();
+    elHubOfflineLabel.textContent = lt('hubNotRunning');
   }
   if (hostCtx.theme) {
     hostThemeDriven = true;
@@ -1038,6 +1080,7 @@ async function refreshViewerGrant(force = false): Promise<boolean> {
       if (payload?.viewer?.token && payload.viewer.wsUrl) {
         grantRefreshFailures = 0;
         grantRefreshCooldownUntil = Date.now() + 2_000;
+        setHubOffline(false);
         adoptGrant(payload.viewer);
         return true;
       }
@@ -1047,6 +1090,9 @@ async function refreshViewerGrant(force = false): Promise<boolean> {
     grantRefreshFailures = Math.min(grantRefreshFailures + 1, 4);
     const backoffMs = Math.min(15_000, 2_000 * Math.pow(2, grantRefreshFailures - 1));
     grantRefreshCooldownUntil = Date.now() + backoffMs;
+    if (embedState !== 'ready' && !hasFrame) {
+      setHubOffline(true);
+    }
     return false;
   })().finally(() => {
     grantRefreshInFlight = null;
@@ -1250,6 +1296,7 @@ function connectWebSocket(grant: ViewerGrantMeta): void {
 
 function adoptGrant(grant: ViewerGrantMeta | null | undefined): void {
   if (!grant) return;
+  setHubOffline(false);
   const changed =
     grant.wsUrl !== currentGrant?.wsUrl ||
     grant.token !== currentGrant?.token ||
@@ -1651,7 +1698,7 @@ async function bootstrap(): Promise<void> {
       }
       const refreshed = await refreshViewerGrant(true);
       if (!refreshed && embedState !== 'ready' && embedState !== 'loading' && transportMode === 'idle') {
-        startPollingFallback();
+        setHubOffline(true);
       }
     }, 120);
   } catch {
@@ -1663,6 +1710,13 @@ if (typeof document !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       stopPolling();
+      stopHubOfflineRetry();
+      return;
+    }
+    if (hubOffline) {
+      void refreshViewerGrant(true).then((ok) => {
+        if (!ok && hubOffline) scheduleHubOfflineRetry();
+      });
       return;
     }
     if (embedState === 'ready' || embedState === 'loading') {

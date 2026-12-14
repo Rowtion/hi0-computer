@@ -131,6 +131,7 @@ import { createMcpHttpRouteHandler } from './routes/mcp-http-routes.js';
 import { createSpaceRouteHandler, type PendingFolderLinkItem } from './routes/space-routes.js';
 import {
   createSystemRouteHandler,
+  normalizeSharedWallpaperState,
   type OnboardingSceneId,
   type SystemPreferences,
 } from './routes/system-routes.js';
@@ -871,7 +872,14 @@ export async function createHubServer(options: HubServerOptions = {}) {
           : fallback.resourceQuota.memoryGb;
       const network = normalizeNetworkPrefs(raw.network, fallback.network);
       const scenes = normalizeScenes(raw.scenes, fallback.scenes);
-      return { language: lang, resourceQuota: { cpuCores: cpu, memoryGb: mem }, network, scenes };
+      const wallpaper = normalizeSharedWallpaperState(raw.wallpaper);
+      return {
+        language: lang,
+        resourceQuota: { cpuCores: cpu, memoryGb: mem },
+        network,
+        scenes,
+        ...(wallpaper ? { wallpaper } : {}),
+      };
     } catch {
       return fallback;
     }
@@ -2732,6 +2740,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
     abortActiveCodeModeRuns,
     setCurrentSpaceState: (next) => {
       currentSpaceState = next;
+    },
+    broadcastWallpaperChanged: (payload) => {
+      seq += 1;
+      broadcastControlEvent({
+        type: 'wallpaper.changed',
+        seq,
+        hasCustom: payload.hasCustom,
+        url: payload.url,
+        updatedAt: payload.updatedAt,
+        state: payload.state,
+      });
     },
     readJsonBody: (req) => readJsonBody(req),
     sendJson,
