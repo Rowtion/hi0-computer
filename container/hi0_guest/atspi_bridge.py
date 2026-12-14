@@ -345,6 +345,7 @@ class AtspiBridge:
         max_nodes: int = 80,
         pid: int | None = None,
         query: str | None = None,
+        include_offscreen: bool = False,
     ) -> dict:
         with self._lock:
             Atspi = self._lib()
@@ -443,6 +444,9 @@ class AtspiBridge:
             low_priority_nodes: list[dict] = []
             hidden_query_matches: list[dict] = []
             truncated_reasons: set[str] = set()
+            offscreen_skipped = 0
+            modal_blocking = False
+            modal_title = ""
             picked_app = ""
             picked_win = ""
             picked_bounds = None
@@ -455,6 +459,98 @@ class AtspiBridge:
                     and rect.get("x", -1_000_000_000) > -1_000_000
                     and rect.get("y", -1_000_000_000) > -1_000_000
                 )
+
+            def _is_offscreen_of_window(rect: dict | None, win_rect: dict | None) -> bool:
+                if not _has_mapped_bounds(rect) or not _has_mapped_bounds(win_rect):
+                    return False
+                wx, wy = int(win_rect["x"]), int(win_rect["y"])
+                ww, wh = int(win_rect["width"]), int(win_rect["height"])
+                rx, ry = int(rect["x"]), int(rect["y"])
+                rw, rh = int(rect["width"]), int(rect["height"])
+                tol = 4
+                # In AT-SPI CoordType.WINDOW, coordinates are window-relative (origin 0,0), while
+                # some toolkits report win_rect at screen origin (wx, wy). Only prune when strictly
+                # outside both [0..W, 0..H] and [wx..wx+W, wy..wy+H] so zero in-view nodes are dropped.
+                min_x = min(0, wx) - tol
+                min_y = min(0, wy) - tol
+                max_x = max(ww, wx + ww) + tol
+                max_y = max(wh, wy + wh) + tol
+                return (rx + rw <= min_x) or (rx >= max_x) or (ry + rh <= min_y) or (ry >= max_y)
+
+            _DIALOG_ROLES = frozenset({"dialog", "alert", "file chooser", "color chooser", "font chooser"})
+            _ALWAYS_BLOCKING_WINDOW_ROLES = frozenset({"file chooser", "color chooser", "font chooser"})
+            _POPUP_ROLES = frozenset({"menu", "popup menu", "menu bar", "combo box", "window", "tooltip"})
+            _OFFSCREEN_LEAF_ROLES = frozenset(
+                {
+                    "row",
+                    "list item",
+                    "tree item",
+                    "table cell",
+                    "icon",
+                    "page tab",
+                    "push button",
+                    "toggle button",
+                    "menu button",
+                    "check box",
+                    "radio button",
+                    "label",
+                    "paragraph",
+                }
+            )
+
+            def _is_blocking_top_level_modal(w_obj) -> bool:
+                st = set(self._safe_states(w_obj))
+                if "defunct" in st or ("showing" not in st and "visible" not in st):
+                    return False
+                try:
+                    wrole = str(w_obj.get_role_name() or "").lower()
+                except Exception:
+                    wrole = ""
+                return "modal" in st or wrole in _ALWAYS_BLOCKING_WINDOW_ROLES
+
+            def _is_blocking_nested_modal(w_obj) -> bool:
+                st = set(self._safe_states(w_obj))
+                if "defunct" in st or ("showing" not in st and "visible" not in st):
+                    return False
+                # Strict modal-state gate for nested subtrees so non-modal GtkInfoBar / ARIA alerts
+                # and floating tool palettes never hide the main application UI.
+                return "modal" in st
+
+            def _find_in_window_modal_dialogs(root_win, root_path: list[int]) -> list[tuple[object, list[int], str]]:
+                """Find showing modal dialog subtrees nested inside a non-dialog window (depth <= 3)."""
+                try:
+                    root_role = str(root_win.get_role_name() or "").lower()
+                except Exception:
+                    root_role = ""
+                if root_role in _DIALOG_ROLES:
+                    return []
+                found: list[tuple[object, list[int], str]] = []
+                probe_q = deque([(root_win, root_path, 0)])
+                while probe_q:
+                    acc, p, d = probe_q.popleft()
+                    if d >= 3:
+                        continue
+                    try:
+                        cnt = min(int(acc.get_child_count() or 0), 32)
+                    except Exception:
+                        cnt = 0
+                    for ci in range(cnt):
+                        try:
+                            ch = acc.get_child_at_index(ci)
+                        except Exception:
+                            ch = None
+                        if ch is None:
+                            continue
+                        if _is_blocking_nested_modal(ch):
+                            try:
+                                if int(ch.get_child_count() or 0) > 0:
+                                    found.append((ch, [*p, ci], str(ch.get_name() or "")))
+                                    continue
+                            except Exception:
+                                pass
+                        if d + 1 < 3:
+                            probe_q.append((ch, [*p, ci], d + 1))
+                return found
 
             def _is_closed_menu_container(role_str: str, st_set: set[str], acc_obj) -> bool:
                 if role_str not in ("menu", "popup menu"):
@@ -479,14 +575,27 @@ class AtspiBridge:
                 except Exception:
                     return False
 
-            def walk_bfs(root_win, root_path: list[int]) -> None:
-                nonlocal visited
-                queue = deque([(root_win, root_path, 1)])
+            def walk_bfs(root_win, root_path: list[int], cur_win_bounds: dict | None = None) -> None:
+                nonlocal visited, offscreen_skipped
+                queue = deque([(root_win, root_path, 1, False)])
+
+                def _enqueue_children(parent, parent_path: list[int], parent_depth: int, child_in_popup: bool) -> None:
+                    try:
+                        cnt = parent.get_child_count()
+                    except Exception:
+                        cnt = 0
+                    if cnt > 120:
+                        truncated_reasons.add("child_cap")
+                    for ci in range(min(cnt, 120)):
+                        ch = parent.get_child_at_index(ci)
+                        if ch is not None:
+                            queue.append((ch, [*parent_path, ci], parent_depth + 1, child_in_popup))
+
                 while queue and visited < max_visited:
                     if len(nodes) >= limit:
                         truncated_reasons.add("node_limit")
                         break
-                    acc, path, depth = queue.popleft()
+                    acc, path, depth, in_popup = queue.popleft()
                     if depth > 32:
                         truncated_reasons.add("depth_cap")
                         continue
@@ -500,51 +609,37 @@ class AtspiBridge:
                     except Exception:
                         continue
 
+                    role_low = role.lower()
+                    next_in_popup = in_popup or (role_low in _POPUP_ROLES)
+
                     is_visible_state = "showing" in state_set or "visible" in state_set
                     if not query_needle and not is_visible_state:
-                        try:
-                            cnt = acc.get_child_count()
-                        except Exception:
-                            cnt = 0
-                        for ci in range(min(cnt, 120)):
-                            ch = acc.get_child_at_index(ci)
-                            if ch is not None:
-                                queue.append((ch, [*path, ci], depth + 1))
+                        _enqueue_children(acc, path, depth, next_in_popup)
+                        continue
+
+                    # Fast viewport check BEFORE expensive D-Bus text/action/relation queries:
+                    # skip scrolled-away offscreen leaf rows/items unless query, popup menu, or include_offscreen is active.
+                    try:
+                        bounds = self._safe_rect(acc, Atspi.CoordType.WINDOW)
+                    except Exception:
+                        bounds = None
+                    if (
+                        depth > 1
+                        and not query_needle
+                        and not include_offscreen
+                        and not next_in_popup
+                        and _is_offscreen_of_window(bounds, cur_win_bounds)
+                    ):
+                        if role_low in _OFFSCREEN_LEAF_ROLES:
+                            offscreen_skipped += 1
+                            continue
+                        _enqueue_children(acc, path, depth, next_in_popup)
                         continue
 
                     try:
-                        name = str(acc.get_name() or "")
-                        if not name.strip() and role in (
-                            "spin button",
-                            "slider",
-                            "text",
-                            "entry",
-                            "combo box",
-                            "check box",
-                            "radio button",
-                            "toggle button",
-                            "push button",
-                            "menu button",
-                            "menu item",
-                            "search box",
-                            "password text",
-                        ):
-                            name = self._safe_labelled_by_name(acc)
-                        if not name.strip() and role in (
-                            "push button",
-                            "toggle button",
-                            "menu button",
-                            "check box",
-                            "radio button",
-                            "menu item",
-                            "check menu item",
-                            "radio menu item",
-                            "page tab",
-                        ):
-                            name = self._safe_child_label_name(acc)
+                        name = self._resolve_node_name(acc, role, include_description=False)
                         actions = self._safe_actions(acc)
                         text = self._safe_text(acc)
-                        bounds = self._safe_rect(acc, Atspi.CoordType.WINDOW)
                         screen_bounds = None
                     except Exception:
                         continue
@@ -569,19 +664,8 @@ class AtspiBridge:
 
                     if is_meaningful and has_content:
                         desc = str(acc.get_description() or "")
-                        if not name.strip() and desc.strip() and role in (
-                            "push button",
-                            "toggle button",
-                            "menu button",
-                            "check box",
-                            "radio button",
-                            "spin button",
-                            "slider",
-                            "combo box",
-                        ):
-                            first_line = desc.strip().splitlines()[0].strip()
-                            if 0 < len(first_line) <= 64:
-                                name = first_line
+                        if not name.strip() and desc.strip():
+                            name = self._fallback_description_name(role, desc)
                         val_info = self._safe_value(acc, role)
                         enriched_actions = list(actions)
                         if "editable" in state_set and "set_text" not in enriched_actions:
@@ -637,16 +721,7 @@ class AtspiBridge:
                         truncated_reasons.add("collapsed_menu_skipped")
                         continue
 
-                    try:
-                        cnt = acc.get_child_count()
-                    except Exception:
-                        cnt = 0
-                    if cnt > 120:
-                        truncated_reasons.add("child_cap")
-                    for ci in range(min(cnt, 120)):
-                        ch = acc.get_child_at_index(ci)
-                        if ch is not None:
-                            queue.append((ch, [*path, ci], depth + 1))
+                    _enqueue_children(acc, path, depth, next_in_popup)
                 if queue and visited >= max_visited:
                     truncated_reasons.add("visit_budget")
 
@@ -674,7 +749,7 @@ class AtspiBridge:
                 is_showing = "showing" in st or "visible" in st
                 has_area = bool(rect and rect.get("width", 0) > 0 and rect.get("height", 0) > 0)
                 score = 0
-                if is_showing and ("modal" in st or wrole in ("dialog", "alert", "file chooser", "color chooser", "font chooser")):
+                if is_showing and ("modal" in st or wrole in _DIALOG_ROLES):
                     score += 12
                 if "active" in st:
                     score += 10
@@ -697,12 +772,49 @@ class AtspiBridge:
             elif len(matched_windows) > 1:
                 matched_windows.sort(key=_win_priority, reverse=True)
 
+            # Dialogs-first policy: when a showing blocking modal/chooser dialog sits over one or more
+            # background windows of the same app (even if caller passed the main window's title),
+            # list only the blocking dialog's controls so the agent resolves it instead of clicking blocked UI.
+            if not query_needle and len(all_windows) > 1:
+                active_app_idxs = (
+                    {item[0] for item in matched_windows}
+                    if matched_windows
+                    else {item[0] for item in all_windows}
+                )
+                same_app_windows = [item for item in all_windows if item[0] in active_app_idxs]
+                matched_already_modal = bool(matched_windows) and all(
+                    _is_blocking_top_level_modal(item[3]) for item in matched_windows
+                )
+                if not matched_already_modal and len(same_app_windows) > 1:
+                    modal_wins = [item for item in same_app_windows if _is_blocking_top_level_modal(item[3])]
+                    if modal_wins and len(modal_wins) < len(same_app_windows):
+                        modal_wins.sort(key=_win_priority, reverse=True)
+                        matched_windows = modal_wins
+                        modal_blocking = True
+                        modal_title = modal_wins[0][4]
+
             for app_idx, wi, app_name, win, wtitle in matched_windows:
+                cur_win_bounds = self._safe_rect(win, Atspi.CoordType.WINDOW)
                 if not picked_app:
                     picked_app = app_name
                     picked_win = wtitle
-                    picked_bounds = self._safe_rect(win, Atspi.CoordType.WINDOW)
-                walk_bfs(win, [app_idx, wi])
+                    picked_bounds = cur_win_bounds
+                # Also check for in-window modal dialogs nested inside a main frame
+                nested_modals = (
+                    _find_in_window_modal_dialogs(win, [app_idx, wi])
+                    if (not query_needle and not modal_blocking)
+                    else []
+                )
+                if nested_modals:
+                    modal_blocking = True
+                    modal_title = nested_modals[0][2] or wtitle
+                    for dlg_obj, dlg_path, _dlg_name in nested_modals:
+                        dlg_bounds = self._safe_rect(dlg_obj, Atspi.CoordType.WINDOW) or cur_win_bounds
+                        walk_bfs(dlg_obj, dlg_path, dlg_bounds)
+                        if len(nodes) >= limit:
+                            break
+                    break
+                walk_bfs(win, [app_idx, wi], cur_win_bounds)
                 if len(nodes) >= limit:
                     break
 
@@ -759,7 +871,7 @@ class AtspiBridge:
 
             sorted_reasons = sorted(truncated_reasons)
             is_truncated = len(sorted_reasons) > 0
-            return {
+            out = {
                 "appName": picked_app or (target_apps[0][2] if target_apps else ""),
                 "windowTitle": picked_win,
                 "windowBounds": picked_bounds,
@@ -768,7 +880,12 @@ class AtspiBridge:
                 "truncated": is_truncated,
                 "nodesObserved": visited,
                 "truncatedReasons": sorted_reasons,
+                "offscreenSkipped": offscreen_skipped,
+                "modalBlocking": modal_blocking,
             }
+            if modal_blocking and modal_title:
+                out["modalTitle"] = modal_title
+            return out
 
     @staticmethod
     def _check_actionability(states: list[str], action: str) -> dict | None:
@@ -800,16 +917,113 @@ class AtspiBridge:
                 }
         return None
 
-    def act(self, path: list[int], action: str, text: str | None = None) -> dict:
+    _LABELLED_BY_ROLES = frozenset(
+        {
+            "spin button",
+            "slider",
+            "text",
+            "entry",
+            "combo box",
+            "check box",
+            "radio button",
+            "toggle button",
+            "push button",
+            "menu button",
+            "menu item",
+            "search box",
+            "password text",
+        }
+    )
+    _CHILD_LABEL_ROLES = frozenset(
+        {
+            "push button",
+            "toggle button",
+            "menu button",
+            "check box",
+            "radio button",
+            "menu item",
+            "check menu item",
+            "radio menu item",
+            "page tab",
+        }
+    )
+    _DESC_FALLBACK_ROLES = frozenset(
+        {
+            "push button",
+            "toggle button",
+            "menu button",
+            "check box",
+            "radio button",
+            "spin button",
+            "slider",
+            "combo box",
+        }
+    )
+
+    @classmethod
+    def _fallback_description_name(cls, role: str, desc: str) -> str:
+        if role.lower() not in cls._DESC_FALLBACK_ROLES:
+            return ""
+        clean = desc.strip()
+        if not clean:
+            return ""
+        first_line = clean.splitlines()[0].strip()
+        return first_line if 0 < len(first_line) <= 64 else ""
+
+    def _resolve_node_name(self, node, role: str, *, include_description: bool = True) -> str:
+        role_low = role.lower()
+        try:
+            name = str(node.get_name() or "")
+        except Exception:
+            name = ""
+        if not name.strip() and role_low in self._LABELLED_BY_ROLES:
+            name = self._safe_labelled_by_name(node)
+        if not name.strip() and role_low in self._CHILD_LABEL_ROLES:
+            name = self._safe_child_label_name(node)
+        if include_description and not name.strip():
+            try:
+                desc = str(node.get_description() or "")
+            except Exception:
+                desc = ""
+            if desc.strip():
+                name = self._fallback_description_name(role_low, desc)
+        return name
+
+    def _resolve_live_identity(self, node) -> tuple[str, str]:
+        try:
+            role = str(node.get_role_name() or "").strip()
+        except Exception:
+            role = ""
+        name = self._resolve_node_name(node, role, include_description=True).strip()
+        return role, name
+
+    def act(
+        self,
+        path: list[int],
+        action: str,
+        text: str | None = None,
+        expected_role: str | None = None,
+        expected_name: str | None = None,
+    ) -> dict:
         with self._lock:
             Atspi = self._lib()
             node = Atspi.get_desktop(0)
             for idx in path:
                 if idx < 0 or idx >= node.get_child_count():
-                    return {"ok": False, "error": "AT-SPI node path expired", "stale": True}
+                    return {
+                        "ok": False,
+                        "stale": True,
+                        "errorCode": "NODE_PATH_EXPIRED",
+                        "error": "AT-SPI node path expired",
+                    }
                 node = node.get_child_at_index(idx)
                 if node is None:
-                    return {"ok": False, "error": "AT-SPI child vanished", "stale": True}
+                    return {
+                        "ok": False,
+                        "stale": True,
+                        "errorCode": "NODE_VANISHED",
+                        "error": "AT-SPI child vanished",
+                    }
 
             bounds = self._safe_rect(node, Atspi.CoordType.WINDOW)
             screen_bounds = self._safe_rect(node, Atspi.CoordType.SCREEN)
@@ -817,6 +1031,64 @@ class AtspiBridge:
             gate_err = self._check_actionability(live_states, action)
             if gate_err is not None:
                 return {**gate_err, "bounds": bounds, "screenBounds": screen_bounds}
+
+            # Pre-action identity recheck: refuse to act if the element at `path` changed role or label
+            # (e.g. a dialog swapped buttons or a list re-sorted between observe and act).
+            exp_role = (expected_role or "").strip()
+            exp_name = re.sub(r"\s+", " ", (expected_name or "").strip())
+            if exp_role or exp_name:
+                live_role, live_name_raw = self._resolve_live_identity(node)
+                live_name = re.sub(r"\s+", " ", live_name_raw)
+                if exp_role and live_role and live_role.lower() != exp_role.lower():
+                    return {
+                        "ok": False,
+                        "stale": True,
+                        "errorCode": "ELEMENT_MISMATCH",
+                        "error": (
+                            f"AT-SPI node role changed (expected '{exp_role}', got '{live_role}'); "
+                            "re-observe required."
+                        ),
+                        "expectedRole": exp_role,
+                        "actualRole": live_role,
+                        "bounds": bounds,
+                        "screenBounds": screen_bounds,
+                    }
+                check_name_roles = {
+                    "push button",
+                    "toggle button",
+                    "menu button",
+                    "menu item",
+                    "check menu item",
+                    "radio menu item",
+                    "check box",
+                    "radio button",
+                    "page tab",
+                    "list item",
+                    "tree item",
+                    "link",
+                    "combo box",
+                    "spin button",
+                    "slider",
+                }
+                if (
+                    exp_name
+                    and live_name
+                    and live_role.lower() in check_name_roles
+                    and live_name.lower() != exp_name.lower()
+                ):
+                    return {
+                        "ok": False,
+                        "stale": True,
+                        "errorCode": "ELEMENT_MISMATCH",
+                        "error": (
+                            f"AT-SPI node name changed (expected '{exp_name}', got '{live_name}'); "
+                            "re-observe required."
+                        ),
+                        "expectedName": exp_name,
+                        "actualName": live_name,
+                        "bounds": bounds,
+                        "screenBounds": screen_bounds,
+                    }
 
             if action == "focus":
                 comp = node.get_component_iface()

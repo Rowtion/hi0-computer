@@ -301,6 +301,9 @@ export interface AtspiObserveResult {
   truncated?: boolean;
   nodesObserved?: number;
   truncatedReasons?: string[];
+  offscreenSkipped?: number;
+  modalBlocking?: boolean;
+  modalTitle?: string;
   error?: string;
 }
 
@@ -313,6 +316,10 @@ export interface AtspiActResult {
   fallbackNeeded?: boolean;
   stale?: boolean;
   errorCode?: string;
+  expectedRole?: string;
+  actualRole?: string;
+  expectedName?: string;
+  actualName?: string;
   error?: string;
   bounds?: { x: number; y: number; width: number; height: number } | null;
   screenBounds?: { x: number; y: number; width: number; height: number } | null;
@@ -1515,6 +1522,7 @@ export abstract class BaseHttpGuestVmDriver {
     maxNodes?: number;
     pid?: number;
     query?: string;
+    includeOffscreen?: boolean;
   } = {}): Promise<AtspiObserveResult> {
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/atspi/observe`, {
       method: 'POST',
@@ -1529,6 +1537,8 @@ export abstract class BaseHttpGuestVmDriver {
     path: number[];
     action: 'click' | 'activate' | 'focus' | 'set_text';
     text?: string;
+    expectedRole?: string;
+    expectedName?: string;
   }): Promise<AtspiActResult> {
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/atspi/act`, {
       method: 'POST',

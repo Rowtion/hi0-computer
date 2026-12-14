@@ -1856,6 +1856,315 @@ Exec={py_bin}
             server.shutdown()
             server.server_close()
 
+    @staticmethod
+    def _make_atspi_stubs():
+        class FakeState:
+            def __init__(self, nick: str) -> None:
+                self.value_nick = nick
+
+        class FakeStateSet:
+            def __init__(self, states: list[str]) -> None:
+                self._states = [FakeState(s) for s in states]
+
+            def get_states(self):
+                return self._states
+
+        class FakeExt:
+            def __init__(self, x: int, y: int, w: int, h: int) -> None:
+                self.x, self.y, self.width, self.height = x, y, w, h
+
+        class FakeAcc:
+            def __init__(
+                self,
+                role: str,
+                name: str,
+                *,
+                states: list[str] | None = None,
+                bounds: tuple[int, int, int, int] = (0, 0, 800, 600),
+                children: list["FakeAcc"] | None = None,
+                actions: list[str] | None = None,
+                pid: int = 999,
+                on_text_read=None,
+            ) -> None:
+                self._role = role
+                self._name = name
+                self._states = states if states is not None else ["showing", "visible", "enabled", "sensitive"]
+                self._bounds = bounds
+                self._children = children or []
+                self._actions = actions or []
+                self._pid = pid
+                self._on_text_read = on_text_read
+
+            def get_role_name(self) -> str:
+                return self._role
+
+            def get_name(self) -> str:
+                return self._name
+
+            def get_description(self) -> str:
+                return ""
+
+            def get_state_set(self):
+                return FakeStateSet(self._states)
+
+            def get_child_count(self) -> int:
+                return len(self._children)
+
+            def get_child_at_index(self, i: int):
+                return self._children[i]
+
+            def get_component_iface(self):
+                return self._bounds
+
+            def get_text_iface(self):
+                if self._on_text_read is not None:
+                    self._on_text_read(self._name)
+                return None
+
+            def get_action_iface(self):
+                return self._actions if self._actions else None
+
+            def get_value_iface(self):
+                return None
+
+            def get_relation_set(self):
+                return []
+
+            def get_process_id(self) -> int:
+                return self._pid
+
+        def make_atspi(desktop, invoked: list[str] | None = None):
+            class FakeAtspi:
+                class CoordType:
+                    WINDOW = 1
+                    SCREEN = 0
+
+                class Component:
+                    @staticmethod
+                    def get_extents(comp, _ct):
+                        return FakeExt(*comp)
+
+                class Action:
+                    @staticmethod
+                    def get_n_actions(ai):
+                        return len(ai)
+
+                    @staticmethod
+                    def get_action_name(ai, i):
+                        return ai[i]
+
+                    @staticmethod
+                    def do_action(ai, i):
+                        if invoked is not None:
+                            invoked.append(ai[i])
+                        return True
+
+                @staticmethod
+                def get_desktop(_idx):
+                    return desktop
+
+            return FakeAtspi
+
+        return FakeAcc, make_atspi
+
+    def test_atspi_observe_modal_dialogs_first_blocks_background_window_and_keeps_single_dialog(self) -> None:
+        FakeAcc, make_atspi = self._make_atspi_stubs()
+
+        bg_btn = FakeAcc("push button", "Background Write", bounds=(40, 40, 120, 32), actions=["click"])
+        main_win = FakeAcc("frame", "LibreOffice Writer", bounds=(0, 0, 1000, 700), children=[bg_btn])
+        save_btn = FakeAcc("push button", "Save", bounds=(200, 180, 90, 32), actions=["click"])
+        cancel_btn = FakeAcc("push button", "Cancel", bounds=(100, 180, 90, 32), actions=["click"])
+        modal_dlg = FakeAcc(
+            "dialog",
+            "Confirm Save",
+            states=["showing", "visible", "active", "modal"],
+            bounds=(0, 0, 380, 240),
+            children=[save_btn, cancel_btn],
+        )
+        app = FakeAcc("application", "soffice.bin", children=[main_win, modal_dlg])
+        desktop = FakeAcc("desktop frame", "main", children=[app])
+
+        bridge = guest_launcher.AtspiBridge()
+        bridge._atspi = make_atspi(desktop)
+
+        # 1. Modal dialog over main window: returns ONLY dialog controls, NOT background buttons
+        obs = bridge.observe(app_filter="libreoffice")
+        names = [n["name"] for n in obs["nodes"]]
+        self.assertTrue(obs["modalBlocking"])
+        self.assertEqual(obs.get("modalTitle"), "Confirm Save")
+        self.assertIn("Save", names)
+        self.assertIn("Cancel", names)
+        self.assertNotIn("Background Write", names)
+
+        # 1b. Same modal dialog MUST still override even when Hub passes window_title of the main window!
+        obs_with_title = bridge.observe(app_filter="libreoffice", window_title="LibreOffice Writer")
+        title_names = [n["name"] for n in obs_with_title["nodes"]]
+        self.assertTrue(obs_with_title["modalBlocking"])
+        self.assertEqual(obs_with_title.get("modalTitle"), "Confirm Save")
+        self.assertIn("Save", title_names)
+        self.assertNotIn("Background Write", title_names)
+
+        # 1c. Top-level file chooser (even without explicit "modal" state) blocks background window
+        open_btn = FakeAcc("push button", "Open File", bounds=(200, 180, 90, 32), actions=["click"])
+        file_chooser = FakeAcc(
+            "file chooser",
+            "Open Document",
+            states=["showing", "visible", "active"],
+            bounds=(0, 0, 640, 420),
+            children=[open_btn],
+        )
+        app._children = [main_win, file_chooser]
+        obs_fc = bridge.observe(app_filter="libreoffice", window_title="LibreOffice Writer")
+        self.assertTrue(obs_fc["modalBlocking"])
+        self.assertEqual(obs_fc.get("modalTitle"), "Open Document")
+        self.assertIn("Open File", [n["name"] for n in obs_fc["nodes"]])
+        self.assertNotIn("Background Write", [n["name"] for n in obs_fc["nodes"]])
+
+        # 1d. Non-modal floating tool dialog (no "modal" state) must NOT hide the main window!
+        palette_btn = FakeAcc("push button", "New Layer", bounds=(20, 40, 80, 28), actions=["click"])
+        floating_palette = FakeAcc(
+            "dialog",
+            "Layers Palette",
+            states=["showing", "visible", "enabled"],
+            bounds=(0, 0, 220, 400),
+            children=[palette_btn],
+        )
+        app._children = [main_win, floating_palette]
+        obs_float = bridge.observe(app_filter="libreoffice", window_title="LibreOffice Writer")
+        self.assertFalse(obs_float["modalBlocking"])
+        self.assertIn("Background Write", [n["name"] for n in obs_float["nodes"]])
+
+        # 2. Nested modal dialog inside a single frame window isolates dialog controls
+        nested_main = FakeAcc("frame", "GIMP", bounds=(0, 0, 1000, 700), children=[bg_btn, modal_dlg])
+        app._children = [nested_main]
+        obs_nested = bridge.observe(app_filter="soffice")
+        nested_names = [n["name"] for n in obs_nested["nodes"]]
+        self.assertTrue(obs_nested["modalBlocking"])
+        self.assertIn("Save", nested_names)
+        self.assertNotIn("Background Write", nested_names)
+
+        # 2b. Non-modal in-window alert banner (e.g. GtkInfoBar without "modal" state) must NOT hide main UI!
+        dismiss_btn = FakeAcc("push button", "Dismiss Banner", bounds=(800, 10, 100, 24), actions=["click"])
+        info_bar = FakeAcc(
+            "alert",
+            "Read-only document",
+            states=["showing", "visible", "enabled"],
+            bounds=(0, 0, 1000, 36),
+            children=[dismiss_btn],
+        )
+        banner_main = FakeAcc("frame", "LibreOffice Writer", bounds=(0, 0, 1000, 700), children=[info_bar, bg_btn])
+        app._children = [banner_main]
+        obs_banner = bridge.observe(app_filter="soffice")
+        banner_names = [n["name"] for n in obs_banner["nodes"]]
+        self.assertFalse(obs_banner["modalBlocking"])
+        self.assertIn("Background Write", banner_names)
+        self.assertIn("Dismiss Banner", banner_names)
+
+        # 3. Single standalone dialog app (no background window) is NOT flagged as modalBlocking
+        app._children = [modal_dlg]
+        obs_single = bridge.observe(app_filter="soffice")
+        self.assertFalse(obs_single["modalBlocking"])
+        self.assertIn("Save", [n["name"] for n in obs_single["nodes"]])
+
+    def test_atspi_observe_prunes_offscreen_rows_and_reports_offscreen_skipped(self) -> None:
+        FakeAcc, make_atspi = self._make_atspi_stubs()
+        text_reads: list[str] = []
+
+        rows = [
+            FakeAcc("list item", "Visible Row 1", bounds=(10, 40, 300, 28), on_text_read=text_reads.append),
+            FakeAcc("list item", "Visible Row 2", bounds=(10, 80, 300, 28), on_text_read=text_reads.append),
+            FakeAcc("list item", "Scrolled Above", bounds=(10, -120, 300, 28), on_text_read=text_reads.append),
+            FakeAcc("list item", "Scrolled Below 1", bounds=(10, 850, 300, 28), on_text_read=text_reads.append),
+            FakeAcc("list item", "Scrolled Below 2", bounds=(10, 920, 300, 28), on_text_read=text_reads.append),
+            FakeAcc("list item", "Scrolled Below 3", bounds=(10, 1020, 300, 28), on_text_read=text_reads.append),
+        ]
+        # Popup menu extending below main window bounds must NOT be pruned as offscreen
+        popup_item = FakeAcc("menu item", "Export as PDF", bounds=(120, 780, 180, 28), actions=["click"])
+        popup_menu = FakeAcc("popup menu", "Context Menu", bounds=(110, 560, 200, 260), children=[popup_item])
+        table = FakeAcc("list box", "Files", bounds=(0, 0, 800, 600), children=rows)
+        win = FakeAcc("frame", "Files", bounds=(0, 0, 800, 600), children=[table, popup_menu])
+        app = FakeAcc("application", "org.gnome.Nautilus", bounds=(0, 0, 800, 600), children=[win])
+        desktop = FakeAcc("desktop frame", "main", bounds=(0, 0, 1280, 800), children=[app])
+
+        bridge = guest_launcher.AtspiBridge()
+        bridge._atspi = make_atspi(desktop)
+
+        obs = bridge.observe(app_filter="nautilus")
+        names = [n["name"] for n in obs["nodes"]]
+        self.assertIn("Visible Row 1", names)
+        self.assertIn("Visible Row 2", names)
+        self.assertIn("Export as PDF", names)
+        self.assertNotIn("Scrolled Above", names)
+        self.assertNotIn("Scrolled Below 1", names)
+        self.assertEqual(obs["offscreenSkipped"], 4)
+        # Offscreen rows were skipped before calling expensive get_text_iface()
+        self.assertNotIn("Scrolled Below 1", text_reads)
+
+        obs_all = bridge.observe(app_filter="nautilus", include_offscreen=True)
+        all_names = [n["name"] for n in obs_all["nodes"]]
+        self.assertIn("Scrolled Below 1", all_names)
+        self.assertEqual(obs_all["offscreenSkipped"], 0)
+
+        # Offscreen container with >120 children must NOT inflate offscreenSkipped for itself
+        # and MUST report "child_cap" in truncatedReasons!
+        many_rows = [FakeAcc("list item", f"OffRow {i}", bounds=(10, 900 + i * 30, 200, 24)) for i in range(125)]
+        offscreen_panel = FakeAcc("panel", "Offscreen Holder", bounds=(0, 900, 800, 4000), children=many_rows)
+        win_cap = FakeAcc("frame", "Files", bounds=(0, 0, 800, 600), children=[offscreen_panel])
+        app._children = [win_cap]
+        obs_cap = bridge.observe(app_filter="nautilus", max_nodes=200)
+        self.assertEqual(obs_cap["offscreenSkipped"], 120)
+        self.assertIn("child_cap", obs_cap["truncatedReasons"])
+
+    def test_atspi_act_pre_action_identity_recheck_refuses_mutated_role_or_name(self) -> None:
+        FakeAcc, make_atspi = self._make_atspi_stubs()
+        invoked: list[str] = []
+
+        btn = FakeAcc("push button", "Delete All", bounds=(20, 20, 100, 30), actions=["click"])
+        child_lbl = FakeAcc("label", "Save Copy", bounds=(20, 60, 100, 24))
+        lbl_btn = FakeAcc("push button", "", bounds=(20, 60, 120, 30), actions=["click"], children=[child_lbl])
+        win = FakeAcc("frame", "Confirm", bounds=(0, 0, 400, 300), children=[btn, lbl_btn])
+        app = FakeAcc("application", "nautilus", children=[win])
+        desktop = FakeAcc("desktop frame", "main", children=[app])
+
+        bridge = guest_launcher.AtspiBridge()
+        bridge._atspi = make_atspi(desktop, invoked=invoked)
+
+        # Label swapped from Cancel -> Delete All: must refuse without clicking!
+        res_name = bridge.act([0, 0, 0], "click", expected_role="push button", expected_name="Cancel")
+        self.assertFalse(res_name["ok"])
+        self.assertTrue(res_name.get("stale"))
+        self.assertEqual(res_name.get("errorCode"), "ELEMENT_MISMATCH")
+        self.assertEqual(invoked, [])
+
+        # Role changed: must refuse without clicking!
+        res_role = bridge.act([0, 0, 0], "click", expected_role="check box", expected_name="Delete All")
+        self.assertFalse(res_role["ok"])
+        self.assertTrue(res_role.get("stale"))
+        self.assertEqual(res_role.get("errorCode"), "ELEMENT_MISMATCH")
+        self.assertEqual(invoked, [])
+
+        # Expired path: must return stale=True + explicit errorCode="NODE_PATH_EXPIRED"
+        res_expired = bridge.act([0, 99], "click", expected_role="push button", expected_name="Delete All")
+        self.assertFalse(res_expired["ok"])
+        self.assertTrue(res_expired.get("stale"))
+        self.assertEqual(res_expired.get("errorCode"), "NODE_PATH_EXPIRED")
+        self.assertEqual(invoked, [])
+
+        # Child-label-only button shares exact name resolution between observe() and act()
+        res_lbl_bad = bridge.act([0, 0, 1], "click", expected_role="push button", expected_name="Cancel")
+        self.assertFalse(res_lbl_bad["ok"])
+        self.assertEqual(res_lbl_bad.get("errorCode"), "ELEMENT_MISMATCH")
+        self.assertEqual(invoked, [])
+
+        res_lbl_ok = bridge.act([0, 0, 1], "click", expected_role="push button", expected_name="Save Copy")
+        self.assertTrue(res_lbl_ok["ok"])
+        self.assertEqual(invoked, ["click"])
+
+        # Matching role and name: succeeds normally!
+        res_ok = bridge.act([0, 0, 0], "click", expected_role="push button", expected_name="Delete All")
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(invoked, ["click", "click"])
+
 
 if __name__ == "__main__":
     unittest.main()

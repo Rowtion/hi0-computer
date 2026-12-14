@@ -1,33 +1,20 @@
-export const OBSERVE_EXPRESSION = `(snapId, maxNodes, rawQuery) => {
-  const limit = Math.max(1, Math.min(Number(maxNodes) || 60, 120));
-  const queryNeedle = typeof rawQuery === 'string' ? rawQuery.trim().toLowerCase() : '';
-  const selector = 'a[href],button,input,textarea,select,option,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="option"],[role="tab"],[role="menuitem"],[role="menubar"],[role="treeitem"],[role="row"],[role="listitem"],[role="combobox"],[role="switch"],[role="gridcell"],[role="status"],[role="alert"],[role="heading"],[role="dialog"],[aria-live],h1,h2,h3,canvas,svg';
-  const els = Array.from(document.querySelectorAll(selector));
-  if (queryNeedle) {
-    const seenEls = new Set(els);
-    let extraMatches = 0;
-    for (const candidate of document.querySelectorAll('p,span,div,li,td,th,label,h4,h5,h6')) {
-      if (extraMatches >= 12) break;
-      if (seenEls.has(candidate) || candidate.children.length > 2) continue;
-      const txt = String(candidate.innerText || candidate.textContent || '').replace(/\\s+/g, ' ').trim();
-      if (!txt || txt.length > 180) continue;
-      if (txt.toLowerCase().includes(queryNeedle)) {
-        els.push(candidate);
-        seenEls.add(candidate);
-        extraMatches += 1;
-      }
-    }
-  }
-  const reg = (window.__hi0Refs = window.__hi0Refs || {});
-  // Keep only the latest snapshot map so stale refs cannot resolve to old DOM handles
-  for (const k of Object.keys(reg)) {
-    delete reg[k];
-  }
-  const snapMap = (reg[snapId] = {});
-  const vw = window.innerWidth || 0;
-  const vh = window.innerHeight || 0;
-
+const DOM_IDENTITY_HELPERS_SNIPPET = `
   const cleanText = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+  const resolveDomRole = (el, tag, inputType) =>
+    el.getAttribute('role') ||
+    (tag === 'a'
+      ? 'link'
+      : tag === 'button'
+        ? 'button'
+        : tag === 'input' && (inputType === 'checkbox' || inputType === 'radio')
+          ? inputType
+          : tag === 'input' && (inputType === 'submit' || inputType === 'button' || inputType === 'reset')
+            ? 'button'
+            : tag === 'canvas' || tag === 'svg'
+              ? 'chart'
+              : tag.startsWith('h')
+                ? 'heading'
+                : tag);
   const resolveAccessibleName = (el, tag) => {
     const labelledBy = el.getAttribute('aria-labelledby');
     if (labelledBy) {
@@ -84,6 +71,37 @@ export const OBSERVE_EXPRESSION = `(snapId, maxNodes, rawQuery) => {
     }
     return '';
   };
+`;
+
+export const OBSERVE_EXPRESSION = `(snapId, maxNodes, rawQuery) => {
+  const limit = Math.max(1, Math.min(Number(maxNodes) || 60, 120));
+  const queryNeedle = typeof rawQuery === 'string' ? rawQuery.trim().toLowerCase() : '';
+  const selector = 'a[href],button,input,textarea,select,option,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="option"],[role="tab"],[role="menuitem"],[role="menubar"],[role="treeitem"],[role="row"],[role="listitem"],[role="combobox"],[role="switch"],[role="gridcell"],[role="status"],[role="alert"],[role="heading"],[role="dialog"],[aria-live],h1,h2,h3,canvas,svg';
+  const els = Array.from(document.querySelectorAll(selector));
+  if (queryNeedle) {
+    const seenEls = new Set(els);
+    let extraMatches = 0;
+    for (const candidate of document.querySelectorAll('p,span,div,li,td,th,label,h4,h5,h6')) {
+      if (extraMatches >= 12) break;
+      if (seenEls.has(candidate) || candidate.children.length > 2) continue;
+      const txt = String(candidate.innerText || candidate.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (!txt || txt.length > 180) continue;
+      if (txt.toLowerCase().includes(queryNeedle)) {
+        els.push(candidate);
+        seenEls.add(candidate);
+        extraMatches += 1;
+      }
+    }
+  }
+  const reg = (window.__hi0Refs = window.__hi0Refs || {});
+  // Keep only the latest snapshot map so stale refs cannot resolve to old DOM handles
+  for (const k of Object.keys(reg)) {
+    delete reg[k];
+  }
+  const snapMap = (reg[snapId] = {});
+  const vw = window.innerWidth || 0;
+  const vh = window.innerHeight || 0;
+${DOM_IDENTITY_HELPERS_SNIPPET}
 
   const nodes = [];
   const chartRectIndexByKey = new Map();
@@ -129,21 +147,7 @@ export const OBSERVE_EXPRESSION = `(snapId, maxNodes, rawQuery) => {
     const existingChartIdx = chartKey ? chartRectIndexByKey.get(chartKey) : undefined;
     const nodeId = existingChartIdx !== undefined ? 'n' + (existingChartIdx + 1) : 'n' + (nodes.length + 1);
     snapMap[nodeId] = el;
-    const role =
-      el.getAttribute('role') ||
-      (tag === 'a'
-        ? 'link'
-        : tag === 'button'
-          ? 'button'
-          : tag === 'input' && (inputType === 'checkbox' || inputType === 'radio')
-            ? inputType
-            : tag === 'input' && (inputType === 'submit' || inputType === 'button' || inputType === 'reset')
-              ? 'button'
-              : tag === 'canvas' || tag === 'svg'
-                ? 'chart'
-                : tag.startsWith('h')
-                  ? 'heading'
-                  : tag);
+    const role = resolveDomRole(el, tag, inputType);
     const cx = Math.round(rect.left + rect.width / 2);
     const cy = Math.round(rect.top + rect.height / 2);
     const inViewport = cx >= 0 && cy >= 0 && cx <= vw && cy <= vh;
@@ -274,11 +278,27 @@ export const OBSERVE_EXPRESSION = `(snapId, maxNodes, rawQuery) => {
   };
 }`;
 
-export const SCROLL_REF_INTO_VIEW_EXPRESSION = `async (snapId, nodeId) => {
+export const SCROLL_REF_INTO_VIEW_EXPRESSION = `async (snapId, nodeId, expectedRole, expectedName) => {
   const el = window.__hi0Refs && window.__hi0Refs[snapId] && window.__hi0Refs[snapId][nodeId];
   if (!el || !el.isConnected) return null;
   let target = el;
   const tag = (el.tagName || '').toLowerCase();
+  const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : undefined;
+${DOM_IDENTITY_HELPERS_SNIPPET}
+  if (typeof expectedRole === 'string' && expectedRole) {
+    const liveRole = resolveDomRole(el, tag, inputType);
+    if (liveRole && liveRole.toLowerCase() !== expectedRole.toLowerCase()) {
+      return { mismatch: true, expectedRole, actualRole: liveRole };
+    }
+    const checkNameRoles = new Set(['button', 'link', 'tab', 'menuitem', 'option', 'switch', 'checkbox', 'radio']);
+    if (typeof expectedName === 'string' && expectedName.trim() && checkNameRoles.has(liveRole.toLowerCase())) {
+      const liveName = resolveAccessibleName(el, tag);
+      const expClean = cleanText(expectedName);
+      if (liveName && liveName.toLowerCase() !== expClean.toLowerCase()) {
+        return { mismatch: true, expectedRole, actualRole: liveRole, expectedName: expClean, actualName: liveName };
+      }
+    }
+  }
   if (tag === 'input' && (el.type === 'radio' || el.type === 'checkbox')) {
     const st = window.getComputedStyle(el);
     const er = el.getBoundingClientRect();
@@ -406,6 +426,155 @@ export const CDP_NAVIGATE_SETTLE_EXPRESSION = `(maxMs) => new Promise((resolve) 
   }
 })`;
 
+/**
+ * Validate a CSS selector before passing it to `ui_wait` / `document.querySelector`.
+ * Blocks attribute selectors targeting `value` (including CSS escape / namespace bypasses)
+ * because frameworks like React mirror controlled password input values into the DOM `value`
+ * attribute, which would otherwise allow a char-by-char password-oracle attack.
+ */
+export function validateWaitSelector(raw: string): { ok: true } | { ok: false; reason: string } {
+  const selector = raw.trim();
+  if (!selector) return { ok: true };
+  if (selector.length > 512) {
+    return { ok: false, reason: 'CSS selector exceeds maximum length (512 characters).' };
+  }
+  if (/[\x00-\x1f\x7f]/.test(selector)) {
+    return { ok: false, reason: 'CSS selector contains forbidden control characters.' };
+  }
+
+  const decodeCssIdent = (input: string): string =>
+    input.replace(/\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?|\\(.)/g, (_m, hex: string | undefined, ch: string | undefined) => {
+      if (hex !== undefined) {
+        const cp = Number.parseInt(hex, 16);
+        if (Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff) {
+          return String.fromCodePoint(cp);
+        }
+        return '';
+      }
+      return ch ?? '';
+    });
+
+  // Pass 1: strip CSS comments outside quoted strings (CSS Syntax L3 discards comments
+  // during tokenization without inserting whitespace, so e.g. `[*/*x*/|value^="a"]`
+  // becomes `[*|value^="a"]`).
+  let stripped = '';
+  {
+    let k = 0;
+    let q: '"' | "'" | null = null;
+    while (k < selector.length) {
+      const ch = selector[k];
+      if (q) {
+        if (ch === '\\' && k + 1 < selector.length) {
+          stripped += selector.slice(k, k + 2);
+          k += 2;
+          continue;
+        }
+        if (ch === q) q = null;
+        stripped += ch;
+        k += 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        q = ch;
+        stripped += ch;
+        k += 1;
+        continue;
+      }
+      if (ch === '/' && selector[k + 1] === '*') {
+        const end = selector.indexOf('*/', k + 2);
+        if (end === -1) return { ok: false, reason: 'Unterminated CSS comment in selector.' };
+        k = end + 2;
+        continue;
+      }
+      if (ch === '\\' && k + 1 < selector.length) {
+        stripped += selector.slice(k, k + 2);
+        k += 2;
+        continue;
+      }
+      stripped += ch;
+      k += 1;
+    }
+  }
+
+  // Pass 2: scan `[ ... ]` attribute selector blocks on comment-free selector.
+  let i = 0;
+  let quote: '"' | "'" | null = null;
+  const n = stripped.length;
+  while (i < n) {
+    const ch = stripped[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < n) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < n) {
+      i += 2;
+      continue;
+    }
+    if (ch === '[') {
+      // Collect attribute name up to operator or closing bracket.
+      let j = i + 1;
+      let rawAttr = '';
+      while (j < n) {
+        const c = stripped[j];
+        if (c === '\\' && j + 1 < n) {
+          const hexMatch = /^\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?/.exec(stripped.slice(j));
+          if (hexMatch) {
+            rawAttr += hexMatch[0];
+            j += hexMatch[0].length;
+          } else {
+            rawAttr += stripped.slice(j, j + 2);
+            j += 2;
+          }
+          continue;
+        }
+        if (c === ']' || c === '=' || c === '~' || c === '^' || c === '$' || c === '*') {
+          // Handle namespace wildcard `*|attr` cleanly: `*` followed immediately by `|` is namespace, not `*=`
+          if (c === '*' && stripped[j + 1] === '|') {
+            rawAttr += '*|';
+            j += 2;
+            continue;
+          }
+          break;
+        }
+        if (c === '|') {
+          // `|=` is dash-match operator; standalone `|` is namespace separator
+          if (stripped[j + 1] === '=') break;
+          rawAttr += '|';
+          j += 1;
+          continue;
+        }
+        rawAttr += c;
+        j += 1;
+      }
+      const attrTrimmed = rawAttr.trim();
+      const pipeIdx = attrTrimmed.lastIndexOf('|');
+      const localAttr = pipeIdx >= 0 ? attrTrimmed.slice(pipeIdx + 1).trim() : attrTrimmed;
+      const decodedAttr = decodeCssIdent(localAttr).trim().toLowerCase();
+      if (decodedAttr === 'value') {
+        return {
+          ok: false,
+          reason:
+            "CSS selector may not test the 'value' attribute (blocked to prevent password/input value probing).",
+        };
+      }
+      i = j;
+      continue;
+    }
+    i += 1;
+  }
+  return { ok: true };
+}
+
 export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains, maxMs) => new Promise((resolve) => {
   const budget = Math.max(40, Math.min(4000, Number(maxMs) || 1000));
   let done = false;
@@ -416,7 +585,14 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
     const url = location.href || '';
     const title = document.title || '';
     const urlOk = !urlContains || url.includes(urlContains);
-    const hasSelector = !selector || Boolean(document.querySelector(selector));
+    let hasSelector = true;
+    if (selector) {
+      try {
+        hasSelector = Boolean(document.querySelector(selector));
+      } catch (err) {
+        return { matched: false, invalidSelector: true, error: String((err && err.message) || err), url, title };
+      }
+    }
     const textOk = !needleText || ((document.body && document.body.innerText) || '').includes(needleText);
     if (urlOk && hasSelector && textOk) {
       return { matched: true, url, title, hasSelector };

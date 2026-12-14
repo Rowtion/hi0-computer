@@ -219,7 +219,8 @@ const RAW_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] = [
         },
         includeOffscreen: {
           type: 'boolean',
-          description: 'When false, omits nodes outside the visible viewport.',
+          description:
+            'Controls offscreen nodes: AT-SPI omits scrolled-offscreen nodes by default unless true (or query is set); CDP includes offscreen nodes unless explicitly false.',
         },
         format: {
           type: 'string',

@@ -40,7 +40,9 @@ import {
   OBSERVE_EXPRESSION,
   PAGE_SUMMARY_EXPRESSION,
   SCROLL_REF_INTO_VIEW_EXPRESSION,
+  validateWaitSelector,
 } from './runtime/cdp-dom-engine.js';
+export { validateWaitSelector };
 import {
   createGuiSnapshotStore,
   type ObservedNodeRecord,
@@ -149,11 +151,14 @@ export interface McpVmController {
     maxNodes?: number;
     pid?: number;
     query?: string;
+    includeOffscreen?: boolean;
   }): Promise<AtspiObserveResult>;
   atspiAct?(params: {
     path: number[];
     action: 'click' | 'activate' | 'focus' | 'set_text';
     text?: string;
+    expectedRole?: string;
+    expectedName?: string;
   }): Promise<AtspiActResult>;
   setGuestClipboard?(text: string): Promise<void>;
 }
@@ -2578,6 +2583,7 @@ export function createMcpRuntime(options: {
             windowTitle: matchedWin?.title || undefined,
             maxNodes: Math.round(maxNodes),
             ...(reqQuery ? { query: reqQuery } : {}),
+            ...(reqIncludeOffscreen ? { includeOffscreen: true } : {}),
           });
           if (!res.ok) {
             return makeFail('SEMANTIC_UNAVAILABLE', res.error ?? 'AT-SPI observe failed');
@@ -2671,6 +2677,13 @@ export function createMcpRuntime(options: {
 
           const filteredAtspiRaw = filterObservedNodes(nodes, reqQuery, reqIncludeOffscreen);
           const atspiWindowTitle = res.windowTitle || matchedWin?.title || '';
+          const atspiMetaFields = {
+            ...(typeof res.offscreenSkipped === 'number' && res.offscreenSkipped > 0
+              ? { offscreenSkipped: res.offscreenSkipped }
+              : {}),
+            ...(res.modalBlocking ? { modalBlocking: true, ...(res.modalTitle ? { modalTitle: res.modalTitle } : {}) } : {}),
+            ...(reqQuery ? { query: reqQuery } : {}),
+          };
           if (reqFormat === 'compact') {
             const snapshotText = formatCompactObserveSnapshot(
               {
@@ -2684,6 +2697,9 @@ export function createMcpRuntime(options: {
                 query: reqQuery,
                 complete: res.complete,
                 truncatedReasons: res.truncatedReasons,
+                offscreenSkipped: res.offscreenSkipped,
+                modalBlocking: res.modalBlocking,
+                modalTitle: res.modalTitle,
               },
               filteredAtspiRaw.map((n) => ({
                 ...n,
@@ -2706,7 +2722,7 @@ export function createMcpRuntime(options: {
               ...(Array.isArray(res.truncatedReasons) && res.truncatedReasons.length > 0
                 ? { truncatedReasons: res.truncatedReasons }
                 : {}),
-              ...(reqQuery ? { query: reqQuery } : {}),
+              ...atspiMetaFields,
               format: 'compact',
               snapshotText,
             });
@@ -2724,7 +2740,7 @@ export function createMcpRuntime(options: {
             windowTitle: atspiWindowTitle,
             windowId: matchedWin?.key ?? null,
             totalNodes: nodes.length,
-            ...(reqQuery ? { query: reqQuery } : {}),
+            ...atspiMetaFields,
             nodes: filteredAtspiNodes,
           });
         };
@@ -3290,6 +3306,14 @@ export function createMcpRuntime(options: {
                   { settled: true },
                 );
             }
+            const failIfAtspiStale = (res: { stale?: boolean; error?: string }) =>
+              res.stale
+                ? makeFail(
+                    'STALE_REF',
+                    res.error ?? `Referenced AT-SPI element ${effectiveRef} changed or vanished; call ui_observe again.`,
+                    'reobserve_first',
+                  )
+                : null;
             if ((action === 'click' || action === 'hover') && atspiPath && vm?.atspiAct) {
               const atspiWindowsBefore = shadow ? shadow.windows() : [];
               const atspiBeforeKeys = new Set(atspiWindowsBefore.map((w) => w.key));
@@ -3297,6 +3321,8 @@ export function createMcpRuntime(options: {
               const res = await vm.atspiAct({
                 path: atspiPath,
                 action: action === 'hover' ? 'focus' : 'click',
+                ...(resolvedNode.role ? { expectedRole: resolvedNode.role } : {}),
+                ...(resolvedNode.name ? { expectedName: resolvedNode.name } : {}),
               });
               if (res.ok) {
                 let atspiWindowDelta:
@@ -3342,10 +3368,18 @@ export function createMcpRuntime(options: {
                   { settled: true },
                 );
               }
+              const staleFail = failIfAtspiStale(res);
+              if (staleFail) return staleFail;
               atspiErr = res.error;
             } else if (action === 'fill' && atspiPath && vm?.atspiAct) {
               const text = typeof input.text === 'string' ? input.text : '';
-              const res = await vm.atspiAct({ path: atspiPath, action: 'set_text', text });
+              const res = await vm.atspiAct({
+                path: atspiPath,
+                action: 'set_text',
+                text,
+                ...(resolvedNode.role ? { expectedRole: resolvedNode.role } : {}),
+                ...(resolvedNode.name ? { expectedName: resolvedNode.name } : {}),
+              });
               if (res.ok) {
                 if (input.submit && shadow) {
                   await shadow.pointerAction({ action: 'key', key: 'Enter' }).catch(() => null);
@@ -3364,6 +3398,8 @@ export function createMcpRuntime(options: {
                   { settled: true },
                 );
               }
+              const staleFail = failIfAtspiStale(res);
+              if (staleFail) return staleFail;
               atspiErr = res.error;
             }
             if (reqChannel === 'atspi') {
@@ -3377,15 +3413,23 @@ export function createMcpRuntime(options: {
             atspiDegraded = true;
           }
 
-          if (resolvedNode.channel === 'cdp' && (action === 'click' || action === 'hover' || action === 'fill')) {
+          if (
+            resolvedNode.channel === 'cdp' &&
+            (action === 'click' || action === 'dblclick' || action === 'hover' || action === 'fill')
+          ) {
             const scrolled = await evalPage<{
-              x: number;
-              y: number;
-              inViewport: boolean;
+              x?: number;
+              y?: number;
+              inViewport?: boolean;
               hitMatches?: boolean;
               viewport?: { width: number; height: number };
+              mismatch?: boolean;
+              expectedRole?: string;
+              actualRole?: string;
+              expectedName?: string;
+              actualName?: string;
             } | null>(
-              `(${SCROLL_REF_INTO_VIEW_EXPRESSION})(${JSON.stringify(parsed.snapId)}, ${JSON.stringify(parsed.nodeId)})`,
+              `(${SCROLL_REF_INTO_VIEW_EXPRESSION})(${JSON.stringify(parsed.snapId)}, ${JSON.stringify(parsed.nodeId)}, ${JSON.stringify(resolvedNode.role || '')}, ${JSON.stringify(resolvedNode.name || '')})`,
               targetId,
               cdpPort,
             ).catch(() => null);
@@ -3396,10 +3440,20 @@ export function createMcpRuntime(options: {
                 'reobserve_first',
               );
             }
-            if (scrolled?.value) {
+            if (scrolled?.value?.mismatch) {
+              const detail = scrolled.value.actualName
+                ? `label changed from "${scrolled.value.expectedName}" to "${scrolled.value.actualName}"`
+                : `role changed from "${scrolled.value.expectedRole}" to "${scrolled.value.actualRole}"`;
+              return makeFail(
+                'STALE_REF',
+                `Referenced DOM element ${effectiveRef} changed since last observe (${detail}); call ui_observe again.`,
+                'reobserve_first',
+              );
+            }
+            if (scrolled?.value && typeof scrolled.value.x === 'number' && typeof scrolled.value.y === 'number') {
               cx = scrolled.value.x;
               cy = scrolled.value.y;
-              if (!scrolled.value.inViewport && action === 'click') {
+              if (!scrolled.value.inViewport && (action === 'click' || action === 'dblclick')) {
                 const vw = scrolled.value.viewport?.width ?? 0;
                 const vh = scrolled.value.viewport?.height ?? 0;
                 return makeFail(
@@ -4619,21 +4673,29 @@ export function createMcpRuntime(options: {
           return makeFail('TIMEOUT', `ui_wait AT-SPI text "${needle}" did not appear`);
         }
 
+        const waitText = typeof input.text === 'string' ? input.text : '';
+        const waitSelector = typeof input.selector === 'string' ? input.selector : '';
+        const waitUrlContains = typeof input.urlContains === 'string' ? input.urlContains : '';
+        if (waitSelector) {
+          const selValidation = validateWaitSelector(waitSelector);
+          if (!selValidation.ok) {
+            return makeFail('ACTION_BLOCKED', selValidation.reason);
+          }
+        }
         const waitCdpPort = reqCdpPort ?? waitCdpRoute.cdpPort;
         targetId = await resolveCdpTargetId(targetId, waitCdpRoute, {
           app: reqApp,
           win: matchedWaitWin,
         });
         const deadline = Date.now() + timeoutMs;
-        const waitText = typeof input.text === 'string' ? input.text : '';
-        const waitSelector = typeof input.selector === 'string' ? input.selector : '';
-        const waitUrlContains = typeof input.urlContains === 'string' ? input.urlContains : '';
         while (Date.now() < deadline) {
           const remainingMs = Math.max(40, Math.min(4000, deadline - Date.now()));
           let check: {
             targetId?: string | null;
             value?: {
               matched?: boolean;
+              invalidSelector?: boolean;
+              error?: string;
               url?: string;
               title?: string;
               bodyText?: string;
@@ -4652,6 +4714,12 @@ export function createMcpRuntime(options: {
             continue;
           }
           const val = check.value ?? {};
+          if (val.invalidSelector) {
+            return makeFail(
+              'ACTION_BLOCKED',
+              `ui_wait selector "${waitSelector}" is not a valid CSS selector: ${val.error ?? 'SyntaxError'}`,
+            );
+          }
           const textOk = !waitText || String(val.bodyText ?? '').includes(waitText);
           const urlOk = !waitUrlContains || String(val.url ?? '').includes(waitUrlContains);
           const selOk = !waitSelector || Boolean(val.hasSelector);

@@ -5,8 +5,10 @@ import { InputArbiter } from '../src/index.js';
 import {
   createMcpRuntime,
   isAllowedNavigationUrl,
+  validateWaitSelector,
   type McpVmController,
 } from '../src/mcp-runtime.js';
+import { OBSERVE_EXPRESSION, SCROLL_REF_INTO_VIEW_EXPRESSION } from '../src/runtime/cdp-dom-engine.js';
 import { AppleContainerVmDriver, type CdpBatchCommand } from '../src/vm-driver.js';
 
 function makeBaseVm(overrides: Partial<McpVmController> = {}): McpVmController {
@@ -429,4 +431,341 @@ test('AppleContainerVmDriver.cdpBatch forwards commands, targetId, and optional 
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test('validateWaitSelector blocks value-attribute password-oracle selectors and allows safe selectors', () => {
+  const blocked = [
+    '[value]',
+    'input[value^="a"]',
+    'input[type="password"][value*="sec" i]',
+    'input[VALUE="123"]',
+    '[\\76 alue^="a"]',
+    '[v\\61 lue="secret"]',
+    '[\\value]',
+    '[\\v\\61 l\\75 e]',
+    '[*|value^="x"]',
+    '[|value="y"]',
+    'input[/*comment*/value^="z"]',
+    'input[*/*x*/|value^="a"]',
+    'input[/*a*/v/*b*/alue="x"]',
+    'input[value/*x*/|="s"]',
+    'input[a="/*"][*/*x*/|value^="s"]',
+    'input[a="\\\\"][value^="s"]',
+    'input[/*unterminated',
+    'div\x00span',
+    'a'.repeat(600),
+  ];
+  for (const sel of blocked) {
+    const res = validateWaitSelector(sel);
+    assert.equal(res.ok, false, `Expected selector to be blocked: ${sel}`);
+  }
+
+  const allowed = [
+    '',
+    '[role="dialog"] button',
+    'input[name="email"]',
+    '[data-value="ok"]',
+    '[aria-label="[value]"]',
+    '[title="show [value]"]',
+    'input[data-x="/*"]',
+    'input[data-x="/*value*/"]',
+    '.btn-primary > span',
+  ];
+  for (const sel of allowed) {
+    const res = validateWaitSelector(sel);
+    assert.equal(res.ok, true, `Expected selector to be allowed: ${sel}`);
+  }
+});
+
+test('ui_wait blocks value-attribute selector before CDP target resolution and fast-fails on invalid CSS syntax', async () => {
+  const arbiter = new InputArbiter();
+  let cdpCalls = 0;
+  let targetCalls = 0;
+  const vm = makeBaseVm({
+    cdpTargets: async () => {
+      targetCalls += 1;
+      return [{ targetId: 't0', type: 'page', title: 'Login', url: 'https://example.com', attached: true }];
+    },
+    cdpCommand: async <T = Record<string, unknown>>(method: string, params?: Record<string, unknown>, targetId?: string) => {
+      cdpCalls += 1;
+      if (method === 'Runtime.evaluate' && String(params?.expression ?? '').includes('invalidSelector')) {
+        return {
+          ok: true,
+          targetId: targetId ?? 't0',
+          result: {
+            result: {
+              value: {
+                matched: false,
+                invalidSelector: true,
+                error: "Failed to execute 'querySelector' on 'Document'",
+                url: 'https://example.com',
+                title: 'Login',
+              },
+            },
+          } as T,
+        };
+      }
+      return { ok: true, targetId: targetId ?? 't0', result: {} as T };
+    },
+  });
+  const runtime = createMcpRuntime({ arbiter, vm });
+
+  // 1. Password-oracle selector (including comment-split bypass) rejected before cdpTargets OR cdpCommand
+  const blockedRes = await runtime.executeTool('ui_wait', {
+    selector: 'input[*/*x*/|value^="a"]',
+    timeoutMs: 2000,
+  });
+  assert.equal(blockedRes.ok, false);
+  assert.equal(blockedRes.error?.code, 'ACTION_BLOCKED');
+  assert.equal(targetCalls, 0);
+  assert.equal(cdpCalls, 0);
+
+  // 2. Malformed CSS selector fails immediately without waiting for timeout
+  const started = Date.now();
+  const syntaxRes = await runtime.executeTool('ui_wait', {
+    targetId: 't0',
+    selector: 'div[[[',
+    timeoutMs: 3000,
+  });
+  assert.equal(syntaxRes.ok, false);
+  assert.equal(syntaxRes.error?.code, 'ACTION_BLOCKED');
+  assert.ok(Date.now() - started < 500);
+});
+
+test('ui_act refuses mutated AT-SPI and CDP refs with STALE_REF and surfaces AT-SPI modal/offscreen metadata', async () => {
+  const arbiter = new InputArbiter();
+  const seenAtspiActParams: Array<Record<string, unknown>> = [];
+  let cdpMouseCalls = 0;
+
+  const vm = makeBaseVm({
+    atspiObserve: async () => ({
+      ok: true,
+      appName: 'soffice.bin',
+      windowTitle: 'Confirm Save',
+      windowBounds: { x: 0, y: 0, width: 400, height: 240 },
+      modalBlocking: true,
+      modalTitle: 'Confirm Save',
+      offscreenSkipped: 14,
+      nodes: [
+        {
+          path: [0, 1, 0],
+          role: 'push button',
+          name: 'Cancel',
+          text: '',
+          actions: ['click'],
+          states: ['showing', 'visible', 'enabled'],
+          bounds: { x: 40, y: 160, width: 80, height: 32 },
+        },
+      ],
+    }),
+    atspiAct: async (params) => {
+      seenAtspiActParams.push(params as unknown as Record<string, unknown>);
+      return {
+        ok: false,
+        stale: true,
+        errorCode: 'ELEMENT_MISMATCH',
+        error: "AT-SPI node name changed (expected 'Cancel', got 'Delete All'); re-observe required.",
+        expectedName: 'Cancel',
+        actualName: 'Delete All',
+      };
+    },
+    cdpCommand: async <T = Record<string, unknown>>(method: string, params?: Record<string, unknown>, targetId?: string) => {
+      if (method === 'Input.dispatchMouseEvent') {
+        cdpMouseCalls += 1;
+      }
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression ?? '');
+        if (expr.includes('scrollIntoView')) {
+          return {
+            ok: true,
+            targetId: targetId ?? 't0',
+            result: {
+              result: {
+                value: {
+                  mismatch: true,
+                  expectedRole: 'button',
+                  actualRole: 'button',
+                  expectedName: 'Cancel',
+                  actualName: 'Delete',
+                },
+              },
+            } as T,
+          };
+        }
+        return {
+          ok: true,
+          targetId: targetId ?? 't0',
+          result: {
+            result: {
+              value: {
+                url: 'https://example.com',
+                title: 'Dialog',
+                viewport: { width: 1280, height: 800 },
+                nodes: [
+                  {
+                    nodeId: 'n1',
+                    tag: 'button',
+                    role: 'button',
+                    name: 'Cancel',
+                    text: 'Cancel',
+                    inViewport: true,
+                    x: 100,
+                    y: 100,
+                    width: 80,
+                    height: 32,
+                  },
+                ],
+              },
+            },
+          } as T,
+        };
+      }
+      return { ok: true, targetId: targetId ?? 't0', result: {} as T };
+    },
+  });
+
+  const runtime = createMcpRuntime({ arbiter, vm });
+
+  // 1. AT-SPI observe surfaces modalBlocking + modalTitle + offscreenSkipped in compact header
+  const atspiObs = await runtime.executeTool('ui_observe', {
+    channel: 'atspi',
+    app: 'libreoffice',
+    format: 'compact',
+  });
+  assert.equal(atspiObs.ok, true);
+  const obsData = atspiObs.data as {
+    modalBlocking?: boolean;
+    modalTitle?: string;
+    offscreenSkipped?: number;
+    snapshotText?: string;
+  };
+  assert.equal(obsData.modalBlocking, true);
+  assert.equal(obsData.modalTitle, 'Confirm Save');
+  assert.equal(obsData.offscreenSkipped, 14);
+  assert.match(obsData.snapshotText ?? '', /modalBlocking=true\("Confirm Save"\)/);
+  assert.match(obsData.snapshotText ?? '', /offscreenSkipped=14/);
+
+  const refMatch = (obsData.snapshotText ?? '').match(/@e\d+:s\d+:n\d+/);
+  assert.ok(refMatch);
+  const atspiActRes = await runtime.executeTool('ui_act', {
+    action: 'click',
+    ref: refMatch[0],
+  });
+  assert.equal(atspiActRes.ok, false);
+  assert.equal(atspiActRes.error?.code, 'STALE_REF');
+  assert.equal(seenAtspiActParams[0]?.expectedRole, 'push button');
+  assert.equal(seenAtspiActParams[0]?.expectedName, 'Cancel');
+
+  // 2. CDP ui_act refuses mutated button label with STALE_REF on BOTH click and dblclick with 0 mouse clicks
+  const cdpObs = await runtime.executeTool('ui_observe', { targetId: 't0' });
+  assert.equal(cdpObs.ok, true);
+  const cdpRef = (cdpObs.data as { nodes: Array<{ ref: string }> }).nodes[0].ref;
+  for (const actName of ['click', 'dblclick'] as const) {
+    const cdpActRes = await runtime.executeTool('ui_act', {
+      action: actName,
+      ref: cdpRef,
+      returnDelta: false,
+    });
+    assert.equal(cdpActRes.ok, false, `Expected STALE_REF for CDP ${actName}`);
+    assert.equal(cdpActRes.error?.code, 'STALE_REF');
+  }
+  assert.equal(cdpMouseCalls, 0);
+
+  // 3. AT-SPI stale=true WITHOUT ELEMENT_MISMATCH (e.g. expired/vanished path) MUST fail closed
+  //    with STALE_REF and NEVER fall through to blind compositor clicks
+  let compositorClicks = 0;
+  const fakeShadow = {
+    ensureConnected: async () => true,
+    windows: () => [],
+    findWindow: () => undefined,
+    pointerAction: async () => {
+      compositorClicks += 1;
+      return { ok: true };
+    },
+  } as unknown as Parameters<typeof createMcpRuntime>[0]['shadow'];
+
+  const expiredVm = makeBaseVm({
+    atspiObserve: async () => ({
+      ok: true,
+      appName: 'nautilus',
+      windowTitle: 'Files',
+      windowBounds: { x: 0, y: 0, width: 800, height: 600 },
+      nodes: [
+        {
+          path: [0, 1, 2],
+          role: 'push button',
+          name: 'Delete',
+          text: '',
+          actions: ['click'],
+          states: ['showing', 'visible', 'enabled'],
+          bounds: { x: 40, y: 80, width: 80, height: 32 },
+        },
+      ],
+    }),
+    atspiAct: async () => ({
+      ok: false,
+      stale: true,
+      error: 'AT-SPI node path expired',
+    }),
+  });
+  const expiredRuntime = createMcpRuntime({ arbiter: new InputArbiter(), vm: expiredVm, shadow: fakeShadow });
+  const expObs = await expiredRuntime.executeTool('ui_observe', { channel: 'atspi', app: 'nautilus' });
+  assert.equal(expObs.ok, true);
+  const expRef = (expObs.data as { nodes: Array<{ ref: string }> }).nodes[0].ref;
+  const expClick = await expiredRuntime.executeTool('ui_act', { action: 'click', ref: expRef });
+  assert.equal(expClick.ok, false);
+  assert.equal(expClick.error?.code, 'STALE_REF');
+  assert.equal(compositorClicks, 0);
+});
+
+test('SCROLL_REF_INTO_VIEW_EXPRESSION shares identical accessible name resolution with OBSERVE_EXPRESSION', async () => {
+  // Both expressions embed the shared DOM identity helpers (placeholder + clean name->id fallback)
+  assert.ok(OBSERVE_EXPRESSION.includes('const resolveAccessibleName ='));
+  assert.ok(SCROLL_REF_INTO_VIEW_EXPRESSION.includes('const resolveAccessibleName ='));
+
+  // Execute SCROLL_REF_INTO_VIEW_EXPRESSION in-process with a minimal DOM stub verifying
+  // that a button with only a placeholder/id fallback does NOT trigger a false mismatch
+  const fakeButton = {
+    isConnected: true,
+    tagName: 'BUTTON',
+    id: 'btn-save',
+    innerText: '',
+    textContent: '',
+    getAttribute: (attr: string) => (attr === 'name' ? '   ' : attr === 'placeholder' ? 'Save Draft' : null),
+    scrollIntoView: () => {},
+    getBoundingClientRect: () => ({ left: 20, top: 20, width: 100, height: 32, right: 120, bottom: 52 }),
+    contains: () => false,
+  };
+  const fakeWindow = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    __hi0Refs: { s1: { n1: fakeButton } },
+    getComputedStyle: () => ({ opacity: '1', pointerEvents: 'auto' }),
+    scrollBy: () => {},
+  };
+  const fakeDocument = {
+    getElementById: () => null,
+    querySelector: () => null,
+    elementFromPoint: () => fakeButton,
+  };
+  const runScroll = new Function(
+    'window',
+    'document',
+    'requestAnimationFrame',
+    'CSS',
+    `return (${SCROLL_REF_INTO_VIEW_EXPRESSION});`,
+  )(
+    fakeWindow,
+    fakeDocument,
+    (cb: () => void) => cb(),
+    { escape: (s: string) => s },
+  ) as (snapId: string, nodeId: string, expectedRole: string, expectedName: string) => Promise<Record<string, unknown>>;
+
+  const okRes = await runScroll('s1', 'n1', 'button', 'Save Draft');
+  assert.equal(okRes.mismatch, undefined);
+  assert.equal(okRes.inViewport, true);
+
+  const badRes = await runScroll('s1', 'n1', 'button', 'Delete Forever');
+  assert.equal(badRes.mismatch, true);
+  assert.equal(badRes.actualName, 'Save Draft');
 });

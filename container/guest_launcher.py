@@ -3940,12 +3940,14 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 raw_query = body.get("query")
                 query_val = str(raw_query) if isinstance(raw_query, str) and raw_query.strip() else None
+                include_offscreen = bool(body.get("includeOffscreen", False))
                 out = ATSPI_BRIDGE.observe(
                     str(app_name) if isinstance(app_name, str) and app_name else None,
                     str(win_title) if isinstance(win_title, str) and win_title else None,
                     max_nodes,
                     pid=pid_val,
                     query=query_val,
+                    include_offscreen=include_offscreen,
                 )
                 self._send_json(200, {"ok": True, **out})
             except Exception as err:
@@ -3955,11 +3957,21 @@ class Handler(BaseHTTPRequestHandler):
             node_path = body.get("path")
             action = str(body.get("action") or "click")
             text = body.get("text")
+            raw_expected_role = body.get("expectedRole")
+            raw_expected_name = body.get("expectedName")
+            expected_role = str(raw_expected_role) if isinstance(raw_expected_role, str) and raw_expected_role.strip() else None
+            expected_name = str(raw_expected_name) if isinstance(raw_expected_name, str) and raw_expected_name.strip() else None
             if not isinstance(node_path, list) or not all(isinstance(x, int) for x in node_path):
                 self._send_json(400, {"ok": False, "error": "Missing integer path array"})
                 return
             try:
-                out = ATSPI_BRIDGE.act(node_path, action, str(text) if text is not None else None)
+                out = ATSPI_BRIDGE.act(
+                    node_path,
+                    action,
+                    str(text) if text is not None else None,
+                    expected_role=expected_role,
+                    expected_name=expected_name,
+                )
                 self._send_json(200, out)
             except Exception as err:
                 self._send_json(502, {"ok": False, "error": str(err)})
