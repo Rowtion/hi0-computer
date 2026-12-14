@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "hi0-computer",
   "displayName": "Hi0 Computer",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Isolated Linux desktop and interactive Deliverable Studios inside Antigravity via Code Mode MCP and MCP Apps.",
   "logo": "icon.svg",
   "suggestedPrompts": [

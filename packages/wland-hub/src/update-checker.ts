@@ -5,7 +5,7 @@ const require = createRequire(import.meta.url);
 const pkg = require('../package.json') as { version?: string };
 
 export const CURRENT_HI0_VERSION =
-  (process.env.HI0_APP_VERSION ?? pkg.version ?? '0.2.2').trim();
+  (process.env.HI0_APP_VERSION ?? pkg.version ?? '0.3.0').trim();
 export const DEFAULT_UPDATE_MANIFEST_URL =
   'https://dl.hi0.app/releases/latest.json';
 export const DEFAULT_RELEASES_API_URL =

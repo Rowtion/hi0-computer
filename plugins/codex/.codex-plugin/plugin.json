@@ -1,6 +1,6 @@
 {
   "name": "hi0-computer",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Drive an isolated Linux desktop and interactive Deliverable Studios directly inside ChatGPT and Codex via MCP Apps.",
   "author": {
     "name": "Hi0"

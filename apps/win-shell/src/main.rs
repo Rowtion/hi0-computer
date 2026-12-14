@@ -1007,38 +1007,38 @@ mod tests {
         assert!(!should_force_show_window(&["Hi0.exe".into()], Some("0")));
 
         // Ready + initialized -> stay quiet in tray
-        let steady = r#"{"ok":true,"appVersion":"0.2.2","control":{"state":"AGENT_CONTROL"},"bootstrap":{"ready":true,"phase":"ready"}}"#;
+        let steady = r#"{"ok":true,"appVersion":"0.3.0","control":{"state":"AGENT_CONTROL"},"bootstrap":{"ready":true,"phase":"ready"}}"#;
         assert_eq!(
-            parse_hub_status_probe(steady, "0.2.2", false),
+            parse_hub_status_probe(steady, "0.3.0", false),
             Some(HubStatusProbe {
                 needs_onboarding: false
             })
         );
         // Transient checking phase after initialized -> stay quiet in tray
-        let checking = r#"{"ok":true,"appVersion":"0.2.2","control":{"state":"AGENT_CONTROL"},"bootstrap":{"ready":false,"phase":"starting_vm"}}"#;
+        let checking = r#"{"ok":true,"appVersion":"0.3.0","control":{"state":"AGENT_CONTROL"},"bootstrap":{"ready":false,"phase":"starting_vm"}}"#;
         assert_eq!(
-            parse_hub_status_probe(checking, "0.2.2", false),
+            parse_hub_status_probe(checking, "0.3.0", false),
             Some(HubStatusProbe {
                 needs_onboarding: false
             })
         );
         // First-run uninitialized (no space.json yet) -> auto-show onboarding window
         assert_eq!(
-            parse_hub_status_probe(checking, "0.2.2", true),
+            parse_hub_status_probe(checking, "0.3.0", true),
             Some(HubStatusProbe {
                 needs_onboarding: true
             })
         );
         // Missing WSL 2 / downloading / error -> auto-show onboarding window
-        let need_wsl = r#"{"ok":true,"appVersion":"0.2.2","control":{"state":"AGENT_CONTROL"},"bootstrap":{"ready":false,"phase":"need_container_cli"}}"#;
+        let need_wsl = r#"{"ok":true,"appVersion":"0.3.0","control":{"state":"AGENT_CONTROL"},"bootstrap":{"ready":false,"phase":"need_container_cli"}}"#;
         assert_eq!(
-            parse_hub_status_probe(need_wsl, "0.2.2", false),
+            parse_hub_status_probe(need_wsl, "0.3.0", false),
             Some(HubStatusProbe {
                 needs_onboarding: true
             })
         );
         // Version mismatch -> reject stale Hub from previous version
-        assert_eq!(parse_hub_status_probe(steady, "0.2.3", false), None);
+        assert_eq!(parse_hub_status_probe(steady, "0.3.1", false), None);
     }
 
     #[test]

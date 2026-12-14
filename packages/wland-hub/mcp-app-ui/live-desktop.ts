@@ -139,7 +139,7 @@ const elImeSink = document.getElementById('ime-sink') as HTMLInputElement;
 const ctx2d = elCanvas.getContext('2d', { alpha: false });
 
 const app = new App(
-  { name: 'Hi0 Computer', version: '0.2.2' },
+  { name: 'Hi0 Computer', version: '0.3.0' },
   { availableDisplayModes: ['inline', 'fullscreen'] },
 );
 

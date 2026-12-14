@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "hi0-computer",
   "display_name": "Hi0 Computer",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Isolated Linux desktop and interactive Deliverable Studios via Code Mode MCP and MCP Apps.",
   "author": {
     "name": "Hi0",

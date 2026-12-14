@@ -1,6 +1,6 @@
 [package]
 name = "hi0-win-installer"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 description = "Native frameless Windows installer and uninstaller for Hi0 Computer"
 license = "Apache-2.0"
