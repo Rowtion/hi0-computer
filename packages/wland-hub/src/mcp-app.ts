@@ -154,7 +154,8 @@ const APP_ONLY_TOOL_DEFINITIONS: readonly McpAppToolListItem[] = [
   },
 ];
 
-const ANTIGRAVITY_ENTRYPOINT_TOOLS = new Set(['hi0_execute', 'ui_screenshot']);
+const ANTIGRAVITY_AUX_PANE_TOOLS = new Set(['hi0_search', 'hi0_execute', 'ui_screenshot']);
+const ANTIGRAVITY_GLOBAL_ENTRYPOINT_TOOLS = new Set(['hi0_execute']);
 const ANTIGRAVITY_INLINE_VIEW_TOOLS = new Set(['human_takeover']);
 const INLINE_HOST_VIEW_TOOLS = new Set(['hi0_screenshot', 'human_takeover', 'ui_screenshot']);
 
@@ -164,7 +165,7 @@ export function isHi0McpAppViewToolForHost(
 ): boolean {
   if (profile === 'none') return false;
   if (profile === 'antigravity') {
-    return ANTIGRAVITY_ENTRYPOINT_TOOLS.has(name) || ANTIGRAVITY_INLINE_VIEW_TOOLS.has(name);
+    return ANTIGRAVITY_AUX_PANE_TOOLS.has(name) || ANTIGRAVITY_INLINE_VIEW_TOOLS.has(name);
   }
   return INLINE_HOST_VIEW_TOOLS.has(name);
 }
@@ -197,7 +198,7 @@ export function buildToolListForClient(
     if (profile === 'none') return item;
 
     if (profile === 'antigravity') {
-      if (ANTIGRAVITY_ENTRYPOINT_TOOLS.has(t.name)) {
+      if (ANTIGRAVITY_AUX_PANE_TOOLS.has(t.name)) {
         if (t.name === 'hi0_execute' && Array.isArray(t.inputSchema.required)) {
           const nextReq = (t.inputSchema.required as unknown[]).filter((k) => k !== 'code');
           const nextSchema: Record<string, unknown> = { ...t.inputSchema };
@@ -208,16 +209,17 @@ export function buildToolListForClient(
           }
           item.inputSchema = nextSchema;
         }
+        const entrypoints: Array<Record<string, unknown>> = [
+          { type: 'aux_pane', title: 'Hi0 Computer', hideFloatingComposer: true },
+        ];
+        if (ANTIGRAVITY_GLOBAL_ENTRYPOINT_TOOLS.has(t.name)) {
+          entrypoints.push({ type: 'global', title: 'Hi0 Computer' });
+        }
         item.title = 'Hi0 Computer';
         item._meta = {
           ui: { resourceUri: HI0_MCP_APP_RESOURCE_URI },
           'ui/resourceUri': HI0_MCP_APP_RESOURCE_URI,
-          'com.google.antigravity/ui': {
-            entrypoints: [
-              { type: 'aux_pane', title: 'Hi0 Computer', hideFloatingComposer: true },
-              { type: 'global', title: 'Hi0 Computer' },
-            ],
-          },
+          'com.google.antigravity/ui': { entrypoints },
         };
       } else if (ANTIGRAVITY_INLINE_VIEW_TOOLS.has(t.name)) {
         item._meta = {
@@ -1040,7 +1042,7 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
       }
 
       const sinceSeq = typeof args.sinceSeq === 'number' && Number.isFinite(args.sinceSeq) ? args.sinceSeq : -1;
-      const quality = typeof args.quality === 'number' && Number.isFinite(args.quality) ? args.quality : 72;
+      const quality = typeof args.quality === 'number' && Number.isFinite(args.quality) ? args.quality : 90;
 
       if (deps.shadow && !deps.shadow.isConnected()) {
         await deps.shadow.ensureConnected(2500).catch(() => null);
@@ -1217,7 +1219,7 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
         if ((forceFrame || frameSig !== lastFrameSig) && ws.bufferedAmount < 512 * 1024 && canViewerAccessLiveStage(clientId)) {
           const captured = await captureShadowFrame({
             windowKey: targetWindowId,
-            quality: 78,
+            quality: 90,
             matteTheme,
           });
           if (!closed && ws.readyState === ws.OPEN) {

@@ -1060,7 +1060,7 @@ function startPollingFallback(): void {
         name: 'hi0_app_frame',
         arguments: {
           sinceSeq: lastCommitSeq,
-          quality: 74,
+          quality: 90,
           theme: currentTheme,
           viewerToken: currentGrant.token,
           ...(selectedWindowId ? { windowId: selectedWindowId } : {}),

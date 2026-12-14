@@ -595,7 +595,7 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
   const [viewport, setViewport] = useState<HostBrowserViewportSize>({
     width: 1280,
     height: 800,
-    dpr: 1,
+    dpr: 2,
   });
   const [cursor, setCursor] = useState<HostBrowserCursorMessage | null>(null);
   const cursorTimerRef = useRef<number | null>(null);
@@ -670,7 +670,7 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
           void refreshStatusRef.current();
         }
       },
-      opts.isAgentControl ? 750 : 1200,
+      opts.isAgentControl ? 200 : 1000,
     );
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
@@ -854,7 +854,7 @@ export function HostBrowserViewport({
     if (!wrapper) return;
     const clamped = clampBrowserViewportSize(wrapper.clientWidth, wrapper.clientHeight);
     if (!clamped) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(Math.max(window.devicePixelRatio || 2, 1), 3);
     const sig = `${clamped.width}x${clamped.height}@${dpr}`;
     if (!force && sig === lastSentResizeSigRef.current) return;
     if (sendMessage({ type: 'resize', width: clamped.width, height: clamped.height, dpr })) {

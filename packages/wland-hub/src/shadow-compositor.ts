@@ -590,7 +590,7 @@ export class ShadowCompositor {
     if (!target) return null;
 
     const isLight = options?.matteTheme === 'light';
-    const clampedQ = Math.max(40, Math.min(92, Math.round(options?.quality ?? 78)));
+    const clampedQ = Math.max(40, Math.min(95, Math.round(options?.quality ?? 90)));
     const cacheKey = `${target.key}:${clampedQ}:${isLight ? 'light' : 'dark'}`;
     const cached = this.activeWindowJpegCache.get(cacheKey);
     if (cached && cached.commitSeq === this.commitSeq && this.commitSeq > 0) {

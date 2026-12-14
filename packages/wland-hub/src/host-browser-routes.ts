@@ -489,7 +489,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
             running: false,
             tabs: [],
             activeTabId: null,
-            viewport: { width: 1280, height: 800, dpr: 1 },
+            viewport: { width: 1280, height: 800, dpr: 2 },
           }),
         );
       } catch {
@@ -589,7 +589,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           running: false,
           activeTabId: null,
           tabCount: 0,
-          viewport: { width: 1280, height: 800, dpr: 1 },
+          viewport: { width: 1280, height: 800, dpr: 2 },
         });
       }
       return true;

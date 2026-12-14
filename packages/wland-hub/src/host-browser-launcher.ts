@@ -26,6 +26,7 @@ export interface HostBrowserLaunchArgsOptions {
   egressBrowserPort: number;
   width?: number;
   height?: number;
+  deviceScaleFactor?: number;
   extraArgs?: readonly string[];
 }
 
@@ -34,6 +35,7 @@ export interface LaunchHostBrowserOptions {
   egressBrowserPort: number;
   width?: number;
   height?: number;
+  deviceScaleFactor?: number;
   binary?: HostBrowserBinary;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
@@ -345,9 +347,20 @@ export function buildHostBrowserLaunchArgs(options: HostBrowserLaunchArgsOptions
   }
   const width = Math.max(320, Math.min(4096, Math.round(options.width ?? 1280)));
   const height = Math.max(240, Math.min(4096, Math.round(options.height ?? 800)));
+  const rawDpr =
+    typeof options.deviceScaleFactor === 'number' && Number.isFinite(options.deviceScaleFactor)
+      ? options.deviceScaleFactor
+      : Number.parseFloat(process.env.HI0_HOST_BROWSER_DPR ?? '');
+  const dpr =
+    Number.isFinite(rawDpr) && rawDpr > 0
+      ? Math.max(1, Math.min(3, Math.round(rawDpr * 100) / 100))
+      : 2;
 
   const args: string[] = [
     '--headless=new',
+    // Force full native 2x Retina backing store on headless displays so CDP screencast
+    // renders crisp HiDPI pixels instead of downscaling to 1x.
+    `--force-device-scale-factor=${dpr}`,
     '--remote-debugging-port=0',
     '--remote-debugging-address=127.0.0.1',
     `--user-data-dir=${profileDir}`,
@@ -572,6 +585,7 @@ export async function launchHostBrowser(options: LaunchHostBrowserOptions): Prom
     egressBrowserPort: options.egressBrowserPort,
     width: options.width,
     height: options.height,
+    deviceScaleFactor: options.deviceScaleFactor,
     extraArgs: options.extraArgs,
   });
 

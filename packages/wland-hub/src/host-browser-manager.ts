@@ -519,7 +519,7 @@ export class HostBrowserManager {
     this.viewport = {
       width: clampViewportDimension(options.viewport?.width ?? 1280, 100, 4096, 1280),
       height: clampViewportDimension(options.viewport?.height ?? 800, 100, 4096, 800),
-      dpr: clampDpr(options.viewport?.dpr, 1),
+      dpr: clampDpr(options.viewport?.dpr, 2),
     };
   }
 
@@ -682,6 +682,7 @@ export class HostBrowserManager {
       egressBrowserPort,
       width: this.viewport.width,
       height: this.viewport.height,
+      deviceScaleFactor: this.viewport.dpr,
       binary,
       platform: this.platform,
       env: this.env,
@@ -1881,7 +1882,7 @@ export class HostBrowserManager {
       const resolved = await this.resolveActiveOrTargetSession(targetId);
       const params: Record<string, unknown> = { format };
       if (format === 'jpeg') {
-        params.quality = Math.max(10, Math.min(100, Math.round(options?.quality ?? 80)));
+        params.quality = Math.max(10, Math.min(100, Math.round(options?.quality ?? 94)));
       }
       const res = (await this.sendRaw('Page.captureScreenshot', params, resolved.sessionId)) as {
         data?: string;
@@ -1990,15 +1991,15 @@ export class HostBrowserManager {
     this.screencastSessionId = desiredSid;
     this.screencastTargetId = desiredTargetId;
 
-    const maxWidth = Math.min(3840, Math.round(this.viewport.width * this.viewport.dpr));
-    const maxHeight = Math.min(2400, Math.round(this.viewport.height * this.viewport.dpr));
+    const maxWidth = Math.min(4096, Math.round(this.viewport.width * this.viewport.dpr));
+    const maxHeight = Math.min(2560, Math.round(this.viewport.height * this.viewport.dpr));
 
     await this.sendRaw('Page.bringToFront', {}, desiredSid, 2_000).catch(() => undefined);
     await this.sendRaw(
       'Page.startScreencast',
       {
         format: 'jpeg',
-        quality: 80,
+        quality: 94,
         maxWidth,
         maxHeight,
         everyNthFrame: 1,

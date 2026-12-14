@@ -236,6 +236,7 @@ test('buildHostBrowserLaunchArgs enforces all security & anti-telemetry flags an
 
   const expectedRequired = [
     '--headless=new',
+    '--force-device-scale-factor=2',
     '--remote-debugging-port=0',
     '--remote-debugging-address=127.0.0.1',
     '--user-data-dir=/tmp/hi0-isolated-profile',
