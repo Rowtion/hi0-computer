@@ -411,6 +411,9 @@ export function buildHostBrowserLaunchArgs(options: HostBrowserLaunchArgsOptions
     '--remote-debugging-address=127.0.0.1',
     `--user-data-dir=${profileDir}`,
     `--proxy-server=http://127.0.0.1:${egressBrowserPort}`,
+    // Keep ALL loopback traffic routed through HostEgressProxy (never host-bypass 127.0.0.1):
+    // controlled read-only `/api/space-preview/<token>/...` previews are selectively permitted
+    // at L7 inside HostEgressProxy while all other loopback/Hub endpoints remain 403-blocked.
     '--proxy-bypass-list=<-loopback>',
     '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
     '--no-first-run',

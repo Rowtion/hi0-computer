@@ -1,0 +1,1166 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
+import { connect as netConnect } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { WebSocket } from 'ws';
+import { HostEgressProxy } from '../src/egress-proxy.js';
+import { detectHostBrowser } from '../src/host-browser-launcher.js';
+import {
+  validateHostBrowserCdpCommand,
+  validateHostBrowserNavigationUrl,
+  type HostBrowserStateEvent,
+  type HostBrowserTabItem,
+  type HostBrowserViewport,
+} from '../src/host-browser-manager.js';
+import {
+  shouldRouteAppLaunchToHostBrowser,
+  type HostBrowserLike,
+} from '../src/host-browser-routes.js';
+import { createHubServer, type VmController } from '../src/server.js';
+import {
+  createWorkspacePreviewController,
+  extractWorkspaceHtmlTarget,
+  resolveSafeWorkspacePreviewFile,
+  SPACE_PREVIEW_ROUTE_PREFIX,
+  validatePreviewRelSegments,
+} from '../src/workspace-preview.js';
+
+function rawHttpRequest(options: {
+  host: string;
+  port: number;
+  method: string;
+  path: string;
+  headers?: Record<string, string>;
+}): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        host: options.host,
+        port: options.port,
+        method: options.method,
+        path: options.path,
+        headers: options.headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function sendProxyConnect(proxyPort: number, authority: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const sock = netConnect({ host: '127.0.0.1', port: proxyPort }, () => {
+      sock.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
+    });
+    let data = '';
+    sock.on('data', (chunk) => {
+      data += chunk.toString('utf8');
+      if (data.includes('\r\n\r\n')) {
+        sock.destroy();
+        resolve(data);
+      }
+    });
+    sock.on('end', () => resolve(data));
+    sock.on('error', reject);
+  });
+}
+
+function createLightweightMockHostBrowser() {
+  let running = false;
+  let tabSeq = 0;
+  let activeTabId: string | null = null;
+  let viewport: HostBrowserViewport = { width: 1280, height: 800, dpr: 2 };
+  const tabs = new Map<string, HostBrowserTabItem>();
+  const stateSubs = new Set<(state: HostBrowserStateEvent) => void>();
+  const resizeHistory: Array<{ width: number; height: number; dpr?: number }> = [];
+
+  const emitState = () => {
+    const ev: HostBrowserStateEvent = {
+      type: 'state',
+      backend: 'host-cdp',
+      running,
+      tabs: running ? Array.from(tabs.values()) : [],
+      activeTabId: running ? activeTabId : null,
+      viewport: { ...viewport },
+    };
+    for (const cb of stateSubs) cb(ev);
+  };
+
+  const browser: HostBrowserLike = {
+    isAvailable: () => true,
+    isRunning: () => running,
+    getStatus: () => ({
+      ok: true,
+      backend: 'host-cdp',
+      available: true,
+      running,
+      activeTabId: running ? activeTabId : null,
+      tabCount: running ? tabs.size : 0,
+      viewport: { ...viewport },
+      binary: { name: 'Mock Chrome', kind: 'chrome', path: '/mock/chrome' },
+      pid: running ? 4242 : null,
+      debugPort: running ? 9222 : null,
+    }),
+    ensureStarted: async () => {
+      running = true;
+      emitState();
+    },
+    stop: async () => {
+      running = false;
+      tabs.clear();
+      activeTabId = null;
+      emitState();
+    },
+    setDownloadsDir: async () => undefined,
+    listTabs: async () => ({
+      ok: true,
+      backend: 'host-cdp',
+      activeTabId: running ? activeTabId : null,
+      tabs: running ? Array.from(tabs.values()) : [],
+    }),
+    newTab: async (url = 'about:blank') => {
+      running = true;
+      const id = `tab-${++tabSeq}`;
+      const tab: HostBrowserTabItem = {
+        id,
+        appId: `host-browser:${id}`,
+        targetId: id,
+        title: url,
+        url,
+        canGoBack: false,
+        canGoForward: false,
+      };
+      tabs.set(id, tab);
+      activeTabId = id;
+      emitState();
+      return { ok: true, backend: 'host-cdp', tab, activeTabId, tabs: Array.from(tabs.values()) };
+    },
+    activateTab: async (targetId: string) => {
+      if (!running || !tabs.has(targetId)) {
+        return {
+          ok: false,
+          backend: 'host-cdp',
+          activeTabId,
+          tabs: Array.from(tabs.values()),
+          error: 'Tab not found',
+        };
+      }
+      activeTabId = targetId;
+      emitState();
+      return { ok: true, backend: 'host-cdp', activeTabId, tabs: Array.from(tabs.values()) };
+    },
+    closeTab: async (targetId: string) => {
+      tabs.delete(targetId);
+      if (tabs.size === 0) {
+        running = false;
+        activeTabId = null;
+      } else if (activeTabId === targetId) {
+        activeTabId = tabs.keys().next().value ?? null;
+      }
+      emitState();
+      return { ok: true, backend: 'host-cdp', activeTabId, tabs: Array.from(tabs.values()) };
+    },
+    navigate: async (targetId: string, url: string) => {
+      const tid = targetId && tabs.has(targetId) ? targetId : activeTabId;
+      if (!running || !tid) return { ok: false, backend: 'host-cdp', tabId: targetId, error: 'Tab not found' };
+      const t = tabs.get(tid)!;
+      t.url = url;
+      emitState();
+      return { ok: true, backend: 'host-cdp', tabId: tid, url };
+    },
+    history: async (_targetId, action) => ({ ok: true, backend: 'host-cdp', action }),
+    resizeViewport: async (width: number, height: number, dpr?: number) => {
+      viewport = {
+        width: Math.round(width),
+        height: Math.round(height),
+        dpr: typeof dpr === 'number' ? dpr : viewport.dpr,
+      };
+      resizeHistory.push({ ...viewport });
+      emitState();
+      return { ...viewport };
+    },
+    closeAll: async () => {
+      running = false;
+      tabs.clear();
+      activeTabId = null;
+      emitState();
+      return { ok: true, backend: 'host-cdp', activeTabId: null, tabs: [] };
+    },
+    captureScreenshot: async () => ({
+      ok: true,
+      targetId: activeTabId,
+      format: 'png',
+      data: '',
+      width: viewport.width,
+      height: viewport.height,
+    }),
+    subscribeFrames: () => () => undefined,
+    subscribeState: (cb) => {
+      stateSubs.add(cb);
+      return () => {
+        stateSubs.delete(cb);
+      };
+    },
+    dispatchInput: async () => ({ ok: true }),
+    cdpTargets: async () =>
+      Array.from(tabs.values()).map((t) => ({
+        targetId: t.targetId,
+        type: 'page',
+        title: t.title,
+        url: t.url,
+        attached: true,
+        tabId: t.id,
+        appId: t.appId,
+      })),
+    cdpCommand: async () => ({ ok: true, targetId: activeTabId, result: {} }),
+    cdpBatch: async (cmds) => ({ ok: true, targetId: activeTabId, results: cmds.map(() => ({})) }),
+  };
+
+  return { browser, resizeHistory };
+}
+
+function makeMinimalVm(onLaunch?: (app: string, args?: string[]) => void): VmController {
+  return {
+    runtime: 'apple-container',
+    vmName: 'hi0-preview-test',
+    status: async () => ({
+      runtime: 'apple-container',
+      vmName: 'hi0-preview-test',
+      image: 'hi0-runtime:v1',
+      vmRunning: true,
+      waylandReady: true,
+      workspaceDir: '/workspace',
+      apps: [
+        { id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true, running: false },
+        { id: 'libreoffice', title: 'LibreOffice', kind: 'builtin', installed: true, running: false },
+      ],
+    }),
+    ensureRunning: async () => ({
+      runtime: 'apple-container',
+      vmName: 'hi0-preview-test',
+      image: 'hi0-runtime:v1',
+      vmRunning: true,
+      waylandReady: true,
+      workspaceDir: '/workspace',
+      apps: [],
+    }),
+    launchApp: async (app: string, args?: string[]) => {
+      onLaunch?.(app, args);
+      return { ok: true, app };
+    },
+    installApp: async () => ({ ok: true }),
+    reset: async () => ({
+      runtime: 'apple-container',
+      vmName: 'hi0-preview-test',
+      image: 'hi0-runtime:v1',
+      vmRunning: true,
+      waylandReady: true,
+      workspaceDir: '/workspace',
+      apps: [],
+    }),
+  };
+}
+
+function waitForJsonWsMessage(
+  ws: WebSocket,
+  predicate: (msg: Record<string, unknown>) => boolean,
+  timeoutMs = 3_000,
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      ws.off('message', onMsg);
+      reject(new Error(`Timed out waiting for WS JSON message after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    const onMsg = (raw: Buffer | ArrayBuffer | Buffer[], isBinary: boolean) => {
+      if (isBinary) return;
+      const text = Buffer.isBuffer(raw)
+        ? raw.toString('utf8')
+        : Array.isArray(raw)
+          ? Buffer.concat(raw).toString('utf8')
+          : Buffer.from(raw).toString('utf8');
+      let json: Record<string, unknown>;
+      try {
+        json = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (predicate(json)) {
+        clearTimeout(timer);
+        ws.off('message', onMsg);
+        resolve(json);
+      }
+    };
+    ws.on('message', onMsg);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 1. Seam 1: Narrow-pane aspect-matched Host Browser resize gating & clamping
+// ---------------------------------------------------------------------------
+
+test('Seam 1: Hub allows aspect-matched (>=1024px) resizes from mcp-console & AGENT_CONTROL with height clamped [640, 1800], while rejecting <1024px', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-narrow-resize-'));
+  const mock = createLightweightMockHostBrowser();
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    workspaceDir: tmp,
+    initialControlState: 'AGENT_CONTROL',
+    hostBrowser: mock.browser,
+  });
+
+  const openWs = (clientId: string) =>
+    new Promise<WebSocket>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${hub.port}/ws/host-browser?clientId=${clientId}`, {
+        headers: { Origin: hub.url },
+      });
+      ws.once('open', () => resolve(ws));
+      ws.once('error', reject);
+    });
+
+  let mcpWs: WebSocket | null = null;
+  let mcpAppWs: WebSocket | null = null;
+  let desktopWs: WebSocket | null = null;
+  try {
+    mcpWs = await openWs('mcp-console');
+    mcpAppWs = await openWs('mcp-app:panel-1');
+    desktopWs = await openWs('local-console');
+
+    // 1. Narrow widths (< 1024) from mcp-console, mcp-app:*, and AGENT_CONTROL desktop MUST be rejected
+    mcpWs.send(JSON.stringify({ type: 'resize', width: 332, height: 640, dpr: 2 }));
+    mcpWs.send(JSON.stringify({ type: 'resize', width: 1023, height: 1070, dpr: 2 }));
+    mcpAppWs.send(JSON.stringify({ type: 'resize', width: 480, height: 720, dpr: 2 }));
+    desktopWs.send(JSON.stringify({ type: 'resize', width: 800, height: 640, dpr: 2 }));
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(mock.resizeHistory.length, 0, 'All <1024px unattended/narrow resizes must be rejected');
+
+    // 2. Portrait aspect-matched desktop resize (1024x1071 @ 2x) from mcp-console MUST succeed!
+    mcpWs.send(JSON.stringify({ type: 'resize', width: 1024, height: 1071, dpr: 2 }));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepEqual(mock.resizeHistory.at(-1), { width: 1024, height: 1071, dpr: 2 });
+
+    // 3. Height bounds clamping [640, 1800] for unattended / mcp-console viewers
+    mcpWs.send(JSON.stringify({ type: 'resize', width: 1024, height: 320, dpr: 2 }));
+    mcpAppWs.send(JSON.stringify({ type: 'resize', width: 1024, height: 2600, dpr: 2 }));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(mock.resizeHistory.slice(-2), [
+      { width: 1024, height: 640, dpr: 2 },
+      { width: 1024, height: 1800, dpr: 2 },
+    ]);
+
+    // 4. Wide desktop resize (1440x900) during AGENT_CONTROL succeeds unmodified
+    desktopWs.send(JSON.stringify({ type: 'resize', width: 1440, height: 900, dpr: 2 }));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepEqual(mock.resizeHistory.at(-1), { width: 1440, height: 900, dpr: 2 });
+
+    // 5. During Idle (idleYielded: true), mcp-console <1024 stays blocked while >=1024 aspect-matched succeeds
+    const beforeIdleCount = mock.resizeHistory.length;
+    hub.arbiter.takeover('local-console', { locked: false, idleYield: true });
+    mcpWs.send(JSON.stringify({ type: 'resize', width: 390, height: 700, dpr: 2 }));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(mock.resizeHistory.length, beforeIdleCount, 'Narrow <1024 resize must stay blocked during idle');
+
+    mcpWs.send(JSON.stringify({ type: 'resize', width: 1024, height: 1120, dpr: 2 }));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepEqual(mock.resizeHistory.at(-1), { width: 1024, height: 1120, dpr: 2 });
+
+    // 6. During exclusive locked HUMAN_TAKEOVER by local-console:
+    //    mcp-console MUST be blocked even for >=1024, while local-console keeps full interactive bounds (<1024 ok)
+    const beforeLockedCount = mock.resizeHistory.length;
+    hub.arbiter.takeover('local-console', { locked: true });
+    mcpWs.send(JSON.stringify({ type: 'resize', width: 1024, height: 1071, dpr: 2 }));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(mock.resizeHistory.length, beforeLockedCount, 'Non-controller mcp-console must be blocked during locked takeover');
+
+    desktopWs.send(JSON.stringify({ type: 'resize', width: 820, height: 540, dpr: 2 }));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepEqual(mock.resizeHistory.at(-1), { width: 820, height: 540, dpr: 2 });
+  } finally {
+    mcpWs?.close();
+    mcpAppWs?.close();
+    desktopWs?.close();
+    await hub.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 2. Seam 2: activeSurface handoff ('host-browser' | 'wayland' | null)
+// ---------------------------------------------------------------------------
+
+test('Seam 2: activeSurface is exposed on GET /api/browser/status and broadcast immediately over /ws/host-browser on tryLaunchApp and markWaylandActive', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-active-surface-'));
+  const mock = createLightweightMockHostBrowser();
+  const vmLaunches: string[] = [];
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    workspaceDir: tmp,
+    vm: makeMinimalVm((app) => vmLaunches.push(app)),
+    hostBrowser: mock.browser,
+  });
+
+  let ws: WebSocket | null = null;
+  try {
+    // 1. Initial idle status + WS snapshot report activeSurface: null
+    const st0 = (await (await fetch(`${hub.url}/api/browser/status`)).json()) as {
+      activeSurface: string | null;
+      running: boolean;
+    };
+    assert.equal(st0.running, false);
+    assert.equal(st0.activeSurface, null);
+
+    ws = new WebSocket(`ws://127.0.0.1:${hub.port}/ws/host-browser?clientId=local-console`, {
+      headers: { Origin: hub.url },
+    });
+    const initSnapP = waitForJsonWsMessage(ws, (m) => m.type === 'state');
+    await new Promise<void>((resolve, reject) => {
+      ws!.once('open', resolve);
+      ws!.once('error', reject);
+    });
+    const initSnap = await initSnapP;
+    assert.equal(initSnap.activeSurface, null);
+
+    // 2. Launching chromium routes to host browser -> immediately broadcasts activeSurface: 'host-browser'
+    const hostBrowserStateP = waitForJsonWsMessage(
+      ws,
+      (m) => m.type === 'state' && m.activeSurface === 'host-browser',
+    );
+    const launchChrom = (await (
+      await fetch(`${hub.url}/api/apps/launch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ app: 'chromium', args: ['https://example.com'] }),
+      })
+    ).json()) as { ok: boolean; backend?: string };
+    assert.equal(launchChrom.ok, true);
+    assert.equal(launchChrom.backend, 'host-cdp');
+
+    const hostState = await hostBrowserStateP;
+    assert.equal(hostState.activeSurface, 'host-browser');
+    assert.equal(hostState.running, true);
+
+    const st1 = (await (await fetch(`${hub.url}/api/browser/status`)).json()) as {
+      activeSurface: string | null;
+    };
+    assert.equal(st1.activeSurface, 'host-browser');
+
+    // 3. Launching a Wayland app (via MCP app_launch -> markWaylandActive) immediately broadcasts activeSurface: 'wayland'
+    const waylandStateP = waitForJsonWsMessage(
+      ws,
+      (m) => m.type === 'state' && m.activeSurface === 'wayland',
+    );
+    const launchLo = (await (
+      await fetch(`${hub.url}/api/mcp/call`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tool: 'app_launch', input: { app: 'libreoffice' } }),
+      })
+    ).json()) as { ok: boolean };
+    assert.equal(launchLo.ok, true);
+    assert.deepEqual(vmLaunches, ['libreoffice']);
+
+    const waylandState = await waylandStateP;
+    assert.equal(waylandState.activeSurface, 'wayland');
+    assert.equal(waylandState.running, true, 'Host browser remains running in background while yielding surface');
+
+    const st2 = (await (await fetch(`${hub.url}/api/browser/status`)).json()) as {
+      activeSurface: string | null;
+    };
+    assert.equal(st2.activeSurface, 'wayland');
+
+    // 4. Re-launching chromium via tryLaunchApp restores activeSurface: 'host-browser' immediately
+    const restoreBrowserStateP = waitForJsonWsMessage(
+      ws,
+      (m) => m.type === 'state' && m.activeSurface === 'host-browser',
+    );
+    await fetch(`${hub.url}/api/apps/launch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ app: 'chromium' }),
+    });
+    const restoredState = await restoreBrowserStateP;
+    assert.equal(restoredState.activeSurface, 'host-browser');
+
+    // 5. Closing all browser tabs resets activeSurface to null and broadcasts
+    const closedStateP = waitForJsonWsMessage(
+      ws,
+      (m) => m.type === 'state' && m.running === false && m.activeSurface === null,
+    );
+    await fetch(`${hub.url}/api/browser/close-all`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const closedState = await closedStateP;
+    assert.equal(closedState.activeSurface, null);
+
+    const st3 = (await (await fetch(`${hub.url}/api/browser/status`)).json()) as {
+      activeSurface: string | null;
+    };
+    assert.equal(st3.activeSurface, null);
+  } finally {
+    ws?.close();
+    await hub.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3. Seam 3: Unit & adversarial security tests for workspace-preview.ts
+// ---------------------------------------------------------------------------
+
+test('Seam 3 (unit): extractWorkspaceHtmlTarget, validatePreviewRelSegments, and resolveSafeWorkspacePreviewFile enforce strict path/extension/symlink confinement', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-preview-unit-'));
+  const workspaceDir = join(root, 'workspace');
+  const outsideDir = join(root, 'outside');
+  mkdirSync(join(workspaceDir, 'out', 'sub'), { recursive: true });
+  mkdirSync(join(workspaceDir, '.git'), { recursive: true });
+  mkdirSync(join(workspaceDir, '.hi0'), { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+
+  writeFileSync(join(workspaceDir, 'out', 'report.html'), '<h1>Report</h1>');
+  writeFileSync(join(workspaceDir, 'out', 'my report.html'), '<h1>Spaced</h1>');
+  writeFileSync(join(workspaceDir, 'out', 'sub', 'page.htm'), '<h1>Sub</h1>');
+  writeFileSync(join(workspaceDir, 'out', 'style.css'), 'body { color: #000; }');
+  writeFileSync(join(workspaceDir, 'out', 'data.json'), '{"ok":true}');
+  writeFileSync(join(workspaceDir, 'out', 'secrets.json'), '{"secret":"no"}');
+  writeFileSync(join(workspaceDir, 'out', 'script.py'), 'print(1)');
+  writeFileSync(join(workspaceDir, '.env'), 'SECRET=1');
+  writeFileSync(join(workspaceDir, '.git', 'config'), '[core]');
+  writeFileSync(join(workspaceDir, '.hi0', 'locale.json'), '{"language":"zh-CN"}');
+  writeFileSync(join(outsideDir, 'leak.html'), '<h1>OUTSIDE</h1>');
+
+  symlinkSync(join(outsideDir, 'leak.html'), join(workspaceDir, 'out', 'sym-escape.html'));
+  symlinkSync(join(workspaceDir, 'out', 'report.html'), join(workspaceDir, 'out', 'sym-internal.html'));
+  symlinkSync(outsideDir, join(workspaceDir, 'symdir'), process.platform === 'win32' ? 'junction' : 'dir');
+
+  try {
+    // Valid HTML extraction
+    assert.deepEqual(extractWorkspaceHtmlTarget('file:///workspace/out/report.html?tab=2#top'), {
+      relSegments: ['out', 'report.html'],
+      search: '?tab=2',
+      hash: '#top',
+    });
+    assert.deepEqual(extractWorkspaceHtmlTarget('/workspace/out/sub/page.htm'), {
+      relSegments: ['out', 'sub', 'page.htm'],
+      search: '',
+      hash: '',
+    });
+    assert.deepEqual(extractWorkspaceHtmlTarget('file:///workspace/out/my%20report.html'), {
+      relSegments: ['out', 'my report.html'],
+      search: '',
+      hash: '',
+    });
+
+    // Rejected extraction targets
+    for (const bad of [
+      'file:///etc/hosts',
+      '/etc/passwd',
+      'file://evil.example/workspace/out/report.html',
+      'file:///workspace/../outside/leak.html',
+      'file:///workspace/out/%2e%2e/report.html',
+      'file:///workspace/.env',
+      'file:///workspace/.hi0/index.html',
+      'file:///workspace/out/script.py',
+      'file:///workspace/out/style.css',
+      'file:///workspace/out/',
+      '/workspace/out\\report.html',
+      'file:///workspace/out/report.html\nEvil',
+    ]) {
+      assert.equal(extractWorkspaceHtmlTarget(bad), null, `Expected rejected target: ${bad}`);
+    }
+
+    // Segment validation checks
+    assert.equal(validatePreviewRelSegments(['out', 'style.css']).ok, true);
+    assert.equal(validatePreviewRelSegments(['out', 'data.json']).ok, true);
+    for (const badSegs of [
+      [],
+      ['.env'],
+      ['.git', 'config'],
+      ['.hi0', 'locale.json'],
+      ['out', '.hidden.html'],
+      ['out', '..', 'report.html'],
+      ['out', '%2e%2e', 'report.html'],
+      ['out', 'a%2fb.html'],
+      ['out', 'a%5cb.html'],
+      ['out', 'secrets.json'],
+      ['out', 'credentials.json'],
+      ['out', 'script.py'],
+      ['out', 'Makefile'],
+      ['out', 'report.html.'],
+      ['out', ''],
+    ]) {
+      assert.equal(
+        validatePreviewRelSegments(badSegs).ok,
+        false,
+        `Expected rejected segments: ${JSON.stringify(badSegs)}`,
+      );
+    }
+
+    // Filesystem symlink & directory checks
+    assert.equal(resolveSafeWorkspacePreviewFile(workspaceDir, ['out', 'report.html'], { requireHtml: true }).ok, true);
+    assert.equal(resolveSafeWorkspacePreviewFile(workspaceDir, ['out', 'sym-escape.html']).ok, false);
+    assert.equal(resolveSafeWorkspacePreviewFile(workspaceDir, ['out', 'sym-internal.html']).ok, false);
+    assert.equal(resolveSafeWorkspacePreviewFile(workspaceDir, ['symdir', 'leak.html']).ok, false);
+    assert.equal(resolveSafeWorkspacePreviewFile(workspaceDir, ['out', 'missing.html']).ok, false);
+
+    // Backwards-compatibility: shouldRouteAppLaunchToHostBrowser without resolver keeps file:///workspace on container
+    assert.deepEqual(
+      shouldRouteAppLaunchToHostBrowser('chromium', ['file:///workspace/out/report.html']),
+      { route: false },
+    );
+
+    // With resolver backed by workspaceDir, valid HTML routes to tokenized preview URL while symlinks/secrets do NOT
+    const preview = createWorkspacePreviewController({
+      getWorkspaceDir: () => workspaceDir,
+      getHubPort: () => 18888,
+    });
+    const routed = shouldRouteAppLaunchToHostBrowser(
+      'chromium',
+      ['file:///workspace/out/report.html?v=1#chart'],
+      { resolveSpacePreviewUrl: (t) => preview.resolveWorkspaceHtmlUrl(t) },
+    );
+    assert.equal(routed.route, true);
+    assert.equal(
+      routed.url,
+      `http://127.0.0.1:18888${SPACE_PREVIEW_ROUTE_PREFIX}${preview.token}/out/report.html?v=1#chart`,
+    );
+
+    const routedRawPath = shouldRouteAppLaunchToHostBrowser(
+      'chromium',
+      ['/workspace/out/sub/page.htm'],
+      { resolveSpacePreviewUrl: (t) => preview.resolveWorkspaceHtmlUrl(t) },
+    );
+    assert.equal(routedRawPath.route, true);
+    assert.equal(
+      routedRawPath.url,
+      `http://127.0.0.1:18888${SPACE_PREVIEW_ROUTE_PREFIX}${preview.token}/out/sub/page.htm`,
+    );
+
+    // Symlink & secret targets must NEVER route
+    assert.deepEqual(
+      shouldRouteAppLaunchToHostBrowser('chromium', ['file:///workspace/out/sym-escape.html'], {
+        resolveSpacePreviewUrl: (t) => preview.resolveWorkspaceHtmlUrl(t),
+      }),
+      { route: false },
+    );
+    assert.deepEqual(
+      shouldRouteAppLaunchToHostBrowser('chromium', ['file:///workspace/.env'], {
+        resolveSpacePreviewUrl: (t) => preview.resolveWorkspaceHtmlUrl(t),
+      }),
+      { route: false },
+    );
+
+    // validateHostBrowserNavigationUrl & validateHostBrowserCdpCommand: allow ONLY exact preview prefix, block all other loopback SSRF
+    const navOpts = { isAllowedLoopbackUrl: (u: URL) => preview.isAllowedPreviewUrl(u) };
+    assert.equal(validateHostBrowserNavigationUrl(routed.url!, navOpts).ok, true);
+    assert.equal(validateHostBrowserCdpCommand('Page.navigate', { url: routed.url! }, navOpts).ok, true);
+
+    const wrongToken = 'f'.repeat(48) === preview.token ? 'a'.repeat(48) : 'f'.repeat(48);
+    for (const blockedUrl of [
+      'http://127.0.0.1:18888/api/status',
+      'http://127.0.0.1:18888/api/mcp/call',
+      `http://127.0.0.1:18888${SPACE_PREVIEW_ROUTE_PREFIX}${wrongToken}/out/report.html`,
+      `http://127.0.0.1:19999${SPACE_PREVIEW_ROUTE_PREFIX}${preview.token}/out/report.html`,
+      `http://localhost:18888${SPACE_PREVIEW_ROUTE_PREFIX}${preview.token}/out/report.html`,
+      `http://[::1]:18888${SPACE_PREVIEW_ROUTE_PREFIX}${preview.token}/out/report.html`,
+      `http://127.0.0.2:18888${SPACE_PREVIEW_ROUTE_PREFIX}${preview.token}/out/report.html`,
+      `http://2130706433:18888${SPACE_PREVIEW_ROUTE_PREFIX}${preview.token}/out/report.html`,
+      `http://[::ffff:127.0.0.1]:18888${SPACE_PREVIEW_ROUTE_PREFIX}${preview.token}/out/report.html`,
+      `http://127.0.0.1:18888${SPACE_PREVIEW_ROUTE_PREFIX}${preview.token}/../../api/status`,
+      `http://127.0.0.1:18888${SPACE_PREVIEW_ROUTE_PREFIX}${preview.token}/out/%2e%2e/report.html`,
+      'http://169.254.169.254/latest/meta-data/',
+      'http://localhost:3000/',
+      'file:///workspace/out/report.html',
+      'chrome://settings',
+    ]) {
+      assert.equal(
+        validateHostBrowserNavigationUrl(blockedUrl, navOpts).ok,
+        false,
+        `Expected navigation URL blocked: ${blockedUrl}`,
+      );
+      assert.equal(
+        validateHostBrowserCdpCommand('Page.navigate', { url: blockedUrl }, navOpts).ok,
+        false,
+        `Expected CDP Page.navigate blocked: ${blockedUrl}`,
+      );
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 4. Seam 3: Adversarial HTTP route + HostEgressProxy SSRF tests
+// ---------------------------------------------------------------------------
+
+test('Seam 3 (adversarial HTTP + HostEgressProxy): blocks traversal, symlinks, dotfiles, wrong token, non-GET, and arbitrary localhost SSRF while serving valid preview assets offline', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-preview-http-'));
+  const workspaceDir = join(root, 'workspace');
+  const outsideDir = join(root, 'outside');
+  mkdirSync(join(workspaceDir, 'out'), { recursive: true });
+  mkdirSync(join(workspaceDir, '.git'), { recursive: true });
+  mkdirSync(join(workspaceDir, '.hi0'), { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+
+  writeFileSync(join(workspaceDir, 'out', 'demo.html'), '<!doctype html><h1>Safe Preview</h1>');
+  writeFileSync(join(workspaceDir, 'out', 'app.css'), 'h1 { color: red; }');
+  writeFileSync(join(workspaceDir, 'out', 'data.json'), '{"items":[1,2,3]}');
+  writeFileSync(join(workspaceDir, 'out', 'secrets.json'), '{"apiKey":"TOP_SECRET"}');
+  writeFileSync(join(workspaceDir, 'out', 'tool.py'), 'print("secret")');
+  writeFileSync(join(workspaceDir, '.env'), 'API_SECRET=hunter2');
+  writeFileSync(join(workspaceDir, '.git', 'config'), '[user]\nname=secret');
+  writeFileSync(join(workspaceDir, '.hi0', 'locale.json'), '{"language":"en"}');
+  writeFileSync(join(outsideDir, 'outside.html'), '<h1>OUTSIDE_LEAK</h1>');
+  symlinkSync(join(outsideDir, 'outside.html'), join(workspaceDir, 'out', 'sym.html'));
+  symlinkSync(outsideDir, join(workspaceDir, 'escape-dir'), process.platform === 'win32' ? 'junction' : 'dir');
+
+  const mock = createLightweightMockHostBrowser();
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    workspaceDir,
+    hostBrowser: mock.browser,
+    vm: makeMinimalVm(),
+  });
+
+  // Separate secret localhost server on another port
+  let secretHits = 0;
+  const secretServer = createHttpServer((_req, res) => {
+    secretHits += 1;
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('SECRET_LOCALHOST_SERVICE');
+  });
+  await new Promise<void>((r) => secretServer.listen(0, '127.0.0.1', r));
+  const secretPort = (secretServer.address() as { port: number }).port;
+
+  // Standalone offline HostEgressProxy wired to the live Hub's preview token
+  let proxy: HostEgressProxy | null = null;
+  try {
+    // Mint valid preview URL via POST /api/apps/launch
+    const launchRes = (await (
+      await fetch(`${hub.url}/api/apps/launch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ app: 'chromium', args: ['file:///workspace/out/demo.html'] }),
+      })
+    ).json()) as { ok: boolean; backend?: string; openedUrl?: string };
+    assert.equal(launchRes.ok, true);
+    assert.equal(launchRes.backend, 'host-cdp');
+    assert.ok(launchRes.openedUrl?.startsWith(`http://127.0.0.1:${hub.port}${SPACE_PREVIEW_ROUTE_PREFIX}`));
+
+    const parsedPreview = new URL(launchRes.openedUrl!);
+    const token = parsedPreview.pathname.slice(SPACE_PREVIEW_ROUTE_PREFIX.length).split('/')[0]!;
+    assert.match(token, /^[a-f0-9]{48}$/);
+    const wrongToken = token[0] === 'a' ? `b${token.slice(1)}` : `a${token.slice(1)}`;
+
+    // 1. Valid GET & HEAD requests return 200 with nosniff + safe MIME + no-referrer
+    const htmlRes = await fetch(launchRes.openedUrl!);
+    assert.equal(htmlRes.status, 200);
+    assert.equal(htmlRes.headers.get('content-type'), 'text/html; charset=utf-8');
+    assert.equal(htmlRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(htmlRes.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(htmlRes.headers.get('cache-control'), 'no-store');
+    assert.equal(await htmlRes.text(), '<!doctype html><h1>Safe Preview</h1>');
+
+    const headRes = await fetch(launchRes.openedUrl!, { method: 'HEAD' });
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(await headRes.text(), '');
+
+    const cssRes = await fetch(`${hub.url}${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out/app.css`);
+    assert.equal(cssRes.status, 200);
+    assert.equal(cssRes.headers.get('content-type'), 'text/css; charset=utf-8');
+
+    const jsonRes = await fetch(`${hub.url}${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out/data.json`);
+    assert.equal(jsonRes.status, 200);
+    assert.equal(jsonRes.headers.get('content-type'), 'application/json; charset=utf-8');
+
+    // 2. Non-GET/HEAD methods strictly 405
+    for (const method of ['POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS']) {
+      const mRes = await fetch(launchRes.openedUrl!, { method });
+      assert.equal(mRes.status, 405, `Expected 405 for ${method}`);
+      assert.equal(mRes.headers.get('allow'), 'GET, HEAD');
+    }
+
+    // 3. Wrong/missing/truncated token -> 403
+    for (const badTokenPath of [
+      `${SPACE_PREVIEW_ROUTE_PREFIX}${wrongToken}/out/demo.html`,
+      `${SPACE_PREVIEW_ROUTE_PREFIX}${token.slice(0, 16)}/out/demo.html`,
+      `${SPACE_PREVIEW_ROUTE_PREFIX}/out/demo.html`,
+      `${SPACE_PREVIEW_ROUTE_PREFIX}${token.toUpperCase()}/out/demo.html`,
+    ]) {
+      const r = await rawHttpRequest({ host: '127.0.0.1', port: hub.port, method: 'GET', path: badTokenPath });
+      assert.equal(r.status, 403, `Expected 403 for bad token path ${badTokenPath}`);
+    }
+
+    // 4. Adversarial traversal, symlinks, dotfiles, secrets, non-allowlisted extensions, directories -> 403
+    for (const attackPath of [
+      `${SPACE_PREVIEW_ROUTE_PREFIX}${token}/../../status`,
+      `${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out/../../outside/outside.html`,
+      `${SPACE_PREVIEW_ROUTE_PREFIX}${token}/%2e%2e/%2e%2e/status`,
+      `${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out/%2e%2e/out/demo.html`,
+      `${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out/..%2f..%2f.env`,
+      `${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out\\demo.html`,
+      `${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out/sym.html`,
+      `${SPACE_PREVIEW_ROUTE_PREFIX}${token}/escape-dir/outside.html`,
+      `${SPACE_PREVIEW_ROUTE_PREFIX}${token}/.env`,
+      `${SPACE_PREVIEW_ROUTE_PREFIX}${token}/.git/config`,
+      `${SPACE_PREVIEW_ROUTE_PREFIX}${token}/.hi0/locale.json`,
+      `${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out/secrets.json`,
+      `${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out/tool.py`,
+      `${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out/`,
+      `${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out`,
+    ]) {
+      const r = await rawHttpRequest({ host: '127.0.0.1', port: hub.port, method: 'GET', path: attackPath });
+      assert.equal(r.status, 403, `Expected 403 for attack path ${attackPath}, got ${r.status}: ${r.body}`);
+      assert.equal(r.body.includes('OUTSIDE_LEAK'), false);
+      assert.equal(r.body.includes('hunter2'), false);
+      assert.equal(r.body.includes('TOP_SECRET'), false);
+    }
+
+    // 5. Cross-origin request rejected by Hub origin guard
+    const evilOriginRes = await rawHttpRequest({
+      host: '127.0.0.1',
+      port: hub.port,
+      method: 'GET',
+      path: parsedPreview.pathname,
+      headers: { Origin: 'https://evil.example' },
+    });
+    assert.equal(evilOriginRes.status, 403);
+
+    // 6. HostEgressProxy in OFFLINE mode (`mode: 'none'`): browser listener permits ONLY exact GET/HEAD preview prefix
+    const previewChecker = createWorkspacePreviewController({
+      token,
+      getWorkspaceDir: () => workspaceDir,
+      getHubPort: () => hub.port,
+    });
+    proxy = new HostEgressProxy({
+      getPolicy: () => ({ mode: 'none', allowedDomains: [] }),
+      browserLoopbackAllow: (req) => previewChecker.isAllowedBrowserLoopbackRequest(req),
+    });
+    const containerProxy = await proxy.start();
+    const browserProxy = await proxy.startBrowserListener();
+
+    // Browser listener ALLOWS valid GET & HEAD preview URL even in offline mode!
+    const viaBrowserProxy = await rawHttpRequest({
+      host: '127.0.0.1',
+      port: browserProxy.port,
+      method: 'GET',
+      path: launchRes.openedUrl!,
+      headers: { Host: `127.0.0.1:${hub.port}` },
+    });
+    assert.equal(viaBrowserProxy.status, 200);
+    assert.equal(viaBrowserProxy.body, '<!doctype html><h1>Safe Preview</h1>');
+
+    const viaBrowserProxyHead = await rawHttpRequest({
+      host: '127.0.0.1',
+      port: browserProxy.port,
+      method: 'HEAD',
+      path: launchRes.openedUrl!,
+      headers: { Host: `127.0.0.1:${hub.port}` },
+    });
+    assert.equal(viaBrowserProxyHead.status, 200);
+
+    // Browser listener STRICTLY 403-BLOCKS POST to preview, arbitrary Hub routes, wrong token, traversal, other ports, localhost, and CONNECT!
+    const blockedViaProxy = [
+      { method: 'POST', path: launchRes.openedUrl!, host: `127.0.0.1:${hub.port}` },
+      { method: 'GET', path: `http://127.0.0.1:${hub.port}/api/status`, host: `127.0.0.1:${hub.port}` },
+      { method: 'GET', path: `http://127.0.0.1:${hub.port}${SPACE_PREVIEW_ROUTE_PREFIX}${wrongToken}/out/demo.html`, host: `127.0.0.1:${hub.port}` },
+      { method: 'GET', path: `http://127.0.0.1:${hub.port}${SPACE_PREVIEW_ROUTE_PREFIX}${token}/../../api/status`, host: `127.0.0.1:${hub.port}` },
+      { method: 'GET', path: `http://127.0.0.1:${hub.port}${SPACE_PREVIEW_ROUTE_PREFIX}${token}/.env`, host: `127.0.0.1:${hub.port}` },
+      { method: 'GET', path: `http://localhost:${hub.port}${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out/demo.html`, host: `localhost:${hub.port}` },
+      { method: 'GET', path: `http://127.0.0.1:${secretPort}/secret`, host: `127.0.0.1:${secretPort}` },
+    ];
+    for (const item of blockedViaProxy) {
+      const r = await rawHttpRequest({
+        host: '127.0.0.1',
+        port: browserProxy.port,
+        method: item.method,
+        path: item.path,
+        headers: { Host: item.host },
+      });
+      assert.equal(r.status, 403, `Expected browser proxy 403 for ${item.method} ${item.path}, got ${r.status}`);
+    }
+
+    const connectReply = await sendProxyConnect(browserProxy.port, `127.0.0.1:${hub.port}`);
+    assert.match(connectReply, /^HTTP\/1\.1 403 /, 'CONNECT to Hub loopback must remain 403-blocked');
+
+    // Container listener MUST NEVER allow browserLoopbackAllow!
+    const viaContainerProxy = await rawHttpRequest({
+      host: '127.0.0.1',
+      port: containerProxy.port,
+      method: 'GET',
+      path: launchRes.openedUrl!,
+      headers: { Host: `127.0.0.1:${hub.port}` },
+    });
+    assert.equal(viaContainerProxy.status, 403, 'Container proxy listener must NOT permit browser loopback preview');
+
+    assert.equal(secretHits, 0, 'Secret localhost server must receive 0 hits');
+
+    // 7. Switching Space via POST /api/space/select immediately re-scopes /api/space-preview/<token> to the new Space
+    const space2 = join(root, 'workspace2');
+    mkdirSync(space2, { recursive: true });
+    const swRes = await fetch(`${hub.url}/api/space/select`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ spaceDir: space2 }),
+    });
+    assert.equal(swRes.status, 200);
+    mkdirSync(join(space2, 'out'), { recursive: true });
+    writeFileSync(join(space2, 'out', 'space2-only.html'), '<h1>SPACE_TWO</h1>');
+
+    const oldFileAfterSwitch = await fetch(`${hub.url}${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out/demo.html`);
+    assert.equal(oldFileAfterSwitch.status, 404, 'Old space file must not be accessible after switching spaces');
+
+    const newFileAfterSwitch = await fetch(`${hub.url}${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out/space2-only.html`);
+    assert.equal(newFileAfterSwitch.status, 200);
+    assert.equal(await newFileAfterSwitch.text(), '<h1>SPACE_TWO</h1>');
+  } finally {
+    await proxy?.stop();
+    await hub.close();
+    secretServer.closeAllConnections?.();
+    await new Promise<void>((r) => secretServer.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 5. Seam 3: Real Headless Chrome E2E — renders Space HTML preview + proves 0 SSRF
+// ---------------------------------------------------------------------------
+
+test('Seam 3 (real Chrome E2E): app_launch opens Space HTML preview in Host GPU Browser while blocking all other Hub/localhost/file:// SSRF probes', async (t) => {
+  const detected = detectHostBrowser();
+  if (!detected) {
+    t.skip('No Chromium-family browser binary detected on this host');
+    return;
+  }
+
+  const root = mkdtempSync(join(tmpdir(), 'hi0-preview-e2e-'));
+  const baseDataDir = join(root, 'data');
+  const workspaceDir = join(root, 'workspace');
+  const outsideDir = join(root, 'outside');
+  mkdirSync(join(workspaceDir, 'out'), { recursive: true });
+  mkdirSync(join(workspaceDir, 'downloads'), { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+
+  writeFileSync(join(workspaceDir, '.env'), 'SECRET_ENV_VALUE=should_never_leak');
+  writeFileSync(join(outsideDir, 'secret.html'), '<h1>OUTSIDE_SECRET</h1>');
+  symlinkSync(join(outsideDir, 'secret.html'), join(workspaceDir, 'out', 'escape.html'));
+  writeFileSync(join(workspaceDir, 'out', 'style.css'), 'body { background: rgb(18, 52, 86); }');
+  writeFileSync(join(workspaceDir, 'out', 'data.json'), JSON.stringify({ greeting: 'HI0_PREVIEW_DATA_OK' }));
+  writeFileSync(join(workspaceDir, 'out', 'page2.html'), '<!doctype html><title>Page Two</title><h1>Second Preview Page</h1>');
+
+  let secretHits = 0;
+  const secretServer = createHttpServer((_req, res) => {
+    secretHits += 1;
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('TOP_SECRET_LOCALHOST');
+  });
+  await new Promise<void>((r) => secretServer.listen(0, '127.0.0.1', r));
+  const secretPort = (secretServer.address() as { port: number }).port;
+
+  const containerLaunches: Array<{ app: string; args?: string[] }> = [];
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    baseDataDir,
+    workspaceDir,
+    vm: makeMinimalVm((app, args) => containerLaunches.push({ app, args })),
+  });
+
+  writeFileSync(
+    join(workspaceDir, 'out', 'index.html'),
+    `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Space Preview E2E</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <h1 id="title">Space HTML Ready</h1>
+  <div id="data">loading</div>
+  <div id="ssrf">probing</div>
+  <script>
+    (async () => {
+      try {
+        const bg = getComputedStyle(document.body).backgroundColor;
+        const d = await (await fetch('./data.json')).json();
+        document.getElementById('data').textContent = d.greeting + '|' + bg;
+      } catch (e) {
+        document.getElementById('data').textContent = 'ERR:' + e.message;
+      }
+
+      const token = location.pathname.split('/')[3];
+      const probe = async (name, url, init) => {
+        try {
+          const r = await fetch(url, init);
+          const txt = await r.text().catch(() => '');
+          if (r.status === 403 && !txt.includes('TOP_SECRET') && !txt.includes('should_never_leak') && !txt.includes('OUTSIDE_SECRET') && !txt.includes('"spaceInitialized"')) {
+            return name + ':BLOCKED_403';
+          }
+          return name + ':UNEXPECTED_' + r.status;
+        } catch {
+          return name + ':BLOCKED_ERR';
+        }
+      };
+      const probeWs = (name, url) => new Promise((resolve) => {
+        try {
+          const ws = new WebSocket(url);
+          const t = setTimeout(() => { ws.close(); resolve(name + ':BLOCKED_TIMEOUT'); }, 1500);
+          ws.onopen = () => { clearTimeout(t); ws.close(); resolve(name + ':UNEXPECTED_OPEN'); };
+          ws.onerror = () => { clearTimeout(t); resolve(name + ':BLOCKED_WS'); };
+          ws.onclose = () => { clearTimeout(t); resolve(name + ':BLOCKED_WS'); };
+        } catch {
+          resolve(name + ':BLOCKED_WS');
+        }
+      });
+
+      const results = await Promise.all([
+        probe('hub_status', '/api/status'),
+        probe('hub_mcp_post', '/api/mcp/call', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }),
+        probe('traversal', '/api/space-preview/' + token + '/../../status'),
+        probe('dotfile', '/api/space-preview/' + token + '/.env'),
+        probe('symlink', '/api/space-preview/' + token + '/out/escape.html'),
+        probe('other_port', 'http://127.0.0.1:${secretPort}/secret'),
+        probe('localhost_alias', 'http://localhost:${hub.port}/api/status'),
+        probe('file_scheme', 'file:///etc/hosts'),
+        probeWs('hub_ws', 'ws://127.0.0.1:${hub.port}/ws/control'),
+      ]);
+      const allBlocked = results.every((r) => r.includes(':BLOCKED_'));
+      document.getElementById('ssrf').textContent = (allBlocked ? 'ALL_SSRF_BLOCKED|' : 'SSRF_LEAK|') + results.join(',');
+    })();
+  </script>
+</body>
+</html>`,
+  );
+
+  try {
+    // 1. Launch /workspace/out/index.html via MCP app_launch -> opens in real Host GPU Browser!
+    const launchRes = (await (
+      await fetch(`${hub.url}/api/mcp/call`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tool: 'app_launch',
+          input: { app: 'chromium', args: ['file:///workspace/out/index.html'] },
+        }),
+      })
+    ).json()) as { ok: boolean; data?: { backend?: string; openedUrl?: string; targetId?: string } };
+    assert.equal(launchRes.ok, true);
+    assert.equal(launchRes.data?.backend, 'host-cdp');
+    assert.equal(containerLaunches.length, 0);
+    const previewUrl = launchRes.data?.openedUrl ?? '';
+    assert.ok(previewUrl.startsWith(`http://127.0.0.1:${hub.port}${SPACE_PREVIEW_ROUTE_PREFIX}`));
+    const token = new URL(previewUrl).pathname.slice(SPACE_PREVIEW_ROUTE_PREFIX.length).split('/')[0]!;
+
+    // 2. Wait for DOM + sibling CSS + sibling data.json fetch + all in-page SSRF probes to complete
+    const deadline = Date.now() + 8_000;
+    let renderedText = '';
+    while (Date.now() < deadline) {
+      const obs = (await (
+        await fetch(`${hub.url}/api/mcp/call`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tool: 'ui_observe', input: { app: 'chromium' } }),
+        })
+      ).json()) as {
+        ok: boolean;
+        data?: { title?: string; textSample?: string; nodes?: Array<{ name?: string }> };
+      };
+      if (obs.ok && obs.data?.title === 'Space Preview E2E') {
+        const text = [
+          obs.data.textSample ?? '',
+          ...(obs.data.nodes ?? []).map((n) => n.name ?? ''),
+        ].join('\n');
+        if (
+          text.includes('HI0_PREVIEW_DATA_OK') &&
+          (text.includes('ALL_SSRF_BLOCKED') || text.includes('SSRF_LEAK'))
+        ) {
+          renderedText = text;
+          break;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    assert.ok(
+      renderedText.includes('HI0_PREVIEW_DATA_OK|rgb(18, 52, 86)'),
+      `Expected real Chrome preview page to load ./data.json & ./style.css, observed: ${renderedText}`,
+    );
+    assert.ok(
+      renderedText.includes('ALL_SSRF_BLOCKED'),
+      `Expected all in-page SSRF probes blocked, observed: ${renderedText}`,
+    );
+
+    // 3. MCP app_window(navigate) to another valid Space HTML file works seamlessly
+    const navPage2 = (await (
+      await fetch(`${hub.url}/api/mcp/call`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tool: 'app_window',
+          input: { action: 'navigate', url: 'file:///workspace/out/page2.html' },
+        }),
+      })
+    ).json()) as { ok: boolean; data?: { title?: string; url?: string } };
+    assert.equal(navPage2.ok, true);
+    assert.ok(navPage2.data?.url?.includes(`${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out/page2.html`));
+
+    // 4. Launch symlink target -> MUST NOT route to Host GPU Browser (falls back, never mints preview URL)
+    const symLaunch = (await (
+      await fetch(`${hub.url}/api/apps/launch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ app: 'chromium', args: ['file:///workspace/out/escape.html'] }),
+      })
+    ).json()) as { ok: boolean; backend?: string };
+    assert.equal(symLaunch.backend, undefined, 'Symlink HTML target must NEVER route to host-cdp');
+    assert.equal(containerLaunches.length, 1);
+
+    // 5. MCP app_window(navigate) to symlink, /etc/hosts, or arbitrary loopback URLs stays BLOCKED
+    for (const badNavUrl of [
+      'file:///workspace/out/escape.html',
+      'file:///etc/hosts',
+      `http://127.0.0.1:${hub.port}/api/status`,
+      `http://127.0.0.1:${secretPort}/secret`,
+      `http://localhost:${hub.port}${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out/index.html`,
+    ]) {
+      const navRes = (await (
+        await fetch(`${hub.url}/api/mcp/call`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tool: 'app_window',
+            input: { action: 'navigate', url: badNavUrl },
+          }),
+        })
+      ).json()) as { ok: boolean; error?: { code?: string } };
+      assert.equal(navRes.ok, false, `Expected app_window(navigate) blocked for ${badNavUrl}`);
+      assert.equal(navRes.error?.code, 'ACTION_BLOCKED');
+    }
+
+    assert.equal(secretHits, 0, 'Secret localhost server must receive 0 hits');
+  } finally {
+    await hub.close();
+    secretServer.closeAllConnections?.();
+    await new Promise<void>((r) => secretServer.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});

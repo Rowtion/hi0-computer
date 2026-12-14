@@ -834,6 +834,22 @@ export function createMcpRuntime(options: {
     return true;
   }
 
+  async function resolveNavigationUrlForCdp(
+    rawUrl: string,
+    cdpPort?: number,
+    targetId?: string,
+  ): Promise<string> {
+    const trimmed = rawUrl.trim();
+    if (!hostBrowser?.resolveSpacePreviewUrl) return trimmed;
+    const lower = trimmed.toLowerCase();
+    if (!lower.startsWith('file:') && !trimmed.startsWith('/workspace/')) {
+      return trimmed;
+    }
+    const useHost = await resolveUseHostBrowserForCdp(cdpPort, targetId);
+    if (!useHost) return trimmed;
+    return hostBrowser.resolveSpacePreviewUrl(trimmed) ?? trimmed;
+  }
+
   async function listCdpTargets(cdpPort?: number): Promise<CdpTarget[]> {
     if (cdpPort !== undefined) {
       return vm?.cdpTargets ? vm.cdpTargets(cdpPort) : [];
@@ -2400,10 +2416,11 @@ export function createMcpRuntime(options: {
           const effectivePort = reqCdpPort ?? cdpRoute.cdpPort;
           targetId = await resolveCdpTargetId(targetId, cdpRoute, { app, win: matchedWin });
           await focusWindowForCdpTarget(targetId, effectivePort, { windowId, app, win: matchedWin });
+          const effectiveUrl = await resolveNavigationUrlForCdp(url, effectivePort, targetId);
           const cdp = await requireCdp();
           const nav = await cdp<{ errorText?: string }>(
             'Page.navigate',
-            { url },
+            { url: effectiveUrl },
             targetId,
             effectivePort,
           );
@@ -2485,6 +2502,9 @@ export function createMcpRuntime(options: {
           }
           const resolvedActionWin =
             windowId || app ? findMatchingWindow({ windowId, app }) : undefined;
+          if (action !== 'close' && action !== 'minimize') {
+            hostBrowser?.markWaylandActive();
+          }
           const updated = await shadow.windowAction(
             { windowId: resolvedActionWin?.key ?? windowId, app },
             action,
@@ -3110,8 +3130,14 @@ export function createMcpRuntime(options: {
             app: reqApp,
             win: matchedWin,
           });
+          const effectiveUrl = await resolveNavigationUrlForCdp(url, cdpPort, targetId);
           const cdp = await requireCdp();
-          const nav = await cdp<{ errorText?: string }>('Page.navigate', { url }, targetId, cdpPort);
+          const nav = await cdp<{ errorText?: string }>(
+            'Page.navigate',
+            { url: effectiveUrl },
+            targetId,
+            cdpPort,
+          );
           if (!nav.ok || nav.result?.errorText) {
             return makeFail(
               'ACTION_BLOCKED',

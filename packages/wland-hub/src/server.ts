@@ -58,8 +58,12 @@ import {
 import { HostBrowserManager } from './host-browser-manager.js';
 import {
   createHostBrowserRouteController,
+  MAX_UNATTENDED_HOST_BROWSER_RESIZE_HEIGHT,
+  MIN_UNATTENDED_HOST_BROWSER_RESIZE_HEIGHT,
+  MIN_UNATTENDED_HOST_BROWSER_RESIZE_WIDTH,
   type HostBrowserLike,
 } from './host-browser-routes.js';
+import { createWorkspacePreviewController } from './workspace-preview.js';
 import { inspectHostAgentClient } from './host-agent-inspector.js';
 import {
   findWinStorePackageFamilyName,
@@ -925,6 +929,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
     },
   });
 
+  const workspacePreview = createWorkspacePreviewController({
+    demoMode,
+    getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir || null,
+    getHubPort: () => actualPort ?? port,
+  });
+
   const egressProxy = !demoMode
     ? new HostEgressProxy({
         getPolicy: () => ({
@@ -933,6 +943,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         }),
         allowLoopbackForTest: options.allowLoopbackEgressForTest,
         lookupImpl: options.egressProxyLookupImpl,
+        browserLoopbackAllow: (req) => workspacePreview.isAllowedBrowserLoopbackRequest(req),
       })
     : null;
 
@@ -1142,6 +1153,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
             downloadsDir: hostBrowserDownloadsDir,
             spaceDir: hostBrowserSpaceDir,
             egressProxy,
+            isAllowedLoopbackUrl: (u) => workspacePreview.isAllowedPreviewUrl(u),
           })
         : null;
   const hostBrowserRoutes = createHostBrowserRouteController({
@@ -1168,15 +1180,40 @@ export async function createHubServer(options: HubServerOptions = {}) {
         }
       : undefined,
     canForwardInput: (clientId) => arbiter.canForwardClientDisplayCall(clientId),
-    canForwardResize: (clientId) => {
+    canForwardResize: (clientId, size) => {
       const snap = arbiter.getSnapshot();
-      if (clientId === 'mcp-console' || clientId.startsWith('mcp-app:')) {
-        if (snap.state === 'AGENT_CONTROL') return false;
-        if (snap.state === 'HUMAN_TAKEOVER' && !snap.locked && snap.idleYielded) return false;
+      const isSidePaneClient = clientId === 'mcp-console' || clientId.startsWith('mcp-app:');
+      const isIdleYielded =
+        snap.state === 'HUMAN_TAKEOVER' && !snap.locked && Boolean(snap.idleYielded);
+      if (snap.state === 'AGENT_CONTROL' || (isIdleYielded && isSidePaneClient)) {
+        if (size && size.width < MIN_UNATTENDED_HOST_BROWSER_RESIZE_WIDTH) {
+          return false;
+        }
+        return {
+          allowed: true,
+          minWidth: MIN_UNATTENDED_HOST_BROWSER_RESIZE_WIDTH,
+          minHeight: MIN_UNATTENDED_HOST_BROWSER_RESIZE_HEIGHT,
+          maxHeight: MAX_UNATTENDED_HOST_BROWSER_RESIZE_HEIGHT,
+        };
       }
-      if (snap.state === 'AGENT_CONTROL') return true;
-      return arbiter.canForwardClientDisplayCall(clientId);
+      if (!arbiter.canForwardClientDisplayCall(clientId)) {
+        return false;
+      }
+      if (isSidePaneClient) {
+        if (size && size.width < MIN_UNATTENDED_HOST_BROWSER_RESIZE_WIDTH) {
+          return false;
+        }
+        return {
+          allowed: true,
+          minWidth: MIN_UNATTENDED_HOST_BROWSER_RESIZE_WIDTH,
+          minHeight: MIN_UNATTENDED_HOST_BROWSER_RESIZE_HEIGHT,
+          maxHeight: MAX_UNATTENDED_HOST_BROWSER_RESIZE_HEIGHT,
+        };
+      }
+      return true;
     },
+    resolveSpacePreviewUrl: (rawTarget) => workspacePreview.resolveWorkspaceHtmlUrl(rawTarget),
+    isAllowedLoopbackUrl: (u) => workspacePreview.isAllowedPreviewUrl(u),
     shadowClientId: SHADOW_CLIENT_ID,
     isValidShadowAuthToken,
     readJsonBody: (req) => readJsonBody(req),
@@ -2165,6 +2202,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
           if (!options.vm?.launchApp) {
             return { ok: false, error: 'VM driver not configured' };
           }
+          hostBrowserRoutes.getRuntimeBridge().markWaylandActive();
           return options.vm.launchApp(app, args);
         }
       : undefined;
@@ -2838,6 +2876,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
+    // Controlled read-only Space HTML preview route (`/api/space-preview/<token>/<relPath>`).
+    // Evaluated BEFORE all other `/api/*` routes so raw path-traversal attempts starting with
+    // `/api/space-preview/` are immediately rejected with 403 rather than falling through.
+    if (workspacePreview.handleHttp(req, res, url)) {
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/windows/state') {
       try {
         const body = await readJsonBody(req);
@@ -3210,6 +3255,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
           sendJson(res, 501, { ok: false, error: 'VM driver not configured' });
           return;
         }
+        hostBrowserRoutes.getRuntimeBridge().markWaylandActive();
         if (app === 'canvas' || app === 'draw-guess' || app === 'webapp-draw-guess') {
           syncWorkspaceLocaleFileForCanvas();
         }

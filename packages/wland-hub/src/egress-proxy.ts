@@ -405,6 +405,13 @@ function parseConnectAuthority(authority: string): { host: string; port: number 
   return { host, port };
 }
 
+export type BrowserLoopbackAllowFn = (req: {
+  method: string;
+  rawUrl: string;
+  url: URL;
+  port: number;
+}) => boolean;
+
 export interface HostEgressProxyOptions {
   getPolicy: () => NetworkEgressPolicy;
   host?: string;
@@ -412,6 +419,13 @@ export interface HostEgressProxyOptions {
   browserPort?: number;
   allowLoopbackForTest?: boolean;
   lookupImpl?: DnsLookupFn;
+  /**
+   * Optional narrow L7 allowlist predicate evaluated ONLY on the `browser` listener
+   * for plain HTTP `GET`/`HEAD` requests targeting `127.0.0.1` (e.g. Hub's tokenized
+   * read-only `/api/space-preview/<token>/...` route). Never applies to `CONNECT`,
+   * `Upgrade`/WebSocket, non-GET/HEAD methods, or the container listener.
+   */
+  browserLoopbackAllow?: BrowserLoopbackAllowFn;
   onViolation?: (event: EgressViolationEvent) => void;
 }
 
@@ -440,6 +454,7 @@ export class HostEgressProxy {
   private readonly requestedBrowserPort: number;
   private readonly allowLoopbackForTest: boolean;
   private readonly lookupImpl?: DnsLookupFn;
+  private browserLoopbackAllow: BrowserLoopbackAllowFn | null;
   private readonly onViolation?: (event: EgressViolationEvent) => void;
   private readonly violations = new EgressViolationStore(100);
   private server: Server | null = null;
@@ -455,7 +470,12 @@ export class HostEgressProxy {
     this.requestedBrowserPort = options.browserPort ?? 0;
     this.allowLoopbackForTest = Boolean(options.allowLoopbackForTest);
     this.lookupImpl = options.lookupImpl;
+    this.browserLoopbackAllow = options.browserLoopbackAllow ?? null;
     this.onViolation = options.onViolation;
+  }
+
+  setBrowserLoopbackAllow(fn: BrowserLoopbackAllowFn | null): void {
+    this.browserLoopbackAllow = fn;
   }
 
   private createListenerServer(source: EgressViolationSource): Server {
@@ -778,7 +798,29 @@ export class HostEgressProxy {
     }
 
     const port = targetUrl.port ? Number.parseInt(targetUrl.port, 10) : 80;
-    const decision = await this.evaluateDestination('HTTP', targetUrl.hostname, port, source);
+    const method = (req.method ?? 'GET').toUpperCase();
+    const rawReqUrl = req.url ?? '';
+    const isAllowedBrowserLoopback =
+      source === 'browser' &&
+      (method === 'GET' || method === 'HEAD') &&
+      targetUrl.protocol === 'http:' &&
+      targetUrl.hostname === '127.0.0.1' &&
+      Number.isInteger(port) &&
+      port >= 1 &&
+      port <= 65535 &&
+      !rawReqUrl.includes('\\') &&
+      Boolean(
+        this.browserLoopbackAllow?.({
+          method,
+          rawUrl: rawReqUrl,
+          url: targetUrl,
+          port,
+        }),
+      );
+
+    const decision = isAllowedBrowserLoopback
+      ? ({ ok: true, canonicalHost: '127.0.0.1', resolvedIp: '127.0.0.1', family: 4 } as const)
+      : await this.evaluateDestination('HTTP', targetUrl.hostname, port, source);
     if (req.destroyed || res.destroyed) return;
     if (!decision.ok) {
       res.writeHead(decision.status, {
@@ -791,11 +833,17 @@ export class HostEgressProxy {
 
     const outHeaders: Record<string, string | string[] | undefined> = {};
     for (const [k, v] of Object.entries(req.headers)) {
-      if (!HOP_BY_HOP_HEADERS.has(k.toLowerCase())) {
-        outHeaders[k] = v;
+      const lk = k.toLowerCase();
+      if (HOP_BY_HOP_HEADERS.has(lk)) continue;
+      if (
+        isAllowedBrowserLoopback &&
+        (lk === 'origin' || lk === 'cookie' || lk === 'authorization')
+      ) {
+        continue;
       }
+      outHeaders[k] = v;
     }
-    outHeaders.host = targetUrl.host;
+    outHeaders.host = isAllowedBrowserLoopback ? `127.0.0.1:${port}` : targetUrl.host;
 
     let activeUpRes: IncomingMessage | null = null;
     const upReq = httpRequest(

@@ -61,6 +61,43 @@ export function isForbiddenHostBrowserTargetUrl(rawUrl: string | undefined): boo
   return FORBIDDEN_INTERNAL_TARGET_PREFIXES.some((prefix) => lower.startsWith(prefix));
 }
 
+export interface HostBrowserNavigationUrlOptions {
+  /**
+   * Optional narrow allowlist callback permitting a specific loopback URL
+   * (e.g. Hub's per-boot tokenized read-only `/api/space-preview/<token>/...` route)
+   * while keeping all other loopback/local SSRF targets strictly rejected.
+   */
+  isAllowedLoopbackUrl?: (url: URL) => boolean;
+}
+
+function isLoopbackOrLocalHostname(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host === '127.0.0.1' ||
+    host.startsWith('127.') ||
+    host === '0.0.0.0' ||
+    host.startsWith('0.') ||
+    host.startsWith('169.254.') ||
+    host === '::1' ||
+    host === '::' ||
+    host === '0:0:0:0:0:0:0:1' ||
+    host === '0:0:0:0:0:0:0:0' ||
+    host.startsWith('::ffff:127.') ||
+    host.startsWith('::ffff:7f') ||
+    host.startsWith('::ffff:0.') ||
+    host.startsWith('::ffff:0:') ||
+    host.startsWith('::ffff:a9fe:') ||
+    host.startsWith('::ffff:169.254.')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Central security guard for external CDP commands dispatched to HostBrowserManager.
  * - Rejects tampering with the Fetch security fence (`Fetch.disable` / `Fetch.enable`)
@@ -72,6 +109,7 @@ export function isForbiddenHostBrowserTargetUrl(rawUrl: string | undefined): boo
 export function validateHostBrowserCdpCommand(
   method: string,
   params?: Record<string, unknown>,
+  options?: HostBrowserNavigationUrlOptions,
 ): { ok: true } | { ok: false; error: string } {
   const cleanMethod = typeof method === 'string' ? method.trim() : '';
   if (!cleanMethod) {
@@ -88,7 +126,7 @@ export function validateHostBrowserCdpCommand(
     if (typeof rawUrl !== 'string') {
       return { ok: false, error: 'Page.navigate requires a string url' };
     }
-    const checked = validateHostBrowserNavigationUrl(rawUrl);
+    const checked = validateHostBrowserNavigationUrl(rawUrl, options);
     if (!checked.ok) {
       return { ok: false, error: checked.error };
     }
@@ -100,7 +138,7 @@ export function validateHostBrowserCdpCommand(
         error: 'Target.createTarget requires a non-empty string url (http:, https:, or about:blank)',
       };
     }
-    const checked = validateHostBrowserNavigationUrl(rawUrl);
+    const checked = validateHostBrowserNavigationUrl(rawUrl, options);
     if (!checked.ok) {
       return { ok: false, error: checked.error };
     }
@@ -167,12 +205,15 @@ export function decodeHostBrowserFrame(packet: Buffer | Uint8Array): DecodedHost
 
 /**
  * Strict top-level navigation URL guard for the Host GPU Browser.
- * Allows ONLY `http:`, `https:`, and exact `about:blank`.
+ * Allows ONLY public `http:`, `https:`, exact `about:blank`, and explicitly
+ * allowlisted loopback preview URLs (when `options.isAllowedLoopbackUrl` returns true).
  * Rejects `file:`, `chrome:`, `chrome-extension:`, `devtools:`, `view-source:`,
- * `javascript:`, `data:`, `blob:`, `vbscript:`, control chars, and userinfo spoofing.
+ * `javascript:`, `data:`, `blob:`, `vbscript:`, arbitrary loopback/local SSRF targets,
+ * control chars, and userinfo spoofing.
  */
 export function validateHostBrowserNavigationUrl(
   rawUrl: string,
+  options?: HostBrowserNavigationUrlOptions,
 ): { ok: true; url: string } | { ok: false; error: string } {
   if (typeof rawUrl !== 'string') {
     return { ok: false, error: 'URL must be a string' };
@@ -214,6 +255,26 @@ export function validateHostBrowserNavigationUrl(
   if (parsed.username !== '' || parsed.password !== '') {
     return { ok: false, error: 'URLs with embedded credentials (userinfo) are not permitted' };
   }
+  if (isLoopbackOrLocalHostname(parsed.hostname)) {
+    // Reject obfuscated integer/hex/octal/short IPv4 host forms (e.g. 2130706433, 0x7f000001, 127.1)
+    // before consulting the narrow loopback preview allowlist.
+    if (!/^http:\/\/127\.0\.0\.1:\d+\//i.test(trimmed) || !options?.isAllowedLoopbackUrl?.(parsed)) {
+      return {
+        ok: false,
+        error: `Direct navigation to local/loopback host (${parsed.hostname}) is blocked by Host GPU Browser security policy`,
+      };
+    }
+    // Reject raw traversal tokens even if `new URL()` normalized them away
+    const pathPortion = trimmed.slice(trimmed.indexOf('://') + 3);
+    const slashIdx = pathPortion.indexOf('/');
+    const rawPath = (slashIdx >= 0 ? pathPortion.slice(slashIdx) : '/').split(/[?#]/, 1)[0] ?? '';
+    if (/(?:^|\/)\.\.(?:\/|$)|%2e|%2f|%5c|\\/i.test(rawPath)) {
+      return {
+        ok: false,
+        error: 'Loopback preview URL contains forbidden path traversal sequence',
+      };
+    }
+  }
   return { ok: true, url: parsed.toString() };
 }
 
@@ -233,6 +294,8 @@ export interface HostBrowserViewport {
   dpr: number;
 }
 
+export type HostBrowserActiveSurface = 'host-browser' | 'wayland' | null;
+
 export interface HostBrowserStatus {
   ok: true;
   backend: 'host-cdp';
@@ -241,6 +304,7 @@ export interface HostBrowserStatus {
   activeTabId: string | null;
   tabCount: number;
   viewport: HostBrowserViewport;
+  activeSurface?: HostBrowserActiveSurface;
   binary: { name: string; kind: HostBrowserKind; path: string } | null;
   pid: number | null;
   debugPort: number | null;
@@ -302,6 +366,7 @@ export interface HostBrowserStateEvent {
   tabs: HostBrowserTabItem[];
   activeTabId: string | null;
   viewport: HostBrowserViewport;
+  activeSurface?: HostBrowserActiveSurface;
 }
 
 export type HostBrowserMouseButton = 'none' | 'left' | 'middle' | 'right' | 'back' | 'forward';
@@ -550,6 +615,8 @@ export interface HostBrowserManagerOptions {
   startupTimeoutMs?: number;
   commandTimeoutMs?: number;
   extraLaunchArgs?: readonly string[];
+  /** Optional narrow allowlist predicate for controlled loopback Space HTML previews. */
+  isAllowedLoopbackUrl?: (url: URL) => boolean;
   launchImpl?: typeof launchHostBrowser;
 }
 
@@ -646,6 +713,7 @@ export class HostBrowserManager {
   private readonly startupTimeoutMs: number;
   private readonly commandTimeoutMs: number;
   private readonly extraLaunchArgs?: readonly string[];
+  private readonly isAllowedLoopbackUrl?: (url: URL) => boolean;
   private readonly launchImpl: typeof launchHostBrowser;
 
   private viewport: HostBrowserViewport;
@@ -693,6 +761,7 @@ export class HostBrowserManager {
     this.startupTimeoutMs = options.startupTimeoutMs ?? 15_000;
     this.commandTimeoutMs = Math.max(1_000, Math.min(60_000, options.commandTimeoutMs ?? 15_000));
     this.extraLaunchArgs = options.extraLaunchArgs;
+    this.isAllowedLoopbackUrl = options.isAllowedLoopbackUrl;
     this.launchImpl = options.launchImpl ?? launchHostBrowser;
     this.viewport = {
       width: clampViewportDimension(options.viewport?.width ?? 1280, 100, 4096, 1280),
@@ -1591,7 +1660,9 @@ export class HostBrowserManager {
     params?: Record<string, unknown>,
     targetId?: string,
   ): Promise<CdpCommandResult<T>> {
-    const check = validateHostBrowserCdpCommand(method, params);
+    const check = validateHostBrowserCdpCommand(method, params, {
+      isAllowedLoopbackUrl: this.isAllowedLoopbackUrl,
+    });
     if (!check.ok) {
       return {
         ok: false,
@@ -1627,7 +1698,9 @@ export class HostBrowserManager {
     targetId?: string,
   ): Promise<CdpBatchResult> {
     for (const cmd of commands) {
-      const check = validateHostBrowserCdpCommand(cmd.method, cmd.params);
+      const check = validateHostBrowserCdpCommand(cmd.method, cmd.params, {
+        isAllowedLoopbackUrl: this.isAllowedLoopbackUrl,
+      });
       if (!check.ok) {
         return {
           ok: false,
@@ -1723,7 +1796,9 @@ export class HostBrowserManager {
   async newTab(url?: string): Promise<HostBrowserTabsResponse> {
     let targetUrl = 'about:blank';
     if (url !== undefined && url.trim() !== '') {
-      const checked = validateHostBrowserNavigationUrl(url);
+      const checked = validateHostBrowserNavigationUrl(url, {
+        isAllowedLoopbackUrl: this.isAllowedLoopbackUrl,
+      });
       if (!checked.ok) {
         return {
           ok: false,
@@ -1907,7 +1982,9 @@ export class HostBrowserManager {
   }
 
   async navigate(targetId: string, url: string): Promise<HostBrowserNavigateResult> {
-    const checked = validateHostBrowserNavigationUrl(url);
+    const checked = validateHostBrowserNavigationUrl(url, {
+      isAllowedLoopbackUrl: this.isAllowedLoopbackUrl,
+    });
     if (!checked.ok) {
       return {
         ok: false,
@@ -2028,7 +2105,9 @@ export class HostBrowserManager {
       if (nextIdx >= 0 && nextIdx < entries.length && entries[nextIdx]) {
         const entry = entries[nextIdx]!;
         if (entry.url) {
-          const check = validateHostBrowserNavigationUrl(entry.url);
+          const check = validateHostBrowserNavigationUrl(entry.url, {
+            isAllowedLoopbackUrl: this.isAllowedLoopbackUrl,
+          });
           if (!check.ok) {
             return {
               ok: false,

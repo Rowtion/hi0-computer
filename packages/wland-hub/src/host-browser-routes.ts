@@ -4,14 +4,17 @@ import { WebSocket } from 'ws';
 import {
   validateHostBrowserCdpCommand,
   validateHostBrowserNavigationUrl,
+  type HostBrowserActiveSurface,
   type HostBrowserFrameEvent,
   type HostBrowserHistoryResult,
   type HostBrowserInputEvent,
   type HostBrowserMouseButton,
   type HostBrowserNavigateResult,
+  type HostBrowserNavigationUrlOptions,
   type HostBrowserScreenshotResult,
   type HostBrowserStateEvent,
   type HostBrowserStatus,
+  type HostBrowserTabItem,
   type HostBrowserTabsResponse,
   type HostBrowserViewport,
 } from './host-browser-manager.js';
@@ -30,6 +33,19 @@ const VALID_MOUSE_EVENT_TYPES = new Set(['mouseMoved', 'mousePressed', 'mouseRel
 const VALID_MOUSE_BUTTONS = new Set(['none', 'left', 'middle', 'right', 'back', 'forward']);
 const VALID_KEY_EVENT_TYPES = new Set(['keyDown', 'keyUp', 'char']);
 const VALID_HISTORY_ACTIONS = new Set(['back', 'forward', 'reload']);
+
+export const MIN_UNATTENDED_HOST_BROWSER_RESIZE_WIDTH = 1024;
+export const MIN_UNATTENDED_HOST_BROWSER_RESIZE_HEIGHT = 640;
+export const MAX_UNATTENDED_HOST_BROWSER_RESIZE_HEIGHT = 1800;
+
+export type HostBrowserResizeDecision =
+  | boolean
+  | {
+      allowed: boolean;
+      minWidth?: number;
+      minHeight?: number;
+      maxHeight?: number;
+    };
 
 export interface HostBrowserLike {
   isAvailable(): boolean;
@@ -68,8 +84,10 @@ export interface HostBrowserLike {
 export interface HostBrowserRuntimeBridge {
   isEnabled(): boolean;
   isRunning(): boolean;
+  getActiveSurface(): HostBrowserActiveSurface;
   launchApp(app: string, args?: string[]): Promise<LaunchAppResult | null>;
   markWaylandActive(): void;
+  resolveSpacePreviewUrl?: (rawTarget: string) => string | null;
   shouldPreferForDesktopScreenshot(visibleWaylandWindowCount: number): boolean;
   shouldRouteDefaultCdp(): boolean;
   cdpTargets(): Promise<CdpTarget[]>;
@@ -95,7 +113,14 @@ export interface HostBrowserRouteControllerDeps {
   hostBrowser: HostBrowserLike | null;
   vm?: FallbackBrowserVm;
   canForwardInput: (clientId: string) => boolean;
-  canForwardResize?: (clientId: string) => boolean;
+  canForwardResize?: (
+    clientId: string,
+    size?: { width: number; height: number },
+  ) => HostBrowserResizeDecision;
+  /** Optional resolver mapping `/workspace/.../*.html` or `file:///workspace/.../*.html` to a tokenized read-only Hub preview URL. */
+  resolveSpacePreviewUrl?: (rawTarget: string) => string | null;
+  /** Optional narrow allowlist predicate permitting only Hub's tokenized Space preview loopback URL. */
+  isAllowedLoopbackUrl?: (url: URL) => boolean;
   shadowClientId: string;
   isValidShadowAuthToken: (raw: string | null) => boolean;
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
@@ -129,6 +154,7 @@ function isLocalOrContainerHostname(rawHost: string): boolean {
  */
 export function normalizeHostBrowserUserUrl(
   rawUrl: string,
+  options?: HostBrowserNavigationUrlOptions,
 ): { ok: true; url: string } | { ok: false; error: string } {
   if (typeof rawUrl !== 'string') {
     return { ok: false, error: 'URL must be a string' };
@@ -145,23 +171,32 @@ export function normalizeHostBrowserUserUrl(
     return { ok: true, url: 'about:blank' };
   }
   if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
-    return validateHostBrowserNavigationUrl(trimmed);
+    return validateHostBrowserNavigationUrl(trimmed, options);
   }
   if (!trimmed.startsWith('/') && !trimmed.startsWith('.') && !/\s/.test(trimmed) && trimmed.includes('.')) {
-    return validateHostBrowserNavigationUrl(`https://${trimmed}`);
+    return validateHostBrowserNavigationUrl(`https://${trimmed}`, options);
   }
-  return validateHostBrowserNavigationUrl(trimmed);
+  return validateHostBrowserNavigationUrl(trimmed, options);
+}
+
+export interface ShouldRouteAppLaunchOptions {
+  /** Optional resolver mapping verified `/workspace/.../*.html` targets to a tokenized preview URL. */
+  resolveSpacePreviewUrl?: (rawTarget: string) => string | null;
 }
 
 /**
  * Determine whether an app launch (`POST /api/apps/launch` or MCP `app_launch`) should
  * open a tab in the Host GPU Browser instead of spawning container Chromium.
- * Container-internal targets (`canvas`, `file://`, `/workspace/...`, `127.0.0.1`, `localhost`,
- * `*.hi0.localhost`, and non-browser Linux GUI apps) always stay in the container.
+ * Container-internal targets (`canvas`, `127.0.0.1`, `localhost`, `*.hi0.localhost`, and
+ * non-browser Linux GUI apps) stay in the container. Container workspace HTML files
+ * (`file:///workspace/.../*.html` or `/workspace/.../*.html`) route to the Host GPU Browser
+ * ONLY when `options.resolveSpacePreviewUrl` validates the file and returns a tokenized
+ * read-only preview URL (remaining backwards-compatible when workspaceDir is unavailable).
  */
 export function shouldRouteAppLaunchToHostBrowser(
   app: string,
   args?: readonly string[],
+  options?: ShouldRouteAppLaunchOptions,
 ): { route: boolean; url?: string } {
   const trimmed = app.trim();
   if (!trimmed) return { route: false };
@@ -176,6 +211,10 @@ export function shouldRouteAppLaunchToHostBrowser(
     }
     const argLower = firstTargetArg.toLowerCase();
     if (firstTargetArg.startsWith('/') || argLower.startsWith('file:')) {
+      const previewUrl = options?.resolveSpacePreviewUrl?.(firstTargetArg) ?? null;
+      if (previewUrl) {
+        return { route: true, url: previewUrl };
+      }
       return { route: false };
     }
     const checked = validateHostBrowserNavigationUrl(firstTargetArg);
@@ -194,6 +233,14 @@ export function shouldRouteAppLaunchToHostBrowser(
     } catch {
       return { route: false };
     }
+  }
+
+  if (lower.startsWith('file:') || trimmed.startsWith('/workspace/')) {
+    const previewUrl = options?.resolveSpacePreviewUrl?.(trimmed) ?? null;
+    if (previewUrl) {
+      return { route: true, url: previewUrl };
+    }
+    return { route: false };
   }
 
   if (lower.startsWith('http://') || lower.startsWith('https://')) {
@@ -233,14 +280,18 @@ function extractCdpMouseCursor(
 function validateCdpCommandSafety(
   method: string,
   params?: Record<string, unknown>,
+  options?: HostBrowserNavigationUrlOptions,
 ): string | null {
-  const check = validateHostBrowserCdpCommand(method, params);
+  const check = validateHostBrowserCdpCommand(method, params, options);
   return check.ok ? null : check.error;
 }
 
 export function createHostBrowserRouteController(deps: HostBrowserRouteControllerDeps) {
   const { demoMode, hostBrowser, vm, canForwardInput, readJsonBody, sendJson } = deps;
   const canForwardResize = deps.canForwardResize ?? canForwardInput;
+  const navUrlOptions: HostBrowserNavigationUrlOptions | undefined = deps.isAllowedLoopbackUrl
+    ? { isAllowedLoopbackUrl: deps.isAllowedLoopbackUrl }
+    : undefined;
 
   const wsClients = new Map<WebSocket, { clientId: string }>();
   let unsubFrames: (() => void) | null = null;
@@ -248,7 +299,8 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
   let lastFramePacket: Buffer | null = null;
   let lastFrameTargetId: string | null = null;
   let lastFrameViewportSig: string | null = null;
-  let lastActiveSurface: 'host-browser' | 'wayland' | null = null;
+  let lastActiveSurface: HostBrowserActiveSurface = null;
+  let cachedTabs: HostBrowserTabItem[] = [];
   let closed = false;
 
   const isEnabled = (): boolean => !demoMode && Boolean(hostBrowser?.isAvailable());
@@ -261,6 +313,58 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         } catch {
           // Ignore send errors on closing sockets
         }
+      }
+    }
+  };
+
+  const buildStateSnapshot = (overrides?: {
+    running?: boolean;
+    tabs?: HostBrowserTabItem[];
+    activeTabId?: string | null;
+  }): HostBrowserStateEvent | null => {
+    if (!hostBrowser) return null;
+    const st = hostBrowser.getStatus();
+    const running = overrides?.running ?? st.running;
+    const tabs = overrides?.tabs ?? (running ? cachedTabs : []);
+    const activeTabId =
+      overrides?.activeTabId !== undefined
+        ? overrides.activeTabId
+        : running
+          ? st.activeTabId
+          : null;
+    return {
+      type: 'state',
+      backend: 'host-cdp',
+      running,
+      tabs,
+      activeTabId,
+      viewport: st.viewport,
+      activeSurface: lastActiveSurface,
+    };
+  };
+
+  const setActiveSurface = (
+    next: HostBrowserActiveSurface,
+    opts?: {
+      forceBroadcast?: boolean;
+      running?: boolean;
+      tabs?: HostBrowserTabItem[];
+      activeTabId?: string | null;
+    },
+  ): void => {
+    const changed = lastActiveSurface !== next;
+    lastActiveSurface = next;
+    if (opts?.tabs) {
+      cachedTabs = opts.tabs;
+    }
+    if ((changed || opts?.forceBroadcast) && wsClients.size > 0 && isEnabled()) {
+      const snapshot = buildStateSnapshot({
+        running: opts?.running,
+        tabs: opts?.tabs,
+        activeTabId: opts?.activeTabId,
+      });
+      if (snapshot) {
+        broadcastText(JSON.stringify(snapshot));
       }
     }
   };
@@ -309,12 +413,18 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           lastFrameTargetId = null;
           lastFrameViewportSig = null;
         }
+        cachedTabs = state.running ? state.tabs : [];
         if (!state.running || state.tabs.length === 0) {
           if (lastActiveSurface === 'host-browser') {
             lastActiveSurface = null;
           }
         }
-        broadcastText(JSON.stringify(state));
+        broadcastText(
+          JSON.stringify({
+            ...state,
+            activeSurface: lastActiveSurface,
+          } satisfies HostBrowserStateEvent),
+        );
       });
     }
   };
@@ -332,13 +442,19 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     const st = hostBrowser.getStatus();
     const tabsRes = st.running ? await hostBrowser.listTabs().catch(() => null) : null;
     if (ws.readyState !== WebSocket.OPEN) return;
+    if (tabsRes?.tabs) {
+      cachedTabs = tabsRes.tabs;
+    } else if (!st.running) {
+      cachedTabs = [];
+    }
     const statePayload: HostBrowserStateEvent = {
       type: 'state',
       backend: 'host-cdp',
       running: st.running,
-      tabs: tabsRes?.tabs ?? [],
+      tabs: tabsRes?.tabs ?? (st.running ? cachedTabs : []),
       activeTabId: tabsRes?.activeTabId ?? st.activeTabId,
       viewport: st.viewport,
+      activeSurface: lastActiveSurface,
     };
     try {
       ws.send(JSON.stringify(statePayload));
@@ -369,15 +485,57 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     const type = typeof msg.type === 'string' ? msg.type : '';
 
     if (type === 'resize') {
-      if (!canForwardResize(clientId)) return;
-      const width = Number(msg.width);
-      const height = Number(msg.height);
-      if (!Number.isFinite(width) || !Number.isFinite(height) || width < 100 || height < 100) {
+      const rawWidth = Number(msg.width);
+      const rawHeight = Number(msg.height);
+      if (!Number.isFinite(rawWidth) || !Number.isFinite(rawHeight)) {
         return;
       }
+      const width = Math.round(rawWidth);
+      const height = Math.round(rawHeight);
+      if (width < 100 || height < 100) {
+        return;
+      }
+      const decision = canForwardResize(clientId, { width, height });
+      const allowed = typeof decision === 'boolean' ? decision : decision.allowed;
+      if (!allowed) return;
+
+      const isSidePaneOrReadOnly =
+        !canForwardInput(clientId) ||
+        clientId === 'mcp-console' ||
+        clientId.startsWith('mcp-app:');
+      const minWidth =
+        typeof decision === 'object' && decision.minWidth !== undefined
+          ? decision.minWidth
+          : isSidePaneOrReadOnly
+            ? MIN_UNATTENDED_HOST_BROWSER_RESIZE_WIDTH
+            : undefined;
+      const minHeight =
+        typeof decision === 'object' && decision.minHeight !== undefined
+          ? decision.minHeight
+          : isSidePaneOrReadOnly
+            ? MIN_UNATTENDED_HOST_BROWSER_RESIZE_HEIGHT
+            : undefined;
+      const maxHeight =
+        typeof decision === 'object' && decision.maxHeight !== undefined
+          ? decision.maxHeight
+          : isSidePaneOrReadOnly
+            ? MAX_UNATTENDED_HOST_BROWSER_RESIZE_HEIGHT
+            : undefined;
+
+      if (minWidth !== undefined && width < minWidth) {
+        return;
+      }
+      let targetHeight = height;
+      if (minHeight !== undefined) {
+        targetHeight = Math.max(minHeight, targetHeight);
+      }
+      if (maxHeight !== undefined) {
+        targetHeight = Math.min(maxHeight, targetHeight);
+      }
+
       const dpr =
         typeof msg.dpr === 'number' && Number.isFinite(msg.dpr) ? msg.dpr : undefined;
-      await hostBrowser.resizeViewport(width, height, dpr).catch(() => undefined);
+      await hostBrowser.resizeViewport(width, targetHeight, dpr).catch(() => undefined);
       return;
     }
 
@@ -388,6 +546,9 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       const x = Number(msg.x);
       const y = Number(msg.y);
       if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      if (eventType === 'mousePressed' && lastActiveSurface !== 'host-browser') {
+        setActiveSurface('host-browser');
+      }
       const rawButton = typeof msg.button === 'string' ? msg.button : undefined;
       const button: HostBrowserMouseButton | undefined =
         rawButton && VALID_MOUSE_BUTTONS.has(rawButton)
@@ -490,6 +651,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
             tabs: [],
             activeTabId: null,
             viewport: { width: 1280, height: 800, dpr: 2 },
+            activeSurface: lastActiveSurface,
           }),
         );
       } catch {
@@ -524,7 +686,9 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
 
   const tryLaunchApp = async (app: string, args?: string[]): Promise<LaunchAppResult | null> => {
     if (!isEnabled() || !hostBrowser) return null;
-    const route = shouldRouteAppLaunchToHostBrowser(app, args);
+    const route = shouldRouteAppLaunchToHostBrowser(app, args, {
+      resolveSpacePreviewUrl: deps.resolveSpacePreviewUrl,
+    });
     if (!route.route) return null;
 
     let tabRes: HostBrowserTabsResponse;
@@ -547,7 +711,12 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       };
     }
 
-    lastActiveSurface = 'host-browser';
+    setActiveSurface('host-browser', {
+      forceBroadcast: true,
+      running: true,
+      tabs: tabRes.tabs,
+      activeTabId: tabRes.activeTabId,
+    });
     const activeTab =
       tabRes.tab ??
       tabRes.tabs.find((t) => t.id === tabRes.activeTabId) ??
@@ -580,6 +749,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           activeTabId: st.activeTabId,
           tabCount: st.tabCount,
           viewport: st.viewport,
+          activeSurface: lastActiveSurface,
         });
       } else {
         sendJson(res, 200, {
@@ -590,6 +760,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           activeTabId: null,
           tabCount: 0,
           viewport: { width: 1280, height: 800, dpr: 2 },
+          activeSurface: lastActiveSurface,
         });
       }
       return true;
@@ -599,8 +770,9 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (isEnabled() && hostBrowser) {
         try {
           const result = await hostBrowser.closeAll();
+          cachedTabs = [];
           if (lastActiveSurface === 'host-browser') {
-            lastActiveSurface = null;
+            setActiveSurface(null, { running: false, tabs: [], activeTabId: null });
           }
           lastFramePacket = null;
           lastFrameTargetId = null;
@@ -672,7 +844,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         if (url.pathname === '/api/browser/tabs/new') {
           let targetUrl: string | undefined;
           if (typeof body.url === 'string' && body.url.trim() !== '') {
-            const checked = normalizeHostBrowserUserUrl(body.url);
+            const checked = normalizeHostBrowserUserUrl(body.url, navUrlOptions);
             if (!checked.ok) {
               sendJson(res, 400, { ok: false, backend: 'host-cdp', error: checked.error });
               return true;
@@ -681,7 +853,12 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           }
           const result = await hostBrowser.newTab(targetUrl);
           if (result.ok) {
-            lastActiveSurface = 'host-browser';
+            setActiveSurface('host-browser', {
+              forceBroadcast: true,
+              running: true,
+              tabs: result.tabs,
+              activeTabId: result.activeTabId,
+            });
           }
           sendJson(res, result.ok ? 200 : 400, result);
           return true;
@@ -694,7 +871,12 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           }
           const result = await hostBrowser.activateTab(tabId);
           if (result.ok) {
-            lastActiveSurface = 'host-browser';
+            setActiveSurface('host-browser', {
+              forceBroadcast: true,
+              running: true,
+              tabs: result.tabs,
+              activeTabId: result.activeTabId,
+            });
           }
           sendJson(res, result.ok ? 200 : 400, result);
           return true;
@@ -706,8 +888,11 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
             return true;
           }
           const result = await hostBrowser.closeTab(tabId);
-          if (result.ok && result.tabs.length === 0 && lastActiveSurface === 'host-browser') {
-            lastActiveSurface = null;
+          if (result.ok) {
+            cachedTabs = result.tabs;
+            if (result.tabs.length === 0 && lastActiveSurface === 'host-browser') {
+              setActiveSurface(null, { running: false, tabs: [], activeTabId: null });
+            }
           }
           sendJson(res, result.ok ? 200 : 400, result);
           return true;
@@ -719,15 +904,19 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
             sendJson(res, 400, { ok: false, backend: 'host-cdp', error: 'url is required' });
             return true;
           }
-          const checked = normalizeHostBrowserUserUrl(rawUrl);
+          const checked = normalizeHostBrowserUserUrl(rawUrl, navUrlOptions);
           if (!checked.ok) {
             sendJson(res, 400, { ok: false, backend: 'host-cdp', error: checked.error });
             return true;
           }
           const result = await hostBrowser.navigate(tabId, checked.url);
           if (result.ok) {
-            lastActiveSurface = 'host-browser';
             const list = await hostBrowser.listTabs().catch(() => null);
+            setActiveSurface('host-browser', {
+              forceBroadcast: true,
+              running: true,
+              ...(list ? { tabs: list.tabs, activeTabId: list.activeTabId } : {}),
+            });
             const tab = list?.tabs.find((t) => t.id === result.tabId);
             sendJson(res, 200, {
               ...result,
@@ -800,10 +989,14 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
   const runtimeBridge: HostBrowserRuntimeBridge = {
     isEnabled,
     isRunning: () => isEnabled() && Boolean(hostBrowser?.isRunning()),
+    getActiveSurface: () => lastActiveSurface,
     launchApp: (app, args) => tryLaunchApp(app, args),
     markWaylandActive: () => {
-      lastActiveSurface = 'wayland';
+      setActiveSurface('wayland', { forceBroadcast: true });
     },
+    ...(deps.resolveSpacePreviewUrl
+      ? { resolveSpacePreviewUrl: deps.resolveSpacePreviewUrl }
+      : {}),
     shouldPreferForDesktopScreenshot: (visibleWaylandWindowCount: number) => {
       if (!isEnabled() || !hostBrowser) return false;
       const st = hostBrowser.getStatus();
@@ -824,7 +1017,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (!isEnabled() || !hostBrowser) {
         return { ok: false, error: 'Host GPU browser is unavailable' };
       }
-      const safetyErr = validateCdpCommandSafety(method, params);
+      const safetyErr = validateCdpCommandSafety(method, params, navUrlOptions);
       if (safetyErr) {
         return { ok: false, targetId: targetId ?? null, error: safetyErr };
       }
@@ -832,7 +1025,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (cursor) {
         broadcastCursor(cursor);
       }
-      lastActiveSurface = 'host-browser';
+      setActiveSurface('host-browser');
       return hostBrowser.cdpCommand<T>(method, params, targetId);
     },
     cdpBatch: async (
@@ -844,7 +1037,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       }
       let bestCursor: { x: number; y: number; action: string } | null = null;
       for (const cmd of commands) {
-        const safetyErr = validateCdpCommandSafety(cmd.method, cmd.params);
+        const safetyErr = validateCdpCommandSafety(cmd.method, cmd.params, navUrlOptions);
         if (safetyErr) {
           return { ok: false, targetId: targetId ?? null, error: safetyErr };
         }
@@ -858,7 +1051,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (bestCursor) {
         broadcastCursor(bestCursor);
       }
-      lastActiveSurface = 'host-browser';
+      setActiveSurface('host-browser');
       return hostBrowser.cdpBatch(commands, targetId);
     },
   };

@@ -933,7 +933,8 @@ test('/ws/host-browser enforces origin/host auth, streams binary JPEG frames, an
     assert.ok(decodedCached);
     assert.deepEqual(decodedCached.jpeg, sampleJpeg);
 
-    // 5. AGENT_CONTROL gating: mouse, wheel, key MUST be blocked, while viewport resize succeeds (clamped, ignoring < 100px)!
+    // 5. AGENT_CONTROL gating: mouse, wheel, key MUST be blocked; narrow (<1024px) resizes from read-only viewers
+    //    MUST be rejected while aspect-matched desktop resizes (>=1024px, height clamped [640, 1800]) succeed!
     ws1.send(JSON.stringify({ type: 'mouse', eventType: 'mousePressed', x: 100, y: 120, button: 'left', clickCount: 1 }));
     ws1.send(JSON.stringify({ type: 'wheel', x: 100, y: 120, deltaX: 0, deltaY: 120 }));
     ws1.send(JSON.stringify({ type: 'key', eventType: 'keyDown', key: 'a', code: 'KeyA', text: 'a' }));
@@ -941,8 +942,12 @@ test('/ws/host-browser enforces origin/host auth, streams binary JPEG frames, an
     ws1.send(JSON.stringify({ type: 'resize', width: 900, height: 600, dpr: 2 }));
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(mock.dispatchedInputs.length, 0, 'All human input must be blocked during AGENT_CONTROL');
-    assert.equal(mock.browser.getStatus().viewport.width, 900, 'Viewport resize must succeed during AGENT_CONTROL');
-    assert.equal(mock.browser.getStatus().viewport.height, 600);
+    assert.equal(mock.browser.getStatus().viewport.width, 1280, 'Narrow (<1024px) resize must be rejected during AGENT_CONTROL');
+
+    ws1.send(JSON.stringify({ type: 'resize', width: 1024, height: 1071, dpr: 2 }));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(mock.browser.getStatus().viewport.width, 1024, 'Desktop-width (>=1024px) resize must succeed during AGENT_CONTROL');
+    assert.equal(mock.browser.getStatus().viewport.height, 1071);
     assert.equal(mock.browser.getStatus().viewport.dpr, 2);
 
     // 6. HUMAN_TAKEOVER by console-1: console-1 input + resize flow, console-2 input AND resize remain blocked!
@@ -952,19 +957,19 @@ test('/ws/host-browser enforces origin/host auth, streams binary JPEG frames, an
     ws2.send(JSON.stringify({ type: 'resize', width: 640, height: 480, dpr: 1 }));
     await new Promise((r) => setTimeout(r, 50));
     assert.equal(mock.dispatchedInputs.length, 0, 'Non-controller client input must remain blocked during exclusive takeover');
-    assert.equal(mock.browser.getStatus().viewport.width, 900, 'Non-controller client resize must remain blocked during exclusive takeover');
+    assert.equal(mock.browser.getStatus().viewport.width, 1024, 'Non-controller client resize must remain blocked during exclusive takeover');
 
     ws1.send(JSON.stringify({ type: 'mouse', eventType: 'mousePressed', x: 240, y: 180, button: 'left', clickCount: 1, modifiers: 8 }));
     ws1.send(JSON.stringify({ type: 'wheel', x: 240, y: 180, deltaX: 0, deltaY: 240 }));
     ws1.send(JSON.stringify({ type: 'key', eventType: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }));
-    ws1.send(JSON.stringify({ type: 'resize', width: 1024, height: 640, dpr: 2 }));
+    ws1.send(JSON.stringify({ type: 'resize', width: 880, height: 640, dpr: 2 }));
     await new Promise((r) => setTimeout(r, 80));
 
     assert.equal(mock.dispatchedInputs.length, 3);
     assert.equal(mock.dispatchedInputs[0]?.type, 'mouse');
     assert.equal(mock.dispatchedInputs[1]?.type, 'wheel');
     assert.equal(mock.dispatchedInputs[2]?.type, 'key');
-    assert.equal(mock.browser.getStatus().viewport.width, 1024);
+    assert.equal(mock.browser.getStatus().viewport.width, 880);
     assert.equal(mock.browser.getStatus().viewport.height, 640);
 
     // 7. Handback back to AGENT_CONTROL: input immediately blocked again while resize still works, and Agent CDP click broadcasts cursor!
