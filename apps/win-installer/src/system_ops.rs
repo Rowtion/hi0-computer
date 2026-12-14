@@ -9,7 +9,6 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-#[cfg(windows)]
 fn escape_ps(s: &str) -> String {
     s.replace('\'', "''")
 }
@@ -281,10 +280,73 @@ pub fn run_sandbox_setup(install_dir: &Path) -> i32 {
     }
 }
 
-/// Launch Hi0.exe de-elevated as normal user via explorer.exe.
+/// Build PowerShell snippet that creates a temporary shortcut pointing to
+/// `<install_dir>\Hi0.exe --show-window` so de-elevated launch via `explorer.exe`
+/// passes `--show-window` and reveals the window after install or self-update.
+pub fn build_relaunch_hi0_ps_script(install_dir: &Path, shortcut_path: &Path) -> String {
+    let inst_str = escape_ps(&install_dir.to_string_lossy());
+    let lnk_str = escape_ps(&shortcut_path.to_string_lossy());
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+$instDir = '{inst_str}'
+$hi0Exe = Join-Path $instDir 'Hi0.exe'
+$lnkPath = '{lnk_str}'
+$lnkDir = Split-Path -Parent $lnkPath
+if ($lnkDir) {{ New-Item -ItemType Directory -Path $lnkDir -Force | Out-Null }}
+$ws = New-Object -ComObject WScript.Shell
+$sc = $ws.CreateShortcut($lnkPath)
+$sc.TargetPath = $hi0Exe
+$sc.Arguments = '--show-window'
+$sc.WorkingDirectory = $instDir
+$sc.Save()
+"#
+    )
+}
+
+/// Launch Hi0.exe de-elevated as normal user via explorer.exe with `--show-window`
+/// so post-install and post-upgrade relaunches always reveal the main window.
 pub fn launch_hi0_de_elevated(install_dir: &Path) {
     #[cfg(windows)]
     {
+        // Best-effort one-shot show-window marker as fallback if explorer launches Hi0.exe directly
+        if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+            let trimmed = local_app_data.trim();
+            if !trimmed.is_empty() {
+                let marker_dir = PathBuf::from(trimmed).join("Hi0");
+                let _ = fs::create_dir_all(&marker_dir);
+                let _ = fs::write(marker_dir.join("show-window-once"), b"1");
+            }
+        }
+
+        // Prefer a temporary .lnk shortcut in %ProgramData%\Hi0 (readable by all interactive users
+        // even under split-account UAC) so explorer.exe passes `--show-window` de-elevated.
+        let shortcut_base = env::var("ProgramData")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(|v| PathBuf::from(v).join("Hi0"))
+            .unwrap_or_else(env::temp_dir);
+        let lnk_path = shortcut_base.join(format!("hi0-relaunch-{}.lnk", std::process::id()));
+        let ps_script = build_relaunch_hi0_ps_script(install_dir, &lnk_path);
+        let (code, _) = run_ps_hidden(&ps_script);
+        if code == 0 && lnk_path.is_file() {
+            let _ = Command::new("explorer.exe").arg(&lnk_path).spawn();
+            let escaped_lnk = escape_ps(&lnk_path.to_string_lossy());
+            let _ = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &format!(
+                        "Start-Sleep -Seconds 10; Remove-Item -Force '{}' -ErrorAction SilentlyContinue",
+                        escaped_lnk
+                    ),
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+            return;
+        }
+
         let hi0_exe = install_dir.join("Hi0.exe");
         let _ = Command::new("explorer.exe").arg(hi0_exe).spawn();
     }
@@ -424,4 +486,22 @@ if (Test-Path $instDir) {{
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_relaunch_hi0_ps_script;
+    use std::path::Path;
+
+    #[test]
+    fn relaunch_shortcut_script_passes_show_window_and_escapes_quotes() {
+        let script = build_relaunch_hi0_ps_script(
+            Path::new(r"C:\Program Files\O'Brien\Hi0"),
+            Path::new(r"C:\ProgramData\Hi0\hi0-relaunch-123.lnk"),
+        );
+        assert!(script.contains("$sc.Arguments = '--show-window'"));
+        assert!(script.contains("O''Brien"));
+        assert!(script.contains("Join-Path $instDir 'Hi0.exe'"));
+        assert!(script.contains("hi0-relaunch-123.lnk"));
+    }
 }

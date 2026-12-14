@@ -28,9 +28,11 @@ use tao::platform::windows::WindowExtWindows;
 
 use crate::i18n::ShellStrings;
 use crate::runtime::{
+    clear_pending_update_handoff, consume_pending_update_script, consume_show_window_once_marker,
     is_local_port_available, log_shell, open_logs_folder, open_url_in_browser,
-    pick_free_local_port, probe_hub_status, resolve_runtime_paths, spawn_hub_process,
-    webview_data_dir,
+    pick_free_local_port, probe_hub_status, probe_hub_status_detailed, resolve_runtime_paths,
+    spawn_detached_update_script, spawn_hub_process, terminate_stale_hub_on_port,
+    webview_data_dir, HubProbeResult,
 };
 #[cfg(windows)]
 use crate::win32::{apply_window_chrome, set_window_dark_mode};
@@ -266,7 +268,10 @@ fn classify_main_frame_navigation(uri: &str, hub_port: u16, hub_loaded: bool) ->
         return MainFrameNavPolicy::OpenExternal;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if !hub_loaded && (lower == "about:blank" || lower.starts_with("data:text/html")) {
+    if lower == "about:blank" {
+        return MainFrameNavPolicy::Allow;
+    }
+    if !hub_loaded && lower.starts_with("data:text/html") {
         return MainFrameNavPolicy::Allow;
     }
     if lower.starts_with("https://") || lower.starts_with("http://") {
@@ -386,21 +391,32 @@ fn kick_hub_bootstrap(
             guard.port
         };
 
-        if let Some(probe) = probe_hub_status(port) {
-            {
-                let mut guard = hub_state.lock().unwrap();
-                guard.loaded = true;
+        match probe_hub_status_detailed(port) {
+            HubProbeResult::Ready(probe) => {
+                {
+                    let mut guard = hub_state.lock().unwrap();
+                    guard.loaded = true;
+                }
+                let url = format!("http://127.0.0.1:{port}");
+                log_shell(&format!(
+                    "hub ready url={url} needs_onboarding={}",
+                    probe.needs_onboarding
+                ));
+                let _ = proxy.send_event(UserEvent::HubReady {
+                    url,
+                    needs_onboarding: probe.needs_onboarding,
+                });
+                return;
             }
-            let url = format!("http://127.0.0.1:{port}");
-            log_shell(&format!(
-                "hub ready url={url} needs_onboarding={}",
-                probe.needs_onboarding
-            ));
-            let _ = proxy.send_event(UserEvent::HubReady {
-                url,
-                needs_onboarding: probe.needs_onboarding,
-            });
-            return;
+            HubProbeResult::StaleVersion { found_version } => {
+                log_shell(&format!(
+                    "stale Hi0 Hub (version={}, expected={}) holds port {port}; terminating stale Hub to reclaim port",
+                    found_version.as_deref().unwrap_or("unknown"),
+                    env!("CARGO_PKG_VERSION")
+                ));
+                terminate_stale_hub_on_port(port);
+            }
+            HubProbeResult::NotHi0 => {}
         }
 
         if true {
@@ -540,6 +556,7 @@ fn main() {
     };
 
     log_shell("hi0-win-shell starting");
+    clear_pending_update_handoff();
 
     let initial_locale = ShellStrings::normalize_locale(Some(&detect_system_locale()));
     let locale_ref = Arc::new(Mutex::new(initial_locale));
@@ -566,7 +583,8 @@ fn main() {
         let _ = menu_proxy.send_event(UserEvent::TrayMenu(event.id.0));
     }));
     let force_show_window =
-        should_force_show_window(&cli_args, env::var("HI0_SHOW_WINDOW").ok().as_deref());
+        should_force_show_window(&cli_args, env::var("HI0_SHOW_WINDOW").ok().as_deref())
+            || consume_show_window_once_marker();
 
     let tray_proxy = proxy.clone();
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
@@ -884,12 +902,20 @@ fn main() {
                     IpcMessage::QuitForUpdate => {
                         log_shell("quitting for in-app update");
                         terminating.store(true, Ordering::SeqCst);
-                        let mut g = hub_state.lock().unwrap();
-                        if let Some(ref mut ch) = g.child {
-                            let _ = ch.kill();
-                            let _ = ch.wait();
+                        let pending_script = consume_pending_update_script();
+                        shutdown_hub(&hub_state);
+                        if let Some(script_path) = pending_script {
+                            match spawn_detached_update_script(&script_path) {
+                                Ok(()) => log_shell(&format!(
+                                    "spawned detached update script {}",
+                                    script_path.display()
+                                )),
+                                Err(err) => log_shell(&format!(
+                                    "failed to spawn detached update script {}: {err}",
+                                    script_path.display()
+                                )),
+                            }
                         }
-                        g.child = None;
                         *control_flow = ControlFlow::Exit;
                     }
                     IpcMessage::Log { message } => {
@@ -993,7 +1019,10 @@ mod tests {
         boot_html, classify_main_frame_navigation, is_trusted_ipc_sender_uri,
         should_force_show_window, startup_error_html, MainFrameNavPolicy,
     };
-    use crate::runtime::{parse_hub_status_probe, HubStatusProbe};
+    use crate::runtime::{
+        build_terminate_stale_hub_ps_script, classify_hub_status_probe, parse_hub_status_probe,
+        validate_pending_update_handoff, HubProbeResult, HubStatusProbe,
+    };
 
     #[test]
     fn quiet_tray_startup_matches_macos_and_opens_on_first_run_or_explicit_flag() {
@@ -1039,6 +1068,89 @@ mod tests {
         );
         // Version mismatch -> reject stale Hub from previous version
         assert_eq!(parse_hub_status_probe(steady, "0.3.1", false), None);
+        assert_eq!(
+            classify_hub_status_probe(steady, "0.3.1", false),
+            HubProbeResult::StaleVersion {
+                found_version: Some("0.3.0".to_string())
+            }
+        );
+        // Non-Hi0 JSON/HTML on port -> NotHi0 (distinct from StaleVersion)
+        assert_eq!(
+            classify_hub_status_probe(r#"{"status":"ok"}"#, "0.3.0", false),
+            HubProbeResult::NotHi0
+        );
+        // Explicit spaceInitialized=false or idle+!ready triggers onboarding
+        let uninit = r#"{"ok":true,"appVersion":"0.3.0","spaceInitialized":false,"control":{"state":"HUMAN_TAKEOVER"},"bootstrap":{"ready":false,"phase":"idle"}}"#;
+        assert_eq!(
+            classify_hub_status_probe(uninit, "0.3.0", false),
+            HubProbeResult::Ready(HubStatusProbe {
+                needs_onboarding: true
+            })
+        );
+        let stale_script = build_terminate_stale_hub_ps_script(17700);
+        assert!(stale_script.contains("17700"));
+        assert!(stale_script.contains("wland-hub"));
+    }
+
+    #[test]
+    fn allows_about_blank_unload_when_hub_loaded_while_keeping_ipc_blocked() {
+        assert_eq!(
+            classify_main_frame_navigation("about:blank", 18123, true),
+            MainFrameNavPolicy::Allow
+        );
+        assert_eq!(
+            classify_main_frame_navigation("ABOUT:BLANK", 18123, true),
+            MainFrameNavPolicy::Allow
+        );
+        assert_eq!(
+            classify_main_frame_navigation("data:text/html,<h1>x</h1>", 18123, true),
+            MainFrameNavPolicy::Block
+        );
+        assert!(!is_trusted_ipc_sender_uri("about:blank", 18123, true));
+    }
+
+    #[test]
+    fn validates_pending_windows_update_handoff_strictly() {
+        let base = std::env::temp_dir().join(format!(
+            "hi0-handoff-test-{}",
+            std::process::id()
+        ));
+        let apply_dir = base.join("hi0-apply-abc123");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&apply_dir).unwrap();
+        let script_path = apply_dir.join("apply-update.ps1");
+        std::fs::write(&script_path, "Write-Output 'ok'").unwrap();
+        let other_path = apply_dir.join("evil.ps1");
+        std::fs::write(&other_path, "Write-Output 'bad'").unwrap();
+
+        let now_ms = 1_700_000_000_000u64;
+        let valid_json = serde_json::json!({
+            "scriptPath": script_path.to_string_lossy(),
+            "shellPid": 4242u32,
+            "createdAt": now_ms - 5_000
+        })
+        .to_string();
+        assert!(validate_pending_update_handoff(&valid_json, 4242, &base, now_ms).is_some());
+        // Wrong PID rejected
+        assert!(validate_pending_update_handoff(&valid_json, 9999, &base, now_ms).is_none());
+        // Stale timestamp rejected
+        let stale_json = serde_json::json!({
+            "scriptPath": script_path.to_string_lossy(),
+            "shellPid": 4242u32,
+            "createdAt": now_ms - 600_000
+        })
+        .to_string();
+        assert!(validate_pending_update_handoff(&stale_json, 4242, &base, now_ms).is_none());
+        // Unexpected filename rejected
+        let bad_name_json = serde_json::json!({
+            "scriptPath": other_path.to_string_lossy(),
+            "shellPid": 4242u32,
+            "createdAt": now_ms - 1_000
+        })
+        .to_string();
+        assert!(validate_pending_update_handoff(&bad_name_json, 4242, &base, now_ms).is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

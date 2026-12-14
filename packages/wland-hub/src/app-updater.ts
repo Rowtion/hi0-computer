@@ -9,6 +9,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readFileSync,
   readSync,
   renameSync,
   rmSync,
@@ -23,6 +24,7 @@ const execFileAsync = promisify(execFile);
 
 export const EXPECTED_APPLE_TEAM_ID = 'DCPB7FM7QK';
 export const EXPECTED_BUNDLE_IDENTIFIER = 'app.hi0.space';
+export const HI0_GITHUB_RELEASES_URL = 'https://github.com/Rowtion/hi0-computer/releases';
 
 const ALLOWED_UPDATE_INITIAL_HOSTS = new Set(['dl.hi0.app']);
 const ALLOWED_UPDATE_REDIRECT_HOSTS = new Set([
@@ -79,6 +81,10 @@ export interface MacAppUpdaterOptions {
   stallTimeoutMs?: number;
   /** Verify Windows Authenticode signature before staging installer (default: true on win32). */
   verifyWindowsAuthenticode?: boolean;
+  /** Optional handoff file path written for win-shell to spawn apply-update.ps1 outside its Job Object on QuitForUpdate. */
+  windowsUpdateHandoffFile?: string | null;
+  /** Delay before falling back to direct spawn if win-shell does not consume handoff file (ms, default: 2500; 0 disables fallback). */
+  windowsUpdateHandoffFallbackMs?: number;
 }
 
 export function isAllowedUpdateDownloadUrl(
@@ -199,7 +205,8 @@ export function buildWindowsApplyUpdateScript(params: {
     '  }',
     '}',
     'if (Test-Path $stagedExe) {',
-    '  $argList = @("/S", ("/D=" + $targetDir), "--relaunch")',
+    "  $cleanTargetDir = $targetDir.TrimEnd('\\', '/')",
+    '  $argList = @(\'/S\', (\'/D="\' + $cleanTargetDir + \'"\'), \'--relaunch\')',
     '  try {',
     '    Start-Process -FilePath $stagedExe -ArgumentList $argList -Verb RunAs -Wait -ErrorAction Stop',
     '  } catch {',
@@ -280,7 +287,7 @@ APPLESCRIPT
 fi
 
 rm -rf "$STAGING_ROOT" 2>/dev/null || true
-/usr/bin/open -n "$TARGET" >/dev/null 2>&1 || true
+/usr/bin/open -n "$TARGET" --args --show-window >/dev/null 2>&1 || true
 rm -f "$0" 2>/dev/null || true
 `;
 }
@@ -347,9 +354,12 @@ export class MacAppUpdater {
   private readonly expectedBundleId: string;
   private readonly fetchFn: typeof fetch;
   private readonly execFileFn: NonNullable<MacAppUpdaterOptions['execFileFn']>;
+  private readonly hasCustomExecFileFn: boolean;
   private readonly spawnDetachedFn: NonNullable<MacAppUpdaterOptions['spawnDetachedFn']>;
   private readonly stallTimeoutMs: number;
   private readonly verifyWindowsAuthenticode: boolean;
+  private readonly windowsUpdateHandoffFile: string | null;
+  private readonly windowsUpdateHandoffFallbackMs: number;
   private inFlight: Promise<AppUpdateSnapshot> | null = null;
   private stagingRootDir: string | null = null;
   private snapshot: AppUpdateSnapshot;
@@ -373,10 +383,22 @@ export class MacAppUpdater {
     this.expectedBundleId = options.expectedBundleId ?? EXPECTED_BUNDLE_IDENTIFIER;
     this.fetchFn = options.fetchFn ?? fetch;
     this.execFileFn = options.execFileFn ?? defaultExecFile;
+    this.hasCustomExecFileFn = Boolean(options.execFileFn);
     this.spawnDetachedFn =
       options.spawnDetachedFn ?? ((scriptPath) => defaultSpawnDetached(scriptPath, this.platform));
     this.stallTimeoutMs = options.stallTimeoutMs ?? 30_000;
     this.verifyWindowsAuthenticode = options.verifyWindowsAuthenticode ?? this.platform === 'win32';
+    this.windowsUpdateHandoffFile =
+      options.windowsUpdateHandoffFile !== undefined
+        ? options.windowsUpdateHandoffFile?.trim() || null
+        : this.platform === 'win32'
+          ? process.env.HI0_WIN_UPDATE_HANDOFF_FILE?.trim() || null
+          : null;
+    this.windowsUpdateHandoffFallbackMs =
+      typeof options.windowsUpdateHandoffFallbackMs === 'number' &&
+      options.windowsUpdateHandoffFallbackMs >= 0
+        ? options.windowsUpdateHandoffFallbackMs
+        : 2_500;
     this.snapshot = {
       phase: 'idle',
       targetVersion: null,
@@ -547,19 +569,45 @@ export class MacAppUpdater {
 
   private async verifyWindowsInstallerSignature(exePath: string): Promise<void> {
     const escaped = escapePsSingle(exePath);
-    const { stdout } = await this.execFileFn(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        `$sig = Get-AuthenticodeSignature -FilePath '${escaped}'; if ($sig.Status -ne 'Valid') { Write-Output ('INVALID:' + $sig.Status); exit 1 }; Write-Output ('VALID:' + $sig.SignerCertificate.Subject)`,
-      ],
-      { timeout: 30_000 },
-    );
-    if (!stdout.trim().startsWith('VALID:')) {
-      throw new Error(`Windows installer Authenticode signature check failed: ${stdout.trim() || 'unknown'}`);
+    let stdout = '';
+    let stderr = '';
+    let execErr: unknown = null;
+    try {
+      const res = await this.execFileFn(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `$sig = Get-AuthenticodeSignature -FilePath '${escaped}'; if ($sig.Status -ne 'Valid') { Write-Output ('INVALID:' + $sig.Status); exit 1 }; Write-Output ('VALID:' + $sig.SignerCertificate.Subject)`,
+        ],
+        { timeout: 30_000 },
+      );
+      stdout = res.stdout;
+      stderr = res.stderr;
+    } catch (err) {
+      execErr = err;
+      const errObj = err as { stdout?: unknown; stderr?: unknown; message?: unknown };
+      stdout = typeof errObj?.stdout === 'string' ? errObj.stdout : '';
+      stderr = typeof errObj?.stderr === 'string' ? errObj.stderr : '';
     }
+
+    const trimmed = stdout.trim();
+    if (!execErr && trimmed.startsWith('VALID:')) {
+      return;
+    }
+
+    const combined = `${trimmed}\n${stderr.trim()}\n${execErr instanceof Error ? execErr.message : ''}`;
+    const invalidMatch = combined.match(/INVALID:([A-Za-z0-9_ -]+)/);
+    const status = invalidMatch?.[1]?.trim() || trimmed || 'Unknown';
+    if (/NotSigned/i.test(status)) {
+      throw new Error(
+        `Windows installer is not Authenticode-signed (NotSigned), so automatic in-app installation is blocked for security. Please download and run the installer manually from GitHub Releases (${HI0_GITHUB_RELEASES_URL}).`,
+      );
+    }
+    throw new Error(
+      `Windows installer Authenticode signature verification failed (${status}). Automatic in-app installation was blocked; please download and run the installer manually from GitHub Releases (${HI0_GITHUB_RELEASES_URL}).`,
+    );
   }
 
   private async verifyStagedBundle(stagedAppPath: string): Promise<void> {
@@ -791,7 +839,7 @@ export class MacAppUpdater {
       }
 
       verifyWindowsInstallerSfx(cachedExePath);
-      if (this.verifyWindowsAuthenticode && process.platform === 'win32') {
+      if (this.verifyWindowsAuthenticode && (process.platform === 'win32' || this.hasCustomExecFileFn)) {
         await this.verifyWindowsInstallerSignature(cachedExePath);
       }
 
@@ -851,7 +899,41 @@ export class MacAppUpdater {
         shellPid: this.shellPid,
       });
       writeFileSync(scriptPath, `\uFEFF${script}`, 'utf8');
-      this.spawnDetachedFn(scriptPath);
+      if (this.windowsUpdateHandoffFile) {
+        const handoffPath = this.windowsUpdateHandoffFile;
+        mkdirSync(dirname(handoffPath), { recursive: true });
+        const tmpHandoff = `${handoffPath}.tmp.${process.pid}`;
+        writeFileSync(
+          tmpHandoff,
+          JSON.stringify({
+            scriptPath,
+            shellPid: this.shellPid,
+            stagedExePath: this.snapshot.stagedAppPath,
+            targetInstallDir: this.targetAppPath,
+            createdAt: Date.now(),
+          }),
+          'utf8',
+        );
+        renameSync(tmpHandoff, handoffPath);
+        if (this.windowsUpdateHandoffFallbackMs > 0) {
+          const timer = setTimeout(() => {
+            try {
+              if (!existsSync(handoffPath)) return;
+              const raw = JSON.parse(readFileSync(handoffPath, 'utf8')) as {
+                scriptPath?: unknown;
+              };
+              if (raw.scriptPath !== scriptPath) return;
+              rmSync(handoffPath, { force: true });
+              this.spawnDetachedFn(scriptPath);
+            } catch {
+              // Ignore fallback error if handoff was concurrently consumed
+            }
+          }, this.windowsUpdateHandoffFallbackMs);
+          timer.unref();
+        }
+      } else {
+        this.spawnDetachedFn(scriptPath);
+      }
     } else {
       const scriptPath = join(scriptDir, 'apply-update.sh');
       const script = buildMacAtomicSwapScript({

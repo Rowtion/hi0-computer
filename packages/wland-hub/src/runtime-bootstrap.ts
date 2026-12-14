@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statfsSync,
   statSync,
@@ -81,7 +82,18 @@ export interface RuntimeBootstrapSnapshot {
   error: string | null;
   errorCode: RuntimeBootstrapErrorCode | null;
   canRetry: boolean;
+  installedImageVersion?: string | null;
+  installedImageSha256?: string | null;
   updatedAt: number;
+}
+
+export interface InstalledRuntimeImageState {
+  image: string;
+  arch: string;
+  format: 'oci' | 'wsl-rootfs';
+  version: string | null;
+  sha256: string | null;
+  importedAt: string;
 }
 
 export interface RuntimeBootstrapStartOptions {
@@ -101,6 +113,8 @@ export interface RuntimeBootstrapDriver {
   hasImage(imageRef?: string): Promise<boolean>;
   loadImageArchive(tarPath: string): Promise<void>;
   ensureRunning(): Promise<{ vmRunning: boolean; waylandReady: boolean }>;
+  /** Optional reset hook used after upgrading an existing local runtime image so the running container is recreated. */
+  reset?(): Promise<{ vmRunning: boolean; waylandReady: boolean }>;
 }
 
 export interface RuntimeBootstrapManagerOptions {
@@ -116,11 +130,17 @@ export interface RuntimeBootstrapManagerOptions {
   fetchFn?: typeof fetch;
   /** Optional download idle-stall timeout in ms (defaults to 30000ms). */
   stallTimeoutMs?: number;
+  /** Whether to check remote manifest freshness when a local image already exists (offline-safe). */
+  checkRemoteFreshness?: boolean;
+  /** Timeout in ms for offline-safe remote manifest freshness check (defaults to 5000ms). */
+  freshnessCheckTimeoutMs?: number;
   /** Optional status change listener for logging / push events. */
   onChange?: (snapshot: RuntimeBootstrapSnapshot) => void;
 }
 
 export const DEFAULT_RUNTIME_MANIFEST_URL = 'https://dl.hi0.app/runtime/v1/manifest.json';
+export const RUNTIME_IMAGE_STATE_FILENAME = 'runtime-image-state.json';
+export const MIN_RECOMMENDED_RUNTIME_VERSION = '1.1.0';
 export const APPLE_CONTAINER_RELEASES_URL = 'https://github.com/apple/container/releases';
 export const WSL2_INSTALL_DOCS_URL = 'https://learn.microsoft.com/windows/wsl/install';
 export const DOCKER_DOWNLOAD_URL = 'https://www.docker.com/products/docker-desktop/';
@@ -175,6 +195,68 @@ function parseContentRangeTotal(header: string | null): number | null {
   return Number.isFinite(total) && total > 0 ? total : null;
 }
 
+export function compareRuntimeVersions(a: string, b: string): number {
+  const parse = (raw: string): number[] =>
+    raw
+      .trim()
+      .replace(/^v/i, '')
+      .split('-')[0]!
+      .split('.')
+      .map((part) => {
+        const n = Number.parseInt(part, 10);
+        return Number.isFinite(n) && n >= 0 ? n : 0;
+      });
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const va = pa[i] ?? 0;
+    const vb = pb[i] ?? 0;
+    if (va !== vb) return va > vb ? 1 : -1;
+  }
+  return 0;
+}
+
+export function isRuntimeImageOutdated(
+  installed: InstalledRuntimeImageState | null,
+  remote: RuntimeImageManifest,
+  expected: { image: string; arch: string; format: 'oci' | 'wsl-rootfs' },
+  minVersionWithoutMarker: string = MIN_RECOMMENDED_RUNTIME_VERSION,
+): boolean {
+  const remoteVer = remote.version?.trim() || '';
+  const remoteSha = remote.sha256?.trim().toLowerCase() || '';
+
+  if (
+    installed &&
+    installed.image === expected.image &&
+    installed.arch === expected.arch &&
+    installed.format === expected.format
+  ) {
+    const installedVer = installed.version?.trim() || '';
+    const installedSha = installed.sha256?.trim().toLowerCase() || '';
+    if (remoteVer && installedVer && compareRuntimeVersions(remoteVer, installedVer) < 0) {
+      return false;
+    }
+    if (remoteSha && installedSha) {
+      return remoteSha !== installedSha;
+    }
+    if (remoteVer && installedVer) {
+      return compareRuntimeVersions(remoteVer, installedVer) > 0;
+    }
+    if (remoteSha && !installedSha && remoteVer && compareRuntimeVersions(remoteVer, minVersionWithoutMarker) >= 0) {
+      return true;
+    }
+    return false;
+  }
+
+  // Legacy local image with no runtime-image-state.json (e.g. v0.2.2 -> v0.3.0 upgrade):
+  // trigger automatic refresh once a >= minVersionWithoutMarker (1.1.0+) hardened image is published.
+  if (remoteVer && compareRuntimeVersions(remoteVer, minVersionWithoutMarker) >= 0) {
+    return true;
+  }
+  return false;
+}
+
 export class RuntimeBootstrapManager {
   private readonly driver: RuntimeBootstrapDriver;
   private readonly cacheDir: string;
@@ -183,6 +265,8 @@ export class RuntimeBootstrapManager {
   private readonly directTarballSha256?: string;
   private readonly fetchFn: typeof fetch;
   private readonly stallTimeoutMs: number;
+  private readonly checkRemoteFreshness: boolean;
+  private readonly freshnessCheckTimeoutMs: number;
   private readonly onChange?: (snapshot: RuntimeBootstrapSnapshot) => void;
 
   private state: RuntimeBootstrapSnapshot;
@@ -209,6 +293,23 @@ export class RuntimeBootstrapManager {
       typeof options.stallTimeoutMs === 'number' && options.stallTimeoutMs > 0
         ? options.stallTimeoutMs
         : 30_000;
+    const isNodeTestRunner =
+      process.execArgv.includes('--test') || Boolean(process.env.NODE_TEST_CONTEXT);
+    const envSkipFreshness =
+      process.env.HI0_SKIP_RUNTIME_FRESHNESS_CHECK === '1' ||
+      process.env.HI0_SKIP_RUNTIME_FRESHNESS_CHECK?.toLowerCase() === 'true';
+    const hasExplicitRemoteSource = Boolean(
+      options.fetchFn ||
+        options.manifestUrl?.trim() ||
+        process.env.HI0_RUNTIME_MANIFEST_URL?.trim(),
+    );
+    this.checkRemoteFreshness =
+      options.checkRemoteFreshness ??
+      (!envSkipFreshness && (!isNodeTestRunner || hasExplicitRemoteSource));
+    this.freshnessCheckTimeoutMs =
+      typeof options.freshnessCheckTimeoutMs === 'number' && options.freshnessCheckTimeoutMs > 0
+        ? options.freshnessCheckTimeoutMs
+        : 5_000;
     this.onChange = options.onChange;
 
     const hostPlatform = getHostPlatform();
@@ -217,6 +318,7 @@ export class RuntimeBootstrapManager {
     const runtimeImageFormat: 'oci' | 'wsl-rootfs' =
       this.driver.imageFormat ?? (runtimeEngine === 'wsl2' ? 'wsl-rootfs' : 'oci');
     const guestArch: GuestArch = this.driver.guestArch ?? getDefaultGuestArch();
+    const persistedImageState = this.readInstalledImageState();
 
     this.state = {
       phase: 'idle',
@@ -240,12 +342,68 @@ export class RuntimeBootstrapManager {
       error: null,
       errorCode: null,
       canRetry: false,
+      ...(persistedImageState
+        ? {
+            installedImageVersion: persistedImageState.version,
+            installedImageSha256: persistedImageState.sha256,
+          }
+        : {}),
       updatedAt: Date.now(),
     };
   }
 
   getSnapshot(): RuntimeBootstrapSnapshot {
     return { ...this.state };
+  }
+
+  getImageStatePath(): string {
+    return join(this.cacheDir, RUNTIME_IMAGE_STATE_FILENAME);
+  }
+
+  readInstalledImageState(): InstalledRuntimeImageState | null {
+    const statePath = this.getImageStatePath();
+    if (!existsSync(statePath)) return null;
+    try {
+      const parsed = JSON.parse(readFileSync(statePath, 'utf8')) as Partial<InstalledRuntimeImageState>;
+      if (
+        typeof parsed.image !== 'string' ||
+        typeof parsed.arch !== 'string' ||
+        (parsed.format !== 'oci' && parsed.format !== 'wsl-rootfs')
+      ) {
+        return null;
+      }
+      return {
+        image: parsed.image,
+        arch: parsed.arch,
+        format: parsed.format,
+        version: typeof parsed.version === 'string' && parsed.version.trim() ? parsed.version.trim() : null,
+        sha256: typeof parsed.sha256 === 'string' && parsed.sha256.trim() ? parsed.sha256.trim().toLowerCase() : null,
+        importedAt: typeof parsed.importedAt === 'string' ? parsed.importedAt : new Date(0).toISOString(),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private writeInstalledImageState(manifest: RuntimeImageManifest): InstalledRuntimeImageState {
+    const record: InstalledRuntimeImageState = {
+      image: manifest.image || this.driver.image,
+      arch: manifest.arch || this.state.guestArch,
+      format: manifest.format ?? this.state.runtimeImageFormat,
+      version: manifest.version?.trim() || null,
+      sha256: manifest.sha256?.trim().toLowerCase() || null,
+      importedAt: new Date().toISOString(),
+    };
+    try {
+      mkdirSync(this.cacheDir, { recursive: true });
+      const statePath = this.getImageStatePath();
+      const tmpPath = `${statePath}.tmp.${process.pid}`;
+      writeFileSync(tmpPath, `${JSON.stringify(record, null, 2)}\n`, 'utf8');
+      renameSync(tmpPath, statePath);
+    } catch {
+      // Non-fatal: image is already imported into the container engine
+    }
+    return record;
   }
 
   private patch(updates: Partial<RuntimeBootstrapSnapshot>): void {
@@ -419,25 +577,63 @@ export class RuntimeBootstrapManager {
     }
     if (isStale()) return this.getSnapshot();
 
-    // 3. Fast path: local image already exists (returning users / dev machines)
+    // 3. Check local image presence & offline-safe remote manifest freshness
     const imageExists = await this.driver.hasImage(this.driver.image);
     if (isStale()) return this.getSnapshot();
     this.patch({ imagePresent: imageExists });
 
-    if (!imageExists) {
+    let preFetchedManifest: RuntimeImageManifest | null = null;
+    let needsImageImport = !imageExists;
+    let upgradingExistingImage = false;
+
+    if (imageExists && this.checkRemoteFreshness && !this.directTarballUrl) {
+      const installedState = this.readInstalledImageState();
+      try {
+        const remoteManifest = await this.resolveManifest(
+          opts,
+          signal,
+          this.freshnessCheckTimeoutMs,
+        );
+        if (isStale()) return this.getSnapshot();
+        if (
+          isRuntimeImageOutdated(installedState, remoteManifest, {
+            image: this.driver.image,
+            arch: this.state.guestArch,
+            format: this.state.runtimeImageFormat,
+          })
+        ) {
+          preFetchedManifest = remoteManifest;
+          needsImageImport = true;
+          upgradingExistingImage = true;
+        } else if (installedState) {
+          this.patch({
+            installedImageVersion: installedState.version,
+            installedImageSha256: installedState.sha256,
+          });
+        }
+      } catch {
+        // Offline-safe: if remote manifest is unreachable and local image exists, boot local image.
+      }
+    }
+
+    if (needsImageImport) {
       // 4. Resolve manifest & download runtime archive with HTTP Range resume
       let manifest: RuntimeImageManifest;
-      try {
-        manifest = await this.resolveManifest(opts, signal);
-      } catch (err) {
-        if (isStale()) return this.getSnapshot();
-        this.patch({
-          phase: 'error',
-          error: `无法获取运行环境清单：${(err as Error).message}`,
-          errorCode: 'MANIFEST_FETCH_FAILED',
-          canRetry: true,
-        });
-        return this.getSnapshot();
+      if (preFetchedManifest) {
+        manifest = preFetchedManifest;
+      } else {
+        try {
+          manifest = await this.resolveManifest(opts, signal);
+        } catch (err) {
+          if (isStale()) return this.getSnapshot();
+          this.patch({
+            phase: 'error',
+            error: `无法获取运行环境清单：${(err as Error).message}`,
+            errorCode: 'MANIFEST_FETCH_FAILED',
+            canRetry: true,
+          });
+          return this.getSnapshot();
+        }
       }
       if (isStale()) return this.getSnapshot();
 
@@ -601,7 +797,12 @@ export class RuntimeBootstrapManager {
           createdDecompressedTar = true;
         }
         await this.driver.loadImageArchive(importInputPath);
-        this.patch({ imagePresent: true });
+        const persisted = this.writeInstalledImageState(manifest);
+        this.patch({
+          imagePresent: true,
+          installedImageVersion: persisted.version,
+          installedImageSha256: persisted.sha256,
+        });
       } catch (err) {
         this.patch({
           phase: 'error',
@@ -631,9 +832,13 @@ export class RuntimeBootstrapManager {
     if (isStale()) return this.getSnapshot();
 
     // 7. Boot isolated micro-VM and wait for Wayland display readiness
+    //    When upgrading an existing image in place, recreate the container via reset() if supported.
     this.patch({ phase: 'starting_vm', speedBps: 0, etaSec: null });
     try {
-      const vmStatus = await this.driver.ensureRunning();
+      const vmStatus =
+        upgradingExistingImage && this.driver.reset
+          ? await this.driver.reset()
+          : await this.driver.ensureRunning();
       if (!vmStatus.vmRunning) {
         throw new Error('容器未能进入运行态');
       }
@@ -664,6 +869,7 @@ export class RuntimeBootstrapManager {
   private async resolveManifest(
     opts: RuntimeBootstrapStartOptions,
     signal: AbortSignal,
+    timeoutMs = 15_000,
   ): Promise<RuntimeImageManifest> {
     const targetArch = this.state.guestArch;
     const targetFormat = this.state.runtimeImageFormat;
@@ -678,7 +884,7 @@ export class RuntimeBootstrapManager {
     }
 
     const manifestUrl = opts.manifestUrl?.trim() || this.defaultManifestUrl;
-    const timeoutSignal = AbortSignal.timeout(15_000);
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
     const combinedSignal =
       typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeoutSignal]) : signal;
     const res = await this.fetchFn(manifestUrl, {

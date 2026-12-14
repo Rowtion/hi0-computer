@@ -3,6 +3,9 @@
   "version": "0.3.0",
   "private": true,
   "type": "module",
+  "files": [
+    "dist"
+  ],
   "bin": {
     "hi0-hub": "./dist/cli.js"
   },

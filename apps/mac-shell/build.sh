@@ -136,6 +136,11 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>en</string>
+    <string>zh-Hans</string>
+  </array>
   <key>CFBundleExecutable</key>
   <string>Hi0</string>
   <key>CFBundleIconFile</key>
@@ -148,6 +153,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <string>Hi0 Computer</string>
   <key>CFBundleDisplayName</key>
   <string>Hi0 Computer</string>
+  <key>LSHasLocalizedDisplayName</key>
+  <true/>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -168,6 +175,16 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+
+# Localized InfoPlist.strings so Finder/Launchpad/Spotlight display "Hi0 Computer"
+# while keeping the bundle path at /Applications/Hi0.app for zero-breakage compatibility.
+for loc in en zh-Hans; do
+  mkdir -p "$RESOURCES_DIR/${loc}.lproj"
+  cat > "$RESOURCES_DIR/${loc}.lproj/InfoPlist.strings" <<'STRINGS'
+"CFBundleDisplayName" = "Hi0 Computer";
+"CFBundleName" = "Hi0 Computer";
+STRINGS
+done
 
 if [[ -n "${HI0_CODESIGN_IDENTITY:-}" ]]; then
   ENTITLEMENTS_ARGS=()

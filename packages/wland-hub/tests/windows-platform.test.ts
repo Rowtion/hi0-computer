@@ -30,7 +30,12 @@ import {
   openExternalUrlOnHost,
   openPathInHostFileManager,
 } from '../src/platform.js';
-import { RuntimeBootstrapManager } from '../src/runtime-bootstrap.js';
+import {
+  compareRuntimeVersions,
+  isRuntimeImageOutdated,
+  RUNTIME_IMAGE_STATE_FILENAME,
+  RuntimeBootstrapManager,
+} from '../src/runtime-bootstrap.js';
 import { isDirectoryEmpty, isSensitiveHostRoot } from '../src/space-config.js';
 import { selectReleaseDownloadAsset } from '../src/update-checker.js';
 import { createVmDriver, resolveVmRuntimeKind } from '../src/vm-driver-factory.js';
@@ -660,6 +665,7 @@ test('MacAppUpdater supports Windows in-app self-update with SHA-256, HI0SFX01 v
     const psBody = readFileSync(spawnedScriptPath!, 'utf8');
     assert.match(psBody, /--relaunch/);
     assert.match(psBody, /\/S/);
+    assert.ok(psBody.includes("'/D=\"' + $cleanTargetDir + '\"'"));
     assert.match(psBody, /-Verb RunAs -Wait/);
 
     const customPs = buildWindowsApplyUpdateScript({
@@ -873,6 +879,174 @@ test('WslVmDriver.loadImageArchive clears orphaned ext4.vhdx before --import and
     assert.ok(existsSync(importDirs[1]!));
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image on 1.1.0 manifest, and stays offline-safe', async () => {
+  assert.equal(compareRuntimeVersions('1.1.0', '1.0.0'), 1);
+  assert.equal(compareRuntimeVersions('1.0.0', '1.0.0'), 0);
+  assert.equal(compareRuntimeVersions('1.0.5', '1.1.0'), -1);
+
+  assert.equal(
+    isRuntimeImageOutdated(
+      {
+        image: 'hi0-runtime:v1',
+        arch: 'arm64',
+        format: 'oci',
+        version: '1.2.0',
+        sha256: 'a'.repeat(64),
+        importedAt: new Date().toISOString(),
+      },
+      {
+        image: 'hi0-runtime:v1',
+        arch: 'arm64',
+        format: 'oci',
+        version: '1.1.0',
+        sha256: 'b'.repeat(64),
+        url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar',
+      },
+      { image: 'hi0-runtime:v1', arch: 'arm64', format: 'oci' },
+    ),
+    false,
+    'must not downgrade when installed version is newer than remote manifest',
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-freshness-'));
+  try {
+    const payloadV110 = Buffer.from('hardened-v0.3.0-runtime-image-payload');
+    const shaV110 = createHash('sha256').update(payloadV110).digest('hex');
+
+    // Case 1: Legacy 0.2.2 user (hasImage=true, NO runtime-image-state.json) + remote 1.1.0 published
+    //         -> automatically downloads, re-imports, persists state marker, and calls driver.reset()
+    let loadCalls = 0;
+    let resetCalls = 0;
+    let ensureCalls = 0;
+    const upgradeDriver = {
+      image: 'hi0-runtime:v1',
+      runtime: 'apple-container' as const,
+      guestArch: 'arm64' as const,
+      imageFormat: 'oci' as const,
+      checkContainerCli: async () => true,
+      ensureSystemStarted: async () => {},
+      hasImage: async () => true,
+      loadImageArchive: async () => {
+        loadCalls += 1;
+      },
+      ensureRunning: async () => {
+        ensureCalls += 1;
+        return { vmRunning: true, waylandReady: true };
+      },
+      reset: async () => {
+        resetCalls += 1;
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+    const manifestFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('manifest.json')) {
+        return new Response(
+          JSON.stringify({
+            image: 'hi0-runtime:v1',
+            arch: 'arm64',
+            format: 'oci',
+            version: '1.1.0',
+            url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar',
+            sizeBytes: payloadV110.length,
+            sha256: shaV110,
+            compression: 'none',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(payloadV110, {
+        status: 200,
+        headers: { 'Content-Length': String(payloadV110.length) },
+      });
+    };
+
+    const cache1 = join(dir, 'cache1');
+    const mgr1 = new RuntimeBootstrapManager({
+      driver: upgradeDriver,
+      cacheDir: cache1,
+      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      fetchFn: manifestFetch,
+    });
+    const snap1 = await mgr1.start();
+    assert.equal(snap1.phase, 'ready');
+    assert.equal(loadCalls, 1);
+    assert.equal(resetCalls, 1);
+    assert.equal(ensureCalls, 0);
+    assert.equal(snap1.installedImageVersion, '1.1.0');
+    assert.equal(snap1.installedImageSha256, shaV110);
+    assert.equal(existsSync(join(cache1, RUNTIME_IMAGE_STATE_FILENAME)), true);
+
+    // Case 2: Subsequent launch with matching marker skips download and calls ensureRunning()
+    const mgr2 = new RuntimeBootstrapManager({
+      driver: upgradeDriver,
+      cacheDir: cache1,
+      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      fetchFn: manifestFetch,
+    });
+    const snap2 = await mgr2.start();
+    assert.equal(snap2.phase, 'ready');
+    assert.equal(loadCalls, 1, 'should not re-download when version & sha256 match');
+    assert.equal(ensureCalls, 1);
+
+    // Case 3: Offline mode (manifest fetch throws) still boots existing local image cleanly
+    const cacheOffline = join(dir, 'cache-offline');
+    let offlineLoads = 0;
+    let offlineEnsure = 0;
+    const offlineMgr = new RuntimeBootstrapManager({
+      driver: {
+        ...upgradeDriver,
+        loadImageArchive: async () => {
+          offlineLoads += 1;
+        },
+        ensureRunning: async () => {
+          offlineEnsure += 1;
+          return { vmRunning: true, waylandReady: true };
+        },
+      },
+      cacheDir: cacheOffline,
+      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      fetchFn: async () => {
+        throw new Error('ENETUNREACH offline');
+      },
+    });
+    const offlineSnap = await offlineMgr.start();
+    assert.equal(offlineSnap.phase, 'ready');
+    assert.equal(offlineLoads, 0);
+    assert.equal(offlineEnsure, 1);
+
+    // Case 4: Legacy image without marker when remote still only publishes 1.0.0 does NOT spuriously re-download
+    const cacheOldRemote = join(dir, 'cache-old-remote');
+    let oldRemoteLoads = 0;
+    const oldRemoteMgr = new RuntimeBootstrapManager({
+      driver: {
+        ...upgradeDriver,
+        loadImageArchive: async () => {
+          oldRemoteLoads += 1;
+        },
+      },
+      cacheDir: cacheOldRemote,
+      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            image: 'hi0-runtime:v1',
+            arch: 'arm64',
+            format: 'oci',
+            version: '1.0.0',
+            url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    });
+    const oldRemoteSnap = await oldRemoteMgr.start();
+    assert.equal(oldRemoteSnap.phase, 'ready');
+    assert.equal(oldRemoteLoads, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

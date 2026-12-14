@@ -13,6 +13,10 @@ use crate::win32::{assign_child_to_job, JobObjectGuard};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+#[cfg(windows)]
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
 #[derive(Debug, Clone)]
 pub struct ResolvedRuntime {
@@ -74,25 +78,168 @@ pub struct HubStatusProbe {
     pub needs_onboarding: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HubProbeResult {
+    Ready(HubStatusProbe),
+    StaleVersion { found_version: Option<String> },
+    NotHi0,
+}
+
 pub fn is_first_run_uninitialized() -> bool {
     !app_data_dir().join("space.json").exists()
 }
 
-pub fn parse_hub_status_probe(
+pub fn show_window_once_marker_path() -> PathBuf {
+    app_data_dir().join("show-window-once")
+}
+
+pub fn consume_show_window_once_marker() -> bool {
+    let path = show_window_once_marker_path();
+    if path.is_file() {
+        let _ = fs::remove_file(&path);
+        return true;
+    }
+    false
+}
+
+pub fn pending_update_handoff_path() -> PathBuf {
+    app_data_dir().join("pending-update.json")
+}
+
+pub fn clear_pending_update_handoff() {
+    let path = pending_update_handoff_path();
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PendingUpdateHandoff {
+    #[serde(rename = "scriptPath")]
+    script_path: String,
+    #[serde(rename = "shellPid")]
+    shell_pid: Option<u32>,
+    #[serde(rename = "createdAt")]
+    created_at: Option<u64>,
+}
+
+pub fn validate_pending_update_handoff(
+    raw_json: &str,
+    expected_shell_pid: u32,
+    temp_root: &Path,
+    now_ms: u64,
+) -> Option<PathBuf> {
+    let parsed: PendingUpdateHandoff = serde_json::from_str(raw_json.trim()).ok()?;
+    if parsed.shell_pid != Some(expected_shell_pid) {
+        return None;
+    }
+    let created_at = parsed.created_at?;
+    if now_ms.saturating_sub(created_at) > 300_000 || created_at > now_ms.saturating_add(60_000) {
+        return None;
+    }
+    let script_path = PathBuf::from(parsed.script_path.trim());
+    let file_name = script_path.file_name()?.to_str()?;
+    if !file_name.eq_ignore_ascii_case("apply-update.ps1") {
+        return None;
+    }
+    let parent_name = script_path.parent()?.file_name()?.to_str()?;
+    if !parent_name.to_ascii_lowercase().starts_with("hi0-apply-") {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&script_path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let canon_temp = fs::canonicalize(temp_root).ok()?;
+    let canon_script = fs::canonicalize(&script_path).ok()?;
+    if !canon_script.starts_with(&canon_temp) {
+        return None;
+    }
+    Some(canon_script)
+}
+
+pub fn consume_pending_update_script() -> Option<PathBuf> {
+    let handoff_path = pending_update_handoff_path();
+    let raw = fs::read_to_string(&handoff_path).ok()?;
+    let _ = fs::remove_file(&handoff_path);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    validate_pending_update_handoff(&raw, std::process::id(), &env::temp_dir(), now_ms)
+}
+
+pub fn spawn_detached_update_script(script_path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let args = [
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ];
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(args)
+            .arg(script_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(
+                CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+            );
+        match cmd.spawn() {
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Fallback when an outer job (e.g. CI runner / Windows PCA) forbids breakaway;
+                // Hi0.exe has already closed its own JobObjectGuard before invoking this helper.
+                let mut fallback = Command::new("powershell.exe");
+                fallback
+                    .args(args)
+                    .arg(script_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+                fallback.spawn()?;
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = script_path;
+        Ok(())
+    }
+}
+
+pub fn classify_hub_status_probe(
     body: &str,
     expected_version: &str,
     first_run_uninitialized: bool,
-) -> Option<HubStatusProbe> {
-    let json = serde_json::from_str::<serde_json::Value>(body.trim()).ok()?;
+) -> HubProbeResult {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return HubProbeResult::NotHi0;
+    };
     if json.get("ok").and_then(|v| v.as_bool()) != Some(true) || json.get("control").is_none() {
-        return None;
+        return HubProbeResult::NotHi0;
     }
+    let found_version = json
+        .get("appVersion")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     // Never reuse a stale Hub left over from a previous Hi0 version after an in-place upgrade
-    match json.get("appVersion").and_then(|v| v.as_str()) {
-        Some(ver) if ver == expected_version => {}
-        _ => return None,
+    if found_version.as_deref() != Some(expected_version) {
+        return HubProbeResult::StaleVersion { found_version };
     }
-    let mut needs_onboarding = first_run_uninitialized;
+    let mut needs_onboarding = match json.get("spaceInitialized").and_then(|v| v.as_bool()) {
+        Some(initialized) => !initialized,
+        None => first_run_uninitialized,
+    };
     if !needs_onboarding {
         if let Some(bootstrap) = json.get("bootstrap").and_then(|v| v.as_object()) {
             let ready = bootstrap.get("ready").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -104,38 +251,113 @@ pub fn parse_hub_status_probe(
                     .to_ascii_lowercase();
                 if matches!(
                     phase.as_str(),
-                    "need_container_cli" | "downloading" | "verifying" | "importing" | "error"
+                    "idle" | "need_container_cli" | "downloading" | "verifying" | "importing" | "error"
                 ) {
                     needs_onboarding = true;
                 }
             }
         }
     }
-    Some(HubStatusProbe { needs_onboarding })
+    HubProbeResult::Ready(HubStatusProbe { needs_onboarding })
 }
 
-pub fn probe_hub_status(port: u16) -> Option<HubStatusProbe> {
+#[allow(dead_code)]
+pub fn parse_hub_status_probe(
+    body: &str,
+    expected_version: &str,
+    first_run_uninitialized: bool,
+) -> Option<HubStatusProbe> {
+    match classify_hub_status_probe(body, expected_version, first_run_uninitialized) {
+        HubProbeResult::Ready(probe) => Some(probe),
+        _ => None,
+    }
+}
+
+pub fn probe_hub_status_detailed(port: u16) -> HubProbeResult {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(900)).ok()?;
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(900)) else {
+        return HubProbeResult::NotHi0;
+    };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(900)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(900)));
     let req = format!(
         "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     );
     if stream.write_all(req.as_bytes()).is_err() {
-        return None;
+        return HubProbeResult::NotHi0;
     }
     let mut response = String::new();
     let _ = stream.read_to_string(&mut response);
     if !response.starts_with("HTTP/1.1 200") && !response.starts_with("HTTP/1.0 200") {
-        return None;
+        return HubProbeResult::NotHi0;
     }
-    let (_, body) = response.split_once("\r\n\r\n")?;
-    parse_hub_status_probe(
+    let Some((_, body)) = response.split_once("\r\n\r\n") else {
+        return HubProbeResult::NotHi0;
+    };
+    classify_hub_status_probe(
         body,
         env!("CARGO_PKG_VERSION"),
         is_first_run_uninitialized(),
     )
+}
+
+pub fn probe_hub_status(port: u16) -> Option<HubStatusProbe> {
+    match probe_hub_status_detailed(port) {
+        HubProbeResult::Ready(probe) => Some(probe),
+        _ => None,
+    }
+}
+
+pub fn build_terminate_stale_hub_ps_script(port: u16) -> String {
+    format!(
+        "$ErrorActionPreference = 'SilentlyContinue'; \
+         $pids = @(); \
+         try {{ $pids = @(Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction Stop | Select-Object -ExpandProperty OwningProcess -Unique) }} catch {{}}; \
+         if ($pids.Count -eq 0) {{ \
+           $lines = @(netstat -ano -p TCP | Select-String -Pattern ':{port}\\s+.*LISTENING\\s+(\\d+)'); \
+           foreach ($m in $lines) {{ if ($m.Matches.Count -gt 0) {{ $pids += [int]$m.Matches[0].Groups[1].Value }} }} \
+         }}; \
+         foreach ($procId in ($pids | Select-Object -Unique)) {{ \
+           if ($procId -le 4) {{ continue }}; \
+           $p = Get-CimInstance Win32_Process -Filter \"ProcessId=$procId\" -ErrorAction SilentlyContinue; \
+           if ($p -and ($p.Name -ieq 'node.exe') -and ($p.ExecutablePath -like '*\\Hi0\\*' -or $p.CommandLine -like '*wland-hub*' -or $p.CommandLine -like '*hi0-hub*')) {{ \
+             Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue \
+           }} \
+         }}"
+    )
+}
+
+pub fn terminate_stale_hub_on_port(port: u16) {
+    #[cfg(windows)]
+    {
+        let script = build_terminate_stale_hub_ps_script(port);
+        let _ = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        for _ in 0..25 {
+            if is_local_port_available(port) {
+                log_shell(&format!("stale Hi0 Hub released port {port}"));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        log_shell(&format!("port {port} still busy after stale Hi0 Hub cleanup"));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+    }
 }
 
 fn find_on_path(bin_name: &str) -> Option<PathBuf> {
@@ -278,6 +500,7 @@ pub fn spawn_hub_process(
         .env("HI0_PARENT_STDIN_WATCH", "1")
         .env("HI0_APP_VERSION", env!("CARGO_PKG_VERSION"))
         .env("HI0_SHELL_PID", std::process::id().to_string())
+        .env("HI0_WIN_UPDATE_HANDOFF_FILE", pending_update_handoff_path())
         .stdin(Stdio::piped());
 
     // Expose installed app directory (containing Hi0.exe + runtime/) to enable Windows in-app self-update

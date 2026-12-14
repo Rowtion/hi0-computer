@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   buildMacAtomicSwapScript,
+  buildWindowsApplyUpdateScript,
+  HI0_GITHUB_RELEASES_URL,
   isAllowedUpdateDownloadUrl,
   isValidSelfUpdateTargetApp,
   MacAppUpdater,
@@ -224,7 +226,7 @@ test('MacAppUpdater downloads, verifies SHA-256 + codesign TeamID + spctl, and s
     const scriptBody = readFileSync(spawnedScripts[0]!, 'utf8');
     assert.match(scriptBody, /SHELL_PID='99999'/);
     assert.match(scriptBody, /with administrator privileges/);
-    assert.match(scriptBody, /\/usr\/bin\/open -n/);
+    assert.match(scriptBody, /\/usr\/bin\/open -n "\$TARGET" --args --show-window/);
     rmSync(join(spawnedScripts[0]!, '..'), { recursive: true, force: true });
     rmSync(join(snap.stagedAppPath!, '..'), { recursive: true, force: true });
   } finally {
@@ -395,4 +397,110 @@ test('buildMacAtomicSwapScript safely quotes paths containing spaces', () => {
   });
   assert.match(script, /TARGET='\/Applications\/My Apps\/Hi0\.app'/);
   assert.match(script, /STAGED='\/tmp\/my stage\/Hi0\.app'/);
+  assert.match(script, /\/usr\/bin\/open -n "\$TARGET" --args --show-window/);
+});
+
+test('Windows self-update quotes /D= for spaces, enforces Authenticode with actionable error, and writes win-shell handoff file', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-win-p09-'));
+  const installDir = join(root, 'Program Files', 'Hi0');
+  mkdirSync(join(installDir, 'runtime'), { recursive: true });
+  writeFileSync(join(installDir, 'Hi0.exe'), 'MZ_DUMMY');
+
+  const stub = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(64, 0x90)]);
+  const payload = Buffer.from('PK\x03\x04TEST_PAYLOAD');
+  const trailer = Buffer.alloc(24);
+  trailer.writeBigUInt64LE(BigInt(stub.length), 0);
+  trailer.writeBigUInt64LE(BigInt(payload.length), 8);
+  trailer.write('HI0SFX01', 16, 'ascii');
+  const sfxBytes = Buffer.concat([stub, payload, trailer]);
+  const sfxSha = sha256Hex(sfxBytes);
+
+  try {
+    // 1. PowerShell 5.1 Start-Process quoting keeps C:\Program Files\Hi0 intact
+    const psScript = buildWindowsApplyUpdateScript({
+      stagedExePath: 'C:\\Temp\\Hi0-0.3.0-setup.exe',
+      targetInstallDir: 'C:\\Program Files\\Hi0\\',
+      stagingRootDir: 'C:\\Temp\\stage',
+      shellPid: 7777,
+    });
+    assert.ok(psScript.includes("$cleanTargetDir = $targetDir.TrimEnd('\\', '/')"));
+    assert.ok(psScript.includes("'/D=\"' + $cleanTargetDir + '\"'"));
+
+    // 2. Default verifyWindowsAuthenticode=true rejects unsigned installer with actionable GitHub Releases error
+    const unsignedUpdater = new MacAppUpdater({
+      cacheDir: join(root, 'cache-unsigned'),
+      targetAppPath: installDir,
+      shellPid: 7777,
+      platform: 'win32',
+      fetchFn: async () => makeByteResponse(sfxBytes),
+      execFileFn: async () => {
+        const err = Object.assign(new Error('Command failed: powershell.exe'), {
+          stdout: 'INVALID:NotSigned\r\n',
+          stderr: '',
+        });
+        throw err;
+      },
+    });
+    const unsignedSnap = await unsignedUpdater.downloadAndStage({
+      version: '0.3.0',
+      url: 'https://dl.hi0.app/releases/v0.3.0/Hi0-0.3.0-win-x64-setup.exe',
+      sha256: sfxSha,
+      sizeBytes: sfxBytes.byteLength,
+    });
+    assert.equal(unsignedSnap.phase, 'error');
+    assert.match(unsignedSnap.error ?? '', /NotSigned/i);
+    assert.ok((unsignedSnap.error ?? '').includes(HI0_GITHUB_RELEASES_URL));
+
+    // 3. Valid Authenticode signature stages installer, and applyUpdateAndRestart writes handoff file
+    //    without spawning inside Node's Job Object when win-shell handoff is configured
+    const handoffFile = join(root, 'handoff', 'pending-update.json');
+    const spawnedDirect: string[] = [];
+    const signedUpdater = new MacAppUpdater({
+      cacheDir: join(root, 'cache-signed'),
+      targetAppPath: installDir,
+      shellPid: 7777,
+      platform: 'win32',
+      windowsUpdateHandoffFile: handoffFile,
+      windowsUpdateHandoffFallbackMs: 60,
+      fetchFn: async () => makeByteResponse(sfxBytes),
+      execFileFn: async () => ({ stdout: 'VALID:CN=Hi0 Computer\r\n', stderr: '' }),
+      spawnDetachedFn: (scriptPath) => {
+        spawnedDirect.push(scriptPath);
+      },
+    });
+    const signedSnap = await signedUpdater.downloadAndStage({
+      version: '0.3.0',
+      url: 'https://dl.hi0.app/releases/v0.3.0/Hi0-0.3.0-win-x64-setup.exe',
+      sha256: sfxSha,
+      sizeBytes: sfxBytes.byteLength,
+    });
+    assert.equal(signedSnap.phase, 'ready_to_restart');
+
+    const applySnap = signedUpdater.applyUpdateAndRestart();
+    assert.equal(applySnap.phase, 'applying');
+    assert.equal(spawnedDirect.length, 0, 'should defer spawn to win-shell handoff');
+    assert.equal(existsSync(handoffFile), true);
+    const handoff = JSON.parse(readFileSync(handoffFile, 'utf8')) as {
+      scriptPath: string;
+      shellPid: number;
+      stagedExePath: string;
+      targetInstallDir: string;
+      createdAt: number;
+    };
+    assert.equal(handoff.shellPid, 7777);
+    assert.equal(handoff.targetInstallDir, installDir);
+    assert.ok(existsSync(handoff.scriptPath));
+
+    // Simulate win-shell consuming handoff file on QuitForUpdate -> fallback must NOT double-spawn
+    rmSync(handoffFile, { force: true });
+    await new Promise((r) => setTimeout(r, 110));
+    assert.equal(spawnedDirect.length, 0);
+
+    rmSync(join(handoff.scriptPath, '..'), { recursive: true, force: true });
+    if (signedSnap.stagedAppPath) {
+      rmSync(join(signedSnap.stagedAppPath, '..'), { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

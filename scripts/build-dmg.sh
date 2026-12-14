@@ -10,13 +10,32 @@ VOLUME_NAME="${HI0_VOLUME_NAME:-Hi0 Computer}"
 BG_SVG="$ROOT_DIR/assets/dmg/dmg-background.svg"
 VOLUME_ICON="$ROOT_DIR/apps/mac-shell/Resources/AppIcon.icns"
 
-if [[ "${HI0_SKIP_APP_BUILD:-0}" != "1" && ! -d "$APP_DIR/Contents/Resources/runtime" ]]; then
-  echo "Building self-contained Hi0.app..."
-  HI0_BUNDLE_RUNTIME=1 bash "$ROOT_DIR/apps/mac-shell/build.sh"
+read_bundle_version() {
+  local plist="$1/Contents/Info.plist"
+  [[ -f "$plist" ]] || return 0
+  if [[ -x /usr/libexec/PlistBuddy ]]; then
+    /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$plist" 2>/dev/null || true
+  else
+    python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb")).get("CFBundleShortVersionString",""))' "$plist" 2>/dev/null || true
+  fi
+}
+
+BUNDLED_VERSION="$(read_bundle_version "$APP_DIR")"
+if [[ "${HI0_SKIP_APP_BUILD:-0}" != "1" ]]; then
+  if [[ ! -d "$APP_DIR/Contents/Resources/runtime" || "$BUNDLED_VERSION" != "$VERSION" ]]; then
+    echo "Building self-contained Hi0.app (bundled='${BUNDLED_VERSION:-missing}', target='$VERSION')..."
+    HI0_VERSION="$VERSION" HI0_BUNDLE_RUNTIME=1 bash "$ROOT_DIR/apps/mac-shell/build.sh"
+    BUNDLED_VERSION="$(read_bundle_version "$APP_DIR")"
+  fi
 fi
 
 if [[ ! -d "$APP_DIR" ]]; then
   echo "Error: $APP_DIR not found. Run HI0_BUNDLE_RUNTIME=1 bash apps/mac-shell/build.sh first." >&2
+  exit 1
+fi
+
+if [[ "$BUNDLED_VERSION" != "$VERSION" ]]; then
+  echo "Error: $APP_DIR CFBundleShortVersionString is '${BUNDLED_VERSION:-missing}', expected '$VERSION'. Rebuild Hi0.app before packing $DMG_NAME." >&2
   exit 1
 fi
 

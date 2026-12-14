@@ -1060,10 +1060,132 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         )
     }
 
+    private enum HubStatusProbeResult {
+        case ready(needsOnboarding: Bool)
+        case staleVersion(foundVersion: String)
+        case unavailable
+    }
+
+    private var expectedAppVersion: String? {
+        guard let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
+            return nil
+        }
+        let trimmed = ver.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func isFirstRunUninitialized() -> Bool {
+        let fm = FileManager.default
+        let spaceConfigURL: URL
+        if let envDataDir = ProcessInfo.processInfo.environment["HI0_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envDataDir.isEmpty {
+            spaceConfigURL = URL(fileURLWithPath: envDataDir).appendingPathComponent("space.json")
+        } else {
+            spaceConfigURL = fm.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support/Hi0/space.json")
+        }
+        return !fm.fileExists(atPath: spaceConfigURL.path)
+    }
+
+    private func runQuickCommand(_ executablePath: String, arguments: [String]) -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executablePath)
+        proc.arguments = arguments
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else { return nil }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            return String(data: data, encoding: .utf8)
+        } catch {
+            return nil
+        }
+    }
+
+    private func isHi0HubProcess(pid: pid_t) -> Bool {
+        guard let cmdLine = runQuickCommand("/bin/ps", arguments: ["-p", String(pid), "-o", "command="]) else {
+            return false
+        }
+        let lower = cmdLine.lowercased()
+        return lower.contains("wland-hub") || lower.contains("hi0-hub") || lower.contains("hi0.app")
+    }
+
+    private func terminateStaleHubOnPort(_ port: Int) {
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        guard let lsofOut = runQuickCommand("/usr/sbin/lsof", arguments: ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-t"]) else {
+            logShell("could not inspect stale Hi0 Hub PID on port \(port) via lsof")
+            return
+        }
+        let pids = Set(
+            lsofOut
+                .split(whereSeparator: \.isNewline)
+                .compactMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                .filter { $0 > 1 && $0 != selfPid }
+        )
+        var signaledPids: [pid_t] = []
+        for pid in pids {
+            guard isHi0HubProcess(pid: pid) else {
+                logShell("skipping non-Hi0 listener pid=\(pid) on port \(port)")
+                continue
+            }
+            logShell("terminating stale Hi0 Hub pid=\(pid) on port \(port) with SIGTERM")
+            kill(pid, SIGTERM)
+            signaledPids.append(pid)
+        }
+        guard !signaledPids.isEmpty else { return }
+
+        let gracefulDeadline = Date().addingTimeInterval(2.5)
+        while Date() < gracefulDeadline {
+            if isLocalPortAvailable(port) {
+                logShell("stale Hi0 Hub released port \(port)")
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+
+        for pid in signaledPids where kill(pid, 0) == 0 {
+            logShell("force-killing stale Hi0 Hub pid=\(pid) on port \(port) with SIGKILL")
+            kill(pid, SIGKILL)
+        }
+        let forceDeadline = Date().addingTimeInterval(0.6)
+        while Date() < forceDeadline {
+            if isLocalPortAvailable(port) {
+                logShell("stale Hi0 Hub forcefully released port \(port)")
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+    }
+
     private func ensureHubAndLoad() {
-        checkStatus { [weak self] alive, _ in
+        checkStatus { [weak self] probe in
             guard let self else { return }
-            if !alive {
+            switch probe {
+            case .ready:
+                self.waitForHubAndLoad(attemptsRemaining: 80)
+            case .staleVersion(let foundVersion):
+                let expected = self.expectedAppVersion ?? "unknown"
+                let targetPort = self.hubPort
+                self.logShell("stale Hi0 Hub (version=\(foundVersion), expected=\(expected)) holds port \(targetPort); terminating stale Hub to reclaim port")
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    guard let self else { return }
+                    self.terminateStaleHubOnPort(targetPort)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, !self.isTerminating else { return }
+                        if !self.isLocalPortAvailable(self.hubPort), let freePort = self.pickFreeLocalPort() {
+                            self.logShell("port \(self.hubPort) still occupied after stale Hub cleanup; switching to \(freePort)")
+                            self.hubPort = freePort
+                        }
+                        if !self.startHubProcess() {
+                            return
+                        }
+                        self.waitForHubAndLoad(attemptsRemaining: 80)
+                    }
+                }
+            case .unavailable:
                 // If default port is occupied by an unrelated non-Hi0 process, pick a free port automatically
                 if !self.isLocalPortAvailable(self.hubPort), let freePort = self.pickFreeLocalPort() {
                     self.logShell("port \(self.hubPort) occupied by non-Hi0 service; switching to \(freePort)")
@@ -1072,8 +1194,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 if !self.startHubProcess() {
                     return
                 }
+                self.waitForHubAndLoad(attemptsRemaining: 80)
             }
-            self.waitForHubAndLoad(attemptsRemaining: 80)
         }
     }
 
@@ -1175,41 +1297,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
-    private func checkStatus(_ completion: @escaping (Bool, Bool) -> Void) {
+    private func checkStatus(_ completion: @escaping (HubStatusProbeResult) -> Void) {
         let statusURL = hubURL.appendingPathComponent("api/status")
+        let expectedVersion = expectedAppVersion
         var req = URLRequest(url: statusURL)
         req.timeoutInterval = 1.0
-        URLSession.shared.dataTask(with: req) { data, response, _ in
-            var ok = false
-            var needsOnboarding = false
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
+            var result: HubStatusProbeResult = .unavailable
             if (response as? HTTPURLResponse)?.statusCode == 200,
                let data,
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                (json["ok"] as? Bool) == true,
                json["control"] != nil {
-                ok = true
-                if let bootstrap = json["bootstrap"] as? [String: Any],
-                   let ready = bootstrap["ready"] as? Bool,
-                   !ready {
-                    let phase = (bootstrap["phase"] as? String ?? "").lowercased()
-                    // Only auto-open the standalone window for real first-run setup/error phases,
-                    // never for normal transient boot phases (idle/checking/starting_engine/starting_vm).
-                    if phase == "need_container_cli" || phase == "downloading" || phase == "verifying" || phase == "importing" || phase == "error" {
-                        needsOnboarding = true
+                let foundVersion = (json["appVersion"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if let expectedVersion, foundVersion != expectedVersion {
+                    result = .staleVersion(foundVersion: foundVersion.isEmpty ? "unknown" : foundVersion)
+                } else {
+                    var needsOnboarding = false
+                    let spaceUninitialized: Bool
+                    if let initialized = json["spaceInitialized"] as? Bool {
+                        spaceUninitialized = !initialized
+                    } else {
+                        spaceUninitialized = self?.isFirstRunUninitialized() ?? false
                     }
+                    if spaceUninitialized {
+                        needsOnboarding = true
+                    } else if let bootstrap = json["bootstrap"] as? [String: Any],
+                              let ready = bootstrap["ready"] as? Bool,
+                              !ready {
+                        let phase = (bootstrap["phase"] as? String ?? "").lowercased()
+                        // Auto-open the standalone window for fresh-install idle (!ready) and real setup/error phases,
+                        // never for normal returning-user transient boot phases (checking/starting_engine/starting_vm).
+                        if phase == "idle" || phase == "need_container_cli" || phase == "downloading" || phase == "verifying" || phase == "importing" || phase == "error" {
+                            needsOnboarding = true
+                        }
+                    }
+                    result = .ready(needsOnboarding: needsOnboarding)
                 }
             }
             DispatchQueue.main.async {
-                completion(ok, needsOnboarding)
+                completion(result)
             }
         }.resume()
     }
 
     private func waitForHubAndLoad(attemptsRemaining: Int) {
         if hubReady || loadingStarted { return }
-        checkStatus { [weak self] alive, needsOnboarding in
+        checkStatus { [weak self] probe in
             guard let self else { return }
-            if alive {
+            if case .ready(let needsOnboarding) = probe {
                 if !self.hubReady && !self.loadingStarted {
                     self.loadingStarted = true
                     self.hubReady = true

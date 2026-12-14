@@ -156,13 +156,52 @@ jobs:
             /usr/local/bin/wlandr --version || true
           '
 
-      - name: Export WSL2 rootfs + OCI tarballs & manifest
+      - name: Export WSL2 rootfs + OCI tarballs & merge multi-arch manifest
         env:
           HI0_RUNTIME_ARCH: amd64
           HI0_EXPORT_ENGINE: docker
           HI0_EXPORT_FORMAT: both
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          mkdir -p dist/release/runtime/v1
+          SEEDED_ARM64=0
+          # Seed existing multi-arch manifest so linux/arm64:oci entries are preserved when updating amd64
+          if curl -fsSL --connect-timeout 10 --max-time 30 \
+              "${HI0_RUNTIME_MANIFEST_URL:-https://dl.hi0.app/runtime/v1/manifest.json}" \
+              -o dist/release/runtime/v1/manifest.seed.json 2>/dev/null; then
+            if python3 - <<'PY'
+          import json
+          with open("dist/release/runtime/v1/manifest.seed.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          assert isinstance(data, dict) and (data.get("url") or isinstance(data.get("platforms"), dict))
+          PY
+            then
+              mv dist/release/runtime/v1/manifest.seed.json dist/release/runtime/v1/manifest.json
+            else
+              rm -f dist/release/runtime/v1/manifest.seed.json
+            fi
+          fi
+          if [[ ! -f dist/release/runtime/v1/manifest.json ]]; then
+            if gh release download runtime-v1-amd64 -p manifest.json -D dist/release/runtime/v1 --clobber 2>/dev/null; then
+              echo "Seeded manifest.json from GitHub release runtime-v1-amd64"
+            fi
+          fi
+          if [[ -f dist/release/runtime/v1/manifest.json ]] && python3 -c 'import json; d=json.load(open("dist/release/runtime/v1/manifest.json")); exit(0 if "linux/arm64:oci" in (d.get("platforms") or {}) else 1)'; then
+            SEEDED_ARM64=1
+          fi
           bash scripts/export-runtime-image.sh
+          python3 - "$SEEDED_ARM64" <<'PY'
+          import json, sys
+          seeded_arm64 = sys.argv[1] == "1"
+          with open("dist/release/runtime/v1/manifest.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          platforms = data.get("platforms") or {}
+          assert "linux/amd64:oci" in platforms, "missing linux/amd64:oci"
+          assert "linux/amd64:wsl-rootfs" in platforms, "missing linux/amd64:wsl-rootfs"
+          if seeded_arm64:
+              assert "linux/arm64:oci" in platforms, "merged manifest dropped existing linux/arm64:oci entry"
+          print("Merged runtime manifest platforms:", sorted(platforms.keys()))
+          PY
           cat dist/release/runtime/v1/manifest.json
 
       - name: Publish amd64 runtime mirror on manual dispatch

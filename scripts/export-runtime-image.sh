@@ -7,7 +7,7 @@ ARCH="${HI0_RUNTIME_ARCH:-arm64}"
 # Format: oci | wsl-rootfs | both (default: oci on macOS Apple container, both on Docker)
 ENGINE="${HI0_EXPORT_ENGINE:-auto}"
 FORMAT="${HI0_EXPORT_FORMAT:-oci}"
-VERSION="${HI0_RUNTIME_VERSION:-1.0.0}"
+VERSION="${HI0_RUNTIME_VERSION:-1.1.0}"
 BASE_URL="${HI0_RELEASE_BASE_URL:-https://dl.hi0.app/runtime/v1}"
 OUT_DIR="${HI0_RELEASE_OUT_DIR:-$ROOT_DIR/dist/release/runtime/v1}"
 
