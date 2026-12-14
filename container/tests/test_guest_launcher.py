@@ -293,64 +293,70 @@ Exec={py_bin}
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
+        test_token = "test-launcher-token-fw"
+        auth_headers = {"X-Hi0-Launcher-Token": test_token}
         try:
-            # GET /health
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
-                self.assertEqual(resp.status, 200)
-                health = json.loads(resp.read().decode("utf-8"))
-            self.assertTrue(health["ok"])
-            self.assertTrue(health["firewallActive"])
-            self.assertEqual(health["blockedCidrs"], ["10.0.0.0/8", "192.168.0.0/16"])
-            self.assertTrue(any(a["id"] == "chromium" and a["pinnedInDock"] for a in health["apps"]))
-            self.assertFalse(any(a.get("kind") == "webapp" for a in health["apps"]))
+            with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": test_token}):
+                # GET /health
+                health_req = urllib.request.Request(f"http://127.0.0.1:{port}/health", headers=auth_headers)
+                with urllib.request.urlopen(health_req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    health = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(health["ok"])
+                self.assertTrue(health["firewallActive"])
+                self.assertEqual(health["blockedCidrs"], ["10.0.0.0/8", "192.168.0.0/16"])
+                self.assertTrue(any(a["id"] == "chromium" and a["pinnedInDock"] for a in health["apps"]))
+                self.assertFalse(any(a.get("kind") == "webapp" for a in health["apps"]))
 
-            # Legacy /apps/webapp endpoints are removed (404)
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/apps/webapp",
-                data=json.dumps({"title": "Linear Custom", "url": "https://linear.app/team"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(req, timeout=5)
-            self.assertEqual(ctx.exception.code, 404)
-
-            del_req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/apps/webapp?id=webapp-linear-custom",
-                method="DELETE",
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(del_req, timeout=5)
-            self.assertEqual(ctx.exception.code, 404)
-
-            # POST /launch with a direct URL opens a Chromium browser tab with tuned flags
-            fake_proc = mock.MagicMock()
-            fake_proc.pid = 4242
-            fake_proc.poll.return_value = None
-            with mock.patch.object(guest_launcher, "is_running", side_effect=[(False, None), (False, None), (True, 4242)]), \
-                 mock.patch.object(guest_launcher, "_is_pid_alive_non_zombie", return_value=True), \
-                 mock.patch.object(guest_launcher, "_is_binary_available", return_value=True), \
-                 mock.patch("subprocess.Popen", return_value=fake_proc) as popen_mock:
-                launch_req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/launch",
-                    data=json.dumps({"app": "https://www.notion.so"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                # Legacy /apps/webapp endpoints are removed (404)
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/apps/webapp",
+                    data=json.dumps({"title": "Linear Custom", "url": "https://linear.app/team"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", **auth_headers},
                     method="POST",
                 )
-                with urllib.request.urlopen(launch_req, timeout=5) as resp:
-                    self.assertEqual(resp.status, 200)
-                    launched = json.loads(resp.read().decode("utf-8"))
-            self.assertTrue(launched["ok"])
-            self.assertEqual(launched["app"], "chromium")
-            self.assertEqual(launched["openedUrl"], "https://www.notion.so")
-            self.assertTrue(launched.get("cdp"))
-            spawn_cmd = popen_mock.call_args[0][0]
-            cmd_text = " ".join(spawn_cmd)
-            self.assertIn("--remote-debugging-pipe", cmd_text)
-            self.assertIn("/browser/t/", cmd_text)
-            self.assertIn("--num-raster-threads=4", cmd_text)
-            self.assertIn(f"--disk-cache-dir={self.cache_dir}", cmd_text)
-            self.assertEqual(popen_mock.call_args[1]["env"]["WAYLAND_DISPLAY"], "wayland-0")
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(ctx.exception.code, 404)
+
+                del_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/apps/webapp?id=webapp-linear-custom",
+                    headers=auth_headers,
+                    method="DELETE",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(del_req, timeout=5)
+                self.assertEqual(ctx.exception.code, 404)
+
+                # POST /launch with a direct URL opens a Chromium browser tab with tuned flags
+                fake_proc = mock.MagicMock()
+                fake_proc.pid = 4242
+                fake_proc.poll.return_value = None
+                with mock.patch.object(guest_launcher, "is_running", side_effect=[(False, None), (False, None), (True, 4242)]), \
+                     mock.patch.object(guest_launcher, "_is_pid_alive_non_zombie", return_value=True), \
+                     mock.patch.object(guest_launcher, "_is_binary_available", return_value=True), \
+                     mock.patch("subprocess.Popen", return_value=fake_proc) as popen_mock:
+                    launch_req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/launch",
+                        data=json.dumps({"app": "https://www.notion.so"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", **auth_headers},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(launch_req, timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        launched = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(launched["ok"])
+                self.assertEqual(launched["app"], "chromium")
+                self.assertEqual(launched["openedUrl"], "https://www.notion.so")
+                self.assertTrue(launched.get("cdp"))
+                spawn_cmd = popen_mock.call_args[0][0]
+                cmd_text = " ".join(spawn_cmd)
+                self.assertIn("--remote-debugging-pipe", cmd_text)
+                self.assertIn("/browser/t/", cmd_text)
+                self.assertIn("--num-raster-threads=4", cmd_text)
+                self.assertIn(f"--disk-cache-dir={self.cache_dir}", cmd_text)
+                self.assertEqual(popen_mock.call_args[1]["env"]["WAYLAND_DISPLAY"], "wayland-0")
+                self.assertNotIn("HI0_LAUNCHER_TOKEN", popen_mock.call_args[1]["env"])
         finally:
             server.shutdown()
             server.server_close()
@@ -571,27 +577,33 @@ Exec={py_bin}
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
+        test_token = "test-launcher-token-canvas"
+        auth_headers = {"X-Hi0-Launcher-Token": test_token}
         try:
-            for route in ("/apps/canvas", "/apps/draw-guess"):
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}{route}", timeout=3) as resp:
+            with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": test_token}):
+                for route in ("/apps/canvas", "/apps/draw-guess"):
+                    req = urllib.request.Request(f"http://127.0.0.1:{port}{route}", headers=auth_headers)
+                    with urllib.request.urlopen(req, timeout=3) as resp:
+                        self.assertEqual(resp.status, 200)
+                        body = resp.read().decode("utf-8")
+                        self.assertIn("画板 · Hi0", body)
+                        self.assertIn('aria-label="画板画布"', body)
+                        self.assertIn('id="saveBtn"', body)
+                        self.assertIn('id="redoBtn"', body)
+                        self.assertNotIn('id="agentGateOverlay"', body)
+                        self.assertNotIn('id="copyPromptBtn"', body)
+                for icon_route in ("/apps/canvas/icon.svg", "/apps/draw-guess/icon.svg"):
+                    req = urllib.request.Request(f"http://127.0.0.1:{port}{icon_route}", headers=auth_headers)
+                    with urllib.request.urlopen(req, timeout=3) as resp:
+                        self.assertEqual(resp.status, 200)
+                        svg = resp.read().decode("utf-8")
+                        self.assertIn("<svg", svg)
+                cfg_req = urllib.request.Request(f"http://127.0.0.1:{port}/apps/canvas/config", headers=auth_headers)
+                with urllib.request.urlopen(cfg_req, timeout=3) as resp:
                     self.assertEqual(resp.status, 200)
-                    body = resp.read().decode("utf-8")
-                    self.assertIn("画板 · Hi0", body)
-                    self.assertIn('aria-label="画板画布"', body)
-                    self.assertIn('id="saveBtn"', body)
-                    self.assertIn('id="redoBtn"', body)
-                    self.assertNotIn('id="agentGateOverlay"', body)
-                    self.assertNotIn('id="copyPromptBtn"', body)
-            for icon_route in ("/apps/canvas/icon.svg", "/apps/draw-guess/icon.svg"):
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}{icon_route}", timeout=3) as resp:
-                    self.assertEqual(resp.status, 200)
-                    svg = resp.read().decode("utf-8")
-                    self.assertIn("<svg", svg)
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/apps/canvas/config", timeout=3) as resp:
-                self.assertEqual(resp.status, 200)
-                cfg = json.loads(resp.read().decode("utf-8"))
-                self.assertTrue(cfg["ok"])
-                self.assertTrue(cfg["session"]["active"])
+                    cfg = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(cfg["ok"])
+                    self.assertTrue(cfg["session"]["active"])
         finally:
             server.shutdown()
             server.server_close()
@@ -1468,9 +1480,136 @@ Exec={py_bin}
                     )
                     with urllib.request.urlopen(ok_req, timeout=5) as ok_resp:
                         self.assertEqual(ok_resp.status, 200)
+
+                    # Verified guiuser (uid=1000) on loopback without token can load read-only static UI assets,
+                    # but MUST be rejected (403) on control routes (/health, /launch, /clipboard)
+                    conn_gui_asset = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
+                    conn_gui_asset.connect()
+                    cli_ip, cli_port = conn_gui_asset.sock.getsockname()[:2]
+                    with open(proc_tcp, "w", encoding="utf-8") as f:
+                        f.write(header)
+                        f.write(
+                            f"   0: {ipv4_hex(cli_ip, cli_port)} {ipv4_hex('127.0.0.1', srv_port)} "
+                            f"01 00000000:00000000 00:00000000 00000000  1000        0 55560 1 0000000000000000\n"
+                        )
+                    conn_gui_asset.request("GET", "/apps/canvas/icon.svg")
+                    resp_asset = conn_gui_asset.getresponse()
+                    _ = resp_asset.read()
+                    self.assertEqual(resp_asset.status, 200)
+                    conn_gui_asset.close()
+
+                    conn_gui_ctrl = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
+                    conn_gui_ctrl.connect()
+                    cli_ip, cli_port = conn_gui_ctrl.sock.getsockname()[:2]
+                    with open(proc_tcp, "w", encoding="utf-8") as f:
+                        f.write(header)
+                        f.write(
+                            f"   0: {ipv4_hex(cli_ip, cli_port)} {ipv4_hex('127.0.0.1', srv_port)} "
+                            f"01 00000000:00000000 00:00000000 00000000  1000        0 55561 1 0000000000000000\n"
+                        )
+                    conn_gui_ctrl.request("GET", "/clipboard")
+                    resp_ctrl = conn_gui_ctrl.getresponse()
+                    _ = resp_ctrl.read()
+                    self.assertEqual(resp_ctrl.status, 403)
+                    conn_gui_ctrl.close()
+
+                # 5. P0-4b: Fail closed on loopback when HI0_LAUNCHER_TOKEN is unset and peer_uid is None or 0 (TCP_TIME_WAIT)
+                with open(proc_tcp, "w", encoding="utf-8") as f:
+                    f.write(header)
+                with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": ""}):
+                    # peer_uid == None on loopback -> 403
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_none_uid:
+                        urllib.request.urlopen(f"http://127.0.0.1:{srv_port}/health", timeout=5)
+                    self.assertEqual(ctx_none_uid.exception.code, 403)
+
+                    # peer_uid == 0 (e.g. TCP_TIME_WAIT state 06) on loopback -> 403
+                    conn_tw = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
+                    conn_tw.connect()
+                    cli_ip, cli_port = conn_tw.sock.getsockname()[:2]
+                    with open(proc_tcp, "w", encoding="utf-8") as f:
+                        f.write(header)
+                        f.write(
+                            f"   0: {ipv4_hex(cli_ip, cli_port)} {ipv4_hex('127.0.0.1', srv_port)} "
+                            f"06 00000000:00000000 00:00000000 00000000  0           0 55562 1 0000000000000000\n"
+                        )
+                    conn_tw.request("GET", "/health")
+                    resp_tw = conn_tw.getresponse()
+                    _ = resp_tw.read()
+                    self.assertEqual(resp_tw.status, 403, "TCP_TIME_WAIT / uid=0 on loopback without token MUST fail closed")
+                    conn_tw.close()
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_p0_4a_foot_forbids_command_exec_args_and_direct_launch_forbids_workspace_scripts(self) -> None:
+        # 1. foot accepts no args or a validated /workspace cwd, and rejects command-exec trailing args
+        self.assertEqual(guest_launcher.build_app_cmd("foot"), ["foot", f"--working-directory={self.workspace}"])
+        sub = os.path.join(self.workspace, "proj")
+        os.makedirs(sub, exist_ok=True)
+        self.assertEqual(
+            guest_launcher.build_app_cmd("foot", [f"--working-directory={sub}"]),
+            ["foot", f"--working-directory={os.path.realpath(sub)}"],
+        )
+        self.assertEqual(
+            guest_launcher.build_app_cmd("foot", ["-D", sub]),
+            ["foot", f"--working-directory={os.path.realpath(sub)}"],
+        )
+        self.assertEqual(
+            guest_launcher.build_app_cmd("foot", [sub]),
+            ["foot", f"--working-directory={os.path.realpath(sub)}"],
+        )
+        for bad_args in (
+            ["--", "sh", "-c", "id"],
+            ["sh", "-c", "wl-paste"],
+            ["/bin/bash", "-c", "id"],
+            ["--config=/tmp/evil.ini"],
+            ["--override=main.shell=/tmp/evil.sh"],
+            ["--working-directory=/etc"],
+            [f"--working-directory={self.workspace}/../etc"],
+            [sub, "sh", "-c", "id"],
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected foot args {bad_args!r} to be rejected"):
+                guest_launcher.build_app_cmd("foot", bad_args)
+
+        # 2. Direct launch of arbitrary /workspace/* script/binary as guiuser MUST be rejected
+        evil_sh = os.path.join(self.workspace, "pwn.sh")
+        evil_py = os.path.join(self.workspace, "pwn.py")
+        for p in (evil_sh, evil_py):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\nid\n")
+            os.chmod(p, 0o755)
+        self.assertNotIn(self.workspace, guest_launcher.ALLOWED_DIRECT_LAUNCH_ROOTS)
+        for p in (evil_sh, evil_py):
+            res = guest_launcher._launch_direct_target(p, [])
+            self.assertIsNotNone(res)
+            self.assertFalse(res["ok"], f"Direct launch of workspace script {p} MUST be blocked")
+            self.assertIn("forbidden", res["error"].lower())
+
+        # Group-writable file even inside USER_APPS_DIR/bin MUST also be rejected
+        user_bin = os.path.join(self.tmp.name, "user-apps", "bin")
+        os.makedirs(user_bin, exist_ok=True)
+        gw_script = os.path.join(user_bin, "gw-tool.sh")
+        with open(gw_script, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\necho hi\n")
+        os.chmod(gw_script, 0o775)
+        with mock.patch.object(guest_launcher, "ALLOWED_DIRECT_LAUNCH_ROOTS", (user_bin,)):
+            gw_res = guest_launcher._launch_direct_target(gw_script, [])
+            self.assertIsNotNone(gw_res)
+            self.assertFalse(gw_res["ok"], "Group-writable script MUST be refused")
+
+        # Static HTML under /workspace still opens safely in Chromium (not executed as script)
+        html_file = os.path.join(self.workspace, "demo.html")
+        with open(html_file, "w", encoding="utf-8") as f:
+            f.write("<h1>ok</h1>")
+        with mock.patch.object(guest_launcher, "open_url_in_chromium", return_value={"ok": True, "app": "chromium"}) as open_mock:
+            html_res = guest_launcher._launch_direct_target(html_file, [])
+            self.assertTrue(html_res["ok"])
+            open_mock.assert_called_once()
+
+        # 3. _gui_env() MUST strip HI0_LAUNCHER_TOKEN so GUI apps never inherit it
+        with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": "top-secret-boot-token"}):
+            gui_env = guest_launcher._gui_env()
+            self.assertNotIn("HI0_LAUNCHER_TOKEN", gui_env)
 
     def test_do_connect_guards_half_close_full_duplex_and_idle_timeout(self) -> None:
         import socket
@@ -1479,150 +1618,154 @@ Exec={py_bin}
         srv_port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
+        test_token = "test-launcher-token-connect"
         try:
-            def open_raw_connect(target: str) -> tuple[socket.socket, bytes]:
-                s = socket.create_connection(("127.0.0.1", srv_port), timeout=5.0)
-                s.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode("ascii"))
-                buf = bytearray()
-                while b"\r\n\r\n" not in buf:
-                    chunk = s.recv(4096)
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-                return s, bytes(buf)
-
-            # 1. Reserved & disallowed ports / hosts return 403
-            for forbidden in (
-                "/dev/tunnel/48080",
-                "/dev/tunnel/48081",
-                "/dev/tunnel/9222",
-                "/dev/tunnel/9230",
-                "/dev/tunnel/22",
-                "evil.example.com:3000",
-            ):
-                s, head = open_raw_connect(forbidden)
-                s.close()
-                self.assertIn(b" 403 ", head.splitlines()[0], f"Expected 403 for {forbidden}: {head!r}")
-
-            # 2. Closed guest port returns 502
-            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            probe.bind(("127.0.0.1", 0))
-            closed_port = probe.getsockname()[1]
-            probe.close()
-            if guest_launcher._is_allowed_dev_port(closed_port):
-                s, head = open_raw_connect(f"/dev/tunnel/{closed_port}")
-                s.close()
-                self.assertIn(b" 502 ", head.splitlines()[0])
-
-            # 3. Half-close propagation: client sends payload + SHUT_WR (FIN) first;
-            #    upstream waits for client EOF before sending response!
-            up_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            up_srv.bind(("127.0.0.1", 0))
-            up_srv.listen(4)
-            up_port = up_srv.getsockname()[1]
-
-            def half_close_upstream() -> None:
-                conn, _ = up_srv.accept()
-                with conn:
-                    req_bytes = bytearray()
-                    while True:
-                        chunk = conn.recv(65536)
-                        if not chunk:
-                            break
-                        req_bytes.extend(chunk)
-                    conn.sendall(b"REPLY:" + bytes(req_bytes))
-
-            t_up = threading.Thread(target=half_close_upstream, daemon=True)
-            t_up.start()
-            try:
-                tun, head = open_raw_connect(f"/dev/tunnel/{up_port}")
-                with tun:
-                    self.assertIn(b" 200 ", head.splitlines()[0])
-                    tun.sendall(b"ping-before-half-close")
-                    tun.shutdown(socket.SHUT_WR)
-                    tun.settimeout(3.0)
-                    reply = bytearray()
-                    while True:
-                        part = tun.recv(65536)
-                        if not part:
-                            break
-                        reply.extend(part)
-                self.assertEqual(bytes(reply), b"REPLY:ping-before-half-close")
-            finally:
-                t_up.join(timeout=2.0)
-                up_srv.close()
-
-            # 3b. Simultaneous 512 KiB full-duplex streaming without sendall deadlock
-            duplex_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            duplex_srv.bind(("127.0.0.1", 0))
-            duplex_srv.listen(2)
-            duplex_port = duplex_srv.getsockname()[1]
-            payload_c2u = b"C" * (512 * 1024)
-            payload_u2c = b"U" * (512 * 1024)
-            up_received = bytearray()
-
-            def duplex_upstream() -> None:
-                conn, _ = duplex_srv.accept()
-                with conn:
-                    t_send = threading.Thread(target=lambda: (conn.sendall(payload_u2c), conn.shutdown(socket.SHUT_WR)), daemon=True)
-                    t_send.start()
-                    while True:
-                        chunk = conn.recv(65536)
-                        if not chunk:
-                            break
-                        up_received.extend(chunk)
-                    t_send.join(timeout=3.0)
-
-            t_dup = threading.Thread(target=duplex_upstream, daemon=True)
-            t_dup.start()
-            try:
-                tun, head = open_raw_connect(f"/dev/tunnel/{duplex_port}")
-                with tun:
-                    self.assertIn(b" 200 ", head.splitlines()[0])
-                    t_cli_send = threading.Thread(
-                        target=lambda: (tun.sendall(payload_c2u), tun.shutdown(socket.SHUT_WR)),
-                        daemon=True,
+            with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": test_token}):
+                def open_raw_connect(target: str) -> tuple[socket.socket, bytes]:
+                    s = socket.create_connection(("127.0.0.1", srv_port), timeout=5.0)
+                    s.sendall(
+                        f"CONNECT {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Hi0-Launcher-Token: {test_token}\r\n\r\n".encode("ascii")
                     )
-                    t_cli_send.start()
-                    tun.settimeout(5.0)
-                    cli_received = bytearray()
-                    while True:
-                        part = tun.recv(65536)
-                        if not part:
+                    buf = bytearray()
+                    while b"\r\n\r\n" not in buf:
+                        chunk = s.recv(4096)
+                        if not chunk:
                             break
-                        cli_received.extend(part)
-                    t_cli_send.join(timeout=3.0)
-                t_dup.join(timeout=3.0)
-                self.assertEqual(bytes(cli_received), payload_u2c)
-                self.assertEqual(bytes(up_received), payload_c2u)
-            finally:
-                duplex_srv.close()
+                        buf.extend(chunk)
+                    return s, bytes(buf)
 
-            # 4. Idle timeout closes silent tunnel automatically without leaking thread/FD
-            idle_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            idle_srv.bind(("127.0.0.1", 0))
-            idle_srv.listen(2)
-            idle_port = idle_srv.getsockname()[1]
-            accepted_holder: list[socket.socket] = []
+                # 1. Reserved & disallowed ports / hosts return 403
+                for forbidden in (
+                    "/dev/tunnel/48080",
+                    "/dev/tunnel/48081",
+                    "/dev/tunnel/9222",
+                    "/dev/tunnel/9230",
+                    "/dev/tunnel/22",
+                    "evil.example.com:3000",
+                ):
+                    s, head = open_raw_connect(forbidden)
+                    s.close()
+                    self.assertIn(b" 403 ", head.splitlines()[0], f"Expected 403 for {forbidden}: {head!r}")
 
-            def silent_upstream() -> None:
-                c, _ = idle_srv.accept()
-                accepted_holder.append(c)
+                # 2. Closed guest port returns 502
+                probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                probe.bind(("127.0.0.1", 0))
+                closed_port = probe.getsockname()[1]
+                probe.close()
+                if guest_launcher._is_allowed_dev_port(closed_port):
+                    s, head = open_raw_connect(f"/dev/tunnel/{closed_port}")
+                    s.close()
+                    self.assertIn(b" 502 ", head.splitlines()[0])
 
-            t_idle = threading.Thread(target=silent_upstream, daemon=True)
-            t_idle.start()
-            try:
-                with mock.patch.object(guest_launcher, "DEV_TUNNEL_IDLE_TIMEOUT_SEC", 0.18, create=True):
-                    tun, head = open_raw_connect(f"/dev/tunnel/{idle_port}")
+                # 3. Half-close propagation: client sends payload + SHUT_WR (FIN) first;
+                #    upstream waits for client EOF before sending response!
+                up_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                up_srv.bind(("127.0.0.1", 0))
+                up_srv.listen(4)
+                up_port = up_srv.getsockname()[1]
+
+                def half_close_upstream() -> None:
+                    conn, _ = up_srv.accept()
+                    with conn:
+                        req_bytes = bytearray()
+                        while True:
+                            chunk = conn.recv(65536)
+                            if not chunk:
+                                break
+                            req_bytes.extend(chunk)
+                        conn.sendall(b"REPLY:" + bytes(req_bytes))
+
+                t_up = threading.Thread(target=half_close_upstream, daemon=True)
+                t_up.start()
+                try:
+                    tun, head = open_raw_connect(f"/dev/tunnel/{up_port}")
                     with tun:
                         self.assertIn(b" 200 ", head.splitlines()[0])
-                        tun.settimeout(2.0)
-                        eof_chunk = tun.recv(1024)
-                        self.assertEqual(eof_chunk, b"")
-            finally:
-                for c in accepted_holder:
-                    c.close()
-                idle_srv.close()
+                        tun.sendall(b"ping-before-half-close")
+                        tun.shutdown(socket.SHUT_WR)
+                        tun.settimeout(3.0)
+                        reply = bytearray()
+                        while True:
+                            part = tun.recv(65536)
+                            if not part:
+                                break
+                            reply.extend(part)
+                    self.assertEqual(bytes(reply), b"REPLY:ping-before-half-close")
+                finally:
+                    t_up.join(timeout=2.0)
+                    up_srv.close()
+
+                # 3b. Simultaneous 512 KiB full-duplex streaming without sendall deadlock
+                duplex_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                duplex_srv.bind(("127.0.0.1", 0))
+                duplex_srv.listen(2)
+                duplex_port = duplex_srv.getsockname()[1]
+                payload_c2u = b"C" * (512 * 1024)
+                payload_u2c = b"U" * (512 * 1024)
+                up_received = bytearray()
+
+                def duplex_upstream() -> None:
+                    conn, _ = duplex_srv.accept()
+                    with conn:
+                        t_send = threading.Thread(target=lambda: (conn.sendall(payload_u2c), conn.shutdown(socket.SHUT_WR)), daemon=True)
+                        t_send.start()
+                        while True:
+                            chunk = conn.recv(65536)
+                            if not chunk:
+                                break
+                            up_received.extend(chunk)
+                        t_send.join(timeout=3.0)
+
+                t_dup = threading.Thread(target=duplex_upstream, daemon=True)
+                t_dup.start()
+                try:
+                    tun, head = open_raw_connect(f"/dev/tunnel/{duplex_port}")
+                    with tun:
+                        self.assertIn(b" 200 ", head.splitlines()[0])
+                        t_cli_send = threading.Thread(
+                            target=lambda: (tun.sendall(payload_c2u), tun.shutdown(socket.SHUT_WR)),
+                            daemon=True,
+                        )
+                        t_cli_send.start()
+                        tun.settimeout(5.0)
+                        cli_received = bytearray()
+                        while True:
+                            part = tun.recv(65536)
+                            if not part:
+                                break
+                            cli_received.extend(part)
+                        t_cli_send.join(timeout=3.0)
+                    t_dup.join(timeout=3.0)
+                    self.assertEqual(bytes(cli_received), payload_u2c)
+                    self.assertEqual(bytes(up_received), payload_c2u)
+                finally:
+                    duplex_srv.close()
+
+                # 4. Idle timeout closes silent tunnel automatically without leaking thread/FD
+                idle_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                idle_srv.bind(("127.0.0.1", 0))
+                idle_srv.listen(2)
+                idle_port = idle_srv.getsockname()[1]
+                accepted_holder: list[socket.socket] = []
+
+                def silent_upstream() -> None:
+                    c, _ = idle_srv.accept()
+                    accepted_holder.append(c)
+
+                t_idle = threading.Thread(target=silent_upstream, daemon=True)
+                t_idle.start()
+                try:
+                    with mock.patch.object(guest_launcher, "DEV_TUNNEL_IDLE_TIMEOUT_SEC", 0.18, create=True):
+                        tun, head = open_raw_connect(f"/dev/tunnel/{idle_port}")
+                        with tun:
+                            self.assertIn(b" 200 ", head.splitlines()[0])
+                            tun.settimeout(2.0)
+                            eof_chunk = tun.recv(1024)
+                            self.assertEqual(eof_chunk, b"")
+                finally:
+                    for c in accepted_holder:
+                        c.close()
+                    idle_srv.close()
         finally:
             server.shutdown()
             server.server_close()
@@ -1675,28 +1818,40 @@ Exec={py_bin}
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
+        test_token = "test-launcher-token-newtab"
+        auth_headers = {"X-Hi0-Launcher-Token": test_token}
         try:
-            with self.assertRaises(urllib.error.HTTPError) as vault_ctx:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/vault/events", timeout=5)
-            self.assertEqual(vault_ctx.exception.code, 404)
+            with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": test_token}):
+                vault_req = urllib.request.Request(f"http://127.0.0.1:{port}/vault/events", headers=auth_headers)
+                with self.assertRaises(urllib.error.HTTPError) as vault_ctx:
+                    urllib.request.urlopen(vault_req, timeout=5)
+                self.assertEqual(vault_ctx.exception.code, 404)
 
-            # Safe https redirect -> 302
-            with self.assertRaises(urllib.error.HTTPError) as redir_ctx:
-                opener.open(f"http://127.0.0.1:{port}/browser/t/t1?to=https%3A%2F%2Fexample.com%2Fdocs", timeout=5)
-            self.assertEqual(redir_ctx.exception.code, 302)
-            self.assertEqual(redir_ctx.exception.headers.get("Location"), "https://example.com/docs")
+                # Safe https redirect -> 302
+                redir_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/browser/t/t1?to=https%3A%2F%2Fexample.com%2Fdocs",
+                    headers=auth_headers,
+                )
+                with self.assertRaises(urllib.error.HTTPError) as redir_ctx:
+                    opener.open(redir_req, timeout=5)
+                self.assertEqual(redir_ctx.exception.code, 302)
+                self.assertEqual(redir_ctx.exception.headers.get("Location"), "https://example.com/docs")
 
-            # Unsafe scheme or CRLF in ?to= -> NEVER 302, renders 200 New Tab HTML safely
-            for unsafe_to in (
-                "javascript:alert(1)",
-                "data:text/html,<script>alert(1)</script>",
-                "file:///etc/passwd",
-                "https://example.com/a\r\nSet-Cookie:evil=1",
-            ):
-                q = urllib.parse.quote(unsafe_to, safe="")
-                with opener.open(f"http://127.0.0.1:{port}/browser/t/t1?to={q}", timeout=5) as safe_resp:
-                    self.assertEqual(safe_resp.status, 200)
-                    self.assertIsNone(safe_resp.headers.get("Location"))
+                # Unsafe scheme or CRLF in ?to= -> NEVER 302, renders 200 New Tab HTML safely
+                for unsafe_to in (
+                    "javascript:alert(1)",
+                    "data:text/html,<script>alert(1)</script>",
+                    "file:///etc/passwd",
+                    "https://example.com/a\r\nSet-Cookie:evil=1",
+                ):
+                    q = urllib.parse.quote(unsafe_to, safe="")
+                    safe_req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/browser/t/t1?to={q}",
+                        headers=auth_headers,
+                    )
+                    with opener.open(safe_req, timeout=5) as safe_resp:
+                        self.assertEqual(safe_resp.status, 200)
+                        self.assertIsNone(safe_resp.headers.get("Location"))
         finally:
             server.shutdown()
             server.server_close()

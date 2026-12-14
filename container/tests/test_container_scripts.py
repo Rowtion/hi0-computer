@@ -62,6 +62,30 @@ class TestContainerScriptsAndCanvas(unittest.TestCase):
                     group_writable_tokens.add(tok.strip())
 
         self.assertNotIn("/opt/hi0-apps/user", group_writable_tokens)
+        # P0-4c: applications, apps, and rustup MUST NOT be group-writable (2775)
+        for hardened_dir in (
+            "/opt/hi0-apps/user/applications",
+            "/opt/hi0-apps/user/apps",
+            "/opt/hi0-apps/user/rustup",
+        ):
+            self.assertNotIn(
+                hardened_dir,
+                group_writable_tokens,
+                f"{hardened_dir} must be guiuser:root 0755, NOT group-writable (2775)",
+            )
+            self.assertRegex(text, rf"GUI_PROTECTED_PATH_DIRS=\"[^\"]*{re.escape(hardened_dir)}")
+            self.assertRegex(text, rf"chmod -R go-w[^\n]*{re.escape(hardened_dir)}")
+
+        # P0-4c: guiuser's .gitconfig, .npmrc, and .ssh MUST be isolated from shelluser writes
+        self.assertIn("chown -R guiuser:root /opt/hi0-apps/user/gui-dotfiles", text)
+        self.assertIn("chmod 0700 /opt/hi0-apps/user/gui-dotfiles /opt/hi0-apps/user/gui-dotfiles/ssh", text)
+        self.assertIn("chmod 0600 /opt/hi0-apps/user/gui-dotfiles/gitconfig /opt/hi0-apps/user/gui-dotfiles/npmrc", text)
+        self.assertIn("link_persist_dir /opt/hi0-apps/user/gui-dotfiles/ssh /home/guiuser/.ssh", text)
+        self.assertIn("link_persist_file /opt/hi0-apps/user/gui-dotfiles/gitconfig /home/guiuser/.gitconfig", text)
+        self.assertIn("link_persist_file /opt/hi0-apps/user/gui-dotfiles/npmrc /home/guiuser/.npmrc", text)
+        self.assertNotIn('link_persist_dir /opt/hi0-apps/user/dotfiles/ssh "$dev_home/.ssh"', text)
+        self.assertNotIn('link_persist_file /opt/hi0-apps/user/dotfiles/gitconfig "$dev_home/.gitconfig"', text)
+        self.assertNotIn('link_persist_file /opt/hi0-apps/user/dotfiles/npmrc "$dev_home/.npmrc"', text)
         for entry in gui_path_entries:
             self.assertNotIn(entry, group_writable_tokens, f"guiuser PATH dir {entry} must NOT be group-writable (2775)")
             parent = os.path.dirname(entry)

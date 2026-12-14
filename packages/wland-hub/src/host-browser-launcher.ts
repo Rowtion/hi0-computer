@@ -1,7 +1,20 @@
-import { spawn, type ChildProcess } from 'node:child_process';
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join, posix, win32 } from 'node:path';
+import { basename, join, posix, resolve, win32 } from 'node:path';
 import { findExecutableOnPath } from './platform.js';
 
 export type HostBrowserKind = 'chrome' | 'edge' | 'brave' | 'chromium' | 'arc' | 'custom';
@@ -27,7 +40,35 @@ export interface HostBrowserLaunchArgsOptions {
   width?: number;
   height?: number;
   deviceScaleFactor?: number;
+  platform?: NodeJS.Platform;
   extraArgs?: readonly string[];
+}
+
+export const HOST_BROWSER_PID_FILENAME = 'hi0-host-browser.pid';
+
+export interface HostBrowserPidRecord {
+  pid: number;
+  startedAt: string;
+  profileDir: string;
+}
+
+export interface ReapOrphanedHostBrowserOptions {
+  platform?: NodeJS.Platform;
+  graceMs?: number;
+  /** Injectable command-line lookup for unit testing. */
+  readProcessCommandLine?: (pid: number, platform: NodeJS.Platform) => Promise<string | null>;
+  /** Injectable process-liveness probe for unit testing. */
+  isPidAlive?: (pid: number) => boolean;
+  /** Injectable signal sender for unit testing. */
+  signalProcessGroup?: (pid: number, signal: NodeJS.Signals) => void;
+  /** Injectable Windows taskkill runner for unit testing. */
+  runTaskkill?: (pid: number, force: boolean) => Promise<void>;
+}
+
+export interface ReapOrphanedHostBrowserResult {
+  foundPidFile: boolean;
+  reapedPid: number | null;
+  removedLocks: string[];
 }
 
 export interface LaunchHostBrowserOptions {
@@ -392,6 +433,13 @@ export function buildHostBrowserLaunchArgs(options: HostBrowserLaunchArgsOptions
     `--window-size=${width},${height}`,
   ];
 
+  const platform = options.platform ?? process.platform;
+  if (platform === 'darwin') {
+    args.push('--use-mock-keychain');
+  } else if (platform === 'linux') {
+    args.push('--password-store=basic');
+  }
+
   if (options.extraArgs && options.extraArgs.length > 0) {
     for (const arg of options.extraArgs) {
       if (typeof arg === 'string' && arg.trim()) {
@@ -560,6 +608,317 @@ export async function terminateHostBrowserProcess(
   }
 }
 
+function safeRealpath(p: string): string {
+  try {
+    return typeof realpathSync.native === 'function' ? realpathSync.native(p) : realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+export function getHostBrowserPidFilePath(profileDir: string): string {
+  return join(profileDir, HOST_BROWSER_PID_FILENAME);
+}
+
+export function writeHostBrowserPidFile(
+  profileDir: string,
+  pid: number,
+  startedAt: string = new Date().toISOString(),
+): HostBrowserPidRecord {
+  mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+  const record: HostBrowserPidRecord = {
+    pid,
+    startedAt,
+    profileDir,
+  };
+  const pidPath = getHostBrowserPidFilePath(profileDir);
+  try {
+    const st = lstatSync(pidPath);
+    if (st.isSymbolicLink()) {
+      unlinkSync(pidPath);
+    }
+  } catch {
+    // ENOENT is normal
+  }
+  writeFileSync(pidPath, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(pidPath, 0o600);
+    } catch {
+      // Ignore chmod failures on restricted filesystems
+    }
+  }
+  return record;
+}
+
+export function readHostBrowserPidFile(profileDir: string): HostBrowserPidRecord | null {
+  const pidPath = getHostBrowserPidFilePath(profileDir);
+  try {
+    const st = lstatSync(pidPath);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    const raw = readFileSync(pidPath, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (
+      typeof parsed.pid !== 'number' ||
+      !Number.isInteger(parsed.pid) ||
+      parsed.pid <= 0 ||
+      typeof parsed.startedAt !== 'string' ||
+      typeof parsed.profileDir !== 'string' ||
+      !parsed.profileDir.trim()
+    ) {
+      return null;
+    }
+    return {
+      pid: parsed.pid,
+      startedAt: parsed.startedAt,
+      profileDir: parsed.profileDir,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function removeHostBrowserPidFile(profileDir: string, expectedPid?: number): void {
+  const pidPath = getHostBrowserPidFilePath(profileDir);
+  try {
+    if (expectedPid !== undefined) {
+      const existing = readHostBrowserPidFile(profileDir);
+      if (existing && existing.pid !== expectedPid) {
+        return;
+      }
+    }
+    unlinkSync(pidPath);
+  } catch {
+    // Ignore ENOENT / best-effort cleanup
+  }
+}
+
+function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // ESRCH means dead; EPERM means owned by another user (treat as not ours / do not reap)
+    return (err as NodeJS.ErrnoException)?.code !== 'ESRCH' && (err as NodeJS.ErrnoException)?.code !== 'EPERM';
+  }
+}
+
+async function defaultReadProcessCommandLine(
+  pid: number,
+  platform: NodeJS.Platform,
+): Promise<string | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (platform === 'linux') {
+    try {
+      const raw = readFileSync(`/proc/${pid}/cmdline`);
+      if (raw.length > 0) {
+        return raw.toString('utf8').replace(/\0+/g, ' ').trim();
+      }
+    } catch {
+      // Fall back to ps
+    }
+  }
+  if (platform === 'win32') {
+    return new Promise<string | null>((resolveCmd) => {
+      try {
+        execFile(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            `(Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}').CommandLine`,
+          ],
+          { timeout: 2_500, windowsHide: true },
+          (err, stdout) => {
+            if (err) {
+              resolveCmd(null);
+              return;
+            }
+            const out = String(stdout ?? '').trim();
+            resolveCmd(out || null);
+          },
+        );
+      } catch {
+        resolveCmd(null);
+      }
+    });
+  }
+  return new Promise<string | null>((resolveCmd) => {
+    try {
+      execFile('ps', ['-p', String(pid), '-o', 'command='], { timeout: 2_500 }, (err, stdout) => {
+        if (err) {
+          resolveCmd(null);
+          return;
+        }
+        const out = String(stdout ?? '').trim();
+        resolveCmd(out || null);
+      });
+    } catch {
+      resolveCmd(null);
+    }
+  });
+}
+
+function defaultSignalPosixPidGroup(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(-pid, signal);
+    return;
+  } catch {
+    // Fall back to direct PID if process is not a process-group leader
+  }
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // Ignore ESRCH
+  }
+}
+
+function commandLineMatchesProfileDir(
+  cmdline: string,
+  profileDir: string,
+  recordedProfileDir: string,
+  platform: NodeJS.Platform,
+): boolean {
+  const candidates = Array.from(
+    new Set([
+      profileDir,
+      resolve(profileDir),
+      safeRealpath(profileDir),
+      recordedProfileDir,
+      resolve(recordedProfileDir),
+      safeRealpath(recordedProfileDir),
+    ].filter(Boolean)),
+  );
+  const haystack = platform === 'win32' ? cmdline.toLowerCase() : cmdline;
+  for (const cand of candidates) {
+    const needle = platform === 'win32' ? cand.toLowerCase() : cand;
+    if (
+      haystack.includes(`--user-data-dir=${needle}`) ||
+      haystack.includes(`--user-data-dir="${needle}"`) ||
+      haystack.includes(`--user-data-dir='${needle}'`)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Remove stale Chromium `Singleton*` locks (including dangling POSIX symlinks)
+ * and `lockfile` / `DevToolsActivePort` inside `profileDir`.
+ */
+export function clearStaleBrowserSingletonLocks(profileDir: string): string[] {
+  const removed: string[] = [];
+  const targets = new Set<string>([
+    'SingletonLock',
+    'SingletonSocket',
+    'SingletonCookie',
+    'lockfile',
+    'DevToolsActivePort',
+  ]);
+  try {
+    for (const entry of readdirSync(profileDir)) {
+      if (entry.startsWith('Singleton')) {
+        targets.add(entry);
+      }
+    }
+  } catch {
+    // Directory may not exist yet
+  }
+  for (const name of targets) {
+    const full = join(profileDir, name);
+    try {
+      // Check lstatSync so dangling symlinks (Chromium's SingletonLock/Socket/Cookie) are detected and unlinked
+      lstatSync(full);
+      unlinkSync(full);
+      removed.push(name);
+    } catch {
+      // ENOENT or already cleaned
+    }
+  }
+  return removed;
+}
+
+/**
+ * Verify and reap any orphaned host browser process group recorded in
+ * `<profileDir>/hi0-host-browser.pid`, then remove the PID file and stale
+ * `Singleton*` profile locks before spawning a new browser instance.
+ */
+export async function reapOrphanedHostBrowser(
+  profileDir: string,
+  options?: ReapOrphanedHostBrowserOptions,
+): Promise<ReapOrphanedHostBrowserResult> {
+  const platform = options?.platform ?? process.platform;
+  const graceMs = Math.max(50, Math.min(5_000, options?.graceMs ?? 1_500));
+  const readCmd = options?.readProcessCommandLine ?? defaultReadProcessCommandLine;
+  const checkAlive = options?.isPidAlive ?? defaultIsPidAlive;
+  const sendSignal = options?.signalProcessGroup ?? defaultSignalPosixPidGroup;
+  const taskkillFn = options?.runTaskkill ?? runWindowsTaskkill;
+
+  const pidPath = getHostBrowserPidFilePath(profileDir);
+  let foundPidFile = false;
+  try {
+    lstatSync(pidPath);
+    foundPidFile = true;
+  } catch {
+    foundPidFile = false;
+  }
+
+  let reapedPid: number | null = null;
+  if (foundPidFile) {
+    const record = readHostBrowserPidFile(profileDir);
+    if (record && record.pid !== process.pid) {
+      const targetReal = safeRealpath(profileDir);
+      const recordReal = safeRealpath(record.profileDir);
+      const profileMatches =
+        platform === 'win32'
+          ? targetReal.toLowerCase() === recordReal.toLowerCase() ||
+            resolve(profileDir).toLowerCase() === resolve(record.profileDir).toLowerCase()
+          : targetReal === recordReal || resolve(profileDir) === resolve(record.profileDir);
+
+      if (profileMatches && checkAlive(record.pid)) {
+        const cmdline = await readCmd(record.pid, platform).catch(() => null);
+        if (cmdline && commandLineMatchesProfileDir(cmdline, profileDir, record.profileDir, platform)) {
+          reapedPid = record.pid;
+          if (platform === 'win32') {
+            await taskkillFn(record.pid, false);
+            const deadline = Date.now() + graceMs;
+            while (Date.now() < deadline && checkAlive(record.pid)) {
+              await new Promise((r) => setTimeout(r, 50));
+            }
+            if (checkAlive(record.pid)) {
+              await taskkillFn(record.pid, true);
+              const killDeadline = Date.now() + 1_000;
+              while (Date.now() < killDeadline && checkAlive(record.pid)) {
+                await new Promise((r) => setTimeout(r, 50));
+              }
+            }
+          } else {
+            sendSignal(record.pid, 'SIGTERM');
+            const deadline = Date.now() + graceMs;
+            while (Date.now() < deadline && checkAlive(record.pid)) {
+              await new Promise((r) => setTimeout(r, 50));
+            }
+            if (checkAlive(record.pid)) {
+              sendSignal(record.pid, 'SIGKILL');
+              const killDeadline = Date.now() + 1_000;
+              while (Date.now() < killDeadline && checkAlive(record.pid)) {
+                await new Promise((r) => setTimeout(r, 50));
+              }
+            }
+          }
+        }
+      }
+    }
+    removeHostBrowserPidFile(profileDir);
+  }
+
+  const removedLocks = clearStaleBrowserSingletonLocks(profileDir);
+  return { foundPidFile, reapedPid, removedLocks };
+}
+
 async function spawnAndDiscoverHostBrowser(
   binary: HostBrowserBinary,
   args: string[],
@@ -571,14 +930,7 @@ async function spawnAndDiscoverHostBrowser(
   },
 ): Promise<LaunchedHostBrowser> {
   const { profileDir, platform, env, startupTimeoutMs } = options;
-  const staleActivePort = join(profileDir, 'DevToolsActivePort');
-  try {
-    if (existsSync(staleActivePort)) {
-      unlinkSync(staleActivePort);
-    }
-  } catch {
-    // Ignore best-effort cleanup
-  }
+  clearStaleBrowserSingletonLocks(profileDir);
 
   const child = spawn(binary.path, args, {
     env: buildSanitizedBrowserEnv(env),
@@ -591,11 +943,17 @@ async function spawnAndDiscoverHostBrowser(
     throw new Error(`Failed to spawn host browser process: ${binary.path}`);
   }
   const pid = child.pid;
+  try {
+    writeHostBrowserPidFile(profileDir, pid);
+  } catch {
+    // Non-fatal if profileDir temporarily unwritable
+  }
 
   let alive = true;
   const exitListeners = new Set<(code: number | null, signal: NodeJS.Signals | null) => void>();
   child.once('exit', (code, signal) => {
     alive = false;
+    removeHostBrowserPidFile(profileDir, pid);
     for (const listener of exitListeners) {
       try {
         listener(code, signal);
@@ -697,6 +1055,7 @@ async function spawnAndDiscoverHostBrowser(
     timer.unref?.();
   }).catch(async (err) => {
     await terminateHostBrowserProcess(child, { platform, graceMs: 1_500 }).catch(() => undefined);
+    removeHostBrowserPidFile(profileDir, pid);
     throw err;
   });
 
@@ -705,6 +1064,7 @@ async function spawnAndDiscoverHostBrowser(
     if (!stopPromise) {
       stopPromise = terminateHostBrowserProcess(child, { platform, graceMs }).finally(() => {
         alive = false;
+        removeHostBrowserPidFile(profileDir, pid);
       });
     }
     return stopPromise;
@@ -749,6 +1109,7 @@ export async function launchHostBrowser(options: LaunchHostBrowserOptions): Prom
   }
 
   mkdirSync(options.profileDir, { recursive: true, mode: 0o700 });
+  await reapOrphanedHostBrowser(options.profileDir, { platform });
   const startupTimeoutMs = Math.max(2_000, Math.min(60_000, options.startupTimeoutMs ?? 15_000));
 
   // On headless Linux hosts without an X11/Wayland display (e.g. remote servers, CI runners),
@@ -771,6 +1132,7 @@ export async function launchHostBrowser(options: LaunchHostBrowserOptions): Prom
     width: options.width,
     height: options.height,
     deviceScaleFactor: options.deviceScaleFactor,
+    platform,
     extraArgs: baseExtraArgs,
   });
 
@@ -798,6 +1160,7 @@ export async function launchHostBrowser(options: LaunchHostBrowserOptions): Prom
       width: options.width,
       height: options.height,
       deviceScaleFactor: options.deviceScaleFactor,
+      platform,
       extraArgs: [
         ...baseExtraArgs,
         '--disable-gpu',

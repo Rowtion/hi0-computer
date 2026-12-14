@@ -442,6 +442,11 @@ export interface VmDriverOptions {
   linkedFolders?: LinkedHostFolder[];
   egressPolicy?: NetworkEgressPolicy;
   /**
+   * Optional explicit per-boot `HI0_LAUNCHER_TOKEN` shared between Hub and `guest_launcher.py`.
+   * When omitted in container modes, a fresh 256-bit random token is provisioned per boot.
+   */
+  launcherToken?: string;
+  /**
    * When true, Hub runs directly inside the Linux guest container alongside
    * `wlandr` (:48080) and `guest_launcher.py` (:48081), skipping container CLI.
    */
@@ -648,6 +653,8 @@ export abstract class BaseHttpGuestVmDriver {
   readonly appsDir: string;
   readonly localMode: boolean;
 
+  protected launcherToken: string;
+  protected hasPersistedLauncherToken = false;
   private pendingStatus: Promise<VmStatus> | null = null;
   private lifecycleTail: Promise<unknown> = Promise.resolve();
 
@@ -671,6 +678,69 @@ export abstract class BaseHttpGuestVmDriver {
     this.profileDir = join(this.baseDataDir, 'browser-profile');
     this.appsDir = join(this.baseDataDir, 'apps');
     this.localMode = Boolean(options.localMode);
+    if (options.launcherToken !== undefined) {
+      this.launcherToken = options.launcherToken.trim();
+      this.hasPersistedLauncherToken = Boolean(this.launcherToken);
+    } else if (this.localMode) {
+      this.launcherToken = (process.env.HI0_LAUNCHER_TOKEN ?? '').trim();
+      this.hasPersistedLauncherToken = Boolean(this.launcherToken);
+    } else {
+      const persisted = options.baseDataDir ? this.readPersistedLauncherToken() : null;
+      if (persisted) {
+        this.launcherToken = persisted;
+        this.hasPersistedLauncherToken = true;
+      } else {
+        this.launcherToken = randomBytes(32).toString('hex');
+        this.hasPersistedLauncherToken = false;
+      }
+    }
+  }
+
+  private getLauncherTokenFilePath(): string {
+    return join(this.baseDataDir, '.launcher-token');
+  }
+
+  protected readPersistedLauncherToken(): string | null {
+    try {
+      const tokPath = this.getLauncherTokenFilePath();
+      if (!existsSync(tokPath)) return null;
+      const raw = readFileSync(tokPath, 'utf8').trim();
+      return /^[a-f0-9]{32,128}$/i.test(raw) ? raw : null;
+    } catch {
+      return null;
+    }
+  }
+
+  protected rotateLauncherToken(): string {
+    const next = randomBytes(32).toString('hex');
+    this.launcherToken = next;
+    this.hasPersistedLauncherToken = true;
+    try {
+      mkdirSync(this.baseDataDir, { recursive: true });
+      const tokPath = this.getLauncherTokenFilePath();
+      writeFileSync(tokPath, `${next}\n`, { encoding: 'utf8', mode: 0o600 });
+      if (process.platform !== 'win32') {
+        chmodSync(tokPath, 0o600);
+      }
+    } catch {
+      // Non-fatal in read-only or ephemeral test contexts
+    }
+    return next;
+  }
+
+  getLauncherToken(): string {
+    return this.launcherToken;
+  }
+
+  getLauncherAuthHeaders(): Record<string, string> {
+    return this.launcherToken ? { 'X-Hi0-Launcher-Token': this.launcherToken } : {};
+  }
+
+  protected launcherHeaders(extra?: Record<string, string>): Record<string, string> {
+    return {
+      ...this.getLauncherAuthHeaders(),
+      ...extra,
+    };
   }
 
   protected runSerializedLifecycle<T>(task: () => Promise<T>): Promise<T> {
@@ -755,12 +825,13 @@ export abstract class BaseHttpGuestVmDriver {
    */
   buildCodeModeSpawnSpec(runnerPyCode: string, cwd: string): GuestExecSpec {
     if (this.localMode) {
-      const localEnv = {
+      const localEnv: NodeJS.ProcessEnv = {
         ...this.env(),
         HOME: '/home/shelluser',
         USER: 'shelluser',
         PATH: '/opt/hi0-apps/user/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
       };
+      delete localEnv.HI0_LAUNCHER_TOKEN;
       const runuserBin = existsSync('/usr/sbin/runuser')
         ? '/usr/sbin/runuser'
         : existsSync('/sbin/runuser')
@@ -845,6 +916,7 @@ export abstract class BaseHttpGuestVmDriver {
   } | null> {
     try {
       const res = await fetch(`http://127.0.0.1:${this.launcherPort}/health`, {
+        headers: this.launcherHeaders(),
         signal: AbortSignal.timeout(4_000),
       });
       if (!res.ok) return null;
@@ -1014,7 +1086,7 @@ export abstract class BaseHttpGuestVmDriver {
       try {
         const tabRes = await fetch(`http://127.0.0.1:${this.launcherPort}/browser/tabs/new`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ url: browserTabUrl }),
           signal: AbortSignal.timeout(10_000),
         });
@@ -1040,14 +1112,10 @@ export abstract class BaseHttpGuestVmDriver {
         // Fall back to standard /launch endpoint if /browser/tabs/new is unavailable
       }
     }
-    const effectiveArgs =
-      app === 'foot' && (!args || args.length === 0)
-        ? ['--', '/usr/bin/env', 'PROMPT_COMMAND=PS1="$ "; unset PROMPT_COMMAND', '/bin/bash', '-i']
-        : args;
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/launch`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ app, ...(effectiveArgs ? { args: effectiveArgs } : {}) }),
+      headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ app, ...(args && args.length > 0 ? { args } : {}) }),
       signal: AbortSignal.timeout(10_000),
     });
     return (await res.json()) as LaunchAppResult;
@@ -1057,6 +1125,7 @@ export abstract class BaseHttpGuestVmDriver {
     try {
       const qs = app ? `?app=${encodeURIComponent(app)}` : '';
       const res = await fetch(`http://127.0.0.1:${this.launcherPort}/launch/issues${qs}`, {
+        headers: this.launcherHeaders(),
         signal: AbortSignal.timeout(3_000),
       });
       if (!res.ok) return [];
@@ -1087,7 +1156,7 @@ export abstract class BaseHttpGuestVmDriver {
     try {
       const res = await fetch(`http://127.0.0.1:${this.launcherPort}/install`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           app: appOrPkg,
           ...(pkg ? { pkg } : {}),
@@ -1118,6 +1187,7 @@ export abstract class BaseHttpGuestVmDriver {
         `http://127.0.0.1:${this.launcherPort}/apps/uninstall?id=${encodeURIComponent(id)}`,
         {
           method: 'DELETE',
+          headers: this.launcherHeaders(),
           signal: AbortSignal.timeout(120_000),
         },
       );
@@ -1144,6 +1214,7 @@ export abstract class BaseHttpGuestVmDriver {
     const validPort = this.validateOptionalCdpPort(cdpPort);
     const query = validPort !== undefined ? `?port=${encodeURIComponent(String(validPort))}` : '';
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/cdp/targets${query}`, {
+      headers: this.launcherHeaders(),
       signal: AbortSignal.timeout(5_000),
     });
     if (!res.ok) {
@@ -1162,7 +1233,7 @@ export abstract class BaseHttpGuestVmDriver {
     const validPort = this.validateOptionalCdpPort(cdpPort);
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/cdp/command`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         method,
         params,
@@ -1182,7 +1253,7 @@ export abstract class BaseHttpGuestVmDriver {
     const validPort = this.validateOptionalCdpPort(cdpPort);
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/cdp/batch`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         commands,
         targetId,
@@ -1229,12 +1300,13 @@ export abstract class BaseHttpGuestVmDriver {
                 : existsSync('/usr/bin/runuser')
                   ? '/usr/bin/runuser'
                   : null;
-            const localEnv = {
+            const localEnv: NodeJS.ProcessEnv = {
               ...this.env(),
               HOME: '/home/shelluser',
               USER: 'shelluser',
               PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
             };
+            delete localEnv.HI0_LAUNCHER_TOKEN;
             if (runuserBin) {
               return spawn(runuserBin, ['-u', 'shelluser', '--', '/bin/bash', '-lc', command], {
                 cwd: safeCwd,
@@ -1429,6 +1501,7 @@ export abstract class BaseHttpGuestVmDriver {
 
   async atspiApps(): Promise<AtspiAppInfo[]> {
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/atspi/apps`, {
+      headers: this.launcherHeaders(),
       signal: AbortSignal.timeout(5_000),
     });
     if (!res.ok) return [];
@@ -1445,7 +1518,7 @@ export abstract class BaseHttpGuestVmDriver {
   } = {}): Promise<AtspiObserveResult> {
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/atspi/observe`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(params),
       signal: AbortSignal.timeout(8_000),
     });
@@ -1459,7 +1532,7 @@ export abstract class BaseHttpGuestVmDriver {
   }): Promise<AtspiActResult> {
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/atspi/act`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(params),
       signal: AbortSignal.timeout(8_000),
     });
@@ -1469,6 +1542,7 @@ export abstract class BaseHttpGuestVmDriver {
   async getGuestClipboard(): Promise<string> {
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/clipboard`, {
       method: 'GET',
+      headers: this.launcherHeaders(),
       signal: AbortSignal.timeout(4_000),
     });
     if (!res.ok) {
@@ -1481,6 +1555,7 @@ export abstract class BaseHttpGuestVmDriver {
   async getGuestSystemStatus(): Promise<Record<string, unknown>> {
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/system/status`, {
       method: 'GET',
+      headers: this.launcherHeaders(),
       signal: AbortSignal.timeout(4_000),
     });
     if (!res.ok) {
@@ -1492,7 +1567,7 @@ export abstract class BaseHttpGuestVmDriver {
   async setGuestClipboard(text: string): Promise<void> {
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/clipboard`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ text }),
       signal: AbortSignal.timeout(4_000),
     });
@@ -1647,7 +1722,7 @@ export abstract class BaseHttpGuestVmDriver {
     try {
       const res = await fetch(`http://127.0.0.1:${this.launcherPort}/theme`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ theme }),
         signal: AbortSignal.timeout(4000),
       });
@@ -1667,6 +1742,7 @@ export abstract class BaseHttpGuestVmDriver {
   async getEnvironment(): Promise<Record<string, unknown>> {
     try {
       const res = await fetch(`http://127.0.0.1:${this.launcherPort}/env`, {
+        headers: this.launcherHeaders(),
         signal: AbortSignal.timeout(8000),
       });
       const data = (await res.json()) as Record<string, unknown>;
@@ -1690,6 +1766,7 @@ export abstract class BaseHttpGuestVmDriver {
   }> {
     try {
       const res = await fetch(`http://127.0.0.1:${this.launcherPort}/capabilities`, {
+        headers: this.launcherHeaders(),
         signal: AbortSignal.timeout(8_000),
       });
       return (await res.json()) as {
@@ -1714,7 +1791,7 @@ export abstract class BaseHttpGuestVmDriver {
     try {
       const res = await fetch(`http://127.0.0.1:${this.launcherPort}/capabilities/install`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ ids }),
         signal: AbortSignal.timeout(360_000),
       });
@@ -1741,7 +1818,7 @@ export abstract class BaseHttpGuestVmDriver {
     try {
       const res = await fetch(`http://127.0.0.1:${this.launcherPort}/capabilities/uninstall`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ id }),
         signal: AbortSignal.timeout(120_000),
       });
@@ -1775,7 +1852,7 @@ export abstract class BaseHttpGuestVmDriver {
     try {
       const res = await fetch(`http://127.0.0.1:${this.launcherPort}/browser/close-all`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
         body: '{}',
         signal: AbortSignal.timeout(3_000),
       });
@@ -1795,7 +1872,7 @@ export abstract class BaseHttpGuestVmDriver {
             return id
               ? fetch(`http://127.0.0.1:${this.launcherPort}/browser/tabs/close`, {
                   method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
+                  headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
                   body: JSON.stringify({ id }),
                   signal: AbortSignal.timeout(2_500),
                 }).catch(() => null)
@@ -1819,7 +1896,10 @@ export abstract class BaseHttpGuestVmDriver {
     try {
       const res = await fetch(`http://127.0.0.1:${this.launcherPort}${subpath}`, {
         method,
-        headers: method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
+        headers:
+          method === 'POST'
+            ? this.launcherHeaders({ 'Content-Type': 'application/json' })
+            : this.launcherHeaders(),
         body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
         signal: AbortSignal.timeout(10_000),
       });
@@ -1891,6 +1971,7 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
       `HI0_HOST_GID=${hostGid}`,
       '-e',
       `HI0_CHROMIUM_LODPI=${(process.env.HI0_CHROMIUM_LODPI || '1').trim() || '1'}`,
+      ...(this.launcherToken ? ['-e', `HI0_LAUNCHER_TOKEN=${this.launcherToken}`] : []),
       ...(this.egressPolicy
         ? [
             '-e',
@@ -2061,6 +2142,12 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
         }
       }
     }
+    if (already && !this.hasPersistedLauncherToken) {
+      const existingHealth = await this.fetchGuestHealth();
+      if (existingHealth === null) {
+        already = false;
+      }
+    }
     if (wasRunning && !already) {
       try {
         await this.runContainer(['stop', this.vmName], 15_000);
@@ -2074,6 +2161,7 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
       } catch {
         // Ignore if not found
       }
+      this.rotateLauncherToken();
       await this.runContainer(this.buildContainerRunArgs(), 60_000);
     }
   }
@@ -2102,7 +2190,20 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
   protected buildShellExecSpec(command: string, resolvedCwd: string): GuestExecSpec {
     return {
       command: 'container',
-      args: ['exec', '-u', 'shelluser', '-w', resolvedCwd, this.vmName, '/bin/bash', '-lc', command],
+      args: [
+        'exec',
+        '-u',
+        'shelluser',
+        '-w',
+        resolvedCwd,
+        this.vmName,
+        '/usr/bin/env',
+        '-u',
+        'HI0_LAUNCHER_TOKEN',
+        '/bin/bash',
+        '-lc',
+        command,
+      ],
       env: this.env(),
     };
   }
@@ -2123,7 +2224,12 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
     if (options?.interactive !== false) {
       args.push('-i');
     }
-    args.push('-u', options?.user ?? 'root', '-w', options?.cwd || '/workspace', this.vmName, 'python3', ...pythonArgs);
+    const targetUser = options?.user ?? 'root';
+    args.push('-u', targetUser, '-w', options?.cwd || '/workspace', this.vmName);
+    if (targetUser === 'shelluser') {
+      args.push('/usr/bin/env', '-u', 'HI0_LAUNCHER_TOKEN');
+    }
+    args.push('python3', ...pythonArgs);
     return {
       command: 'container',
       args,

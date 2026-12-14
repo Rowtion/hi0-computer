@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { connect as netConnect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { WebSocketServer } from 'ws';
 import {
   HostEgressProxy,
   isChromeHousekeepingHost,
@@ -12,9 +14,14 @@ import {
 } from '../src/egress-proxy.js';
 import {
   buildHostBrowserLaunchArgs,
+  clearStaleBrowserSingletonLocks,
   detectHostBrowser,
+  getHostBrowserPidFilePath,
   HOST_BROWSER_DISABLED_FEATURES,
   isHostBrowserDisabled,
+  readHostBrowserPidFile,
+  reapOrphanedHostBrowser,
+  writeHostBrowserPidFile,
 } from '../src/host-browser-launcher.js';
 import {
   decodeHostBrowserFrame,
@@ -25,6 +32,7 @@ import {
   HOST_BROWSER_FRAME_MAGIC,
   HostBrowserManager,
   isForbiddenHostBrowserTargetUrl,
+  resolveSafeHostBrowserDownloadsDir,
   validateHostBrowserCdpCommand,
   validateHostBrowserNavigationUrl,
   type HostBrowserFrameEvent,
@@ -1102,3 +1110,274 @@ test(
     }
   },
 );
+
+// ---------------------------------------------------------------------------
+// 6. P0-3, P1-7, P1-8 security & lifecycle hardening unit tests
+// ---------------------------------------------------------------------------
+
+test('P1-8: buildHostBrowserLaunchArgs adds OS keychain isolation flags and manager blocks edge/brave/arc schemes + empty Target.createTarget url', () => {
+  const macArgs = buildHostBrowserLaunchArgs({
+    profileDir: '/tmp/hi0-mac-profile',
+    egressBrowserPort: 45123,
+    platform: 'darwin',
+  });
+  assert.ok(macArgs.includes('--use-mock-keychain'), 'macOS must pass --use-mock-keychain');
+  assert.equal(macArgs.includes('--password-store=basic'), false);
+
+  const linuxArgs = buildHostBrowserLaunchArgs({
+    profileDir: '/tmp/hi0-linux-profile',
+    egressBrowserPort: 45123,
+    platform: 'linux',
+  });
+  assert.ok(linuxArgs.includes('--password-store=basic'), 'Linux must pass --password-store=basic');
+  assert.equal(linuxArgs.includes('--use-mock-keychain'), false);
+
+  const patterns = HOST_BROWSER_BLOCKED_FETCH_PATTERNS.map((p) => p.urlPattern);
+  for (const required of ['edge://*', 'edge-untrusted://*', 'brave://*', 'arc://*']) {
+    assert.ok(patterns.includes(required), `Missing blocked Fetch pattern: ${required}`);
+  }
+
+  for (const url of [
+    'edge://settings',
+    'edge://newtab',
+    'edge-untrusted://print',
+    'brave://settings',
+    'arc://library',
+  ]) {
+    assert.equal(isForbiddenHostBrowserTargetUrl(url), true, `Expected forbidden target URL: ${url}`);
+    assert.equal(validateHostBrowserCdpCommand('Page.navigate', { url }).ok, false);
+    assert.equal(validateHostBrowserCdpCommand('Target.createTarget', { url }).ok, false);
+  }
+
+  // Reject empty or omitted url in Target.createTarget (prevents opening edge://newtab / chrome://newtab)
+  assert.equal(validateHostBrowserCdpCommand('Target.createTarget', { url: '' }).ok, false);
+  assert.equal(validateHostBrowserCdpCommand('Target.createTarget', { url: '   ' }).ok, false);
+  assert.equal(validateHostBrowserCdpCommand('Target.createTarget', {}).ok, false);
+  assert.equal(validateHostBrowserCdpCommand('Target.createTarget', { url: 'about:blank' }).ok, true);
+});
+
+test('P0-3: resolveSafeHostBrowserDownloadsDir rejects symlinks/escapes and HostBrowserManager fails closed with behavior=deny', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-p03-dl-'));
+  const spaceDir = join(root, 'space');
+  const outsideDir = join(root, 'outside-host-dir');
+  mkdirSync(spaceDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+
+  try {
+    // 1. Safe downloadsDir inside spaceDir resolves cleanly and creates missing leaf
+    const safeDl = join(spaceDir, 'downloads');
+    const safeRes = resolveSafeHostBrowserDownloadsDir(safeDl, spaceDir);
+    assert.equal(safeRes.ok, true);
+    assert.equal(existsSync(safeDl), true);
+
+    // 2. Direct symlink at <spaceDir>/downloads -> outsideDir MUST be rejected
+    rmSync(safeDl, { recursive: true, force: true });
+    symlinkSync(outsideDir, safeDl, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.equal(resolveSafeHostBrowserDownloadsDir(safeDl, spaceDir).ok, false);
+    // Also rejected when spaceDir is defaulted to dirname(downloadsDir)
+    assert.equal(resolveSafeHostBrowserDownloadsDir(safeDl).ok, false);
+
+    // 3. Intermediate symlink ancestor (<spaceDir>/sub -> outsideDir, downloadsDir = <spaceDir>/sub/dl) MUST be rejected
+    const symSub = join(spaceDir, 'sub');
+    symlinkSync(outsideDir, symSub, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.equal(resolveSafeHostBrowserDownloadsDir(join(symSub, 'dl'), spaceDir).ok, false);
+    assert.equal(resolveSafeHostBrowserDownloadsDir(join(symSub, 'dl')).ok, false);
+
+    // 4. Dangling symlink at <spaceDir>/dangling-dl -> <outsideDir>/new-dir MUST be rejected
+    const danglingDl = join(spaceDir, 'dangling-dl');
+    symlinkSync(join(outsideDir, 'new-dir'), danglingDl);
+    assert.equal(resolveSafeHostBrowserDownloadsDir(danglingDl, spaceDir).ok, false);
+
+    // 5. Explicit traversal outside spaceDir MUST be rejected
+    assert.equal(resolveSafeHostBrowserDownloadsDir(outsideDir, spaceDir).ok, false);
+
+    // 6. End-to-end HostBrowserManager against a mock CDP server sends behavior:'deny' on violation
+    const recordedDownloadBehaviors: Array<Record<string, unknown>> = [];
+    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await new Promise<void>((r) => wss.once('listening', () => r()));
+    const addr = wss.address();
+    assert.ok(addr && typeof addr === 'object');
+    const wsUrl = `ws://127.0.0.1:${addr.port}/devtools/browser/mock`;
+
+    wss.on('connection', (sock) => {
+      sock.on('message', (raw) => {
+        const msg = JSON.parse(String(raw)) as { id: number; method: string; params?: Record<string, unknown> };
+        if (msg.method === 'Browser.setDownloadBehavior') {
+          recordedDownloadBehaviors.push(msg.params ?? {});
+        }
+        if (msg.method === 'Target.getTargets') {
+          sock.send(JSON.stringify({ id: msg.id, result: { targetInfos: [] } }));
+        } else {
+          sock.send(JSON.stringify({ id: msg.id, result: {} }));
+        }
+      });
+    });
+
+    const manager = new HostBrowserManager({
+      profileDir: join(root, 'profile'),
+      downloadsDir: safeDl, // currently symlinked to outsideDir!
+      spaceDir,
+      egressBrowserPort: 45123,
+      binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+      launchImpl: async () => ({
+        binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+        pid: 999999,
+        wsUrl,
+        debugPort: addr.port,
+        profileDir: join(root, 'profile'),
+        process: {} as never,
+        isAlive: () => true,
+        stop: async () => undefined,
+        onExit: () => () => undefined,
+      }),
+    });
+
+    try {
+      await manager.ensureStarted();
+      assert.equal(recordedDownloadBehaviors.length, 1);
+      assert.equal(
+        recordedDownloadBehaviors[0]?.behavior,
+        'deny',
+        'Symlinked downloadsDir MUST fail closed with Browser.setDownloadBehavior({ behavior: "deny" })',
+      );
+      assert.equal(recordedDownloadBehaviors[0]?.downloadPath, undefined);
+
+      // Switching to a clean real directory inside spaceDir re-enables allow with realpath
+      const cleanDl = join(spaceDir, 'clean-downloads');
+      await manager.setDownloadsDir(cleanDl, spaceDir);
+      assert.equal(recordedDownloadBehaviors.length, 2);
+      assert.equal(recordedDownloadBehaviors[1]?.behavior, 'allow');
+      assert.ok(typeof recordedDownloadBehaviors[1]?.downloadPath === 'string');
+
+      // Switching back to a symlinked path fails closed again with deny
+      await manager.setDownloadsDir(join(symSub, 'dl'), spaceDir);
+      assert.equal(recordedDownloadBehaviors.length, 3);
+      assert.equal(recordedDownloadBehaviors[2]?.behavior, 'deny');
+    } finally {
+      await manager.stop();
+      await new Promise<void>((r) => wss.close(() => r()));
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('P1-7: PID file persistence (mode 0600), orphan browser reaping (POSIX + Win32), PID-reuse safety, and dangling Singleton* lock cleanup', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-p17-reap-'));
+  const profileDir = join(root, 'host-browser-profile');
+  mkdirSync(profileDir, { recursive: true });
+
+  try {
+    // 1. Write & read PID file with strict 0600 permissions on POSIX
+    const rec = writeHostBrowserPidFile(profileDir, 424242, '2026-12-14T00:00:00.000Z');
+    const pidPath = getHostBrowserPidFilePath(profileDir);
+    assert.deepEqual(readHostBrowserPidFile(profileDir), rec);
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(pidPath).mode & 0o777, 0o600, 'PID file must have mode 0600');
+    }
+
+    // 2. Dangling Singleton* symlinks and lockfile MUST be removed by clearStaleBrowserSingletonLocks
+    symlinkSync('host-99999', join(profileDir, 'SingletonLock'));
+    symlinkSync('/tmp/nonexistent-sock', join(profileDir, 'SingletonSocket'));
+    symlinkSync('1234567890', join(profileDir, 'SingletonCookie'));
+    writeFileSync(join(profileDir, 'lockfile'), '', 'utf8');
+    writeFileSync(join(profileDir, 'DevToolsActivePort'), '9222\n/devtools/browser/x\n', 'utf8');
+
+    const removed = clearStaleBrowserSingletonLocks(profileDir);
+    for (const name of ['SingletonLock', 'SingletonSocket', 'SingletonCookie', 'lockfile', 'DevToolsActivePort']) {
+      assert.ok(removed.includes(name), `Expected ${name} to be removed`);
+      assert.throws(() => lstatSync(join(profileDir, name)), /ENOENT/);
+    }
+
+    // 3. Reap matching orphan POSIX process group: SIGTERM -> SIGKILL fallback when process ignores SIGTERM
+    writeHostBrowserPidFile(profileDir, 55555);
+    symlinkSync('host-55555', join(profileDir, 'SingletonLock'));
+    const sentSignals: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+    let fakeAlive = true;
+    const posixRes = await reapOrphanedHostBrowser(profileDir, {
+      platform: 'darwin',
+      graceMs: 80,
+      isPidAlive: () => fakeAlive,
+      readProcessCommandLine: async () => `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless=new --user-data-dir=${profileDir}`,
+      signalProcessGroup: (pid, sig) => {
+        sentSignals.push({ pid, signal: sig });
+        if (sig === 'SIGKILL') fakeAlive = false;
+      },
+    });
+    assert.equal(posixRes.foundPidFile, true);
+    assert.equal(posixRes.reapedPid, 55555);
+    assert.deepEqual(sentSignals, [
+      { pid: 55555, signal: 'SIGTERM' },
+      { pid: 55555, signal: 'SIGKILL' },
+    ]);
+    assert.ok(posixRes.removedLocks.includes('SingletonLock'));
+    assert.equal(readHostBrowserPidFile(profileDir), null);
+
+    // 4. PID-reuse safety: NEVER kill an unrelated process whose command line does NOT match --user-data-dir=<profileDir>
+    writeHostBrowserPidFile(profileDir, 66666);
+    const accidentalSignals: string[] = [];
+    const safeSkipRes = await reapOrphanedHostBrowser(profileDir, {
+      platform: 'darwin',
+      isPidAlive: () => true,
+      readProcessCommandLine: async () => '/usr/bin/ssh-agent -l',
+      signalProcessGroup: (_pid, sig) => {
+        accidentalSignals.push(sig);
+      },
+    });
+    assert.equal(safeSkipRes.foundPidFile, true);
+    assert.equal(safeSkipRes.reapedPid, null);
+    assert.equal(accidentalSignals.length, 0, 'Must NEVER signal an unrelated process with recycled PID');
+    assert.equal(readHostBrowserPidFile(profileDir), null, 'Stale PID file must still be removed');
+
+    // 5. Windows reap uses taskkill (/T graceful -> /T /F force)
+    writeHostBrowserPidFile(profileDir, 77777);
+    const taskkillCalls: Array<{ pid: number; force: boolean }> = [];
+    let winAlive = true;
+    const winRes = await reapOrphanedHostBrowser(profileDir, {
+      platform: 'win32',
+      graceMs: 80,
+      isPidAlive: () => winAlive,
+      readProcessCommandLine: async () => `"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" --user-data-dir=${profileDir}`,
+      runTaskkill: async (pid, force) => {
+        taskkillCalls.push({ pid, force });
+        if (force) winAlive = false;
+      },
+    });
+    assert.equal(winRes.reapedPid, 77777);
+    assert.deepEqual(taskkillCalls, [
+      { pid: 77777, force: false },
+      { pid: 77777, force: true },
+    ]);
+
+    // 6. Real detached POSIX process group reap test
+    if (process.platform !== 'win32') {
+      const dummy = spawn(
+        process.execPath,
+        ['-e', 'setInterval(() => {}, 10000)', `--user-data-dir=${profileDir}`],
+        { detached: true, stdio: 'ignore' },
+      );
+      assert.ok(typeof dummy.pid === 'number' && dummy.pid > 0);
+      dummy.unref();
+      writeHostBrowserPidFile(profileDir, dummy.pid);
+
+      const realReap = await reapOrphanedHostBrowser(profileDir, { graceMs: 500 });
+      assert.equal(realReap.reapedPid, dummy.pid);
+
+      // Confirm child actually died
+      let stillAlive = true;
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(dummy.pid, 0);
+          await new Promise((r) => setTimeout(r, 30));
+        } catch {
+          stillAlive = false;
+          break;
+        }
+      }
+      assert.equal(stillAlive, false, `Real orphan PID ${dummy.pid} must be terminated`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

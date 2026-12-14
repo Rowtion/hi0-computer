@@ -9,6 +9,8 @@ import {
   HostDockerRelayManager,
   rewriteDockerCreatePayload,
   translateContainerPathToHost,
+  validateDockerExecCreatePayload,
+  validateDockerVolumeCreatePayload,
   type DockerPathMappingContext,
 } from '../src/docker-relay.js';
 
@@ -334,3 +336,417 @@ for line in sys.stdin:
     }
   },
 );
+
+test('P0-2a: HTTP Upgrade smuggling blocked on non-hijack endpoints, missing Connection: Upgrade, pipelined bytes, and non-101 upstream responses', () => {
+  const ctx: DockerPathMappingContext = {
+    workspaceDir: '/srv/hi0-space',
+    linkedFolders: [],
+  };
+
+  // 1. Upgrade on non-hijack endpoint (GET /_ping) MUST be blocked immediately
+  const rPing = new DockerRequestPathRewriter(() => ctx);
+  assert.equal(
+    rPing.push(
+      Buffer.from(
+        'GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n',
+        'latin1',
+      ),
+    ),
+    null,
+  );
+  assert.match(rPing.blockedReason ?? '', /Upgrade/i);
+
+  // 2. Upgrade header without Connection: Upgrade MUST be blocked even on /attach
+  const rNoConn = new DockerRequestPathRewriter(() => ctx);
+  assert.equal(
+    rNoConn.push(
+      Buffer.from(
+        'POST /v1.45/containers/c1/attach?stream=1 HTTP/1.1\r\nHost: docker\r\nUpgrade: tcp\r\n\r\n',
+        'latin1',
+      ),
+    ),
+    null,
+  );
+  assert.match(rNoConn.blockedReason ?? '', /Connection: Upgrade/i);
+
+  // 3. Pipelined bytes immediately after Upgrade request MUST be blocked
+  const evilCreateBody = JSON.stringify({
+    Image: 'alpine',
+    HostConfig: { Privileged: true, Binds: ['/:/host'] },
+  });
+  const evilCreateReq = `POST /v1.45/containers/create HTTP/1.1\r\nHost: docker\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(evilCreateBody)}\r\n\r\n${evilCreateBody}`;
+  const rPipe = new DockerRequestPathRewriter(() => ctx);
+  assert.equal(
+    rPipe.push(
+      Buffer.from(
+        `POST /v1.45/containers/c1/attach HTTP/1.1\r\nHost: docker\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n${evilCreateReq}`,
+        'latin1',
+      ),
+    ),
+    null,
+  );
+  assert.match(rPipe.blockedReason ?? '', /Pipelined/i);
+
+  // 4. Subsequent chunk sent BEFORE upstream confirms 101 MUST be blocked
+  const rEarlyBytes = new DockerRequestPathRewriter(() => ctx);
+  const attachReq = Buffer.from(
+    'POST /v1.45/containers/c1/attach HTTP/1.1\r\nHost: docker\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n',
+    'latin1',
+  );
+  assert.ok(rEarlyBytes.push(attachReq));
+  assert.equal(rEarlyBytes.getMode(), 'awaiting_upgrade_101');
+  assert.equal(rEarlyBytes.push(Buffer.from(evilCreateReq, 'latin1')), null);
+  assert.match(rEarlyBytes.blockedReason ?? '', /101|Pipelined/i);
+
+  // 5. Non-101 upstream response (e.g. 404 Not Found on /exec/nonexistent/start) MUST reject & block socket
+  const rNon101 = new DockerRequestPathRewriter(() => ctx);
+  const execStartBody = JSON.stringify({ Detach: false, Tty: false });
+  const execStartReq = Buffer.from(
+    `POST /v1.45/exec/nonexistent/start HTTP/1.1\r\nHost: docker\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(execStartBody)}\r\n\r\n${execStartBody}`,
+    'latin1',
+  );
+  assert.ok(rNon101.push(execStartReq));
+  assert.equal(rNon101.getMode(), 'awaiting_upgrade_101');
+  assert.equal(
+    rNon101.inspectUpstreamResponse(
+      Buffer.from('HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}', 'latin1'),
+    ),
+    'reject',
+  );
+  assert.equal(rNon101.getMode(), 'blocked');
+  assert.equal(rNon101.push(Buffer.from(evilCreateReq, 'latin1')), null);
+
+  // 6. Valid hijack endpoint (/session and /containers/{id}/attach) enters passthrough ONLY after HTTP/1.1 101
+  const rSession = new DockerRequestPathRewriter(() => ctx);
+  const sessionReq = Buffer.from(
+    'POST /v1.45/session HTTP/1.1\r\nHost: docker\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n',
+    'latin1',
+  );
+  assert.ok(rSession.push(sessionReq));
+  assert.equal(rSession.getMode(), 'awaiting_upgrade_101');
+  assert.equal(rSession.inspectUpstreamResponse(Buffer.from('HTTP/1.1 101 ', 'latin1')), 'pending');
+  assert.equal(rSession.getMode(), 'awaiting_upgrade_101');
+  assert.equal(
+    rSession.inspectUpstreamResponse(
+      Buffer.from('Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n', 'latin1'),
+    ),
+    'passthrough',
+  );
+  assert.equal(rSession.getMode(), 'passthrough');
+  const rawFrame = Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n', 'latin1');
+  assert.deepEqual(rSession.push(rawFrame), rawFrame);
+});
+
+test(
+  'P0-2a (E2E): HostDockerRelayManager closes socket immediately when upstream returns non-101 to an Upgrade request',
+  { skip: process.platform === 'win32' ? 'Unix domain socket test' : false },
+  async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'hi0-docker-upg-e2e-'));
+    const hostSockPath = join(tmp, 'docker.sock');
+    let upstreamRequests = 0;
+
+    const fakeDockerServer = net.createServer((sock) => {
+      sock.on('error', () => {});
+      sock.on('data', () => {
+        upstreamRequests += 1;
+        // Reply 404 Keep-Alive (simulating dockerd on nonexistent exec ID)
+        const body = '{"message":"No such exec instance"}';
+        sock.write(
+          `HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n${body}`,
+        );
+      });
+    });
+    await new Promise<void>((r) => fakeDockerServer.listen(hostSockPath, r));
+
+    const closeMarker = join(tmp, 'closed.txt');
+    const execStartBody = JSON.stringify({ Detach: false, Tty: false });
+    const req1 = `POST /v1.45/exec/nonexistent/start HTTP/1.1\r\nHost: docker\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: ${execStartBody.length}\r\n\r\n${execStartBody}`;
+    const pyStub = `
+import base64, json, sys
+sys.stdout.write(json.dumps({"op": "ready", "socketPath": "/tmp/stub.sock"}) + "\\n")
+sys.stdout.flush()
+sys.stdout.write(json.dumps({"op": "open", "id": "u1"}) + "\\n")
+sys.stdout.write(json.dumps({"op": "data", "id": "u1", "b64": base64.b64encode(${JSON.stringify(req1)}.encode()).decode()}) + "\\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("op") == "close" and msg.get("id") == "u1":
+        with open(${JSON.stringify(closeMarker)}, "w") as f:
+            f.write("closed")
+        break
+    elif msg.get("op") == "shutdown":
+        break
+`;
+
+    const relay = new HostDockerRelayManager({
+      configFilePath: join(tmp, 'relay.json'),
+      getPathMapping: () => ({ workspaceDir: tmp, linkedFolders: [] }),
+      detectSocket: () => ({ available: true, provider: 'custom', socketPath: hostSockPath }),
+      buildRelaySpawnSpec: () => ({
+        command: 'python3',
+        args: ['-u', '-c', pyStub],
+      }),
+    });
+
+    try {
+      const st = await relay.setEnabled(true);
+      assert.equal(st.running, true);
+      const { existsSync } = await import('node:fs');
+      const deadline = Date.now() + 3_000;
+      while (!existsSync(closeMarker) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(existsSync(closeMarker), true, 'Relay MUST close socket on non-101 upstream response');
+      assert.equal(upstreamRequests, 1);
+    } finally {
+      await relay.stop();
+      await new Promise<void>((r) => fakeDockerServer.close(() => r()));
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  },
+);
+
+test('P0-2b: Duplicate case-variant / Go-folded JSON keys are rejected and validated payload is always re-serialized', () => {
+  const ctx: DockerPathMappingContext = {
+    workspaceDir: '/srv/hi0-space',
+    linkedFolders: [],
+  };
+
+  // Duplicate case-variant HostConfig decoy
+  const dupHostConfig = rewriteDockerCreatePayload(
+    '{"Image":"alpine","hostconfig":{},"HostConfig":{"Privileged":true,"Binds":["/:/host"]}}',
+    ctx,
+  );
+  assert.equal(dupHostConfig.blocked, true);
+  assert.match(dupHostConfig.blockReason ?? '', /Duplicate/i);
+
+  // Duplicate case-variant Privileged decoy inside HostConfig
+  const dupPriv = rewriteDockerCreatePayload(
+    '{"Image":"alpine","HostConfig":{"privileged":false,"Privileged":true}}',
+    ctx,
+  );
+  assert.equal(dupPriv.blocked, true);
+  assert.match(dupPriv.blockReason ?? '', /Duplicate/i);
+
+  // Exact duplicate key inside raw JSON
+  const exactDup = rewriteDockerCreatePayload(
+    '{"Image":"alpine","HostConfig":{"Binds":["/:/host"],"Binds":[]}}',
+    ctx,
+  );
+  assert.equal(exactDup.blocked, true);
+  assert.match(exactDup.blockReason ?? '', /Duplicate/i);
+
+  // Unicode-escaped duplicate key (\u0048ostConfig vs hostconfig)
+  const unicodeDup = rewriteDockerCreatePayload(
+    '{"Image":"alpine","hostconfig":{},"\\u0048ostConfig":{"Privileged":true}}',
+    ctx,
+  );
+  assert.equal(unicodeDup.blocked, true);
+
+  // Go strings.EqualFold Long-S (\u017f) key trick
+  const goFoldTrick = rewriteDockerCreatePayload(
+    '{"Image":"alpine","Ho\\u017ftConfig":{"Privileged":true}}',
+    ctx,
+  );
+  assert.equal(goFoldTrick.blocked, true);
+
+  // Valid payload with no binds MUST still be re-serialized (never forwarding untouched rawJson with weird formatting)
+  const rawWithWhitespace = '{\n  "Image" : "alpine" , "HostConfig" : { "AutoRemove" : true }\n}';
+  const clean = rewriteDockerCreatePayload(rawWithWhitespace, ctx);
+  assert.equal(clean.blocked, undefined);
+  assert.equal(clean.rewritten, false);
+  assert.notEqual(clean.body, rawWithWhitespace);
+  assert.equal(clean.body, '{"Image":"alpine","HostConfig":{"AutoRemove":true}}');
+});
+
+test('P0-2c: Windows drive binds (C:\\...:/host) and invalid volume names are blocked while valid named volumes pass', () => {
+  const ctx: DockerPathMappingContext = {
+    workspaceDir: '/srv/hi0-space',
+    linkedFolders: [],
+  };
+
+  const blockedBinds = [
+    'C:\\Users\\victim:/host',
+    'c:/Users/victim:/host:rw',
+    'D:\\:/host',
+    'C:relative:/host',
+    '\\\\server\\share:/host',
+    '\\\\?\\C:\\Windows:/host',
+    'x:/host', // single-letter ambiguous volume name
+    './local:/host',
+    '../escape:/host',
+    '-badvol:/data',
+    '.dotvol:/data',
+    ':/data',
+    'no_colon_bind',
+  ];
+
+  for (const bind of blockedBinds) {
+    const res = rewriteDockerCreatePayload(
+      JSON.stringify({ Image: 'alpine', HostConfig: { Binds: [bind] } }),
+      ctx,
+    );
+    assert.equal(res.blocked, true, `Expected bind "${bind}" to be blocked`);
+  }
+
+  // Valid named volumes matching /^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/ MUST be allowed
+  const okRes = rewriteDockerCreatePayload(
+    JSON.stringify({
+      Image: 'alpine',
+      HostConfig: { Binds: ['pg_data-1.0:/var/lib/postgresql/data'] },
+    }),
+    ctx,
+  );
+  assert.equal(okRes.blocked, undefined);
+  assert.deepEqual(JSON.parse(okRes.body).HostConfig.Binds, ['pg_data-1.0:/var/lib/postgresql/data']);
+});
+
+test('P0-2d: Blocks /volumes/create DriverOpts, Mounts[].VolumeOptions.DriverConfig, unsafe SecurityOpt, /services, /plugins, and privileged /exec', () => {
+  const ctx: DockerPathMappingContext = {
+    workspaceDir: '/srv/hi0-space',
+    linkedFolders: [],
+  };
+
+  // 1. POST /volumes/create with bind DriverOpts blocked (unit + stream rewriter)
+  const evilVol = validateDockerVolumeCreatePayload(
+    JSON.stringify({
+      Name: 'host_escape',
+      Driver: 'local',
+      DriverOpts: { type: 'none', o: 'bind', device: '/' },
+    }),
+  );
+  assert.equal(evilVol.blocked, true);
+  assert.match(evilVol.blockReason ?? '', /DriverOpts/i);
+
+  const okVol = validateDockerVolumeCreatePayload(
+    JSON.stringify({ Name: 'app_cache', Driver: 'local', DriverOpts: {} }),
+  );
+  assert.equal(okVol.blocked, undefined);
+
+  const volReqBody = JSON.stringify({
+    Name: 'host_vol',
+    Driver: 'local',
+    DriverOpts: { o: 'bind', device: '/etc' },
+  });
+  const rVol = new DockerRequestPathRewriter(() => ctx);
+  assert.equal(
+    rVol.push(
+      Buffer.from(
+        `POST /v1.45/volumes/create HTTP/1.1\r\nHost: docker\r\nContent-Length: ${Buffer.byteLength(volReqBody)}\r\n\r\n${volReqBody}`,
+        'utf8',
+      ),
+    ),
+    null,
+  );
+  assert.match(rVol.blockedReason ?? '', /DriverOpts/i);
+
+  // 2. HostConfig.Mounts[].VolumeOptions.DriverConfig blocked (inline bind-mount escape)
+  const inlineDriverCfg = rewriteDockerCreatePayload(
+    JSON.stringify({
+      Image: 'alpine',
+      HostConfig: {
+        Mounts: [
+          {
+            Type: 'volume',
+            Target: '/host',
+            VolumeOptions: {
+              DriverConfig: {
+                Name: 'local',
+                Options: { type: 'none', o: 'bind', device: '/' },
+              },
+            },
+          },
+        ],
+      },
+    }),
+    ctx,
+  );
+  assert.equal(inlineDriverCfg.blocked, true);
+  assert.match(inlineDriverCfg.blockReason ?? '', /DriverConfig/i);
+
+  // npipe mount type also blocked
+  const npipeMount = rewriteDockerCreatePayload(
+    JSON.stringify({
+      Image: 'alpine',
+      HostConfig: {
+        Mounts: [{ Type: 'npipe', Source: '\\\\.\\pipe\\docker_engine', Target: '\\\\.\\pipe\\docker_engine' }],
+      },
+    }),
+    ctx,
+  );
+  assert.equal(npipeMount.blocked, true);
+
+  // 3. SecurityOpt: systempaths=unconfined and custom seccomp= JSON blocked; no-new-privileges & seccomp=default allowed
+  const badSecOpts = [
+    ['systempaths=unconfined'],
+    ['systempaths:unconfined'],
+    ['seccomp={"defaultAction":"SCMP_ACT_ALLOW"}'],
+    ['seccomp:/etc/seccomp-allow-all.json'],
+    ['seccomp=unconfined'],
+    ['apparmor=unconfined'],
+    ['label=disable'],
+  ];
+  for (const secOpt of badSecOpts) {
+    const res = rewriteDockerCreatePayload(
+      JSON.stringify({ Image: 'alpine', HostConfig: { SecurityOpt: secOpt } }),
+      ctx,
+    );
+    assert.equal(res.blocked, true, `Expected SecurityOpt ${JSON.stringify(secOpt)} to be blocked`);
+  }
+  const safeSecOpt = rewriteDockerCreatePayload(
+    JSON.stringify({
+      Image: 'alpine',
+      HostConfig: { SecurityOpt: ['no-new-privileges:true', 'seccomp=default'] },
+    }),
+    ctx,
+  );
+  assert.equal(safeSecOpt.blocked, undefined);
+
+  // 4. /services/* and /plugins/* endpoints blocked
+  for (const path of ['/v1.45/services/create', '/services', '/v1.45/plugins/pull', '/plugins/evil/enable']) {
+    const r = new DockerRequestPathRewriter(() => ctx);
+    assert.equal(
+      r.push(Buffer.from(`POST ${path} HTTP/1.1\r\nHost: docker\r\nContent-Length: 2\r\n\r\n{}`, 'latin1')),
+      null,
+      `Expected ${path} to be blocked`,
+    );
+    assert.match(r.blockedReason ?? '', /services|plugins/i);
+  }
+
+  // 5. POST /containers/{id}/exec with Privileged: true (and duplicate key variant) blocked; non-privileged allowed
+  assert.equal(
+    validateDockerExecCreatePayload(JSON.stringify({ Cmd: ['id'], Privileged: true })).blocked,
+    true,
+  );
+  assert.equal(
+    validateDockerExecCreatePayload('{"Cmd":["id"],"privileged":false,"Privileged":true}').blocked,
+    true,
+  );
+  assert.equal(
+    validateDockerExecCreatePayload(JSON.stringify({ Cmd: ['id'], Privileged: false })).blocked,
+    undefined,
+  );
+
+  const privExecBody = JSON.stringify({ Cmd: ['sh'], Privileged: true });
+  const rExec = new DockerRequestPathRewriter(() => ctx);
+  assert.equal(
+    rExec.push(
+      Buffer.from(
+        `POST /v1.45/containers/c123/exec HTTP/1.1\r\nHost: docker\r\nContent-Length: ${Buffer.byteLength(privExecBody)}\r\n\r\n${privExecBody}`,
+        'utf8',
+      ),
+    ),
+    null,
+  );
+  assert.match(rExec.blockedReason ?? '', /Privileged exec/i);
+
+  const safeExecBody = JSON.stringify({ Cmd: ['ls'], Privileged: false });
+  const rSafeExec = new DockerRequestPathRewriter(() => ctx);
+  const safeExecOut = rSafeExec.push(
+    Buffer.from(
+      `POST /v1.45/containers/c123/exec HTTP/1.1\r\nHost: docker\r\nContent-Length: ${Buffer.byteLength(safeExecBody)}\r\n\r\n${safeExecBody}`,
+      'utf8',
+    ),
+  );
+  assert.ok(safeExecOut);
+});

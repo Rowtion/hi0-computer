@@ -98,12 +98,14 @@ mkdir -p \
   /opt/hi0-apps/user/dotfiles/ssh \
   /opt/hi0-apps/user/dotfiles/kube \
   /opt/hi0-apps/user/dotfiles/aws \
+  /opt/hi0-apps/user/gui-dotfiles/ssh \
   /opt/hi0-apps/user/agents/claude \
   /opt/hi0-apps/user/agents/codex \
   /opt/hi0-apps/user/agents/openclaw \
   /opt/hi0-apps/user/agents/opencode \
   /opt/hi0-apps/user/agents/antigravity
 touch /opt/hi0-apps/user/dotfiles/gitconfig /opt/hi0-apps/user/dotfiles/npmrc /opt/hi0-apps/user/dotfiles/bash_history
+touch /opt/hi0-apps/user/gui-dotfiles/gitconfig /opt/hi0-apps/user/gui-dotfiles/npmrc
 # Non-recursive ownership on skeleton dirs every boot (fast even with 100k+ files in cargo/go/pnpm caches).
 # Only run full recursive migration once per volume version stamp, plus always keep small dotfiles dir aligned.
 HI0_USER_PERMS_STAMP="/opt/hi0-apps/user/.hi0-perms-v2"
@@ -161,15 +163,22 @@ for opt_dir in /opt/hi0-apps/opt/*; do
   fi
 done
 chmod 0700 /run/hi0-gui /opt/hi0-apps/user/agents
-# Shared developer caches & dotfiles (non-PATH directories shared across guiuser & shelluser via hi0ws)
-chmod 2775 /opt/hi0-apps/user/apps /opt/hi0-apps/user/applications /opt/hi0-apps/user/icons /opt/hi0-apps/user/pipx /opt/hi0-apps/user/R /opt/hi0-apps/user/R/library /opt/hi0-apps/user/uv /opt/hi0-apps/user/uv/tools /opt/hi0-apps/user/uv/cache /opt/hi0-apps/user/rustup /opt/hi0-apps/user/go/pkg /opt/hi0-apps/user/go/pkg/mod /opt/hi0-apps/user/mise/cache /opt/hi0-apps/user/dotfiles /opt/hi0-apps/user/dotfiles/gh /opt/hi0-apps/user/dotfiles/kube /opt/hi0-apps/user/dotfiles/aws || true
-# Security isolation (P0-5): keep /opt/hi0-apps, /opt/hi0-apps/user, cached .debs, and ALL guiuser PATH directories
-# (plus their parent directories) strictly owned by guiuser:root 0755 (note: guiuser has primary gid hi0ws=2000,
-# no 'guiuser' group exists in /etc/group) and strip group/world write bits on binaries inside PATH dirs.
-GUI_PROTECTED_PATH_DIRS="/opt/hi0-apps /opt/hi0-apps/user /opt/hi0-apps/user/bin /opt/hi0-apps/user/debs /opt/hi0-apps/user/python /opt/hi0-apps/user/python/bin /opt/hi0-apps/user/py-tools /opt/hi0-apps/user/py-tools/bin /opt/hi0-apps/user/npm-global /opt/hi0-apps/user/npm-global/bin /opt/hi0-apps/user/pnpm /opt/hi0-apps/user/bun /opt/hi0-apps/user/bun/bin /opt/hi0-apps/user/cargo /opt/hi0-apps/user/cargo/bin /opt/hi0-apps/user/go /opt/hi0-apps/user/go/bin /opt/hi0-apps/user/mise /opt/hi0-apps/user/mise/shims"
+# Shared developer caches & shelluser dotfiles (non-PATH directories shared across guiuser & shelluser via hi0ws)
+chmod 2775 /opt/hi0-apps/user/icons /opt/hi0-apps/user/pipx /opt/hi0-apps/user/R /opt/hi0-apps/user/R/library /opt/hi0-apps/user/uv /opt/hi0-apps/user/uv/tools /opt/hi0-apps/user/uv/cache /opt/hi0-apps/user/go/pkg /opt/hi0-apps/user/go/pkg/mod /opt/hi0-apps/user/mise/cache /opt/hi0-apps/user/dotfiles /opt/hi0-apps/user/dotfiles/gh /opt/hi0-apps/user/dotfiles/kube /opt/hi0-apps/user/dotfiles/aws || true
+# Security isolation (P0-4/P0-5): keep /opt/hi0-apps, /opt/hi0-apps/user, cached .debs, .desktop applications,
+# user apps, rustup toolchains, and ALL guiuser PATH directories (plus their parent directories) strictly owned by
+# guiuser:root 0755 (note: guiuser has primary gid hi0ws=2000, no 'guiuser' group exists in /etc/group) and strip
+# group/world write bits on binaries, app bundles, .desktop entries, and toolchains.
+GUI_PROTECTED_PATH_DIRS="/opt/hi0-apps /opt/hi0-apps/user /opt/hi0-apps/user/apps /opt/hi0-apps/user/applications /opt/hi0-apps/user/rustup /opt/hi0-apps/user/bin /opt/hi0-apps/user/debs /opt/hi0-apps/user/python /opt/hi0-apps/user/python/bin /opt/hi0-apps/user/py-tools /opt/hi0-apps/user/py-tools/bin /opt/hi0-apps/user/npm-global /opt/hi0-apps/user/npm-global/bin /opt/hi0-apps/user/pnpm /opt/hi0-apps/user/bun /opt/hi0-apps/user/bun/bin /opt/hi0-apps/user/cargo /opt/hi0-apps/user/cargo/bin /opt/hi0-apps/user/go /opt/hi0-apps/user/go/bin /opt/hi0-apps/user/mise /opt/hi0-apps/user/mise/shims"
 chown guiuser:root $GUI_PROTECTED_PATH_DIRS || true
+chown -R guiuser:root /opt/hi0-apps/user/applications /opt/hi0-apps/user/apps || true
 chmod 0755 $GUI_PROTECTED_PATH_DIRS || true
-chmod -R go-w /opt/hi0-apps/user/bin /opt/hi0-apps/user/debs /opt/hi0-apps/user/python/bin /opt/hi0-apps/user/py-tools/bin /opt/hi0-apps/user/npm-global/bin /opt/hi0-apps/user/pnpm /opt/hi0-apps/user/bun/bin /opt/hi0-apps/user/cargo/bin /opt/hi0-apps/user/go/bin /opt/hi0-apps/user/mise/shims 2>/dev/null || true
+chmod -R go-w /opt/hi0-apps/user/apps /opt/hi0-apps/user/applications /opt/hi0-apps/user/rustup /opt/hi0-apps/user/bin /opt/hi0-apps/user/debs /opt/hi0-apps/user/python/bin /opt/hi0-apps/user/py-tools/bin /opt/hi0-apps/user/npm-global/bin /opt/hi0-apps/user/pnpm /opt/hi0-apps/user/bun/bin /opt/hi0-apps/user/cargo/bin /opt/hi0-apps/user/go/bin /opt/hi0-apps/user/mise/shims 2>/dev/null || true
+# Isolate guiuser's .gitconfig, .npmrc, and .ssh from shelluser writes (blocks git/npm/ssh hook escalation)
+chown -R guiuser:root /opt/hi0-apps/user/gui-dotfiles || true
+chmod -R go-rwx /opt/hi0-apps/user/gui-dotfiles 2>/dev/null || true
+chmod 0700 /opt/hi0-apps/user/gui-dotfiles /opt/hi0-apps/user/gui-dotfiles/ssh || true
+chmod 0600 /opt/hi0-apps/user/gui-dotfiles/gitconfig /opt/hi0-apps/user/gui-dotfiles/npmrc || true
 chmod 2770 /opt/hi0-apps/user/dotfiles/ssh || true
 chmod 0664 /opt/hi0-apps/user/dotfiles/gitconfig /opt/hi0-apps/user/dotfiles/npmrc /opt/hi0-apps/user/dotfiles/bash_history || true
 
@@ -209,16 +218,20 @@ link_persist_dir /opt/hi0-apps/user/agents/openclaw /home/guiuser/.openclaw
 link_persist_dir /opt/hi0-apps/user/agents/opencode /home/guiuser/.config/opencode
 link_persist_dir /opt/hi0-apps/user/agents/antigravity /home/guiuser/.config/Antigravity
 
-# Second-OS developer dotfiles shared persistently across both guiuser (desktop/VS Code) and shelluser (MCP shell_exec)
+# Second-OS developer dotfiles: isolate guiuser's .ssh/.gitconfig/.npmrc from shelluser writes
 for dev_home in /home/guiuser /home/shelluser; do
   link_persist_dir /opt/hi0-apps/user/dotfiles/gh "$dev_home/.config/gh"
-  link_persist_dir /opt/hi0-apps/user/dotfiles/ssh "$dev_home/.ssh"
   link_persist_dir /opt/hi0-apps/user/dotfiles/kube "$dev_home/.kube"
   link_persist_dir /opt/hi0-apps/user/dotfiles/aws "$dev_home/.aws"
-  link_persist_file /opt/hi0-apps/user/dotfiles/gitconfig "$dev_home/.gitconfig"
-  link_persist_file /opt/hi0-apps/user/dotfiles/npmrc "$dev_home/.npmrc"
 done
-chown -h guiuser:hi0ws /home/guiuser/Downloads /home/guiuser/.local/share/applications /home/guiuser/.local/share/icons /home/guiuser/.claude /home/guiuser/.codex /home/guiuser/.openclaw /home/guiuser/.config/opencode /home/guiuser/.config/Antigravity /home/guiuser/.config/gh /home/guiuser/.ssh /home/guiuser/.kube /home/guiuser/.aws /home/guiuser/.gitconfig /home/guiuser/.npmrc 2>/dev/null || true
+link_persist_dir /opt/hi0-apps/user/gui-dotfiles/ssh /home/guiuser/.ssh
+link_persist_file /opt/hi0-apps/user/gui-dotfiles/gitconfig /home/guiuser/.gitconfig
+link_persist_file /opt/hi0-apps/user/gui-dotfiles/npmrc /home/guiuser/.npmrc
+link_persist_dir /opt/hi0-apps/user/dotfiles/ssh /home/shelluser/.ssh
+link_persist_file /opt/hi0-apps/user/dotfiles/gitconfig /home/shelluser/.gitconfig
+link_persist_file /opt/hi0-apps/user/dotfiles/npmrc /home/shelluser/.npmrc
+chown -h guiuser:hi0ws /home/guiuser/Downloads /home/guiuser/.local/share/icons /home/guiuser/.claude /home/guiuser/.codex /home/guiuser/.openclaw /home/guiuser/.config/opencode /home/guiuser/.config/Antigravity /home/guiuser/.config/gh /home/guiuser/.kube /home/guiuser/.aws 2>/dev/null || true
+chown -h guiuser:root /home/guiuser/.local/share/applications /home/guiuser/.ssh /home/guiuser/.gitconfig /home/guiuser/.npmrc 2>/dev/null || true
 chown -h shelluser:hi0ws /home/shelluser/.config/gh /home/shelluser/.ssh /home/shelluser/.kube /home/shelluser/.aws /home/shelluser/.gitconfig /home/shelluser/.npmrc 2>/dev/null || true
 if [ -d /home/shelluser/.config ]; then
   chown -R shelluser:hi0ws /home/shelluser/.config 2>/dev/null || true

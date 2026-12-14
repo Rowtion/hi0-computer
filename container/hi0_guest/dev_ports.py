@@ -57,6 +57,19 @@ def _normalize_ip(raw_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address 
     return ip_obj
 
 
+def _is_loopback_ip(raw_ip: str) -> bool:
+    ip_obj = _normalize_ip(raw_ip)
+    return ip_obj is not None and ip_obj.is_loopback
+
+
+def _is_same_host_ip(peer_ip: str, local_ip: str) -> bool:
+    if _is_loopback_ip(peer_ip):
+        return True
+    norm_peer = _normalize_ip(peer_ip)
+    norm_local = _normalize_ip(local_ip)
+    return norm_peer is not None and norm_local is not None and norm_peer == norm_local
+
+
 def _parse_proc_net_endpoint(token: str) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address | None, int | None]:
     if ":" not in token:
         return None, None

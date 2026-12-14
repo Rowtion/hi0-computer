@@ -97,7 +97,10 @@ DESKTOP_APP_DIRS = [
     "/opt/hi0-apps/user/applications",
 ]
 USER_APPS_DIR = "/opt/hi0-apps/user"
-ALLOWED_DIRECT_LAUNCH_ROOTS = (WORKSPACE_DIR, USER_APPS_DIR)
+ALLOWED_DIRECT_LAUNCH_ROOTS = (
+    os.path.join(USER_APPS_DIR, "apps"),
+    os.path.join(USER_APPS_DIR, "bin"),
+)
 ALLOWED_LOCAL_DEB_ROOTS = (WORKSPACE_DIR, "/opt/hi0-apps", "/home/guiuser", "/tmp")
 ELECTRON_MARKERS = ("resources.pak", "chrome-sandbox", "libffmpeg.so", "snapshot_blob.bin")
 
@@ -212,6 +215,8 @@ def _apply_gpu_env(env: dict[str, str], gpu: dict | None = None) -> dict[str, st
 def _gui_env(wayland_display: str = "wayland-0") -> dict[str, str]:
     """Build consistent Wayland, XDG theme, locale, and AT-SPI2 environment for GUI apps."""
     env = os.environ.copy()
+    # Never leak the Hub<->launcher auth token into child GUI applications
+    env.pop("HI0_LAUNCHER_TOKEN", None)
     user_paths = "/opt/hi0-apps/user/bin:/opt/hi0-apps/user/py-tools/bin:/opt/hi0-apps/user/npm-global/bin:/opt/hi0-apps/user/bun/bin:/home/guiuser/.local/bin:/usr/games"
     base_path = env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
     env.update(
@@ -1423,12 +1428,37 @@ def merge_launch_args(
     return merged
 
 
+def _validate_foot_cwd(extra: list[str]) -> str:
+    """Validate optional working directory arg for `foot`, strictly forbidding command-exec args."""
+    if not extra:
+        return WORKSPACE_DIR
+    candidate: str | None = None
+    if len(extra) == 1:
+        tok = extra[0]
+        if tok.startswith("--working-directory="):
+            candidate = tok[len("--working-directory=") :]
+        elif tok.startswith("/"):
+            candidate = tok
+    elif len(extra) == 2 and extra[0] in ("--working-directory", "-D"):
+        candidate = extra[1]
+    if not candidate:
+        raise ValueError(
+            "foot does not accept arbitrary command-exec arguments; only a /workspace working directory is permitted"
+        )
+    if any(ch in candidate for ch in ("\x00", "\r", "\n")) or not candidate.startswith("/"):
+        raise ValueError(f"Invalid foot working directory: {candidate!r}")
+    if not _is_under_roots(candidate, (WORKSPACE_DIR,)):
+        raise ValueError(f"foot working directory must stay inside {WORKSPACE_DIR}: {candidate}")
+    return os.path.realpath(candidate)
+
+
 def build_app_cmd(app: str, args: list[str] | None = None, entry: dict | None = None) -> list[str]:
     extra = [str(a) for a in (args or []) if isinstance(a, str)]
     if app == "chromium":
         return _chromium_base_cmd(extra, with_cdp_pipe=True)
     if app == "foot":
-        return ["foot", "--working-directory=/workspace", *extra]
+        safe_cwd = _validate_foot_cwd(extra)
+        return ["foot", f"--working-directory={safe_cwd}"]
     if app == "pcmanfm":
         target = extra[0] if extra else "/workspace"
         return ["pcmanfm", target]
@@ -1908,20 +1938,33 @@ def _launch_direct_target(target: str, clean_args: list[str]) -> dict | None:
         ensure_workspace_subdirs()
         return open_url_in_chromium(valid_url)
 
-    # 2. Direct path under /workspace or /opt/hi0-apps/user
+    # 2. Direct local path: allow static HTML under /workspace or /opt/hi0-apps/user in Chromium,
+    #    but forbid executing arbitrary /workspace/* or unprivileged-writable scripts/binaries as guiuser.
     if raw.startswith("/"):
         if not os.path.isfile(raw):
             return {"ok": False, "error": f"App target not found: {raw}"}
-        if not _is_under_roots(raw, ALLOWED_DIRECT_LAUNCH_ROOTS):
-            return {
-                "ok": False,
-                "error": f"Direct launch path must live under {WORKSPACE_DIR} or {USER_APPS_DIR}",
-            }
         real_path = os.path.realpath(raw)
-        if real_path.lower().endswith((".html", ".htm")):
+        if real_path.lower().endswith((".html", ".htm")) and _is_under_roots(real_path, (WORKSPACE_DIR, USER_APPS_DIR)):
             file_url = f"file://{urllib.parse.quote(real_path, safe='/')}"
             ensure_workspace_subdirs()
             return open_url_in_chromium(file_url)
+        if not _is_under_roots(real_path, ALLOWED_DIRECT_LAUNCH_ROOTS):
+            return {
+                "ok": False,
+                "error": (
+                    f"Direct execution of scripts/binaries outside {USER_APPS_DIR}/{{apps,bin}} "
+                    f"(including {WORKSPACE_DIR}) as guiuser is forbidden by Hi0 dual-UID isolation policy"
+                ),
+            }
+        try:
+            st = os.stat(real_path)
+        except OSError as err:
+            return {"ok": False, "error": str(err)}
+        if (st.st_mode & 0o022) != 0 or st.st_uid in _resolve_blocked_local_uids():
+            return {
+                "ok": False,
+                "error": f"Refusing to execute group/world-writable or unprivileged-owned file as guiuser: {real_path}",
+            }
 
         ensure_workspace_subdirs()
         cmd = _build_direct_launch_cmd(real_path, clean_args)
@@ -3304,6 +3347,8 @@ from hi0_guest.dev_ports import (
     PROC_NET_TCP_PATHS,
     _DEV_PORT_RESERVED,
     _is_allowed_dev_port,
+    _is_loopback_ip,
+    _is_same_host_ip,
     _lookup_loopback_peer_uid,
     _map_inodes_to_processes,
     _parse_proc_net_listen_inodes,
@@ -3314,6 +3359,20 @@ from hi0_guest.dev_ports import (
 )
 
 ATSPI_BRIDGE = AtspiBridge()
+
+_LOCAL_GUI_STATIC_PATHS = frozenset(
+    {
+        "/apps/canvas",
+        "/apps/canvas/",
+        "/apps/draw-guess",
+        "/apps/draw-guess/",
+        "/apps/canvas/icon.svg",
+        "/apps/draw-guess/icon.svg",
+        "/apps/canvas/config",
+        "/apps/draw-guess/agents",
+        "/sdk/hi0-app.css",
+    }
+)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -3337,18 +3396,54 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             peer_ip, peer_port, local_ip, local_port = "", 0, "", LAUNCHER_PORT
 
+        blocked_uids = _resolve_blocked_local_uids()
+        peer_uid: int | None = None
         if peer_ip and peer_port > 0:
             peer_uid = _lookup_loopback_peer_uid(peer_ip, peer_port, local_ip, local_port)
-            if peer_uid is not None and peer_uid in _resolve_blocked_local_uids():
+            if peer_uid is not None and peer_uid in blocked_uids:
                 self._reject_forbidden("Forbidden: local unprivileged UID blocked", is_connect=is_connect)
                 return False
 
         expected_token = (os.environ.get("HI0_LAUNCHER_TOKEN") or "").strip()
+        provided_token = (self.headers.get("X-Hi0-Launcher-Token") or "").strip()
+        token_valid = (
+            bool(expected_token)
+            and bool(provided_token)
+            and hmac.compare_digest(provided_token, expected_token)
+        )
+
+        if token_valid:
+            return True
+
+        # Allow in-container guiuser (strictly verified non-zero, non-blocked UID on loopback)
+        # to fetch read-only static UI assets for container Chromium (/apps/canvas, /browser/t/*, /sdk/*).
+        req_path = urllib.parse.urlsplit(getattr(self, "path", "") or "").path
+        is_local_gui_asset = (
+            not is_connect
+            and getattr(self, "command", "") == "GET"
+            and (req_path in _LOCAL_GUI_STATIC_PATHS or req_path.startswith("/browser/t/"))
+        )
+        if (
+            is_local_gui_asset
+            and _is_loopback_ip(peer_ip)
+            and peer_uid is not None
+            and peer_uid != 0
+            and peer_uid not in blocked_uids
+        ):
+            return True
+
         if expected_token:
-            provided_token = (self.headers.get("X-Hi0-Launcher-Token") or "").strip()
-            if not provided_token or not hmac.compare_digest(provided_token, expected_token):
-                self._reject_forbidden("Forbidden: missing or invalid X-Hi0-Launcher-Token", is_connect=is_connect)
-                return False
+            self._reject_forbidden("Forbidden: missing or invalid X-Hi0-Launcher-Token", is_connect=is_connect)
+            return False
+
+        # Fail closed when HI0_LAUNCHER_TOKEN is not set and a local/loopback peer UID cannot be verified
+        # or resolves to uid=0 (e.g. TCP_TIME_WAIT / /proc/net/tcp miss).
+        if not peer_ip or (_is_same_host_ip(peer_ip, local_ip) and peer_uid in (None, 0)):
+            self._reject_forbidden(
+                "Forbidden: unverified loopback peer UID without X-Hi0-Launcher-Token",
+                is_connect=is_connect,
+            )
+            return False
 
         return True
 
@@ -3657,6 +3752,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 res = launch_app(app, body.get("args"))
                 self._send_json(200 if res.get("ok") else 400, res)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
             return

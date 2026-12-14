@@ -1,4 +1,5 @@
-import { mkdirSync } from 'node:fs';
+import { lstatSync, mkdirSync, realpathSync, type Stats } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import WebSocket, { type RawData } from 'ws';
 import type { HostEgressProxy } from './egress-proxy.js';
 import {
@@ -8,6 +9,7 @@ import {
   type HostBrowserKind,
   type LaunchedHostBrowser,
 } from './host-browser-launcher.js';
+import { isPathEqualOrInside } from './platform.js';
 import type {
   CdpBatchCommand,
   CdpBatchResult,
@@ -24,6 +26,10 @@ export const HOST_BROWSER_BLOCKED_FETCH_PATTERNS: ReadonlyArray<{ urlPattern: st
   { urlPattern: 'chrome://*' },
   { urlPattern: 'chrome-untrusted://*' },
   { urlPattern: 'chrome-extension://*' },
+  { urlPattern: 'edge://*' },
+  { urlPattern: 'edge-untrusted://*' },
+  { urlPattern: 'brave://*' },
+  { urlPattern: 'arc://*' },
   { urlPattern: 'devtools://*' },
   { urlPattern: 'view-source:*' },
 ];
@@ -39,6 +45,10 @@ const FORBIDDEN_INTERNAL_TARGET_PREFIXES = [
   'chrome://',
   'chrome-untrusted://',
   'chrome-extension://',
+  'edge://',
+  'edge-untrusted://',
+  'brave://',
+  'arc://',
   'devtools://',
   'file://',
   'view-source:',
@@ -84,16 +94,15 @@ export function validateHostBrowserCdpCommand(
     }
   } else if (cleanMethod === 'Target.createTarget') {
     const rawUrl = params?.url;
-    if (rawUrl !== undefined) {
-      if (typeof rawUrl !== 'string') {
-        return { ok: false, error: 'Target.createTarget url must be a string' };
-      }
-      if (rawUrl.trim() !== '') {
-        const checked = validateHostBrowserNavigationUrl(rawUrl);
-        if (!checked.ok) {
-          return { ok: false, error: checked.error };
-        }
-      }
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+      return {
+        ok: false,
+        error: 'Target.createTarget requires a non-empty string url (http:, https:, or about:blank)',
+      };
+    }
+    const checked = validateHostBrowserNavigationUrl(rawUrl);
+    if (!checked.ok) {
+      return { ok: false, error: checked.error };
     }
   }
   return { ok: true };
@@ -359,11 +368,175 @@ export type HostBrowserInputEvent =
       isKeypad?: boolean;
     };
 
+function realpathCanonical(p: string): string {
+  return typeof realpathSync.native === 'function' ? realpathSync.native(p) : realpathSync(p);
+}
+
+/**
+ * Resolve and validate a Host GPU Browser `downloadsDir` against `spaceDir` (defaulting to
+ * `dirname(downloadsDir)` if omitted):
+ * - Rejects any lexical traversal outside `spaceDir`.
+ * - Rejects `spaceDir` itself if it is a symlink or non-directory.
+ * - Walks every path component from `realpathSync(spaceDir)` down to `downloadsDir` using
+ *   `lstatSync`, rejecting any symlink (existing or dangling) or non-directory.
+ * - Verifies `realpathSync(downloadsDir)` stays inside `realpathSync(spaceDir)`.
+ */
+export function resolveSafeHostBrowserDownloadsDir(
+  downloadsDir: string,
+  spaceDir?: string,
+  options?: { platform?: NodeJS.Platform; createMissing?: boolean },
+): { ok: true; path: string; spaceRealPath: string } | { ok: false; reason: string } {
+  const rawDownloads = typeof downloadsDir === 'string' ? downloadsDir.trim() : '';
+  if (!rawDownloads) {
+    return { ok: false, reason: 'downloadsDir must not be empty' };
+  }
+  const targetPlatform = options?.platform ?? process.platform;
+  const createMissing = options?.createMissing ?? true;
+  const resolvedDownloads = resolve(rawDownloads);
+  const rawSpace = typeof spaceDir === 'string' && spaceDir.trim() ? spaceDir.trim() : '';
+  const resolvedSpace = rawSpace ? resolve(rawSpace) : dirname(resolvedDownloads);
+
+  if (!isPathEqualOrInside(resolvedDownloads, resolvedSpace, targetPlatform)) {
+    return {
+      ok: false,
+      reason: `downloadsDir (${resolvedDownloads}) escapes spaceDir (${resolvedSpace})`,
+    };
+  }
+
+  let spaceStat: Stats | null = null;
+  try {
+    spaceStat = lstatSync(resolvedSpace);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      return { ok: false, reason: `Cannot inspect spaceDir (${resolvedSpace})` };
+    }
+  }
+  if (spaceStat !== null) {
+    if (spaceStat.isSymbolicLink()) {
+      return { ok: false, reason: `spaceDir must not be a symlink (${resolvedSpace})` };
+    }
+    if (!spaceStat.isDirectory()) {
+      return { ok: false, reason: `spaceDir is not a directory (${resolvedSpace})` };
+    }
+  } else {
+    if (!createMissing) {
+      return { ok: false, reason: `spaceDir does not exist (${resolvedSpace})` };
+    }
+    try {
+      mkdirSync(resolvedSpace, { recursive: true });
+    } catch {
+      return { ok: false, reason: `Failed to create spaceDir (${resolvedSpace})` };
+    }
+    try {
+      const createdSpaceStat = lstatSync(resolvedSpace);
+      if (createdSpaceStat.isSymbolicLink() || !createdSpaceStat.isDirectory()) {
+        return { ok: false, reason: `spaceDir is a symlink or non-directory (${resolvedSpace})` };
+      }
+    } catch {
+      return { ok: false, reason: `Failed to verify spaceDir (${resolvedSpace})` };
+    }
+  }
+
+  let realSpace: string;
+  try {
+    realSpace = realpathCanonical(resolvedSpace);
+  } catch {
+    return { ok: false, reason: `Failed to resolve realpath of spaceDir (${resolvedSpace})` };
+  }
+
+  const rel = relative(resolvedSpace, resolvedDownloads);
+  if (rel.startsWith('..') || isAbsolute(rel)) {
+    return {
+      ok: false,
+      reason: `downloadsDir (${resolvedDownloads}) escapes spaceDir (${resolvedSpace})`,
+    };
+  }
+
+  const parts = rel ? rel.split(/[\\/]+/).filter(Boolean) : [];
+  let cur = realSpace;
+  for (const part of parts) {
+    if (part === '.' || part === '..') {
+      return { ok: false, reason: 'downloadsDir contains disallowed traversal segment' };
+    }
+    const next = join(cur, part);
+    let st: Stats | null = null;
+    try {
+      st = lstatSync(next);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        return { ok: false, reason: `Cannot inspect downloadsDir component (${next})` };
+      }
+    }
+    if (st !== null) {
+      if (st.isSymbolicLink()) {
+        return { ok: false, reason: `downloadsDir component is a symlink (${next})` };
+      }
+      if (!st.isDirectory()) {
+        return { ok: false, reason: `downloadsDir component is not a directory (${next})` };
+      }
+    } else {
+      if (!createMissing) {
+        return { ok: false, reason: `downloadsDir component does not exist (${next})` };
+      }
+      try {
+        mkdirSync(next);
+      } catch (mkdirErr) {
+        if ((mkdirErr as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+          return { ok: false, reason: `Failed to create downloadsDir component (${next})` };
+        }
+      }
+      let afterSt: Stats;
+      try {
+        afterSt = lstatSync(next);
+      } catch {
+        return { ok: false, reason: `Failed to verify downloadsDir component (${next})` };
+      }
+      if (afterSt.isSymbolicLink() || !afterSt.isDirectory()) {
+        return { ok: false, reason: `downloadsDir component is a symlink or non-directory (${next})` };
+      }
+    }
+
+    let realNext: string;
+    try {
+      realNext = realpathCanonical(next);
+    } catch {
+      return { ok: false, reason: `Failed to resolve realpath of downloadsDir component (${next})` };
+    }
+    if (!isPathEqualOrInside(realNext, realSpace, targetPlatform)) {
+      return {
+        ok: false,
+        reason: `downloadsDir component (${realNext}) escapes spaceDir (${realSpace})`,
+      };
+    }
+    cur = realNext;
+  }
+
+  // Final lstat + realpath confinement verification
+  try {
+    const finalStat = lstatSync(cur);
+    if (finalStat.isSymbolicLink() || !finalStat.isDirectory()) {
+      return { ok: false, reason: `downloadsDir is a symlink or non-directory (${cur})` };
+    }
+    const finalReal = realpathCanonical(cur);
+    if (!isPathEqualOrInside(finalReal, realSpace, targetPlatform)) {
+      return {
+        ok: false,
+        reason: `downloadsDir (${finalReal}) escapes spaceDir (${realSpace})`,
+      };
+    }
+    return { ok: true, path: finalReal, spaceRealPath: realSpace };
+  } catch {
+    return { ok: false, reason: `Failed final confinement verification on downloadsDir (${cur})` };
+  }
+}
+
 export interface HostBrowserManagerOptions {
   /** Isolated per-space Chromium profile directory (never user's personal profile). */
   profileDir: string;
   /** Workspace downloads directory passed to Browser.setDownloadBehavior. */
   downloadsDir: string;
+  /** Optional trusted Space root directory confining downloadsDir (defaults to dirname(downloadsDir)). */
+  spaceDir?: string;
   /** Shared HostEgressProxy instance (preferred single source of truth). */
   egressProxy?: HostEgressProxy;
   /** Explicit loopback egress browser port (if not passing egressProxy). */
@@ -463,6 +636,7 @@ function toAppId(targetId: string): string {
 export class HostBrowserManager {
   private readonly profileDir: string;
   private downloadsDir: string;
+  private spaceDir: string;
   private readonly egressProxy?: HostEgressProxy;
   private readonly explicitEgressPort?: number;
   private readonly getEgressBrowserPortFn?: () => Promise<number> | number;
@@ -506,7 +680,10 @@ export class HostBrowserManager {
       throw new Error('HostBrowserManager requires a non-empty downloadsDir');
     }
     this.profileDir = options.profileDir;
-    this.downloadsDir = options.downloadsDir;
+    this.downloadsDir = resolve(options.downloadsDir.trim());
+    this.spaceDir = options.spaceDir?.trim()
+      ? resolve(options.spaceDir.trim())
+      : dirname(this.downloadsDir);
     this.egressProxy = options.egressProxy;
     this.explicitEgressPort = options.egressBrowserPort;
     this.getEgressBrowserPortFn = options.getEgressBrowserPort;
@@ -549,21 +726,37 @@ export class HostBrowserManager {
     return this.downloadsDir;
   }
 
-  async setDownloadsDir(dir: string): Promise<void> {
+  private async applyDownloadBehavior(): Promise<{ allowed: boolean; reason?: string }> {
+    const checked = resolveSafeHostBrowserDownloadsDir(this.downloadsDir, this.spaceDir, {
+      platform: this.platform,
+      createMissing: true,
+    });
+    if (!checked.ok) {
+      await this.sendRaw('Browser.setDownloadBehavior', {
+        behavior: 'deny',
+        eventsEnabled: true,
+      });
+      return { allowed: false, reason: checked.reason };
+    }
+    await this.sendRaw('Browser.setDownloadBehavior', {
+      behavior: 'allow',
+      downloadPath: checked.path,
+      eventsEnabled: true,
+    });
+    return { allowed: true };
+  }
+
+  async setDownloadsDir(dir: string, spaceDir?: string): Promise<void> {
     const nextDir = typeof dir === 'string' ? dir.trim() : '';
     if (!nextDir) {
       throw new Error('HostBrowserManager requires a non-empty downloadsDir');
     }
-    this.downloadsDir = nextDir;
+    this.downloadsDir = resolve(nextDir);
+    this.spaceDir = spaceDir?.trim() ? resolve(spaceDir.trim()) : dirname(this.downloadsDir);
     if (!this.isRunning()) {
       return;
     }
-    mkdirSync(this.downloadsDir, { recursive: true });
-    await this.sendRaw('Browser.setDownloadBehavior', {
-      behavior: 'allow',
-      downloadPath: this.downloadsDir,
-      eventsEnabled: true,
-    });
+    await this.applyDownloadBehavior();
   }
 
   getStatus(): HostBrowserStatus {
@@ -676,7 +869,6 @@ export class HostBrowserManager {
       throw new Error('Host browser binary is unavailable or disabled');
     }
     const egressBrowserPort = await this.resolveEgressBrowserPort();
-    mkdirSync(this.downloadsDir, { recursive: true });
 
     const launched = await this.launchImpl({
       profileDir: this.profileDir,
@@ -711,12 +903,8 @@ export class HostBrowserManager {
         // Error is followed by close; prevent unhandled EventEmitter error
       });
 
-      // 1. Restrict browser downloads strictly to workspace downloadsDir
-      await this.sendRaw('Browser.setDownloadBehavior', {
-        behavior: 'allow',
-        downloadPath: this.downloadsDir,
-        eventsEnabled: true,
-      });
+      // 1. Restrict browser downloads strictly to symlink-verified workspace downloadsDir (fail-closed -> deny)
+      await this.applyDownloadBehavior();
 
       // 2. Discover targets so tab lifecycle stays synchronized
       await this.sendRaw('Target.setDiscoverTargets', { discover: true });
@@ -949,6 +1137,24 @@ export class HostBrowserManager {
     sessionId?: string,
   ): void {
     switch (method) {
+      case 'Browser.downloadWillBegin': {
+        // Defense-in-depth against runtime symlink swap on downloadsDir after startup
+        const checked = resolveSafeHostBrowserDownloadsDir(this.downloadsDir, this.spaceDir, {
+          platform: this.platform,
+          createMissing: false,
+        });
+        if (!checked.ok) {
+          const guid = typeof params.guid === 'string' ? params.guid : '';
+          if (guid) {
+            void this.sendRaw('Browser.cancelDownload', { guid }).catch(() => undefined);
+          }
+          void this.sendRaw('Browser.setDownloadBehavior', {
+            behavior: 'deny',
+            eventsEnabled: true,
+          }).catch(() => undefined);
+        }
+        return;
+      }
       case 'Target.attachedToTarget': {
         this.onAttachedToTarget(
           params as {
