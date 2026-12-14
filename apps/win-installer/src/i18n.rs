@@ -7,6 +7,7 @@ pub struct InstallerStrings {
     pub corner_install: &'static str,
     pub corner_uninstall: &'static str,
     pub install: &'static str,
+    pub install_path_label: &'static str,
     pub browse: &'static str,
     pub shortcut: &'static str,
     pub installing_title: &'static str,
@@ -27,54 +28,24 @@ pub struct InstallerStrings {
     pub uninstalling_sub: &'static str,
     pub uninstall_done_title: &'static str,
     pub uninstall_done_sub: &'static str,
+    pub uninstall_error_title: &'static str,
     pub purge: &'static str,
     pub uninstall: &'static str,
     pub cancel: &'static str,
     pub close: &'static str,
     pub retry: &'static str,
     pub error_title: &'static str,
+    pub minimize_aria: &'static str,
+    pub close_aria: &'static str,
 }
 
 impl InstallerStrings {
+    /// Converges strictly to `zh-Hans` and `en` per Hi0 Design System §1.
     pub fn normalize_locale(raw: Option<&str>) -> &'static str {
         let Some(input) = raw else { return "en" };
         let lower = input.trim().to_ascii_lowercase().replace('_', "-");
-        if lower.is_empty() {
-            return "en";
-        }
-        if lower.starts_with("zh-hant")
-            || lower.starts_with("zh-tw")
-            || lower.starts_with("zh-hk")
-            || lower.starts_with("zh-mo")
-        {
-            return "zh-Hant";
-        }
         if lower.starts_with("zh") {
             return "zh-Hans";
-        }
-        if lower.starts_with("ja") {
-            return "ja";
-        }
-        if lower.starts_with("ko") {
-            return "ko";
-        }
-        if lower.starts_with("fr") {
-            return "fr";
-        }
-        if lower.starts_with("de") {
-            return "de";
-        }
-        if lower.starts_with("es") {
-            return "es";
-        }
-        if lower.starts_with("it") {
-            return "it";
-        }
-        if lower.starts_with("pt") {
-            return "pt-BR";
-        }
-        if lower.starts_with("ru") {
-            return "ru";
         }
         "en"
     }
@@ -86,6 +57,7 @@ impl InstallerStrings {
                 corner_install: "Hi0 Computer 安装程序",
                 corner_uninstall: "卸载 Hi0 Computer",
                 install: "安装",
+                install_path_label: "安装位置",
                 browse: "更改…",
                 shortcut: "创建桌面快捷方式",
                 installing_title: "正在安装 Hi0 Computer",
@@ -103,309 +75,25 @@ impl InstallerStrings {
                 uninstall_title: "卸载 Hi0 Computer",
                 uninstall_sub: "将移除程序与快捷方式，保留你的 Space 工作目录",
                 uninstalling_title: "正在卸载 Hi0 Computer",
-                uninstalling_sub: "请稍候…",
+                uninstalling_sub: "正在移除程序与快捷方式…",
                 uninstall_done_title: "已卸载 Hi0 Computer",
                 uninstall_done_sub: "你的 Space 工作目录已完整保留",
+                uninstall_error_title: "卸载未能完成",
                 purge: "同时清理本地缓存与日志（保留 Space 文件）",
                 uninstall: "卸载",
                 cancel: "取消",
                 close: "关闭",
                 retry: "重试",
                 error_title: "安装未能完成",
-            },
-            "zh-Hant" => Self {
-                locale: "zh-Hant",
-                corner_install: "Hi0 Computer 安裝程式",
-                corner_uninstall: "解除安裝 Hi0 Computer",
-                install: "安裝",
-                browse: "變更…",
-                shortcut: "建立桌面捷徑",
-                installing_title: "正在安裝 Hi0 Computer",
-                installing_sub: "請稍候，正在背景自動完成",
-                stage_stopping: "正在準備安裝環境…",
-                stage_files: "正在安裝程式與執行元件…",
-                stage_sandbox: "正在背景設定 Windows 隔離沙盒…",
-                stage_shortcuts: "正在建立捷徑…",
-                done_title: "安裝完成",
-                reboot_sub: "已完成隔離沙盒設定，重新啟動電腦後即可使用",
-                done_sub: "已準備就緒",
-                reboot_now: "立即重新啟動",
-                reboot_later: "稍後重啟",
-                launch: "啟動 Hi0 Computer",
-                uninstall_title: "解除安裝 Hi0 Computer",
-                uninstall_sub: "將移除程式與捷徑，保留你的 Space 工作目錄",
-                uninstalling_title: "正在解除安裝 Hi0 Computer",
-                uninstalling_sub: "請稍候…",
-                uninstall_done_title: "已解除安裝 Hi0 Computer",
-                uninstall_done_sub: "你的 Space 工作目錄已完整保留",
-                purge: "同時清理本機快取與日誌（保留 Space 檔案）",
-                uninstall: "解除安裝",
-                cancel: "取消",
-                close: "關閉",
-                retry: "重試",
-                error_title: "安裝未能完成",
-            },
-            "ja" => Self {
-                locale: "ja",
-                corner_install: "Hi0 Computer セットアップ",
-                corner_uninstall: "Hi0 Computer のアンインストール",
-                install: "インストール",
-                browse: "変更…",
-                shortcut: "デスクトップにショートカットを作成",
-                installing_title: "Hi0 Computer をインストール中",
-                installing_sub: "バックグラウンドで自動的に設定しています",
-                stage_stopping: "インストールを準備中…",
-                stage_files: "アプリファイルを展開中…",
-                stage_sandbox: "バックグラウンドで Windows サンドボックスを設定中…",
-                stage_shortcuts: "ショートカットを作成中…",
-                done_title: "インストール完了",
-                reboot_sub: "サンドボックスを有効にするため、PC を再起動してください",
-                done_sub: "起動の準備ができました",
-                reboot_now: "今すぐ再起動",
-                reboot_later: "後で",
-                launch: "Hi0 Computer を起動",
-                uninstall_title: "Hi0 Computer をアンインストール",
-                uninstall_sub: "アプリとショートカットを削除します（Space ファイルは保持）",
-                uninstalling_title: "アンインストール中",
-                uninstalling_sub: "しばらくお待ちください…",
-                uninstall_done_title: "アンインストール完了",
-                uninstall_done_sub: "Space ファイルはそのまま保持されています",
-                purge: "ローカルキャッシュとログも削除（Space ファイルは保持）",
-                uninstall: "アンインストール",
-                cancel: "キャンセル",
-                close: "閉じる",
-                retry: "再試行",
-                error_title: "インストールを完了できませんでした",
-            },
-            "ko" => Self {
-                locale: "ko",
-                corner_install: "Hi0 Computer 설치",
-                corner_uninstall: "Hi0 Computer 제거",
-                install: "설치",
-                browse: "변경…",
-                shortcut: "바탕 화면 바로 가기 만들기",
-                installing_title: "Hi0 Computer 설치 중",
-                installing_sub: "백그라운드에서 자동으로 진행 중입니다",
-                stage_stopping: "설치 환경 준비 중…",
-                stage_files: "앱 파일 설치 중…",
-                stage_sandbox: "백그라운드에서 Windows 샌드박스 구성 중…",
-                stage_shortcuts: "바로 가기 생성 중…",
-                done_title: "설치 완료",
-                reboot_sub: "샌드박스 설정을 마치려면 PC를 다시 시작하세요",
-                done_sub: "실행할 준비가 되었습니다",
-                reboot_now: "지금 다시 시작",
-                reboot_later: "나중에",
-                launch: "Hi0 Computer 실행",
-                uninstall_title: "Hi0 Computer 제거",
-                uninstall_sub: "앱과 바로 가기를 제거하며 Space 파일은 유지됩니다",
-                uninstalling_title: "제거 중",
-                uninstalling_sub: "잠시만 기다려 주세요…",
-                uninstall_done_title: "제거 완료",
-                uninstall_done_sub: "Space 파일은 안전하게 보관되었습니다",
-                purge: "로컬 캐시 및 로그도 삭제(Space 파일 유지)",
-                uninstall: "제거",
-                cancel: "취소",
-                close: "닫기",
-                retry: "다시 시도",
-                error_title: "설치를 완료하지 못했습니다",
-            },
-            "fr" => Self {
-                locale: "fr",
-                corner_install: "Installation de Hi0 Computer",
-                corner_uninstall: "Désinstaller Hi0 Computer",
-                install: "Installer",
-                browse: "Modifier…",
-                shortcut: "Créer un raccourci sur le bureau",
-                installing_title: "Installation de Hi0 Computer",
-                installing_sub: "Configuration automatique en arrière-plan",
-                stage_stopping: "Préparation de l’installation…",
-                stage_files: "Installation des fichiers…",
-                stage_sandbox: "Configuration du bac à sable Windows en arrière-plan…",
-                stage_shortcuts: "Création des raccourcis…",
-                done_title: "Installation terminée",
-                reboot_sub: "Redémarrez votre PC pour activer le bac à sable Windows",
-                done_sub: "Prêt à démarrer",
-                reboot_now: "Redémarrer",
-                reboot_later: "Plus tard",
-                launch: "Lancer Hi0 Computer",
-                uninstall_title: "Désinstaller Hi0 Computer",
-                uninstall_sub: "Supprime l’application et conserve vos fichiers Space",
-                uninstalling_title: "Désinstallation en cours",
-                uninstalling_sub: "Veuillez patienter…",
-                uninstall_done_title: "Hi0 Computer désinstallé",
-                uninstall_done_sub: "Vos fichiers Space ont été conservés",
-                purge: "Effacer aussi le cache et les journaux (conserve Space)",
-                uninstall: "Désinstaller",
-                cancel: "Annuler",
-                close: "Fermer",
-                retry: "Réessayer",
-                error_title: "Échec de l’installation",
-            },
-            "de" => Self {
-                locale: "de",
-                corner_install: "Hi0 Computer Setup",
-                corner_uninstall: "Hi0 Computer deinstallieren",
-                install: "Installieren",
-                browse: "Ändern…",
-                shortcut: "Desktopverknüpfung erstellen",
-                installing_title: "Hi0 Computer wird installiert",
-                installing_sub: "Einrichtung läuft automatisch im Hintergrund",
-                stage_stopping: "Installation wird vorbereitet…",
-                stage_files: "Programmdateien werden installiert…",
-                stage_sandbox: "Windows-Sandbox wird im Hintergrund eingerichtet…",
-                stage_shortcuts: "Verknüpfungen werden erstellt…",
-                done_title: "Installation abgeschlossen",
-                reboot_sub: "Starten Sie Ihren PC neu, um die Sandbox zu aktivieren",
-                done_sub: "Startbereit",
-                reboot_now: "Jetzt neu starten",
-                reboot_later: "Später",
-                launch: "Hi0 Computer starten",
-                uninstall_title: "Hi0 Computer deinstallieren",
-                uninstall_sub: "Entfernt die App und behält Ihre Space-Dateien",
-                uninstalling_title: "Wird deinstalliert",
-                uninstalling_sub: "Bitte warten…",
-                uninstall_done_title: "Deinstallation abgeschlossen",
-                uninstall_done_sub: "Ihre Space-Dateien wurden behalten",
-                purge: "Auch Cache und Protokolle löschen (Space bleibt erhalten)",
-                uninstall: "Deinstallieren",
-                cancel: "Abbrechen",
-                close: "Schließen",
-                retry: "Erneut versuchen",
-                error_title: "Installation fehlgeschlagen",
-            },
-            "es" => Self {
-                locale: "es",
-                corner_install: "Instalador de Hi0 Computer",
-                corner_uninstall: "Desinstalar Hi0 Computer",
-                install: "Instalar",
-                browse: "Cambiar…",
-                shortcut: "Crear acceso directo en el escritorio",
-                installing_title: "Instalando Hi0 Computer",
-                installing_sub: "Completando la configuración en segundo plano",
-                stage_stopping: "Preparando la instalación…",
-                stage_files: "Instalando archivos…",
-                stage_sandbox: "Configurando el entorno aislado en segundo plano…",
-                stage_shortcuts: "Creando accesos directos…",
-                done_title: "Instalación completada",
-                reboot_sub: "Reinicia tu PC para terminar de activar el entorno aislado",
-                done_sub: "Listo para iniciar",
-                reboot_now: "Reiniciar ahora",
-                reboot_later: "Más tarde",
-                launch: "Abrir Hi0 Computer",
-                uninstall_title: "Desinstalar Hi0 Computer",
-                uninstall_sub: "Elimina la aplicación y conserva tus archivos de Space",
-                uninstalling_title: "Desinstalando",
-                uninstalling_sub: "Un momento…",
-                uninstall_done_title: "Hi0 Computer desinstalado",
-                uninstall_done_sub: "Tus archivos de Space se han conservado",
-                purge: "Eliminar también caché y registros (conserva Space)",
-                uninstall: "Desinstalar",
-                cancel: "Cancelar",
-                close: "Cerrar",
-                retry: "Reintentar",
-                error_title: "No se pudo completar la instalación",
-            },
-            "it" => Self {
-                locale: "it",
-                corner_install: "Installazione Hi0 Computer",
-                corner_uninstall: "Disinstalla Hi0 Computer",
-                install: "Installa",
-                browse: "Cambia…",
-                shortcut: "Crea collegamento sul desktop",
-                installing_title: "Installazione di Hi0 Computer",
-                installing_sub: "Configurazione automatica in background",
-                stage_stopping: "Preparazione in corso…",
-                stage_files: "Installazione dei file…",
-                stage_sandbox: "Configurazione della sandbox Windows in background…",
-                stage_shortcuts: "Creazione collegamenti…",
-                done_title: "Installazione completata",
-                reboot_sub: "Riavvia il PC per completare la configurazione",
-                done_sub: "Pronto per l’avvio",
-                reboot_now: "Riavvia ora",
-                reboot_later: "Più tardi",
-                launch: "Avvia Hi0 Computer",
-                uninstall_title: "Disinstalla Hi0 Computer",
-                uninstall_sub: "Rimuove l’app mantenendo i tuoi file Space",
-                uninstalling_title: "Disinstallazione in corso",
-                uninstalling_sub: "Attendere…",
-                uninstall_done_title: "Hi0 Computer disinstallato",
-                uninstall_done_sub: "I tuoi file Space sono stati conservati",
-                purge: "Rimuovi anche cache e log locali (mantiene Space)",
-                uninstall: "Disinstalla",
-                cancel: "Annulla",
-                close: "Chiudi",
-                retry: "Riprova",
-                error_title: "Installazione non riuscita",
-            },
-            "pt-BR" => Self {
-                locale: "pt-BR",
-                corner_install: "Instalador do Hi0 Computer",
-                corner_uninstall: "Desinstalar Hi0 Computer",
-                install: "Instalar",
-                browse: "Alterar…",
-                shortcut: "Criar atalho na área de trabalho",
-                installing_title: "Instalando o Hi0 Computer",
-                installing_sub: "Concluindo automaticamente em segundo plano",
-                stage_stopping: "Preparando instalação…",
-                stage_files: "Instalando arquivos…",
-                stage_sandbox: "Configurando o sandbox do Windows em segundo plano…",
-                stage_shortcuts: "Criando atalhos…",
-                done_title: "Instalação concluída",
-                reboot_sub: "Reinicie o PC para concluir a ativação do sandbox",
-                done_sub: "Pronto para iniciar",
-                reboot_now: "Reiniciar agora",
-                reboot_later: "Depois",
-                launch: "Abrir Hi0 Computer",
-                uninstall_title: "Desinstalar Hi0 Computer",
-                uninstall_sub: "Remove o app mantendo seus arquivos do Space",
-                uninstalling_title: "Desinstalando",
-                uninstalling_sub: "Aguarde…",
-                uninstall_done_title: "Hi0 Computer desinstalado",
-                uninstall_done_sub: "Seus arquivos do Space foram preservados",
-                purge: "Limpar também cache e logs (mantém o Space)",
-                uninstall: "Desinstalar",
-                cancel: "Cancelar",
-                close: "Fechar",
-                retry: "Tentar novamente",
-                error_title: "Não foi possível concluir a instalação",
-            },
-            "ru" => Self {
-                locale: "ru",
-                corner_install: "Установка Hi0 Computer",
-                corner_uninstall: "Удаление Hi0 Computer",
-                install: "Установить",
-                browse: "Изменить…",
-                shortcut: "Создать ярлык на рабочем столе",
-                installing_title: "Установка Hi0 Computer",
-                installing_sub: "Настройка выполняется в фоновом режиме",
-                stage_stopping: "Подготовка к установке…",
-                stage_files: "Копирование файлов…",
-                stage_sandbox: "Фоновая настройка изолированной среды Windows…",
-                stage_shortcuts: "Создание ярлыков…",
-                done_title: "Установка завершена",
-                reboot_sub: "Перезагрузите ПК для завершения настройки среды",
-                done_sub: "Готово к запуску",
-                reboot_now: "Перезагрузить",
-                reboot_later: "Позже",
-                launch: "Запустить Hi0 Computer",
-                uninstall_title: "Удалить Hi0 Computer",
-                uninstall_sub: "Удалит программу и ярлыки, сохранив файлы Space",
-                uninstalling_title: "Удаление",
-                uninstalling_sub: "Пожалуйста, подождите…",
-                uninstall_done_title: "Hi0 Computer удалён",
-                uninstall_done_sub: "Ваши файлы Space сохранены",
-                purge: "Также очистить кэш и логи (файлы Space сохранятся)",
-                uninstall: "Удалить",
-                cancel: "Отмена",
-                close: "Закрыть",
-                retry: "Повторить",
-                error_title: "Не удалось завершить установку",
+                minimize_aria: "最小化",
+                close_aria: "关闭",
             },
             _ => Self {
                 locale: "en",
                 corner_install: "Hi0 Computer Setup",
                 corner_uninstall: "Uninstall Hi0 Computer",
                 install: "Install",
+                install_path_label: "Install location",
                 browse: "Change…",
                 shortcut: "Create desktop shortcut",
                 installing_title: "Installing Hi0 Computer",
@@ -423,15 +111,18 @@ impl InstallerStrings {
                 uninstall_title: "Uninstall Hi0 Computer",
                 uninstall_sub: "Removes the app and shortcuts while keeping your Space files",
                 uninstalling_title: "Uninstalling Hi0 Computer",
-                uninstalling_sub: "Please wait…",
+                uninstalling_sub: "Removing application files and shortcuts…",
                 uninstall_done_title: "Hi0 Computer Uninstalled",
                 uninstall_done_sub: "Your Space files have been preserved",
+                uninstall_error_title: "Uninstall Failed",
                 purge: "Also clear local cache and logs (keeps Space files)",
                 uninstall: "Uninstall",
                 cancel: "Cancel",
                 close: "Close",
                 retry: "Retry",
                 error_title: "Installation Failed",
+                minimize_aria: "Minimize",
+                close_aria: "Close",
             },
         }
     }
@@ -442,13 +133,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalizes_all_11_locales() {
+    fn normalizes_strictly_to_zh_hans_and_en() {
         assert_eq!(InstallerStrings::normalize_locale(Some("zh-CN")), "zh-Hans");
-        assert_eq!(InstallerStrings::normalize_locale(Some("zh-TW")), "zh-Hant");
-        assert_eq!(InstallerStrings::normalize_locale(Some("ja-JP")), "ja");
-        assert_eq!(InstallerStrings::normalize_locale(Some("ko-KR")), "ko");
-        assert_eq!(InstallerStrings::normalize_locale(Some("pt-BR")), "pt-BR");
+        assert_eq!(InstallerStrings::normalize_locale(Some("zh_SG")), "zh-Hans");
+        assert_eq!(InstallerStrings::normalize_locale(Some("zh-TW")), "zh-Hans");
+        assert_eq!(InstallerStrings::normalize_locale(Some("zh-Hant")), "zh-Hans");
+        assert_eq!(InstallerStrings::normalize_locale(Some("ja-JP")), "en");
+        assert_eq!(InstallerStrings::normalize_locale(Some("ko-KR")), "en");
+        assert_eq!(InstallerStrings::normalize_locale(Some("fr-FR")), "en");
+        assert_eq!(InstallerStrings::normalize_locale(Some("de-DE")), "en");
+        assert_eq!(InstallerStrings::normalize_locale(Some("es-ES")), "en");
+        assert_eq!(InstallerStrings::normalize_locale(Some("it-IT")), "en");
+        assert_eq!(InstallerStrings::normalize_locale(Some("pt-BR")), "en");
+        assert_eq!(InstallerStrings::normalize_locale(Some("ru-RU")), "en");
         assert_eq!(InstallerStrings::normalize_locale(Some("en-US")), "en");
-        assert_eq!(InstallerStrings::normalize_locale(Some("sv-SE")), "en");
+        assert_eq!(InstallerStrings::normalize_locale(None), "en");
+
+        let zh = InstallerStrings::for_locale("zh-CN");
+        let en = InstallerStrings::for_locale("ja-JP");
+        assert_eq!(zh.locale, "zh-Hans");
+        assert_eq!(en.locale, "en");
+        assert!(!zh.install_path_label.is_empty());
+        assert!(!en.install_path_label.is_empty());
+        assert!(!zh.uninstall_error_title.is_empty());
+        assert!(!en.uninstall_error_title.is_empty());
     }
 }

@@ -8,7 +8,7 @@ mod win32;
 use std::env;
 use std::process::Child;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::thread;
@@ -28,14 +28,14 @@ use tao::platform::windows::WindowExtWindows;
 
 use crate::i18n::ShellStrings;
 use crate::runtime::{
-    clear_pending_update_handoff, consume_pending_update_script, consume_show_window_once_marker,
-    is_local_port_available, log_shell, open_logs_folder, open_url_in_browser,
-    pick_free_local_port, probe_hub_status, probe_hub_status_detailed, resolve_runtime_paths,
-    spawn_detached_update_script, spawn_hub_process, terminate_stale_hub_on_port,
-    webview_data_dir, HubProbeResult,
+    build_hub_auth_url, clear_pending_update_handoff, consume_pending_update_script,
+    consume_show_window_once_marker, is_local_port_available, log_shell, open_logs_folder,
+    open_url_in_browser, pick_free_local_port, probe_hub_status, probe_hub_status_detailed,
+    resolve_hub_session_token, resolve_runtime_paths, spawn_detached_update_script,
+    spawn_hub_process, terminate_stale_hub_on_port, webview_data_dir, HubProbeResult,
 };
 #[cfg(windows)]
-use crate::win32::{apply_window_chrome, set_window_dark_mode};
+use crate::win32::{apply_window_chrome, request_window_attention, set_window_dark_mode};
 use crate::win32::{
     detect_system_locale, show_error_yes_no_dialog, JobObjectGuard, SingleInstanceGuard,
 };
@@ -44,15 +44,85 @@ const WINDOW_TITLE: &str = "Hi0 Computer";
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\Hi0ComputerSingleInstanceMutex";
 const WEBVIEW2_DOWNLOAD_URL: &str = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../resources/tray-icon.png");
+const HIDE_UNLOAD_GRACE: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 enum UserEvent {
     HubReady { url: String, needs_onboarding: bool },
     ShowStartupError { title: String, detail: String },
     ResolvePickFolder { id: String, path: Option<String> },
+    UnloadHiddenWebView { generation: u64 },
     Ipc(IpcMessage),
     TrayMenu(String),
     TrayClick,
+}
+
+/// Generation-based grace scheduler for D13: delays unloading the hidden WebView to `about:blank`
+/// for 60 seconds so rapid tray hide/show cycles never flash or lose UI state, while still
+/// freeing idle RAM/GPU once hidden past the grace window.
+#[derive(Clone)]
+struct HideUnloadScheduler {
+    generation: Arc<AtomicU64>,
+}
+
+impl HideUnloadScheduler {
+    fn new() -> Self {
+        Self {
+            generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn current(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    fn cancel(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    }
+
+    fn should_execute(&self, expected_gen: u64, is_window_visible: bool, user_hid: bool, webview_loaded: bool) -> bool {
+        self.current() == expected_gen && !is_window_visible && user_hid && webview_loaded
+    }
+
+    fn schedule(
+        &self,
+        proxy: EventLoopProxy<UserEvent>,
+        terminating: Arc<AtomicBool>,
+        grace: Duration,
+    ) -> u64 {
+        let target_gen = self.cancel();
+        let gen_ref = Arc::clone(&self.generation);
+        thread::spawn(move || {
+            let step = Duration::from_millis(250);
+            let mut elapsed = Duration::ZERO;
+            while elapsed < grace {
+                if terminating.load(Ordering::SeqCst) || gen_ref.load(Ordering::SeqCst) != target_gen {
+                    return;
+                }
+                let wait = (grace - elapsed).min(step);
+                thread::sleep(wait);
+                elapsed += wait;
+            }
+            if !terminating.load(Ordering::SeqCst) && gen_ref.load(Ordering::SeqCst) == target_gen {
+                let _ = proxy.send_event(UserEvent::UnloadHiddenWebView {
+                    generation: target_gen,
+                });
+            }
+        });
+        target_gen
+    }
+}
+
+fn should_label_hide(is_window_visible: bool, is_minimized: bool) -> bool {
+    is_window_visible && !is_minimized
+}
+
+fn should_reclaim_existing_hub(
+    auth_required: bool,
+    has_external_token: bool,
+    shell_owns_hub: bool,
+) -> bool {
+    auth_required && !has_external_token && !shell_owns_hub
 }
 
 fn should_show_window_on_launch(
@@ -104,6 +174,8 @@ enum IpcMessage {
     Retry,
     #[serde(rename = "quitForUpdate")]
     QuitForUpdate,
+    #[serde(rename = "requestAttention")]
+    RequestAttention,
     #[serde(rename = "log")]
     Log { message: String },
 }
@@ -161,7 +233,8 @@ const NATIVE_BRIDGE_INIT_SCRIPT: &str = r#"
         post({ type: 'setTheme', theme: theme });
       }
     },
-    quitForUpdate: function() { post({ type: 'quitForUpdate' }); }
+    quitForUpdate: function() { post({ type: 'quitForUpdate' }); },
+    requestAttention: function() { post({ type: 'requestAttention' }); }
   };
   try {
     var sysDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
@@ -197,7 +270,7 @@ enum MainFrameNavPolicy {
 
 fn match_local_hub_path<'a>(uri: &'a str, hub_port: u16) -> Option<&'a str> {
     let trimmed = uri.trim();
-    for host in ["127.0.0.1", "localhost"] {
+    for host in ["127.0.0.1", "localhost", "hi0.localhost"] {
         let prefix = format!("http://{host}:{hub_port}");
         if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(&prefix) {
             let rest = &trimmed[prefix.len()..];
@@ -298,20 +371,163 @@ fn classify_main_frame_navigation(uri: &str, hub_port: u16, hub_loaded: bool) ->
     MainFrameNavPolicy::Block
 }
 
+const HI0_MARK_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="38" height="38" viewBox="132 132 760 760" fill="none" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M 452.5 184.1 A 27.0 27.0 0 0 1 472.4 181.9 L 753.9 259.7 A 26.0 26.0 0 0 1 773.0 284.8 L 773.0 304.6 A 6.0 6.0 0 0 0 777.2 310.3 L 800.0 317.6 A 20.0 20.0 0 0 1 814.0 336.6 L 814.0 524.6 A 22.0 22.0 0 0 1 804.7 542.6 L 772.1 565.5 A 5.0 5.0 0 0 0 770.0 569.6 L 770.0 573.3 A 5.0 5.0 0 0 0 773.6 578.1 L 799.7 585.8 A 20.0 20.0 0 0 1 814.0 604.9 L 814.0 664.4 A 22.0 22.0 0 0 1 804.4 682.5 L 576.2 838.0 A 26.0 26.0 0 0 1 554.1 841.4 L 227.1 743.1 A 24.0 24.0 0 0 1 210.0 720.2 L 210.0 695.0 A 22.0 22.0 0 0 1 216.3 679.6 L 296.7 597.4 A 22.0 22.0 0 0 1 316.6 591.2 L 351.1 597.9 A 5.0 5.0 0 0 0 357.0 592.9 L 357.0 584.7 A 5.0 5.0 0 0 0 353.5 579.9 L 320.5 569.5 A 25.0 25.0 0 0 1 303.0 545.7 L 303.0 278.4 A 24.0 24.0 0 0 1 315.7 257.2 Z M 374.5 322.8 C 420.2 328.0 526.8 360.0 572.5 382.2 C 589.9 387.4 600.5 401.2 600.5 418.6 C 606.0 453.7 606.0 542.8 600.5 574.6 C 600.5 592.0 589.9 599.4 572.5 594.2 C 526.8 589.0 420.2 557.0 374.5 534.8 C 357.1 529.6 346.5 515.8 346.5 498.4 C 341.0 463.3 341.0 374.2 346.5 342.4 C 346.5 325.0 357.1 317.6 374.5 322.8 Z M 318.3 689.3 A 7.5 7.5 0 0 1 325.9 687.3 L 465.1 729.1 A 6.6 6.6 0 0 1 467.9 740.0 L 462.2 745.9 A 7.5 7.5 0 0 1 454.6 747.9 L 315.4 706.1 A 6.6 6.6 0 0 1 312.6 695.2 Z M 559.2 694.9 A 5.5 5.5 0 0 1 564.7 693.5 L 586.8 700.1 A 5.5 5.5 0 0 1 589.2 709.2 L 576.8 721.9 A 5.5 5.5 0 0 1 571.3 723.3 L 549.2 716.7 A 5.5 5.5 0 0 1 546.8 707.6 Z M 432.0 425.8 L 432.0 464.8 C 432.0 475.2 423.5 481.2 413.0 478.1 C 402.5 474.9 394.0 463.8 394.0 453.3 L 394.0 414.3 C 394.0 403.9 402.5 397.9 413.0 401.1 C 423.5 404.2 432.0 415.3 432.0 425.8 Z M 544.5 459.5 L 544.5 498.5 C 544.5 509.0 536.0 514.9 525.5 511.8 C 515.0 508.7 506.5 497.6 506.5 487.1 L 506.5 448.1 C 506.5 437.6 515.0 431.7 525.5 434.8 C 536.0 437.9 544.5 449.0 544.5 459.5 Z" /></svg>"#;
+
+const FRAMELESS_TOPBAR_CSS: &str = r#"
+  .topbar {
+    position: fixed; top: 0; left: 0; right: 0; height: 36px;
+    padding: 0 8px 0 14px;
+    display: flex; align-items: center; justify-content: flex-end;
+    user-select: none; z-index: 10;
+  }
+  .win-ctrls { display: flex; align-items: center; gap: 2px; }
+  .ctrl-btn {
+    width: 32px; height: 26px; border: 0; border-radius: 6px;
+    background: transparent; color: var(--muted);
+    display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer; transition: background 140ms ease, color 140ms ease;
+  }
+  .ctrl-btn:hover { background: var(--ctrl-hover); color: var(--ink-strong); }
+  .ctrl-btn.close:hover { background: #C93838; color: #FFFFFF; }
+  .ctrl-btn:focus-visible { outline: 2px solid var(--accent-focus); outline-offset: 2px; }
+"#;
+
+const FRAMELESS_TOPBAR_SCRIPT: &str = r#"
+<script>
+  (function() {
+    function send(type) {
+      try {
+        if (window.ipc && typeof window.ipc.postMessage === 'function') {
+          window.ipc.postMessage(JSON.stringify({ type: type }));
+        }
+      } catch (_) {}
+    }
+    var bar = document.getElementById('hi0-shell-topbar');
+    if (bar) {
+      bar.addEventListener('mousedown', function(e) {
+        if (e.button === 0 && !e.target.closest('button')) send('drag');
+      });
+      bar.addEventListener('dblclick', function(e) {
+        if (!e.target.closest('button')) send('zoom');
+      });
+    }
+    var minBtn = document.getElementById('hi0-win-min');
+    if (minBtn) minBtn.addEventListener('click', function() { send('minimize'); });
+    var closeBtn = document.getElementById('hi0-win-close');
+    if (closeBtn) closeBtn.addEventListener('click', function() { send('close'); });
+  })();
+</script>
+"#;
+
+fn frameless_topbar_html(s: &ShellStrings) -> String {
+    let min_aria = escape_html(s.minimize_aria);
+    let close_aria = escape_html(s.close_aria);
+    format!(
+        r#"<div class="topbar" id="hi0-shell-topbar">
+    <div class="win-ctrls">
+      <button type="button" class="ctrl-btn" id="hi0-win-min" aria-label="{min_aria}">
+        <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 5h7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+      </button>
+      <button type="button" class="ctrl-btn close" id="hi0-win-close" aria-label="{close_aria}">
+        <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+  </div>"#
+    )
+}
+
 fn boot_html(locale: &str) -> String {
+    let s = ShellStrings::for_locale(locale);
+    let starting = escape_html(s.boot_starting);
+    let topbar = frameless_topbar_html(&s);
     format!(
         r#"<!doctype html>
 <html lang="{locale}">
 <head>
 <meta charset="utf-8" />
 <style>
-  html, body {{ height: 100%; margin: 0; background: #F9F9FA; }}
+  *, *::before, *::after {{ box-sizing: border-box; }}
+  :root {{
+    color-scheme: light dark;
+    --bg: #F9F9FA;
+    --card: #FFFFFF;
+    --ink-strong: #111318;
+    --ink: #1C1F26;
+    --sub: #525866;
+    --muted: #616775;
+    --border: rgba(17, 19, 24, 0.085);
+    --rim: rgba(255, 255, 255, 0.92);
+    --ctrl-hover: #EAEAEF;
+    --accent: #1868C4;
+    --accent-focus: #1868C4;
+    --spinner-track: #D8D8DF;
+  }}
   @media (prefers-color-scheme: dark) {{
-    html, body {{ background: #05070A; }}
+    :root {{
+      --bg: #05070A;
+      --card: #0B0E13;
+      --ink-strong: #FFFFFF;
+      --ink: #EAF0F7;
+      --sub: #92A2B4;
+      --muted: #77879A;
+      --border: rgba(196, 226, 248, 0.08);
+      --rim: rgba(196, 226, 248, 0.14);
+      --ctrl-hover: #181F2B;
+      --accent: #3888F0;
+      --accent-focus: #58A0F8;
+      --spinner-track: #222936;
+    }}
+  }}
+  html, body {{
+    height: 100%; margin: 0; display: grid; place-items: center;
+    font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    background: var(--bg); color: var(--ink);
+    user-select: none;
+  }}
+  {FRAMELESS_TOPBAR_CSS}
+  .boot {{
+    display: flex; flex-direction: column; align-items: center; gap: 14px;
+    text-align: center;
+  }}
+  .mark {{
+    width: 60px; height: 60px; border-radius: 16px;
+    background: var(--card); border: 1px solid var(--border);
+    box-shadow: inset 0 1px 0 var(--rim), 0 1px 3px rgba(17, 19, 24, 0.04);
+    display: flex; align-items: center; justify-content: center;
+    color: var(--ink-strong);
+  }}
+  .title {{
+    margin: 0; font-size: 18px; font-weight: 600;
+    letter-spacing: -0.01em; color: var(--ink-strong);
+  }}
+  .status {{
+    display: inline-flex; align-items: center; gap: 8px;
+    font-size: 13px; color: var(--sub);
+  }}
+  .spinner {{
+    width: 14px; height: 14px; border-radius: 9999px;
+    border: 2px solid var(--spinner-track);
+    border-top-color: var(--accent);
+    animation: hi0Spin 0.85s linear infinite;
+  }}
+  @keyframes hi0Spin {{ to {{ transform: rotate(360deg); }} }}
+  @media (prefers-reduced-motion: reduce) {{
+    .spinner {{ animation: none; border-color: var(--accent); opacity: 0.65; }}
   }}
 </style>
 </head>
-<body></body>
+<body>
+  {topbar}
+  <main class="boot" role="status" aria-live="polite">
+    <div class="mark">{HI0_MARK_SVG}</div>
+    <h1 class="title">Hi0 Computer</h1>
+    <div class="status">
+      <span class="spinner" aria-hidden="true"></span>
+      <span>{starting}</span>
+    </div>
+  </main>
+  {FRAMELESS_TOPBAR_SCRIPT}
+</body>
 </html>"#
     )
 }
@@ -320,57 +536,91 @@ fn escape_html(raw: &str) -> String {
     raw.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 fn startup_error_html(locale: &str, title: &str, detail: &str) -> String {
     let s = ShellStrings::for_locale(locale);
     let safe_title = escape_html(title);
     let safe_detail = escape_html(detail);
+    let topbar = frameless_topbar_html(&s);
     format!(
         r#"<!doctype html>
 <html lang="{locale}">
 <head>
 <meta charset="utf-8" />
 <style>
-  :root {{ color-scheme: light dark; }}
+  *, *::before, *::after {{ box-sizing: border-box; }}
+  :root {{
+    color-scheme: light dark;
+    --bg: #F9F9FA;
+    --card: #FFFFFF;
+    --ink-strong: #111318;
+    --ink: #1C1F26;
+    --sub: #525866;
+    --muted: #616775;
+    --border: rgba(17, 19, 24, 0.085);
+    --rim: rgba(255, 255, 255, 0.92);
+    --ctrl-hover: #EAEAEF;
+    --accent: #1868C4;
+    --accent-hover: #1459AC;
+    --accent-focus: #1868C4;
+  }}
+  @media (prefers-color-scheme: dark) {{
+    :root {{
+      --bg: #05070A;
+      --card: #0B0E13;
+      --ink-strong: #FFFFFF;
+      --ink: #EAF0F7;
+      --sub: #92A2B4;
+      --muted: #77879A;
+      --border: rgba(196, 226, 248, 0.08);
+      --rim: rgba(196, 226, 248, 0.14);
+      --ctrl-hover: #181F2B;
+      --accent: #2474DB;
+      --accent-hover: #3888F0;
+      --accent-focus: #58A0F8;
+    }}
+  }}
   html, body {{
     height: 100%; margin: 0; display: grid; place-items: center;
-    font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
-    background: #F9F9FA; color: #1C1F26;
+    font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    background: var(--bg); color: var(--ink);
   }}
+  {FRAMELESS_TOPBAR_CSS}
   .card {{
     max-width: 440px; padding: 24px 28px; border-radius: 16px;
-    background: #FFFFFF; border: 1px solid rgba(17,19,24,0.085);
-    text-align: center; box-shadow: 0 3px 8px rgba(17,19,24,0.04), 0 22px 56px rgba(17,19,24,0.068);
+    background: var(--card); border: 1px solid var(--border);
+    text-align: center;
+    box-shadow: inset 0 1px 0 var(--rim), 0 3px 8px rgba(17, 19, 24, 0.04), 0 22px 56px rgba(17, 19, 24, 0.068);
   }}
-  h1 {{ margin: 0 0 8px; font-size: 18px; font-weight: 600; color: #111318; }}
-  .detail {{ margin: 0 0 20px; font-size: 13px; line-height: 1.55; color: #525866; word-break: break-word; }}
-  button {{
+  @media (prefers-color-scheme: dark) {{
+    .card {{
+      box-shadow: inset 0 1px 0 var(--rim), 0 12px 34px rgba(0, 0, 0, 0.84);
+    }}
+  }}
+  h1 {{ margin: 0 0 8px; font-size: 18px; font-weight: 600; color: var(--ink-strong); }}
+  .detail {{ margin: 0 0 20px; font-size: 13px; line-height: 1.55; color: var(--sub); word-break: break-word; }}
+  .retry-btn {{
     appearance: none; border: 0; border-radius: 8px;
-    background: #1868C4; color: #FFFFFF; font-size: 13px; font-weight: 560;
+    background: var(--accent); color: #FFFFFF; font-size: 13px; font-weight: 560;
     height: 36px; padding: 0 20px; cursor: pointer;
   }}
-  button:hover {{ background: #1459AC; }}
-  button:focus-visible {{ outline: 2px solid #1868C4; outline-offset: 2px; }}
-  @media (prefers-color-scheme: dark) {{
-    html, body {{ background: #05070A; color: #EAF0F7; }}
-    .card {{ background: #0B0E13; border-color: rgba(196,226,248,0.08); box-shadow: inset 0 1px 0 rgba(196,226,248,0.14), 0 12px 34px rgba(0,0,0,0.84); }}
-    h1 {{ color: #FFFFFF; }}
-    .detail {{ color: #92A2B4; }}
-    button {{ background: #2474DB; }}
-    button:hover {{ background: #3888F0; }}
-  }}
+  .retry-btn:hover {{ background: var(--accent-hover); }}
+  .retry-btn:focus-visible {{ outline: 2px solid var(--accent-focus); outline-offset: 2px; }}
 </style>
 </head>
 <body>
+  {topbar}
   <div class="card">
     <h1>{safe_title}</h1>
     <p class="detail">{safe_detail}</p>
-    <button type="button" onclick="window.ipc && window.ipc.postMessage(JSON.stringify({{type:'retry'}}))">{}</button>
+    <button type="button" class="retry-btn" onclick="window.ipc && window.ipc.postMessage(JSON.stringify({{type:'retry'}}))">{}</button>
   </div>
+  {FRAMELESS_TOPBAR_SCRIPT}
 </body>
 </html>"#,
-        s.retry
+        escape_html(s.retry)
     )
 }
 
@@ -391,6 +641,9 @@ struct HubState {
     child: Option<Child>,
     loaded: bool,
     job: Option<JobObjectGuard>,
+    session_token: String,
+    has_external_token: bool,
+    shell_owns_hub: bool,
 }
 
 fn kick_hub_bootstrap(
@@ -404,27 +657,43 @@ fn kick_hub_bootstrap(
             return;
         }
 
-        let mut port = {
+        let (mut port, session_token, has_external_token, shell_owns_hub) = {
             let guard = hub_state.lock().unwrap();
-            guard.port
+            (
+                guard.port,
+                guard.session_token.clone(),
+                guard.has_external_token,
+                guard.shell_owns_hub,
+            )
         };
 
         match probe_hub_status_detailed(port) {
             HubProbeResult::Ready(probe) => {
-                {
-                    let mut guard = hub_state.lock().unwrap();
-                    guard.loaded = true;
+                if should_reclaim_existing_hub(
+                    probe.auth_required,
+                    has_external_token,
+                    shell_owns_hub,
+                ) {
+                    log_shell(&format!(
+                        "pre-existing Hi0 Hub on port {port} requires session auth not owned by this shell; reclaiming port"
+                    ));
+                    terminate_stale_hub_on_port(port);
+                } else {
+                    {
+                        let mut guard = hub_state.lock().unwrap();
+                        guard.loaded = true;
+                    }
+                    let url = build_hub_auth_url("127.0.0.1", port, &session_token);
+                    log_shell(&format!(
+                        "hub ready port={port} needs_onboarding={}",
+                        probe.needs_onboarding
+                    ));
+                    let _ = proxy.send_event(UserEvent::HubReady {
+                        url,
+                        needs_onboarding: probe.needs_onboarding,
+                    });
+                    return;
                 }
-                let url = format!("http://127.0.0.1:{port}");
-                log_shell(&format!(
-                    "hub ready url={url} needs_onboarding={}",
-                    probe.needs_onboarding
-                ));
-                let _ = proxy.send_event(UserEvent::HubReady {
-                    url,
-                    needs_onboarding: probe.needs_onboarding,
-                });
-                return;
             }
             HubProbeResult::StaleVersion { found_version } => {
                 log_shell(&format!(
@@ -437,66 +706,65 @@ fn kick_hub_bootstrap(
             HubProbeResult::NotHi0 => {}
         }
 
-        if true {
-            if !is_local_port_available(port) {
-                if let Some(free) = pick_free_local_port() {
-                    log_shell(&format!(
-                        "port {port} occupied by non-Hi0 service; switching to {free}"
-                    ));
-                    port = free;
-                    let mut guard = hub_state.lock().unwrap();
-                    guard.port = port;
-                }
-            }
-
-            let mut needs_spawn = true;
-            {
+        if !is_local_port_available(port) {
+            if let Some(free) = pick_free_local_port() {
+                log_shell(&format!(
+                    "port {port} occupied; switching to free local port {free}"
+                ));
+                port = free;
                 let mut guard = hub_state.lock().unwrap();
-                if let Some(ref mut ch) = guard.child {
-                    if let Ok(None) = ch.try_wait() {
-                        needs_spawn = false;
-                    }
+                guard.port = port;
+            }
+        }
+
+        let mut needs_spawn = true;
+        {
+            let mut guard = hub_state.lock().unwrap();
+            if let Some(ref mut ch) = guard.child {
+                if let Ok(None) = ch.try_wait() {
+                    needs_spawn = false;
                 }
             }
+        }
 
-            if needs_spawn {
-                let Some(rt) = resolve_runtime_paths() else {
-                    log_shell("runtime or node.exe missing");
-                    let loc = *locale_ref.lock().unwrap();
-                    let (title, detail) = if loc.starts_with("en") {
-                        (
-                            "Hi0 Runtime Missing".to_string(),
-                            "The bundled Hi0 runtime or Node.js (>=22.12) executable could not be found. Reinstall Hi0 and click Retry.".to_string(),
-                        )
-                    } else {
-                        (
-                            "未找到 Hi0 本地运行组件".to_string(),
-                            "未检测到内置运行组件或 Node.js（>=22.12）。请重新安装完整版 Hi0 后点击重试。".to_string(),
-                        )
-                    };
-                    let _ = proxy.send_event(UserEvent::ShowStartupError { title, detail });
-                    return;
+        if needs_spawn {
+            let Some(rt) = resolve_runtime_paths() else {
+                log_shell("runtime or node.exe missing");
+                let loc = *locale_ref.lock().unwrap();
+                let (title, detail) = if loc.starts_with("en") {
+                    (
+                        "Hi0 Runtime Missing".to_string(),
+                        "The bundled Hi0 runtime or Node.js (>=22.12) executable could not be found. Reinstall Hi0 and click Retry.".to_string(),
+                    )
+                } else {
+                    (
+                        "未找到 Hi0 本地运行组件".to_string(),
+                        "未检测到内置运行组件或 Node.js（>=22.12）。请重新安装完整版 Hi0 后点击重试。".to_string(),
+                    )
                 };
+                let _ = proxy.send_event(UserEvent::ShowStartupError { title, detail });
+                return;
+            };
 
-                let mut guard = hub_state.lock().unwrap();
-                match spawn_hub_process(&rt, port, &guard.job) {
-                    Ok(child) => {
-                        guard.child = Some(child);
-                    }
-                    Err(err) => {
-                        log_shell(&format!("failed to start hi0-hub: {err}"));
-                        let loc = *locale_ref.lock().unwrap();
-                        let title = if loc.starts_with("en") {
-                            "Failed to Launch Hi0".to_string()
-                        } else {
-                            "无法启动 Hi0 服务".to_string()
-                        };
-                        let _ = proxy.send_event(UserEvent::ShowStartupError {
-                            title,
-                            detail: err.to_string(),
-                        });
-                        return;
-                    }
+            let mut guard = hub_state.lock().unwrap();
+            match spawn_hub_process(&rt, port, &guard.session_token, &guard.job) {
+                Ok(child) => {
+                    guard.child = Some(child);
+                    guard.shell_owns_hub = true;
+                }
+                Err(err) => {
+                    log_shell(&format!("failed to start hi0-hub: {err}"));
+                    let loc = *locale_ref.lock().unwrap();
+                    let title = if loc.starts_with("en") {
+                        "Failed to Launch Hi0".to_string()
+                    } else {
+                        "无法启动 Hi0 服务".to_string()
+                    };
+                    let _ = proxy.send_event(UserEvent::ShowStartupError {
+                        title,
+                        detail: err.to_string(),
+                    });
+                    return;
                 }
             }
         }
@@ -510,9 +778,9 @@ fn kick_hub_bootstrap(
                     let mut guard = hub_state.lock().unwrap();
                     guard.loaded = true;
                 }
-                let url = format!("http://127.0.0.1:{port}");
+                let url = build_hub_auth_url("127.0.0.1", port, &session_token);
                 log_shell(&format!(
-                    "hub ready url={url} needs_onboarding={}",
+                    "hub ready port={port} needs_onboarding={}",
                     probe.needs_onboarding
                 ));
                 let _ = proxy.send_event(UserEvent::HubReady {
@@ -555,6 +823,7 @@ fn shutdown_hub(hub_state: &Arc<Mutex<HubState>>) {
         let _ = child.kill();
         let _ = child.wait();
     }
+    guard.shell_owns_hub = false;
     // Dropping JobObjectGuard guarantees no descendant node processes survive
     guard.job = None;
 }
@@ -579,17 +848,24 @@ fn main() {
     let initial_locale = ShellStrings::normalize_locale(Some(&detect_system_locale()));
     let locale_ref = Arc::new(Mutex::new(initial_locale));
     let terminating = Arc::new(AtomicBool::new(false));
+    let hide_unload = HideUnloadScheduler::new();
 
     let preferred_port: u16 = env::var("HI0_HUB_PORT")
         .ok()
         .and_then(|v| v.trim().parse::<u16>().ok())
         .unwrap_or(17700);
 
+    let (session_token, has_external_token) =
+        resolve_hub_session_token(env::var("HI0_HUB_SESSION_TOKEN").ok().as_deref());
+
     let hub_state = Arc::new(Mutex::new(HubState {
         port: preferred_port,
         child: None,
         loaded: false,
         job: JobObjectGuard::new(),
+        session_token,
+        has_external_token,
+        shell_owns_hub: false,
     }));
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -766,28 +1042,47 @@ fn main() {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                // Hide to system tray and release hidden WebView2 display stream (mirrors macOS app behavior)
+                // Hide to system tray with 60s grace window before unloading hidden WebView (D13)
                 user_hid_window = true;
                 window.set_visible(false);
                 is_window_visible = false;
                 if webview_loaded_hub {
-                    webview_loaded_hub = false;
-                    let _ = webview.load_url("about:blank");
+                    hide_unload.schedule(
+                        proxy.clone(),
+                        Arc::clone(&terminating),
+                        HIDE_UNLOAD_GRACE,
+                    );
                 }
                 let loc = *locale_ref.lock().unwrap();
                 item_toggle.set_text(ShellStrings::for_locale(loc).open_space);
             }
             Event::WindowEvent {
+                event: WindowEvent::Resized(_),
+                ..
+            } => {
+                let loc = *locale_ref.lock().unwrap();
+                let s = ShellStrings::for_locale(loc);
+                item_toggle.set_text(if should_label_hide(is_window_visible, window.is_minimized()) {
+                    s.hide_window
+                } else {
+                    s.open_space
+                });
+            }
+            Event::WindowEvent {
                 event: WindowEvent::Focused(true),
                 ..
             } => {
-                // Handles second-instance Win32 ShowWindow wake-ups when hidden in the tray
-                if !is_window_visible {
-                    user_hid_window = false;
-                    is_window_visible = true;
-                    let loc = *locale_ref.lock().unwrap();
-                    item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
-                }
+                // Cancel any pending hide-unload timer and restore if awakened from tray/minimize
+                hide_unload.cancel();
+                user_hid_window = false;
+                is_window_visible = true;
+                let loc = *locale_ref.lock().unwrap();
+                let s = ShellStrings::for_locale(loc);
+                item_toggle.set_text(if should_label_hide(is_window_visible, window.is_minimized()) {
+                    s.hide_window
+                } else {
+                    s.open_space
+                });
                 if !webview_loaded_hub {
                     if let Some(ref url) = hub_url {
                         webview_loaded_hub = true;
@@ -796,6 +1091,20 @@ fn main() {
                 }
             }
             Event::UserEvent(user_event) => match user_event {
+                UserEvent::UnloadHiddenWebView { generation } => {
+                    if !terminating.load(Ordering::SeqCst)
+                        && hide_unload.should_execute(
+                            generation,
+                            is_window_visible,
+                            user_hid_window,
+                            webview_loaded_hub,
+                        )
+                    {
+                        webview_loaded_hub = false;
+                        let _ = webview.load_url("about:blank");
+                        log_shell("unloaded hidden WebView after 60s grace window");
+                    }
+                }
                 UserEvent::HubReady {
                     url,
                     needs_onboarding,
@@ -806,9 +1115,10 @@ fn main() {
                     let port = hub_state.lock().unwrap().port;
                     item_runtime.set_text(format!("{} · :{port}", s.runtime_running));
                     if is_window_visible || (!user_hid_window && (needs_onboarding || show_window_on_launch)) {
+                        hide_unload.cancel();
                         webview_loaded_hub = true;
                         let _ = webview.load_url(&url);
-                        if !is_window_visible {
+                        if !is_window_visible || window.is_minimized() {
                             window.set_minimized(false);
                             window.set_visible(true);
                             window.set_focus();
@@ -818,6 +1128,7 @@ fn main() {
                     }
                 }
                 UserEvent::ShowStartupError { title, detail } => {
+                    hide_unload.cancel();
                     hub_state.lock().unwrap().loaded = false;
                     webview_loaded_hub = false;
                     hub_url = None;
@@ -849,14 +1160,19 @@ fn main() {
                     }
                     IpcMessage::Minimize => {
                         window.set_minimized(true);
+                        let loc = *locale_ref.lock().unwrap();
+                        item_toggle.set_text(ShellStrings::for_locale(loc).open_space);
                     }
                     IpcMessage::Close => {
                         user_hid_window = true;
                         window.set_visible(false);
                         is_window_visible = false;
                         if webview_loaded_hub {
-                            webview_loaded_hub = false;
-                            let _ = webview.load_url("about:blank");
+                            hide_unload.schedule(
+                                proxy.clone(),
+                                Arc::clone(&terminating),
+                                HIDE_UNLOAD_GRACE,
+                            );
                         }
                         let loc = *locale_ref.lock().unwrap();
                         item_toggle.set_text(ShellStrings::for_locale(loc).open_space);
@@ -883,11 +1199,13 @@ fn main() {
                                 let g = hub_state.lock().unwrap();
                                 (g.loaded, g.port)
                             };
-                            item_toggle.set_text(if is_window_visible {
-                                s.hide_window
-                            } else {
-                                s.open_space
-                            });
+                            item_toggle.set_text(
+                                if should_label_hide(is_window_visible, window.is_minimized()) {
+                                    s.hide_window
+                                } else {
+                                    s.open_space
+                                },
+                            );
                             item_runtime.set_text(if loaded {
                                 format!("{} · :{port}", s.runtime_running)
                             } else {
@@ -910,7 +1228,14 @@ fn main() {
                             let _ = is_dark;
                         }
                     }
+                    IpcMessage::RequestAttention => {
+                        #[cfg(windows)]
+                        {
+                            request_window_attention(window.hwnd());
+                        }
+                    }
                     IpcMessage::Retry => {
+                        hide_unload.cancel();
                         hub_state.lock().unwrap().loaded = false;
                         webview_loaded_hub = false;
                         hub_url = None;
@@ -926,6 +1251,7 @@ fn main() {
                     IpcMessage::QuitForUpdate => {
                         log_shell("quitting for in-app update");
                         terminating.store(true, Ordering::SeqCst);
+                        hide_unload.cancel();
                         let pending_script = consume_pending_update_script();
                         shutdown_hub(&hub_state);
                         if let Some(script_path) = pending_script {
@@ -947,6 +1273,7 @@ fn main() {
                     }
                 },
                 UserEvent::TrayClick => {
+                    hide_unload.cancel();
                     user_hid_window = false;
                     let loc = *locale_ref.lock().unwrap();
                     if !webview_loaded_hub {
@@ -966,15 +1293,21 @@ fn main() {
                 UserEvent::TrayMenu(id) => match id.as_str() {
                     "toggle" => {
                         let loc = *locale_ref.lock().unwrap();
-                        if is_window_visible {
+                        let s = ShellStrings::for_locale(loc);
+                        if should_label_hide(is_window_visible, window.is_minimized()) {
                             user_hid_window = true;
                             window.set_visible(false);
                             is_window_visible = false;
                             if webview_loaded_hub {
-                                webview_loaded_hub = false;
-                                let _ = webview.load_url("about:blank");
+                                hide_unload.schedule(
+                                    proxy.clone(),
+                                    Arc::clone(&terminating),
+                                    HIDE_UNLOAD_GRACE,
+                                );
                             }
+                            item_toggle.set_text(s.open_space);
                         } else {
+                            hide_unload.cancel();
                             user_hid_window = false;
                             if !webview_loaded_hub {
                                 if let Some(ref url) = hub_url {
@@ -988,32 +1321,41 @@ fn main() {
                             window.set_visible(true);
                             window.set_focus();
                             is_window_visible = true;
+                            item_toggle.set_text(s.hide_window);
                         }
-                        let s = ShellStrings::for_locale(loc);
-                        item_toggle.set_text(if is_window_visible {
-                            s.hide_window
-                        } else {
-                            s.open_space
-                        });
                     }
                     "browser" => {
-                        let port = hub_state.lock().unwrap().port;
-                        open_url_in_browser(&format!("http://127.0.0.1:{port}"));
+                        let (port, token) = {
+                            let g = hub_state.lock().unwrap();
+                            (g.port, g.session_token.clone())
+                        };
+                        open_url_in_browser(&build_hub_auth_url("127.0.0.1", port, &token));
                     }
                     "logs" => {
                         open_logs_folder();
                     }
                     "reload" => {
-                        let (loaded, port) = {
+                        hide_unload.cancel();
+                        user_hid_window = false;
+                        let loc = *locale_ref.lock().unwrap();
+                        let s = ShellStrings::for_locale(loc);
+                        let (loaded, port, token) = {
                             let g = hub_state.lock().unwrap();
-                            (g.loaded, g.port)
+                            (g.loaded, g.port, g.session_token.clone())
                         };
+                        // Mirror macOS reloadPage(): reveal window if hidden/minimized instead of loading invisibly
+                        window.set_minimized(false);
+                        window.set_visible(true);
+                        window.set_focus();
+                        is_window_visible = true;
+                        item_toggle.set_text(s.hide_window);
                         if loaded {
-                            let target = format!("http://127.0.0.1:{port}");
+                            let target = build_hub_auth_url("127.0.0.1", port, &token);
                             hub_url = Some(target.clone());
                             webview_loaded_hub = true;
                             let _ = webview.load_url(&target);
                         } else {
+                            let _ = webview.load_html(&boot_html(loc));
                             kick_hub_bootstrap(
                                 proxy.clone(),
                                 Arc::clone(&hub_state),
@@ -1025,6 +1367,7 @@ fn main() {
                     "quit" => {
                         log_shell("quitting Hi0 via tray");
                         terminating.store(true, Ordering::SeqCst);
+                        hide_unload.cancel();
                         shutdown_hub(&hub_state);
                         *control_flow = ControlFlow::Exit;
                     }
@@ -1033,6 +1376,7 @@ fn main() {
             },
             Event::LoopDestroyed => {
                 terminating.store(true, Ordering::SeqCst);
+                hide_unload.cancel();
                 shutdown_hub(&hub_state);
             }
             _ => {}
@@ -1043,11 +1387,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        boot_html, classify_main_frame_navigation, is_trusted_ipc_sender_uri,
-        should_show_window_on_launch, startup_error_html, MainFrameNavPolicy,
+        boot_html, classify_main_frame_navigation, is_trusted_ipc_sender_uri, should_label_hide,
+        should_reclaim_existing_hub, should_show_window_on_launch, startup_error_html,
+        HideUnloadScheduler, MainFrameNavPolicy, HIDE_UNLOAD_GRACE, NATIVE_BRIDGE_INIT_SCRIPT,
     };
     use crate::runtime::{
-        build_terminate_stale_hub_ps_script, classify_hub_status_probe, parse_hub_status_probe,
+        build_hub_auth_url, build_terminate_stale_hub_ps_script, classify_hub_status_probe,
+        generate_hub_session_token, parse_hub_status_probe, resolve_hub_session_token,
         validate_pending_update_handoff, HubProbeResult, HubStatusProbe,
     };
 
@@ -1098,11 +1444,12 @@ mod tests {
         ));
 
         // Ready + initialized -> stay quiet in tray
-        let steady = r#"{"ok":true,"appVersion":"0.3.0","control":{"state":"AGENT_CONTROL"},"bootstrap":{"ready":true,"phase":"ready"}}"#;
+        let steady = r#"{"ok":true,"appVersion":"0.3.0","authRequired":true,"control":{"state":"AGENT_CONTROL"},"bootstrap":{"ready":true,"phase":"ready"}}"#;
         assert_eq!(
             parse_hub_status_probe(steady, "0.3.0", false),
             Some(HubStatusProbe {
-                needs_onboarding: false
+                needs_onboarding: false,
+                auth_required: true,
             })
         );
         // Transient checking phase after initialized -> stay quiet in tray
@@ -1110,14 +1457,16 @@ mod tests {
         assert_eq!(
             parse_hub_status_probe(checking, "0.3.0", false),
             Some(HubStatusProbe {
-                needs_onboarding: false
+                needs_onboarding: false,
+                auth_required: false,
             })
         );
         // First-run uninitialized (no space.json yet) -> auto-show onboarding window
         assert_eq!(
             parse_hub_status_probe(checking, "0.3.0", true),
             Some(HubStatusProbe {
-                needs_onboarding: true
+                needs_onboarding: true,
+                auth_required: false,
             })
         );
         // Missing WSL 2 / downloading / error -> auto-show onboarding window
@@ -1125,7 +1474,8 @@ mod tests {
         assert_eq!(
             parse_hub_status_probe(need_wsl, "0.3.0", false),
             Some(HubStatusProbe {
-                needs_onboarding: true
+                needs_onboarding: true,
+                auth_required: false,
             })
         );
         // Version mismatch -> reject stale Hub from previous version
@@ -1146,12 +1496,63 @@ mod tests {
         assert_eq!(
             classify_hub_status_probe(uninit, "0.3.0", false),
             HubProbeResult::Ready(HubStatusProbe {
-                needs_onboarding: true
+                needs_onboarding: true,
+                auth_required: false,
             })
         );
         let stale_script = build_terminate_stale_hub_ps_script(17700);
         assert!(stale_script.contains("17700"));
         assert!(stale_script.contains("wland-hub"));
+    }
+
+    #[test]
+    fn enforces_hub_session_auth_token_generation_and_handoff() {
+        let tok1 = generate_hub_session_token();
+        let tok2 = generate_hub_session_token();
+        assert_eq!(tok1.len(), 64);
+        assert_eq!(tok2.len(), 64);
+        assert_ne!(tok1, tok2);
+        assert!(tok1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+        let (ext, from_env) = resolve_hub_session_token(Some("  deadbeef  "));
+        assert_eq!(ext, "deadbeef");
+        assert!(from_env);
+
+        let (gen, from_env) = resolve_hub_session_token(Some("   "));
+        assert_eq!(gen.len(), 64);
+        assert!(!from_env);
+
+        let url = build_hub_auth_url("127.0.0.1", 17700, &tok1);
+        assert_eq!(url, format!("http://127.0.0.1:17700/?sessionToken={tok1}"));
+        assert_eq!(
+            classify_main_frame_navigation(&url, 17700, true),
+            MainFrameNavPolicy::Allow
+        );
+
+        // Must reclaim an already-running Hub when it requires auth and we do not own the token
+        assert!(should_reclaim_existing_hub(true, false, false));
+        assert!(!should_reclaim_existing_hub(true, true, false));
+        assert!(!should_reclaim_existing_hub(true, false, true));
+        assert!(!should_reclaim_existing_hub(false, false, false));
+    }
+
+    #[test]
+    fn implements_60s_hide_unload_grace_cancellation_and_minimized_toggle() {
+        assert_eq!(HIDE_UNLOAD_GRACE.as_secs(), 60);
+        let sched = HideUnloadScheduler::new();
+        let g1 = sched.cancel();
+        assert!(sched.should_execute(g1, false, true, true));
+        // Reopening within grace cancels generation g1
+        let g2 = sched.cancel();
+        assert_ne!(g1, g2);
+        assert!(!sched.should_execute(g1, false, true, true));
+        assert!(!sched.should_execute(g2, true, false, true));
+        assert!(sched.should_execute(g2, false, true, true));
+
+        // Minimized window must show "Open" label rather than "Hide"
+        assert!(should_label_hide(true, false));
+        assert!(!should_label_hide(true, true));
+        assert!(!should_label_hide(false, false));
     }
 
     #[test]
@@ -1223,6 +1624,8 @@ mod tests {
 
         assert!(is_trusted_ipc_sender_uri("http://127.0.0.1:17700/", 17700, true));
         assert!(is_trusted_ipc_sender_uri("http://localhost:17700/design-system?x=1", 17700, true));
+        assert!(is_trusted_ipc_sender_uri("http://hi0.localhost:17700/", 17700, true));
+        assert!(!is_trusted_ipc_sender_uri("http://hi0.localhost:17700/api/status", 17700, true));
         assert!(!is_trusted_ipc_sender_uri("http://127.0.0.1:19999/", 17700, true));
         assert!(!is_trusted_ipc_sender_uri("https://evil.example/", 17700, true));
         assert!(!is_trusted_ipc_sender_uri(
@@ -1268,6 +1671,18 @@ mod tests {
             MainFrameNavPolicy::Allow
         );
         assert_eq!(
+            classify_main_frame_navigation("http://hi0.localhost:18123/", 18123, true),
+            MainFrameNavPolicy::Allow
+        );
+        assert_eq!(
+            classify_main_frame_navigation(
+                "http://hi0.localhost:18123/api/status",
+                18123,
+                true
+            ),
+            MainFrameNavPolicy::OpenExternal
+        );
+        assert_eq!(
             classify_main_frame_navigation(
                 "http://127.0.0.1:18123/api/mcp-app-proxy/frame/tok/index.html",
                 18123,
@@ -1302,13 +1717,28 @@ mod tests {
     }
 
     #[test]
-    fn boot_and_error_surfaces_use_cloud_and_abyss_tokens() {
+    fn boot_and_error_surfaces_use_cloud_abyss_tokens_and_frameless_controls() {
         let boot = boot_html("zh-Hans");
         assert!(boot.contains("#F9F9FA") && boot.contains("#05070A"));
         assert!(!boot.contains("#000000"));
+        assert!(!boot.contains("backdrop-filter"));
+        assert!(boot.contains("Hi0 Computer"));
+        assert!(boot.contains("hi0-shell-topbar"));
+        assert!(boot.contains("hi0-win-min"));
+        assert!(boot.contains("hi0-win-close"));
+        assert!(boot.contains("正在启动本地服务"));
 
         let err = startup_error_html("en", "Err", "Detail");
         assert!(err.contains("#F9F9FA") && err.contains("#0B0E13"));
         assert!(!err.contains("#F2F5F9") && !err.contains("#0F1A26"));
+        assert!(err.contains("hi0-shell-topbar"));
+        assert!(err.contains("hi0-win-min"));
+        assert!(err.contains("hi0-win-close"));
+
+        // Bridge parity assertions
+        assert!(NATIVE_BRIDGE_INIT_SCRIPT.contains("platform: 'windows'"));
+        assert!(NATIVE_BRIDGE_INIT_SCRIPT.contains("requestAttention:"));
+        assert!(NATIVE_BRIDGE_INIT_SCRIPT.contains("minimizeWindow:"));
+        assert!(NATIVE_BRIDGE_INIT_SCRIPT.contains("closeWindow:"));
     }
 }

@@ -7,6 +7,7 @@ private struct ShellStrings {
     let hideWindow: String
     let runtimeRunning: String
     let runtimeStarting: String
+    let bootStarting: String
     let openInBrowser: String
     let reload: String
     let quitHi0: String
@@ -26,6 +27,7 @@ private struct ShellStrings {
                 hideWindow: "隐藏 Hi0 窗口",
                 runtimeRunning: "后台运行中",
                 runtimeStarting: "正在启动后台服务…",
+                bootStarting: "正在启动本地服务…",
                 openInBrowser: "在浏览器中打开",
                 reload: "重新加载",
                 quitHi0: "退出 Hi0 Computer",
@@ -43,6 +45,7 @@ private struct ShellStrings {
                 hideWindow: "Hide Hi0 Window",
                 runtimeRunning: "Running in Background",
                 runtimeStarting: "Starting Background Service…",
+                bootStarting: "Starting local service…",
                 openInBrowser: "Open in Browser",
                 reload: "Reload",
                 quitHi0: "Quit Hi0 Computer",
@@ -66,6 +69,10 @@ private struct ShellStrings {
     }
 }
 
+private let hi0MarkSVG = #"""
+<svg xmlns="http://www.w3.org/2000/svg" width="38" height="38" viewBox="132 132 760 760" fill="none" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M 452.5 184.1 A 27.0 27.0 0 0 1 472.4 181.9 L 753.9 259.7 A 26.0 26.0 0 0 1 773.0 284.8 L 773.0 304.6 A 6.0 6.0 0 0 0 777.2 310.3 L 800.0 317.6 A 20.0 20.0 0 0 1 814.0 336.6 L 814.0 524.6 A 22.0 22.0 0 0 1 804.7 542.6 L 772.1 565.5 A 5.0 5.0 0 0 0 770.0 569.6 L 770.0 573.3 A 5.0 5.0 0 0 0 773.6 578.1 L 799.7 585.8 A 20.0 20.0 0 0 1 814.0 604.9 L 814.0 664.4 A 22.0 22.0 0 0 1 804.4 682.5 L 576.2 838.0 A 26.0 26.0 0 0 1 554.1 841.4 L 227.1 743.1 A 24.0 24.0 0 0 1 210.0 720.2 L 210.0 695.0 A 22.0 22.0 0 0 1 216.3 679.6 L 296.7 597.4 A 22.0 22.0 0 0 1 316.6 591.2 L 351.1 597.9 A 5.0 5.0 0 0 0 357.0 592.9 L 357.0 584.7 A 5.0 5.0 0 0 0 353.5 579.9 L 320.5 569.5 A 25.0 25.0 0 0 1 303.0 545.7 L 303.0 278.4 A 24.0 24.0 0 0 1 315.7 257.2 Z M 374.5 322.8 C 420.2 328.0 526.8 360.0 572.5 382.2 C 589.9 387.4 600.5 401.2 600.5 418.6 C 606.0 453.7 606.0 542.8 600.5 574.6 C 600.5 592.0 589.9 599.4 572.5 594.2 C 526.8 589.0 420.2 557.0 374.5 534.8 C 357.1 529.6 346.5 515.8 346.5 498.4 C 341.0 463.3 341.0 374.2 346.5 342.4 C 346.5 325.0 357.1 317.6 374.5 322.8 Z M 318.3 689.3 A 7.5 7.5 0 0 1 325.9 687.3 L 465.1 729.1 A 6.6 6.6 0 0 1 467.9 740.0 L 462.2 745.9 A 7.5 7.5 0 0 1 454.6 747.9 L 315.4 706.1 A 6.6 6.6 0 0 1 312.6 695.2 Z M 559.2 694.9 A 5.5 5.5 0 0 1 564.7 693.5 L 586.8 700.1 A 5.5 5.5 0 0 1 589.2 709.2 L 576.8 721.9 A 5.5 5.5 0 0 1 571.3 723.3 L 549.2 716.7 A 5.5 5.5 0 0 1 546.8 707.6 Z M 432.0 425.8 L 432.0 464.8 C 432.0 475.2 423.5 481.2 413.0 478.1 C 402.5 474.9 394.0 463.8 394.0 453.3 L 394.0 414.3 C 394.0 403.9 402.5 397.9 413.0 401.1 C 423.5 404.2 432.0 415.3 432.0 425.8 Z M 544.5 459.5 L 544.5 498.5 C 544.5 509.0 536.0 514.9 525.5 511.8 C 515.0 508.7 506.5 497.6 506.5 487.1 L 506.5 448.1 C 506.5 437.6 515.0 431.7 525.5 434.8 C 536.0 437.9 544.5 449.0 544.5 459.5 Z" /></svg>
+"""#
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     private var window: NSWindow!
     private var webView: WKWebView!
@@ -79,14 +86,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var statusQuitItem: NSMenuItem?
     private var hubPort: Int = Int(ProcessInfo.processInfo.environment["HI0_HUB_PORT"] ?? "") ?? 17700
     private var hubURL: URL { URL(string: "http://127.0.0.1:\(hubPort)")! }
-    private var hubBrowserURL: URL { URL(string: "http://hi0.localhost:\(hubPort)")! }
+    private var hubAuthURL: URL {
+        URL(string: "http://127.0.0.1:\(hubPort)/?sessionToken=\(hubSessionToken)") ?? hubURL
+    }
+    private var hubBrowserAuthURL: URL {
+        URL(string: "http://127.0.0.1:\(hubPort)/?sessionToken=\(hubSessionToken)") ?? hubURL
+    }
+    private let hubSessionToken: String
+    private let hasExternalSessionToken: Bool
+    private var shellOwnsHub = false
     private var hubReady = false
     private var webViewLoadedHub = false
     private var loadingStarted = false
     private var hubRestartAttempts = 0
     private var isTerminating = false
     private var userHidWindow = false
+    private var hideUnloadWorkItem: DispatchWorkItem?
+    private let hideUnloadGraceSeconds: TimeInterval = 60.0
     private var currentLocale: String = ShellStrings.normalizeLocale(Locale.preferredLanguages.first)
+
+    override init() {
+        if let envToken = ProcessInfo.processInfo.environment["HI0_HUB_SESSION_TOKEN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !envToken.isEmpty {
+            self.hubSessionToken = envToken
+            self.hasExternalSessionToken = true
+        } else {
+            self.hubSessionToken = AppDelegate.generateHubSessionToken()
+            self.hasExternalSessionToken = false
+        }
+        super.init()
+    }
+
+    static func generateHubSessionToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        arc4random_buf(&bytes, bytes.count)
+        let hexChars: [Character] = Array("0123456789abcdef")
+        var out = String()
+        out.reserveCapacity(64)
+        for byte in bytes {
+            out.append(hexChars[Int(byte >> 4)])
+            out.append(hexChars[Int(byte & 0x0f)])
+        }
+        return out
+    }
 
     static func resolveShowWindowOnLaunch(
         arguments: [String] = CommandLine.arguments,
@@ -122,10 +165,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         setupStatusItem()
 
         let config = WKWebViewConfiguration()
+        #if DEBUG
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        #else
+        config.preferences.setValue(false, forKey: "developerExtrasEnabled")
+        #endif
 
         let bridgeScript = """
         (function() {
+          if (window !== window.top) return;
           function send(kind, msg) {
             try {
               window.webkit.messageHandlers.hi0Log.postMessage(kind + ': ' + String(msg));
@@ -146,6 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         """
         let nativeBridgeScript = """
         (function() {
+          if (window !== window.top) return;
           var nextId = 1;
           var pending = Object.create(null);
           window.__hi0ResolvePickFolder = function(id, path) {
@@ -162,11 +211,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
           };
           window.hi0Native = {
             isDesktopShell: true,
+            platform: 'macos',
             startWindowDrag: function() {
               try { window.webkit.messageHandlers.hi0WindowDrag.postMessage('drag'); } catch (_) {}
             },
             toggleWindowZoom: function() {
               try { window.webkit.messageHandlers.hi0WindowDrag.postMessage('zoom'); } catch (_) {}
+            },
+            minimizeWindow: function() {
+              try { window.webkit.messageHandlers.hi0WindowDrag.postMessage('minimize'); } catch (_) {}
+            },
+            closeWindow: function() {
+              try { window.webkit.messageHandlers.hi0WindowDrag.postMessage('close'); } catch (_) {}
             },
             pickFolder: function() {
               return new Promise(function(resolve, reject) {
@@ -280,6 +336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationWillTerminate(_ notification: Notification) {
         logShell("applicationWillTerminate")
         isTerminating = true
+        cancelPendingHideUnload()
         if let pipe = hubStdinPipe {
             try? pipe.fileHandleForWriting.close()
             hubStdinPipe = nil
@@ -302,18 +359,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         host == "127.0.0.1" || host == "localhost" || host == "hi0.localhost"
     }
 
-    private func isTrustedHubOrigin(_ origin: WKSecurityOrigin) -> Bool {
-        let host = origin.host.lowercased()
-        let proto = origin.protocol.lowercased()
-        if proto == "http" && isLocalHubHost(host) && origin.port == hubPort {
+    private func percentDecodePath(_ raw: String) -> String? {
+        let bytes = Array(raw.utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        var i = 0
+        func hexVal(_ b: UInt8) -> UInt8? {
+            switch b {
+            case 48...57: return b - 48       // 0-9
+            case 65...70: return b - 65 + 10  // A-F
+            case 97...102: return b - 97 + 10 // a-f
+            default: return nil
+            }
+        }
+        while i < bytes.count {
+            if bytes[i] == 37 { // '%'
+                guard i + 2 < bytes.count,
+                      let hi = hexVal(bytes[i + 1]),
+                      let lo = hexVal(bytes[i + 2]) else {
+                    return nil
+                }
+                let decoded = (hi << 4) | lo
+                if decoded == 0 { return nil }
+                out.append(decoded)
+                i += 3
+            } else {
+                if bytes[i] == 0 { return nil }
+                out.append(bytes[i])
+                i += 1
+            }
+        }
+        return String(bytes: out, encoding: .utf8)
+    }
+
+    /// Mirrors `win-shell`'s `is_untrusted_subframe_hub_path`: rejects `/api/*`, malformed/double
+    /// percent-encoding, and `..` segments so API routes are excluded from trusted shell origins.
+    private func isUntrustedHubApiPath(_ rawPath: String) -> Bool {
+        guard let decodedOnce = percentDecodePath(rawPath) else {
             return true
         }
-        return false
+        if decodedOnce.contains("%") {
+            return true
+        }
+        var segments: [String] = []
+        for seg in decodedOnce.split(whereSeparator: { $0 == "/" || $0 == "\\" }) {
+            let s = String(seg)
+            if s.isEmpty || s == "." { continue }
+            if s == ".." { return true }
+            segments.append(s.lowercased())
+        }
+        return segments.first == "api"
+    }
+
+    private func rawPercentEncodedPath(for url: URL?) -> String {
+        guard let url else { return "/" }
+        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           !comps.percentEncodedPath.isEmpty {
+            return comps.percentEncodedPath
+        }
+        return url.path.isEmpty ? "/" : url.path
+    }
+
+    private func isTrustedHubOrigin(_ origin: WKSecurityOrigin, url: URL?) -> Bool {
+        let host = origin.host.lowercased()
+        let proto = origin.protocol.lowercased()
+        guard proto == "http" && isLocalHubHost(host) && origin.port == hubPort else {
+            return false
+        }
+        if let url, isUntrustedHubApiPath(rawPercentEncodedPath(for: url)) {
+            return false
+        }
+        return true
+    }
+
+    private func isTrustedHubFrame(_ frameInfo: WKFrameInfo) -> Bool {
+        guard frameInfo.isMainFrame else { return false }
+        return isTrustedHubOrigin(frameInfo.securityOrigin, url: frameInfo.request.url)
     }
 
     private func isTrustedBootOrHubFrame(_ frameInfo: WKFrameInfo) -> Bool {
         guard frameInfo.isMainFrame else { return false }
-        if isTrustedHubOrigin(frameInfo.securityOrigin) { return true }
+        if isTrustedHubOrigin(frameInfo.securityOrigin, url: frameInfo.request.url) { return true }
         // Allow built-in boot/retry inline HTML loaded via loadHTMLString(baseURL: nil) before Hub loads
         if !webViewLoadedHub && frameInfo.securityOrigin.host.isEmpty {
             return true
@@ -326,6 +452,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             guard isTrustedBootOrHubFrame(message.frameInfo) else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                self.cancelPendingHideUnload()
                 self.hubRestartAttempts = 0
                 self.hubReady = false
                 self.webViewLoadedHub = false
@@ -342,7 +469,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return
         }
         if message.name == "hi0QuitForUpdate" {
-            guard message.frameInfo.isMainFrame, isTrustedHubOrigin(message.frameInfo.securityOrigin) else { return }
+            guard isTrustedHubFrame(message.frameInfo) else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.logShell("quitForUpdate requested — terminating cleanly for atomic app swap")
@@ -352,7 +479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return
         }
         if message.name == "hi0SetLocale" {
-            guard message.frameInfo.isMainFrame, isTrustedHubOrigin(message.frameInfo.securityOrigin), let raw = message.body as? String else { return }
+            guard isTrustedHubFrame(message.frameInfo), let raw = message.body as? String else { return }
             let next = ShellStrings.normalizeLocale(raw)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.currentLocale != next else { return }
@@ -379,7 +506,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return
         }
         if message.name == "hi0RequestAttention" {
-            guard message.frameInfo.isMainFrame, isTrustedHubOrigin(message.frameInfo.securityOrigin) else { return }
+            guard isTrustedHubFrame(message.frameInfo) else { return }
             DispatchQueue.main.async {
                 if !NSApp.isActive {
                     NSApp.requestUserAttention(.informationalRequest)
@@ -392,16 +519,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let action = message.body as? String ?? "drag"
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                if action == "zoom" {
+                switch action {
+                case "zoom":
                     self.window.performZoom(nil)
-                } else if let event = NSApp.currentEvent {
-                    self.window.performDrag(with: event)
+                case "minimize":
+                    self.window.miniaturize(nil)
+                case "close":
+                    self.hideMainWindow()
+                default:
+                    if let event = NSApp.currentEvent {
+                        self.window.performDrag(with: event)
+                    }
                 }
             }
             return
         }
         if message.name == "hi0PickFolder" {
-            guard message.frameInfo.isMainFrame, isTrustedHubOrigin(message.frameInfo.securityOrigin) else { return }
+            guard isTrustedHubFrame(message.frameInfo) else { return }
             let requestId: String?
             if let dict = message.body as? [String: Any] {
                 if let strId = dict["id"] as? String {
@@ -462,6 +596,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return String(encoded.dropFirst().dropLast())
     }
 
+    private func redactedURLForLog(_ url: URL?) -> String {
+        guard let url else { return "nil" }
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url.scheme ?? "unknown"
+        }
+        comps.query = nil
+        comps.fragment = nil
+        return comps.string ?? url.path
+    }
+
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
@@ -490,7 +634,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
             return
         }
-        // Main-frame navigation MUST remain strictly pinned to local Hi0 Hub origin or built-in about:blank boot page
+        // Main-frame navigation MUST remain strictly pinned to non-/api/* local Hi0 Hub origin or built-in about:blank boot page
         let scheme = url.scheme?.lowercased() ?? ""
         if scheme == "about" {
             decisionHandler(.allow)
@@ -499,20 +643,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let host = url.host?.lowercased() ?? ""
         let port = url.port ?? (scheme == "https" ? 443 : 80)
         if scheme == "http" && isLocalHubHost(host) && port == hubPort {
-            decisionHandler(.allow)
+            if !isUntrustedHubApiPath(rawPercentEncodedPath(for: url)) {
+                decisionHandler(.allow)
+                return
+            }
+            logShell("blocked untrusted Hub /api/* main-frame navigation: \(redactedURLForLog(url).prefix(160))")
+            decisionHandler(.cancel)
             return
         }
         // User-clicked external links open in the system browser rather than inside the privileged WKWebView
         if navigationAction.navigationType == .linkActivated && (scheme == "https" || scheme == "http") {
             NSWorkspace.shared.open(url)
         } else {
-            logShell("blocked untrusted main-frame navigation: \(url.absoluteString.prefix(160))")
+            logShell("blocked untrusted main-frame navigation: \(redactedURLForLog(url).prefix(160))")
         }
         decisionHandler(.cancel)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        logShell("didFinish url=\(webView.url?.absoluteString ?? "nil")")
+        logShell("didFinish url=\(redactedURLForLog(webView.url))")
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -533,7 +682,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
             if self.hubReady {
                 self.webViewLoadedHub = true
-                self.webView.load(URLRequest(url: self.hubURL))
+                self.webView.load(URLRequest(url: self.hubAuthURL))
             } else {
                 self.loadingStarted = false
                 self.ensureHubAndLoad()
@@ -547,9 +696,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
+        guard isTrustedHubFrame(navigationAction.sourceFrame) else {
+            logShell("blocked popup from untrusted or subframe source")
+            return nil
+        }
         if let url = navigationAction.request.url,
            let scheme = url.scheme?.lowercased(),
            scheme == "https" || scheme == "http" {
+            let host = url.host?.lowercased() ?? ""
+            let port = url.port ?? (scheme == "https" ? 443 : 80)
+            if scheme == "http" && isLocalHubHost(host) && port == hubPort
+                && isUntrustedHubApiPath(rawPercentEncodedPath(for: url)) {
+                logShell("blocked popup targeting Hub /api/* path")
+                return nil
+            }
             NSWorkspace.shared.open(url)
         }
         return nil
@@ -561,6 +721,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping ([URL]?) -> Void
     ) {
+        guard isTrustedHubFrame(frame) else {
+            logShell("blocked file open panel from untrusted or subframe source")
+            completionHandler(nil)
+            return
+        }
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = parameters.allowsDirectories
@@ -763,12 +928,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         refreshStatusMenuTitles()
     }
 
+    private func cancelPendingHideUnload() {
+        hideUnloadWorkItem?.cancel()
+        hideUnloadWorkItem = nil
+    }
+
     private func loadHubIntoWindowIfNeeded() {
         if hubReady {
             if !webViewLoadedHub {
                 webViewLoadedHub = true
                 logShell("loading hubURL=\(hubURL.absoluteString)")
-                webView.load(URLRequest(url: hubURL))
+                webView.load(URLRequest(url: hubAuthURL))
             }
         } else {
             showBootPage()
@@ -776,6 +946,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func showMainWindow() {
+        cancelPendingHideUnload()
         userHidWindow = false
         let wasAccessory = NSApp.activationPolicy() != .regular
         if wasAccessory {
@@ -812,9 +983,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let appItem = NSMenuItem()
         mainMenu.addItem(appItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: s.openInBrowser, action: #selector(openInBrowser), keyEquivalent: "o")
-        appMenu.addItem(withTitle: s.reload, action: #selector(reloadPage), keyEquivalent: "r")
-        appMenu.addItem(withTitle: s.hideWindow, action: #selector(hideMainWindow), keyEquivalent: "w")
+
+        // D13: Do NOT hijack Cmd+W / Cmd+R / Cmd+O so in-app Browser tabs & native windows
+        // receive standard shortcuts cleanly; bind shell window actions to modified chords.
+        let browserItem = NSMenuItem(title: s.openInBrowser, action: #selector(openInBrowser), keyEquivalent: "o")
+        browserItem.keyEquivalentModifierMask = [.command, .shift]
+        browserItem.target = self
+        appMenu.addItem(browserItem)
+
+        let reloadItem = NSMenuItem(title: s.reload, action: #selector(reloadPage), keyEquivalent: "r")
+        reloadItem.keyEquivalentModifierMask = [.command, .option]
+        reloadItem.target = self
+        appMenu.addItem(reloadItem)
+
+        let hideItem = NSMenuItem(title: s.hideWindow, action: #selector(hideMainWindow), keyEquivalent: "w")
+        hideItem.keyEquivalentModifierMask = [.command, .shift]
+        hideItem.target = self
+        appMenu.addItem(hideItem)
+
         appMenu.addItem(.separator())
         // Intentionally no Cmd+Q shortcut on the standalone window so dismissing the window never
         // accidentally kills the background Hub / MCP runtime; use explicit Quit menu item instead.
@@ -840,11 +1026,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc private func hideMainWindow() {
         userHidWindow = true
+        cancelPendingHideUnload()
         window.orderOut(nil)
-        // Release hidden WebContent & local-console /ws/display viewer when tucked back into menu bar
+        // D13: Keep hidden WebView warm for a 60s grace window so quick menu-bar toggles never flash
+        // or drop UI state, then unload to about:blank to release idle RAM/GPU once hidden past 60s.
         if webViewLoadedHub {
-            webViewLoadedHub = false
-            webView.load(URLRequest(url: URL(string: "about:blank")!))
+            let work = DispatchWorkItem { [weak self] in
+                guard let self,
+                      !self.isTerminating,
+                      self.userHidWindow,
+                      !self.window.isVisible,
+                      self.webViewLoadedHub else {
+                    return
+                }
+                self.webViewLoadedHub = false
+                self.hideUnloadWorkItem = nil
+                self.webView.load(URLRequest(url: URL(string: "about:blank")!))
+                self.logShell("unloaded hidden WebView after 60s grace window")
+            }
+            hideUnloadWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + hideUnloadGraceSeconds, execute: work)
         }
         if NSApp.activationPolicy() != .accessory {
             NSApp.setActivationPolicy(.accessory)
@@ -854,21 +1055,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc private func quitApplication() {
         isTerminating = true
+        cancelPendingHideUnload()
         NSApp.terminate(nil)
     }
 
     @objc private func openInBrowser() {
-        NSWorkspace.shared.open(hubBrowserURL)
+        NSWorkspace.shared.open(hubBrowserAuthURL)
     }
 
     @objc private func reloadPage() {
+        cancelPendingHideUnload()
         if hubReady {
-            if !window.isVisible {
+            if !window.isVisible || window.isMiniaturized {
                 showMainWindow()
-            } else if webViewLoadedHub {
-                webView.reloadFromOrigin()
             } else {
-                loadHubIntoWindowIfNeeded()
+                webViewLoadedHub = true
+                webView.load(URLRequest(url: hubAuthURL))
             }
         } else {
             loadingStarted = false
@@ -876,20 +1078,116 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    private func escapeHTML(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
     private func showBootPage() {
+        let s = ShellStrings.forLocale(currentLocale)
+        let starting = escapeHTML(s.bootStarting)
         let html = """
         <!doctype html>
         <html lang="\(currentLocale)">
         <head>
         <meta charset="utf-8" />
         <style>
-          html, body { height: 100%; margin: 0; background: #F9F9FA; }
+          *, *::before, *::after { box-sizing: border-box; }
+          :root {
+            color-scheme: light dark;
+            --bg: #F9F9FA;
+            --card: #FFFFFF;
+            --ink-strong: #111318;
+            --ink: #1C1F26;
+            --sub: #525866;
+            --border: rgba(17, 19, 24, 0.085);
+            --rim: rgba(255, 255, 255, 0.92);
+            --accent: #1868C4;
+            --spinner-track: #D8D8DF;
+          }
           @media (prefers-color-scheme: dark) {
-            html, body { background: #05070A; }
+            :root {
+              --bg: #05070A;
+              --card: #0B0E13;
+              --ink-strong: #FFFFFF;
+              --ink: #EAF0F7;
+              --sub: #92A2B4;
+              --border: rgba(196, 226, 248, 0.08);
+              --rim: rgba(196, 226, 248, 0.14);
+              --accent: #3888F0;
+              --spinner-track: #222936;
+            }
+          }
+          html, body {
+            height: 100%; margin: 0; display: grid; place-items: center;
+            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+            background: var(--bg); color: var(--ink);
+            user-select: none; -webkit-user-select: none;
+          }
+          .drag-strip {
+            position: fixed; top: 0; left: 0; right: 0; height: 38px;
+          }
+          .boot {
+            display: flex; flex-direction: column; align-items: center; gap: 14px;
+            text-align: center;
+          }
+          .mark {
+            width: 60px; height: 60px; border-radius: 16px;
+            background: var(--card); border: 1px solid var(--border);
+            box-shadow: inset 0 1px 0 var(--rim), 0 1px 3px rgba(17, 19, 24, 0.04);
+            display: flex; align-items: center; justify-content: center;
+            color: var(--ink-strong);
+          }
+          .title {
+            margin: 0; font-size: 18px; font-weight: 600;
+            letter-spacing: -0.01em; color: var(--ink-strong);
+          }
+          .status {
+            display: inline-flex; align-items: center; gap: 8px;
+            font-size: 13px; color: var(--sub);
+          }
+          .spinner {
+            width: 14px; height: 14px; border-radius: 9999px;
+            border: 2px solid var(--spinner-track);
+            border-top-color: var(--accent);
+            animation: hi0Spin 0.85s linear infinite;
+          }
+          @keyframes hi0Spin { to { transform: rotate(360deg); } }
+          @media (prefers-reduced-motion: reduce) {
+            .spinner { animation: none; border-color: var(--accent); opacity: 0.65; }
           }
         </style>
         </head>
-        <body></body>
+        <body>
+          <div class="drag-strip" id="hi0-drag-strip"></div>
+          <main class="boot" role="status" aria-live="polite">
+            <div class="mark">\(hi0MarkSVG)</div>
+            <h1 class="title">Hi0 Computer</h1>
+            <div class="status">
+              <span class="spinner" aria-hidden="true"></span>
+              <span>\(starting)</span>
+            </div>
+          </main>
+          <script>
+            (function() {
+              var strip = document.getElementById('hi0-drag-strip');
+              if (!strip) return;
+              strip.addEventListener('mousedown', function(e) {
+                if (e.button === 0 && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0WindowDrag) {
+                  window.webkit.messageHandlers.hi0WindowDrag.postMessage('drag');
+                }
+              });
+              strip.addEventListener('dblclick', function() {
+                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0WindowDrag) {
+                  window.webkit.messageHandlers.hi0WindowDrag.postMessage('zoom');
+                }
+              });
+            })();
+          </script>
+        </body>
         </html>
         """
         webView.loadHTMLString(html, baseURL: nil)
@@ -904,6 +1202,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func showStartupErrorPage(title: String, detail: String) {
+        cancelPendingHideUnload()
+        webViewLoadedHub = false
         if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
         }
@@ -911,14 +1211,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         }
-        let safeTitle = title
-            .replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
-        let safeDetail = detail
-            .replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
+        let safeTitle = escapeHTML(title)
+        let safeDetail = escapeHTML(detail)
         let retryLabel = currentLocale.hasPrefix("en") ? "Retry" : "重试启动"
         let html = """
         <!doctype html>
@@ -929,13 +1223,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
           :root { color-scheme: light dark; }
           html, body {
             height: 100%; margin: 0; display: grid; place-items: center;
-            font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
             background: #F9F9FA; color: #1C1F26;
+          }
+          .drag-strip {
+            position: fixed; top: 0; left: 0; right: 0; height: 38px;
           }
           .card {
             max-width: 440px; padding: 24px 28px; border-radius: 16px;
             background: #FFFFFF; border: 1px solid rgba(17,19,24,0.085);
-            text-align: center; box-shadow: 0 3px 8px rgba(17,19,24,0.04), 0 22px 56px rgba(17,19,24,0.068);
+            text-align: center; box-shadow: inset 0 1px 0 rgba(255,255,255,0.92), 0 3px 8px rgba(17,19,24,0.04), 0 22px 56px rgba(17,19,24,0.068);
           }
           h1 { margin: 0 0 8px; font-size: 18px; font-weight: 600; color: #111318; }
           .detail { margin: 0 0 20px; font-size: 13px; line-height: 1.55; color: #525866; word-break: break-word; }
@@ -953,15 +1250,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             .detail { color: #92A2B4; }
             button { background: #2474DB; }
             button:hover { background: #3888F0; }
+            button:focus-visible { outline-color: #58A0F8; }
           }
         </style>
         </head>
         <body>
+          <div class="drag-strip" id="hi0-drag-strip"></div>
           <div class="card">
             <h1>\(safeTitle)</h1>
             <p class="detail">\(safeDetail)</p>
             <button type="button" onclick="window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0Retry && window.webkit.messageHandlers.hi0Retry.postMessage('retry')">\(retryLabel)</button>
           </div>
+          <script>
+            (function() {
+              var strip = document.getElementById('hi0-drag-strip');
+              if (!strip) return;
+              strip.addEventListener('mousedown', function(e) {
+                if (e.button === 0 && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0WindowDrag) {
+                  window.webkit.messageHandlers.hi0WindowDrag.postMessage('drag');
+                }
+              });
+              strip.addEventListener('dblclick', function() {
+                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hi0WindowDrag) {
+                  window.webkit.messageHandlers.hi0WindowDrag.postMessage('zoom');
+                }
+              });
+            })();
+          </script>
         </body>
         </html>
         """
@@ -1094,7 +1409,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private enum HubStatusProbeResult {
-        case ready(needsOnboarding: Bool)
+        case ready(needsOnboarding: Bool, authRequired: Bool)
         case staleVersion(foundVersion: String)
         case unavailable
     }
@@ -1193,31 +1508,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    private func reclaimPortAndStartHub(reason: String) {
+        let targetPort = self.hubPort
+        logShell("\(reason) on port \(targetPort); reclaiming port to launch shell-owned Hub")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            self.terminateStaleHubOnPort(targetPort)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isTerminating else { return }
+                if !self.isLocalPortAvailable(self.hubPort), let freePort = self.pickFreeLocalPort() {
+                    self.logShell("port \(self.hubPort) still occupied after Hub cleanup; switching to \(freePort)")
+                    self.hubPort = freePort
+                }
+                if !self.startHubProcess() {
+                    return
+                }
+                self.waitForHubAndLoad(attemptsRemaining: 80)
+            }
+        }
+    }
+
     private func ensureHubAndLoad() {
         checkStatus { [weak self] probe in
             guard let self else { return }
             switch probe {
-            case .ready:
+            case .ready(_, let authRequired):
+                if authRequired && !self.hasExternalSessionToken && !self.shellOwnsHub {
+                    self.reclaimPortAndStartHub(reason: "pre-existing Hi0 Hub requires session auth not owned by this shell")
+                    return
+                }
                 self.waitForHubAndLoad(attemptsRemaining: 80)
             case .staleVersion(let foundVersion):
                 let expected = self.expectedAppVersion ?? "unknown"
-                let targetPort = self.hubPort
-                self.logShell("stale Hi0 Hub (version=\(foundVersion), expected=\(expected)) holds port \(targetPort); terminating stale Hub to reclaim port")
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    guard let self else { return }
-                    self.terminateStaleHubOnPort(targetPort)
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, !self.isTerminating else { return }
-                        if !self.isLocalPortAvailable(self.hubPort), let freePort = self.pickFreeLocalPort() {
-                            self.logShell("port \(self.hubPort) still occupied after stale Hub cleanup; switching to \(freePort)")
-                            self.hubPort = freePort
-                        }
-                        if !self.startHubProcess() {
-                            return
-                        }
-                        self.waitForHubAndLoad(attemptsRemaining: 80)
-                    }
-                }
+                self.reclaimPortAndStartHub(reason: "stale Hi0 Hub (version=\(foundVersion), expected=\(expected)) holds port")
             case .unavailable:
                 // If default port is occupied by an unrelated non-Hi0 process, pick a free port automatically
                 if !self.isLocalPortAvailable(self.hubPort), let freePort = self.pickFreeLocalPort() {
@@ -1255,6 +1578,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let basePath = env["PATH"] ?? "/usr/bin:/bin"
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + basePath
         env["HI0_HUB_PORT"] = String(hubPort)
+        env["HI0_HUB_SESSION_TOKEN"] = hubSessionToken
         env["HI0_PARENT_STDIN_WATCH"] = "1"
         env["HI0_APP_BUNDLE_PATH"] = Bundle.main.bundlePath
         env["HI0_SHELL_PID"] = String(ProcessInfo.processInfo.processIdentifier)
@@ -1290,6 +1614,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.logShell("hi0-hub exited unexpectedly status=\(terminated.terminationStatus)")
                 if self.hubProcess === terminated {
                     self.hubProcess = nil
+                    self.shellOwnsHub = false
                 }
                 if self.hubRestartAttempts < 3 {
                     self.hubRestartAttempts += 1
@@ -1318,6 +1643,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         do {
             try proc.run()
             hubProcess = proc
+            shellOwnsHub = true
             logShell("started hi0-hub pid=\(proc.processIdentifier) port=\(hubPort)")
             return true
         } catch {
@@ -1348,6 +1674,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 if let expectedVersion, foundVersion != expectedVersion {
                     result = .staleVersion(foundVersion: foundVersion.isEmpty ? "unknown" : foundVersion)
                 } else {
+                    let authRequired = (json["authRequired"] as? Bool) ?? false
                     var needsOnboarding = false
                     let spaceUninitialized: Bool
                     if let initialized = json["spaceInitialized"] as? Bool {
@@ -1367,7 +1694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                             needsOnboarding = true
                         }
                     }
-                    result = .ready(needsOnboarding: needsOnboarding)
+                    result = .ready(needsOnboarding: needsOnboarding, authRequired: authRequired)
                 }
             }
             DispatchQueue.main.async {
@@ -1380,7 +1707,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if hubReady || loadingStarted { return }
         checkStatus { [weak self] probe in
             guard let self else { return }
-            if case .ready(let needsOnboarding) = probe {
+            if case .ready(let needsOnboarding, _) = probe {
                 if !self.hubReady && !self.loadingStarted {
                     self.loadingStarted = true
                     self.hubReady = true

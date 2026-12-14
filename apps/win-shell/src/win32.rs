@@ -2,6 +2,8 @@
 //! - Single-instance Named Mutex + foreground activation of existing window
 //! - Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK`) so embedded `node.exe` never leaks while allowing detached updaters to break away
 //! - Windows 11 DWM rounded corners & dark-mode titlebar hint
+//! - Taskbar attention flash (`FlashWindowEx`)
+//! - CSPRNG random bytes (`BCryptGenRandom`)
 //! - System UI locale detection
 
 use std::process::Child;
@@ -13,12 +15,15 @@ mod imp {
     use std::os::windows::io::AsRawHandle;
     use std::process::Child;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
     use windows_sys::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
         DWMWCP_ROUND,
+    };
+    use windows_sys::Win32::Security::Cryptography::{
+        BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -27,7 +32,8 @@ mod imp {
     };
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, MessageBoxW, SetForegroundWindow, ShowWindow, IDYES, MB_ICONERROR, MB_YESNO,
+        FindWindowW, FlashWindowEx, GetForegroundWindow, MessageBoxW, SetForegroundWindow,
+        ShowWindow, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY, IDYES, MB_ICONERROR, MB_YESNO,
         SW_RESTORE,
     };
 
@@ -124,7 +130,7 @@ mod imp {
 
     pub fn set_window_dark_mode(hwnd: isize, is_dark: bool) {
         unsafe {
-            let hwnd_ptr = hwnd as windows_sys::Win32::Foundation::HWND;
+            let hwnd_ptr = hwnd as HWND;
             let dark: i32 = if is_dark { 1 } else { 0 };
             let _ = DwmSetWindowAttribute(
                 hwnd_ptr,
@@ -138,7 +144,7 @@ mod imp {
     pub fn apply_window_chrome(hwnd: isize, is_dark: bool) {
         set_window_dark_mode(hwnd, is_dark);
         unsafe {
-            let hwnd_ptr = hwnd as windows_sys::Win32::Foundation::HWND;
+            let hwnd_ptr = hwnd as HWND;
             let corner = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
                 hwnd_ptr,
@@ -146,6 +152,34 @@ mod imp {
                 (&corner as *const i32).cast(),
                 std::mem::size_of::<i32>() as u32,
             );
+        }
+    }
+
+    pub fn request_window_attention(hwnd: isize) {
+        unsafe {
+            let hwnd_ptr = hwnd as HWND;
+            if hwnd_ptr.is_null() || GetForegroundWindow() == hwnd_ptr {
+                return;
+            }
+            let info = FLASHWINFO {
+                cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                hwnd: hwnd_ptr,
+                dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+                uCount: 3,
+                dwTimeout: 0,
+            };
+            let _ = FlashWindowEx(&info);
+        }
+    }
+
+    pub fn fill_random_bytes(buf: &mut [u8]) -> bool {
+        unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            ) == 0
         }
     }
 
@@ -177,6 +211,8 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    use std::fs::File;
+    use std::io::Read;
     use std::process::Child;
 
     pub struct SingleInstanceGuard;
@@ -200,6 +236,16 @@ mod imp {
     #[allow(dead_code)]
     pub fn apply_window_chrome(_hwnd: isize, _is_dark: bool) {}
 
+    #[allow(dead_code)]
+    pub fn request_window_attention(_hwnd: isize) {}
+
+    pub fn fill_random_bytes(buf: &mut [u8]) -> bool {
+        if let Ok(mut f) = File::open("/dev/urandom") {
+            return f.read_exact(buf).is_ok();
+        }
+        false
+    }
+
     pub fn detect_system_locale() -> String {
         std::env::var("LANG").unwrap_or_else(|_| "en-US".to_string())
     }
@@ -211,8 +257,8 @@ mod imp {
 
 #[allow(unused_imports)]
 pub use imp::{
-    apply_window_chrome, detect_system_locale, set_window_dark_mode, show_error_yes_no_dialog,
-    JobObjectGuard, SingleInstanceGuard,
+    apply_window_chrome, detect_system_locale, fill_random_bytes, request_window_attention,
+    set_window_dark_mode, show_error_yes_no_dialog, JobObjectGuard, SingleInstanceGuard,
 };
 
 pub fn assign_child_to_job(job: &Option<JobObjectGuard>, child: &Child) {

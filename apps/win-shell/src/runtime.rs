@@ -4,12 +4,15 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-use crate::win32::{assign_child_to_job, JobObjectGuard};
+#[cfg(windows)]
+use crate::installer_ops::{system32_exe, system_powershell_exe, system_root_dir};
+use crate::win32::{assign_child_to_job, fill_random_bytes, JobObjectGuard};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -18,6 +21,8 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 #[cfg(windows)]
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
+static FALLBACK_RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug, Clone)]
 pub struct ResolvedRuntime {
     pub root: PathBuf,
@@ -25,6 +30,64 @@ pub struct ResolvedRuntime {
     pub node_path: PathBuf,
     pub static_dir: Option<PathBuf>,
     pub mcp_stdio_path: Option<PathBuf>,
+}
+
+/// Generate a 32-byte (64 lowercase hex chars) per-launch Hub session token via OS CSPRNG.
+pub fn generate_hub_session_token() -> String {
+    let mut bytes = [0u8; 32];
+    if !fill_random_bytes(&mut bytes) {
+        // Unreachable on normal Windows/Unix systems; mix PID + high-res clock + counter as fallback
+        let pid = std::process::id() as u64;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let ctr = FALLBACK_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut state = pid
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (nanos as u64)
+            ^ ((nanos >> 64) as u64).rotate_left(17)
+            ^ ctr.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        for chunk in bytes.chunks_exact_mut(8) {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes());
+        }
+    }
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Resolve the active Hub session token: reuses an explicit `HI0_HUB_SESSION_TOKEN` from the
+/// environment if provided, otherwise generates a fresh 32-byte random hex token.
+/// Returns `(token, provided_externally)`.
+pub fn resolve_hub_session_token(env_val: Option<&str>) -> (String, bool) {
+    if let Some(raw) = env_val {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return (trimmed.to_string(), true);
+        }
+    }
+    (generate_hub_session_token(), false)
+}
+
+/// Build the seamless one-time cookie-handoff URL (`/?sessionToken=<token>`).
+/// Hub validates the token with `timingSafeEqual`, sets `HttpOnly; SameSite=Strict` cookie
+/// `hi0_session`, and responds `302 -> /` so the token never lingers in URL/history.
+pub fn build_hub_auth_url(host: &str, port: u16, session_token: &str) -> String {
+    let trimmed = session_token.trim();
+    if trimmed.is_empty() {
+        format!("http://{host}:{port}/")
+    } else {
+        format!("http://{host}:{port}/?sessionToken={trimmed}")
+    }
 }
 
 pub fn app_data_dir() -> PathBuf {
@@ -76,6 +139,7 @@ pub fn pick_free_local_port() -> Option<u16> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HubStatusProbe {
     pub needs_onboarding: bool,
+    pub auth_required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +236,7 @@ pub fn consume_pending_update_script() -> Option<PathBuf> {
 pub fn spawn_detached_update_script(script_path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
+        let ps_exe = system_powershell_exe();
         let args = [
             "-NoProfile",
             "-NonInteractive",
@@ -181,7 +246,7 @@ pub fn spawn_detached_update_script(script_path: &Path) -> std::io::Result<()> {
             "Bypass",
             "-File",
         ];
-        let mut cmd = Command::new("powershell.exe");
+        let mut cmd = Command::new(&ps_exe);
         cmd.args(args)
             .arg(script_path)
             .stdin(Stdio::null())
@@ -195,7 +260,7 @@ pub fn spawn_detached_update_script(script_path: &Path) -> std::io::Result<()> {
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
                 // Fallback when an outer job (e.g. CI runner / Windows PCA) forbids breakaway;
                 // Hi0.exe has already closed its own JobObjectGuard before invoking this helper.
-                let mut fallback = Command::new("powershell.exe");
+                let mut fallback = Command::new(&ps_exe);
                 fallback
                     .args(args)
                     .arg(script_path)
@@ -236,6 +301,10 @@ pub fn classify_hub_status_probe(
     if found_version.as_deref() != Some(expected_version) {
         return HubProbeResult::StaleVersion { found_version };
     }
+    let auth_required = json
+        .get("authRequired")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let mut needs_onboarding = match json.get("spaceInitialized").and_then(|v| v.as_bool()) {
         Some(initialized) => !initialized,
         None => first_run_uninitialized,
@@ -258,7 +327,10 @@ pub fn classify_hub_status_probe(
             }
         }
     }
-    HubProbeResult::Ready(HubStatusProbe { needs_onboarding })
+    HubProbeResult::Ready(HubStatusProbe {
+        needs_onboarding,
+        auth_required,
+    })
 }
 
 #[allow(dead_code)]
@@ -331,7 +403,7 @@ pub fn terminate_stale_hub_on_port(port: u16) {
     #[cfg(windows)]
     {
         let script = build_terminate_stale_hub_ps_script(port);
-        let _ = Command::new("powershell.exe")
+        let _ = Command::new(system_powershell_exe())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -487,6 +559,7 @@ pub fn resolve_runtime_paths() -> Option<ResolvedRuntime> {
 pub fn spawn_hub_process(
     runtime: &ResolvedRuntime,
     hub_port: u16,
+    session_token: &str,
     job: &Option<JobObjectGuard>,
 ) -> std::io::Result<Child> {
     let logs = log_dir();
@@ -497,6 +570,7 @@ pub fn spawn_hub_process(
     cmd.current_dir(&runtime.root)
         .arg(&runtime.cli_path)
         .env("HI0_HUB_PORT", hub_port.to_string())
+        .env("HI0_HUB_SESSION_TOKEN", session_token)
         .env("HI0_PARENT_STDIN_WATCH", "1")
         .env("HI0_APP_VERSION", env!("CARGO_PKG_VERSION"))
         .env("HI0_SHELL_PID", std::process::id().to_string())
@@ -548,7 +622,7 @@ pub fn spawn_hub_process(
 pub fn open_url_in_browser(url: &str) {
     #[cfg(windows)]
     {
-        let _ = Command::new("rundll32.exe")
+        let _ = Command::new(system32_exe("rundll32.exe"))
             .args(["url.dll,FileProtocolHandler", url])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
@@ -568,7 +642,9 @@ pub fn open_logs_folder() {
     let _ = fs::create_dir_all(&dir);
     #[cfg(windows)]
     {
-        let _ = Command::new("explorer.exe").arg(&dir).spawn();
+        let _ = Command::new(system_root_dir().join("explorer.exe"))
+            .arg(&dir)
+            .spawn();
     }
     #[cfg(target_os = "macos")]
     {

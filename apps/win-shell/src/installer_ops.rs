@@ -3,7 +3,10 @@ use std::fs::{self, OpenOptions};
 #[cfg(windows)]
 use std::io::Write;
 #[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 #[cfg(windows)]
 use std::path::Path;
 #[cfg(windows)]
@@ -16,6 +19,35 @@ use crate::runtime::log_dir;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+/// Resolve `%SystemRoot%` (`C:\Windows`) so system tools are never searched via PATH/CWD.
+pub fn system_root_dir() -> PathBuf {
+    for key in ["SystemRoot", "WINDIR"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+    }
+    PathBuf::from(r"C:\Windows")
+}
+
+/// Resolve an absolute executable path inside `%SystemRoot%\System32`.
+pub fn system32_exe(exe_name: &str) -> PathBuf {
+    system_root_dir().join("System32").join(exe_name)
+}
+
+/// Resolve absolute `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`.
+pub fn system_powershell_exe() -> PathBuf {
+    system_root_dir()
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
 
 /// Pre-check result from `dism.exe /online /english /get-features /format:table`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,14 +199,27 @@ pub fn text_indicates_wsl_issue(text: &str) -> bool {
 }
 
 #[cfg(windows)]
+fn is_regular_non_reparse_file(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            meta.is_file()
+                && !meta.file_type().is_symlink()
+                && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(windows)]
 fn has_modern_wsl_runtime() -> bool {
     let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
     let wsl_service_bin = Path::new(&pf).join("WSL").join("wslservice.exe");
-    if wsl_service_bin.is_file() {
+    if is_regular_non_reparse_file(&wsl_service_bin) {
         return true;
     }
+    let reg_exe = system32_exe("reg.exe");
     let (reg_code, _) = run_hidden(
-        "reg.exe",
+        &reg_exe,
         &["query", r"HKLM\SYSTEM\CurrentControlSet\Services\WslService"],
     );
     reg_code == 0
@@ -182,20 +227,22 @@ fn has_modern_wsl_runtime() -> bool {
 
 /// Prefer `%ProgramFiles%\WSL\wsl.exe` when modern MSI WSL is installed so we never fall
 /// back to the legacy `C:\Windows\System32\wsl.exe` inbox stub before PATH refreshes.
+/// Always returns an absolute path (never relies on PATH/CWD search).
 #[cfg(windows)]
-fn resolve_wsl_exe() -> String {
+fn resolve_wsl_exe() -> PathBuf {
     let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
     let modern_wsl = Path::new(&pf).join("WSL").join("wsl.exe");
     let modern_svc = Path::new(&pf).join("WSL").join("wslservice.exe");
-    if modern_wsl.is_file() && modern_svc.is_file() {
-        return modern_wsl.to_string_lossy().to_string();
+    if is_regular_non_reparse_file(&modern_wsl) && is_regular_non_reparse_file(&modern_svc) {
+        return modern_wsl;
     }
-    "wsl.exe".to_string()
+    system32_exe("wsl.exe")
 }
 
-/// Spawn a hidden Windows CLI process (`CREATE_NO_WINDOW`) and decode UTF-8 / UTF-16LE output.
+/// Spawn a hidden Windows CLI process (`CREATE_NO_WINDOW`) using an explicit executable path
+/// and decode UTF-8 / UTF-16LE output.
 #[cfg(windows)]
-fn run_hidden(exe: &str, args: &[&str]) -> (i32, String) {
+fn run_hidden(exe: &Path, args: &[&str]) -> (i32, String) {
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .env("WSL_UTF8", "1")
@@ -212,7 +259,7 @@ fn run_hidden(exe: &str, args: &[&str]) -> (i32, String) {
             let combined = format!("{stdout}\n{stderr}").trim().to_string();
             (code, combined)
         }
-        Err(err) => (1, format!("spawn {exe} failed: {err}")),
+        Err(err) => (1, format!("spawn {} failed: {err}", exe.display())),
     }
 }
 
@@ -233,17 +280,17 @@ pub fn run_stop_running() -> i32 {
              }}; \
              Start-Sleep -Milliseconds 500"
         );
+        let ps_exe = system_powershell_exe();
         let _ = run_hidden(
-            "powershell.exe",
+            &ps_exe,
             &["-NoProfile", "-NonInteractive", "-Command", &ps_cmd],
         );
     }
     0
 }
 
-/// Offline-first Windows sandbox feature pre-enablement during elevated Hi0 installation:
-/// 100% network-free (zero MSI downloads in setup.exe!) so the installer finishes quickly.
-/// Large WSL 2 MSI download/install (247 MiB) happens with live progress inside onboarding.
+/// Offline-first Windows sandbox feature pre-enablement:
+/// 100% network-free using absolute `%SystemRoot%\System32\*.exe` paths.
 /// Returns:
 /// - `0`    : Windows WSL + VirtualMachinePlatform features enabled (no reboot needed)
 /// - `3010` : Features enabled; Windows reboot required
@@ -263,14 +310,20 @@ pub fn run_setup_sandbox() -> i32 {
         if modern_present {
             let wsl_exe = resolve_wsl_exe();
             let (st_code, st_out) = run_hidden(&wsl_exe, &["--status"]);
-            append_sandbox_log(&format!("{wsl_exe} --status (code={st_code}): {st_out}"));
+            append_sandbox_log(&format!(
+                "{} --status (code={st_code}): {st_out}",
+                wsl_exe.display()
+            ));
             if st_code == 0 && !text_indicates_wsl_issue(&st_out) {
                 append_sandbox_log("Modern WSL2 already ready; skipping DISM.");
                 return 0;
             }
             if st_code != 0 && !text_indicates_wsl_issue(&st_out) {
                 let (ver_code, ver_out) = run_hidden(&wsl_exe, &["--version"]);
-                append_sandbox_log(&format!("{wsl_exe} --version (code={ver_code}): {ver_out}"));
+                append_sandbox_log(&format!(
+                    "{} --version (code={ver_code}): {ver_out}",
+                    wsl_exe.display()
+                ));
                 if ver_code == 0 && !text_indicates_wsl_issue(&ver_out) {
                     append_sandbox_log("Modern WSL2 ready via --version; skipping DISM.");
                     return 0;
@@ -278,8 +331,9 @@ pub fn run_setup_sandbox() -> i32 {
             }
         }
 
+        let dism_exe = system32_exe("dism.exe");
         let (gf_code, gf_out) = run_hidden(
-            "dism.exe",
+            &dism_exe,
             &["/online", "/english", "/get-features", "/format:table"],
         );
         let pre = if gf_code == 0 {
@@ -300,7 +354,7 @@ pub fn run_setup_sandbox() -> i32 {
         let mut wsl_ok = pre.wsl_enabled;
         if !wsl_ok {
             let (d1_code, d1_out) = run_hidden(
-                "dism.exe",
+                &dism_exe,
                 &[
                     "/online",
                     "/enable-feature",
@@ -319,7 +373,7 @@ pub fn run_setup_sandbox() -> i32 {
         let mut vmp_ok = pre.vmp_enabled;
         if !vmp_ok {
             let (d2_code, d2_out) = run_hidden(
-                "dism.exe",
+                &dism_exe,
                 &[
                     "/online",
                     "/enable-feature",
@@ -339,7 +393,8 @@ pub fn run_setup_sandbox() -> i32 {
             let wsl_exe = resolve_wsl_exe();
             let (sv_code, sv_out) = run_hidden(&wsl_exe, &["--set-default-version", "2"]);
             append_sandbox_log(&format!(
-                "{wsl_exe} --set-default-version 2 (code={sv_code}): {sv_out}"
+                "{} --set-default-version 2 (code={sv_code}): {sv_out}",
+                wsl_exe.display()
             ));
             if text_indicates_reboot(&sv_out) {
                 needs_reboot = true;
@@ -366,6 +421,19 @@ pub fn run_setup_sandbox() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_absolute_system32_executables() {
+        let dism = system32_exe("dism.exe");
+        let reg = system32_exe("reg.exe");
+        let ps = system_powershell_exe();
+        assert!(dism.to_string_lossy().ends_with("System32/dism.exe") || dism.to_string_lossy().ends_with(r"System32\dism.exe"));
+        assert!(reg.to_string_lossy().ends_with("System32/reg.exe") || reg.to_string_lossy().ends_with(r"System32\reg.exe"));
+        assert!(
+            ps.to_string_lossy().ends_with("WindowsPowerShell/v1.0/powershell.exe")
+                || ps.to_string_lossy().ends_with(r"WindowsPowerShell\v1.0\powershell.exe")
+        );
+    }
 
     #[test]
     fn decodes_utf16le_bom_and_bomless_cjk() {

@@ -6,9 +6,11 @@ mod system_ops;
 mod ui;
 
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::thread;
 use std::time::Duration;
 
@@ -23,14 +25,17 @@ use wry::{WebContext, WebViewBuilder};
 use tao::platform::windows::WindowExtWindows;
 
 use crate::i18n::InstallerStrings;
-use crate::payload::{copy_stub_uninstaller, extract_payload, read_payload_meta};
+use crate::payload::{
+    copy_stub_uninstaller, ensure_no_reparse_ancestors, extract_payload, read_payload_meta,
+    safe_remove_dir_all_no_reparse,
+};
 use crate::system_ops::{
     cleanup_legacy_per_user_install, default_install_dir, detect_system_locale,
     launch_hi0_de_elevated, perform_uninstall_in_place, reboot_windows_now, run_sandbox_setup,
     show_yes_no_dialog, spawn_uninstall_worker, stop_running_hi0, webview_temp_dir,
     write_install_metadata_and_shortcuts,
 };
-use crate::ui::build_installer_html;
+use crate::ui::{build_installer_html, to_safe_inline_json};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -60,7 +65,7 @@ enum IpcMsg {
 #[derive(Debug)]
 enum UserEvent {
     Ipc(IpcMsg),
-    Progress { percent: u8, stage: String },
+    Progress { percent: Option<u8>, stage: String },
     Mode { mode: String, message: Option<String> },
     PickedFolder(String),
 }
@@ -97,6 +102,23 @@ fn is_uninstall_invocation(args: &[String]) -> bool {
     false
 }
 
+/// Strictly permit ONLY the local inline HTML document (`about:blank` or `data:text/html`)
+/// as an IPC sender inside the elevated installer WebView2 instance.
+fn is_trusted_installer_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("data:text/html")
+}
+
+/// Permit ONLY the initial inline HTML document load; block all subsequent navigations
+/// (including `data:text/html` drops or external/file URLs) inside the elevated WebView2.
+fn is_allowed_installer_navigation(uri: &str, is_initial_load: bool) -> bool {
+    is_initial_load && is_trusted_installer_uri(uri)
+}
+
 fn run_install_pipeline<F>(
     install_dir: &Path,
     desktop_shortcut: bool,
@@ -105,27 +127,31 @@ fn run_install_pipeline<F>(
     mut report: F,
 ) -> Result<bool, String>
 where
-    F: FnMut(u8, &str),
+    F: FnMut(Option<u8>, &str),
 {
+    ensure_no_reparse_ancestors(install_dir)
+        .map_err(|e| format!("Install location is not safe: {e}"))?;
+
     let exe_path = env::current_exe().map_err(|e| e.to_string())?;
     let meta = read_payload_meta(&exe_path).map_err(|e| e.to_string())?;
 
-    report(6, strings.stage_stopping);
+    report(None, strings.stage_stopping);
     stop_running_hi0();
     cleanup_legacy_per_user_install();
 
-    // Clear previous runtime dir before extracting fresh files
+    // Clear previous runtime dir safely (rejecting NTFS junctions/reparse points) before extracting
     let runtime_dir = install_dir.join("runtime");
     if runtime_dir.exists() {
-        let _ = fs::remove_dir_all(&runtime_dir);
+        safe_remove_dir_all_no_reparse(&runtime_dir)
+            .map_err(|e| format!("Failed to clean previous runtime: {e}"))?;
     }
 
-    extract_payload(&exe_path, meta, install_dir, 12, 62, |pct| {
-        report(pct, strings.stage_files);
+    extract_payload(&exe_path, meta, install_dir, 5, 85, |pct| {
+        report(Some(pct), strings.stage_files);
     })
     .map_err(|e| format!("Failed to extract files: {e}"))?;
 
-    report(66, strings.stage_shortcuts);
+    report(Some(90), strings.stage_shortcuts);
     let uninst_path = install_dir.join("Uninstall.exe");
     copy_stub_uninstaller(&exe_path, &uninst_path, meta.offset)
         .map_err(|e| format!("Failed to write uninstaller: {e}"))?;
@@ -133,13 +159,14 @@ where
 
     let mut needs_reboot = false;
     if !skip_sandbox {
-        report(74, strings.stage_sandbox);
-        let code = run_sandbox_setup(install_dir);
+        // Honest indeterminate stage while DISM/WSL runs in-process (never runs <install_dir>\Hi0.exe elevated)
+        report(None, strings.stage_sandbox);
+        let code = run_sandbox_setup();
         if code == 3010 {
             needs_reboot = true;
         }
     }
-    report(100, strings.stage_shortcuts);
+    report(Some(100), strings.stage_shortcuts);
     Ok(needs_reboot)
 }
 
@@ -148,7 +175,7 @@ fn main() {
     let locale = detect_system_locale();
     let strings = InstallerStrings::for_locale(&locale);
 
-    // 1. Background self-deleting uninstall worker mode (spawned from %TEMP%)
+    // 1. Background self-deleting uninstall worker mode (staged in Administrators-only %SystemRoot%\Temp dir)
     if let Some(pos) = args.iter().position(|a| a == "--uninstall-worker") {
         let target_dir = args
             .get(pos + 1)
@@ -156,7 +183,10 @@ fn main() {
             .unwrap_or_else(default_install_dir);
         let purge = args.iter().any(|a| a == "--purge");
         thread::sleep(Duration::from_millis(450));
-        let _ = perform_uninstall_in_place(&target_dir, purge, true);
+        if let Err(err) = perform_uninstall_in_place(&target_dir, purge, true) {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -233,11 +263,31 @@ fn main() {
         if uninstall_mode { "uninstall" } else { "ready" },
     );
 
+    let wv_data_dir = match webview_temp_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    };
+
     let ipc_proxy = proxy.clone();
-    let mut web_context = WebContext::new(Some(webview_temp_dir()));
+    let initial_nav_done = Arc::new(AtomicBool::new(false));
+    let nav_flag = Arc::clone(&initial_nav_done);
+    let mut web_context = WebContext::new(Some(wv_data_dir.clone()));
     let webview = match WebViewBuilder::with_web_context(&mut web_context)
         .with_html(html)
+        .with_devtools(false)
+        .with_new_window_req_handler(|_| false)
+        .with_navigation_handler(move |uri| {
+            let first = !nav_flag.swap(true, Ordering::SeqCst);
+            is_allowed_installer_navigation(&uri, first)
+        })
         .with_ipc_handler(move |req| {
+            let sender_uri = req.uri().to_string();
+            if !is_trusted_installer_uri(&sender_uri) {
+                return;
+            }
             if let Ok(msg) = serde_json::from_str::<IpcMsg>(req.body()) {
                 let _ = ipc_proxy.send_event(UserEvent::Ipc(msg));
             }
@@ -246,6 +296,7 @@ fn main() {
     {
         Ok(wv) => wv,
         Err(_) => {
+            let _ = safe_remove_dir_all_no_reparse(&wv_data_dir);
             // Graceful fallback if WebView2 Runtime is missing on an older Windows 10 PC
             let prompt = if strings.locale.starts_with("zh") {
                 format!(
@@ -253,7 +304,10 @@ fn main() {
                     initial_dir_str
                 )
             } else {
-                format!("Install Hi0 Computer to the following folder now?\n{}", initial_dir_str)
+                format!(
+                    "Install Hi0 Computer to the following folder now?\n{}",
+                    initial_dir_str
+                )
             };
             if !uninstall_mode && show_yes_no_dialog(strings.corner_install, &prompt) {
                 let _ = run_install_pipeline(&initial_dir, true, false, &strings, |_, _| {});
@@ -277,24 +331,31 @@ fn main() {
                 }
                 *control_flow = ControlFlow::Exit;
             }
+            Event::LoopDestroyed => {
+                let _ = safe_remove_dir_all_no_reparse(&wv_data_dir);
+            }
             Event::UserEvent(UserEvent::Progress { percent, stage }) => {
-                let stage_json = serde_json::to_string(&stage).unwrap_or_else(|_| "\"\"".to_string());
+                let pct_js = match percent {
+                    Some(p) => p.to_string(),
+                    None => "null".to_string(),
+                };
+                let stage_json = to_safe_inline_json(&stage, "\"\"");
                 let _ = webview.evaluate_script(&format!(
-                    "window.__hi0Installer && window.__hi0Installer.setProgress({percent}, {stage_json});"
+                    "window.__hi0Installer && window.__hi0Installer.setProgress({pct_js}, {stage_json});"
                 ));
             }
             Event::UserEvent(UserEvent::Mode { mode, message }) => {
-                let mode_json = serde_json::to_string(&mode).unwrap_or_else(|_| "\"ready\"".to_string());
-                let msg_json = message
-                    .as_deref()
-                    .and_then(|m| serde_json::to_string(m).ok())
-                    .unwrap_or_else(|| "null".to_string());
+                let mode_json = to_safe_inline_json(&mode, "\"ready\"");
+                let msg_json = match message.as_deref() {
+                    Some(m) => to_safe_inline_json(&m, "null"),
+                    None => "null".to_string(),
+                };
                 let _ = webview.evaluate_script(&format!(
                     "window.__hi0Installer && window.__hi0Installer.setMode({mode_json}, {msg_json});"
                 ));
             }
             Event::UserEvent(UserEvent::PickedFolder(dir)) => {
-                let dir_json = serde_json::to_string(&dir).unwrap_or_else(|_| "\"\"".to_string());
+                let dir_json = to_safe_inline_json(&dir, "\"\"");
                 let _ = webview.evaluate_script(&format!(
                     "window.__hi0Installer && window.__hi0Installer.setInstallPath({dir_json});"
                 ));
@@ -386,18 +447,52 @@ fn main() {
                         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
                         .filter(|d| d.join("Hi0.exe").is_file() || d.join("runtime").is_dir())
                         .unwrap_or_else(|| active_install_dir.lock().unwrap().clone());
-                    *pending_uninstall_cleanup.lock().unwrap() = Some((target_dir.clone(), purge_cache));
+                    let pending_ref = Arc::clone(&pending_uninstall_cleanup);
                     let p = proxy.clone();
                     thread::spawn(move || {
-                        let _ = perform_uninstall_in_place(&target_dir, purge_cache, false);
-                        let _ = p.send_event(UserEvent::Mode {
-                            mode: "uninstall_done".to_string(),
-                            message: None,
-                        });
+                        match perform_uninstall_in_place(&target_dir, purge_cache, false) {
+                            Ok(()) => {
+                                *pending_ref.lock().unwrap() = Some((target_dir, purge_cache));
+                                let _ = p.send_event(UserEvent::Mode {
+                                    mode: "uninstall_done".to_string(),
+                                    message: None,
+                                });
+                            }
+                            Err(err) => {
+                                *pending_ref.lock().unwrap() = None;
+                                let _ = p.send_event(UserEvent::Mode {
+                                    mode: "uninstall_error".to_string(),
+                                    message: Some(err),
+                                });
+                            }
+                        }
                     });
                 }
             },
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_allowed_installer_navigation, is_trusted_installer_uri};
+
+    #[test]
+    fn validates_elevated_installer_webview_origin_strictly() {
+        assert!(is_trusted_installer_uri("about:blank"));
+        assert!(is_trusted_installer_uri("ABOUT:BLANK"));
+        assert!(is_trusted_installer_uri("data:text/html;charset=utf-8,<html>"));
+        assert!(!is_trusted_installer_uri("http://127.0.0.1:17700/"));
+        assert!(!is_trusted_installer_uri("https://evil.example/"));
+        assert!(!is_trusted_installer_uri("file:///C:/Windows/win.ini"));
+        assert!(!is_trusted_installer_uri("javascript:alert(1)"));
+        assert!(!is_trusted_installer_uri("blob:null/1234"));
+
+        assert!(is_allowed_installer_navigation("about:blank", true));
+        assert!(is_allowed_installer_navigation("data:text/html,<html>", true));
+        assert!(!is_allowed_installer_navigation("about:blank", false));
+        assert!(!is_allowed_installer_navigation("data:text/html,<script>alert(1)</script>", false));
+        assert!(!is_allowed_installer_navigation("https://evil.example/", true));
+    }
 }
