@@ -381,7 +381,11 @@ test('Hub MCP isolates harness roots per session, translates paths for workspace
 test('P0-4 & P1-4: HostFsRelay blocks 2-hop lexical-cancellation symlinks, rejects dangling/escaping symlinks on setattr, normalizes darwin/win32 inodeKey case, and matches HI0_HOSTFS_FUSE_ZLIB_B64 byte-for-byte', () => {
   // 1. HI0_HOSTFS_FUSE_ZLIB_B64 decompression parity check against container/hi0_hostfs_fuse.py
   const decompressedFuse = inflateSync(Buffer.from(HI0_HOSTFS_FUSE_ZLIB_B64, 'base64'));
-  const onDiskFuse = readFileSync(CONTAINER_FUSE_PY_PATH);
+  const rawDiskFuse = readFileSync(CONTAINER_FUSE_PY_PATH);
+  const onDiskFuse =
+    process.platform === 'win32'
+      ? Buffer.from(rawDiskFuse.toString('utf8').replace(/\r\n/g, '\n'), 'utf8')
+      : rawDiskFuse;
   assert.equal(
     decompressedFuse.equals(onDiskFuse),
     true,

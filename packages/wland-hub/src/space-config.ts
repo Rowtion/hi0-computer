@@ -351,6 +351,18 @@ function assertSafeSharedAncestors(
   }
 }
 
+function resolveSharedTargetPath(rootDir: string, targetPath: string): { rootReal: string; full: string } {
+  const rootResolved = resolve(rootDir);
+  const rootReal = realpathCanonical(rootResolved);
+  const candidateAbs = resolve(rootResolved, targetPath);
+  // Re-anchor absolute targetPath built from an uncanonicalized rootDir (e.g. Windows 8.3
+  // RUNNER~1 short paths or macOS /var -> /private/var) onto rootReal before confinement checks.
+  const full = isPathEqualOrInside(candidateAbs, rootResolved)
+    ? resolve(rootReal, relative(rootResolved, candidateAbs))
+    : resolve(rootReal, targetPath);
+  return { rootReal, full };
+}
+
 /**
  * Safely read a regular file inside a guest-shared host directory (`O_NOFOLLOW` + `lstatSync` +
  * ancestor `realpathSync` confinement), rejecting symlinks (including intermediate symlink dirs).
@@ -360,8 +372,7 @@ export function safeReadSharedFile(
   targetPath: string,
   options?: { maxBytes?: number },
 ): Buffer {
-  const rootReal = realpathCanonical(resolve(rootDir));
-  const full = resolve(rootReal, targetPath);
+  const { rootReal, full } = resolveSharedTargetPath(rootDir, targetPath);
   if (
     !isPathEqualOrInside(full, rootReal) ||
     normalizeComparablePath(full) === normalizeComparablePath(rootReal)
@@ -369,34 +380,42 @@ export function safeReadSharedFile(
     throw Object.assign(new Error('Target path escapes shared root directory'), { code: 'EACCES' });
   }
   assertSafeSharedAncestors(rootReal, dirname(full), false);
-  const lst = lstatSync(full);
+  const lst = lstatSync(full, { bigint: true });
   if (lst.isSymbolicLink()) {
     throw Object.assign(new Error('Refusing to read symbolic link in shared directory'), { code: 'ELOOP' });
   }
   if (!lst.isFile()) {
     throw Object.assign(new Error('Shared read target is not a regular file'), { code: 'EISDIR' });
   }
-  if (options?.maxBytes !== undefined && lst.size > options.maxBytes) {
+  const lstSize = Number(lst.size);
+  if (options?.maxBytes !== undefined && lstSize > options.maxBytes) {
     throw Object.assign(new Error(`Shared file exceeds maxBytes (${options.maxBytes})`), { code: 'EFBIG' });
   }
   const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
   const fd = openSync(full, openFlags);
   try {
-    const fst = fstatSync(fd);
-    if (!fst.isFile() || fst.ino !== lst.ino || fst.dev !== lst.dev) {
+    const fst = fstatSync(fd, { bigint: true });
+    // On Windows NTFS, libuv path-based lstatSync and handle-based fstatSync can report
+    // different `dev` values; compare 64-bit NTFS FileId (`ino`) and re-verify !isSymbolicLink().
+    const sameIdentity =
+      process.platform === 'win32'
+        ? (lst.ino === 0n || fst.ino === 0n || fst.ino === lst.ino) && !lstatSync(full).isSymbolicLink()
+        : fst.ino === lst.ino && fst.dev === lst.dev;
+    if (!fst.isFile() || !sameIdentity) {
       throw Object.assign(new Error('Shared file changed type/inode during open'), { code: 'EACCES' });
     }
-    if (options?.maxBytes !== undefined && fst.size > options.maxBytes) {
+    const fileSize = Number(fst.size);
+    if (options?.maxBytes !== undefined && fileSize > options.maxBytes) {
       throw Object.assign(new Error(`Shared file exceeds maxBytes (${options.maxBytes})`), { code: 'EFBIG' });
     }
-    const buf = Buffer.allocUnsafe(fst.size);
+    const buf = Buffer.allocUnsafe(fileSize);
     let offset = 0;
-    while (offset < fst.size) {
-      const n = readSync(fd, buf, offset, fst.size - offset, offset);
+    while (offset < fileSize) {
+      const n = readSync(fd, buf, offset, fileSize - offset, offset);
       if (n <= 0) break;
       offset += n;
     }
-    return offset === fst.size ? buf : buf.subarray(0, offset);
+    return offset === fileSize ? buf : buf.subarray(0, offset);
   } finally {
     closeSync(fd);
   }
@@ -414,8 +433,7 @@ export function safeWriteSharedFile(
   data: string | Uint8Array,
   options?: { mode?: number; createParents?: boolean },
 ): void {
-  const rootReal = realpathCanonical(resolve(rootDir));
-  const full = resolve(rootReal, targetPath);
+  const { rootReal, full } = resolveSharedTargetPath(rootDir, targetPath);
   if (
     !isPathEqualOrInside(full, rootReal) ||
     normalizeComparablePath(full) === normalizeComparablePath(rootReal)

@@ -132,7 +132,7 @@ test('P0-3: translateContainerPathToHost & rewriteDockerCreatePayload enforce re
   writeFileSync(join(outsideDir, 'id_rsa'), 'SECRET', 'utf8');
 
   // Plant escaping symlinks inside workspace (both existing target and dangling target)
-  symlinkSync(outsideDir, join(wsDir, 'escape_dir'));
+  symlinkSync(outsideDir, join(wsDir, 'escape_dir'), 'dir');
   symlinkSync(join(outsideDir, 'nonexistent_target'), join(wsDir, 'dangling_escape'));
 
   const ctx: DockerPathMappingContext = {

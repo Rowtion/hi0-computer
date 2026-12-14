@@ -110,11 +110,13 @@ function realpathCanonical(p: string): string {
  */
 function resolveConfinedHostMountTarget(baseRoot: string, rel: string): string | null {
   const isWinBase = /^[a-zA-Z]:[\\/]/.test(baseRoot) || baseRoot.startsWith('\\\\') || baseRoot.includes('\\');
+  const targetPlatform: NodeJS.Platform = isWinBase ? 'win32' : process.platform;
   const joined = joinHostSubpath(baseRoot, rel);
-  if (!isPathEqualOrInside(joined, baseRoot, isWinBase ? 'win32' : process.platform)) {
+  if (!isPathEqualOrInside(joined, baseRoot, targetPlatform)) {
     return null;
   }
-  if (!isWinBase && existsSync(baseRoot)) {
+  const matchesHostFs = isWinBase ? process.platform === 'win32' : process.platform !== 'win32';
+  if (matchesHostFs && existsSync(baseRoot)) {
     let realRoot: string;
     try {
       realRoot = realpathCanonical(baseRoot);
@@ -134,7 +136,7 @@ function resolveConfinedHostMountTarget(baseRoot: string, rel: string): string |
       } catch (err) {
         if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
           // Remaining tail does not exist yet (Docker will mkdir on bind); verify cur is confined inside realRoot
-          if (!isPathEqualOrInside(cur, realRoot)) return null;
+          if (!isPathEqualOrInside(cur, realRoot, targetPlatform)) return null;
           const tail = parts.slice(i).join('/');
           return traversedSymlink ? joinHostSubpath(cur, tail) : joined;
         }
@@ -144,11 +146,16 @@ function resolveConfinedHostMountTarget(baseRoot: string, rel: string): string |
         traversedSymlink = true;
         // Reject dangling symlinks (Docker daemon would follow/create as host root) and escaping symlinks
         try {
-          const rawLink = readlinkSync(nextCandidate);
+          const rawLink = readlinkSync(nextCandidate).replace(/^\\\\\?\\/, '');
           const lexicalLink = resolve(dirname(nextCandidate), rawLink);
-          if (!isPathEqualOrInside(lexicalLink, realRoot)) return null;
+          if (
+            !isPathEqualOrInside(lexicalLink, realRoot, targetPlatform) &&
+            !isPathEqualOrInside(lexicalLink, baseRoot, targetPlatform)
+          ) {
+            return null;
+          }
           const realTarget = realpathCanonical(nextCandidate);
-          if (!isPathEqualOrInside(realTarget, realRoot)) return null;
+          if (!isPathEqualOrInside(realTarget, realRoot, targetPlatform)) return null;
           cur = realTarget;
         } catch {
           return null;
@@ -156,14 +163,14 @@ function resolveConfinedHostMountTarget(baseRoot: string, rel: string): string |
       } else {
         try {
           const realNext = realpathCanonical(nextCandidate);
-          if (!isPathEqualOrInside(realNext, realRoot)) return null;
+          if (!isPathEqualOrInside(realNext, realRoot, targetPlatform)) return null;
           cur = realNext;
         } catch {
           return null;
         }
       }
     }
-    if (!isPathEqualOrInside(cur, realRoot)) return null;
+    if (!isPathEqualOrInside(cur, realRoot, targetPlatform)) return null;
     return traversedSymlink ? cur : joined;
   }
   return joined;

@@ -537,7 +537,7 @@ export async function extractSpaceArchive(
   const archiveAbs = resolveSafeSpacePath(spaceRoot, clean);
   let archiveLst;
   try {
-    archiveLst = lstatSync(archiveAbs);
+    archiveLst = lstatSync(archiveAbs, { bigint: true });
   } catch {
     throw Object.assign(new Error('归档文件不存在'), { status: 404 });
   }
@@ -555,11 +555,17 @@ export async function extractSpaceArchive(
   try {
     const srcFd = openSync(archiveAbs, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
     try {
-      const fst = fstatSync(srcFd);
-      if (!fst.isFile() || fst.ino !== archiveLst.ino || fst.dev !== archiveLst.dev) {
+      const fst = fstatSync(srcFd, { bigint: true });
+      const sameIdentity =
+        process.platform === 'win32'
+          ? (archiveLst.ino === 0n || fst.ino === 0n || fst.ino === archiveLst.ino) &&
+            !lstatSync(archiveAbs).isSymbolicLink()
+          : fst.ino === archiveLst.ino && fst.dev === archiveLst.dev;
+      if (!fst.isFile() || !sameIdentity) {
         throw Object.assign(new Error('归档文件校验失败'), { status: 403 });
       }
-      if (fst.size > MAX_ARCHIVE_UNCOMPRESSED_BYTES) {
+      const archiveSize = Number(fst.size);
+      if (archiveSize > MAX_ARCHIVE_UNCOMPRESSED_BYTES) {
         throw Object.assign(new Error('归档文件体积超过安全上限（512 MB）'), { status: 400 });
       }
       const dstFd = openSync(
@@ -570,7 +576,7 @@ export async function extractSpaceArchive(
       try {
         const chunkBuf = Buffer.allocUnsafe(64 * 1024);
         let pos = 0;
-        while (pos < fst.size) {
+        while (pos < archiveSize) {
           const n = readSync(srcFd, chunkBuf, 0, chunkBuf.length, pos);
           if (n <= 0) break;
           writeSync(dstFd, chunkBuf, 0, n);

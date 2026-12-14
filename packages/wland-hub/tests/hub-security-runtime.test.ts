@@ -11,7 +11,7 @@ import {
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { WebSocket, WebSocketServer } from 'ws';
 import { CodeModeDispatcher } from '../src/code-mode-bridge.js';
@@ -880,7 +880,7 @@ test('P1-1, P1-2, P2-2 & P2-5: mcp-app 3s vm.status cache, HTTP 206 Range on /ap
   try {
     process.env.HI0_MCP_STDIO_PATH = '/custom/native-shell/stdio.js';
     process.env.HI0_STDIO_SCRIPT_PATH = '/legacy/fallback/stdio.js';
-    assert.equal(resolveStdioScriptPath(), '/custom/native-shell/stdio.js');
+    assert.equal(resolveStdioScriptPath(), resolve('/custom/native-shell/stdio.js'));
   } finally {
     if (prevMcpStdio === undefined) delete process.env.HI0_MCP_STDIO_PATH;
     else process.env.HI0_MCP_STDIO_PATH = prevMcpStdio;
