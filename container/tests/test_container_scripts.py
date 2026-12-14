@@ -121,9 +121,27 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertNotIn("xwayland-satellite", text)
 
         # System trees under /opt/hi0-apps stay root-owned (never chown guiuser on /opt/hi0-apps or user/debs)
-        self.assertIn("chown -h root:root", text)
+        self.assertIn("safe_chown root:root", text)
         self.assertIn("/opt/hi0-apps/user/debs", text)
-        self.assertIn("chown -hR root:root /opt/hi0-apps/user/debs", text)
+        self.assertIn("chown -hRP root:root /opt/hi0-apps/user/debs", text)
+
+        # Root-on-reboot symlink hardening: zero unguarded touch/chmod/chgrp/bookmarks writes
+        self.assertIn("path_has_no_symlinks()", text)
+        self.assertNotIn("touch /opt/hi0-apps/user/dotfiles/", text)
+        self.assertIn("safe_ensure_user_file 0600", text)
+        self.assertIn("safe_chmod 0755", text)
+        self.assertIn("safe_chmod 0700", text)
+        self.assertIn("safe_chmod 0600", text)
+        self.assertNotRegex(text, r"(?m)^\s*chgrp\s+guiuser\b")
+        self.assertIn('chgrp -h guiuser "$ws_dir"', text)
+        self.assertIn('[ ! -L "$ws_dir" ] && path_has_no_symlinks "$ws_dir"', text)
+        self.assertIn('[ ! -L "$_bookmarks" ] && path_has_no_symlinks "$_bookmarks"', text)
+        self.assertIn("su -s /bin/sh guiuser -c 'printf \"file:///host Host Workspace\\n\" >> /home/guiuser/.config/gtk-3.0/bookmarks'", text)
+        self.assertIn("os.replace(tmp_path, gpu_json)", text)
+        self.assertNotIn("/tmp/hi0-app-replay.log", text)
+        self.assertNotIn("/tmp/hi0-capability-replay.log", text)
+        self.assertIn("/run/hi0-app-replay.log", text)
+        self.assertIn("/run/hi0-capability-replay.log", text)
 
         # Replay of apps.json must NOT use unquoted shell word-splitting `for target in $missing_targets`
         self.assertNotIn("for target in $missing_targets", text)
@@ -137,6 +155,65 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertIn("chmod 0755 /run/hi0-gui-session.sh", text)
         self.assertIn("os.waitpid(-1, 0)", text)
         self.assertIn("/run/hi0-gui-session.sh", text)
+
+    def test_entrypoint_symlink_helpers_refuse_leaf_and_parent_symlinks(self) -> None:
+        with open(ENTRYPOINT_SH, "r", encoding="utf-8") as f:
+            text = f.read()
+        marker_start = "# Symlink-safe helpers for root boot operations"
+        marker_end = "# WSL2 mode:"
+        start_idx = text.index(marker_start)
+        end_idx = text.index(marker_end)
+        helpers_src = text[start_idx:end_idx]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = os.path.realpath(tmp)
+            outside = os.path.join(base, "outside")
+            outside_bin = os.path.join(outside, "bin")
+            os.makedirs(outside_bin, exist_ok=True)
+            os.chmod(outside_bin, 0o700)
+
+            victim = os.path.join(outside, "root-secret")
+            with open(victim, "w", encoding="utf-8") as f:
+                f.write("DO_NOT_TOUCH")
+            os.chmod(victim, 0o700)
+
+            user_root = os.path.join(base, "user")
+            dotfiles_dir = os.path.join(user_root, "dotfiles")
+            os.makedirs(dotfiles_dir, exist_ok=True)
+
+            # Leaf symlink: dotfiles/gitconfig -> victim
+            symlinked_file = os.path.join(dotfiles_dir, "gitconfig")
+            os.symlink(victim, symlinked_file)
+            # Parent symlink: user/npm-global -> outside
+            symlinked_parent = os.path.join(user_root, "npm-global")
+            os.symlink(outside, symlinked_parent)
+            # Safe normal paths
+            normal_dir = os.path.join(user_root, "python", "bin")
+            normal_file = os.path.join(dotfiles_dir, "npmrc")
+
+            script = (
+                "set -eu\n"
+                + helpers_src
+                + f'\nsafe_mkdir "{symlinked_parent}/newdir" "{normal_dir}"\n'
+                + f'safe_chmod 0755 "{symlinked_parent}/bin" "{normal_dir}"\n'
+                + f'safe_ensure_user_file 0600 "{symlinked_file}" "{normal_file}"\n'
+                + f'safe_chmod 0600 "{symlinked_file}"\n'
+            )
+            res = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+            # Planted leaf symlink & parent symlink targets MUST remain untouched
+            with open(victim, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "DO_NOT_TOUCH")
+            self.assertEqual(stat.S_IMODE(os.lstat(victim).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(outside_bin).st_mode), 0o700)
+            self.assertFalse(os.path.exists(os.path.join(outside, "newdir")))
+
+            # Normal non-symlink paths MUST be created and chmodded properly
+            self.assertTrue(os.path.isdir(normal_dir) and not os.path.islink(normal_dir))
+            self.assertEqual(stat.S_IMODE(os.lstat(normal_dir).st_mode), 0o755)
+            self.assertTrue(os.path.isfile(normal_file) and not os.path.islink(normal_file))
+            self.assertEqual(stat.S_IMODE(os.lstat(normal_file).st_mode), 0o600)
 
     def test_hi0_install_app_stages_deb_blocks_symlinks_and_keeps_debs_root_owned(self) -> None:
         with open(INSTALL_APP_SH, "r", encoding="utf-8") as f:

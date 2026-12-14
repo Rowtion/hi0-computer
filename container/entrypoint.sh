@@ -8,6 +8,74 @@ export HI0_LAUNCHER_PORT="$LAUNCHER_PORT"
 export HI0_GUEST_LAUNCHER_PORT="$LAUNCHER_PORT"
 export HI0_LAUNCHER_URL="http://127.0.0.1:${LAUNCHER_PORT}"
 
+# Symlink-safe helpers for root boot operations over guiuser-writable volumes
+# Returns 0 only if $1 and all of its existing parent components are non-symlinks.
+path_has_no_symlinks() {
+  _cur="$1"
+  while [ "$_cur" != "/" ] && [ "$_cur" != "." ] && [ -n "$_cur" ]; do
+    if [ -L "$_cur" ]; then
+      return 1
+    fi
+    _cur="$(dirname "$_cur")"
+  done
+  return 0
+}
+
+safe_mkdir() {
+  for _p in "$@"; do
+    if [ ! -L "$_p" ] && path_has_no_symlinks "$_p"; then
+      mkdir -p "$_p" || true
+    fi
+  done
+}
+
+safe_chown() {
+  _owner="$1"
+  shift
+  for _p in "$@"; do
+    if [ ! -L "$_p" ] && [ -e "$_p" ] && path_has_no_symlinks "$_p"; then
+      chown -h "$_owner" "$_p" 2>/dev/null || true
+    fi
+  done
+}
+
+safe_chmod() {
+  _mode="$1"
+  shift
+  for _p in "$@"; do
+    if [ ! -L "$_p" ] && [ -e "$_p" ] && path_has_no_symlinks "$_p"; then
+      chmod "$_mode" "$_p" 2>/dev/null || true
+    fi
+  done
+}
+
+safe_ensure_user_file() {
+  _mode="$1"
+  shift
+  for _p in "$@"; do
+    if [ -L "$_p" ] || ! path_has_no_symlinks "$_p"; then
+      continue
+    fi
+    if [ ! -e "$_p" ]; then
+      python3 - "$_p" "$_mode" <<'PY' 2>/dev/null || true
+import os, sys
+
+p, mode = sys.argv[1], int(sys.argv[2], 8)
+fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+try:
+    if os.geteuid() == 0:
+        os.fchown(fd, 1000, 1000)
+    os.fchmod(fd, mode)
+finally:
+    os.close(fd)
+PY
+    elif [ -f "$_p" ] && [ ! -L "$_p" ] && path_has_no_symlinks "$_p"; then
+      chown -h guiuser:guiuser "$_p" 2>/dev/null || true
+      chmod "$_mode" "$_p" 2>/dev/null || true
+    fi
+  done
+}
+
 # WSL2 mode: mount ONLY explicitly authorized Windows host directories via drvfs
 # (automount and interop are disabled in /etc/wsl.conf so unmounted drives stay invisible).
 if [ "${HI0_WSL_MODE:-0}" = "1" ]; then
@@ -69,35 +137,51 @@ PY
   fi
 fi
 
-mkdir -p /run/hi0-gui /run/hi0-docker /host /var/lib/hi0-browser-profile /opt/hi0-apps /workspace/input /workspace/downloads /workspace/out
-chown -h guiuser:guiuser /run/hi0-gui /var/lib/hi0-browser-profile && chmod 0700 /run/hi0-gui /var/lib/hi0-browser-profile || true
-chown -h root:guiuser /run/hi0-docker && chmod 0750 /run/hi0-docker || true
-chown -h guiuser:guiuser /host && chmod 0755 /host || true
+safe_mkdir /run/hi0-gui /run/hi0-docker /host /var/lib/hi0-browser-profile /opt/hi0-apps /workspace/input /workspace/downloads /workspace/out
+safe_chown guiuser:guiuser /run/hi0-gui /var/lib/hi0-browser-profile
+safe_chmod 0700 /run/hi0-gui /var/lib/hi0-browser-profile
+safe_chown root:guiuser /run/hi0-docker
+safe_chmod 0750 /run/hi0-docker
+safe_chown guiuser:guiuser /host
+safe_chmod 0755 /host
 
 # System/root-owned trees under /opt/hi0-apps: NEVER writable by guiuser (prevents symlink/deb tampering)
-mkdir -p \
+for sys_dir in \
+  /opt/hi0-apps \
+  /opt/hi0-apps/apt-cache \
+  /opt/hi0-apps/apt-cache/partial \
+  /opt/hi0-apps/opt \
+  /opt/hi0-apps/user \
+  /opt/hi0-apps/user/debs; do
+  if [ -L "$sys_dir" ]; then
+    rm -f "$sys_dir"
+  fi
+done
+safe_mkdir \
   /opt/hi0-apps/apt-cache/partial \
   /opt/hi0-apps/opt \
   /opt/hi0-apps/user \
   /opt/hi0-apps/user/debs
-chown -h root:root \
+safe_chown root:root \
   /opt/hi0-apps \
   /opt/hi0-apps/apt-cache \
   /opt/hi0-apps/apt-cache/partial \
   /opt/hi0-apps/opt \
   /opt/hi0-apps/user \
-  /opt/hi0-apps/user/debs || true
-chmod 0755 \
+  /opt/hi0-apps/user/debs
+safe_chmod 0755 \
   /opt/hi0-apps \
   /opt/hi0-apps/apt-cache \
   /opt/hi0-apps/apt-cache/partial \
   /opt/hi0-apps/opt \
   /opt/hi0-apps/user \
-  /opt/hi0-apps/user/debs || true
-chown -hR root:root /opt/hi0-apps/user/debs 2>/dev/null || true
+  /opt/hi0-apps/user/debs
+if [ -d /opt/hi0-apps/user/debs ] && [ ! -L /opt/hi0-apps/user/debs ] && path_has_no_symlinks /opt/hi0-apps/user/debs; then
+  chown -hRP root:root /opt/hi0-apps/user/debs 2>/dev/null || true
+fi
 
 # Persistent user-owned developer toolchains, CLI caches, dotfiles & agent configs
-mkdir -p \
+safe_mkdir \
   /opt/hi0-apps/user/bin \
   /opt/hi0-apps/user/apps \
   /opt/hi0-apps/user/applications \
@@ -128,23 +212,32 @@ mkdir -p \
   /opt/hi0-apps/user/agents/antigravity
 
 # Preserve existing v0.2 gui-dotfiles content if upgrading a pre-unified volume
-if [ -d /opt/hi0-apps/user/gui-dotfiles ] && [ ! -L /opt/hi0-apps/user/gui-dotfiles ]; then
+if [ -d /opt/hi0-apps/user/gui-dotfiles ] && path_has_no_symlinks /opt/hi0-apps/user/gui-dotfiles \
+  && [ -d /opt/hi0-apps/user/dotfiles ] && path_has_no_symlinks /opt/hi0-apps/user/dotfiles; then
   for legacy_f in gitconfig npmrc; do
-    if [ -s "/opt/hi0-apps/user/gui-dotfiles/$legacy_f" ] && [ ! -s "/opt/hi0-apps/user/dotfiles/$legacy_f" ] && [ ! -L "/opt/hi0-apps/user/gui-dotfiles/$legacy_f" ]; then
-      cp -p "/opt/hi0-apps/user/gui-dotfiles/$legacy_f" "/opt/hi0-apps/user/dotfiles/$legacy_f" 2>/dev/null || true
+    _src="/opt/hi0-apps/user/gui-dotfiles/$legacy_f"
+    _dst="/opt/hi0-apps/user/dotfiles/$legacy_f"
+    if [ -f "$_src" ] && [ -s "$_src" ] && [ ! -L "$_src" ] \
+      && [ ! -L "$_dst" ] && [ ! -s "$_dst" ] && path_has_no_symlinks "$_dst"; then
+      cp -P -p "$_src" "$_dst" 2>/dev/null || true
     fi
   done
-  if [ -d /opt/hi0-apps/user/gui-dotfiles/ssh ] && [ ! -L /opt/hi0-apps/user/gui-dotfiles/ssh ] && [ -z "$(ls -A /opt/hi0-apps/user/dotfiles/ssh 2>/dev/null || true)" ]; then
-    cp -a /opt/hi0-apps/user/gui-dotfiles/ssh/. /opt/hi0-apps/user/dotfiles/ssh/ 2>/dev/null || true
+  if [ -d /opt/hi0-apps/user/gui-dotfiles/ssh ] && [ ! -L /opt/hi0-apps/user/gui-dotfiles/ssh ] \
+    && [ -d /opt/hi0-apps/user/dotfiles/ssh ] && [ ! -L /opt/hi0-apps/user/dotfiles/ssh ] \
+    && [ -z "$(ls -A /opt/hi0-apps/user/dotfiles/ssh 2>/dev/null || true)" ]; then
+    cp -a -P /opt/hi0-apps/user/gui-dotfiles/ssh/. /opt/hi0-apps/user/dotfiles/ssh/ 2>/dev/null || true
   fi
 fi
 
-touch /opt/hi0-apps/user/dotfiles/gitconfig /opt/hi0-apps/user/dotfiles/npmrc /opt/hi0-apps/user/dotfiles/bash_history
+safe_ensure_user_file 0600 \
+  /opt/hi0-apps/user/dotfiles/gitconfig \
+  /opt/hi0-apps/user/dotfiles/npmrc \
+  /opt/hi0-apps/user/dotfiles/bash_history
 
 # Non-recursive ownership on skeleton dirs every boot (fast even with 100k+ files in cargo/go/pnpm caches).
 # Only run full recursive migration on user subdirs once per volume version stamp (never touching root-owned debs/opt).
 HI0_USER_PERMS_STAMP="/opt/hi0-apps/user/.hi0-perms-v3"
-chown -h guiuser:guiuser \
+safe_chown guiuser:guiuser \
   /opt/hi0-apps/user/bin \
   /opt/hi0-apps/user/apps \
   /opt/hi0-apps/user/applications \
@@ -179,11 +272,13 @@ chown -h guiuser:guiuser \
   /opt/hi0-apps/user/agents/codex \
   /opt/hi0-apps/user/agents/openclaw \
   /opt/hi0-apps/user/agents/opencode \
-  /opt/hi0-apps/user/agents/antigravity || true
-chown -hR guiuser:guiuser /opt/hi0-apps/user/dotfiles || true
+  /opt/hi0-apps/user/agents/antigravity
+if [ -d /opt/hi0-apps/user/dotfiles ] && [ ! -L /opt/hi0-apps/user/dotfiles ] && path_has_no_symlinks /opt/hi0-apps/user/dotfiles; then
+  chown -hRP guiuser:guiuser /opt/hi0-apps/user/dotfiles || true
+fi
 
 if [ ! -f "$HI0_USER_PERMS_STAMP" ]; then
-  chown -hR guiuser:guiuser \
+  for _udir in \
     /opt/hi0-apps/user/bin \
     /opt/hi0-apps/user/apps \
     /opt/hi0-apps/user/applications \
@@ -201,10 +296,19 @@ if [ ! -f "$HI0_USER_PERMS_STAMP" ]; then
     /opt/hi0-apps/user/go \
     /opt/hi0-apps/user/mise \
     /opt/hi0-apps/user/dotfiles \
-    /opt/hi0-apps/user/agents 2>/dev/null || true
-  printf 'v3\n' > "$HI0_USER_PERMS_STAMP" 2>/dev/null || true
-  chown -h root:root "$HI0_USER_PERMS_STAMP" 2>/dev/null || true
-  chmod 0644 "$HI0_USER_PERMS_STAMP" 2>/dev/null || true
+    /opt/hi0-apps/user/agents; do
+    if [ -d "$_udir" ] && [ ! -L "$_udir" ] && path_has_no_symlinks "$_udir"; then
+      chown -hRP guiuser:guiuser "$_udir" 2>/dev/null || true
+    fi
+  done
+  if [ -L "$HI0_USER_PERMS_STAMP" ]; then
+    rm -f "$HI0_USER_PERMS_STAMP"
+  fi
+  if [ ! -L "$HI0_USER_PERMS_STAMP" ] && path_has_no_symlinks "$HI0_USER_PERMS_STAMP"; then
+    printf 'v3\n' > "$HI0_USER_PERMS_STAMP" 2>/dev/null || true
+    chown -h root:root "$HI0_USER_PERMS_STAMP" 2>/dev/null || true
+    chmod 0644 "$HI0_USER_PERMS_STAMP" 2>/dev/null || true
+  fi
 fi
 
 # Re-link persisted static tarball apps from root-owned /opt/hi0-apps/opt/<appId> -> /opt/<appId>
@@ -219,9 +323,9 @@ for opt_dir in /opt/hi0-apps/opt/*; do
   fi
 done
 
-chmod 0700 /run/hi0-gui /opt/hi0-apps/user/agents /opt/hi0-apps/user/dotfiles/ssh || true
-chmod 0600 /opt/hi0-apps/user/dotfiles/gitconfig /opt/hi0-apps/user/dotfiles/npmrc /opt/hi0-apps/user/dotfiles/bash_history || true
-chmod 0755 \
+safe_chmod 0700 /run/hi0-gui /opt/hi0-apps/user/agents /opt/hi0-apps/user/dotfiles/ssh
+safe_chmod 0600 /opt/hi0-apps/user/dotfiles/gitconfig /opt/hi0-apps/user/dotfiles/npmrc /opt/hi0-apps/user/dotfiles/bash_history
+safe_chmod 0755 \
   /opt/hi0-apps/user/bin \
   /opt/hi0-apps/user/apps \
   /opt/hi0-apps/user/applications \
@@ -251,13 +355,17 @@ chmod 0755 \
   /opt/hi0-apps/user/mise \
   /opt/hi0-apps/user/mise/shims \
   /opt/hi0-apps/user/mise/cache \
-  /opt/hi0-apps/user/dotfiles || true
+  /opt/hi0-apps/user/dotfiles
 
 # Persist downloads, user .desktop apps/icons, dotfiles & in-container Agent configs across container resets
 link_persist_dir() {
   src="$1"
   dst="$2"
-  mkdir -p "$(dirname "$dst")"
+  parent="$(dirname "$dst")"
+  if ! path_has_no_symlinks "$parent"; then
+    return 0
+  fi
+  mkdir -p "$parent"
   if [ -L "$dst" ]; then
     ln -sfn "$src" "$dst"
   elif [ -d "$dst" ]; then
@@ -268,17 +376,23 @@ link_persist_dir() {
   elif [ ! -e "$dst" ]; then
     ln -s "$src" "$dst"
   fi
+  chown -h guiuser:guiuser "$dst" 2>/dev/null || true
 }
 link_persist_file() {
   src="$1"
   dst="$2"
-  mkdir -p "$(dirname "$dst")"
+  parent="$(dirname "$dst")"
+  if ! path_has_no_symlinks "$parent"; then
+    return 0
+  fi
+  mkdir -p "$parent"
   if [ -L "$dst" ] || [ ! -e "$dst" ]; then
     ln -sfn "$src" "$dst"
   elif [ -f "$dst" ] && [ ! -s "$dst" ]; then
     rm -f "$dst"
     ln -sfn "$src" "$dst"
   fi
+  chown -h guiuser:guiuser "$dst" 2>/dev/null || true
 }
 
 link_persist_dir /workspace/downloads /home/guiuser/Downloads
@@ -296,32 +410,21 @@ link_persist_dir /opt/hi0-apps/user/dotfiles/ssh /home/guiuser/.ssh
 link_persist_file /opt/hi0-apps/user/dotfiles/gitconfig /home/guiuser/.gitconfig
 link_persist_file /opt/hi0-apps/user/dotfiles/npmrc /home/guiuser/.npmrc
 
-chown -h guiuser:guiuser \
-  /home/guiuser/Downloads \
-  /home/guiuser/.local/share/applications \
-  /home/guiuser/.local/share/icons \
-  /home/guiuser/.claude \
-  /home/guiuser/.codex \
-  /home/guiuser/.openclaw \
-  /home/guiuser/.config/opencode \
-  /home/guiuser/.config/Antigravity \
-  /home/guiuser/.config/gh \
-  /home/guiuser/.kube \
-  /home/guiuser/.aws \
-  /home/guiuser/.ssh \
-  /home/guiuser/.gitconfig \
-  /home/guiuser/.npmrc 2>/dev/null || true
+safe_mkdir /home/guiuser/.local/bin
+if [ -d /home/guiuser/.local ] && [ ! -L /home/guiuser/.local ] && path_has_no_symlinks /home/guiuser/.local; then
+  chown -hRP guiuser:guiuser /home/guiuser/.local || true
+fi
+safe_chmod 0755 /home/guiuser/.local /home/guiuser/.local/bin
 
-mkdir -p /home/guiuser/.local/bin
-chown -hR guiuser:guiuser /home/guiuser/.local || true
-chmod 0755 /home/guiuser/.local /home/guiuser/.local/bin || true
-
-if [ -d /home/guiuser/.config ]; then
-  mkdir -p /home/guiuser/.config/gtk-3.0
-  if [ ! -f /home/guiuser/.config/gtk-3.0/bookmarks ] || ! grep -qx 'file:///host Host Workspace' /home/guiuser/.config/gtk-3.0/bookmarks 2>/dev/null; then
-    printf 'file:///host Host Workspace\n' >> /home/guiuser/.config/gtk-3.0/bookmarks
+if [ -d /home/guiuser/.config ] && [ ! -L /home/guiuser/.config ] && path_has_no_symlinks /home/guiuser/.config; then
+  safe_mkdir /home/guiuser/.config/gtk-3.0
+  _bookmarks="/home/guiuser/.config/gtk-3.0/bookmarks"
+  if [ -d /home/guiuser/.config/gtk-3.0 ] && [ ! -L "$_bookmarks" ] && path_has_no_symlinks "$_bookmarks"; then
+    if [ ! -f "$_bookmarks" ] || ! grep -qx 'file:///host Host Workspace' "$_bookmarks" 2>/dev/null; then
+      su -s /bin/sh guiuser -c 'printf "file:///host Host Workspace\n" >> /home/guiuser/.config/gtk-3.0/bookmarks' 2>/dev/null || true
+    fi
   fi
-  chown -hR guiuser:guiuser /home/guiuser/.config || true
+  chown -hRP guiuser:guiuser /home/guiuser/.config || true
 fi
 
 # Align supplementary group with optional HI0_HOST_GID and mounted directory GIDs (never gid 0).
@@ -355,7 +458,7 @@ can_rx_dir() {
 
 ensure_host_group "${HI0_HOST_GID:-}"
 for ws_dir in /workspace/downloads /workspace/out /workspace/input; do
-  if [ -d "$ws_dir" ]; then
+  if [ -d "$ws_dir" ] && [ ! -L "$ws_dir" ] && path_has_no_symlinks "$ws_dir"; then
     ws_gid="$(stat -c '%g' "$ws_dir" 2>/dev/null || true)"
     ensure_host_group "$ws_gid"
   fi
@@ -363,12 +466,12 @@ done
 
 # Non-invasive /workspace permissions alignment for unified guiuser:
 # On VirtioFS (apple/container), guiuser already passes r/w checks without touching host modes.
-# Only adjust the two writable output directories (non-recursively) if access is actually blocked.
+# Only adjust the two writable output directories (non-recursively, refusing symlinks) if access is actually blocked.
 for ws_dir in /workspace/downloads /workspace/out; do
-  if [ -d "$ws_dir" ] && ! can_rw_dir guiuser "$ws_dir"; then
+  if [ -d "$ws_dir" ] && [ ! -L "$ws_dir" ] && path_has_no_symlinks "$ws_dir" && ! can_rw_dir guiuser "$ws_dir"; then
     chmod g+rwx "$ws_dir" >/dev/null 2>&1 || true
     if ! can_rw_dir guiuser "$ws_dir"; then
-      chgrp guiuser "$ws_dir" >/dev/null 2>&1 || true
+      chgrp -h guiuser "$ws_dir" >/dev/null 2>&1 || true
       chmod 0775 "$ws_dir" >/dev/null 2>&1 || true
     fi
     if ! can_rw_dir guiuser "$ws_dir" && command -v setfacl >/dev/null 2>&1; then
@@ -380,10 +483,10 @@ for ws_dir in /workspace/downloads /workspace/out; do
   fi
 done
 
-if [ -d /workspace/input ] && ! can_rx_dir guiuser /workspace/input; then
+if [ -d /workspace/input ] && [ ! -L /workspace/input ] && path_has_no_symlinks /workspace/input && ! can_rx_dir guiuser /workspace/input; then
   chmod g+rx /workspace/input >/dev/null 2>&1 || true
   if ! can_rx_dir guiuser /workspace/input; then
-    chgrp guiuser /workspace/input >/dev/null 2>&1 || true
+    chgrp -h guiuser /workspace/input >/dev/null 2>&1 || true
     chmod 0755 /workspace/input >/dev/null 2>&1 || true
   fi
 fi
@@ -483,14 +586,29 @@ payload = {
     "adapter": adapter,
     "reason": reason,
 }
-with open("/run/hi0-gui/gpu.json", "w", encoding="utf-8") as f:
-    json.dump(payload, f, indent=2)
-    f.write("\n")
+gpu_dir = "/run/hi0-gui"
+gpu_json = os.path.join(gpu_dir, "gpu.json")
+if os.path.isdir(gpu_dir) and not os.path.islink(gpu_dir):
+    tmp_path = os.path.join(gpu_dir, f".gpu.json.{os.getpid()}.tmp")
+    try:
+        os.unlink(tmp_path)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+            f.write("\n")
+        if os.geteuid() == 0:
+            os.lchown(tmp_path, 1000, 1000)
+        os.replace(tmp_path, gpu_json)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 PY
-if [ -f /run/hi0-gui/gpu.json ]; then
-  chown -h guiuser:guiuser /run/hi0-gui/gpu.json || true
-  chmod 0644 /run/hi0-gui/gpu.json || true
-fi
 
 # Apply egress LAN/metadata firewall as root before launching guest processes
 if [ -x /usr/local/bin/hi0-firewall.sh ]; then
@@ -569,14 +687,14 @@ try:
 except Exception:
     pass
 PY
-  ) >/tmp/hi0-app-replay.log 2>&1 &
+  ) >/run/hi0-app-replay.log 2>&1 &
 fi
 
 # Non-blocking background replay of enabled on-demand Capability Packs from /opt/hi0-apps/capabilities.json
 if [ -f /opt/hi0-apps/capabilities.json ] && [ ! -L /opt/hi0-apps/capabilities.json ] && [ -x /usr/local/sbin/hi0-capability ]; then
   (
     /usr/local/sbin/hi0-capability replay || true
-  ) >/tmp/hi0-capability-replay.log 2>&1 &
+  ) >/run/hi0-capability-replay.log 2>&1 &
 fi
 
 cat >/run/hi0-gui-session.sh <<'HI0_GUI_SESSION_EOF'
