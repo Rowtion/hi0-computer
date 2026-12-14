@@ -1434,7 +1434,13 @@ test('POST /api/space/select updates HostBrowser downloadsDir while idle, runnin
   const waitForFile = async (filePath: string, timeoutMs = 8_000): Promise<boolean> => {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (existsSync(filePath)) return true;
+      if (existsSync(filePath)) {
+        try {
+          if (readFileSync(filePath, 'utf8').length > 0) return true;
+        } catch {
+          // Retry while Chrome finishes writing the download
+        }
+      }
       await new Promise((r) => setTimeout(r, 80));
     }
     return existsSync(filePath);

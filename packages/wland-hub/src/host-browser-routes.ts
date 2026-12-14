@@ -145,16 +145,26 @@ function isLocalOrContainerHostname(rawHost: string): boolean {
   return false;
 }
 
+export interface NormalizeHostBrowserUserUrlOptions extends HostBrowserNavigationUrlOptions {
+  /**
+   * Optional resolver mapping verified `/workspace/.../*.html` or `file:///workspace/.../*.html`
+   * targets to Hub's tokenized read-only `/api/space-preview/<token>/...` URL.
+   */
+  resolveSpacePreviewUrl?: (rawTarget: string) => string | null;
+}
+
 /**
  * Normalize and strictly validate a user-entered address-bar URL for the Host GPU Browser.
  * - Allows `http:`, `https:`, and `about:blank`.
+ * - Resolves verified `/workspace/.../*.html` and `file:///workspace/.../*.html` inputs
+ *   into Hub's tokenized Space preview URL when `options.resolveSpacePreviewUrl` is provided.
  * - Prepends `https://` for bare domain inputs (e.g. `example.com/docs`) that have no scheme.
- * - Strictly rejects `file:`, `chrome:`, `chrome-extension:`, `devtools:`, `view-source:`,
+ * - Strictly rejects arbitrary `file:`, `chrome:`, `chrome-extension:`, `devtools:`, `view-source:`,
  *   `javascript:`, `data:`, control chars, and embedded credentials.
  */
 export function normalizeHostBrowserUserUrl(
   rawUrl: string,
-  options?: HostBrowserNavigationUrlOptions,
+  options?: NormalizeHostBrowserUserUrlOptions,
 ): { ok: true; url: string } | { ok: false; error: string } {
   if (typeof rawUrl !== 'string') {
     return { ok: false, error: 'URL must be a string' };
@@ -169,6 +179,19 @@ export function normalizeHostBrowserUserUrl(
   const lower = trimmed.toLowerCase();
   if (lower === 'about:blank') {
     return { ok: true, url: 'about:blank' };
+  }
+  if (
+    options?.resolveSpacePreviewUrl &&
+    (trimmed.startsWith('/workspace/') || lower.startsWith('file:///workspace/'))
+  ) {
+    const previewUrl = options.resolveSpacePreviewUrl(trimmed);
+    if (previewUrl) {
+      return validateHostBrowserNavigationUrl(previewUrl, options);
+    }
+    return {
+      ok: false,
+      error: 'Workspace preview target must be an existing, symlink-free HTML file inside the active Space',
+    };
   }
   if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
     return validateHostBrowserNavigationUrl(trimmed, options);
@@ -292,6 +315,15 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
   const navUrlOptions: HostBrowserNavigationUrlOptions | undefined = deps.isAllowedLoopbackUrl
     ? { isAllowedLoopbackUrl: deps.isAllowedLoopbackUrl }
     : undefined;
+  const userUrlOptions: NormalizeHostBrowserUserUrlOptions | undefined =
+    deps.isAllowedLoopbackUrl || deps.resolveSpacePreviewUrl
+      ? {
+          ...(deps.isAllowedLoopbackUrl ? { isAllowedLoopbackUrl: deps.isAllowedLoopbackUrl } : {}),
+          ...(deps.resolveSpacePreviewUrl
+            ? { resolveSpacePreviewUrl: deps.resolveSpacePreviewUrl }
+            : {}),
+        }
+      : undefined;
 
   const wsClients = new Map<WebSocket, { clientId: string }>();
   let unsubFrames: (() => void) | null = null;
@@ -300,10 +332,18 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
   let lastFrameTargetId: string | null = null;
   let lastFrameViewportSig: string | null = null;
   let lastActiveSurface: HostBrowserActiveSurface = null;
+  let lastBroadcastSurface: HostBrowserActiveSurface | undefined = undefined;
   let cachedTabs: HostBrowserTabItem[] = [];
+  let cachedTabsEpoch = 0;
+  let pendingSurfaceHydration: Promise<void> | null = null;
   let closed = false;
 
   const isEnabled = (): boolean => !demoMode && Boolean(hostBrowser?.isAvailable());
+
+  const updateCachedTabs = (tabs: HostBrowserTabItem[]): void => {
+    cachedTabs = tabs;
+    cachedTabsEpoch += 1;
+  };
 
   const broadcastText = (payload: string): void => {
     for (const client of wsClients.keys()) {
@@ -315,6 +355,11 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         }
       }
     }
+  };
+
+  const broadcastStateEvent = (event: HostBrowserStateEvent): void => {
+    lastBroadcastSurface = event.activeSurface ?? null;
+    broadcastText(JSON.stringify(event));
   };
 
   const buildStateSnapshot = (overrides?: {
@@ -355,18 +400,72 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     const changed = lastActiveSurface !== next;
     lastActiveSurface = next;
     if (opts?.tabs) {
-      cachedTabs = opts.tabs;
+      updateCachedTabs(opts.tabs);
     }
-    if ((changed || opts?.forceBroadcast) && wsClients.size > 0 && isEnabled()) {
+    if (!(changed || opts?.forceBroadcast) || wsClients.size === 0 || !isEnabled() || !hostBrowser) {
+      return;
+    }
+
+    const st = hostBrowser.getStatus();
+    const effectiveRunning = opts?.running ?? st.running;
+    const needsTabsHydration =
+      !opts?.tabs &&
+      effectiveRunning &&
+      st.tabCount > 0 &&
+      cachedTabs.length === 0;
+
+    if (!needsTabsHydration) {
       const snapshot = buildStateSnapshot({
         running: opts?.running,
         tabs: opts?.tabs,
         activeTabId: opts?.activeTabId,
       });
       if (snapshot) {
-        broadcastText(JSON.stringify(snapshot));
+        broadcastStateEvent(snapshot);
       }
+      return;
     }
+
+    // Hydrate tabs from hostBrowser before broadcasting so we NEVER emit `{ running: true, tabs: [] }`
+    // for a running browser with open tabs (which would clear frontend tabs and unmount <Hi0BrowserWindow>).
+    if (pendingSurfaceHydration) {
+      return;
+    }
+    const startEpoch = cachedTabsEpoch;
+    pendingSurfaceHydration = hostBrowser
+      .listTabs()
+      .then((tabsRes) => {
+        if (closed || !hostBrowser || wsClients.size === 0 || !isEnabled()) return;
+        const latestStatus = hostBrowser.getStatus();
+        if (cachedTabsEpoch === startEpoch) {
+          if (tabsRes.ok && tabsRes.tabs.length > 0) {
+            updateCachedTabs(tabsRes.tabs);
+          } else if (!latestStatus.running || latestStatus.tabCount === 0) {
+            updateCachedTabs([]);
+          }
+        } else if (lastBroadcastSurface === lastActiveSurface) {
+          // A newer authoritative state/tab broadcast already fired with the current surface.
+          return;
+        }
+        if (latestStatus.running && latestStatus.tabCount > 0 && cachedTabs.length === 0) {
+          return;
+        }
+        const snapshot = buildStateSnapshot({
+          running: latestStatus.running,
+          tabs: latestStatus.running ? cachedTabs : [],
+          activeTabId:
+            cachedTabsEpoch === startEpoch && tabsRes.ok && tabsRes.activeTabId !== undefined
+              ? tabsRes.activeTabId
+              : latestStatus.activeTabId,
+        });
+        if (snapshot) {
+          broadcastStateEvent(snapshot);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        pendingSurfaceHydration = null;
+      });
   };
 
   const broadcastCursor = (cursor: { x: number; y: number; action?: string; ts?: number }): void => {
@@ -413,18 +512,16 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           lastFrameTargetId = null;
           lastFrameViewportSig = null;
         }
-        cachedTabs = state.running ? state.tabs : [];
+        updateCachedTabs(state.running ? state.tabs : []);
         if (!state.running || state.tabs.length === 0) {
           if (lastActiveSurface === 'host-browser') {
             lastActiveSurface = null;
           }
         }
-        broadcastText(
-          JSON.stringify({
-            ...state,
-            activeSurface: lastActiveSurface,
-          } satisfies HostBrowserStateEvent),
-        );
+        broadcastStateEvent({
+          ...state,
+          activeSurface: lastActiveSurface,
+        });
       });
     }
   };
@@ -443,9 +540,9 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     const tabsRes = st.running ? await hostBrowser.listTabs().catch(() => null) : null;
     if (ws.readyState !== WebSocket.OPEN) return;
     if (tabsRes?.tabs) {
-      cachedTabs = tabsRes.tabs;
+      updateCachedTabs(tabsRes.tabs);
     } else if (!st.running) {
-      cachedTabs = [];
+      updateCachedTabs([]);
     }
     const statePayload: HostBrowserStateEvent = {
       type: 'state',
@@ -770,7 +867,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (isEnabled() && hostBrowser) {
         try {
           const result = await hostBrowser.closeAll();
-          cachedTabs = [];
+          updateCachedTabs([]);
           if (lastActiveSurface === 'host-browser') {
             setActiveSurface(null, { running: false, tabs: [], activeTabId: null });
           }
@@ -829,6 +926,9 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       try {
         if (req.method === 'GET' && url.pathname === '/api/browser/tabs') {
           const result = await hostBrowser.listTabs();
+          if (result.ok) {
+            updateCachedTabs(result.tabs);
+          }
           sendJson(res, result.ok ? 200 : 400, result);
           return true;
         }
@@ -844,7 +944,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         if (url.pathname === '/api/browser/tabs/new') {
           let targetUrl: string | undefined;
           if (typeof body.url === 'string' && body.url.trim() !== '') {
-            const checked = normalizeHostBrowserUserUrl(body.url, navUrlOptions);
+            const checked = normalizeHostBrowserUserUrl(body.url, userUrlOptions);
             if (!checked.ok) {
               sendJson(res, 400, { ok: false, backend: 'host-cdp', error: checked.error });
               return true;
@@ -889,7 +989,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           }
           const result = await hostBrowser.closeTab(tabId);
           if (result.ok) {
-            cachedTabs = result.tabs;
+            updateCachedTabs(result.tabs);
             if (result.tabs.length === 0 && lastActiveSurface === 'host-browser') {
               setActiveSurface(null, { running: false, tabs: [], activeTabId: null });
             }
@@ -904,7 +1004,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
             sendJson(res, 400, { ok: false, backend: 'host-cdp', error: 'url is required' });
             return true;
           }
-          const checked = normalizeHostBrowserUserUrl(rawUrl, navUrlOptions);
+          const checked = normalizeHostBrowserUserUrl(rawUrl, userUrlOptions);
           if (!checked.ok) {
             sendJson(res, 400, { ok: false, backend: 'host-cdp', error: checked.error });
             return true;
@@ -945,6 +1045,9 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           );
           if (result.ok) {
             const list = await hostBrowser.listTabs().catch(() => null);
+            if (list?.ok) {
+              updateCachedTabs(list.tabs);
+            }
             sendJson(res, 200, {
               ...result,
               ...(list ? { activeTabId: list.activeTabId, tabs: list.tabs } : {}),

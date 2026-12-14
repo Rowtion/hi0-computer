@@ -16,6 +16,8 @@ import {
   type HostBrowserViewport,
 } from '../src/host-browser-manager.js';
 import {
+  createHostBrowserRouteController,
+  normalizeHostBrowserUserUrl,
   shouldRouteAppLaunchToHostBrowser,
   type HostBrowserLike,
 } from '../src/host-browser-routes.js';
@@ -1161,6 +1163,288 @@ test('Seam 3 (real Chrome E2E): app_launch opens Space HTML preview in Host GPU 
     await hub.close();
     secretServer.closeAllConnections?.();
     await new Promise<void>((r) => secretServer.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 6. Verifier regression tests: empty-tabs broadcast race & omnibar /workspace/.../*.html
+// ---------------------------------------------------------------------------
+
+test('Regression: setActiveSurface hydrates tabs instead of broadcasting tabs:[] while browser is running with open tabs', async () => {
+  const openTab: HostBrowserTabItem = {
+    id: 'tab-cdp-1',
+    appId: 'host-browser:tab-cdp-1',
+    targetId: 'tab-cdp-1',
+    title: 'Already Open Tab',
+    url: 'https://example.com/',
+    canGoBack: false,
+    canGoForward: false,
+  };
+
+  let releaseListTabs: (() => void) | null = null;
+  let listTabsGate: Promise<void> | null = new Promise<void>((resolve) => {
+    releaseListTabs = resolve;
+  });
+  let listTabsCalls = 0;
+
+  const runningBrowser: HostBrowserLike = {
+    isAvailable: () => true,
+    isRunning: () => true,
+    getStatus: () => ({
+      ok: true,
+      backend: 'host-cdp',
+      available: true,
+      running: true,
+      activeTabId: openTab.id,
+      tabCount: 1,
+      viewport: { width: 1280, height: 800, dpr: 2 },
+      binary: { name: 'Mock Chrome', kind: 'chrome', path: '/mock/chrome' },
+      pid: 4242,
+      debugPort: 9222,
+    }),
+    ensureStarted: async () => undefined,
+    stop: async () => undefined,
+    setDownloadsDir: async () => undefined,
+    listTabs: async () => {
+      listTabsCalls += 1;
+      if (listTabsGate) {
+        await listTabsGate;
+      }
+      return {
+        ok: true,
+        backend: 'host-cdp',
+        activeTabId: openTab.id,
+        tabs: [openTab],
+      };
+    },
+    newTab: async () => ({ ok: true, backend: 'host-cdp', activeTabId: openTab.id, tabs: [openTab] }),
+    activateTab: async () => ({ ok: true, backend: 'host-cdp', activeTabId: openTab.id, tabs: [openTab] }),
+    closeTab: async () => ({ ok: true, backend: 'host-cdp', activeTabId: null, tabs: [] }),
+    navigate: async () => ({ ok: true, backend: 'host-cdp', tabId: openTab.id, url: openTab.url }),
+    history: async (_t, action) => ({ ok: true, backend: 'host-cdp', action }),
+    resizeViewport: async (w, h, dpr = 2) => ({ width: w, height: h, dpr }),
+    closeAll: async () => ({ ok: true, backend: 'host-cdp', activeTabId: null, tabs: [] }),
+    captureScreenshot: async () => ({
+      ok: true,
+      targetId: openTab.id,
+      format: 'png',
+      data: '',
+      width: 1280,
+      height: 800,
+    }),
+    subscribeFrames: () => () => undefined,
+    subscribeState: () => () => undefined,
+    dispatchInput: async () => ({ ok: true }),
+    cdpTargets: async () => [],
+    cdpCommand: async () => ({ ok: true, targetId: openTab.id, result: {} }),
+    cdpBatch: async () => ({ ok: true, targetId: openTab.id, results: [] }),
+  };
+
+  const sentMessages: Array<Record<string, unknown>> = [];
+  const fakeWs = {
+    readyState: WebSocket.OPEN,
+    bufferedAmount: 0,
+    send: (payload: string) => {
+      sentMessages.push(JSON.parse(payload) as Record<string, unknown>);
+    },
+    on: () => undefined,
+    close: () => undefined,
+  } as unknown as WebSocket;
+
+  const controller = createHostBrowserRouteController({
+    demoMode: false,
+    hostBrowser: runningBrowser,
+    canForwardInput: () => false,
+    shadowClientId: '__hi0_shadow__',
+    isValidShadowAuthToken: () => false,
+    readJsonBody: async () => ({}),
+    sendJson: () => undefined,
+  });
+
+  try {
+    // 1. Attach WS while browser is ALREADY running with 1 open tab (cachedTabs === []) and listTabs() is in-flight
+    controller.attachWebSocket(fakeWs, new URL('http://127.0.0.1:18888/ws/host-browser?clientId=local-console'));
+
+    // Trigger markWaylandActive() BEFORE sendInitialWsSnapshot's listTabs() resolves!
+    controller.getRuntimeBridge().markWaylandActive();
+
+    // Must NOT synchronously broadcast `{ running: true, tabs: [] }`!
+    assert.equal(sentMessages.length, 0, 'Must not broadcast empty tabs:[] before tabs hydrate');
+
+    // Release listTabs() -> both snapshot & hydrated surface broadcast MUST carry the real open tab!
+    listTabsGate = null;
+    releaseListTabs?.();
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.ok(sentMessages.length >= 1, 'Expected hydrated state messages after listTabs resolves');
+    for (const msg of sentMessages) {
+      if (msg.type === 'state' && msg.running === true) {
+        const tabs = msg.tabs as HostBrowserTabItem[];
+        assert.equal(tabs.length, 1, `Never emit tabs:[] while browser is running with open tabs: ${JSON.stringify(msg)}`);
+        assert.equal(tabs[0]?.id, openTab.id);
+      }
+    }
+    const lastMsg = sentMessages.at(-1)!;
+    assert.equal(lastMsg.activeSurface, 'wayland');
+    assert.equal((lastMsg.tabs as HostBrowserTabItem[]).length, 1);
+
+    // 2. Also verify GET /api/browser/tabs hydrates cachedTabs on a fresh controller
+    const freshController = createHostBrowserRouteController({
+      demoMode: false,
+      hostBrowser: runningBrowser,
+      canForwardInput: () => false,
+      shadowClientId: '__hi0_shadow__',
+      isValidShadowAuthToken: () => false,
+      readJsonBody: async () => ({}),
+      sendJson: () => undefined,
+    });
+    const freshMsgs: Array<Record<string, unknown>> = [];
+    const freshWs = {
+      readyState: WebSocket.OPEN,
+      bufferedAmount: 0,
+      send: (payload: string) => {
+        freshMsgs.push(JSON.parse(payload) as Record<string, unknown>);
+      },
+      on: () => undefined,
+      close: () => undefined,
+    } as unknown as WebSocket;
+
+    try {
+      await freshController.handleHttp(
+        { method: 'GET' } as never,
+        {} as never,
+        new URL('http://127.0.0.1:18888/api/browser/tabs'),
+      );
+      const callsAfterGetTabs = listTabsCalls;
+      freshController.attachWebSocket(freshWs, new URL('http://127.0.0.1:18888/ws/host-browser?clientId=local-console'));
+      freshController.getRuntimeBridge().markWaylandActive();
+      // Because GET /api/browser/tabs already populated cachedTabs, markWaylandActive broadcasts synchronously with real tabs!
+      const waylandBroadcast = freshMsgs.find((m) => m.type === 'state' && m.activeSurface === 'wayland');
+      assert.ok(waylandBroadcast, 'Expected immediate synchronous broadcast when cachedTabs is already warm');
+      assert.equal((waylandBroadcast.tabs as HostBrowserTabItem[]).length, 1);
+      assert.equal(listTabsCalls, callsAfterGetTabs + 1); // only sendInitialWsSnapshot called listTabs
+    } finally {
+      await freshController.close();
+    }
+  } finally {
+    await controller.close();
+  }
+});
+
+test('Regression: omnibar /api/browser/tabs/new & /navigate resolve safe /workspace/.../*.html while rejecting symlinks, dotfiles, traversal, and non-HTML', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-omnibar-preview-'));
+  const workspaceDir = join(root, 'workspace');
+  const outsideDir = join(root, 'outside');
+  mkdirSync(join(workspaceDir, 'out'), { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+
+  writeFileSync(join(workspaceDir, 'out', 'demo.html'), '<h1>Demo</h1>');
+  writeFileSync(join(workspaceDir, 'out', 'page2.html'), '<h1>Page 2</h1>');
+  writeFileSync(join(workspaceDir, 'out', 'tool.py'), 'print(1)');
+  writeFileSync(join(workspaceDir, '.env'), 'SECRET=1');
+  writeFileSync(join(outsideDir, 'outside.html'), '<h1>OUTSIDE</h1>');
+  symlinkSync(join(outsideDir, 'outside.html'), join(workspaceDir, 'out', 'sym.html'));
+
+  const mock = createLightweightMockHostBrowser();
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    workspaceDir,
+    hostBrowser: mock.browser,
+  });
+
+  try {
+    // Unit-level normalizeHostBrowserUserUrl check
+    const preview = createWorkspacePreviewController({
+      getWorkspaceDir: () => workspaceDir,
+      getHubPort: () => hub.port,
+    });
+    const normOpts = {
+      isAllowedLoopbackUrl: (u: URL) => preview.isAllowedPreviewUrl(u),
+      resolveSpacePreviewUrl: (t: string) => preview.resolveWorkspaceHtmlUrl(t),
+    };
+    const normOk = normalizeHostBrowserUserUrl('/workspace/out/demo.html?tab=1#top', normOpts);
+    assert.equal(normOk.ok, true);
+    if (normOk.ok) {
+      assert.equal(
+        normOk.url,
+        `http://127.0.0.1:${hub.port}${SPACE_PREVIEW_ROUTE_PREFIX}${preview.token}/out/demo.html?tab=1#top`,
+      );
+    }
+    assert.equal(normalizeHostBrowserUserUrl('/workspace/out/sym.html', normOpts).ok, false);
+    assert.equal(normalizeHostBrowserUserUrl('/workspace/.env', normOpts).ok, false);
+    assert.equal(normalizeHostBrowserUserUrl('/workspace/out/tool.py', normOpts).ok, false);
+    assert.equal(normalizeHostBrowserUserUrl('file:///etc/hosts', normOpts).ok, false);
+
+    // 1. POST /api/browser/tabs/new with masked omnibar path `/workspace/out/demo.html` succeeds!
+    const newRes = await fetch(`${hub.url}/api/browser/tabs/new`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: '/workspace/out/demo.html' }),
+    });
+    assert.equal(newRes.status, 200);
+    const newJson = (await newRes.json()) as {
+      ok: boolean;
+      activeTabId: string;
+      tab?: { url: string };
+    };
+    assert.equal(newJson.ok, true);
+    assert.ok(newJson.tab?.url.startsWith(`http://127.0.0.1:${hub.port}${SPACE_PREVIEW_ROUTE_PREFIX}`));
+    assert.ok(newJson.tab?.url.endsWith('/out/demo.html'));
+
+    // Verify the resolved URL actually serves the workspace HTML with 200 + nosniff
+    const fetchPreview = await fetch(newJson.tab!.url);
+    assert.equal(fetchPreview.status, 200);
+    assert.equal(fetchPreview.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(await fetchPreview.text(), '<h1>Demo</h1>');
+
+    // 2. POST /api/browser/tabs/navigate with `/workspace/out/page2.html?v=2#sec` succeeds!
+    const navRes = await fetch(`${hub.url}/api/browser/tabs/navigate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: newJson.activeTabId, url: '/workspace/out/page2.html?v=2#sec' }),
+    });
+    assert.equal(navRes.status, 200);
+    const navJson = (await navRes.json()) as { ok: boolean; url?: string };
+    assert.equal(navJson.ok, true);
+    assert.ok(navJson.url?.endsWith('/out/page2.html?v=2#sec'));
+
+    // 3. POST /api/browser/tabs/navigate with `file:///workspace/out/demo.html` succeeds!
+    const navFileRes = await fetch(`${hub.url}/api/browser/tabs/navigate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: newJson.activeTabId, url: 'file:///workspace/out/demo.html' }),
+    });
+    assert.equal(navFileRes.status, 200);
+
+    // 4. Adversarial omnibar inputs MUST all return HTTP 400 on both /tabs/new and /tabs/navigate
+    for (const badUrl of [
+      '/workspace/out/sym.html',
+      'file:///workspace/out/sym.html',
+      '/workspace/.env',
+      '/workspace/../outside/outside.html',
+      '/workspace/out/tool.py',
+      '/workspace/out/does-not-exist.html',
+      'file:///etc/hosts',
+      `http://127.0.0.1:${hub.port}/api/status`,
+    ]) {
+      const rNav = await fetch(`${hub.url}/api/browser/tabs/navigate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: newJson.activeTabId, url: badUrl }),
+      });
+      assert.equal(rNav.status, 400, `Expected 400 on /tabs/navigate for ${badUrl}`);
+
+      const rNew = await fetch(`${hub.url}/api/browser/tabs/new`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: badUrl }),
+      });
+      assert.equal(rNew.status, 400, `Expected 400 on /tabs/new for ${badUrl}`);
+    }
+  } finally {
+    await hub.close();
     rmSync(root, { recursive: true, force: true });
   }
 });
