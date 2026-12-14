@@ -708,7 +708,7 @@ export function Hi0Onboarding({
   );
   const showConnectChecklist = isReady && connectableClients.length > 0;
   const visibleConnectClients = useMemo(
-    () => (showAllConnectClients ? connectableClients : connectableClients.slice(0, 3)),
+    () => (showAllConnectClients ? connectableClients : connectableClients.slice(0, 12)),
     [connectableClients, showAllConnectClients],
   );
   const hiddenConnectCount = Math.max(0, connectableClients.length - visibleConnectClients.length);
@@ -1455,52 +1455,63 @@ export function Hi0Onboarding({
               </div>
             ) : (
               <section
-                className="hi0-os-ob__connect-card"
+                className="hi0-os-ob__connect-stage"
                 aria-label={t('onboarding.os.connectTitle')}
               >
-                <div className="hi0-os-ob__connect-list">
+                <div
+                  className="hi0-os-ob__orb-grid"
+                  data-dense={visibleConnectClients.length > 5 || undefined}
+                >
                   {visibleConnectClients.map((client) => {
                     const meta = BUILTIN_AGENT_META[client.id];
                     const displayName = meta?.name ?? client.name;
                     const isChecked = selectedClientIds.includes(client.id);
                     return (
-                      <label
+                      <button
                         key={client.id}
-                        className="hi0-os-ob__client-row"
-                        data-checked={isChecked || undefined}
+                        type="button"
+                        role="checkbox"
+                        aria-checked={isChecked}
+                        disabled={connectingClients}
+                        className="hi0-os-ob__orb-tile"
+                        data-selected={isChecked || undefined}
+                        onClick={() => toggleClientSelection(client.id)}
                       >
-                        <input
-                          type="checkbox"
-                          className="hi0-os-ob__checkbox"
-                          checked={isChecked}
-                          disabled={connectingClients}
-                          onChange={() => toggleClientSelection(client.id)}
-                        />
-                        {meta ? (
-                          <span className={`hi0-os-ob__client-orb ${meta.avClass}`} aria-hidden="true">
+                        <span
+                          className={`hi0-os-ob__orb ${meta?.avClass ?? 'hi0-ob-av-light'}`}
+                          aria-hidden="true"
+                        >
+                          {meta ? (
                             <img
                               src={meta.iconUrl}
                               alt=""
-                              className={meta.invertIcon ? 'hi0-os-ob__client-icon--invert' : undefined}
+                              className={
+                                meta.invertIcon
+                                  ? 'hi0-os-ob__orb-icon hi0-os-ob__orb-icon--invert'
+                                  : 'hi0-os-ob__orb-icon'
+                              }
                             />
+                          ) : null}
+                          <span className="hi0-os-ob__orb-check">
+                            <Check size={12} strokeWidth={3} />
                           </span>
-                        ) : null}
-                        <span className="hi0-os-ob__client-name">{displayName}</span>
-                      </label>
+                        </span>
+                        <span className="hi0-os-ob__orb-name">{displayName}</span>
+                      </button>
                     );
                   })}
-                  {hiddenConnectCount > 0 ? (
-                    <button
-                      type="button"
-                      className="hi0-os-ob__connect-more"
-                      onClick={() => setShowAllConnectClients(true)}
-                    >
-                      {t('onboarding.os.connectMore', { count: hiddenConnectCount })}
-                    </button>
-                  ) : null}
                 </div>
+                {hiddenConnectCount > 0 ? (
+                  <button
+                    type="button"
+                    className="hi0-os-ob__orb-more"
+                    onClick={() => setShowAllConnectClients(true)}
+                  >
+                    {t('onboarding.os.connectMore', { count: hiddenConnectCount })}
+                  </button>
+                ) : null}
                 {alreadyConnectedSummary ? (
-                  <div className="hi0-os-ob__connect-foot">
+                  <div className="hi0-os-ob__connected-note">
                     <Check size={13} strokeWidth={2.3} aria-hidden="true" />
                     <span>
                       {t('onboarding.os.connectConnectedSummary', {

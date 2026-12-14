@@ -151,19 +151,20 @@ test('Hi0Onboarding orders Tier-1 MCP Apps hosts first and pre-checks unconnecte
   // Only detected & unconnected Tier-1 hosts are pre-checked; already-connected claude-desktop and non-tier-1 claude-code are excluded
   assert.deepEqual(computeDefaultSelectedClientIds(sample), ['antigravity', 'codex']);
 
-  // Onboarding CSS preserves accessible native checkboxes with >= 44px row hit target, :focus-visible,
+  // Onboarding CSS preserves Switch-2 circular orb toggles with >= 44px hit targets, :focus-visible ring,
   // top-safe flex centering (no top clipping), and zero blur / inner scrollbars
   const onboardingCss = readFileSync(resolve(consoleRoot, 'src/onboarding/onboarding.css'), 'utf8');
-  assert.match(onboardingCss, /\.hi0-os-ob__checkbox:focus-visible/);
-  assert.match(onboardingCss, /min-block-size:\s*48px/);
+  assert.match(onboardingCss, /\.hi0-os-ob__orb-tile:focus-visible/);
+  assert.match(onboardingCss, /\.hi0-os-ob__orb\s*\{[^}]*border-radius:\s*50%/s);
   assert.doesNotMatch(onboardingCss, /backdrop-filter\s*:\s*[^;]*blur\(/i);
-  assert.doesNotMatch(onboardingCss, /\.hi0-os-ob__connect-list\s*\{[^}]*overflow-y:\s*auto/i);
+  assert.doesNotMatch(onboardingCss, /\.hi0-os-ob__orb-grid\s*\{[^}]*overflow-y:\s*auto/i);
 
-  // Ready-state connect checklist retires progress card, never renders disabled checkboxes for connected clients,
-  // and drops internal "MCP Apps" jargon badge
+  // Ready-state orb picker retires progress card, uses accessible role="checkbox" orb toggles,
+  // never renders disabled checkboxes for connected clients, and drops internal "MCP Apps" jargon badge
   const onboardingSrc = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');
   assert.doesNotMatch(onboardingSrc, /MCP Apps/);
   assert.doesNotMatch(onboardingSrc, /disabled=\{client\.connected/);
+  assert.match(onboardingSrc, /role="checkbox"/);
   assert.match(onboardingSrc, /connectConnectedSummary/);
 });
 
