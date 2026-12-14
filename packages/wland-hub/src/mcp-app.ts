@@ -154,7 +154,9 @@ const APP_ONLY_TOOL_DEFINITIONS: readonly McpAppToolListItem[] = [
   },
 ];
 
-const ANTIGRAVITY_AUX_PANE_TOOLS = new Set(['hi0_search', 'hi0_execute', 'ui_screenshot']);
+// Antigravity deduplicates aux_pane tabs per tool name, so only hi0_execute owns the
+// Code Mode aux_pane + global entrypoints (avoiding duplicate "Hi0 Computer" side-pane tabs).
+const ANTIGRAVITY_AUX_PANE_TOOLS = new Set(['hi0_execute', 'ui_screenshot']);
 const ANTIGRAVITY_GLOBAL_ENTRYPOINT_TOOLS = new Set(['hi0_execute']);
 const ANTIGRAVITY_INLINE_VIEW_TOOLS = new Set(['human_takeover']);
 const INLINE_HOST_VIEW_TOOLS = new Set(['hi0_screenshot', 'human_takeover', 'ui_screenshot']);

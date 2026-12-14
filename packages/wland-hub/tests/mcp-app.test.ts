@@ -260,19 +260,9 @@ test('MCP Apps SEP-1865 negotiation, token isolation, WS viewer stream, and take
     });
     assert.equal(toolsByName.get(HI0_MCP_PRESENT_TOOL_NAME)?._meta?.['com.google.antigravity/ui'], undefined);
     assert.equal(toolsByName.get('hi0_screenshot')?._meta, undefined);
-    // hi0_search opens the right-side aux_pane immediately at task start (before hi0_execute runs),
-    // without adding a duplicate global left-sidebar entry.
-    const searchTool = toolsByName.get('hi0_search');
-    assert.deepEqual(searchTool?._meta?.ui, { resourceUri: HI0_MCP_APP_RESOURCE_URI });
-    const searchEntrypoints = (
-      searchTool?._meta?.['com.google.antigravity/ui'] as {
-        entrypoints?: Array<{ type: string; title: string }>;
-      }
-    )?.entrypoints;
-    assert.deepEqual(
-      searchEntrypoints?.map((e) => e.type),
-      ['aux_pane'],
-    );
+    // Keep hi0_search without aux_pane so Antigravity (which deduplicates aux_pane per tool name)
+    // never opens duplicate "Hi0 Computer" side-pane tabs alongside hi0_execute.
+    assert.equal(toolsByName.get('hi0_search')?._meta, undefined);
 
     for (const hiddenName of [
       'hi0_app_frame',
