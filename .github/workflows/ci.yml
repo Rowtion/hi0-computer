@@ -44,6 +44,10 @@ jobs:
       - name: Typecheck workspace
         run: pnpm typecheck
 
+      - name: Allow Chromium user-namespace sandbox on Ubuntu 24.04 runners
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
       - name: Run unit tests
         run: pnpm test
 

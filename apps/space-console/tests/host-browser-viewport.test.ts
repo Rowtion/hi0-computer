@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { registerHooks } from 'node:module';
+import { register } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -9,18 +9,20 @@ import { renderToStaticMarkup } from 'react-dom/server';
 
 (globalThis as { React?: unknown }).React = React;
 
-registerHooks({
-  load(url, context, nextLoad) {
-    if (/\.css(\?.*)?$/i.test(url)) {
-      return {
-        format: 'module',
-        shortCircuit: true,
-        source: 'export default {};',
-      };
-    }
-    return nextLoad(url, context);
-  },
-});
+// Use node:module `register()` (Node 20.6+ / 22.14+) rather than `registerHooks()` (Node 22.15+).
+const cssLoaderSource = `
+export async function load(url, context, nextLoad) {
+  if (/\\.css(\\?.*)?$/i.test(url)) {
+    return {
+      format: 'module',
+      shortCircuit: true,
+      source: 'export default {};',
+    };
+  }
+  return nextLoad(url, context);
+}
+`;
+register(`data:text/javascript;base64,${Buffer.from(cssLoaderSource, 'utf8').toString('base64')}`);
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
