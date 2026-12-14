@@ -610,6 +610,7 @@ export function Hi0Onboarding({
   const [hostClients, setHostClients] = useState<HostMcpClientStatus[]>([]);
   const [selectedClientIds, setSelectedClientIds] = useState<BuiltinClientId[]>([]);
   const selectionInitializedRef = useRef(false);
+  const [showAllConnectClients, setShowAllConnectClients] = useState(false);
   const [connectingClients, setConnectingClients] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
 
@@ -693,11 +694,31 @@ export function Hi0Onboarding({
     () => selectOnboardingClients(hostClients),
     [hostClients],
   );
-  const pendingSelectedClients = useMemo(
-    () => onboardingClients.filter((c) => !c.connected && selectedClientIds.includes(c.id)),
-    [onboardingClients, selectedClientIds],
+  const connectableClients = useMemo(
+    () => onboardingClients.filter((c) => !c.connected),
+    [onboardingClients],
   );
-  const showConnectChecklist = isReady && onboardingClients.length > 0;
+  const alreadyConnectedClients = useMemo(
+    () => onboardingClients.filter((c) => c.connected),
+    [onboardingClients],
+  );
+  const pendingSelectedClients = useMemo(
+    () => connectableClients.filter((c) => selectedClientIds.includes(c.id)),
+    [connectableClients, selectedClientIds],
+  );
+  const showConnectChecklist = isReady && connectableClients.length > 0;
+  const visibleConnectClients = useMemo(
+    () => (showAllConnectClients ? connectableClients : connectableClients.slice(0, 3)),
+    [connectableClients, showAllConnectClients],
+  );
+  const hiddenConnectCount = Math.max(0, connectableClients.length - visibleConnectClients.length);
+  const alreadyConnectedSummary = useMemo(() => {
+    if (alreadyConnectedClients.length === 0) return '';
+    const sep = locale === 'zh-Hans' ? '、' : ', ';
+    return alreadyConnectedClients
+      .map((c) => BUILTIN_AGENT_META[c.id]?.name ?? c.name)
+      .join(sep);
+  }, [alreadyConnectedClients, locale]);
 
   // Poll Apple Container .pkg installer status & auto-recheck when user returns from macOS Installer
   useEffect(() => {
@@ -1090,6 +1111,7 @@ export function Hi0Onboarding({
       setExiting(false);
       setConnectingClients(false);
       setConnectError(null);
+      setShowAllConnectClients(false);
       selectionInitializedRef.current = false;
       if (exitTimerRef.current !== null) {
         window.clearTimeout(exitTimerRef.current);
@@ -1273,188 +1295,185 @@ export function Hi0Onboarding({
         <h1 className="hi0-os-ob__title">{headingText}</h1>
         <p className="hi0-os-ob__subtitle">{subtitleText}</p>
 
-        {/* Unified WebGL Wave Progress Vessel — hidden completely until user confirms */}
-        <div className="hi0-os-ob__mount" data-shown={confirmed}>
+        {/* Unified WebGL Wave Progress Vessel — retires cleanly when ready-state AI app picker appears */}
+        <div
+          className="hi0-os-ob__mount"
+          data-shown={confirmed}
+          data-connect-mode={showConnectChecklist || undefined}
+        >
           <div className="hi0-os-ob__mount-inner">
-            <div className="hi0-os-ob__card" data-compact={showConnectChecklist || undefined}>
-              {confirmed ? (
-                <WaveBackgroundCanvas
-                  targetProgress={waveTarget}
-                  energyMode={isReady ? 'done' : isNeedEngine || isError ? 'paused' : 'running'}
-                  isDark={isDark}
-                  reducedMotion={reducedMotion}
-                />
-              ) : null}
+            {!showConnectChecklist ? (
+              <div className="hi0-os-ob__card">
+                {confirmed ? (
+                  <WaveBackgroundCanvas
+                    targetProgress={waveTarget}
+                    energyMode={isReady ? 'done' : isNeedEngine || isError ? 'paused' : 'running'}
+                    isDark={isDark}
+                    reducedMotion={reducedMotion}
+                  />
+                ) : null}
 
-              <div className="hi0-os-ob__content">
-                <div className="hi0-os-ob__header">
-                  <span className="hi0-os-ob__card-title">{t('onboarding.os.cardTitle')}</span>
-                  <div className="hi0-os-ob__header-right">
-                    {isReady ? (
-                      <Badge size="sm" tone="success">
-                        {t('onboarding.os.doneBadge')}
-                      </Badge>
-                    ) : downloadPct !== null ? (
-                      <span className="hi0-os-ob__pct">{downloadPct}%</span>
-                    ) : phaseHeaderLabel ? (
-                      <span className="hi0-os-ob__phase-label">{phaseHeaderLabel}</span>
-                    ) : null}
+                <div className="hi0-os-ob__content">
+                  <div className="hi0-os-ob__header">
+                    <span className="hi0-os-ob__card-title">{t('onboarding.os.cardTitle')}</span>
+                    <div className="hi0-os-ob__header-right">
+                      {isReady ? (
+                        <Badge size="sm" tone="success">
+                          {t('onboarding.os.doneBadge')}
+                        </Badge>
+                      ) : downloadPct !== null ? (
+                        <span className="hi0-os-ob__pct">{downloadPct}%</span>
+                      ) : phaseHeaderLabel ? (
+                        <span className="hi0-os-ob__phase-label">{phaseHeaderLabel}</span>
+                      ) : null}
+                    </div>
                   </div>
-                </div>
 
-                <div className="hi0-os-ob__list">
-                  {/* Row 0: Runtime component check (+ inline single-button Apple Container / WSL 2) */}
-                  <div className="hi0-os-ob__row" data-visible={confirmed} data-state={row0State}>
-                    <div className="hi0-os-ob__row-inner">
-                      <div className="hi0-os-ob__row-main">
-                        <span className="hi0-os-ob__glyph">
-                          {row0State === 'done' ? (
-                            <CheckBadge />
-                          ) : row0State === 'warn' ? (
-                            <span className="hi0-os-ob__warn-dot" aria-hidden="true">!</span>
-                          ) : row0State === 'error' ? (
-                            <span className="hi0-os-ob__err-dot" aria-hidden="true">!</span>
-                          ) : (
-                            <SpinnerIcon />
-                          )}
-                        </span>
-                        <span className="hi0-os-ob__row-label">{t('onboarding.os.taskCheck')}</span>
-                        <span className="hi0-os-ob__row-sub">{row0Sub}</span>
-                      </div>
+                  <div className="hi0-os-ob__list">
+                    {/* Row 0: Runtime component check (+ inline single-button Apple Container / WSL 2) */}
+                    <div className="hi0-os-ob__row" data-visible={confirmed} data-state={row0State}>
+                      <div className="hi0-os-ob__row-inner">
+                        <div className="hi0-os-ob__row-main">
+                          <span className="hi0-os-ob__glyph">
+                            {row0State === 'done' ? (
+                              <CheckBadge />
+                            ) : row0State === 'warn' ? (
+                              <span className="hi0-os-ob__warn-dot" aria-hidden="true">!</span>
+                            ) : row0State === 'error' ? (
+                              <span className="hi0-os-ob__err-dot" aria-hidden="true">!</span>
+                            ) : (
+                              <SpinnerIcon />
+                            )}
+                          </span>
+                          <span className="hi0-os-ob__row-label">{t('onboarding.os.taskCheck')}</span>
+                          <span className="hi0-os-ob__row-sub">{row0Sub}</span>
+                        </div>
 
-                      <div className="hi0-os-ob__inline-wrap" data-open={isNeedEngine}>
-                        <div className="hi0-os-ob__inline-inner">
-                          <div className="hi0-os-ob__inline-box">
-                            <p className="hi0-os-ob__inline-desc">
-                              {engineError ? engineError : engineDescText}
-                            </p>
-                            <div className="hi0-os-ob__inline-actions">
-                              {appleInstaller?.phase === 'opened' || wslNeedsReboot ? (
-                                <button
-                                  type="button"
-                                  className="hi0-os-ob__sm-btn"
-                                  onClick={() => void triggerBootstrapStart()}
-                                >
-                                  {t('onboarding.os.engineRecheck')}
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="hi0-os-ob__sm-btn"
-                                  disabled={
-                                    engineBusy ||
-                                    appleInstaller?.phase === 'downloading' ||
-                                    appleInstaller?.phase === 'verifying' ||
-                                    wslInstaller?.phase === 'downloading' ||
-                                    wslInstaller?.phase === 'verifying' ||
-                                    wslInstaller?.phase === 'installing'
-                                  }
-                                  onClick={() => void handleInstallEngine()}
-                                >
-                                  {isWslEngine ? wslBtnText : appleBtnText}
-                                </button>
-                              )}
+                        <div className="hi0-os-ob__inline-wrap" data-open={isNeedEngine}>
+                          <div className="hi0-os-ob__inline-inner">
+                            <div className="hi0-os-ob__inline-box">
+                              <p className="hi0-os-ob__inline-desc">
+                                {engineError ? engineError : engineDescText}
+                              </p>
+                              <div className="hi0-os-ob__inline-actions">
+                                {appleInstaller?.phase === 'opened' || wslNeedsReboot ? (
+                                  <button
+                                    type="button"
+                                    className="hi0-os-ob__sm-btn"
+                                    onClick={() => void triggerBootstrapStart()}
+                                  >
+                                    {t('onboarding.os.engineRecheck')}
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="hi0-os-ob__sm-btn"
+                                    disabled={
+                                      engineBusy ||
+                                      appleInstaller?.phase === 'downloading' ||
+                                      appleInstaller?.phase === 'verifying' ||
+                                      wslInstaller?.phase === 'downloading' ||
+                                      wslInstaller?.phase === 'verifying' ||
+                                      wslInstaller?.phase === 'installing'
+                                    }
+                                    onClick={() => void handleInstallEngine()}
+                                  >
+                                    {isWslEngine ? wslBtnText : appleBtnText}
+                                  </button>
+                                )}
+                              </div>
                             </div>
                           </div>
                         </div>
                       </div>
                     </div>
-                  </div>
 
-                  {/* Row 1: Download desktop environment */}
-                  <div className="hi0-os-ob__row" data-visible={row1Visible} data-state={row1State}>
-                    <div className="hi0-os-ob__row-inner">
-                      <div className="hi0-os-ob__row-main">
-                        <span className="hi0-os-ob__glyph">
-                          {row1State === 'done' ? (
-                            <CheckBadge />
-                          ) : row1State === 'error' ? (
-                            <span className="hi0-os-ob__err-dot" aria-hidden="true">!</span>
-                          ) : (
-                            <SpinnerIcon />
-                          )}
-                        </span>
-                        <span className="hi0-os-ob__row-label">{t('onboarding.os.taskDownload')}</span>
-                        <span className="hi0-os-ob__row-sub">{row1Sub}</span>
+                    {/* Row 1: Download desktop environment */}
+                    <div className="hi0-os-ob__row" data-visible={row1Visible} data-state={row1State}>
+                      <div className="hi0-os-ob__row-inner">
+                        <div className="hi0-os-ob__row-main">
+                          <span className="hi0-os-ob__glyph">
+                            {row1State === 'done' ? (
+                              <CheckBadge />
+                            ) : row1State === 'error' ? (
+                              <span className="hi0-os-ob__err-dot" aria-hidden="true">!</span>
+                            ) : (
+                              <SpinnerIcon />
+                            )}
+                          </span>
+                          <span className="hi0-os-ob__row-label">{t('onboarding.os.taskDownload')}</span>
+                          <span className="hi0-os-ob__row-sub">{row1Sub}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Row 2: Verify integrity & import */}
+                    <div className="hi0-os-ob__row" data-visible={row2Visible} data-state={row2State}>
+                      <div className="hi0-os-ob__row-inner">
+                        <div className="hi0-os-ob__row-main">
+                          <span className="hi0-os-ob__glyph">
+                            {row2State === 'done' ? (
+                              <CheckBadge />
+                            ) : row2State === 'error' ? (
+                              <span className="hi0-os-ob__err-dot" aria-hidden="true">!</span>
+                            ) : (
+                              <SpinnerIcon />
+                            )}
+                          </span>
+                          <span className="hi0-os-ob__row-label">{t('onboarding.os.taskVerify')}</span>
+                          <span className="hi0-os-ob__row-sub">{row2Sub}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Row 3: Start desktop */}
+                    <div className="hi0-os-ob__row" data-visible={row3Visible} data-state={row3State}>
+                      <div className="hi0-os-ob__row-inner">
+                        <div className="hi0-os-ob__row-main">
+                          <span className="hi0-os-ob__glyph">
+                            {row3State === 'done' ? (
+                              <CheckBadge />
+                            ) : row3State === 'error' ? (
+                              <span className="hi0-os-ob__err-dot" aria-hidden="true">!</span>
+                            ) : (
+                              <SpinnerIcon />
+                            )}
+                          </span>
+                          <span className="hi0-os-ob__row-label">{t('onboarding.os.taskBoot')}</span>
+                          <span className="hi0-os-ob__row-sub">{row3Sub}</span>
+                        </div>
                       </div>
                     </div>
                   </div>
 
-                  {/* Row 2: Verify integrity & import */}
-                  <div className="hi0-os-ob__row" data-visible={row2Visible} data-state={row2State}>
-                    <div className="hi0-os-ob__row-inner">
-                      <div className="hi0-os-ob__row-main">
-                        <span className="hi0-os-ob__glyph">
-                          {row2State === 'done' ? (
-                            <CheckBadge />
-                          ) : row2State === 'error' ? (
-                            <span className="hi0-os-ob__err-dot" aria-hidden="true">!</span>
-                          ) : (
-                            <SpinnerIcon />
-                          )}
-                        </span>
-                        <span className="hi0-os-ob__row-label">{t('onboarding.os.taskVerify')}</span>
-                        <span className="hi0-os-ob__row-sub">{row2Sub}</span>
-                      </div>
+                  {isError && bootstrap?.error ? (
+                    <div className="hi0-os-ob__error-bar" role="alert">
+                      {bootstrap.error}
                     </div>
-                  </div>
-
-                  {/* Row 3: Start desktop */}
-                  <div className="hi0-os-ob__row" data-visible={row3Visible} data-state={row3State}>
-                    <div className="hi0-os-ob__row-inner">
-                      <div className="hi0-os-ob__row-main">
-                        <span className="hi0-os-ob__glyph">
-                          {row3State === 'done' ? (
-                            <CheckBadge />
-                          ) : row3State === 'error' ? (
-                            <span className="hi0-os-ob__err-dot" aria-hidden="true">!</span>
-                          ) : (
-                            <SpinnerIcon />
-                          )}
-                        </span>
-                        <span className="hi0-os-ob__row-label">{t('onboarding.os.taskBoot')}</span>
-                        <span className="hi0-os-ob__row-sub">{row3Sub}</span>
-                      </div>
-                    </div>
-                  </div>
+                  ) : null}
                 </div>
-
-                {isError && bootstrap?.error ? (
-                  <div className="hi0-os-ob__error-bar" role="alert">
-                    {bootstrap.error}
-                  </div>
-                ) : null}
               </div>
-            </div>
-
-            {showConnectChecklist ? (
+            ) : (
               <section
                 className="hi0-os-ob__connect-card"
-                aria-labelledby="hi0-ob-connect-title"
+                aria-label={t('onboarding.os.connectTitle')}
               >
-                <div className="hi0-os-ob__connect-head">
-                  <span id="hi0-ob-connect-title" className="hi0-os-ob__connect-title">
-                    {t('onboarding.os.connectTitle')}
-                  </span>
-                </div>
                 <div className="hi0-os-ob__connect-list">
-                  {onboardingClients.map((client) => {
+                  {visibleConnectClients.map((client) => {
                     const meta = BUILTIN_AGENT_META[client.id];
                     const displayName = meta?.name ?? client.name;
-                    const isChecked = client.connected || selectedClientIds.includes(client.id);
-                    const isTier1 = ONBOARDING_TIER1_SET.has(client.id);
+                    const isChecked = selectedClientIds.includes(client.id);
                     return (
                       <label
                         key={client.id}
                         className="hi0-os-ob__client-row"
-                        data-connected={client.connected || undefined}
                         data-checked={isChecked || undefined}
                       >
                         <input
                           type="checkbox"
                           className="hi0-os-ob__checkbox"
                           checked={isChecked}
-                          disabled={client.connected || connectingClients}
+                          disabled={connectingClients}
                           onChange={() => toggleClientSelection(client.id)}
                         />
                         {meta ? (
@@ -1467,33 +1486,41 @@ export function Hi0Onboarding({
                           </span>
                         ) : null}
                         <span className="hi0-os-ob__client-name">{displayName}</span>
-                        <span className="hi0-os-ob__client-meta">
-                          {client.connected ? (
-                            <Badge size="sm" tone="success">
-                              {t('settings.mcp.status.connected')}
-                            </Badge>
-                          ) : isTier1 ? (
-                            <Badge size="sm" tone="info">
-                              MCP Apps
-                            </Badge>
-                          ) : null}
-                        </span>
                       </label>
                     );
                   })}
+                  {hiddenConnectCount > 0 ? (
+                    <button
+                      type="button"
+                      className="hi0-os-ob__connect-more"
+                      onClick={() => setShowAllConnectClients(true)}
+                    >
+                      {t('onboarding.os.connectMore', { count: hiddenConnectCount })}
+                    </button>
+                  ) : null}
                 </div>
+                {alreadyConnectedSummary ? (
+                  <div className="hi0-os-ob__connect-foot">
+                    <Check size={13} strokeWidth={2.3} aria-hidden="true" />
+                    <span>
+                      {t('onboarding.os.connectConnectedSummary', {
+                        names: alreadyConnectedSummary,
+                      })}
+                    </span>
+                  </div>
+                ) : null}
                 {connectError ? (
                   <div className="hi0-os-ob__connect-err" role="alert">
                     {connectError}
                   </div>
                 ) : null}
               </section>
-            ) : null}
+            )}
           </div>
         </div>
       </main>
 
-      {/* Bottom Anchored Primary Action + Quiet Workspace Path */}
+      {/* Bottom Anchored Primary Action + Quiet Secondary Line */}
       <footer className="hi0-os-ob__bottom">
         <button
           type="button"
@@ -1514,14 +1541,26 @@ export function Hi0Onboarding({
             ? connectingClients
               ? t('onboarding.os.ctaConnecting')
               : pendingSelectedClients.length > 0
-                ? t('onboarding.os.ctaConnectEnter', { count: pendingSelectedClients.length })
+                ? t('onboarding.os.ctaConnectEnter')
                 : t('onboarding.os.ctaEnter')
             : isError
               ? t('onboarding.os.ctaRetry')
               : t('onboarding.os.ctaStart')}
         </button>
 
-        <div className="hi0-os-ob__ws" data-hidden={confirmed}>
+        {showConnectChecklist && pendingSelectedClients.length > 0 ? (
+          <div className="hi0-os-ob__skip-wrap">
+            <button
+              type="button"
+              className="hi0-os-ob__skip-btn"
+              disabled={connectingClients || exiting}
+              onClick={handleEnterDesktop}
+            >
+              {t('onboarding.os.ctaSkipConnect')}
+            </button>
+          </div>
+        ) : (
+          <div className="hi0-os-ob__ws" data-hidden={confirmed}>
           {editingDir ? (
             <div className="hi0-os-ob__ws-edit">
               <input
@@ -1567,6 +1606,7 @@ export function Hi0Onboarding({
           )}
           {wsError ? <div className="hi0-os-ob__ws-err">{wsError}</div> : null}
         </div>
+        )}
       </footer>
     </div>
   );

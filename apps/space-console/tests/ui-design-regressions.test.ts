@@ -151,11 +151,20 @@ test('Hi0Onboarding orders Tier-1 MCP Apps hosts first and pre-checks unconnecte
   // Only detected & unconnected Tier-1 hosts are pre-checked; already-connected claude-desktop and non-tier-1 claude-code are excluded
   assert.deepEqual(computeDefaultSelectedClientIds(sample), ['antigravity', 'codex']);
 
-  // Onboarding CSS preserves accessible native checkboxes with >= 44px row hit target and :focus-visible
+  // Onboarding CSS preserves accessible native checkboxes with >= 44px row hit target, :focus-visible,
+  // top-safe flex centering (no top clipping), and zero blur / inner scrollbars
   const onboardingCss = readFileSync(resolve(consoleRoot, 'src/onboarding/onboarding.css'), 'utf8');
   assert.match(onboardingCss, /\.hi0-os-ob__checkbox:focus-visible/);
   assert.match(onboardingCss, /min-block-size:\s*48px/);
   assert.doesNotMatch(onboardingCss, /backdrop-filter\s*:\s*[^;]*blur\(/i);
+  assert.doesNotMatch(onboardingCss, /\.hi0-os-ob__connect-list\s*\{[^}]*overflow-y:\s*auto/i);
+
+  // Ready-state connect checklist retires progress card, never renders disabled checkboxes for connected clients,
+  // and drops internal "MCP Apps" jargon badge
+  const onboardingSrc = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');
+  assert.doesNotMatch(onboardingSrc, /MCP Apps/);
+  assert.doesNotMatch(onboardingSrc, /disabled=\{client\.connected/);
+  assert.match(onboardingSrc, /connectConnectedSummary/);
 });
 
 test('AgentActivityDrawer wires Working + Stop, single Locked takeover state (no redundant Manual pill), and Blocked egress domain quick-allow', async () => {
