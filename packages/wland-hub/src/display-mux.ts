@@ -118,6 +118,15 @@ const MAX_SURFACE_BUFFER_BYTES = 6 * 1024 * 1024;
 const MAX_SURFACE_BUFFER_FRAMES = 32;
 const SHADOW_VIEWER_CLIENT_ID = '__hi0_shadow__';
 const MAX_VIEWER_ACK_BUFFERED_BYTES = 4 * 1024 * 1024;
+
+function buildSetSuspendedCallFrame(suspended: boolean): Buffer {
+  const buf = Buffer.alloc(11);
+  buf[0] = FRAME_CALL;
+  buf.writeUInt16LE(5, 1);
+  buf.writeUInt32LE(4, 3);
+  buf.writeUInt32LE(suspended ? 1 : 0, 7);
+  return buf;
+}
 const MAX_DEFERRED_SHADOW_ACKS = 64;
 
 export class DisplayProtocolLedger {
@@ -300,6 +309,7 @@ export class DisplayMux {
   private upstream: WebSocket | null = null;
   private upstreamInitSent = false;
   private upstreamFramesReceived = false;
+  private upstreamSuspended = false;
   private pendingUpstream: Buffer[] = [];
   private ledger = new DisplayProtocolLedger();
   private viewers = new Map<number, ViewerRecord>();
@@ -348,6 +358,13 @@ export class DisplayMux {
     this.viewers.set(viewer.id, viewer);
     this.log(`[hi0-mux] viewer[${viewer.id}] attached clientId=${clientId} total=${this.viewers.size}`);
 
+    // If upstream is currently suspended (e.g. a hidden tab sent set_suspended(1) before closing),
+    // immediately resume upstream wlandr now that an active non-suspended viewer attached!
+    if (this.upstream && this.upstreamSuspended) {
+      this.upstreamSuspended = false;
+      this.sendToUpstream(buildSetSuspendedCallFrame(false));
+    }
+
     // If upstream is already synced, replay full ledger immediately to the late-joining viewer!
     if (this.upstream && this.ledger.isSynced()) {
       this.replayLedgerTo(viewer);
@@ -382,6 +399,10 @@ export class DisplayMux {
     if (!this.hasSyncedRealViewer() && this.deferredShadowAcks.size > 0) {
       this.flushDeferredShadowAcks();
     }
+    if (this.upstream && this.upstreamSuspended && this.hasUnsuspendedViewer()) {
+      this.upstreamSuspended = false;
+      this.sendToUpstream(buildSetSuspendedCallFrame(false));
+    }
     if (this.activeViewportViewerId === viewerId) {
       const next = this.viewers.values().next().value;
       this.activeViewportViewerId = next ? next.id : null;
@@ -396,6 +417,15 @@ export class DisplayMux {
 
   private isShadowViewer(clientId: string): boolean {
     return clientId === SHADOW_VIEWER_CLIENT_ID;
+  }
+
+  private hasUnsuspendedViewer(): boolean {
+    for (const v of this.viewers.values()) {
+      if (!v.suspended && v.ws.readyState === WebSocket.OPEN) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private hasSyncedRealViewer(): boolean {
@@ -561,6 +591,7 @@ export class DisplayMux {
     this.ledger.reset();
     this.upstreamInitSent = false;
     this.upstreamFramesReceived = false;
+    this.upstreamSuspended = false;
     this.pendingUpstream = [];
     this.ackedSerials.clear();
     this.deferredShadowAcks.clear();
@@ -609,6 +640,7 @@ export class DisplayMux {
       this.upstream = null;
       this.upstreamInitSent = false;
       this.upstreamFramesReceived = false;
+      this.upstreamSuspended = false;
       this.pendingUpstream = [];
       this.activeViewportViewerId = null;
       this.ledger.reset();
@@ -639,6 +671,7 @@ export class DisplayMux {
     this.upstream = null;
     this.upstreamInitSent = false;
     this.upstreamFramesReceived = false;
+    this.upstreamSuspended = false;
     this.pendingUpstream = [];
     this.activeViewportViewerId = null;
     this.ackedSerials.clear();
@@ -735,8 +768,13 @@ export class DisplayMux {
           if (isSuspended && !this.hasSyncedRealViewer() && this.deferredShadowAcks.size > 0) {
             this.flushDeferredShadowAcks();
           }
-          if (isSuspended && this.viewers.size > 1) {
-            continue;
+          if (isSuspended) {
+            if (this.hasUnsuspendedViewer() || this.upstreamSuspended) {
+              continue;
+            }
+            this.upstreamSuspended = true;
+          } else {
+            this.upstreamSuspended = false;
           }
         }
 

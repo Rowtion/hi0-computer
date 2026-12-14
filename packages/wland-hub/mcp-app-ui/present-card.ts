@@ -437,8 +437,18 @@ async function hydrateStudio(
         payload: { presentationId },
       },
     });
-    const sc = (res as { structuredContent?: { ok?: boolean; data?: PresentAppMeta } })?.structuredContent;
-    const meta = sc?.ok && sc.data && typeof sc.data === 'object' ? sc.data : null;
+    const resObj = res as {
+      _meta?: Record<string, unknown>;
+      structuredContent?: { ok?: boolean; data?: Partial<PresentAppMeta> };
+    };
+    const metaFromUi = resObj?._meta?.['hi0/present'] as PresentAppMeta | undefined;
+    const sc = resObj?.structuredContent;
+    const meta =
+      metaFromUi && typeof metaFromUi === 'object'
+        ? metaFromUi
+        : sc?.ok && sc.data && typeof sc.data === 'object'
+          ? (sc.data as PresentAppMeta)
+          : null;
     if (!meta || currentStudio?.id !== presentationId) return false;
     currentStudio = {
       ...currentStudio,

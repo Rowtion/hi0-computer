@@ -104,7 +104,10 @@ export interface McpHttpRouteDeps {
       structuredContent: Record<string, unknown>;
       _meta?: Record<string, unknown>;
     }>;
-    handlePresentRpcToolCall: (args: Record<string, unknown>) => Promise<{
+    handlePresentRpcToolCall: (
+      args: Record<string, unknown>,
+      ctx?: { userId?: string; sessionKey?: string },
+    ) => Promise<{
       isError: boolean;
       content: Array<Record<string, unknown>>;
       structuredContent: Record<string, unknown>;
@@ -678,7 +681,10 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         }
 
         if (toolName === HI0_MCP_PRESENT_RPC_TOOL_NAME && deps.mcpApp) {
-          const rpcRes = await deps.mcpApp.handlePresentRpcToolCall(args);
+          const rpcRes = await deps.mcpApp.handlePresentRpcToolCall(args, {
+            userId: resolvedUserId,
+            sessionKey: sessionId || resolvedUserId,
+          });
           deps.sendJson(res, 200, {
             jsonrpc: '2.0',
             id,

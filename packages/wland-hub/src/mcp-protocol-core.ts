@@ -205,9 +205,12 @@ export function checkMcpToolRbac(
     return { allowed: true };
   }
   if (isHi0McpAppHiddenTool(toolName)) {
+    const isReadOnlyGrantRefresh =
+      toolName === 'hi0_app_control' && input?.action === 'refresh_grant';
     if (
-      (user.trustLevel as string) === 'readonly' ||
-      (user.permissions && user.permissions.desktopControl === false)
+      !isReadOnlyGrantRefresh &&
+      ((user.trustLevel as string) === 'readonly' ||
+        (user.permissions && user.permissions.desktopControl === false))
     ) {
       return {
         allowed: false,

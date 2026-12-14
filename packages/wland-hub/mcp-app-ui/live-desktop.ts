@@ -304,6 +304,7 @@ function mountEmbeddedSpaceConsole(grant: ViewerGrantMeta, forceRetry = false): 
 if (typeof window !== 'undefined') {
   window.addEventListener('message', (ev: MessageEvent) => {
     if (ev.source !== elConsoleFrame.contentWindow) return;
+    if (embeddedOrigin && ev.origin !== embeddedOrigin) return;
     const msg = ev.data as { type?: unknown; url?: unknown } | null;
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'hi0-mcp-console-ready') {
@@ -336,8 +337,13 @@ if (typeof window !== 'undefined') {
       }
       return;
     }
-    if (msg.type === 'hi0-mcp-open-url' && typeof msg.url === 'string' && canOpenLinks) {
-      void app.openLink({ url: msg.url });
+    if (
+      msg.type === 'hi0-mcp-open-url' &&
+      typeof msg.url === 'string' &&
+      /^https?:\/\//i.test(msg.url.trim()) &&
+      canOpenLinks
+    ) {
+      void app.openLink({ url: msg.url.trim() });
     }
   });
 }
@@ -1015,11 +1021,19 @@ async function refreshViewerGrant(force = false): Promise<boolean> {
   if (grantRefreshInFlight) return grantRefreshInFlight;
   grantRefreshInFlight = (async () => {
     try {
-      const res = await app.callServerTool({
-        name: 'hi0_execute',
-        arguments: {},
+      let res = await app.callServerTool({
+        name: 'hi0_app_control',
+        arguments: { action: 'refresh_grant' },
       });
-      const payload = extractFramePayload(res);
+      let payload = extractFramePayload(res);
+      if (!payload?.viewer?.token || !payload.viewer.wsUrl) {
+        // Fallback for older Hubs that only refresh via empty-code hi0_execute({})
+        res = await app.callServerTool({
+          name: 'hi0_execute',
+          arguments: {},
+        });
+        payload = extractFramePayload(res);
+      }
       if (payload?.state) mergeState(payload.state);
       if (payload?.viewer?.token && payload.viewer.wsUrl) {
         grantRefreshFailures = 0;

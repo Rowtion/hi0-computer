@@ -623,7 +623,7 @@ export function createMcpActionRunner(deps: {
       deps.clearExternalAgentIdleTimer();
       deps.incrementActiveExternalAgentTools();
       const curSnap = deps.arbiter.getSnapshot();
-      if (curSnap.state === 'HUMAN_TAKEOVER' && !curSnap.locked) {
+      if (curSnap.state === 'HUMAN_TAKEOVER' && !curSnap.locked && curSnap.idleYielded) {
         if (curSnap.controllerClientId) {
           deps.setLastHumanClientId(curSnap.controllerClientId);
         }

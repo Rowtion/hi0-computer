@@ -331,12 +331,64 @@ test('End-to-end Hub: hi0_present enters Outputs Board, survives Hub restart via
       }),
     });
     const hydrateBody = (await hydrateRes.json()) as {
-      result: { isError: boolean; structuredContent: { ok: boolean; data?: { token: string; frameUrl: string; canWake?: boolean } } };
+      result: {
+        isError: boolean;
+        content: Array<{ text?: string }>;
+        structuredContent: { ok: boolean; data?: { token?: string; frameUrl?: string; canWake?: boolean } };
+        _meta?: { 'hi0/present'?: { token: string; frameUrl: string; canWake?: boolean } };
+      };
     };
     assert.equal(hydrateBody.result.isError, false);
     assert.equal(hydrateBody.result.structuredContent.ok, true);
     assert.equal(hydrateBody.result.structuredContent.data?.canWake, true);
-    assert.ok(hydrateBody.result.structuredContent.data?.token);
+    // P0-5: token & tokenized frameUrl MUST stay exclusively in UI `_meta['hi0/present']`, NEVER model-visible content/structuredContent
+    assert.equal(hydrateBody.result.structuredContent.data?.token, undefined);
+    assert.equal(hydrateBody.result.structuredContent.data?.frameUrl, undefined);
+    const rehydratedMeta = hydrateBody.result._meta?.['hi0/present'];
+    assert.ok(rehydratedMeta?.token && rehydratedMeta.token.length >= 32);
+    assert.ok(rehydratedMeta?.frameUrl.includes(`/api/mcp-app-proxy/frame/${rehydratedMeta.token}`));
+    assert.equal(JSON.stringify(hydrateBody.result.content).includes(rehydratedMeta.token), false);
+
+    // P0-5: Different user MUST be blocked from hydrating another user's persisted Studio presentation
+    await fetch(`${hub2.url}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'other-agent', displayName: 'Other Agent' }),
+    });
+    const otherInit = await fetch(`${hub2.url}/mcp?user=other-agent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          clientInfo: { name: 'antigravity' },
+          capabilities: { extensions: { [MCP_APP_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] } } },
+        },
+      }),
+    });
+    const otherSid = otherInit.headers.get('mcp-session-id')!;
+    const crossUserHydrateRes = await fetch(`${hub2.url}/mcp?user=other-agent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': otherSid },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 13,
+        method: 'tools/call',
+        params: {
+          name: HI0_MCP_PRESENT_RPC_TOOL_NAME,
+          arguments: { kind: 'hydrate', payload: { presentationId: presId } },
+        },
+      }),
+    });
+    const crossUserHydrateBody = (await crossUserHydrateRes.json()) as {
+      result: { isError: boolean; structuredContent: { status?: number }; _meta?: Record<string, unknown> };
+    };
+    assert.equal(crossUserHydrateBody.result.isError, true);
+    assert.equal(crossUserHydrateBody.result.structuredContent.status, 403);
+    assert.equal(crossUserHydrateBody.result._meta?.['hi0/present'], undefined);
 
     // 2. Direct Portless browser visit (`Host: synth.hi0.localhost:<port>`) after restart auto-wakes sleeping Studio and serves Studio Kit!
     assert.equal(backendOnline, false);
@@ -391,7 +443,11 @@ test('End-to-end Hub: hi0_present enters Outputs Board, survives Hub restart via
     assert.equal(wakeCalls, 2);
     assert.equal(openBody.revealPath, 'out/track.wav');
 
-    const frameHtml = await (await fetch(openBody.frameUrl)).text();
+    assert.ok(
+      openBody.frameUrl.startsWith('/api/mcp-app-proxy/frame/'),
+      'P1-14c: Quick Look frameUrl must be a relative same-Hub path so CSP works on 127.0.0.1, localhost, and hi0.localhost',
+    );
+    const frameHtml = await (await fetch(new URL(openBody.frameUrl, hub2.url).toString())).text();
     assert.match(frameHtml, /window\.hi0=hi0/);
     assert.match(frameHtml, /Synth Studio/);
 
@@ -450,6 +506,30 @@ test('End-to-end Hub: hi0_present enters Outputs Board, survives Hub restart via
     await proxy2.close();
     backend.closeAllConnections?.();
     await new Promise<void>((r) => backend.close(() => r()));
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('P1-12: DeclaredStudiosStore persists and reloads custom slug across restarts', () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-studio-slug-'));
+  try {
+    const store1 = new DeclaredStudiosStore({ getSpaceDir: () => wsDir });
+    const rec = store1.upsertStudio({
+      presentationId: 'pres_slug_1',
+      slug: 'my-custom-alias',
+      title: 'Completely Different Title',
+      port: 8765,
+      entryPath: '/',
+      healthPath: '/health',
+    });
+    assert.equal(rec?.slug, 'my-custom-alias');
+
+    const store2 = new DeclaredStudiosStore({ getSpaceDir: () => wsDir });
+    const reloaded = store2.findBySlug('my-custom-alias');
+    assert.ok(reloaded, 'Custom slug must survive studios.json reload');
+    assert.equal(reloaded.slug, 'my-custom-alias');
+    assert.equal(reloaded.port, 8765);
+  } finally {
     rmSync(wsDir, { recursive: true, force: true });
   }
 });

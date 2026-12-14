@@ -38,16 +38,28 @@ class _StudioNamespace:
         with open(script_path, "w", encoding="utf-8") as f:
             f.write(script_code)
 
-        def _kill_proc_tree(_pid, _sig):
+        def _kill_pgid(_pgid, _sig):
+            if not isinstance(_pgid, int) or _pgid <= 1 or _pgid == os.getpgrp():
+                return False
+            try:
+                os.killpg(_pgid, _sig)
+                return True
+            except Exception:
+                return False
+
+        def _kill_proc_tree(_pid, _sig, _explicit_pgid=None):
+            if _explicit_pgid is not None and _kill_pgid(_explicit_pgid, _sig):
+                return
             if not isinstance(_pid, int) or _pid <= 1 or _pid == os.getpid():
                 return
             try:
                 _pgid = os.getpgid(_pid)
-                if _pgid > 1 and _pgid != os.getpgrp():
-                    os.killpg(_pgid, _sig)
+                if _kill_pgid(_pgid, _sig):
                     return
             except Exception:
                 pass
+            if _kill_pgid(_pid, _sig):
+                return
             try:
                 os.kill(_pid, _sig)
             except Exception:
@@ -94,29 +106,43 @@ class _StudioNamespace:
                     reg = json.load(rf) or {}
         except Exception:
             reg = {}
-        # Drop entries whose process already exited so LRU only counts live backends
+        # Drop entries whose leader exited, reaping any surviving child workers in their process group!
+        _orphan_pgids = []
         for _k, _v in list(reg.items()):
             if not isinstance(_v, dict):
                 reg.pop(_k, None)
                 continue
             _pid = _v.get("pid")
+            _pgid = _v.get("pgid") or _pid
             if isinstance(_pid, int) and _pid > 1 and not os.path.exists(f"/proc/{_pid}"):
+                if isinstance(_pgid, int) and _pgid > 1 and _pgid != os.getpgrp():
+                    try:
+                        os.killpg(_pgid, 0)
+                        _orphan_pgids.append(_pgid)
+                    except Exception:
+                        pass
                 reg.pop(_k, None)
+        if _orphan_pgids:
+            for _pg in _orphan_pgids:
+                _kill_pgid(_pg, 15)
+            time.sleep(0.2)
+            for _pg in _orphan_pgids:
+                _kill_pgid(_pg, 9)
         for _k, _v in list(reg.items()):
             if isinstance(_v, dict) and int(_v.get("port") or 0) == port_i:
                 _kill_matching_scripts(_v.get("scriptPath"))
-                _kill_proc_tree(_v.get("pgid") or _v.get("pid"), 15)
+                _kill_proc_tree(_v.get("pid"), 15, _v.get("pgid"))
                 time.sleep(0.15)
-                _kill_proc_tree(_v.get("pgid") or _v.get("pid"), 9)
+                _kill_proc_tree(_v.get("pid"), 9, _v.get("pgid"))
                 reg.pop(_k, None)
         reg = {k: v for k, v in reg.items() if isinstance(v, dict) and v.get("scriptPath") != script_path}
         while len(reg) >= 3:
             oldest_k = min(reg.keys(), key=lambda k: float(reg[k].get("ts") or 0))
             victim = reg.pop(oldest_k, None) or {}
             _kill_matching_scripts(victim.get("scriptPath"))
-            _kill_proc_tree(victim.get("pgid") or victim.get("pid"), 15)
+            _kill_proc_tree(victim.get("pid"), 15, victim.get("pgid"))
             time.sleep(0.15)
-            _kill_proc_tree(victim.get("pgid") or victim.get("pid"), 9)
+            _kill_proc_tree(victim.get("pid"), 9, victim.get("pgid"))
 
         # Pure-Python /proc/net/tcp port-owner eviction so unregistered stale servers on port_i
         # can NEVER hijack health checks and serve the wrong Studio!
@@ -207,8 +233,10 @@ class _StudioNamespace:
             "ts": time.time(),
         }
         try:
-            with open(reg_path, "w", encoding="utf-8") as wf:
+            _tmp_reg = f"{reg_path}.{os.getpid()}.tmp"
+            with open(_tmp_reg, "w", encoding="utf-8") as wf:
                 json.dump(reg, wf)
+            os.replace(_tmp_reg, reg_path)
         except Exception:
             pass
 
@@ -243,6 +271,17 @@ class _StudioNamespace:
             time.sleep(0.2)
 
         if not ready:
+            _kill_proc_tree(proc.pid, 15, proc.pid)
+            time.sleep(0.2)
+            _kill_proc_tree(proc.pid, 9, proc.pid)
+            reg.pop(safe, None)
+            try:
+                _tmp_reg = f"{reg_path}.{os.getpid()}.tmp"
+                with open(_tmp_reg, "w", encoding="utf-8") as wf:
+                    json.dump(reg, wf)
+                os.replace(_tmp_reg, reg_path)
+            except Exception:
+                pass
             tail = ""
             try:
                 with open(log_path, "r", encoding="utf-8", errors="replace") as lf:

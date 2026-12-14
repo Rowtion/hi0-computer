@@ -581,3 +581,128 @@ test('stdio MCP server negotiates OpenAI (ChatGPT/Codex) MCP Apps profile and li
     rmSync(wsDir, { recursive: true, force: true });
   }
 });
+
+test('P0-7: stdio dispatches ping, tools/list, resources/read, hi0_app_control handback & hi0_app_frame out-of-band without deadlocking behind active human_takeover', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-stdio-oob-'));
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: wsDir,
+    initialControlState: 'AGENT_CONTROL',
+  });
+
+  const child = spawn(
+    process.execPath,
+    ['--import', 'tsx', resolve('src/stdio.ts')],
+    {
+      env: { ...process.env, HI0_HUB_URL: hub.url, HI0_USER: 'antigravity-oob' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    },
+  );
+
+  const rl = createInterface({ input: child.stdout });
+  const pending = new Map<number, PendingRpcEntry>();
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed) as { id?: number };
+    if (typeof msg.id === 'number') {
+      const entry = pending.get(msg.id);
+      if (entry) {
+        clearTimeout(entry.timer);
+        pending.delete(msg.id);
+        entry.resolve(msg as Record<string, unknown>);
+      }
+    }
+  });
+
+  const rpc = (id: number, method: string, params?: Record<string, unknown>, timeoutMs = 4000) =>
+    new Promise<Record<string, unknown>>((resolveMsg, rejectMsg) => {
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) rejectMsg(new Error(`Timeout waiting for ${method} (id=${id})`));
+      }, timeoutMs);
+      pending.set(id, { resolve: resolveMsg, timer });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  try {
+    await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'antigravity-oob', displayName: 'Antigravity OOB' }),
+    });
+
+    await rpc(1, 'initialize', {
+      protocolVersion: '2025-03-26',
+      clientInfo: { name: 'antigravity' },
+      capabilities: {
+        extensions: {
+          'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+        },
+      },
+    });
+
+    // Mint a viewer grant via empty-code hi0_execute({})
+    const viewerRes = (await rpc(2, 'tools/call', {
+      name: 'hi0_execute',
+      arguments: {},
+    })) as { result?: { _meta?: { 'hi0/viewer'?: { token: string } } } };
+    const viewerToken = viewerRes.result?._meta?.['hi0/viewer']?.token ?? '';
+    assert.ok(viewerToken.length >= 32);
+
+    // Start a blocking human_takeover wait (30s timeout) — DO NOT await yet!
+    const takeoverPromise = rpc(
+      3,
+      'tools/call',
+      {
+        name: 'human_takeover',
+        arguments: { reason: 'Sign in test', waitForHandback: true, timeoutSec: 30 },
+      },
+      10_000,
+    );
+
+    // Wait until Hub enters AWAITING_HUMAN
+    const deadline = Date.now() + 3000;
+    while (hub.arbiter.getSnapshot().state !== 'AWAITING_HUMAN' && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(hub.arbiter.getSnapshot().state, 'AWAITING_HUMAN');
+
+    // While human_takeover is blocking, ping, tools/list, resources/read, and hi0_app_frame MUST respond immediately!
+    const pingRes = (await rpc(4, 'ping', {}, 2000)) as { result?: Record<string, unknown> };
+    assert.deepEqual(pingRes.result, {});
+
+    const listRes = (await rpc(5, 'tools/list', {}, 2000)) as { result?: { tools?: unknown[] } };
+    assert.ok((listRes.result?.tools?.length ?? 0) > 0);
+
+    const frameRes = (await rpc(
+      6,
+      'tools/call',
+      { name: 'hi0_app_frame', arguments: { sinceSeq: -1, viewerToken } },
+      2000,
+    )) as { result?: { isError: boolean } };
+    assert.equal(frameRes.result?.isError, false);
+
+    // And hi0_app_control({ action: 'handback' }) MUST NOT deadlock behind human_takeover — it resolves it!
+    const handbackRes = (await rpc(
+      7,
+      'tools/call',
+      { name: 'hi0_app_control', arguments: { action: 'handback', viewerToken } },
+      2000,
+    )) as { result?: { isError: boolean } };
+    assert.equal(handbackRes.result?.isError, false);
+
+    const takeoverRes = (await takeoverPromise) as {
+      result?: { isError: boolean; content?: Array<{ text?: string }> };
+    };
+    assert.equal(takeoverRes.result?.isError, false);
+    assert.match(takeoverRes.result?.content?.[0]?.text ?? '', /"status":"handed_back"/);
+    assert.equal(hub.arbiter.getSnapshot().state, 'AGENT_CONTROL');
+  } finally {
+    for (const entry of pending.values()) clearTimeout(entry.timer);
+    pending.clear();
+    rl.close();
+    await terminateChildProcess(child);
+    await hub.close();
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});

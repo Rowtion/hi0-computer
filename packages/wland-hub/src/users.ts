@@ -604,7 +604,15 @@ export class OsUserManager {
     if (user.role === 'admin') {
       return { allowed: true };
     }
-    if ((tool === 'shell_exec' || tool === 'hi0_execute') && !user.permissions.shellExec) {
+    const isEmptyCodeViewerLaunch =
+      tool === 'hi0_execute' &&
+      (!input ||
+        input.code === undefined ||
+        (typeof input.code === 'string' && input.code.trim().length === 0));
+    if (
+      (tool === 'shell_exec' || (tool === 'hi0_execute' && !isEmptyCodeViewerLaunch)) &&
+      !user.permissions.shellExec
+    ) {
       return { allowed: false, reason: `用户「${user.displayName}」没有终端执行权限` };
     }
     if (

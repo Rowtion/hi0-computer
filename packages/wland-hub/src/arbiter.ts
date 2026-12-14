@@ -140,9 +140,13 @@ export class InputArbiter {
     };
   }
 
-  takeover(clientId: string, options?: { locked?: boolean; idleYield?: boolean }): TransitionEffects {
+  takeover(
+    clientId: string,
+    options?: { locked?: boolean; idleYield?: boolean; bumpEpoch?: boolean },
+  ): TransitionEffects {
     const changed = this.state !== 'HUMAN_TAKEOVER';
     const nextLocked = options?.locked ?? true;
+    const unlocking = this.locked && !nextLocked;
     this.state = 'HUMAN_TAKEOVER';
     this.controllerClientId = clientId;
     this.locked = nextLocked;
@@ -151,6 +155,9 @@ export class InputArbiter {
     // and active human desktop activity is shielded from agent observation/screenshots.
     this.idleYielded = Boolean(options?.idleYield && !nextLocked);
     this.pendingTakeover = null;
+    if (options?.bumpEpoch || unlocking) {
+      this.epoch += 1;
+    }
     return {
       snapshot: this.getSnapshot(),
       releaseAllPressedInputs: changed,

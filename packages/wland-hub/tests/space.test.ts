@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createHubServer } from '../src/server.ts';
-import { SpaceConfigManager } from '../src/space-config.ts';
+import { defaultVisibleSpaceDir, ensureSpaceSubdirs, SpaceConfigManager } from '../src/space-config.ts';
 import { AppleContainerVmDriver } from '../src/vm-driver.ts';
 
 function withTempDir(fn: (dir: string) => Promise<void> | void) {
@@ -675,5 +675,37 @@ test(
     } finally {
       await hub.close();
     }
+  }),
+);
+
+test(
+  'P1-13: defaultVisibleSpaceDir defaults to ~/Hi0-Computer, reuses marker-verified Space on reinstall, and strictly rejects .git repos',
+  withTempDir((fakeHome) => {
+    // 1. Fresh install defaults to ~/Hi0-Computer
+    assert.equal(defaultVisibleSpaceDir(fakeHome), join(fakeHome, 'Hi0-Computer'));
+
+    // 2. Developer repo ~/Hi0 containing .git MUST NEVER be selected even if .hi0/space-marker.json exists
+    mkdirSync(join(fakeHome, 'Hi0', '.git'), { recursive: true });
+    mkdirSync(join(fakeHome, 'Hi0', '.hi0'), { recursive: true });
+    writeFileSync(join(fakeHome, 'Hi0', '.hi0', 'space-marker.json'), '{"hi0Space":true}', 'utf8');
+    assert.equal(defaultVisibleSpaceDir(fakeHome), join(fakeHome, 'Hi0-Computer'));
+
+    // 3. Reinstall with existing marker-verified ~/Hi0-Computer (containing user files) reconnects it directly!
+    const existingSpace = join(fakeHome, 'Hi0-Computer');
+    ensureSpaceSubdirs(existingSpace);
+    writeFileSync(join(existingSpace, 'out', 'deliverable.pdf'), 'keep-me', 'utf8');
+    assert.equal(defaultVisibleSpaceDir(fakeHome), existingSpace);
+
+    // 4. Legacy ~/Hi0 verified Hi0 Space (without .git) reconnects when ~/Hi0-Computer does not exist
+    rmSync(existingSpace, { recursive: true, force: true });
+    rmSync(join(fakeHome, 'Hi0', '.git'), { recursive: true, force: true });
+    writeFileSync(join(fakeHome, 'Hi0', 'README.txt'), 'legacy-deliverable', 'utf8');
+    assert.equal(defaultVisibleSpaceDir(fakeHome), join(fakeHome, 'Hi0'));
+
+    // 5. Unrelated non-empty ~/Hi0-Computer without marker is skipped -> falls back to ~/Hi0-Computer-2
+    rmSync(join(fakeHome, 'Hi0'), { recursive: true, force: true });
+    mkdirSync(existingSpace, { recursive: true });
+    writeFileSync(join(existingSpace, 'random.txt'), 'not-hi0', 'utf8');
+    assert.equal(defaultVisibleSpaceDir(fakeHome), join(fakeHome, 'Hi0-Computer-2'));
   }),
 );

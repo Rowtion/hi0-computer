@@ -107,26 +107,44 @@ export function isSafeNewOrExistingSpaceDir(dirPath: string): boolean {
 }
 
 /**
- * Visible user-facing default Space directory (`~/Hi0`), analogous to iCloud Drive / Dropbox,
- * with automatic collision detection (including macOS case-insensitive APFS collisions such as `~/hi0`).
- * Never auto-selects a pre-existing non-empty directory on fresh setup; users who wish to reconnect
- * an existing Hi0 can still choose it explicitly via Change Folder.
+ * Visible user-facing default Space directory (`~/Hi0-Computer`), analogous to iCloud Drive / Dropbox,
+ * with two-pass lookup:
+ * 1. Reconnect an existing, marker-verified Hi0 Space (`~/Hi0-Computer` or legacy `~/Hi0`) on
+ *    reinstall / app-data reset (strictly requiring `isExistingHi0SpaceDir` which rejects `.git`
+ *    repositories such as `~/hi0` on case-insensitive macOS APFS).
+ * 2. For fresh installs, pick the first non-existent or empty candidate starting at `~/Hi0-Computer`.
  */
-export function defaultVisibleSpaceDir(): string {
-  const home = homedir();
-  const candidates = [
-    join(home, 'Hi0'),
+export function defaultVisibleSpaceDir(homeDir = homedir()): string {
+  const home = resolve(homeDir);
+  const reconnectCandidates = [join(home, 'Hi0-Computer'), join(home, 'Hi0')];
+  for (const candidate of reconnectCandidates) {
+    const resolved = resolve(candidate);
+    if (isSensitiveHostRoot(resolved, { homeDir: home })) continue;
+    if (!existsSync(resolved)) continue;
+    try {
+      const lst = lstatSync(resolved);
+      if (lst.isSymbolicLink() || !lst.isDirectory()) continue;
+      if (isExistingHi0SpaceDir(resolved)) {
+        return candidate;
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  const freshCandidates = [
     join(home, 'Hi0-Computer'),
     ...Array.from({ length: 18 }, (_, i) => join(home, `Hi0-Computer-${i + 2}`)),
   ];
-  for (const candidate of candidates) {
+  for (const candidate of freshCandidates) {
     const resolved = resolve(candidate);
-    if (isSensitiveHostRoot(resolved)) continue;
+    if (isSensitiveHostRoot(resolved, { homeDir: home })) continue;
     if (!existsSync(resolved)) {
       return candidate;
     }
     try {
-      if (statSync(resolved).isDirectory() && isDirectoryEmpty(resolved)) {
+      const lst = lstatSync(resolved);
+      if (!lst.isSymbolicLink() && lst.isDirectory() && isDirectoryEmpty(resolved)) {
         return candidate;
       }
     } catch {
@@ -771,25 +789,32 @@ function normalizeStoredLinkedFolders(raw: unknown): LinkedHostFolder[] {
 export class SpaceConfigManager {
   readonly baseDataDir: string;
   readonly configPath: string;
-  readonly defaultSpaceDir: string;
+  private readonly useDynamicDefaultSpaceDir: boolean;
+  private readonly staticDefaultSpaceDir: string;
 
   constructor(baseDataDir = defaultBaseDataDir(), defaultSpaceDirOverride?: string) {
     this.baseDataDir = resolve(baseDataDir);
     this.configPath = join(this.baseDataDir, 'space.json');
     const isProductionDefaultBase = this.baseDataDir === resolve(defaultBaseDataDir());
-    this.defaultSpaceDir = defaultSpaceDirOverride
+    this.useDynamicDefaultSpaceDir = !defaultSpaceDirOverride && isProductionDefaultBase;
+    this.staticDefaultSpaceDir = defaultSpaceDirOverride
       ? resolve(expandUserPath(defaultSpaceDirOverride))
       : isProductionDefaultBase
         ? defaultVisibleSpaceDir()
         : join(this.baseDataDir, 'workspace');
   }
 
+  get defaultSpaceDir(): string {
+    return this.useDynamicDefaultSpaceDir ? defaultVisibleSpaceDir() : this.staticDefaultSpaceDir;
+  }
+
   getState(): SpaceState {
+    const currentDefault = this.defaultSpaceDir;
     if (!existsSync(this.configPath)) {
       return {
         initialized: false,
-        spaceDir: this.defaultSpaceDir,
-        defaultSpaceDir: this.defaultSpaceDir,
+        spaceDir: currentDefault,
+        defaultSpaceDir: currentDefault,
         linkedFolders: [],
       };
     }
@@ -798,19 +823,19 @@ export class SpaceConfigManager {
       const spaceDir =
         typeof parsed.spaceDir === 'string' && parsed.spaceDir.trim()
           ? resolve(expandUserPath(parsed.spaceDir))
-          : this.defaultSpaceDir;
+          : currentDefault;
       const linkedFolders = normalizeStoredLinkedFolders(parsed.linkedFolders);
       return {
         initialized: Boolean(parsed.initialized),
         spaceDir,
-        defaultSpaceDir: this.defaultSpaceDir,
+        defaultSpaceDir: currentDefault,
         linkedFolders,
       };
     } catch {
       return {
         initialized: false,
-        spaceDir: this.defaultSpaceDir,
-        defaultSpaceDir: this.defaultSpaceDir,
+        spaceDir: currentDefault,
+        defaultSpaceDir: currentDefault,
         linkedFolders: [],
       };
     }

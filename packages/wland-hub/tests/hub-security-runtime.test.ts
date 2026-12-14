@@ -73,6 +73,7 @@ import {
 } from '../src/mcp-app.js';
 import { createMcpRuntime } from '../src/mcp-runtime.js';
 import { createHubServer } from '../src/server.js';
+import { SpaceConfigManager } from '../src/space-config.js';
 import { AppleContainerVmDriver } from '../src/vm-driver.js';
 import { WslVmDriver } from '../src/wsl-vm-driver.js';
 
@@ -1054,5 +1055,296 @@ test('P1-1, P1-2, P2-2 & P2-5: mcp-app 3s vm.status cache, HTTP 206 Range on /ap
     await new Promise<void>((r) => frontWss.close(() => r()));
     await new Promise<void>((r) => mockUpstream.close(() => r()));
     rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('P0-6, P0-8 & P1-1: casual takeover privacy fence under autoYieldOnAgentTask, async handback/unlock race, unified REST pause, and status spaceInitialized', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-p06-p08-'));
+  const baseDataDir = join(tmp, 'app-support');
+  const chosenSpace = join(tmp, 'chosen-space');
+  const spaceConfig = new SpaceConfigManager(baseDataDir);
+
+  let releaseClipboardWipe: (() => void) | null = null;
+  let clipboardWipeStarted = false;
+  let clipboardWipes = 0;
+
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    baseDataDir,
+    spaceConfig,
+    workspaceDir: spaceConfig.getState().spaceDir,
+    initialControlState: 'HUMAN_TAKEOVER',
+    initialControlLocked: false,
+    initialControllerClientId: 'local-console',
+    autoYieldOnAgentTask: true,
+    vm: {
+      runtime: 'apple-container',
+      vmName: 'test-vm',
+      status: async () => ({
+        runtime: 'apple-container',
+        vmName: 'test-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir: spaceConfig.getState().spaceDir,
+        apps: [],
+      }),
+      ensureRunning: async () => ({
+        runtime: 'apple-container',
+        vmName: 'test-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir: spaceConfig.getState().spaceDir,
+        apps: [],
+      }),
+      launchApp: async () => ({ ok: true }),
+      installApp: async () => ({ ok: true }),
+      reset: async () => ({
+        runtime: 'apple-container',
+        vmName: 'test-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir: spaceConfig.getState().spaceDir,
+        apps: [],
+      }),
+      setGuestClipboard: async () => {
+        clipboardWipeStarted = true;
+        clipboardWipes += 1;
+        await new Promise<void>((r) => {
+          releaseClipboardWipe = r;
+        });
+      },
+      cdpTargets: async () => [{ targetId: 'T1', type: 'page', title: 'Test', url: 'https://example.org' }],
+      cdpCommand: async () => ({ ok: true, targetId: 'T1', result: {} }),
+    },
+  });
+
+  try {
+    // 1. P0-8: /api/status exposes spaceInitialized=false before selection and true after selection
+    const statusBefore = (await (await fetch(`${hub.url}/api/status`)).json()) as {
+      ok: boolean;
+      spaceInitialized?: boolean;
+    };
+    assert.equal(statusBefore.ok, true);
+    assert.equal(statusBefore.spaceInitialized, false);
+
+    const selRes = await fetch(`${hub.url}/api/space/select`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ spaceDir: chosenSpace }),
+    });
+    assert.equal(selRes.status, 200);
+
+    const statusAfter = (await (await fetch(`${hub.url}/api/status`)).json()) as {
+      ok: boolean;
+      spaceInitialized?: boolean;
+    };
+    assert.equal(statusAfter.spaceInitialized, true);
+
+    // 2. P0-6a: Casual human takeover (`locked: false, idleYielded: false`) MUST NOT auto-handback under autoYieldOnAgentTask!
+    const casualRes = await fetch(`${hub.url}/api/control/takeover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId: 'local-console', locked: false }),
+    });
+    assert.equal(casualRes.status, 200);
+    assert.equal(hub.arbiter.getSnapshot().state, 'HUMAN_TAKEOVER');
+    assert.equal(hub.arbiter.getSnapshot().locked, false);
+    assert.equal(Boolean(hub.arbiter.getSnapshot().idleYielded), false);
+
+    const blockedObs = (await (
+      await fetch(`${hub.url}/api/mcp/call`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tool: 'ui_observe', input: {} }),
+      })
+    ).json()) as { ok: boolean; error?: { code?: string } };
+    assert.equal(blockedObs.ok, false);
+    assert.equal(blockedObs.error?.code, 'HUMAN_IN_CONTROL');
+    assert.equal(hub.arbiter.getSnapshot().state, 'HUMAN_TAKEOVER');
+
+    // Non-visual background tool still works during casual takeover
+    const bgRes = (await (
+      await fetch(`${hub.url}/api/mcp/call`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tool: 'app_list', input: {} }),
+      })
+    ).json()) as { ok: boolean };
+    assert.equal(bgRes.ok, true);
+    assert.equal(hub.arbiter.getSnapshot().state, 'HUMAN_TAKEOVER');
+
+    // 3. P0-6b: Async handback lock race: clicking locked Take Over mid-clipboard-wipe MUST abort handback!
+    clipboardWipeStarted = false;
+    releaseClipboardWipe = null;
+    const handbackPromise = fetch(`${hub.url}/api/control/handback`, { method: 'POST' });
+    await new Promise<void>((resolveWait) => {
+      const check = () => (clipboardWipeStarted ? resolveWait() : setTimeout(check, 5));
+      check();
+    });
+
+    // User clicks locked Take Over while clipboard wipe is still in flight
+    const relockRes = await fetch(`${hub.url}/api/control/takeover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId: 'local-console', locked: true }),
+    });
+    assert.equal(relockRes.status, 200);
+    assert.equal(hub.arbiter.getSnapshot().locked, true);
+
+    // Let clipboard wipe finish -> handback MUST abort without stealing control back!
+    releaseClipboardWipe!();
+    await handbackPromise;
+    assert.equal(hub.arbiter.getSnapshot().state, 'HUMAN_TAKEOVER');
+    assert.equal(hub.arbiter.getSnapshot().locked, true);
+
+    // 4. P0-6c: Unlocking from locked takeover awaits clipboard wipe BEFORE clearing lock, bumps epoch, and enters idleYielded=true!
+    const epochBeforeUnlock = hub.arbiter.getSnapshot().epoch;
+    clipboardWipeStarted = false;
+    releaseClipboardWipe = null;
+    const unlockPromise = fetch(`${hub.url}/api/control/takeover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId: 'local-console', locked: false }),
+    });
+    await new Promise<void>((resolveWait) => {
+      const check = () => (clipboardWipeStarted ? resolveWait() : setTimeout(check, 5));
+      check();
+    });
+    // Lock MUST STILL BE HELD while clipboard wipe is in progress!
+    assert.equal(hub.arbiter.getSnapshot().locked, true);
+    releaseClipboardWipe!();
+    const unlockRes = await unlockPromise;
+    assert.equal(unlockRes.status, 200);
+    assert.equal(hub.arbiter.getSnapshot().state, 'HUMAN_TAKEOVER');
+    assert.equal(hub.arbiter.getSnapshot().locked, false);
+    assert.equal(hub.arbiter.getSnapshot().idleYielded, true);
+    assert.equal(hub.arbiter.getSnapshot().epoch, epochBeforeUnlock + 1);
+    assert.ok(clipboardWipes >= 2);
+
+    // 5. P0-6d: REST POST /api/control/pause resolves waiting external human_takeover waiters!
+    // First reclaim AGENT_CONTROL from idleYielded via app_list
+    await fetch(`${hub.url}/api/mcp/call`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tool: 'app_list', input: {} }),
+    });
+    assert.equal(hub.arbiter.getSnapshot().state, 'AGENT_CONTROL');
+
+    const takeoverWaitPromise = fetch(`${hub.url}/api/mcp/call`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tool: 'human_takeover',
+        input: { reason: 'Login test', waitForHandback: true, timeoutSec: 30 },
+      }),
+    });
+    // Wait until hub enters AWAITING_HUMAN
+    const deadline = Date.now() + 2000;
+    while (hub.arbiter.getSnapshot().state !== 'AWAITING_HUMAN' && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(hub.arbiter.getSnapshot().state, 'AWAITING_HUMAN');
+
+    const pauseRes = await fetch(`${hub.url}/api/control/pause`, { method: 'POST' });
+    assert.equal(pauseRes.status, 200);
+    assert.equal(hub.arbiter.getSnapshot().state, 'PAUSED');
+
+    const resolvedTakeover = (await (await takeoverWaitPromise).json()) as {
+      ok: boolean;
+      error?: { code?: string; message?: string };
+    };
+    assert.equal(resolvedTakeover.ok, false);
+    assert.equal(resolvedTakeover.error?.code, 'HUMAN_IN_CONTROL');
+  } finally {
+    releaseClipboardWipe?.();
+    await hub.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('P1-1: Hub canForwardResize blocks mcp-console side-pane resizes during AGENT_CONTROL & Idle while allowing desktop console', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-p11-resize-'));
+  const resizeCalls: Array<{ width: number; height: number }> = [];
+  const fakeHostBrowser = {
+    isAvailable: () => true,
+    isRunning: () => true,
+    getStatus: () => ({
+      running: true,
+      available: true,
+      executablePath: '/mock/chrome',
+      tabs: [],
+      activeTargetId: null,
+      viewport: { width: 1280, height: 800, dpr: 2 },
+    }),
+    ensureStarted: async () => undefined,
+    stop: async () => undefined,
+    setDownloadsDir: async () => undefined,
+    listTabs: async () => ({ ok: true, tabs: [], activeTargetId: null }),
+    newTab: async () => ({ ok: true, tabs: [], activeTargetId: null }),
+    activateTab: async () => ({ ok: true, tabs: [], activeTargetId: null }),
+    closeTab: async () => ({ ok: true, tabs: [], activeTargetId: null }),
+    navigate: async () => ({ ok: true, url: 'about:blank' }),
+    history: async () => ({ ok: true }),
+    resizeViewport: async (width: number, height: number, dpr = 2) => {
+      resizeCalls.push({ width, height });
+      return { width, height, dpr };
+    },
+    closeAll: async () => ({ ok: true, tabs: [], activeTargetId: null }),
+    captureScreenshot: async () => ({ ok: true, dataBase64: '', mimeType: 'image/png', width: 1280, height: 800 }),
+    subscribeFrames: () => () => {},
+    subscribeState: () => () => {},
+    dispatchInput: async () => ({ ok: true }),
+    cdpTargets: async () => [],
+    cdpCommand: async () => ({ ok: true, result: {} }),
+    cdpBatch: async () => ({ ok: true, results: [] }),
+  };
+
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    workspaceDir: tmp,
+    initialControlState: 'AGENT_CONTROL',
+    hostBrowser: fakeHostBrowser as never,
+  });
+
+  const openWs = (clientId: string) =>
+    new Promise<WebSocket>((resolveWs, rejectWs) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${hub.port}/ws/host-browser?clientId=${clientId}`, {
+        headers: { Origin: hub.url },
+      });
+      ws.once('open', () => resolveWs(ws));
+      ws.once('error', rejectWs);
+    });
+
+  let mcpWs: WebSocket | null = null;
+  let desktopWs: WebSocket | null = null;
+  try {
+    mcpWs = await openWs('mcp-console');
+    desktopWs = await openWs('local-console');
+
+    // During AGENT_CONTROL, mcp-console resize (332x640) MUST be rejected
+    mcpWs.send(JSON.stringify({ type: 'resize', width: 332, height: 640, dpr: 2 }));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(resizeCalls.length, 0);
+
+    // Desktop local-console resize (1440x900) succeeds
+    desktopWs.send(JSON.stringify({ type: 'resize', width: 1440, height: 900, dpr: 2 }));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(resizeCalls, [{ width: 1440, height: 900 }]);
+
+    // During Idle (idleYielded: true), mcp-console resize MUST STILL be rejected
+    hub.arbiter.takeover('local-console', { locked: false, idleYield: true });
+    mcpWs.send(JSON.stringify({ type: 'resize', width: 332, height: 640, dpr: 2 }));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(resizeCalls, [{ width: 1440, height: 900 }]);
+  } finally {
+    mcpWs?.close();
+    desktopWs?.close();
+    await hub.close();
+    rmSync(tmp, { recursive: true, force: true });
   }
 });

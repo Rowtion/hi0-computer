@@ -88,6 +88,7 @@ export function createControlCoordinator(deps: {
   let externalAgentIdleTimer: ReturnType<typeof setTimeout> | null = null;
   let externalAgentIdleDelayMs = 180_000;
   let handbackInFlight = false;
+  let transitionSeq = 0;
 
   const handbackWaiters = new Set<{
     resolve: (res: HandbackWaitResolution) => void;
@@ -128,6 +129,7 @@ export function createControlCoordinator(deps: {
       activeExternalAgentTools === 0 &&
       deps.arbiter.getSnapshot().state === 'AGENT_CONTROL'
     ) {
+      transitionSeq += 1;
       if (deps.getActiveMcpAppViewerCount() === 0) {
         deps.getShadow()?.disconnect();
       }
@@ -223,13 +225,13 @@ export function createControlCoordinator(deps: {
     });
   }
 
-  function performHumanTakeover(clientId: string, locked: boolean | undefined): void {
+  async function performHumanTakeover(clientId: string, locked: boolean | undefined): Promise<void> {
     clearExternalAgentIdleTimer();
     const prevSnap = deps.arbiter.getSnapshot();
     const prevState = prevSnap.state;
     const effectiveLocked = locked ?? true;
     if (!effectiveLocked && prevState === 'AWAITING_HUMAN' && hasWaitingExternalTakeover()) {
-      void performHumanHandback(clientId, true);
+      await performHumanHandback(clientId, true);
       return;
     }
     const shadow = deps.getShadow();
@@ -240,8 +242,31 @@ export function createControlCoordinator(deps: {
     }
     lastHumanClientId = clientId;
     if (!effectiveLocked && prevSnap.locked) {
-      void wipeGuestClipboard();
-    } else if (effectiveLocked && hasWaitingExternalTakeover()) {
+      // Unlocking from locked takeover: await clipboard wipe BEFORE clearing lock, guard against
+      // concurrent transitions (e.g. re-lock/pause), bump epoch, and return to unlocked Idle.
+      const seqBeforeWipe = transitionSeq;
+      const epochBeforeWipe = prevSnap.epoch;
+      await wipeGuestClipboard().catch(() => false);
+      const afterWipe = deps.arbiter.getSnapshot();
+      if (
+        transitionSeq !== seqBeforeWipe ||
+        afterWipe.epoch !== epochBeforeWipe ||
+        !afterWipe.locked ||
+        (afterWipe.state !== 'HUMAN_TAKEOVER' && afterWipe.state !== 'AWAITING_HUMAN')
+      ) {
+        return;
+      }
+      transitionSeq += 1;
+      deps.arbiter.takeover(clientId, {
+        locked: false,
+        idleYield: true,
+        bumpEpoch: true,
+      });
+      deps.broadcastControlEvent(deps.makeStateEvent());
+      return;
+    }
+    transitionSeq += 1;
+    if (effectiveLocked && hasWaitingExternalTakeover()) {
       resolveHandbackWaiters({ handedBack: false, cancelled: true, clipboardCleared: false });
     }
     deps.arbiter.takeover(clientId, { locked: effectiveLocked });
@@ -265,6 +290,31 @@ export function createControlCoordinator(deps: {
     deps.broadcastControlEvent(deps.makeStateEvent());
   }
 
+  function performPause(): void {
+    clearExternalAgentIdleTimer();
+    transitionSeq += 1;
+    deps.getShadow()?.disconnect();
+    deps.abortActiveCodeModeRuns();
+    deps.shellRuns.cancelAllRunning();
+    if (hasWaitingExternalTakeover()) {
+      resolveHandbackWaiters({ handedBack: false, cancelled: true, clipboardCleared: false });
+    }
+    deps.arbiter.pause();
+    deps.broadcastControlEvent(deps.makeStateEvent());
+  }
+
+  function performResume(): void {
+    clearExternalAgentIdleTimer();
+    if (deps.arbiter.getSnapshot().state !== 'PAUSED') return;
+    transitionSeq += 1;
+    deps.arbiter.resume();
+    const shadow = deps.getShadow();
+    if (shadow) {
+      void shadow.ensureConnected().catch(() => null);
+    }
+    deps.broadcastControlEvent(deps.makeStateEvent());
+  }
+
   async function performHumanHandback(
     clientId: string,
     clearClipboard?: boolean,
@@ -282,21 +332,27 @@ export function createControlCoordinator(deps: {
       const shadow = deps.getShadow();
       if (cur.state === 'HUMAN_TAKEOVER' || cur.state === 'AWAITING_HUMAN') {
         const epochBeforeWipe = cur.epoch;
+        const seqBeforeWipe = transitionSeq;
+        const lockedBeforeWipe = cur.locked;
         if (shouldClear) {
           clipboardCleared = await wipeGuestClipboard().catch(() => false);
         }
         const afterWipe = deps.arbiter.getSnapshot();
         if (
+          transitionSeq !== seqBeforeWipe ||
           afterWipe.epoch !== epochBeforeWipe ||
+          afterWipe.locked !== lockedBeforeWipe ||
           (afterWipe.state !== 'HUMAN_TAKEOVER' && afterWipe.state !== 'AWAITING_HUMAN')
         ) {
           return { clipboardCleared };
         }
+        transitionSeq += 1;
         deps.arbiter.handback(clientId, { clearClipboard: shouldClear });
         if (shadow) {
           void shadow.ensureConnected().catch(() => null);
         }
       } else if (cur.state === 'PAUSED') {
+        transitionSeq += 1;
         deps.arbiter.resume();
         if (shadow) {
           void shadow.ensureConnected().catch(() => null);
@@ -329,11 +385,13 @@ export function createControlCoordinator(deps: {
 
     const snap = deps.arbiter.getSnapshot();
     if (snap.state === 'HUMAN_TAKEOVER') {
+      transitionSeq += 1;
       deps.arbiter.handback(snap.controllerClientId ?? lastHumanClientId, {
         clearClipboard: false,
       });
     }
     if (deps.arbiter.getSnapshot().state === 'AGENT_CONTROL') {
+      transitionSeq += 1;
       deps.arbiter.requestHumanTakeover({
         windowId: targetApp,
         kind,
@@ -373,6 +431,8 @@ export function createControlCoordinator(deps: {
     waitForExternalHandback,
     performHumanTakeover,
     performHumanHandback,
+    performPause,
+    performResume,
     requestHumanHandoff,
     dispose,
   };

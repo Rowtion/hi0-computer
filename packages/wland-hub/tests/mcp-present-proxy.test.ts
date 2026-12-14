@@ -577,6 +577,7 @@ test('createHubServer end-to-end WebSocket upgrade passthrough over /api/mcp-app
     host: '127.0.0.1',
     workspaceDir: wsDir,
     devPortProxy,
+    hostBrowser: null,
     initialControlState: 'AGENT_CONTROL',
   });
   const hubPort = Number(new URL(hub.url).port);
@@ -696,9 +697,14 @@ test('createHubServer end-to-end WebSocket upgrade passthrough over /api/mcp-app
   }
 });
 
-test('Portless *.hi0.localhost proxy sets CORS for Origin: null sandboxed iframes, and Studio Kit/SDK guard against mount & port-hijack bugs', async () => {
+test('P0-1 & P1-12: Portless *.hi0.localhost blocks Origin: null & cross-slug CORS, gates standaloneToken/open-desktop/arbiter, and hardens Studio lifecycle', async () => {
   const wsDir = mkdtempSync(join(tmpdir(), 'hi0-portless-cors-'));
-  const backend = http.createServer((_req, res) => {
+  const backend = http.createServer((req, res) => {
+    if (req.url === '/' || req.url === '/index.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<html><head><title>Daily Digest</title></head><body><h1>Digest</h1></body></html>');
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ ok: true, items: 3 }));
   });
@@ -716,14 +722,85 @@ test('Portless *.hi0.localhost proxy sets CORS for Origin: null sandboxed iframe
       }),
   });
 
+  const launchedDesktopApps: Array<{ app: string; args?: string[] }> = [];
   const hub = await createHubServer({
     port: 0,
     host: '127.0.0.1',
     workspaceDir: wsDir,
     devPortProxy,
+    hostBrowser: null,
     initialControlState: 'AGENT_CONTROL',
+    vm: {
+      runtime: 'apple-container',
+      vmName: 'test-vm',
+      status: async () => ({
+        runtime: 'apple-container',
+        vmName: 'test-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir: wsDir,
+        apps: [],
+      }),
+      ensureRunning: async () => ({
+        runtime: 'apple-container',
+        vmName: 'test-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir: wsDir,
+        apps: [],
+      }),
+      launchApp: async (app, args) => {
+        launchedDesktopApps.push({ app, args });
+        return { ok: true };
+      },
+      installApp: async () => ({ ok: true }),
+      reset: async () => ({
+        runtime: 'apple-container',
+        vmName: 'test-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir: wsDir,
+        apps: [],
+      }),
+    },
   });
   const hubPort = Number(new URL(hub.url).port);
+
+  const rawHttp = (
+    reqPath: string,
+    headers: Record<string, string>,
+    method = 'GET',
+    bodyText?: string,
+  ): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> =>
+    new Promise((resolveHttp, rejectHttp) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: hubPort,
+          path: reqPath,
+          method,
+          headers: {
+            ...headers,
+            ...(bodyText !== undefined ? { 'Content-Length': String(Buffer.byteLength(bodyText)) } : {}),
+          },
+        },
+        (res) => {
+          let body = '';
+          res.on('data', (c) => {
+            body += c.toString('utf8');
+          });
+          res.on('end', () => {
+            resolveHttp({ status: res.statusCode ?? 0, headers: res.headers, body });
+          });
+        },
+      );
+      req.on('error', rejectHttp);
+      if (bodyText !== undefined) req.write(bodyText);
+      req.end();
+    });
 
   try {
     await fetch(`${hub.url}/api/users`, {
@@ -761,49 +838,243 @@ test('Portless *.hi0.localhost proxy sets CORS for Origin: null sandboxed iframe
       }),
     });
     const presBody = (await presRes.json()) as {
-      result: { structuredContent?: { openUrl?: string } };
+      result: {
+        structuredContent?: { openUrl?: string };
+        _meta?: { 'hi0/present'?: { token: string } };
+      };
     };
     const openUrl = presBody.result.structuredContent?.openUrl ?? '';
     const slugHost = new URL(openUrl).host;
     assert.ok(slugHost.includes('.hi0.localhost'));
 
-    const rawResp = await new Promise<string>((resolveHttp, rejectHttp) => {
-      const req = http.request(
-        {
-          host: '127.0.0.1',
-          port: hubPort,
-          path: '/api/items',
-          method: 'GET',
-          headers: {
-            Host: slugHost,
-            Origin: 'null',
-          },
-        },
-        (res) => {
-          let body = '';
-          res.on('data', (c) => {
-            body += c.toString('utf8');
-          });
-          res.on('end', () => {
-            resolveHttp(`${res.statusCode}|${res.headers['access-control-allow-origin'] ?? ''}|${body}`);
-          });
-        },
-      );
-      req.on('error', rejectHttp);
-      req.end();
-    });
-    assert.match(rawResp, /^200\|\*\|/);
-    assert.match(rawResp, /"items":3/);
+    // 1. Origin: null on portless *.hi0.localhost MUST be rejected with 403 (never ACAO: *)
+    const nullResp = await rawHttp('/api/items', { Host: slugHost, Origin: 'null' });
+    assert.equal(nullResp.status, 403);
+    assert.equal(nullResp.headers['access-control-allow-origin'], undefined);
 
+    // 2. Cross-slug Origin (e.g. evil.hi0.localhost) MUST be rejected with 403
+    const crossSlugResp = await rawHttp('/api/items', {
+      Host: slugHost,
+      Origin: `http://evil.hi0.localhost:${hubPort}`,
+    });
+    assert.equal(crossSlugResp.status, 403);
+    assert.equal(crossSlugResp.headers['access-control-allow-origin'], undefined);
+
+    // 3. Exact same-slug Origin succeeds with scoped ACAO and per-slug allow-same-origin CSP
+    const sameSlugResp = await rawHttp('/api/items', {
+      Host: slugHost,
+      Origin: `http://${slugHost}`,
+    });
+    assert.equal(sameSlugResp.status, 200);
+    assert.equal(sameSlugResp.headers['access-control-allow-origin'], `http://${slugHost}`);
+    assert.match(String(sameSlugResp.headers['content-security-policy'] ?? ''), /allow-same-origin/);
+    assert.match(sameSlugResp.body, /"items":3/);
+
+    // 4. standaloneToken is ONLY injected on Sec-Fetch-Mode: navigate + Sec-Fetch-Dest: document
+    const corsHtmlResp = await rawHttp('/', {
+      Host: slugHost,
+      'Sec-Fetch-Mode': 'cors',
+      'Sec-Fetch-Dest': 'empty',
+    });
+    assert.equal(corsHtmlResp.status, 200);
+    assert.match(corsHtmlResp.body, /standaloneToken=frameMatch\?decodeURIComponent\(frameMatch\[1\]\):""/);
+
+    const navHtmlResp = await rawHttp('/', {
+      Host: slugHost,
+      'Sec-Fetch-Mode': 'navigate',
+      'Sec-Fetch-Dest': 'document',
+    });
+    assert.equal(navHtmlResp.status, 200);
+    const tokenMatch = navHtmlResp.body.match(
+      /standaloneToken=frameMatch\?decodeURIComponent\(frameMatch\[1\]\):"([0-9a-f]{32,})"/,
+    );
+    assert.ok(tokenMatch?.[1], 'Navigate document request must inject standaloneToken');
+    const standaloneToken = tokenMatch[1];
+
+    // 5. Portless WS upgrade rejects Origin: null and cross-slug Origin
+    for (const badOrigin of ['null', `http://evil.hi0.localhost:${hubPort}`]) {
+      const wsResp = await new Promise<string>((resolveWs, rejectWs) => {
+        const sock = net.createConnection({ host: '127.0.0.1', port: hubPort }, () => {
+          sock.write(
+            `GET /ws HTTP/1.1\r\nHost: ${slugHost}\r\nOrigin: ${badOrigin}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+          );
+        });
+        let data = '';
+        sock.on('data', (chunk) => {
+          data += chunk.toString('utf8');
+        });
+        sock.on('end', () => resolveWs(data));
+        sock.on('close', () => resolveWs(data));
+        sock.on('error', rejectWs);
+      });
+      assert.match(wsResp, /^HTTP\/1\.1 403 Forbidden/);
+    }
+
+    // 6. open-desktop rejects arbitrary args and non-allowlisted apps, and enforces arbiter in server.ts
+    const badArgsResp = await rawHttp(
+      '/api/mcp-app-proxy/open-desktop',
+      {
+        Host: slugHost,
+        Origin: `http://${slugHost}`,
+        'Content-Type': 'application/json',
+        'X-Hi0-Present-Token': standaloneToken,
+      },
+      'POST',
+      JSON.stringify({ app: 'foot', args: ['-e', 'id'] }),
+    );
+    assert.equal(badArgsResp.status, 400);
+    assert.equal(launchedDesktopApps.length, 0);
+
+    const badAppResp = await rawHttp(
+      '/api/mcp-app-proxy/open-desktop',
+      {
+        Host: slugHost,
+        Origin: `http://${slugHost}`,
+        'Content-Type': 'application/json',
+        'X-Hi0-Present-Token': standaloneToken,
+      },
+      'POST',
+      JSON.stringify({ app: 'bash' }),
+    );
+    assert.equal(badAppResp.status, 400);
+    assert.equal(launchedDesktopApps.length, 0);
+
+    hub.arbiter.takeover('local-console', { locked: true });
+    const takeoverBlockedResp = await rawHttp(
+      '/api/mcp-app-proxy/open-desktop',
+      {
+        Host: slugHost,
+        Origin: `http://${slugHost}`,
+        'Content-Type': 'application/json',
+        'X-Hi0-Present-Token': standaloneToken,
+      },
+      'POST',
+      JSON.stringify({ app: 'chromium' }),
+    );
+    assert.equal(takeoverBlockedResp.status, 409);
+    assert.match(takeoverBlockedResp.body, /HUMAN_IN_CONTROL/);
+    assert.equal(launchedDesktopApps.length, 0);
+
+    hub.arbiter.handback('local-console');
+    const okOpenResp = await rawHttp(
+      '/api/mcp-app-proxy/open-desktop',
+      {
+        Host: slugHost,
+        Origin: `http://${slugHost}`,
+        'Content-Type': 'application/json',
+        'X-Hi0-Present-Token': standaloneToken,
+      },
+      'POST',
+      JSON.stringify({ app: 'chromium' }),
+    );
+    assert.equal(okOpenResp.status, 200);
+    assert.deepEqual(launchedDesktopApps, [{ app: 'chromium', args: undefined }]);
+
+    // 7. Studio Kit & Python SDK lifecycle hardening assertions (P1-12)
     assert.ok(HI0_STUDIO_KIT_JS.includes("typeof rootOrSelector.appendChild !== 'function'"));
     assert.ok(HI0_STUDIO_KIT_JS.includes("typeof act.onClick === 'function'"));
     assert.ok(HI0_PYTHON_STUDIO_SDK_SOURCE.includes('/proc/net/tcp'));
     assert.ok(HI0_PYTHON_STUDIO_SDK_SOURCE.includes('run_env["PORT"] = str(port_i)'));
     assert.ok(HI0_PYTHON_STUDIO_SDK_SOURCE.includes('proc.poll() is None'));
+    assert.ok(HI0_PYTHON_STUDIO_SDK_SOURCE.includes('_kill_proc_tree(proc.pid, 15, proc.pid)'));
+    assert.ok(HI0_PYTHON_STUDIO_SDK_SOURCE.includes('os.killpg(_pgid, 0)'));
   } finally {
     await hub.close();
     backend.closeAllConnections?.();
     await new Promise<void>((r) => backend.close(() => r()));
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('P1-12: Studio wake deduplicates concurrent per-port requests and Kit state shares across users', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-studio-dedupe-'));
+  mkdirSync(join(wsDir, '.hi0-studios', 'demo'), { recursive: true });
+  writeFileSync(join(wsDir, '.hi0-studios', 'demo', 'server.py'), '# studio\n', 'utf8');
+
+  let wakeCalls = 0;
+  let online = false;
+  const grantStore = new McpPresentGrantStore();
+  const ctrl = createMcpPresentController({
+    devPortProxy: {
+      resolveGuestBackendPort: async ({ port }) => port ?? null,
+      requestGuestJson: async () => ({ ok: false, status: 503, body: null }),
+      requestGuestHttp: async () =>
+        online
+          ? { ok: true, status: 200, contentType: 'text/html', body: Buffer.from('<h1>ok</h1>') }
+          : { ok: false, status: 502, contentType: 'text/plain', body: Buffer.alloc(0), error: 'offline' },
+    },
+    grantStore,
+    getWorkspaceDir: () => wsDir,
+    getHttpOrigin: () => 'http://127.0.0.1:17700',
+    readJsonBody: async () => ({}),
+    wakeStudioBackend: async () => {
+      wakeCalls += 1;
+      await new Promise((r) => setTimeout(r, 40));
+      online = true;
+      return { ok: true };
+    },
+  });
+
+  try {
+    const g1 = grantStore.issue({
+      sessionKey: 's1',
+      userId: 'antigravity',
+      targetPort: 9123,
+      entryPath: '/',
+      healthPath: '/health',
+      scriptPath: '/workspace/.hi0-studios/demo/server.py',
+    });
+    const g2 = grantStore.issue({
+      sessionKey: 's2',
+      userId: 'space-console',
+      targetPort: 9123,
+      entryPath: '/',
+      healthPath: '/health',
+      scriptPath: '/workspace/.hi0-studios/demo/server.py',
+    });
+
+    // Two concurrent wakes on the same port MUST collapse into a single wakeStudioBackend call
+    const [r1, r2] = await Promise.all([
+      ctrl.handlePresentRpcToolCall({ presentToken: g1.token, kind: 'wake' }),
+      ctrl.handlePresentRpcToolCall({ presentToken: g2.token, kind: 'wake' }),
+    ]);
+    assert.equal(r1.isError, false);
+    assert.equal(r2.isError, false);
+    assert.equal(wakeCalls, 1);
+
+    // Kit state saved under user A (antigravity) must immediately read back under user B (space-console)
+    const server = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (!(await ctrl.handleHttpProxyRequest(req, res, url))) {
+        res.statusCode = 404;
+        res.end();
+      }
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const port = (server.address() as net.AddressInfo).port;
+    try {
+      const saveRes = await fetch(`http://127.0.0.1:${port}/api/mcp-app-proxy/frame/${g1.token}/__hi0/state`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ state: { zoom: 125 }, stageView: '16:9' }),
+      });
+      assert.equal(saveRes.status, 200);
+
+      const readRes = await fetch(`http://127.0.0.1:${port}/api/mcp-app-proxy/frame/${g2.token}/__hi0/state`);
+      assert.equal(readRes.status, 200);
+      const body = (await readRes.json()) as {
+        ok: boolean;
+        data?: { state?: Record<string, unknown>; stageView?: string };
+      };
+      assert.equal(body.ok, true);
+      assert.deepEqual(body.data?.state, { zoom: 125 });
+      assert.equal(body.data?.stageView, '16:9');
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  } finally {
+    ctrl.dispose();
     rmSync(wsDir, { recursive: true, force: true });
   }
 });

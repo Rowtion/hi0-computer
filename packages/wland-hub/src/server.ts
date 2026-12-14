@@ -703,6 +703,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     waitForExternalHandback,
     performHumanTakeover,
     performHumanHandback,
+    performPause,
+    performResume,
     requestHumanHandoff,
   } = controlCoordinator;
 
@@ -1155,6 +1157,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     canForwardInput: (clientId) => arbiter.canForwardClientDisplayCall(clientId),
     canForwardResize: (clientId) => {
       const snap = arbiter.getSnapshot();
+      if (clientId === 'mcp-console' || clientId.startsWith('mcp-app:')) {
+        if (snap.state === 'AGENT_CONTROL') return false;
+        if (snap.state === 'HUMAN_TAKEOVER' && !snap.locked && snap.idleYielded) return false;
+      }
       if (snap.state === 'AGENT_CONTROL') return true;
       return arbiter.canForwardClientDisplayCall(clientId);
     },
@@ -2152,6 +2158,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const mcpPresent = createMcpPresentController({
     devPortProxy,
     grantStore: mcpPresentGrants,
+    arbiter,
     getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
     getHttpOrigin: getMcpAppHttpOrigin,
     readJsonBody,
@@ -2169,9 +2176,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
       const extraRoots = getEffectiveSpaceRoots();
       const u = osUsers.get(delivered.userId);
-      const owner: OutputOwnerInfo | undefined = u
+      const owner: OutputOwnerInfo = u
         ? { userId: u.id, displayName: u.displayName, color: u.color }
-        : undefined;
+        : { userId: delivered.userId, displayName: delivered.userId, color: '#1868c4' };
       if (
         delivered.kind === 'app' &&
         typeof delivered.port === 'number' &&
@@ -2255,7 +2262,18 @@ export async function createHubServer(options: HubServerOptions = {}) {
             'sp=cfg.get("scriptPath") or ""',
             'pt=int(cfg.get("port") or 0)',
             'me=os.getpid(); my_pg=os.getpgrp()',
-            'pids=set()',
+            'pids=set(); pgids=set()',
+            'rp="/tmp/hi0-studios-registry.json"',
+            'reg={}',
+            'if os.path.exists(rp):',
+            '  try: reg=json.load(open(rp)) or {}',
+            '  except Exception: reg={}',
+            'for _k,_v in list(reg.items()):',
+            '  if not isinstance(_v,dict): continue',
+            '  if (pt>=1024 and int(_v.get("port") or 0)==pt) or (sp and _v.get("scriptPath")==sp):',
+            '    _p=int(_v.get("pid") or 0); _pg=int(_v.get("pgid") or _p)',
+            '    if _p>1 and _p!=me: pids.add(_p)',
+            '    if _pg>1 and _pg!=my_pg: pgids.add(_pg)',
             'if sp:',
             '  for e in os.listdir("/proc"):',
             '    if not e.isdigit(): continue',
@@ -2271,6 +2289,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
             '    p=int(m)',
             '    if p>1 and p!=me: pids.add(p)',
             'def send_tree(sig):',
+            '  for pg in list(pgids):',
+            '    try: os.killpg(pg,sig)',
+            '    except Exception: pass',
             '  for p in list(pids):',
             '    try:',
             '      pg=os.getpgid(p)',
@@ -2279,16 +2300,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
             '    except Exception:',
             '      try: os.kill(p,sig)',
             '      except Exception: pass',
-            'if pids:',
+            'if pids or pgids:',
             '  send_tree(signal.SIGTERM)',
             '  time.sleep(0.3)',
             '  send_tree(signal.SIGKILL)',
-            'rp="/tmp/hi0-studios-registry.json"',
             'if os.path.exists(rp):',
             '  try:',
             '    reg=json.load(open(rp)) or {}',
             '    reg={k:v for k,v in reg.items() if isinstance(v,dict) and int(v.get("port") or 0)!=pt and v.get("scriptPath")!=sp}',
-            '    json.dump(reg,open(rp,"w"))',
+            '    tmp_rp=f"{rp}.{me}.tmp"',
+            '    json.dump(reg,open(tmp_rp,"w"))',
+            '    os.replace(tmp_rp,rp)',
             '  except Exception: pass',
           ].join('\n');
           const cmd = `python3 -c ${JSON.stringify(py)}`;
@@ -2318,7 +2340,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
             'if os.path.exists(rp):',
             '  try: reg=json.load(open(rp)) or {}',
             '  except Exception: reg={}',
-            'def kill_tree(pid,sig):',
+            'def kill_tree(pid,sig,pgid=0):',
+            '  if isinstance(pgid,int) and pgid>1 and pgid!=my_pg:',
+            '    try: os.killpg(pgid,sig); return',
+            '    except Exception: pass',
             '  if not isinstance(pid,int) or pid<=1 or pid==me: return',
             '  try:',
             '    pg=os.getpgid(pid)',
@@ -2330,10 +2355,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
             'live_reg={}',
             'for k,v in list(reg.items()):',
             '  if not isinstance(v,dict): continue',
-            '  pid=int(v.get("pid") or 0); pt=int(v.get("port") or 0); ts=float(v.get("ts") or 0)',
-            '  if pid<=1 or not os.path.exists(f"/proc/{pid}"): continue',
+            '  pid=int(v.get("pid") or 0); pgid=int(v.get("pgid") or pid); pt=int(v.get("port") or 0); ts=float(v.get("ts") or 0)',
+            '  leader_alive=pid>1 and os.path.exists(f"/proc/{pid}")',
+            '  if not leader_alive:',
+            '    if pgid>1 and pgid!=my_pg:',
+            '      try:',
+            '        os.killpg(pgid,0)',
+            '        victims.append((pid,pgid))',
+            '      except Exception: pass',
+            '    continue',
             '  if pt not in keep_ports and (now-ts)>=ttl:',
-            '    victims.append(pid)',
+            '    victims.append((pid,pgid))',
             '  else:',
             '    live_reg[k]=v',
             'while len(live_reg)>cap:',
@@ -2341,10 +2373,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
             '  if not cands: break',
             '  oldest_k,_=min(cands,key=lambda kv: float(kv[1].get("ts") or 0))',
             '  ov=live_reg.pop(oldest_k)',
-            '  victims.append(int(ov.get("pid") or 0))',
+            '  opid=int(ov.get("pid") or 0); opg=int(ov.get("pgid") or opid)',
+            '  victims.append((opid,opg))',
             'tracked_pgs=set()',
             'for v in live_reg.values():',
-            '  p=int(v.get("pid") or 0)',
+            '  p=int(v.get("pid") or 0); pg=int(v.get("pgid") or p)',
+            '  if pg>1: tracked_pgs.add(pg)',
             '  if p>1:',
             '    try: tracked_pgs.add(os.getpgid(p))',
             '    except Exception: tracked_pgs.add(p)',
@@ -2358,14 +2392,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
             '    pg=os.getpgid(p)',
             '    if pg in tracked_pgs: continue',
             '    age=now-os.stat(f"/proc/{p}").st_mtime',
-            '    if age>=ttl: victims.append(p)',
+            '    if age>=ttl: victims.append((p,pg))',
             '  except Exception: pass',
-            'victims=sorted(set(v for v in victims if v>1 and v!=me))',
-            'for v in victims: kill_tree(v,signal.SIGTERM)',
+            'victims=sorted(set((vp,vpg) for vp,vpg in victims if (vp>1 and vp!=me) or (vpg>1 and vpg!=my_pg)))',
+            'for vp,vpg in victims: kill_tree(vp,signal.SIGTERM,vpg)',
             'if victims:',
             '  time.sleep(0.3)',
-            '  for v in victims: kill_tree(v,signal.SIGKILL)',
-            'try: json.dump(live_reg,open(rp,"w"))',
+            '  for vp,vpg in victims: kill_tree(vp,signal.SIGKILL,vpg)',
+            'try:',
+            '  tmp_rp=f"{rp}.{me}.tmp"',
+            '  json.dump(live_reg,open(tmp_rp,"w"))',
+            '  os.replace(tmp_rp,rp)',
             'except Exception: pass',
             'print(json.dumps({"reaped":len(victims)}))',
           ].join('\n');
@@ -2393,7 +2430,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
             'utf8',
           ).toString('base64');
           const py = [
-            'import base64,json,os,subprocess,time,urllib.request,urllib.error',
+            'import base64,json,os,signal,subprocess,time,urllib.request,urllib.error',
             `cfg=json.loads(base64.b64decode("${payloadB64}").decode())`,
             'sp=cfg["scriptPath"]; pt=int(cfg["port"])',
             'if not os.path.isfile(sp):',
@@ -2414,7 +2451,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
             '  if not isinstance(reg,dict): reg={}',
             '  key=os.path.basename(os.path.dirname(sp)) or f"studio-{pt}"',
             '  reg[key]={"port":pt,"scriptPath":sp,"pid":proc.pid,"pgid":proc.pid,"ts":time.time()}',
-            '  json.dump(reg,open(rp,"w"))',
+            '  tmp_rp=f"{rp}.{os.getpid()}.tmp"',
+            '  json.dump(reg,open(tmp_rp,"w"))',
+            '  os.replace(tmp_rp,rp)',
             'except Exception: pass',
             'paths=[cfg.get("healthPath") or "/health"]',
             'ep=cfg.get("entryPath") or "/"',
@@ -2431,6 +2470,24 @@ export async function createHubServer(options: HubServerOptions = {}) {
             '    except Exception: break',
             '  if ready: break',
             '  time.sleep(0.15)',
+            'if not ready:',
+            '  try: os.killpg(proc.pid,signal.SIGTERM)',
+            '  except Exception:',
+            '    try: proc.terminate()',
+            '    except Exception: pass',
+            '  time.sleep(0.25)',
+            '  try: os.killpg(proc.pid,signal.SIGKILL)',
+            '  except Exception:',
+            '    try: proc.kill()',
+            '    except Exception: pass',
+            '  try:',
+            '    reg=json.load(open(rp)) if os.path.exists(rp) else {}',
+            '    if isinstance(reg,dict):',
+            '      reg={k:v for k,v in reg.items() if not (isinstance(v,dict) and int(v.get("pid") or 0)==proc.pid)}',
+            '      tmp_rp=f"{rp}.{os.getpid()}.tmp"',
+            '      json.dump(reg,open(tmp_rp,"w"))',
+            '      os.replace(tmp_rp,rp)',
+            '  except Exception: pass',
             'print(json.dumps({"ok":ready,"error":None if ready else "Studio failed to wake"}))',
           ].join('\n');
           try {
@@ -2513,14 +2570,16 @@ export async function createHubServer(options: HubServerOptions = {}) {
     performHumanHandback: (clientId, clearClipboard) =>
       performHumanHandback(clientId, clearClipboard),
     launchQuickApp: async (appId) => {
-      const res = await mcpRuntime.executeTool(
-        'app_launch',
-        { app: appId, layout: 'maximize' },
-        { userId: 'local-human' },
-      );
+      if (appId !== 'chromium' && appId !== 'foot' && appId !== 'nautilus') {
+        return { ok: false, error: `Unsupported quick-launch app: ${String(appId)}` };
+      }
+      if (!launchGuestApp) {
+        return { ok: false, error: 'VM driver not configured' };
+      }
+      const res = await launchGuestApp(appId);
       return res.ok
         ? { ok: true }
-        : { ok: false, error: res.error?.message || `Failed to launch ${appId}` };
+        : { ok: false, error: res.error || `Failed to launch ${appId}` };
     },
   });
   mcpAppLiveRef = mcpAppLive;
@@ -2791,6 +2850,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       sendJson(res, 200, {
         ok: true,
         appVersion: process.env.HI0_APP_VERSION || '0.3.0',
+        spaceInitialized: Boolean(currentSpaceState.initialized),
         hostPlatform,
         hostArch: process.arch,
         demoMode,
@@ -3752,7 +3812,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         typeof body.clientId === 'string' && body.clientId.trim()
           ? body.clientId.trim()
           : getLastHumanClientId();
-      performHumanTakeover(clientId, locked);
+      await performHumanTakeover(clientId, locked);
       sendJson(res, 200, { ok: true, control: arbiter.getSnapshot() });
       return;
     }
@@ -3764,10 +3824,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/control/pause') {
-      shadow?.disconnect();
-      abortActiveCodeModeRuns();
-      arbiter.pause();
-      broadcastControlEvent(makeStateEvent());
+      performPause();
       sendJson(res, 200, { ok: true, control: arbiter.getSnapshot() });
       return;
     }
@@ -3775,11 +3832,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (req.method === 'POST' && url.pathname === '/api/control/resume') {
       const snap = arbiter.getSnapshot();
       if (snap.state === 'PAUSED') {
-        arbiter.resume();
-        if (shadow) {
-          void shadow.ensureConnected().catch(() => null);
-        }
-        broadcastControlEvent(makeStateEvent());
+        performResume();
         sendJson(res, 200, { ok: true, control: arbiter.getSnapshot() });
       } else if (snap.state === 'AWAITING_HUMAN' || snap.state === 'HUMAN_TAKEOVER') {
         const { clipboardCleared } = await performHumanHandback(
@@ -4352,7 +4405,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
         }
 
         if (toolName === HI0_MCP_PRESENT_RPC_TOOL_NAME) {
-          const rpcRes = await mcpPresent.handlePresentRpcToolCall(input);
+          const rpcRes = await mcpPresent.handlePresentRpcToolCall(input, {
+            userId: authorizedUser.id,
+            sessionKey: sessionHeader || authorizedUser.id,
+          });
           sendJson(res, 200, { ok: !rpcRes.isError, mcpAppResult: rpcRes });
           return;
         }
@@ -4747,24 +4803,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
       try {
         const parsed = HubClientCommandSchema.parse(JSON.parse(raw.toString('utf8')));
         if (parsed.type === 'control.takeover') {
-          performHumanTakeover(parsed.clientId, parsed.locked);
+          await performHumanTakeover(parsed.clientId, parsed.locked);
         } else if (parsed.type === 'control.handback') {
           await performHumanHandback(parsed.clientId, parsed.clearClipboard);
         } else if (parsed.type === 'control.pause') {
-          shadow?.disconnect();
-          abortActiveCodeModeRuns();
-          shellRuns.cancelAllRunning();
-          if (hasWaitingExternalTakeover()) {
-            resolveHandbackWaiters({ handedBack: false, cancelled: true, clipboardCleared: false });
-          }
-          arbiter.pause();
-          broadcastControlEvent(makeStateEvent());
+          performPause();
         } else if (parsed.type === 'control.resume') {
-          arbiter.resume();
-          if (shadow) {
-            void shadow.ensureConnected().catch(() => null);
-          }
-          broadcastControlEvent(makeStateEvent());
+          performResume();
         } else if (parsed.type === 'session.reset' && options.vm) {
           if (demoMode) {
             ws.send(

@@ -112,6 +112,44 @@ async function handleToolCall(
   }
 }
 
+function isOutOfBandStdioRequest(msg: JsonRpcRequest): boolean {
+  const method = msg.method ?? '';
+  if (
+    method === 'ping' ||
+    method === 'tools/list' ||
+    method === 'resources/list' ||
+    method === 'resources/templates/list' ||
+    method === 'resources/read' ||
+    method === 'prompts/list' ||
+    method === 'prompts/get' ||
+    method.startsWith('notifications/')
+  ) {
+    return true;
+  }
+  if (method === 'tools/call') {
+    const toolName = typeof msg.params?.name === 'string' ? msg.params.name : '';
+    if (
+      toolName === 'hi0_app_frame' ||
+      toolName === 'hi0_app_control' ||
+      toolName === 'hi0_app_input' ||
+      toolName === 'hi0_present_rpc' ||
+      toolName === 'human_takeover'
+    ) {
+      return true;
+    }
+    if (toolName === 'hi0_execute') {
+      const args =
+        msg.params?.arguments && typeof msg.params.arguments === 'object'
+          ? (msg.params.arguments as Record<string, unknown>)
+          : {};
+      if (args.code === undefined || (typeof args.code === 'string' && !args.code.trim())) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://127.0.0.1:17700'): void {
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   let writeChain = Promise.resolve();
@@ -455,13 +493,23 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://
       return;
     }
 
-    // Run concurrent-safe read-only requests in parallel once prior mutating writes settle;
-    // keep mutating / GUI-driving calls strictly serialized in order.
-    if (isConcurrentReadOnlyMcpRequest(msg)) {
+    // Dispatch control-plane, MCP App UI RPCs, and human_takeover out-of-band without awaiting
+    // writeChain so long hi0_execute/human_takeover calls NEVER deadlock handback, UI input,
+    // Studio RPCs, resource reads, or host ping heartbeats.
+    const safeDispatch = () =>
+      dispatchMessage(msg).catch((err) => {
+        if (msg.id !== undefined) {
+          sendError(msg.id, -32603, `Internal error: ${(err as Error)?.message ?? String(err)}`);
+        }
+      });
+
+    if (isOutOfBandStdioRequest(msg)) {
+      void safeDispatch();
+    } else if (isConcurrentReadOnlyMcpRequest(msg)) {
       const barrier = writeChain;
-      void barrier.then(() => dispatchMessage(msg));
+      void barrier.then(safeDispatch).catch(() => {});
     } else {
-      writeChain = writeChain.then(() => dispatchMessage(msg));
+      writeChain = writeChain.then(safeDispatch).catch(() => {});
     }
   });
 

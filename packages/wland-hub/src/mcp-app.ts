@@ -116,7 +116,10 @@ const APP_ONLY_TOOL_DEFINITIONS: readonly McpAppToolListItem[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['takeover', 'handback', 'focus_window', 'launch_app'] },
+        action: {
+          type: 'string',
+          enum: ['takeover', 'handback', 'focus_window', 'launch_app', 'refresh_grant'],
+        },
         windowId: { type: 'string' },
         appId: { type: 'string', enum: ['chromium', 'foot', 'nautilus'] },
         viewerToken: { type: 'string' },
@@ -606,7 +609,7 @@ export interface McpAppLiveControllerDeps {
     liveActivity: ViewerActivitySummary | null;
     recentActivities: ViewerActivitySummary[];
   };
-  performHumanTakeover: (clientId: string, locked?: boolean) => void;
+  performHumanTakeover: (clientId: string, locked?: boolean) => void | Promise<void>;
   performHumanHandback: (clientId: string, clearClipboard?: boolean) => Promise<{ clipboardCleared: boolean }>;
   launchQuickApp?: (appId: 'chromium' | 'foot' | 'nautilus') => Promise<{ ok: boolean; error?: string }>;
 }
@@ -977,7 +980,7 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
         };
       }
       invalidateVmStatusCache();
-      deps.performHumanTakeover(clientId, true);
+      await deps.performHumanTakeover(clientId, true);
     } else if (action === 'handback') {
       if (snap.state !== 'HUMAN_TAKEOVER' && snap.state !== 'AWAITING_HUMAN') {
         return {
@@ -1059,6 +1062,13 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
     structuredContent: Record<string, unknown>;
     _meta: Record<string, unknown>;
   }> => {
+    // Dedicated Live Desktop viewer grant refresh works across all MCP Apps profiles (including
+    // Claude Desktop `inline` and readonly users) even when the previous viewerToken expired or
+    // the Hub restarted. Credentials remain strictly inside `_meta['hi0/viewer']`.
+    if (toolName === 'hi0_app_control' && args.action === 'refresh_grant') {
+      return await handleEntrypointLaunch(ctx);
+    }
+
     const rawToken = typeof args.viewerToken === 'string' ? args.viewerToken.trim() : '';
     const grant = deps.grantStore.validate(rawToken);
     if (!grant || (ctx.userId && grant.userId !== ctx.userId)) {

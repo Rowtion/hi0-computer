@@ -27,9 +27,9 @@
       },
       "platform_overrides": {
         "win32": {
-          "command": "${LOCALAPPDATA}\\Programs\\Hi0\\runtime\\node.exe",
+          "command": "${ProgramFiles}\\Hi0\\runtime\\node.exe",
           "args": [
-            "${LOCALAPPDATA}\\Programs\\Hi0\\runtime\\packages\\mcp-server\\dist\\stdio.js"
+            "${ProgramFiles}\\Hi0\\runtime\\packages\\mcp-server\\dist\\stdio.js"
           ]
         }
       }

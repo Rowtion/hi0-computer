@@ -227,9 +227,16 @@ export class DeclaredStudiosStore {
           typeof item.updatedAtMs === 'number' && Number.isFinite(item.updatedAtMs) && item.updatedAtMs > 0
             ? item.updatedAtMs
             : createdAtMs;
+        const slug =
+          typeof item.slug === 'string' &&
+          PORTLESS_SLUG_RE.test(item.slug.trim().toLowerCase()) &&
+          !/^\d+$/.test(item.slug.trim())
+            ? item.slug.trim().toLowerCase()
+            : undefined;
         const relPath = `__studio__/${item.studioId}`;
         this.records.set(item.studioId, {
           studioId: item.studioId,
+          ...(slug ? { slug } : {}),
           relPath,
           path: `/workspace/${relPath}`,
           title,

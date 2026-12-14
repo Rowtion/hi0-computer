@@ -712,3 +712,81 @@ test('DisplayMux releases deferred shadow FRAME_ACK immediately when a real view
     await new Promise<void>((r) => mockUpstream.close(() => r()));
   }
 });
+
+test('P1-10: DisplayMux resumes suspended upstream when ShadowCompositor or viewer 2 joins before hidden tab closes', async () => {
+  const mockUpstream = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => mockUpstream.once('listening', r));
+  const upPort = (mockUpstream.address() as { port: number }).port;
+
+  const upstreamSuspendOps: number[] = [];
+  mockUpstream.on('connection', (ws) => {
+    ws.on('message', (data) => {
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      for (const f of splitStreamV2Frames(buf)) {
+        if (f[0] === FRAME_CALL && f.readUInt16LE(1) === 1) {
+          ws.send(encodeEvent(13), { binary: true });
+        } else if (f[0] === FRAME_CALL && f.readUInt16LE(1) === 5 && f.length >= 11) {
+          upstreamSuspendOps.push(f.readUInt32LE(7));
+        }
+      }
+    });
+  });
+
+  const mux = new DisplayMux({
+    upstreamWsUrl: `ws://127.0.0.1:${upPort}/ws`,
+    canForwardInput: () => true,
+  });
+
+  const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => frontWss.once('listening', r));
+  const frontPort = (frontWss.address() as { port: number }).port;
+  frontWss.on('connection', (ws, req) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    mux.attachViewer(ws, u.searchParams.get('clientId') ?? 'local-console');
+  });
+
+  const connectAndSync = (clientId: string) =>
+    new Promise<WebSocket>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${frontPort}/ws/display?clientId=${clientId}`);
+      ws.on('open', () => ws.send(encodeCall(1, Buffer.alloc(12)), { binary: true }));
+      ws.on('message', (d) => {
+        const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+        if (splitStreamV2Frames(b).some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13)) {
+          resolve(ws);
+        }
+      });
+    });
+
+  const encodeSuspend = (flag: number) => {
+    const p = Buffer.alloc(4);
+    p.writeUInt32LE(flag, 0);
+    return encodeCall(5, p);
+  };
+
+  let tabWs: WebSocket | null = null;
+  let shadowWs: WebSocket | null = null;
+  try {
+    // 1. Sole viewer goes hidden and sends set_suspended(1) -> forwarded upstream
+    tabWs = await connectAndSync('local-console');
+    tabWs.send(encodeSuspend(1), { binary: true });
+    await waitForCondition(() => upstreamSuspendOps.length >= 1, 500);
+    assert.deepEqual(upstreamSuspendOps, [1]);
+
+    // 2. ShadowCompositor joins before the hidden tab disconnects -> mux MUST synthesize set_suspended(0)!
+    shadowWs = await connectAndSync('__hi0_shadow__');
+    await waitForCondition(() => upstreamSuspendOps.length >= 2, 500);
+    assert.deepEqual(upstreamSuspendOps, [1, 0]);
+
+    // 3. Hidden tab disconnects -> upstream stays connected and unsuspended!
+    tabWs.close();
+    await waitForCondition(() => mux.viewerCount() === 1, 500);
+    assert.equal(mux.hasUpstream(), true);
+    assert.deepEqual(upstreamSuspendOps, [1, 0]);
+  } finally {
+    tabWs?.close();
+    shadowWs?.close();
+    mux.close();
+    await new Promise<void>((r) => frontWss.close(() => r()));
+    await new Promise<void>((r) => mockUpstream.close(() => r()));
+  }
+});

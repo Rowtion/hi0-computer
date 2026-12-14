@@ -1021,7 +1021,7 @@ test('hi0_present Open Deliverable Studio: inline card, frame proxy, window.hi0 
       assert.equal(presentAct.status, 'ok');
       assert.match(presentAct.summary, /Phone Stand CAD Studio/);
 
-      // Verify hi0_present_rpc hydrate fallback recovers frameUrl + token when host strips _meta
+      // Verify hi0_present_rpc hydrate fallback recovers frameUrl + token strictly in UI `_meta['hi0/present']`
       const hydrateRes = await fetch(`${hub.url}/mcp?user=antigravity-present`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
@@ -1041,13 +1041,30 @@ test('hi0_present Open Deliverable Studio: inline card, frame proxy, window.hi0 
       const hydrateBody = (await hydrateRes.json()) as {
         result: {
           isError: boolean;
+          content: Array<{ text?: string }>;
           structuredContent: { ok: boolean; data?: { frameUrl?: string; token?: string; port?: number } };
+          _meta?: { 'hi0/present'?: { frameUrl?: string; token?: string; port?: number } };
         };
       };
       assert.equal(hydrateBody.result.isError, false);
       assert.equal(hydrateBody.result.structuredContent.ok, true);
-      assert.equal(hydrateBody.result.structuredContent.data?.frameUrl, presentBody.result._meta?.['hi0/present']?.frameUrl);
-      assert.equal(hydrateBody.result.structuredContent.data?.token, presentBody.result._meta?.['hi0/present']?.token);
+      assert.equal(hydrateBody.result.structuredContent.data?.token, undefined);
+      assert.equal(hydrateBody.result.structuredContent.data?.frameUrl, undefined);
+      assert.equal(
+        hydrateBody.result._meta?.['hi0/present']?.frameUrl,
+        presentBody.result._meta?.['hi0/present']?.frameUrl,
+      );
+      assert.equal(
+        hydrateBody.result._meta?.['hi0/present']?.token,
+        presentBody.result._meta?.['hi0/present']?.token,
+      );
+      assert.equal(
+        JSON.stringify(hydrateBody.result.content).includes(
+          presentBody.result._meta?.['hi0/present']?.token ?? '__missing__',
+        ),
+        false,
+        'hydrate must never leak presentToken into model-visible content',
+      );
 
       // Verify inline SEP-1865 host (e.g. Cursor / Claude) gets ui://hi0/present-card.html on tools/call _meta
       const cursorInit = await fetch(`${hub.url}/mcp?user=antigravity-present`, {
@@ -1913,6 +1930,240 @@ test('/embed-desktop gates Space Console framing behind viewerToken while keepin
     } finally {
       controlWs.close();
     }
+  } finally {
+    await hub.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('P1-9 & P1-11: quick-launch dock works in Idle/Takeover, and inline/readonly users refresh Live Desktop grants', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-mcp-p1-9-11-'));
+  const launchedApps: string[] = [];
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    workspaceDir: tmp,
+    hostBrowser: null,
+    initialControlState: 'HUMAN_TAKEOVER',
+    initialControlLocked: false,
+    autoYieldOnAgentTask: true,
+    vm: {
+      runtime: 'apple-container',
+      vmName: 'test-vm',
+      status: async () => ({
+        runtime: 'apple-container',
+        vmName: 'test-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir: tmp,
+        apps: [],
+      }),
+      ensureRunning: async () => ({
+        runtime: 'apple-container',
+        vmName: 'test-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir: tmp,
+        apps: [],
+      }),
+      launchApp: async (app) => {
+        launchedApps.push(app);
+        return { ok: true };
+      },
+      installApp: async () => ({ ok: true }),
+      reset: async () => ({
+        runtime: 'apple-container',
+        vmName: 'test-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir: tmp,
+        apps: [],
+      }),
+    },
+  });
+
+  try {
+    // 1. Register Claude Desktop (inline) and a readonly user
+    const claudeReg = await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'claude-desktop', displayName: 'Claude Desktop' }),
+    });
+    assert.equal(claudeReg.status, 200);
+    const claudeUser = (await claudeReg.json()) as { token: string };
+
+    const roReg = await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'ro-user', displayName: 'RO User', trustLevel: 'readonly' }),
+    });
+    assert.equal(roReg.status, 200);
+    const roUser = (await roReg.json()) as { token: string };
+
+    const claudeInit = await fetch(`${hub.url}/mcp?user=claude-desktop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${claudeUser.token}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          clientInfo: { name: 'claude-desktop' },
+          capabilities: { extensions: { [MCP_APP_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] } } },
+        },
+      }),
+    });
+    const claudeSid = claudeInit.headers.get('mcp-session-id')!;
+
+    // P1-11: Claude Desktop (`inline`) refreshes Live Desktop grant via hi0_app_control(refresh_grant)
+    const refreshRes = await fetch(`${hub.url}/mcp?user=claude-desktop`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${claudeUser.token}`,
+        'Mcp-Session-Id': claudeSid,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'hi0_app_control', arguments: { action: 'refresh_grant' } },
+      }),
+    });
+    const refreshBody = (await refreshRes.json()) as {
+      result: {
+        isError: boolean;
+        content: Array<{ text?: string }>;
+        _meta?: { 'hi0/viewer'?: { token: string; wsUrl: string } };
+      };
+    };
+    assert.equal(refreshBody.result.isError, false);
+    const viewerToken = refreshBody.result._meta?.['hi0/viewer']?.token ?? '';
+    assert.ok(viewerToken.length >= 32);
+    assert.equal(JSON.stringify(refreshBody.result.content).includes(viewerToken), false);
+
+    // P1-9: Quick-launch idle dock MUST succeed during Idle (idleYielded: true) AND owning viewer takeover
+    assert.equal(hub.arbiter.getSnapshot().state, 'HUMAN_TAKEOVER');
+    assert.equal(hub.arbiter.getSnapshot().idleYielded, true);
+    const launchIdleRes = await fetch(`${hub.url}/mcp?user=claude-desktop`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${claudeUser.token}`,
+        'Mcp-Session-Id': claudeSid,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'hi0_app_control',
+          arguments: { action: 'launch_app', appId: 'chromium', viewerToken },
+        },
+      }),
+    });
+    const launchIdleBody = (await launchIdleRes.json()) as { result: { isError: boolean } };
+    assert.equal(launchIdleBody.result.isError, false);
+    assert.deepEqual(launchedApps, ['chromium']);
+
+    // P1-11: Readonly user refreshes viewer grant via refresh_grant AND empty-code hi0_execute({}) on Antigravity,
+    // while still blocked from shell execution and interactive control actions!
+    const roInit = await fetch(`${hub.url}/mcp?user=ro-user`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${roUser.token}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          clientInfo: { name: 'antigravity' },
+          capabilities: { extensions: { [MCP_APP_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] } } },
+        },
+      }),
+    });
+    const roSid = roInit.headers.get('mcp-session-id')!;
+
+    const roRefreshRes = await fetch(`${hub.url}/mcp?user=ro-user`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${roUser.token}`,
+        'Mcp-Session-Id': roSid,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'tools/call',
+        params: { name: 'hi0_app_control', arguments: { action: 'refresh_grant' } },
+      }),
+    });
+    const roRefreshBody = (await roRefreshRes.json()) as {
+      result: { isError: boolean; _meta?: { 'hi0/viewer'?: { token: string } } };
+    };
+    assert.equal(roRefreshBody.result.isError, false);
+    assert.ok((roRefreshBody.result._meta?.['hi0/viewer']?.token ?? '').length >= 32);
+
+    const roEmptyExecRes = await fetch(`${hub.url}/mcp?user=ro-user`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${roUser.token}`,
+        'Mcp-Session-Id': roSid,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'tools/call',
+        params: { name: 'hi0_execute', arguments: {} },
+      }),
+    });
+    const roEmptyExecBody = (await roEmptyExecRes.json()) as {
+      result: { isError: boolean; structuredContent?: { mode?: string } };
+    };
+    assert.equal(roEmptyExecBody.result.isError, false);
+    assert.equal(roEmptyExecBody.result.structuredContent?.mode, 'live_viewer');
+
+    const roCodeExecRes = await fetch(`${hub.url}/mcp?user=ro-user`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${roUser.token}`,
+        'Mcp-Session-Id': roSid,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 13,
+        method: 'tools/call',
+        params: { name: 'hi0_execute', arguments: { code: 'print("pwn")' } },
+      }),
+    });
+    const roCodeExecBody = (await roCodeExecRes.json()) as { result: { isError: boolean } };
+    assert.equal(roCodeExecBody.result.isError, true);
+
+    const roTakeoverRes = await fetch(`${hub.url}/mcp?user=ro-user`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${roUser.token}`,
+        'Mcp-Session-Id': roSid,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 14,
+        method: 'tools/call',
+        params: { name: 'hi0_app_control', arguments: { action: 'takeover' } },
+      }),
+    });
+    const roTakeoverBody = (await roTakeoverRes.json()) as {
+      result?: { isError?: boolean };
+      error?: unknown;
+    };
+    assert.equal(Boolean(roTakeoverBody.error || roTakeoverBody.result?.isError), true);
   } finally {
     await hub.close();
     rmSync(tmp, { recursive: true, force: true });

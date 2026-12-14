@@ -33,6 +33,8 @@ export interface HostMcpClientStatus {
   transport: 'http' | 'stdio';
   detected: boolean;
   connected: boolean;
+  /** True when a legacy config (e.g. v0.2.2 HTTP Codex `url = ...`) exists and needs upgrade to current transport. */
+  needsUpgrade?: boolean;
   serverName: string;
   configPath: string;
   endpoint: string;
@@ -109,6 +111,46 @@ function winProgramPaths(home: string, relPaths: readonly string[]): string[] {
 }
 
 /**
+ * Split a TOML table header (inside `[...]`) into individually unquoted path segments,
+ * properly handling bare keys (`mcp_servers.hi0`), double-quoted (`mcp_servers."hi0"`),
+ * and single-quoted (`mcp_servers.'hi0'`) segments as well as dotted sub-tables.
+ */
+function parseTomlTableHeaderSegments(rawHeader: string): string[] {
+  const segments: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let escape = false;
+  for (let i = 0; i < rawHeader.length; i += 1) {
+    const ch = rawHeader[i];
+    if (quote) {
+      if (escape) {
+        cur += ch;
+        escape = false;
+      } else if (quote === '"' && ch === '\\') {
+        escape = true;
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '.') {
+      segments.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  segments.push(cur.trim());
+  return segments.filter((s) => s.length > 0);
+}
+
+/**
  * Surgically remove `[mcp_servers.<name>]` (and any `[mcp_servers.<name>.*]` sub-tables)
  * from a TOML string while preserving all comments and unrelated sections byte-for-byte.
  */
@@ -122,20 +164,8 @@ export function removeTomlMcpServer(content: string, serverNames: readonly strin
   for (const line of lines) {
     const match = line.match(headerRe);
     if (match) {
-      const section = match[1].trim().replace(/^["']|["']$/g, '').toLowerCase();
-      let isTarget = false;
-      for (const name of targets) {
-        if (
-          section === `mcp_servers.${name}` ||
-          section === `mcp_servers."${name}"` ||
-          section.startsWith(`mcp_servers.${name}.`) ||
-          section.startsWith(`mcp_servers."${name}".`)
-        ) {
-          isTarget = true;
-          break;
-        }
-      }
-      skipping = isTarget;
+      const segs = parseTomlTableHeaderSegments(match[1]).map((s) => s.toLowerCase());
+      skipping = segs.length >= 2 && segs[0] === 'mcp_servers' && targets.has(segs[1]);
     }
     if (!skipping) {
       out.push(line);
@@ -144,15 +174,43 @@ export function removeTomlMcpServer(content: string, serverNames: readonly strin
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + (out.length > 0 ? '\n' : '');
 }
 
-export function hasTomlMcpServer(content: string, serverNames: readonly string[]): boolean {
-  for (const name of serverNames) {
-    const re = new RegExp(
-      `^\\s*\\[mcp_servers\\.(?:"${escapeRegex(name)}"|${escapeRegex(name)})\\]\\s*(?:#.*)?$`,
-      'm',
-    );
-    if (re.test(content)) return true;
+export function inspectTomlMcpServer(
+  content: string,
+  serverNames: readonly string[],
+): { present: boolean; hasCommand: boolean; hasUrl: boolean } {
+  const lines = content.split(/\r?\n/);
+  const headerRe = /^\s*\[([^\]]+)\]\s*(?:#.*)?$/;
+  const targets = new Set(serverNames.map((n) => n.toLowerCase()));
+  let present = false;
+  let hasCommand = false;
+  let hasUrl = false;
+  let inTargetMainTable = false;
+
+  for (const line of lines) {
+    const headerMatch = line.match(headerRe);
+    if (headerMatch) {
+      const segs = parseTomlTableHeaderSegments(headerMatch[1]).map((s) => s.toLowerCase());
+      inTargetMainTable = segs.length === 2 && segs[0] === 'mcp_servers' && targets.has(segs[1]);
+      if (inTargetMainTable) {
+        present = true;
+      }
+      continue;
+    }
+    if (!inTargetMainTable) continue;
+    const stripped = line.replace(/#.*$/, '').trim();
+    if (!stripped) continue;
+    const kv = stripped.match(/^([a-zA-Z0-9_-]+)\s*=/);
+    if (!kv) continue;
+    const key = kv[1].toLowerCase();
+    if (key === 'command') hasCommand = true;
+    else if (key === 'url') hasUrl = true;
   }
-  return false;
+
+  return { present, hasCommand, hasUrl };
+}
+
+export function hasTomlMcpServer(content: string, serverNames: readonly string[]): boolean {
+  return inspectTomlMcpServer(content, serverNames).present;
 }
 
 export function upsertTomlHttpMcpServer(content: string, serverName: string, url: string): string {
@@ -174,6 +232,7 @@ export function upsertTomlStdioMcpServer(
       `command = ${JSON.stringify(opts.command)}`,
       `args = [${JSON.stringify(opts.scriptPath)}]`,
       'startup_timeout_sec = 30',
+      'tool_timeout_sec = 300',
       '',
       `[mcp_servers.${serverName}.env]`,
       `HI0_HUB_URL = ${JSON.stringify(opts.hubUrl)}`,
@@ -421,6 +480,8 @@ interface HostMcpClientDef {
   /** Microsoft Store / MSIX package family prefixes under %LOCALAPPDATA%\Packages (e.g. OpenAI.ChatGPT-Desktop_). */
   winStorePackagePrefixes?: readonly string[];
   resolveConfigPath: (home: string, checkExists: (p: string) => boolean) => string;
+  /** Optional list of all candidate config paths (e.g. Antigravity v2 + legacy v1) to inspect/clean on connect & uninstall. */
+  resolveAllConfigPaths?: (home: string) => readonly string[];
   detectPaths: (home: string) => readonly string[];
   buildJsonEntry?: (ctx: BuildEntryContext) => Record<string, unknown>;
   buildManualCommand: (ctx: BuildEntryContext) => string;
@@ -551,6 +612,10 @@ const CLIENT_DEFS: readonly HostMcpClientDef[] = [
       if (checkExists(legacy)) return legacy;
       return v2;
     },
+    resolveAllConfigPaths: (home) => [
+      join(home, '.gemini', 'config', 'mcp_config.json'),
+      join(home, '.gemini', 'antigravity', 'mcp_config.json'),
+    ],
     detectPaths: (home) => [
       join(home, '.gemini', 'antigravity'),
       join(home, '.gemini', 'config', 'mcp_config.json'),
@@ -1004,6 +1069,21 @@ export class HostMcpRegistry {
     return this.defFor(id).resolveConfigPath(this.home, this.checkExists);
   }
 
+  private allConfigPathsFor(id: HostMcpClientId): string[] {
+    const def = this.defFor(id);
+    const primary = this.configPathFor(id);
+    const extras = def.resolveAllConfigPaths ? def.resolveAllConfigPaths(this.home) : [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const p of [primary, ...extras]) {
+      if (!seen.has(p)) {
+        seen.add(p);
+        out.push(p);
+      }
+    }
+    return out;
+  }
+
   private isDetected(id: HostMcpClientId): boolean {
     const cfg = this.configPathFor(id);
     if (this.checkExists(cfg)) return true;
@@ -1017,33 +1097,96 @@ export class HostMcpRegistry {
     return false;
   }
 
-  private isConnected(id: HostMcpClientId): boolean {
+  private needsTransportUpgrade(id: HostMcpClientId): boolean {
     const def = this.defFor(id);
+    if (def.format !== 'toml' || def.transport !== 'stdio') return false;
     const cfg = this.configPathFor(id);
     if (!existsSync(cfg)) return false;
-    if (def.format === 'toml') {
-      try {
-        return hasTomlMcpServer(readFileSync(cfg, 'utf8'), LEGACY_SERVER_KEYS);
-      } catch {
-        return false;
+    try {
+      const info = inspectTomlMcpServer(readFileSync(cfg, 'utf8'), LEGACY_SERVER_KEYS);
+      return info.present && info.hasUrl && !info.hasCommand;
+    } catch {
+      return false;
+    }
+  }
+
+  hasAnyInstalledEntry(id: HostMcpClientId): boolean {
+    const def = this.defFor(id);
+    const paths = this.allConfigPathsFor(id);
+    for (const cfg of paths) {
+      if (!existsSync(cfg)) continue;
+      if (def.format === 'toml') {
+        try {
+          if (hasTomlMcpServer(readFileSync(cfg, 'utf8'), LEGACY_SERVER_KEYS)) return true;
+        } catch {
+          // Ignore unreadable config
+        }
+      } else if (def.format === 'dsh-yaml') {
+        try {
+          if (hasDshCordisMcpServer(readFileSync(cfg, 'utf8'))) return true;
+        } catch {
+          // Ignore unreadable config
+        }
+      } else {
+        const keyPaths: Array<readonly string[]> = [];
+        if (def.jsonKeyPath) keyPaths.push(def.jsonKeyPath);
+        if (def.altJsonKeyPaths) keyPaths.push(...def.altJsonKeyPaths);
+        if (hasJsonMcpServerAt(cfg, keyPaths)) return true;
       }
     }
-    if (def.format === 'dsh-yaml') {
-      try {
-        return hasDshCordisMcpServer(readFileSync(cfg, 'utf8'));
-      } catch {
-        return false;
+    return false;
+  }
+
+  private isConnected(id: HostMcpClientId): boolean {
+    const def = this.defFor(id);
+    const paths = this.allConfigPathsFor(id);
+    for (const cfg of paths) {
+      if (!existsSync(cfg)) continue;
+      if (def.format === 'toml') {
+        try {
+          const info = inspectTomlMcpServer(readFileSync(cfg, 'utf8'), LEGACY_SERVER_KEYS);
+          if (!info.present) continue;
+          if (def.transport === 'stdio') {
+            // Treat legacy v0.2.2 HTTP `url = ...` Codex entries as needing upgrade/reconnect
+            if (info.hasCommand && !info.hasUrl) return true;
+            continue;
+          }
+          return true;
+        } catch {
+          continue;
+        }
+      }
+      if (def.format === 'dsh-yaml') {
+        try {
+          if (hasDshCordisMcpServer(readFileSync(cfg, 'utf8'))) return true;
+        } catch {
+          continue;
+        }
+      } else {
+        const keyPaths: Array<readonly string[]> = [];
+        if (def.jsonKeyPath) keyPaths.push(def.jsonKeyPath);
+        if (def.altJsonKeyPaths) keyPaths.push(...def.altJsonKeyPaths);
+        if (hasJsonMcpServerAt(cfg, keyPaths)) return true;
       }
     }
-    const keyPaths: Array<readonly string[]> = [];
-    if (def.jsonKeyPath) keyPaths.push(def.jsonKeyPath);
-    if (def.altJsonKeyPaths) keyPaths.push(...def.altJsonKeyPaths);
-    return hasJsonMcpServerAt(cfg, keyPaths);
+    return false;
+  }
+
+  migrateLegacyClients(): HostMcpClientId[] {
+    const migrated: HostMcpClientId[] = [];
+    for (const def of CLIENT_DEFS) {
+      if (this.needsTransportUpgrade(def.id)) {
+        this.install(def.id);
+        migrated.push(def.id);
+      }
+    }
+    return migrated;
   }
 
   listClients(): HostMcpClientStatus[] {
     return CLIENT_DEFS.map((d) => {
       const ctx = this.buildCtx(d.id);
+      const needsUpgrade = this.needsTransportUpgrade(d.id);
       return {
         id: d.id,
         name: d.name,
@@ -1051,6 +1194,7 @@ export class HostMcpRegistry {
         transport: d.transport,
         detected: this.isDetected(d.id),
         connected: this.isConnected(d.id),
+        ...(needsUpgrade ? { needsUpgrade: true } : {}),
         serverName: SERVER_KEY,
         configPath: this.configPathFor(d.id),
         endpoint: ctx.endpoint,
@@ -1063,6 +1207,7 @@ export class HostMcpRegistry {
     if (!isHostMcpClientId(id)) return null;
     const d = this.defFor(id);
     const ctx = this.buildCtx(id);
+    const needsUpgrade = this.needsTransportUpgrade(d.id);
     return {
       id: d.id,
       name: d.name,
@@ -1070,6 +1215,7 @@ export class HostMcpRegistry {
       transport: d.transport,
       detected: this.isDetected(d.id),
       connected: this.isConnected(d.id),
+      ...(needsUpgrade ? { needsUpgrade: true } : {}),
       serverName: SERVER_KEY,
       configPath: this.configPathFor(d.id),
       endpoint: ctx.endpoint,
@@ -1110,6 +1256,23 @@ export class HostMcpRegistry {
       const entry = def.buildJsonEntry ? def.buildJsonEntry(ctx) : { url: ctx.endpoint };
       setNestedServerEntry(obj, keyPath, entry);
       writeFileAtomic(cfg, `${JSON.stringify(obj, null, 2)}\n`);
+
+      // Clean stale hi0 entries from any alternate config paths (e.g. legacy Antigravity v1 when v2 is active)
+      const keyPaths: Array<readonly string[]> = [];
+      if (def.jsonKeyPath) keyPaths.push(def.jsonKeyPath);
+      if (def.altJsonKeyPaths) keyPaths.push(...def.altJsonKeyPaths);
+      for (const altCfg of this.allConfigPathsFor(id)) {
+        if (altCfg === cfg || !existsSync(altCfg)) continue;
+        try {
+          const altObj = readJsonObject(altCfg);
+          if (deleteNestedServerEntry(altObj, keyPaths)) {
+            ensureBackupOnce(altCfg);
+            writeFileAtomic(altCfg, `${JSON.stringify(altObj, null, 2)}\n`);
+          }
+        } catch {
+          // Non-fatal if alternate legacy file is corrupt/unreadable
+        }
+      }
     }
 
     return { ok: true, client: this.getClient(id)! };
@@ -1117,8 +1280,8 @@ export class HostMcpRegistry {
 
   uninstall(id: HostMcpClientId): { ok: true; client: HostMcpClientStatus } {
     const def = this.defFor(id);
-    const cfg = this.configPathFor(id);
-    if (existsSync(cfg)) {
+    for (const cfg of this.allConfigPathsFor(id)) {
+      if (!existsSync(cfg)) continue;
       ensureBackupOnce(cfg);
       if (def.format === 'toml') {
         const prev = readFileSync(cfg, 'utf8');

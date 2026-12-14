@@ -651,7 +651,7 @@ export async function inspectUninstallPlan(deps: UninstallerDeps = {}): Promise<
   });
   const connectedMcpClients = registry
     .listClients()
-    .filter((c) => c.connected)
+    .filter((c) => c.connected || registry.hasAnyInstalledEntry(c.id))
     .map((c) => ({ id: c.id, name: c.name, configPath: c.configPath }));
 
   const installedSkillDirs = resolveInstalledSkillDirs(homeDir);

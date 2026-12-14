@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import {
   HOST_MCP_CLIENT_IDS,
@@ -652,6 +653,133 @@ test('Hub enforces zero-custody passwords: /api/agent/vault returns 410, hi0://v
     assert.match(denyFillJson.result.content[0]!.text, /human_takeover/i);
   } finally {
     await hub.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('P1-4: TOML quoted segment removal, Codex tool_timeout_sec & HTTP->stdio upgrade, dual Antigravity v1/v2 cleanup, and Windows plugin paths', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-p14-host-mcp-'));
+  try {
+    // 1. removeTomlMcpServer unquotes TOML segments individually ([mcp_servers."hi0"], single-quoted, sub-tables)
+    const quotedToml = [
+      '# header comment',
+      '[mcp_servers.other]',
+      'command = "other"',
+      '',
+      '[mcp_servers."hi0"]',
+      'url = "http://127.0.0.1:17700/mcp?user=codex"',
+      '',
+      '[mcp_servers."hi0".env]',
+      'FOO = "bar"',
+      '',
+      "[mcp_servers.'hi0-runtime']",
+      'url = "http://127.0.0.1:17700/mcp"',
+      '',
+    ].join('\n');
+    const stripped = removeTomlMcpServer(quotedToml, ['hi0', 'hi0-runtime']);
+    assert.ok(stripped.includes('# header comment'));
+    assert.ok(stripped.includes('[mcp_servers.other]'));
+    assert.equal(stripped.includes('hi0'), false);
+
+    // 2. Legacy v0.2.2 HTTP Codex entry is flagged as needing upgrade (connected=false, needsUpgrade=true)
+    //    and install/migrateLegacyClients upgrades it to v0.3.0 stdio with tool_timeout_sec = 300!
+    mkdirSync(join(tmp, '.codex'), { recursive: true });
+    writeFileSync(join(tmp, '.codex', 'config.toml'), quotedToml, 'utf8');
+
+    // Also seed BOTH Antigravity v2 (~/.gemini/config/mcp_config.json) and v1 (~/.gemini/antigravity/mcp_config.json)
+    mkdirSync(join(tmp, '.gemini', 'config'), { recursive: true });
+    mkdirSync(join(tmp, '.gemini', 'antigravity'), { recursive: true });
+    writeFileSync(
+      join(tmp, '.gemini', 'config', 'mcp_config.json'),
+      JSON.stringify({ mcpServers: { keepV2: { command: 'v2' } } }, null, 2),
+      'utf8',
+    );
+    writeFileSync(
+      join(tmp, '.gemini', 'antigravity', 'mcp_config.json'),
+      JSON.stringify(
+        { mcpServers: { keepV1: { command: 'v1' }, hi0: { command: '/old/node', args: ['/old/stdio.js'] } } },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    const reg = new HostMcpRegistry({
+      homeDir: tmp,
+      hubUrl: 'http://127.0.0.1:17700',
+      stdioCommand: 'C:\\Program Files\\Hi0\\runtime\\node.exe',
+      stdioScriptPath: 'C:\\Program Files\\Hi0\\runtime\\packages\\mcp-server\\dist\\stdio.js',
+      pathExists: (p) => p.startsWith(tmp) && existsSync(p),
+    });
+
+    const codexBefore = reg.getClient('codex')!;
+    assert.equal(codexBefore.detected, true);
+    assert.equal(codexBefore.connected, false, 'Legacy v0.2.2 HTTP Codex entry must not report connected');
+    assert.equal(codexBefore.needsUpgrade, true);
+    assert.equal(reg.hasAnyInstalledEntry('codex'), true);
+
+    const migrated = reg.migrateLegacyClients();
+    assert.deepEqual(migrated, ['codex']);
+
+    const codexAfter = reg.getClient('codex')!;
+    assert.equal(codexAfter.connected, true);
+    assert.equal(codexAfter.needsUpgrade, undefined);
+    const upgradedToml = readFileSync(join(tmp, '.codex', 'config.toml'), 'utf8');
+    assert.ok(upgradedToml.includes('[mcp_servers.other]'));
+    assert.ok(upgradedToml.includes('tool_timeout_sec = 300'));
+    assert.ok(upgradedToml.includes('startup_timeout_sec = 30'));
+    assert.equal(upgradedToml.includes('url ='), false);
+    assert.equal(upgradedToml.includes('[mcp_servers."hi0"]'), false);
+
+    // 3. Antigravity dual v1/v2 detection, connect cleanup, and uninstall cleanup
+    assert.equal(reg.getClient('antigravity')?.connected, true, 'Must detect legacy v1 hi0 entry even when v2 exists');
+    reg.install('antigravity');
+    const v2AfterInstall = JSON.parse(readFileSync(join(tmp, '.gemini', 'config', 'mcp_config.json'), 'utf8'));
+    const v1AfterInstall = JSON.parse(readFileSync(join(tmp, '.gemini', 'antigravity', 'mcp_config.json'), 'utf8'));
+    assert.ok(v2AfterInstall.mcpServers.hi0, 'install must write hi0 to active v2 config');
+    assert.ok(v2AfterInstall.mcpServers.keepV2);
+    assert.equal(v1AfterInstall.mcpServers.hi0, undefined, 'install must remove stale hi0 from legacy v1 config');
+    assert.ok(v1AfterInstall.mcpServers.keepV1);
+
+    // Re-add a stray v1 entry too, then verify uninstall cleans BOTH v1 and v2!
+    v1AfterInstall.mcpServers.hi0 = { command: '/stale/node', args: ['/stale/stdio.js'] };
+    writeFileSync(join(tmp, '.gemini', 'antigravity', 'mcp_config.json'), JSON.stringify(v1AfterInstall), 'utf8');
+    reg.uninstall('antigravity');
+    assert.equal(reg.getClient('antigravity')?.connected, false);
+    const v2AfterUninstall = JSON.parse(readFileSync(join(tmp, '.gemini', 'config', 'mcp_config.json'), 'utf8'));
+    const v1AfterUninstall = JSON.parse(readFileSync(join(tmp, '.gemini', 'antigravity', 'mcp_config.json'), 'utf8'));
+    assert.equal(v2AfterUninstall.mcpServers.hi0, undefined);
+    assert.equal(v1AfterUninstall.mcpServers.hi0, undefined);
+
+    // 4. Verify Windows plugin manifests point to ${ProgramFiles}\Hi0\runtime\... (never LOCALAPPDATA\Programs\Hi0)
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+    const claudeManifest = JSON.parse(
+      readFileSync(join(repoRoot, 'plugins', 'claude-desktop', 'manifest.json'), 'utf8'),
+    ) as {
+      server: { mcp_config: { platform_overrides: { win32: { command: string; args: string[] } } } };
+    };
+    assert.equal(
+      claudeManifest.server.mcp_config.platform_overrides.win32.command,
+      '${ProgramFiles}\\Hi0\\runtime\\node.exe',
+    );
+    assert.deepEqual(claudeManifest.server.mcp_config.platform_overrides.win32.args, [
+      '${ProgramFiles}\\Hi0\\runtime\\packages\\mcp-server\\dist\\stdio.js',
+    ]);
+
+    const agyWin = JSON.parse(
+      readFileSync(join(repoRoot, 'plugins', 'antigravity', 'mcp.win32.json'), 'utf8'),
+    ) as { mcpServers: { hi0: { command: string; args: string[] } } };
+    assert.equal(agyWin.mcpServers.hi0.command, '${ProgramFiles}\\Hi0\\runtime\\node.exe');
+    assert.deepEqual(agyWin.mcpServers.hi0.args, [
+      '${ProgramFiles}\\Hi0\\runtime\\packages\\mcp-server\\dist\\stdio.js',
+    ]);
+
+    const codexWin = JSON.parse(
+      readFileSync(join(repoRoot, 'plugins', 'codex', '.mcp.win32.json'), 'utf8'),
+    ) as { mcpServers: { hi0: { command: string; args: string[]; tool_timeout_sec?: number } } };
+    assert.equal(codexWin.mcpServers.hi0.command, '${ProgramFiles}\\Hi0\\runtime\\node.exe');
+    assert.equal(codexWin.mcpServers.hi0.tool_timeout_sec, 300);
+  } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });
