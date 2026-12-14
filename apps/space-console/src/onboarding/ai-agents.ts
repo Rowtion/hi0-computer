@@ -82,12 +82,12 @@ export const BUILTIN_AGENT_META: Record<BuiltinClientId, BuiltinAgentMeta> = {
     connectHintKey: 'onboarding.agents.connectHint.terminal',
   },
   codex: {
-    name: 'Codex',
+    name: 'ChatGPT · Codex',
     avClass: 'hi0-ob-av-dark',
     iconUrl: openaiIconUrl,
     invertIcon: true,
     openTipKey: 'onboarding.agents.openTip.app',
-    connectHintKey: 'onboarding.agents.connectHint.terminal',
+    connectHintKey: 'onboarding.agents.connectHint.restart',
   },
   cursor: {
     name: 'Grok Build',

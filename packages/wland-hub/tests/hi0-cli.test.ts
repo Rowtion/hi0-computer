@@ -35,6 +35,23 @@ test('bundled skills/hi0-computer/SKILL.md exists with valid frontmatter and SDK
   assert.ok(skillMd.includes('hi0_execute'));
   assert.ok(skillMd.includes('human_takeover'));
   assert.ok(existsSync(join(dir, 'references', 'sdk-and-recipes.md')));
+
+  // Verify bundled Tier-1 plugin manifests (Antigravity, ChatGPT/Codex, Claude Desktop) are valid JSON with zero personal paths
+  const repoRoot = join(dir, '..', '..');
+  const manifestPaths = [
+    join(repoRoot, 'plugins', 'codex', '.codex-plugin', 'plugin.json'),
+    join(repoRoot, 'plugins', 'codex', '.mcp.json'),
+    join(repoRoot, 'plugins', 'antigravity', 'plugin.json'),
+    join(repoRoot, 'plugins', 'antigravity', 'mcp.json'),
+    join(repoRoot, 'plugins', 'claude-desktop', 'manifest.json'),
+  ];
+  for (const manifestPath of manifestPaths) {
+    assert.equal(existsSync(manifestPath), true, `Missing plugin manifest: ${manifestPath}`);
+    const raw = readFileSync(manifestPath, 'utf8');
+    assert.doesNotMatch(raw, /\/Users\//, `Plugin manifest must not contain personal paths: ${manifestPath}`);
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    assert.equal(typeof parsed, 'object');
+  }
 });
 
 test('runInit configures detected MCP clients, installs skill to .agents and .claude, and stays idempotent', () => {
@@ -52,17 +69,19 @@ test('runInit configures detected MCP clients, installs skill to .agents and .cl
     assert.equal(existsSync(join(home, '.codex', 'config.toml')), false);
     assert.equal(existsSync(join(home, '.agents', 'skills', 'hi0-computer', 'SKILL.md')), false);
 
-    // Real init writes MCP configs and copies skill to both .agents and .claude
+    // Real init writes MCP configs and copies skill to .agents, .claude, and .codex
     const first = runInit({}, { homeDir: home, hubUrl: 'http://127.0.0.1:17700' });
     assert.equal(first.ok, true);
     assert.ok(first.clients.some((c) => c.id === 'codex' && c.status === 'configured'));
     assert.ok(first.clients.some((c) => c.id === 'claude-code' && c.status === 'configured'));
-    assert.equal(first.skills.length, 2);
+    assert.equal(first.skills.length, 3);
     assert.ok(first.skills.every((s) => s.status === 'installed'));
 
     const codexToml = readFileSync(join(home, '.codex', 'config.toml'), 'utf8');
     assert.ok(codexToml.includes('[mcp_servers.hi0]'));
-    assert.ok(codexToml.includes('http://127.0.0.1:17700/mcp?user=codex'));
+    assert.ok(codexToml.includes('[mcp_servers.hi0.env]'));
+    assert.ok(codexToml.includes('HI0_HUB_URL = "http://127.0.0.1:17700"'));
+    assert.ok(codexToml.includes('HI0_USER = "codex"'));
 
     assert.equal(existsSync(join(home, '.agents', 'skills', 'hi0-computer', 'SKILL.md')), true);
     assert.equal(
@@ -70,6 +89,7 @@ test('runInit configures detected MCP clients, installs skill to .agents and .cl
       true,
     );
     assert.equal(existsSync(join(home, '.claude', 'skills', 'hi0-computer', 'SKILL.md')), true);
+    assert.equal(existsSync(join(home, '.codex', 'skills', 'hi0-computer', 'SKILL.md')), true);
 
     // Second run reports already_connected instead of duplicating entries
     const second = runInit({}, { homeDir: home, hubUrl: 'http://127.0.0.1:17700' });

@@ -33,6 +33,7 @@ export {
   MCP_APP_MIME_TYPE,
   McpViewerGrantStore,
   readHi0McpAppResourceByUri,
+  supportsLiveViewerEntrypoint,
   type Hi0McpAppHiddenToolName,
   type McpAppHostProfile,
   type McpViewerGrant,

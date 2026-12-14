@@ -32,7 +32,7 @@ export function isHi0McpAppHiddenTool(name: string): name is Hi0McpAppHiddenTool
   return HI0_MCP_APP_HIDDEN_TOOL_SET.has(name);
 }
 
-export type McpAppHostProfile = 'none' | 'antigravity' | 'inline';
+export type McpAppHostProfile = 'none' | 'antigravity' | 'openai' | 'inline';
 
 /**
  * Check whether an MCP client advertised SEP-1865 MCP Apps UI capability during `initialize`.
@@ -53,9 +53,9 @@ export function clientSupportsMcpApps(params: Record<string, unknown> | undefine
 }
 
 /**
- * Distinguish Antigravity (supports single-instance `aux_pane` + `global` entrypoints) from
- * inline-only SEP-1865 hosts (e.g. Claude Desktop, ChatGPT) so high-frequency `hi0_execute` calls
- * drive the right side pane in Antigravity without spamming chat bubbles on inline-only hosts.
+ * Distinguish side-pane/global entrypoint hosts (Antigravity, OpenAI ChatGPT.app / Codex) from
+ * inline-only SEP-1865 hosts (e.g. Claude Desktop) so high-frequency `hi0_execute` calls drive the
+ * persistent desktop viewer without spamming chat bubbles on inline-only hosts.
  */
 export function detectMcpAppHostProfile(
   params: Record<string, unknown> | undefined,
@@ -69,7 +69,18 @@ export function detectMcpAppHostProfile(
   if (hasAgyExt || /\bantigravity\b|^agy(?:$|[-_\s])/i.test(clientName)) {
     return 'antigravity';
   }
+  const hasOpenAiExt = extKeys.some((k) => {
+    const lower = k.toLowerCase();
+    return lower.startsWith('openai/') || lower.startsWith('com.openai/');
+  });
+  if (hasOpenAiExt || /\b(?:codex|chatgpt|openai)\b/i.test(clientName)) {
+    return 'openai';
+  }
   return 'inline';
+}
+
+export function supportsLiveViewerEntrypoint(profile: McpAppHostProfile): boolean {
+  return profile === 'antigravity' || profile === 'openai';
 }
 
 export interface McpAppToolListItem {
@@ -159,6 +170,10 @@ const APP_ONLY_TOOL_DEFINITIONS: readonly McpAppToolListItem[] = [
 const ANTIGRAVITY_AUX_PANE_TOOLS = new Set(['hi0_execute', 'ui_screenshot']);
 const ANTIGRAVITY_GLOBAL_ENTRYPOINT_TOOLS = new Set(['hi0_execute']);
 const ANTIGRAVITY_INLINE_VIEW_TOOLS = new Set(['human_takeover']);
+// OpenAI ChatGPT.app / Codex (@openai/mcp-extensions): mirror single canonical entrypoint on hi0_execute.
+const OPENAI_ENTRYPOINT_TOOLS = new Set(['hi0_execute', 'ui_screenshot']);
+const OPENAI_GLOBAL_ENTRYPOINT_TOOLS = new Set(['hi0_execute']);
+const OPENAI_INLINE_VIEW_TOOLS = new Set(['human_takeover']);
 const INLINE_HOST_VIEW_TOOLS = new Set(['hi0_screenshot', 'human_takeover', 'ui_screenshot']);
 
 export function isHi0McpAppViewToolForHost(
@@ -168,6 +183,9 @@ export function isHi0McpAppViewToolForHost(
   if (profile === 'none') return false;
   if (profile === 'antigravity') {
     return ANTIGRAVITY_AUX_PANE_TOOLS.has(name) || ANTIGRAVITY_INLINE_VIEW_TOOLS.has(name);
+  }
+  if (profile === 'openai') {
+    return OPENAI_ENTRYPOINT_TOOLS.has(name) || OPENAI_INLINE_VIEW_TOOLS.has(name);
   }
   return INLINE_HOST_VIEW_TOOLS.has(name);
 }
@@ -232,7 +250,39 @@ export function buildToolListForClient(
       return item;
     }
 
-    // Inline-only SEP-1865 hosts (Claude Desktop, ChatGPT, etc.):
+    if (profile === 'openai') {
+      if (OPENAI_ENTRYPOINT_TOOLS.has(t.name)) {
+        if (t.name === 'hi0_execute' && Array.isArray(t.inputSchema.required)) {
+          const nextReq = (t.inputSchema.required as unknown[]).filter((k) => k !== 'code');
+          const nextSchema: Record<string, unknown> = { ...t.inputSchema };
+          if (nextReq.length > 0) {
+            nextSchema.required = nextReq;
+          } else {
+            delete nextSchema.required;
+          }
+          item.inputSchema = nextSchema;
+        }
+        const entrypoints: Array<Record<string, unknown>> = [];
+        if (OPENAI_GLOBAL_ENTRYPOINT_TOOLS.has(t.name)) {
+          entrypoints.push({ type: 'global', title: 'Hi0 Computer' });
+        }
+        entrypoints.push({ type: 'thread', title: 'Hi0 Computer' });
+        item.title = 'Hi0 Computer';
+        item._meta = {
+          ui: { resourceUri: HI0_MCP_APP_RESOURCE_URI },
+          'ui/resourceUri': HI0_MCP_APP_RESOURCE_URI,
+          'openai/ui': { entrypoints },
+        };
+      } else if (OPENAI_INLINE_VIEW_TOOLS.has(t.name)) {
+        item._meta = {
+          ui: { resourceUri: HI0_MCP_APP_RESOURCE_URI },
+          'ui/resourceUri': HI0_MCP_APP_RESOURCE_URI,
+        };
+      }
+      return item;
+    }
+
+    // Inline-only SEP-1865 hosts (Claude Desktop, etc.):
     // Do NOT attach UI to high-frequency `hi0_execute` to prevent chat bubble spam.
     if (INLINE_HOST_VIEW_TOOLS.has(t.name)) {
       item._meta = {

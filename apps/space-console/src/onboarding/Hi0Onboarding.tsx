@@ -5,6 +5,11 @@ import { selectSpaceDir } from '../chat/space-types';
 import { Hi0Wordmark } from '../components/Hi0BootLogo';
 import { SUPPORTED_LOCALES, useI18n } from '../i18n';
 import { Badge } from '../ui';
+import {
+  BUILTIN_AGENT_META,
+  type BuiltinClientId,
+  type HostMcpClientStatus,
+} from './ai-agents';
 import './onboarding.css';
 
 export type ThemePreference = 'light' | 'dark' | 'system';
@@ -193,6 +198,37 @@ function formatSpeed(bps: number): string {
   if (!Number.isFinite(bps) || bps <= 0) return '';
   const mbps = bps / (1024 * 1024);
   return mbps >= 1 ? `${mbps.toFixed(1)} MB/s` : `${Math.round(bps / 1024)} KB/s`;
+}
+
+const ONBOARDING_TIER1_CLIENT_ORDER: readonly BuiltinClientId[] = [
+  'antigravity',
+  'codex',
+  'claude-desktop',
+];
+const ONBOARDING_TIER1_SET = new Set<string>(ONBOARDING_TIER1_CLIENT_ORDER);
+
+export function selectOnboardingClients(
+  clients: readonly HostMcpClientStatus[],
+): HostMcpClientStatus[] {
+  return clients
+    .filter((c) => c.detected || c.connected)
+    .sort((a, b) => {
+      const aTier = ONBOARDING_TIER1_CLIENT_ORDER.indexOf(a.id);
+      const bTier = ONBOARDING_TIER1_CLIENT_ORDER.indexOf(b.id);
+      const aRank = aTier === -1 ? 999 : aTier;
+      const bRank = bTier === -1 ? 999 : bTier;
+      if (aRank !== bRank) return aRank - bRank;
+      if (a.connected !== b.connected) return a.connected ? -1 : 1;
+      return 0;
+    });
+}
+
+export function computeDefaultSelectedClientIds(
+  clients: readonly HostMcpClientStatus[],
+): BuiltinClientId[] {
+  return selectOnboardingClients(clients)
+    .filter((c) => !c.connected && ONBOARDING_TIER1_SET.has(c.id))
+    .map((c) => c.id);
 }
 
 export function resolveDownloadPercent(
@@ -504,6 +540,7 @@ export function Hi0Onboarding({
   defaultSpaceDir,
   spaceInitialized,
   onSpaceInitialized,
+  onAgentChanged,
   onComplete,
 }: Hi0OnboardingProps) {
   const { t, locale, setLocale } = useI18n();
@@ -570,6 +607,11 @@ export function Hi0Onboarding({
   const [engineBusy, setEngineBusy] = useState(false);
   const [wslNeedsReboot, setWslNeedsReboot] = useState(false);
   const [engineError, setEngineError] = useState<string | null>(null);
+  const [hostClients, setHostClients] = useState<HostMcpClientStatus[]>([]);
+  const [selectedClientIds, setSelectedClientIds] = useState<BuiltinClientId[]>([]);
+  const selectionInitializedRef = useRef(false);
+  const [connectingClients, setConnectingClients] = useState(false);
+  const [connectError, setConnectError] = useState<string | null>(null);
 
   // On mount, inspect current bootstrap snapshot once WITHOUT triggering download.
   // If a download/boot was already underway (e.g. reload mid-setup), attach seamlessly.
@@ -621,6 +663,41 @@ export function Hi0Onboarding({
   const isWslEngine = bootstrap?.runtimeEngine === 'wsl2';
   const isReady = confirmed && Boolean(bootstrap?.ready || bootstrap?.phase === 'ready');
   const isError = confirmed && bootstrap?.phase === 'error';
+
+  // Prefetch detected host AI clients during setup and refresh when ready so the checklist is instant
+  useEffect(() => {
+    if (!open || !confirmed) return;
+    let cancelled = false;
+    void fetch('/api/mcp/clients')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { ok?: boolean; clients?: HostMcpClientStatus[] } | null) => {
+        if (cancelled || !data?.ok || !Array.isArray(data.clients)) return;
+        setHostClients(data.clients);
+        if (!selectionInitializedRef.current) {
+          selectionInitializedRef.current = true;
+          setSelectedClientIds(computeDefaultSelectedClientIds(data.clients));
+        } else {
+          const connectedSet = new Set(
+            data.clients.filter((c) => c.connected).map((c) => c.id),
+          );
+          setSelectedClientIds((prev) => prev.filter((id) => !connectedSet.has(id)));
+        }
+      })
+      .catch(() => null);
+    return () => {
+      cancelled = true;
+    };
+  }, [open, confirmed, isReady]);
+
+  const onboardingClients = useMemo(
+    () => selectOnboardingClients(hostClients),
+    [hostClients],
+  );
+  const pendingSelectedClients = useMemo(
+    () => onboardingClients.filter((c) => !c.connected && selectedClientIds.includes(c.id)),
+    [onboardingClients, selectedClientIds],
+  );
+  const showConnectChecklist = isReady && onboardingClients.length > 0;
 
   // Poll Apple Container .pkg installer status & auto-recheck when user returns from macOS Installer
   useEffect(() => {
@@ -973,7 +1050,9 @@ export function Hi0Onboarding({
   const subtitleText = !confirmed
     ? t('onboarding.os.sIdle')
     : isReady
-      ? t('onboarding.os.sDone')
+      ? showConnectChecklist
+        ? t('onboarding.os.sDoneConnect')
+        : t('onboarding.os.sDone')
       : isNeedEngine
         ? t('onboarding.os.sNeedEngine')
         : isError
@@ -1009,6 +1088,9 @@ export function Hi0Onboarding({
   useEffect(() => {
     if (!open) {
       setExiting(false);
+      setConnectingClients(false);
+      setConnectError(null);
+      selectionInitializedRef.current = false;
       if (exitTimerRef.current !== null) {
         window.clearTimeout(exitTimerRef.current);
         exitTimerRef.current = null;
@@ -1031,6 +1113,77 @@ export function Hi0Onboarding({
       onComplete();
     }, delayMs);
   }, [exiting, onComplete, reducedMotion]);
+
+  const toggleClientSelection = useCallback((id: BuiltinClientId) => {
+    setConnectError(null);
+    setSelectedClientIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  }, []);
+
+  const handleReadyContinue = useCallback(async () => {
+    if (exiting || connectingClients) return;
+    if (pendingSelectedClients.length === 0) {
+      handleEnterDesktop();
+      return;
+    }
+    setConnectingClients(true);
+    setConnectError(null);
+    const failedNames: string[] = [];
+    const succeededIds = new Set<BuiltinClientId>();
+    let latestClients: HostMcpClientStatus[] | null = null;
+    try {
+      // Install sequentially to avoid concurrent writes to shared ~/.agents/skills/hi0-computer
+      for (const client of pendingSelectedClients) {
+        const displayName = BUILTIN_AGENT_META[client.id]?.name ?? client.name;
+        try {
+          const res = await fetch(`/api/mcp/clients/${encodeURIComponent(client.id)}/install`, {
+            method: 'POST',
+          });
+          const data = (await res.json().catch(() => ({ ok: false }))) as {
+            ok?: boolean;
+            clients?: HostMcpClientStatus[];
+          };
+          if (res.ok && data.ok) {
+            succeededIds.add(client.id);
+            if (Array.isArray(data.clients)) {
+              latestClients = data.clients;
+            }
+          } else {
+            failedNames.push(displayName);
+          }
+        } catch {
+          failedNames.push(displayName);
+        }
+      }
+
+      if (latestClients) {
+        setHostClients(latestClients);
+      } else if (succeededIds.size > 0) {
+        setHostClients((prev) =>
+          prev.map((c) => (succeededIds.has(c.id) ? { ...c, connected: true } : c)),
+        );
+      }
+      if (succeededIds.size > 0) {
+        setSelectedClientIds((prev) => prev.filter((id) => !succeededIds.has(id)));
+        onAgentChanged?.();
+      }
+      if (failedNames.length > 0) {
+        setConnectError(t('onboarding.os.connectError', { names: failedNames.join(', ') }));
+        return;
+      }
+      handleEnterDesktop();
+    } finally {
+      setConnectingClients(false);
+    }
+  }, [
+    connectingClients,
+    exiting,
+    handleEnterDesktop,
+    onAgentChanged,
+    pendingSelectedClients,
+    t,
+  ]);
 
   if (!open) return null;
 
@@ -1123,7 +1276,7 @@ export function Hi0Onboarding({
         {/* Unified WebGL Wave Progress Vessel — hidden completely until user confirms */}
         <div className="hi0-os-ob__mount" data-shown={confirmed}>
           <div className="hi0-os-ob__mount-inner">
-            <div className="hi0-os-ob__card">
+            <div className="hi0-os-ob__card" data-compact={showConnectChecklist || undefined}>
               {confirmed ? (
                 <WaveBackgroundCanvas
                   targetProgress={waveTarget}
@@ -1273,6 +1426,69 @@ export function Hi0Onboarding({
                 ) : null}
               </div>
             </div>
+
+            {showConnectChecklist ? (
+              <section
+                className="hi0-os-ob__connect-card"
+                aria-labelledby="hi0-ob-connect-title"
+              >
+                <div className="hi0-os-ob__connect-head">
+                  <span id="hi0-ob-connect-title" className="hi0-os-ob__connect-title">
+                    {t('onboarding.os.connectTitle')}
+                  </span>
+                </div>
+                <div className="hi0-os-ob__connect-list">
+                  {onboardingClients.map((client) => {
+                    const meta = BUILTIN_AGENT_META[client.id];
+                    const displayName = meta?.name ?? client.name;
+                    const isChecked = client.connected || selectedClientIds.includes(client.id);
+                    const isTier1 = ONBOARDING_TIER1_SET.has(client.id);
+                    return (
+                      <label
+                        key={client.id}
+                        className="hi0-os-ob__client-row"
+                        data-connected={client.connected || undefined}
+                        data-checked={isChecked || undefined}
+                      >
+                        <input
+                          type="checkbox"
+                          className="hi0-os-ob__checkbox"
+                          checked={isChecked}
+                          disabled={client.connected || connectingClients}
+                          onChange={() => toggleClientSelection(client.id)}
+                        />
+                        {meta ? (
+                          <span className={`hi0-os-ob__client-orb ${meta.avClass}`} aria-hidden="true">
+                            <img
+                              src={meta.iconUrl}
+                              alt=""
+                              className={meta.invertIcon ? 'hi0-os-ob__client-icon--invert' : undefined}
+                            />
+                          </span>
+                        ) : null}
+                        <span className="hi0-os-ob__client-name">{displayName}</span>
+                        <span className="hi0-os-ob__client-meta">
+                          {client.connected ? (
+                            <Badge size="sm" tone="success">
+                              {t('settings.mcp.status.connected')}
+                            </Badge>
+                          ) : isTier1 ? (
+                            <Badge size="sm" tone="info">
+                              MCP Apps
+                            </Badge>
+                          ) : null}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+                {connectError ? (
+                  <div className="hi0-os-ob__connect-err" role="alert">
+                    {connectError}
+                  </div>
+                ) : null}
+              </section>
+            ) : null}
           </div>
         </div>
       </main>
@@ -1283,10 +1499,10 @@ export function Hi0Onboarding({
           type="button"
           className="hi0-os-ob__cta"
           data-hidden={confirmed && !isReady && !isError}
-          disabled={startingAction || exiting}
+          disabled={startingAction || exiting || connectingClients}
           onClick={() => {
             if (isReady) {
-              handleEnterDesktop();
+              void handleReadyContinue();
             } else if (isError) {
               void triggerBootstrapStart();
             } else {
@@ -1295,7 +1511,11 @@ export function Hi0Onboarding({
           }}
         >
           {isReady
-            ? t('onboarding.os.ctaEnter')
+            ? connectingClients
+              ? t('onboarding.os.ctaConnecting')
+              : pendingSelectedClients.length > 0
+                ? t('onboarding.os.ctaConnectEnter', { count: pendingSelectedClients.length })
+                : t('onboarding.os.ctaEnter')
             : isError
               ? t('onboarding.os.ctaRetry')
               : t('onboarding.os.ctaStart')}

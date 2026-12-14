@@ -33,6 +33,7 @@
   --ob-done-border: rgba(22, 128, 63, 0.26);
   --ob-done-ink: var(--hi0-success, #16803f);
   --ob-inline-bg: var(--hi0-card, #ffffff);
+  --ob-check-icon: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'><polyline points='20 6 9 17 4 12'></polyline></svg>");
 
   position: fixed;
   inset: 0;
@@ -666,6 +667,206 @@
   word-break: break-word;
 }
 
+.hi0-os-ob__card[data-compact='true'] .hi0-os-ob__header {
+  padding: 18px 26px;
+}
+
+.hi0-os-ob__card[data-compact='true'] .hi0-os-ob__list {
+  display: none;
+}
+
+/* Matte AI App Connect Checklist (shown once runtime is ready & host AI apps detected) */
+.hi0-os-ob__connect-card {
+  margin-top: 14px;
+  width: 100%;
+  border-radius: 20px;
+  background: var(--ob-card-bg);
+  border: 1px solid var(--ob-card-border);
+  box-shadow: var(--ob-card-shadow);
+  text-align: left;
+  overflow: hidden;
+  animation: hi0-ob-connect-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes hi0-ob-connect-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.hi0-os-ob__connect-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 18px 26px 10px;
+}
+
+.hi0-os-ob__connect-title {
+  font-size: 14px;
+  font-weight: 580;
+  letter-spacing: -0.01em;
+  color: var(--ob-ink-strong);
+}
+
+.hi0-os-ob__connect-list {
+  display: flex;
+  flex-direction: column;
+  padding: 2px 14px 14px;
+  gap: 2px;
+  max-height: 252px;
+  overflow-y: auto;
+}
+
+.hi0-os-ob__client-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-block-size: 48px;
+  padding: 6px 12px;
+  border-radius: 12px;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+
+.hi0-os-ob__client-row:hover {
+  background: var(--ob-ghost-hover);
+}
+
+.hi0-os-ob__client-row[data-connected='true'] {
+  cursor: default;
+}
+
+.hi0-os-ob__client-row[data-connected='true']:hover {
+  background: transparent;
+}
+
+.hi0-os-ob__checkbox {
+  --checkbox-size: 18px;
+  --checkbox-icon-size: 11px;
+
+  appearance: none;
+  display: inline-grid;
+  place-content: center;
+  inline-size: var(--checkbox-size);
+  aspect-ratio: 1;
+  margin: 0;
+  flex-shrink: 0;
+  border-radius: 6px;
+  border: 1.5px solid var(--ob-ink-faint);
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.hi0-os-ob__checkbox::before {
+  content: '';
+  inline-size: var(--checkbox-icon-size);
+  aspect-ratio: 1;
+  background-color: #ffffff;
+  -webkit-mask: var(--ob-check-icon) no-repeat center / contain;
+  mask: var(--ob-check-icon) no-repeat center / contain;
+  scale: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hi0-os-ob__checkbox::before {
+    transition: scale 140ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
+
+@media (forced-colors: active) {
+  .hi0-os-ob__checkbox::before {
+    background-color: CanvasText;
+  }
+}
+
+.hi0-os-ob__checkbox:checked {
+  background: var(--ob-check);
+  border-color: var(--ob-check);
+}
+
+.hi0-os-ob__checkbox:checked::before {
+  scale: 1;
+}
+
+.hi0-os-ob__checkbox:focus-visible {
+  outline: 2px solid var(--ob-check);
+  outline-offset: 2px;
+}
+
+.hi0-os-ob__checkbox:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.hi0-os-ob__client-orb {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--ob-hairline);
+}
+
+.hi0-os-ob__client-orb.hi0-ob-av-light {
+  background: #ffffff;
+}
+
+.hi0-os-ob__client-orb.hi0-ob-av-dark {
+  background: #141821;
+}
+
+.hi0-os-ob__client-orb.hi0-ob-av-claude {
+  background: #f5ede6;
+}
+
+.hi0-os-ob__client-orb img {
+  width: 17px;
+  height: 17px;
+  display: block;
+  object-fit: contain;
+}
+
+.hi0-os-ob__client-icon--invert {
+  filter: invert(1);
+}
+
+.hi0-os-ob__client-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 14.5px;
+  font-weight: 520;
+  letter-spacing: -0.01em;
+  color: var(--ob-ink-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-os-ob__client-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.hi0-os-ob__connect-err {
+  margin: 0 20px 16px;
+  padding: 10px 13px;
+  border-radius: 10px;
+  background: var(--ob-danger-bg);
+  color: var(--ob-danger);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
 /* Bottom Anchored Action & Quiet Workspace Line */
 .hi0-os-ob__bottom {
   display: flex;
@@ -688,6 +889,7 @@
   font-family: inherit;
   font-size: 16px;
   font-weight: 580;
+  font-variant-numeric: tabular-nums;
   letter-spacing: -0.01em;
   cursor: pointer;
   display: inline-flex;

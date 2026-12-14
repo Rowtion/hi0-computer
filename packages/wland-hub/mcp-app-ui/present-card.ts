@@ -32,7 +32,12 @@ const elBody = document.getElementById('p-body') as HTMLDivElement;
 const elFrame = document.getElementById('p-frame') as HTMLIFrameElement;
 const elFallback = document.getElementById('p-fallback') as HTMLDivElement;
 
-const app = new App({ name: 'Hi0 Studio', version: '0.3.0' }, {});
+const app = new App(
+  { name: 'Hi0 Studio', version: '0.3.0' },
+  { availableDisplayModes: ['inline', 'fullscreen'] },
+);
+
+let currentDisplayMode: 'inline' | 'fullscreen' | 'pip' = 'inline';
 
 let currentStudio: ActiveStudioPayload | null = null;
 let studioOnline = false;
@@ -103,6 +108,10 @@ function applyHostContext(hostCtx: McpUiHostContext | undefined): void {
     document.documentElement.dataset.theme = currentTheme;
     document.documentElement.dataset.hi0Theme = currentTheme;
     postBridgeInit(elFrame, currentTheme, currentStudio?.files, currentStudio?.frameUrl);
+  }
+  if (hostCtx.displayMode) {
+    currentDisplayMode = hostCtx.displayMode;
+    document.documentElement.dataset.displayMode = hostCtx.displayMode;
   }
   if (hostCtx.styles?.variables) {
     applyHostStyleVariables(hostCtx.styles.variables);
@@ -360,10 +369,16 @@ function render(): void {
 
   elBody.style.display = 'flex';
   const targetHeight = Math.max(360, Math.min(780, s?.height ?? 620));
-  // Preserve exact outer card height while off-screen sleeping so host chat scroll never jumps
+  // Preserve exact outer card height while off-screen sleeping so host chat scroll never jumps;
+  // unlock to full container height when an inline host (e.g. Claude Desktop) expands to fullscreen.
+  const isFullscreen = currentDisplayMode === 'fullscreen';
   const lockLiveHeight = showLive || Boolean(s?.hasApp && viewportAsleep && !userClosed);
-  elShell.style.height = lockLiveHeight ? `${targetHeight}px` : 'auto';
-  elBody.style.height = lockLiveHeight ? `${targetHeight - 36}px` : 'auto';
+  elShell.style.height = isFullscreen ? '100%' : lockLiveHeight ? `${targetHeight}px` : 'auto';
+  elBody.style.height = isFullscreen
+    ? 'calc(100% - 36px)'
+    : lockLiveHeight
+      ? `${targetHeight - 36}px`
+      : 'auto';
 
   elFrame.style.display = showLive ? 'block' : 'none';
   elFallback.style.display = showLive ? 'none' : 'flex';

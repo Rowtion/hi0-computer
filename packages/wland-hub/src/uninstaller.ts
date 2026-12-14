@@ -469,6 +469,7 @@ function resolveInstalledSkillDirs(homeDir: string): string[] {
   const candidates = [
     join(homeDir, '.agents', 'skills', 'hi0-computer'),
     join(homeDir, '.claude', 'skills', 'hi0-computer'),
+    join(homeDir, '.codex', 'skills', 'hi0-computer'),
   ];
   return candidates.filter((dir) => {
     const st = lstatSafe(dir);

@@ -55,5 +55,10 @@
   "onboarding.os.wslInstalling": "Enabling WSL 2…",
   "onboarding.os.wslReboot": "WSL 2 is enabled. Restart Windows and reopen Hi0 Computer to continue.",
   "onboarding.os.engineRecheck": "Check again",
-  "onboarding.os.langAria": "Change language"
+  "onboarding.os.langAria": "Change language",
+  "onboarding.os.sDoneConnect": "Select the AI apps to connect, then continue.",
+  "onboarding.os.connectTitle": "Connect AI Apps",
+  "onboarding.os.ctaConnectEnter": "Connect & Enter ({{count}})",
+  "onboarding.os.ctaConnecting": "Connecting…",
+  "onboarding.os.connectError": "Couldn’t connect: {{names}}. Retry or uncheck to continue."
 }

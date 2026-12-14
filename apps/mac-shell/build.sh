@@ -88,6 +88,9 @@ if [[ "${HI0_BUNDLE_RUNTIME:-0}" == "1" ]]; then
   if [[ -d "$ROOT_DIR/skills" ]]; then
     cp -R "$ROOT_DIR/skills" "$RUNTIME_DIR/skills"
   fi
+  if [[ -d "$ROOT_DIR/plugins" ]]; then
+    cp -R "$ROOT_DIR/plugins" "$RUNTIME_DIR/plugins"
+  fi
 
   # 1. Strip any pnpm deploy symlinks escaping the app bundle (required for strict macOS codesign/notarization)
   # 2. Break any pnpm store/workspace hardlinks so subsequent repo builds or branch switches never mutate Hi0.app

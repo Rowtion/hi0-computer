@@ -65,7 +65,7 @@ const KNOWN_AGENT_PROFILES: ReadonlyArray<{
 }> = [
   { match: /^claude([-_\s]?code)?$/i, id: 'claude-code', displayName: 'Claude Code', color: '#f97316' },
   { match: /^claude[-_\s]?desktop$/i, id: 'claude-desktop', displayName: 'Claude Desktop', color: '#d97757' },
-  { match: /^codex([-_\s]?(cli|app|desktop))?$/i, id: 'codex', displayName: 'Codex', color: '#10b981' },
+  { match: /^(codex|chatgpt)([-_\s]?(cli|app|desktop))?$/i, id: 'codex', displayName: 'Codex', color: '#10b981' },
   { match: /^(cursor|grok[-_\s]?build)([-_\s]?(vscode|ide|agent))?$/i, id: 'cursor', displayName: 'Grok Build', color: '#3b82f6' },
   { match: /^(antigravity|agy)([-_\s]?(ide|cli|agent))?$/i, id: 'antigravity', displayName: 'Antigravity', color: '#14b8a6' },
   { match: /^windsurf/i, id: 'windsurf', displayName: 'Windsurf', color: '#06b6d4' },

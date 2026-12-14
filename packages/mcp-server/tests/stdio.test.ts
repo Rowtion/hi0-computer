@@ -473,3 +473,111 @@ test('MCP stdio server negotiates SEP-1865 MCP Apps, reads ui://hi0/live-desktop
     rmSync(wsDir, { recursive: true, force: true });
   }
 });
+
+test('stdio MCP server negotiates OpenAI (ChatGPT/Codex) MCP Apps profile and live_viewer entrypoint', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-stdio-openai-'));
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: wsDir,
+    initialControlState: 'AGENT_CONTROL',
+  });
+
+  const child = spawn(
+    process.execPath,
+    ['--import', 'tsx', resolve('src/stdio.ts')],
+    {
+      env: {
+        ...process.env,
+        HI0_HUB_URL: hub.url,
+        HI0_USER: 'codex',
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    },
+  );
+
+  const rl = createInterface({ input: child.stdout });
+  const pending = new Map<
+    number,
+    { resolve: (msg: Record<string, unknown>) => void; timer: ReturnType<typeof setTimeout> }
+  >();
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed) as { id?: number };
+    if (typeof msg.id === 'number') {
+      const entry = pending.get(msg.id);
+      if (entry) {
+        clearTimeout(entry.timer);
+        pending.delete(msg.id);
+        entry.resolve(msg as Record<string, unknown>);
+      }
+    }
+  });
+
+  const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolveMsg, rejectMsg) => {
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) rejectMsg(new Error(`Timeout waiting for ${method}`));
+      }, 5000);
+      pending.set(id, { resolve: resolveMsg, timer });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  try {
+    await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'codex', displayName: 'Codex' }),
+    });
+
+    const initRes = (await rpc(1, 'initialize', {
+      protocolVersion: '2025-03-26',
+      clientInfo: { name: 'ChatGPT' },
+      capabilities: {
+        extensions: {
+          'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+        },
+      },
+    })) as {
+      result?: { capabilities?: { extensions?: Record<string, { mimeTypes?: string[] }> } };
+    };
+    assert.deepEqual(
+      initRes.result?.capabilities?.extensions?.['io.modelcontextprotocol/ui']?.mimeTypes,
+      ['text/html;profile=mcp-app'],
+    );
+
+    const listRes = (await rpc(2, 'tools/list')) as {
+      result?: { tools?: Array<{ name: string; title?: string; _meta?: Record<string, unknown> }> };
+    };
+    const execTool = listRes.result?.tools?.find((t) => t.name === 'hi0_execute');
+    assert.equal(execTool?.title, 'Hi0 Computer');
+    const entrypoints = (
+      execTool?._meta?.['openai/ui'] as { entrypoints?: Array<{ type: string }> }
+    )?.entrypoints;
+    assert.deepEqual(
+      entrypoints?.map((e) => e.type),
+      ['global', 'thread'],
+    );
+
+    const execLaunchRes = (await rpc(3, 'tools/call', {
+      name: 'hi0_execute',
+      arguments: {},
+    })) as {
+      result?: {
+        isError: boolean;
+        structuredContent?: { mode?: string };
+        _meta?: { 'hi0/viewer'?: { token: string } };
+      };
+    };
+    assert.equal(execLaunchRes.result?.isError, false);
+    assert.equal(execLaunchRes.result?.structuredContent?.mode, 'live_viewer');
+    assert.ok((execLaunchRes.result?._meta?.['hi0/viewer']?.token ?? '').length >= 32);
+  } finally {
+    for (const entry of pending.values()) clearTimeout(entry.timer);
+    pending.clear();
+    rl.close();
+    await terminateChildProcess(child);
+    await hub.close();
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});

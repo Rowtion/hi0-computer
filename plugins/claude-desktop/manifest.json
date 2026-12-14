@@ -1,0 +1,38 @@
+{
+  "manifest_version": "0.3",
+  "name": "hi0-computer",
+  "display_name": "Hi0 Computer",
+  "version": "0.2.2",
+  "description": "Isolated Linux desktop and interactive Deliverable Studios via Code Mode MCP and MCP Apps.",
+  "author": {
+    "name": "Hi0",
+    "url": "https://hi0.app"
+  },
+  "homepage": "https://hi0.app",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Rowtion/hi0-computer.git"
+  },
+  "license": "Apache-2.0",
+  "server": {
+    "type": "node",
+    "mcp_config": {
+      "command": "/Applications/Hi0.app/Contents/Resources/runtime/node",
+      "args": [
+        "/Applications/Hi0.app/Contents/Resources/runtime/packages/mcp-server/dist/stdio.js"
+      ],
+      "env": {
+        "HI0_HUB_URL": "http://127.0.0.1:17700",
+        "HI0_USER": "claude-desktop"
+      },
+      "platform_overrides": {
+        "win32": {
+          "command": "${LOCALAPPDATA}\\Programs\\Hi0\\runtime\\node.exe",
+          "args": [
+            "${LOCALAPPDATA}\\Programs\\Hi0\\runtime\\packages\\mcp-server\\dist\\stdio.js"
+          ]
+        }
+      }
+    }
+  }
+}

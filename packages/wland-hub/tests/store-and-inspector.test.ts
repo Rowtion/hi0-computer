@@ -200,7 +200,7 @@ test('inspectHostAgentClient scans external agent skills/rules/MCP read-only, cl
     mkdirSync(join(tmp, '.codex'), { recursive: true });
     writeFileSync(
       join(tmp, '.codex', 'config.toml'),
-      '[mcp_servers.hi0]\nurl = "http://127.0.0.1:17700/mcp?user=codex"\n\n[mcp_servers.local_db]\ncommand = "db-mcp"\n',
+      '[mcp_servers.hi0]\ncommand = "/usr/local/bin/node"\nargs = ["/opt/hi0/stdio.js"]\n\n[mcp_servers.hi0.env]\nHI0_HUB_URL = "http://127.0.0.1:17700"\nHI0_USER = "codex"\n\n[mcp_servers.local_db]\ncommand = "db-mcp"\n',
     );
 
     // Antigravity builtin + plugin skills
@@ -236,7 +236,7 @@ test('inspectHostAgentClient scans external agent skills/rules/MCP read-only, cl
     const codexReport = inspectHostAgentClient('codex', { homeDir: tmp });
     assert.equal(codexReport.mcpServers.length, 2);
     assert.equal(codexReport.mcpServers[0].name, 'hi0');
-    assert.equal(codexReport.mcpServers[0].transport, 'http');
+    assert.equal(codexReport.mcpServers[0].transport, 'stdio');
     assert.equal(codexReport.mcpServers[1].name, 'local_db');
     assert.equal(codexReport.mcpServers[1].transport, 'stdio');
 

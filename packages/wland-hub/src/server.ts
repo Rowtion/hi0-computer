@@ -80,6 +80,7 @@ import {
   isLiveViewerEntrypointCall,
   McpViewerGrantStore,
   readHi0McpAppResourceByUri,
+  supportsLiveViewerEntrypoint,
   type McpAppHostProfile,
   type ViewerActivitySummary,
 } from './mcp-app.js';
@@ -3572,6 +3573,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
             sourceDir: resolveBundledSkillSourceDir(),
             homeDir: options.hostHomeDir ?? osHomedir(),
             includeClaude: clientId === 'claude-code',
+            includeCodex: clientId === 'codex',
           });
           skillsInstalled = skillRes
             .filter((s) => s.status === 'installed')
@@ -4264,15 +4266,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
         const mcpAppHostProfile: McpAppHostProfile =
           rawMcpAppsHeader === 'antigravity' || rawMcpAppsHeader === '1'
             ? 'antigravity'
-            : rawMcpAppsHeader === 'inline'
-              ? 'inline'
-              : 'none';
+            : rawMcpAppsHeader === 'openai'
+              ? 'openai'
+              : rawMcpAppsHeader === 'inline'
+                ? 'inline'
+                : 'none';
 
         const isSpecialMcpAppOrPresentCall =
           isHi0McpAppHiddenTool(toolName) ||
           toolName === HI0_MCP_PRESENT_TOOL_NAME ||
           toolName === HI0_MCP_PRESENT_RPC_TOOL_NAME ||
-          (mcpAppHostProfile === 'antigravity' && isLiveViewerEntrypointCall(toolName, input));
+          (supportsLiveViewerEntrypoint(mcpAppHostProfile) && isLiveViewerEntrypointCall(toolName, input));
 
         if (isSpecialMcpAppOrPresentCall) {
           const rbac = checkMcpToolRbac(osUsers, authorizedUser, toolName, input);
@@ -4332,7 +4336,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
           return;
         }
 
-        if (mcpAppHostProfile === 'antigravity' && isLiveViewerEntrypointCall(toolName, input)) {
+        if (supportsLiveViewerEntrypoint(mcpAppHostProfile) && isLiveViewerEntrypointCall(toolName, input)) {
           const launchRes = await mcpAppLive.handleEntrypointLaunch({
             sessionKey: sessionHeader || authorizedUser.id,
             userId: authorizedUser.id,

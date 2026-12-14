@@ -556,7 +556,7 @@ test('MCP Apps SEP-1865 negotiation, token isolation, WS viewer stream, and take
   }
 });
 
-test('MCP Apps host profile routing distinguishes Antigravity vs inline-only hosts (Claude Desktop / ChatGPT)', async () => {
+test('MCP Apps host profile routing distinguishes Antigravity, OpenAI (ChatGPT/Codex), and inline-only hosts (Claude Desktop)', async () => {
   assert.equal(detectMcpAppHostProfile(undefined), 'none');
   assert.equal(
     detectMcpAppHostProfile({
@@ -583,6 +583,32 @@ test('MCP Apps host profile routing distinguishes Antigravity vs inline-only hos
       },
     }),
     'antigravity',
+  );
+  assert.equal(
+    detectMcpAppHostProfile({
+      clientInfo: { name: 'ChatGPT' },
+      capabilities: { extensions: { [MCP_APP_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] } } },
+    }),
+    'openai',
+  );
+  assert.equal(
+    detectMcpAppHostProfile({
+      clientInfo: { name: 'codex-desktop' },
+      capabilities: { extensions: { [MCP_APP_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] } } },
+    }),
+    'openai',
+  );
+  assert.equal(
+    detectMcpAppHostProfile({
+      clientInfo: { name: 'custom-openai-host' },
+      capabilities: {
+        extensions: {
+          [MCP_APP_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] },
+          'openai/ui': {},
+        },
+      },
+    }),
+    'openai',
   );
   assert.equal(
     detectMcpAppHostProfile({
@@ -678,6 +704,90 @@ test('MCP Apps host profile routing distinguishes Antigravity vs inline-only hos
     };
     assert.equal(emptyExecBody.result.isError, true);
     assert.notEqual(emptyExecBody.result.structuredContent?.mode, 'live_viewer');
+
+    // OpenAI ChatGPT.app / Codex session gets @openai/mcp-extensions global + thread entrypoints on hi0_execute
+    const regCodex = await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'codex', displayName: 'Codex' }),
+    });
+    assert.equal(regCodex.status, 200);
+
+    const oaiInitRes = await fetch(`${hub.url}/mcp?user=codex`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 20,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          clientInfo: { name: 'ChatGPT' },
+          capabilities: {
+            extensions: {
+              [MCP_APP_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] },
+            },
+          },
+        },
+      }),
+    });
+    assert.equal(oaiInitRes.status, 200);
+    const oaiSid = oaiInitRes.headers.get('mcp-session-id')!;
+
+    const oaiListRes = await fetch(`${hub.url}/mcp?user=codex`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': oaiSid },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 21, method: 'tools/list', params: {} }),
+    });
+    const oaiListBody = (await oaiListRes.json()) as {
+      result: {
+        tools: Array<{
+          name: string;
+          title?: string;
+          inputSchema?: { required?: string[] };
+          _meta?: Record<string, unknown>;
+        }>;
+      };
+    };
+    const oaiTools = new Map(oaiListBody.result.tools.map((t) => [t.name, t]));
+    const oaiExec = oaiTools.get('hi0_execute');
+    assert.equal(oaiExec?.title, 'Hi0 Computer');
+    assert.equal(oaiExec?.inputSchema?.required?.includes('code') ?? false, false);
+    assert.deepEqual(oaiExec?._meta?.ui, { resourceUri: HI0_MCP_APP_RESOURCE_URI });
+    const oaiEntrypoints = (
+      oaiExec?._meta?.['openai/ui'] as { entrypoints?: Array<{ type: string; title: string }> }
+    )?.entrypoints;
+    assert.deepEqual(
+      oaiEntrypoints?.map((e) => e.type),
+      ['global', 'thread'],
+    );
+    assert.equal(oaiTools.get('hi0_search')?._meta, undefined);
+    assert.equal(oaiTools.get('hi0_screenshot')?._meta, undefined);
+    assert.deepEqual(oaiTools.get('human_takeover')?._meta?.ui, {
+      resourceUri: HI0_MCP_APP_RESOURCE_URI,
+    });
+
+    // Zero-arg hi0_execute({}) launches the Live Viewer cleanly on OpenAI hosts too
+    const oaiLaunchRes = await fetch(`${hub.url}/mcp?user=codex`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': oaiSid },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 22,
+        method: 'tools/call',
+        params: { name: 'hi0_execute', arguments: {} },
+      }),
+    });
+    const oaiLaunchBody = (await oaiLaunchRes.json()) as {
+      result: {
+        isError: boolean;
+        structuredContent?: { mode?: string };
+        _meta?: { 'hi0/viewer'?: { token?: string } };
+      };
+    };
+    assert.equal(oaiLaunchBody.result.isError, false);
+    assert.equal(oaiLaunchBody.result.structuredContent?.mode, 'live_viewer');
+    assert.ok((oaiLaunchBody.result._meta?.['hi0/viewer']?.token ?? '').length >= 32);
   } finally {
     await hub.close();
     rmSync(wsDir, { recursive: true, force: true });

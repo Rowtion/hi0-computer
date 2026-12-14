@@ -107,6 +107,10 @@ $SkillsSource = Join-Path $RootDir 'skills'
 if (Test-Path $SkillsSource) {
   Copy-Item -Recurse -Force $SkillsSource (Join-Path $RuntimeDir 'skills')
 }
+$PluginsSource = Join-Path $RootDir 'plugins'
+if (Test-Path $PluginsSource) {
+  Copy-Item -Recurse -Force $PluginsSource (Join-Path $RuntimeDir 'plugins')
+}
 
 # Prune any pnpm symlinks/junctions escaping runtime/ so Compress-Archive & NSIS stay self-contained
 $PruneScript = @'

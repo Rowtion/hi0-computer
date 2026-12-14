@@ -106,6 +106,52 @@ test('Hi0Onboarding shows numeric % ONLY during downloading when real byte progr
   );
 });
 
+test('Hi0Onboarding orders Tier-1 MCP Apps hosts first and pre-checks unconnected Antigravity & ChatGPT/Codex', async () => {
+  const {
+    selectOnboardingClients,
+    computeDefaultSelectedClientIds,
+  } = await import('../src/onboarding/Hi0Onboarding');
+  const makeClient = (
+    id: 'claude-code' | 'codex' | 'antigravity' | 'claude-desktop' | 'cursor',
+    detected: boolean,
+    connected: boolean,
+  ) => ({
+    id,
+    name: id,
+    userId: id,
+    transport: 'stdio' as const,
+    detected,
+    connected,
+    serverName: 'hi0',
+    configPath: `/tmp/${id}`,
+    endpoint: `http://127.0.0.1:17700/mcp?user=${id}`,
+    manualCommand: '',
+  });
+
+  const sample = [
+    makeClient('claude-code', true, false),
+    makeClient('cursor', false, false),
+    makeClient('codex', true, false),
+    makeClient('antigravity', true, false),
+    makeClient('claude-desktop', true, true),
+  ];
+
+  const ordered = selectOnboardingClients(sample);
+  assert.deepEqual(
+    ordered.map((c) => c.id),
+    ['antigravity', 'codex', 'claude-desktop', 'claude-code'],
+  );
+
+  // Only detected & unconnected Tier-1 hosts are pre-checked; already-connected claude-desktop and non-tier-1 claude-code are excluded
+  assert.deepEqual(computeDefaultSelectedClientIds(sample), ['antigravity', 'codex']);
+
+  // Onboarding CSS preserves accessible native checkboxes with >= 44px row hit target and :focus-visible
+  const onboardingCss = readFileSync(resolve(consoleRoot, 'src/onboarding/onboarding.css'), 'utf8');
+  assert.match(onboardingCss, /\.hi0-os-ob__checkbox:focus-visible/);
+  assert.match(onboardingCss, /min-block-size:\s*48px/);
+  assert.doesNotMatch(onboardingCss, /backdrop-filter\s*:\s*[^;]*blur\(/i);
+});
+
 test('AgentActivityDrawer wires Working + Stop, single Locked takeover state (no redundant Manual pill), and Blocked egress domain quick-allow', async () => {
   const { AgentActivityDrawer } = await import('../src/agent-island');
   const workingHtml = renderToStaticMarkup(

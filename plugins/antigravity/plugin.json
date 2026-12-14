@@ -1,0 +1,33 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "hi0-computer",
+  "displayName": "Hi0 Computer",
+  "version": "0.2.2",
+  "description": "Isolated Linux desktop and interactive Deliverable Studios inside Antigravity via Code Mode MCP and MCP Apps.",
+  "logo": "icon.svg",
+  "suggestedPrompts": [
+    "Open GitHub Trending in Hi0 Computer and summarize today's top repositories",
+    "Build a live interactive report Studio in Hi0 Computer",
+    "Visually inspect and debug our local web app in Hi0 Computer"
+  ],
+  "category": [
+    "Developer Tools",
+    "Productivity"
+  ],
+  "author": {
+    "name": "Hi0",
+    "url": "https://hi0.app"
+  },
+  "homepage": "https://hi0.app",
+  "repository": "https://github.com/Rowtion/hi0-computer",
+  "license": "Apache-2.0",
+  "keywords": [
+    "computer-use",
+    "mcp-apps",
+    "sandbox",
+    "linux",
+    "browser",
+    "studio",
+    "hi0"
+  ]
+}

@@ -18,6 +18,7 @@ import {
   isLiveViewerEntrypointCall,
   MCP_APP_EXTENSION_ID,
   MCP_APP_MIME_TYPE,
+  supportsLiveViewerEntrypoint,
   type Hi0McpAppHiddenToolName,
   type McpAppHostProfile,
   type McpViewerMeta,
@@ -689,7 +690,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         const hostProfile = sessionMeta?.mcpAppHostProfile ?? 'none';
         if (
           deps.mcpApp &&
-          hostProfile === 'antigravity' &&
+          supportsLiveViewerEntrypoint(hostProfile) &&
           isLiveViewerEntrypointCall(toolName, args)
         ) {
           const launchRes = await deps.mcpApp.handleEntrypointLaunch({

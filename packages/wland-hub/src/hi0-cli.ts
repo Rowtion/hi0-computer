@@ -242,13 +242,17 @@ function copySkillDirRecursive(
 
 export function resolveSkillInstallTargets(
   homeDir: string,
-  options?: { includeClaude?: boolean; pathExists?: (p: string) => boolean },
+  options?: { includeClaude?: boolean; includeCodex?: boolean; pathExists?: (p: string) => boolean },
 ): string[] {
   const checkExists = options?.pathExists ?? existsSync;
   const targets = [join(homeDir, '.agents', 'skills', 'hi0-computer')];
   const claudeRoot = join(homeDir, '.claude');
   if (options?.includeClaude || checkExists(claudeRoot)) {
     targets.push(join(claudeRoot, 'skills', 'hi0-computer'));
+  }
+  const codexRoot = join(homeDir, '.codex');
+  if (options?.includeCodex || checkExists(codexRoot)) {
+    targets.push(join(codexRoot, 'skills', 'hi0-computer'));
   }
   return targets;
 }
@@ -257,11 +261,13 @@ export function installHi0Skill(options: {
   sourceDir: string | null;
   homeDir: string;
   includeClaude?: boolean;
+  includeCodex?: boolean;
   dryRun?: boolean;
   pathExists?: (p: string) => boolean;
 }): SkillInstallTargetResult[] {
   const targets = resolveSkillInstallTargets(options.homeDir, {
     includeClaude: options.includeClaude,
+    includeCodex: options.includeCodex,
     pathExists: options.pathExists,
   });
   if (!options.sourceDir || !existsSync(join(options.sourceDir, 'SKILL.md'))) {
@@ -704,6 +710,7 @@ export function runInit(options: RunInitOptions = {}, deps: Hi0CliDeps = {}): In
         sourceDir: resolveBundledSkillSourceDir(deps.skillSourceDir),
         homeDir,
         includeClaude: selectedIds.includes('claude-code'),
+        includeCodex: selectedIds.includes('codex'),
         dryRun,
         pathExists: checkExists,
       });

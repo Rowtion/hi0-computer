@@ -162,6 +162,27 @@ export function upsertTomlHttpMcpServer(content: string, serverName: string, url
   return `${cleaned}\n\n${block}`;
 }
 
+export function upsertTomlStdioMcpServer(
+  content: string,
+  serverName: string,
+  opts: { command: string; scriptPath: string; hubUrl: string; userId: string },
+): string {
+  const cleaned = removeTomlMcpServer(content, LEGACY_SERVER_KEYS).trimEnd();
+  const block =
+    [
+      `[mcp_servers.${serverName}]`,
+      `command = ${JSON.stringify(opts.command)}`,
+      `args = [${JSON.stringify(opts.scriptPath)}]`,
+      'startup_timeout_sec = 30',
+      '',
+      `[mcp_servers.${serverName}.env]`,
+      `HI0_HUB_URL = ${JSON.stringify(opts.hubUrl)}`,
+      `HI0_USER = ${JSON.stringify(opts.userId)}`,
+    ].join('\n') + '\n';
+  if (!cleaned) return block;
+  return `${cleaned}\n\n${block}`;
+}
+
 /**
  * DeepSeek Harness (DSH) Cordis patch YAML helpers (`~/.dsh/profiles/<profile>/cordis.patch.yml`).
  * Uses explicit fence markers so install/uninstall is idempotent and never corrupts user YAML.
@@ -458,19 +479,37 @@ const CLIENT_DEFS: readonly HostMcpClientDef[] = [
   },
   {
     id: 'codex',
-    name: 'Codex',
-    transport: 'http',
+    name: 'ChatGPT · Codex',
+    transport: 'stdio',
     format: 'toml',
-    openApps: ['Codex', 'iTerm', 'Terminal'],
+    openApps: ['ChatGPT', 'Codex', 'iTerm', 'Terminal'],
+    winExecutables: (home) =>
+      winProgramPaths(home, [
+        'OpenAI\\ChatGPT\\ChatGPT.exe',
+        'ChatGPT\\ChatGPT.exe',
+        'Codex\\Codex.exe',
+      ]),
     resolveConfigPath: (home) => join(home, '.codex', 'config.toml'),
     detectPaths: (home) => [
       join(home, '.codex'),
+      '/Applications/ChatGPT.app',
       '/Applications/Codex.app',
       '/opt/homebrew/bin/codex',
       '/usr/local/bin/codex',
+      ...winProgramPaths(home, [
+        'OpenAI\\ChatGPT\\ChatGPT.exe',
+        'ChatGPT\\ChatGPT.exe',
+        'Codex\\Codex.exe',
+      ]),
       ...winCliPaths(home, 'codex'),
     ],
-    buildManualCommand: ({ endpoint }) => `[mcp_servers.${SERVER_KEY}]\nurl = "${endpoint}"`,
+    buildManualCommand: (ctx) =>
+      upsertTomlStdioMcpServer('', SERVER_KEY, {
+        command: ctx.stdioCommand,
+        scriptPath: ctx.stdioScriptPath,
+        hubUrl: ctx.hubUrl,
+        userId: ctx.userId,
+      }).trim(),
   },
   {
     id: 'cursor',
@@ -1000,7 +1039,15 @@ export class HostMcpRegistry {
 
     if (def.format === 'toml') {
       const prev = existsSync(cfg) ? readFileSync(cfg, 'utf8') : '';
-      const next = upsertTomlHttpMcpServer(prev, SERVER_KEY, ctx.endpoint);
+      const next =
+        def.transport === 'stdio'
+          ? upsertTomlStdioMcpServer(prev, SERVER_KEY, {
+              command: ctx.stdioCommand,
+              scriptPath: ctx.stdioScriptPath,
+              hubUrl: ctx.hubUrl,
+              userId: ctx.userId,
+            })
+          : upsertTomlHttpMcpServer(prev, SERVER_KEY, ctx.endpoint);
       writeFileAtomic(cfg, next);
     } else if (def.format === 'dsh-yaml') {
       const prev = existsSync(cfg) ? readFileSync(cfg, 'utf8') : '';

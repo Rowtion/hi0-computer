@@ -55,5 +55,10 @@
   "onboarding.os.wslInstalling": "正在开启 WSL 2…",
   "onboarding.os.wslReboot": "WSL 2 已开启，重启电脑后重新打开 Hi0 Computer 即可自动继续。",
   "onboarding.os.engineRecheck": "重新检测",
-  "onboarding.os.langAria": "切换界面语言"
+  "onboarding.os.langAria": "切换界面语言",
+  "onboarding.os.sDoneConnect": "勾选要接入的 AI 应用，一键完成配置。",
+  "onboarding.os.connectTitle": "接入本机 AI 应用",
+  "onboarding.os.ctaConnectEnter": "连接并进入 ({{count}})",
+  "onboarding.os.ctaConnecting": "正在接入…",
+  "onboarding.os.connectError": "以下应用接入失败：{{names}}。可重试或取消勾选直接进入。"
 }

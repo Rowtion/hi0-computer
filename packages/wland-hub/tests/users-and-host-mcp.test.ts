@@ -10,6 +10,7 @@ import {
   removeTomlMcpServer,
   upsertDshCordisMcpServer,
   upsertTomlHttpMcpServer,
+  upsertTomlStdioMcpServer,
 } from '../src/host-mcp.js';
 import { createHubServer, type VmController } from '../src/server.js';
 import { OsUserManager, normalizeUserIdentity } from '../src/users.js';
@@ -32,6 +33,11 @@ test('OsUserManager normalizes identities, provisions user homes, and enforces p
       color: '#f97316',
     });
     assert.deepEqual(normalizeUserIdentity('codex-cli'), {
+      id: 'codex',
+      displayName: 'Codex',
+      color: '#10b981',
+    });
+    assert.deepEqual(normalizeUserIdentity('ChatGPT'), {
       id: 'codex',
       displayName: 'Codex',
       color: '#10b981',
@@ -136,7 +142,11 @@ test('HostMcpRegistry detects, safely installs, preserves existing entries, and 
     assert.ok(codexToml.includes('# keep this comment'));
     assert.ok(codexToml.includes('[mcp_servers.pencil]'));
     assert.ok(codexToml.includes('[mcp_servers.hi0]'));
-    assert.ok(codexToml.includes('http://127.0.0.1:17700/mcp?user=codex'));
+    assert.ok(codexToml.includes('command = "/usr/local/bin/node"'));
+    assert.ok(codexToml.includes('args = ["/opt/hi0/stdio.js"]'));
+    assert.ok(codexToml.includes('[mcp_servers.hi0.env]'));
+    assert.ok(codexToml.includes('HI0_HUB_URL = "http://127.0.0.1:17700"'));
+    assert.ok(codexToml.includes('HI0_USER = "codex"'));
 
     const agyJson = JSON.parse(
       readFileSync(join(tmp, '.gemini', 'antigravity', 'mcp_config.json'), 'utf8'),
@@ -152,12 +162,40 @@ test('HostMcpRegistry detects, safely installs, preserves existing entries, and 
     const codexAfter = readFileSync(join(tmp, '.codex', 'config.toml'), 'utf8');
     assert.ok(codexAfter.includes('[mcp_servers.pencil]'));
     assert.ok(!codexAfter.includes('[mcp_servers.hi0]'));
+    assert.ok(!codexAfter.includes('[mcp_servers.hi0.env]'));
 
-    // Standalone TOML helper idempotency check
+    // Standalone TOML helper idempotency + legacy HTTP -> stdio upgrade check
     const toml1 = upsertTomlHttpMcpServer('', 'hi0', 'http://127.0.0.1:17700/mcp?user=codex');
     const toml2 = upsertTomlHttpMcpServer(toml1, 'hi0', 'http://127.0.0.1:17700/mcp?user=codex');
     assert.equal(toml1, toml2);
     assert.equal(removeTomlMcpServer(toml2, ['hi0']).trim(), '');
+
+    const stdio1 = upsertTomlStdioMcpServer(toml1, 'hi0', {
+      command: '/usr/local/bin/node',
+      scriptPath: '/opt/hi0/stdio.js',
+      hubUrl: 'http://127.0.0.1:17700',
+      userId: 'codex',
+    });
+    const stdio2 = upsertTomlStdioMcpServer(stdio1, 'hi0', {
+      command: '/usr/local/bin/node',
+      scriptPath: '/opt/hi0/stdio.js',
+      hubUrl: 'http://127.0.0.1:17700',
+      userId: 'codex',
+    });
+    assert.equal(stdio1, stdio2);
+    assert.equal(stdio1.includes('url ='), false);
+    assert.equal(removeTomlMcpServer(stdio2, ['hi0']).trim(), '');
+
+    // ChatGPT.app alone triggers codex detection on macOS
+    const chatgptOnlyReg = new HostMcpRegistry({
+      homeDir: join(tmp, 'empty-home'),
+      hubUrl: 'http://127.0.0.1:17700',
+      stdioCommand: '/usr/local/bin/node',
+      stdioScriptPath: '/opt/hi0/stdio.js',
+      pathExists: (p) => p === '/Applications/ChatGPT.app',
+    });
+    assert.equal(chatgptOnlyReg.getClient('codex')?.detected, true);
+    assert.equal(chatgptOnlyReg.getClient('codex')?.transport, 'stdio');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

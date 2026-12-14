@@ -352,7 +352,7 @@ function readTomlMcpServers(configPath: string): InspectedMcpServerSummary[] {
     const byName = new Map<string, InspectedMcpServerSummary>();
     let currentName: string | null = null;
     for (const line of raw.split(/\r?\n/)) {
-      const header = line.match(/^\s*\[mcp_servers\.("([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))\]\s*(?:#.*)?$/);
+      const header = line.match(/^\s*\[mcp_servers\.("([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\]\s*(?:#.*)?$/);
       if (header) {
         const name = header[2] || header[3] || header[4] || '';
         currentName = name || null;
@@ -420,6 +420,7 @@ export function inspectHostAgentClient(
     }
     case 'codex': {
       scanSkillFolders(join(home, '.codex', 'skills'), 'user', home, skills, seenPaths);
+      scanPluginSkills(join(home, '.codex', 'plugins'), home, skills, seenPaths);
       scanSkillFolders(join(home, '.agents', 'skills'), 'shared', home, skills, seenPaths);
       mcpServers = readTomlMcpServers(join(home, '.codex', 'config.toml'));
       break;

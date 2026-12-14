@@ -138,7 +138,10 @@ const elBtnHandoffDone = document.getElementById('btn-handoff-done') as HTMLButt
 const elImeSink = document.getElementById('ime-sink') as HTMLInputElement;
 const ctx2d = elCanvas.getContext('2d', { alpha: false });
 
-const app = new App({ name: 'Hi0 Computer', version: '0.2.2' }, {});
+const app = new App(
+  { name: 'Hi0 Computer', version: '0.2.2' },
+  { availableDisplayModes: ['inline', 'fullscreen'] },
+);
 
 const SAFE_HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const CLICK_KINDS = new Set(['click', 'dblclick', 'double_click', 'down', 'mouse_down', 'tap', 'act']);
@@ -444,6 +447,9 @@ function applyHostContext(hostCtx: McpUiHostContext | undefined): void {
       postHostContextToConsole();
       renderAgentCursor(false);
     }
+  }
+  if (hostCtx.displayMode) {
+    document.documentElement.dataset.displayMode = hostCtx.displayMode;
   }
   if (hostCtx.styles?.variables) {
     applyHostStyleVariables(hostCtx.styles.variables);
