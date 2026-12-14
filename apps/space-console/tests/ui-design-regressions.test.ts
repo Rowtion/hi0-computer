@@ -605,7 +605,7 @@ test('UX P0-3 Dynamic Island state machine distinguishes PAUSED, idle AGENT_CONT
   assert.match(pausedHtml, /data-state="paused"/);
   assert.match(pausedHtml, /data-action="resume-agent"/);
 
-  // 2. Idle AGENT_CONTROL (control shield blocking desktop) exposes inline Take Over CTA
+  // 2. Idle AGENT_CONTROL (control shield blocking desktop) exposes inline Take Over CTA (connected AND unconnected)
   const shieldIdleHtml = renderToStaticMarkup(
     React.createElement(AgentActivityDrawer, {
       ...baseProps,
@@ -614,6 +614,20 @@ test('UX P0-3 Dynamic Island state machine distinguishes PAUSED, idle AGENT_CONT
   );
   assert.match(shieldIdleHtml, /data-action="take-over"/);
   assert.match(shieldIdleHtml, /Agent Active/);
+
+  const shieldUnconnectedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...baseProps,
+      controlState: 'AGENT_CONTROL',
+      connectedAgentCount: 0,
+      mcpClientsLoaded: true,
+    }),
+  );
+  assert.match(
+    shieldUnconnectedHtml,
+    /data-action="take-over"/,
+    'Unconnected AGENT_CONTROL with control shield active must still expose inline Take Over CTA',
+  );
 
   // 3. AWAITING_HUMAN exposes Hand Back CTA (distinct from locked Unlock CTA)
   const awaitingHtml = renderToStaticMarkup(

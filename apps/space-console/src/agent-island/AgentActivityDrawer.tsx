@@ -714,7 +714,9 @@ export function AgentActivityDrawer({
                   </button>
                 ) : null}
               </motion.div>
-            ) : morphMode === 'idle' && (isAgentShieldActive || agentStageActive) && onLockHuman ? (
+            ) : (morphMode === 'idle' || morphMode === 'unconnected') &&
+              (isAgentShieldActive || agentStageActive) &&
+              onLockHuman ? (
               <motion.div
                 key="mode-agent-shield-idle"
                 layout={reducedMotion ? false : 'position'}
