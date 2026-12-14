@@ -90,13 +90,6 @@
   }
 }
 
-.hi0-wallpaper__dim {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  transition: background-color 180ms ease;
-}
-
 .hi0-wallpaper-scrim {
   position: absolute;
   inset: 0;

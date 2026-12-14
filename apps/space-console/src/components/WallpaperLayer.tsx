@@ -15,7 +15,6 @@ interface WallpaperLayerProps {
 
 export function WallpaperLayer({ theme }: WallpaperLayerProps) {
   const shown = useWallpaper((s) => s.shown);
-  const dim = useWallpaper((s) => s.prefs.dim);
   const [layers, setLayers] = useState<Array<{ id: number; item: ShownWallpaper }>>([]);
   const seqRef = useRef(0);
 
@@ -37,8 +36,6 @@ export function WallpaperLayer({ theme }: WallpaperLayerProps) {
     return () => window.clearTimeout(timer);
   }, [shown]);
 
-  const isPhotographic = Boolean(shown?.url && (shown.kind === 'photo' || shown.kind === 'custom'));
-
   return (
     <div className="hi0-wallpaper" aria-hidden="true">
       {layers.map(({ id, item }, index) => {
@@ -47,7 +44,7 @@ export function WallpaperLayer({ theme }: WallpaperLayerProps) {
           return (
             <img
               key={id}
-              src={item.blurUrl ?? item.url}
+              src={item.url}
               alt=""
               draggable={false}
               style={item.css ? { background: item.css } : undefined}
@@ -67,12 +64,6 @@ export function WallpaperLayer({ theme }: WallpaperLayerProps) {
           />
         );
       })}
-      {isPhotographic ? (
-        <div
-          className="hi0-wallpaper__dim"
-          style={{ backgroundColor: `rgb(0 0 0 / ${Math.round(dim * 100)}%)` }}
-        />
-      ) : null}
     </div>
   );
 }

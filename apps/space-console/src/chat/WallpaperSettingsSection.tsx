@@ -11,10 +11,9 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
-import { ArcButton, ArcSwitch } from '../ui/arc';
+import { ArcButton } from '../ui/arc';
 import {
   CURATED_PHOTOS,
-  DIM_MAX,
   WALLPAPER_PRESETS,
   getCachedPhotoBlob,
   keepCurrentPhoto,
@@ -23,8 +22,6 @@ import {
   photoCreditUrl,
   selectWallpaper,
   selectionKey,
-  setWallpaperBlur,
-  setWallpaperDim,
   thumbUrl,
   useWallpaper,
   type WallpaperPhoto,
@@ -136,10 +133,6 @@ export function WallpaperSettingsSection({
 
   const activeKey = selectionKey(prefs.selection);
   const isRandom = prefs.selection.kind === 'random';
-  const isPhotographic =
-    prefs.selection.kind === 'random' ||
-    prefs.selection.kind === 'photo' ||
-    (prefs.selection.kind === 'custom' && Boolean(customWallpaperUrl));
 
   const cachedIdSet = useMemo(() => new Set(cachedPhotos.map((p) => p.id)), [cachedPhotos]);
 
@@ -173,8 +166,6 @@ export function WallpaperSettingsSection({
 
   const randomPreviewUrl = isRandom && shown?.kind === 'photo' ? shown.url : undefined;
   const activePhoto = shown?.kind === 'photo' ? shown.photo : undefined;
-  const dimPct = Math.round(prefs.dim * 100);
-  const dimMaxPct = Math.round(DIM_MAX * 100);
 
   return (
     <>
@@ -432,40 +423,6 @@ export function WallpaperSettingsSection({
                 </ArcButton>
               </div>
             </div>
-          ) : null}
-
-          {isPhotographic ? (
-            <>
-              <div className="hi0-macset__row">
-                <label className="hi0-macset__row-title" htmlFor="hi0-wp-dim-slider">
-                  {t('settings.wallpaper.dim')}
-                </label>
-                <div className="hi0-macset__wp-slider-wrap">
-                  <input
-                    id="hi0-wp-dim-slider"
-                    type="range"
-                    min={0}
-                    max={dimMaxPct}
-                    step={1}
-                    value={dimPct}
-                    onChange={(ev) => setWallpaperDim(Number(ev.currentTarget.value) / 100)}
-                    className="hi0-macset__wp-slider"
-                  />
-                  <output htmlFor="hi0-wp-dim-slider" className="hi0-macset__wp-slider-val">
-                    {dimPct}%
-                  </output>
-                </div>
-              </div>
-
-              <div className="hi0-macset__row">
-                <span className="hi0-macset__row-title">{t('settings.wallpaper.blur')}</span>
-                <ArcSwitch
-                  checked={prefs.blur}
-                  aria-label={t('settings.wallpaper.blur')}
-                  onCheckedChange={(checked) => void setWallpaperBlur(checked)}
-                />
-              </div>
-            </>
           ) : null}
 
           {error ? (

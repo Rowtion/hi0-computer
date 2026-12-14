@@ -7,8 +7,6 @@ export const MAX_CACHED_PHOTOS = 8;
 export const PHOTO_MAX_DIMENSION = 3840;
 export const THUMB_W = 560;
 export const THUMB_H = 350;
-export const DIM_MAX = 0.7;
-export const DIM_DEFAULT = 0.18;
 export const LIGHT_LUMA_THRESHOLD = 0.52;
 
 const PREFS_KEY = 'hi0.wallpaper.v3';
@@ -53,10 +51,6 @@ export type WallpaperSelection =
 
 export interface WallpaperPrefs {
   selection: WallpaperSelection;
-  /** Darkening overlay opacity over photographic wallpapers (0..DIM_MAX). */
-  dim: number;
-  /** Pre-blurred static WebP copy for calm window readability without live filter cost. */
-  blur: boolean;
   /** Last random photo ID so consecutive loads never repeat. */
   lastPhotoId: string | null;
 }
@@ -74,7 +68,6 @@ export interface ShownWallpaper {
   kind: 'preset' | 'photo' | 'custom';
   css?: string;
   url?: string;
-  blurUrl?: string;
   photo?: WallpaperPhoto;
   luma: number;
   bottomLuma: number;
@@ -184,8 +177,6 @@ export const CURATED_PHOTOS: WallpaperPhoto[] = [
 
 export const DEFAULT_WALLPAPER_PREFS: WallpaperPrefs = {
   selection: { kind: 'random' },
-  dim: DIM_DEFAULT,
-  blur: false,
   lastPhotoId: null,
 };
 
@@ -260,8 +251,6 @@ export function parsePrefs(raw: string | null, legacyV2?: string | null): Wallpa
 
   return {
     selection,
-    dim: isFiniteNum(parsed.dim) ? clamp(parsed.dim, 0, DIM_MAX) : DIM_DEFAULT,
-    blur: parsed.blur === true,
     lastPhotoId: isNonEmptyStr(parsed.lastPhotoId) && /^\d+$/.test(parsed.lastPhotoId) ? parsed.lastPhotoId : null,
   };
 }
@@ -378,17 +367,16 @@ export function meanColor(rgba: ArrayLike<number>): string {
   return `#${hex(r)}${hex(g)}${hex(b)}`;
 }
 
-export function resolveTone(luma: number, dim: number): { luma: number; light: boolean } {
-  const effective = clamp(luma, 0, 1) * (1 - clamp(dim, 0, 1));
+export function resolveTone(luma: number): { luma: number; light: boolean } {
+  const effective = clamp(luma, 0, 1);
   return {
     luma: Math.round(effective * 100) / 100,
     light: effective >= LIGHT_LUMA_THRESHOLD,
   };
 }
 
-export function photoHintCss(tinyDataUrl: string, color: string, dim: number): string {
-  const veil = `rgb(0 0 0 / ${Math.round(clamp(dim, 0, 1) * 100)}%)`;
-  return `linear-gradient(${veil}, ${veil}), url("${tinyDataUrl}") center / cover no-repeat, ${color}`;
+export function photoHintCss(tinyDataUrl: string, color: string): string {
+  return `url("${tinyDataUrl}") center / cover no-repeat, ${color}`;
 }
 
 export function selectCacheEvictions(
@@ -509,19 +497,17 @@ export function applyFirstPaintWallpaperHint(): void {
 
 function applyRootAttributes(writeHint = true): void {
   if (typeof document === 'undefined') return;
-  const { prefs, shown } = state;
+  const { shown } = state;
   const root = document.documentElement;
   const hint = readHint();
 
-  const isPhotographic = shown ? shown.kind === 'photo' || shown.kind === 'custom' : hint?.kind !== 'preset';
-  const dim = isPhotographic ? prefs.dim : 0;
   const topTone = shown
-    ? resolveTone(shown.luma, dim)
+    ? resolveTone(shown.luma)
     : hint
       ? { luma: hint.luma, light: hint.light }
-      : resolveTone(defaultOfflinePreset(state.resolvedTheme).luma, 0);
+      : resolveTone(defaultOfflinePreset(state.resolvedTheme).luma);
   const bottomTone = shown
-    ? resolveTone(shown.bottomLuma, dim)
+    ? resolveTone(shown.bottomLuma)
     : hint
       ? { luma: hint.luma, light: hint.creditLight }
       : topTone;
@@ -537,7 +523,7 @@ function applyRootAttributes(writeHint = true): void {
   try {
     const css =
       shown.url && shown.tiny && shown.color
-        ? photoHintCss(shown.tiny, shown.color, dim)
+        ? photoHintCss(shown.tiny, shown.color)
         : shown.css;
     if (css) {
       const nextHint: WallpaperHint = {
@@ -568,7 +554,6 @@ interface DecodedImage {
   revokeUrl: boolean;
 }
 
-let shownImg: HTMLImageElement | null = null;
 let loadSeq = 0;
 
 function revokeLater(...urls: Array<string | undefined>): void {
@@ -777,28 +762,6 @@ async function decodeCustomUrl(srcUrl: string): Promise<DecodedImage> {
   };
 }
 
-async function createBlurredUrl(img: HTMLImageElement): Promise<string | undefined> {
-  try {
-    const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return undefined;
-    const hasFilter = 'filter' in ctx;
-    const w = hasFilter ? 192 : 48;
-    const h = Math.max(1, Math.round((w * (img.naturalHeight || 9)) / (img.naturalWidth || 16)));
-    canvas.width = w;
-    canvas.height = h;
-    const margin = hasFilter ? 8 : 0;
-    if (hasFilter) {
-      ctx.filter = 'blur(3.5px)';
-    }
-    ctx.drawImage(img, -margin, -margin, w + 2 * margin, h + 2 * margin);
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/webp', 0.9));
-    return blob ? URL.createObjectURL(blob) : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 function plainRequest(timeoutMs: number): RequestInit {
   return {
     mode: 'cors',
@@ -821,49 +784,40 @@ async function fetchRemotePhoto(photo: WallpaperPhoto, lowPriority = false): Pro
   return blob;
 }
 
-function showWallpaper(next: ShownWallpaper, img: HTMLImageElement | null): void {
+function showWallpaper(next: ShownWallpaper): void {
   const prev = state.shown;
-  shownImg = img;
   patchState({ shown: next });
   if (prev && prev.url !== next.url) {
-    revokeLater(prev.url, prev.blurUrl);
+    revokeLater(prev.url);
   }
   applyRootAttributes();
 }
 
 function showOfflineFallbackPreset(): void {
   const preset = defaultOfflinePreset(state.resolvedTheme);
-  showWallpaper(
-    {
-      key: `fallback:${preset.id}`,
-      kind: 'preset',
-      url: preset.image,
-      css: preset.background,
-      luma: preset.luma,
-      bottomLuma: preset.bottomLuma ?? preset.luma,
-      isFallback: true,
-    },
-    null,
-  );
+  showWallpaper({
+    key: `fallback:${preset.id}`,
+    kind: 'preset',
+    url: preset.image,
+    css: preset.background,
+    luma: preset.luma,
+    bottomLuma: preset.bottomLuma ?? preset.luma,
+    isFallback: true,
+  });
 }
 
-async function showDecodedImage(decoded: DecodedImage): Promise<void> {
-  const blurUrl = state.prefs.blur ? await createBlurredUrl(decoded.img) : undefined;
-  showWallpaper(
-    {
-      key: decoded.key,
-      kind: decoded.kind,
-      url: decoded.url,
-      blurUrl,
-      photo: decoded.photo,
-      luma: decoded.luma,
-      bottomLuma: decoded.bottomLuma,
-      tiny: decoded.tiny,
-      color: decoded.color,
-      isFallback: false,
-    },
-    decoded.img,
-  );
+function showDecodedImage(decoded: DecodedImage): void {
+  showWallpaper({
+    key: decoded.key,
+    kind: decoded.kind,
+    url: decoded.url,
+    photo: decoded.photo,
+    luma: decoded.luma,
+    bottomLuma: decoded.bottomLuma,
+    tiny: decoded.tiny,
+    color: decoded.color,
+    isFallback: false,
+  });
 }
 
 async function loadPhoto(
@@ -1009,18 +963,15 @@ export async function selectWallpaper(selection: WallpaperSelection): Promise<vo
     patchState({ pending: null, error: null });
     commitPrefs({ selection });
     const preset = findWallpaperPreset(selection.id);
-    showWallpaper(
-      {
-        key,
-        kind: 'preset',
-        url: preset.image,
-        css: preset.background,
-        luma: preset.luma,
-        bottomLuma: preset.bottomLuma ?? preset.luma,
-        isFallback: false,
-      },
-      null,
-    );
+    showWallpaper({
+      key,
+      kind: 'preset',
+      url: preset.image,
+      css: preset.background,
+      luma: preset.luma,
+      bottomLuma: preset.bottomLuma ?? preset.luma,
+      isFallback: false,
+    });
     return;
   }
 
@@ -1036,17 +987,14 @@ export async function selectWallpaper(selection: WallpaperSelection): Promise<vo
       await showDecodedImage(decoded);
     } catch {
       if (seq === loadSeq) {
-        showWallpaper(
-          {
-            key: `custom:${customUrl}`,
-            kind: 'custom',
-            url: customUrl,
-            luma: 0.35,
-            bottomLuma: 0.35,
-            isFallback: false,
-          },
-          null,
-        );
+        showWallpaper({
+          key: `custom:${customUrl}`,
+          kind: 'custom',
+          url: customUrl,
+          luma: 0.35,
+          bottomLuma: 0.35,
+          isFallback: false,
+        });
       }
     } finally {
       if (seq === loadSeq) {
@@ -1097,28 +1045,6 @@ export function keepCurrentPhoto(): void {
   const photo = state.shown?.photo;
   if (!photo) return;
   void selectWallpaper({ kind: 'photo', photo });
-}
-
-export function setWallpaperDim(dim: number): void {
-  commitPrefs({ dim: clamp(dim, 0, DIM_MAX) });
-  applyRootAttributes();
-}
-
-export async function setWallpaperBlur(on: boolean): Promise<void> {
-  commitPrefs({ blur: on });
-  const current = state.shown;
-  if (!current?.url || !shownImg || on === Boolean(current.blurUrl)) return;
-  if (!on) {
-    showWallpaper({ ...current, blurUrl: undefined }, shownImg);
-    revokeLater(current.blurUrl);
-    return;
-  }
-  const blurUrl = await createBlurredUrl(shownImg);
-  if (state.shown === current && state.prefs.blur) {
-    showWallpaper({ ...current, blurUrl }, shownImg);
-  } else if (blurUrl) {
-    URL.revokeObjectURL(blurUrl);
-  }
 }
 
 export async function loadMorePhotos(): Promise<void> {
@@ -1194,18 +1120,15 @@ export function startWallpaperEngine(initialTheme: 'light' | 'dark' = 'dark'): v
 
   if (sel.kind === 'preset') {
     const preset = findWallpaperPreset(sel.id);
-    showWallpaper(
-      {
-        key: selectionKey(sel),
-        kind: 'preset',
-        url: preset.image,
-        css: preset.background,
-        luma: preset.luma,
-        bottomLuma: preset.bottomLuma ?? preset.luma,
-        isFallback: false,
-      },
-      null,
-    );
+    showWallpaper({
+      key: selectionKey(sel),
+      kind: 'preset',
+      url: preset.image,
+      css: preset.background,
+      luma: preset.luma,
+      bottomLuma: preset.bottomLuma ?? preset.luma,
+      isFallback: false,
+    });
     return;
   }
 

@@ -2,8 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   CURATED_PHOTOS,
-  DIM_DEFAULT,
-  DIM_MAX,
   WALLPAPER_PRESETS,
   defaultOfflinePreset,
   meanColor,
@@ -25,7 +23,6 @@ test('parsePrefs migrates legacy v2 wallpaper keys cleanly', () => {
   // Removed personal photo IDs migrate cleanly to random photography mode
   const migratedRemoved = parsePrefs(null, 'night-sakura');
   assert.deepEqual(migratedRemoved.selection, { kind: 'random' });
-  assert.equal(migratedRemoved.dim, DIM_DEFAULT);
 
   // Surviving built-in CSS preset is preserved
   const migratedPreset = parsePrefs(null, 'paper-morning');
@@ -36,7 +33,7 @@ test('parsePrefs migrates legacy v2 wallpaper keys cleanly', () => {
   assert.deepEqual(migratedCustom.selection, { kind: 'custom' });
 });
 
-test('parsePrefs clamps dim and rejects malformed photo entries', () => {
+test('parsePrefs ignores legacy dim/blur fields and rejects malformed photo entries', () => {
   const parsed = parsePrefs(
     JSON.stringify({
       selection: { kind: 'photo', photo: { id: 'abc', author: 'Bad', src: 'xyz' } },
@@ -46,8 +43,6 @@ test('parsePrefs clamps dim and rejects malformed photo entries', () => {
     }),
   );
   assert.deepEqual(parsed.selection, { kind: 'random' });
-  assert.equal(parsed.dim, DIM_MAX);
-  assert.equal(parsed.blur, true);
   assert.equal(parsed.lastPhotoId, null);
 
   const validPhoto = parsePrefs(
@@ -59,7 +54,6 @@ test('parsePrefs clamps dim and rejects malformed photo entries', () => {
     }),
   );
   assert.equal(selectionKey(validPhoto.selection), `photo:${CURATED_PHOTOS[0].id}`);
-  assert.equal(validPhoto.dim, 0);
   assert.equal(validPhoto.lastPhotoId, '1022');
 });
 
@@ -153,9 +147,10 @@ test('sampleRegionLuma, meanColor, resolveTone, and photoHintCss behave accurate
   assert.equal(sampleRegionLuma(rgba, 2, 0, 1, 2, 2), 0);
   assert.equal(meanColor(rgba), '#808080');
 
-  assert.equal(resolveTone(0.9, 0.2).light, true);
-  assert.equal(resolveTone(0.9, 0.6).light, false);
-  assert.ok(photoHintCss('data:image/jpeg;base64,AA==', '#112233', 0.25).includes('rgb(0 0 0 / 25%)'));
+  assert.equal(resolveTone(0.9).light, true);
+  assert.equal(resolveTone(0.3).light, false);
+  assert.ok(photoHintCss('data:image/jpeg;base64,AA==', '#112233').includes('data:image/jpeg;base64,AA=='));
+  assert.ok(photoHintCss('data:image/jpeg;base64,AA==', '#112233').includes('#112233'));
 });
 
 test('selectCacheEvictions evicts oldest entries while protecting pinned & active photos', () => {

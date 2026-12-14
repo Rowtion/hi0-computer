@@ -836,32 +836,6 @@
   cursor: not-allowed;
 }
 
-.hi0-macset__wp-slider-wrap {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 140px;
-  max-width: 100%;
-  flex: 1 1 140px;
-}
-
-.hi0-macset__wp-slider {
-  flex: 1;
-  min-width: 0;
-  height: 24px;
-  accent-color: var(--hi0-accent);
-  cursor: pointer;
-  touch-action: pan-y;
-}
-
-.hi0-macset__wp-slider-val {
-  min-width: 34px;
-  text-align: right;
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  color: var(--hi0-ink-secondary);
-}
-
 .hi0-macset__wp-offline-pill {
   display: inline-flex;
   align-items: center;
