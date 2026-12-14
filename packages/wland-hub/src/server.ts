@@ -62,8 +62,10 @@ import {
 } from './host-browser-routes.js';
 import { inspectHostAgentClient } from './host-agent-inspector.js';
 import {
+  findWinStorePackageFamilyName,
   getHostMcpOpenApps,
   getHostMcpWinExecutables,
+  getHostMcpWinStorePackagePrefixes,
   HostMcpRegistry,
   isHostMcpClientId,
   type HostMcpClientId,
@@ -3619,6 +3621,25 @@ export async function createHubServer(options: HubServerOptions = {}) {
             break;
           } catch {
             // Try next candidate
+          }
+        }
+        if (!openedApp) {
+          const pfn = findWinStorePackageFamilyName(
+            options.hostHomeDir ?? osHomedir(),
+            getHostMcpWinStorePackagePrefixes(clientId),
+          );
+          if (pfn) {
+            try {
+              const child = spawn('explorer.exe', [`shell:AppsFolder\\${pfn}!App`], {
+                detached: true,
+                stdio: 'ignore',
+                windowsHide: true,
+              });
+              child.unref();
+              openedApp = pfn;
+            } catch {
+              // Fall through to manual guidance
+            }
           }
         }
         sendJson(res, 200, {

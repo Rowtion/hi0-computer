@@ -12,7 +12,14 @@ import {
   verifyWindowsInstallerSfx,
 } from '../src/app-updater.js';
 import { DockerVmDriver } from '../src/docker-vm-driver.js';
-import { HostMcpRegistry } from '../src/host-mcp.js';
+import {
+  findWinStorePackageFamilyName,
+  HostMcpRegistry,
+} from '../src/host-mcp.js';
+import {
+  buildHostBrowserLaunchArgs,
+  HOST_BROWSER_DISABLED_FEATURES,
+} from '../src/host-browser-launcher.js';
 import {
   decodeWslOutput,
   getDefaultBaseDataDir,
@@ -487,12 +494,18 @@ test('selectReleaseDownloadAsset picks platform-specific installers cleanly', ()
   );
 });
 
-test('HostMcpRegistry detects Windows npm shims and LocalAppData IDE binaries', () => {
+test('HostMcpRegistry detects Windows npm shims, LocalAppData IDE binaries, and Microsoft Store MSIX ChatGPT packages', () => {
   const fakeHome = mkdtempSync(join(tmpdir(), 'hi0-win-mcp-home-'));
   try {
+    const msixPackagesDir = join(fakeHome, 'AppData', 'Local', 'Packages');
+    const chatgptPkg = join(msixPackagesDir, 'OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0');
+    mkdirSync(chatgptPkg, { recursive: true });
+
     const existing = new Set<string>([
       join(fakeHome, 'AppData', 'Roaming', 'npm', 'claude.cmd'),
       join(fakeHome, 'AppData', 'Local', 'Programs', 'cursor', 'Cursor.exe'),
+      msixPackagesDir,
+      chatgptPkg,
     ]);
     const reg = new HostMcpRegistry({
       homeDir: fakeHome,
@@ -503,7 +516,21 @@ test('HostMcpRegistry detects Windows npm shims and LocalAppData IDE binaries', 
     });
     assert.equal(reg.getClient('claude-code')?.detected, true);
     assert.equal(reg.getClient('cursor')?.detected, true);
+    assert.equal(reg.getClient('codex')?.detected, true);
     assert.equal(reg.getClient('windsurf')?.detected, false);
+    assert.equal(
+      findWinStorePackageFamilyName(fakeHome, ['OpenAI.ChatGPT-Desktop_'], (p) => existing.has(p)),
+      'OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0',
+    );
+
+    // Host browser launcher disables Edge Startup Boost & background resident mode on Windows
+    const args = buildHostBrowserLaunchArgs({
+      profileDir: join(fakeHome, 'browser-profile'),
+      egressBrowserPort: 17799,
+    });
+    assert.ok(args.includes('--disable-background-mode'));
+    assert.ok(HOST_BROWSER_DISABLED_FEATURES.includes('EdgeStartupBoost'));
+    assert.ok(HOST_BROWSER_DISABLED_FEATURES.includes('msEdgeSidebarV2'));
   } finally {
     rmSync(dirOr(fakeHome), { recursive: true, force: true });
   }

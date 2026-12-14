@@ -67,6 +67,11 @@ export const HOST_BROWSER_DISABLED_FEATURES = [
   'AutofillServerCommunication',
   // Prevent macOS Chromium from cloning /Applications/*.app into temp bundles on boot
   'MacAppCodeSignClone',
+  // Prevent Windows Microsoft Edge Startup Boost / Sidebar / Hub background helpers
+  'EdgeStartupBoost',
+  'msEdgeSidebarV2',
+  'msEdgeWorkspaces',
+  'msEdgeHubApp',
 ].join(',');
 
 const DEVTOOLS_LISTENING_RE = /DevTools listening on (ws:\/\/127\.0\.0\.1:(\d+)\/devtools\/browser\/[^\s]+)/;
@@ -369,6 +374,7 @@ export function buildHostBrowserLaunchArgs(options: HostBrowserLaunchArgsOptions
     '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
     '--no-first-run',
     '--no-default-browser-check',
+    '--disable-background-mode',
     '--disable-background-networking',
     '--disable-component-update',
     '--disable-component-extensions-with-background-pages',
@@ -554,24 +560,18 @@ export async function terminateHostBrowserProcess(
   }
 }
 
-/**
- * Spawn an isolated headless Chromium-family browser instance routed exclusively
- * through `HostEgressProxy`'s loopback browser listener and return its CDP endpoint.
- */
-export async function launchHostBrowser(options: LaunchHostBrowserOptions): Promise<LaunchedHostBrowser> {
-  const platform = options.platform ?? process.platform;
-  const env = options.env ?? process.env;
-  const binary = options.binary ?? detectHostBrowser({ platform, env });
-  if (!binary) {
-    throw new Error(
-      isHostBrowserDisabled(env)
-        ? 'Host browser is disabled via HI0_HOST_BROWSER'
-        : 'No supported Chromium-family host browser binary found',
-    );
-  }
-
-  mkdirSync(options.profileDir, { recursive: true, mode: 0o700 });
-  const staleActivePort = join(options.profileDir, 'DevToolsActivePort');
+async function spawnAndDiscoverHostBrowser(
+  binary: HostBrowserBinary,
+  args: string[],
+  options: {
+    profileDir: string;
+    platform: NodeJS.Platform;
+    env: NodeJS.ProcessEnv;
+    startupTimeoutMs: number;
+  },
+): Promise<LaunchedHostBrowser> {
+  const { profileDir, platform, env, startupTimeoutMs } = options;
+  const staleActivePort = join(profileDir, 'DevToolsActivePort');
   try {
     if (existsSync(staleActivePort)) {
       unlinkSync(staleActivePort);
@@ -579,15 +579,6 @@ export async function launchHostBrowser(options: LaunchHostBrowserOptions): Prom
   } catch {
     // Ignore best-effort cleanup
   }
-
-  const args = buildHostBrowserLaunchArgs({
-    profileDir: options.profileDir,
-    egressBrowserPort: options.egressBrowserPort,
-    width: options.width,
-    height: options.height,
-    deviceScaleFactor: options.deviceScaleFactor,
-    extraArgs: options.extraArgs,
-  });
 
   const child = spawn(binary.path, args, {
     env: buildSanitizedBrowserEnv(env),
@@ -615,7 +606,6 @@ export async function launchHostBrowser(options: LaunchHostBrowserOptions): Prom
     exitListeners.clear();
   });
 
-  const startupTimeoutMs = Math.max(2_000, Math.min(60_000, options.startupTimeoutMs ?? 15_000));
   const recentStderr: string[] = [];
 
   const discovered = await new Promise<{ wsUrl: string; debugPort: number }>((resolve, reject) => {
@@ -689,7 +679,7 @@ export async function launchHostBrowser(options: LaunchHostBrowserOptions): Prom
 
     const pollTimer = setInterval(() => {
       if (settled) return;
-      const fromFile = readDevToolsActivePort(options.profileDir);
+      const fromFile = readDevToolsActivePort(profileDir);
       if (fromFile) {
         finishOk(fromFile);
       }
@@ -725,7 +715,7 @@ export async function launchHostBrowser(options: LaunchHostBrowserOptions): Prom
     pid,
     wsUrl: discovered.wsUrl,
     debugPort: discovered.debugPort,
-    profileDir: options.profileDir,
+    profileDir,
     process: child,
     isAlive: () => alive && child.exitCode === null && child.signalCode === null,
     stop,
@@ -740,4 +730,66 @@ export async function launchHostBrowser(options: LaunchHostBrowserOptions): Prom
       };
     },
   };
+}
+
+/**
+ * Spawn an isolated headless Chromium-family browser instance routed exclusively
+ * through `HostEgressProxy`'s loopback browser listener and return its CDP endpoint.
+ */
+export async function launchHostBrowser(options: LaunchHostBrowserOptions): Promise<LaunchedHostBrowser> {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const binary = options.binary ?? detectHostBrowser({ platform, env });
+  if (!binary) {
+    throw new Error(
+      isHostBrowserDisabled(env)
+        ? 'Host browser is disabled via HI0_HOST_BROWSER'
+        : 'No supported Chromium-family host browser binary found',
+    );
+  }
+
+  mkdirSync(options.profileDir, { recursive: true, mode: 0o700 });
+  const startupTimeoutMs = Math.max(2_000, Math.min(60_000, options.startupTimeoutMs ?? 15_000));
+
+  const args = buildHostBrowserLaunchArgs({
+    profileDir: options.profileDir,
+    egressBrowserPort: options.egressBrowserPort,
+    width: options.width,
+    height: options.height,
+    deviceScaleFactor: options.deviceScaleFactor,
+    extraArgs: options.extraArgs,
+  });
+
+  try {
+    return await spawnAndDiscoverHostBrowser(binary, args, {
+      profileDir: options.profileDir,
+      platform,
+      env,
+      startupTimeoutMs,
+    });
+  } catch (err) {
+    // On headless Windows VMs / RDP sessions without hardware ANGLE/D3D11, Edge/Chrome can
+    // exit immediately on GPU process init. Retry once with --disable-gpu before failing over.
+    const canRetrySoftwareGpu =
+      platform === 'win32' &&
+      !args.includes('--disable-gpu') &&
+      /exited before CDP became ready/i.test(err instanceof Error ? err.message : String(err));
+    if (!canRetrySoftwareGpu) {
+      throw err;
+    }
+    const fallbackArgs = buildHostBrowserLaunchArgs({
+      profileDir: options.profileDir,
+      egressBrowserPort: options.egressBrowserPort,
+      width: options.width,
+      height: options.height,
+      deviceScaleFactor: options.deviceScaleFactor,
+      extraArgs: [...(options.extraArgs ?? []), '--disable-gpu'],
+    });
+    return await spawnAndDiscoverHostBrowser(binary, fallbackArgs, {
+      profileDir: options.profileDir,
+      platform,
+      env,
+      startupTimeoutMs,
+    });
+  }
 }

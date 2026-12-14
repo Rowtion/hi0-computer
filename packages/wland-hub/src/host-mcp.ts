@@ -418,6 +418,8 @@ interface HostMcpClientDef {
   altJsonKeyPaths?: readonly (readonly string[])[];
   openApps: readonly string[];
   winExecutables?: (home: string) => readonly string[];
+  /** Microsoft Store / MSIX package family prefixes under %LOCALAPPDATA%\Packages (e.g. OpenAI.ChatGPT-Desktop_). */
+  winStorePackagePrefixes?: readonly string[];
   resolveConfigPath: (home: string, checkExists: (p: string) => boolean) => string;
   detectPaths: (home: string) => readonly string[];
   buildJsonEntry?: (ctx: BuildEntryContext) => Record<string, unknown>;
@@ -483,12 +485,15 @@ const CLIENT_DEFS: readonly HostMcpClientDef[] = [
     transport: 'stdio',
     format: 'toml',
     openApps: ['ChatGPT', 'Codex', 'iTerm', 'Terminal'],
-    winExecutables: (home) =>
-      winProgramPaths(home, [
+    winExecutables: (home) => [
+      ...winProgramPaths(home, [
         'OpenAI\\ChatGPT\\ChatGPT.exe',
         'ChatGPT\\ChatGPT.exe',
         'Codex\\Codex.exe',
       ]),
+      join(getLocalAppDataDir(home), 'Microsoft', 'WindowsApps', 'ChatGPT.exe'),
+    ],
+    winStorePackagePrefixes: ['OpenAI.ChatGPT-Desktop_'],
     resolveConfigPath: (home) => join(home, '.codex', 'config.toml'),
     detectPaths: (home) => [
       join(home, '.codex'),
@@ -501,6 +506,7 @@ const CLIENT_DEFS: readonly HostMcpClientDef[] = [
         'ChatGPT\\ChatGPT.exe',
         'Codex\\Codex.exe',
       ]),
+      join(getLocalAppDataDir(home), 'Microsoft', 'WindowsApps', 'ChatGPT.exe'),
       ...winCliPaths(home, 'codex'),
     ],
     buildManualCommand: (ctx) =>
@@ -924,6 +930,39 @@ export function getHostMcpWinExecutables(id: HostMcpClientId, homeDir?: string):
   return def.winExecutables(homeDir ?? homedir());
 }
 
+export function getHostMcpWinStorePackagePrefixes(id: HostMcpClientId): readonly string[] {
+  return CLIENT_DEF_MAP.get(id)?.winStorePackagePrefixes ?? [];
+}
+
+/**
+ * Detect Microsoft Store / MSIX desktop installs (e.g. `OpenAI.ChatGPT-Desktop_<publisherId>`)
+ * via `%LOCALAPPDATA%\Packages` without requiring elevated read access to `WindowsApps`.
+ */
+export function findWinStorePackageFamilyName(
+  homeDir: string,
+  prefixes: readonly string[],
+  checkExists: (p: string) => boolean = existsSync,
+): string | null {
+  if (prefixes.length === 0) return null;
+  const packagesDir = join(getLocalAppDataDir(homeDir), 'Packages');
+  if (!checkExists(packagesDir)) return null;
+  const lowerPrefixes = prefixes.map((p) => p.toLowerCase());
+  try {
+    for (const entry of readdirSync(packagesDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const lower = entry.name.toLowerCase();
+      if (lowerPrefixes.some((prefix) => lower.startsWith(prefix))) {
+        if (checkExists(join(packagesDir, entry.name))) {
+          return entry.name;
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable Packages directory
+  }
+  return null;
+}
+
 export class HostMcpRegistry {
   private readonly home: string;
   private readonly hubUrl: string;
@@ -968,7 +1007,14 @@ export class HostMcpRegistry {
   private isDetected(id: HostMcpClientId): boolean {
     const cfg = this.configPathFor(id);
     if (this.checkExists(cfg)) return true;
-    return this.defFor(id).detectPaths(this.home).some((p) => this.checkExists(p));
+    const def = this.defFor(id);
+    if (def.detectPaths(this.home).some((p) => this.checkExists(p))) return true;
+    if (def.winStorePackagePrefixes && def.winStorePackagePrefixes.length > 0) {
+      return Boolean(
+        findWinStorePackageFamilyName(this.home, def.winStorePackagePrefixes, this.checkExists),
+      );
+    }
+    return false;
   }
 
   private isConnected(id: HostMcpClientId): boolean {

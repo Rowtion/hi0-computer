@@ -69,38 +69,73 @@ pub fn pick_free_local_port() -> Option<u16> {
     listener.local_addr().ok().map(|addr| addr.port())
 }
 
-pub fn check_hub_status(port: u16) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HubStatusProbe {
+    pub needs_onboarding: bool,
+}
+
+pub fn is_first_run_uninitialized() -> bool {
+    !app_data_dir().join("space.json").exists()
+}
+
+pub fn parse_hub_status_probe(
+    body: &str,
+    expected_version: &str,
+    first_run_uninitialized: bool,
+) -> Option<HubStatusProbe> {
+    let json = serde_json::from_str::<serde_json::Value>(body.trim()).ok()?;
+    if json.get("ok").and_then(|v| v.as_bool()) != Some(true) || json.get("control").is_none() {
+        return None;
+    }
+    // Never reuse a stale Hub left over from a previous Hi0 version after an in-place upgrade
+    match json.get("appVersion").and_then(|v| v.as_str()) {
+        Some(ver) if ver == expected_version => {}
+        _ => return None,
+    }
+    let mut needs_onboarding = first_run_uninitialized;
+    if !needs_onboarding {
+        if let Some(bootstrap) = json.get("bootstrap").and_then(|v| v.as_object()) {
+            let ready = bootstrap.get("ready").and_then(|v| v.as_bool()).unwrap_or(true);
+            if !ready {
+                let phase = bootstrap
+                    .get("phase")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(
+                    phase.as_str(),
+                    "need_container_cli" | "downloading" | "verifying" | "importing" | "error"
+                ) {
+                    needs_onboarding = true;
+                }
+            }
+        }
+    }
+    Some(HubStatusProbe { needs_onboarding })
+}
+
+pub fn probe_hub_status(port: u16) -> Option<HubStatusProbe> {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(900)) else {
-        return false;
-    };
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(900)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(900)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(900)));
     let req = format!(
         "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     );
     if stream.write_all(req.as_bytes()).is_err() {
-        return false;
+        return None;
     }
     let mut response = String::new();
     let _ = stream.read_to_string(&mut response);
     if !response.starts_with("HTTP/1.1 200") && !response.starts_with("HTTP/1.0 200") {
-        return false;
+        return None;
     }
-    let Some((_, body)) = response.split_once("\r\n\r\n") else {
-        return false;
-    };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
-        return false;
-    };
-    if json.get("ok").and_then(|v| v.as_bool()) != Some(true) || json.get("control").is_none() {
-        return false;
-    }
-    // Never reuse a stale Hub left over from a previous Hi0 version after an in-place upgrade
-    match json.get("appVersion").and_then(|v| v.as_str()) {
-        Some(ver) => ver == env!("CARGO_PKG_VERSION"),
-        None => false,
-    }
+    let (_, body) = response.split_once("\r\n\r\n")?;
+    parse_hub_status_probe(
+        body,
+        env!("CARGO_PKG_VERSION"),
+        is_first_run_uninitialized(),
+    )
 }
 
 fn find_on_path(bin_name: &str) -> Option<PathBuf> {

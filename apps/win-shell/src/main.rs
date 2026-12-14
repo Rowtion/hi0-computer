@@ -20,7 +20,7 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::WindowBuilder;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon as TrayIconImage, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use wry::{WebContext, WebViewBuilder};
 
 #[cfg(windows)]
@@ -28,8 +28,9 @@ use tao::platform::windows::WindowExtWindows;
 
 use crate::i18n::ShellStrings;
 use crate::runtime::{
-    check_hub_status, is_local_port_available, log_shell, open_logs_folder, open_url_in_browser,
-    pick_free_local_port, resolve_runtime_paths, spawn_hub_process, webview_data_dir,
+    is_local_port_available, log_shell, open_logs_folder, open_url_in_browser,
+    pick_free_local_port, probe_hub_status, resolve_runtime_paths, spawn_hub_process,
+    webview_data_dir,
 };
 #[cfg(windows)]
 use crate::win32::{apply_window_chrome, set_window_dark_mode};
@@ -44,12 +45,22 @@ const TRAY_ICON_PNG: &[u8] = include_bytes!("../resources/tray-icon.png");
 
 #[derive(Debug)]
 enum UserEvent {
-    LoadHubUrl(String),
+    HubReady { url: String, needs_onboarding: bool },
     ShowStartupError { title: String, detail: String },
     ResolvePickFolder { id: String, path: Option<String> },
     Ipc(IpcMessage),
     TrayMenu(String),
     TrayClick,
+}
+
+fn should_force_show_window(cli_args: &[String], env_show: Option<&str>) -> bool {
+    if cli_args.iter().any(|a| a == "--show-window") {
+        return true;
+    }
+    matches!(
+        env_show.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true")
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -375,7 +386,24 @@ fn kick_hub_bootstrap(
             guard.port
         };
 
-        if !check_hub_status(port) {
+        if let Some(probe) = probe_hub_status(port) {
+            {
+                let mut guard = hub_state.lock().unwrap();
+                guard.loaded = true;
+            }
+            let url = format!("http://127.0.0.1:{port}");
+            log_shell(&format!(
+                "hub ready url={url} needs_onboarding={}",
+                probe.needs_onboarding
+            ));
+            let _ = proxy.send_event(UserEvent::HubReady {
+                url,
+                needs_onboarding: probe.needs_onboarding,
+            });
+            return;
+        }
+
+        if true {
             if !is_local_port_available(port) {
                 if let Some(free) = pick_free_local_port() {
                     log_shell(&format!(
@@ -443,14 +471,20 @@ fn kick_hub_bootstrap(
             if terminating.load(Ordering::SeqCst) {
                 return;
             }
-            if check_hub_status(port) {
+            if let Some(probe) = probe_hub_status(port) {
                 {
                     let mut guard = hub_state.lock().unwrap();
                     guard.loaded = true;
                 }
                 let url = format!("http://127.0.0.1:{port}");
-                log_shell(&format!("loading hubURL={url}"));
-                let _ = proxy.send_event(UserEvent::LoadHubUrl(url));
+                log_shell(&format!(
+                    "hub ready url={url} needs_onboarding={}",
+                    probe.needs_onboarding
+                ));
+                let _ = proxy.send_event(UserEvent::HubReady {
+                    url,
+                    needs_onboarding: probe.needs_onboarding,
+                });
                 return;
             }
             thread::sleep(Duration::from_millis(150));
@@ -531,11 +565,20 @@ fn main() {
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         let _ = menu_proxy.send_event(UserEvent::TrayMenu(event.id.0));
     }));
+    let force_show_window =
+        should_force_show_window(&cli_args, env::var("HI0_SHOW_WINDOW").ok().as_deref());
+
     let tray_proxy = proxy.clone();
-    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-        if let TrayIconEvent::DoubleClick { .. } = event {
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        }
+        | TrayIconEvent::DoubleClick { .. } => {
             let _ = tray_proxy.send_event(UserEvent::TrayClick);
         }
+        _ => {}
     }));
 
     let window = WindowBuilder::new()
@@ -544,6 +587,7 @@ fn main() {
         .with_min_inner_size(LogicalSize::new(960.0, 640.0))
         .with_decorations(false)
         .with_resizable(true)
+        .with_visible(force_show_window)
         .build(&event_loop)
         .expect("failed to create Hi0 main window");
 
@@ -631,7 +675,16 @@ fn main() {
     // Build native Windows system tray menu
     let s = ShellStrings::for_locale(initial_locale);
     let tray_menu = Menu::new();
-    let item_toggle = MenuItem::with_id("toggle", s.hide_window, true, None);
+    let item_toggle = MenuItem::with_id(
+        "toggle",
+        if force_show_window {
+            s.hide_window
+        } else {
+            s.open_space
+        },
+        true,
+        None,
+    );
     let item_runtime = MenuItem::with_id("runtime", s.runtime_starting, false, None);
     let item_browser = MenuItem::with_id("browser", s.open_in_browser, true, None);
     let item_logs = MenuItem::with_id("logs", s.open_logs, true, None);
@@ -662,7 +715,9 @@ fn main() {
         Arc::clone(&terminating),
     );
 
-    let mut is_window_visible = true;
+    let mut is_window_visible = force_show_window;
+    let mut webview_loaded_hub = false;
+    let mut hub_url: Option<String> = None;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -672,24 +727,66 @@ fn main() {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                // Hide to system tray on window close (mirrors macOS app behavior)
+                // Hide to system tray and release hidden WebView2 display stream (mirrors macOS app behavior)
                 window.set_visible(false);
                 is_window_visible = false;
+                if webview_loaded_hub {
+                    webview_loaded_hub = false;
+                    let _ = webview.load_url("about:blank");
+                }
                 let loc = *locale_ref.lock().unwrap();
                 item_toggle.set_text(ShellStrings::for_locale(loc).open_space);
             }
+            Event::WindowEvent {
+                event: WindowEvent::Focused(true),
+                ..
+            } => {
+                // Handles second-instance Win32 ShowWindow wake-ups when hidden in the tray
+                if !is_window_visible {
+                    is_window_visible = true;
+                    let loc = *locale_ref.lock().unwrap();
+                    item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
+                }
+                if !webview_loaded_hub {
+                    if let Some(ref url) = hub_url {
+                        webview_loaded_hub = true;
+                        let _ = webview.load_url(url);
+                    }
+                }
+            }
             Event::UserEvent(user_event) => match user_event {
-                UserEvent::LoadHubUrl(url) => {
-                    let _ = webview.load_url(&url);
+                UserEvent::HubReady {
+                    url,
+                    needs_onboarding,
+                } => {
+                    hub_url = Some(url.clone());
                     let loc = *locale_ref.lock().unwrap();
                     let s = ShellStrings::for_locale(loc);
                     let port = hub_state.lock().unwrap().port;
                     item_runtime.set_text(format!("{} · :{port}", s.runtime_running));
+                    if is_window_visible || needs_onboarding || force_show_window {
+                        webview_loaded_hub = true;
+                        let _ = webview.load_url(&url);
+                        if !is_window_visible {
+                            window.set_minimized(false);
+                            window.set_visible(true);
+                            window.set_focus();
+                            is_window_visible = true;
+                            item_toggle.set_text(s.hide_window);
+                        }
+                    }
                 }
                 UserEvent::ShowStartupError { title, detail } => {
                     hub_state.lock().unwrap().loaded = false;
+                    webview_loaded_hub = false;
+                    hub_url = None;
                     let loc = *locale_ref.lock().unwrap();
                     let _ = webview.load_html(&startup_error_html(loc, &title, &detail));
+                    window.set_minimized(false);
+                    window.set_visible(true);
+                    window.set_focus();
+                    is_window_visible = true;
+                    item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
                 }
                 UserEvent::ResolvePickFolder { id, path } => {
                     let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".to_string());
@@ -715,6 +812,10 @@ fn main() {
                     IpcMessage::Close => {
                         window.set_visible(false);
                         is_window_visible = false;
+                        if webview_loaded_hub {
+                            webview_loaded_hub = false;
+                            let _ = webview.load_url("about:blank");
+                        }
                         let loc = *locale_ref.lock().unwrap();
                         item_toggle.set_text(ShellStrings::for_locale(loc).open_space);
                     }
@@ -769,6 +870,8 @@ fn main() {
                     }
                     IpcMessage::Retry => {
                         hub_state.lock().unwrap().loaded = false;
+                        webview_loaded_hub = false;
+                        hub_url = None;
                         let loc = *locale_ref.lock().unwrap();
                         let _ = webview.load_html(&boot_html(loc));
                         kick_hub_bootstrap(
@@ -794,25 +897,45 @@ fn main() {
                     }
                 },
                 UserEvent::TrayClick => {
+                    let loc = *locale_ref.lock().unwrap();
+                    if !webview_loaded_hub {
+                        if let Some(ref url) = hub_url {
+                            webview_loaded_hub = true;
+                            let _ = webview.load_url(url);
+                        } else {
+                            let _ = webview.load_html(&boot_html(loc));
+                        }
+                    }
                     window.set_minimized(false);
                     window.set_visible(true);
                     window.set_focus();
                     is_window_visible = true;
-                    let loc = *locale_ref.lock().unwrap();
                     item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
                 }
                 UserEvent::TrayMenu(id) => match id.as_str() {
                     "toggle" => {
+                        let loc = *locale_ref.lock().unwrap();
                         if is_window_visible {
                             window.set_visible(false);
                             is_window_visible = false;
+                            if webview_loaded_hub {
+                                webview_loaded_hub = false;
+                                let _ = webview.load_url("about:blank");
+                            }
                         } else {
+                            if !webview_loaded_hub {
+                                if let Some(ref url) = hub_url {
+                                    webview_loaded_hub = true;
+                                    let _ = webview.load_url(url);
+                                } else {
+                                    let _ = webview.load_html(&boot_html(loc));
+                                }
+                            }
                             window.set_minimized(false);
                             window.set_visible(true);
                             window.set_focus();
                             is_window_visible = true;
                         }
-                        let loc = *locale_ref.lock().unwrap();
                         let s = ShellStrings::for_locale(loc);
                         item_toggle.set_text(if is_window_visible {
                             s.hide_window
@@ -833,7 +956,10 @@ fn main() {
                             (g.loaded, g.port)
                         };
                         if loaded {
-                            let _ = webview.load_url(&format!("http://127.0.0.1:{port}"));
+                            let target = format!("http://127.0.0.1:{port}");
+                            hub_url = Some(target.clone());
+                            webview_loaded_hub = true;
+                            let _ = webview.load_url(&target);
                         } else {
                             kick_hub_bootstrap(
                                 proxy.clone(),
@@ -864,9 +990,56 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        boot_html, classify_main_frame_navigation, is_trusted_ipc_sender_uri, startup_error_html,
-        MainFrameNavPolicy,
+        boot_html, classify_main_frame_navigation, is_trusted_ipc_sender_uri,
+        should_force_show_window, startup_error_html, MainFrameNavPolicy,
     };
+    use crate::runtime::{parse_hub_status_probe, HubStatusProbe};
+
+    #[test]
+    fn quiet_tray_startup_matches_macos_and_opens_on_first_run_or_explicit_flag() {
+        assert!(!should_force_show_window(&["Hi0.exe".into()], None));
+        assert!(should_force_show_window(
+            &["Hi0.exe".into(), "--show-window".into()],
+            None
+        ));
+        assert!(should_force_show_window(&["Hi0.exe".into()], Some("1")));
+        assert!(should_force_show_window(&["Hi0.exe".into()], Some("TRUE")));
+        assert!(!should_force_show_window(&["Hi0.exe".into()], Some("0")));
+
+        // Ready + initialized -> stay quiet in tray
+        let steady = r#"{"ok":true,"appVersion":"0.2.2","control":{"state":"AGENT_CONTROL"},"bootstrap":{"ready":true,"phase":"ready"}}"#;
+        assert_eq!(
+            parse_hub_status_probe(steady, "0.2.2", false),
+            Some(HubStatusProbe {
+                needs_onboarding: false
+            })
+        );
+        // Transient checking phase after initialized -> stay quiet in tray
+        let checking = r#"{"ok":true,"appVersion":"0.2.2","control":{"state":"AGENT_CONTROL"},"bootstrap":{"ready":false,"phase":"starting_vm"}}"#;
+        assert_eq!(
+            parse_hub_status_probe(checking, "0.2.2", false),
+            Some(HubStatusProbe {
+                needs_onboarding: false
+            })
+        );
+        // First-run uninitialized (no space.json yet) -> auto-show onboarding window
+        assert_eq!(
+            parse_hub_status_probe(checking, "0.2.2", true),
+            Some(HubStatusProbe {
+                needs_onboarding: true
+            })
+        );
+        // Missing WSL 2 / downloading / error -> auto-show onboarding window
+        let need_wsl = r#"{"ok":true,"appVersion":"0.2.2","control":{"state":"AGENT_CONTROL"},"bootstrap":{"ready":false,"phase":"need_container_cli"}}"#;
+        assert_eq!(
+            parse_hub_status_probe(need_wsl, "0.2.2", false),
+            Some(HubStatusProbe {
+                needs_onboarding: true
+            })
+        );
+        // Version mismatch -> reject stale Hub from previous version
+        assert_eq!(parse_hub_status_probe(steady, "0.2.3", false), None);
+    }
 
     #[test]
     fn enforces_webview2_ipc_origin_and_subframe_path_isolation() {
