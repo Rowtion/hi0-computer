@@ -247,6 +247,9 @@ test('buildHostBrowserLaunchArgs enforces all security & anti-telemetry flags an
     '--disable-background-networking',
     '--disable-component-update',
     '--disable-component-extensions-with-background-pages',
+    '--disable-updater-scheduler',
+    '--no-service-autorun',
+    '--disable-default-apps',
     '--disable-domain-reliability',
     '--disable-sync',
     '--disable-extensions',
@@ -254,6 +257,11 @@ test('buildHostBrowserLaunchArgs enforces all security & anti-telemetry flags an
     `--disable-features=${HOST_BROWSER_DISABLED_FEATURES}`,
     '--window-size=1280,800',
   ];
+
+  assert.ok(
+    HOST_BROWSER_DISABLED_FEATURES.split(',').includes('MacAppCodeSignClone'),
+    'HOST_BROWSER_DISABLED_FEATURES must disable MacAppCodeSignClone on macOS',
+  );
 
   for (const flag of expectedRequired) {
     assert.ok(args.includes(flag), `Missing required launch flag: ${flag}`);

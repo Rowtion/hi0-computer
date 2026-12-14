@@ -63,6 +63,8 @@ export const HOST_BROWSER_DISABLED_FEATURES = [
   'CertificateTransparencyComponentUpdater',
   'InterestFeedContentSuggestions',
   'AutofillServerCommunication',
+  // Prevent macOS Chromium from cloning /Applications/*.app into temp bundles on boot
+  'MacAppCodeSignClone',
 ].join(',');
 
 const DEVTOOLS_LISTENING_RE = /DevTools listening on (ws:\/\/127\.0\.0\.1:(\d+)\/devtools\/browser\/[^\s]+)/;
@@ -357,6 +359,12 @@ export function buildHostBrowserLaunchArgs(options: HostBrowserLaunchArgsOptions
     '--disable-background-networking',
     '--disable-component-update',
     '--disable-component-extensions-with-background-pages',
+    // Prevent Chromium's 19s SchedulePeriodicTasks from spawning GoogleUpdater (--wake-all),
+    // which otherwise bypasses HostEgressProxy and triggers macOS TCC App Management alerts
+    // ("Hi0 was prevented from modifying apps on your Mac").
+    '--disable-updater-scheduler',
+    '--no-service-autorun',
+    '--disable-default-apps',
     '--disable-domain-reliability',
     '--disable-sync',
     '--disable-extensions',
