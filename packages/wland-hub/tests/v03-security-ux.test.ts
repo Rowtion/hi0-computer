@@ -569,8 +569,17 @@ test('P0-3 + D3: Docker Relay stamps hi0.managed=true, filters lists, blocks non
   }
 });
 
-test('D4=A & D5=B: DockerVmDriver omits SYS_ADMIN and /dev/fuse; vm-driver uses guiuser + host root exec with zero guest sudo', () => {
+test('D4=A & D5=B: DockerVmDriver omits SYS_ADMIN and /dev/fuse; vm-driver uses guiuser + host root exec with zero guest sudo and delegates webapp/local-service uninstall to launcher', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-v03-driver-'));
+  const launcherRequests: Array<{ method: string; url: string }> = [];
+  const fakeLauncher = createHttpServer((req, res) => {
+    launcherRequests.push({ method: req.method ?? '', url: req.url ?? '' });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, uninstalled: 'marimo' }));
+  });
+  await new Promise<void>((r) => fakeLauncher.listen(0, '127.0.0.1', () => r()));
+  const fakeLauncherPort = (fakeLauncher.address() as AddressInfo).port;
+  const cliCalls: string[][] = [];
   try {
     const driver = new DockerVmDriver({
       vmName: 'hi0-test-vm',
@@ -578,13 +587,26 @@ test('D4=A & D5=B: DockerVmDriver omits SYS_ADMIN and /dev/fuse; vm-driver uses 
       profileDir: join(tmpDir, 'profile'),
       appsDir: join(tmpDir, 'apps'),
       displayPort: 48080,
-      launcherPort: 48081,
+      launcherPort: fakeLauncherPort,
+      execCli: async (args) => {
+        cliCalls.push(args);
+        return '';
+      },
     });
     const args = driver.buildContainerRunArgs();
     assert.equal(args.includes('SYS_ADMIN'), false);
     assert.equal(args.includes('/dev/fuse'), false);
     assert.equal(args.includes('--device'), false);
     assert.equal(args.includes('NET_ADMIN'), true);
+
+    // Unprivileged local-service (`marimo`) delegates uninstall to guest launcher DELETE /apps/uninstall
+    const marimoRes = await driver.uninstallApp('marimo');
+    assert.equal(marimoRes.ok, true);
+    assert.equal(
+      launcherRequests.some((r) => r.method === 'DELETE' && r.url === '/apps/uninstall?id=marimo'),
+      true,
+    );
+    assert.equal(cliCalls.length, 0);
 
     // Verify vm-driver.ts coerces legacy shelluser -> guiuser, uses 0o755 dirs, and uses host root exec (no guest sudo)
     const vmDriverSrc = readFileSync(fileURLToPath(new URL('../src/vm-driver.ts', import.meta.url)), 'utf8');
@@ -595,6 +617,8 @@ test('D4=A & D5=B: DockerVmDriver omits SYS_ADMIN and /dev/fuse; vm-driver uses 
     assert.equal(vmDriverSrc.includes('sudo -n'), false);
     assert.equal(vmDriverSrc.includes('sudo /usr/local/bin/hi0-'), false);
   } finally {
+    fakeLauncher.closeAllConnections?.();
+    await new Promise<void>((r) => fakeLauncher.close(() => r()));
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });

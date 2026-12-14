@@ -159,7 +159,7 @@ interface DispatcherRunState {
 
 /**
  * Stateless persistent guest Code Mode dispatcher.
- * Reuses a single lightweight `shelluser` stdio channel across `hi0_execute` calls to eliminate
+ * Reuses a single lightweight `guiuser` stdio channel across `hi0_execute` calls to eliminate
  * 200-600ms `container exec` / `wsl.exe` + Python supervisor cold start on every invocation,
  * while ALWAYS spawning a fresh isolated OS child process per run (zero state pollution).
  */

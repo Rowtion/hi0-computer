@@ -440,7 +440,7 @@ const RAW_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] = [
   {
     name: 'shell_exec',
     description:
-      'Run an isolated /bin/bash -lc command as shelluser inside /workspace or linked host folders (/projects/<name>) (physically isolated from guiuser GUI/CDP). Supports long-running background jobs via background=true and jobAction=status|log|cancel|list. Use `hi0-app install <pkg1> [pkg2 ...]` to batch-install APT packages without sudo password (or pass a .deb/.tar.gz/.zip/.AppImage), and `hi0-app register` to add apps to Hi0 Launcher. Pure Wayland ARM64 policy (no XWayland): do NOT install X11-only GUI apps (e.g. Blender GUI, ONLYOFFICE Desktop, WeChat/DingTalk native, Krita, VLC 3, JetBrains Swing, WPS, Bruno, RStudio, Xmind) — prefer Chromium browser tabs, verified Store apps (hi0://store/catalog), Wayland-native GUI apps, or headless CLI.',
+      'Run a /bin/bash -lc command as unprivileged guiuser inside /workspace, auto-mounted harness roots (/host/<name>), or linked host folders (/projects/<name>). Supports long-running background jobs via background=true and jobAction=status|log|cancel|list. System package/app installs are host-mediated via Store/API (no in-container sudo), and `hi0-app register` adds custom apps to Hi0 Launcher. Pure Wayland ARM64 policy (no XWayland): do NOT install X11-only GUI apps (e.g. Blender GUI, ONLYOFFICE Desktop, WeChat/DingTalk native, Krita, VLC 3, JetBrains Swing, WPS, Bruno, RStudio, Xmind) — prefer Host GPU Browser tabs, verified Store apps (hi0://store/catalog), Wayland-native GUI apps, or headless CLI.',
     inputSchema: {
       type: 'object',
       properties: {

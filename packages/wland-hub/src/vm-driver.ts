@@ -1231,6 +1231,36 @@ export abstract class BaseHttpGuestVmDriver {
       return { ok: false, error: `Invalid app id: ${cleanId}` };
     }
     const storeItem = STORE_CATALOG.find((item) => item.appId === cleanId || item.id === cleanId);
+    const resolvedKind = (storeItem?.kind || '').trim().toLowerCase();
+
+    // Unprivileged uninstalls (webapp manifest & user-space pip tools like marimo/jupyterlab)
+    // stay on guest launcher HTTP (`DELETE /apps/uninstall?id=...`).
+    if (
+      resolvedKind === 'webapp' ||
+      resolvedKind === 'local-service' ||
+      cleanId === 'marimo' ||
+      cleanId === 'jupyterlab'
+    ) {
+      try {
+        const res = await fetch(
+          `http://127.0.0.1:${this.launcherPort}/apps/uninstall?id=${encodeURIComponent(cleanId)}`,
+          {
+            method: 'DELETE',
+            headers: this.launcherHeaders(),
+            signal: AbortSignal.timeout(120_000),
+          },
+        );
+        return (await res.json()) as {
+          ok: boolean;
+          uninstalled?: string;
+          apps?: GuestAppInfo[];
+          error?: string;
+        };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
     const mode = storeItem?.kind === 'tarball' ? 'tarball' : 'apt';
     const target = mode === 'tarball' ? cleanId : (storeItem?.pkg || cleanId).trim();
 

@@ -606,7 +606,7 @@ export { hi0 };
 `;
 
 /**
- * Stateless persistent guest dispatcher (`shelluser` bare stdlib Python).
+ * Stateless persistent guest dispatcher (`guiuser` bare stdlib Python).
  * Keeps the container exec/wsl stdio channel open across hi0_execute calls to eliminate
  * 200-600ms shell spawn + supervisor startup latency, while ALWAYS spawning a brand-new
  * isolated OS child process per run (zero state pollution, zero fork deadlock risk).
