@@ -40,7 +40,7 @@ export function DynamicIslandConnectView({
   onClose,
   onAgentChanged,
 }: DynamicIslandConnectViewProps) {
-  const { t, locale } = useI18n();
+  const { t, tp, locale } = useI18n();
 
   const [localClients, setLocalClients] = useState<HostMcpClientStatus[]>(clients);
   const [localCustomUsers, setLocalCustomUsers] = useState<IslandCustomAgentUser[]>(customUsers);
@@ -191,12 +191,36 @@ export function DynamicIslandConnectView({
   async function handleCreateCustom(ev: FormEvent) {
     ev.preventDefault();
     if (creatingCustom) return;
-    const targetName =
-      customName.trim() ||
-      pickDefaultCustomAgentName(localCustomUsers.map((u) => u.displayName));
     setCreatingCustom(true);
     setCustomError(null);
     try {
+      // When viewing an existing custom agent, rotate its token & regenerate its prompt instead of creating a duplicate.
+      if (activeCustomUserId) {
+        const rotateRes = await fetch(
+          `/api/users/${encodeURIComponent(activeCustomUserId)}/rotate-token`,
+          { method: 'POST' },
+        );
+        const rotateData = (await rotateRes.json().catch(() => ({ ok: false }))) as {
+          ok?: boolean;
+          token?: string;
+          error?: string;
+        };
+        if (!rotateRes.ok || !rotateData.ok || !rotateData.token) {
+          setCustomError(rotateData.error || t('drawer.connect.error'));
+          return;
+        }
+        const prompt = buildCustomAgentConnectPrompt({ token: rotateData.token, locale });
+        setCustomSnippet(prompt);
+        void navigator.clipboard?.writeText(prompt).catch(() => null);
+        setCopiedJson(true);
+        window.setTimeout(() => setCopiedJson(false), 1800);
+        onAgentChanged?.();
+        return;
+      }
+
+      const targetName =
+        customName.trim() ||
+        pickDefaultCustomAgentName(localCustomUsers.map((u) => u.displayName));
       const res = await fetch('/api/users', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -320,8 +344,8 @@ export function DynamicIslandConnectView({
             aria-label={t('drawer.connect.customPlaceholder')}
             placeholder={t('drawer.connect.customPlaceholder')}
             value={customName}
-            disabled={creatingCustom}
-            autoFocus
+            disabled={creatingCustom || Boolean(activeCustomUserId)}
+            autoFocus={!activeCustomUserId}
             onChange={(ev) => setCustomName(ev.target.value)}
           />
           <button
@@ -330,7 +354,11 @@ export function DynamicIslandConnectView({
             disabled={creatingCustom}
           >
             {creatingCustom ? <LoaderCircle size={13} className="hi0-di-spin-icon" /> : null}
-            <span>{t('drawer.connect.customCreate')}</span>
+            <span>
+              {activeCustomUserId
+                ? t('drawer.connect.customRegenerate')
+                : t('drawer.connect.customCreate')}
+            </span>
           </button>
         </form>
 
@@ -391,7 +419,7 @@ export function DynamicIslandConnectView({
           />
           <span>
             {connectedCount > 0
-              ? t('drawer.connect.tagConnected', { count: connectedCount })
+              ? tp('drawer.connect.tagConnected', connectedCount)
               : t('drawer.state.unconnected')}
           </span>
         </span>
@@ -434,7 +462,7 @@ export function DynamicIslandConnectView({
       <h2 className="hi0-di-connect__title">{t('drawer.connect.title')}</h2>
       <p className="hi0-di-connect__sub">
         {detectedClients.length > 0
-          ? t('drawer.connect.subDetected', { count: detectedClients.length })
+          ? tp('drawer.connect.subDetected', detectedClients.length)
           : t('drawer.connect.subEmpty')}
       </p>
 

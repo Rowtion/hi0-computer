@@ -2,7 +2,7 @@ import { AlertTriangle, Check, Copy, Loader2, Trash2 } from 'lucide-react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useState } from 'react';
 import { useI18n } from '../i18n';
-import { ArcButton } from '../ui/arc';
+import { Button } from '../ui';
 
 interface UninstallPlanResponse {
   ok: boolean;
@@ -54,7 +54,7 @@ export interface UninstallSectionProps {
 }
 
 export function UninstallSection({ disabled = false, onUninstalled }: UninstallSectionProps) {
-  const { t } = useI18n();
+  const { t, tp } = useI18n();
   const reducedMotion = useReducedMotion();
 
   const [open, setOpen] = useState(false);
@@ -167,7 +167,7 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
             ? plan.connectedMcpClients.map((c) => c.name).join(', ')
             : null,
           plan.installedSkillDirs.length > 0
-            ? `${plan.installedSkillDirs.length} skill`
+            ? tp('settings.general.uninstallSkills', plan.installedSkillDirs.length)
             : null,
         ]
           .filter(Boolean)
@@ -185,7 +185,7 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
     <>
       <div className="hi0-macset__row">
         <span className="hi0-macset__row-title">{t('settings.general.uninstallTitle')}</span>
-        <ArcButton
+        <Button
           size="sm"
           variant="danger"
           disabled={disabled || submitting}
@@ -193,7 +193,7 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
         >
           <Trash2 size={13} aria-hidden="true" />
           <span>{t('settings.general.uninstallButton')}</span>
-        </ArcButton>
+        </Button>
       </div>
 
       <AnimatePresence initial={false}>
@@ -376,15 +376,15 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
               ) : null}
 
               <div className="hi0-macset__inline-confirm-actions">
-                <ArcButton
+                <Button
                   size="sm"
                   variant="secondary"
                   disabled={submitting}
                   onClick={() => setOpen(false)}
                 >
                   {t('common.cancel')}
-                </ArcButton>
-                <ArcButton
+                </Button>
+                <Button
                   size="sm"
                   variant="danger"
                   loading={submitting}
@@ -397,7 +397,7 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
                       ? t('settings.general.uninstallRunning')
                       : t('settings.general.uninstallConfirmAction')}
                   </span>
-                </ArcButton>
+                </Button>
               </div>
             </div>
           </motion.div>

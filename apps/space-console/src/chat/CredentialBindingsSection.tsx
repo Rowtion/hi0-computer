@@ -33,7 +33,7 @@ export function CredentialBindingsSection({
   demoMode = false,
   onQuickAllowDomain,
 }: CredentialBindingsSectionProps) {
-  const { t } = useI18n();
+  const { t, tDynamic } = useI18n();
   const [violations, setViolations] = useState<EgressViolationDto[]>([]);
   const [bindings, setBindings] = useState<CredentialBindingDto[]>([]);
   const [envVar, setEnvVar] = useState('');
@@ -176,7 +176,9 @@ export function CredentialBindingsSection({
               <div key={v.id} className="hi0-macset__row" style={{ alignItems: 'center', gap: 8 }}>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: 1 }}>
                   <span className="hi0-macset__row-title hi0-macset__mono">{v.host}</span>
-                  <span className="hi0-macset__row-sub">{v.reason}</span>
+                  <span className="hi0-macset__row-sub">
+                    {tDynamic(`settings.network.reason.${v.reason}`, v.reason)}
+                  </span>
                 </div>
                 {v.reason === 'domain_not_allowlisted' && onQuickAllowDomain && !demoMode ? (
                   <Button

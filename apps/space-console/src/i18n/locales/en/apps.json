@@ -156,8 +156,10 @@
   "outputs.time.yesterday": "Yesterday",
   "outputs.time.earlier": "Earlier",
   "outputs.host.openFinder": "Open in Finder",
+  "outputs.host.openExplorer": "Open in File Explorer",
   "outputs.host.openFolder": "Open Folder",
   "outputs.host.revealFinder": "Reveal in Finder",
+  "outputs.host.revealExplorer": "Reveal in File Explorer",
   "outputs.host.revealFolder": "Show in Folder",
   "outputs.ownerFallback": "Agent",
   "outputs.copyPath": "Copy path",
@@ -174,6 +176,9 @@
   "quickLook.prevAria": "Previous file",
   "quickLook.nextAria": "Next file",
   "quickLook.loading": "Loading…",
+  "quickLook.emptyFile": "This file is empty",
+  "quickLook.loadFailed": "Couldn’t load file preview",
+  "quickLook.retry": "Retry",
   "quickLook.unsupported": "Preview unavailable for this file type",
   "quickLook.download": "Download",
   "quickLook.openTab": "Open tab",
@@ -204,5 +209,7 @@
   "activity.run.deliverables_one": "{{count}} file",
   "activity.run.deliverables_other": "{{count}} files",
   "activity.history.earlier": "Earlier",
-  "activity.openWindow": "Open Activity"
+  "activity.openWindow": "Open Activity",
+  "activity.defaultRunTitle": "Agent Run",
+  "activity.defaultAgentName": "Agent"
 }

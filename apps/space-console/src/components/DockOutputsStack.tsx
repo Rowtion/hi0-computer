@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { LiveWorkspaceOutput } from '../types/activity';
 import { useI18n } from '../i18n';
+import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import { Tooltip } from '../ui';
 import { MacScrollArea } from './MacScrollArea';
 import { RollingNumber } from '../agent-island';
@@ -46,7 +47,7 @@ function buildThumbUrl(item: LiveWorkspaceOutput): string {
   const target = resolveThumbTargetPath(item) ?? item.path;
   const isSvg = /\.svg$/i.test(target);
   const endpoint = isSvg ? '/api/space/file' : '/api/space/thumb';
-  return `${endpoint}?path=${encodeURIComponent(target)}&t=${Math.round(item.mtimeMs)}`;
+  return appendViewerTokenToUrl(`${endpoint}?path=${encodeURIComponent(target)}&t=${Math.round(item.mtimeMs)}`);
 }
 
 function OutputTypeIcon({ item }: { item: LiveWorkspaceOutput }) {

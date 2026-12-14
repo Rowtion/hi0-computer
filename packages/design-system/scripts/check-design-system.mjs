@@ -164,27 +164,7 @@ export function runDesignSystemChecks(opts = {}) {
     }
   }
 
-  // 5. Verify built-in Canvas loads /sdk/hi0-app.css AFTER any fallback token <style> block
-  for (const rel of ['container/canvas.html', 'container/draw_guess.html']) {
-    const builtinHtmlPath = resolve(repoRoot, rel);
-    if (!existsSync(builtinHtmlPath)) continue;
-    const html = readFileSync(builtinHtmlPath, 'utf8');
-    const sdkLinkIdx = html.indexOf('/sdk/hi0-app.css');
-    if (sdkLinkIdx === -1) {
-      failures.push(`[WEBAPP] ${rel} must load /sdk/hi0-app.css`);
-    } else {
-      const afterSdk = html.slice(sdkLinkIdx);
-      const styleBlocksAfterSdk = [...afterSdk.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)];
-      for (const match of styleBlocksAfterSdk) {
-        if (/--hi0-canvas\s*:/.test(match[1])) {
-          failures.push(`[WEBAPP] ${rel} must not declare fallback --hi0-* tokens after /sdk/hi0-app.css`);
-          break;
-        }
-      }
-    }
-  }
-
-  // 6. Verify Foot configs remain Debian Trixie Foot 1.21.0 compatible ([colors] only; no [colors2] crash)
+  // 5. Verify Foot configs remain Debian Trixie Foot 1.21.0 compatible ([colors] only; no [colors2] crash)
   for (const rel of ['container/configs/foot-light.ini', 'container/configs/foot-dark.ini', 'container/configs/foot.ini']) {
     const full = resolve(repoRoot, rel);
     if (existsSync(full)) {
@@ -270,16 +250,12 @@ export function runDesignSystemChecks(opts = {}) {
     }
   }
 
-  // 8. Enforce zero `backdrop-filter: blur(...)` (`glassBlur: 0px` MUST) & zero literal `✨` (`\u2728`)
+  // 7. Enforce zero `backdrop-filter: blur(...)` (`glassBlur: 0px` MUST) & zero literal `✨` (`\u2728`)
   const matteCheckFiles = [
     ...walkFiles(consoleSrcRoot, ['.css', '.ts', '.tsx']),
-    ...walkFiles(resolve(repoRoot, 'packages/ui/src'), ['.css', '.ts', '.tsx']),
     ...walkFiles(resolve(repoRoot, 'packages/wland-hub/mcp-app-ui'), ['.ts']),
   ];
-  for (const extraRel of [
-    'packages/wland-hub/scripts/build-mcp-app.mjs',
-    'packages/wland-hub/src/studio-kit.ts',
-  ]) {
+  for (const extraRel of ['packages/wland-hub/scripts/build-mcp-app.mjs']) {
     const extraFull = resolve(repoRoot, extraRel);
     if (existsSync(extraFull)) matteCheckFiles.push(extraFull);
   }

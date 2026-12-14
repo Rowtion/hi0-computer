@@ -17,6 +17,7 @@ import type { LiveWorkspaceOutput } from '../types/activity';
 import { openInFinder } from '../chat/space-types';
 import { useI18n } from '../i18n';
 import { detectClientHostOs } from '../lib/host-platform';
+import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import {
   ACTIVITY_IMAGE_EXTS,
   extOfName,
@@ -70,7 +71,7 @@ function resolveQuickLookKind(
 function buildQuickLookFileUrl(relPath: string, mtimeMs?: number, download = false): string {
   const qs = mtimeMs ? `&t=${Math.round(mtimeMs)}` : '';
   const dl = download ? '&download=1' : '';
-  return `/api/space/file?path=${encodeURIComponent(relPath)}${qs}${dl}`;
+  return appendViewerTokenToUrl(`/api/space/file?path=${encodeURIComponent(relPath)}${qs}${dl}`);
 }
 
 function readActiveDocumentTheme(): 'light' | 'dark' {
@@ -155,16 +156,27 @@ export function SpaceQuickLookOverlay({
   const { t } = useI18n();
   const hostOs = detectClientHostOs();
   const revealLabel =
-    hostOs === 'linux' ? t('outputs.host.revealFolder') : t('outputs.host.revealFinder');
+    hostOs === 'windows'
+      ? t('outputs.host.revealExplorer')
+      : hostOs === 'linux'
+        ? t('outputs.host.revealFolder')
+        : t('outputs.host.revealFinder');
   const reducedMotion = useReducedMotion() ?? false;
 
   const [copiedPath, setCopiedPath] = useState(false);
   const [docTheme, setDocTheme] = useState<'light' | 'dark'>(() => readActiveDocumentTheme());
-  const [docState, setDocState] = useState<{ path: string; loading: boolean; text: string | null }>({
+  const [docState, setDocState] = useState<{
+    path: string;
+    loading: boolean;
+    text: string | null;
+    error: string | null;
+  }>({
     path: '',
     loading: false,
     text: null,
+    error: null,
   });
+  const [docRetrySeq, setDocRetrySeq] = useState(0);
   const [studioState, setStudioState] = useState<StudioOpenState>({
     rel: '',
     loading: false,
@@ -179,6 +191,8 @@ export function SpaceQuickLookOverlay({
     canRedo: boolean;
   }>({ supported: false, canUndo: false, canRedo: false });
   const studioFrameRef = useRef<HTMLIFrameElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const normRel = filePath ? normalizeWorkspaceRel(filePath) : null;
 
@@ -260,24 +274,45 @@ export function SpaceQuickLookOverlay({
       return;
     }
     let cancelled = false;
-    setDocState({ path: activeMeta.rel, loading: true, text: null });
+    setDocState({ path: activeMeta.rel, loading: true, text: null, error: null });
     void fetch(`/api/space/text?path=${encodeURIComponent(activeMeta.rel)}`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((body: { ok?: boolean; content?: string } | null) => {
+      .then(async (r) => {
+        const body = (await r.json().catch(() => null)) as {
+          ok?: boolean;
+          content?: string;
+          error?: string;
+        } | null;
         if (cancelled) return;
-        setDocState({
-          path: activeMeta.rel,
-          loading: false,
-          text: body?.ok && typeof body.content === 'string' ? body.content : null,
-        });
+        if (r.ok && body?.ok && typeof body.content === 'string') {
+          setDocState({
+            path: activeMeta.rel,
+            loading: false,
+            text: body.content,
+            error: null,
+          });
+        } else {
+          setDocState({
+            path: activeMeta.rel,
+            loading: false,
+            text: null,
+            error: body?.error || t('quickLook.loadFailed'),
+          });
+        }
       })
       .catch(() => {
-        if (!cancelled) setDocState({ path: activeMeta.rel, loading: false, text: null });
+        if (!cancelled) {
+          setDocState({
+            path: activeMeta.rel,
+            loading: false,
+            text: null,
+            error: t('quickLook.loadFailed'),
+          });
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [activeMeta]);
+  }, [activeMeta, docRetrySeq, t]);
 
   // Open & auto-wake Studio App sessions when selected in Quick Look
   useEffect(() => {
@@ -418,7 +453,30 @@ export function SpaceQuickLookOverlay({
   const canStepNext =
     currentIdx >= 0 && currentIdx < browsableList.length - 1 && Boolean(onSelectPath);
 
-  // Keyboard shortcuts: Esc to dismiss, Cmd/Ctrl+Z for Studio Undo/Redo, Left/Right arrows to flip through deliverables
+  const isOpen = Boolean(activeMeta);
+
+  // Focus management: focus dialog on open and restore previous focus on close
+  useEffect(() => {
+    if (!isOpen) return;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const rafId = window.requestAnimationFrame(() => {
+      const container = dialogRef.current;
+      if (container && !container.contains(document.activeElement)) {
+        container.focus({ preventScroll: true });
+      }
+    });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus({ preventScroll: true });
+      }
+    };
+  }, [isOpen]);
+
+  // Keyboard shortcuts: Esc to dismiss, Tab focus containment, Cmd/Ctrl+Z for Studio Undo/Redo, Left/Right arrows to flip through deliverables
   useEffect(() => {
     if (!activeMeta) return;
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -426,6 +484,31 @@ export function SpaceQuickLookOverlay({
         ev.preventDefault();
         ev.stopPropagation();
         onClose();
+        return;
+      }
+      if (ev.key === 'Tab') {
+        const container = dialogRef.current;
+        if (container) {
+          const focusables = Array.from(
+            container.querySelectorAll<HTMLElement>(
+              'button:not(:disabled), a[href], input:not(:disabled), [tabindex]:not([tabindex="-1"])',
+            ),
+          ).filter((el) => el.offsetParent !== null);
+          if (focusables.length > 0) {
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            const current = document.activeElement as HTMLElement | null;
+            if (ev.shiftKey) {
+              if (!current || current === first || !container.contains(current)) {
+                ev.preventDefault();
+                last.focus();
+              }
+            } else if (!current || current === last || !container.contains(current)) {
+              ev.preventDefault();
+              first.focus();
+            }
+          }
+        }
         return;
       }
       if (activeMeta.kind === 'studio' && studioHistory.supported && (ev.metaKey || ev.ctrlKey) && !ev.altKey) {
@@ -473,7 +556,7 @@ export function SpaceQuickLookOverlay({
           .map((seg) => encodeURIComponent(seg))
           .join('/');
         const qs = activeMeta.mtimeMs ? `?t=${activeMeta.mtimeMs}` : '';
-        return `/api/space/preview/${encodedPath}${qs}`;
+        return appendViewerTokenToUrl(`/api/space/preview/${encodedPath}${qs}`);
       })()
     : '';
   const downloadUrl = activeMeta
@@ -499,11 +582,13 @@ export function SpaceQuickLookOverlay({
     <AnimatePresence>
       {activeMeta ? (
         <motion.div
+          ref={dialogRef}
           key="hi0-quick-look"
           className="hi0-ql-backdrop"
           role="dialog"
           aria-modal="true"
           aria-label={activeMeta.title}
+          tabIndex={-1}
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -718,6 +803,20 @@ export function SpaceQuickLookOverlay({
                 <div className="hi0-ql-card__body">
                   {docState.loading && docState.path === activeMeta.rel ? (
                     <div className="hi0-ql-muted">{t('quickLook.loading')}</div>
+                  ) : docState.error && docState.path === activeMeta.rel ? (
+                    <div className="hi0-ql-studio-state">
+                      <span>{docState.error}</span>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => setDocRetrySeq((s) => s + 1)}
+                      >
+                        <RotateCw size={13} aria-hidden="true" />
+                        <span>{t('quickLook.retry')}</span>
+                      </Button>
+                    </div>
+                  ) : docState.text === '' && docState.path === activeMeta.rel ? (
+                    <div className="hi0-ql-muted">{t('quickLook.emptyFile')}</div>
                   ) : activeMeta.kind === 'markdown' && docState.text ? (
                     <div className="hi0-md-view">{renderMarkdownDocument(docState.text)}</div>
                   ) : activeMeta.kind === 'data' && docState.text ? (

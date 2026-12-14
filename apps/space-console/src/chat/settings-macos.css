@@ -80,6 +80,21 @@
     0 34px 82px rgb(0 0 0 / 88%);
 }
 
+.hi0-macset-shell:focus {
+  outline: none;
+}
+
+.hi0-macset__nav-item:focus-visible,
+.hi0-macset__close:focus-visible,
+.hi0-macset__back-crumb:focus-visible,
+.hi0-macset__row--drill:focus-visible,
+.hi0-macset__search-clear:focus-visible,
+.hi0-macset__wp-custom-act:focus-visible,
+.hi0-macset__uninstall-copy:focus-visible {
+  outline: 2px solid var(--hi0-accent, #1868c4);
+  outline-offset: 2px;
+}
+
 .hi0-macset {
   display: grid;
   grid-template-columns: 208px minmax(0, 1fr);
@@ -541,34 +556,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Segmented Pill Control */
-.hi0-macset__seg {
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: 2px;
-  padding: 2px;
-  border-radius: var(--radius-sm, 8px);
-  background: var(--hi0-sunken);
-  border: 1px solid var(--hi0-border);
-}
-
-.hi0-macset__seg-btn {
-  padding: 4px 10px;
-  border-radius: var(--radius-xs, 6px);
-  font-size: 13px;
-  font-weight: 500;
-  white-space: nowrap;
-  color: var(--hi0-ink-secondary);
-  cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-
-.hi0-macset__seg-btn[data-active='true'] {
-  background: var(--hi0-control);
-  color: var(--hi0-ink-strong);
-  box-shadow: inset 0 1px 0 var(--hi0-rim);
-}
-
 /* Resource Bar */
 .hi0-macset__meter {
   width: 100%;
@@ -624,33 +611,6 @@
   font-size: 11px;
   background: var(--hi0-sunken);
   color: var(--hi0-ink-secondary);
-}
-
-.hi0-macset__pill-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 11px;
-  border-radius: var(--radius-sm, 8px);
-  font-family: var(--font-ui);
-  font-size: 13px;
-  font-weight: 500;
-  border: 1px solid var(--hi0-border);
-  background: var(--hi0-control);
-  color: var(--hi0-ink);
-  cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease;
-}
-
-.hi0-macset__pill-btn:hover:not(:disabled) {
-  background: var(--hi0-control-hover);
-  border-color: var(--hi0-border-strong);
-}
-
-.hi0-macset__pill-btn:disabled {
-  opacity: 0.45;
-  cursor: default;
 }
 
 .hi0-macset__section-head {
@@ -944,8 +904,12 @@
   }
   .hi0-macset__nav-item {
     flex: 0 0 auto;
+    width: auto;
     white-space: nowrap;
     padding: 6px 10px;
+  }
+  .hi0-macset__main {
+    margin: 0 8px 8px;
   }
   .hi0-macset__scroll {
     padding: 14px 12px 24px;
@@ -974,15 +938,6 @@
 
 .hi0-inspect-chevron[data-open='true'] {
   transform: rotate(180deg);
-}
-
-.hi0-agent-inspect {
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--hi0-border);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
 }
 
 .hi0-mcp-caps__chips {
@@ -1993,8 +1948,7 @@
 .hi0-macset__wp-photo-tile,
 .hi0-macset__wp-more-tile,
 .hi0-macset__range::-webkit-slider-thumb,
-.hi0-ai-tile,
-.hi0-macset__pill-btn {
+.hi0-ai-tile {
     transition: opacity 120ms ease, background-color 120ms ease, border-color 120ms ease;
   }
   .hi0-macset__wp-photo-tile:hover,

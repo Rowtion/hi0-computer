@@ -54,7 +54,9 @@ export function Hi0NativeWindow({
   useEffect(() => {
     if (!capsuleAnchor) return;
     const onDown = (ev: PointerEvent) => {
-      if (capsuleRef.current?.contains(ev.target as Node)) return;
+      const target = ev.target instanceof HTMLElement ? ev.target : null;
+      if (capsuleRef.current && target && capsuleRef.current.contains(target)) return;
+      if (target?.closest('.hi0-win-pill')) return;
       setCapsuleAnchor(null);
     };
     const onKey = (ev: KeyboardEvent) => {
@@ -96,7 +98,7 @@ export function Hi0NativeWindow({
       setRect((r) => ({
         ...r,
         x: Math.max(0, Math.min(window.innerWidth - 180, origX + dx)),
-        y: Math.max(46, Math.min(window.innerHeight - 120, origY + dy)),
+        y: Math.max(60, Math.min(window.innerHeight - 120, origY + dy)),
       }));
     };
     const cleanup = () => {
@@ -150,8 +152,8 @@ export function Hi0NativeWindow({
     setMaximized(false);
     setCapsuleAnchor(null);
     const pad = 12;
-    const top = 56;
-    const bottom = 84;
+    const top = 60;
+    const bottom = 96;
     const halfW = Math.floor((window.innerWidth - pad * 3) / 2);
     const h = Math.max(360, window.innerHeight - top - bottom);
     setRect({
@@ -178,11 +180,11 @@ export function Hi0NativeWindow({
     const onResize = () => {
       setRect((r) => {
         const maxW = Math.max(320, window.innerWidth - 16);
-        const maxH = Math.max(300, window.innerHeight - 128);
+        const maxH = Math.max(300, window.innerHeight - 156);
         const width = Math.min(r.width, maxW);
         const height = Math.min(r.height, maxH);
         const x = Math.max(8, Math.min(r.x, window.innerWidth - width - 8));
-        const y = Math.max(52, Math.min(r.y, window.innerHeight - height - 76));
+        const y = Math.max(60, Math.min(r.y, window.innerHeight - height - 96));
         return { x, y, width, height };
       });
     };
@@ -195,9 +197,9 @@ export function Hi0NativeWindow({
   const style: React.CSSProperties = maximized
     ? {
         left: 12,
-        top: 72,
+        top: 60,
         width: 'calc(100vw - 24px)',
-        height: 'calc(100vh - 158px)',
+        height: 'calc(100vh - 156px)',
         zIndex: effectiveZIndex,
       }
     : {

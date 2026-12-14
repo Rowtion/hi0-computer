@@ -1,5 +1,5 @@
 // Hi0 Design System v2 — Official UI Primitives Entry
-// All product views MUST import UI primitives and motionTokens from `src/ui` (or legacy `src/ui/arc`).
+// All product views MUST import UI primitives and motionTokens from `src/ui`.
 import type { ComponentProps } from "react";
 import { Button as BaseButton } from "../components/arc/button/button";
 import { Input as BaseInput } from "../components/arc/input/input";
@@ -111,18 +111,3 @@ export function EmptyState(props: ComponentProps<typeof BaseEmptyState>) {
     </div>
   );
 }
-
-// Next-gen `@hi0/ui` primitives (UI SDK behavior core + Cloud & Abyss tokens).
-export {
-  Button as Hi0Button,
-  ListGroup,
-  ListRow,
-  ListSection,
-  SearchField,
-  SegmentedControl as Hi0SegmentedControl,
-  Surface,
-  Switch as Hi0Switch,
-  agentTools,
-  createAgent,
-  registerTools,
-} from "@hi0/ui";

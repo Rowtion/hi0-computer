@@ -839,45 +839,6 @@ function BuiltinCalculatorIcon({ size }: { size: number }) {
   );
 }
 
-function BuiltinCanvasIcon({ size }: { size: number }) {
-  const uid = useId();
-  const waveId = `${uid}-wave`;
-  const brushId = `${uid}-brush`;
-  return (
-    <svg width={size} height={size} viewBox="0 0 64 64" fill="none" aria-hidden="true">
-      <defs>
-        <linearGradient id={waveId} x1="8" y1="50" x2="56" y2="38" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#14B8A6" />
-          <stop offset="52%" stopColor="#3B82F6" />
-          <stop offset="100%" stopColor="#8B5CF6" />
-        </linearGradient>
-        <linearGradient id={brushId} x1="20" y1="45" x2="54" y2="11" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#F97316" />
-          <stop offset="100%" stopColor="#FB923C" />
-        </linearGradient>
-      </defs>
-      {/* Flowing glossy paint wave */}
-      <path
-        d="M 8,50.5 C 15.5,43 24.5,43 32,49.5 C 39.5,56 48.5,54.5 56,47"
-        stroke={`url(#${waveId})`}
-        strokeWidth="6.2"
-        strokeLinecap="round"
-      />
-      {/* Tactile pigment drops */}
-      <circle cx="15.5" cy="18.5" r="6" fill="#FBBF24" />
-      <circle cx="29" cy="13" r="4.2" fill="#F43F5E" />
-      {/* Sculpted diagonal artist stylus */}
-      <path
-        d="M 23.5,38 L 44.5,17 C 46.8,14.7 50.5,14.7 52.8,17 C 55.1,19.3 55.1,23 52.8,25.3 L 31.8,46.3 L 20,49.8 L 23.5,38 Z"
-        fill={`url(#${brushId})`}
-      />
-      {/* Metallic ferrule & tip */}
-      <path d="M 38.5,23 L 46.8,31.3" stroke="#FFFFFF" strokeOpacity="0.55" strokeWidth="2.8" strokeLinecap="round" />
-      <path d="M 23.5,38 L 31.8,46.3 L 20,49.8 Z" fill="#1F2430" />
-    </svg>
-  );
-}
-
 export function SystemLauncherIcon({ size = 34 }: { size?: number }) {
   const uid = useId();
   return (
@@ -1031,14 +992,11 @@ function resolveKnownVectorIconElement(
   size: number,
 ): ReactElement | null {
   const id = app.id.trim().toLowerCase();
-  if (id === 'nautilus' || id === 'files') return <BuiltinFilesIcon size={size} />;
+  if (id === 'files') return <BuiltinFilesIcon size={size} />;
   if (id === 'foot' || id === 'terminal') return <BuiltinTerminalIcon size={size} />;
   if (id === 'gnome-text-editor' || id === 'notes') return <BuiltinNotesIcon size={size} />;
   if (id === 'eog' || id === 'loupe' || id === 'papers' || id === 'preview') {
     return <BuiltinPreviewIcon size={size} />;
-  }
-  if (id === 'canvas' || id === 'draw-guess' || id === 'game-draw-guess') {
-    return <BuiltinCanvasIcon size={size} />;
   }
   if (
     id === 'galculator' ||

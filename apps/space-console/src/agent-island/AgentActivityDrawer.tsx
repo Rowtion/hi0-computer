@@ -20,6 +20,7 @@ import {
   Lock,
   LockOpen,
   Maximize2,
+  Play,
   ScrollText,
   ShieldAlert,
   SlidersHorizontal,
@@ -236,6 +237,7 @@ export function AgentActivityDrawer({
   onLockHuman,
   onUnlockHuman,
   onPauseAgent,
+  onResumeAgent,
   onOpenOutput,
   onViewOutputs,
   onExpandWindow,
@@ -359,8 +361,11 @@ export function AgentActivityDrawer({
   }, [runningEntry]);
 
   const isVisuallyWorking = Boolean(runningEntry) || recentlyRunning;
-  const isLockedMode =
-    (controlState === 'HUMAN_TAKEOVER' && controlLocked) || controlState === 'AWAITING_HUMAN';
+  const isPaused = controlState === 'PAUSED';
+  const isAwaitingHuman = controlState === 'AWAITING_HUMAN';
+  const isHumanLocked = controlState === 'HUMAN_TAKEOVER' && controlLocked;
+  const isLockedMode = isHumanLocked || isAwaitingHuman;
+  const isAgentShieldActive = controlState === 'AGENT_CONTROL';
 
   const hasHistoryOrOutputs = entries.length > 0 || recentOutputs.length > 0;
   const isUnconnectedSystem = !demoMode && mcpClientsLoaded && connectedAgentCount === 0;
@@ -377,16 +382,18 @@ export function AgentActivityDrawer({
     prevOpenRef.current = open;
   }, [open, isEmptyUnconnected]);
 
-  const islandState: 'blocked' | 'working' | 'locked' | 'unconnected' | 'ready' =
+  const islandState: 'blocked' | 'paused' | 'locked' | 'working' | 'unconnected' | 'ready' =
     activeBlockedDomain || isBlocked
       ? 'blocked'
-      : isLockedMode
-        ? 'locked'
-        : isVisuallyWorking
-          ? 'working'
-          : isUnconnectedSystem
-            ? 'unconnected'
-            : 'ready';
+      : isPaused
+        ? 'paused'
+        : isLockedMode
+          ? 'locked'
+          : isVisuallyWorking
+            ? 'working'
+            : isUnconnectedSystem
+              ? 'unconnected'
+              : 'ready';
 
   // Collapse expanded Dynamic Island on outside click or Escape
   useEffect(() => {
@@ -493,6 +500,7 @@ export function AgentActivityDrawer({
   const morphMode:
     | 'idle'
     | 'unconnected'
+    | 'paused'
     | 'locked'
     | 'compact'
     | 'expanded'
@@ -503,13 +511,15 @@ export function AgentActivityDrawer({
       ? 'egress-blocked'
       : isBlocked && blockedNotice
         ? 'alert'
-        : isLockedMode
-          ? 'locked'
-          : isVisuallyWorking
-            ? 'compact'
-            : isUnconnectedSystem
-              ? 'unconnected'
-              : 'idle';
+        : isPaused
+          ? 'paused'
+          : isLockedMode
+            ? 'locked'
+            : isVisuallyWorking
+              ? 'compact'
+              : isUnconnectedSystem
+                ? 'unconnected'
+                : 'idle';
 
   const targetWidth: number | 'auto' =
     morphMode === 'expanded'
@@ -647,12 +657,17 @@ export function AgentActivityDrawer({
                 <button
                   type="button"
                   className="hi0-di-alert__cta"
+                  data-action={controlLocked ? 'unlock-human' : 'hand-back'}
                   onClick={() => {
                     onDismissBlocked();
-                    (onUnlockHuman ?? onHandback)();
+                    if (controlLocked) {
+                      (onUnlockHuman ?? onHandback)();
+                    } else {
+                      onHandback();
+                    }
                   }}
                 >
-                  {t('drawer.action.unlock')}
+                  {controlLocked ? t('drawer.action.unlock') : t('drawer.action.handBack')}
                 </button>
                 <button
                   type="button"
@@ -661,6 +676,76 @@ export function AgentActivityDrawer({
                   onClick={onDismissBlocked}
                 >
                   <X size={13} aria-hidden="true" />
+                </button>
+              </motion.div>
+            ) : morphMode === 'paused' ? (
+              <motion.div
+                key="mode-paused"
+                layout={reducedMotion ? false : 'position'}
+                className="hi0-di-pill-row"
+                initial={{ opacity: 0 }}
+                animate={{
+                  opacity: 1,
+                  transition: { delay: reducedMotion ? 0 : 0.04, duration: 0.16, ease: [0.16, 1, 0.3, 1] },
+                }}
+                exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
+              >
+                <button
+                  type="button"
+                  className="hi0-di-pill-main"
+                  aria-expanded={false}
+                  onClick={() => onOpenChange(true)}
+                >
+                  <span className="hi0-di-pill-left">
+                    <span className="hi0-di-status-dot" data-tone="amber" aria-hidden="true" />
+                    <MorphingLabel text={t('drawer.state.paused')} className="hi0-di-lock-pill__label" />
+                  </span>
+                </button>
+                {onResumeAgent ? (
+                  <button
+                    type="button"
+                    className="hi0-di-pill-cta hi0-di-pill-cta--handback"
+                    data-action="resume-agent"
+                    aria-label={t('drawer.action.resume')}
+                    onClick={onResumeAgent}
+                  >
+                    <Play size={9.5} fill="currentColor" aria-hidden="true" />
+                    <span>{t('drawer.action.resume')}</span>
+                  </button>
+                ) : null}
+              </motion.div>
+            ) : morphMode === 'idle' && (isAgentShieldActive || agentStageActive) && onLockHuman ? (
+              <motion.div
+                key="mode-agent-shield-idle"
+                layout={reducedMotion ? false : 'position'}
+                className="hi0-di-pill-row"
+                initial={{ opacity: 0 }}
+                animate={{
+                  opacity: 1,
+                  transition: { delay: reducedMotion ? 0 : 0.04, duration: 0.16, ease: [0.16, 1, 0.3, 1] },
+                }}
+                exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
+              >
+                <button
+                  type="button"
+                  className="hi0-di-pill-main"
+                  aria-expanded={false}
+                  onClick={() => onOpenChange(true)}
+                >
+                  <span className="hi0-di-pill-left">
+                    <span className="hi0-di-status-dot" data-tone="ready" aria-hidden="true" />
+                    <MorphingLabel text={t('drawer.state.agentManaging')} className="hi0-di-pill-idle-text" />
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="hi0-di-pill-cta hi0-di-pill-cta--handback"
+                  data-action="take-over"
+                  aria-label={t('drawer.action.takeOver')}
+                  onClick={onLockHuman}
+                >
+                  <Hand size={10.5} aria-hidden="true" />
+                  <span>{t('drawer.action.takeOver')}</span>
                 </button>
               </motion.div>
             ) : morphMode === 'idle' || morphMode === 'locked' || morphMode === 'unconnected' ? (
@@ -892,7 +977,21 @@ export function AgentActivityDrawer({
                       </LayoutGroup>
 
                       <div className="hi0-di-expanded__tools">
-                        {isVisuallyWorking && onPauseAgent ? (
+                        {isPaused && onResumeAgent ? (
+                          <Tooltip content={t('drawer.action.resume')}>
+                            <button
+                              type="button"
+                              className="hi0-di-pill-cta hi0-di-pill-cta--handback"
+                              data-action="resume-agent"
+                              aria-label={t('drawer.action.resume')}
+                              onClick={onResumeAgent}
+                            >
+                              <Play size={9.5} fill="currentColor" aria-hidden="true" />
+                              <span>{t('drawer.action.resume')}</span>
+                            </button>
+                          </Tooltip>
+                        ) : null}
+                        {isVisuallyWorking && !isPaused && onPauseAgent ? (
                           <Tooltip content={t('drawer.action.stop')}>
                             <button
                               type="button"
@@ -905,13 +1004,27 @@ export function AgentActivityDrawer({
                             </button>
                           </Tooltip>
                         ) : null}
-                        {isLockedMode ? (
+                        {isAwaitingHuman ? (
+                          <Tooltip content={t('drawer.action.handBack')}>
+                            <button
+                              type="button"
+                              className="hi0-di-pill-cta hi0-di-pill-cta--handback"
+                              data-action="hand-back"
+                              aria-label={t('drawer.action.handBack')}
+                              onClick={onHandback}
+                            >
+                              <Hand size={10.5} aria-hidden="true" />
+                              <span>{t('drawer.action.handBack')}</span>
+                            </button>
+                          </Tooltip>
+                        ) : isHumanLocked ? (
                           <Tooltip content={t('drawer.action.unlock')}>
                             <motion.button
                               key="lock-active"
                               type="button"
                               className="hi0-di-lock-toggle"
                               data-locked="true"
+                              data-action="unlock-human"
                               aria-pressed={true}
                               aria-label={t('drawer.action.unlock')}
                               onClick={onUnlockHuman ?? onHandback}
@@ -966,9 +1079,9 @@ export function AgentActivityDrawer({
                     </div>
 
                     <AnimatePresence mode="popLayout" initial={false}>
-                      {isLockedMode ? (
+                      {isLockedMode || isPaused ? (
                         <motion.div
-                          key="locked-sync-banner"
+                          key={isPaused ? 'paused-sync-banner' : 'locked-sync-banner'}
                           layout={reducedMotion ? false : 'position'}
                           className="hi0-di-lock-banner-wrap"
                           initial={
@@ -991,9 +1104,11 @@ export function AgentActivityDrawer({
                           <div className="hi0-di-lock-banner" role="status">
                             <span className="hi0-di-status-dot" data-tone="amber" aria-hidden="true" />
                             <span className="hi0-di-lock-banner__title">
-                              {controlState === 'AWAITING_HUMAN'
-                                ? t('desktop.control.awaitingHuman')
-                                : t('drawer.state.lockedBanner')}
+                              {isPaused
+                                ? t('drawer.state.pausedBanner')
+                                : isAwaitingHuman
+                                  ? t('desktop.control.awaitingHuman')
+                                  : t('drawer.state.lockedBanner')}
                             </span>
                           </div>
                         </motion.div>
@@ -1177,9 +1292,10 @@ export function AgentActivityDrawer({
               key="unlock-orb"
               type="button"
               className="hi0-di-lock-orb"
-              aria-label={t('drawer.action.unlock')}
-              title={t('drawer.action.unlock')}
-              onClick={onUnlockHuman ?? onHandback}
+              data-action={isAwaitingHuman ? 'hand-back' : 'unlock-human'}
+              aria-label={isAwaitingHuman ? t('drawer.action.handBack') : t('drawer.action.unlock')}
+              title={isAwaitingHuman ? t('drawer.action.handBack') : t('drawer.action.unlock')}
+              onClick={isAwaitingHuman ? onHandback : (onUnlockHuman ?? onHandback)}
               initial={
                 reducedMotion
                   ? { opacity: 0 }
@@ -1198,7 +1314,11 @@ export function AgentActivityDrawer({
                 transition: { duration: 0.14, ease: [0.7, 0, 0.84, 0] },
               }}
             >
-              <LockOpen size={14} strokeWidth={2.1} aria-hidden="true" />
+              {isAwaitingHuman ? (
+                <Hand size={14} strokeWidth={2.1} aria-hidden="true" />
+              ) : (
+                <LockOpen size={14} strokeWidth={2.1} aria-hidden="true" />
+              )}
             </motion.button>
           ) : null}
         </AnimatePresence>

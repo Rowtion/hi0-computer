@@ -31,6 +31,7 @@ import {
   RunCompletionRing,
 } from '../agent-island';
 import { useI18n } from '../i18n';
+import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { formatMcpToolName, formatTracePhaseTitle } from '../lib/trace-i18n';
 import { BUILTIN_AGENT_META, type BuiltinClientId } from '../onboarding/ai-agents';
@@ -332,9 +333,9 @@ function buildDeliverableThumbUrl(relPath: string, mtimeMs?: number): string {
   const ext = extOfName(relPath);
   const qs = mtimeMs ? `&t=${Math.round(mtimeMs)}` : '';
   if (ext === '.svg') {
-    return `/api/space/file?path=${encodeURIComponent(relPath)}${qs}`;
+    return appendViewerTokenToUrl(`/api/space/file?path=${encodeURIComponent(relPath)}${qs}`);
   }
-  return `/api/space/thumb?path=${encodeURIComponent(relPath)}&w=160${qs}`;
+  return appendViewerTokenToUrl(`/api/space/thumb?path=${encodeURIComponent(relPath)}&w=160${qs}`);
 }
 
 function collectStepRawFiles(entry: LiveActivityEntry): Array<{ rawPath: string; title?: string }> {
@@ -656,7 +657,7 @@ export function Hi0ActivityApp({
         h.traceTitle?.trim() ||
         h.turnTitle?.trim() ||
         localizedPhaseTitle ||
-        (matchedSteps[0] ? formatActivitySummary(matchedSteps[0], locale) : 'Agent Run');
+        (matchedSteps[0] ? formatActivitySummary(matchedSteps[0], locale) : t('activity.defaultRunTitle'));
       const subtitle =
         isRunning && localizedPhaseTitle && localizedPhaseTitle !== title
           ? localizedPhaseTitle
@@ -665,7 +666,7 @@ export function Hi0ActivityApp({
             : undefined;
 
       const agentMeta = agentById.get(uid);
-      const agentName = h.userDisplayName || agentMeta?.name || h.client || 'Agent';
+      const agentName = h.userDisplayName || agentMeta?.name || h.client || t('activity.defaultAgentName');
       const status: RunStory['status'] = isRunning
         ? 'running'
         : h.turnStatus === 'error' || matchedSteps.some((s) => s.status === 'error')
@@ -712,7 +713,7 @@ export function Hi0ActivityApp({
       const last = sorted[sorted.length - 1];
       const uid = first.userId || first.client || 'agent';
       const agentMeta = agentById.get(uid);
-      const agentName = first.userDisplayName || agentMeta?.name || first.client || 'Agent';
+      const agentName = first.userDisplayName || agentMeta?.name || first.client || t('activity.defaultAgentName');
       const status: RunStory['status'] = isRunning
         ? 'running'
         : sorted.some((s) => s.status === 'error')
@@ -750,7 +751,7 @@ export function Hi0ActivityApp({
       }
       return b.startedAt - a.startedAt;
     });
-  }, [agentById, entries, liveHierarchies, locale, outputByRel, selectedUserId]);
+  }, [agentById, entries, liveHierarchies, locale, outputByRel, selectedUserId, t]);
 
   function triggerCopy(key: string, text: string) {
     if (!text) return;

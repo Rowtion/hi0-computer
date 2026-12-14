@@ -19,7 +19,7 @@ import {
   SunMoon,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { Badge, Button } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
@@ -195,6 +195,8 @@ export function SettingsModal({
   const [updateInfo, setUpdateInfo] = useState<Hi0UpdateInfo | null>(initialUpdateInfo);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const reducedMotion = useReducedMotion() ?? false;
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!requestedRoute) return;
@@ -245,11 +247,52 @@ export function SettingsModal({
       setResetConfirmOpen(false);
       return;
     }
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const rafId = window.requestAnimationFrame(() => {
+      const container = dialogRef.current;
+      if (container && !container.contains(document.activeElement)) {
+        container.focus({ preventScroll: true });
+      }
+    });
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') onOpenChange(false);
+      if (ev.key === 'Escape') {
+        onOpenChange(false);
+        return;
+      }
+      if (ev.key === 'Tab') {
+        const container = dialogRef.current;
+        if (!container) return;
+        const focusables = Array.from(
+          container.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => el.offsetParent !== null);
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const current = document.activeElement as HTMLElement | null;
+        if (ev.shiftKey) {
+          if (!current || current === first || !container.contains(current)) {
+            ev.preventDefault();
+            last.focus();
+          }
+        } else if (!current || current === last || !container.contains(current)) {
+          ev.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('keydown', onKey);
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus({ preventScroll: true });
+      }
+    };
   }, [open, onOpenChange]);
 
   const currentRoute = route;
@@ -314,9 +357,11 @@ export function SettingsModal({
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label={t('settings.dialogAria')}
+        tabIndex={-1}
         className="hi0-macset-shell arc-ui"
       >
         <div className="hi0-macset">

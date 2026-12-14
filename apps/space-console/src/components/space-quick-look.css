@@ -17,6 +17,18 @@
   background: rgba(17, 19, 24, 0.36);
 }
 
+.hi0-ql-backdrop:focus {
+  outline: none;
+}
+
+.hi0-ql-close:focus-visible,
+.hi0-ql-nav:focus-visible,
+.hi0-ql-studio-icon-btn:focus-visible,
+.hi0-ql-tool-btn:focus-visible {
+  outline: 2px solid var(--hi0-accent, #1868c4);
+  outline-offset: 2px;
+}
+
 .hi0-ql-close {
   position: fixed;
   top: 20px;
@@ -269,10 +281,6 @@
   font-size: 13px;
 }
 
-.hi0-ql-iframe--studio {
-  background: var(--hi0-canvas, #05070a);
-}
-
 .hi0-ql-card__hdr {
   display: flex;
   align-items: center;
@@ -319,7 +327,11 @@
   flex: 1;
   width: 100%;
   border: none;
-  background: #ffffff;
+  background: var(--hi0-card, #ffffff);
+}
+
+.hi0-ql-iframe--studio {
+  background: var(--hi0-canvas, #05070a);
 }
 
 .hi0-ql-muted {

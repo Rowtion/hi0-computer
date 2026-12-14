@@ -11,7 +11,8 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
-import { ArcButton } from '../ui/arc';
+import { openQuickLookExternalUrl } from '../components/SpaceQuickLookOverlay';
+import { Button } from '../ui';
 import {
   CURATED_PHOTOS,
   WALLPAPER_PRESETS,
@@ -164,6 +165,7 @@ export function WallpaperSettingsSection({
     return list;
   }, [cachedPhotos, more, online, prefs.selection]);
 
+  const randomUnavailableOffline = !online && cachedPhotos.length === 0;
   const randomPreviewUrl = isRandom && shown?.kind === 'photo' ? shown.url : undefined;
   const activePhoto = shown?.kind === 'photo' ? shown.photo : undefined;
 
@@ -310,9 +312,15 @@ export function WallpaperSettingsSection({
                 type="button"
                 className="hi0-macset__wp-photo-tile hi0-macset__wp-photo-tile--random"
                 data-selected={activeKey === 'random'}
+                data-offline-unavailable={randomUnavailableOffline}
+                disabled={randomUnavailableOffline}
                 aria-pressed={activeKey === 'random'}
                 aria-label={t('settings.wallpaper.randomPhoto')}
-                title={t('settings.wallpaper.randomPhoto')}
+                title={
+                  randomUnavailableOffline
+                    ? t('settings.wallpaper.loadMoreOffline')
+                    : t('settings.wallpaper.randomPhoto')
+                }
                 onClick={() => void selectWallpaper({ kind: 'random' })}
               >
                 {randomPreviewUrl ? (
@@ -403,16 +411,17 @@ export function WallpaperSettingsSection({
             <div className="hi0-macset__row">
               <span className="hi0-macset__row-title">{t('settings.wallpaper.randomSwitch')}</span>
               <div className="hi0-macset__row-right">
-                <ArcButton
+                <Button
                   size="sm"
                   variant="secondary"
                   loading={pending === 'random'}
+                  disabled={randomUnavailableOffline}
                   onClick={() => void nextRandomWallpaper()}
                 >
                   <Shuffle size={13} aria-hidden="true" />
                   <span>{t('settings.wallpaper.nextPhoto')}</span>
-                </ArcButton>
-                <ArcButton
+                </Button>
+                <Button
                   size="sm"
                   variant="secondary"
                   disabled={!activePhoto}
@@ -420,7 +429,7 @@ export function WallpaperSettingsSection({
                 >
                   <Pin size={13} aria-hidden="true" />
                   <span>{t('settings.wallpaper.keepPhoto')}</span>
-                </ArcButton>
+                </Button>
               </div>
             </div>
           ) : null}
@@ -441,6 +450,10 @@ export function WallpaperSettingsSection({
                 target="_blank"
                 rel="noopener noreferrer"
                 className="hi0-macset__wp-credit-link"
+                onClick={(ev) => {
+                  ev.preventDefault();
+                  openQuickLookExternalUrl(photoCreditUrl(activePhoto));
+                }}
               >
                 <span>{activePhoto.author}</span>
                 <ExternalLink size={11} aria-hidden="true" />

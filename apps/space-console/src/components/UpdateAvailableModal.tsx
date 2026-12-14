@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { t } from '../i18n';
 
 export interface Hi0UpdateInfo {
   ok: boolean;
@@ -103,7 +104,7 @@ export function useInAppUpdater(active: boolean) {
         percent: 0,
         speedBps: 0,
         stagedAppPath: null,
-        error: data.error || 'Failed to start update download',
+        error: data.error || t('settings.update.errorStartDownload'),
         updatedAt: Date.now(),
       });
       return false;
@@ -116,7 +117,7 @@ export function useInAppUpdater(active: boolean) {
         percent: 0,
         speedBps: 0,
         stagedAppPath: null,
-        error: 'Network error while starting update download',
+        error: t('settings.update.errorNetworkDownload'),
         updatedAt: Date.now(),
       });
       return false;
@@ -146,11 +147,22 @@ export function useInAppUpdater(active: boolean) {
         percent: prev?.percent ?? 0,
         speedBps: 0,
         stagedAppPath: null,
-        error: data.error || 'Failed to apply update',
+        error: data.error || t('settings.update.errorApply'),
         updatedAt: Date.now(),
       }));
       return false;
     } catch {
+      setUpdater((prev) => ({
+        phase: 'error',
+        targetVersion: prev?.targetVersion ?? null,
+        downloadedBytes: prev?.downloadedBytes ?? 0,
+        totalBytes: prev?.totalBytes ?? 0,
+        percent: prev?.percent ?? 0,
+        speedBps: 0,
+        stagedAppPath: null,
+        error: t('settings.update.errorNetworkApply'),
+        updatedAt: Date.now(),
+      }));
       return false;
     }
   }, []);

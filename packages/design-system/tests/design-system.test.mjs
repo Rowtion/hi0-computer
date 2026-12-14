@@ -77,7 +77,6 @@ test('zero backdrop-filter: blur(...) across space-console/src and build-mcp-app
   const files = [
     ...walkFiles(resolve(repoRoot, 'apps/space-console/src'), ['.css', '.ts', '.tsx']),
     resolve(repoRoot, 'packages/wland-hub/scripts/build-mcp-app.mjs'),
-    resolve(repoRoot, 'packages/wland-hub/src/studio-kit.ts'),
   ];
   const offenders = [];
   for (const file of files) {

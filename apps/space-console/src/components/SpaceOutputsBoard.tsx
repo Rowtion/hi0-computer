@@ -15,6 +15,7 @@ import type { LiveWorkspaceOutput } from '../types/activity';
 import { openInFinder } from '../chat/space-types';
 import { useI18n, type MessageKey } from '../i18n';
 import { detectClientHostOs } from '../lib/host-platform';
+import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import {
   ACTIVITY_IMAGE_EXTS,
   extOfName,
@@ -102,9 +103,9 @@ function buildThumbUrlForRel(rawPath: string, mtimeMs?: number): string {
   const ext = extOfName(rel);
   const qs = mtimeMs ? `&t=${Math.round(mtimeMs)}` : '';
   if (ext === '.svg') {
-    return `/api/space/file?path=${encodeURIComponent(rel)}${qs}`;
+    return appendViewerTokenToUrl(`/api/space/file?path=${encodeURIComponent(rel)}${qs}`);
   }
-  return `/api/space/thumb?path=${encodeURIComponent(rel)}&w=520${qs}`;
+  return appendViewerTokenToUrl(`/api/space/thumb?path=${encodeURIComponent(rel)}&w=520${qs}`);
 }
 
 function buildThumbUrl(item: LiveWorkspaceOutput): string {
@@ -161,6 +162,9 @@ function timeBucket(
 
 function hostFileManagerLabel(t: (key: MessageKey) => string): { open: string; reveal: string } {
   const os = detectClientHostOs();
+  if (os === 'windows') {
+    return { open: t('outputs.host.openExplorer'), reveal: t('outputs.host.revealExplorer') };
+  }
   if (os === 'linux') {
     return { open: t('outputs.host.openFolder'), reveal: t('outputs.host.revealFolder') };
   }

@@ -1,33 +1,15 @@
 {
   "$schema": "https://unpkg.com/knip@5/schema.json",
-  "ignoreWorkspaces": [
-    "apps/cloud-demo",
-    "apps/cloud-preview",
-    "apps/website"
-  ],
   "ignoreBinaries": [
-    "vercel",
     "pwsh",
     "reg.exe"
   ],
   "workspaces": {
-    "apps/space-console": {
-      "entry": [
-        "src/design-system/standalone.tsx",
-        "vite.design-system.config.ts"
-      ]
-    },
-    "packages/float-surface": {
-      "entry": [
-        "demo/demo.js"
-      ]
-    },
     "packages/wland-hub": {
       "entry": [
         "src/hi0-cli.ts",
         "src/jpeg-worker.ts",
-        "mcp-app-ui/live-desktop.ts",
-        "mcp-app-ui/present-card.ts"
+        "mcp-app-ui/*.ts"
       ]
     }
   }

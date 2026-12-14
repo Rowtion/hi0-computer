@@ -5,12 +5,11 @@ import {
   resolveHandoffTargetApp,
 } from '../src/chat/security-helpers';
 
-test('handoff visibility and target resolution handle AWAITING_HUMAN and agent.handoff', () => {
-  assert.equal(isHandoffVisible('HUMAN_TAKEOVER', null), false);
-  assert.equal(isHandoffVisible('AWAITING_HUMAN', null), true);
-  assert.equal(isHandoffVisible('AGENT_CONTROL', { active: true, reason: '完成登录' }), true);
-  assert.equal(isHandoffVisible('AGENT_CONTROL', { active: false }), false);
+test('handoff visibility and target resolution handle AWAITING_HUMAN cleanly', () => {
+  assert.equal(isHandoffVisible('HUMAN_TAKEOVER'), false);
+  assert.equal(isHandoffVisible('AGENT_CONTROL'), false);
+  assert.equal(isHandoffVisible('PAUSED'), false);
+  assert.equal(isHandoffVisible('AWAITING_HUMAN'), true);
 
-  assert.equal(resolveHandoffTargetApp(null), 'chromium');
-  assert.equal(resolveHandoffTargetApp({ active: true, app: 'foot' }), 'foot');
+  assert.equal(resolveHandoffTargetApp(), 'chromium');
 });

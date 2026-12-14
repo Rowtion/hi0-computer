@@ -831,8 +831,8 @@ test('resolveHostBrowserSurfaceHandoff coordinates Host Browser vs Wayland z-ord
   assert.equal(normalizeHostBrowserActiveSurface('invalid'), undefined);
   assert.equal(normalizeHostBrowserActiveSurface(undefined), undefined);
 
-  // 1. activeSurface === 'wayland' during AGENT_CONTROL -> yields & lowers strictly below Wayland apps
-  const yieldDecision = resolveHostBrowserSurfaceHandoff({
+  // 1. activeSurface === 'wayland' during AGENT_CONTROL -> lowers Host Browser z-index strictly below Wayland apps without hiding (D12)
+  const lowerInAgentDecision = resolveHostBrowserSurfaceHandoff({
     isHostBrowserMode: true,
     hasBrowserTabs: true,
     activeSurface: 'wayland',
@@ -844,12 +844,12 @@ test('resolveHostBrowserSurfaceHandoff coordinates Host Browser vs Wayland z-ord
     currentBrowserMinimized: false,
     currentBrowserYielded: false,
   });
-  assert.equal(yieldDecision.action, 'yield');
-  assert.equal(yieldDecision.nextYielded, true);
-  assert.equal(yieldDecision.nextFocused, false);
-  assert.equal(yieldDecision.loweredZIndex, 103);
+  assert.equal(lowerInAgentDecision.action, 'lower');
+  assert.equal(lowerInAgentDecision.nextYielded, false);
+  assert.equal(lowerInAgentDecision.nextFocused, false);
+  assert.equal(lowerInAgentDecision.loweredZIndex, 103);
 
-  // 2. activeSurface === 'host-browser' -> restores from yielded/minimized & raises to front
+  // 2. activeSurface === 'host-browser' -> restores from minimized & raises to front
   const raiseDecision = resolveHostBrowserSurfaceHandoff({
     isHostBrowserMode: true,
     hasBrowserTabs: true,
@@ -860,14 +860,14 @@ test('resolveHostBrowserSurfaceHandoff coordinates Host Browser vs Wayland z-ord
     currentBrowserZ: 103,
     currentBrowserFocused: false,
     currentBrowserMinimized: true,
-    currentBrowserYielded: true,
+    currentBrowserYielded: false,
   });
   assert.equal(raiseDecision.action, 'raise');
   assert.equal(raiseDecision.nextYielded, false);
   assert.equal(raiseDecision.nextMinimized, false);
   assert.equal(raiseDecision.nextFocused, true);
 
-  // 3. Non-browser Wayland window activates during AGENT_CONTROL even before activeSurface updates
+  // 3. Non-browser Wayland window activates during AGENT_CONTROL even before activeSurface updates -> lowers behind Wayland without hiding
   const waylandActivateDecision = resolveHostBrowserSurfaceHandoff({
     isHostBrowserMode: true,
     hasBrowserTabs: true,
@@ -881,8 +881,8 @@ test('resolveHostBrowserSurfaceHandoff coordinates Host Browser vs Wayland z-ord
     currentBrowserYielded: false,
     waylandWindowActivatedInAgentControl: true,
   });
-  assert.equal(waylandActivateDecision.action, 'yield');
-  assert.equal(waylandActivateDecision.nextYielded, true);
+  assert.equal(waylandActivateDecision.action, 'lower');
+  assert.equal(waylandActivateDecision.nextYielded, false);
   assert.equal(waylandActivateDecision.nextFocused, false);
   assert.equal(waylandActivateDecision.loweredZIndex, 100);
 
@@ -920,18 +920,21 @@ test('resolveHostBrowserSurfaceHandoff coordinates Host Browser vs Wayland z-ord
   assert.equal(restoreWhenWaylandEmpty.action, 'raise');
   assert.equal(restoreWhenWaylandEmpty.nextYielded, false);
 
-  // 6. SSR verification: yielded Hi0BrowserWindow stays mounted (WS alive) but hidden & non-interactive with lowered zIndex
-  const yieldedHtml = renderToStaticMarkup(
+  // 6. SSR verification: Hi0BrowserWindow renders inline navigation error alerts and Chrome/Edge/Brave install guide card
+  const errorAndGuideHtml = renderToStaticMarkup(
     React.createElement(Hi0BrowserWindow, {
-      tabs: [{ id: 't1', appId: 'chromium', title: 'Example', url: 'https://example.com' }],
-      activeTabId: 't1',
+      tabs: [],
+      activeTabId: null,
       rect: { x: 20, y: 66, width: 900, height: 600 },
       maximized: false,
-      pinned: true,
+      pinned: false,
       focused: true,
-      yielded: true,
-      zIndex: 99,
+      zIndex: 120,
       viewportRef: { current: null },
+      unavailableReason: 'no_host_browser',
+      navigationError: 'Enter a valid http:// or https:// URL',
+      onDismissNavigationError: () => undefined,
+      onRetryAvailability: () => undefined,
       onFocus: () => undefined,
       onRectChange: () => undefined,
       onToggleMaximize: () => undefined,
@@ -946,40 +949,99 @@ test('resolveHostBrowserSurfaceHandoff coordinates Host Browser vs Wayland z-ord
       onViewportResize: () => undefined,
     }),
   );
-  assert.match(yieldedHtml, /data-yielded="true"/);
-  assert.match(yieldedHtml, /data-focused="false"/);
-  assert.match(yieldedHtml, /aria-hidden="true"/);
-  assert.match(yieldedHtml, /visibility:hidden/i);
-  assert.match(yieldedHtml, /pointer-events:none/i);
-  assert.match(yieldedHtml, /z-index:99/i);
+  assert.match(errorAndGuideHtml, /role="alert"/, 'omnibar error must render inline alert');
+  assert.match(errorAndGuideHtml, /Enter a valid http:\/\/ or https:\/\/ URL/);
+  assert.match(errorAndGuideHtml, /hi0-browser-guide/, 'missing host browser must show friendly install guide card');
+  assert.match(errorAndGuideHtml, /Google Chrome/);
+  assert.match(errorAndGuideHtml, /Microsoft Edge/);
+  assert.match(errorAndGuideHtml, /Brave/);
 });
 
-test('isHostBrowserMode strictly isolates Host Browser from container Chromium Wayland windows and masks space-preview tokens', async () => {
-  const { parseHostedWaylandBrowserTabId } = await import('../src/components/HostBrowserViewport');
+test('shouldYieldViewportResizeToDesktop prevents narrow MCP sidebar from fighting wide desktop viewer', async () => {
+  const { shouldYieldViewportResizeToDesktop } = await import(
+    '../src/components/HostBrowserViewport'
+  );
+
+  // Narrow MCP sidebar yields when remote viewport is already wider (>= 1024x640)
+  assert.equal(
+    shouldYieldViewportResizeToDesktop({
+      clientId: 'mcp-console',
+      width: 380,
+      remoteViewport: { width: 1280, height: 800 },
+    }),
+    true,
+  );
+  assert.equal(
+    shouldYieldViewportResizeToDesktop({
+      clientId: 'mcp-app:desktop',
+      width: 420,
+      remoteViewport: { width: 1440, height: 900 },
+    }),
+    true,
+  );
+  // Desktop console owns viewport sizing
+  assert.equal(
+    shouldYieldViewportResizeToDesktop({
+      clientId: 'local-console',
+      width: 1280,
+      remoteViewport: { width: 1024, height: 768 },
+    }),
+    false,
+  );
+  // Wide MCP viewer (>= 1024px) does not yield
+  assert.equal(
+    shouldYieldViewportResizeToDesktop({
+      clientId: 'mcp-console',
+      width: 1200,
+      remoteViewport: { width: 1280, height: 800 },
+    }),
+    false,
+  );
+  // Narrow MCP sidebar with no existing remote viewport does not yield
+  assert.equal(
+    shouldYieldViewportResizeToDesktop({
+      clientId: 'mcp-console',
+      width: 380,
+      remoteViewport: null,
+    }),
+    false,
+  );
+});
+
+test('Hi0BrowserWindow masks dedicated preview origin, legacy space-preview tokens, new-tab, and DevPortProxy URLs (D11 + D7)', async () => {
   const { Hi0BrowserWindow, splitDisplayUrl } = await import('../src/components/Hi0BrowserWindow');
 
-  const containerChromeAppId = 'chrome-127.0.0.1__browser_t_tab42-Default';
-  // Container-wayland fallback mode still hosts container browser tabs inside Hi0BrowserWindow
-  assert.equal(parseHostedWaylandBrowserTabId(containerChromeAppId, false), 'tab42');
-  assert.equal(parseHostedWaylandBrowserTabId('libreoffice-writer', false), null);
-
-  // Host GPU Browser mode MUST NEVER strip/hijack container Chromium Wayland surfaces
-  assert.equal(parseHostedWaylandBrowserTabId(containerChromeAppId, true), null);
-
-  // Preview URL bearer token MUST be masked from omnibar display, title, and editable draft
+  // 1. Dedicated preview origin (/preview/<token>/<relPath>) masks secret token cleanly
   const secretToken = '0123456789abcdef0123456789abcdef0123456789abcdef';
-  const previewUrl = `http://127.0.0.1:19876/api/space-preview/${secretToken}/reports/q4%20summary.html?view=full#chart`;
-  const split = splitDisplayUrl(previewUrl);
-  assert.equal(split.host, 'workspace');
-  assert.equal(split.path, '/reports/q4 summary.html?view=full#chart');
-  assert.equal(split.editable, '/workspace/reports/q4 summary.html');
-  assert.ok(!split.host.includes(secretToken));
-  assert.ok(!split.path.includes(secretToken));
-  assert.ok(!split.editable.includes(secretToken));
+  const dedicatedPreviewUrl = `http://127.0.0.1:49210/preview/${secretToken}/reports/q4%20summary.html?view=full#chart`;
+  const dedicatedSplit = splitDisplayUrl(dedicatedPreviewUrl);
+  assert.equal(dedicatedSplit.host, 'workspace');
+  assert.equal(dedicatedSplit.path, '/reports/q4 summary.html?view=full#chart');
+  assert.equal(dedicatedSplit.editable, '/workspace/reports/q4 summary.html');
+  assert.ok(!dedicatedSplit.host.includes(secretToken));
+  assert.ok(!dedicatedSplit.path.includes(secretToken));
+  assert.ok(!dedicatedSplit.editable.includes(secretToken));
+
+  // 2. Legacy /api/space-preview/<token>/<relPath> also stays masked
+  const legacyPreviewUrl = `http://127.0.0.1:19876/api/space-preview/${secretToken}/reports/q4%20summary.html?view=full#chart`;
+  const legacySplit = splitDisplayUrl(legacyPreviewUrl);
+  assert.equal(legacySplit.host, 'workspace');
+  assert.equal(legacySplit.path, '/reports/q4 summary.html?view=full#chart');
+  assert.equal(legacySplit.editable, '/workspace/reports/q4 summary.html');
+
+  // 3. Dedicated preview origin /new-tab renders as New Tab with empty editable URL
+  const newTabSplit = splitDisplayUrl('http://127.0.0.1:49210/new-tab');
+  assert.equal(newTabSplit.editable, '');
+  assert.equal(newTabSplit.path, '');
+
+  // 4. DevPortProxy (<port>.hi0.localhost) renders cleanly as localhost:<port>
+  const devPortSplit = splitDisplayUrl('http://5173.hi0.localhost:19876/dashboard?tab=1');
+  assert.equal(devPortSplit.host, 'localhost:5173');
+  assert.equal(devPortSplit.path, '/dashboard?tab=1');
 
   const previewWinHtml = renderToStaticMarkup(
     React.createElement(Hi0BrowserWindow, {
-      tabs: [{ id: 't-prev', appId: 'chromium', title: 'Q4 Summary', url: previewUrl }],
+      tabs: [{ id: 't-prev', appId: 'chromium', title: 'Q4 Summary', url: dedicatedPreviewUrl }],
       activeTabId: 't-prev',
       rect: { x: 20, y: 66, width: 900, height: 600 },
       maximized: false,
@@ -1003,14 +1065,14 @@ test('isHostBrowserMode strictly isolates Host Browser from container Chromium W
   );
   assert.ok(
     !previewWinHtml.includes(secretToken),
-    'space-preview token must never appear in rendered Hi0BrowserWindow markup',
+    'preview token must never appear in rendered Hi0BrowserWindow markup',
   );
   assert.match(previewWinHtml, /workspace/);
 
-  // Structural regression checks on WlandStage.tsx
+  // Structural regression checks on WlandStage.tsx (D7 + D12 hard cut)
   const stageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
-  assert.match(stageSrc, /parseHostedWaylandBrowserTabId\(/);
-  assert.match(stageSrc, /if \(browserBridge && !isHostBrowserMode\)/);
+  assert.doesNotMatch(stageSrc, /parseHostedWaylandBrowserTabId/, 'container-wayland /browser/t/ DOM reparenting must stay deleted');
+  assert.doesNotMatch(stageSrc, /isLegacyLinuxFilesAppId/, 'nautilus force-kill loop must stay deleted');
   assert.match(stageSrc, /computeAgentStageWindowFits\(/);
   assert.match(stageSrc, /resolveHostBrowserSurfaceHandoff\(/);
   assert.doesNotMatch(

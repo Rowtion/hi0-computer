@@ -3,6 +3,7 @@ import type { WindowEntry } from 'wland/client';
 import type { BrowserTabItem } from './Hi0BrowserWindow';
 import type { LiveActivityHighlight } from '../types/activity';
 import { useI18n } from '../i18n';
+import { appendViewerTokenToUrl } from '../lib/hub-auth';
 
 export const HOST_BROWSER_FRAME_MAGIC = 0x48; // 'H'
 export const HOST_BROWSER_FRAME_FORMAT_JPEG = 0x01;
@@ -17,8 +18,13 @@ export const MAX_UNATTENDED_BROWSER_RESIZE_HEIGHT = 1800;
 export const MAX_BROWSER_VIEWPORT_WIDTH = 3840;
 export const MAX_BROWSER_VIEWPORT_HEIGHT = 2160;
 
-export type BrowserBackendKind = 'host-cdp' | 'container-wayland';
+export type BrowserBackendKind = 'host-cdp';
 export type HostBrowserActiveSurface = 'host-browser' | 'wayland' | null;
+export type HostBrowserUnavailableReason =
+  | 'no_host_browser'
+  | 'demo_mode'
+  | 'disabled'
+  | 'launch_failed';
 
 export interface HostBrowserViewportSize {
   width: number;
@@ -28,8 +34,11 @@ export interface HostBrowserViewportSize {
 
 export interface HostBrowserStatusResponse {
   ok: boolean;
-  backend: BrowserBackendKind;
+  backend: BrowserBackendKind | string;
   available: boolean;
+  unavailableReason?: HostBrowserUnavailableReason | null;
+  previewOrigin?: string | null;
+  newTabUrl?: string | null;
   running: boolean;
   activeTabId: string | null;
   tabCount: number;
@@ -228,14 +237,37 @@ export function clampBrowserViewportSize(
   };
 }
 
+export function isMcpSidebarViewer(clientId?: string): boolean {
+  return clientId === 'mcp-console' || Boolean(clientId && clientId.startsWith('mcp-app:'));
+}
+
 function isProtectedHostBrowserViewer(opts: {
   interactive: boolean;
   clientId?: string;
 }): boolean {
-  return (
-    !opts.interactive ||
-    opts.clientId === 'mcp-console' ||
-    Boolean(opts.clientId && opts.clientId.startsWith('mcp-app:'))
+  return !opts.interactive || isMcpSidebarViewer(opts.clientId);
+}
+
+/**
+ * Prevent narrow embedded MCP side panes (< 1024px) from fighting a wide desktop `Hi0.app`
+ * viewer for aspect-ratio control of the shared Host GPU Browser viewport (D12).
+ * When the remote browser already holds a desktop-class viewport, the narrow sidebar simply
+ * contain-fits it cleanly instead of pushing a conflicting portrait resize.
+ */
+export function shouldYieldViewportResizeToDesktop(opts: {
+  width: number;
+  clientId?: string;
+  remoteViewport?: ViewportSizeLike | null;
+}): boolean {
+  if (!isMcpSidebarViewer(opts.clientId)) return false;
+  if (!Number.isFinite(opts.width) || opts.width >= MIN_UNATTENDED_BROWSER_RESIZE_WIDTH) {
+    return false;
+  }
+  const rv = opts.remoteViewport;
+  return Boolean(
+    rv &&
+      rv.width >= MIN_UNATTENDED_BROWSER_RESIZE_WIDTH &&
+      rv.height >= MIN_UNATTENDED_BROWSER_RESIZE_HEIGHT,
   );
 }
 
@@ -313,22 +345,6 @@ export function normalizeHostBrowserActiveSurface(
   return undefined;
 }
 
-const WAYLAND_BROWSER_TAB_APP_ID_RE = /^chrome-127\.0\.0\.1__browser_t_([a-z0-9_-]+)-Default$/i;
-
-/**
- * Parse a container Wayland Chromium tab `appId` ONLY when NOT in Host GPU Browser mode.
- * When `isHostBrowserMode` is true, returns `null` so container Chromium Wayland windows
- * render as normal standalone decorated Wayland windows and never hijack `<Hi0BrowserWindow>`.
- */
-export function parseHostedWaylandBrowserTabId(
-  appId: string | undefined,
-  isHostBrowserMode: boolean,
-): string | null {
-  if (isHostBrowserMode) return null;
-  const m = (appId ?? '').trim().match(WAYLAND_BROWSER_TAB_APP_ID_RE);
-  return m ? m[1] : null;
-}
-
 export interface HostBrowserSurfaceHandoffInput {
   isHostBrowserMode: boolean;
   hasBrowserTabs: boolean;
@@ -352,8 +368,11 @@ export interface HostBrowserSurfaceHandoffDecision {
 }
 
 /**
- * Compute z-order & visibility handoff between the Host GPU Browser window (`<Hi0BrowserWindow>`)
- * and Wayland Linux application windows based on Hub's `activeSurface` signal and control state.
+ * Compute z-order handoff between the Host GPU Browser window (`<Hi0BrowserWindow>`)
+ * and Wayland Linux application windows based on Hub's `activeSurface` signal and control state (D12).
+ *
+ * Host Browser is NEVER hidden via `visibility: hidden` when a Wayland app takes focus:
+ * it lowers cleanly behind visible Wayland windows so split-screen and human takeover reveal it naturally.
  */
 export function resolveHostBrowserSurfaceHandoff(
   input: HostBrowserSurfaceHandoffInput,
@@ -390,19 +409,10 @@ export function resolveHostBrowserSurfaceHandoff(
     (input.isAgentControl && Boolean(input.waylandWindowActivatedInAgentControl));
 
   if (waylandDemandsStage) {
-    if (input.isAgentControl) {
-      return {
-        action: 'yield',
-        nextYielded: true,
-        nextMinimized: input.currentBrowserMinimized,
-        nextFocused: false,
-        loweredZIndex,
-      };
-    }
     if (input.visibleWaylandCount > 0) {
       return {
         action: 'lower',
-        nextYielded: input.currentBrowserYielded,
+        nextYielded: false,
         nextMinimized: input.currentBrowserMinimized,
         nextFocused: false,
         loweredZIndex,
@@ -424,7 +434,7 @@ export function resolveHostBrowserSurfaceHandoff(
     };
   }
 
-  if (input.currentBrowserYielded && input.visibleWaylandCount === 0) {
+  if (input.currentBrowserYielded) {
     return {
       action: 'raise',
       nextYielded: false,
@@ -435,7 +445,7 @@ export function resolveHostBrowserSurfaceHandoff(
 
   return {
     action: 'none',
-    nextYielded: input.currentBrowserYielded,
+    nextYielded: false,
     nextMinimized: input.currentBrowserMinimized,
     nextFocused: input.currentBrowserFocused,
   };
@@ -817,7 +827,7 @@ export function buildHostBrowserWsUrl(
 ): string {
   const wsProto = protocol === 'https:' || protocol === 'wss:' ? 'wss' : 'ws';
   const query = clientId ? `?clientId=${encodeURIComponent(clientId)}` : '';
-  return `${wsProto}://${host}/ws/host-browser${query}`;
+  return appendViewerTokenToUrl(`${wsProto}://${host}/ws/host-browser${query}`);
 }
 
 export function reconcileHostBrowserTabs(
@@ -983,8 +993,8 @@ export interface UseHostBrowserControllerOptions {
 }
 
 export function useHostBrowserController(opts: UseHostBrowserControllerOptions) {
-  const [backend, setBackend] = useState<BrowserBackendKind>('container-wayland');
   const [available, setAvailable] = useState(false);
+  const [unavailableReason, setUnavailableReason] = useState<HostBrowserUnavailableReason | null>(null);
   const [viewport, setViewport] = useState<HostBrowserViewportSize>({
     width: 1280,
     height: 800,
@@ -995,9 +1005,11 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
   const [cursor, setCursor] = useState<HostBrowserCursorMessage | null>(null);
   const cursorTimerRef = useRef<number | null>(null);
 
-  const isHostBrowserMode = backend === 'host-cdp' && available;
+  const isHostBrowserMode = available;
   const isHostBrowserModeRef = useRef(isHostBrowserMode);
   isHostBrowserModeRef.current = isHostBrowserMode;
+  const unavailableReasonRef = useRef<HostBrowserUnavailableReason | null>(unavailableReason);
+  unavailableReasonRef.current = unavailableReason;
 
   const optsRef = useRef(opts);
   optsRef.current = opts;
@@ -1015,8 +1027,9 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
 
   const markHostBrowserMode = () => {
     isHostBrowserModeRef.current = true;
-    setBackend('host-cdp');
+    unavailableReasonRef.current = null;
     setAvailable(true);
+    setUnavailableReason(null);
   };
 
   const updateViewport = (next?: HostBrowserViewportSize | null) => {
@@ -1028,18 +1041,18 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
     );
   };
 
-  const refreshStatusRef = useRef<() => Promise<void>>(async () => {});
+  const refreshStatusRef = useRef<() => Promise<boolean>>(async () => false);
   refreshStatusRef.current = async () => {
     try {
       const res = await fetch('/api/browser/status', { cache: 'no-store' });
-      if (!res.ok) return;
+      if (!res.ok) return false;
       const data = (await res.json()) as Partial<HostBrowserStatusResponse>;
-      if (!data.ok) return;
-      if (data.backend === 'host-cdp' && data.available) {
+      if (!data.ok) return false;
+      if (data.available) {
         markHostBrowserMode();
         updateViewport(data.viewport);
         const cur = optsRef.current;
-        if (cur.isClosingAll()) return;
+        if (cur.isClosingAll()) return true;
         const tabCount = typeof data.tabCount === 'number' ? data.tabCount : 0;
         if (data.running && tabCount > 0) {
           const needsTabSync =
@@ -1052,13 +1065,17 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
           cur.onTabsSynced([], null, false);
         }
         applyActiveSurface(data.activeSurface, 'status');
-      } else if (data.backend === 'container-wayland') {
-        isHostBrowserModeRef.current = false;
-        setBackend('container-wayland');
-        setAvailable(false);
+        return true;
       }
+      isHostBrowserModeRef.current = false;
+      setAvailable(false);
+      const reason = data.unavailableReason ?? 'no_host_browser';
+      unavailableReasonRef.current = reason;
+      setUnavailableReason(reason);
+      return false;
     } catch {
       // Ignore transient Hub startup errors
+      return false;
     }
   };
 
@@ -1144,11 +1161,14 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
   return {
     isHostBrowserMode,
     isHostBrowserModeRef,
+    unavailableReason,
+    unavailableReasonRef,
     viewport,
     activeSurface,
     activeSurfaceRef,
     cursor,
     markHostBrowserMode,
+    refreshStatus: () => refreshStatusRef.current(),
     handleStateChange,
     handleAgentCursor,
   };
@@ -1296,6 +1316,15 @@ export function HostBrowserViewport({
     }
     const wrapper = wrapperRef.current;
     if (!wrapper) return;
+    if (
+      shouldYieldViewportResizeToDesktop({
+        width: wrapper.clientWidth,
+        clientId,
+        remoteViewport: serverViewportRef.current,
+      })
+    ) {
+      return;
+    }
     const target = resolveHostBrowserTargetViewport({
       width: wrapper.clientWidth,
       height: wrapper.clientHeight,
@@ -1581,7 +1610,7 @@ export function HostBrowserViewport({
                     ? prev
                     : stateMsg.viewport,
                 );
-                if (stateMsg.running) {
+                if (stateMsg.running && interactiveRef.current && !isMcpSidebarViewer(clientId)) {
                   const wrapper = wrapperRef.current;
                   const target = wrapper
                     ? resolveHostBrowserTargetViewport({

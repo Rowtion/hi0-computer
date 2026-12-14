@@ -19,14 +19,15 @@ import {
   X,
 } from 'lucide-react';
 import {
-  ArcButton,
-  ArcDialog,
-  ArcDialogContent,
-  ArcEmptyState,
-  ArcTooltip,
-} from './ui/arc';
+  Button,
+  Dialog,
+  DialogContent,
+  EmptyState,
+  Tooltip,
+} from './ui';
 import { MacScrollArea } from './components/MacScrollArea';
 import { DockOutputsStack } from './components/DockOutputsStack';
+import { ShellWindowChrome } from './components/ShellWindowChrome';
 import { SpaceQuickLookOverlay } from './components/SpaceQuickLookOverlay';
 import { ACTIVITY_IMAGE_EXTS, extOfName, normalizeWorkspaceRel } from './native-apps/activity-helpers';
 import { formatActivitySummary, type LocalizableActivitySummary } from './lib/activity-summary';
@@ -95,7 +96,6 @@ import {
 import {
   isHandoffVisible,
   resolveHandoffTargetApp,
-  type HandoffState,
 } from './chat/security-helpers';
 import {
   computeDockApps,
@@ -111,7 +111,8 @@ import {
   type GuestAppInfo,
   type UnifiedAppCategory,
 } from './app-catalog';
-import { applyHostSuggestedLocale, useI18n } from './i18n';
+import { applyHostSuggestedLocale, setLocale, useI18n } from './i18n';
+import { appendViewerTokenToUrl } from './lib/hub-auth';
 import {
   WlandStage,
   type CapsuleActionPayload,
@@ -254,6 +255,18 @@ export function App() {
     }
   }, [theme, themePreference, mcpEmbedMode]);
 
+  const userPickedEmbedThemeRef = useRef(false);
+  const remoteThemeSyncRef = useRef(false);
+
+  const handleUserThemePreferenceChange = useCallback(
+    (next: ThemePreference) => {
+      userPickedEmbedThemeRef.current = true;
+      remoteThemeSyncRef.current = false;
+      setThemePreference(next);
+    },
+    [],
+  );
+
   useEffect(() => {
     if (!mcpEmbedMode) return;
     try {
@@ -285,7 +298,7 @@ export function App() {
       if (ev.source !== window.parent) return;
       const msg = ev.data as { type?: unknown; theme?: unknown; locale?: unknown } | null;
       if (!msg || typeof msg !== 'object' || msg.type !== 'hi0-mcp-host-context') return;
-      if (msg.theme === 'light' || msg.theme === 'dark') {
+      if (!userPickedEmbedThemeRef.current && (msg.theme === 'light' || msg.theme === 'dark')) {
         setThemePreference(msg.theme);
       }
       if (typeof msg.locale === 'string' && msg.locale.trim()) {
@@ -459,7 +472,9 @@ export function App() {
   const [uploadingWallpaper, setUploadingWallpaper] = useState(false);
 
   const [controlState, setControlState] = useState<ControlState>('AGENT_CONTROL');
+  const [statusReady, setStatusReady] = useState(false);
   const [hubOffline, setHubOffline] = useState(false);
+  const [retryingOffline, setRetryingOffline] = useState(false);
   const hubOfflineRef = useRef(false);
   const [controlLocked, setControlLocked] = useState<boolean>(false);
   const [waitingExternalTakeover, setWaitingExternalTakeover] = useState<boolean>(false);
@@ -501,12 +516,17 @@ export function App() {
 
   useEffect(() => {
     if (!vmRunning) return;
+    if (mcpEmbedMode && !userPickedEmbedThemeRef.current) return;
+    if (remoteThemeSyncRef.current) {
+      remoteThemeSyncRef.current = false;
+      return;
+    }
     void fetch('/api/system/theme', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ theme }),
+      body: JSON.stringify({ theme, preference: themePreference }),
     }).catch(() => null);
-  }, [theme, vmRunning, waylandReady]);
+  }, [theme, themePreference, vmRunning, waylandReady, mcpEmbedMode]);
 
   // Unified desktop window z-index allocator shared by Wayland windows, Chromium, and First-Party Native Apps.
   // Normal windows sit in 100..3099 (below Pinned 3200..3799, Dock 4000, Dynamic Island 4250).
@@ -636,7 +656,6 @@ export function App() {
   const [actionHighlight, setActionHighlight] = useState<LiveActivityHighlight | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const [takeoverReason, setTakeoverReason] = useState<string | null>(null);
-  const [handoffState, setHandoffState] = useState<HandoffState | null>(null);
   const [pendingFolderLinks, setPendingFolderLinks] = useState<PendingHostFolderLinkRequest[]>([]);
   const [launcherOpen, setLauncherOpen] = useState(false);
   const [launcherCategory, setLauncherCategory] = useState<'all' | UnifiedAppCategory>('all');
@@ -821,6 +840,7 @@ export function App() {
       if (!res.ok) return;
       const data = (await res.json()) as StatusResponse;
       if (!data.ok) return;
+      setStatusReady(true);
       if (data.demoMode) {
         setDemoMode(true);
         setOsOnboardingOpen(false);
@@ -866,7 +886,11 @@ export function App() {
       setBlockedCidrs(Array.isArray(data.vm.blockedCidrs) ? data.vm.blockedCidrs : []);
       if (data.vm.workspaceDir) setWorkspaceDir(data.vm.workspaceDir);
       if (Array.isArray(data.vm.apps) && data.vm.apps.length > 0) {
-        setApps(data.vm.apps);
+        const hasHostBrowser = data.vm.apps.some((a) => a.id === 'chromium');
+        const nextApps = hasHostBrowser
+          ? data.vm.apps
+          : [DEFAULT_GUEST_APPS[0], ...data.vm.apps];
+        setApps(nextApps);
       }
       if (Array.isArray(data.vm.recentLaunchIssues)) {
         for (const issue of data.vm.recentLaunchIssues) {
@@ -898,10 +922,11 @@ export function App() {
       if (!res.ok) return;
       const data = (await res.json()) as WallpaperResponse;
       if (!data.ok) return;
-      setCustomWallpaperUrl(data.url);
-      syncCustomWallpaper(data.url, Boolean(data.hasCustom));
+      const resolvedUrl = data.url ? appendViewerTokenToUrl(data.url) : data.url;
+      setCustomWallpaperUrl(resolvedUrl);
+      syncCustomWallpaper(resolvedUrl, Boolean(data.hasCustom));
       syncServerWallpaperState(data.state ?? null, {
-        customUrl: data.url,
+        customUrl: resolvedUrl,
         hasCustom: Boolean(data.hasCustom),
       });
     } catch {
@@ -984,7 +1009,9 @@ export function App() {
       if (cancelled) return;
       const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
       const controlQuery = mcpEmbedMode ? `?clientId=${encodeURIComponent(consoleClientId)}` : '';
-      const sock = new WebSocket(`${protocol}://${window.location.host}/ws/control${controlQuery}`);
+      const sock = new WebSocket(
+        appendViewerTokenToUrl(`${protocol}://${window.location.host}/ws/control${controlQuery}`),
+      );
       ws = sock;
       wsRef.current = sock;
       sock.onopen = () => {
@@ -1069,12 +1096,38 @@ export function App() {
           } else if (msg.type === 'takeover.requested') {
             setTakeoverReason(msg.reason);
           } else if (msg.type === 'wallpaper.changed') {
-            setCustomWallpaperUrl(msg.url);
-            syncCustomWallpaper(msg.url, Boolean(msg.hasCustom));
+            const resolvedUrl = msg.url ? appendViewerTokenToUrl(msg.url) : msg.url;
+            setCustomWallpaperUrl(resolvedUrl);
+            syncCustomWallpaper(resolvedUrl, Boolean(msg.hasCustom));
             syncServerWallpaperState(msg.state ?? null, {
-              customUrl: msg.url,
+              customUrl: resolvedUrl,
               hasCustom: Boolean(msg.hasCustom),
             });
+          } else {
+            const ext = msg as unknown as {
+              type?: string;
+              theme?: unknown;
+              preference?: unknown;
+              locale?: unknown;
+            };
+            if (ext.type === 'theme.changed') {
+              if (!mcpEmbedMode || userPickedEmbedThemeRef.current) {
+                const nextPref =
+                  ext.preference === 'light' || ext.preference === 'dark' || ext.preference === 'system'
+                    ? ext.preference
+                    : ext.theme === 'light' || ext.theme === 'dark'
+                      ? ext.theme
+                      : null;
+                if (nextPref) {
+                  remoteThemeSyncRef.current = true;
+                  setThemePreference(nextPref);
+                }
+              }
+            } else if (ext.type === 'locale.changed') {
+              if (ext.locale === 'zh-Hans' || ext.locale === 'en') {
+                void setLocale(ext.locale, { persist: false, syncStorage: !mcpEmbedMode });
+              }
+            }
           }
         } catch {
           // Ignore
@@ -1157,7 +1210,7 @@ export function App() {
     const connect = () => {
       if (cancelled) return;
       const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-      ws = new WebSocket(`${protocol}://${window.location.host}/ws/activity`);
+      ws = new WebSocket(appendViewerTokenToUrl(`${protocol}://${window.location.host}/ws/activity`));
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(String(event.data)) as
@@ -1350,7 +1403,7 @@ export function App() {
     setContextMenu(null);
   }, [controlState]);
 
-  const handoffVisible = isHandoffVisible(controlState, handoffState);
+  const handoffVisible = isHandoffVisible(controlState);
   const folderApprovalVisible = pendingFolderLinks.length > 0;
 
   useEffect(() => {
@@ -1359,14 +1412,14 @@ export function App() {
       return;
     }
     if (handoffAutoRaisedRef.current) return;
-    const targetApp = resolveHandoffTargetApp(handoffState, 'chromium');
+    const targetApp = resolveHandoffTargetApp('chromium');
     const targetInfo = apps.find((a) => a.id === targetApp);
     const matched = findMatchingWindows(windows, targetInfo ?? targetApp);
     if (matched.length > 0) {
       matched[0].raise();
       handoffAutoRaisedRef.current = true;
     }
-  }, [handoffVisible, handoffState, apps, windows]);
+  }, [handoffVisible, apps, windows]);
 
   useEffect(() => {
     if (launcherOpen) {
@@ -1427,19 +1480,21 @@ export function App() {
     }
   }, [sendControl, consoleClientId]);
 
-  function handlePause() {
-    if (controlState === 'PAUSED') {
-      const sent = sendControl({ type: 'control.resume', clientId: consoleClientId });
-      if (!sent) {
-        void fetch('/api/control/resume', { method: 'POST' }).catch(() => null);
-      }
-    } else {
-      const sent = sendControl({ type: 'control.pause', clientId: consoleClientId });
-      if (!sent) {
-        void fetch('/api/control/pause', { method: 'POST' }).catch(() => null);
-      }
+  const handlePauseAgent = useCallback(() => {
+    setControlState('PAUSED');
+    const sent = sendControl({ type: 'control.pause', clientId: consoleClientId });
+    if (!sent) {
+      void fetch('/api/control/pause', { method: 'POST' }).catch(() => null);
     }
-  }
+  }, [sendControl, consoleClientId]);
+
+  const handleResumeAgent = useCallback(() => {
+    setControlState('AGENT_CONTROL');
+    const sent = sendControl({ type: 'control.resume', clientId: consoleClientId });
+    if (!sent) {
+      void fetch('/api/control/resume', { method: 'POST' }).catch(() => null);
+    }
+  }, [sendControl, consoleClientId]);
 
   // Mark workspace outputs as seen whenever the user is actively viewing the Dock outputs stack or Activity window
   useEffect(() => {
@@ -1458,7 +1513,6 @@ export function App() {
   quickLookPathRef.current = quickLookPath;
   const settingsOpenRef = useRef(settingsOpen);
   settingsOpenRef.current = settingsOpen;
-  const statusReady = status !== null;
 
   useEffect(() => {
     if (!statusReady) return;
@@ -2434,11 +2488,44 @@ export function App() {
     [activityEntries, theme, locale],
   );
 
+  const handleRetryOffline = useCallback(async () => {
+    if (retryingOffline) return;
+    setRetryingOffline(true);
+    try {
+      const res = await fetch('/api/health', { cache: 'no-store' });
+      if (res.ok) {
+        hubOfflineRef.current = false;
+        setHubOffline(false);
+        void refreshStatus();
+        void refreshWallpaper();
+      }
+    } catch {
+      // Hub still offline
+    } finally {
+      setRetryingOffline(false);
+    }
+  }, [retryingOffline, refreshStatus, refreshWallpaper]);
+
   if (hubOffline) {
     return (
-      <div className="hi0-hub-offline" role="status" aria-live="polite">
-        <span className="hi0-hub-offline__label">{t('hub.offline.title')}</span>
-      </div>
+      <>
+        <ShellWindowChrome windowsShell={windowsShell} showDragStrip />
+        <div className="hi0-hub-offline" role="status" aria-live="polite">
+          <div className="hi0-hub-offline__card">
+            <span className="hi0-hub-offline__label">{t('hub.offline.title')}</span>
+            <p className="hi0-hub-offline__hint">{t('hub.offline.hint')}</p>
+            <button
+              type="button"
+              className="hi0-hub-offline__retry"
+              disabled={retryingOffline}
+              onClick={() => void handleRetryOffline()}
+            >
+              <RefreshCw size={13.5} className={retryingOffline ? 'hi0-spin' : undefined} aria-hidden="true" />
+              <span>{t('stage.status.retry')}</span>
+            </button>
+          </div>
+        </div>
+      </>
     );
   }
 
@@ -2495,7 +2582,6 @@ export function App() {
           }
         }}
         onOpenActivity={() => setActivityDrawerOpen(true)}
-        onRedirectNativeApp={(id) => openNativeApp(id)}
         onAgentStageCountChange={setAgentStageWindowCount}
         onWlandReady={(wl) => {
           wlandRef.current = wl;
@@ -2533,17 +2619,10 @@ export function App() {
             {!folderApprovalVisible ? (
               <HandoffBanner
                 controlState={controlState}
-                handoff={handoffState}
                 takeoverReason={takeoverReason}
                 externalClient={recentExternalClient}
                 externalWaiting={waitingExternalTakeover}
-                onFocusTarget={(appId) => {
-                  const targetInfo = apps.find((a) => a.id === appId);
-                  const matched = findMatchingWindows(windows, targetInfo ?? appId);
-                  matched[0]?.raise();
-                }}
                 onResumed={(mode) => {
-                  setHandoffState(null);
                   setTakeoverReason(null);
                   if (mode === 'external_ready') {
                     pushDesktopToast({
@@ -2619,54 +2698,10 @@ export function App() {
       ) : null}
 
       {/* Invisible native top drag strip + always-on Windows caption controls + Centered Floating Status Capsule */}
-      {!fullscreenWindow && !setupModalOpen ? (
-        <div
-          className="hi0-shell-drag-strip"
-          aria-hidden="true"
-          onMouseDown={(ev) => {
-            if (ev.button !== 0) return;
-            window.hi0Native?.startWindowDrag?.();
-          }}
-          onDoubleClick={() => {
-            window.hi0Native?.toggleWindowZoom?.();
-          }}
-        />
-      ) : null}
-
-      {windowsShell ? (
-        <div className="hi0-shell-win-controls" role="group" aria-label={t('desktop.window.controlsAria')}>
-          <button
-            type="button"
-            className="hi0-shell-win-controls__btn"
-            aria-label={t('stage.window.minimize')}
-            onClick={() => window.hi0Native?.minimizeWindow?.()}
-          >
-            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-              <path d="M1 5h8" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            className="hi0-shell-win-controls__btn"
-            aria-label={t('stage.window.maximize')}
-            onClick={() => window.hi0Native?.toggleWindowZoom?.()}
-          >
-            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-              <rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" strokeWidth="1.1" rx="0.8" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            className="hi0-shell-win-controls__btn hi0-shell-win-controls__btn--close"
-            aria-label={t('common.close')}
-            onClick={() => window.hi0Native?.closeWindow?.()}
-          >
-            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-              <path d="M1.8 1.8l6.4 6.4M8.2 1.8L1.8 8.2" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
-            </svg>
-          </button>
-        </div>
-      ) : null}
+      <ShellWindowChrome
+        windowsShell={windowsShell}
+        showDragStrip={!fullscreenWindow && !setupModalOpen}
+      />
 
       {!folderApprovalVisible && !fullscreenWindow && !setupModalOpen ? (
         <>
@@ -2694,8 +2729,8 @@ export function App() {
             onHandback={handleHandback}
             onLockHuman={handleLockHuman}
             onUnlockHuman={handleUnlockHuman}
-            onPauseAgent={handlePause}
-            onResumeAgent={handlePause}
+            onPauseAgent={handlePauseAgent}
+            onResumeAgent={handleResumeAgent}
             onOpenOutput={(path) => void handleOpenWorkspaceOutput(path)}
             onRenamedSession={(traceId, nextTitle) => {
               setLiveHierarchies((prev) =>
@@ -2764,10 +2799,15 @@ export function App() {
       ) : null}
 
       {/* Layer 3: Centered Glass Bottom Dock (Quiet Native macOS feel; auto-hidden during Agent Stage) */}
+      {(() => {
+        const dockHidden = agentStageMode || (Boolean(fullscreenWindow) && !dockPeek);
+        return (
       <nav
         className="hi0-dock"
         aria-label={t('dock.navAria')}
-        data-hidden={agentStageMode || (Boolean(fullscreenWindow) && !dockPeek)}
+        data-hidden={dockHidden}
+        aria-hidden={dockHidden || undefined}
+        inert={dockHidden ? true : undefined}
         onMouseEnter={() => {
           if (fullscreenWindow) setDockPeek(true);
         }}
@@ -2776,7 +2816,7 @@ export function App() {
         }}
       >
         {/* Section 1 (Left): Pinned Apps — Launchpad, Core & User-Pinned Apps, Store, Settings */}
-        <ArcTooltip content={t('dock.launchpad')}>
+        <Tooltip content={t('dock.launchpad')}>
           <button
             type="button"
             className="hi0-dock__item"
@@ -2787,7 +2827,7 @@ export function App() {
           >
             <SystemLauncherIcon size={34} />
           </button>
-        </ArcTooltip>
+        </Tooltip>
 
         {pinnedDockItems.map((item) => {
           const matched = findMatchingWindows(windows, item);
@@ -2804,7 +2844,7 @@ export function App() {
           const title = formatAppTitle(item, locale);
 
           return (
-            <ArcTooltip key={item.id} content={title}>
+            <Tooltip key={item.id} content={title}>
               <button
                 type="button"
                 className="hi0-dock__item"
@@ -2826,11 +2866,11 @@ export function App() {
                 )}
                 <span className="hi0-dock__dot" data-open={isOpen} aria-hidden="true" />
               </button>
-            </ArcTooltip>
+            </Tooltip>
           );
         })}
 
-        <ArcTooltip
+        <Tooltip
           content={
             hasUpdateAvailable && updateInfo?.latestVersion
               ? `${t('catalog.app.settings')} · v${updateInfo.latestVersion}`
@@ -2858,7 +2898,7 @@ export function App() {
             ) : null}
             <span className="hi0-dock__dot" data-open={settingsOpen} aria-hidden="true" />
           </button>
-        </ArcTooltip>
+        </Tooltip>
 
         {/* Section 2 (Middle): Transient Running Apps (unpinned Linux and native apps) */}
         {renderedDynamicDock.length > 0 ? (
@@ -2889,7 +2929,7 @@ export function App() {
               data-dynamic="true"
               data-exiting={exiting}
             >
-              <ArcTooltip content={title}>
+              <Tooltip content={title}>
                 <button
                   type="button"
                   className="hi0-dock__item"
@@ -2911,7 +2951,7 @@ export function App() {
                   )}
                   <span className="hi0-dock__dot" data-open={isOpen} aria-hidden="true" />
                 </button>
-              </ArcTooltip>
+              </Tooltip>
             </span>
           );
         })}
@@ -2934,6 +2974,8 @@ export function App() {
           }}
         />
       </nav>
+        );
+      })()}
 
       {/* Layer 4: Frosted Glass Applications Launchpad */}
       {launcherOpen ? (
@@ -3016,7 +3058,7 @@ export function App() {
             <MacScrollArea className="hi0-launcher__scroll">
               {filteredCatalog.length === 0 && searchQuery.trim() ? (
                 <div className="hi0-launcher__empty">
-                  <ArcEmptyState
+                  <EmptyState
                     title={t('desktop.launcher.noMatchTitle')}
                     icon={<Search size={20} />}
                   />
@@ -3133,7 +3175,7 @@ export function App() {
         onAgentChanged={() => setAgentRevision((r) => r + 1)}
         agentControlActive={agentActive}
         theme={theme}
-        onThemeChange={(next) => setThemePreference(next)}
+        onThemeChange={handleUserThemePreferenceChange}
         onOpenSettings={() => setSettingsOpen(true)}
         onFocus={focusNativeApp}
         onMinimize={minimizeNativeApp}
@@ -3168,8 +3210,8 @@ export function App() {
             demoMode={demoMode}
             theme={theme}
             themePreference={themePreference}
-            onThemeChange={(next) => setThemePreference(next)}
-            onThemePreferenceChange={setThemePreference}
+            onThemeChange={handleUserThemePreferenceChange}
+            onThemePreferenceChange={handleUserThemePreferenceChange}
             customWallpaperUrl={customWallpaperUrl}
             uploadingWallpaper={uploadingWallpaper}
             onUploadWallpaper={(file) => void handleWallpaperFile(file)}
@@ -3276,13 +3318,13 @@ export function App() {
 
       <SystemContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
 
-      <ArcDialog
+      <Dialog
         open={confirmUninstallApp !== null}
         onOpenChange={(next) => {
           if (!next) setConfirmUninstallApp(null);
         }}
       >
-        <ArcDialogContent
+        <DialogContent
           title={
             confirmUninstallApp
               ? t('desktop.uninstall.title', { name: formatAppTitle(confirmUninstallApp, locale) })
@@ -3293,14 +3335,14 @@ export function App() {
           <div className="hi0-confirm-body">
             <p className="hi0-confirm-text">{t('desktop.uninstall.description')}</p>
             <div className="hi0-confirm-actions">
-              <ArcButton
+              <Button
                 size="sm"
                 variant="secondary"
                 onClick={() => setConfirmUninstallApp(null)}
               >
                 {t('common.cancel')}
-              </ArcButton>
-              <ArcButton
+              </Button>
+              <Button
                 size="sm"
                 variant="danger"
                 disabled={!confirmUninstallApp || uninstallingAppId === confirmUninstallApp.id}
@@ -3321,11 +3363,11 @@ export function App() {
                 }}
               >
                 {t('desktop.uninstall.confirm')}
-              </ArcButton>
+              </Button>
             </div>
           </div>
-        </ArcDialogContent>
-      </ArcDialog>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

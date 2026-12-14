@@ -97,7 +97,7 @@ const KNOWN_APP_CATEGORY_BY_ID: Record<string, UnifiedAppCategory> = {
   __hi0_store__: 'utility',
   __hi0_settings__: 'utility',
   chromium: 'utility',
-  nautilus: 'utility',
+  files: 'utility',
   galculator: 'utility',
   'gnome-calculator': 'utility',
   baobab: 'utility',
@@ -118,7 +118,6 @@ const KNOWN_APP_CATEGORY_BY_ID: Record<string, UnifiedAppCategory> = {
   siyuan: 'work',
   zotero: 'work',
   okular: 'work',
-  canvas: 'create',
   eog: 'create',
   loupe: 'create',
   celluloid: 'create',
@@ -184,16 +183,6 @@ export const DEFAULT_GUEST_APPS: GuestAppInfo[] = [
     pinnedInDock: true,
   },
   {
-    id: 'nautilus',
-    title: '文件管理器',
-    kind: 'builtin',
-    installed: true,
-    preinstalled: true,
-    running: false,
-    pid: null,
-    pinnedInDock: false,
-  },
-  {
     id: 'foot',
     title: '终端',
     kind: 'builtin',
@@ -202,16 +191,6 @@ export const DEFAULT_GUEST_APPS: GuestAppInfo[] = [
     running: false,
     pid: null,
     pinnedInDock: true,
-  },
-  {
-    id: 'canvas',
-    title: '画板',
-    kind: 'builtin',
-    installed: true,
-    preinstalled: true,
-    running: false,
-    pid: null,
-    pinnedInDock: false,
   },
   {
     id: 'gnome-text-editor',
@@ -235,11 +214,8 @@ export function formatAppTitle(
   app: Pick<GuestAppInfo, 'id' | 'title'>,
   localeOverride?: LocaleId,
 ): string {
-  if (app.id === 'nautilus' || app.id === 'files') return t('catalog.app.files', undefined, localeOverride);
+  if (app.id === 'files') return t('catalog.app.files', undefined, localeOverride);
   if (app.id === 'foot' || app.id === 'terminal') return t('catalog.app.terminal', undefined, localeOverride);
-  if (app.id === 'canvas' || app.id === 'draw-guess' || app.id === 'game-draw-guess') {
-    return t('catalog.app.canvas', undefined, localeOverride);
-  }
   if (app.id === 'eog' || app.id === 'loupe' || app.id === 'papers' || app.id === 'preview') {
     return t('catalog.app.preview', undefined, localeOverride);
   }
@@ -291,12 +267,10 @@ function splitAppIdSegments(value: string): string[] {
     .filter(Boolean);
 }
 
+const HOST_BROWSER_WINDOW_KEY = '__hi0_browser__';
+
 function isBuiltInChromiumWindowAppId(winAppId: string): boolean {
-  return (
-    winAppId === 'chromium' ||
-    winAppId === 'chromium-browser' ||
-    winAppId.startsWith('chrome-127.0.0.1__browser_t_')
-  );
+  return winAppId === 'chromium' || winAppId === 'chromium-browser';
 }
 
 function normalizeChromeAppId(winAppId: string): string {
@@ -322,7 +296,7 @@ export function findMatchingWindows(
   const compactId = compactToken(idNeedle);
   const titleNeedle = appTitle?.trim().toLowerCase() || '';
 
-  return windows.filter((w) => {
+  const matched = windows.filter((w) => {
     const winAppId = w.appId.trim().toLowerCase();
     const winTitle = w.title.trim().toLowerCase();
 
@@ -331,7 +305,7 @@ export function findMatchingWindows(
     }
 
     if (idNeedle === 'chromium') {
-      return isBuiltInChromiumWindowAppId(winAppId);
+      return w.key === HOST_BROWSER_WINDOW_KEY || isBuiltInChromiumWindowAppId(winAppId);
     }
 
     if (winAppId) {
@@ -347,11 +321,21 @@ export function findMatchingWindows(
     if (titleNeedle.length >= 3 && hasBoundaryToken(winTitle, titleNeedle)) return true;
     return false;
   });
+
+  if (idNeedle === 'chromium' && matched.length > 1) {
+    // Always prioritize the single Host GPU Browser window (__hi0_browser__) so no stray
+    // Wayland Chromium window can ever hijack Dock clicks, Launchpad, or Handoff focus.
+    matched.sort((a, b) => {
+      const aHost = a.key === HOST_BROWSER_WINDOW_KEY ? 0 : 1;
+      const bHost = b.key === HOST_BROWSER_WINDOW_KEY ? 0 : 1;
+      return aHost - bHost;
+    });
+  }
+  return matched;
 }
 
 export function isPinnedDockApp(app: GuestAppInfo): boolean {
   if (!isDesktopGuiApp(app)) return false;
-  if (app.id === 'nautilus') return false;
   return Boolean(app.pinnedInDock) || app.id === 'chromium' || app.id === 'foot';
 }
 
@@ -457,8 +441,6 @@ export interface WindowAppBadge {
 const KNOWN_WINDOW_APP_LABELS: Record<string, { id: string; label?: string; labelKey?: MessageKey }> = {
   chromium: { id: 'chromium', label: 'Chromium' },
   'chromium-browser': { id: 'chromium', label: 'Chromium' },
-  nautilus: { id: 'nautilus', labelKey: 'catalog.app.files' },
-  'org.gnome.nautilus': { id: 'nautilus', labelKey: 'catalog.app.files' },
   foot: { id: 'foot', labelKey: 'catalog.app.terminal' },
   eog: { id: 'eog', labelKey: 'catalog.app.preview' },
   'org.gnome.eog': { id: 'eog', labelKey: 'catalog.app.preview' },
@@ -494,7 +476,6 @@ const KNOWN_WINDOW_APP_LABELS: Record<string, { id: string; label?: string; labe
   dbeaver: { id: 'dbeaver', label: 'DBeaver CE' },
   'chrome-127.0.0.1__-default': { id: 'marimo', label: 'marimo' },
   'chrome-127.0.0.1__lab-default': { id: 'jupyterlab', label: 'JupyterLab' },
-  'chrome-127.0.0.1__apps_canvas-default': { id: 'canvas', labelKey: 'catalog.app.canvas' },
 };
 
 function resolveKnownWindowLabel(

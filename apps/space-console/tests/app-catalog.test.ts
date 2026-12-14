@@ -53,16 +53,6 @@ const SAMPLE_APPS: GuestAppInfo[] = [
     pinnedInDock: true,
   },
   {
-    id: 'nautilus',
-    title: 'Files',
-    kind: 'builtin',
-    installed: true,
-    preinstalled: true,
-    running: false,
-    pid: null,
-    pinnedInDock: true,
-  },
-  {
     id: 'foot',
     title: 'Terminal',
     kind: 'builtin',
@@ -153,7 +143,7 @@ test('isDesktopGuiApp excludes CLI tools, legacy webapp entries, and footclient 
   assert.equal(isDesktopGuiApp({ id: 'git', kind: 'cli' }), false);
   assert.equal(isDesktopGuiApp({ id: 'footclient', kind: 'desktop' }), false);
   assert.equal(isDesktopGuiApp({ id: 'legacy-web', kind: 'webapp' as unknown as GuestAppInfo['kind'] }), false);
-  assert.equal(isDesktopGuiApp({ id: 'nautilus', kind: 'builtin' }), true);
+  assert.equal(isDesktopGuiApp({ id: 'foot', kind: 'builtin' }), true);
   assert.equal(isDesktopGuiApp({ id: 'gimp', kind: 'catalog' }), true);
 });
 
@@ -194,20 +184,15 @@ test('filterLauncherApps excludes CLI tools and footclient across all tabs and s
   assert.deepEqual(filterLauncherApps(SAMPLE_APPS, 'all', 'ffmpeg'), []);
 });
 
-test('findMatchingWindows matches Chromium browser tabs and GNOME reverse-DNS appIds without cross-matching', () => {
+test('findMatchingWindows prioritizes Host GPU Browser (__hi0_browser__) and matches GNOME reverse-DNS appIds without cross-matching', () => {
+  const hostBrowserWin = makeWindow({ key: '__hi0_browser__', appId: 'chromium', title: 'Hi0 Browser' });
   const chromiumWin = makeWindow({ key: 'w-chr', appId: 'chromium', title: 'Example Domain - Chromium' });
-  const chromiumGithubTab = makeWindow({
-    key: 'w-chr-gh',
-    appId: 'chrome-127.0.0.1__browser_t_t1-Default',
-    title: 'GitHub · Change is constant',
-  });
   const chromiumNotionTab = makeWindow({
     key: 'w-chr-n',
     appId: 'chromium',
     title: 'Workspace - Notion',
   });
   const footWin = makeWindow({ key: 'w-f', appId: 'foot', title: 'guiuser@hi0: ~/github-bot' });
-  const nautilusWin = makeWindow({ key: 'w-files', appId: 'org.gnome.Nautilus', title: 'workspace' });
   const editorWin = makeWindow({ key: 'w-ed', appId: 'org.gnome.TextEditor', title: 'notes.md' });
   const celluloidWin = makeWindow({
     key: 'w-vid',
@@ -217,10 +202,9 @@ test('findMatchingWindows matches Chromium browser tabs and GNOME reverse-DNS ap
 
   const allWins = [
     chromiumWin,
-    chromiumGithubTab,
+    hostBrowserWin,
     chromiumNotionTab,
     footWin,
-    nautilusWin,
     editorWin,
     celluloidWin,
   ];
@@ -228,17 +212,13 @@ test('findMatchingWindows matches Chromium browser tabs and GNOME reverse-DNS ap
   // CLI git never matches anything (especially not GitHub!)
   assert.deepEqual(findMatchingWindows(allWins, SAMPLE_APPS.find((a) => a.id === 'git')!), []);
 
-  // Chromium matches normal Chromium browser windows & hosted browser tabs
+  // Host GPU Browser (__hi0_browser__) MUST be prioritized first for single browser Dock identity (D12)
   assert.deepEqual(
     findMatchingWindows(allWins, SAMPLE_APPS.find((a) => a.id === 'chromium')!).map((w) => w.key),
-    ['w-chr', 'w-chr-gh', 'w-chr-n'],
+    ['__hi0_browser__', 'w-chr', 'w-chr-n'],
   );
 
   // GNOME 48 reverse-DNS appIds match even when titles don't mention the app name
-  assert.deepEqual(
-    findMatchingWindows(allWins, SAMPLE_APPS.find((a) => a.id === 'nautilus')!).map((w) => w.key),
-    ['w-files'],
-  );
   assert.deepEqual(
     findMatchingWindows(allWins, SAMPLE_APPS.find((a) => a.id === 'gnome-text-editor')!).map((w) => w.key),
     ['w-ed'],
@@ -251,7 +231,7 @@ test('findMatchingWindows matches Chromium browser tabs and GNOME reverse-DNS ap
 
 test('formatAppTitle and validators handle edge cases cleanly', () => {
   assert.equal(formatAppTitle({ id: 'chromium' }), 'Chromium');
-  assert.equal(formatAppTitle({ id: 'nautilus' }, 'zh-Hans'), '文件管理器');
+  assert.equal(formatAppTitle({ id: 'files' }, 'zh-Hans'), '文件管理器');
   assert.equal(formatAppTitle({ id: 'foot' }, 'zh-Hans'), '终端');
   assert.equal(formatAppTitle({ id: 'eog' }, 'zh-Hans'), '预览');
   assert.equal(formatAppTitle({ id: 'custom', title: 'My App' }), 'My App');
@@ -264,10 +244,10 @@ test('formatAppTitle and validators handle edge cases cleanly', () => {
 });
 
 test('resolveWindowAppBadge pins static App icon & label regardless of dynamic window title', () => {
-  const filesHome = resolveWindowAppBadge('org.gnome.Nautilus', SAMPLE_APPS, 'Home');
-  const filesWorkspace = resolveWindowAppBadge('org.gnome.Nautilus', SAMPLE_APPS, 'workspace');
-  assert.deepEqual(filesHome, { id: 'nautilus', label: 'Files', iconUrl: '/api/apps/nautilus/icon' });
-  assert.deepEqual(filesWorkspace, filesHome);
+  const editorDoc1 = resolveWindowAppBadge('org.gnome.TextEditor', SAMPLE_APPS, 'notes.md');
+  const editorDoc2 = resolveWindowAppBadge('org.gnome.TextEditor', SAMPLE_APPS, 'readme.txt');
+  assert.deepEqual(editorDoc1, { id: 'gnome-text-editor', label: 'Text Editor', iconUrl: '/api/apps/gnome-text-editor/icon' });
+  assert.deepEqual(editorDoc2, editorDoc1);
 
   const chromeLong = resolveWindowAppBadge(
     'chromium-browser',

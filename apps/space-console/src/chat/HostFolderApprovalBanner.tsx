@@ -1,10 +1,9 @@
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { Check, FolderGit2, LoaderCircle, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { motionTokens } from '../ui';
+import { motionTokens, Tooltip } from '../ui';
 import { useI18n } from '../i18n';
 import type { BuiltinClientId } from '../onboarding/ai-agents';
-import { ArcTooltip } from '../ui/arc';
 import {
   resolveFolderLinkRequest,
   type PendingHostFolderLinkRequest,
@@ -125,7 +124,7 @@ export function HostFolderApprovalBanner({
             </div>
           </div>
 
-          <ArcTooltip content={denyLabel} side="bottom">
+          <Tooltip content={denyLabel} side="bottom">
             <motion.button
               key="hi0-folder-deny-orb"
               type="button"
@@ -149,9 +148,9 @@ export function HostFolderApprovalBanner({
             >
               <X size={14} strokeWidth={2.3} aria-hidden="true" />
             </motion.button>
-          </ArcTooltip>
+          </Tooltip>
 
-          <ArcTooltip content={allowLabel} side="bottom">
+          <Tooltip content={allowLabel} side="bottom">
             <motion.button
               key="hi0-folder-allow-orb"
               type="button"
@@ -179,7 +178,7 @@ export function HostFolderApprovalBanner({
                 <Check size={15} strokeWidth={2.4} aria-hidden="true" />
               )}
             </motion.button>
-          </ArcTooltip>
+          </Tooltip>
         </motion.div>
       ) : null}
     </AnimatePresence>

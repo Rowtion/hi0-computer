@@ -165,7 +165,25 @@ export function NativeAppManager({
             onMinimize={() => onMinimize(id)}
             onClose={() => onClose(id)}
           >
-            <Suspense fallback={null}>
+            <Suspense
+              fallback={
+                <div
+                  role="status"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    width: '100%',
+                    height: '100%',
+                    fontSize: 13,
+                    color: 'var(--hi0-ink-secondary)',
+                    background: 'var(--hi0-canvas)',
+                  }}
+                >
+                  {t('quickLook.loading')}
+                </div>
+              }
+            >
               {id === 'files' ? (
                 <Hi0FilesApp
                   demoMode={demoMode}

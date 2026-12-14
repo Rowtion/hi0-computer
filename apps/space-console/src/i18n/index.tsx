@@ -12,7 +12,7 @@ import {
   type MessageDict,
   type MessageVars,
 } from './types';
-import { detectClientHostOs } from '../lib/host-platform';
+import { detectClientHostOs, type ClientHostOs } from '../lib/host-platform';
 
 export {
   DEFAULT_LOCALE,
@@ -187,20 +187,42 @@ const WIN_EXPLORER_LABEL: Record<LocaleId, string> = {
   en: 'File Explorer',
 };
 
-function adaptTextForHostOs(text: string, locale: LocaleId): string {
-  if (detectClientHostOs() !== 'windows') return text;
+const LINUX_FOLDER_LABEL: Record<LocaleId, string> = {
+  'zh-Hans': '文件夹',
+  en: 'Folder',
+};
+
+export function adaptTextForHostOs(
+  text: string,
+  locale: LocaleId,
+  hostOsOverride?: ClientHostOs,
+): string {
+  const hostOs = hostOsOverride ?? detectClientHostOs();
+  if (hostOs === 'macos') return text;
   let out = text;
+  if (out.includes('⇧⌘')) {
+    out = out.replace(/⇧⌘/g, 'Ctrl+Shift+');
+  }
   if (out.includes('⌘')) {
     out = out.replace(/⌘/g, 'Ctrl+');
   }
   if (out.includes('访达') || out.includes('Finder')) {
-    const explorer = WIN_EXPLORER_LABEL[locale] ?? 'File Explorer';
-    out = out.replace(/访达|Finder/g, explorer);
+    const fileManager =
+      hostOs === 'windows'
+        ? WIN_EXPLORER_LABEL[locale] ?? 'File Explorer'
+        : LINUX_FOLDER_LABEL[locale] ?? 'Folder';
+    out = out.replace(/访达|Finder/g, fileManager);
   }
   if (out.includes('macOS 钥匙串') || out.includes('macOS Keychain')) {
-    out = out
-      .replace(/macOS 钥匙串/g, 'Windows 凭据保护')
-      .replace(/macOS Keychain/g, 'Windows DPAPI');
+    if (hostOs === 'windows') {
+      out = out
+        .replace(/macOS 钥匙串/g, 'Windows 凭据保护')
+        .replace(/macOS Keychain/g, 'Windows DPAPI');
+    } else {
+      out = out
+        .replace(/macOS 钥匙串/g, '系统凭据存储')
+        .replace(/macOS Keychain/g, 'System Keyring');
+    }
   }
   return out;
 }

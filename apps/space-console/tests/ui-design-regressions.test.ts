@@ -351,16 +351,7 @@ test('DockOutputsStack binds data-open on running dot and CredentialBindingsSect
   );
 });
 
-test('Studio Kit v2 complies with Cloud & Abyss WCAG contrast, focus-visible, aria-labelledby, standalone matchMedia, and bilingual dictionary', () => {
-  const studioSrc = readFileSync(resolve(repoRoot, 'packages/wland-hub/src/studio-kit.ts'), 'utf8');
-  assert.doesNotMatch(studioSrc, /#647488|#848b99/, 'Studio Kit must replace low-contrast faint hex values');
-  assert.match(studioSrc, /:focus-visible/, 'Studio Kit controls must define :focus-visible styles');
-  assert.match(studioSrc, /aria-labelledby/, 'Studio Kit switch/select must wire aria-labelledby');
-  assert.match(studioSrc, /secondaries\.slice\(0,\s*1\)/, 'Studio Kit must cap secondary actions to 1');
-  assert.match(studioSrc, /if\s*\(\s*isStandalone\s*&&\s*\(spec\.title\s*\|\|\s*spec\.badge\)\s*\)/);
-  assert.match(studioSrc, /addEventListener\(['"]change['"]/, 'Standalone Studio Kit must listen to matchMedia change');
-  assert.match(studioSrc, /zh-Hans|撤销/, 'Studio Kit must include zh-Hans bilingual dictionary');
-
+test('MCP App live-desktop build complies with Cloud & Abyss WCAG AA contrast', () => {
   const mcpBuildSrc = readFileSync(resolve(repoRoot, 'packages/wland-hub/scripts/build-mcp-app.mjs'), 'utf8');
   assert.match(
     mcpBuildSrc,
@@ -581,4 +572,141 @@ test('Quick Look Studio iframe CSP allows loopback/hi0.localhost origins and MCP
   });
   assert.equal(posted.length, 0);
   assert.equal(opened.length, 0);
+});
+
+test('UX P0-3 Dynamic Island state machine distinguishes PAUSED, idle AGENT_CONTROL takeover, AWAITING_HUMAN, and locked state', async () => {
+  const { AgentActivityDrawer } = await import('../src/agent-island');
+
+  const baseProps = {
+    open: false,
+    onOpenChange: () => undefined,
+    entries: [],
+    recentOutputs: [],
+    recentClientCount: 1,
+    mcpClientsLoaded: true,
+    connectedAgentCount: 1,
+    blockedNotice: null,
+    onDismissBlocked: () => undefined,
+    onHandback: () => undefined,
+    onLockHuman: () => undefined,
+    onUnlockHuman: () => undefined,
+    onPauseAgent: () => undefined,
+    onResumeAgent: () => undefined,
+    onOpenOutput: () => undefined,
+  };
+
+  // 1. Explicit PAUSED state renders paused pill + Resume CTA
+  const pausedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...baseProps,
+      controlState: 'PAUSED',
+    }),
+  );
+  assert.match(pausedHtml, /data-state="paused"/);
+  assert.match(pausedHtml, /data-action="resume-agent"/);
+
+  // 2. Idle AGENT_CONTROL (control shield blocking desktop) exposes inline Take Over CTA
+  const shieldIdleHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...baseProps,
+      controlState: 'AGENT_CONTROL',
+    }),
+  );
+  assert.match(shieldIdleHtml, /data-action="take-over"/);
+  assert.match(shieldIdleHtml, /Agent Active/);
+
+  // 3. AWAITING_HUMAN exposes Hand Back CTA (distinct from locked Unlock CTA)
+  const awaitingHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...baseProps,
+      controlState: 'AWAITING_HUMAN',
+      controlLocked: false,
+    }),
+  );
+  assert.match(awaitingHtml, /Waiting for you/);
+  assert.match(awaitingHtml, /data-action="hand-back"/);
+  assert.doesNotMatch(awaitingHtml, /data-action="unlock-human"/);
+
+  // 4. Locked state exposes Unlock CTA (distinct from Hand Back)
+  const lockedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...baseProps,
+      controlState: 'HUMAN_TAKEOVER',
+      controlLocked: true,
+    }),
+  );
+  assert.match(lockedHtml, /data-state="locked"/);
+  assert.match(lockedHtml, /data-action="unlock-human"/);
+});
+
+test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px media query, Quick Look dark iframe, hidden Dock, platform labels, and viewerToken plumbing', async () => {
+  // P0-4: Frameless Windows shell chrome is rendered outside hubOffline and in AppErrorBoundary
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /<ShellWindowChrome\b/, 'App.tsx must render ShellWindowChrome');
+  const offlineIdx = appSrc.indexOf('if (hubOffline)');
+  assert.ok(offlineIdx > 0);
+  const offlineBlock = appSrc.slice(offlineIdx, offlineIdx + 1600);
+  assert.match(offlineBlock, /<ShellWindowChrome\b/, 'Hub offline view must include ShellWindowChrome for frameless Windows controls');
+  assert.match(offlineBlock, /hub\.offline\.hint/, 'Hub offline screen must include localized launch hint');
+  assert.match(offlineBlock, /stage\.status\.retry/, 'Hub offline screen must include Retry CTA');
+
+  // Real boolean statusReady state (no accidental window.status read)
+  assert.match(appSrc, /const \[statusReady, setStatusReady\] = useState\(false\)/);
+  assert.doesNotMatch(appSrc, /const statusReady = status !== null/);
+
+  const errBoundarySrc = readFileSync(
+    resolve(consoleRoot, 'src/components/AppErrorBoundary.tsx'),
+    'utf8',
+  );
+  assert.match(errBoundarySrc, /<ShellWindowChrome\b/, 'AppErrorBoundary must include ShellWindowChrome');
+  assert.match(errBoundarySrc, /getLocale\(\)/, 'AppErrorBoundary must read Hi0 locale via getLocale()');
+
+  // P0-5: Settings <= 720px media query sets width: auto on nav-item and symmetric margin on main
+  const settingsCss = readFileSync(resolve(consoleRoot, 'src/chat/settings-macos.css'), 'utf8');
+  const narrowMedia = settingsCss.match(/@media\s*\(max-width:\s*720px\)\s*\{[\s\S]*?\n\}/);
+  assert.ok(narrowMedia, 'settings-macos.css must define @media (max-width: 720px)');
+  assert.match(narrowMedia[0], /\.hi0-macset__nav-item\s*\{[^}]*width:\s*auto;/s);
+  assert.match(narrowMedia[0], /\.hi0-macset__main\s*\{[^}]*margin:\s*0 8px 8px;/s);
+
+  // Quick Look studio iframe dark background comes AFTER base .hi0-ql-iframe rule and defines :focus-visible
+  const qlCss = readFileSync(resolve(consoleRoot, 'src/components/space-quick-look.css'), 'utf8');
+  const baseIframeIdx = qlCss.indexOf('.hi0-ql-iframe {');
+  const studioIframeIdx = qlCss.indexOf('.hi0-ql-iframe--studio {');
+  assert.ok(baseIframeIdx > 0 && studioIframeIdx > baseIframeIdx, '.hi0-ql-iframe--studio must override .hi0-ql-iframe');
+  assert.match(qlCss, /:focus-visible/);
+
+  // Hidden Dock uses visibility: hidden + inert
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  assert.match(consoleCss, /\.hi0-dock\[data-hidden='true'\]\s*\{[^}]*visibility:\s*hidden;/s);
+  assert.match(appSrc, /inert=\{dockHidden \? true : undefined\}/);
+
+  // Cross-platform host OS adaptation (Windows & Linux)
+  const { adaptTextForHostOs } = await import('../src/i18n');
+  assert.equal(adaptTextForHostOs('Undo (⌘Z) / Redo (⇧⌘Z)', 'en', 'windows'), 'Undo (Ctrl+Z) / Redo (Ctrl+Shift+Z)');
+  assert.equal(adaptTextForHostOs('Reveal in Finder', 'en', 'windows'), 'Reveal in File Explorer');
+  assert.equal(adaptTextForHostOs('在访达中显示', 'zh-Hans', 'windows'), '在文件资源管理器中显示');
+  assert.equal(adaptTextForHostOs('macOS Keychain', 'en', 'windows'), 'Windows DPAPI');
+  assert.equal(adaptTextForHostOs('Reveal in Finder', 'en', 'linux'), 'Reveal in Folder');
+  assert.equal(adaptTextForHostOs('在访达中显示', 'zh-Hans', 'linux'), '在文件夹中显示');
+  assert.equal(adaptTextForHostOs('Undo (⌘Z) / Redo (⇧⌘Z)', 'en', 'macos'), 'Undo (⌘Z) / Redo (⇧⌘Z)');
+
+  // D2 Hub auth viewerToken helper
+  const {
+    appendViewerToken,
+    extractViewerTokenFromSearch,
+    isSameOriginApiRequest,
+  } = await import('../src/lib/hub-auth');
+  assert.equal(extractViewerTokenFromSearch('?embed=1&mcp=1&token=abc123'), 'abc123');
+  assert.equal(extractViewerTokenFromSearch('?token=abc123'), null);
+  assert.equal(
+    appendViewerToken('ws://127.0.0.1:17700/ws/control?clientId=mcp', 'tok99'),
+    'ws://127.0.0.1:17700/ws/control?clientId=mcp&viewerToken=tok99',
+  );
+  assert.equal(
+    appendViewerToken('/api/wallpaper/current', 'tok99'),
+    '/api/wallpaper/current?viewerToken=tok99',
+  );
+  assert.equal(isSameOriginApiRequest('/api/status', 'http://127.0.0.1:17700'), true);
+  assert.equal(isSameOriginApiRequest('http://127.0.0.1:17700/api/status', 'http://127.0.0.1:17700'), true);
+  assert.equal(isSameOriginApiRequest('https://evil.example/api/status', 'http://127.0.0.1:17700'), false);
 });

@@ -27,6 +27,7 @@ export function Hi0FilesApp({
   const [sortMode, setSortMode] = useState<OutputSortMode>('created');
   const [filter, setFilter] = useState('');
   const [optimisticRemoved, setOptimisticRemoved] = useState<Set<string>>(() => new Set());
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const filterInputRef = useRef<HTMLInputElement | null>(null);
 
   // Sync optimistic removal set whenever fresh server outputs arrive
@@ -42,9 +43,13 @@ export function Hi0FilesApp({
     });
   }, [recentOutputs]);
 
-  // Keyboard shortcuts: Cmd/Ctrl+F focuses filter, Esc clears filter
+  // Keyboard shortcuts: Cmd/Ctrl+F focuses filter, Esc clears filter (only when this window is focused)
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
+      const root = rootRef.current;
+      if (!root) return;
+      const winEl = root.closest('.hi0-window--native');
+      if (winEl && winEl.getAttribute('data-focused') === 'false') return;
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'f') {
         ev.preventDefault();
         filterInputRef.current?.focus();
@@ -103,7 +108,11 @@ export function Hi0FilesApp({
   }, []);
 
   const openHostLabel =
-    hostOs === 'linux' ? t('outputs.host.openFolder') : t('outputs.host.openFinder');
+    hostOs === 'windows'
+      ? t('outputs.host.openExplorer')
+      : hostOs === 'linux'
+        ? t('outputs.host.openFolder')
+        : t('outputs.host.openFinder');
 
   const sortTabs: ReadonlyArray<{ id: OutputSortMode; label: string }> = [
     { id: 'created', label: t('outputs.sort.created') },
@@ -117,7 +126,7 @@ export function Hi0FilesApp({
     : { type: 'spring' as const, stiffness: 460, damping: 34, mass: 0.72 };
 
   return (
-      <div className="hi0-outboard-shell">
+      <div ref={rootRef} className="hi0-outboard-shell">
         <header className="hi0-outboard-topbar">
           <LayoutGroup id="hi0-outputs-sort-tabs">
             <div

@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { useI18n } from '../i18n';
-import { ArcAlert, ArcBadge, ArcButton, ArcSwitch } from '../ui/arc';
+import { Alert, Badge, Button, Switch } from '../ui';
 import {
   BUILTIN_AGENT_META,
   isBuiltinClientId,
@@ -500,7 +500,7 @@ export function McpSettingsSection({
       <div className="hi0-macset__group">
         <div className="hi0-macset__row">
           <span className="hi0-macset__row-title">{t('settings.mcp.enableAccessLabel')}</span>
-          <ArcSwitch
+          <Switch
             aria-label={t('settings.mcp.enableUserAria', { name: user.displayName })}
             checked={user.enabled}
             disabled={busy}
@@ -548,7 +548,7 @@ export function McpSettingsSection({
 
         {allowDelete ? (
           <div className="hi0-macset__row" style={{ justifyContent: 'flex-end' }}>
-            <ArcButton
+            <Button
               size="sm"
               variant="danger"
               loading={busy}
@@ -556,7 +556,7 @@ export function McpSettingsSection({
             >
               <Trash2 size={13} aria-hidden="true" />
               <span>{t('settings.mcp.deleteUserButton')}</span>
-            </ArcButton>
+            </Button>
           </div>
         ) : null}
       </div>
@@ -581,7 +581,7 @@ export function McpSettingsSection({
           </button>
         </div>
 
-        {error ? <ArcAlert tone="danger" title={error} /> : null}
+        {error ? <Alert tone="danger" title={error} /> : null}
 
         <form className="hi0-macset__group" onSubmit={(ev) => void handleCreateCustomUser(ev)}>
           <div className="hi0-ai-detail-hero">
@@ -613,7 +613,7 @@ export function McpSettingsSection({
           </div>
 
           <div className="hi0-macset__row" style={{ justifyContent: 'flex-end', gap: 8 }}>
-            <ArcButton
+            <Button
               type="button"
               size="sm"
               variant="secondary"
@@ -624,8 +624,8 @@ export function McpSettingsSection({
               }}
             >
               {t('common.cancel')}
-            </ArcButton>
-            <ArcButton
+            </Button>
+            <Button
               type="submit"
               size="sm"
               variant="primary"
@@ -633,7 +633,7 @@ export function McpSettingsSection({
             >
               <Plus size={13} aria-hidden="true" />
               <span>{t('drawer.connect.customCreate')}</span>
-            </ArcButton>
+            </Button>
           </div>
         </form>
       </div>
@@ -683,7 +683,7 @@ export function McpSettingsSection({
           </button>
         </div>
 
-        {error ? <ArcAlert tone="danger" title={error} /> : null}
+        {error ? <Alert tone="danger" title={error} /> : null}
 
         <div className="hi0-macset__group">
           <div className="hi0-ai-detail-hero">
@@ -699,17 +699,17 @@ export function McpSettingsSection({
             <div className="hi0-ai-detail-hero__text">
               <div className="hi0-ai-detail-hero__title">{user.displayName}</div>
               <div className="hi0-ai-detail-hero__badges">
-                <ArcBadge size="sm" tone={isCustomConnected ? 'success' : 'neutral'}>
+                <Badge size="sm" tone={isCustomConnected ? 'success' : 'neutral'}>
                   {!user.enabled
                     ? t('settings.mcp.statusDisabled')
                     : isCustomConnected
                       ? t('settings.mcp.status.connected')
                       : t('settings.mcp.status.awaitingHandshake')}
-                </ArcBadge>
+                </Badge>
                 {user.actionCount > 0 ? (
-                  <ArcBadge size="sm" tone="neutral">
+                  <Badge size="sm" tone="neutral">
                     {t('settings.mcp.actionCount', { count: user.actionCount })}
-                  </ArcBadge>
+                  </Badge>
                 ) : null}
               </div>
             </div>
@@ -723,7 +723,7 @@ export function McpSettingsSection({
                 <span className="hi0-mcp-prompt-box__label">
                   {t('drawer.connect.customTitle')}
                 </span>
-                <ArcButton
+                <Button
                   size="sm"
                   variant="secondary"
                   onClick={() => copyPromptForToken(user.id, activeCustomToken)}
@@ -738,22 +738,22 @@ export function McpSettingsSection({
                       ? t('common.copied')
                       : t('drawer.connect.customCopyJson')}
                   </span>
-                </ArcButton>
+                </Button>
               </div>
               <pre className="hi0-mcp-prompt-box__pre">{activeCustomPrompt}</pre>
             </div>
           ) : (
             <div className="hi0-macset__row">
               <span className="hi0-macset__row-title">{t('drawer.connect.customTitle')}</span>
-              <ArcButton
+              <Button
                 size="sm"
                 variant="primary"
                 loading={busyUserId === user.id}
                 onClick={() => void handleGenerateAndCopyPrompt(user.id)}
               >
                 <Copy size={12} aria-hidden="true" />
-                <span>{t('drawer.connect.customCreate')}</span>
-              </ArcButton>
+                <span>{t('drawer.connect.customRegenerate')}</span>
+              </Button>
             </div>
           )}
         </div>
@@ -789,7 +789,7 @@ export function McpSettingsSection({
             <ChevronLeft size={15} aria-hidden="true" />
             <span>{t('settings.mcp.backToList')}</span>
           </button>
-          <ArcButton
+          <Button
             size="sm"
             variant="ghost"
             disabled={inspecting}
@@ -804,10 +804,10 @@ export function McpSettingsSection({
               aria-hidden="true"
             />
             <span>{t('common.refresh')}</span>
-          </ArcButton>
+          </Button>
         </div>
 
-        {error ? <ArcAlert tone="danger" title={error} /> : null}
+        {error ? <Alert tone="danger" title={error} /> : null}
 
         <div className="hi0-macset__group">
           <div className="hi0-ai-detail-hero">
@@ -820,7 +820,7 @@ export function McpSettingsSection({
             <div className="hi0-ai-detail-hero__text">
               <div className="hi0-ai-detail-hero__title">{client?.name ?? meta.name}</div>
               <div className="hi0-ai-detail-hero__badges">
-                <ArcBadge size="sm" tone={isConnected && isEnabled ? 'success' : 'neutral'}>
+                <Badge size="sm" tone={isConnected && isEnabled ? 'success' : 'neutral'}>
                   {isConnected
                     ? !isEnabled
                       ? t('settings.mcp.statusDisabled')
@@ -828,23 +828,23 @@ export function McpSettingsSection({
                     : client?.detected
                       ? t('settings.mcp.status.notConnected')
                       : t('settings.mcp.status.notInstalled')}
-                </ArcBadge>
+                </Badge>
                 {isConnected && client ? (
-                  <ArcBadge size="sm" tone="neutral">
+                  <Badge size="sm" tone="neutral">
                     {client.transport.toUpperCase()}
-                  </ArcBadge>
+                  </Badge>
                 ) : null}
                 {isConnected && user && user.actionCount > 0 ? (
-                  <ArcBadge size="sm" tone="neutral">
+                  <Badge size="sm" tone="neutral">
                     {t('settings.mcp.actionCount', { count: user.actionCount })}
-                  </ArcBadge>
+                  </Badge>
                 ) : null}
               </div>
             </div>
             {client ? (
               <div className="hi0-ai-detail-hero__cta">
                 {isConnected ? (
-                  <ArcButton
+                  <Button
                     size="sm"
                     variant="secondary"
                     loading={busy}
@@ -852,9 +852,9 @@ export function McpSettingsSection({
                   >
                     <Unplug size={13} aria-hidden="true" />
                     <span>{t('settings.mcp.disconnectButton')}</span>
-                  </ArcButton>
+                  </Button>
                 ) : (
-                  <ArcButton
+                  <Button
                     size="sm"
                     variant="primary"
                     loading={busy}
@@ -862,7 +862,7 @@ export function McpSettingsSection({
                   >
                     <PlugZap size={13} aria-hidden="true" />
                     <span>{t('settings.mcp.oneClickConnect')}</span>
-                  </ArcButton>
+                  </Button>
                 )}
               </div>
             ) : null}
@@ -927,9 +927,9 @@ export function McpSettingsSection({
                   {report.mcpServers.map((srv) => (
                     <div key={srv.name} className="hi0-macset__row">
                       <span className="hi0-macset__row-title hi0-macset__mono">{srv.name}</span>
-                      <ArcBadge size="sm" tone={srv.isHi0 ? 'info' : 'neutral'}>
+                      <Badge size="sm" tone={srv.isHi0 ? 'info' : 'neutral'}>
                         {srv.isHi0 ? 'Hi0' : srv.transport.toUpperCase()}
-                      </ArcBadge>
+                      </Badge>
                     </div>
                   ))}
                 </div>
@@ -943,11 +943,11 @@ export function McpSettingsSection({
                     <div className="hi0-ai-skill-row__top">
                       <span className="hi0-macset__row-title">{skill.name}</span>
                       {skill.hi0Related ? (
-                        <ArcBadge size="sm" tone="info">
+                        <Badge size="sm" tone="info">
                           {t('settings.mcp.hi0RelatedBadge')}
-                        </ArcBadge>
+                        </Badge>
                       ) : null}
-                      <ArcBadge size="sm" tone="neutral">
+                      <Badge size="sm" tone="neutral">
                         {skill.origin === 'builtin'
                           ? t('settings.mcp.originBuiltin')
                           : skill.origin === 'plugin'
@@ -959,7 +959,7 @@ export function McpSettingsSection({
                                 : skill.kind === 'command'
                                   ? 'Command'
                                   : t('settings.mcp.originUser')}
-                      </ArcBadge>
+                      </Badge>
                     </div>
                     {skill.description ? (
                       <div className="hi0-ai-skill-row__desc">{skill.description}</div>
@@ -984,14 +984,14 @@ export function McpSettingsSection({
 
   return (
     <div className="hi0-pref-stack">
-      {error ? <ArcAlert tone="danger" title={error} /> : null}
+      {error ? <Alert tone="danger" title={error} /> : null}
 
       {/* Section 1: Registered & Connected AI Users (Front & Center) */}
       {hasRegistered ? (
         <div>
           <div className="hi0-macset__section-head">
             <span className="hi0-macset__section-label">{t('settings.mcp.registeredSection')}</span>
-            <ArcButton
+            <Button
               size="sm"
               variant="ghost"
               loading={loading}
@@ -999,7 +999,7 @@ export function McpSettingsSection({
             >
               <RefreshCw size={12} aria-hidden="true" />
               <span>{t('common.refresh')}</span>
-            </ArcButton>
+            </Button>
           </div>
           <div className="hi0-macset__group">
             <div className="hi0-ai-grid">
@@ -1090,7 +1090,7 @@ export function McpSettingsSection({
           <div className="hi0-macset__section-head">
             <span className="hi0-macset__section-label">{t('settings.mcp.detectedSection')}</span>
             {!hasRegistered ? (
-              <ArcButton
+              <Button
                 size="sm"
                 variant="ghost"
                 loading={loading}
@@ -1098,7 +1098,7 @@ export function McpSettingsSection({
               >
                 <RefreshCw size={12} aria-hidden="true" />
                 <span>{t('common.refresh')}</span>
-              </ArcButton>
+              </Button>
             ) : null}
           </div>
           <div className="hi0-macset__group">
@@ -1142,7 +1142,7 @@ export function McpSettingsSection({
             <span className="hi0-macset__section-label">
               {t('settings.mcp.otherSupportedSection')}
             </span>
-            <ArcButton
+            <Button
               size="sm"
               variant="ghost"
               aria-expanded={showMoreClients}
@@ -1159,7 +1159,7 @@ export function McpSettingsSection({
                 className="hi0-inspect-chevron"
                 data-open={showMoreClients}
               />
-            </ArcButton>
+            </Button>
           </div>
           {showMoreClients ? (
             <div className="hi0-macset__group">

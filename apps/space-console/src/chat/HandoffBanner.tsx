@@ -1,34 +1,25 @@
 import type { ControlState } from '@hi0/protocol';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { Check, Globe, Hand, LoaderCircle } from 'lucide-react';
+import { Check, Hand, LoaderCircle } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { motionTokens } from '../ui';
+import { motionTokens, Tooltip } from '../ui';
 import { useI18n } from '../i18n';
 import type { BuiltinClientId } from '../onboarding/ai-agents';
-import { ArcTooltip } from '../ui/arc';
-import {
-  isHandoffVisible,
-  resolveHandoffTargetApp,
-  type HandoffState,
-} from './security-helpers';
+import { isHandoffVisible } from './security-helpers';
 
 export interface HandoffBannerProps {
   controlState: ControlState;
-  handoff: HandoffState | null;
   takeoverReason?: string | null;
   externalClient?: { id: BuiltinClientId; name: string } | null;
   externalWaiting?: boolean;
-  onFocusTarget?: (appId: string) => void;
-  onResumed: (mode?: 'builtin_resumed' | 'external_ready' | 'external_resumed') => void;
+  onResumed: (mode?: 'external_ready' | 'external_resumed') => void;
 }
 
 export function HandoffBanner({
   controlState,
-  handoff,
   takeoverReason,
   externalClient = null,
   externalWaiting = false,
-  onFocusTarget,
   onResumed,
 }: HandoffBannerProps) {
   const { t } = useI18n();
@@ -36,7 +27,7 @@ export function HandoffBanner({
   const [error, setError] = useState<string | null>(null);
   const reduced = useReducedMotion();
 
-  const visible = isHandoffVisible(controlState, handoff);
+  const visible = isHandoffVisible(controlState);
   const wasVisibleRef = useRef(false);
   useEffect(() => {
     if (visible && !wasVisibleRef.current) {
@@ -44,12 +35,8 @@ export function HandoffBanner({
     }
     wasVisibleRef.current = visible;
   }, [visible]);
-  const isExternalHandoff = !handoff?.active && controlState === 'AWAITING_HUMAN';
-  const reason =
-    handoff?.reason?.trim() || takeoverReason?.trim() || t('security.handoff.defaultReason');
-  const targetApp = resolveHandoffTargetApp(handoff, 'chromium');
-  const targetMeta = handoff?.url?.trim() || handoff?.app?.trim() || null;
-  const showTargetChip = Boolean(targetMeta && !reason.includes(targetMeta));
+
+  const reason = takeoverReason?.trim() || t('security.handoff.defaultReason');
 
   async function handleResume() {
     if (resuming) return;
@@ -59,11 +46,11 @@ export function HandoffBanner({
       const res = await fetch('/api/agent/handoff/resume', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(isExternalHandoff ? { mode: 'external_ready' } : {}),
+        body: JSON.stringify({ mode: 'external_ready' }),
       });
       const data = (await res.json().catch(() => ({ ok: false }))) as {
         ok?: boolean;
-        mode?: 'builtin_resumed' | 'external_ready' | 'external_resumed';
+        mode?: 'external_ready' | 'external_resumed';
         error?: string;
       };
       if (!res.ok || !data.ok) {
@@ -92,7 +79,7 @@ export function HandoffBanner({
 
   const ctaLabel = resuming
     ? t('security.handoff.resuming')
-    : isExternalHandoff && !externalWaiting
+    : !externalWaiting
       ? externalClient
         ? t('security.handoff.doneOpenClient', { name: externalClient.name })
         : t('security.handoff.doneExternal')
@@ -127,18 +114,6 @@ export function HandoffBanner({
             <div className="hi0-handoff-bar__body">
               <span className="hi0-handoff-bar__reason">{reason}</span>
 
-              {showTargetChip && targetMeta ? (
-                <button
-                  type="button"
-                  className="hi0-handoff-bar__target"
-                  title={targetMeta}
-                  onClick={() => onFocusTarget?.(targetApp)}
-                >
-                  <Globe size={11.5} aria-hidden="true" />
-                  <span>{targetMeta}</span>
-                </button>
-              ) : null}
-
               {error ? (
                 <span className="hi0-handoff-bar__error" role="alert">
                   {error}
@@ -147,7 +122,7 @@ export function HandoffBanner({
             </div>
           </div>
 
-          <ArcTooltip content={ctaLabel} side="bottom">
+          <Tooltip content={ctaLabel} side="bottom">
             <motion.button
               key="hi0-handoff-orb"
               type="button"
@@ -175,7 +150,7 @@ export function HandoffBanner({
                 <Check size={15} strokeWidth={2.35} aria-hidden="true" />
               )}
             </motion.button>
-          </ArcTooltip>
+          </Tooltip>
         </motion.div>
       ) : null}
     </AnimatePresence>

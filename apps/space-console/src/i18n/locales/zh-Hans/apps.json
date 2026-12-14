@@ -156,8 +156,10 @@
   "outputs.time.yesterday": "昨天",
   "outputs.time.earlier": "更早",
   "outputs.host.openFinder": "在访达中打开",
+  "outputs.host.openExplorer": "在文件资源管理器中打开",
   "outputs.host.openFolder": "在文件管理器打开",
   "outputs.host.revealFinder": "在访达中显示",
+  "outputs.host.revealExplorer": "在文件资源管理器中显示",
   "outputs.host.revealFolder": "在文件管理器显示",
   "outputs.ownerFallback": "Agent",
   "outputs.copyPath": "复制路径",
@@ -174,6 +176,9 @@
   "quickLook.prevAria": "上一个文件",
   "quickLook.nextAria": "下一个文件",
   "quickLook.loading": "加载中…",
+  "quickLook.emptyFile": "此文件内容为空",
+  "quickLook.loadFailed": "无法加载文件预览",
+  "quickLook.retry": "重试",
   "quickLook.unsupported": "暂不支持预览此文件格式",
   "quickLook.download": "下载",
   "quickLook.openTab": "新标签打开",
@@ -204,5 +209,7 @@
   "activity.run.deliverables_one": "{{count}} 产出",
   "activity.run.deliverables_other": "{{count}} 产出",
   "activity.history.earlier": "更早记录",
-  "activity.openWindow": "打开活动窗口"
+  "activity.openWindow": "打开活动窗口",
+  "activity.defaultRunTitle": "Agent 运行",
+  "activity.defaultAgentName": "Agent"
 }
