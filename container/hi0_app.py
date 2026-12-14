@@ -438,7 +438,7 @@ def write_wrapper_script(
     lines.append(f'exec {quoted} "$@"')
     with open(wrapper_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
-    os.chmod(wrapper_path, 0o775)
+    os.chmod(wrapper_path, 0o755)
 
 
 def write_desktop_entry(
@@ -473,7 +473,7 @@ def write_desktop_entry(
         lines.append(f"X-Hi0-InstallDir={install_dir}")
     with open(desktop_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
-    os.chmod(desktop_path, 0o664)
+    os.chmod(desktop_path, 0o644)
 
 
 def _http_json(method: str, path: str, payload: dict | None = None, timeout: float = 240.0) -> dict:

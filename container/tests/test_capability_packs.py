@@ -86,6 +86,65 @@ class TestCapabilityPacks(unittest.TestCase):
                 else:
                     os.environ["HI0_CAPABILITY_REGISTRY"] = old_reg
 
+    def test_hi0_capability_qtct_post_install_hook_atomic_and_refuses_symlinks(self):
+        cap = _load_hi0_capability_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            breeze_dir = os.path.join(tmp, "breeze")
+            os.makedirs(breeze_dir, exist_ok=True)
+            home_dir = os.path.join(tmp, "guiuser")
+            qt5_dir = os.path.join(home_dir, ".config", "qt5ct")
+            qt6_dir = os.path.join(home_dir, ".config", "qt6ct")
+            os.makedirs(qt5_dir, exist_ok=True)
+            os.makedirs(qt6_dir, exist_ok=True)
+
+            # Real qt5ct.conf gets updated atomically
+            qt5_conf = os.path.join(qt5_dir, "qt5ct.conf")
+            with open(qt5_conf, "w", encoding="utf-8") as f:
+                f.write("[Appearance]\nstyle=adwaita-dark\nicon_theme=Adwaita\n")
+
+            # Symlinked qt6ct.conf pointing to victim file MUST NOT be followed or clobbered!
+            victim = os.path.join(tmp, "victim.conf")
+            with open(victim, "w", encoding="utf-8") as f:
+                f.write("[Appearance]\nicon_theme=DO_NOT_TOUCH\n")
+            qt6_conf = os.path.join(qt6_dir, "qt6ct.conf")
+            os.symlink(victim, qt6_conf)
+
+            old_home, old_breeze = cap.GUI_HOME_DIR, cap.BREEZE_ICONS_DIR
+            cap.GUI_HOME_DIR = home_dir
+            cap.BREEZE_ICONS_DIR = breeze_dir
+            try:
+                cap.post_install_hook("refresh-fonts-and-icons")
+            finally:
+                cap.GUI_HOME_DIR = old_home
+                cap.BREEZE_ICONS_DIR = old_breeze
+
+            with open(qt5_conf, "r", encoding="utf-8") as f:
+                self.assertIn("icon_theme=breeze", f.read())
+            with open(victim, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "[Appearance]\nicon_theme=DO_NOT_TOUCH\n")
+            self.assertTrue(os.path.islink(qt6_conf))
+
+            # Symlinked qt5ct directory itself MUST NOT be followed
+            victim_dir = os.path.join(tmp, "victim-dir")
+            os.makedirs(victim_dir, exist_ok=True)
+            victim_in_dir = os.path.join(victim_dir, "qt5ct.conf")
+            with open(victim_in_dir, "w", encoding="utf-8") as f:
+                f.write("icon_theme=KEEP_ME\n")
+            os.unlink(qt5_conf)
+            os.rmdir(qt5_dir)
+            os.symlink(victim_dir, qt5_dir)
+
+            cap.GUI_HOME_DIR = home_dir
+            cap.BREEZE_ICONS_DIR = breeze_dir
+            try:
+                cap.post_install_hook("refresh-fonts-and-icons")
+            finally:
+                cap.GUI_HOME_DIR = old_home
+                cap.BREEZE_ICONS_DIR = old_breeze
+
+            with open(victim_in_dir, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "icon_theme=KEEP_ME\n")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -43,6 +43,8 @@ class Hi0AppUniversalPathTests(unittest.TestCase):
             self.assertTrue(res["electron"])
             self.assertTrue(os.path.isfile(res["wrapper"]))
             self.assertTrue(os.path.isfile(res["desktopPath"]))
+            self.assertEqual(os.stat(res["wrapper"]).st_mode & 0o777, 0o755)
+            self.assertEqual(os.stat(res["desktopPath"]).st_mode & 0o777, 0o644)
             self.assertIsNotNone(res["icon"])
             self.assertTrue(os.path.isfile(res["icon"]))
 
@@ -137,13 +139,25 @@ class Hi0AppUniversalPathTests(unittest.TestCase):
                 [ai_file, "--no-sandbox"],
             )
 
-    def test_batch_apt_install_validates_and_batches_into_single_call(self) -> None:
+    def test_batch_apt_install_validates_and_requires_host_root_exec_without_sudo(self) -> None:
         from unittest import mock
 
         bad = guest_launcher.install_apt_packages(["python3-pip", "bad;rm -rf /"])
         self.assertFalse(bad["ok"])
         self.assertEqual(bad.get("status"), 400)
 
+        # Unprivileged guiuser MUST NOT call sudo; returns structured HOST_ROOT_EXEC_REQUIRED
+        with mock.patch.object(guest_launcher, "_is_dpkg_installed", side_effect=lambda p: p == "curl"), \
+             mock.patch.object(guest_launcher.os, "geteuid", return_value=1000), \
+             mock.patch.object(guest_launcher.subprocess, "run") as run_mock:
+            denied = guest_launcher.install_apt_packages(["curl", "python3-pip", "git", "git"])
+            self.assertFalse(denied["ok"])
+            self.assertEqual(denied.get("status"), 403)
+            self.assertEqual(denied.get("code"), "HOST_ROOT_EXEC_REQUIRED")
+            self.assertEqual(denied.get("command"), ["/usr/local/sbin/hi0-install-app", "python3-pip", "git"])
+            run_mock.assert_not_called()
+
+        # When running as root (euid=0), invokes hi0-install-app directly without sudo
         calls: list[list[str]] = []
 
         def fake_run(cmd, **_kwargs):
@@ -152,12 +166,13 @@ class Hi0AppUniversalPathTests(unittest.TestCase):
 
         with mock.patch.object(guest_launcher, "_is_dpkg_installed", side_effect=lambda p: p == "curl"), \
              mock.patch.object(guest_launcher, "_record_installed_pkg"), \
+             mock.patch.object(guest_launcher.os, "geteuid", return_value=0), \
              mock.patch.object(guest_launcher.subprocess, "run", side_effect=fake_run):
             ok = guest_launcher.install_apt_packages(["curl", "python3-pip", "git", "git"])
             self.assertTrue(ok["ok"])
             self.assertEqual(ok["installed"], ["python3-pip", "git"])
             self.assertEqual(len(calls), 1)
-            self.assertEqual(calls[0], ["sudo", "/usr/local/sbin/hi0-install-app", "python3-pip", "git"])
+            self.assertEqual(calls[0], ["/usr/local/sbin/hi0-install-app", "python3-pip", "git"])
 
     def test_hi0_app_cli_batch_install_posts_packages_list(self) -> None:
         from unittest import mock

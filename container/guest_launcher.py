@@ -2,6 +2,7 @@
 """Minimal guest app launcher, private CDP pipe bridge & on-demand installer for Hi0 App Runtime."""
 
 import base64
+from email.parser import HeaderParser
 try:
     import fcntl
 except ImportError:  # Windows host running cross-platform unit tests
@@ -43,14 +44,7 @@ PROC_ROOT = "/proc"
 DPKG_STATUS_PATH = "/var/lib/dpkg/status"
 RUNTIME_DIR = "/run/hi0-gui"
 WAYLAND_SOCKET = os.path.join(RUNTIME_DIR, "wayland-0")
-WAYLAND_LODPI_DISPLAY = "wayland-0-lodpi"
-WAYLAND_LODPI_SOCKET = os.path.join(RUNTIME_DIR, WAYLAND_LODPI_DISPLAY)
 GPU_STATUS_PATH = os.path.join(RUNTIME_DIR, "gpu.json")
-CHROMIUM_GPU_FALLBACK = False
-CHROMIUM_GPU_FALLBACK_REASON: str | None = None
-PROFILE_DIR = "/var/lib/hi0-browser-profile"
-CHROMIUM_CACHE_DIR = "/dev/shm/hi0-chromium-cache"
-CHROMIUM_DIRECT_BIN = "/usr/lib/chromium/chromium"
 WORKSPACE_DIR = "/workspace"
 INPUT_DIR = os.path.join(WORKSPACE_DIR, "input")
 DOWNLOADS_DIR = os.path.join(WORKSPACE_DIR, "downloads")
@@ -59,37 +53,8 @@ LOG_DIR = "/tmp"
 
 DEFAULT_CATALOG_PATH = "/usr/local/lib/hi0/app-catalog.json"
 LOCAL_CATALOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app-catalog.json")
-DEFAULT_CANVAS_PATH = "/usr/local/lib/hi0/canvas.html"
-LOCAL_CANVAS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "canvas.html")
-LEGACY_DRAW_GUESS_PATH = "/usr/local/lib/hi0/draw_guess.html"
 DEFAULT_THEMES_DIR = "/usr/local/lib/hi0/themes"
 LOCAL_THEMES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "configs")
-CANVAS_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <defs>
-    <linearGradient id="canvasWave" x1="8" y1="50" x2="56" y2="38" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#14B8A6"/>
-      <stop offset="52%" stop-color="#3B82F6"/>
-      <stop offset="100%" stop-color="#8B5CF6"/>
-    </linearGradient>
-    <linearGradient id="canvasBrush" x1="20" y1="45" x2="54" y2="11" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#F97316"/>
-      <stop offset="100%" stop-color="#FB923C"/>
-    </linearGradient>
-  </defs>
-  <path d="M 8,50.5 C 15.5,43 24.5,43 32,49.5 C 39.5,56 48.5,54.5 56,47" stroke="url(#canvasWave)" stroke-width="6.2" stroke-linecap="round"/>
-  <circle cx="15.5" cy="18.5" r="6" fill="#FBBF24"/>
-  <circle cx="29" cy="13" r="4.2" fill="#F43F5E"/>
-  <path d="M 23.5,38 L 44.5,17 C 46.8,14.7 50.5,14.7 52.8,17 C 55.1,19.3 55.1,23 52.8,25.3 L 31.8,46.3 L 20,49.8 L 23.5,38 Z" fill="url(#canvasBrush)"/>
-  <path d="M 38.5,23 L 46.8,31.3" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="2.8" stroke-linecap="round"/>
-  <path d="M 23.5,38 L 31.8,46.3 L 20,49.8 Z" fill="#1F2430"/>
-</svg>"""
-
-
-def _resolve_canvas_html_path() -> str | None:
-    for candidate in (DEFAULT_CANVAS_PATH, LOCAL_CANVAS_PATH, LEGACY_DRAW_GUESS_PATH):
-        if os.path.isfile(candidate):
-            return candidate
-    return None
 FIREWALL_STATUS_PATH = "/run/hi0-firewall.json"
 DESKTOP_APP_DIRS = [
     "/usr/share/applications",
@@ -166,14 +131,6 @@ def read_gpu_status() -> dict:
         active = False
         backend = "software"
 
-    chromium_env = (os.environ.get("HI0_CHROMIUM_GPU", "1") or "1").strip().lower()
-    chromium_gpu = bool(
-        active
-        and backend == "d3d12"
-        and not CHROMIUM_GPU_FALLBACK
-        and chromium_env not in ("0", "false", "off")
-    )
-
     out: dict = {
         "mode": effective_mode,
         "available": available,
@@ -183,11 +140,7 @@ def read_gpu_status() -> dict:
         "wslLibDir": raw.get("wslLibDir"),
         "cudaAvailable": bool(raw.get("cudaAvailable", False)),
         "adapter": raw.get("adapter"),
-        "chromiumGpu": chromium_gpu,
-        "fallbackActive": bool(CHROMIUM_GPU_FALLBACK),
     }
-    if CHROMIUM_GPU_FALLBACK_REASON:
-        out["fallbackReason"] = CHROMIUM_GPU_FALLBACK_REASON
     if reason:
         out["reason"] = str(reason)
     return out
@@ -359,28 +312,40 @@ def inspect_capabilities() -> dict:
     }
 
 
+def _host_root_exec_required(action_desc: str, command: list[str]) -> dict:
+    return {
+        "ok": False,
+        "code": "HOST_ROOT_EXEC_REQUIRED",
+        "error": f"{action_desc} requires Host Hub root exec (in-container sudo is disabled)",
+        "command": command,
+        "status": 403,
+    }
+
+
 def run_capability_action(action: str, pack_id: str) -> dict:
     if action not in ("install", "uninstall"):
-        return {"ok": False, "error": f"Unsupported capability action: {action}"}
+        return {"ok": False, "error": f"Unsupported capability action: {action}", "status": 400}
     clean_id = (pack_id or "").strip()
     if not CAPABILITY_PACK_ID_RE.match(clean_id):
-        return {"ok": False, "error": f"Invalid capability pack id: {clean_id}"}
+        return {"ok": False, "error": f"Invalid capability pack id: {clean_id}", "status": 400}
     known = {str(p.get("id") or "") for p in load_capability_registry()}
     if clean_id not in known:
-        return {"ok": False, "error": f"Unknown capability pack: {clean_id}"}
+        return {"ok": False, "error": f"Unknown capability pack: {clean_id}", "status": 400}
     helper = "/usr/local/sbin/hi0-capability"
+    if os.geteuid() != 0:
+        return _host_root_exec_required(f"Capability {action}", [helper, action, clean_id])
     if not os.path.isfile(helper):
-        return {"ok": False, "error": "Capability helper /usr/local/sbin/hi0-capability is unavailable"}
-    cmd = ["sudo", "-n", helper, action, clean_id] if os.geteuid() != 0 else [helper, action, clean_id]
+        return {"ok": False, "error": "Capability helper /usr/local/sbin/hi0-capability is unavailable", "status": 500}
+    cmd = [helper, action, clean_id]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
     except subprocess.TimeoutExpired:
-        return {"ok": False, "error": f"Capability {action} timed out for {clean_id}"}
+        return {"ok": False, "error": f"Capability {action} timed out for {clean_id}", "status": 504}
     except Exception as err:
-        return {"ok": False, "error": str(err)}
+        return {"ok": False, "error": str(err), "status": 500}
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or "").strip()[-800:]
-        return {"ok": False, "error": detail or f"hi0-capability {action} exited with code {res.returncode}"}
+        return {"ok": False, "error": detail or f"hi0-capability {action} exited with code {res.returncode}", "status": 500}
     try:
         parsed = json.loads((res.stdout or "").strip().splitlines()[-1])
         if isinstance(parsed, dict) and parsed.get("ok") is False:
@@ -399,18 +364,25 @@ def install_capabilities(ids: list[str]) -> dict:
             seen.add(cid)
             clean_ids.append(cid)
     if not clean_ids:
-        return {"ok": False, "error": "Missing capability pack id(s)"}
+        return {"ok": False, "error": "Missing capability pack id(s)", "status": 400}
     installed_now: list[str] = []
     for cid in clean_ids:
         r = run_capability_action("install", cid)
         if not r.get("ok"):
-            return {
+            out = {
                 **inspect_capabilities(),
                 "ok": False,
                 "error": r.get("error") or f"Failed to install {cid}",
                 "failedId": cid,
                 "installed": installed_now,
             }
+            if r.get("code"):
+                out["code"] = r["code"]
+            if r.get("command"):
+                out["command"] = r["command"]
+            if r.get("status"):
+                out["status"] = r["status"]
+            return out
         installed_now.append(cid)
     return {
         **inspect_capabilities(),
@@ -422,11 +394,18 @@ def install_capabilities(ids: list[str]) -> dict:
 def uninstall_capability(pack_id: str) -> dict:
     r = run_capability_action("uninstall", pack_id)
     if not r.get("ok"):
-        return {
+        out = {
             **inspect_capabilities(),
             "ok": False,
             "error": r.get("error") or f"Failed to uninstall {pack_id}",
         }
+        if r.get("code"):
+            out["code"] = r["code"]
+        if r.get("command"):
+            out["command"] = r["command"]
+        if r.get("status"):
+            out["status"] = r["status"]
+        return out
     return {
         **inspect_capabilities(),
         "ok": True,
@@ -487,15 +466,9 @@ APP_CATALOG = _build_legacy_catalog_map(load_app_catalog())
 INSTALL_LOCK = threading.Lock()
 MANIFEST_LOCK = threading.Lock()
 PROC_LOCK = threading.Lock()
-BROWSER_TABS_LOCK = threading.Lock()
-CHROMIUM_LAUNCH_LOCK = threading.Lock()
 PROCESSES: dict[str, subprocess.Popen] = {}
 RETIRED_PROCS: list[subprocess.Popen] = []
-BROWSER_TABS: list[dict] = []
-BROWSER_TAB_SEQ = 0
-BROWSER_ACTIVE_TAB_ID: str | None = None
 LAUNCHER_PORT = int(os.environ.get("HI0_GUEST_LAUNCHER_PORT", "48081"))
-BROWSER_TAB_PREFIX_URL = f"http://127.0.0.1:{LAUNCHER_PORT}/browser/t/"
 
 
 def _parse_proc_stat_state(stat_text: str) -> str | None:
@@ -1190,8 +1163,6 @@ def _is_dpkg_installed(pkg: str) -> bool:
 
 
 def is_entry_installed(meta: dict) -> bool:
-    if meta.get("id") == "canvas":
-        return _resolve_canvas_html_path() is not None
     if meta.get("kind") == "desktop":
         if "execCmd" in meta and meta["execCmd"]:
             return _is_binary_available(str(meta["execCmd"][0]))
@@ -1214,148 +1185,6 @@ def is_entry_installed(meta: dict) -> bool:
     if pkg_name and _is_dpkg_installed(pkg_name):
         return True
     return False
-
-
-def _sanitize_chromium_preferences() -> None:
-    """Ensure Default/Preferences clears crash-restore state, disables custom frame, and defaults to vertical tabs."""
-    default_dir = os.path.join(PROFILE_DIR, "Default")
-    os.makedirs(default_dir, exist_ok=True)
-    prefs_path = os.path.join(default_dir, "Preferences")
-    default_prefs = {
-        "download": {
-            "default_directory": os.path.join(WORKSPACE_DIR, "downloads"),
-            "prompt_for_download": False,
-        },
-        "profile": {
-            "exit_type": "Normal",
-            "exited_cleanly": True,
-        },
-        "browser": {
-            "custom_chrome_frame": False,
-        },
-        "vertical_tabs": {
-            "enabled": True,
-            "collapsed_state": False,
-            "uncollapsed_width": 220,
-        },
-    }
-    if not os.path.exists(prefs_path):
-        with open(prefs_path, "w", encoding="utf-8") as f:
-            json.dump(default_prefs, f)
-        return
-
-    try:
-        with open(prefs_path, "r", encoding="utf-8") as f:
-            prefs = json.load(f)
-    except (OSError, ValueError):
-        return
-    if not isinstance(prefs, dict):
-        return
-
-    profile = prefs.get("profile")
-    if not isinstance(profile, dict):
-        profile = {}
-        prefs["profile"] = profile
-    browser = prefs.get("browser")
-    if not isinstance(browser, dict):
-        browser = {}
-        prefs["browser"] = browser
-    vertical_tabs = prefs.get("vertical_tabs")
-    if not isinstance(vertical_tabs, dict):
-        vertical_tabs = {}
-        prefs["vertical_tabs"] = vertical_tabs
-
-    needs_write = (
-        profile.get("exit_type") != "Normal"
-        or profile.get("exited_cleanly") is not True
-        or browser.get("custom_chrome_frame") is not False
-        or "enabled" not in vertical_tabs
-    )
-    if not needs_write:
-        return
-
-    profile["exit_type"] = "Normal"
-    profile["exited_cleanly"] = True
-    browser["custom_chrome_frame"] = False
-    if "enabled" not in vertical_tabs:
-        vertical_tabs["enabled"] = True
-    vertical_tabs.setdefault("collapsed_state", False)
-    vertical_tabs.setdefault("uncollapsed_width", 220)
-    tmp = f"{prefs_path}.tmp.{os.getpid()}.{threading.get_ident()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(prefs, f)
-    os.replace(tmp, prefs_path)
-
-
-def _chromium_base_cmd(
-    extra: list[str] | None = None,
-    *,
-    with_cdp_pipe: bool = True,
-    app_url: str | None = None,
-) -> list[str]:
-    # Configure default download directory silently to /workspace/downloads
-    if with_cdp_pipe or not os.path.exists(os.path.join(PROFILE_DIR, "Default", "Preferences")):
-        _sanitize_chromium_preferences()
-    os.makedirs(CHROMIUM_CACHE_DIR, exist_ok=True)
-    chromium_bin = (
-        CHROMIUM_DIRECT_BIN
-        if os.path.isfile(CHROMIUM_DIRECT_BIN) and os.access(CHROMIUM_DIRECT_BIN, os.X_OK)
-        else "chromium"
-    )
-    cmd = [chromium_bin]
-    if with_cdp_pipe:
-        cmd.append("--remote-debugging-pipe")
-    gpu = read_gpu_status()
-    gpu_flags = (
-        [
-            "--use-gl=angle",
-            "--use-angle=gl",
-            "--enable-webgl",
-            "--ignore-gpu-blocklist",
-            "--disable-gpu-sandbox",
-        ]
-        if gpu.get("chromiumGpu")
-        else [
-            "--disable-gpu",
-            "--disable-gpu-compositing",
-        ]
-    )
-    cmd.extend(
-        [
-            "--ozone-platform=wayland",
-            "--enable-features=VerticalTabs,VerticalTabsLaunch",
-            "--disable-features=CalculateNativeWinOcclusion,Translate,OptimizationHints",
-            *gpu_flags,
-            "--num-raster-threads=4",
-            "--disable-smooth-scrolling",
-            f"--disk-cache-dir={CHROMIUM_CACHE_DIR}",
-            "--disk-cache-size=134217728",
-            "--media-cache-size=33554432",
-            "--disable-background-networking",
-            "--disable-component-update",
-            "--disable-domain-reliability",
-            "--disable-breakpad",
-            "--disable-pings",
-            "--media-router=0",
-            f"--user-data-dir={PROFILE_DIR}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--hide-crash-restore-bubble",
-            "--disable-session-crashed-bubble",
-            "--window-size=1100,720",
-        ]
-    )
-    if (os.environ.get("HI0_CHROMIUM_A11Y") or "").strip().lower() in ("1", "true", "on"):
-        cmd.append("--force-renderer-accessibility")
-    extra_list = [str(a) for a in (extra or []) if isinstance(a, str)]
-    if app_url:
-        cmd.append(f"--app={app_url}")
-    elif extra_list and any(a.startswith("--app=") for a in extra_list):
-        cmd.extend(extra_list)
-    else:
-        url = extra_list[0] if extra_list else "https://example.org"
-        cmd.append(url)
-    return cmd
 
 
 ALLOCATED_CDP_PORTS: dict[str, int] = {}
@@ -1454,16 +1283,9 @@ def _validate_foot_cwd(extra: list[str]) -> str:
 
 def build_app_cmd(app: str, args: list[str] | None = None, entry: dict | None = None) -> list[str]:
     extra = [str(a) for a in (args or []) if isinstance(a, str)]
-    if app == "chromium":
-        return _chromium_base_cmd(extra, with_cdp_pipe=True)
     if app == "foot":
         safe_cwd = _validate_foot_cwd(extra)
         return ["foot", f"--working-directory={safe_cwd}"]
-    if app == "pcmanfm":
-        target = extra[0] if extra else "/workspace"
-        return ["pcmanfm", target]
-    if app == "l3afpad":
-        return ["l3afpad", *extra]
 
     if entry is None:
         _, by_id = _resolve_all_apps()
@@ -1472,11 +1294,6 @@ def build_app_cmd(app: str, args: list[str] | None = None, entry: dict | None = 
         raise ValueError(f"Unsupported app: {app}")
 
     kind = entry.get("kind")
-    if kind == "webapp":
-        url = str(entry.get("url") or "")
-        if not url:
-            raise ValueError(f"Web App {app} has no URL")
-        return _chromium_base_cmd(with_cdp_pipe=False, app_url=url)
     if kind == "desktop":
         exec_cmd = [str(tok) for tok in (entry.get("execCmd") or []) if isinstance(tok, str)]
         if not exec_cmd:
@@ -1497,408 +1314,6 @@ def build_app_cmd(app: str, args: list[str] | None = None, entry: dict | None = 
         merged = merge_launch_args(combined, cdp_port=entry.get("cdpPort"), app_id=app)
         return [bin_name, *merged]
     raise ValueError(f"Unsupported app: {app}")
-
-
-def _chromium_wayland_display() -> str:
-    if not os.path.exists(WAYLAND_LODPI_SOCKET):
-        return "wayland-0"
-    mode = (os.environ.get("HI0_CHROMIUM_LODPI") or "auto").strip().lower()
-    if mode in ("1", "true", "on", "lodpi"):
-        return WAYLAND_LODPI_DISPLAY
-    if mode in ("0", "false", "off", "hidpi"):
-        return "wayland-0"
-    # Auto mode: use 1x lodpi when Chromium runs without GPU (4x less CPU rasterization & VM bandwidth),
-    # and keep crisp 2x HiDPI when hardware GPU acceleration (e.g. WSL 2 /dev/dxg) is active.
-    gpu = read_gpu_status()
-    return "wayland-0" if gpu.get("chromiumGpu") else WAYLAND_LODPI_DISPLAY
-
-
-def _terminate_stale_chromium() -> None:
-    """Cleanly stop any lingering Chromium holding PROFILE_DIR before a fresh launch to avoid Profile lock conflicts."""
-    with PROC_LOCK:
-        old = PROCESSES.pop("chromium", None)
-    if old is not None:
-        try:
-            if old.poll() is None:
-                try:
-                    os.killpg(os.getpgid(old.pid), 15)
-                except OSError:
-                    old.terminate()
-                try:
-                    old.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(os.getpgid(old.pid), 9)
-                    except OSError:
-                        old.kill()
-                    old.wait(timeout=1.0)
-        except Exception:
-            pass
-    # Also ensure no orphan chromium browser process still locks PROFILE_DIR
-    try:
-        res = subprocess.run(
-            ["pgrep", "-u", "guiuser", "-f", f"--user-data-dir={PROFILE_DIR}"],
-            capture_output=True,
-            text=True,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            pids = [
-                int(tok)
-                for tok in res.stdout.strip().splitlines()
-                if tok.strip().isdigit() and _is_pid_alive_non_zombie(int(tok.strip()))
-            ]
-            for pid in pids:
-                try:
-                    os.kill(pid, 15)
-                except OSError:
-                    pass
-            if pids:
-                time.sleep(0.35)
-                for pid in pids:
-                    if _is_pid_alive_non_zombie(pid):
-                        try:
-                            os.kill(pid, 9)
-                        except OSError:
-                            pass
-    except Exception:
-        pass
-
-
-from hi0_guest.browser_tabs import (
-    _DANGEROUS_BROWSER_SCHEMES,
-    _browser_tab_launch_url,
-    _friendly_tab_title,
-    _next_browser_tab_id,
-    _normalize_browser_input_url,
-    _reconcile_browser_tabs_locked,
-    _render_browser_newtab_html,
-    activate_browser_tab,
-    browser_tab_app_id,
-    close_all_browser_tabs,
-    close_browser_tab,
-    create_browser_tab,
-    history_browser_tab,
-    list_browser_tabs,
-    navigate_browser_tab,
-    read_guest_locale,
-)
-
-
-def launch_chromium(args: list[str] | None = None) -> dict:
-    with CHROMIUM_LAUNCH_LOCK:
-        return _launch_chromium_locked(args)
-
-
-def _watch_chromium_gpu_health(
-    proc: subprocess.Popen,
-    log_path: str,
-    log_offset: int,
-    relaunch_args: list[str] | None,
-) -> None:
-    """If Chromium exits early under WSL2 D3D12 GPU mode, auto-fallback once to software rendering."""
-    global CHROMIUM_GPU_FALLBACK, CHROMIUM_GPU_FALLBACK_REASON
-    deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline:
-        rc = proc.poll()
-        if rc is not None:
-            if rc == 0:
-                return
-            snippet = ""
-            try:
-                with open(log_path, "rb") as f:
-                    f.seek(max(0, log_offset))
-                    snippet = f.read(16384).decode("utf-8", errors="replace")
-            except OSError:
-                pass
-            lower = snippet.lower()
-            if any(
-                marker in lower
-                for marker in ("egl", "angle", "d3d12", "gpu process", "glcontext", "libgl", "dri", "mesa")
-            ):
-                CHROMIUM_GPU_FALLBACK = True
-                CHROMIUM_GPU_FALLBACK_REASON = f"Chromium GPU exited early (code {rc}); switched to software fallback"
-                with PROC_LOCK:
-                    is_current = PROCESSES.get("chromium") is proc
-                if is_current:
-                    try:
-                        launch_chromium(relaunch_args)
-                    except Exception:
-                        pass
-            return
-        time.sleep(0.25)
-
-
-def _launch_chromium_locked(args: list[str] | None = None) -> dict:
-    global CDP_CLIENT, BROWSER_ACTIVE_TAB_ID
-    reap_retired_procs()
-
-    if CDP_CLIENT is not None:
-        CDP_CLIENT.close()
-        CDP_CLIENT = None
-
-    _terminate_stale_chromium()
-    for lock_name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
-        try:
-            os.unlink(os.path.join(PROFILE_DIR, lock_name))
-        except FileNotFoundError:
-            pass
-
-    p2c_r, p2c_w = os.pipe()
-    c2p_r, c2p_w = os.pipe()
-    child_r_hi = fcntl.fcntl(p2c_r, fcntl.F_DUPFD, 10)
-    child_w_hi = fcntl.fcntl(c2p_w, fcntl.F_DUPFD, 10)
-    os.close(p2c_r)
-    os.close(c2p_w)
-    os.set_inheritable(child_r_hi, True)
-    os.set_inheritable(child_w_hi, True)
-
-    clean_args = [str(a).strip() for a in (args or []) if isinstance(a, str) and str(a).strip()]
-    is_standalone_pwa = any(a.startswith("--app=") for a in clean_args)
-    tab_id: str | None = None
-    if is_standalone_pwa:
-        with BROWSER_TABS_LOCK:
-            BROWSER_TABS[:] = []
-            BROWSER_ACTIVE_TAB_ID = None
-        cmd = build_app_cmd("chromium", clean_args)
-    else:
-        initial_url = _normalize_chromium_arg_url(clean_args[0]) if clean_args else "https://example.org"
-        tab_id = _next_browser_tab_id()
-        launch_url = _browser_tab_launch_url(tab_id, initial_url)
-        with BROWSER_TABS_LOCK:
-            BROWSER_TABS[:] = [
-                {
-                    "id": tab_id,
-                    "appId": browser_tab_app_id(tab_id),
-                    "targetId": None,
-                    "url": initial_url,
-                    "initialUrl": initial_url,
-                    "title": _friendly_tab_title(initial_url),
-                    "createdAt": time.time(),
-                }
-            ]
-            BROWSER_ACTIVE_TAB_ID = tab_id
-        cmd = _chromium_base_cmd(with_cdp_pipe=True, app_url=launch_url)
-    quoted_cmd = " ".join(shlex.quote(part) for part in cmd)
-    bash_cmd = (
-        f"exec 3<&{child_r_hi} 4>&{child_w_hi} {child_r_hi}<&- {child_w_hi}>&- && exec {quoted_cmd}"
-    )
-    used_chromium_gpu = bool(read_gpu_status().get("chromiumGpu"))
-    env = _gui_env(_chromium_wayland_display())
-    env["CHROME_DESKTOP"] = "chromium.desktop"
-    log_path = os.path.join(LOG_DIR, "hi0-chromium.log")
-    log_offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
-    log_file = open(log_path, "ab")
-    try:
-        proc = subprocess.Popen(
-            ["/bin/bash", "-c", bash_cmd],
-            env=env,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            pass_fds=(child_r_hi, child_w_hi),
-            start_new_session=True,
-        )
-    except Exception:
-        try:
-            os.close(p2c_w)
-        except OSError:
-            pass
-        try:
-            os.close(c2p_r)
-        except OSError:
-            pass
-        raise
-    finally:
-        log_file.close()
-        os.close(child_r_hi)
-        os.close(child_w_hi)
-
-    with PROC_LOCK:
-        old = PROCESSES.get("chromium")
-        if old is not None and old is not proc:
-            RETIRED_PROCS.append(old)
-        PROCESSES["chromium"] = proc
-    try:
-        CDP_CLIENT = CdpPipeClient(p2c_w, c2p_r)
-    except Exception:
-        try:
-            os.close(p2c_w)
-        except OSError:
-            pass
-        try:
-            os.close(c2p_r)
-        except OSError:
-            pass
-        raise
-    _sync_chromium_color_scheme_async()
-    if used_chromium_gpu and isinstance(subprocess.Popen, type) and isinstance(proc, subprocess.Popen):
-        threading.Thread(
-            target=_watch_chromium_gpu_health,
-            args=(proc, log_path, log_offset, clean_args or None),
-            daemon=True,
-        ).start()
-    return {
-        "ok": True,
-        "app": "chromium",
-        "pid": proc.pid,
-        "alreadyRunning": False,
-        "cdp": True,
-        "gpu": used_chromium_gpu,
-        "tabId": tab_id,
-    }
-
-
-def open_url_in_chromium(url: str) -> dict:
-    """Open an http(s):// or file:///workspace/... URL as a regular tab inside Chromium."""
-    if not _is_binary_available("chromium") and not (
-        os.path.isfile(CHROMIUM_DIRECT_BIN) and os.access(CHROMIUM_DIRECT_BIN, os.X_OK)
-    ):
-        return {"ok": False, "error": "Chromium is not installed"}
-
-    was_running, ch_pid = is_running("chromium")
-    tab_res = create_browser_tab(url)
-    if not tab_res.get("ok"):
-        return tab_res
-    tab = tab_res.get("tab") or {}
-    _, live_pid = is_running("chromium")
-    return {
-        "ok": True,
-        "app": "chromium",
-        "pid": live_pid or ch_pid,
-        "openedUrl": url,
-        "alreadyRunning": was_running,
-        "cdp": True,
-        **({"tabId": tab["id"]} if tab.get("id") else {}),
-        **({"targetId": tab["targetId"]} if tab.get("targetId") else {}),
-    }
-
-
-def _launch_local_service_window(app_id: str, url: str) -> dict:
-    """Open a dedicated Chromium window for a local-service desktop app (e.g. marimo, JupyterLab)."""
-    if not _is_binary_available("chromium") and not (
-        os.path.isfile(CHROMIUM_DIRECT_BIN) and os.access(CHROMIUM_DIRECT_BIN, os.X_OK)
-    ):
-        return {"ok": False, "error": "Chromium is not installed"}
-
-    chromium_running, ch_pid = is_running("chromium")
-    singleton_sock = os.path.join(PROFILE_DIR, "SingletonSocket")
-
-    if (
-        chromium_running
-        and CDP_CLIENT is not None
-        and not CDP_CLIENT._closed
-        and os.path.exists(singleton_sock)
-    ):
-        before_ids: set[str] = set()
-        want_clean = url.rstrip("/").lower()
-        try:
-            for t in CDP_CLIENT.get_targets():
-                tid = str(t.get("targetId") or "")
-                if t.get("type") == "page" and tid:
-                    before_ids.add(tid)
-                    turl = str(t.get("url") or "").rstrip("/").lower()
-                    if turl == want_clean or turl.startswith(f"{want_clean}?"):
-                        try:
-                            CDP_CLIENT.call("Target.activateTarget", {"targetId": tid})
-                        except Exception:
-                            pass
-                        _apply_chromium_color_scheme_to_target(tid)
-                        return {
-                            "ok": True,
-                            "app": app_id,
-                            "pid": ch_pid,
-                            "targetId": tid,
-                            "openedUrl": url,
-                            "alreadyRunning": True,
-                            "cdp": True,
-                        }
-        except Exception:
-            pass
-
-        chromium_bin = (
-            CHROMIUM_DIRECT_BIN
-            if os.path.isfile(CHROMIUM_DIRECT_BIN) and os.access(CHROMIUM_DIRECT_BIN, os.X_OK)
-            else (shutil.which("chromium") or "chromium")
-        )
-        try:
-            fwd = subprocess.run(
-                [chromium_bin, "--no-sandbox", f"--user-data-dir={PROFILE_DIR}", f"--app={url}"],
-                env=_gui_env(_chromium_wayland_display()),
-                capture_output=True,
-                text=True,
-                timeout=6.0,
-            )
-            if fwd.returncode == 0:
-                new_tid: str | None = None
-                deadline = time.time() + 1.8
-                while time.time() < deadline:
-                    try:
-                        for t in CDP_CLIENT.get_targets():
-                            tid = str(t.get("targetId") or "")
-                            if t.get("type") == "page" and tid and tid not in before_ids:
-                                new_tid = tid
-                                break
-                    except Exception:
-                        break
-                    if new_tid:
-                        break
-                    time.sleep(0.08)
-                if new_tid:
-                    _apply_chromium_color_scheme_to_target(new_tid)
-                else:
-                    _sync_chromium_color_scheme_async()
-                return {
-                    "ok": True,
-                    "app": app_id,
-                    "pid": ch_pid,
-                    "openedUrl": url,
-                    "alreadyRunning": False,
-                    "cdp": True,
-                    **({"targetId": new_tid} if new_tid else {}),
-                }
-        except Exception:
-            pass
-
-    if chromium_running and CDP_CLIENT is not None and not CDP_CLIENT._closed:
-        try:
-            created = CDP_CLIENT.call("Target.createTarget", {"url": url, "newWindow": True})
-            new_tid = (created.get("result") or {}).get("targetId")
-            if new_tid:
-                try:
-                    CDP_CLIENT.call("Target.activateTarget", {"targetId": new_tid})
-                except Exception:
-                    pass
-                _apply_chromium_color_scheme_to_target(new_tid)
-                return {
-                    "ok": True,
-                    "app": app_id,
-                    "pid": ch_pid,
-                    "targetId": new_tid,
-                    "openedUrl": url,
-                    "alreadyRunning": False,
-                    "cdp": True,
-                }
-        except Exception:
-            pass
-
-    res = launch_chromium([f"--app={url}"])
-    if res.get("ok"):
-        return {
-            "ok": True,
-            "app": app_id,
-            "pid": res.get("pid"),
-            "openedUrl": url,
-            "alreadyRunning": False,
-            "cdp": True,
-        }
-    return res
-
-
-def _normalize_chromium_arg_url(raw: str) -> str:
-    clean = raw.strip()
-    if clean.startswith("/workspace"):
-        encoded = urllib.parse.quote(clean, safe="/")
-        return f"file://{encoded}"
-    return clean
 
 
 def _build_direct_launch_cmd(abs_path: str, clean_args: list[str]) -> list[str]:
@@ -1929,31 +1344,38 @@ def _launch_direct_target(target: str, clean_args: list[str]) -> dict | None:
     if not raw:
         return None
 
-    # 1. Direct http(s):// or file:///workspace/... URL -> open tab inside Chromium
+    # 1. Direct http(s):// or file:///workspace/... URL -> container Chromium is removed; Host Browser handles URLs
     if raw.startswith(("http://", "https://", "file://")):
         try:
             valid_url = validate_browser_url(raw)
         except ValueError as err:
             return {"ok": False, "error": str(err)}
-        ensure_workspace_subdirs()
-        return open_url_in_chromium(valid_url)
+        return {
+            "ok": False,
+            "code": "HOST_BROWSER_REQUIRED",
+            "error": "Container Chromium has been removed; open URLs via Hi0 Host Browser",
+            "url": valid_url,
+        }
 
-    # 2. Direct local path: allow static HTML under /workspace or /opt/hi0-apps/user in Chromium,
-    #    but forbid executing arbitrary /workspace/* or unprivileged-writable scripts/binaries as guiuser.
+    # 2. Direct local path: forbid executing arbitrary /workspace/* or unprivileged-writable scripts/binaries as guiuser.
     if raw.startswith("/"):
         if not os.path.isfile(raw):
             return {"ok": False, "error": f"App target not found: {raw}"}
         real_path = os.path.realpath(raw)
         if real_path.lower().endswith((".html", ".htm")) and _is_under_roots(real_path, (WORKSPACE_DIR, USER_APPS_DIR)):
             file_url = f"file://{urllib.parse.quote(real_path, safe='/')}"
-            ensure_workspace_subdirs()
-            return open_url_in_chromium(file_url)
+            return {
+                "ok": False,
+                "code": "HOST_BROWSER_REQUIRED",
+                "error": "Container Chromium has been removed; open HTML files via Hi0 Host Browser preview",
+                "url": file_url,
+            }
         if not _is_under_roots(real_path, ALLOWED_DIRECT_LAUNCH_ROOTS):
             return {
                 "ok": False,
                 "error": (
                     f"Direct execution of scripts/binaries outside {USER_APPS_DIR}/{{apps,bin}} "
-                    f"(including {WORKSPACE_DIR}) as guiuser is forbidden by Hi0 dual-UID isolation policy"
+                    f"(including {WORKSPACE_DIR}) as guiuser is forbidden by Hi0 direct-launch isolation policy"
                 ),
             }
         try:
@@ -2249,18 +1671,26 @@ def _probe_or_watch_launch(
 
 
 def launch_local_service_app(entry: dict, extra_args: list[str] | None = None) -> dict:
-    """Start an on-demand 127.0.0.1 local web service (e.g. marimo / JupyterLab) and open its Chromium --app window."""
+    """Start an on-demand 127.0.0.1 local web service (e.g. marimo / JupyterLab) for Host Browser DevPortProxy."""
     app_id = str(entry.get("id") or "local-app")
     svc = entry.get("localService") or {}
     port = int(svc.get("port") or 0)
     url = str(svc.get("url") or f"http://127.0.0.1:{port}")
     cmd = [str(x) for x in (svc.get("cmd") or []) if str(x).strip()]
-    cwd = str(svc.get("cwd") or WORKSPACE_DIR)
+    raw_cwd = str(svc.get("cwd") or "").strip()
+    cwd = WORKSPACE_DIR if (not raw_cwd or raw_cwd == "/workspace") else raw_cwd
     if port < 1024 or port > 65535 or not cmd:
         return {"ok": False, "error": f"Invalid localService configuration for {app_id}"}
 
     svc_key = f"svc:{app_id}"
-    if not _is_loopback_port_open(port):
+    already_running = _is_loopback_port_open(port)
+    pid: int | None = None
+    with PROC_LOCK:
+        existing_svc = PROCESSES.get(svc_key)
+        if existing_svc is not None and existing_svc.poll() is None:
+            pid = existing_svc.pid
+
+    if not already_running:
         env = _gui_env()
         extra_env = entry.get("waylandEnv")
         if isinstance(extra_env, dict):
@@ -2282,6 +1712,7 @@ def launch_local_service_app(entry: dict, extra_args: list[str] | None = None) -
             )
         finally:
             log_file.close()
+        pid = svc_proc.pid
         with PROC_LOCK:
             PROCESSES[svc_key] = svc_proc
 
@@ -2300,15 +1731,19 @@ def launch_local_service_app(entry: dict, extra_args: list[str] | None = None) -
     target_url = url
     if extra_args and extra_args[0].startswith(("http://127.0.0.1:", "/")):
         target_url = extra_args[0] if extra_args[0].startswith("http://") else f"{url.rstrip('/')}{extra_args[0]}"
-    return _launch_local_service_window(app_id, target_url)
+    return {
+        "ok": True,
+        "app": app_id,
+        "pid": pid,
+        "port": port,
+        "openedUrl": target_url,
+        "alreadyRunning": already_running,
+    }
 
 
 def launch_app(app: str, args: list[str] | None = None) -> dict:
     _, by_id = _resolve_all_apps()
     clean_args = [str(a).strip() for a in (args or []) if isinstance(a, str) and str(a).strip()]
-    if app in ("canvas", "draw-guess", "webapp-draw-guess"):
-        ensure_workspace_subdirs()
-        return _launch_local_service_window("canvas", f"http://127.0.0.1:{LAUNCHER_PORT}/apps/canvas")
     entry = by_id.get(app)
     if not entry:
         direct = _launch_direct_target(app, clean_args)
@@ -2336,27 +1771,7 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
 
     if existing_proc is not None:
         if not clean_args:
-            if app == "chromium":
-                with BROWSER_TABS_LOCK:
-                    has_tabs = len(BROWSER_TABS) > 0
-                if not has_tabs and CDP_CLIENT is not None and not CDP_CLIENT._closed:
-                    tab_res = create_browser_tab("https://example.org")
-                    if tab_res.get("ok"):
-                        return {
-                            "ok": True,
-                            "app": app,
-                            "pid": existing_proc.pid,
-                            "alreadyRunning": True,
-                            "tabId": (tab_res.get("tab") or {}).get("id"),
-                        }
             return {"ok": True, "app": app, "pid": existing_proc.pid, "alreadyRunning": True}
-        if app == "chromium":
-            target_url = _normalize_chromium_arg_url(clean_args[0])
-            try:
-                _reject_self_console_loopback(target_url)
-            except ValueError as err:
-                return {"ok": False, "error": str(err)}
-            return open_url_in_chromium(target_url)
 
         ensure_workspace_subdirs()
         cmd = build_app_cmd(app, clean_args, entry=entry)
@@ -2390,16 +1805,6 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
         }
 
     ensure_workspace_subdirs()
-    if app == "chromium":
-        normalized_args = [_normalize_chromium_arg_url(a) for a in clean_args] if clean_args else None
-        if normalized_args:
-            for arg in normalized_args:
-                candidate = arg[len("--app="):] if arg.startswith("--app=") else arg
-                try:
-                    _reject_self_console_loopback(candidate)
-                except ValueError as err:
-                    return {"ok": False, "error": str(err)}
-        return launch_chromium(normalized_args)
 
     if app == "obsidian":
         _sync_obsidian_config(CURRENT_THEME == "dark")
@@ -2530,15 +1935,16 @@ def _extract_tarball_static(archive_path: str, app_id: str) -> str:
         raise
 
     opt_link = f"/opt/{app_id}"
-    try:
-        if os.path.islink(opt_link) or not os.path.exists(opt_link):
-            subprocess.run(
-                ["sudo", "/usr/local/sbin/hi0-install-app", "--link-opt", app_id],
-                capture_output=True,
-                timeout=10,
-            )
-    except Exception:
-        pass
+    if os.geteuid() == 0:
+        try:
+            if os.path.islink(opt_link) or not os.path.exists(opt_link):
+                subprocess.run(
+                    ["/usr/local/sbin/hi0-install-app", "--link-opt", app_id],
+                    capture_output=True,
+                    timeout=10,
+                )
+        except Exception:
+            pass
     if not os.path.exists(opt_link):
         try:
             os.symlink(target_dir, opt_link)
@@ -2548,7 +1954,7 @@ def _extract_tarball_static(archive_path: str, app_id: str) -> str:
 
 
 def install_apt_packages(packages: list[str]) -> dict:
-    """Install one or more validated APT packages in a single apt-get transaction."""
+    """Install one or more validated APT packages (requires Host Hub root exec; zero in-container sudo)."""
     clean_pkgs: list[str] = []
     seen: set[str] = set()
     for raw in packages:
@@ -2574,8 +1980,11 @@ def install_apt_packages(packages: list[str]) -> dict:
                 "installed": [],
                 "alreadyInstalled": True,
             }
+        helper_cmd = ["/usr/local/sbin/hi0-install-app", *missing]
+        if os.geteuid() != 0:
+            return _host_root_exec_required("APT package install", helper_cmd)
         res = subprocess.run(
-            ["sudo", "/usr/local/sbin/hi0-install-app", *missing],
+            helper_cmd,
             capture_output=True,
             text=True,
             timeout=max(240, min(600, 60 * len(missing))),
@@ -2619,20 +2028,6 @@ def install_app(
         or (str(meta.get("installKind") or meta.get("kind") or "") if meta else "")
     ).strip().lower()
     if resolved_kind == "webapp" or (meta and meta.get("kind") == "webapp"):
-        manifest = load_apps_manifest()
-        existing = {str(w["id"]) for w in manifest["webApps"]}
-        if app not in existing and meta:
-            manifest["webApps"].append(
-                {
-                    "id": str(meta["id"]),
-                    "title": str(meta.get("title") or app),
-                    "url": str(meta.get("url") or ""),
-                    "category": str(meta.get("category") or "web"),
-                    "description": str(meta.get("description") or meta.get("url") or ""),
-                }
-            )
-            save_apps_manifest(manifest)
-            return {"ok": True, "app": app, "alreadyInstalled": False}
         return {"ok": True, "app": app, "alreadyInstalled": True}
 
     import platform as _platform
@@ -2671,6 +2066,13 @@ def install_app(
         with INSTALL_LOCK:
             if meta is not None and is_entry_installed(meta):
                 return {"ok": True, "app": app, "alreadyInstalled": True}
+            helper_cmd = ["/usr/local/sbin/hi0-install-app", "--deb-url", url_to_dl]
+            if sha_expected:
+                helper_cmd.extend(["--sha256", sha_expected])
+            if app:
+                helper_cmd.extend(["--app", app])
+            if os.geteuid() != 0:
+                return _host_root_exec_required("Debian URL app install", helper_cmd)
             dl_path = f"/tmp/hi0-store-{re.sub(r'[^a-zA-Z0-9._-]+', '_', app)}.deb"
             try:
                 digest = _download_artifact(url_to_dl, dl_path, sha_expected)
@@ -2678,7 +2080,7 @@ def install_app(
                 return {"ok": False, "error": f"Download failed: {err}", "status": 502}
             try:
                 res = subprocess.run(
-                    ["sudo", "/usr/local/sbin/hi0-install-app", dl_path],
+                    ["/usr/local/sbin/hi0-install-app", dl_path],
                     capture_output=True,
                     text=True,
                     timeout=360,
@@ -2739,6 +2141,11 @@ def install_app(
         with INSTALL_LOCK:
             if meta is not None and is_entry_installed(meta):
                 return {"ok": True, "app": app, "alreadyInstalled": True}
+            helper_cmd = ["/usr/local/sbin/hi0-install-app", "--tarball-url", url_to_dl, "--app", app]
+            if sha_expected:
+                helper_cmd.extend(["--sha256", sha_expected])
+            if os.geteuid() != 0:
+                return _host_root_exec_required("Tarball app install", helper_cmd)
             ext = ".tar.xz" if ".tar.xz" in url_to_dl.lower() else (".tar.bz2" if ".tar.bz2" in url_to_dl.lower() else ".tar.gz")
             dl_path = f"/tmp/hi0-store-{re.sub(r'[^a-zA-Z0-9._-]+', '_', app)}{ext}"
             try:
@@ -2763,9 +2170,12 @@ def install_app(
                 "status": 400,
             }
         abs_deb = os.path.realpath(target_pkg)
+        helper_cmd = ["/usr/local/sbin/hi0-install-app", abs_deb]
+        if os.geteuid() != 0:
+            return _host_root_exec_required("Local .deb install", helper_cmd)
         with INSTALL_LOCK:
             res = subprocess.run(
-                ["sudo", "/usr/local/sbin/hi0-install-app", abs_deb],
+                helper_cmd,
                 capture_output=True,
                 text=True,
                 timeout=240,
@@ -2798,9 +2208,12 @@ def install_app(
         if already and not missing_pkgs:
             _record_installed_pkg(target_pkg)
             return {"ok": True, "app": app, "pkg": target_pkg, "alreadyInstalled": True}
-        for install_target in (missing_pkgs or [target_pkg]):
+        targets = missing_pkgs or [target_pkg]
+        if os.geteuid() != 0:
+            return _host_root_exec_required("APT app install", ["/usr/local/sbin/hi0-install-app", *targets])
+        for install_target in targets:
             res = subprocess.run(
-                ["sudo", "/usr/local/sbin/hi0-install-app", install_target],
+                ["/usr/local/sbin/hi0-install-app", install_target],
                 capture_output=True,
                 text=True,
                 timeout=360,
@@ -2820,7 +2233,7 @@ def install_app(
 
 
 def uninstall_app(app_id: str) -> dict:
-    """Safely uninstall a Store app: removes program & cache ONLY, never /workspace or user data, with shared-pkg protection."""
+    """Safely uninstall a Store app (privileged removals require Host Hub root exec; zero in-container sudo)."""
     clean_id = (app_id or "").strip()
     if not clean_id:
         return {"ok": False, "error": "Missing app id", "status": 400}
@@ -2843,11 +2256,32 @@ def uninstall_app(app_id: str) -> dict:
                 pass
 
         # Remove tarball directory if present under /opt/hi0-apps/opt/<id>
-        if meta.get("kind") == "tarball" or os.path.isdir(f"/opt/hi0-apps/opt/{clean_id}"):
+        if meta.get("installKind") == "tarball" or meta.get("kind") == "tarball" or os.path.isdir(f"/opt/hi0-apps/opt/{clean_id}"):
+            helper_cmd = ["/usr/local/sbin/hi0-uninstall-app", "tarball", clean_id]
+            if os.geteuid() != 0:
+                return _host_root_exec_required("Tarball app uninstall", helper_cmd)
             if os.path.exists("/usr/local/sbin/hi0-uninstall-app"):
-                subprocess.run(["sudo", "/usr/local/sbin/hi0-uninstall-app", "tarball", clean_id], capture_output=True, timeout=60)
+                subprocess.run(helper_cmd, capture_output=True, timeout=60)
             else:
                 shutil.rmtree(f"/opt/hi0-apps/opt/{clean_id}", ignore_errors=True)
+        elif meta.get("pipPackage"):
+            pip_pkg = str(meta.get("pipPackage")).strip()
+            env = _gui_env()
+            env["PYTHONUSERBASE"] = "/opt/hi0-apps/user/py-tools"
+            subprocess.run(
+                ["pip3", "uninstall", "-y", "--break-system-packages", pip_pkg],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            bin_name = str(meta.get("bin") or clean_id)
+            dst_bin = f"/opt/hi0-apps/user/bin/{bin_name}"
+            if os.path.lexists(dst_bin):
+                try:
+                    os.unlink(dst_bin)
+                except OSError:
+                    pass
         else:
             target_pkg = str(meta.get("pkg") or "").strip()
             if target_pkg and PKG_NAME_RE.match(target_pkg):
@@ -2862,8 +2296,11 @@ def uninstall_app(app_id: str) -> dict:
                     for other in entries
                 )
                 if not referenced_elsewhere:
+                    helper_cmd = ["/usr/local/sbin/hi0-uninstall-app", "apt", target_pkg]
+                    if os.geteuid() != 0:
+                        return _host_root_exec_required("APT app uninstall", helper_cmd)
                     if os.path.exists("/usr/local/sbin/hi0-uninstall-app"):
-                        subprocess.run(["sudo", "/usr/local/sbin/hi0-uninstall-app", "apt", target_pkg], capture_output=True, timeout=120)
+                        subprocess.run(helper_cmd, capture_output=True, timeout=120)
                     manifest = load_apps_manifest()
                     manifest["installedPackages"] = [p for p in manifest["installedPackages"] if p != target_pkg]
                     save_apps_manifest(manifest)
@@ -3028,7 +2465,6 @@ CURATED_CLI_TOOLS = [
 
 
 from hi0_guest.theme_sync import (
-    _apply_chromium_color_scheme_to_target,
     _copy_theme_asset,
     _discover_foot_ptys,
     _foot_supports_sigusr_theme_switch,
@@ -3036,14 +2472,44 @@ from hi0_guest.theme_sync import (
     _patch_siyuan_native_frame,
     _resolve_theme_asset,
     _sync_app_themes_and_profiles,
-    _sync_chromium_color_scheme,
-    _sync_chromium_color_scheme_async,
     _sync_foot_ptys_osc,
     _sync_obsidian_config,
     _sync_siyuan_config,
     _update_gtk_ini_dark,
     apply_theme,
 )
+
+MAX_VENV_METADATA_BYTES = 64 * 1024
+MAX_VENV_PACKAGES = 2000
+
+
+def _find_venv_site_packages_dirs(venv_path: str) -> list[str]:
+    """Return real, non-symlinked site-packages directories strictly confined inside venv_path."""
+    if not venv_path or os.path.islink(venv_path) or not os.path.isdir(venv_path):
+        return []
+    real_venv = os.path.realpath(venv_path)
+    found: list[str] = []
+    for lib_name in ("lib", "lib64"):
+        lib_dir = os.path.join(venv_path, lib_name)
+        if os.path.islink(lib_dir) or not os.path.isdir(lib_dir):
+            continue
+        try:
+            entries = sorted(os.listdir(lib_dir))
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.startswith("python"):
+                continue
+            py_dir = os.path.join(lib_dir, entry)
+            if os.path.islink(py_dir) or not os.path.isdir(py_dir):
+                continue
+            sp_dir = os.path.join(py_dir, "site-packages")
+            if os.path.islink(sp_dir) or not os.path.isdir(sp_dir):
+                continue
+            real_sp = os.path.realpath(sp_dir)
+            if real_sp == real_venv or real_sp.startswith(real_venv + os.sep):
+                found.append(sp_dir)
+    return found
 
 
 def _discover_python_venvs() -> list[dict]:
@@ -3055,33 +2521,93 @@ def _discover_python_venvs() -> list[dict]:
     ]
     found: list[dict] = []
     for name, path in candidates:
+        if os.path.islink(path) or not os.path.isdir(path):
+            continue
         py_bin = os.path.join(path, "bin", "python3")
-        if not os.path.isfile(py_bin):
+        if not os.path.lexists(py_bin):
             py_bin = os.path.join(path, "bin", "python")
-        if os.path.isfile(py_bin):
-            found.append({"name": name, "path": path, "python": py_bin})
+        cfg_path = os.path.join(path, "pyvenv.cfg")
+        has_cfg = os.path.isfile(cfg_path) and not os.path.islink(cfg_path)
+        has_sp = bool(_find_venv_site_packages_dirs(path))
+        if has_cfg or has_sp or os.path.lexists(py_bin):
+            found.append({"name": name, "path": path, "python": py_bin if os.path.lexists(py_bin) else ""})
     return found
 
 
-def _collect_venv_packages(py_bin: str, source_label: str) -> list[dict]:
-    script = (
-        "import importlib.metadata, json\n"
-        "items=[]\n"
-        "for d in importlib.metadata.distributions():\n"
-        "    name=d.metadata.get('Name') or getattr(d,'name',None)\n"
-        "    if name:\n"
-        "        items.append({'name':name,'version':d.version,'summary':(d.metadata.get('Summary') or '')[:120]})\n"
-        "print(json.dumps(items))\n"
-    )
+def _read_metadata_file_safely(path: str, allowed_root: str) -> dict | None:
+    """Read a dist-info/METADATA or egg-info/PKG-INFO file read-only without following symlinks."""
+    if os.path.islink(path):
+        return None
     try:
-        proc = subprocess.run([py_bin, "-c", script], capture_output=True, text=True, timeout=4.0)
-        if proc.returncode == 0 and proc.stdout.strip():
-            raw = json.loads(proc.stdout)
-            if isinstance(raw, list):
-                return [{**item, "source": source_label} for item in raw if isinstance(item, dict)]
+        real_root = os.path.realpath(allowed_root)
+        real_path = os.path.realpath(path)
+        if not real_path.startswith(real_root + os.sep):
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            with os.fdopen(fd, "rb") as f:
+                fd = -1
+                raw = f.read(MAX_VENV_METADATA_BYTES)
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    except OSError:
+        return None
+    try:
+        msg = HeaderParser().parsestr(raw.decode("utf-8", errors="replace"))
     except Exception:
-        pass
-    return []
+        return None
+    name = (msg.get("Name") or "").strip()
+    if not name:
+        return None
+    version = (msg.get("Version") or "").strip()
+    summary = (msg.get("Summary") or "").strip()[:120]
+    return {"name": name, "version": version, "summary": summary}
+
+
+def _collect_venv_packages(venv_path: str, source_label: str) -> list[dict]:
+    """Read installed venv packages strictly in-process from dist-info/METADATA (ZERO subprocess execution)."""
+    site_dirs = _find_venv_site_packages_dirs(venv_path)
+    if not site_dirs:
+        return []
+    by_name: dict[str, dict] = {}
+    for sp_dir in site_dirs:
+        try:
+            entries = sorted(os.listdir(sp_dir))
+        except OSError:
+            continue
+        for entry in entries:
+            if len(by_name) >= MAX_VENV_PACKAGES:
+                break
+            full = os.path.join(sp_dir, entry)
+            if os.path.islink(full):
+                continue
+            meta_path: str | None = None
+            if entry.endswith(".dist-info") and os.path.isdir(full):
+                cand = os.path.join(full, "METADATA")
+                if os.path.isfile(cand) and not os.path.islink(cand):
+                    meta_path = cand
+            elif entry.endswith(".egg-info"):
+                if os.path.isdir(full):
+                    cand = os.path.join(full, "PKG-INFO")
+                    if os.path.isfile(cand) and not os.path.islink(cand):
+                        meta_path = cand
+                elif os.path.isfile(full):
+                    meta_path = full
+            if not meta_path:
+                continue
+            parsed = _read_metadata_file_safely(meta_path, sp_dir)
+            if parsed:
+                key = parsed["name"].lower()
+                by_name[key] = {**parsed, "source": source_label}
+    return list(by_name.values())
 
 
 def inspect_environment() -> dict:
@@ -3104,7 +2630,7 @@ def inspect_environment() -> dict:
 
     venvs = _discover_python_venvs()
     for v in venvs:
-        for item in _collect_venv_packages(v["python"], v["name"]):
+        for item in _collect_venv_packages(v["path"], v["name"]):
             key = str(item.get("name", "")).lower()
             if key:
                 by_pkg[key] = item
@@ -3255,13 +2781,9 @@ def manage_python_packages(action: str, packages: list[str]) -> dict:
 
 def status_payload() -> dict:
     reap_retired_procs()
-    entries, by_id = _resolve_all_apps()
+    entries, _ = _resolve_all_apps()
     use_shared_scan = is_running is _DEFAULT_IS_RUNNING_FN
     shared_comms = _scan_running_gui_comms() if use_shared_scan else None
-    if use_shared_scan:
-        chromium_running, _ = is_running("chromium", meta=by_id.get("chromium"), running_comms=shared_comms)
-    else:
-        chromium_running, _ = is_running("chromium", meta=by_id.get("chromium"))
     apps = []
     for meta in entries:
         app_id = str(meta["id"])
@@ -3294,7 +2816,7 @@ def status_payload() -> dict:
     out: dict = {
         "ok": True,
         "waylandReady": os.path.exists(WAYLAND_SOCKET),
-        "cdpReady": chromium_running and CDP_CLIENT is not None and not CDP_CLIENT._closed,
+        "cdpReady": bool(CDP_CLIENT is not None and not CDP_CLIENT._closed),
         "firewallActive": fw["firewallActive"],
         "blockedCidrs": fw["blockedCidrs"],
         "theme": CURRENT_THEME,
@@ -3360,19 +2882,7 @@ from hi0_guest.dev_ports import (
 
 ATSPI_BRIDGE = AtspiBridge()
 
-_LOCAL_GUI_STATIC_PATHS = frozenset(
-    {
-        "/apps/canvas",
-        "/apps/canvas/",
-        "/apps/draw-guess",
-        "/apps/draw-guess/",
-        "/apps/canvas/icon.svg",
-        "/apps/draw-guess/icon.svg",
-        "/apps/canvas/config",
-        "/apps/draw-guess/agents",
-        "/sdk/hi0-app.css",
-    }
-)
+_LOCAL_GUI_STATIC_PATHS = frozenset({"/sdk/hi0-app.css"})
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -3416,12 +2926,12 @@ class Handler(BaseHTTPRequestHandler):
             return True
 
         # Allow in-container guiuser (strictly verified non-zero, non-blocked UID on loopback)
-        # to fetch read-only static UI assets for container Chromium (/apps/canvas, /browser/t/*, /sdk/*).
+        # to fetch read-only static SDK CSS (/sdk/hi0-app.css).
         req_path = urllib.parse.urlsplit(getattr(self, "path", "") or "").path
         is_local_gui_asset = (
             not is_connect
             and getattr(self, "command", "") == "GET"
-            and (req_path in _LOCAL_GUI_STATIC_PATHS or req_path.startswith("/browser/t/"))
+            and req_path in _LOCAL_GUI_STATIC_PATHS
         )
         if (
             is_local_gui_asset
@@ -3478,60 +2988,6 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as err:
                 self._send_json(500, {"ok": False, "error": str(err), "ports": []})
             return
-        if path in ("/apps/canvas", "/apps/canvas/", "/apps/draw-guess", "/apps/draw-guess/"):
-            html_path = _resolve_canvas_html_path()
-            if not html_path:
-                self._send_json(404, {"ok": False, "error": "canvas.html not found"})
-                return
-            try:
-                with open(html_path, "rb") as f:
-                    raw = f.read()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-            except OSError as err:
-                self._send_json(500, {"ok": False, "error": str(err)})
-            return
-        if path in ("/apps/canvas/icon.svg", "/apps/draw-guess/icon.svg"):
-            raw = CANVAS_ICON_SVG.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
-            self.send_header("Cache-Control", "public, max-age=3600")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-            return
-        if path in ("/apps/canvas/config", "/apps/draw-guess/agents"):
-            hi0_dir = os.path.join(WORKSPACE_DIR, ".hi0")
-            locale_path = os.path.join(hi0_dir, "locale.json")
-            language = None
-            try:
-                if (
-                    not os.path.islink(WORKSPACE_DIR)
-                    and not os.path.islink(hi0_dir)
-                    and not os.path.islink(locale_path)
-                    and os.path.isfile(locale_path)
-                ):
-                    with open(locale_path, "r", encoding="utf-8") as f:
-                        loc_loaded = json.load(f)
-                    if isinstance(loc_loaded, dict) and isinstance(loc_loaded.get("language"), str) and loc_loaded["language"].strip():
-                        raw_lang = loc_loaded["language"].strip().lower().replace("_", "-")
-                        language = "zh-Hans" if raw_lang.startswith("zh") else "en"
-            except Exception:
-                pass
-            self._send_json(
-                200,
-                {
-                    "ok": True,
-                    "language": language,
-                    "agents": [],
-                    "session": {"active": True, "startedBy": None},
-                },
-            )
-            return
         if path == "/sdk/hi0-app.css":
             css_path = _resolve_theme_asset("hi0-app.css")
             if not css_path:
@@ -3548,39 +3004,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(raw)
             except OSError as err:
                 self._send_json(500, {"ok": False, "error": str(err)})
-            return
-        if path.startswith("/browser/t/"):
-            tab_id = path[len("/browser/t/") :].strip("/")
-            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-            to_url = (qs.get("to") or [""])[0].strip()
-            # Prevent HTTP response splitting (CRLF injection) and unsafe schemes
-            if (
-                to_url
-                and not any(ch in to_url for ch in ("\r", "\n", "\x00"))
-                and not any(ord(ch) < 32 or ord(ch) == 127 for ch in to_url)
-                and to_url.startswith(("http://", "https://"))
-            ):
-                parsed_to = urllib.parse.urlsplit(to_url)
-                if parsed_to.scheme in ("http", "https") and parsed_to.netloc:
-                    self.send_response(302)
-                    self.send_header("Location", to_url)
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    return
-            raw = _render_browser_newtab_html(tab_id or "t0").encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-            return
-        if path == "/browser/tabs":
-            try:
-                self._send_json(200, list_browser_tabs())
-            except Exception as err:
-                self._send_json(500, {"ok": False, "error": str(err), "tabs": []})
             return
         if path == "/health":
             self._send_json(200, status_payload())
@@ -3618,33 +3041,11 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json(502, {"ok": False, "error": str(err), "targets": []})
                 return
             if CDP_CLIENT is None or CDP_CLIENT._closed:
-                self._send_json(503, {"ok": False, "error": "Chromium CDP pipe unavailable", "targets": []})
+                self._send_json(503, {"ok": False, "error": "CDP pipe unavailable; specify ?port=<electronCdpPort>", "targets": []})
                 return
             try:
                 targets = CDP_CLIENT.get_targets()
-                live_pages = [t for t in targets if t.get("type") == "page"]
-                tab_by_tid: dict[str, dict] = {}
-                with BROWSER_TABS_LOCK:
-                    _reconcile_browser_tabs_locked(live_pages)
-                    for tab in BROWSER_TABS:
-                        tid = str(tab.get("targetId") or "")
-                        if tid:
-                            tab_by_tid[tid] = tab
-                enriched: list[dict] = []
-                canvas_url_prefix = f"http://127.0.0.1:{LAUNCHER_PORT}/apps/canvas"
-                for t in targets:
-                    item = dict(t)
-                    tid = str(item.get("targetId") or "")
-                    tab = tab_by_tid.get(tid)
-                    if tab:
-                        if tab.get("id"):
-                            item["tabId"] = tab["id"]
-                        if tab.get("appId"):
-                            item["appId"] = tab["appId"]
-                    elif str(item.get("url") or "").startswith(canvas_url_prefix):
-                        item["appId"] = "chrome-127.0.0.1__apps_canvas-Default"
-                    enriched.append(item)
-                self._send_json(200, {"ok": True, "targets": enriched})
+                self._send_json(200, {"ok": True, "targets": targets})
             except Exception as err:
                 self._send_json(502, {"ok": False, "error": str(err), "targets": []})
             return
@@ -3757,12 +3158,6 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
             return
-        if path in ("/vault/git-credential", "/vault/git-credential/reply"):
-            self._send_json(
-                410,
-                {"ok": False, "found": False, "error": "Vault credential helper is disabled (zero-custody policy)."},
-            )
-            return
         if path == "/install":
             raw_pkgs = body.get("packages")
             if isinstance(raw_pkgs, list) and len(raw_pkgs) > 0:
@@ -3794,49 +3189,6 @@ class Handler(BaseHTTPRequestHandler):
             err_status = int(res.pop("status", 400)) if not res.get("ok") else 200
             self._send_json(200 if res.get("ok") else err_status, res)
             return
-        if path == "/browser/tabs/new":
-            raw_url = body.get("url")
-            res = create_browser_tab(str(raw_url) if isinstance(raw_url, str) else None)
-            self._send_json(200 if res.get("ok") else 400, res)
-            return
-        if path == "/browser/tabs/activate":
-            tab_id = str(body.get("id", "")).strip()
-            if not tab_id:
-                self._send_json(400, {"ok": False, "error": "Missing tab id"})
-                return
-            res = activate_browser_tab(tab_id)
-            self._send_json(200 if res.get("ok") else 400, res)
-            return
-        if path == "/browser/close-all":
-            res = close_all_browser_tabs()
-            self._send_json(200 if res.get("ok") else 400, res)
-            return
-        if path == "/browser/tabs/close":
-            tab_id = str(body.get("id", "")).strip()
-            if not tab_id:
-                self._send_json(400, {"ok": False, "error": "Missing tab id"})
-                return
-            res = close_browser_tab(tab_id)
-            self._send_json(200 if res.get("ok") else 400, res)
-            return
-        if path == "/browser/tabs/navigate":
-            tab_id = str(body.get("id", "")).strip()
-            raw_url = str(body.get("url", "")).strip()
-            if not tab_id or not raw_url:
-                self._send_json(400, {"ok": False, "error": "Missing id or url"})
-                return
-            res = navigate_browser_tab(tab_id, raw_url)
-            self._send_json(200 if res.get("ok") else 400, res)
-            return
-        if path == "/browser/tabs/history":
-            tab_id = str(body.get("id", "")).strip()
-            action = str(body.get("action", "")).strip()
-            if not tab_id or action not in ("back", "forward", "reload"):
-                self._send_json(400, {"ok": False, "error": "Missing id or invalid action"})
-                return
-            res = history_browser_tab(tab_id, action)
-            self._send_json(200 if res.get("ok") else 400, res)
-            return
         if path == "/cdp/command":
             method = str(body.get("method", ""))
             if not method:
@@ -3864,7 +3216,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json(502, {"ok": False, "error": str(err)})
                 return
             if CDP_CLIENT is None or CDP_CLIENT._closed:
-                self._send_json(503, {"ok": False, "error": "Chromium CDP pipe unavailable"})
+                self._send_json(503, {"ok": False, "error": "CDP pipe unavailable; specify cdpPort"})
                 return
             try:
                 out = CDP_CLIENT.call(method, params, tid_str)
@@ -3917,7 +3269,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json(502, {"ok": False, "error": str(err)})
                 return
             if CDP_CLIENT is None or CDP_CLIENT._closed:
-                self._send_json(503, {"ok": False, "error": "Chromium CDP pipe unavailable"})
+                self._send_json(503, {"ok": False, "error": "CDP pipe unavailable; specify cdpPort"})
                 return
             try:
                 out = CDP_CLIENT.call_batch(commands, tid_str)
@@ -4025,7 +3377,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "error": "Missing capability id or ids"})
                 return
             res = install_capabilities(ids)
-            self._send_json(200 if res.get("ok") else 400, res)
+            err_status = int(res.pop("status", 400)) if not res.get("ok") else 200
+            self._send_json(200 if res.get("ok") else err_status, res)
             return
         if path == "/capabilities/uninstall":
             pack_id = str(body.get("id") or "").strip()
@@ -4033,7 +3386,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "error": "Missing capability id"})
                 return
             res = uninstall_capability(pack_id)
-            self._send_json(200 if res.get("ok") else 400, res)
+            err_status = int(res.pop("status", 400)) if not res.get("ok") else 200
+            self._send_json(200 if res.get("ok") else err_status, res)
             return
         self._send_json(404, {"ok": False, "error": "Not found"})
 

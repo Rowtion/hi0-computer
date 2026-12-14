@@ -14,7 +14,6 @@ application/vnd.debian.binary-package=hi0-app-installer.desktop;
 application/x-deb=hi0-app-installer.desktop;
 application/x-iso9660-appimage=hi0-app-installer.desktop;
 application/vnd.appimage=hi0-app-installer.desktop;
-inode/directory=org.gnome.Nautilus.desktop;
 
 [Added Associations]
 application/x-tar=org.gnome.FileRoller.desktop;hi0-app-installer.desktop;

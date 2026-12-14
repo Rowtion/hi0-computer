@@ -1,35 +1,6 @@
 {
   "builtins": [
     {
-      "id": "chromium",
-      "title": "Chromium",
-      "kind": "builtin",
-      "pkg": "chromium",
-      "bin": "chromium",
-      "wmAppIds": ["chromium", "chromium-browser"],
-      "category": "utility",
-      "description": "高速网页浏览器",
-      "pinnedInDock": true,
-      "preinstalled": true
-    },
-    {
-      "id": "nautilus",
-      "title": "文件管理器",
-      "kind": "builtin",
-      "pkg": "nautilus",
-      "bin": "nautilus",
-      "args": ["/workspace"],
-      "wmAppIds": ["org.gnome.Nautilus", "nautilus"],
-      "waylandHints": {
-        "GDK_BACKEND": "wayland",
-        "GSK_RENDERER": "cairo"
-      },
-      "category": "utility",
-      "description": "文件浏览与工作区管理",
-      "pinnedInDock": true,
-      "preinstalled": true
-    },
-    {
       "id": "foot",
       "title": "终端",
       "kind": "builtin",
@@ -40,18 +11,6 @@
       "category": "dev",
       "description": "轻量系统命令行终端",
       "pinnedInDock": true,
-      "preinstalled": true
-    },
-    {
-      "id": "canvas",
-      "title": "画板",
-      "kind": "builtin",
-      "wmAppIds": [
-        "chrome-127.0.0.1__apps_canvas-Default"
-      ],
-      "category": "create",
-      "description": "轻盈共享画板，支持人机实时共画",
-      "pinnedInDock": false,
       "preinstalled": true
     },
     {
@@ -127,7 +86,6 @@
         "--no-sandbox",
         "--disable-gpu-sandbox",
         "--disable-dev-shm-usage",
-        "--disable-workspace-trust",
         "--skip-welcome",
         "--skip-release-notes"
       ],

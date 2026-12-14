@@ -4,8 +4,8 @@ Hi0 Second-OS Host Docker Socket Proxy (runs inside the isolated Hi0 Linux conta
 
 Spawned on demand by host `wland-hub` over `container exec -i -u root <vmName>` when
 the user enables "Share Host Docker":
-  1. Creates `/run/hi0-docker/docker.sock` (mode 0660, group `hi0ws` so both `guiuser`
-     and `shelluser` can run `docker` / `docker compose` / Testcontainers seamlessly).
+  1. Creates `/run/hi0-docker/docker.sock` (mode 0660, group `guiuser` so the unified
+     non-root `guiuser` can run `docker` / `docker compose` / Testcontainers seamlessly).
   2. Symlinks `/var/run/docker.sock -> /run/hi0-docker/docker.sock` when absent.
   3. Multiplexes raw bidirectional byte streams per client connection over NDJSON
      stdin/stdout frames to host `HostDockerRelayManager` using non-blocking sockets,
@@ -80,13 +80,13 @@ def setup_socket(sock_path: str) -> socket.socket:
     if parent:
         os.makedirs(parent, exist_ok=True)
     try:
-        hi0ws_gid = grp.getgrnam("hi0ws").gr_gid
+        gui_gid = grp.getgrnam("guiuser").gr_gid
     except KeyError:
-        hi0ws_gid = -1
+        gui_gid = -1
 
-    if hi0ws_gid >= 0 and parent:
+    if gui_gid >= 0 and parent:
         try:
-            os.chown(parent, 0, hi0ws_gid)
+            os.chown(parent, 0, gui_gid)
             os.chmod(parent, 0o750)
         except OSError:
             pass
@@ -98,9 +98,9 @@ def setup_socket(sock_path: str) -> socket.socket:
 
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(sock_path)
-    if hi0ws_gid >= 0:
+    if gui_gid >= 0:
         try:
-            os.chown(sock_path, 0, hi0ws_gid)
+            os.chown(sock_path, 0, gui_gid)
         except OSError:
             pass
     try:

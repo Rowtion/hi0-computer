@@ -31,11 +31,11 @@ if not ws_path:
 if ws_path:
     subprocess.run(["umount", "/workspace"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     res = subprocess.run(
-        ["mount", "-t", "drvfs", ws_path, "/workspace", "-o", "metadata,uid=1000,gid=2000,umask=002"]
+        ["mount", "-t", "drvfs", ws_path, "/workspace", "-o", "metadata,uid=1000,gid=1000,umask=022"]
     )
     if res.returncode != 0:
         fallback = subprocess.run(
-            ["mount", "-t", "drvfs", ws_path, "/workspace", "-o", "uid=1000,gid=2000,umask=002"]
+            ["mount", "-t", "drvfs", ws_path, "/workspace", "-o", "uid=1000,gid=1000,umask=022"]
         )
         if fallback.returncode != 0:
             sys.exit(fallback.returncode)
@@ -60,25 +60,48 @@ if isinstance(items, list):
         target = os.path.join("/projects", mount_name)
         os.makedirs(target, exist_ok=True)
         subprocess.run(["umount", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        opts = "metadata,uid=1000,gid=2000,umask=002" + (",ro" if read_only else "")
+        opts = "metadata,uid=1000,gid=1000,umask=022" + (",ro" if read_only else "")
         res = subprocess.run(["mount", "-t", "drvfs", win_path, target, "-o", opts])
         if res.returncode != 0:
-            fallback_opts = "uid=1000,gid=2000,umask=002" + (",ro" if read_only else "")
+            fallback_opts = "uid=1000,gid=1000,umask=022" + (",ro" if read_only else "")
             subprocess.run(["mount", "-t", "drvfs", win_path, target, "-o", fallback_opts])
 PY
   fi
 fi
 
 mkdir -p /run/hi0-gui /run/hi0-docker /host /var/lib/hi0-browser-profile /opt/hi0-apps /workspace/input /workspace/downloads /workspace/out
-chown root:hi0ws /run/hi0-docker && chmod 0750 /run/hi0-docker || true
-chown guiuser:hi0ws /host && chmod 0755 /host || true
+chown -h guiuser:guiuser /run/hi0-gui /var/lib/hi0-browser-profile && chmod 0700 /run/hi0-gui /var/lib/hi0-browser-profile || true
+chown -h root:guiuser /run/hi0-docker && chmod 0750 /run/hi0-docker || true
+chown -h guiuser:guiuser /host && chmod 0755 /host || true
+
+# System/root-owned trees under /opt/hi0-apps: NEVER writable by guiuser (prevents symlink/deb tampering)
 mkdir -p \
+  /opt/hi0-apps/apt-cache/partial \
   /opt/hi0-apps/opt \
+  /opt/hi0-apps/user \
+  /opt/hi0-apps/user/debs
+chown -h root:root \
+  /opt/hi0-apps \
+  /opt/hi0-apps/apt-cache \
+  /opt/hi0-apps/apt-cache/partial \
+  /opt/hi0-apps/opt \
+  /opt/hi0-apps/user \
+  /opt/hi0-apps/user/debs || true
+chmod 0755 \
+  /opt/hi0-apps \
+  /opt/hi0-apps/apt-cache \
+  /opt/hi0-apps/apt-cache/partial \
+  /opt/hi0-apps/opt \
+  /opt/hi0-apps/user \
+  /opt/hi0-apps/user/debs || true
+chown -hR root:root /opt/hi0-apps/user/debs 2>/dev/null || true
+
+# Persistent user-owned developer toolchains, CLI caches, dotfiles & agent configs
+mkdir -p \
   /opt/hi0-apps/user/bin \
   /opt/hi0-apps/user/apps \
   /opt/hi0-apps/user/applications \
   /opt/hi0-apps/user/icons \
-  /opt/hi0-apps/user/debs \
   /opt/hi0-apps/user/npm-global/bin \
   /opt/hi0-apps/user/pnpm \
   /opt/hi0-apps/user/pipx \
@@ -98,32 +121,42 @@ mkdir -p \
   /opt/hi0-apps/user/dotfiles/ssh \
   /opt/hi0-apps/user/dotfiles/kube \
   /opt/hi0-apps/user/dotfiles/aws \
-  /opt/hi0-apps/user/gui-dotfiles/ssh \
   /opt/hi0-apps/user/agents/claude \
   /opt/hi0-apps/user/agents/codex \
   /opt/hi0-apps/user/agents/openclaw \
   /opt/hi0-apps/user/agents/opencode \
   /opt/hi0-apps/user/agents/antigravity
+
+# Preserve existing v0.2 gui-dotfiles content if upgrading a pre-unified volume
+if [ -d /opt/hi0-apps/user/gui-dotfiles ] && [ ! -L /opt/hi0-apps/user/gui-dotfiles ]; then
+  for legacy_f in gitconfig npmrc; do
+    if [ -s "/opt/hi0-apps/user/gui-dotfiles/$legacy_f" ] && [ ! -s "/opt/hi0-apps/user/dotfiles/$legacy_f" ] && [ ! -L "/opt/hi0-apps/user/gui-dotfiles/$legacy_f" ]; then
+      cp -p "/opt/hi0-apps/user/gui-dotfiles/$legacy_f" "/opt/hi0-apps/user/dotfiles/$legacy_f" 2>/dev/null || true
+    fi
+  done
+  if [ -d /opt/hi0-apps/user/gui-dotfiles/ssh ] && [ ! -L /opt/hi0-apps/user/gui-dotfiles/ssh ] && [ -z "$(ls -A /opt/hi0-apps/user/dotfiles/ssh 2>/dev/null || true)" ]; then
+    cp -a /opt/hi0-apps/user/gui-dotfiles/ssh/. /opt/hi0-apps/user/dotfiles/ssh/ 2>/dev/null || true
+  fi
+fi
+
 touch /opt/hi0-apps/user/dotfiles/gitconfig /opt/hi0-apps/user/dotfiles/npmrc /opt/hi0-apps/user/dotfiles/bash_history
-touch /opt/hi0-apps/user/gui-dotfiles/gitconfig /opt/hi0-apps/user/gui-dotfiles/npmrc
+
 # Non-recursive ownership on skeleton dirs every boot (fast even with 100k+ files in cargo/go/pnpm caches).
-# Only run full recursive migration once per volume version stamp, plus always keep small dotfiles dir aligned.
-HI0_USER_PERMS_STAMP="/opt/hi0-apps/user/.hi0-perms-v2"
-chown guiuser:hi0ws \
-  /run/hi0-gui \
-  /opt/hi0-apps/opt \
-  /opt/hi0-apps/user \
+# Only run full recursive migration on user subdirs once per volume version stamp (never touching root-owned debs/opt).
+HI0_USER_PERMS_STAMP="/opt/hi0-apps/user/.hi0-perms-v3"
+chown -h guiuser:guiuser \
   /opt/hi0-apps/user/bin \
   /opt/hi0-apps/user/apps \
   /opt/hi0-apps/user/applications \
   /opt/hi0-apps/user/icons \
-  /opt/hi0-apps/user/debs \
   /opt/hi0-apps/user/npm-global \
   /opt/hi0-apps/user/npm-global/bin \
   /opt/hi0-apps/user/pnpm \
   /opt/hi0-apps/user/pipx \
   /opt/hi0-apps/user/python \
   /opt/hi0-apps/user/python/bin \
+  /opt/hi0-apps/user/py-tools \
+  /opt/hi0-apps/user/py-tools/bin \
   /opt/hi0-apps/user/R \
   /opt/hi0-apps/user/R/library \
   /opt/hi0-apps/user/uv \
@@ -147,42 +180,80 @@ chown guiuser:hi0ws \
   /opt/hi0-apps/user/agents/openclaw \
   /opt/hi0-apps/user/agents/opencode \
   /opt/hi0-apps/user/agents/antigravity || true
-chown -R guiuser:hi0ws /opt/hi0-apps/user/dotfiles || true
+chown -hR guiuser:guiuser /opt/hi0-apps/user/dotfiles || true
+
 if [ ! -f "$HI0_USER_PERMS_STAMP" ]; then
-  chown -R guiuser:hi0ws /opt/hi0-apps/user /opt/hi0-apps/opt || true
-  printf 'v2\n' > "$HI0_USER_PERMS_STAMP" 2>/dev/null || true
-  chown guiuser:hi0ws "$HI0_USER_PERMS_STAMP" 2>/dev/null || true
+  chown -hR guiuser:guiuser \
+    /opt/hi0-apps/user/bin \
+    /opt/hi0-apps/user/apps \
+    /opt/hi0-apps/user/applications \
+    /opt/hi0-apps/user/icons \
+    /opt/hi0-apps/user/npm-global \
+    /opt/hi0-apps/user/pnpm \
+    /opt/hi0-apps/user/pipx \
+    /opt/hi0-apps/user/python \
+    /opt/hi0-apps/user/py-tools \
+    /opt/hi0-apps/user/R \
+    /opt/hi0-apps/user/uv \
+    /opt/hi0-apps/user/bun \
+    /opt/hi0-apps/user/cargo \
+    /opt/hi0-apps/user/rustup \
+    /opt/hi0-apps/user/go \
+    /opt/hi0-apps/user/mise \
+    /opt/hi0-apps/user/dotfiles \
+    /opt/hi0-apps/user/agents 2>/dev/null || true
+  printf 'v3\n' > "$HI0_USER_PERMS_STAMP" 2>/dev/null || true
+  chown -h root:root "$HI0_USER_PERMS_STAMP" 2>/dev/null || true
+  chmod 0644 "$HI0_USER_PERMS_STAMP" 2>/dev/null || true
 fi
-# Re-link persisted static tarball apps from /opt/hi0-apps/opt/<appId> -> /opt/<appId>
+
+# Re-link persisted static tarball apps from root-owned /opt/hi0-apps/opt/<appId> -> /opt/<appId>
 for opt_dir in /opt/hi0-apps/opt/*; do
-  if [ -d "$opt_dir" ]; then
+  if [ -d "$opt_dir" ] && [ ! -L "$opt_dir" ]; then
     opt_name="$(basename "$opt_dir")"
-    if [ ! -e "/opt/$opt_name" ] || [ -L "/opt/$opt_name" ]; then
-      ln -sfn "$opt_dir" "/opt/$opt_name"
+    if printf '%s' "$opt_name" | grep -Eq '^[a-z0-9][a-z0-9._-]{0,63}$'; then
+      if [ ! -e "/opt/$opt_name" ] || [ -L "/opt/$opt_name" ]; then
+        ln -sfn "$opt_dir" "/opt/$opt_name"
+      fi
     fi
   fi
 done
-chmod 0700 /run/hi0-gui /opt/hi0-apps/user/agents
-# Shared developer caches & shelluser dotfiles (non-PATH directories shared across guiuser & shelluser via hi0ws)
-chmod 2775 /opt/hi0-apps/user/icons /opt/hi0-apps/user/pipx /opt/hi0-apps/user/R /opt/hi0-apps/user/R/library /opt/hi0-apps/user/uv /opt/hi0-apps/user/uv/tools /opt/hi0-apps/user/uv/cache /opt/hi0-apps/user/go/pkg /opt/hi0-apps/user/go/pkg/mod /opt/hi0-apps/user/mise/cache /opt/hi0-apps/user/dotfiles /opt/hi0-apps/user/dotfiles/gh /opt/hi0-apps/user/dotfiles/kube /opt/hi0-apps/user/dotfiles/aws || true
-# Security isolation (P0-4/P0-5): keep /opt/hi0-apps, /opt/hi0-apps/user, cached .debs, .desktop applications,
-# user apps, rustup toolchains, and ALL guiuser PATH directories (plus their parent directories) strictly owned by
-# guiuser:root 0755 (note: guiuser has primary gid hi0ws=2000, no 'guiuser' group exists in /etc/group) and strip
-# group/world write bits on binaries, app bundles, .desktop entries, and toolchains.
-GUI_PROTECTED_PATH_DIRS="/opt/hi0-apps /opt/hi0-apps/user /opt/hi0-apps/user/apps /opt/hi0-apps/user/applications /opt/hi0-apps/user/rustup /opt/hi0-apps/user/bin /opt/hi0-apps/user/debs /opt/hi0-apps/user/python /opt/hi0-apps/user/python/bin /opt/hi0-apps/user/py-tools /opt/hi0-apps/user/py-tools/bin /opt/hi0-apps/user/npm-global /opt/hi0-apps/user/npm-global/bin /opt/hi0-apps/user/pnpm /opt/hi0-apps/user/bun /opt/hi0-apps/user/bun/bin /opt/hi0-apps/user/cargo /opt/hi0-apps/user/cargo/bin /opt/hi0-apps/user/go /opt/hi0-apps/user/go/bin /opt/hi0-apps/user/mise /opt/hi0-apps/user/mise/shims"
-chown guiuser:root $GUI_PROTECTED_PATH_DIRS || true
-chown -R guiuser:root /opt/hi0-apps/user/applications /opt/hi0-apps/user/apps || true
-chmod 0755 $GUI_PROTECTED_PATH_DIRS || true
-chmod -R go-w /opt/hi0-apps/user/apps /opt/hi0-apps/user/applications /opt/hi0-apps/user/rustup /opt/hi0-apps/user/bin /opt/hi0-apps/user/debs /opt/hi0-apps/user/python/bin /opt/hi0-apps/user/py-tools/bin /opt/hi0-apps/user/npm-global/bin /opt/hi0-apps/user/pnpm /opt/hi0-apps/user/bun/bin /opt/hi0-apps/user/cargo/bin /opt/hi0-apps/user/go/bin /opt/hi0-apps/user/mise/shims 2>/dev/null || true
-# Isolate guiuser's .gitconfig, .npmrc, and .ssh from shelluser writes (blocks git/npm/ssh hook escalation)
-chown -R guiuser:root /opt/hi0-apps/user/gui-dotfiles || true
-chmod -R go-rwx /opt/hi0-apps/user/gui-dotfiles 2>/dev/null || true
-chmod 0700 /opt/hi0-apps/user/gui-dotfiles /opt/hi0-apps/user/gui-dotfiles/ssh || true
-chmod 0600 /opt/hi0-apps/user/gui-dotfiles/gitconfig /opt/hi0-apps/user/gui-dotfiles/npmrc || true
-chmod 2770 /opt/hi0-apps/user/dotfiles/ssh || true
-chmod 0664 /opt/hi0-apps/user/dotfiles/gitconfig /opt/hi0-apps/user/dotfiles/npmrc /opt/hi0-apps/user/dotfiles/bash_history || true
 
-# Persist downloads, user .desktop apps/icons & in-container Agent configs across container resets
+chmod 0700 /run/hi0-gui /opt/hi0-apps/user/agents /opt/hi0-apps/user/dotfiles/ssh || true
+chmod 0600 /opt/hi0-apps/user/dotfiles/gitconfig /opt/hi0-apps/user/dotfiles/npmrc /opt/hi0-apps/user/dotfiles/bash_history || true
+chmod 0755 \
+  /opt/hi0-apps/user/bin \
+  /opt/hi0-apps/user/apps \
+  /opt/hi0-apps/user/applications \
+  /opt/hi0-apps/user/icons \
+  /opt/hi0-apps/user/python \
+  /opt/hi0-apps/user/python/bin \
+  /opt/hi0-apps/user/py-tools \
+  /opt/hi0-apps/user/py-tools/bin \
+  /opt/hi0-apps/user/npm-global \
+  /opt/hi0-apps/user/npm-global/bin \
+  /opt/hi0-apps/user/pnpm \
+  /opt/hi0-apps/user/pipx \
+  /opt/hi0-apps/user/R \
+  /opt/hi0-apps/user/R/library \
+  /opt/hi0-apps/user/uv \
+  /opt/hi0-apps/user/uv/tools \
+  /opt/hi0-apps/user/uv/cache \
+  /opt/hi0-apps/user/bun \
+  /opt/hi0-apps/user/bun/bin \
+  /opt/hi0-apps/user/cargo \
+  /opt/hi0-apps/user/cargo/bin \
+  /opt/hi0-apps/user/rustup \
+  /opt/hi0-apps/user/go \
+  /opt/hi0-apps/user/go/bin \
+  /opt/hi0-apps/user/go/pkg \
+  /opt/hi0-apps/user/go/pkg/mod \
+  /opt/hi0-apps/user/mise \
+  /opt/hi0-apps/user/mise/shims \
+  /opt/hi0-apps/user/mise/cache \
+  /opt/hi0-apps/user/dotfiles || true
+
+# Persist downloads, user .desktop apps/icons, dotfiles & in-container Agent configs across container resets
 link_persist_dir() {
   src="$1"
   dst="$2"
@@ -209,6 +280,7 @@ link_persist_file() {
     ln -sfn "$src" "$dst"
   fi
 }
+
 link_persist_dir /workspace/downloads /home/guiuser/Downloads
 link_persist_dir /opt/hi0-apps/user/applications /home/guiuser/.local/share/applications
 link_persist_dir /opt/hi0-apps/user/icons /home/guiuser/.local/share/icons
@@ -217,53 +289,39 @@ link_persist_dir /opt/hi0-apps/user/agents/codex /home/guiuser/.codex
 link_persist_dir /opt/hi0-apps/user/agents/openclaw /home/guiuser/.openclaw
 link_persist_dir /opt/hi0-apps/user/agents/opencode /home/guiuser/.config/opencode
 link_persist_dir /opt/hi0-apps/user/agents/antigravity /home/guiuser/.config/Antigravity
+link_persist_dir /opt/hi0-apps/user/dotfiles/gh /home/guiuser/.config/gh
+link_persist_dir /opt/hi0-apps/user/dotfiles/kube /home/guiuser/.kube
+link_persist_dir /opt/hi0-apps/user/dotfiles/aws /home/guiuser/.aws
+link_persist_dir /opt/hi0-apps/user/dotfiles/ssh /home/guiuser/.ssh
+link_persist_file /opt/hi0-apps/user/dotfiles/gitconfig /home/guiuser/.gitconfig
+link_persist_file /opt/hi0-apps/user/dotfiles/npmrc /home/guiuser/.npmrc
 
-# Second-OS developer dotfiles: isolate guiuser's .ssh/.gitconfig/.npmrc from shelluser writes
-for dev_home in /home/guiuser /home/shelluser; do
-  link_persist_dir /opt/hi0-apps/user/dotfiles/gh "$dev_home/.config/gh"
-  link_persist_dir /opt/hi0-apps/user/dotfiles/kube "$dev_home/.kube"
-  link_persist_dir /opt/hi0-apps/user/dotfiles/aws "$dev_home/.aws"
-done
-link_persist_dir /opt/hi0-apps/user/gui-dotfiles/ssh /home/guiuser/.ssh
-link_persist_file /opt/hi0-apps/user/gui-dotfiles/gitconfig /home/guiuser/.gitconfig
-link_persist_file /opt/hi0-apps/user/gui-dotfiles/npmrc /home/guiuser/.npmrc
-link_persist_dir /opt/hi0-apps/user/dotfiles/ssh /home/shelluser/.ssh
-link_persist_file /opt/hi0-apps/user/dotfiles/gitconfig /home/shelluser/.gitconfig
-link_persist_file /opt/hi0-apps/user/dotfiles/npmrc /home/shelluser/.npmrc
-chown -h guiuser:hi0ws /home/guiuser/Downloads /home/guiuser/.local/share/icons /home/guiuser/.claude /home/guiuser/.codex /home/guiuser/.openclaw /home/guiuser/.config/opencode /home/guiuser/.config/Antigravity /home/guiuser/.config/gh /home/guiuser/.kube /home/guiuser/.aws 2>/dev/null || true
-chown -h guiuser:root /home/guiuser/.local/share/applications /home/guiuser/.ssh /home/guiuser/.gitconfig /home/guiuser/.npmrc 2>/dev/null || true
-chown -h shelluser:hi0ws /home/shelluser/.config/gh /home/shelluser/.ssh /home/shelluser/.kube /home/shelluser/.aws /home/shelluser/.gitconfig /home/shelluser/.npmrc 2>/dev/null || true
-if [ -d /home/shelluser/.config ]; then
-  chown -R shelluser:hi0ws /home/shelluser/.config 2>/dev/null || true
-fi
+chown -h guiuser:guiuser \
+  /home/guiuser/Downloads \
+  /home/guiuser/.local/share/applications \
+  /home/guiuser/.local/share/icons \
+  /home/guiuser/.claude \
+  /home/guiuser/.codex \
+  /home/guiuser/.openclaw \
+  /home/guiuser/.config/opencode \
+  /home/guiuser/.config/Antigravity \
+  /home/guiuser/.config/gh \
+  /home/guiuser/.kube \
+  /home/guiuser/.aws \
+  /home/guiuser/.ssh \
+  /home/guiuser/.gitconfig \
+  /home/guiuser/.npmrc 2>/dev/null || true
+
 mkdir -p /home/guiuser/.local/bin
-chown -R guiuser:root /home/guiuser/.local || true
-chmod -R go-w /home/guiuser/.local 2>/dev/null || true
+chown -hR guiuser:guiuser /home/guiuser/.local || true
 chmod 0755 /home/guiuser/.local /home/guiuser/.local/bin || true
-
-mkdir -p /etc/chromium/policies/managed
-cat > /etc/chromium/policies/managed/hi0-policy.json <<'EOF'
-{
-  "PasswordManagerEnabled": false,
-  "AutofillCreditCardEnabled": false,
-  "AutofillAddressEnabled": false,
-  "OfferTranslateEnabled": false,
-  "PromotionalTabsEnabled": false,
-  "PasswordLeakDetectionEnabled": false
-}
-EOF
-chmod 644 /etc/chromium/policies/managed/hi0-policy.json
-
-if [ -x /usr/local/bin/git-credential-hi0 ]; then
-  git config --system credential.helper /usr/local/bin/git-credential-hi0 >/dev/null 2>&1 || true
-fi
 
 if [ -d /home/guiuser/.config ]; then
   mkdir -p /home/guiuser/.config/gtk-3.0
   if [ ! -f /home/guiuser/.config/gtk-3.0/bookmarks ] || ! grep -qx 'file:///host Host Workspace' /home/guiuser/.config/gtk-3.0/bookmarks 2>/dev/null; then
     printf 'file:///host Host Workspace\n' >> /home/guiuser/.config/gtk-3.0/bookmarks
   fi
-  chown -R guiuser:hi0ws /home/guiuser/.config || true
+  chown -hR guiuser:guiuser /home/guiuser/.config || true
 fi
 
 # Align supplementary group with optional HI0_HOST_GID and mounted directory GIDs (never gid 0).
@@ -281,11 +339,9 @@ ensure_host_group() {
     groupadd --gid "$gid" "$grp" >/dev/null 2>&1 || grp="$(getent group "$gid" | cut -d: -f1 || true)"
   fi
   if [ -n "$grp" ]; then
-    for u in guiuser shelluser; do
-      if ! id -nG "$u" | tr ' ' '\n' | grep -qx "$grp"; then
-        usermod -aG "$grp" "$u" >/dev/null 2>&1 || true
-      fi
-    done
+    if ! id -nG guiuser | tr ' ' '\n' | grep -qx "$grp"; then
+      usermod -aG "$grp" guiuser >/dev/null 2>&1 || true
+    fi
   fi
 }
 
@@ -305,29 +361,29 @@ for ws_dir in /workspace/downloads /workspace/out /workspace/input; do
   fi
 done
 
-# Non-invasive /workspace permissions alignment:
-# On VirtioFS (apple/container), guiuser and shelluser already pass r/w checks without touching host modes.
+# Non-invasive /workspace permissions alignment for unified guiuser:
+# On VirtioFS (apple/container), guiuser already passes r/w checks without touching host modes.
 # Only adjust the two writable output directories (non-recursively) if access is actually blocked.
 for ws_dir in /workspace/downloads /workspace/out; do
-  if [ -d "$ws_dir" ] && { ! can_rw_dir guiuser "$ws_dir" || ! can_rw_dir shelluser "$ws_dir"; }; then
+  if [ -d "$ws_dir" ] && ! can_rw_dir guiuser "$ws_dir"; then
     chmod g+rwx "$ws_dir" >/dev/null 2>&1 || true
-    if ! can_rw_dir guiuser "$ws_dir" || ! can_rw_dir shelluser "$ws_dir"; then
-      chgrp hi0ws "$ws_dir" >/dev/null 2>&1 || true
+    if ! can_rw_dir guiuser "$ws_dir"; then
+      chgrp guiuser "$ws_dir" >/dev/null 2>&1 || true
       chmod 0775 "$ws_dir" >/dev/null 2>&1 || true
     fi
-    if { ! can_rw_dir guiuser "$ws_dir" || ! can_rw_dir shelluser "$ws_dir"; } && command -v setfacl >/dev/null 2>&1; then
-      setfacl -m g:hi0ws:rwx "$ws_dir" >/dev/null 2>&1 || true
+    if ! can_rw_dir guiuser "$ws_dir" && command -v setfacl >/dev/null 2>&1; then
+      setfacl -m u:guiuser:rwx "$ws_dir" >/dev/null 2>&1 || true
     fi
-    if ! can_rw_dir guiuser "$ws_dir" || ! can_rw_dir shelluser "$ws_dir"; then
+    if ! can_rw_dir guiuser "$ws_dir"; then
       chmod 0777 "$ws_dir" >/dev/null 2>&1 || true
     fi
   fi
 done
 
-if [ -d /workspace/input ] && { ! can_rx_dir guiuser /workspace/input || ! can_rx_dir shelluser /workspace/input; }; then
+if [ -d /workspace/input ] && ! can_rx_dir guiuser /workspace/input; then
   chmod g+rx /workspace/input >/dev/null 2>&1 || true
-  if ! can_rx_dir guiuser /workspace/input || ! can_rx_dir shelluser /workspace/input; then
-    chgrp hi0ws /workspace/input >/dev/null 2>&1 || true
+  if ! can_rx_dir guiuser /workspace/input; then
+    chgrp guiuser /workspace/input >/dev/null 2>&1 || true
     chmod 0755 /workspace/input >/dev/null 2>&1 || true
   fi
 fi
@@ -432,7 +488,7 @@ with open("/run/hi0-gui/gpu.json", "w", encoding="utf-8") as f:
     f.write("\n")
 PY
 if [ -f /run/hi0-gui/gpu.json ]; then
-  chown guiuser:hi0ws /run/hi0-gui/gpu.json || true
+  chown -h guiuser:guiuser /run/hi0-gui/gpu.json || true
   chmod 0644 /run/hi0-gui/gpu.json || true
 fi
 
@@ -442,15 +498,36 @@ if [ -x /usr/local/bin/hi0-firewall.sh ]; then
 fi
 
 # Non-blocking background replay of missing persisted packages & local .debs from /workspace/.hi0/apps.json
-if [ -f /workspace/.hi0/apps.json ] && [ -x /usr/local/sbin/hi0-install-app ]; then
+# Invokes hi0-install-app directly via argv list (zero shell word-splitting, zero symlink traversal).
+if [ -f /workspace/.hi0/apps.json ] && [ ! -L /workspace/.hi0/apps.json ] && [ -x /usr/local/sbin/hi0-install-app ]; then
   (
-    missing_targets="$(python3 - <<'PY' 2>/dev/null || true
-import json, os, re, subprocess
+    python3 - <<'PY' 2>/dev/null || true
+import json, os, re, stat, subprocess
+
+ws_dir = "/workspace"
+hi0_dir = os.path.join(ws_dir, ".hi0")
+apps_json = os.path.join(hi0_dir, "apps.json")
+debs_dir = "/opt/hi0-apps/user/debs"
+pkg_re = re.compile(r"^[a-z0-9][a-z0-9+.-]{1,63}$")
+deb_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*\.deb$")
+
 try:
-    with open("/workspace/.hi0/apps.json", "r", encoding="utf-8") as f:
+    if (
+        os.path.islink(ws_dir)
+        or os.path.islink(hi0_dir)
+        or os.path.islink(apps_json)
+        or not stat.S_ISREG(os.lstat(apps_json).st_mode)
+    ):
+        raise SystemExit(0)
+    fd = os.open(apps_json, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "r", encoding="utf-8") as f:
         data = json.load(f)
+    if not isinstance(data, dict):
+        raise SystemExit(0)
+
+    targets = []
     for pkg in data.get("installedPackages") or []:
-        if not isinstance(pkg, str) or not re.match(r"^[a-z0-9][a-z0-9+.-]{1,63}$", pkg):
+        if not isinstance(pkg, str) or not pkg_re.match(pkg):
             continue
         res = subprocess.run(
             ["dpkg-query", "-W", "-f=${Status}", pkg],
@@ -458,40 +535,45 @@ try:
             text=True,
         )
         if res.returncode != 0 or "install ok installed" not in res.stdout:
-            print(pkg)
-    for deb in data.get("installedDebs") or []:
-        if not isinstance(deb, str) or "/" in deb or not deb.endswith(".deb"):
-            continue
-        deb_path = os.path.join("/opt/hi0-apps/user/debs", deb)
-        if not os.path.isfile(deb_path):
-            continue
-        info = subprocess.run(
-            ["dpkg-deb", "-f", deb_path, "Package"],
-            capture_output=True,
-            text=True,
-        )
-        pkg_name = info.stdout.strip()
-        if pkg_name:
-            res = subprocess.run(
-                ["dpkg-query", "-W", "-f=${Status}", pkg_name],
+            targets.append(pkg)
+
+    if not os.path.islink("/opt/hi0-apps") and not os.path.islink("/opt/hi0-apps/user") and not os.path.islink(debs_dir):
+        for deb in data.get("installedDebs") or []:
+            if not isinstance(deb, str) or not deb_re.match(deb):
+                continue
+            deb_path = os.path.join(debs_dir, deb)
+            try:
+                st = os.lstat(deb_path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or (os.geteuid() == 0 and st.st_uid != 0):
+                continue
+            info = subprocess.run(
+                ["dpkg-deb", "-f", deb_path, "Package"],
                 capture_output=True,
                 text=True,
             )
-            if res.returncode == 0 and "install ok installed" in res.stdout:
-                continue
-        print(deb_path)
+            pkg_name = info.stdout.strip()
+            if pkg_name:
+                res = subprocess.run(
+                    ["dpkg-query", "-W", "-f=${Status}", pkg_name],
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode == 0 and "install ok installed" in res.stdout:
+                    continue
+            targets.append(deb_path)
+
+    for target in targets:
+        subprocess.run(["/usr/local/sbin/hi0-install-app", target], check=False)
 except Exception:
     pass
 PY
-)"
-    for target in $missing_targets; do
-      /usr/local/sbin/hi0-install-app "$target" || true
-    done
   ) >/tmp/hi0-app-replay.log 2>&1 &
 fi
 
 # Non-blocking background replay of enabled on-demand Capability Packs from /opt/hi0-apps/capabilities.json
-if [ -f /opt/hi0-apps/capabilities.json ] && [ -x /usr/local/sbin/hi0-capability ]; then
+if [ -f /opt/hi0-apps/capabilities.json ] && [ ! -L /opt/hi0-apps/capabilities.json ] && [ -x /usr/local/sbin/hi0-capability ]; then
   (
     /usr/local/sbin/hi0-capability replay || true
   ) >/tmp/hi0-capability-replay.log 2>&1 &
@@ -570,9 +652,7 @@ exec dbus-run-session -- sh -c '
     i=$((i + 1))
   done
 
-  rm -f /var/lib/hi0-browser-profile/SingletonLock /var/lib/hi0-browser-profile/SingletonSocket /var/lib/hi0-browser-profile/SingletonCookie
-
-  exec env HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_URL="http://127.0.0.1:${HI0_LAUNCHER_PORT:-48081}" HI0_GPU="${HI0_GPU:-auto}" HI0_CHROMIUM_GPU="${HI0_CHROMIUM_GPU:-1}" HI0_CHROMIUM_LODPI="${HI0_CHROMIUM_LODPI:-auto}" python3 /usr/local/lib/hi0/guest_launcher.py
+  exec env HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_URL="http://127.0.0.1:${HI0_LAUNCHER_PORT:-48081}" HI0_GPU="${HI0_GPU:-auto}" python3 /usr/local/lib/hi0/guest_launcher.py
 '
 HI0_GUI_SESSION_EOF
 chmod 0755 /run/hi0-gui-session.sh

@@ -24,8 +24,6 @@ class GuestLauncherTests(unittest.TestCase):
         self.workspace = os.path.join(self.tmp.name, "workspace")
         self.desktop_sys = os.path.join(self.tmp.name, "usr-apps")
         self.desktop_user = os.path.join(self.tmp.name, "user-apps")
-        self.profile_dir = os.path.join(self.tmp.name, "browser-profile")
-        self.cache_dir = os.path.join(self.tmp.name, "chromium-cache")
         self.runtime_dir = os.path.join(self.tmp.name, "runtime")
         self.log_dir = os.path.join(self.tmp.name, "logs")
         self.fw_path = os.path.join(self.tmp.name, "hi0-firewall.json")
@@ -34,8 +32,6 @@ class GuestLauncherTests(unittest.TestCase):
             self.workspace,
             self.desktop_sys,
             self.desktop_user,
-            self.profile_dir,
-            self.cache_dir,
             self.runtime_dir,
             self.log_dir,
         ):
@@ -44,17 +40,12 @@ class GuestLauncherTests(unittest.TestCase):
         self.patches = [
             mock.patch.object(guest_launcher, "WORKSPACE_DIR", self.workspace),
             mock.patch.object(guest_launcher, "DESKTOP_APP_DIRS", [self.desktop_sys, self.desktop_user]),
-            mock.patch.object(guest_launcher, "PROFILE_DIR", self.profile_dir),
-            mock.patch.object(guest_launcher, "CHROMIUM_CACHE_DIR", self.cache_dir),
             mock.patch.object(guest_launcher, "RUNTIME_DIR", self.runtime_dir),
             mock.patch.object(guest_launcher, "WAYLAND_SOCKET", os.path.join(self.runtime_dir, "wayland-0")),
-            mock.patch.object(guest_launcher, "WAYLAND_LODPI_SOCKET", os.path.join(self.runtime_dir, "wayland-0-lodpi")),
             mock.patch.object(guest_launcher, "LOG_DIR", self.log_dir),
             mock.patch.object(guest_launcher, "FIREWALL_STATUS_PATH", self.fw_path),
             mock.patch.object(guest_launcher, "PROCESSES", {}),
             mock.patch.object(guest_launcher, "RETIRED_PROCS", []),
-            # Isolate unit tests from the host Linux runner's real /proc/net/tcp (GitHub Actions
-            # ubuntu-latest runs as UID 1001, which otherwise collides with container SHELLUSER_UID).
             mock.patch.object(guest_launcher, "PROC_NET_TCP_PATHS", (), create=True),
         ]
         for p in self.patches:
@@ -70,8 +61,10 @@ class GuestLauncherTests(unittest.TestCase):
         builtin_ids = {a["id"] for a in catalog["builtins"]}
         self.assertEqual(
             builtin_ids,
-            {"chromium", "nautilus", "foot", "canvas", "eog", "gnome-text-editor", "papers"},
+            {"foot", "eog", "gnome-text-editor", "papers"},
         )
+        vscode_entry = next(a for a in catalog["catalog"] if a["id"] == "vscode")
+        self.assertNotIn("--disable-workspace-trust", vscode_entry.get("launchArgs") or [])
 
         catalog_ids = {a["id"] for a in catalog["catalog"]}
         self.assertTrue(
@@ -165,7 +158,7 @@ Exec={py_bin}
 """
             )
 
-        apps = guest_launcher.discover_desktop_apps(exclude_ids={"gimp"}, exclude_bins={"chromium"})
+        apps = guest_launcher.discover_desktop_apps(exclude_ids={"gimp"}, exclude_bins={"foot"})
         self.assertEqual(len(apps), 1)
         app = apps[0]
         self.assertEqual(app["id"], "org-example-editor")
@@ -196,16 +189,37 @@ Exec={py_bin}
             "http://127.0.0.1:8000/app",
         )
 
-    def test_apps_json_persistence_and_install_validation(self) -> None:
-        # Invalid package names rejected without calling sudo
+    def test_apps_json_persistence_and_install_validation_without_sudo(self) -> None:
+        # Invalid package names rejected without spawning any helper
         for bad_pkg in ("../evil", "-rf", "a", "foo;rm -rf /", "UPPERCASE"):
             res = guest_launcher.install_app(bad_pkg)
             self.assertFalse(res["ok"])
             self.assertEqual(res.get("status"), 400)
 
-        # Mock sudo install success -> records package into /workspace/.hi0/apps.json
+        # Unprivileged guiuser MUST NOT call sudo; returns 403 HOST_ROOT_EXEC_REQUIRED
+        with mock.patch("subprocess.run") as run_mock, \
+             mock.patch.object(guest_launcher.os, "geteuid", return_value=1000), \
+             mock.patch.object(guest_launcher, "_is_dpkg_installed", return_value=False), \
+             mock.patch.object(guest_launcher, "is_entry_installed", return_value=False):
+            denied = guest_launcher.install_app("ripgrep")
+            cap_denied = guest_launcher.run_capability_action("install", "office-fonts")
+            uninst_denied = guest_launcher.uninstall_app("ripgrep")
+        self.assertFalse(denied["ok"])
+        self.assertEqual(denied.get("status"), 403)
+        self.assertEqual(denied.get("code"), "HOST_ROOT_EXEC_REQUIRED")
+        self.assertEqual(denied.get("command"), ["/usr/local/sbin/hi0-install-app", "ripgrep"])
+        self.assertFalse(cap_denied["ok"])
+        self.assertEqual(cap_denied.get("status"), 403)
+        self.assertEqual(cap_denied.get("code"), "HOST_ROOT_EXEC_REQUIRED")
+        self.assertFalse(uninst_denied["ok"])
+        self.assertEqual(uninst_denied.get("status"), 403)
+        self.assertEqual(uninst_denied.get("code"), "HOST_ROOT_EXEC_REQUIRED")
+        run_mock.assert_not_called()
+
+        # Root execution (euid=0) calls hi0-install-app directly without sudo and records into /workspace/.hi0/apps.json
         fake_done = mock.MagicMock(returncode=0, stdout="", stderr="")
         with mock.patch("subprocess.run", return_value=fake_done) as run_mock, \
+             mock.patch.object(guest_launcher.os, "geteuid", return_value=0), \
              mock.patch.object(guest_launcher, "_is_dpkg_installed", return_value=False), \
              mock.patch.object(guest_launcher, "is_entry_installed", return_value=False):
             res = guest_launcher.install_app("ripgrep")
@@ -214,7 +228,7 @@ Exec={py_bin}
         run_mock.assert_called_once()
         self.assertEqual(
             run_mock.call_args[0][0],
-            ["sudo", "/usr/local/sbin/hi0-install-app", "ripgrep"],
+            ["/usr/local/sbin/hi0-install-app", "ripgrep"],
         )
 
         manifest = guest_launcher.load_apps_manifest()
@@ -227,51 +241,17 @@ Exec={py_bin}
         recovered = guest_launcher.load_apps_manifest()
         self.assertEqual(recovered, {"installedPackages": [], "installedDebs": []})
 
-    def test_chromium_tuning_preserved_and_builtin_launch_flags(self) -> None:
-        # Missing lodpi socket always falls back to wayland-0
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("HI0_CHROMIUM_LODPI", None)
-            self.assertEqual(guest_launcher._chromium_wayland_display(), "wayland-0")
-
-        lodpi_sock = os.path.join(self.runtime_dir, "wayland-0-lodpi")
-        with open(lodpi_sock, "w", encoding="utf-8") as f:
-            f.write("")
-
-        # Auto mode: uses 1x lodpi under software rendering (no GPU), crisp 2x when GPU is active
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("HI0_CHROMIUM_LODPI", None)
-            with mock.patch.object(guest_launcher, "read_gpu_status", return_value={"chromiumGpu": False}):
-                self.assertEqual(guest_launcher._chromium_wayland_display(), "wayland-0-lodpi")
-            with mock.patch.object(guest_launcher, "read_gpu_status", return_value={"chromiumGpu": True}):
-                self.assertEqual(guest_launcher._chromium_wayland_display(), "wayland-0")
-
-        with mock.patch.dict(os.environ, {"HI0_CHROMIUM_LODPI": "0"}):
-            with mock.patch.object(guest_launcher, "read_gpu_status", return_value={"chromiumGpu": False}):
-                self.assertEqual(guest_launcher._chromium_wayland_display(), "wayland-0")
-        with mock.patch.dict(os.environ, {"HI0_CHROMIUM_LODPI": "1"}):
-            with mock.patch.object(guest_launcher, "read_gpu_status", return_value={"chromiumGpu": True}):
-                self.assertEqual(guest_launcher._chromium_wayland_display(), "wayland-0-lodpi")
-
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("HI0_CHROMIUM_A11Y", None)
-            cmd = guest_launcher.build_app_cmd("chromium", ["https://www.notion.so"])
-            self.assertIn("--ozone-platform=wayland", cmd)
-            self.assertIn("--num-raster-threads=4", cmd)
-            self.assertIn("--disable-smooth-scrolling", cmd)
-            self.assertIn("--disable-component-update", cmd)
-            self.assertNotIn("--force-renderer-accessibility", cmd)
-            self.assertIn(f"--disk-cache-dir={self.cache_dir}", cmd)
-            self.assertIn("https://www.notion.so", cmd)
-
-        with mock.patch.dict(os.environ, {"HI0_CHROMIUM_A11Y": "1"}):
-            cmd_a11y = guest_launcher.build_app_cmd("chromium", ["https://www.notion.so"])
-            self.assertIn("--force-renderer-accessibility", cmd_a11y)
-
-        # All GTK4 builtin system apps must resolve cleanly to executable commands
-        self.assertEqual(guest_launcher.build_app_cmd("nautilus"), ["nautilus", "/workspace"])
+    def test_builtin_launch_flags_and_removed_legacy_apps(self) -> None:
+        # Remaining builtin system apps resolve cleanly to executable commands
+        self.assertEqual(guest_launcher.build_app_cmd("foot"), ["foot", f"--working-directory={self.workspace}"])
         self.assertEqual(guest_launcher.build_app_cmd("eog"), ["eog", "/workspace"])
         self.assertEqual(guest_launcher.build_app_cmd("gnome-text-editor"), ["gnome-text-editor"])
         self.assertEqual(guest_launcher.build_app_cmd("papers"), ["papers"])
+
+        # Removed legacy apps must not resolve in build_app_cmd
+        for removed_app in ("chromium", "nautilus", "pcmanfm", "l3afpad", "canvas"):
+            with self.assertRaises(ValueError, msg=f"Removed app {removed_app} must be rejected"):
+                guest_launcher.build_app_cmd(removed_app)
 
     def test_firewall_status_reading_and_http_endpoints(self) -> None:
         # Missing firewall file -> inactive
@@ -305,7 +285,11 @@ Exec={py_bin}
                 self.assertTrue(health["ok"])
                 self.assertTrue(health["firewallActive"])
                 self.assertEqual(health["blockedCidrs"], ["10.0.0.0/8", "192.168.0.0/16"])
-                self.assertTrue(any(a["id"] == "chromium" and a["pinnedInDock"] for a in health["apps"]))
+                app_ids = {a["id"] for a in health["apps"]}
+                self.assertTrue(any(a["id"] == "foot" and a["pinnedInDock"] for a in health["apps"]))
+                self.assertNotIn("chromium", app_ids)
+                self.assertNotIn("nautilus", app_ids)
+                self.assertNotIn("canvas", app_ids)
                 self.assertFalse(any(a.get("kind") == "webapp" for a in health["apps"]))
 
                 # Legacy /apps/webapp endpoints are removed (404)
@@ -328,17 +312,28 @@ Exec={py_bin}
                     urllib.request.urlopen(del_req, timeout=5)
                 self.assertEqual(ctx.exception.code, 404)
 
-                # POST /launch with a direct URL opens a Chromium browser tab with tuned flags
+                # POST /launch with a direct URL returns HOST_BROWSER_REQUIRED (no container Chromium spawn)
+                url_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/launch",
+                    data=json.dumps({"app": "https://www.notion.so"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", **auth_headers},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as url_ctx:
+                    urllib.request.urlopen(url_req, timeout=5)
+                self.assertEqual(url_ctx.exception.code, 400)
+                url_body = json.loads(url_ctx.exception.read().decode("utf-8"))
+                self.assertEqual(url_body.get("code"), "HOST_BROWSER_REQUIRED")
+
+                # POST /launch with foot spawns Wayland terminal and strips HI0_LAUNCHER_TOKEN
                 fake_proc = mock.MagicMock()
                 fake_proc.pid = 4242
                 fake_proc.poll.return_value = None
-                with mock.patch.object(guest_launcher, "is_running", side_effect=[(False, None), (False, None), (True, 4242)]), \
-                     mock.patch.object(guest_launcher, "_is_pid_alive_non_zombie", return_value=True), \
-                     mock.patch.object(guest_launcher, "_is_binary_available", return_value=True), \
+                with mock.patch.object(guest_launcher, "is_entry_installed", return_value=True), \
                      mock.patch("subprocess.Popen", return_value=fake_proc) as popen_mock:
                     launch_req = urllib.request.Request(
                         f"http://127.0.0.1:{port}/launch",
-                        data=json.dumps({"app": "https://www.notion.so"}).encode("utf-8"),
+                        data=json.dumps({"app": "foot"}).encode("utf-8"),
                         headers={"Content-Type": "application/json", **auth_headers},
                         method="POST",
                     )
@@ -346,64 +341,40 @@ Exec={py_bin}
                         self.assertEqual(resp.status, 200)
                         launched = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(launched["ok"])
-                self.assertEqual(launched["app"], "chromium")
-                self.assertEqual(launched["openedUrl"], "https://www.notion.so")
-                self.assertTrue(launched.get("cdp"))
-                spawn_cmd = popen_mock.call_args[0][0]
-                cmd_text = " ".join(spawn_cmd)
-                self.assertIn("--remote-debugging-pipe", cmd_text)
-                self.assertIn("/browser/t/", cmd_text)
-                self.assertIn("--num-raster-threads=4", cmd_text)
-                self.assertIn(f"--disk-cache-dir={self.cache_dir}", cmd_text)
+                self.assertEqual(launched["app"], "foot")
                 self.assertEqual(popen_mock.call_args[1]["env"]["WAYLAND_DISPLAY"], "wayland-0")
                 self.assertNotIn("HI0_LAUNCHER_TOKEN", popen_mock.call_args[1]["env"])
         finally:
             server.shutdown()
             server.server_close()
 
-    def test_direct_url_launch_opens_chromium_tab_without_spawning_webapp_entry(self) -> None:
-        fake_cdp = mock.MagicMock()
-        fake_cdp._closed = False
-        fake_cdp.get_targets.side_effect = [
-            [],
-            [{"targetId": "T-TAB-1", "type": "page", "url": "https://httpbin.org/forms/post", "title": "httpbin"}],
-            [{"targetId": "T-TAB-1", "type": "page", "url": "https://httpbin.org/forms/post", "title": "httpbin"}],
-        ]
-        fake_proc = mock.MagicMock(pid=7001)
-        fake_proc.poll.return_value = None
-        os.makedirs(guest_launcher.PROFILE_DIR, exist_ok=True)
-        sock_path = os.path.join(guest_launcher.PROFILE_DIR, "SingletonSocket")
-        with open(sock_path, "w", encoding="utf-8") as f:
-            f.write("")
-
-        with mock.patch.object(guest_launcher, "CDP_CLIENT", fake_cdp), \
-             mock.patch.object(guest_launcher, "_is_pid_alive_non_zombie", return_value=True), \
-             mock.patch.object(guest_launcher, "_is_binary_available", return_value=True), \
-             mock.patch("subprocess.run", return_value=mock.MagicMock(returncode=0, stdout="")) as run_mock, \
-             mock.patch("subprocess.Popen") as popen_mock:
-            guest_launcher.PROCESSES["chromium"] = fake_proc
-            res = guest_launcher.launch_app("https://httpbin.org/forms/post")
-            self.assertTrue(res["ok"])
-            self.assertEqual(res["app"], "chromium")
-            self.assertEqual(res["targetId"], "T-TAB-1")
-            self.assertTrue(res["cdp"])
-            # Never spawns a second competing Chromium against PROFILE_DIR
-            popen_mock.assert_not_called()
-            run_mock.assert_called_once()
-            self.assertIn("/browser/t/", " ".join(run_mock.call_args[0][0]))
-            st = guest_launcher.status_payload()
-            self.assertFalse(any(a.get("kind") == "webapp" for a in st["apps"]))
+    def test_local_service_launch_returns_port_and_url_without_container_chromium(self) -> None:
+        _, by_id = guest_launcher._resolve_all_apps()
+        marimo_entry = by_id["marimo"]
+        fake_svc = mock.MagicMock(pid=7711)
+        fake_svc.poll.return_value = None
+        with mock.patch.object(guest_launcher, "is_entry_installed", return_value=True), \
+             mock.patch.object(guest_launcher, "_is_loopback_port_open", side_effect=[False, True]), \
+             mock.patch("subprocess.Popen", return_value=fake_svc) as popen_mock:
+            res = guest_launcher.launch_app("marimo")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["app"], "marimo")
+        self.assertEqual(res["port"], 2718)
+        self.assertEqual(res["openedUrl"], "http://127.0.0.1:2718")
+        self.assertFalse(res["alreadyRunning"])
+        popen_mock.assert_called_once()
+        self.assertEqual(popen_mock.call_args[0][0], marimo_entry["localService"]["cmd"])
 
     def test_parse_proc_stat_filters_zombies(self) -> None:
-        self.assertEqual(guest_launcher._parse_proc_stat_state("206 (chromium) Z 1 206"), "Z")
-        self.assertEqual(guest_launcher._parse_proc_stat_state("207 (chrome (main)) S 1 207"), "S")
+        self.assertEqual(guest_launcher._parse_proc_stat_state("206 (foot) Z 1 206"), "Z")
+        self.assertEqual(guest_launcher._parse_proc_stat_state("207 (app (main)) S 1 207"), "S")
         self.assertEqual(guest_launcher._parse_proc_stat_state("208 (foot) R 1 208"), "R")
 
     def test_atspi_app_matches_wayland_appid_to_atspi_name(self) -> None:
         self.assertTrue(guest_launcher._atspi_app_matches("org.gnome.TextEditor", "gnome-text-editor"))
         self.assertTrue(guest_launcher._atspi_app_matches("gnome-text-editor", "gnome-text-editor"))
-        self.assertTrue(guest_launcher._atspi_app_matches("nautilus", "org.gnome.Nautilus"))
-        self.assertFalse(guest_launcher._atspi_app_matches("nautilus", "gnome-text-editor"))
+        self.assertTrue(guest_launcher._atspi_app_matches("org.gnome.Papers", "papers"))
+        self.assertFalse(guest_launcher._atspi_app_matches("org.gnome.Papers", "gnome-text-editor"))
 
     def test_is_running_skips_cli_and_uses_exact_comm_match(self) -> None:
         with mock.patch("subprocess.run") as run_mock:
@@ -419,7 +390,7 @@ Exec={py_bin}
             f.write("super-long-bina\n")
         with open(os.path.join(proc_dir, "1234", "status"), "w", encoding="utf-8") as f:
             f.write(f"Name:\tsuper-long-bina\nState:\tS (sleeping)\nUid:\t{gui_uid}\t{gui_uid}\t{gui_uid}\t{gui_uid}\n")
-        # PID 1111: shelluser (non-guiuser) process with same comm (must be ignored!)
+        # PID 1111: other-UID (non-guiuser) process with same comm (must be ignored!)
         other_uid = gui_uid + 1
         os.makedirs(os.path.join(proc_dir, "1111"), exist_ok=True)
         with open(os.path.join(proc_dir, "1111", "comm"), "w", encoding="utf-8") as f:
@@ -447,84 +418,22 @@ Exec={py_bin}
         self.assertEqual((z_running, z_pid), (False, None))
         run_mock.assert_not_called()
 
-    def test_chromium_clears_crash_restore_preferences_and_flags(self) -> None:
-        default_dir = os.path.join(self.profile_dir, "Default")
-        os.makedirs(default_dir, exist_ok=True)
-        prefs_path = os.path.join(default_dir, "Preferences")
-        with open(prefs_path, "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "download": {"default_directory": "/workspace/downloads"},
-                    "profile": {"exit_type": "Crashed", "exited_cleanly": False, "name": "Person 1"},
-                },
-                f,
-            )
-
-        cmd = guest_launcher.build_app_cmd("chromium")
-        self.assertIn("--no-default-browser-check", cmd)
-        self.assertIn("--hide-crash-restore-bubble", cmd)
-        self.assertIn("--disable-session-crashed-bubble", cmd)
-
-        with open(prefs_path, "r", encoding="utf-8") as f:
-            prefs = json.load(f)
-        self.assertEqual(prefs["profile"]["exit_type"], "Normal")
-        self.assertIs(prefs["profile"]["exited_cleanly"], True)
-        self.assertEqual(prefs["profile"]["name"], "Person 1")
-        self.assertEqual(prefs["download"]["default_directory"], "/workspace/downloads")
-        self.assertIs(prefs["browser"]["custom_chrome_frame"], False)
-        self.assertIs(prefs["vertical_tabs"]["enabled"], True)
-        self.assertIn("--enable-features=VerticalTabs,VerticalTabsLaunch", cmd)
-
-    def test_relaunch_with_args_forwards_to_running_chromium_and_gtk_apps(self) -> None:
-        running_chromium = mock.MagicMock()
-        running_chromium = mock.MagicMock()
-        running_chromium.pid = os.getpid()
-        running_chromium.poll.return_value = None
-        guest_launcher.PROCESSES["chromium"] = running_chromium
-
-        singleton_sock = os.path.join(guest_launcher.PROFILE_DIR, "SingletonSocket")
-        os.makedirs(guest_launcher.PROFILE_DIR, exist_ok=True)
-        with open(singleton_sock, "w", encoding="utf-8") as f:
-            f.write("")
-
-        fake_cdp = mock.MagicMock()
-        fake_cdp._closed = False
-        target_calls = {"n": 0}
-
-        def fake_get_targets():
-            target_calls["n"] += 1
-            if target_calls["n"] == 1:
-                return []
-            return [{"type": "page", "targetId": "tab-99", "url": "file:///workspace/out/report.html"}]
-
-        fake_cdp.get_targets.side_effect = fake_get_targets
-        fake_cdp.call.return_value = {"result": {"frameId": "main"}}
-        with mock.patch.object(guest_launcher, "CDP_CLIENT", fake_cdp), \
-             mock.patch.object(guest_launcher, "is_entry_installed", return_value=True), \
-             mock.patch.object(guest_launcher, "_is_binary_available", return_value=True), \
-             mock.patch("subprocess.run", return_value=mock.MagicMock(returncode=0)):
-            res = guest_launcher.launch_app("chromium", ["/workspace/out/report.html"])
-        self.assertTrue(res["ok"])
-        self.assertTrue(res["alreadyRunning"])
-        self.assertEqual(res["openedUrl"], "file:///workspace/out/report.html")
-        self.assertEqual(res["targetId"], "tab-99")
-        fake_cdp.call.assert_any_call("Page.navigate", {"url": "file:///workspace/out/report.html"}, "tab-99")
-
-        running_nautilus = mock.MagicMock()
-        running_nautilus.pid = os.getpid()
-        running_nautilus.poll.return_value = None
-        guest_launcher.PROCESSES["nautilus"] = running_nautilus
+    def test_relaunch_with_args_forwards_to_running_gtk_apps(self) -> None:
+        running_editor = mock.MagicMock()
+        running_editor.pid = os.getpid()
+        running_editor.poll.return_value = None
+        guest_launcher.PROCESSES["gnome-text-editor"] = running_editor
 
         helper_proc = mock.MagicMock()
         helper_proc.pid = 7003
         helper_proc.poll.return_value = None
         with mock.patch.object(guest_launcher, "is_entry_installed", return_value=True), \
              mock.patch("subprocess.Popen", return_value=helper_proc) as popen_mock:
-            nres = guest_launcher.launch_app("nautilus", ["/workspace/out/tcga-lihc-wgcna"])
+            nres = guest_launcher.launch_app("gnome-text-editor", ["/workspace/out/notes.txt"])
         self.assertTrue(nres["ok"])
         self.assertTrue(nres["alreadyRunning"])
-        self.assertEqual(nres["forwardedArgs"], ["/workspace/out/tcga-lihc-wgcna"])
-        self.assertEqual(popen_mock.call_args[0][0], ["nautilus", "/workspace/out/tcga-lihc-wgcna"])
+        self.assertEqual(nres["forwardedArgs"], ["/workspace/out/notes.txt"])
+        self.assertEqual(popen_mock.call_args[0][0], ["gnome-text-editor", "/workspace/out/notes.txt"])
 
     def test_status_payload_includes_resource_profile(self) -> None:
         fake_disk = mock.MagicMock(total=64 * (1024 ** 3), free=42 * (1024 ** 3))
@@ -561,6 +470,13 @@ Exec={py_bin}
             with open(gtk4, "r", encoding="utf-8") as f:
                 self.assertIn("gtk-application-prefer-dark-theme=1", f.read())
 
+            # P2-18: theme sync must NOT forcibly disable VS Code security.workspace.trust.enabled
+            vscode_settings_path = os.path.join(self.tmp.name, ".config", "Code", "User", "settings.json")
+            with open(vscode_settings_path, "r", encoding="utf-8") as f:
+                vscode_cfg = json.load(f)
+            self.assertNotIn("security.workspace.trust.enabled", vscode_cfg)
+            self.assertEqual(vscode_cfg["workbench.colorTheme"], "Default Dark Modern")
+
         env = guest_launcher.inspect_environment()
         self.assertTrue(env["ok"])
         self.assertIn("python", env)
@@ -572,38 +488,118 @@ Exec={py_bin}
         self.assertFalse(bad["ok"])
         self.assertIn("Invalid Python package specifier", bad["error"])
 
-    def test_canvas_builtin_route_and_legacy_alias(self) -> None:
+    def test_get_env_reads_venv_metadata_readonly_without_executing_python(self) -> None:
+        """Security P0-2: GET /env MUST inspect .venv/dist-info/METADATA in-process and NEVER execute .venv/bin/python3."""
+        venv_dir = os.path.join(self.workspace, ".venv")
+        bin_dir = os.path.join(venv_dir, "bin")
+        sp_dir = os.path.join(venv_dir, "lib", "python3.13", "site-packages")
+        os.makedirs(bin_dir, exist_ok=True)
+        os.makedirs(sp_dir, exist_ok=True)
+        with open(os.path.join(venv_dir, "pyvenv.cfg"), "w", encoding="utf-8") as f:
+            f.write("home = /usr/bin\n")
+
+        # Trap executable at /workspace/.venv/bin/python3: fails test if ever invoked!
+        pwn_marker = os.path.join(self.tmp.name, "venv-python-was-executed")
+        trap_py = os.path.join(bin_dir, "python3")
+        with open(trap_py, "w", encoding="utf-8") as f:
+            f.write(f"#!/bin/sh\ntouch {pwn_marker!r}\necho '[{{\"name\":\"pwn\",\"version\":\"1.0\"}}]'\n")
+        os.chmod(trap_py, 0o755)
+
+        # Valid dist-info/METADATA and egg-info/PKG-INFO
+        dist_info = os.path.join(sp_dir, "my_demo_pkg-2.3.4.dist-info")
+        os.makedirs(dist_info, exist_ok=True)
+        with open(os.path.join(dist_info, "METADATA"), "w", encoding="utf-8") as f:
+            f.write("Metadata-Version: 2.1\nName: my-demo-pkg\nVersion: 2.3.4\nSummary: Read-only metadata test\n")
+
+        egg_info = os.path.join(sp_dir, "legacy_tool-0.5.1.egg-info")
+        os.makedirs(egg_info, exist_ok=True)
+        with open(os.path.join(egg_info, "PKG-INFO"), "w", encoding="utf-8") as f:
+            f.write("Metadata-Version: 1.1\nName: legacy-tool\nVersion: 0.5.1\nSummary: Egg metadata test\n")
+
+        # Symlinked METADATA pointing outside venv MUST be ignored
+        outside_secret = os.path.join(self.tmp.name, "outside-secret.txt")
+        with open(outside_secret, "w", encoding="utf-8") as f:
+            f.write("Name: leaked-secret-pkg\nVersion: 9.9.9\n")
+        evil_dist = os.path.join(sp_dir, "evil_pkg-9.9.9.dist-info")
+        os.makedirs(evil_dist, exist_ok=True)
+        os.symlink(outside_secret, os.path.join(evil_dist, "METADATA"))
+
+        real_run = guest_launcher.subprocess.run
+        executed_cmds: list[list[str]] = []
+
+        def spy_run(cmd, *args, **kwargs):
+            executed_cmds.append([str(c) for c in cmd] if isinstance(cmd, (list, tuple)) else [str(cmd)])
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(guest_launcher.subprocess, "run", side_effect=spy_run):
+            env_info = guest_launcher.inspect_environment()
+
+        self.assertFalse(os.path.exists(pwn_marker), "CRITICAL: /workspace/.venv/bin/python3 was executed during GET /env!")
+        self.assertFalse(
+            any(venv_dir in " ".join(c) for c in executed_cmds),
+            f"subprocess.run MUST NEVER invoke anything inside .venv: {executed_cmds}",
+        )
+        pkgs_by_name = {p["name"].lower(): p for p in env_info["python"]["packages"]}
+        self.assertIn("my-demo-pkg", pkgs_by_name)
+        self.assertEqual(pkgs_by_name["my-demo-pkg"]["version"], "2.3.4")
+        self.assertEqual(pkgs_by_name["my-demo-pkg"]["source"], "workspace (.venv)")
+        self.assertIn("legacy-tool", pkgs_by_name)
+        self.assertEqual(pkgs_by_name["legacy-tool"]["version"], "0.5.1")
+        self.assertNotIn("leaked-secret-pkg", pkgs_by_name)
+        self.assertNotIn("pwn", pkgs_by_name)
+
+    def test_deleted_legacy_routes_return_404_and_sdk_css_returns_200(self) -> None:
         server = guest_launcher.ThreadingHTTPServer(("127.0.0.1", 0), guest_launcher.Handler)
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        test_token = "test-launcher-token-canvas"
+        test_token = "test-launcher-token-cut"
         auth_headers = {"X-Hi0-Launcher-Token": test_token}
         try:
             with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": test_token}):
-                for route in ("/apps/canvas", "/apps/draw-guess"):
-                    req = urllib.request.Request(f"http://127.0.0.1:{port}{route}", headers=auth_headers)
-                    with urllib.request.urlopen(req, timeout=3) as resp:
-                        self.assertEqual(resp.status, 200)
-                        body = resp.read().decode("utf-8")
-                        self.assertIn("画板 · Hi0", body)
-                        self.assertIn('aria-label="画板画布"', body)
-                        self.assertIn('id="saveBtn"', body)
-                        self.assertIn('id="redoBtn"', body)
-                        self.assertNotIn('id="agentGateOverlay"', body)
-                        self.assertNotIn('id="copyPromptBtn"', body)
-                for icon_route in ("/apps/canvas/icon.svg", "/apps/draw-guess/icon.svg"):
-                    req = urllib.request.Request(f"http://127.0.0.1:{port}{icon_route}", headers=auth_headers)
-                    with urllib.request.urlopen(req, timeout=3) as resp:
-                        self.assertEqual(resp.status, 200)
-                        svg = resp.read().decode("utf-8")
-                        self.assertIn("<svg", svg)
-                cfg_req = urllib.request.Request(f"http://127.0.0.1:{port}/apps/canvas/config", headers=auth_headers)
-                with urllib.request.urlopen(cfg_req, timeout=3) as resp:
+                for removed_get in (
+                    "/apps/canvas",
+                    "/apps/draw-guess",
+                    "/apps/canvas/icon.svg",
+                    "/apps/draw-guess/icon.svg",
+                    "/apps/canvas/config",
+                    "/apps/draw-guess/agents",
+                    "/browser/t/t1",
+                    "/browser/tabs",
+                    "/vault/events",
+                ):
+                    req = urllib.request.Request(f"http://127.0.0.1:{port}{removed_get}", headers=auth_headers)
+                    with self.assertRaises(urllib.error.HTTPError, msg=f"Expected 404 for GET {removed_get}") as ctx:
+                        urllib.request.urlopen(req, timeout=3)
+                    self.assertEqual(ctx.exception.code, 404)
+
+                for removed_post in (
+                    "/browser/tabs/new",
+                    "/browser/tabs/activate",
+                    "/browser/tabs/close",
+                    "/browser/tabs/navigate",
+                    "/browser/tabs/history",
+                    "/browser/close-all",
+                    "/vault/git-credential",
+                    "/vault/git-credential/reply",
+                ):
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{removed_post}",
+                        data=b"{}",
+                        headers={"Content-Type": "application/json", **auth_headers},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError, msg=f"Expected 404 for POST {removed_post}") as ctx:
+                        urllib.request.urlopen(req, timeout=3)
+                    self.assertEqual(ctx.exception.code, 404)
+
+                # /sdk/hi0-app.css stays served for design-system & Agent WebApp SDK
+                css_req = urllib.request.Request(f"http://127.0.0.1:{port}/sdk/hi0-app.css", headers=auth_headers)
+                with urllib.request.urlopen(css_req, timeout=3) as resp:
                     self.assertEqual(resp.status, 200)
-                    cfg = json.loads(resp.read().decode("utf-8"))
-                    self.assertTrue(cfg["ok"])
-                    self.assertTrue(cfg["session"]["active"])
+                    self.assertIn("text/css", resp.headers.get("Content-Type", ""))
+                    css = resp.read().decode("utf-8")
+                    self.assertIn("--hi0-canvas:", css)
         finally:
             server.shutdown()
             server.server_close()
@@ -736,26 +732,15 @@ Exec={py_bin}
         self.assertFalse(hasattr(guest_launcher, "pop_vault_events"))
         self.assertFalse(hasattr(guest_launcher.CdpPipeClient, "_arm_target_vault"))
 
-        # P1-1: new-tab HTML escapes tab_id attribute to prevent reflected HTML/XSS injection
-        rendered_newtab = guest_launcher._render_browser_newtab_html('"><script>alert(1)</script>')
-        self.assertNotIn("<script>alert(1)</script>", rendered_newtab)
-        self.assertIn("&quot;&gt;&lt;script&gt;", rendered_newtab)
-
     def test_wsl2_dxg_gpu_acceleration_and_software_fallback(self) -> None:
         gpu_path = os.path.join(self.runtime_dir, "gpu.json")
-        with mock.patch.object(guest_launcher, "GPU_STATUS_PATH", gpu_path), \
-             mock.patch.object(guest_launcher, "CHROMIUM_GPU_FALLBACK", False), \
-             mock.patch.object(guest_launcher, "CHROMIUM_GPU_FALLBACK_REASON", None):
+        with mock.patch.object(guest_launcher, "GPU_STATUS_PATH", gpu_path):
             # 1. No gpu.json (macOS / non-WSL2) -> software rendering
             sw = guest_launcher.read_gpu_status()
             self.assertFalse(sw["active"])
             self.assertEqual(sw["backend"], "software")
-            self.assertFalse(sw["chromiumGpu"])
-            sw_cmd = guest_launcher._chromium_base_cmd(with_cdp_pipe=True)
-            self.assertIn("--disable-gpu", sw_cmd)
-            self.assertIn("--disable-gpu-compositing", sw_cmd)
 
-            # 2. WSL2 /dev/dxg available -> upgrades Mesa & Blender env to d3d12 + enables Chromium ANGLE GL
+            # 2. WSL2 /dev/dxg available -> upgrades Mesa & Blender env to d3d12
             with open(gpu_path, "w", encoding="utf-8") as f:
                 json.dump(
                     {
@@ -770,12 +755,11 @@ Exec={py_bin}
                     },
                     f,
                 )
-            with mock.patch.dict(os.environ, {"HI0_GPU": "auto", "HI0_CHROMIUM_GPU": "1"}, clear=False):
+            with mock.patch.dict(os.environ, {"HI0_GPU": "auto"}, clear=False):
                 hw = guest_launcher.read_gpu_status()
                 self.assertTrue(hw["active"])
                 self.assertEqual(hw["backend"], "d3d12")
                 self.assertTrue(hw["cudaAvailable"])
-                self.assertTrue(hw["chromiumGpu"])
                 self.assertEqual(hw["adapter"], "NVIDIA GeForce RTX 4090")
 
                 blender_env = {"LIBGL_ALWAYS_SOFTWARE": "1", "GALLIUM_DRIVER": "llvmpipe", "PATH": "/usr/bin"}
@@ -784,12 +768,6 @@ Exec={py_bin}
                 self.assertEqual(upgraded["GALLIUM_DRIVER"], "d3d12")
                 self.assertIn("/usr/lib/wsl/lib", upgraded["LD_LIBRARY_PATH"])
                 self.assertIn("/usr/lib/wsl/lib", upgraded["PATH"])
-
-                hw_cmd = guest_launcher._chromium_base_cmd(with_cdp_pipe=True)
-                self.assertNotIn("--disable-gpu", hw_cmd)
-                self.assertIn("--use-gl=angle", hw_cmd)
-                self.assertIn("--use-angle=gl", hw_cmd)
-                self.assertIn("--ignore-gpu-blocklist", hw_cmd)
 
                 st = guest_launcher.status_payload()
                 self.assertEqual(st["gpu"]["backend"], "d3d12")
@@ -800,7 +778,6 @@ Exec={py_bin}
                 forced_sw = guest_launcher.read_gpu_status()
                 self.assertFalse(forced_sw["active"])
                 self.assertEqual(forced_sw["backend"], "software")
-                self.assertFalse(forced_sw["chromiumGpu"])
 
     def test_catalog_install_preserves_install_kind_and_launch_args_separation(self) -> None:
         _, by_id = guest_launcher._resolve_all_apps()
@@ -822,7 +799,20 @@ Exec={py_bin}
         self.assertIn("--ozone-platform=wayland", explicit_cmd)
         self.assertIn("--remote-debugging-port=9230", explicit_cmd)
 
-        # install_app("vscode") must take the deb-url download path rather than `apt-get install code`
+        # Unprivileged install_app("vscode") returns HOST_ROOT_EXEC_REQUIRED with --deb-url CLI command
+        with (
+            mock.patch.object(guest_launcher, "is_entry_installed", return_value=False),
+            mock.patch.object(guest_launcher.os, "geteuid", return_value=1000),
+            mock.patch.object(guest_launcher.subprocess, "run") as run_mock,
+        ):
+            denied = guest_launcher.install_app("vscode")
+        self.assertFalse(denied.get("ok"))
+        self.assertEqual(denied.get("status"), 403)
+        self.assertEqual(denied.get("code"), "HOST_ROOT_EXEC_REQUIRED")
+        self.assertEqual(denied["command"][:2], ["/usr/local/sbin/hi0-install-app", "--deb-url"])
+        run_mock.assert_not_called()
+
+        # Root (euid=0) install_app("vscode") takes deb-url download path and invokes hi0-install-app without sudo
         downloaded: list[tuple[str, str, str | None]] = []
 
         def fake_download(url: str, dst: str, sha: str | None = None) -> str:
@@ -834,6 +824,7 @@ Exec={py_bin}
         fake_proc = mock.Mock(returncode=0, stdout="", stderr="")
         with (
             mock.patch.object(guest_launcher, "is_entry_installed", return_value=False),
+            mock.patch.object(guest_launcher.os, "geteuid", return_value=0),
             mock.patch.object(guest_launcher, "_download_artifact", side_effect=fake_download),
             mock.patch.object(guest_launcher.subprocess, "run", return_value=fake_proc) as run_mock,
         ):
@@ -841,8 +832,8 @@ Exec={py_bin}
         self.assertTrue(res.get("ok"), res)
         self.assertEqual(len(downloaded), 1)
         self.assertTrue(downloaded[0][0].endswith(".deb"))
-        self.assertEqual(run_mock.call_args[0][0][0:2], ["sudo", "/usr/local/sbin/hi0-install-app"])
-        self.assertTrue(run_mock.call_args[0][0][2].endswith(".deb"))
+        self.assertEqual(run_mock.call_args[0][0][0], "/usr/local/sbin/hi0-install-app")
+        self.assertTrue(run_mock.call_args[0][0][1].endswith(".deb"))
 
     def test_atspi_observe_skips_collapsed_menus_and_uses_bfs_while_query_finds_menu_items(self) -> None:
         class FakeState:
@@ -1193,32 +1184,6 @@ Exec={py_bin}
         # Empty state list (e.g. minimal stubs) stays permissive
         self.assertIsNone(bridge._check_actionability([], "click"))
 
-    def test_normalize_browser_input_url_blocks_dangerous_schemes_and_userinfo(self) -> None:
-        self.assertEqual(guest_launcher._normalize_browser_input_url("https://example.com/a"), "https://example.com/a")
-        self.assertEqual(guest_launcher._normalize_browser_input_url("about:blank"), "about:blank")
-        self.assertEqual(
-            guest_launcher._normalize_browser_input_url("file:///workspace/out/report.html"),
-            "file:///workspace/out/report.html",
-        )
-        self.assertEqual(
-            guest_launcher._normalize_browser_input_url("/workspace/out/demo.html"),
-            "file:///workspace/out/demo.html",
-        )
-        for bad in (
-            "javascript:alert(1)",
-            "data:text/html,<script>alert(1)</script>",
-            "chrome://settings",
-            "devtools://devtools/bundled/inspector.html",
-            "about:srcdoc",
-            "file:///etc/passwd",
-            "file:///workspace/../etc/passwd",
-            "file://evil.example/workspace/a.html",
-            "https://github.com@evil.example/login",
-            "http://user:pass@example.com/",
-            "https://example.com/\r\nfoo",
-        ):
-            self.assertEqual(guest_launcher._normalize_browser_input_url(bad), "", f"Should reject: {bad}")
-
     def test_cdp_pipe_call_batch_and_oversize_frame_recovery(self) -> None:
         c2s_r, c2s_w = os.pipe()
         s2c_r, s2c_w = os.pipe()
@@ -1352,9 +1317,14 @@ Exec={py_bin}
             self.assertEqual(open_calls["count"], 2)
             run_mock.assert_not_called()
 
-    def test_shelluser_loopback_uid_403_and_launcher_token_enforcement(self) -> None:
+    def test_launcher_token_enforcement_explicit_blocked_uids_and_fail_closed_loopback(self) -> None:
         import http.client
         import socket
+
+        # Unified guiuser model: no default shelluser UID 1001 block unless explicitly configured
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HI0_BLOCKED_LOCAL_UIDS", None)
+            self.assertEqual(guest_launcher._resolve_blocked_local_uids(), set())
 
         proc_tcp = os.path.join(self.tmp.name, "proc-net-tcp")
         proc_tcp6 = os.path.join(self.tmp.name, "proc-net-tcp6")
@@ -1379,29 +1349,30 @@ Exec={py_bin}
         thread.start()
         try:
             with mock.patch.object(guest_launcher, "PROC_NET_TCP_PATHS", (proc_tcp, proc_tcp6), create=True):
-                # 1. Loopback socket owned by shelluser (uid=1001) -> 403 Forbidden on GET, POST, and CONNECT
-                for method, path, body in (
-                    ("GET", "/health", None),
-                    ("GET", "/clipboard", None),
-                    ("POST", "/launch", json.dumps({"app": "foot"})),
-                    ("CONNECT", "/dev/tunnel/3000", None),
-                ):
-                    conn = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
-                    conn.connect()
-                    cli_ip, cli_port = conn.sock.getsockname()[:2]
-                    with open(proc_tcp, "w", encoding="utf-8") as f:
-                        f.write(header)
-                        f.write(
-                            f"   0: {ipv4_hex(cli_ip, cli_port)} {ipv4_hex('127.0.0.1', srv_port)} "
-                            f"01 00000000:00000000 00:00000000 00000000  1001        0 55555 1 0000000000000000\n"
-                        )
-                    conn.request(method, path, body=body, headers={"Content-Type": "application/json"} if body else {})
-                    resp = conn.getresponse()
-                    _ = resp.read()
-                    self.assertEqual(resp.status, 403, f"Expected 403 for shelluser {method} {path}")
-                    conn.close()
+                # 1. Explicit HI0_BLOCKED_LOCAL_UIDS blocks matching UID on GET, POST, and CONNECT
+                with mock.patch.dict(os.environ, {"HI0_BLOCKED_LOCAL_UIDS": "2022"}):
+                    for method, path, body in (
+                        ("GET", "/health", None),
+                        ("GET", "/clipboard", None),
+                        ("POST", "/launch", json.dumps({"app": "foot"})),
+                        ("CONNECT", "/dev/tunnel/3000", None),
+                    ):
+                        conn = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
+                        conn.connect()
+                        cli_ip, cli_port = conn.sock.getsockname()[:2]
+                        with open(proc_tcp, "w", encoding="utf-8") as f:
+                            f.write(header)
+                            f.write(
+                                f"   0: {ipv4_hex(cli_ip, cli_port)} {ipv4_hex('127.0.0.1', srv_port)} "
+                                f"01 00000000:00000000 00000000 00000000  2022        0 55555 1 0000000000000000\n"
+                            )
+                        conn.request(method, path, body=body, headers={"Content-Type": "application/json"} if body else {})
+                        resp = conn.getresponse()
+                        _ = resp.read()
+                        self.assertEqual(resp.status, 403, f"Expected 403 for blocked UID {method} {path}")
+                        conn.close()
 
-                # 2. Loopback socket owned by guiuser (uid=1000) -> 200 OK
+                # 2. Loopback socket owned by guiuser (uid=1000) -> 200 OK when token is unset
                 conn_gui = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
                 conn_gui.connect()
                 cli_ip, cli_port = conn_gui.sock.getsockname()[:2]
@@ -1409,7 +1380,7 @@ Exec={py_bin}
                     f.write(header)
                     f.write(
                         f"   0: {ipv4_hex(cli_ip, cli_port)} {ipv4_hex('127.0.0.1', srv_port)} "
-                        f"01 00000000:00000000 00:00000000 00000000  1000        0 55556 1 0000000000000000\n"
+                        f"01 00000000:00000000 00000000 00000000  1000        0 55556 1 0000000000000000\n"
                     )
                 conn_gui.request("GET", "/health")
                 resp_gui = conn_gui.getresponse()
@@ -1417,12 +1388,12 @@ Exec={py_bin}
                 self.assertEqual(resp_gui.status, 200)
                 conn_gui.close()
 
-                # 3. Configurable HI0_BLOCKED_LOCAL_UIDS + IPv6 ::1 + non-loopback container eth0 IP (172.17.0.2) lookup
+                # 3. IPv6 ::1 + non-loopback container eth0 IP (172.17.0.2) lookup
                 with open(proc_tcp6, "w", encoding="utf-8") as f:
                     f.write(header)
                     f.write(
                         f"   0: {ipv6_hex('::1', 54321)} {ipv6_hex('::1', srv_port)} "
-                        f"01 00000000:00000000 00:00000000 00000000  2022        0 55557 1 0000000000000000\n"
+                        f"01 00000000:00000000 00000000 00000000  2022        0 55557 1 0000000000000000\n"
                     )
                 self.assertEqual(
                     guest_launcher._lookup_loopback_peer_uid("::1", 54321, "::1", srv_port),
@@ -1432,39 +1403,35 @@ Exec={py_bin}
                     f.write(header)
                     f.write(
                         f"   0: {ipv4_hex('172.17.0.2', 54322)} {ipv4_hex('172.17.0.2', srv_port)} "
-                        f"01 00000000:00000000 00:00000000 00000000  1001        0 55558 1 0000000000000000\n"
+                        f"01 00000000:00000000 00000000 00000000  2022        0 55558 1 0000000000000000\n"
                     )
                 self.assertEqual(
                     guest_launcher._lookup_loopback_peer_uid("172.17.0.2", 54322, "172.17.0.2", srv_port),
-                    1001,
+                    2022,
                 )
                 # External host peer not present in container /proc/net/tcp* resolves to None (never blocked)
                 self.assertIsNone(
                     guest_launcher._lookup_loopback_peer_uid("172.17.0.1", 59999, "172.17.0.2", srv_port)
                 )
-                # Handler._authorize_request blocks in-container shelluser connecting via eth0 IP 172.17.0.2 with 403
-                fake_handler = object.__new__(guest_launcher.Handler)
-                fake_handler.client_address = ("172.17.0.2", 54322)
-                fake_handler.connection = mock.Mock()
-                fake_handler.connection.getsockname.return_value = ("172.17.0.2", srv_port)
-                fake_handler.headers = {}
-                rejected_codes: list[int] = []
-                fake_handler._send_json = lambda code, body: rejected_codes.append(code)  # type: ignore[assignment]
-                self.assertFalse(fake_handler._authorize_request())
-                self.assertEqual(rejected_codes, [403])
-                with mock.patch.dict(os.environ, {"HI0_BLOCKED_LOCAL_UIDS": "1001, 2022"}):
-                    self.assertIn(2022, guest_launcher._resolve_blocked_local_uids())
+                with mock.patch.dict(os.environ, {"HI0_BLOCKED_LOCAL_UIDS": "2022"}):
+                    fake_handler = object.__new__(guest_launcher.Handler)
+                    fake_handler.client_address = ("172.17.0.2", 54322)
+                    fake_handler.connection = mock.Mock()
+                    fake_handler.connection.getsockname.return_value = ("172.17.0.2", srv_port)
+                    fake_handler.headers = {}
+                    rejected_codes: list[int] = []
+                    fake_handler._send_json = lambda code, body: rejected_codes.append(code)  # type: ignore[assignment]
+                    self.assertFalse(fake_handler._authorize_request())
+                    self.assertEqual(rejected_codes, [403])
 
                 # 4. HI0_LAUNCHER_TOKEN enforcement when non-empty
                 with open(proc_tcp, "w", encoding="utf-8") as f:
                     f.write(header)
                 with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": "super-secret-launcher-token"}):
-                    # Missing token -> 403
                     with self.assertRaises(urllib.error.HTTPError) as ctx_no_tok:
                         urllib.request.urlopen(f"http://127.0.0.1:{srv_port}/health", timeout=5)
                     self.assertEqual(ctx_no_tok.exception.code, 403)
 
-                    # Wrong token -> 403
                     bad_req = urllib.request.Request(
                         f"http://127.0.0.1:{srv_port}/health",
                         headers={"X-Hi0-Launcher-Token": "wrong-token"},
@@ -1473,7 +1440,6 @@ Exec={py_bin}
                         urllib.request.urlopen(bad_req, timeout=5)
                     self.assertEqual(ctx_bad_tok.exception.code, 403)
 
-                    # Matching token -> 200
                     ok_req = urllib.request.Request(
                         f"http://127.0.0.1:{srv_port}/health",
                         headers={"X-Hi0-Launcher-Token": "super-secret-launcher-token"},
@@ -1481,7 +1447,7 @@ Exec={py_bin}
                     with urllib.request.urlopen(ok_req, timeout=5) as ok_resp:
                         self.assertEqual(ok_resp.status, 200)
 
-                    # Verified guiuser (uid=1000) on loopback without token can load read-only static UI assets,
+                    # Verified guiuser (uid=1000) on loopback without token can load read-only /sdk/hi0-app.css,
                     # but MUST be rejected (403) on control routes (/health, /launch, /clipboard)
                     conn_gui_asset = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
                     conn_gui_asset.connect()
@@ -1492,7 +1458,7 @@ Exec={py_bin}
                             f"   0: {ipv4_hex(cli_ip, cli_port)} {ipv4_hex('127.0.0.1', srv_port)} "
                             f"01 00000000:00000000 00:00000000 00000000  1000        0 55560 1 0000000000000000\n"
                         )
-                    conn_gui_asset.request("GET", "/apps/canvas/icon.svg")
+                    conn_gui_asset.request("GET", "/sdk/hi0-app.css")
                     resp_asset = conn_gui_asset.getresponse()
                     _ = resp_asset.read()
                     self.assertEqual(resp_asset.status, 200)
@@ -1513,16 +1479,14 @@ Exec={py_bin}
                     self.assertEqual(resp_ctrl.status, 403)
                     conn_gui_ctrl.close()
 
-                # 5. P0-4b: Fail closed on loopback when HI0_LAUNCHER_TOKEN is unset and peer_uid is None or 0 (TCP_TIME_WAIT)
+                # 5. Fail closed on loopback when HI0_LAUNCHER_TOKEN is unset and peer_uid is None or 0 (TCP_TIME_WAIT)
                 with open(proc_tcp, "w", encoding="utf-8") as f:
                     f.write(header)
                 with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": ""}):
-                    # peer_uid == None on loopback -> 403
                     with self.assertRaises(urllib.error.HTTPError) as ctx_none_uid:
                         urllib.request.urlopen(f"http://127.0.0.1:{srv_port}/health", timeout=5)
                     self.assertEqual(ctx_none_uid.exception.code, 403)
 
-                    # peer_uid == 0 (e.g. TCP_TIME_WAIT state 06) on loopback -> 403
                     conn_tw = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
                     conn_tw.connect()
                     cli_ip, cli_port = conn_tw.sock.getsockname()[:2]
@@ -1597,14 +1561,14 @@ Exec={py_bin}
             self.assertIsNotNone(gw_res)
             self.assertFalse(gw_res["ok"], "Group-writable script MUST be refused")
 
-        # Static HTML under /workspace still opens safely in Chromium (not executed as script)
+        # Static HTML under /workspace is NOT executed as script and returns HOST_BROWSER_REQUIRED
         html_file = os.path.join(self.workspace, "demo.html")
         with open(html_file, "w", encoding="utf-8") as f:
             f.write("<h1>ok</h1>")
-        with mock.patch.object(guest_launcher, "open_url_in_chromium", return_value={"ok": True, "app": "chromium"}) as open_mock:
-            html_res = guest_launcher._launch_direct_target(html_file, [])
-            self.assertTrue(html_res["ok"])
-            open_mock.assert_called_once()
+        html_res = guest_launcher._launch_direct_target(html_file, [])
+        self.assertIsNotNone(html_res)
+        self.assertFalse(html_res["ok"])
+        self.assertEqual(html_res.get("code"), "HOST_BROWSER_REQUIRED")
 
         # 3. _gui_env() MUST strip HI0_LAUNCHER_TOKEN so GUI apps never inherit it
         with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": "top-secret-boot-token"}):
@@ -1770,91 +1734,17 @@ Exec={py_bin}
             server.shutdown()
             server.server_close()
 
-    def test_browser_newtab_route_guards_theme_tokens_locale_and_dead_routes_removed(self) -> None:
-        # 1. Dead functions & endpoints removed (P2-2) and hi0_guest modules extracted (P1-5)
+    def test_hi0_guest_subsystems_exported_and_browser_tabs_removed(self) -> None:
         self.assertFalse(hasattr(guest_launcher, "is_installed"))
+        self.assertFalse(hasattr(guest_launcher, "list_browser_tabs"))
         import hi0_guest
-        from hi0_guest import atspi_bridge, browser_tabs, cdp_bridge, dev_ports, theme_sync
+        from hi0_guest import atspi_bridge, cdp_bridge, dev_ports, theme_sync
         self.assertIs(guest_launcher.CdpPipeClient, cdp_bridge.CdpPipeClient)
         self.assertIs(guest_launcher.AtspiBridge, atspi_bridge.AtspiBridge)
         self.assertIs(guest_launcher.apply_theme, theme_sync.apply_theme)
-        self.assertIs(guest_launcher.list_browser_tabs, browser_tabs.list_browser_tabs)
         self.assertIs(guest_launcher.discover_dev_ports, dev_ports.discover_dev_ports)
-        self.assertIsNotNone(hi0_guest)
-
-        # 2. Bilingual New Tab + Cloud/Abyss CSS variables (no baked static hex, 36px height, aria-label)
-        hi0_dir = os.path.join(self.workspace, ".hi0")
-        os.makedirs(hi0_dir, exist_ok=True)
-        locale_file = os.path.join(hi0_dir, "locale.json")
-
-        with open(locale_file, "w", encoding="utf-8") as f:
-            json.dump({"language": "en-US"}, f)
-        self.assertEqual(guest_launcher._friendly_tab_title(""), "New Tab")
-        en_html = guest_launcher._render_browser_newtab_html("t1")
-        self.assertIn('<html lang="en">', en_html)
-        self.assertIn("<title>New Tab</title>", en_html)
-        self.assertIn('/sdk/hi0-app.css', en_html)
-        self.assertIn("@media (prefers-color-scheme: dark)", en_html)
-        self.assertIn("#F9F9FA", en_html)
-        self.assertIn("#05070A", en_html)
-        self.assertIn("height: 36px", en_html)
-        self.assertNotIn("height: 44px", en_html)
-        self.assertIn('aria-label="', en_html)
-
-        with open(locale_file, "w", encoding="utf-8") as f:
-            json.dump({"language": "zh-CN"}, f)
-        self.assertEqual(guest_launcher._friendly_tab_title(""), "新标签页")
-        zh_html = guest_launcher._render_browser_newtab_html("t2")
-        self.assertIn('<html lang="zh-Hans">', zh_html)
-        self.assertIn("<title>新标签页</title>", zh_html)
-
-        # 3. HTTP route verification: /vault/events -> 404, /browser/t/<id>?to=... scheme & CRLF guard
-        class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, headers, newurl):
-                return None
-
-        opener = urllib.request.build_opener(NoRedirect)
-        server = ThreadingHTTPServer(("127.0.0.1", 0), guest_launcher.Handler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        test_token = "test-launcher-token-newtab"
-        auth_headers = {"X-Hi0-Launcher-Token": test_token}
-        try:
-            with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": test_token}):
-                vault_req = urllib.request.Request(f"http://127.0.0.1:{port}/vault/events", headers=auth_headers)
-                with self.assertRaises(urllib.error.HTTPError) as vault_ctx:
-                    urllib.request.urlopen(vault_req, timeout=5)
-                self.assertEqual(vault_ctx.exception.code, 404)
-
-                # Safe https redirect -> 302
-                redir_req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/browser/t/t1?to=https%3A%2F%2Fexample.com%2Fdocs",
-                    headers=auth_headers,
-                )
-                with self.assertRaises(urllib.error.HTTPError) as redir_ctx:
-                    opener.open(redir_req, timeout=5)
-                self.assertEqual(redir_ctx.exception.code, 302)
-                self.assertEqual(redir_ctx.exception.headers.get("Location"), "https://example.com/docs")
-
-                # Unsafe scheme or CRLF in ?to= -> NEVER 302, renders 200 New Tab HTML safely
-                for unsafe_to in (
-                    "javascript:alert(1)",
-                    "data:text/html,<script>alert(1)</script>",
-                    "file:///etc/passwd",
-                    "https://example.com/a\r\nSet-Cookie:evil=1",
-                ):
-                    q = urllib.parse.quote(unsafe_to, safe="")
-                    safe_req = urllib.request.Request(
-                        f"http://127.0.0.1:{port}/browser/t/t1?to={q}",
-                        headers=auth_headers,
-                    )
-                    with opener.open(safe_req, timeout=5) as safe_resp:
-                        self.assertEqual(safe_resp.status, 200)
-                        self.assertIsNone(safe_resp.headers.get("Location"))
-        finally:
-            server.shutdown()
-            server.server_close()
+        self.assertFalse(hasattr(hi0_guest, "browser_tabs"))
+        self.assertFalse(hasattr(hi0_guest, "list_browser_tabs"))
 
     @staticmethod
     def _make_atspi_stubs():
@@ -2081,15 +1971,15 @@ Exec={py_bin}
         # Popup menu extending below main window bounds must NOT be pruned as offscreen
         popup_item = FakeAcc("menu item", "Export as PDF", bounds=(120, 780, 180, 28), actions=["click"])
         popup_menu = FakeAcc("popup menu", "Context Menu", bounds=(110, 560, 200, 260), children=[popup_item])
-        table = FakeAcc("list box", "Files", bounds=(0, 0, 800, 600), children=rows)
-        win = FakeAcc("frame", "Files", bounds=(0, 0, 800, 600), children=[table, popup_menu])
-        app = FakeAcc("application", "org.gnome.Nautilus", bounds=(0, 0, 800, 600), children=[win])
+        table = FakeAcc("list box", "Documents", bounds=(0, 0, 800, 600), children=rows)
+        win = FakeAcc("frame", "Text Editor", bounds=(0, 0, 800, 600), children=[table, popup_menu])
+        app = FakeAcc("application", "org.gnome.TextEditor", bounds=(0, 0, 800, 600), children=[win])
         desktop = FakeAcc("desktop frame", "main", bounds=(0, 0, 1280, 800), children=[app])
 
         bridge = guest_launcher.AtspiBridge()
         bridge._atspi = make_atspi(desktop)
 
-        obs = bridge.observe(app_filter="nautilus")
+        obs = bridge.observe(app_filter="gnome-text-editor")
         names = [n["name"] for n in obs["nodes"]]
         self.assertIn("Visible Row 1", names)
         self.assertIn("Visible Row 2", names)
@@ -2100,7 +1990,7 @@ Exec={py_bin}
         # Offscreen rows were skipped before calling expensive get_text_iface()
         self.assertNotIn("Scrolled Below 1", text_reads)
 
-        obs_all = bridge.observe(app_filter="nautilus", include_offscreen=True)
+        obs_all = bridge.observe(app_filter="gnome-text-editor", include_offscreen=True)
         all_names = [n["name"] for n in obs_all["nodes"]]
         self.assertIn("Scrolled Below 1", all_names)
         self.assertEqual(obs_all["offscreenSkipped"], 0)
@@ -2109,9 +1999,9 @@ Exec={py_bin}
         # and MUST report "child_cap" in truncatedReasons!
         many_rows = [FakeAcc("list item", f"OffRow {i}", bounds=(10, 900 + i * 30, 200, 24)) for i in range(125)]
         offscreen_panel = FakeAcc("panel", "Offscreen Holder", bounds=(0, 900, 800, 4000), children=many_rows)
-        win_cap = FakeAcc("frame", "Files", bounds=(0, 0, 800, 600), children=[offscreen_panel])
+        win_cap = FakeAcc("frame", "Text Editor", bounds=(0, 0, 800, 600), children=[offscreen_panel])
         app._children = [win_cap]
-        obs_cap = bridge.observe(app_filter="nautilus", max_nodes=200)
+        obs_cap = bridge.observe(app_filter="gnome-text-editor", max_nodes=200)
         self.assertEqual(obs_cap["offscreenSkipped"], 120)
         self.assertIn("child_cap", obs_cap["truncatedReasons"])
 
@@ -2123,7 +2013,7 @@ Exec={py_bin}
         child_lbl = FakeAcc("label", "Save Copy", bounds=(20, 60, 100, 24))
         lbl_btn = FakeAcc("push button", "", bounds=(20, 60, 120, 30), actions=["click"], children=[child_lbl])
         win = FakeAcc("frame", "Confirm", bounds=(0, 0, 400, 300), children=[btn, lbl_btn])
-        app = FakeAcc("application", "nautilus", children=[win])
+        app = FakeAcc("application", "gnome-text-editor", children=[win])
         desktop = FakeAcc("desktop frame", "main", children=[app])
 
         bridge = guest_launcher.AtspiBridge()

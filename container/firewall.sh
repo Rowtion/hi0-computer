@@ -394,13 +394,10 @@ def run_ipt_restore(restore_tool, rules_text):
 
 
 def resolve_wsl_uids():
-    uids = []
-    for uname, fallback in (("guiuser", 1000), ("shelluser", 1001)):
-        try:
-            uids.append(str(pwd.getpwnam(uname).pw_uid))
-        except KeyError:
-            uids.append(str(fallback))
-    return uids
+    try:
+        return [str(pwd.getpwnam("guiuser").pw_uid)]
+    except KeyError:
+        return ["1000"]
 
 
 def hook_specs(wsl_mode):

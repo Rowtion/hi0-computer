@@ -510,7 +510,7 @@ class TestFirewallHardening(unittest.TestCase):
                 ipt_state = json.load(f)
             hooks = ipt_state["hooks"]["iptables"]
             self.assertTrue(any("--uid-owner 1000 -j HI0_EGRESS" in h for h in hooks))
-            self.assertTrue(any("--uid-owner 1001 -j HI0_EGRESS" in h for h in hooks))
+            self.assertFalse(any("--uid-owner 1001" in h for h in hooks))
 
     def test_build_warning_reports_fakeip_and_partial_unresolved_domains(self):
         mod = _load_firewall_module()

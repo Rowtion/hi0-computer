@@ -3,6 +3,4 @@ path-exclude /usr/lib/*/libgallium-*.so
 path-exclude /usr/lib/*/libz3.so*
 path-exclude /usr/lib/*/dri/*
 path-exclude /usr/lib/*/gbm/*
-path-exclude /usr/lib/chromium/libVkLayer_khronos_validation.so*
-path-exclude /usr/lib/chromium/libVkICD_mock_icd.so*
 path-exclude /usr/share/icons/Adwaita/cursors/*

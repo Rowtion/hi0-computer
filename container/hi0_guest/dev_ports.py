@@ -96,7 +96,7 @@ def _parse_proc_net_endpoint(token: str) -> tuple[ipaddress.IPv4Address | ipaddr
 
 
 def _resolve_blocked_local_uids() -> set[int]:
-    """Return local container UIDs blocked from calling `guest_launcher` (`shelluser` uid=1001 by default)."""
+    """Return local container UIDs explicitly blocked via HI0_BLOCKED_LOCAL_UIDS (unified guiuser model)."""
     raw = os.environ.get("HI0_BLOCKED_LOCAL_UIDS")
     if raw is not None and raw.strip():
         uids: set[int] = set()
@@ -104,13 +104,7 @@ def _resolve_blocked_local_uids() -> set[int]:
             if tok.isdigit():
                 uids.add(int(tok))
         return uids
-    blocked = {1001}
-    if pwd is not None:
-        try:
-            blocked.add(int(pwd.getpwnam("shelluser").pw_uid))
-        except KeyError:
-            pass
-    return blocked
+    return set()
 
 
 def _lookup_loopback_peer_uid(
@@ -248,7 +242,7 @@ def _map_inodes_to_processes(target_inodes: set[int]) -> dict[int, dict]:
         try:
             cwd_real = os.readlink(os.path.join(proc_root, pid_str, "cwd"))
             base = os.path.basename(cwd_real.rstrip("/"))
-            if base and base not in ("workspace", "projects", "guiuser", "shelluser", "root", ""):
+            if base and base not in ("workspace", "projects", "guiuser", "root", ""):
                 cwd_name = base
         except OSError:
             pass

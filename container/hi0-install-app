@@ -2,15 +2,30 @@
 set -eu
 
 if [ "$#" -lt 1 ]; then
-  echo "Usage: hi0-install-app <apt-package...> | </path/to/app.deb> | --link-opt <appId>" >&2
+  echo "Usage: hi0-install-app <apt-package...> | </path/to/app.deb> | --deb-url <https-url> [--sha256 <hex>] [--app <appId>] | --tarball-url <https-url> --app <appId> [--sha256 <hex>] | --link-opt <appId>" >&2
   exit 1
 fi
 
 APPS_ROOT="${HI0_APPS_ROOT:-/opt/hi0-apps}"
+OPT_LINK_DIR="${HI0_OPT_LINK_DIR:-/opt}"
 WORKSPACE_DIR="${HI0_WORKSPACE_DIR:-/workspace}"
 APT_LOCK="${HI0_APT_LOCK:-/run/hi0-apt.lock}"
 DEB_STAGE_PARENT="${HI0_DEB_STAGE_DIR:-/run}"
 CATALOG_PATH="${HI0_APP_CATALOG_PATH:-/usr/local/lib/hi0/app-catalog.json}"
+
+ensure_root_owned_dirs() {
+  for d in "$APPS_ROOT" "$APPS_ROOT/apt-cache" "$APPS_ROOT/apt-cache/partial" "$APPS_ROOT/opt" "$APPS_ROOT/user" "$APPS_ROOT/user/debs"; do
+    if [ -L "$d" ]; then
+      echo "Refusing symlinked system directory: $d" >&2
+      exit 1
+    fi
+    mkdir -p "$d"
+    if [ "$(id -u)" -eq 0 ]; then
+      chown -h 0:0 "$d"
+    fi
+    chmod 0755 "$d"
+  done
+}
 
 if [ "$1" = "--link-opt" ]; then
   app_id="${2:-}"
@@ -18,16 +33,25 @@ if [ "$1" = "--link-opt" ]; then
     echo "Invalid --link-opt appId: $app_id" >&2
     exit 1
   fi
-  target_dir="$APPS_ROOT/opt/$app_id"
-  if [ ! -d "$target_dir" ]; then
-    echo "Target app directory does not exist: $target_dir" >&2
+  if [ -L "$APPS_ROOT" ] || [ -L "$APPS_ROOT/opt" ]; then
+    echo "Refusing symlinked apps opt root" >&2
     exit 1
   fi
-  ln -sfn "$target_dir" "/opt/$app_id"
+  target_dir="$APPS_ROOT/opt/$app_id"
+  if [ ! -d "$target_dir" ] || [ -L "$target_dir" ]; then
+    echo "Target app directory does not exist or is symlink: $target_dir" >&2
+    exit 1
+  fi
+  link_path="${OPT_LINK_DIR%/}/$app_id"
+  if [ -e "$link_path" ] && [ ! -L "$link_path" ]; then
+    echo "Refusing to overwrite non-symlink path: $link_path" >&2
+    exit 1
+  fi
+  ln -sfn "$target_dir" "$link_path"
   exit 0
 fi
 
-mkdir -p "$APPS_ROOT/apt-cache/partial" "$APPS_ROOT/user/debs"
+ensure_root_owned_dirs
 
 record_apps_manifest() {
   record_kind="$1"
@@ -36,7 +60,6 @@ record_apps_manifest() {
     return 0
   fi
   python3 - "$WORKSPACE_DIR" "$record_kind" "$@" <<'PY' || true
-import grp
 import json
 import os
 import pwd
@@ -48,16 +71,12 @@ ws_dir = sys.argv[1]
 record_kind = sys.argv[2]
 items = sys.argv[3:]
 
-# Drop root privileges to guiuser BEFORE touching any shared /workspace/.hi0 path
+# Drop root privileges to unified guiuser (UID 1000, private GID 1000) BEFORE touching /workspace/.hi0
 if os.geteuid() == 0:
     try:
         pw = pwd.getpwnam("guiuser")
-        try:
-            hi0ws_gid = grp.getgrnam("hi0ws").gr_gid
-        except KeyError:
-            hi0ws_gid = pw.pw_gid
-        os.setgroups([pw.pw_gid, hi0ws_gid])
-        os.setgid(hi0ws_gid)
+        os.setgroups([pw.pw_gid])
+        os.setgid(pw.pw_gid)
         os.setuid(pw.pw_uid)
     except (KeyError, OSError):
         sys.exit(1)
@@ -140,6 +159,492 @@ finally:
 PY
 }
 
+save_verified_deb_safely() {
+  staged_src="$1"
+  deb_name="$2"
+  python3 - "$staged_src" "$APPS_ROOT" "$deb_name" <<'PY'
+import os
+import secrets
+import shutil
+import stat
+import sys
+
+staged_src, apps_root, deb_name = sys.argv[1], sys.argv[2], sys.argv[3]
+if "/" in deb_name or deb_name in ("", ".", ".."):
+    sys.stderr.write(f"Invalid .deb basename: {deb_name}\n")
+    sys.exit(1)
+
+dir_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+root_fd = os.open(apps_root, dir_flags)
+user_fd = -1
+debs_fd = -1
+try:
+    user_fd = os.open("user", dir_flags, dir_fd=root_fd)
+    debs_fd = os.open("debs", dir_flags, dir_fd=user_fd)
+
+    st_debs = os.fstat(debs_fd)
+    if not stat.S_ISDIR(st_debs.st_mode):
+        sys.stderr.write("user/debs is not a directory\n")
+        sys.exit(1)
+    if os.geteuid() == 0:
+        os.fchown(debs_fd, 0, 0)
+    os.fchmod(debs_fd, 0o755)
+
+    try:
+        st_existing = os.lstat(deb_name, dir_fd=debs_fd)
+        if not stat.S_ISREG(st_existing.st_mode):
+            sys.stderr.write(f"Refusing non-regular or symlinked deb target: {deb_name}\n")
+            sys.exit(1)
+    except FileNotFoundError:
+        pass
+
+    tmp_name = f".{deb_name}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
+    tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    tmp_fd = os.open(tmp_name, tmp_flags, 0o644, dir_fd=debs_fd)
+    try:
+        with open(staged_src, "rb") as src_f, os.fdopen(tmp_fd, "wb") as dst_f:
+            shutil.copyfileobj(src_f, dst_f, length=256 * 1024)
+            dst_f.flush()
+            if os.geteuid() == 0:
+                os.fchown(dst_f.fileno(), 0, 0)
+            os.fchmod(dst_f.fileno(), 0o644)
+        try:
+            st_check = os.lstat(deb_name, dir_fd=debs_fd)
+            if not stat.S_ISREG(st_check.st_mode):
+                os.unlink(tmp_name, dir_fd=debs_fd)
+                sys.stderr.write(f"Refusing symlinked deb target on replace: {deb_name}\n")
+                sys.exit(1)
+        except FileNotFoundError:
+            pass
+        os.replace(tmp_name, deb_name, src_dir_fd=debs_fd, dst_dir_fd=debs_fd)
+    except Exception:
+        try:
+            os.unlink(tmp_name, dir_fd=debs_fd)
+        except OSError:
+            pass
+        raise
+finally:
+    for fd in (debs_fd, user_fd, root_fd):
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+PY
+}
+
+write_installed_marker() {
+  pkg_name="$1"
+  python3 - "$APPS_ROOT" "$pkg_name" <<'PY'
+import os
+import stat
+import sys
+
+apps_root, pkg_name = sys.argv[1], sys.argv[2]
+marker = f".installed-{pkg_name}"
+dir_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+root_fd = os.open(apps_root, dir_flags)
+try:
+    try:
+        st = os.lstat(marker, dir_fd=root_fd)
+        if not stat.S_ISREG(st.st_mode):
+            sys.stderr.write(f"Refusing non-regular marker: {marker}\n")
+            sys.exit(1)
+    except FileNotFoundError:
+        pass
+    fd = os.open(marker, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o644, dir_fd=root_fd)
+    try:
+        if os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o644)
+    finally:
+        os.close(fd)
+finally:
+    os.close(root_fd)
+PY
+}
+
+patch_siyuan_as_root() {
+  python3 - <<'PY' || true
+import os
+import re
+
+main_js = "/opt/SiYuan/resources/app/electron-dist/main.js"
+if os.path.isfile(main_js) and not os.path.islink(main_js):
+    with open(main_js, "r", encoding="utf-8", errors="replace") as f:
+        content = f.read()
+    updated = content
+    updated = updated.replace('frame: "darwin" === process.platform,', "frame: true, autoHideMenuBar: true,")
+    updated = updated.replace('frame: process.platform === "darwin",', "frame: true, autoHideMenuBar: true,")
+    updated = re.sub(r"frame: true,\n(?!\s*autoHideMenuBar)", "frame: true, autoHideMenuBar: true,\n", updated)
+    updated = updated.replace('titleBarStyle: "hidden",', 'titleBarStyle: "default",')
+    if updated != content:
+        with open(main_js, "w", encoding="utf-8") as f:
+            f.write(updated)
+
+marker = "/* hi0-hide-window-controls */"
+preload_js = "/opt/SiYuan/resources/app/electron-dist/preload.js"
+preload_hook = (
+    f"\n{marker}\n"
+    "try{window.addEventListener('DOMContentLoaded',()=>{const s=document.createElement('style');"
+    "s.textContent='#windowControls,.toolbar__window,#minWindow,#maxWindow,#restoreWindow,#closeWindow,#min,#close,.toolbar__window-drag{display:none!important;}';"
+    "(document.head||document.documentElement).appendChild(s);});}catch(e){}\n"
+)
+if os.path.isfile(preload_js) and not os.path.islink(preload_js):
+    with open(preload_js, "r", encoding="utf-8", errors="replace") as f:
+        pjs = f.read()
+    if marker not in pjs:
+        with open(preload_js, "w", encoding="utf-8") as f:
+            f.write(pjs + preload_hook)
+
+static_window_css = "/opt/SiYuan/resources/app/electron-dist/static/window.css"
+static_rule = f"\n{marker}\n#min,#close{{display:none!important;}}\n"
+if os.path.isfile(static_window_css) and not os.path.islink(static_window_css):
+    with open(static_window_css, "r", encoding="utf-8", errors="replace") as f:
+        css = f.read()
+    if marker not in css:
+        with open(static_window_css, "w", encoding="utf-8") as f:
+            f.write(css + static_rule)
+
+rule = (
+    f"\n{marker}\n"
+    "#windowControls,#toolbar #windowControls,.toolbar__window,#minWindow,#maxWindow,#restoreWindow,#closeWindow,.toolbar__window-drag{display:none!important;}\n"
+)
+style_tag = (
+    '<style id="hi0-hide-window-controls">'
+    "#windowControls,#toolbar #windowControls,.toolbar__window,#minWindow,#maxWindow,#restoreWindow,#closeWindow,.toolbar__window-drag{display:none!important;}"
+    "</style></head>"
+)
+for stage_dir in (
+    "/opt/SiYuan/resources/stage/build/app",
+    "/opt/SiYuan/resources/stage/build/desktop",
+):
+    if not os.path.isdir(stage_dir) or os.path.islink(stage_dir):
+        continue
+    for html_name in ("index.html", "window.html", "settings.html"):
+        html_path = os.path.join(stage_dir, html_name)
+        if not os.path.isfile(html_path) or os.path.islink(html_path):
+            continue
+        with open(html_path, "r", encoding="utf-8", errors="replace") as f:
+            html = f.read()
+        if "hi0-hide-window-controls" not in html and "</head>" in html:
+            with open(html_path, "w", encoding="utf-8") as f:
+                f.write(html.replace("</head>", style_tag, 1))
+    for fname in os.listdir(stage_dir):
+        if fname.startswith("base.") and fname.endswith(".css"):
+            css_path = os.path.join(stage_dir, fname)
+            if os.path.islink(css_path):
+                continue
+            with open(css_path, "r", encoding="utf-8", errors="replace") as f:
+                css = f.read()
+            if "#windowControls" not in css or marker not in css:
+                with open(css_path, "w", encoding="utf-8") as f:
+                    f.write(css + rule)
+PY
+}
+
+acquire_apt_lock() {
+  mkdir -p "$(dirname "$APT_LOCK")"
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$APT_LOCK"
+    flock 9
+  fi
+}
+
+# Handle --deb-url <https-url> [--sha256 <hex>] [--app <appId>]
+if [ "$1" = "--deb-url" ]; then
+  shift
+  deb_url="${1:-}"
+  if [ -z "$deb_url" ]; then
+    echo "Missing URL for --deb-url" >&2
+    exit 1
+  fi
+  shift
+  expected_sha=""
+  app_id=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --sha256)
+        expected_sha="${2:-}"
+        shift 2
+        ;;
+      --app)
+        app_id="${2:-}"
+        shift 2
+        ;;
+      *)
+        echo "Unknown option for --deb-url: $1" >&2
+        exit 1
+        ;;
+    esac
+  done
+  if [ -n "$app_id" ] && ! printf '%s' "$app_id" | grep -Eq '^[a-z0-9][a-z0-9._-]{0,63}$'; then
+    echo "Invalid --app id: $app_id" >&2
+    exit 1
+  fi
+  if [ -n "$expected_sha" ] && ! printf '%s' "$expected_sha" | grep -Eqi '^[0-9a-f]{64}$'; then
+    echo "Invalid --sha256 digest: $expected_sha" >&2
+    exit 1
+  fi
+
+  acquire_apt_lock
+
+  mkdir -p "$DEB_STAGE_PARENT"
+  deb_tmp_dir="$(mktemp -d "${DEB_STAGE_PARENT%/}/hi0-deb.XXXXXX")"
+  trap 'rm -rf "$deb_tmp_dir"' EXIT INT TERM
+  if [ "$(id -u)" -eq 0 ]; then
+    chown -h 0:0 "$deb_tmp_dir"
+  fi
+  chmod 0700 "$deb_tmp_dir"
+
+  deb_base="$(python3 - "$deb_url" "$app_id" <<'PY'
+import os, re, sys, urllib.parse
+url, app_id = sys.argv[1], sys.argv[2]
+parsed = urllib.parse.urlsplit(url)
+if parsed.scheme != "https" or not parsed.netloc:
+    sys.stderr.write(f"Artifact URL must use HTTPS: {url}\n")
+    sys.exit(1)
+base = os.path.basename(parsed.path or "")
+if not base.endswith(".deb") or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._+-]*\.deb$", base):
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", app_id or "store-app").strip("._-") or "store-app"
+    base = f"hi0-{slug}.deb"
+print(base)
+PY
+)"
+  staged_deb="$deb_tmp_dir/$deb_base"
+
+  python3 - "$deb_url" "$staged_deb" "$expected_sha" "$CATALOG_PATH" "${HI0_ALLOW_UNVERIFIED_DEB:-0}" <<'PY'
+import hashlib, json, os, sys, urllib.parse, urllib.request
+
+url, dst_path, expected_sha, catalog_path, allow_unverified = sys.argv[1:6]
+parsed = urllib.parse.urlsplit(url)
+if parsed.scheme != "https" or not parsed.netloc:
+    sys.stderr.write(f"Artifact URL must use HTTPS: {url}\n")
+    sys.exit(1)
+
+req = urllib.request.Request(url, headers={"User-Agent": "hi0-computer-installer/2.2"})
+h = hashlib.sha256()
+with urllib.request.urlopen(req, timeout=240) as resp, open(dst_path, "wb") as out:
+    while True:
+        chunk = resp.read(256 * 1024)
+        if not chunk:
+            break
+        out.write(chunk)
+        h.update(chunk)
+digest = h.hexdigest().lower()
+
+if expected_sha:
+    if digest != expected_sha.strip().lower():
+        sys.stderr.write(f"SHA-256 mismatch: expected {expected_sha}, got {digest}\n")
+        sys.exit(1)
+elif allow_unverified != "1":
+    allowed = set()
+    try:
+        with open(catalog_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for app in list(data.get("catalog") or []) + list(data.get("apps") or []):
+            sha = str(app.get("artifactSha256") or "").strip().lower()
+            if sha:
+                allowed.add(sha)
+            by_arch = app.get("artifactSha256ByArch")
+            if isinstance(by_arch, dict):
+                for arch_sha in by_arch.values():
+                    s = str(arch_sha or "").strip().lower()
+                    if s:
+                        allowed.add(s)
+    except Exception as err:
+        sys.stderr.write(f"Failed to read root app catalog for .deb verification: {err}\n")
+        sys.exit(1)
+    if digest not in allowed:
+        sys.stderr.write(f"Refusing unverified .deb (sha256={digest} not in root app-catalog.json)\n")
+        sys.exit(1)
+PY
+
+  if [ "$(id -u)" -eq 0 ]; then
+    chown -h 0:0 "$staged_deb"
+  fi
+  chmod 0600 "$staged_deb"
+
+  DEBIAN_FRONTEND=noninteractive apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    -o Dir::Cache::archives="$APPS_ROOT/apt-cache" \
+    "$staged_deb"
+  if [ "${HI0_SKIP_APT_LISTS_CLEAN:-0}" != "1" ]; then
+    rm -rf /var/lib/apt/lists/*
+  fi
+
+  save_verified_deb_safely "$staged_deb" "$deb_base"
+  if [ "$app_id" = "siyuan" ]; then
+    patch_siyuan_as_root
+  fi
+  record_apps_manifest deb "$deb_base"
+  exit 0
+fi
+
+# Handle --tarball-url <https-url> --app <appId> [--sha256 <hex>]
+if [ "$1" = "--tarball-url" ]; then
+  shift
+  tar_url="${1:-}"
+  if [ -z "$tar_url" ]; then
+    echo "Missing URL for --tarball-url" >&2
+    exit 1
+  fi
+  shift
+  expected_sha=""
+  app_id=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --sha256)
+        expected_sha="${2:-}"
+        shift 2
+        ;;
+      --app)
+        app_id="${2:-}"
+        shift 2
+        ;;
+      *)
+        echo "Unknown option for --tarball-url: $1" >&2
+        exit 1
+        ;;
+    esac
+  done
+  if [ -z "$app_id" ] || ! printf '%s' "$app_id" | grep -Eq '^[a-z0-9][a-z0-9._-]{0,63}$'; then
+    echo "Missing or invalid --app id for --tarball-url: $app_id" >&2
+    exit 1
+  fi
+  if [ -n "$expected_sha" ] && ! printf '%s' "$expected_sha" | grep -Eqi '^[0-9a-f]{64}$'; then
+    echo "Invalid --sha256 digest: $expected_sha" >&2
+    exit 1
+  fi
+
+  acquire_apt_lock
+
+  mkdir -p "$DEB_STAGE_PARENT"
+  tar_tmp_dir="$(mktemp -d "${DEB_STAGE_PARENT%/}/hi0-tar.XXXXXX")"
+  trap 'rm -rf "$tar_tmp_dir"' EXIT INT TERM
+  if [ "$(id -u)" -eq 0 ]; then
+    chown -h 0:0 "$tar_tmp_dir"
+  fi
+  chmod 0700 "$tar_tmp_dir"
+
+  python3 - "$tar_url" "$tar_tmp_dir" "$APPS_ROOT" "$OPT_LINK_DIR" "$app_id" "$expected_sha" "$CATALOG_PATH" "${HI0_ALLOW_UNVERIFIED_DEB:-0}" <<'PY'
+import hashlib, json, os, shutil, stat, sys, tarfile, urllib.parse, urllib.request
+
+url, tmp_dir, apps_root, opt_link_dir, app_id, expected_sha, catalog_path, allow_unverified = sys.argv[1:9]
+parsed = urllib.parse.urlsplit(url)
+if parsed.scheme != "https" or not parsed.netloc:
+    sys.stderr.write(f"Artifact URL must use HTTPS: {url}\n")
+    sys.exit(1)
+
+lower_url = url.lower()
+ext = ".tar.xz" if ".tar.xz" in lower_url else (".tar.bz2" if ".tar.bz2" in lower_url else ".tar.gz")
+archive_path = os.path.join(tmp_dir, f"{app_id}{ext}")
+
+req = urllib.request.Request(url, headers={"User-Agent": "hi0-computer-installer/2.2"})
+h = hashlib.sha256()
+with urllib.request.urlopen(req, timeout=240) as resp, open(archive_path, "wb") as out:
+    while True:
+        chunk = resp.read(256 * 1024)
+        if not chunk:
+            break
+        out.write(chunk)
+        h.update(chunk)
+digest = h.hexdigest().lower()
+
+if expected_sha:
+    if digest != expected_sha.strip().lower():
+        sys.stderr.write(f"SHA-256 mismatch: expected {expected_sha}, got {digest}\n")
+        sys.exit(1)
+elif allow_unverified != "1":
+    allowed = set()
+    try:
+        with open(catalog_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for app in list(data.get("catalog") or []) + list(data.get("apps") or []):
+            sha = str(app.get("artifactSha256") or "").strip().lower()
+            if sha:
+                allowed.add(sha)
+            by_arch = app.get("artifactSha256ByArch")
+            if isinstance(by_arch, dict):
+                for arch_sha in by_arch.values():
+                    s = str(arch_sha or "").strip().lower()
+                    if s:
+                        allowed.add(s)
+    except Exception as err:
+        sys.stderr.write(f"Failed to read root app catalog for tarball verification: {err}\n")
+        sys.exit(1)
+    if digest not in allowed:
+        sys.stderr.write(f"Refusing unverified tarball (sha256={digest} not in root app-catalog.json)\n")
+        sys.exit(1)
+
+opt_store = os.path.join(apps_root, "opt")
+if os.path.islink(apps_root) or os.path.islink(opt_store):
+    sys.stderr.write("Refusing symlinked apps opt root\n")
+    sys.exit(1)
+os.makedirs(opt_store, exist_ok=True)
+if os.geteuid() == 0:
+    os.lchown(opt_store, 0, 0)
+os.chmod(opt_store, 0o755)
+
+target_dir = os.path.join(opt_store, app_id)
+if os.path.islink(target_dir):
+    sys.stderr.write(f"Refusing symlinked target dir: {target_dir}\n")
+    sys.exit(1)
+
+staging_dir = os.path.join(opt_store, f".staging-{app_id}-{os.getpid()}")
+shutil.rmtree(staging_dir, ignore_errors=True)
+os.makedirs(staging_dir, mode=0o755, exist_ok=True)
+try:
+    real_staging = os.path.realpath(staging_dir)
+    with tarfile.open(archive_path, "r:*") as tf:
+        for member in tf.getmembers():
+            dest = os.path.realpath(os.path.join(real_staging, member.name))
+            if not dest.startswith(real_staging + os.sep) and dest != real_staging:
+                raise ValueError(f"Unsafe tarball member path: {member.name}")
+            if member.issym() or member.islnk():
+                link_base = os.path.dirname(dest) if member.issym() else real_staging
+                link_target = os.path.realpath(os.path.join(link_base, member.linkname))
+                if not link_target.startswith(real_staging + os.sep) and link_target != real_staging:
+                    raise ValueError(f"Unsafe tarball link target: {member.name} -> {member.linkname}")
+            elif member.isdev() or member.isfifo():
+                raise ValueError(f"Unsupported special tarball member: {member.name}")
+        try:
+            tf.extractall(staging_dir, filter="data")
+        except TypeError:
+            tf.extractall(staging_dir)
+
+    entries = [e for e in os.listdir(staging_dir) if not e.startswith(".")]
+    src_root = staging_dir
+    if len(entries) == 1 and os.path.isdir(os.path.join(staging_dir, entries[0])) and not os.path.islink(os.path.join(staging_dir, entries[0])):
+        src_root = os.path.join(staging_dir, entries[0])
+
+    if os.geteuid() == 0:
+        for root, dirs, files in os.walk(src_root, followlinks=False):
+            os.lchown(root, 0, 0)
+            for name in dirs:
+                os.lchown(os.path.join(root, name), 0, 0)
+            for name in files:
+                os.lchown(os.path.join(root, name), 0, 0)
+
+    if os.path.exists(target_dir):
+        shutil.rmtree(target_dir)
+    shutil.move(src_root, target_dir)
+finally:
+    shutil.rmtree(staging_dir, ignore_errors=True)
+
+opt_link = os.path.join(opt_link_dir, app_id)
+if os.path.lexists(opt_link):
+    if os.path.islink(opt_link):
+        os.unlink(opt_link)
+    else:
+        sys.stderr.write(f"Refusing to overwrite non-symlink path: {opt_link}\n")
+        sys.exit(1)
+os.symlink(target_dir, opt_link)
+print(json.dumps({"ok": True, "app": app_id, "dir": target_dir, "sha256": digest}))
+PY
+  exit 0
+fi
+
 is_deb=0
 deb_abs=""
 deb_base=""
@@ -179,25 +684,21 @@ if [ "$is_deb" -eq 0 ]; then
   done
 fi
 
-mkdir -p "$(dirname "$APT_LOCK")"
-if command -v flock >/dev/null 2>&1; then
-  exec 9>"$APT_LOCK"
-  flock 9
-fi
+acquire_apt_lock
 
 if [ "$is_deb" -eq 1 ]; then
   mkdir -p "$DEB_STAGE_PARENT"
   deb_tmp_dir="$(mktemp -d "${DEB_STAGE_PARENT%/}/hi0-deb.XXXXXX")"
   trap 'rm -rf "$deb_tmp_dir"' EXIT INT TERM
   if [ "$(id -u)" -eq 0 ]; then
-    chown 0:0 "$deb_tmp_dir"
+    chown -h 0:0 "$deb_tmp_dir"
   fi
   chmod 0700 "$deb_tmp_dir"
 
   staged_deb="$deb_tmp_dir/$deb_base"
   cp -f -- "$deb_abs" "$staged_deb"
   if [ "$(id -u)" -eq 0 ]; then
-    chown 0:0 "$staged_deb"
+    chown -h 0:0 "$staged_deb"
   fi
   chmod 0600 "$staged_deb"
 
@@ -250,13 +751,7 @@ PY
     rm -rf /var/lib/apt/lists/*
   fi
 
-  saved_deb="$APPS_ROOT/user/debs/$deb_base"
-  cp -f -- "$staged_deb" "$saved_deb"
-  if [ "$(id -u)" -eq 0 ]; then
-    chown guiuser:root "$saved_deb" 2>/dev/null || true
-  fi
-  chmod 0644 "$saved_deb" || true
-
+  save_verified_deb_safely "$staged_deb" "$deb_base"
   record_apps_manifest deb "$deb_base"
   exit 0
 fi
@@ -269,7 +764,7 @@ if [ "${HI0_SKIP_APT_LISTS_CLEAN:-0}" != "1" ]; then
   rm -rf /var/lib/apt/lists/*
 fi
 for pkg in "$@"; do
-  touch "$APPS_ROOT/.installed-$pkg"
+  write_installed_marker "$pkg"
 done
 
 record_apps_manifest pkg "$@"

@@ -22,8 +22,8 @@ export HISTFILE="$HI0_USER_APPS_DIR/dotfiles/bash_history"
 export HISTSIZE=10000
 export HISTFILESIZE=20000
 
-# Group-friendly umask so guiuser (desktop/VS Code) & shelluser (MCP shell_exec) share CLI auth seamlessly
-umask 0002
+# Private-group umask for unified unprivileged guiuser (UID 1000, GID 1000)
+umask 0022
 
 # Automatically wire host Docker relay socket when enabled by Hi0 Hub
 if [ -S /run/hi0-docker/docker.sock ] && [ -z "${DOCKER_HOST:-}" ]; then

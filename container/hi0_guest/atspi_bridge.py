@@ -39,7 +39,6 @@ _ATSPI_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"fileroller", "archivemanager"}),
     frozenset({"papers", "evince", "documentviewer"}),
     frozenset({"eog", "eyeofgnome", "imageviewer"}),
-    frozenset({"nautilus", "files"}),
     frozenset({"xournalpp", "xournal"}),
     frozenset({"thunderbird", "thunderbirdesr"}),
     frozenset({"zotero", "zoterobin"}),

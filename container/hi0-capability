@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Hi0 On-Demand Capability Pack root helper.
 
-Validated entrypoint invoked by guiuser via sudoers:
-  sudo /usr/local/sbin/hi0-capability install <pack-id>
-  sudo /usr/local/sbin/hi0-capability uninstall <pack-id>
-  sudo /usr/local/sbin/hi0-capability replay
+Validated root-only entrypoint invoked by Host Hub via root exec (never via in-container sudo):
+  /usr/local/sbin/hi0-capability install <pack-id>
+  /usr/local/sbin/hi0-capability uninstall <pack-id>
+  /usr/local/sbin/hi0-capability replay
 
-Never touches /workspace or user config/data directories.
+Never touches /workspace or follows symlinks into user directories.
 """
 
 from __future__ import annotations
@@ -16,17 +16,19 @@ import fnmatch
 import json
 import os
 import pwd
-import grp
 import re
+import secrets
+import stat
 import subprocess
 import sys
-import tempfile
 
 REGISTRY_PATH = os.environ.get("HI0_CAPABILITY_REGISTRY", "/usr/local/lib/hi0/capability-packs.json")
 STATE_PATH = os.environ.get("HI0_CAPABILITY_STATE", "/opt/hi0-apps/capabilities.json")
 LOCK_PATH = os.environ.get("HI0_APT_LOCK", "/run/hi0-apt.lock")
 DPKG_EXCLUDE_PATH = os.environ.get("HI0_DPKG_EXCLUDE_FILE", "/etc/dpkg/dpkg.cfg.d/hi0-wland")
 APT_CACHE_DIR = os.environ.get("HI0_APT_CACHE_DIR", "/opt/hi0-apps/apt-cache")
+GUI_HOME_DIR = os.environ.get("HI0_GUI_HOME", "/home/guiuser")
+BREEZE_ICONS_DIR = os.environ.get("HI0_BREEZE_ICONS_DIR", "/usr/share/icons/breeze")
 
 PACK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 PKG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{0,63}$")
@@ -44,7 +46,7 @@ def load_registry() -> dict[str, dict]:
 
 
 def load_state() -> dict:
-    if not os.path.isfile(STATE_PATH):
+    if os.path.islink(STATE_PATH) or not os.path.isfile(STATE_PATH):
         return {"version": 1, "enabled": []}
     try:
         with open(STATE_PATH, "r", encoding="utf-8") as f:
@@ -54,7 +56,6 @@ def load_state() -> dict:
             for x in (data.get("enabled") or [])
             if isinstance(x, str) and PACK_ID_RE.match(x.strip())
         ]
-        # Deduplicate preserving order
         dedup: list[str] = []
         seen: set[str] = set()
         for item in enabled:
@@ -67,27 +68,46 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    parent = os.path.dirname(STATE_PATH)
+    parent = os.path.dirname(STATE_PATH) or "."
+    base_name = os.path.basename(STATE_PATH)
+    if os.path.islink(parent):
+        raise PermissionError(f"Refusing symlinked capability state directory: {parent}")
     os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".cap-", suffix=".json", dir=parent)
+    dir_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+    dir_fd = os.open(parent, dir_flags)
+    tmp_name = f".cap-{os.getpid()}-{secrets.token_hex(6)}.json"
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2, ensure_ascii=False)
-            f.write("\n")
-        os.chmod(tmp_path, 0o644)
         try:
-            uid = pwd.getpwnam("guiuser").pw_uid
-            gid = grp.getgrnam("hi0ws").gr_gid
-            os.chown(tmp_path, uid, gid)
-        except (KeyError, OSError):
+            st_dest = os.lstat(base_name, dir_fd=dir_fd)
+            if not stat.S_ISREG(st_dest.st_mode):
+                raise PermissionError(f"Refusing non-regular capability state file: {STATE_PATH}")
+        except FileNotFoundError:
             pass
-        os.replace(tmp_path, STATE_PATH)
-    except Exception:
+        tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        tmp_fd = os.open(tmp_name, tmp_flags, 0o644, dir_fd=dir_fd)
         try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+                json.dump(state, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+                f.flush()
+                if os.geteuid() == 0:
+                    os.fchown(f.fileno(), 0, 0)
+                os.fchmod(f.fileno(), 0o644)
+            try:
+                st_dest = os.lstat(base_name, dir_fd=dir_fd)
+                if not stat.S_ISREG(st_dest.st_mode):
+                    raise PermissionError(f"Refusing symlinked capability state file on replace: {STATE_PATH}")
+            except FileNotFoundError:
+                pass
+            os.replace(tmp_name, base_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except Exception:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(dir_fd)
 
 
 def update_dpkg_excludes(patterns: list[str], *, remove: bool) -> bool:
@@ -154,23 +174,76 @@ def run_apt(args: list[str]) -> None:
         raise RuntimeError(f"apt-get failed ({res.returncode}): {detail}")
 
 
+def _update_user_qtct_icon_theme_safely(home_dir: str, qtct: str) -> bool:
+    """Update qt5ct/qt6ct icon_theme atomically using O_NOFOLLOW at every path component."""
+    dir_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+    open_fds: list[int] = []
+    try:
+        if os.path.islink(home_dir):
+            return False
+        cur_fd = os.open(home_dir, dir_flags)
+        open_fds.append(cur_fd)
+        for segment in (".config", qtct):
+            next_fd = os.open(segment, dir_flags, dir_fd=cur_fd)
+            open_fds.append(next_fd)
+            cur_fd = next_fd
+
+        conf_name = f"{qtct}.conf"
+        st_conf = os.lstat(conf_name, dir_fd=cur_fd)
+        if not stat.S_ISREG(st_conf.st_mode):
+            return False
+
+        read_fd = os.open(conf_name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=cur_fd)
+        with os.fdopen(read_fd, "r", encoding="utf-8") as f:
+            text = f.read()
+
+        updated = re.sub(r"(?m)^icon_theme=.*$", "icon_theme=breeze", text)
+        if updated == text:
+            return False
+
+        tmp_name = f".{conf_name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+        tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        tmp_fd = os.open(tmp_name, tmp_flags, 0o644, dir_fd=cur_fd)
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+                f.write(updated)
+                f.flush()
+                os.fchmod(f.fileno(), 0o644)
+                if os.geteuid() == 0:
+                    try:
+                        pw = pwd.getpwnam("guiuser")
+                        os.fchown(f.fileno(), pw.pw_uid, pw.pw_gid)
+                    except (KeyError, OSError):
+                        pass
+            st_recheck = os.lstat(conf_name, dir_fd=cur_fd)
+            if not stat.S_ISREG(st_recheck.st_mode):
+                os.unlink(tmp_name, dir_fd=cur_fd)
+                return False
+            os.replace(tmp_name, conf_name, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
+            return True
+        except Exception:
+            try:
+                os.unlink(tmp_name, dir_fd=cur_fd)
+            except OSError:
+                pass
+            return False
+    except OSError:
+        return False
+    finally:
+        for fd in reversed(open_fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def post_install_hook(hook: str) -> None:
     if hook == "refresh-fonts-and-icons":
         subprocess.run(["fc-cache", "-f"], check=False, capture_output=True)
         # Update qt5ct / qt6ct icon_theme to breeze when breeze-icon-theme is installed
-        if os.path.isdir("/usr/share/icons/breeze"):
+        if os.path.isdir(BREEZE_ICONS_DIR):
             for qtct in ("qt5ct", "qt6ct"):
-                conf = f"/home/guiuser/.config/{qtct}/{qtct}.conf"
-                if os.path.isfile(conf):
-                    try:
-                        with open(conf, "r", encoding="utf-8") as f:
-                            text = f.read()
-                        updated = re.sub(r"(?m)^icon_theme=.*$", "icon_theme=breeze", text)
-                        if updated != text:
-                            with open(conf, "w", encoding="utf-8") as f:
-                                f.write(updated)
-                    except OSError:
-                        pass
+                _update_user_qtct_icon_theme_safely(GUI_HOME_DIR, qtct)
 
 
 def install_pack(pack_id: str, registry: dict[str, dict]) -> dict:

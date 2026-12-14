@@ -1,4 +1,4 @@
-# Hi0 App Runtime V1 — Multi-Arch (arm64 / amd64) Debian Trixie + wlandr + Chromium + Foot
+# Hi0 App Runtime V1 — Multi-Arch (arm64 / amd64) Debian Trixie + wlandr + Foot
 FROM docker.io/library/debian:trixie-slim
 
 ARG TARGETARCH
@@ -14,8 +14,6 @@ RUN set -eu; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     if [ "$arch" = "amd64" ] || [ "$arch" = "x86_64" ]; then \
       printf '%s\n' \
-        'path-exclude /usr/lib/chromium/libVkLayer_khronos_validation.so*' \
-        'path-exclude /usr/lib/chromium/libVkICD_mock_icd.so*' \
         'path-exclude /usr/share/icons/Adwaita/cursors/*' \
         > /etc/dpkg/dpkg.cfg.d/hi0-wland; \
     fi
@@ -38,9 +36,7 @@ RUN set -eu; \
     unzip \
     xdg-utils \
     desktop-file-utils \
-    chromium \
     foot \
-    nautilus \
     eog \
     gnome-text-editor \
     papers \
@@ -54,13 +50,9 @@ RUN set -eu; \
     procps \
     iproute2 \
     iptables \
-    sudo \
     python3 \
     python3-openpyxl \
     $gpu_pkgs \
- && if apt-cache show xwayland-satellite >/dev/null 2>&1; then \
-      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xwayland-satellite; \
-    fi \
  && apt-get clean \
  && rm -rf /var/lib/apt/lists/*
 
@@ -84,36 +76,29 @@ RUN set -eu; \
 COPY configs/wsl.conf /etc/wsl.conf
 RUN chmod 0644 /etc/wsl.conf
 
-# Dual non-root UIDs: guiuser (1000) for GUI/wlandr/browser, shelluser (1001) for isolated shell_exec
-RUN groupadd --gid 2000 hi0ws \
- && useradd --uid 1000 --gid 2000 --create-home --shell /bin/bash guiuser \
- && useradd --uid 1001 --gid 2000 --create-home --shell /bin/bash shelluser \
+# Unified non-root user: guiuser (UID 1000, private primary group guiuser GID 1000, umask 0022).
+# Privileged operations are invoked strictly by Host Hub via root exec (zero in-container privilege escalation).
+RUN groupadd --gid 1000 guiuser \
+ && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash guiuser \
  && for g in video render; do \
       if getent group "$g" >/dev/null 2>&1; then \
         usermod -aG "$g" guiuser || true; \
-        usermod -aG "$g" shelluser || true; \
       fi; \
     done \
- && mkdir -p /run/hi0-gui /var/lib/hi0-browser-profile /opt/hi0-apps /opt/hi0-apps/apt-cache/partial /workspace/input /workspace/downloads /workspace/out /usr/local/lib/hi0 \
- && chown -R guiuser:hi0ws /run/hi0-gui /var/lib/hi0-browser-profile /opt/hi0-apps \
+ && mkdir -p /run/hi0-gui /var/lib/hi0-browser-profile /opt/hi0-apps/apt-cache/partial /opt/hi0-apps/opt /opt/hi0-apps/user/debs /workspace/input /workspace/downloads /workspace/out /usr/local/lib/hi0 \
+ && chown -R guiuser:guiuser /run/hi0-gui /var/lib/hi0-browser-profile \
  && chmod 0700 /run/hi0-gui /var/lib/hi0-browser-profile \
- && chown -R guiuser:hi0ws /workspace \
- && chmod 0755 /workspace /workspace/input \
- && chmod 0775 /workspace/downloads /workspace/out
+ && chown root:root /opt/hi0-apps /opt/hi0-apps/apt-cache /opt/hi0-apps/apt-cache/partial /opt/hi0-apps/opt /opt/hi0-apps/user /opt/hi0-apps/user/debs \
+ && chmod 0755 /opt/hi0-apps /opt/hi0-apps/apt-cache /opt/hi0-apps/apt-cache/partial /opt/hi0-apps/opt /opt/hi0-apps/user /opt/hi0-apps/user/debs \
+ && chown -R guiuser:guiuser /workspace \
+ && chmod 0755 /workspace /workspace/input /workspace/downloads /workspace/out
 
-# Validated on-demand app & package installer (single/batch APT packages + local .deb files) with persistent cache
+# Root-only privileged helpers invoked by Host Hub via root exec
 COPY hi0-install-app /usr/local/sbin/hi0-install-app
-RUN chmod 0755 /usr/local/sbin/hi0-install-app \
- && echo "guiuser ALL=(root) NOPASSWD: /usr/local/sbin/hi0-install-app *" > /etc/sudoers.d/hi0-apps \
- && chmod 0440 /etc/sudoers.d/hi0-apps
-
-# Safe app uninstaller: removes ONLY program binary/package or /opt/<appId>, NEVER /workspace or user config/data
 COPY hi0-uninstall-app /usr/local/sbin/hi0-uninstall-app
 COPY hi0-capability /usr/local/sbin/hi0-capability
-RUN chmod 0755 /usr/local/sbin/hi0-uninstall-app /usr/local/sbin/hi0-capability \
- && echo "guiuser ALL=(root) NOPASSWD: /usr/local/sbin/hi0-uninstall-app *" >> /etc/sudoers.d/hi0-apps \
- && echo "guiuser ALL=(root) NOPASSWD: /usr/local/sbin/hi0-capability *" >> /etc/sudoers.d/hi0-apps \
- && chmod 0440 /etc/sudoers.d/hi0-apps
+RUN chown root:root /usr/local/sbin/hi0-install-app /usr/local/sbin/hi0-uninstall-app /usr/local/sbin/hi0-capability \
+ && chmod 0755 /usr/local/sbin/hi0-install-app /usr/local/sbin/hi0-uninstall-app /usr/local/sbin/hi0-capability
 
 # AT-SPI2 GObject bindings + SVG icon loader + XDG portal + dummy audio sink + modern UI typography
 RUN apt-get update \
@@ -151,8 +136,6 @@ COPY configs/gtk.css /etc/gtk-3.0/gtk.css
 COPY configs/gtk.css /home/guiuser/.config/gtk-3.0/gtk.css
 COPY configs/gtk-4.0.css /etc/gtk-4.0/gtk.css
 COPY configs/gtk-4.0.css /home/guiuser/.config/gtk-4.0/gtk.css
-COPY configs/pcmanfm.conf /etc/xdg/pcmanfm/default/pcmanfm.conf
-COPY configs/pcmanfm.conf /home/guiuser/.config/pcmanfm/default/pcmanfm.conf
 COPY configs/mimeapps.list /etc/xdg/mimeapps.list
 COPY configs/mimeapps.list /home/guiuser/.config/mimeapps.list
 COPY configs/hi0-app-installer.desktop /usr/share/applications/hi0-app-installer.desktop
@@ -165,24 +148,21 @@ RUN printf '%s\n' \
     'file:///workspace/downloads Downloads' \
     'file:///workspace/out Outputs' \
     > /home/guiuser/.config/gtk-3.0/bookmarks \
- && chown -R guiuser:hi0ws /home/guiuser/.config \
+ && chown -R guiuser:guiuser /home/guiuser/.config \
  && chmod 0644 \
     /etc/xdg/foot/foot.ini \
     /etc/gtk-3.0/settings.ini \
     /etc/gtk-3.0/gtk.css \
     /etc/gtk-4.0/settings.ini \
     /etc/gtk-4.0/gtk.css \
-    /etc/xdg/pcmanfm/default/pcmanfm.conf \
     /home/guiuser/.config/foot/foot.ini \
     /home/guiuser/.config/gtk-3.0/settings.ini \
     /home/guiuser/.config/gtk-3.0/gtk.css \
     /home/guiuser/.config/gtk-4.0/settings.ini \
-    /home/guiuser/.config/gtk-4.0/gtk.css \
-    /home/guiuser/.config/pcmanfm/default/pcmanfm.conf
+    /home/guiuser/.config/gtk-4.0/gtk.css
 
 COPY app-catalog.json /usr/local/lib/hi0/app-catalog.json
 COPY capability-packs.json /usr/local/lib/hi0/capability-packs.json
-COPY canvas.html /usr/local/lib/hi0/canvas.html
 COPY configs/gtk-4.0-light.css /usr/local/lib/hi0/themes/gtk-4.0-light.css
 COPY configs/gtk-4.0-dark.css /usr/local/lib/hi0/themes/gtk-4.0-dark.css
 COPY configs/gtk-light.css /usr/local/lib/hi0/themes/gtk-light.css
@@ -197,8 +177,6 @@ COPY hi0_guest /usr/local/lib/hi0/hi0_guest
 COPY hi0_docker_proxy.py /usr/local/lib/hi0/hi0_docker_proxy.py
 COPY hi0_hostfs_fuse.py /usr/local/lib/hi0/hi0_hostfs_fuse.py
 COPY hi0_app.py /usr/local/bin/hi0-app
-COPY git-credential-hi0 /usr/local/bin/git-credential-hi0
-RUN chmod 755 /usr/local/bin/git-credential-hi0
 COPY firewall.sh /usr/local/bin/hi0-firewall.sh
 COPY entrypoint.sh /usr/local/bin/hi0-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/hi0-entrypoint.sh /usr/local/bin/hi0-firewall.sh /usr/local/bin/hi0-app /usr/local/lib/hi0/hi0_docker_proxy.py /usr/local/lib/hi0/hi0_hostfs_fuse.py

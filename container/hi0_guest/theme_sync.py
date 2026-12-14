@@ -7,11 +7,9 @@ import os
 import re
 import shutil
 import subprocess
-import threading
 import time
 
 from . import launcher_attr, set_launcher_attr
-from .cdp_bridge import CdpPipeClient
 
 DEFAULT_THEMES_DIR = "/usr/local/lib/hi0/themes"
 LOCAL_THEMES_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "configs")
@@ -42,74 +40,6 @@ def _update_gtk_ini_dark(path: str, prefer_dark: bool) -> None:
         out_lines.append(f"gtk-application-prefer-dark-theme={val}")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(out_lines) + "\n")
-
-
-def _apply_chromium_color_scheme_to_target(target_id: str, mode: str | None = None) -> bool:
-    """Apply prefers-color-scheme to a specific Chromium page/app target via CDP."""
-    cdp_client = launcher_attr("CDP_CLIENT", None)
-    cur_theme = launcher_attr("CURRENT_THEME", "dark")
-    if not target_id or cdp_client is None or cdp_client._closed:
-        return False
-    resolved = mode if mode in ("light", "dark") else (cur_theme if cur_theme in ("light", "dark") else "dark")
-    try:
-        cdp_client.call(
-            "Emulation.setEmulatedMedia",
-            {"features": [{"name": "prefers-color-scheme", "value": resolved}]},
-            target_id=target_id,
-            timeout=2.5,
-        )
-        return True
-    except Exception:
-        return False
-
-
-def _sync_chromium_color_scheme_async(mode: str | None = None) -> None:
-    """Sync newly created Chromium/PWA targets shortly after launch without blocking callers."""
-    cdp_client = launcher_attr("CDP_CLIENT", None)
-    if not isinstance(cdp_client, CdpPipeClient) or cdp_client._closed:
-        return
-    proc_lock = launcher_attr("PROC_LOCK", None)
-    processes = launcher_attr("PROCESSES", {})
-    if proc_lock is not None:
-        with proc_lock:
-            proc = processes.get("chromium")
-    else:
-        proc = processes.get("chromium")
-    if not isinstance(subprocess.Popen, type) or not isinstance(proc, subprocess.Popen) or proc.poll() is not None:
-        return
-    resolved = mode if mode in ("light", "dark") else launcher_attr("CURRENT_THEME", "dark")
-
-    def _worker() -> None:
-        for delay in (0.45, 1.2):
-            time.sleep(delay)
-            cur_client = launcher_attr("CDP_CLIENT", None)
-            if cur_client is None or cur_client._closed:
-                return
-            cur_theme = launcher_attr("CURRENT_THEME", "dark")
-            _sync_chromium_color_scheme(resolved if resolved in ("light", "dark") else cur_theme)
-
-    threading.Thread(target=_worker, daemon=True, name="hi0-cdp-theme-sync").start()
-
-
-def _sync_chromium_color_scheme(mode: str) -> int:
-    """Apply prefers-color-scheme live to all open Chromium page targets via CDP."""
-    cdp_client = launcher_attr("CDP_CLIENT", None)
-    if cdp_client is None or cdp_client._closed:
-        return 0
-    applied = 0
-    try:
-        targets = cdp_client.get_targets()
-        for t in targets:
-            tid = t.get("targetId")
-            if not isinstance(tid, str) or not tid:
-                continue
-            if t.get("type") not in ("page", "app"):
-                continue
-            if _apply_chromium_color_scheme_to_target(tid, mode):
-                applied += 1
-    except Exception:
-        pass
-    return applied
 
 
 def _resolve_theme_asset(filename: str) -> str | None:
@@ -373,8 +303,9 @@ def _sync_obsidian_config(
 
 
 def _patch_siyuan_native_frame() -> None:
+    """Best-effort native frame patch when files are writable (root install handles privileged patching without sudo)."""
     main_js = "/opt/SiYuan/resources/app/electron-dist/main.js"
-    if os.path.isfile(main_js):
+    if os.path.isfile(main_js) and not os.path.islink(main_js):
         try:
             with open(main_js, "r", encoding="utf-8", errors="replace") as f:
                 content = f.read()
@@ -384,19 +315,9 @@ def _patch_siyuan_native_frame() -> None:
             updated = re.sub(r"frame: true,\n(?!\s*autoHideMenuBar)", "frame: true, autoHideMenuBar: true,\n", updated)
             updated = updated.replace('titleBarStyle: "hidden",', 'titleBarStyle: "default",')
             if updated != content:
-                try:
-                    with open(main_js, "w", encoding="utf-8") as f:
-                        f.write(updated)
-                except PermissionError:
-                    subprocess.run(
-                        ["sudo", "tee", main_js],
-                        input=updated,
-                        text=True,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=10,
-                    )
-        except Exception:
+                with open(main_js, "w", encoding="utf-8") as f:
+                    f.write(updated)
+        except OSError:
             pass
 
     marker = "/* hi0-hide-window-controls */"
@@ -407,48 +328,26 @@ def _patch_siyuan_native_frame() -> None:
         "s.textContent='#windowControls,.toolbar__window,#minWindow,#maxWindow,#restoreWindow,#closeWindow,#min,#close,.toolbar__window-drag{display:none!important;}';"
         "(document.head||document.documentElement).appendChild(s);});}catch(e){}\n"
     )
-    if os.path.isfile(preload_js):
+    if os.path.isfile(preload_js) and not os.path.islink(preload_js):
         try:
             with open(preload_js, "r", encoding="utf-8", errors="replace") as f:
                 pjs = f.read()
             if marker not in pjs:
-                new_pjs = pjs + preload_hook
-                try:
-                    with open(preload_js, "w", encoding="utf-8") as f:
-                        f.write(new_pjs)
-                except PermissionError:
-                    subprocess.run(
-                        ["sudo", "tee", preload_js],
-                        input=new_pjs,
-                        text=True,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=10,
-                    )
-        except Exception:
+                with open(preload_js, "w", encoding="utf-8") as f:
+                    f.write(pjs + preload_hook)
+        except OSError:
             pass
 
     static_window_css = "/opt/SiYuan/resources/app/electron-dist/static/window.css"
     static_rule = f"\n{marker}\n#min,#close{{display:none!important;}}\n"
-    if os.path.isfile(static_window_css):
+    if os.path.isfile(static_window_css) and not os.path.islink(static_window_css):
         try:
             with open(static_window_css, "r", encoding="utf-8", errors="replace") as f:
                 css = f.read()
             if marker not in css:
-                new_css = css + static_rule
-                try:
-                    with open(static_window_css, "w", encoding="utf-8") as f:
-                        f.write(new_css)
-                except PermissionError:
-                    subprocess.run(
-                        ["sudo", "tee", static_window_css],
-                        input=new_css,
-                        text=True,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=10,
-                    )
-        except Exception:
+                with open(static_window_css, "w", encoding="utf-8") as f:
+                    f.write(css + static_rule)
+        except OSError:
             pass
 
     rule = (
@@ -464,49 +363,29 @@ def _patch_siyuan_native_frame() -> None:
         "/opt/SiYuan/resources/stage/build/app",
         "/opt/SiYuan/resources/stage/build/desktop",
     ):
-        if not os.path.isdir(stage_dir):
+        if not os.path.isdir(stage_dir) or os.path.islink(stage_dir):
             continue
         try:
             for html_name in ("index.html", "window.html", "settings.html"):
                 html_path = os.path.join(stage_dir, html_name)
-                if not os.path.isfile(html_path):
+                if not os.path.isfile(html_path) or os.path.islink(html_path):
                     continue
                 with open(html_path, "r", encoding="utf-8", errors="replace") as f:
                     html = f.read()
                 if "hi0-hide-window-controls" not in html and "</head>" in html:
-                    new_html = html.replace("</head>", style_tag, 1)
-                    try:
-                        with open(html_path, "w", encoding="utf-8") as f:
-                            f.write(new_html)
-                    except PermissionError:
-                        subprocess.run(
-                            ["sudo", "tee", html_path],
-                            input=new_html,
-                            text=True,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=10,
-                        )
+                    with open(html_path, "w", encoding="utf-8") as f:
+                        f.write(html.replace("</head>", style_tag, 1))
             for fname in os.listdir(stage_dir):
                 if fname.startswith("base.") and fname.endswith(".css"):
                     css_path = os.path.join(stage_dir, fname)
+                    if os.path.islink(css_path):
+                        continue
                     with open(css_path, "r", encoding="utf-8", errors="replace") as f:
                         css = f.read()
                     if "#windowControls" not in css or marker not in css:
-                        new_css = css + rule
-                        try:
-                            with open(css_path, "w", encoding="utf-8") as f:
-                                f.write(new_css)
-                        except PermissionError:
-                            subprocess.run(
-                                ["sudo", "tee", css_path],
-                                input=new_css,
-                                text=True,
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                timeout=10,
-                            )
-        except Exception:
+                        with open(css_path, "w", encoding="utf-8") as f:
+                            f.write(css + rule)
+        except OSError:
             pass
 
 
@@ -663,7 +542,6 @@ def _sync_app_themes_and_profiles(mode: str, home_dir: str, updated_files: list[
             data.setdefault("window.menuBarVisibility", "toggle")
         data.setdefault("workbench.startupEditor", "none")
         data.setdefault("workbench.secondarySideBar.defaultVisibility", "hidden")
-        data.setdefault("security.workspace.trust.enabled", False)
         data["workbench.colorTheme"] = "Default Dark Modern" if is_dark else "Default Light Modern"
         with open(vscode_settings, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
@@ -765,7 +643,7 @@ def _sync_app_themes_and_profiles(mode: str, home_dir: str, updated_files: list[
 
 
 def apply_theme(mode: str) -> dict:
-    """Sync host Light/Dark mode into GTK3, GTK4, Qt5/Qt6, Foot PTY terminal, gsettings, live Chromium CDP pages, and adapted apps."""
+    """Sync host Light/Dark mode into GTK3, GTK4, Qt5/Qt6, Foot PTY terminal, gsettings, and adapted apps."""
     normalized = "light" if str(mode).strip().lower() == "light" else "dark"
     prefer_dark = normalized == "dark"
     set_launcher_attr("CURRENT_THEME", normalized)
@@ -842,13 +720,12 @@ def apply_theme(mode: str) -> dict:
             gsettings_ok = proc.returncode == 0
         except Exception:
             gsettings_ok = False
-    cdp_pages_synced = _sync_chromium_color_scheme(normalized)
     return {
         "ok": True,
         "theme": normalized,
         "gsettingsSynced": gsettings_ok,
         "footSignaled": foot_signaled,
         "footPtysSynced": foot_ptys_synced,
-        "cdpPagesSynced": cdp_pages_synced,
+        "cdpPagesSynced": 0,
         "updatedFiles": updated_files,
     }
