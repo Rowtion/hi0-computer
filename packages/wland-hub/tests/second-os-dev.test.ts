@@ -811,11 +811,19 @@ test('DockerRequestPathRewriter rewrites POST /containers/create after GET /_pin
   assert.ok(outStr.includes('/Users/alice/code/my-app:/app'));
   assert.ok(outStr.includes('/Users/alice/Hi0/cache:/cache'));
 
-  // 3. Upgrade hijack request enters passthrough cleanly without buffering
-  const upgradeReq = Buffer.from(
-    'POST /v1.45/containers/abc/attach HTTP/1.1\r\nHost: docker\r\nUpgrade: tcp\r\nConnection: Upgrade\r\n\r\nRAW_STDIN',
+  // 3. Upgrade hijack request enters passthrough ONLY after upstream confirms HTTP/1.1 101 (P0-2a)
+  const upgradeHead = Buffer.from(
+    'POST /v1.45/containers/abc/attach HTTP/1.1\r\nHost: docker\r\nUpgrade: tcp\r\nConnection: Upgrade\r\n\r\n',
     'latin1',
   );
-  const upOut = rewriter.push(upgradeReq);
-  assert.equal(upOut?.toString('latin1'), upgradeReq.toString('latin1'));
+  const upOut = rewriter.push(upgradeHead);
+  assert.equal(upOut?.toString('latin1'), upgradeHead.toString('latin1'));
+  assert.equal(rewriter.getMode(), 'awaiting_upgrade_101');
+  assert.equal(
+    rewriter.inspectUpstreamResponse(Buffer.from('HTTP/1.1 101 UPGRADED\r\n\r\n', 'latin1')),
+    'passthrough',
+  );
+  assert.equal(rewriter.getMode(), 'passthrough');
+  const rawStdin = Buffer.from('RAW_STDIN', 'latin1');
+  assert.equal(rewriter.push(rawStdin)?.toString('latin1'), 'RAW_STDIN');
 });

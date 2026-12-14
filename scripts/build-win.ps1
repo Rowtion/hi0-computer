@@ -96,6 +96,8 @@ try {
 
   pnpm --filter @hi0/mcp-server --prod --legacy --config.node-linker=hoisted deploy $McpDest | Out-Null
   Copy-Item -Recurse -Force (Join-Path $RootDir 'packages\mcp-server\dist') (Join-Path $McpDest 'dist')
+  # Strip pnpm package-manager metadata (.modules.yaml embeds builder machine's local storeDir path)
+  Get-ChildItem -Path $RuntimeDir -Filter '.modules.yaml' -Recurse -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 } finally {
   Pop-Location
 }
@@ -109,7 +111,17 @@ if (Test-Path $SkillsSource) {
 }
 $PluginsSource = Join-Path $RootDir 'plugins'
 if (Test-Path $PluginsSource) {
-  Copy-Item -Recurse -Force $PluginsSource (Join-Path $RuntimeDir 'plugins')
+  $PluginsDest = Join-Path $RuntimeDir 'plugins'
+  Copy-Item -Recurse -Force $PluginsSource $PluginsDest
+  # Activate Windows-native MCP plugin manifests so Windows bundles have zero /Applications/Hi0.app paths
+  $AntigravityWinMcp = Join-Path $PluginsDest 'antigravity\mcp.win32.json'
+  if (Test-Path $AntigravityWinMcp) {
+    Move-Item -Force $AntigravityWinMcp (Join-Path $PluginsDest 'antigravity\mcp.json')
+  }
+  $CodexWinMcp = Join-Path $PluginsDest 'codex\.mcp.win32.json'
+  if (Test-Path $CodexWinMcp) {
+    Move-Item -Force $CodexWinMcp (Join-Path $PluginsDest 'codex\.mcp.json')
+  }
 }
 
 # Prune any pnpm symlinks/junctions escaping runtime/ so Compress-Archive & NSIS stay self-contained

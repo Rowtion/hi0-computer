@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import * as net from 'node:net';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { DevPortProxyManager } from '../src/dev-port-proxy.js';
+import { DockerVmDriver } from '../src/docker-vm-driver.js';
 import { AppleContainerVmDriver } from '../src/vm-driver.js';
+import { WslVmDriver } from '../src/wsl-vm-driver.js';
 
 test('P0-4b: AppleContainerVmDriver provisions per-boot HI0_LAUNCHER_TOKEN, exposes getLauncherAuthHeaders, and scrubs shelluser env', () => {
   const dir1 = mkdtempSync(join(tmpdir(), 'hi0-vm-tok-1-'));
@@ -150,5 +154,141 @@ test('P0-4a/b: BaseHttpGuestVmDriver attaches X-Hi0-Launcher-Token to all launch
   } finally {
     await new Promise<void>((r) => srv.close(() => r()));
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P0-4b integration: DockerVmDriver and WslVmDriver wire HI0_LAUNCHER_TOKEN, scrub shelluser, and auth probeLauncherPort', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-vm-docker-wsl-tok-'));
+  let healthProbeToken: string | undefined;
+  const expectedToken = 'b'.repeat(64);
+  const srv = createServer((req, res) => {
+    const hdr = req.headers['x-hi0-launcher-token'];
+    healthProbeToken = Array.isArray(hdr) ? hdr[0] : hdr;
+    if (healthProbeToken !== expectedToken) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, waylandReady: true }));
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const addr = srv.address();
+  assert.ok(addr && typeof addr === 'object');
+
+  try {
+    const dockerVm = new DockerVmDriver({ baseDataDir: dir, launcherToken: expectedToken });
+    const dockerRunArgs = dockerVm.buildContainerRunArgs();
+    assert.ok(dockerRunArgs.includes(`HI0_LAUNCHER_TOKEN=${expectedToken}`));
+    const dockerShellPy = dockerVm.buildGuestPythonSpawnSpec(['-c', 'pass'], { user: 'shelluser' });
+    const dockerEnvIdx = dockerShellPy.args.indexOf('/usr/bin/env');
+    assert.ok(dockerEnvIdx >= 0);
+    assert.equal(dockerShellPy.args[dockerEnvIdx + 1], '-u');
+    assert.equal(dockerShellPy.args[dockerEnvIdx + 2], 'HI0_LAUNCHER_TOKEN');
+    assert.equal(
+      dockerVm.buildGuestPythonSpawnSpec(['-c', 'pass'], { user: 'root' }).args.includes('/usr/bin/env'),
+      false,
+    );
+
+    const wslVm = new WslVmDriver({
+      baseDataDir: dir,
+      launcherPort: addr.port + 1,
+      displayPort: 19080,
+      launcherToken: expectedToken,
+    });
+    const wslEntryArgs = wslVm.buildEntrypointCommandArgs();
+    assert.ok(wslEntryArgs.includes(`HI0_LAUNCHER_TOKEN=${expectedToken}`));
+    const wslShellPy = wslVm.buildGuestPythonSpawnSpec(['-c', 'pass'], { user: 'shelluser' });
+    const wslEnvIdx = wslShellPy.args.indexOf('/usr/bin/env');
+    assert.ok(wslEnvIdx >= 0);
+    assert.equal(wslShellPy.args[wslEnvIdx + 1], '-u');
+    assert.equal(wslShellPy.args[wslEnvIdx + 2], 'HI0_LAUNCHER_TOKEN');
+    assert.equal(
+      wslVm.buildGuestPythonSpawnSpec(['-c', 'pass'], { user: 'root' }).args.includes('/usr/bin/env'),
+      false,
+    );
+
+    // Persisted port probe exercises probeLauncherPort -> must include X-Hi0-Launcher-Token
+    writeFileSync(
+      join(dir, `wsl-ports-${wslVm.distroName}.json`),
+      JSON.stringify({ displayPort: 19080, launcherPort: addr.port }),
+      'utf8',
+    );
+    const mapped = await wslVm.inspectRunningMappedPorts();
+    assert.deepEqual(mapped, { displayPort: 19080, launcherPort: addr.port });
+    assert.equal(healthProbeToken, expectedToken);
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P0-4b integration: DevPortProxyManager attaches launcher auth headers to /dev/ports and CONNECT /dev/tunnel', async () => {
+  const expectedToken = 'c'.repeat(64);
+  let portsToken: string | undefined;
+  let connectToken: string | undefined;
+
+  const launcherSrv = net.createServer((sock) => {
+    let raw = '';
+    sock.on('data', (chunk) => {
+      raw += chunk.toString('latin1');
+      if (!raw.includes('\r\n\r\n')) return;
+      const head = raw.split('\r\n\r\n', 1)[0] ?? '';
+      const lines = head.split('\r\n');
+      const reqLine = lines[0] ?? '';
+      const tokenLine = lines.find((l) => l.toLowerCase().startsWith('x-hi0-launcher-token:'));
+      const token = tokenLine ? tokenLine.slice(tokenLine.indexOf(':') + 1).trim() : undefined;
+      if (reqLine.startsWith('GET /dev/ports ')) {
+        portsToken = token;
+        const body = JSON.stringify({
+          ok: true,
+          ports: [
+            {
+              port: 5173,
+              bind: '127.0.0.1',
+              protocol: 'tcp',
+              pid: 100,
+              process: 'vite',
+              cmdline: 'vite',
+              suggestedName: 'vite',
+            },
+          ],
+        });
+        sock.end(
+          `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+        );
+      } else if (reqLine.startsWith('CONNECT /dev/tunnel/5173 ')) {
+        connectToken = token;
+        if (token !== expectedToken) {
+          sock.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+          return;
+        }
+        sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      }
+    });
+  });
+
+  await new Promise<void>((r) => launcherSrv.listen(0, '127.0.0.1', r));
+  const addr = launcherSrv.address();
+  assert.ok(addr && typeof addr === 'object');
+
+  const proxy = new DevPortProxyManager({
+    getLauncherPort: () => addr.port,
+    getLauncherAuthHeaders: () => ({ 'X-Hi0-Launcher-Token': expectedToken }),
+    getHubPort: () => 17700,
+  });
+
+  try {
+    const ports = await proxy.discoverPorts(true);
+    assert.equal(ports.length, 1);
+    assert.equal(ports[0]?.port, 5173);
+    assert.equal(portsToken, expectedToken);
+
+    const tunnel = await proxy.openTunnel(5173);
+    assert.equal(connectToken, expectedToken);
+    tunnel.socket.destroy();
+  } finally {
+    await proxy.close();
+    await new Promise<void>((r) => launcherSrv.close(() => r()));
   }
 });

@@ -75,6 +75,7 @@ export function openGuestTcpTunnel(
   launcherPort: number,
   guestPort: number,
   timeoutMs = 5_000,
+  authHeaders?: Record<string, string>,
 ): Promise<{ socket: net.Socket; initialData: Buffer }> {
   return new Promise((resolvePromise, rejectPromise) => {
     if (!isValidDevPort(guestPort)) {
@@ -136,8 +137,12 @@ export function openGuestTcpTunnel(
     sock.on('close', onClose);
     sock.on('data', onData);
     sock.on('connect', () => {
+      const extraHeaderLines = Object.entries(authHeaders ?? {})
+        .filter(([k, v]) => k && v && !/[\r\n]/.test(k) && !/[\r\n]/.test(v))
+        .map(([k, v]) => `${k}: ${v}\r\n`)
+        .join('');
       sock.write(
-        `CONNECT /dev/tunnel/${guestPort} HTTP/1.1\r\nHost: 127.0.0.1:${launcherPort}\r\nConnection: keep-alive\r\n\r\n`,
+        `CONNECT /dev/tunnel/${guestPort} HTTP/1.1\r\nHost: 127.0.0.1:${launcherPort}\r\n${extraHeaderLines}Connection: keep-alive\r\n\r\n`,
       );
     });
   });
@@ -230,6 +235,7 @@ export function isLegacyTunnelUnsupportedError(err: unknown): boolean {
 
 export interface DevPortProxyManagerOptions {
   getLauncherPort: () => number | null;
+  getLauncherAuthHeaders?: () => Record<string, string>;
   getHubPort: () => number;
   configFilePath?: string;
   /** Optional override for unit tests. */
@@ -270,6 +276,7 @@ interface ActiveHostForward {
 
 export class DevPortProxyManager {
   private readonly getLauncherPort: () => number | null;
+  private readonly getLauncherAuthHeaders?: () => Record<string, string>;
   private readonly getHubPort: () => number;
   private readonly configFilePath?: string;
   private readonly fetchGuestPortsOverride?: () => Promise<DiscoveredGuestPort[]>;
@@ -286,6 +293,7 @@ export class DevPortProxyManager {
 
   constructor(options: DevPortProxyManagerOptions) {
     this.getLauncherPort = options.getLauncherPort;
+    this.getLauncherAuthHeaders = options.getLauncherAuthHeaders;
     this.getHubPort = options.getHubPort;
     this.configFilePath = options.configFilePath;
     this.fetchGuestPortsOverride = options.fetchGuestPorts;
@@ -368,6 +376,7 @@ export class DevPortProxyManager {
       if (!launcherPort) return [];
       try {
         const res = await fetch(`http://127.0.0.1:${launcherPort}/dev/ports`, {
+          headers: this.getLauncherAuthHeaders?.(),
           signal: AbortSignal.timeout(3_000),
         });
         if (res.ok) {
@@ -468,7 +477,7 @@ export class DevPortProxyManager {
     if (!launcherPort) {
       throw new Error('Hi0 guest runtime is not running');
     }
-    return await openGuestTcpTunnel(launcherPort, guestPort);
+    return await openGuestTcpTunnel(launcherPort, guestPort, 5_000, this.getLauncherAuthHeaders?.());
   }
 
   /**

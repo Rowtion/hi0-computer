@@ -609,6 +609,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   private async probeLauncherPort(port: number): Promise<boolean> {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/health`, {
+        headers: this.getLauncherAuthHeaders(),
         signal: AbortSignal.timeout(1_500),
       });
       if (!res.ok) return false;
@@ -1079,6 +1080,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       `HI0_CHROMIUM_LODPI=${chromiumLodpi}`,
       `HI0_DISPLAY_PORT=${this.displayPort}`,
       `HI0_LAUNCHER_PORT=${this.launcherPort}`,
+      ...(this.launcherToken ? [`HI0_LAUNCHER_TOKEN=${this.launcherToken}`] : []),
       `HI0_SHM_SIZE=${this.shmSize}`,
       ...(this.egressPolicy
         ? [
@@ -1116,6 +1118,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     }
 
     this.lastEntryStderr = '';
+    this.rotateLauncherToken();
     const args = this.buildEntrypointCommandArgs();
     const proc = this.spawnWslFn(this.activeWslBin(), args, this.wslEnv());
     this.guestEntryProc = proc;
@@ -1196,6 +1199,9 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         '--cd',
         resolvedCwd,
         '--',
+        '/usr/bin/env',
+        '-u',
+        'HI0_LAUNCHER_TOKEN',
         '/bin/bash',
         '-lc',
         command,
@@ -1216,19 +1222,23 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     pythonArgs: readonly string[],
     options?: { cwd?: string; user?: 'root' | 'shelluser' | 'guiuser'; interactive?: boolean },
   ): GuestExecSpec {
+    const targetUser = options?.user ?? 'root';
+    const args = [
+      '-d',
+      this.distroName,
+      '-u',
+      targetUser,
+      '--cd',
+      options?.cwd || '/workspace',
+      '--',
+    ];
+    if (targetUser === 'shelluser') {
+      args.push('/usr/bin/env', '-u', 'HI0_LAUNCHER_TOKEN');
+    }
+    args.push('python3', ...pythonArgs);
     return {
       command: this.activeWslBin(),
-      args: [
-        '-d',
-        this.distroName,
-        '-u',
-        options?.user ?? 'root',
-        '--cd',
-        options?.cwd || '/workspace',
-        '--',
-        'python3',
-        ...pythonArgs,
-      ],
+      args,
       env: this.wslEnv(),
     };
   }

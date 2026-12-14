@@ -237,6 +237,7 @@ export type VmController = McpVmController & {
   memory?: string;
   vmName?: string;
   launcherPort?: number;
+  getLauncherAuthHeaders?: () => Record<string, string>;
   runtime?: VmRuntimeKind;
   guestArch?: GuestArch;
   isVmRunning?: () => Promise<boolean>;
@@ -1117,10 +1118,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const hostBrowserProfileDir = options.baseDataDir
     ? join(resolve(options.baseDataDir), 'host-browser-profile')
     : (ownedEphemeralHostBrowserProfileDir ?? join(osTmpdir(), 'hi0-host-browser-profile'));
-  const hostBrowserDownloadsDir = join(
-    currentSpaceState.spaceDir || options.workspaceDir || hostBrowserProfileDir,
-    'downloads',
-  );
+  const hostBrowserSpaceDir =
+    currentSpaceState.spaceDir || options.workspaceDir || hostBrowserProfileDir;
+  const hostBrowserDownloadsDir = join(hostBrowserSpaceDir, 'downloads');
   const hostBrowserInstance: HostBrowserLike | null =
     options.hostBrowser !== undefined
       ? options.hostBrowser
@@ -1128,6 +1128,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         ? new HostBrowserManager({
             profileDir: hostBrowserProfileDir,
             downloadsDir: hostBrowserDownloadsDir,
+            spaceDir: hostBrowserSpaceDir,
             egressProxy,
           })
         : null;
@@ -2011,6 +2012,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         typeof options.vm?.launcherPort === 'number' && options.vm.launcherPort > 0
           ? options.vm.launcherPort
           : null,
+      getLauncherAuthHeaders: () => options.vm?.getLauncherAuthHeaders?.() ?? {},
       getHubPort: () => actualPort ?? port,
       configFilePath: options.baseDataDir
         ? resolveDevPortsConfigPath(options.baseDataDir)
@@ -2666,7 +2668,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       });
       mcpRuntime.close();
       mcpRuntime = buildMcpRuntime(spaceDir);
-      void hostBrowserRoutes.updateDownloadsDir(join(spaceDir, 'downloads'));
+      void hostBrowserRoutes.updateDownloadsDir(join(spaceDir, 'downloads'), spaceDir);
     },
     openInFinder,
     makeStateEvent,

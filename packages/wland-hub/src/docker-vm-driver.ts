@@ -86,6 +86,9 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
       args.push('-e', `HI0_HOST_GID=${process.getgid()}`);
     }
     args.push('-e', `HI0_CHROMIUM_LODPI=${(process.env.HI0_CHROMIUM_LODPI || 'auto').trim() || 'auto'}`);
+    if (this.launcherToken) {
+      args.push('-e', `HI0_LAUNCHER_TOKEN=${this.launcherToken}`);
+    }
 
     for (const folder of this.linkedFolders) {
       if (!folder.hostPath || !folder.mountName || !existsSync(folder.hostPath)) continue;
@@ -206,6 +209,12 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
         }
       }
     }
+    if (already && !this.hasPersistedLauncherToken) {
+      const existingHealth = await this.fetchGuestHealth();
+      if (existingHealth === null) {
+        already = false;
+      }
+    }
     if (wasRunning && !already) {
       try {
         await this.execCliFn(['stop', '-t', '5', this.vmName], 15_000);
@@ -219,6 +228,7 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
       } catch {
         // Ignore
       }
+      this.rotateLauncherToken();
       await this.execCliFn(this.buildContainerRunArgs(), 60_000);
     }
   }
@@ -247,7 +257,20 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
   protected buildShellExecSpec(command: string, resolvedCwd: string): GuestExecSpec {
     return {
       command: this.cliBin,
-      args: ['exec', '-u', 'shelluser', '-w', resolvedCwd, this.vmName, '/bin/bash', '-lc', command],
+      args: [
+        'exec',
+        '-u',
+        'shelluser',
+        '-w',
+        resolvedCwd,
+        this.vmName,
+        '/usr/bin/env',
+        '-u',
+        'HI0_LAUNCHER_TOKEN',
+        '/bin/bash',
+        '-lc',
+        command,
+      ],
       env: this.env(),
     };
   }
@@ -268,7 +291,12 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
     if (options?.interactive !== false) {
       args.push('-i');
     }
-    args.push('-u', options?.user ?? 'root', '-w', options?.cwd || '/workspace', this.vmName, 'python3', ...pythonArgs);
+    const targetUser = options?.user ?? 'root';
+    args.push('-u', targetUser, '-w', options?.cwd || '/workspace', this.vmName);
+    if (targetUser === 'shelluser') {
+      args.push('/usr/bin/env', '-u', 'HI0_LAUNCHER_TOKEN');
+    }
+    args.push('python3', ...pythonArgs);
     return {
       command: this.cliBin,
       args,

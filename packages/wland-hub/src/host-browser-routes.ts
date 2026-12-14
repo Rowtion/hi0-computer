@@ -37,7 +37,7 @@ export interface HostBrowserLike {
   getStatus(): HostBrowserStatus;
   ensureStarted(): Promise<void>;
   stop(graceMs?: number): Promise<void>;
-  setDownloadsDir(dir: string): Promise<void>;
+  setDownloadsDir(dir: string, spaceDir?: string): Promise<void>;
   listTabs(): Promise<HostBrowserTabsResponse>;
   newTab(url?: string): Promise<HostBrowserTabsResponse>;
   activateTab(targetId: string): Promise<HostBrowserTabsResponse>;
@@ -863,10 +863,10 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     },
   };
 
-  const updateDownloadsDir = async (downloadsDir: string): Promise<void> => {
+  const updateDownloadsDir = async (downloadsDir: string, spaceDir?: string): Promise<void> => {
     if (!hostBrowser) return;
     try {
-      await hostBrowser.setDownloadsDir(downloadsDir);
+      await hostBrowser.setDownloadsDir(downloadsDir, spaceDir);
     } catch {
       // Non-fatal if browser closed mid-space-switch
     }

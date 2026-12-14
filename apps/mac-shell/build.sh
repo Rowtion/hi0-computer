@@ -84,6 +84,8 @@ if [[ "${HI0_BUNDLE_RUNTIME:-0}" == "1" ]]; then
   mv "$DEPLOY_TMP/mcp-server" "$RUNTIME_DIR/packages/mcp-server"
   rm -rf "$DEPLOY_TMP"
   trap - EXIT
+  # Strip pnpm package-manager metadata (.modules.yaml embeds builder machine's local storeDir path)
+  find "$RUNTIME_DIR" -name '.modules.yaml' -type f -delete
   cp -R "$ROOT_DIR/apps/space-console/dist" "$RUNTIME_DIR/apps/space-console/dist"
   if [[ -d "$ROOT_DIR/skills" ]]; then
     cp -R "$ROOT_DIR/skills" "$RUNTIME_DIR/skills"
