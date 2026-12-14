@@ -193,6 +193,7 @@ test('End-to-end Hub: hi0_present enters Outputs Board, survives Hub restart via
     devPortProxy: proxy1,
     vm: makeVmMock() as never,
     initialControlState: 'AGENT_CONTROL',
+    enableStudioApps: true,
   });
 
   let presId = '';
@@ -292,6 +293,7 @@ test('End-to-end Hub: hi0_present enters Outputs Board, survives Hub restart via
     devPortProxy: proxy2,
     vm: makeVmMock() as never,
     initialControlState: 'AGENT_CONTROL',
+    enableStudioApps: true,
   });
 
   try {

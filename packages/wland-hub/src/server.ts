@@ -92,6 +92,7 @@ import {
   HI0_MCP_PRESENT_RESOURCE_URI,
   HI0_MCP_PRESENT_RPC_TOOL_NAME,
   HI0_MCP_PRESENT_TOOL_NAME,
+  isStudioAppsEnabled,
   McpPresentGrantStore,
 } from './mcp-present.js';
 import {
@@ -312,6 +313,8 @@ export interface HubServerOptions {
   allowedFrameAncestors?: string[];
   /** MCP tool surface exposed via `tools/list`: `'code'` (default 4-tool Code Mode) or `'legacy'` (12 primitives). */
   mcpToolMode?: 'code' | 'legacy';
+  /** Enable experimental Studio Apps (`hi0_present`, `hi0_present_rpc`, portless Studio proxy). Defaults to `HI0_ENABLE_STUDIO_APPS=1` (off). */
+  enableStudioApps?: boolean;
   /** Optional override for Code Mode runner spawn spec (used in isolated tests without a guest VM). */
   codeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   /** Optional dependency overrides for clean uninstall inspection/execution (used in isolated tests). */
@@ -463,6 +466,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 17700;
   const demoMode = options.demoMode ?? process.env.HI0_DEMO_MODE === '1';
+  const studioAppsEnabled = isStudioAppsEnabled(options.enableStudioApps);
   const envDemoExpires = Number(process.env.HI0_DEMO_EXPIRES_AT ?? '');
   const demoExpiresAt =
     typeof options.demoExpiresAt === 'number' && Number.isFinite(options.demoExpiresAt)
@@ -740,7 +744,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const u = osUsers.get(uid);
       return u ? { userId: u.id, displayName: u.displayName, color: u.color } : null;
     };
-    const studios = declaredStudios.list(wsRoot, extraRoots, resolveOwner, 60);
+    const studios = studioAppsEnabled ? declaredStudios.list(wsRoot, extraRoots, resolveOwner, 60) : [];
     const files = declaredOutputs.list(wsRoot, extraRoots, resolveOwner, 120);
     if (studios.length === 0) return files;
     if (files.length === 0) return studios;
@@ -1664,6 +1668,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   const { runMcpTool, recordPresentActivity } = createMcpActionRunner({
     demoMode,
+    enableStudioApps: studioAppsEnabled,
     autoYieldOnAgentTask,
     configuredExternalAgentIdleYieldMs,
     workspaceDir: options.workspaceDir,
@@ -2144,7 +2149,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
   };
 
   const mcpViewerGrants = new McpViewerGrantStore();
-  const mcpPresentGrants = new McpPresentGrantStore();
   const launchGuestApp =
     options.vm?.launchApp || hostBrowserRoutes.isEnabled()
       ? async (app: string, args?: string[]) => {
@@ -2157,9 +2161,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
         }
       : undefined;
   const execStudioShell = options.vm?.execShell?.bind(options.vm);
-  const mcpPresent = createMcpPresentController({
-    devPortProxy,
-    grantStore: mcpPresentGrants,
+  const mcpPresent = studioAppsEnabled
+    ? createMcpPresentController({
+        devPortProxy,
+        grantStore: new McpPresentGrantStore(),
     arbiter,
     getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
     getHttpOrigin: getMcpAppHttpOrigin,
@@ -2506,7 +2511,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
           }
         }
       : undefined,
-  });
+      })
+    : null;
   const sanitizeViewerText = (raw: string | undefined): string => {
     const trimmed = (raw || '').trim();
     if (!trimmed) return '';
@@ -2588,19 +2594,30 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   const mcpHttpRoutes = createMcpHttpRouteHandler({
     demoMode,
+    enableStudioApps: studioAppsEnabled,
     mcpToolMode,
     getActivePort: () => actualPort ?? port,
     mcpApp: {
       buildViewerMeta: mcpAppLive.buildViewerMeta,
-      buildResourceDescriptors: () => buildMcpAppResourceDescriptors(getMcpAppHttpOrigin()),
-      readAppResource: (uri) => readHi0McpAppResourceByUri(uri, getMcpAppHttpOrigin()),
+      buildResourceDescriptors: () =>
+        buildMcpAppResourceDescriptors(getMcpAppHttpOrigin(), {
+          enableStudioApps: studioAppsEnabled,
+        }),
+      readAppResource: (uri) =>
+        readHi0McpAppResourceByUri(uri, getMcpAppHttpOrigin(), {
+          enableStudioApps: studioAppsEnabled,
+        }),
       handleEntrypointLaunch: mcpAppLive.handleEntrypointLaunch,
       handleHiddenToolCall: mcpAppLive.handleHiddenToolCall,
-      handlePresentToolCall: mcpPresent.handlePresentToolCall,
-      handlePresentRpcToolCall: mcpPresent.handlePresentRpcToolCall,
+      ...(mcpPresent
+        ? {
+            handlePresentToolCall: mcpPresent.handlePresentToolCall,
+            handlePresentRpcToolCall: mcpPresent.handlePresentRpcToolCall,
+          }
+        : {}),
       revokeSession: (sid) => {
         mcpViewerGrants.revokeSession(sid);
-        mcpPresent.revokeSession(sid);
+        mcpPresent?.revokeSession(sid);
       },
     },
     osUsers,
@@ -2727,7 +2744,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (!demoMode) {
       const portlessTarget = parsePortlessHost(req.headers.host);
       if (portlessTarget) {
-        if (portlessTarget.directPort === null) {
+        if (mcpPresent && portlessTarget.directPort === null) {
           let portlessUrl: URL | null = null;
           try {
             portlessUrl = new URL(req.url ?? '/', `http://${req.headers.host}`);
@@ -2763,6 +2780,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
         preUrl.pathname === '/api/mcp-app-proxy/sleep' ||
         preUrl.pathname.startsWith('/api/mcp-app-proxy/frame/'))
     ) {
+      if (!mcpPresent) {
+        sendJson(res, 404, {
+          ok: false,
+          error: 'Studio Apps are disabled in this build (set HI0_ENABLE_STUDIO_APPS=1 to enable).',
+        });
+        return;
+      }
       await mcpPresent.handleHttpProxyRequest(req, res, preUrl);
       return;
     }
@@ -3240,7 +3264,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const vmSt = options.vm ? await options.vm.status().catch(() => null) : null;
       const catalog = buildMcpResourcesCatalog({
         apps: vmSt?.apps ?? [],
-        appResourceDescriptors: buildMcpAppResourceDescriptors(getMcpAppHttpOrigin()),
+        appResourceDescriptors: buildMcpAppResourceDescriptors(getMcpAppHttpOrigin(), {
+          enableStudioApps: studioAppsEnabled,
+        }),
       });
       sendJson(res, 200, {
         ok: true,
@@ -3254,7 +3280,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const body = (await readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
       const uri = typeof body.uri === 'string' ? body.uri.trim() : '';
       if (isMcpAppUiResourceUri(uri)) {
-        const appRes = readHi0McpAppResourceByUri(uri, getMcpAppHttpOrigin());
+        const appRes = readHi0McpAppResourceByUri(uri, getMcpAppHttpOrigin(), {
+          enableStudioApps: studioAppsEnabled,
+        });
         const caller =
           typeof req.headers['x-hi0-user'] === 'string' ? req.headers['x-hi0-user'].trim() : 'stdio';
         console.log(`[hi0-mcp] resources/read uri=${uri} client=${caller || 'stdio'} ok=${Boolean(appRes)}`);
@@ -4115,6 +4143,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
     // Issue a scoped Quick Look frame URL for a persisted Studio App (waking sleeping backends automatically)
     if (req.method === 'POST' && url.pathname === '/api/space/studios/open') {
+      if (!mcpPresent) {
+        sendJson(res, 404, {
+          ok: false,
+          error: 'Studio Apps are disabled in this build (set HI0_ENABLE_STUDIO_APPS=1 to enable).',
+        });
+        return;
+      }
       let body: Record<string, unknown>;
       try {
         body = await readJsonBody(req);
@@ -4371,7 +4406,32 @@ export async function createHubServer(options: HubServerOptions = {}) {
           return;
         }
 
-        if (toolName === HI0_MCP_PRESENT_TOOL_NAME) {
+        if (
+          toolName === HI0_MCP_PRESENT_TOOL_NAME ||
+          toolName === HI0_MCP_PRESENT_RPC_TOOL_NAME
+        ) {
+          if (!mcpPresent) {
+            const snap = arbiter.getSnapshot();
+            const message =
+              'Studio Apps are disabled in this build (set HI0_ENABLE_STUDIO_APPS=1 to enable).';
+            const errObj = { ok: false, error: { code: 'ACTION_BLOCKED' as const, message } };
+            sendJson(res, 400, {
+              ok: false,
+              epoch: snap.epoch,
+              controlState: snap.state,
+              error: errObj.error,
+              disposition: { delivery: 'not_delivered' as const, retry: 'safe' as const },
+              mcpAppResult: {
+                isError: true,
+                content: [{ type: 'text', text: JSON.stringify(errObj) }],
+                structuredContent: { ok: false, error: message },
+              },
+            });
+            return;
+          }
+        }
+
+        if (toolName === HI0_MCP_PRESENT_TOOL_NAME && mcpPresent) {
           const startedAt = Date.now();
           const sessionKey = sessionHeader || authorizedUser.id;
           const presentRes = await mcpPresent.handlePresentToolCall(input, {
@@ -4406,7 +4466,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
           return;
         }
 
-        if (toolName === HI0_MCP_PRESENT_RPC_TOOL_NAME) {
+        if (toolName === HI0_MCP_PRESENT_RPC_TOOL_NAME && mcpPresent) {
           const rpcRes = await mcpPresent.handlePresentRpcToolCall(input, {
             userId: authorizedUser.id,
             sessionKey: sessionHeader || authorizedUser.id,
@@ -4877,7 +4937,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (!demoMode) {
       const portlessTarget = parsePortlessHost(req.headers.host);
       if (portlessTarget) {
-        if (portlessTarget.directPort === null) {
+        if (mcpPresent && portlessTarget.directPort === null) {
           let portlessWsUrl: URL | null = null;
           try {
             portlessWsUrl = new URL(req.url ?? '/', `http://${req.headers.host}`);
@@ -4932,6 +4992,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
 
     if (url.pathname.startsWith('/api/mcp-app-proxy/frame/')) {
+      if (!mcpPresent) {
+        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       void mcpPresent
         .handleWsUpgrade(req, socket, head, url)
         .then((handled) => {
@@ -5052,7 +5117,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       controlCoordinator.dispose();
       cancelAllPendingFolderLinkRequests('Hub server closing', false);
       shellRuns.dispose();
-      mcpPresent.dispose();
+      mcpPresent?.dispose();
       mcpRuntime.close();
       await devPortProxy.close();
       await dockerRelay.stop();

@@ -469,6 +469,7 @@ test('P0-6, P0-8 & P1-4: VmDriver boot HI0_EGRESS_* env vars, UTF-8 safe 4MiB ex
       port: 0,
       workspaceDir: join(dir, 'space'),
       vm: execDriver,
+      enableStudioApps: true,
     });
     try {
       // Trigger fallback by calling through hi0_present frame proxy (launcherPort is unused so openTunnel fails -> fallback!)

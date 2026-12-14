@@ -306,13 +306,14 @@ test('MCP stdio server negotiates SEP-1865 MCP Apps, reads ui://hi0/live-desktop
     port: 0,
     workspaceDir: wsDir,
     initialControlState: 'AGENT_CONTROL',
+    enableStudioApps: true,
   });
 
   const child = spawn(
     process.execPath,
     ['--import', 'tsx', resolve('src/stdio.ts')],
     {
-      env: { ...process.env, HI0_HUB_URL: hub.url },
+      env: { ...process.env, HI0_HUB_URL: hub.url, HI0_ENABLE_STUDIO_APPS: '1' },
       stdio: ['pipe', 'pipe', 'pipe'],
     },
   );
@@ -697,6 +698,101 @@ test('P0-7: stdio dispatches ping, tools/list, resources/read, hi0_app_control h
     assert.equal(takeoverRes.result?.isError, false);
     assert.match(takeoverRes.result?.content?.[0]?.text ?? '', /"status":"handed_back"/);
     assert.equal(hub.arbiter.getSnapshot().state, 'AGENT_CONTROL');
+  } finally {
+    for (const entry of pending.values()) clearTimeout(entry.timer);
+    pending.clear();
+    rl.close();
+    await terminateChildProcess(child);
+    await hub.close();
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('MCP stdio server hides Studio Apps by default while preserving Live Desktop MCP App', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-mcp-stdio-gate-'));
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: wsDir,
+    initialControlState: 'AGENT_CONTROL',
+  });
+
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, HI0_HUB_URL: hub.url };
+  delete childEnv.HI0_ENABLE_STUDIO_APPS;
+  const child = spawn(
+    process.execPath,
+    ['--import', 'tsx', resolve('src/stdio.ts')],
+    {
+      env: childEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    },
+  );
+
+  const rl = createInterface({ input: child.stdout });
+  const pending = new Map<number, PendingRpcEntry>();
+  rl.on('line', (line) => {
+    const msg = JSON.parse(line) as { id?: number };
+    if (typeof msg.id === 'number') {
+      const entry = pending.get(msg.id);
+      if (entry) {
+        clearTimeout(entry.timer);
+        pending.delete(msg.id);
+        entry.resolve(msg as Record<string, unknown>);
+      }
+    }
+  });
+
+  const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolveMsg, rejectMsg) => {
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) rejectMsg(new Error(`Timeout waiting for ${method}`));
+      }, 5000);
+      pending.set(id, { resolve: resolveMsg, timer });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  try {
+    await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'stdio-default', displayName: 'Stdio Default' }),
+    });
+
+    const initRes = (await rpc(1, 'initialize', {
+      protocolVersion: '2025-03-26',
+      clientInfo: { name: 'stdio-default' },
+      capabilities: {
+        extensions: {
+          'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+        },
+      },
+    })) as { result?: { instructions?: string } };
+    assert.equal(initRes.result?.instructions?.includes('hi0_present'), false);
+
+    const listRes = (await rpc(2, 'tools/list')) as {
+      result?: { tools?: Array<{ name: string }> };
+    };
+    const names = listRes.result?.tools?.map((t) => t.name) ?? [];
+    assert.ok(names.includes('hi0_execute'));
+    assert.ok(names.includes('hi0_app_frame'));
+    assert.equal(names.includes('hi0_present'), false);
+    assert.equal(names.includes('hi0_present_rpc'), false);
+
+    const liveRes = (await rpc(3, 'resources/read', { uri: 'ui://hi0/live-desktop.html' })) as {
+      result?: { contents?: Array<{ text: string }> };
+    };
+    assert.ok(liveRes.result?.contents?.[0]?.text.startsWith('<!doctype html>'));
+
+    const presentUiRes = (await rpc(4, 'resources/read', {
+      uri: 'ui://hi0/present-card.html',
+    })) as { error?: { code: number } };
+    assert.equal(presentUiRes.error?.code, -32002);
+
+    const blockedPresent = (await rpc(5, 'tools/call', {
+      name: 'hi0_present',
+      arguments: { title: 'Blocked Studio' },
+    })) as { result?: { isError: boolean; content?: Array<{ text?: string }> } };
+    assert.equal(blockedPresent.result?.isError, true);
+    assert.match(blockedPresent.result?.content?.[0]?.text ?? '', /Studio Apps are disabled/);
   } finally {
     for (const entry of pending.values()) clearTimeout(entry.timer);
     pending.clear();

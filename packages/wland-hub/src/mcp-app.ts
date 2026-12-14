@@ -9,6 +9,7 @@ import {
   HI0_MCP_PRESENT_RESOURCE_URI,
   HI0_PRESENT_RPC_TOOL_DEFINITION,
   HI0_PRESENT_TOOL_DEFINITION,
+  isStudioAppsEnabled,
 } from './mcp-present.js';
 import type { McpToolSchemaDescriptor } from './mcp-runtime.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
@@ -204,6 +205,7 @@ export function isLiveViewerEntrypointCall(
 export function buildToolListForClient(
   baseTools: readonly McpToolSchemaDescriptor[],
   profileOrSupported: McpAppHostProfile | boolean,
+  options?: { enableStudioApps?: boolean },
 ): McpAppToolListItem[] {
   const profile: McpAppHostProfile =
     typeof profileOrSupported === 'boolean'
@@ -296,16 +298,21 @@ export function buildToolListForClient(
     return item;
   });
 
+  const studioAppsEnabled = isStudioAppsEnabled(options?.enableStudioApps);
   if (profile !== 'none') {
-    // Deliverable Studios always render inline in the conversation (`ui://hi0/present-card.html`),
-    // with one-click pop-out to a full-screen browser tab; the right-side `Hi0 Computer` pane
-    // stays dedicated to Live Desktop monitoring and Human Takeover.
-    const presentTool = HI0_PRESENT_TOOL_DEFINITION as unknown as McpAppToolListItem;
-    mapped.push(
-      presentTool,
-      ...APP_ONLY_TOOL_DEFINITIONS,
-      HI0_PRESENT_RPC_TOOL_DEFINITION as unknown as McpAppToolListItem,
-    );
+    if (studioAppsEnabled) {
+      // Deliverable Studios always render inline in the conversation (`ui://hi0/present-card.html`),
+      // with one-click pop-out to a full-screen browser tab; the right-side `Hi0 Computer` pane
+      // stays dedicated to Live Desktop monitoring and Human Takeover.
+      const presentTool = HI0_PRESENT_TOOL_DEFINITION as unknown as McpAppToolListItem;
+      mapped.push(
+        presentTool,
+        ...APP_ONLY_TOOL_DEFINITIONS,
+        HI0_PRESENT_RPC_TOOL_DEFINITION as unknown as McpAppToolListItem,
+      );
+    } else {
+      mapped.push(...APP_ONLY_TOOL_DEFINITIONS);
+    }
   }
   return mapped;
 }
@@ -477,7 +484,10 @@ function resolveBundledHtmlPath(filename: string, envVar: string): string | null
   return null;
 }
 
-export function buildMcpAppResourceDescriptors(httpOrigin: string): Array<{
+export function buildMcpAppResourceDescriptors(
+  httpOrigin: string,
+  options?: { enableStudioApps?: boolean },
+): Array<{
   uri: string;
   name: string;
   description: string;
@@ -485,7 +495,13 @@ export function buildMcpAppResourceDescriptors(httpOrigin: string): Array<{
   _meta: Record<string, unknown>;
 }> {
   const { connectDomains, frameDomains } = resolveMcpAppCspDomains(httpOrigin);
-  return [
+  const descriptors: Array<{
+    uri: string;
+    name: string;
+    description: string;
+    mimeType: string;
+    _meta: Record<string, unknown>;
+  }> = [
     {
       uri: HI0_MCP_APP_RESOURCE_URI,
       name: 'Hi0 Computer Live Desktop',
@@ -499,7 +515,9 @@ export function buildMcpAppResourceDescriptors(httpOrigin: string): Array<{
         },
       },
     },
-    {
+  ];
+  if (isStudioAppsEnabled(options?.enableStudioApps)) {
+    descriptors.push({
       uri: HI0_MCP_PRESENT_RESOURCE_URI,
       name: 'Hi0 Deliverable Studio',
       description:
@@ -511,13 +529,15 @@ export function buildMcpAppResourceDescriptors(httpOrigin: string): Array<{
           prefersBorder: true,
         },
       },
-    },
-  ];
+    });
+  }
+  return descriptors;
 }
 
 export function readHi0McpAppResourceByUri(
   uri: string,
   httpOrigin: string,
+  options?: { enableStudioApps?: boolean },
 ): {
   contents: Array<{
     uri: string;
@@ -532,6 +552,9 @@ export function readHi0McpAppResourceByUri(
     htmlPath = resolveBundledHtmlPath('mcp-app-live.html', 'HI0_MCP_APP_HTML');
     prefersBorder = false;
   } else if (uri === HI0_MCP_PRESENT_RESOURCE_URI) {
+    if (!isStudioAppsEnabled(options?.enableStudioApps)) {
+      return null;
+    }
     htmlPath = resolveBundledHtmlPath('mcp-app-present.html', 'HI0_MCP_PRESENT_HTML');
     prefersBorder = true;
   } else {

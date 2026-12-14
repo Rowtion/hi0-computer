@@ -15,6 +15,12 @@ export const HI0_MCP_PRESENT_RESOURCE_URI = 'ui://hi0/present-card.html';
 export const HI0_MCP_PRESENT_TOOL_NAME = 'hi0_present';
 export const HI0_MCP_PRESENT_RPC_TOOL_NAME = 'hi0_present_rpc';
 
+export function isStudioAppsEnabled(override?: boolean): boolean {
+  if (typeof override === 'boolean') return override;
+  const raw = (process.env.HI0_ENABLE_STUDIO_APPS ?? '').trim().toLowerCase();
+  return raw === '1' || raw === 'true';
+}
+
 const DEFAULT_PRESENT_GRANT_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_STUDIO_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 const DEFAULT_MAX_ACTIVE_STUDIOS = 3;

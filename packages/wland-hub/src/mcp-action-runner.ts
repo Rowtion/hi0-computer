@@ -20,7 +20,7 @@ import {
 import type { InputArbiter } from './arbiter.js';
 import { isAllowedCodeModeRpcMethod, type CodeModeDispatcher } from './code-mode-bridge.js';
 import { searchCodeModeRecipes } from './code-mode-recipes.js';
-import { HI0_SDK_QUICK_REFERENCE } from './code-mode-sdk.js';
+import { getSdkQuickReference } from './code-mode-sdk.js';
 import { formatCompactWindows, type CompactWindowEntry } from './compact-snapshot.js';
 import { computeExternalAgentIdleYieldMs } from './control-coordinator.js';
 import type { CredentialSubstitutionProxy } from './credential-proxy.js';
@@ -57,6 +57,7 @@ export interface McpToolCallMeta {
 
 export function createMcpActionRunner(deps: {
   demoMode: boolean;
+  enableStudioApps?: boolean;
   autoYieldOnAgentTask: boolean;
   configuredExternalAgentIdleYieldMs?: number;
   workspaceDir?: string;
@@ -813,7 +814,9 @@ export function createMcpActionRunner(deps: {
         } else {
           const query = typeof effectiveInput.query === 'string' ? effectiveInput.query.trim() : '';
           const includeSdk = effectiveInput.includeSdk !== false;
-          const recipes = searchCodeModeRecipes(query);
+          const recipes = searchCodeModeRecipes(query, 3, {
+            enableStudioApps: deps.enableStudioApps,
+          });
           const appListData =
             appListRes.data && typeof appListRes.data === 'object' && !Array.isArray(appListRes.data)
               ? (appListRes.data as Record<string, unknown>)
@@ -881,7 +884,7 @@ export function createMcpActionRunner(deps: {
                 summary: r.summary,
                 example: r.example,
               })),
-              ...(includeSdk ? { sdkReference: HI0_SDK_QUICK_REFERENCE } : {}),
+              ...(includeSdk ? { sdkReference: getSdkQuickReference(deps.enableStudioApps) } : {}),
               ...(recentDeliverables.length > 0 ? { recentDeliverables } : {}),
               ...(traceRecorder?.isEnabled()
                 ? { recentSessions: traceRecorder.listRecentSessions(5) }

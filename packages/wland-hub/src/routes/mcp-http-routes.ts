@@ -5,7 +5,7 @@ import {
   type McpToolName,
   type ToolResponse,
 } from '@hi0/protocol';
-import { HI0_CODE_MODE_INSTRUCTIONS } from '../code-mode-mcp.js';
+import { getCodeModeInstructions } from '../code-mode-mcp.js';
 import type { HostDockerRelayManager } from '../docker-relay.js';
 import type { HarnessRootInput, HostFsRelayManager } from '../hostfs-relay.js';
 import type { InputArbiter } from '../arbiter.js';
@@ -27,6 +27,7 @@ import {
   HI0_MCP_PRESENT_RESOURCE_URI,
   HI0_MCP_PRESENT_RPC_TOOL_NAME,
   HI0_MCP_PRESENT_TOOL_NAME,
+  isStudioAppsEnabled,
 } from '../mcp-present.js';
 import { HI0_BEHAVIOR_CHARTER } from '../mcp-behavior.js';
 import {
@@ -59,6 +60,7 @@ interface HttpMcpSessionMeta {
 
 export interface McpHttpRouteDeps {
   demoMode: boolean;
+  enableStudioApps?: boolean;
   mcpToolMode: 'code' | 'legacy';
   getActivePort: () => number;
   maxSessions?: number;
@@ -95,7 +97,7 @@ export interface McpHttpRouteDeps {
       structuredContent: Record<string, unknown>;
       _meta?: Record<string, unknown>;
     }>;
-    handlePresentToolCall: (
+    handlePresentToolCall?: (
       args: Record<string, unknown>,
       ctx: { sessionKey: string; userId: string; resourceUri?: string },
     ) => Promise<{
@@ -104,7 +106,7 @@ export interface McpHttpRouteDeps {
       structuredContent: Record<string, unknown>;
       _meta?: Record<string, unknown>;
     }>;
-    handlePresentRpcToolCall: (
+    handlePresentRpcToolCall?: (
       args: Record<string, unknown>,
       ctx?: { userId?: string; sessionKey?: string },
     ) => Promise<{
@@ -399,7 +401,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
             instructions:
               deps.mcpToolMode === 'legacy'
                 ? `Connected to Hi0 as user "${resolvedUser.id}" (${resolvedUser.displayName}). Private home: ${deps.osUsers.containerHomePath(resolvedUser)}; shared dir: /workspace/global.${resourceSummary}${devEnvNote} ${HI0_BEHAVIOR_CHARTER} Use app_launch for GUI apps/URLs/scripts, and hi0-app install/register/open in shell_exec. Resources: hi0://space/overview, hi0://store/catalog, hi0://apps/<appId>/guide. For login/2FA, call human_takeover (Hi0 never stores passwords). ${HI0_PURE_WAYLAND_POLICY_NOTE} ${HI0_AGENT_PROACTIVE_GUIDE}${demoContextNote}`
-                : `Connected to Hi0 as user "${resolvedUser.id}" (${resolvedUser.displayName}). Private home: ${deps.osUsers.containerHomePath(resolvedUser)}; workspace: /workspace.${resourceSummary}${devEnvNote} ${HI0_CODE_MODE_INSTRUCTIONS} ${HI0_PURE_WAYLAND_POLICY_NOTE} ${HI0_AGENT_PROACTIVE_GUIDE}${demoContextNote}`,
+                : `Connected to Hi0 as user "${resolvedUser.id}" (${resolvedUser.displayName}). Private home: ${deps.osUsers.containerHomePath(resolvedUser)}; workspace: /workspace.${resourceSummary}${devEnvNote} ${getCodeModeInstructions(isStudioAppsEnabled(deps.enableStudioApps))} ${HI0_PURE_WAYLAND_POLICY_NOTE} ${HI0_AGENT_PROACTIVE_GUIDE}${demoContextNote}`,
           },
         });
         res.writeHead(200, {
@@ -472,6 +474,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
             tools: buildToolListForClient(
               deps.activeMcpToolDefinitions,
               deps.mcpApp ? (sessionMeta?.mcpAppHostProfile ?? 'none') : 'none',
+              { enableStudioApps: isStudioAppsEnabled(deps.enableStudioApps) },
             ),
           },
         });
@@ -641,7 +644,41 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
           return true;
         }
 
-        if (toolName === HI0_MCP_PRESENT_TOOL_NAME && deps.mcpApp) {
+        if (
+          toolName === HI0_MCP_PRESENT_TOOL_NAME ||
+          toolName === HI0_MCP_PRESENT_RPC_TOOL_NAME
+        ) {
+          const studioAppsEnabled = isStudioAppsEnabled(deps.enableStudioApps);
+          if (
+            !studioAppsEnabled ||
+            !deps.mcpApp?.handlePresentToolCall ||
+            !deps.mcpApp?.handlePresentRpcToolCall
+          ) {
+            deps.sendJson(res, 200, {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: true,
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      ok: false,
+                      error: {
+                        code: 'ACTION_BLOCKED',
+                        message:
+                          'Studio Apps are disabled in this build (set HI0_ENABLE_STUDIO_APPS=1 to enable).',
+                      },
+                    }),
+                  },
+                ],
+              },
+            });
+            return true;
+          }
+        }
+
+        if (toolName === HI0_MCP_PRESENT_TOOL_NAME && deps.mcpApp?.handlePresentToolCall) {
           const startedAt = Date.now();
           const sessionKey = sessionId || resolvedUserId;
           const hostProfile = sessionMeta?.mcpAppHostProfile ?? 'none';
@@ -680,7 +717,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
           return true;
         }
 
-        if (toolName === HI0_MCP_PRESENT_RPC_TOOL_NAME && deps.mcpApp) {
+        if (toolName === HI0_MCP_PRESENT_RPC_TOOL_NAME && deps.mcpApp?.handlePresentRpcToolCall) {
           const rpcRes = await deps.mcpApp.handlePresentRpcToolCall(args, {
             userId: resolvedUserId,
             sessionKey: sessionId || resolvedUserId,

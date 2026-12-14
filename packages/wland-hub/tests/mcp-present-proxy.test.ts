@@ -579,6 +579,7 @@ test('createHubServer end-to-end WebSocket upgrade passthrough over /api/mcp-app
     devPortProxy,
     hostBrowser: null,
     initialControlState: 'AGENT_CONTROL',
+    enableStudioApps: true,
   });
   const hubPort = Number(new URL(hub.url).port);
 
@@ -730,6 +731,7 @@ test('P0-1 & P1-12: Portless *.hi0.localhost blocks Origin: null & cross-slug CO
     devPortProxy,
     hostBrowser: null,
     initialControlState: 'AGENT_CONTROL',
+    enableStudioApps: true,
     vm: {
       runtime: 'apple-container',
       vmName: 'test-vm',

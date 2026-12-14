@@ -135,6 +135,7 @@ test('MCP Apps SEP-1865 negotiation, token isolation, WS viewer stream, and take
     port: 0,
     workspaceDir: wsDir,
     initialControlState: 'AGENT_CONTROL',
+    enableStudioApps: true,
   });
 
   try {
@@ -623,6 +624,7 @@ test('MCP Apps host profile routing distinguishes Antigravity, OpenAI (ChatGPT/C
     port: 0,
     workspaceDir: wsDir,
     initialControlState: 'AGENT_CONTROL',
+    enableStudioApps: true,
   });
 
   try {
@@ -857,6 +859,7 @@ test('hi0_present Open Deliverable Studio: inline card, frame proxy, window.hi0 
     workspaceDir: wsDir,
     devPortProxy,
     initialControlState: 'AGENT_CONTROL',
+    enableStudioApps: true,
     openInFinder: async (args) => {
       revealedArgs.push(args);
     },
@@ -1325,7 +1328,7 @@ test('DevPortProxyManager falls back cleanly on legacy 501 CONNECT for both JSON
   assert.equal(tunnelAttempts, 1);
   assert.equal(httpFallbacks, 1);
 
-  const matched = searchCodeModeRecipes('blender 3d 工作室 微调');
+  const matched = searchCodeModeRecipes('blender 3d 工作室 微调', 3, { enableStudioApps: true });
   assert.ok(matched.some((r) => r.id === 'deliverable_studio'));
   assert.equal(HI0_PRESENT_TOOL_DEFINITION.inputSchema.properties.files.items.properties.sizeBytes.type, 'number');
   const injected = injectHi0BridgeIntoHtml('<html><head><base href="/custom/"></head><body>ok</body></html>', '/api/mcp-app-proxy/frame/abc/');
@@ -1745,7 +1748,9 @@ test('MCP App live viewer pushes frames immediately via ShadowCompositor.onCommi
     assert.ok(html.includes('visibilitychange'), 'Live desktop UI must pause hidden-tab polling');
     assert.ok(!html.includes('id="activity-card"'), 'Live desktop UI must remove stale debug activity-card');
 
-    const presentRes = readHi0McpAppResourceByUri(HI0_MCP_PRESENT_RESOURCE_URI, 'http://127.0.0.1:17799');
+    const presentRes = readHi0McpAppResourceByUri(HI0_MCP_PRESENT_RESOURCE_URI, 'http://127.0.0.1:17799', {
+      enableStudioApps: true,
+    });
     const presentHtml = presentRes?.contents?.[0]?.text ?? '';
     assert.ok(presentHtml.includes('visibilitychange'), 'Present card must sleep hidden tabs');
 
@@ -2167,5 +2172,189 @@ test('P1-9 & P1-11: quick-launch dock works in Idle/Takeover, and inline/readonl
   } finally {
     await hub.close();
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Studio Apps are gated OFF by default while keeping 4-tool Code Mode and Live Desktop MCP App', async () => {
+  const prevFlag = process.env.HI0_ENABLE_STUDIO_APPS;
+  delete process.env.HI0_ENABLE_STUDIO_APPS;
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-studio-gate-off-'));
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: wsDir,
+    initialControlState: 'AGENT_CONTROL',
+  });
+
+  try {
+    await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'agy-default', displayName: 'Antigravity Default' }),
+    });
+
+    const initRes = await fetch(`${hub.url}/mcp?user=agy-default`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          clientInfo: { name: 'antigravity' },
+          capabilities: {
+            extensions: {
+              [MCP_APP_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] },
+            },
+          },
+        },
+      }),
+    });
+    assert.equal(initRes.status, 200);
+    const sid = initRes.headers.get('mcp-session-id')!;
+    const initBody = (await initRes.json()) as {
+      result: {
+        instructions?: string;
+        capabilities?: { extensions?: Record<string, { mimeTypes?: string[] }> };
+      };
+    };
+    assert.deepEqual(initBody.result.capabilities?.extensions?.[MCP_APP_EXTENSION_ID]?.mimeTypes, [
+      MCP_APP_MIME_TYPE,
+    ]);
+    assert.equal(initBody.result.instructions?.includes('hi0_present'), false);
+    assert.equal(initBody.result.instructions?.includes('hi0.studio.serve_http'), false);
+
+    // tools/list exposes 4 Code Mode tools + 3 Live Desktop viewer tools, with zero Studio tools
+    const listRes = await fetch(`${hub.url}/mcp?user=agy-default`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+    });
+    const listBody = (await listRes.json()) as {
+      result: { tools: Array<{ name: string; _meta?: Record<string, unknown> }> };
+    };
+    const names = listBody.result.tools.map((t) => t.name);
+    assert.deepEqual(names, [
+      'hi0_search',
+      'hi0_execute',
+      'hi0_screenshot',
+      'human_takeover',
+      'hi0_app_frame',
+      'hi0_app_control',
+      'hi0_app_input',
+    ]);
+    assert.equal(names.includes(HI0_MCP_PRESENT_TOOL_NAME), false);
+    assert.equal(names.includes(HI0_MCP_PRESENT_RPC_TOOL_NAME), false);
+
+    // resources/list includes live-desktop.html but hides present-card.html
+    const resList = await fetch(`${hub.url}/mcp?user=agy-default`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'resources/list', params: {} }),
+    });
+    const resListBody = (await resList.json()) as { result: { resources: Array<{ uri: string }> } };
+    assert.equal(
+      resListBody.result.resources.some((r) => r.uri === HI0_MCP_APP_RESOURCE_URI),
+      true,
+    );
+    assert.equal(
+      resListBody.result.resources.some((r) => r.uri === HI0_MCP_PRESENT_RESOURCE_URI),
+      false,
+    );
+
+    // resources/read allows live-desktop.html and refuses present-card.html
+    const readLive = await fetch(`${hub.url}/mcp?user=agy-default`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'resources/read',
+        params: { uri: HI0_MCP_APP_RESOURCE_URI },
+      }),
+    });
+    const readLiveBody = (await readLive.json()) as { result?: { contents?: unknown[] } };
+    assert.equal(readLiveBody.result?.contents?.length, 1);
+
+    const readPresent = await fetch(`${hub.url}/mcp?user=agy-default`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'resources/read',
+        params: { uri: HI0_MCP_PRESENT_RESOURCE_URI },
+      }),
+    });
+    const readPresentBody = (await readPresent.json()) as { error?: { code: number } };
+    assert.equal(readPresentBody.error?.code, -32002);
+
+    // hi0_search omits deliverable_studio recipe and hi0.studio.* SDK docs
+    const defaultRecipes = searchCodeModeRecipes('blender 3d 工作室 微调');
+    assert.equal(
+      defaultRecipes.some((r) => r.id === 'deliverable_studio'),
+      false,
+    );
+    const searchRes = await fetch(`${hub.url}/mcp?user=agy-default`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: { name: 'hi0_search', arguments: { query: 'studio poster 3d' } },
+      }),
+    });
+    const searchBody = (await searchRes.json()) as {
+      result: { isError: boolean; content: Array<{ text?: string }> };
+    };
+    assert.equal(searchBody.result.isError, false);
+    const searchText = searchBody.result.content[0]?.text ?? '';
+    assert.equal(searchText.includes('deliverable_studio'), false);
+    assert.equal(searchText.includes('hi0.studio.serve_http'), false);
+
+    // Direct calls to hi0_present / hi0_present_rpc are cleanly rejected on both /mcp and /api/mcp/call
+    for (const toolName of [HI0_MCP_PRESENT_TOOL_NAME, HI0_MCP_PRESENT_RPC_TOOL_NAME]) {
+      const blockedMcp = await fetch(`${hub.url}/mcp?user=agy-default`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 7,
+          method: 'tools/call',
+          params: { name: toolName, arguments: { title: 'Blocked' } },
+        }),
+      });
+      const blockedBody = (await blockedMcp.json()) as {
+        result: { isError: boolean; content: Array<{ text?: string }> };
+      };
+      assert.equal(blockedBody.result.isError, true);
+      assert.match(blockedBody.result.content[0]?.text ?? '', /Studio Apps are disabled/);
+    }
+
+    const blockedRest = await fetch(`${hub.url}/api/mcp/call`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Hi0-User': 'agy-default' },
+      body: JSON.stringify({ tool: HI0_MCP_PRESENT_TOOL_NAME, input: { title: 'Blocked' } }),
+    });
+    assert.equal(blockedRest.status, 400);
+
+    // Studio HTTP endpoints return 404 when disabled
+    const healthRes = await fetch(`${hub.url}/api/mcp-app-proxy/health`);
+    assert.equal(healthRes.status, 404);
+    const openStudioRes = await fetch(`${hub.url}/api/space/studios/open`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ studioId: 'demo' }),
+    });
+    assert.equal(openStudioRes.status, 404);
+  } finally {
+    await hub.close();
+    rmSync(wsDir, { recursive: true, force: true });
+    if (prevFlag !== undefined) {
+      process.env.HI0_ENABLE_STUDIO_APPS = prevFlag;
+    } else {
+      delete process.env.HI0_ENABLE_STUDIO_APPS;
+    }
   }
 });

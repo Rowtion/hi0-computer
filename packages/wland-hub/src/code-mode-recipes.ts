@@ -6,6 +6,8 @@
  * immediately runnable Python/JS recipes on demand when `hi0_search(query)` matches.
  */
 
+import { isStudioAppsEnabled } from './mcp-present.js';
+
 export interface CodeModeRecipe {
   id: string;
   title: string;
@@ -250,13 +252,20 @@ return { count: links.length, links };`,
   },
 ];
 
-export function searchCodeModeRecipes(query?: string, limit = 3): CodeModeRecipe[] {
+export function searchCodeModeRecipes(
+  query?: string,
+  limit = 3,
+  options?: { enableStudioApps?: boolean },
+): CodeModeRecipe[] {
+  const pool = isStudioAppsEnabled(options?.enableStudioApps)
+    ? CODE_MODE_RECIPES
+    : CODE_MODE_RECIPES.filter((r) => r.id !== 'deliverable_studio');
   const q = (query ?? '').trim().toLowerCase();
   if (!q) {
-    return CODE_MODE_RECIPES.slice(0, Math.min(limit, 2));
+    return pool.slice(0, Math.min(limit, 2));
   }
   const tokens = q.split(/[\s,./_-]+/).filter(Boolean);
-  const scored = CODE_MODE_RECIPES.map((recipe) => {
+  const scored = pool.map((recipe) => {
     let score = 0;
     const hay = `${recipe.id} ${recipe.title} ${recipe.summary} ${recipe.keywords.join(' ')}`.toLowerCase();
     if (hay.includes(q)) score += 6;
@@ -274,5 +283,5 @@ export function searchCodeModeRecipes(query?: string, limit = 3): CodeModeRecipe
     .slice(0, limit)
     .map((s) => s.recipe);
 
-  return hits.length > 0 ? hits : CODE_MODE_RECIPES.slice(0, 1);
+  return hits.length > 0 ? hits : pool.slice(0, 1);
 }

@@ -7,7 +7,7 @@ export {
 } from './arbiter.js';
 export {
   CODE_MODE_MCP_TOOL_DEFINITIONS,
-  HI0_CODE_MODE_INSTRUCTIONS,
+  getCodeModeInstructions,
 } from './code-mode-mcp.js';
 export {
   DeclaredOutputsStore,
@@ -40,6 +40,7 @@ export {
   type McpViewerMeta,
 } from './mcp-app.js';
 export { HI0_BEHAVIOR_CHARTER, McpBehaviorGovernor } from './mcp-behavior.js';
+export { isStudioAppsEnabled } from './mcp-present.js';
 export { HI0_AGENT_PROACTIVE_GUIDE, HI0_PURE_WAYLAND_POLICY_NOTE } from './mcp-extensions.js';
 export {
   buildMcpResourcesCatalog,

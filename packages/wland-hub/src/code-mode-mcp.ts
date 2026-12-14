@@ -147,12 +147,20 @@ export const CODE_MODE_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] 
   },
 ];
 
-export const HI0_CODE_MODE_INSTRUCTIONS = [
+const HI0_CODE_MODE_BASE_INSTRUCTIONS = [
   'Hi0 Efficiency Model — Code Mode (10-40x faster — every extra LLM round costs 10-30s):',
   '1. Code First, Stage Second: use `hi0_execute` (Python or JavaScript with pre-imported `hi0` SDK) to generate spreadsheets (openpyxl), reports (markdown/docx/pdf), charts (matplotlib/Pillow/SVG), and interactive HTML pages in 1 turn, then call `hi0.app.launch(...)` to display them live in Hi0 Computer.',
   '2. Keep Loops & Filtering in Code: NEVER do cell-by-cell or click-by-click LLM round-trips. Put `hi0.ui.observe()`, filtering, retries, and `for`/`if` GUI loops inside a single `hi0_execute` script so raw DOM/AT-SPI trees stay in the container.',
   '3. Progressive Discovery & Optional Host Workspace: call `hi0_search(query=...)` once at start to inspect windows/apps and retrieve high-speed code recipes. Only pass `workspacePath` when the task explicitly operates on files in the user’s host project folder; omit it for standalone web research, reports, charts, HTML digests, or deliverables in the Hi0 Space.',
   '4. Save & Publish ONLY Final Deliverables: write final files into `os.getcwd()` (which is `/host/<project>` when mounted, else `/workspace/out/`) AND call `hi0.deliver(path, "<clear human title in user language>")` — including files built inside GUI apps (save/export to disk first, then call `hi0.deliver`). NEVER publish debug screenshots, CSS/JS modules, or scratch files.',
   '5. Milestones, Live Stage & Visual Checks: call `hi0.phase("<short milestone>")` at major transitions so Hi0 overlays live intent directly on the desktop screen. For live GUI workflows (Chromium browsing, Blender, Inkscape, LibreOffice) when `hi0_search` reports `liveViewerOpen: false`, launch the initial app/URL in a quick 1-2s first `hi0_execute` call so the host opens the right-side live pane BEFORE your main browsing/editing loop — and leave the main GUI window open when finishing unless asked to close it. Pass `includeScreenshot=true` on your final `hi0_execute` instead of separate screenshot loops.',
-  '6. Studio Apps (`hi0_present`): when a deliverable benefits from visual inspection or live fine-tuning (briefings, 3D CAD, photo/video grading, financial scenarios, interactive charts, audio/vector tools), serve a Studio App via `hi0.studio.serve_http(name, port, ...)` and mount it inline via `hi0_present(title=..., app={"port": port, "path": "/"}, imagePath=..., files=[...])`. Narrow inline card craft rules (~640px wide): NEVER render a second title header inside the HTML (the outer card already renders the title bar); keep top controls to ONE compact bar (<=44px); prefer a clean single-column scannable list with inline expand/drawer detail over box-in-box cards or tall summary grids; load `./__hi0/studio.css` (or use `var(--hi0-*)` tokens) and respect `window.hi0.theme`.',
-].join(' ');
+];
+
+const HI0_STUDIO_APPS_INSTRUCTION =
+  '6. Studio Apps (`hi0_present`): when a deliverable benefits from visual inspection or live fine-tuning (briefings, 3D CAD, photo/video grading, financial scenarios, interactive charts, audio/vector tools), serve a Studio App via `hi0.studio.serve_http(name, port, ...)` and mount it inline via `hi0_present(title=..., app={"port": port, "path": "/"}, imagePath=..., files=[...])`. Narrow inline card craft rules (~640px wide): NEVER render a second title header inside the HTML (the outer card already renders the title bar); keep top controls to ONE compact bar (<=44px); prefer a clean single-column scannable list with inline expand/drawer detail over box-in-box cards or tall summary grids; load `./__hi0/studio.css` (or use `var(--hi0-*)` tokens) and respect `window.hi0.theme`.';
+
+export function getCodeModeInstructions(enableStudioApps = false): string {
+  return enableStudioApps
+    ? [...HI0_CODE_MODE_BASE_INSTRUCTIONS, HI0_STUDIO_APPS_INSTRUCTION].join(' ')
+    : HI0_CODE_MODE_BASE_INSTRUCTIONS.join(' ');
+}

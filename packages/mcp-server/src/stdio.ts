@@ -6,11 +6,12 @@ import {
   CODE_MODE_MCP_TOOL_DEFINITIONS,
   detectMcpAppHostProfile,
   formatToolCallJsonRpcResult,
+  getCodeModeInstructions,
   HI0_AGENT_PROACTIVE_GUIDE,
   HI0_BEHAVIOR_CHARTER,
-  HI0_CODE_MODE_INSTRUCTIONS,
   HI0_PURE_WAYLAND_POLICY_NOTE,
   isConcurrentReadOnlyMcpRequest,
+  isStudioAppsEnabled,
   MCP_APP_EXTENSION_ID,
   MCP_APP_MIME_TYPE,
   MCP_DEFAULT_PROTOCOL_VERSION,
@@ -324,7 +325,7 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://
           serverInfo: MCP_SERVER_INFO,
           instructions: legacyMode
             ? `Connected to Hi0 (isolated Linux ARM64 desktop). ${HI0_BEHAVIOR_CHARTER} Use app_launch for GUI apps/URLs/scripts, and hi0-app install/register/open in shell_exec for Linux or self-built apps. Read MCP resources hi0://space/overview, hi0://store/catalog, and hi0://apps/<appId>/guide. For login/2FA, call human_takeover (Hi0 never stores passwords). ${HI0_PURE_WAYLAND_POLICY_NOTE} ${HI0_AGENT_PROACTIVE_GUIDE}`
-            : `Connected to Hi0 (isolated Linux desktop — Hi0 Code Mode). ${HI0_CODE_MODE_INSTRUCTIONS} ${HI0_PURE_WAYLAND_POLICY_NOTE} ${HI0_AGENT_PROACTIVE_GUIDE}`,
+            : `Connected to Hi0 (isolated Linux desktop — Hi0 Code Mode). ${getCodeModeInstructions(isStudioAppsEnabled())} ${HI0_PURE_WAYLAND_POLICY_NOTE} ${HI0_AGENT_PROACTIVE_GUIDE}`,
         });
         if (!clientSupportsRoots) {
           void syncHarnessRoots();
@@ -341,7 +342,9 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://
         const legacyMode = process.env.HI0_MCP_LEGACY_TOOLS === '1';
         const activeTools = legacyMode ? MCP_TOOL_CATALOG : CODE_MODE_MCP_TOOL_DEFINITIONS;
         sendResult(id, {
-          tools: buildToolListForClient(activeTools, mcpAppHostProfile),
+          tools: buildToolListForClient(activeTools, mcpAppHostProfile, {
+            enableStudioApps: isStudioAppsEnabled(),
+          }),
         });
         return;
       }

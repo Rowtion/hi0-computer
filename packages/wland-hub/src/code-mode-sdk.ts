@@ -1038,7 +1038,7 @@ if __name__ == "__main__":
     main()
 `;
 
-export const HI0_SDK_QUICK_REFERENCE = `
+const HI0_SDK_BASE_QUICK_REFERENCE = `
 hi0 SDK (pre-imported in hi0_execute for both Python and JavaScript):
   hi0.phase(title)                                     # Record milestone chapter on Hi0 Dynamic Island
   hi0.deliver(path, title)                             # Publish final user-facing deliverable to Hi0 Outputs Library (human title!)
@@ -1060,6 +1060,15 @@ hi0 SDK (pre-imported in hi0_execute for both Python and JavaScript):
   hi0.ui.pointer("drag", x=100, y=200, endX=300, endY=400, app?)  # Drag from (x,y) to (endX,endY); also "move"|"click"|"dblclick"|"right_click"|"wheel"|"key"|"stroke"
   hi0.ui.wait(ms)                                      # Pure delay sleeps locally (0 RPC cost!); pass settled=True / text="..." / window="..." for conditional wait
   hi0.files.list/read/write/edit/link_host_folder(...) # Or use native open()/fs directly on os.getcwd() (/host/<project> when mounted, else /workspace)!
-  hi0.studio.serve_http(name, port, script_code, executable?, args?, env?)  # Run ANY bespoke Deliverable Studio server (HTML/JS UI + real container backend) -> hi0_present(app={port, path:"/"})
-  hi0.studio.serve_dir(name, port, root_dir)           # Serve any custom static HTML/WebGL/SVG studio directory -> hi0_present(app={port, path:"/"})
 `.trim();
+
+const HI0_SDK_STUDIO_QUICK_REFERENCE = [
+  '  hi0.studio.serve_http(name, port, script_code, executable?, args?, env?)  # Run ANY bespoke Deliverable Studio server (HTML/JS UI + real container backend) -> hi0_present(app={port, path:"/"})',
+  '  hi0.studio.serve_dir(name, port, root_dir)           # Serve any custom static HTML/WebGL/SVG studio directory -> hi0_present(app={port, path:"/"})',
+].join('\n');
+
+export function getSdkQuickReference(enableStudioApps = false): string {
+  return enableStudioApps
+    ? `${HI0_SDK_BASE_QUICK_REFERENCE}\n${HI0_SDK_STUDIO_QUICK_REFERENCE}`
+    : HI0_SDK_BASE_QUICK_REFERENCE;
+}
