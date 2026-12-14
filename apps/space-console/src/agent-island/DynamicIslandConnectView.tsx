@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Bot, Check, ChevronLeft, Copy, LoaderCircle, Plus, X } from 'lucide-react';
-import { Hi0Wordmark } from '../components/Hi0BootLogo';
+import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { useI18n } from '../i18n';
 import {
   BUILTIN_AGENT_META,
@@ -408,7 +408,7 @@ export function DynamicIslandConnectView({
       {/* Static hairline visual connection bridge */}
       <div className="hi0-di-bridge" aria-hidden="true">
         <div className="hi0-di-bridge-tile hi0-di-bridge-tile--brand">
-          <Hi0Wordmark style={{ height: 14, width: 'auto' }} />
+          <Hi0ComputerMark style={{ height: 24, width: 24 }} />
         </div>
         <span className="hi0-di-bridge-line" data-connected={connectedCount > 0} aria-hidden="true" />
         {activePreviewMeta ? (

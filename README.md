@@ -1,9 +1,9 @@
 <p align="center">
   <a href="https://hi0.app">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="assets/hi0-logo-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="assets/hi0-logo-light.svg" />
-      <img alt="Hi0 Computer" src="assets/hi0-logo-light.svg" height="44" />
+      <source media="(prefers-color-scheme: dark)" srcset="assets/hi0-mark-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="assets/hi0-mark-light.svg" />
+      <img alt="Hi0 Computer" src="assets/hi0-mark-light.svg" height="68" />
     </picture>
   </a>
 </p>
@@ -12,7 +12,7 @@
 
 <p align="center">
   <strong>Give any AI a computer to use. <em>Right inside yours.</em></strong><br />
-  Free, Open Source, Local First.
+  A software computer, as computer software. · Free, Open Source, Local First.
 </p>
 
 <p align="center">

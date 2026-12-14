@@ -22,7 +22,7 @@ import {
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { Badge, Button } from '../ui';
-import { Hi0Wordmark } from '../components/Hi0BootLogo';
+import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { RollingNumber } from '../agent-island';
 import {
   formatUpdateSpeed,
@@ -834,7 +834,7 @@ export function SettingsModal({
                 {currentRoute === 'general/about' ? (
                   <>
                     <div className="hi0-macset__about-hero">
-                      <Hi0Wordmark style={{ height: 34, width: 'auto' }} />
+                      <Hi0ComputerMark style={{ height: 56, width: 56 }} />
                       <div className="hi0-macset__about-name">Hi0 Computer</div>
                       <div className="hi0-macset__about-ver">
                         <span className="hi0-macset__mono">v{HI0_OS_VERSION}</span>

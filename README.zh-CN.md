@@ -1,9 +1,9 @@
 <p align="center">
   <a href="https://hi0.app">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="assets/hi0-logo-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="assets/hi0-logo-light.svg" />
-      <img alt="Hi0 Computer" src="assets/hi0-logo-light.svg" height="44" />
+      <source media="(prefers-color-scheme: dark)" srcset="assets/hi0-mark-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="assets/hi0-mark-light.svg" />
+      <img alt="Hi0 Computer" src="assets/hi0-mark-light.svg" height="68" />
     </picture>
   </a>
 </p>
@@ -12,7 +12,7 @@
 
 <p align="center">
   <strong>让任何 AI 都能用上电脑。<em>就跑在你的电脑里。</em></strong><br />
-  免费、开源、本地优先。
+  像普通软件一样打开的虚拟电脑 · 免费、开源、本地优先。
 </p>
 
 <p align="center">
