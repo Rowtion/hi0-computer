@@ -38,10 +38,12 @@ import {
 import {
   computeContainedRect,
   createHostBrowserWindowEntry,
+  HOST_BROWSER_HIDDEN_SLEEP_MS,
   HostBrowserViewport,
   reconcileHostBrowserTabs,
   resolveHostBrowserPointerHighlight,
   shouldHideWaylandStatusPill,
+  shouldSleepHostBrowserStream,
   useHostBrowserController,
   type BrowserBackendKind,
 } from './components/HostBrowserViewport';
@@ -2067,9 +2069,42 @@ export function WlandStage({
     };
   }, [hasEverBeenReady, isAgentControl]);
 
+  const [displaySleeping, setDisplaySleeping] = useState<boolean>(
+    () => typeof document !== 'undefined' && shouldSleepHostBrowserStream(document.visibilityState),
+  );
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    let sleepTimer: number | null = null;
+    const syncVisibility = () => {
+      if (shouldSleepHostBrowserStream(document.visibilityState)) {
+        if (sleepTimer === null) {
+          sleepTimer = window.setTimeout(() => {
+            sleepTimer = null;
+            if (shouldSleepHostBrowserStream(document.visibilityState)) {
+              setDisplaySleeping(true);
+            }
+          }, HOST_BROWSER_HIDDEN_SLEEP_MS);
+        }
+      } else {
+        if (sleepTimer !== null) {
+          window.clearTimeout(sleepTimer);
+          sleepTimer = null;
+        }
+        setDisplaySleeping(false);
+      }
+    };
+    syncVisibility();
+    document.addEventListener('visibilitychange', syncVisibility);
+    return () => {
+      if (sleepTimer !== null) window.clearTimeout(sleepTimer);
+      document.removeEventListener('visibilitychange', syncVisibility);
+    };
+  }, []);
+
   useEffect(() => {
     const el = containerRef.current;
-    if (!el || !hasEverBeenReady) return;
+    if (!el || !hasEverBeenReady || displaySleeping) return;
 
     let cancelled = false;
     let instance: Wland | null = null;
@@ -2434,7 +2469,7 @@ export function WlandStage({
       onWindowsChangeRef.current?.(withHostBrowserWindowEntry([]), { webgl: 0, canvas2d: 0 });
       instance?.dispose();
     };
-  }, [hasEverBeenReady, reconnectTick, clientId]);
+  }, [hasEverBeenReady, reconnectTick, clientId, displaySleeping]);
 
   const snapPreviewRect = (() => {
     if (!dragSnapZone) return null;

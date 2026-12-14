@@ -523,6 +523,12 @@ export function createHostBrowserWindowEntry(opts: {
   };
 }
 
+export const HOST_BROWSER_HIDDEN_SLEEP_MS = 2_000;
+
+export function shouldSleepHostBrowserStream(visibilityState: string): boolean {
+  return visibilityState === 'hidden';
+}
+
 export function shouldHideWaylandStatusPill(opts: {
   isHostBrowserMode: boolean;
   browserVisible: boolean;
@@ -850,6 +856,9 @@ export function HostBrowserViewport({
   };
 
   const sendCurrentViewportResize = (force = false) => {
+    if (typeof document !== 'undefined' && shouldSleepHostBrowserStream(document.visibilityState)) {
+      return;
+    }
     const wrapper = wrapperRef.current;
     if (!wrapper) return;
     const clamped = clampBrowserViewportSize(wrapper.clientWidth, wrapper.clientHeight);
@@ -914,12 +923,36 @@ export function HostBrowserViewport({
     if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
 
     let disposed = false;
+    let sleeping =
+      typeof document !== 'undefined' && shouldSleepHostBrowserStream(document.visibilityState);
     let activeSocket: WebSocket | null = null;
     let reconnectTimer: number | null = null;
+    let hiddenSleepTimer: number | null = null;
     let attempt = 0;
 
     let pendingFrame: DecodedHostBrowserFrame | null = null;
     let decoding = false;
+
+    const closeActiveSocketQuietly = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      pendingFrame = null;
+      if (activeSocket) {
+        activeSocket.onopen = null;
+        activeSocket.onmessage = null;
+        activeSocket.onerror = null;
+        activeSocket.onclose = null;
+        try {
+          activeSocket.close();
+        } catch {
+          // Ignore
+        }
+        activeSocket = null;
+      }
+      wsRef.current = null;
+    };
 
     const drawDecodedFrame = async (frame: DecodedHostBrowserFrame) => {
       const canvas = canvasRef.current;
@@ -1032,7 +1065,7 @@ export function HostBrowserViewport({
     };
 
     const scheduleReconnect = () => {
-      if (disposed || reconnectTimer !== null) return;
+      if (disposed || sleeping || reconnectTimer !== null) return;
       const delay = computeReconnectDelayMs(attempt);
       attempt += 1;
       setConnectionState('reconnecting');
@@ -1043,7 +1076,7 @@ export function HostBrowserViewport({
     };
 
     const connect = () => {
-      if (disposed) return;
+      if (disposed || sleeping) return;
       const targetUrl =
         wsUrl ?? buildHostBrowserWsUrl(window.location.protocol, window.location.host, clientId);
       let sock: WebSocket;
@@ -1149,44 +1182,59 @@ export function HostBrowserViewport({
       };
     };
 
-    const onWake = () => {
-      if (disposed || document.visibilityState === 'hidden') return;
+    const onVisibilityOrOnline = () => {
+      if (disposed) return;
+      if (shouldSleepHostBrowserStream(document.visibilityState)) {
+        if (hiddenSleepTimer === null && !sleeping) {
+          hiddenSleepTimer = window.setTimeout(() => {
+            hiddenSleepTimer = null;
+            if (!disposed && shouldSleepHostBrowserStream(document.visibilityState)) {
+              sleeping = true;
+              closeActiveSocketQuietly();
+            }
+          }, HOST_BROWSER_HIDDEN_SLEEP_MS);
+        }
+        return;
+      }
+      if (hiddenSleepTimer !== null) {
+        window.clearTimeout(hiddenSleepTimer);
+        hiddenSleepTimer = null;
+      }
+      if (sleeping) {
+        sleeping = false;
+        attempt = 0;
+        lastSentResizeSigRef.current = '';
+        connect();
+        return;
+      }
       if (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED) {
         if (reconnectTimer !== null) {
           window.clearTimeout(reconnectTimer);
           reconnectTimer = null;
         }
         attempt = 0;
+        lastSentResizeSigRef.current = '';
         connect();
+      } else {
+        sendCurrentViewportResizeRef.current(false);
       }
     };
 
-    connect();
-    window.addEventListener('online', onWake);
-    document.addEventListener('visibilitychange', onWake);
+    if (!sleeping) {
+      connect();
+    }
+    window.addEventListener('online', onVisibilityOrOnline);
+    document.addEventListener('visibilitychange', onVisibilityOrOnline);
 
     return () => {
       disposed = true;
-      pendingFrame = null;
-      window.removeEventListener('online', onWake);
-      document.removeEventListener('visibilitychange', onWake);
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
-        reconnectTimer = null;
+      window.removeEventListener('online', onVisibilityOrOnline);
+      document.removeEventListener('visibilitychange', onVisibilityOrOnline);
+      if (hiddenSleepTimer !== null) {
+        window.clearTimeout(hiddenSleepTimer);
+        hiddenSleepTimer = null;
       }
-      if (activeSocket) {
-        activeSocket.onopen = null;
-        activeSocket.onmessage = null;
-        activeSocket.onerror = null;
-        activeSocket.onclose = null;
-        try {
-          activeSocket.close();
-        } catch {
-          // Ignore
-        }
-        activeSocket = null;
-      }
-      wsRef.current = null;
+      closeActiveSocketQuietly();
     };
   }, [clientId, wsUrl]);
 

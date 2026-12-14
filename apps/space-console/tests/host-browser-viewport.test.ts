@@ -432,3 +432,13 @@ test('shouldHideWaylandStatusPill suppresses Wayland reconnecting pill only when
     false,
   );
 });
+
+test('hidden background tabs sleep /ws/host-browser and /ws/display streams cleanly', async () => {
+  const { HOST_BROWSER_HIDDEN_SLEEP_MS, shouldSleepHostBrowserStream } = await import(
+    '../src/components/HostBrowserViewport'
+  );
+  assert.equal(HOST_BROWSER_HIDDEN_SLEEP_MS, 2000);
+  assert.equal(shouldSleepHostBrowserStream('hidden'), true);
+  assert.equal(shouldSleepHostBrowserStream('visible'), false);
+  assert.equal(shouldSleepHostBrowserStream('prerender'), false);
+});

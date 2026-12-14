@@ -513,6 +513,18 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const upstreamDisplayWsUrl =
     options.upstreamDisplayWsUrl ?? (port === 0 ? 'ws://127.0.0.1:1/ws' : 'ws://127.0.0.1:18080/ws');
   const staticDir = options.staticDir ? resolve(options.staticDir) : null;
+  const consoleBuildId = (() => {
+    if (!staticDir) return null;
+    try {
+      const indexFile = join(staticDir, 'index.html');
+      if (!existsSync(indexFile)) return null;
+      const html = readFileSync(indexFile, 'utf8');
+      const match = html.match(/\/assets\/(index-[A-Za-z0-9_-]+\.js)\b/);
+      return match ? match[1]! : null;
+    } catch {
+      return null;
+    }
+  })();
   const wallpaperDir = options.wallpaperDir ? resolve(options.wallpaperDir) : null;
   const iconStore = new AppIconStore(
     options.baseDataDir
@@ -4701,7 +4713,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
       controlClients.delete(ws);
     });
     controlClients.add(ws);
-    ws.send(JSON.stringify(makeStateEvent()));
+    const initialControlState = consoleBuildId
+      ? { ...makeStateEvent(), consoleBuildId }
+      : makeStateEvent();
+    ws.send(JSON.stringify(initialControlState));
 
     ws.on('message', async (raw) => {
       try {

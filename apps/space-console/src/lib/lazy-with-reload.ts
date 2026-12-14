@@ -15,6 +15,19 @@ export function isStaleChunkError(err: unknown): boolean {
   );
 }
 
+/**
+ * Determine whether a reconnecting console tab should silently reload onto a newer
+ * frontend bundle after an in-place Hub/app upgrade.
+ */
+export function shouldReloadForBuildId(
+  initialBuildId: string | null,
+  incomingBuildId: unknown,
+): boolean {
+  if (!initialBuildId || typeof incomingBuildId !== 'string') return false;
+  const trimmed = incomingBuildId.trim();
+  return trimmed.length > 0 && trimmed !== initialBuildId;
+}
+
 function isMcpEmbedFrame(): boolean {
   if (typeof window === 'undefined') return false;
   try {

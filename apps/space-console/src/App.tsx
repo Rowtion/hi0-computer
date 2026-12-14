@@ -71,7 +71,7 @@ import { classifyWorkspaceFile } from './native-apps/file-types';
 import type { ThemePreference } from './onboarding/Hi0Onboarding';
 import type { HostMcpClientStatus } from './onboarding/ai-agents';
 
-import { lazyWithReload } from './lib/lazy-with-reload';
+import { lazyWithReload, requestAppReload, shouldReloadForBuildId } from './lib/lazy-with-reload';
 
 const SettingsModal = lazyWithReload(() =>
   import('./chat/SettingsModal').then((m) => ({ default: m.SettingsModal })),
@@ -952,6 +952,15 @@ export function App() {
     let ws: WebSocket | null = null;
     let retryTimer: number | null = null;
     let attempt = 0;
+    let initialConsoleBuildId: string | null = null;
+    let pendingBuildReload = false;
+
+    const triggerBuildReloadIfVisible = () => {
+      if (cancelled || !pendingBuildReload) return;
+      if (document.visibilityState !== 'visible') return;
+      pendingBuildReload = false;
+      requestAppReload(false);
+    };
 
     const scheduleReconnect = () => {
       if (cancelled || retryTimer !== null) return;
@@ -975,8 +984,20 @@ export function App() {
       };
       sock.onmessage = (event) => {
         try {
-          const msg = JSON.parse(String(event.data)) as HubServerEvent;
+          const msg = JSON.parse(String(event.data)) as HubServerEvent & {
+            consoleBuildId?: unknown;
+          };
           if (msg.type === 'session.state') {
+            const incomingBuildId =
+              typeof msg.consoleBuildId === 'string' ? msg.consoleBuildId.trim() : '';
+            if (incomingBuildId) {
+              if (initialConsoleBuildId === null) {
+                initialConsoleBuildId = incomingBuildId;
+              } else if (shouldReloadForBuildId(initialConsoleBuildId, incomingBuildId)) {
+                pendingBuildReload = true;
+                triggerBuildReloadIfVisible();
+              }
+            }
             setControlState(msg.state);
             setControlLocked(Boolean(msg.locked));
             if (msg.state !== 'AWAITING_HUMAN') {
@@ -1050,6 +1071,10 @@ export function App() {
 
     const onWake = () => {
       if (cancelled || document.hidden) return;
+      if (pendingBuildReload) {
+        triggerBuildReloadIfVisible();
+        return;
+      }
       if (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED) {
         if (retryTimer !== null) {
           window.clearTimeout(retryTimer);
