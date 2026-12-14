@@ -159,9 +159,11 @@ test('Hub /api/capabilities endpoints and /api/store/install auto-ensure capabil
   });
   const base = `http://127.0.0.1:${hub.port}`;
 
+  const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+
   try {
     // 1. GET /api/capabilities initially empty
-    const r0 = await fetch(`${base}/api/capabilities`);
+    const r0 = await fetch(`${base}/api/capabilities`, { headers: authHeaders });
     assert.equal(r0.status, 200);
     const d0 = (await r0.json()) as { ok: boolean; enabledIds: string[]; packs: Array<{ id: string }>; presets: Array<{ id: string }> };
     assert.equal(d0.ok, true);
@@ -172,7 +174,7 @@ test('Hub /api/capabilities endpoints and /api/store/install auto-ensure capabil
     // 2. Reject unknown pack ID with 400
     const rBad = await fetch(`${base}/api/capabilities/install`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ id: 'nonexistent-pack' }),
     });
     assert.equal(rBad.status, 400);
@@ -180,7 +182,7 @@ test('Hub /api/capabilities endpoints and /api/store/install auto-ensure capabil
     // 3. Install via Onboarding presetId ('creative-3d' -> office-fonts + graphics-3d + quota bump)
     const rPreset = await fetch(`${base}/api/capabilities/install`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ presetId: 'creative-3d', applyRecommendedQuota: true }),
     });
     assert.equal(rPreset.status, 200);
@@ -192,7 +194,7 @@ test('Hub /api/capabilities endpoints and /api/store/install auto-ensure capabil
     // 4. Uninstall office-fonts while unused -> succeeds
     const rRm = await fetch(`${base}/api/capabilities/uninstall`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ id: 'office-fonts' }),
     });
     assert.equal(rRm.status, 200);
@@ -201,7 +203,7 @@ test('Hub /api/capabilities endpoints and /api/store/install auto-ensure capabil
     // 5. Store install app-okular with autoInstallCapabilities: false -> 409 CAPABILITIES_REQUIRED
     const rStoreCheck = await fetch(`${base}/api/store/install`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ itemId: 'app-okular', autoInstallCapabilities: false }),
     });
     assert.equal(rStoreCheck.status, 409);
@@ -211,7 +213,7 @@ test('Hub /api/capabilities endpoints and /api/store/install auto-ensure capabil
     // 6. Store install app-okular default -> auto-installs office-fonts + installs okular
     const rStoreInst = await fetch(`${base}/api/store/install`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ itemId: 'app-okular' }),
     });
     assert.equal(rStoreInst.status, 200);
@@ -223,7 +225,7 @@ test('Hub /api/capabilities endpoints and /api/store/install auto-ensure capabil
     // 7. Uninstall office-fonts while Okular is installed -> 409 CAPABILITY_IN_USE
     const rBlocked = await fetch(`${base}/api/capabilities/uninstall`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ id: 'office-fonts' }),
     });
     assert.equal(rBlocked.status, 409);

@@ -520,7 +520,15 @@ export class OsUserManager {
   }
 
   resolveOrCreate(rawIdentity: string, source: 'mcp-host' | 'manual' = 'mcp-host'): OsUser {
-    const normalized = normalizeUserIdentity(rawIdentity);
+    const clean = (rawIdentity || '').trim();
+    const lowerClean = clean.toLowerCase();
+    if (lowerClean === 'admin' || lowerClean === 'hi0-builtin') {
+      throw new Error('Cannot resolve or create built-in admin user');
+    }
+    const normalized = normalizeUserIdentity(clean);
+    if (normalized.id === 'admin') {
+      throw new Error('Cannot resolve or create built-in admin user');
+    }
     const existing = this.users.get(normalized.id);
     if (existing) {
       this.ensureUserHome(existing.id);
@@ -619,9 +627,9 @@ export class OsUserManager {
       tool === 'workspace_files' &&
       user.trustLevel === 'readonly' &&
       typeof input?.action === 'string' &&
-      ['write', 'edit', 'mkdir', 'copy', 'delete', 'rename'].includes(input.action)
+      ['write', 'edit', 'mkdir', 'copy', 'delete', 'rename', 'link_host_folder'].includes(input.action)
     ) {
-      return { allowed: false, reason: `只读用户「${user.displayName}」禁止写入工作区文件` };
+      return { allowed: false, reason: `只读用户「${user.displayName}」禁止写入或链接工作区文件` };
     }
     if (tool === 'human_takeover' && user.trustLevel === 'readonly') {
       return { allowed: false, reason: `只读用户「${user.displayName}」不能触发人类接管` };

@@ -8,14 +8,13 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, posix, resolve, win32 } from 'node:path';
-import { findExecutableOnPath } from './platform.js';
+import { findExecutableOnPath, realpathCanonical } from './platform.js';
 
 export type HostBrowserKind = 'chrome' | 'edge' | 'brave' | 'chromium' | 'arc' | 'custom';
 
@@ -613,7 +612,7 @@ export async function terminateHostBrowserProcess(
 
 function safeRealpath(p: string): string {
   try {
-    return typeof realpathSync.native === 'function' ? realpathSync.native(p) : realpathSync(p);
+    return realpathCanonical(p);
   } catch {
     return resolve(p);
   }

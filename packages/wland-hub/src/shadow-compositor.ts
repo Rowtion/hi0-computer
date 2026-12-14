@@ -346,19 +346,15 @@ export function expandWindowAppNeedles(rawApp: string): string[] {
     }
   };
   if (needle === 'chromium' || needle === 'chrome' || needle === 'browser') {
-    push('chrome-127.0.0.1__browser_t_', 'chromium', 'chrome', 'google-chrome');
+    push('chromium', 'chrome', 'google-chrome');
   } else if (needle === 'vscode' || needle === 'code') {
     push('com.microsoft.vscode', 'vscode', 'code', 'visual studio code');
   } else if (needle === 'libreoffice-calc' || needle === 'calc') {
     push('libreoffice-calc', 'scalc', 'calc');
   } else if (needle === 'libreoffice-writer' || needle === 'writer') {
     push('libreoffice-writer', 'swriter', 'writer');
-  } else if (needle === 'files' || needle === 'nautilus') {
-    push('nautilus', 'pcmanfm', 'files');
   } else if (needle === 'terminal' || needle === 'foot') {
     push('foot', 'terminal');
-  } else if (needle === 'canvas') {
-    push('chrome-127.0.0.1__apps_canvas', 'apps_canvas', 'canvas', '画板');
   }
   return out;
 }

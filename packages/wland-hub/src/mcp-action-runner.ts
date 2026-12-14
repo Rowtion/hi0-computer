@@ -57,7 +57,6 @@ export interface McpToolCallMeta {
 
 export function createMcpActionRunner(deps: {
   demoMode: boolean;
-  enableStudioApps?: boolean;
   autoYieldOnAgentTask: boolean;
   configuredExternalAgentIdleYieldMs?: number;
   workspaceDir?: string;
@@ -155,13 +154,20 @@ export function createMcpActionRunner(deps: {
       };
     }
     const rawIdentity = (meta?.userId || meta?.client || '').trim();
-    const resolvedOsUser: OsUser | null =
-      tokenUser ??
-      (meta?.trustedInternalAdmin
-        ? deps.osUsers.get('admin')!
-        : deps.demoMode
-          ? deps.osUsers.resolveOrCreate(rawIdentity || 'preview-agent', 'mcp-host')
-          : deps.osUsers.resolveExisting(rawIdentity));
+    let resolvedOsUser: OsUser | null = tokenUser;
+    if (!resolvedOsUser) {
+      if (meta?.trustedInternalAdmin) {
+        resolvedOsUser = deps.osUsers.get('admin')!;
+      } else if (deps.demoMode) {
+        try {
+          resolvedOsUser = deps.osUsers.resolveOrCreate(rawIdentity || 'preview-agent', 'mcp-host');
+        } catch {
+          resolvedOsUser = null;
+        }
+      } else {
+        resolvedOsUser = deps.osUsers.resolveExisting(rawIdentity);
+      }
+    }
     if (!resolvedOsUser) {
       const snap = deps.arbiter.getSnapshot();
       return {
@@ -680,6 +686,25 @@ export function createMcpActionRunner(deps: {
                 disposition: { delivery: 'not_delivered', retry: 'safe' },
               };
             } else {
+              const linkAccess = deps.osUsers.checkToolAccess(osUser, 'workspace_files', {
+                action: 'link_host_folder',
+                path: requestedWorkspacePath,
+              });
+              if (!linkAccess.allowed) {
+                const snap = deps.arbiter.getSnapshot();
+                result = {
+                  ok: false,
+                  error: {
+                    code: 'ACTION_BLOCKED',
+                    message:
+                      linkAccess.reason ??
+                      `User "${osUser.displayName}" (${osUser.id}) is not allowed to request host folder linking.`,
+                  },
+                  epoch: intentEpoch,
+                  controlState: snap.state,
+                  disposition: { delivery: 'not_delivered', retry: 'safe' },
+                };
+              } else {
               const decision = await deps.requestHostFolderLinkFromMcp({
                 hostPath: requestedWorkspacePath,
                 client,
@@ -721,6 +746,7 @@ export function createMcpActionRunner(deps: {
                 };
               } else {
                 approval = deps.findApprovedHostRoot(requestedWorkspacePath);
+              }
               }
             }
           }
@@ -814,18 +840,14 @@ export function createMcpActionRunner(deps: {
         } else {
           const query = typeof effectiveInput.query === 'string' ? effectiveInput.query.trim() : '';
           const includeSdk = effectiveInput.includeSdk !== false;
-          const recipes = searchCodeModeRecipes(query, 3, {
-            enableStudioApps: deps.enableStudioApps,
-          });
+          const recipes = searchCodeModeRecipes(query, 3);
           const appListData =
             appListRes.data && typeof appListRes.data === 'object' && !Array.isArray(appListRes.data)
               ? (appListRes.data as Record<string, unknown>)
               : {};
           const MCP_APP_ENGLISH_TITLES: Record<string, string> = {
             chromium: 'Chromium',
-            nautilus: 'Files',
             foot: 'Terminal',
-            canvas: 'Canvas',
             eog: 'Image Viewer',
             'gnome-text-editor': 'Text Editor',
             papers: 'Document Viewer',
@@ -884,7 +906,7 @@ export function createMcpActionRunner(deps: {
                 summary: r.summary,
                 example: r.example,
               })),
-              ...(includeSdk ? { sdkReference: getSdkQuickReference(deps.enableStudioApps) } : {}),
+              ...(includeSdk ? { sdkReference: getSdkQuickReference() } : {}),
               ...(recentDeliverables.length > 0 ? { recentDeliverables } : {}),
               ...(traceRecorder?.isEnabled()
                 ? { recentSessions: traceRecorder.listRecentSessions(5) }
@@ -952,6 +974,8 @@ export function createMcpActionRunner(deps: {
             deps.activeCodeModeAborts.add(abortCtrl);
             try {
               const wsRootLive = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
+              const allowCredentialBinding = (bindingId: string): boolean =>
+                deps.osUsers.checkCredentialAccess(osUser, bindingId).allowed;
               const execRes = await dispatcher.execute({
                 language,
                 code,
@@ -959,7 +983,7 @@ export function createMcpActionRunner(deps: {
                 timeoutMs,
                 signal: abortCtrl.signal,
                 extraEnv: deps.credentialProxy
-                  ? deps.credentialProxy.registry.getGuestEnvMap()
+                  ? deps.credentialProxy.registry.getGuestEnvMap(allowCredentialBinding)
                   : undefined,
                 onOutputChunk: appendOutput,
                 onRpcCall: async (rpcReq) => {
@@ -997,6 +1021,7 @@ export function createMcpActionRunner(deps: {
                       headers: rawHeaders,
                       body: rawBody,
                       timeoutMs: rawTimeout,
+                      isCredentialAllowed: allowCredentialBinding,
                       egressPolicy: {
                         mode: livePolicy.mode,
                         allowedDomains: livePolicy.allowedDomains,
@@ -1687,74 +1712,7 @@ export function createMcpActionRunner(deps: {
     return result;
   }
 
-  function recordPresentActivity(meta: {
-    client: string;
-    userId: string;
-    sessionId?: string;
-    args: Record<string, unknown>;
-    ok: boolean;
-    elapsedMs: number;
-    errorMessage?: string;
-    resultPreview?: string;
-  }): void {
-    const finishedAt = Date.now();
-    const startedAt = Math.max(0, finishedAt - Math.max(0, meta.elapsedMs));
-    const osUser = deps.osUsers.get(meta.userId);
-    const title =
-      typeof meta.args.title === 'string' && meta.args.title.trim()
-        ? meta.args.title.trim().slice(0, 100)
-        : 'Hi0 Studio';
-    const actionId = `act_${++actionSeq}`;
-    const entry: ActivityEntry = {
-      actionId,
-      client: meta.client,
-      userId: osUser?.id ?? meta.userId,
-      userDisplayName: osUser?.displayName ?? meta.client,
-      userColor: osUser?.color,
-      ...(meta.sessionId ? { sessionId: meta.sessionId } : {}),
-      tier: 'T0',
-      tool: 'hi0_present',
-      summary: `Present · ${title}`,
-      ...(meta.resultPreview ? { resultPreview: meta.resultPreview } : {}),
-      status: meta.ok ? 'ok' : 'error',
-      startedAt,
-      finishedAt,
-      elapsedMs: Math.max(0, meta.elapsedMs),
-      outputTail: '',
-      ...(meta.errorMessage ? { errorMessage: meta.errorMessage } : {}),
-    };
-    deps.activityLog.unshift(entry);
-    if (deps.activityLog.length > MAX_ACTIVITY_ENTRIES) {
-      deps.activityLog.length = MAX_ACTIVITY_ENTRIES;
-    }
-    const currentSpaceState = deps.getCurrentSpaceState();
-    const recordedMeta = deps.getTraceRecorder()?.recordCompletedActivity(entry, {
-      input: meta.args,
-      sessionId: meta.sessionId,
-      workspaceName: currentSpaceState.spaceDir ? basename(currentSpaceState.spaceDir) : undefined,
-    });
-    if (recordedMeta) {
-      if (recordedMeta.sessionId) entry.sessionId = recordedMeta.sessionId;
-      entry.traceId = recordedMeta.traceId;
-      entry.traceTitle = recordedMeta.traceTitle;
-      entry.turnId = recordedMeta.turnId;
-      entry.turnTitle = recordedMeta.turnTitle;
-      entry.traceSource = recordedMeta.traceSource;
-      if (recordedMeta.phaseId) entry.phaseId = recordedMeta.phaseId;
-      if (recordedMeta.phaseKind) entry.phaseKind = recordedMeta.phaseKind;
-      if (recordedMeta.phaseTitle) entry.phaseTitle = recordedMeta.phaseTitle;
-    }
-    const wsRoot = currentSpaceState.spaceDir || deps.workspaceDir;
-    deps.broadcastActivityEvent({
-      type: 'activity.done',
-      entry: { ...entry },
-      recentOutputs: deps.listOutputsWithOwners(wsRoot),
-      ...(recordedMeta?.liveHierarchy ? { liveHierarchy: recordedMeta.liveHierarchy } : {}),
-    });
-  }
-
   return {
     runMcpTool,
-    recordPresentActivity,
   };
 }

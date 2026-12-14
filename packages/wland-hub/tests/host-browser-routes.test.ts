@@ -629,8 +629,9 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
   });
 
   try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     // 1. HostEgressProxy starts BOTH main listener and browserPort listener on startup
-    const proxyRes = await fetch(`${hub.url}/api/system/egress/proxy`);
+    const proxyRes = await fetch(`${hub.url}/api/system/egress/proxy`, { headers: authHeaders });
     assert.equal(proxyRes.status, 200);
     const proxyJson = (await proxyRes.json()) as {
       ok: boolean;
@@ -644,7 +645,9 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
     assert.notEqual(proxyJson.proxy.port, proxyJson.proxy.browserPort);
 
     // 2. Lazy-start invariant: status & tabs read do NOT start browser
-    const statusIdle = (await (await fetch(`${hub.url}/api/browser/status`)).json()) as {
+    const statusIdle = (
+      await (await fetch(`${hub.url}/api/browser/status`, { headers: authHeaders })).json()
+    ) as {
       ok: boolean;
       backend: string;
       available: boolean;
@@ -660,7 +663,9 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
     assert.equal(statusIdle.tabCount, 0);
     assert.equal(mock.startedCount(), 0);
 
-    const tabsIdle = (await (await fetch(`${hub.url}/api/browser/tabs`)).json()) as {
+    const tabsIdle = (
+      await (await fetch(`${hub.url}/api/browser/tabs`, { headers: authHeaders })).json()
+    ) as {
       ok: boolean;
       backend: string;
       tabs: HostBrowserTabItem[];
@@ -674,7 +679,7 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
     const tab1Res = (await (
       await fetch(`${hub.url}/api/browser/tabs/new`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ url: 'example.com/start' }),
       })
     ).json()) as { ok: boolean; backend: string; tab?: HostBrowserTabItem; activeTabId: string; tabs: HostBrowserTabItem[] };
@@ -686,14 +691,14 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
     // Disallowed URL schemes rejected with HTTP 400
     const badNav = await fetch(`${hub.url}/api/browser/tabs/navigate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ id: tab1Res.activeTabId, url: 'file:///etc/hosts' }),
     });
     assert.equal(badNav.status, 400);
 
     const badNew = await fetch(`${hub.url}/api/browser/tabs/new`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ url: 'javascript:alert(1)' }),
     });
     assert.equal(badNew.status, 400);
@@ -701,7 +706,7 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
     const goodNav = (await (
       await fetch(`${hub.url}/api/browser/tabs/navigate`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ id: tab1Res.activeTabId, url: 'docs.example.org/guide' }),
       })
     ).json()) as { ok: boolean; url: string; tabs: HostBrowserTabItem[] };
@@ -712,7 +717,7 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
     const tab2Res = (await (
       await fetch(`${hub.url}/api/browser/tabs/new`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ url: 'https://hi0.ai' }),
       })
     ).json()) as { ok: boolean; activeTabId: string; tabs: HostBrowserTabItem[] };
@@ -722,7 +727,7 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
     const actRes = (await (
       await fetch(`${hub.url}/api/browser/tabs/activate`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ id: tab1Res.activeTabId }),
       })
     ).json()) as { ok: boolean; activeTabId: string };
@@ -732,7 +737,7 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
     const histRes = (await (
       await fetch(`${hub.url}/api/browser/tabs/history`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ id: tab1Res.activeTabId, action: 'reload' }),
       })
     ).json()) as { ok: boolean; action: string };
@@ -741,7 +746,7 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
 
     const badHist = await fetch(`${hub.url}/api/browser/tabs/history`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ id: tab1Res.activeTabId, action: 'explode' }),
     });
     assert.equal(badHist.status, 400);
@@ -750,7 +755,7 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
     const launchChrom = (await (
       await fetch(`${hub.url}/api/apps/launch`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ app: 'chromium', args: ['https://example.net/test'] }),
       })
     ).json()) as { ok: boolean; app: string; backend?: string; openedUrl?: string };
@@ -762,7 +767,7 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
     const launchLinux = (await (
       await fetch(`${hub.url}/api/apps/launch`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ app: 'libreoffice' }),
       })
     ).json()) as { ok: boolean; app: string };
@@ -773,7 +778,7 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
     const launchCanvas = (await (
       await fetch(`${hub.url}/api/apps/launch`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ app: 'canvas' }),
       })
     ).json()) as { ok: boolean };
@@ -783,7 +788,7 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
     const closeRes = (await (
       await fetch(`${hub.url}/api/browser/tabs/close`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ id: tab2Res.activeTabId }),
       })
     ).json()) as { ok: boolean; tabs: HostBrowserTabItem[] };
@@ -793,7 +798,7 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
     const closeAllRes = (await (
       await fetch(`${hub.url}/api/browser/close-all`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: '{}',
       })
     ).json()) as { ok: boolean; tabs: HostBrowserTabItem[] };
@@ -804,18 +809,8 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
   }
   assert.ok(mock.stoppedCount() >= 1);
 
-  // 5. Fallback mode when hostBrowser is unavailable (null)
-  const vmCalls: string[] = [];
-  const fallbackVm = makeStubVm({
-    browserRequest: async (method: 'GET' | 'POST', subpath: string) => {
-      vmCalls.push(`${method} ${subpath}`);
-      return { ok: true, activeTabId: 'c-tab-1', tabs: [{ id: 'c-tab-1', appId: 'chromium', title: 'Container', url: 'https://example.com' }] };
-    },
-    closeAllBrowser: async () => {
-      vmCalls.push('CLOSE_ALL');
-      return { ok: true, tabs: [] };
-    },
-  });
+  // 5. D7: When hostBrowser is unavailable (null), container browser fallback is removed -> 503 HOST_BROWSER_UNAVAILABLE
+  const fallbackVm = makeStubVm();
   const fallbackHub = await createHubServer({
     port: 0,
     host: '127.0.0.1',
@@ -823,24 +818,30 @@ test('Hub /api/browser/* and /api/apps/launch wire host-cdp lazily, start shared
     hostBrowser: null,
   });
   try {
-    const st = (await (await fetch(`${fallbackHub.url}/api/browser/status`)).json()) as {
+    const fbAuth = { 'X-Hi0-Session-Token': fallbackHub.sessionToken };
+    const st = (
+      await (await fetch(`${fallbackHub.url}/api/browser/status`, { headers: fbAuth })).json()
+    ) as {
       ok: boolean;
       backend: string;
       available: boolean;
+      unavailableReason?: string;
     };
     assert.equal(st.ok, true);
-    assert.equal(st.backend, 'container-wayland');
+    assert.equal(st.backend, 'host-cdp');
     assert.equal(st.available, false);
+    assert.equal(st.unavailableReason, 'disabled');
 
-    const tabs = (await (await fetch(`${fallbackHub.url}/api/browser/tabs`)).json()) as {
+    const tabsRes = await fetch(`${fallbackHub.url}/api/browser/tabs`, { headers: fbAuth });
+    assert.equal(tabsRes.status, 503);
+    const tabs = (await tabsRes.json()) as {
       ok: boolean;
+      code?: string;
       backend: string;
-      tabs: Array<{ id: string }>;
     };
-    assert.equal(tabs.ok, true);
-    assert.equal(tabs.backend, 'container-wayland');
-    assert.equal(tabs.tabs[0]?.id, 'c-tab-1');
-    assert.deepEqual(vmCalls, ['GET /browser/tabs']);
+    assert.equal(tabs.ok, false);
+    assert.equal(tabs.code, 'HOST_BROWSER_UNAVAILABLE');
+    assert.equal(tabs.backend, 'host-cdp');
   } finally {
     await fallbackHub.close();
   }
@@ -856,24 +857,26 @@ test('/ws/host-browser enforces origin/host auth, streams binary JPEG frames, an
   });
 
   try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     const wsBase = `ws://127.0.0.1:${hub.port}/ws/host-browser`;
+    const sessionQs = `sessionToken=${encodeURIComponent(hub.sessionToken)}`;
 
     // 1. Auth checks: reject cross-origin, wrong localhost port, null origin, bad host, and spoofed shadow clientId
-    const evilOrigin = await expectWsUpgradeRejected(wsBase, { Origin: 'https://evil.example' });
+    const evilOrigin = await expectWsUpgradeRejected(`${wsBase}?${sessionQs}`, { Origin: 'https://evil.example' });
     assert.equal(evilOrigin.rejected, true);
     assert.equal(evilOrigin.statusCode, 403);
 
-    const wrongPortOrigin = await expectWsUpgradeRejected(wsBase, {
+    const wrongPortOrigin = await expectWsUpgradeRejected(`${wsBase}?${sessionQs}`, {
       Origin: `http://127.0.0.1:${hub.port === 19999 ? 19998 : 19999}`,
     });
     assert.equal(wrongPortOrigin.rejected, true);
     assert.equal(wrongPortOrigin.statusCode, 403);
 
-    const nullOrigin = await expectWsUpgradeRejected(wsBase, { Origin: 'null' });
+    const nullOrigin = await expectWsUpgradeRejected(`${wsBase}?${sessionQs}`, { Origin: 'null' });
     assert.equal(nullOrigin.rejected, true);
     assert.equal(nullOrigin.statusCode, 403);
 
-    const badHost = await expectWsUpgradeRejected(wsBase, {
+    const badHost = await expectWsUpgradeRejected(`${wsBase}?${sessionQs}`, {
       Host: 'evil.example:80',
       Origin: `http://127.0.0.1:${hub.port}`,
     });
@@ -881,7 +884,7 @@ test('/ws/host-browser enforces origin/host auth, streams binary JPEG frames, an
     assert.equal(badHost.statusCode, 403);
 
     const spoofedShadow = await expectWsUpgradeRejected(
-      `${wsBase}?clientId=__hi0_shadow__`,
+      `${wsBase}?clientId=__hi0_shadow__&${sessionQs}`,
       { Origin: `http://127.0.0.1:${hub.port}` },
     );
     assert.equal(spoofedShadow.rejected, true);
@@ -890,12 +893,12 @@ test('/ws/host-browser enforces origin/host auth, streams binary JPEG frames, an
     // 2. Open a tab so browser is running
     await fetch(`${hub.url}/api/browser/tabs/new`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ url: 'https://example.com' }),
     });
 
     // 3. Connect authorized console-1 client and verify initial state JSON + binary frame streaming
-    const ws1 = new WebSocket(`${wsBase}?clientId=console-1`, {
+    const ws1 = new WebSocket(`${wsBase}?clientId=console-1&${sessionQs}`, {
       headers: { Origin: `http://127.0.0.1:${hub.port}` },
     });
     const initStatePromise = waitForWsMessage(ws1, (m) => !m.isBinary && m.json?.type === 'state');
@@ -920,7 +923,7 @@ test('/ws/host-browser enforces origin/host auth, streams binary JPEG frames, an
     assert.deepEqual(decoded.jpeg, sampleJpeg);
 
     // 4. Late-joining second viewer immediately receives cached last binary frame
-    const ws2 = new WebSocket(`${wsBase}?clientId=console-2`, {
+    const ws2 = new WebSocket(`${wsBase}?clientId=console-2&${sessionQs}`, {
       headers: { Origin: `http://127.0.0.1:${hub.port}` },
     });
     const cachedFramePromise = waitForWsMessage(ws2, (m) => m.isBinary);
@@ -982,7 +985,7 @@ test('/ws/host-browser enforces origin/host auth, streams binary JPEG frames, an
     const obsRes = (await (
       await fetch(`${hub.url}/api/mcp/call`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ tool: 'ui_observe', input: { app: 'chromium' } }),
       })
     ).json()) as { ok: boolean; data?: { nodes?: Array<{ ref: string }> } };
@@ -994,7 +997,7 @@ test('/ws/host-browser enforces origin/host auth, streams binary JPEG frames, an
     const actRes = (await (
       await fetch(`${hub.url}/api/mcp/call`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ tool: 'ui_act', input: { action: 'click', ref } }),
       })
     ).json()) as { ok: boolean };
@@ -1256,8 +1259,11 @@ test('Live Hub + real HostBrowserManager integration (isolated port:0, lazy star
   });
 
   try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     // 1. Idle status reports host-cdp available but NOT running (0 MB idle)
-    const statusBefore = (await (await fetch(`${hub.url}/api/browser/status`)).json()) as {
+    const statusBefore = (
+      await (await fetch(`${hub.url}/api/browser/status`, { headers: authHeaders })).json()
+    ) as {
       ok: boolean;
       backend: string;
       available: boolean;
@@ -1271,9 +1277,12 @@ test('Live Hub + real HostBrowserManager integration (isolated port:0, lazy star
     assert.equal(statusBefore.tabCount, 0);
 
     // 2. Connect /ws/host-browser before opening a tab
-    const ws = new WebSocket(`ws://127.0.0.1:${hub.port}/ws/host-browser?clientId=e2e-viewer`, {
-      headers: { Origin: `http://127.0.0.1:${hub.port}` },
-    });
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/ws/host-browser?clientId=e2e-viewer&sessionToken=${encodeURIComponent(hub.sessionToken)}`,
+      {
+        headers: { Origin: `http://127.0.0.1:${hub.port}` },
+      },
+    );
     const initStateP = waitForWsMessage(ws, (m) => !m.isBinary && m.json?.type === 'state');
     await new Promise<void>((resolve, reject) => {
       ws.once('open', resolve);
@@ -1287,7 +1296,7 @@ test('Live Hub + real HostBrowserManager integration (isolated port:0, lazy star
     const newTabRes = (await (
       await fetch(`${hub.url}/api/browser/tabs/new`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ url: 'about:blank' }),
       })
     ).json()) as { ok: boolean; activeTabId: string; tabs: HostBrowserTabItem[] };
@@ -1307,7 +1316,7 @@ test('Live Hub + real HostBrowserManager integration (isolated port:0, lazy star
     // 4. Reject file:///etc/hosts navigation at REST layer
     const fileRes = await fetch(`${hub.url}/api/browser/tabs/navigate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ id: newTabRes.activeTabId, url: 'file:///etc/hosts' }),
     });
     assert.equal(fileRes.status, 400);
@@ -1316,14 +1325,16 @@ test('Live Hub + real HostBrowserManager integration (isolated port:0, lazy star
     const closeAllRes = (await (
       await fetch(`${hub.url}/api/browser/close-all`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: '{}',
       })
     ).json()) as { ok: boolean; tabs: HostBrowserTabItem[] };
     assert.equal(closeAllRes.ok, true);
     assert.equal(closeAllRes.tabs.length, 0);
 
-    const statusAfter = (await (await fetch(`${hub.url}/api/browser/status`)).json()) as {
+    const statusAfter = (
+      await (await fetch(`${hub.url}/api/browser/status`, { headers: authHeaders })).json()
+    ) as {
       running: boolean;
       tabCount: number;
     };
@@ -1359,11 +1370,12 @@ test('POST /api/space/select updates HostBrowser downloadsDir while idle, runnin
     hostBrowser: mock.browser,
   });
   try {
+    const mockAuth = { 'X-Hi0-Session-Token': mockHub.sessionToken };
     // 1. Space switch while browser is IDLE (never started yet) MUST still call setDownloadsDir
     assert.equal(mock.browser.isRunning(), false);
     const selIdle = await fetch(`${mockHub.url}/api/space/select`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...mockAuth },
       body: JSON.stringify({ spaceDir: space2 }),
     });
     assert.equal(selIdle.status, 200);
@@ -1372,13 +1384,13 @@ test('POST /api/space/select updates HostBrowser downloadsDir while idle, runnin
     // 2. Start browser, then switch Space while running -> updates immediately
     await fetch(`${mockHub.url}/api/browser/tabs/new`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...mockAuth },
       body: JSON.stringify({ url: 'about:blank' }),
     });
     assert.equal(mock.browser.isRunning(), true);
     const selRunning = await fetch(`${mockHub.url}/api/space/select`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...mockAuth },
       body: JSON.stringify({ spaceDir: space3 }),
     });
     assert.equal(selRunning.status, 200);
@@ -1387,13 +1399,13 @@ test('POST /api/space/select updates HostBrowser downloadsDir while idle, runnin
     // 3. Close all, switch back to space2 while idle -> persists for next start
     await fetch(`${mockHub.url}/api/browser/close-all`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...mockAuth },
       body: '{}',
     });
     assert.equal(mock.browser.isRunning(), false);
     const selAfterClose = await fetch(`${mockHub.url}/api/space/select`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...mockAuth },
       body: JSON.stringify({ spaceDir: space2 }),
     });
     assert.equal(selAfterClose.status, 200);
@@ -1447,10 +1459,11 @@ test('POST /api/space/select updates HostBrowser downloadsDir while idle, runnin
   };
 
   try {
+    const realAuth = { 'X-Hi0-Session-Token': realHub.sessionToken };
     // Switch from space1 -> space2 BEFORE host browser has ever started (idle)
     const sw1 = await fetch(`${realHub.url}/api/space/select`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...realAuth },
       body: JSON.stringify({ spaceDir: space2 }),
     });
     assert.equal(sw1.status, 200);
@@ -1458,7 +1471,7 @@ test('POST /api/space/select updates HostBrowser downloadsDir while idle, runnin
     // Open tab to download URL -> file MUST land in space2/downloads, NEVER space1/downloads
     await fetch(`${realHub.url}/api/browser/tabs/new`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...realAuth },
       body: JSON.stringify({ url: `http://downloads.example.test:${dlPort}/first` }),
     });
     const space2File = join(space2, 'downloads', 'first-space.txt');
@@ -1469,19 +1482,19 @@ test('POST /api/space/select updates HostBrowser downloadsDir while idle, runnin
     // Close all tabs (stops Chrome), switch to space3 while idle, restart Chrome and download again
     await fetch(`${realHub.url}/api/browser/close-all`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...realAuth },
       body: '{}',
     });
     const sw2 = await fetch(`${realHub.url}/api/space/select`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...realAuth },
       body: JSON.stringify({ spaceDir: space3 }),
     });
     assert.equal(sw2.status, 200);
 
     await fetch(`${realHub.url}/api/browser/tabs/new`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...realAuth },
       body: JSON.stringify({ url: `http://downloads.example.test:${dlPort}/second` }),
     });
     const space3File = join(space3, 'downloads', 'second-space.txt');

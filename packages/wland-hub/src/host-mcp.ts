@@ -1,6 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { getAppSupportDir, getXdgConfigDir } from './platform.js';
 
 export const HOST_MCP_CLIENT_IDS = [
   'claude-code',
@@ -47,6 +48,8 @@ export interface HostMcpManagerOptions {
   stdioCommand: string;
   stdioScriptPath: string;
   pathExists?: (p: string) => boolean;
+  /** Optional provider returning the per-client Bearer token for a given client/user id. */
+  getClientToken?: (userId: HostMcpClientId) => string | undefined;
 }
 
 const SERVER_KEY = 'hi0';
@@ -63,22 +66,6 @@ function escapeRegex(value: string): string {
 function getLocalAppDataDir(home: string): string {
   const isDefaultHome = home === homedir();
   return (isDefaultHome && process.env.LOCALAPPDATA) || join(home, 'AppData', 'Local');
-}
-
-function getAppSupportDir(home: string): string {
-  const isDefaultHome = home === homedir();
-  if (process.platform === 'darwin') {
-    return join(home, 'Library', 'Application Support');
-  }
-  if (process.platform === 'win32') {
-    return (isDefaultHome && process.env.APPDATA) || join(home, 'AppData', 'Roaming');
-  }
-  return (isDefaultHome && process.env.XDG_CONFIG_HOME) || join(home, '.config');
-}
-
-function getXdgConfigDir(home: string): string {
-  const isDefaultHome = home === homedir();
-  return (isDefaultHome && process.env.XDG_CONFIG_HOME) || join(home, '.config');
 }
 
 function winCliPaths(home: string, bin: string): string[] {
@@ -213,9 +200,18 @@ export function hasTomlMcpServer(content: string, serverNames: readonly string[]
   return inspectTomlMcpServer(content, serverNames).present;
 }
 
-export function upsertTomlHttpMcpServer(content: string, serverName: string, url: string): string {
+export function upsertTomlHttpMcpServer(
+  content: string,
+  serverName: string,
+  url: string,
+  token?: string,
+): string {
   const cleaned = removeTomlMcpServer(content, LEGACY_SERVER_KEYS).trimEnd();
-  const block = `[mcp_servers.${serverName}]\nurl = ${JSON.stringify(url)}\n`;
+  const lines = [`[mcp_servers.${serverName}]`, `url = ${JSON.stringify(url)}`];
+  if (token) {
+    lines.push('', `[mcp_servers.${serverName}.http_headers]`, `Authorization = ${JSON.stringify(`Bearer ${token}`)}`);
+  }
+  const block = `${lines.join('\n')}\n`;
   if (!cleaned) return block;
   return `${cleaned}\n\n${block}`;
 }
@@ -223,21 +219,24 @@ export function upsertTomlHttpMcpServer(content: string, serverName: string, url
 export function upsertTomlStdioMcpServer(
   content: string,
   serverName: string,
-  opts: { command: string; scriptPath: string; hubUrl: string; userId: string },
+  opts: { command: string; scriptPath: string; hubUrl: string; userId: string; token?: string },
 ): string {
   const cleaned = removeTomlMcpServer(content, LEGACY_SERVER_KEYS).trimEnd();
-  const block =
-    [
-      `[mcp_servers.${serverName}]`,
-      `command = ${JSON.stringify(opts.command)}`,
-      `args = [${JSON.stringify(opts.scriptPath)}]`,
-      'startup_timeout_sec = 30',
-      'tool_timeout_sec = 300',
-      '',
-      `[mcp_servers.${serverName}.env]`,
-      `HI0_HUB_URL = ${JSON.stringify(opts.hubUrl)}`,
-      `HI0_USER = ${JSON.stringify(opts.userId)}`,
-    ].join('\n') + '\n';
+  const lines = [
+    `[mcp_servers.${serverName}]`,
+    `command = ${JSON.stringify(opts.command)}`,
+    `args = [${JSON.stringify(opts.scriptPath)}]`,
+    'startup_timeout_sec = 30',
+    'tool_timeout_sec = 300',
+    '',
+    `[mcp_servers.${serverName}.env]`,
+    `HI0_HUB_URL = ${JSON.stringify(opts.hubUrl)}`,
+    `HI0_USER = ${JSON.stringify(opts.userId)}`,
+  ];
+  if (opts.token) {
+    lines.push(`HI0_TOKEN = ${JSON.stringify(opts.token)}`);
+  }
+  const block = `${lines.join('\n')}\n`;
   if (!cleaned) return block;
   return `${cleaned}\n\n${block}`;
 }
@@ -265,10 +264,10 @@ export function removeDshCordisMcpServer(content: string): string {
 
 export function upsertDshCordisMcpServer(
   content: string,
-  opts: { command: string; scriptPath: string; hubUrl: string; userId: string },
+  opts: { command: string; scriptPath: string; hubUrl: string; userId: string; token?: string },
 ): string {
   const cleaned = removeDshCordisMcpServer(content).trimEnd();
-  const block = [
+  const lines = [
     DSH_BLOCK_START,
     '- insert:',
     '    - id: mcp-hi0',
@@ -281,8 +280,12 @@ export function upsertDshCordisMcpServer(
     '        env:',
     `          HI0_HUB_URL: ${JSON.stringify(opts.hubUrl)}`,
     `          HI0_USER: ${JSON.stringify(opts.userId)}`,
-    DSH_BLOCK_END,
-  ].join('\n');
+  ];
+  if (opts.token) {
+    lines.push(`          HI0_TOKEN: ${JSON.stringify(opts.token)}`);
+  }
+  lines.push(DSH_BLOCK_END);
+  const block = lines.join('\n');
   if (!cleaned) return `${block}\n`;
   return `${cleaned}\n\n${block}\n`;
 }
@@ -464,6 +467,7 @@ interface BuildEntryContext {
   stdioCommand: string;
   stdioScriptPath: string;
   userId: HostMcpClientId;
+  token?: string;
 }
 
 interface HostMcpClientDef {
@@ -494,6 +498,20 @@ function stdioEntry(ctx: BuildEntryContext): Record<string, unknown> {
     env: {
       HI0_HUB_URL: ctx.hubUrl,
       HI0_USER: ctx.userId,
+      ...(ctx.token ? { HI0_TOKEN: ctx.token } : {}),
+    },
+  };
+}
+
+function withHttpBearerHeader(
+  base: Record<string, unknown>,
+  token: string | undefined,
+): Record<string, unknown> {
+  if (!token) return base;
+  return {
+    ...base,
+    headers: {
+      Authorization: `Bearer ${token}`,
     },
   };
 }
@@ -536,9 +554,12 @@ const CLIENT_DEFS: readonly HostMcpClientDef[] = [
       join(home, '.local', 'bin', 'claude'),
       ...winCliPaths(home, 'claude'),
     ],
-    buildJsonEntry: ({ endpoint }) => ({ type: 'http', url: endpoint }),
-    buildManualCommand: ({ endpoint }) =>
-      `claude mcp add --transport http --scope user ${SERVER_KEY} "${endpoint}"`,
+    buildJsonEntry: ({ endpoint, token }) =>
+      withHttpBearerHeader({ type: 'http', url: endpoint }, token),
+    buildManualCommand: ({ endpoint, token }) =>
+      token
+        ? `claude mcp add --transport http --scope user --header "Authorization: Bearer ${token}" ${SERVER_KEY} "${endpoint}"`
+        : `claude mcp add --transport http --scope user ${SERVER_KEY} "${endpoint}"`,
   },
   {
     id: 'codex',
@@ -576,6 +597,7 @@ const CLIENT_DEFS: readonly HostMcpClientDef[] = [
         scriptPath: ctx.stdioScriptPath,
         hubUrl: ctx.hubUrl,
         userId: ctx.userId,
+        token: ctx.token,
       }).trim(),
   },
   {
@@ -971,12 +993,13 @@ const CLIENT_DEFS: readonly HostMcpClientDef[] = [
       join(home, '.local', 'bin', 'dsh'),
       ...winCliPaths(home, 'dsh'),
     ],
-    buildManualCommand: ({ stdioCommand, stdioScriptPath, hubUrl, userId }) =>
+    buildManualCommand: ({ stdioCommand, stdioScriptPath, hubUrl, userId, token }) =>
       upsertDshCordisMcpServer('', {
         command: stdioCommand,
         scriptPath: stdioScriptPath,
         hubUrl,
         userId,
+        token,
       }).trim(),
   },
 ];
@@ -1034,6 +1057,7 @@ export class HostMcpRegistry {
   private readonly stdioCommand: string;
   private readonly stdioScriptPath: string;
   private readonly checkExists: (p: string) => boolean;
+  private readonly getClientToken?: (userId: HostMcpClientId) => string | undefined;
 
   constructor(options: HostMcpManagerOptions) {
     this.home = options.homeDir ?? homedir();
@@ -1041,6 +1065,7 @@ export class HostMcpRegistry {
     this.stdioCommand = options.stdioCommand;
     this.stdioScriptPath = options.stdioScriptPath;
     this.checkExists = options.pathExists ?? ((p) => existsSync(p));
+    this.getClientToken = options.getClientToken;
   }
 
   private endpointFor(userId: string): string {
@@ -1055,13 +1080,15 @@ export class HostMcpRegistry {
     return def;
   }
 
-  private buildCtx(id: HostMcpClientId): BuildEntryContext {
+  private buildCtx(id: HostMcpClientId, tokenOverride?: string): BuildEntryContext {
+    const resolvedToken = (tokenOverride ?? this.getClientToken?.(id) ?? '').trim() || undefined;
     return {
       endpoint: this.endpointFor(id),
       hubUrl: this.hubUrl,
       stdioCommand: this.stdioCommand,
       stdioScriptPath: this.stdioScriptPath,
       userId: id,
+      ...(resolvedToken ? { token: resolvedToken } : {}),
     };
   }
 
@@ -1223,10 +1250,13 @@ export class HostMcpRegistry {
     };
   }
 
-  install(id: HostMcpClientId): { ok: true; client: HostMcpClientStatus } {
+  install(
+    id: HostMcpClientId,
+    options?: { token?: string },
+  ): { ok: true; client: HostMcpClientStatus } {
     const def = this.defFor(id);
     const cfg = this.configPathFor(id);
-    const ctx = this.buildCtx(id);
+    const ctx = this.buildCtx(id, options?.token);
     ensureBackupOnce(cfg);
 
     if (def.format === 'toml') {
@@ -1238,8 +1268,9 @@ export class HostMcpRegistry {
               scriptPath: ctx.stdioScriptPath,
               hubUrl: ctx.hubUrl,
               userId: ctx.userId,
+              token: ctx.token,
             })
-          : upsertTomlHttpMcpServer(prev, SERVER_KEY, ctx.endpoint);
+          : upsertTomlHttpMcpServer(prev, SERVER_KEY, ctx.endpoint, ctx.token);
       writeFileAtomic(cfg, next);
     } else if (def.format === 'dsh-yaml') {
       const prev = existsSync(cfg) ? readFileSync(cfg, 'utf8') : '';
@@ -1248,12 +1279,15 @@ export class HostMcpRegistry {
         scriptPath: ctx.stdioScriptPath,
         hubUrl: ctx.hubUrl,
         userId: ctx.userId,
+        token: ctx.token,
       });
       writeFileAtomic(cfg, next);
     } else {
       const obj = readJsonObject(cfg);
       const keyPath = def.jsonKeyPath ?? ['mcpServers'];
-      const entry = def.buildJsonEntry ? def.buildJsonEntry(ctx) : { url: ctx.endpoint };
+      const rawEntry = def.buildJsonEntry ? def.buildJsonEntry(ctx) : { url: ctx.endpoint };
+      const entry =
+        def.transport === 'http' ? withHttpBearerHeader(rawEntry, ctx.token) : rawEntry;
       setNestedServerEntry(obj, keyPath, entry);
       writeFileAtomic(cfg, `${JSON.stringify(obj, null, 2)}\n`);
 

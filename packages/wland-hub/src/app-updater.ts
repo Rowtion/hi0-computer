@@ -24,6 +24,11 @@ const execFileAsync = promisify(execFile);
 
 export const EXPECTED_APPLE_TEAM_ID = 'DCPB7FM7QK';
 export const EXPECTED_BUNDLE_IDENTIFIER = 'app.hi0.space';
+export const EXPECTED_WINDOWS_SIGNER_SUBJECT_PATTERNS: readonly RegExp[] = [
+  /\bCN=Hi0\b/i,
+  /\bO=Rowtion\b/i,
+  /\bCN=Rowtion\b/i,
+];
 export const HI0_GITHUB_RELEASES_URL = 'https://github.com/Rowtion/hi0-computer/releases';
 
 const ALLOWED_UPDATE_INITIAL_HOSTS = new Set(['dl.hi0.app']);
@@ -81,6 +86,10 @@ export interface MacAppUpdaterOptions {
   stallTimeoutMs?: number;
   /** Verify Windows Authenticode signature before staging installer (default: true on win32). */
   verifyWindowsAuthenticode?: boolean;
+  /** Optional pinned Windows Authenticode SignerCertificate.Subject substring or RegExp. */
+  expectedWindowsSignerSubject?: string | RegExp | null;
+  /** Optional pinned Windows Authenticode SignerCertificate.Thumbprint (SHA-1 hex). */
+  expectedWindowsSignerThumbprint?: string | null;
   /** Optional handoff file path written for win-shell to spawn apply-update.ps1 outside its Job Object on QuitForUpdate. */
   windowsUpdateHandoffFile?: string | null;
   /** Delay before falling back to direct spawn if win-shell does not consume handoff file (ms, default: 2500; 0 disables fallback). */
@@ -358,6 +367,8 @@ export class MacAppUpdater {
   private readonly spawnDetachedFn: NonNullable<MacAppUpdaterOptions['spawnDetachedFn']>;
   private readonly stallTimeoutMs: number;
   private readonly verifyWindowsAuthenticode: boolean;
+  private readonly expectedWindowsSignerSubject: string | RegExp | null;
+  private readonly expectedWindowsSignerThumbprint: string | null;
   private readonly windowsUpdateHandoffFile: string | null;
   private readonly windowsUpdateHandoffFallbackMs: number;
   private inFlight: Promise<AppUpdateSnapshot> | null = null;
@@ -388,6 +399,14 @@ export class MacAppUpdater {
       options.spawnDetachedFn ?? ((scriptPath) => defaultSpawnDetached(scriptPath, this.platform));
     this.stallTimeoutMs = options.stallTimeoutMs ?? 30_000;
     this.verifyWindowsAuthenticode = options.verifyWindowsAuthenticode ?? this.platform === 'win32';
+    this.expectedWindowsSignerSubject =
+      options.expectedWindowsSignerSubject !== undefined
+        ? options.expectedWindowsSignerSubject
+        : (process.env.HI0_WINDOWS_SIGNER_SUBJECT?.trim() || null);
+    this.expectedWindowsSignerThumbprint =
+      options.expectedWindowsSignerThumbprint !== undefined
+        ? (options.expectedWindowsSignerThumbprint?.trim().toUpperCase() || null)
+        : (process.env.HI0_WINDOWS_SIGNER_THUMBPRINT?.trim().toUpperCase() || null);
     this.windowsUpdateHandoffFile =
       options.windowsUpdateHandoffFile !== undefined
         ? options.windowsUpdateHandoffFile?.trim() || null
@@ -579,7 +598,7 @@ export class MacAppUpdater {
           '-NoProfile',
           '-NonInteractive',
           '-Command',
-          `$sig = Get-AuthenticodeSignature -FilePath '${escaped}'; if ($sig.Status -ne 'Valid') { Write-Output ('INVALID:' + $sig.Status); exit 1 }; Write-Output ('VALID:' + $sig.SignerCertificate.Subject)`,
+          `$sig = Get-AuthenticodeSignature -FilePath '${escaped}'; if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) { Write-Output ('INVALID:' + $sig.Status); exit 1 }; Write-Output ('VALID:' + $sig.SignerCertificate.Thumbprint + '|' + $sig.SignerCertificate.Subject)`,
         ],
         { timeout: 30_000 },
       );
@@ -594,6 +613,29 @@ export class MacAppUpdater {
 
     const trimmed = stdout.trim();
     if (!execErr && trimmed.startsWith('VALID:')) {
+      const payload = trimmed.slice('VALID:'.length).trim();
+      const pipeIdx = payload.indexOf('|');
+      const thumbprint = pipeIdx >= 0 ? payload.slice(0, pipeIdx).trim().toUpperCase() : '';
+      const subject = (pipeIdx >= 0 ? payload.slice(pipeIdx + 1) : payload).trim();
+
+      const subjectMatches = this.expectedWindowsSignerSubject
+        ? typeof this.expectedWindowsSignerSubject === 'string'
+          ? subject.toLowerCase().includes(this.expectedWindowsSignerSubject.toLowerCase())
+          : this.expectedWindowsSignerSubject.test(subject)
+        : EXPECTED_WINDOWS_SIGNER_SUBJECT_PATTERNS.some((re) => re.test(subject));
+      if (!subject || !subjectMatches) {
+        throw new Error(
+          `Windows installer Authenticode signer subject is untrusted (${subject || 'empty'}). Automatic in-app installation was blocked for security.`,
+        );
+      }
+
+      if (this.expectedWindowsSignerThumbprint) {
+        if (!thumbprint || thumbprint !== this.expectedWindowsSignerThumbprint) {
+          throw new Error(
+            `Windows installer Authenticode signer thumbprint mismatch (got ${thumbprint || 'none'}). Automatic in-app installation was blocked for security.`,
+          );
+        }
+      }
       return;
     }
 

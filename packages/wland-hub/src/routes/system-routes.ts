@@ -82,6 +82,82 @@ const WALLPAPER_EXT_BY_MIME: Record<string, string> = {
   'image/gif': '.gif',
 };
 
+/**
+ * Inspect leading magic bytes of an uploaded wallpaper payload so spoofed HTML/SVG/JS
+ * payloads declared as `image/*` are rejected before touching disk.
+ */
+export function detectWallpaperImageMime(buf: Buffer): string | null {
+  if (buf.length < 12) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  // GIF: GIF87a / GIF89a
+  const gifSig = buf.subarray(0, 6).toString('ascii');
+  if (gifSig === 'GIF87a' || gifSig === 'GIF89a') {
+    return 'image/gif';
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  // ISOBMFF (AVIF / HEIC): bytes 4..8 === 'ftyp', brand at bytes 8..12 (or compatible brands)
+  if (buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const majorBrand = buf.subarray(8, 12).toString('ascii').toLowerCase();
+    const boxSize = Math.min(buf.length, Math.max(12, buf.readUInt32BE(0)));
+    const brands = new Set<string>([majorBrand]);
+    for (let off = 16; off + 4 <= boxSize && off < 64; off += 4) {
+      brands.add(buf.subarray(off, off + 4).toString('ascii').toLowerCase());
+    }
+    if (brands.has('avif') || brands.has('avis')) {
+      return 'image/avif';
+    }
+    if (
+      brands.has('heic') ||
+      brands.has('heix') ||
+      brands.has('hevc') ||
+      brands.has('hevx') ||
+      brands.has('mif1') ||
+      brands.has('msf1')
+    ) {
+      return 'image/heic';
+    }
+  }
+  return null;
+}
+
+function isDemoBlockedSystemRoute(method: string, pathname: string): boolean {
+  if (method === 'PUT' && pathname === '/api/wallpaper/state') return true;
+  if (method === 'POST' && pathname === '/api/wallpaper') return true;
+  if (method === 'DELETE' && pathname === '/api/wallpaper') return true;
+  if (method === 'POST' && pathname === '/api/store/install') return true;
+  if (method === 'DELETE' && pathname === '/api/store/app') return true;
+  if (method === 'DELETE' && pathname === '/api/system/egress/violations') return true;
+  if (method === 'POST' && pathname === '/api/system/open-external') return true;
+  if (method === 'GET' && pathname === '/api/system/uninstall-plan') return true;
+  if (method === 'POST' && pathname === '/api/system/uninstall') return true;
+  if (method === 'POST' && pathname === '/api/capabilities/install') return true;
+  if (method === 'POST' && pathname === '/api/capabilities/uninstall') return true;
+  if (method === 'DELETE' && pathname === '/api/capabilities') return true;
+  return false;
+}
+
 function findCurrentWallpaper(wallpaperDir: string | null): {
   path: string;
   mime: string;
@@ -310,6 +386,12 @@ export function createSystemRouteHandler(deps: {
     updatedAt: number | null;
     state: SharedWallpaperState | null;
   }) => void;
+  onThemeChanged?: (payload: {
+    theme: 'light' | 'dark';
+    preference: 'light' | 'dark' | 'system';
+    source: string;
+  }) => Promise<void> | void;
+  onLocaleChanged?: (payload: { locale: string; source: string }) => void;
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
   sendDemoModeLocked: (res: ServerResponse) => void;
@@ -321,6 +403,11 @@ export function createSystemRouteHandler(deps: {
     res: ServerResponse,
     url: URL,
   ): Promise<boolean> {
+    if (deps.demoMode && isDemoBlockedSystemRoute(req.method ?? 'GET', url.pathname)) {
+      deps.sendDemoModeLocked(res);
+      return true;
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/wallpaper') {
       const current = findCurrentWallpaper(deps.wallpaperDir);
       const updatedAt = current ? Math.round(current.mtimeMs) : null;
@@ -377,6 +464,8 @@ export function createSystemRouteHandler(deps: {
       }
       res.writeHead(200, {
         'Content-Type': current.mime,
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
         'Cache-Control': 'no-store',
       });
       pipeline(createReadStream(current.path), res, () => {});
@@ -392,7 +481,8 @@ export function createSystemRouteHandler(deps: {
         .split(';')[0]
         .trim()
         .toLowerCase();
-      const ext = WALLPAPER_EXT_BY_MIME[rawMime];
+      const declaredMime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+      const ext = WALLPAPER_EXT_BY_MIME[declaredMime];
       if (!ext) {
         deps.sendJson(res, 400, { ok: false, error: 'Unsupported image format' });
         return true;
@@ -403,12 +493,28 @@ export function createSystemRouteHandler(deps: {
           deps.sendJson(res, 400, { ok: false, error: 'Empty image payload' });
           return true;
         }
+        const detectedMime = detectWallpaperImageMime(body);
+        if (!detectedMime) {
+          deps.sendJson(res, 400, {
+            ok: false,
+            error: 'Invalid image payload: file signature does not match a supported image format',
+          });
+          return true;
+        }
+        if (detectedMime !== declaredMime) {
+          deps.sendJson(res, 400, {
+            ok: false,
+            error: `Image Content-Type mismatch: declared ${declaredMime} but detected ${detectedMime}`,
+          });
+          return true;
+        }
+        const safeExt = WALLPAPER_EXT_BY_MIME[detectedMime] ?? ext;
         mkdirSync(deps.wallpaperDir, { recursive: true });
         clearWallpapers(deps.wallpaperDir);
-        let finalDest = join(deps.wallpaperDir, `current${ext}`);
+        let finalDest = join(deps.wallpaperDir, `current${safeExt}`);
         writeFileSync(finalDest, body);
 
-        if (ext === '.heic') {
+        if (safeExt === '.heic') {
           const jpgDest = join(deps.wallpaperDir, 'current.jpg');
           try {
             await execFileAsync(
@@ -568,7 +674,7 @@ export function createSystemRouteHandler(deps: {
             deps.sendJson(res, 409, {
               ok: false,
               code: 'CAPABILITIES_REQUIRED',
-              error: `需要启用能力扩展包：${missingCaps.map((cid) => findCapabilityPack(cid)?.title ?? cid).join('、')}`,
+              error: `Required capability packs must be enabled first: ${missingCaps.map((cid) => findCapabilityPack(cid)?.title ?? cid).join(', ')}`,
               missingCapabilities: missingCaps.map((cid) => findCapabilityPack(cid)).filter(Boolean),
             });
             return true;
@@ -785,12 +891,22 @@ export function createSystemRouteHandler(deps: {
 
     if (req.method === 'POST' && url.pathname === '/api/system/theme') {
       const body = (await deps.readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
-      const theme = body.theme === 'light' ? 'light' : 'dark';
+      const theme: 'light' | 'dark' = body.theme === 'light' ? 'light' : 'dark';
+      const preference: 'light' | 'dark' | 'system' =
+        body.preference === 'light' || body.preference === 'dark' || body.preference === 'system'
+          ? body.preference
+          : theme;
+      const source = typeof body.source === 'string' && body.source.trim() ? body.source.trim() : 'console';
+      try {
+        await deps.onThemeChanged?.({ theme, preference, source });
+      } catch {
+        // Non-fatal: continue syncing VM theme even if host browser is not running
+      }
       if (deps.vm?.setTheme) {
         const result = await deps.vm.setTheme(theme);
-        deps.sendJson(res, 200, { ok: true, ...result, theme });
+        deps.sendJson(res, 200, { ok: true, ...result, theme, preference });
       } else {
-        deps.sendJson(res, 200, { ok: true, theme, synced: false });
+        deps.sendJson(res, 200, { ok: true, theme, preference, synced: false });
       }
       return true;
     }
@@ -872,14 +988,29 @@ export function createSystemRouteHandler(deps: {
       }
       await deps.readJsonBody(req);
       const checkFn = deps.checkForUpdate ?? checkForHi0Update;
-      let latest = await checkFn({ force: false });
+      const updateOpts = { forAutoApply: true, allowUnsignedFallback: false } as const;
+      let latest = await checkFn({ force: false, ...updateOpts });
       if (!latest.ok || !latest.updateAvailable || !latest.latestVersion || !latest.downloadUrl) {
-        latest = await checkFn({ force: true });
+        latest = await checkFn({ force: true, ...updateOpts });
       }
       if (!latest.ok || !latest.updateAvailable || !latest.latestVersion || !latest.downloadUrl) {
         deps.sendJson(res, 400, {
           ok: false,
           error: latest.error || 'No newer version available',
+        });
+        return true;
+      }
+      if (latest.source === 'github-api') {
+        deps.sendJson(res, 400, {
+          ok: false,
+          error: 'Unsigned GitHub Releases API fallback cannot be used for automatic in-app update',
+        });
+        return true;
+      }
+      if (process.env.HI0_UPDATE_PUBLIC_KEY?.trim() && latest.signatureVerified !== true) {
+        deps.sendJson(res, 400, {
+          ok: false,
+          error: 'Release manifest signature verification failed; automatic update blocked',
         });
         return true;
       }
@@ -1058,6 +1189,7 @@ export function createSystemRouteHandler(deps: {
       }
 
       const nextScenes = deps.normalizeScenes(body.scenes, currentPrefs.scenes);
+      const localeChanged = nextLang !== currentPrefs.language;
 
       deps.saveSystemPreferences({
         ...currentPrefs,
@@ -1066,6 +1198,10 @@ export function createSystemRouteHandler(deps: {
         network: nextNetwork,
         scenes: nextScenes,
       });
+
+      if (localeChanged) {
+        deps.onLocaleChanged?.({ locale: nextLang, source: 'preferences' });
+      }
 
       const egressStatus = networkChanged
         ? await deps.applyAndRecordEgressPolicy({
@@ -1247,7 +1383,7 @@ export function createSystemRouteHandler(deps: {
         deps.sendJson(res, 409, {
           ok: false,
           code: 'CAPABILITY_IN_USE',
-          error: `以下已安装应用依赖该能力包：${dependents.join('、')}`,
+          error: `Installed apps depend on this capability pack: ${dependents.join(', ')}`,
           inUseBy: dependents,
         });
         return true;

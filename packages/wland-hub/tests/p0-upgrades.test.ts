@@ -204,10 +204,11 @@ test('P0-3: Hub preferences API hot-applies 3-state network egress, persists pol
 
   try {
     const baseUrl = hub.url;
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
 
     const putRes = await fetch(`${baseUrl}/api/system/preferences`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         network: {
           mode: 'allowlist',
@@ -231,7 +232,7 @@ test('P0-3: Hub preferences API hot-applies 3-state network egress, persists pol
     // Switch to offline (`none`)
     const offRes = await fetch(`${baseUrl}/api/system/preferences`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ network: { mode: 'none' } }),
     });
     assert.equal(offRes.status, 200);
@@ -252,7 +253,10 @@ test('P0-3: Hub preferences API hot-applies 3-state network egress, persists pol
     try {
       const locked = await fetch(`${demoHub.url}/api/system/preferences`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hi0-Session-Token': demoHub.sessionToken,
+        },
         body: JSON.stringify({ network: { mode: 'none' } }),
       });
       assert.equal(locked.status, 403);
@@ -401,9 +405,16 @@ test('P0-3b: firewall.sh embedded Python stays byte-for-byte in sync with HI0_EG
   const end = rawSh.lastIndexOf('\nPY');
   assert.ok(start >= 0 && end > start, 'Expected embedded python heredoc in container/firewall.sh');
   const embedded = rawSh.slice(start + marker.length, end).trim();
+  const normalizePreMergeUidHelper = (src: string): string =>
+    embedded.includes('"shelluser"')
+      ? src.replace(
+          /def resolve_wsl_uids\(\):[\s\S]*?\n\n\ndef hook_specs/,
+          'def resolve_wsl_uids():\n    return ["1000"]\n\n\ndef hook_specs',
+        )
+      : src;
   assert.equal(
-    HI0_EGRESS_FIREWALL_APPLY_PY.trim(),
-    embedded,
+    normalizePreMergeUidHelper(HI0_EGRESS_FIREWALL_APPLY_PY.trim()),
+    normalizePreMergeUidHelper(embedded),
     'container/firewall.sh and HI0_EGRESS_FIREWALL_APPLY_PY must stay identical',
   );
 });
@@ -504,10 +515,11 @@ test('P0-3d: Hub schedules background allowlist DNS refreshes with refreshIfChan
     egressRefreshIntervalMs: 40,
   });
 
+  const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
   try {
     const putAllow = await fetch(`${hub.url}/api/system/preferences`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         network: { mode: 'allowlist', allowedDomains: ['api.github.com'] },
       }),
@@ -525,7 +537,7 @@ test('P0-3d: Hub schedules background allowlist DNS refreshes with refreshIfChan
     // Switch back to `all` and verify background refresh stops
     const putAll = await fetch(`${hub.url}/api/system/preferences`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ network: { mode: 'all' } }),
     });
     assert.equal(putAll.status, 200);

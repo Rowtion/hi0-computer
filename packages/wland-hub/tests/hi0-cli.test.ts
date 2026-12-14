@@ -373,8 +373,9 @@ test('Hub 1-click MCP install registers OsUser + installs skill, and GET /api/mc
   });
 
   try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     // 1. GET /api/mcp/clients auto-syncs the pre-configured codex OsUser
-    const listRes = await fetch(`${hub.url}/api/mcp/clients`);
+    const listRes = await fetch(`${hub.url}/api/mcp/clients`, { headers: authHeaders });
     assert.equal(listRes.status, 200);
     const listJson = (await listRes.json()) as {
       ok: boolean;
@@ -386,7 +387,10 @@ test('Hub 1-click MCP install registers OsUser + installs skill, and GET /api/mc
     assert.ok(listJson.users.some((u) => u.id === 'codex' && u.enabled));
 
     // 2. POST /api/mcp/clients/cursor/install writes .cursor/mcp.json, creates cursor OsUser, and installs SKILL.md
-    const instRes = await fetch(`${hub.url}/api/mcp/clients/cursor/install`, { method: 'POST' });
+    const instRes = await fetch(`${hub.url}/api/mcp/clients/cursor/install`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
     assert.equal(instRes.status, 200);
     const instJson = (await instRes.json()) as {
       ok: boolean;

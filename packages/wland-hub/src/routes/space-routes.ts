@@ -1,11 +1,11 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  closeSync,
   createReadStream,
   existsSync,
+  lstatSync,
   mkdirSync,
-  readFileSync,
-  statSync,
   type Stats,
 } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -22,6 +22,8 @@ import { isUnsafeDirectOpenTarget } from '../platform.js';
 import type { RuntimeBootstrapManager } from '../runtime-bootstrap.js';
 import {
   resolveSafeSpacePath,
+  safeOpenRegularFileNoFollow,
+  safeReadFileNoFollow,
   validateAndPrepareSpaceDir,
   type LinkedHostFolder,
   type SpaceConfigManager,
@@ -108,16 +110,26 @@ export function streamFileWithPipeline(
   filePath: string,
   st: Stats,
   baseHeaders: Record<string, string | number>,
-  options?: { supportRange?: boolean },
+  options?: { supportRange?: boolean; fd?: number },
 ): void {
+  const openFd = options?.fd !== undefined ? options.fd : safeOpenRegularFileNoFollow(filePath).fd;
+  const effectiveSize = st.size;
+  const closeOpenedFd = () => {
+    try {
+      closeSync(openFd);
+    } catch {
+      // Ignore already closed fd
+    }
+  };
   if (options?.supportRange) {
     const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
     if (rangeHeader && /^bytes=/i.test(rangeHeader)) {
-      const parsed = parseSingleByteRange(rangeHeader, st.size);
+      const parsed = parseSingleByteRange(rangeHeader, effectiveSize);
       if (!parsed.ok) {
+        closeOpenedFd();
         res.writeHead(416, {
           'Accept-Ranges': 'bytes',
-          'Content-Range': `bytes */${st.size}`,
+          'Content-Range': `bytes */${effectiveSize}`,
           'Content-Length': 0,
         });
         res.end();
@@ -127,26 +139,30 @@ export function streamFileWithPipeline(
       res.writeHead(206, {
         ...baseHeaders,
         'Accept-Ranges': 'bytes',
-        'Content-Range': `bytes ${parsed.start}-${parsed.end}/${st.size}`,
+        'Content-Range': `bytes ${parsed.start}-${parsed.end}/${effectiveSize}`,
         'Content-Length': chunkLen,
       });
-      pipeline(createReadStream(filePath, { start: parsed.start, end: parsed.end }), res, () => {});
+      pipeline(
+        createReadStream('', { fd: openFd, autoClose: true, start: parsed.start, end: parsed.end }),
+        res,
+        () => {},
+      );
       return;
     }
     res.writeHead(200, {
       ...baseHeaders,
       'Accept-Ranges': 'bytes',
-      'Content-Length': st.size,
+      'Content-Length': effectiveSize,
     });
-    pipeline(createReadStream(filePath), res, () => {});
+    pipeline(createReadStream('', { fd: openFd, autoClose: true }), res, () => {});
     return;
   }
 
   res.writeHead(200, {
     ...baseHeaders,
-    'Content-Length': st.size,
+    'Content-Length': effectiveSize,
   });
-  pipeline(createReadStream(filePath), res, () => {});
+  pipeline(createReadStream('', { fd: openFd, autoClose: true }), res, () => {});
 }
 
 export interface PendingFolderLinkItem {
@@ -516,12 +532,19 @@ export function createSpaceRouteHandler(deps: {
           rel,
           deps.getEffectiveSpaceRoots(),
         );
-        if (!existsSync(target)) {
+        let lst: Stats;
+        try {
+          lst = lstatSync(target);
+        } catch {
           deps.sendJson(res, 404, { ok: false, error: 'Path does not exist in Space' });
           return true;
         }
+        if (lst.isSymbolicLink()) {
+          deps.sendJson(res, 403, { ok: false, error: 'Refusing to open symbolic link in Space' });
+          return true;
+        }
         const mode = body.mode === 'open' ? 'open' : 'reveal';
-        const isFile = statSync(target).isFile();
+        const isFile = lst.isFile();
         const isUnsafeDirectOpen = isUnsafeDirectOpenTarget(target, isFile);
         const shouldReveal = isUnsafeDirectOpen || (isFile && mode === 'reveal');
         const openArgs = shouldReveal ? ['-R', target] : [target];
@@ -582,75 +605,111 @@ export function createSpaceRouteHandler(deps: {
           rel,
           deps.getEffectiveSpaceRoots(),
         );
-        if (!existsSync(target) || !statSync(target).isFile()) {
-          deps.sendJson(res, 404, { ok: false, error: 'File not found' });
-          return true;
+        let opened: { fd: number; stats: Stats };
+        try {
+          opened = safeOpenRegularFileNoFollow(target);
+        } catch (openErr) {
+          const code = (openErr as NodeJS.ErrnoException)?.code;
+          if (code === 'ENOENT' || code === 'EISDIR') {
+            deps.sendJson(res, 404, { ok: false, error: 'File not found' });
+            return true;
+          }
+          throw openErr;
         }
-        const st = statSync(target);
-        const etag = `"thumb-${Math.round(st.mtimeMs)}-${st.size}-${maxDim}"`;
-        if (req.headers['if-none-match'] === etag) {
-          res.writeHead(304, { ETag: etag, 'Cache-Control': 'public, max-age=31536000, immutable' });
-          res.end();
-          return true;
-        }
-        const ext = extname(target).toLowerCase();
-        const SAFE_THUMB_EXTS = new Set([
-          '.png',
-          '.jpg',
-          '.jpeg',
-          '.webp',
-          '.gif',
-          '.bmp',
-          '.tiff',
-          '.tif',
-          '.avif',
-          '.ico',
-        ]);
-        if (!SAFE_THUMB_EXTS.has(ext)) {
-          deps.sendJson(res, 415, { ok: false, error: 'Unsupported thumbnail file type' });
-          return true;
-        }
-        const thumbCapable =
-          process.platform === 'darwin' &&
-          st.size > 48 * 1024 &&
-          ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tiff', '.tif'].includes(ext);
+        let targetFd: number | null = opened.fd;
+        try {
+          const st = opened.stats;
+          const etag = `"thumb-${Math.round(st.mtimeMs)}-${st.size}-${maxDim}"`;
+          if (req.headers['if-none-match'] === etag) {
+            res.writeHead(304, { ETag: etag, 'Cache-Control': 'public, max-age=31536000, immutable' });
+            res.end();
+            return true;
+          }
+          const ext = extname(target).toLowerCase();
+          const SAFE_THUMB_EXTS = new Set([
+            '.png',
+            '.jpg',
+            '.jpeg',
+            '.webp',
+            '.gif',
+            '.bmp',
+            '.tiff',
+            '.tif',
+            '.avif',
+            '.ico',
+          ]);
+          if (!SAFE_THUMB_EXTS.has(ext)) {
+            deps.sendJson(res, 415, { ok: false, error: 'Unsupported thumbnail file type' });
+            return true;
+          }
+          const thumbCapable =
+            process.platform === 'darwin' &&
+            st.size > 48 * 1024 &&
+            ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tiff', '.tif'].includes(ext);
 
-        let servePath = target;
-        let serveMime = lookupMimeType(target);
-        if (thumbCapable) {
-          const thumbDir = deps.baseDataDir
-            ? join(resolve(deps.baseDataDir), 'thumb-cache')
-            : join(osTmpdir(), 'hi0-thumb-cache');
-          mkdirSync(thumbDir, { recursive: true });
-          const hash = createHash('sha1')
-            .update(`${target}:${Math.round(st.mtimeMs)}:${st.size}:${maxDim}`)
-            .digest('hex');
-          const outExt = ext === '.jpg' || ext === '.jpeg' ? 'jpg' : 'png';
-          const cachedPath = join(thumbDir, `${hash}.${outExt}`);
-          if (!existsSync(cachedPath)) {
-            try {
-              await execFileAsync('sips', ['-Z', String(maxDim), target, '--out', cachedPath], {
-                timeout: 4_000,
-              });
-            } catch {
-              // Fall back to original file
+          let servePath = target;
+          let serveMime = lookupMimeType(target);
+          let serveStats = st;
+          let serveFd = targetFd;
+          if (thumbCapable) {
+            const thumbDir = deps.baseDataDir
+              ? join(resolve(deps.baseDataDir), 'thumb-cache')
+              : join(osTmpdir(), 'hi0-thumb-cache');
+            mkdirSync(thumbDir, { recursive: true });
+            const hash = createHash('sha1')
+              .update(`${target}:${Math.round(st.mtimeMs)}:${st.size}:${maxDim}`)
+              .digest('hex');
+            const outExt = ext === '.jpg' || ext === '.jpeg' ? 'jpg' : 'png';
+            const cachedPath = join(thumbDir, `${hash}.${outExt}`);
+            if (!existsSync(cachedPath)) {
+              try {
+                await execFileAsync('sips', ['-Z', String(maxDim), target, '--out', cachedPath], {
+                  timeout: 4_000,
+                });
+              } catch {
+                // Fall back to original file
+              }
+            }
+            if (existsSync(cachedPath)) {
+              try {
+                const cachedOpen = safeOpenRegularFileNoFollow(cachedPath);
+                closeSync(targetFd);
+                targetFd = cachedOpen.fd;
+                serveFd = cachedOpen.fd;
+                serveStats = cachedOpen.stats;
+                servePath = cachedPath;
+                serveMime = outExt === 'jpg' ? 'image/jpeg' : 'image/png';
+              } catch {
+                // Keep original safely opened fd
+              }
             }
           }
-          if (existsSync(cachedPath)) {
-            servePath = cachedPath;
-            serveMime = outExt === 'jpg' ? 'image/jpeg' : 'image/png';
+          targetFd = null; // Ownership transferred to streamFileWithPipeline
+          streamFileWithPipeline(
+            req,
+            res,
+            servePath,
+            serveStats,
+            {
+              'Content-Type': serveMime,
+              'X-Content-Type-Options': 'nosniff',
+              'Content-Security-Policy': "default-src 'none'; sandbox",
+              ETag: etag,
+              'Cache-Control': url.searchParams.has('t')
+                ? 'public, max-age=31536000, immutable'
+                : 'private, max-age=60',
+            },
+            { fd: serveFd },
+          );
+        } finally {
+          if (targetFd !== null) {
+            try {
+              closeSync(targetFd);
+            } catch {
+              // Ignore
+            }
           }
         }
-        const outStat = statSync(servePath);
-        streamFileWithPipeline(req, res, servePath, outStat, {
-          'Content-Type': serveMime,
-          'X-Content-Type-Options': 'nosniff',
-          'Content-Security-Policy': "default-src 'none'; sandbox",
-          ETag: etag,
-          'Cache-Control': url.searchParams.has('t')
-            ? 'public, max-age=31536000, immutable'
-            : 'private, max-age=60',
-        });
       } catch (err) {
         deps.sendJson(res, 403, { ok: false, error: (err as Error).message });
       }
@@ -673,70 +732,90 @@ export function createSpaceRouteHandler(deps: {
           rel,
           deps.getEffectiveSpaceRoots(),
         );
-        if (!existsSync(target) || !statSync(target).isFile()) {
-          deps.sendJson(res, 404, { ok: false, error: 'File not found' });
-          return true;
+        let opened: { fd: number; stats: Stats };
+        try {
+          opened = safeOpenRegularFileNoFollow(target);
+        } catch (openErr) {
+          const code = (openErr as NodeJS.ErrnoException)?.code;
+          if (code === 'ENOENT' || code === 'EISDIR') {
+            deps.sendJson(res, 404, { ok: false, error: 'File not found' });
+            return true;
+          }
+          throw openErr;
         }
-        const st = statSync(target);
-        const wantDownload = url.searchParams.get('download') === '1';
-        const etag = `"file-${Math.round(st.mtimeMs)}-${st.size}"`;
-        if (!wantDownload && req.headers['if-none-match'] === etag && !req.headers.range) {
-          res.writeHead(304, { ETag: etag, 'Cache-Control': 'private, max-age=30' });
-          res.end();
-          return true;
+        let fileFd: number | null = opened.fd;
+        try {
+          const st = opened.stats;
+          const wantDownload = url.searchParams.get('download') === '1';
+          const etag = `"file-${Math.round(st.mtimeMs)}-${st.size}"`;
+          if (!wantDownload && req.headers['if-none-match'] === etag && !req.headers.range) {
+            res.writeHead(304, { ETag: etag, 'Cache-Control': 'private, max-age=30' });
+            res.end();
+            return true;
+          }
+          const contentType = lookupMimeType(target);
+          const fileExt = extname(target).toLowerCase();
+          const isInteractiveHtml =
+            fileExt === '.html' ||
+            fileExt === '.htm' ||
+            fileExt === '.xhtml' ||
+            fileExt === '.mhtml' ||
+            fileExt === '.mht' ||
+            contentType.startsWith('text/html') ||
+            contentType.startsWith('application/xhtml+xml');
+          const isStaticMarkup =
+            fileExt === '.svg' ||
+            fileExt === '.svgz' ||
+            fileExt === '.xml' ||
+            fileExt === '.xsl' ||
+            fileExt === '.xslt' ||
+            contentType.startsWith('image/svg+xml') ||
+            contentType.startsWith('application/xml') ||
+            contentType.startsWith('text/xml');
+          const isPdf = fileExt === '.pdf' || contentType.startsWith('application/pdf');
+          const pdfFrameAncestors = deps.frameAncestorsHeader ?? "frame-ancestors 'self'";
+          const cspHeader = wantDownload
+            ? undefined
+            : isInteractiveHtml
+              ? 'sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox'
+              : isStaticMarkup
+                ? "default-src 'none'; sandbox"
+                : isPdf
+                  ? `default-src 'none'; object-src 'self'; script-src 'none'; base-uri 'none'; form-action 'none'; ${pdfFrameAncestors}`
+                  : undefined;
+          const safeDownloadName = basename(target).replace(/[\r\n"\\]/g, '_') || 'download';
+          const asciiDownloadName = safeDownloadName.replace(/[^\x20-\x7e]/g, '_') || 'download';
+          const fdToStream = fileFd;
+          fileFd = null;
+          streamFileWithPipeline(
+            req,
+            res,
+            target,
+            st,
+            {
+              'Content-Type': contentType,
+              'X-Content-Type-Options': 'nosniff',
+              ...(wantDownload
+                ? {
+                    'Content-Disposition': `attachment; filename="${asciiDownloadName}"; filename*=UTF-8''${encodeURIComponent(safeDownloadName)}`,
+                  }
+                : {}),
+              ...(cspHeader ? { 'Content-Security-Policy': cspHeader } : {}),
+              ETag: etag,
+              'Cache-Control':
+                !wantDownload && url.searchParams.has('t') ? 'private, max-age=300' : 'no-store',
+            },
+            { supportRange: true, fd: fdToStream },
+          );
+        } finally {
+          if (fileFd !== null) {
+            try {
+              closeSync(fileFd);
+            } catch {
+              // Ignore
+            }
+          }
         }
-        const contentType = lookupMimeType(target);
-        const fileExt = extname(target).toLowerCase();
-        const isInteractiveHtml =
-          fileExt === '.html' ||
-          fileExt === '.htm' ||
-          fileExt === '.xhtml' ||
-          fileExt === '.mhtml' ||
-          fileExt === '.mht' ||
-          contentType.startsWith('text/html') ||
-          contentType.startsWith('application/xhtml+xml');
-        const isStaticMarkup =
-          fileExt === '.svg' ||
-          fileExt === '.svgz' ||
-          fileExt === '.xml' ||
-          fileExt === '.xsl' ||
-          fileExt === '.xslt' ||
-          contentType.startsWith('image/svg+xml') ||
-          contentType.startsWith('application/xml') ||
-          contentType.startsWith('text/xml');
-        const isPdf = fileExt === '.pdf' || contentType.startsWith('application/pdf');
-        const pdfFrameAncestors = deps.frameAncestorsHeader ?? "frame-ancestors 'self'";
-        const cspHeader = wantDownload
-          ? undefined
-          : isInteractiveHtml
-            ? 'sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox'
-            : isStaticMarkup
-              ? "default-src 'none'; sandbox"
-              : isPdf
-                ? `default-src 'none'; object-src 'self'; script-src 'none'; base-uri 'none'; form-action 'none'; ${pdfFrameAncestors}`
-                : undefined;
-        const safeDownloadName = basename(target).replace(/[\r\n"\\]/g, '_') || 'download';
-        const asciiDownloadName = safeDownloadName.replace(/[^\x20-\x7e]/g, '_') || 'download';
-        streamFileWithPipeline(
-          req,
-          res,
-          target,
-          st,
-          {
-            'Content-Type': contentType,
-            'X-Content-Type-Options': 'nosniff',
-            ...(wantDownload
-              ? {
-                  'Content-Disposition': `attachment; filename="${asciiDownloadName}"; filename*=UTF-8''${encodeURIComponent(safeDownloadName)}`,
-                }
-              : {}),
-            ...(cspHeader ? { 'Content-Security-Policy': cspHeader } : {}),
-            ETag: etag,
-            'Cache-Control':
-              !wantDownload && url.searchParams.has('t') ? 'private, max-age=300' : 'no-store',
-          },
-          { supportRange: true },
-        );
       } catch (err) {
         deps.sendJson(res, 403, { ok: false, error: (err as Error).message });
       }
@@ -765,79 +844,102 @@ export function createSpaceRouteHandler(deps: {
           rel,
           deps.getEffectiveSpaceRoots(),
         );
-        if (!existsSync(target) || !statSync(target).isFile()) {
-          deps.sendJson(res, 404, { ok: false, error: 'File not found' });
-          return true;
-        }
-        const st = statSync(target);
-        const contentType = lookupMimeType(target);
-        const fileExt = extname(target).toLowerCase();
-        const isInteractiveHtml =
-          fileExt === '.html' ||
-          fileExt === '.htm' ||
-          fileExt === '.xhtml' ||
-          fileExt === '.mhtml' ||
-          fileExt === '.mht' ||
-          contentType.startsWith('text/html') ||
-          contentType.startsWith('application/xhtml+xml');
-        const isStaticMarkup =
-          fileExt === '.svg' ||
-          fileExt === '.svgz' ||
-          fileExt === '.xml' ||
-          fileExt === '.xsl' ||
-          fileExt === '.xslt' ||
-          contentType.startsWith('image/svg+xml') ||
-          contentType.startsWith('application/xml') ||
-          contentType.startsWith('text/xml');
-        const isPdf = fileExt === '.pdf' || contentType.startsWith('application/pdf');
-        const pdfFrameAncestors = deps.frameAncestorsHeader ?? "frame-ancestors 'self'";
-        const cspHeader = isInteractiveHtml
-          ? 'sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox'
-          : isStaticMarkup
-            ? "default-src 'none'; sandbox"
-            : isPdf
-              ? `default-src 'none'; object-src 'self'; script-src 'none'; base-uri 'none'; form-action 'none'; ${pdfFrameAncestors}`
-              : undefined;
-        const canInjectLinkHelper =
-          (fileExt === '.html' || fileExt === '.htm' || contentType.startsWith('text/html')) &&
-          st.size <= 15 * 1024 * 1024 &&
-          !req.headers.range;
-        if (canInjectLinkHelper) {
-          const linkScript =
-            "<script>(function(){if(window.__hi0PreviewLinks)return;window.__hi0PreviewLinks=true;document.addEventListener('click',function(e){var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;if(!a)return;var raw=(a.getAttribute('href')||'').trim();if(!raw||raw.charAt(0)==='#')return;try{var base=new URL(window.location.href);var u=new URL(raw,base);if((u.protocol==='http:'||u.protocol==='https:')&&u.host!==base.host){e.preventDefault();window.open(u.href,'_blank','noopener,noreferrer');}}catch(_){}},true);})();</script>";
-          let html = readFileSync(target, 'utf8');
-          if (/<\/body>/i.test(html)) {
-            html = html.replace(/<\/body>/i, `${linkScript}</body>`);
-          } else if (/<head[^>]*>/i.test(html)) {
-            html = html.replace(/<head[^>]*>/i, (m) => `${m}${linkScript}`);
-          } else {
-            html = `${linkScript}${html}`;
+        let opened: { fd: number; stats: Stats };
+        try {
+          opened = safeOpenRegularFileNoFollow(target);
+        } catch (openErr) {
+          const code = (openErr as NodeJS.ErrnoException)?.code;
+          if (code === 'ENOENT' || code === 'EISDIR') {
+            deps.sendJson(res, 404, { ok: false, error: 'File not found' });
+            return true;
           }
-          const body = Buffer.from(html, 'utf8');
-          res.writeHead(200, {
-            'Content-Type': contentType,
-            'Content-Length': body.length,
-            'Accept-Ranges': 'bytes',
-            'X-Content-Type-Options': 'nosniff',
-            ...(cspHeader ? { 'Content-Security-Policy': cspHeader } : {}),
-            'Cache-Control': 'no-store',
-          });
-          res.end(body);
-          return true;
+          throw openErr;
         }
-        streamFileWithPipeline(
-          req,
-          res,
-          target,
-          st,
-          {
-            'Content-Type': contentType,
-            'X-Content-Type-Options': 'nosniff',
-            ...(cspHeader ? { 'Content-Security-Policy': cspHeader } : {}),
-            'Cache-Control': 'no-store',
-          },
-          { supportRange: true },
-        );
+        let previewFd: number | null = opened.fd;
+        try {
+          const st = opened.stats;
+          const contentType = lookupMimeType(target);
+          const fileExt = extname(target).toLowerCase();
+          const isInteractiveHtml =
+            fileExt === '.html' ||
+            fileExt === '.htm' ||
+            fileExt === '.xhtml' ||
+            fileExt === '.mhtml' ||
+            fileExt === '.mht' ||
+            contentType.startsWith('text/html') ||
+            contentType.startsWith('application/xhtml+xml');
+          const isStaticMarkup =
+            fileExt === '.svg' ||
+            fileExt === '.svgz' ||
+            fileExt === '.xml' ||
+            fileExt === '.xsl' ||
+            fileExt === '.xslt' ||
+            contentType.startsWith('image/svg+xml') ||
+            contentType.startsWith('application/xml') ||
+            contentType.startsWith('text/xml');
+          const isPdf = fileExt === '.pdf' || contentType.startsWith('application/pdf');
+          const pdfFrameAncestors = deps.frameAncestorsHeader ?? "frame-ancestors 'self'";
+          const cspHeader = isInteractiveHtml
+            ? 'sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox'
+            : isStaticMarkup
+              ? "default-src 'none'; sandbox"
+              : isPdf
+                ? `default-src 'none'; object-src 'self'; script-src 'none'; base-uri 'none'; form-action 'none'; ${pdfFrameAncestors}`
+                : undefined;
+          const canInjectLinkHelper =
+            (fileExt === '.html' || fileExt === '.htm' || contentType.startsWith('text/html')) &&
+            st.size <= 15 * 1024 * 1024 &&
+            !req.headers.range;
+          if (canInjectLinkHelper) {
+            closeSync(previewFd);
+            previewFd = null;
+            const linkScript =
+              "<script>(function(){if(window.__hi0PreviewLinks)return;window.__hi0PreviewLinks=true;document.addEventListener('click',function(e){var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;if(!a)return;var raw=(a.getAttribute('href')||'').trim();if(!raw||raw.charAt(0)==='#')return;try{var base=new URL(window.location.href);var u=new URL(raw,base);if((u.protocol==='http:'||u.protocol==='https:')&&u.host!==base.host){e.preventDefault();window.open(u.href,'_blank','noopener,noreferrer');}}catch(_){}},true);})();</script>";
+            const { data: htmlBuf } = safeReadFileNoFollow(target, { maxBytes: 15 * 1024 * 1024 });
+            let html = htmlBuf.toString('utf8');
+            if (/<\/body>/i.test(html)) {
+              html = html.replace(/<\/body>/i, `${linkScript}</body>`);
+            } else if (/<head[^>]*>/i.test(html)) {
+              html = html.replace(/<head[^>]*>/i, (m) => `${m}${linkScript}`);
+            } else {
+              html = `${linkScript}${html}`;
+            }
+            const body = Buffer.from(html, 'utf8');
+            res.writeHead(200, {
+              'Content-Type': contentType,
+              'Content-Length': body.length,
+              'Accept-Ranges': 'bytes',
+              'X-Content-Type-Options': 'nosniff',
+              ...(cspHeader ? { 'Content-Security-Policy': cspHeader } : {}),
+              'Cache-Control': 'no-store',
+            });
+            res.end(body);
+            return true;
+          }
+          const fdToStream = previewFd;
+          previewFd = null;
+          streamFileWithPipeline(
+            req,
+            res,
+            target,
+            st,
+            {
+              'Content-Type': contentType,
+              'X-Content-Type-Options': 'nosniff',
+              ...(cspHeader ? { 'Content-Security-Policy': cspHeader } : {}),
+              'Cache-Control': 'no-store',
+            },
+            { supportRange: true, fd: fdToStream },
+          );
+        } finally {
+          if (previewFd !== null) {
+            try {
+              closeSync(previewFd);
+            } catch {
+              // Ignore
+            }
+          }
+        }
       } catch (err) {
         deps.sendJson(res, 403, { ok: false, error: (err as Error).message });
       }

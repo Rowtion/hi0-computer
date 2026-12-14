@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { release, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -205,7 +206,7 @@ function parseWslDistroList(raw: string): string[] {
  * - Entrypoint mounts ONLY the authorized Space directory (`/workspace`) and user-approved linked folders
  *   (`/projects/<name>`) via `mount -t drvfs`.
  * - `/opt/hi0-apps` and `/var/lib/hi0-browser-profile` remain on fast native WSL2 ext4 inside the distro VHDX.
- * - Egress firewall applies per-UID (`guiuser`/`shelluser`) rules so other user WSL distros remain unaffected.
+ * - Egress firewall applies per-UID (`guiuser`) rules so other user WSL distros remain unaffected.
  */
 /** Official Microsoft-signed WSL 2.7.14 x64 MSI (full modern WSL2 + kernel + WSLg + WslService). */
 export const WSL2_MODERN_MSI_MIRROR_URL =
@@ -216,9 +217,13 @@ export const WSL2_MODERN_MSI_SHA256 =
   'db084e536279a59e90a26ec598d8aa8a4dff8309f41d078fd06242953ac1ebcd';
 export const WSL2_MODERN_MSI_SIZE_BYTES = 258_990_080;
 
-/** Legacy Windows 10 (< build 19041) kernel-only update fallback. */
+/** Legacy Windows 10 (< build 19041) kernel-only update fallback (verified by pinned SHA-256 + Microsoft Authenticode). */
 export const WSL2_KERNEL_UPDATE_MSI_URL =
   'https://wslstorestorage.blob.core.windows.net/wslblob/wsl_update_x64.msi';
+export const WSL2_KERNEL_UPDATE_MSI_ALLOWED_SHA256: readonly string[] = [
+  '4d09c776c8d45f70a202281d18e19be1118f53159b0c217a5274a31ce18525fe',
+  'd0c19bcd99dca9d980ed7b3a55bec7098468ee2fab1d8a163cf4cbb5374f7f47',
+];
 
 export interface WslInstallScriptResult {
   ok: boolean;
@@ -254,6 +259,7 @@ export function buildWslInstallPowerShellScript(options: {
   modernMsiUrls?: string[];
   modernMsiSha256?: string;
   kernelMsiUrl?: string;
+  kernelMsiAllowedSha256?: readonly string[];
 }): string {
   const resultPs = escapePsSingleQuote(options.resultPath);
   const msiPs = escapePsSingleQuote(options.msiTempPath);
@@ -265,6 +271,13 @@ export function buildWslInstallPowerShellScript(options: {
   const modernUrlsPs = modernUrls.map((u) => `'${escapePsSingleQuote(u)}'`).join(', ');
   const modernShaPs = escapePsSingleQuote(options.modernMsiSha256 ?? WSL2_MODERN_MSI_SHA256);
   const msiUrlPs = escapePsSingleQuote(options.kernelMsiUrl ?? WSL2_KERNEL_UPDATE_MSI_URL);
+  const allowedLegacyShas =
+    options.kernelMsiAllowedSha256 && options.kernelMsiAllowedSha256.length > 0
+      ? options.kernelMsiAllowedSha256
+      : WSL2_KERNEL_UPDATE_MSI_ALLOWED_SHA256;
+  const legacyShasPs = allowedLegacyShas
+    .map((h) => `'${escapePsSingleQuote(h.trim().toLowerCase())}'`)
+    .join(', ');
   const kernelOnly = options.needsKernelUpdate ? '$true' : '$false';
 
   return [
@@ -279,6 +292,7 @@ export function buildWslInstallPowerShellScript(options: {
     `$modernMsiUrls = @(${modernUrlsPs})`,
     `$modernMsiSha256 = '${modernShaPs}'`,
     `$legacyMsiUrl = '${msiUrlPs}'`,
+    `$legacyMsiAllowedSha256 = @(${legacyShasPs})`,
     `$kernelOnly = ${kernelOnly}`,
     '$logLines = New-Object System.Collections.Generic.List[string]',
     '$needsReboot = $false',
@@ -286,6 +300,25 @@ export function buildWslInstallPowerShellScript(options: {
     '$kernelOk = $false',
     '$method = ""',
     '$finalCode = 0',
+    '',
+    'function Test-MicrosoftAuthenticode([string]$filePath) {',
+    '  try {',
+    '    $sig = Get-AuthenticodeSignature -FilePath $filePath',
+    '    if ($null -eq $sig -or $sig.Status -ne "Valid" -or $null -eq $sig.SignerCertificate) {',
+    '      Add-Log ("Authenticode status invalid: " + ($sig.Status))',
+    '      return $false',
+    '    }',
+    '    $subj = [string]$sig.SignerCertificate.Subject',
+    '    if ($subj -notmatch "CN=Microsoft Corporation" -or $subj -notmatch "O=Microsoft Corporation") {',
+    '      Add-Log ("Unexpected Authenticode publisher: " + $subj)',
+    '      return $false',
+    '    }',
+    '    return $true',
+    '  } catch {',
+    '    Add-Log ("Authenticode check failed: " + $_.Exception.Message)',
+    '    return $false',
+    '  }',
+    '}',
     '',
     'function Add-Log([string]$line) {',
     '  if (-not [string]::IsNullOrWhiteSpace($line)) {',
@@ -457,15 +490,25 @@ export function buildWslInstallPowerShellScript(options: {
     '    Add-Log ("==> Fallback: downloading legacy Microsoft Azure CDN WSL2 kernel update: " + $legacyMsiUrl)',
     '    try {',
     '      if (Download-FileFast $legacyMsiUrl $msiPath) {',
-    '        $mp = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", $msiPath, "/qn", "/norestart") -Wait -PassThru -WindowStyle Hidden',
-    '        $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
-    '        Add-Log ("legacy msiexec exit code: " + $mCode)',
-    '        if ($mCode -eq 0 -or $mCode -eq 3010 -or $mCode -eq 1638) {',
-    '          $kernelOk = $true',
-    '          $method = "microsoft-cdn-msi"',
-    '          if ($mCode -eq 3010) { $needsReboot = $true }',
+    '        $actualHash = (Get-FileHash -Path $msiPath -Algorithm SHA256).Hash.ToLowerInvariant()',
+    '        if ($legacyMsiAllowedSha256 -notcontains $actualHash) {',
+    '          Add-Log ("Legacy MSI SHA-256 verification failed: " + $actualHash)',
+    '          $finalCode = 1',
+    '        } elseif (-not (Test-MicrosoftAuthenticode $msiPath)) {',
+    '          Add-Log "Legacy MSI Microsoft Authenticode verification failed"',
+    '          $finalCode = 1',
     '        } else {',
-    '          $finalCode = $mCode',
+    '          $msiExecBin = Join-Path $env:SystemRoot "System32\\msiexec.exe"',
+    '          $mp = Start-Process -FilePath $msiExecBin -ArgumentList @("/i", $msiPath, "/qn", "/norestart") -Wait -PassThru -WindowStyle Hidden',
+    '          $mCode = if ($null -ne $mp.ExitCode) { [int]$mp.ExitCode } else { 1 }',
+    '          Add-Log ("legacy msiexec exit code: " + $mCode)',
+    '          if ($mCode -eq 0 -or $mCode -eq 3010 -or $mCode -eq 1638) {',
+    '            $kernelOk = $true',
+    '            $method = "microsoft-cdn-msi"',
+    '            if ($mCode -eq 3010) { $needsReboot = $true }',
+    '          } else {',
+    '            $finalCode = $mCode',
+    '          }',
     '        }',
     '      }',
     '    } catch {',
@@ -758,10 +801,12 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     const wslArgs = diag.needsKernelUpdate ? ['--update'] : ['--install', '--no-distribution'];
 
     if (process.platform === 'win32' && !this.usesCustomExecWsl) {
-      const stamp = `${process.pid}-${Date.now()}`;
-      const scriptPath = join(tmpdir(), `hi0-wsl-setup-${stamp}.ps1`);
-      const resultPath = join(tmpdir(), `hi0-wsl-setup-${stamp}.json`);
-      const msiTempPath = join(tmpdir(), `hi0-wsl-update-${stamp}.msi`);
+      const nonce = randomBytes(16).toString('hex');
+      const sysRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+      const scriptPath = join(tmpdir(), `hi0-wsl-setup-${nonce}.ps1`);
+      const resultPath = join(tmpdir(), `hi0-wsl-setup-${nonce}.json`);
+      // Stage downloaded MSI inside non-user-writable `%SystemRoot%\Temp` during elevated execution
+      const msiTempPath = join(sysRoot, 'Temp', `hi0-wsl-update-${nonce}.msi`);
       try {
         const scriptContent = buildWslInstallPowerShellScript({
           resultPath,
@@ -770,11 +815,37 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
           preDownloadedMsiPath: opts?.preDownloadedMsiPath,
         });
         // UTF-8 with BOM ensures Windows PowerShell 5.1 parses UTF-8 script text reliably
-        writeFileSync(scriptPath, `\uFEFF${scriptContent}`, 'utf8');
+        const scriptBuf = Buffer.from(`\uFEFF${scriptContent}`, 'utf8');
+        const expectedScriptSha256 = createHash('sha256').update(scriptBuf).digest('hex');
+        writeFileSync(scriptPath, scriptBuf, { flag: 'wx', mode: 0o600 });
 
-        const escapedScript = escapePsSingleQuote(scriptPath);
+        // Elevated bootstrapper verifies SHA-256 of the staged script BEFORE copying it into
+        // Administrators-only `%SystemRoot%\Temp` and executing it (eliminates %TEMP% UAC TOCTOU).
+        const escapedSrc = escapePsSingleQuote(scriptPath);
+        const elevatedDir = join(sysRoot, 'Temp', `hi0-wsl-run-${nonce}`);
+        const escapedElevDir = escapePsSingleQuote(elevatedDir);
+        const elevatedPs = [
+          '$ErrorActionPreference = "Stop"',
+          `$src = '${escapedSrc}'`,
+          `$dir = '${escapedElevDir}'`,
+          `$dst = Join-Path $dir 'setup.ps1'`,
+          'New-Item -ItemType Directory -Path $dir -Force | Out-Null',
+          'try {',
+          '  Copy-Item -LiteralPath $src -Destination $dst -Force',
+          `  $h = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant()`,
+          `  if ($h -ne '${expectedScriptSha256}') { throw 'WSL setup script SHA-256 mismatch' }`,
+          '  & $dst',
+          '  exit $LASTEXITCODE',
+          '} finally {',
+          '  Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue',
+          '}',
+        ].join('; ');
+        const encodedBootstrap = Buffer.from(elevatedPs, 'utf16le').toString('base64');
+        const psBin = escapePsSingleQuote(
+          join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+        );
         const launcherCmd =
-          `try { $p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','${escapedScript}' -WindowStyle Hidden -Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1223 }`;
+          `try { $p = Start-Process -FilePath '${psBin}' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-EncodedCommand','${encodedBootstrap}' -WindowStyle Hidden -Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1223 }`;
 
         const launchOutcome = await new Promise<{ exitCode: number; stdout: string; stderr: string }>(
           (resolvePromise) => {
@@ -1195,7 +1266,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         '-d',
         this.distroName,
         '-u',
-        'shelluser',
+        'guiuser',
         '--cd',
         resolvedCwd,
         '--',
@@ -1222,7 +1293,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     pythonArgs: readonly string[],
     options?: { cwd?: string; user?: 'root' | 'shelluser' | 'guiuser'; interactive?: boolean },
   ): GuestExecSpec {
-    const targetUser = options?.user ?? 'root';
+    const requestedUser = options?.user ?? 'root';
+    const targetUser = requestedUser === 'shelluser' ? 'guiuser' : requestedUser;
     const args = [
       '-d',
       this.distroName,
@@ -1232,7 +1304,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       options?.cwd || '/workspace',
       '--',
     ];
-    if (targetUser === 'shelluser') {
+    if (targetUser !== 'root') {
       args.push('/usr/bin/env', '-u', 'HI0_LAUNCHER_TOKEN');
     }
     args.push('python3', ...pythonArgs);

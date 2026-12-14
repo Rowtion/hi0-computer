@@ -20,6 +20,7 @@ import {
   type EgressViolationReason,
 } from './egress-proxy.js';
 import { DEFAULT_NETWORK_EGRESS_POLICY, type NetworkEgressPolicy } from './network-egress.js';
+import { trimIncompleteUtf8Tail } from './platform.js';
 
 export const CREDENTIAL_SENTINEL_PREFIX = 'hi0_cred_';
 const SENTINEL_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789_-';
@@ -112,6 +113,85 @@ function buildSecretVariants(realValue: string): string[] {
   const b64Url = Buffer.from(realValue, 'utf8').toString('base64url');
   if (b64Url.length >= 6) variants.add(b64Url);
   return [...variants].filter(Boolean);
+}
+
+const REDACTED_SECRET_BYTES = Buffer.from('[REDACTED_HI0_SECRET]', 'utf8');
+
+function scrubBufferWithPatterns(buf: Buffer, patternBuffers: readonly Buffer[]): Buffer {
+  if (buf.length === 0 || patternBuffers.length === 0) return buf;
+  let current = buf;
+  for (const pat of patternBuffers) {
+    if (pat.length === 0 || pat.length > current.length) continue;
+    let pos = current.indexOf(pat, 0);
+    if (pos === -1) continue;
+    const parts: Buffer[] = [];
+    let lastEnd = 0;
+    while (pos !== -1) {
+      if (pos > lastEnd) {
+        parts.push(current.subarray(lastEnd, pos));
+      }
+      parts.push(REDACTED_SECRET_BYTES);
+      lastEnd = pos + pat.length;
+      pos = current.indexOf(pat, lastEnd);
+    }
+    if (lastEnd < current.length) {
+      parts.push(current.subarray(lastEnd));
+    }
+    current = Buffer.concat(parts);
+  }
+  return current;
+}
+
+function computeBufferPrefixHoldback(buf: Buffer, patternBuffers: readonly Buffer[]): number {
+  if (buf.length === 0 || patternBuffers.length === 0) return 0;
+  let maxHold = 0;
+  for (const pat of patternBuffers) {
+    const limit = Math.min(buf.length, pat.length - 1);
+    for (let len = limit; len > maxHold; len -= 1) {
+      let match = true;
+      const start = buf.length - len;
+      for (let i = 0; i < len; i += 1) {
+        if (buf[start + i] !== pat[i]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) {
+        maxHold = len;
+        break;
+      }
+    }
+  }
+  return maxHold;
+}
+
+function createDecompressionStream(
+  rawEnc: string,
+  upRes: IncomingMessage,
+): { ok: true; stream: Readable; decompressed: boolean } | { ok: false; error: string } {
+  const clean = rawEnc.trim().toLowerCase();
+  if (!clean || clean === 'identity') {
+    return { ok: true, stream: upRes, decompressed: false };
+  }
+  if (clean === 'gzip' || clean === 'x-gzip') {
+    const gunzip = createGunzip();
+    upRes.pipe(gunzip);
+    return { ok: true, stream: gunzip, decompressed: true };
+  }
+  if (clean === 'deflate') {
+    const inflate = createInflate();
+    upRes.pipe(inflate);
+    return { ok: true, stream: inflate, decompressed: true };
+  }
+  if (clean === 'br') {
+    const brotli = createBrotliDecompress();
+    upRes.pipe(brotli);
+    return { ok: true, stream: brotli, decompressed: true };
+  }
+  return {
+    ok: false,
+    error: `Unsupported upstream Content-Encoding (${clean}) while credential scrubbing is active`,
+  };
 }
 
 function scrubTextWithPatterns(text: string, patterns: readonly string[]): string {
@@ -359,9 +439,10 @@ export class CredentialSentinelRegistry {
     return [...this.byId.values()].map((b) => this.toPublic(b));
   }
 
-  getGuestEnvMap(): Record<string, string> {
+  getGuestEnvMap(isAllowed?: (bindingId: string) => boolean): Record<string, string> {
     const out: Record<string, string> = {};
     for (const b of this.byId.values()) {
+      if (isAllowed && !isAllowed(b.id)) continue;
       out[b.envVar] = b.sentinel;
     }
     return out;
@@ -369,12 +450,14 @@ export class CredentialSentinelRegistry {
 
   /**
    * Substitute matching sentinels inside HTTP request headers ONLY.
-   * Rejects cross-host credential laundering when a sentinel for binding A is sent to a host outside A's allowlist.
+   * Rejects cross-host credential laundering when a sentinel for binding A is sent to a host outside A's allowlist,
+   * or when the calling agent is not authorized by `isAllowed(bindingId)`.
    */
   applyToHeaders(
     headers: Record<string, string | string[] | undefined>,
     targetHost: string,
     method: string,
+    isAllowed?: (bindingId: string) => boolean,
   ): {
     headers: Record<string, string | string[] | undefined>;
     substitutedIds: string[];
@@ -388,6 +471,7 @@ export class CredentialSentinelRegistry {
     const activeSecrets: string[] = [];
 
     const matchesPolicy = (b: StoredCredentialBinding): boolean => {
+      if (isAllowed && !isAllowed(b.id)) return false;
       if (!matchesCredentialHost(targetHost, b.allowedHosts)) return false;
       if (b.methods.length > 0 && !b.methods.includes(upperMethod)) return false;
       return true;
@@ -604,6 +688,7 @@ export class CredentialSubstitutionProxy {
     headers?: Record<string, string>;
     body?: string | null;
     timeoutMs?: number;
+    isCredentialAllowed?: (bindingId: string) => boolean;
     egressPolicy: NetworkEgressPolicy;
     onEgressViolation?: (ev: {
       method: 'HTTP';
@@ -679,7 +764,12 @@ export class CredentialSubstitutionProxy {
       };
     }
 
-    const applied = this.registry.applyToHeaders(input.headers ?? {}, targetHost, method);
+    const applied = this.registry.applyToHeaders(
+      input.headers ?? {},
+      targetHost,
+      method,
+      input.isCredentialAllowed,
+    );
     if (applied.launderingBlockedIds.length > 0) {
       this.recordAudit({
         outcome: 'blocked_laundering',
@@ -771,24 +861,54 @@ export class CredentialSubstitutionProxy {
           timeout: timeoutMs,
         },
         (upRes) => {
-          const decoder = new StringDecoder('utf8');
-          const textParts: string[] = [];
+          const rawEnc =
+            typeof upRes.headers['content-encoding'] === 'string'
+              ? upRes.headers['content-encoding']
+              : '';
+          let sourceStream: Readable = upRes;
+          let decompressed = false;
+          if (patterns.length > 0 && rawEnc.trim()) {
+            const dec = createDecompressionStream(rawEnc, upRes);
+            if (!dec.ok) {
+              upRes.destroy();
+              if (!settled) {
+                settled = true;
+                resolveFetch({
+                  ok: false,
+                  status: 502,
+                  headers: {},
+                  body: '',
+                  error: dec.error,
+                });
+              }
+              return;
+            }
+            sourceStream = dec.stream;
+            decompressed = dec.decompressed;
+          }
+
+          const patternBuffers = patterns.map((p) => Buffer.from(p, 'utf8'));
+          const rawChunks: Buffer[] = [];
           let totalBytes = 0;
           let truncated = false;
 
           const finalize = () => {
             if (settled) return;
             settled = true;
-            if (!truncated) {
-              const tail = decoder.end();
-              if (tail) textParts.push(tail);
-            }
             const status = upRes.statusCode ?? 502;
-            const safeBody = scrubStr(textParts.join(''));
+            const merged = rawChunks.length > 0 ? Buffer.concat(rawChunks) : Buffer.alloc(0);
+            const safeBytes = truncated ? trimIncompleteUtf8Tail(merged) : merged;
+            const byteScrubbed =
+              patternBuffers.length > 0 ? scrubBufferWithPatterns(safeBytes, patternBuffers) : safeBytes;
+            const safeBody = scrubStr(byteScrubbed.toString('utf8'));
             const safeHeaders: Record<string, string> = {};
             for (const [hk, hv] of Object.entries(upRes.headers)) {
-              if (typeof hv === 'string') safeHeaders[hk.toLowerCase()] = scrubStr(hv);
-              else if (Array.isArray(hv)) safeHeaders[hk.toLowerCase()] = scrubStr(hv.join(', '));
+              const low = hk.toLowerCase();
+              if (decompressed && (low === 'content-encoding' || low === 'content-length')) {
+                continue;
+              }
+              if (typeof hv === 'string') safeHeaders[low] = scrubStr(hv);
+              else if (Array.isArray(hv)) safeHeaders[low] = scrubStr(hv.join(', '));
             }
             let parsedJson: unknown;
             if (!truncated && (safeHeaders['content-type'] ?? '').includes('application/json')) {
@@ -808,31 +928,31 @@ export class CredentialSubstitutionProxy {
             });
           };
 
-          upRes.on('data', (c) => {
+          sourceStream.on('data', (c) => {
             if (settled) return;
             const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
             if (totalBytes + buf.length > MAX_RESP_BYTES) {
               const remaining = MAX_RESP_BYTES - totalBytes;
               if (remaining > 0) {
-                const decoded = decoder.write(buf.subarray(0, remaining));
-                if (decoded) textParts.push(decoded);
+                rawChunks.push(buf.subarray(0, remaining));
                 totalBytes += remaining;
               }
               truncated = true;
               upRes.destroy();
+              if (sourceStream !== upRes) sourceStream.destroy();
               finalize();
               return;
             }
-            const decoded = decoder.write(buf);
-            if (decoded) textParts.push(decoded);
+            rawChunks.push(buf);
             totalBytes += buf.length;
           });
-          upRes.on('end', () => {
+          sourceStream.on('end', () => {
             finalize();
           });
-          upRes.on('error', (err) => {
+          sourceStream.on('error', (err) => {
             if (settled) return;
             settled = true;
+            upRes.destroy();
             resolveFetch({
               ok: false,
               status: 502,
@@ -1109,12 +1229,28 @@ export class CredentialSubstitutionProxy {
             ? upRes.headers['content-encoding'].trim().toLowerCase()
             : '';
         const textual = isTextualContentType(rawCt);
+        const scrubbingActive = patterns.length > 0;
+
+        let sourceStream: Readable = upRes;
+        if (scrubbingActive && rawEnc) {
+          const dec = createDecompressionStream(rawEnc, upRes);
+          if (!dec.ok) {
+            upRes.destroy();
+            res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: dec.error }));
+            return;
+          }
+          sourceStream = dec.stream;
+        }
 
         const safeHeaders: Record<string, string | string[] | undefined> = {};
         for (const [hk, hv] of Object.entries(upRes.headers)) {
           const low = hk.toLowerCase();
           if (low === 'transfer-encoding') continue;
-          if (textual && (low === 'content-length' || (patterns.length > 0 && low === 'content-encoding'))) {
+          if (
+            (textual || scrubbingActive) &&
+            (low === 'content-length' || (scrubbingActive && low === 'content-encoding'))
+          ) {
             continue;
           }
           if (typeof hv === 'string') {
@@ -1136,49 +1272,63 @@ export class CredentialSubstitutionProxy {
           return;
         }
 
-        // Binary responses bypass UTF-8 re-encoding completely so arbitrary bytes are never corrupted
+        // Non-textual / missing Content-Type responses: run raw byte-level sliding-window secret
+        // scrubbing whenever secrets exist so arbitrary binary payloads stay intact while secrets
+        // can NEVER leak verbatim regardless of upstream Content-Type.
         if (!textual) {
+          const patternBuffers = scrubbingActive
+            ? patterns.map((p) => Buffer.from(p, 'utf8'))
+            : [];
+          let carryBuf: Buffer = Buffer.alloc(0);
           let streamedBytes = 0;
-          upRes.on('data', (chunk: Buffer | string) => {
+
+          sourceStream.on('data', (chunk: Buffer | string) => {
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
             streamedBytes += buf.length;
             if (streamedBytes > this.maxBinaryStreamBytes) {
               upRes.destroy();
+              if (sourceStream !== upRes) sourceStream.destroy();
               if (!res.writableEnded) res.end();
               return;
             }
-            if (!res.writableEnded && !res.write(buf)) {
-              upRes.pause();
+            if (!scrubbingActive) {
+              if (!res.writableEnded && !res.write(buf)) {
+                sourceStream.pause();
+              }
+              return;
+            }
+            const combined = carryBuf.length > 0 ? Buffer.concat([carryBuf, buf]) : buf;
+            const scrubbed = scrubBufferWithPatterns(combined, patternBuffers);
+            const holdback = computeBufferPrefixHoldback(scrubbed, patternBuffers);
+            const emitBuf =
+              holdback > 0 ? scrubbed.subarray(0, scrubbed.length - holdback) : scrubbed;
+            carryBuf =
+              holdback > 0 ? Buffer.from(scrubbed.subarray(scrubbed.length - holdback)) : Buffer.alloc(0);
+            if (emitBuf.length > 0 && !res.writableEnded && !res.write(emitBuf)) {
+              sourceStream.pause();
             }
           });
           res.on('drain', () => {
-            if (!upRes.destroyed) upRes.resume();
+            if (!sourceStream.destroyed) sourceStream.resume();
           });
-          upRes.on('end', () => {
+          sourceStream.on('end', () => {
+            if (scrubbingActive && carryBuf.length > 0) {
+              const tail = scrubBufferWithPatterns(carryBuf, patternBuffers);
+              carryBuf = Buffer.alloc(0);
+              if (tail.length > 0 && !res.writableEnded) {
+                res.write(tail);
+              }
+            }
             if (!res.writableEnded) res.end();
           });
-          upRes.on('error', () => {
+          sourceStream.on('error', () => {
+            upRes.destroy();
             if (!res.writableEnded) res.end();
           });
           return;
         }
 
-        // Textual response: decompress if needed when secrets exist, then stream via bounded sliding-window scrubber
-        let sourceStream: Readable = upRes;
-        if (patterns.length > 0 && (rawEnc === 'gzip' || rawEnc === 'x-gzip')) {
-          const gunzip = createGunzip();
-          upRes.pipe(gunzip);
-          sourceStream = gunzip;
-        } else if (patterns.length > 0 && rawEnc === 'deflate') {
-          const inflate = createInflate();
-          upRes.pipe(inflate);
-          sourceStream = inflate;
-        } else if (patterns.length > 0 && rawEnc === 'br') {
-          const brotli = createBrotliDecompress();
-          upRes.pipe(brotli);
-          sourceStream = brotli;
-        }
-
+        // Textual response: stream via bounded sliding-window scrubber
         const decoder = new StringDecoder('utf8');
         let carry = '';
         let totalTextBytes = 0;

@@ -338,7 +338,8 @@ test('Hub HTTP endpoints expose update-status, update-download, and update-apply
   });
   try {
     const base = `http://127.0.0.1:${hub.port}`;
-    const statusRes = await fetch(`${base}/api/system/update-status`);
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const statusRes = await fetch(`${base}/api/system/update-status`, { headers: authHeaders });
     assert.equal(statusRes.status, 200);
     const statusJson = (await statusRes.json()) as { ok: boolean; canSelfUpdate: boolean; updater: { phase: string } };
     assert.equal(statusJson.ok, true);
@@ -347,7 +348,7 @@ test('Hub HTTP endpoints expose update-status, update-download, and update-apply
 
     const dlRes = await fetch(`${base}/api/system/update-download`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         version: '0.1.3',
         url: 'https://dl.hi0.app/Hi0-0.1.3.dmg',
@@ -359,7 +360,7 @@ test('Hub HTTP endpoints expose update-status, update-download, and update-apply
     let stagedAppPath: string | null = null;
     const deadline = Date.now() + 3000;
     while (Date.now() < deadline) {
-      const pollRes = await fetch(`${base}/api/system/update-status`);
+      const pollRes = await fetch(`${base}/api/system/update-status`, { headers: authHeaders });
       const pollJson = (await pollRes.json()) as {
         updater: { phase: string; stagedAppPath?: string | null };
       };
@@ -371,7 +372,10 @@ test('Hub HTTP endpoints expose update-status, update-download, and update-apply
     }
     assert.equal(updater.getSnapshot().phase, 'ready_to_restart');
 
-    const applyRes = await fetch(`${base}/api/system/update-apply`, { method: 'POST' });
+    const applyRes = await fetch(`${base}/api/system/update-apply`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
     assert.equal(applyRes.status, 200);
     const applyJson = (await applyRes.json()) as { ok: boolean; updater: { phase: string } };
     assert.equal(applyJson.ok, true);

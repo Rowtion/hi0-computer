@@ -150,6 +150,21 @@ export const HubServerEventSchema = z.discriminatedUnion('type', [
     updatedAt: z.number().nullable(),
     state: z.unknown().nullable().optional(),
   }),
+  z.object({
+    type: z.literal('theme.changed'),
+    seq: z.number().int().nonnegative(),
+    epoch: z.number().int().nonnegative(),
+    theme: z.enum(['light', 'dark']),
+    preference: z.enum(['system', 'light', 'dark']).optional(),
+    source: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('locale.changed'),
+    seq: z.number().int().nonnegative(),
+    epoch: z.number().int().nonnegative(),
+    locale: z.enum(['zh-Hans', 'en']),
+    source: z.string().optional(),
+  }),
 ]);
 export type HubServerEvent = z.infer<typeof HubServerEventSchema>;
 

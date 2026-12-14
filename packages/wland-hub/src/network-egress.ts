@@ -10,7 +10,7 @@
  * - Loopback (`lo`) and established/display/launcher return traffic remain allowed
  *   so the 120 FPS Wayland stream, HostFS relay, and Code Mode RPC keep working in
  *   `none` (fully offline) mode.
- * - On WSL 2, rules stay scoped to Hi0's dedicated non-root UIDs (`guiuser`/`shelluser`)
+ * - On WSL 2, rules stay scoped to Hi0's dedicated non-root UID (`guiuser`, UID 1000)
  *   so the user's other WSL developer distros remain unaffected.
  * - Rules are applied atomically via `iptables-restore --noflush` (with a staging-chain
  *   fallback) and allowlisted domain IPs use a rolling TTL grace cache + periodic refresh
@@ -638,13 +638,10 @@ def run_ipt_restore(restore_tool, rules_text):
 
 
 def resolve_wsl_uids():
-    uids = []
-    for uname, fallback in (("guiuser", 1000), ("shelluser", 1001)):
-        try:
-            uids.append(str(pwd.getpwnam(uname).pw_uid))
-        except KeyError:
-            uids.append(str(fallback))
-    return uids
+    try:
+        return [str(pwd.getpwnam("guiuser").pw_uid)]
+    except KeyError:
+        return ["1000"]
 
 
 def hook_specs(wsl_mode):

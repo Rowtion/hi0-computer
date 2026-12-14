@@ -16,6 +16,7 @@ import {
   type HostBrowserStatus,
   type HostBrowserTabItem,
   type HostBrowserTabsResponse,
+  type HostBrowserUnavailableReason,
   type HostBrowserViewport,
 } from './host-browser-manager.js';
 import type {
@@ -47,6 +48,13 @@ export type HostBrowserResizeDecision =
       maxHeight?: number;
     };
 
+export type HostBrowserErrorCode =
+  | 'INVALID_URL'
+  | 'BLOCKED_URL'
+  | 'PREVIEW_NOT_FOUND'
+  | 'HOST_BROWSER_UNAVAILABLE'
+  | 'NAVIGATE_FAILED';
+
 export interface HostBrowserLike {
   isAvailable(): boolean;
   isRunning(): boolean;
@@ -54,6 +62,7 @@ export interface HostBrowserLike {
   ensureStarted(): Promise<void>;
   stop(graceMs?: number): Promise<void>;
   setDownloadsDir(dir: string, spaceDir?: string): Promise<void>;
+  setColorScheme?(theme: 'light' | 'dark'): Promise<void>;
   listTabs(): Promise<HostBrowserTabsResponse>;
   newTab(url?: string): Promise<HostBrowserTabsResponse>;
   activateTab(targetId: string): Promise<HostBrowserTabsResponse>;
@@ -99,33 +108,61 @@ export interface HostBrowserRuntimeBridge {
   cdpBatch(commands: readonly CdpBatchCommand[], targetId?: string): Promise<CdpBatchResult>;
 }
 
-interface FallbackBrowserVm {
-  browserRequest?: (
-    method: 'GET' | 'POST',
-    subpath: string,
-    body?: Record<string, unknown>,
-  ) => Promise<Record<string, unknown>>;
-  closeAllBrowser?: () => Promise<Record<string, unknown>>;
-}
-
 export interface HostBrowserRouteControllerDeps {
   demoMode: boolean;
+  disabled?: boolean;
   hostBrowser: HostBrowserLike | null;
-  vm?: FallbackBrowserVm;
   canForwardInput: (clientId: string) => boolean;
   canForwardResize?: (
     clientId: string,
     size?: { width: number; height: number },
   ) => HostBrowserResizeDecision;
-  /** Optional resolver mapping `/workspace/.../*.html` or `file:///workspace/.../*.html` to a tokenized read-only Hub preview URL. */
+  /** Optional resolver mapping `/workspace/.../*.html` or `file:///workspace/.../*.html` to a tokenized read-only preview URL on the dedicated preview origin. */
   resolveSpacePreviewUrl?: (rawTarget: string) => string | null;
-  /** Optional narrow allowlist predicate permitting only Hub's tokenized Space preview loopback URL. */
+  /** Optional resolver mapping `localhost:<port>` / `127.0.0.1:<port>` container dev servers to `http://<port>.hi0.localhost:<hubPort>/...`. */
+  resolveDevPortUrl?: (port: number, suffix?: string) => string | null;
+  /** Optional provider returning the dedicated preview origin (`http://127.0.0.1:<previewPort>`). */
+  getPreviewOrigin?: () => string | null;
+  /** Optional provider returning the theme-aware New Tab URL on the dedicated preview origin. */
+  getNewTabUrl?: () => string | null;
+  /** Optional narrow allowlist predicate permitting only dedicated preview origin and `<port>.hi0.localhost` dev-port URLs. */
   isAllowedLoopbackUrl?: (url: URL) => boolean;
   shadowClientId: string;
   isValidShadowAuthToken: (raw: string | null) => boolean;
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
   cleanupProfileDir?: string | null;
+}
+
+const DEFAULT_OMNIBAR_SEARCH_BASE = 'https://duckduckgo.com/?q=';
+
+/**
+ * Parse a `localhost:<port>` or `127.0.0.1:<port>` (with or without `http://`) target
+ * so container dev servers can be seamlessly routed into Host GPU Browser via `DevPortProxy`.
+ */
+export function parseLocalDevServerUrl(raw: string): { port: number; suffix: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  const candidate = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : /^(?:localhost|127\.0\.0\.1|\[::1\]):\d+(?:[/?#].*)?$/i.test(trimmed)
+      ? `http://${trimmed}`
+      : null;
+  if (!candidate) return null;
+  try {
+    const u = new URL(candidate);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    if (u.username || u.password) return null;
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (host !== 'localhost' && host !== '127.0.0.1' && host !== '::1') return null;
+    if (!u.port) return null;
+    const port = Number(u.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    const suffix = `${u.pathname || '/'}${u.search}${u.hash}`;
+    return { port, suffix };
+  } catch {
+    return null;
+  }
 }
 
 function isLocalOrContainerHostname(rawHost: string): boolean {
@@ -148,33 +185,41 @@ function isLocalOrContainerHostname(rawHost: string): boolean {
 export interface NormalizeHostBrowserUserUrlOptions extends HostBrowserNavigationUrlOptions {
   /**
    * Optional resolver mapping verified `/workspace/.../*.html` or `file:///workspace/.../*.html`
-   * targets to Hub's tokenized read-only `/api/space-preview/<token>/...` URL.
+   * targets to the dedicated preview origin's tokenized `/preview/<token>/...` URL.
    */
   resolveSpacePreviewUrl?: (rawTarget: string) => string | null;
+  /**
+   * Optional resolver mapping container `localhost:<port>` / `127.0.0.1:<port>` targets
+   * to `http://<port>.hi0.localhost:<hubPort>/...` via `DevPortProxy`.
+   */
+  resolveDevPortUrl?: (port: number, suffix?: string) => string | null;
 }
 
 /**
- * Normalize and strictly validate a user-entered address-bar URL for the Host GPU Browser.
+ * Normalize and strictly validate a user-entered address-bar URL or search query for Host GPU Browser.
  * - Allows `http:`, `https:`, and `about:blank`.
  * - Resolves verified `/workspace/.../*.html` and `file:///workspace/.../*.html` inputs
- *   into Hub's tokenized Space preview URL when `options.resolveSpacePreviewUrl` is provided.
+ *   into the dedicated preview origin's tokenized URL when `options.resolveSpacePreviewUrl` is provided.
+ * - Routes `localhost:<port>` / `127.0.0.1:<port>` container dev servers through `DevPortProxy`
+ *   (`http://<port>.hi0.localhost:<hubPort>/...`) when `options.resolveDevPortUrl` is provided.
  * - Prepends `https://` for bare domain inputs (e.g. `example.com/docs`) that have no scheme.
+ * - Converts natural-language search queries (e.g. `weather tokyo`) into a search engine URL.
  * - Strictly rejects arbitrary `file:`, `chrome:`, `chrome-extension:`, `devtools:`, `view-source:`,
- *   `javascript:`, `data:`, control chars, and embedded credentials.
+ *   `javascript:`, `data:`, filesystem paths, control chars, and embedded credentials.
  */
 export function normalizeHostBrowserUserUrl(
   rawUrl: string,
   options?: NormalizeHostBrowserUserUrlOptions,
-): { ok: true; url: string } | { ok: false; error: string } {
+): { ok: true; url: string } | { ok: false; error: string; code: HostBrowserErrorCode } {
   if (typeof rawUrl !== 'string') {
-    return { ok: false, error: 'URL must be a string' };
+    return { ok: false, code: 'INVALID_URL', error: 'URL must be a string' };
   }
   const trimmed = rawUrl.trim();
   if (!trimmed) {
-    return { ok: false, error: 'URL must not be empty' };
+    return { ok: false, code: 'INVALID_URL', error: 'URL must not be empty' };
   }
   if (/[\x00-\x1f\x7f]/.test(trimmed)) {
-    return { ok: false, error: 'URL contains forbidden control characters' };
+    return { ok: false, code: 'BLOCKED_URL', error: 'URL contains forbidden control characters' };
   }
   const lower = trimmed.toLowerCase();
   if (lower === 'about:blank') {
@@ -186,35 +231,82 @@ export function normalizeHostBrowserUserUrl(
   ) {
     const previewUrl = options.resolveSpacePreviewUrl(trimmed);
     if (previewUrl) {
-      return validateHostBrowserNavigationUrl(previewUrl, options);
+      const checked = validateHostBrowserNavigationUrl(previewUrl, options);
+      return checked.ok
+        ? checked
+        : { ok: false, code: 'BLOCKED_URL', error: checked.error };
     }
     return {
       ok: false,
+      code: 'PREVIEW_NOT_FOUND',
       error: 'Workspace preview target must be an existing, symlink-free HTML file inside the active Space',
     };
   }
+  // Reject raw local filesystem paths instead of turning them into web searches
+  if (
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('./') ||
+    trimmed.startsWith('../') ||
+    /^[a-zA-Z]:[\\/]/.test(trimmed)
+  ) {
+    return {
+      ok: false,
+      code: 'BLOCKED_URL',
+      error: 'Local filesystem paths cannot be opened directly in Host GPU Browser',
+    };
+  }
+  // Route container localhost:<port> / 127.0.0.1:<port> dev servers via DevPortProxy when configured
+  const localDev = parseLocalDevServerUrl(trimmed);
+  if (localDev) {
+    if (options?.resolveDevPortUrl) {
+      const devUrl = options.resolveDevPortUrl(localDev.port, localDev.suffix);
+      if (devUrl) {
+        const checked = validateHostBrowserNavigationUrl(devUrl, options);
+        return checked.ok
+          ? checked
+          : { ok: false, code: 'BLOCKED_URL', error: checked.error };
+      }
+    }
+    return {
+      ok: false,
+      code: 'BLOCKED_URL',
+      error: `Loopback host ${trimmed} is not permitted in Host GPU Browser`,
+    };
+  }
+  // Explicit scheme (http:, https:, or forbidden schemes like javascript:, data:, chrome:, file:, devtools:)
   if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
-    return validateHostBrowserNavigationUrl(trimmed, options);
+    const checked = validateHostBrowserNavigationUrl(trimmed, options);
+    return checked.ok
+      ? checked
+      : { ok: false, code: 'BLOCKED_URL', error: checked.error };
   }
-  if (!trimmed.startsWith('/') && !trimmed.startsWith('.') && !/\s/.test(trimmed) && trimmed.includes('.')) {
-    return validateHostBrowserNavigationUrl(`https://${trimmed}`, options);
+  // Bare domain / host input without whitespace (e.g. "example.com/docs")
+  if (!trimmed.startsWith('.') && !/\s/.test(trimmed) && trimmed.includes('.')) {
+    const checked = validateHostBrowserNavigationUrl(`https://${trimmed}`, options);
+    return checked.ok
+      ? checked
+      : { ok: false, code: 'BLOCKED_URL', error: checked.error };
   }
-  return validateHostBrowserNavigationUrl(trimmed, options);
+  // Natural-language search query -> convert to search URL
+  return {
+    ok: true,
+    url: `${DEFAULT_OMNIBAR_SEARCH_BASE}${encodeURIComponent(trimmed)}`,
+  };
 }
 
 export interface ShouldRouteAppLaunchOptions {
   /** Optional resolver mapping verified `/workspace/.../*.html` targets to a tokenized preview URL. */
   resolveSpacePreviewUrl?: (rawTarget: string) => string | null;
+  /** Optional resolver mapping container `localhost:<port>` targets to `http://<port>.hi0.localhost:<hubPort>/...`. */
+  resolveDevPortUrl?: (port: number, suffix?: string) => string | null;
 }
 
 /**
  * Determine whether an app launch (`POST /api/apps/launch` or MCP `app_launch`) should
- * open a tab in the Host GPU Browser instead of spawning container Chromium.
- * Container-internal targets (`canvas`, `127.0.0.1`, `localhost`, `*.hi0.localhost`, and
- * non-browser Linux GUI apps) stay in the container. Container workspace HTML files
- * (`file:///workspace/.../*.html` or `/workspace/.../*.html`) route to the Host GPU Browser
- * ONLY when `options.resolveSpacePreviewUrl` validates the file and returns a tokenized
- * read-only preview URL (remaining backwards-compatible when workspaceDir is unavailable).
+ * open a tab in the Host GPU Browser.
+ * - Routes browser launches, `http(s)` URLs, verified `/workspace/.../*.html` files (when
+ *   `resolveSpacePreviewUrl` is provided), and container `localhost:<port>` dev servers
+ *   (when `resolveDevPortUrl` is provided) to Host GPU Browser.
  */
 export function shouldRouteAppLaunchToHostBrowser(
   app: string,
@@ -224,6 +316,35 @@ export function shouldRouteAppLaunchToHostBrowser(
   const trimmed = app.trim();
   if (!trimmed) return { route: false };
   const lower = trimmed.toLowerCase();
+
+  const tryResolveHttpOrLocal = (rawTarget: string): { route: boolean; url?: string } => {
+    const localDev = parseLocalDevServerUrl(rawTarget);
+    if (localDev) {
+      if (options?.resolveDevPortUrl) {
+        const devUrl = options.resolveDevPortUrl(localDev.port, localDev.suffix);
+        if (devUrl) {
+          return { route: true, url: devUrl };
+        }
+      }
+      return { route: false };
+    }
+    const checked = validateHostBrowserNavigationUrl(rawTarget);
+    if (!checked.ok) {
+      return { route: false };
+    }
+    if (checked.url === 'about:blank') {
+      return { route: true, url: 'about:blank' };
+    }
+    try {
+      const parsed = new URL(checked.url);
+      if (isLocalOrContainerHostname(parsed.hostname)) {
+        return { route: false };
+      }
+      return { route: true, url: checked.url };
+    } catch {
+      return { route: false };
+    }
+  };
 
   if (BROWSER_APP_ALIASES.has(lower)) {
     const firstTargetArg = (args ?? [])
@@ -240,22 +361,7 @@ export function shouldRouteAppLaunchToHostBrowser(
       }
       return { route: false };
     }
-    const checked = validateHostBrowserNavigationUrl(firstTargetArg);
-    if (!checked.ok) {
-      return { route: false };
-    }
-    if (checked.url === 'about:blank') {
-      return { route: true, url: 'about:blank' };
-    }
-    try {
-      const parsed = new URL(checked.url);
-      if (isLocalOrContainerHostname(parsed.hostname)) {
-        return { route: false };
-      }
-      return { route: true, url: checked.url };
-    } catch {
-      return { route: false };
-    }
+    return tryResolveHttpOrLocal(firstTargetArg);
   }
 
   if (lower.startsWith('file:') || trimmed.startsWith('/workspace/')) {
@@ -267,19 +373,7 @@ export function shouldRouteAppLaunchToHostBrowser(
   }
 
   if (lower.startsWith('http://') || lower.startsWith('https://')) {
-    const checked = validateHostBrowserNavigationUrl(trimmed);
-    if (!checked.ok) {
-      return { route: false };
-    }
-    try {
-      const parsed = new URL(checked.url);
-      if (isLocalOrContainerHostname(parsed.hostname)) {
-        return { route: false };
-      }
-      return { route: true, url: checked.url };
-    } catch {
-      return { route: false };
-    }
+    return tryResolveHttpOrLocal(trimmed);
   }
 
   return { route: false };
@@ -310,18 +404,19 @@ function validateCdpCommandSafety(
 }
 
 export function createHostBrowserRouteController(deps: HostBrowserRouteControllerDeps) {
-  const { demoMode, hostBrowser, vm, canForwardInput, readJsonBody, sendJson } = deps;
+  const { demoMode, hostBrowser, canForwardInput, readJsonBody, sendJson } = deps;
   const canForwardResize = deps.canForwardResize ?? canForwardInput;
   const navUrlOptions: HostBrowserNavigationUrlOptions | undefined = deps.isAllowedLoopbackUrl
     ? { isAllowedLoopbackUrl: deps.isAllowedLoopbackUrl }
     : undefined;
   const userUrlOptions: NormalizeHostBrowserUserUrlOptions | undefined =
-    deps.isAllowedLoopbackUrl || deps.resolveSpacePreviewUrl
+    deps.isAllowedLoopbackUrl || deps.resolveSpacePreviewUrl || deps.resolveDevPortUrl
       ? {
           ...(deps.isAllowedLoopbackUrl ? { isAllowedLoopbackUrl: deps.isAllowedLoopbackUrl } : {}),
           ...(deps.resolveSpacePreviewUrl
             ? { resolveSpacePreviewUrl: deps.resolveSpacePreviewUrl }
             : {}),
+          ...(deps.resolveDevPortUrl ? { resolveDevPortUrl: deps.resolveDevPortUrl } : {}),
         }
       : undefined;
 
@@ -338,7 +433,14 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
   let pendingSurfaceHydration: Promise<void> | null = null;
   let closed = false;
 
-  const isEnabled = (): boolean => !demoMode && Boolean(hostBrowser?.isAvailable());
+  const isEnabled = (): boolean => !demoMode && !deps.disabled && Boolean(hostBrowser?.isAvailable());
+
+  const getUnavailableReason = (): HostBrowserUnavailableReason | undefined => {
+    if (demoMode) return 'demo_mode';
+    if (deps.disabled) return 'disabled';
+    if (!hostBrowser || !hostBrowser.isAvailable()) return 'no_host_browser';
+    return hostBrowser.getStatus().unavailableReason;
+  };
 
   const updateCachedTabs = (tabs: HostBrowserTabItem[]): void => {
     cachedTabs = tabs;
@@ -719,7 +821,12 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     }
   };
 
-  const attachWebSocket = (ws: WebSocket, reqUrl: URL): void => {
+  const attachWebSocket = (
+    ws: WebSocket,
+    reqUrl: URL,
+    options?: { readOnly?: boolean },
+  ): void => {
+    const readOnly = options?.readOnly === true;
     ws.on('error', () => {
       // Handled gracefully by close cleanup
     });
@@ -743,7 +850,9 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         ws.send(
           JSON.stringify({
             type: 'state',
-            backend: 'container-wayland',
+            backend: 'host-cdp',
+            available: false,
+            unavailableReason: getUnavailableReason() ?? 'no_host_browser',
             running: false,
             tabs: [],
             activeTabId: null,
@@ -763,7 +872,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     void sendInitialWsSnapshot(ws);
 
     ws.on('message', (data, isBinary) => {
-      if (isBinary) return;
+      if (isBinary || readOnly) return;
       const buf = Buffer.isBuffer(data)
         ? data
         : Array.isArray(data)
@@ -785,6 +894,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     if (!isEnabled() || !hostBrowser) return null;
     const route = shouldRouteAppLaunchToHostBrowser(app, args, {
       resolveSpacePreviewUrl: deps.resolveSpacePreviewUrl,
+      resolveDevPortUrl: deps.resolveDevPortUrl,
     });
     if (!route.route) return null;
 
@@ -835,35 +945,51 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     res: ServerResponse,
     url: URL,
   ): Promise<boolean> => {
-    if (req.method === 'GET' && url.pathname === '/api/browser/status') {
+    // Support both canonical `/api/browser/*` and `/api/host-browser/*` aliases
+    const normalizedPath =
+      url.pathname === '/api/host-browser/state'
+        ? '/api/browser/status'
+        : url.pathname.startsWith('/api/host-browser/')
+          ? `/api/browser/${url.pathname.slice('/api/host-browser/'.length)}`
+          : url.pathname;
+
+    if (req.method === 'GET' && normalizedPath === '/api/browser/status') {
+      const previewOrigin = deps.getPreviewOrigin?.() ?? null;
+      const newTabUrl = deps.getNewTabUrl?.() ?? null;
       if (isEnabled() && hostBrowser) {
         const st = hostBrowser.getStatus();
         sendJson(res, 200, {
           ok: true,
           backend: 'host-cdp',
           available: true,
+          ...(st.unavailableReason ? { unavailableReason: st.unavailableReason } : {}),
           running: st.running,
           activeTabId: st.activeTabId,
           tabCount: st.tabCount,
           viewport: st.viewport,
           activeSurface: lastActiveSurface,
+          previewOrigin,
+          newTabUrl,
         });
       } else {
         sendJson(res, 200, {
           ok: true,
-          backend: 'container-wayland',
+          backend: 'host-cdp',
           available: false,
+          unavailableReason: getUnavailableReason() ?? 'no_host_browser',
           running: false,
           activeTabId: null,
           tabCount: 0,
           viewport: { width: 1280, height: 800, dpr: 2 },
           activeSurface: lastActiveSurface,
+          previewOrigin,
+          newTabUrl,
         });
       }
       return true;
     }
 
-    if (req.method === 'POST' && url.pathname === '/api/browser/close-all') {
+    if (req.method === 'POST' && normalizedPath === '/api/browser/close-all') {
       if (isEnabled() && hostBrowser) {
         try {
           const result = await hostBrowser.closeAll();
@@ -875,48 +1001,34 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           lastFrameTargetId = null;
           sendJson(res, result.ok ? 200 : 400, result);
         } catch (err) {
-          sendJson(res, 500, { ok: false, backend: 'host-cdp', error: (err as Error).message });
-        }
-        return true;
-      }
-      if (!vm) {
-        sendJson(res, 501, {
-          ok: false,
-          backend: 'container-wayland',
-          error: 'Browser controller not configured',
-          tabs: [],
-        });
-        return true;
-      }
-      try {
-        if (typeof vm.closeAllBrowser === 'function') {
-          const result = await vm.closeAllBrowser();
-          sendJson(res, result.ok ? 200 : 400, { backend: 'container-wayland', ...result });
-        } else if (typeof vm.browserRequest === 'function') {
-          const result = await vm.browserRequest('POST', '/browser/close-all', {});
-          sendJson(res, result.ok ? 200 : 400, { backend: 'container-wayland', ...result });
-        } else {
-          sendJson(res, 501, {
+          sendJson(res, 500, {
             ok: false,
-            backend: 'container-wayland',
-            error: 'Browser controller not configured',
-            tabs: [],
+            backend: 'host-cdp',
+            code: 'NAVIGATE_FAILED',
+            error: (err as Error).message,
           });
         }
-      } catch (err) {
-        sendJson(res, 500, { ok: false, error: (err as Error).message });
+        return true;
       }
+      sendJson(res, 503, {
+        ok: false,
+        backend: 'host-cdp',
+        code: 'HOST_BROWSER_UNAVAILABLE',
+        unavailableReason: getUnavailableReason() ?? 'no_host_browser',
+        error: 'Host GPU browser is unavailable. Install Chrome, Edge, or Brave on the host to use Hi0 Browser.',
+        tabs: [],
+      });
       return true;
     }
 
     const isTabsRoute =
-      (req.method === 'GET' && url.pathname === '/api/browser/tabs') ||
+      (req.method === 'GET' && normalizedPath === '/api/browser/tabs') ||
       (req.method === 'POST' &&
-        (url.pathname === '/api/browser/tabs/new' ||
-          url.pathname === '/api/browser/tabs/activate' ||
-          url.pathname === '/api/browser/tabs/close' ||
-          url.pathname === '/api/browser/tabs/navigate' ||
-          url.pathname === '/api/browser/tabs/history'));
+        (normalizedPath === '/api/browser/tabs/new' ||
+          normalizedPath === '/api/browser/tabs/activate' ||
+          normalizedPath === '/api/browser/tabs/close' ||
+          normalizedPath === '/api/browser/tabs/navigate' ||
+          normalizedPath === '/api/browser/tabs/history'));
 
     if (!isTabsRoute) {
       return false;
@@ -924,7 +1036,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
 
     if (isEnabled() && hostBrowser) {
       try {
-        if (req.method === 'GET' && url.pathname === '/api/browser/tabs') {
+        if (req.method === 'GET' && normalizedPath === '/api/browser/tabs') {
           const result = await hostBrowser.listTabs();
           if (result.ok) {
             updateCachedTabs(result.tabs);
@@ -941,12 +1053,17 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
               ? body.targetId.trim()
               : '';
 
-        if (url.pathname === '/api/browser/tabs/new') {
+        if (normalizedPath === '/api/browser/tabs/new') {
           let targetUrl: string | undefined;
           if (typeof body.url === 'string' && body.url.trim() !== '') {
             const checked = normalizeHostBrowserUserUrl(body.url, userUrlOptions);
             if (!checked.ok) {
-              sendJson(res, 400, { ok: false, backend: 'host-cdp', error: checked.error });
+              sendJson(res, 400, {
+                ok: false,
+                backend: 'host-cdp',
+                code: checked.code,
+                error: checked.error,
+              });
               return true;
             }
             targetUrl = checked.url;
@@ -960,13 +1077,22 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
               activeTabId: result.activeTabId,
             });
           }
-          sendJson(res, result.ok ? 200 : 400, result);
+          sendJson(
+            res,
+            result.ok ? 200 : 400,
+            result.ok ? result : { code: 'NAVIGATE_FAILED', ...result },
+          );
           return true;
         }
 
-        if (url.pathname === '/api/browser/tabs/activate') {
+        if (normalizedPath === '/api/browser/tabs/activate') {
           if (!tabId) {
-            sendJson(res, 400, { ok: false, backend: 'host-cdp', error: 'id is required' });
+            sendJson(res, 400, {
+              ok: false,
+              backend: 'host-cdp',
+              code: 'INVALID_URL',
+              error: 'id is required',
+            });
             return true;
           }
           const result = await hostBrowser.activateTab(tabId);
@@ -978,13 +1104,22 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
               activeTabId: result.activeTabId,
             });
           }
-          sendJson(res, result.ok ? 200 : 400, result);
+          sendJson(
+            res,
+            result.ok ? 200 : 400,
+            result.ok ? result : { code: 'NAVIGATE_FAILED', ...result },
+          );
           return true;
         }
 
-        if (url.pathname === '/api/browser/tabs/close') {
+        if (normalizedPath === '/api/browser/tabs/close') {
           if (!tabId) {
-            sendJson(res, 400, { ok: false, backend: 'host-cdp', error: 'id is required' });
+            sendJson(res, 400, {
+              ok: false,
+              backend: 'host-cdp',
+              code: 'INVALID_URL',
+              error: 'id is required',
+            });
             return true;
           }
           const result = await hostBrowser.closeTab(tabId);
@@ -994,19 +1129,33 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
               setActiveSurface(null, { running: false, tabs: [], activeTabId: null });
             }
           }
-          sendJson(res, result.ok ? 200 : 400, result);
+          sendJson(
+            res,
+            result.ok ? 200 : 400,
+            result.ok ? result : { code: 'NAVIGATE_FAILED', ...result },
+          );
           return true;
         }
 
-        if (url.pathname === '/api/browser/tabs/navigate') {
+        if (normalizedPath === '/api/browser/tabs/navigate') {
           const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
           if (!rawUrl) {
-            sendJson(res, 400, { ok: false, backend: 'host-cdp', error: 'url is required' });
+            sendJson(res, 400, {
+              ok: false,
+              backend: 'host-cdp',
+              code: 'INVALID_URL',
+              error: 'url is required',
+            });
             return true;
           }
           const checked = normalizeHostBrowserUserUrl(rawUrl, userUrlOptions);
           if (!checked.ok) {
-            sendJson(res, 400, { ok: false, backend: 'host-cdp', error: checked.error });
+            sendJson(res, 400, {
+              ok: false,
+              backend: 'host-cdp',
+              code: checked.code,
+              error: checked.error,
+            });
             return true;
           }
           const result = await hostBrowser.navigate(tabId, checked.url);
@@ -1025,16 +1174,17 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
             });
             return true;
           }
-          sendJson(res, 400, result);
+          sendJson(res, 400, { code: 'NAVIGATE_FAILED', ...result });
           return true;
         }
 
-        if (url.pathname === '/api/browser/tabs/history') {
+        if (normalizedPath === '/api/browser/tabs/history') {
           const action = typeof body.action === 'string' ? body.action.trim() : '';
           if (!VALID_HISTORY_ACTIONS.has(action)) {
             sendJson(res, 400, {
               ok: false,
               backend: 'host-cdp',
+              code: 'INVALID_URL',
               error: 'action must be back, forward, or reload',
             });
             return true;
@@ -1054,7 +1204,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
             });
             return true;
           }
-          sendJson(res, 400, result);
+          sendJson(res, 400, { code: 'NAVIGATE_FAILED', ...result });
           return true;
         }
       } catch (err) {
@@ -1063,29 +1213,24 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           typeof e?.statusCode === 'number' && e.statusCode >= 400 && e.statusCode < 600
             ? e.statusCode
             : 500;
-        sendJson(res, status, { ok: false, backend: 'host-cdp', error: e.message });
+        sendJson(res, status, {
+          ok: false,
+          backend: 'host-cdp',
+          code: 'NAVIGATE_FAILED',
+          error: e.message,
+        });
         return true;
       }
     }
 
-    // Fallback to container Chromium via vm.browserRequest
-    if (!vm || typeof vm.browserRequest !== 'function') {
-      sendJson(res, 501, {
-        ok: false,
-        backend: 'container-wayland',
-        error: 'Browser tab controller not configured',
-        tabs: [],
-      });
-      return true;
-    }
-    try {
-      const subpath = url.pathname.replace(/^\/api/, '');
-      const body = req.method === 'POST' ? await readJsonBody(req) : undefined;
-      const result = await vm.browserRequest(req.method as 'GET' | 'POST', subpath, body);
-      sendJson(res, result.ok ? 200 : 400, { backend: 'container-wayland', ...result });
-    } catch (err) {
-      sendJson(res, 500, { ok: false, error: (err as Error).message });
-    }
+    sendJson(res, 503, {
+      ok: false,
+      backend: 'host-cdp',
+      code: 'HOST_BROWSER_UNAVAILABLE',
+      unavailableReason: getUnavailableReason() ?? 'no_host_browser',
+      error: 'Host GPU browser is unavailable. Install Chrome, Edge, or Brave on the host to use Hi0 Browser.',
+      tabs: [],
+    });
     return true;
   };
 
@@ -1200,14 +1345,21 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     }
   };
 
+  const setColorScheme = async (theme: 'light' | 'dark'): Promise<void> => {
+    if (!hostBrowser || typeof hostBrowser.setColorScheme !== 'function') return;
+    await hostBrowser.setColorScheme(theme).catch(() => undefined);
+  };
+
   return {
     isEnabled,
+    getUnavailableReason,
     getRuntimeBridge: () => runtimeBridge,
     tryLaunchApp,
     handleHttp,
     attachWebSocket,
     broadcastCursor,
     updateDownloadsDir,
+    setColorScheme,
     close,
   };
 }

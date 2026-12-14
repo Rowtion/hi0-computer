@@ -115,8 +115,6 @@ test('P0-4a/b: BaseHttpGuestVmDriver attaches X-Hi0-Launcher-Token to all launch
     await vm.status();
     await vm.launchApp('foot');
     await vm.getLaunchIssues('foot');
-    await vm.installApp('ripgrep');
-    await vm.uninstallApp('ripgrep');
     await vm.cdpTargets();
     await vm.cdpCommand('Runtime.evaluate', { expression: '1' });
     await vm.cdpBatch([{ method: 'Runtime.evaluate', params: { expression: '1' } }]);
@@ -129,11 +127,8 @@ test('P0-4a/b: BaseHttpGuestVmDriver attaches X-Hi0-Launcher-Token to all launch
     await vm.setTheme('dark');
     await vm.getEnvironment();
     await vm.getCapabilities();
-    await vm.installCapabilities(['python']);
-    await vm.uninstallCapability('python');
-    await vm.browserRequest('GET', '/browser/tabs');
 
-    assert.ok(received.length >= 20, `Expected at least 20 authenticated launcher requests, got ${received.length}`);
+    assert.ok(received.length >= 15, `Expected at least 15 authenticated launcher requests, got ${received.length}`);
     for (const item of received) {
       assert.equal(
         item.token,

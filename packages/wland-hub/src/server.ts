@@ -4,16 +4,13 @@ import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, stat
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { cpus as osCpus, homedir as osHomedir, tmpdir as osTmpdir, totalmem as osTotalmem } from 'node:os';
 import { dirname, extname, join, normalize, resolve } from 'node:path';
-import { pipeline, type Duplex } from 'node:stream';
+import { pipeline } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
-  ALL_MCP_TOOL_NAMES,
   HubClientCommandSchema,
   type ControlState,
   type HubServerEvent,
-  type McpToolName,
-  type ToolResponse,
 } from '@hi0/protocol';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
@@ -37,7 +34,6 @@ import {
 } from './control-coordinator.js';
 import { CredentialSubstitutionProxy } from './credential-proxy.js';
 import { DeclaredOutputsStore } from './declared-outputs.js';
-import { DeclaredStudiosStore } from './declared-studios.js';
 import { DemoDirector, isDemoScenarioId } from './demo-director.js';
 import {
   DevPortProxyManager,
@@ -49,7 +45,7 @@ import {
   HostDockerRelayManager,
   resolveDockerRelayConfigPath,
 } from './docker-relay.js';
-import { HostEgressProxy, type DnsLookupFn } from './egress-proxy.js';
+import { HostEgressProxy, matchesAllowedDomain, type DnsLookupFn } from './egress-proxy.js';
 import {
   installHi0Skill,
   resolveBundledSkillSourceDir,
@@ -63,7 +59,10 @@ import {
   MIN_UNATTENDED_HOST_BROWSER_RESIZE_WIDTH,
   type HostBrowserLike,
 } from './host-browser-routes.js';
-import { createWorkspacePreviewController } from './workspace-preview.js';
+import {
+  createWorkspacePreviewController,
+  LEGACY_SPACE_PREVIEW_ROUTE_PREFIX,
+} from './workspace-preview.js';
 import { inspectHostAgentClient } from './host-agent-inspector.js';
 import {
   findWinStorePackageFamilyName,
@@ -80,28 +79,14 @@ import { createMcpActionRunner } from './mcp-action-runner.js';
 import {
   buildMcpAppResourceDescriptors,
   createMcpAppLiveController,
-  HI0_MCP_APP_RESOURCE_URI,
-  isHi0McpAppHiddenTool,
-  isHi0McpAppViewToolForHost,
-  isLiveViewerEntrypointCall,
   McpViewerGrantStore,
   readHi0McpAppResourceByUri,
-  supportsLiveViewerEntrypoint,
-  type McpAppHostProfile,
+  type McpViewerGrant,
   type ViewerActivitySummary,
 } from './mcp-app.js';
 import { McpBehaviorGovernor } from './mcp-behavior.js';
 import {
-  createMcpPresentController,
-  HI0_MCP_PRESENT_RESOURCE_URI,
-  HI0_MCP_PRESENT_RPC_TOOL_NAME,
-  HI0_MCP_PRESENT_TOOL_NAME,
-  isStudioAppsEnabled,
-  McpPresentGrantStore,
-} from './mcp-present.js';
-import {
   buildMcpResourcesCatalog,
-  checkMcpToolRbac,
   getUnifiedMcpPrompt,
   isMcpAppUiResourceUri,
   listUnifiedMcpPrompts,
@@ -109,7 +94,6 @@ import {
 } from './mcp-protocol-core.js';
 import {
   createMcpRuntime,
-  MCP_TOOL_DEFINITIONS,
   type HostFolderLinkApprovalResult,
   type McpVmController,
 } from './mcp-runtime.js';
@@ -249,7 +233,7 @@ export type VmController = McpVmController & {
   isVmRunning?: () => Promise<boolean>;
   buildGuestPythonSpawnSpec?: (
     pythonArgs: readonly string[],
-    options?: { cwd?: string; user?: 'root' | 'shelluser' | 'guiuser'; interactive?: boolean },
+    options?: { cwd?: string; user?: 'root' | 'guiuser'; interactive?: boolean },
   ) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   buildCodeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   buildDockerRelaySpawnSpec?: () => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
@@ -316,10 +300,13 @@ export interface HubServerOptions {
   allowedOrigins?: string[];
   /** Optional CSP `frame-ancestors` allowlist (or via `HI0_ALLOWED_FRAME_ANCESTORS`) for trusted embedded host consoles. */
   allowedFrameAncestors?: string[];
-  /** MCP tool surface exposed via `tools/list`: `'code'` (default 4-tool Code Mode) or `'legacy'` (12 primitives). */
-  mcpToolMode?: 'code' | 'legacy';
-  /** Enable experimental Studio Apps (`hi0_present`, `hi0_present_rpc`, portless Studio proxy). Defaults to `HI0_ENABLE_STUDIO_APPS=1` (off). */
-  enableStudioApps?: boolean;
+  /**
+   * Optional per-boot Hub session token (>= 32 chars). Defaults to `HI0_HUB_SESSION_TOKEN`
+   * when provided by the native shell, or a freshly generated 32-byte random hex token.
+   */
+  sessionToken?: string;
+  /** Enforce per-client Bearer token authentication on external `/mcp` and `/api/mcp/call` requests (defaults to `!demoMode`). */
+  requireMcpBearerToken?: boolean;
   /** Optional override for Code Mode runner spawn spec (used in isolated tests without a guest VM). */
   codeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   /** Optional dependency overrides for clean uninstall inspection/execution (used in isolated tests). */
@@ -418,6 +405,53 @@ function isAllowedHost(
   return matchesHostPattern(hostname, extraAllowedHosts);
 }
 
+const HUB_SESSION_COOKIE_NAME = 'hi0_session';
+
+function parseCookieValue(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key === name) {
+      const val = part.slice(eqIdx + 1).trim();
+      if (val) return val;
+    }
+  }
+  return null;
+}
+
+function timingSafeTokenMatch(expected: string, candidate: string | null | undefined): boolean {
+  if (!candidate || !expected) return false;
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(candidate, 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/**
+ * Validate `Origin` on `/ws/mcp-viewer` upgrades:
+ * - Permits missing Origin (non-browser/Node clients), Hub origin, `null` (sandboxed MCP App
+ *   iframe `srcdoc` inside Antigravity / Claude / VS Code), and desktop IDE webview schemes.
+ * - Rejects arbitrary external web origins (e.g. `https://evil.example` or other local ports).
+ */
+function isAllowedMcpViewerOrigin(
+  origin: string | undefined,
+  serverPort: number,
+  extraAllowedOrigins: readonly string[] = [],
+): boolean {
+  if (!origin || origin === 'null') return true;
+  const lower = origin.trim().toLowerCase();
+  if (
+    lower.startsWith('vscode-webview://') ||
+    lower.startsWith('antigravity://') ||
+    lower.startsWith('cursor://') ||
+    lower.startsWith('app://')
+  ) {
+    return true;
+  }
+  return isAllowedOrigin(origin, serverPort, extraAllowedOrigins);
+}
+
 const MAX_JSON_BODY_BYTES = 8 * 1024 * 1024;
 const DISALLOWED_CSRF_CONTENT_TYPE_RE = /^(?:text\/plain|application\/x-www-form-urlencoded|multipart\/form-data)(?:\s*;|$)/i;
 
@@ -471,7 +505,35 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 17700;
   const demoMode = options.demoMode ?? process.env.HI0_DEMO_MODE === '1';
-  const studioAppsEnabled = isStudioAppsEnabled(options.enableStudioApps);
+  const envSessionToken = process.env.HI0_HUB_SESSION_TOKEN?.trim() ?? '';
+  const sessionToken =
+    options.sessionToken?.trim() && options.sessionToken.trim().length >= 32
+      ? options.sessionToken.trim()
+      : envSessionToken.length >= 32
+        ? envSessionToken
+        : randomBytes(32).toString('hex');
+  const buildSessionSetCookieHeader = (): string =>
+    `${HUB_SESSION_COOKIE_NAME}=${sessionToken}; Path=/; HttpOnly; SameSite=Strict`;
+  const hasValidHubSession = (req: IncomingMessage, url?: URL): boolean => {
+    const cookieTok = parseCookieValue(req.headers.cookie, HUB_SESSION_COOKIE_NAME);
+    if (timingSafeTokenMatch(sessionToken, cookieTok)) return true;
+    const hdrTok =
+      typeof req.headers['x-hi0-session-token'] === 'string'
+        ? req.headers['x-hi0-session-token'].trim()
+        : '';
+    if (timingSafeTokenMatch(sessionToken, hdrTok)) return true;
+    const auth = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+    if (/^Bearer\s+/i.test(auth)) {
+      const bearer = auth.replace(/^Bearer\s+/i, '').trim();
+      if (timingSafeTokenMatch(sessionToken, bearer)) return true;
+    }
+    if (url) {
+      const qTok = url.searchParams.get('sessionToken')?.trim() ?? '';
+      if (timingSafeTokenMatch(sessionToken, qTok)) return true;
+    }
+    return false;
+  };
+  let currentTheme: 'light' | 'dark' = 'dark';
   const envDemoExpires = Number(process.env.HI0_DEMO_EXPIRES_AT ?? '');
   const demoExpiresAt =
     typeof options.demoExpiresAt === 'number' && Number.isFinite(options.demoExpiresAt)
@@ -593,10 +655,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     });
 
   const arbiter = new InputArbiter();
-  const mcpToolMode: 'code' | 'legacy' =
-    options.mcpToolMode ?? (process.env.HI0_MCP_LEGACY_TOOLS === '1' ? 'legacy' : 'code');
-  const activeMcpToolDefinitions =
-    mcpToolMode === 'legacy' ? MCP_TOOL_DEFINITIONS : CODE_MODE_MCP_TOOL_DEFINITIONS;
+  const activeMcpToolDefinitions = CODE_MODE_MCP_TOOL_DEFINITIONS;
   const activeCodeModeAborts = new Set<AbortController>();
   const resolveCodeModeSpawnSpec = () =>
     options.codeModeSpawnSpec ??
@@ -739,9 +798,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const declaredOutputs = new DeclaredOutputsStore({
     getSpaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
   });
-  const declaredStudios = new DeclaredStudiosStore({
-    getSpaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
-  });
 
   function listOutputsWithOwners(wsRoot: string | undefined) {
     const extraRoots = getEffectiveSpaceRoots();
@@ -749,13 +805,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const u = osUsers.get(uid);
       return u ? { userId: u.id, displayName: u.displayName, color: u.color } : null;
     };
-    const studios = studioAppsEnabled ? declaredStudios.list(wsRoot, extraRoots, resolveOwner, 60) : [];
-    const files = declaredOutputs.list(wsRoot, extraRoots, resolveOwner, 120);
-    if (studios.length === 0) return files;
-    if (files.length === 0) return studios;
-    return [...studios, ...files]
-      .sort((a, b) => (b.createdAtMs ?? b.mtimeMs) - (a.createdAtMs ?? a.mtimeMs))
-      .slice(0, 140);
+    return declaredOutputs.list(wsRoot, extraRoots, resolveOwner, 120);
   }
 
   function extractBearerToken(req: IncomingMessage, _url: URL): string | undefined {
@@ -932,8 +982,37 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const workspacePreview = createWorkspacePreviewController({
     demoMode,
     getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir || null,
-    getHubPort: () => actualPort ?? port,
+    getTheme: () => currentTheme,
+    getLocale: () => (systemPreferences.language === 'zh-Hans' ? 'zh-Hans' : 'en'),
   });
+
+  const isAllowedHostBrowserDevPortUrl = (u: URL): boolean => {
+    if (demoMode || u.protocol !== 'http:') return false;
+    const hubPort = actualPort ?? port;
+    if (!hubPort || Number(u.port) !== hubPort) return false;
+    const m = u.hostname.toLowerCase().match(/^(\d{1,5})\.hi0\.localhost$/);
+    if (!m) return false;
+    const guestPort = Number(m[1]);
+    return (
+      Number.isInteger(guestPort) &&
+      guestPort >= 1 &&
+      guestPort <= 65535 &&
+      guestPort !== hubPort &&
+      guestPort !== 48081
+    );
+  };
+
+  const resolveHostBrowserDevPortUrl = (guestPort: number, suffix = '/'): string | null => {
+    if (demoMode) return null;
+    const hubPort = actualPort ?? port;
+    if (!hubPort || !Number.isInteger(guestPort) || guestPort < 1 || guestPort > 65535) return null;
+    if (guestPort === hubPort || guestPort === 48081) return null;
+    const cleanSuffix = suffix.startsWith('/') ? suffix : `/${suffix}`;
+    return `http://${guestPort}.hi0.localhost:${hubPort}${cleanSuffix}`;
+  };
+
+  const isAllowedHostBrowserLoopbackUrl = (u: URL): boolean =>
+    workspacePreview.isAllowedPreviewUrl(u) || isAllowedHostBrowserDevPortUrl(u);
 
   const egressProxy = !demoMode
     ? new HostEgressProxy({
@@ -943,7 +1022,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
         }),
         allowLoopbackForTest: options.allowLoopbackEgressForTest,
         lookupImpl: options.egressProxyLookupImpl,
-        browserLoopbackAllow: (req) => workspacePreview.isAllowedBrowserLoopbackRequest(req),
+        browserLoopbackAllow: (req) =>
+          workspacePreview.isAllowedBrowserLoopbackRequest(req) ||
+          isAllowedHostBrowserDevPortUrl(req.url),
       })
     : null;
 
@@ -951,6 +1032,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
     ? new CredentialSubstitutionProxy({
         allowLoopbackForTest: options.allowLoopbackCredentialProxyForTest,
         lookupImpl: options.credentialProxyLookupImpl,
+        getEgressPolicy: () => ({
+          mode: systemPreferences.network.mode,
+          allowedDomains: systemPreferences.network.allowedDomains,
+        }),
+        onEgressViolation: (ev) => {
+          egressProxy?.recordExternalViolation(ev);
+        },
       })
     : null;
 
@@ -959,6 +1047,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     applyOptions?: NetworkEgressApplyOptions,
   ): Promise<NetworkEgressApplyStatus> {
     options.vm?.setEgressPolicy?.(policy);
+    credentialProxy?.setEgressPolicy(policy);
     if (!applyOptions?.refreshIfChanged) {
       syncWorkspaceEgressPolicyFile(policy);
     }
@@ -1009,14 +1098,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
   }
 
-  function syncWorkspaceLocaleFileForCanvas(): void {
-    syncWorkspaceLocaleFile(systemPreferences.language);
-    syncWorkspaceEgressPolicyFile({
-      mode: systemPreferences.network.mode,
-      allowedDomains: systemPreferences.network.allowedDomains,
-    });
-  }
-
   function saveSystemPreferences(next: SystemPreferences): void {
     systemPreferences = next;
     options.vm?.setResourceQuota?.({
@@ -1049,6 +1130,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       hubUrl: hubBase,
       stdioCommand: process.execPath,
       stdioScriptPath: stdioScript,
+      getClientToken: (id) => osUsers.get(id)?.token,
     });
   }
 
@@ -1120,6 +1202,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const displayMux = new DisplayMux({
     upstreamWsUrl: upstreamDisplayWsUrl,
     canForwardInput: (clientId) => {
+      if (clientId.startsWith('readonly-viewer:')) return false;
       if (clientId === SHADOW_CLIENT_ID) {
         const snap = arbiter.getSnapshot();
         if (snap.state === 'AGENT_CONTROL') return true;
@@ -1153,32 +1236,15 @@ export async function createHubServer(options: HubServerOptions = {}) {
             downloadsDir: hostBrowserDownloadsDir,
             spaceDir: hostBrowserSpaceDir,
             egressProxy,
-            isAllowedLoopbackUrl: (u) => workspacePreview.isAllowedPreviewUrl(u),
+            isAllowedLoopbackUrl: isAllowedHostBrowserLoopbackUrl,
+            defaultNewTabUrl: () => workspacePreview.getNewTabUrl(),
+            initialColorScheme: currentTheme,
           })
         : null;
   const hostBrowserRoutes = createHostBrowserRouteController({
     demoMode,
+    disabled: options.hostBrowser === null,
     hostBrowser: hostBrowserInstance,
-    vm: options.vm
-      ? {
-          browserRequest:
-            'browserRequest' in options.vm && typeof options.vm.browserRequest === 'function'
-              ? (
-                  options.vm.browserRequest as (
-                    method: 'GET' | 'POST',
-                    subpath: string,
-                    body?: Record<string, unknown>,
-                  ) => Promise<Record<string, unknown>>
-                ).bind(options.vm)
-              : undefined,
-          closeAllBrowser:
-            'closeAllBrowser' in options.vm && typeof options.vm.closeAllBrowser === 'function'
-              ? (options.vm.closeAllBrowser as () => Promise<Record<string, unknown>>).bind(
-                  options.vm,
-                )
-              : undefined,
-        }
-      : undefined,
     canForwardInput: (clientId) => arbiter.canForwardClientDisplayCall(clientId),
     canForwardResize: (clientId, size) => {
       const snap = arbiter.getSnapshot();
@@ -1213,7 +1279,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return true;
     },
     resolveSpacePreviewUrl: (rawTarget) => workspacePreview.resolveWorkspaceHtmlUrl(rawTarget),
-    isAllowedLoopbackUrl: (u) => workspacePreview.isAllowedPreviewUrl(u),
+    resolveDevPortUrl: resolveHostBrowserDevPortUrl,
+    getPreviewOrigin: () => workspacePreview.getOrigin(),
+    getNewTabUrl: () => workspacePreview.getNewTabUrl(),
+    isAllowedLoopbackUrl: isAllowedHostBrowserLoopbackUrl,
     shadowClientId: SHADOW_CLIENT_ID,
     isValidShadowAuthToken,
     readJsonBody: (req) => readJsonBody(req),
@@ -1503,7 +1572,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         id: requestId,
         hostPath: checked.hostPath,
         name: req.name?.trim() || checked.name,
-        client: req.client?.trim() || '外部 Agent',
+        client: req.client?.trim() || 'External Agent',
         ...(req.reason ? { reason: req.reason } : {}),
         requestedAt: Date.now(),
       };
@@ -1661,11 +1730,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
         return hostFsRelayRef.getActiveRoots();
       },
       requestHostFolderLink: (req) => requestHostFolderLinkFromMcp(req),
-      onAgentAppLaunch: (app) => {
-        if (app === 'canvas' || app === 'draw-guess' || app === 'webapp-draw-guess') {
-          syncWorkspaceLocaleFileForCanvas();
-        }
-      },
       listDevPorts: async () => {
         if (!devPortProxyRef) return [];
         const list = await devPortProxyRef.listSharedPorts();
@@ -1711,9 +1775,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
   let mcpRuntime = buildMcpRuntime(currentSpaceState.spaceDir);
   let demoDirectorRef: DemoDirector | null = null;
 
-  const { runMcpTool, recordPresentActivity } = createMcpActionRunner({
+  const { runMcpTool } = createMcpActionRunner({
     demoMode,
-    enableStudioApps: studioAppsEnabled,
     autoYieldOnAgentTask,
     configuredExternalAgentIdleYieldMs,
     workspaceDir: options.workspaceDir,
@@ -1817,244 +1880,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
   let liveWindows: DesktopWindowSummary[] = [];
   let actualPort: number | null = null;
 
-  const GUEST_HTTP_PROBE_STDIN_PY = [
-    'import json, sys, urllib.error, urllib.request',
-    'meta_raw = sys.stdin.buffer.readline()',
-    'cfg = json.loads(meta_raw.decode("utf-8"))',
-    'body = sys.stdin.buffer.read() if cfg.get("hasBody") else None',
-    'url = f"http://127.0.0.1:{cfg[\'port\']}{cfg[\'path\']}"',
-    'hdrs = dict(cfg.get("headers") or {})',
-    'req = urllib.request.Request(url, data=body, headers=hdrs, method=cfg["method"])',
-    'lim = int(cfg["maxBytes"])',
-    'def emit(hdr, payload=b""):',
-    '    sys.stdout.buffer.write(json.dumps(hdr).encode("utf-8") + b"\\n")',
-    '    if payload:',
-    '        sys.stdout.buffer.write(payload)',
-    '    sys.stdout.buffer.flush()',
-    'try:',
-    '    with urllib.request.urlopen(req, timeout=float(cfg["timeoutSec"])) as r:',
-    '        raw = r.read(lim + 1) if cfg["method"] != "HEAD" else b""',
-    '        ct = r.headers.get("Content-Type") or "application/octet-stream"',
-    '        too_large = len(raw) > lim',
-    '        emit({"status": r.status, "ct": ct, "tooLarge": too_large}, b"" if too_large else raw[:lim])',
-    'except urllib.error.HTTPError as e:',
-    '    raw = e.read(lim) if cfg["method"] != "HEAD" else b""',
-    '    ct = (e.headers.get("Content-Type") if e.headers else None) or "text/plain; charset=utf-8"',
-    '    emit({"status": e.code, "ct": ct}, raw[:lim])',
-    'except Exception as e:',
-    '    emit({"status": 502, "ct": "text/plain; charset=utf-8", "error": str(e)})',
-  ].join('\n');
-
-  const execGuestShell = options.vm?.execShell?.bind(options.vm);
-
-  async function runGuestHttpProbeOverStdin(params: {
-    guestPort: number;
-    method: string;
-    path: string;
-    headers?: Record<string, string>;
-    body?: Buffer | null;
-    timeoutMs: number;
-    maxResponseBytes: number;
-  }): Promise<{
-    ok: boolean;
-    status: number;
-    contentType: string;
-    body: Buffer;
-    error?: string;
-  }> {
-    const hasBody = Boolean(
-      params.body &&
-        params.body.length > 0 &&
-        params.method !== 'GET' &&
-        params.method !== 'HEAD',
-    );
-    const metaBuf = Buffer.from(
-      `${JSON.stringify({
-        port: params.guestPort,
-        method: params.method,
-        path: params.path,
-        headers: params.headers ?? {},
-        hasBody,
-        timeoutSec: Math.max(0.5, Math.min(30, params.timeoutMs / 1000)),
-        maxBytes: params.maxResponseBytes,
-      })}\n`,
-      'utf8',
-    );
-    const stdinPayload = hasBody && params.body ? Buffer.concat([metaBuf, params.body]) : metaBuf;
-    const hardTimeoutMs = Math.max(1_000, params.timeoutMs + 3_000);
-    const maxCaptureBytes = params.maxResponseBytes + 65_536;
-
-    const parseRawProbeOutput = (
-      rawOut: Buffer,
-      fallbackErr: string,
-    ): {
-      ok: boolean;
-      status: number;
-      contentType: string;
-      body: Buffer;
-      error?: string;
-    } => {
-      const nlIdx = rawOut.indexOf(0x0a);
-      if (nlIdx === -1) {
-        const msg = rawOut.toString('utf8').trim() || fallbackErr;
-        return {
-          ok: false,
-          status: 502,
-          contentType: 'text/plain; charset=utf-8',
-          body: Buffer.from(msg),
-          error: msg,
-        };
-      }
-      try {
-        const hdr = JSON.parse(rawOut.subarray(0, nlIdx).toString('utf8')) as {
-          status?: number;
-          ct?: string;
-          tooLarge?: boolean;
-          error?: string;
-        };
-        if (hdr.tooLarge) {
-          const msg = 'Guest backend response exceeded size limit';
-          return {
-            ok: false,
-            status: 502,
-            contentType: 'text/plain; charset=utf-8',
-            body: Buffer.from(msg),
-            error: msg,
-          };
-        }
-        if (hdr.error) {
-          return {
-            ok: false,
-            status: hdr.status ?? 502,
-            contentType: hdr.ct || 'text/plain; charset=utf-8',
-            body: Buffer.from(hdr.error),
-            error: hdr.error,
-          };
-        }
-        const status = typeof hdr.status === 'number' ? hdr.status : 502;
-        const bodyBuf = rawOut.subarray(nlIdx + 1, nlIdx + 1 + params.maxResponseBytes);
-        return {
-          ok: status >= 200 && status < 400,
-          status,
-          contentType: hdr.ct || 'application/octet-stream',
-          body: bodyBuf,
-        };
-      } catch (parseErr) {
-        const msg = `Failed to parse guest HTTP fallback response: ${(parseErr as Error).message}`;
-        return {
-          ok: false,
-          status: 502,
-          contentType: 'text/plain; charset=utf-8',
-          body: Buffer.from(msg),
-          error: msg,
-        };
-      }
-    };
-
-    if (options.vm?.localMode || typeof options.vm?.buildGuestPythonSpawnSpec === 'function') {
-      const spec = options.vm.localMode
-        ? {
-            command: 'python3',
-            args: ['-u', '-c', GUEST_HTTP_PROBE_STDIN_PY],
-            env: process.env,
-          }
-        : options.vm.buildGuestPythonSpawnSpec!(['-u', '-c', GUEST_HTTP_PROBE_STDIN_PY], {
-            cwd: '/workspace',
-            user: 'shelluser',
-            interactive: true,
-          });
-      return await new Promise((resolveProbe) => {
-        const child = spawn(spec.command, spec.args, {
-          env: spec.env ?? process.env,
-          stdio: ['pipe', 'pipe', 'pipe'],
-          windowsHide: true,
-        });
-        const outChunks: Buffer[] = [];
-        const errChunks: Buffer[] = [];
-        let outLen = 0;
-        let errLen = 0;
-        let settled = false;
-
-        const finish = (rawOut: Buffer, errText: string) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          resolveProbe(
-            parseRawProbeOutput(
-              rawOut,
-              errText.trim() || 'Guest HTTP fallback returned no output',
-            ),
-          );
-        };
-
-        const timer = setTimeout(() => {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // Ignore
-          }
-          finish(Buffer.alloc(0), `Guest HTTP fallback timed out after ${hardTimeoutMs}ms`);
-        }, hardTimeoutMs);
-        timer.unref?.();
-
-        child.stdin?.on('error', () => {});
-        child.stdin?.end(stdinPayload);
-
-        child.stdout?.on('data', (chunk: Buffer) => {
-          if (outLen < maxCaptureBytes) {
-            const slice = chunk.subarray(0, maxCaptureBytes - outLen);
-            outChunks.push(slice);
-            outLen += slice.length;
-          }
-        });
-        child.stderr?.on('data', (chunk: Buffer) => {
-          if (errLen < 16_384) {
-            const slice = chunk.subarray(0, 16_384 - errLen);
-            errChunks.push(slice);
-            errLen += slice.length;
-          }
-        });
-        child.on('error', (err) => {
-          finish(Buffer.alloc(0), err.message);
-        });
-        child.on('close', () => {
-          finish(Buffer.concat(outChunks), Buffer.concat(errChunks).toString('utf8'));
-        });
-      });
-    }
-
-    if (execGuestShell) {
-      const execRes = await (
-        execGuestShell as (
-          cmd: string,
-          opts?: { timeoutMs?: number; stdin?: Buffer; maxBytes?: number },
-        ) => Promise<{ stdout: string; stderr: string }>
-      )(`python3 -u -c ${JSON.stringify(GUEST_HTTP_PROBE_STDIN_PY)}`, {
-        timeoutMs: hardTimeoutMs,
-        stdin: stdinPayload,
-        maxBytes: maxCaptureBytes,
-      });
-      return parseRawProbeOutput(
-        Buffer.from(execRes.stdout || '', 'utf8'),
-        execRes.stderr || 'Guest shell HTTP fallback returned no output',
-      );
-    }
-
-    const msg = 'Guest VM driver unavailable';
-    return {
-      ok: false,
-      status: 502,
-      contentType: 'text/plain; charset=utf-8',
-      body: Buffer.from(msg),
-      error: msg,
-    };
-  }
-
-  const hasGuestFallback = Boolean(
-    execGuestShell ||
-      options.vm?.localMode ||
-      typeof options.vm?.buildGuestPythonSpawnSpec === 'function',
-  );
   const devPortProxy =
     options.devPortProxy ??
     new DevPortProxyManager({
@@ -2066,56 +1891,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
       getHubPort: () => actualPort ?? port,
       configFilePath: options.baseDataDir
         ? resolveDevPortsConfigPath(options.baseDataDir)
-        : undefined,
-      requestGuestJsonFallback: hasGuestFallback
-        ? async (guestPort, reqOpts) => {
-            const bodyBuf =
-              reqOpts.method === 'POST' && reqOpts.body !== undefined && reqOpts.body !== null
-                ? Buffer.from(JSON.stringify(reqOpts.body), 'utf8')
-                : null;
-            const headers: Record<string, string> = { Accept: 'application/json' };
-            if (bodyBuf) {
-              headers['Content-Type'] = 'application/json; charset=utf-8';
-            }
-            const res = await runGuestHttpProbeOverStdin({
-              guestPort,
-              method: reqOpts.method,
-              path: reqOpts.path,
-              headers,
-              body: bodyBuf,
-              timeoutMs: reqOpts.timeoutMs,
-              maxResponseBytes: reqOpts.maxResponseBytes,
-            });
-            if (res.error) {
-              return { ok: false, status: res.status, error: res.error };
-            }
-            const text = res.body.toString('utf8');
-            let parsed: unknown;
-            if (text.trim()) {
-              try {
-                parsed = JSON.parse(text);
-              } catch {
-                parsed = undefined;
-              }
-            }
-            return {
-              ok: res.status >= 200 && res.status < 300,
-              status: res.status,
-              ...(parsed !== undefined ? { data: parsed } : { text }),
-            };
-          }
-        : undefined,
-      requestGuestHttpFallback: hasGuestFallback
-        ? async (guestPort, reqOpts) =>
-            runGuestHttpProbeOverStdin({
-              guestPort,
-              method: reqOpts.method,
-              path: reqOpts.path,
-              headers: reqOpts.headers ?? {},
-              body: reqOpts.body ?? null,
-              timeoutMs: reqOpts.timeoutMs,
-              maxResponseBytes: reqOpts.maxResponseBytes,
-            })
         : undefined,
     });
   devPortProxyRef = devPortProxy;
@@ -2194,6 +1969,35 @@ export async function createHubServer(options: HubServerOptions = {}) {
   };
 
   const mcpViewerGrants = new McpViewerGrantStore();
+  const routeLocalServiceToHostBrowser = async (
+    result: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    if (!result.ok || !hostBrowserRoutes.isEnabled()) return result;
+    const rawPort = typeof result.port === 'number' ? result.port : null;
+    if (!rawPort) return result;
+    let suffix = '/';
+    if (typeof result.openedUrl === 'string' && result.openedUrl.trim()) {
+      try {
+        const parsed = new URL(result.openedUrl);
+        suffix = `${parsed.pathname || '/'}${parsed.search}${parsed.hash}`;
+      } catch {
+        suffix = '/';
+      }
+    }
+    const devUrl = resolveHostBrowserDevPortUrl(rawPort, suffix);
+    if (!devUrl) return result;
+    const hostTab = await hostBrowserRoutes.tryLaunchApp('chromium', [devUrl]).catch(() => null);
+    if (hostTab?.ok) {
+      return {
+        ...result,
+        openedUrl: devUrl,
+        backend: 'host-cdp',
+        ...(hostTab.tabId ? { tabId: hostTab.tabId } : {}),
+        ...(hostTab.targetId ? { targetId: hostTab.targetId } : {}),
+      };
+    }
+    return result;
+  };
   const launchGuestApp =
     options.vm?.launchApp || hostBrowserRoutes.isEnabled()
       ? async (app: string, args?: string[]) => {
@@ -2203,362 +2007,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
             return { ok: false, error: 'VM driver not configured' };
           }
           hostBrowserRoutes.getRuntimeBridge().markWaylandActive();
-          return options.vm.launchApp(app, args);
+          const res = await options.vm.launchApp(app, args);
+          return (await routeLocalServiceToHostBrowser(
+            res as unknown as Record<string, unknown>,
+          )) as unknown as typeof res;
         }
       : undefined;
-  const execStudioShell = options.vm?.execShell?.bind(options.vm);
-  const mcpPresent = studioAppsEnabled
-    ? createMcpPresentController({
-        devPortProxy,
-        grantStore: new McpPresentGrantStore(),
-    arbiter,
-    getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
-    getHttpOrigin: getMcpAppHttpOrigin,
-    readJsonBody,
-    revealWorkspaceFile: demoMode
-      ? undefined
-      : async (absHostPath) => {
-          await openInFinder(['-R', absHostPath]);
-        },
-    launchDesktopApp: launchGuestApp
-      ? async (appId, launchArgs) => {
-          return await launchGuestApp(appId, launchArgs.length > 0 ? launchArgs : undefined);
-        }
-      : undefined,
-    onPresentDelivered: (delivered) => {
-      const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
-      const extraRoots = getEffectiveSpaceRoots();
-      const u = osUsers.get(delivered.userId);
-      const owner: OutputOwnerInfo = u
-        ? { userId: u.id, displayName: u.displayName, color: u.color }
-        : { userId: delivered.userId, displayName: delivered.userId, color: '#1868c4' };
-      if (
-        delivered.kind === 'app' &&
-        typeof delivered.port === 'number' &&
-        delivered.entryPath &&
-        delivered.healthPath
-      ) {
-        declaredStudios.upsertStudio(
-          {
-            presentationId: delivered.presentationId,
-            ...(delivered.slug ? { slug: delivered.slug } : {}),
-            title: delivered.title,
-            ...(delivered.subtitle ? { subtitle: delivered.subtitle } : {}),
-            port: delivered.port,
-            entryPath: delivered.entryPath,
-            healthPath: delivered.healthPath,
-            ...(delivered.scriptPath ? { scriptPath: delivered.scriptPath } : {}),
-            ...(delivered.imagePath ? { imagePath: delivered.imagePath } : {}),
-            ...(delivered.files ? { files: delivered.files } : {}),
-          },
-          {
-            owner,
-            sessionId: delivered.sessionKey,
-            wsRoot,
-            extraRoots,
-          },
-        );
-      }
-      if (delivered.files && delivered.files.length > 0) {
-        const deliverableFiles = delivered.files
-          .filter(
-            (f) =>
-              !f.path.includes('.hi0-studios/') &&
-              !f.path.includes('/.hi0/') &&
-              !f.path.startsWith('.hi0/'),
-          )
-          .map((f) => ({
-            path: f.path,
-            title: f.title?.trim() || '',
-          }));
-        if (deliverableFiles.length > 0) {
-          declaredOutputs.declareOutputs(deliverableFiles, {
-            owner,
-            sessionId: delivered.sessionKey,
-            wsRoot,
-            extraRoots,
-          });
-        }
-      }
-    },
-    resolvePersistedPresentation: (presentationId) => {
-      const rec = declaredStudios.findByPresentationId(presentationId);
-      if (!rec) return null;
-      return {
-        port: rec.port,
-        entryPath: rec.entryPath,
-        healthPath: rec.healthPath,
-        ...(rec.scriptPath ? { scriptPath: rec.scriptPath } : {}),
-        ...(rec.ownerUserId ? { userId: rec.ownerUserId } : {}),
-      };
-    },
-    resolvePersistedStudioBySlug: (slug) => {
-      const rec = declaredStudios.findBySlug(slug);
-      if (!rec) return null;
-      return {
-        port: rec.port,
-        entryPath: rec.entryPath,
-        healthPath: rec.healthPath,
-        ...(rec.scriptPath ? { scriptPath: rec.scriptPath } : {}),
-        ...(rec.ownerUserId ? { userId: rec.ownerUserId } : {}),
-      };
-    },
-    stopStudioBackend: execStudioShell
-      ? async ({ port: targetPort, scriptPath }) => {
-          const payloadB64 = Buffer.from(
-            JSON.stringify({ port: targetPort, scriptPath: scriptPath ?? '' }),
-            'utf8',
-          ).toString('base64');
-          const py = [
-            'import base64,json,os,re,signal,subprocess,time',
-            `cfg=json.loads(base64.b64decode("${payloadB64}").decode())`,
-            'sp=cfg.get("scriptPath") or ""',
-            'pt=int(cfg.get("port") or 0)',
-            'me=os.getpid(); my_pg=os.getpgrp()',
-            'pids=set(); pgids=set()',
-            'rp="/tmp/hi0-studios-registry.json"',
-            'reg={}',
-            'if os.path.exists(rp):',
-            '  try: reg=json.load(open(rp)) or {}',
-            '  except Exception: reg={}',
-            'for _k,_v in list(reg.items()):',
-            '  if not isinstance(_v,dict): continue',
-            '  if (pt>=1024 and int(_v.get("port") or 0)==pt) or (sp and _v.get("scriptPath")==sp):',
-            '    _p=int(_v.get("pid") or 0); _pg=int(_v.get("pgid") or _p)',
-            '    if _p>1 and _p!=me: pids.add(_p)',
-            '    if _pg>1 and _pg!=my_pg: pgids.add(_pg)',
-            'if sp:',
-            '  for e in os.listdir("/proc"):',
-            '    if not e.isdigit(): continue',
-            '    p=int(e)',
-            '    if p<=1 or p==me: continue',
-            '    try:',
-            '      cmd=open(f"/proc/{p}/cmdline","rb").read().replace(b"\\x00",b" ").decode("utf-8","ignore")',
-            '      if sp in cmd: pids.add(p)',
-            '    except Exception: pass',
-            'if pt>=1024:',
-            '  out=subprocess.run(["sh","-c",f"ss -ltnp sport = :{pt} 2>/dev/null"],capture_output=True,text=True,check=False).stdout',
-            '  for m in re.findall(r"pid=(\\d+)",out):',
-            '    p=int(m)',
-            '    if p>1 and p!=me: pids.add(p)',
-            'def send_tree(sig):',
-            '  for pg in list(pgids):',
-            '    try: os.killpg(pg,sig)',
-            '    except Exception: pass',
-            '  for p in list(pids):',
-            '    try:',
-            '      pg=os.getpgid(p)',
-            '      if pg>1 and pg!=my_pg: os.killpg(pg,sig)',
-            '      else: os.kill(p,sig)',
-            '    except Exception:',
-            '      try: os.kill(p,sig)',
-            '      except Exception: pass',
-            'if pids or pgids:',
-            '  send_tree(signal.SIGTERM)',
-            '  time.sleep(0.3)',
-            '  send_tree(signal.SIGKILL)',
-            'if os.path.exists(rp):',
-            '  try:',
-            '    reg=json.load(open(rp)) or {}',
-            '    reg={k:v for k,v in reg.items() if isinstance(v,dict) and int(v.get("port") or 0)!=pt and v.get("scriptPath")!=sp}',
-            '    tmp_rp=f"{rp}.{me}.tmp"',
-            '    json.dump(reg,open(tmp_rp,"w"))',
-            '    os.replace(tmp_rp,rp)',
-            '  except Exception: pass',
-          ].join('\n');
-          const cmd = `python3 -c ${JSON.stringify(py)}`;
-          await execStudioShell(cmd, { cwd: '/workspace', timeoutMs: 8_000 }).catch(() => undefined);
-          console.log(`[hi0-mcp] scale-to-zero stopped studio port=${targetPort}`);
-        }
-      : undefined,
-    reconcileOrphanedStudios: execStudioShell
-      ? async ({ activePorts, idleTimeoutMs, maxActiveStudios }) => {
-          const payloadB64 = Buffer.from(
-            JSON.stringify({
-              activePorts,
-              idleTimeoutSec: Math.max(30, Math.floor(idleTimeoutMs / 1000)),
-              maxActiveStudios: Math.max(1, maxActiveStudios),
-            }),
-            'utf8',
-          ).toString('base64');
-          const py = [
-            'import base64,json,os,signal,time',
-            `cfg=json.loads(base64.b64decode("${payloadB64}").decode())`,
-            'keep_ports=set(int(x) for x in (cfg.get("activePorts") or []))',
-            'ttl=float(cfg.get("idleTimeoutSec") or 600)',
-            'cap=int(cfg.get("maxActiveStudios") or 3)',
-            'now=time.time(); me=os.getpid(); my_pg=os.getpgrp()',
-            'rp="/tmp/hi0-studios-registry.json"',
-            'reg={}',
-            'if os.path.exists(rp):',
-            '  try: reg=json.load(open(rp)) or {}',
-            '  except Exception: reg={}',
-            'def kill_tree(pid,sig,pgid=0):',
-            '  if isinstance(pgid,int) and pgid>1 and pgid!=my_pg:',
-            '    try: os.killpg(pgid,sig); return',
-            '    except Exception: pass',
-            '  if not isinstance(pid,int) or pid<=1 or pid==me: return',
-            '  try:',
-            '    pg=os.getpgid(pid)',
-            '    if pg>1 and pg!=my_pg: os.killpg(pg,sig); return',
-            '  except Exception: pass',
-            '  try: os.kill(pid,sig)',
-            '  except Exception: pass',
-            'victims=[]',
-            'live_reg={}',
-            'for k,v in list(reg.items()):',
-            '  if not isinstance(v,dict): continue',
-            '  pid=int(v.get("pid") or 0); pgid=int(v.get("pgid") or pid); pt=int(v.get("port") or 0); ts=float(v.get("ts") or 0)',
-            '  leader_alive=pid>1 and os.path.exists(f"/proc/{pid}")',
-            '  if not leader_alive:',
-            '    if pgid>1 and pgid!=my_pg:',
-            '      try:',
-            '        os.killpg(pgid,0)',
-            '        victims.append((pid,pgid))',
-            '      except Exception: pass',
-            '    continue',
-            '  if pt not in keep_ports and (now-ts)>=ttl:',
-            '    victims.append((pid,pgid))',
-            '  else:',
-            '    live_reg[k]=v',
-            'while len(live_reg)>cap:',
-            '  cands=[(k,v) for k,v in live_reg.items() if int(v.get("port") or 0) not in keep_ports]',
-            '  if not cands: break',
-            '  oldest_k,_=min(cands,key=lambda kv: float(kv[1].get("ts") or 0))',
-            '  ov=live_reg.pop(oldest_k)',
-            '  opid=int(ov.get("pid") or 0); opg=int(ov.get("pgid") or opid)',
-            '  victims.append((opid,opg))',
-            'tracked_pgs=set()',
-            'for v in live_reg.values():',
-            '  p=int(v.get("pid") or 0); pg=int(v.get("pgid") or p)',
-            '  if pg>1: tracked_pgs.add(pg)',
-            '  if p>1:',
-            '    try: tracked_pgs.add(os.getpgid(p))',
-            '    except Exception: tracked_pgs.add(p)',
-            'for e in os.listdir("/proc"):',
-            '  if not e.isdigit(): continue',
-            '  p=int(e)',
-            '  if p<=1 or p==me: continue',
-            '  try:',
-            '    cmd=open(f"/proc/{p}/cmdline","rb").read().replace(b"\\x00",b" ").decode("utf-8","ignore")',
-            '    if "/workspace/.hi0-studios/" not in cmd: continue',
-            '    pg=os.getpgid(p)',
-            '    if pg in tracked_pgs: continue',
-            '    age=now-os.stat(f"/proc/{p}").st_mtime',
-            '    if age>=ttl: victims.append((p,pg))',
-            '  except Exception: pass',
-            'victims=sorted(set((vp,vpg) for vp,vpg in victims if (vp>1 and vp!=me) or (vpg>1 and vpg!=my_pg)))',
-            'for vp,vpg in victims: kill_tree(vp,signal.SIGTERM,vpg)',
-            'if victims:',
-            '  time.sleep(0.3)',
-            '  for vp,vpg in victims: kill_tree(vp,signal.SIGKILL,vpg)',
-            'try:',
-            '  tmp_rp=f"{rp}.{me}.tmp"',
-            '  json.dump(live_reg,open(tmp_rp,"w"))',
-            '  os.replace(tmp_rp,rp)',
-            'except Exception: pass',
-            'print(json.dumps({"reaped":len(victims)}))',
-          ].join('\n');
-          try {
-            const out = await execStudioShell(`python3 -c ${JSON.stringify(py)}`, {
-              cwd: '/workspace',
-              timeoutMs: 8_000,
-            });
-            const last = (out.stdout || '').trim().split('\n').pop() || '{}';
-            const parsed = JSON.parse(last) as { reaped?: number };
-            const count = typeof parsed.reaped === 'number' ? parsed.reaped : 0;
-            if (count > 0) {
-              console.log(`[hi0-mcp] reconciled and reaped ${count} orphaned studio process tree(s)`);
-            }
-            return count;
-          } catch {
-            return 0;
-          }
-        }
-      : undefined,
-    wakeStudioBackend: execStudioShell
-      ? async ({ port: targetPort, scriptPath, healthPath, entryPath }) => {
-          const payloadB64 = Buffer.from(
-            JSON.stringify({ port: targetPort, scriptPath, healthPath, entryPath }),
-            'utf8',
-          ).toString('base64');
-          const py = [
-            'import base64,json,os,signal,subprocess,time,urllib.request,urllib.error',
-            `cfg=json.loads(base64.b64decode("${payloadB64}").decode())`,
-            'sp=cfg["scriptPath"]; pt=int(cfg["port"])',
-            'if not os.path.isfile(sp):',
-            '  print(json.dumps({"ok":False,"error":"Studio script missing"})); raise SystemExit(0)',
-            'interp="node" if sp.endswith((".js",".mjs")) else "python3"',
-            'renv=os.environ.copy()',
-            'renv["PORT"]=str(pt)',
-            'kdir="/workspace/.hi0/studio-kit"',
-            'if os.path.isdir(kdir):',
-            '  pp=renv.get("PYTHONPATH","")',
-            '  renv["PYTHONPATH"]=f"{kdir}:{pp}" if pp else kdir',
-            'logp=f"/tmp/hi0-studio-wake-{pt}.log"',
-            'with open(logp,"wb") as lf:',
-            '  proc=subprocess.Popen([interp,sp],cwd=os.path.dirname(sp),env=renv,stdin=subprocess.DEVNULL,stdout=lf,stderr=lf,start_new_session=True)',
-            'rp="/tmp/hi0-studios-registry.json"',
-            'try:',
-            '  reg=json.load(open(rp)) if os.path.exists(rp) else {}',
-            '  if not isinstance(reg,dict): reg={}',
-            '  key=os.path.basename(os.path.dirname(sp)) or f"studio-{pt}"',
-            '  reg[key]={"port":pt,"scriptPath":sp,"pid":proc.pid,"pgid":proc.pid,"ts":time.time()}',
-            '  tmp_rp=f"{rp}.{os.getpid()}.tmp"',
-            '  json.dump(reg,open(tmp_rp,"w"))',
-            '  os.replace(tmp_rp,rp)',
-            'except Exception: pass',
-            'paths=[cfg.get("healthPath") or "/health"]',
-            'ep=cfg.get("entryPath") or "/"',
-            'if ep not in paths: paths.append(ep)',
-            'deadline=time.time()+10.0; ready=False',
-            'while time.time()<deadline:',
-            '  if proc.poll() is not None: break',
-            '  for p in paths:',
-            '    try:',
-            '      with urllib.request.urlopen(f"http://127.0.0.1:{pt}{p}",timeout=1.0) as r:',
-            '        if 200<=r.status<400: ready=True; break',
-            '    except urllib.error.HTTPError as e:',
-            '      if e.code==404 and p!=ep: continue',
-            '    except Exception: break',
-            '  if ready: break',
-            '  time.sleep(0.15)',
-            'if not ready:',
-            '  try: os.killpg(proc.pid,signal.SIGTERM)',
-            '  except Exception:',
-            '    try: proc.terminate()',
-            '    except Exception: pass',
-            '  time.sleep(0.25)',
-            '  try: os.killpg(proc.pid,signal.SIGKILL)',
-            '  except Exception:',
-            '    try: proc.kill()',
-            '    except Exception: pass',
-            '  try:',
-            '    reg=json.load(open(rp)) if os.path.exists(rp) else {}',
-            '    if isinstance(reg,dict):',
-            '      reg={k:v for k,v in reg.items() if not (isinstance(v,dict) and int(v.get("pid") or 0)==proc.pid)}',
-            '      tmp_rp=f"{rp}.{os.getpid()}.tmp"',
-            '      json.dump(reg,open(tmp_rp,"w"))',
-            '      os.replace(tmp_rp,rp)',
-            '  except Exception: pass',
-            'print(json.dumps({"ok":ready,"error":None if ready else "Studio failed to wake"}))',
-          ].join('\n');
-          try {
-            const out = await execStudioShell(`python3 -c ${JSON.stringify(py)}`, {
-              cwd: '/workspace',
-              timeoutMs: 14_000,
-            });
-            const lastLine = (out.stdout || '').trim().split('\n').pop() || '';
-            const parsed = JSON.parse(lastLine) as { ok?: boolean; error?: string };
-            console.log(`[hi0-mcp] scale-to-zero wake port=${targetPort} ok=${Boolean(parsed.ok)}`);
-            return { ok: Boolean(parsed.ok), error: parsed.error || undefined };
-          } catch (err) {
-            return { ok: false, error: (err as Error).message };
-          }
-        }
-      : undefined,
-      })
-    : null;
   const sanitizeViewerText = (raw: string | undefined): string => {
     const trimmed = (raw || '').trim();
     if (!trimmed) return '';
@@ -2611,9 +2065,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return sanitizeViewerText(running.phaseTitle) || sanitizeViewerText(running.summary) || null;
     },
     getActivitySnapshot: () => {
-      const visible = activityLog.filter(
-        (ent) => ent.tier !== 'T0' && ent.tool !== 'hi0_present',
-      );
+      const visible = activityLog.filter((ent) => ent.tier !== 'T0');
       const running = visible.find((ent) => ent.status === 'running') ?? null;
       return {
         liveActivity: running ? toViewerActivitySummary(running) : null,
@@ -2624,7 +2076,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     performHumanHandback: (clientId, clearClipboard) =>
       performHumanHandback(clientId, clearClipboard),
     launchQuickApp: async (appId) => {
-      if (appId !== 'chromium' && appId !== 'foot' && appId !== 'nautilus') {
+      if (appId !== 'chromium' && appId !== 'foot') {
         return { ok: false, error: `Unsupported quick-launch app: ${String(appId)}` };
       }
       if (!launchGuestApp) {
@@ -2640,30 +2092,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   const mcpHttpRoutes = createMcpHttpRouteHandler({
     demoMode,
-    enableStudioApps: studioAppsEnabled,
-    mcpToolMode,
+    requireBearerToken: options.requireMcpBearerToken,
+    isTrustedHubSession: (req) => hasValidHubSession(req),
     getActivePort: () => actualPort ?? port,
     mcpApp: {
       buildViewerMeta: mcpAppLive.buildViewerMeta,
-      buildResourceDescriptors: () =>
-        buildMcpAppResourceDescriptors(getMcpAppHttpOrigin(), {
-          enableStudioApps: studioAppsEnabled,
-        }),
-      readAppResource: (uri) =>
-        readHi0McpAppResourceByUri(uri, getMcpAppHttpOrigin(), {
-          enableStudioApps: studioAppsEnabled,
-        }),
+      buildResourceDescriptors: () => buildMcpAppResourceDescriptors(getMcpAppHttpOrigin()),
+      readAppResource: (uri) => readHi0McpAppResourceByUri(uri, getMcpAppHttpOrigin()),
       handleEntrypointLaunch: mcpAppLive.handleEntrypointLaunch,
       handleHiddenToolCall: mcpAppLive.handleHiddenToolCall,
-      ...(mcpPresent
-        ? {
-            handlePresentToolCall: mcpPresent.handlePresentToolCall,
-            handlePresentRpcToolCall: mcpPresent.handlePresentRpcToolCall,
-          }
-        : {}),
       revokeSession: (sid) => {
         mcpViewerGrants.revokeSession(sid);
-        mcpPresent?.revokeSession(sid);
       },
     },
     osUsers,
@@ -2681,7 +2120,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     enforceSingleDemoAgent,
     filterApprovedHarnessRoots,
     recordMcpClient,
-    recordPresentActivity,
     touchExternalAgentIdleTimer,
     extractEnvPythonPackages,
     runMcpTool,
@@ -2790,10 +2228,102 @@ export async function createHubServer(options: HubServerOptions = {}) {
         state: payload.state,
       });
     },
+    onThemeChanged: async ({ theme, preference, source }) => {
+      currentTheme = theme;
+      await hostBrowserRoutes.setColorScheme(theme);
+      seq += 1;
+      broadcastControlEvent({
+        type: 'theme.changed',
+        seq,
+        epoch: arbiter.getSnapshot().epoch,
+        theme,
+        preference,
+        source,
+      });
+    },
+    onLocaleChanged: ({ locale, source }) => {
+      seq += 1;
+      broadcastControlEvent({
+        type: 'locale.changed',
+        seq,
+        epoch: arbiter.getSnapshot().epoch,
+        locale: locale === 'zh-Hans' ? 'zh-Hans' : 'en',
+        source,
+      });
+    },
     readJsonBody: (req) => readJsonBody(req),
     sendJson,
     sendDemoModeLocked,
   });
+
+  type HubRequestAuth =
+    | { kind: 'session'; canControl: true }
+    | { kind: 'viewer'; grant: McpViewerGrant; canControl: boolean }
+    | null;
+
+  const authenticateHubRequest = (req: IncomingMessage, url: URL): HubRequestAuth => {
+    if (hasValidHubSession(req, url)) {
+      return { kind: 'session', canControl: true };
+    }
+    const headerViewerToken =
+      typeof req.headers['x-hi0-viewer-token'] === 'string'
+        ? req.headers['x-hi0-viewer-token'].trim()
+        : '';
+    const queryViewerToken = url.searchParams.get('viewerToken')?.trim() ?? '';
+    const rawViewerToken = headerViewerToken || queryViewerToken;
+    if (rawViewerToken) {
+      const grant = mcpViewerGrants.validate(rawViewerToken);
+      if (grant) {
+        return { kind: 'viewer', grant, canControl: grant.canControl };
+      }
+    }
+    return null;
+  };
+
+  const isStdioBridgeMcpRoute = (pathname: string): boolean =>
+    pathname === '/api/mcp/tools' ||
+    pathname === '/api/mcp/resources' ||
+    pathname === '/api/mcp/resources/read' ||
+    pathname === '/api/mcp/prompts' ||
+    pathname === '/api/mcp/prompts/get' ||
+    pathname === '/api/mcp/session/roots';
+
+  const isHostAdminOnlyRoute = (method: string, pathname: string): boolean => {
+    if (pathname === '/api/docker-relay/toggle') return true;
+    if (pathname === '/api/system/uninstall' || pathname === '/api/system/uninstall-plan') return true;
+    if (pathname === '/api/system/update-download' || pathname === '/api/system/update-apply') return true;
+    if (
+      pathname === '/api/system/bootstrap/install-wsl' ||
+      pathname === '/api/system/bootstrap/install-apple-container'
+    ) {
+      return true;
+    }
+    if (pathname === '/api/space/select') return true;
+    if (method !== 'GET' && method !== 'HEAD') {
+      if (pathname === '/api/users' || pathname.startsWith('/api/users/')) return true;
+      if (pathname.startsWith('/api/credentials/')) return true;
+      if (pathname.startsWith('/api/mcp/clients/')) return true;
+      if (pathname.startsWith('/api/space/linked-folders')) return true;
+    }
+    return false;
+  };
+
+  const isDemoBlockedHubMutation = (method: string, pathname: string): boolean => {
+    if (method === 'POST' && pathname === '/api/system/bootstrap/install-wsl') return true;
+    if (method === 'POST' && pathname === '/api/system/bootstrap/install-apple-container') return true;
+    if (method === 'POST' && /^\/api\/mcp\/clients\/[^/]+\/(?:install|open)$/.test(pathname)) {
+      return true;
+    }
+    if (method === 'DELETE' && /^\/api\/mcp\/clients\/[^/]+$/.test(pathname)) return true;
+    if (
+      (method === 'POST' && pathname === '/api/users') ||
+      (method === 'POST' && /^\/api\/users\/[^/]+\/rotate-token$/.test(pathname)) ||
+      ((method === 'PATCH' || method === 'DELETE') && /^\/api\/users\/[^/]+$/.test(pathname))
+    ) {
+      return true;
+    }
+    return false;
+  };
 
   const handleHttpRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     // Portless-style `<name|port>.hi0.localhost:<hubPort>` requests bypass Hub control APIs
@@ -2801,17 +2331,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (!demoMode) {
       const portlessTarget = parsePortlessHost(req.headers.host);
       if (portlessTarget) {
-        if (mcpPresent && portlessTarget.directPort === null) {
-          let portlessUrl: URL | null = null;
-          try {
-            portlessUrl = new URL(req.url ?? '/', `http://${req.headers.host}`);
-          } catch {
-            portlessUrl = null;
-          }
-          if (portlessUrl && (await mcpPresent.handlePortlessHttp(req, res, portlessUrl, portlessTarget.label))) {
-            return;
-          }
-        }
         await devPortProxy.handlePortlessHttp(req, res, portlessTarget);
         return;
       }
@@ -2819,32 +2338,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
     if (!isAllowedHost(req.headers.host, extraAllowedHosts)) {
       sendJson(res, 403, { ok: false, error: 'Forbidden host or origin' });
-      return;
-    }
-
-    let preUrl: URL | null = null;
-    try {
-      preUrl = new URL(req.url ?? '/', `http://${host}:${port}`);
-    } catch {
-      preUrl = null;
-    }
-    if (
-      preUrl &&
-      (preUrl.pathname === '/api/mcp-app-proxy/health' ||
-        preUrl.pathname === '/api/mcp-app-proxy/reveal' ||
-        preUrl.pathname === '/api/mcp-app-proxy/open-desktop' ||
-        preUrl.pathname === '/api/mcp-app-proxy/wake' ||
-        preUrl.pathname === '/api/mcp-app-proxy/sleep' ||
-        preUrl.pathname.startsWith('/api/mcp-app-proxy/frame/'))
-    ) {
-      if (!mcpPresent) {
-        sendJson(res, 404, {
-          ok: false,
-          error: 'Studio Apps are disabled in this build (set HI0_ENABLE_STUDIO_APPS=1 to enable).',
-        });
-        return;
-      }
-      await mcpPresent.handleHttpProxyRequest(req, res, preUrl);
       return;
     }
 
@@ -2876,11 +2369,194 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
-    // Controlled read-only Space HTML preview route (`/api/space-preview/<token>/<relPath>`).
-    // Evaluated BEFORE all other `/api/*` routes so raw path-traversal attempts starting with
-    // `/api/space-preview/` are immediately rejected with 403 rather than falling through.
-    if (workspacePreview.handleHttp(req, res, url)) {
+    // Legacy same-origin workspace previews are permanently retired in favor of the
+    // dedicated loopback preview origin (`http://127.0.0.1:<previewPort>/preview/<token>/...`).
+    const rawReqTarget = req.url ?? '';
+    if (
+      url.pathname.startsWith(LEGACY_SPACE_PREVIEW_ROUTE_PREFIX) ||
+      rawReqTarget.startsWith(LEGACY_SPACE_PREVIEW_ROUTE_PREFIX)
+    ) {
+      sendJson(res, 410, {
+        ok: false,
+        code: 'MOVED_TO_DEDICATED_PREVIEW_ORIGIN',
+        error: 'Workspace previews are served on the dedicated preview origin.',
+      });
       return;
+    }
+
+    // Native shell / browser one-time session handoff (`GET /?sessionToken=<token>`):
+    // verifies token in constant time, issues an `HttpOnly; SameSite=Strict` cookie,
+    // and 302-redirects to the clean URL with `sessionToken` stripped from history/Referer.
+    if (
+      (req.method === 'GET' || req.method === 'HEAD') &&
+      !url.pathname.startsWith('/api/') &&
+      url.searchParams.has('sessionToken')
+    ) {
+      const provided = url.searchParams.get('sessionToken')?.trim() ?? '';
+      if (!timingSafeTokenMatch(sessionToken, provided)) {
+        res.writeHead(403, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Referrer-Policy': 'no-referrer',
+        });
+        res.end(JSON.stringify({ ok: false, code: 'INVALID_SESSION_TOKEN', error: 'Invalid session token' }));
+        return;
+      }
+      const cleanUrl = new URL(url.toString());
+      cleanUrl.searchParams.delete('sessionToken');
+      const redirectLocation = `${cleanUrl.pathname}${cleanUrl.search}`;
+      res.writeHead(302, {
+        Location: redirectLocation || '/',
+        'Set-Cookie': buildSessionSetCookieHeader(),
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer',
+      });
+      res.end();
+      return;
+    }
+
+    // Explicit cookie exchange endpoint for programmatic clients / consoles
+    if (req.method === 'POST' && url.pathname === '/api/auth/session') {
+      const body = (await readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
+      const bodyToken = typeof body.token === 'string' ? body.token.trim() : '';
+      const valid = hasValidHubSession(req) || timingSafeTokenMatch(sessionToken, bodyToken);
+      if (!valid) {
+        sendJson(res, 401, { ok: false, code: 'INVALID_SESSION_TOKEN', error: 'Invalid session token' });
+        return;
+      }
+      const payload = JSON.stringify({ ok: true });
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': Buffer.byteLength(payload),
+        'Set-Cookie': buildSessionSetCookieHeader(),
+        'Cache-Control': 'no-store',
+      });
+      res.end(payload);
+      return;
+    }
+
+    // Public unauthenticated readiness/health probes (zero secrets)
+    if (req.method === 'GET' && url.pathname === '/api/health') {
+      sendJson(res, 200, {
+        ok: true,
+        authRequired: true,
+        appVersion: process.env.HI0_APP_VERSION || '0.3.0',
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/status') {
+      const hostPlatform = getHostPlatform();
+      const defaultRuntime: VmRuntimeKind =
+        hostPlatform === 'win32' ? 'wsl2' : hostPlatform === 'darwin' ? 'apple-container' : 'docker';
+      const vm = options.vm
+        ? await options.vm.status()
+        : {
+            runtime: defaultRuntime,
+            vmName: 'hi0-computer',
+            image: 'hi0-runtime:v1',
+            guestArch: getDefaultGuestArch(),
+            vmRunning: false,
+            waylandReady: false,
+            firewallActive: false,
+            blockedCidrs: [],
+            workspaceDir: '',
+            apps: [],
+          };
+      if (options.bootstrap && options.vm) {
+        options.bootstrap.reconcileVmStatus?.(vm);
+      }
+      const hbEnabled = hostBrowserRoutes.isEnabled();
+      const hbStatus = hostBrowserInstance?.getStatus() ?? null;
+      const hbUnavailableReason = hbEnabled
+        ? hbStatus?.unavailableReason
+        : hostBrowserRoutes.getUnavailableReason();
+      sendJson(res, 200, {
+        ok: true,
+        authRequired: true,
+        appVersion: process.env.HI0_APP_VERSION || '0.3.0',
+        spaceInitialized: Boolean(currentSpaceState.initialized),
+        hostPlatform,
+        hostArch: process.arch,
+        demoMode,
+        ...(demoExpiresAt ? { demoExpiresAt } : {}),
+        ...(demoMcpUrl ? { demoMcpUrl } : {}),
+        ...(demoSessionId ? { demoSessionId } : {}),
+        previewOrigin: workspacePreview.getOrigin(),
+        browserNewTabUrl: workspacePreview.getNewTabUrl(),
+        hostBrowser: {
+          available: hbEnabled,
+          running: hbEnabled && Boolean(hbStatus?.running),
+          ...(hbUnavailableReason ? { unavailableReason: hbUnavailableReason } : {}),
+        },
+        control: arbiter.getSnapshot(),
+        waitingExternalTakeover: hasWaitingExternalTakeover(),
+        vm,
+        ...(options.bootstrap ? { bootstrap: options.bootstrap.getSnapshot() } : {}),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/demo/ping') {
+      sendJson(res, 200, { ok: true, demoMode });
+      return;
+    }
+
+    // Streamable HTTP `/mcp` and unified REST `/api/mcp/call` enforce per-client Bearer token
+    // or trusted Hub session auth inside `mcpHttpRoutes`.
+    if (await mcpHttpRoutes.handleRequest(req, res, url)) {
+      return;
+    }
+
+    // Hub Session Auth gate for ALL remaining `/api/*` endpoints
+    const hubAuth = authenticateHubRequest(req, url);
+    if (url.pathname.startsWith('/api/')) {
+      if (isStdioBridgeMcpRoute(url.pathname)) {
+        const bearerToken = extractBearerToken(req, url);
+        const tokenUser = bearerToken ? osUsers.resolveByToken(bearerToken) : null;
+        const hasMcpBridgeAuth =
+          hubAuth?.kind === 'session' || Boolean(tokenUser && tokenUser.enabled) || demoMode;
+        if (!hasMcpBridgeAuth) {
+          sendJson(res, 401, {
+            ok: false,
+            code: 'AUTH_REQUIRED',
+            error: 'Valid agent Bearer token or Hub session authentication required',
+          });
+          return;
+        }
+      } else {
+        if (!hubAuth) {
+          sendJson(res, 401, {
+            ok: false,
+            code: 'AUTH_REQUIRED',
+            error: 'Hub session authentication required',
+          });
+          return;
+        }
+        const methodUpper = (req.method ?? 'GET').toUpperCase();
+        if (hubAuth.kind === 'viewer') {
+          if (!hubAuth.canControl && methodUpper !== 'GET' && methodUpper !== 'HEAD') {
+            sendJson(res, 403, {
+              ok: false,
+              code: 'FORBIDDEN',
+              error: 'Read-only MCP viewer cannot perform mutating operations',
+            });
+            return;
+          }
+          if (isHostAdminOnlyRoute(methodUpper, url.pathname)) {
+            sendJson(res, 403, {
+              ok: false,
+              code: 'SESSION_AUTH_REQUIRED',
+              error: 'Full Hub session authentication is required for host administration',
+            });
+            return;
+          }
+        }
+      }
+      if (demoMode && isDemoBlockedHubMutation((req.method ?? 'GET').toUpperCase(), url.pathname)) {
+        sendDemoModeLocked(res);
+        return;
+      }
     }
 
     if (req.method === 'POST' && url.pathname === '/api/windows/state') {
@@ -2913,50 +2589,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
     if (req.method === 'GET' && url.pathname === '/api/windows/state') {
       sendJson(res, 200, { ok: true, windows: liveWindows });
-      return;
-    }
-
-    if (req.method === 'GET' && url.pathname === '/api/status') {
-      const hostPlatform = getHostPlatform();
-      const defaultRuntime: VmRuntimeKind =
-        hostPlatform === 'win32' ? 'wsl2' : hostPlatform === 'darwin' ? 'apple-container' : 'docker';
-      const vm = options.vm
-        ? await options.vm.status()
-        : {
-            runtime: defaultRuntime,
-            vmName: 'hi0-computer',
-            image: 'hi0-runtime:v1',
-            guestArch: getDefaultGuestArch(),
-            vmRunning: false,
-            waylandReady: false,
-            firewallActive: false,
-            blockedCidrs: [],
-            workspaceDir: '',
-            apps: [],
-          };
-      if (options.bootstrap && options.vm) {
-        options.bootstrap.reconcileVmStatus?.(vm);
-      }
-      sendJson(res, 200, {
-        ok: true,
-        appVersion: process.env.HI0_APP_VERSION || '0.3.0',
-        spaceInitialized: Boolean(currentSpaceState.initialized),
-        hostPlatform,
-        hostArch: process.arch,
-        demoMode,
-        ...(demoExpiresAt ? { demoExpiresAt } : {}),
-        ...(demoMcpUrl ? { demoMcpUrl } : {}),
-        ...(demoSessionId ? { demoSessionId } : {}),
-        control: arbiter.getSnapshot(),
-        waitingExternalTakeover: hasWaitingExternalTakeover(),
-        vm,
-        ...(options.bootstrap ? { bootstrap: options.bootstrap.getSnapshot() } : {}),
-      });
-      return;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/demo/ping') {
-      sendJson(res, 200, { ok: true, demoMode });
       return;
     }
 
@@ -3172,6 +2804,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/browser/favicon') {
+      // P2 #14: Respect active network egress policy before making outbound favicon requests
+      const activeEgress = systemPreferences.network;
+      if (activeEgress.mode === 'none') {
+        res.writeHead(204, { 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
       const host = (url.searchParams.get('host') ?? '').trim().toLowerCase();
       if (
         !host ||
@@ -3180,6 +2819,14 @@ export async function createHubServer(options: HubServerOptions = {}) {
         host === 'localhost'
       ) {
         res.writeHead(404);
+        res.end();
+        return;
+      }
+      if (
+        activeEgress.mode === 'allowlist' &&
+        !matchesAllowedDomain(host, activeEgress.allowedDomains)
+      ) {
+        res.writeHead(204, { 'Cache-Control': 'no-store' });
         res.end();
         return;
       }
@@ -3256,10 +2903,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
           return;
         }
         hostBrowserRoutes.getRuntimeBridge().markWaylandActive();
-        if (app === 'canvas' || app === 'draw-guess' || app === 'webapp-draw-guess') {
-          syncWorkspaceLocaleFileForCanvas();
-        }
-        const result = await options.vm.launchApp(app, args);
+        const rawResult = await options.vm.launchApp(app, args);
+        const result = await routeLocalServiceToHostBrowser(
+          rawResult as unknown as Record<string, unknown>,
+        );
         sendJson(res, result.ok ? 200 : 400, result);
       } catch (err) {
         sendJson(res, 500, { ok: false, error: (err as Error).message });
@@ -3321,7 +2968,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/mcp/tools') {
-      sendJson(res, 200, { ok: true, mode: mcpToolMode, tools: activeMcpToolDefinitions });
+      sendJson(res, 200, { ok: true, mode: 'code', tools: activeMcpToolDefinitions });
       return;
     }
 
@@ -3329,9 +2976,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const vmSt = options.vm ? await options.vm.status().catch(() => null) : null;
       const catalog = buildMcpResourcesCatalog({
         apps: vmSt?.apps ?? [],
-        appResourceDescriptors: buildMcpAppResourceDescriptors(getMcpAppHttpOrigin(), {
-          enableStudioApps: studioAppsEnabled,
-        }),
+        appResourceDescriptors: buildMcpAppResourceDescriptors(getMcpAppHttpOrigin()),
       });
       sendJson(res, 200, {
         ok: true,
@@ -3345,9 +2990,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const body = (await readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
       const uri = typeof body.uri === 'string' ? body.uri.trim() : '';
       if (isMcpAppUiResourceUri(uri)) {
-        const appRes = readHi0McpAppResourceByUri(uri, getMcpAppHttpOrigin(), {
-          enableStudioApps: studioAppsEnabled,
-        });
+        const appRes = readHi0McpAppResourceByUri(uri, getMcpAppHttpOrigin());
         const caller =
           typeof req.headers['x-hi0-user'] === 'string' ? req.headers['x-hi0-user'].trim() : 'stdio';
         console.log(`[hi0-mcp] resources/read uri=${uri} client=${caller || 'stdio'} ok=${Boolean(appRes)}`);
@@ -3554,7 +3197,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
         (typeof req.headers['x-hi0-user'] === 'string' ? req.headers['x-hi0-user'].trim() : '') ||
         (typeof body.client === 'string' && body.client.trim()) ||
         '';
-      const callerUser = tokenUser ?? (rawIdentity ? osUsers.resolveExisting(rawIdentity) : null);
+      const callerUser =
+        tokenUser ??
+        (hubAuth?.kind === 'session' && rawIdentity ? osUsers.resolveExisting(rawIdentity) : null);
       if (!callerUser || !callerUser.enabled) {
         sendJson(res, 403, { ok: false, error: 'Registered enabled agent identity is required to attach session roots' });
         return;
@@ -3682,7 +3327,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         stdioCommand: process.execPath,
         stdioArgs: [stdioScript],
         toolCount: activeMcpToolDefinitions.length,
-        mcpToolMode,
+        mcpToolMode: 'code',
         resourceCount: resourceCatalog.resources.length,
         promptCount: listUnifiedMcpPrompts().length,
         controlState: arbiter.getSnapshot().state,
@@ -3721,9 +3366,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
         return;
       }
       try {
-        const registry = getHostMcpRegistry();
-        const installed = registry.install(clientId as HostMcpClientId);
         const user = osUsers.resolveOrCreate(clientId, 'mcp-host');
+        const registry = getHostMcpRegistry();
+        const installed = registry.install(clientId as HostMcpClientId, { token: user.token });
         let skillsInstalled: string[] = [];
         try {
           const skillRes = installHi0Skill({
@@ -3800,12 +3445,16 @@ export async function createHubServer(options: HubServerOptions = {}) {
         sendJson(res, 200, {
           ok: true,
           opened: openedApp,
-          ...(openedApp ? {} : { message: '请手动打开对应客户端以重载 MCP 配置' }),
+          ...(openedApp ? {} : { message: 'Please open the client application manually to reload MCP configuration' }),
         });
         return;
       }
       if (process.platform !== 'darwin') {
-        sendJson(res, 200, { ok: true, opened: null, message: '请手动打开对应客户端以重载 MCP 配置' });
+        sendJson(res, 200, {
+          ok: true,
+          opened: null,
+          message: 'Please open the client application manually to reload MCP configuration',
+        });
         return;
       }
       let openedApp: string | null = null;
@@ -3851,9 +3500,15 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const hubBase = `http://${host}:${actualPort ?? port}`;
       try {
         const pingStart = Date.now();
+        const pingHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (user?.token) {
+          pingHeaders.Authorization = `Bearer ${user.token}`;
+        } else {
+          pingHeaders['X-Hi0-Session-Token'] = sessionToken;
+        }
         const pingRes = await fetch(`${hubBase}/mcp?user=${encodeURIComponent(rawId)}`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: pingHeaders,
           body: JSON.stringify({ jsonrpc: '2.0', id: 'hi0-test', method: 'ping', params: {} }),
           signal: AbortSignal.timeout(3000),
         });
@@ -3881,10 +3536,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
           ? {}
           : {
               error: !userReady
-                ? '系统用户尚未创建或已禁用'
+                ? 'Agent user is not created or has been disabled'
                 : !configWritten
-                  ? '尚未写入客户端 MCP 配置'
-                  : '本地 MCP 服务暂不可达',
+                  ? 'Client MCP configuration has not been written yet'
+                  : 'Local MCP server is unreachable',
             }),
       });
       return;
@@ -4139,10 +3794,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
-    if (await mcpHttpRoutes.handleRequest(req, res, url)) {
-      return;
-    }
-
     if (req.method === 'GET' && url.pathname === '/api/activity') {
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
       const snap = arbiter.getSnapshot();
@@ -4189,7 +3840,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         sendJson(res, 400, { ok: false, error: 'Missing path parameter' });
         return;
       }
-      const removed = declaredStudios.remove(targetPath) || declaredOutputs.remove(targetPath);
+      const removed = declaredOutputs.remove(targetPath);
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
       const updatedOutputs = listOutputsWithOwners(wsRoot);
       if (removed) {
@@ -4203,59 +3854,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
         });
       }
       sendJson(res, 200, { ok: true, removed, recentOutputs: updatedOutputs });
-      return;
-    }
-
-    // Issue a scoped Quick Look frame URL for a persisted Studio App (waking sleeping backends automatically)
-    if (req.method === 'POST' && url.pathname === '/api/space/studios/open') {
-      if (!mcpPresent) {
-        sendJson(res, 404, {
-          ok: false,
-          error: 'Studio Apps are disabled in this build (set HI0_ENABLE_STUDIO_APPS=1 to enable).',
-        });
-        return;
-      }
-      let body: Record<string, unknown>;
-      try {
-        body = await readJsonBody(req);
-      } catch (err) {
-        sendJson(res, 400, { ok: false, error: (err as Error).message });
-        return;
-      }
-      const lookup =
-        (typeof body.studioId === 'string' && body.studioId.trim()) ||
-        (typeof body.path === 'string' && body.path.trim()) ||
-        '';
-      if (!lookup) {
-        sendJson(res, 400, { ok: false, error: 'Missing studioId or path' });
-        return;
-      }
-      const rec = declaredStudios.findByPathOrId(lookup);
-      if (!rec) {
-        sendJson(res, 404, { ok: false, error: 'Studio deliverable not found in space' });
-        return;
-      }
-      const opened = await mcpPresent.openStudioForConsole({
-        port: rec.port,
-        entryPath: rec.entryPath,
-        healthPath: rec.healthPath,
-        ...(rec.scriptPath ? { scriptPath: rec.scriptPath } : {}),
-        userId: rec.ownerUserId || 'space-console',
-      });
-      sendJson(res, opened.ok ? 200 : opened.status || 502, {
-        ok: opened.ok,
-        studioId: rec.studioId,
-        title: rec.title,
-        ...(rec.subtitle ? { subtitle: rec.subtitle } : {}),
-        frameUrl: opened.frameUrl,
-        token: opened.token,
-        port: opened.port,
-        canWake: opened.canWake,
-        woke: opened.woke,
-        ...(rec.revealRelPath ? { revealPath: rec.revealRelPath } : {}),
-        ...(rec.previewRelPath ? { previewPath: rec.previewRelPath } : {}),
-        ...(opened.error ? { error: opened.error } : {}),
-      });
       return;
     }
 
@@ -4315,280 +3913,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
-    if (req.method === 'POST' && url.pathname === '/api/mcp/call') {
-      try {
-        const body = await readJsonBody(req);
-        const toolName = String(body.tool ?? '');
-        const input =
-          body.input && typeof body.input === 'object' && !Array.isArray(body.input)
-            ? (body.input as Record<string, unknown>)
-            : {};
-        const clientHeader =
-          typeof req.headers['x-hi0-client'] === 'string'
-            ? req.headers['x-hi0-client'].trim()
-            : typeof body.client === 'string'
-              ? body.client.trim()
-              : undefined;
-        const userHeader =
-          typeof req.headers['x-hi0-user'] === 'string'
-            ? req.headers['x-hi0-user'].trim()
-            : typeof body.userId === 'string'
-              ? body.userId.trim()
-              : undefined;
-
-        const bearerToken = extractBearerToken(req, url);
-        const sessionHeader =
-          typeof req.headers['mcp-session-id'] === 'string'
-            ? req.headers['mcp-session-id'].trim()
-            : typeof body.sessionId === 'string'
-              ? body.sessionId.trim()
-              : undefined;
-
-        const resolveMcpCallAuthorizedUser = (): {
-          user?: OsUser;
-          trustedInternalAdmin?: boolean;
-          errorMessage?: string;
-        } => {
-          const rawToken = bearerToken?.trim() || '';
-          if (rawToken) {
-            const tokenUser = osUsers.resolveByToken(rawToken);
-            if (!tokenUser) {
-              return { errorMessage: 'Invalid or revoked Hi0 user token.' };
-            }
-            if (!tokenUser.enabled) {
-              return { errorMessage: `Agent user "${tokenUser.displayName}" is disabled in Hi0.` };
-            }
-            return { user: tokenUser };
-          }
-
-          const rawIdentity = (userHeader || clientHeader || '').trim();
-          if (rawIdentity) {
-            const resolved = demoMode
-              ? osUsers.resolveOrCreate(rawIdentity, 'mcp-host')
-              : osUsers.resolveExisting(rawIdentity);
-            if (!resolved || !resolved.enabled) {
-              return {
-                errorMessage: resolved
-                  ? `Agent user "${resolved.displayName}" is disabled in Hi0.`
-                  : `Agent user "${rawIdentity}" is not registered in Hi0. Complete human-confirmed connection setup in Hi0 first.`,
-              };
-            }
-            return { user: resolved };
-          }
-
-          if (sessionHeader) {
-            const mappedUserId =
-              mcpSessionUserIds.get(sessionHeader) ??
-              hostFsRelay.listSessions().find((s) => s.sessionId === sessionHeader)?.userId;
-            if (mappedUserId) {
-              const sessionUser = osUsers.get(mappedUserId);
-              if (sessionUser && sessionUser.enabled) {
-                return { user: sessionUser };
-              }
-              return { errorMessage: 'Session user is disabled or no longer registered in Hi0.' };
-            }
-          }
-
-          if (demoMode) {
-            const demoUser = osUsers.resolveOrCreate('preview-agent', 'mcp-host');
-            if (demoUser && demoUser.enabled) {
-              return { user: demoUser };
-            }
-            return { errorMessage: 'Unauthorized Hi0 MCP caller.' };
-          }
-
-          const hasConfiguredAgents = osUsers.list().some((u) => u.role === 'agent');
-          if (!hasConfiguredAgents) {
-            const adminUser = osUsers.get('admin');
-            if (adminUser && adminUser.enabled) {
-              return { user: adminUser, trustedInternalAdmin: true };
-            }
-          }
-
-          return {
-            errorMessage:
-              'Explicit agent authentication (Bearer token or registered X-Hi0-User / X-Hi0-Client) is required once agent users are configured.',
-          };
-        };
-
-        const sendMcpCallForbidden = (message: string) => {
-          const snap = arbiter.getSnapshot();
-          const errObj = { ok: false, error: { code: 'ACTION_BLOCKED' as const, message } };
-          sendJson(res, 403, {
-            ok: false,
-            epoch: snap.epoch,
-            controlState: snap.state,
-            error: errObj.error,
-            disposition: { delivery: 'not_delivered' as const, retry: 'safe' as const },
-            mcpAppResult: {
-              isError: true,
-              content: [{ type: 'text', text: JSON.stringify(errObj) }],
-              structuredContent: { ok: false, error: message },
-            },
-          });
-        };
-
-        const auth = resolveMcpCallAuthorizedUser();
-        if (!auth.user) {
-          sendMcpCallForbidden(auth.errorMessage ?? 'Unauthorized Hi0 MCP caller.');
-          return;
-        }
-        const authorizedUser = auth.user;
-
-        const rawMcpAppsHeader =
-          typeof req.headers['x-hi0-mcp-apps'] === 'string'
-            ? req.headers['x-hi0-mcp-apps'].trim().toLowerCase()
-            : '';
-        const mcpAppHostProfile: McpAppHostProfile =
-          rawMcpAppsHeader === 'antigravity' || rawMcpAppsHeader === '1'
-            ? 'antigravity'
-            : rawMcpAppsHeader === 'openai'
-              ? 'openai'
-              : rawMcpAppsHeader === 'inline'
-                ? 'inline'
-                : 'none';
-
-        const isSpecialMcpAppOrPresentCall =
-          isHi0McpAppHiddenTool(toolName) ||
-          toolName === HI0_MCP_PRESENT_TOOL_NAME ||
-          toolName === HI0_MCP_PRESENT_RPC_TOOL_NAME ||
-          (supportsLiveViewerEntrypoint(mcpAppHostProfile) && isLiveViewerEntrypointCall(toolName, input));
-
-        if (isSpecialMcpAppOrPresentCall) {
-          const rbac = checkMcpToolRbac(osUsers, authorizedUser, toolName, input);
-          if (!rbac.allowed) {
-            sendMcpCallForbidden(rbac.reason ?? 'Permission denied');
-            return;
-          }
-        }
-
-        if (isHi0McpAppHiddenTool(toolName)) {
-          const hiddenRes = await mcpAppLive.handleHiddenToolCall(toolName, input, {
-            sessionKey: sessionHeader || authorizedUser.id,
-            userId: authorizedUser.id,
-          });
-          sendJson(res, 200, { ok: !hiddenRes.isError, mcpAppResult: hiddenRes });
-          return;
-        }
-
-        if (
-          toolName === HI0_MCP_PRESENT_TOOL_NAME ||
-          toolName === HI0_MCP_PRESENT_RPC_TOOL_NAME
-        ) {
-          if (!mcpPresent) {
-            const snap = arbiter.getSnapshot();
-            const message =
-              'Studio Apps are disabled in this build (set HI0_ENABLE_STUDIO_APPS=1 to enable).';
-            const errObj = { ok: false, error: { code: 'ACTION_BLOCKED' as const, message } };
-            sendJson(res, 400, {
-              ok: false,
-              epoch: snap.epoch,
-              controlState: snap.state,
-              error: errObj.error,
-              disposition: { delivery: 'not_delivered' as const, retry: 'safe' as const },
-              mcpAppResult: {
-                isError: true,
-                content: [{ type: 'text', text: JSON.stringify(errObj) }],
-                structuredContent: { ok: false, error: message },
-              },
-            });
-            return;
-          }
-        }
-
-        if (toolName === HI0_MCP_PRESENT_TOOL_NAME && mcpPresent) {
-          const startedAt = Date.now();
-          const sessionKey = sessionHeader || authorizedUser.id;
-          const presentRes = await mcpPresent.handlePresentToolCall(input, {
-            sessionKey,
-            userId: authorizedUser.id,
-            resourceUri: HI0_MCP_PRESENT_RESOURCE_URI,
-          });
-          const elapsedMs = Date.now() - startedAt;
-          const sc = presentRes.structuredContent as {
-            kind?: string;
-            title?: string;
-            hasApp?: boolean;
-            error?: string;
-          };
-          const callerName = clientHeader || authorizedUser.displayName || authorizedUser.id;
-          console.log(
-            `[hi0-mcp] hi0_present client=${callerName} user=${authorizedUser.id} profile=${mcpAppHostProfile} ok=${!presentRes.isError} kind=${sc?.kind ?? 'unknown'} hasApp=${Boolean(sc?.hasApp)} elapsedMs=${elapsedMs}`,
-          );
-          recordPresentActivity({
-            client: callerName,
-            userId: authorizedUser.id,
-            sessionId: sessionHeader,
-            args: input,
-            ok: !presentRes.isError,
-            elapsedMs,
-            ...(presentRes.isError && typeof sc?.error === 'string' ? { errorMessage: sc.error } : {}),
-            ...(typeof sc?.title === 'string'
-              ? { resultPreview: `${sc.hasApp ? 'Studio' : 'Card'} · ${sc.title}` }
-              : {}),
-          });
-          sendJson(res, 200, { ok: !presentRes.isError, mcpAppResult: presentRes });
-          return;
-        }
-
-        if (toolName === HI0_MCP_PRESENT_RPC_TOOL_NAME && mcpPresent) {
-          const rpcRes = await mcpPresent.handlePresentRpcToolCall(input, {
-            userId: authorizedUser.id,
-            sessionKey: sessionHeader || authorizedUser.id,
-          });
-          sendJson(res, 200, { ok: !rpcRes.isError, mcpAppResult: rpcRes });
-          return;
-        }
-
-        if (supportsLiveViewerEntrypoint(mcpAppHostProfile) && isLiveViewerEntrypointCall(toolName, input)) {
-          const launchRes = await mcpAppLive.handleEntrypointLaunch({
-            sessionKey: sessionHeader || authorizedUser.id,
-            userId: authorizedUser.id,
-          });
-          sendJson(res, 200, { ok: !launchRes.isError, mcpAppResult: launchRes });
-          return;
-        }
-
-        if (!ALL_MCP_TOOL_NAMES.includes(toolName as McpToolName)) {
-          const snap = arbiter.getSnapshot();
-          sendJson(res, 400, {
-            ok: false,
-            epoch: snap.epoch,
-            controlState: snap.state,
-            error: { code: 'ACTION_BLOCKED', message: `Unknown MCP tool: ${toolName}` },
-            disposition: { delivery: 'not_delivered', retry: 'safe' },
-          });
-          return;
-        }
-        const tool = toolName as McpToolName;
-        const result = await runMcpTool(tool, input, {
-          client: clientHeader || authorizedUser.id,
-          userId: authorizedUser.id,
-          token: bearerToken,
-          sessionId: sessionHeader,
-          trustedInternalAdmin: Boolean(auth.trustedInternalAdmin),
-        });
-        if (isHi0McpAppViewToolForHost(toolName, mcpAppHostProfile)) {
-          sendJson(res, 200, {
-            ...result,
-            _meta: {
-              ui: { resourceUri: HI0_MCP_APP_RESOURCE_URI },
-              'ui/resourceUri': HI0_MCP_APP_RESOURCE_URI,
-              'hi0/viewer': mcpAppLive.buildViewerMeta(
-                sessionHeader || authorizedUser.id,
-                authorizedUser.id,
-              ),
-            },
-          });
-          return;
-        }
-        sendJson(res, 200, result);
-      } catch (err) {
-        sendJson(res, 500, { ok: false, error: (err as Error).message });
-      }
-      return;
-    }
-
     if (await credentialProxyRoutes.handleRequest(req, res, url)) {
       return;
     }
@@ -4601,74 +3925,29 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
-    if (
-      url.pathname.startsWith('/api/agent/') &&
-      url.pathname !== '/api/agent/stage' &&
-      url.pathname !== '/api/agent/stage/focus' &&
-      url.pathname !== '/api/agent/window-preview.png' &&
-      url.pathname !== '/api/agent/handoff/resume'
-    ) {
-      if (demoMode && url.pathname.startsWith('/api/agent/vault')) {
-        sendDemoModeLocked(res);
-        return;
-      }
-      if (url.pathname.startsWith('/api/agent/vault')) {
-        sendJson(res, 410, {
-          ok: false,
-          error:
-            'Hi0 does not store or custody passwords by design. Use human_takeover for interactive sign-in.',
-        });
-        return;
-      }
-      sendJson(res, 404, { ok: false, error: 'Built-in agent has been removed from Hi0 Computer.' });
-      return;
-    }
-
     if (req.method === 'POST' && url.pathname === '/api/agent/handoff/resume') {
       try {
         const body = await readJsonBody(req);
         const note = typeof body.note === 'string' ? body.note : undefined;
-        const requestedMode = body.mode === 'external_ready' ? 'external_ready' : 'builtin_resumed';
         const snap = arbiter.getSnapshot();
-        if (requestedMode === 'external_ready') {
-          const clientId = snap.controllerClientId ?? getLastHumanClientId();
-          if (hasWaitingExternalTakeover()) {
-            const { clipboardCleared } = await performHumanHandback(clientId, true, note);
-            sendJson(res, 200, {
-              ok: true,
-              mode: 'external_resumed',
-              clipboardCleared,
-              control: arbiter.getSnapshot(),
-            });
-          } else {
-            const clipboardCleared = await wipeGuestClipboard();
-            if (snap.state === 'AWAITING_HUMAN' || (snap.state === 'HUMAN_TAKEOVER' && snap.locked)) {
-              arbiter.takeover(clientId, { locked: false });
-              broadcastControlEvent(makeStateEvent());
-            }
-            sendJson(res, 200, {
-              ok: true,
-              mode: 'external_ready',
-              clipboardCleared,
-              control: arbiter.getSnapshot(),
-            });
-          }
+        const clientId = snap.controllerClientId ?? getLastHumanClientId();
+        if (hasWaitingExternalTakeover()) {
+          const { clipboardCleared } = await performHumanHandback(clientId, true, note);
+          sendJson(res, 200, {
+            ok: true,
+            mode: 'external_resumed',
+            clipboardCleared,
+            control: arbiter.getSnapshot(),
+          });
         } else {
           const clipboardCleared = await wipeGuestClipboard();
-          if (snap.state === 'HUMAN_TAKEOVER' || snap.state === 'AWAITING_HUMAN') {
-            const clientId = snap.controllerClientId ?? getLastHumanClientId();
-            arbiter.handback(clientId, { clearClipboard: true });
-            if (shadow) {
-              void shadow.ensureConnected().catch(() => null);
-            }
+          if (snap.state === 'AWAITING_HUMAN' || (snap.state === 'HUMAN_TAKEOVER' && snap.locked)) {
+            arbiter.takeover(clientId, { locked: false });
             broadcastControlEvent(makeStateEvent());
-          }
-          if (hasWaitingExternalTakeover()) {
-            resolveHandbackWaiters({ handedBack: true, note, clipboardCleared });
           }
           sendJson(res, 200, {
             ok: true,
-            mode: 'builtin_resumed',
+            mode: 'external_ready',
             clipboardCleared,
             control: arbiter.getSnapshot(),
           });
@@ -4916,6 +4195,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
     });
   });
 
+  const controlSocketReadOnly = new WeakMap<WebSocket, boolean>();
+  const displaySocketReadOnly = new WeakMap<WebSocket, boolean>();
+
   controlWss.on('connection', (ws) => {
     ws.on('error', () => {
       controlClients.delete(ws);
@@ -4927,6 +4209,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
     ws.send(JSON.stringify(initialControlState));
 
     ws.on('message', async (raw) => {
+      if (controlSocketReadOnly.get(ws)) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'error',
+              message: 'Read-only viewer cannot send desktop control commands.',
+            }),
+          );
+        }
+        return;
+      }
       try {
         const parsed = HubClientCommandSchema.parse(JSON.parse(raw.toString('utf8')));
         if (parsed.type === 'control.takeover') {
@@ -4983,15 +4276,18 @@ export async function createHubServer(options: HubServerOptions = {}) {
       clientWs.close(1008, 'Malformed display WebSocket URL');
       return;
     }
-    const clientId = reqUrl.searchParams.get('clientId') ?? 'local-console';
-    if (clientId === SHADOW_CLIENT_ID) {
+    const rawClientId = reqUrl.searchParams.get('clientId') ?? 'local-console';
+    if (rawClientId === SHADOW_CLIENT_ID) {
       const providedShadowToken = reqUrl.searchParams.get('shadowToken');
       if (!isValidShadowAuthToken(providedShadowToken)) {
         clientWs.close(1008, 'Unauthorized shadow viewer clientId');
         return;
       }
     }
-    displayMux.attachViewer(clientWs, clientId);
+    const effectiveClientId = displaySocketReadOnly.get(clientWs)
+      ? `readonly-viewer:${rawClientId}`
+      : rawClientId;
+    displayMux.attachViewer(clientWs, effectiveClientId);
   });
 
   httpServer.on('upgrade', (req, socket, head) => {
@@ -5002,24 +4298,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (!demoMode) {
       const portlessTarget = parsePortlessHost(req.headers.host);
       if (portlessTarget) {
-        if (mcpPresent && portlessTarget.directPort === null) {
-          let portlessWsUrl: URL | null = null;
-          try {
-            portlessWsUrl = new URL(req.url ?? '/', `http://${req.headers.host}`);
-          } catch {
-            portlessWsUrl = null;
-          }
-          if (portlessWsUrl) {
-            void mcpPresent
-              .handlePortlessWsUpgrade(req, socket, head, portlessWsUrl, portlessTarget.label)
-              .then((handled) => {
-                if (!handled) {
-                  void devPortProxy.handlePortlessUpgrade(req, socket, head, portlessTarget);
-                }
-              });
-            return;
-          }
-        }
         void devPortProxy.handlePortlessUpgrade(req, socket, head, portlessTarget);
         return;
       }
@@ -5044,6 +4322,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
 
     if (url.pathname === '/ws/mcp-viewer') {
+      if (!isAllowedMcpViewerOrigin(req.headers.origin, actualPort ?? port, extraAllowedOrigins)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       const grant = mcpViewerGrants.validate(url.searchParams.get('token'));
       if (!grant) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
@@ -5056,28 +4339,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
-    if (url.pathname.startsWith('/api/mcp-app-proxy/frame/')) {
-      if (!mcpPresent) {
-        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
-        socket.destroy();
-        return;
-      }
-      void mcpPresent
-        .handleWsUpgrade(req, socket, head, url)
-        .then((handled) => {
-          if (!handled && !socket.destroyed) {
-            socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
-            socket.destroy();
-          }
-        })
-        .catch(() => {
-          if (!socket.destroyed) {
-            socket.destroy();
-          }
-        });
-      return;
-    }
-
     if (!isAllowedOrigin(req.headers.origin, actualPort ?? port, extraAllowedOrigins)) {
       console.error(
         `[hi0-hub] WS upgrade rejected 403 host=${String(req.headers.host)} origin=${String(req.headers.origin)}`,
@@ -5086,10 +4347,28 @@ export async function createHubServer(options: HubServerOptions = {}) {
       socket.destroy();
       return;
     }
+
+    const isAuthorizedShadowDisplay =
+      url.pathname === '/ws/display' &&
+      url.searchParams.get('clientId') === SHADOW_CLIENT_ID &&
+      isValidShadowAuthToken(url.searchParams.get('shadowToken'));
+    const wsAuth = isAuthorizedShadowDisplay
+      ? ({ kind: 'session', canControl: true } as const)
+      : authenticateHubRequest(req, url);
+    if (!wsAuth) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const isReadOnlyViewer = wsAuth.kind === 'viewer' && !wsAuth.canControl;
+
     if (url.pathname === '/ws/control') {
       console.log(`[hi0-hub] WS upgrade /ws/control origin=${String(req.headers.origin)}`);
       const isMcpConsole = url.searchParams.get('clientId') === 'mcp-console';
       controlWss.handleUpgrade(req, socket, head, (ws) => {
+        if (isReadOnlyViewer) {
+          controlSocketReadOnly.set(ws, true);
+        }
         if (isMcpConsole) {
           activeMcpConsoleSockets.add(ws);
           const detachMcpConsole = () => {
@@ -5105,6 +4384,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (url.pathname === '/ws/display') {
       console.log(`[hi0-hub] WS upgrade /ws/display origin=${String(req.headers.origin)}`);
       displayWss.handleUpgrade(req, socket, head, (ws) => {
+        if (isReadOnlyViewer) {
+          displaySocketReadOnly.set(ws, true);
+        }
         displayWss.emit('connection', ws, req);
       });
       return;
@@ -5119,7 +4401,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (url.pathname === '/ws/host-browser') {
       console.log(`[hi0-hub] WS upgrade /ws/host-browser origin=${String(req.headers.origin)}`);
       hostBrowserWss.handleUpgrade(req, socket, head, (ws) => {
-        hostBrowserRoutes.attachWebSocket(ws, url);
+        hostBrowserRoutes.attachWebSocket(ws, url, { readOnly: isReadOnlyViewer });
       });
       return;
     }
@@ -5133,6 +4415,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   const addr = httpServer.address();
   actualPort = typeof addr === 'object' && addr ? addr.port : port;
+
+  const previewInfo = await workspacePreview.start();
 
   if (shadow) {
     // Route ShadowCompositor through DisplayMux with per-process secret token so external clients cannot spoof __hi0_shadow__.
@@ -5169,11 +4453,15 @@ export async function createHubServer(options: HubServerOptions = {}) {
     host,
     port: actualPort,
     url: `http://${host}:${actualPort}`,
+    sessionToken,
+    previewPort: previewInfo.port,
+    previewOrigin: previewInfo.origin,
     arbiter,
     requestHumanHandoff,
     async close() {
       egressRefresher.stop();
       await hostBrowserRoutes.close();
+      await workspacePreview.close();
       await credentialProxy?.stop();
       await egressProxy?.stop();
       demoDirector?.stop();
@@ -5182,7 +4470,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
       controlCoordinator.dispose();
       cancelAllPendingFolderLinkRequests('Hub server closing', false);
       shellRuns.dispose();
-      mcpPresent?.dispose();
       mcpRuntime.close();
       await devPortProxy.close();
       await dockerRelay.stop();

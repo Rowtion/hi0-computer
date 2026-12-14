@@ -96,6 +96,8 @@ interface FrameToolPayload {
 
 const elShell = document.getElementById('live-shell') as HTMLDivElement;
 const elHubOfflineLabel = document.getElementById('hub-offline-label') as HTMLSpanElement;
+const elHubOfflineHint = document.getElementById('hub-offline-hint') as HTMLParagraphElement | null;
+const elHubOfflineRetry = document.getElementById('hub-offline-retry') as HTMLButtonElement | null;
 const elConsoleFrame = document.getElementById('console-frame') as HTMLIFrameElement;
 const elDot = document.getElementById('status-dot') as HTMLSpanElement;
 const elStatusLabel = document.getElementById('status-label') as HTMLSpanElement;
@@ -229,8 +231,14 @@ function scheduleHubOfflineRetry(): void {
   }, 2_000);
 }
 
-function setHubOffline(offline: boolean): void {
+function syncOfflineCopy(): void {
   elHubOfflineLabel.textContent = lt('hubNotRunning');
+  if (elHubOfflineHint) elHubOfflineHint.textContent = lt('hubOfflineHint');
+  if (elHubOfflineRetry) elHubOfflineRetry.textContent = lt('retry');
+}
+
+function setHubOffline(offline: boolean): void {
+  syncOfflineCopy();
   if (hubOffline === offline) {
     if (offline && hubOfflineRetryTimer === null) {
       scheduleHubOfflineRetry();
@@ -251,6 +259,48 @@ function setHubOffline(offline: boolean): void {
     scheduleHubOfflineRetry();
   } else {
     stopHubOfflineRetry();
+  }
+}
+
+elHubOfflineRetry?.addEventListener('click', () => {
+  stopHubOfflineRetry();
+  embedState = 'idle';
+  embedRetryCount = 0;
+  void refreshViewerGrant(true).then((ok) => {
+    if (!ok && hubOffline) {
+      scheduleHubOfflineRetry();
+    }
+  });
+});
+
+function degradeEmbedToCanvasFallback(grant: ViewerGrantMeta): void {
+  clearEmbedTimer();
+  embedState = 'failed';
+  embedFailedAt = Date.now();
+  elShell.classList.remove('is-embed-loading', 'is-embedded');
+  elConsoleFrame.removeAttribute('src');
+  setHubOffline(false);
+  if (transportMode === 'idle') {
+    connectWebSocket(grant);
+  }
+}
+
+async function isHubStatusReachable(httpBase: string): Promise<boolean> {
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 1_500);
+    try {
+      const res = await fetch(`${httpBase}/api/status`, {
+        method: 'GET',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      return res.ok;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  } catch {
+    return false;
   }
 }
 
@@ -324,12 +374,26 @@ function mountEmbeddedSpaceConsole(grant: ViewerGrantMeta, forceRetry = false): 
       embeddedOrigin = '';
       void refreshViewerGrant(true).then((refreshed) => {
         if (!refreshed && embedState !== 'ready') {
-          setHubOffline(true);
+          void isHubStatusReachable(cleanHttp).then((reachable) => {
+            if (embedState === 'ready') return;
+            if (reachable) {
+              degradeEmbedToCanvasFallback(currentGrant ?? grant);
+            } else {
+              setHubOffline(true);
+            }
+          });
         }
       });
       return;
     }
-    setHubOffline(true);
+    void isHubStatusReachable(cleanHttp).then((reachable) => {
+      if (embedState === 'ready') return;
+      if (reachable) {
+        degradeEmbedToCanvasFallback(currentGrant ?? grant);
+      } else {
+        setHubOffline(true);
+      }
+    });
   }, 6_000);
   return true;
 }
@@ -416,11 +480,12 @@ const LIVE_I18N = {
     confirmNeeded: '需要人工确认',
     readyFull: 'Hi0 Computer · 就绪',
     hubNotRunning: 'Hi0 Computer 未启动',
+    hubOfflineHint: '请启动桌面端的 Hi0 Computer 应用，或点击重试重新连接。',
+    retry: '重试',
     idleHint: '应用窗口运行后将在此实时直播，也可随时手动启动',
     idleOfflineHint: '等待隔离桌面容器就绪',
     quickBrowser: '浏览器',
     quickTerminal: '终端',
-    quickFiles: '文件',
     launchingApp: '正在启动…',
     openInBrowser: '在浏览器中打开 Hi0',
     pinnedHint: '（已固定 — 点击恢复自动跟随）',
@@ -440,11 +505,12 @@ const LIVE_I18N = {
     confirmNeeded: 'Human confirmation needed',
     readyFull: 'Hi0 Computer · Ready',
     hubNotRunning: 'Hi0 Computer is not running',
+    hubOfflineHint: 'Open the Hi0 Computer desktop app or click Retry to reconnect.',
+    retry: 'Retry',
     idleHint: 'Live desktop streams here when GUI apps run, or open one below',
     idleOfflineHint: 'Waiting for isolated desktop runtime',
     quickBrowser: 'Browser',
     quickTerminal: 'Terminal',
-    quickFiles: 'Files',
     launchingApp: 'Launching…',
     openInBrowser: 'Open Hi0 in browser',
     pinnedHint: ' (pinned — click to auto-follow)',
@@ -479,7 +545,7 @@ function applyHostContext(hostCtx: McpUiHostContext | undefined): void {
   if (typeof hostCtx.locale === 'string' && hostCtx.locale.trim()) {
     hostLocale = hostCtx.locale.trim();
     document.documentElement.lang = resolveUiLocale();
-    elHubOfflineLabel.textContent = lt('hubNotRunning');
+    syncOfflineCopy();
   }
   if (hostCtx.theme) {
     hostThemeDriven = true;
@@ -792,7 +858,6 @@ function renderHeadlessStage(): void {
     const labels: Record<string, string> = {
       chromium: lt('quickBrowser'),
       foot: lt('quickTerminal'),
-      nautilus: lt('quickFiles'),
     };
     for (const btn of elQuickButtons) {
       const appId = btn.dataset.quickApp || '';

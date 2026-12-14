@@ -38,10 +38,12 @@ test('HI0_DEMO_MODE locks quotas, host mounts, reset, and capability mutations w
     assert.equal(status.demoMcpUrl, 'https://demo.example.com/mcp/pv_test?token=tok_123');
     assert.equal(status.demoSessionId, 'pv_test');
 
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+
     // Language change is allowed in demo mode
     const langRes = await fetch(`${hub.url}/api/system/preferences`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ language: 'en' }),
     });
     assert.equal(langRes.status, 200);
@@ -49,7 +51,7 @@ test('HI0_DEMO_MODE locks quotas, host mounts, reset, and capability mutations w
     // Resource quota mutation is blocked
     const quotaRes = await fetch(`${hub.url}/api/system/preferences`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ resourceQuota: { cpuCores: 16, memoryGb: 32 } }),
     });
     assert.equal(quotaRes.status, 403);
@@ -67,13 +69,20 @@ test('HI0_DEMO_MODE locks quotas, host mounts, reset, and capability mutations w
       { method: 'POST', path: '/api/capabilities/uninstall', body: { id: 'office' } },
       { method: 'POST', path: '/api/system/open-external', body: { url: 'https://chatgpt.com' } },
       { method: 'POST', path: '/api/store/install', body: { itemId: 'blender' } },
-      { method: 'GET', path: '/api/agent/vault/items' },
+      { method: 'DELETE', path: '/api/store/app', body: { appId: 'gimp' } },
+      { method: 'POST', path: '/api/mcp/clients/claude-code/install' },
+      { method: 'POST', path: '/api/mcp/clients/claude-code/open' },
+      { method: 'DELETE', path: '/api/mcp/clients/claude-code' },
+      { method: 'POST', path: '/api/users', body: { id: 'demo-user' } },
+      { method: 'POST', path: '/api/wallpaper', body: { dataUrl: 'data:image/png;base64,iVBORw0KGgo=' } },
+      { method: 'POST', path: '/api/system/bootstrap/install-wsl' },
+      { method: 'POST', path: '/api/system/bootstrap/install-apple-container' },
     ];
 
     for (const ep of blockedEndpoints) {
       const res = await fetch(`${hub.url}${ep.path}`, {
         method: ep.method,
-        headers: ep.body ? { 'Content-Type': 'application/json' } : undefined,
+        headers: ep.body ? { 'Content-Type': 'application/json', ...authHeaders } : authHeaders,
         body: ep.body ? JSON.stringify(ep.body) : undefined,
       });
       assert.equal(res.status, 403, `${ep.method} ${ep.path} should return 403`);
@@ -119,7 +128,7 @@ test('HI0_DEMO_MODE locks quotas, host mounts, reset, and capability mutations w
       }),
     });
     assert.equal(mcpInit2Res.status, 200);
-    const usersRes = await fetch(`${hub.url}/api/users`);
+    const usersRes = await fetch(`${hub.url}/api/users`, { headers: authHeaders });
     const usersData = (await usersRes.json()) as {
       ok: boolean;
       users: Array<{ id: string; role: string; lastSeenAt: number | null }>;

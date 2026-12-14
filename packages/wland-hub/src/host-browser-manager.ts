@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, realpathSync, type Stats } from 'node:fs';
+import { lstatSync, mkdirSync, type Stats } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import WebSocket, { type RawData } from 'ws';
 import type { HostEgressProxy } from './egress-proxy.js';
@@ -9,7 +9,7 @@ import {
   type HostBrowserKind,
   type LaunchedHostBrowser,
 } from './host-browser-launcher.js';
-import { isPathEqualOrInside } from './platform.js';
+import { isPathEqualOrInside, realpathCanonical } from './platform.js';
 import type {
   CdpBatchCommand,
   CdpBatchResult,
@@ -34,11 +34,16 @@ export const HOST_BROWSER_BLOCKED_FETCH_PATTERNS: ReadonlyArray<{ urlPattern: st
   { urlPattern: 'view-source:*' },
 ];
 
-const BLOCKED_EXTERNAL_CDP_METHODS = new Set([
+export const BLOCKED_EXTERNAL_CDP_METHODS = new Set([
   'Fetch.disable',
   'Fetch.enable',
   'Browser.setDownloadBehavior',
   'Page.setDownloadBehavior',
+  'Target.createBrowserContext',
+  'Target.setAutoAttach',
+  'Target.exposeDevToolsProtocol',
+  'DOM.setFileInputFiles',
+  'Page.setInterceptFileChooserDialog',
 ]);
 
 const FORBIDDEN_INTERNAL_TARGET_PREFIXES = [
@@ -115,7 +120,7 @@ export function validateHostBrowserCdpCommand(
   if (!cleanMethod) {
     return { ok: false, error: 'CDP method must not be empty' };
   }
-  if (BLOCKED_EXTERNAL_CDP_METHODS.has(cleanMethod)) {
+  if (BLOCKED_EXTERNAL_CDP_METHODS.has(cleanMethod) || cleanMethod.startsWith('Browser.')) {
     return {
       ok: false,
       error: `CDP method ${cleanMethod} is blocked by Host GPU Browser security policy`,
@@ -257,8 +262,11 @@ export function validateHostBrowserNavigationUrl(
   }
   if (isLoopbackOrLocalHostname(parsed.hostname)) {
     // Reject obfuscated integer/hex/octal/short IPv4 host forms (e.g. 2130706433, 0x7f000001, 127.1)
-    // before consulting the narrow loopback preview allowlist.
-    if (!/^http:\/\/127\.0\.0\.1:\d+\//i.test(trimmed) || !options?.isAllowedLoopbackUrl?.(parsed)) {
+    // before consulting the narrow loopback preview / container dev-port allowlist.
+    const isExplicitLoopbackOrDevPort =
+      /^http:\/\/127\.0\.0\.1:\d+\//i.test(trimmed) ||
+      /^http:\/\/\d{1,5}\.hi0\.localhost:\d+(?:\/|$)/i.test(trimmed);
+    if (!isExplicitLoopbackOrDevPort || !options?.isAllowedLoopbackUrl?.(parsed)) {
       return {
         ok: false,
         error: `Direct navigation to local/loopback host (${parsed.hostname}) is blocked by Host GPU Browser security policy`,
@@ -296,10 +304,17 @@ export interface HostBrowserViewport {
 
 export type HostBrowserActiveSurface = 'host-browser' | 'wayland' | null;
 
+export type HostBrowserUnavailableReason =
+  | 'no_host_browser'
+  | 'demo_mode'
+  | 'disabled'
+  | 'launch_failed';
+
 export interface HostBrowserStatus {
   ok: true;
   backend: 'host-cdp';
   available: boolean;
+  unavailableReason?: HostBrowserUnavailableReason;
   running: boolean;
   activeTabId: string | null;
   tabCount: number;
@@ -432,10 +447,6 @@ export type HostBrowserInputEvent =
       autoRepeat?: boolean;
       isKeypad?: boolean;
     };
-
-function realpathCanonical(p: string): string {
-  return typeof realpathSync.native === 'function' ? realpathSync.native(p) : realpathSync(p);
-}
 
 /**
  * Resolve and validate a Host GPU Browser `downloadsDir` against `spaceDir` (defaulting to
@@ -617,6 +628,10 @@ export interface HostBrowserManagerOptions {
   extraLaunchArgs?: readonly string[];
   /** Optional narrow allowlist predicate for controlled loopback Space HTML previews. */
   isAllowedLoopbackUrl?: (url: URL) => boolean;
+  /** Optional provider returning a theme-aware New Tab URL on the dedicated preview origin. */
+  defaultNewTabUrl?: () => string | null;
+  /** Initial prefers-color-scheme synced to Host Browser sessions via CDP Emulation.setEmulatedMedia. */
+  initialColorScheme?: 'light' | 'dark';
   launchImpl?: typeof launchHostBrowser;
 }
 
@@ -714,6 +729,9 @@ export class HostBrowserManager {
   private readonly commandTimeoutMs: number;
   private readonly extraLaunchArgs?: readonly string[];
   private readonly isAllowedLoopbackUrl?: (url: URL) => boolean;
+  private readonly defaultNewTabUrlFn?: () => string | null;
+  private colorScheme: 'light' | 'dark' | null = null;
+  private lastLaunchFailed = false;
   private readonly launchImpl: typeof launchHostBrowser;
 
   private viewport: HostBrowserViewport;
@@ -762,6 +780,8 @@ export class HostBrowserManager {
     this.commandTimeoutMs = Math.max(1_000, Math.min(60_000, options.commandTimeoutMs ?? 15_000));
     this.extraLaunchArgs = options.extraLaunchArgs;
     this.isAllowedLoopbackUrl = options.isAllowedLoopbackUrl;
+    this.defaultNewTabUrlFn = options.defaultNewTabUrl;
+    this.colorScheme = options.initialColorScheme ?? null;
     this.launchImpl = options.launchImpl ?? launchHostBrowser;
     this.viewport = {
       width: clampViewportDimension(options.viewport?.width ?? 1280, 100, 4096, 1280),
@@ -828,13 +848,36 @@ export class HostBrowserManager {
     await this.applyDownloadBehavior();
   }
 
+  async setColorScheme(theme: 'light' | 'dark'): Promise<void> {
+    this.colorScheme = theme;
+    if (!this.isRunning()) return;
+    const sessions = Array.from(this.targetToSession.values());
+    await Promise.allSettled(
+      sessions.map((sid) =>
+        this.sendRaw(
+          'Emulation.setEmulatedMedia',
+          { features: [{ name: 'prefers-color-scheme', value: theme }] },
+          sid,
+          5_000,
+        ),
+      ),
+    );
+  }
+
   getStatus(): HostBrowserStatus {
     const bin = this.resolveBinary();
     const running = this.isRunning();
+    const unavailableReason: HostBrowserUnavailableReason | undefined =
+      bin === null
+        ? 'no_host_browser'
+        : this.lastLaunchFailed && !running
+          ? 'launch_failed'
+          : undefined;
     return {
       ok: true,
       backend: 'host-cdp',
       available: bin !== null,
+      ...(unavailableReason ? { unavailableReason } : {}),
       running,
       activeTabId: running ? this.activeTabId : null,
       tabCount: running ? this.tabs.size : 0,
@@ -1502,7 +1545,7 @@ export class HostBrowserManager {
           sessionId,
         ).catch(() => undefined);
 
-        // Layer 4: Align viewport metrics immediately
+        // Layer 4: Align viewport metrics & preferred color scheme immediately
         await this.sendRaw(
           'Emulation.setDeviceMetricsOverride',
           {
@@ -1513,6 +1556,14 @@ export class HostBrowserManager {
           },
           sessionId,
         ).catch(() => undefined);
+        if (this.colorScheme) {
+          await this.sendRaw(
+            'Emulation.setEmulatedMedia',
+            { features: [{ name: 'prefers-color-scheme', value: this.colorScheme }] },
+            sessionId,
+            5_000,
+          ).catch(() => undefined);
+        }
       }
     } finally {
       if (waitingForDebugger) {
@@ -1809,10 +1860,26 @@ export class HostBrowserManager {
         };
       }
       targetUrl = checked.url;
+    } else {
+      const defaultCandidate = this.defaultNewTabUrlFn?.()?.trim() || '';
+      if (defaultCandidate) {
+        const checkedDefault = validateHostBrowserNavigationUrl(defaultCandidate, {
+          isAllowedLoopbackUrl: this.isAllowedLoopbackUrl,
+        });
+        if (checkedDefault.ok) {
+          targetUrl = checkedDefault.url;
+        }
+      }
     }
 
     const wasRunning = this.isRunning();
-    await this.ensureStarted();
+    try {
+      await this.ensureStarted();
+      this.lastLaunchFailed = false;
+    } catch (err) {
+      this.lastLaunchFailed = true;
+      throw err;
+    }
 
     // If this call just lazy-started the browser with its single fresh about:blank tab,
     // reuse that initial tab instead of spawning a redundant blank tab.

@@ -23,7 +23,9 @@ test('hub /api/status and /ws/control enforce state transitions and epoch bump',
     assert.equal(body.control.state, 'AGENT_CONTROL');
     assert.equal(body.control.epoch, 0);
 
-    const ws = new WebSocket(`${hub.url.replace('http', 'ws')}/ws/control`);
+    const ws = new WebSocket(
+      `${hub.url.replace('http', 'ws')}/ws/control?sessionToken=${encodeURIComponent(hub.sessionToken)}`,
+    );
     const events: Array<{ type: string; state: string; epoch: number }> = [];
     await new Promise<void>((resolve, reject) => {
       ws.on('message', (data) => {
@@ -53,7 +55,8 @@ test('hub persists, serves, and deletes custom wallpapers', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'hi0-wallpaper-'));
   const hub = await createHubServer({ port: 0, wallpaperDir: tmp });
   try {
-    const emptyRes = await fetch(`${hub.url}/api/wallpaper`);
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const emptyRes = await fetch(`${hub.url}/api/wallpaper`, { headers: authHeaders });
     assert.equal(emptyRes.status, 200);
     const emptyBody = (await emptyRes.json()) as { ok: boolean; hasCustom: boolean; url: string | null };
     assert.equal(emptyBody.ok, true);
@@ -63,7 +66,7 @@ test('hub persists, serves, and deletes custom wallpapers', async () => {
     const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
     const uploadRes = await fetch(`${hub.url}/api/wallpaper`, {
       method: 'POST',
-      headers: { 'Content-Type': 'image/png' },
+      headers: { 'Content-Type': 'image/png', ...authHeaders },
       body: pngBytes,
     });
     assert.equal(uploadRes.status, 200);
@@ -72,24 +75,26 @@ test('hub persists, serves, and deletes custom wallpapers', async () => {
     assert.equal(uploadBody.hasCustom, true);
     assert.ok(uploadBody.url.startsWith('/api/wallpaper/current?v='));
 
-    const statusRes = await fetch(`${hub.url}/api/wallpaper`);
+    const statusRes = await fetch(`${hub.url}/api/wallpaper`, { headers: authHeaders });
     const statusBody = (await statusRes.json()) as { hasCustom: boolean; url: string };
     assert.equal(statusBody.hasCustom, true);
     assert.equal(statusBody.url, uploadBody.url);
 
-    const imgRes = await fetch(`${hub.url}${uploadBody.url}`);
+    const imgRes = await fetch(`${hub.url}${uploadBody.url}`, { headers: authHeaders });
     assert.equal(imgRes.status, 200);
     assert.equal(imgRes.headers.get('content-type'), 'image/png');
+    assert.equal(imgRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(imgRes.headers.get('content-security-policy') ?? '', /default-src 'none'; sandbox/);
     const fetched = Buffer.from(await imgRes.arrayBuffer());
     assert.deepEqual(fetched, pngBytes);
 
-    const delRes = await fetch(`${hub.url}/api/wallpaper`, { method: 'DELETE' });
+    const delRes = await fetch(`${hub.url}/api/wallpaper`, { method: 'DELETE', headers: authHeaders });
     assert.equal(delRes.status, 200);
     const delBody = (await delRes.json()) as { hasCustom: boolean; url: string | null };
     assert.equal(delBody.hasCustom, false);
     assert.equal(delBody.url, null);
 
-    const missingImg = await fetch(`${hub.url}/api/wallpaper/current`);
+    const missingImg = await fetch(`${hub.url}/api/wallpaper/current`, { headers: authHeaders });
     assert.equal(missingImg.status, 404);
   } finally {
     await hub.close();
@@ -109,7 +114,8 @@ test('hub /api/mcp/tools and /api/mcp/call enforce HUMAN_IN_CONTROL, STALE_EPOCH
     initialControllerClientId: 'local-console',
   });
   try {
-    const toolsRes = await fetch(`${hub.url}/api/mcp/tools`);
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const toolsRes = await fetch(`${hub.url}/api/mcp/tools`, { headers: authHeaders });
     assert.equal(toolsRes.status, 200);
     const toolsBody = (await toolsRes.json()) as { ok: boolean; mode?: string; tools: Array<{ name: string }> };
     assert.equal(toolsBody.mode, 'code');
@@ -120,7 +126,7 @@ test('hub /api/mcp/tools and /api/mcp/call enforce HUMAN_IN_CONTROL, STALE_EPOCH
 
     const blockedRes = await fetch(`${hub.url}/api/mcp/call`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ tool: 'workspace_files', input: { action: 'list' } }),
     });
     const blocked = (await blockedRes.json()) as { ok: boolean; error?: { code: string } };
@@ -131,7 +137,7 @@ test('hub /api/mcp/tools and /api/mcp/call enforce HUMAN_IN_CONTROL, STALE_EPOCH
 
     const readRes = await fetch(`${hub.url}/api/mcp/call`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ tool: 'workspace_files', input: { action: 'read', path: 'out/hello.txt' } }),
     });
     const readBody = (await readRes.json()) as {
@@ -145,7 +151,7 @@ test('hub /api/mcp/tools and /api/mcp/call enforce HUMAN_IN_CONTROL, STALE_EPOCH
 
     const staleRes = await fetch(`${hub.url}/api/mcp/call`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ tool: 'ui_act', input: { action: 'click', ref: '@e0:s1:n1' } }),
     });
     const staleBody = (await staleRes.json()) as { ok: boolean; error?: { code: string } };
@@ -154,7 +160,7 @@ test('hub /api/mcp/tools and /api/mcp/call enforce HUMAN_IN_CONTROL, STALE_EPOCH
 
     const takeoverRes = await fetch(`${hub.url}/api/mcp/call`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         tool: 'human_takeover',
         input: { kind: 'login', reason: 'Need login', waitForHandback: false },
@@ -224,8 +230,11 @@ test('hub /mcp Streamable HTTP, /api/mcp/connect-info, and /ws/activity stream c
     vm: stubVm,
   });
 
+  const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
   const activityEvents: Array<Record<string, unknown>> = [];
-  const ws = new WebSocket(`${hub.url.replace('http', 'ws')}/ws/activity`);
+  const ws = new WebSocket(
+    `${hub.url.replace('http', 'ws')}/ws/activity?sessionToken=${encodeURIComponent(hub.sessionToken)}`,
+  );
   await new Promise<void>((resolveReady, rejectReady) => {
     ws.on('message', (raw) => {
       const ev = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
@@ -236,7 +245,7 @@ test('hub /mcp Streamable HTTP, /api/mcp/connect-info, and /ws/activity stream c
   });
 
   try {
-    const infoRes = await fetch(`${hub.url}/api/mcp/connect-info`);
+    const infoRes = await fetch(`${hub.url}/api/mcp/connect-info`, { headers: authHeaders });
     assert.equal(infoRes.status, 200);
     const infoBody = (await infoRes.json()) as { ok: boolean; httpUrl: string; toolCount: number; mcpToolMode?: string };
     assert.equal(infoBody.ok, true);
@@ -244,7 +253,7 @@ test('hub /mcp Streamable HTTP, /api/mcp/connect-info, and /ws/activity stream c
     assert.equal(infoBody.mcpToolMode, 'code');
     assert.equal(infoBody.toolCount, 4);
 
-    // Unregistered external MCP agent must be rejected with 403
+    // Tokenless external MCP agent must be rejected with 401 (D6)
     const unregRes = await fetch(`${hub.url}/mcp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -255,18 +264,21 @@ test('hub /mcp Streamable HTTP, /api/mcp/connect-info, and /ws/activity stream c
         params: { protocolVersion: '2024-11-05', clientInfo: { name: 'unregistered-bot' } },
       }),
     });
-    assert.equal(unregRes.status, 403);
+    assert.equal(unregRes.status, 401);
 
     // Human registers claude-code before connecting
-    await fetch(`${hub.url}/api/users`, {
+    const userRes = await fetch(`${hub.url}/api/users`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ id: 'claude-code', displayName: 'Claude Code' }),
     });
+    const userJson = (await userRes.json()) as { token?: string };
+    assert.ok(userJson.token);
+    const mcpAuth = { Authorization: `Bearer ${userJson.token}` };
 
     const initRes = await fetch(`${hub.url}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...mcpAuth },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 1,
@@ -280,7 +292,7 @@ test('hub /mcp Streamable HTTP, /api/mcp/connect-info, and /ws/activity stream c
 
     const blockedRes = await fetch(`${hub.url}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessionId! },
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessionId!, ...mcpAuth },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 2,
@@ -295,7 +307,7 @@ test('hub /mcp Streamable HTTP, /api/mcp/connect-info, and /ws/activity stream c
 
     const okRes = await fetch(`${hub.url}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessionId! },
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessionId!, ...mcpAuth },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 3,
@@ -328,7 +340,7 @@ test('hub /mcp Streamable HTTP, /api/mcp/connect-info, and /ws/activity stream c
     assert.equal(doneEv.entry?.client, 'claude-code');
     assert.ok(doneEv.entry?.workspaceDiff?.includes('/workspace/out/result.csv'));
 
-    const actRes = await fetch(`${hub.url}/api/activity`);
+    const actRes = await fetch(`${hub.url}/api/activity`, { headers: authHeaders });
     const actBody = (await actRes.json()) as {
       ok: boolean;
       entries: unknown[];
@@ -594,10 +606,11 @@ test('blocking human_takeover waits for human handback, wipes guest clipboard, a
   });
 
   try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     // 1. Start blocking human_takeover in background
     const takeoverPromise = fetch(`${hub.url}/api/mcp/call`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         tool: 'human_takeover',
         input: { kind: 'login', reason: 'Sign in to GitHub', timeoutSeconds: 5 },
@@ -621,7 +634,7 @@ test('blocking human_takeover waits for human handback, wipes guest clipboard, a
     // 2. Human clicks "Done, Hand Back" in HandoffBanner -> POST /api/agent/handoff/resume
     const resumeRes = await fetch(`${hub.url}/api/agent/handoff/resume`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ mode: 'external_ready', note: 'Logged in' }),
     });
     const resumeBody = (await resumeRes.json()) as {
@@ -646,7 +659,7 @@ test('blocking human_takeover waits for human handback, wipes guest clipboard, a
     // 4. Short timeout returns still_waiting cleanly, then action="wait" blocks until /api/control/handback
     const timeoutRes = await fetch(`${hub.url}/api/mcp/call`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         tool: 'human_takeover',
         input: { kind: '2fa', reason: 'Enter 2FA code', timeoutSeconds: 0.08 },
@@ -659,7 +672,7 @@ test('blocking human_takeover waits for human handback, wipes guest clipboard, a
 
     const waitPromise = fetch(`${hub.url}/api/mcp/call`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         tool: 'human_takeover',
         input: { action: 'wait', reason: 'Enter 2FA code', timeoutSeconds: 5 },
@@ -667,7 +680,10 @@ test('blocking human_takeover waits for human handback, wipes guest clipboard, a
     }).then((r) => r.json() as Promise<{ ok: boolean; data?: Record<string, unknown> }>);
 
     await new Promise((r) => setTimeout(r, 40));
-    const handbackRes = await fetch(`${hub.url}/api/control/handback`, { method: 'POST' });
+    const handbackRes = await fetch(`${hub.url}/api/control/handback`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
     const handbackBody = (await handbackRes.json()) as { ok: boolean; clipboardCleared?: boolean };
     assert.equal(handbackBody.ok, true);
     assert.equal(handbackBody.clipboardCleared, true);
@@ -688,7 +704,10 @@ test('PUT /api/wallpaper/state persists shared wallpaper across standalone and p
   const baseDir = mkdtempSync(join(tmpdir(), 'hi0-wp-sync-'));
   const hub = await createHubServer({ port: 0, baseDataDir: baseDir, wallpaperDir: join(baseDir, 'wp') });
   try {
-    const ws = new WebSocket(`${hub.url.replace(/^http/, 'ws')}/ws/control?clientId=mcp-console`);
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const ws = new WebSocket(
+      `${hub.url.replace(/^http/, 'ws')}/ws/control?clientId=mcp-console&sessionToken=${encodeURIComponent(hub.sessionToken)}`,
+    );
     await new Promise<void>((resolve, reject) => {
       ws.once('open', () => resolve());
       ws.once('error', reject);
@@ -707,7 +726,7 @@ test('PUT /api/wallpaper/state persists shared wallpaper across standalone and p
 
     const putRes = await fetch(`${hub.url}/api/wallpaper/state`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         selection: { kind: 'random' },
         activePhoto: { id: '29', author: 'Go Wild', src: 'V0_3rY28m0E', w: 4000, h: 2670 },
@@ -726,7 +745,7 @@ test('PUT /api/wallpaper/state persists shared wallpaper across standalone and p
     assert.equal(ev.type, 'wallpaper.changed');
     assert.equal((ev.state as { activePhoto?: { id?: string } })?.activePhoto?.id, '29');
 
-    const getRes = await fetch(`${hub.url}/api/wallpaper`);
+    const getRes = await fetch(`${hub.url}/api/wallpaper`, { headers: authHeaders });
     const getBody = (await getRes.json()) as {
       ok: boolean;
       state?: { selection?: { kind?: string }; activePhoto?: { id?: string } };

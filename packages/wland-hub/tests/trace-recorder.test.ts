@@ -189,9 +189,10 @@ test('Hub serves in-memory live execution stream without writing .hi0/traces to 
   });
 
   try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     await fetch(`${hub.url}/api/mcp/call`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         tool: 'shell_exec',
         input: { command: 'echo Bearer superSecretToken1234567890' },
@@ -199,14 +200,14 @@ test('Hub serves in-memory live execution stream without writing .hi0/traces to 
     });
     await fetch(`${hub.url}/api/mcp/call`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         tool: 'workspace_files',
         input: { action: 'write', path: 'out/hello.txt', content: 'hi' },
       }),
     });
 
-    const liveRes = await fetch(`${hub.url}/api/traces/live`);
+    const liveRes = await fetch(`${hub.url}/api/traces/live`, { headers: authHeaders });
     assert.equal(liveRes.status, 200);
     const liveBody = (await liveRes.json()) as {
       ok: boolean;
@@ -221,7 +222,9 @@ test('Hub serves in-memory live execution stream without writing .hi0/traces to 
 
     // Player & export endpoints are removed
     const traceId = liveBody.hierarchies[0].traceId;
-    const playerRes = await fetch(`${hub.url}/api/traces/${encodeURIComponent(traceId)}/player`);
+    const playerRes = await fetch(`${hub.url}/api/traces/${encodeURIComponent(traceId)}/player`, {
+      headers: authHeaders,
+    });
     assert.equal(playerRes.status, 404);
   } finally {
     await hub.close();
@@ -253,11 +256,12 @@ test('VisualTraceRecorder buckets concurrent external MCP sessions separately by
   });
 
   try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     // Register both external agent users (matching human-confirmed setup)
     for (const u of ['claude-code', 'cursor']) {
       await fetch(`${hub.url}/api/users`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ id: u, displayName: u }),
       });
     }
@@ -269,6 +273,7 @@ test('VisualTraceRecorder buckets concurrent external MCP sessions separately by
         'Content-Type': 'application/json',
         'X-Hi0-Client': 'claude-code',
         'Mcp-Session-Id': 'stdio_claude_1',
+        ...authHeaders,
       },
       body: JSON.stringify({ tool: 'shell_exec', input: { command: 'echo claude-1' } }),
     });
@@ -278,6 +283,7 @@ test('VisualTraceRecorder buckets concurrent external MCP sessions separately by
         'Content-Type': 'application/json',
         'X-Hi0-Client': 'cursor',
         'Mcp-Session-Id': 'stdio_cursor_2',
+        ...authHeaders,
       },
       body: JSON.stringify({ tool: 'shell_exec', input: { command: 'echo cursor-1' } }),
     });
@@ -287,11 +293,12 @@ test('VisualTraceRecorder buckets concurrent external MCP sessions separately by
         'Content-Type': 'application/json',
         'X-Hi0-Client': 'claude-code',
         'Mcp-Session-Id': 'stdio_claude_1',
+        ...authHeaders,
       },
       body: JSON.stringify({ tool: 'shell_exec', input: { command: 'echo claude-2' } }),
     });
 
-    const listRes = await fetch(`${hub.url}/api/traces`);
+    const listRes = await fetch(`${hub.url}/api/traces`, { headers: authHeaders });
     const listBody = (await listRes.json()) as {
       ok: boolean;
       activeTraceIds: Record<string, string>;
@@ -311,10 +318,10 @@ test('VisualTraceRecorder buckets concurrent external MCP sessions separately by
     // Splitting only claude's session leaves cursor's bucket active untouched
     await fetch(`${hub.url}/api/traces/new`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ sessionId: 'stdio_claude_1' }),
     });
-    const afterSplit = (await (await fetch(`${hub.url}/api/traces`)).json()) as {
+    const afterSplit = (await (await fetch(`${hub.url}/api/traces`, { headers: authHeaders })).json()) as {
       activeTraceIds: Record<string, string>;
     };
     assert.equal(afterSplit.activeTraceIds['stdio_claude_1'], undefined);
@@ -518,10 +525,11 @@ test('External MCP JSON declare protocol pins Session/Turn across idle gaps, sep
   });
 
   try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     for (const u of ['cursor', 'claude-code', 'lazy-agent']) {
       await fetch(`${hub.url}/api/users`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ id: u, displayName: u }),
       });
     }
@@ -538,6 +546,7 @@ test('External MCP JSON declare protocol pins Session/Turn across idle gaps, sep
           'Content-Type': 'application/json',
           'X-Hi0-Client': client,
           'Mcp-Session-Id': mcpSessionId,
+          ...authHeaders,
         },
         body: JSON.stringify({ tool, input }),
       });
@@ -640,12 +649,18 @@ test('External MCP JSON declare protocol pins Session/Turn across idle gaps, sep
     const lazyTraceId = (lazy2.data?.traceSession as { sessionId: string }).sessionId;
 
     // Verify all persisted traces are clean & exact (no orphan probe trace from claudeList or lazy1!)
-    const allTraces = (await (await fetch(`${hub.url}/api/traces`)).json()) as {
+    const allTraces = (await (await fetch(`${hub.url}/api/traces`, { headers: authHeaders })).json()) as {
       traces: Array<{ id: string; title: string; stepCount: number; turnCount: number; source?: string }>;
     };
     assert.equal(allTraces.traces.length, 3);
 
-    const detailA = (await (await fetch(`${hub.url}/api/traces/${encodeURIComponent(traceSessionA.sessionId)}`)).json()) as {
+    const detailA = (
+      await (
+        await fetch(`${hub.url}/api/traces/${encodeURIComponent(traceSessionA.sessionId)}`, {
+          headers: authHeaders,
+        })
+      ).json()
+    ) as {
       trace: { title: string; source: string; turnCount: number; stepCount: number; clients: string[]; turns: Array<{ id: string; stepCount: number }> };
     };
     assert.equal(detailA.trace.title, '整理 Q4 销售报表');
@@ -656,7 +671,13 @@ test('External MCP JSON declare protocol pins Session/Turn across idle gaps, sep
     assert.equal(detailA.trace.turns[1].stepCount, 2);
     assert.ok(detailA.trace.clients.includes('cursor') && detailA.trace.clients.includes('claude-code'));
 
-    const detailLazy = (await (await fetch(`${hub.url}/api/traces/${encodeURIComponent(lazyTraceId)}`)).json()) as {
+    const detailLazy = (
+      await (
+        await fetch(`${hub.url}/api/traces/${encodeURIComponent(lazyTraceId)}`, {
+          headers: authHeaders,
+        })
+      ).json()
+    ) as {
       trace: { title: string; source: string; stepCount: number; turns: Array<{ title: string; stepCount: number }> };
     };
     assert.equal(detailLazy.trace.title, '补发的会话标题');

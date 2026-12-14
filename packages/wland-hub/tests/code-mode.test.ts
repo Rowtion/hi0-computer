@@ -186,17 +186,21 @@ test('Hub MCP exposes 4-tool Code Mode by default, executes hi0_execute end-to-e
   });
 
   try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     // Register external MCP user
     const reg = await fetch(`${hub.url}/api/users`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ id: 'grok-build', displayName: 'Grok Build' }),
     });
     assert.equal(reg.ok, true);
+    const regJson = (await reg.json()) as { token?: string };
+    assert.ok(regJson.token);
 
     const mcpPost = async (method: string, params: Record<string, unknown> = {}, sessionId?: string) => {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
+        Authorization: `Bearer ${regJson.token}`,
         'X-Hi0-User': 'grok-build',
         'X-Hi0-Client': 'Grok Build',
       };
@@ -282,7 +286,7 @@ hi0.result({"seedLen": len(str(seed.get("content", "")))})
     ]);
 
     // 4. Verify Strategy A Outputs Library contains the delivered artifact with human title
-    const outputsRes = await fetch(`${hub.url}/api/activity`);
+    const outputsRes = await fetch(`${hub.url}/api/activity`, { headers: authHeaders });
     const outputsJson = (await outputsRes.json()) as {
       ok: boolean;
       recentOutputs: Array<{ path: string; title?: string }>;
@@ -309,7 +313,7 @@ hi0.result({"seedLen": len(str(seed.get("content", "")))})
     await new Promise((r) => setTimeout(r, 350));
     const lockRes = await fetch(`${hub.url}/api/control/takeover`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ locked: true }),
     });
     assert.equal(lockRes.ok, true);
@@ -325,19 +329,23 @@ hi0.result({"seedLen": len(str(seed.get("content", "")))})
   }
 });
 
-test('Hub supports mcpToolMode: "legacy" exposing all 12 classic primitive tools', async () => {
-  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-cm-legacy-'));
+test('Hub always exposes 4-tool Code Mode on /api/mcp/tools (legacy external exposure removed)', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-cm-only-'));
   const hub = await createHubServer({
     port: 0,
     workspaceDir: wsDir,
-    mcpToolMode: 'legacy',
   });
   try {
-    const res = await fetch(`${hub.url}/api/mcp/tools`);
+    const res = await fetch(`${hub.url}/api/mcp/tools`, {
+      headers: { 'X-Hi0-Session-Token': hub.sessionToken },
+    });
     const body = (await res.json()) as { ok: boolean; mode: string; tools: Array<{ name: string }> };
     assert.equal(body.ok, true);
-    assert.equal(body.mode, 'legacy');
-    assert.equal(body.tools.length, 12);
+    assert.equal(body.mode, 'code');
+    assert.deepEqual(
+      body.tools.map((t) => t.name),
+      ['hi0_search', 'hi0_execute', 'hi0_screenshot', 'human_takeover'],
+    );
   } finally {
     await hub.close();
     rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
@@ -390,11 +398,15 @@ hi0.result({"localWait": w1.get("local"), "chunks": b.get("chunks"), "executed":
       codeModeSpawnSpec: localPythonSpawnSpec,
     });
     try {
-      await fetch(`${hub.url}/api/users`, {
+      const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+      const cursorReg = await fetch(`${hub.url}/api/users`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ id: 'cursor', displayName: 'Cursor' }),
       });
+      const cursorJson = (await cursorReg.json()) as { token?: string };
+      assert.ok(cursorJson.token);
+      const cursorAuth = { Authorization: `Bearer ${cursorJson.token}` };
 
       // Post-restart unknown Mcp-Session-Id MUST be gracefully accepted (never brick clients that don't auto-reinit on 404)
       const staleRes = await fetch(`${hub.url}/mcp?user=cursor`, {
@@ -402,6 +414,7 @@ hi0.result({"localWait": w1.get("local"), "chunks": b.get("chunks"), "executed":
         headers: {
           'Content-Type': 'application/json',
           'Mcp-Session-Id': 'expired-session-from-prior-hub',
+          ...cursorAuth,
         },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
       });
@@ -410,7 +423,7 @@ hi0.result({"localWait": w1.get("local"), "chunks": b.get("chunks"), "executed":
       // Fresh initialize + hi0_search(workspacePath=chineseHostDir) auto-mounts /host/未命名文件夹
       const initRes = await fetch(`${hub.url}/mcp?user=cursor`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...cursorAuth },
         body: JSON.stringify({
           jsonrpc: '2.0',
           id: 1,
@@ -423,7 +436,7 @@ hi0.result({"localWait": w1.get("local"), "chunks": b.get("chunks"), "executed":
 
       const searchRes = await fetch(`${hub.url}/mcp?user=cursor`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
+        headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid, ...cursorAuth },
         body: JSON.stringify({
           jsonrpc: '2.0',
           id: 2,
@@ -455,7 +468,7 @@ hi0.result({"localWait": w1.get("local"), "chunks": b.get("chunks"), "executed":
       writeFileSync(wsFile, 'excel-bytes', 'utf8');
       const deliverRes = await fetch(`${hub.url}/mcp?user=cursor`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
+        headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid, ...cursorAuth },
         body: JSON.stringify({
           jsonrpc: '2.0',
           id: 3,

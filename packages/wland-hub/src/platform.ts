@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve, win32 } from 'node:path';
 import { promisify } from 'node:util';
@@ -349,6 +349,56 @@ export function findExecutableOnPath(
     }
   }
   return null;
+}
+
+export function getAppSupportDir(home: string): string {
+  const isDefaultHome = home === homedir();
+  if (process.platform === 'darwin') {
+    return join(home, 'Library', 'Application Support');
+  }
+  if (process.platform === 'win32') {
+    return (isDefaultHome && process.env.APPDATA) || join(home, 'AppData', 'Roaming');
+  }
+  return (isDefaultHome && process.env.XDG_CONFIG_HOME) || join(home, '.config');
+}
+
+export function getXdgConfigDir(home: string): string {
+  const isDefaultHome = home === homedir();
+  return (isDefaultHome && process.env.XDG_CONFIG_HOME) || join(home, '.config');
+}
+
+export function realpathCanonical(targetPath: string): string {
+  return typeof realpathSync.native === 'function'
+    ? realpathSync.native(targetPath)
+    : realpathSync(targetPath);
+}
+
+export function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf;
+  let back = 0;
+  while (back < 3 && back < buf.length && (buf[buf.length - 1 - back]! & 0xc0) === 0x80) {
+    back += 1;
+  }
+  const leadIdx = buf.length - 1 - back;
+  if (leadIdx < 0) return Buffer.alloc(0);
+  const lead = buf[leadIdx]!;
+  if ((lead & 0x80) === 0) {
+    return back === 0 ? buf : buf.subarray(0, leadIdx + 1);
+  }
+  let expectedLen = 0;
+  if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+  else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+  else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+  else return buf.subarray(0, leadIdx);
+
+  const actualLen = buf.length - leadIdx;
+  return actualLen < expectedLen ? buf.subarray(0, leadIdx) : buf;
+}
+
+export function appendRing(existing: string, chunk: string, maxChars: number): string {
+  if (!chunk) return existing;
+  const combined = existing + chunk;
+  return combined.length > maxChars ? combined.slice(combined.length - maxChars) : combined;
 }
 
 /**

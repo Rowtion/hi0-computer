@@ -171,18 +171,28 @@ test('MCP HTTP route handler enforces method/auth rules, evicts sessions, and fo
     assert.equal(pingRes.status, 200);
     assert.deepEqual(await pingRes.json(), { jsonrpc: '2.0', id: 1, result: {} });
 
-    // Unregistered user -> 403
-    const unregRes = await fetch(`${baseUrl}/mcp?user=stranger`, {
+    // Tokenless request -> 401 (P1-2 / D6: per-client Bearer token required by default outside demoMode)
+    const tokenlessRes = await fetch(`${baseUrl}/mcp?user=codex`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'initialize', params: {} }),
     });
-    assert.equal(unregRes.status, 403);
+    assert.equal(tokenlessRes.status, 401);
 
-    // Registered user initialize -> 200 + Mcp-Session-Id + bounded session eviction (maxSessions=2)
+    // Invalid Bearer token -> 403
+    const badTokRes = await fetch(`${baseUrl}/mcp?user=stranger`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer wrong-tok' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'initialize', params: {} }),
+    });
+    assert.equal(badTokRes.status, 403);
+
+    const authHeader = { Authorization: 'Bearer valid-tok' };
+
+    // Registered user initialize with Bearer token -> 200 + Mcp-Session-Id + bounded session eviction (maxSessions=2)
     const init1 = await fetch(`${baseUrl}/mcp?user=codex`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeader },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 3,
@@ -200,7 +210,7 @@ test('MCP HTTP route handler enforces method/auth rules, evicts sessions, and fo
     // hi0_execute with screenshotBase64 returns image + sanitized text content parts
     const execRes = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid1 },
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid1, ...authHeader },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 4,
@@ -222,25 +232,31 @@ test('MCP HTTP route handler enforces method/auth rules, evicts sessions, and fo
     // Session eviction at maxSessions=2
     const init2 = await fetch(`${baseUrl}/mcp?user=codex`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-hi0-session-id': 'durable-1' },
+      headers: { 'Content-Type': 'application/json', 'x-hi0-session-id': 'durable-1', ...authHeader },
       body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'initialize', params: {} }),
     });
     const sid2 = init2.headers.get('mcp-session-id')!;
     const init3 = await fetch(`${baseUrl}/mcp?user=codex`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeader },
       body: JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'initialize', params: {} }),
     });
     const sid3 = init3.headers.get('mcp-session-id')!;
     assert.equal(handler.sessionCount(), 2);
 
     // DELETE on durable logical session must NOT end trace bucket, while non-durable does
-    const del2 = await fetch(`${baseUrl}/mcp`, { method: 'DELETE', headers: { 'Mcp-Session-Id': sid2 } });
+    const del2 = await fetch(`${baseUrl}/mcp`, {
+      method: 'DELETE',
+      headers: { 'Mcp-Session-Id': sid2, ...authHeader },
+    });
     assert.equal(del2.status, 204);
     assert.deepEqual(clearedRoots, [sid2]);
     assert.deepEqual(endedTraceBuckets, []);
 
-    const del3 = await fetch(`${baseUrl}/mcp`, { method: 'DELETE', headers: { 'Mcp-Session-Id': sid3 } });
+    const del3 = await fetch(`${baseUrl}/mcp`, {
+      method: 'DELETE',
+      headers: { 'Mcp-Session-Id': sid3, ...authHeader },
+    });
     assert.equal(del3.status, 204);
     assert.deepEqual(endedTraceBuckets, [sid3]);
 

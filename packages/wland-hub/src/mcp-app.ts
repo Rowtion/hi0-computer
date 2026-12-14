@@ -5,12 +5,6 @@ import { fileURLToPath } from 'node:url';
 import type { ControlState } from '@hi0/protocol';
 import type { WebSocket } from 'ws';
 import type { InputArbiter } from './arbiter.js';
-import {
-  HI0_MCP_PRESENT_RESOURCE_URI,
-  HI0_PRESENT_RPC_TOOL_DEFINITION,
-  HI0_PRESENT_TOOL_DEFINITION,
-  isStudioAppsEnabled,
-} from './mcp-present.js';
 import type { McpToolSchemaDescriptor } from './mcp-runtime.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import type { VmStatus } from './vm-driver.js';
@@ -122,7 +116,7 @@ const APP_ONLY_TOOL_DEFINITIONS: readonly McpAppToolListItem[] = [
           enum: ['takeover', 'handback', 'focus_window', 'launch_app', 'refresh_grant'],
         },
         windowId: { type: 'string' },
-        appId: { type: 'string', enum: ['chromium', 'foot', 'nautilus'] },
+        appId: { type: 'string', enum: ['chromium', 'foot'] },
         viewerToken: { type: 'string' },
       },
       required: ['action'],
@@ -205,7 +199,6 @@ export function isLiveViewerEntrypointCall(
 export function buildToolListForClient(
   baseTools: readonly McpToolSchemaDescriptor[],
   profileOrSupported: McpAppHostProfile | boolean,
-  options?: { enableStudioApps?: boolean },
 ): McpAppToolListItem[] {
   const profile: McpAppHostProfile =
     typeof profileOrSupported === 'boolean'
@@ -298,21 +291,8 @@ export function buildToolListForClient(
     return item;
   });
 
-  const studioAppsEnabled = isStudioAppsEnabled(options?.enableStudioApps);
   if (profile !== 'none') {
-    if (studioAppsEnabled) {
-      // Deliverable Studios always render inline in the conversation (`ui://hi0/present-card.html`),
-      // with one-click pop-out to a full-screen browser tab; the right-side `Hi0 Computer` pane
-      // stays dedicated to Live Desktop monitoring and Human Takeover.
-      const presentTool = HI0_PRESENT_TOOL_DEFINITION as unknown as McpAppToolListItem;
-      mapped.push(
-        presentTool,
-        ...APP_ONLY_TOOL_DEFINITIONS,
-        HI0_PRESENT_RPC_TOOL_DEFINITION as unknown as McpAppToolListItem,
-      );
-    } else {
-      mapped.push(...APP_ONLY_TOOL_DEFINITIONS);
-    }
+    mapped.push(...APP_ONLY_TOOL_DEFINITIONS);
   }
   return mapped;
 }
@@ -321,6 +301,7 @@ export interface McpViewerGrant {
   token: string;
   sessionKey: string;
   userId: string;
+  canControl: boolean;
   expiresAt: number;
 }
 
@@ -329,6 +310,7 @@ export interface McpViewerMeta {
   httpUrl: string;
   token: string;
   expiresAt: number;
+  canControl: boolean;
   controlState: string;
   epoch: number;
 }
@@ -361,14 +343,19 @@ export class McpViewerGrantStore {
     }
   }
 
-  issue(sessionKey: string, userId: string): McpViewerGrant {
+  issue(sessionKey: string, userId: string, canControl = true): McpViewerGrant {
     const now = Date.now();
     this.pruneExpired(now);
 
     const existingToken = this.tokenBySession.get(sessionKey);
     if (existingToken) {
       const existing = this.grantsByToken.get(existingToken);
-      if (existing && existing.expiresAt - now > GRANT_REUSE_MARGIN_MS) {
+      if (
+        existing &&
+        existing.userId === userId &&
+        existing.canControl === canControl &&
+        existing.expiresAt - now > GRANT_REUSE_MARGIN_MS
+      ) {
         return existing;
       }
       this.grantsByToken.delete(existingToken);
@@ -391,6 +378,7 @@ export class McpViewerGrantStore {
       token,
       sessionKey,
       userId,
+      canControl,
       expiresAt: now + this.ttlMs,
     };
     this.grantsByToken.set(token, grant);
@@ -486,7 +474,6 @@ function resolveBundledHtmlPath(filename: string, envVar: string): string | null
 
 export function buildMcpAppResourceDescriptors(
   httpOrigin: string,
-  options?: { enableStudioApps?: boolean },
 ): Array<{
   uri: string;
   name: string;
@@ -495,13 +482,7 @@ export function buildMcpAppResourceDescriptors(
   _meta: Record<string, unknown>;
 }> {
   const { connectDomains, frameDomains } = resolveMcpAppCspDomains(httpOrigin);
-  const descriptors: Array<{
-    uri: string;
-    name: string;
-    description: string;
-    mimeType: string;
-    _meta: Record<string, unknown>;
-  }> = [
+  return [
     {
       uri: HI0_MCP_APP_RESOURCE_URI,
       name: 'Hi0 Computer Live Desktop',
@@ -516,28 +497,11 @@ export function buildMcpAppResourceDescriptors(
       },
     },
   ];
-  if (isStudioAppsEnabled(options?.enableStudioApps)) {
-    descriptors.push({
-      uri: HI0_MCP_PRESENT_RESOURCE_URI,
-      name: 'Hi0 Deliverable Studio',
-      description:
-        'Inline Deliverable Studio card with live container proxy, browser pop-out, and offline snapshot fallback.',
-      mimeType: MCP_APP_MIME_TYPE,
-      _meta: {
-        ui: {
-          csp: { connectDomains, frameDomains },
-          prefersBorder: true,
-        },
-      },
-    });
-  }
-  return descriptors;
 }
 
 export function readHi0McpAppResourceByUri(
   uri: string,
   httpOrigin: string,
-  options?: { enableStudioApps?: boolean },
 ): {
   contents: Array<{
     uri: string;
@@ -546,20 +510,11 @@ export function readHi0McpAppResourceByUri(
     _meta: Record<string, unknown>;
   }>;
 } | null {
-  let htmlPath: string | null = null;
-  let prefersBorder = false;
-  if (uri === HI0_MCP_APP_RESOURCE_URI) {
-    htmlPath = resolveBundledHtmlPath('mcp-app-live.html', 'HI0_MCP_APP_HTML');
-    prefersBorder = false;
-  } else if (uri === HI0_MCP_PRESENT_RESOURCE_URI) {
-    if (!isStudioAppsEnabled(options?.enableStudioApps)) {
-      return null;
-    }
-    htmlPath = resolveBundledHtmlPath('mcp-app-present.html', 'HI0_MCP_PRESENT_HTML');
-    prefersBorder = true;
-  } else {
+  if (uri !== HI0_MCP_APP_RESOURCE_URI) {
     return null;
   }
+  const htmlPath = resolveBundledHtmlPath('mcp-app-live.html', 'HI0_MCP_APP_HTML');
+  const prefersBorder = false;
   if (!htmlPath) return null;
   let html: string;
   try {
@@ -634,7 +589,7 @@ export interface McpAppLiveControllerDeps {
   };
   performHumanTakeover: (clientId: string, locked?: boolean) => void | Promise<void>;
   performHumanHandback: (clientId: string, clearClipboard?: boolean) => Promise<{ clipboardCleared: boolean }>;
-  launchQuickApp?: (appId: 'chromium' | 'foot' | 'nautilus') => Promise<{ ok: boolean; error?: string }>;
+  launchQuickApp?: (appId: 'chromium' | 'foot') => Promise<{ ok: boolean; error?: string }>;
 }
 
 interface ViewerWindowBadge {
@@ -668,10 +623,9 @@ export interface McpAppStateSnapshot {
 }
 
 const CURSOR_TTL_MS = 5_500;
-const ALLOWED_QUICK_LAUNCH_APPS = new Set<'chromium' | 'foot' | 'nautilus'>([
+const ALLOWED_QUICK_LAUNCH_APPS = new Set<'chromium' | 'foot'>([
   'chromium',
   'foot',
-  'nautilus',
 ]);
 
 export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
@@ -836,13 +790,18 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
       httpUrl: httpOrigin,
       token: grant.token,
       expiresAt: grant.expiresAt,
+      canControl: grant.canControl,
       controlState: snap.state,
       epoch: snap.epoch,
     };
   };
 
-  const buildViewerMeta = (sessionKey: string, userId: string): McpViewerMeta => {
-    const grant = deps.grantStore.issue(sessionKey, userId);
+  const buildViewerMeta = (
+    sessionKey: string,
+    userId: string,
+    canControl = true,
+  ): McpViewerMeta => {
+    const grant = deps.grantStore.issue(sessionKey, userId, canControl);
     return toViewerMeta(grant);
   };
 
@@ -1048,7 +1007,7 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
           error: 'HUMAN_IN_CONTROL: Another human controller holds active takeover.',
         };
       }
-      const cleanApp = (appId ?? '').trim() as 'chromium' | 'foot' | 'nautilus';
+      const cleanApp = (appId ?? '').trim() as 'chromium' | 'foot';
       if (!ALLOWED_QUICK_LAUNCH_APPS.has(cleanApp) || !deps.launchQuickApp) {
         return {
           ok: false,
@@ -1078,7 +1037,7 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
   const handleHiddenToolCall = async (
     toolName: Hi0McpAppHiddenToolName,
     args: Record<string, unknown>,
-    ctx: { sessionKey: string; userId: string },
+    ctx: { sessionKey: string; userId: string; canControl?: boolean },
   ): Promise<{
     isError: boolean;
     content: Array<Record<string, unknown>>;
@@ -1180,6 +1139,18 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
     }
 
     if (toolName === 'hi0_app_control') {
+      if (!grant.canControl) {
+        const errPayload = {
+          ok: false,
+          error: 'FORBIDDEN: Read-only viewer does not have desktop control permission.',
+        };
+        return {
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify(errPayload) }],
+          structuredContent: errPayload,
+          _meta: { 'hi0/viewer': viewerMeta },
+        };
+      }
       const action = typeof args.action === 'string' ? args.action : '';
       const windowId = typeof args.windowId === 'string' ? args.windowId : undefined;
       const appId = typeof args.appId === 'string' ? args.appId : undefined;
@@ -1194,6 +1165,18 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
     }
 
     // hi0_app_input
+    if (!grant.canControl) {
+      const errPayload = {
+        ok: false,
+        error: 'FORBIDDEN: Read-only viewer does not have desktop control permission.',
+      };
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify(errPayload) }],
+        structuredContent: errPayload,
+        _meta: { 'hi0/viewer': viewerMeta },
+      };
+    }
     const res = await dispatchTakeoverGatedInput(args, clientId);
     return {
       isError: !res.ok,
@@ -1416,12 +1399,21 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
         enqueueWsTask(async () => {
           if (windowId) {
             autoTargetWindowId = windowId;
-            await applyControlAction('focus_window', clientId, windowId);
+            if (grant.canControl) {
+              await applyControlAction('focus_window', clientId, windowId);
+            }
           }
           await pushStateIfChanged(true);
           await pumpTick(true);
         });
       } else if (type === 'focus_window') {
+        if (!grant.canControl) {
+          sendJsonMsg({
+            type: 'error',
+            error: 'FORBIDDEN: Read-only viewer does not have desktop control permission.',
+          });
+          return;
+        }
         const windowId = typeof msg.windowId === 'string' && msg.windowId ? msg.windowId : undefined;
         pinnedWindowId = windowId ?? null;
         focusCandidateId = null;
@@ -1431,11 +1423,25 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
           await pumpTick(true);
         });
       } else if (type === 'takeover' || type === 'handback') {
+        if (!grant.canControl) {
+          sendJsonMsg({
+            type: 'error',
+            error: 'FORBIDDEN: Read-only viewer does not have desktop control permission.',
+          });
+          return;
+        }
         enqueueWsTask(async () => {
           await applyControlAction(type, clientId);
           await pushStateIfChanged(true);
         });
       } else if (type === 'launch_app') {
+        if (!grant.canControl) {
+          sendJsonMsg({
+            type: 'error',
+            error: 'FORBIDDEN: Read-only viewer does not have desktop control permission.',
+          });
+          return;
+        }
         const appId = typeof msg.appId === 'string' ? msg.appId : undefined;
         enqueueWsTask(async () => {
           const r = await applyControlAction('launch_app', clientId, undefined, appId);
@@ -1446,6 +1452,13 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
           await pumpTick(true);
         });
       } else if (type === 'input') {
+        if (!grant.canControl) {
+          sendJsonMsg({
+            type: 'error',
+            error: 'FORBIDDEN: Read-only viewer does not have desktop control permission.',
+          });
+          return;
+        }
         enqueueWsTask(async () => {
           const r = await dispatchTakeoverGatedInput(msg, clientId);
           if (!r.ok) {
@@ -1474,6 +1487,7 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
   const handleEntrypointLaunch = async (ctx: {
     sessionKey: string;
     userId: string;
+    canControl?: boolean;
   }): Promise<{
     isError: boolean;
     content: Array<Record<string, unknown>>;
@@ -1482,7 +1496,7 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
   }> => {
     invalidateVmStatusCache();
     const state = await buildStateSnapshot();
-    const viewerMeta = buildViewerMeta(ctx.sessionKey, ctx.userId);
+    const viewerMeta = buildViewerMeta(ctx.sessionKey, ctx.userId, ctx.canControl ?? true);
     const payload = { ok: true, mode: 'live_viewer', state };
     return {
       isError: false,

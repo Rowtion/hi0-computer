@@ -10,11 +10,6 @@ import {
   MCP_RESOURCE_TEMPLATES,
   readMcpResource,
 } from './mcp-extensions.js';
-import {
-  HI0_MCP_PRESENT_RESOURCE_URI,
-  HI0_MCP_PRESENT_RPC_TOOL_NAME,
-  HI0_MCP_PRESENT_TOOL_NAME,
-} from './mcp-present.js';
 import type { LinkedHostFolder } from './space-config.js';
 import type { OsUser, OsUserManager } from './users.js';
 import type { GuestAppInfo, VmStatus } from './vm-driver.js';
@@ -152,8 +147,7 @@ export function isConcurrentReadOnlyMcpRequest(msg: {
       toolName === 'ui_observe' ||
       toolName === 'ui_screenshot' ||
       toolName === 'hi0_screenshot' ||
-      toolName === 'hi0_app_frame' ||
-      toolName === 'hi0_present_rpc'
+      toolName === 'hi0_app_frame'
     ) {
       return true;
     }
@@ -180,8 +174,8 @@ export function isConcurrentReadOnlyMcpRequest(msg: {
 
 /**
  * Shared RBAC enforcement across `/api/mcp/call` and `/mcp`, executed BEFORE any
- * hidden MCP App tool (`hi0_app_frame` / `hi0_app_control` / `hi0_app_input`),
- * `hi0_present`, `hi0_present_rpc`, or standard MCP tool runs.
+ * hidden MCP App tool (`hi0_app_frame` / `hi0_app_control` / `hi0_app_input`)
+ * or standard MCP tool runs.
  */
 export function checkMcpToolRbac(
   osUsers: { checkToolAccess?: OsUserManager['checkToolAccess'] },
@@ -219,15 +213,6 @@ export function checkMcpToolRbac(
     }
     return { allowed: true };
   }
-  if (toolName === HI0_MCP_PRESENT_TOOL_NAME || toolName === HI0_MCP_PRESENT_RPC_TOOL_NAME) {
-    if ((user.trustLevel as string) === 'readonly') {
-      return {
-        allowed: false,
-        reason: `Read-only user "${user.displayName}" (${user.id}) cannot invoke ${toolName}.`,
-      };
-    }
-    return { allowed: true };
-  }
   return { allowed: true };
 }
 
@@ -251,7 +236,7 @@ export function buildMcpResourcesCatalog(options: {
 }
 
 export function isMcpAppUiResourceUri(uri: string): boolean {
-  return uri === HI0_MCP_APP_RESOURCE_URI || uri === HI0_MCP_PRESENT_RESOURCE_URI;
+  return uri === HI0_MCP_APP_RESOURCE_URI;
 }
 
 export function readUnifiedMcpResource(

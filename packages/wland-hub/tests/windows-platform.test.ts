@@ -799,9 +799,10 @@ test('Hub exposes GET /api/system/bootstrap/wsl and async POST /api/system/boots
     wslRuntimeInstaller: installer,
   });
   try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     const startRes = await fetch(`${hub.url}/api/system/bootstrap/install-wsl`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ async: true }),
     });
     assert.equal(startRes.status, 200);
@@ -810,7 +811,7 @@ test('Hub exposes GET /api/system/bootstrap/wsl and async POST /api/system/boots
     assert.ok(startBody.installer?.phase);
 
     await installer.installAndWait();
-    const pollRes = await fetch(`${hub.url}/api/system/bootstrap/wsl`);
+    const pollRes = await fetch(`${hub.url}/api/system/bootstrap/wsl`, { headers: authHeaders });
     assert.equal(pollRes.status, 200);
     const pollBody = (await pollRes.json()) as {
       ok: boolean;

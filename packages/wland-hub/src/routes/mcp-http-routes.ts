@@ -24,13 +24,6 @@ import {
   type McpViewerMeta,
 } from '../mcp-app.js';
 import {
-  HI0_MCP_PRESENT_RESOURCE_URI,
-  HI0_MCP_PRESENT_RPC_TOOL_NAME,
-  HI0_MCP_PRESENT_TOOL_NAME,
-  isStudioAppsEnabled,
-} from '../mcp-present.js';
-import { HI0_BEHAVIOR_CHARTER } from '../mcp-behavior.js';
-import {
   HI0_AGENT_PROACTIVE_GUIDE,
   HI0_PURE_WAYLAND_POLICY_NOTE,
 } from '../mcp-extensions.js';
@@ -58,14 +51,23 @@ interface HttpMcpSessionMeta {
   mcpAppHostProfile?: McpAppHostProfile;
 }
 
+export function canUserControlDesktop(user: OsUser): boolean {
+  if (!user.enabled) return false;
+  if (user.role === 'admin') return true;
+  if ((user.trustLevel as string) === 'readonly') return false;
+  return user.permissions.desktopControl !== false;
+}
+
 export interface McpHttpRouteDeps {
   demoMode: boolean;
-  enableStudioApps?: boolean;
-  mcpToolMode: 'code' | 'legacy';
+  /** Enforce per-client Bearer token authentication on external `/mcp` and `/api/mcp/call` requests (defaults to `!demoMode`). */
+  requireBearerToken?: boolean;
+  /** Returns true when the incoming request carries a valid Hub Session token (trusted local Console). */
+  isTrustedHubSession?: (req: IncomingMessage) => boolean;
   getActivePort: () => number;
   maxSessions?: number;
   mcpApp?: {
-    buildViewerMeta: (sessionKey: string, userId: string) => McpViewerMeta;
+    buildViewerMeta: (sessionKey: string, userId: string, canControl?: boolean) => McpViewerMeta;
     buildResourceDescriptors: () => Array<{
       uri: string;
       name: string;
@@ -81,7 +83,11 @@ export interface McpHttpRouteDeps {
         _meta: Record<string, unknown>;
       }>;
     } | null;
-    handleEntrypointLaunch: (ctx: { sessionKey: string; userId: string }) => Promise<{
+    handleEntrypointLaunch: (ctx: {
+      sessionKey: string;
+      userId: string;
+      canControl?: boolean;
+    }) => Promise<{
       isError: boolean;
       content: Array<Record<string, unknown>>;
       structuredContent: Record<string, unknown>;
@@ -90,25 +96,7 @@ export interface McpHttpRouteDeps {
     handleHiddenToolCall: (
       toolName: Hi0McpAppHiddenToolName,
       args: Record<string, unknown>,
-      ctx: { sessionKey: string; userId: string },
-    ) => Promise<{
-      isError: boolean;
-      content: Array<Record<string, unknown>>;
-      structuredContent: Record<string, unknown>;
-      _meta?: Record<string, unknown>;
-    }>;
-    handlePresentToolCall?: (
-      args: Record<string, unknown>,
-      ctx: { sessionKey: string; userId: string; resourceUri?: string },
-    ) => Promise<{
-      isError: boolean;
-      content: Array<Record<string, unknown>>;
-      structuredContent: Record<string, unknown>;
-      _meta?: Record<string, unknown>;
-    }>;
-    handlePresentRpcToolCall?: (
-      args: Record<string, unknown>,
-      ctx?: { userId?: string; sessionKey?: string },
+      ctx: { sessionKey: string; userId: string; canControl?: boolean },
     ) => Promise<{
       isError: boolean;
       content: Array<Record<string, unknown>>;
@@ -140,22 +128,18 @@ export interface McpHttpRouteDeps {
   enforceSingleDemoAgent: (userId: string) => void;
   filterApprovedHarnessRoots: (roots: HarnessRootInput[]) => HarnessRootInput[];
   recordMcpClient: (clientName: string) => void;
-  recordPresentActivity?: (meta: {
-    client: string;
-    userId: string;
-    sessionId?: string;
-    args: Record<string, unknown>;
-    ok: boolean;
-    elapsedMs: number;
-    errorMessage?: string;
-    resultPreview?: string;
-  }) => void;
   touchExternalAgentIdleTimer: () => void;
   extractEnvPythonPackages: (envInfo: Record<string, unknown> | null) => Array<{ name: string }>;
   runMcpTool: (
     tool: McpToolName,
     args: Record<string, unknown>,
-    ctx: { client: string; userId: string; token?: string; sessionId?: string },
+    ctx: {
+      client: string;
+      userId: string;
+      token?: string;
+      sessionId?: string;
+      trustedInternalAdmin?: boolean;
+    },
   ) => Promise<ToolResponse<unknown>>;
 }
 
@@ -191,19 +175,289 @@ function collectDeclaredHttpRoots(
   return declaredHttpRoots;
 }
 
+function parseHeaderMcpAppProfile(rawHeader: string | string[] | undefined): McpAppHostProfile {
+  const clean = (typeof rawHeader === 'string' ? rawHeader : '').trim().toLowerCase();
+  if (clean === 'antigravity' || clean === 'openai' || clean === 'inline') {
+    return clean;
+  }
+  if (clean === '1' || clean === 'true') {
+    return 'antigravity';
+  }
+  return 'none';
+}
+
+type CallerAuthResult =
+  | { ok: true; user: OsUser; bearerToken?: string; trustedInternalAdmin?: boolean }
+  | { ok: false; status: number; message: string };
+
 /**
- * Streamable HTTP MCP route handler (`GET /mcp`, `DELETE /mcp`, `POST /mcp`).
- * Owns its bounded HTTP MCP session table and speaks JSON-RPC 2.0 over HTTP.
+ * Unified MCP HTTP route handler covering BOTH Streamable HTTP (`GET|POST|DELETE /mcp`)
+ * and local REST/stdio-bridge dispatch (`POST /api/mcp/call`).
+ *
+ * Eliminates duplicate auth/RBAC/hidden-tool/entrypoint logic between `server.ts` and `/mcp`.
  */
 export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
   const maxHttpMcpSessions = deps.maxSessions ?? 500;
   const httpMcpSessions = new Map<string, HttpMcpSessionMeta>();
+  const requireBearerToken = deps.requireBearerToken ?? !deps.demoMode;
+
+  function authenticateCaller(
+    req: IncomingMessage,
+    url: URL,
+    rawIdentity: string,
+    allowTrustedHubAdmin = false,
+  ): CallerAuthResult {
+    const bearerToken = deps.extractBearerToken(req, url);
+    if (bearerToken) {
+      const tokenUser = deps.osUsers.resolveByToken(bearerToken);
+      if (!tokenUser) {
+        return { ok: false, status: 403, message: 'Invalid or revoked Hi0 Bearer token.' };
+      }
+      if (!tokenUser.enabled) {
+        return {
+          ok: false,
+          status: 403,
+          message: `Agent user "${tokenUser.displayName}" is disabled in Hi0.`,
+        };
+      }
+      return { ok: true, user: tokenUser, bearerToken };
+    }
+
+    if (allowTrustedHubAdmin && deps.isTrustedHubSession?.(req)) {
+      const existing = rawIdentity ? deps.osUsers.resolveExisting(rawIdentity) : null;
+      const adminUser = existing ?? deps.osUsers.get('admin');
+      if (adminUser && adminUser.enabled) {
+        return {
+          ok: true,
+          user: adminUser,
+          trustedInternalAdmin: adminUser.role === 'admin',
+        };
+      }
+    }
+
+    if (deps.demoMode) {
+      try {
+        const demoUser = deps.osUsers.resolveOrCreate(rawIdentity || 'external-agent', 'mcp-host');
+        if (!demoUser.enabled) {
+          return {
+            ok: false,
+            status: 403,
+            message: `Agent user "${demoUser.displayName}" is disabled in Hi0.`,
+          };
+        }
+        return { ok: true, user: demoUser };
+      } catch {
+        return {
+          ok: false,
+          status: 403,
+          message: `Agent identity "${rawIdentity}" is not permitted.`,
+        };
+      }
+    }
+
+    if (requireBearerToken) {
+      return {
+        ok: false,
+        status: 401,
+        message:
+          'Hi0 Bearer token is required on MCP endpoints. Reconnect this client in Hi0 to provision its per-client Bearer token.',
+      };
+    }
+
+    const existingUser = rawIdentity ? deps.osUsers.resolveExisting(rawIdentity) : null;
+    if (!existingUser) {
+      return {
+        ok: false,
+        status: 403,
+        message: `Agent user "${rawIdentity || 'unknown'}" is not registered in Hi0. Complete human-confirmed connection setup in Hi0 first.`,
+      };
+    }
+    if (!existingUser.enabled) {
+      return {
+        ok: false,
+        status: 403,
+        message: `Agent user "${existingUser.displayName}" is disabled in Hi0.`,
+      };
+    }
+    return { ok: true, user: existingUser };
+  }
+
+  async function dispatchMcpTool(options: {
+    toolName: string;
+    args: Record<string, unknown>;
+    authenticatedUser: OsUser;
+    bearerToken?: string;
+    trustedInternalAdmin?: boolean;
+    clientName: string;
+    sessionKey: string;
+    effectiveSessionId?: string;
+    hostProfile: McpAppHostProfile;
+  }): Promise<
+    | { kind: 'formatted'; payload: Record<string, unknown> }
+    | { kind: 'raw_tool'; payload: ToolResponse<unknown>; viewerMeta?: Record<string, unknown> }
+    | { kind: 'error'; status: number; code: string; message: string }
+  > {
+    const {
+      toolName,
+      args,
+      authenticatedUser,
+      bearerToken,
+      trustedInternalAdmin,
+      clientName,
+      sessionKey,
+      effectiveSessionId,
+      hostProfile,
+    } = options;
+    const resolvedUserId = authenticatedUser.id;
+    const canControl = canUserControlDesktop(authenticatedUser);
+
+    // Enforce RBAC BEFORE hidden MCP App tools or entrypoint launches
+    const rbac = checkMcpToolRbac(deps.osUsers, authenticatedUser, toolName, args);
+    if (!rbac.allowed) {
+      return {
+        kind: 'error',
+        status: 403,
+        code: 'ACTION_BLOCKED',
+        message: rbac.reason ?? 'Permission denied',
+      };
+    }
+
+    if (isHi0McpAppHiddenTool(toolName) && deps.mcpApp) {
+      const hiddenRes = await deps.mcpApp.handleHiddenToolCall(toolName, args, {
+        sessionKey,
+        userId: resolvedUserId,
+        canControl,
+      });
+      return { kind: 'formatted', payload: hiddenRes as unknown as Record<string, unknown> };
+    }
+
+    if (
+      deps.mcpApp &&
+      supportsLiveViewerEntrypoint(hostProfile) &&
+      isLiveViewerEntrypointCall(toolName, args)
+    ) {
+      const launchRes = await deps.mcpApp.handleEntrypointLaunch({
+        sessionKey,
+        userId: resolvedUserId,
+        canControl,
+      });
+      return { kind: 'formatted', payload: launchRes as unknown as Record<string, unknown> };
+    }
+
+    if (!ALL_MCP_TOOL_NAMES.includes(toolName as McpToolName)) {
+      return {
+        kind: 'error',
+        status: 400,
+        code: 'ACTION_BLOCKED',
+        message: `Unknown MCP tool: ${toolName}`,
+      };
+    }
+
+    const toolResult = await deps.runMcpTool(toolName as McpToolName, args, {
+      client: clientName,
+      userId: resolvedUserId,
+      token: bearerToken,
+      sessionId: effectiveSessionId,
+      trustedInternalAdmin,
+    });
+    const viewerMeta =
+      deps.mcpApp && isHi0McpAppViewToolForHost(toolName, hostProfile)
+        ? {
+            ui: { resourceUri: HI0_MCP_APP_RESOURCE_URI },
+            'ui/resourceUri': HI0_MCP_APP_RESOURCE_URI,
+            'hi0/viewer': deps.mcpApp.buildViewerMeta(sessionKey, resolvedUserId, canControl),
+          }
+        : undefined;
+    return { kind: 'raw_tool', payload: toolResult, viewerMeta };
+  }
+
+  async function handleRestCall(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+  ): Promise<boolean> {
+    if (req.method !== 'POST' || url.pathname !== '/api/mcp/call') {
+      return false;
+    }
+
+    const body = await deps.readJsonBody(req);
+    const toolName = typeof body.tool === 'string' ? body.tool.trim() : '';
+    const args =
+      body.input && typeof body.input === 'object' && !Array.isArray(body.input)
+        ? (body.input as Record<string, unknown>)
+        : {};
+    const headerUser =
+      typeof req.headers['x-hi0-user'] === 'string' ? req.headers['x-hi0-user'].trim() : '';
+    const headerClient =
+      typeof req.headers['x-hi0-client'] === 'string' ? req.headers['x-hi0-client'].trim() : '';
+    const bodyUser = typeof body.userId === 'string' ? body.userId.trim() : '';
+    const bodyClient = typeof body.client === 'string' ? body.client.trim() : '';
+    const rawIdentity = headerUser || bodyUser || headerClient || bodyClient;
+
+    const auth = authenticateCaller(req, url, rawIdentity, true);
+    if (!auth.ok) {
+      deps.sendJson(res, auth.status, {
+        ok: false,
+        error: { code: 'ACTION_BLOCKED', message: auth.message },
+      });
+      return true;
+    }
+    if (deps.demoMode && auth.user.role === 'agent') {
+      deps.enforceSingleDemoAgent(auth.user.id);
+    }
+    deps.osUsers.touch(auth.user.id, false);
+
+    const sessionHeader =
+      typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
+    const logicalSessionId =
+      typeof req.headers['x-hi0-session-id'] === 'string'
+        ? req.headers['x-hi0-session-id'].trim()
+        : '';
+    const hostProfile = parseHeaderMcpAppProfile(req.headers['x-hi0-mcp-apps']);
+    const clientName = headerClient || bodyClient || auth.user.id;
+    const sessionKey = sessionHeader || auth.user.id;
+
+    const dispatched = await dispatchMcpTool({
+      toolName,
+      args,
+      authenticatedUser: auth.user,
+      bearerToken: auth.bearerToken,
+      trustedInternalAdmin: auth.trustedInternalAdmin,
+      clientName,
+      sessionKey,
+      effectiveSessionId: logicalSessionId || sessionHeader || undefined,
+      hostProfile,
+    });
+
+    if (dispatched.kind === 'error') {
+      deps.sendJson(res, dispatched.status, {
+        ok: false,
+        error: { code: dispatched.code, message: dispatched.message },
+      });
+      return true;
+    }
+    if (dispatched.kind === 'formatted') {
+      deps.sendJson(res, 200, {
+        ok: !dispatched.payload.isError,
+        mcpAppResult: dispatched.payload,
+      });
+      return true;
+    }
+    deps.sendJson(res, 200, {
+      ...dispatched.payload,
+      ...(dispatched.viewerMeta ? { _meta: dispatched.viewerMeta } : {}),
+    });
+    return true;
+  }
 
   async function handleRequest(
     req: IncomingMessage,
     res: ServerResponse,
     url: URL,
   ): Promise<boolean> {
+    if (url.pathname === '/api/mcp/call') {
+      return await handleRestCall(req, res, url);
+    }
     if (url.pathname !== '/mcp') {
       return false;
     }
@@ -222,8 +476,6 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         httpMcpSessions.delete(sid);
         deps.mcpApp?.revokeSession(sid);
         deps.hostFsRelay.clearSessionRoots(sid);
-        // When a client passes a durable logical session ID (x-hi0-session-id / ?sessionId=),
-        // closing a single per-step HTTP transport must NOT fragment the logical session trace.
         if (!meta?.logicalSessionId) {
           deps.traceRecorder.endSessionBucket(sid);
         }
@@ -266,62 +518,31 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         return true;
       }
 
-      // Gracefully re-adopt unknown/post-restart Mcp-Session-Id headers instead of returning
-      // HTTP 404, because several real-world HTTP MCP clients (e.g. Grok Bot) do not
-      // automatically re-run `initialize` on 404 and instead get stuck reporting expired sessions.
-
       if (method === 'initialize') {
         const clientVersion =
           typeof params.protocolVersion === 'string'
             ? params.protocolVersion
             : MCP_DEFAULT_PROTOCOL_VERSION;
         const info = params.clientInfo as { name?: unknown } | undefined;
-        const bearerToken = deps.extractBearerToken(req, url);
-        const tokenUser = bearerToken ? deps.osUsers.resolveByToken(bearerToken) : null;
-        if (bearerToken && !tokenUser) {
-          deps.sendJson(res, 403, {
-            jsonrpc: '2.0',
-            id,
-            error: {
-              code: -32001,
-              message: 'Invalid or revoked Hi0 Bearer token.',
-            },
-          });
-          return true;
-        }
         const rawIdentity =
           queryUser ||
           headerUser ||
           (typeof info?.name === 'string' && info.name.trim()) ||
           explicitClient ||
           'mcp-http';
-        const resolvedUser =
-          tokenUser ??
-          (deps.demoMode
-            ? deps.osUsers.resolveOrCreate(rawIdentity, 'mcp-host')
-            : deps.osUsers.resolveExisting(rawIdentity));
-        if (!resolvedUser) {
-          deps.sendJson(res, 403, {
+        const auth = authenticateCaller(req, url, rawIdentity, false);
+        if (!auth.ok) {
+          deps.sendJson(res, auth.status, {
             jsonrpc: '2.0',
             id,
             error: {
               code: -32001,
-              message: `Agent user "${rawIdentity}" is not registered in Hi0. Complete human-confirmed connection setup in Hi0 first.`,
+              message: auth.message,
             },
           });
           return true;
         }
-        if (!resolvedUser.enabled) {
-          deps.sendJson(res, 403, {
-            jsonrpc: '2.0',
-            id,
-            error: {
-              code: -32001,
-              message: `Agent user "${resolvedUser.displayName}" is disabled in Hi0.`,
-            },
-          });
-          return true;
-        }
+        const resolvedUser = auth.user;
         if (deps.demoMode && resolvedUser.role === 'agent') {
           deps.enforceSingleDemoAgent(resolvedUser.id);
         }
@@ -398,10 +619,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
                 : {}),
             },
             serverInfo: MCP_SERVER_INFO,
-            instructions:
-              deps.mcpToolMode === 'legacy'
-                ? `Connected to Hi0 as user "${resolvedUser.id}" (${resolvedUser.displayName}). Private home: ${deps.osUsers.containerHomePath(resolvedUser)}; shared dir: /workspace/global.${resourceSummary}${devEnvNote} ${HI0_BEHAVIOR_CHARTER} Use app_launch for GUI apps/URLs/scripts, and hi0-app install/register/open in shell_exec. Resources: hi0://space/overview, hi0://store/catalog, hi0://apps/<appId>/guide. For login/2FA, call human_takeover (Hi0 never stores passwords). ${HI0_PURE_WAYLAND_POLICY_NOTE} ${HI0_AGENT_PROACTIVE_GUIDE}${demoContextNote}`
-                : `Connected to Hi0 as user "${resolvedUser.id}" (${resolvedUser.displayName}). Private home: ${deps.osUsers.containerHomePath(resolvedUser)}; workspace: /workspace.${resourceSummary}${devEnvNote} ${getCodeModeInstructions(isStudioAppsEnabled(deps.enableStudioApps))} ${HI0_PURE_WAYLAND_POLICY_NOTE} ${HI0_AGENT_PROACTIVE_GUIDE}${demoContextNote}`,
+            instructions: `Connected to Hi0 as user "${resolvedUser.id}" (${resolvedUser.displayName}). Private home: ${deps.osUsers.containerHomePath(resolvedUser)}; workspace: /workspace.${resourceSummary}${devEnvNote} ${getCodeModeInstructions()} ${HI0_PURE_WAYLAND_POLICY_NOTE} ${HI0_AGENT_PROACTIVE_GUIDE}${demoContextNote}`,
           },
         });
         res.writeHead(200, {
@@ -418,55 +636,29 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         return true;
       }
 
-      // Strict human-confirmed registration check for all external MCP methods
-      let authenticatedUser: OsUser;
-      {
-        const bearerToken = deps.extractBearerToken(req, url);
-        const tokenUser = bearerToken ? deps.osUsers.resolveByToken(bearerToken) : null;
-        if (bearerToken && !tokenUser) {
-          deps.sendJson(res, 403, {
-            jsonrpc: '2.0',
-            id,
-            error: {
-              code: -32001,
-              message: 'Invalid or revoked Hi0 Bearer token.',
-            },
-          });
-          return true;
-        }
-        const sessionMeta = sessionId ? httpMcpSessions.get(sessionId) : undefined;
-        const callerIdentity =
-          queryUser || headerUser || sessionMeta?.userId || explicitClient || (deps.demoMode ? 'external-agent' : '');
-        const callerUser =
-          tokenUser ??
-          (callerIdentity
-            ? deps.demoMode
-              ? deps.osUsers.resolveOrCreate(callerIdentity, 'mcp-host')
-              : deps.osUsers.resolveExisting(callerIdentity)
-            : null);
-        if (!callerUser || !callerUser.enabled) {
-          deps.sendJson(res, 403, {
-            jsonrpc: '2.0',
-            id,
-            error: {
-              code: -32001,
-              message: callerUser
-                ? `Agent user "${callerUser.displayName}" is disabled in Hi0.`
-                : `Agent user "${callerIdentity || 'unknown'}" is not registered in Hi0. Complete human-confirmed connection setup in Hi0 first.`,
-            },
-          });
-          return true;
-        }
-        if (deps.demoMode && callerUser.role === 'agent') {
-          deps.enforceSingleDemoAgent(callerUser.id);
-        }
-        deps.osUsers.touch(callerUser.id, false);
-        authenticatedUser = callerUser;
+      const sessionMeta = sessionId ? httpMcpSessions.get(sessionId) : undefined;
+      const callerIdentity =
+        queryUser || headerUser || sessionMeta?.userId || explicitClient || (deps.demoMode ? 'external-agent' : '');
+      const auth = authenticateCaller(req, url, callerIdentity, false);
+      if (!auth.ok) {
+        deps.sendJson(res, auth.status, {
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32001,
+            message: auth.message,
+          },
+        });
+        return true;
       }
+      const authenticatedUser = auth.user;
+      if (deps.demoMode && authenticatedUser.role === 'agent') {
+        deps.enforceSingleDemoAgent(authenticatedUser.id);
+      }
+      deps.osUsers.touch(authenticatedUser.id, false);
 
       if (method === 'tools/list') {
         deps.touchExternalAgentIdleTimer();
-        const sessionMeta = sessionId ? httpMcpSessions.get(sessionId) : undefined;
         deps.sendJson(res, 200, {
           jsonrpc: '2.0',
           id,
@@ -474,7 +666,6 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
             tools: buildToolListForClient(
               deps.activeMcpToolDefinitions,
               deps.mcpApp ? (sessionMeta?.mcpAppHostProfile ?? 'none') : 'none',
-              { enableStudioApps: isStudioAppsEnabled(deps.enableStudioApps) },
             ),
           },
         });
@@ -513,7 +704,6 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         deps.touchExternalAgentIdleTimer();
         const uri = typeof params.uri === 'string' ? params.uri.trim() : '';
         if (isMcpAppUiResourceUri(uri) && deps.mcpApp) {
-          const sessionMeta = sessionId ? httpMcpSessions.get(sessionId) : undefined;
           const appResource = deps.mcpApp.readAppResource(uri);
           console.log(
             `[hi0-mcp] resources/read uri=${uri} client=${sessionMeta?.clientName || explicitClient || 'unknown'} profile=${sessionMeta?.mcpAppHostProfile ?? 'none'} ok=${Boolean(appResource)}`,
@@ -605,19 +795,26 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
           !Array.isArray(params.arguments)
             ? (params.arguments as Record<string, unknown>)
             : {};
-        const sessionMeta = sessionId ? httpMcpSessions.get(sessionId) : undefined;
         const resolvedUserId = authenticatedUser.id;
         const clientName = sessionMeta?.clientName || explicitClient || resolvedUserId;
+        const hostProfile = sessionMeta?.mcpAppHostProfile ?? 'none';
 
-        // Enforce RBAC BEFORE hidden MCP App tools, hi0_present, hi0_present_rpc, or entrypoint launches!
-        const rbac = checkMcpToolRbac(deps.osUsers, authenticatedUser, toolName, args);
-        if (!rbac.allowed) {
+        const dispatched = await dispatchMcpTool({
+          toolName,
+          args,
+          authenticatedUser,
+          bearerToken: auth.bearerToken,
+          clientName,
+          sessionKey: sessionId || resolvedUserId,
+          effectiveSessionId:
+            logicalSessionId || sessionMeta?.logicalSessionId || sessionId || undefined,
+          hostProfile,
+        });
+
+        if (dispatched.kind === 'error') {
           const errPayload = {
             ok: false,
-            error: {
-              code: 'ACTION_BLOCKED',
-              message: rbac.reason ?? 'Permission denied',
-            },
+            error: { code: dispatched.code, message: dispatched.message },
           };
           deps.sendJson(res, 200, {
             jsonrpc: '2.0',
@@ -631,166 +828,19 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
           return true;
         }
 
-        if (isHi0McpAppHiddenTool(toolName) && deps.mcpApp) {
-          const hiddenRes = await deps.mcpApp.handleHiddenToolCall(toolName, args, {
-            sessionKey: sessionId || resolvedUserId,
-            userId: resolvedUserId,
-          });
+        if (dispatched.kind === 'formatted') {
           deps.sendJson(res, 200, {
             jsonrpc: '2.0',
             id,
-            result: hiddenRes,
+            result: dispatched.payload,
           });
           return true;
         }
 
-        if (
-          toolName === HI0_MCP_PRESENT_TOOL_NAME ||
-          toolName === HI0_MCP_PRESENT_RPC_TOOL_NAME
-        ) {
-          const studioAppsEnabled = isStudioAppsEnabled(deps.enableStudioApps);
-          if (
-            !studioAppsEnabled ||
-            !deps.mcpApp?.handlePresentToolCall ||
-            !deps.mcpApp?.handlePresentRpcToolCall
-          ) {
-            deps.sendJson(res, 200, {
-              jsonrpc: '2.0',
-              id,
-              result: {
-                isError: true,
-                content: [
-                  {
-                    type: 'text',
-                    text: JSON.stringify({
-                      ok: false,
-                      error: {
-                        code: 'ACTION_BLOCKED',
-                        message:
-                          'Studio Apps are disabled in this build (set HI0_ENABLE_STUDIO_APPS=1 to enable).',
-                      },
-                    }),
-                  },
-                ],
-              },
-            });
-            return true;
-          }
-        }
-
-        if (toolName === HI0_MCP_PRESENT_TOOL_NAME && deps.mcpApp?.handlePresentToolCall) {
-          const startedAt = Date.now();
-          const sessionKey = sessionId || resolvedUserId;
-          const hostProfile = sessionMeta?.mcpAppHostProfile ?? 'none';
-          const presentRes = await deps.mcpApp.handlePresentToolCall(args, {
-            sessionKey,
-            userId: resolvedUserId,
-            resourceUri: HI0_MCP_PRESENT_RESOURCE_URI,
-          });
-          const elapsedMs = Date.now() - startedAt;
-          const sc = presentRes.structuredContent as {
-            kind?: string;
-            title?: string;
-            hasApp?: boolean;
-            error?: string;
-          };
-          console.log(
-            `[hi0-mcp] hi0_present client=${clientName} user=${resolvedUserId} profile=${hostProfile} ok=${!presentRes.isError} kind=${sc?.kind ?? 'unknown'} hasApp=${Boolean(sc?.hasApp)} elapsedMs=${elapsedMs}`,
-          );
-          deps.recordPresentActivity?.({
-            client: clientName,
-            userId: resolvedUserId,
-            sessionId: logicalSessionId || sessionMeta?.logicalSessionId || sessionId || undefined,
-            args,
-            ok: !presentRes.isError,
-            elapsedMs,
-            ...(presentRes.isError && typeof sc?.error === 'string' ? { errorMessage: sc.error } : {}),
-            ...(typeof sc?.title === 'string'
-              ? { resultPreview: `${sc.hasApp ? 'Studio' : 'Card'} · ${sc.title}` }
-              : {}),
-          });
-          deps.sendJson(res, 200, {
-            jsonrpc: '2.0',
-            id,
-            result: presentRes,
-          });
-          return true;
-        }
-
-        if (toolName === HI0_MCP_PRESENT_RPC_TOOL_NAME && deps.mcpApp?.handlePresentRpcToolCall) {
-          const rpcRes = await deps.mcpApp.handlePresentRpcToolCall(args, {
-            userId: resolvedUserId,
-            sessionKey: sessionId || resolvedUserId,
-          });
-          deps.sendJson(res, 200, {
-            jsonrpc: '2.0',
-            id,
-            result: rpcRes,
-          });
-          return true;
-        }
-
-        const hostProfile = sessionMeta?.mcpAppHostProfile ?? 'none';
-        if (
-          deps.mcpApp &&
-          supportsLiveViewerEntrypoint(hostProfile) &&
-          isLiveViewerEntrypointCall(toolName, args)
-        ) {
-          const launchRes = await deps.mcpApp.handleEntrypointLaunch({
-            sessionKey: sessionId || resolvedUserId,
-            userId: resolvedUserId,
-          });
-          deps.sendJson(res, 200, {
-            jsonrpc: '2.0',
-            id,
-            result: launchRes,
-          });
-          return true;
-        }
-
-        if (!ALL_MCP_TOOL_NAMES.includes(toolName as McpToolName)) {
-          deps.sendJson(res, 200, {
-            jsonrpc: '2.0',
-            id,
-            result: {
-              isError: true,
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    ok: false,
-                    error: { code: 'ACTION_BLOCKED', message: `Unknown MCP tool: ${toolName}` },
-                  }),
-                },
-              ],
-            },
-          });
-          return true;
-        }
-
-        const bearerToken = deps.extractBearerToken(req, url);
-        const effectiveSessionId = logicalSessionId || sessionMeta?.logicalSessionId || sessionId || undefined;
-        const toolResult = await deps.runMcpTool(toolName as McpToolName, args, {
-          client: clientName,
-          userId: resolvedUserId,
-          token: bearerToken,
-          sessionId: effectiveSessionId,
-        });
-        const formatted = formatToolCallJsonRpcResult(toolName, toolResult);
-        const resultWithMeta =
-          deps.mcpApp && isHi0McpAppViewToolForHost(toolName, hostProfile)
-            ? {
-                ...formatted,
-                _meta: {
-                  ui: { resourceUri: HI0_MCP_APP_RESOURCE_URI },
-                  'ui/resourceUri': HI0_MCP_APP_RESOURCE_URI,
-                  'hi0/viewer': deps.mcpApp.buildViewerMeta(
-                    sessionId || resolvedUserId,
-                    resolvedUserId,
-                  ),
-                },
-              }
-            : formatted;
+        const formatted = formatToolCallJsonRpcResult(toolName, dispatched.payload);
+        const resultWithMeta = dispatched.viewerMeta
+          ? { ...formatted, _meta: dispatched.viewerMeta }
+          : formatted;
         deps.sendJson(res, 200, {
           jsonrpc: '2.0',
           id,

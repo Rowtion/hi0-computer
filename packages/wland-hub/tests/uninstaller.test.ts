@@ -331,7 +331,10 @@ test('Hub uninstall endpoints enforce confirm flag, support dryRun, and lock in 
   });
 
   try {
-    const planRes = await fetch(`${hub.url}/api/system/uninstall-plan`);
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const demoAuthHeaders = { 'X-Hi0-Session-Token': demoHub.sessionToken };
+
+    const planRes = await fetch(`${hub.url}/api/system/uninstall-plan`, { headers: authHeaders });
     assert.equal(planRes.status, 200);
     const planJson = (await planRes.json()) as { ok: boolean; plan: { runtimeKind: string } };
     assert.equal(planJson.ok, true);
@@ -339,14 +342,14 @@ test('Hub uninstall endpoints enforce confirm flag, support dryRun, and lock in 
 
     const missingConfirm = await fetch(`${hub.url}/api/system/uninstall`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ dryRun: true }),
     });
     assert.equal(missingConfirm.status, 400);
 
     const dryExec = await fetch(`${hub.url}/api/system/uninstall`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ confirm: true, dryRun: true }),
     });
     assert.equal(dryExec.status, 200);
@@ -356,7 +359,7 @@ test('Hub uninstall endpoints enforce confirm flag, support dryRun, and lock in 
 
     const realExec = await fetch(`${hub.url}/api/system/uninstall`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         confirm: true,
         removeRuntime: true,
@@ -366,7 +369,7 @@ test('Hub uninstall endpoints enforce confirm flag, support dryRun, and lock in 
       }),
     });
     assert.equal(realExec.status, 200);
-    const bootAfter = await fetch(`${hub.url}/api/system/bootstrap`);
+    const bootAfter = await fetch(`${hub.url}/api/system/bootstrap`, { headers: authHeaders });
     assert.equal(bootAfter.status, 200);
     const bootJson = (await bootAfter.json()) as {
       ok: boolean;
@@ -376,11 +379,13 @@ test('Hub uninstall endpoints enforce confirm flag, support dryRun, and lock in 
     assert.equal(bootJson.bootstrap.phase, 'idle');
     assert.equal(bootJson.bootstrap.ready, false);
 
-    const demoPlan = await fetch(`${demoHub.url}/api/system/uninstall-plan`);
+    const demoPlan = await fetch(`${demoHub.url}/api/system/uninstall-plan`, {
+      headers: demoAuthHeaders,
+    });
     assert.equal(demoPlan.status, 403);
     const demoExec = await fetch(`${demoHub.url}/api/system/uninstall`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...demoAuthHeaders },
       body: JSON.stringify({ confirm: true, dryRun: true }),
     });
     assert.equal(demoExec.status, 403);

@@ -800,11 +800,14 @@ export class HostEgressProxy {
     const port = targetUrl.port ? Number.parseInt(targetUrl.port, 10) : 80;
     const method = (req.method ?? 'GET').toUpperCase();
     const rawReqUrl = req.url ?? '';
+    const hostLower = targetUrl.hostname.toLowerCase();
+    const isPreviewLoopbackCandidate =
+      (method === 'GET' || method === 'HEAD') && hostLower === '127.0.0.1';
+    const isDevPortHostCandidate = /^\d+\.hi0\.localhost$/.test(hostLower);
     const isAllowedBrowserLoopback =
       source === 'browser' &&
-      (method === 'GET' || method === 'HEAD') &&
       targetUrl.protocol === 'http:' &&
-      targetUrl.hostname === '127.0.0.1' &&
+      (isPreviewLoopbackCandidate || isDevPortHostCandidate) &&
       Number.isInteger(port) &&
       port >= 1 &&
       port <= 65535 &&
@@ -819,7 +822,7 @@ export class HostEgressProxy {
       );
 
     const decision = isAllowedBrowserLoopback
-      ? ({ ok: true, canonicalHost: '127.0.0.1', resolvedIp: '127.0.0.1', family: 4 } as const)
+      ? ({ ok: true, canonicalHost: hostLower, resolvedIp: '127.0.0.1', family: 4 } as const)
       : await this.evaluateDestination('HTTP', targetUrl.hostname, port, source);
     if (req.destroyed || res.destroyed) return;
     if (!decision.ok) {
@@ -837,13 +840,18 @@ export class HostEgressProxy {
       if (HOP_BY_HOP_HEADERS.has(lk)) continue;
       if (
         isAllowedBrowserLoopback &&
+        isPreviewLoopbackCandidate &&
         (lk === 'origin' || lk === 'cookie' || lk === 'authorization')
       ) {
         continue;
       }
       outHeaders[k] = v;
     }
-    outHeaders.host = isAllowedBrowserLoopback ? `127.0.0.1:${port}` : targetUrl.host;
+    outHeaders.host = isAllowedBrowserLoopback
+      ? isPreviewLoopbackCandidate
+        ? `127.0.0.1:${port}`
+        : `${hostLower}:${port}`
+      : targetUrl.host;
 
     let activeUpRes: IncomingMessage | null = null;
     const upReq = httpRequest(

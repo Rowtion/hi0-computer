@@ -416,25 +416,34 @@ test('P0-2a: HTTP Upgrade smuggling blocked on non-hijack endpoints, missing Con
   assert.equal(rNon101.getMode(), 'blocked');
   assert.equal(rNon101.push(Buffer.from(evilCreateReq, 'latin1')), null);
 
-  // 6. Valid hijack endpoint (/session and /containers/{id}/attach) enters passthrough ONLY after HTTP/1.1 101
+  // 6. P0-3/D3: /session h2c BuildKit passthrough is STRICTLY BLOCKED, while valid
+  // hijack endpoint (/containers/{id}/attach) enters passthrough ONLY after HTTP/1.1 101
   const rSession = new DockerRequestPathRewriter(() => ctx);
   const sessionReq = Buffer.from(
     'POST /v1.45/session HTTP/1.1\r\nHost: docker\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n',
     'latin1',
   );
-  assert.ok(rSession.push(sessionReq));
-  assert.equal(rSession.getMode(), 'awaiting_upgrade_101');
-  assert.equal(rSession.inspectUpstreamResponse(Buffer.from('HTTP/1.1 101 ', 'latin1')), 'pending');
-  assert.equal(rSession.getMode(), 'awaiting_upgrade_101');
+  assert.equal(rSession.push(sessionReq), null);
+  assert.equal(rSession.getMode(), 'blocked');
+
+  const rAttach2 = new DockerRequestPathRewriter(() => ctx);
+  const attachReq2 = Buffer.from(
+    'POST /v1.45/containers/abc123/attach?stream=1 HTTP/1.1\r\nHost: docker\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n',
+    'latin1',
+  );
+  assert.ok(rAttach2.push(attachReq2));
+  assert.equal(rAttach2.getMode(), 'awaiting_upgrade_101');
+  assert.equal(rAttach2.inspectUpstreamResponse(Buffer.from('HTTP/1.1 101 ', 'latin1')), 'pending');
+  assert.equal(rAttach2.getMode(), 'awaiting_upgrade_101');
   assert.equal(
-    rSession.inspectUpstreamResponse(
-      Buffer.from('Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n', 'latin1'),
+    rAttach2.inspectUpstreamResponse(
+      Buffer.from('Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n', 'latin1'),
     ),
     'passthrough',
   );
-  assert.equal(rSession.getMode(), 'passthrough');
-  const rawFrame = Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n', 'latin1');
-  assert.deepEqual(rSession.push(rawFrame), rawFrame);
+  assert.equal(rAttach2.getMode(), 'passthrough');
+  const rawFrame = Buffer.from('raw-attach-stream-bytes', 'latin1');
+  assert.deepEqual(rAttach2.push(rawFrame), rawFrame);
 });
 
 test(
@@ -550,13 +559,16 @@ test('P0-2b: Duplicate case-variant / Go-folded JSON keys are rejected and valid
   );
   assert.equal(goFoldTrick.blocked, true);
 
-  // Valid payload with no binds MUST still be re-serialized (never forwarding untouched rawJson with weird formatting)
+  // Valid payload with no binds MUST still be re-serialized and stamped with hi0.managed=true
   const rawWithWhitespace = '{\n  "Image" : "alpine" , "HostConfig" : { "AutoRemove" : true }\n}';
   const clean = rewriteDockerCreatePayload(rawWithWhitespace, ctx);
   assert.equal(clean.blocked, undefined);
   assert.equal(clean.rewritten, false);
   assert.notEqual(clean.body, rawWithWhitespace);
-  assert.equal(clean.body, '{"Image":"alpine","HostConfig":{"AutoRemove":true}}');
+  assert.equal(
+    clean.body,
+    '{"Image":"alpine","HostConfig":{"AutoRemove":true},"Labels":{"hi0.managed":"true"}}',
+  );
 });
 
 test('P0-2c: Windows drive binds (C:\\...:/host) and invalid volume names are blocked while valid named volumes pass', () => {

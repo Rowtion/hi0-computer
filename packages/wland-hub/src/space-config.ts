@@ -11,12 +11,12 @@ import {
   readdirSync,
   readFileSync,
   readSync,
-  realpathSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
   writeSync,
+  type Stats,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, posix, relative, resolve, sep } from 'node:path';
@@ -25,6 +25,7 @@ import {
   isPathEqualOrInside,
   isWindowsDriveRoot,
   normalizeComparablePath,
+  realpathCanonical,
 } from './platform.js';
 
 export interface LinkedHostFolder {
@@ -321,12 +322,6 @@ export function isSensitiveHostRoot(
   return forbiddenPrefixes.some((prefix) => isPathEqualOrInside(resolvedPath, prefix, platform));
 }
 
-function realpathCanonical(targetPath: string): string {
-  return typeof realpathSync.native === 'function'
-    ? realpathSync.native(targetPath)
-    : realpathSync(targetPath);
-}
-
 function assertSafeSharedAncestors(
   rootReal: string,
   parentDir: string,
@@ -522,6 +517,218 @@ export function safeWriteSharedFile(
   }
 }
 
+/**
+ * Open a regular file using `O_NOFOLLOW` + `lstatSync`/`fstatSync` inode identity verification
+ * to prevent container-to-host symlink TOCTOU races on shared directories.
+ * Caller is responsible for closing the returned `fd` (or handing it to a stream with `autoClose: true`).
+ */
+export function safeOpenRegularFileNoFollow(
+  filePath: string,
+  options?: { flags?: number },
+): { fd: number; stats: Stats } {
+  const lst = lstatSync(filePath, { bigint: true });
+  if (lst.isSymbolicLink()) {
+    throw Object.assign(new Error('Refusing to open symbolic link'), { code: 'ELOOP' });
+  }
+  if (!lst.isFile()) {
+    throw Object.assign(new Error('Target path is not a regular file'), { code: 'EISDIR' });
+  }
+  const openFlags = (options?.flags ?? constants.O_RDONLY) | (constants.O_NOFOLLOW ?? 0);
+  const fd = openSync(filePath, openFlags);
+  try {
+    const fstBig = fstatSync(fd, { bigint: true });
+    const sameIdentity =
+      process.platform === 'win32'
+        ? (lst.ino === 0n || fstBig.ino === 0n || fstBig.ino === lst.ino) && !lstatSync(filePath).isSymbolicLink()
+        : fstBig.ino === lst.ino && fstBig.dev === lst.dev;
+    if (!fstBig.isFile() || !sameIdentity) {
+      throw Object.assign(new Error('File changed type or inode during open'), { code: 'EACCES' });
+    }
+    return { fd, stats: fstatSync(fd) };
+  } catch (err) {
+    try {
+      closeSync(fd);
+    } catch {
+      // Ignore close error
+    }
+    throw err;
+  }
+}
+
+/**
+ * Safely read up to `maxBytes` (or full file) from a regular file using `O_NOFOLLOW` + `fstatSync`.
+ */
+export function safeReadFileNoFollow(
+  filePath: string,
+  options?: { maxBytes?: number; failIfLargerThan?: number },
+): { data: Buffer; stats: Stats; truncated: boolean } {
+  const { fd, stats } = safeOpenRegularFileNoFollow(filePath);
+  try {
+    if (options?.failIfLargerThan !== undefined && stats.size > options.failIfLargerThan) {
+      throw Object.assign(
+        new Error(`File exceeds size limit (${options.failIfLargerThan} bytes)`),
+        { code: 'EFBIG', size: stats.size },
+      );
+    }
+    const maxBytes = options?.maxBytes !== undefined ? Math.max(0, options.maxBytes) : stats.size;
+    const toRead = Math.min(stats.size, maxBytes);
+    const buf = Buffer.allocUnsafe(toRead);
+    let offset = 0;
+    while (offset < toRead) {
+      const n = readSync(fd, buf, offset, toRead - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return {
+      data: offset === toRead ? buf : buf.subarray(0, offset),
+      stats,
+      truncated: stats.size > maxBytes,
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Safely write or append to a regular file using `O_NOFOLLOW` + `lstatSync`/`fstatSync`,
+ * rejecting existing or dangling symlinks and directories.
+ */
+export function safeWriteFileNoFollow(
+  filePath: string,
+  data: Buffer,
+  options?: { append?: boolean; mode?: number },
+): void {
+  try {
+    const lst = lstatSync(filePath);
+    if (lst.isSymbolicLink()) {
+      throw Object.assign(new Error('Refusing to write through symbolic link'), { code: 'ELOOP' });
+    }
+    if (lst.isDirectory()) {
+      throw Object.assign(new Error('Refusing to overwrite directory'), { code: 'EISDIR' });
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+  const flags =
+    constants.O_WRONLY |
+    constants.O_CREAT |
+    (options?.append ? constants.O_APPEND : constants.O_TRUNC) |
+    (constants.O_NOFOLLOW ?? 0);
+  const fd = openSync(filePath, flags, options?.mode ?? 0o644);
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) {
+      throw Object.assign(new Error('Write target is not a regular file'), { code: 'EACCES' });
+    }
+    let offset = 0;
+    while (offset < data.length) {
+      offset += writeSync(fd, data, offset, data.length - offset);
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Safely create directory components starting from an existing confined ancestor without
+ * traversing any symlinked directory component.
+ */
+export function safeMkdirNoFollow(dirPath: string, boundaryRoot?: string): void {
+  const absDir = resolve(dirPath);
+  const rootReal = boundaryRoot && existsSync(boundaryRoot) ? realpathCanonical(boundaryRoot) : null;
+  if (rootReal) {
+    assertSafeSharedAncestors(rootReal, absDir, true);
+    return;
+  }
+  // Walk up to nearest existing non-symlink directory, rejecting any dangling symlink ancestor
+  const missing: string[] = [];
+  let cur = absDir;
+  for (let i = 0; i < 64; i += 1) {
+    try {
+      const lst = lstatSync(cur);
+      if (lst.isSymbolicLink()) {
+        const realCur = realpathCanonical(cur);
+        if (!statSync(realCur).isDirectory()) {
+          throw Object.assign(new Error(`Ancestor is not a directory: ${cur}`), { code: 'ENOTDIR' });
+        }
+        cur = realCur;
+        break;
+      }
+      if (!lst.isDirectory()) {
+        throw Object.assign(new Error(`Ancestor is not a directory: ${cur}`), { code: 'ENOTDIR' });
+      }
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      missing.unshift(basename(cur));
+      cur = parent;
+    }
+  }
+  for (const part of missing) {
+    cur = join(cur, part);
+    try {
+      mkdirSync(cur, { mode: 0o755 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+    }
+    const lst = lstatSync(cur);
+    if (lst.isSymbolicLink()) {
+      throw Object.assign(new Error(`Symlink directory component rejected: ${cur}`), { code: 'ELOOP' });
+    }
+    if (!lst.isDirectory()) {
+      throw Object.assign(new Error(`Path component is not a directory: ${cur}`), { code: 'ENOTDIR' });
+    }
+  }
+}
+
+/**
+ * Safely copy a file or directory tree without following symlinks (`O_NOFOLLOW` + `fstatSync`).
+ */
+export function safeCopyNoFollow(
+  srcPath: string,
+  destPath: string,
+  options?: { destBoundaryRoot?: string; maxDepth?: number },
+): void {
+  const maxDepth = options?.maxDepth ?? 32;
+  const copyRec = (src: string, dst: string, depth: number): void => {
+    if (depth > maxDepth) {
+      throw Object.assign(new Error('Directory copy exceeded maximum nesting depth'), { code: 'ELOOP' });
+    }
+    const lst = lstatSync(src);
+    if (lst.isSymbolicLink()) {
+      throw Object.assign(new Error(`Refusing to copy symbolic link: ${src}`), { code: 'ELOOP' });
+    }
+    if (lst.isFile()) {
+      safeMkdirNoFollow(dirname(dst), options?.destBoundaryRoot);
+      const { data } = safeReadFileNoFollow(src);
+      safeWriteFileNoFollow(dst, data, { mode: lst.mode & 0o777 });
+      return;
+    }
+    if (lst.isDirectory()) {
+      safeMkdirNoFollow(dst, options?.destBoundaryRoot);
+      const entries = readdirSync(src, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) {
+          throw Object.assign(
+            new Error(`Refusing to copy symbolic link inside directory: ${entry.name}`),
+            { code: 'ELOOP' },
+          );
+        }
+        copyRec(join(src, entry.name), join(dst, entry.name), depth + 1);
+      }
+      return;
+    }
+    throw Object.assign(new Error(`Unsupported file type for copy: ${src}`), { code: 'EACCES' });
+  };
+  copyRec(srcPath, destPath, 0);
+}
+
 export function validateLinkedHostFolder(
   rawHostPath: string,
   spaceDir: string,
@@ -597,14 +804,40 @@ function resolveInsideRoot(root: string, rel: string, originalRef: string): stri
         throw err;
       }
     }
-    // Walk up to nearest existing ancestor and ensure it does not escape realRoot via symlink
+    // Walk up to nearest existing ancestor via lstatSync (so dangling intermediate symlinks
+    // are caught instead of skipped by existsSync) and ensure it stays inside realRoot.
     let ancestor = dirname(full);
     const tailSegments: string[] = [basename(full)];
-    while (ancestor && ancestor !== dirname(ancestor) && !existsSync(ancestor)) {
+    let ancestorFound = false;
+    while (ancestor && ancestor !== dirname(ancestor)) {
+      let ancestorLst: Stats | null = null;
+      try {
+        ancestorLst = lstatSync(ancestor);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          throw err;
+        }
+      }
+      if (ancestorLst) {
+        if (ancestorLst.isSymbolicLink()) {
+          let realLinkAncestor: string;
+          try {
+            realLinkAncestor = realpathCanonical(ancestor);
+          } catch {
+            // Dangling intermediate symlink: fail closed!
+            throw new Error(`Path symlink escapes Space directory: ${originalRef}`);
+          }
+          if (!isPathEqualOrInside(realLinkAncestor, realRoot)) {
+            throw new Error(`Path symlink escapes Space directory: ${originalRef}`);
+          }
+        }
+        ancestorFound = true;
+        break;
+      }
       tailSegments.unshift(basename(ancestor));
       ancestor = dirname(ancestor);
     }
-    if (existsSync(ancestor)) {
+    if (ancestorFound || existsSync(ancestor)) {
       const realAncestor = realpathCanonical(ancestor);
       if (!isPathEqualOrInside(realAncestor, realRoot)) {
         throw new Error(`Path symlink escapes Space directory: ${originalRef}`);

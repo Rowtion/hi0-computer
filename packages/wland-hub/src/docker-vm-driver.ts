@@ -58,9 +58,6 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
       this.vmName,
       '--cap-add',
       'NET_ADMIN',
-      '--cap-add',
-      'SYS_ADMIN',
-      ...(existsSync('/dev/fuse') ? ['--device', '/dev/fuse'] : []),
       '--cpus',
       String(this.cpus),
       '--memory',
@@ -260,7 +257,7 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
       args: [
         'exec',
         '-u',
-        'shelluser',
+        'guiuser',
         '-w',
         resolvedCwd,
         this.vmName,
@@ -291,9 +288,10 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
     if (options?.interactive !== false) {
       args.push('-i');
     }
-    const targetUser = options?.user ?? 'root';
+    const requestedUser = options?.user ?? 'root';
+    const targetUser = requestedUser === 'shelluser' ? 'guiuser' : requestedUser;
     args.push('-u', targetUser, '-w', options?.cwd || '/workspace', this.vmName);
-    if (targetUser === 'shelluser') {
+    if (targetUser !== 'root') {
       args.push('/usr/bin/env', '-u', 'HI0_LAUNCHER_TOKEN');
     }
     args.push('python3', ...pythonArgs);

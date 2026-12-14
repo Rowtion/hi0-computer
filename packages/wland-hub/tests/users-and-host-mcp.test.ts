@@ -354,9 +354,11 @@ test('Hub /mcp?user= auto-registers OS user, defaults shell cwd to user home, an
   });
 
   try {
-    // 1. 1-click install Claude Code via API
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    // 1. 1-click install Claude Code via API (provisions per-client Bearer token into ~/.claude.json per D6)
     const installRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/install`, {
       method: 'POST',
+      headers: authHeaders,
     });
     assert.equal(installRes.status, 200);
     const installBody = (await installRes.json()) as {
@@ -369,10 +371,17 @@ test('Hub /mcp?user= auto-registers OS user, defaults shell cwd to user home, an
     assert.equal(installBody.user.id, 'claude-code');
     assert.equal(installBody.user.homeDir, 'users/claude-code');
 
+    const provisionedClaudeCfg = JSON.parse(readFileSync(join(fakeHome, '.claude.json'), 'utf8')) as {
+      mcpServers?: { hi0?: { headers?: { Authorization?: string } } };
+    };
+    const provisionedAuth = provisionedClaudeCfg.mcpServers?.hi0?.headers?.Authorization ?? '';
+    assert.match(provisionedAuth, /^Bearer hi0_u_/);
+    const mcpAuth = { Authorization: provisionedAuth };
+
     // 2. Call /mcp?user=claude-code initialize + shell_exec without cwd -> defaults to /workspace/users/claude-code
     const initRes = await fetch(`${hub.url}/mcp?user=claude-code`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...mcpAuth },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 1,
@@ -387,7 +396,7 @@ test('Hub /mcp?user= auto-registers OS user, defaults shell cwd to user home, an
 
     const callRes = await fetch(`${hub.url}/mcp?user=claude-code`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessionId },
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessionId, ...mcpAuth },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 2,
@@ -402,14 +411,14 @@ test('Hub /mcp?user= auto-registers OS user, defaults shell cwd to user home, an
     // 3. Revoke shellExec permission via PATCH /api/users/claude-code -> subsequent shell_exec blocked!
     const patchRes = await fetch(`${hub.url}/api/users/claude-code`, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ permissions: { shellExec: false } }),
     });
     assert.equal(patchRes.status, 200);
 
     const blockedRes = await fetch(`${hub.url}/mcp?user=claude-code`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessionId },
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessionId, ...mcpAuth },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 3,
@@ -426,6 +435,7 @@ test('Hub /mcp?user= auto-registers OS user, defaults shell cwd to user home, an
     // 4. Test real /api/mcp/clients/:id/test and Streamable HTTP GET/DELETE /mcp behavior
     const testConnRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/test`, {
       method: 'POST',
+      headers: authHeaders,
     });
     assert.equal(testConnRes.status, 200);
     const testConnJson = (await testConnRes.json()) as {
@@ -448,13 +458,14 @@ test('Hub /mcp?user= auto-registers OS user, defaults shell cwd to user home, an
 
     const delMcpRes = await fetch(`${hub.url}/mcp`, {
       method: 'DELETE',
-      headers: { 'Mcp-Session-Id': sessionId },
+      headers: { 'Mcp-Session-Id': sessionId, ...mcpAuth },
     });
     assert.equal(delMcpRes.status, 204);
 
     // 5. Removing host client config via DELETE /api/mcp/clients/:id also removes its OS user record
     const removeClientRes = await fetch(`${hub.url}/api/mcp/clients/claude-code`, {
       method: 'DELETE',
+      headers: authHeaders,
     });
     assert.equal(removeClientRes.status, 200);
     const removeClientJson = (await removeClientRes.json()) as {
@@ -566,18 +577,19 @@ test('Hub enforces zero-custody passwords: /api/agent/vault returns 410, hi0://v
   });
 
   try {
-    // 1. All /api/agent/vault* routes return 410 Gone
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    // 1. Legacy /api/agent/vault* tombstone routes removed -> 404 Not Found
     const imp1 = await fetch(`${hub.url}/api/agent/vault/import`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ entries: [] }),
     });
-    assert.equal(imp1.status, 410);
+    assert.equal(imp1.status, 404);
 
     // 2. Register an agent user, initialize MCP session, and verify hi0://vault/credentials is absent
     const createUserRes = await fetch(`${hub.url}/api/users`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         id: 'test-agent',
         displayName: 'Test Agent',
@@ -585,10 +597,13 @@ test('Hub enforces zero-custody passwords: /api/agent/vault returns 410, hi0://v
       }),
     });
     assert.equal(createUserRes.status, 200);
+    const createUserJson = (await createUserRes.json()) as { token?: string };
+    assert.ok(createUserJson.token);
+    const mcpAuth = { Authorization: `Bearer ${createUserJson.token}` };
 
     const initRes = await fetch(`${hub.url}/mcp?user=test-agent`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...mcpAuth },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 1,
@@ -601,7 +616,7 @@ test('Hub enforces zero-custody passwords: /api/agent/vault returns 410, hi0://v
 
     const listRes = await fetch(`${hub.url}/mcp?user=test-agent`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessionId },
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessionId, ...mcpAuth },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 2,
@@ -619,7 +634,7 @@ test('Hub enforces zero-custody passwords: /api/agent/vault returns 410, hi0://v
 
     const readVaultRes = await fetch(`${hub.url}/mcp?user=test-agent`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessionId },
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessionId, ...mcpAuth },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 3,
@@ -635,7 +650,7 @@ test('Hub enforces zero-custody passwords: /api/agent/vault returns 410, hi0://v
     // 3. ui_act fill_credential is explicitly blocked and directs agents to human_takeover
     const denyFillRes = await fetch(`${hub.url}/mcp?user=test-agent`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessionId },
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessionId, ...mcpAuth },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 4,

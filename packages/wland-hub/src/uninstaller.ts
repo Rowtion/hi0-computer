@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
@@ -543,7 +544,10 @@ function defaultSpawnDetachedMacCleanup(args: {
   appBundlePath: string | null;
   baseDataDir: string | null;
 }): void {
-  const scriptPath = join(tmpdir(), `hi0-uninstall-${process.pid}-${Date.now()}.sh`);
+  const scriptPath = join(
+    tmpdir(),
+    `hi0-uninstall-${process.pid}-${randomBytes(12).toString('hex')}.sh`,
+  );
   const script = [
     '#!/bin/sh',
     'SHELL_PID="$1"',
@@ -567,7 +571,7 @@ function defaultSpawnDetachedMacCleanup(args: {
     'rm -f "$SELF" 2>/dev/null || true',
     '',
   ].join('\n');
-  writeFileSync(scriptPath, script, { mode: 0o700 });
+  writeFileSync(scriptPath, script, { flag: 'wx', mode: 0o700 });
   const child = spawn(
     '/bin/sh',
     [

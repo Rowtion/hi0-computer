@@ -1,12 +1,16 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, statSync, writeFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import * as net from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, posix, resolve, win32 } from 'node:path';
 import type { HarnessRootEntry } from './hostfs-relay.js';
-import { isPathEqualOrInside } from './platform.js';
+import { isPathEqualOrInside, realpathCanonical } from './platform.js';
 import type { LinkedHostFolder } from './space-config.js';
 import type { GuestExecSpec } from './vm-driver.js';
+
+export const HI0_DOCKER_MANAGED_LABEL_KEY = 'hi0.managed';
+export const HI0_DOCKER_MANAGED_LABEL_VALUE = 'true';
 
 export interface DetectedHostDocker {
   available: boolean;
@@ -28,6 +32,8 @@ export interface DockerPathMappingContext {
   workspaceDir: string;
   linkedFolders: readonly LinkedHostFolder[];
   harnessRoots?: readonly HarnessRootEntry[];
+  /** Optional policy predicate verifying that a referenced Docker named volume is Hi0-managed. */
+  isManagedVolume?: (volumeName: string) => boolean;
 }
 
 function isAccessibleSocket(p: string): boolean {
@@ -96,10 +102,6 @@ function joinHostSubpath(base: string, rel: string): string {
   if (!rel) return base;
   const isWin = /^[a-zA-Z]:[\\/]/.test(base) || base.startsWith('\\\\') || base.includes('\\');
   return isWin ? win32.join(base, ...rel.split('/')) : posix.join(base, ...rel.split('/'));
-}
-
-function realpathCanonical(p: string): string {
-  return typeof realpathSync.native === 'function' ? realpathSync.native(p) : realpathSync(p);
 }
 
 /**
@@ -421,6 +423,17 @@ function isDisallowedSecurityOpt(opt: unknown): boolean {
     // Reject custom inline seccomp JSON profiles, file paths, and anything other than default/builtin
     return profile !== 'default' && profile !== 'builtin';
   }
+  const apparmorMatch = /^apparmor[:=](.*)$/i.exec(trimmed);
+  if (apparmorMatch) {
+    const profile = apparmorMatch[1]!.trim().toLowerCase();
+    return profile !== 'default' && profile !== 'docker-default';
+  }
+  const labelMatch = /^label[:=](.*)$/i.exec(trimmed);
+  if (labelMatch) {
+    // Reject non-default SELinux labels (e.g. `label=type:spc_t`, `label=user:...`, `label=disable`)
+    const val = labelMatch[1]!.trim().toLowerCase();
+    return val !== 'default';
+  }
   const sysPathsMatch = /^systempaths[:=](.*)$/i.exec(trimmed);
   if (sysPathsMatch) {
     const val = sysPathsMatch[1]!.trim().toLowerCase();
@@ -435,6 +448,7 @@ const DISALLOWED_DOCKER_CAPS = new Set([
   'NET_ADMIN',
   'BPF',
   'PERFMON',
+  'CHECKPOINT_RESTORE',
   'SYS_PTRACE',
   'SYS_MODULE',
   'SYS_RAWIO',
@@ -487,21 +501,56 @@ function enforceReadOnlyBindRest(rest: string): string {
   return `${targetPart}:${rawOpts.join(',')}`;
 }
 
+function stampHi0ManagedLabel(
+  obj: Record<string, unknown>,
+  rawJson: string,
+): { ok: true } | { ok: false; blockReason: string; body: string } {
+  const labelsProp = getCaseInsensitiveProp(obj, 'labels');
+  if (labelsProp && labelsProp.value !== null && labelsProp.value !== undefined) {
+    if (typeof labelsProp.value !== 'object' || Array.isArray(labelsProp.value)) {
+      return {
+        ok: false,
+        body: rawJson,
+        blockReason: 'Invalid Labels field in Docker create payload',
+      };
+    }
+    const labelsObj = { ...(labelsProp.value as Record<string, unknown>) };
+    labelsObj[HI0_DOCKER_MANAGED_LABEL_KEY] = HI0_DOCKER_MANAGED_LABEL_VALUE;
+    obj[labelsProp.key] = labelsObj;
+  } else {
+    obj.Labels = { [HI0_DOCKER_MANAGED_LABEL_KEY]: HI0_DOCKER_MANAGED_LABEL_VALUE };
+  }
+  return { ok: true };
+}
+
 /**
  * Rewrite `HostConfig.Binds` and `HostConfig.Mounts` (type=bind) in a Docker
  * `POST /containers/create` JSON payload from Hi0 container paths to host paths,
- * and fail-closed on host-escape configurations (unmapped host binds, privileged,
- * host namespaces, dangerous capabilities, devices, unconfined seccomp/apparmor).
+ * stamp `Labels['hi0.managed'] = 'true'`, and fail-closed on host-escape configurations
+ * (unmapped host binds, unmanaged named volumes, privileged, host namespaces, dangerous
+ * capabilities, DeviceRequests, Runtime, CgroupParent, devices, unconfined seccomp/apparmor/SELinux).
  */
 export function rewriteDockerCreatePayload(
   rawJson: string,
   ctx: DockerPathMappingContext,
-): { rewritten: boolean; body: string; translatedCount: number; blocked?: boolean; blockReason?: string } {
+): {
+  rewritten: boolean;
+  body: string;
+  translatedCount: number;
+  namedVolumes?: string[];
+  blocked?: boolean;
+  blockReason?: string;
+} {
   const strict = parseStrictDockerJsonObject(rawJson, 'container create');
   if (!strict.ok) {
     return { rewritten: false, body: rawJson, translatedCount: 0, blocked: true, blockReason: strict.reason };
   }
   const parsed = strict.value;
+
+  const labelRes = stampHi0ManagedLabel(parsed, rawJson);
+  if (!labelRes.ok) {
+    return { rewritten: false, body: rawJson, translatedCount: 0, blocked: true, blockReason: labelRes.blockReason };
+  }
 
   // Also guard top-level legacy VolumesFrom before HostConfig check
   const topVolFrom = getCaseInsensitiveProp(parsed, 'volumesfrom');
@@ -527,13 +576,27 @@ export function rewriteDockerCreatePayload(
       ? (hcProp.value as Record<string, unknown>)
       : null;
   if (!hostConfig) {
-    return { rewritten: false, body: JSON.stringify(parsed), translatedCount: 0 };
+    return { rewritten: false, body: JSON.stringify(parsed), translatedCount: 0, namedVolumes: [] };
   }
 
-  // Security policy: reject host-escape container privileges, VolumesFrom, MaskedPaths/ReadonlyPaths & namespaces
+  // Security policy: reject host-escape container privileges, DeviceRequests, Runtime, CgroupParent, VolumesFrom, MaskedPaths/ReadonlyPaths & namespaces
   const privProp = getCaseInsensitiveProp(hostConfig, 'privileged');
   if (privProp?.value === true) {
     return { rewritten: false, body: rawJson, translatedCount: 0, blocked: true, blockReason: 'Privileged containers are blocked by Hi0 sandbox policy' };
+  }
+  const devReqsProp = getCaseInsensitiveProp(hostConfig, 'devicerequests');
+  if (devReqsProp?.value !== undefined && devReqsProp?.value !== null) {
+    if (!Array.isArray(devReqsProp.value) || devReqsProp.value.length > 0) {
+      return { rewritten: false, body: rawJson, translatedCount: 0, blocked: true, blockReason: 'DeviceRequests is blocked by Hi0 sandbox policy' };
+    }
+  }
+  const runtimeProp = getCaseInsensitiveProp(hostConfig, 'runtime');
+  if (runtimeProp?.value !== undefined && runtimeProp?.value !== null && runtimeProp?.value !== '') {
+    return { rewritten: false, body: rawJson, translatedCount: 0, blocked: true, blockReason: 'Custom HostConfig.Runtime is blocked by Hi0 sandbox policy' };
+  }
+  const cgroupParentProp = getCaseInsensitiveProp(hostConfig, 'cgroupparent');
+  if (cgroupParentProp?.value !== undefined && cgroupParentProp?.value !== null && cgroupParentProp?.value !== '') {
+    return { rewritten: false, body: rawJson, translatedCount: 0, blocked: true, blockReason: 'HostConfig.CgroupParent is blocked by Hi0 sandbox policy' };
   }
   const volFromProp = getCaseInsensitiveProp(hostConfig, 'volumesfrom');
   if (volFromProp?.value !== undefined && volFromProp?.value !== null) {
@@ -622,6 +685,7 @@ export function rewriteDockerCreatePayload(
   }
 
   let translatedCount = 0;
+  const namedVolumes: string[] = [];
 
   // 1. HostConfig.Binds: ["source:target[:mode]", ...]
   const bindsProp = getCaseInsensitiveProp(hostConfig, 'binds');
@@ -671,7 +735,16 @@ export function rewriteDockerCreatePayload(
           blockReason: `Unmapped host bind mount (${src}) is blocked; only /workspace, /projects/*, and /host/* may be mounted`,
         };
       } else if (DOCKER_NAMED_VOLUME_RE.test(src)) {
-        // Strictly validated named Docker volume (e.g. "named_vol:/data")
+        if (ctx.isManagedVolume && !ctx.isManagedVolume(src)) {
+          return {
+            rewritten: false,
+            body: rawJson,
+            translatedCount: 0,
+            blocked: true,
+            blockReason: `Non-managed host Docker volume (${src}) is blocked by Hi0 sandbox policy`,
+          };
+        }
+        namedVolumes.push(src);
         nextBinds.push(entry);
       } else {
         return {
@@ -736,6 +809,18 @@ export function rewriteDockerCreatePayload(
             blockReason: `Invalid named volume source (${src}) in Mounts is blocked by Hi0 sandbox policy`,
           };
         }
+        if (src) {
+          if (ctx.isManagedVolume && !ctx.isManagedVolume(src)) {
+            return {
+              rewritten: false,
+              body: rawJson,
+              translatedCount: 0,
+              blocked: true,
+              blockReason: `Non-managed host Docker volume (${src}) is blocked by Hi0 sandbox policy`,
+            };
+          }
+          namedVolumes.push(src);
+        }
         nextMounts.push(item);
         continue;
       }
@@ -789,6 +874,7 @@ export function rewriteDockerCreatePayload(
     rewritten: translatedCount > 0,
     body: JSON.stringify(parsed),
     translatedCount,
+    namedVolumes,
   };
 }
 
@@ -851,6 +937,45 @@ export function validateDockerVolumeCreatePayload(
     };
   }
 
+  const labelRes = stampHi0ManagedLabel(parsed, rawJson);
+  if (!labelRes.ok) {
+    return { body: rawJson, blocked: true, blockReason: labelRes.blockReason };
+  }
+
+  return { body: JSON.stringify(parsed) };
+}
+
+/**
+ * Validate a Docker `POST /networks/create` JSON payload.
+ * Blocks host/macvlan/ipvlan drivers and always stamps `Labels['hi0.managed'] = 'true'`.
+ */
+export function validateDockerNetworkCreatePayload(
+  rawJson: string,
+): { body: string; blocked?: boolean; blockReason?: string } {
+  const strict = parseStrictDockerJsonObject(rawJson, 'network create');
+  if (!strict.ok) {
+    return { body: rawJson, blocked: true, blockReason: strict.reason };
+  }
+  const parsed = strict.value;
+
+  const driverProp = getCaseInsensitiveProp(parsed, 'driver');
+  if (driverProp?.value !== undefined && driverProp?.value !== null && driverProp?.value !== '') {
+    const cleanDriver =
+      typeof driverProp.value === 'string' ? driverProp.value.trim().toLowerCase() : '';
+    if (cleanDriver !== 'bridge' && cleanDriver !== 'overlay') {
+      return {
+        body: rawJson,
+        blocked: true,
+        blockReason: `Docker network driver (${String(driverProp.value)}) is blocked by Hi0 sandbox policy`,
+      };
+    }
+  }
+
+  const labelRes = stampHi0ManagedLabel(parsed, rawJson);
+  if (!labelRes.ok) {
+    return { body: rawJson, blocked: true, blockReason: labelRes.blockReason };
+  }
+
   return { body: JSON.stringify(parsed) };
 }
 
@@ -883,20 +1008,141 @@ export function validateDockerExecCreatePayload(
 const DOCKER_CREATE_PATH_RE = /^(?:\/v\d+(?:\.\d+)?)?\/containers\/create$/i;
 const DOCKER_ARCHIVE_PATH_RE = /^(?:\/v\d+(?:\.\d+)?)?\/containers\/[^/]+\/archive$/i;
 const DOCKER_GRPC_PATH_RE = /^(?:\/v\d+(?:\.\d+)?)?\/grpc(?:\/|$)/i;
+const DOCKER_SESSION_PATH_RE = /^(?:\/v\d+(?:\.\d+)?)?\/session(?:\/|$)/i;
+const DOCKER_BUILD_PATH_RE = /^(?:\/v\d+(?:\.\d+)?)?\/build$/i;
 const DOCKER_SERVICES_PATH_RE = /^(?:\/v\d+(?:\.\d+)?)?\/services(?:\/|$)/i;
 const DOCKER_PLUGINS_PATH_RE = /^(?:\/v\d+(?:\.\d+)?)?\/plugins(?:\/|$)/i;
 const DOCKER_VOLUMES_CREATE_PATH_RE = /^(?:\/v\d+(?:\.\d+)?)?\/volumes\/create$/i;
+const DOCKER_NETWORKS_CREATE_PATH_RE = /^(?:\/v\d+(?:\.\d+)?)?\/networks\/create$/i;
 const DOCKER_EXEC_CREATE_PATH_RE = /^(?:\/v\d+(?:\.\d+)?)?\/containers\/[^/]+\/exec$/i;
 const DOCKER_HIJACK_PATH_RE =
-  /^(?:\/v\d+(?:\.\d+)?)?(?:\/containers\/[^/]+\/attach|\/exec\/[^/]+\/start|\/session)$/i;
+  /^(?:\/v\d+(?:\.\d+)?)?(?:\/containers\/[^/]+\/attach|\/exec\/[^/]+\/start)$/i;
 const DOCKER_EXEC_START_PATH_RE = /^(?:\/v\d+(?:\.\d+)?)?\/exec\/[^/]+\/start$/i;
+const DOCKER_CONTAINERS_LIST_PATH_RE = /^(?:\/v\d+(?:\.\d+)?)?\/containers\/json$/i;
+const DOCKER_VOLUMES_LIST_PATH_RE = /^(?:\/v\d+(?:\.\d+)?)?\/volumes$/i;
+const DOCKER_NETWORKS_LIST_PATH_RE = /^(?:\/v\d+(?:\.\d+)?)?\/networks$/i;
+const DOCKER_PRUNE_PATH_RE = /^(?:\/v\d+(?:\.\d+)?)?\/(?:containers|volumes|networks)\/prune$/i;
+const DOCKER_CONTAINER_OBJ_PATH_RE = /^(?:\/v\d+(?:\.\d+)?)?\/containers\/([^/]+)(?:\/(.*))?$/i;
+const DOCKER_VOLUME_OBJ_PATH_RE = /^(?:\/v\d+(?:\.\d+)?)?\/volumes\/([^/]+)$/i;
+const DOCKER_NETWORK_OBJ_PATH_RE = /^(?:\/v\d+(?:\.\d+)?)?\/networks\/([^/]+)(?:\/(.*))?$/i;
+const DOCKER_EXEC_OBJ_PATH_RE = /^(?:\/v\d+(?:\.\d+)?)?\/exec\/([^/]+)(?:\/(.*))?$/i;
 const STRICT_CHUNK_SIZE_LINE_RE = /^([0-9a-fA-F]{1,8})(?:;[ !#$%&'*+\-.^_`|~0-9A-Za-z=]*)?$/;
 const UPSTREAM_101_LINE_RE = /^HTTP\/1\.1[ \t]+101(?:[ \t]|$)/i;
 const MAX_UPSTREAM_UPGRADE_HEADER_BYTES = 16 * 1024;
 
+export type ManagedDockerObjectKind = 'container' | 'volume' | 'network' | 'exec';
+
+export function extractManagedDockerObjectRef(
+  method: string,
+  collapsedPath: string,
+): { kind: ManagedDockerObjectKind; id: string } | null {
+  const cMatch = DOCKER_CONTAINER_OBJ_PATH_RE.exec(collapsedPath);
+  if (cMatch) {
+    const id = cMatch[1]!;
+    if (id !== 'create' && id !== 'json' && id !== 'prune') {
+      return { kind: 'container', id };
+    }
+  }
+  const vMatch = DOCKER_VOLUME_OBJ_PATH_RE.exec(collapsedPath);
+  if (vMatch) {
+    const id = vMatch[1]!;
+    if (id !== 'create' && id !== 'prune') {
+      return { kind: 'volume', id };
+    }
+  }
+  const nMatch = DOCKER_NETWORK_OBJ_PATH_RE.exec(collapsedPath);
+  if (nMatch) {
+    const id = nMatch[1]!;
+    if (id !== 'create' && id !== 'prune') {
+      return { kind: 'network', id };
+    }
+  }
+  const eMatch = DOCKER_EXEC_OBJ_PATH_RE.exec(collapsedPath);
+  if (eMatch && (method === 'GET' || method === 'POST')) {
+    return { kind: 'exec', id: eMatch[1]! };
+  }
+  return null;
+}
+
+export function injectManagedLabelFilterIntoRequestLine(reqLine: string): string {
+  const m = /^([A-Z]+)\s+(\S+)\s+(HTTP\/1\.[01])$/i.exec(reqLine.trim());
+  if (!m) return reqLine;
+  const method = m[1]!.toUpperCase();
+  const rawTarget = m[2]!;
+  const proto = m[3]!;
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawTarget, 'http://docker');
+  } catch {
+    return reqLine;
+  }
+  let filtersObj: Record<string, unknown> = {};
+  const existingFilters = parsedUrl.searchParams.get('filters');
+  if (existingFilters) {
+    try {
+      const loaded = JSON.parse(existingFilters) as unknown;
+      if (loaded && typeof loaded === 'object' && !Array.isArray(loaded)) {
+        filtersObj = { ...(loaded as Record<string, unknown>) };
+      }
+    } catch {
+      filtersObj = {};
+    }
+  }
+  const requiredLabel = `${HI0_DOCKER_MANAGED_LABEL_KEY}=${HI0_DOCKER_MANAGED_LABEL_VALUE}`;
+  const existingLabels = filtersObj.label;
+  if (Array.isArray(existingLabels)) {
+    if (!existingLabels.includes(requiredLabel)) {
+      filtersObj.label = [...existingLabels, requiredLabel];
+    }
+  } else if (existingLabels && typeof existingLabels === 'object') {
+    filtersObj.label = {
+      ...(existingLabels as Record<string, unknown>),
+      [requiredLabel]: true,
+    };
+  } else {
+    filtersObj.label = [requiredLabel];
+  }
+  parsedUrl.searchParams.set('filters', JSON.stringify(filtersObj));
+  return `${method} ${parsedUrl.pathname}${parsedUrl.search} ${proto}`;
+}
+
+export function validateDockerBuildRequestTarget(
+  rawTarget: string,
+): { ok: true } | { ok: false; reason: string } {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawTarget, 'http://docker');
+  } catch {
+    return { ok: false, reason: 'Malformed /build request URL' };
+  }
+  for (const [k, v] of parsedUrl.searchParams.entries()) {
+    const lk = k.toLowerCase();
+    const lv = v.trim().toLowerCase();
+    if (lk === 'networkmode' && (lv === 'host' || lv.startsWith('container:'))) {
+      return {
+        ok: false,
+        reason: `Docker /build with networkmode=${v} is blocked by Hi0 sandbox policy`,
+      };
+    }
+    if (lk === 'session' || (lk === 'version' && lv === '2')) {
+      return {
+        ok: false,
+        reason: 'Docker BuildKit /session streaming build is blocked by Hi0 sandbox policy',
+      };
+    }
+    if (lk === 'securityopt' && isDisallowedSecurityOpt(v)) {
+      return {
+        ok: false,
+        reason: `Unsafe /build securityopt (${v}) is blocked by Hi0 sandbox policy`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
 function parseDockerRequestTarget(
   reqLine: string,
-): { method: string; collapsedPath: string } | { blockedReason: string } {
+): { method: string; rawTarget: string; collapsedPath: string } | { blockedReason: string } {
   const m = /^([A-Z]+)\s+(\S+)\s+HTTP\/1\.[01]$/i.exec(reqLine.trim());
   if (!m) {
     return { blockedReason: 'Malformed HTTP request line on Docker relay' };
@@ -904,7 +1150,7 @@ function parseDockerRequestTarget(
   const method = m[1]!.toUpperCase();
   const rawTarget = m[2]!;
   if (rawTarget === '*') {
-    return { method, collapsedPath: '*' };
+    return { method, rawTarget, collapsedPath: '*' };
   }
   let parsedUrl: URL;
   try {
@@ -924,7 +1170,7 @@ function parseDockerRequestTarget(
   if (collapsedPath.split('/').includes('..')) {
     return { blockedReason: 'Path traversal in Docker API pathname is blocked' };
   }
-  return { method, collapsedPath };
+  return { method, rawTarget, collapsedPath };
 }
 
 function isDockerCreateRequestLine(reqLine: string): boolean {
@@ -943,6 +1189,7 @@ export class DockerRequestPathRewriter {
   private readonly getMapping: () => DockerPathMappingContext;
   private readonly onRewrite?: (count: number) => void;
   private readonly onBlocked?: (reason: string) => void;
+  private readonly isManagedObject?: (kind: ManagedDockerObjectKind, id: string) => boolean;
   private mode:
     | 'inspect_head'
     | 'buffer_json_body'
@@ -951,7 +1198,7 @@ export class DockerRequestPathRewriter {
     | 'awaiting_upgrade_101'
     | 'passthrough'
     | 'blocked' = 'inspect_head';
-  private bufferedKind: 'container_create' | 'volume_create' | 'exec_create' | null = null;
+  private bufferedKind: 'container_create' | 'volume_create' | 'network_create' | 'exec_create' | null = null;
   private chunkSubState: 'read_size' | 'read_data' | 'read_data_crlf' | 'read_trailers' = 'read_size';
   private chunkTrailerBytes = 0;
   private buf: Buffer = Buffer.alloc(0);
@@ -966,10 +1213,14 @@ export class DockerRequestPathRewriter {
     getMapping: () => DockerPathMappingContext,
     onRewrite?: (count: number) => void,
     onBlocked?: (reason: string) => void,
+    options?: {
+      isManagedObject?: (kind: ManagedDockerObjectKind, id: string) => boolean;
+    },
   ) {
     this.getMapping = getMapping;
     this.onRewrite = onRewrite;
     this.onBlocked = onBlocked;
+    this.isManagedObject = options?.isManagedObject;
   }
 
   getMode(): string {
@@ -1167,7 +1418,7 @@ export class DockerRequestPathRewriter {
           break;
         }
 
-        const headRaw = this.buf.subarray(0, sepIdx + 4);
+        let headRaw = this.buf.subarray(0, sepIdx + 4);
         const head = this.buf.subarray(0, sepIdx).toString('latin1');
         const headLines = head.split('\r\n');
         const reqLine = headLines[0] ?? '';
@@ -1185,11 +1436,48 @@ export class DockerRequestPathRewriter {
         if (DOCKER_GRPC_PATH_RE.test(parsedTarget.collapsedPath)) {
           return this.block('Docker /grpc endpoint is blocked by Hi0 sandbox policy');
         }
+        if (DOCKER_SESSION_PATH_RE.test(parsedTarget.collapsedPath)) {
+          return this.block('Docker /session h2c BuildKit passthrough is blocked by Hi0 sandbox policy');
+        }
         if (DOCKER_SERVICES_PATH_RE.test(parsedTarget.collapsedPath)) {
           return this.block('Docker /services endpoint is blocked by Hi0 sandbox policy');
         }
         if (DOCKER_PLUGINS_PATH_RE.test(parsedTarget.collapsedPath)) {
           return this.block('Docker /plugins endpoint is blocked by Hi0 sandbox policy');
+        }
+        if (
+          parsedTarget.method === 'POST' &&
+          DOCKER_BUILD_PATH_RE.test(parsedTarget.collapsedPath)
+        ) {
+          const buildCheck = validateDockerBuildRequestTarget(parsedTarget.rawTarget);
+          if (!buildCheck.ok) {
+            return this.block(buildCheck.reason);
+          }
+        }
+
+        const objRef = extractManagedDockerObjectRef(
+          parsedTarget.method,
+          parsedTarget.collapsedPath,
+        );
+        if (objRef && this.isManagedObject && !this.isManagedObject(objRef.kind, objRef.id)) {
+          return this.block(
+            `Access to non-managed host Docker ${objRef.kind} (${objRef.id}) is blocked by Hi0 sandbox policy`,
+          );
+        }
+
+        const isListOrPruneToFilter =
+          (parsedTarget.method === 'GET' &&
+            (DOCKER_CONTAINERS_LIST_PATH_RE.test(parsedTarget.collapsedPath) ||
+              DOCKER_VOLUMES_LIST_PATH_RE.test(parsedTarget.collapsedPath) ||
+              DOCKER_NETWORKS_LIST_PATH_RE.test(parsedTarget.collapsedPath))) ||
+          (parsedTarget.method === 'POST' &&
+            DOCKER_PRUNE_PATH_RE.test(parsedTarget.collapsedPath));
+        if (isListOrPruneToFilter) {
+          const filteredReqLine = injectManagedLabelFilterIntoRequestLine(reqLine);
+          if (filteredReqLine !== reqLine) {
+            const rebuiltHead = [filteredReqLine, ...headLines.slice(1)].join('\r\n');
+            headRaw = Buffer.from(`${rebuiltHead}\r\n\r\n`, 'latin1');
+          }
         }
 
         const clHeaders: string[] = [];
@@ -1232,6 +1520,8 @@ export class DockerRequestPathRewriter {
         const isCreate = isDockerCreateRequestLine(reqLine);
         const isVolumeCreate =
           parsedTarget.method === 'POST' && DOCKER_VOLUMES_CREATE_PATH_RE.test(parsedTarget.collapsedPath);
+        const isNetworkCreate =
+          parsedTarget.method === 'POST' && DOCKER_NETWORKS_CREATE_PATH_RE.test(parsedTarget.collapsedPath);
         const isExecCreate =
           parsedTarget.method === 'POST' && DOCKER_EXEC_CREATE_PATH_RE.test(parsedTarget.collapsedPath);
         const isHijackEndpoint =
@@ -1257,7 +1547,7 @@ export class DockerRequestPathRewriter {
             return this.block('HTTP Upgrade without Connection: Upgrade is blocked by Hi0 sandbox policy');
           }
           if (!isHijackEndpoint || teHeaders.length > 0) {
-            return this.block('HTTP Upgrade is only permitted on Docker attach, exec/start, and session hijack endpoints');
+            return this.block('HTTP Upgrade is only permitted on Docker attach and exec/start hijack endpoints');
           }
           const maxUpgradeBody = isExecStart ? 64 * 1024 : 0;
           if (cl > maxUpgradeBody) {
@@ -1276,7 +1566,7 @@ export class DockerRequestPathRewriter {
         }
 
         if (teHeaders.length > 0) {
-          if (isCreate || isVolumeCreate || isExecCreate) {
+          if (isCreate || isVolumeCreate || isNetworkCreate || isExecCreate) {
             return this.block('Chunked requests on policy-inspected Docker create/exec endpoints are blocked by Hi0 sandbox policy');
           }
           const teVal = teHeaders[0]!;
@@ -1315,6 +1605,34 @@ export class DockerRequestPathRewriter {
             this.mode = 'buffer_json_body';
             continue;
           }
+          // Empty-body volume create: still inject `hi0.managed=true` label body
+          const stampedBody = Buffer.from(
+            JSON.stringify({
+              Labels: { [HI0_DOCKER_MANAGED_LABEL_KEY]: HI0_DOCKER_MANAGED_LABEL_VALUE },
+            }),
+            'utf8',
+          );
+          const nextHead = clHeaders.length > 0
+            ? head.replace(
+                /^content-length:[ \t]*\d+[ \t]*(?=\r?$)/im,
+                `Content-Length: ${stampedBody.length}`,
+              )
+            : `${head}\r\nContent-Type: application/json\r\nContent-Length: ${stampedBody.length}`;
+          emitted.push(Buffer.from(`${nextHead}\r\n\r\n`, 'latin1'), stampedBody);
+          this.buf = this.buf.subarray(sepIdx + 4);
+          continue;
+        }
+
+        if (isNetworkCreate) {
+          if (cl <= 0 || cl > 256 * 1024) {
+            return this.block('Network create request must provide a valid Content-Length <= 256 KB');
+          }
+          this.headText = head;
+          this.expectedBodyBytes = cl;
+          this.bufferedKind = 'network_create';
+          this.buf = this.buf.subarray(sepIdx + 4);
+          this.mode = 'buffer_json_body';
+          continue;
         }
 
         if (isExecCreate) {
@@ -1364,6 +1682,12 @@ export class DockerRequestPathRewriter {
             return this.block(res.blockReason || 'Volume create blocked by Hi0 sandbox policy');
           }
           outBodyStr = res.body;
+        } else if (kind === 'network_create') {
+          const res = validateDockerNetworkCreatePayload(bodyRaw);
+          if (res.blocked) {
+            return this.block(res.blockReason || 'Network create blocked by Hi0 sandbox policy');
+          }
+          outBodyStr = res.body;
         } else {
           const res = validateDockerExecCreatePayload(bodyRaw);
           if (res.blocked) {
@@ -1390,11 +1714,82 @@ export class DockerRequestPathRewriter {
   }
 }
 
+export async function queryHostDockerManagedObject(
+  hostSocketPath: string,
+  kind: ManagedDockerObjectKind,
+  id: string,
+): Promise<'managed' | 'unmanaged' | 'not_found'> {
+  const fetchJson = (apiPath: string): Promise<{ status: number; body: Record<string, unknown> | null }> =>
+    new Promise((resolveReq) => {
+      const req = httpRequest(
+        {
+          socketPath: hostSocketPath,
+          method: 'GET',
+          path: apiPath,
+          timeout: 4_000,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          let total = 0;
+          res.on('data', (c: Buffer) => {
+            total += c.length;
+            if (total <= 512 * 1024) chunks.push(c);
+          });
+          res.on('end', () => {
+            const status = res.statusCode ?? 500;
+            try {
+              const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+              resolveReq({ status, body: parsed });
+            } catch {
+              resolveReq({ status, body: null });
+            }
+          });
+        },
+      );
+      req.once('error', () => resolveReq({ status: 502, body: null }));
+      req.once('timeout', () => {
+        req.destroy();
+        resolveReq({ status: 504, body: null });
+      });
+      req.end();
+    });
+
+  const encId = encodeURIComponent(id);
+  if (kind === 'exec') {
+    const execRes = await fetchJson(`/exec/${encId}/json`);
+    if (execRes.status === 404) return 'not_found';
+    const cid = typeof execRes.body?.ContainerID === 'string' ? execRes.body.ContainerID : '';
+    if (!cid) return 'unmanaged';
+    return await queryHostDockerManagedObject(hostSocketPath, 'container', cid);
+  }
+  const apiPath =
+    kind === 'container'
+      ? `/containers/${encId}/json`
+      : kind === 'volume'
+        ? `/volumes/${encId}`
+        : `/networks/${encId}`;
+  const res = await fetchJson(apiPath);
+  if (res.status === 404) return 'not_found';
+  if (res.status < 200 || res.status >= 300 || !res.body) return 'unmanaged';
+  const labels =
+    kind === 'container'
+      ? ((res.body.Config as Record<string, unknown> | undefined)?.Labels as Record<string, unknown> | undefined)
+      : (res.body.Labels as Record<string, unknown> | undefined);
+  return labels?.[HI0_DOCKER_MANAGED_LABEL_KEY] === HI0_DOCKER_MANAGED_LABEL_VALUE
+    ? 'managed'
+    : 'unmanaged';
+}
+
 export interface HostDockerRelayManagerOptions {
   configFilePath: string;
   getPathMapping: () => DockerPathMappingContext;
   buildRelaySpawnSpec?: () => GuestExecSpec | null;
   detectSocket?: () => DetectedHostDocker;
+  verifyManagedObject?: (
+    hostSocketPath: string,
+    kind: ManagedDockerObjectKind,
+    id: string,
+  ) => Promise<'managed' | 'unmanaged' | 'not_found'>;
   onDiagnostic?: (line: string) => void;
   maxStdinBufferBytes?: number;
 }
@@ -1406,6 +1801,11 @@ export class HostDockerRelayManager {
   private readonly getPathMapping: () => DockerPathMappingContext;
   private readonly buildRelaySpawnSpec?: () => GuestExecSpec | null;
   private readonly detectSocket: () => DetectedHostDocker;
+  private readonly verifyManagedObjectFn: (
+    hostSocketPath: string,
+    kind: ManagedDockerObjectKind,
+    id: string,
+  ) => Promise<'managed' | 'unmanaged' | 'not_found'>;
   private readonly onDiagnostic?: (line: string) => void;
   private readonly maxStdinBufferBytes: number;
 
@@ -1419,7 +1819,15 @@ export class HostDockerRelayManager {
   private rewrittenCreates = 0;
   private readonly upstreamConns = new Map<
     string,
-    { socket: net.Socket; rewriter: DockerRequestPathRewriter }
+    {
+      socket: net.Socket;
+      hostSocketPath: string;
+      rewriter: DockerRequestPathRewriter;
+      verifiedObjects: Map<string, boolean>;
+      verifiedVolumes: Map<string, boolean>;
+      queue: Promise<void>;
+      peekBuf: Buffer;
+    }
   >();
 
   constructor(options: HostDockerRelayManagerOptions) {
@@ -1427,6 +1835,7 @@ export class HostDockerRelayManager {
     this.getPathMapping = options.getPathMapping;
     this.buildRelaySpawnSpec = options.buildRelaySpawnSpec;
     this.detectSocket = options.detectSocket ?? (() => detectHostDockerSocket());
+    this.verifyManagedObjectFn = options.verifyManagedObject ?? queryHostDockerManagedObject;
     this.onDiagnostic = options.onDiagnostic;
     this.maxStdinBufferBytes = Math.max(16 * 1024, options.maxStdinBufferBytes ?? DEFAULT_MAX_STDIN_BUFFER_BYTES);
     this.loadConfig();
@@ -1591,18 +2000,31 @@ export class HostDockerRelayManager {
           } else if (op === 'open' && typeof frame.id === 'string') {
             this.handleGuestOpen(frame.id, hostDocker.socketPath!);
           } else if (op === 'data' && typeof frame.id === 'string' && typeof frame.b64 === 'string') {
-            const entry = this.upstreamConns.get(frame.id);
+            const connId = frame.id;
+            const entry = this.upstreamConns.get(connId);
             if (entry) {
               const raw = Buffer.from(frame.b64, 'base64');
-              const out = entry.rewriter.push(raw);
-              if (out && out.length > 0 && !entry.socket.destroyed) {
-                entry.socket.write(out);
-              }
+              entry.queue = entry.queue
+                .then(async () => {
+                  if (entry.socket.destroyed || !this.upstreamConns.has(connId)) return;
+                  await this.precheckManagedAccess(entry, raw);
+                  if (entry.socket.destroyed || !this.upstreamConns.has(connId)) return;
+                  const out = entry.rewriter.push(raw);
+                  if (out && out.length > 0 && !entry.socket.destroyed) {
+                    entry.socket.write(out);
+                  }
+                })
+                .catch(() => {
+                  this.closeUpstreamConn(connId, true);
+                });
             }
           } else if (op === 'eof' && typeof frame.id === 'string') {
-            const entry = this.upstreamConns.get(frame.id);
-            if (entry && !entry.socket.destroyed) {
-              entry.socket.end();
+            const connId = frame.id;
+            const entry = this.upstreamConns.get(connId);
+            if (entry) {
+              entry.queue = entry.queue.then(() => {
+                if (!entry.socket.destroyed) entry.socket.end();
+              });
             }
           } else if (op === 'close' && typeof frame.id === 'string') {
             this.closeUpstreamConn(frame.id, false);
@@ -1655,6 +2077,111 @@ export class HostDockerRelayManager {
     }
   }
 
+  private async precheckManagedAccess(
+    entry: {
+      hostSocketPath: string;
+      rewriter: DockerRequestPathRewriter;
+      verifiedObjects: Map<string, boolean>;
+      verifiedVolumes: Map<string, boolean>;
+      peekBuf: Buffer;
+    },
+    chunk: Buffer,
+  ): Promise<void> {
+    if (entry.rewriter.getMode() !== 'inspect_head' && entry.rewriter.getMode() !== 'buffer_json_body') {
+      entry.peekBuf = Buffer.alloc(0);
+      return;
+    }
+    entry.peekBuf =
+      entry.peekBuf.length > 0 ? Buffer.concat([entry.peekBuf, chunk]) : Buffer.from(chunk);
+    if (entry.peekBuf.length > 2 * 1024 * 1024 + 64 * 1024) {
+      entry.peekBuf = Buffer.alloc(0);
+      return;
+    }
+    const sepIdx = entry.peekBuf.indexOf('\r\n\r\n');
+    if (sepIdx === -1) return;
+    const headStr = entry.peekBuf.subarray(0, sepIdx).toString('latin1');
+    const firstLine = headStr.split('\r\n', 1)[0] ?? '';
+    const parsedTarget = parseDockerRequestTarget(firstLine);
+    if ('blockedReason' in parsedTarget) {
+      entry.peekBuf = Buffer.alloc(0);
+      return;
+    }
+
+    const objRef = extractManagedDockerObjectRef(parsedTarget.method, parsedTarget.collapsedPath);
+    if (objRef) {
+      const cacheKey = `${objRef.kind}:${objRef.id}`;
+      const status = await this.verifyManagedObjectFn(
+        entry.hostSocketPath,
+        objRef.kind,
+        objRef.id,
+      );
+      entry.verifiedObjects.set(cacheKey, status === 'managed');
+      entry.peekBuf = Buffer.alloc(0);
+      return;
+    }
+
+    if (parsedTarget.method === 'POST' && DOCKER_CREATE_PATH_RE.test(parsedTarget.collapsedPath)) {
+      const clMatch = /^content-length:[ \t]*(\d+)[ \t]*$/im.exec(headStr);
+      const cl = clMatch ? Number(clMatch[1]) : 0;
+      if (cl > 0 && entry.peekBuf.length >= sepIdx + 4 + cl) {
+        const bodyRaw = entry.peekBuf.subarray(sepIdx + 4, sepIdx + 4 + cl).toString('utf8');
+        const preview = rewriteDockerCreatePayload(bodyRaw, this.getPathMapping());
+        for (const volName of preview.namedVolumes ?? []) {
+          const status = await this.verifyManagedObjectFn(entry.hostSocketPath, 'volume', volName);
+          // Block any pre-existing host volume that is NOT hi0.managed=true;
+          // allow already-managed volumes and non-existent volumes (after stamping them below).
+          if (status === 'unmanaged') {
+            entry.verifiedVolumes.set(volName, false);
+          } else if (status === 'not_found') {
+            await this.ensureManagedHostVolume(entry.hostSocketPath, volName);
+            entry.verifiedVolumes.set(volName, true);
+          } else {
+            entry.verifiedVolumes.set(volName, true);
+          }
+        }
+        entry.peekBuf = Buffer.alloc(0);
+      }
+      return;
+    }
+
+    entry.peekBuf = Buffer.alloc(0);
+  }
+
+  private async ensureManagedHostVolume(hostSocketPath: string, name: string): Promise<void> {
+    const payload = Buffer.from(
+      JSON.stringify({
+        Name: name,
+        Labels: { [HI0_DOCKER_MANAGED_LABEL_KEY]: HI0_DOCKER_MANAGED_LABEL_VALUE },
+      }),
+      'utf8',
+    );
+    await new Promise<void>((resolveCreate) => {
+      const req = httpRequest(
+        {
+          socketPath: hostSocketPath,
+          method: 'POST',
+          path: '/volumes/create',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': String(payload.length),
+          },
+          timeout: 4_000,
+        },
+        (res) => {
+          res.resume();
+          res.once('end', () => resolveCreate());
+        },
+      );
+      req.once('error', () => resolveCreate());
+      req.once('timeout', () => {
+        req.destroy();
+        resolveCreate();
+      });
+      req.write(payload);
+      req.end();
+    });
+  }
+
   private handleGuestOpen(connId: string, hostSocketPath: string): void {
     if (this.upstreamConns.size >= 64) {
       const errBody = JSON.stringify({ message: 'Too many concurrent Docker relay connections' });
@@ -1664,8 +2191,13 @@ export class HostDockerRelayManager {
       return;
     }
     const sock = net.createConnection({ path: hostSocketPath });
+    const verifiedObjects = new Map<string, boolean>();
+    const verifiedVolumes = new Map<string, boolean>();
     const rewriter = new DockerRequestPathRewriter(
-      () => this.getPathMapping(),
+      () => ({
+        ...this.getPathMapping(),
+        isManagedVolume: (volName) => verifiedVolumes.get(volName) === true,
+      }),
       () => {
         this.rewrittenCreates += 1;
       },
@@ -1675,8 +2207,19 @@ export class HostDockerRelayManager {
         this.sendFrame({ op: 'data', id: connId, b64: Buffer.from(errHttp, 'utf8').toString('base64') });
         this.closeUpstreamConn(connId, true);
       },
+      {
+        isManagedObject: (kind, id) => verifiedObjects.get(`${kind}:${id}`) === true,
+      },
     );
-    this.upstreamConns.set(connId, { socket: sock, rewriter });
+    this.upstreamConns.set(connId, {
+      socket: sock,
+      hostSocketPath,
+      rewriter,
+      verifiedObjects,
+      verifiedVolumes,
+      queue: Promise.resolve(),
+      peekBuf: Buffer.alloc(0),
+    });
     if (this.stdinBackpressured) {
       sock.pause();
     }

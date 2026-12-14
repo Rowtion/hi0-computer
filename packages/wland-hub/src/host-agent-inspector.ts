@@ -1,6 +1,7 @@
 import { existsSync, openSync, readSync, closeSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
+import { getAppSupportDir, getXdgConfigDir } from './platform.js';
 import type { HostMcpClientId } from './host-mcp.js';
 
 export type InspectedItemOrigin = 'user' | 'shared' | 'plugin' | 'builtin';
@@ -231,20 +232,6 @@ function scanPluginSkills(
       scanSkillFolders(nestedSkills, 'plugin', homeDir, out, seenPaths);
     }
   }
-}
-
-function getAppSupportDir(homeDir: string): string {
-  if (process.platform === 'darwin') {
-    return join(homeDir, 'Library', 'Application Support');
-  }
-  if (process.platform === 'win32') {
-    return process.env.APPDATA || join(homeDir, 'AppData', 'Roaming');
-  }
-  return process.env.XDG_CONFIG_HOME || join(homeDir, '.config');
-}
-
-function getXdgConfigDir(homeDir: string): string {
-  return process.env.XDG_CONFIG_HOME || join(homeDir, '.config');
 }
 
 function readJsonMcpServers(

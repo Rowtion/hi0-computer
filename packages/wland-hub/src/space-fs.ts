@@ -24,7 +24,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { isPathEqualOrInside, normalizeComparablePath } from './platform.js';
-import { resolveSafeSpacePath, type LinkedHostFolder } from './space-config.js';
+import { resolveSafeSpacePath, safeReadFileNoFollow, type LinkedHostFolder } from './space-config.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -173,28 +173,36 @@ export function readSafeSpaceText(
   }
   try {
     const target = resolveSafeSpacePath(spaceRoot, clean, linkedFolders);
-    if (!existsSync(target) || !statSync(target).isFile()) {
-      return { ok: false, status: 404, code: 'NOT_FOUND', error: '文件不存在' };
+    let raw: Buffer;
+    let st: { size: number; mtimeMs: number };
+    try {
+      const readRes = safeReadFileNoFollow(target, { failIfLargerThan: MAX_EDITOR_TEXT_BYTES });
+      raw = readRes.data;
+      st = readRes.stats;
+    } catch (readErr) {
+      const errObj = readErr as NodeJS.ErrnoException & { size?: number };
+      if (errObj?.code === 'ENOENT' || errObj?.code === 'EISDIR') {
+        return { ok: false, status: 404, code: 'NOT_FOUND', error: 'File not found' };
+      }
+      if (errObj?.code === 'EFBIG') {
+        return {
+          ok: false,
+          status: 413,
+          code: 'FILE_TOO_LARGE',
+          size: errObj.size,
+          limitBytes: MAX_EDITOR_TEXT_BYTES,
+          error: 'File exceeds the 2 MB text editor limit',
+        };
+      }
+      throw readErr;
     }
-    const st = statSync(target);
-    if (st.size > MAX_EDITOR_TEXT_BYTES) {
-      return {
-        ok: false,
-        status: 413,
-        code: 'FILE_TOO_LARGE',
-        size: st.size,
-        limitBytes: MAX_EDITOR_TEXT_BYTES,
-        error: '文件超过 2 MB，暂不支持在文本编辑器中直接打开',
-      };
-    }
-    const raw = readFileSync(target);
     if (isProbablyBinaryBuffer(raw)) {
       return {
         ok: false,
         status: 415,
         code: 'BINARY_FILE',
         size: st.size,
-        error: '该文件为二进制格式，无法以文本方式打开',
+        error: 'Binary file cannot be opened as plain text',
       };
     }
     return {

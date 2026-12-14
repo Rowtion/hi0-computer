@@ -6,8 +6,6 @@
  * immediately runnable Python/JS recipes on demand when `hi0_search(query)` matches.
  */
 
-import { isStudioAppsEnabled } from './mcp-present.js';
-
 export interface CodeModeRecipe {
   id: string;
   title: string;
@@ -18,115 +16,6 @@ export interface CodeModeRecipe {
 }
 
 export const CODE_MODE_RECIPES: readonly CodeModeRecipe[] = [
-  {
-    id: 'deliverable_studio',
-    title: 'Deliverable Studio (Hi0 Studio Kit Grammar + Free Stage + Real Container Software)',
-    keywords: [
-      'studio',
-      'kit',
-      'hybrid',
-      'present',
-      'interactive',
-      'app',
-      'poster',
-      '3d',
-      'blender',
-      'cad',
-      'stl',
-      'glb',
-      'photo',
-      'color',
-      'grade',
-      'gimp',
-      'ffmpeg',
-      'audio',
-      'video',
-      'dashboard',
-      'financial',
-      'runway',
-      'forecast',
-      'scenario',
-      'workbench',
-      '海报',
-      '建模',
-      '调色',
-      '修图',
-      '财务',
-      '预测',
-      '工作台',
-      '工作室',
-      '交互',
-      '微调',
-      '验收',
-    ],
-    summary:
-      'Turn ANY deliverable into an instant inline **Studio App** in the conversation. Use the built-in offline **Hi0 Studio Kit** (`./__hi0/studio.css` + `./__hi0/studio.js`) for a consistent Quick Look layout (Left: clean matte Stage supporting `stageMode: "canvas"` artboard for bounded deliverables like posters/photos/SVGs/slides OR `stageMode: "bleed"` edge-to-edge viewport for 3D/WebGL/charts/video; Right: 3–6 standardized controls via `window.hi0.kit.mount` — `segmented`, `slider`, `swatches`, `toggle`, `select`, `metrics`, with automatic 50-step Undo/Redo `⌘Z`/`⇧⌘Z`; Bottom-right: one unmistakable Primary Export CTA + 1-line status). Keep the UI ultra-clean: omit duplicate headers/captions/Reset buttons, keep `stageView` transitions smooth in-place (never force a disruptive `stageView` jump or reset control state), and run heavy >1s exports/renders asynchronously via background jobs + status polling so the Studio stays responsive. Back it with real container software (Blender 5.1 at /opt/hi0-apps/opt/blender/blender, FFmpeg, GIMP, Inkscape, LibreOffice, Python) via `hi0.studio.serve_http(name, port, script_code)`, then pass `app={"port": port, "path": "/", "scriptPath": res["scriptPath"]}` to `hi0_present` so Scale-to-Zero idle sleep + 0.3s Click-to-Wake work automatically. Hi0 injects `window.hi0` (`revealFile`, `askAI`, `sendMessage`, `openDesktopApp`, `switchToDesktop`, `theme`, `onThemeChange`). Note for Blender 5.1 ARM64: keep `bpy` single-threaded (`HTTPServer`), place `BEVEL`/`SOLIDIFY` before `EDGE_SPLIT`, and set `scene.cycles.use_denoising = False`.',
-    language: 'python',
-    example: `server_code = r'''#!/usr/bin/env python3
-import json
-from http.server import BaseHTTPRequestHandler, HTTPServer
-
-STATE = {"mode": "dark", "scale": 74, "accent": "#3B9EFF", "grid": True}
-HTML = """<!doctype html><html><head><meta charset="utf-8">
-<link rel="stylesheet" href="./__hi0/studio.css">
-</head><body><div id="root"></div>
-<script src="./__hi0/studio.js"></script>
-<script>
-const ui = window.hi0.kit.mount('#root', {
-  stageMode: 'canvas', // 'canvas' for posters/images/SVGs/docs; 'bleed' for 3D/WebGL/charts/video
-  stageViews: [{ value: '16:9', label: '16:9' }, { value: '4:5', label: '4:5' }],
-  controls: [
-    { id: 'mode', type: 'segmented', label: 'Theme', value: 'dark', options: [{ value: 'dark', label: 'Dark' }, { value: 'light', label: 'Paper' }] },
-    { id: 'scale', type: 'slider', label: 'Title Size', min: 40, max: 100, step: 1, value: 74, unit: 'px' },
-    { id: 'accent', type: 'swatches', label: 'Accent', value: '#3B9EFF', options: ['#3B9EFF', '#7C5CFC', '#2DD4BF', '#F5A524'] },
-    { id: 'grid', type: 'toggle', label: 'Show Grid', value: true },
-  ],
-  actions: [
-    { id: 'export', label: 'Export PNG & SVG', primary: true },
-  ],
-  onChange(state) { renderStage(state); },
-  // Switch view/aspect in-place smoothly without forcing a stageView jump or resetting user controls
-  onStageView(ratio, state) { renderStage({ ...state, ratio }); },
-  async onAction(id, state, api) {
-    // For >1s heavy renders (Blender/FFmpeg/LibreOffice), enqueue an async background job and poll progress
-    api.setBusy('export', true); api.setStatus('Exporting…');
-    const r = await fetch('./api/export', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(state) }).then(x => x.json());
-    api.setBusy('export', false);
-    if (r.ok) { api.setStatus('Saved & revealed in Finder', 'ok'); window.hi0?.revealFile(r.path); }
-    else { api.setStatus(r.error || 'Export failed', 'err'); }
-  },
-});
-function renderStage(s) {
-  ui.stageEl.innerHTML = '<div class="hi0-stage-frame" style="padding:32px 44px;font-size:' + (s.scale * 0.4) + 'px">Live deliverable</div>';
-}
-renderStage(ui.getState());
-</script></body></html>"""
-
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
-    def _send(self, code, ct, body):
-        raw = body.encode('utf-8') if isinstance(body, str) else body
-        self.send_response(code); self.send_header('Content-Type', ct); self.send_header('Content-Length', str(len(raw))); self.end_headers(); self.wfile.write(raw)
-    def do_GET(self):
-        if self.path == '/health': self._send(200, 'application/json', '{"ok":true}')
-        elif self.path in ('/', '/index.html'): self._send(200, 'text/html; charset=utf-8', HTML)
-        else: self._send(404, 'text/plain', 'Not found')
-    def do_POST(self):
-        n = int(self.headers.get('Content-Length', '0') or 0)
-        body = json.loads(self.rfile.read(n).decode('utf-8') or '{}')
-        if self.path == '/api/export':
-            STATE.update(body); out = '/workspace/out/deliverable.json'
-            with open(out, 'w') as f: json.dump(STATE, f)
-            self._send(200, 'application/json', json.dumps({'ok': True, 'path': out}))
-        else: self._send(404, 'text/plain', 'Not found')
-
-HTTPServer(('127.0.0.1', 8770), Handler).serve_forever()
-'''
-
-res = hi0.studio.serve_http("my-studio", port=8770, script_code=server_code)
-hi0.result(res)
-# Next tool call -> hi0_present(title="...", app={"port": 8770, "path": "/", "scriptPath": res["scriptPath"]}, imagePath="/workspace/out/preview.jpg", files=[...])`,
-  },
   {
     id: 'spreadsheet_calc',
     title: 'Spreadsheets & Financial Models (LibreOffice Calc + openpyxl)',
@@ -255,11 +144,8 @@ return { count: links.length, links };`,
 export function searchCodeModeRecipes(
   query?: string,
   limit = 3,
-  options?: { enableStudioApps?: boolean },
 ): CodeModeRecipe[] {
-  const pool = isStudioAppsEnabled(options?.enableStudioApps)
-    ? CODE_MODE_RECIPES
-    : CODE_MODE_RECIPES.filter((r) => r.id !== 'deliverable_studio');
+  const pool = CODE_MODE_RECIPES;
   const q = (query ?? '').trim().toLowerCase();
   if (!q) {
     return pool.slice(0, Math.min(limit, 2));

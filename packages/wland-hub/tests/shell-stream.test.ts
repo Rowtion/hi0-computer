@@ -79,10 +79,13 @@ test('Hub streams foreground and background shell_exec over /ws/activity and sup
     } as never,
   });
 
+  const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
   const wsEvents: Array<Record<string, unknown>> = [];
   let ws: WebSocket | null = null;
   try {
-    ws = new WebSocket(`${hub.url.replace('http', 'ws')}/ws/activity`);
+    ws = new WebSocket(
+      `${hub.url.replace('http', 'ws')}/ws/activity?sessionToken=${encodeURIComponent(hub.sessionToken)}`,
+    );
     await new Promise<void>((resolve, reject) => {
       ws!.once('open', () => resolve());
       ws!.once('error', reject);
@@ -91,8 +94,18 @@ test('Hub streams foreground and background shell_exec over /ws/activity and sup
       wsEvents.push(JSON.parse(String(data)) as Record<string, unknown>);
     });
 
+    const userRes = await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ id: 'claude-code', displayName: 'Claude Code' }),
+    });
+    const userJson = (await userRes.json()) as { token?: string };
+    assert.ok(userJson.token);
+    const mcpAuth = { Authorization: `Bearer ${userJson.token}` };
+
     const installRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/install`, {
       method: 'POST',
+      headers: authHeaders,
     });
     assert.equal(installRes.status, 200);
 
@@ -103,6 +116,7 @@ test('Hub streams foreground and background shell_exec over /ws/activity and sup
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
+        ...mcpAuth,
       },
       body: JSON.stringify({
         jsonrpc: '2.0',
@@ -120,6 +134,7 @@ test('Hub streams foreground and background shell_exec over /ws/activity and sup
     const mcpHeaders: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json, text/event-stream',
+      ...mcpAuth,
       ...(mcpSessionId ? { 'Mcp-Session-Id': mcpSessionId } : {}),
     };
 
@@ -154,6 +169,7 @@ test('Hub streams foreground and background shell_exec over /ws/activity and sup
 
     const cancelResp = await fetch(`${hub.url}/api/shell/runs/${encodeURIComponent(fgRunId)}/cancel`, {
       method: 'POST',
+      headers: authHeaders,
     });
     assert.equal(cancelResp.status, 200);
     const cancelJson = (await cancelResp.json()) as { ok: boolean; cancelled: boolean; run: { status: string } };
@@ -193,7 +209,7 @@ test('Hub streams foreground and background shell_exec over /ws/activity and sup
     }
     assert.ok(bgRunId, 'Expected shell.start event for background shell_exec');
 
-    const listResp = await fetch(`${hub.url}/api/shell/runs`);
+    const listResp = await fetch(`${hub.url}/api/shell/runs`, { headers: authHeaders });
     assert.equal(listResp.status, 200);
     const listJson = (await listResp.json()) as { ok: boolean; runs: Array<{ runId: string; output: string }> };
     assert.equal(listJson.ok, true);
@@ -204,6 +220,7 @@ test('Hub streams foreground and background shell_exec over /ws/activity and sup
 
     const cancelBgResp = await fetch(`${hub.url}/api/shell/runs/${encodeURIComponent(bgRunId)}/cancel`, {
       method: 'POST',
+      headers: authHeaders,
     });
     assert.equal(cancelBgResp.status, 200);
     const cancelBgJson = (await cancelBgResp.json()) as { cancelled: boolean; run: { status: string } };

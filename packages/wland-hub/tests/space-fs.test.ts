@@ -168,10 +168,13 @@ test('HTTP Space FS routes support Trash, binary rejection, and Linux installer 
   });
 
   try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     writeFileSync(join(root, 'downloads', 'antigravity.tar.gz'), Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02]));
 
     // Opening binary .tar.gz via /api/space/text returns 415 BINARY_FILE
-    const textRes = await fetch(`${hub.url}/api/space/text?path=downloads/antigravity.tar.gz`);
+    const textRes = await fetch(`${hub.url}/api/space/text?path=downloads/antigravity.tar.gz`, {
+      headers: authHeaders,
+    });
     assert.equal(textRes.status, 415);
     const textBody = (await textRes.json()) as { ok: boolean; code: string };
     assert.equal(textBody.code, 'BINARY_FILE');
@@ -179,7 +182,7 @@ test('HTTP Space FS routes support Trash, binary rejection, and Linux installer 
     // Retired legacy /api/space/{install-file,entry,trash,trash/restore} endpoints return 404
     const instRes = await fetch(`${hub.url}/api/space/install-file`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ path: 'downloads/antigravity.tar.gz' }),
     });
     assert.equal(instRes.status, 404);
@@ -187,16 +190,17 @@ test('HTTP Space FS routes support Trash, binary rejection, and Linux installer 
 
     const delRes = await fetch(`${hub.url}/api/space/entry?path=downloads/antigravity.tar.gz`, {
       method: 'DELETE',
+      headers: authHeaders,
     });
     assert.equal(delRes.status, 404);
     assert.equal(existsSync(join(root, 'downloads', 'antigravity.tar.gz')), true);
 
-    const trashRes = await fetch(`${hub.url}/api/space/trash`);
+    const trashRes = await fetch(`${hub.url}/api/space/trash`, { headers: authHeaders });
     assert.equal(trashRes.status, 404);
 
     const restoreRes = await fetch(`${hub.url}/api/space/trash/restore`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ id: 'retired' }),
     });
     assert.equal(restoreRes.status, 404);
@@ -204,7 +208,7 @@ test('HTTP Space FS routes support Trash, binary rejection, and Linux installer 
     // MCP overview exposes universal bash shell, batch package installer, and control permissions
     const ovRes = await fetch(`${hub.url}/api/mcp/resources/read`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ uri: 'hi0://space/overview' }),
     });
     assert.equal(ovRes.status, 200);
@@ -226,7 +230,7 @@ test('HTTP Space FS routes support Trash, binary rejection, and Linux installer 
     // Casual human takeover (locked=false) allows workspace_files and attaches explicit control context
     await fetch(`${hub.url}/api/control/takeover`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ clientId: 'viewer-1', locked: false }),
     });
 
@@ -238,17 +242,20 @@ test('HTTP Space FS routes support Trash, binary rejection, and Linux installer 
     );
     writeFileSync(join(root, 'out', 'plot.png'), png1x1);
 
-    await fetch(`${hub.url}/api/users`, {
+    const cursorUserRes = await fetch(`${hub.url}/api/users`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ id: 'cursor', displayName: 'Grok Build' }),
     });
+    const cursorUserJson = (await cursorUserRes.json()) as { token?: string };
+    assert.ok(cursorUserJson.token);
 
     const mcpImgRes = await fetch(`${hub.url}/mcp?user=cursor`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
+        Authorization: `Bearer ${cursorUserJson.token}`,
       },
       body: JSON.stringify({
         jsonrpc: '2.0',

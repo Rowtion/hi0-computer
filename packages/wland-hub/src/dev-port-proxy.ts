@@ -228,11 +228,6 @@ export interface GuestJsonResponse {
   error?: string;
 }
 
-export function isLegacyTunnelUnsupportedError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? '');
-  return /\b(501|404|405)\b|unsupported method/i.test(msg);
-}
-
 export interface DevPortProxyManagerOptions {
   getLauncherPort: () => number | null;
   getLauncherAuthHeaders?: () => Record<string, string>;
@@ -242,29 +237,6 @@ export interface DevPortProxyManagerOptions {
   fetchGuestPorts?: () => Promise<DiscoveredGuestPort[]>;
   /** Optional tunnel opener override for unit tests. */
   openTunnel?: (guestPort: number) => Promise<{ socket: net.Socket; initialData: Buffer }>;
-  /** Optional fallback JSON request path when a legacy container image lacks `CONNECT /dev/tunnel`. */
-  requestGuestJsonFallback?: (
-    guestPort: number,
-    options: {
-      method: 'GET' | 'POST';
-      path: string;
-      body?: Record<string, unknown>;
-      timeoutMs: number;
-      maxResponseBytes: number;
-    },
-  ) => Promise<GuestJsonResponse>;
-  /** Optional fallback raw HTTP request path when a legacy container image lacks `CONNECT /dev/tunnel`. */
-  requestGuestHttpFallback?: (
-    guestPort: number,
-    options: {
-      method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD';
-      path: string;
-      headers?: Record<string, string>;
-      body?: Buffer;
-      timeoutMs: number;
-      maxResponseBytes: number;
-    },
-  ) => Promise<GuestHttpResponse>;
 }
 
 interface ActiveHostForward {
@@ -283,13 +255,10 @@ export class DevPortProxyManager {
   private readonly openTunnelOverride?: (
     guestPort: number,
   ) => Promise<{ socket: net.Socket; initialData: Buffer }>;
-  private readonly requestGuestJsonFallback?: DevPortProxyManagerOptions['requestGuestJsonFallback'];
-  private readonly requestGuestHttpFallback?: DevPortProxyManagerOptions['requestGuestHttpFallback'];
 
   private readonly aliases = new Map<string, number>();
   private readonly forwards = new Map<number, ActiveHostForward>();
   private cachedPorts: { at: number; ports: DiscoveredGuestPort[] } | null = null;
-  private legacyTunnelFallbackUntil = 0;
 
   constructor(options: DevPortProxyManagerOptions) {
     this.getLauncherPort = options.getLauncherPort;
@@ -298,8 +267,6 @@ export class DevPortProxyManager {
     this.configFilePath = options.configFilePath;
     this.fetchGuestPortsOverride = options.fetchGuestPorts;
     this.openTunnelOverride = options.openTunnel;
-    this.requestGuestJsonFallback = options.requestGuestJsonFallback;
-    this.requestGuestHttpFallback = options.requestGuestHttpFallback;
     this.loadPersistedAliases();
   }
 
@@ -843,9 +810,8 @@ export class DevPortProxyManager {
   }
 
   /**
-   * Issue a single bounded JSON HTTP request to a guest container port via the loopback CONNECT tunnel.
-   * Used by Hybrid Hi0 App inline MCP cards (`hi0_present` / `/api/mcp-app-proxy/*`) with strict
-   * port validation, response size capping, and timeout enforcement.
+   * Issue a single bounded JSON HTTP request to a guest container port via the loopback CONNECT tunnel
+   * with strict port validation, response size capping, and timeout enforcement.
    */
   async requestGuestJson(
     guestPort: number,
@@ -856,29 +822,10 @@ export class DevPortProxyManager {
     }
     const timeoutMs = Math.max(500, Math.min(30_000, options.timeoutMs ?? 12_000));
     const maxBytes = Math.max(1024, Math.min(4 * 1024 * 1024, options.maxResponseBytes ?? 2 * 1024 * 1024));
-    if (this.requestGuestJsonFallback && Date.now() < this.legacyTunnelFallbackUntil) {
-      return await this.requestGuestJsonFallback(guestPort, {
-        method: options.method,
-        path: options.path,
-        body: options.body,
-        timeoutMs,
-        maxResponseBytes: maxBytes,
-      });
-    }
     let tunnel: { socket: net.Socket; initialData: Buffer };
     try {
       tunnel = await this.openTunnel(guestPort);
     } catch (err) {
-      if (this.requestGuestJsonFallback && isLegacyTunnelUnsupportedError(err)) {
-        this.legacyTunnelFallbackUntil = Date.now() + 30_000;
-        return await this.requestGuestJsonFallback(guestPort, {
-          method: options.method,
-          path: options.path,
-          body: options.body,
-          timeoutMs,
-          maxResponseBytes: maxBytes,
-        });
-      }
       return { ok: false, status: 502, error: (err as Error).message };
     }
 
@@ -975,9 +922,8 @@ export class DevPortProxyManager {
   }
 
   /**
-   * Issue a single bounded raw HTTP request (HTML/CSS/JS/binary/JSON) to a guest container port.
-   * Powers the open Hybrid App iframe reverse proxy (`/api/mcp-app-proxy/frame/<token>/*`)
-   * with automatic legacy container fallback when `CONNECT /dev/tunnel` is unavailable.
+   * Issue a single bounded raw HTTP request (HTML/CSS/JS/binary/JSON) to a guest container port
+   * via the loopback CONNECT tunnel.
    */
   async requestGuestHttp(
     guestPort: number,
@@ -995,32 +941,10 @@ export class DevPortProxyManager {
     const timeoutMs = Math.max(500, Math.min(30_000, options.timeoutMs ?? 15_000));
     const maxBytes = Math.max(1024, Math.min(8 * 1024 * 1024, options.maxResponseBytes ?? 6 * 1024 * 1024));
 
-    if (this.requestGuestHttpFallback && Date.now() < this.legacyTunnelFallbackUntil) {
-      return await this.requestGuestHttpFallback(guestPort, {
-        method: options.method,
-        path: options.path,
-        headers: options.headers,
-        body: options.body,
-        timeoutMs,
-        maxResponseBytes: maxBytes,
-      });
-    }
-
     let tunnel: { socket: net.Socket; initialData: Buffer };
     try {
       tunnel = await this.openTunnel(guestPort);
     } catch (err) {
-      if (this.requestGuestHttpFallback && isLegacyTunnelUnsupportedError(err)) {
-        this.legacyTunnelFallbackUntil = Date.now() + 30_000;
-        return await this.requestGuestHttpFallback(guestPort, {
-          method: options.method,
-          path: options.path,
-          headers: options.headers,
-          body: options.body,
-          timeoutMs,
-          maxResponseBytes: maxBytes,
-        });
-      }
       const msg = (err as Error).message;
       return {
         ok: false,

@@ -53,7 +53,7 @@ export interface ActivityHighlight {
   durationMs?: number;
 }
 
-export type ActivityToolName = McpToolName | 'hi0_present';
+export type ActivityToolName = McpToolName;
 
 export interface ActivityEntry {
   actionId: string;
@@ -836,7 +836,7 @@ export function resolveWorkspaceOpenTarget(
     throw new Error(`Path escapes /workspace: ${workspacePath}`);
   }
   if (isDirectory) {
-    return { app: 'nautilus', args: [normalized] };
+    return { app: 'foot', args: ['-D', normalized] };
   }
   const ext = extname(normalized).toLowerCase();
   if (WEB_EXTS.has(ext)) {
@@ -855,5 +855,5 @@ export function resolveWorkspaceOpenTarget(
   if (TEXT_EXTS.has(ext)) {
     return { app: 'gnome-text-editor', args: [normalized] };
   }
-  return { app: 'nautilus', args: [posix.dirname(normalized)] };
+  return { app: 'foot', args: ['-D', posix.dirname(normalized)] };
 }

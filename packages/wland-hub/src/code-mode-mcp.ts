@@ -156,11 +156,6 @@ const HI0_CODE_MODE_BASE_INSTRUCTIONS = [
   '5. Milestones, Live Stage & Visual Checks: call `hi0.phase("<short milestone>")` at major transitions so Hi0 overlays live intent directly on the desktop screen. For live GUI workflows (Chromium browsing, Blender, Inkscape, LibreOffice) when `hi0_search` reports `liveViewerOpen: false`, launch the initial app/URL in a quick 1-2s first `hi0_execute` call so the host opens the right-side live pane BEFORE your main browsing/editing loop — and leave the main GUI window open when finishing unless asked to close it. Pass `includeScreenshot=true` on your final `hi0_execute` instead of separate screenshot loops.',
 ];
 
-const HI0_STUDIO_APPS_INSTRUCTION =
-  '6. Studio Apps (`hi0_present`): when a deliverable benefits from visual inspection or live fine-tuning (briefings, 3D CAD, photo/video grading, financial scenarios, interactive charts, audio/vector tools), serve a Studio App via `hi0.studio.serve_http(name, port, ...)` and mount it inline via `hi0_present(title=..., app={"port": port, "path": "/"}, imagePath=..., files=[...])`. Narrow inline card craft rules (~640px wide): NEVER render a second title header inside the HTML (the outer card already renders the title bar); keep top controls to ONE compact bar (<=44px); prefer a clean single-column scannable list with inline expand/drawer detail over box-in-box cards or tall summary grids; load `./__hi0/studio.css` (or use `var(--hi0-*)` tokens) and respect `window.hi0.theme`.';
-
-export function getCodeModeInstructions(enableStudioApps = false): string {
-  return enableStudioApps
-    ? [...HI0_CODE_MODE_BASE_INSTRUCTIONS, HI0_STUDIO_APPS_INSTRUCTION].join(' ')
-    : HI0_CODE_MODE_BASE_INSTRUCTIONS.join(' ');
+export function getCodeModeInstructions(): string {
+  return HI0_CODE_MODE_BASE_INSTRUCTIONS.join(' ');
 }

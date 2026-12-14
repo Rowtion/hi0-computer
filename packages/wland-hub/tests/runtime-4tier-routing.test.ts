@@ -839,10 +839,11 @@ test('server autoYieldOnAgentTask reclaims AGENT_CONTROL on ui_observe so immedi
   });
 
   try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     const callTool = async (tool: string, input: Record<string, unknown>) => {
       const res = await fetch(`${hub.url}/api/mcp/call`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ tool, input }),
       });
       return (await res.json()) as { ok: boolean; epoch: number; controlState: string; data?: Record<string, unknown>; error?: { code: string } };
@@ -879,7 +880,7 @@ test('server autoYieldOnAgentTask automatically yields back to unlocked Idle aft
   try {
     const res = await fetch(`${hub.url}/api/mcp/call`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Hi0-Session-Token': hub.sessionToken },
       body: JSON.stringify({ tool: 'app_list', input: {} }),
     });
     const body = (await res.json()) as { ok: boolean; controlState: string };
@@ -1101,10 +1102,11 @@ test('idle yield between ui_observe and ui_act preserves epoch, while real human
   });
 
   try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     const callTool = async (tool: string, input: Record<string, unknown>) => {
       const res = await fetch(`${hub.url}/api/mcp/call`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ tool, input }),
       });
       return (await res.json()) as { ok: boolean; epoch: number; controlState: string; data?: Record<string, unknown>; error?: { code: string } };
@@ -1118,7 +1120,7 @@ test('idle yield between ui_observe and ui_act preserves epoch, while real human
 
     // 2. Simulate LLM thinking longer than externalAgentIdleYieldMs -> hub enters unlocked idle
     await new Promise((r) => setTimeout(r, 90));
-    const actRes = await fetch(`${hub.url}/api/activity?limit=5`);
+    const actRes = await fetch(`${hub.url}/api/activity?limit=5`, { headers: authHeaders });
     const actBody = (await actRes.json()) as {
       ok: boolean;
       controlState: string;

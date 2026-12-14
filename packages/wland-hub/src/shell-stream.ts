@@ -1,3 +1,4 @@
+import { appendRing } from './platform.js';
 import { redactSecretText } from './redaction.js';
 
 export type ShellRunStatus = 'running' | 'completed' | 'failed' | 'cancelled';
@@ -28,12 +29,6 @@ export type ShellStreamEvent =
 
 const MAX_OUTPUT_CHARS = 65_536;
 const MAX_SHELL_RUNS = 40;
-
-function appendRing(existing: string, chunk: string, maxChars = MAX_OUTPUT_CHARS): string {
-  if (!chunk) return existing;
-  const next = existing + chunk;
-  return next.length > maxChars ? next.slice(-maxChars) : next;
-}
 
 interface InternalRun {
   record: ShellRunRecord;
@@ -136,7 +131,7 @@ export class ShellRunRegistry {
     const internal = this.runs.get(runId);
     const safeChunk = redactSecretText(rawChunk);
     if (!internal || !safeChunk) return safeChunk;
-    internal.record.output = appendRing(internal.record.output, safeChunk);
+    internal.record.output = appendRing(internal.record.output, safeChunk, MAX_OUTPUT_CHARS);
     if (stream === 'stdout') {
       internal.pendingOut += safeChunk;
     } else {
@@ -160,7 +155,7 @@ export class ShellRunRegistry {
     if (!internal) return null;
     if (!internal.record.output && patch.outputFallback) {
       const safe = redactSecretText(patch.outputFallback);
-      internal.record.output = appendRing('', safe);
+      internal.record.output = appendRing('', safe, MAX_OUTPUT_CHARS);
       internal.pendingOut += safe;
     }
     this.flush(internal);

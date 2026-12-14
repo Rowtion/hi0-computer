@@ -109,6 +109,7 @@ export interface UpdateCheckResult {
   sizeBytes?: number | null;
   canSelfUpdate?: boolean;
   signatureVerified?: boolean;
+  source?: 'manifest' | 'github-api';
   publishedAt: string | null;
   notes: string | null;
   checkedAt: number;
@@ -251,8 +252,18 @@ export async function checkForHi0Update(options: {
   arch?: string;
   /** Optional Ed25519 public key (base64 raw/SPKI or PEM). Defaults to HI0_UPDATE_PUBLIC_KEY env when set. */
   publicKey?: string | null;
-  /** Reject unsigned manifests when a publicKey is configured (default: false until signed manifests are universal). */
+  /**
+   * Reject unsigned manifests when a publicKey is configured.
+   * Defaults to `true` whenever a public key is configured (fail-closed against signature-stripping downgrades).
+   */
   requireSignature?: boolean;
+  /**
+   * Allow fallback to the unsigned GitHub Releases API when the signed manifest is unavailable.
+   * Defaults to `false` when `requireSignature` is true (or `forAutoApply` is true).
+   */
+  allowUnsignedFallback?: boolean;
+  /** When true (auto-download/auto-apply), disallows unsigned GitHub API fallback. */
+  forAutoApply?: boolean;
 } = {}): Promise<UpdateCheckResult> {
   const currentVersion = (options.currentVersion ?? CURRENT_HI0_VERSION).trim().replace(/^v/i, '');
   const platform = options.platform ?? process.platform;
@@ -261,7 +272,14 @@ export async function checkForHi0Update(options: {
     options.publicKey !== undefined
       ? (options.publicKey?.trim() || null)
       : (process.env.HI0_UPDATE_PUBLIC_KEY?.trim() || null);
-  const requireSignature = Boolean(options.requireSignature);
+  const requireSignature =
+    options.requireSignature !== undefined
+      ? Boolean(options.requireSignature)
+      : Boolean(configuredPublicKey);
+  const allowUnsignedFallback =
+    options.allowUnsignedFallback !== undefined
+      ? Boolean(options.allowUnsignedFallback)
+      : !requireSignature && !options.forAutoApply;
   const now = Date.now();
   if (
     !options.force &&
@@ -270,6 +288,8 @@ export async function checkForHi0Update(options: {
     !options.fetchImpl &&
     !options.publicKey &&
     !options.requireSignature &&
+    !options.forAutoApply &&
+    options.allowUnsignedFallback === undefined &&
     cachedResult &&
     cachedResult.ok &&
     cachedResult.currentVersion === currentVersion &&
@@ -340,23 +360,68 @@ export async function checkForHi0Update(options: {
             );
             if (parsed) {
               parsed.signatureVerified = signatureVerified;
-              if (!options.manifestUrl && !options.apiUrl && !options.fetchImpl && !options.publicKey) {
+              parsed.source = 'manifest';
+              if (
+                !options.manifestUrl &&
+                !options.apiUrl &&
+                !options.fetchImpl &&
+                !options.publicKey &&
+                !options.forAutoApply
+              ) {
                 cachedResult = parsed;
               }
               return parsed;
             }
           } else if (Array.isArray(mJson)) {
+            if (!allowUnsignedFallback) {
+              return {
+                ok: false,
+                currentVersion,
+                latestVersion: null,
+                updateAvailable: false,
+                prerelease: false,
+                releaseName: null,
+                releaseUrl: DEFAULT_RELEASES_PAGE_URL,
+                downloadUrl: DEFAULT_RELEASES_PAGE_URL,
+                sha256: null,
+                sizeBytes: null,
+                signatureVerified: false,
+                publishedAt: null,
+                notes: null,
+                checkedAt: now,
+                error: 'Signed release manifest required; unsigned GitHub API payload rejected',
+              };
+            }
             raw = mJson;
           }
         } else {
           lastHttpStatus = mRes.status;
         }
       } catch {
-        // Fall through to GitHub Releases API fallback
+        // Fall through to GitHub Releases API fallback (when allowed)
       }
     }
 
     if (raw === null) {
+      if (!allowUnsignedFallback) {
+        return {
+          ok: false,
+          currentVersion,
+          latestVersion: null,
+          updateAvailable: false,
+          prerelease: false,
+          releaseName: null,
+          releaseUrl: DEFAULT_RELEASES_PAGE_URL,
+          downloadUrl: DEFAULT_RELEASES_PAGE_URL,
+          sha256: null,
+          sizeBytes: null,
+          signatureVerified: false,
+          publishedAt: null,
+          notes: null,
+          checkedAt: now,
+          error: `Release manifest unavailable${lastHttpStatus ? ` (HTTP ${lastHttpStatus})` : ''}; unsigned GitHub Releases API fallback is disallowed`,
+        };
+      }
       const res = await fetchFn(apiUrl, {
         headers: {
           Accept: 'application/vnd.github+json',
@@ -433,6 +498,8 @@ export async function checkForHi0Update(options: {
       downloadUrl,
       sha256: null,
       sizeBytes: null,
+      signatureVerified: false,
+      source: 'github-api',
       publishedAt: typeof latest.published_at === 'string' ? latest.published_at : null,
       notes,
       checkedAt: now,

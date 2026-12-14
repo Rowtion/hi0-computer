@@ -247,8 +247,42 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     }
   }
 
-  const rawBodyText = (document.body && (document.body.innerText || document.body.textContent)) ||
-    (document.documentElement && document.documentElement.textContent) || '';
+  const collectRedactedBodyText = (rootEl) => {
+    if (!rootEl) return '';
+    try {
+      const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+      const parts = [];
+      let totalLen = 0;
+      const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+          let cur = node.parentElement;
+          while (cur) {
+            if (skipTags.has(cur.tagName)) return NodeFilter.FILTER_REJECT;
+            if (
+              cur.hasAttribute('data-hi0-secret') ||
+              cur.getAttribute('data-secret') === 'true'
+            ) {
+              return NodeFilter.FILTER_REJECT;
+            }
+            cur = cur.parentElement;
+          }
+          return NodeFilter.FILTER_ACCEPT;
+        },
+      });
+      let n;
+      while ((n = walker.nextNode())) {
+        const s = (n.nodeValue || '').replace(/\\s+/g, ' ').trim();
+        if (!s) continue;
+        parts.push(s);
+        totalLen += s.length + 1;
+        if (totalLen >= 4200) break;
+      }
+      return parts.join(' ');
+    } catch {
+      return '';
+    }
+  };
+  const rawBodyText = collectRedactedBodyText(document.body || document.documentElement);
   const textSample = rawBodyText.trim().slice(0, 4000);
   if (nodes.length === 0 && textSample) {
     const contentEl = document.querySelector('pre, main, article') || document.body || document.documentElement;

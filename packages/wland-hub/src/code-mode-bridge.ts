@@ -60,7 +60,6 @@ export interface CodeModeExecutionResult {
 const MAX_TAIL_CHARS = 6_000;
 const DEFAULT_MAX_RPC_CALLS = 500;
 const MAX_LINE_BUF_CHARS = 4 * 1024 * 1024;
-const LEGACY_CM_RPC_PREFIX = '__HI0_CM_RPC__';
 
 function appendTail(current: string, chunk: string): string {
   const combined = current + chunk;
@@ -270,9 +269,7 @@ export class CodeModeDispatcher {
    * before discarding the remainder of the line up to `\n`, preventing guest RPC deadlocks.
    */
   private handleOversizedLinePrefix(headSample: string): void {
-    const isRpcFrame =
-      headSample.startsWith(CODE_MODE_RPC_PREFIX) ||
-      headSample.startsWith(LEGACY_CM_RPC_PREFIX);
+    const isRpcFrame = headSample.startsWith(CODE_MODE_RPC_PREFIX);
     if (isRpcFrame) {
       const idMatch = headSample.match(/"id"\s*:\s*"([^"\\]+)"/);
       const runIdMatch = headSample.match(/"runId"\s*:\s*"([^"\\]+)"/);
@@ -422,15 +419,10 @@ export class CodeModeDispatcher {
       return;
     }
 
-    const rpcPrefix = line.startsWith(CODE_MODE_RPC_PREFIX)
-      ? CODE_MODE_RPC_PREFIX
-      : line.startsWith(LEGACY_CM_RPC_PREFIX)
-        ? LEGACY_CM_RPC_PREFIX
-        : null;
-    if (rpcPrefix) {
+    if (line.startsWith(CODE_MODE_RPC_PREFIX)) {
       let req: CodeModeRpcRequest & { runId?: string };
       try {
-        req = JSON.parse(line.slice(rpcPrefix.length)) as CodeModeRpcRequest & {
+        req = JSON.parse(line.slice(CODE_MODE_RPC_PREFIX.length)) as CodeModeRpcRequest & {
           runId?: string;
         };
       } catch {

@@ -147,8 +147,9 @@ test('Portless HTTP proxy, alias routing, and host local TCP forward work end-to
   });
 
   try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     // List discovered dev ports via Hub API
-    const listRes = await fetch(`${hub.url}/api/dev-ports`);
+    const listRes = await fetch(`${hub.url}/api/dev-ports`, { headers: authHeaders });
     assert.equal(listRes.status, 200);
     const listJson = (await listRes.json()) as {
       ok: boolean;
@@ -162,7 +163,7 @@ test('Portless HTTP proxy, alias routing, and host local TCP forward work end-to
     // Register custom alias "web" -> devPort
     const aliasRes = await fetch(`${hub.url}/api/dev-ports/alias`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ name: 'web', port: devPort }),
     });
     assert.equal(aliasRes.status, 200);
@@ -201,7 +202,7 @@ test('Portless HTTP proxy, alias routing, and host local TCP forward work end-to
     // Start host local TCP forward on an ephemeral port (hostPort: 0) and connect directly
     const fwdRes = await fetch(`${hub.url}/api/dev-ports/forward`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ guestPort: devPort, hostPort: 0 }),
     });
     assert.equal(fwdRes.status, 200);
@@ -218,6 +219,7 @@ test('Portless HTTP proxy, alias routing, and host local TCP forward work end-to
     // Stop forward cleanly
     const stopRes = await fetch(`${hub.url}/api/dev-ports/forward?hostPort=${fwdJson.hostPort}`, {
       method: 'DELETE',
+      headers: authHeaders,
     });
     assert.equal(stopRes.status, 200);
     assert.equal(((await stopRes.json()) as { stopped: boolean }).stopped, true);

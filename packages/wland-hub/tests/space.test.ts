@@ -80,9 +80,9 @@ test(
       assert.notEqual(statSync(join(customSpace, 'downloads')).mode & 0o777, 0o777);
       assert.notEqual(statSync(join(customSpace, 'out')).mode & 0o777, 0o777);
 
-      // Internal profileDir & appsDir remain 0777
-      assert.equal(statSync(vm.profileDir).mode & 0o777, 0o777);
-      assert.equal(statSync(vm.appsDir).mode & 0o777, 0o777);
+      // Internal profileDir & appsDir are hardened to 0o755 (P2)
+      assert.equal(statSync(vm.profileDir).mode & 0o777, 0o755);
+      assert.equal(statSync(vm.appsDir).mode & 0o777, 0o755);
     }
 
     const runArgs = vm.buildContainerRunArgs();
@@ -145,8 +145,9 @@ test(
     });
 
     try {
+      const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
       // 1. Initial GET /api/space -> initialized: false
-      const initSpaceRes = await fetch(`${hub.url}/api/space`);
+      const initSpaceRes = await fetch(`${hub.url}/api/space`, { headers: authHeaders });
       assert.equal(initSpaceRes.status, 200);
       const initSpace = (await initSpaceRes.json()) as {
         ok: boolean;
@@ -162,7 +163,7 @@ test(
       // 2. POST /api/space/select switches Space, seeds files, remounts VM, reloads runner
       const selectRes = await fetch(`${hub.url}/api/space/select`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ spaceDir: chosenSpace }),
       });
       assert.equal(selectRes.status, 200);
@@ -182,17 +183,21 @@ test(
 
       // 3. GET /api/space/file serves safe Space files with Cache-Control: no-store and blocks traversal/symlinks
       writeFileSync(join(chosenSpace, 'out', 'note.txt'), 'space-hello', 'utf8');
-      const fileRes = await fetch(`${hub.url}/api/space/file?path=out/note.txt`);
+      const fileRes = await fetch(`${hub.url}/api/space/file?path=out/note.txt`, { headers: authHeaders });
       assert.equal(fileRes.status, 200);
       assert.equal(fileRes.headers.get('cache-control'), 'no-store');
       assert.match(fileRes.headers.get('content-type') ?? '', /^text\/plain/);
       assert.equal(await fileRes.text(), 'space-hello');
 
-      const escapeRes = await fetch(`${hub.url}/api/space/file?path=../outside-secret.txt`);
+      const escapeRes = await fetch(`${hub.url}/api/space/file?path=../outside-secret.txt`, {
+        headers: authHeaders,
+      });
       assert.equal(escapeRes.status, 403);
 
       symlinkSync(outsideFile, join(chosenSpace, 'out', 'leak.txt'));
-      const symlinkEscapeRes = await fetch(`${hub.url}/api/space/file?path=out/leak.txt`);
+      const symlinkEscapeRes = await fetch(`${hub.url}/api/space/file?path=out/leak.txt`, {
+        headers: authHeaders,
+      });
       assert.equal(symlinkEscapeRes.status, 403);
 
       // 3b. GET /api/space/preview/* serves HTML with sandbox popups (no allow-same-origin),
@@ -204,7 +209,9 @@ test(
         'utf8',
       );
       writeFileSync(join(chosenSpace, 'out', 'digest', 'assets', 'app.css'), 'body{color:red}', 'utf8');
-      const previewHtmlRes = await fetch(`${hub.url}/api/space/preview/out/digest/index.html`);
+      const previewHtmlRes = await fetch(`${hub.url}/api/space/preview/out/digest/index.html`, {
+        headers: authHeaders,
+      });
       assert.equal(previewHtmlRes.status, 200);
       assert.equal(previewHtmlRes.headers.get('cache-control'), 'no-store');
       assert.equal(previewHtmlRes.headers.get('x-content-type-options'), 'nosniff');
@@ -218,30 +225,34 @@ test(
       assert.match(previewHtmlBody, /__hi0PreviewLinks/);
       assert.match(previewHtmlBody, /https:\/\/example\.com\/item/);
 
-      const previewCssRes = await fetch(`${hub.url}/api/space/preview/out/digest/assets/app.css`);
+      const previewCssRes = await fetch(`${hub.url}/api/space/preview/out/digest/assets/app.css`, {
+        headers: authHeaders,
+      });
       assert.equal(previewCssRes.status, 200);
       assert.match(previewCssRes.headers.get('content-type') ?? '', /^text\/css/);
       assert.equal(await previewCssRes.text(), 'body{color:red}');
 
-      const previewEscapeRes = await fetch(`${hub.url}/api/space/preview/%2e%2e%2foutside-secret.txt`);
+      const previewEscapeRes = await fetch(`${hub.url}/api/space/preview/%2e%2e%2foutside-secret.txt`, {
+        headers: authHeaders,
+      });
       assert.equal(previewEscapeRes.status, 403);
 
       // 4. POST /api/space/open-finder opens dir, reveals or directly opens safe files, rejects escape
       const openDirRes = await fetch(`${hub.url}/api/space/open-finder`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({}),
       });
       assert.equal(openDirRes.status, 200);
       const openFileRes = await fetch(`${hub.url}/api/space/open-finder`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ path: 'out/note.txt' }),
       });
       assert.equal(openFileRes.status, 200);
       const openDirectHtmlRes = await fetch(`${hub.url}/api/space/open-finder`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ path: 'out/digest/index.html', mode: 'open' }),
       });
       assert.equal(openDirectHtmlRes.status, 200);
@@ -249,7 +260,7 @@ test(
       assert.equal(openDirectJson.mode, 'open');
       const openBadRes = await fetch(`${hub.url}/api/space/open-finder`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ path: '../outside-secret.txt' }),
       });
       assert.equal(openBadRes.status, 403);
@@ -343,17 +354,18 @@ test(
     });
 
     try {
+      const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
       // Register agent user first before invoking MCP tool
       await fetch(`${hub.url}/api/users`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ id: 'cursor', displayName: 'Grok Build' }),
       });
 
       // Trigger MCP workspace_files link_host_folder in background (waits for user approval)
       const mcpPromise = fetch(`${hub.url}/api/mcp/call`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           tool: 'workspace_files',
           client: 'cursor',
@@ -368,7 +380,7 @@ test(
       // Poll pending approval request and approve it
       let reqId = '';
       for (let i = 0; i < 20; i++) {
-        const res = await fetch(`${hub.url}/api/space/linked-folders`);
+        const res = await fetch(`${hub.url}/api/space/linked-folders`, { headers: authHeaders });
         const body = (await res.json()) as {
           pendingRequests: Array<{ id: string; name: string; client: string }>;
         };
@@ -386,7 +398,7 @@ test(
         `${hub.url}/api/space/linked-folders/requests/${encodeURIComponent(reqId)}/resolve`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({ decision: 'allow' }),
         },
       );
@@ -402,7 +414,7 @@ test(
       // Now MCP workspace_files (list & read) and GET /api/space/text can read the exact host file
       const listRes = await fetch(`${hub.url}/api/mcp/call`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           tool: 'workspace_files',
           client: 'cursor',
@@ -421,7 +433,7 @@ test(
 
       const readRes = await fetch(`${hub.url}/api/mcp/call`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           tool: 'workspace_files',
           client: 'cursor',
@@ -435,6 +447,7 @@ test(
       // Unlink cleanly
       const delRes = await fetch(`${hub.url}/api/space/linked-folders/wgcna`, {
         method: 'DELETE',
+        headers: authHeaders,
       });
       assert.equal(delRes.status, 200);
       assert.equal(vmLinkedUpdates, 2);
@@ -466,7 +479,7 @@ test(
       // Selecting the suggested default directory in onboarding must succeed cleanly
       const selectRes = await fetch(`${hub.url}/api/space/select`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Hi0-Session-Token': hub.sessionToken },
         body: JSON.stringify({ spaceDir: suggestedDefault }),
       });
       assert.equal(selectRes.status, 200);
@@ -530,16 +543,17 @@ test(
     });
 
     try {
+      const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
       await fetch(`${hub.url}/api/users`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ id: 'cursor', displayName: 'Cursor' }),
       });
 
       // 1. hi0_search with unapproved workspacePath returns still_waiting after 80ms without timing out
       const firstRes = await fetch(`${hub.url}/api/mcp/call`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           tool: 'hi0_search',
           client: 'cursor',
@@ -558,13 +572,17 @@ test(
       assert.ok(reqIdA, 'still_waiting must expose pendingApproval.requestId');
 
       // Pending request stays open on banner and no activity entry is left stuck in running
-      const linkedState = (await (await fetch(`${hub.url}/api/space/linked-folders`)).json()) as {
+      const linkedState = (
+        await (await fetch(`${hub.url}/api/space/linked-folders`, { headers: authHeaders })).json()
+      ) as {
         pendingRequests: Array<{ id: string }>;
       };
       assert.equal(linkedState.pendingRequests.length, 1);
       assert.equal(linkedState.pendingRequests[0].id, reqIdA);
 
-      const actSnap = (await (await fetch(`${hub.url}/api/activity`)).json()) as {
+      const actSnap = (
+        await (await fetch(`${hub.url}/api/activity`, { headers: authHeaders })).json()
+      ) as {
         entries: Array<{ status: string }>;
       };
       assert.equal(
@@ -575,7 +593,7 @@ test(
       // 2. Re-calling hi0_search with same workspacePath deduplicates pendingRequests
       const dupRes = await fetch(`${hub.url}/api/mcp/call`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           tool: 'hi0_search',
           client: 'cursor',
@@ -585,7 +603,9 @@ test(
       const dupBody = (await dupRes.json()) as { ok: boolean; data?: { status?: string } };
       assert.equal(dupBody.ok, true);
       assert.equal(dupBody.data?.status, 'still_waiting');
-      const linkedAfterDup = (await (await fetch(`${hub.url}/api/space/linked-folders`)).json()) as {
+      const linkedAfterDup = (
+        await (await fetch(`${hub.url}/api/space/linked-folders`, { headers: authHeaders })).json()
+      ) as {
         pendingRequests: Array<{ id: string }>;
       };
       assert.equal(linkedAfterDup.pendingRequests.length, 1);
@@ -593,7 +613,7 @@ test(
       // 3. human_takeover({ action: 'wait' }) waits and wakes up as soon as human clicks Allow
       const waitPromise = fetch(`${hub.url}/api/mcp/call`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           tool: 'human_takeover',
           client: 'cursor',
@@ -606,7 +626,7 @@ test(
         `${hub.url}/api/space/linked-folders/requests/${encodeURIComponent(reqIdA)}/resolve`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({ decision: 'allow' }),
         },
       );
@@ -619,7 +639,7 @@ test(
       const mountedSearch = (await (
         await fetch(`${hub.url}/api/mcp/call`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
             tool: 'hi0_search',
             client: 'cursor',
@@ -638,7 +658,7 @@ test(
       const secondWait = (await (
         await fetch(`${hub.url}/api/mcp/call`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
             tool: 'hi0_search',
             client: 'cursor',
@@ -652,7 +672,7 @@ test(
       const fallbackSearch = (await (
         await fetch(`${hub.url}/api/mcp/call`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
             tool: 'hi0_search',
             client: 'cursor',
@@ -669,7 +689,7 @@ test(
       assert.equal(fallbackSearch.data?.defaultCwd, '/workspace');
 
       const linkedAfterFallback = (
-        await (await fetch(`${hub.url}/api/space/linked-folders`)).json()
+        await (await fetch(`${hub.url}/api/space/linked-folders`, { headers: authHeaders })).json()
       ) as { pendingRequests: Array<{ id: string }> };
       assert.equal(linkedAfterFallback.pendingRequests.length, 0);
     } finally {

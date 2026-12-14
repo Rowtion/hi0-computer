@@ -1,5 +1,6 @@
 import { close as closeFd, write as writeFd } from 'node:fs';
 import type { ErrorCode, ToolResponse } from '@hi0/protocol';
+import { appendRing } from '../platform.js';
 import type { ShellExecResult } from '../vm-driver.js';
 import {
   openWorkspaceSubpathForWriteNoSymlink,
@@ -24,13 +25,6 @@ const MAX_FINISHED_JOBS = 50;
 const MAX_JOB_RING_BYTES = 262_144;
 const MAX_BG_LOG_FILE_BYTES = 8 * 1024 * 1024;
 const SPILL_THRESHOLD = 65_536;
-
-function appendRing(current: string, chunk: string): string {
-  const combined = current + chunk;
-  return combined.length > MAX_JOB_RING_BYTES
-    ? combined.slice(combined.length - MAX_JOB_RING_BYTES)
-    : combined;
-}
 
 class BoundedAsyncLogWriter {
   private fd: number | null;
@@ -287,9 +281,9 @@ export function createGuestShellJobManager(deps: {
         signal: controller.signal,
         onChunk: (stream, chunk) => {
           if (stream === 'stdout') {
-            job.stdout = appendRing(job.stdout, chunk);
+            job.stdout = appendRing(job.stdout, chunk, MAX_JOB_RING_BYTES);
           } else {
-            job.stderr = appendRing(job.stderr, chunk);
+            job.stderr = appendRing(job.stderr, chunk, MAX_JOB_RING_BYTES);
           }
           logWriter?.append(chunk);
           hooks?.onShellBackgroundChunk?.(jobId, stream, chunk);
@@ -297,8 +291,8 @@ export function createGuestShellJobManager(deps: {
       })
         .then((res) => {
           closeJobLogWriter();
-          if (!job.stdout && res.stdout) job.stdout = appendRing(job.stdout, res.stdout);
-          if (!job.stderr && res.stderr) job.stderr = appendRing(job.stderr, res.stderr);
+          if (!job.stdout && res.stdout) job.stdout = appendRing(job.stdout, res.stdout, MAX_JOB_RING_BYTES);
+          if (!job.stderr && res.stderr) job.stderr = appendRing(job.stderr, res.stderr, MAX_JOB_RING_BYTES);
           job.exitCode = res.exitCode;
           job.finishedAt = Date.now();
           const wasCancelled = job.status === 'cancelled' || controller.signal.aborted;
@@ -319,7 +313,7 @@ export function createGuestShellJobManager(deps: {
         .catch((err) => {
           closeJobLogWriter();
           const msg = `${(err as Error).message}\n`;
-          job.stderr = appendRing(job.stderr, msg);
+          job.stderr = appendRing(job.stderr, msg, MAX_JOB_RING_BYTES);
           job.exitCode = controller.signal.aborted ? 130 : 1;
           job.finishedAt = Date.now();
           const finalStatus: 'failed' | 'cancelled' =

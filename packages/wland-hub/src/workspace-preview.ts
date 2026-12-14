@@ -6,17 +6,29 @@ import {
   lstatSync,
   openSync,
   readSync,
-  realpathSync,
   statSync,
 } from 'node:fs';
-import type { IncomingMessage, ServerResponse } from 'node:http';
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { extname, join, resolve } from 'node:path';
-import { isPathEqualOrInside, normalizeComparablePath } from './platform.js';
+import {
+  isPathEqualOrInside,
+  normalizeComparablePath,
+  realpathCanonical,
+} from './platform.js';
 
-export const SPACE_PREVIEW_ROUTE_PREFIX = '/api/space-preview/';
+export const SPACE_PREVIEW_ROUTE_PREFIX = '/preview/';
+export const LEGACY_SPACE_PREVIEW_ROUTE_PREFIX = '/api/space-preview/';
+export const SPACE_PREVIEW_NEW_TAB_PATH = '/new-tab';
 export const MAX_SPACE_PREVIEW_FILE_BYTES = 20 * 1024 * 1024;
 const SPACE_PREVIEW_TOKEN_BYTES = 24;
 const SPACE_PREVIEW_TOKEN_RE = /^[a-f0-9]{48}$/;
+const MAX_SCOPED_PREVIEW_GRANTS = 256;
 
 const SPACE_PREVIEW_HTML_EXTENSIONS = new Set(['.html', '.htm']);
 
@@ -67,12 +79,6 @@ const BLOCKED_SENSITIVE_BASENAMES = new Set([
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const FORBIDDEN_RAW_SEGMENT_RE = /%00|%2e|%2f|%5c|\\/i;
-
-function realpathCanonical(targetPath: string): string {
-  return typeof realpathSync.native === 'function'
-    ? realpathSync.native(targetPath)
-    : realpathSync(targetPath);
-}
 
 /**
  * Extract the raw pathname from an HTTP request-target or full URL WITHOUT
@@ -184,7 +190,6 @@ export function extractWorkspaceHtmlTarget(rawTarget: string): ExtractedWorkspac
 
   const lower = trimmed.toLowerCase();
   if (lower.startsWith('file:')) {
-    // Reject file://<remote-host>/... — only `file:///workspace/...` (empty host) is valid
     if (!lower.startsWith('file:///workspace/')) {
       return null;
     }
@@ -404,17 +409,180 @@ function readVerifiedPreviewFile(
   }
 }
 
+interface PreviewScopeGrant {
+  token: string;
+  tokenBuf: Buffer;
+  workspaceKey: string;
+  /** Subtree prefix segments (e.g. `['out', 'report']`) or exact file segments when `exactFileOnly` is true. */
+  scopeSegments: string[];
+  exactFileOnly: boolean;
+}
+
+function segmentMatchesScope(
+  requestedSegments: readonly string[],
+  grant: PreviewScopeGrant,
+): boolean {
+  const fold = (s: string) =>
+    process.platform === 'darwin' || process.platform === 'win32'
+      ? s.normalize('NFC').toLowerCase()
+      : s.normalize('NFC');
+  if (grant.exactFileOnly) {
+    if (requestedSegments.length !== grant.scopeSegments.length) return false;
+    return grant.scopeSegments.every((seg, i) => fold(requestedSegments[i]!) === fold(seg));
+  }
+  if (requestedSegments.length <= grant.scopeSegments.length) {
+    return false;
+  }
+  for (let i = 0; i < grant.scopeSegments.length; i += 1) {
+    if (fold(requestedSegments[i]!) !== fold(grant.scopeSegments[i]!)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Render a calm, matte Cloud/Abyss bilingual New Tab page on the dedicated preview origin
+ * (zero Hub origin access, responds live to CDP `Emulation.setEmulatedMedia` prefers-color-scheme).
+ */
+export function renderBrowserNewTabHtml(options?: {
+  theme?: 'light' | 'dark';
+  locale?: 'zh-Hans' | 'en';
+}): string {
+  const locale: 'zh-Hans' | 'en' = options?.locale === 'zh-Hans' ? 'zh-Hans' : 'en';
+  const isZh = locale === 'zh-Hans';
+  const title = isZh ? '新标签页 · Hi0' : 'New Tab · Hi0';
+  const heading = isZh ? 'Hi0 浏览器' : 'Hi0 Browser';
+  const hint = isZh
+    ? '在上方地址栏输入网址、搜索关键词，或访问 localhost 端口预览。'
+    : 'Enter a URL, search query, or localhost dev server address above.';
+  const themeAttr =
+    options?.theme === 'light' || options?.theme === 'dark' ? ` data-theme="${options.theme}"` : '';
+
+  return `<!doctype html>
+<html lang="${locale}"${themeAttr}>
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>${title}</title>
+<style>
+  :root {
+    --bg: #f9f9fa;
+    --surface: #ffffff;
+    --fg: #18181b;
+    --muted: #525866;
+    --border: rgba(17, 19, 24, 0.085);
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #05070a;
+      --surface: #0b0e13;
+      --fg: #eaf0f7;
+      --muted: #92a2b4;
+      --border: rgba(196, 226, 248, 0.09);
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="light"] {
+    --bg: #f9f9fa;
+    --surface: #ffffff;
+    --fg: #18181b;
+    --muted: #525866;
+    --border: rgba(17, 19, 24, 0.085);
+    color-scheme: light;
+  }
+  :root[data-theme="dark"] {
+    --bg: #05070a;
+    --surface: #0b0e13;
+    --fg: #eaf0f7;
+    --muted: #92a2b4;
+    --border: rgba(196, 226, 248, 0.09);
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap {
+    min-height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 32px 24px;
+  }
+  .card {
+    max-width: 440px;
+    width: 100%;
+    padding: 28px 28px 26px;
+    border-radius: 16px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    text-align: center;
+  }
+  .mark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 38px;
+    height: 38px;
+    border-radius: 11px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    margin-bottom: 14px;
+  }
+  h1 {
+    margin: 0 0 8px;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+  }
+  p {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.55;
+    color: var(--muted);
+  }
+</style>
+</head>
+<body>
+  <main class="wrap">
+    <section class="card">
+      <div class="mark" aria-hidden="true">Hi0</div>
+      <h1>${heading}</h1>
+      <p>${hint}</p>
+    </section>
+  </main>
+</body>
+</html>`;
+}
+
 export interface WorkspacePreviewControllerOptions {
   demoMode?: boolean;
   getWorkspaceDir: () => string | null | undefined;
-  getHubPort: () => number;
-  /** Optional deterministic 48-hex token override for unit tests. */
-  token?: string;
+  /** Optional explicit preview port provider (for unit tests without binding a socket). */
+  getPreviewPort?: () => number | null;
+  getTheme?: () => 'light' | 'dark';
+  getLocale?: () => 'zh-Hans' | 'en';
   maxFileBytes?: number;
 }
 
 export interface WorkspacePreviewController {
-  readonly token: string;
+  start(): Promise<{ port: number; origin: string }>;
+  close(): Promise<void>;
+  getPort(): number | null;
+  getOrigin(): string | null;
+  getNewTabUrl(options?: { theme?: 'light' | 'dark'; locale?: 'zh-Hans' | 'en' }): string | null;
   isValidToken(candidate: string | null | undefined): boolean;
   isAllowedPreviewUrl(candidate: string | URL): boolean;
   isAllowedBrowserLoopbackRequest(req: {
@@ -451,54 +619,142 @@ function sendPreviewError(
 }
 
 /**
- * Controlled read-only Space HTML preview controller.
+ * Controlled read-only Space HTML preview & New Tab controller running on its OWN
+ * dedicated loopback HTTP origin (`http://127.0.0.1:<previewPort>` — NEVER Hub's origin!).
  *
- * Exposes `GET`/`HEAD` `http://127.0.0.1:<hubPort>/api/space-preview/<token>/<relPath>`
- * backed strictly by symlink-free regular allowlisted files inside the active Space
- * `workspaceDir`. Paired with `HostEgressProxy.browserLoopbackAllow` and
- * `validateHostBrowserNavigationUrl`, this allows the 2x Retina Host GPU Browser to
- * render workspace HTML previews without weakening localhost/LAN/file:// SSRF defenses.
+ * Security invariants:
+ * - Separate origin from Hub (`127.0.0.1:<previewPort>` !== `127.0.0.1:<hubPort>`), eliminating
+ *   same-origin Hub API takeover by untrusted workspace HTML/JS/SVG.
+ * - Per-file / per-directory subtree-scoped 48-hex tokens (cannot read files outside the
+ *   previewed file's immediate directory subtree, or outside the exact file for Space-root HTML).
+ * - Symlink-free path walk + `O_NOFOLLOW` + `fstat` inode verification.
+ * - Also serves the theme-aware bilingual `/new-tab` page on the same isolated preview origin.
  */
 export function createWorkspacePreviewController(
   options: WorkspacePreviewControllerOptions,
 ): WorkspacePreviewController {
   const demoMode = Boolean(options.demoMode);
   const maxFileBytes = options.maxFileBytes ?? MAX_SPACE_PREVIEW_FILE_BYTES;
-  const token =
-    typeof options.token === 'string' && SPACE_PREVIEW_TOKEN_RE.test(options.token)
-      ? options.token
-      : randomBytes(SPACE_PREVIEW_TOKEN_BYTES).toString('hex');
-  const expectedTokenBuf = Buffer.from(token, 'utf8');
+  const grantsByToken = new Map<string, PreviewScopeGrant>();
+  const tokenByScopeKey = new Map<string, string>();
 
-  const isValidToken = (candidate: string | null | undefined): boolean => {
-    if (typeof candidate !== 'string' || !SPACE_PREVIEW_TOKEN_RE.test(candidate)) {
-      return false;
+  let server: Server | null = null;
+  let boundPort: number | null = null;
+
+  const getPort = (): number | null => {
+    if (boundPort !== null) return boundPort;
+    const provided = options.getPreviewPort?.() ?? null;
+    return typeof provided === 'number' && Number.isInteger(provided) && provided >= 1 && provided <= 65535
+      ? provided
+      : null;
+  };
+
+  const getOrigin = (): string | null => {
+    const p = getPort();
+    return p !== null ? `http://127.0.0.1:${p}` : null;
+  };
+
+  const getNewTabUrl = (opts?: {
+    theme?: 'light' | 'dark';
+    locale?: 'zh-Hans' | 'en';
+  }): string | null => {
+    const origin = getOrigin();
+    if (!origin) return null;
+    const theme = opts?.theme ?? options.getTheme?.();
+    const locale = opts?.locale ?? options.getLocale?.();
+    const params = new URLSearchParams();
+    if (theme === 'light' || theme === 'dark') params.set('theme', theme);
+    if (locale === 'zh-Hans' || locale === 'en') params.set('locale', locale);
+    const qs = params.toString();
+    return `${origin}${SPACE_PREVIEW_NEW_TAB_PATH}${qs ? `?${qs}` : ''}`;
+  };
+
+  const getActiveWorkspaceKey = (): string | null => {
+    if (demoMode) return null;
+    const dir = options.getWorkspaceDir()?.trim() ?? '';
+    if (!dir) return null;
+    try {
+      return normalizeComparablePath(realpathCanonical(resolve(dir)));
+    } catch {
+      return normalizeComparablePath(resolve(dir));
     }
+  };
+
+  const lookupGrantByToken = (candidate: string | null | undefined): PreviewScopeGrant | null => {
+    if (typeof candidate !== 'string' || !SPACE_PREVIEW_TOKEN_RE.test(candidate)) {
+      return null;
+    }
+    const grant = grantsByToken.get(candidate);
+    if (!grant) return null;
     const provided = Buffer.from(candidate, 'utf8');
-    return provided.length === expectedTokenBuf.length && timingSafeEqual(expectedTokenBuf, provided);
+    if (provided.length !== grant.tokenBuf.length || !timingSafeEqual(grant.tokenBuf, provided)) {
+      return null;
+    }
+    const activeKey = getActiveWorkspaceKey();
+    if (!activeKey || grant.workspaceKey !== activeKey) {
+      return null;
+    }
+    return grant;
   };
 
-  const getValidHubPort = (): number | null => {
-    const p = options.getHubPort();
-    return Number.isInteger(p) && p >= 1 && p <= 65535 ? p : null;
+  const isValidToken = (candidate: string | null | undefined): boolean =>
+    lookupGrantByToken(candidate) !== null;
+
+  const issueScopedToken = (workspaceKey: string, relSegments: readonly string[]): string => {
+    const exactFileOnly = relSegments.length <= 1;
+    const scopeSegments = exactFileOnly ? [...relSegments] : relSegments.slice(0, -1);
+    const scopeKey = `${workspaceKey}::${exactFileOnly ? 'file' : 'dir'}::${scopeSegments.join('/')}`;
+    const existing = tokenByScopeKey.get(scopeKey);
+    if (existing && grantsByToken.has(existing)) {
+      return existing;
+    }
+
+    if (grantsByToken.size >= MAX_SCOPED_PREVIEW_GRANTS) {
+      const oldestToken = grantsByToken.keys().next().value;
+      if (oldestToken) {
+        const dropped = grantsByToken.get(oldestToken);
+        grantsByToken.delete(oldestToken);
+        if (dropped) {
+          const dropKey = `${dropped.workspaceKey}::${dropped.exactFileOnly ? 'file' : 'dir'}::${dropped.scopeSegments.join('/')}`;
+          if (tokenByScopeKey.get(dropKey) === oldestToken) {
+            tokenByScopeKey.delete(dropKey);
+          }
+        }
+      }
+    }
+
+    const token = randomBytes(SPACE_PREVIEW_TOKEN_BYTES).toString('hex');
+    grantsByToken.set(token, {
+      token,
+      tokenBuf: Buffer.from(token, 'utf8'),
+      workspaceKey,
+      scopeSegments,
+      exactFileOnly,
+    });
+    tokenByScopeKey.set(scopeKey, token);
+    return token;
   };
 
-  const hasActiveWorkspace = (): boolean => {
-    if (demoMode) return false;
-    const dir = options.getWorkspaceDir();
-    return typeof dir === 'string' && dir.trim().length > 0;
-  };
+  const isNewTabPathname = (rawPathname: string): boolean =>
+    rawPathname === SPACE_PREVIEW_NEW_TAB_PATH;
 
   const parseAndVerifyRawPreviewPathname = (
     rawPathname: string,
-  ): { ok: true; segments: string[]; mimeType: string } | { ok: false; status: number; error: string } => {
+  ):
+    | { ok: true; kind: 'new-tab' }
+    | { ok: true; kind: 'file'; segments: string[]; mimeType: string }
+    | { ok: false; status: number; error: string } => {
+    if (isNewTabPathname(rawPathname)) {
+      return { ok: true, kind: 'new-tab' };
+    }
     if (!rawPathname.startsWith(SPACE_PREVIEW_ROUTE_PREFIX)) {
       return { ok: false, status: 403, error: 'Forbidden' };
     }
     const rest = rawPathname.slice(SPACE_PREVIEW_ROUTE_PREFIX.length);
     const parts = rest.split('/');
     const rawToken = parts[0] ?? '';
-    if (!isValidToken(rawToken)) {
+    const grant = lookupGrantByToken(rawToken);
+    if (!grant) {
       return { ok: false, status: 403, error: 'Forbidden' };
     }
     const rawSegments = parts.slice(1);
@@ -506,13 +762,15 @@ export function createWorkspacePreviewController(
     if (!segCheck.ok) {
       return segCheck;
     }
-    return { ok: true, segments: segCheck.segments, mimeType: segCheck.mimeType };
+    if (!segmentMatchesScope(segCheck.segments, grant)) {
+      return { ok: false, status: 403, error: 'Path is outside preview token scope' };
+    }
+    return { ok: true, kind: 'file', segments: segCheck.segments, mimeType: segCheck.mimeType };
   };
 
   const isAllowedPreviewUrl = (candidate: string | URL): boolean => {
-    if (!hasActiveWorkspace()) return false;
-    const hubPort = getValidHubPort();
-    if (hubPort === null) return false;
+    const previewPort = getPort();
+    if (previewPort === null) return false;
 
     let rawPathname: string | null;
     let parsed: URL;
@@ -535,9 +793,8 @@ export function createWorkspacePreviewController(
     if (parsed.username !== '' || parsed.password !== '') return false;
     if (parsed.hostname !== '127.0.0.1') return false;
     const effectivePort = parsed.port ? Number.parseInt(parsed.port, 10) : 80;
-    if (effectivePort !== hubPort) return false;
+    if (effectivePort !== previewPort) return false;
 
-    // Both the raw un-normalized path AND parsed.pathname must pass token + segment validation
     if (!parseAndVerifyRawPreviewPathname(rawPathname).ok) return false;
     if (!parseAndVerifyRawPreviewPathname(parsed.pathname).ok) return false;
     return true;
@@ -551,10 +808,12 @@ export function createWorkspacePreviewController(
   }): boolean => {
     const method = req.method.toUpperCase();
     if (method !== 'GET' && method !== 'HEAD') return false;
-    const hubPort = getValidHubPort();
-    if (hubPort === null || req.port !== hubPort) return false;
-    if (!hasActiveWorkspace()) return false;
-    if (/^https?:\/\//i.test(req.rawUrl) && !new RegExp(`^http://127\\.0\\.0\\.1:${hubPort}/`, 'i').test(req.rawUrl)) {
+    const previewPort = getPort();
+    if (previewPort === null || req.port !== previewPort) return false;
+    if (
+      /^https?:\/\//i.test(req.rawUrl) &&
+      !new RegExp(`^http://127\\.0\\.0\\.1:${previewPort}/`, 'i').test(req.rawUrl)
+    ) {
       return false;
     }
 
@@ -565,9 +824,10 @@ export function createWorkspacePreviewController(
   };
 
   const resolveWorkspaceHtmlUrl = (rawTarget: string): string | null => {
-    if (!hasActiveWorkspace()) return null;
-    const hubPort = getValidHubPort();
-    if (hubPort === null) return null;
+    const activeKey = getActiveWorkspaceKey();
+    if (!activeKey) return null;
+    const previewPort = getPort();
+    if (previewPort === null) return null;
 
     const workspaceDir = options.getWorkspaceDir()?.trim() ?? '';
     if (!workspaceDir) return null;
@@ -581,12 +841,63 @@ export function createWorkspacePreviewController(
     });
     if (!fileCheck.ok) return null;
 
+    const scopedToken = issueScopedToken(activeKey, extracted.relSegments);
     const encodedRel = extracted.relSegments.map((seg) => encodeURIComponent(seg)).join('/');
-    return `http://127.0.0.1:${hubPort}${SPACE_PREVIEW_ROUTE_PREFIX}${token}/${encodedRel}${extracted.search}${extracted.hash}`;
+    return `http://127.0.0.1:${previewPort}${SPACE_PREVIEW_ROUTE_PREFIX}${scopedToken}/${encodedRel}${extracted.search}${extracted.hash}`;
   };
 
   const handleHttp = (req: IncomingMessage, res: ServerResponse, url: URL): boolean => {
     const rawPathname = extractRawUrlPathname(req.url ?? url.pathname);
+    const method = (req.method ?? '').toUpperCase();
+    const expectedOrigin = getOrigin();
+    const rawOrigin = req.headers.origin;
+    if (
+      expectedOrigin &&
+      typeof rawOrigin === 'string' &&
+      rawOrigin.trim() !== '' &&
+      rawOrigin.trim().toLowerCase() !== expectedOrigin
+    ) {
+      sendPreviewError(req, res, 403, 'Forbidden origin');
+      return true;
+    }
+
+    if (
+      url.pathname === SPACE_PREVIEW_NEW_TAB_PATH &&
+      rawPathname === SPACE_PREVIEW_NEW_TAB_PATH
+    ) {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendPreviewError(req, res, 405, 'Method not allowed', { Allow: 'GET, HEAD' });
+        return true;
+      }
+      const qTheme = url.searchParams.get('theme');
+      const qLocale = url.searchParams.get('locale');
+      const theme: 'light' | 'dark' | undefined =
+        qTheme === 'light' || qTheme === 'dark' ? qTheme : options.getTheme?.();
+      const locale: 'zh-Hans' | 'en' =
+        qLocale === 'zh-Hans' || qLocale === 'en'
+          ? qLocale
+          : options.getLocale?.() ?? 'en';
+      const html = renderBrowserNewTabHtml({ theme, locale });
+      const buf = Buffer.from(html, 'utf8');
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Length': String(buf.byteLength),
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer',
+        'Cross-Origin-Resource-Policy': 'same-origin',
+        'Content-Security-Policy':
+          "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'",
+        'X-Robots-Tag': 'noindex',
+      });
+      if (method === 'HEAD') {
+        res.end();
+      } else {
+        res.end(buf);
+      }
+      return true;
+    }
+
     const matchesPrefix =
       url.pathname.startsWith(SPACE_PREVIEW_ROUTE_PREFIX) ||
       Boolean(rawPathname && rawPathname.startsWith(SPACE_PREVIEW_ROUTE_PREFIX));
@@ -599,7 +910,6 @@ export function createWorkspacePreviewController(
       return true;
     }
 
-    const method = (req.method ?? '').toUpperCase();
     if (method !== 'GET' && method !== 'HEAD') {
       sendPreviewError(req, res, 405, 'Method not allowed', { Allow: 'GET, HEAD' });
       return true;
@@ -610,14 +920,18 @@ export function createWorkspacePreviewController(
       return true;
     }
     if (!url.pathname.startsWith(SPACE_PREVIEW_ROUTE_PREFIX)) {
-      // Raw request attempted `..` traversal out of `/api/space-preview/`
       sendPreviewError(req, res, 403, 'Forbidden path traversal');
       return true;
     }
 
     const parsedPath = parseAndVerifyRawPreviewPathname(rawPathname);
-    if (!parsedPath.ok) {
-      sendPreviewError(req, res, parsedPath.status, parsedPath.error);
+    if (!parsedPath.ok || parsedPath.kind !== 'file') {
+      sendPreviewError(
+        req,
+        res,
+        parsedPath.ok ? 403 : parsedPath.status,
+        parsedPath.ok ? 'Forbidden' : parsedPath.error,
+      );
       return true;
     }
 
@@ -659,8 +973,72 @@ export function createWorkspacePreviewController(
     return true;
   };
 
+  const start = async (): Promise<{ port: number; origin: string }> => {
+    if (server && boundPort !== null) {
+      return { port: boundPort, origin: `http://127.0.0.1:${boundPort}` };
+    }
+    const srv = createServer((req, res) => {
+      const hostHeader = String(req.headers.host ?? '').trim().toLowerCase();
+      const expectedHost = boundPort !== null ? `127.0.0.1:${boundPort}` : '';
+      if (!expectedHost || hostHeader !== expectedHost) {
+        sendPreviewError(req, res, 403, 'Forbidden host');
+        return;
+      }
+      const rawOrigin = req.headers.origin;
+      if (
+        typeof rawOrigin === 'string' &&
+        rawOrigin.trim() !== '' &&
+        rawOrigin.trim().toLowerCase() !== `http://${expectedHost}`
+      ) {
+        sendPreviewError(req, res, 403, 'Forbidden origin');
+        return;
+      }
+      let url: URL;
+      try {
+        url = new URL(req.url ?? '/', `http://${expectedHost}`);
+      } catch {
+        sendPreviewError(req, res, 400, 'Malformed request URL');
+        return;
+      }
+      if (!handleHttp(req, res, url)) {
+        sendPreviewError(req, res, 404, 'Not found');
+      }
+    });
+
+    await new Promise<void>((resolveListen, rejectListen) => {
+      srv.once('error', rejectListen);
+      srv.listen(0, '127.0.0.1', () => {
+        srv.off('error', rejectListen);
+        resolveListen();
+      });
+    });
+
+    const addr = srv.address() as AddressInfo | null;
+    if (!addr || typeof addr.port !== 'number') {
+      await new Promise<void>((r) => srv.close(() => r()));
+      throw new Error('Failed to bind dedicated preview server port');
+    }
+    server = srv;
+    boundPort = addr.port;
+    return { port: boundPort, origin: `http://127.0.0.1:${boundPort}` };
+  };
+
+  const close = async (): Promise<void> => {
+    const srv = server;
+    server = null;
+    boundPort = null;
+    grantsByToken.clear();
+    tokenByScopeKey.clear();
+    if (!srv) return;
+    await new Promise<void>((r) => srv.close(() => r()));
+  };
+
   return {
-    token,
+    start,
+    close,
+    getPort,
+    getOrigin,
+    getNewTabUrl,
     isValidToken,
     isAllowedPreviewUrl,
     isAllowedBrowserLoopbackRequest,

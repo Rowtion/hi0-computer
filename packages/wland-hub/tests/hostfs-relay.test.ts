@@ -5,9 +5,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { inflateSync } from 'node:zlib';
 import { translateContainerPathToHost } from '../src/docker-relay.ts';
-import { HI0_HOSTFS_FUSE_ZLIB_B64 } from '../src/hostfs-fuse-bootstrap.ts';
 import {
   HostFsRelayManager,
   mapHostPathToHarnessRoot,
@@ -244,18 +242,23 @@ test('Hub MCP isolates harness roots per session, translates paths for workspace
     },
   });
 
+  const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
   try {
     // Register agents and approve both host folders via human-confirmed Space API first
+    const userTokens: Record<string, string> = {};
     for (const [id, name] of [
       ['claude-code', 'Claude Code'],
       ['cursor', 'Cursor'],
     ] as const) {
       const uRes = await fetch(`${hub.url}/api/users`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ id, displayName: name }),
       });
       assert.equal(uRes.status, 200);
+      const uJson = (await uRes.json()) as { token?: string };
+      assert.ok(uJson.token);
+      userTokens[id] = uJson.token;
     }
     for (const [hostPath, name] of [
       [repoA, 'alpha'],
@@ -263,7 +266,7 @@ test('Hub MCP isolates harness roots per session, translates paths for workspace
     ] as const) {
       const linkRes = await fetch(`${hub.url}/api/space/linked-folders`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ hostPath, name }),
       });
       assert.equal(linkRes.status, 200);
@@ -272,7 +275,10 @@ test('Hub MCP isolates harness roots per session, translates paths for workspace
     // Register two separate sessions with distinct harness roots
     const regA = await fetch(`${hub.url}/api/mcp/session/roots`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${userTokens['claude-code']}`,
+      },
       body: JSON.stringify({
         sessionId: 'sess-alpha',
         client: 'claude-code',
@@ -285,7 +291,10 @@ test('Hub MCP isolates harness roots per session, translates paths for workspace
 
     const regB = await fetch(`${hub.url}/api/mcp/session/roots`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${userTokens['cursor']}`,
+      },
       body: JSON.stringify({
         sessionId: 'sess-beta',
         client: 'cursor',
@@ -300,6 +309,7 @@ test('Hub MCP isolates harness roots per session, translates paths for workspace
       headers: {
         'Content-Type': 'application/json',
         'Mcp-Session-Id': 'sess-alpha',
+        Authorization: `Bearer ${userTokens['claude-code']}`,
       },
       body: JSON.stringify({
         tool: 'workspace_files',
@@ -316,6 +326,7 @@ test('Hub MCP isolates harness roots per session, translates paths for workspace
       headers: {
         'Content-Type': 'application/json',
         'Mcp-Session-Id': 'sess-alpha',
+        Authorization: `Bearer ${userTokens['claude-code']}`,
       },
       body: JSON.stringify({
         tool: 'workspace_files',
@@ -331,6 +342,7 @@ test('Hub MCP isolates harness roots per session, translates paths for workspace
       headers: {
         'Content-Type': 'application/json',
         'Mcp-Session-Id': 'sess-alpha',
+        Authorization: `Bearer ${userTokens['claude-code']}`,
       },
       body: JSON.stringify({ tool: 'app_list', input: {} }),
     });
@@ -348,7 +360,7 @@ test('Hub MCP isolates harness roots per session, translates paths for workspace
     assert.equal(resolveAllowedShellCwd('/host/alpha/src'), '/host/alpha/src');
     assert.throws(() => resolveAllowedShellCwd('/host/../etc'), /Working directory must stay inside/);
 
-    const statusRes = await fetch(`${hub.url}/api/hostfs/status`);
+    const statusRes = await fetch(`${hub.url}/api/hostfs/status`, { headers: authHeaders });
     const statusBody = (await statusRes.json()) as { activeRoots: Array<{ mountName: string; hostPath: string; containerPath: string; name: string; source: 'mcp_roots'; readOnly: boolean }> };
     assert.equal(
       translateContainerPathToHost('/host/alpha/src', {
@@ -370,6 +382,7 @@ test('Hub MCP isolates harness roots per session, translates paths for workspace
     // DELETE cleans up session roots cleanly
     const delRes = await fetch(`${hub.url}/api/mcp/session/roots?sessionId=sess-alpha`, {
       method: 'DELETE',
+      headers: { Authorization: `Bearer ${userTokens['claude-code']}` },
     });
     assert.equal(((await delRes.json()) as { cleared: boolean }).cleared, true);
   } finally {
@@ -378,20 +391,7 @@ test('Hub MCP isolates harness roots per session, translates paths for workspace
   }
 });
 
-test('P0-4 & P1-4: HostFsRelay blocks 2-hop lexical-cancellation symlinks, rejects dangling/escaping symlinks on setattr, normalizes darwin/win32 inodeKey case, and matches HI0_HOSTFS_FUSE_ZLIB_B64 byte-for-byte', () => {
-  // 1. HI0_HOSTFS_FUSE_ZLIB_B64 decompression parity check against container/hi0_hostfs_fuse.py
-  const decompressedFuse = inflateSync(Buffer.from(HI0_HOSTFS_FUSE_ZLIB_B64, 'base64'));
-  const rawDiskFuse = readFileSync(CONTAINER_FUSE_PY_PATH);
-  const onDiskFuse =
-    process.platform === 'win32'
-      ? Buffer.from(rawDiskFuse.toString('utf8').replace(/\r\n/g, '\n'), 'utf8')
-      : rawDiskFuse;
-  assert.equal(
-    decompressedFuse.equals(onDiskFuse),
-    true,
-    'HI0_HOSTFS_FUSE_ZLIB_B64 must match container/hi0_hostfs_fuse.py byte-for-byte',
-  );
-
+test('P0-4 & P1-4: HostFsRelay blocks 2-hop lexical-cancellation symlinks, rejects dangling/escaping symlinks on setattr, and normalizes darwin/win32 inodeKey case', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'hi0-hostfs-2hop-'));
   const repo = join(tmp, 'repo');
   const outsideFile = join(tmp, 'outside.txt');

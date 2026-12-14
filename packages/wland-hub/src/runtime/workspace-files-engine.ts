@@ -1,18 +1,12 @@
 import {
-  appendFileSync,
   closeSync,
   constants as fsConstants,
-  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
-  readFileSync,
-  readSync,
-  realpathSync,
   statSync,
-  writeFileSync,
   writeSync,
 } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
@@ -27,34 +21,18 @@ import {
   resolveHarnessHostPath,
   type HarnessRootEntry,
 } from '../hostfs-relay.js';
-import { isPathEqualOrInside } from '../platform.js';
+import { isPathEqualOrInside, realpathCanonical, trimIncompleteUtf8Tail } from '../platform.js';
 import {
   resolveHostPathMapping,
   resolveSafeSpacePath,
+  safeCopyNoFollow,
+  safeMkdirNoFollow,
+  safeReadFileNoFollow,
+  safeWriteFileNoFollow,
   type LinkedHostFolder,
 } from '../space-config.js';
 
-export function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
-  if (buf.length === 0) return buf;
-  let back = 0;
-  while (back < 3 && back < buf.length && (buf[buf.length - 1 - back] & 0xc0) === 0x80) {
-    back += 1;
-  }
-  const leadIdx = buf.length - 1 - back;
-  if (leadIdx < 0) return Buffer.alloc(0);
-  const lead = buf[leadIdx];
-  if ((lead & 0x80) === 0) {
-    return back === 0 ? buf : buf.subarray(0, leadIdx + 1);
-  }
-  let expectedLen = 0;
-  if ((lead & 0xe0) === 0xc0) expectedLen = 2;
-  else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
-  else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
-  else return buf.subarray(0, leadIdx);
-
-  const actualLen = buf.length - leadIdx;
-  return actualLen < expectedLen ? buf.subarray(0, leadIdx) : buf;
-}
+export { trimIncompleteUtf8Tail };
 
 function createActionBlockedError(message: string): Error & { code: 'ACTION_BLOCKED' } {
   const err = new Error(message) as Error & { code: 'ACTION_BLOCKED' };
@@ -69,8 +47,7 @@ function canonicalizeForMountCompare(p: string): string {
   for (let i = 0; i < 64; i += 1) {
     if (existsSync(cur)) {
       try {
-        const real =
-          typeof realpathSync.native === 'function' ? realpathSync.native(cur) : realpathSync(cur);
+        const real = realpathCanonical(cur);
         return suffix.length > 0 ? join(real, ...suffix.reverse()) : real;
       } catch {
         break;
@@ -471,36 +448,25 @@ export async function executeWorkspaceFilesTool(params: {
         '.webp': 'image/webp',
         '.gif': 'image/gif',
       };
-      const st = statSync(target);
       const imgMime = IMAGE_MIMES[extname(target).toLowerCase()];
-      if (imgMime && st.size <= 4 * 1024 * 1024) {
-        const raw = readFileSync(target);
-        return makeOk({
-          path: rel,
-          kind: 'image',
-          mimeType: imgMime,
-          size: raw.length,
-          dataBase64: raw.toString('base64'),
-        });
-      }
-      const maxBytes = Math.max(1, Math.min(Number(input.maxBytes ?? 65536), 512_000));
-      const toRead = Math.min(st.size, maxBytes);
-      const buf = Buffer.allocUnsafe(toRead);
-      let bytesRead = 0;
-      if (toRead > 0) {
-        const fd = openSync(target, 'r');
-        try {
-          while (bytesRead < toRead) {
-            const n = readSync(fd, buf, bytesRead, toRead - bytesRead, bytesRead);
-            if (n <= 0) break;
-            bytesRead += n;
-          }
-        } finally {
-          closeSync(fd);
+      if (imgMime) {
+        const lst = lstatSync(target);
+        if (lst.isSymbolicLink()) {
+          throw createActionBlockedError(`Refusing to read symbolic link: ${rel}`);
+        }
+        if (lst.isFile() && lst.size <= 4 * 1024 * 1024) {
+          const { data: raw } = safeReadFileNoFollow(target, { maxBytes: 4 * 1024 * 1024 });
+          return makeOk({
+            path: rel,
+            kind: 'image',
+            mimeType: imgMime,
+            size: raw.length,
+            dataBase64: raw.toString('base64'),
+          });
         }
       }
-      const truncated = st.size > maxBytes;
-      const sliced = buf.subarray(0, bytesRead);
+      const maxBytes = Math.max(1, Math.min(Number(input.maxBytes ?? 65536), 512_000));
+      const { data: sliced, stats: st, truncated } = safeReadFileNoFollow(target, { maxBytes });
       const safeUtf8 = truncated ? trimIncompleteUtf8Tail(sliced) : sliced;
       return makeOk({
         path: rel,
@@ -527,9 +493,12 @@ export async function executeWorkspaceFilesTool(params: {
       const append = input.append === true;
       const LARGE_FILE_GUARD_BYTES = 8 * 1024;
       let overwroteLargeFile = false;
-      if (!append && existsSync(target)) {
+      if (!append) {
         try {
-          const existingStat = statSync(target);
+          const existingStat = lstatSync(target);
+          if (existingStat.isSymbolicLink()) {
+            return makeFail('ACTION_BLOCKED', `Refusing to write through symbolic link: ${rel}`);
+          }
           if (existingStat.isFile() && existingStat.size >= LARGE_FILE_GUARD_BYTES) {
             if (input.forceOverwrite !== true) {
               return makeFail(
@@ -548,16 +517,14 @@ export async function executeWorkspaceFilesTool(params: {
             }
             overwroteLargeFile = true;
           }
-        } catch {
-          // Ignore stat error and proceed
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            throw err;
+          }
         }
       }
-      mkdirSync(dirname(target), { recursive: true });
-      if (append) {
-        appendFileSync(target, buf);
-      } else {
-        writeFileSync(target, buf);
-      }
+      safeMkdirNoFollow(dirname(target));
+      safeWriteFileNoFollow(target, buf, { append });
       return makeOk({
         path: rel,
         bytes: buf.length,
@@ -596,7 +563,8 @@ export async function executeWorkspaceFilesTool(params: {
           'workspace_files edit requires edits: [{ oldText, newText }] or oldText/newText.',
         );
       }
-      const original = readFileSync(target, 'utf8');
+      const { data: originalBuf } = safeReadFileNoFollow(target);
+      const original = originalBuf.toString('utf8');
       const applied = applyTargetedFileEdits(original, rawEdits);
       if (!applied.ok || applied.content === undefined) {
         return makeFail('ACTION_BLOCKED', applied.error ?? 'Failed to apply file edits');
@@ -606,7 +574,7 @@ export async function executeWorkspaceFilesTool(params: {
         return makeFail('ACTION_BLOCKED', syntaxErr);
       }
       const outBuf = Buffer.from(applied.content, 'utf8');
-      writeFileSync(target, outBuf);
+      safeWriteFileNoFollow(target, outBuf);
       return makeOk({
         path: rel,
         edited: true,
@@ -619,7 +587,7 @@ export async function executeWorkspaceFilesTool(params: {
       if (!rel.trim()) {
         return makeFail('ACTION_BLOCKED', 'path is required for workspace_files mkdir');
       }
-      mkdirSync(target, { recursive: true });
+      safeMkdirNoFollow(target);
       return makeOk({
         path: rel,
         created: true,
@@ -636,8 +604,7 @@ export async function executeWorkspaceFilesTool(params: {
       const destTarget = resolveSafeWorkspacePath(wsRoot, destRel, linkedFolders, harnessRoots, {
         requireWritable: true,
       });
-      mkdirSync(dirname(destTarget), { recursive: true });
-      cpSync(target, destTarget, { recursive: true });
+      safeCopyNoFollow(target, destTarget);
       return makeOk({
         path: rel,
         destPath: destRel,

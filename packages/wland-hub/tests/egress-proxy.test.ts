@@ -219,14 +219,15 @@ test('Hub exposes /api/system/egress/proxy and /api/system/egress/violations', a
   const spaceDir = join(baseDir, 'space');
   const hub = await createHubServer({ port: 0, baseDataDir: baseDir, workspaceDir: spaceDir });
   try {
-    const statusRes = await fetch(`${hub.url}/api/system/egress/proxy`);
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const statusRes = await fetch(`${hub.url}/api/system/egress/proxy`, { headers: authHeaders });
     assert.equal(statusRes.status, 200);
     const statusJson = (await statusRes.json()) as { ok: boolean; proxy: { running: boolean; port: number } };
     assert.equal(statusJson.ok, true);
     assert.equal(statusJson.proxy.running, true);
     assert.ok(statusJson.proxy.port > 0);
 
-    const violRes = await fetch(`${hub.url}/api/system/egress/violations`);
+    const violRes = await fetch(`${hub.url}/api/system/egress/violations`, { headers: authHeaders });
     assert.equal(violRes.status, 200);
     const violJson = (await violRes.json()) as { ok: boolean; violations: unknown[] };
     assert.equal(violJson.ok, true);

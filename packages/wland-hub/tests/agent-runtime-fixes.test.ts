@@ -608,24 +608,25 @@ test('Batch 2: hub serves system preferences, theme sync, env inspector, and san
 
   try {
     const base = hub.url;
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
 
     // Theme sync
     const tRes = await fetch(`${base}/api/system/theme`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ theme: 'light' }),
     });
     assert.equal(tRes.status, 200);
     assert.equal(syncedTheme, 'light');
 
     // Environment inspector
-    const envRes = await fetch(`${base}/api/system/env`);
+    const envRes = await fetch(`${base}/api/system/env`, { headers: authHeaders });
     const envJson = (await envRes.json()) as { ok: boolean; python: { packages: Array<{ name: string }> } };
     assert.equal(envJson.ok, true);
     assert.equal(envJson.python.packages[0].name, 'numpy');
 
     // Preferences & Resource Quotas persistence + accurate restartRequired dirty-state (4 -> 6 -> 4)
-    const pInit = await fetch(`${base}/api/system/preferences`);
+    const pInit = await fetch(`${base}/api/system/preferences`, { headers: authHeaders });
     const pInitJson = (await pInit.json()) as {
       ok: boolean;
       preferences: { resourceQuota: { cpuCores: number; memoryGb: number } };
@@ -638,7 +639,7 @@ test('Batch 2: hub serves system preferences, theme sync, env inspector, and san
 
     const pRes = await fetch(`${base}/api/system/preferences`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ language: 'en-US', resourceQuota: { cpuCores: origCpu === 2 ? 4 : 2, memoryGb: origMem } }),
     });
     const pJson = (await pRes.json()) as {
@@ -655,7 +656,7 @@ test('Batch 2: hub serves system preferences, theme sync, env inspector, and san
     // Switching back to the currently-applied container quota must clear restartRequired immediately
     const pRevert = await fetch(`${base}/api/system/preferences`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ language: 'en-US', resourceQuota: { cpuCores: origCpu, memoryGb: origMem } }),
     });
     const pRevertJson = (await pRevert.json()) as { ok: boolean; restartRequired: boolean };
@@ -667,32 +668,35 @@ test('Batch 2: hub serves system preferences, theme sync, env inspector, and san
     mkdirSync(join(wsDir, 'notes'), { recursive: true });
     writeFileSync(join(wsDir, 'notes', 'hello.md'), '# Hi0 Batch 2', 'utf8');
 
-    const rd = await fetch(`${base}/api/space/text?path=notes/hello.md`);
+    const rd = await fetch(`${base}/api/space/text?path=notes/hello.md`, { headers: authHeaders });
     const rdJson = (await rd.json()) as { ok: boolean; content: string };
     assert.equal(rdJson.content, '# Hi0 Batch 2');
 
     // Path escape must return 403
-    const esc = await fetch(`${base}/api/space/text?path=../../etc/passwd`);
+    const esc = await fetch(`${base}/api/space/text?path=../../etc/passwd`, { headers: authHeaders });
     assert.equal(esc.status, 403);
 
     const retiredMk = await fetch(`${base}/api/space/mkdir`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ path: 'notes' }),
     });
     assert.equal(retiredMk.status, 404);
 
     const retiredPut = await fetch(`${base}/api/space/text`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ path: 'notes/hello.md', content: '# Hi0 Batch 2' }),
     });
     assert.equal(retiredPut.status, 404);
 
-    const retiredLs = await fetch(`${base}/api/space/ls?path=notes`);
+    const retiredLs = await fetch(`${base}/api/space/ls?path=notes`, { headers: authHeaders });
     assert.equal(retiredLs.status, 404);
 
-    const retiredDel = await fetch(`${base}/api/space/entry?path=notes/hello.md`, { method: 'DELETE' });
+    const retiredDel = await fetch(`${base}/api/space/entry?path=notes/hello.md`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
     assert.equal(retiredDel.status, 404);
   } finally {
     await hub.close();
@@ -910,8 +914,9 @@ test('Batch 3 Hi0 Store API: catalog, install desktop app, and space manifest ex
   });
   try {
     const base = `http://127.0.0.1:${hub.port}`;
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
 
-    const catRes = await fetch(`${base}/api/store/catalog`);
+    const catRes = await fetch(`${base}/api/store/catalog`, { headers: authHeaders });
     const catJson = (await catRes.json()) as {
       ok: boolean;
       categories: Array<{ id: string; label: string }>;
@@ -933,7 +938,7 @@ test('Batch 3 Hi0 Store API: catalog, install desktop app, and space manifest ex
     // Install GIMP (real desktop app; does NOT write Agent skills)
     const instRes = await fetch(`${base}/api/store/install`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ itemId: 'app-gimp' }),
     });
     const instJson = (await instRes.json()) as {
@@ -946,16 +951,19 @@ test('Batch 3 Hi0 Store API: catalog, install desktop app, and space manifest ex
     assert.equal(instJson.items.find((i) => i.id === 'app-gimp')?.installed, true);
 
     // Register agent user first (unregistered external agents are rejected)
-    await fetch(`${base}/api/users`, {
+    const cursorRes = await fetch(`${base}/api/users`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ id: 'cursor', displayName: 'Grok Build' }),
     });
+    const cursorJson = (await cursorRes.json()) as { ok: boolean; token?: string };
+    assert.ok(cursorJson.token);
+    const cursorAuth = { Authorization: `Bearer ${cursorJson.token}` };
 
     // MCP HTTP exposes verified app guides as resources and workflows as prompts
     const initRes = await fetch(`${base}/mcp?user=cursor`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...cursorAuth },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 1,
@@ -971,7 +979,7 @@ test('Batch 3 Hi0 Store API: catalog, install desktop app, and space manifest ex
 
     const guideRes = await fetch(`${base}/mcp?user=cursor`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...cursorAuth },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 2,
@@ -986,7 +994,7 @@ test('Batch 3 Hi0 Store API: catalog, install desktop app, and space manifest ex
 
     const promptRes = await fetch(`${base}/mcp?user=cursor`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...cursorAuth },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 3,
@@ -1000,7 +1008,7 @@ test('Batch 3 Hi0 Store API: catalog, install desktop app, and space manifest ex
     assert.ok(promptJson.result.messages[0].content.text.includes('installIfMissing'));
 
     // Export space manifest includes newly installed Linux desktop app (without WebApps or Agent skills)
-    const expRes = await fetch(`${base}/api/store/export`);
+    const expRes = await fetch(`${base}/api/store/export`, { headers: authHeaders });
     const expJson = (await expRes.json()) as {
       ok: boolean;
       manifest: { schema: string; linuxApps: Array<{ id: string }> };

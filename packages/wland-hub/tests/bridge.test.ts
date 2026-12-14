@@ -289,10 +289,14 @@ test(
       },
     });
 
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     const controlStates: string[] = [];
-    const controlWs = new WebSocket(`${hub.url.replace('http', 'ws')}/ws/control`);
-    const initialControlMsg = new Promise<void>((resolveWs) => {
+    const controlWs = new WebSocket(
+      `${hub.url.replace('http', 'ws')}/ws/control?sessionToken=${encodeURIComponent(hub.sessionToken)}`,
+    );
+    const initialControlMsg = new Promise<void>((resolveWs, rejectWs) => {
       controlWs.once('message', () => resolveWs());
+      controlWs.once('error', rejectWs);
     });
     controlWs.on('message', (data) => {
       const ev = JSON.parse(data.toString('utf8')) as { state?: string };
@@ -302,25 +306,27 @@ test(
       await initialControlMsg;
       const removedWebApp = await fetch(`${hub.url}/api/apps/webapp`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ title: 'Notion', url: 'https://www.notion.so' }),
       });
       assert.equal(removedWebApp.status, 404);
 
       const installPkgRes = await fetch(`${hub.url}/api/apps/install`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ app: 'mousepad', pkg: 'mousepad' }),
       });
       assert.equal(installPkgRes.status, 200);
       assert.deepEqual(installCalls, [{ app: 'mousepad', pkg: 'mousepad' }]);
 
-      const removedStateRes = await fetch(`${hub.url}/api/agent/state`);
+      const removedStateRes = await fetch(`${hub.url}/api/agent/state`, { headers: authHeaders });
       assert.equal(removedStateRes.status, 404);
 
       // Retired /ws/agent must not upgrade
       const retiredWsRejected = await new Promise<boolean>((resolveWs) => {
-        const retiredWs = new WebSocket(`${hub.url.replace('http', 'ws')}/ws/agent`);
+        const retiredWs = new WebSocket(
+          `${hub.url.replace('http', 'ws')}/ws/agent?sessionToken=${encodeURIComponent(hub.sessionToken)}`,
+        );
         retiredWs.once('open', () => {
           retiredWs.close();
           resolveWs(false);
@@ -330,47 +336,19 @@ test(
       });
       assert.equal(retiredWsRejected, true);
 
-      const vaultAddRes = await fetch(`${hub.url}/api/agent/vault`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          label: 'GitHub',
-          domain: 'github.com',
-          username: 'octocat',
-          secret: 'super-secret-password-999',
-          kind: 'login',
-        }),
-      });
-      assert.equal(vaultAddRes.status, 410);
-      const vaultListRes = await fetch(`${hub.url}/api/agent/vault`);
-      assert.equal(vaultListRes.status, 410);
-
-      hub.arbiter.requestHumanTakeover({
-        windowId: 'chromium',
-        kind: 'login',
-        reason: 'Please complete SSO login',
-      });
-      assert.equal(hub.arbiter.getSnapshot().state, 'AWAITING_HUMAN');
-
-      const resumeRes = await fetch(`${hub.url}/api/agent/handoff/resume`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-      });
-      assert.equal(resumeRes.status, 200);
-      const resumeBody = (await resumeRes.json()) as { ok: boolean };
-      assert.equal(resumeBody.ok, true);
-      assert.equal(hub.arbiter.getSnapshot().state, 'AGENT_CONTROL');
+      // Retired /api/agent/vault tombstones removed -> clean 404
+      const vaultListRes = await fetch(`${hub.url}/api/agent/vault`, { headers: authHeaders });
+      assert.equal(vaultListRes.status, 404);
 
       hub.arbiter.requestHumanTakeover({
         windowId: 'chromium',
         kind: 'review',
-        reason: 'Please draw on the canvas',
+        reason: 'Please review the page',
       });
       assert.equal(hub.arbiter.getSnapshot().state, 'AWAITING_HUMAN');
       const extResumeRes = await fetch(`${hub.url}/api/agent/handoff/resume`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ mode: 'external_ready' }),
       });
       assert.equal(extResumeRes.status, 200);

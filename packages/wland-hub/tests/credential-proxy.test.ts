@@ -139,10 +139,11 @@ test('Hub exposes /api/credentials/bindings & /api/credentials/audit without eve
   const baseDir = mkdtempSync(join(tmpdir(), 'hi0-cred-proxy-hub-'));
   const spaceDir = join(baseDir, 'space');
   const hub = await createHubServer({ port: 0, baseDataDir: baseDir, workspaceDir: spaceDir });
+  const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
   try {
     const postRes = await fetch(`${hub.url}/api/credentials/bindings`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         id: 'github',
         envVar: 'GITHUB_TOKEN',
@@ -162,11 +163,14 @@ test('Hub exposes /api/credentials/bindings & /api/credentials/audit without eve
     assert.ok(postJson.binding.sentinel.startsWith(CREDENTIAL_SENTINEL_PREFIX));
     assert.equal(postJson.proxy.running, true);
 
-    const listRes = await fetch(`${hub.url}/api/credentials/bindings`);
+    const listRes = await fetch(`${hub.url}/api/credentials/bindings`, { headers: authHeaders });
     const listText = await listRes.text();
     assert.doesNotMatch(listText, /ghp_supersecret_never_return_this/);
 
-    const delRes = await fetch(`${hub.url}/api/credentials/bindings/github`, { method: 'DELETE' });
+    const delRes = await fetch(`${hub.url}/api/credentials/bindings/github`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
     assert.equal(delRes.status, 200);
   } finally {
     await hub.close();
@@ -199,11 +203,12 @@ test('End-to-end Code Mode hi0_execute injects opaque sentinels into Python env 
     }),
   });
 
+  const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
   try {
     // 1. Register zero-custody credential binding + domain allowlist
     const bindRes = await fetch(`${hub.url}/api/credentials/bindings`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         id: 'github',
         envVar: 'GITHUB_TOKEN',
@@ -215,18 +220,22 @@ test('End-to-end Code Mode hi0_execute injects opaque sentinels into Python env 
 
     const prefRes = await fetch(`${hub.url}/api/system/preferences`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         network: { mode: 'allowlist', allowedDomains: ['*.github.com'] },
       }),
     });
     assert.equal(prefRes.status, 200);
 
-    // 2. Register an agent user and run real Python script via hi0_execute
+    // 2. Register an agent user with credentialScopes=['github'] and run real Python script via hi0_execute
     const userRes = await fetch(`${hub.url}/api/users`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: 'openclaw', displayName: 'OpenClaw' }),
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({
+        id: 'openclaw',
+        displayName: 'OpenClaw',
+        credentialScopes: ['github'],
+      }),
     });
     assert.equal(userRes.status, 200);
     const userJson = (await userRes.json()) as { ok: boolean; token?: string };
@@ -291,7 +300,7 @@ hi0.result({"seen_token": tok, "status": ok_resp["status"], "json": ok_resp.get(
     // Exfiltration to evil.example.com was blocked by allowlist AND recorded in violations!
     assert.match(r.blocked_err, /Blocked by network allowlist/i);
 
-    const violRes = await fetch(`${hub.url}/api/system/egress/violations`);
+    const violRes = await fetch(`${hub.url}/api/system/egress/violations`, { headers: authHeaders });
     const violJson = (await violRes.json()) as { violations: Array<{ host: string; reason: string }> };
     assert.ok(violJson.violations.some((v) => v.host === 'evil.example.com' && v.reason === 'domain_not_allowlisted'));
   } finally {

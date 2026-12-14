@@ -12,7 +12,6 @@ import {
   readdirSync,
   readlinkSync,
   readSync,
-  realpathSync,
   renameSync,
   rmdirSync,
   statSync,
@@ -25,21 +24,27 @@ import {
 } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isPathEqualOrInside, normalizeComparablePath } from './platform.js';
+import { isPathEqualOrInside, normalizeComparablePath, realpathCanonical } from './platform.js';
 import { expandUserPath, isSensitiveHostRoot, sanitizeMountName } from './space-config.js';
 import type { GuestExecSpec } from './vm-driver.js';
 
 const MAX_OPEN_HANDLES = 512;
 
-function realpathCanonical(p: string): string {
-  return typeof realpathSync.native === 'function' ? realpathSync.native(p) : realpathSync(p);
-}
-
 function nearestExistingRealpath(candidate: string): string | null {
   let cur = resolve(candidate);
   for (let i = 0; i < 64; i += 1) {
-    if (existsSync(cur)) {
+    let lst: Stats | null = null;
+    try {
+      lst = lstatSync(cur);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        return null;
+      }
+    }
+    if (lst) {
       try {
+        // If `cur` is a dangling symlink, realpathCanonical throws ENOENT -> fail closed (null)
+        // rather than skipping past the dangling symlink to its parent directory.
         return realpathCanonical(cur);
       } catch {
         return null;
@@ -320,7 +325,7 @@ const S_IFLNK = 0o120000;
 
 const ROOT_INO = 1;
 const DEFAULT_GUEST_UID = 1000;
-const DEFAULT_GUEST_GID = 2000;
+const DEFAULT_GUEST_GID = 1000;
 
 /**
  * Convert an MCP `file://` root URI or raw path string into a host filesystem path.
@@ -392,7 +397,7 @@ function formatGuestMode(st: Stats, readOnly: boolean): number {
   if (ftype === S_IFLNK) {
     return S_IFLNK | 0o777;
   }
-  // Ensure guiuser (uid 1000) and shelluser (gid 2000) share owner rwx semantics
+  // Unified guiuser (uid 1000, gid 1000) shares owner rwx semantics
   const ownerRwx = (perms >> 6) & 0o7;
   perms = (ownerRwx << 6) | (ownerRwx << 3) | (ownerRwx & 0o5);
   if (readOnly) {
@@ -971,7 +976,7 @@ export class HostFsRelayManager {
           fd,
           ino,
           rootHostPath: resolved.root.hostPath,
-          readOnly: resolved.root.readOnly,
+          readOnly: resolved.root.readOnly || (flags & 3) === 0,
         });
         return { ok: true, fh };
       }
@@ -1093,8 +1098,14 @@ export class HostFsRelayManager {
           return { ok: false, errno: 'ENOENT' };
         }
         if (typeof params.size === 'number') {
-          const fh = typeof params.fh === 'number' ? this.openHandles.get(params.fh) : undefined;
-          if (fh) {
+          if (typeof params.fh === 'number') {
+            const fh = this.openHandles.get(params.fh);
+            if (!fh || fh.ino !== ino) {
+              return { ok: false, errno: 'EBADF' };
+            }
+            if (fh.readOnly) {
+              return { ok: false, errno: 'EROFS' };
+            }
             ftruncateSync(fh.fd, Math.max(0, params.size));
           } else {
             truncateSync(targetHostPath, Math.max(0, params.size));
@@ -1557,7 +1568,17 @@ export function mapHostPathToHarnessRoot(
     if (nearest) {
       let existingCur = resolved;
       const tailParts: string[] = [];
-      while (!existsSync(existingCur)) {
+      for (let i = 0; i < 64; i += 1) {
+        let curExists = false;
+        try {
+          lstatSync(existingCur);
+          curExists = true;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            return null;
+          }
+        }
+        if (curExists) break;
         tailParts.unshift(basename(existingCur));
         const parent = dirname(existingCur);
         if (parent === existingCur) break;

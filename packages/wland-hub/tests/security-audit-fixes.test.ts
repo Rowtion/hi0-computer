@@ -80,6 +80,7 @@ test('Hub rejects Origin: null with 403, catches malformed JSON without crashing
   });
 
   try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     // 1. Origin: null must be rejected (blocks sandboxed iframe CSWSH/CSRF)
     const nullOriginRes = await fetch(`${hub.url}/api/status`, {
       headers: { Origin: 'null' },
@@ -89,13 +90,15 @@ test('Hub rejects Origin: null with 403, catches malformed JSON without crashing
     // 2. Malformed JSON on POST must return 400 (never unhandled rejection)
     const badJsonRes = await fetch(`${hub.url}/api/system/bootstrap/start`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: '{bad-json',
     });
     assert.equal(badJsonRes.status, 400);
 
     // 3. /api/space/file serves HTML with CSP sandbox & nosniff
-    const htmlRes = await fetch(`${hub.url}/api/space/file?path=untrusted.html`);
+    const htmlRes = await fetch(`${hub.url}/api/space/file?path=untrusted.html`, {
+      headers: authHeaders,
+    });
     assert.equal(htmlRes.status, 200);
     assert.equal(htmlRes.headers.get('x-content-type-options'), 'nosniff');
     assert.match(htmlRes.headers.get('content-security-policy') ?? '', /sandbox allow-scripts/i);
@@ -232,10 +235,12 @@ test('P0-2/P0-3/P0-4/P1-6/P1-8: Hub blocks .app RCE, thumb/xml XSS, admin impers
   });
 
   try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+
     // P0-2: macOS .app bundle directory MUST be revealed (-R) even when mode='open'
     const openBundleRes = await fetch(`${hub.url}/api/space/open-finder`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ path: 'out/Evil.app', mode: 'open' }),
     });
     assert.equal(openBundleRes.status, 200);
@@ -243,29 +248,35 @@ test('P0-2/P0-3/P0-4/P1-6/P1-8: Hub blocks .app RCE, thumb/xml XSS, admin impers
     assert.equal(finderCalls[0][0], '-R');
 
     // P0-3: /api/space/thumb rejects HTML with 415 and enforces CSP + nosniff on PNG
-    const thumbHtmlRes = await fetch(`${hub.url}/api/space/thumb?path=out/poc.html`);
+    const thumbHtmlRes = await fetch(`${hub.url}/api/space/thumb?path=out/poc.html`, {
+      headers: authHeaders,
+    });
     assert.equal(thumbHtmlRes.status, 415);
-    const thumbPngRes = await fetch(`${hub.url}/api/space/thumb?path=out/ok.png`);
+    const thumbPngRes = await fetch(`${hub.url}/api/space/thumb?path=out/ok.png`, {
+      headers: authHeaders,
+    });
     assert.equal(thumbPngRes.status, 200);
     assert.equal(thumbPngRes.headers.get('x-content-type-options'), 'nosniff');
     assert.match(thumbPngRes.headers.get('content-security-policy') ?? '', /sandbox/i);
 
     // P0-3: /api/space/file locks XML with sandbox (no allow-scripts)
-    const xmlRes = await fetch(`${hub.url}/api/space/file?path=out/poc.xml`);
+    const xmlRes = await fetch(`${hub.url}/api/space/file?path=out/poc.xml`, {
+      headers: authHeaders,
+    });
     assert.equal(xmlRes.status, 200);
     assert.match(xmlRes.headers.get('content-security-policy') ?? '', /default-src 'none'; sandbox/i);
 
     // P0-4: POST /api/users blocks admin and does not re-disclose token on duplicate POST
     const adminCreate = await fetch(`${hub.url}/api/users`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ id: 'admin', displayName: 'Admin' }),
     });
     assert.equal(adminCreate.status, 403);
 
     const firstCreate = await fetch(`${hub.url}/api/users`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ id: 'claude-code', displayName: 'Claude Code' }),
     });
     assert.equal(firstCreate.status, 200);
@@ -274,14 +285,14 @@ test('P0-2/P0-3/P0-4/P1-6/P1-8: Hub blocks .app RCE, thumb/xml XSS, admin impers
 
     const secondCreate = await fetch(`${hub.url}/api/users`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ id: 'claude-code', displayName: 'Claude Code' }),
     });
     assert.equal(secondCreate.status, 200);
     const secondJson = (await secondCreate.json()) as { token?: string };
     assert.equal(secondJson.token, undefined);
 
-    // P0-4: /mcp rejects ?user=admin AND rejects invalid Bearer token without falling back to ?user=claude-code
+    // P0-4 / D6: /mcp rejects tokenless ?user=admin with 401 AND rejects invalid Bearer token with 403
     const mcpAdminRes = await fetch(`${hub.url}/mcp?user=admin`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -292,7 +303,7 @@ test('P0-2/P0-3/P0-4/P1-6/P1-8: Hub blocks .app RCE, thumb/xml XSS, admin impers
         params: { protocolVersion: '2024-11-05', clientInfo: { name: 'admin' } },
       }),
     });
-    assert.equal(mcpAdminRes.status, 403);
+    assert.equal(mcpAdminRes.status, 401);
 
     const mcpBadTokRes = await fetch(`${hub.url}/mcp?user=claude-code`, {
       method: 'POST',
@@ -320,7 +331,7 @@ test('P0-2/P0-3/P0-4/P1-6/P1-8: Hub blocks .app RCE, thumb/xml XSS, admin impers
     assert.equal(samePortRes.status, 200);
     const textPlainCsrf = await fetch(`${hub.url}/api/users`, {
       method: 'POST',
-      headers: { 'Content-Type': 'text/plain' },
+      headers: { 'Content-Type': 'text/plain', ...authHeaders },
       body: JSON.stringify({ displayName: 'csrf-bot' }),
     });
     assert.equal(textPlainCsrf.status, 415);
@@ -328,14 +339,16 @@ test('P0-2/P0-3/P0-4/P1-6/P1-8: Hub blocks .app RCE, thumb/xml XSS, admin impers
     // P1-8: Untrusted manifestUrl rejected with 400
     const badManifest = await fetch(`${hub.url}/api/system/bootstrap/start`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ manifestUrl: 'https://evil.example/manifest.json' }),
     });
     assert.equal(badManifest.status, 400);
 
     // P1-6: Spoofing clientId=__hi0_shadow__ without shadowToken is closed with 1008
     const wsCloseCode = await new Promise<number>((resolveClose) => {
-      const ws = new WebSocket(`${hub.url.replace('http', 'ws')}/ws/display?clientId=__hi0_shadow__`);
+      const ws = new WebSocket(
+        `${hub.url.replace('http', 'ws')}/ws/display?clientId=__hi0_shadow__&sessionToken=${encodeURIComponent(hub.sessionToken)}`,
+      );
       ws.on('close', (code) => resolveClose(code));
       ws.on('error', () => resolveClose(1006));
     });

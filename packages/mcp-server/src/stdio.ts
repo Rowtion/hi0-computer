@@ -8,10 +8,8 @@ import {
   formatToolCallJsonRpcResult,
   getCodeModeInstructions,
   HI0_AGENT_PROACTIVE_GUIDE,
-  HI0_BEHAVIOR_CHARTER,
   HI0_PURE_WAYLAND_POLICY_NOTE,
   isConcurrentReadOnlyMcpRequest,
-  isStudioAppsEnabled,
   MCP_APP_EXTENSION_ID,
   MCP_APP_MIME_TYPE,
   MCP_DEFAULT_PROTOCOL_VERSION,
@@ -19,7 +17,6 @@ import {
   type McpAppHostProfile,
   type McpFormattedToolCallResult,
 } from '@hi0/wland-hub';
-import { MCP_TOOL_CATALOG } from './index.js';
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -40,6 +37,14 @@ function sendResult(id: string | number | null, result: unknown): void {
 
 function sendError(id: string | number | null, code: number, message: string): void {
   sendMessage({ jsonrpc: '2.0', id, error: { code, message } });
+}
+
+function buildStdioAuthHeaders(base: Record<string, string> = {}): Record<string, string> {
+  const token = (process.env.HI0_TOKEN ?? process.env.HI0_MCP_TOKEN ?? '').trim();
+  if (token) {
+    return { ...base, Authorization: `Bearer ${token}` };
+  }
+  return base;
 }
 
 async function handleToolCall(
@@ -72,10 +77,10 @@ async function handleToolCall(
   );
 
   try {
-    const headers: Record<string, string> = {
+    const headers = buildStdioAuthHeaders({
       'Content-Type': 'application/json',
       'X-Hi0-Client': clientName,
-    };
+    });
     if (userId) {
       headers['X-Hi0-User'] = userId;
     }
@@ -133,7 +138,6 @@ function isOutOfBandStdioRequest(msg: JsonRpcRequest): boolean {
       toolName === 'hi0_app_frame' ||
       toolName === 'hi0_app_control' ||
       toolName === 'hi0_app_input' ||
-      toolName === 'hi0_present_rpc' ||
       toolName === 'human_takeover'
     ) {
       return true;
@@ -171,11 +175,11 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://
     source: 'mcp_roots' | 'stdio_cwd',
   ): Promise<void> => {
     try {
-      const headers: Record<string, string> = {
+      const headers = buildStdioAuthHeaders({
         'Content-Type': 'application/json',
         'X-Hi0-Client': clientName,
         'Mcp-Session-Id': stdioSessionId,
-      };
+      });
       if (explicitUser || clientName) {
         headers['X-Hi0-User'] = explicitUser || clientName;
       }
@@ -201,7 +205,7 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://
       `${hubUrl}/api/mcp/session/roots?sessionId=${encodeURIComponent(stdioSessionId)}`,
       {
         method: 'DELETE',
-        headers: { 'Mcp-Session-Id': stdioSessionId },
+        headers: buildStdioAuthHeaders({ 'Mcp-Session-Id': stdioSessionId }),
         signal: AbortSignal.timeout(1_500),
       },
     ).catch(() => undefined);
@@ -311,7 +315,6 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://
         clientSupportsRoots = Boolean(caps && typeof caps === 'object' && caps.roots !== undefined);
         mcpAppHostProfile = detectMcpAppHostProfile(msg.params);
         const supportsMcpApps = mcpAppHostProfile !== 'none';
-        const legacyMode = process.env.HI0_MCP_LEGACY_TOOLS === '1';
         sendResult(id, {
           protocolVersion: clientVersion,
           capabilities: {
@@ -323,9 +326,7 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://
               : {}),
           },
           serverInfo: MCP_SERVER_INFO,
-          instructions: legacyMode
-            ? `Connected to Hi0 (isolated Linux ARM64 desktop). ${HI0_BEHAVIOR_CHARTER} Use app_launch for GUI apps/URLs/scripts, and hi0-app install/register/open in shell_exec for Linux or self-built apps. Read MCP resources hi0://space/overview, hi0://store/catalog, and hi0://apps/<appId>/guide. For login/2FA, call human_takeover (Hi0 never stores passwords). ${HI0_PURE_WAYLAND_POLICY_NOTE} ${HI0_AGENT_PROACTIVE_GUIDE}`
-            : `Connected to Hi0 (isolated Linux desktop — Hi0 Code Mode). ${getCodeModeInstructions(isStudioAppsEnabled())} ${HI0_PURE_WAYLAND_POLICY_NOTE} ${HI0_AGENT_PROACTIVE_GUIDE}`,
+          instructions: `Connected to Hi0 (isolated Linux desktop — Hi0 Code Mode). ${getCodeModeInstructions()} ${HI0_PURE_WAYLAND_POLICY_NOTE} ${HI0_AGENT_PROACTIVE_GUIDE}`,
         });
         if (!clientSupportsRoots) {
           void syncHarnessRoots();
@@ -339,12 +340,8 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://
       }
 
       if (method === 'tools/list') {
-        const legacyMode = process.env.HI0_MCP_LEGACY_TOOLS === '1';
-        const activeTools = legacyMode ? MCP_TOOL_CATALOG : CODE_MODE_MCP_TOOL_DEFINITIONS;
         sendResult(id, {
-          tools: buildToolListForClient(activeTools, mcpAppHostProfile, {
-            enableStudioApps: isStudioAppsEnabled(),
-          }),
+          tools: buildToolListForClient(CODE_MODE_MCP_TOOL_DEFINITIONS, mcpAppHostProfile),
         });
         return;
       }
@@ -352,6 +349,7 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://
       if (method === 'resources/list') {
         try {
           const res = await fetch(`${hubUrl}/api/mcp/resources`, {
+            headers: buildStdioAuthHeaders(),
             signal: AbortSignal.timeout(10_000),
           });
           const data = (await res.json()) as { resources?: unknown[] };
@@ -365,6 +363,7 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://
       if (method === 'resources/templates/list') {
         try {
           const res = await fetch(`${hubUrl}/api/mcp/resources`, {
+            headers: buildStdioAuthHeaders(),
             signal: AbortSignal.timeout(10_000),
           });
           const data = (await res.json()) as { resourceTemplates?: unknown[] };
@@ -384,7 +383,7 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://
       if (method === 'resources/read') {
         const uri = typeof msg.params?.uri === 'string' ? msg.params.uri : '';
         try {
-          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          const headers = buildStdioAuthHeaders({ 'Content-Type': 'application/json' });
           if (explicitUser || clientName) headers['X-Hi0-User'] = explicitUser || clientName;
           const res = await fetch(`${hubUrl}/api/mcp/resources/read`, {
             method: 'POST',
@@ -407,6 +406,7 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://
       if (method === 'prompts/list') {
         try {
           const res = await fetch(`${hubUrl}/api/mcp/prompts`, {
+            headers: buildStdioAuthHeaders(),
             signal: AbortSignal.timeout(10_000),
           });
           const data = (await res.json()) as { prompts?: unknown[] };
@@ -428,7 +428,7 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://
         try {
           const res = await fetch(`${hubUrl}/api/mcp/prompts/get`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: buildStdioAuthHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({ name, arguments: promptArgs }),
             signal: AbortSignal.timeout(10_000),
           });

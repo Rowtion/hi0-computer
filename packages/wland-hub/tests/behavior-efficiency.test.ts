@@ -520,7 +520,10 @@ test('Hub /mcp injects HI0_BEHAVIOR_CHARTER and exposes /api/mcp/scorecard telem
     assert.equal(parsedToolRes.data?.bootManifest?.viewport, '1280x800');
 
     // Fetch scorecard via HTTP API
-    const scRes = await fetch(`${hub.url}/api/mcp/scorecard?session=${encodeURIComponent(sessionId!)}`);
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const scRes = await fetch(`${hub.url}/api/mcp/scorecard?session=${encodeURIComponent(sessionId!)}`, {
+      headers: authHeaders,
+    });
     assert.equal(scRes.status, 200);
     const scJson = (await scRes.json()) as {
       ok: boolean;
@@ -534,9 +537,12 @@ test('Hub /mcp injects HI0_BEHAVIOR_CHARTER and exposes /api/mcp/scorecard telem
     // Reset scorecard cleanly
     const delRes = await fetch(`${hub.url}/api/mcp/scorecard?session=${encodeURIComponent(sessionId!)}`, {
       method: 'DELETE',
+      headers: authHeaders,
     });
     assert.equal(delRes.status, 200);
-    const afterDel = await fetch(`${hub.url}/api/mcp/scorecard?session=${encodeURIComponent(sessionId!)}`);
+    const afterDel = await fetch(`${hub.url}/api/mcp/scorecard?session=${encodeURIComponent(sessionId!)}`, {
+      headers: authHeaders,
+    });
     assert.equal(afterDel.status, 404);
   } finally {
     await hub.close();

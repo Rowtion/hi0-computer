@@ -8,8 +8,6 @@
  * Apple Container, Docker, and WSL).
  */
 
-import { HI0_PYTHON_STUDIO_SDK_SOURCE } from './studio-sdk-runtime.js';
-
 export const CODE_MODE_RPC_PREFIX = '__HI0_RPC_REQ__';
 export const CODE_MODE_STDOUT_PREFIX = '__HI0_STDOUT__';
 export const CODE_MODE_STDERR_PREFIX = '__HI0_STDERR__';
@@ -371,7 +369,7 @@ def out_path(filename):
         raise ValueError(f"Output path escapes base directory: {filename}")
     os.makedirs(os.path.dirname(full) or base_norm, exist_ok=True)
     return full
-` + HI0_PYTHON_STUDIO_SDK_SOURCE;
+`;
 
 export const HI0_JS_SDK_SOURCE = String.raw`
 import fs from 'node:fs';
@@ -1062,13 +1060,6 @@ hi0 SDK (pre-imported in hi0_execute for both Python and JavaScript):
   hi0.files.list/read/write/edit/link_host_folder(...) # Or use native open()/fs directly on os.getcwd() (/host/<project> when mounted, else /workspace)!
 `.trim();
 
-const HI0_SDK_STUDIO_QUICK_REFERENCE = [
-  '  hi0.studio.serve_http(name, port, script_code, executable?, args?, env?)  # Run ANY bespoke Deliverable Studio server (HTML/JS UI + real container backend) -> hi0_present(app={port, path:"/"})',
-  '  hi0.studio.serve_dir(name, port, root_dir)           # Serve any custom static HTML/WebGL/SVG studio directory -> hi0_present(app={port, path:"/"})',
-].join('\n');
-
-export function getSdkQuickReference(enableStudioApps = false): string {
-  return enableStudioApps
-    ? `${HI0_SDK_BASE_QUICK_REFERENCE}\n${HI0_SDK_STUDIO_QUICK_REFERENCE}`
-    : HI0_SDK_BASE_QUICK_REFERENCE;
+export function getSdkQuickReference(): string {
+  return HI0_SDK_BASE_QUICK_REFERENCE;
 }

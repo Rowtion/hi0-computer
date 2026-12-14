@@ -53,7 +53,7 @@ import {
   executeWorkspaceFilesTool,
   resolveSafeWorkspacePath,
 } from './runtime/workspace-files-engine.js';
-import type { ShadowCompositor } from './shadow-compositor.js';
+import { expandWindowAppNeedles, type ShadowCompositor } from './shadow-compositor.js';
 import type { LinkedHostFolder } from './space-config.js';
 import { STORE_CATALOG, type StoreAppSpecV2 } from './store-registry.js';
 import type {
@@ -208,12 +208,10 @@ function buildAppWindowNeedles(app: string, info?: GuestAppInfo, resolvedApp?: s
     }
   };
   push(app);
-  if (resolvedApp) push(resolvedApp);
-  if (app.trim().toLowerCase() === 'canvas') {
-    push('chrome-127.0.0.1__apps_canvas');
-    push('apps_canvas');
-    push('canvas');
-    push('画板');
+  for (const expanded of expandWindowAppNeedles(app)) push(expanded);
+  if (resolvedApp) {
+    push(resolvedApp);
+    for (const expanded of expandWindowAppNeedles(resolvedApp)) push(expanded);
   }
   if (
     app === 'chromium' ||
@@ -221,7 +219,6 @@ function buildAppWindowNeedles(app: string, info?: GuestAppInfo, resolvedApp?: s
     /^(?:https?:|file:)/i.test(app) ||
     /\.(?:html?)$/i.test(app)
   ) {
-    push('chrome-127.0.0.1__browser_t_');
     push('chromium');
   }
   if (info?.title) push(info.title);
@@ -255,9 +252,7 @@ async function waitForLaunchedWindow(
 ) {
   const needles = buildAppWindowNeedles(app, info, options?.resolvedApp);
   const directTarget = isDirectLaunchTarget(app);
-  const tabAppIdNeedle = options?.tabId
-    ? `chrome-127.0.0.1__browser_t_${options.tabId.trim().toLowerCase()}`
-    : undefined;
+  const tabAppIdNeedle = undefined;
   const argNeedles: string[] = [];
   for (const rawArg of options?.args ?? []) {
     const clean = rawArg.trim();
@@ -538,9 +533,6 @@ export function selectCdpTargetForApp(
   const expectedUrls: string[] = [];
   if (ctx.storeApp?.url) expectedUrls.push(ctx.storeApp.url);
   if (ctx.app && /^https?:\/\//i.test(ctx.app.trim())) expectedUrls.push(ctx.app.trim());
-  if (ctx.app && ctx.app.trim().toLowerCase() === 'canvas') {
-    expectedUrls.push('http://127.0.0.1:48081/apps/canvas');
-  }
 
   const chromeHint = ctx.win?.appId ? parseChromeAppIdHint(ctx.win.appId) : null;
   const cleanWinTitle = (ctx.win?.title || '')
@@ -1240,25 +1232,16 @@ export function createMcpRuntime(options: {
         }
       };
       pushNeedle(query.app);
-      const lowerApp = query.app.trim().toLowerCase();
-      if (lowerApp === 'canvas') {
-        pushNeedle('chrome-127.0.0.1__apps_canvas');
-        pushNeedle('apps_canvas');
-        pushNeedle('canvas');
-        pushNeedle('画板');
+      for (const expanded of expandWindowAppNeedles(query.app)) {
+        pushNeedle(expanded);
       }
-      // Hi0 launches Chromium tabs via --app=http://127.0.0.1:48081/browser/t/<id>,
-      // whose Wayland app_id is chrome-127.0.0.1__browser_t_<id>-Default.
+      const lowerApp = query.app.trim().toLowerCase();
       if (
-        lowerApp === 'chromium' ||
         lowerApp === 'chromium-browser' ||
-        lowerApp === 'chrome' ||
-        lowerApp === 'browser' ||
         lowerApp.startsWith('http://') ||
         lowerApp.startsWith('https://') ||
         lowerApp.startsWith('file://')
       ) {
-        pushNeedle('chrome-127.0.0.1__browser_');
         pushNeedle('chromium');
         pushNeedle('chrome-');
       }

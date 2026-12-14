@@ -92,7 +92,8 @@ test('POST /api/control/idle settles AGENT_CONTROL back to unlocked idle and dem
   });
 
   try {
-    const idleRes = await fetch(`${hub.url}/api/control/idle`, { method: 'POST' });
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const idleRes = await fetch(`${hub.url}/api/control/idle`, { method: 'POST', headers: authHeaders });
     assert.equal(idleRes.status, 200);
     const idleBody = (await idleRes.json()) as {
       ok: boolean;
@@ -105,7 +106,7 @@ test('POST /api/control/idle settles AGENT_CONTROL back to unlocked idle and dem
     assert.equal(idleBody.control.locked, false);
     assert.equal(idleBody.control.idleYielded, true);
 
-    const pingRes = await fetch(`${hub.url}/api/demo/ping`, { method: 'POST' });
+    const pingRes = await fetch(`${hub.url}/api/demo/ping`, { method: 'POST', headers: authHeaders });
     assert.equal(pingRes.status, 200);
 
     // Calling MCP hi0_search in demoMode with raw SDK client name should still label trace as 'eve'
@@ -145,7 +146,7 @@ test('POST /api/control/idle settles AGENT_CONTROL back to unlocked idle and dem
     });
     assert.equal(deleteRes.status, 204);
 
-    const liveRes = await fetch(`${hub.url}/api/traces/live`);
+    const liveRes = await fetch(`${hub.url}/api/traces/live`, { headers: authHeaders });
     assert.equal(liveRes.status, 200);
     const liveData = (await liveRes.json()) as {
       hierarchies?: Array<{ userDisplayName?: string; traceTitle?: string; turnStatus?: string }>;
@@ -203,7 +204,7 @@ test('POST /api/control/idle settles AGENT_CONTROL back to unlocked idle and dem
     });
     await fetch(`${hub.url}/mcp`, { method: 'DELETE', headers: { 'mcp-session-id': sidB } });
 
-    const unifiedRes = await fetch(`${hub.url}/api/traces/live`);
+    const unifiedRes = await fetch(`${hub.url}/api/traces/live`, { headers: authHeaders });
     const unifiedData = (await unifiedRes.json()) as {
       hierarchies?: Array<{ sessionId?: string; stepCount?: number }>;
     };
@@ -211,7 +212,7 @@ test('POST /api/control/idle settles AGENT_CONTROL back to unlocked idle and dem
     assert.equal(eveUnified.length, 1);
     assert.equal(eveUnified[0]?.stepCount, 2);
 
-    const layoutRes = await fetch(`${hub.url}/api/windows/layout`);
+    const layoutRes = await fetch(`${hub.url}/api/windows/layout`, { headers: authHeaders });
     assert.equal(layoutRes.status, 200);
     const layoutData = (await layoutRes.json()) as { ok?: boolean; windows?: unknown[] };
     assert.equal(layoutData.ok, true);

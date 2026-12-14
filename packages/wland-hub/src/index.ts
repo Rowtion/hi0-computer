@@ -14,11 +14,6 @@ export {
   normalizeDeclaredOutputPath,
 } from './declared-outputs.js';
 export {
-  computeStudioId,
-  DeclaredStudiosStore,
-  extractStudioIdFromPath,
-} from './declared-studios.js';
-export {
   buildMcpAppResourceDescriptors,
   buildToolListForClient,
   clientSupportsMcpApps,
@@ -40,7 +35,6 @@ export {
   type McpViewerMeta,
 } from './mcp-app.js';
 export { HI0_BEHAVIOR_CHARTER, McpBehaviorGovernor } from './mcp-behavior.js';
-export { isStudioAppsEnabled } from './mcp-present.js';
 export { HI0_AGENT_PROACTIVE_GUIDE, HI0_PURE_WAYLAND_POLICY_NOTE } from './mcp-extensions.js';
 export {
   buildMcpResourcesCatalog,

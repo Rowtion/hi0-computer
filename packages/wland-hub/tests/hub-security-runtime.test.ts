@@ -16,7 +16,6 @@ import test from 'node:test';
 import { WebSocket, WebSocketServer } from 'ws';
 import { CodeModeDispatcher } from '../src/code-mode-bridge.js';
 import { CODE_MODE_READY_PREFIX, CODE_MODE_RPC_PREFIX, CODE_MODE_EXIT_PREFIX } from '../src/code-mode-sdk.js';
-import { DevPortProxyManager } from '../src/dev-port-proxy.js';
 import { DisplayMux, FRAME_CALL, FRAME_EVENT } from '../src/display-mux.js';
 import { resolveStdioScriptPath } from '../src/hi0-cli.js';
 import { deflateSync } from 'node:zlib';
@@ -121,10 +120,11 @@ test('P0-2b & P0-2c: /api/mcp/call and /mcp gate hidden tools with auth + RBAC, 
   });
 
   try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     // Configure two agent users: collaborator ('agy-collab') and readonly ('ro-viewer')
     const collabRes = await fetch(`${hub.url}/api/users`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ id: 'agy-collab', displayName: 'Antigravity Collab' }),
     });
     assert.equal(collabRes.status, 200);
@@ -132,7 +132,7 @@ test('P0-2b & P0-2c: /api/mcp/call and /mcp gate hidden tools with auth + RBAC, 
 
     const roRes = await fetch(`${hub.url}/api/users`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ id: 'ro-viewer', displayName: 'Readonly Bot', trustLevel: 'readonly' }),
     });
     assert.equal(roRes.status, 200);
@@ -301,7 +301,7 @@ test('P0-2b & P0-2c: /api/mcp/call and /mcp gate hidden tools with auth + RBAC, 
     // 6. When local-console holds HUMAN_TAKEOVER, hi0_app_control(handback) from mcp-app viewer MUST NOT hijack handback!
     const consoleTakeover = await fetch(`${hub.url}/api/control/takeover`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ clientId: 'local-console', locked: true }),
     });
     assert.equal(consoleTakeover.status, 200);
@@ -353,7 +353,7 @@ test('P0-2b & P0-2c: /api/mcp/call and /mcp gate hidden tools with auth + RBAC, 
   }
 });
 
-test('P0-6, P0-8 & P1-4: VmDriver boot HI0_EGRESS_* env vars, UTF-8 safe 4MiB execShell truncation, and stdin-piped >100KB / >=3.5MiB guest HTTP fallback', async () => {
+test('P0-6 & P0-8: VmDriver boot HI0_EGRESS_* env vars and UTF-8 safe 4MiB execShell truncation', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-vm-exec-'));
   try {
     // 1. HI0_EGRESS_MODE and HI0_EGRESS_ALLOWED_DOMAINS passed at container/WSL start
@@ -384,32 +384,11 @@ test('P0-6, P0-8 & P1-4: VmDriver boot HI0_EGRESS_* env vars, UTF-8 safe 4MiB ex
           env: process.env,
         };
       }
-      override buildGuestPythonSpawnSpec(pythonArgs: readonly string[]) {
-        return {
-          command: 'python3',
-          args: [...pythonArgs],
-          env: process.env,
-        };
-      }
     }
-
-    // Local stub launcher server returning 501 Not Implemented to CONNECT /dev/tunnel so
-    // DevPortProxyManager deterministically triggers its legacy stdin-piped Python fallback
-    // on every OS without depending on any real container running on port 18082.
-    const legacyLauncher = createServer((_req, res) => {
-      res.writeHead(501, { 'Content-Type': 'text/plain' });
-      res.end('Not Implemented');
-    });
-    legacyLauncher.on('connect', (_req, socket) => {
-      socket.end('HTTP/1.1 501 Not Implemented\r\nConnection: close\r\n\r\n');
-    });
-    await new Promise<void>((r) => legacyLauncher.listen(0, '127.0.0.1', () => r()));
-    const legacyLauncherPort = (legacyLauncher.address() as AddressInfo).port;
 
     const execDriver = new TestLocalExecDriver({
       baseDataDir: dir,
       workspaceDir: join(dir, 'space'),
-      launcherPort: legacyLauncherPort,
     });
     // Emit 1 byte 'A' + 1,050,000 4-byte emojis ('🚀') so byte 4,194,304 lands mid-emoji!
     const pyEmit =
@@ -420,128 +399,6 @@ test('P0-6, P0-8 & P1-4: VmDriver boot HI0_EGRESS_* env vars, UTF-8 safe 4MiB ex
     assert.ok(Buffer.byteLength(execRes.stdout, 'utf8') <= 4 * 1024 * 1024);
     assert.equal(execRes.stdout.includes('\uFFFD'), false, 'Must not contain UTF-8 replacement character');
     assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(execRes.stdout), false, 'Must not contain lone UTF-16 surrogates');
-
-    // 3. Guest HTTP fallback via stdin handles >150KB request body (no E2BIG) and 3.5MiB response (no 4M Base64 JSON truncation)
-    const bigPayload = Buffer.alloc(3_670_016); // 3.5 MiB
-    for (let i = 0; i < bigPayload.length; i += 1) bigPayload[i] = (i * 17) & 0xff;
-    let receivedPostLen = 0;
-
-    const guestHttp = createServer(async (req, res) => {
-      if (req.method === 'POST' && req.url === '/upload-and-fetch') {
-        const chunks: Buffer[] = [];
-        for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
-        receivedPostLen = Buffer.concat(chunks).length;
-        res.writeHead(200, {
-          'Content-Type': 'application/octet-stream',
-          'Content-Length': bigPayload.length,
-        });
-        res.end(bigPayload);
-        return;
-      }
-      if (req.method === 'POST' && req.url === '/large-json') {
-        const chunks: Buffer[] = [];
-        for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
-        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { blob: string };
-        const body = JSON.stringify({ ok: true, echoedLen: parsed.blob.length });
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(body);
-        return;
-      }
-      res.writeHead(404);
-      res.end();
-    });
-    await new Promise<void>((r) => guestHttp.listen(0, '127.0.0.1', () => r()));
-    const guestPort = (guestHttp.address() as AddressInfo).port;
-
-    let capturedProxy: DevPortProxyManager | null = null;
-    const origReqHttp = DevPortProxyManager.prototype.requestGuestHttp;
-    const origReqJson = DevPortProxyManager.prototype.requestGuestJson;
-    DevPortProxyManager.prototype.requestGuestHttp = function (...args) {
-      capturedProxy = this;
-      return origReqHttp.apply(this, args);
-    };
-    DevPortProxyManager.prototype.requestGuestJson = function (...args) {
-      capturedProxy = this;
-      return origReqJson.apply(this, args);
-    };
-
-    const hub = await createHubServer({
-      port: 0,
-      workspaceDir: join(dir, 'space'),
-      vm: execDriver,
-      enableStudioApps: true,
-    });
-    try {
-      // Trigger fallback by calling through hi0_present frame proxy (launcherPort is unused so openTunnel fails -> fallback!)
-      await fetch(`${hub.url}/api/users`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: 'agy-fb', displayName: 'Agy Fallback' }),
-      });
-      const initRes = await fetch(`${hub.url}/mcp?user=agy-fb`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'initialize',
-          params: {
-            protocolVersion: '2025-03-26',
-            clientInfo: { name: 'antigravity' },
-            capabilities: { extensions: { [MCP_APP_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] } } },
-          },
-        }),
-      });
-      const sid = initRes.headers.get('mcp-session-id')!;
-      const presRes = await fetch(`${hub.url}/mcp?user=agy-fb`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 2,
-          method: 'tools/call',
-          params: {
-            name: 'hi0_present',
-            arguments: { title: 'Big Asset Studio', app: { port: guestPort, path: '/' } },
-          },
-        }),
-      });
-      const presBody = (await presRes.json()) as {
-        result: { _meta?: { 'hi0/present'?: { token: string } } };
-      };
-      const presentToken = presBody.result._meta?.['hi0/present']?.token;
-      assert.ok(presentToken);
-
-      const postBody150k = Buffer.alloc(150 * 1024, 0x61);
-      const frameRes = await fetch(
-        `${hub.url}/api/mcp-app-proxy/frame/${presentToken}/upload-and-fetch`,
-        {
-          method: 'POST',
-          headers: { Origin: 'null', 'Content-Type': 'application/octet-stream' },
-          body: postBody150k,
-        },
-      );
-      assert.equal(frameRes.status, 200);
-      assert.equal(receivedPostLen, postBody150k.length);
-      const receivedBuf = Buffer.from(await frameRes.arrayBuffer());
-      assert.equal(receivedBuf.length, bigPayload.length);
-      assert.equal(receivedBuf.equals(bigPayload), true);
-
-      assert.ok(capturedProxy);
-      const jsonFbRes = await (capturedProxy as DevPortProxyManager).requestGuestJson(guestPort, {
-        method: 'POST',
-        path: '/large-json',
-        body: { blob: 'x'.repeat(160_000) },
-      });
-      assert.equal(jsonFbRes.ok, true);
-      assert.deepEqual(jsonFbRes.data, { ok: true, echoedLen: 160_000 });
-    } finally {
-      DevPortProxyManager.prototype.requestGuestHttp = origReqHttp;
-      DevPortProxyManager.prototype.requestGuestJson = origReqJson;
-      await hub.close();
-      await new Promise<void>((r) => guestHttp.close(() => r()));
-      await new Promise<void>((r) => legacyLauncher.close(() => r()));
-    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -780,7 +637,7 @@ test('P0-4, P1-4 & P2-3: workspace_files readOnly enforcement, .hi0 & out/logs s
     // 1. Updating Hub preferences MUST NOT overwrite outsideVictim through .hi0/locale.json symlink
     await fetch(`${hub.url}/api/system/preferences`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Hi0-Session-Token': hub.sessionToken },
       body: JSON.stringify({ language: 'zh-Hans' }),
     });
     assert.equal(readFileSync(outsideVictim, 'utf8'), 'ORIGINAL_SECRET');
@@ -936,16 +793,17 @@ test('P1-1, P1-2, P2-2 & P2-5: mcp-app 3s vm.status cache, HTTP 206 Range on /ap
     workspaceDir: wsDir,
   });
   try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     for (const endpoint of [
       `${hub.url}/api/space/file?path=out/clip.mp4`,
       `${hub.url}/api/space/preview/out/clip.mp4`,
     ]) {
-      const fullRes = await fetch(endpoint);
+      const fullRes = await fetch(endpoint, { headers: authHeaders });
       assert.equal(fullRes.status, 200);
       assert.equal(fullRes.headers.get('accept-ranges'), 'bytes');
 
       const rangeRes = await fetch(endpoint, {
-        headers: { Range: 'bytes=10-19' },
+        headers: { Range: 'bytes=10-19', ...authHeaders },
       });
       assert.equal(rangeRes.status, 206);
       assert.equal(rangeRes.headers.get('accept-ranges'), 'bytes');
@@ -954,13 +812,13 @@ test('P1-1, P1-2, P2-2 & P2-5: mcp-app 3s vm.status cache, HTTP 206 Range on /ap
       assert.equal(Buffer.from(await rangeRes.arrayBuffer()).toString('ascii'), 'ABCDEFGHIJ');
 
       const badRangeRes = await fetch(endpoint, {
-        headers: { Range: 'bytes=100-120' },
+        headers: { Range: 'bytes=100-120', ...authHeaders },
       });
       assert.equal(badRangeRes.status, 416);
     }
 
     // Live GET /api/space/text still works
-    const liveText = await fetch(`${hub.url}/api/space/text?path=out/note.txt`);
+    const liveText = await fetch(`${hub.url}/api/space/text?path=out/note.txt`, { headers: authHeaders });
     assert.equal(liveText.status, 200);
 
     // All retired dead routes return 404
@@ -988,7 +846,10 @@ test('P1-1, P1-2, P2-2 & P2-5: mcp-app 3s vm.status cache, HTTP 206 Range on /ap
     for (const [method, path] of deadChecks) {
       const r = await fetch(`${hub.url}${path}`, {
         method,
-        headers: method === 'GET' || method === 'DELETE' ? undefined : { 'Content-Type': 'application/json' },
+        headers:
+          method === 'GET' || method === 'DELETE'
+            ? authHeaders
+            : { 'Content-Type': 'application/json', ...authHeaders },
         body: method === 'GET' || method === 'DELETE' ? undefined : '{}',
       });
       assert.equal(r.status, 404, `Expected retired route ${method} ${path} to return 404, got ${r.status}`);
@@ -1124,6 +985,7 @@ test('P0-6, P0-8 & P1-1: casual takeover privacy fence under autoYieldOnAgentTas
   });
 
   try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     // 1. P0-8: /api/status exposes spaceInitialized=false before selection and true after selection
     const statusBefore = (await (await fetch(`${hub.url}/api/status`)).json()) as {
       ok: boolean;
@@ -1134,7 +996,7 @@ test('P0-6, P0-8 & P1-1: casual takeover privacy fence under autoYieldOnAgentTas
 
     const selRes = await fetch(`${hub.url}/api/space/select`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ spaceDir: chosenSpace }),
     });
     assert.equal(selRes.status, 200);
@@ -1148,7 +1010,7 @@ test('P0-6, P0-8 & P1-1: casual takeover privacy fence under autoYieldOnAgentTas
     // 2. P0-6a: Casual human takeover (`locked: false, idleYielded: false`) MUST NOT auto-handback under autoYieldOnAgentTask!
     const casualRes = await fetch(`${hub.url}/api/control/takeover`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ clientId: 'local-console', locked: false }),
     });
     assert.equal(casualRes.status, 200);
@@ -1159,7 +1021,7 @@ test('P0-6, P0-8 & P1-1: casual takeover privacy fence under autoYieldOnAgentTas
     const blockedObs = (await (
       await fetch(`${hub.url}/api/mcp/call`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ tool: 'ui_observe', input: {} }),
       })
     ).json()) as { ok: boolean; error?: { code?: string } };
@@ -1171,7 +1033,7 @@ test('P0-6, P0-8 & P1-1: casual takeover privacy fence under autoYieldOnAgentTas
     const bgRes = (await (
       await fetch(`${hub.url}/api/mcp/call`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ tool: 'app_list', input: {} }),
       })
     ).json()) as { ok: boolean };
@@ -1181,7 +1043,7 @@ test('P0-6, P0-8 & P1-1: casual takeover privacy fence under autoYieldOnAgentTas
     // 3. P0-6b: Async handback lock race: clicking locked Take Over mid-clipboard-wipe MUST abort handback!
     clipboardWipeStarted = false;
     releaseClipboardWipe = null;
-    const handbackPromise = fetch(`${hub.url}/api/control/handback`, { method: 'POST' });
+    const handbackPromise = fetch(`${hub.url}/api/control/handback`, { method: 'POST', headers: authHeaders });
     await new Promise<void>((resolveWait) => {
       const check = () => (clipboardWipeStarted ? resolveWait() : setTimeout(check, 5));
       check();
@@ -1190,7 +1052,7 @@ test('P0-6, P0-8 & P1-1: casual takeover privacy fence under autoYieldOnAgentTas
     // User clicks locked Take Over while clipboard wipe is still in flight
     const relockRes = await fetch(`${hub.url}/api/control/takeover`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ clientId: 'local-console', locked: true }),
     });
     assert.equal(relockRes.status, 200);
@@ -1208,7 +1070,7 @@ test('P0-6, P0-8 & P1-1: casual takeover privacy fence under autoYieldOnAgentTas
     releaseClipboardWipe = null;
     const unlockPromise = fetch(`${hub.url}/api/control/takeover`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ clientId: 'local-console', locked: false }),
     });
     await new Promise<void>((resolveWait) => {
@@ -1230,14 +1092,14 @@ test('P0-6, P0-8 & P1-1: casual takeover privacy fence under autoYieldOnAgentTas
     // First reclaim AGENT_CONTROL from idleYielded via app_list
     await fetch(`${hub.url}/api/mcp/call`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ tool: 'app_list', input: {} }),
     });
     assert.equal(hub.arbiter.getSnapshot().state, 'AGENT_CONTROL');
 
     const takeoverWaitPromise = fetch(`${hub.url}/api/mcp/call`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         tool: 'human_takeover',
         input: { reason: 'Login test', waitForHandback: true, timeoutSec: 30 },
@@ -1250,7 +1112,7 @@ test('P0-6, P0-8 & P1-1: casual takeover privacy fence under autoYieldOnAgentTas
     }
     assert.equal(hub.arbiter.getSnapshot().state, 'AWAITING_HUMAN');
 
-    const pauseRes = await fetch(`${hub.url}/api/control/pause`, { method: 'POST' });
+    const pauseRes = await fetch(`${hub.url}/api/control/pause`, { method: 'POST', headers: authHeaders });
     assert.equal(pauseRes.status, 200);
     assert.equal(hub.arbiter.getSnapshot().state, 'PAUSED');
 
@@ -1314,9 +1176,12 @@ test('P1-1: Hub canForwardResize blocks mcp-console side-pane resizes during AGE
 
   const openWs = (clientId: string) =>
     new Promise<WebSocket>((resolveWs, rejectWs) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${hub.port}/ws/host-browser?clientId=${clientId}`, {
-        headers: { Origin: hub.url },
-      });
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${hub.port}/ws/host-browser?clientId=${clientId}&sessionToken=${encodeURIComponent(hub.sessionToken)}`,
+        {
+          headers: { Origin: hub.url },
+        },
+      );
       ws.once('open', () => resolveWs(ws));
       ws.once('error', rejectWs);
     });

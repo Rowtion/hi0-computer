@@ -240,7 +240,10 @@ test('Hub HTTP endpoints expose /api/demo/scenarios strictly in demoMode', async
     demoMode: false,
   });
   try {
-    const okRes = await fetch(`${demoHub.url}/api/demo/scenarios`);
+    const demoAuth = { 'X-Hi0-Session-Token': demoHub.sessionToken };
+    const normalAuth = { 'X-Hi0-Session-Token': normalHub.sessionToken };
+
+    const okRes = await fetch(`${demoHub.url}/api/demo/scenarios`, { headers: demoAuth });
     assert.equal(okRes.status, 200);
     const body = (await okRes.json()) as { ok: boolean; scenarios: Array<{ id: string }> };
     assert.equal(body.ok, true);
@@ -250,17 +253,23 @@ test('Hub HTTP endpoints expose /api/demo/scenarios strictly in demoMode', async
     );
 
     // Starting a scenario when HUMAN_TAKEOVER is held by local-console must handback cleanly (never 500)
-    const runRes = await fetch(`${demoHub.url}/api/demo/scenarios/draw-relay/run`, { method: 'POST' });
+    const runRes = await fetch(`${demoHub.url}/api/demo/scenarios/draw-relay/run`, {
+      method: 'POST',
+      headers: demoAuth,
+    });
     assert.equal(runRes.status, 200);
     const runBody = (await runRes.json()) as { ok: boolean; status: string };
     assert.equal(runBody.ok, true);
     assert.equal(runBody.status, 'running');
-    await fetch(`${demoHub.url}/api/demo/scenarios/stop`, { method: 'POST' });
+    await fetch(`${demoHub.url}/api/demo/scenarios/stop`, { method: 'POST', headers: demoAuth });
 
-    const badRes = await fetch(`${demoHub.url}/api/demo/scenarios/nope/run`, { method: 'POST' });
+    const badRes = await fetch(`${demoHub.url}/api/demo/scenarios/nope/run`, {
+      method: 'POST',
+      headers: demoAuth,
+    });
     assert.equal(badRes.status, 400);
 
-    const blockedRes = await fetch(`${normalHub.url}/api/demo/scenarios`);
+    const blockedRes = await fetch(`${normalHub.url}/api/demo/scenarios`, { headers: normalAuth });
     assert.equal(blockedRes.status, 403);
   } finally {
     await demoHub.close();

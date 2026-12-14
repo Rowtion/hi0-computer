@@ -26,6 +26,25 @@ async function terminateChildProcess(child: ChildProcessWithoutNullStreams): Pro
   await exitPromise;
 }
 
+async function registerTestAgent(
+  hub: { url: string; sessionToken: string },
+  id: string,
+  displayName: string,
+): Promise<string> {
+  const regRes = await fetch(`${hub.url}/api/users`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Hi0-Session-Token': hub.sessionToken,
+    },
+    body: JSON.stringify({ id, displayName }),
+  });
+  assert.equal(regRes.ok, true);
+  const regJson = (await regRes.json()) as { token?: string };
+  assert.ok(regJson.token && regJson.token.length >= 16);
+  return regJson.token;
+}
+
 test('MCP stdio server speaks initialize, tools/list (4 Code Mode tools), and tools/call against hub', async () => {
   const wsDir = mkdtempSync(join(tmpdir(), 'hi0-mcp-ws-'));
   mkdirSync(join(wsDir, 'out'), { recursive: true });
@@ -37,12 +56,13 @@ test('MCP stdio server speaks initialize, tools/list (4 Code Mode tools), and to
     initialControlState: 'HUMAN_TAKEOVER',
     initialControllerClientId: 'console',
   });
+  const agentToken = await registerTestAgent(hub, 'mcp-stdio', 'MCP Stdio');
 
   const child = spawn(
     process.execPath,
     ['--import', 'tsx', resolve('src/stdio.ts')],
     {
-      env: { ...process.env, HI0_HUB_URL: hub.url },
+      env: { ...process.env, HI0_HUB_URL: hub.url, HI0_TOKEN: agentToken },
       stdio: ['pipe', 'pipe', 'pipe'],
     },
   );
@@ -71,14 +91,6 @@ test('MCP stdio server speaks initialize, tools/list (4 Code Mode tools), and to
     });
 
   try {
-    // Register the stdio agent user in Hi0 OS (matching human-confirmed setup)
-    const regRes = await fetch(`${hub.url}/api/users`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: 'mcp-stdio', displayName: 'MCP Stdio' }),
-    });
-    assert.equal(regRes.ok, true);
-
     const init = (await rpc(1, 'initialize', { protocolVersion: '2024-11-05' })) as {
       result?: { serverInfo?: { name: string }; instructions?: string };
     };
@@ -160,12 +172,13 @@ test('MCP stdio server queries client roots/list, syncs to Hub /host, and follow
     workspaceDir: wsDir,
     initialControlState: 'AGENT_CONTROL',
   });
+  const agentToken = await registerTestAgent(hub, 'cursor-test', 'Cursor Test');
 
   const child = spawn(
     process.execPath,
     ['--import', 'tsx', resolve('src/stdio.ts')],
     {
-      env: { ...process.env, HI0_HUB_URL: hub.url },
+      env: { ...process.env, HI0_HUB_URL: hub.url, HI0_TOKEN: agentToken },
       stdio: ['pipe', 'pipe', 'pipe'],
     },
   );
@@ -214,11 +227,6 @@ test('MCP stdio server queries client roots/list, syncs to Hub /host, and follow
   };
 
   try {
-    await fetch(`${hub.url}/api/users`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: 'cursor-test', displayName: 'Cursor Test' }),
-    });
     // Approve project-alpha and project-beta as human-linked host folders (A2 security boundary)
     for (const [hostPath, name] of [
       [repoA, 'project-alpha'],
@@ -226,7 +234,10 @@ test('MCP stdio server queries client roots/list, syncs to Hub /host, and follow
     ] as const) {
       const linkRes = await fetch(`${hub.url}/api/space/linked-folders`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hi0-Session-Token': hub.sessionToken,
+        },
         body: JSON.stringify({ hostPath, name }),
       });
       assert.equal(linkRes.status, 200);
@@ -240,7 +251,11 @@ test('MCP stdio server queries client roots/list, syncs to Hub /host, and follow
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
 
     await waitUntil(async () => {
-      const st = (await (await fetch(`${hub.url}/api/hostfs/status`)).json()) as {
+      const st = (await (
+        await fetch(`${hub.url}/api/hostfs/status`, {
+          headers: { 'X-Hi0-Session-Token': hub.sessionToken },
+        })
+      ).json()) as {
         activeRoots?: Array<{ mountName: string }>;
       };
       return Boolean(st.activeRoots?.some((r) => r.mountName === 'project-alpha'));
@@ -261,7 +276,11 @@ test('MCP stdio server queries client roots/list, syncs to Hub /host, and follow
       JSON.stringify({ jsonrpc: '2.0', method: 'notifications/roots/list_changed' }) + '\n',
     );
     await waitUntil(async () => {
-      const st = (await (await fetch(`${hub.url}/api/hostfs/status`)).json()) as {
+      const st = (await (
+        await fetch(`${hub.url}/api/hostfs/status`, {
+          headers: { 'X-Hi0-Session-Token': hub.sessionToken },
+        })
+      ).json()) as {
         activeRoots?: Array<{ mountName: string }>;
       };
       return (
@@ -306,14 +325,14 @@ test('MCP stdio server negotiates SEP-1865 MCP Apps, reads ui://hi0/live-desktop
     port: 0,
     workspaceDir: wsDir,
     initialControlState: 'AGENT_CONTROL',
-    enableStudioApps: true,
   });
+  const agentToken = await registerTestAgent(hub, 'antigravity-stdio', 'Antigravity Stdio');
 
   const child = spawn(
     process.execPath,
     ['--import', 'tsx', resolve('src/stdio.ts')],
     {
-      env: { ...process.env, HI0_HUB_URL: hub.url, HI0_ENABLE_STUDIO_APPS: '1' },
+      env: { ...process.env, HI0_HUB_URL: hub.url, HI0_TOKEN: agentToken },
       stdio: ['pipe', 'pipe', 'pipe'],
     },
   );
@@ -342,12 +361,6 @@ test('MCP stdio server negotiates SEP-1865 MCP Apps, reads ui://hi0/live-desktop
     });
 
   try {
-    await fetch(`${hub.url}/api/users`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: 'antigravity-stdio', displayName: 'Antigravity Stdio' }),
-    });
-
     const initRes = (await rpc(1, 'initialize', {
       protocolVersion: '2025-03-26',
       clientInfo: { name: 'antigravity-stdio' },
@@ -373,8 +386,8 @@ test('MCP stdio server negotiates SEP-1865 MCP Apps, reads ui://hi0/live-desktop
     };
     const names = listRes.result?.tools?.map((t) => t.name) ?? [];
     assert.ok(names.includes('hi0_screenshot'));
-    assert.ok(names.includes('hi0_present'));
-    assert.ok(names.includes('hi0_present_rpc'));
+    assert.equal(names.includes('hi0_present'), false);
+    assert.equal(names.includes('hi0_present_rpc'), false);
     assert.ok(names.includes('hi0_app_frame'));
     assert.ok(names.includes('hi0_app_control'));
     assert.ok(names.includes('hi0_app_input'));
@@ -386,40 +399,6 @@ test('MCP stdio server negotiates SEP-1865 MCP Apps, reads ui://hi0/live-desktop
     };
     assert.equal(uiRes.result?.contents?.[0]?.mimeType, 'text/html;profile=mcp-app');
     assert.ok(uiRes.result?.contents?.[0]?.text.startsWith('<!doctype html>'));
-
-    const presentUiRes = (await rpc(30, 'resources/read', {
-      uri: 'ui://hi0/present-card.html',
-    })) as {
-      result?: { contents?: Array<{ mimeType: string; text: string }> };
-    };
-    assert.equal(presentUiRes.result?.contents?.[0]?.mimeType, 'text/html;profile=mcp-app');
-    assert.ok(presentUiRes.result?.contents?.[0]?.text.startsWith('<!doctype html>'));
-
-    const presentCallRes = (await rpc(31, 'tools/call', {
-      name: 'hi0_present',
-      arguments: {
-        title: 'Stdio Deliverable Card',
-        imagePath: '/workspace/out/card.svg',
-        metrics: [{ label: 'Status', value: 'Ready' }],
-      },
-    })) as {
-      result?: {
-        isError: boolean;
-        content: Array<{ type: string; text?: string }>;
-        structuredContent?: { previewDataUrl?: string; kind?: string };
-      };
-    };
-    assert.equal(presentCallRes.result?.isError, false);
-    assert.equal(presentCallRes.result?.structuredContent?.kind, 'card');
-    assert.ok(
-      presentCallRes.result?.structuredContent?.previewDataUrl?.startsWith(
-        'data:image/svg+xml;base64,',
-      ),
-    );
-    assert.equal(
-      JSON.stringify(presentCallRes.result?.content).includes('data:image/svg+xml;base64,'),
-      false,
-    );
 
     const unmintedFrameRes = (await rpc(39, 'tools/call', {
       name: 'hi0_app_frame',
@@ -482,6 +461,7 @@ test('stdio MCP server negotiates OpenAI (ChatGPT/Codex) MCP Apps profile and li
     workspaceDir: wsDir,
     initialControlState: 'AGENT_CONTROL',
   });
+  const agentToken = await registerTestAgent(hub, 'codex', 'Codex');
 
   const child = spawn(
     process.execPath,
@@ -491,6 +471,7 @@ test('stdio MCP server negotiates OpenAI (ChatGPT/Codex) MCP Apps profile and li
         ...process.env,
         HI0_HUB_URL: hub.url,
         HI0_USER: 'codex',
+        HI0_TOKEN: agentToken,
       },
       stdio: ['pipe', 'pipe', 'pipe'],
     },
@@ -525,12 +506,6 @@ test('stdio MCP server negotiates OpenAI (ChatGPT/Codex) MCP Apps profile and li
     });
 
   try {
-    await fetch(`${hub.url}/api/users`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: 'codex', displayName: 'Codex' }),
-    });
-
     const initRes = (await rpc(1, 'initialize', {
       protocolVersion: '2025-03-26',
       clientInfo: { name: 'ChatGPT' },
@@ -590,12 +565,13 @@ test('P0-7: stdio dispatches ping, tools/list, resources/read, hi0_app_control h
     workspaceDir: wsDir,
     initialControlState: 'AGENT_CONTROL',
   });
+  const agentToken = await registerTestAgent(hub, 'antigravity-oob', 'Antigravity OOB');
 
   const child = spawn(
     process.execPath,
     ['--import', 'tsx', resolve('src/stdio.ts')],
     {
-      env: { ...process.env, HI0_HUB_URL: hub.url, HI0_USER: 'antigravity-oob' },
+      env: { ...process.env, HI0_HUB_URL: hub.url, HI0_USER: 'antigravity-oob', HI0_TOKEN: agentToken },
       stdio: ['pipe', 'pipe', 'pipe'],
     },
   );
@@ -626,12 +602,6 @@ test('P0-7: stdio dispatches ping, tools/list, resources/read, hi0_app_control h
     });
 
   try {
-    await fetch(`${hub.url}/api/users`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: 'antigravity-oob', displayName: 'Antigravity OOB' }),
-    });
-
     await rpc(1, 'initialize', {
       protocolVersion: '2025-03-26',
       clientInfo: { name: 'antigravity' },
@@ -708,16 +678,16 @@ test('P0-7: stdio dispatches ping, tools/list, resources/read, hi0_app_control h
   }
 });
 
-test('MCP stdio server hides Studio Apps by default while preserving Live Desktop MCP App', async () => {
+test('MCP stdio server completely removes Studio Apps while preserving Live Desktop MCP App', async () => {
   const wsDir = mkdtempSync(join(tmpdir(), 'hi0-mcp-stdio-gate-'));
   const hub = await createHubServer({
     port: 0,
     workspaceDir: wsDir,
     initialControlState: 'AGENT_CONTROL',
   });
+  const agentToken = await registerTestAgent(hub, 'stdio-default', 'Stdio Default');
 
-  const childEnv: NodeJS.ProcessEnv = { ...process.env, HI0_HUB_URL: hub.url };
-  delete childEnv.HI0_ENABLE_STUDIO_APPS;
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, HI0_HUB_URL: hub.url, HI0_TOKEN: agentToken };
   const child = spawn(
     process.execPath,
     ['--import', 'tsx', resolve('src/stdio.ts')],
@@ -751,12 +721,6 @@ test('MCP stdio server hides Studio Apps by default while preserving Live Deskto
     });
 
   try {
-    await fetch(`${hub.url}/api/users`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: 'stdio-default', displayName: 'Stdio Default' }),
-    });
-
     const initRes = (await rpc(1, 'initialize', {
       protocolVersion: '2025-03-26',
       clientInfo: { name: 'stdio-default' },
@@ -792,7 +756,7 @@ test('MCP stdio server hides Studio Apps by default while preserving Live Deskto
       arguments: { title: 'Blocked Studio' },
     })) as { result?: { isError: boolean; content?: Array<{ text?: string }> } };
     assert.equal(blockedPresent.result?.isError, true);
-    assert.match(blockedPresent.result?.content?.[0]?.text ?? '', /Studio Apps are disabled/);
+    assert.match(blockedPresent.result?.content?.[0]?.text ?? '', /Unknown MCP tool|ACTION_BLOCKED/i);
   } finally {
     for (const entry of pending.values()) clearTimeout(entry.timer);
     pending.clear();

@@ -264,7 +264,8 @@ test('Hub server exposes GET /api/system/bootstrap and POST /api/system/bootstra
   });
 
   try {
-    const before = (await (await fetch(`${hub.url}/api/system/bootstrap`)).json()) as {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const before = (await (await fetch(`${hub.url}/api/system/bootstrap`, { headers: authHeaders })).json()) as {
       ok: boolean;
       bootstrap: { phase: string; ready: boolean };
     };
@@ -274,7 +275,7 @@ test('Hub server exposes GET /api/system/bootstrap and POST /api/system/bootstra
     const startRes = (await (
       await fetch(`${hub.url}/api/system/bootstrap/start`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ forceRetry: true }),
       })
     ).json()) as { ok: boolean };
@@ -282,7 +283,7 @@ test('Hub server exposes GET /api/system/bootstrap and POST /api/system/bootstra
 
     // Wait briefly for in-memory fast bootstrap to complete
     await new Promise((r) => setTimeout(r, 40));
-    const after = (await (await fetch(`${hub.url}/api/system/bootstrap`)).json()) as {
+    const after = (await (await fetch(`${hub.url}/api/system/bootstrap`, { headers: authHeaders })).json()) as {
       ok: boolean;
       bootstrap: { phase: string; ready: boolean };
     };

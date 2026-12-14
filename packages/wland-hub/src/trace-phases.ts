@@ -171,15 +171,6 @@ export function classifyStepForPhase(
     : entry.savedPath || entry.workspaceDiff?.find((p) => !isNoisePhaseArtifact(p));
   const producedArtifact = rawCandidate && !isNoisePhaseArtifact(rawCandidate) ? rawCandidate : undefined;
 
-  if (tool === 'hi0_present') {
-    const title = typeof input?.title === 'string' && input.title.trim() ? input.title.trim().slice(0, 80) : '';
-    return {
-      kind: 'custom',
-      groupKey: `present:${Date.now()}`,
-      singleTitle: title ? `Presented Studio · ${title}` : entry.summary || 'Presented Studio',
-    };
-  }
-
   if ((tool as string) === 'hi0_execute') {
     const lang = typeof input?.language === 'string' ? input.language.trim().toLowerCase() : 'code';
     const customTitle = typeof input?.title === 'string' && input.title.trim() ? input.title.trim().slice(0, 64) : '';

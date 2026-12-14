@@ -227,7 +227,8 @@ test('Hub HTTP endpoints expose Apple Container installer status and trigger ins
 
   try {
     const base = `http://127.0.0.1:${hub.port}`;
-    const getRes = await fetch(`${base}/api/system/bootstrap/apple-container`);
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const getRes = await fetch(`${base}/api/system/bootstrap/apple-container`, { headers: authHeaders });
     assert.equal(getRes.status, 200);
     const getJson = (await getRes.json()) as { ok: boolean; installer: { phase: string } };
     assert.equal(getJson.ok, true);
@@ -235,13 +236,14 @@ test('Hub HTTP endpoints expose Apple Container installer status and trigger ins
 
     const postRes = await fetch(`${base}/api/system/bootstrap/install-apple-container`, {
       method: 'POST',
+      headers: authHeaders,
     });
     assert.equal(postRes.status, 200);
     const postJson = (await postRes.json()) as { ok: boolean; installer: { phase: string } };
     assert.equal(postJson.ok, true);
 
     await installer.installAndOpen();
-    const afterRes = await fetch(`${base}/api/system/bootstrap/apple-container`);
+    const afterRes = await fetch(`${base}/api/system/bootstrap/apple-container`, { headers: authHeaders });
     const afterJson = (await afterRes.json()) as { ok: boolean; installer: { phase: string } };
     assert.equal(afterJson.installer.phase, 'opened');
     assert.equal(opened.length, 1);
