@@ -116,6 +116,7 @@ export interface McpHttpRouteDeps {
       userId: string;
       token?: string;
       sessionId?: string;
+      hostProfile?: McpAppHostProfile;
       trustedInternalAdmin?: boolean;
     },
   ) => Promise<ToolResponse<unknown>>;
@@ -278,6 +279,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
       userId: resolvedUserId,
       token: bearerToken,
       sessionId: effectiveSessionId,
+      hostProfile,
       trustedInternalAdmin,
     });
     const viewerMeta =

@@ -31,11 +31,14 @@ export interface HostMcpClientStatus {
   manualCommand: string;
 }
 
+export type HostSurfaceMode = 'embedded' | 'standalone';
+
 export interface BuiltinAgentMeta {
   name: string;
   avClass: string;
   iconUrl: string;
   invertIcon?: boolean;
+  surfaceMode: HostSurfaceMode;
   openTipKey: MessageKey;
   connectHintKey: MessageKey;
 }
@@ -45,6 +48,7 @@ export const BUILTIN_AGENT_META: Record<BuiltinClientId, BuiltinAgentMeta> = {
     name: 'Antigravity',
     avClass: 'hi0-ob-av-light',
     iconUrl: antigravityColorIconUrl,
+    surfaceMode: 'embedded',
     openTipKey: 'onboarding.agents.openTip.reloadMcp',
     connectHintKey: 'onboarding.agents.connectHint.autoRefresh',
   },
@@ -53,6 +57,7 @@ export const BUILTIN_AGENT_META: Record<BuiltinClientId, BuiltinAgentMeta> = {
     avClass: 'hi0-ob-av-dark',
     iconUrl: openaiIconUrl,
     invertIcon: true,
+    surfaceMode: 'embedded',
     openTipKey: 'onboarding.agents.openTip.app',
     connectHintKey: 'onboarding.agents.connectHint.restart',
   },
@@ -60,6 +65,7 @@ export const BUILTIN_AGENT_META: Record<BuiltinClientId, BuiltinAgentMeta> = {
     name: 'Claude Desktop',
     avClass: 'hi0-ob-av-claude',
     iconUrl: claudeColorIconUrl,
+    surfaceMode: 'standalone',
     openTipKey: 'onboarding.agents.openTip.enableMcp',
     connectHintKey: 'onboarding.agents.connectHint.restart',
   },
@@ -68,6 +74,7 @@ export const BUILTIN_AGENT_META: Record<BuiltinClientId, BuiltinAgentMeta> = {
     avClass: 'hi0-ob-av-dark',
     iconUrl: cursorIconUrl,
     invertIcon: true,
+    surfaceMode: 'standalone',
     openTipKey: 'onboarding.agents.openTip.enableMcp',
     connectHintKey: 'onboarding.agents.connectHint.enableMcp',
   },
@@ -75,6 +82,7 @@ export const BUILTIN_AGENT_META: Record<BuiltinClientId, BuiltinAgentMeta> = {
     name: 'Claude Code',
     avClass: 'hi0-ob-av-claude',
     iconUrl: claudeColorIconUrl,
+    surfaceMode: 'standalone',
     openTipKey: 'onboarding.agents.openTip.terminal',
     connectHintKey: 'onboarding.agents.connectHint.terminal',
   },

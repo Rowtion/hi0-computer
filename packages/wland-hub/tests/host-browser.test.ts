@@ -1573,7 +1573,7 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
     };
   };
 
-  assert.equal(DEFAULT_HOST_BROWSER_IDLE_MS, 10 * 60 * 1000);
+  assert.equal(DEFAULT_HOST_BROWSER_IDLE_MS, 0);
   assert.equal(DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY, 82);
 
   const mgr = new HostBrowserManager({

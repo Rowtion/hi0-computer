@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, type Stats } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, rmSync, type Stats } from 'node:fs';
 import { BlockList, isIP } from 'node:net';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import WebSocket, { type RawData } from 'ws';
@@ -6,6 +6,7 @@ import type { HostEgressProxy } from './egress-proxy.js';
 import {
   detectHostBrowser,
   launchHostBrowser,
+  reapOrphanedHostBrowser,
   type HostBrowserBinary,
   type HostBrowserKind,
   type LaunchedHostBrowser,
@@ -21,8 +22,27 @@ import type {
 export const HOST_BROWSER_FRAME_MAGIC = 0x48; // 'H'
 export const HOST_BROWSER_FRAME_CODEC_JPEG = 0x01;
 export const HOST_BROWSER_FRAME_HEADER_BYTES = 10;
-export const DEFAULT_HOST_BROWSER_IDLE_MS = 10 * 60 * 1000;
+/**
+ * Idle auto-shutdown is disabled by default (0) so users never lose open tabs or
+ * in-memory Session Cookies while Hi0's window is hidden (screencast frames already stop
+ * 2s after hiding, so idle tabs consume ~0% CPU). Set `HI0_HOST_BROWSER_IDLE_MS` or
+ * `options.idleShutdownMs` to opt into automatic idle process reaping.
+ */
+export const DEFAULT_HOST_BROWSER_IDLE_MS = 0;
 export const DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY = 82;
+
+/**
+ * Strip Chrome's `HeadlessChrome/` marker from `--headless=new` User-Agent strings so
+ * normal user logins (Google, SSO, enterprise portals) via Human Takeover are not
+ * rejected as non-interactive bots. Returns `null` if no rewrite is needed.
+ */
+export function normalizeHeadlessUserAgent(userAgent: string): string | null {
+  if (typeof userAgent !== 'string' || !userAgent.includes('HeadlessChrome/')) {
+    return null;
+  }
+  const normalized = userAgent.replace(/HeadlessChrome\//g, 'Chrome/');
+  return normalized !== userAgent ? normalized : null;
+}
 const SCREENCAST_BACKPRESSURE_POLL_MS = 35;
 const SCREENCAST_BACKPRESSURE_MAX_HOLD_MS = 500;
 
@@ -786,6 +806,7 @@ export class HostBrowserManager {
   private readonly isAllowedLoopbackUrl?: (url: URL) => boolean;
   private readonly defaultNewTabUrlFn?: () => string | null;
   private colorScheme: 'light' | 'dark' | null = null;
+  private normalizedUserAgent: string | null = null;
   private lastLaunchFailed = false;
   private readonly launchImpl: typeof launchHostBrowser;
 
@@ -991,6 +1012,44 @@ export class HostBrowserManager {
     await task;
   }
 
+  /**
+   * Clear all persisted browsing data (cookies, login sessions, localStorage, cache)
+   * for the active Space's isolated Host Browser profile. Stops any running browser
+   * first and recreates an empty owner-only (`0700`) profile directory.
+   */
+  async clearBrowserData(): Promise<{ ok: boolean; error?: string }> {
+    let result: { ok: boolean; error?: string } = { ok: true };
+    const task = this.profileSwitchQueue.then(async () => {
+      try {
+        if (this.startPromise) {
+          await this.startPromise.catch(() => undefined);
+        }
+        if (this.browser || this.ws || this.stopPromise) {
+          await this.stop();
+        }
+        await reapOrphanedHostBrowser(this.profileDir, { platform: this.platform }).catch(
+          () => undefined,
+        );
+        rmSync(this.profileDir, { recursive: true, force: true });
+        mkdirSync(this.profileDir, { recursive: true, mode: 0o700 });
+        if (this.platform !== 'win32') {
+          try {
+            chmodSync(this.profileDir, 0o700);
+          } catch {
+            // Best-effort owner-only permissions
+          }
+        }
+        this.lastLaunchFailed = false;
+        this.emitState();
+      } catch (err) {
+        result = { ok: false, error: (err as Error).message };
+      }
+    });
+    this.profileSwitchQueue = task.catch(() => undefined);
+    await task;
+    return result;
+  }
+
   private async applyDownloadBehavior(): Promise<{ allowed: boolean; reason?: string }> {
     const checked = resolveSafeHostBrowserDownloadsDir(this.downloadsDir, this.spaceDir, {
       platform: this.platform,
@@ -1194,6 +1253,15 @@ export class HostBrowserManager {
       // 1. Restrict browser downloads strictly to symlink-verified workspace downloadsDir (fail-closed -> deny)
       await this.applyDownloadBehavior();
 
+      // 1b. Query browser version to normalize `HeadlessChrome/` -> `Chrome/` UA for normal user logins
+      const verInfo = (await this.sendRaw('Browser.getVersion', {}, undefined, 5_000).catch(
+        () => undefined,
+      )) as { userAgent?: unknown } | undefined;
+      this.normalizedUserAgent =
+        typeof verInfo?.userAgent === 'string'
+          ? normalizeHeadlessUserAgent(verInfo.userAgent)
+          : null;
+
       // 2. Discover targets so tab lifecycle stays synchronized
       await this.sendRaw('Target.setDiscoverTargets', { discover: true });
 
@@ -1286,6 +1354,7 @@ export class HostBrowserManager {
   private cleanupDisconnectedState(): void {
     this.clearIdleTimer();
     this.clearDeferredScreencastAck();
+    this.normalizedUserAgent = null;
     this.ws = null;
     this.screencastSessionId = null;
     this.screencastTargetId = null;
@@ -1711,6 +1780,16 @@ export class HostBrowserManager {
         { patterns: HOST_BROWSER_BLOCKED_FETCH_PATTERNS as unknown as Record<string, unknown>[] },
         sessionId,
       ).catch(() => undefined);
+
+      // Layer 1b: Normalize `HeadlessChrome/` -> `Chrome/` UA so Human Takeover logins work naturally
+      if (this.normalizedUserAgent) {
+        await this.sendRaw(
+          'Emulation.setUserAgentOverride',
+          { userAgent: this.normalizedUserAgent },
+          sessionId,
+          5_000,
+        ).catch(() => undefined);
+      }
 
       if (info.type === 'page') {
         // Layer 2: Auto-attach child OOPIFs & dedicated workers paused so they inherit Fetch fence

@@ -94,6 +94,7 @@ export interface HostBrowserLike {
   stop(graceMs?: number): Promise<void>;
   setDownloadsDir(dir: string, spaceDir?: string): Promise<void>;
   switchProfileDir?(profileDir: string, downloadsDir?: string, spaceDir?: string): Promise<void>;
+  clearBrowserData?(): Promise<{ ok: boolean; error?: string }>;
   setColorScheme?(theme: 'light' | 'dark'): Promise<void>;
   listTabs(): Promise<HostBrowserTabsResponse>;
   newTab(url?: string): Promise<HostBrowserTabsResponse>;
@@ -1088,6 +1089,32 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           newTabUrl,
         });
       }
+      return true;
+    }
+
+    if (req.method === 'POST' && normalizedPath === '/api/browser/clear-data') {
+      if (hostBrowser?.clearBrowserData) {
+        try {
+          const result = await hostBrowser.clearBrowserData();
+          updateCachedTabs([]);
+          if (lastActiveSurface === 'host-browser') {
+            setActiveSurface(null, { running: false, tabs: [], activeTabId: null });
+          }
+          lastFramePacket = null;
+          lastFrameTargetId = null;
+          sendJson(res, result.ok ? 200 : 500, result);
+        } catch (err) {
+          sendJson(res, 500, {
+            ok: false,
+            error: (err as Error).message,
+          });
+        }
+        return true;
+      }
+      sendJson(res, 503, {
+        ok: false,
+        error: 'Host browser is unavailable.',
+      });
       return true;
     }
 

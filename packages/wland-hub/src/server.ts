@@ -79,6 +79,7 @@ import {
   createMcpAppLiveController,
   McpViewerGrantStore,
   readHi0McpAppResourceByUri,
+  type McpAppHostProfile,
   type McpViewerGrant,
 } from './mcp-app.js';
 import {
@@ -124,6 +125,11 @@ import {
 } from './runtime-bootstrap.js';
 import { ShadowCompositor } from './shadow-compositor.js';
 import { ShellRunRegistry } from './shell-stream.js';
+import {
+  decideShellWindowWake,
+  emitShellWindowWake,
+  type ShellWakeTrigger,
+} from './shell-wake.js';
 import {
   ensureSubdirNoSymlink,
   resolveSafeSpacePath,
@@ -186,6 +192,9 @@ export function isAllowedViewerApiRoute(
   }
   if (isRead && /^\/api\/apps\/[^/]+\/icon$/.test(pathname)) {
     return true;
+  }
+  if (pathname === '/api/browser/clear-data' || pathname === '/api/host-browser/clear-data') {
+    return false;
   }
   if (pathname === '/api/browser' || pathname.startsWith('/api/browser/')) {
     return isRead || canControl;
@@ -333,6 +342,8 @@ export interface HubServerOptions {
   allowLoopbackEgressForTest?: boolean;
   /** Test-only DNS lookup override on HostEgressProxy. */
   egressProxyLookupImpl?: DnsLookupFn;
+  /** Optional sink for native desktop shell control commands (`__HI0_SHELL_CMD__ ...`). */
+  onShellCommand?: (line: string) => void;
   openInFinder?: (args: string[]) => Promise<void>;
   /** Additional allowed HTTP Host patterns (exact host, `.suffix`, or `*`). */
   allowedHosts?: string[];
@@ -1443,11 +1454,28 @@ export async function createHubServer(options: HubServerOptions = {}) {
     };
   }
 
+  function notifyShellWindowWake(req: {
+    hostProfile?: McpAppHostProfile;
+    trigger: ShellWakeTrigger;
+    sessionKey?: string;
+  }): void {
+    const cmd = decideShellWindowWake({
+      hostProfile: req.hostProfile,
+      trigger: req.trigger,
+      hasEmbeddedViewer: activeMcpConsoleSockets.size > 0,
+      sessionKey: req.sessionKey,
+    });
+    if (!cmd) return;
+    emitShellWindowWake(cmd, { write: options.onShellCommand });
+  }
+
   function requestHostFolderLinkFromMcp(req: {
     hostPath: string;
     name?: string;
     reason?: string;
     client?: string;
+    hostProfile?: McpAppHostProfile;
+    sessionKey?: string;
   }): Promise<HostFolderLinkApprovalResult> {
     // Validate path synchronously before prompting the user
     const checked = validateLinkedHostFolder(req.hostPath, currentSpaceState.spaceDir);
@@ -1537,6 +1565,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
       broadcastActivityEvent({
         type: 'space.folder_link.requested',
         request: entry,
+      });
+      notifyShellWindowWake({
+        hostProfile: req.hostProfile,
+        trigger: 'folder_approval',
+        sessionKey: req.sessionKey,
       });
     } else {
       clearTimeout(pendingItem.ttlTimer);
@@ -1760,6 +1793,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       }
     },
     getLiveViewerCount: () => activeMcpConsoleSockets.size + (mcpAppLiveRef?.activeViewerCount() ?? 0),
+    onRequestShellWindowWake: notifyShellWindowWake,
   });
 
   let liveWindows: DesktopWindowSummary[] = [];
@@ -3551,7 +3585,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
     if (url.pathname === '/ws/control') {
       console.log(`[hi0-hub] WS upgrade /ws/control origin=${String(req.headers.origin)}`);
-      const isMcpConsole = url.searchParams.get('clientId') === 'mcp-console';
+      const isMcpConsole =
+        url.searchParams.get('clientId') === 'mcp-console' || wsAuth.kind === 'viewer';
       controlWss.handleUpgrade(req, socket, head, (ws) => {
         if (isReadOnlyViewer) {
           controlSocketReadOnly.set(ws, true);

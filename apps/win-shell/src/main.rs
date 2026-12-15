@@ -27,14 +27,17 @@ use tao::platform::windows::WindowExtWindows;
 
 use crate::i18n::ShellStrings;
 use crate::runtime::{
-    build_hub_auth_url, clear_pending_update_handoff, consume_pending_update_script,
-    consume_show_window_once_marker, is_local_port_available, log_shell, open_logs_folder,
-    open_url_in_browser, pick_free_local_port, probe_hub_status, probe_hub_status_detailed,
-    resolve_hub_session_token, resolve_runtime_paths, spawn_detached_update_script,
-    spawn_hub_process, terminate_stale_hub_on_port, webview_data_dir, HubProbeResult,
+    attach_hub_stdout_bridge, build_hub_auth_url, clear_pending_update_handoff,
+    consume_pending_update_script, consume_show_window_once_marker, is_local_port_available,
+    log_shell, open_logs_folder, open_url_in_browser, pick_free_local_port, probe_hub_status,
+    probe_hub_status_detailed, resolve_hub_session_token, resolve_runtime_paths,
+    spawn_detached_update_script, spawn_hub_process, terminate_stale_hub_on_port, webview_data_dir,
+    HubProbeResult, ShellWakeCommand,
 };
 #[cfg(windows)]
-use crate::win32::{apply_window_chrome, request_window_attention, set_window_dark_mode};
+use crate::win32::{
+    apply_window_chrome, request_window_attention, set_window_dark_mode, show_window_no_activate,
+};
 use crate::win32::{
     detect_system_locale, show_error_yes_no_dialog, JobObjectGuard, SingleInstanceGuard,
 };
@@ -58,6 +61,7 @@ enum UserEvent {
     ShowStartupError { title: String, detail: String },
     ResolvePickFolder { id: String, path: Option<String> },
     UnloadHiddenWebView { generation: u64 },
+    WakeWindow(ShellWakeCommand),
     Ipc(IpcMessage),
     TrayMenu(String),
     TrayClick,
@@ -168,6 +172,28 @@ impl HideUnloadScheduler {
 
 fn should_label_hide(is_window_visible: bool, is_minimized: bool) -> bool {
     is_window_visible && !is_minimized
+}
+
+fn should_apply_shell_wake(
+    cmd: &ShellWakeCommand,
+    is_window_visible: bool,
+    is_minimized: bool,
+    user_hid_window: bool,
+    dismissed_session_key: Option<&str>,
+) -> bool {
+    if !cmd.force {
+        if is_window_visible && !is_minimized {
+            return false;
+        }
+        if user_hid_window {
+            if let Some(key) = cmd.session_key.as_deref() {
+                if !key.is_empty() && dismissed_session_key == Some(key) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn should_reclaim_existing_hub(
@@ -1024,7 +1050,13 @@ fn kick_hub_bootstrap(
             let spawned_gen = {
                 let mut guard = hub_state.lock().unwrap();
                 match spawn_hub_process(&rt, port, &guard.session_token, &guard.job) {
-                    Ok(child) => {
+                    Ok(mut child) => {
+                        if let Some(stdout) = child.stdout.take() {
+                            let wake_proxy = proxy.clone();
+                            attach_hub_stdout_bridge(stdout, move |cmd| {
+                                let _ = wake_proxy.send_event(UserEvent::WakeWindow(cmd));
+                            });
+                        }
                         guard.hub_generation = guard.hub_generation.wrapping_add(1);
                         let gen = guard.hub_generation;
                         guard.child = Some(child);
@@ -1343,6 +1375,8 @@ fn main() {
 
     let mut is_window_visible = show_window_on_launch;
     let mut user_hid_window = false;
+    let mut last_wake_session_key: Option<String> = None;
+    let mut dismissed_wake_session_key: Option<String> = None;
     let mut webview_loaded_hub = false;
     let mut hub_url: Option<String> = None;
     let mut webview_crash_tracker = WebViewCrashTracker::new();
@@ -1357,6 +1391,7 @@ fn main() {
             } => {
                 // Hide to system tray with 60s grace window before unloading hidden WebView (D13)
                 user_hid_window = true;
+                dismissed_wake_session_key = last_wake_session_key.clone();
                 window.set_visible(false);
                 is_window_visible = false;
                 if webview_loaded_hub {
@@ -1388,6 +1423,7 @@ fn main() {
                 // Cancel any pending hide-unload timer and restore if awakened from tray/minimize
                 hide_unload.cancel();
                 user_hid_window = false;
+                dismissed_wake_session_key = None;
                 is_window_visible = true;
                 let loc = *locale_ref.lock().unwrap();
                 let s = ShellStrings::for_locale(loc);
@@ -1417,6 +1453,62 @@ fn main() {
                         let _ = webview.load_url("about:blank");
                         log_shell("unloaded hidden WebView after 60s grace window");
                     }
+                }
+                UserEvent::WakeWindow(cmd) => {
+                    if terminating.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Some(ref key) = cmd.session_key {
+                        if !key.is_empty() {
+                            last_wake_session_key = Some(key.clone());
+                        }
+                    }
+                    if !should_apply_shell_wake(
+                        &cmd,
+                        is_window_visible,
+                        window.is_minimized(),
+                        user_hid_window,
+                        dismissed_wake_session_key.as_deref(),
+                    ) {
+                        return;
+                    }
+                    log_shell(&format!(
+                        "shell wake window focus={} force={} reason={}",
+                        cmd.focus,
+                        cmd.force,
+                        cmd.reason.as_deref().unwrap_or("unknown")
+                    ));
+                    hide_unload.cancel();
+                    user_hid_window = false;
+                    if cmd.force || cmd.focus {
+                        dismissed_wake_session_key = None;
+                    }
+                    let loc = *locale_ref.lock().unwrap();
+                    if !webview_loaded_hub {
+                        if let Some(ref url) = hub_url {
+                            webview_loaded_hub = true;
+                            let _ = webview.load_url(url);
+                        } else {
+                            let _ = webview.load_html(&boot_html(loc));
+                        }
+                    }
+                    if cmd.focus {
+                        window.set_minimized(false);
+                        window.set_visible(true);
+                        window.set_focus();
+                        #[cfg(windows)]
+                        request_window_attention(window.hwnd());
+                    } else {
+                        #[cfg(windows)]
+                        show_window_no_activate(window.hwnd());
+                        #[cfg(not(windows))]
+                        {
+                            window.set_minimized(false);
+                            window.set_visible(true);
+                        }
+                    }
+                    is_window_visible = true;
+                    item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
                 }
                 UserEvent::HubReady {
                     url,
@@ -1540,6 +1632,7 @@ fn main() {
                     }
                     IpcMessage::Close => {
                         user_hid_window = true;
+                        dismissed_wake_session_key = last_wake_session_key.clone();
                         window.set_visible(false);
                         is_window_visible = false;
                         if webview_loaded_hub {
@@ -1656,6 +1749,7 @@ fn main() {
                 UserEvent::TrayClick => {
                     hide_unload.cancel();
                     user_hid_window = false;
+                    dismissed_wake_session_key = None;
                     let loc = *locale_ref.lock().unwrap();
                     if !webview_loaded_hub {
                         if let Some(ref url) = hub_url {
@@ -1677,6 +1771,7 @@ fn main() {
                         let s = ShellStrings::for_locale(loc);
                         if should_label_hide(is_window_visible, window.is_minimized()) {
                             user_hid_window = true;
+                            dismissed_wake_session_key = last_wake_session_key.clone();
                             window.set_visible(false);
                             is_window_visible = false;
                             if webview_loaded_hub {
@@ -1690,6 +1785,7 @@ fn main() {
                         } else {
                             hide_unload.cancel();
                             user_hid_window = false;
+                            dismissed_wake_session_key = None;
                             if !webview_loaded_hub {
                                 if let Some(ref url) = hub_url {
                                     webview_loaded_hub = true;
@@ -1719,6 +1815,7 @@ fn main() {
                         hide_unload.cancel();
                         webview_crash_tracker.reset();
                         user_hid_window = false;
+                        dismissed_wake_session_key = None;
                         let loc = *locale_ref.lock().unwrap();
                         let s = ShellStrings::for_locale(loc);
                         let (loaded, port, token) = {
@@ -1778,16 +1875,17 @@ mod tests {
 
     use super::{
         boot_html, classify_main_frame_navigation, classify_new_window_request,
-        is_trusted_ipc_sender_uri, plan_hub_crash_recovery, should_label_hide,
-        should_reclaim_existing_hub, should_show_window_on_launch, startup_error_html,
-        HideUnloadScheduler, HubCrashAction, MainFrameNavPolicy, NewWindowPolicy,
-        WebViewCrashTracker, HIDE_UNLOAD_GRACE, NATIVE_BRIDGE_INIT_SCRIPT,
+        is_trusted_ipc_sender_uri, plan_hub_crash_recovery, should_apply_shell_wake,
+        should_label_hide, should_reclaim_existing_hub, should_show_window_on_launch,
+        startup_error_html, HideUnloadScheduler, HubCrashAction, MainFrameNavPolicy,
+        NewWindowPolicy, WebViewCrashTracker, HIDE_UNLOAD_GRACE, NATIVE_BRIDGE_INIT_SCRIPT,
     };
     use crate::runtime::{
         build_hub_auth_url, build_terminate_stale_hub_ps_script, classify_hub_status_probe,
-        generate_hub_session_token, parse_hub_status_probe, resolve_hub_session_token,
-        resolve_space_config_path, system32_exe, system_powershell_exe,
-        validate_pending_update_handoff, HubProbeResult, HubStatusProbe,
+        generate_hub_session_token, parse_hub_status_probe, parse_shell_wake_command,
+        resolve_hub_session_token, resolve_space_config_path, system32_exe, system_powershell_exe,
+        validate_pending_update_handoff, HubProbeResult, HubStatusProbe, ShellWakeCommand,
+        HI0_SHELL_CMD_PREFIX,
     };
 
     #[test]
@@ -2228,5 +2326,69 @@ mod tests {
             ps.to_string_lossy().ends_with("WindowsPowerShell/v1.0/powershell.exe")
                 || ps.to_string_lossy().ends_with(r"WindowsPowerShell\v1.0\powershell.exe")
         );
+    }
+
+    #[test]
+    fn parses_shell_wake_commands_and_respects_session_dismissal() {
+        let passive_line = format!(
+            "{HI0_SHELL_CMD_PREFIX}{{\"action\":\"show_window\",\"focus\":false,\"force\":false,\"reason\":\"work\",\"sessionKey\":\"sess-1\"}}\n"
+        );
+        let passive = parse_shell_wake_command(&passive_line).expect("should parse passive wake");
+        assert_eq!(
+            passive,
+            ShellWakeCommand {
+                action: "show_window".to_string(),
+                focus: false,
+                force: false,
+                reason: Some("work".to_string()),
+                session_key: Some("sess-1".to_string()),
+            }
+        );
+
+        assert!(parse_shell_wake_command("[hi0-hub] normal log line\n").is_none());
+        assert!(parse_shell_wake_command(&format!(
+            "{HI0_SHELL_CMD_PREFIX}{{\"action\":\"other\"}}"
+        ))
+        .is_none());
+        assert!(parse_shell_wake_command(&format!("{HI0_SHELL_CMD_PREFIX}not-json")).is_none());
+
+        // Passive wake: no-op when already visible & not minimized
+        assert!(!should_apply_shell_wake(&passive, true, false, false, None));
+        // Passive wake: wakes when hidden or minimized
+        assert!(should_apply_shell_wake(&passive, false, false, false, None));
+        assert!(should_apply_shell_wake(&passive, true, true, false, None));
+        // Passive wake: respects manual dismissal for the same sessionKey
+        assert!(!should_apply_shell_wake(
+            &passive,
+            false,
+            false,
+            true,
+            Some("sess-1")
+        ));
+        // Passive wake: wakes again for a different sessionKey
+        assert!(should_apply_shell_wake(
+            &passive,
+            false,
+            false,
+            true,
+            Some("sess-0")
+        ));
+
+        // Forced takeover wake overrides both visible and dismissed states
+        let forced = ShellWakeCommand {
+            action: "show_window".to_string(),
+            focus: true,
+            force: true,
+            reason: Some("takeover".to_string()),
+            session_key: Some("sess-1".to_string()),
+        };
+        assert!(should_apply_shell_wake(
+            &forced,
+            false,
+            false,
+            true,
+            Some("sess-1")
+        ));
+        assert!(should_apply_shell_wake(&forced, true, false, false, None));
     }
 }

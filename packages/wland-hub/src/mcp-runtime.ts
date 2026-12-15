@@ -22,6 +22,7 @@ import {
 } from './compact-snapshot.js';
 import type { HostBrowserRuntimeBridge } from './host-browser-routes.js';
 import type { CropRegion } from './image-codec.js';
+import type { McpAppHostProfile } from './mcp-app.js';
 import {
   isSensitiveFieldMeta,
   REDACTED_VALUE,
@@ -639,6 +640,8 @@ export function createMcpRuntime(options: {
     name?: string;
     reason?: string;
     client?: string;
+    hostProfile?: McpAppHostProfile;
+    sessionKey?: string;
   }) => Promise<HostFolderLinkApprovalResult>;
   onAgentAppLaunch?: (app: string, actor?: string) => void;
   onTakeoverRequested?: (req: { windowId: string; kind: TakeoverKind; reason: string }) => void;

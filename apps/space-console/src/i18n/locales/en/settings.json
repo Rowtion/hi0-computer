@@ -27,6 +27,14 @@
   "settings.general.resetContainer": "Reset Container Environment",
   "settings.general.resetting": "Resetting…",
   "settings.general.resetButton": "Reset Container",
+  "settings.general.browserData": "Browser Session",
+  "settings.general.clearBrowserDataButton": "Clear Data",
+  "settings.general.clearingBrowserData": "Clearing…",
+  "settings.general.browserDataCleared": "Cleared",
+  "settings.general.browserDataClearError": "Clear Failed",
+  "settings.general.clearBrowserConfirmTitle": "Clear Browser Session & Cache?",
+  "settings.general.clearBrowserConfirmWarning": "This will close the browser and erase saved cookies, logins, and site storage for this Space. Workspace files are untouched.",
+  "settings.general.clearBrowserConfirmAction": "Clear Browser Data",
   "settings.general.uninstallTitle": "Uninstall Hi0 Computer",
   "settings.general.uninstallButton": "Uninstall…",
   "settings.general.uninstallConfirmTitle": "Clean Uninstall Hi0 Computer",
@@ -141,5 +149,7 @@
   "settings.mcp.standardConfigTitle": "Standard MCP Config (JSON)",
   "settings.mcp.copyStandardConfig": "Copy JSON",
   "settings.mcp.includeToken": "Include Token",
-  "settings.mcp.tokenIncluded": "Token Included"
+  "settings.mcp.tokenIncluded": "Token Included",
+  "settings.mcp.surfaceEmbedded": "Side Pane First",
+  "settings.mcp.surfaceStandalone": "Standalone Window First"
 }

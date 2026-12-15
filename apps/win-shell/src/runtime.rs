@@ -1,11 +1,13 @@
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -596,6 +598,70 @@ pub fn resolve_runtime_paths() -> Option<ResolvedRuntime> {
     })
 }
 
+pub const HI0_SHELL_CMD_PREFIX: &str = "__HI0_SHELL_CMD__ ";
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellWakeCommand {
+    pub action: String,
+    #[serde(default)]
+    pub focus: bool,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub session_key: Option<String>,
+}
+
+pub fn parse_shell_wake_command(line: &str) -> Option<ShellWakeCommand> {
+    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+    let json_text = trimmed.strip_prefix(HI0_SHELL_CMD_PREFIX)?;
+    let cmd = serde_json::from_str::<ShellWakeCommand>(json_text).ok()?;
+    if cmd.action == "show_window" {
+        Some(cmd)
+    } else {
+        None
+    }
+}
+
+pub fn attach_hub_stdout_bridge<F>(stdout: ChildStdout, on_command: F)
+where
+    F: Fn(ShellWakeCommand) + Send + 'static,
+{
+    let logs = log_dir();
+    let _ = fs::create_dir_all(&logs);
+    let hub_log_path = logs.join("hi0-hub.log");
+    let mut log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&hub_log_path)
+        .ok();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if let Ok(line) = std::str::from_utf8(&buf) {
+                        if let Some(cmd) = parse_shell_wake_command(line) {
+                            on_command(cmd);
+                            continue;
+                        }
+                    }
+                    if let Some(ref mut f) = log_file {
+                        let _ = f.write_all(&buf);
+                        let _ = f.flush();
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
 pub fn spawn_hub_process(
     runtime: &ResolvedRuntime,
     hub_port: u16,
@@ -615,7 +681,8 @@ pub fn spawn_hub_process(
         .env("HI0_APP_VERSION", env!("CARGO_PKG_VERSION"))
         .env("HI0_SHELL_PID", std::process::id().to_string())
         .env("HI0_WIN_UPDATE_HANDOFF_FILE", pending_update_handoff_path())
-        .stdin(Stdio::piped());
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
 
     // Expose installed app directory (containing Hi0.exe + runtime/) to enable Windows in-app self-update
     if let Ok(exe_path) = env::current_exe() {
@@ -633,16 +700,13 @@ pub fn spawn_hub_process(
         cmd.env("HI0_MCP_STDIO_PATH", mcp_stdio);
     }
 
-    if let Ok(stdout_file) = OpenOptions::new()
+    if let Ok(stderr_file) = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .open(&hub_log_path)
     {
-        if let Ok(stderr_file) = stdout_file.try_clone() {
-            cmd.stdout(Stdio::from(stdout_file));
-            cmd.stderr(Stdio::from(stderr_file));
-        }
+        cmd.stderr(Stdio::from(stderr_file));
     }
 
     #[cfg(windows)]

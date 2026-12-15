@@ -29,11 +29,13 @@ import { getSdkQuickReference } from './code-mode-sdk.js';
 import { formatCompactWindows, type CompactWindowEntry } from './compact-snapshot.js';
 import { computeExternalAgentIdleYieldMs } from './control-coordinator.js';
 import type { DeclaredOutputsStore } from './declared-outputs.js';
+import type { McpAppHostProfile } from './mcp-app.js';
 import type { createMcpRuntime, HostFolderLinkApprovalResult } from './mcp-runtime.js';
 import type { NetworkEgressPolicy } from './network-egress.js';
 import { redactSecretText } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import type { ShellRunRegistry } from './shell-stream.js';
+import type { ShellWakeTrigger } from './shell-wake.js';
 import type { LinkedHostFolder, SpaceState } from './space-config.js';
 import type { OsUser, OsUserManager } from './users.js';
 
@@ -45,6 +47,7 @@ export interface McpToolCallMeta {
   userId?: string;
   token?: string;
   sessionId?: string;
+  hostProfile?: McpAppHostProfile;
   turnId?: string;
   turnTitle?: string;
   nestedCodeMode?: boolean;
@@ -82,6 +85,8 @@ export function createMcpActionRunner(deps: {
     name?: string;
     reason?: string;
     client?: string;
+    hostProfile?: McpAppHostProfile;
+    sessionKey?: string;
   }) => Promise<HostFolderLinkApprovalResult>;
   isFolderApprovalTakeoverActive: () => boolean;
   setFolderApprovalTakeoverActive: (active: boolean) => void;
@@ -112,6 +117,11 @@ export function createMcpActionRunner(deps: {
   }) => void;
   onAgentPhaseLabel?: (label: string, agentName?: string, agentColor?: string) => void;
   getLiveViewerCount?: () => number;
+  onRequestShellWindowWake?: (req: {
+    hostProfile?: McpAppHostProfile;
+    trigger: ShellWakeTrigger;
+    sessionKey?: string;
+  }) => void;
 }) {
   let actionSeq = 0;
 
@@ -180,6 +190,10 @@ export function createMcpActionRunner(deps: {
     }
     if (tool === 'workspace_files' && effectiveInput.action === 'link_host_folder') {
       effectiveInput._client = meta?.client || osUser.displayName || 'External Agent';
+      if (meta?.hostProfile) {
+        effectiveInput._hostProfile = meta.hostProfile;
+      }
+      effectiveInput._sessionKey = meta?.sessionId || osUser.id;
     }
 
     const tier = inferActionTier(tool, effectiveInput);
@@ -575,6 +589,8 @@ export function createMcpActionRunner(deps: {
                 hostPath: requestedWorkspacePath,
                 client,
                 reason: `Access host workspace via ${tool}`,
+                hostProfile: meta?.hostProfile,
+                sessionKey: meta?.sessionId || osUser.id,
               });
               if (decision.status === 'still_waiting') {
                 const snap = deps.arbiter.getSnapshot();
@@ -765,6 +781,13 @@ export function createMcpActionRunner(deps: {
               disposition: { delivery: 'not_delivered', retry: 'safe' },
             };
           } else {
+            if (!isBuiltinToolCall && !isNestedCodeMode && !meta?.trustedInternalAdmin) {
+              deps.onRequestShellWindowWake?.({
+                hostProfile: meta?.hostProfile,
+                trigger: 'work',
+                sessionKey: meta?.sessionId || osUser.id,
+              });
+            }
             const abortCtrl = new AbortController();
             deps.activeCodeModeAborts.add(abortCtrl);
             try {
@@ -879,6 +902,7 @@ export function createMcpActionRunner(deps: {
                       userId: osUser.id,
                       token: meta?.token,
                       sessionId: meta?.sessionId,
+                      hostProfile: meta?.hostProfile,
                       turnId: meta?.turnId,
                       turnTitle: meta?.turnTitle,
                       nestedCodeMode: true,
@@ -987,6 +1011,19 @@ export function createMcpActionRunner(deps: {
           }
         }
       } else {
+        if (tool === 'human_takeover' && !isBuiltinToolCall && !meta?.trustedInternalAdmin) {
+          const rawAction =
+            typeof effectiveInput.action === 'string'
+              ? effectiveInput.action.trim().toLowerCase()
+              : 'request';
+          if (rawAction !== 'wait') {
+            deps.onRequestShellWindowWake?.({
+              hostProfile: meta?.hostProfile,
+              trigger: 'takeover',
+              sessionKey: meta?.sessionId || osUser.id,
+            });
+          }
+        }
         result = await mcpRuntime.executeTool(tool, effectiveInput, {
           userId: osUser.id,
           sessionId: meta?.sessionId,

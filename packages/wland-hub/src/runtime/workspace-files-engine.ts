@@ -12,6 +12,7 @@ import {
   validateEditedFileSyntax,
   type FileEditOperation,
 } from '../file-edit.js';
+import type { McpAppHostProfile } from '../mcp-app.js';
 import { isPathEqualOrInside, realpathCanonical, trimIncompleteUtf8Tail } from '../platform.js';
 import {
   resolveHostPathMapping,
@@ -109,6 +110,8 @@ export async function executeWorkspaceFilesTool(params: {
     name?: string;
     reason?: string;
     client?: string;
+    hostProfile?: McpAppHostProfile;
+    sessionKey?: string;
   }) => Promise<{
     approved: boolean;
     status?: 'approved' | 'declined' | 'denied' | 'still_waiting';
@@ -179,11 +182,21 @@ export async function executeWorkspaceFilesTool(params: {
           'Host folder linking is not enabled in this runtime.',
         );
       }
+      const rawHostProfile = typeof input._hostProfile === 'string' ? input._hostProfile : '';
+      const hostProfile: McpAppHostProfile | undefined =
+        rawHostProfile === 'antigravity' ||
+        rawHostProfile === 'openai' ||
+        rawHostProfile === 'inline' ||
+        rawHostProfile === 'none'
+          ? rawHostProfile
+          : undefined;
       const approval = await requestHostFolderLink({
         hostPath: rel.trim(),
         name: typeof input.name === 'string' ? input.name.trim() || undefined : undefined,
         reason: typeof input.reason === 'string' ? input.reason.trim() || undefined : undefined,
         client: typeof input._client === 'string' ? input._client : undefined,
+        hostProfile,
+        sessionKey: typeof input._sessionKey === 'string' ? input._sessionKey : undefined,
       });
       if (approval.status === 'still_waiting') {
         return makeOk({

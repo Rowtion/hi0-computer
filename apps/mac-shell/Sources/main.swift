@@ -292,6 +292,16 @@ private final class RotatingFileLogger: @unchecked Sendable {
     }
 }
 
+private let hi0ShellCommandPrefix = "__HI0_SHELL_CMD__ "
+
+private struct ShellWakeCommand: Decodable {
+    let action: String
+    let focus: Bool?
+    let force: Bool?
+    let reason: String?
+    let sessionKey: String?
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     private let singleInstanceLock: SingleInstanceLock
     private let logger = RotatingFileLogger()
@@ -301,6 +311,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var webView: WKWebView!
     private var hubProcess: Process?
     private var hubStdinPipe: Pipe?
+    private var hubStdoutPipe: Pipe?
+    private var hubLogHandle: FileHandle?
+    private let hubStdoutQueue = DispatchQueue(label: "com.hi0.hub-stdout")
+    private var hubStdoutLineBuffer = Data()
+    private var lastWakeSessionKey: String?
+    private var dismissedWakeSessionKey: String?
     private var statusItem: NSStatusItem?
     private var statusToggleWindowItem: NSMenuItem?
     private var statusRuntimeItem: NSMenuItem?
@@ -578,6 +594,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             try? pipe.fileHandleForWriting.close()
             hubStdinPipe = nil
         }
+        cleanupHubStdoutBridge()
         if let proc = hubProcess, proc.isRunning {
             let pid = proc.processIdentifier
             proc.terminate()
@@ -1175,6 +1192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func showMainWindow() {
         cancelPendingHideUnload()
         userHidWindow = false
+        dismissedWakeSessionKey = nil
         let wasAccessory = NSApp.activationPolicy() != .regular
         if wasAccessory {
             NSApp.setActivationPolicy(.regular)
@@ -1193,6 +1211,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
         refreshStatusMenuTitles()
+    }
+
+    private func handleShellWakeWindow(
+        focus: Bool,
+        force: Bool,
+        sessionKey: String?,
+        reason: String?
+    ) {
+        guard !isTerminating else { return }
+        if let key = sessionKey, !key.isEmpty {
+            lastWakeSessionKey = key
+        }
+        if !force {
+            if window.isVisible && !window.isMiniaturized {
+                return
+            }
+            if userHidWindow,
+               let key = sessionKey,
+               !key.isEmpty,
+               dismissedWakeSessionKey == key {
+                return
+            }
+        }
+        logShell("shell wake window focus=\(focus) force=\(force) reason=\(reason ?? "unknown")")
+        if focus || force {
+            dismissedWakeSessionKey = nil
+            showMainWindow()
+            if focus {
+                NSApp.requestUserAttention(.informationalRequest)
+            }
+            return
+        }
+        // Passive wake for standalone-first clients: reveal Hi0 without stealing keyboard focus
+        cancelPendingHideUnload()
+        userHidWindow = false
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        loadHubIntoWindowIfNeeded()
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
+        window.orderFrontRegardless()
+        refreshStatusMenuTitles()
+    }
+
+    private func cleanupHubStdoutBridge() {
+        if let outPipe = hubStdoutPipe {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            try? outPipe.fileHandleForReading.close()
+            hubStdoutPipe = nil
+        }
+        hubStdoutQueue.sync {
+            if !hubStdoutLineBuffer.isEmpty, let handle = hubLogHandle {
+                try? handle.write(contentsOf: hubStdoutLineBuffer)
+            }
+            hubStdoutLineBuffer.removeAll(keepingCapacity: false)
+            if let handle = hubLogHandle {
+                try? handle.close()
+                hubLogHandle = nil
+            }
+        }
+    }
+
+    private func processHubStdoutLine(_ lineData: Data, logHandle: FileHandle?) {
+        if let line = String(data: lineData, encoding: .utf8) {
+            let trimmed = line.hasSuffix("\r") ? String(line.dropLast()) : line
+            if trimmed.hasPrefix(hi0ShellCommandPrefix) {
+                let jsonText = String(trimmed.dropFirst(hi0ShellCommandPrefix.count))
+                if let jsonData = jsonText.data(using: .utf8),
+                   let cmd = try? JSONDecoder().decode(ShellWakeCommand.self, from: jsonData),
+                   cmd.action == "show_window" {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.handleShellWakeWindow(
+                            focus: cmd.focus ?? false,
+                            force: cmd.force ?? false,
+                            sessionKey: cmd.sessionKey,
+                            reason: cmd.reason
+                        )
+                    }
+                    return
+                }
+            }
+        }
+        if let logHandle {
+            var out = lineData
+            out.append(0x0A)
+            try? logHandle.write(contentsOf: out)
+        }
     }
 
     @objc private func toggleMainWindow() {
@@ -1253,6 +1360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc private func hideMainWindow() {
         userHidWindow = true
+        dismissedWakeSessionKey = lastWakeSessionKey
         cancelPendingHideUnload()
         window.orderOut(nil)
         // D13: Keep hidden WebView warm for a 60s grace window so quick menu-bar toggles never flash
@@ -1840,14 +1948,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         proc.standardInput = stdinPipe
         hubStdinPipe = stdinPipe
 
+        cleanupHubStdoutBridge()
         let logDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/Hi0")
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
         let logFile = logDir.appendingPathComponent("hi0-hub.log")
         FileManager.default.createFile(atPath: logFile.path, contents: nil)
-        if let handle = try? FileHandle(forWritingTo: logFile) {
-            proc.standardOutput = handle
-            proc.standardError = handle
+        let logHandle = try? FileHandle(forWritingTo: logFile)
+        hubLogHandle = logHandle
+        if let logHandle {
+            proc.standardError = logHandle
+        }
+        let stdoutPipe = Pipe()
+        proc.standardOutput = stdoutPipe
+        hubStdoutPipe = stdoutPipe
+        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                self?.hubStdoutQueue.async { [weak self] in
+                    guard let self else { return }
+                    if !self.hubStdoutLineBuffer.isEmpty {
+                        let tail = self.hubStdoutLineBuffer
+                        self.hubStdoutLineBuffer.removeAll(keepingCapacity: false)
+                        self.processHubStdoutLine(tail, logHandle: self.hubLogHandle)
+                    }
+                }
+                return
+            }
+            self?.hubStdoutQueue.async { [weak self] in
+                guard let self else { return }
+                self.hubStdoutLineBuffer.append(chunk)
+                while let nlIndex = self.hubStdoutLineBuffer.firstIndex(of: 0x0A) {
+                    let lineData = Data(self.hubStdoutLineBuffer[..<nlIndex])
+                    self.hubStdoutLineBuffer.removeSubrange(...nlIndex)
+                    self.processHubStdoutLine(lineData, logHandle: self.hubLogHandle)
+                }
+            }
         }
 
         proc.terminationHandler = { [weak self] terminated in

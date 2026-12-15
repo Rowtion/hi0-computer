@@ -1166,6 +1166,13 @@ export async function launchHostBrowser(options: LaunchHostBrowserOptions): Prom
   }
 
   mkdirSync(options.profileDir, { recursive: true, mode: 0o700 });
+  if (platform !== 'win32') {
+    try {
+      chmodSync(options.profileDir, 0o700);
+    } catch {
+      // Best-effort owner-only profile permissions
+    }
+  }
   const reapRes = await reapOrphanedHostBrowser(options.profileDir, { platform });
   const startupTimeoutMs = Math.max(2_000, Math.min(60_000, options.startupTimeoutMs ?? 15_000));
 

@@ -711,6 +711,11 @@ export function McpSettingsSection({
                       ? t('settings.mcp.status.notConnected')
                       : t('settings.mcp.status.notInstalled')}
                 </Badge>
+                <Badge size="sm" tone="neutral">
+                  {meta.surfaceMode === 'embedded'
+                    ? t('settings.mcp.surfaceEmbedded')
+                    : t('settings.mcp.surfaceStandalone')}
+                </Badge>
                 {isConnected && client ? (
                   <Badge size="sm" tone="neutral">
                     {client.transport.toUpperCase()}

@@ -17,6 +17,7 @@ import {
   ShieldCheck,
   Sun,
   SunMoon,
+  Trash2,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -223,6 +224,9 @@ export function SettingsModal({
   const [search, setSearch] = useState('');
   const [savingLang, setSavingLang] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [clearBrowserConfirmOpen, setClearBrowserConfirmOpen] = useState(false);
+  const [clearingBrowserData, setClearingBrowserData] = useState(false);
+  const [browserClearStatus, setBrowserClearStatus] = useState<'idle' | 'done' | 'error'>('idle');
   const [updateInfo, setUpdateInfo] = useState<Hi0UpdateInfo | null>(initialUpdateInfo);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const reducedMotion = useReducedMotion() ?? false;
@@ -275,6 +279,8 @@ export function SettingsModal({
   useEffect(() => {
     if (!open) {
       setResetConfirmOpen(false);
+      setClearBrowserConfirmOpen(false);
+      setBrowserClearStatus('idle');
       return;
     }
     previousFocusRef.current =
@@ -371,6 +377,26 @@ export function SettingsModal({
       }).catch(() => undefined);
     } finally {
       setSavingLang(false);
+    }
+  };
+
+  const handleClearBrowserData = async () => {
+    setClearingBrowserData(true);
+    setBrowserClearStatus('idle');
+    try {
+      const res = await hubFetch('/api/browser/clear-data', { method: 'POST' });
+      const data = (await res.json().catch(() => ({ ok: false }))) as { ok?: boolean };
+      if (!res.ok || !data.ok) {
+        setBrowserClearStatus('error');
+        return;
+      }
+      setClearBrowserConfirmOpen(false);
+      setBrowserClearStatus('done');
+      window.setTimeout(() => setBrowserClearStatus('idle'), 2600);
+    } catch {
+      setBrowserClearStatus('error');
+    } finally {
+      setClearingBrowserData(false);
     }
   };
 
@@ -761,6 +787,100 @@ export function SettingsModal({
                     </div>
 
                     <div className="hi0-macset__group">
+                      <div className="hi0-macset__row">
+                        <span className="hi0-macset__row-title">
+                          {t('settings.general.browserData')}
+                        </span>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={clearingBrowserData || resetting}
+                          onClick={() => {
+                            setBrowserClearStatus('idle');
+                            setClearBrowserConfirmOpen((prev) => !prev);
+                          }}
+                        >
+                          {browserClearStatus === 'done' ? (
+                            <Check size={13} aria-hidden="true" />
+                          ) : (
+                            <Trash2 size={13} aria-hidden="true" />
+                          )}
+                          <span>
+                            {clearingBrowserData
+                              ? t('settings.general.clearingBrowserData')
+                              : browserClearStatus === 'done'
+                                ? t('settings.general.browserDataCleared')
+                                : browserClearStatus === 'error'
+                                  ? t('settings.general.browserDataClearError')
+                                  : t('settings.general.clearBrowserDataButton')}
+                          </span>
+                        </Button>
+                      </div>
+
+                      <AnimatePresence initial={false}>
+                        {clearBrowserConfirmOpen ? (
+                          <motion.div
+                            key="inline-clear-browser-confirm"
+                            className="hi0-macset__inline-confirm-wrap"
+                            role="alertdialog"
+                            aria-labelledby="hi0-clear-browser-confirm-title"
+                            aria-describedby="hi0-clear-browser-confirm-desc"
+                            initial={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
+                            animate={reducedMotion ? { opacity: 1 } : { height: 'auto', opacity: 1 }}
+                            exit={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
+                            transition={
+                              reducedMotion
+                                ? { duration: 0.1 }
+                                : {
+                                    height: { type: 'spring', stiffness: 380, damping: 34, mass: 0.8 },
+                                    opacity: { duration: 0.16, ease: [0.16, 1, 0.3, 1] },
+                                  }
+                            }
+                          >
+                            <div className="hi0-macset__inline-confirm">
+                              <div className="hi0-macset__inline-confirm-head">
+                                <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
+                                  <AlertTriangle size={15} />
+                                </span>
+                                <div className="hi0-macset__inline-confirm-copy">
+                                  <strong
+                                    id="hi0-clear-browser-confirm-title"
+                                    className="hi0-macset__inline-confirm-title"
+                                  >
+                                    {t('settings.general.clearBrowserConfirmTitle')}
+                                  </strong>
+                                  <p
+                                    id="hi0-clear-browser-confirm-desc"
+                                    className="hi0-macset__inline-confirm-desc"
+                                  >
+                                    {t('settings.general.clearBrowserConfirmWarning')}
+                                  </p>
+                                </div>
+                              </div>
+                              <div className="hi0-macset__inline-confirm-actions">
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  disabled={clearingBrowserData}
+                                  onClick={() => setClearBrowserConfirmOpen(false)}
+                                >
+                                  {t('common.cancel')}
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="danger"
+                                  loading={clearingBrowserData}
+                                  onClick={() => void handleClearBrowserData()}
+                                >
+                                  <Trash2 size={13} aria-hidden="true" />
+                                  <span>{t('settings.general.clearBrowserConfirmAction')}</span>
+                                </Button>
+                              </div>
+                            </div>
+                          </motion.div>
+                        ) : null}
+                      </AnimatePresence>
+
                       <div className="hi0-macset__row">
                         <span className="hi0-macset__row-title">
                           {t('settings.general.resetContainer')}

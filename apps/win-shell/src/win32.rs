@@ -34,7 +34,7 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, FlashWindowEx, GetForegroundWindow, MessageBoxW, SetForegroundWindow,
         ShowWindow, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY, IDYES, MB_ICONERROR, MB_YESNO,
-        SW_RESTORE,
+        SW_RESTORE, SW_SHOWNOACTIVATE,
     };
 
     fn to_wide_null(s: &str) -> Vec<u16> {
@@ -155,6 +155,16 @@ mod imp {
         }
     }
 
+    pub fn show_window_no_activate(hwnd: isize) {
+        unsafe {
+            let hwnd_ptr = hwnd as HWND;
+            if hwnd_ptr.is_null() {
+                return;
+            }
+            ShowWindow(hwnd_ptr, SW_SHOWNOACTIVATE);
+        }
+    }
+
     pub fn request_window_attention(hwnd: isize) {
         unsafe {
             let hwnd_ptr = hwnd as HWND;
@@ -237,6 +247,9 @@ mod imp {
     pub fn apply_window_chrome(_hwnd: isize, _is_dark: bool) {}
 
     #[allow(dead_code)]
+    pub fn show_window_no_activate(_hwnd: isize) {}
+
+    #[allow(dead_code)]
     pub fn request_window_attention(_hwnd: isize) {}
 
     pub fn fill_random_bytes(buf: &mut [u8]) -> bool {
@@ -258,7 +271,8 @@ mod imp {
 #[allow(unused_imports)]
 pub use imp::{
     apply_window_chrome, detect_system_locale, fill_random_bytes, request_window_attention,
-    set_window_dark_mode, show_error_yes_no_dialog, JobObjectGuard, SingleInstanceGuard,
+    set_window_dark_mode, show_error_yes_no_dialog, show_window_no_activate, JobObjectGuard,
+    SingleInstanceGuard,
 };
 
 pub fn assign_child_to_job(job: &Option<JobObjectGuard>, child: &Child) {

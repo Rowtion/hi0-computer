@@ -27,6 +27,14 @@
   "settings.general.resetContainer": "重置容器环境",
   "settings.general.resetting": "重置中…",
   "settings.general.resetButton": "重置容器",
+  "settings.general.browserData": "浏览器登录态",
+  "settings.general.clearBrowserDataButton": "清除数据",
+  "settings.general.clearingBrowserData": "清除中…",
+  "settings.general.browserDataCleared": "已清除",
+  "settings.general.browserDataClearError": "清除失败",
+  "settings.general.clearBrowserConfirmTitle": "确定要清除浏览器登录态与缓存？",
+  "settings.general.clearBrowserConfirmWarning": "此操作将关闭当前浏览器并清空本工作空间的 Cookie、登录会话与站点缓存，不影响工作区文件。",
+  "settings.general.clearBrowserConfirmAction": "确认清除",
   "settings.general.uninstallTitle": "卸载 Hi0 Computer",
   "settings.general.uninstallButton": "卸载…",
   "settings.general.uninstallConfirmTitle": "彻底卸载 Hi0 Computer",
@@ -141,5 +149,7 @@
   "settings.mcp.standardConfigTitle": "标准 MCP 配置 (JSON)",
   "settings.mcp.copyStandardConfig": "复制 JSON",
   "settings.mcp.includeToken": "附带令牌",
-  "settings.mcp.tokenIncluded": "已附带令牌"
+  "settings.mcp.tokenIncluded": "已附带令牌",
+  "settings.mcp.surfaceEmbedded": "侧边栏优先",
+  "settings.mcp.surfaceStandalone": "独立窗口优先"
 }
