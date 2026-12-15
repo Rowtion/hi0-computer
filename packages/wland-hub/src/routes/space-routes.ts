@@ -422,7 +422,7 @@ export function createSpaceRouteHandler(deps: {
               if (hadFolderWaiters && !hadHandbackWaiters) {
                 deps.arbiter.handback(clientId, { clearClipboard: false });
               } else {
-                deps.arbiter.takeover(clientId, { locked: false });
+                deps.arbiter.takeover(clientId, { locked: false, idleYield: true, bumpEpoch: true });
               }
               deps.broadcastControlEvent(deps.makeStateEvent());
             }
@@ -468,7 +468,7 @@ export function createSpaceRouteHandler(deps: {
               `Host folder "${pending.request.name}" approved and mounted.`,
             );
           } else if (snap.state === 'AWAITING_HUMAN') {
-            deps.arbiter.takeover(clientId, { locked: false });
+            deps.arbiter.takeover(clientId, { locked: false, idleYield: true, bumpEpoch: true });
             deps.broadcastControlEvent(deps.makeStateEvent());
           }
         }

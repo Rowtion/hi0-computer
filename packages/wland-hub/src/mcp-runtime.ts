@@ -1761,7 +1761,7 @@ export function createMcpRuntime(options: {
       const rawTimeoutSec =
         typeof input.timeoutSeconds === 'number' && Number.isFinite(input.timeoutSeconds)
           ? input.timeoutSeconds
-          : 45;
+          : 180;
       const timeoutMs = Math.max(50, Math.min(300_000, Math.round(rawTimeoutSec * 1000)));
 
       if (action === 'wait') {

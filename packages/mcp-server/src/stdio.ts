@@ -44,6 +44,29 @@ function buildStdioAuthHeaders(base: Record<string, string> = {}): Record<string
   return base;
 }
 
+const HUMAN_TAKEOVER_MAX_TIMEOUT_MS = 300_000;
+
+export function computeStdioFetchTimeoutMs(
+  toolName: string,
+  args: Record<string, unknown>,
+): number {
+  const fromMs =
+    typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) && args.timeoutMs > 0
+      ? args.timeoutMs
+      : 0;
+  const fromSec =
+    typeof args.timeoutSeconds === 'number' &&
+    Number.isFinite(args.timeoutSeconds) &&
+    args.timeoutSeconds > 0
+      ? Math.round(args.timeoutSeconds * 1000)
+      : 0;
+  const defaultWaitMs = toolName === 'human_takeover' ? 180_000 : 0;
+  const requestedTimeout = Math.max(fromMs, fromSec, defaultWaitMs);
+  const maxAllowed =
+    Math.max(CODE_MODE_MAX_TIMEOUT_MS, HUMAN_TAKEOVER_MAX_TIMEOUT_MS) + 60_000;
+  return Math.max(90_000, Math.min(Math.max(requestedTimeout + 30_000, 90_000), maxAllowed));
+}
+
 async function handleToolCall(
   hubUrl: string,
   params: Record<string, unknown> | undefined,
@@ -65,12 +88,7 @@ async function handleToolCall(
     };
   }
 
-  const requestedTimeout =
-    typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) ? args.timeoutMs : 0;
-  const fetchTimeoutMs = Math.max(
-    90_000,
-    Math.min(Math.max(requestedTimeout + 30_000, 90_000), CODE_MODE_MAX_TIMEOUT_MS + 60_000),
-  );
+  const fetchTimeoutMs = computeStdioFetchTimeoutMs(name, args);
 
   try {
     const headers = buildStdioAuthHeaders({

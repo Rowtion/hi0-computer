@@ -526,3 +526,12 @@ test('P0-7: stdio dispatches ping and tools/list out-of-band without deadlocking
     rmSync(wsDir, { recursive: true, force: true });
   }
 });
+
+test('computeStdioFetchTimeoutMs honors human_takeover timeoutSeconds up to 300s without premature 90s abort', async () => {
+  const { computeStdioFetchTimeoutMs } = await import('../src/stdio.js');
+  assert.equal(computeStdioFetchTimeoutMs('human_takeover', {}), 210_000);
+  assert.equal(computeStdioFetchTimeoutMs('human_takeover', { timeoutSeconds: 120 }), 210_000);
+  assert.equal(computeStdioFetchTimeoutMs('human_takeover', { timeoutSeconds: 240 }), 270_000);
+  assert.equal(computeStdioFetchTimeoutMs('human_takeover', { timeoutSeconds: 300 }), 330_000);
+  assert.equal(computeStdioFetchTimeoutMs('hi0_execute', { timeoutMs: 120_000 }), 150_000);
+});

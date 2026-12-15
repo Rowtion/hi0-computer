@@ -3290,7 +3290,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         } else {
           const clipboardCleared = await wipeGuestClipboard();
           if (snap.state === 'AWAITING_HUMAN' || (snap.state === 'HUMAN_TAKEOVER' && snap.locked)) {
-            arbiter.takeover(clientId, { locked: false });
+            arbiter.takeover(clientId, { locked: false, idleYield: true, bumpEpoch: true });
             broadcastControlEvent(makeStateEvent());
           }
           sendJson(res, 200, {

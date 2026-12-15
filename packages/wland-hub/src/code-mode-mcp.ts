@@ -148,7 +148,7 @@ export const CODE_MODE_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] 
         },
         timeoutSeconds: {
           type: 'number',
-          description: 'Maximum seconds to wait for human handback (default 45, max 300).',
+          description: 'Maximum seconds to wait for human handback (default 180, max 300).',
         },
         declare: CODE_MODE_DECLARE_SCHEMA,
       },

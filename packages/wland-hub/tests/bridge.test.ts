@@ -347,6 +347,8 @@ test(
       assert.equal(extResumeBody.mode, 'external_ready');
       assert.equal(hub.arbiter.getSnapshot().state, 'HUMAN_TAKEOVER');
       assert.equal(hub.arbiter.getSnapshot().locked, false);
+      assert.equal(hub.arbiter.getSnapshot().idleYielded, true, 'external_ready handback must set idleYielded so next agent GUI tool resumes cleanly');
+      assert.equal(hub.arbiter.guardMcpTool('hi0_screenshot'), null);
       assert.ok(controlStates.includes('AGENT_CONTROL'));
     } finally {
       controlWs.close();

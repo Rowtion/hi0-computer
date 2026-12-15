@@ -326,7 +326,19 @@ await runCheck('Isolated Hub runtime contract (port: 0)', async () => {
     assert.equal(hub.arbiter.getSnapshot().state, 'AGENT_CONTROL');
     assert.equal(hub.arbiter.getSnapshot().epoch, epochBefore + 1);
 
-    return 'previewOrigin + Origin:null + PDF embed + zero orphan session + PAUSED/resume verified';
+    // Human takeover -> external_ready handoff resume sets idleYielded=true and allows next agent GUI tool
+    hub.arbiter.requestHumanTakeover({ windowId: 'chromium', kind: 'review', reason: 'QA takeover' });
+    assert.equal(hub.arbiter.getSnapshot().state, 'AWAITING_HUMAN');
+    const handoffRes = await fetch(`${hub.url}/api/agent/handoff/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ mode: 'external_ready' }),
+    });
+    assert.equal(handoffRes.status, 200);
+    assert.equal(hub.arbiter.getSnapshot().idleYielded, true);
+    assert.equal(hub.arbiter.guardMcpTool('hi0_screenshot'), null);
+
+    return 'previewOrigin + Origin:null + PDF embed + zero orphan session + PAUSED/resume + handoff resume verified';
   } finally {
     await hub.close();
     rmSync(tmpRoot, { recursive: true, force: true });
