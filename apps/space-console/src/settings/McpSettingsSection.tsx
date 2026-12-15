@@ -489,13 +489,16 @@ export function McpSettingsSection({
     }
 
     const activeCustomToken = revealedToken?.userId === user.id ? revealedToken.token : null;
-    const activeCustomPrompt = buildCustomAgentConnectPrompt({
-      token: activeCustomToken,
-      includeToken: Boolean(activeCustomToken),
-      locale,
-    });
     const isCustomConnected = Boolean(user.enabled && user.lastSeenAt);
     const isCustomAwaiting = Boolean(user.enabled && !user.lastSeenAt);
+    const showConnectPrompt = !user.lastSeenAt;
+    const activeCustomPrompt = showConnectPrompt
+      ? buildCustomAgentConnectPrompt({
+          token: activeCustomToken,
+          includeToken: Boolean(activeCustomToken),
+          locale,
+        })
+      : '';
 
     return (
       <div className="hi0-pref-stack">
@@ -548,51 +551,53 @@ export function McpSettingsSection({
           </div>
         </div>
 
-        <div className="hi0-macset__group">
-          <div className="hi0-mcp-prompt-box">
-            <div className="hi0-mcp-prompt-box__head">
-              <span className="hi0-mcp-prompt-box__label">{t('drawer.connect.customTitle')}</span>
-              {activeCustomToken ? (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => copyPromptForUser(user.id, activeCustomToken)}
-                >
-                  {copiedPromptUser === user.id ? (
-                    <Check size={12} aria-hidden="true" />
-                  ) : (
-                    <Copy size={12} aria-hidden="true" />
-                  )}
-                  <span>
-                    {copiedPromptUser === user.id
-                      ? t('common.copied')
-                      : t('drawer.connect.customCopyJson')}
-                  </span>
-                </Button>
-              ) : (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  loading={busyUserId === user.id}
-                  onClick={() => void handleGenerateAndCopyPrompt(user.id)}
-                >
-                  <RotateCw size={12} aria-hidden="true" />
-                  <span>{t('drawer.connect.customRegenerate')}</span>
-                </Button>
-              )}
+        {showConnectPrompt ? (
+          <div className="hi0-macset__group">
+            <div className="hi0-mcp-prompt-box">
+              <div className="hi0-mcp-prompt-box__head">
+                <span className="hi0-mcp-prompt-box__label">{t('drawer.connect.customTitle')}</span>
+                {activeCustomToken ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => copyPromptForUser(user.id, activeCustomToken)}
+                  >
+                    {copiedPromptUser === user.id ? (
+                      <Check size={12} aria-hidden="true" />
+                    ) : (
+                      <Copy size={12} aria-hidden="true" />
+                    )}
+                    <span>
+                      {copiedPromptUser === user.id
+                        ? t('common.copied')
+                        : t('drawer.connect.customCopyJson')}
+                    </span>
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    loading={busyUserId === user.id}
+                    onClick={() => void handleGenerateAndCopyPrompt(user.id)}
+                  >
+                    <RotateCw size={12} aria-hidden="true" />
+                    <span>{t('drawer.connect.customRegenerate')}</span>
+                  </Button>
+                )}
+              </div>
+              <pre
+                className="hi0-mcp-prompt-box__pre"
+                onCopy={() => {
+                  if (ephemeralCustomRef.current?.userId === user.id) {
+                    ephemeralCustomRef.current.copied = true;
+                  }
+                }}
+              >
+                {activeCustomPrompt}
+              </pre>
             </div>
-            <pre
-              className="hi0-mcp-prompt-box__pre"
-              onCopy={() => {
-                if (ephemeralCustomRef.current?.userId === user.id) {
-                  ephemeralCustomRef.current.copied = true;
-                }
-              }}
-            >
-              {activeCustomPrompt}
-            </pre>
           </div>
-        </div>
+        ) : null}
 
         {renderUserAccessCard(user, true)}
       </div>

@@ -315,48 +315,52 @@ export function DynamicIslandConnectView({
                   </>
                 )}
               </span>
-              {customToken ? (
-                <button
-                  type="button"
-                  className="hi0-di-custom__copy"
-                  onClick={handleCopySnippet}
-                >
-                  {copiedJson ? (
-                    <Check size={11} aria-hidden="true" />
-                  ) : (
-                    <Copy size={11} aria-hidden="true" />
-                  )}
-                  <span>{copiedJson ? t('common.copied') : t('drawer.connect.customCopyJson')}</span>
-                </button>
-              ) : activeCustomUserId ? (
-                <button
-                  type="button"
-                  className="hi0-di-custom__copy"
-                  disabled={creatingCustom}
-                  onClick={() => void handleRegenerateCustomToken(activeCustomUserId)}
-                >
-                  {creatingCustom ? (
-                    <LoaderCircle size={11} className="hi0-di-spin-icon" aria-hidden="true" />
-                  ) : (
-                    <RotateCw size={11} aria-hidden="true" />
-                  )}
-                  <span>{t('drawer.connect.customRegenerate')}</span>
-                </button>
+              {!customHandshakeConnected ? (
+                customToken ? (
+                  <button
+                    type="button"
+                    className="hi0-di-custom__copy"
+                    onClick={handleCopySnippet}
+                  >
+                    {copiedJson ? (
+                      <Check size={11} aria-hidden="true" />
+                    ) : (
+                      <Copy size={11} aria-hidden="true" />
+                    )}
+                    <span>{copiedJson ? t('common.copied') : t('drawer.connect.customCopyJson')}</span>
+                  </button>
+                ) : activeCustomUserId ? (
+                  <button
+                    type="button"
+                    className="hi0-di-custom__copy"
+                    disabled={creatingCustom}
+                    onClick={() => void handleRegenerateCustomToken(activeCustomUserId)}
+                  >
+                    {creatingCustom ? (
+                      <LoaderCircle size={11} className="hi0-di-spin-icon" aria-hidden="true" />
+                    ) : (
+                      <RotateCw size={11} aria-hidden="true" />
+                    )}
+                    <span>{t('drawer.connect.customRegenerate')}</span>
+                  </button>
+                ) : null
               ) : null}
             </div>
-            <pre
-              className="hi0-di-custom__prompt"
-              onCopy={() => {
-                if (
-                  ephemeralCustomRef.current &&
-                  ephemeralCustomRef.current.userId === activeCustomUserId
-                ) {
-                  ephemeralCustomRef.current.copied = true;
-                }
-              }}
-            >
-              {customSnippet}
-            </pre>
+            {!customHandshakeConnected ? (
+              <pre
+                className="hi0-di-custom__prompt"
+                onCopy={() => {
+                  if (
+                    ephemeralCustomRef.current &&
+                    ephemeralCustomRef.current.userId === activeCustomUserId
+                  ) {
+                    ephemeralCustomRef.current.copied = true;
+                  }
+                }}
+              >
+                {customSnippet}
+              </pre>
+            ) : null}
           </div>
         ) : creatingCustom ? (
           <div className="hi0-di-custom__code">

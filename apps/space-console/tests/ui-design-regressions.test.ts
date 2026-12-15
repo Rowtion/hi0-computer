@@ -847,3 +847,18 @@ test('Window layout capsule floating bar (.hi0-capsule-island / .hi0-win-pill) i
   }
   assert.doesNotMatch(browserWinSrc, /onOpenCapsule/, 'Hi0BrowserWindow must not expose clickable capsule trigger');
 });
+
+test('Connected custom agents hide onboarding connect prompt box in Settings and Dynamic Island', () => {
+  const mcpSrc = readFileSync(resolve(consoleRoot, 'src/settings/McpSettingsSection.tsx'), 'utf8');
+  assert.match(mcpSrc, /const showConnectPrompt = !user\.lastSeenAt;/);
+  assert.match(mcpSrc, /\{showConnectPrompt \? \(\s*<div className="hi0-macset__group">\s*<div className="hi0-mcp-prompt-box">/);
+
+  const connectViewSrc = readFileSync(
+    resolve(consoleRoot, 'src/agent-island/DynamicIslandConnectView.tsx'),
+    'utf8',
+  );
+  assert.match(
+    connectViewSrc,
+    /\{!customHandshakeConnected \? \(\s*<pre\s+className="hi0-di-custom__prompt"/,
+  );
+});
