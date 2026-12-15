@@ -63,6 +63,9 @@ type Mode = 'suggestions' | 'results' | 'empty';
 const enter = [...motionTokens.ease.enter] as [number, number, number, number];
 const standard = [...motionTokens.ease.standard] as [number, number, number, number];
 const FALLBACK_SIZE = 36;
+const ES_OPEN_SPRING = { type: 'spring' as const, visualDuration: 0.24, bounce: 0.08 };
+const ES_CLOSE_SPRING = { type: 'spring' as const, visualDuration: 0.18, bounce: 0 };
+const ES_PANEL_SPRING = { type: 'spring' as const, visualDuration: 0.2, bounce: 0 };
 
 /** Title starts beat word starts, which beat matches inside a word, which beat keyword and meta matches. Ties keep the original order. */
 function rank(items: ExpandingSearchItem[], query: string, limit: number) {
@@ -133,17 +136,32 @@ function Panel({
   const panelRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const height = useMotionValue(0);
+  const lastGoalRef = useRef(-1);
+  const animRef = useRef<ReturnType<typeof animate> | null>(null);
+
   useLayoutEffect(() => {
     const panel = panelRef.current;
     const body = bodyRef.current;
-    if (!panel || !body || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(() => {
+    if (!panel || !body) return;
+    const syncHeight = () => {
       const next = body.offsetHeight + panel.offsetHeight - panel.clientHeight;
-      if (reduced) height.jump(next);
-      else animate(height, next, motionTokens.spring.smooth);
-    });
+      if (next === lastGoalRef.current) return;
+      lastGoalRef.current = next;
+      animRef.current?.stop();
+      if (reduced) {
+        height.jump(next);
+      } else {
+        animRef.current = animate(height, next, ES_PANEL_SPRING);
+      }
+    };
+    syncHeight();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(syncHeight);
     observer.observe(body);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      animRef.current?.stop();
+    };
   }, [height, reduced]);
   // Reduced motion skips the unfold: the panel is its content's height from the first frame and only fades.
   return (
@@ -154,11 +172,11 @@ function Panel({
       initial={{ opacity: 0 }}
       animate={{
         opacity: 1,
-        transition: { duration: reduced ? 0.15 : motionTokens.duration.fast, ease: enter },
+        transition: { duration: reduced ? 0.12 : 0.12, ease: enter },
       }}
       exit={{
         opacity: 0,
-        transition: { duration: reduced ? 0.1 : motionTokens.duration.instant, ease: standard },
+        transition: { duration: reduced ? 0.08 : 0.09, ease: standard },
       }}
     >
       <div ref={bodyRef} className={styles.body}>
@@ -259,8 +277,8 @@ function Listbox({
               animate={{ opacity: 1 }}
               exit={{ opacity: 0, transition: { duration: motionTokens.duration.instant } }}
               transition={{
-                opacity: { duration: motionTokens.duration.fast, ease: enter },
-                layout: motionTokens.spring.smooth,
+                opacity: { duration: 0.1, ease: enter },
+                layout: ES_PANEL_SPRING,
               }}
             >
               {group.name && (
@@ -286,8 +304,8 @@ function Listbox({
                       animate={{ opacity: 1 }}
                       exit={{ opacity: 0, transition: { duration: motionTokens.duration.instant } }}
                       transition={{
-                        opacity: { duration: motionTokens.duration.fast, ease: enter },
-                        layout: motionTokens.spring.smooth,
+                        opacity: { duration: 0.1, ease: enter },
+                        layout: ES_PANEL_SPRING,
                       }}
                       onPointerMove={() => {
                         if (!active) {
@@ -383,7 +401,7 @@ export function ExpandingSearch({
       size.current = { collapsed, expanded: full };
       root.style.setProperty('--es-width', `${full}px`);
       const goal = open.current ? full : collapsed;
-      if (width.isAnimating()) animate(width, goal, motionTokens.spring.morph);
+      if (width.isAnimating()) animate(width, goal, ES_OPEN_SPRING);
       else width.jump(goal);
       syncShape(width.get());
     };
@@ -394,11 +412,11 @@ export function ExpandingSearch({
     return () => observer.disconnect();
   }, [expandedWidth, width, syncShape]);
 
-  // Opening grows on the morph spring with a hint of overshoot; folding back settles without one, so the circle never dips below its own size.
+  // Opening grows on a snappy spring; folding back settles cleanly without overshoot.
   const morphTo = useCallback(
     (goal: number) => {
       if (reduced) width.jump(goal);
-      else animate(width, goal, goal >= width.get() ? motionTokens.spring.morph : motionTokens.spring.smooth);
+      else animate(width, goal, goal >= width.get() ? ES_OPEN_SPRING : ES_CLOSE_SPRING);
     },
     [reduced, width],
   );
@@ -556,8 +574,8 @@ export function ExpandingSearch({
           animate={{ opacity: expanded ? 1 : 0 }}
           transition={
             expanded
-              ? { duration: reduced ? 0.15 : 0.2, ease: enter, delay: reduced ? 0 : 0.08 }
-              : { duration: reduced ? 0.1 : 0.08, ease: standard }
+              ? { duration: reduced ? 0.1 : 0.14, ease: enter, delay: reduced ? 0 : 0.04 }
+              : { duration: reduced ? 0.08 : 0.07, ease: standard }
           }
           onChange={(event) => {
             const next = event.target.value;
@@ -630,7 +648,7 @@ export function ExpandingSearch({
                   transition: { duration: motionTokens.duration.instant, ease: standard },
                 }}
                 transition={{
-                  duration: reduced ? 0.15 : motionTokens.duration.fast,
+                  duration: reduced ? 0.1 : 0.11,
                   ease: enter,
                 }}
               >

@@ -131,6 +131,7 @@
 }
 
 .body {
+  width: var(--es-width, 340px);
   padding: 6px;
   max-height: 360px;
   overflow-y: auto;

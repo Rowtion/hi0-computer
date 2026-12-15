@@ -9,8 +9,6 @@ import {
 } from 'motion/react';
 import {
   ArrowLeft,
-  Check,
-  Copy,
   File,
   FileSpreadsheet,
   FileText,
@@ -22,7 +20,6 @@ import {
   X,
 } from 'lucide-react';
 import type { LiveWorkspaceOutput } from '../types/activity';
-import { openInFinder } from '../settings/space-types';
 import { useI18n, type MessageKey } from '../i18n';
 import { extractFileExtension } from '../lib/file-types';
 import { detectClientHostOs } from '../lib/host-platform';
@@ -44,7 +41,6 @@ import {
   getCachedSnippet,
   isImageOutputItem,
   normalizeWorkspaceRel,
-  toWorkspaceDisplayPath,
 } from '../lib/outputs-model';
 import { formatByteSize, parseDelimitedRows } from '../native-apps/activity-helpers';
 import { Button, ExpandingSearch, Tooltip, type ExpandingSearchItem } from '../ui';
@@ -63,12 +59,12 @@ export interface SpaceOutputsBoardProps {
     orderedSiblings: LiveWorkspaceOutput[],
     originRect: QuickLookOriginRect | null,
   ) => void;
-  onRemoveOutput?: (item: LiveWorkspaceOutput) => void;
   onOpenHostFileManager?: () => void;
 }
 
 const CAMERA_SPRING = { type: 'spring' as const, visualDuration: 0.35, bounce: 0 };
 const CARD_HOVER_SPRING = { type: 'spring' as const, visualDuration: 0.22, bounce: 0 };
+const CENTER_DOCK_SPRING = { type: 'spring' as const, visualDuration: 0.26, bounce: 0 };
 const MAX_SHEET_PREVIEW_CACHE = 32;
 const SHEET_PREVIEW_CACHE = new Map<string, string[][]>();
 
@@ -107,15 +103,11 @@ function formatCompactDate(ms: number, locale: string): string {
   }
 }
 
-function hostFileManagerLabel(t: (key: MessageKey) => string): { open: string; reveal: string } {
+function hostFileManagerOpenLabel(t: (key: MessageKey) => string): string {
   const os = detectClientHostOs();
-  if (os === 'windows') {
-    return { open: t('outputs.host.openExplorer'), reveal: t('outputs.host.revealExplorer') };
-  }
-  if (os === 'linux') {
-    return { open: t('outputs.host.openFolder'), reveal: t('outputs.host.revealFolder') };
-  }
-  return { open: t('outputs.host.openFinder'), reveal: t('outputs.host.revealFinder') };
+  if (os === 'windows') return t('outputs.host.openExplorer');
+  if (os === 'linux') return t('outputs.host.openFolder');
+  return t('outputs.host.openFinder');
 }
 
 function categoryIcon(kind: MoodboardCategoryId, size = 14) {
@@ -215,7 +207,7 @@ function MoodboardFolder({
         })}
       </div>
 
-      {/* Sculpted Front Flap with curved right-edge finger cutout matching reference */}
+      {/* Sculpted Front Flap with curved right-edge finger cutout */}
       <svg
         className="hi0-mb-folder__flap"
         viewBox="0 0 212 216"
@@ -261,18 +253,15 @@ export function SpaceOutputsBoard({
   zoomedActive = false,
   onClose,
   onOpenOutput,
-  onRemoveOutput,
   onOpenHostFileManager,
 }: SpaceOutputsBoardProps) {
   const { locale, t, tp } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
-  const hostOsLabels = useMemo(() => hostFileManagerLabel(t), [t, locale]);
+  const openHostLabel = useMemo(() => hostFileManagerOpenLabel(t), [t, locale]);
 
   const [activeCategory, setActiveCategory] = useState<MoodboardCategoryId | null>(null);
-  const [copiedRel, setCopiedRel] = useState<string | null>(null);
   const [snippets, setSnippets] = useState<Record<string, string>>({});
   const [sheetPreviews, setSheetPreviews] = useState<Record<string, string[][]>>({});
-  const [optimisticRemoved, setOptimisticRemoved] = useState<Set<string>>(() => new Set());
   const [searchExpandSignal, setSearchExpandSignal] = useState(0);
   const [isPanning, setIsPanning] = useState(false);
   const [isCameraMoved, setIsCameraMoved] = useState(false);
@@ -310,19 +299,6 @@ export function SpaceOutputsBoard({
     activeAnimsRef.current = [];
   }, []);
 
-  // Reconcile optimistic removals against live outputs
-  useEffect(() => {
-    setOptimisticRemoved((prev) => {
-      if (prev.size === 0) return prev;
-      const present = new Set(outputs.map((o) => normalizeWorkspaceRel(o.path)));
-      const next = new Set<string>();
-      for (const p of prev) {
-        if (present.has(p)) next.add(p);
-      }
-      return next.size === prev.size ? prev : next;
-    });
-  }, [outputs]);
-
   // Reset folder selection & camera when opening fresh
   useEffect(() => {
     if (!open) return;
@@ -347,10 +323,10 @@ export function SpaceOutputsBoard({
   const visibleOutputs = useMemo(
     () =>
       outputs
-        .filter((o) => !o.isDirectory && !optimisticRemoved.has(normalizeWorkspaceRel(o.path)))
+        .filter((o) => !o.isDirectory)
         .slice()
         .sort((a, b) => (b.mtimeMs || b.createdAtMs || 0) - (a.mtimeMs || a.createdAtMs || 0)),
-    [outputs, optimisticRemoved],
+    [outputs],
   );
 
   const overviewLayout = useMemo(
@@ -359,11 +335,12 @@ export function SpaceOutputsBoard({
   );
 
   const activeFolderObj = useMemo(
-    () => (activeCategory ? overviewLayout.folders.find((f) => f.id === activeCategory) ?? null : null),
+    () =>
+      activeCategory ? overviewLayout.folders.find((f) => f.id === activeCategory) ?? null : null,
     [activeCategory, overviewLayout.folders],
   );
 
-  // If the currently viewed category becomes empty after removing an item, step back to overview
+  // If the currently viewed category becomes empty, step back to overview
   useEffect(() => {
     if (activeCategory && !activeFolderObj) {
       setActiveCategory(null);
@@ -375,9 +352,10 @@ export function SpaceOutputsBoard({
     [activeFolderObj],
   );
 
-  const currentBounds = activeFolderObj && folderLayout
-    ? { width: folderLayout.boundsWidth, height: folderLayout.boundsHeight }
-    : { width: overviewLayout.boundsWidth, height: overviewLayout.boundsHeight };
+  const currentBounds =
+    activeFolderObj && folderLayout
+      ? { width: folderLayout.boundsWidth, height: folderLayout.boundsHeight }
+      : { width: overviewLayout.boundsWidth, height: overviewLayout.boundsHeight };
 
   const defaultFitScale = useMemo(() => {
     if (currentBounds.width <= 0 || currentBounds.height <= 0) return 1;
@@ -501,9 +479,10 @@ export function SpaceOutputsBoard({
             ok?: boolean;
             sheets?: Array<{ rows?: string[][] }>;
           } | null;
-          const rows = body?.ok && Array.isArray(body.sheets?.[0]?.rows)
-            ? body.sheets[0].rows.slice(0, 5).map((r) => r.slice(0, 3))
-            : [];
+          const rows =
+            body?.ok && Array.isArray(body.sheets?.[0]?.rows)
+              ? body.sheets[0].rows.slice(0, 5).map((r) => r.slice(0, 3))
+              : [];
           if (!cancelled && rows.length > 0) {
             cacheMiniSheet(key, rows);
             setSheetPreviews((prev) => ({ ...prev, [key]: rows }));
@@ -541,38 +520,6 @@ export function SpaceOutputsBoard({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, zoomedActive, activeCategory, onClose]);
 
-  const handleCopyPath = useCallback((rel: string) => {
-    void navigator.clipboard?.writeText(toWorkspaceDisplayPath(rel)).then(() => {
-      setCopiedRel(rel);
-      window.setTimeout(() => {
-        setCopiedRel((cur) => (cur === rel ? null : cur));
-      }, 1200);
-    });
-  }, []);
-
-  const handleRemove = useCallback(
-    async (item: LiveWorkspaceOutput) => {
-      const rel = normalizeWorkspaceRel(item.path);
-      if (onRemoveOutput) {
-        onRemoveOutput(item);
-        return;
-      }
-      setOptimisticRemoved((prev) => new Set(prev).add(rel));
-      try {
-        await hubFetch(`/api/outputs?path=${encodeURIComponent(item.path)}`, {
-          method: 'DELETE',
-        });
-      } catch {
-        setOptimisticRemoved((prev) => {
-          const next = new Set(prev);
-          next.delete(rel);
-          return next;
-        });
-      }
-    },
-    [onRemoveOutput],
-  );
-
   // Build grouped UIArc ExpandingSearch items + recent suggestions
   const searchItems = useMemo<ExpandingSearchItem[]>(() => {
     return visibleOutputs.map((item) => {
@@ -593,13 +540,7 @@ export function SpaceOutputsBoard({
         title: displayTitle,
         meta: parts.join(' · '),
         group: metaKind.label,
-        keywords: [
-          item.name,
-          rel,
-          ext,
-          item.ownerDisplayName ?? '',
-          metaKind.label,
-        ].filter(Boolean),
+        keywords: [item.name, rel, ext, item.ownerDisplayName ?? '', metaKind.label].filter(Boolean),
         icon: isImg ? (
           <img
             src={buildOutputThumbUrl(item.previewPath || item.path, item.mtimeMs, 120)}
@@ -628,7 +569,7 @@ export function SpaceOutputsBoard({
     (ev: React.PointerEvent<HTMLDivElement>) => {
       if (ev.button !== 0) return;
       const target = ev.target as HTMLElement | null;
-      if (target?.closest('.hi0-mb-topbar, .hi0-mb-card__actions, input, a')) {
+      if (target?.closest('.hi0-mb-topbar, .hi0-mb-center-dock, input, a')) {
         return;
       }
       stopCameraAnims();
@@ -725,7 +666,6 @@ export function SpaceOutputsBoard({
             ];
           }
         }
-        // Reset drag flag after click phase so card clicks don't fire on drag end
         window.setTimeout(() => {
           wasDraggingRef.current = false;
         }, 0);
@@ -737,7 +677,7 @@ export function SpaceOutputsBoard({
   const handleWheel = useCallback(
     (ev: React.WheelEvent<HTMLDivElement>) => {
       const target = ev.target as HTMLElement | null;
-      if (target?.closest('.hi0-mb-topbar')) return;
+      if (target?.closest('.hi0-mb-topbar, .hi0-mb-center-dock')) return;
       stopCameraAnims();
       if (ev.ctrlKey || ev.metaKey) {
         ev.preventDefault();
@@ -745,7 +685,9 @@ export function SpaceOutputsBoard({
         const factor = Math.exp(-ev.deltaY * 0.005);
         const nextZoom = Math.max(0.55, Math.min(1.85, curZoom * factor));
         zoom.set(nextZoom);
-        setIsCameraMoved(Math.abs(nextZoom - defaultFitScale) > 0.05 || Math.hypot(panX.get(), panY.get()) > 48);
+        setIsCameraMoved(
+          Math.abs(nextZoom - defaultFitScale) > 0.05 || Math.hypot(panX.get(), panY.get()) > 48,
+        );
         return;
       }
       const nextX = panX.get() - ev.deltaX;
@@ -781,104 +723,116 @@ export function SpaceOutputsBoard({
           onPointerCancel={finishDrag}
           onWheel={handleWheel}
           onDoubleClick={(ev) => {
-            if (ev.target === ev.currentTarget || (ev.target as HTMLElement)?.classList.contains('hi0-mb-stage')) {
+            if (
+              ev.target === ev.currentTarget ||
+              (ev.target as HTMLElement)?.classList.contains('hi0-mb-stage')
+            ) {
               resetCameraToFit(false);
             }
           }}
         >
-          {/* Floating Minimal Top Bar */}
-          <header className="hi0-mb-topbar">
-            <div className="hi0-mb-topbar__left">
-              {activeFolderObj ? (
-                <button
-                  type="button"
-                  className="hi0-mb-pill-btn"
-                  onClick={() => setActiveCategory(null)}
-                >
-                  <ArrowLeft size={14} aria-hidden="true" />
-                  <span>{t('outputs.moodboard.allOutputs')}</span>
-                  <span className="hi0-mb-pill-sep" aria-hidden="true">/</span>
-                  <span
-                    className="hi0-mb-pill-dot"
-                    style={{ backgroundColor: activeFolderObj.color }}
-                    aria-hidden="true"
-                  />
-                  <span className="hi0-mb-pill-strong">{activeFolderObj.label}</span>
-                  <span className="hi0-mb-pill-count">{activeFolderObj.items.length}</span>
-                </button>
-              ) : (
-                <div className="hi0-mb-title-pill">
-                  <span className="hi0-mb-pill-strong">{t('apps.files')}</span>
-                  {visibleOutputs.length > 0 ? (
-                    <span className="hi0-mb-pill-count">{visibleOutputs.length}</span>
-                  ) : null}
-                </div>
-              )}
-
-              <AnimatePresence>
-                {isCameraMoved ? (
-                  <motion.button
-                    key="reset-view"
-                    type="button"
-                    className="hi0-mb-pill-btn"
-                    initial={{ opacity: 0, scale: 0.92 }}
+          {/* Top-Center Floating Icon Controls (Back from folder + Center view, smoothly grouped & centered) */}
+          <div className="hi0-mb-center-wrap">
+            <motion.div
+              layout={!reducedMotion}
+              className="hi0-mb-center-dock"
+              transition={CENTER_DOCK_SPRING}
+            >
+              <AnimatePresence mode="popLayout" initial={false}>
+                {activeFolderObj ? (
+                  <motion.div
+                    key="mb-back"
+                    layout={!reducedMotion}
+                    className="hi0-mb-center-item"
+                    initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.78 }}
                     animate={{ opacity: 1, scale: 1 }}
-                    exit={{ opacity: 0, scale: 0.92 }}
-                    transition={{ duration: 0.14 }}
-                    onClick={() => resetCameraToFit(false)}
+                    exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.78 }}
+                    transition={reducedMotion ? { duration: 0.1 } : CENTER_DOCK_SPRING}
                   >
-                    <LocateFixed size={13.5} aria-hidden="true" />
-                    <span>{t('outputs.moodboard.resetView')}</span>
-                  </motion.button>
+                    <Tooltip content={t('outputs.moodboard.allOutputs')}>
+                      <button
+                        type="button"
+                        className="hi0-mb-icon-btn"
+                        aria-label={t('outputs.moodboard.allOutputs')}
+                        onClick={() => setActiveCategory(null)}
+                      >
+                        <ArrowLeft size={15} aria-hidden="true" />
+                      </button>
+                    </Tooltip>
+                  </motion.div>
+                ) : null}
+
+                {isCameraMoved ? (
+                  <motion.div
+                    key="mb-center"
+                    layout={!reducedMotion}
+                    className="hi0-mb-center-item"
+                    initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.78 }}
+                    animate={{ opacity: 1, scale: 1 }}
+                    exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.78 }}
+                    transition={reducedMotion ? { duration: 0.1 } : CENTER_DOCK_SPRING}
+                  >
+                    <Tooltip content={t('outputs.moodboard.resetView')}>
+                      <button
+                        type="button"
+                        className="hi0-mb-icon-btn"
+                        aria-label={t('outputs.moodboard.resetView')}
+                        onClick={() => resetCameraToFit(false)}
+                      >
+                        <LocateFixed size={15} aria-hidden="true" />
+                      </button>
+                    </Tooltip>
+                  </motion.div>
                 ) : null}
               </AnimatePresence>
+            </motion.div>
+          </div>
+
+          {/* Top-Right Floating Controls (top-left intentionally empty to stay clear of macOS traffic lights) */}
+          <header className="hi0-mb-topbar">
+            <div className="hi0-mb-search-slot">
+              <ExpandingSearch
+                label={t('outputs.search.label')}
+                placeholder={t('outputs.search.placeholder')}
+                items={searchItems}
+                suggestions={searchSuggestions}
+                suggestionsLabel={t('outputs.search.recent')}
+                emptyTitle={(q) => t('outputs.search.noResults', { query: q })}
+                emptyHint={t('outputs.search.emptyHint')}
+                clearLabel={t('desktop.launcher.clearSearchAria')}
+                expandedWidth={340}
+                maxResults={8}
+                anchor="end"
+                expandSignal={searchExpandSignal}
+                onSelect={(selected) => {
+                  const hit = outputByRel.get(selected.id);
+                  if (hit) {
+                    onOpenOutput(hit, visibleOutputs, null);
+                  }
+                }}
+              />
             </div>
 
-            <div className="hi0-mb-topbar__right">
-              <div className="hi0-mb-search-slot">
-                <ExpandingSearch
-                  label={t('outputs.search.label')}
-                  placeholder={t('outputs.search.placeholder')}
-                  items={searchItems}
-                  suggestions={searchSuggestions}
-                  suggestionsLabel={t('outputs.search.recent')}
-                  emptyTitle={(q) => t('outputs.search.noResults', { query: q })}
-                  emptyHint={t('outputs.search.emptyHint')}
-                  clearLabel={t('desktop.launcher.clearSearchAria')}
-                  expandedWidth={340}
-                  maxResults={8}
-                  anchor="end"
-                  expandSignal={searchExpandSignal}
-                  onSelect={(selected) => {
-                    const hit = outputByRel.get(selected.id);
-                    if (hit) {
-                      onOpenOutput(hit, visibleOutputs, null);
-                    }
-                  }}
-                />
-              </div>
-
-              {onOpenHostFileManager ? (
-                <button
-                  type="button"
-                  className="hi0-mb-pill-btn"
-                  title={hostOsLabels.open}
-                  onClick={onOpenHostFileManager}
-                >
-                  <FolderOpen size={14} aria-hidden="true" />
-                  <span>{hostOsLabels.open}</span>
-                </button>
-              ) : null}
-
+            {onOpenHostFileManager ? (
               <button
                 type="button"
-                className="hi0-mb-close-btn"
-                aria-label={t('outputs.moodboard.closeAria')}
-                onClick={onClose}
+                className="hi0-mb-pill-btn"
+                title={openHostLabel}
+                onClick={onOpenHostFileManager}
               >
-                <X size={15} aria-hidden="true" />
+                <FolderOpen size={14} aria-hidden="true" />
+                <span>{openHostLabel}</span>
               </button>
-            </div>
+            ) : null}
+
+            <button
+              type="button"
+              className="hi0-mb-icon-btn"
+              aria-label={t('outputs.moodboard.closeAria')}
+              onClick={onClose}
+            >
+              <X size={15} aria-hidden="true" />
+            </button>
           </header>
 
           {/* Infinite Moodboard Stage */}
@@ -891,7 +845,7 @@ export function SpaceOutputsBoard({
               {onOpenHostFileManager ? (
                 <Button size="sm" variant="secondary" onClick={onOpenHostFileManager}>
                   <FolderOpen size={13} aria-hidden="true" />
-                  <span>{hostOsLabels.open}</span>
+                  <span>{openHostLabel}</span>
                 </Button>
               ) : null}
             </div>
@@ -908,10 +862,7 @@ export function SpaceOutputsBoard({
                 }
                 transition={reducedMotion ? { duration: 0.12 } : CAMERA_SPRING}
               >
-                <motion.div
-                  className="hi0-mb-world"
-                  style={{ x: panX, y: panY, scale: zoom }}
-                >
+                <motion.div className="hi0-mb-world" style={{ x: panX, y: panY, scale: zoom }}>
                   <AnimatePresence mode="wait">
                     <motion.div
                       key={activeCategory ?? '__overview__'}
@@ -937,7 +888,6 @@ export function SpaceOutputsBoard({
                                 5,
                               ).map((r) => r.slice(0, 3))
                             : undefined);
-                        const isCopied = copiedRel === rel;
                         const ts = item.mtimeMs || item.createdAtMs || 0;
 
                         return (
@@ -980,57 +930,15 @@ export function SpaceOutputsBoard({
                               }
                             }}
                           >
-                            {/* Subtle Hover Micro-Actions */}
-                            <div
-                              className="hi0-mb-card__actions"
-                              data-copied={isCopied || undefined}
-                              onClick={(ev) => ev.stopPropagation()}
-                              onPointerDown={(ev) => ev.stopPropagation()}
-                            >
-                              <Tooltip content={isCopied ? t('outputs.copiedPath') : t('outputs.copyPath')}>
-                                <button
-                                  type="button"
-                                  className="hi0-mb-act-btn"
-                                  data-copied={isCopied || undefined}
-                                  aria-label={t('outputs.copyPath')}
-                                  onClick={() => handleCopyPath(rel)}
-                                >
-                                  {isCopied ? (
-                                    <Check size={12.5} aria-hidden="true" />
-                                  ) : (
-                                    <Copy size={12.5} aria-hidden="true" />
-                                  )}
-                                </button>
-                              </Tooltip>
-                              {onOpenHostFileManager ? (
-                                <Tooltip content={hostOsLabels.reveal}>
-                                  <button
-                                    type="button"
-                                    className="hi0-mb-act-btn"
-                                    aria-label={hostOsLabels.reveal}
-                                    onClick={() => void openInFinder(rel)}
-                                  >
-                                    <FolderOpen size={12.5} aria-hidden="true" />
-                                  </button>
-                                </Tooltip>
-                              ) : null}
-                              <Tooltip content={t('outputs.remove')}>
-                                <button
-                                  type="button"
-                                  className="hi0-mb-act-btn"
-                                  aria-label={t('outputs.remove')}
-                                  onClick={() => void handleRemove(item)}
-                                >
-                                  <X size={12.5} aria-hidden="true" />
-                                </button>
-                              </Tooltip>
-                            </div>
-
                             {/* Card Visual Surface */}
                             {kind === 'image' ? (
                               <div className="hi0-mb-card__photo-wrap">
                                 <img
-                                  src={buildOutputThumbUrl(item.previewPath || item.path, item.mtimeMs, 640)}
+                                  src={buildOutputThumbUrl(
+                                    item.previewPath || item.path,
+                                    item.mtimeMs,
+                                    640,
+                                  )}
                                   alt={displayTitle}
                                   className="hi0-mb-card__photo"
                                   loading="lazy"

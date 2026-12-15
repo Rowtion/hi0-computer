@@ -960,7 +960,15 @@ test('Outputs Moodboard canvas, unified Quick Look metadata card, XLSX preview, 
   assert.match(boardSrc, /<ExpandingSearch\b/);
   assert.match(boardSrc, /hi0-mb-fullscreen/);
   assert.match(boardSrc, /hi0-mb-folder__flap/);
+  assert.match(boardSrc, /hi0-mb-center-dock/);
+  assert.doesNotMatch(boardSrc, /hi0-mb-title-pill|hi0-mb-card__actions/);
   assert.doesNotMatch(boardSrc, /color-palette|swatch/i);
+
+  const esCss = readFileSync(
+    resolve(consoleRoot, 'src/components/arc/expanding-search/expanding-search.module.css'),
+    'utf8',
+  );
+  assert.match(esCss, /\.body\s*\{[^}]*width:\s*var\(--es-width/s);
 
   // Launcher tile "..." button is gated behind secondary actions beyond Open
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
