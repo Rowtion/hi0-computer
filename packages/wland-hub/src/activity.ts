@@ -1189,31 +1189,52 @@ export class ActivitySessionTracker {
     if (decl.phaseTitle) {
       const kind = decl.phaseKind ?? inferPhaseKindFromTitle(decl.phaseTitle);
       const turn = sess.currentTurn;
-      turn.pendingDeclaredPhase = { title: decl.phaseTitle, kind };
-      const phaseId = this.makeId('ph');
-      const phase: VisualTracePhase = {
-        id: phaseId,
-        index: turn.phases.length,
-        kind,
-        title: decl.phaseTitle,
-        groupKey: `declared:${decl.phaseTitle.toLowerCase()}`,
-        source: 'declared',
-        status: 'running',
-        startedAt: now,
-        finishedAt: now,
-        elapsedMs: 0,
-        stepCount: 0,
-        stepSeqs: [],
-        targets: [],
-        outputs: [],
-        ...(sess.userId ? { userId: sess.userId } : {}),
-        client: sess.client,
-      };
-      turn.phases.push(phase);
-      if (turn.phases.length > MAX_PHASES_PER_TURN) {
-        turn.phases.splice(0, turn.phases.length - MAX_PHASES_PER_TURN);
+      const declaredGroupKey = `declared:${decl.phaseTitle.toLowerCase()}`;
+      const tailPhase = turn.phases[turn.phases.length - 1];
+      if (
+        tailPhase &&
+        tailPhase.source === 'declared' &&
+        tailPhase.status === 'running' &&
+        tailPhase.groupKey === declaredGroupKey
+      ) {
+        // Deduplicate identical consecutive phase declarations (e.g. tool `declare.phaseTitle`
+        // immediately followed by `hi0.phase(sameTitle)` inside the script).
+        turn.pendingDeclaredPhase = { title: decl.phaseTitle, kind };
+        turn.activePhaseId = tailPhase.id;
+      } else {
+        for (const prevPhase of turn.phases) {
+          if (prevPhase.status === 'running') {
+            prevPhase.status = 'ok';
+            prevPhase.finishedAt = now;
+            prevPhase.elapsedMs = Math.max(0, now - prevPhase.startedAt);
+          }
+        }
+        turn.pendingDeclaredPhase = { title: decl.phaseTitle, kind };
+        const phaseId = this.makeId('ph');
+        const phase: VisualTracePhase = {
+          id: phaseId,
+          index: turn.phases.length,
+          kind,
+          title: decl.phaseTitle,
+          groupKey: declaredGroupKey,
+          source: 'declared',
+          status: 'running',
+          startedAt: now,
+          finishedAt: now,
+          elapsedMs: 0,
+          stepCount: 0,
+          stepSeqs: [],
+          targets: [],
+          outputs: [],
+          ...(sess.userId ? { userId: sess.userId } : {}),
+          client: sess.client,
+        };
+        turn.phases.push(phase);
+        if (turn.phases.length > MAX_PHASES_PER_TURN) {
+          turn.phases.splice(0, turn.phases.length - MAX_PHASES_PER_TURN);
+        }
+        turn.activePhaseId = phaseId;
       }
-      turn.activePhaseId = phaseId;
     }
 
     sess.updatedAt = now;
@@ -1355,6 +1376,13 @@ export class ActivitySessionTracker {
       }
     }
 
+    for (const prevPhase of turn.phases) {
+      if (prevPhase.id !== phase.id && prevPhase.status === 'running') {
+        prevPhase.status = 'ok';
+        prevPhase.finishedAt = now;
+        prevPhase.elapsedMs = Math.max(0, now - prevPhase.startedAt);
+      }
+    }
     phase.stepCount += 1;
     phase.stepSeqs.push(stepSeq);
     if (phase.stepSeqs.length > 64) {
@@ -1363,6 +1391,7 @@ export class ActivitySessionTracker {
     phase.finishedAt = now;
     phase.elapsedMs = Math.max(0, now - phase.startedAt);
     phase.status = entry.status;
+    turn.pendingDeclaredPhase = undefined;
     if (classified.target && !phase.targets.includes(classified.target) && phase.targets.length < MAX_TARGETS_PER_PHASE) {
       phase.targets.push(classified.target);
     }
@@ -1401,24 +1430,29 @@ export class ActivitySessionTracker {
   }
 
   markTurnBoundary(sessionId?: string): void {
-    if (sessionId) {
-      const id = this.bucketToTraceId.get(sessionId);
-      const sess = id ? this.sessions.get(id) : undefined;
-      if (sess) {
-        sess.turnBoundaryPending = true;
-        if (sess.currentTurn.status === 'running') {
-          sess.currentTurn.status = 'ok';
-          sess.currentTurn.finishedAt = Date.now();
-        }
-      }
-      return;
-    }
-    for (const sess of this.sessions.values()) {
+    const now = Date.now();
+    const settleSession = (sess: InternalSessionState): void => {
       sess.turnBoundaryPending = true;
       if (sess.currentTurn.status === 'running') {
         sess.currentTurn.status = 'ok';
-        sess.currentTurn.finishedAt = Date.now();
+        sess.currentTurn.finishedAt = now;
       }
+      for (const ph of sess.currentTurn.phases) {
+        if (ph.status === 'running') {
+          ph.status = 'ok';
+          ph.finishedAt = now;
+          ph.elapsedMs = Math.max(0, now - ph.startedAt);
+        }
+      }
+    };
+    if (sessionId) {
+      const id = this.bucketToTraceId.get(sessionId);
+      const sess = id ? this.sessions.get(id) : undefined;
+      if (sess) settleSession(sess);
+      return;
+    }
+    for (const sess of this.sessions.values()) {
+      settleSession(sess);
     }
   }
 
@@ -1428,9 +1462,19 @@ export class ActivitySessionTracker {
     const id = this.bucketToTraceId.get(clean);
     if (id) {
       const sess = this.sessions.get(id);
-      if (sess && sess.currentTurn.status === 'running') {
-        sess.currentTurn.status = 'ok';
-        sess.currentTurn.finishedAt = Date.now();
+      if (sess) {
+        const now = Date.now();
+        if (sess.currentTurn.status === 'running') {
+          sess.currentTurn.status = 'ok';
+          sess.currentTurn.finishedAt = now;
+        }
+        for (const ph of sess.currentTurn.phases) {
+          if (ph.status === 'running') {
+            ph.status = 'ok';
+            ph.finishedAt = now;
+            ph.elapsedMs = Math.max(0, now - ph.startedAt);
+          }
+        }
       }
       this.bucketToTraceId.delete(clean);
     }

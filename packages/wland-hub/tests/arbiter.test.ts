@@ -105,3 +105,38 @@ test('ActivitySessionTracker new_session discards empty placeholder sessions and
   const prev = afterSecond.find((h) => h.traceTitle === 'Live Verification');
   assert.equal(prev?.turnStatus, 'ok', 'Previous running session must settle when new_session starts');
 });
+
+test('ActivitySessionTracker deduplicates identical declared phases and settles earlier running phases', async () => {
+  const { ActivitySessionTracker } = await import('../src/activity.js');
+  const tracker = new ActivitySessionTracker();
+
+  tracker.applyDeclaration(
+    { action: 'new_session', sessionTitle: 'Multi-phase run', phaseTitle: 'Fetch live data' },
+    { sessionId: 'stdio_2', client: 'fx' },
+  );
+  // Duplicate declaration with identical title reuses existing phase instead of duplicating
+  tracker.declareLivePhase('Fetch live data', { sessionId: 'stdio_2', client: 'fx' });
+  // Advancing to a second phase inside the same script automatically settles the first phase
+  tracker.declareLivePhase('Render chart', { sessionId: 'stdio_2', client: 'fx' });
+
+  const mid = tracker.getLiveHierarchies()[0];
+  assert.equal(mid?.phases.length, 2, 'Consecutive duplicate phase titles must coalesce');
+  assert.equal(mid?.phases[0]?.status, 'ok', 'Earlier declared phase must settle when next phase starts');
+  assert.equal(mid?.phases[1]?.status, 'running');
+
+  tracker.recordCompletedActivity({
+    actionId: 'a2',
+    client: 'fx',
+    sessionId: 'stdio_2',
+    tier: 'T0',
+    tool: 'hi0_execute',
+    summary: 'Generate chart',
+    status: 'ok',
+    startedAt: Date.now() - 200,
+    finishedAt: Date.now(),
+    outputTail: '',
+  });
+  const done = tracker.getLiveHierarchies()[0];
+  assert.equal(done?.turnStatus, 'ok');
+  assert.ok(done?.phases.every((p) => p.status === 'ok'), 'All phases must settle after activity completion');
+});
