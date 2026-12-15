@@ -117,24 +117,13 @@ export function formatDurationMs(ms?: number, running = false): string {
 export function computeRingSegments(
   items: ReadonlyArray<{ status: 'running' | 'ok' | 'error' | 'blocked' }>,
 ): Array<'done' | 'active' | 'error' | 'pending'> {
-  return items.slice(-8).map((p) =>
-    p.status === 'ok'
-      ? 'done'
-      : p.status === 'running'
-        ? 'active'
-        : p.status === 'error' || p.status === 'blocked'
-          ? 'error'
-          : 'pending',
-  );
+  return items.slice(-8).map((p) => (p.status === 'running' ? 'active' : 'done'));
 }
 
 export function phaseSegmentStatus(
   status: LiveTracePhase['status'],
 ): 'active' | 'error' | 'blocked' | 'done' {
-  if (status === 'running') return 'active';
-  if (status === 'error') return 'error';
-  if (status === 'blocked') return 'blocked';
-  return 'done';
+  return status === 'running' ? 'active' : 'done';
 }
 
 export function SpamSafeCopyButton({
@@ -382,12 +371,14 @@ function CompactActivityTimeline({
         </div>
         <div className="hi0-hier__hero-right">
           <RollingNumber value={formatClockElapsed(elapsedMs)} className="hi0-hier__clock" />
-          <RunCompletionRing
-            segments={ringSegments}
-            status={active.turnStatus}
-            size={22}
-            reducedMotion={reducedMotion}
-          />
+          {isRunning ? (
+            <RunCompletionRing
+              segments={ringSegments}
+              status="running"
+              size={22}
+              reducedMotion={reducedMotion}
+            />
+          ) : null}
         </div>
       </div>
 
@@ -463,16 +454,17 @@ function CompactActivityTimeline({
                   aria-expanded={isExp}
                   onClick={() => setExpandedPhaseId((cur) => (cur === phase.id ? null : phase.id))}
                 >
-                  <span className="hi0-hier__phase-status">
-                    <PhaseStatusCircle
-                      status={phase.status}
-                      kind={phase.kind}
-                      size={16}
-                      reducedMotion={reducedMotion}
-                    />
-                  </span>
                   <span className="hi0-hier__phase-icon">
-                    <PhaseKindIcon kind={phase.kind} size={13.5} />
+                    {phaseRunning ? (
+                      <PhaseStatusCircle
+                        status="running"
+                        kind={phase.kind}
+                        size={15}
+                        reducedMotion={reducedMotion}
+                      />
+                    ) : (
+                      <PhaseKindIcon kind={phase.kind} size={13.5} />
+                    )}
                   </span>
                   <span className="hi0-hier__phase-title" title={phase.title}>
                     {phase.title}
@@ -640,7 +632,7 @@ function FullActivityTimeline({
   function isPhaseOpen(phase: LiveTracePhase): boolean {
     const key = `${runId}::${phase.id}`;
     if (key in toggledPhases) return toggledPhases[key];
-    if (phase.status === 'running' || phase.status === 'error' || phase.status === 'blocked') {
+    if (phase.status === 'running') {
       return true;
     }
     if (phases.length === 1 && phase.stepCount <= 5) {
@@ -656,7 +648,7 @@ function FullActivityTimeline({
 
   function isStepDrawerOpen(step: LiveActivityEntry): boolean {
     if (step.actionId in expandedSteps) return expandedSteps[step.actionId];
-    return step.status === 'running' || step.status === 'error';
+    return step.status === 'running';
   }
 
   function renderStepNode(step: LiveActivityEntry, standalone = false): ReactNode {
@@ -728,7 +720,11 @@ function FullActivityTimeline({
               reducedMotion={reducedMotion}
             />
           ) : (
-            <span className="hi0-act-step__dot" data-status={step.status} aria-hidden="true" />
+            <span
+              className="hi0-act-step__dot"
+              data-status={step.status === 'running' ? 'running' : 'done'}
+              aria-hidden="true"
+            />
           )}
 
           <span className="hi0-act-step__summary">{summary}</span>
@@ -922,16 +918,18 @@ function FullActivityTimeline({
                   aria-expanded={open}
                   onClick={() => togglePhase(phase, open)}
                 >
-                  <PhaseStatusCircle
-                    status={phase.status}
-                    kind={phase.kind}
-                    size={18}
-                    reducedMotion={reducedMotion}
-                  />
-
-                  <span className="hi0-act-phase__kind" data-status={phase.status}>
-                    <PhaseKindIcon kind={phase.kind} size={14} />
-                  </span>
+                  {phaseRunning ? (
+                    <PhaseStatusCircle
+                      status="running"
+                      kind={phase.kind}
+                      size={18}
+                      reducedMotion={reducedMotion}
+                    />
+                  ) : (
+                    <span className="hi0-act-phase__kind">
+                      <PhaseKindIcon kind={phase.kind} size={14} />
+                    </span>
+                  )}
 
                   <span className="hi0-act-phase__title">
                     {phaseRunning ? <MorphingLabel text={phase.title} /> : phase.title}

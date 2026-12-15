@@ -785,6 +785,34 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None):
         threading.Thread(target=rpc_server, args=(srv,), daemon=True).start()
 
         env = base_env.copy()
+        try:
+            proxy_env_path = "/run/hi0-proxy.env"
+            if os.path.isfile(proxy_env_path) and not os.path.islink(proxy_env_path):
+                allowed_proxy_keys = {
+                    "HI0_EGRESS_PROXY_URL",
+                    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+                }
+                with open(proxy_env_path, "r", encoding="utf-8", errors="ignore") as pf:
+                    for raw_line in pf:
+                        line = raw_line.strip()
+                        if not line or line.startswith("#"):
+                            continue
+                        if line.startswith("export "):
+                            line = line[len("export "):].strip()
+                        if "=" not in line:
+                            continue
+                        pk, pv = line.split("=", 1)
+                        pk = pk.strip()
+                        if pk not in allowed_proxy_keys:
+                            continue
+                        pv = pv.strip()
+                        if len(pv) >= 2 and pv[0] == pv[-1] and pv[0] in ("'", '"'):
+                            pv = pv[1:-1]
+                        if pv:
+                            env[pk] = pv
+        except OSError:
+            pass
         if isinstance(extra_env, dict):
             for ek, ev in extra_env.items():
                 if isinstance(ek, str) and isinstance(ev, str) and ek:

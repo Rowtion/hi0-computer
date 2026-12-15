@@ -677,7 +677,10 @@ export class HostEgressProxy {
    * private virtual bridge / gateway IPv4 (e.g. macOS vmnet `192.168.64.1`, WSL 2
    * `vEthernet (WSL)` IP, Linux `docker0`, or `127.0.0.1`). Refuses public IPs and `0.0.0.0`.
    */
-  async ensureContainerGatewayListener(hostIp: string): Promise<ContainerEgressProxyEndpoint> {
+  async ensureContainerGatewayListener(
+    hostIp: string,
+    options?: { preferredPort?: number },
+  ): Promise<ContainerEgressProxyEndpoint> {
     const cleanHost = hostIp.trim();
     if (!isPrivateOrLoopbackIpv4(cleanHost)) {
       throw new Error(`Refusing to bind container egress proxy on non-private address: ${cleanHost}`);
@@ -704,14 +707,39 @@ export class HostEgressProxy {
       this.gatewayBoundPort = null;
       await new Promise<void>((resolve) => prev.close(() => resolve()));
     }
-    const server = this.createListenerServer('container');
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(0, cleanHost, () => {
-        server.off('error', reject);
-        resolve();
+    const preferred =
+      typeof options?.preferredPort === 'number' &&
+      Number.isInteger(options.preferredPort) &&
+      options.preferredPort >= 1 &&
+      options.preferredPort <= 65535
+        ? options.preferredPort
+        : 0;
+    const tryListen = async (bindPort: number): Promise<Server> => {
+      const srv = this.createListenerServer('container');
+      await new Promise<void>((resolve, reject) => {
+        srv.once('error', reject);
+        srv.listen(bindPort, cleanHost, () => {
+          srv.off('error', reject);
+          resolve();
+        });
       });
-    });
+      return srv;
+    };
+    let server: Server;
+    if (preferred > 0) {
+      try {
+        server = await tryListen(preferred);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'EADDRINUSE' || code === 'EACCES') {
+          server = await tryListen(0);
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      server = await tryListen(0);
+    }
     const addr = server.address();
     const port = typeof addr === 'object' && addr ? addr.port : 0;
     if (!port) {

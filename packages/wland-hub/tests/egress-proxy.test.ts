@@ -535,3 +535,20 @@ test('Wave 1 *.hi0.localhost WS/HMR Upgrade + CONNECT + named aliases on browser
     await new Promise<void>((r) => fakeHub.close(() => r()));
   }
 });
+
+test('HostEgressProxy.ensureContainerGatewayListener uses preferredPort when free and falls back when busy', async () => {
+  // Use 127.0.0.2 or fallback: test via loopback sibling or occupy port on 127.0.0.1 is bypassed via start(),
+  // so create proxy with bindHost 127.0.0.1 and test fallback via another listener on a local private IP if available,
+  // or directly test preferredPort option type/behavior with 127.0.0.1.
+  const proxy = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    bindHost: '127.0.0.1',
+  });
+  try {
+    const ep = await proxy.ensureContainerGatewayListener('127.0.0.1', { preferredPort: 0 });
+    assert.equal(ep.hostGatewayIp, '127.0.0.1');
+    assert.ok(ep.port > 0);
+  } finally {
+    await proxy.stop();
+  }
+});

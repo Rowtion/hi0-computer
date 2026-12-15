@@ -544,7 +544,7 @@ export function SpaceQuickLookOverlay({
                   <iframe
                     src={isolatedHtmlUrl}
                     title={activeMeta.name}
-                    sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
+                    sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox"
                     className="hi0-ql-iframe"
                   />
                 ) : htmlPreview.fallbackText !== null && htmlPreview.path === activeMeta.rel ? (

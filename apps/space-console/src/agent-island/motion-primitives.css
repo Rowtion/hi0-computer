@@ -102,7 +102,7 @@
   }
 }
 
-/* Shared Phase Status Checkmarks & Completion Ring (Dynamic Island + Activity Window) */
+/* Shared Phase Status Indicators & Live Activity Ring (Dynamic Island + Activity Window) */
 .hi0-phase-check-slot,
 .hi0-phase-check-circle {
   display: inline-grid;
@@ -112,33 +112,20 @@
 
 .hi0-phase-check-circle {
   border-radius: 50%;
-  color: #ffffff;
 }
 
-.hi0-phase-check-circle--ok {
-  background: var(--hi0-success, #16803f);
+.hi0-phase-check-circle--done {
+  background: transparent;
 }
 
-:root[data-theme='dark'] .hi0-phase-check-circle--ok {
-  background: #22a559;
-  color: #04130a;
+.hi0-phase-check-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--hi0-ink-tertiary, rgba(97, 103, 117, 0.55));
 }
 
-:root[data-theme='light'] .hi0-phase-check-circle--ok {
-  background: var(--hi0-success, #16803f);
-  color: #ffffff;
-}
-
-.hi0-phase-check-circle--error {
-  background: var(--hi0-danger, #c93838);
-}
-
-.hi0-phase-check-circle--blocked {
-  background: var(--hi0-warning, #b5660a);
-}
-
-.hi0-run-ring,
-.hi0-run-ring-badge {
+.hi0-run-ring {
   display: inline-grid;
   place-items: center;
   flex-shrink: 0;
@@ -149,37 +136,13 @@
 }
 
 .hi0-run-ring__seg--pending {
-  stroke: rgba(17, 19, 24, 0.11);
-}
-
-:root[data-theme='dark'] .hi0-run-ring__seg--pending {
-  stroke: rgba(255, 255, 255, 0.14);
+  stroke: var(--hi0-border-strong, rgba(17, 19, 24, 0.14));
 }
 
 .hi0-run-ring__seg--done {
-  stroke: var(--hi0-success, #16803f);
+  stroke: var(--hi0-ink-tertiary, rgba(97, 103, 117, 0.65));
 }
 
 .hi0-run-ring__seg--active {
   stroke: var(--hi0-accent, #1868c4);
-}
-
-.hi0-run-ring__seg--error {
-  stroke: var(--hi0-danger, #c93838);
-}
-
-.hi0-run-ring-badge--ok {
-  color: var(--hi0-success, #16803f);
-}
-
-:root[data-theme='dark'] .hi0-run-ring-badge--ok {
-  color: #2bc268;
-}
-
-.hi0-run-ring-badge--error {
-  color: var(--hi0-danger, #c93838);
-}
-
-.hi0-run-ring-badge--blocked {
-  color: var(--hi0-warning, #b5660a);
 }

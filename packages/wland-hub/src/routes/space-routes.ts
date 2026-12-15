@@ -811,7 +811,14 @@ export function createSpaceRouteHandler(deps: {
             contentType.startsWith('application/xml') ||
             contentType.startsWith('text/xml');
           const isPdf = fileExt === '.pdf' || contentType.startsWith('application/pdf');
-          const pdfFrameAncestors = deps.frameAncestorsHeader ?? "frame-ancestors 'self'";
+          const hasEmbedViewerToken = Boolean(
+            url.searchParams.get('viewerToken')?.trim() ||
+              (typeof req.headers['x-hi0-viewer-token'] === 'string' &&
+                req.headers['x-hi0-viewer-token'].trim()),
+          );
+          const pdfFrameAncestors = hasEmbedViewerToken
+            ? deps.frameAncestorsHeader
+            : (deps.frameAncestorsHeader ?? "frame-ancestors 'self'");
           const cspHeader = wantDownload
             ? undefined
             : isInteractiveHtml
@@ -819,7 +826,7 @@ export function createSpaceRouteHandler(deps: {
               : isStaticMarkup
                 ? "default-src 'none'; sandbox"
                 : isPdf
-                  ? `default-src 'none'; object-src 'self'; script-src 'none'; base-uri 'none'; form-action 'none'; ${pdfFrameAncestors}`
+                  ? `default-src 'none'; object-src 'self'; script-src 'none'; base-uri 'none'; form-action 'none'${pdfFrameAncestors ? `; ${pdfFrameAncestors}` : ''}`
                   : undefined;
           const safeDownloadName = basename(target).replace(/[\r\n"\\]/g, '_') || 'download';
           const asciiDownloadName = safeDownloadName.replace(/[^\x20-\x7e]/g, '_') || 'download';

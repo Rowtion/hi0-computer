@@ -201,14 +201,70 @@ export function createMcpActionRunner(deps: {
     const client = deps.recordMcpClient(
       meta?.client === 'hi0-builtin' ? 'hi0-builtin' : meta?.client || osUser.id,
     );
+
+    const access = deps.osUsers.checkToolAccess(osUser, tool, effectiveInput);
+    if (!access.allowed) {
+      const deniedResult: ToolResponse<unknown> = {
+        ok: false,
+        epoch: intentEpoch,
+        controlState: deps.arbiter.getSnapshot().state,
+        error: { code: 'ACTION_BLOCKED', message: access.reason ?? 'Permission denied' },
+        disposition: { delivery: 'not_delivered', retry: 'safe' },
+      };
+      const deniedFinishedAt = Date.now();
+      const deniedEntry: ActivityEntry = {
+        actionId,
+        client,
+        userId: osUser.id,
+        userDisplayName: osUser.displayName,
+        userColor: osUser.color,
+        ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
+        tier,
+        tool,
+        summary: tool === 'shell_exec' ? redactSecretText(summary) : summary,
+        ...(summaryI18n ? { summaryI18n } : {}),
+        status: 'blocked',
+        startedAt,
+        finishedAt: deniedFinishedAt,
+        elapsedMs: deniedFinishedAt - startedAt,
+        errorCode: 'ACTION_BLOCKED',
+        errorMessage: access.reason,
+        outputTail: '',
+      };
+      deps.activityLog.unshift(deniedEntry);
+      if (deps.activityLog.length > MAX_ACTIVITY_ENTRIES) {
+        deps.activityLog.length = MAX_ACTIVITY_ENTRIES;
+      }
+      deps.broadcastActivityEvent({ type: 'activity.start', entry: { ...deniedEntry } });
+      deps.broadcastActivityEvent({ type: 'activity.done', entry: { ...deniedEntry } });
+      return deniedResult;
+    }
+
+    deps.osUsers.touch(osUser.id, true);
+
+    // Apply any explicit work declaration (e.g. `declare: { action: "new_session" }`) BEFORE
+    // peeking live metadata so `peekLiveMeta` never creates an orphan inferred session beforehand.
+    const declaredMeta =
+      workDeclaration && sessionTracker
+        ? sessionTracker.applyDeclaration(workDeclaration, {
+            sessionId: meta?.sessionId,
+            client,
+            userId: osUser.id,
+            userDisplayName: osUser.displayName,
+            userColor: osUser.color,
+            title: meta?.turnTitle || summary,
+          })
+        : undefined;
+
     const liveTracePreview = sessionTracker?.peekLiveMeta({
       client,
       userId: osUser.id,
       userDisplayName: osUser.displayName,
       userColor: osUser.color,
-      sessionId: meta?.sessionId,
+      sessionId: declaredMeta?.sessionId ?? meta?.sessionId,
       title: meta?.turnTitle || summary,
     });
+    const startLiveHierarchy = liveTracePreview?.liveHierarchy ?? declaredMeta?.liveHierarchy;
 
     const entry: ActivityEntry = {
       actionId,
@@ -216,14 +272,24 @@ export function createMcpActionRunner(deps: {
       userId: osUser.id,
       userDisplayName: osUser.displayName,
       userColor: osUser.color,
-      ...(liveTracePreview?.sessionId ?? meta?.sessionId
-        ? { sessionId: liveTracePreview?.sessionId ?? meta?.sessionId }
+      ...(liveTracePreview?.sessionId ?? declaredMeta?.sessionId ?? meta?.sessionId
+        ? { sessionId: liveTracePreview?.sessionId ?? declaredMeta?.sessionId ?? meta?.sessionId }
         : {}),
-      ...(liveTracePreview?.traceId ? { traceId: liveTracePreview.traceId } : {}),
-      ...(liveTracePreview?.traceTitle ? { traceTitle: liveTracePreview.traceTitle } : {}),
-      ...(liveTracePreview?.turnId ? { turnId: liveTracePreview.turnId } : {}),
-      ...(liveTracePreview?.turnTitle ? { turnTitle: liveTracePreview.turnTitle } : {}),
-      ...(liveTracePreview?.traceSource ? { traceSource: liveTracePreview.traceSource } : {}),
+      ...(liveTracePreview?.traceId ?? declaredMeta?.traceId
+        ? { traceId: liveTracePreview?.traceId ?? declaredMeta?.traceId }
+        : {}),
+      ...(liveTracePreview?.traceTitle ?? declaredMeta?.traceTitle
+        ? { traceTitle: liveTracePreview?.traceTitle ?? declaredMeta?.traceTitle }
+        : {}),
+      ...(liveTracePreview?.turnId ?? declaredMeta?.turnId
+        ? { turnId: liveTracePreview?.turnId ?? declaredMeta?.turnId }
+        : {}),
+      ...(liveTracePreview?.turnTitle ?? declaredMeta?.turnTitle
+        ? { turnTitle: liveTracePreview?.turnTitle ?? declaredMeta?.turnTitle }
+        : {}),
+      ...(liveTracePreview?.traceSource ?? declaredMeta?.traceSource
+        ? { traceSource: liveTracePreview?.traceSource ?? declaredMeta?.traceSource }
+        : {}),
       ...(liveTracePreview?.phaseId ? { phaseId: liveTracePreview.phaseId } : {}),
       ...(liveTracePreview?.phaseKind ? { phaseKind: liveTracePreview.phaseKind } : {}),
       ...(liveTracePreview?.phaseTitle ? { phaseTitle: liveTracePreview.phaseTitle } : {}),
@@ -271,64 +337,6 @@ export function createMcpActionRunner(deps: {
     deps.activityLog.unshift(entry);
     if (deps.activityLog.length > MAX_ACTIVITY_ENTRIES) {
       deps.activityLog.length = MAX_ACTIVITY_ENTRIES;
-    }
-
-    const access = deps.osUsers.checkToolAccess(osUser, tool, effectiveInput);
-    if (!access.allowed) {
-      const deniedResult: ToolResponse<unknown> = {
-        ok: false,
-        epoch: intentEpoch,
-        controlState: deps.arbiter.getSnapshot().state,
-        error: { code: 'ACTION_BLOCKED', message: access.reason ?? 'Permission denied' },
-        disposition: { delivery: 'not_delivered', retry: 'safe' },
-      };
-      entry.status = 'blocked';
-      entry.finishedAt = Date.now();
-      entry.elapsedMs = entry.finishedAt - startedAt;
-      entry.errorCode = 'ACTION_BLOCKED';
-      entry.errorMessage = access.reason;
-      deps.broadcastActivityEvent({ type: 'activity.start', entry: { ...entry } });
-      deps.broadcastActivityEvent({ type: 'activity.done', entry: { ...entry } });
-      return deniedResult;
-    }
-
-    deps.osUsers.touch(osUser.id, true);
-
-    let startLiveHierarchy = liveTracePreview?.liveHierarchy;
-    if (workDeclaration && sessionTracker) {
-      const declaredMeta = sessionTracker.applyDeclaration(workDeclaration, {
-        sessionId: meta?.sessionId,
-        client,
-        userId: osUser.id,
-        userDisplayName: osUser.displayName,
-        userColor: osUser.color,
-      });
-      if (declaredMeta) {
-        const postDeclarePreview = sessionTracker.peekLiveMeta({
-          client,
-          userId: osUser.id,
-          userDisplayName: osUser.displayName,
-          userColor: osUser.color,
-          sessionId: meta?.sessionId,
-          title: meta?.turnTitle || summary,
-        });
-        if (declaredMeta.sessionId) entry.sessionId = declaredMeta.sessionId;
-        entry.traceId = declaredMeta.traceId;
-        entry.traceTitle = declaredMeta.traceTitle;
-        entry.turnId = declaredMeta.turnId;
-        entry.turnTitle = declaredMeta.turnTitle;
-        entry.traceSource = declaredMeta.traceSource;
-        if (postDeclarePreview.phaseId) entry.phaseId = postDeclarePreview.phaseId;
-        if (postDeclarePreview.phaseKind) entry.phaseKind = postDeclarePreview.phaseKind;
-        if (postDeclarePreview.phaseTitle) entry.phaseTitle = postDeclarePreview.phaseTitle;
-        if (typeof postDeclarePreview.phaseStepCount === 'number') {
-          entry.phaseStepCount = postDeclarePreview.phaseStepCount;
-        }
-        if (typeof postDeclarePreview.phaseElapsedMs === 'number') {
-          entry.phaseElapsedMs = postDeclarePreview.phaseElapsedMs;
-        }
-        startLiveHierarchy = postDeclarePreview.liveHierarchy ?? declaredMeta.liveHierarchy;
-      }
     }
 
     const wsFilesAction =

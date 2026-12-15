@@ -1547,11 +1547,17 @@ test('Wave 1 workspace-preview: /new-tab responds live to prefers-color-scheme a
     const cssRes = await fetch(`${preview.getOrigin()}${SPACE_PREVIEW_ROUTE_PREFIX}${htmlToken}/out/deck/style.css`);
     assert.equal(cssRes.status, 200);
 
-    // Non-HTML files (SVG, PDF, TXT) serve with safe MIME + loopback frame-ancestors AND least-privilege exact-file-only token
-    const svgRes = await fetch(svgUrl);
+    // Non-HTML files (SVG, PDF, TXT) serve with safe MIME + cross-origin CORP (for opaque sandboxed Quick Look iframes)
+    // and omit restrictive loopback-only frame-ancestors so embedded MCP App sidebars can preview deliverables cleanly.
+    const svgRes = await fetch(svgUrl, { headers: { Origin: 'null' } });
     assert.equal(svgRes.status, 200);
     assert.equal(svgRes.headers.get('content-type'), 'image/svg+xml');
-    assert.match(svgRes.headers.get('content-security-policy') ?? '', /frame-ancestors 'self' http:\/\/127\.0\.0\.1:\*/);
+    assert.equal(svgRes.headers.get('cross-origin-resource-policy'), 'cross-origin');
+    assert.equal(svgRes.headers.get('content-security-policy'), null);
+
+    // Untrusted non-null cross-origins remain blocked with 403
+    const evilOriginRes = await fetch(svgUrl, { headers: { Origin: 'https://evil.example' } });
+    assert.equal(evilOriginRes.status, 403);
 
     const pdfRes = await fetch(pdfUrl);
     assert.equal(pdfRes.status, 200);

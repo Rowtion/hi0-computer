@@ -457,6 +457,48 @@ class TestFirewallHardening(unittest.TestCase):
             # In 'all' mode, public internet is allowed (no catch-all -j REJECT at end)
             self.assertNotEqual(v4_rules[-1], "-j REJECT")
 
+    def test_firewall_syncs_proxy_env_and_etc_environment_on_port_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = os.path.join(tmp, "bin")
+            os.makedirs(bin_dir)
+            log_path, state_path = os.path.join(tmp, "ipt.log"), os.path.join(tmp, "ipt.state")
+            status_file = os.path.join(tmp, "fw.json")
+            run_policy = os.path.join(tmp, "run-policy.json")
+            lock_file = os.path.join(tmp, "fw.lock")
+            proxy_env_file = os.path.join(tmp, "hi0-proxy.env")
+            etc_env_file = os.path.join(tmp, "environment")
+            with open(etc_env_file, "w", encoding="utf-8") as f:
+                f.write("PATH=/usr/local/bin:/usr/bin\nHTTP_PROXY=http://192.168.64.1:52218\n")
+            _write_fake_iptables_bin(bin_dir, include_ip6tables=False, log_path=log_path, state_path=state_path)
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "HI0_FIREWALL_STATUS_FILE": status_file,
+                "HI0_EGRESS_RUN_POLICY_FILE": run_policy,
+                "HI0_EGRESS_LOCK_FILE": lock_file,
+                "HI0_PROXY_ENV_FILE": proxy_env_file,
+                "HI0_ETC_ENVIRONMENT_FILE": etc_env_file,
+                "HI0_WSL_MODE": "0",
+            }
+            payload = json.dumps({
+                "mode": "all",
+                "allowedDomains": [],
+                "egressProxyHost": "192.168.64.1",
+                "egressProxyPort": 17708,
+            })
+            proc = subprocess.run([FIREWALL_SH, payload], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            with open(proxy_env_file, "r", encoding="utf-8") as f:
+                sh_text = f.read()
+            self.assertIn("export HTTP_PROXY=http://192.168.64.1:17708", sh_text)
+            self.assertIn("export HTTPS_PROXY=http://192.168.64.1:17708", sh_text)
+            self.assertIn("export HI0_EGRESS_PROXY_URL=http://192.168.64.1:17708", sh_text)
+            with open(etc_env_file, "r", encoding="utf-8") as f:
+                etc_text = f.read()
+            self.assertIn("PATH=/usr/local/bin:/usr/bin", etc_text)
+            self.assertIn("HTTP_PROXY=http://192.168.64.1:17708", etc_text)
+            self.assertNotIn("52218", etc_text)
+
 
 if __name__ == "__main__":
     unittest.main()

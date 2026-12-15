@@ -238,12 +238,15 @@ export class InputArbiter {
     this.epoch += 1;
     return {
       snapshot: this.getSnapshot(),
-      releaseAllPressedInputs: false,
+      releaseAllPressedInputs: true,
       clearClipboard: false,
     };
   }
 
   canForwardClientDisplayCall(clientId: string): boolean {
+    if (this.state === 'PAUSED') {
+      return true;
+    }
     if (this.state !== 'HUMAN_TAKEOVER' && this.state !== 'AWAITING_HUMAN') {
       return false;
     }

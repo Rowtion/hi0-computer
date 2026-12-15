@@ -179,6 +179,13 @@ test('Single-stack MCP Apps: SEP-1865 negotiation, zero hidden polling tools, sl
     assert.ok(appDescriptor);
     assert.equal(appDescriptor.mimeType, MCP_APP_MIME_TYPE);
     assert.ok(appDescriptor._meta?.ui?.csp?.frameDomains?.includes(`http://127.0.0.1:${hub.port}`));
+    const statusRes = await fetch(`${hub.url}/api/status`, { headers: authHeaders });
+    const statusBody = (await statusRes.json()) as { previewOrigin?: string };
+    assert.ok(statusBody.previewOrigin, 'Hub /api/status must expose isolated previewOrigin');
+    assert.ok(
+      appDescriptor._meta?.ui?.csp?.frameDomains?.includes(statusBody.previewOrigin),
+      'MCP App CSP frameDomains must include isolated previewOrigin for Quick Look HTML iframes',
+    );
 
     const resRead = await fetch(`${hub.url}/mcp?user=antigravity-test`, {
       method: 'POST',

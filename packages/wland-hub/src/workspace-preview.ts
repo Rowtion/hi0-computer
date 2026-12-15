@@ -865,10 +865,16 @@ export function createWorkspacePreviewController(
     const method = (req.method ?? '').toUpperCase();
     const expectedOrigin = getOrigin();
     const rawOrigin = req.headers.origin;
+    const isNullSandboxOrigin =
+      typeof rawOrigin === 'string' &&
+      rawOrigin.trim().toLowerCase() === 'null' &&
+      (method === 'GET' || method === 'HEAD') &&
+      url.pathname.startsWith(SPACE_PREVIEW_ROUTE_PREFIX);
     if (
       expectedOrigin &&
       typeof rawOrigin === 'string' &&
       rawOrigin.trim() !== '' &&
+      !isNullSandboxOrigin &&
       rawOrigin.trim().toLowerCase() !== expectedOrigin
     ) {
       sendPreviewError(req, res, 403, 'Forbidden origin');
@@ -969,12 +975,10 @@ export function createWorkspacePreviewController(
     const extraAncestors = (options.getAllowedFrameAncestors?.() ?? [])
       .map((s) => s.trim())
       .filter((s) => s.length > 0 && !/[\r\n;'"<>]/.test(s));
-    const frameAncestors = [
-      "'self'",
-      'http://127.0.0.1:*',
-      'http://localhost:*',
-      ...extraAncestors,
-    ].join(' ');
+    const cspHeader =
+      extraAncestors.length > 0
+        ? `frame-ancestors ${["'self'", 'http://127.0.0.1:*', 'http://localhost:*', ...extraAncestors].join(' ')}`
+        : null;
 
     res.writeHead(200, {
       'Content-Type': resolved.mimeType,
@@ -982,8 +986,10 @@ export function createWorkspacePreviewController(
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'no-store',
       'Referrer-Policy': 'no-referrer',
-      'Cross-Origin-Resource-Policy': 'same-site',
-      'Content-Security-Policy': `frame-ancestors ${frameAncestors}`,
+      // Sandboxed Quick Look iframes omit `allow-same-origin` (opaque `null` origin),
+      // so sibling assets (images/CSS/JS) require `cross-origin` CORP on this isolated preview port.
+      'Cross-Origin-Resource-Policy': 'cross-origin',
+      ...(cspHeader ? { 'Content-Security-Policy': cspHeader } : {}),
       'X-Robots-Tag': 'noindex',
     });
     if (method === 'HEAD') {
@@ -1006,9 +1012,17 @@ export function createWorkspacePreviewController(
         return;
       }
       const rawOrigin = req.headers.origin;
+      const reqMethod = (req.method ?? '').toUpperCase();
+      const rawUrlStr = req.url ?? '/';
+      const isNullSandboxPreviewOrigin =
+        typeof rawOrigin === 'string' &&
+        rawOrigin.trim().toLowerCase() === 'null' &&
+        (reqMethod === 'GET' || reqMethod === 'HEAD') &&
+        rawUrlStr.startsWith(SPACE_PREVIEW_ROUTE_PREFIX);
       if (
         typeof rawOrigin === 'string' &&
         rawOrigin.trim() !== '' &&
+        !isNullSandboxPreviewOrigin &&
         rawOrigin.trim().toLowerCase() !== `http://${expectedHost}`
       ) {
         sendPreviewError(req, res, 403, 'Forbidden origin');

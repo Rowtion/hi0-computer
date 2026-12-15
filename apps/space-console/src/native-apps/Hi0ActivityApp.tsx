@@ -334,13 +334,7 @@ export function Hi0ActivityApp({
 
       const agentMeta = agentById.get(uid);
       const agentName = h.userDisplayName || agentMeta?.name || h.client || t('activity.defaultAgentName');
-      const status: RunStory['status'] = isRunning
-        ? 'running'
-        : h.turnStatus === 'error' || matchedSteps.some((s) => s.status === 'error')
-          ? 'error'
-          : h.turnStatus === 'blocked' || matchedSteps.some((s) => s.status === 'blocked')
-            ? 'blocked'
-            : 'ok';
+      const status: RunStory['status'] = isRunning ? 'running' : 'ok';
 
       stories.push({
         traceId: `${h.traceId}:${h.turnId || '0'}`,
@@ -380,13 +374,7 @@ export function Hi0ActivityApp({
       const uid = first.userId || first.client || 'agent';
       const agentMeta = agentById.get(uid);
       const agentName = first.userDisplayName || agentMeta?.name || first.client || t('activity.defaultAgentName');
-      const status: RunStory['status'] = isRunning
-        ? 'running'
-        : sorted.some((s) => s.status === 'error')
-          ? 'error'
-          : sorted.some((s) => s.status === 'blocked')
-            ? 'blocked'
-            : 'ok';
+      const status: RunStory['status'] = isRunning ? 'running' : 'ok';
       const totalElapsed =
         last.finishedAt && first.startedAt
           ? Math.max(0, last.finishedAt - first.startedAt)
@@ -489,18 +477,15 @@ export function Hi0ActivityApp({
     const elapsedText = formatDurationMs(liveElapsedMs, isRunning);
     const startClock = formatClockTime(story.startedAt, false);
 
-    const totalUnits = story.phases.length > 0 ? story.phases.length : Math.max(1, story.allSteps.length);
-    const doneUnits =
-      story.phases.length > 0
-        ? story.phases.filter((p) => p.status === 'ok').length
-        : story.allSteps.filter((s) => s.status === 'ok').length;
-
     const ringSegments = computeRingSegments(
       story.phases.length > 0 ? story.phases : story.allSteps,
     );
-    const progressSummary = isRunning
-      ? t('activity.run.progressRunning', { done: doneUnits, total: totalUnits })
-      : tp('activity.run.progressDone', story.stepCount);
+    const progressSummary =
+      story.stepCount > 0
+        ? tp('activity.run.steps', story.stepCount)
+        : isRunning
+          ? t('drawer.state.agentManaging')
+          : tp('activity.run.steps', story.stepCount);
 
     return (
       <section key={story.traceId} className="hi0-act-primary" data-status={story.status}>
@@ -530,12 +515,14 @@ export function Hi0ActivityApp({
               </span>
             ) : null}
 
-            <RunCompletionRing
-              segments={ringSegments}
-              status={story.status}
-              size={26}
-              reducedMotion={reducedMotion}
-            />
+            {isRunning ? (
+              <RunCompletionRing
+                segments={ringSegments}
+                status="running"
+                size={26}
+                reducedMotion={reducedMotion}
+              />
+            ) : null}
 
             {story.allSteps.length > 0 ? (
               <SpamSafeCopyButton
@@ -583,7 +570,9 @@ export function Hi0ActivityApp({
             setExpandedHistoryRuns((prev) => ({ ...prev, [story.traceId]: !open }))
           }
         >
-          <PhaseStatusCircle status={story.status} size={18} reducedMotion={reducedMotion} />
+          {isRunning ? (
+            <PhaseStatusCircle status="running" size={18} reducedMotion={reducedMotion} />
+          ) : null}
           <AgentBrandMark id={story.userId} color={story.agentColor} size={15} colored />
           <span className="hi0-act-history-item__title">{story.title}</span>
 

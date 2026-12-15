@@ -332,12 +332,12 @@ export function AgentActivityDrawer({
     return () => window.clearTimeout(timer);
   }, [runningEntry]);
 
-  const isVisuallyWorking = Boolean(runningEntry) || recentlyRunning;
   const isPaused = controlState === 'PAUSED';
   const isAwaitingHuman = controlState === 'AWAITING_HUMAN';
   const isHumanLocked = controlState === 'HUMAN_TAKEOVER' && controlLocked;
   const isLockedMode = isHumanLocked || isAwaitingHuman;
-  const isAgentShieldActive = controlState === 'AGENT_CONTROL';
+  const isAgentShieldActive = controlState === 'AGENT_CONTROL' || agentStageActive;
+  const isVisuallyWorking = Boolean(runningEntry) || recentlyRunning || isAgentShieldActive;
 
   const hasHistoryOrOutputs = entries.length > 0 || recentOutputs.length > 0;
   const isUnconnectedSystem = mcpClientsLoaded && connectedAgentCount === 0;
@@ -513,6 +513,9 @@ export function AgentActivityDrawer({
         ? 20
         : 18;
 
+  const latestPhaseTitle =
+    liveHierarchies[0]?.phases[liveHierarchies[0].phases.length - 1]?.title;
+
   const compactTitle = runningEntry
     ? runningEntry.phaseTitle ||
       runningEntry.turnTitle ||
@@ -521,9 +524,14 @@ export function AgentActivityDrawer({
       ? controlState === 'AWAITING_HUMAN'
         ? t('desktop.control.awaitingHuman')
         : t('drawer.state.locked')
-      : liveHierarchies[0]?.traceTitle ||
-        entries[0]?.phaseTitle ||
-        (entries[0] ? formatActivitySummary(entries[0], locale) : t('drawer.state.hi0Ready'));
+      : isAgentShieldActive
+        ? latestPhaseTitle ||
+          liveHierarchies[0]?.traceTitle ||
+          entries[0]?.phaseTitle ||
+          (entries[0] ? formatActivitySummary(entries[0], locale) : t('drawer.state.agentManaging'))
+        : liveHierarchies[0]?.traceTitle ||
+          entries[0]?.phaseTitle ||
+          (entries[0] ? formatActivitySummary(entries[0], locale) : t('drawer.state.hi0Ready'));
 
   const compactBadge =
     runningEntry?.planStepIndex && runningEntry?.planTotalSteps
@@ -677,42 +685,6 @@ export function AgentActivityDrawer({
                     </button>
                   ) : null}
                 </motion.div>
-              ) : (morphMode === 'idle' || morphMode === 'unconnected') &&
-                (isAgentShieldActive || agentStageActive) &&
-                onLockHuman ? (
-                <motion.div
-                  key="mode-agent-shield-idle"
-                  layout={reducedMotion ? false : 'position'}
-                  className="hi0-di-pill-row"
-                  initial={{ opacity: 0 }}
-                  animate={{
-                    opacity: 1,
-                    transition: { delay: reducedMotion ? 0 : 0.04, duration: 0.16, ease: [0.16, 1, 0.3, 1] },
-                  }}
-                  exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
-                >
-                  <button
-                    type="button"
-                    className="hi0-di-pill-main"
-                    aria-expanded={false}
-                    onClick={() => onOpenChange(true)}
-                  >
-                    <span className="hi0-di-pill-left">
-                      <span className="hi0-di-status-dot" data-tone="ready" aria-hidden="true" />
-                      <MorphingLabel text={t('drawer.state.agentManaging')} className="hi0-di-pill-idle-text" />
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className="hi0-di-pill-cta hi0-di-pill-cta--handback"
-                    data-action="take-over"
-                    aria-label={t('drawer.action.takeOver')}
-                    onClick={onLockHuman}
-                  >
-                    <Hand size={10.5} aria-hidden="true" />
-                    <span>{t('drawer.action.takeOver')}</span>
-                  </button>
-                </motion.div>
               ) : morphMode === 'idle' || morphMode === 'locked' || morphMode === 'unconnected' ? (
                 <motion.button
                   key="mode-status-pill"
@@ -751,9 +723,7 @@ export function AgentActivityDrawer({
                           : t('drawer.state.locked')
                         : morphMode === 'unconnected'
                           ? t('drawer.state.unconnected')
-                          : agentStageActive
-                            ? t('drawer.state.agentManaging')
-                            : t('drawer.state.hi0Ready')
+                          : t('drawer.state.hi0Ready')
                     }
                     className={
                       morphMode === 'locked'
@@ -990,7 +960,7 @@ export function AgentActivityDrawer({
                             <Lock size={11.5} strokeWidth={2.35} aria-hidden="true" />
                           </motion.button>
                         </Tooltip>
-                      ) : onLockHuman ? (
+                      ) : !isVisuallyWorking && !isPaused && onLockHuman ? (
                         <Tooltip content={t('drawer.action.lockTitle')}>
                           <button
                             type="button"

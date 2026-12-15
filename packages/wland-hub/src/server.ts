@@ -1021,8 +1021,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (!gatewayIp) {
       return egressProxy.getContainerGatewayEndpoint();
     }
+    const preferredPort = port > 0 ? port + 8 : undefined;
     return await egressProxy
-      .ensureContainerGatewayListener(gatewayIp)
+      .ensureContainerGatewayListener(gatewayIp, { preferredPort })
       .catch(() => egressProxy.getContainerGatewayEndpoint());
   };
   options.vm?.setEgressProxyEndpointResolver?.(resolveContainerEgressEndpoint);
@@ -1876,14 +1877,21 @@ export async function createHubServer(options: HubServerOptions = {}) {
   });
   mcpAppLiveRef = mcpAppLive;
 
+  const getMcpAppExtraFrameOrigins = (): string[] => {
+    const previewOrigin = workspacePreview.getOrigin();
+    return previewOrigin ? [previewOrigin] : [];
+  };
+
   const mcpHttpRoutes = createMcpHttpRouteHandler({
     requireBearerToken: options.requireMcpBearerToken,
     isTrustedHubSession: (req) => hasValidHubSession(req),
     getActivePort: () => actualPort ?? port,
     mcpApp: {
       buildViewerMeta: mcpAppLive.buildViewerMeta,
-      buildResourceDescriptors: () => buildMcpAppResourceDescriptors(getMcpAppHttpOrigin()),
-      readAppResource: (uri) => readHi0McpAppResourceByUri(uri, getMcpAppHttpOrigin()),
+      buildResourceDescriptors: () =>
+        buildMcpAppResourceDescriptors(getMcpAppHttpOrigin(), getMcpAppExtraFrameOrigins()),
+      readAppResource: (uri) =>
+        readHi0McpAppResourceByUri(uri, getMcpAppHttpOrigin(), getMcpAppExtraFrameOrigins()),
       handleEntrypointLaunch: mcpAppLive.handleEntrypointLaunch,
       revokeSession: (sid) => {
         mcpViewerGrants.revokeSession(sid);
@@ -2592,7 +2600,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const vmSt = options.vm ? await options.vm.status().catch(() => null) : null;
       const catalog = buildMcpResourcesCatalog({
         apps: vmSt?.apps ?? [],
-        appResourceDescriptors: buildMcpAppResourceDescriptors(getMcpAppHttpOrigin()),
+        appResourceDescriptors: buildMcpAppResourceDescriptors(
+          getMcpAppHttpOrigin(),
+          getMcpAppExtraFrameOrigins(),
+        ),
       });
       sendJson(res, 200, {
         ok: true,
@@ -2606,7 +2617,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const body = (await readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
       const uri = typeof body.uri === 'string' ? body.uri.trim() : '';
       if (isMcpAppUiResourceUri(uri)) {
-        const appRes = readHi0McpAppResourceByUri(uri, getMcpAppHttpOrigin());
+        const appRes = readHi0McpAppResourceByUri(
+          uri,
+          getMcpAppHttpOrigin(),
+          getMcpAppExtraFrameOrigins(),
+        );
         const caller =
           typeof req.headers['x-hi0-user'] === 'string' ? req.headers['x-hi0-user'].trim() : 'stdio';
         console.log(`[hi0-mcp] resources/read uri=${uri} client=${caller || 'stdio'} ok=${Boolean(appRes)}`);

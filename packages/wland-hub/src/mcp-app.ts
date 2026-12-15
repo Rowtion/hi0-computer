@@ -308,7 +308,10 @@ export class McpViewerGrantStore {
   }
 }
 
-export function resolveMcpAppCspDomains(httpOrigin: string): {
+export function resolveMcpAppCspDomains(
+  httpOrigin: string,
+  extraFrameOrigins?: readonly string[],
+): {
   httpOrigin: string;
   wsOrigin: string;
   connectDomains: string[];
@@ -321,23 +324,42 @@ export function resolveMcpAppCspDomains(httpOrigin: string): {
   const wsOrigin = cleanHttp.replace(/^http/i, 'ws');
   const connectDomains = new Set<string>([cleanHttp, wsOrigin]);
   const frameDomains = new Set<string>([cleanHttp]);
-  try {
-    const parsed = new URL(cleanHttp);
-    const portSuffix = parsed.port ? `:${parsed.port}` : '';
-    const isLocalHost =
-      parsed.hostname === '127.0.0.1' ||
-      parsed.hostname === 'localhost' ||
-      parsed.hostname === 'hi0.localhost';
-    if (isLocalHost) {
-      for (const host of ['127.0.0.1', 'localhost', 'hi0.localhost']) {
-        const alt = `${parsed.protocol}//${host}${portSuffix}`;
-        frameDomains.add(alt);
-        connectDomains.add(alt);
-        connectDomains.add(alt.replace(/^http/i, 'ws'));
+  const addLocalAliases = (originStr: string, includeConnect: boolean): void => {
+    try {
+      const parsed = new URL(originStr);
+      const base = `${parsed.protocol}//${parsed.host}`;
+      frameDomains.add(base);
+      if (includeConnect) {
+        connectDomains.add(base);
+        connectDomains.add(base.replace(/^http/i, 'ws'));
+      }
+      const portSuffix = parsed.port ? `:${parsed.port}` : '';
+      const isLocalHost =
+        parsed.hostname === '127.0.0.1' ||
+        parsed.hostname === 'localhost' ||
+        parsed.hostname === 'hi0.localhost';
+      if (isLocalHost) {
+        for (const host of ['127.0.0.1', 'localhost', 'hi0.localhost']) {
+          const alt = `${parsed.protocol}//${host}${portSuffix}`;
+          frameDomains.add(alt);
+          if (includeConnect) {
+            connectDomains.add(alt);
+            connectDomains.add(alt.replace(/^http/i, 'ws'));
+          }
+        }
+      }
+    } catch {
+      // Keep base origins
+    }
+  };
+  addLocalAliases(cleanHttp, true);
+  if (extraFrameOrigins) {
+    for (const rawExtra of extraFrameOrigins) {
+      const trimmed = rawExtra.trim().replace(/\/+$/, '');
+      if (/^https?:\/\//i.test(trimmed)) {
+        addLocalAliases(trimmed, false);
       }
     }
-  } catch {
-    // Keep base origins
   }
   return {
     httpOrigin: cleanHttp,
@@ -371,6 +393,7 @@ function resolveBundledHtmlPath(filename: string, envVar: string): string | null
 
 export function buildMcpAppResourceDescriptors(
   httpOrigin: string,
+  extraFrameOrigins?: readonly string[],
 ): Array<{
   uri: string;
   name: string;
@@ -378,7 +401,7 @@ export function buildMcpAppResourceDescriptors(
   mimeType: string;
   _meta: Record<string, unknown>;
 }> {
-  const { connectDomains, frameDomains } = resolveMcpAppCspDomains(httpOrigin);
+  const { connectDomains, frameDomains } = resolveMcpAppCspDomains(httpOrigin, extraFrameOrigins);
   return [
     {
       uri: HI0_MCP_APP_RESOURCE_URI,
@@ -399,6 +422,7 @@ export function buildMcpAppResourceDescriptors(
 export function readHi0McpAppResourceByUri(
   uri: string,
   httpOrigin: string,
+  extraFrameOrigins?: readonly string[],
 ): {
   contents: Array<{
     uri: string;
@@ -418,7 +442,7 @@ export function readHi0McpAppResourceByUri(
   } catch {
     return null;
   }
-  const { connectDomains, frameDomains } = resolveMcpAppCspDomains(httpOrigin);
+  const { connectDomains, frameDomains } = resolveMcpAppCspDomains(httpOrigin, extraFrameOrigins);
   return {
     contents: [
       {

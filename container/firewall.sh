@@ -2,7 +2,7 @@
 set -eu
 
 exec python3 - "$@" <<'PY'
-import hashlib, ipaddress, json, os, pwd, re, shutil, struct, subprocess, sys, urllib.parse
+import hashlib, ipaddress, json, os, pwd, re, shlex, shutil, struct, subprocess, sys, urllib.parse
 try:
     import fcntl
 except ImportError:
@@ -11,6 +11,11 @@ except ImportError:
 STATUS_FILE = os.environ.get("HI0_FIREWALL_STATUS_FILE", "/run/hi0-firewall.json")
 POLICY_RUN_FILE = os.environ.get("HI0_EGRESS_RUN_POLICY_FILE", "/run/hi0-egress-policy.json")
 LOCK_FILE = os.environ.get("HI0_EGRESS_LOCK_FILE", "/run/hi0-egress.lock")
+PROXY_ENV_FILE = os.environ.get("HI0_PROXY_ENV_FILE", "/run/hi0-proxy.env")
+ETC_ENV_FILE = os.environ.get(
+    "HI0_ETC_ENVIRONMENT_FILE",
+    "" if "HI0_PROXY_ENV_FILE" in os.environ else "/etc/environment",
+)
 RESOLV_CONF = os.environ.get("HI0_RESOLV_CONF", "/etc/resolv.conf")
 PROC_NET_ROUTE = os.environ.get("HI0_PROC_NET_ROUTE", "/proc/net/route")
 CGROUP_ROOT = os.environ.get("HI0_CGROUP_ROOT", "/sys/fs/cgroup")
@@ -233,6 +238,63 @@ def apply_chain(tool, cidrs, nameservers, mode, proxy_host, proxy_port, extra_ip
         if staged:
             remove_hooks(tool, STAGE_CHAIN_NAME, wsl_mode, cg_path); _run(tool, ["-F", STAGE_CHAIN_NAME]); _run(tool, ["-X", STAGE_CHAIN_NAME])
 
+def sync_proxy_env_files(proxy_host, proxy_port):
+    if not proxy_host or not proxy_port:
+        return
+    try:
+        ip = ipaddress.ip_address(str(proxy_host).split("%", 1)[0])
+        host_fmt = f"[{ip}]" if ip.version == 6 else str(ip)
+    except ValueError:
+        return
+    proxy_url = f"http://{host_fmt}:{int(proxy_port)}"
+    no_proxy = (os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or "localhost,127.0.0.1,::1,.localhost").strip()
+    if not no_proxy or any(ord(c) < 32 or ord(c) == 127 for c in no_proxy):
+        no_proxy = "localhost,127.0.0.1,::1,.localhost"
+    pairs = [
+        ("HI0_EGRESS_PROXY_URL", proxy_url),
+        ("HTTP_PROXY", proxy_url),
+        ("http_proxy", proxy_url),
+        ("HTTPS_PROXY", proxy_url),
+        ("https_proxy", proxy_url),
+        ("ALL_PROXY", proxy_url),
+        ("all_proxy", proxy_url),
+        ("NO_PROXY", no_proxy),
+        ("no_proxy", no_proxy),
+    ]
+    proxy_keys = {k for k, _ in pairs}
+    if PROXY_ENV_FILE and not os.path.islink(PROXY_ENV_FILE):
+        try:
+            if os.path.dirname(PROXY_ENV_FILE):
+                os.makedirs(os.path.dirname(PROXY_ENV_FILE), exist_ok=True)
+            tmp_sh = f"{PROXY_ENV_FILE}.tmp.{os.getpid()}"
+            with open(tmp_sh, "w", encoding="utf-8") as f:
+                for k, v in pairs:
+                    f.write(f"export {k}={shlex.quote(v)}\n")
+            os.chmod(tmp_sh, 0o644)
+            os.replace(tmp_sh, PROXY_ENV_FILE)
+        except OSError:
+            pass
+    if ETC_ENV_FILE and not os.path.islink(ETC_ENV_FILE):
+        try:
+            kept = []
+            if os.path.isfile(ETC_ENV_FILE):
+                with open(ETC_ENV_FILE, "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        k = line.split("=", 1)[0].strip() if "=" in line else ""
+                        if k not in proxy_keys:
+                            kept.append(line.rstrip("\r\n"))
+            for k, v in pairs:
+                kept.append(f"{k}={v}")
+            if os.path.dirname(ETC_ENV_FILE):
+                os.makedirs(os.path.dirname(ETC_ENV_FILE), exist_ok=True)
+            tmp_env = f"{ETC_ENV_FILE}.tmp.{os.getpid()}"
+            with open(tmp_env, "w", encoding="utf-8") as f:
+                f.write("\n".join(kept) + "\n")
+            os.chmod(tmp_env, 0o644)
+            os.replace(tmp_env, ETC_ENV_FILE)
+        except OSError:
+            pass
+
 def _run_locked():
     refresh, req = "--refresh-if-changed" in sys.argv[1:], {}
     for a in sys.argv[1:]:
@@ -260,6 +322,7 @@ def _run_locked():
             atomic_write_json(POLICY_RUN_FILE, {"mode": mode, "allowedDomains": allowed, "egressProxyHost": proxy_host, "egressProxyPort": proxy_port, "extraAllowedIps": extra_v4 + extra_v6})
         except OSError:
             pass
+    sync_proxy_env_files(proxy_host, proxy_port)
     if not shutil.which("iptables"):
         return _emit({"ok": False, "firewallActive": False, "mode": mode, "egressMode": mode, "allowedDomains": allowed, "blockedCidrs": [], "error": "iptables binary not installed"})
     v4_ns, v6_ns = (read_nameservers(False), read_nameservers(True)) if mode == "all" else ([], [])

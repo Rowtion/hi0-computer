@@ -50,3 +50,58 @@ test('unlocked idleYield permits any local human console client while locked tak
   assert.equal(arbiter.canForwardClientDisplayCall('mcp-console'), true);
   assert.equal(arbiter.canForwardClientDisplayCall('local-console'), false);
 });
+
+test('PAUSED blocks all agent tools while letting the user operate desktop, and resume bumps epoch', () => {
+  const arbiter = new InputArbiter();
+  const paused = arbiter.pause();
+  assert.equal(paused.snapshot.state, 'PAUSED');
+  assert.equal(arbiter.canForwardClientDisplayCall('local-console'), true);
+  assert.equal(arbiter.canForwardClientDisplayCall('mcp-console'), true);
+  const blocked = arbiter.guardMcpTool('hi0_execute');
+  assert.ok(blocked && blocked.error?.code === 'HUMAN_IN_CONTROL');
+
+  const resumed = arbiter.resume();
+  assert.equal(resumed.snapshot.state, 'AGENT_CONTROL');
+  assert.equal(resumed.snapshot.epoch, 1);
+  assert.equal(resumed.releaseAllPressedInputs, true);
+  assert.equal(arbiter.canForwardClientDisplayCall('local-console'), false);
+});
+
+test('ActivitySessionTracker new_session discards empty placeholder sessions and settles prior running session', async () => {
+  const { ActivitySessionTracker } = await import('../src/activity.js');
+  const tracker = new ActivitySessionTracker();
+
+  // Simulate pre-declaration peek creating an empty placeholder, followed immediately by new_session
+  tracker.peekLiveMeta({ sessionId: 'stdio_1', client: 'antigravity', title: 'Search Hi0 · chart' });
+  const declared = tracker.applyDeclaration(
+    { action: 'new_session', sessionTitle: 'Live Verification', turnTitle: 'Browse & Chart' },
+    { sessionId: 'stdio_1', client: 'antigravity' },
+  );
+  assert.equal(declared.traceTitle, 'Live Verification');
+  const hierarchies = tracker.getLiveHierarchies();
+  assert.equal(hierarchies.length, 1, 'Empty pre-declaration placeholder must not leak as orphan session');
+  assert.equal(hierarchies[0]?.traceTitle, 'Live Verification');
+
+  // Record a completed step, then start another new_session while previous is still running
+  tracker.recordCompletedActivity({
+    actionId: 'a1',
+    client: 'antigravity',
+    sessionId: 'stdio_1',
+    tier: 'T0',
+    tool: 'hi0_search',
+    summary: 'Search Hi0 · chart',
+    status: 'ok',
+    startedAt: Date.now() - 50,
+    finishedAt: Date.now(),
+    outputTail: '',
+  });
+  tracker.peekLiveMeta({ sessionId: 'stdio_1', client: 'antigravity' });
+  tracker.applyDeclaration(
+    { action: 'new_session', sessionTitle: 'Second Run' },
+    { sessionId: 'stdio_1', client: 'antigravity' },
+  );
+  const afterSecond = tracker.getLiveHierarchies();
+  assert.equal(afterSecond.length, 2);
+  const prev = afterSecond.find((h) => h.traceTitle === 'Live Verification');
+  assert.equal(prev?.turnStatus, 'ok', 'Previous running session must settle when new_session starts');
+});

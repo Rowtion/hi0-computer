@@ -877,20 +877,13 @@
   box-shadow: 0 0 0 2.5px var(--hi0-card, #0b0e13);
 }
 
+.hi0-act-step__dot[data-status='done'],
 .hi0-act-step__dot[data-status='ok'] {
-  background: color-mix(in srgb, var(--hi0-success, #16803f) 72%, #94a3b8);
+  background: var(--hi0-ink-tertiary, rgba(97, 103, 117, 0.55));
 }
 
 .hi0-act-step__dot[data-status='running'] {
   background: var(--hi0-accent, #1868c4);
-}
-
-.hi0-act-step__dot[data-status='error'] {
-  background: var(--hi0-danger, #c93838);
-}
-
-.hi0-act-step__dot[data-status='blocked'] {
-  background: var(--hi0-warning, #b5660a);
 }
 
 .hi0-act-step__summary {

@@ -1127,6 +1127,23 @@ export class ActivitySessionTracker {
     let sess: InternalSessionState | undefined;
 
     if (decl.action === 'new_session') {
+      const prevId = this.bucketToTraceId.get(bucketKey);
+      const prevSess = prevId ? this.sessions.get(prevId) : undefined;
+      if (prevSess) {
+        if (prevSess.totalSteps === 0 && prevSess.currentTurn.phases.length === 0) {
+          this.sessions.delete(prevSess.traceId);
+        } else if (prevSess.currentTurn.status === 'running') {
+          prevSess.currentTurn.status = 'ok';
+          prevSess.currentTurn.finishedAt = now;
+          for (const ph of prevSess.currentTurn.phases) {
+            if (ph.status === 'running') {
+              ph.status = 'ok';
+              ph.finishedAt = now;
+              ph.elapsedMs = Math.max(0, now - ph.startedAt);
+            }
+          }
+        }
+      }
       sess = this.createSession(bucketKey, {
         ...ctx,
         sessionId: decl.sessionId ?? ctx.sessionId,

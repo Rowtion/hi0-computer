@@ -240,6 +240,53 @@ test('AgentActivityDrawer wires Working + Stop, single Locked takeover state (no
   );
   assert.match(workingHtml, /data-action="stop-agent"/, 'Working state must render Stop action');
 
+  // Between tool calls while still in AGENT_CONTROL, Dynamic Island stays in the single unified working pill
+  // with Stop (never flashing a separate "Agent Running [Take Over]" pill)
+  const agentGapHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: false,
+      onOpenChange: () => undefined,
+      controlState: 'AGENT_CONTROL',
+      entries: [
+        {
+          actionId: 'done-gap-1',
+          client: 'antigravity',
+          tier: 'T0',
+          tool: 'hi0_execute',
+          summary: 'Browse GitHub Trending',
+          phaseTitle: 'Browse GitHub Trending',
+          status: 'ok',
+          startedAt: Date.now() - 3000,
+          outputTail: '',
+        },
+      ],
+      recentOutputs: [],
+      recentClientCount: 1,
+      mcpClientsLoaded: true,
+      connectedAgentCount: 1,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onPauseAgent: () => undefined,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(agentGapHtml, /data-state="working"/, 'AGENT_CONTROL tool gap must remain in working state');
+  assert.match(agentGapHtml, /data-action="stop-agent"/, 'AGENT_CONTROL tool gap must keep unified Stop action');
+  assert.doesNotMatch(agentGapHtml, /data-action="take-over"/, 'Separate Take Over button must be retired');
+
+  // Settled Activity glyphs never render pass/fail checkmarks or error crosses
+  const { PhaseStatusCircle, RunCompletionRing } = await import('../src/agent-island/PhaseGlyphs');
+  const settledPhaseHtml = renderToStaticMarkup(
+    React.createElement(PhaseStatusCircle, { status: 'error', size: 18 }),
+  );
+  assert.doesNotMatch(settledPhaseHtml, /--error|--ok|<svg/i, 'Settled phase indicator must stay neutral without pass/fail icons');
+  const settledRingHtml = renderToStaticMarkup(
+    React.createElement(RunCompletionRing, { segments: ['done'], status: 'error', size: 22 }),
+  );
+  assert.equal(settledRingHtml, '', 'Settled runs must omit pass/fail completion ring badges');
+
   const unlockedIdleHtml = renderToStaticMarkup(
     React.createElement(AgentActivityDrawer, {
       open: false,
@@ -601,7 +648,7 @@ test('Quick Look Studio iframe CSP allows loopback/hi0.localhost origins and MCP
   assert.equal(opened.length, 0);
 });
 
-test('UX P0-3 Dynamic Island state machine distinguishes PAUSED, idle AGENT_CONTROL takeover, AWAITING_HUMAN, and locked state', async () => {
+test('UX P0-3 Dynamic Island state machine distinguishes PAUSED, unified AGENT_CONTROL working, AWAITING_HUMAN, and locked state', async () => {
   const { AgentActivityDrawer } = await import('../src/agent-island');
 
   const baseProps = {
@@ -632,14 +679,16 @@ test('UX P0-3 Dynamic Island state machine distinguishes PAUSED, idle AGENT_CONT
   assert.match(pausedHtml, /data-state="paused"/);
   assert.match(pausedHtml, /data-action="resume-agent"/);
 
-  // 2. Idle AGENT_CONTROL (control shield blocking desktop) exposes inline Take Over CTA (connected AND unconnected)
+  // 2. AGENT_CONTROL (including between tool calls) stays in unified working pill with Stop CTA (no separate Take Over)
   const shieldIdleHtml = renderToStaticMarkup(
     React.createElement(AgentActivityDrawer, {
       ...baseProps,
       controlState: 'AGENT_CONTROL',
     }),
   );
-  assert.match(shieldIdleHtml, /data-action="take-over"/);
+  assert.match(shieldIdleHtml, /data-state="working"/);
+  assert.match(shieldIdleHtml, /data-action="stop-agent"/);
+  assert.doesNotMatch(shieldIdleHtml, /data-action="take-over"/);
   assert.match(shieldIdleHtml, /Agent Active/);
 
   const shieldUnconnectedHtml = renderToStaticMarkup(
@@ -652,9 +701,10 @@ test('UX P0-3 Dynamic Island state machine distinguishes PAUSED, idle AGENT_CONT
   );
   assert.match(
     shieldUnconnectedHtml,
-    /data-action="take-over"/,
-    'Unconnected AGENT_CONTROL with control shield active must still expose inline Take Over CTA',
+    /data-action="stop-agent"/,
+    'Unconnected AGENT_CONTROL with control shield active must expose unified Stop CTA',
   );
+  assert.doesNotMatch(shieldUnconnectedHtml, /data-action="take-over"/);
 
   // 3. AWAITING_HUMAN exposes Hand Back CTA (distinct from locked Unlock CTA)
   const awaitingHtml = renderToStaticMarkup(

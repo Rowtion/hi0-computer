@@ -185,9 +185,52 @@ def _has_system_dri() -> bool:
     return False
 
 
+_LIVE_PROXY_ENV_KEYS = frozenset(
+    {
+        "HI0_EGRESS_PROXY_URL",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    }
+)
+
+
+def _overlay_live_proxy_env(env: dict[str, str], proxy_env_path: str = "/run/hi0-proxy.env") -> dict[str, str]:
+    """Refresh proxy env vars from /run/hi0-proxy.env so GUI apps and terminals follow Hub restarts."""
+    try:
+        if not os.path.isfile(proxy_env_path) or os.path.islink(proxy_env_path):
+            return env
+        with open(proxy_env_path, "r", encoding="utf-8", errors="ignore") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export ") :].strip()
+                if "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                if key not in _LIVE_PROXY_ENV_KEYS:
+                    continue
+                val = val.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                    val = val[1:-1]
+                if val:
+                    env[key] = val
+    except OSError:
+        pass
+    return env
+
+
 def _gui_env(wayland_display: str = "wayland-0") -> dict[str, str]:
     """Build consistent Wayland, XDG theme, locale, and AT-SPI2 environment for GUI apps."""
-    env = os.environ.copy()
+    env = _overlay_live_proxy_env(os.environ.copy())
     # Never leak the Hub<->launcher auth token into child GUI applications
     env.pop("HI0_LAUNCHER_TOKEN", None)
     user_paths = "/opt/hi0-apps/user/bin:/opt/hi0-apps/user/python/bin:/opt/hi0-apps/user/npm-global/bin:/opt/hi0-apps/user/bun/bin:/home/guiuser/.local/bin:/usr/games"
