@@ -1,12 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  Hand,
-  PanelLeft,
-  PanelRight,
-  Pin,
-} from 'lucide-react';
-import {
   createWland,
   createWsLink,
   ROLE_TOPLEVEL,
@@ -64,13 +58,6 @@ export interface RendererStats {
   canvas2d: number;
 }
 
-export interface CapsuleActionPayload {
-  key: string;
-  appId: string;
-  title: string;
-  mode: 'takeover';
-}
-
 export interface AgentStageIdentity {
   label: string;
   color: string;
@@ -112,24 +99,12 @@ export interface WlandStageProps {
   allocateWindowZ?: () => number;
   getTopWindowZ?: () => number;
   onWaylandWindowFocus?: () => void;
-  onCapsuleAction?: (payload: CapsuleActionPayload) => void;
   onWlandReady?: (wl: Wland | null) => void;
   onWindowsChange?: (windows: WindowEntry[], stats: RendererStats) => void;
   onHostBrowserOpenReady?: (openHostBrowser: (() => Promise<boolean>) | null) => void;
 }
 
 type DragSnapZone = 'left' | 'right' | 'maximize' | null;
-
-interface OpenCapsuleState {
-  key: string;
-  appId: string;
-  title: string;
-  x: number;
-  y: number;
-  maximized: boolean;
-  fullscreen: boolean;
-  pinned: boolean;
-}
 
 interface AgentWindowGeometry {
   key: string;
@@ -143,7 +118,7 @@ const TITLEBAR_HEIGHT = 34;
 const DOCK_CLEARANCE = 96;
 const MAXIMIZE_TOP_OFFSET = 60;
 const MAXIMIZE_SIDE_INSET = 12;
-const BROWSER_CAPSULE_KEY = '__hi0_browser__';
+const HOST_BROWSER_WINDOW_KEY = '__hi0_browser__';
 
 type WaylandStageSyncCallback = (info: {
   visibleWaylandCount: number;
@@ -154,9 +129,8 @@ type WaylandStageSyncCallback = (info: {
 interface WindowZCoordinator {
   windowZMap: Map<string, number>;
   nativeFocused: boolean;
-  raiseKey: (key: string, el?: HTMLElement | null, pinned?: boolean, notifyFocus?: boolean) => number;
+  raiseKey: (key: string, el?: HTMLElement | null, notifyFocus?: boolean) => number;
   getOrAssignKey: (key: string, notifyIfNew?: boolean) => number;
-  effectiveZ: (baseZ: number, pinned: boolean) => number;
   bindPointerRaise: (vw: ViewWindow) => void;
 }
 
@@ -317,7 +291,6 @@ function attachWindowDecorations(
   onMinimizeKey: (key: string) => void,
   onRestoreKey: (key: string) => void,
   onSnapKey: (key: string, side: SnapSide) => void,
-  onToggleCapsule: (key: string, anchor: DOMRect) => void,
   onDragSnapChange: (zone: DragSnapZone) => void,
   isAgentReadOnly = false,
 ): void {
@@ -386,21 +359,6 @@ function attachWindowDecorations(
     titleSpan.className = 'hi0-win-title';
     brand.append(iconWrap, titleSpan);
 
-    const pill = document.createElement('button');
-    pill.type = 'button';
-    pill.className = 'hi0-win-pill';
-    pill.setAttribute('aria-label', t('stage.capsule.aria'));
-    pill.addEventListener('pointerdown', (ev) => {
-      if (ev.button !== 0) return;
-      ev.stopPropagation();
-    });
-    pill.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      const current = wl.windows().find((w) => w.key === viewWin.key);
-      current?.raise();
-      onToggleCapsule(viewWin.key, pill.getBoundingClientRect());
-    });
-
     const controls = document.createElement('div');
     controls.className = 'hi0-win-controls';
 
@@ -447,7 +405,7 @@ function attachWindowDecorations(
     });
 
     controls.append(minBtn, maxBtn, closeBtn);
-    bar.append(brand, pill, controls);
+    bar.append(brand, controls);
 
     bar.addEventListener('dblclick', (ev) => {
       if ((ev.target as HTMLElement).closest('button')) return;
@@ -588,12 +546,6 @@ function attachWindowDecorations(
   if (titleEl && titleEl.textContent !== badge.label) {
     titleEl.textContent = badge.label;
   }
-  const pillBtn = bar.querySelector<HTMLButtonElement>('.hi0-win-pill');
-  if (pillBtn) {
-    const capsuleLabel = t('stage.capsule.aria');
-    pillBtn.setAttribute('aria-label', capsuleLabel);
-    pillBtn.title = capsuleLabel;
-  }
   const minBtnEl = bar.querySelector<HTMLButtonElement>('.hi0-win-ghost--minimize');
   if (minBtnEl) {
     const label = t('stage.window.minimize');
@@ -678,14 +630,12 @@ function syncAllWindows(
   apps: readonly GuestAppInfo[],
   controlState: ControlState,
   hiddenKeys: Set<string>,
-  pinnedKeys: Set<string>,
   knownKeys: Set<string>,
   initializedKnownKeys: { current: boolean },
   lastFocusedRef: { current: string | null },
   pendingSnaps: Map<string, SnapSide>,
   hostEl: HTMLElement | null,
   onNotify: () => void,
-  onToggleCapsule: (key: string, anchor: DOMRect) => void,
   onDragSnapChange: (zone: DragSnapZone) => void,
   zCoord: WindowZCoordinator,
   onWaylandStageSync?: WaylandStageSyncCallback,
@@ -698,14 +648,11 @@ function syncAllWindows(
   for (const key of knownKeys) {
     if (!activeKeys.has(key)) knownKeys.delete(key);
   }
-  for (const key of pinnedKeys) {
-    if (!activeKeys.has(key)) pinnedKeys.delete(key);
-  }
   for (const key of pendingSnaps.keys()) {
     if (!activeKeys.has(key)) pendingSnaps.delete(key);
   }
   for (const key of zCoord.windowZMap.keys()) {
-    if (key !== BROWSER_CAPSULE_KEY && !activeKeys.has(key)) {
+    if (key !== HOST_BROWSER_WINDOW_KEY && !activeKeys.has(key)) {
       zCoord.windowZMap.delete(key);
     }
   }
@@ -819,7 +766,7 @@ function syncAllWindows(
       if (focus) raw.raise();
     }
     if (focus) {
-      zCoord.raiseKey(key, vw?.element ?? null, pinnedKeys.has(key), true);
+      zCoord.raiseKey(key, vw?.element ?? null, true);
     }
     onNotify();
   };
@@ -844,9 +791,7 @@ function syncAllWindows(
       !zCoord.nativeFocused &&
       !isHidden &&
       (Boolean(raw?.focused) || (!anyFocused && vw.key === lastFocusedRef.current));
-    const isPinned = pinnedKeys.has(vw.key);
-    const baseZ = zCoord.getOrAssignKey(vw.key, wasInitialized && !isHidden);
-    const effectiveZ = zCoord.effectiveZ(baseZ, isPinned);
+    const effectiveZ = zCoord.getOrAssignKey(vw.key, wasInitialized && !isHidden);
     zCoord.bindPointerRaise(vw);
     attachWindowDecorations(
       wl,
@@ -855,7 +800,6 @@ function syncAllWindows(
       minimizeKey,
       (k) => restoreKey(k, false),
       snapKey,
-      onToggleCapsule,
       onDragSnapChange,
       isAgentReadOnly,
     );
@@ -863,7 +807,6 @@ function syncAllWindows(
     vw.element.style.display = isHidden ? 'none' : '';
     vw.element.dataset.minimized = String(isHidden);
     vw.element.dataset.focused = String(isFocused);
-    vw.element.dataset.pinned = String(isPinned);
     vw.element.dataset.controlState = controlState;
     vw.element.dataset.agentActive = 'false';
     vw.element.dataset.agentBusy = 'false';
@@ -960,7 +903,6 @@ export function WlandStage({
   allocateWindowZ,
   getTopWindowZ,
   onWaylandWindowFocus,
-  onCapsuleAction,
   onWlandReady,
   onWindowsChange,
   onHostBrowserOpenReady,
@@ -975,7 +917,6 @@ export function WlandStage({
   const wlandRef = useRef<Wland | null>(null);
   const appsRef = useRef<readonly GuestAppInfo[]>(apps);
   const hiddenKeysRef = useRef<Set<string>>(new Set());
-  const pinnedKeysRef = useRef<Set<string>>(new Set());
   const knownKeysRef = useRef<Set<string>>(new Set());
   const initializedKnownKeysRef = useRef(false);
   const pendingSnapsRef = useRef<Map<string, SnapSide>>(new Map());
@@ -984,7 +925,6 @@ export function WlandStage({
   const localZFallbackRef = useRef(100);
   const onWindowsChangeRef = useRef(onWindowsChange);
   const onWlandReadyRef = useRef(onWlandReady);
-  const onCapsuleActionRef = useRef(onCapsuleAction);
   const controlStateRef = useRef<ControlState>(controlState);
   const nativeFocusedRef = useRef(nativeFocused);
   const allocateWindowZRef = useRef(allocateWindowZ);
@@ -992,7 +932,6 @@ export function WlandStage({
   const onWaylandWindowFocusRef = useRef(onWaylandWindowFocus);
   const windowReportTimerRef = useRef<number | null>(null);
   const lastReportedWindowsJsonRef = useRef<string>('');
-  const capsuleRef = useRef<HTMLDivElement>(null);
   const onHostBrowserOpenReadyRef = useRef(onHostBrowserOpenReady);
   onHostBrowserOpenReadyRef.current = onHostBrowserOpenReady;
   const [containerReady, setContainerReady] = useState(false);
@@ -1005,7 +944,6 @@ export function WlandStage({
   appsRef.current = apps;
   onWindowsChangeRef.current = onWindowsChange;
   onWlandReadyRef.current = onWlandReady;
-  onCapsuleActionRef.current = onCapsuleAction;
   controlStateRef.current = controlState;
   nativeFocusedRef.current = nativeFocused;
   allocateWindowZRef.current = allocateWindowZ;
@@ -1060,13 +998,10 @@ export function WlandStage({
     return localZFallbackRef.current;
   };
   const topZ = (): number => getTopWindowZRef.current?.() ?? localZFallbackRef.current;
-  const effectiveWindowZ = (baseZ: number, pinned: boolean): number =>
-    pinned ? 3200 + (baseZ % 600) : baseZ;
 
   const raiseWindowKey = (
     key: string,
     el?: HTMLElement | null,
-    pinned = false,
     notifyFocus = true,
   ): number => {
     const existing = windowZMapRef.current.get(key);
@@ -1076,7 +1011,7 @@ export function WlandStage({
       windowZMapRef.current.set(key, nextZ);
     }
     if (el) {
-      el.style.zIndex = String(effectiveWindowZ(nextZ, pinned));
+      el.style.zIndex = String(nextZ);
     }
     if (notifyFocus && nativeFocusedRef.current) {
       nativeFocusedRef.current = false;
@@ -1115,7 +1050,7 @@ export function WlandStage({
         lastFocusedRef.current = vw.key;
         setBrowserFocused(false);
         browserFocusedRef.current = false;
-        raiseWindowKey(vw.key, vw.element, pinnedKeysRef.current.has(vw.key), true);
+        raiseWindowKey(vw.key, vw.element, true);
       },
       true,
     );
@@ -1126,7 +1061,6 @@ export function WlandStage({
     nativeFocused: nativeFocusedRef.current,
     raiseKey: raiseWindowKey,
     getOrAssignKey: getOrAssignWindowKey,
-    effectiveZ: effectiveWindowZ,
     bindPointerRaise,
   });
 
@@ -1137,7 +1071,6 @@ export function WlandStage({
   const [takenOver, setTakenOver] = useState(false);
   const [reconnectTick, setReconnectTick] = useState(0);
   const retryCountRef = useRef(0);
-  const [openCapsule, setOpenCapsule] = useState<OpenCapsuleState | null>(null);
   const [dragSnapZone, setDragSnapZone] = useState<DragSnapZone>(null);
 
   // Hi0 Host GPU Browser window state (single clean browser, zero container-Wayland tab reparenting)
@@ -1160,7 +1093,6 @@ export function WlandStage({
     }
   });
   const [browserMaximized, setBrowserMaximized] = useState(false);
-  const [browserPinned, setBrowserPinned] = useState(false);
   const [browserFocused, setBrowserFocused] = useState(true);
   const [browserZIndex, setBrowserZIndex] = useState(100);
   const userPositionedBrowserRef = useRef(false);
@@ -1192,7 +1124,6 @@ export function WlandStage({
   const browserActiveTabIdRef = useRef(browserActiveTabId);
   const browserMinimizedRef = useRef(browserMinimized);
   const browserMaximizedRef = useRef(browserMaximized);
-  const browserPinnedRef = useRef(browserPinned);
   const browserFocusedRef = useRef(browserFocused);
   const browserZIndexRef = useRef(browserZIndex);
   const browserRectRef = useRef(browserRect);
@@ -1204,7 +1135,6 @@ export function WlandStage({
   browserActiveTabIdRef.current = browserActiveTabId;
   browserMinimizedRef.current = browserMinimized;
   browserMaximizedRef.current = browserMaximized;
-  browserPinnedRef.current = browserPinned;
   browserFocusedRef.current = browserFocused;
   browserZIndexRef.current = browserZIndex;
   browserRectRef.current = browserRect;
@@ -1243,7 +1173,7 @@ export function WlandStage({
     browserActiveTabIdRef.current = activeTabId;
     if (tabs.length === 0) {
       if (!showBrowserInstallGuideRef.current) {
-        windowZMapRef.current.delete(BROWSER_CAPSULE_KEY);
+        windowZMapRef.current.delete(HOST_BROWSER_WINDOW_KEY);
       }
     } else if (becameNonEmpty) {
       if (showBrowserInstallGuideRef.current) {
@@ -1262,9 +1192,8 @@ export function WlandStage({
         applyHostBrowserHandoffRef.current(currentSurface, { changed: true });
       } else {
         const nextZ = raiseWindowKey(
-          BROWSER_CAPSULE_KEY,
+          HOST_BROWSER_WINDOW_KEY,
           null,
-          browserPinnedRef.current,
           !nativeFocusedRef.current,
         );
         setBrowserZIndex(nextZ);
@@ -1315,7 +1244,7 @@ export function WlandStage({
       );
       visibleWaylandCount = visibleStandalone.length;
       waylandWindowZIndices = visibleStandalone.map((w) =>
-        effectiveWindowZ(windowZMapRef.current.get(w.key) ?? 100, pinnedKeysRef.current.has(w.key)),
+        windowZMapRef.current.get(w.key) ?? 100,
       );
     }
 
@@ -1346,7 +1275,7 @@ export function WlandStage({
         decision.loweredZIndex !== undefined &&
         browserZIndexRef.current > decision.loweredZIndex
       ) {
-        windowZMapRef.current.set(BROWSER_CAPSULE_KEY, decision.loweredZIndex);
+        windowZMapRef.current.set(HOST_BROWSER_WINDOW_KEY, decision.loweredZIndex);
         browserZIndexRef.current = decision.loweredZIndex;
         setBrowserZIndex(decision.loweredZIndex);
         changedAny = true;
@@ -1362,19 +1291,17 @@ export function WlandStage({
         }
         changedAny = true;
       }
-      const unpinnedWaylandZs = waylandWindowZIndices.filter((z) => z < 3200);
-      const maxUnpinnedWaylandZ =
-        unpinnedWaylandZs.length > 0 ? Math.max(...unpinnedWaylandZs) : 0;
-      const currentAssignedZ = windowZMapRef.current.get(BROWSER_CAPSULE_KEY);
+      const maxWaylandZ =
+        waylandWindowZIndices.length > 0 ? Math.max(...waylandWindowZIndices) : 0;
+      const currentAssignedZ = windowZMapRef.current.get(HOST_BROWSER_WINDOW_KEY);
       const needsRaise =
         currentAssignedZ === undefined ||
-        browserZIndexRef.current <= maxUnpinnedWaylandZ ||
+        browserZIndexRef.current <= maxWaylandZ ||
         currentAssignedZ !== topZ();
       if (needsRaise) {
         const nextZ = raiseWindowKey(
-          BROWSER_CAPSULE_KEY,
+          HOST_BROWSER_WINDOW_KEY,
           null,
-          browserPinnedRef.current,
           !nativeFocusedRef.current,
         );
         browserZIndexRef.current = nextZ;
@@ -1431,7 +1358,7 @@ export function WlandStage({
   };
 
   const focusActiveBrowserSurface = () => {
-    const nextZ = raiseWindowKey(BROWSER_CAPSULE_KEY, null, browserPinnedRef.current, true);
+    const nextZ = raiseWindowKey(HOST_BROWSER_WINDOW_KEY, null, true);
     setBrowserZIndex(nextZ);
     browserZIndexRef.current = nextZ;
     setBrowserFocused(true);
@@ -1472,7 +1399,7 @@ export function WlandStage({
       browserMinimizedRef.current = false;
       setBrowserFocused(false);
       browserFocusedRef.current = false;
-      windowZMapRef.current.delete(BROWSER_CAPSULE_KEY);
+      windowZMapRef.current.delete(HOST_BROWSER_WINDOW_KEY);
       requestAnimationFrame(() => publishCurrent());
       return;
     }
@@ -1507,7 +1434,7 @@ export function WlandStage({
     browserFocusedRef.current = false;
     browserMinimizedRef.current = false;
     browserActiveTabIdRef.current = null;
-    windowZMapRef.current.delete(BROWSER_CAPSULE_KEY);
+    windowZMapRef.current.delete(HOST_BROWSER_WINDOW_KEY);
     requestAnimationFrame(() => publishCurrent());
 
     void hubFetch('/api/browser/close-all', {
@@ -1545,7 +1472,7 @@ export function WlandStage({
       const viewByKey = new Map((wl?.view.windows() ?? []).map((vw) => [vw.key, vw]));
       const payload = list.map((w) => {
         const el = viewByKey.get(w.key)?.element;
-        const isHostEntry = w.key === BROWSER_CAPSULE_KEY && !el;
+        const isHostEntry = w.key === HOST_BROWSER_WINDOW_KEY && !el;
         const bRect = browserRectRef.current;
         return {
           key: w.key,
@@ -1555,7 +1482,7 @@ export function WlandStage({
           minimized: w.minimized,
           maximized: w.maximized,
           fullscreen: w.fullscreen,
-          pinned: w.key === BROWSER_CAPSULE_KEY ? browserPinnedRef.current : pinnedKeysRef.current.has(w.key),
+          pinned: false,
           x: isHostEntry ? bRect.x : (el?.offsetLeft ?? 0),
           y: isHostEntry ? bRect.y : (el?.offsetTop ?? 0),
           width: isHostEntry ? bRect.width : (el?.offsetWidth ?? 0),
@@ -1577,42 +1504,6 @@ export function WlandStage({
     }, 120);
   };
 
-  const handleToggleCapsuleRef = useRef<(key: string, anchor: DOMRect) => void>(() => {});
-  handleToggleCapsuleRef.current = (key: string, anchor: DOMRect) => {
-    setOpenCapsule((prev) => {
-      if (prev?.key === key) return null;
-      if (key === BROWSER_CAPSULE_KEY) {
-        return {
-          key: BROWSER_CAPSULE_KEY,
-          appId: 'chromium',
-          title: 'Chromium',
-          x: anchor.left + anchor.width / 2,
-          y: anchor.bottom + 6,
-          maximized: browserMaximizedRef.current,
-          fullscreen: false,
-          pinned: browserPinnedRef.current,
-        };
-      }
-      const wl = wlandRef.current;
-      const win = wl?.windows().find((w) => w.key === key);
-      if (!win) return null;
-      return {
-        key,
-        appId: win.appId,
-        title: win.title || win.appId || 'Window',
-        x: anchor.left + anchor.width / 2,
-        y: anchor.bottom + 6,
-        maximized: win.maximized,
-        fullscreen: win.fullscreen,
-        pinned: pinnedKeysRef.current.has(key),
-      };
-    });
-  };
-
-  const toggleCapsuleStable = useRef((key: string, anchor: DOMRect) => {
-    handleToggleCapsuleRef.current(key, anchor);
-  }).current;
-
   const setDragSnapStable = useRef((zone: DragSnapZone) => {
     setDragSnapZone(zone);
   }).current;
@@ -1623,7 +1514,7 @@ export function WlandStage({
     if (!hasTabs && !hasGuide) {
       return entries;
     }
-    if (entries.some((e) => e.key === BROWSER_CAPSULE_KEY)) {
+    if (entries.some((e) => e.key === HOST_BROWSER_WINDOW_KEY)) {
       return entries;
     }
     const activeTab =
@@ -1633,7 +1524,7 @@ export function WlandStage({
     return [
       ...entries,
       createHostBrowserWindowEntry({
-        key: BROWSER_CAPSULE_KEY,
+        key: HOST_BROWSER_WINDOW_KEY,
         title: activeTab?.title || 'Chromium',
         focused: !hidden && browserFocusedRef.current && !nativeFocusedRef.current,
         maximized: browserMaximizedRef.current,
@@ -1661,14 +1552,12 @@ export function WlandStage({
         appsRef.current,
         controlStateRef.current,
         hiddenKeysRef.current,
-        pinnedKeysRef.current,
         knownKeysRef.current,
         initializedKnownKeysRef,
         lastFocusedRef,
         pendingSnapsRef.current,
         containerRef.current,
         publishCurrent,
-        toggleCapsuleStable,
         setDragSnapStable,
         buildZCoordinator(),
         handleWaylandStageSync,
@@ -1687,27 +1576,6 @@ export function WlandStage({
     publishCurrent();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nativeFocused]);
-
-  useEffect(() => {
-    if (!openCapsule) return;
-    const onPointerDown = (ev: PointerEvent) => {
-      const target = ev.target instanceof HTMLElement ? ev.target : null;
-      if (capsuleRef.current && target && capsuleRef.current.contains(target)) return;
-      if (target?.closest('.hi0-win-pill, .hi0-browser-brand-btn')) return;
-      setOpenCapsule(null);
-    };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        setOpenCapsule(null);
-      }
-    };
-    window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
-    };
-  }, [openCapsule]);
 
   useEffect(() => {
     if (waylandReady) {
@@ -2107,7 +1975,6 @@ export function WlandStage({
                 raiseWindowKey(
                   targetVw.key,
                   targetVw.element,
-                  pinnedKeysRef.current.has(targetVw.key),
                   true,
                 );
                 const liveWin = wl.windows().find((w) => w.key === targetVw.key);
@@ -2149,14 +2016,12 @@ export function WlandStage({
           appsRef.current,
           controlStateRef.current,
           hiddenKeysRef.current,
-          pinnedKeysRef.current,
           knownKeysRef.current,
           initializedKnownKeysRef,
           lastFocusedRef,
           pendingSnapsRef.current,
           el,
           () => publish(wl),
-          toggleCapsuleStable,
           setDragSnapStable,
           buildZCoordinator(),
           handleWaylandStageSync,
@@ -2300,7 +2165,6 @@ export function WlandStage({
       initializedKnownKeysRef.current = false;
       knownKeysRef.current.clear();
       pendingSnapsRef.current.clear();
-      setOpenCapsule(null);
       setDragSnapZone(null);
       wlandRef.current = null;
       onWlandReadyRef.current?.(null);
@@ -2599,67 +2463,6 @@ export function WlandStage({
       .catch(() => null);
   };
 
-  const runCapsuleLayout = (
-    mode: 'left' | 'center' | 'right' | 'maximize' | 'fullscreen' | 'pin',
-  ) => {
-    const cap = openCapsule;
-    const wl = wlandRef.current;
-    const host = containerRef.current;
-    if (!cap || !host) return;
-    setOpenCapsule(null);
-    if (cap.key === BROWSER_CAPSULE_KEY) {
-      if (mode === 'left' || mode === 'center' || mode === 'right') {
-        const vp = getStageViewport(host);
-        const pad = MAXIMIZE_SIDE_INSET;
-        const top = MAXIMIZE_TOP_OFFSET;
-        const h = Math.max(360, vp.height - top - DOCK_CLEARANCE);
-        const halfW = Math.floor((vp.width - pad * 3) / 2);
-        userPositionedBrowserRef.current = true;
-        setBrowserMaximized(false);
-        setBrowserRect(
-          mode === 'center'
-            ? {
-                x: Math.max(pad, Math.round((vp.width - Math.min(1100, vp.width - pad * 2)) / 2)),
-                y: top,
-                width: Math.min(1100, vp.width - pad * 2),
-                height: h,
-              }
-            : {
-                x: mode === 'left' ? pad : pad * 2 + halfW,
-                y: top,
-                width: halfW,
-                height: h,
-              },
-        );
-      } else if (mode === 'maximize') {
-        setBrowserMaximized((v) => !v);
-      } else if (mode === 'pin') {
-        setBrowserPinned((v) => !v);
-      }
-      return;
-    }
-    if (!wl) return;
-    if (mode === 'left' || mode === 'center' || mode === 'right') {
-      snapWindowByKey(wl, cap.key, mode, getStageViewport(host), pendingSnapsRef.current);
-    } else if (mode === 'maximize') {
-      const win = wl.windows().find((w) => w.key === cap.key);
-      if (win) {
-        syncStageBounds(wl, host);
-        win.setMaximized(!win.maximized);
-      }
-    } else if (mode === 'fullscreen') {
-      const win = wl.windows().find((w) => w.key === cap.key);
-      if (win) win.setFullscreen(!win.fullscreen);
-    } else if (mode === 'pin') {
-      if (pinnedKeysRef.current.has(cap.key)) {
-        pinnedKeysRef.current.delete(cap.key);
-      } else {
-        pinnedKeysRef.current.add(cap.key);
-      }
-      publishCurrent();
-    }
-  };
-
   const isAgentWorking = Boolean(agentIdentity?.working);
   const hasNarration = isAgentWorking || agentRecentSteps.length > 0;
   const activeAgentLabel = agentIdentity?.label?.trim() || '';
@@ -2672,7 +2475,7 @@ export function WlandStage({
     actionHighlight,
     targetsNonBrowserWayland: Boolean(
       actionHighlight?.windowKey &&
-        actionHighlight.windowKey !== BROWSER_CAPSULE_KEY &&
+        actionHighlight.windowKey !== HOST_BROWSER_WINDOW_KEY &&
         wlandRef.current?.view.windows().some((v) => v.key === actionHighlight.windowKey),
     ),
     hostBrowserCursor: hostBrowser.cursor,
@@ -2849,7 +2652,6 @@ export function WlandStage({
               activeTabId={browserActiveTabId}
               rect={browserRect}
               maximized={browserMaximized}
-              pinned={browserPinned}
               focused={browserFocused}
               agentControlActive={isAgentControl}
               zIndex={browserZIndex}
@@ -2884,7 +2686,6 @@ export function WlandStage({
               onToggleMaximize={() => setBrowserMaximized((v) => !v)}
               onMinimize={() => minimizeHostBrowser()}
               onCloseAll={() => closeHostBrowser()}
-              onOpenCapsule={(anchor) => toggleCapsuleStable(BROWSER_CAPSULE_KEY, anchor)}
               onSelectTab={handleBrowserSelectTab}
               onNewTab={(url) => {
                 void handleBrowserNewTab(url);
@@ -2910,77 +2711,6 @@ export function WlandStage({
                 height: `${snapPreviewRect.height}px`,
               }}
             />,
-            document.body,
-          )
-        : null}
-
-      {openCapsule
-        ? createPortal(
-            <div
-              ref={capsuleRef}
-              className="hi0-capsule-island arc-ui"
-              role="dialog"
-              aria-label={t('stage.capsule.aria')}
-              style={{
-                left: `${Math.max(58, Math.min(openCapsule.x, window.innerWidth - 58))}px`,
-                top: `${Math.max(36, Math.min(openCapsule.y, window.innerHeight - 64))}px`,
-              }}
-            >
-              <div className="hi0-capsule-island__row">
-                <button
-                  type="button"
-                  className="hi0-capsule-btn"
-                  aria-label={t('stage.capsule.snapLeft')}
-                  title={t('stage.capsule.snapLeft')}
-                  onClick={() => runCapsuleLayout('left')}
-                >
-                  <PanelLeft size={12.5} strokeWidth={1.6} aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  className="hi0-capsule-btn"
-                  aria-label={t('stage.capsule.snapRight')}
-                  title={t('stage.capsule.snapRight')}
-                  onClick={() => runCapsuleLayout('right')}
-                >
-                  <PanelRight size={12.5} strokeWidth={1.6} aria-hidden="true" />
-                </button>
-                <span className="hi0-capsule-sep" aria-hidden="true" />
-                <button
-                  type="button"
-                  className="hi0-capsule-btn"
-                  data-active={openCapsule.pinned}
-                  aria-label={openCapsule.pinned ? t('stage.capsule.unpin') : t('stage.capsule.pin')}
-                  title={openCapsule.pinned ? t('stage.capsule.unpin') : t('stage.capsule.pin')}
-                  onClick={() => runCapsuleLayout('pin')}
-                >
-                  <Pin size={12} strokeWidth={1.6} aria-hidden="true" />
-                </button>
-                {controlState === 'AWAITING_HUMAN' ? (
-                  <>
-                    <span className="hi0-capsule-sep" aria-hidden="true" />
-                    <button
-                      type="button"
-                      className="hi0-capsule-btn"
-                      aria-label={t('stage.capsule.takeover')}
-                      title={t('stage.capsule.takeover')}
-                      onClick={() => {
-                        const cap = openCapsule;
-                        setOpenCapsule(null);
-                        onCapsuleActionRef.current?.({
-                          key: cap.key,
-                          appId: cap.appId,
-                          title: cap.title,
-                          mode: 'takeover',
-                        });
-                      }}
-                    >
-                      <Hand size={12} strokeWidth={1.6} aria-hidden="true" />
-                    </button>
-                  </>
-                ) : null}
-              </div>
-            </div>,
             document.body,
           )
         : null}

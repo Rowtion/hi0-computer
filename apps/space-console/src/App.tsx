@@ -109,7 +109,6 @@ import {
 import { refreshMcpClients, useMcpClientsLease } from './stores/mcp-clients-store';
 import {
   WlandStage,
-  type CapsuleActionPayload,
   type RuntimeAppId,
 } from './WlandStage';
 import {
@@ -2311,11 +2310,6 @@ export function App() {
         allocateWindowZ={allocateWindowZ}
         getTopWindowZ={getTopWindowZ}
         onWaylandWindowFocus={() => setFocusedNativeApp(null)}
-        onCapsuleAction={(payload: CapsuleActionPayload) => {
-          if (payload.mode === 'takeover' && controlState === 'AWAITING_HUMAN') {
-            handleLockHuman();
-          }
-        }}
         onWlandReady={(wl) => {
           wlandRef.current = wl;
         }}

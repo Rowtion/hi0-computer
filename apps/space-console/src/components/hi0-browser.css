@@ -109,30 +109,20 @@
   cursor: grabbing;
 }
 
-.hi0-browser-brand-btn {
+.hi0-browser-brand {
   align-self: center;
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--radius-xs, 6px);
-  background: transparent;
+  width: 24px;
+  height: 24px;
   display: inline-grid;
   place-items: center;
-  cursor: pointer;
   flex-shrink: 0;
-  transition: background 110ms ease;
-}
-
-.hi0-browser-brand-btn:hover {
-  background: var(--hi0-control-hover);
+  pointer-events: none;
 }
 
 .hi0-browser-tabbar > .hi0-win-controls {
   align-self: center;
 }
 
-.hi0-browser-brand-btn:focus-visible,
 .hi0-browser-tab-trigger:focus-visible,
 .hi0-browser-tab-close:focus-visible,
 .hi0-browser-newtab-btn:focus-visible,

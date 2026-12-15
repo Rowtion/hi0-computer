@@ -60,7 +60,6 @@ export interface Hi0BrowserWindowProps {
   activeTabId: string | null;
   rect: BrowserRect;
   maximized: boolean;
-  pinned: boolean;
   focused: boolean;
   agentControlActive?: boolean;
   zIndex: number;
@@ -80,7 +79,6 @@ export interface Hi0BrowserWindowProps {
   onToggleMaximize: () => void;
   onMinimize: () => void;
   onCloseAll: () => void;
-  onOpenCapsule: (anchor: DOMRect) => void;
   onSelectTab: (tabId: string) => void;
   onNewTab: (url?: string) => void;
   onCloseTab: (tabId: string) => void;
@@ -321,7 +319,6 @@ export function Hi0BrowserWindow({
   activeTabId,
   rect,
   maximized,
-  pinned,
   focused,
   agentControlActive = false,
   zIndex,
@@ -341,7 +338,6 @@ export function Hi0BrowserWindow({
   onToggleMaximize,
   onMinimize,
   onCloseAll,
-  onOpenCapsule,
   onSelectTab,
   onNewTab,
   onCloseTab,
@@ -657,21 +653,20 @@ export function Hi0BrowserWindow({
     }
   };
 
-  const effectiveZIndex = pinned ? 3200 + (zIndex % 600) : zIndex;
   const boxStyle: React.CSSProperties = maximized
     ? {
         left: 12,
         top: 60,
         width: 'calc(100vw - 24px)',
         height: 'calc(100vh - 156px)',
-        zIndex: effectiveZIndex,
+        zIndex,
       }
     : {
         left: rect.x,
         top: rect.y,
         width: rect.width,
         height: rect.height,
-        zIndex: effectiveZIndex,
+        zIndex,
       };
 
   const openExternal = (url: string) => {
@@ -703,7 +698,6 @@ export function Hi0BrowserWindow({
       className="hi0-browser-win"
       data-focused={String(focused)}
       data-maximized={String(maximized)}
-      data-pinned={String(pinned)}
       style={boxStyle}
       onPointerDownCapture={(ev) => {
         const target = ev.target as HTMLElement | null;
@@ -722,24 +716,12 @@ export function Hi0BrowserWindow({
           onToggleMaximize();
         }}
       >
-        <button
-          type="button"
-          className="hi0-browser-brand-btn"
-          aria-label={t('stage.capsule.aria')}
-          title={t('stage.capsule.aria')}
-          onPointerDown={(ev) => ev.stopPropagation()}
-          onClick={(ev) => {
-            ev.stopPropagation();
-            const btn = ev.currentTarget as HTMLButtonElement;
-            onOpenCapsule(btn.getBoundingClientRect());
-            btn.blur();
-          }}
-        >
+        <span className="hi0-browser-brand" aria-hidden="true">
           <AppIcon
             app={{ id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true }}
             size={16}
           />
-        </button>
+        </span>
 
         <div
           ref={tabstripRef}

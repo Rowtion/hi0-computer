@@ -828,3 +828,22 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
   assert.equal(isSameOriginApiRequest('http://127.0.0.1:17700/api/status', 'http://127.0.0.1:17700'), true);
   assert.equal(isSameOriginApiRequest('https://evil.example/api/status', 'http://127.0.0.1:17700'), false);
 });
+
+test('Window layout capsule floating bar (.hi0-capsule-island / .hi0-win-pill) is globally removed', () => {
+  const stageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
+  const nativeWinSrc = readFileSync(resolve(consoleRoot, 'src/native-apps/Hi0NativeWindow.tsx'), 'utf8');
+  const browserWinSrc = readFileSync(resolve(consoleRoot, 'src/components/Hi0BrowserWindow.tsx'), 'utf8');
+  const browserCss = readFileSync(resolve(consoleRoot, 'src/components/hi0-browser.css'), 'utf8');
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+
+  for (const [name, src] of [
+    ['WlandStage.tsx', stageSrc],
+    ['Hi0NativeWindow.tsx', nativeWinSrc],
+    ['Hi0BrowserWindow.tsx', browserWinSrc],
+    ['hi0-browser.css', browserCss],
+    ['console.css', consoleCss],
+  ] as const) {
+    assert.doesNotMatch(src, /hi0-capsule-island|hi0-capsule-btn|hi0-win-pill|hi0-browser-brand-btn/, `${name} must not retain removed window capsule UI`);
+  }
+  assert.doesNotMatch(browserWinSrc, /onOpenCapsule/, 'Hi0BrowserWindow must not expose clickable capsule trigger');
+});
