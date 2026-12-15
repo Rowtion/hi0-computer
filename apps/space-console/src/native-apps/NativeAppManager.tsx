@@ -12,11 +12,8 @@ import { Hi0NativeWindow } from './Hi0NativeWindow';
 const Hi0ActivityApp = lazyWithReload(() =>
   import('./Hi0ActivityApp').then((m) => ({ default: m.Hi0ActivityApp })),
 );
-const Hi0FilesApp = lazyWithReload(() =>
-  import('./Hi0FilesApp').then((m) => ({ default: m.Hi0FilesApp })),
-);
 
-export type NativeAppId = 'files' | 'activity';
+export type NativeAppId = 'activity';
 
 export interface NativeAppWindowState {
   id: NativeAppId;
@@ -34,16 +31,6 @@ const APP_META: Record<
     defaultRect: (vw: number, vh: number) => { x: number; y: number; width: number; height: number };
   }
 > = {
-  files: {
-    titleKey: 'apps.files',
-    iconId: 'files',
-    defaultRect: (vw, vh) => ({
-      x: Math.max(24, Math.round((vw - 980) / 2) - 24),
-      y: Math.max(54, Math.round((vh - 640) / 2) - 10),
-      width: Math.min(980, vw - 48),
-      height: Math.min(640, vh - 136),
-    }),
-  },
   activity: {
     titleKey: 'apps.activity',
     iconId: 'activity',
@@ -57,12 +44,10 @@ const APP_META: Record<
 };
 
 /**
- * Maps runtime app IDs to host-native React apps.
- * Note: Terminal (`foot`) and desktop editors intentionally return `null` so they always launch
- * real Wayland applications inside Hi0's unified window chrome; file previews open Quick Look.
+ * Maps runtime app IDs to host-native React windows.
+ * Note: Outputs open directly in the full-screen infinite Moodboard canvas (`SpaceOutputsBoard`).
  */
 export function mapRuntimeIdToNativeApp(runtimeAppId: string): NativeAppId | null {
-  if (runtimeAppId === 'files') return 'files';
   if (runtimeAppId === 'activity' || runtimeAppId === '__hi0_activity__') return 'activity';
   return null;
 }
@@ -103,9 +88,6 @@ export function NativeAppManager({
       {(Object.keys(APP_META) as NativeAppId[]).map((id) => {
         const st = windows[id];
         if (!st?.open || st.minimized) return null;
-        // During AGENT_CONTROL, keep the horizontal Agent Stage unobstructed by stepping back
-        // non-observability host windows (activity window stays accessible).
-        if (agentControlActive && id !== 'activity') return null;
         const meta = APP_META[id];
         const localizedMetaTitle = t(meta.titleKey);
         const icon = (
@@ -149,20 +131,13 @@ export function NativeAppManager({
                 </div>
               }
             >
-              {id === 'files' ? (
-                <Hi0FilesApp
-                  recentOutputs={recentOutputs}
-                  onOpenInPreview={onOpenQuickLook}
-                />
-              ) : (
-                <Hi0ActivityApp
-                  entries={activityEntries}
-                  liveHierarchies={liveHierarchies}
-                  recentOutputs={recentOutputs}
-                  onOpenOutput={(p) => onOpenQuickLook(p)}
-                  onOpenMcpSettings={onOpenMcpSettings}
-                />
-              )}
+              <Hi0ActivityApp
+                entries={activityEntries}
+                liveHierarchies={liveHierarchies}
+                recentOutputs={recentOutputs}
+                onOpenOutput={(p) => onOpenQuickLook(p)}
+                onOpenMcpSettings={onOpenMcpSettings}
+              />
             </Suspense>
           </Hi0NativeWindow>
         );

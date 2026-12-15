@@ -32,6 +32,7 @@ import {
   type SpaceState,
 } from '../space-config.js';
 import { normalizeSpaceRelPath, readSafeSpaceText } from '../space-fs.js';
+import { readSafeSpaceSpreadsheet } from '../spreadsheet-preview.js';
 import type { VmStatus } from '../vm-driver.js';
 
 const execFileAsync = promisify(execFile);
@@ -101,6 +102,8 @@ export const SPACE_MIME_BY_EXT: Record<string, string> = {
   '.json': 'application/json; charset=utf-8',
   '.pdf': 'application/pdf',
   '.csv': 'text/csv; charset=utf-8',
+  '.tsv': 'text/tab-separated-values; charset=utf-8',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -603,6 +606,32 @@ export function createSpaceRouteHandler(deps: {
         return true;
       }
       const result = readSafeSpaceText(spaceRoot, rel, deps.getEffectiveSpaceRoots());
+      if (!result.ok) {
+        deps.sendJson(res, result.status, {
+          ok: false,
+          code: result.code,
+          size: result.size,
+          limitBytes: result.limitBytes,
+          error: result.error,
+        });
+        return true;
+      }
+      deps.sendJson(res, 200, result);
+      return true;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/space/spreadsheet') {
+      const spaceRoot = currentSpaceState.spaceDir || deps.workspaceDir || '';
+      if (!spaceRoot) {
+        deps.sendJson(res, 404, { ok: false, error: 'Space directory is not configured' });
+        return true;
+      }
+      const rel = normalizeSpaceRelPath(url.searchParams.get('path') ?? '');
+      if (!rel) {
+        deps.sendJson(res, 400, { ok: false, error: 'path query parameter is required' });
+        return true;
+      }
+      const result = readSafeSpaceSpreadsheet(spaceRoot, rel, deps.getEffectiveSpaceRoots());
       if (!result.ok) {
         deps.sendJson(res, result.status, {
           ok: false,

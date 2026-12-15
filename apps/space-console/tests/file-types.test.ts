@@ -67,6 +67,11 @@ test('classifyWorkspaceFile routes archives, installers, binaries, media, markdo
   assert.equal(html.kind, 'browser');
   assert.equal(html.deliverableKind, 'web');
 
+  const xlsx = classifyWorkspaceFile('out/Q1-Q4-SaaS-Revenue-Model.xlsx');
+  assert.equal(xlsx.kind, 'preview');
+  assert.equal(xlsx.deliverableKind, 'data');
+  assert.equal(xlsx.galleryCategory, 'data');
+
   const mp4 = classifyWorkspaceFile('out/why-we-dream.mp4');
   assert.equal(mp4.kind, 'video');
   assert.equal(isMediaFile('out/why-we-dream.mp4'), true);

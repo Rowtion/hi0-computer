@@ -3,10 +3,12 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { deflateRawSync } from 'node:zlib';
 import { formatToolCallJsonRpcResult } from '../src/mcp-protocol-core.js';
 import { createHubServer } from '../src/server.js';
 import { ensureSpaceSubdirs, SpaceConfigManager } from '../src/space-config.js';
 import { normalizeSpaceRelPath, readSafeSpaceText } from '../src/space-fs.js';
+import { parseXlsxBuffer, readSafeSpaceSpreadsheet } from '../src/spreadsheet-preview.js';
 
 function makeTempSpace(): string {
   const root = mkdtempSync(join(tmpdir(), 'hi0-space-fs-test-'));
@@ -231,9 +233,131 @@ test('HTTP Space FS routes support retired-endpoint 404s, binary rejection, and 
     assert.equal(metaText.control?.canWriteFiles, true);
     assert.equal(metaText.control?.canDriveGui, false);
     assert.ok(metaText.control?.note);
+
+    // Real OOXML .xlsx preview via GET /api/space/spreadsheet
+    const xlsxBuf = buildSyntheticZip([
+      {
+        name: 'xl/workbook.xml',
+        data: '<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Revenue Model" sheetId="1" r:id="rId1"/><sheet name="Assumptions" sheetId="2" r:id="rId2"/></sheets></workbook>',
+      },
+      {
+        name: 'xl/_rels/workbook.xml.rels',
+        data: '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>',
+      },
+      {
+        name: 'xl/sharedStrings.xml',
+        data: '<sst><si><t>Quarter</t></si><si><t>ARR</t></si><si><t>Growth</t></si><si><r><t>Q1 </t></r><r><t>2026</t></r></si></sst>',
+      },
+      {
+        name: 'xl/styles.xml',
+        data: '<styleSheet><numFmts><numFmt numFmtId="164" formatCode="$#,##0"/><numFmt numFmtId="165" formatCode="0.0%"/></numFmts><cellXfs><xf numFmtId="0"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="14"/></cellXfs></styleSheet>',
+      },
+      {
+        name: 'xl/worksheets/sheet1.xml',
+        data: '<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c></row><row r="2"><c r="A2" t="s"><v>3</v></c><c r="B2" s="1"><f>SUM(100000,25000)</f><v>125000</v></c><c r="C2" s="2"><v>0.185</v></c></row></sheetData></worksheet>',
+      },
+      {
+        name: 'xl/worksheets/sheet2.xml',
+        data: '<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Launch Date</t></is></c><c r="B1" s="3"><v>46006</v></c></row></sheetData></worksheet>',
+      },
+    ]);
+    writeFileSync(join(root, 'out', 'saas-model.xlsx'), xlsxBuf);
+
+    const sheetRes = await fetch(`${hub.url}/api/space/spreadsheet?path=out/saas-model.xlsx`, {
+      headers: authHeaders,
+    });
+    assert.equal(sheetRes.status, 200);
+    const sheetBody = (await sheetRes.json()) as {
+      ok: boolean;
+      sheets: Array<{ name: string; rows: string[][]; totalRows: number; totalCols: number }>;
+    };
+    assert.equal(sheetBody.ok, true);
+    assert.equal(sheetBody.sheets.length, 2);
+    assert.equal(sheetBody.sheets[0].name, 'Revenue Model');
+    assert.deepEqual(sheetBody.sheets[0].rows, [
+      ['Quarter', 'ARR', 'Growth'],
+      ['Q1 2026', '$125,000', '18.5%'],
+    ]);
+    assert.equal(sheetBody.sheets[1].name, 'Assumptions');
+    assert.deepEqual(sheetBody.sheets[1].rows, [['Launch Date', '2025-12-15']]);
   } finally {
     await hub.close();
     rmSync(root, { recursive: true, force: true });
     rmSync(baseDataDir, { recursive: true, force: true });
+  }
+});
+
+function buildSyntheticZip(entries: Array<{ name: string; data: string; flags?: number }>): Buffer {
+  const localChunks: Buffer[] = [];
+  const cdChunks: Buffer[] = [];
+  let offset = 0;
+
+  for (const ent of entries) {
+    const nameBuf = Buffer.from(ent.name, 'utf8');
+    const rawBuf = Buffer.from(ent.data, 'utf8');
+    const compressed = deflateRawSync(rawBuf);
+    const flags = ent.flags ?? 0;
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(flags, 6);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(rawBuf.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(local, 30);
+    localChunks.push(local, compressed);
+
+    const cd = Buffer.alloc(46 + nameBuf.length);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(flags, 8);
+    cd.writeUInt16LE(8, 10);
+    cd.writeUInt32LE(compressed.length, 20);
+    cd.writeUInt32LE(rawBuf.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(offset, 42);
+    nameBuf.copy(cd, 46);
+    cdChunks.push(cd);
+
+    offset += local.length + compressed.length;
+  }
+
+  const cdBuf = Buffer.concat(cdChunks);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localChunks, cdBuf, eocd]);
+}
+
+test('parseXlsxBuffer & readSafeSpaceSpreadsheet reject encrypted or malformed workbooks cleanly', () => {
+  const root = makeTempSpace();
+  try {
+    const encryptedZip = buildSyntheticZip([
+      { name: 'xl/workbook.xml', data: '<workbook/>', flags: 1 },
+    ]);
+    writeFileSync(join(root, 'out', 'secret.xlsx'), encryptedZip);
+    const encRes = readSafeSpaceSpreadsheet(root, 'out/secret.xlsx');
+    assert.equal(encRes.ok, false);
+    if (!encRes.ok) {
+      assert.equal(encRes.code, 'ENCRYPTED_FILE');
+    }
+
+    writeFileSync(join(root, 'out', 'broken.xlsx'), Buffer.from('not-a-zip'));
+    const badRes = readSafeSpaceSpreadsheet(root, 'out/broken.xlsx');
+    assert.equal(badRes.ok, false);
+    if (!badRes.ok) {
+      assert.equal(badRes.code, 'PARSE_ERROR');
+    }
+
+    assert.throws(() => parseXlsxBuffer(Buffer.from('invalid')));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

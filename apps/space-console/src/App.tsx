@@ -25,7 +25,11 @@ import {
 import { MacScrollArea } from './components/MacScrollArea';
 import { DockOutputsStack } from './components/DockOutputsStack';
 import { ShellWindowChrome } from './components/ShellWindowChrome';
-import { SpaceQuickLookOverlay } from './components/SpaceQuickLookOverlay';
+import { SpaceOutputsBoard } from './components/SpaceOutputsBoard';
+import {
+  SpaceQuickLookOverlay,
+  type QuickLookOriginRect,
+} from './components/SpaceQuickLookOverlay';
 import { extOfName, normalizeWorkspaceRel } from './native-apps/activity-helpers';
 import { formatActivitySummary, type LocalizableActivitySummary } from './lib/activity-summary';
 import { isWindowsDesktopShell } from './lib/host-platform';
@@ -413,24 +417,30 @@ export function App() {
   }, []);
   const getTopWindowZ = useCallback(() => windowZRef.current, []);
 
-  // First-Party Native System Apps state (Outputs Board + Activity Window; previews open Quick Look overlay)
+  // First-Party Native System Apps state (Activity Window; Outputs opens full-screen Moodboard)
   const [focusedNativeApp, setFocusedNativeApp] = useState<NativeAppId | null>(null);
   const [nativeApps, setNativeApps] = useState<Record<NativeAppId, NativeAppWindowState>>({
-    files: { id: 'files', open: false, minimized: false, zIndex: 100 },
     activity: { id: 'activity', open: false, minimized: false, zIndex: 100 },
   });
 
+  const [outputsBoardOpen, setOutputsBoardOpen] = useState(false);
   const [quickLookPath, setQuickLookPath] = useState<string | null>(null);
   const [quickLookSiblings, setQuickLookSiblings] = useState<LiveWorkspaceOutput[] | null>(null);
+  const [quickLookOriginRect, setQuickLookOriginRect] = useState<QuickLookOriginRect | null>(null);
   const quickLookAutoOpenedRef = useRef(false);
 
   const openQuickLook = useCallback(
-    (targetPath?: string | null, previewSiblings?: LiveWorkspaceOutput[]) => {
+    (
+      targetPath?: string | null,
+      previewSiblings?: LiveWorkspaceOutput[],
+      originRect?: QuickLookOriginRect | null,
+    ) => {
       wlandRef.current?.input.blur();
       const cleanTarget = targetPath ? normalizeWorkspaceRel(targetPath) : '';
       if (cleanTarget) {
         quickLookAutoOpenedRef.current = false;
         setQuickLookSiblings(previewSiblings ?? null);
+        setQuickLookOriginRect(originRect ?? null);
         setQuickLookPath(cleanTarget);
         return;
       }
@@ -438,6 +448,7 @@ export function App() {
       if (fallbackOutput) {
         quickLookAutoOpenedRef.current = false;
         setQuickLookSiblings(previewSiblings ?? null);
+        setQuickLookOriginRect(originRect ?? null);
         setQuickLookPath(normalizeWorkspaceRel(fallbackOutput.path));
       }
     },
@@ -523,7 +534,6 @@ export function App() {
   const [recentMcpClients, setRecentMcpClients] = useState<Array<{ name: string; lastSeenAt: number }>>([]);
   const [blockedNotice, setBlockedNotice] = useState<BlockedAgentNotice | null>(null);
   const [activityDrawerOpen, setActivityDrawerOpen] = useState(false);
-  const [dockOutputsOpen, setDockOutputsOpen] = useState(false);
   const [actionHighlight, setActionHighlight] = useState<LiveActivityHighlight | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const [takeoverReason, setTakeoverReason] = useState<string | null>(null);
@@ -1163,7 +1173,7 @@ export function App() {
   useEffect(() => {
     if (controlState !== 'AGENT_CONTROL') return;
     setLauncherOpen(false);
-    setDockOutputsOpen(false);
+    setOutputsBoardOpen(false);
     setContextMenu(null);
   }, [controlState]);
 
@@ -1255,12 +1265,12 @@ export function App() {
     }
   }, [sendControl, consoleClientId]);
 
-  // Mark workspace outputs as seen whenever the user is actively viewing the Dock outputs stack or Activity window
+  // Mark workspace outputs as seen whenever the user is actively viewing the Outputs Moodboard or Activity window
   useEffect(() => {
-    if (dockOutputsOpen || (nativeApps.activity.open && !nativeApps.activity.minimized)) {
+    if (outputsBoardOpen || (nativeApps.activity.open && !nativeApps.activity.minimized)) {
       markOutputsSeen(recentOutputs);
     }
-  }, [dockOutputsOpen, nativeApps.activity.open, nativeApps.activity.minimized, recentOutputs, markOutputsSeen]);
+  }, [outputsBoardOpen, nativeApps.activity.open, nativeApps.activity.minimized, recentOutputs, markOutputsSeen]);
 
   // Auto-open Quick Look preview for the primary deliverable when an Agent task finishes
   const prevControlStateForPreviewRef = useRef<ControlState | null>(null);
@@ -1284,7 +1294,7 @@ export function App() {
       if (isImageFile(item.name)) return 2;
       if (ext === '.pdf') return 3;
       if (ext === '.md' || ext === '.markdown' || ext === '.txt') return 4;
-      if (ext === '.csv' || ext === '.tsv') return 5;
+      if (ext === '.csv' || ext === '.tsv' || ext === '.xlsx' || ext === '.xlsm') return 5;
       if (classifyWorkspaceFile(item.name).isCode) return 6;
       return -1;
     };
@@ -1419,6 +1429,12 @@ export function App() {
   }
 
   async function launchApp(id: RuntimeAppId) {
+    if (id === 'files') {
+      setLauncherOpen(false);
+      setActivityDrawerOpen(false);
+      setOutputsBoardOpen(true);
+      return;
+    }
     const nativeId = mapRuntimeIdToNativeApp(id);
     if (nativeId) {
       setLauncherOpen(false);
@@ -2000,7 +2016,7 @@ export function App() {
       const target = ev.target instanceof HTMLElement ? ev.target : null;
       if (
         target?.closest(
-          '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-dock-stack-popover, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
+          '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-mb-fullscreen, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
         )
       ) {
         return;
@@ -2461,7 +2477,7 @@ export function App() {
             onExpandWindow={(initialView) => {
               setActivityDrawerOpen(false);
               if (initialView === 'gallery') {
-                openNativeApp('files', 'out');
+                setOutputsBoardOpen(true);
               } else {
                 openNativeApp('activity');
               }
@@ -2669,17 +2685,13 @@ export function App() {
         <span className="hi0-dock__sep" aria-hidden="true" />
 
         <DockOutputsStack
-          open={dockOutputsOpen}
-          windowOpen={nativeApps.files.open}
-          onOpenChange={setDockOutputsOpen}
+          windowOpen={outputsBoardOpen}
           outputs={recentOutputs}
           unseenCount={unseenOutputsCount}
-          onOpenOutput={(path) => void handleOpenWorkspaceOutput(path)}
-          onOpenFinder={() => void handleOpenSpaceFinder()}
-          onViewAllOutputs={() => {
-            setDockOutputsOpen(false);
+          onToggleOutputs={() => {
             setActivityDrawerOpen(false);
-            openNativeApp('files', 'out');
+            setLauncherOpen(false);
+            setOutputsBoardOpen((prev) => !prev);
           }}
         />
       </nav>
@@ -2781,9 +2793,16 @@ export function App() {
                       const isBuiltinModal =
                         item.id === '__hi0_activity__' ||
                         item.id === '__hi0_settings__';
-                      const isRunning =
-                        item.running ||
-                        (!isBuiltinModal && findMatchingWindows(windows, item).length > 0);
+                      const matched = !isBuiltinModal ? findMatchingWindows(windows, item) : [];
+                      const nativeId = mapRuntimeIdToNativeApp(item.id);
+                      const isNativeOpen = Boolean(nativeId && nativeApps[nativeId]?.open);
+                      const isRunning = item.running || matched.length > 0 || isNativeOpen;
+                      const canPinOrUnpin = item.installed && !isPinnedDockApp(item);
+                      const canCloseWindow = matched.length > 0 || isNativeOpen;
+                      const canUninstall =
+                        item.installed && !item.preinstalled && item.kind !== 'builtin';
+                      const hasTileMenu =
+                        !isBuiltinModal && (canPinOrUnpin || canCloseWindow || canUninstall);
                       const title = isBuiltinModal ? (item.title ?? item.id) : formatAppTitle(item, locale);
                       return (
                         <div key={item.id} className="hi0-launcher__tile-wrap" data-app={item.id}>
@@ -2795,7 +2814,7 @@ export function App() {
                             data-running={isRunning}
                             onClick={() => handleLauncherItemActivate(item.id)}
                             onContextMenu={(ev) => {
-                              if (!isBuiltinModal) openAppContextMenu(ev, item, 'launcher');
+                              if (hasTileMenu) openAppContextMenu(ev, item, 'launcher');
                             }}
                           >
                             <span className="hi0-launcher__icon">
@@ -2805,7 +2824,7 @@ export function App() {
                             {isRunning ? <span className="hi0-launcher__dot" aria-hidden="true" /> : null}
                           </button>
 
-                          {!isBuiltinModal ? (
+                          {hasTileMenu ? (
                             <button
                               type="button"
                               className="hi0-launcher__tile-menu"
@@ -2852,7 +2871,7 @@ export function App() {
         </div>
       ) : null}
 
-      {/* First-Party Native System Apps (Outputs Board + Activity) */}
+      {/* First-Party Native System Apps (Activity) */}
       <NativeAppManager
         windows={nativeApps}
         focusedId={focusedNativeApp}
@@ -2867,17 +2886,33 @@ export function App() {
         onOpenMcpSettings={() => openSettingsAt('mcp')}
       />
 
-      {/* Lightweight Desktop Quick Look Overlay (the single unified preview across Hi0) */}
+      {/* Full-Screen Infinite Moodboard Outputs Canvas */}
+      <SpaceOutputsBoard
+        open={outputsBoardOpen}
+        outputs={recentOutputs}
+        zoomedActive={Boolean(quickLookPath)}
+        onClose={() => setOutputsBoardOpen(false)}
+        onOpenOutput={(item, orderedSiblings, originRect) => {
+          openQuickLook(normalizeWorkspaceRel(item.path), orderedSiblings, originRect);
+        }}
+        onOpenHostFileManager={() => void handleOpenSpaceFinder()}
+      />
+
+      {/* Unified Desktop Quick Look Overlay (standalone & Moodboard zoom-in stage) */}
       <SpaceQuickLookOverlay
         filePath={quickLookPath}
         recentOutputs={quickLookSiblings ?? recentOutputs}
+        originRect={quickLookOriginRect}
+        canvasBackdrop={outputsBoardOpen}
         onClose={() => {
           quickLookAutoOpenedRef.current = false;
           setQuickLookPath(null);
           setQuickLookSiblings(null);
+          setQuickLookOriginRect(null);
         }}
         onSelectPath={(rel) => {
           quickLookAutoOpenedRef.current = false;
+          setQuickLookOriginRect(null);
           setQuickLookPath(rel);
         }}
       />

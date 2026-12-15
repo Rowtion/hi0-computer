@@ -11,11 +11,17 @@ import {
   DialogContent as BaseDialogContent,
 } from "../components/arc/dialog/dialog";
 import { Tooltip as BaseTooltip } from "../components/arc/tooltip/tooltip";
+import {
+  ExpandingSearch as BaseExpandingSearch,
+  type ExpandingSearchItem,
+  type ExpandingSearchProps,
+} from "../components/arc/expanding-search/expanding-search";
 import { Badge as BaseBadge } from "../vendor/arc/registry/components/badge/badge";
 import { Alert as BaseAlert } from "../vendor/arc/registry/components/alert/alert";
 import "./arc.css";
 
 export { motionTokens } from "../components/arc/motion-tokens";
+export type { ExpandingSearchItem, ExpandingSearchProps };
 
 export function Button({ className, ...props }: ComponentProps<typeof BaseButton>) {
   return <BaseButton {...props} className={["arc-ui", className].filter(Boolean).join(" ")} />;
@@ -79,4 +85,8 @@ export function EmptyState(props: ComponentProps<typeof BaseEmptyState>) {
       <BaseEmptyState {...props} />
     </div>
   );
+}
+
+export function ExpandingSearch({ className, ...props }: ExpandingSearchProps) {
+  return <BaseExpandingSearch {...props} className={["arc-ui", className].filter(Boolean).join(" ")} />;
 }

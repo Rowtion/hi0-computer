@@ -27,24 +27,55 @@ import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/ed
 import { Button } from '../ui';
 import './space-quick-look.css';
 
+export interface QuickLookOriginRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
 export interface SpaceQuickLookOverlayProps {
   /** Workspace-relative path (e.g. `out/chart.png`), or null when closed */
   filePath: string | null;
   /** Optional sibling list for left/right arrow browsing */
   recentOutputs?: readonly LiveWorkspaceOutput[];
+  /** Optional screen rect of the source card for smooth zoom-in / fly-back morph */
+  originRect?: QuickLookOriginRect | null;
+  /** When true, sits seamlessly atop the full-screen Moodboard canvas with lighter dimming */
+  canvasBackdrop?: boolean;
   onClose: () => void;
   onSelectPath?: (relPath: string) => void;
 }
 
-const QL_SPRING = { type: 'spring' as const, stiffness: 420, damping: 32, mass: 0.78 };
+// Fast critically damped spring matching Kites Motion moodboard spec (response ~0.35s, zero overshoot)
+const QL_ZOOM_SPRING = { type: 'spring' as const, visualDuration: 0.35, bounce: 0 };
+const QL_CHROME_SPRING = { type: 'spring' as const, visualDuration: 0.28, bounce: 0 };
 
-type QuickLookKind = 'image' | 'pdf' | 'html' | 'markdown' | 'data' | 'code' | 'doc';
+type QuickLookKind =
+  | 'image'
+  | 'pdf'
+  | 'html'
+  | 'spreadsheet'
+  | 'markdown'
+  | 'data'
+  | 'code'
+  | 'doc';
+
+export interface SpreadsheetSheetData {
+  name: string;
+  rows: string[][];
+  totalRows: number;
+  totalCols: number;
+  truncatedRows: boolean;
+  truncatedCols: boolean;
+}
 
 function resolveQuickLookKind(name: string): QuickLookKind {
   const ext = extractFileExtension(name);
   if (IMAGE_EXTS.has(ext)) return 'image';
   if (ext === '.pdf') return 'pdf';
   if (ext === '.html' || ext === '.htm') return 'html';
+  if (ext === '.xlsx' || ext === '.xlsm') return 'spreadsheet';
   if (ext === '.md' || ext === '.markdown' || ext === '.txt') return 'markdown';
   if (ext === '.csv' || ext === '.tsv') return 'data';
   if (classifyWorkspaceFile(name).isCode) return 'code';
@@ -55,6 +86,12 @@ function buildQuickLookFileUrl(relPath: string, mtimeMs?: number, download = fal
   const qs = mtimeMs ? `&t=${Math.round(mtimeMs)}` : '';
   const dl = download ? '&download=1' : '';
   return appendViewerTokenToUrl(`/api/space/file?path=${encodeURIComponent(relPath)}${qs}${dl}`);
+}
+
+function isNumericCell(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  return /^[+-]?[$¥€£]?\s?\d[\d,]*(?:\.\d+)?%?$/.test(trimmed);
 }
 
 /**
@@ -131,9 +168,87 @@ interface HtmlPreviewState {
   error: string | null;
 }
 
+interface SpreadsheetState {
+  path: string;
+  loading: boolean;
+  sheets: SpreadsheetSheetData[] | null;
+  size?: number;
+  mtimeMs?: number;
+  error: string | null;
+}
+
+function SpreadsheetTableView({
+  sheet,
+  truncatedLabel,
+}: {
+  sheet: SpreadsheetSheetData;
+  truncatedLabel?: string;
+}) {
+  const head = sheet.rows[0] ?? [];
+  const body = sheet.rows.slice(1);
+  const colCount = Math.max(
+    head.length,
+    body.reduce((max, r) => Math.max(max, r.length), 0),
+  );
+
+  if (colCount === 0) {
+    return <div className="hi0-ql-empty-state">{sheet.name}</div>;
+  }
+
+  return (
+    <div className="hi0-ql-sheet-body">
+      <div
+        className="hi0-ql-table-wrap"
+        tabIndex={0}
+        role="region"
+        aria-label={sheet.name}
+      >
+        <table className="hi0-ql-table">
+          <thead>
+            <tr>
+              <th scope="col" className="hi0-ql-table__rowhead" aria-label="#" />
+              {Array.from({ length: colCount }, (_, ci) => (
+                <th key={ci} scope="col">
+                  {head[ci] ?? ''}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {body.map((row, ri) => (
+              <tr key={ri}>
+                <th scope="row" className="hi0-ql-table__rowhead">
+                  {ri + 2}
+                </th>
+                {Array.from({ length: colCount }, (_, ci) => {
+                  const val = row[ci] ?? '';
+                  return (
+                    <td
+                      key={ci}
+                      data-num={isNumericCell(val) || undefined}
+                      title={val.length > 36 ? val : undefined}
+                    >
+                      {val}
+                    </td>
+                  );
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {truncatedLabel ? (
+        <div className="hi0-ql-sheet-foot">{truncatedLabel}</div>
+      ) : null}
+    </div>
+  );
+}
+
 export function SpaceQuickLookOverlay({
   filePath,
   recentOutputs = [],
+  originRect = null,
+  canvasBackdrop = false,
   onClose,
   onSelectPath,
 }: SpaceQuickLookOverlayProps) {
@@ -148,15 +263,24 @@ export function SpaceQuickLookOverlay({
   const reducedMotion = useReducedMotion() ?? false;
 
   const [copiedPath, setCopiedPath] = useState(false);
+  const [activeSheetIdx, setActiveSheetIdx] = useState(0);
   const [docState, setDocState] = useState<{
     path: string;
     loading: boolean;
     text: string | null;
+    size?: number;
+    mtimeMs?: number;
     error: string | null;
   }>({
     path: '',
     loading: false,
     text: null,
+    error: null,
+  });
+  const [sheetState, setSheetState] = useState<SpreadsheetState>({
+    path: '',
+    loading: false,
+    sheets: null,
     error: null,
   });
   const [htmlPreview, setHtmlPreview] = useState<HtmlPreviewState>({
@@ -191,11 +315,13 @@ export function SpaceQuickLookOverlay({
     const name = matched?.name || normRel.split('/').pop() || normRel;
     const title = matched?.title?.trim() || name;
     const kind = resolveQuickLookKind(name);
+    const extBadge = extractFileExtension(name).replace(/^\./, '').toUpperCase() || 'FILE';
     const displayPath = toWorkspaceDisplayPath(normRel);
     return {
       rel: normRel,
       name,
       title,
+      extBadge,
       kind,
       displayPath,
       size: matched?.size ?? 0,
@@ -204,6 +330,11 @@ export function SpaceQuickLookOverlay({
       ownerColor: matched?.ownerColor,
     };
   }, [normRel, browsableList, currentIdx]);
+
+  // Reset active sheet index whenever target file changes
+  useEffect(() => {
+    setActiveSheetIdx(0);
+  }, [normRel]);
 
   // Request an isolated separate-origin URL from Hub's workspace-preview server for HTML files.
   // Never renders untrusted HTML on Hub's console origin; falls back cleanly to plain source/download.
@@ -284,10 +415,63 @@ export function SpaceQuickLookOverlay({
     };
   }, [activeMeta, docRetrySeq, t]);
 
+  // Load OOXML spreadsheet sheets (.xlsx / .xlsm) via Hub's bounded parser endpoint
+  useEffect(() => {
+    if (!activeMeta || activeMeta.kind !== 'spreadsheet') return;
+    let cancelled = false;
+    setSheetState({ path: activeMeta.rel, loading: true, sheets: null, error: null });
+    void hubFetch(`/api/space/spreadsheet?path=${encodeURIComponent(activeMeta.rel)}`)
+      .then(async (r) => {
+        const body = (await r.json().catch(() => null)) as {
+          ok?: boolean;
+          sheets?: SpreadsheetSheetData[];
+          size?: number;
+          mtimeMs?: number;
+          error?: string;
+        } | null;
+        if (cancelled) return;
+        if (r.ok && body?.ok && Array.isArray(body.sheets)) {
+          setSheetState({
+            path: activeMeta.rel,
+            loading: false,
+            sheets: body.sheets,
+            size: body.size,
+            mtimeMs: body.mtimeMs,
+            error: null,
+          });
+        } else {
+          setSheetState({
+            path: activeMeta.rel,
+            loading: false,
+            sheets: null,
+            error: body?.error || t('quickLook.loadFailed'),
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSheetState({
+            path: activeMeta.rel,
+            loading: false,
+            sheets: null,
+            error: t('quickLook.loadFailed'),
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeMeta, docRetrySeq, t]);
+
   // Load text content for text/markdown/csv/code files
   useEffect(() => {
     if (!activeMeta) return;
-    if (activeMeta.kind === 'image' || activeMeta.kind === 'pdf' || activeMeta.kind === 'html') {
+    if (
+      activeMeta.kind === 'image' ||
+      activeMeta.kind === 'pdf' ||
+      activeMeta.kind === 'html' ||
+      activeMeta.kind === 'spreadsheet'
+    ) {
       return;
     }
     let cancelled = false;
@@ -297,6 +481,8 @@ export function SpaceQuickLookOverlay({
         const body = (await r.json().catch(() => null)) as {
           ok?: boolean;
           content?: string;
+          size?: number;
+          mtimeMs?: number;
           error?: string;
         } | null;
         if (cancelled) return;
@@ -305,6 +491,8 @@ export function SpaceQuickLookOverlay({
             path: activeMeta.rel,
             loading: false,
             text: body.content,
+            size: body.size,
+            mtimeMs: body.mtimeMs,
             error: null,
           });
         } else {
@@ -412,6 +600,59 @@ export function SpaceQuickLookOverlay({
   const isolatedHtmlUrl =
     activeMeta?.kind === 'html' && htmlPreview.path === activeMeta.rel ? htmlPreview.url : null;
 
+  const resolvedSize =
+    activeMeta?.size ||
+    (sheetState.path === activeMeta?.rel ? sheetState.size ?? 0 : 0) ||
+    (docState.path === activeMeta?.rel ? docState.size ?? 0 : 0);
+  const resolvedMtimeMs =
+    activeMeta?.mtimeMs ||
+    (sheetState.path === activeMeta?.rel ? sheetState.mtimeMs ?? 0 : 0) ||
+    (docState.path === activeMeta?.rel ? docState.mtimeMs ?? 0 : 0);
+
+  // Compute zoom-origin offset when invoked from a Moodboard canvas card
+  const stageInitial = useMemo(() => {
+    if (reducedMotion) return { opacity: 0 };
+    if (!originRect || typeof window === 'undefined') {
+      return { opacity: 0, scale: 0.94, y: 8 };
+    }
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const cardCx = originRect.left + originRect.width / 2;
+    const cardCy = originRect.top + originRect.height / 2;
+    const dx = Math.max(-vw * 0.45, Math.min(vw * 0.45, cardCx - vw / 2));
+    const dy = Math.max(-vh * 0.45, Math.min(vh * 0.45, cardCy - vh / 2));
+    const startScale = Math.max(0.32, Math.min(0.86, originRect.width / Math.min(760, vw * 0.72)));
+    return { opacity: 0, x: dx, y: dy, scale: startScale };
+  }, [originRect, reducedMotion]);
+
+  const csvSheet = useMemo<SpreadsheetSheetData | null>(() => {
+    if (!activeMeta || activeMeta.kind !== 'data') return null;
+    if (docState.path !== activeMeta.rel || !docState.text) return null;
+    const rows = parseDelimitedRows(
+      docState.text,
+      extractFileExtension(activeMeta.name) === '.tsv' ? '\t' : ',',
+      200,
+    );
+    const totalCols = rows.reduce((max, r) => Math.max(max, r.length), 0);
+    return {
+      name: activeMeta.name,
+      rows,
+      totalRows: rows.length,
+      totalCols,
+      truncatedRows: false,
+      truncatedCols: false,
+    };
+  }, [activeMeta, docState.path, docState.text]);
+
+  const activeXlsxSheets =
+    activeMeta?.kind === 'spreadsheet' && sheetState.path === activeMeta.rel
+      ? sheetState.sheets
+      : null;
+  const activeSheet =
+    activeXlsxSheets && activeXlsxSheets.length > 0
+      ? activeXlsxSheets[Math.min(activeSheetIdx, activeXlsxSheets.length - 1)]
+      : null;
+
   return (
     <AnimatePresence>
       {activeMeta ? (
@@ -419,6 +660,7 @@ export function SpaceQuickLookOverlay({
           ref={dialogRef}
           key="hi0-quick-look"
           className="hi0-ql-backdrop"
+          data-canvas-backdrop={canvasBackdrop || undefined}
           role="dialog"
           aria-modal="true"
           aria-label={activeMeta.title}
@@ -426,7 +668,7 @@ export function SpaceQuickLookOverlay({
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          transition={{ duration: reducedMotion ? 0.1 : 0.18 }}
+          transition={{ duration: reducedMotion ? 0.12 : 0.2 }}
           onClick={(ev) => {
             if (ev.target === ev.currentTarget) onClose();
           }}
@@ -470,137 +712,221 @@ export function SpaceQuickLookOverlay({
             </button>
           ) : null}
 
-          {/* Centered Quick Look Content */}
-          <div className="hi0-ql-center" onClick={(ev) => ev.stopPropagation()}>
-            {activeMeta.kind === 'image' ? (
-              <div className="hi0-ql-media-wrap">
+          {/* Unified Preview Layout: Centered Floating File Info Card ABOVE Standalone Content */}
+          <div
+            className="hi0-ql-center"
+            onClick={(ev) => {
+              if (ev.target === ev.currentTarget) onClose();
+            }}
+          >
+            {/* Unified Top Floating File Info Card */}
+            <motion.div
+              key={`meta-${activeMeta.rel}`}
+              className="hi0-ql-meta-card"
+              initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
+              transition={reducedMotion ? { duration: 0.12 } : QL_CHROME_SPRING}
+              onClick={(ev) => ev.stopPropagation()}
+            >
+              <div className="hi0-ql-meta-card__name" title={activeMeta.name}>
+                {activeMeta.title}
+              </div>
+              <div className="hi0-ql-meta-card__row">
+                <span className="hi0-ql-meta-ext">{activeMeta.extBadge}</span>
+                {activeMeta.ownerDisplayName ? (
+                  <span className="hi0-ql-owner">
+                    <span
+                      className="hi0-ql-owner__dot"
+                      style={{ backgroundColor: activeMeta.ownerColor || '#1868c4' }}
+                      aria-hidden="true"
+                    />
+                    <span>{activeMeta.ownerDisplayName}</span>
+                  </span>
+                ) : null}
+                {resolvedSize > 0 ? <span>{formatByteSize(resolvedSize)}</span> : null}
+                {resolvedMtimeMs > 0 ? <span>{formatFullTimestamp(resolvedMtimeMs)}</span> : null}
+              </div>
+            </motion.div>
+
+            {/* Standalone Content Stage (zero embedded file header bar) */}
+            <div
+              className="hi0-ql-stage"
+              onClick={(ev) => {
+                if (ev.target === ev.currentTarget) onClose();
+              }}
+            >
+              {activeMeta.kind === 'image' ? (
                 <motion.img
                   key={activeMeta.rel}
                   src={fileUrl}
                   alt={activeMeta.name}
                   className="hi0-ql-photo"
-                  initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.94 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.95 }}
-                  transition={QL_SPRING}
+                  initial={stageInitial}
+                  animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+                  exit={stageInitial}
+                  transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
+                  onClick={(ev) => ev.stopPropagation()}
                 />
-                <div className="hi0-ql-caption">
-                  <span className="hi0-ql-caption__name" title={activeMeta.name}>
-                    {activeMeta.title}
-                  </span>
-                  <div className="hi0-ql-caption__meta">
-                    {activeMeta.ownerDisplayName ? (
-                      <span className="hi0-ql-owner">
-                        <span
-                          className="hi0-ql-owner__dot"
-                          style={{ backgroundColor: activeMeta.ownerColor || '#1868c4' }}
-                          aria-hidden="true"
-                        />
-                        <span>{activeMeta.ownerDisplayName}</span>
-                      </span>
-                    ) : null}
-                    {activeMeta.size > 0 ? <span>{formatByteSize(activeMeta.size)}</span> : null}
-                    {activeMeta.mtimeMs > 0 ? (
-                      <span>{formatFullTimestamp(activeMeta.mtimeMs)}</span>
-                    ) : null}
-                  </div>
-                </div>
-              </div>
-            ) : activeMeta.kind === 'pdf' ? (
-              <motion.div
-                key={activeMeta.rel}
-                className="hi0-ql-card hi0-ql-card--frame"
-                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.95 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
-                transition={QL_SPRING}
-              >
-                <header className="hi0-ql-card__hdr">
-                  <h2 className="hi0-ql-card__title" title={activeMeta.name}>
-                    {activeMeta.title}
-                  </h2>
-                  <span className="hi0-ql-card__badge">PDF</span>
-                </header>
-                <iframe src={fileUrl} title={activeMeta.name} className="hi0-ql-iframe" />
-              </motion.div>
-            ) : activeMeta.kind === 'html' ? (
-              <motion.div
-                key={activeMeta.rel}
-                className="hi0-ql-card hi0-ql-card--frame"
-                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.95 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
-                transition={QL_SPRING}
-              >
-                <header className="hi0-ql-card__hdr">
-                  <h2 className="hi0-ql-card__title" title={activeMeta.name}>
-                    {activeMeta.title}
-                  </h2>
-                  <span className="hi0-ql-card__badge">HTML</span>
-                </header>
-                {htmlPreview.loading && htmlPreview.path === activeMeta.rel ? (
-                  <div className="hi0-ql-empty-state">{t('quickLook.loading')}</div>
-                ) : isolatedHtmlUrl ? (
-                  <iframe
-                    src={isolatedHtmlUrl}
-                    title={activeMeta.name}
-                    sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox"
-                    className="hi0-ql-iframe"
-                  />
-                ) : htmlPreview.fallbackText !== null && htmlPreview.path === activeMeta.rel ? (
-                  <div className="hi0-ql-card__body">
-                    <pre className="hi0-ql-code">
-                      {renderHighlightedCode(htmlPreview.fallbackText, 'html')}
-                    </pre>
-                  </div>
-                ) : (
-                  <div className="hi0-ql-empty-state">
-                    <span>{htmlPreview.error || t('quickLook.loadFailed')}</span>
-                    <div style={{ display: 'flex', gap: 8 }}>
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onClick={() => setDocRetrySeq((s) => s + 1)}
-                      >
-                        <RotateCw size={13} aria-hidden="true" />
-                        <span>{t('quickLook.retry')}</span>
-                      </Button>
-                      <a
-                        href={downloadUrl}
-                        download={activeMeta.name}
-                        className="hi0-ql-tool-btn"
-                        style={{ textDecoration: 'none' }}
-                      >
-                        <Download size={13} aria-hidden="true" />
-                        <span>{t('quickLook.download')}</span>
-                      </a>
+              ) : activeMeta.kind === 'pdf' ? (
+                <motion.div
+                  key={activeMeta.rel}
+                  className="hi0-ql-card hi0-ql-card--frame"
+                  initial={stageInitial}
+                  animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+                  exit={stageInitial}
+                  transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
+                  onClick={(ev) => ev.stopPropagation()}
+                >
+                  <iframe src={fileUrl} title={activeMeta.name} className="hi0-ql-iframe" />
+                </motion.div>
+              ) : activeMeta.kind === 'html' ? (
+                <motion.div
+                  key={activeMeta.rel}
+                  className="hi0-ql-card hi0-ql-card--frame"
+                  initial={stageInitial}
+                  animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+                  exit={stageInitial}
+                  transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
+                  onClick={(ev) => ev.stopPropagation()}
+                >
+                  {htmlPreview.loading && htmlPreview.path === activeMeta.rel ? (
+                    <div className="hi0-ql-empty-state">{t('quickLook.loading')}</div>
+                  ) : isolatedHtmlUrl ? (
+                    <iframe
+                      src={isolatedHtmlUrl}
+                      title={activeMeta.name}
+                      sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox"
+                      className="hi0-ql-iframe"
+                    />
+                  ) : htmlPreview.fallbackText !== null && htmlPreview.path === activeMeta.rel ? (
+                    <div className="hi0-ql-card__body">
+                      <pre className="hi0-ql-code">
+                        {renderHighlightedCode(htmlPreview.fallbackText, 'html')}
+                      </pre>
                     </div>
-                  </div>
-                )}
-              </motion.div>
-            ) : (
-              <motion.article
-                key={activeMeta.rel}
-                className="hi0-ql-card"
-                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.95 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
-                transition={QL_SPRING}
-              >
-                <header className="hi0-ql-card__hdr">
-                  <h2 className="hi0-ql-card__title" title={activeMeta.name}>
-                    {activeMeta.title}
-                  </h2>
-                  <span className="hi0-ql-card__badge">
-                    {activeMeta.size > 0
-                      ? formatByteSize(activeMeta.size)
-                      : extractFileExtension(activeMeta.name).replace(/^\./, '').toUpperCase() ||
-                        'FILE'}
-                  </span>
-                </header>
-                <div className="hi0-ql-card__body">
+                  ) : (
+                    <div className="hi0-ql-empty-state">
+                      <span>{htmlPreview.error || t('quickLook.loadFailed')}</span>
+                      <div className="hi0-ql-empty-actions">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => setDocRetrySeq((s) => s + 1)}
+                        >
+                          <RotateCw size={13} aria-hidden="true" />
+                          <span>{t('quickLook.retry')}</span>
+                        </Button>
+                        <a
+                          href={downloadUrl}
+                          download={activeMeta.name}
+                          className="hi0-ql-tool-btn"
+                          style={{ textDecoration: 'none' }}
+                        >
+                          <Download size={13} aria-hidden="true" />
+                          <span>{t('quickLook.download')}</span>
+                        </a>
+                      </div>
+                    </div>
+                  )}
+                </motion.div>
+              ) : activeMeta.kind === 'spreadsheet' ? (
+                <motion.div
+                  key={activeMeta.rel}
+                  className="hi0-ql-card hi0-ql-card--sheet"
+                  initial={stageInitial}
+                  animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+                  exit={stageInitial}
+                  transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
+                  onClick={(ev) => ev.stopPropagation()}
+                >
+                  {sheetState.loading && sheetState.path === activeMeta.rel ? (
+                    <div className="hi0-ql-empty-state">{t('quickLook.loading')}</div>
+                  ) : sheetState.error && sheetState.path === activeMeta.rel ? (
+                    <div className="hi0-ql-empty-state">
+                      <span>{sheetState.error}</span>
+                      <div className="hi0-ql-empty-actions">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => setDocRetrySeq((s) => s + 1)}
+                        >
+                          <RotateCw size={13} aria-hidden="true" />
+                          <span>{t('quickLook.retry')}</span>
+                        </Button>
+                        <a
+                          href={downloadUrl}
+                          download={activeMeta.name}
+                          className="hi0-ql-tool-btn"
+                          style={{ textDecoration: 'none' }}
+                        >
+                          <Download size={13} aria-hidden="true" />
+                          <span>{t('quickLook.download')}</span>
+                        </a>
+                      </div>
+                    </div>
+                  ) : activeSheet ? (
+                    <>
+                      {activeXlsxSheets && activeXlsxSheets.length > 1 ? (
+                        <div
+                          className="hi0-ql-sheet-tabs"
+                          role="tablist"
+                          aria-label={t('quickLook.sheetsAria')}
+                        >
+                          {activeXlsxSheets.map((sh, idx) => {
+                            const selected = idx === Math.min(activeSheetIdx, activeXlsxSheets.length - 1);
+                            return (
+                              <button
+                                key={`${sh.name}-${idx}`}
+                                type="button"
+                                role="tab"
+                                aria-selected={selected}
+                                className="hi0-ql-sheet-tab"
+                                data-active={selected || undefined}
+                                onClick={() => setActiveSheetIdx(idx)}
+                              >
+                                {sh.name}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                      {activeSheet.rows.length > 0 ? (
+                        <SpreadsheetTableView
+                          sheet={activeSheet}
+                          truncatedLabel={
+                            activeSheet.truncatedRows || activeSheet.truncatedCols
+                              ? t('quickLook.sheetTruncated', {
+                                  rows: activeSheet.rows.length,
+                                  totalRows: activeSheet.totalRows,
+                                })
+                              : undefined
+                          }
+                        />
+                      ) : (
+                        <div className="hi0-ql-empty-state">{t('quickLook.emptyFile')}</div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="hi0-ql-empty-state">{t('quickLook.emptyFile')}</div>
+                  )}
+                </motion.div>
+              ) : (
+                <motion.article
+                  key={activeMeta.rel}
+                  className={
+                    activeMeta.kind === 'data'
+                      ? 'hi0-ql-card hi0-ql-card--sheet'
+                      : 'hi0-ql-card'
+                  }
+                  initial={stageInitial}
+                  animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+                  exit={stageInitial}
+                  transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
+                  onClick={(ev) => ev.stopPropagation()}
+                >
                   {docState.loading && docState.path === activeMeta.rel ? (
-                    <div className="hi0-ql-muted">{t('quickLook.loading')}</div>
+                    <div className="hi0-ql-empty-state">{t('quickLook.loading')}</div>
                   ) : docState.error && docState.path === activeMeta.rel ? (
                     <div className="hi0-ql-empty-state">
                       <span>{docState.error}</span>
@@ -614,53 +940,30 @@ export function SpaceQuickLookOverlay({
                       </Button>
                     </div>
                   ) : docState.text === '' && docState.path === activeMeta.rel ? (
-                    <div className="hi0-ql-muted">{t('quickLook.emptyFile')}</div>
-                  ) : activeMeta.kind === 'markdown' && docState.text ? (
-                    <div className="hi0-md-view">{renderMarkdownDocument(docState.text)}</div>
-                  ) : activeMeta.kind === 'data' && docState.text ? (
-                    (() => {
-                      const rows = parseDelimitedRows(
-                        docState.text,
-                        extractFileExtension(activeMeta.name) === '.tsv' ? '\t' : ',',
-                      );
-                      const head = rows[0] ?? [];
-                      const body = rows.slice(1, 60);
-                      return (
-                        <table className="hi0-ql-table">
-                          <thead>
-                            <tr>
-                              {head.map((c, idx) => (
-                                <th key={idx}>{c}</th>
-                              ))}
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {body.map((r, ri) => (
-                              <tr key={ri}>
-                                {r.map((c, ci) => (
-                                  <td key={ci}>{c}</td>
-                                ))}
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      );
-                    })()
-                  ) : activeMeta.kind === 'code' && docState.text ? (
-                    <pre className="hi0-ql-code">
-                      {renderHighlightedCode(
-                        docState.text,
-                        classifyWorkspaceFile(activeMeta.name).language,
-                      )}
-                    </pre>
-                  ) : docState.text ? (
-                    <pre className="hi0-ql-code">{docState.text}</pre>
+                    <div className="hi0-ql-empty-state">{t('quickLook.emptyFile')}</div>
+                  ) : activeMeta.kind === 'data' && csvSheet ? (
+                    <SpreadsheetTableView sheet={csvSheet} />
                   ) : (
-                    <div className="hi0-ql-muted">{t('quickLook.unsupported')}</div>
+                    <div className="hi0-ql-card__body">
+                      {activeMeta.kind === 'markdown' && docState.text ? (
+                        <div className="hi0-md-view">{renderMarkdownDocument(docState.text)}</div>
+                      ) : activeMeta.kind === 'code' && docState.text ? (
+                        <pre className="hi0-ql-code">
+                          {renderHighlightedCode(
+                            docState.text,
+                            classifyWorkspaceFile(activeMeta.name).language,
+                          )}
+                        </pre>
+                      ) : docState.text ? (
+                        <pre className="hi0-ql-code">{docState.text}</pre>
+                      ) : (
+                        <div className="hi0-ql-muted">{t('quickLook.unsupported')}</div>
+                      )}
+                    </div>
                   )}
-                </div>
-              </motion.article>
-            )}
+                </motion.article>
+              )}
+            </div>
           </div>
 
           {/* Floating Bottom Action Pill */}
@@ -669,7 +972,7 @@ export function SpaceQuickLookOverlay({
             initial={reducedMotion ? { opacity: 0, x: '-50%' } : { opacity: 0, y: 14, x: '-50%' }}
             animate={{ opacity: 1, y: 0, x: '-50%' }}
             exit={reducedMotion ? { opacity: 0, x: '-50%' } : { opacity: 0, y: 10, x: '-50%' }}
-            transition={QL_SPRING}
+            transition={reducedMotion ? { duration: 0.12 } : QL_CHROME_SPRING}
             onClick={(ev) => ev.stopPropagation()}
           >
             <button

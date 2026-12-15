@@ -383,22 +383,27 @@ test('AgentActivityDrawer wires Working + Stop, single Locked takeover state (no
   assert.match(egressBlockedHtml, /data-action="allow-domain"/);
 });
 
-test('DockOutputsStack binds data-open on running dot and custom agent prompts omit raw bearer tokens by default', async () => {
+test('DockOutputsStack binds data-open on running dot, omits hover tooltip/popover, and custom agent prompts omit raw bearer tokens by default', async () => {
   const { DockOutputsStack } = await import('../src/components/DockOutputsStack');
   const { buildCustomAgentConnectPrompt } = await import(
     '../src/onboarding/custom-agent-prompt'
   );
   const dockHtml = renderToStaticMarkup(
     React.createElement(DockOutputsStack, {
-      open: false,
       windowOpen: true,
-      onOpenChange: () => undefined,
       outputs: [],
-      onOpenOutput: () => undefined,
-      onViewAllOutputs: () => undefined,
+      onToggleOutputs: () => undefined,
     }),
   );
   assert.match(dockHtml, /class="hi0-dock__dot"[^>]*data-open="true"/);
+  assert.doesNotMatch(dockHtml, /hi0-dock-stack-popover/);
+
+  const dockSrc = readFileSync(resolve(consoleRoot, 'src/components/DockOutputsStack.tsx'), 'utf8');
+  assert.doesNotMatch(dockSrc, /<Tooltip\b|hi0-dock-stack-popover/);
+  assert.match(dockSrc, /hi0-dock-stack-peek/);
+
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  assert.doesNotMatch(consoleCss, /\.hi0-dock-stack-popover\b/);
 
   const secret = 'hi0_super_secret_token_999';
   const defaultPrompt = buildCustomAgentConnectPrompt({
@@ -878,4 +883,87 @@ test('Settings polish: no sidebar search, no duplicate firewall row, no brew uni
   assert.doesNotMatch(settingsCss, /\.hi0-macset__search\b/);
   assert.match(settingsCss, /\.hi0-macset__theme-half--light[\s\S]*clip-path:\s*inset\(0 50% 0 0\)/);
   assert.match(settingsCss, /\.hi0-macset__theme-half--dark[\s\S]*clip-path:\s*inset\(0 0 0 50%\)/);
+});
+
+test('Outputs Moodboard canvas, unified Quick Look metadata card, XLSX preview, UIArc ExpandingSearch, and Launcher tile menu gating', async () => {
+  const { computeMoodboardOverviewLayout, computeMoodboardFolderLayout } = await import(
+    '../src/lib/outputs-moodboard-layout'
+  );
+  const { t } = await import('../src/i18n');
+
+  const now = Date.now();
+  const sampleOutputs = [
+    {
+      path: 'out/model.xlsx',
+      name: 'model.xlsx',
+      title: 'Q1-Q4 SaaS Revenue Model',
+      area: 'out' as const,
+      size: 5600,
+      mtimeMs: now - 1000,
+      isDirectory: false,
+      ownerDisplayName: 'Antigravity',
+      ownerColor: '#10b981',
+    },
+    {
+      path: 'out/chart.png',
+      name: 'chart.png',
+      title: 'Tech Trends Chart',
+      area: 'out' as const,
+      size: 181_000,
+      mtimeMs: now - 2000,
+      isDirectory: false,
+      ownerDisplayName: 'Antigravity',
+      ownerColor: '#10b981',
+    },
+    {
+      path: 'out/report.md',
+      name: 'report.md',
+      title: 'Daily Tech Brief',
+      area: 'out' as const,
+      size: 4200,
+      mtimeMs: now - 3000,
+      isDirectory: false,
+    },
+    {
+      path: 'out/dashboard.html',
+      name: 'dashboard.html',
+      title: 'Interactive Board',
+      area: 'out' as const,
+      size: 14_000,
+      mtimeMs: now - 4000,
+      isDirectory: false,
+    },
+  ];
+
+  const overview = computeMoodboardOverviewLayout(sampleOutputs, t);
+  assert.equal(overview.recentCards.length, 4);
+  assert.equal(overview.folders.length, 4);
+  const maxRecentRight = Math.max(...overview.recentCards.map((c) => c.x + c.width));
+  const minFolderLeft = Math.min(...overview.folders.map((f) => f.x));
+  assert.ok(minFolderLeft > maxRecentRight, 'Category folders must sit to the right of recent output cards');
+
+  const folderLayout = computeMoodboardFolderLayout(sampleOutputs);
+  assert.equal(folderLayout.cards.length, 4);
+
+  // Unified Quick Look metadata card above standalone content + XLSX endpoint + zero embedded card headers
+  const qlSrc = readFileSync(resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'), 'utf8');
+  assert.match(qlSrc, /\/api\/space\/spreadsheet/);
+  assert.match(qlSrc, /hi0-ql-meta-card/);
+  assert.match(qlSrc, /hi0-ql-meta-ext/);
+  assert.doesNotMatch(qlSrc, /hi0-ql-card__hdr/);
+
+  // UIArc ExpandingSearch exported from src/ui and used inside full-screen SpaceOutputsBoard
+  const uiIndexSrc = readFileSync(resolve(consoleRoot, 'src/ui/index.tsx'), 'utf8');
+  assert.match(uiIndexSrc, /export function ExpandingSearch\b/);
+
+  const boardSrc = readFileSync(resolve(consoleRoot, 'src/components/SpaceOutputsBoard.tsx'), 'utf8');
+  assert.match(boardSrc, /<ExpandingSearch\b/);
+  assert.match(boardSrc, /hi0-mb-fullscreen/);
+  assert.match(boardSrc, /hi0-mb-folder__flap/);
+  assert.doesNotMatch(boardSrc, /color-palette|swatch/i);
+
+  // Launcher tile "..." button is gated behind secondary actions beyond Open
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /const hasTileMenu\s*=/);
+  assert.match(appSrc, /\{hasTileMenu \? \(\s*<button[\s\S]*?hi0-launcher__tile-menu/);
 });

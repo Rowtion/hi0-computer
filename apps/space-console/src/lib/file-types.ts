@@ -112,6 +112,8 @@ export const PREVIEW_EXTS = new Set<string>([
   '.pdf',
   '.csv',
   '.tsv',
+  '.xlsx',
+  '.xlsm',
 ]);
 
 const MARKDOWN_EXTS = new Set<string>(['.md', '.markdown', '.mdx']);
@@ -380,6 +382,10 @@ export function classifyWorkspaceFile(nameOrPath: string): WorkspaceFileClassifi
       galleryCategory = 'doc';
     } else if (ext === '.csv' || ext === '.tsv') {
       label = ext.slice(1).toUpperCase();
+      deliverableKind = 'data';
+      galleryCategory = 'data';
+    } else if (ext === '.xlsx' || ext === '.xlsm') {
+      label = t('fileTypes.binary.xlsx');
       deliverableKind = 'data';
       galleryCategory = 'data';
     }
