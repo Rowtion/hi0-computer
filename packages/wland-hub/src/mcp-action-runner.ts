@@ -848,10 +848,6 @@ export function createMcpActionRunner(deps: {
           const MCP_APP_ENGLISH_TITLES: Record<string, string> = {
             chromium: 'Chromium',
             foot: 'Terminal',
-            eog: 'Image Viewer',
-            'gnome-text-editor': 'Text Editor',
-            papers: 'Document Viewer',
-            siyuan: 'SiYuan Notes',
           };
           const rawApps = Array.isArray(appListData.apps) ? appListData.apps : [];
           const compactApps = rawApps

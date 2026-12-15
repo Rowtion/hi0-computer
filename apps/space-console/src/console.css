@@ -1428,24 +1428,6 @@
   filter: drop-shadow(0 5px 12px rgb(16 20 30 / 0.14));
 }
 
-.hi0-launcher__tile[data-installed='false'] .hi0-launcher__icon {
-  opacity: 0.78;
-}
-
-.hi0-launcher__badge {
-  position: absolute;
-  right: -4px;
-  bottom: -4px;
-  display: grid;
-  place-items: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  background: var(--hi0-card);
-  border: 1px solid var(--hi0-border-strong);
-  color: var(--hi0-ink);
-}
-
 .hi0-launcher__name {
   max-width: 100%;
   overflow: hidden;

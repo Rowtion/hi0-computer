@@ -2,7 +2,7 @@
 """Hi0 Universal App Manager CLI (`hi0-app`).
 
 Unifies two core Hi0 workflows for both human users and AI Agents:
-  1. Freely install Linux apps (.deb, .tar.gz/.tar.xz/.tar.bz2/.tar.zst/.zip, .AppImage, apt)
+  1. Freely install Linux apps (.deb, .tar.gz/.tar.xz/.tar.bz2/.tar.zst/.zip, .AppImage, apt via sudo)
   2. Register & open Agent-built apps (local Web apps/HTML, Python/GTK/Qt/Electron/native GUI)
 
 All user/Agent-installed apps persist under /opt/hi0-apps/user and automatically appear
@@ -119,21 +119,21 @@ def is_electron_dir(app_dir: str) -> bool:
 
 
 KNOWN_X11_HINTS: dict[str, str] = {
-    "blender": "Debian apt 仓库里的 ARM64 版 Blender 仅编入 X11；请改用 Hi0 商店安装纯 Wayland 原生版 Blender 5.1（已自动联动 graphics-3d 能力包）。",
-    "onlyoffice": "ONLYOFFICE 原生桌面端硬依赖 X11；推荐使用内置 LibreOffice 或商店中的 Google Workspace / Microsoft 365 / 腾讯文档网页版。",
-    "onlyoffice-desktopeditors": "ONLYOFFICE 原生桌面端硬依赖 X11；推荐使用内置 LibreOffice 或商店中的 Google Workspace / Microsoft 365 / 腾讯文档网页版。",
-    "vlc": "VLC 3 Qt 界面硬依赖 X11；推荐使用内置「视频（Celluloid）」或命令行 ffmpeg。",
-    "krita": "Krita 5 在 Debian ARM64 下硬依赖 X11；推荐使用商店中的 GIMP、Inkscape 或 Canva / Figma。",
+    "blender": "Debian apt 仓库里的 ARM64 版 Blender 仅编入 X11；请改用支持纯 Wayland 的官方构建版（解压后使用 hi0-app register 注册），或以无头命令行渲染。",
+    "onlyoffice": "ONLYOFFICE 原生桌面端硬依赖 X11；推荐通过 sudo apt-get install -y libreoffice libreoffice-gtk3 安装 LibreOffice，或在浏览器使用 Google Workspace / Microsoft 365 / 腾讯文档网页版。",
+    "onlyoffice-desktopeditors": "ONLYOFFICE 原生桌面端硬依赖 X11；推荐通过 sudo apt-get install -y libreoffice libreoffice-gtk3 安装 LibreOffice，或在浏览器使用 Google Workspace / Microsoft 365 / 腾讯文档网页版。",
+    "vlc": "VLC 3 Qt 界面硬依赖 X11；推荐安装 mpv（sudo apt-get install -y mpv）或使用命令行 ffmpeg。",
+    "krita": "Krita 5 在 Debian ARM64 下硬依赖 X11；推荐安装 GIMP / Inkscape（sudo apt-get install -y gimp inkscape）或使用 Canva / Figma 网页版。",
     "wechat": "微信 Linux 原生客户端硬依赖 X11，无法在纯 Wayland 下运行。",
     "weixin": "微信 Linux 原生客户端硬依赖 X11，无法在纯 Wayland 下运行。",
-    "dingtalk": "钉钉 Linux 原生客户端依赖 X11；建议使用钉钉网页版，或商店中的飞书 / Slack。",
-    "idea": "IntelliJ IDEA 默认基于 Java Swing X11；推荐使用商店中的 VS Code。",
-    "intellij-idea": "IntelliJ IDEA 默认基于 Java Swing X11；推荐使用商店中的 VS Code。",
-    "pycharm": "PyCharm 默认基于 Java Swing X11；推荐使用商店中的 VS Code、marimo 或 JupyterLab。",
-    "bruno": "Bruno 在纯 Wayland 下无法映射窗口；推荐使用商店中的 Hoppscotch。",
-    "rstudio": "RStudio 默认 Qt/X11 配置不兼容纯 Wayland；推荐使用商店中的 marimo 或 JupyterLab。",
-    "wps-office": "WPS Linux 仅提供 X11/x86_64 构建；推荐使用内置 LibreOffice 或在线文档网页版。",
-    "xmind": "Xmind 原生桌面端依赖 X11；推荐使用商店中的 Miro、Excalidraw 或 Notion。",
+    "dingtalk": "钉钉 Linux 原生客户端依赖 X11；建议使用钉钉网页版，或飞书 / Slack 网页版。",
+    "idea": "IntelliJ IDEA 默认基于 Java Swing X11；推荐安装 Wayland 原生编辑器（如 VS Code .deb）或终端开发工具。",
+    "intellij-idea": "IntelliJ IDEA 默认基于 Java Swing X11；推荐安装 Wayland 原生编辑器（如 VS Code .deb）或终端开发工具。",
+    "pycharm": "PyCharm 默认基于 Java Swing X11；推荐安装 VS Code .deb，或通过 uv 安装 marimo / JupyterLab。",
+    "bruno": "Bruno 在纯 Wayland 下无法映射窗口；推荐使用 Hoppscotch 网页版或 curl/httpie。",
+    "rstudio": "RStudio 默认 Qt/X11 配置不兼容纯 Wayland；推荐通过 uv 安装 marimo 或 JupyterLab。",
+    "wps-office": "WPS Linux 仅提供 X11/x86_64 构建；推荐安装 LibreOffice（sudo apt-get install -y libreoffice libreoffice-gtk3）或使用在线文档网页版。",
+    "xmind": "Xmind 原生桌面端依赖 X11；推荐使用 Miro、Excalidraw 或 Notion 网页版。",
 }
 
 WAYLAND_CAPABLE_LIBS = (
@@ -196,7 +196,7 @@ def check_binary_wayland_compat(
                 "app": norm,
                 "title": label,
                 "reason": "该可执行文件仅链接了传统 X11 图形库，而 Hi0 采用纯 Wayland 桌面（未启用 XWayland 兼容层），可能无法打开窗口。",
-                "suggestion": "建议优先使用其网页版、Hi0 应用商店中已验证的原生替代品，或以无头命令行方式运行。",
+                "suggestion": "建议优先使用其网页版、安装支持纯 Wayland 的原生 Linux 替代品（sudo apt-get install），或以无头命令行方式运行。",
                 "message": f"「{label}」可能仅支持传统 X11（未检测到 Wayland 图形库），在 Hi0 纯 Wayland 环境下可能无法显示窗口。",
             }
     except Exception:
@@ -410,10 +410,13 @@ def write_wrapper_script(
         "#!/usr/bin/env bash",
         "set -euo pipefail",
         'export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-GNOME}"',
-        'export ELECTRON_OZONE_PLATFORM_HINT="${ELECTRON_OZONE_PLATFORM_HINT:-auto}"',
-        'export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"',
+        'export GDK_BACKEND="${GDK_BACKEND:-wayland}"',
         'export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland}"',
+        'export ELECTRON_OZONE_PLATFORM_HINT="${ELECTRON_OZONE_PLATFORM_HINT:-wayland}"',
+        'export MOZ_ENABLE_WAYLAND="${MOZ_ENABLE_WAYLAND:-1}"',
         'export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-wayland}"',
+        'export SAL_USE_VCLPLUGIN="${SAL_USE_VCLPLUGIN:-gtk3}"',
+        'export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"',
     ]
     if cwd:
         lines.append(f"cd {shlex.quote(cwd)}")
@@ -735,13 +738,107 @@ def register_native_app(
     }
 
 
+def install_apt_packages(packages: list[str]) -> dict:
+    """Install one or more validated APT packages directly via passwordless sudo apt-get."""
+    clean_pkgs: list[str] = []
+    seen: set[str] = set()
+    for raw in packages:
+        pkg = str(raw or "").strip()
+        if not pkg:
+            continue
+        if not PKG_NAME_RE.match(pkg):
+            return {"ok": False, "error": f"Invalid Debian package name: {pkg}"}
+        if pkg not in seen:
+            seen.add(pkg)
+            clean_pkgs.append(pkg)
+    if not clean_pkgs:
+        return {"ok": False, "error": "At least one package name is required"}
+
+    try:
+        upd = subprocess.run(
+            ["sudo", "apt-get", "update"],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if upd.returncode != 0:
+            detail = (upd.stderr or upd.stdout or "").strip()[-600:]
+            return {"ok": False, "error": f"sudo apt-get update failed ({upd.returncode}): {detail}"}
+        inst = subprocess.run(
+            ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", *clean_pkgs],
+            capture_output=True,
+            text=True,
+            timeout=max(240, min(600, 60 * len(clean_pkgs))),
+        )
+        if inst.returncode != 0:
+            detail = (inst.stderr or inst.stdout or "").strip()[-600:]
+            return {"ok": False, "error": f"sudo apt-get install failed ({inst.returncode}): {detail}"}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "APT install timed out"}
+    except Exception as err:
+        return {"ok": False, "error": str(err)}
+
+    warnings = [w for p in clean_pkgs if (w := check_binary_wayland_compat(p)) is not None]
+    out: dict = {
+        "ok": True,
+        "packages": clean_pkgs,
+        "id": clean_pkgs[0] if len(clean_pkgs) == 1 else None,
+        "title": clean_pkgs[0] if len(clean_pkgs) == 1 else ", ".join(clean_pkgs),
+    }
+    if warnings:
+        out["compatibilityWarning"] = warnings[0]
+        out["compatibilityWarnings"] = warnings
+    return out
+
+
+def install_deb(deb_path: str) -> dict:
+    """Install a local .deb package directly via passwordless sudo apt-get."""
+    abs_deb = os.path.abspath(deb_path)
+    if not os.path.isfile(abs_deb):
+        return {"ok": False, "error": f"Deb package not found: {deb_path}"}
+    try:
+        upd = subprocess.run(
+            ["sudo", "apt-get", "update"],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if upd.returncode != 0:
+            detail = (upd.stderr or upd.stdout or "").strip()[-600:]
+            return {"ok": False, "error": f"sudo apt-get update failed ({upd.returncode}): {detail}"}
+        inst = subprocess.run(
+            ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", abs_deb],
+            capture_output=True,
+            text=True,
+            timeout=360,
+        )
+        if inst.returncode != 0:
+            detail = (inst.stderr or inst.stdout or "").strip()[-600:]
+            return {"ok": False, "error": f"sudo apt-get install failed ({inst.returncode}): {detail}"}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "Deb package install timed out"}
+    except Exception as err:
+        return {"ok": False, "error": str(err)}
+
+    base = os.path.basename(abs_deb)
+    slug = slugify_app_id(base)
+    title = humanize_title(base)
+    out: dict = {
+        "ok": True,
+        "id": slug,
+        "title": title,
+        "deb": abs_deb,
+    }
+    warn = check_binary_wayland_compat(slug, title=title)
+    if warn:
+        out["compatibilityWarning"] = warn
+    return out
+
+
 def remove_user_app(app_id: str, *, root: str | None = None) -> dict:
     clean_id = (app_id or "").strip()
     if not clean_id or not SAFE_SLUG_RE.match(clean_id):
         return {"ok": False, "error": f"Invalid app id: {app_id}"}
-
-    if clean_id.startswith("webapp-"):
-        return _http_json("DELETE", f"/apps/webapp?id={urllib.parse.quote(clean_id)}")
 
     dirs = _paths(root)
     removed: list[str] = []
@@ -773,10 +870,10 @@ def _cmd_install(args: argparse.Namespace) -> int:
         print("[hi0-app] Install failed: at least one package or file path is required", file=sys.stderr)
         return 1
 
-    # Fast batch path: multiple APT package names installed in a single apt-get transaction
+    # Fast batch path: multiple APT package names installed in a single sudo apt-get transaction
     if len(sources) > 1:
         if all(PKG_NAME_RE.match(s) and not os.path.exists(s) for s in sources):
-            result = _http_json("POST", "/install", {"packages": sources}, timeout=600)
+            result = install_apt_packages(sources)
             if args.json:
                 print(json.dumps(result, ensure_ascii=False, indent=2))
             elif result.get("ok"):
@@ -798,8 +895,7 @@ def _cmd_install(args: argparse.Namespace) -> int:
     lower = source.lower()
 
     if lower.endswith(".deb"):
-        abs_deb = os.path.abspath(source)
-        result = _http_json("POST", "/install", {"app": slugify_app_id(abs_deb), "pkg": abs_deb})
+        result = install_deb(source)
     elif lower.endswith(".appimage"):
         result = install_appimage(
             source,
@@ -816,7 +912,7 @@ def _cmd_install(args: argparse.Namespace) -> int:
             icon_path=args.icon,
         )
     elif PKG_NAME_RE.match(source) and not os.path.exists(source):
-        result = _http_json("POST", "/install", {"app": source, "pkg": source})
+        result = install_apt_packages([source])
     elif os.path.isfile(source):
         # Single standalone binary or script
         result = register_native_app(
@@ -886,15 +982,10 @@ def _cmd_register(args: argparse.Namespace) -> int:
         return 2
 
     if args.url:
-        raw_url = args.url.strip()
-        if raw_url.startswith("/"):
-            raw_url = f"file://{urllib.parse.quote(os.path.abspath(raw_url), safe='/')}"
-        payload: dict = {"title": args.name, "url": raw_url}
-        if args.id:
-            payload["id"] = args.id
-        result = _http_json("POST", "/apps/webapp", payload)
-        if result.get("ok") and isinstance(result.get("app"), dict):
-            result["id"] = result["app"].get("id")
+        result = {
+            "ok": False,
+            "error": "WebApp registration has been removed; open http(s):// or /workspace/*.html directly via Hi0 Host Browser",
+        }
     else:
         result = register_native_app(
             name=args.name,
@@ -964,10 +1055,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hi0-app",
         description=(
-            "Install Linux apps (.deb, .tar.gz/.zip, .AppImage, apt) or register & open Agent-built apps in Hi0. "
-            "Note: Hi0 runs 100% pure Wayland (no XWayland) on Linux ARM64 — GUI apps must support native Wayland "
-            "(GTK3/GTK4, Qt5/Qt6 Wayland, Electron Ozone Wayland, Gecko Wayland) or run as WebApp / local web service. "
-            "X11-only GUI apps cannot open windows; prefer their Web version, Hi0 Store alternatives, or headless CLI."
+            "Install Linux apps (.deb, .tar.gz/.zip, .AppImage, apt via sudo) or register & open Agent-built apps in Hi0. "
+            "Note: Hi0 runs 100% pure Wayland (no XWayland) — GUI apps must support native Wayland "
+            "(GTK3/GTK4, Qt5/Qt6 Wayland, Electron Ozone Wayland, Gecko Wayland) or run as a local web service. "
+            "X11-only GUI apps cannot open windows; prefer their Web version, native Wayland alternatives, or headless CLI."
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)

@@ -335,9 +335,6 @@ test('Hub /mcp?user= auto-registers OS user, defaults shell cwd to user home, an
     async launchApp(app) {
       return { ok: true, app, pid: 1 };
     },
-    async installApp(app) {
-      return { ok: true, app };
-    },
     async execShell(command, opts) {
       observedCwds.push(opts?.cwd ?? '');
       return { ok: true, exitCode: 0, stdout: `ran:${command}`, stderr: '', cwd: opts?.cwd ?? '' };
@@ -558,9 +555,6 @@ test('Hub enforces zero-custody passwords: /api/agent/vault returns 410, hi0://v
     },
     async launchApp(app) {
       return { ok: true, app, pid: 1 };
-    },
-    async installApp(app) {
-      return { ok: true, app };
     },
     async execShell(command, opts) {
       return { ok: true, exitCode: 0, stdout: `ran:${command}`, stderr: '', cwd: opts?.cwd ?? '' };

@@ -42,9 +42,6 @@ function makeBaseVm(overrides: Partial<McpVmController> = {}): McpVmController {
     async launchApp(app) {
       return { ok: true, app };
     },
-    async installApp(app) {
-      return { ok: true, app };
-    },
     async reset() {
       return this.status();
     },
@@ -874,10 +871,9 @@ test('Batch 3 universal OS primitives: ui_pointer stroke, app_list control, work
   }
 });
 
-test('Batch 3 Hi0 Store API: catalog, install desktop app, and space manifest export', async () => {
+test('Batch 3: removed Store/Capability/Install endpoints return 404 and MCP exposes sudo/uv guidance', async () => {
   const { createHubServer } = await import('../src/server.js');
   const tmp = mkdtempSync(join(tmpdir(), 'hi0-b3-store-'));
-  const installedApps: Array<{ id: string; title: string }> = [];
   const baseVm = makeBaseVm({
     async status() {
       return {
@@ -887,15 +883,7 @@ test('Batch 3 Hi0 Store API: catalog, install desktop app, and space manifest ex
         vmRunning: true,
         waylandReady: true,
         workspaceDir: tmp,
-        apps: installedApps.map((a) => ({
-          id: a.id,
-          title: a.title,
-          kind: 'catalog' as const,
-          installed: true,
-          preinstalled: false,
-          running: false,
-          pid: null,
-        })),
+        apps: [],
       };
     },
   });
@@ -904,51 +892,36 @@ test('Batch 3 Hi0 Store API: catalog, install desktop app, and space manifest ex
     port: 0,
     baseDataDir: tmp,
     workspaceDir: tmp,
-    vm: {
-      ...baseVm,
-      async installApp(app) {
-        installedApps.push({ id: app, title: app });
-        return { ok: true };
-      },
-    },
+    vm: baseVm,
   });
   try {
     const base = `http://127.0.0.1:${hub.port}`;
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
 
-    const catRes = await fetch(`${base}/api/store/catalog`, { headers: authHeaders });
-    const catJson = (await catRes.json()) as {
-      ok: boolean;
-      categories: Array<{ id: string; label: string }>;
-      items: Array<{
-        id: string;
-        category: string;
-        kind: string;
-        installed: boolean;
-        verification: { status: string };
-      }>;
-    };
-    assert.equal(catJson.ok, true);
-    assert.ok(catJson.categories.some((c) => c.id === 'work'));
-    assert.ok(catJson.items.some((i) => i.id === 'app-gimp' && i.category === 'create'));
-    assert.ok(catJson.items.some((i) => i.id === 'bundle-research' && i.category === 'bundles'));
-    assert.equal(catJson.items.some((i) => i.kind === 'skill'), false);
-    assert.equal(catJson.items.some((i) => i.kind === 'webapp'), false);
-
-    // Install GIMP (real desktop app; does NOT write Agent skills)
-    const instRes = await fetch(`${base}/api/store/install`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders },
-      body: JSON.stringify({ itemId: 'app-gimp' }),
-    });
-    const instJson = (await instRes.json()) as {
-      ok: boolean;
-      appId: string;
-      items: Array<{ id: string; installed: boolean }>;
-    };
-    assert.equal(instJson.ok, true);
-    assert.equal(instJson.appId, 'gimp');
-    assert.equal(instJson.items.find((i) => i.id === 'app-gimp')?.installed, true);
+    // Removed store, capability-pack, and app-install endpoints return 404
+    assert.equal((await fetch(`${base}/api/store/catalog`, { headers: authHeaders })).status, 404);
+    assert.equal(
+      (
+        await fetch(`${base}/api/store/install`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({ itemId: 'app-gimp' }),
+        })
+      ).status,
+      404,
+    );
+    assert.equal((await fetch(`${base}/api/store/export`, { headers: authHeaders })).status, 404);
+    assert.equal((await fetch(`${base}/api/capabilities`, { headers: authHeaders })).status, 404);
+    assert.equal(
+      (
+        await fetch(`${base}/api/apps/install`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({ app: 'gimp' }),
+        })
+      ).status,
+      404,
+    );
 
     // Register agent user first (unregistered external agents are rejected)
     const cursorRes = await fetch(`${base}/api/users`, {
@@ -960,7 +933,7 @@ test('Batch 3 Hi0 Store API: catalog, install desktop app, and space manifest ex
     assert.ok(cursorJson.token);
     const cursorAuth = { Authorization: `Bearer ${cursorJson.token}` };
 
-    // MCP HTTP exposes verified app guides as resources and workflows as prompts
+    // MCP HTTP exposes hi0://space/overview and workflow prompts, while store/guide resources are removed
     const initRes = await fetch(`${base}/mcp?user=cursor`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...cursorAuth },
@@ -977,27 +950,53 @@ test('Batch 3 Hi0 Store API: catalog, install desktop app, and space manifest ex
     assert.ok(initJson.result.capabilities.resources);
     assert.ok(initJson.result.capabilities.prompts);
 
-    const guideRes = await fetch(`${base}/mcp?user=cursor`, {
+    const removedStoreRes = await fetch(`${base}/mcp?user=cursor`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...cursorAuth },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 2,
         method: 'resources/read',
+        params: { uri: 'hi0://store/catalog' },
+      }),
+    });
+    const removedStoreJson = (await removedStoreRes.json()) as { error?: { code: number } };
+    assert.equal(removedStoreJson.error?.code, -32002);
+
+    const removedGuideRes = await fetch(`${base}/mcp?user=cursor`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...cursorAuth },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'resources/read',
         params: { uri: 'hi0://apps/gimp/guide' },
       }),
     });
-    const guideJson = (await guideRes.json()) as {
+    const removedGuideJson = (await removedGuideRes.json()) as { error?: { code: number } };
+    assert.equal(removedGuideJson.error?.code, -32002);
+
+    const overviewRes = await fetch(`${base}/mcp?user=cursor`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...cursorAuth },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'resources/read',
+        params: { uri: 'hi0://space/overview' },
+      }),
+    });
+    const overviewJson = (await overviewRes.json()) as {
       result: { contents: Array<{ uri: string; text: string }> };
     };
-    assert.ok(guideJson.result.contents[0].text.includes('GIMP'));
+    assert.match(overviewJson.result.contents[0].text, /sudo apt-get/i);
 
     const promptRes = await fetch(`${base}/mcp?user=cursor`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...cursorAuth },
       body: JSON.stringify({
         jsonrpc: '2.0',
-        id: 3,
+        id: 5,
         method: 'prompts/get',
         params: { name: 'hi0-computer-workflow' },
       }),
@@ -1005,17 +1004,8 @@ test('Batch 3 Hi0 Store API: catalog, install desktop app, and space manifest ex
     const promptJson = (await promptRes.json()) as {
       result: { messages: Array<{ content: { text: string } }> };
     };
-    assert.ok(promptJson.result.messages[0].content.text.includes('installIfMissing'));
-
-    // Export space manifest includes newly installed Linux desktop app (without WebApps or Agent skills)
-    const expRes = await fetch(`${base}/api/store/export`, { headers: authHeaders });
-    const expJson = (await expRes.json()) as {
-      ok: boolean;
-      manifest: { schema: string; linuxApps: Array<{ id: string }> };
-    };
-    assert.equal(expJson.ok, true);
-    assert.equal(expJson.manifest.schema, 'hi0.space-manifest.v1');
-    assert.ok(expJson.manifest.linuxApps.some((a) => a.id === 'gimp'));
+    assert.match(promptJson.result.messages[0].content.text, /sudo apt-get/i);
+    assert.equal(promptJson.result.messages[0].content.text.includes('installIfMissing'), false);
   } finally {
     await hub.close();
     rmSync(tmp, { recursive: true, force: true });

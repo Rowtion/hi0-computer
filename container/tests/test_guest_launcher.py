@@ -56,58 +56,51 @@ class GuestLauncherTests(unittest.TestCase):
             p.stop()
         self.tmp.cleanup()
 
-    def test_catalog_load_has_builtins_curated_cli_and_presets(self) -> None:
-        catalog = guest_launcher.load_app_catalog()
-        builtin_ids = {a["id"] for a in catalog["builtins"]}
-        self.assertEqual(
-            builtin_ids,
-            {"foot", "eog", "gnome-text-editor", "papers"},
-        )
-        vscode_entry = next(a for a in catalog["catalog"] if a["id"] == "vscode")
-        self.assertNotIn("--disable-workspace-trust", vscode_entry.get("launchArgs") or [])
+    def test_builtins_only_foot_and_dynamic_desktop_discovery(self) -> None:
+        # Only `foot` is built in; no preinstalled catalog or capability packs remain
+        self.assertEqual([a["id"] for a in guest_launcher.BUILTIN_APPS], ["foot"])
+        self.assertFalse(hasattr(guest_launcher, "load_app_catalog"))
+        self.assertFalse(hasattr(guest_launcher, "inspect_capabilities"))
+        self.assertFalse(hasattr(guest_launcher, "install_app"))
 
-        catalog_ids = {a["id"] for a in catalog["catalog"]}
-        self.assertTrue(
-            {
-                "vscode",
-                "marimo",
-                "jupyterlab",
-                "dbeaver",
-                "obsidian",
-                "siyuan",
-                "zotero",
-                "libreoffice-writer",
-                "libreoffice-calc",
-                "libreoffice-impress",
-                "okular",
-                "losslesscut",
-                "blender",
-                "inkscape",
-                "gimp",
-            }.issubset(catalog_ids)
-        )
-        for item in catalog["catalog"]:
-            self.assertIn(item["kind"], ("catalog", "apt", "deb-url", "tarball", "local-service"))
-            self.assertIn("title", item)
-            if item["kind"] in ("catalog", "apt"):
-                self.assertIn("pkg", item)
-            elif item["kind"] == "local-service":
-                self.assertIn("localService", item)
-                self.assertIn("pipPackage", item)
-            else:
-                self.assertIn("artifactUrl", item)
-                self.assertIn("artifactSha256", item)
-            self.assertTrue(item.get("bin") or item.get("exec"))
-            self.assertIn("category", item)
-            self.assertIn("description", item)
-            self.assertIn("pinnedInDock", item)
+        # Without any .desktop files, _resolve_all_apps returns only `foot`
+        items, by_id = guest_launcher._resolve_all_apps()
+        self.assertEqual(list(by_id.keys()), ["foot"])
+        self.assertEqual(len(items), 1)
+        self.assertTrue(by_id["foot"]["preinstalled"])
+        self.assertTrue(by_id["foot"]["pinnedInDock"])
 
-        cli_map = {a["id"]: a for a in catalog["cli"]}
-        self.assertEqual(set(cli_map.keys()), {"git", "ripgrep", "jq", "ffmpeg", "pandoc", "nodejs"})
-        self.assertEqual(cli_map["ripgrep"]["pkg"], "ripgrep")
-        self.assertEqual(cli_map["ripgrep"]["bin"], "rg")
-        self.assertEqual(cli_map["nodejs"]["bin"], "node")
-        self.assertNotIn("webAppPresets", catalog)
+        # Dynamically discovered .desktop files from system & user dirs appear immediately
+        py_bin = sys.executable
+        with open(os.path.join(self.desktop_sys, "gimp.desktop"), "w", encoding="utf-8") as f:
+            f.write(
+                f"""[Desktop Entry]
+Type=Application
+Name=GIMP
+Comment=Image Editor
+Exec={py_bin} --gimp %U
+Categories=Graphics;
+StartupWMClass=gimp-3.0
+"""
+            )
+        with open(os.path.join(self.desktop_user, "my-tool.desktop"), "w", encoding="utf-8") as f:
+            f.write(
+                f"""[Desktop Entry]
+Type=Application
+Name=My User Tool
+Exec={py_bin}
+Categories=Development;
+X-Hi0-Managed=true
+"""
+            )
+        items2, by_id2 = guest_launcher._resolve_all_apps()
+        self.assertEqual(set(by_id2.keys()), {"foot", "gimp", "my-tool"})
+        self.assertEqual(by_id2["gimp"]["wmAppIds"], ["gimp-3.0"])
+        self.assertEqual(by_id2["gimp"]["category"], "create")
+        self.assertEqual(by_id2["my-tool"]["category"], "dev")
+        self.assertTrue(by_id2["gimp"]["installed"])
+        self.assertTrue(by_id2["my-tool"]["installed"])
+        self.assertTrue(by_id2["foot"]["preinstalled"])
 
     def test_desktop_parsing_filters_and_deduplicates(self) -> None:
         py_bin = sys.executable
@@ -189,67 +182,46 @@ Exec={py_bin}
             "http://127.0.0.1:8000/app",
         )
 
-    def test_apps_json_persistence_and_install_validation_without_sudo(self) -> None:
-        # Invalid package names rejected without spawning any helper
-        for bad_pkg in ("../evil", "-rf", "a", "foo;rm -rf /", "UPPERCASE"):
-            res = guest_launcher.install_app(bad_pkg)
-            self.assertFalse(res["ok"])
-            self.assertEqual(res.get("status"), 400)
+    def test_uninstall_removes_only_user_installed_apps_and_protects_foot(self) -> None:
+        import hi0_app
 
-        # Unprivileged guiuser MUST NOT call sudo; returns 403 HOST_ROOT_EXEC_REQUIRED
-        with mock.patch("subprocess.run") as run_mock, \
-             mock.patch.object(guest_launcher.os, "geteuid", return_value=1000), \
-             mock.patch.object(guest_launcher, "_is_dpkg_installed", return_value=False), \
-             mock.patch.object(guest_launcher, "is_entry_installed", return_value=False):
-            denied = guest_launcher.install_app("ripgrep")
-            cap_denied = guest_launcher.run_capability_action("install", "office-fonts")
-            uninst_denied = guest_launcher.uninstall_app("ripgrep")
-        self.assertFalse(denied["ok"])
-        self.assertEqual(denied.get("status"), 403)
-        self.assertEqual(denied.get("code"), "HOST_ROOT_EXEC_REQUIRED")
-        self.assertEqual(denied.get("command"), ["/usr/local/sbin/hi0-install-app", "ripgrep"])
-        self.assertFalse(cap_denied["ok"])
-        self.assertEqual(cap_denied.get("status"), 403)
-        self.assertEqual(cap_denied.get("code"), "HOST_ROOT_EXEC_REQUIRED")
-        self.assertFalse(uninst_denied["ok"])
-        self.assertEqual(uninst_denied.get("status"), 403)
-        self.assertEqual(uninst_denied.get("code"), "HOST_ROOT_EXEC_REQUIRED")
-        run_mock.assert_not_called()
+        # Builtin `foot` cannot be uninstalled
+        foot_res = guest_launcher.uninstall_app("foot")
+        self.assertFalse(foot_res["ok"])
+        self.assertEqual(foot_res.get("status"), 400)
 
-        # Root execution (euid=0) calls hi0-install-app directly without sudo and records into /workspace/.hi0/apps.json
-        fake_done = mock.MagicMock(returncode=0, stdout="", stderr="")
-        with mock.patch("subprocess.run", return_value=fake_done) as run_mock, \
-             mock.patch.object(guest_launcher.os, "geteuid", return_value=0), \
-             mock.patch.object(guest_launcher, "_is_dpkg_installed", return_value=False), \
-             mock.patch.object(guest_launcher, "is_entry_installed", return_value=False):
-            res = guest_launcher.install_app("ripgrep")
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["pkg"], "ripgrep")
-        run_mock.assert_called_once()
-        self.assertEqual(
-            run_mock.call_args[0][0],
-            ["/usr/local/sbin/hi0-install-app", "ripgrep"],
-        )
+        # Invalid slug rejected
+        bad_res = guest_launcher.uninstall_app("../evil")
+        self.assertFalse(bad_res["ok"])
+        self.assertEqual(bad_res.get("status"), 400)
 
-        manifest = guest_launcher.load_apps_manifest()
-        self.assertEqual(manifest["installedPackages"], ["ripgrep"])
+        # Register a user app under USER_APPS_DIR and uninstall via guest_launcher.uninstall_app
+        user_root = os.path.join(self.tmp.name, "hi0-user-apps")
+        script = os.path.join(self.tmp.name, "demo_gui.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\nprint('demo')\n")
+        reg = hi0_app.register_native_app(name="Demo GUI", exec_spec=script, root=user_root)
+        self.assertTrue(reg["ok"], reg)
+        self.assertTrue(os.path.isfile(reg["desktopPath"]))
 
-        # Corrupt apps.json should degrade gracefully instead of crashing
-        manifest_path = guest_launcher.apps_manifest_path()
-        with open(manifest_path, "w", encoding="utf-8") as f:
-            f.write("{broken json")
-        recovered = guest_launcher.load_apps_manifest()
-        self.assertEqual(recovered, {"installedPackages": [], "installedDebs": []})
+        with mock.patch.object(guest_launcher, "USER_APPS_DIR", user_root):
+            rm = guest_launcher.uninstall_app("demo-gui")
+            self.assertTrue(rm["ok"], rm)
+            self.assertEqual(rm["uninstalled"], "demo-gui")
+            self.assertFalse(os.path.exists(reg["desktopPath"]))
+            self.assertFalse(os.path.exists(reg["wrapper"]))
+
+            # Non-existent / system-only app returns 404
+            missing = guest_launcher.uninstall_app("demo-gui")
+            self.assertFalse(missing["ok"])
+            self.assertEqual(missing.get("status"), 404)
 
     def test_builtin_launch_flags_and_removed_legacy_apps(self) -> None:
-        # Remaining builtin system apps resolve cleanly to executable commands
+        # Only `foot` is built in
         self.assertEqual(guest_launcher.build_app_cmd("foot"), ["foot", f"--working-directory={self.workspace}"])
-        self.assertEqual(guest_launcher.build_app_cmd("eog"), ["eog", "/workspace"])
-        self.assertEqual(guest_launcher.build_app_cmd("gnome-text-editor"), ["gnome-text-editor"])
-        self.assertEqual(guest_launcher.build_app_cmd("papers"), ["papers"])
 
-        # Removed legacy apps must not resolve in build_app_cmd
-        for removed_app in ("chromium", "nautilus", "pcmanfm", "l3afpad", "canvas"):
+        # Removed apps must not resolve in build_app_cmd unless dynamically installed via .desktop
+        for removed_app in ("chromium", "nautilus", "pcmanfm", "l3afpad", "canvas", "eog", "gnome-text-editor", "papers"):
             with self.assertRaises(ValueError, msg=f"Removed app {removed_app} must be rejected"):
                 guest_launcher.build_app_cmd(removed_app)
 
@@ -291,6 +263,32 @@ Exec={py_bin}
                 self.assertNotIn("nautilus", app_ids)
                 self.assertNotIn("canvas", app_ids)
                 self.assertFalse(any(a.get("kind") == "webapp" for a in health["apps"]))
+
+                # GET /apps and GET /firewall/status endpoints
+                apps_req = urllib.request.Request(f"http://127.0.0.1:{port}/apps", headers=auth_headers)
+                with urllib.request.urlopen(apps_req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    apps_body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(apps_body["ok"])
+                self.assertTrue(any(a["id"] == "foot" for a in apps_body["apps"]))
+
+                fw_req = urllib.request.Request(f"http://127.0.0.1:{port}/firewall/status", headers=auth_headers)
+                with urllib.request.urlopen(fw_req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    fw_body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(fw_body["ok"])
+                self.assertTrue(fw_body["firewallActive"])
+                self.assertEqual(fw_body["blockedCidrs"], ["10.0.0.0/8", "192.168.0.0/16"])
+
+                # DELETE /apps/uninstall removes user-installed apps and protects built-in `foot`
+                rm_foot_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/apps/uninstall?id=foot",
+                    headers=auth_headers,
+                    method="DELETE",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as rm_ctx:
+                    urllib.request.urlopen(rm_foot_req, timeout=5)
+                self.assertEqual(rm_ctx.exception.code, 400)
 
                 # Legacy /apps/webapp endpoints are removed (404)
                 req = urllib.request.Request(
@@ -348,22 +346,33 @@ Exec={py_bin}
             server.shutdown()
             server.server_close()
 
-    def test_local_service_launch_returns_port_and_url_without_container_chromium(self) -> None:
-        _, by_id = guest_launcher._resolve_all_apps()
-        marimo_entry = by_id["marimo"]
-        fake_svc = mock.MagicMock(pid=7711)
-        fake_svc.poll.return_value = None
-        with mock.patch.object(guest_launcher, "is_entry_installed", return_value=True), \
-             mock.patch.object(guest_launcher, "_is_loopback_port_open", side_effect=[False, True]), \
-             mock.patch("subprocess.Popen", return_value=fake_svc) as popen_mock:
-            res = guest_launcher.launch_app("marimo")
-        self.assertTrue(res["ok"], res)
-        self.assertEqual(res["app"], "marimo")
-        self.assertEqual(res["port"], 2718)
-        self.assertEqual(res["openedUrl"], "http://127.0.0.1:2718")
-        self.assertFalse(res["alreadyRunning"])
-        popen_mock.assert_called_once()
-        self.assertEqual(popen_mock.call_args[0][0], marimo_entry["localService"]["cmd"])
+    def test_gui_env_wayland_defaults_and_dynamic_gsk_renderer(self) -> None:
+        # No DRI directory present -> GSK_RENDERER=cairo set dynamically
+        empty_glob = os.path.join(self.tmp.name, "no-dri-*", "dri")
+        with mock.patch.object(guest_launcher, "DRI_GLOB_PATTERN", empty_glob):
+            env = guest_launcher._gui_env()
+        self.assertEqual(env["GDK_BACKEND"], "wayland")
+        self.assertEqual(env["QT_QPA_PLATFORM"], "wayland")
+        self.assertEqual(env["ELECTRON_OZONE_PLATFORM_HINT"], "wayland")
+        self.assertEqual(env["MOZ_ENABLE_WAYLAND"], "1")
+        self.assertEqual(env["SDL_VIDEODRIVER"], "wayland")
+        self.assertEqual(env["SAL_USE_VCLPLUGIN"], "gtk3")
+        self.assertEqual(env["UV_TOOL_DIR"], "/opt/hi0-apps/user/uv/tools")
+        self.assertEqual(env["UV_TOOL_BIN_DIR"], "/opt/hi0-apps/user/bin")
+        self.assertEqual(env["UV_CACHE_DIR"], "/opt/hi0-apps/user/uv/cache")
+        self.assertEqual(env.get("GSK_RENDERER"), "cairo")
+
+        # Non-empty DRI directory present -> GSK_RENDERER is NOT forced to cairo
+        dri_dir = os.path.join(self.tmp.name, "usr-lib", "x86_64-linux-gnu", "dri")
+        os.makedirs(dri_dir, exist_ok=True)
+        with open(os.path.join(dri_dir, "libdril_dri.so"), "wb") as f:
+            f.write(b"\x7fELF")
+        dri_glob = os.path.join(self.tmp.name, "usr-lib", "*", "dri")
+        with mock.patch.object(guest_launcher, "DRI_GLOB_PATTERN", dri_glob), \
+             mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GSK_RENDERER", None)
+            env_dri = guest_launcher._gui_env()
+        self.assertNotIn("GSK_RENDERER", env_dri)
 
     def test_parse_proc_stat_filters_zombies(self) -> None:
         self.assertEqual(guest_launcher._parse_proc_stat_state("206 (foot) Z 1 206"), "Z")
@@ -418,22 +427,32 @@ Exec={py_bin}
         self.assertEqual((z_running, z_pid), (False, None))
         run_mock.assert_not_called()
 
-    def test_relaunch_with_args_forwards_to_running_gtk_apps(self) -> None:
+    def test_relaunch_with_args_forwards_to_running_desktop_apps(self) -> None:
+        py_bin = sys.executable
+        with open(os.path.join(self.desktop_sys, "my-editor.desktop"), "w", encoding="utf-8") as f:
+            f.write(
+                f"""[Desktop Entry]
+Type=Application
+Name=My Editor
+Exec={py_bin} %U
+Categories=TextEditor;
+"""
+            )
         running_editor = mock.MagicMock()
         running_editor.pid = os.getpid()
         running_editor.poll.return_value = None
-        guest_launcher.PROCESSES["gnome-text-editor"] = running_editor
+        guest_launcher.PROCESSES["my-editor"] = running_editor
 
         helper_proc = mock.MagicMock()
         helper_proc.pid = 7003
         helper_proc.poll.return_value = None
         with mock.patch.object(guest_launcher, "is_entry_installed", return_value=True), \
              mock.patch("subprocess.Popen", return_value=helper_proc) as popen_mock:
-            nres = guest_launcher.launch_app("gnome-text-editor", ["/workspace/out/notes.txt"])
+            nres = guest_launcher.launch_app("my-editor", ["/workspace/out/notes.txt"])
         self.assertTrue(nres["ok"])
         self.assertTrue(nres["alreadyRunning"])
         self.assertEqual(nres["forwardedArgs"], ["/workspace/out/notes.txt"])
-        self.assertEqual(popen_mock.call_args[0][0], ["gnome-text-editor", "/workspace/out/notes.txt"])
+        self.assertEqual(popen_mock.call_args[0][0], [py_bin, "/workspace/out/notes.txt"])
 
     def test_status_payload_includes_resource_profile(self) -> None:
         fake_disk = mock.MagicMock(total=64 * (1024 ** 3), free=42 * (1024 ** 3))
@@ -567,6 +586,7 @@ Exec={py_bin}
                     "/browser/t/t1",
                     "/browser/tabs",
                     "/vault/events",
+                    "/capabilities",
                 ):
                     req = urllib.request.Request(f"http://127.0.0.1:{port}{removed_get}", headers=auth_headers)
                     with self.assertRaises(urllib.error.HTTPError, msg=f"Expected 404 for GET {removed_get}") as ctx:
@@ -582,6 +602,9 @@ Exec={py_bin}
                     "/browser/close-all",
                     "/vault/git-credential",
                     "/vault/git-credential/reply",
+                    "/install",
+                    "/capabilities/install",
+                    "/capabilities/uninstall",
                 ):
                     req = urllib.request.Request(
                         f"http://127.0.0.1:{port}{removed_post}",
@@ -604,7 +627,7 @@ Exec={py_bin}
             server.shutdown()
             server.server_close()
 
-    def test_store_v2_data_driven_launch_and_cdp_loopback_merge(self) -> None:
+    def test_electron_desktop_app_auto_flag_injection_and_cdp_loopback_merge(self) -> None:
         merged = guest_launcher.merge_launch_args(
             [
                 "--ozone-platform=wayland",
@@ -621,24 +644,56 @@ Exec={py_bin}
         self.assertIn("--remote-debugging-address=127.0.0.1", merged)
         self.assertNotIn("--remote-debugging-address=0.0.0.0", merged)
 
-        siyuan_cmd = guest_launcher.build_app_cmd("siyuan")
-        self.assertEqual(siyuan_cmd[0], "/opt/SiYuan/siyuan")
-        self.assertIn("--remote-debugging-port=9233", siyuan_cmd)
+        # Dynamically discovered Electron .desktop app gets automatic pure-Wayland flags
+        electron_dir = os.path.join(self.tmp.name, "opt-code")
+        electron_bin_dir = os.path.join(electron_dir, "bin")
+        os.makedirs(electron_bin_dir, exist_ok=True)
+        code_bin = os.path.join(electron_dir, "code")
+        with open(code_bin, "wb") as f:
+            f.write(b"\x7fELF" + b"\x00" * 32)
+        os.chmod(code_bin, 0o755)
+        with open(os.path.join(electron_dir, "resources.pak"), "wb") as f:
+            f.write(b"pak")
+        code_shim = os.path.join(electron_bin_dir, "code")
+        with open(code_shim, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\nexec ../code \"$@\"\n")
+        os.chmod(code_shim, 0o755)
 
-        lossless_cmd = guest_launcher.build_app_cmd("losslesscut")
-        self.assertEqual(lossless_cmd[0], "/opt/hi0-apps/opt/losslesscut/losslesscut")
-        self.assertIn("--remote-debugging-port=9234", lossless_cmd)
+        with open(os.path.join(self.desktop_sys, "code.desktop"), "w", encoding="utf-8") as f:
+            f.write(
+                f"""[Desktop Entry]
+Type=Application
+Name=Visual Studio Code
+Exec={code_shim} --enable-features=WaylandWindowDecorations %F
+Categories=Development;IDE;
+StartupWMClass=Code
+"""
+            )
 
-        writer_cmd = guest_launcher.build_app_cmd("libreoffice-writer", args=["/workspace/paper.docx"])
-        self.assertEqual(
-            writer_cmd,
-            ["/usr/bin/libreoffice", "--writer", "--nologo", "--norestore", "/workspace/paper.docx"],
-        )
+        cmd = guest_launcher.build_app_cmd("code", ["/workspace/demo.py"])
+        self.assertEqual(cmd[0], code_shim)
+        self.assertIn("--ozone-platform=wayland", cmd)
+        self.assertIn("--no-sandbox", cmd)
+        self.assertIn("--disable-gpu-sandbox", cmd)
+        self.assertIn("--disable-dev-shm-usage", cmd)
+        self.assertIn("--enable-features=WaylandWindowDecorations,UseOzonePlatform", cmd)
+        self.assertEqual(cmd[-1], "/workspace/demo.py")
 
-        vscode_cmd = guest_launcher.build_app_cmd("vscode")
-        self.assertEqual(vscode_cmd[0], "/usr/share/code/code")
-        self.assertIn("--remote-debugging-port=9230", vscode_cmd)
-        self.assertIn("--remote-debugging-address=127.0.0.1", vscode_cmd)
+        # Non-Electron .desktop app MUST NOT receive Electron flags
+        plain_bin = os.path.join(self.tmp.name, "plain-gtk-app")
+        with open(plain_bin, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        os.chmod(plain_bin, 0o755)
+        with open(os.path.join(self.desktop_sys, "plain.desktop"), "w", encoding="utf-8") as f:
+            f.write(
+                f"""[Desktop Entry]
+Type=Application
+Name=Plain App
+Exec={plain_bin} --foo %U
+"""
+            )
+        plain_cmd = guest_launcher.build_app_cmd("plain", ["/workspace/a.txt"])
+        self.assertEqual(plain_cmd, [plain_bin, "--foo", "/workspace/a.txt"])
 
     def test_pure_wayland_incompatibility_diagnostics_and_early_crash(self) -> None:
         # 1. Known X11-only packages/debs should emit clear warnings; Wayland apps return None
@@ -666,6 +721,19 @@ Exec={py_bin}
             self.assertIsNotNone(diag, f"Expected match for: {sample}")
             self.assertEqual(diag["code"], "WAYLAND_INCOMPATIBLE")
             self.assertIn("纯 Wayland", diag["reason"])
+
+        # 2b. Missing Qt Wayland platform plugin gives actionable qt6-wayland / qtwayland5 install hint
+        qt_stderr = (
+            'qt.qpa.plugin: Could not find the Qt platform plugin "wayland" in ""\n'
+            "This application failed to start because no Qt platform plugin could be initialized."
+        )
+        qt_diag = guest_launcher.diagnose_wayland_incompatibility("okular", qt_stderr, exit_code=1, title="Okular")
+        self.assertIsNotNone(qt_diag)
+        self.assertEqual(qt_diag["code"], "WAYLAND_INCOMPATIBLE")
+        self.assertEqual(qt_diag.get("missingDependency"), "qt6-wayland")
+        self.assertIn("sudo apt-get install -y qt6-wayland", qt_diag["suggestion"])
+        self.assertIn("qtwayland5", qt_diag["suggestion"])
+        self.assertIn("sudo apt-get install -y qt6-wayland", qt_diag["error"])
 
         # Clean stderr should not trigger false positive
         self.assertIsNone(
@@ -700,32 +768,10 @@ Exec={py_bin}
         self.assertEqual(len(issues), 1)
         self.assertEqual(issues[0]["code"], "WAYLAND_INCOMPATIBLE")
 
-    def test_legacy_webapps_ignored_and_vault_events_ram_only(self) -> None:
-        manifest_path = guest_launcher.apps_manifest_path()
-        os.makedirs(os.path.dirname(manifest_path), exist_ok=True)
-        with open(manifest_path, "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "webApps": [
-                        {
-                            "id": "webapp-github",
-                            "title": "GitHub",
-                            "url": "https://github.com",
-                        },
-                        {
-                            "id": "webapp-custom",
-                            "title": "Custom",
-                            "url": "https://example.org/app",
-                        },
-                    ],
-                    "installedPackages": ["ripgrep"],
-                },
-                f,
-            )
+    def test_zero_custody_vault_removed_and_no_legacy_webapps(self) -> None:
         _, by_id = guest_launcher._resolve_all_apps()
         self.assertNotIn("webapp-github", by_id)
         self.assertNotIn("webapp-custom", by_id)
-        self.assertIn("ripgrep", by_id)
 
         # Zero-custody password policy: browser password capture script & vault event queue must be absent
         self.assertFalse(hasattr(guest_launcher, "VAULT_CAPTURE_SCRIPT"))
@@ -778,62 +824,6 @@ Exec={py_bin}
                 forced_sw = guest_launcher.read_gpu_status()
                 self.assertFalse(forced_sw["active"])
                 self.assertEqual(forced_sw["backend"], "software")
-
-    def test_catalog_install_preserves_install_kind_and_launch_args_separation(self) -> None:
-        _, by_id = guest_launcher._resolve_all_apps()
-        self.assertEqual(by_id["vscode"]["kind"], "catalog")
-        self.assertEqual(by_id["vscode"]["installKind"], "deb-url")
-        self.assertEqual(by_id["obsidian"]["installKind"], "tarball")
-        self.assertEqual(by_id["zotero"]["installKind"], "tarball")
-        self.assertEqual(by_id["libreoffice-calc"]["installKind"], "apt")
-
-        # Default launch includes /workspace fallback; explicit file/workspace launch must NOT duplicate /workspace
-        default_cmd = guest_launcher.build_app_cmd("vscode")
-        self.assertIn("/workspace", default_cmd)
-        self.assertIn("--ozone-platform=wayland", default_cmd)
-        self.assertIn("--remote-debugging-port=9230", default_cmd)
-
-        explicit_cmd = guest_launcher.build_app_cmd("vscode", ["/home/guiuser/project.code-workspace"])
-        self.assertNotIn("/workspace", explicit_cmd)
-        self.assertIn("/home/guiuser/project.code-workspace", explicit_cmd)
-        self.assertIn("--ozone-platform=wayland", explicit_cmd)
-        self.assertIn("--remote-debugging-port=9230", explicit_cmd)
-
-        # Unprivileged install_app("vscode") returns HOST_ROOT_EXEC_REQUIRED with --deb-url CLI command
-        with (
-            mock.patch.object(guest_launcher, "is_entry_installed", return_value=False),
-            mock.patch.object(guest_launcher.os, "geteuid", return_value=1000),
-            mock.patch.object(guest_launcher.subprocess, "run") as run_mock,
-        ):
-            denied = guest_launcher.install_app("vscode")
-        self.assertFalse(denied.get("ok"))
-        self.assertEqual(denied.get("status"), 403)
-        self.assertEqual(denied.get("code"), "HOST_ROOT_EXEC_REQUIRED")
-        self.assertEqual(denied["command"][:2], ["/usr/local/sbin/hi0-install-app", "--deb-url"])
-        run_mock.assert_not_called()
-
-        # Root (euid=0) install_app("vscode") takes deb-url download path and invokes hi0-install-app without sudo
-        downloaded: list[tuple[str, str, str | None]] = []
-
-        def fake_download(url: str, dst: str, sha: str | None = None) -> str:
-            downloaded.append((url, dst, sha))
-            with open(dst, "wb") as fh:
-                fh.write(b"fake-deb")
-            return sha or "0" * 64
-
-        fake_proc = mock.Mock(returncode=0, stdout="", stderr="")
-        with (
-            mock.patch.object(guest_launcher, "is_entry_installed", return_value=False),
-            mock.patch.object(guest_launcher.os, "geteuid", return_value=0),
-            mock.patch.object(guest_launcher, "_download_artifact", side_effect=fake_download),
-            mock.patch.object(guest_launcher.subprocess, "run", return_value=fake_proc) as run_mock,
-        ):
-            res = guest_launcher.install_app("vscode")
-        self.assertTrue(res.get("ok"), res)
-        self.assertEqual(len(downloaded), 1)
-        self.assertTrue(downloaded[0][0].endswith(".deb"))
-        self.assertEqual(run_mock.call_args[0][0][0], "/usr/local/sbin/hi0-install-app")
-        self.assertTrue(run_mock.call_args[0][0][1].endswith(".deb"))
 
     def test_atspi_observe_skips_collapsed_menus_and_uses_bfs_while_query_finds_menu_items(self) -> None:
         class FakeState:

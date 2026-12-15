@@ -129,7 +129,6 @@ export interface McpHttpRouteDeps {
   filterApprovedHarnessRoots: (roots: HarnessRootInput[]) => HarnessRootInput[];
   recordMcpClient: (clientName: string) => void;
   touchExternalAgentIdleTimer: () => void;
-  extractEnvPythonPackages: (envInfo: Record<string, unknown> | null) => Array<{ name: string }>;
   runMcpTool: (
     tool: McpToolName,
     args: Record<string, unknown>,
@@ -721,12 +720,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         }
         const resolvedUserId = authenticatedUser.id;
         const resolvedUser = deps.osUsers.get(resolvedUserId) ?? authenticatedUser;
-        const [vmSt, envInfo] = await Promise.all([
-          deps.vm ? deps.vm.status().catch(() => null) : Promise.resolve(null),
-          uri === 'hi0://store/catalog' && deps.vm?.getEnvironment
-            ? deps.vm.getEnvironment().catch(() => null)
-            : Promise.resolve(null),
-        ]);
+        const vmSt = deps.vm ? await deps.vm.status().catch(() => null) : null;
         const snap = deps.arbiter.getSnapshot();
         const currentSpaceState = deps.getCurrentSpaceState();
         const result = readUnifiedMcpResource(uri, {
@@ -737,7 +731,6 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
           waylandReady: Boolean(vmSt?.waylandReady),
           resources: vmSt?.resources ?? null,
           apps: vmSt?.apps ?? [],
-          installedPythonPackages: deps.extractEnvPythonPackages(envInfo).map((p) => p.name),
           spaceDir: currentSpaceState.spaceDir || deps.workspaceDir || undefined,
           linkedFolders: currentSpaceState.linkedFolders,
           userId: resolvedUser.id,

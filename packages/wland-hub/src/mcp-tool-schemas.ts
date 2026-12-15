@@ -115,17 +115,16 @@ const RAW_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] = [
   {
     name: 'app_launch',
     description:
-      'Launch any pure-Wayland GUI app, http(s):// URL, /workspace/*.html, or script. Pass layout ("maximize"|"left"|"right"|"center") or bounds ({x,y,width,height}) to position the window in the same turn, and includeScreenshot/includeObserve to avoid follow-up wait/list/screenshot turns. Pure Wayland only (no XWayland): X11-only GUI apps fail with WAYLAND_INCOMPATIBLE.',
+      'Launch `foot` terminal, the Host GPU Browser (`https://...` URL or `/workspace/*.html`), any installed Wayland-native GUI app (auto-discovered via `.desktop` files), or a script. If an app is not yet installed, install it first via shell (`sudo apt-get update && sudo apt-get install -y <pkg>`, `uv`, or `.deb`/tarball + `hi0-app register`) and call `app_launch` again. Pass layout ("maximize"|"left"|"right"|"center") or bounds ({x,y,width,height}) to position the window in the same turn, and includeScreenshot/includeObserve to avoid follow-up turns. Pure Wayland only (no XWayland): X11-only GUI apps fail with WAYLAND_INCOMPATIBLE.',
     inputSchema: {
       type: 'object',
       properties: {
         app: {
           type: 'string',
           description:
-            'Registered app id, http(s):// URL, /workspace/*.html, or executable/script path under /workspace or /opt/hi0-apps/user',
+            'Installed app id (`foot` or any discovered `.desktop` app), http(s):// URL, /workspace/*.html, or executable/script path under /workspace or /opt/hi0-apps/user',
         },
         args: { type: 'array', items: { type: 'string' } },
-        installIfMissing: { type: 'boolean' },
         layout: {
           type: 'string',
           enum: ['maximize', 'left', 'right', 'center'],
@@ -440,7 +439,7 @@ const RAW_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] = [
   {
     name: 'shell_exec',
     description:
-      'Run a /bin/bash -lc command as unprivileged guiuser inside /workspace, auto-mounted harness roots (/host/<name>), or linked host folders (/projects/<name>). Supports long-running background jobs via background=true and jobAction=status|log|cancel|list. System package/app installs are host-mediated via Store/API (no in-container sudo), and `hi0-app register` adds custom apps to Hi0 Launcher. Pure Wayland ARM64 policy (no XWayland): do NOT install X11-only GUI apps (e.g. Blender GUI, ONLYOFFICE Desktop, WeChat/DingTalk native, Krita, VLC 3, JetBrains Swing, WPS, Bruno, RStudio, Xmind) — prefer Host GPU Browser tabs, verified Store apps (hi0://store/catalog), Wayland-native GUI apps, or headless CLI.',
+      'Run a /bin/bash -lc command as `guiuser` inside /workspace, auto-mounted harness roots (/host/<name>), or linked host folders (/projects/<name>). Passwordless `sudo` is enabled (kernel capability-locked so network/egress firewall cannot be modified) and `uv`/`uvx` is preinstalled: install any needed CLI or Wayland-native GUI app freely via `sudo apt-get update && sudo apt-get install -y <pkg>`, `uv`, or `.deb`/tarball + `hi0-app register` (newly installed `.desktop` apps are auto-discovered for `app_launch`). Supports long-running background jobs via background=true and jobAction=status|log|cancel|list. Pure Wayland policy (no XWayland): do NOT install X11-only GUI apps (e.g. ONLYOFFICE Desktop, WeChat/DingTalk native, Krita, VLC 3, JetBrains Swing, WPS, Bruno, RStudio, Xmind) — prefer Host GPU Browser tabs, Wayland-native GUI apps, or headless CLI.',
     inputSchema: {
       type: 'object',
       properties: {

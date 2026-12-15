@@ -154,7 +154,6 @@ test('HTTP Space FS routes support Trash, binary rejection, and Linux installer 
         launchedCalls.push({ app, args });
         return { ok: true, pid: 1234 };
       },
-      installApp: async () => ({ ok: true }),
       reset: async () => ({
         runtime: 'apple-container',
         vmName: 'hi0-computer',
@@ -222,7 +221,8 @@ test('HTTP Space FS routes support Trash, binary rejection, and Linux installer 
       workspace: { root: string; outputs: string };
     };
     assert.equal(overview.environment.shell, '/bin/bash');
-    assert.match(overview.environment.packageInstaller, /hi0-app install/);
+    assert.match(overview.environment.packageInstaller, /sudo apt-get/);
+    assert.match(overview.environment.packageInstaller, /uv/);
     assert.equal(overview.environment.rLibsUser, '/opt/hi0-apps/user/R/library');
     assert.equal(overview.workspace.outputs, '/workspace/out');
     assert.equal(overview.control.canRunShell, true);

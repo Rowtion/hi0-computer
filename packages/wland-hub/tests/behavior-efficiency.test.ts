@@ -59,9 +59,6 @@ function makeBaseVm(overrides: Partial<McpVmController> = {}): McpVmController {
     async launchApp(app: string) {
       return { ok: true, app, pid: 4242 };
     },
-    async installApp(app: string) {
-      return { ok: true, app };
-    },
     async reset() {
       return await this.status();
     },
@@ -98,7 +95,7 @@ test('McpBehaviorGovernor tracks scorecard metrics, progressive disclosure, and 
     disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
   });
 
-  // Turn 1: app_launch("gimp") should attach both one-time bootManifest and JIT appCheatsheet
+  // Turn 1: app_launch("gimp") should attach one-time bootManifest
   const r1 = gov.afterCall(
     baseCtx,
     'app_launch',
@@ -108,12 +105,8 @@ test('McpBehaviorGovernor tracks scorecard metrics, progressive disclosure, and 
   );
   const d1 = r1.data as Record<string, unknown>;
   assert.ok(d1.bootManifest, 'First turn should attach compact bootManifest');
-  assert.ok(
-    typeof d1.appCheatsheet === 'string' && d1.appCheatsheet.includes('GIMP'),
-    'First app_launch of verified app should attach JIT appCheatsheet',
-  );
 
-  // Turn 2: second launch of gimp should NOT re-inject bootManifest or appCheatsheet
+  // Turn 2: second launch of gimp should NOT re-inject bootManifest
   const r2 = gov.afterCall(
     baseCtx,
     'app_launch',
@@ -123,7 +116,6 @@ test('McpBehaviorGovernor tracks scorecard metrics, progressive disclosure, and 
   );
   const d2 = r2.data as Record<string, unknown>;
   assert.equal(d2.bootManifest, undefined);
-  assert.equal(d2.appCheatsheet, undefined);
 
   // Consecutive bare sleeps: #1 & #2 allowed (with rate-limited hint), #3 blocked unless force=true
   assert.equal(isBareSleepWaitInput({ ms: 500 }), true);

@@ -131,11 +131,23 @@ test('MCP stdio server speaks initialize, tools/list (4 Code Mode tools), and to
       result?: { resources?: Array<{ uri: string }> };
     };
     assert.ok(resourcesRes.result?.resources?.some((r) => r.uri === 'hi0://space/overview'));
+    assert.equal(resourcesRes.result?.resources?.some((r) => r.uri === 'hi0://store/catalog'), false);
 
-    const guideRes = (await rpc(6, 'resources/read', {
-      uri: 'hi0://apps/gimp/guide',
+    const overviewRes = (await rpc(6, 'resources/read', {
+      uri: 'hi0://space/overview',
     })) as { result?: { contents?: Array<{ text: string }> } };
-    assert.match(guideRes.result?.contents?.[0]?.text ?? '', /GIMP/);
+    assert.match(overviewRes.result?.contents?.[0]?.text ?? '', /sudo apt-get/i);
+    assert.match(overviewRes.result?.contents?.[0]?.text ?? '', /nopasswd-cap-locked/i);
+
+    const removedStoreRes = (await rpc(61, 'resources/read', {
+      uri: 'hi0://store/catalog',
+    })) as { error?: { code: number } };
+    assert.equal(removedStoreRes.error?.code, -32002);
+
+    const removedGuideRes = (await rpc(62, 'resources/read', {
+      uri: 'hi0://apps/gimp/guide',
+    })) as { error?: { code: number } };
+    assert.equal(removedGuideRes.error?.code, -32002);
 
     const promptsRes = (await rpc(7, 'prompts/list')) as {
       result?: { prompts?: Array<{ name: string }> };

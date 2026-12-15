@@ -1224,7 +1224,6 @@ test('P1-9, P1-11 & P1-3: quick-launch dock works in Idle/Takeover, and readonly
         launchedApps.push(app);
         return { ok: true };
       },
-      installApp: async () => ({ ok: true }),
       reset: async () => ({
         runtime: 'apple-container',
         vmName: 'test-vm',

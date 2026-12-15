@@ -139,10 +139,6 @@ test(
       assert.equal(st.apps[0]?.title, 'Chromium');
       assert.equal(st.apps[0]?.kind, 'builtin');
 
-      const installRes = await vm.installApp('mousepad', 'mousepad');
-      assert.equal(installRes.ok, true);
-      assert.equal(installRes.pkg, 'mousepad');
-
       const launchUrlRes = await vm.launchApp('https://www.notion.so');
       assert.equal(launchUrlRes.ok, true);
       assert.equal(launchUrlRes.app, 'chromium');
@@ -180,7 +176,6 @@ test('MCP runtime keeps 12 frozen V1 tools and relaxes app_launch to dynamic app
   assert.ok(props.app.description);
 
   const launched: Array<{ app: string; args?: string[] }> = [];
-  const installed: string[] = [];
   const arbiter = new InputArbiter();
   const runtime = createMcpRuntime({
     arbiter,
@@ -207,7 +202,7 @@ test('MCP runtime keeps 12 frozen V1 tools and relaxes app_launch to dynamic app
           {
             id: 'mousepad',
             title: 'Mousepad',
-            kind: 'catalog',
+            kind: 'desktop',
             installed: false,
             preinstalled: false,
             running: false,
@@ -222,10 +217,6 @@ test('MCP runtime keeps 12 frozen V1 tools and relaxes app_launch to dynamic app
         launched.push({ app, args });
         return { ok: true };
       },
-      installApp: async (app) => {
-        installed.push(app);
-        return { ok: true };
-      },
       reset: async () => {
         throw new Error('unused');
       },
@@ -235,15 +226,15 @@ test('MCP runtime keeps 12 frozen V1 tools and relaxes app_launch to dynamic app
   const urlRes = await runtime.executeTool('app_launch', { app: 'https://www.notion.so' });
   assert.equal(urlRes.ok, true);
 
-  const catalogRes = await runtime.executeTool('app_launch', {
+  const missingRes = await runtime.executeTool('app_launch', {
     app: 'mousepad',
-    installIfMissing: true,
   });
-  assert.equal(catalogRes.ok, true);
-  assert.deepEqual(installed, ['mousepad']);
+  assert.equal(missingRes.ok, false);
+  assert.equal(missingRes.error?.code, 'ACTION_BLOCKED');
+  assert.match(missingRes.error?.hint ?? '', /sudo apt-get/i);
+  assert.match(missingRes.error?.hint ?? '', /uv/);
   assert.deepEqual(launched, [
     { app: 'https://www.notion.so', args: undefined },
-    { app: 'mousepad', args: undefined },
   ]);
 });
 
@@ -255,7 +246,7 @@ test(
     const spaceDir = join(dir, 'space');
 
     const appsList: GuestAppInfo[] = [];
-    const installCalls: Array<{ app: string; pkg?: string }> = [];
+    const uninstallCalls: string[] = [];
 
     const hub = await createHubServer({
       port: 0,
@@ -279,9 +270,9 @@ test(
           throw new Error('unused');
         },
         launchApp: async () => ({ ok: true }),
-        installApp: async (app, pkg) => {
-          installCalls.push({ app, pkg });
-          return { ok: true };
+        uninstallApp: async (id) => {
+          uninstallCalls.push(id);
+          return { ok: true, uninstalled: id, apps: [] };
         },
         reset: async () => {
           throw new Error('unused');
@@ -316,8 +307,15 @@ test(
         headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ app: 'mousepad', pkg: 'mousepad' }),
       });
-      assert.equal(installPkgRes.status, 200);
-      assert.deepEqual(installCalls, [{ app: 'mousepad', pkg: 'mousepad' }]);
+      assert.equal(installPkgRes.status, 404);
+
+      const uninstallRes = await fetch(`${hub.url}/api/apps/uninstall`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ app: 'custom-app' }),
+      });
+      assert.equal(uninstallRes.status, 200);
+      assert.deepEqual(uninstallCalls, ['custom-app']);
 
       const removedStateRes = await fetch(`${hub.url}/api/agent/state`, { headers: authHeaders });
       assert.equal(removedStateRes.status, 404);
@@ -392,7 +390,6 @@ test(
           throw new Error('unused');
         },
         launchApp: async () => ({ ok: true }),
-        installApp: async () => ({ ok: true }),
         reset: async () => {
           throw new Error('unused');
         },

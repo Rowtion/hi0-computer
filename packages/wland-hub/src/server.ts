@@ -24,7 +24,6 @@ import { AppIconStore, isValidAppIconId } from './app-icons.js';
 import { MacAppUpdater } from './app-updater.js';
 import { AppleContainerInstaller } from './apple-container-installer.js';
 import { describeControlContext, InputArbiter } from './arbiter.js';
-import type { GuestCapabilityState } from './capability-packs.js';
 import { CodeModeDispatcher } from './code-mode-bridge.js';
 import { CODE_MODE_MCP_TOOL_DEFINITIONS } from './code-mode-mcp.js';
 import {
@@ -195,27 +194,6 @@ export type VmController = McpVmController & {
   getGuestSystemStatus?: () => Promise<Record<string, unknown>>;
   setTheme?: (theme: 'light' | 'dark') => Promise<Record<string, unknown>>;
   getEnvironment?: () => Promise<Record<string, unknown>>;
-  getCapabilities?: () => Promise<{
-    ok: boolean;
-    packs?: GuestCapabilityState[];
-    enabledIds?: string[];
-    error?: string;
-  }>;
-  installCapabilities?: (ids: string[]) => Promise<{
-    ok: boolean;
-    installed?: string[];
-    failedId?: string;
-    packs?: GuestCapabilityState[];
-    enabledIds?: string[];
-    error?: string;
-  }>;
-  uninstallCapability?: (id: string) => Promise<{
-    ok: boolean;
-    removed?: string;
-    packs?: GuestCapabilityState[];
-    enabledIds?: string[];
-    error?: string;
-  }>;
   setResourceQuota?: (quota: { cpus?: number; memoryGb?: number }) => void;
   setEgressPolicy?: (policy: NetworkEgressPolicy) => void;
   applyNetworkEgressPolicy?: (
@@ -1939,23 +1917,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (dockerRelay.isEnabled()) {
       void dockerRelay.ensureStarted().catch(() => false);
     }
-    if (systemPreferences.network.mode !== 'all') {
-      void applyAndRecordEgressPolicy({
-        mode: systemPreferences.network.mode,
-        allowedDomains: systemPreferences.network.allowedDomains,
-      });
-    }
+    void applyAndRecordEgressPolicy({
+      mode: systemPreferences.network.mode,
+      allowedDomains: systemPreferences.network.allowedDomains,
+    });
   };
-
-  function extractEnvPythonPackages(
-    env: Record<string, unknown> | null,
-  ): Array<{ name: string; version: string }> {
-    const py = env?.python as { packages?: Array<{ name?: string; version?: string }> } | undefined;
-    if (!Array.isArray(py?.packages)) return [];
-    return py.packages
-      .filter((p) => typeof p?.name === 'string' && p.name.length > 0)
-      .map((p) => ({ name: String(p.name), version: String(p.version ?? '') }));
-  }
 
   const getMcpAppHttpOrigin = (): string => {
     if (demoMcpUrl) {
@@ -2121,7 +2087,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     filterApprovedHarnessRoots,
     recordMcpClient,
     touchExternalAgentIdleTimer,
-    extractEnvPythonPackages,
     runMcpTool,
   });
 
@@ -2186,7 +2151,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     preferencesStorePath,
     hostCpuCores,
     hostMemoryGb,
-    iconStore,
     appUpdater,
     checkForUpdate: options.checkForUpdate,
     egressProxy,
@@ -2208,10 +2172,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getLastEgressStatus: () => lastEgressStatus,
     isQuotaRestartRequired,
     applyAndRecordEgressPolicy: (policy) => applyAndRecordEgressPolicy(policy),
-    invalidateAppsCache: () => {
-      cachedAppsSnapshot = null;
-    },
-    extractEnvPythonPackages,
     buildUninstallerDeps,
     abortActiveCodeModeRuns,
     setCurrentSpaceState: (next) => {
@@ -2915,7 +2875,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
 
 
-    if (req.method === 'POST' && url.pathname === '/api/apps/install') {
+    if (req.method === 'POST' && url.pathname === '/api/apps/uninstall') {
       if (demoMode) {
         sendDemoModeLocked(res);
         return;
@@ -2925,19 +2885,31 @@ export async function createHubServer(options: HubServerOptions = {}) {
         return;
       }
       try {
-        const body = await readJsonBody(req);
-        const app = typeof body.app === 'string' ? body.app.trim() : '';
-        const pkg = typeof body.pkg === 'string' && body.pkg.trim() ? body.pkg.trim() : undefined;
-        if (!app && !pkg) {
-          sendJson(res, 400, { ok: false, error: 'app or pkg is required' });
+        const body = (await readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
+        const appId =
+          typeof body.app === 'string' && body.app.trim()
+            ? body.app.trim()
+            : typeof body.appId === 'string' && body.appId.trim()
+              ? body.appId.trim()
+              : typeof body.id === 'string' && body.id.trim()
+                ? body.id.trim()
+                : (url.searchParams.get('id')?.trim() ?? '');
+        if (!appId) {
+          sendJson(res, 400, { ok: false, error: 'app is required' });
           return;
         }
-        const result = await options.vm.installApp(app || pkg!, pkg);
-        if (result.ok) {
-          cachedAppsSnapshot = null;
-          iconStore.invalidate(app || pkg!);
+        const resUninstall = options.vm.uninstallApp
+          ? await options.vm.uninstallApp(appId)
+          : { ok: false, error: 'App uninstall unavailable' };
+        if (!resUninstall.ok) {
+          sendJson(res, 400, { ok: false, error: resUninstall.error ?? 'Failed to uninstall app' });
+          return;
         }
-        sendJson(res, result.ok ? 200 : 400, result);
+        cachedAppsSnapshot = null;
+        iconStore.invalidate(appId);
+        const vmStatus = await options.vm.status().catch(() => null);
+        const apps = vmStatus?.apps ?? resUninstall.apps ?? [];
+        sendJson(res, 200, { ok: true, appId, apps });
       } catch (err) {
         sendJson(res, 500, { ok: false, error: (err as Error).message });
       }
@@ -3003,12 +2975,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       }
       const userId =
         typeof req.headers['x-hi0-user'] === 'string' ? req.headers['x-hi0-user'].trim() : undefined;
-      const [vmSt, envInfo] = await Promise.all([
-        options.vm ? options.vm.status().catch(() => null) : Promise.resolve(null),
-        uri === 'hi0://store/catalog' && options.vm?.getEnvironment
-          ? options.vm.getEnvironment().catch(() => null)
-          : Promise.resolve(null),
-      ]);
+      const vmSt = options.vm ? await options.vm.status().catch(() => null) : null;
       const resolvedUser = userId ? osUsers.get(userId) : null;
       const snap = arbiter.getSnapshot();
       const result = readUnifiedMcpResource(uri, {
@@ -3019,7 +2986,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
         waylandReady: Boolean(vmSt?.waylandReady),
         resources: vmSt?.resources ?? null,
         apps: vmSt?.apps ?? [],
-        installedPythonPackages: extractEnvPythonPackages(envInfo).map((p) => p.name),
         spaceDir: currentSpaceState.spaceDir || options.workspaceDir || undefined,
         linkedFolders: currentSpaceState.linkedFolders,
         userId: resolvedUser?.id ?? userId,
@@ -3685,9 +3651,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
                     ...(typeof perms.globalReadWrite === 'boolean'
                       ? { globalReadWrite: perms.globalReadWrite }
                       : {}),
-                    ...(typeof perms.installApps === 'boolean'
-                      ? { installApps: perms.installApps }
-                      : {}),
                   },
                 }
               : {}),
@@ -3768,9 +3731,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
                   ...(typeof perms.shellExec === 'boolean' ? { shellExec: perms.shellExec } : {}),
                   ...(typeof perms.globalReadWrite === 'boolean'
                     ? { globalReadWrite: perms.globalReadWrite }
-                    : {}),
-                  ...(typeof perms.installApps === 'boolean'
-                    ? { installApps: perms.installApps }
                     : {}),
                 },
               }

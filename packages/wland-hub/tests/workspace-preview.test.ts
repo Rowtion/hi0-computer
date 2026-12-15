@@ -266,7 +266,6 @@ function makeMinimalVm(onLaunch?: (app: string, args?: string[]) => void): VmCon
       onLaunch?.(app, args);
       return { ok: true, app };
     },
-    installApp: async () => ({ ok: true }),
     reset: async () => ({
       runtime: 'apple-container',
       vmName: 'hi0-preview-test',

@@ -74,10 +74,8 @@ const APP_META: Record<
  * the real Wayland native applications inside Hi0's unified window chrome.
  */
 export function mapRuntimeIdToNativeApp(runtimeAppId: string): NativeAppId | null {
-  if (runtimeAppId === 'nautilus' || runtimeAppId === 'files') return 'files';
-  if (runtimeAppId === 'eog' || runtimeAppId === 'loupe' || runtimeAppId === 'papers' || runtimeAppId === 'preview') {
-    return 'preview';
-  }
+  if (runtimeAppId === 'files') return 'files';
+  if (runtimeAppId === 'preview') return 'preview';
   if (runtimeAppId === 'activity' || runtimeAppId === '__hi0_activity__') return 'activity';
   return null;
 }

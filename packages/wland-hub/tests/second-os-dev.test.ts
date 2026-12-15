@@ -137,9 +137,6 @@ test('Portless HTTP proxy, alias routing, and host local TCP forward work end-to
       async launchApp(app: string) {
         return { ok: true, app };
       },
-      async installApp(app: string) {
-        return { ok: true, app };
-      },
       async reset() {
         return await this.status();
       },

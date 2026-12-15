@@ -133,7 +133,6 @@ test(
           throw new Error('unused');
         },
         launchApp: async () => ({ ok: true }),
-        installApp: async () => ({ ok: true }),
         reset: async () => {
           throw new Error('unused');
         },
@@ -336,7 +335,6 @@ test(
           apps: [],
         }),
         launchApp: async () => ({ ok: true, app: 'foot', pid: 1, apps: [] }),
-        installApp: async () => ({ ok: true, apps: [] }),
         reset: async () => ({
           runtime: 'apple-container',
           vmName: 'hi0-computer',
@@ -528,7 +526,6 @@ test(
           apps: [],
         }),
         launchApp: async () => ({ ok: true, app: 'foot', pid: 1, apps: [] }),
-        installApp: async () => ({ ok: true, apps: [] }),
         reset: async () => ({
           runtime: 'apple-container',
           vmName: 'hi0-computer',

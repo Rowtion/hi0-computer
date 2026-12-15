@@ -38,7 +38,6 @@ function makeBaseVm(overrides: Partial<McpVmController> = {}): McpVmController {
       apps: [],
     }),
     launchApp: async (app) => ({ ok: true, app, pid: 100 }),
-    installApp: async () => ({ ok: true }),
     reset: async () => ({
       engine: 'mock',
       name: 'hi0-space',

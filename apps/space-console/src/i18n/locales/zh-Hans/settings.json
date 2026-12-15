@@ -114,7 +114,7 @@
   "settings.agent.showKey": "显示密钥",
   "settings.agent.hideKey": "隐藏密钥",
   "settings.general.resetConfirmTitle": "确定要重置容器环境？",
-  "settings.general.resetConfirmWarning": "警告：此操作将彻底清空容器内全部已安装应用、系统拓展包、依赖环境与容器文件，且不可恢复。",
+  "settings.general.resetConfirmWarning": "警告：此操作将彻底清空容器内全部已安装应用、依赖环境与容器文件，且不可恢复。",
   "settings.general.resetConfirmAction": "确认清空并重置",
   "settings.about.betaTag": "测试版",
   "settings.mcp.registeredSection": "已注册与已接入",

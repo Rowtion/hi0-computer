@@ -67,7 +67,6 @@ interface OsUserPermissions {
   desktopControl: boolean;
   shellExec: boolean;
   globalReadWrite: boolean;
-  installApps: boolean;
   systemAdmin: boolean;
 }
 

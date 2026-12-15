@@ -608,14 +608,18 @@ test('D4=A & D5=B: DockerVmDriver omits SYS_ADMIN and /dev/fuse; vm-driver uses 
     );
     assert.equal(cliCalls.length, 0);
 
-    // Verify vm-driver.ts coerces legacy shelluser -> guiuser, uses 0o755 dirs, and uses host root exec (no guest sudo)
+    // Verify vm-driver.ts coerces legacy shelluser -> guiuser, uses 0o755 dirs, and delegates Plan A setpriv cap-locking
     const vmDriverSrc = readFileSync(fileURLToPath(new URL('../src/vm-driver.ts', import.meta.url)), 'utf8');
+    const { GUEST_SETPRIV_ARGS } = await import('../src/vm-exec-security.js');
     assert.equal(vmDriverSrc.includes('0o777'), false);
     assert.match(vmDriverSrc, /requestedUser === 'shelluser' \? 'guiuser' : requestedUser/);
     assert.match(vmDriverSrc, /user:\s*'root'/);
-    assert.ok(vmDriverSrc.includes('/usr/local/sbin/hi0-install-app'));
-    assert.equal(vmDriverSrc.includes('sudo -n'), false);
-    assert.equal(vmDriverSrc.includes('sudo /usr/local/bin/hi0-'), false);
+    assert.equal(vmDriverSrc.includes('/usr/local/sbin/hi0-install-app'), false);
+    assert.equal(vmDriverSrc.includes('/usr/local/sbin/hi0-uninstall-app'), false);
+    assert.equal(vmDriverSrc.includes('/usr/local/sbin/hi0-capability'), false);
+    assert.equal(GUEST_SETPRIV_ARGS[0], 'setpriv');
+    assert.ok(GUEST_SETPRIV_ARGS.includes('--bounding-set=-net_admin,-net_raw'));
+    assert.equal(GUEST_SETPRIV_ARGS.includes('--no-new-privs'), false);
   } finally {
     fakeLauncher.closeAllConnections?.();
     await new Promise<void>((r) => fakeLauncher.close(() => r()));

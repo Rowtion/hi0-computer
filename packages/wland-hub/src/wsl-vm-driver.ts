@@ -15,6 +15,7 @@ import {
   type GuestExecSpec,
   type VmDriverOptions,
 } from './vm-driver.js';
+import { buildGuestCapLockedUserExecArgs } from './vm-exec-security.js';
 
 export type WslExecFn = (
   args: string[],
@@ -1266,16 +1267,11 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         '-d',
         this.distroName,
         '-u',
-        'guiuser',
+        'root',
         '--cd',
         resolvedCwd,
         '--',
-        '/usr/bin/env',
-        '-u',
-        'HI0_LAUNCHER_TOKEN',
-        '/bin/bash',
-        '-lc',
-        command,
+        ...buildGuestCapLockedUserExecArgs(['/bin/bash', '-lc', command]),
       ],
       env: this.wslEnv(),
     };
@@ -1284,7 +1280,14 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   protected buildGuestPythonExecSpec(pyScript: string, arg: string): GuestExecSpec {
     return {
       command: this.activeWslBin(),
-      args: ['-d', this.distroName, '-u', 'guiuser', '--', 'python3', '-c', pyScript, arg],
+      args: [
+        '-d',
+        this.distroName,
+        '-u',
+        'root',
+        '--',
+        ...buildGuestCapLockedUserExecArgs(['python3', '-c', pyScript, arg]),
+      ],
       env: this.wslEnv(),
     };
   }
@@ -1299,15 +1302,16 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       '-d',
       this.distroName,
       '-u',
-      targetUser,
+      'root',
       '--cd',
       options?.cwd || '/workspace',
       '--',
     ];
-    if (targetUser !== 'root') {
-      args.push('/usr/bin/env', '-u', 'HI0_LAUNCHER_TOKEN');
+    if (targetUser === 'root') {
+      args.push('python3', ...pythonArgs);
+    } else {
+      args.push(...buildGuestCapLockedUserExecArgs(['python3', ...pythonArgs]));
     }
-    args.push('python3', ...pythonArgs);
     return {
       command: this.activeWslBin(),
       args,

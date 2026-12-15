@@ -8,91 +8,15 @@ import {
   getMcpPrompt,
   listMcpResources,
   MCP_PROMPTS,
+  MCP_RESOURCE_TEMPLATES,
   readMcpResource,
 } from '../src/mcp-extensions.js';
-import {
-  buildStoreCatalogView,
-  findStoreItem,
-  STORE_CATALOG,
-  STORE_CATEGORIES,
-} from '../src/store-registry.js';
 
-test('Hi0 Store catalog contains only verified apps/bundles (no skills) with valid categories and agent guides', () => {
-  const categoryIds = new Set(STORE_CATEGORIES.map((c) => c.id));
-  assert.ok(STORE_CATALOG.length >= 10);
-
-  const forbiddenJargon = /\b(?:GTK\d*|Qt\d*|Wayland|CDP|AT-SPI|Web\s*App|apt|Canvas)\b/i;
-  for (const item of STORE_CATALOG) {
-    assert.ok(categoryIds.has(item.category), `invalid category for ${item.id}: ${item.category}`);
-    assert.notEqual((item.kind as string), 'skill', `${item.id} must not be a skill`);
-    assert.equal(item.verification.status, 'verified', `${item.id} must be verified`);
-    assert.ok(!forbiddenJargon.test(item.title), `${item.id} title leaks jargon: ${item.title}`);
-    assert.ok(!forbiddenJargon.test(item.subtitle), `${item.id} subtitle leaks jargon: ${item.subtitle}`);
-    assert.equal(item.verification.checks.install, true, `${item.id} install check`);
-    assert.equal(item.verification.checks.launch, true, `${item.id} launch check`);
-    assert.equal(item.verification.checks.wayland, true, `${item.id} wayland check`);
-    assert.equal(item.verification.checks.hidpiCjk, true, `${item.id} hidpiCjk check`);
-    assert.equal(item.verification.checks.windowMatch, true, `${item.id} windowMatch check`);
-    assert.equal(item.verification.checks.workspaceIo, true, `${item.id} workspaceIo check`);
-    assert.equal(item.verification.checks.semantic, true, `${item.id} semantic check`);
-    assert.ok(item.channels.length > 0, `${item.id} must declare agent channels`);
-    assert.ok(item.agentGuide.trim().length > 20, `${item.id} must include MCP agentGuide`);
-    if (item.kind !== 'bundle') {
-      assert.ok((item.wmAppIds?.length ?? 0) > 0, `${item.id} must declare wmAppIds`);
-    }
-    if (item.kind === 'deb-url' || item.kind === 'tarball') {
-      assert.ok(item.artifactUrl?.startsWith('https://'), `${item.id} artifactUrl must be https`);
-      assert.match(item.artifactSha256 ?? '', /^[a-f0-9]{64}$/i, `${item.id} must pin sha256`);
-    }
-  }
-
-  const view = buildStoreCatalogView({
-    apps: [
-      {
-        id: 'vscode',
-        title: 'VS Code',
-        kind: 'deb-url',
-        installed: true,
-        preinstalled: false,
-        running: false,
-        pid: null,
-      },
-      {
-        id: 'gimp',
-        title: 'GIMP',
-        kind: 'catalog',
-        installed: true,
-        preinstalled: false,
-        running: false,
-        pid: null,
-      },
-    ],
-    installedPythonPackages: ['numpy', 'pandas', 'scipy', 'matplotlib', 'seaborn', 'scikit_learn'],
-  });
-
-  assert.equal(view.some((i) => (i.kind as string) === 'webapp'), false);
-
-  const vscode = view.find((i) => i.id === 'app-vscode');
-  assert.equal(vscode?.installed, true);
-  assert.equal(vscode?.launchable, true);
-  assert.equal(vscode?.removable, true);
-
-  const gimp = view.find((i) => i.id === 'app-gimp');
-  assert.equal(gimp?.installed, true);
-  assert.equal(gimp?.launchable, true);
-  assert.equal(gimp?.removable, true);
-
-  const researchBundle = view.find((i) => i.id === 'bundle-research');
-  assert.ok(researchBundle);
-  assert.equal(view.some((i) => i.id === 'bundle-science-data'), false);
-  assert.equal(findStoreItem('gimp')?.id, 'app-gimp');
-});
-
-test('MCP extensions expose space overview, store catalog, per-app guides, and workflow prompts', () => {
+test('MCP extensions expose space overview and workflow prompts without removed store catalog or app guides', () => {
   const apps = [
     {
-      id: 'chromium',
-      title: 'Chromium',
+      id: 'foot',
+      title: 'Terminal',
       kind: 'builtin' as const,
       installed: true,
       preinstalled: true,
@@ -102,7 +26,7 @@ test('MCP extensions expose space overview, store catalog, per-app guides, and w
     {
       id: 'gimp',
       title: 'GIMP',
-      kind: 'catalog' as const,
+      kind: 'desktop' as const,
       installed: true,
       preinstalled: false,
       running: false,
@@ -112,9 +36,9 @@ test('MCP extensions expose space overview, store catalog, per-app guides, and w
 
   const resources = listMcpResources(apps);
   assert.ok(resources.some((r) => r.uri === 'hi0://space/overview'));
-  assert.ok(resources.some((r) => r.uri === 'hi0://store/catalog'));
-  assert.ok(resources.some((r) => r.uri === 'hi0://apps/gimp/guide'));
-  assert.equal(resources.some((r) => r.uri.includes('draw-guess')), false);
+  assert.equal(resources.some((r) => r.uri === 'hi0://store/catalog'), false);
+  assert.equal(resources.some((r) => r.uri.startsWith('hi0://apps/')), false);
+  assert.equal(MCP_RESOURCE_TEMPLATES.length, 0);
 
   const overview = readMcpResource('hi0://space/overview', {
     controlState: 'AGENT_CONTROL',
@@ -130,32 +54,41 @@ test('MCP extensions expose space overview, store catalog, per-app guides, and w
   assert.equal(parsedOverview.epoch, 3);
   assert.equal(parsedOverview.workspace.userHome, '/workspace/users/cursor');
   assert.equal(parsedOverview.installedApps.length, 2);
-
-  const guide = readMcpResource('hi0://apps/gimp/guide', {
-    controlState: 'AGENT_CONTROL',
-    epoch: 3,
-    vmRunning: true,
-    waylandReady: true,
-    apps,
-  });
-  assert.ok(guide);
-  assert.equal(guide.contents[0].mimeType, 'text/markdown');
-  assert.ok(guide.contents[0].text.includes('GIMP'));
-  assert.ok(guide.contents[0].text.includes('Verified: verified'));
+  assert.equal(parsedOverview.environment.sudo, 'nopasswd-cap-locked');
+  assert.equal(parsedOverview.environment.uv, true);
+  assert.match(parsedOverview.environment.packageInstaller, /sudo apt-get/i);
 
   assert.equal(
-    readMcpResource('hi0://apps/non-existent/guide', {
+    readMcpResource('hi0://store/catalog', {
       controlState: 'AGENT_CONTROL',
-      epoch: 1,
+      epoch: 3,
       vmRunning: true,
       waylandReady: true,
-      apps: [],
+      apps,
+    }),
+    null,
+  );
+
+  assert.equal(
+    readMcpResource('hi0://apps/gimp/guide', {
+      controlState: 'AGENT_CONTROL',
+      epoch: 3,
+      vmRunning: true,
+      waylandReady: true,
+      apps,
     }),
     null,
   );
 
   assert.ok(MCP_PROMPTS.length >= 3);
   assert.equal(MCP_PROMPTS.some((p) => p.name === 'hi0-draw-guess'), false);
+  const workflowPrompt = getMcpPrompt('hi0-computer-workflow');
+  assert.ok(workflowPrompt);
+  assert.match(workflowPrompt.messages[0].content.text, /sudo apt-get/i);
+  assert.match(workflowPrompt.messages[0].content.text, /uv/i);
+  assert.equal(workflowPrompt.messages[0].content.text.includes('hi0://store/catalog'), false);
+  assert.equal(workflowPrompt.messages[0].content.text.includes('installIfMissing'), false);
+
   const dataPrompt = getMcpPrompt('hi0-data-analysis', { goal: 'Analyze CSV sales' });
   assert.ok(dataPrompt);
   assert.ok(dataPrompt.messages[0].content.text.includes('Analyze CSV sales'));

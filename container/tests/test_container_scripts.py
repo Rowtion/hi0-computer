@@ -1,10 +1,5 @@
-import hashlib
-import importlib.machinery
-import importlib.util
-import json
 import os
 import re
-import shutil
 import stat
 import subprocess
 import tempfile
@@ -15,43 +10,20 @@ CONTAINERFILE = os.path.join(CONTAINER_DIR, "Containerfile")
 ENTRYPOINT_SH = os.path.join(CONTAINER_DIR, "entrypoint.sh")
 PROFILE_SH = os.path.join(CONTAINER_DIR, "configs", "hi0-profile.sh")
 MIMEAPPS = os.path.join(CONTAINER_DIR, "configs", "mimeapps.list")
-INSTALL_APP_SH = os.path.join(CONTAINER_DIR, "hi0-install-app")
-UNINSTALL_APP_SH = os.path.join(CONTAINER_DIR, "hi0-uninstall-app")
-CAPABILITY_PY = os.path.join(CONTAINER_DIR, "hi0-capability")
-
-
-def _load_capability_module():
-    loader = importlib.machinery.SourceFileLoader("hi0_capability_test", CAPABILITY_PY)
-    spec = importlib.util.spec_from_loader("hi0_capability_test", loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
 
 
 class TestContainerScriptsHardening(unittest.TestCase):
-    def test_apt_lock_migrated_to_run_across_all_root_helpers(self) -> None:
-        old_lock = os.environ.pop("HI0_APT_LOCK", None)
-        try:
-            cap = _load_capability_module()
-            self.assertEqual(cap.LOCK_PATH, "/run/hi0-apt.lock")
-        finally:
-            if old_lock is not None:
-                os.environ["HI0_APT_LOCK"] = old_lock
-
-        for script_path in (INSTALL_APP_SH, UNINSTALL_APP_SH):
-            with open(script_path, "r", encoding="utf-8") as f:
-                body = f.read()
-            self.assertNotIn("/tmp/hi0-apt.lock", body, f"Legacy /tmp lock still in {script_path}")
-            self.assertIn("/run/hi0-apt.lock", body, f"Missing /run/hi0-apt.lock in {script_path}")
-
-    def test_containerfile_zero_nopasswd_sudo_unified_guiuser_and_legacy_cut(self) -> None:
+    def test_containerfile_plan_a_slimming_uv_sudo_and_dpkg_cleanup(self) -> None:
         with open(CONTAINERFILE, "r", encoding="utf-8") as f:
             content = f.read()
 
-        # Zero NOPASSWD sudoers and zero sudo package in Containerfile
-        self.assertNotIn("NOPASSWD", content)
-        self.assertNotIn("/etc/sudoers", content)
-        self.assertNotRegex(content, r"(?m)^\s+sudo\s*\\?$")
+        # Plan A: passwordless sudo for guiuser, validated with visudo -cf
+        self.assertRegex(content, r"(?m)^\s+sudo\s*\\?$")
+        self.assertIn("guiuser ALL=(ALL:ALL) NOPASSWD: ALL", content)
+        self.assertIn("/etc/sudoers.d/hi0-guiuser", content)
+        self.assertIn("chmod 0440 /etc/sudoers.d/hi0-guiuser", content)
+        self.assertIn("chown root:root /etc/sudoers.d/hi0-guiuser", content)
+        self.assertIn("visudo -cf /etc/sudoers.d/hi0-guiuser", content)
 
         # Unified unprivileged user guiuser (UID 1000, private primary group guiuser GID 1000)
         self.assertIn("groupadd --gid 1000 guiuser", content)
@@ -59,36 +31,136 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertNotIn("shelluser", content)
         self.assertNotIn("hi0ws", content)
 
-        # /opt/hi0-apps and /opt/hi0-apps/user/debs strictly root-owned
+        # /opt/hi0-apps system dirs stay root-owned, while /opt/hi0-apps/user is owned by guiuser:guiuser
         self.assertIn("chown root:root /opt/hi0-apps", content)
-        self.assertIn("/opt/hi0-apps/user/debs", content)
+        self.assertIn("chown -R guiuser:guiuser /opt/hi0-apps/user", content)
+        self.assertIn("/opt/hi0-apps/user/apps", content)
+        self.assertIn("/opt/hi0-apps/user/bin", content)
+        self.assertIn("/opt/hi0-apps/user/applications", content)
+        self.assertIn("/opt/hi0-apps/user/icons", content)
+        self.assertNotIn("/opt/hi0-apps/user/debs", content)
 
-        # Zero pre-installed chromium, nautilus, xwayland-satellite, pcmanfm, canvas.html, git-credential-hi0
+        # CRITICAL arm64 Mesa/LLVM fix: dpkg exclude applied during base apt-get install and DELETED afterward
+        copy_idx = content.index("COPY configs/dpkg-hi0-wland /etc/dpkg/dpkg.cfg.d/hi0-wland")
+        rm_idx = content.index("/etc/dpkg/dpkg.cfg.d/hi0-wland", copy_idx + 1)
+        self.assertRegex(content, r"rm -rf /var/lib/apt/lists/\*\s+/etc/dpkg/dpkg\.cfg\.d/hi0-wland")
+        self.assertGreater(rm_idx, copy_idx)
+
+        # Preinstalled multi-arch uv & uvx with SHA-256 verification
+        self.assertIn("astral-sh/uv/releases/download/", content)
+        self.assertIn("aarch64-unknown-linux-gnu", content)
+        self.assertIn("x86_64-unknown-linux-gnu", content)
+        self.assertIn("sha256sum -c -", content)
+        self.assertIn("install -m 0755 \"$uv_bin\" /usr/local/bin/uv", content)
+        self.assertIn("install -m 0755 \"$uvx_bin\" /usr/local/bin/uvx", content)
+
+        # Fonts MUST remain untouched
+        for font_pkg in (
+            "fonts-noto-cjk",
+            "fonts-dejavu-core",
+            "fonts-inter",
+            "fonts-jetbrains-mono",
+            "fonts-noto-color-emoji",
+        ):
+            self.assertRegex(content, rf"(?m)^\s+{re.escape(font_pkg)}\s*\\?$", f"Missing font package: {font_pkg}")
+
+        # Minimal runtime essentials MUST remain installed
+        for req_pkg in (
+            "ca-certificates",
+            "curl",
+            "tar",
+            "gzip",
+            "bzip2",
+            "xz-utils",
+            "zstd",
+            "unzip",
+            "xdg-utils",
+            "desktop-file-utils",
+            "hicolor-icon-theme",
+            "foot",
+            "at-spi2-core",
+            "dbus-x11",
+            "python3-gi",
+            "gir1.2-atspi-2.0",
+            "wl-clipboard",
+            "procps",
+            "iproute2",
+            "iptables",
+            "python3",
+            "python3-openpyxl",
+            "sudo",
+        ):
+            self.assertRegex(content, rf"(?m)^\s+{re.escape(req_pkg)}\s*\\?$", f"Missing essential package: {req_pkg}")
+
+        # Heavy removed packages & legacy items MUST NOT appear in Containerfile
         for removed in (
+            "eog",
+            "gnome-text-editor",
+            "papers",
+            "adwaita-icon-theme",
+            "adwaita-icon-theme-legacy",
+            "librsvg2-common",
+            "xdg-desktop-portal",
+            "xdg-desktop-portal-gtk",
+            "qtwayland5",
+            "qt6-wayland",
+            "qt5ct",
+            "qt6ct",
+            "adwaita-qt",
+            "adwaita-qt6",
+            "pulseaudio",
+            "pulseaudio-utils",
             "chromium",
             "nautilus",
             "xwayland-satellite",
             "pcmanfm",
             "canvas.html",
             "git-credential-hi0",
+            "app-catalog.json",
+            "capability-packs.json",
+            "hi0-capability",
+            "hi0-install-app",
+            "hi0-uninstall-app",
+            "hi0-app-installer.desktop",
         ):
-            self.assertNotIn(removed, content.lower(), f"Removed legacy item still in Containerfile: {removed}")
+            self.assertNotIn(removed, content.lower(), f"Removed item still in Containerfile: {removed}")
 
-        # Required runtime files still copied
+        # Universal pure-Wayland defaults written to /etc/environment (without static GSK_RENDERER)
+        for env_var in (
+            "GDK_BACKEND=wayland",
+            "QT_QPA_PLATFORM=wayland",
+            "ELECTRON_OZONE_PLATFORM_HINT=wayland",
+            "MOZ_ENABLE_WAYLAND=1",
+            "SDL_VIDEODRIVER=wayland",
+            "SAL_USE_VCLPLUGIN=gtk3",
+        ):
+            self.assertIn(env_var, content, f"Missing {env_var} in /etc/environment")
+        self.assertIn("/etc/environment", content)
+
+        # Required runtime files still copied & hi0-app linked from /usr/local/lib/hi0/hi0_app.py
         self.assertIn("COPY guest_launcher.py /usr/local/lib/hi0/guest_launcher.py", content)
         self.assertIn("COPY hi0_guest /usr/local/lib/hi0/hi0_guest", content)
+        self.assertIn("COPY hi0_app.py /usr/local/lib/hi0/hi0_app.py", content)
+        self.assertIn("ln -sfn /usr/local/lib/hi0/hi0_app.py /usr/local/bin/hi0-app", content)
         self.assertIn("COPY configs/hi0-app.css /usr/local/lib/hi0/themes/hi0-app.css", content)
 
-        # Deleted legacy files must not exist on disk
+        # Deleted files must not exist on disk
         for deleted_rel in (
+            "app-catalog.json",
+            "capability-packs.json",
+            "hi0-capability",
+            "hi0-install-app",
+            "hi0-uninstall-app",
             "canvas.html",
             "git-credential-hi0",
             os.path.join("hi0_guest", "browser_tabs.py"),
             os.path.join("configs", "pcmanfm.conf"),
+            os.path.join("configs", "hi0-app-installer.desktop"),
+            os.path.join("tests", "test_capability_packs.py"),
         ):
             self.assertFalse(
                 os.path.exists(os.path.join(CONTAINER_DIR, deleted_rel)),
-                f"Legacy file should be deleted: {deleted_rel}",
+                f"Removed file should be deleted: {deleted_rel}",
             )
 
         with open(PROFILE_SH, "r", encoding="utf-8") as f:
@@ -96,12 +168,24 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertIn("umask 0022", profile_text)
         self.assertNotIn("umask 0002", profile_text)
         self.assertNotIn("shelluser", profile_text)
+        for env_key in (
+            "GDK_BACKEND=",
+            "QT_QPA_PLATFORM=",
+            "ELECTRON_OZONE_PLATFORM_HINT=\"${ELECTRON_OZONE_PLATFORM_HINT:-wayland}\"",
+            "MOZ_ENABLE_WAYLAND=",
+            "SDL_VIDEODRIVER=",
+            "SAL_USE_VCLPLUGIN=",
+            "GSK_RENDERER=",
+        ):
+            self.assertIn(env_key, profile_text)
+        self.assertIn("/usr/lib/*/dri", profile_text)
 
         with open(MIMEAPPS, "r", encoding="utf-8") as f:
             mime_text = f.read()
         self.assertNotIn("Nautilus", mime_text)
+        self.assertNotIn("hi0-app-installer", mime_text)
 
-    def test_entrypoint_unified_guiuser_root_owned_system_dirs_and_safe_replay(self) -> None:
+    def test_entrypoint_plan_a_setpriv_cap_drop_wayland_env_and_no_replays(self) -> None:
         res = subprocess.run(["sh", "-n", ENTRYPOINT_SH], capture_output=True, text=True, timeout=10)
         self.assertEqual(res.returncode, 0, f"entrypoint.sh syntax check failed: {res.stderr}")
 
@@ -120,12 +204,24 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertNotIn("HI0_CHROMIUM_", text)
         self.assertNotIn("xwayland-satellite", text)
 
-        # System trees under /opt/hi0-apps stay root-owned (never chown guiuser on /opt/hi0-apps or user/debs)
-        self.assertIn("safe_chown root:root", text)
-        self.assertIn("/opt/hi0-apps/user/debs", text)
-        self.assertIn("chown -hRP root:root /opt/hi0-apps/user/debs", text)
+        # Removed replay blocks & deleted services
+        self.assertNotIn("apps.json", text)
+        self.assertNotIn("capabilities.json", text)
+        self.assertNotIn("hi0-install-app", text)
+        self.assertNotIn("hi0-capability", text)
+        self.assertNotIn("hi0-app-replay.log", text)
+        self.assertNotIn("hi0-capability-replay.log", text)
+        self.assertNotIn("pulseaudio", text)
+        self.assertNotIn("xdg-desktop-portal", text)
 
-        # Root-on-reboot symlink hardening: zero unguarded touch/chmod/chgrp/bookmarks writes
+        # /opt/hi0-apps stays root-owned; /opt/hi0-apps/user is owned by guiuser:guiuser
+        self.assertIn("safe_chown root:root", text)
+        self.assertNotIn("/opt/hi0-apps/user/debs", text)
+        root_chown_block = text[text.index("safe_chown root:root") : text.index("safe_chmod 0755")]
+        self.assertNotIn("/opt/hi0-apps/user", root_chown_block)
+        self.assertRegex(text, r"safe_chown guiuser:guiuser\s*\\\s*\n\s*/opt/hi0-apps/user\b")
+
+        # Root-on-reboot symlink hardening preserved
         self.assertIn("path_has_no_symlinks()", text)
         self.assertNotIn("touch /opt/hi0-apps/user/dotfiles/", text)
         self.assertIn("safe_ensure_user_file 0600", text)
@@ -136,22 +232,46 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertIn('chgrp -h guiuser "$ws_dir"', text)
         self.assertIn('[ ! -L "$ws_dir" ] && path_has_no_symlinks "$ws_dir"', text)
         self.assertIn('[ ! -L "$_bookmarks" ] && path_has_no_symlinks "$_bookmarks"', text)
-        self.assertIn("su -s /bin/sh guiuser -c 'printf \"file:///host Host Workspace\\n\" >> /home/guiuser/.config/gtk-3.0/bookmarks'", text)
         self.assertIn("os.replace(tmp_path, gpu_json)", text)
-        self.assertNotIn("/tmp/hi0-app-replay.log", text)
-        self.assertNotIn("/tmp/hi0-capability-replay.log", text)
-        self.assertIn("/run/hi0-app-replay.log", text)
-        self.assertIn("/run/hi0-capability-replay.log", text)
 
-        # Replay of apps.json must NOT use unquoted shell word-splitting `for target in $missing_targets`
-        self.assertNotIn("for target in $missing_targets", text)
-        self.assertIn('subprocess.run(["/usr/local/sbin/hi0-install-app", target]', text)
+        # Boot firewall still runs as root before dropping capabilities
+        fw_idx = text.index("/usr/local/bin/hi0-firewall.sh")
+        setpriv_idx = text.index("setpriv --reuid=1000")
+        self.assertLess(fw_idx, setpriv_idx)
+
+        # Plan A: `exec setpriv` drops uid/gid AND CAP_NET_ADMIN/CAP_NET_RAW ON PID 1 ITSELF
+        # WITHOUT `--no-new-privs` (so even PID 1 cannot retain net_admin/net_raw against ptrace).
+        expected_setpriv_prefix = (
+            "exec setpriv --reuid=1000 --regid=1000 --init-groups "
+            "--inh-caps=-net_admin,-net_raw --bounding-set=-net_admin,-net_raw -- "
+        )
+        self.assertIn(f"{expected_setpriv_prefix}tini -s -- /bin/sh /run/hi0-gui-session.sh", text)
+        self.assertIn(f"{expected_setpriv_prefix}python3 -c '", text)
+        self.assertNotIn("exec tini -s -- setpriv", text)
+        self.assertNotIn("exec python3 -c", text)
+        self.assertNotIn("--no-new-privs", text)
+
+        # Persistent uv environment vars + universal pure-Wayland defaults + dynamic GSK_RENDERER=cairo
+        for line in (
+            "export USER=guiuser",
+            "export LOGNAME=guiuser",
+            "export UV_TOOL_DIR=/opt/hi0-apps/user/uv/tools",
+            "export UV_TOOL_BIN_DIR=/opt/hi0-apps/user/bin",
+            "export UV_CACHE_DIR=/opt/hi0-apps/user/uv/cache",
+            "export GDK_BACKEND=wayland",
+            "export QT_QPA_PLATFORM=wayland",
+            "export ELECTRON_OZONE_PLATFORM_HINT=wayland",
+            "export MOZ_ENABLE_WAYLAND=1",
+            "export SDL_VIDEODRIVER=wayland",
+            "export SAL_USE_VCLPLUGIN=gtk3",
+        ):
+            self.assertIn(line, text)
+        self.assertIn("/usr/lib/*/dri", text)
+        self.assertIn("export GSK_RENDERER=cairo", text)
+        self.assertNotRegex(text, r"(?m)^export GSK_RENDERER=cairo$")
 
         # Session sets umask 0022 and wraps PID 1 zombie reaper
-        self.assertRegex(
-            text,
-            r"(?:exec su -s /bin/sh guiuser -c '|<<'HI0_GUI_SESSION_EOF')\s*set -eu\s+umask 0022\b",
-        )
+        self.assertRegex(text, r"<<'HI0_GUI_SESSION_EOF'\s*set -eu\s+umask 0022\b")
         self.assertIn("chmod 0755 /run/hi0-gui-session.sh", text)
         self.assertIn("os.waitpid(-1, 0)", text)
         self.assertIn("/run/hi0-gui-session.sh", text)
@@ -214,214 +334,6 @@ class TestContainerScriptsHardening(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.lstat(normal_dir).st_mode), 0o755)
             self.assertTrue(os.path.isfile(normal_file) and not os.path.islink(normal_file))
             self.assertEqual(stat.S_IMODE(os.lstat(normal_file).st_mode), 0o600)
-
-    def test_hi0_install_app_stages_deb_blocks_symlinks_and_keeps_debs_root_owned(self) -> None:
-        with open(INSTALL_APP_SH, "r", encoding="utf-8") as f:
-            install_text = f.read()
-        self.assertNotIn("chown guiuser:", install_text)
-        self.assertNotIn("hi0ws", install_text)
-        self.assertNotRegex(install_text, r"\bchown\s+(?!-h)\S+")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            bin_dir = os.path.join(tmp, "bin")
-            run_dir = os.path.join(tmp, "run")
-            ws_dir = os.path.join(tmp, "workspace")
-            apps_root = os.path.join(tmp, "opt-hi0-apps")
-            opt_link_dir = os.path.join(tmp, "opt-links")
-            os.makedirs(bin_dir, exist_ok=True)
-            os.makedirs(run_dir, exist_ok=True)
-            os.makedirs(ws_dir, exist_ok=True)
-            os.makedirs(os.path.join(apps_root, "user", "debs"), exist_ok=True)
-            os.makedirs(opt_link_dir, exist_ok=True)
-
-            apt_log = os.path.join(tmp, "apt.log")
-            flock_log = os.path.join(tmp, "flock.log")
-
-            fake_flock = os.path.join(bin_dir, "flock")
-            with open(fake_flock, "w", encoding="utf-8") as f:
-                f.write(
-                    f"#!/usr/bin/env python3\n"
-                    f"import sys\n"
-                    f"with open({flock_log!r}, 'a', encoding='utf-8') as f:\n"
-                    f"    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
-                )
-            os.chmod(fake_flock, 0o755)
-
-            fake_apt = os.path.join(bin_dir, "apt-get")
-            with open(fake_apt, "w", encoding="utf-8") as f:
-                f.write(
-                    f"#!/usr/bin/env python3\n"
-                    f"import json, os, stat, sys\n"
-                    f"args = sys.argv[1:]\n"
-                    f"deb_arg = next((a for a in args if a.endswith('.deb')), None)\n"
-                    f"parent_mode = None\n"
-                    f"if deb_arg and os.path.exists(deb_arg):\n"
-                    f"    parent_mode = stat.S_IMODE(os.lstat(os.path.dirname(deb_arg)).st_mode)\n"
-                    f"with open({apt_log!r}, 'a', encoding='utf-8') as f:\n"
-                    f"    f.write(json.dumps({{'args': args, 'debArg': deb_arg, 'parentMode': parent_mode}}) + '\\n')\n"
-                )
-            os.chmod(fake_apt, 0o755)
-
-            deb_bytes = b"!<arch>\ndebian-binary-verified-payload\n"
-            good_sha = hashlib.sha256(deb_bytes).hexdigest()
-            catalog_path = os.path.join(tmp, "app-catalog.json")
-            with open(catalog_path, "w", encoding="utf-8") as f:
-                json.dump({"catalog": [{"id": "demo", "artifactSha256": good_sha}]}, f)
-
-            src_deb = os.path.join(ws_dir, "demo_1.0_arm64.deb")
-            with open(src_deb, "wb") as f:
-                f.write(deb_bytes)
-
-            base_env = {
-                **os.environ,
-                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
-                "PYTHONDONTWRITEBYTECODE": "1",
-                "HI0_APT_LOCK": os.path.join(run_dir, "hi0-apt.lock"),
-                "HI0_DEB_STAGE_DIR": run_dir,
-                "HI0_APP_CATALOG_PATH": catalog_path,
-                "HI0_WORKSPACE_DIR": ws_dir,
-                "HI0_APPS_ROOT": apps_root,
-                "HI0_OPT_LINK_DIR": opt_link_dir,
-                "HI0_SKIP_APT_LISTS_CLEAN": "1",
-            }
-
-            # 1. Valid .deb is staged into 0700 run_dir/hi0-deb.* BEFORE apt-get, saved safely, and cleaned up
-            res_ok = subprocess.run([INSTALL_APP_SH, src_deb], env=base_env, capture_output=True, text=True, timeout=15)
-            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
-            with open(apt_log, "r", encoding="utf-8") as f:
-                entries = [json.loads(line) for line in f if line.strip()]
-            install_call = next(e for e in entries if "install" in e["args"])
-            self.assertIsNotNone(install_call["debArg"])
-            self.assertTrue(os.path.dirname(install_call["debArg"]).startswith(os.path.join(run_dir, "hi0-deb.")))
-            self.assertEqual(install_call["parentMode"], 0o700)
-            self.assertEqual([n for n in os.listdir(run_dir) if n.startswith("hi0-deb.")], [])
-
-            saved_deb = os.path.join(apps_root, "user", "debs", "demo_1.0_arm64.deb")
-            self.assertTrue(os.path.isfile(saved_deb) and not os.path.islink(saved_deb))
-            self.assertEqual(stat.S_IMODE(os.lstat(saved_deb).st_mode), 0o644)
-
-            manifest_file = os.path.join(ws_dir, ".hi0", "apps.json")
-            with open(manifest_file, "r", encoding="utf-8") as f:
-                manifest = json.load(f)
-            self.assertEqual(manifest["installedDebs"], ["demo_1.0_arm64.deb"])
-
-            # 2. P0-2 Symlink guard on /opt/hi0-apps/user/debs/<name>.deb -> victim MUST NOT be overwritten or chmodded!
-            deb_victim = os.path.join(tmp, "hi0-uninstall-victim")
-            with open(deb_victim, "w", encoding="utf-8") as f:
-                f.write("ORIGINAL_PRIVILEGED_HELPER")
-            os.chmod(deb_victim, 0o700)
-            os.unlink(saved_deb)
-            os.symlink(deb_victim, saved_deb)
-
-            res_symlink_deb = subprocess.run([INSTALL_APP_SH, src_deb], env=base_env, capture_output=True, text=True, timeout=15)
-            self.assertNotEqual(res_symlink_deb.returncode, 0, "Symlinked destination in user/debs MUST be rejected")
-            with open(deb_victim, "r", encoding="utf-8") as f:
-                self.assertEqual(f.read(), "ORIGINAL_PRIVILEGED_HELPER")
-            self.assertEqual(stat.S_IMODE(os.lstat(deb_victim).st_mode), 0o700)
-            self.assertTrue(os.path.islink(saved_deb))
-            os.unlink(saved_deb)
-
-            # 3. Symlinked user/debs directory itself MUST be rejected immediately
-            outside_debs = os.path.join(tmp, "outside-debs")
-            os.makedirs(outside_debs, exist_ok=True)
-            shutil.rmtree(os.path.join(apps_root, "user", "debs"))
-            os.symlink(outside_debs, os.path.join(apps_root, "user", "debs"))
-            res_symlink_dir = subprocess.run([INSTALL_APP_SH, src_deb], env=base_env, capture_output=True, text=True, timeout=15)
-            self.assertNotEqual(res_symlink_dir.returncode, 0)
-            self.assertEqual(os.listdir(outside_debs), [])
-            os.unlink(os.path.join(apps_root, "user", "debs"))
-            os.makedirs(os.path.join(apps_root, "user", "debs"), exist_ok=True)
-
-            # 4. Unverified .deb fails SHA-256 check, never calls apt-get, and leaves zero hi0-deb.* temp dirs
-            bad_deb = os.path.join(ws_dir, "evil_1.0_arm64.deb")
-            with open(bad_deb, "wb") as f:
-                f.write(b"tampered-deb-payload")
-            with open(apt_log, "r", encoding="utf-8") as f:
-                before_apt_lines = len([ln for ln in f if ln.strip()])
-            res_bad = subprocess.run([INSTALL_APP_SH, bad_deb], env=base_env, capture_output=True, text=True, timeout=15)
-            self.assertNotEqual(res_bad.returncode, 0)
-            with open(apt_log, "r", encoding="utf-8") as f:
-                after_apt_lines = len([ln for ln in f if ln.strip()])
-            self.assertEqual(after_apt_lines, before_apt_lines)
-            self.assertEqual([n for n in os.listdir(run_dir) if n.startswith("hi0-deb.")], [])
-
-            # 5. Symlink guard on /workspace/.hi0/apps.json
-            victim = os.path.join(tmp, "victim-secret.txt")
-            with open(victim, "w", encoding="utf-8") as f:
-                f.write("DO_NOT_CLOBBER")
-            os.unlink(manifest_file)
-            os.symlink(victim, manifest_file)
-
-            subprocess.run([INSTALL_APP_SH, "ripgrep"], env=base_env, capture_output=True, text=True, timeout=15)
-            with open(victim, "r", encoding="utf-8") as f:
-                self.assertEqual(f.read(), "DO_NOT_CLOBBER")
-            self.assertTrue(os.path.islink(manifest_file))
-
-            # 6. Symlink guard on /workspace/.hi0 directory
-            outside_dir = os.path.join(tmp, "outside-dir")
-            os.makedirs(outside_dir, exist_ok=True)
-            shutil.rmtree(os.path.join(ws_dir, ".hi0"))
-            os.symlink(outside_dir, os.path.join(ws_dir, ".hi0"))
-
-            subprocess.run([INSTALL_APP_SH, "jq"], env=base_env, capture_output=True, text=True, timeout=15)
-            self.assertFalse(os.path.exists(os.path.join(outside_dir, "apps.json")))
-
-            # 7. hi0-uninstall-app safely cleans marker & manifest without following symlinks
-            os.unlink(os.path.join(ws_dir, ".hi0"))
-            os.makedirs(os.path.join(ws_dir, ".hi0"), exist_ok=True)
-            with open(manifest_file, "w", encoding="utf-8") as f:
-                json.dump({"installedPackages": ["ripgrep", "jq"], "installedDebs": []}, f)
-            res_rm = subprocess.run([UNINSTALL_APP_SH, "apt", "ripgrep"], env=base_env, capture_output=True, text=True, timeout=15)
-            self.assertEqual(res_rm.returncode, 0, res_rm.stderr)
-            self.assertFalse(os.path.exists(os.path.join(apps_root, ".installed-ripgrep")))
-            with open(manifest_file, "r", encoding="utf-8") as f:
-                after_rm = json.load(f)
-            self.assertEqual(after_rm["installedPackages"], ["jq"])
-
-            # 8. Host root exec subcommands (--deb-url, --tarball-url, --link-opt) enforce HTTPS & symlink checks
-            res_http_deb = subprocess.run(
-                [INSTALL_APP_SH, "--deb-url", "http://example.com/evil.deb"],
-                env=base_env,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            self.assertNotEqual(res_http_deb.returncode, 0)
-            self.assertIn("HTTPS", res_http_deb.stderr)
-
-            res_http_tar = subprocess.run(
-                [INSTALL_APP_SH, "--tarball-url", "http://example.com/evil.tar.gz", "--app", "demo"],
-                env=base_env,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            self.assertNotEqual(res_http_tar.returncode, 0)
-            self.assertIn("HTTPS", res_http_tar.stderr)
-
-            res_bad_id = subprocess.run(
-                [INSTALL_APP_SH, "--link-opt", "../escape"],
-                env=base_env,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            self.assertNotEqual(res_bad_id.returncode, 0)
-
-            opt_dir = os.path.join(apps_root, "opt")
-            os.makedirs(opt_dir, exist_ok=True)
-            fake_opt_target = os.path.join(tmp, "evil-opt")
-            os.makedirs(fake_opt_target, exist_ok=True)
-            os.symlink(fake_opt_target, os.path.join(opt_dir, "evilapp"))
-            res_symlink_opt = subprocess.run(
-                [INSTALL_APP_SH, "--link-opt", "evilapp"],
-                env=base_env,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            self.assertNotEqual(res_symlink_opt.returncode, 0)
-            self.assertFalse(os.path.lexists(os.path.join(opt_link_dir, "evilapp")))
 
 
 if __name__ == "__main__":

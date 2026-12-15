@@ -249,7 +249,6 @@ export function readUnifiedMcpResource(
     waylandReady: boolean;
     resources?: VmStatus['resources'] | null;
     apps: GuestAppInfo[];
-    installedPythonPackages: string[];
     spaceDir?: string;
     linkedFolders: LinkedHostFolder[];
     userId?: string;

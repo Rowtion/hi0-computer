@@ -8,6 +8,7 @@ import {
   type GuestExecSpec,
   type VmDriverOptions,
 } from './vm-driver.js';
+import { buildGuestCapLockedUserExecArgs } from './vm-exec-security.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -85,6 +86,14 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
     args.push('-e', `HI0_CHROMIUM_LODPI=${(process.env.HI0_CHROMIUM_LODPI || 'auto').trim() || 'auto'}`);
     if (this.launcherToken) {
       args.push('-e', `HI0_LAUNCHER_TOKEN=${this.launcherToken}`);
+    }
+    if (this.egressPolicy) {
+      args.push(
+        '-e',
+        `HI0_EGRESS_MODE=${this.egressPolicy.mode}`,
+        '-e',
+        `HI0_EGRESS_ALLOWED_DOMAINS=${this.egressPolicy.allowedDomains.join(',')}`,
+      );
     }
 
     for (const folder of this.linkedFolders) {
@@ -257,16 +266,11 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
       args: [
         'exec',
         '-u',
-        'guiuser',
+        'root',
         '-w',
         resolvedCwd,
         this.vmName,
-        '/usr/bin/env',
-        '-u',
-        'HI0_LAUNCHER_TOKEN',
-        '/bin/bash',
-        '-lc',
-        command,
+        ...buildGuestCapLockedUserExecArgs(['/bin/bash', '-lc', command]),
       ],
       env: this.env(),
     };
@@ -275,7 +279,13 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
   protected buildGuestPythonExecSpec(pyScript: string, arg: string): GuestExecSpec {
     return {
       command: this.cliBin,
-      args: ['exec', this.vmName, 'python3', '-c', pyScript, arg],
+      args: [
+        'exec',
+        '-u',
+        'root',
+        this.vmName,
+        ...buildGuestCapLockedUserExecArgs(['python3', '-c', pyScript, arg]),
+      ],
       env: this.env(),
     };
   }
@@ -290,11 +300,12 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
     }
     const requestedUser = options?.user ?? 'root';
     const targetUser = requestedUser === 'shelluser' ? 'guiuser' : requestedUser;
-    args.push('-u', targetUser, '-w', options?.cwd || '/workspace', this.vmName);
-    if (targetUser !== 'root') {
-      args.push('/usr/bin/env', '-u', 'HI0_LAUNCHER_TOKEN');
+    args.push('-u', 'root', '-w', options?.cwd || '/workspace', this.vmName);
+    if (targetUser === 'root') {
+      args.push('python3', ...pythonArgs);
+    } else {
+      args.push(...buildGuestCapLockedUserExecArgs(['python3', ...pythonArgs]));
     }
-    args.push('python3', ...pythonArgs);
     return {
       command: this.cliBin,
       args,

@@ -1,7 +1,6 @@
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { McpToolName, ToolResponse } from '@hi0/protocol';
-import { findStoreItem } from './store-registry.js';
 import type { GuestAppInfo } from './vm-driver.js';
 
 /**
@@ -97,7 +96,7 @@ export interface SessionBehaviorContext {
   workspaceDir?: string | null;
   installedApps?: readonly GuestAppInfo[];
   viewport?: { width: number; height: number };
-  /** Disable automatic bootManifest/appCheatsheet/hint mutation (telemetry still recorded). */
+  /** Disable automatic bootManifest/hint mutation (telemetry still recorded). */
   enableShaping?: boolean;
 }
 
@@ -116,7 +115,6 @@ interface SessionState {
   updatedAt: number;
   lastResAt: number | null;
   bootManifestInjected: boolean;
-  injectedAppGuides: Set<string>;
   hintCounts: Map<AntiPatternKind, number>;
   lastHintStep: Map<AntiPatternKind, number>;
   consecutiveBareSleeps: number;
@@ -265,34 +263,6 @@ function countSubsteps(tool: McpToolName, input: Record<string, unknown>): numbe
 }
 
 /**
- * Extract a concise (<= 420 chars) cheat-sheet from a verified Store app's agentGuide
- * for just-in-time injection when the app is first launched in a session.
- */
-export function buildCompactAppCheatsheet(appId: string): string | null {
-  const clean = appId.trim();
-  if (!clean || /^https?:\/\//i.test(clean) || clean.startsWith('/')) return null;
-  const item = findStoreItem(clean);
-  if (!item || !item.agentGuide.trim()) return null;
-
-  const lines = item.agentGuide
-    .split('\n')
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0 && !l.startsWith('#'));
-
-  const picked: string[] = [];
-  let total = 0;
-  for (const line of lines) {
-    const clipped = line.length > 140 ? `${line.slice(0, 137)}...` : line;
-    if (total + clipped.length + 1 > 420 && picked.length >= 2) break;
-    picked.push(clipped);
-    total += clipped.length + 1;
-    if (picked.length >= 4) break;
-  }
-  if (picked.length === 0) return null;
-  return `${item.title} (${item.channels.join('/')}): ${picked.join(' | ')}`;
-}
-
-/**
  * Build a compact (< 200 tokens) one-time session boot manifest summarizing workspace
  * top-level entries, installed GUI apps, and logical desktop geometry so external agents
  * skip the typical 4-6 turn cold-start reconnaissance sequence.
@@ -361,7 +331,6 @@ export class McpBehaviorGovernor {
         updatedAt: now,
         lastResAt: null,
         bootManifestInjected: false,
-        injectedAppGuides: new Set<string>(),
         hintCounts: new Map<AntiPatternKind, number>(),
         lastHintStep: new Map<AntiPatternKind, number>(),
         consecutiveBareSleeps: 0,
@@ -408,8 +377,8 @@ export class McpBehaviorGovernor {
   }
 
   /**
-   * Record call telemetry and optionally apply progressive disclosure (bootManifest,
-   * first-touch appCheatsheet) and rate-limited anti-pattern hints onto the tool response.
+   * Record call telemetry and optionally apply progressive disclosure (bootManifest)
+   * and rate-limited anti-pattern hints onto the tool response.
    */
   afterCall(
     ctx: SessionBehaviorContext,
@@ -533,7 +502,7 @@ export class McpBehaviorGovernor {
     if (ctx.enableShaping && result.ok && dataObj) {
       const additions: Record<string, unknown> = {};
 
-      // Progressive disclosure 1: one-time compact boot manifest on first non-screenshot call
+      // Progressive disclosure: one-time compact boot manifest on first non-screenshot call
       if (!st.bootManifestInjected && tool !== 'ui_screenshot' && tool !== 'hi0_screenshot' && tool !== 'hi0_search') {
         st.bootManifestInjected = true;
         additions.bootManifest = buildCompactBootManifest({
@@ -541,18 +510,6 @@ export class McpBehaviorGovernor {
           installedApps: ctx.installedApps,
           viewport: ctx.viewport,
         });
-      }
-
-      // Progressive disclosure 2: one-time JIT app cheatsheet on first app_launch of a verified app
-      if (tool === 'app_launch' && typeof input.app === 'string') {
-        const appKey = input.app.trim().toLowerCase();
-        if (appKey && !st.injectedAppGuides.has(appKey)) {
-          const sheet = buildCompactAppCheatsheet(appKey);
-          if (sheet) {
-            st.injectedAppGuides.add(appKey);
-            additions.appCheatsheet = sheet;
-          }
-        }
       }
 
       // Rate-limited anti-pattern nudge

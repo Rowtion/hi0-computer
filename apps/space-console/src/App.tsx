@@ -3,12 +3,9 @@ import { LayoutGroup, motion } from 'motion/react';
 import type { ActivitySummaryI18n, ControlState, HubServerEvent } from '@hi0/protocol';
 import type { WindowEntry, Wland } from 'wland/client';
 import {
-  Download,
   ExternalLink,
-  LoaderCircle,
   Minimize2,
   MoreHorizontal,
-  Package,
   Palette,
   Pin,
   PinOff,
@@ -695,7 +692,6 @@ export function App() {
     },
     [],
   );
-  const [installingId, setInstallingId] = useState<RuntimeAppId | null>(null);
   const [launchingIds, setLaunchingIds] = useState<ReadonlySet<string>>(() => new Set());
   const launchTimersRef = useRef<Map<string, number>>(new Map());
   const prevWindowCountRef = useRef(0);
@@ -1668,7 +1664,7 @@ export function App() {
     }
   }
 
-  async function launchOrInstallApp(id: RuntimeAppId, options?: { forceContainer?: boolean }) {
+  async function launchApp(id: RuntimeAppId, options?: { forceContainer?: boolean }) {
     const nativeId = options?.forceContainer ? null : mapRuntimeIdToNativeApp(id);
     if (nativeId) {
       setLauncherOpen(false);
@@ -1677,7 +1673,7 @@ export function App() {
     }
 
     const entry = apps.find((a) => a.id === id);
-    if (entry && !isDesktopGuiApp(entry)) {
+    if (entry && (!isDesktopGuiApp(entry) || !entry.installed)) {
       return;
     }
     if (entry && entry.installed) {
@@ -1690,44 +1686,6 @@ export function App() {
         if (target.minimized) target.restore();
         target.raise();
         return;
-      }
-    }
-    if (entry && !entry.installed) {
-      if (demoMode) {
-        showDemoUnsupported(getDemoCopy(locale).unsupported.storeInstallBody);
-        return;
-      }
-      setInstallingId(id);
-      try {
-        const res = await fetch('/api/apps/install', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ app: id }),
-        });
-        const body = (await res.json().catch(() => ({ ok: false }))) as {
-          ok: boolean;
-          code?: string;
-          error?: string;
-        };
-        await refreshStatus();
-        if (!body.ok) {
-          if (demoMode && (res.status === 403 || body.code === 'DEMO_MODE_LOCKED')) {
-            showDemoUnsupported(getDemoCopy(locale).unsupported.storeInstallBody);
-            return;
-          }
-          pushDesktopToast({
-            id: `install-err-${Date.now()}`,
-            title: t('desktop.launch.installFailed', {
-              name: entry ? formatAppTitle(entry, locale) : id,
-            }),
-            body: body.error ?? t('desktop.launch.tryLater'),
-            tone: 'warning',
-            createdAt: new Date().toISOString(),
-          });
-          return;
-        }
-      } finally {
-        setInstallingId(null);
       }
     }
 
@@ -1841,7 +1799,7 @@ export function App() {
     }
     const matched = findMatchingWindows(windows, item);
     if (matched.length === 0) {
-      void launchOrInstallApp(item.id);
+      void launchApp(item.id);
       return;
     }
     const target = matched[0];
@@ -1854,20 +1812,57 @@ export function App() {
 
   async function handleUninstallApp(id: string) {
     if (uninstallingAppId === id) return;
+    if (demoMode) {
+      showDemoUnsupported(getDemoCopy(locale).unsupported.defaultBody);
+      return;
+    }
     setUninstallingAppId(id);
     try {
-      const res = await fetch(`/api/store/app?id=${encodeURIComponent(id)}`, {
-        method: 'DELETE',
+      const res = await fetch('/api/apps/uninstall', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ app: id }),
       });
       const data = (await res.json().catch(() => ({ ok: false }))) as {
         ok?: boolean;
         apps?: GuestAppInfo[];
+        error?: string;
       };
-      if (res.ok && data.ok && Array.isArray(data.apps)) {
-        setApps(data.apps);
+      if (res.ok && data.ok) {
+        setPinnedDockIds((prev) => {
+          const next = prev.filter((itemId) => itemId !== id);
+          try {
+            localStorage.setItem('hi0.dock.pinned', JSON.stringify(next));
+          } catch {
+            // Ignore
+          }
+          return next;
+        });
+        if (Array.isArray(data.apps)) {
+          setApps(data.apps);
+        } else {
+          await refreshStatus();
+        }
       } else {
+        if (data.error) {
+          pushDesktopToast({
+            id: `uninstall-err-${Date.now()}`,
+            title: t('menu.app.uninstall'),
+            body: data.error,
+            tone: 'warning',
+            createdAt: new Date().toISOString(),
+          });
+        }
         await refreshStatus();
       }
+    } catch {
+      pushDesktopToast({
+        id: `uninstall-net-err-${Date.now()}`,
+        title: t('menu.app.uninstall'),
+        body: t('desktop.error.serviceUnavailable'),
+        tone: 'warning',
+        createdAt: new Date().toISOString(),
+      });
     } finally {
       setUninstallingAppId(null);
     }
@@ -2019,14 +2014,14 @@ export function App() {
     }
   }, [fullscreenWindow]);
 
-  const dockCatalogApps = useMemo<GuestAppInfo[]>(
+  const dockAppsPool = useMemo<GuestAppInfo[]>(
     () => [
       ...apps,
       {
         id: '__hi0_activity__',
         title: t('catalog.app.activity'),
         category: 'utility',
-        kind: 'catalog',
+        kind: 'builtin',
         installed: true,
         preinstalled: true,
         running: nativeApps.activity.open,
@@ -2039,22 +2034,18 @@ export function App() {
 
   const openNativeDockIds = useMemo(() => {
     const ids = new Set<string>();
-    if (nativeApps.preview.open) ids.add('eog');
     if (nativeApps.activity.open) ids.add('__hi0_activity__');
     return ids;
-  }, [
-    nativeApps.activity.open,
-    nativeApps.preview.open,
-  ]);
+  }, [nativeApps.activity.open]);
 
   const dockItems = useMemo(
     () =>
-      computeDockApps(dockCatalogApps, windows, pinnedDockSet, {
+      computeDockApps(dockAppsPool, windows, pinnedDockSet, {
         liveWindowsOnly: waylandReady,
         launchingIds,
         openNativeAppIds: openNativeDockIds,
       }),
-    [dockCatalogApps, launchingIds, openNativeDockIds, pinnedDockSet, waylandReady, windows],
+    [dockAppsPool, launchingIds, openNativeDockIds, pinnedDockSet, waylandReady, windows],
   );
 
   const pinnedDockItems = useMemo(() => {
@@ -2149,11 +2140,7 @@ export function App() {
         {
           type: 'item',
           id: 'open',
-          label: item.installed
-            ? isOpen
-              ? t('menu.app.switchToWindow')
-              : t('common.open')
-            : t('menu.app.installAndOpen'),
+          label: isOpen ? t('menu.app.switchToWindow') : t('common.open'),
           icon: <ExternalLink size={14} aria-hidden="true" />,
           onSelect: () => {
             if (source === 'launcher') {
@@ -2168,7 +2155,7 @@ export function App() {
             } else if (matched.length > 0) {
               matched[0].raise();
             } else {
-              void launchOrInstallApp(item.id);
+              void launchApp(item.id);
             }
           },
         },
@@ -2220,7 +2207,7 @@ export function App() {
         );
       }
 
-      if (source === 'launcher' && !item.preinstalled && item.kind !== 'builtin') {
+      if (source === 'launcher' && !demoMode && item.installed && !item.preinstalled && item.kind !== 'builtin') {
         items.push(
           { type: 'separator', id: 'sep-uninstall' },
           {
@@ -2243,9 +2230,9 @@ export function App() {
     },
     [
       closeNativeApp,
+      demoMode,
       uninstallingAppId,
       focusNativeApp,
-      locale,
       minimizeNativeApp,
       nativeApps,
       openNativeApp,
@@ -2339,7 +2326,7 @@ export function App() {
     }
   }, [launcherCategory, hasOtherCategoryApps]);
 
-  const filteredCatalog = useMemo(() => {
+  const filteredLauncherApps = useMemo(() => {
     const base = filterLauncherApps(apps, 'all', searchQuery);
     const q = searchQuery.trim().toLowerCase();
     const systemEntries: GuestAppInfo[] = [];
@@ -2355,7 +2342,7 @@ export function App() {
           id: '__hi0_activity__',
           title: activityTitle,
           category: 'utility',
-          kind: 'catalog',
+          kind: 'builtin',
           installed: true,
           preinstalled: true,
           running: nativeApps.activity.open,
@@ -2369,7 +2356,7 @@ export function App() {
           id: '__hi0_settings__',
           title: settingsTitle,
           category: 'utility',
-          kind: 'catalog',
+          kind: 'builtin',
           installed: true,
           preinstalled: true,
           running: settingsOpen,
@@ -2400,9 +2387,9 @@ export function App() {
         setSettingsOpen(true);
         return;
       }
-      void launchOrInstallApp(appId);
+      void launchApp(appId);
     },
-    [controlState, launchOrInstallApp, openNativeApp],
+    [controlState, launchApp, openNativeApp],
   );
 
   const agentActive = controlState === 'AGENT_CONTROL';
@@ -2815,7 +2802,7 @@ export function App() {
           if (fullscreenWindow) setDockPeek(false);
         }}
       >
-        {/* Section 1 (Left): Pinned Apps — Launchpad, Core & User-Pinned Apps, Store, Settings */}
+        {/* Section 1 (Left): Pinned Apps — Launchpad, Core & User-Pinned Apps, Settings */}
         <Tooltip content={t('dock.launchpad')}>
           <button
             type="button"
@@ -2839,7 +2826,6 @@ export function App() {
           const isFocused =
             matched.some((w) => w.focused && !w.minimized) ||
             Boolean(nativeId && nativeState?.open && !nativeState.minimized && focusedNativeApp === nativeId);
-          const isInstalling = installingId === item.id;
           const isLaunching = launchingIds.has(item.id) && !isOpen;
           const title = formatAppTitle(item, locale);
 
@@ -2849,21 +2835,16 @@ export function App() {
                 type="button"
                 className="hi0-dock__item"
                 data-app={item.id}
-                data-kind={item.kind ?? 'catalog'}
+                data-kind={item.kind ?? 'desktop'}
                 data-open={isOpen}
                 data-focused={isFocused}
                 data-launching={isLaunching}
-                disabled={isInstalling}
                 aria-label={title}
                 onMouseDown={(ev) => ev.preventDefault()}
                 onClick={() => handleDockAppClick(item)}
                 onContextMenu={(ev) => openAppContextMenu(ev, item, 'dock')}
               >
-                {isInstalling ? (
-                  <LoaderCircle size={20} className="hi0-spin" aria-hidden="true" />
-                ) : (
-                  <AppIcon app={item} size={34} />
-                )}
+                <AppIcon app={item} size={34} />
                 <span className="hi0-dock__dot" data-open={isOpen} aria-hidden="true" />
               </button>
             </Tooltip>
@@ -2918,7 +2899,6 @@ export function App() {
             !exiting &&
             (matched.some((w) => w.focused && !w.minimized) ||
               Boolean(nativeId && nativeState?.open && !nativeState.minimized && focusedNativeApp === nativeId));
-          const isInstalling = installingId === item.id;
           const isLaunching = !exiting && launchingIds.has(item.id) && !isOpen;
           const title = formatAppTitle(item, locale);
 
@@ -2934,21 +2914,17 @@ export function App() {
                   type="button"
                   className="hi0-dock__item"
                   data-app={item.id}
-                  data-kind={item.kind ?? 'catalog'}
+                  data-kind={item.kind ?? 'desktop'}
                   data-open={isOpen}
                   data-focused={isFocused}
                   data-launching={isLaunching}
-                  disabled={isInstalling || exiting}
+                  disabled={exiting}
                   aria-label={title}
                   onMouseDown={(ev) => ev.preventDefault()}
                   onClick={() => handleDockAppClick(item)}
                   onContextMenu={(ev) => openAppContextMenu(ev, item, 'dock')}
                 >
-                  {isInstalling ? (
-                    <LoaderCircle size={20} className="hi0-spin" aria-hidden="true" />
-                  ) : (
-                    <AppIcon app={item} size={34} />
-                  )}
+                  <AppIcon app={item} size={34} />
                   <span className="hi0-dock__dot" data-open={isOpen} aria-hidden="true" />
                 </button>
               </Tooltip>
@@ -2996,8 +2972,8 @@ export function App() {
                 className="hi0-launcher__spotlight-row"
                 onSubmit={(ev) => {
                   ev.preventDefault();
-                  if (filteredCatalog.length > 0) {
-                    handleLauncherItemActivate(filteredCatalog[0].id);
+                  if (filteredLauncherApps.length > 0) {
+                    handleLauncherItemActivate(filteredLauncherApps[0].id);
                   }
                 }}
               >
@@ -3056,27 +3032,25 @@ export function App() {
             ) : null}
 
             <MacScrollArea className="hi0-launcher__scroll">
-              {filteredCatalog.length === 0 && searchQuery.trim() ? (
+              {filteredLauncherApps.length === 0 && searchQuery.trim() ? (
                 <div className="hi0-launcher__empty">
                   <EmptyState
                     title={t('desktop.launcher.noMatchTitle')}
                     icon={<Search size={20} />}
                   />
                 </div>
-              ) : filteredCatalog.length === 0 ? (
+              ) : filteredLauncherApps.length === 0 ? (
                 <div className="hi0-launcher__empty-text">{t('desktop.launcher.emptyCategory')}</div>
               ) : (
                 <div className="hi0-launcher__grid-wrap">
                   {(() => {
-                    const renderTile = (item: GuestAppInfo, showInstallBadge: boolean) => {
+                    const renderTile = (item: GuestAppInfo) => {
                       const isBuiltinModal =
                         item.id === '__hi0_activity__' ||
                         item.id === '__hi0_settings__';
-                      const installed = item.installed;
                       const isRunning =
                         item.running ||
                         (!isBuiltinModal && findMatchingWindows(windows, item).length > 0);
-                      const isInstalling = !isBuiltinModal && installingId === item.id;
                       const title = isBuiltinModal ? (item.title ?? item.id) : formatAppTitle(item, locale);
                       return (
                         <div key={item.id} className="hi0-launcher__tile-wrap" data-app={item.id}>
@@ -3084,34 +3058,21 @@ export function App() {
                             type="button"
                             className="hi0-launcher__tile"
                             data-app={item.id}
-                            data-installed={installed}
+                            data-installed="true"
                             data-running={isRunning}
-                            disabled={isInstalling}
                             onClick={() => handleLauncherItemActivate(item.id)}
                             onContextMenu={(ev) => {
                               if (!isBuiltinModal) openAppContextMenu(ev, item, 'launcher');
                             }}
                           >
                             <span className="hi0-launcher__icon">
-                              {isInstalling ? (
-                                <LoaderCircle size={24} className="hi0-spin" aria-hidden="true" />
-                              ) : (
-                                <AppIcon app={item} size={60} />
-                              )}
-                              {showInstallBadge && !installed && !isInstalling ? (
-                                <span
-                                  className="hi0-launcher__badge"
-                                  aria-label={t('desktop.launcher.installOnDemandAria')}
-                                >
-                                  <Download size={10} aria-hidden="true" />
-                                </span>
-                              ) : null}
+                              <AppIcon app={item} size={60} />
                             </span>
                             <span className="hi0-launcher__name">{title}</span>
                             {isRunning ? <span className="hi0-launcher__dot" aria-hidden="true" /> : null}
                           </button>
 
-                          {!isBuiltinModal && !isInstalling ? (
+                          {!isBuiltinModal ? (
                             <button
                               type="button"
                               className="hi0-launcher__tile-menu"
@@ -3132,22 +3093,22 @@ export function App() {
                       );
                     };
 
-                    if (launcherCategory === 'all' && !searchQuery.trim() && filteredCatalog.length > 6) {
+                    if (launcherCategory === 'all' && !searchQuery.trim() && filteredLauncherApps.length > 6) {
                       return (
                         <>
                           <div className="hi0-launcher__grid">
-                            {filteredCatalog.slice(0, 6).map((item) => renderTile(item, false))}
+                            {filteredLauncherApps.slice(0, 6).map((item) => renderTile(item))}
                           </div>
                           <div className="hi0-launcher__divider" aria-hidden="true" />
                           <div className="hi0-launcher__grid">
-                            {filteredCatalog.slice(6).map((item) => renderTile(item, false))}
+                            {filteredLauncherApps.slice(6).map((item) => renderTile(item))}
                           </div>
                         </>
                       );
                     }
                     return (
                       <div className="hi0-launcher__grid">
-                        {filteredCatalog.map((item) => renderTile(item, true))}
+                        {filteredLauncherApps.map((item) => renderTile(item))}
                       </div>
                     );
                   })()}
@@ -3350,15 +3311,6 @@ export function App() {
                   if (!confirmUninstallApp) return;
                   const targetId = confirmUninstallApp.id;
                   setConfirmUninstallApp(null);
-                  setPinnedDockIds((prev) => {
-                    const next = prev.filter((id) => id !== targetId);
-                    try {
-                      localStorage.setItem('hi0.dock.pinned', JSON.stringify(next));
-                    } catch {
-                      // Ignore
-                    }
-                    return next;
-                  });
                   void handleUninstallApp(targetId);
                 }}
               >

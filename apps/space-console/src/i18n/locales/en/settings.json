@@ -114,7 +114,7 @@
   "settings.agent.showKey": "Show key",
   "settings.agent.hideKey": "Hide key",
   "settings.general.resetConfirmTitle": "Reset Container Environment?",
-  "settings.general.resetConfirmWarning": "Warning: This will permanently erase all installed apps, system extension packs, runtime packages, and container files. This action cannot be undone.",
+  "settings.general.resetConfirmWarning": "Warning: This will permanently erase all installed apps, runtime packages, and container files. This action cannot be undone.",
   "settings.general.resetConfirmAction": "Erase & Reset Container",
   "settings.about.betaTag": "Beta",
   "settings.mcp.registeredSection": "Registered & Connected",

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal guest app launcher, private CDP pipe bridge & on-demand installer for Hi0 App Runtime."""
+"""Minimal guest app launcher & private CDP/AT-SPI2 bridge for Hi0 App Runtime."""
 
 import base64
 from email.parser import HeaderParser
@@ -7,6 +7,7 @@ try:
     import fcntl
 except ImportError:  # Windows host running cross-platform unit tests
     fcntl = None  # type: ignore[assignment]
+import glob
 import hashlib
 import hmac
 import html
@@ -51,11 +52,10 @@ DOWNLOADS_DIR = os.path.join(WORKSPACE_DIR, "downloads")
 OUT_DIR = os.path.join(WORKSPACE_DIR, "out")
 LOG_DIR = "/tmp"
 
-DEFAULT_CATALOG_PATH = "/usr/local/lib/hi0/app-catalog.json"
-LOCAL_CATALOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app-catalog.json")
 DEFAULT_THEMES_DIR = "/usr/local/lib/hi0/themes"
 LOCAL_THEMES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "configs")
 FIREWALL_STATUS_PATH = "/run/hi0-firewall.json"
+DRI_GLOB_PATTERN = "/usr/lib/*/dri"
 DESKTOP_APP_DIRS = [
     "/usr/share/applications",
     "/home/guiuser/.local/share/applications",
@@ -66,10 +66,33 @@ ALLOWED_DIRECT_LAUNCH_ROOTS = (
     os.path.join(USER_APPS_DIR, "apps"),
     os.path.join(USER_APPS_DIR, "bin"),
 )
-ALLOWED_LOCAL_DEB_ROOTS = (WORKSPACE_DIR, "/opt/hi0-apps", "/home/guiuser", "/tmp")
 ELECTRON_MARKERS = ("resources.pak", "chrome-sandbox", "libffmpeg.so", "snapshot_blob.bin")
+ELECTRON_AUTO_FLAGS: tuple[str, ...] = (
+    "--ozone-platform=wayland",
+    "--enable-features=UseOzonePlatform",
+    "--no-sandbox",
+    "--disable-gpu-sandbox",
+    "--disable-dev-shm-usage",
+)
+
+BUILTIN_APPS: tuple[dict, ...] = (
+    {
+        "id": "foot",
+        "title": "终端",
+        "kind": "builtin",
+        "pkg": "foot",
+        "bin": "foot",
+        "args": ["--working-directory=/workspace"],
+        "wmAppIds": ["foot"],
+        "category": "dev",
+        "description": "轻量系统命令行终端",
+        "pinnedInDock": True,
+        "preinstalled": True,
+    },
+)
 
 PKG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{1,63}$")
+SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 DESKTOP_FIELD_CODE_RE = re.compile(r"^%[fFuUdDnNickvm]$")
 GENERIC_DESKTOP_CATEGORIES = {
     "application",
@@ -84,10 +107,6 @@ GENERIC_DESKTOP_CATEGORIES = {
     "x-gnome",
     "core",
 }
-
-
-def apps_manifest_path() -> str:
-    return os.path.join(WORKSPACE_DIR, ".hi0", "apps.json")
 
 
 def ensure_workspace_subdirs() -> None:
@@ -165,6 +184,18 @@ def _apply_gpu_env(env: dict[str, str], gpu: dict | None = None) -> dict[str, st
     return env
 
 
+def _has_system_dri() -> bool:
+    """Return True when at least one non-empty /usr/lib/*/dri directory exists."""
+    for dri_dir in glob.glob(DRI_GLOB_PATTERN):
+        if os.path.isdir(dri_dir):
+            try:
+                if os.listdir(dri_dir):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def _gui_env(wayland_display: str = "wayland-0") -> dict[str, str]:
     """Build consistent Wayland, XDG theme, locale, and AT-SPI2 environment for GUI apps."""
     env = os.environ.copy()
@@ -180,6 +211,7 @@ def _gui_env(wayland_display: str = "wayland-0") -> dict[str, str]:
             "NPM_CONFIG_PREFIX": "/opt/hi0-apps/user/npm-global",
             "UV_TOOL_DIR": "/opt/hi0-apps/user/uv/tools",
             "UV_TOOL_BIN_DIR": "/opt/hi0-apps/user/bin",
+            "UV_CACHE_DIR": "/opt/hi0-apps/user/uv/cache",
             "XDG_CONFIG_HOME": "/home/guiuser/.config",
             "XDG_RUNTIME_DIR": RUNTIME_DIR,
             "XDG_SESSION_TYPE": "wayland",
@@ -197,274 +229,21 @@ def _gui_env(wayland_display: str = "wayland-0") -> dict[str, str]:
             "ACCESSIBILITY_ENABLED": "1",
             "MOZ_ENABLE_WAYLAND": "1",
             "GDK_BACKEND": "wayland",
-            "GSK_RENDERER": "cairo",
             "GTK_THEME": "Adwaita:light" if CURRENT_THEME == "light" else "Adwaita:dark",
             "ADW_DISABLE_PORTAL": "1",
-            "ELECTRON_OZONE_PLATFORM_HINT": "auto",
+            "ELECTRON_OZONE_PLATFORM_HINT": "wayland",
             "APPIMAGE_EXTRACT_AND_RUN": "1",
             "QT_QPA_PLATFORM": "wayland",
             "SDL_VIDEODRIVER": "wayland",
+            "SAL_USE_VCLPLUGIN": "gtk3",
         }
     )
-    cap_env = _active_capability_gui_env()
-    if cap_env:
-        env.update(cap_env)
+    if not _has_system_dri():
+        env["GSK_RENDERER"] = "cairo"
     return _apply_gpu_env(env)
 
 
-DEFAULT_CAPABILITY_REGISTRY_PATH = "/usr/local/lib/hi0/capability-packs.json"
-LOCAL_CAPABILITY_REGISTRY_PATH = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "capability-packs.json"
-)
-CAPABILITY_STATE_PATH = "/opt/hi0-apps/capabilities.json"
-CAPABILITY_PACK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
-
-
-def _resolve_capability_registry_path() -> str | None:
-    for candidate in (
-        os.environ.get("HI0_CAPABILITY_REGISTRY", "").strip(),
-        DEFAULT_CAPABILITY_REGISTRY_PATH,
-        LOCAL_CAPABILITY_REGISTRY_PATH,
-    ):
-        if candidate and os.path.isfile(candidate):
-            return candidate
-    return None
-
-
-def load_capability_registry() -> list[dict]:
-    path = _resolve_capability_registry_path()
-    if not path:
-        return []
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return [p for p in (data.get("packs") or []) if isinstance(p, dict) and p.get("id")]
-    except Exception:
-        return []
-
-
-def load_capability_state() -> list[str]:
-    state_path = os.environ.get("HI0_CAPABILITY_STATE", CAPABILITY_STATE_PATH)
-    if not os.path.isfile(state_path):
-        return []
-    try:
-        with open(state_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return [
-            str(x).strip()
-            for x in (data.get("enabled") or [])
-            if isinstance(x, str) and CAPABILITY_PACK_ID_RE.match(x.strip())
-        ]
-    except Exception:
-        return []
-
-
-def _is_capability_pack_installed(pack: dict) -> bool:
-    detect_files = [str(p) for p in (pack.get("detectFiles") or []) if str(p).strip()]
-    if detect_files:
-        return any(os.path.exists(p) for p in detect_files)
-    detect_pkgs = [str(p).strip() for p in (pack.get("detectPackages") or pack.get("aptPackages") or []) if str(p).strip()]
-    if not detect_pkgs:
-        return False
-    return all(_is_dpkg_installed(p) for p in detect_pkgs)
-
-
-def _active_capability_gui_env() -> dict[str, str]:
-    enabled = set(load_capability_state())
-    if not enabled:
-        return {}
-    merged: dict[str, str] = {}
-    for pack in load_capability_registry():
-        pid = str(pack.get("id") or "")
-        if pid not in enabled:
-            continue
-        gui_env = pack.get("guiEnv")
-        if isinstance(gui_env, dict):
-            for k, v in gui_env.items():
-                if isinstance(k, str) and isinstance(v, str) and k:
-                    merged[k] = v
-    return merged
-
-
-def inspect_capabilities() -> dict:
-    enabled_set = set(load_capability_state())
-    packs_out: list[dict] = []
-    for pack in load_capability_registry():
-        pid = str(pack.get("id") or "")
-        files_present = _is_capability_pack_installed(pack)
-        # Packs that toggle system dpkg excludes (e.g. graphics-3d) stay safely on disk
-        # on uninstall to avoid disturbing running apps; treat them as active only while enabled.
-        has_excludes = bool(pack.get("removeDpkgExcludes"))
-        installed = (pid in enabled_set and files_present) if has_excludes else files_present
-        enabled = pid in enabled_set or installed
-        packs_out.append(
-            {
-                "id": pid,
-                "installed": installed,
-                "enabled": enabled,
-                "verified": installed,
-            }
-        )
-    return {
-        "ok": True,
-        "packs": packs_out,
-        "enabledIds": [p["id"] for p in packs_out if p["installed"]],
-    }
-
-
-def _host_root_exec_required(action_desc: str, command: list[str]) -> dict:
-    return {
-        "ok": False,
-        "code": "HOST_ROOT_EXEC_REQUIRED",
-        "error": f"{action_desc} requires Host Hub root exec (in-container sudo is disabled)",
-        "command": command,
-        "status": 403,
-    }
-
-
-def run_capability_action(action: str, pack_id: str) -> dict:
-    if action not in ("install", "uninstall"):
-        return {"ok": False, "error": f"Unsupported capability action: {action}", "status": 400}
-    clean_id = (pack_id or "").strip()
-    if not CAPABILITY_PACK_ID_RE.match(clean_id):
-        return {"ok": False, "error": f"Invalid capability pack id: {clean_id}", "status": 400}
-    known = {str(p.get("id") or "") for p in load_capability_registry()}
-    if clean_id not in known:
-        return {"ok": False, "error": f"Unknown capability pack: {clean_id}", "status": 400}
-    helper = "/usr/local/sbin/hi0-capability"
-    if os.geteuid() != 0:
-        return _host_root_exec_required(f"Capability {action}", [helper, action, clean_id])
-    if not os.path.isfile(helper):
-        return {"ok": False, "error": "Capability helper /usr/local/sbin/hi0-capability is unavailable", "status": 500}
-    cmd = [helper, action, clean_id]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": f"Capability {action} timed out for {clean_id}", "status": 504}
-    except Exception as err:
-        return {"ok": False, "error": str(err), "status": 500}
-    if res.returncode != 0:
-        detail = (res.stderr or res.stdout or "").strip()[-800:]
-        return {"ok": False, "error": detail or f"hi0-capability {action} exited with code {res.returncode}", "status": 500}
-    try:
-        parsed = json.loads((res.stdout or "").strip().splitlines()[-1])
-        if isinstance(parsed, dict) and parsed.get("ok") is False:
-            return parsed
-    except Exception:
-        pass
-    return {"ok": True, "id": clean_id}
-
-
-def install_capabilities(ids: list[str]) -> dict:
-    clean_ids: list[str] = []
-    seen: set[str] = set()
-    for raw in ids:
-        cid = str(raw or "").strip()
-        if cid and cid not in seen:
-            seen.add(cid)
-            clean_ids.append(cid)
-    if not clean_ids:
-        return {"ok": False, "error": "Missing capability pack id(s)", "status": 400}
-    installed_now: list[str] = []
-    for cid in clean_ids:
-        r = run_capability_action("install", cid)
-        if not r.get("ok"):
-            out = {
-                **inspect_capabilities(),
-                "ok": False,
-                "error": r.get("error") or f"Failed to install {cid}",
-                "failedId": cid,
-                "installed": installed_now,
-            }
-            if r.get("code"):
-                out["code"] = r["code"]
-            if r.get("command"):
-                out["command"] = r["command"]
-            if r.get("status"):
-                out["status"] = r["status"]
-            return out
-        installed_now.append(cid)
-    return {
-        **inspect_capabilities(),
-        "ok": True,
-        "installed": installed_now,
-    }
-
-
-def uninstall_capability(pack_id: str) -> dict:
-    r = run_capability_action("uninstall", pack_id)
-    if not r.get("ok"):
-        out = {
-            **inspect_capabilities(),
-            "ok": False,
-            "error": r.get("error") or f"Failed to uninstall {pack_id}",
-        }
-        if r.get("code"):
-            out["code"] = r["code"]
-        if r.get("command"):
-            out["command"] = r["command"]
-        if r.get("status"):
-            out["status"] = r["status"]
-        return out
-    return {
-        **inspect_capabilities(),
-        "ok": True,
-        "removed": pack_id,
-    }
-
-
-def _resolve_catalog_path() -> str | None:
-    candidates = [
-        os.environ.get("HI0_APP_CATALOG_PATH", "").strip(),
-        DEFAULT_CATALOG_PATH,
-        LOCAL_CATALOG_PATH,
-    ]
-    for path in candidates:
-        if path and os.path.isfile(path):
-            return path
-    return None
-
-
-def load_app_catalog() -> dict[str, list[dict]]:
-    """Load curated app catalog with local fallback for unit tests."""
-    empty: dict[str, list[dict]] = {
-        "builtins": [],
-        "catalog": [],
-        "cli": [],
-    }
-    path = _resolve_catalog_path()
-    if not path:
-        return empty
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-    except Exception:
-        return empty
-    if not isinstance(raw, dict):
-        return empty
-    out = dict(empty)
-    for key in empty:
-        val = raw.get(key)
-        if isinstance(val, list):
-            out[key] = [dict(item) for item in val if isinstance(item, dict) and item.get("id")]
-    return out
-
-
-def _build_legacy_catalog_map(catalog: dict[str, list[dict]]) -> dict[str, dict]:
-    mapping: dict[str, dict] = {}
-    for entry in catalog.get("builtins", []):
-        mapping[str(entry["id"])] = {**entry, "preinstalled": True}
-    for entry in catalog.get("catalog", []):
-        mapping[str(entry["id"])] = {**entry, "preinstalled": False}
-    for entry in catalog.get("cli", []):
-        mapping[str(entry["id"])] = {**entry, "preinstalled": False}
-    return mapping
-
-
-APP_CATALOG = _build_legacy_catalog_map(load_app_catalog())
-
 INSTALL_LOCK = threading.Lock()
-MANIFEST_LOCK = threading.Lock()
 PROC_LOCK = threading.Lock()
 PROCESSES: dict[str, subprocess.Popen] = {}
 RETIRED_PROCS: list[subprocess.Popen] = []
@@ -495,79 +274,6 @@ def _is_pid_alive_non_zombie(pid: int) -> bool:
             return False
     # Non-Linux host unit test fallback
     return True
-
-
-def load_apps_manifest() -> dict:
-    """Load /workspace/.hi0/apps.json safely without following symlinks, returning normalized structure."""
-    path = apps_manifest_path()
-    hi0_dir = os.path.dirname(path)
-    default = {"installedPackages": [], "installedDebs": []}
-    if os.path.islink(WORKSPACE_DIR) or os.path.islink(hi0_dir) or os.path.islink(path) or not os.path.isfile(path):
-        return default
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-    except Exception:
-        return default
-    if not isinstance(raw, dict):
-        return default
-    installed_pkgs: list[str] = []
-    seen_pkgs: set[str] = set()
-    for pkg in raw.get("installedPackages") or []:
-        if isinstance(pkg, str):
-            clean = pkg.strip()
-            if PKG_NAME_RE.match(clean) and clean not in seen_pkgs:
-                seen_pkgs.add(clean)
-                installed_pkgs.append(clean)
-    installed_debs: list[str] = []
-    seen_debs: set[str] = set()
-    for deb in raw.get("installedDebs") or []:
-        if isinstance(deb, str):
-            clean = deb.strip()
-            if clean.endswith(".deb") and "/" not in clean and clean not in seen_debs:
-                seen_debs.add(clean)
-                installed_debs.append(clean)
-    return {
-        "installedPackages": installed_pkgs,
-        "installedDebs": installed_debs,
-    }
-
-
-def save_apps_manifest(manifest: dict) -> None:
-    """Persist /workspace/.hi0/apps.json atomically while refusing symlinked .hi0 or apps.json targets."""
-    path = apps_manifest_path()
-    hi0_dir = os.path.dirname(path)
-    with MANIFEST_LOCK:
-        if os.path.islink(WORKSPACE_DIR):
-            raise PermissionError("Refusing symlinked WORKSPACE_DIR")
-        if not os.path.lexists(hi0_dir):
-            os.makedirs(hi0_dir, exist_ok=True)
-        if not stat.S_ISDIR(os.lstat(hi0_dir).st_mode):
-            raise PermissionError("Refusing non-directory or symlinked .hi0")
-        if os.path.lexists(path) and not stat.S_ISREG(os.lstat(path).st_mode):
-            raise PermissionError("Refusing non-regular or symlinked apps.json")
-        payload = {
-            "installedPackages": list(manifest.get("installedPackages") or []),
-            "installedDebs": list(manifest.get("installedDebs") or []),
-        }
-        tmp = f"{path}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(tmp, flags, 0o644)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-                f.write("\n")
-            if os.path.lexists(path) and not stat.S_ISREG(os.lstat(path).st_mode):
-                os.unlink(tmp)
-                raise PermissionError("Refusing symlinked apps.json on replace")
-            os.replace(tmp, path)
-        except Exception:
-            if os.path.lexists(tmp):
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-            raise
 
 
 def read_firewall_status() -> dict:
@@ -785,7 +491,8 @@ def parse_desktop_file(path: str) -> dict | None:
     title = fields.get("Name") or fields.get("GenericName") or stem
     description = fields.get("Comment") or fields.get("GenericName") or ""
     cwd = fields.get("Path") or None
-    return {
+    wm_class = (fields.get("StartupWMClass") or "").strip()
+    entry: dict = {
         "id": slug,
         "title": title,
         "kind": "desktop",
@@ -799,25 +506,20 @@ def parse_desktop_file(path: str) -> dict | None:
         "desktopPath": path,
         "cwd": cwd if (cwd and os.path.isdir(cwd)) else None,
     }
+    if wm_class:
+        entry["wmAppIds"] = [wm_class]
+    return entry
 
 
 def discover_desktop_apps(
     exclude_ids: set[str] | None = None,
     exclude_bins: set[str] | None = None,
 ) -> list[dict]:
-    """Scan DESKTOP_APP_DIRS for GUI .desktop apps, deduplicating against catalog/builtins."""
+    """Scan DESKTOP_APP_DIRS for GUI .desktop apps, deduplicating against builtins."""
     seen_ids = set(exclude_ids or ()) | {
         "footclient",
         "foot-server",
-        "org-gnome-fileroller",
-        "file-roller",
         "hi0-app-installer",
-        "qt5ct",
-        "qt6ct",
-        "libreoffice-startcenter",
-        "libreoffice-draw",
-        "libreoffice-math",
-        "libreoffice-base",
         "libreoffice-xsltfilter",
         "texdoctk",
         "xdvi",
@@ -829,9 +531,6 @@ def discover_desktop_apps(
     }
     seen_bins = set(exclude_bins or ()) | {
         "footclient",
-        "file-roller",
-        "qt5ct",
-        "qt6ct",
         "texdoctk",
         "xdvi",
         "xdvik",
@@ -916,65 +615,19 @@ def validate_browser_url(url: str) -> str:
 
 
 def _resolve_all_apps() -> tuple[list[dict], dict[str, dict]]:
-    """Combine catalog, .desktop apps, and custom installed packages."""
-    catalog = load_app_catalog()
-    manifest = load_apps_manifest()
+    """Combine minimal builtins (foot) with dynamically discovered installed .desktop apps."""
     items: list[dict] = []
     by_id: dict[str, dict] = {}
     exclude_ids: set[str] = set()
     exclude_bins: set[str] = set()
 
-    for entry in catalog["builtins"]:
+    for entry in BUILTIN_APPS:
         app_id = str(entry["id"])
         rec = {
             **entry,
             "kind": "builtin",
             "preinstalled": True,
             "pinnedInDock": bool(entry.get("pinnedInDock", True)),
-        }
-        items.append(rec)
-        by_id[app_id] = rec
-        exclude_ids.add(app_id)
-        if rec.get("bin"):
-            exclude_bins.add(str(rec["bin"]))
-
-    def _register_excludes(rec: dict) -> None:
-        rid = str(rec.get("id") or "").strip()
-        if rid:
-            exclude_ids.add(rid)
-            exclude_ids.add(re.sub(r"[^a-z0-9-]+", "-", rid.lower()).strip("-"))
-        pkg_name = str(rec.get("pkg") or "").strip()
-        if pkg_name:
-            exclude_ids.add(re.sub(r"[^a-z0-9-]+", "-", pkg_name.lower()).strip("-"))
-        for wm in rec.get("wmAppIds") or []:
-            wm_slug = re.sub(r"[^a-z0-9-]+", "-", str(wm).lower()).strip("-")
-            if wm_slug:
-                exclude_ids.add(wm_slug)
-        if rec.get("bin"):
-            exclude_bins.add(os.path.basename(str(rec["bin"])))
-        if rec.get("exec"):
-            exclude_bins.add(os.path.basename(str(rec["exec"])))
-
-    for entry in catalog["catalog"]:
-        app_id = str(entry["id"])
-        rec = {
-            **entry,
-            "installKind": str(entry.get("kind") or "apt"),
-            "kind": "catalog",
-            "preinstalled": False,
-            "pinnedInDock": bool(entry.get("pinnedInDock", False)),
-        }
-        items.append(rec)
-        by_id[app_id] = rec
-        _register_excludes(rec)
-
-    for entry in catalog["cli"]:
-        app_id = str(entry["id"])
-        rec = {
-            **entry,
-            "kind": "cli",
-            "preinstalled": False,
-            "pinnedInDock": False,
         }
         items.append(rec)
         by_id[app_id] = rec
@@ -990,24 +643,6 @@ def _resolve_all_apps() -> tuple[list[dict], dict[str, dict]]:
         by_id[app_id] = desktop_app
         exclude_ids.add(app_id)
         exclude_bins.add(desktop_app["bin"])
-
-    known_pkgs = {str(item.get("pkg")) for item in items if item.get("pkg")}
-    for pkg in manifest["installedPackages"]:
-        if pkg in known_pkgs or pkg in by_id:
-            continue
-        rec = {
-            "id": pkg,
-            "title": pkg,
-            "kind": "cli",
-            "pkg": pkg,
-            "bin": pkg,
-            "category": "cli",
-            "description": "Installed package",
-            "preinstalled": False,
-            "pinnedInDock": False,
-        }
-        items.append(rec)
-        by_id[pkg] = rec
 
     return items, by_id
 
@@ -1169,9 +804,8 @@ def is_entry_installed(meta: dict) -> bool:
         return True
     exec_bin = str(meta.get("exec") or "")
     if exec_bin and os.path.isabs(exec_bin) and _is_binary_available(exec_bin):
-        # For shared executables like /usr/bin/libreoffice with a distinct apt pkg, verify the package too
         pkg_name = str(meta.get("pkg") or "")
-        if pkg_name and meta.get("kind") not in ("tarball", "deb-url"):
+        if pkg_name:
             return _is_dpkg_installed(pkg_name)
         return True
     bin_name = str(meta.get("bin") or "")
@@ -1281,6 +915,34 @@ def _validate_foot_cwd(extra: list[str]) -> str:
     return os.path.realpath(candidate)
 
 
+def _is_electron_exec_cmd(exec_cmd: list[str], cwd: str | None = None) -> bool:
+    """Detect Electron apps from their executable directory (or parent of bin/) or working directory."""
+    if not exec_cmd:
+        return False
+    exe = exec_cmd[0]
+    if exe == "env":
+        exe = ""
+        for tok in exec_cmd[1:]:
+            if "=" not in tok and not tok.startswith("-"):
+                exe = tok
+                break
+    candidate_dirs: list[str] = []
+    if exe:
+        resolved = exe if os.path.isabs(exe) else shutil.which(exe)
+        if resolved and os.path.exists(resolved):
+            real = os.path.realpath(resolved)
+            parent = os.path.dirname(real)
+            candidate_dirs.append(parent)
+            if os.path.basename(parent) == "bin":
+                candidate_dirs.append(os.path.dirname(parent))
+    if cwd and os.path.isdir(cwd):
+        candidate_dirs.append(os.path.realpath(cwd))
+    for d in candidate_dirs:
+        if any(os.path.exists(os.path.join(d, m)) for m in ELECTRON_MARKERS):
+            return True
+    return False
+
+
 def build_app_cmd(app: str, args: list[str] | None = None, entry: dict | None = None) -> list[str]:
     extra = [str(a) for a in (args or []) if isinstance(a, str)]
     if app == "foot":
@@ -1298,8 +960,30 @@ def build_app_cmd(app: str, args: list[str] | None = None, entry: dict | None = 
         exec_cmd = [str(tok) for tok in (entry.get("execCmd") or []) if isinstance(tok, str)]
         if not exec_cmd:
             raise ValueError(f"Desktop app {app} has empty Exec command")
+        if _is_electron_exec_cmd(exec_cmd, cwd=entry.get("cwd")):
+            prefix_len = 1
+            if exec_cmd[0] == "env":
+                for idx, tok in enumerate(exec_cmd[1:], start=1):
+                    if "=" not in tok and not tok.startswith("-"):
+                        prefix_len = idx + 1
+                        break
+            prefix = exec_cmd[:prefix_len]
+            existing_args = list(exec_cmd[prefix_len:])
+            present = set(existing_args) | set(extra)
+            injected: list[str] = list(existing_args)
+            for flag in ELECTRON_AUTO_FLAGS:
+                if flag.startswith("--enable-features="):
+                    injected.append(flag)
+                elif flag not in present:
+                    injected.append(flag)
+            has_extra_features = any(tok.startswith("--enable-features=") for tok in extra)
+            if has_extra_features:
+                merged = merge_launch_args([*injected, *extra], cdp_port=entry.get("cdpPort"), app_id=app)
+                return [*prefix, *merged]
+            merged = merge_launch_args(injected, cdp_port=entry.get("cdpPort"), app_id=app)
+            return [*prefix, *merged, *extra]
         return [*exec_cmd, *extra]
-    if kind in ("builtin", "catalog", "apt", "deb-url", "tarball"):
+    if kind == "builtin":
         bin_name = str(entry.get("exec") or entry.get("bin") or app)
         launch_args = [str(a) for a in (entry.get("launchArgs") or []) if isinstance(a, str)]
         default_args = [str(a) for a in (entry.get("args") or []) if isinstance(a, str)]
@@ -1431,41 +1115,40 @@ def _launch_direct_target(target: str, clean_args: list[str]) -> dict | None:
     return None
 
 
-def _is_loopback_port_open(port: int) -> bool:
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.35):
-            return True
-    except OSError:
-        return False
-
-
 KNOWN_X11_INCOMPATIBLE_APPS: dict[str, str] = {
-    "onlyoffice": "ONLYOFFICE 原生桌面端硬依赖 X11；推荐使用内置 LibreOffice，或在商店使用 Google Workspace / Microsoft 365 / 腾讯文档网页版。",
-    "onlyoffice-desktopeditors": "ONLYOFFICE 原生桌面端硬依赖 X11；推荐使用内置 LibreOffice，或在商店使用 Google Workspace / Microsoft 365 / 腾讯文档网页版。",
-    "vlc": "VLC 3 的 Qt 界面硬依赖 X11；推荐使用内置「视频（Celluloid）」或命令行 ffmpeg。",
-    "krita": "Debian ARM64 下 Krita 5 硬依赖 X11；推荐使用商店中的 GIMP、Inkscape 或 Canva / Figma。",
+    "onlyoffice": "ONLYOFFICE 原生桌面端硬依赖 X11；推荐使用 sudo apt-get install -y libreoffice libreoffice-gtk3，或在浏览器使用 Google Workspace / Microsoft 365 / 腾讯文档网页版。",
+    "onlyoffice-desktopeditors": "ONLYOFFICE 原生桌面端硬依赖 X11；推荐使用 sudo apt-get install -y libreoffice libreoffice-gtk3，或在浏览器使用 Google Workspace / Microsoft 365 / 腾讯文档网页版。",
+    "vlc": "VLC 3 的 Qt 界面硬依赖 X11；推荐安装 mpv（sudo apt-get install -y mpv）或使用命令行 ffmpeg。",
+    "krita": "Debian ARM64 下 Krita 5 硬依赖 X11；推荐安装 GIMP / Inkscape（sudo apt-get install -y gimp inkscape）或使用 Canva / Figma 网页版。",
     "wechat": "微信 Linux 原生客户端硬依赖 X11，无法在纯 Wayland 下运行。",
     "weixin": "微信 Linux 原生客户端硬依赖 X11，无法在纯 Wayland 下运行。",
     "com.tencent.wechat": "微信 Linux 原生客户端硬依赖 X11，无法在纯 Wayland 下运行。",
-    "dingtalk": "钉钉 Linux 原生客户端依赖 X11；建议使用钉钉网页版，或商店中的飞书 / Slack。",
-    "com.alibabainc.dingtalk": "钉钉 Linux 原生客户端依赖 X11；建议使用钉钉网页版，或商店中的飞书 / Slack。",
-    "idea": "IntelliJ IDEA 默认基于 Java Swing X11；推荐使用商店中的 VS Code。",
-    "intellij-idea": "IntelliJ IDEA 默认基于 Java Swing X11；推荐使用商店中的 VS Code。",
-    "pycharm": "PyCharm 默认基于 Java Swing X11；推荐使用商店中的 VS Code、marimo 或 JupyterLab。",
-    "webstorm": "WebStorm 默认基于 Java Swing X11；推荐使用商店中的 VS Code。",
-    "goland": "GoLand 默认基于 Java Swing X11；推荐使用商店中的 VS Code。",
-    "clion": "CLion 默认基于 Java Swing X11；推荐使用商店中的 VS Code。",
-    "android-studio": "Android Studio 默认基于 Java Swing X11；推荐使用商店中的 VS Code。",
-    "bruno": "Bruno 桌面窗口在纯 Wayland 下无法正常映射；推荐使用商店中的 Hoppscotch。",
-    "rstudio": "RStudio 默认 Qt/X11 配置不兼容纯 Wayland；推荐使用商店中的 marimo 或 JupyterLab。",
-    "wps-office": "WPS Linux 仅提供 X11/x86_64 构建；推荐使用内置 LibreOffice 或腾讯文档 / Google Workspace / Microsoft 365 网页版。",
-    "xmind": "Xmind 原生桌面端依赖 X11；推荐使用商店中的 Miro、Excalidraw 或 Notion。",
+    "dingtalk": "钉钉 Linux 原生客户端依赖 X11；建议使用钉钉网页版，或飞书 / Slack 网页版。",
+    "com.alibabainc.dingtalk": "钉钉 Linux 原生客户端依赖 X11；建议使用钉钉网页版，或飞书 / Slack 网页版。",
+    "idea": "IntelliJ IDEA 默认基于 Java Swing X11；推荐安装 Wayland 原生编辑器（如 VS Code .deb）或终端开发工具。",
+    "intellij-idea": "IntelliJ IDEA 默认基于 Java Swing X11；推荐安装 Wayland 原生编辑器（如 VS Code .deb）或终端开发工具。",
+    "pycharm": "PyCharm 默认基于 Java Swing X11；推荐安装 VS Code .deb，或通过 uv 安装 marimo / JupyterLab。",
+    "webstorm": "WebStorm 默认基于 Java Swing X11；推荐安装 Wayland 原生编辑器（如 VS Code .deb）。",
+    "goland": "GoLand 默认基于 Java Swing X11；推荐安装 Wayland 原生编辑器（如 VS Code .deb）。",
+    "clion": "CLion 默认基于 Java Swing X11；推荐安装 Wayland 原生编辑器（如 VS Code .deb）。",
+    "android-studio": "Android Studio 默认基于 Java Swing X11；推荐安装 Wayland 原生编辑器（如 VS Code .deb）。",
+    "bruno": "Bruno 桌面窗口在纯 Wayland 下无法正常映射；推荐使用 Hoppscotch 网页版或 curl/httpie。",
+    "rstudio": "RStudio 默认 Qt/X11 配置不兼容纯 Wayland；推荐通过 uv 安装 marimo 或 JupyterLab。",
+    "wps-office": "WPS Linux 仅提供 X11/x86_64 构建；推荐使用 sudo apt-get install -y libreoffice libreoffice-gtk3，或腾讯文档 / Google Workspace / Microsoft 365 网页版。",
+    "xmind": "Xmind 原生桌面端依赖 X11；推荐使用 Miro、Excalidraw 或 Notion 网页版。",
 }
+
+QT_WAYLAND_MISSING_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r'Could not find the Qt platform plugin ["\']wayland["\']', re.IGNORECASE),
+    re.compile(r'Could not load the Qt platform plugin ["\']wayland["\']', re.IGNORECASE),
+    re.compile(r'qt\.qpa\.plugin:.*["\']wayland["\']', re.IGNORECASE),
+)
 
 X11_FAILURE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"GHOST:.*failed to initialize display.*X11", re.IGNORECASE),
     re.compile(r"QXcbConnection:\s*Could not connect to display", re.IGNORECASE),
     re.compile(r"qt\.qpa\.xcb:\s*could not connect to display", re.IGNORECASE),
+    re.compile(r'Could not find the Qt platform plugin ["\']wayland["\']', re.IGNORECASE),
     re.compile(r'Could not load the Qt platform plugin ["\']wayland["\']', re.IGNORECASE),
     re.compile(r"Available platform plugins are:\s*(?!.*wayland).*xcb", re.IGNORECASE),
     re.compile(r"no suitable interface module", re.IGNORECASE),
@@ -1530,17 +1213,42 @@ def diagnose_wayland_incompatibility(
     exit_code: int | None = None,
     title: str | None = None,
 ) -> dict | None:
-    """Inspect startup stderr/stdout for X11-only / Wayland-incompatible signatures."""
+    """Inspect startup stderr/stdout for missing Qt Wayland plugin or X11-only signatures."""
     text = (log_text or "").strip()
+    qt_missing_lines: list[str] = []
     matched_lines: list[str] = []
     if text:
         for line in text.splitlines():
+            if any(pat.search(line) for pat in QT_WAYLAND_MISSING_PATTERNS):
+                qt_missing_lines.append(line.strip())
             for pat in X11_FAILURE_PATTERNS:
                 if pat.search(line):
                     matched_lines.append(line.strip())
                     break
 
     known = check_known_x11_warning(app_id, title=title)
+    if qt_missing_lines:
+        display_title = (title or (known["title"] if known else app_id) or app_id).strip()
+        reason = "缺少 Qt Wayland 平台插件（qt6-wayland / qtwayland5）；Hi0 采用纯 Wayland 桌面环境，未启用 XWayland。"
+        suggestion = (
+            "请先安装 Qt Wayland 插件：sudo apt-get update && sudo apt-get install -y qt6-wayland"
+            "（Qt5 应用请安装 sudo apt-get install -y qtwayland5），然后重新启动应用。"
+        )
+        snippet = "\n".join(qt_missing_lines[-6:])
+        return {
+            "incompatible": True,
+            "code": "WAYLAND_INCOMPATIBLE",
+            "missingDependency": "qt6-wayland",
+            "app": app_id,
+            "title": display_title,
+            "reason": reason,
+            "suggestion": suggestion,
+            "error": f"「{display_title}」缺少 Qt Wayland 平台插件。请运行 `sudo apt-get install -y qt6-wayland`（Qt5 应用运行 `sudo apt-get install -y qtwayland5`）后重试。",
+            "logSnippet": snippet[-360:],
+            "exitCode": exit_code,
+            "detectedAt": round(time.time(), 3),
+        }
+
     if not matched_lines and not (known and exit_code is not None and exit_code != 0):
         return None
 
@@ -1549,7 +1257,7 @@ def diagnose_wayland_incompatibility(
     suggestion = (
         known["suggestion"]
         if known
-        else "建议优先使用该服务的网页版（在商店或浏览器直接打开）、Hi0 应用商店中已验证的原生替代品，或通过终端以无头命令行方式运行。"
+        else "建议优先使用该服务的网页版（通过浏览器直接打开）、安装支持纯 Wayland 的原生 Linux 替代品（sudo apt-get install），或通过终端以无头命令行方式运行。"
     )
     snippet = "\n".join(matched_lines[-6:]) if matched_lines else text[-320:]
     return {
@@ -1670,77 +1378,6 @@ def _probe_or_watch_launch(
     return None
 
 
-def launch_local_service_app(entry: dict, extra_args: list[str] | None = None) -> dict:
-    """Start an on-demand 127.0.0.1 local web service (e.g. marimo / JupyterLab) for Host Browser DevPortProxy."""
-    app_id = str(entry.get("id") or "local-app")
-    svc = entry.get("localService") or {}
-    port = int(svc.get("port") or 0)
-    url = str(svc.get("url") or f"http://127.0.0.1:{port}")
-    cmd = [str(x) for x in (svc.get("cmd") or []) if str(x).strip()]
-    raw_cwd = str(svc.get("cwd") or "").strip()
-    cwd = WORKSPACE_DIR if (not raw_cwd or raw_cwd == "/workspace") else raw_cwd
-    if port < 1024 or port > 65535 or not cmd:
-        return {"ok": False, "error": f"Invalid localService configuration for {app_id}"}
-
-    svc_key = f"svc:{app_id}"
-    already_running = _is_loopback_port_open(port)
-    pid: int | None = None
-    with PROC_LOCK:
-        existing_svc = PROCESSES.get(svc_key)
-        if existing_svc is not None and existing_svc.poll() is None:
-            pid = existing_svc.pid
-
-    if not already_running:
-        env = _gui_env()
-        extra_env = entry.get("waylandEnv")
-        if isinstance(extra_env, dict):
-            for k, v in extra_env.items():
-                if isinstance(k, str) and isinstance(v, str):
-                    env[k] = v
-        _apply_gpu_env(env)
-        os.makedirs(cwd, exist_ok=True)
-        log_path = os.path.join(LOG_DIR, f"hi0-svc-{app_id}.log")
-        log_file = open(log_path, "ab")
-        try:
-            svc_proc = subprocess.Popen(
-                cmd,
-                cwd=cwd,
-                env=env,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-        finally:
-            log_file.close()
-        pid = svc_proc.pid
-        with PROC_LOCK:
-            PROCESSES[svc_key] = svc_proc
-
-        deadline = time.time() + 18.0
-        ready = False
-        while time.time() < deadline:
-            if svc_proc.poll() is not None:
-                return {"ok": False, "error": f"Local service {app_id} exited prematurely (code {svc_proc.returncode})"}
-            if _is_loopback_port_open(port):
-                ready = True
-                break
-            time.sleep(0.25)
-        if not ready:
-            return {"ok": False, "error": f"Local service {app_id} did not bind 127.0.0.1:{port} in time"}
-
-    target_url = url
-    if extra_args and extra_args[0].startswith(("http://127.0.0.1:", "/")):
-        target_url = extra_args[0] if extra_args[0].startswith("http://") else f"{url.rstrip('/')}{extra_args[0]}"
-    return {
-        "ok": True,
-        "app": app_id,
-        "pid": pid,
-        "port": port,
-        "openedUrl": target_url,
-        "alreadyRunning": already_running,
-    }
-
-
 def launch_app(app: str, args: list[str] | None = None) -> dict:
     _, by_id = _resolve_all_apps()
     clean_args = [str(a).strip() for a in (args or []) if isinstance(a, str) and str(a).strip()]
@@ -1750,18 +1387,11 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
         if direct is not None:
             return direct
         return {"ok": False, "error": f"Unknown app: {app}"}
-    if entry.get("kind") == "cli":
-        bin_name = str(entry.get("bin") or app)
-        return {"ok": False, "error": f"{app} is a CLI tool; run '{bin_name}' inside Terminal"}
 
     reap_retired_procs()
 
     if not is_entry_installed(entry):
         return {"ok": False, "error": f"App {app} is not installed yet"}
-
-    if isinstance(entry.get("localService"), dict):
-        ensure_workspace_subdirs()
-        return launch_local_service_app(entry, clean_args)
 
     existing_proc: subprocess.Popen | None = None
     with PROC_LOCK:
@@ -1776,12 +1406,6 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
         ensure_workspace_subdirs()
         cmd = build_app_cmd(app, clean_args, entry=entry)
         env = _gui_env()
-        for hint_key in ("waylandHints", "waylandEnv"):
-            hints = entry.get(hint_key)
-            if isinstance(hints, dict):
-                for k, v in hints.items():
-                    if isinstance(k, str) and isinstance(v, str) and k != "GTK_THEME":
-                        env[k] = v
         _apply_gpu_env(env)
         log_file = open(os.path.join(LOG_DIR, f"hi0-{app}.log"), "ab")
         try:
@@ -1814,12 +1438,6 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
 
     cmd = build_app_cmd(app, clean_args or None, entry=entry)
     env = _gui_env()
-    for hint_key in ("waylandHints", "waylandEnv"):
-        hints = entry.get(hint_key)
-        if isinstance(hints, dict):
-            for k, v in hints.items():
-                if isinstance(k, str) and isinstance(v, str) and k != "GTK_THEME":
-                    env[k] = v
     _apply_gpu_env(env)
     launch_cwd = entry.get("cwd") if isinstance(entry.get("cwd"), str) and os.path.isdir(entry["cwd"]) else None
     log_path = os.path.join(LOG_DIR, f"hi0-{app}.log")
@@ -1842,7 +1460,7 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
         if old is not None and old is not proc:
             RETIRED_PROCS.append(old)
         PROCESSES[app] = proc
-    is_verified_builtin = bool(entry.get("preinstalled")) or entry.get("kind") in ("builtin", "catalog")
+    is_verified_builtin = bool(entry.get("preinstalled")) or entry.get("kind") == "builtin"
     early_err = _probe_or_watch_launch(
         app,
         proc,
@@ -1856,396 +1474,17 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
     return {"ok": True, "app": app, "pid": proc.pid, "alreadyRunning": False}
 
 
-def _record_installed_pkg(pkg: str) -> None:
-    manifest = load_apps_manifest()
-    pkgs = list(manifest.get("installedPackages") or [])
-    if pkg not in pkgs:
-        pkgs.append(pkg)
-        manifest["installedPackages"] = pkgs
-        save_apps_manifest(manifest)
-
-
-def _download_artifact(url: str, dst_path: str, expected_sha256: str | None = None) -> str:
-    """Download an official https artifact and optionally verify its SHA-256 digest."""
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme != "https" or not parsed.netloc:
-        raise ValueError(f"Artifact URL must use HTTPS: {url}")
-    req = urllib.request.Request(url, headers={"User-Agent": "hi0-computer-installer/2.2"})
-    h = hashlib.sha256()
-    tmp_path = f"{dst_path}.part.{os.getpid()}"
-    try:
-        with urllib.request.urlopen(req, timeout=240) as resp, open(tmp_path, "wb") as out:
-            while True:
-                chunk = resp.read(256 * 1024)
-                if not chunk:
-                    break
-                out.write(chunk)
-                h.update(chunk)
-        digest = h.hexdigest()
-        if expected_sha256 and digest.lower() != expected_sha256.strip().lower():
-            raise ValueError(f"SHA-256 mismatch: expected {expected_sha256}, got {digest}")
-        os.replace(tmp_path, dst_path)
-        return digest
-    except Exception:
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except OSError:
-            pass
-        raise
-
-
-def _extract_tarball_static(archive_path: str, app_id: str) -> str:
-    """Statically extract a .tar.gz/.tar.xz/.tar.bz2 into /opt/hi0-apps/opt/<app_id> and link /opt/<app_id>."""
-    if not re.match(r"^[a-z0-9][a-z0-9._-]{0,63}$", app_id):
-        raise ValueError(f"Invalid tarball appId: {app_id}")
-    opt_store = "/opt/hi0-apps/opt"
-    os.makedirs(opt_store, exist_ok=True)
-    target_dir = os.path.join(opt_store, app_id)
-    staging_dir = f"{target_dir}.staging.{os.getpid()}"
-    shutil.rmtree(staging_dir, ignore_errors=True)
-    os.makedirs(staging_dir, exist_ok=True)
-    try:
-        real_staging = os.path.realpath(staging_dir)
-        with tarfile.open(archive_path, "r:*") as tf:
-            for member in tf.getmembers():
-                dest = os.path.realpath(os.path.join(real_staging, member.name))
-                if not dest.startswith(real_staging + os.sep) and dest != real_staging:
-                    raise ValueError(f"Unsafe tarball member path: {member.name}")
-                if member.issym() or member.islnk():
-                    link_base = os.path.dirname(dest) if member.issym() else real_staging
-                    link_target = os.path.realpath(os.path.join(link_base, member.linkname))
-                    if not link_target.startswith(real_staging + os.sep) and link_target != real_staging:
-                        raise ValueError(f"Unsafe tarball link target: {member.name} -> {member.linkname}")
-                elif member.isdev() or member.isfifo():
-                    raise ValueError(f"Unsupported special tarball member: {member.name}")
-            try:
-                tf.extractall(staging_dir, filter="data")
-            except TypeError:
-                tf.extractall(staging_dir)
-        entries = [e for e in os.listdir(staging_dir) if not e.startswith(".")]
-        src_root = staging_dir
-        if len(entries) == 1 and os.path.isdir(os.path.join(staging_dir, entries[0])):
-            src_root = os.path.join(staging_dir, entries[0])
-        shutil.rmtree(target_dir, ignore_errors=True)
-        shutil.move(src_root, target_dir)
-        shutil.rmtree(staging_dir, ignore_errors=True)
-    except Exception:
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        raise
-
-    opt_link = f"/opt/{app_id}"
-    if os.geteuid() == 0:
-        try:
-            if os.path.islink(opt_link) or not os.path.exists(opt_link):
-                subprocess.run(
-                    ["/usr/local/sbin/hi0-install-app", "--link-opt", app_id],
-                    capture_output=True,
-                    timeout=10,
-                )
-        except Exception:
-            pass
-    if not os.path.exists(opt_link):
-        try:
-            os.symlink(target_dir, opt_link)
-        except OSError:
-            pass
-    return target_dir
-
-
-def install_apt_packages(packages: list[str]) -> dict:
-    """Install one or more validated APT packages (requires Host Hub root exec; zero in-container sudo)."""
-    clean_pkgs: list[str] = []
-    seen: set[str] = set()
-    for raw in packages:
-        pkg = str(raw or "").strip()
-        if not pkg:
-            continue
-        if not PKG_NAME_RE.match(pkg):
-            return {"ok": False, "error": f"Invalid Debian package name: {pkg}", "status": 400}
-        if pkg not in seen:
-            seen.add(pkg)
-            clean_pkgs.append(pkg)
-    if not clean_pkgs:
-        return {"ok": False, "error": "At least one package name is required", "status": 400}
-
-    with INSTALL_LOCK:
-        missing = [p for p in clean_pkgs if not _is_dpkg_installed(p)]
-        if not missing:
-            for p in clean_pkgs:
-                _record_installed_pkg(p)
-            return {
-                "ok": True,
-                "packages": clean_pkgs,
-                "installed": [],
-                "alreadyInstalled": True,
-            }
-        helper_cmd = ["/usr/local/sbin/hi0-install-app", *missing]
-        if os.geteuid() != 0:
-            return _host_root_exec_required("APT package install", helper_cmd)
-        res = subprocess.run(
-            helper_cmd,
-            capture_output=True,
-            text=True,
-            timeout=max(240, min(600, 60 * len(missing))),
-        )
-        if res.returncode != 0:
-            return {
-                "ok": False,
-                "error": f"Install failed ({res.returncode}): {res.stderr[-500:]}",
-                "status": 500,
-            }
-        for p in clean_pkgs:
-            _record_installed_pkg(p)
-        warnings = [w for p in clean_pkgs if (w := check_known_x11_warning(p)) is not None]
-        out: dict = {
-            "ok": True,
-            "packages": clean_pkgs,
-            "installed": missing,
-            "alreadyInstalled": False,
-        }
-        if warnings:
-            out["compatibilityWarning"] = warnings[0]
-            out["compatibilityWarnings"] = warnings
-        return out
-
-
-def install_app(
-    app: str,
-    pkg: str | None = None,
-    extra_packages: list[str] | None = None,
-    kind: str | None = None,
-    artifact_url: str | None = None,
-    artifact_sha256: str | None = None,
-) -> dict:
-    _, by_id = _resolve_all_apps()
-    meta = by_id.get(app)
-    if meta and meta.get("preinstalled"):
-        return {"ok": False, "error": f"App {app} is already preinstalled", "status": 400}
-
-    resolved_kind = (
-        kind
-        or (str(meta.get("installKind") or meta.get("kind") or "") if meta else "")
-    ).strip().lower()
-    if resolved_kind == "webapp" or (meta and meta.get("kind") == "webapp"):
-        return {"ok": True, "app": app, "alreadyInstalled": True}
-
-    import platform as _platform
-
-    def _current_guest_arch() -> str:
-        m = _platform.machine().lower()
-        if m in ("aarch64", "arm64"):
-            return "arm64"
-        if m in ("x86_64", "amd64"):
-            return "amd64"
-        return "arm64"
-
-    guest_arch = _current_guest_arch()
-    meta_urls = meta.get("artifactUrls") if isinstance(meta, dict) else None
-    meta_shas = meta.get("artifactSha256ByArch") if isinstance(meta, dict) else None
-    meta_url = (
-        str(meta_urls.get(guest_arch))
-        if isinstance(meta_urls, dict) and meta_urls.get(guest_arch)
-        else (str(meta.get("artifactUrl")) if meta and meta.get("artifactUrl") else "")
-    )
-    meta_sha = (
-        str(meta_shas.get(guest_arch))
-        if isinstance(meta_shas, dict) and meta_shas.get(guest_arch)
-        else (
-            str(meta.get("artifactSha256"))
-            if guest_arch == "arm64" and meta and meta.get("artifactSha256")
-            else ""
-        )
-    )
-    url_to_dl = (artifact_url or meta_url).strip()
-    sha_expected = (artifact_sha256 or meta_sha).strip() or None
-
-    if resolved_kind == "deb-url" or (url_to_dl and url_to_dl.lower().endswith(".deb")):
-        if not url_to_dl:
-            return {"ok": False, "error": f"Missing artifactUrl for deb-url app {app}", "status": 400}
-        with INSTALL_LOCK:
-            if meta is not None and is_entry_installed(meta):
-                return {"ok": True, "app": app, "alreadyInstalled": True}
-            helper_cmd = ["/usr/local/sbin/hi0-install-app", "--deb-url", url_to_dl]
-            if sha_expected:
-                helper_cmd.extend(["--sha256", sha_expected])
-            if app:
-                helper_cmd.extend(["--app", app])
-            if os.geteuid() != 0:
-                return _host_root_exec_required("Debian URL app install", helper_cmd)
-            dl_path = f"/tmp/hi0-store-{re.sub(r'[^a-zA-Z0-9._-]+', '_', app)}.deb"
-            try:
-                digest = _download_artifact(url_to_dl, dl_path, sha_expected)
-            except Exception as err:
-                return {"ok": False, "error": f"Download failed: {err}", "status": 502}
-            try:
-                res = subprocess.run(
-                    ["/usr/local/sbin/hi0-install-app", dl_path],
-                    capture_output=True,
-                    text=True,
-                    timeout=360,
-                )
-            finally:
-                try:
-                    os.remove(dl_path)
-                except OSError:
-                    pass
-            if res.returncode != 0:
-                return {
-                    "ok": False,
-                    "error": f"Install failed ({res.returncode}): {res.stderr[-500:]}",
-                    "status": 500,
-                }
-            if app == "siyuan":
-                _patch_siyuan_native_frame()
-                _sync_siyuan_config(CURRENT_THEME == "dark")
-            return {"ok": True, "app": app, "sha256": digest, "alreadyInstalled": False}
-
-    if meta and meta.get("pipPackage"):
-        pip_pkg = str(meta.get("pipPackage")).strip()
-        with INSTALL_LOCK:
-            if is_entry_installed(meta):
-                return {"ok": True, "app": app, "alreadyInstalled": True}
-            env = _gui_env()
-            env["PYTHONUSERBASE"] = "/opt/hi0-apps/user/py-tools"
-            os.makedirs("/opt/hi0-apps/user/py-tools", exist_ok=True)
-            os.makedirs("/opt/hi0-apps/user/bin", exist_ok=True)
-            res = subprocess.run(
-                ["pip3", "install", "-q", "--break-system-packages", "--user", pip_pkg],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=300,
-            )
-            if res.returncode != 0:
-                return {
-                    "ok": False,
-                    "error": f"pip install failed ({res.returncode}): {(res.stderr or res.stdout)[-500:]}",
-                    "status": 500,
-                }
-            bin_name = str(meta.get("bin") or app)
-            src_bin = f"/opt/hi0-apps/user/py-tools/bin/{bin_name}"
-            dst_bin = f"/opt/hi0-apps/user/bin/{bin_name}"
-            if os.path.isfile(src_bin):
-                try:
-                    if os.path.lexists(dst_bin):
-                        os.unlink(dst_bin)
-                    os.symlink(src_bin, dst_bin)
-                except OSError:
-                    pass
-            return {"ok": True, "app": app, "alreadyInstalled": False}
-
-    if resolved_kind == "tarball":
-        if not url_to_dl:
-            return {"ok": False, "error": f"Missing artifactUrl for tarball app {app}", "status": 400}
-        with INSTALL_LOCK:
-            if meta is not None and is_entry_installed(meta):
-                return {"ok": True, "app": app, "alreadyInstalled": True}
-            helper_cmd = ["/usr/local/sbin/hi0-install-app", "--tarball-url", url_to_dl, "--app", app]
-            if sha_expected:
-                helper_cmd.extend(["--sha256", sha_expected])
-            if os.geteuid() != 0:
-                return _host_root_exec_required("Tarball app install", helper_cmd)
-            ext = ".tar.xz" if ".tar.xz" in url_to_dl.lower() else (".tar.bz2" if ".tar.bz2" in url_to_dl.lower() else ".tar.gz")
-            dl_path = f"/tmp/hi0-store-{re.sub(r'[^a-zA-Z0-9._-]+', '_', app)}{ext}"
-            try:
-                digest = _download_artifact(url_to_dl, dl_path, sha_expected)
-                extracted_dir = _extract_tarball_static(dl_path, app)
-            except Exception as err:
-                return {"ok": False, "error": f"Tarball install failed: {err}", "status": 500}
-            finally:
-                try:
-                    os.remove(dl_path)
-                except OSError:
-                    pass
-            return {"ok": True, "app": app, "dir": extracted_dir, "sha256": digest, "alreadyInstalled": False}
-
-    target_pkg = (pkg or (str(meta.get("pkg")) if meta and meta.get("pkg") else app)).strip()
-    is_local_deb = target_pkg.lower().endswith(".deb")
-    if is_local_deb:
-        if not os.path.isfile(target_pkg) or not _is_under_roots(target_pkg, ALLOWED_LOCAL_DEB_ROOTS):
-            return {
-                "ok": False,
-                "error": f"Invalid or disallowed local .deb path: {target_pkg}",
-                "status": 400,
-            }
-        abs_deb = os.path.realpath(target_pkg)
-        helper_cmd = ["/usr/local/sbin/hi0-install-app", abs_deb]
-        if os.geteuid() != 0:
-            return _host_root_exec_required("Local .deb install", helper_cmd)
-        with INSTALL_LOCK:
-            res = subprocess.run(
-                helper_cmd,
-                capture_output=True,
-                text=True,
-                timeout=240,
-            )
-            if res.returncode != 0:
-                return {
-                    "ok": False,
-                    "error": f"Install failed ({res.returncode}): {res.stderr[-500:]}",
-                    "status": 500,
-                }
-            out: dict = {"ok": True, "app": app, "deb": os.path.basename(abs_deb), "alreadyInstalled": False}
-            warn = check_known_x11_warning(app) or check_known_x11_warning(os.path.basename(abs_deb))
-            if warn:
-                out["compatibilityWarning"] = warn
-            return out
-
-    if not PKG_NAME_RE.match(target_pkg):
-        return {"ok": False, "error": f"Invalid Debian package name: {target_pkg}", "status": 400}
-
-    extras: list[str] = []
-    raw_extras = extra_packages if extra_packages is not None else (meta.get("extraPackages") if meta else [])
-    for ep in raw_extras or []:
-        clean_ep = str(ep).strip()
-        if clean_ep and PKG_NAME_RE.match(clean_ep) and clean_ep != target_pkg and clean_ep not in extras:
-            extras.append(clean_ep)
-
-    with INSTALL_LOCK:
-        already = (meta is not None and is_entry_installed(meta)) or _is_dpkg_installed(target_pkg)
-        missing_pkgs = [p for p in [target_pkg, *extras] if not _is_dpkg_installed(p)]
-        if already and not missing_pkgs:
-            _record_installed_pkg(target_pkg)
-            return {"ok": True, "app": app, "pkg": target_pkg, "alreadyInstalled": True}
-        targets = missing_pkgs or [target_pkg]
-        if os.geteuid() != 0:
-            return _host_root_exec_required("APT app install", ["/usr/local/sbin/hi0-install-app", *targets])
-        for install_target in targets:
-            res = subprocess.run(
-                ["/usr/local/sbin/hi0-install-app", install_target],
-                capture_output=True,
-                text=True,
-                timeout=360,
-            )
-            if res.returncode != 0:
-                return {
-                    "ok": False,
-                    "error": f"Install failed for {install_target} ({res.returncode}): {res.stderr[-500:]}",
-                    "status": 500,
-                }
-            _record_installed_pkg(install_target)
-        out: dict = {"ok": True, "app": app, "pkg": target_pkg, "extraPackages": extras, "alreadyInstalled": False}
-        warn = check_known_x11_warning(target_pkg) or check_known_x11_warning(app)
-        if warn:
-            out["compatibilityWarning"] = warn
-        return out
-
-
 def uninstall_app(app_id: str) -> dict:
-    """Safely uninstall a Store app (privileged removals require Host Hub root exec; zero in-container sudo)."""
+    """Safely remove a user-installed app under /opt/hi0-apps/user via hi0_app.remove_user_app."""
     clean_id = (app_id or "").strip()
-    if not clean_id:
-        return {"ok": False, "error": "Missing app id", "status": 400}
-    entries, by_id = _resolve_all_apps()
-    meta = by_id.get(clean_id)
-    if not meta:
-        return {"ok": False, "error": f"Unknown app: {clean_id}", "status": 404}
-    if meta.get("preinstalled"):
+    if not clean_id or not SAFE_SLUG_RE.match(clean_id):
+        return {"ok": False, "error": f"Invalid app id: {app_id}", "status": 400}
+    if any(str(b.get("id")) == clean_id for b in BUILTIN_APPS):
         return {"ok": False, "error": f"Built-in app {clean_id} cannot be uninstalled", "status": 400}
 
+    import hi0_app
+
     with INSTALL_LOCK:
-        # Stop running process if tracked
         with PROC_LOCK:
             proc = PROCESSES.pop(clean_id, None)
         if proc is not None and proc.poll() is None:
@@ -2255,55 +1494,9 @@ def uninstall_app(app_id: str) -> dict:
             except Exception:
                 pass
 
-        # Remove tarball directory if present under /opt/hi0-apps/opt/<id>
-        if meta.get("installKind") == "tarball" or meta.get("kind") == "tarball" or os.path.isdir(f"/opt/hi0-apps/opt/{clean_id}"):
-            helper_cmd = ["/usr/local/sbin/hi0-uninstall-app", "tarball", clean_id]
-            if os.geteuid() != 0:
-                return _host_root_exec_required("Tarball app uninstall", helper_cmd)
-            if os.path.exists("/usr/local/sbin/hi0-uninstall-app"):
-                subprocess.run(helper_cmd, capture_output=True, timeout=60)
-            else:
-                shutil.rmtree(f"/opt/hi0-apps/opt/{clean_id}", ignore_errors=True)
-        elif meta.get("pipPackage"):
-            pip_pkg = str(meta.get("pipPackage")).strip()
-            env = _gui_env()
-            env["PYTHONUSERBASE"] = "/opt/hi0-apps/user/py-tools"
-            subprocess.run(
-                ["pip3", "uninstall", "-y", "--break-system-packages", pip_pkg],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            bin_name = str(meta.get("bin") or clean_id)
-            dst_bin = f"/opt/hi0-apps/user/bin/{bin_name}"
-            if os.path.lexists(dst_bin):
-                try:
-                    os.unlink(dst_bin)
-                except OSError:
-                    pass
-        else:
-            target_pkg = str(meta.get("pkg") or "").strip()
-            if target_pkg and PKG_NAME_RE.match(target_pkg):
-                # Shared package reference check across other installed entries
-                referenced_elsewhere = any(
-                    other.get("id") != clean_id
-                    and is_entry_installed(other)
-                    and (
-                        other.get("pkg") == target_pkg
-                        or target_pkg in (other.get("extraPackages") or [])
-                    )
-                    for other in entries
-                )
-                if not referenced_elsewhere:
-                    helper_cmd = ["/usr/local/sbin/hi0-uninstall-app", "apt", target_pkg]
-                    if os.geteuid() != 0:
-                        return _host_root_exec_required("APT app uninstall", helper_cmd)
-                    if os.path.exists("/usr/local/sbin/hi0-uninstall-app"):
-                        subprocess.run(helper_cmd, capture_output=True, timeout=120)
-                    manifest = load_apps_manifest()
-                    manifest["installedPackages"] = [p for p in manifest["installedPackages"] if p != target_pkg]
-                    save_apps_manifest(manifest)
+        res = hi0_app.remove_user_app(clean_id, root=USER_APPS_DIR)
+        if not res.get("ok"):
+            return {"ok": False, "error": str(res.get("error") or f"Unable to remove app: {clean_id}"), "status": 404}
 
         # Clear ONLY app-specific cache under ~/.cache/<clean_id>, NEVER /workspace or user data
         cache_dir = os.path.join("/home/guiuser/.cache", clean_id)
@@ -2311,7 +1504,12 @@ def uninstall_app(app_id: str) -> dict:
             shutil.rmtree(cache_dir, ignore_errors=True)
 
     payload = status_payload()
-    return {"ok": True, "uninstalled": clean_id, "apps": payload["apps"]}
+    return {
+        "ok": True,
+        "uninstalled": clean_id,
+        "removed": res.get("removed", []),
+        "apps": payload["apps"],
+    }
 
 
 def _resolve_guiuser_uid() -> int:
@@ -2733,12 +1931,20 @@ def manage_python_packages(action: str, packages: list[str]) -> dict:
     uv_bin = shutil.which("uv")
     pip_bin = shutil.which("pip3") or shutil.which("pip")
     venv_dir = "/home/guiuser/.local/share/hi0-venv"
+    venv_py = os.path.join(venv_dir, "bin", "python3")
     venv_pip = os.path.join(venv_dir, "bin", "pip")
+    is_root = os.geteuid() == 0
 
     cmd: list[str]
     if action == "install":
         if uv_bin:
-            cmd = [uv_bin, "pip", "install", "--system", "--break-system-packages", *clean_specs]
+            if is_root:
+                cmd = [uv_bin, "pip", "install", "--system", "--break-system-packages", *clean_specs]
+            else:
+                if not os.path.isfile(venv_py):
+                    os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
+                    subprocess.run([uv_bin, "venv", venv_dir], capture_output=True, text=True, timeout=30.0)
+                cmd = [uv_bin, "pip", "install", "--python", venv_py, *clean_specs]
         elif pip_bin:
             cmd = [pip_bin, "install", "--break-system-packages", *clean_specs]
         else:
@@ -2750,7 +1956,12 @@ def manage_python_packages(action: str, packages: list[str]) -> dict:
             cmd = [venv_pip, "install", *clean_specs]
     elif action == "uninstall":
         if uv_bin:
-            cmd = [uv_bin, "pip", "uninstall", "--system", "--break-system-packages", *clean_specs]
+            if is_root:
+                cmd = [uv_bin, "pip", "uninstall", "--system", "--break-system-packages", *clean_specs]
+            elif os.path.isfile(venv_py):
+                cmd = [uv_bin, "pip", "uninstall", "--python", venv_py, *clean_specs]
+            else:
+                return {"ok": False, "error": "No user Python venv found to uninstall from"}
         elif pip_bin:
             cmd = [pip_bin, "uninstall", "-y", "--break-system-packages", *clean_specs]
         elif os.path.isfile(venv_pip):
@@ -2794,7 +2005,7 @@ def status_payload() -> dict:
         item: dict = {
             "id": app_id,
             "title": str(meta.get("title") or app_id),
-            "kind": str(meta.get("kind") or "catalog"),
+            "kind": str(meta.get("kind") or "desktop"),
             "category": str(meta.get("category") or "other"),
             "description": str(meta.get("description") or ""),
             "installed": is_entry_installed(meta),
@@ -2807,8 +2018,6 @@ def status_payload() -> dict:
             item["url"] = str(meta["url"])
         if isinstance(meta.get("wmAppIds"), list) and meta["wmAppIds"]:
             item["wmAppIds"] = [str(w) for w in meta["wmAppIds"] if isinstance(w, str) and w]
-        if isinstance(meta.get("installedSizeMB"), (int, float)):
-            item["installedSizeMB"] = int(meta["installedSizeMB"])
         apps.append(item)
 
     fw = read_firewall_status()
@@ -3008,6 +2217,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/health":
             self._send_json(200, status_payload())
             return
+        if path == "/apps":
+            self._send_json(200, {"ok": True, "apps": status_payload()["apps"]})
+            return
+        if path == "/firewall/status":
+            self._send_json(200, {"ok": True, **read_firewall_status()})
+            return
         if path == "/launch/issues":
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             req_app = (qs.get("app") or [""])[0].strip() or None
@@ -3016,12 +2231,6 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/env":
             try:
                 self._send_json(200, inspect_environment())
-            except Exception as err:
-                self._send_json(500, {"ok": False, "error": str(err)})
-            return
-        if path == "/capabilities":
-            try:
-                self._send_json(200, inspect_capabilities())
             except Exception as err:
                 self._send_json(500, {"ok": False, "error": str(err)})
             return
@@ -3158,32 +2367,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
             return
-        if path == "/install":
-            raw_pkgs = body.get("packages")
-            if isinstance(raw_pkgs, list) and len(raw_pkgs) > 0:
-                res = install_apt_packages([str(p) for p in raw_pkgs])
-                err_status = int(res.pop("status", 500)) if not res.get("ok") else 200
-                self._send_json(200 if res.get("ok") else err_status, res)
-                return
-            app = str(body.get("app", ""))
-            pkg = body.get("pkg")
-            raw_extras = body.get("extraPackages")
-            extra_pkgs = [str(p) for p in raw_extras if isinstance(p, str)] if isinstance(raw_extras, list) else None
-            kind = str(body.get("kind")) if isinstance(body.get("kind"), str) else None
-            artifact_url = str(body.get("artifactUrl")) if isinstance(body.get("artifactUrl"), str) else None
-            artifact_sha256 = str(body.get("artifactSha256")) if isinstance(body.get("artifactSha256"), str) else None
-            res = install_app(
-                app,
-                str(pkg) if isinstance(pkg, str) else None,
-                extra_packages=extra_pkgs,
-                kind=kind,
-                artifact_url=artifact_url,
-                artifact_sha256=artifact_sha256,
-            )
-            err_status = int(res.pop("status", 500)) if not res.get("ok") else 200
-            self._send_json(200 if res.get("ok") else err_status, res)
-            return
-        if path == "/uninstall":
+        if path in ("/uninstall", "/apps/uninstall"):
             app = str(body.get("app") or body.get("id") or "")
             res = uninstall_app(app)
             err_status = int(res.pop("status", 400)) if not res.get("ok") else 200
@@ -3364,30 +2548,6 @@ class Handler(BaseHTTPRequestHandler):
                 return
             res = manage_python_packages("uninstall", pkgs)
             self._send_json(200 if res.get("ok") else 400, res)
-            return
-        if path == "/capabilities/install":
-            raw_ids = body.get("ids")
-            raw_id = body.get("id")
-            ids: list[str] = []
-            if isinstance(raw_id, str) and raw_id.strip():
-                ids.append(raw_id.strip())
-            if isinstance(raw_ids, list):
-                ids.extend(str(x).strip() for x in raw_ids if str(x).strip())
-            if not ids:
-                self._send_json(400, {"ok": False, "error": "Missing capability id or ids"})
-                return
-            res = install_capabilities(ids)
-            err_status = int(res.pop("status", 400)) if not res.get("ok") else 200
-            self._send_json(200 if res.get("ok") else err_status, res)
-            return
-        if path == "/capabilities/uninstall":
-            pack_id = str(body.get("id") or "").strip()
-            if not pack_id:
-                self._send_json(400, {"ok": False, "error": "Missing capability id"})
-                return
-            res = uninstall_capability(pack_id)
-            err_status = int(res.pop("status", 400)) if not res.get("ok") else 200
-            self._send_json(200 if res.get("ok") else err_status, res)
             return
         self._send_json(404, {"ok": False, "error": "Not found"})
 

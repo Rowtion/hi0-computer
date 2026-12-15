@@ -76,7 +76,8 @@ test('tokenizeCodeLine highlights keywords, strings, comments, and keys', () => 
   assert.ok(jsonTokens.some((t) => t.kind === 'num' && t.text === '17700'));
 });
 
-test('Text Editor app title is updated from 备忘录 to 文本编辑', () => {
-  assert.equal(formatAppTitle({ id: 'gnome-text-editor' }, 'zh-Hans'), '文本编辑');
-  assert.equal(formatAppTitle({ id: 'notes' }, 'zh-Hans'), '文本编辑');
+test('First-party app titles localize cleanly and third-party desktop apps preserve their title', () => {
+  assert.equal(formatAppTitle({ id: 'foot' }, 'zh-Hans'), '终端');
+  assert.equal(formatAppTitle({ id: 'files' }, 'zh-Hans'), '文件管理器');
+  assert.equal(formatAppTitle({ id: 'gimp', title: 'GIMP' }, 'zh-Hans'), 'GIMP');
 });

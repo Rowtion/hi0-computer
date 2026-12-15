@@ -21,13 +21,20 @@ import {
 } from './space-config.js';
 import { ensureAppleContainerKernelFromMirror } from './apple-container-installer.js';
 import {
+  DEFAULT_NETWORK_EGRESS_POLICY,
   HI0_EGRESS_FIREWALL_APPLY_PY,
   normalizeNetworkEgressPolicy,
   type NetworkEgressApplyOptions,
   type NetworkEgressApplyStatus,
   type NetworkEgressPolicy,
 } from './network-egress.js';
-import { STORE_CATALOG } from './store-registry.js';
+import {
+  buildGuestCapLockedUserExecArgs,
+  GUEST_SETPRIV_ARGS,
+  GUEST_USER_HOME,
+  GUEST_USER_NAME,
+  resolveLocalSetprivBin,
+} from './vm-exec-security.js';
 
 const LIBREOFFICE_DEFAULTS_XCD = [
   '<?xml version="1.0" encoding="UTF-8"?>',
@@ -61,8 +68,6 @@ const ENSURE_LIBREOFFICE_DEFAULTS_PY = [
   '    except OSError: pass',
 ].join('\n');
 
-const DEBIAN_PKG_NAME_RE = /^[a-z0-9][a-z0-9+.-]{0,63}$/;
-const CAPABILITY_PACK_ID_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
 const APP_ID_SAFE_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 const execFileAsync = promisify(execFile);
@@ -159,11 +164,10 @@ export interface GuestAppInfo {
   pinnedInDock?: boolean;
 }
 
-export interface InstallAppOptions {
-  extraPackages?: string[];
-  kind?: string;
-  artifactUrl?: string;
-  artifactSha256?: string;
+export interface GuestRootExecOptions {
+  timeoutMs?: number;
+  stdin?: string;
+  maxBufferBytes?: number;
 }
 
 export interface CdpTarget {
@@ -399,36 +403,6 @@ export const DEFAULT_APPS: GuestAppInfo[] = [
     running: false,
     pid: null,
     pinnedInDock: true,
-  },
-  {
-    id: 'eog',
-    title: 'Photos',
-    kind: 'builtin',
-    installed: true,
-    preinstalled: true,
-    running: false,
-    pid: null,
-    pinnedInDock: false,
-  },
-  {
-    id: 'gnome-text-editor',
-    title: 'Text Editor',
-    kind: 'builtin',
-    installed: true,
-    preinstalled: true,
-    running: false,
-    pid: null,
-    pinnedInDock: false,
-  },
-  {
-    id: 'papers',
-    title: 'Documents',
-    kind: 'builtin',
-    installed: true,
-    preinstalled: true,
-    running: false,
-    pid: null,
-    pinnedInDock: false,
   },
 ];
 
@@ -739,11 +713,20 @@ export abstract class BaseHttpGuestVmDriver {
     if (this.localMode) {
       const localEnv: NodeJS.ProcessEnv = {
         ...this.env(),
-        HOME: '/home/guiuser',
-        USER: 'guiuser',
+        HOME: GUEST_USER_HOME,
+        USER: GUEST_USER_NAME,
+        LOGNAME: GUEST_USER_NAME,
         PATH: '/opt/hi0-apps/user/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
       };
       delete localEnv.HI0_LAUNCHER_TOKEN;
+      const setprivBin = resolveLocalSetprivBin();
+      if (setprivBin) {
+        return {
+          command: setprivBin,
+          args: [...GUEST_SETPRIV_ARGS.slice(1), 'python3', '-u', '-c', runnerPyCode],
+          env: localEnv,
+        };
+      }
       const runuserBin = existsSync('/usr/sbin/runuser')
         ? '/usr/sbin/runuser'
         : existsSync('/sbin/runuser')
@@ -754,7 +737,7 @@ export abstract class BaseHttpGuestVmDriver {
       if (runuserBin) {
         return {
           command: runuserBin,
-          args: ['-u', 'guiuser', '--', 'python3', '-u', '-c', runnerPyCode],
+          args: ['-u', GUEST_USER_NAME, '--', 'python3', '-u', '-c', runnerPyCode],
           env: localEnv,
         };
       }
@@ -773,38 +756,62 @@ export abstract class BaseHttpGuestVmDriver {
   }
 
   /**
-   * Execute a privileged helper binary directly as container `root` from the host runtime
-   * (`container exec -u root` / `docker exec -u root` / `wsl -u root`), eliminating any need
-   * for in-container `NOPASSWD sudo`.
+   * Execute a trusted host-initiated root command inside the guest container
+   * (`container exec -u root` / `docker exec -u root` / `wsl -u root`), e.g.
+   * pushing host-authoritative firewall rules over stdin.
    */
   async execGuestRootCommand(
     argv: readonly string[],
-    timeoutMs = 360_000,
+    timeoutOrOptions: number | GuestRootExecOptions = 360_000,
   ): Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }> {
     if (argv.length === 0) {
       return { ok: false, exitCode: 1, stdout: '', stderr: 'Missing root command' };
     }
+    const opts: GuestRootExecOptions =
+      typeof timeoutOrOptions === 'number' ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions;
+    const timeoutMs = opts.timeoutMs ?? 360_000;
+    const maxBufferBytes = opts.maxBufferBytes ?? 4 * 1024 * 1024;
+    const hasStdin = opts.stdin !== undefined;
     try {
       if (this.localMode) {
+        if (hasStdin) {
+          const { stdout, stderr } = await runProcessWithStdin(argv[0]!, argv.slice(1), {
+            env: this.env(),
+            stdin: opts.stdin!,
+            timeoutMs,
+            maxBufferBytes,
+          });
+          return { ok: true, exitCode: 0, stdout, stderr };
+        }
         const { stdout, stderr } = await execFileAsync(argv[0]!, argv.slice(1), {
           env: this.env(),
           timeout: timeoutMs,
-          maxBuffer: 4 * 1024 * 1024,
+          maxBuffer: maxBufferBytes,
         });
         return { ok: true, exitCode: 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
       }
-      const spec = this.buildGuestPythonSpawnSpec(
-        ['-c', 'import os,sys; os.execvp(sys.argv[1], sys.argv[1:])', ...argv],
-        {
-          cwd: '/workspace',
-          user: 'root',
-          interactive: false,
-        },
-      );
+      const pythonArgs =
+        argv[0] === 'python3'
+          ? argv.slice(1)
+          : ['-c', 'import os,sys; os.execvp(sys.argv[1], sys.argv[1:])', ...argv];
+      const spec = this.buildGuestPythonSpawnSpec(pythonArgs, {
+        cwd: '/workspace',
+        user: 'root',
+        interactive: hasStdin,
+      });
+      if (hasStdin) {
+        const { stdout, stderr } = await runProcessWithStdin(spec.command, spec.args, {
+          env: spec.env ?? this.env(),
+          stdin: opts.stdin!,
+          timeoutMs,
+          maxBufferBytes,
+        });
+        return { ok: true, exitCode: 0, stdout, stderr };
+      }
       const { stdout, stderr } = await execFileAsync(spec.command, spec.args, {
         env: spec.env ?? this.env(),
         timeout: timeoutMs,
-        maxBuffer: 4 * 1024 * 1024,
+        maxBuffer: maxBufferBytes,
         windowsHide: true,
       });
       return { ok: true, exitCode: 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
@@ -934,6 +941,26 @@ export abstract class BaseHttpGuestVmDriver {
     while (Date.now() < deadline) {
       const health = await this.fetchGuestHealth();
       if (health?.waylandReady) {
+        let firewallActive = health.firewallActive;
+        let blockedCidrs = health.blockedCidrs;
+        if (!this.localMode) {
+          // Host-authoritative firewall push: always stream Hub's trusted HI0_EGRESS_FIREWALL_APPLY_PY
+          // via root stdin on boot/reconnect instead of relying solely on container-disk firewall.sh.
+          const fwStatus = await this.applyNetworkEgressPolicy(
+            this.egressPolicy ?? DEFAULT_NETWORK_EGRESS_POLICY,
+          );
+          if (fwStatus.ok) {
+            firewallActive = fwStatus.firewallActive;
+            if (fwStatus.blockedCidrs && fwStatus.blockedCidrs.length > 0) {
+              blockedCidrs = fwStatus.blockedCidrs;
+            }
+          } else {
+            firewallActive = false;
+            if (fwStatus.error) {
+              console.warn(`[hi0-vm] host-authoritative firewall push failed: ${fwStatus.error}`);
+            }
+          }
+        }
         return {
           runtime: this.runtime,
           vmName: this.vmName,
@@ -941,8 +968,8 @@ export abstract class BaseHttpGuestVmDriver {
           guestArch: this.guestArch,
           vmRunning: true,
           waylandReady: true,
-          firewallActive: health.firewallActive,
-          blockedCidrs: health.blockedCidrs,
+          firewallActive,
+          blockedCidrs,
           ...(health.resources ? { resources: health.resources } : {}),
           ...(health.gpu ? { gpu: health.gpu } : {}),
           workspaceDir: this.workspaceDir,
@@ -1095,134 +1122,6 @@ export abstract class BaseHttpGuestVmDriver {
     }
   }
 
-  async installApp(
-    appOrPkg: string,
-    pkg?: string,
-    options?: InstallAppOptions,
-  ): Promise<{ ok: boolean; app?: string; pkg?: string; alreadyInstalled?: boolean; error?: string }> {
-    const cleanApp = (appOrPkg || '').trim();
-    if (!cleanApp) {
-      return { ok: false, error: 'Missing app or package identifier' };
-    }
-    const storeItem = STORE_CATALOG.find((item) => item.appId === cleanApp || item.id === cleanApp);
-    const resolvedKind = (options?.kind || storeItem?.kind || '').trim().toLowerCase();
-
-    // Unprivileged installs (webapp manifest & user-space pip tools like marimo/jupyterlab) stay on launcher HTTP
-    if (
-      resolvedKind === 'webapp' ||
-      resolvedKind === 'local-service' ||
-      cleanApp === 'marimo' ||
-      cleanApp === 'jupyterlab'
-    ) {
-      try {
-        const res = await fetch(`http://127.0.0.1:${this.launcherPort}/install`, {
-          method: 'POST',
-          headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({
-            app: cleanApp,
-            ...(pkg ? { pkg } : {}),
-            ...(options?.extraPackages?.length ? { extraPackages: options.extraPackages } : {}),
-            ...(options?.kind ? { kind: options.kind } : {}),
-            ...(options?.artifactUrl ? { artifactUrl: options.artifactUrl } : {}),
-            ...(options?.artifactSha256 ? { artifactSha256: options.artifactSha256 } : {}),
-          }),
-          signal: AbortSignal.timeout(360_000),
-        });
-        return (await res.json()) as {
-          ok: boolean;
-          app?: string;
-          pkg?: string;
-          alreadyInstalled?: boolean;
-          error?: string;
-        };
-      } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
-    }
-
-    const artifactUrl = (
-      options?.artifactUrl ||
-      storeItem?.artifactUrls?.[this.guestArch] ||
-      storeItem?.artifactUrl ||
-      ''
-    ).trim();
-    const artifactSha256 = (
-      options?.artifactSha256 ||
-      storeItem?.artifactSha256ByArch?.[this.guestArch] ||
-      (this.guestArch === 'arm64' ? storeItem?.artifactSha256 : undefined) ||
-      ''
-    ).trim();
-
-    // Host root exec via `/usr/local/sbin/hi0-install-app` (zero in-container NOPASSWD sudo!)
-    if (resolvedKind === 'deb-url' || (artifactUrl && artifactUrl.toLowerCase().endsWith('.deb'))) {
-      if (!artifactUrl) {
-        return { ok: false, error: `Missing artifactUrl for deb-url app ${cleanApp}` };
-      }
-      const argv = ['/usr/local/sbin/hi0-install-app', '--deb-url', artifactUrl];
-      if (artifactSha256) argv.push('--sha256', artifactSha256);
-      if (APP_ID_SAFE_RE.test(cleanApp)) argv.push('--app', cleanApp);
-      const r = await this.execGuestRootCommand(argv, 360_000);
-      if (!r.ok) {
-        return {
-          ok: false,
-          error: `Install failed (${r.exitCode}): ${(r.stderr || r.stdout).trim().slice(-500)}`,
-        };
-      }
-      return { ok: true, app: cleanApp, alreadyInstalled: false };
-    }
-
-    if (resolvedKind === 'tarball') {
-      if (!artifactUrl) {
-        return { ok: false, error: `Missing artifactUrl for tarball app ${cleanApp}` };
-      }
-      if (!APP_ID_SAFE_RE.test(cleanApp)) {
-        return { ok: false, error: `Invalid tarball app id: ${cleanApp}` };
-      }
-      const argv = ['/usr/local/sbin/hi0-install-app', '--tarball-url', artifactUrl, '--app', cleanApp];
-      if (artifactSha256) argv.push('--sha256', artifactSha256);
-      const r = await this.execGuestRootCommand(argv, 360_000);
-      if (!r.ok) {
-        return {
-          ok: false,
-          error: `Tarball install failed (${r.exitCode}): ${(r.stderr || r.stdout).trim().slice(-500)}`,
-        };
-      }
-      return { ok: true, app: cleanApp, alreadyInstalled: false };
-    }
-
-    const targetPkg = (pkg || storeItem?.pkg || cleanApp).trim();
-    if (targetPkg.toLowerCase().endsWith('.deb')) {
-      const r = await this.execGuestRootCommand(['/usr/local/sbin/hi0-install-app', targetPkg], 240_000);
-      if (!r.ok) {
-        return {
-          ok: false,
-          error: `Install failed (${r.exitCode}): ${(r.stderr || r.stdout).trim().slice(-500)}`,
-        };
-      }
-      return { ok: true, app: cleanApp, pkg: targetPkg, alreadyInstalled: false };
-    }
-
-    if (!DEBIAN_PKG_NAME_RE.test(targetPkg)) {
-      return { ok: false, error: `Invalid Debian package name: ${targetPkg}` };
-    }
-    const pkgs: string[] = [targetPkg];
-    const extras = options?.extraPackages ?? storeItem?.extraPackages ?? [];
-    for (const ep of extras) {
-      const cleanEp = String(ep || '').trim();
-      if (cleanEp && DEBIAN_PKG_NAME_RE.test(cleanEp) && !pkgs.includes(cleanEp)) {
-        pkgs.push(cleanEp);
-      }
-    }
-    const r = await this.execGuestRootCommand(['/usr/local/sbin/hi0-install-app', ...pkgs], 360_000);
-    if (!r.ok) {
-      return {
-        ok: false,
-        error: `Install failed (${r.exitCode}): ${(r.stderr || r.stdout).trim().slice(-500)}`,
-      };
-    }
-    return { ok: true, app: cleanApp, pkg: targetPkg, alreadyInstalled: false };
-  }
-
   async uninstallApp(
     id: string,
   ): Promise<{ ok: boolean; uninstalled?: string; apps?: GuestAppInfo[]; error?: string }> {
@@ -1230,71 +1129,24 @@ export abstract class BaseHttpGuestVmDriver {
     if (!cleanId || !APP_ID_SAFE_RE.test(cleanId)) {
       return { ok: false, error: `Invalid app id: ${cleanId}` };
     }
-    const storeItem = STORE_CATALOG.find((item) => item.appId === cleanId || item.id === cleanId);
-    const resolvedKind = (storeItem?.kind || '').trim().toLowerCase();
-
-    // Unprivileged uninstalls (webapp manifest & user-space pip tools like marimo/jupyterlab)
-    // stay on guest launcher HTTP (`DELETE /apps/uninstall?id=...`).
-    if (
-      resolvedKind === 'webapp' ||
-      resolvedKind === 'local-service' ||
-      cleanId === 'marimo' ||
-      cleanId === 'jupyterlab'
-    ) {
-      try {
-        const res = await fetch(
-          `http://127.0.0.1:${this.launcherPort}/apps/uninstall?id=${encodeURIComponent(cleanId)}`,
-          {
-            method: 'DELETE',
-            headers: this.launcherHeaders(),
-            signal: AbortSignal.timeout(120_000),
-          },
-        );
-        return (await res.json()) as {
-          ok: boolean;
-          uninstalled?: string;
-          apps?: GuestAppInfo[];
-          error?: string;
-        };
-      } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
-    }
-
-    const mode = storeItem?.kind === 'tarball' ? 'tarball' : 'apt';
-    const target = mode === 'tarball' ? cleanId : (storeItem?.pkg || cleanId).trim();
-
-    if (mode === 'apt' && !DEBIAN_PKG_NAME_RE.test(target)) {
-      return { ok: false, error: `Invalid Debian package name: ${target}` };
-    }
-
-    const r = await this.execGuestRootCommand(
-      ['/usr/local/sbin/hi0-uninstall-app', mode, target],
-      120_000,
-    );
-    if (!r.ok) {
-      return {
-        ok: false,
-        error: `Uninstall failed (${r.exitCode}): ${(r.stderr || r.stdout).trim().slice(-500)}`,
-      };
-    }
-
-    // Clear app-specific cache under /home/guiuser/.cache/<cleanId> as guiuser (best-effort)
     try {
-      await this.execShell(
-        `rm -rf -- "/home/guiuser/.cache/${cleanId}"`,
-        { cwd: '/workspace', timeoutMs: 8_000 },
+      const res = await fetch(
+        `http://127.0.0.1:${this.launcherPort}/apps/uninstall?id=${encodeURIComponent(cleanId)}`,
+        {
+          method: 'DELETE',
+          headers: this.launcherHeaders(),
+          signal: AbortSignal.timeout(120_000),
+        },
       );
-    } catch {
-      // Non-fatal
+      return (await res.json()) as {
+        ok: boolean;
+        uninstalled?: string;
+        apps?: GuestAppInfo[];
+        error?: string;
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
-
-    const health = await this.fetchGuestHealth().catch(() => null);
-    return {
-      ok: true,
-      uninstalled: cleanId,
-      ...(health?.apps ? { apps: health.apps } : {}),
-    };
   }
 
   private validateOptionalCdpPort(cdpPort?: number): number | undefined {
@@ -1397,13 +1249,23 @@ export abstract class BaseHttpGuestVmDriver {
                   : null;
             const localEnv: NodeJS.ProcessEnv = {
               ...this.env(),
-              HOME: '/home/guiuser',
-              USER: 'guiuser',
+              HOME: GUEST_USER_HOME,
+              USER: GUEST_USER_NAME,
+              LOGNAME: GUEST_USER_NAME,
               PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
             };
             delete localEnv.HI0_LAUNCHER_TOKEN;
+            const setprivBin = resolveLocalSetprivBin();
+            if (setprivBin) {
+              return spawn(setprivBin, [...GUEST_SETPRIV_ARGS.slice(1), '/bin/bash', '-lc', command], {
+                cwd: safeCwd,
+                env: localEnv,
+                stdio: stdioMode,
+                detached: usePosixProcessGroup,
+              });
+            }
             if (runuserBin) {
-              return spawn(runuserBin, ['-u', 'guiuser', '--', '/bin/bash', '-lc', command], {
+              return spawn(runuserBin, ['-u', GUEST_USER_NAME, '--', '/bin/bash', '-lc', command], {
                 cwd: safeCwd,
                 env: localEnv,
                 stdio: stdioMode,
@@ -1411,7 +1273,7 @@ export abstract class BaseHttpGuestVmDriver {
               });
             }
             const suBin = existsSync('/usr/bin/su') ? '/usr/bin/su' : '/bin/su';
-            return spawn(suBin, ['-s', '/bin/bash', 'guiuser', '-c', command], {
+            return spawn(suBin, ['-s', '/bin/bash', GUEST_USER_NAME, '-c', command], {
               cwd: safeCwd,
               env: localEnv,
               stdio: stdioMode,
@@ -1752,19 +1614,25 @@ export abstract class BaseHttpGuestVmDriver {
         ...normalized,
         ...(applyOptions?.refreshIfChanged ? { refreshIfChanged: true } : {}),
       });
-      // Pipe the Python firewall script over stdin (`python3 - <payload>`) rather than `-c <script>`
-      // so Windows WSL 2 invocations never hit Win32's 32,767-char CreateProcessW command-line limit.
-      const spec = this.buildGuestPythonSpawnSpec(['-', payloadArg], {
-        cwd: '/workspace',
-        user: 'root',
-        interactive: true,
-      });
-      const { stdout } = await runProcessWithStdin(spec.command, spec.args, {
-        env: spec.env,
-        stdin: HI0_EGRESS_FIREWALL_APPLY_PY,
+      // Pipe the host-authoritative Python firewall script over stdin (`python3 - <payload>`)
+      // via root exec so container-disk firewall.sh cannot be tampered with and Windows WSL 2
+      // never hits Win32's 32,767-char CreateProcessW command-line limit.
+      const execResult = await this.execGuestRootCommand(['python3', '-', payloadArg], {
         timeoutMs: 15_000,
+        stdin: HI0_EGRESS_FIREWALL_APPLY_PY,
         maxBufferBytes: 1024 * 1024,
       });
+      if (!execResult.ok) {
+        return {
+          ok: false,
+          firewallActive: false,
+          mode: normalized.mode,
+          allowedDomains: normalized.allowedDomains,
+          error: (execResult.stderr || execResult.stdout).trim() || `Firewall push exited with code ${execResult.exitCode}`,
+          appliedAt: Date.now(),
+        };
+      }
+      const stdout = execResult.stdout;
       const lastLine = stdout
         .trim()
         .split(/\r?\n/)
@@ -1854,103 +1722,6 @@ export abstract class BaseHttpGuestVmDriver {
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
-  }
-
-  async getCapabilities(): Promise<{
-    ok: boolean;
-    packs?: Array<{ id: string; installed: boolean; enabled: boolean; verified?: boolean }>;
-    enabledIds?: string[];
-    error?: string;
-  }> {
-    try {
-      const res = await fetch(`http://127.0.0.1:${this.launcherPort}/capabilities`, {
-        headers: this.launcherHeaders(),
-        signal: AbortSignal.timeout(8_000),
-      });
-      return (await res.json()) as {
-        ok: boolean;
-        packs?: Array<{ id: string; installed: boolean; enabled: boolean; verified?: boolean }>;
-        enabledIds?: string[];
-        error?: string;
-      };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
-    }
-  }
-
-  async installCapabilities(ids: string[]): Promise<{
-    ok: boolean;
-    installed?: string[];
-    failedId?: string;
-    packs?: Array<{ id: string; installed: boolean; enabled: boolean; verified?: boolean }>;
-    enabledIds?: string[];
-    error?: string;
-  }> {
-    const cleanIds: string[] = [];
-    for (const raw of ids ?? []) {
-      const cid = String(raw || '').trim();
-      if (!cid) continue;
-      if (!CAPABILITY_PACK_ID_RE.test(cid)) {
-        return { ok: false, error: `Invalid capability pack id: ${cid}` };
-      }
-      if (!cleanIds.includes(cid)) cleanIds.push(cid);
-    }
-    if (cleanIds.length === 0) {
-      return { ok: false, error: 'Missing capability pack id(s)' };
-    }
-    const installedNow: string[] = [];
-    for (const cid of cleanIds) {
-      const r = await this.execGuestRootCommand(
-        ['/usr/local/sbin/hi0-capability', 'install', cid],
-        360_000,
-      );
-      if (!r.ok) {
-        const capState = await this.getCapabilities().catch(() => ({ ok: false }));
-        return {
-          ...capState,
-          ok: false,
-          failedId: cid,
-          installed: installedNow,
-          error: (r.stderr || r.stdout).trim().slice(-800) || `hi0-capability install failed for ${cid}`,
-        };
-      }
-      installedNow.push(cid);
-    }
-    const capState = await this.getCapabilities().catch(() => ({ ok: true }));
-    return {
-      ...capState,
-      ok: true,
-      installed: installedNow,
-    };
-  }
-
-  async uninstallCapability(id: string): Promise<{
-    ok: boolean;
-    removed?: string;
-    packs?: Array<{ id: string; installed: boolean; enabled: boolean; verified?: boolean }>;
-    enabledIds?: string[];
-    error?: string;
-  }> {
-    const cleanId = (id || '').trim();
-    if (!CAPABILITY_PACK_ID_RE.test(cleanId)) {
-      return { ok: false, error: `Invalid capability pack id: ${cleanId}` };
-    }
-    const r = await this.execGuestRootCommand(
-      ['/usr/local/sbin/hi0-capability', 'uninstall', cleanId],
-      120_000,
-    );
-    if (!r.ok) {
-      return {
-        ok: false,
-        error: (r.stderr || r.stdout).trim().slice(-800) || `hi0-capability uninstall failed for ${cleanId}`,
-      };
-    }
-    const capState = await this.getCapabilities().catch(() => ({ ok: true }));
-    return {
-      ...capState,
-      ok: true,
-      removed: cleanId,
-    };
   }
 
   async reset(): Promise<VmStatus> {
@@ -2226,16 +1997,11 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
       args: [
         'exec',
         '-u',
-        'guiuser',
+        'root',
         '-w',
         resolvedCwd,
         this.vmName,
-        '/usr/bin/env',
-        '-u',
-        'HI0_LAUNCHER_TOKEN',
-        '/bin/bash',
-        '-lc',
-        command,
+        ...buildGuestCapLockedUserExecArgs(['/bin/bash', '-lc', command]),
       ],
       env: this.env(),
     };
@@ -2244,7 +2010,13 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
   protected buildGuestPythonExecSpec(pyScript: string, arg: string): GuestExecSpec {
     return {
       command: 'container',
-      args: ['exec', this.vmName, 'python3', '-c', pyScript, arg],
+      args: [
+        'exec',
+        '-u',
+        'root',
+        this.vmName,
+        ...buildGuestCapLockedUserExecArgs(['python3', '-c', pyScript, arg]),
+      ],
       env: this.env(),
     };
   }
@@ -2259,11 +2031,12 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
     }
     const requestedUser = options?.user ?? 'root';
     const targetUser = requestedUser === 'shelluser' ? 'guiuser' : requestedUser;
-    args.push('-u', targetUser, '-w', options?.cwd || '/workspace', this.vmName);
-    if (targetUser !== 'root') {
-      args.push('/usr/bin/env', '-u', 'HI0_LAUNCHER_TOKEN');
+    args.push('-u', 'root', '-w', options?.cwd || '/workspace', this.vmName);
+    if (targetUser === 'root') {
+      args.push('python3', ...pythonArgs);
+    } else {
+      args.push(...buildGuestCapLockedUserExecArgs(['python3', ...pythonArgs]));
     }
-    args.push('python3', ...pythonArgs);
     return {
       command: 'container',
       args,

@@ -145,43 +145,36 @@ safe_chmod 0750 /run/hi0-docker
 safe_chown guiuser:guiuser /host
 safe_chmod 0755 /host
 
-# System/root-owned trees under /opt/hi0-apps: NEVER writable by guiuser (prevents symlink/deb tampering)
+# System/root-owned trees under /opt/hi0-apps: NEVER writable by guiuser
 for sys_dir in \
   /opt/hi0-apps \
   /opt/hi0-apps/apt-cache \
   /opt/hi0-apps/apt-cache/partial \
-  /opt/hi0-apps/opt \
-  /opt/hi0-apps/user \
-  /opt/hi0-apps/user/debs; do
+  /opt/hi0-apps/opt; do
   if [ -L "$sys_dir" ]; then
     rm -f "$sys_dir"
   fi
 done
 safe_mkdir \
   /opt/hi0-apps/apt-cache/partial \
-  /opt/hi0-apps/opt \
-  /opt/hi0-apps/user \
-  /opt/hi0-apps/user/debs
+  /opt/hi0-apps/opt
 safe_chown root:root \
   /opt/hi0-apps \
   /opt/hi0-apps/apt-cache \
   /opt/hi0-apps/apt-cache/partial \
-  /opt/hi0-apps/opt \
-  /opt/hi0-apps/user \
-  /opt/hi0-apps/user/debs
+  /opt/hi0-apps/opt
 safe_chmod 0755 \
   /opt/hi0-apps \
   /opt/hi0-apps/apt-cache \
   /opt/hi0-apps/apt-cache/partial \
-  /opt/hi0-apps/opt \
-  /opt/hi0-apps/user \
-  /opt/hi0-apps/user/debs
-if [ -d /opt/hi0-apps/user/debs ] && [ ! -L /opt/hi0-apps/user/debs ] && path_has_no_symlinks /opt/hi0-apps/user/debs; then
-  chown -hRP root:root /opt/hi0-apps/user/debs 2>/dev/null || true
-fi
+  /opt/hi0-apps/opt
 
 # Persistent user-owned developer toolchains, CLI caches, dotfiles & agent configs
+if [ -L /opt/hi0-apps/user ]; then
+  rm -f /opt/hi0-apps/user
+fi
 safe_mkdir \
+  /opt/hi0-apps/user \
   /opt/hi0-apps/user/bin \
   /opt/hi0-apps/user/apps \
   /opt/hi0-apps/user/applications \
@@ -235,9 +228,10 @@ safe_ensure_user_file 0600 \
   /opt/hi0-apps/user/dotfiles/bash_history
 
 # Non-recursive ownership on skeleton dirs every boot (fast even with 100k+ files in cargo/go/pnpm caches).
-# Only run full recursive migration on user subdirs once per volume version stamp (never touching root-owned debs/opt).
-HI0_USER_PERMS_STAMP="/opt/hi0-apps/user/.hi0-perms-v3"
+# Only run full recursive migration on user subdirs once per volume version stamp (never touching root-owned opt).
+HI0_USER_PERMS_STAMP="/opt/hi0-apps/.hi0-perms-v4"
 safe_chown guiuser:guiuser \
+  /opt/hi0-apps/user \
   /opt/hi0-apps/user/bin \
   /opt/hi0-apps/user/apps \
   /opt/hi0-apps/user/applications \
@@ -305,7 +299,7 @@ if [ ! -f "$HI0_USER_PERMS_STAMP" ]; then
     rm -f "$HI0_USER_PERMS_STAMP"
   fi
   if [ ! -L "$HI0_USER_PERMS_STAMP" ] && path_has_no_symlinks "$HI0_USER_PERMS_STAMP"; then
-    printf 'v3\n' > "$HI0_USER_PERMS_STAMP" 2>/dev/null || true
+    printf 'v4\n' > "$HI0_USER_PERMS_STAMP" 2>/dev/null || true
     chown -h root:root "$HI0_USER_PERMS_STAMP" 2>/dev/null || true
     chmod 0644 "$HI0_USER_PERMS_STAMP" 2>/dev/null || true
   fi
@@ -326,6 +320,7 @@ done
 safe_chmod 0700 /run/hi0-gui /opt/hi0-apps/user/agents /opt/hi0-apps/user/dotfiles/ssh
 safe_chmod 0600 /opt/hi0-apps/user/dotfiles/gitconfig /opt/hi0-apps/user/dotfiles/npmrc /opt/hi0-apps/user/dotfiles/bash_history
 safe_chmod 0755 \
+  /opt/hi0-apps/user \
   /opt/hi0-apps/user/bin \
   /opt/hi0-apps/user/apps \
   /opt/hi0-apps/user/applications \
@@ -615,98 +610,22 @@ if [ -x /usr/local/bin/hi0-firewall.sh ]; then
   /usr/local/bin/hi0-firewall.sh || true
 fi
 
-# Non-blocking background replay of missing persisted packages & local .debs from /workspace/.hi0/apps.json
-# Invokes hi0-install-app directly via argv list (zero shell word-splitting, zero symlink traversal).
-if [ -f /workspace/.hi0/apps.json ] && [ ! -L /workspace/.hi0/apps.json ] && [ -x /usr/local/sbin/hi0-install-app ]; then
-  (
-    python3 - <<'PY' 2>/dev/null || true
-import json, os, re, stat, subprocess
-
-ws_dir = "/workspace"
-hi0_dir = os.path.join(ws_dir, ".hi0")
-apps_json = os.path.join(hi0_dir, "apps.json")
-debs_dir = "/opt/hi0-apps/user/debs"
-pkg_re = re.compile(r"^[a-z0-9][a-z0-9+.-]{1,63}$")
-deb_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*\.deb$")
-
-try:
-    if (
-        os.path.islink(ws_dir)
-        or os.path.islink(hi0_dir)
-        or os.path.islink(apps_json)
-        or not stat.S_ISREG(os.lstat(apps_json).st_mode)
-    ):
-        raise SystemExit(0)
-    fd = os.open(apps_json, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    with os.fdopen(fd, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    if not isinstance(data, dict):
-        raise SystemExit(0)
-
-    targets = []
-    for pkg in data.get("installedPackages") or []:
-        if not isinstance(pkg, str) or not pkg_re.match(pkg):
-            continue
-        res = subprocess.run(
-            ["dpkg-query", "-W", "-f=${Status}", pkg],
-            capture_output=True,
-            text=True,
-        )
-        if res.returncode != 0 or "install ok installed" not in res.stdout:
-            targets.append(pkg)
-
-    if not os.path.islink("/opt/hi0-apps") and not os.path.islink("/opt/hi0-apps/user") and not os.path.islink(debs_dir):
-        for deb in data.get("installedDebs") or []:
-            if not isinstance(deb, str) or not deb_re.match(deb):
-                continue
-            deb_path = os.path.join(debs_dir, deb)
-            try:
-                st = os.lstat(deb_path)
-            except OSError:
-                continue
-            if not stat.S_ISREG(st.st_mode) or (os.geteuid() == 0 and st.st_uid != 0):
-                continue
-            info = subprocess.run(
-                ["dpkg-deb", "-f", deb_path, "Package"],
-                capture_output=True,
-                text=True,
-            )
-            pkg_name = info.stdout.strip()
-            if pkg_name:
-                res = subprocess.run(
-                    ["dpkg-query", "-W", "-f=${Status}", pkg_name],
-                    capture_output=True,
-                    text=True,
-                )
-                if res.returncode == 0 and "install ok installed" in res.stdout:
-                    continue
-            targets.append(deb_path)
-
-    for target in targets:
-        subprocess.run(["/usr/local/sbin/hi0-install-app", target], check=False)
-except Exception:
-    pass
-PY
-  ) >/run/hi0-app-replay.log 2>&1 &
-fi
-
-# Non-blocking background replay of enabled on-demand Capability Packs from /opt/hi0-apps/capabilities.json
-if [ -f /opt/hi0-apps/capabilities.json ] && [ ! -L /opt/hi0-apps/capabilities.json ] && [ -x /usr/local/sbin/hi0-capability ]; then
-  (
-    /usr/local/sbin/hi0-capability replay || true
-  ) >/run/hi0-capability-replay.log 2>&1 &
-fi
-
 cat >/run/hi0-gui-session.sh <<'HI0_GUI_SESSION_EOF'
 set -eu
 umask 0022
 export HOME=/home/guiuser
+export USER=guiuser
+export LOGNAME=guiuser
+export SHELL=/bin/bash
 export PATH="/opt/hi0-apps/user/bin:/opt/hi0-apps/user/python/bin:/opt/hi0-apps/user/npm-global/bin:/opt/hi0-apps/user/pnpm:/opt/hi0-apps/user/bun/bin:/opt/hi0-apps/user/cargo/bin:/opt/hi0-apps/user/go/bin:/opt/hi0-apps/user/mise/shims:/home/guiuser/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/games"
 export CARGO_HOME=/opt/hi0-apps/user/cargo
 export RUSTUP_HOME=/opt/hi0-apps/user/rustup
 export GOPATH=/opt/hi0-apps/user/go
 export GOMODCACHE=/opt/hi0-apps/user/go/pkg/mod
 export PNPM_HOME=/opt/hi0-apps/user/pnpm
+export UV_TOOL_DIR=/opt/hi0-apps/user/uv/tools
+export UV_TOOL_BIN_DIR=/opt/hi0-apps/user/bin
+export UV_CACHE_DIR=/opt/hi0-apps/user/uv/cache
 export MISE_DATA_DIR=/opt/hi0-apps/user/mise
 export XDG_CONFIG_HOME=/home/guiuser/.config
 export XDG_RUNTIME_DIR=/run/hi0-gui
@@ -725,12 +644,15 @@ export QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1
 export ACCESSIBILITY_ENABLED=1
 export MOZ_ENABLE_WAYLAND=1
 export GDK_BACKEND=wayland
-export GSK_RENDERER=cairo
-export ADW_DISABLE_PORTAL=1
-export ELECTRON_OZONE_PLATFORM_HINT=auto
-export APPIMAGE_EXTRACT_AND_RUN=1
 export QT_QPA_PLATFORM=wayland
+export ELECTRON_OZONE_PLATFORM_HINT=wayland
 export SDL_VIDEODRIVER=wayland
+export SAL_USE_VCLPLUGIN=gtk3
+export ADW_DISABLE_PORTAL=1
+export APPIMAGE_EXTRACT_AND_RUN=1
+if [ -z "$(ls -A /usr/lib/*/dri 2>/dev/null || true)" ]; then
+  export GSK_RENDERER=cairo
+fi
 
 exec dbus-run-session -- sh -c '
   set -eu
@@ -751,16 +673,6 @@ exec dbus-run-session -- sh -c '
     dbus-send --session --dest=org.a11y.Bus --print-reply /org/a11y/bus org.freedesktop.DBus.Properties.Set string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
     dbus-send --session --dest=org.a11y.Bus --print-reply /org/a11y/bus org.freedesktop.DBus.Properties.Set string:org.a11y.Status string:ScreenReaderEnabled variant:boolean:true >/dev/null 2>&1 || true
   fi
-  if [ -x /usr/libexec/xdg-desktop-portal ]; then
-    /usr/libexec/xdg-desktop-portal >/tmp/hi0-portal.log 2>&1 &
-  fi
-  if command -v pulseaudio >/dev/null 2>&1; then
-    pulseaudio --start --exit-idle-time=-1 --disallow-exit --log-target=file:/tmp/hi0-pulse.log >/dev/null 2>&1 || true
-    if command -v pactl >/dev/null 2>&1; then
-      pactl list short sinks 2>/dev/null | grep -q hi0_dummy || pactl load-module module-null-sink sink_name=hi0_dummy sink_properties=device.description=Hi0_Dummy_Audio >/dev/null 2>&1 || true
-      pactl set-default-sink hi0_dummy >/dev/null 2>&1 || true
-    fi
-  fi
 
   wlandr --profile session --lodpi --host 0.0.0.0 --port "${HI0_DISPLAY_PORT:-48080}" --display wayland-0 --xwayland off >/tmp/hi0-wlandr.log 2>&1 &
 
@@ -775,14 +687,17 @@ exec dbus-run-session -- sh -c '
 HI0_GUI_SESSION_EOF
 chmod 0755 /run/hi0-gui-session.sh
 
-# Reap all reparented orphan/zombie processes cleanly as PID 1 (plain `su` leaks zombies forever)
+# Plan A: Permanently drop CAP_NET_ADMIN & CAP_NET_RAW ON PID 1 ITSELF (uid/gid 1000)
+# WITHOUT setting no_new_privs so `sudo` works for apt/package installs while NO process
+# in the container (not even PID 1 or sudo root) retains CAP_NET_ADMIN / CAP_NET_RAW.
+# Reap all reparented orphan/zombie processes cleanly as PID 1.
 if command -v tini >/dev/null 2>&1; then
-  exec tini -s -- su -s /bin/sh guiuser -c 'exec /bin/sh /run/hi0-gui-session.sh'
+  exec setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-net_admin,-net_raw --bounding-set=-net_admin,-net_raw -- tini -s -- /bin/sh /run/hi0-gui-session.sh
 fi
 
-exec python3 -c '
+exec setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-net_admin,-net_raw --bounding-set=-net_admin,-net_raw -- python3 -c '
 import os, signal, subprocess, sys
-child = subprocess.Popen(["su", "-s", "/bin/sh", "guiuser", "-c", "exec /bin/sh /run/hi0-gui-session.sh"])
+child = subprocess.Popen(["/bin/sh", "/run/hi0-gui-session.sh"])
 def _forward(sig, _frame):
     try:
         child.send_signal(sig)

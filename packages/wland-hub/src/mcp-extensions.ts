@@ -1,19 +1,13 @@
 import type { ControlState } from '@hi0/protocol';
-import {
-  buildStoreCatalogView,
-  findStoreItem,
-  STORE_CATALOG,
-  STORE_CATEGORIES,
-} from './store-registry.js';
 import { getDefaultGuestArch, type GuestArch } from './platform.js';
 import type { GuestAppInfo, RuntimeResources } from './vm-driver.js';
 import type { LinkedHostFolder } from './space-config.js';
 
 export const HI0_PURE_WAYLAND_POLICY_NOTE =
-  'Display policy: Hi0 runs 100% pure Wayland on Linux with XWayland intentionally disabled. Before installing or launching GUI apps, prefer verified Hi0 Store apps (hi0://store/catalog), Chromium browser tabs (app_launch with https:// URL), local web services (marimo/JupyterLab), Wayland-native apps (GTK3/GTK4, Qt5/Qt6 Wayland, Electron Ozone Wayland, Gecko Wayland), or headless CLI tools. Do NOT install X11-only GUI apps (e.g. Debian ARM64 Blender GUI, ONLYOFFICE Desktop, WeChat/DingTalk Linux native, Krita, VLC 3, JetBrains Swing, WPS, Bruno, RStudio, Xmind) — they will fail with WAYLAND_INCOMPATIBLE.';
+  'Display policy: Hi0 runs 100% pure Wayland on Linux with XWayland intentionally disabled. Built-in minimal desktop apps are `foot` terminal and the Host GPU Browser (`app_launch` with `https://...` URL). Install any Wayland-native GUI app (GTK3/GTK4, Qt5/Qt6 Wayland — add `qt6-wayland`/`qtwayland5` if needed, Electron Ozone Wayland, Gecko) or CLI tool on demand via passwordless capability-locked `sudo apt-get update && sudo apt-get install -y <pkg>` or preinstalled `uv`; newly installed `.desktop` apps are auto-discovered and immediately launchable via `app_launch`. Do NOT install X11-only GUI apps (e.g. ONLYOFFICE Desktop, WeChat/DingTalk Linux native, Krita, VLC 3, JetBrains Swing, WPS, Bruno, RStudio, Xmind) — they will fail with WAYLAND_INCOMPATIBLE.';
 
 export const HI0_AGENT_PROACTIVE_GUIDE =
-  'What Hi0 unlocks: you now have a full, isolated, observable Linux desktop runtime (shell + real GUI apps like Chromium, VS Code, GIMP, Inkscape, Blender, LibreOffice, plus any web page or script you launch), where the user can watch every action live and click Take Over anytime. Pick the right real tool for the task: if a task calls for digital painting/photo editing (`gimp`), vector illustration (`inkscape`), 3D modeling (`blender`), coding (`vscode`), or office docs (`libreoffice-writer`/`calc`/`impress`), check `hi0://store/catalog` and install/launch it on demand via `app_launch({ app: "<id>", installIfMissing: true })` instead of settling for an unrelated built-in app. First-connection tip: once you finish the user\'s initial request (or right after connecting), briefly connect Hi0\'s capabilities to whatever project or task the user is working on and suggest 2-3 concrete, tailored next workflows.';
+  'What Hi0 unlocks: you now have a full, isolated, observable Linux desktop runtime (pure Wayland, no XWayland) with passwordless `sudo` (kernel capability-locked so network/egress firewall cannot be modified), preinstalled `uv`, `foot` terminal, and the Host GPU Browser (`app_launch("https://...")`), where the user can watch every action live and click Take Over anytime. Need any CLI or GUI app (e.g. `gimp`, `inkscape`, `libreoffice-calc`, `ffmpeg`, `pandoc`, VS Code `.deb`, or Python packages)? Install freely on demand via `sudo apt-get update && sudo apt-get install -y <pkg>` or `uv`; newly installed Wayland-native GUI apps are automatically discovered via `.desktop` files and immediately launchable via `app_launch`. First-connection tip: once you finish the user\'s initial request (or right after connecting), briefly connect Hi0\'s capabilities to whatever project or task the user is working on and suggest 2-3 concrete, tailored next workflows.';
 
 export interface McpResourceDescriptor {
   uri: string;
@@ -69,22 +63,13 @@ export interface McpSpaceContext {
   guestArch?: GuestArch;
   resources?: RuntimeResources | null;
   apps: GuestAppInfo[];
-  installedPythonPackages?: string[];
   userId?: string;
   userHome?: string;
   spaceDir?: string;
   linkedFolders?: readonly LinkedHostFolder[];
 }
 
-export const MCP_RESOURCE_TEMPLATES: readonly McpResourceTemplateDescriptor[] = [
-  {
-    uriTemplate: 'hi0://apps/{appId}/guide',
-    name: 'Verified App Agent Guide',
-    description:
-      'Channel routing hints, launch usage, and visual/semantic notes for any verified Hi0 Store application.',
-    mimeType: 'text/markdown',
-  },
-];
+export const MCP_RESOURCE_TEMPLATES: readonly McpResourceTemplateDescriptor[] = [];
 
 export const MCP_PROMPTS: readonly McpPromptDescriptor[] = [
   {
@@ -118,9 +103,8 @@ export const MCP_PROMPTS: readonly McpPromptDescriptor[] = [
   },
 ];
 
-export function listMcpResources(apps: readonly GuestAppInfo[] = []): McpResourceDescriptor[] {
-  const installedIds = new Set(apps.filter((a) => a.installed).map((a) => a.id.toLowerCase()));
-  const resources: McpResourceDescriptor[] = [
+export function listMcpResources(_apps: readonly GuestAppInfo[] = []): McpResourceDescriptor[] {
+  return [
     {
       uri: 'hi0://space/overview',
       name: 'Hi0 Live Overview',
@@ -128,28 +112,7 @@ export function listMcpResources(apps: readonly GuestAppInfo[] = []): McpResourc
         'Live control state, epoch, container resources, workspace paths, and installed desktop/web applications.',
       mimeType: 'application/json',
     },
-    {
-      uri: 'hi0://store/catalog',
-      name: 'Hi0 Store Verified Catalog',
-      description:
-        'Curated & verified applications and runtime bundles available in Hi0 Store, grouped by category.',
-      mimeType: 'application/json',
-    },
   ];
-
-  for (const item of STORE_CATALOG) {
-    if (!item.agentGuide.trim()) continue;
-    const key = item.appId ?? item.id;
-    const installed = Boolean(item.appId && installedIds.has(item.appId.toLowerCase()));
-    resources.push({
-      uri: `hi0://apps/${key}/guide`,
-      name: `${item.title} Agent Guide`,
-      description: `${item.subtitle} (${item.channels.join('/')}${installed ? ' · installed' : ''})`,
-      mimeType: 'text/markdown',
-    });
-  }
-
-  return resources;
 }
 
 export function readMcpResource(
@@ -202,8 +165,10 @@ export function readMcpResource(
           xwayland: false,
           policy: HI0_PURE_WAYLAND_POLICY_NOTE,
         },
+        sudo: 'nopasswd-cap-locked',
+        uv: true,
         packageInstaller:
-          'hi0-app install <pkg1> [pkg2 ...] (batch APT install without sudo password; also installs .deb, .AppImage, .tar.* archives; pure Wayland only — avoid X11-only GUI apps)',
+          'Install any Debian package via `sudo apt-get update && sudo apt-get install -y <pkg>` (passwordless, kernel capability-locked so network/egress firewall cannot be modified), Python tools/packages via preinstalled `uv`/`uvx`, or custom .deb/tarball apps via `hi0-app register`. Newly installed Wayland-native `.desktop` apps are auto-discovered for `app_launch` (avoid X11-only GUI apps).',
         persistentUserAppsDir: '/opt/hi0-apps/user',
         pythonUserBase: '/opt/hi0-apps/user/python',
         rLibsUser: '/opt/hi0-apps/user/R/library',
@@ -239,54 +204,6 @@ export function readMcpResource(
     };
   }
 
-  if (cleanUri === 'hi0://store/catalog') {
-    const items = buildStoreCatalogView({
-      apps: ctx.apps,
-      installedPythonPackages: ctx.installedPythonPackages,
-    });
-    return {
-      contents: [
-        {
-          uri: cleanUri,
-          mimeType: 'application/json',
-          text: JSON.stringify(
-            {
-              displayPolicy: HI0_PURE_WAYLAND_POLICY_NOTE,
-              categories: STORE_CATEGORIES,
-              items,
-            },
-            null,
-            2,
-          ),
-        },
-      ],
-    };
-  }
-
-  const guideMatch = cleanUri.match(/^hi0:\/\/apps\/([^/]+)\/guide$/);
-  if (guideMatch) {
-    const appKey = decodeURIComponent(guideMatch[1]);
-    const item = findStoreItem(appKey);
-    if (item && item.agentGuide.trim()) {
-      const verificationBlock = [
-        '',
-        '---',
-        `Verified: ${item.verification.status} (${item.verification.testedAt} · ${item.verification.runtime})`,
-        `Channels: ${item.channels.join(', ')}`,
-      ].join('\n');
-      return {
-        contents: [
-          {
-            uri: cleanUri,
-            mimeType: 'text/markdown',
-            text: `${item.agentGuide}${verificationBlock}\n`,
-          },
-        ],
-      };
-    }
-    return null;
-  }
-
   return null;
 }
 
@@ -311,10 +228,10 @@ export function getMcpPrompt(
                 '',
                 '1. **Prefer Shell & Files (`shell_exec`, `workspace_files`)** for code, data, and downloads — these keep running cleanly even during casual human desktop touches.',
                 '2. **Tiered GUI Routing**: Use `ui_observe` + `ui_act` (T1 CDP / T2 AT-SPI2) first; reserve `ui_pointer` and `ui_screenshot` for visual canvases or visual QA.',
-                '3. **Choose Real Domain Apps & Install on Demand**: Check `hi0://store/catalog` and pass `installIfMissing: true` to `app_launch` for real desktop apps (`gimp` for painting/raster art, `inkscape` for vector art, `blender` for 3D, `libreoffice-writer`/`calc`/`impress` for office docs, `vscode` for coding). Before driving an unfamiliar verified app, read `hi0://apps/<appId>/guide` via MCP resources.',
+                '3. **Install Any CLI or Wayland GUI App on Demand**: Built-in apps are minimal (`foot` terminal + Host GPU Browser via `app_launch("https://...")`). Whenever a task calls for real tools (`gimp`, `inkscape`, `libreoffice-calc`, `ffmpeg`, `pandoc`, VS Code `.deb`, or Python packages), install freely via `shell_exec` (`sudo apt-get update && sudo apt-get install -y <pkg>`, `uv`, or `.deb`/tarball + `hi0-app register`) — `sudo` is passwordless and kernel capability-locked so the egress firewall stays enforced. Newly installed Wayland-native `.desktop` apps are automatically discovered and immediately launchable via `app_launch`.',
                 '4. **Background Jobs**: Pass `background: true` to `shell_exec` for builds, dev servers, or training runs longer than 30s.',
                 '5. **Human Handoff**: Call `human_takeover` cleanly whenever login, 2FA, CAPTCHA, or payment appears.',
-                '6. **Pure Wayland & App Installation (No XWayland)**: Hi0 runs 100% pure Wayland on Linux ARM64 with XWayland intentionally disabled. Prefer verified Hi0 Store apps (`hi0://store/catalog`), Chromium browser tabs (`app_launch("https://...")`), local web services (`marimo`/`JupyterLab`), Wayland-native toolkits (GTK3/4, Qt5/6 Wayland, Electron Ozone Wayland, Gecko), or headless CLI. Do NOT install X11-only desktop clients (e.g. Debian ARM64 Blender GUI, ONLYOFFICE Desktop, WeChat/DingTalk Linux native, Krita, VLC 3, JetBrains Swing, WPS, Bruno, RStudio, Xmind); if an app fails with `WAYLAND_INCOMPATIBLE`, explain why and switch to its web version in Chromium, a Store alternative, or headless CLI.',
+                '6. **Pure Wayland Policy (No XWayland)**: Hi0 runs 100% pure Wayland on Linux with XWayland intentionally disabled. Prefer Host GPU Browser tabs (`app_launch("https://...")`), Wayland-native toolkits (GTK3/4, Qt5/6 Wayland — install `qt6-wayland`/`qtwayland5` if a Qt app needs the Wayland plugin, Electron Ozone Wayland, Gecko), or headless CLI. Do NOT install X11-only desktop clients (e.g. ONLYOFFICE Desktop, WeChat/DingTalk Linux native, Krita, VLC 3, JetBrains Swing, WPS, Bruno, RStudio, Xmind); if an app fails with `WAYLAND_INCOMPATIBLE`, explain why and switch to its web version in Host GPU Browser, a Wayland-native alternative, or headless CLI.',
                 '7. **Zero-Custody Passwords**: Hi0 never stores, captures, or custodies passwords or keys. Whenever login, 2FA, QR sign-in, or secret entry is needed, call `human_takeover` so the user enters credentials directly.',
               ].join('\n'),
             },

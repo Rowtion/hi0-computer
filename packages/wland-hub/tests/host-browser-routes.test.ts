@@ -468,7 +468,6 @@ function makeStubVm(overrides?: Partial<VmController> & Record<string, unknown>)
       apps: [],
     }),
     launchApp: async (app: string) => ({ ok: true, app }),
-    installApp: async () => ({ ok: true }),
     reset: async () => ({
       runtime: 'apple-container',
       vmName: 'hi0-test',
@@ -1053,7 +1052,6 @@ test('mcp-runtime routes default CDP to HostBrowser, keeps explicit cdpPort on c
       throw new Error('unused');
     },
     launchApp: async (app: string) => ({ ok: true, app }),
-    installApp: async () => ({ ok: true }),
     reset: async () => {
       throw new Error('unused');
     },

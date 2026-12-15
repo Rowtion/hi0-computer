@@ -3,7 +3,6 @@ import { t, tDynamic, type LocaleId, type MessageKey } from './i18n';
 
 export type GuestAppKind =
   | 'builtin'
-  | 'catalog'
   | 'desktop'
   | 'cli'
   | 'apt'
@@ -94,43 +93,15 @@ const CATEGORY_ALIAS_MAP: Record<string, UnifiedAppCategory> = {
 
 const KNOWN_APP_CATEGORY_BY_ID: Record<string, UnifiedAppCategory> = {
   __hi0_activity__: 'utility',
-  __hi0_store__: 'utility',
   __hi0_settings__: 'utility',
   chromium: 'utility',
   files: 'utility',
-  galculator: 'utility',
-  'gnome-calculator': 'utility',
-  baobab: 'utility',
-  'file-roller': 'utility',
-  'gnome-system-monitor': 'utility',
-  btop: 'utility',
-  keepassxc: 'utility',
   foot: 'dev',
-  vscode: 'dev',
-  marimo: 'dev',
-  jupyterlab: 'dev',
-  dbeaver: 'dev',
-  'gnome-text-editor': 'work',
-  papers: 'work',
-  'libreoffice-writer': 'work',
-  'libreoffice-calc': 'work',
-  obsidian: 'work',
-  siyuan: 'work',
-  zotero: 'work',
-  okular: 'work',
-  eog: 'create',
-  loupe: 'create',
-  celluloid: 'create',
-  blender: 'create',
-  losslesscut: 'create',
-  gimp: 'create',
-  inkscape: 'create',
-  'libreoffice-impress': 'create',
 };
 
 /**
- * Resolves any app (Store-installed, system builtin, sideloaded Linux .desktop,
- * or Agent-built app) into the single OS-wide 5+1 category model.
+ * Resolves any app (system builtin, dynamically discovered Linux .desktop,
+ * or user-registered app) into the single OS-wide 5+1 category model.
  */
 export function resolveUnifiedAppCategory(
   app: Pick<GuestAppInfo, 'id' | 'category'>,
@@ -144,31 +115,11 @@ export function resolveUnifiedAppCategory(
   return 'other';
 }
 
-export type LauncherTab = 'all' | 'installed' | 'catalog';
-
-export const LAUNCHER_TABS: ReadonlyArray<{ id: LauncherTab; label: string }> = [
-  { id: 'all', label: '全部' },
-  { id: 'installed', label: '已装' },
-  { id: 'catalog', label: '应用目录' },
-];
-
-export function getLocalizedLauncherTabLabel(
-  tab: LauncherTab,
-  localeOverride?: LocaleId,
-): string {
-  const fallback = LAUNCHER_TABS.find((item) => item.id === tab)?.label ?? tab;
-  return tDynamic(`catalog.tab.${tab}`, fallback, undefined, localeOverride);
-}
+export type LauncherTab = 'all' | 'installed';
 
 const HIDDEN_DESKTOP_IDS = new Set([
   'footclient',
   'foot-server',
-  'eog',
-  'loupe',
-  'papers',
-  'file-roller',
-  'org-gnome-fileroller',
-  'hi0-app-installer',
 ]);
 
 export const DEFAULT_GUEST_APPS: GuestAppInfo[] = [
@@ -192,16 +143,6 @@ export const DEFAULT_GUEST_APPS: GuestAppInfo[] = [
     pid: null,
     pinnedInDock: true,
   },
-  {
-    id: 'gnome-text-editor',
-    title: '文本编辑',
-    kind: 'builtin',
-    installed: true,
-    preinstalled: true,
-    running: false,
-    pid: null,
-    pinnedInDock: false,
-  },
 ];
 
 export function isDesktopGuiApp(app: Pick<GuestAppInfo, 'id' | 'kind'>): boolean {
@@ -216,34 +157,14 @@ export function formatAppTitle(
 ): string {
   if (app.id === 'files') return t('catalog.app.files', undefined, localeOverride);
   if (app.id === 'foot' || app.id === 'terminal') return t('catalog.app.terminal', undefined, localeOverride);
-  if (app.id === 'eog' || app.id === 'loupe' || app.id === 'papers' || app.id === 'preview') {
-    return t('catalog.app.preview', undefined, localeOverride);
-  }
-  if (app.id === 'gnome-text-editor' || app.id === 'notes') {
-    return t('catalog.app.textEditor', undefined, localeOverride);
-  }
-  if (app.id === 'celluloid' || app.id === 'videos') return t('catalog.app.videos', undefined, localeOverride);
   if (app.id === 'activity' || app.id === '__hi0_activity__') {
     return t('catalog.app.activity', undefined, localeOverride);
   }
-  if (app.id === '__hi0_store__') return t('catalog.app.store', undefined, localeOverride);
   if (app.id === '__hi0_settings__') return t('catalog.app.settings', undefined, localeOverride);
-  if (app.id === 'file-roller') return t('catalog.app.archiveManager', undefined, localeOverride);
-  if (app.id === 'siyuan') return t('catalog.app.siyuan', undefined, localeOverride);
-  if (app.id === 'gnome-calculator' || app.id === 'galculator') {
-    return t('catalog.app.calculator', undefined, localeOverride);
-  }
   const raw = app.title?.trim();
   if (raw) return raw;
   if (app.id === 'chromium') return 'Chromium';
   return app.id;
-}
-
-export function getLocalizedAppLabel(
-  app: Pick<GuestAppInfo, 'id' | 'title'>,
-  localeOverride?: LocaleId,
-): string {
-  return formatAppTitle(app, localeOverride);
 }
 
 function escapeRegExp(value: string): string {
@@ -386,28 +307,19 @@ export function computeDockApps(
   return result;
 }
 
-export function matchesLauncherTab(app: GuestAppInfo, tab: LauncherTab, hasQuery = false): boolean {
+export function matchesLauncherTab(app: GuestAppInfo, _tab: LauncherTab = 'all'): boolean {
   if (!isDesktopGuiApp(app)) return false;
-  if (tab === 'all') return hasQuery ? true : app.installed;
-  if (tab === 'installed') return app.installed;
-  if (tab === 'catalog') {
-    return (
-      app.kind === 'catalog' ||
-      app.kind === 'desktop' ||
-      (!app.kind && !isPinnedDockApp(app))
-    );
-  }
-  return true;
+  return app.installed !== false;
 }
 
 export function filterLauncherApps(
   apps: readonly GuestAppInfo[],
-  tab: LauncherTab,
-  query: string,
+  tab: LauncherTab = 'all',
+  query = '',
 ): GuestAppInfo[] {
   const q = query.trim().toLowerCase();
   const filtered = apps.filter((app) => {
-    if (!matchesLauncherTab(app, tab, Boolean(q))) return false;
+    if (!matchesLauncherTab(app, tab)) return false;
     if (!q) return true;
     const title = formatAppTitle(app).toLowerCase();
     const rawTitle = app.title?.trim().toLowerCase() ?? '';
@@ -424,8 +336,7 @@ export function filterLauncherApps(
   const groupRank = (app: GuestAppInfo): number => {
     if (app.running) return 0;
     if (app.kind === 'builtin') return 1;
-    if (app.installed) return 2;
-    return 3;
+    return 2;
   };
 
   return [...filtered].sort((a, b) => groupRank(a) - groupRank(b));
@@ -442,40 +353,10 @@ const KNOWN_WINDOW_APP_LABELS: Record<string, { id: string; label?: string; labe
   chromium: { id: 'chromium', label: 'Chromium' },
   'chromium-browser': { id: 'chromium', label: 'Chromium' },
   foot: { id: 'foot', labelKey: 'catalog.app.terminal' },
-  eog: { id: 'eog', labelKey: 'catalog.app.preview' },
-  'org.gnome.eog': { id: 'eog', labelKey: 'catalog.app.preview' },
-  'gnome-text-editor': { id: 'gnome-text-editor', labelKey: 'catalog.app.textEditor' },
-  'org.gnome.texteditor': { id: 'gnome-text-editor', labelKey: 'catalog.app.textEditor' },
-  papers: { id: 'eog', labelKey: 'catalog.app.preview' },
-  'org.gnome.papers': { id: 'eog', labelKey: 'catalog.app.preview' },
-  celluloid: { id: 'celluloid', labelKey: 'catalog.app.videos' },
-  'io.github.celluloid_player.celluloid': { id: 'celluloid', labelKey: 'catalog.app.videos' },
-  'org.gnome.fileroller': { id: 'file-roller', labelKey: 'catalog.app.archiveManager' },
-  'file-roller': { id: 'file-roller', labelKey: 'catalog.app.archiveManager' },
-  'com.microsoft.vscode': { id: 'vscode', label: 'VS Code' },
-  'md.obsidian.obsidian': { id: 'obsidian', label: 'Obsidian' },
-  'org.b3log.siyuan': { id: 'siyuan', labelKey: 'catalog.app.siyuan' },
-  siyuan: { id: 'siyuan', labelKey: 'catalog.app.siyuan' },
-  blender: { id: 'blender', label: 'Blender' },
-  'org.blender.blender': { id: 'blender', label: 'Blender' },
-  losslesscut: { id: 'losslesscut', label: 'LosslessCut' },
-  'no.mifi.losslesscut': { id: 'losslesscut', label: 'LosslessCut' },
-  zotero: { id: 'zotero', label: 'Zotero' },
-  'org.zotero.zotero': { id: 'zotero', label: 'Zotero' },
-  'org.inkscape.inkscape': { id: 'inkscape', label: 'Inkscape' },
-  'org.gimp.gimp': { id: 'gimp', label: 'GIMP' },
-  'gimp-3.0': { id: 'gimp', label: 'GIMP' },
-  gimp: { id: 'gimp', label: 'GIMP' },
   'libreoffice-startcenter': { id: 'libreoffice-startcenter', label: 'LibreOffice' },
   'libreoffice-writer': { id: 'libreoffice-writer', label: 'LibreOffice Writer' },
   'libreoffice-calc': { id: 'libreoffice-calc', label: 'LibreOffice Calc' },
   'libreoffice-impress': { id: 'libreoffice-impress', label: 'LibreOffice Impress' },
-  'org.kde.okular': { id: 'okular', label: 'Okular' },
-  'gnome-calculator': { id: 'gnome-calculator', labelKey: 'catalog.app.calculator' },
-  'org.gnome.calculator': { id: 'gnome-calculator', labelKey: 'catalog.app.calculator' },
-  dbeaver: { id: 'dbeaver', label: 'DBeaver CE' },
-  'chrome-127.0.0.1__-default': { id: 'marimo', label: 'marimo' },
-  'chrome-127.0.0.1__lab-default': { id: 'jupyterlab', label: 'JupyterLab' },
 };
 
 function resolveKnownWindowLabel(
@@ -567,7 +448,7 @@ export function resolveWindowAppBadge(
     };
   }
 
-  // 0. Exact wmAppIds whitelist match (StoreAppSpecV2 canonical binding)
+  // 0. Exact wmAppIds whitelist match
   if (lower) {
     const normLower = normalizeChromeAppId(lower);
     const exactWmMatch = guiApps.find((a) =>
@@ -586,16 +467,8 @@ export function resolveWindowAppBadge(
     }
   }
 
-  // 1. Chromium & local-service Chromium windows (e.g. marimo, JupyterLab, browser tabs)
+  // 1. Chromium browser windows
   if (lower.startsWith('chrome-')) {
-    const knownChrome = KNOWN_WINDOW_APP_LABELS[lower];
-    if (knownChrome) {
-      return {
-        id: knownChrome.id,
-        label: resolveKnownWindowLabel(knownChrome, localeOverride),
-        iconUrl: `/api/apps/${encodeURIComponent(knownChrome.id)}/icon`,
-      };
-    }
     const chromiumApp = guiApps.find((a) => a.id === 'chromium');
     return {
       id: 'chromium',
@@ -667,8 +540,4 @@ export function resolveWindowAppBadge(
     return { id: 'window', label: suffix.slice(0, 28), iconUrl: null };
   }
   return { id: 'window', label: t('catalog.app.generic', undefined, localeOverride), iconUrl: null };
-}
-
-export function isValidDebianPackageName(input: string): boolean {
-  return /^[a-z0-9][a-z0-9+.-]{1,63}$/.test(input.trim());
 }

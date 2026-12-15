@@ -73,7 +73,7 @@ async function handleToolCall(
     : 0;
   const fetchTimeoutMs = Math.max(
     90_000,
-    Math.min(Math.max(requestedTimeout + 30_000, name === 'app_launch' && args.installIfMissing ? 210_000 : 90_000), 330_000),
+    Math.min(Math.max(requestedTimeout + 30_000, 90_000), 330_000),
   );
 
   try {

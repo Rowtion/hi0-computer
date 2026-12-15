@@ -197,9 +197,6 @@ test('hub /mcp Streamable HTTP, /api/mcp/connect-info, and /ws/activity stream c
     async launchApp() {
       return { ok: true };
     },
-    async installApp() {
-      return { ok: true };
-    },
     async reset() {
       return this.status();
     },
@@ -586,9 +583,6 @@ test('blocking human_takeover waits for human handback, wipes guest clipboard, a
     },
     async launchApp() {
       return { ok: true, pid: 1 };
-    },
-    async installApp() {
-      return { ok: true };
     },
     async reset() {
       return this.status();

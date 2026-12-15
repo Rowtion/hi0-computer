@@ -9,7 +9,6 @@ export interface OsUserPermissions {
   desktopControl: boolean;
   shellExec: boolean;
   globalReadWrite: boolean;
-  installApps: boolean;
   systemAdmin: boolean;
 }
 
@@ -101,21 +100,18 @@ export const TRUST_LEVEL_PERMISSIONS: Record<OsUserTrustLevel, Readonly<OsUserPe
     desktopControl: true,
     shellExec: true,
     globalReadWrite: true,
-    installApps: true,
     systemAdmin: false,
   },
   sandbox: {
     desktopControl: true,
     shellExec: true,
     globalReadWrite: false,
-    installApps: false,
     systemAdmin: false,
   },
   readonly: {
     desktopControl: false,
     shellExec: false,
     globalReadWrite: false,
-    installApps: false,
     systemAdmin: false,
   },
 };
@@ -126,7 +122,6 @@ export const ADMIN_PERMISSIONS: Readonly<OsUserPermissions> = {
   desktopControl: true,
   shellExec: true,
   globalReadWrite: true,
-  installApps: true,
   systemAdmin: true,
 };
 
@@ -304,7 +299,6 @@ export class OsUserManager {
                   desktopControl: item.permissions?.desktopControl !== false,
                   shellExec: item.permissions?.shellExec !== false,
                   globalReadWrite: item.permissions?.globalReadWrite !== false,
-                  installApps: item.permissions?.installApps !== false,
                   systemAdmin: false,
                 };
             const token =

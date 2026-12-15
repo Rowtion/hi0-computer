@@ -139,56 +139,78 @@ class Hi0AppUniversalPathTests(unittest.TestCase):
                 [ai_file, "--no-sandbox"],
             )
 
-    def test_batch_apt_install_validates_and_requires_host_root_exec_without_sudo(self) -> None:
+    def test_sudo_apt_install_validates_and_runs_update_and_install_directly(self) -> None:
         from unittest import mock
 
-        bad = guest_launcher.install_apt_packages(["python3-pip", "bad;rm -rf /"])
+        bad = hi0_app.install_apt_packages(["python3-pip", "bad;rm -rf /"])
         self.assertFalse(bad["ok"])
-        self.assertEqual(bad.get("status"), 400)
+        self.assertIn("Invalid Debian package name", bad["error"])
 
-        # Unprivileged guiuser MUST NOT call sudo; returns structured HOST_ROOT_EXEC_REQUIRED
-        with mock.patch.object(guest_launcher, "_is_dpkg_installed", side_effect=lambda p: p == "curl"), \
-             mock.patch.object(guest_launcher.os, "geteuid", return_value=1000), \
-             mock.patch.object(guest_launcher.subprocess, "run") as run_mock:
-            denied = guest_launcher.install_apt_packages(["curl", "python3-pip", "git", "git"])
-            self.assertFalse(denied["ok"])
-            self.assertEqual(denied.get("status"), 403)
-            self.assertEqual(denied.get("code"), "HOST_ROOT_EXEC_REQUIRED")
-            self.assertEqual(denied.get("command"), ["/usr/local/sbin/hi0-install-app", "python3-pip", "git"])
-            run_mock.assert_not_called()
-
-        # When running as root (euid=0), invokes hi0-install-app directly without sudo
         calls: list[list[str]] = []
 
         def fake_run(cmd, **_kwargs):
             calls.append(list(cmd))
             return mock.Mock(returncode=0, stderr="", stdout="")
 
-        with mock.patch.object(guest_launcher, "_is_dpkg_installed", side_effect=lambda p: p == "curl"), \
-             mock.patch.object(guest_launcher, "_record_installed_pkg"), \
-             mock.patch.object(guest_launcher.os, "geteuid", return_value=0), \
-             mock.patch.object(guest_launcher.subprocess, "run", side_effect=fake_run):
-            ok = guest_launcher.install_apt_packages(["curl", "python3-pip", "git", "git"])
-            self.assertTrue(ok["ok"])
-            self.assertEqual(ok["installed"], ["python3-pip", "git"])
-            self.assertEqual(len(calls), 1)
-            self.assertEqual(calls[0], ["/usr/local/sbin/hi0-install-app", "python3-pip", "git"])
+        with mock.patch.object(hi0_app.subprocess, "run", side_effect=fake_run):
+            ok = hi0_app.install_apt_packages(["jq", "git", "git"])
+        self.assertTrue(ok["ok"], ok)
+        self.assertEqual(ok["packages"], ["jq", "git"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], ["sudo", "apt-get", "update"])
+        self.assertEqual(
+            calls[1],
+            ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "jq", "git"],
+        )
 
-    def test_hi0_app_cli_batch_install_posts_packages_list(self) -> None:
+    def test_hi0_app_cli_apt_and_deb_install_invoke_sudo_apt_directly(self) -> None:
         from unittest import mock
 
-        posted: list[tuple[str, str, dict]] = []
+        calls: list[list[str]] = []
 
-        def fake_http(method, path, payload=None, **_kwargs):
-            posted.append((method, path, payload or {}))
-            return {"ok": True, "packages": (payload or {}).get("packages", [])}
+        def fake_run(cmd, **_kwargs):
+            calls.append(list(cmd))
+            return mock.Mock(returncode=0, stderr="", stdout="")
 
-        with mock.patch.object(hi0_app, "_http_json", side_effect=fake_http):
+        with mock.patch.object(hi0_app.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(hi0_app, "_http_json") as http_mock:
+            # Batch APT packages
             rc = hi0_app.main(["install", "python3-pip", "python3-venv", "git", "--json"])
             self.assertEqual(rc, 0)
-            self.assertEqual(len(posted), 1)
-            self.assertEqual(posted[0][1], "/install")
-            self.assertEqual(posted[0][2], {"packages": ["python3-pip", "python3-venv", "git"]})
+            # Single APT package
+            rc_single = hi0_app.main(["install", "jq", "--json"])
+            self.assertEqual(rc_single, 0)
+            # Local .deb file
+            with tempfile.TemporaryDirectory() as tmp:
+                deb_file = os.path.join(tmp, "demo_1.0_arm64.deb")
+                with open(deb_file, "wb") as f:
+                    f.write(b"fake-deb")
+                rc_deb = hi0_app.main(["install", deb_file, "--json"])
+                self.assertEqual(rc_deb, 0)
+            http_mock.assert_not_called()
+
+        self.assertEqual(calls[0], ["sudo", "apt-get", "update"])
+        self.assertEqual(
+            calls[1],
+            ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "python3-pip", "python3-venv", "git"],
+        )
+        self.assertEqual(calls[2], ["sudo", "apt-get", "update"])
+        self.assertEqual(
+            calls[3],
+            ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "jq"],
+        )
+        self.assertEqual(calls[4], ["sudo", "apt-get", "update"])
+        self.assertEqual(calls[5][:5], ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install"])
+        self.assertTrue(calls[5][-1].endswith("demo_1.0_arm64.deb"))
+
+    def test_hi0_app_hints_have_no_stale_store_text(self) -> None:
+        hi0_app_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "hi0_app.py"))
+        with open(hi0_app_path, "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("Hi0 商店", src)
+        self.assertNotIn("Hi0 Store", src)
+        self.assertNotIn("商店中", src)
+        self.assertNotIn("graphics-3d", src)
 
 
 if __name__ == "__main__":

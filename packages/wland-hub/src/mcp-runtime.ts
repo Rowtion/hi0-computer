@@ -55,7 +55,6 @@ import {
 } from './runtime/workspace-files-engine.js';
 import { expandWindowAppNeedles, type ShadowCompositor } from './shadow-compositor.js';
 import type { LinkedHostFolder } from './space-config.js';
-import { STORE_CATALOG, type StoreAppSpecV2 } from './store-registry.js';
 import type {
   AtspiActResult,
   AtspiAppInfo,
@@ -112,16 +111,6 @@ export interface McpVmController {
   ensureRunning(): Promise<VmStatus>;
   launchApp(app: string, args?: string[]): Promise<LaunchAppResult>;
   getLaunchIssues?(app?: string): Promise<LaunchCompatibilityIssue[]>;
-  installApp(
-    app: string,
-    pkg?: string,
-    options?: {
-      extraPackages?: string[];
-      kind?: string;
-      artifactUrl?: string;
-      artifactSha256?: string;
-    },
-  ): Promise<{ ok: boolean; error?: string }>;
   reset(): Promise<VmStatus>;
   cdpTargets?(cdpPort?: number): Promise<CdpTarget[]>;
   cdpCommand?<T = unknown>(
@@ -336,7 +325,6 @@ function computeWindowVisibility(w: { x: number; y: number; width: number; heigh
 export interface CdpRouteResolution {
   useCdp: boolean;
   cdpPort?: number;
-  storeApp?: StoreAppSpecV2;
   isBrowserUrl?: boolean;
 }
 
@@ -386,87 +374,48 @@ function extractUrlHostPath(rawUrl?: string): { host?: string; path?: string; is
   }
 }
 
-function matchStoreAppForRoute(
+const KNOWN_ELECTRON_CDP_ROUTES: ReadonlyArray<{
+  cdpPort: number;
+  ids: readonly string[];
+  wmAppIds: readonly string[];
+}> = [
+  {
+    cdpPort: 9230,
+    ids: ['vscode', 'app-vscode', 'code', 'visual studio code'],
+    wmAppIds: ['code', 'code-url-handler', 'com.microsoft.vscode', 'vscode'],
+  },
+  {
+    cdpPort: 9231,
+    ids: ['obsidian', 'app-obsidian'],
+    wmAppIds: ['obsidian', 'md.obsidian.obsidian'],
+  },
+];
+
+function matchKnownElectronCdpPort(
   app?: string,
   win?: { appId: string; title: string },
-): StoreAppSpecV2 | undefined {
+): number | undefined {
   const appClean = app?.trim().toLowerCase();
   if (appClean) {
-    for (const item of STORE_CATALOG) {
-      if (item.kind === 'bundle') continue;
-      if (
-        item.id.toLowerCase() === appClean ||
-        item.appId?.toLowerCase() === appClean ||
-        item.title.toLowerCase() === appClean ||
-        item.wmAppIds?.some((w) => w.toLowerCase() === appClean)
-      ) {
-        return item;
-      }
-    }
-    if (appClean.startsWith('http://') || appClean.startsWith('https://')) {
-      const targetInfo = extractUrlHostPath(appClean);
-      for (const item of STORE_CATALOG) {
-        if (!item.url) continue;
-        const itemInfo = extractUrlHostPath(item.url);
-        if (itemInfo.host && itemInfo.host === targetInfo.host) {
-          if (!itemInfo.isLoopback || itemInfo.path === targetInfo.path) {
-            return item;
-          }
-        }
+    for (const entry of KNOWN_ELECTRON_CDP_ROUTES) {
+      if (entry.ids.includes(appClean) || entry.wmAppIds.includes(appClean)) {
+        return entry.cdpPort;
       }
     }
     return undefined;
   }
-
-  if (win) {
-    const winAppLower = (win.appId || '').trim().toLowerCase();
-    const chromeHint = parseChromeAppIdHint(win.appId || '');
-
-    for (const item of STORE_CATALOG) {
-      if (item.kind === 'bundle') continue;
-      if (
-        winAppLower &&
-        (item.wmAppIds?.some((w) => w.toLowerCase() === winAppLower) ||
-          item.appId?.toLowerCase() === winAppLower)
-      ) {
-        return item;
-      }
-    }
-
-    if (chromeHint?.host) {
-      for (const item of STORE_CATALOG) {
-        if (!item.url) continue;
-        const itemInfo = extractUrlHostPath(item.url);
-        if (!itemInfo.host) continue;
-        const hostMatches =
-          chromeHint.host === itemInfo.host ||
-          chromeHint.host.endsWith(`.${itemInfo.host}`) ||
-          itemInfo.host.endsWith(`.${chromeHint.host}`);
-        if (!hostMatches) continue;
-        if (itemInfo.isLoopback) {
-          if (chromeHint.path && itemInfo.path && itemInfo.path !== '/' && chromeHint.path.startsWith(itemInfo.path)) {
-            return item;
-          }
-          continue;
-        }
-        return item;
-      }
-    }
-
-    for (const item of STORE_CATALOG) {
-      if (item.kind === 'bundle') continue;
-      if (
-        winAppLower &&
-        item.wmAppIds?.some((w) => {
-          const wl = w.toLowerCase();
-          return wl.length >= 4 && winAppLower.includes(wl);
-        })
-      ) {
-        return item;
-      }
+  const winAppLower = (win?.appId || '').trim().toLowerCase();
+  if (!winAppLower) return undefined;
+  for (const entry of KNOWN_ELECTRON_CDP_ROUTES) {
+    if (entry.wmAppIds.includes(winAppLower) || entry.ids.includes(winAppLower)) {
+      return entry.cdpPort;
     }
   }
-
+  for (const entry of KNOWN_ELECTRON_CDP_ROUTES) {
+    if (entry.wmAppIds.some((w) => w.length >= 4 && winAppLower.includes(w))) {
+      return entry.cdpPort;
+    }
+  }
   return undefined;
 }
 
@@ -476,25 +425,16 @@ export function resolveCdpRoute(
   explicitCdpPort?: number,
 ): CdpRouteResolution {
   const validExplicitPort = parseValidCdpPort(explicitCdpPort);
-  const storeApp = matchStoreAppForRoute(app, app ? undefined : win) ?? (app ? undefined : matchStoreAppForRoute(undefined, win));
-
   if (validExplicitPort !== undefined) {
     return {
       useCdp: true,
       cdpPort: validExplicitPort,
-      ...(storeApp ? { storeApp } : {}),
     };
   }
 
-  if (storeApp) {
-    const storePort = parseValidCdpPort(storeApp.cdpPort);
-    if (storePort !== undefined) {
-      return { useCdp: true, cdpPort: storePort, storeApp };
-    }
-    if (storeApp.channels.includes('cdp')) {
-      return { useCdp: true, storeApp };
-    }
-    return { useCdp: false, storeApp };
+  const electronPort = matchKnownElectronCdpPort(app, app ? undefined : win);
+  if (electronPort !== undefined) {
+    return { useCdp: true, cdpPort: electronPort };
   }
 
   if (app) {
@@ -524,14 +464,12 @@ export function selectCdpTargetForApp(
   ctx: {
     app?: string;
     win?: { appId: string; title: string };
-    storeApp?: StoreAppSpecV2;
   },
 ): CdpTarget | undefined {
   const pages = targets.filter((t) => t.type === 'page' && t.targetId);
   if (pages.length === 0) return undefined;
 
   const expectedUrls: string[] = [];
-  if (ctx.storeApp?.url) expectedUrls.push(ctx.storeApp.url);
   if (ctx.app && /^https?:\/\//i.test(ctx.app.trim())) expectedUrls.push(ctx.app.trim());
 
   const chromeHint = ctx.win?.appId ? parseChromeAppIdHint(ctx.win.appId) : null;
@@ -539,7 +477,6 @@ export function selectCdpTargetForApp(
     .replace(/\s*[-—–]\s*chromium\s*$/i, '')
     .trim()
     .toLowerCase();
-  const storeTitle = ctx.storeApp?.title?.trim().toLowerCase() ?? '';
 
   let best: CdpTarget | undefined;
   let bestScore = 0;
@@ -599,14 +536,6 @@ export function selectCdpTargetForApp(
         (tTitleLower.includes(cleanWinTitle) || cleanWinTitle.includes(tTitleLower))
       ) {
         score += 40;
-      }
-    }
-
-    if (storeTitle && storeTitle.length >= 2) {
-      if (tTitleLower === storeTitle) {
-        score += 45;
-      } else if (tTitleLower.includes(storeTitle)) {
-        score += 25;
       }
     }
 
@@ -1223,7 +1152,6 @@ export function createMcpRuntime(options: {
       const list = shadow.windows();
       const byShortRef = resolveCompactWindowRef(query.app, list);
       if (byShortRef) return byShortRef;
-      const storeApp = matchStoreAppForRoute(query.app);
       const needles: string[] = [];
       const pushNeedle = (val?: string) => {
         const clean = val?.trim().toLowerCase();
@@ -1244,19 +1172,6 @@ export function createMcpRuntime(options: {
       ) {
         pushNeedle('chromium');
         pushNeedle('chrome-');
-      }
-      if (storeApp) {
-        pushNeedle(storeApp.appId);
-        pushNeedle(storeApp.title);
-        for (const wmId of storeApp.wmAppIds ?? []) pushNeedle(wmId);
-        if (storeApp.url) {
-          const info = extractUrlHostPath(storeApp.url);
-          if (info.host && !info.isLoopback) pushNeedle(info.host);
-          if (info.path && info.path !== '/') {
-            const seg = info.path.split('/').filter(Boolean).pop();
-            if (seg) pushNeedle(seg);
-          }
-        }
       }
       // Prefer focused matching windows so newly opened dialogs/floating panels (e.g., XML Editor, Find) win over background windows.
       const orderedList = [...list].sort((a, b) => Number(Boolean(b.focused)) - Number(Boolean(a.focused)));
@@ -1280,7 +1195,7 @@ export function createMcpRuntime(options: {
     if (!hostBrowser?.shouldRouteDefaultCdp() && !vm?.cdpTargets) return undefined;
     const shouldResolve =
       Boolean(cdpRoute.isBrowserUrl) ||
-      Boolean(cdpRoute.storeApp) ||
+      Boolean(cdpRoute.cdpPort) ||
       Boolean(ctx.win?.appId?.toLowerCase().startsWith('chrome-')) ||
       Boolean(ctx.win?.title?.trim());
     if (!shouldResolve) return undefined;
@@ -1288,7 +1203,6 @@ export function createMcpRuntime(options: {
     const picked = selectCdpTargetForApp(targets, {
       app: ctx.app,
       win: ctx.win,
-      storeApp: cdpRoute.storeApp,
     });
     return picked?.targetId;
   }
@@ -2237,15 +2151,20 @@ export function createMcpRuntime(options: {
         }
         if (!vm) return makeFail('INTERNAL_ERROR', 'VM controller not configured');
         hostBrowser?.markWaylandActive();
-        const installIfMissing = Boolean(input.installIfMissing);
-        const st =
-          installIfMissing || shadow ? await vm.status().catch(() => null) : null;
+        const st = await vm.status().catch(() => null);
         const appInfo = st?.apps.find((a) => a.id === app);
-        if (installIfMissing && !isDirectLaunchTarget(app) && (!appInfo || !appInfo.installed)) {
-          const installed = await vm.installApp(app);
-          if (!installed.ok) {
-            return makeFail('ACTION_BLOCKED', installed.error ?? `Failed to install ${app}`);
-          }
+        const missingAppHint =
+          `App "${app}" is not installed yet. Install any Linux app directly via shell (` +
+          '`sudo apt-get update && sudo apt-get install -y <pkg>`, `uv`, or `.deb`/tarball + `hi0-app register`' +
+          `), then call app_launch("${app}") again. Newly installed Wayland-native GUI apps are automatically discovered via .desktop files.`;
+        if (!isDirectLaunchTarget(app) && appInfo && !appInfo.installed) {
+          return makeFail(
+            'ACTION_BLOCKED',
+            `App "${app}" is not installed.`,
+            'safe',
+            'not_delivered',
+            { hint: missingAppHint },
+          );
         }
         const beforeKeys = shadow
           ? new Set(shadow.windows().map((w) => w.key))
@@ -2271,7 +2190,18 @@ export function createMcpRuntime(options: {
               },
             );
           }
-          return makeFail('ACTION_BLOCKED', res.error ?? `Failed to launch ${app}`);
+          const isMissing =
+            !isDirectLaunchTarget(app) &&
+            (!appInfo ||
+              !appInfo.installed ||
+              /unknown app|not installed|not found|no such/i.test(res.error ?? ''));
+          return makeFail(
+            'ACTION_BLOCKED',
+            res.error ?? `Failed to launch ${app}`,
+            'safe',
+            'not_delivered',
+            isMissing ? { hint: missingAppHint } : undefined,
+          );
         }
         let windowInfo: Record<string, unknown> | undefined;
         if (shadow) {

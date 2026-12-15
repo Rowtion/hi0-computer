@@ -7,7 +7,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { DevPortProxyManager } from '../src/dev-port-proxy.js';
 import { DockerVmDriver } from '../src/docker-vm-driver.js';
-import { AppleContainerVmDriver } from '../src/vm-driver.js';
+import { HI0_EGRESS_FIREWALL_APPLY_PY } from '../src/network-egress.js';
+import { AppleContainerVmDriver, type GuestExecSpec } from '../src/vm-driver.js';
+import { buildGuestCapLockedUserExecArgs, GUEST_SETPRIV_ARGS } from '../src/vm-exec-security.js';
 import { WslVmDriver } from '../src/wsl-vm-driver.js';
 
 test('P0-4b: AppleContainerVmDriver provisions per-boot HI0_LAUNCHER_TOKEN, exposes getLauncherAuthHeaders, and scrubs shelluser env', () => {
@@ -126,9 +128,8 @@ test('P0-4a/b: BaseHttpGuestVmDriver attaches X-Hi0-Launcher-Token to all launch
     await vm.getGuestSystemStatus();
     await vm.setTheme('dark');
     await vm.getEnvironment();
-    await vm.getCapabilities();
 
-    assert.ok(received.length >= 15, `Expected at least 15 authenticated launcher requests, got ${received.length}`);
+    assert.ok(received.length >= 14, `Expected at least 14 authenticated launcher requests, got ${received.length}`);
     for (const item of received) {
       assert.equal(
         item.token,
@@ -285,5 +286,238 @@ test('P0-4b integration: DevPortProxyManager attaches launcher auth headers to /
   } finally {
     await proxy.close();
     await new Promise<void>((r) => launcherSrv.close(() => r()));
+  }
+});
+
+test('Plan A security: Apple, Docker, and WSL drivers wrap all guest user commands via root -> env -> setpriv cap-lock without --no-new-privs', () => {
+  const expectedSetpriv = [
+    'setpriv',
+    '--reuid=1000',
+    '--regid=1000',
+    '--init-groups',
+    '--inh-caps=-net_admin,-net_raw',
+    '--bounding-set=-net_admin,-net_raw',
+    '--',
+  ];
+  assert.deepEqual([...GUEST_SETPRIV_ARGS], expectedSetpriv);
+
+  const helperArgv = buildGuestCapLockedUserExecArgs(['/bin/bash', '-lc', 'sudo id']);
+  assert.deepEqual(helperArgv, [
+    '/usr/bin/env',
+    '-u',
+    'HI0_LAUNCHER_TOKEN',
+    'HOME=/home/guiuser',
+    'USER=guiuser',
+    'LOGNAME=guiuser',
+    ...expectedSetpriv,
+    '/bin/bash',
+    '-lc',
+    'sudo id',
+  ]);
+  assert.equal(helperArgv.includes('--no-new-privs'), false);
+
+  class InspectAppleDriver extends AppleContainerVmDriver {
+    exposeShellSpec(cmd: string, cwd: string): GuestExecSpec {
+      return this.buildShellExecSpec(cmd, cwd);
+    }
+    exposePythonExecSpec(py: string, arg: string): GuestExecSpec {
+      return this.buildGuestPythonExecSpec(py, arg);
+    }
+  }
+  class InspectDockerDriver extends DockerVmDriver {
+    exposeShellSpec(cmd: string, cwd: string): GuestExecSpec {
+      return this.buildShellExecSpec(cmd, cwd);
+    }
+    exposePythonExecSpec(py: string, arg: string): GuestExecSpec {
+      return this.buildGuestPythonExecSpec(py, arg);
+    }
+  }
+  class InspectWslDriver extends WslVmDriver {
+    exposeShellSpec(cmd: string, cwd: string): GuestExecSpec {
+      return this.buildShellExecSpec(cmd, cwd);
+    }
+    exposePythonExecSpec(py: string, arg: string): GuestExecSpec {
+      return this.buildGuestPythonExecSpec(py, arg);
+    }
+  }
+
+  const assertCapLockedUserSpec = (spec: GuestExecSpec, label: string, expectedTail: string[]) => {
+    const uIdx = spec.args.indexOf('-u');
+    assert.ok(uIdx >= 0, `${label}: must pass -u root`);
+    assert.equal(spec.args[uIdx + 1], 'root', `${label}: must enter as root before setpriv`);
+    assert.equal(spec.args.includes('--no-new-privs'), false, `${label}: must NOT pass --no-new-privs`);
+
+    const envIdx = spec.args.indexOf('/usr/bin/env');
+    assert.ok(envIdx > uIdx, `${label}: must invoke /usr/bin/env after -u root`);
+    assert.deepEqual(
+      spec.args.slice(envIdx, envIdx + 6),
+      ['/usr/bin/env', '-u', 'HI0_LAUNCHER_TOKEN', 'HOME=/home/guiuser', 'USER=guiuser', 'LOGNAME=guiuser'],
+      `${label}: must scrub HI0_LAUNCHER_TOKEN and set guiuser HOME/USER/LOGNAME before setpriv`,
+    );
+    const setprivIdx = spec.args.indexOf('setpriv');
+    assert.equal(setprivIdx, envIdx + 6, `${label}: setpriv must immediately follow /usr/bin/env vars`);
+    assert.deepEqual(
+      spec.args.slice(setprivIdx, setprivIdx + expectedSetpriv.length),
+      expectedSetpriv,
+      `${label}: must pass exact Plan A setpriv flags`,
+    );
+    assert.deepEqual(
+      spec.args.slice(setprivIdx + expectedSetpriv.length),
+      expectedTail,
+      `${label}: target command argv must immediately follow setpriv --`,
+    );
+  };
+
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-plan-a-'));
+  try {
+    const drivers = [
+      { name: 'apple', d: new InspectAppleDriver({ baseDataDir: dir, egressPolicy: { mode: 'allowlist', allowedDomains: ['pypi.org'] } }) },
+      { name: 'docker', d: new InspectDockerDriver({ baseDataDir: dir, egressPolicy: { mode: 'allowlist', allowedDomains: ['pypi.org'] } }) },
+      { name: 'wsl', d: new InspectWslDriver({ baseDataDir: dir, egressPolicy: { mode: 'allowlist', allowedDomains: ['pypi.org'] } }) },
+    ] as const;
+
+    for (const { name, d } of drivers) {
+      const shSpec = d.exposeShellSpec('sudo apt-get update', '/workspace/sub');
+      assertCapLockedUserSpec(shSpec, `${name}:shell`, ['/bin/bash', '-lc', 'sudo apt-get update']);
+      assert.ok(shSpec.args.includes('/workspace/sub'), `${name}:shell must preserve cwd`);
+
+      const pyExecSpec = d.exposePythonExecSpec('print(1)', 'foot');
+      assertCapLockedUserSpec(pyExecSpec, `${name}:pyExec`, ['python3', '-c', 'print(1)', 'foot']);
+
+      const pyGuiSpec = d.buildGuestPythonSpawnSpec(['-u', '-c', 'pass'], { cwd: '/workspace', user: 'guiuser' });
+      assertCapLockedUserSpec(pyGuiSpec, `${name}:pyGui`, ['python3', '-u', '-c', 'pass']);
+
+      const pyLegacyShellSpec = d.buildGuestPythonSpawnSpec(['-c', 'pass'], { cwd: '/workspace', user: 'shelluser' });
+      assertCapLockedUserSpec(pyLegacyShellSpec, `${name}:pyShelluser`, ['python3', '-c', 'pass']);
+
+      const codeModeSpec = d.buildCodeModeSpawnSpec('print("hi")', '/workspace');
+      assertCapLockedUserSpec(codeModeSpec, `${name}:codeMode`, ['python3', '-u', '-c', 'print("hi")']);
+
+      const rootSpec = d.buildGuestPythonSpawnSpec(['-', '{}'], { cwd: '/workspace', user: 'root', interactive: true });
+      assert.equal(rootSpec.args.includes('setpriv'), false, `${name}:root spawn must NOT drop caps`);
+      assert.equal(rootSpec.args.includes('/usr/bin/env'), false, `${name}:root spawn must NOT scrub env`);
+    }
+
+    // DockerVmDriver also forwards egress policy env vars on container creation
+    const dockerRunArgs = (drivers[1].d as InspectDockerDriver).buildContainerRunArgs();
+    assert.ok(dockerRunArgs.includes('HI0_EGRESS_MODE=allowlist'));
+    assert.ok(dockerRunArgs.includes('HI0_EGRESS_ALLOWED_DOMAINS=pypi.org'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Plan A security: ensureRunning pushes host-authoritative HI0_EGRESS_FIREWALL_APPLY_PY via root stdin on boot and reconnect', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-fw-boot-'));
+  const expectedToken = 'd'.repeat(64);
+  const srv = createServer((req, res) => {
+    const hdr = req.headers['x-hi0-launcher-token'];
+    const token = Array.isArray(hdr) ? hdr[0] : hdr;
+    if (token !== expectedToken) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false }));
+      return;
+    }
+    // Simulate a container whose on-disk health claims firewallActive:true (potentially tampered)
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        waylandReady: true,
+        firewallActive: true,
+        blockedCidrs: ['10.0.0.0/8'],
+        apps: [{ id: 'foot', title: 'Terminal', kind: 'builtin', installed: true, preinstalled: true, running: false, pid: null }],
+      }),
+    );
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const addr = srv.address();
+  assert.ok(addr && typeof addr === 'object');
+
+  const pushedPayloads: Array<{ argv: string[]; stdinLen: number; matchesHostScript: boolean; user?: string; interactive?: boolean }> = [];
+  let failPush = false;
+
+  class BootFirewallTestDriver extends AppleContainerVmDriver {
+    override async ensureSystemStarted(): Promise<void> {}
+    protected override async ensureGuestStartedUnlocked(): Promise<void> {}
+    override async isVmRunning(): Promise<boolean> {
+      return true;
+    }
+    override buildGuestPythonSpawnSpec(
+      pythonArgs: readonly string[],
+      options?: { cwd?: string; user?: 'root' | 'shelluser' | 'guiuser'; interactive?: boolean },
+    ): GuestExecSpec {
+      const nodeHelper = [
+        'let buf = "";',
+        'process.stdin.setEncoding("utf8");',
+        'process.stdin.on("data", (c) => { buf += c; });',
+        'process.stdin.on("end", () => {',
+        '  if (process.env.TEST_FAIL_PUSH === "1") { process.stderr.write("iptables failed\\n"); process.exit(1); }',
+        '  const req = JSON.parse(process.argv[1]);',
+        '  const matchesHost = buf === process.env.EXPECTED_FW_PY;',
+        '  process.stdout.write(JSON.stringify({',
+        '    ok: matchesHost,',
+        '    firewallActive: matchesHost,',
+        '    egressMode: req.mode,',
+        '    blockedCidrs: ["10.0.0.0/8", "169.254.0.0/16"],',
+        '  }) + "\\n");',
+        '});',
+      ].join('\n');
+      pushedPayloads.push({
+        argv: [...pythonArgs],
+        stdinLen: HI0_EGRESS_FIREWALL_APPLY_PY.length,
+        matchesHostScript: true,
+        user: options?.user,
+        interactive: options?.interactive,
+      });
+      return {
+        command: process.execPath,
+        args: ['-e', nodeHelper, pythonArgs[1] ?? '{}'],
+        env: {
+          ...process.env,
+          EXPECTED_FW_PY: HI0_EGRESS_FIREWALL_APPLY_PY,
+          TEST_FAIL_PUSH: failPush ? '1' : '0',
+        },
+      };
+    }
+  }
+
+  try {
+    const vm = new BootFirewallTestDriver({
+      baseDataDir: dir,
+      workspaceDir: join(dir, 'space'),
+      launcherPort: addr.port,
+      launcherToken: expectedToken,
+    });
+
+    // 1. Default mode ('all'): boot/reconnect MUST still push host-authoritative firewall script via root stdin
+    const st1 = await vm.ensureRunning();
+    assert.equal(st1.waylandReady, true);
+    assert.equal(st1.firewallActive, true);
+    assert.deepEqual(st1.blockedCidrs, ['10.0.0.0/8', '169.254.0.0/16']);
+    assert.equal(pushedPayloads.length, 1);
+    assert.equal(pushedPayloads[0]?.argv[0], '-');
+    assert.equal(pushedPayloads[0]?.user, 'root');
+    assert.equal(pushedPayloads[0]?.interactive, true);
+    assert.equal(JSON.parse(pushedPayloads[0]!.argv[1]!).mode, 'all');
+
+    // 2. Reconnect with allowlist policy pushes updated allowlist via root stdin
+    vm.setEgressPolicy({ mode: 'allowlist', allowedDomains: ['deb.debian.org'] });
+    const st2 = await vm.ensureRunning();
+    assert.equal(st2.firewallActive, true);
+    assert.equal(pushedPayloads.length, 2);
+    assert.deepEqual(JSON.parse(pushedPayloads[1]!.argv[1]!), {
+      mode: 'allowlist',
+      allowedDomains: ['deb.debian.org'],
+    });
+
+    // 3. Fail-closed reporting: if host-authoritative push fails, firewallActive MUST be false (never trust container health)
+    failPush = true;
+    const st3 = await vm.ensureRunning();
+    assert.equal(st3.waylandReady, true);
+    assert.equal(st3.firewallActive, false);
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+    rmSync(dir, { recursive: true, force: true });
   }
 });

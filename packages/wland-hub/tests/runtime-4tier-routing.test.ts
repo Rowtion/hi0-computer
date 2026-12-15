@@ -39,9 +39,6 @@ function makeBaseVm(overrides: Partial<McpVmController> = {}): McpVmController {
     async launchApp(app) {
       return { ok: true, app };
     },
-    async installApp(app) {
-      return { ok: true, app };
-    },
     async reset() {
       return this.status();
     },
@@ -102,13 +99,13 @@ test('resolveCdpRoute routes Electron Store apps, WebApps, explicit ports, and n
   assert.equal(chromeWin.useCdp, true);
   assert.equal(chromeWin.cdpPort, undefined);
 
-  // Local-service Store app (marimo) resolves via STORE_CATALOG wmAppIds
+  // Local-service Chromium app window resolves to CDP via chrome-* prefix
   const marimoByWin = resolveCdpRoute(undefined, {
     appId: 'chrome-127.0.0.1__-Default',
     title: 'marimo',
   });
   assert.equal(marimoByWin.useCdp, true);
-  assert.equal(marimoByWin.storeApp?.appId, 'marimo');
+  assert.equal(marimoByWin.cdpPort, undefined);
 
   // Native non-CDP Store apps never misroute to Chromium even when a Chromium window is passed
   for (const nativeApp of ['gimp', 'okular', 'gnome-calculator', 'aisleriot', 'libreoffice-writer']) {
@@ -149,17 +146,17 @@ test('selectCdpTargetForApp selects matching WebApp page target over unrelated t
     appId: 'chrome-hoppscotch.io__-Default',
     title: 'Hoppscotch',
   });
+  assert.equal(hoppRoute.useCdp, true);
   const pickedHopp = selectCdpTargetForApp(targets, {
     win: { appId: 'chrome-hoppscotch.io__-Default', title: 'Hoppscotch' },
-    storeApp: hoppRoute.storeApp,
   });
   assert.equal(pickedHopp?.targetId, 'TAB_HOPP');
 
   // Direct URL must match path (/apps/draw-guess), not /browser/t/t0
   const drawRoute = resolveCdpRoute('http://127.0.0.1:8081/apps/draw-guess');
+  assert.equal(drawRoute.useCdp, true);
   const pickedDraw = selectCdpTargetForApp(targets, {
     app: 'http://127.0.0.1:8081/apps/draw-guess',
-    storeApp: drawRoute.storeApp,
   });
   assert.equal(pickedDraw?.targetId, 'TAB_DRAW');
 });

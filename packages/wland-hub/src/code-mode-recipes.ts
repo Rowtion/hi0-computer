@@ -21,7 +21,7 @@ export const CODE_MODE_RECIPES: readonly CodeModeRecipe[] = [
     title: 'Spreadsheets & Financial Models (LibreOffice Calc + openpyxl)',
     keywords: ['calc', 'excel', 'xlsx', 'spreadsheet', 'table', 'chart', 'formula', 'model', 'csv', '表格', '财务', '模型', '收入', '图表'],
     summary:
-      'NEVER build spreadsheets cell-by-cell with mouse clicks. Generate the full styled .xlsx with real Excel formulas and embedded charts in Python (openpyxl) in 1s, launch it in libreoffice-calc to showcase on stage, and call hi0.deliver(path, title).',
+      'NEVER build spreadsheets cell-by-cell with mouse clicks. Generate the full styled .xlsx with real Excel formulas and embedded charts in Python (preinstalled openpyxl) in 1s, install `libreoffice-calc` via `sudo apt-get` if needed to showcase on stage, and call hi0.deliver(path, title).',
     language: 'python',
     example: `import os
 import openpyxl
@@ -104,7 +104,7 @@ hi0.result({"file": out})`,
     title: 'Charts, Posters & Vector Diagrams (matplotlib / Pillow / SVG / Inkscape)',
     keywords: ['image', 'png', 'svg', 'diagram', 'poster', 'chart', 'plot', 'gimp', 'inkscape', 'pillow', 'matplotlib', '画图', '海报', '架构图', '图片'],
     summary:
-      'Render crisp charts via matplotlib, raster edits via Pillow, or clean SVG architecture diagrams directly in Python (optionally opening in Inkscape/GIMP for stage preview), then call hi0.deliver(path, title).',
+      'Render crisp charts via matplotlib (install with `uv` or `sudo apt-get` if missing), raster edits via Pillow, or clean SVG architecture diagrams directly in Python (optionally installing & opening in Inkscape/GIMP for stage preview), then call hi0.deliver(path, title).',
     language: 'python',
     example: `import os
 import matplotlib
@@ -121,6 +121,32 @@ out = os.path.join(out_dir, "growth_chart.png")
 fig.savefig(out, bbox_inches="tight")
 hi0.deliver(out, "Quarterly Growth Chart")
 hi0.result({"file": out})`,
+  },
+  {
+    id: 'install_apps_packages',
+    title: 'Install Linux Apps & Python Packages on Demand (sudo apt + uv)',
+    keywords: ['install', 'apt', 'sudo', 'uv', 'pip', 'package', 'gimp', 'inkscape', 'libreoffice', 'ffmpeg', 'pandoc', 'vscode', 'deb', '安装', '软件', '依赖', '工具'],
+    summary:
+      'The container ships minimal (`foot` terminal + Host GPU Browser + `uv` + passwordless capability-locked `sudo`). Install any CLI tool, Python package (`uv`), or Wayland-native GUI app (`sudo apt-get update && sudo apt-get install -y ...`, or `.deb`/tarball + `hi0-app register`) on demand — newly installed `.desktop` apps are auto-discovered and immediately launchable via `hi0.app.launch(...)`. Avoid X11-only GUI apps (no XWayland).',
+    language: 'python',
+    example: `import shutil, subprocess
+
+hi0.phase("Install Inkscape & Python helpers")
+if not shutil.which("inkscape"):
+    subprocess.run(
+        ["sudo", "apt-get", "update"],
+        check=True,
+    )
+    subprocess.run(
+        ["sudo", "apt-get", "install", "-y", "--no-install-recommends", "inkscape"],
+        check=True,
+    )
+# Install Python packages quickly with preinstalled uv:
+# subprocess.run(["uv", "pip", "install", "--system", "matplotlib", "pillow"], check=True)
+
+# Newly installed Wayland-native .desktop apps are auto-discovered immediately:
+hi0.app.launch("inkscape", layout="maximize")
+hi0.result({"installed": "inkscape"})`,
   },
   {
     id: 'gui_loop_batch',

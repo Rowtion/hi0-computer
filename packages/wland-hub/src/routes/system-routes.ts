@@ -12,18 +12,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, join } from 'node:path';
 import { pipeline } from 'node:stream';
 import { promisify } from 'node:util';
-import type { AppIconStore } from '../app-icons.js';
 import type { MacAppUpdater } from '../app-updater.js';
-import {
-  buildCapabilityPackViews,
-  CAPABILITY_PRESETS,
-  computeRecommendedQuota,
-  findCapabilityPack,
-  isCapabilityPackId,
-  resolveCapabilitySelection,
-  type CapabilityPackId,
-  type GuestCapabilityState,
-} from '../capability-packs.js';
 import type { DevPortProxyManager } from '../dev-port-proxy.js';
 import type { HostDockerRelayManager } from '../docker-relay.js';
 import type { HostEgressProxy } from '../egress-proxy.js';
@@ -34,18 +23,10 @@ import type {
   NetworkEgressPolicy,
   NetworkEgressRefresher,
 } from '../network-egress.js';
-import { getDefaultGuestArch, openExternalUrlOnHost, type GuestArch } from '../platform.js';
+import { openExternalUrlOnHost } from '../platform.js';
 import type { RuntimeBootstrapManager } from '../runtime-bootstrap.js';
 import type { ShadowCompositor } from '../shadow-compositor.js';
 import type { SpaceConfigManager, SpaceState } from '../space-config.js';
-import {
-  buildStoreCatalogView,
-  collectRequiredCapabilities,
-  computeCapabilitiesInUse,
-  findStoreItem,
-  resolveStoreItemArtifact,
-  STORE_CATEGORIES,
-} from '../store-registry.js';
 import {
   executeUninstall,
   inspectUninstallPlan,
@@ -58,7 +39,7 @@ import {
   DEFAULT_RELEASES_PAGE_URL,
   parseAllowedExternalHostUrl,
 } from '../update-checker.js';
-import type { GuestAppInfo, VmStatus } from '../vm-driver.js';
+import type { VmStatus } from '../vm-driver.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -146,15 +127,10 @@ function isDemoBlockedSystemRoute(method: string, pathname: string): boolean {
   if (method === 'PUT' && pathname === '/api/wallpaper/state') return true;
   if (method === 'POST' && pathname === '/api/wallpaper') return true;
   if (method === 'DELETE' && pathname === '/api/wallpaper') return true;
-  if (method === 'POST' && pathname === '/api/store/install') return true;
-  if (method === 'DELETE' && pathname === '/api/store/app') return true;
   if (method === 'DELETE' && pathname === '/api/system/egress/violations') return true;
   if (method === 'POST' && pathname === '/api/system/open-external') return true;
   if (method === 'GET' && pathname === '/api/system/uninstall-plan') return true;
   if (method === 'POST' && pathname === '/api/system/uninstall') return true;
-  if (method === 'POST' && pathname === '/api/capabilities/install') return true;
-  if (method === 'POST' && pathname === '/api/capabilities/uninstall') return true;
-  if (method === 'DELETE' && pathname === '/api/capabilities') return true;
   return false;
 }
 
@@ -309,7 +285,6 @@ export function createSystemRouteHandler(deps: {
   preferencesStorePath: string | null;
   hostCpuCores: number;
   hostMemoryGb: number;
-  iconStore: AppIconStore;
   appUpdater: MacAppUpdater;
   checkForUpdate?: typeof checkForHi0Update;
   egressProxy: HostEgressProxy | null;
@@ -322,43 +297,8 @@ export function createSystemRouteHandler(deps: {
   devPortProxy: DevPortProxyManager;
   recentMcpClients: Map<string, number>;
   vm?: {
-    guestArch?: GuestArch;
     status: () => Promise<VmStatus>;
     getEnvironment?: () => Promise<Record<string, unknown>>;
-    getCapabilities?: () => Promise<{
-      ok: boolean;
-      packs?: GuestCapabilityState[];
-      enabledIds?: string[];
-      error?: string;
-    }>;
-    installCapabilities?: (ids: string[]) => Promise<{
-      ok: boolean;
-      installed?: string[];
-      failedId?: string;
-      packs?: GuestCapabilityState[];
-      enabledIds?: string[];
-      error?: string;
-    }>;
-    uninstallCapability?: (id: string) => Promise<{
-      ok: boolean;
-      removed?: string;
-      packs?: GuestCapabilityState[];
-      enabledIds?: string[];
-      error?: string;
-    }>;
-    installApp: (
-      app: string,
-      pkg?: string,
-      options?: {
-        extraPackages?: string[];
-        kind?: string;
-        artifactUrl?: string;
-        artifactSha256?: string;
-      },
-    ) => Promise<{ ok: boolean; error?: string }>;
-    uninstallApp?: (
-      id: string,
-    ) => Promise<{ ok: boolean; uninstalled?: string; apps?: GuestAppInfo[]; error?: string }>;
     setTheme?: (theme: 'light' | 'dark') => Promise<Record<string, unknown>>;
   };
   getSystemPreferences: () => SystemPreferences;
@@ -373,10 +313,6 @@ export function createSystemRouteHandler(deps: {
   getLastEgressStatus: () => NetworkEgressApplyStatus;
   isQuotaRestartRequired: () => boolean;
   applyAndRecordEgressPolicy: (policy: NetworkEgressPolicy) => Promise<NetworkEgressApplyStatus>;
-  invalidateAppsCache: () => void;
-  extractEnvPythonPackages: (
-    envInfo: Record<string, unknown> | null,
-  ) => Array<{ name: string; version: string }>;
   buildUninstallerDeps: () => UninstallerDeps;
   abortActiveCodeModeRuns: () => void;
   setCurrentSpaceState: (next: SpaceState) => void;
@@ -617,243 +553,6 @@ export function createSystemRouteHandler(deps: {
       } catch (err) {
         deps.sendJson(res, 400, { ok: false, error: (err as Error).message });
       }
-      return true;
-    }
-
-    if (req.method === 'GET' && url.pathname === '/api/store/catalog') {
-      const [vmStatus, envInfo] = await Promise.all([
-        deps.vm ? deps.vm.status().catch(() => null) : Promise.resolve(null),
-        deps.vm?.getEnvironment ? deps.vm.getEnvironment().catch(() => null) : Promise.resolve(null),
-      ]);
-      const apps = vmStatus?.apps ?? [];
-      const installedPythonPackages = deps.extractEnvPythonPackages(envInfo).map((p) => p.name);
-      const items = buildStoreCatalogView({
-        apps,
-        installedPythonPackages,
-      });
-      deps.sendJson(res, 200, {
-        ok: true,
-        categories: STORE_CATEGORIES,
-        items,
-      });
-      return true;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/store/install') {
-      const body = (await deps.readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
-      const itemId = typeof body.itemId === 'string' ? body.itemId.trim() : '';
-      const item = findStoreItem(itemId);
-      if (!item) {
-        deps.sendJson(res, 404, { ok: false, error: `Unknown store item: ${itemId || '(empty)'}` });
-        return true;
-      }
-      if (deps.demoMode) {
-        deps.sendDemoModeLocked(res);
-        return true;
-      }
-      const errors: string[] = [];
-      let clientAborted = false;
-      const onReqClose = () => {
-        if (!res.writableEnded) {
-          clientAborted = true;
-        }
-      };
-      req.once('close', onReqClose);
-      const installedCapabilities: CapabilityPackId[] = [];
-      const requiredCaps = collectRequiredCapabilities(item);
-      if (requiredCaps.length > 0 && deps.vm?.getCapabilities) {
-        const capState = await deps.vm
-          .getCapabilities()
-          .catch(() => ({ ok: false, packs: [] as GuestCapabilityState[] }));
-        const installedCapSet = new Set(
-          (capState.packs ?? []).filter((p) => p.installed).map((p) => p.id),
-        );
-        const missingCaps = requiredCaps.filter((cid) => !installedCapSet.has(cid));
-        if (missingCaps.length > 0) {
-          if (body.autoInstallCapabilities === false) {
-            deps.sendJson(res, 409, {
-              ok: false,
-              code: 'CAPABILITIES_REQUIRED',
-              error: `Required capability packs must be enabled first: ${missingCaps.map((cid) => findCapabilityPack(cid)?.title ?? cid).join(', ')}`,
-              missingCapabilities: missingCaps.map((cid) => findCapabilityPack(cid)).filter(Boolean),
-            });
-            return true;
-          }
-          if (deps.vm.installCapabilities) {
-            const capRes = await deps.vm.installCapabilities(missingCaps);
-            if (!capRes.ok) {
-              deps.sendJson(res, 500, {
-                ok: false,
-                error:
-                  capRes.error ??
-                  `Failed to install required capabilities: ${missingCaps.join(', ')}`,
-              });
-              return true;
-            }
-            installedCapabilities.push(...missingCaps);
-          }
-        }
-      }
-
-      if (
-        item.kind === 'apt' ||
-        item.kind === 'deb-url' ||
-        item.kind === 'tarball' ||
-        item.kind === 'local-service'
-      ) {
-        if (!deps.vm || !item.appId) {
-          deps.sendJson(res, 501, { ok: false, error: 'App installer unavailable' });
-          return true;
-        }
-        const artifact = resolveStoreItemArtifact(
-          item,
-          deps.vm.guestArch ?? getDefaultGuestArch(),
-        );
-        const instRes = await deps.vm.installApp(item.appId, item.pkg, {
-          extraPackages: item.extraPackages,
-          kind: item.kind,
-          artifactUrl: artifact.artifactUrl,
-          artifactSha256: artifact.artifactSha256,
-        });
-        if (!instRes.ok) {
-          deps.sendJson(res, 500, { ok: false, error: instRes.error ?? 'Failed to install Linux app' });
-          return true;
-        }
-      } else if (item.kind === 'builtin') {
-        // Preinstalled in base runtime image
-      } else if (item.kind === 'bundle') {
-        if (item.bundleAppIds?.length) {
-          for (const subId of item.bundleAppIds) {
-            if (clientAborted) break;
-            const subItem = findStoreItem(subId);
-            if (!subItem) continue;
-            if (
-              (subItem.kind === 'apt' ||
-                subItem.kind === 'deb-url' ||
-                subItem.kind === 'tarball' ||
-                subItem.kind === 'local-service') &&
-              subItem.appId &&
-              deps.vm
-            ) {
-              const subArtifact = resolveStoreItemArtifact(
-                subItem,
-                deps.vm.guestArch ?? getDefaultGuestArch(),
-              );
-              const r = await deps.vm.installApp(subItem.appId, subItem.pkg, {
-                extraPackages: subItem.extraPackages,
-                kind: subItem.kind,
-                artifactUrl: subArtifact.artifactUrl,
-                artifactSha256: subArtifact.artifactSha256,
-              });
-              if (!r.ok) errors.push(`${subItem.title}: ${r.error ?? 'failed'}`);
-            }
-          }
-        }
-        if (!clientAborted && item.aptPackages?.length && deps.vm) {
-          for (const pkg of item.aptPackages) {
-            if (clientAborted) break;
-            const r = await deps.vm.installApp(pkg, pkg);
-            if (!r.ok) errors.push(`${pkg}: ${r.error ?? 'failed'}`);
-          }
-        }
-      }
-
-      req.off('close', onReqClose);
-      if (clientAborted || res.writableEnded) {
-        return true;
-      }
-
-      if (errors.length > 0) {
-        deps.sendJson(res, 500, { ok: false, error: errors.join('; ') });
-        return true;
-      }
-
-      deps.invalidateAppsCache();
-      const [vmStatus, envInfo] = await Promise.all([
-        deps.vm ? deps.vm.status().catch(() => null) : Promise.resolve(null),
-        deps.vm?.getEnvironment ? deps.vm.getEnvironment().catch(() => null) : Promise.resolve(null),
-      ]);
-      const apps = vmStatus?.apps ?? [];
-      const items = buildStoreCatalogView({
-        apps,
-        installedPythonPackages: deps.extractEnvPythonPackages(envInfo).map((p) => p.name),
-      });
-
-      deps.sendJson(res, 200, {
-        ok: true,
-        itemId: item.id,
-        appId: item.appId ?? null,
-        installedCapabilities,
-        apps,
-        categories: STORE_CATEGORIES,
-        items,
-      });
-      return true;
-    }
-
-    if (req.method === 'DELETE' && url.pathname === '/api/store/app') {
-      if (!deps.vm) {
-        deps.sendJson(res, 501, { ok: false, error: 'VM driver not configured' });
-        return true;
-      }
-      let targetId = url.searchParams.get('id')?.trim() ?? '';
-      if (!targetId) {
-        const body = (await deps.readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
-        targetId =
-          typeof body.appId === 'string'
-            ? body.appId.trim()
-            : typeof body.itemId === 'string'
-              ? body.itemId.trim()
-              : typeof body.id === 'string'
-                ? body.id.trim()
-                : '';
-      }
-      const item = findStoreItem(targetId);
-      const appId = item?.appId ?? targetId;
-      if (!appId) {
-        deps.sendJson(res, 400, { ok: false, error: 'Missing app id' });
-        return true;
-      }
-      const resUninstall = deps.vm.uninstallApp
-        ? await deps.vm.uninstallApp(appId)
-        : { ok: false, error: 'App uninstall unavailable' };
-      if (!resUninstall.ok) {
-        deps.sendJson(res, 400, { ok: false, error: resUninstall.error ?? 'Failed to uninstall app' });
-        return true;
-      }
-      deps.invalidateAppsCache();
-      deps.iconStore.invalidate(appId);
-      const [vmStatus, envInfo] = await Promise.all([
-        deps.vm.status().catch(() => null),
-        deps.vm.getEnvironment ? deps.vm.getEnvironment().catch(() => null) : Promise.resolve(null),
-      ]);
-      const apps = vmStatus?.apps ?? resUninstall.apps ?? [];
-      const items = buildStoreCatalogView({
-        apps,
-        installedPythonPackages: deps.extractEnvPythonPackages(envInfo).map((p) => p.name),
-      });
-      deps.sendJson(res, 200, { ok: true, appId, apps, categories: STORE_CATEGORIES, items });
-      return true;
-    }
-
-    if (req.method === 'GET' && url.pathname === '/api/store/export') {
-      const [vmStatus, envInfo] = await Promise.all([
-        deps.vm ? deps.vm.status().catch(() => null) : Promise.resolve(null),
-        deps.vm?.getEnvironment ? deps.vm.getEnvironment().catch(() => null) : Promise.resolve(null),
-      ]);
-      const apps = vmStatus?.apps ?? [];
-      const manifest = {
-        schema: 'hi0.space-manifest.v1',
-        exportedAt: new Date().toISOString(),
-        resources: deps.getAppliedQuota(),
-        linuxApps: apps
-          .filter((a) => (a.kind === 'catalog' || a.kind === 'desktop') && a.installed)
-          .map((a) => ({ id: a.id, title: a.title })),
-        pythonPackages: deps.extractEnvPythonPackages(envInfo).map((p) =>
-          p.version ? `${p.name}==${p.version}` : p.name,
-        ),
-      };
-      deps.sendJson(res, 200, { ok: true, manifest });
       return true;
     }
 
@@ -1222,185 +921,6 @@ export function createSystemRouteHandler(deps: {
           hostCpuCores: deps.hostCpuCores,
           hostMemoryGb: deps.hostMemoryGb,
         },
-      });
-      return true;
-    }
-
-    if (req.method === 'GET' && url.pathname === '/api/capabilities') {
-      const [guestCaps, vmStatus] = await Promise.all([
-        deps.vm?.getCapabilities
-          ? deps.vm
-              .getCapabilities()
-              .catch(() => ({ ok: false, packs: [] as GuestCapabilityState[] }))
-          : Promise.resolve({ ok: false, packs: [] as GuestCapabilityState[] }),
-        deps.vm ? deps.vm.status().catch(() => null) : Promise.resolve(null),
-      ]);
-      const inUse = computeCapabilitiesInUse(vmStatus?.apps ?? []);
-      const packs = buildCapabilityPackViews(guestCaps.packs ?? [], inUse);
-      const enabledIds = packs.filter((p) => p.installed).map((p) => p.id);
-      const maxMem = Math.max(4, Math.floor(deps.hostMemoryGb * 0.75));
-      const recommendedQuota = computeRecommendedQuota(enabledIds, [], {
-        maxCpuCores: deps.hostCpuCores,
-        maxMemoryGb: maxMem,
-      });
-      deps.sendJson(res, 200, {
-        ok: true,
-        packs,
-        presets: CAPABILITY_PRESETS,
-        enabledIds,
-        recommendedQuota,
-        currentQuota: deps.getSystemPreferences().resourceQuota,
-        appliedQuota: deps.getAppliedQuota(),
-        restartRequired: deps.isQuotaRestartRequired(),
-        limits: {
-          maxCpuCores: deps.hostCpuCores,
-          maxMemoryGb: maxMem,
-          hostCpuCores: deps.hostCpuCores,
-          hostMemoryGb: deps.hostMemoryGb,
-        },
-      });
-      return true;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/capabilities/install') {
-      if (deps.demoMode) {
-        deps.sendDemoModeLocked(res);
-        return true;
-      }
-      if (!deps.vm?.installCapabilities) {
-        deps.sendJson(res, 501, { ok: false, error: 'Capability pack manager unavailable' });
-        return true;
-      }
-      const body = (await deps.readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
-      const rawIds: string[] = [];
-      if (typeof body.id === 'string' && body.id.trim()) rawIds.push(body.id.trim());
-      if (Array.isArray(body.ids)) {
-        for (const v of body.ids) {
-          if (typeof v === 'string' && v.trim()) rawIds.push(v.trim());
-        }
-      }
-      const rawPresetIds: string[] = [];
-      if (typeof body.presetId === 'string' && body.presetId.trim()) {
-        rawPresetIds.push(body.presetId.trim());
-      }
-      if (Array.isArray(body.presetIds)) {
-        for (const v of body.presetIds) {
-          if (typeof v === 'string' && v.trim()) rawPresetIds.push(v.trim());
-        }
-      }
-      const resolved = resolveCapabilitySelection({ ids: rawIds, presetIds: rawPresetIds });
-      if (resolved.unknown.length > 0) {
-        deps.sendJson(res, 400, {
-          ok: false,
-          error: `Unknown capability pack or preset: ${resolved.unknown.join(', ')}`,
-        });
-        return true;
-      }
-      if (resolved.ids.length === 0) {
-        deps.sendJson(res, 400, {
-          ok: false,
-          error: 'Provide at least one capability id or presetId',
-        });
-        return true;
-      }
-
-      const instRes = await deps.vm.installCapabilities(resolved.ids);
-      const maxMem = Math.max(4, Math.floor(deps.hostMemoryGb * 0.75));
-      const recommendedQuota = computeRecommendedQuota(resolved.ids, rawPresetIds, {
-        maxCpuCores: deps.hostCpuCores,
-        maxMemoryGb: maxMem,
-      });
-
-      const currentPrefs = deps.getSystemPreferences();
-      if (instRes.ok && body.applyRecommendedQuota === true && recommendedQuota) {
-        const nextCpu = Math.max(currentPrefs.resourceQuota.cpuCores, recommendedQuota.cpuCores);
-        const nextMem = Math.max(currentPrefs.resourceQuota.memoryGb, recommendedQuota.memoryGb);
-        if (
-          nextCpu !== currentPrefs.resourceQuota.cpuCores ||
-          nextMem !== currentPrefs.resourceQuota.memoryGb
-        ) {
-          deps.saveSystemPreferences({
-            ...currentPrefs,
-            resourceQuota: { cpuCores: nextCpu, memoryGb: nextMem },
-          });
-        }
-      }
-
-      const vmStatus = deps.vm ? await deps.vm.status().catch(() => null) : null;
-      const inUse = computeCapabilitiesInUse(vmStatus?.apps ?? []);
-      const packs = buildCapabilityPackViews(instRes.packs ?? [], inUse);
-      const enabledIds = packs.filter((p) => p.installed).map((p) => p.id);
-
-      deps.sendJson(res, instRes.ok ? 200 : 500, {
-        ok: instRes.ok,
-        ...(instRes.error ? { error: instRes.error } : {}),
-        ...(instRes.failedId ? { failedId: instRes.failedId } : {}),
-        installed: instRes.installed ?? [],
-        packs,
-        presets: CAPABILITY_PRESETS,
-        enabledIds,
-        recommendedQuota,
-        currentQuota: deps.getSystemPreferences().resourceQuota,
-        appliedQuota: deps.getAppliedQuota(),
-        restartRequired: deps.isQuotaRestartRequired(),
-      });
-      return true;
-    }
-
-    if (
-      (req.method === 'POST' && url.pathname === '/api/capabilities/uninstall') ||
-      (req.method === 'DELETE' && url.pathname === '/api/capabilities')
-    ) {
-      if (deps.demoMode) {
-        deps.sendDemoModeLocked(res);
-        return true;
-      }
-      if (!deps.vm?.uninstallCapability) {
-        deps.sendJson(res, 501, { ok: false, error: 'Capability pack manager unavailable' });
-        return true;
-      }
-      const body =
-        req.method === 'POST'
-          ? ((await deps.readJsonBody(req).catch(() => ({}))) as Record<string, unknown>)
-          : ({} as Record<string, unknown>);
-      const packId = (
-        (typeof body.id === 'string' ? body.id : '') ||
-        url.searchParams.get('id') ||
-        ''
-      ).trim();
-      const force = body.force === true || url.searchParams.get('force') === 'true';
-      if (!packId || !isCapabilityPackId(packId)) {
-        deps.sendJson(res, 400, {
-          ok: false,
-          error: `Unknown capability pack: ${packId || '(empty)'}`,
-        });
-        return true;
-      }
-      const vmStatus = deps.vm ? await deps.vm.status().catch(() => null) : null;
-      const inUse = computeCapabilitiesInUse(vmStatus?.apps ?? []);
-      const dependents = inUse[packId] ?? [];
-      if (dependents.length > 0 && !force) {
-        deps.sendJson(res, 409, {
-          ok: false,
-          code: 'CAPABILITY_IN_USE',
-          error: `Installed apps depend on this capability pack: ${dependents.join(', ')}`,
-          inUseBy: dependents,
-        });
-        return true;
-      }
-      const rmRes = await deps.vm.uninstallCapability(packId);
-      const packs = buildCapabilityPackViews(rmRes.packs ?? [], inUse);
-      const enabledIds = packs.filter((p) => p.installed).map((p) => p.id);
-      deps.sendJson(res, rmRes.ok ? 200 : 500, {
-        ok: rmRes.ok,
-        ...(rmRes.error ? { error: rmRes.error } : {}),
-        removed: rmRes.removed ?? null,
-        packs,
-        presets: CAPABILITY_PRESETS,
-        enabledIds,
-        currentQuota: deps.getSystemPreferences().resourceQuota,
-        appliedQuota: deps.getAppliedQuota(),
-        restartRequired: deps.isQuotaRestartRequired(),
       });
       return true;
     }

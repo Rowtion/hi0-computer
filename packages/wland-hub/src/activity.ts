@@ -774,58 +774,7 @@ export function diffWorkspaceTree(
   return changed.slice(0, 24).map((item) => item.path);
 }
 
-const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.tiff', '.tif']);
 const WEB_EXTS = new Set(['.html', '.htm', '.svg']);
-const TEXT_EXTS = new Set([
-  '.md',
-  '.markdown',
-  '.mdx',
-  '.txt',
-  '.json',
-  '.jsonc',
-  '.jsonl',
-  '.csv',
-  '.tsv',
-  '.py',
-  '.r',
-  '.sh',
-  '.bash',
-  '.zsh',
-  '.log',
-  '.yaml',
-  '.yml',
-  '.toml',
-  '.ini',
-  '.conf',
-  '.cfg',
-  '.env',
-  '.xml',
-  '.js',
-  '.jsx',
-  '.mjs',
-  '.cjs',
-  '.ts',
-  '.tsx',
-  '.css',
-  '.scss',
-  '.less',
-  '.sql',
-  '.rs',
-  '.go',
-  '.c',
-  '.h',
-  '.cpp',
-  '.hpp',
-  '.java',
-  '.kt',
-  '.swift',
-  '.rb',
-  '.php',
-  '.lua',
-  '.vue',
-  '.svelte',
-]);
-const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mkv', '.mov', '.avi', '.mp3', '.wav', '.flac']);
 
 export function resolveWorkspaceOpenTarget(
   workspacePath: string,
@@ -842,18 +791,6 @@ export function resolveWorkspaceOpenTarget(
   if (WEB_EXTS.has(ext)) {
     const encoded = normalized.split('/').map((seg) => encodeURIComponent(seg)).join('/');
     return { app: 'chromium', args: [`file://${encoded}`] };
-  }
-  if (IMAGE_EXTS.has(ext)) {
-    return { app: 'eog', args: [normalized] };
-  }
-  if (ext === '.pdf') {
-    return { app: 'papers', args: [normalized] };
-  }
-  if (VIDEO_EXTS.has(ext)) {
-    return { app: 'celluloid', args: [normalized] };
-  }
-  if (TEXT_EXTS.has(ext)) {
-    return { app: 'gnome-text-editor', args: [normalized] };
   }
   return { app: 'foot', args: ['-D', posix.dirname(normalized)] };
 }

@@ -1,4 +1,4 @@
-# Hi0 App Runtime V1 — Multi-Arch (arm64 / amd64) Debian Trixie + wlandr + Foot
+# Hi0 App Runtime V1 — Multi-Arch (arm64 / amd64) Debian Trixie + wlandr + Foot + uv (Plan A)
 FROM docker.io/library/debian:trixie-slim
 
 ARG TARGETARCH
@@ -6,22 +6,18 @@ ARG TARGETARCH
 ENV LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
 
-# Exclude unused bloat:
-# - arm64 (macOS): also strip Mesa/LLVM/Gallium (~190MB), installed on demand via graphics-3d pack.
-# - amd64 (Windows WSL2 / Linux x64): retain Mesa Gallium/DRI so WSL2 /dev/dxg DirectX 12 GPU acceleration works out of the box.
+# Exclude unused Mesa/LLVM bloat during base arm64 install, then delete the dpkg exclude rule
+# at the end of the apt-get step so future runtime `sudo apt-get install` (e.g. blender,
+# libgl1-mesa-dri, LLVM/OpenGL) never silently drops .so files.
+# On amd64 (Windows WSL2 / Linux x64), retain Mesa Gallium/DRI so WSL2 /dev/dxg DirectX 12 GPU works out of the box.
 COPY configs/dpkg-hi0-wland /etc/dpkg/dpkg.cfg.d/hi0-wland
-RUN set -eu; \
-    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
-    if [ "$arch" = "amd64" ] || [ "$arch" = "x86_64" ]; then \
-      printf '%s\n' \
-        'path-exclude /usr/share/icons/Adwaita/cursors/*' \
-        > /etc/dpkg/dpkg.cfg.d/hi0-wland; \
-    fi
-
 RUN set -eu; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     gpu_pkgs=""; \
     if [ "$arch" = "amd64" ] || [ "$arch" = "x86_64" ]; then \
+      printf '%s\n' \
+        'path-exclude /usr/share/icons/Adwaita/cursors/*' \
+        > /etc/dpkg/dpkg.cfg.d/hi0-wland; \
       gpu_pkgs="libgl1-mesa-dri libegl-mesa0 libglx-mesa0"; \
     fi; \
     apt-get update \
@@ -36,25 +32,27 @@ RUN set -eu; \
     unzip \
     xdg-utils \
     desktop-file-utils \
-    foot \
-    eog \
-    gnome-text-editor \
-    papers \
-    adwaita-icon-theme \
     hicolor-icon-theme \
+    foot \
     at-spi2-core \
     dbus-x11 \
-    fonts-noto-cjk \
-    fonts-dejavu-core \
+    python3-gi \
+    gir1.2-atspi-2.0 \
     wl-clipboard \
     procps \
     iproute2 \
     iptables \
     python3 \
     python3-openpyxl \
+    sudo \
+    fonts-noto-cjk \
+    fonts-dejavu-core \
+    fonts-inter \
+    fonts-jetbrains-mono \
+    fonts-noto-color-emoji \
     $gpu_pkgs \
  && apt-get clean \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* /etc/dpkg/dpkg.cfg.d/hi0-wland
 
 # Pinned wlandr multi-arch relay binary (from pithings/wland v0.1.0-261208-e72f4c9)
 RUN set -eu; \
@@ -72,12 +70,38 @@ RUN set -eu; \
     install -m 0755 "$bin" /usr/local/bin/wlandr; \
     rm -rf /tmp/wlandr-dl
 
+# Pinned uv / uvx multi-arch binaries (from astral-sh/uv 0.13.15)
+ARG UV_VERSION=0.13.15
+RUN set -eu; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    case "$arch" in \
+      arm64|aarch64) \
+        uv_target="aarch64-unknown-linux-gnu"; \
+        uv_sha256="9c7ffc5ef480251577f6388ef1c09b5d717a61df5b23bdbd03ebf63ee9102767" ;; \
+      amd64|x86_64) \
+        uv_target="x86_64-unknown-linux-gnu"; \
+        uv_sha256="0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab" ;; \
+      *) echo "Unsupported architecture for uv: $arch" >&2; exit 1 ;; \
+    esac; \
+    mkdir -p /tmp/uv-dl; \
+    curl -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${uv_target}.tar.gz" -o /tmp/uv-dl/uv.tar.gz; \
+    printf '%s  %s\n' "$uv_sha256" /tmp/uv-dl/uv.tar.gz | sha256sum -c -; \
+    tar -xzf /tmp/uv-dl/uv.tar.gz -C /tmp/uv-dl; \
+    uv_bin="$(find /tmp/uv-dl -name uv -type f | head -n 1)"; \
+    uvx_bin="$(find /tmp/uv-dl -name uvx -type f | head -n 1)"; \
+    test -n "$uv_bin" && test -n "$uvx_bin"; \
+    install -m 0755 "$uv_bin" /usr/local/bin/uv; \
+    install -m 0755 "$uvx_bin" /usr/local/bin/uvx; \
+    rm -rf /tmp/uv-dl
+
 # Harden WSL2 runtime isolation (ignored outside WSL2): disable automatic Windows drive mounts & Windows binary interop
 COPY configs/wsl.conf /etc/wsl.conf
 RUN chmod 0644 /etc/wsl.conf
 
 # Unified non-root user: guiuser (UID 1000, private primary group guiuser GID 1000, umask 0022).
-# Privileged operations are invoked strictly by Host Hub via root exec (zero in-container privilege escalation).
+# Plan A: guiuser gets passwordless sudo for self-service package installation (`sudo apt-get install`),
+# while the container desktop session and host-invoked commands permanently drop CAP_NET_ADMIN & CAP_NET_RAW
+# from the kernel bounding set via setpriv so even sudo root cannot modify iptables/routes/raw sockets.
 RUN groupadd --gid 1000 guiuser \
  && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash guiuser \
  && for g in video render; do \
@@ -85,43 +109,43 @@ RUN groupadd --gid 1000 guiuser \
         usermod -aG "$g" guiuser || true; \
       fi; \
     done \
- && mkdir -p /run/hi0-gui /var/lib/hi0-browser-profile /opt/hi0-apps/apt-cache/partial /opt/hi0-apps/opt /opt/hi0-apps/user/debs /workspace/input /workspace/downloads /workspace/out /usr/local/lib/hi0 \
+ && printf 'guiuser ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/hi0-guiuser \
+ && chown root:root /etc/sudoers.d/hi0-guiuser \
+ && chmod 0440 /etc/sudoers.d/hi0-guiuser \
+ && visudo -cf /etc/sudoers.d/hi0-guiuser \
+ && visudo -c \
+ && mkdir -p \
+    /run/hi0-gui \
+    /var/lib/hi0-browser-profile \
+    /opt/hi0-apps/apt-cache/partial \
+    /opt/hi0-apps/opt \
+    /opt/hi0-apps/user/apps \
+    /opt/hi0-apps/user/bin \
+    /opt/hi0-apps/user/applications \
+    /opt/hi0-apps/user/icons \
+    /workspace/input \
+    /workspace/downloads \
+    /workspace/out \
+    /usr/local/lib/hi0 \
  && chown -R guiuser:guiuser /run/hi0-gui /var/lib/hi0-browser-profile \
  && chmod 0700 /run/hi0-gui /var/lib/hi0-browser-profile \
- && chown root:root /opt/hi0-apps /opt/hi0-apps/apt-cache /opt/hi0-apps/apt-cache/partial /opt/hi0-apps/opt /opt/hi0-apps/user /opt/hi0-apps/user/debs \
- && chmod 0755 /opt/hi0-apps /opt/hi0-apps/apt-cache /opt/hi0-apps/apt-cache/partial /opt/hi0-apps/opt /opt/hi0-apps/user /opt/hi0-apps/user/debs \
+ && chown root:root /opt/hi0-apps /opt/hi0-apps/apt-cache /opt/hi0-apps/apt-cache/partial /opt/hi0-apps/opt \
+ && chmod 0755 /opt/hi0-apps /opt/hi0-apps/apt-cache /opt/hi0-apps/apt-cache/partial /opt/hi0-apps/opt \
+ && chown -R guiuser:guiuser /opt/hi0-apps/user \
+ && chmod 0755 /opt/hi0-apps/user /opt/hi0-apps/user/apps /opt/hi0-apps/user/bin /opt/hi0-apps/user/applications /opt/hi0-apps/user/icons \
  && chown -R guiuser:guiuser /workspace \
  && chmod 0755 /workspace /workspace/input /workspace/downloads /workspace/out
 
-# Root-only privileged helpers invoked by Host Hub via root exec
-COPY hi0-install-app /usr/local/sbin/hi0-install-app
-COPY hi0-uninstall-app /usr/local/sbin/hi0-uninstall-app
-COPY hi0-capability /usr/local/sbin/hi0-capability
-RUN chown root:root /usr/local/sbin/hi0-install-app /usr/local/sbin/hi0-uninstall-app /usr/local/sbin/hi0-capability \
- && chmod 0755 /usr/local/sbin/hi0-install-app /usr/local/sbin/hi0-uninstall-app /usr/local/sbin/hi0-capability
-
-# AT-SPI2 GObject bindings + SVG icon loader + XDG portal + dummy audio sink + modern UI typography
-RUN apt-get update \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    python3-gi \
-    gir1.2-atspi-2.0 \
-    librsvg2-common \
-    adwaita-icon-theme-legacy \
-    xdg-desktop-portal \
-    xdg-desktop-portal-gtk \
-    qtwayland5 \
-    qt6-wayland \
-    qt5ct \
-    qt6ct \
-    adwaita-qt \
-    adwaita-qt6 \
-    pulseaudio \
-    pulseaudio-utils \
-    fonts-inter \
-    fonts-jetbrains-mono \
-    fonts-noto-color-emoji \
- && apt-get clean \
- && rm -rf /var/lib/apt/lists/*
+# Global pure-Wayland environment defaults (GSK_RENDERER=cairo is applied dynamically when no /usr/lib/*/dri exists)
+RUN printf '%s\n' \
+    'GDK_BACKEND=wayland' \
+    'QT_QPA_PLATFORM=wayland' \
+    'ELECTRON_OZONE_PLATFORM_HINT=wayland' \
+    'MOZ_ENABLE_WAYLAND=1' \
+    'SDL_VIDEODRIVER=wayland' \
+    'SAL_USE_VCLPLUGIN=gtk3' \
+    >> /etc/environment \
+ && chmod 0644 /etc/environment
 
 COPY configs/fonts-local.conf /etc/fonts/local.conf
 RUN chmod 0644 /etc/fonts/local.conf && fc-cache -f || true
@@ -138,10 +162,9 @@ COPY configs/gtk-4.0.css /etc/gtk-4.0/gtk.css
 COPY configs/gtk-4.0.css /home/guiuser/.config/gtk-4.0/gtk.css
 COPY configs/mimeapps.list /etc/xdg/mimeapps.list
 COPY configs/mimeapps.list /home/guiuser/.config/mimeapps.list
-COPY configs/hi0-app-installer.desktop /usr/share/applications/hi0-app-installer.desktop
 COPY configs/hi0-profile.sh /etc/profile.d/hi0-tools.sh
 RUN printf '\n[ -f /etc/profile.d/hi0-tools.sh ] && . /etc/profile.d/hi0-tools.sh\n' >> /etc/bash.bashrc \
- && chmod 0644 /etc/profile.d/hi0-tools.sh /etc/xdg/mimeapps.list /home/guiuser/.config/mimeapps.list /usr/share/applications/hi0-app-installer.desktop \
+ && chmod 0644 /etc/profile.d/hi0-tools.sh /etc/xdg/mimeapps.list /home/guiuser/.config/mimeapps.list \
  && update-desktop-database /usr/share/applications || true
 RUN printf '%s\n' \
     'file:///workspace Workspace' \
@@ -161,8 +184,6 @@ RUN printf '%s\n' \
     /home/guiuser/.config/gtk-4.0/settings.ini \
     /home/guiuser/.config/gtk-4.0/gtk.css
 
-COPY app-catalog.json /usr/local/lib/hi0/app-catalog.json
-COPY capability-packs.json /usr/local/lib/hi0/capability-packs.json
 COPY configs/gtk-4.0-light.css /usr/local/lib/hi0/themes/gtk-4.0-light.css
 COPY configs/gtk-4.0-dark.css /usr/local/lib/hi0/themes/gtk-4.0-dark.css
 COPY configs/gtk-light.css /usr/local/lib/hi0/themes/gtk-light.css
@@ -176,10 +197,11 @@ COPY guest_launcher.py /usr/local/lib/hi0/guest_launcher.py
 COPY hi0_guest /usr/local/lib/hi0/hi0_guest
 COPY hi0_docker_proxy.py /usr/local/lib/hi0/hi0_docker_proxy.py
 COPY hi0_hostfs_fuse.py /usr/local/lib/hi0/hi0_hostfs_fuse.py
-COPY hi0_app.py /usr/local/bin/hi0-app
+COPY hi0_app.py /usr/local/lib/hi0/hi0_app.py
 COPY firewall.sh /usr/local/bin/hi0-firewall.sh
 COPY entrypoint.sh /usr/local/bin/hi0-entrypoint.sh
-RUN chmod 0755 /usr/local/bin/hi0-entrypoint.sh /usr/local/bin/hi0-firewall.sh /usr/local/bin/hi0-app /usr/local/lib/hi0/hi0_docker_proxy.py /usr/local/lib/hi0/hi0_hostfs_fuse.py
+RUN chmod 0755 /usr/local/bin/hi0-entrypoint.sh /usr/local/bin/hi0-firewall.sh /usr/local/lib/hi0/hi0_app.py /usr/local/lib/hi0/hi0_docker_proxy.py /usr/local/lib/hi0/hi0_hostfs_fuse.py \
+ && ln -sfn /usr/local/lib/hi0/hi0_app.py /usr/local/bin/hi0-app
 
 EXPOSE 48080 48081
 

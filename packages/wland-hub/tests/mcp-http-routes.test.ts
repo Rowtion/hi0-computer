@@ -97,7 +97,6 @@ function createHarness(overrides: Partial<McpHttpRouteDeps> = {}) {
       recordedClients.push(c);
     },
     touchExternalAgentIdleTimer: () => {},
-    extractEnvPythonPackages: () => [],
     runMcpTool: async (tool, args, ctx) => {
       toolCalls.push({ tool, args, sessionId: ctx.sessionId });
       if (tool === 'hi0_execute') {

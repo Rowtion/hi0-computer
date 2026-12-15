@@ -179,6 +179,18 @@ test('hi0_present and hi0_present_rpc are localized in trace-i18n, activity.stat
   const enDesktop = readNamespace('en', 'desktop');
   assert.equal('desktop.launcher.noMatchDesc' in zhDesktop, false);
   assert.equal('desktop.launcher.noMatchDesc' in enDesktop, false);
+  for (const removedKey of [
+    'catalog.app.store',
+    'catalog.app.canvas',
+    'catalog.app.drawGuess',
+    'catalog.tab.catalog',
+    'catalog.tab.webapp',
+    'desktop.launcher.installOnDemandAria',
+    'menu.app.installAndOpen',
+  ]) {
+    assert.equal(removedKey in zhDesktop, false, `zh-Hans/desktop.json should not contain removed key ${removedKey}`);
+    assert.equal(removedKey in enDesktop, false, `en/desktop.json should not contain removed key ${removedKey}`);
+  }
 });
 
 test('MCP sidebar host locale hints never override saved/Hub-persisted locales or Chinese browser defaults', async () => {
