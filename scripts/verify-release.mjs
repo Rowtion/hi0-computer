@@ -1,0 +1,349 @@
+#!/usr/bin/env node
+/**
+ * Hi0 Computer — Layer 1 Automated Release Verification (`pnpm verify:release`)
+ *
+ * Verifies:
+ *   1. Local build outputs & macOS Hi0.app / DMG artifact freshness (zero stale bundle drift)
+ *   2. Remote dl.hi0.app slim runtime manifest & multi-arch artifact availability (unless --offline)
+ *   3. Live isolated Hub contract smoke on ephemeral `port: 0` (never touches live port 17700):
+ *      - Isolated previewOrigin + MCP App CSP `frameDomains`
+ *      - Sandboxed HTML Quick Look (`Origin: null`, `CORP: cross-origin`, sibling PNG/JSON, no sidebar-blocking frame-ancestors)
+ *      - Embedded PDF Quick Look (`viewerToken` omits restrictive `frame-ancestors 'self'`)
+ *      - Session/phase hygiene (no orphan `Search Hi0` running session)
+ *      - Pause/Resume arbiter contract (human input allowed while PAUSED, agent tools blocked, resume bumps epoch)
+ */
+
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const ROOT = resolve(__dirname, '..');
+
+const args = new Set(process.argv.slice(2));
+const OFFLINE = args.has('--offline');
+const REQUIRE_DMG = args.has('--require-dmg');
+const MANIFEST_URL =
+  process.env.HI0_RUNTIME_MANIFEST_URL || 'https://dl.hi0.app/runtime/v1/manifest.json';
+
+const results = [];
+
+function sha256File(filePath) {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+}
+
+function findDanglingSymlinks(dir, hits = []) {
+  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, ent.name);
+    if (ent.isSymbolicLink()) {
+      try {
+        statSync(full);
+      } catch {
+        hits.push(full);
+      }
+    } else if (ent.isDirectory()) {
+      findDanglingSymlinks(full, hits);
+    }
+  }
+  return hits;
+}
+
+async function runCheck(name, fn) {
+  const started = Date.now();
+  try {
+    const detail = await fn();
+    results.push({ name, ok: true, ms: Date.now() - started, detail: detail || '' });
+    console.log(`  PASS  ${name}${detail ? ` — ${detail}` : ''} (${Date.now() - started}ms)`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    results.push({ name, ok: false, ms: Date.now() - started, detail: msg });
+    console.error(`  FAIL  ${name} — ${msg}`);
+  }
+}
+
+console.log('\nHi0 Computer · Layer 1 Release Verification\n');
+
+const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+const version = String(pkg.version || '').trim();
+
+// 1. Workspace build artifacts
+await runCheck('Workspace dist artifacts present', async () => {
+  const required = [
+    'packages/protocol/dist/index.js',
+    'packages/wland-hub/dist/index.js',
+    'packages/wland-hub/dist/server.js',
+    'packages/wland-hub/dist/workspace-preview.js',
+    'packages/wland-hub/dist/firewall.sh',
+    'packages/wland-hub/dist/mcp-app-live.html',
+    'packages/mcp-server/dist/stdio.js',
+    'apps/space-console/dist/index.html',
+  ];
+  for (const rel of required) {
+    assert.ok(existsSync(join(ROOT, rel)), `Missing built artifact: ${rel} (run pnpm build first)`);
+  }
+  const fwSrc = sha256File(join(ROOT, 'container/firewall.sh'));
+  const fwDist = sha256File(join(ROOT, 'packages/wland-hub/dist/firewall.sh'));
+  assert.equal(fwDist, fwSrc, 'packages/wland-hub/dist/firewall.sh is out of sync with container/firewall.sh');
+  return `v${version}, firewall.sh synced`;
+});
+
+// 2. macOS app bundle & DMG freshness (checked if present or --require-dmg)
+const appBundleDir = join(ROOT, 'dist', 'Hi0.app');
+const dmgPath = join(ROOT, 'dist', `Hi0-${version}.dmg`);
+if (process.platform === 'darwin' && (REQUIRE_DMG || existsSync(appBundleDir) || existsSync(dmgPath))) {
+  await runCheck(`macOS bundle & DMG freshness (Hi0-${version}.dmg)`, async () => {
+    assert.ok(existsSync(appBundleDir), `Missing ${appBundleDir}`);
+    assert.ok(existsSync(dmgPath), `Missing ${dmgPath}`);
+
+    const plist = readFileSync(join(appBundleDir, 'Contents', 'Info.plist'), 'utf8');
+    assert.ok(
+      plist.includes(`<string>${version}</string>`),
+      `Info.plist CFBundleShortVersionString does not match ${version}`,
+    );
+
+    const bundledIndex = join(
+      appBundleDir,
+      'Contents/Resources/runtime/apps/space-console/dist/index.html',
+    );
+    const bundledFw = join(
+      appBundleDir,
+      'Contents/Resources/runtime/packages/wland-hub/dist/firewall.sh',
+    );
+    assert.ok(existsSync(bundledIndex), 'Missing bundled space-console/dist/index.html inside Hi0.app');
+    assert.ok(existsSync(bundledFw), 'Missing bundled firewall.sh inside Hi0.app');
+
+    assert.equal(
+      sha256File(bundledIndex),
+      sha256File(join(ROOT, 'apps/space-console/dist/index.html')),
+      'dist/Hi0.app contains stale space-console build — rerun pnpm mac:dmg',
+    );
+    assert.equal(
+      sha256File(bundledFw),
+      sha256File(join(ROOT, 'packages/wland-hub/dist/firewall.sh')),
+      'dist/Hi0.app contains stale firewall.sh — rerun pnpm mac:dmg',
+    );
+
+    const dangling = findDanglingSymlinks(join(appBundleDir, 'Contents/Resources/runtime'));
+    assert.equal(dangling.length, 0, `Dangling symlinks in Hi0.app runtime: ${dangling.slice(0, 3).join(', ')}`);
+
+    const dmgStat = lstatSync(dmgPath);
+    const sizeMb = (dmgStat.size / (1024 * 1024)).toFixed(1);
+    return `${sizeMb} MB, 0 stale assets, 0 dangling symlinks`;
+  });
+}
+
+// 3. Remote runtime image manifest & multi-arch HEAD check
+if (!OFFLINE) {
+  await runCheck('Remote runtime manifest & R2 artifacts (dl.hi0.app)', async () => {
+    const res = await fetch(MANIFEST_URL, { cache: 'no-store' });
+    assert.equal(res.status, 200, `Manifest returned HTTP ${res.status}`);
+    const manifest = await res.json();
+    const platformMap =
+      manifest.platforms && typeof manifest.platforms === 'object'
+        ? manifest.platforms
+        : manifest.images && typeof manifest.images === 'object'
+          ? manifest.images
+          : {};
+    const images = Object.values(platformMap);
+    assert.ok(images.length >= 2, `Expected >= 2 runtime images in manifest, got ${images.length}`);
+
+    const checked = [];
+    for (const img of images) {
+      assert.ok(typeof img.url === 'string' && img.url.startsWith('https://'), 'Invalid image URL');
+      const head = await fetch(img.url, { method: 'HEAD' });
+      assert.equal(head.status, 200, `HEAD ${img.url} returned ${head.status}`);
+      const contentLen = Number(head.headers.get('content-length') || 0);
+      const expectedBytes =
+        typeof img.sizeBytes === 'number'
+          ? img.sizeBytes
+          : typeof img.bytes === 'number'
+            ? img.bytes
+            : 0;
+      if (expectedBytes > 0) {
+        assert.equal(contentLen, expectedBytes, `Content-Length mismatch for ${img.url}`);
+      }
+      checked.push(`${img.arch || 'unknown'}:${img.format || 'oci'} (${(contentLen / (1024 * 1024)).toFixed(1)} MB)`);
+    }
+    return `v${manifest.version || '?'} · ${checked.join(', ')}`;
+  });
+}
+
+// 4. Isolated live Hub contract verification on port: 0
+await runCheck('Isolated Hub runtime contract (port: 0)', async () => {
+  const serverMod = await import(pathToFileURL(join(ROOT, 'packages/wland-hub/dist/server.js')).href);
+  const hubMod = await import(pathToFileURL(join(ROOT, 'packages/wland-hub/dist/index.js')).href);
+  const { createHubServer } = serverMod;
+  const { HI0_MCP_APP_RESOURCE_URI, MCP_APP_EXTENSION_ID, MCP_APP_MIME_TYPE } = hubMod;
+
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'hi0-verify-release-'));
+  const wsDir = join(tmpRoot, 'workspace');
+  const demoDir = join(wsDir, 'out', 'qa-demo');
+  mkdirSync(demoDir, { recursive: true });
+  writeFileSync(join(demoDir, 'index.html'), '<!doctype html><html><body><img src="./chart.png"></body></html>');
+  writeFileSync(
+    join(demoDir, 'chart.png'),
+    Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de', 'hex'),
+  );
+  writeFileSync(join(demoDir, 'data.json'), JSON.stringify({ ok: true }));
+  writeFileSync(join(demoDir, 'report.pdf'), '%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n');
+
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: wsDir,
+    baseDataDir: join(tmpRoot, 'data'),
+    initialControlState: 'AGENT_CONTROL',
+  });
+
+  try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+
+    const userRes = await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ id: 'qa-verifier', displayName: 'QA Verifier' }),
+    });
+    assert.equal(userRes.status, 200);
+    const { token: mcpToken } = await userRes.json();
+    assert.ok(mcpToken);
+
+    const stRes = await fetch(`${hub.url}/api/status`, { headers: authHeaders });
+    assert.equal(stRes.status, 200);
+    const st = await stRes.json();
+    assert.ok(st.previewOrigin && st.previewOrigin !== hub.url, 'previewOrigin must be separate from Hub origin');
+
+    const mcpHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${mcpToken}`,
+    };
+    const initRes = await fetch(`${hub.url}/mcp?user=qa-verifier`, {
+      method: 'POST',
+      headers: mcpHeaders,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          clientInfo: { name: 'antigravity' },
+          capabilities: { extensions: { [MCP_APP_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] } } },
+        },
+      }),
+    });
+    const mcpSid = initRes.headers.get('mcp-session-id');
+    assert.ok(mcpSid);
+
+    const resList = await fetch(`${hub.url}/mcp?user=qa-verifier`, {
+      method: 'POST',
+      headers: { ...mcpHeaders, 'Mcp-Session-Id': mcpSid },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'resources/list', params: {} }),
+    });
+    const resListBody = await resList.json();
+    const appRes = resListBody.result.resources.find((r) => r.uri === HI0_MCP_APP_RESOURCE_URI);
+    assert.ok(appRes?._meta?.ui?.csp?.frameDomains?.includes(st.previewOrigin), 'frameDomains missing previewOrigin');
+
+    const launchRes = await fetch(`${hub.url}/mcp?user=qa-verifier`, {
+      method: 'POST',
+      headers: { ...mcpHeaders, 'Mcp-Session-Id': mcpSid },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'hi0_execute', arguments: {} } }),
+    });
+    const launchBody = await launchRes.json();
+    const viewerToken = launchBody.result?._meta?.['hi0/viewer']?.token;
+    assert.ok(viewerToken);
+
+    const previewReq = await fetch(`${hub.url}/api/space/preview-url`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Hi0-Viewer-Token': viewerToken },
+      body: JSON.stringify({ path: 'out/qa-demo/index.html' }),
+    });
+    assert.equal(previewReq.status, 200);
+    const { url: htmlUrl } = await previewReq.json();
+    assert.ok(htmlUrl.startsWith(st.previewOrigin));
+
+    for (const targetUrl of [
+      htmlUrl,
+      htmlUrl.replace(/index\.html$/, 'chart.png'),
+      htmlUrl.replace(/index\.html$/, 'data.json'),
+    ]) {
+      const r = await fetch(targetUrl, { headers: { Origin: 'null' } });
+      assert.equal(r.status, 200, `Expected 200 for ${targetUrl} with Origin: null`);
+      assert.equal(r.headers.get('cross-origin-resource-policy'), 'cross-origin');
+      assert.equal(r.headers.get('content-security-policy'), null);
+    }
+    const evilRes = await fetch(htmlUrl, { headers: { Origin: 'https://evil.example' } });
+    assert.equal(evilRes.status, 403, 'Untrusted cross-origin must be 403');
+
+    const pdfRes = await fetch(
+      `${hub.url}/api/space/file?path=out/qa-demo/report.pdf&viewerToken=${encodeURIComponent(viewerToken)}`,
+    );
+    assert.equal(pdfRes.status, 200);
+    assert.doesNotMatch(pdfRes.headers.get('content-security-policy') || '', /frame-ancestors/);
+
+    const searchRes = await fetch(`${hub.url}/mcp?user=qa-verifier`, {
+      method: 'POST',
+      headers: { ...mcpHeaders, 'Mcp-Session-Id': mcpSid },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: {
+          name: 'hi0_search',
+          arguments: {
+            query: 'chart webpage',
+            declare: { action: 'new_session', sessionTitle: 'Release QA Session' },
+          },
+        },
+      }),
+    });
+    const searchBody = await searchRes.json();
+    const searchText = searchBody.result?.content?.[0]?.text || '{}';
+    const searchParsed = JSON.parse(searchText);
+    assert.equal(searchParsed.ok, true);
+    assert.equal(searchParsed.data?.recentSessions?.length, 1, 'Expected strictly 1 session, zero orphan sessions');
+    assert.equal(searchParsed.data?.recentSessions?.[0]?.title, 'Release QA Session');
+
+    const epochBefore = hub.arbiter.getSnapshot().epoch;
+    const pauseRes = await fetch(`${hub.url}/api/control/pause`, { method: 'POST', headers: authHeaders });
+    assert.equal(pauseRes.status, 200);
+    assert.equal(hub.arbiter.getSnapshot().state, 'PAUSED');
+    assert.equal(hub.arbiter.canForwardClientDisplayCall('local-console'), true);
+    assert.ok(hub.arbiter.guardMcpTool('hi0_execute'), 'Agent tools must be blocked while PAUSED');
+
+    const resumeRes = await fetch(`${hub.url}/api/control/resume`, { method: 'POST', headers: authHeaders });
+    assert.equal(resumeRes.status, 200);
+    assert.equal(hub.arbiter.getSnapshot().state, 'AGENT_CONTROL');
+    assert.equal(hub.arbiter.getSnapshot().epoch, epochBefore + 1);
+
+    return 'previewOrigin + Origin:null + PDF embed + zero orphan session + PAUSED/resume verified';
+  } finally {
+    await hub.close();
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+const failed = results.filter((r) => !r.ok);
+console.log(`\nSummary: ${results.length - failed.length}/${results.length} passed`);
+if (failed.length === 0) {
+  console.log('\nLayer 3 — 2-Minute Human Visual Final Checklist (before shipping release):');
+  console.log('  [ ] Fresh DMG install opens window automatically (not hidden in tray) with WebGL onboarding wave');
+  console.log('  [ ] Cloud (light) & Abyss (dark) wallpaper consistent between standalone window & MCP sidebar');
+  console.log('  [ ] Chromium New Tab displays centered search box only & localized "新标签页 / New Tab" tab title');
+  console.log('  [ ] HTML/PNG/MD/PDF Quick Look renders crisply inside MCP sidebar (zero white blank frame)');
+  console.log('  [ ] Dynamic Island stays in unified Working + Stop across tool gaps (no separate Take Over pill)');
+  console.log('  [ ] Activity window has zero orphan running sessions and zero green/red pass-fail icons');
+  console.log('  [ ] Quitting Hi0 shows clean dark "Hi0 Computer 未启动" offline screen in MCP sidebar\n');
+} else {
+  process.exitCode = 1;
+}

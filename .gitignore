@@ -72,5 +72,7 @@ __pycache__/
 !/scripts/build-win.ps1
 !/scripts/e2e-win-smoke.ps1
 !/scripts/export-runtime-image.sh
+!/scripts/verify-release.mjs
+!/scripts/verify-fx.mjs
 /docs/review/
 /docs/design/prototypes/
