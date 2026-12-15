@@ -263,6 +263,8 @@ export interface SystemPreferences {
   };
   scenes: OnboardingSceneId[];
   wallpaper?: SharedWallpaperState | null;
+  theme?: 'light' | 'dark';
+  themePreference?: 'light' | 'dark' | 'system';
 }
 
 export function createSystemRouteHandler(deps: {
@@ -285,6 +287,10 @@ export function createSystemRouteHandler(deps: {
   };
   getSystemPreferences: () => SystemPreferences;
   saveSystemPreferences: (next: SystemPreferences) => void;
+  getThemeState?: () => {
+    theme: 'light' | 'dark' | null;
+    preference: 'light' | 'dark' | 'system' | null;
+  };
   normalizeLanguage: (value: unknown, fallback: string) => string;
   normalizeNetworkPrefs: (
     value: unknown,
@@ -323,13 +329,17 @@ export function createSystemRouteHandler(deps: {
     if (req.method === 'GET' && url.pathname === '/api/wallpaper') {
       const current = findCurrentWallpaper(deps.wallpaperDir);
       const updatedAt = current ? Math.round(current.mtimeMs) : null;
-      const wallpaperState = deps.getSystemPreferences().wallpaper ?? null;
+      const prefs = deps.getSystemPreferences();
+      const wallpaperState = prefs.wallpaper ?? null;
+      const themeState = deps.getThemeState?.();
       deps.sendJson(res, 200, {
         ok: true,
         hasCustom: Boolean(current),
         url: updatedAt !== null ? `/api/wallpaper/current?v=${updatedAt}` : null,
         updatedAt,
         state: wallpaperState,
+        theme: themeState?.theme ?? prefs.theme ?? null,
+        themePreference: themeState?.preference ?? prefs.themePreference ?? null,
       });
       return true;
     }
@@ -564,6 +574,14 @@ export function createSystemRouteHandler(deps: {
           ? body.preference
           : theme;
       const source = typeof body.source === 'string' && body.source.trim() ? body.source.trim() : 'console';
+      const curPrefs = deps.getSystemPreferences();
+      if (curPrefs.theme !== theme || curPrefs.themePreference !== preference) {
+        deps.saveSystemPreferences({
+          ...curPrefs,
+          theme,
+          themePreference: preference,
+        });
+      }
       try {
         await deps.onThemeChanged?.({ theme, preference, source });
       } catch {

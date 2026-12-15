@@ -559,7 +559,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
     return false;
   };
-  let currentTheme: 'light' | 'dark' = 'dark';
+  let currentTheme: 'light' | 'dark' | null = null;
+  let currentThemePreference: 'light' | 'dark' | 'system' | null = null;
   const extraAllowedHosts = [
     ...parseCsvList(process.env.HI0_ALLOWED_HOSTS),
     ...(options.allowedHosts ?? []).map((item) => item.trim().toLowerCase()).filter(Boolean),
@@ -920,12 +921,22 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const network = normalizeNetworkPrefs(raw.network, fallback.network);
       const scenes = normalizeScenes(raw.scenes, fallback.scenes);
       const wallpaper = normalizeSharedWallpaperState(raw.wallpaper);
+      const savedTheme: 'light' | 'dark' | undefined =
+        raw.theme === 'light' || raw.theme === 'dark' ? raw.theme : undefined;
+      const savedThemePref: 'light' | 'dark' | 'system' | undefined =
+        raw.themePreference === 'light' ||
+        raw.themePreference === 'dark' ||
+        raw.themePreference === 'system'
+          ? raw.themePreference
+          : undefined;
       return {
         language: lang,
         resourceQuota: { cpuCores: cpu, memoryGb: mem },
         network,
         scenes,
         ...(wallpaper ? { wallpaper } : {}),
+        ...(savedTheme ? { theme: savedTheme } : {}),
+        ...(savedThemePref ? { themePreference: savedThemePref } : {}),
       };
     } catch {
       return fallback;
@@ -933,6 +944,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
   }
 
   let systemPreferences = loadSystemPreferences();
+  currentTheme = systemPreferences.theme ?? null;
+  currentThemePreference = systemPreferences.themePreference ?? null;
   let appliedQuota = { ...systemPreferences.resourceQuota };
   let lastEgressStatus: NetworkEgressApplyStatus = {
     ok: true,
@@ -966,7 +979,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   const workspacePreview = createWorkspacePreviewController({
     getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir || null,
-    getTheme: () => currentTheme,
+    getTheme: () => currentTheme ?? 'dark',
     getLocale: () => (systemPreferences.language === 'zh-Hans' ? 'zh-Hans' : 'en'),
   });
 
@@ -1210,7 +1223,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
           egressProxy,
           isAllowedLoopbackUrl: isAllowedHostBrowserLoopbackUrl,
           defaultNewTabUrl: () => workspacePreview.getNewTabUrl(),
-          initialColorScheme: currentTheme,
+          initialColorScheme: currentTheme ?? 'dark',
         });
   const hostBrowserRoutes = createHostBrowserRouteController({
     disabled: options.hostBrowser === null,
@@ -1960,6 +1973,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     vm: options.vm,
     getSystemPreferences: () => systemPreferences,
     saveSystemPreferences,
+    getThemeState: () => ({
+      theme: currentTheme,
+      preference: currentThemePreference,
+    }),
     normalizeLanguage,
     normalizeNetworkPrefs,
     normalizeScenes,
@@ -1985,6 +2002,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     },
     onThemeChanged: async ({ theme, preference, source }) => {
       currentTheme = theme;
+      currentThemePreference = preference;
       await hostBrowserRoutes.setColorScheme(theme);
       seq += 1;
       broadcastControlEvent({

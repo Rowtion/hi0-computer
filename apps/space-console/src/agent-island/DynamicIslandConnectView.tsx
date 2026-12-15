@@ -51,7 +51,6 @@ export function DynamicIslandConnectView({
   const [customName, setCustomName] = useState('');
   const [creatingCustom, setCreatingCustom] = useState(false);
   const [customToken, setCustomToken] = useState<string | null>(null);
-  const [includeToken, setIncludeToken] = useState(false);
   const [activeCustomUserId, setActiveCustomUserId] = useState<string | null>(null);
   const [copiedJson, setCopiedJson] = useState(false);
   const [customError, setCustomError] = useState<string | null>(null);
@@ -187,7 +186,6 @@ export function DynamicIslandConnectView({
       }
 
       setCustomToken(resolvedToken);
-      setIncludeToken(false);
       setActiveCustomUserId(created.id);
       setCustomName('');
       onAgentChanged?.();
@@ -202,10 +200,10 @@ export function DynamicIslandConnectView({
     if (!customToken && !activeCustomUserId) return null;
     return buildCustomAgentConnectPrompt({
       token: customToken,
-      includeToken,
+      includeToken: Boolean(customToken),
       locale,
     });
-  }, [activeCustomUserId, customToken, includeToken, locale]);
+  }, [activeCustomUserId, customToken, locale]);
 
   function handleCopySnippet() {
     if (!customSnippet) return;
@@ -231,7 +229,6 @@ export function DynamicIslandConnectView({
               setCustomError(null);
               setActiveCustomUserId(null);
               setCustomToken(null);
-              setIncludeToken(false);
             }}
           >
             <ChevronLeft size={14} strokeWidth={2} aria-hidden="true" />
@@ -299,33 +296,18 @@ export function DynamicIslandConnectView({
                   </>
                 )}
               </span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                {customToken ? (
-                  <button
-                    type="button"
-                    className="hi0-di-custom__copy"
-                    onClick={() => setIncludeToken((v) => !v)}
-                  >
-                    <span>
-                      {includeToken
-                        ? t('settings.mcp.tokenIncluded')
-                        : t('settings.mcp.includeToken')}
-                    </span>
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  className="hi0-di-custom__copy"
-                  onClick={handleCopySnippet}
-                >
-                  {copiedJson ? (
-                    <Check size={11} aria-hidden="true" />
-                  ) : (
-                    <Copy size={11} aria-hidden="true" />
-                  )}
-                  <span>{copiedJson ? t('common.copied') : t('drawer.connect.customCopyJson')}</span>
-                </button>
-              </div>
+              <button
+                type="button"
+                className="hi0-di-custom__copy"
+                onClick={handleCopySnippet}
+              >
+                {copiedJson ? (
+                  <Check size={11} aria-hidden="true" />
+                ) : (
+                  <Copy size={11} aria-hidden="true" />
+                )}
+                <span>{copiedJson ? t('common.copied') : t('drawer.connect.customCopyJson')}</span>
+              </button>
             </div>
             <pre className="hi0-di-custom__prompt">{customSnippet}</pre>
           </div>
@@ -456,7 +438,6 @@ export function DynamicIslandConnectView({
                 onClick={() => {
                   setCustomName(u.displayName);
                   setCustomToken(null);
-                  setIncludeToken(false);
                   setCustomError(null);
                   setActiveCustomUserId(u.id);
                   setSubView('custom');
@@ -484,7 +465,6 @@ export function DynamicIslandConnectView({
             onClick={() => {
               setCustomName('');
               setCustomToken(null);
-              setIncludeToken(false);
               setCustomError(null);
               setActiveCustomUserId(null);
               setSubView('custom');

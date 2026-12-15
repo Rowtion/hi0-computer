@@ -147,9 +147,5 @@
   "settings.search.resources.keywords": "cpu 内存 磁盘 gpu 显卡 网络 防火墙 白名单 出站",
   "settings.mcp.configPathLabel": "配置文件",
   "settings.mcp.standardConfigTitle": "标准 MCP 配置 (JSON)",
-  "settings.mcp.copyStandardConfig": "复制 JSON",
-  "settings.mcp.includeToken": "附带令牌",
-  "settings.mcp.tokenIncluded": "已附带令牌",
-  "settings.mcp.surfaceEmbedded": "侧边栏优先",
-  "settings.mcp.surfaceStandalone": "独立窗口优先"
+  "settings.mcp.copyStandardConfig": "复制 JSON"
 }

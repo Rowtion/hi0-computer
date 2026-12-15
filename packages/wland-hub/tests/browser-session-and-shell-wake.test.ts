@@ -315,6 +315,29 @@ test('Hub E2E: /api/browser/clear-data enforces host session (403 for viewerToke
     assert.equal(clearJson.ok, true);
     assert.equal(getClearCalls(), 1);
 
+    // 2b. Authoritative theme sync: POST /api/system/theme updates GET /api/wallpaper for viewerToken
+    const setThemeRes = await fetch(`${hub.url}/api/system/theme`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Hi0-Session-Token': hub.sessionToken,
+      },
+      body: JSON.stringify({ theme: 'light', preference: 'system' }),
+    });
+    assert.equal(setThemeRes.status, 200);
+    const wpViewerRes = await fetch(`${hub.url}/api/wallpaper`, {
+      headers: { 'X-Hi0-Viewer-Token': viewerToken },
+    });
+    assert.equal(wpViewerRes.status, 200);
+    const wpViewerJson = (await wpViewerRes.json()) as {
+      ok: boolean;
+      theme?: string | null;
+      themePreference?: string | null;
+    };
+    assert.equal(wpViewerJson.ok, true);
+    assert.equal(wpViewerJson.theme, 'light');
+    assert.equal(wpViewerJson.themePreference, 'system');
+
     // 3. Class 2 client (Claude Code / no MCP Apps) triggers human_takeover -> wakes & focuses standalone window
     const ccTakeover = await fetch(`${hub.url}/api/mcp/call`, {
       method: 'POST',

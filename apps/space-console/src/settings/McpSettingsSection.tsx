@@ -111,7 +111,6 @@ export function McpSettingsSection({
   const [revealedToken, setRevealedToken] = useState<{ userId: string; token: string } | null>(
     null,
   );
-  const [includeTokenInSnippet, setIncludeTokenInSnippet] = useState(false);
   const [copiedTokenUser, setCopiedTokenUser] = useState<string | null>(null);
   const [copiedPromptUser, setCopiedPromptUser] = useState<string | null>(null);
   const [copiedStandardConfig, setCopiedStandardConfig] = useState(false);
@@ -144,7 +143,6 @@ export function McpSettingsSection({
       setSelection(null);
       setError(null);
       setRevealedToken(null);
-      setIncludeTokenInSnippet(false);
       setCustomDraftName('');
       return;
     }
@@ -228,8 +226,8 @@ export function McpSettingsSection({
     return data.token;
   }
 
-  function copyPromptForUser(userId: string, token: string | null, includeToken: boolean): void {
-    const prompt = buildCustomAgentConnectPrompt({ token, includeToken, locale });
+  function copyPromptForUser(userId: string, token: string): void {
+    const prompt = buildCustomAgentConnectPrompt({ token, includeToken: true, locale });
     void navigator.clipboard?.writeText(prompt).catch(() => null);
     setCopiedPromptUser(userId);
     window.setTimeout(() => setCopiedPromptUser((prev) => (prev === userId ? null : prev)), 1800);
@@ -253,7 +251,7 @@ export function McpSettingsSection({
     try {
       const token = await requestFreshToken(userId);
       if (token) {
-        copyPromptForUser(userId, token, includeTokenInSnippet);
+        copyPromptForUser(userId, token);
       }
     } catch {
       setError(t('settings.mcp.serviceUnavailable'));
@@ -327,7 +325,6 @@ export function McpSettingsSection({
       }
 
       setCustomDraftName('');
-      setIncludeTokenInSnippet(false);
       setSelection({ kind: 'custom-user', userId: data.user.id });
       onChanged?.();
     } catch {
@@ -539,7 +536,7 @@ export function McpSettingsSection({
     const activeCustomToken = revealedToken?.userId === user.id ? revealedToken.token : null;
     const activeCustomPrompt = buildCustomAgentConnectPrompt({
       token: activeCustomToken,
-      includeToken: includeTokenInSnippet,
+      includeToken: Boolean(activeCustomToken),
       locale,
     });
     const isCustomConnected = Boolean(user.enabled && user.lastSeenAt);
@@ -597,37 +594,11 @@ export function McpSettingsSection({
           <div className="hi0-mcp-prompt-box">
             <div className="hi0-mcp-prompt-box__head">
               <span className="hi0-mcp-prompt-box__label">{t('drawer.connect.customTitle')}</span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                {activeCustomToken ? (
-                  <button
-                    type="button"
-                    className="hi0-os-perm-chip"
-                    data-on={includeTokenInSnippet ? 'true' : undefined}
-                    onClick={() => setIncludeTokenInSnippet((v) => !v)}
-                  >
-                    <span>
-                      {includeTokenInSnippet
-                        ? t('settings.mcp.tokenIncluded')
-                        : t('settings.mcp.includeToken')}
-                    </span>
-                  </button>
-                ) : (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    loading={busyUserId === user.id}
-                    onClick={() => void handleGenerateAndCopyPrompt(user.id)}
-                  >
-                    <RotateCw size={12} aria-hidden="true" />
-                    <span>{t('drawer.connect.customRegenerate')}</span>
-                  </Button>
-                )}
+              {activeCustomToken ? (
                 <Button
                   size="sm"
                   variant="secondary"
-                  onClick={() =>
-                    copyPromptForUser(user.id, activeCustomToken, includeTokenInSnippet)
-                  }
+                  onClick={() => copyPromptForUser(user.id, activeCustomToken)}
                 >
                   {copiedPromptUser === user.id ? (
                     <Check size={12} aria-hidden="true" />
@@ -640,7 +611,17 @@ export function McpSettingsSection({
                       : t('drawer.connect.customCopyJson')}
                   </span>
                 </Button>
-              </div>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={busyUserId === user.id}
+                  onClick={() => void handleGenerateAndCopyPrompt(user.id)}
+                >
+                  <RotateCw size={12} aria-hidden="true" />
+                  <span>{t('drawer.connect.customRegenerate')}</span>
+                </Button>
+              )}
             </div>
             <pre className="hi0-mcp-prompt-box__pre">{activeCustomPrompt}</pre>
           </div>
@@ -711,16 +692,6 @@ export function McpSettingsSection({
                       ? t('settings.mcp.status.notConnected')
                       : t('settings.mcp.status.notInstalled')}
                 </Badge>
-                <Badge size="sm" tone="neutral">
-                  {meta.surfaceMode === 'embedded'
-                    ? t('settings.mcp.surfaceEmbedded')
-                    : t('settings.mcp.surfaceStandalone')}
-                </Badge>
-                {isConnected && client ? (
-                  <Badge size="sm" tone="neutral">
-                    {client.transport.toUpperCase()}
-                  </Badge>
-                ) : null}
                 {isConnected && user && user.actionCount > 0 ? (
                   <Badge size="sm" tone="neutral">
                     {t('settings.mcp.actionCount', { count: user.actionCount })}

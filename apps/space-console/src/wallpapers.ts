@@ -305,8 +305,23 @@ export function syncCustomWallpaper(url: string | null): void {
   setState({ customUrl: cleanUrl, prefs: nextPrefs, shown: buildShownWallpaper(nextPrefs.selection, cleanUrl, state.resolvedTheme) });
 }
 
-export function syncServerWallpaperState(rawState: unknown): void {
-  if (!rawState || typeof rawState !== 'object') return;
+export function syncServerWallpaperState(
+  rawState: unknown,
+  opts?: { resetIfEmpty?: boolean },
+): void {
+  if (!rawState || typeof rawState !== 'object') {
+    if (opts?.resetIfEmpty) {
+      hasExplicitUserPref = false;
+      const defaultPrefs: WallpaperPrefs = {
+        selection: { kind: 'preset', id: defaultPresetForTheme(state.resolvedTheme).id },
+      };
+      setState({
+        prefs: defaultPrefs,
+        shown: buildShownWallpaper(defaultPrefs.selection, state.customUrl, state.resolvedTheme),
+      });
+    }
+    return;
+  }
   const sel = (rawState as { selection?: { kind?: unknown; id?: unknown } }).selection;
   if (!sel) return;
   if (sel.kind === 'custom' && state.customUrl) {

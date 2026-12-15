@@ -117,6 +117,7 @@ import {
   selectWallpaper,
   syncCustomWallpaper,
   syncServerWallpaperState,
+  syncWallpaperTheme,
 } from './wallpapers';
 import { WallpaperLayer } from './components/WallpaperLayer';
 
@@ -125,6 +126,8 @@ interface WallpaperResponse {
   hasCustom: boolean;
   url: string | null;
   state?: unknown;
+  theme?: 'light' | 'dark' | null;
+  themePreference?: ThemePreference | null;
 }
 
 function shallowEqualWindows(a: readonly WindowEntry[], b: readonly WindowEntry[]): boolean {
@@ -180,11 +183,6 @@ export function App() {
 
   const [themePreference, setThemePreference] = useState<ThemePreference>(() => {
     try {
-      const params = new URLSearchParams(window.location.search);
-      const queryTheme = params.get('theme');
-      if (params.get('mcp') === '1' && (queryTheme === 'light' || queryTheme === 'dark')) {
-        return queryTheme;
-      }
       const saved = localStorage.getItem('hi0.theme');
       if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
     } catch {
@@ -221,12 +219,10 @@ export function App() {
     }
   }, [theme, themePreference, mcpEmbedMode]);
 
-  const userPickedEmbedThemeRef = useRef(false);
   const remoteThemeSyncRef = useRef(false);
 
   const handleUserThemePreferenceChange = useCallback(
     (next: ThemePreference) => {
-      userPickedEmbedThemeRef.current = true;
       remoteThemeSyncRef.current = false;
       setThemePreference(next);
     },
@@ -262,11 +258,8 @@ export function App() {
     }
     const onHostMessage = (ev: MessageEvent) => {
       if (ev.source !== window.parent) return;
-      const msg = ev.data as { type?: unknown; theme?: unknown; locale?: unknown } | null;
+      const msg = ev.data as { type?: unknown; locale?: unknown } | null;
       if (!msg || typeof msg !== 'object' || msg.type !== 'hi0-mcp-host-context') return;
-      if (!userPickedEmbedThemeRef.current && (msg.theme === 'light' || msg.theme === 'dark')) {
-        setThemePreference(msg.theme);
-      }
       if (typeof msg.locale === 'string' && msg.locale.trim()) {
         applyHostSuggestedLocale(msg.locale.trim());
       }
@@ -402,8 +395,7 @@ export function App() {
   }, [embedMode, osOnboardingOpen]);
 
   useEffect(() => {
-    if (!vmRunning) return;
-    if (mcpEmbedMode && !userPickedEmbedThemeRef.current) return;
+    if (mcpEmbedMode) return;
     if (remoteThemeSyncRef.current) {
       remoteThemeSyncRef.current = false;
       return;
@@ -698,14 +690,19 @@ export function App() {
       if (!res.ok) return;
       const data = (await res.json()) as WallpaperResponse;
       if (!data.ok) return;
+      if (mcpEmbedMode && (data.theme === 'light' || data.theme === 'dark')) {
+        remoteThemeSyncRef.current = true;
+        setThemePreference(data.theme);
+        syncWallpaperTheme(data.theme);
+      }
       const resolvedUrl = data.url ? appendViewerTokenToUrl(data.url) : data.url;
       setCustomWallpaperUrl(resolvedUrl);
       syncCustomWallpaper(data.hasCustom ? resolvedUrl : null);
-      syncServerWallpaperState(data.state ?? null);
+      syncServerWallpaperState(data.state ?? null, { resetIfEmpty: mcpEmbedMode });
     } catch {
       // Ignore
     }
-  }, []);
+  }, [mcpEmbedMode]);
 
   useEffect(() => {
     void refreshWallpaper();
@@ -880,17 +877,18 @@ export function App() {
               locale?: unknown;
             };
             if (ext.type === 'theme.changed') {
-              if (!mcpEmbedMode || userPickedEmbedThemeRef.current) {
-                const nextPref =
-                  ext.preference === 'light' || ext.preference === 'dark' || ext.preference === 'system'
-                    ? ext.preference
-                    : ext.theme === 'light' || ext.theme === 'dark'
-                      ? ext.theme
-                      : null;
-                if (nextPref) {
-                  remoteThemeSyncRef.current = true;
-                  setThemePreference(nextPref);
-                }
+              const nextPref: ThemePreference | null = mcpEmbedMode
+                ? ext.theme === 'light' || ext.theme === 'dark'
+                  ? ext.theme
+                  : null
+                : ext.preference === 'light' || ext.preference === 'dark' || ext.preference === 'system'
+                  ? ext.preference
+                  : ext.theme === 'light' || ext.theme === 'dark'
+                    ? ext.theme
+                    : null;
+              if (nextPref) {
+                remoteThemeSyncRef.current = true;
+                setThemePreference(nextPref);
               }
             } else if (ext.type === 'locale.changed') {
               if (ext.locale === 'zh-Hans' || ext.locale === 'en') {

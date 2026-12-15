@@ -147,9 +147,5 @@
   "settings.search.resources.keywords": "cpu memory ram disk gpu network firewall egress allowlist",
   "settings.mcp.configPathLabel": "Config",
   "settings.mcp.standardConfigTitle": "Standard MCP Config (JSON)",
-  "settings.mcp.copyStandardConfig": "Copy JSON",
-  "settings.mcp.includeToken": "Include Token",
-  "settings.mcp.tokenIncluded": "Token Included",
-  "settings.mcp.surfaceEmbedded": "Side Pane First",
-  "settings.mcp.surfaceStandalone": "Standalone Window First"
+  "settings.mcp.copyStandardConfig": "Copy JSON"
 }

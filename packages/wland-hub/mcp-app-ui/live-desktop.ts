@@ -106,7 +106,6 @@ function postHostContextToConsole(): void {
     elConsoleFrame.contentWindow.postMessage(
       {
         type: 'hi0-mcp-host-context',
-        theme: currentTheme,
         locale: resolveUiLocale(),
       },
       embeddedOrigin || '*',
@@ -158,7 +157,6 @@ function mountConsoleIframe(grant: ViewerGrantMeta): boolean {
     embed: '1',
     mcp: '1',
     token: grant.token,
-    theme: currentTheme,
     locale: resolveUiLocale(),
   });
   elConsoleFrame.src = `${cleanHttp}/embed-desktop?${params.toString()}`;
