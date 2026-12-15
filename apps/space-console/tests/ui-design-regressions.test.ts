@@ -961,6 +961,9 @@ test('Outputs Moodboard canvas, unified Quick Look metadata card, XLSX preview, 
   assert.match(boardSrc, /hi0-mb-fullscreen/);
   assert.match(boardSrc, /hi0-mb-folder__flap/);
   assert.match(boardSrc, /hi0-mb-center-dock/);
+  assert.match(boardSrc, /\/api\/space\/preview-url/);
+  assert.match(boardSrc, /hi0-mb-card__web-iframe/);
+  assert.match(boardSrc, /sandbox="allow-scripts"/);
   assert.doesNotMatch(boardSrc, /hi0-mb-title-pill|hi0-mb-card__actions/);
   assert.doesNotMatch(boardSrc, /color-palette|swatch/i);
 

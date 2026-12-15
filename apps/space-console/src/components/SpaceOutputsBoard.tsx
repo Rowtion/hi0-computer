@@ -45,7 +45,10 @@ import {
 import { formatByteSize, parseDelimitedRows } from '../native-apps/activity-helpers';
 import { Button, ExpandingSearch, Tooltip, type ExpandingSearchItem } from '../ui';
 import { OutputFileIcon } from './OutputFileIcon';
-import type { QuickLookOriginRect } from './SpaceQuickLookOverlay';
+import {
+  isIsolatedPreviewOriginUrl,
+  type QuickLookOriginRect,
+} from './SpaceQuickLookOverlay';
 import './space-outputs-board.css';
 
 export interface SpaceOutputsBoardProps {
@@ -67,6 +70,8 @@ const CARD_HOVER_SPRING = { type: 'spring' as const, visualDuration: 0.22, bounc
 const CENTER_DOCK_SPRING = { type: 'spring' as const, visualDuration: 0.26, bounce: 0 };
 const MAX_SHEET_PREVIEW_CACHE = 32;
 const SHEET_PREVIEW_CACHE = new Map<string, string[][]>();
+const MAX_HTML_PREVIEW_CACHE = 32;
+const HTML_PREVIEW_URL_CACHE = new Map<string, string>();
 
 function cacheMiniSheet(key: string, rows: string[][]): void {
   if (SHEET_PREVIEW_CACHE.has(key)) {
@@ -76,6 +81,16 @@ function cacheMiniSheet(key: string, rows: string[][]): void {
     if (oldest !== undefined) SHEET_PREVIEW_CACHE.delete(oldest);
   }
   SHEET_PREVIEW_CACHE.set(key, rows);
+}
+
+function cacheHtmlPreviewUrl(key: string, url: string): void {
+  if (HTML_PREVIEW_URL_CACHE.has(key)) {
+    HTML_PREVIEW_URL_CACHE.delete(key);
+  } else if (HTML_PREVIEW_URL_CACHE.size >= MAX_HTML_PREVIEW_CACHE) {
+    const oldest = HTML_PREVIEW_URL_CACHE.keys().next().value;
+    if (oldest !== undefined) HTML_PREVIEW_URL_CACHE.delete(oldest);
+  }
+  HTML_PREVIEW_URL_CACHE.set(key, url);
 }
 
 function formatCompactDate(ms: number, locale: string): string {
@@ -262,6 +277,8 @@ export function SpaceOutputsBoard({
   const [activeCategory, setActiveCategory] = useState<MoodboardCategoryId | null>(null);
   const [snippets, setSnippets] = useState<Record<string, string>>({});
   const [sheetPreviews, setSheetPreviews] = useState<Record<string, string[][]>>({});
+  const [htmlPreviewUrls, setHtmlPreviewUrls] = useState<Record<string, string>>({});
+  const [loadedHtmlPreviews, setLoadedHtmlPreviews] = useState<Record<string, boolean>>({});
   const [searchExpandSignal, setSearchExpandSignal] = useState(0);
   const [isPanning, setIsPanning] = useState(false);
   const [isCameraMoved, setIsCameraMoved] = useState(false);
@@ -489,6 +506,67 @@ export function SpaceOutputsBoard({
           }
         } catch {
           // Non-fatal
+        }
+      }),
+    );
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, activeCards]);
+
+  // Lazily request isolated separate-origin preview URLs for visible HTML cards
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    const htmlTargets = activeCards
+      .filter((c) => c.kind === 'web')
+      .map((c) => c.item)
+      .slice(0, 12);
+
+    const immediate: Record<string, string> = {};
+    const toFetch: LiveWorkspaceOutput[] = [];
+    for (const item of htmlTargets) {
+      const rel = normalizeWorkspaceRel(item.path);
+      const key = buildSnippetCacheKey(rel, item.mtimeMs);
+      const cached = HTML_PREVIEW_URL_CACHE.get(key);
+      if (cached) {
+        immediate[key] = cached;
+      } else {
+        toFetch.push(item);
+      }
+    }
+    if (Object.keys(immediate).length > 0) {
+      setHtmlPreviewUrls((prev) => ({ ...prev, ...immediate }));
+    }
+    if (toFetch.length === 0) return;
+
+    void Promise.all(
+      toFetch.map(async (item) => {
+        const rel = normalizeWorkspaceRel(item.path);
+        const key = buildSnippetCacheKey(rel, item.mtimeMs);
+        try {
+          const res = await hubFetch('/api/space/preview-url', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: rel }),
+          });
+          if (!res.ok || cancelled) return;
+          const body = (await res.json().catch(() => null)) as {
+            ok?: boolean;
+            url?: string;
+          } | null;
+          if (
+            !cancelled &&
+            body?.ok &&
+            typeof body.url === 'string' &&
+            isIsolatedPreviewOriginUrl(body.url)
+          ) {
+            cacheHtmlPreviewUrl(key, body.url);
+            setHtmlPreviewUrls((prev) => ({ ...prev, [key]: body.url! }));
+          }
+        } catch {
+          // Non-fatal; fallback stays visible
         }
       }),
     );
@@ -950,35 +1028,64 @@ export function SpaceOutputsBoard({
                                 </div>
                               </div>
                             ) : kind === 'web' ? (
-                              <div className="hi0-mb-card__web">
-                                <div className="hi0-mb-card__web-bar" aria-hidden="true">
-                                  <span />
-                                  <span />
-                                  <span />
-                                </div>
-                                <div className="hi0-mb-card__web-body">
-                                  <div className="hi0-mb-card__web-icon" aria-hidden="true">
-                                    <Globe size={20} strokeWidth={1.6} />
+                              (() => {
+                                const htmlUrl = htmlPreviewUrls[cacheKey];
+                                const htmlLoaded = Boolean(loadedHtmlPreviews[cacheKey]);
+                                return (
+                                  <div className="hi0-mb-card__web">
+                                    <div className="hi0-mb-card__web-bar" aria-hidden="true">
+                                      <span />
+                                      <span />
+                                      <span />
+                                      <span className="hi0-mb-card__web-bar-file">{item.name}</span>
+                                    </div>
+                                    <div className="hi0-mb-card__web-viewport" aria-hidden="true">
+                                      {!htmlLoaded ? (
+                                        <div className="hi0-mb-card__web-fallback">
+                                          <div className="hi0-mb-card__web-icon">
+                                            <Globe size={18} strokeWidth={1.6} />
+                                          </div>
+                                        </div>
+                                      ) : null}
+                                      {htmlUrl ? (
+                                        <iframe
+                                          src={htmlUrl}
+                                          title={displayTitle}
+                                          sandbox="allow-scripts"
+                                          loading="lazy"
+                                          scrolling="no"
+                                          tabIndex={-1}
+                                          className="hi0-mb-card__web-iframe"
+                                          data-loaded={htmlLoaded || undefined}
+                                          onLoad={() => {
+                                            setLoadedHtmlPreviews((prev) =>
+                                              prev[cacheKey] ? prev : { ...prev, [cacheKey]: true },
+                                            );
+                                          }}
+                                        />
+                                      ) : null}
+                                    </div>
+                                    <div className="hi0-mb-card__web-footer">
+                                      <div className="hi0-mb-card__web-title">{displayTitle}</div>
+                                      <div className="hi0-mb-card__foot hi0-mb-card__foot--compact">
+                                        <span className="hi0-mb-card__owner">
+                                          {item.ownerColor ? (
+                                            <span
+                                              className="hi0-mb-card__dot"
+                                              style={{ backgroundColor: item.ownerColor }}
+                                              aria-hidden="true"
+                                            />
+                                          ) : null}
+                                          <span>{item.ownerDisplayName || 'HTML'}</span>
+                                        </span>
+                                        <span className="hi0-mb-card__time">
+                                          {formatCompactDate(ts, locale)}
+                                        </span>
+                                      </div>
+                                    </div>
                                   </div>
-                                  <div className="hi0-mb-card__sheet-title">{displayTitle}</div>
-                                  <div className="hi0-mb-card__web-file">{item.name}</div>
-                                </div>
-                                <div className="hi0-mb-card__foot">
-                                  <span className="hi0-mb-card__owner">
-                                    {item.ownerColor ? (
-                                      <span
-                                        className="hi0-mb-card__dot"
-                                        style={{ backgroundColor: item.ownerColor }}
-                                        aria-hidden="true"
-                                      />
-                                    ) : null}
-                                    <span>{item.ownerDisplayName || 'HTML'}</span>
-                                  </span>
-                                  <span className="hi0-mb-card__time">
-                                    {formatCompactDate(ts, locale)}
-                                  </span>
-                                </div>
-                              </div>
+                                );
+                              })()
                             ) : kind === 'data' ? (
                               <div className="hi0-mb-card__paper">
                                 <div className="hi0-mb-card__paper-kicker">
