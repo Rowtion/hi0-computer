@@ -18,6 +18,10 @@ private struct ShellStrings {
     let copy: String
     let paste: String
     let selectAll: String
+    let quitConfirmTitle: String
+    let quitConfirmMessage: String
+    let quitConfirmAction: String
+    let cancel: String
 
     static func forLocale(_ locale: String) -> ShellStrings {
         switch locale {
@@ -37,7 +41,11 @@ private struct ShellStrings {
                 cut: "剪切",
                 copy: "拷贝",
                 paste: "粘贴",
-                selectAll: "全选"
+                selectAll: "全选",
+                quitConfirmTitle: "确定退出 Hi0 Computer 吗？",
+                quitConfirmMessage: "后台容器和任务将会停止。",
+                quitConfirmAction: "退出",
+                cancel: "取消"
             )
         default:
             return ShellStrings(
@@ -55,7 +63,11 @@ private struct ShellStrings {
                 cut: "Cut",
                 copy: "Copy",
                 paste: "Paste",
-                selectAll: "Select All"
+                selectAll: "Select All",
+                quitConfirmTitle: "Quit Hi0 Computer?",
+                quitConfirmMessage: "Active background tasks and container session will stop.",
+                quitConfirmAction: "Quit",
+                cancel: "Cancel"
             )
         }
     }
@@ -73,7 +85,218 @@ private let hi0MarkSVG = #"""
 <svg xmlns="http://www.w3.org/2000/svg" width="38" height="38" viewBox="132 132 760 760" fill="none" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M 452.5 184.1 A 27.0 27.0 0 0 1 472.4 181.9 L 753.9 259.7 A 26.0 26.0 0 0 1 773.0 284.8 L 773.0 304.6 A 6.0 6.0 0 0 0 777.2 310.3 L 800.0 317.6 A 20.0 20.0 0 0 1 814.0 336.6 L 814.0 524.6 A 22.0 22.0 0 0 1 804.7 542.6 L 772.1 565.5 A 5.0 5.0 0 0 0 770.0 569.6 L 770.0 573.3 A 5.0 5.0 0 0 0 773.6 578.1 L 799.7 585.8 A 20.0 20.0 0 0 1 814.0 604.9 L 814.0 664.4 A 22.0 22.0 0 0 1 804.4 682.5 L 576.2 838.0 A 26.0 26.0 0 0 1 554.1 841.4 L 227.1 743.1 A 24.0 24.0 0 0 1 210.0 720.2 L 210.0 695.0 A 22.0 22.0 0 0 1 216.3 679.6 L 296.7 597.4 A 22.0 22.0 0 0 1 316.6 591.2 L 351.1 597.9 A 5.0 5.0 0 0 0 357.0 592.9 L 357.0 584.7 A 5.0 5.0 0 0 0 353.5 579.9 L 320.5 569.5 A 25.0 25.0 0 0 1 303.0 545.7 L 303.0 278.4 A 24.0 24.0 0 0 1 315.7 257.2 Z M 374.5 322.8 C 420.2 328.0 526.8 360.0 572.5 382.2 C 589.9 387.4 600.5 401.2 600.5 418.6 C 606.0 453.7 606.0 542.8 600.5 574.6 C 600.5 592.0 589.9 599.4 572.5 594.2 C 526.8 589.0 420.2 557.0 374.5 534.8 C 357.1 529.6 346.5 515.8 346.5 498.4 C 341.0 463.3 341.0 374.2 346.5 342.4 C 346.5 325.0 357.1 317.6 374.5 322.8 Z M 318.3 689.3 A 7.5 7.5 0 0 1 325.9 687.3 L 465.1 729.1 A 6.6 6.6 0 0 1 467.9 740.0 L 462.2 745.9 A 7.5 7.5 0 0 1 454.6 747.9 L 315.4 706.1 A 6.6 6.6 0 0 1 312.6 695.2 Z M 559.2 694.9 A 5.5 5.5 0 0 1 564.7 693.5 L 586.8 700.1 A 5.5 5.5 0 0 1 589.2 709.2 L 576.8 721.9 A 5.5 5.5 0 0 1 571.3 723.3 L 549.2 716.7 A 5.5 5.5 0 0 1 546.8 707.6 Z M 432.0 425.8 L 432.0 464.8 C 432.0 475.2 423.5 481.2 413.0 478.1 C 402.5 474.9 394.0 463.8 394.0 453.3 L 394.0 414.3 C 394.0 403.9 402.5 397.9 413.0 401.1 C 423.5 404.2 432.0 415.3 432.0 425.8 Z M 544.5 459.5 L 544.5 498.5 C 544.5 509.0 536.0 514.9 525.5 511.8 C 515.0 508.7 506.5 497.6 506.5 487.1 L 506.5 448.1 C 506.5 437.6 515.0 431.7 525.5 434.8 C 536.0 437.9 544.5 449.0 544.5 459.5 Z" /></svg>
 """#
 
+private func resolveHi0DataDir() -> URL {
+    if let envDataDir = ProcessInfo.processInfo.environment["HI0_DATA_DIR"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+       !envDataDir.isEmpty {
+        return URL(fileURLWithPath: envDataDir)
+    }
+    return FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/Hi0")
+}
+
+@_silgen_name("flock")
+private func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
+/// Exclusive `flock`-backed single-instance guard on `<HI0_DATA_DIR>/.hi0-shell.lock`.
+/// Prevents a second launch from SIGTERM/SIGKILLing the first instance's Hub; instead notifies
+/// and focuses the running instance and exits cleanly.
+final class SingleInstanceLock {
+    static let activateNotificationName = Notification.Name("app.hi0.space.activateInstance")
+
+    private var fd: Int32
+    let lockPath: String
+
+    private init(fd: Int32, lockPath: String) {
+        self.fd = fd
+        self.lockPath = lockPath
+    }
+
+    deinit {
+        release()
+    }
+
+    func release() {
+        if fd >= 0 {
+            _ = posixFlock(fd, LOCK_UN)
+            _ = Darwin.close(fd)
+            fd = -1
+        }
+    }
+
+    static func acquireOrFocusExisting() -> SingleInstanceLock? {
+        let dataDir = resolveHi0DataDir()
+        try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        let lockURL = dataDir.appendingPathComponent(".hi0-shell.lock")
+        let lockPath = lockURL.path
+
+        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        if fd < 0 {
+            // Fail-open on unexpected filesystem error so the app can still start
+            return SingleInstanceLock(fd: -1, lockPath: lockPath)
+        }
+
+        if posixFlock(fd, LOCK_EX | LOCK_NB) == 0 {
+            let pidString = "\(ProcessInfo.processInfo.processIdentifier)\n"
+            _ = Darwin.ftruncate(fd, 0)
+            _ = Darwin.lseek(fd, 0, SEEK_SET)
+            pidString.withCString { cstr in
+                _ = Darwin.write(fd, cstr, strlen(cstr))
+            }
+            return SingleInstanceLock(fd: fd, lockPath: lockPath)
+        }
+
+        let lockErr = errno
+        if lockErr == EWOULDBLOCK || lockErr == EAGAIN {
+            let existingPid = readExistingPid(fd: fd)
+            _ = Darwin.close(fd)
+            notifyAndFocusExisting(lockPath: lockPath, existingPid: existingPid)
+            return nil
+        }
+
+        _ = Darwin.close(fd)
+        return SingleInstanceLock(fd: -1, lockPath: lockPath)
+    }
+
+    private static func readExistingPid(fd: Int32) -> pid_t? {
+        _ = Darwin.lseek(fd, 0, SEEK_SET)
+        var buffer = [CChar](repeating: 0, count: 64)
+        let n = Darwin.read(fd, &buffer, buffer.count - 1)
+        guard n > 0 else { return nil }
+        let raw = String(cString: buffer).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let pid = Int32(raw), pid > 1 else { return nil }
+        return pid
+    }
+
+    private static func notifyAndFocusExisting(lockPath: String, existingPid: pid_t?) {
+        // Wake an accessory/hidden primary instance so it switches to .regular and opens its window
+        DistributedNotificationCenter.default().postNotificationName(
+            activateNotificationName,
+            object: lockPath,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        if let pid = existingPid, pid != selfPid,
+           let running = NSRunningApplication(processIdentifier: pid) {
+            running.activate(options: [.activateAllWindows])
+            return
+        }
+        let bundleId = Bundle.main.bundleIdentifier ?? "app.hi0.space"
+        for running in NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+            where running.processIdentifier != selfPid {
+            running.activate(options: [.activateAllWindows])
+            break
+        }
+    }
+}
+
+/// Asynchronous size-rotating shell logger backed by a serial background queue and cached
+/// ISO-8601 formatter (never blocks the AppKit main thread on disk I/O).
+private final class RotatingFileLogger: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "app.hi0.shell.logger", qos: .utility)
+    private let formatter: ISO8601DateFormatter
+    private let logDir: URL
+    private let logFile: URL
+    private let backupFile: URL
+    private let maxBytes: UInt64
+    private var fileHandle: FileHandle?
+    private var currentSize: UInt64 = 0
+
+    init(fileName: String = "hi0-shell.log", maxBytes: UInt64 = 5 * 1024 * 1024) {
+        self.formatter = ISO8601DateFormatter()
+        self.logDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/Hi0")
+        self.logFile = logDir.appendingPathComponent(fileName)
+        self.backupFile = logDir.appendingPathComponent("\(fileName).1")
+        self.maxBytes = maxBytes
+    }
+
+    deinit {
+        try? fileHandle?.close()
+    }
+
+    func log(_ message: String) {
+        let timestamp = Date()
+        queue.async { [self] in
+            writeLine(message, timestamp: timestamp)
+        }
+    }
+
+    func flush() {
+        queue.sync { [self] in
+            if let handle = fileHandle {
+                try? handle.synchronize()
+            }
+        }
+    }
+
+    private func ensureOpenHandle() -> FileHandle? {
+        let fm = FileManager.default
+        if let handle = fileHandle, fm.fileExists(atPath: logFile.path) {
+            return handle
+        }
+        closeHandle()
+        try? fm.createDirectory(at: logDir, withIntermediateDirectories: true)
+        if !fm.fileExists(atPath: logFile.path) {
+            fm.createFile(atPath: logFile.path, contents: nil)
+        }
+        guard let handle = try? FileHandle(forWritingTo: logFile) else {
+            return nil
+        }
+        if let endOffset = try? handle.seekToEnd() {
+            currentSize = endOffset
+        } else {
+            currentSize = 0
+        }
+        fileHandle = handle
+        return handle
+    }
+
+    private func closeHandle() {
+        if let handle = fileHandle {
+            try? handle.close()
+            fileHandle = nil
+        }
+    }
+
+    private func rotateIfNeeded(incomingBytes: UInt64) {
+        guard currentSize + incomingBytes > maxBytes else { return }
+        closeHandle()
+        let fm = FileManager.default
+        if fm.fileExists(atPath: backupFile.path) {
+            try? fm.removeItem(at: backupFile)
+        }
+        if fm.fileExists(atPath: logFile.path) {
+            try? fm.moveItem(at: logFile, to: backupFile)
+        }
+        fm.createFile(atPath: logFile.path, contents: nil)
+        currentSize = 0
+    }
+
+    private func writeLine(_ message: String, timestamp: Date) {
+        let line = "[\(formatter.string(from: timestamp))] \(message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        let incoming = UInt64(data.count)
+        if fileHandle == nil {
+            _ = ensureOpenHandle()
+        }
+        rotateIfNeeded(incomingBytes: incoming)
+        guard let handle = ensureOpenHandle() else { return }
+        do {
+            try handle.write(contentsOf: data)
+            currentSize += incoming
+        } catch {
+            closeHandle()
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    private let singleInstanceLock: SingleInstanceLock
+    private let logger = RotatingFileLogger()
+    private var activateObserver: NSObjectProtocol?
+    private var isShowingQuitAlert = false
     private var window: NSWindow!
     private var webView: WKWebView!
     private var hubProcess: Process?
@@ -105,7 +328,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private let hideUnloadGraceSeconds: TimeInterval = 60.0
     private var currentLocale: String = ShellStrings.normalizeLocale(Locale.preferredLanguages.first)
 
-    override init() {
+    init(singleInstanceLock: SingleInstanceLock) {
+        self.singleInstanceLock = singleInstanceLock
         if let envToken = ProcessInfo.processInfo.environment["HI0_HUB_SESSION_TOKEN"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !envToken.isEmpty {
@@ -161,6 +385,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         logShell("applicationDidFinishLaunching")
+        activateObserver = DistributedNotificationCenter.default().addObserver(
+            forName: SingleInstanceLock.activateNotificationName,
+            object: singleInstanceLock.lockPath,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.isTerminating else { return }
+            self.logShell("received activation request from secondary launch")
+            self.showMainWindow()
+        }
         setupMenu()
         setupStatusItem()
 
@@ -337,6 +570,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         logShell("applicationWillTerminate")
         isTerminating = true
         cancelPendingHideUnload()
+        if let observer = activateObserver {
+            DistributedNotificationCenter.default().removeObserver(observer)
+            activateObserver = nil
+        }
         if let pipe = hubStdinPipe {
             try? pipe.fileHandleForWriting.close()
             hubStdinPipe = nil
@@ -353,6 +590,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 kill(pid, SIGKILL)
             }
         }
+        singleInstanceLock.release()
+        logger.flush()
     }
 
     private func isLocalHubHost(_ host: String) -> Bool {
@@ -736,19 +975,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func logShell(_ message: String) {
-        let logDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/Hi0")
-        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
-        let logFile = logDir.appendingPathComponent("hi0-shell.log")
-        let line = "[\(ISO8601DateFormatter().string(from: Date()))] \(message)\n"
-        if !FileManager.default.fileExists(atPath: logFile.path) {
-            FileManager.default.createFile(atPath: logFile.path, contents: nil)
-        }
-        if let handle = try? FileHandle(forWritingTo: logFile), let data = line.data(using: .utf8) {
-            handle.seekToEndOfFile()
-            handle.write(data)
-            try? handle.close()
-        }
+        logger.log(message)
     }
 
     private func setupStatusItem() {
@@ -1002,9 +1229,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         appMenu.addItem(hideItem)
 
         appMenu.addItem(.separator())
-        // Intentionally no Cmd+Q shortcut on the standalone window so dismissing the window never
-        // accidentally kills the background Hub / MCP runtime; use explicit Quit menu item instead.
-        let quitMenuItem = NSMenuItem(title: s.quitHi0, action: #selector(quitApplication), keyEquivalent: "")
+        // Intercept Cmd+Q with a native bilingual confirmation dialog so users never accidentally
+        // stop active background tasks and container sessions, while still allowing clean quit on confirm.
+        let quitMenuItem = NSMenuItem(title: s.quitHi0, action: #selector(confirmQuitApplication), keyEquivalent: "q")
         quitMenuItem.target = self
         appMenu.addItem(quitMenuItem)
         appItem.submenu = appMenu
@@ -1051,6 +1278,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             NSApp.setActivationPolicy(.accessory)
         }
         refreshStatusMenuTitles()
+    }
+
+    @objc private func confirmQuitApplication() {
+        guard !isTerminating, !isShowingQuitAlert else { return }
+        isShowingQuitAlert = true
+        defer { isShowingQuitAlert = false }
+
+        let s = ShellStrings.forLocale(currentLocale)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = s.quitConfirmTitle
+        alert.informativeText = s.quitConfirmMessage
+
+        let quitBtn = alert.addButton(withTitle: s.quitConfirmAction)
+        quitBtn.keyEquivalent = "\r"
+        let cancelBtn = alert.addButton(withTitle: s.cancel)
+        cancelBtn.keyEquivalent = "\u{1b}"
+
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            quitApplication()
+        }
     }
 
     @objc private func quitApplication() {
@@ -1424,16 +1673,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func isFirstRunUninitialized() -> Bool {
-        let fm = FileManager.default
-        let spaceConfigURL: URL
-        if let envDataDir = ProcessInfo.processInfo.environment["HI0_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !envDataDir.isEmpty {
-            spaceConfigURL = URL(fileURLWithPath: envDataDir).appendingPathComponent("space.json")
-        } else {
-            spaceConfigURL = fm.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Application Support/Hi0/space.json")
-        }
-        return !fm.fileExists(atPath: spaceConfigURL.path)
+        let spaceConfigURL = resolveHi0DataDir().appendingPathComponent("space.json")
+        return !FileManager.default.fileExists(atPath: spaceConfigURL.path)
     }
 
     private func runQuickCommand(_ executablePath: String, arguments: [String]) -> String? {
@@ -1738,8 +1979,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 }
 
+guard let singleInstanceLock = SingleInstanceLock.acquireOrFocusExisting() else {
+    exit(0)
+}
+
 let app = NSApplication.shared
-let delegate = AppDelegate()
+let delegate = AppDelegate(singleInstanceLock: singleInstanceLock)
 app.setActivationPolicy(delegate.showWindowOnLaunch ? .regular : .accessory)
 app.delegate = delegate
 app.run()

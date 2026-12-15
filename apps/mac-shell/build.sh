@@ -92,6 +92,8 @@ if [[ "${HI0_BUNDLE_RUNTIME:-0}" == "1" ]]; then
   fi
   if [[ -d "$ROOT_DIR/plugins" ]]; then
     cp -R "$ROOT_DIR/plugins" "$RUNTIME_DIR/plugins"
+    # Exclude Windows-only plugin manifests from macOS Hi0.app bundle
+    find "$RUNTIME_DIR/plugins" -type f -name '*.win32.json' -delete
   fi
 
   # 1. Strip any pnpm deploy symlinks escaping the app bundle (required for strict macOS codesign/notarization)

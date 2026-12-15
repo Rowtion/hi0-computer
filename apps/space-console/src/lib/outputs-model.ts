@@ -1,0 +1,250 @@
+import type { LiveWorkspaceOutput } from '../types/activity';
+import type { MessageKey } from '../i18n';
+import { appendViewerTokenToUrl, hubFetch } from './hub-auth';
+import {
+  BINARY_OFFICE_EXTS,
+  classifyWorkspaceFile,
+  extractFileExtension,
+  isImageFile,
+  type DeliverableKind,
+} from './file-types';
+
+export type OutputSortMode = 'created' | 'modified' | 'user' | 'type';
+
+export interface OutputGroup {
+  id: string;
+  label: string;
+  color: string;
+  items: LiveWorkspaceOutput[];
+}
+
+export function normalizeWorkspaceRel(p: string): string {
+  return p.replace(/^\/workspace\/?/, '').replace(/^\/+/, '');
+}
+
+export function toWorkspaceDisplayPath(rawPath: string): string {
+  const clean = normalizeWorkspaceRel(rawPath);
+  if (clean.startsWith('host/') || clean.startsWith('projects/')) {
+    return `/${clean}`;
+  }
+  return `/workspace/${clean}`;
+}
+
+export function isImageOutputItem(item: Pick<LiveWorkspaceOutput, 'isDirectory' | 'name' | 'path' | 'previewPath'>): boolean {
+  if (item.isDirectory) return false;
+  return isImageFile(item.previewPath || item.name);
+}
+
+export function buildOutputThumbUrl(
+  rawPath: string,
+  mtimeMs?: number,
+  width = 520,
+): string {
+  const rel = normalizeWorkspaceRel(rawPath);
+  const ext = extractFileExtension(rel);
+  const qs = mtimeMs ? `&t=${Math.round(mtimeMs)}` : '';
+  if (ext === '.svg') {
+    return appendViewerTokenToUrl(`/api/space/file?path=${encodeURIComponent(rel)}${qs}`);
+  }
+  return appendViewerTokenToUrl(
+    `/api/space/thumb?path=${encodeURIComponent(rel)}&w=${width}${qs}`,
+  );
+}
+
+export function deliverableBoardKind(name: string): Exclude<DeliverableKind, 'code'> {
+  const kind = classifyWorkspaceFile(name).deliverableKind;
+  return kind === 'code' ? 'doc' : kind;
+}
+
+export function canFetchTextSnippet(name: string): boolean {
+  const ext = extractFileExtension(name);
+  if (BINARY_OFFICE_EXTS.has(ext)) return false;
+  const kind = deliverableBoardKind(name);
+  return kind === 'doc' || kind === 'data';
+}
+
+export function deliverableKindMeta(
+  kind: Exclude<DeliverableKind, 'code'>,
+  t: (key: MessageKey) => string,
+): { label: string; color: string; order: number } {
+  switch (kind) {
+    case 'web':
+      return { label: t('outputs.kind.web'), color: '#1868c4', order: 0 };
+    case 'image':
+      return { label: t('outputs.kind.image'), color: '#d97706', order: 1 };
+    case 'doc':
+      return { label: t('outputs.kind.doc'), color: '#6e56cf', order: 2 };
+    case 'data':
+      return { label: t('outputs.kind.data'), color: '#218358', order: 3 };
+    default:
+      return { label: t('outputs.kind.other'), color: '#6b7280', order: 4 };
+  }
+}
+
+function timeBucket(
+  ms: number,
+  todayStart: number,
+  yesterdayStart: number,
+  t: (key: MessageKey) => string,
+): { id: string; label: string; color: string; order: number } {
+  if (ms >= todayStart) {
+    return { id: 'today', label: t('outputs.time.today'), color: '#1868c4', order: 0 };
+  }
+  if (ms >= yesterdayStart) {
+    return { id: 'yesterday', label: t('outputs.time.yesterday'), color: '#d97706', order: 1 };
+  }
+  return { id: 'earlier', label: t('outputs.time.earlier'), color: '#6b7280', order: 2 };
+}
+
+/**
+ * Shared outputs grouping & ordering model used by Files / Outputs board and list surfaces.
+ */
+export function groupAndSortOutputs(
+  outputs: readonly LiveWorkspaceOutput[],
+  sortMode: OutputSortMode,
+  t: (key: MessageKey) => string,
+  nowMs = Date.now(),
+): { groups: OutputGroup[]; orderedFlat: LiveWorkspaceOutput[] } {
+  const list = outputs.filter((o) => !o.isDirectory);
+  if (list.length === 0) return { groups: [], orderedFlat: [] };
+
+  const now = new Date(nowMs);
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const yesterdayStart = todayStart - 86_400_000;
+
+  if (sortMode === 'created' || sortMode === 'modified') {
+    const getTs = (o: LiveWorkspaceOutput) =>
+      sortMode === 'created' ? o.createdAtMs || o.mtimeMs || 0 : o.mtimeMs || o.createdAtMs || 0;
+    const sorted = list.slice().sort((a, b) => getTs(b) - getTs(a));
+    const map = new Map<string, { order: number; group: OutputGroup }>();
+    for (const item of sorted) {
+      const b = timeBucket(getTs(item), todayStart, yesterdayStart, t);
+      let entry = map.get(b.id);
+      if (!entry) {
+        entry = { order: b.order, group: { id: b.id, label: b.label, color: b.color, items: [] } };
+        map.set(b.id, entry);
+      }
+      entry.group.items.push(item);
+    }
+    const groups = Array.from(map.values())
+      .sort((a, b) => a.order - b.order)
+      .map((x) => x.group);
+    return { groups, orderedFlat: groups.flatMap((g) => g.items) };
+  }
+
+  if (sortMode === 'user') {
+    const sorted = list
+      .slice()
+      .sort((a, b) => (b.mtimeMs || b.createdAtMs || 0) - (a.mtimeMs || a.createdAtMs || 0));
+    const map = new Map<string, OutputGroup>();
+    for (const item of sorted) {
+      const uid = item.ownerUserId || item.ownerDisplayName || '__unknown__';
+      const label = item.ownerDisplayName || t('outputs.ownerFallback');
+      const color = item.ownerColor || '#1868c4';
+      let g = map.get(uid);
+      if (!g) {
+        g = { id: uid, label, color, items: [] };
+        map.set(uid, g);
+      }
+      g.items.push(item);
+    }
+    const groups = Array.from(map.values());
+    return { groups, orderedFlat: groups.flatMap((g) => g.items) };
+  }
+
+  const sorted = list
+    .slice()
+    .sort((a, b) => (b.createdAtMs || b.mtimeMs || 0) - (a.createdAtMs || a.mtimeMs || 0));
+  const map = new Map<Exclude<DeliverableKind, 'code'>, { order: number; group: OutputGroup }>();
+  for (const item of sorted) {
+    const kind = deliverableBoardKind(item.name);
+    const meta = deliverableKindMeta(kind, t);
+    let entry = map.get(kind);
+    if (!entry) {
+      entry = {
+        order: meta.order,
+        group: { id: kind, label: meta.label, color: meta.color, items: [] },
+      };
+      map.set(kind, entry);
+    }
+    entry.group.items.push(item);
+  }
+  const groups = Array.from(map.values())
+    .sort((a, b) => a.order - b.order)
+    .map((x) => x.group);
+  return { groups, orderedFlat: groups.flatMap((g) => g.items) };
+}
+
+/**
+ * Bounded LRU cache for output text snippets, keyed by `${rel}:${mtimeMs}` so
+ * agent edits invalidate stale previews automatically without unbounded memory growth.
+ */
+export const SNIPPET_CACHE_MAX_ENTRIES = 64;
+const SNIPPET_CACHE = new Map<string, string>();
+
+export function buildSnippetCacheKey(rel: string, mtimeMs: number): string {
+  return `${rel}:${Math.round(mtimeMs || 0)}`;
+}
+
+export function getCachedSnippet(rel: string, mtimeMs: number): string | undefined {
+  const key = buildSnippetCacheKey(rel, mtimeMs);
+  const hit = SNIPPET_CACHE.get(key);
+  if (hit !== undefined) {
+    SNIPPET_CACHE.delete(key);
+    SNIPPET_CACHE.set(key, hit);
+  }
+  return hit;
+}
+
+export function setCachedSnippet(rel: string, mtimeMs: number, text: string): void {
+  const key = buildSnippetCacheKey(rel, mtimeMs);
+  if (SNIPPET_CACHE.has(key)) {
+    SNIPPET_CACHE.delete(key);
+  } else if (SNIPPET_CACHE.size >= SNIPPET_CACHE_MAX_ENTRIES) {
+    const oldest = SNIPPET_CACHE.keys().next().value;
+    if (oldest !== undefined) SNIPPET_CACHE.delete(oldest);
+  }
+  SNIPPET_CACHE.set(key, text);
+}
+
+export function clearSnippetCacheForTest(): void {
+  SNIPPET_CACHE.clear();
+}
+
+export function getSnippetCacheSizeForTest(): number {
+  return SNIPPET_CACHE.size;
+}
+
+/**
+ * Fetches text snippets for candidate outputs with bounded concurrency (max 4 in-flight).
+ */
+export async function fetchOutputSnippetsConcurrently(
+  items: readonly LiveWorkspaceOutput[],
+  onSnippet: (cacheKey: string, rel: string, text: string) => void,
+  signal?: { cancelled: boolean },
+  concurrency = 4,
+): Promise<void> {
+  if (items.length === 0) return;
+  let idx = 0;
+  const worker = async () => {
+    while (!signal?.cancelled && idx < items.length) {
+      const cur = items[idx++];
+      const rel = normalizeWorkspaceRel(cur.path);
+      const key = buildSnippetCacheKey(rel, cur.mtimeMs);
+      try {
+        const res = await hubFetch(`/api/space/text?path=${encodeURIComponent(rel)}`);
+        if (!res.ok || signal?.cancelled) continue;
+        const body = (await res.json().catch(() => null)) as { ok?: boolean; content?: string } | null;
+        const text = body?.ok && typeof body.content === 'string' ? body.content.slice(0, 360) : '';
+        setCachedSnippet(rel, cur.mtimeMs, text);
+        if (!signal?.cancelled && text) {
+          onSnippet(key, rel, text);
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+  };
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(Array.from({ length: limit }, () => worker()));
+}

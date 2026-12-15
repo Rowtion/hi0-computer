@@ -403,7 +403,7 @@ test('space-console source has zero legacy store, capability-pack, or on-demand 
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   const iconSrc = readFileSync(resolve(consoleRoot, 'src/AppIcon.tsx'), 'utf8');
   const catalogSrc = readFileSync(resolve(consoleRoot, 'src/app-catalog.ts'), 'utf8');
-  const mcpSrc = readFileSync(resolve(consoleRoot, 'src/chat/McpSettingsSection.tsx'), 'utf8');
+  const mcpSrc = readFileSync(resolve(consoleRoot, 'src/settings/McpSettingsSection.tsx'), 'utf8');
 
   assert.doesNotMatch(appSrc, /\/api\/apps\/install/);
   assert.doesNotMatch(appSrc, /\/api\/store/);

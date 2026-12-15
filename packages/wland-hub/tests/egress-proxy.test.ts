@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   classifyResolvedAddress,
+  getBlockedLocalOrRebindHostnameReason,
   HostEgressProxy,
   matchesAllowedDomain,
   resolveAndGuardHost,
@@ -332,4 +333,204 @@ test('resolveAndGuardHost permits DNS-resolved Fake-IP TUN addresses for public 
     lookupImpl: async () => [{ address: '127.0.0.1', family: 4 }],
   });
   assert.equal(loopbackDns.ok, false);
+});
+
+test('Wave 1 Fake-IP TUN hardening: hard-blocks local, corporate, single-label, and DNS-rebinding hostnames even with allowFakeIpTun=true and exposes fakeIpTunDetected', async () => {
+  const blockedHosts = [
+    'printer.local',
+    'nas.lan',
+    'metadata.google.internal',
+    'server.home',
+    'jira.corp',
+    'wiki.intranet',
+    'api.localhost',
+    'router',
+    'nas',
+    'metadata',
+    '192-168-1-1.nip.io',
+    '10.0.0.1.sslip.io',
+    '127.0.0.1.xip.io',
+    'app.localtest.me',
+    'dev.lvh.me',
+  ];
+
+  for (const host of blockedHosts) {
+    assert.ok(
+      getBlockedLocalOrRebindHostnameReason(host),
+      `Expected blocked reason for ${host}`,
+    );
+    const res = await resolveAndGuardHost(host, {
+      allowFakeIpTun: true,
+      lookupImpl: async () => [{ address: '198.18.0.99', family: 4 }],
+    });
+    assert.equal(res.ok, false, `Expected ${host} to be blocked even under Fake-IP TUN`);
+    if (!res.ok) {
+      assert.equal(res.reason, 'resolved_address_denied');
+    }
+  }
+
+  // Public domain remains allowed under Fake-IP TUN
+  assert.equal(getBlockedLocalOrRebindHostnameReason('api.github.com'), null);
+  const pubRes = await resolveAndGuardHost('api.github.com', {
+    allowFakeIpTun: true,
+    lookupImpl: async () => [{ address: '198.18.0.77', family: 4 }],
+  });
+  assert.equal(pubRes.ok, true);
+
+  // Status exposes fakeIpTunDetected accurately
+  const proxyTunOn = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    detectFakeIpTun: () => true,
+  });
+  const proxyTunOff = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    detectFakeIpTun: () => false,
+  });
+  assert.equal(proxyTunOn.getStatus().fakeIpTunDetected, true);
+  assert.equal(proxyTunOff.getStatus().fakeIpTunDetected, false);
+});
+
+test('Wave 1 *.hi0.localhost WS/HMR Upgrade + CONNECT + named aliases on browser listener (strictly isolated from container listener)', async () => {
+  // Mock Hub server handling both HTTP and WebSocket Upgrade on <port|alias>.hi0.localhost:<hubPort>
+  const upgradedSockets = new Set<import('node:stream').Duplex>();
+  const fakeHub = createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, host: req.headers.host, url: req.url }));
+  });
+  fakeHub.on('upgrade', (req, socket) => {
+    upgradedSockets.add(socket);
+    socket.once('close', () => upgradedSockets.delete(socket));
+    socket.once('end', () => socket.destroy());
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Hi0-Echo-Host: ${req.headers.host ?? ''}\r\n\r\n`,
+    );
+    socket.on('data', (chunk) => {
+      socket.write(`ECHO:${chunk.toString('utf8')}`);
+    });
+  });
+  await new Promise<void>((r) => fakeHub.listen(0, '127.0.0.1', r));
+  const hubPort = (fakeHub.address() as { port: number }).port;
+
+  const proxy = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'none', allowedDomains: [] }),
+    browserLoopbackAllow: ({ url, port }) =>
+      url.protocol === 'http:' &&
+      port === hubPort &&
+      /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\.hi0\.localhost$/i.test(url.hostname),
+  });
+  const containerListener = await proxy.start();
+  const browserListener = await proxy.startBrowserListener();
+
+  try {
+    // 1. Named alias HTTP works on browser listener even in offline mode
+    const httpNamed = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = httpRequest(
+        {
+          host: '127.0.0.1',
+          port: browserListener.port,
+          method: 'GET',
+          path: `http://myapp.hi0.localhost:${hubPort}/vite`,
+          headers: { Host: `myapp.hi0.localhost:${hubPort}` },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(httpNamed.status, 200);
+    assert.match(httpNamed.body, /myapp\.hi0\.localhost/);
+
+    // 2. Direct HTTP Upgrade: websocket on browser listener relays named alias & numeric port HMR cleanly
+    for (const devHost of [`myapp.hi0.localhost:${hubPort}`, `5173.hi0.localhost:${hubPort}`]) {
+      const wsResult = await new Promise<string>((resolve, reject) => {
+        const sock = netConnect({ host: '127.0.0.1', port: browserListener.port });
+        let acc = '';
+        let sentPayload = false;
+        sock.once('connect', () => {
+          sock.write(
+            `GET http://${devHost}/__vite_hmr HTTP/1.1\r\nHost: ${devHost}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+          );
+        });
+        sock.on('data', (c) => {
+          acc += c.toString('utf8');
+          if (!sentPayload && acc.includes('101 Switching Protocols')) {
+            sentPayload = true;
+            sock.write('ping-hmr');
+          } else if (acc.includes('ECHO:ping-hmr')) {
+            sock.destroy();
+            resolve(acc);
+          }
+        });
+        sock.once('error', reject);
+      });
+      assert.match(wsResult, /101 Switching Protocols/);
+      assert.match(wsResult, /ECHO:ping-hmr/);
+    }
+
+    // 3. CONNECT tunnel for Chromium ws:// on named alias *.hi0.localhost:<hubPort> works on browser listener
+    const connectNamed = await new Promise<string>((resolve, reject) => {
+      const sock = netConnect({ host: '127.0.0.1', port: browserListener.port });
+      let acc = '';
+      let upgraded = false;
+      sock.once('connect', () => {
+        sock.write(`CONNECT myapp.hi0.localhost:${hubPort} HTTP/1.1\r\nHost: myapp.hi0.localhost:${hubPort}\r\n\r\n`);
+      });
+      sock.on('data', (c) => {
+        acc += c.toString('utf8');
+        if (!upgraded && acc.includes('200 Connection Established')) {
+          upgraded = true;
+          sock.write(
+            `GET /hmr HTTP/1.1\r\nHost: myapp.hi0.localhost:${hubPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
+          );
+        } else if (acc.includes('101 Switching Protocols')) {
+          sock.destroy();
+          resolve(acc);
+        }
+      });
+      sock.once('error', reject);
+    });
+    assert.match(connectNamed, /200 Connection Established/);
+    assert.match(connectNamed, /101 Switching Protocols/);
+
+    // 4. Container listener MUST STILL 403-block Upgrade and CONNECT to *.hi0.localhost!
+    const containerUpgrade = await new Promise<string>((resolve, reject) => {
+      const sock = netConnect({ host: '127.0.0.1', port: containerListener.port });
+      let acc = '';
+      sock.once('connect', () => {
+        sock.write(
+          `GET http://myapp.hi0.localhost:${hubPort}/hmr HTTP/1.1\r\nHost: myapp.hi0.localhost:${hubPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
+        );
+      });
+      sock.on('data', (c) => (acc += c.toString('utf8')));
+      sock.once('close', () => resolve(acc));
+      sock.once('error', reject);
+    });
+    assert.match(containerUpgrade, /^HTTP\/1\.1 403 Forbidden/);
+
+    // 5. Browser listener MUST STILL 403-block Upgrade to 127.0.0.1 (preview/Hub) and non-allowed ports!
+    const badUpgrade = await new Promise<string>((resolve, reject) => {
+      const sock = netConnect({ host: '127.0.0.1', port: browserListener.port });
+      let acc = '';
+      sock.once('connect', () => {
+        sock.write(
+          `GET http://127.0.0.1:${hubPort}/ws/control HTTP/1.1\r\nHost: 127.0.0.1:${hubPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
+        );
+      });
+      sock.on('data', (c) => (acc += c.toString('utf8')));
+      sock.once('close', () => resolve(acc));
+      sock.once('error', reject);
+    });
+    assert.match(badUpgrade, /^HTTP\/1\.1 403 Forbidden/);
+  } finally {
+    await proxy.stop();
+    for (const sock of upgradedSockets) {
+      sock.destroy();
+    }
+    fakeHub.closeAllConnections?.();
+    await new Promise<void>((r) => fakeHub.close(() => r()));
+  }
 });

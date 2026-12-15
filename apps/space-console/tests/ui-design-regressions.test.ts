@@ -112,13 +112,25 @@ test('Hi0Onboarding shows numeric % ONLY during downloading when real byte progr
   );
 });
 
-test('Hi0Onboarding orders Tier-1 MCP Apps hosts first and pre-checks unconnected Antigravity & ChatGPT/Codex', async () => {
+test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnected Antigravity & ChatGPT · Codex', async () => {
   const {
     selectOnboardingClients,
     computeDefaultSelectedClientIds,
   } = await import('../src/onboarding/Hi0Onboarding');
+  const { BUILTIN_AGENT_META, TIER1_AGENT_IDS, filterTier1Clients } = await import(
+    '../src/onboarding/ai-agents'
+  );
+  assert.deepEqual(TIER1_AGENT_IDS, [
+    'antigravity',
+    'codex',
+    'claude-desktop',
+    'cursor',
+    'claude-code',
+  ]);
+  assert.equal(BUILTIN_AGENT_META.cursor.name, 'Grok Build');
+
   const makeClient = (
-    id: 'claude-code' | 'codex' | 'antigravity' | 'claude-desktop' | 'cursor' | 'windsurf' | 'kiro',
+    id: string,
     detected: boolean,
     connected: boolean,
   ) => ({
@@ -134,7 +146,7 @@ test('Hi0Onboarding orders Tier-1 MCP Apps hosts first and pre-checks unconnecte
     manualCommand: '',
   });
 
-  const sample = [
+  const rawSample = [
     makeClient('windsurf', true, false),
     makeClient('kiro', true, false),
     makeClient('claude-code', true, false),
@@ -143,6 +155,7 @@ test('Hi0Onboarding orders Tier-1 MCP Apps hosts first and pre-checks unconnecte
     makeClient('antigravity', true, false),
     makeClient('claude-desktop', true, true),
   ];
+  const sample = filterTier1Clients(rawSample);
 
   const ordered = selectOnboardingClients(sample);
   assert.deepEqual(
@@ -150,17 +163,13 @@ test('Hi0Onboarding orders Tier-1 MCP Apps hosts first and pre-checks unconnecte
     ['antigravity', 'codex', 'claude-desktop', 'claude-code'],
   );
 
-  // When only secondary clients are detected, onboarding falls back cleanly (max 6)
-  const fallbackOnly = selectOnboardingClients([
-    makeClient('windsurf', true, false),
-    makeClient('kiro', true, false),
-  ]);
+  // Non-Tier-1 clients are filtered out cleanly
   assert.deepEqual(
-    fallbackOnly.map((c) => c.id),
-    ['windsurf', 'kiro'],
+    selectOnboardingClients(filterTier1Clients([makeClient('windsurf', true, false), makeClient('kiro', true, false)])),
+    [],
   );
 
-  // Only detected & unconnected Tier-1 hosts are pre-checked; already-connected claude-desktop and non-tier-1 claude-code are excluded
+  // Only detected & unconnected pre-check hosts are pre-checked
   assert.deepEqual(computeDefaultSelectedClientIds(sample), ['antigravity', 'codex']);
 
   // Onboarding CSS preserves Switch-2 circular orb toggles with >= 44px hit targets, :focus-visible ring,
@@ -172,19 +181,23 @@ test('Hi0Onboarding orders Tier-1 MCP Apps hosts first and pre-checks unconnecte
   assert.doesNotMatch(onboardingCss, /\.hi0-os-ob__orb-grid\s*\{[^}]*overflow-y:\s*auto/i);
 
   // Ready-state orb picker retires progress card, uses accessible role="checkbox" orb toggles,
-  // never renders disabled checkboxes for connected clients, and drops internal "MCP Apps" jargon badge
+  // stops 450ms bootstrap poll on isReady, and replaces WebGL shader with pure CSS wave surface
   const onboardingSrc = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');
   assert.doesNotMatch(onboardingSrc, /MCP Apps/);
   assert.doesNotMatch(onboardingSrc, /disabled=\{client\.connected/);
+  assert.doesNotMatch(onboardingSrc, /getContext\(['"]webgl['"]\)|WAVE_FS_SRC/);
+  assert.match(onboardingSrc, /if \(!open \|\| !confirmed \|\| isReady\) return;/);
   assert.match(onboardingSrc, /role="checkbox"/);
   assert.match(onboardingSrc, /connectConnectedSummary/);
 
-  // Empty Activity state shows clean text without the legacy green bullseye beacon icon
+  // Empty Activity state shows clean text without the legacy green bullseye beacon icon,
+  // and Settings tabs (McpSettingsSection / ResourcesSettingsSection) no longer live inside Activity
   const activitySrc = readFileSync(
     resolve(consoleRoot, 'src/native-apps/Hi0ActivityApp.tsx'),
     'utf8',
   );
   assert.doesNotMatch(activitySrc, /hi0-act-empty__beacon/);
+  assert.doesNotMatch(activitySrc, /McpSettingsSection|ResourcesSettingsSection/);
 
   // Console offline fallback replaces live desktop with dark "Hi0 Computer 未启动" screen (no stale wallpaper/takeover pill)
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
@@ -322,9 +335,11 @@ test('AgentActivityDrawer wires Working + Stop, single Locked takeover state (no
   assert.match(egressBlockedHtml, /data-action="allow-domain"/);
 });
 
-test('DockOutputsStack binds data-open on running dot and CredentialBindingsSection uses PasswordField + labels', async () => {
+test('DockOutputsStack binds data-open on running dot and custom agent prompts omit raw bearer tokens by default', async () => {
   const { DockOutputsStack } = await import('../src/components/DockOutputsStack');
-  const { CredentialBindingsSection } = await import('../src/chat/CredentialBindingsSection');
+  const { buildCustomAgentConnectPrompt, buildStandardMcpConfigJson } = await import(
+    '../src/onboarding/custom-agent-prompt'
+  );
   const dockHtml = renderToStaticMarkup(
     React.createElement(DockOutputsStack, {
       open: false,
@@ -337,18 +352,29 @@ test('DockOutputsStack binds data-open on running dot and CredentialBindingsSect
   );
   assert.match(dockHtml, /class="hi0-dock__dot"[^>]*data-open="true"/);
 
-  const credHtml = renderToStaticMarkup(
-    React.createElement(CredentialBindingsSection, {
-      active: false,
-      demoMode: false,
-    }),
-  );
-  assert.match(credHtml, /<label/, 'CredentialBindingsSection must render explicit <label> elements');
-  assert.match(
-    credHtml,
-    /type="password"[\s\S]*aria-pressed="false"/,
-    'CredentialBindingsSection secret field must use PasswordField with show/hide toggle',
-  );
+  const secret = 'hi0_super_secret_token_999';
+  const defaultPrompt = buildCustomAgentConnectPrompt({
+    origin: 'http://127.0.0.1:17700',
+    token: secret,
+    locale: 'en',
+  });
+  assert.ok(!defaultPrompt.includes(secret), 'default prompt must not leak raw bearer token');
+  assert.ok(defaultPrompt.includes('<YOUR_HI0_TOKEN>'));
+
+  const optedInPrompt = buildCustomAgentConnectPrompt({
+    origin: 'http://127.0.0.1:17700',
+    token: secret,
+    locale: 'en',
+    includeToken: true,
+  });
+  assert.ok(optedInPrompt.includes(secret), 'explicit includeToken opt-in must include bearer token');
+
+  const defaultConfig = buildStandardMcpConfigJson({
+    origin: 'http://127.0.0.1:17700',
+    token: secret,
+  });
+  assert.ok(!defaultConfig.includes(secret), 'default standard MCP JSON config must not leak raw bearer token');
+  assert.ok(defaultConfig.includes('<YOUR_HI0_TOKEN>'));
 });
 
 test('MCP App live-desktop build complies with Cloud & Abyss WCAG AA contrast', () => {
@@ -664,8 +690,8 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
   assert.match(offlineBlock, /hub\.offline\.hint/, 'Hub offline screen must include localized launch hint');
   assert.match(offlineBlock, /stage\.status\.retry/, 'Hub offline screen must include Retry CTA');
 
-  // Real boolean statusReady state (no accidental window.status read)
-  assert.match(appSrc, /const \[statusReady, setStatusReady\] = useState\(false\)/);
+  // Real boolean statusReady derived from hubStatus store (no accidental window.status read)
+  assert.match(appSrc, /const statusReady = hubStatus\.loaded;/);
   assert.doesNotMatch(appSrc, /const statusReady = status !== null/);
 
   const errBoundarySrc = readFileSync(
@@ -676,18 +702,45 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
   assert.match(errBoundarySrc, /getLocale\(\)/, 'AppErrorBoundary must read Hi0 locale via getLocale()');
 
   // P0-5: Settings <= 720px media query sets width: auto on nav-item and symmetric margin on main
-  const settingsCss = readFileSync(resolve(consoleRoot, 'src/chat/settings-macos.css'), 'utf8');
+  const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
   const narrowMedia = settingsCss.match(/@media\s*\(max-width:\s*720px\)\s*\{[\s\S]*?\n\}/);
   assert.ok(narrowMedia, 'settings-macos.css must define @media (max-width: 720px)');
   assert.match(narrowMedia[0], /\.hi0-macset__nav-item\s*\{[^}]*width:\s*auto;/s);
   assert.match(narrowMedia[0], /\.hi0-macset__main\s*\{[^}]*margin:\s*0 8px 8px;/s);
 
-  // Quick Look studio iframe dark background comes AFTER base .hi0-ql-iframe rule and defines :focus-visible
+  // Quick Look CSS defines :focus-visible and drops deleted Studio iframe rules
   const qlCss = readFileSync(resolve(consoleRoot, 'src/components/space-quick-look.css'), 'utf8');
-  const baseIframeIdx = qlCss.indexOf('.hi0-ql-iframe {');
-  const studioIframeIdx = qlCss.indexOf('.hi0-ql-iframe--studio {');
-  assert.ok(baseIframeIdx > 0 && studioIframeIdx > baseIframeIdx, '.hi0-ql-iframe--studio must override .hi0-ql-iframe');
   assert.match(qlCss, /:focus-visible/);
+  assert.doesNotMatch(qlCss, /hi0-ql-iframe--studio/);
+
+  // Architectural hygiene: zero react-dom/server in client src, zero window.fetch monkey-patch,
+  // isolated QuickLook HTML preview URL via POST /api/space/preview-url, zero rAF getComputedStyle
+  const appIconSrc = readFileSync(resolve(consoleRoot, 'src/AppIcon.tsx'), 'utf8');
+  assert.doesNotMatch(appIconSrc, /react-dom\/server|renderToStaticMarkup/);
+
+  const hubAuthSrc = readFileSync(resolve(consoleRoot, 'src/lib/hub-auth.ts'), 'utf8');
+  assert.doesNotMatch(hubAuthSrc, /window\.fetch\s*=/);
+  assert.match(hubAuthSrc, /export function hubFetch\(/);
+
+  const qlSrc = readFileSync(resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'), 'utf8');
+  assert.match(qlSrc, /\/api\/space\/preview-url/);
+  assert.doesNotMatch(qlSrc, /\/api\/space\/preview\//);
+  assert.doesNotMatch(qlSrc, /\/api\/space\/studios\/open|hi0:bridge:/);
+
+  const motionSrc = readFileSync(resolve(consoleRoot, 'src/agent-island/MotionPrimitives.tsx'), 'utf8');
+  const tickBody = motionSrc.slice(motionSrc.indexOf('const tick ='));
+  assert.doesNotMatch(tickBody, /getComputedStyle/, 'MotionPrimitives must not call getComputedStyle inside rAF loop');
+
+  const settingsModalSrc = readFileSync(resolve(consoleRoot, 'src/settings/SettingsModal.tsx'), 'utf8');
+  assert.match(settingsModalSrc, /<McpSettingsSection\b/);
+  assert.match(settingsModalSrc, /<ResourcesSettingsSection\b/);
+
+  const { shallowEqualApps } = await import('../src/stores/hub-status-store');
+  const appA = [{ id: 'chromium', title: 'Chromium', kind: 'builtin' as const, installed: true, preinstalled: true, running: false, pid: null }];
+  const appB = [{ id: 'chromium', title: 'Chromium', kind: 'builtin' as const, installed: true, preinstalled: true, running: false, pid: null }];
+  const appC = [{ id: 'chromium', title: 'Chromium', kind: 'builtin' as const, installed: true, preinstalled: true, running: true, pid: 42 }];
+  assert.equal(shallowEqualApps(appA, appB), true);
+  assert.equal(shallowEqualApps(appA, appC), false);
 
   // Hidden Dock uses visibility: hidden + inert
   const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');

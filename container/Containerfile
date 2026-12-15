@@ -43,8 +43,8 @@ RUN set -eu; \
     iproute2 \
     iptables \
     python3 \
-    python3-openpyxl \
     sudo \
+    tini \
     fonts-noto-cjk \
     fonts-dejavu-core \
     fonts-inter \
@@ -100,8 +100,8 @@ RUN chmod 0644 /etc/wsl.conf
 
 # Unified non-root user: guiuser (UID 1000, private primary group guiuser GID 1000, umask 0022).
 # Plan A: guiuser gets passwordless sudo for self-service package installation (`sudo apt-get install`),
-# while the container desktop session and host-invoked commands permanently drop CAP_NET_ADMIN & CAP_NET_RAW
-# from the kernel bounding set via setpriv so even sudo root cannot modify iptables/routes/raw sockets.
+# while the container desktop session and host-invoked commands permanently drop CAP_NET_ADMIN, CAP_NET_RAW,
+# and CAP_SYS_ADMIN from the kernel bounding set via setpriv so even sudo root cannot modify iptables/routes/mounts/raw sockets.
 RUN groupadd --gid 1000 guiuser \
  && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash guiuser \
  && for g in video render; do \
@@ -109,14 +109,13 @@ RUN groupadd --gid 1000 guiuser \
         usermod -aG "$g" guiuser || true; \
       fi; \
     done \
- && printf 'guiuser ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/hi0-guiuser \
+ && printf 'Defaults env_keep += "http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY"\nguiuser ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/hi0-guiuser \
  && chown root:root /etc/sudoers.d/hi0-guiuser \
  && chmod 0440 /etc/sudoers.d/hi0-guiuser \
  && visudo -cf /etc/sudoers.d/hi0-guiuser \
  && visudo -c \
  && mkdir -p \
     /run/hi0-gui \
-    /var/lib/hi0-browser-profile \
     /opt/hi0-apps/apt-cache/partial \
     /opt/hi0-apps/opt \
     /opt/hi0-apps/user/apps \
@@ -127,8 +126,8 @@ RUN groupadd --gid 1000 guiuser \
     /workspace/downloads \
     /workspace/out \
     /usr/local/lib/hi0 \
- && chown -R guiuser:guiuser /run/hi0-gui /var/lib/hi0-browser-profile \
- && chmod 0700 /run/hi0-gui /var/lib/hi0-browser-profile \
+ && chown -R guiuser:guiuser /run/hi0-gui \
+ && chmod 0700 /run/hi0-gui \
  && chown root:root /opt/hi0-apps /opt/hi0-apps/apt-cache /opt/hi0-apps/apt-cache/partial /opt/hi0-apps/opt \
  && chmod 0755 /opt/hi0-apps /opt/hi0-apps/apt-cache /opt/hi0-apps/apt-cache/partial /opt/hi0-apps/opt \
  && chown -R guiuser:guiuser /opt/hi0-apps/user \
@@ -150,21 +149,19 @@ RUN printf '%s\n' \
 COPY configs/fonts-local.conf /etc/fonts/local.conf
 RUN chmod 0644 /etc/fonts/local.conf && fc-cache -f || true
 
-COPY configs/foot.ini /etc/xdg/foot/foot.ini
-COPY configs/foot.ini /home/guiuser/.config/foot/foot.ini
+COPY configs/foot-dark.ini /etc/xdg/foot/foot.ini
+COPY configs/foot-dark.ini /home/guiuser/.config/foot/foot.ini
 COPY configs/gtk-settings.ini /etc/gtk-3.0/settings.ini
 COPY configs/gtk-settings.ini /home/guiuser/.config/gtk-3.0/settings.ini
 COPY configs/gtk-4.0-settings.ini /etc/gtk-4.0/settings.ini
 COPY configs/gtk-4.0-settings.ini /home/guiuser/.config/gtk-4.0/settings.ini
-COPY configs/gtk.css /etc/gtk-3.0/gtk.css
-COPY configs/gtk.css /home/guiuser/.config/gtk-3.0/gtk.css
-COPY configs/gtk-4.0.css /etc/gtk-4.0/gtk.css
-COPY configs/gtk-4.0.css /home/guiuser/.config/gtk-4.0/gtk.css
-COPY configs/mimeapps.list /etc/xdg/mimeapps.list
-COPY configs/mimeapps.list /home/guiuser/.config/mimeapps.list
+COPY configs/gtk-dark.css /etc/gtk-3.0/gtk.css
+COPY configs/gtk-dark.css /home/guiuser/.config/gtk-3.0/gtk.css
+COPY configs/gtk-4.0-dark.css /etc/gtk-4.0/gtk.css
+COPY configs/gtk-4.0-dark.css /home/guiuser/.config/gtk-4.0/gtk.css
 COPY configs/hi0-profile.sh /etc/profile.d/hi0-tools.sh
 RUN printf '\n[ -f /etc/profile.d/hi0-tools.sh ] && . /etc/profile.d/hi0-tools.sh\n' >> /etc/bash.bashrc \
- && chmod 0644 /etc/profile.d/hi0-tools.sh /etc/xdg/mimeapps.list /home/guiuser/.config/mimeapps.list \
+ && chmod 0644 /etc/profile.d/hi0-tools.sh \
  && update-desktop-database /usr/share/applications || true
 RUN printf '%s\n' \
     'file:///workspace Workspace' \
@@ -188,19 +185,14 @@ COPY configs/gtk-4.0-light.css /usr/local/lib/hi0/themes/gtk-4.0-light.css
 COPY configs/gtk-4.0-dark.css /usr/local/lib/hi0/themes/gtk-4.0-dark.css
 COPY configs/gtk-light.css /usr/local/lib/hi0/themes/gtk-light.css
 COPY configs/gtk-dark.css /usr/local/lib/hi0/themes/gtk-dark.css
-COPY configs/qt-light.qss /usr/local/lib/hi0/themes/qt-light.qss
-COPY configs/qt-dark.qss /usr/local/lib/hi0/themes/qt-dark.qss
 COPY configs/foot-light.ini /usr/local/lib/hi0/themes/foot-light.ini
 COPY configs/foot-dark.ini /usr/local/lib/hi0/themes/foot-dark.ini
-COPY configs/hi0-app.css /usr/local/lib/hi0/themes/hi0-app.css
 COPY guest_launcher.py /usr/local/lib/hi0/guest_launcher.py
 COPY hi0_guest /usr/local/lib/hi0/hi0_guest
-COPY hi0_docker_proxy.py /usr/local/lib/hi0/hi0_docker_proxy.py
-COPY hi0_hostfs_fuse.py /usr/local/lib/hi0/hi0_hostfs_fuse.py
 COPY hi0_app.py /usr/local/lib/hi0/hi0_app.py
 COPY firewall.sh /usr/local/bin/hi0-firewall.sh
 COPY entrypoint.sh /usr/local/bin/hi0-entrypoint.sh
-RUN chmod 0755 /usr/local/bin/hi0-entrypoint.sh /usr/local/bin/hi0-firewall.sh /usr/local/lib/hi0/hi0_app.py /usr/local/lib/hi0/hi0_docker_proxy.py /usr/local/lib/hi0/hi0_hostfs_fuse.py \
+RUN chmod 0755 /usr/local/bin/hi0-entrypoint.sh /usr/local/bin/hi0-firewall.sh /usr/local/lib/hi0/hi0_app.py \
  && ln -sfn /usr/local/lib/hi0/hi0_app.py /usr/local/bin/hi0-app
 
 EXPOSE 48080 48081

@@ -102,28 +102,32 @@ test('check-design-system.mjs enforces byte-drift, backdrop-filter ban, literal 
   assert.match(gateSrc, /BYTE DRIFT|compileTokensTargets/);
 
   const compiled = compileTokensTargets();
-  assert.equal(Object.keys(compiled).length, 14);
+  assert.deepEqual(Object.keys(compiled).sort(), [
+    'apps/space-console/src/styles/generated-tokens.css',
+    'container/configs/foot-dark.ini',
+    'container/configs/foot-light.ini',
+  ]);
 
   const tmpRepo = mkdtempSync(join(tmpdir(), 'hi0-design-gate-'));
   try {
     for (const [rel, content] of Object.entries(compiled)) {
       const full = join(tmpRepo, rel);
       mkdirSync(dirname(full), { recursive: true });
-      writeFileSync(full, rel.endsWith('foot.ini') ? `${content}\n# drift\n` : content, 'utf8');
+      writeFileSync(full, rel.endsWith('foot-dark.ini') ? `${content}\n# drift\n` : content, 'utf8');
     }
     const cssDir = join(tmpRepo, 'apps/space-console/src');
     mkdirSync(join(cssDir, 'ui'), { recursive: true });
     mkdirSync(join(cssDir, 'vendor/arc'), { recursive: true });
     writeFileSync(
       join(cssDir, 'ui/index.tsx'),
-      'export { Button, Badge, Alert, Input, Textarea, PasswordField, Select, Switch, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
+      'export { Button, Badge, Alert, Input, Switch, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
       'utf8',
     );
     writeFileSync(join(cssDir, 'vendor/arc/LICENSE'), 'MIT', 'utf8');
     writeFileSync(join(cssDir, 'bad.css'), '.glass { backdrop-filter: blur(10px); }', 'utf8');
     writeFileSync(join(cssDir, 'slop.tsx'), 'export const x = "\u2728";', 'utf8');
 
-    for (const ns of ['core', 'desktop', 'settings', 'chat', 'apps']) {
+    for (const ns of ['core', 'desktop', 'settings', 'apps']) {
       mkdirSync(join(cssDir, 'i18n/locales/zh-Hans'), { recursive: true });
       mkdirSync(join(cssDir, 'i18n/locales/en'), { recursive: true });
       writeFileSync(
@@ -135,7 +139,7 @@ test('check-design-system.mjs enforces byte-drift, backdrop-filter ban, literal 
     }
 
     const { failures } = runDesignSystemChecks({ repoRoot: tmpRepo, pkgRoot });
-    assert.ok(failures.some((f) => f.includes('[BYTE DRIFT]') && f.includes('foot.ini')));
+    assert.ok(failures.some((f) => f.includes('[BYTE DRIFT]') && f.includes('foot-dark.ini')));
     assert.ok(failures.some((f) => f.includes('[MATTE SURFACE]') && f.includes('bad.css')));
     assert.ok(failures.some((f) => f.includes('[ANTI-SLOP]') && f.includes('slop.tsx')));
     assert.ok(failures.some((f) => f.includes('[I18N PARITY]') && f.includes('onlyZh')));

@@ -10,9 +10,37 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-#[cfg(windows)]
-use crate::installer_ops::{system32_exe, system_powershell_exe, system_root_dir};
 use crate::win32::{assign_child_to_job, fill_random_bytes, JobObjectGuard};
+
+/// Resolve `%SystemRoot%` (`C:\Windows`) so system tools are never searched via PATH/CWD.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn system_root_dir() -> PathBuf {
+    for key in ["SystemRoot", "WINDIR"] {
+        if let Ok(val) = env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+    }
+    PathBuf::from(r"C:\Windows")
+}
+
+/// Resolve an absolute executable path inside `%SystemRoot%\System32`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn system32_exe(exe_name: &str) -> PathBuf {
+    system_root_dir().join("System32").join(exe_name)
+}
+
+/// Resolve absolute `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn system_powershell_exe() -> PathBuf {
+    system_root_dir()
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -149,8 +177,19 @@ pub enum HubProbeResult {
     NotHi0,
 }
 
+pub fn resolve_space_config_path(hi0_data_dir: Option<&str>, fallback_app_data: &Path) -> PathBuf {
+    if let Some(raw) = hi0_data_dir {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("space.json");
+        }
+    }
+    fallback_app_data.join("space.json")
+}
+
 pub fn is_first_run_uninitialized() -> bool {
-    !app_data_dir().join("space.json").exists()
+    let env_dir = env::var("HI0_DATA_DIR").ok();
+    !resolve_space_config_path(env_dir.as_deref(), &app_data_dir()).exists()
 }
 
 pub fn show_window_once_marker_path() -> PathBuf {
@@ -380,6 +419,7 @@ pub fn probe_hub_status(port: u16) -> Option<HubStatusProbe> {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn build_terminate_stale_hub_ps_script(port: u16) -> String {
     format!(
         "$ErrorActionPreference = 'SilentlyContinue'; \

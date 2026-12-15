@@ -25,6 +25,8 @@ import {
 } from '../src/host-browser-launcher.js';
 import {
   decodeHostBrowserFrame,
+  DEFAULT_HOST_BROWSER_IDLE_MS,
+  DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY,
   encodeHostBrowserFrame,
   HOST_BROWSER_BLOCKED_FETCH_PATTERNS,
   HOST_BROWSER_FRAME_CODEC_JPEG,
@@ -133,7 +135,7 @@ test('detectHostBrowser supports HI0_HOST_BROWSER=0 disable, HI0_HOST_BROWSER_BI
     null,
   );
 
-  // macOS priority: Chrome -> Edge -> Brave -> Chromium -> Arc
+  // macOS priority: Chrome -> Edge -> Brave -> Chromium (Arc.app is excluded because it breaks --headless=new)
   const mac1 = detectHostBrowser({ platform: 'darwin', env: {}, existsSyncImpl: existsMock });
   assert.equal(mac1?.kind, 'chrome');
 
@@ -162,9 +164,9 @@ test('detectHostBrowser supports HI0_HOST_BROWSER=0 disable, HI0_HOST_BROWSER_BI
 
   macNoChrome.delete('/Applications/Chromium.app/Contents/MacOS/Chromium');
   assert.equal(
-    detectHostBrowser({ platform: 'darwin', env: {}, existsSyncImpl: (p) => macNoChrome.has(p) })
-      ?.kind,
-    'arc',
+    detectHostBrowser({ platform: 'darwin', env: {}, existsSyncImpl: (p) => macNoChrome.has(p) }),
+    null,
+    'Arc.app must NOT be auto-detected on macOS',
   );
 
   // Windows priority: Microsoft Edge -> Google Chrome -> Brave
@@ -1378,6 +1380,311 @@ test('P1-7: PID file persistence (mode 0600), orphan browser reaping (POSIX + Wi
       assert.equal(stillAlive, false, `Real orphan PID ${dummy.pid} must be terminated`);
     }
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Wave 1 launcher & URL hardening: excludes /snap/bin/chromium, adds --disable-quic, preserves locks on orphan lookup timeout, and blocks RFC1918 while allowing named *.hi0.localhost aliases', async () => {
+  // 1. Linux discovery MUST exclude /snap/bin/chromium (both fixed paths and PATH entries)
+  const snapOnly = new Set(['/snap/bin/chromium']);
+  assert.equal(
+    detectHostBrowser({
+      platform: 'linux',
+      env: { PATH: '/snap/bin:/usr/bin' },
+      existsSyncImpl: (p) => snapOnly.has(p),
+    }),
+    null,
+    'Snap chromium must never be auto-detected on Linux',
+  );
+  const snapAndChrome = new Set(['/snap/bin/chromium', '/usr/bin/google-chrome']);
+  const linuxPicked = detectHostBrowser({
+    platform: 'linux',
+    env: { PATH: '/snap/bin:/usr/bin' },
+    existsSyncImpl: (p) => snapAndChrome.has(p),
+  });
+  assert.equal(linuxPicked?.path, '/usr/bin/google-chrome');
+
+  // 2. Launch args include --disable-quic to prevent QUIC bypassing --proxy-server
+  const args = buildHostBrowserLaunchArgs({
+    profileDir: '/tmp/hi0-profile',
+    egressBrowserPort: 19999,
+  });
+  assert.ok(args.includes('--disable-quic'));
+
+  // 3. Orphan verification timeout/failure (readProcessCommandLine returns null while PID is alive)
+  //    MUST skip lock cleanup so SingletonLock/lockfile & PID file are NEVER deleted under a live Chrome!
+  const root = mkdtempSync(join(tmpdir(), 'hi0-w1-reap-safe-'));
+  const profileDir = join(root, 'profile');
+  mkdirSync(profileDir, { recursive: true });
+  try {
+    writeHostBrowserPidFile(profileDir, 88888);
+    writeFileSync(join(profileDir, 'SingletonLock'), 'active-lock', 'utf8');
+    writeFileSync(join(profileDir, 'lockfile'), 'active-win-lock', 'utf8');
+
+    const res = await reapOrphanedHostBrowser(profileDir, {
+      platform: 'win32',
+      isPidAlive: () => true,
+      readProcessCommandLine: async () => null,
+    });
+    assert.equal(res.foundPidFile, true);
+    assert.equal(res.reapedPid, null);
+    assert.equal(res.skippedLockCleanup, true);
+    assert.deepEqual(res.removedLocks, []);
+    assert.equal(existsSync(join(profileDir, 'SingletonLock')), true);
+    assert.equal(existsSync(join(profileDir, 'lockfile')), true);
+    assert.notEqual(readHostBrowserPidFile(profileDir), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  // 4. validateHostBrowserNavigationUrl rejects RFC1918, CGNAT, private IPv6, and local suffixes,
+  //    while allowing named alias *.hi0.localhost:<port> & preview origin when allowlisted
+  const allowDevOrPreview = {
+    isAllowedLoopbackUrl: (u: URL) =>
+      (u.hostname === '127.0.0.1' && u.port === '18889' && u.pathname.startsWith('/preview/')) ||
+      (u.hostname.endsWith('.hi0.localhost') && u.port === '17700'),
+  };
+  for (const denied of [
+    'http://10.0.0.1/admin',
+    'http://172.16.5.10/',
+    'http://192.168.1.1/router',
+    'http://100.64.0.1/',
+    'http://198.18.0.5/',
+    'http://[fc00::1]/',
+    'http://[fe80::1]/',
+    'http://intranet.internal/',
+    'http://nas.lan/',
+    'http://router/',
+  ]) {
+    assert.equal(
+      validateHostBrowserNavigationUrl(denied, allowDevOrPreview).ok,
+      false,
+      `Expected private/local URL to be rejected: ${denied}`,
+    );
+  }
+  assert.equal(
+    validateHostBrowserNavigationUrl('http://5173.hi0.localhost:17700/', allowDevOrPreview).ok,
+    true,
+  );
+  assert.equal(
+    validateHostBrowserNavigationUrl('http://myapp.hi0.localhost:17700/dashboard', allowDevOrPreview).ok,
+    true,
+  );
+  assert.equal(
+    validateHostBrowserNavigationUrl('http://127.0.0.1:18889/preview/tok/out/index.html', allowDevOrPreview).ok,
+    true,
+  );
+});
+
+test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screencast q=82 + DPR height cap + backpressure, and all-tab viewport sync', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-w1-mgr-'));
+  const profileA = join(root, 'profile-a');
+  const profileB = join(root, 'profile-b');
+  const downloadsA = join(root, 'space-a', 'downloads');
+  const downloadsB = join(root, 'space-b', 'downloads');
+  mkdirSync(profileA, { recursive: true });
+  mkdirSync(profileB, { recursive: true });
+  mkdirSync(downloadsA, { recursive: true });
+  mkdirSync(downloadsB, { recursive: true });
+
+  // Fake CDP WebSocket server to verify exact CDP payloads deterministically
+  const cdpSent: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> = [];
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', r));
+  const cdpPort = (wss.address() as { port: number }).port;
+  let activeCdpSocket: import('ws').WebSocket | null = null;
+  let targetCounter = 0;
+
+  wss.on('connection', (ws) => {
+    activeCdpSocket = ws;
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(String(raw)) as {
+        id: number;
+        method: string;
+        params?: Record<string, unknown>;
+        sessionId?: string;
+      };
+      cdpSent.push({ method: msg.method, params: msg.params, sessionId: msg.sessionId });
+
+      if (msg.method === 'Target.getTargets') {
+        const infos = [];
+        for (let i = 1; i <= Math.max(1, targetCounter); i += 1) {
+          infos.push({ targetId: `T${i}`, type: 'page', title: `Tab ${i}`, url: 'about:blank' });
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: { targetInfos: infos } }));
+        return;
+      }
+      if (msg.method === 'Target.createTarget') {
+        targetCounter += 1;
+        const tid = `T${targetCounter}`;
+        const sid = `S${targetCounter}`;
+        ws.send(JSON.stringify({ id: msg.id, result: { targetId: tid } }));
+        ws.send(
+          JSON.stringify({
+            method: 'Target.attachedToTarget',
+            params: {
+              sessionId: sid,
+              targetInfo: { targetId: tid, type: 'page', title: `Tab ${targetCounter}`, url: String(msg.params?.url ?? 'about:blank') },
+              waitingForDebugger: false,
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        const tid = String(msg.params?.targetId ?? 'T1');
+        const sid = `S-${tid}`;
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: sid } }));
+        return;
+      }
+      if (msg.method === 'Page.getNavigationHistory') {
+        ws.send(JSON.stringify({ id: msg.id, result: { currentIndex: 0, entries: [{ id: 1, url: 'about:blank', title: '' }] } }));
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  const launchedProfiles: string[] = [];
+  let stopCalls = 0;
+  let fakeAlive = false;
+  const fakeLaunch: typeof import('../src/host-browser-launcher.js').launchHostBrowser = async (opts) => {
+    launchedProfiles.push(opts.profileDir);
+    targetCounter = 1;
+    fakeAlive = true;
+    const exitCbs = new Set<(code: number | null, signal: NodeJS.Signals | null) => void>();
+    return {
+      binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+      pid: 12345 + launchedProfiles.length,
+      wsUrl: `ws://127.0.0.1:${cdpPort}`,
+      debugPort: cdpPort,
+      profileDir: opts.profileDir,
+      process: {} as unknown as import('node:child_process').ChildProcess,
+      isAlive: () => fakeAlive,
+      stop: async () => {
+        stopCalls += 1;
+        fakeAlive = false;
+        for (const cb of exitCbs) cb(0, null);
+      },
+      onExit: (cb) => {
+        exitCbs.add(cb);
+        return () => exitCbs.delete(cb);
+      },
+    };
+  };
+
+  assert.equal(DEFAULT_HOST_BROWSER_IDLE_MS, 10 * 60 * 1000);
+  assert.equal(DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY, 82);
+
+  const mgr = new HostBrowserManager({
+    profileDir: profileA,
+    downloadsDir: downloadsA,
+    spaceDir: join(root, 'space-a'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    idleShutdownMs: 140,
+    viewport: { width: 600, height: 1600, dpr: 2 },
+    launchImpl: fakeLaunch,
+  });
+
+  try {
+    // 1. Start with 2 tabs, verify all-tab resize sync + screencast q=82 + unclipped DPR height cap (3200 > 2560!)
+    await mgr.newTab('https://example.com');
+    await mgr.newTab('https://example.org');
+    assert.equal(mgr.isRunning(), true);
+    assert.equal(launchedProfiles.length, 1);
+
+    // Subscribe with backpressure probe initially false
+    let backpressured = false;
+    const receivedFrames: HostBrowserFrameEvent[] = [];
+    const unsub = mgr.subscribeFrames(
+      (f) => receivedFrames.push(f),
+      { isBackpressured: () => backpressured },
+    );
+    await new Promise((r) => setTimeout(r, 40));
+
+    const startSc = cdpSent.find((c) => c.method === 'Page.startScreencast');
+    assert.ok(startSc, 'Expected Page.startScreencast to be sent');
+    assert.equal(startSc.params?.quality, 82);
+    assert.equal(startSc.params?.maxWidth, 1200);
+    assert.equal(startSc.params?.maxHeight, 3200, 'Tall narrow sidebar @2x must NOT be truncated to 2560');
+
+    // Backpressure: while backpressured=true, incoming frame is NOT decoded/delivered and ACK is deferred!
+    const acksBefore = cdpSent.filter((c) => c.method === 'Page.screencastFrameAck').length;
+    backpressured = true;
+    const activeSid = startSc.sessionId!;
+    const tinyJpegB64 = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
+    activeCdpSocket!.send(
+      JSON.stringify({
+        method: 'Page.screencastFrame',
+        sessionId: activeSid,
+        params: { sessionId: 41, data: tinyJpegB64, metadata: { deviceWidth: 600, deviceHeight: 1600 } },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(receivedFrames.length, 0, 'Backed-up consumer must not receive decoded frame');
+    assert.equal(
+      cdpSent.filter((c) => c.method === 'Page.screencastFrameAck').length,
+      acksBefore,
+      'ACK must be held while consumer is backpressured',
+    );
+
+    // Release backpressure -> deferred ACK flushes cleanly and next frame delivers immediately
+    backpressured = false;
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(
+      cdpSent.filter((c) => c.method === 'Page.screencastFrameAck').length,
+      acksBefore + 1,
+      'Deferred ACK must flush once backpressure clears',
+    );
+    activeCdpSocket!.send(
+      JSON.stringify({
+        method: 'Page.screencastFrame',
+        sessionId: activeSid,
+        params: { sessionId: 42, data: tinyJpegB64, metadata: { deviceWidth: 600, deviceHeight: 1600 } },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(receivedFrames.length, 1);
+
+    // 2. All-tab viewport sync: resizeViewport updates BOTH active tab AND background tab
+    const metricsBefore = cdpSent.filter((c) => c.method === 'Emulation.setDeviceMetricsOverride').length;
+    await mgr.resizeViewport(1024, 900, 2);
+    const metricsAfter = cdpSent.filter((c) => c.method === 'Emulation.setDeviceMetricsOverride').slice(metricsBefore);
+    const updatedSessions = new Set(metricsAfter.map((c) => c.sessionId));
+    assert.ok(updatedSessions.size >= 2, `Expected both active and background tabs resized, got sessions: ${[...updatedSessions].join(',')}`);
+
+    // 3. Idle shutdown timer: while frame subscriber is attached, browser stays alive past idleShutdownMs;
+    //    once unsubscribed, browser automatically shuts down after idleShutdownMs!
+    await new Promise((r) => setTimeout(r, 190));
+    assert.equal(mgr.isRunning(), true, 'Must NOT idle-shutdown while screencast subscriber is attached');
+
+    unsub();
+    await new Promise((r) => setTimeout(r, 220));
+    assert.equal(mgr.isRunning(), false, 'Must idle-shutdown cleanly once screencast unsubscribes and idle timer elapses');
+
+    // 4. switchProfileDir: relaunch in profileA, switch to profileB -> cleanly stops old instance and launches in profileB
+    await mgr.newTab('https://example.com');
+    assert.equal(mgr.isRunning(), true);
+    const stopsBeforeSwitch = stopCalls;
+
+    // Same profileDir -> no restart
+    await mgr.switchProfileDir(profileA, downloadsA, join(root, 'space-a'));
+    assert.equal(mgr.isRunning(), true);
+    assert.equal(stopCalls, stopsBeforeSwitch);
+
+    // Different profileDir -> stops running browser & switches profileDir + downloadsDir
+    await mgr.switchProfileDir(profileB, downloadsB, join(root, 'space-b'));
+    assert.equal(mgr.isRunning(), false);
+    assert.ok(stopCalls > stopsBeforeSwitch);
+    assert.equal(mgr.getProfileDir(), profileB);
+    assert.equal(mgr.getDownloadsDir(), downloadsB);
+
+    await mgr.newTab('https://example.com');
+    assert.equal(launchedProfiles.at(-1), profileB);
+  } finally {
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
     rmSync(root, { recursive: true, force: true });
   }
 });

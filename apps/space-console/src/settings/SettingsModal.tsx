@@ -1,0 +1,1023 @@
+import {
+  AlertTriangle,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Cpu,
+  FolderOpen,
+  Globe,
+  Info,
+  Moon,
+  Palette,
+  PlugZap,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Settings,
+  ShieldCheck,
+  Sun,
+  SunMoon,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { Badge, Button } from '../ui';
+import { Hi0ComputerMark } from '../components/Hi0BootLogo';
+import { RollingNumber } from '../agent-island';
+import { hubFetch } from '../lib/hub-auth';
+import {
+  formatUpdateSpeed,
+  openUpdateExternalUrl,
+  useInAppUpdater,
+  type Hi0UpdateInfo,
+} from '../lib/use-in-app-updater';
+import { useI18n, type LocaleId, type MessageKey } from '../i18n';
+import type { ThemePreference } from '../onboarding/Hi0Onboarding';
+import { McpSettingsSection } from './McpSettingsSection';
+import { ResourcesSettingsSection } from './ResourcesSettingsSection';
+import { WallpaperSettingsSection } from './WallpaperSettingsSection';
+import { UninstallSection } from './UninstallSection';
+import thirdPartyNoticesRaw from '../../../../THIRD_PARTY_NOTICES.md?raw';
+import './settings-macos.css';
+
+const HI0_OS_VERSION = '0.3.0';
+
+export type SettingsCategoryId = 'general' | 'appearance' | 'mcp' | 'resources';
+
+export type SettingsRouteId =
+  | 'general'
+  | 'general/about'
+  | 'general/licenses'
+  | 'general/language'
+  | 'appearance'
+  | 'mcp'
+  | 'resources';
+
+export interface RuntimeResourcesInfo {
+  cpuCores: number;
+  memoryTotalMb: number;
+  memoryAvailableMb: number;
+  diskTotalGb: number;
+  diskFreeGb: number;
+}
+
+export interface RuntimeGpuInfo {
+  mode: string;
+  available: boolean;
+  active: boolean;
+  backend: string;
+  cudaAvailable?: boolean;
+  adapter?: string | null;
+  chromiumGpu?: boolean;
+  fallbackActive?: boolean;
+  reason?: string;
+}
+
+interface NavCategoryItem {
+  id: SettingsCategoryId;
+  labelKey: MessageKey;
+  icon: ReactNode;
+  tint: 'gray' | 'blue' | 'purple' | 'teal';
+}
+
+const CATEGORIES: NavCategoryItem[] = [
+  {
+    id: 'general',
+    labelKey: 'settings.cat.general',
+    icon: <Settings size={13} aria-hidden="true" />,
+    tint: 'gray',
+  },
+  {
+    id: 'appearance',
+    labelKey: 'settings.cat.appearance',
+    icon: <Palette size={13} aria-hidden="true" />,
+    tint: 'blue',
+  },
+  {
+    id: 'mcp',
+    labelKey: 'settings.cat.mcp',
+    icon: <PlugZap size={13} aria-hidden="true" />,
+    tint: 'purple',
+  },
+  {
+    id: 'resources',
+    labelKey: 'settings.cat.resources',
+    icon: <Cpu size={13} aria-hidden="true" />,
+    tint: 'teal',
+  },
+];
+
+const ROUTE_TITLE_KEYS: Record<SettingsRouteId, MessageKey> = {
+  general: 'settings.route.general',
+  'general/about': 'settings.route.generalAbout',
+  'general/licenses': 'settings.route.generalLicenses',
+  'general/language': 'settings.route.generalLanguage',
+  appearance: 'settings.route.appearance',
+  mcp: 'settings.cat.mcp',
+  resources: 'settings.cat.resources',
+};
+
+const SEARCH_INDEX: Array<{
+  route: SettingsRouteId;
+  titleKey: MessageKey;
+  subtitleKey: MessageKey;
+  keywordsKey: MessageKey;
+}> = [
+  {
+    route: 'general/about',
+    titleKey: 'settings.route.generalAbout',
+    subtitleKey: 'settings.route.general',
+    keywordsKey: 'settings.search.about.keywords',
+  },
+  {
+    route: 'general/licenses',
+    titleKey: 'settings.route.generalLicenses',
+    subtitleKey: 'settings.route.generalAbout',
+    keywordsKey: 'settings.search.licenses.keywords',
+  },
+  {
+    route: 'general/language',
+    titleKey: 'settings.route.generalLanguage',
+    subtitleKey: 'settings.route.general',
+    keywordsKey: 'settings.search.language.keywords',
+  },
+  {
+    route: 'appearance',
+    titleKey: 'settings.route.appearance',
+    subtitleKey: 'settings.search.appearance.subtitle',
+    keywordsKey: 'settings.search.appearance.keywords',
+  },
+  {
+    route: 'mcp',
+    titleKey: 'settings.cat.mcp',
+    subtitleKey: 'settings.mcp.registeredSection',
+    keywordsKey: 'settings.search.mcp.keywords',
+  },
+  {
+    route: 'resources',
+    titleKey: 'settings.cat.resources',
+    subtitleKey: 'settings.network.section',
+    keywordsKey: 'settings.search.resources.keywords',
+  },
+];
+
+function categoryOfRoute(route: SettingsRouteId): SettingsCategoryId {
+  return route.split('/')[0] as SettingsCategoryId;
+}
+
+export interface SettingsModalProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  requestedRoute?: { route: SettingsRouteId; seq: number } | null;
+  theme: 'light' | 'dark';
+  themePreference?: ThemePreference;
+  onThemeChange: (next: 'light' | 'dark') => void;
+  onThemePreferenceChange?: (next: ThemePreference) => void;
+  customWallpaperUrl: string | null;
+  uploadingWallpaper: boolean;
+  onUploadWallpaper: (file: File | undefined) => void;
+  onRemoveCustomWallpaper: () => void;
+  resetting: boolean;
+  onResetVm: () => void;
+  workspaceDir?: string;
+  firewallActive?: boolean;
+  blockedCidrs?: readonly string[];
+  vmResources?: RuntimeResourcesInfo | null;
+  vmGpu?: RuntimeGpuInfo | null;
+  onAgentChanged?: () => void;
+  onOpenSpaceFinder?: () => void;
+  onChangeSpaceDir?: () => void;
+  initialUpdateInfo?: Hi0UpdateInfo | null;
+  onUpdateInfoChange?: (info: Hi0UpdateInfo | null) => void;
+  onUninstalled?: (opts: { removedRuntime: boolean; removedAppData: boolean }) => void;
+}
+
+export function SettingsModal({
+  open,
+  onOpenChange,
+  requestedRoute = null,
+  theme,
+  themePreference,
+  onThemeChange,
+  onThemePreferenceChange,
+  customWallpaperUrl,
+  uploadingWallpaper,
+  onUploadWallpaper,
+  onRemoveCustomWallpaper,
+  resetting,
+  onResetVm,
+  workspaceDir = '',
+  firewallActive = false,
+  blockedCidrs = [],
+  vmResources = null,
+  vmGpu = null,
+  onAgentChanged,
+  onOpenSpaceFinder,
+  onChangeSpaceDir,
+  initialUpdateInfo = null,
+  onUpdateInfoChange,
+  onUninstalled,
+}: SettingsModalProps) {
+  const { t, locale, setLocale, locales } = useI18n();
+  const [route, setRoute] = useState<SettingsRouteId>('general');
+  const [search, setSearch] = useState('');
+  const [savingLang, setSavingLang] = useState(false);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<Hi0UpdateInfo | null>(initialUpdateInfo);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const reducedMotion = useReducedMotion() ?? false;
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!requestedRoute) return;
+    setRoute(requestedRoute.route);
+    setSearch('');
+  }, [requestedRoute]);
+
+  useEffect(() => {
+    if (initialUpdateInfo) {
+      setUpdateInfo((prev) => prev ?? initialUpdateInfo);
+    }
+  }, [initialUpdateInfo]);
+
+  const {
+    updater: inAppUpdater,
+    canSelfUpdate: hubSelfUpdate,
+    startDownload: startInAppUpdate,
+    applyAndRestart: applyInAppUpdate,
+  } = useInAppUpdater(open && route === 'general');
+
+  const handleCheckUpdate = useCallback(
+    async (force = false) => {
+      setCheckingUpdate(true);
+      try {
+        const res = await hubFetch(`/api/system/update-check${force ? '?force=1' : ''}`);
+        if (res.ok) {
+          const data = (await res.json()) as Hi0UpdateInfo;
+          setUpdateInfo(data);
+          onUpdateInfoChange?.(data);
+        }
+      } catch {
+        // Ignore offline errors
+      } finally {
+        setCheckingUpdate(false);
+      }
+    },
+    [onUpdateInfoChange],
+  );
+
+  useEffect(() => {
+    if (!open || route !== 'general' || updateInfo) return;
+    void handleCheckUpdate(false);
+  }, [open, route, updateInfo, handleCheckUpdate]);
+
+  useEffect(() => {
+    if (!open) {
+      setResetConfirmOpen(false);
+      return;
+    }
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const rafId = window.requestAnimationFrame(() => {
+      const container = dialogRef.current;
+      if (container && !container.contains(document.activeElement)) {
+        container.focus({ preventScroll: true });
+      }
+    });
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        onOpenChange(false);
+        return;
+      }
+      if (ev.key === 'Tab') {
+        const container = dialogRef.current;
+        if (!container) return;
+        const focusables = Array.from(
+          container.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => el.offsetParent !== null);
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const current = document.activeElement as HTMLElement | null;
+        if (ev.shiftKey) {
+          if (!current || current === first || !container.contains(current)) {
+            ev.preventDefault();
+            last.focus();
+          }
+        } else if (!current || current === last || !container.contains(current)) {
+          ev.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('keydown', onKey);
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus({ preventScroll: true });
+      }
+    };
+  }, [open, onOpenChange]);
+
+  const currentRoute = route;
+  const activeCategory = categoryOfRoute(currentRoute);
+  const isSubpage = currentRoute.includes('/');
+  const parentRoute: SettingsRouteId =
+    currentRoute === 'general/licenses' ? 'general/about' : (activeCategory as SettingsRouteId);
+
+  const navigate = useCallback((next: SettingsRouteId) => {
+    setRoute(next);
+  }, []);
+
+  const searchHits = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return [];
+    return SEARCH_INDEX.map((item) => ({
+      route: item.route,
+      title: t(item.titleKey),
+      subtitle: t(item.subtitleKey),
+      keywords: t(item.keywordsKey),
+    })).filter(
+      (item) =>
+        item.title.toLowerCase().includes(q) ||
+        item.subtitle.toLowerCase().includes(q) ||
+        item.keywords.toLowerCase().includes(q),
+    );
+  }, [search, t]);
+
+  const effectiveThemePref: ThemePreference = themePreference ?? theme;
+  const applyThemePref = (next: ThemePreference) => {
+    if (onThemePreferenceChange) {
+      onThemePreferenceChange(next);
+    } else if (next === 'light' || next === 'dark') {
+      onThemeChange(next);
+    }
+  };
+
+  const handleSelectLanguage = async (nextLocale: LocaleId) => {
+    setSavingLang(true);
+    try {
+      await setLocale(nextLocale, { persist: false });
+      await hubFetch('/api/system/preferences', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ language: nextLocale }),
+      }).catch(() => undefined);
+    } finally {
+      setSavingLang(false);
+    }
+  };
+
+  const activeLangLabel =
+    locales.find((l) => l.id === locale)?.autonym ?? locales[0]?.autonym ?? '';
+
+  if (!open) return null;
+
+  return (
+    <div
+      className="hi0-macset-backdrop"
+      onMouseDown={(ev) => {
+        if (ev.target === ev.currentTarget) onOpenChange(false);
+      }}
+    >
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('settings.dialogAria')}
+        tabIndex={-1}
+        className="hi0-macset-shell arc-ui"
+      >
+        <div className="hi0-macset">
+          {/* Left macOS Sidebar */}
+          <aside className="hi0-macset__sidebar" aria-label={t('settings.sidebarAria')}>
+            <div className="hi0-macset__search-wrap">
+              <Search size={13} className="hi0-macset__search-icon" aria-hidden="true" />
+              <input
+                type="search"
+                className="hi0-macset__search"
+                placeholder={t('settings.searchPlaceholder')}
+                aria-label={t('settings.searchAria')}
+                value={search}
+                onChange={(ev) => setSearch(ev.target.value)}
+              />
+              {search ? (
+                <button
+                  type="button"
+                  className="hi0-macset__search-clear"
+                  aria-label={t('settings.clearSearchAria')}
+                  onClick={() => setSearch('')}
+                >
+                  <X size={11} aria-hidden="true" />
+                </button>
+              ) : null}
+            </div>
+
+            {search.trim() ? (
+              <nav className="hi0-macset__nav" aria-label={t('settings.searchResultsAria')}>
+                {searchHits.length > 0 ? (
+                  searchHits.map((hit) => (
+                    <button
+                      key={hit.route}
+                      type="button"
+                      className="hi0-macset__nav-item"
+                      data-active={currentRoute === hit.route}
+                      onClick={() => {
+                        navigate(hit.route);
+                        setSearch('');
+                      }}
+                    >
+                      <span className="hi0-macset__row-text">
+                        <span className="hi0-macset__row-title">{hit.title}</span>
+                        <span className="hi0-macset__row-sub">{hit.subtitle}</span>
+                      </span>
+                    </button>
+                  ))
+                ) : (
+                  <div className="hi0-macset__empty">{t('settings.noSearchResults')}</div>
+                )}
+              </nav>
+            ) : (
+              <nav className="hi0-macset__nav" aria-label={t('settings.categoriesAria')}>
+                {CATEGORIES.map((cat) => {
+                  const selected = activeCategory === cat.id;
+                  const showUpdateBadge =
+                    cat.id === 'general' &&
+                    Boolean(updateInfo?.ok && updateInfo.updateAvailable && updateInfo.latestVersion);
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      className="hi0-macset__nav-item"
+                      data-active={selected}
+                      aria-current={selected ? 'page' : undefined}
+                      onClick={() => navigate(cat.id)}
+                    >
+                      <span className={`hi0-macset__cat-icon hi0-macset__cat-icon--${cat.tint}`}>
+                        {cat.icon}
+                      </span>
+                      <span>{t(cat.labelKey)}</span>
+                      {showUpdateBadge ? (
+                        <span className="hi0-macset__nav-badge hi0-macset__nav-badge--alert" aria-hidden="true">
+                          1
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </nav>
+            )}
+          </aside>
+
+          {/* Right Content Pane */}
+          <div className="hi0-macset__main">
+            <header className="hi0-macset__topbar">
+              {isSubpage ? (
+                <button
+                  type="button"
+                  className="hi0-macset__back-crumb"
+                  onClick={() => navigate(parentRoute)}
+                >
+                  <ChevronLeft size={15} aria-hidden="true" />
+                  <span>{t(ROUTE_TITLE_KEYS[parentRoute])}</span>
+                </button>
+              ) : null}
+              <h2 className="hi0-macset__title">{t(ROUTE_TITLE_KEYS[currentRoute])}</h2>
+              <button
+                type="button"
+                className="hi0-macset__close"
+                aria-label={t('settings.closeAria')}
+                onClick={() => onOpenChange(false)}
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            </header>
+
+            <div className="hi0-macset__scroll">
+              <div className="hi0-macset__stack">
+                {/* ==================== General ==================== */}
+                {currentRoute === 'general' ? (
+                  <>
+                    <div className="hi0-macset__group">
+                      <button
+                        type="button"
+                        className="hi0-macset__row hi0-macset__row--drill"
+                        onClick={() => navigate('general/about')}
+                      >
+                        <span className="hi0-macset__row-left">
+                          <span className="hi0-macset__cat-icon hi0-macset__cat-icon--gray">
+                            <Info size={13} aria-hidden="true" />
+                          </span>
+                          <span className="hi0-macset__row-title">
+                            {t('settings.general.about')}
+                          </span>
+                        </span>
+                        <span className="hi0-macset__row-right">
+                          <span>Hi0</span>
+                          <ChevronRight size={14} aria-hidden="true" />
+                        </span>
+                      </button>
+
+                      {(() => {
+                        const canSelf = Boolean(updateInfo?.canSelfUpdate || hubSelfUpdate);
+                        const upPhase = inAppUpdater?.phase ?? 'idle';
+                        const upBusy =
+                          upPhase === 'downloading' ||
+                          upPhase === 'verifying' ||
+                          upPhase === 'applying';
+                        const upSpeed = inAppUpdater ? formatUpdateSpeed(inAppUpdater.speedBps) : '';
+                        const statusText = checkingUpdate
+                          ? t('settings.update.checking')
+                          : upPhase === 'downloading'
+                            ? upSpeed
+                              ? t('settings.update.downloadingSpeed', {
+                                  percent: inAppUpdater?.percent ?? 0,
+                                  speed: upSpeed,
+                                })
+                              : t('settings.update.downloading', {
+                                  percent: inAppUpdater?.percent ?? 0,
+                                })
+                            : upPhase === 'verifying'
+                              ? t('settings.update.verifying')
+                              : upPhase === 'ready_to_restart'
+                                ? t('settings.update.readyVersion', {
+                                    version:
+                                      inAppUpdater?.targetVersion ?? updateInfo?.latestVersion ?? '',
+                                  })
+                                : upPhase === 'applying'
+                                  ? t('settings.update.restarting')
+                                  : upPhase === 'error'
+                                    ? t('settings.update.failed')
+                                    : updateInfo?.updateAvailable && updateInfo.latestVersion
+                                      ? t('settings.update.availableVersion', {
+                                          version: updateInfo.latestVersion,
+                                        })
+                                      : updateInfo?.ok
+                                        ? t('settings.update.upToDateVersion', {
+                                            version: updateInfo.currentVersion,
+                                          })
+                                        : `v${updateInfo?.currentVersion ?? HI0_OS_VERSION}`;
+                        const hasAvail = Boolean(
+                          updateInfo?.updateAvailable && updateInfo.latestVersion,
+                        );
+                        return (
+                          <div className="hi0-macset__row hi0-macset__row--update">
+                            <div className="hi0-macset__update-main">
+                              <span className="hi0-macset__row-left">
+                                <span className="hi0-macset__cat-icon hi0-macset__cat-icon--blue">
+                                  <RefreshCw size={13} aria-hidden="true" />
+                                </span>
+                                <span className="hi0-macset__row-title">
+                                  {t('settings.update.title')}
+                                </span>
+                                {hasAvail ? (
+                                  <Badge size="sm" tone="danger">
+                                    1
+                                  </Badge>
+                                ) : null}
+                              </span>
+                              <span className="hi0-macset__row-right" style={{ gap: 10 }}>
+                                <span className="hi0-macset__mono" style={{ fontSize: 12 }}>
+                                  {statusText}
+                                </span>
+                                {canSelf && upPhase === 'ready_to_restart' ? (
+                                  <Button
+                                    size="sm"
+                                    variant="primary"
+                                    onClick={() => void applyInAppUpdate()}
+                                  >
+                                    {t('settings.update.restartAction')}
+                                  </Button>
+                                ) : hasAvail && updateInfo ? (
+                                  canSelf ? (
+                                    <button
+                                      type="button"
+                                      className="hi0-update-progress-btn"
+                                      data-busy={upBusy}
+                                      disabled={upBusy}
+                                      onClick={() => void startInAppUpdate(updateInfo)}
+                                    >
+                                      {upBusy ? (
+                                        <motion.span
+                                          className="hi0-update-progress-btn__fill"
+                                          initial={false}
+                                          animate={{
+                                            scaleX:
+                                              upPhase === 'downloading'
+                                                ? Math.max(
+                                                    0.06,
+                                                    Math.min(1, (inAppUpdater?.percent ?? 0) / 100),
+                                                  )
+                                                : 1,
+                                          }}
+                                          transition={
+                                            reducedMotion
+                                              ? { duration: 0.08 }
+                                              : { type: 'spring', stiffness: 240, damping: 28 }
+                                          }
+                                          aria-hidden="true"
+                                        />
+                                      ) : null}
+                                      <span
+                                        className={
+                                          upBusy
+                                            ? 'hi0-update-progress-btn__label hi0-shimmer-text'
+                                            : 'hi0-update-progress-btn__label'
+                                        }
+                                      >
+                                        {upPhase === 'downloading' ? (
+                                          <>
+                                            {t('settings.update.updatingPrefix')}
+                                            <RollingNumber value={`${inAppUpdater?.percent ?? 0}%`} />
+                                          </>
+                                        ) : upBusy ? (
+                                          t('settings.update.verifying')
+                                        ) : (
+                                          t('settings.update.updateNow')
+                                        )}
+                                      </span>
+                                    </button>
+                                  ) : (
+                                    <Button
+                                      size="sm"
+                                      variant="primary"
+                                      onClick={() =>
+                                        void openUpdateExternalUrl(
+                                          updateInfo.downloadUrl || updateInfo.releaseUrl,
+                                        )
+                                      }
+                                    >
+                                      {t('settings.update.downloadAction')}
+                                    </Button>
+                                  )
+                                ) : (
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    disabled={checkingUpdate}
+                                    onClick={() => void handleCheckUpdate(true)}
+                                  >
+                                    {t('settings.update.checkAction')}
+                                  </Button>
+                                )}
+                              </span>
+                            </div>
+                            {hasAvail && updateInfo?.notes ? (
+                              <div className="hi0-macset__update-notes">{updateInfo.notes}</div>
+                            ) : null}
+                          </div>
+                        );
+                      })()}
+
+                      <button
+                        type="button"
+                        className="hi0-macset__row hi0-macset__row--drill"
+                        onClick={() => navigate('general/language')}
+                      >
+                        <span className="hi0-macset__row-left">
+                          <span className="hi0-macset__cat-icon hi0-macset__cat-icon--blue">
+                            <Globe size={13} aria-hidden="true" />
+                          </span>
+                          <span className="hi0-macset__row-title">
+                            {t('settings.general.language')}
+                          </span>
+                        </span>
+                        <span className="hi0-macset__row-right">
+                          <span lang={locale}>{activeLangLabel}</span>
+                          <ChevronRight size={14} aria-hidden="true" />
+                        </span>
+                      </button>
+                    </div>
+
+                    <div className="hi0-macset__group">
+                      {workspaceDir ? (
+                        <div className="hi0-macset__row">
+                          <span className="hi0-macset__row-left" style={{ minWidth: 0 }}>
+                            <span className="hi0-macset__cat-icon hi0-macset__cat-icon--blue">
+                              <FolderOpen size={13} aria-hidden="true" />
+                            </span>
+                            <span className="hi0-macset__row-text" style={{ minWidth: 0 }}>
+                              <span className="hi0-macset__row-title">
+                                {t('settings.general.workspaceFolder')}
+                              </span>
+                              <span
+                                className="hi0-macset__row-sub hi0-macset__mono"
+                                title={workspaceDir}
+                                style={{
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                  maxWidth: 220,
+                                }}
+                              >
+                                {workspaceDir}
+                              </span>
+                            </span>
+                          </span>
+                          <span className="hi0-macset__row-right" style={{ gap: 6 }}>
+                            {onOpenSpaceFinder ? (
+                              <Button size="sm" variant="secondary" onClick={onOpenSpaceFinder}>
+                                {t('settings.general.openFolder')}
+                              </Button>
+                            ) : null}
+                            {onChangeSpaceDir &&
+                            typeof window !== 'undefined' &&
+                            typeof window.hi0Native?.pickFolder === 'function' ? (
+                              <Button size="sm" variant="secondary" onClick={onChangeSpaceDir}>
+                                {t('settings.general.changeFolder')}
+                              </Button>
+                            ) : null}
+                          </span>
+                        </div>
+                      ) : null}
+
+                      <div className="hi0-macset__row">
+                        <span className="hi0-macset__row-left">
+                          <span className="hi0-macset__cat-icon hi0-macset__cat-icon--green">
+                            <ShieldCheck size={13} aria-hidden="true" />
+                          </span>
+                          <span className="hi0-macset__row-title">
+                            {t('settings.security.outboundFirewall')}
+                          </span>
+                        </span>
+                        <span className="hi0-macset__row-right">
+                          <Badge size="sm" tone={firewallActive ? 'success' : 'neutral'}>
+                            {firewallActive
+                              ? blockedCidrs.length > 0
+                                ? t('settings.security.firewallEnabledCidrs', {
+                                    count: blockedCidrs.length,
+                                  })
+                                : t('settings.security.firewallEnabled')
+                              : t('settings.security.firewallDisabled')}
+                          </Badge>
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="hi0-macset__group">
+                      <div className="hi0-macset__row">
+                        <span className="hi0-macset__row-title">
+                          {t('settings.general.resetContainer')}
+                        </span>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          disabled={resetting}
+                          onClick={() => setResetConfirmOpen((prev) => !prev)}
+                        >
+                          <RotateCcw size={13} aria-hidden="true" />
+                          <span>
+                            {resetting
+                              ? t('settings.general.resetting')
+                              : t('settings.general.resetButton')}
+                          </span>
+                        </Button>
+                      </div>
+
+                      <AnimatePresence initial={false}>
+                        {resetConfirmOpen ? (
+                          <motion.div
+                            key="inline-reset-confirm"
+                            className="hi0-macset__inline-confirm-wrap"
+                            role="alertdialog"
+                            aria-labelledby="hi0-reset-confirm-title"
+                            aria-describedby="hi0-reset-confirm-desc"
+                            initial={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
+                            animate={reducedMotion ? { opacity: 1 } : { height: 'auto', opacity: 1 }}
+                            exit={reducedMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
+                            transition={
+                              reducedMotion
+                                ? { duration: 0.1 }
+                                : {
+                                    height: { type: 'spring', stiffness: 380, damping: 34, mass: 0.8 },
+                                    opacity: { duration: 0.16, ease: [0.16, 1, 0.3, 1] },
+                                  }
+                            }
+                          >
+                            <div className="hi0-macset__inline-confirm">
+                              <div className="hi0-macset__inline-confirm-head">
+                                <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
+                                  <AlertTriangle size={15} />
+                                </span>
+                                <div className="hi0-macset__inline-confirm-copy">
+                                  <strong
+                                    id="hi0-reset-confirm-title"
+                                    className="hi0-macset__inline-confirm-title"
+                                  >
+                                    {t('settings.general.resetConfirmTitle')}
+                                  </strong>
+                                  <p
+                                    id="hi0-reset-confirm-desc"
+                                    className="hi0-macset__inline-confirm-desc"
+                                  >
+                                    {t('settings.general.resetConfirmWarning')}
+                                  </p>
+                                </div>
+                              </div>
+                              <div className="hi0-macset__inline-confirm-actions">
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  disabled={resetting}
+                                  onClick={() => setResetConfirmOpen(false)}
+                                >
+                                  {t('common.cancel')}
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="danger"
+                                  loading={resetting}
+                                  onClick={() => {
+                                    setResetConfirmOpen(false);
+                                    onResetVm();
+                                  }}
+                                >
+                                  <RotateCcw size={13} aria-hidden="true" />
+                                  <span>{t('settings.general.resetConfirmAction')}</span>
+                                </Button>
+                              </div>
+                            </div>
+                          </motion.div>
+                        ) : null}
+                      </AnimatePresence>
+
+                      <UninstallSection disabled={resetting} onUninstalled={onUninstalled} />
+                    </div>
+                  </>
+                ) : null}
+
+                {/* General -> About */}
+                {currentRoute === 'general/about' ? (
+                  <>
+                    <div className="hi0-macset__about-hero">
+                      <Hi0ComputerMark style={{ height: 56, width: 56 }} />
+                      <div className="hi0-macset__about-name">Hi0 Computer</div>
+                      <div className="hi0-macset__about-ver">
+                        <span className="hi0-macset__mono">v{HI0_OS_VERSION}</span>
+                        <Badge size="sm" tone="info">
+                          {t('settings.about.betaTag')}
+                        </Badge>
+                      </div>
+                    </div>
+                    <div className="hi0-macset__group">
+                      <button
+                        type="button"
+                        className="hi0-macset__row hi0-macset__row--drill"
+                        onClick={() => navigate('general/licenses')}
+                      >
+                        <span className="hi0-macset__row-title">
+                          {t('settings.about.openSourceLicenses')}
+                        </span>
+                        <span className="hi0-macset__row-right">
+                          <ChevronRight size={14} aria-hidden="true" />
+                        </span>
+                      </button>
+                    </div>
+                  </>
+                ) : null}
+
+                {/* General -> About -> Open Source Licenses */}
+                {currentRoute === 'general/licenses' ? (
+                  <div className="hi0-macset__group hi0-macset__notice-card">
+                    <pre className="hi0-macset__notice-pre">{thirdPartyNoticesRaw}</pre>
+                  </div>
+                ) : null}
+
+                {/* General -> Language */}
+                {currentRoute === 'general/language' ? (
+                  <div className="hi0-macset__group">
+                    {locales.map((opt) => {
+                      const active = locale === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className="hi0-macset__row hi0-macset__row--drill"
+                          disabled={savingLang}
+                          onClick={() => void handleSelectLanguage(opt.id)}
+                        >
+                          <span className="hi0-macset__row-text">
+                            <span className="hi0-macset__row-title" lang={opt.id}>
+                              {opt.autonym}
+                            </span>
+                          </span>
+                          <span className="hi0-macset__row-right">
+                            {active ? (
+                              <Check size={15} color="var(--hi0-accent)" aria-hidden="true" />
+                            ) : null}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+
+                {/* ==================== Appearance & Wallpaper ==================== */}
+                {currentRoute === 'appearance' ? (
+                  <>
+                    <div>
+                      <div className="hi0-macset__section-label">
+                        {t('settings.appearance.mode')}
+                      </div>
+                      <div className="hi0-macset__group">
+                        <div
+                          className="hi0-macset__theme-grid"
+                          role="radiogroup"
+                          aria-label={t('settings.appearance.mode')}
+                        >
+                          {(
+                            [
+                              {
+                                value: 'light' as const,
+                                label: t('settings.appearance.light'),
+                                icon: <Sun size={14} aria-hidden="true" />,
+                              },
+                              {
+                                value: 'dark' as const,
+                                label: t('settings.appearance.dark'),
+                                icon: <Moon size={14} aria-hidden="true" />,
+                              },
+                              {
+                                value: 'system' as const,
+                                label: t('settings.appearance.auto'),
+                                icon: <SunMoon size={14} aria-hidden="true" />,
+                              },
+                            ] as const
+                          ).map((opt) => {
+                            const selected = effectiveThemePref === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                role="radio"
+                                aria-checked={selected}
+                                className="hi0-macset__theme-card"
+                                data-selected={selected}
+                                onClick={() => applyThemePref(opt.value)}
+                              >
+                                <span
+                                  className={`hi0-macset__theme-preview hi0-macset__theme-preview--${opt.value}`}
+                                  aria-hidden="true"
+                                >
+                                  <span className="hi0-macset__theme-win">
+                                    <span className="hi0-macset__theme-dots" />
+                                    <span className="hi0-macset__theme-lines" />
+                                  </span>
+                                  <span className="hi0-macset__theme-glyph">{opt.icon}</span>
+                                </span>
+                                <span className="hi0-macset__theme-label">
+                                  <span>{opt.label}</span>
+                                  {selected ? (
+                                    <span className="hi0-macset__theme-check" aria-hidden="true">
+                                      <Check size={10} strokeWidth={2.6} />
+                                    </span>
+                                  ) : null}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+
+                    <WallpaperSettingsSection
+                      customWallpaperUrl={customWallpaperUrl}
+                      uploadingWallpaper={uploadingWallpaper}
+                      onUploadWallpaper={onUploadWallpaper}
+                      onRemoveCustomWallpaper={onRemoveCustomWallpaper}
+                    />
+                  </>
+                ) : null}
+
+                {/* ==================== AI Apps (MCP) ==================== */}
+                {currentRoute === 'mcp' ? (
+                  <McpSettingsSection
+                    settingsOpen={open && currentRoute === 'mcp'}
+                    onChanged={onAgentChanged}
+                  />
+                ) : null}
+
+                {/* ==================== Resources & Network ==================== */}
+                {currentRoute === 'resources' ? (
+                  <ResourcesSettingsSection
+                    active={open && currentRoute === 'resources'}
+                    resources={vmResources}
+                    gpu={vmGpu}
+                    resetting={resetting}
+                    onResetVm={onResetVm}
+                  />
+                ) : null}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,4 +1,5 @@
 import { lstatSync, mkdirSync, type Stats } from 'node:fs';
+import { BlockList, isIP } from 'node:net';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import WebSocket, { type RawData } from 'ws';
 import type { HostEgressProxy } from './egress-proxy.js';
@@ -9,7 +10,7 @@ import {
   type HostBrowserKind,
   type LaunchedHostBrowser,
 } from './host-browser-launcher.js';
-import { isPathEqualOrInside, realpathCanonical } from './platform.js';
+import { isPathEqualOrInside, normalizeComparablePath, realpathCanonical } from './platform.js';
 import type {
   CdpBatchCommand,
   CdpBatchResult,
@@ -20,6 +21,10 @@ import type {
 export const HOST_BROWSER_FRAME_MAGIC = 0x48; // 'H'
 export const HOST_BROWSER_FRAME_CODEC_JPEG = 0x01;
 export const HOST_BROWSER_FRAME_HEADER_BYTES = 10;
+export const DEFAULT_HOST_BROWSER_IDLE_MS = 10 * 60 * 1000;
+export const DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY = 82;
+const SCREENCAST_BACKPRESSURE_POLL_MS = 35;
+const SCREENCAST_BACKPRESSURE_MAX_HOLD_MS = 500;
 
 export const HOST_BROWSER_BLOCKED_FETCH_PATTERNS: ReadonlyArray<{ urlPattern: string }> = [
   { urlPattern: 'file://*' },
@@ -75,29 +80,69 @@ export interface HostBrowserNavigationUrlOptions {
   isAllowedLoopbackUrl?: (url: URL) => boolean;
 }
 
+const DENIED_NAV_V4 = (() => {
+  const bl = new BlockList();
+  bl.addSubnet('0.0.0.0', 8, 'ipv4');
+  bl.addSubnet('10.0.0.0', 8, 'ipv4'); // RFC 1918
+  bl.addSubnet('100.64.0.0', 10, 'ipv4'); // RFC 6598 CGNAT
+  bl.addSubnet('127.0.0.0', 8, 'ipv4'); // Loopback
+  bl.addSubnet('169.254.0.0', 16, 'ipv4'); // Link-local & cloud IMDS
+  bl.addSubnet('172.16.0.0', 12, 'ipv4'); // RFC 1918
+  bl.addSubnet('192.0.0.0', 24, 'ipv4');
+  bl.addSubnet('192.0.2.0', 24, 'ipv4');
+  bl.addSubnet('192.168.0.0', 16, 'ipv4'); // RFC 1918
+  bl.addSubnet('198.18.0.0', 15, 'ipv4'); // Benchmark / Fake-IP
+  bl.addSubnet('198.51.100.0', 24, 'ipv4');
+  bl.addSubnet('203.0.113.0', 24, 'ipv4');
+  bl.addSubnet('224.0.0.0', 4, 'ipv4'); // Multicast
+  bl.addSubnet('240.0.0.0', 4, 'ipv4'); // Reserved
+  bl.addAddress('168.63.129.16', 'ipv4'); // Azure WireServer
+  return bl;
+})();
+
+const DENIED_NAV_V6 = (() => {
+  const bl = new BlockList();
+  bl.addAddress('::', 'ipv6');
+  bl.addAddress('::1', 'ipv6');
+  bl.addSubnet('::ffff:0:0', 96, 'ipv6'); // IPv4-mapped IPv6
+  bl.addSubnet('64:ff9b::', 96, 'ipv6');
+  bl.addSubnet('64:ff9b:1::', 48, 'ipv6');
+  bl.addSubnet('100::', 64, 'ipv6');
+  bl.addSubnet('2001::', 32, 'ipv6');
+  bl.addSubnet('2002::', 16, 'ipv6');
+  bl.addSubnet('fc00::', 7, 'ipv6'); // Unique Local
+  bl.addSubnet('fe80::', 10, 'ipv6'); // Link-local
+  bl.addSubnet('ff00::', 8, 'ipv6'); // Multicast
+  return bl;
+})();
+
+const BLOCKED_NAV_LOCAL_SUFFIXES = [
+  '.localhost',
+  '.local',
+  '.lan',
+  '.internal',
+  '.home',
+  '.corp',
+  '.intranet',
+] as const;
+
 function isLoopbackOrLocalHostname(rawHost: string): boolean {
-  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%', 1)[0]?.replace(/\.+$/, '') ?? '';
   if (!host) return true;
   if (
     host === 'localhost' ||
-    host.endsWith('.localhost') ||
-    host.endsWith('.local') ||
-    host === '127.0.0.1' ||
-    host.startsWith('127.') ||
-    host === '0.0.0.0' ||
-    host.startsWith('0.') ||
-    host.startsWith('169.254.') ||
-    host === '::1' ||
-    host === '::' ||
-    host === '0:0:0:0:0:0:0:1' ||
-    host === '0:0:0:0:0:0:0:0' ||
-    host.startsWith('::ffff:127.') ||
-    host.startsWith('::ffff:7f') ||
-    host.startsWith('::ffff:0.') ||
-    host.startsWith('::ffff:0:') ||
-    host.startsWith('::ffff:a9fe:') ||
-    host.startsWith('::ffff:169.254.')
+    BLOCKED_NAV_LOCAL_SUFFIXES.some((suffix) => host.endsWith(suffix))
   ) {
+    return true;
+  }
+  const ipVer = isIP(host);
+  if (ipVer === 4) {
+    return DENIED_NAV_V4.check(host, 'ipv4');
+  }
+  if (ipVer === 6) {
+    return DENIED_NAV_V6.check(host, 'ipv6');
+  }
+  if (!host.includes('.')) {
     return true;
   }
   return false;
@@ -262,14 +307,14 @@ export function validateHostBrowserNavigationUrl(
   }
   if (isLoopbackOrLocalHostname(parsed.hostname)) {
     // Reject obfuscated integer/hex/octal/short IPv4 host forms (e.g. 2130706433, 0x7f000001, 127.1)
-    // before consulting the narrow loopback preview / container dev-port allowlist.
+    // and RFC1918/private/local hosts before consulting the narrow loopback preview / container dev-port allowlist.
     const isExplicitLoopbackOrDevPort =
       /^http:\/\/127\.0\.0\.1:\d+\//i.test(trimmed) ||
-      /^http:\/\/\d{1,5}\.hi0\.localhost:\d+(?:\/|$)/i.test(trimmed);
+      /^http:\/\/[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\.hi0\.localhost:\d+(?:\/|$)/i.test(trimmed);
     if (!isExplicitLoopbackOrDevPort || !options?.isAllowedLoopbackUrl?.(parsed)) {
       return {
         ok: false,
-        error: `Direct navigation to local/loopback host (${parsed.hostname}) is blocked by Host GPU Browser security policy`,
+        error: `Direct navigation to local/private host (${parsed.hostname}) is blocked by Host GPU Browser security policy`,
       };
     }
     // Reject raw traversal tokens even if `new URL()` normalized them away
@@ -632,6 +677,10 @@ export interface HostBrowserManagerOptions {
   defaultNewTabUrl?: () => string | null;
   /** Initial prefers-color-scheme synced to Host Browser sessions via CDP Emulation.setEmulatedMedia. */
   initialColorScheme?: 'light' | 'dark';
+  /** Auto-shutdown headless browser after this many ms with no screencast subscribers and no CDP/tab/input activity (default 10 min; 0 disables). */
+  idleShutdownMs?: number;
+  /** Default JPEG quality for CDP Page.startScreencast (default 82). */
+  screencastQuality?: number;
   launchImpl?: typeof launchHostBrowser;
 }
 
@@ -715,8 +764,13 @@ function toAppId(targetId: string): string {
  * Fetch.enable blocking local/internal schemes before execution, download sandboxing,
  * and file-chooser interception), real-time JPEG screencasting, and trusted input.
  */
+export interface HostBrowserFrameSubscribeOptions {
+  /** Optional backpressure predicate returning true while this consumer is backed up and should pause upstream CDP frame ACKs. */
+  isBackpressured?: () => boolean;
+}
+
 export class HostBrowserManager {
-  private readonly profileDir: string;
+  private profileDir: string;
   private downloadsDir: string;
   private spaceDir: string;
   private readonly egressProxy?: HostEgressProxy;
@@ -727,6 +781,8 @@ export class HostBrowserManager {
   private readonly explicitBinary?: HostBrowserBinary;
   private readonly startupTimeoutMs: number;
   private readonly commandTimeoutMs: number;
+  private readonly idleShutdownMs: number;
+  private readonly screencastQuality: number;
   private readonly extraLaunchArgs?: readonly string[];
   private readonly isAllowedLoopbackUrl?: (url: URL) => boolean;
   private readonly defaultNewTabUrlFn?: () => string | null;
@@ -740,6 +796,7 @@ export class HostBrowserManager {
   private ws: WebSocket | null = null;
   private startPromise: Promise<void> | null = null;
   private stopPromise: Promise<void> | null = null;
+  private profileSwitchQueue: Promise<void> = Promise.resolve();
   private nextCmdId = 1;
   private readonly pending = new Map<number, PendingCdpRequest>();
 
@@ -747,15 +804,23 @@ export class HostBrowserManager {
   private readonly targetToSession = new Map<string, string>();
   private readonly sessionToTarget = new Map<string, string>();
   private readonly sessionReady = new Map<string, Promise<void>>();
+  private readonly tabViewportSig = new Map<string, string>();
   private activeTabId: string | null = null;
 
-  private readonly frameSubscribers = new Set<(frame: HostBrowserFrameEvent) => void>();
+  private readonly frameSubscribers = new Map<
+    (frame: HostBrowserFrameEvent) => void,
+    HostBrowserFrameSubscribeOptions
+  >();
   private readonly stateSubscribers = new Set<(state: HostBrowserStateEvent) => void>();
   private readonly neutralizingTargets = new Set<string>();
   private readonly closingTargets = new Set<string>();
   private screencastSessionId: string | null = null;
   private screencastTargetId: string | null = null;
   private screencastSyncQueue: Promise<void> = Promise.resolve();
+  private deferredAckTimer: ReturnType<typeof setTimeout> | null = null;
+  private deferredAck: { ackId: number; sessionId: string; startedAt: number } | null = null;
+  private lastActivityAt = Date.now();
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private frameSeq = 0;
 
   constructor(options: HostBrowserManagerOptions) {
@@ -765,7 +830,7 @@ export class HostBrowserManager {
     if (!options.downloadsDir || !options.downloadsDir.trim()) {
       throw new Error('HostBrowserManager requires a non-empty downloadsDir');
     }
-    this.profileDir = options.profileDir;
+    this.profileDir = resolve(options.profileDir.trim());
     this.downloadsDir = resolve(options.downloadsDir.trim());
     this.spaceDir = options.spaceDir?.trim()
       ? resolve(options.spaceDir.trim())
@@ -778,6 +843,19 @@ export class HostBrowserManager {
     this.explicitBinary = options.binary;
     this.startupTimeoutMs = options.startupTimeoutMs ?? 15_000;
     this.commandTimeoutMs = Math.max(1_000, Math.min(60_000, options.commandTimeoutMs ?? 15_000));
+    if (typeof options.idleShutdownMs === 'number' && Number.isFinite(options.idleShutdownMs)) {
+      this.idleShutdownMs = Math.max(0, Math.round(options.idleShutdownMs));
+    } else {
+      const envIdleRaw = this.env.HI0_HOST_BROWSER_IDLE_MS?.trim();
+      const envIdle = envIdleRaw !== undefined && envIdleRaw !== '' ? Number(envIdleRaw) : Number.NaN;
+      this.idleShutdownMs = Number.isFinite(envIdle)
+        ? Math.max(0, Math.round(envIdle))
+        : DEFAULT_HOST_BROWSER_IDLE_MS;
+    }
+    this.screencastQuality =
+      typeof options.screencastQuality === 'number' && Number.isFinite(options.screencastQuality)
+        ? Math.max(10, Math.min(100, Math.round(options.screencastQuality)))
+        : DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY;
     this.extraLaunchArgs = options.extraLaunchArgs;
     this.isAllowedLoopbackUrl = options.isAllowedLoopbackUrl;
     this.defaultNewTabUrlFn = options.defaultNewTabUrl;
@@ -811,8 +889,107 @@ export class HostBrowserManager {
     );
   }
 
+  getProfileDir(): string {
+    return this.profileDir;
+  }
+
   getDownloadsDir(): string {
     return this.downloadsDir;
+  }
+
+  private currentViewportSig(): string {
+    return `${this.viewport.width}x${this.viewport.height}@${this.viewport.dpr}`;
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private scheduleIdleShutdown(): void {
+    this.clearIdleTimer();
+    if (this.idleShutdownMs <= 0) return;
+    if (!this.isRunning()) return;
+    if (this.frameSubscribers.size > 0) return;
+
+    const elapsed = Date.now() - this.lastActivityAt;
+    const delay = Math.max(20, this.idleShutdownMs - elapsed);
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (!this.isRunning() || this.frameSubscribers.size > 0) return;
+      const idleFor = Date.now() - this.lastActivityAt;
+      if (idleFor >= this.idleShutdownMs) {
+        void this.closeAll().catch(() => undefined);
+      } else {
+        this.scheduleIdleShutdown();
+      }
+    }, delay);
+    this.idleTimer.unref?.();
+  }
+
+  private touchActivity(): void {
+    this.lastActivityAt = Date.now();
+    this.scheduleIdleShutdown();
+  }
+
+  private clearDeferredScreencastAck(): void {
+    if (this.deferredAckTimer) {
+      clearTimeout(this.deferredAckTimer);
+      this.deferredAckTimer = null;
+    }
+    this.deferredAck = null;
+  }
+
+  /**
+   * Switch the isolated Chromium profile directory (e.g. when switching active Spaces).
+   * If `profileDir` changes, cleanly shuts down any running headless browser instance so
+   * the next use launches in the new Space's isolated profile with zero Cookie/Tab leakage.
+   */
+  async switchProfileDir(
+    profileDir: string,
+    downloadsDir?: string,
+    spaceDir?: string,
+  ): Promise<void> {
+    const nextRaw = typeof profileDir === 'string' ? profileDir.trim() : '';
+    if (!nextRaw) {
+      throw new Error('HostBrowserManager requires a non-empty profileDir');
+    }
+    const task = this.profileSwitchQueue.then(async () => {
+      const nextResolved = resolve(nextRaw);
+      const changed =
+        normalizeComparablePath(nextResolved, this.platform) !==
+        normalizeComparablePath(this.profileDir, this.platform);
+
+      if (!changed) {
+        if (typeof downloadsDir === 'string' && downloadsDir.trim()) {
+          await this.setDownloadsDir(downloadsDir, spaceDir);
+        }
+        return;
+      }
+
+      if (this.startPromise) {
+        await this.startPromise.catch(() => undefined);
+      }
+      if (this.browser || this.ws || this.stopPromise) {
+        await this.stop();
+      }
+
+      this.profileDir = nextResolved;
+      this.lastLaunchFailed = false;
+
+      if (typeof downloadsDir === 'string' && downloadsDir.trim()) {
+        this.downloadsDir = resolve(downloadsDir.trim());
+        this.spaceDir = spaceDir?.trim()
+          ? resolve(spaceDir.trim())
+          : dirname(this.downloadsDir);
+      } else if (typeof spaceDir === 'string' && spaceDir.trim()) {
+        this.spaceDir = resolve(spaceDir.trim());
+      }
+    });
+    this.profileSwitchQueue = task.catch(() => undefined);
+    await task;
   }
 
   private async applyDownloadBehavior(): Promise<{ allowed: boolean; reason?: string }> {
@@ -1041,6 +1218,7 @@ export class HostBrowserManager {
       if (this.frameSubscribers.size > 0 && this.activeTabId) {
         await this.syncScreencast();
       }
+      this.touchActivity();
       this.emitState();
     } catch (err) {
       await this.stop().catch(() => undefined);
@@ -1107,6 +1285,8 @@ export class HostBrowserManager {
   }
 
   private cleanupDisconnectedState(): void {
+    this.clearIdleTimer();
+    this.clearDeferredScreencastAck();
     this.ws = null;
     this.screencastSessionId = null;
     this.screencastTargetId = null;
@@ -1114,6 +1294,7 @@ export class HostBrowserManager {
     this.targetToSession.clear();
     this.sessionToTarget.clear();
     this.sessionReady.clear();
+    this.tabViewportSig.clear();
     this.neutralizingTargets.clear();
     this.closingTargets.clear();
     this.activeTabId = null;
@@ -1127,6 +1308,8 @@ export class HostBrowserManager {
   }
 
   async stop(graceMs?: number): Promise<void> {
+    this.clearIdleTimer();
+    this.clearDeferredScreencastAck();
     if (this.stopPromise) return this.stopPromise;
     this.stopPromise = (async () => {
       const ws = this.ws;
@@ -1357,6 +1540,7 @@ export class HostBrowserManager {
         }
         if (tid && this.tabs.has(tid)) {
           this.tabs.delete(tid);
+          this.tabViewportSig.delete(tid);
           const sid = this.targetToSession.get(tid);
           if (sid) {
             this.targetToSession.delete(tid);
@@ -1546,6 +1730,7 @@ export class HostBrowserManager {
         ).catch(() => undefined);
 
         // Layer 4: Align viewport metrics & preferred color scheme immediately
+        const vpSig = this.currentViewportSig();
         await this.sendRaw(
           'Emulation.setDeviceMetricsOverride',
           {
@@ -1555,7 +1740,11 @@ export class HostBrowserManager {
             mobile: false,
           },
           sessionId,
-        ).catch(() => undefined);
+        )
+          .then(() => {
+            this.tabViewportSig.set(info.targetId, vpSig);
+          })
+          .catch(() => undefined);
         if (this.colorScheme) {
           await this.sendRaw(
             'Emulation.setEmulatedMedia',
@@ -1661,10 +1850,7 @@ export class HostBrowserManager {
   // McpVmController-compatible CDP API
   // ---------------------------------------------------------------------------
 
-  /**
-   * List live CDP page targets. Does NOT lazy-start Chrome when idle (0 MB when idle).
-   */
-  async cdpTargets(): Promise<CdpTarget[]> {
+  private async fetchLiveCdpTargets(): Promise<CdpTarget[]> {
     if (!this.isRunning()) {
       return [];
     }
@@ -1706,6 +1892,17 @@ export class HostBrowserManager {
     }
   }
 
+  /**
+   * List live CDP page targets. Does NOT lazy-start Chrome when idle (0 MB when idle).
+   */
+  async cdpTargets(): Promise<CdpTarget[]> {
+    if (!this.isRunning()) {
+      return [];
+    }
+    this.touchActivity();
+    return this.fetchLiveCdpTargets();
+  }
+
   async cdpCommand<T = unknown>(
     method: string,
     params?: Record<string, unknown>,
@@ -1723,6 +1920,7 @@ export class HostBrowserManager {
     }
     try {
       await this.ensureStarted();
+      this.touchActivity();
       if (!targetId && isBrowserScopeMethod(method)) {
         const result = (await this.sendRaw(method, params)) as T;
         return { ok: true, targetId: null, sessionId: null, result };
@@ -1762,6 +1960,7 @@ export class HostBrowserManager {
     }
     try {
       await this.ensureStarted();
+      this.touchActivity();
       const resolved = await this.resolveActiveOrTargetSession(targetId);
       const results: unknown[] = [];
       for (const cmd of commands) {
@@ -1804,7 +2003,7 @@ export class HostBrowserManager {
 
     // Reconcile metadata & history flags against live targets
     try {
-      const liveTargets = (await this.cdpTargets()).filter(
+      const liveTargets = (await this.fetchLiveCdpTargets()).filter(
         (t) => !this.closingTargets.has(t.targetId),
       );
       const liveIds = new Set(liveTargets.map((t) => t.targetId));
@@ -1876,6 +2075,7 @@ export class HostBrowserManager {
     try {
       await this.ensureStarted();
       this.lastLaunchFailed = false;
+      this.touchActivity();
     } catch (err) {
       this.lastLaunchFailed = true;
       throw err;
@@ -1963,21 +2163,29 @@ export class HostBrowserManager {
       };
     }
 
+    this.touchActivity();
     this.activeTabId = targetId;
     await this.sendRaw('Target.activateTarget', { targetId }).catch(() => undefined);
     const sid = await this.waitForTargetSession(targetId).catch(() => null);
     if (sid) {
+      const targetVpSig = this.currentViewportSig();
+      if (this.tabViewportSig.get(targetId) !== targetVpSig) {
+        await this.sendRaw(
+          'Emulation.setDeviceMetricsOverride',
+          {
+            width: this.viewport.width,
+            height: this.viewport.height,
+            deviceScaleFactor: this.viewport.dpr,
+            mobile: false,
+          },
+          sid,
+        )
+          .then(() => {
+            this.tabViewportSig.set(targetId, targetVpSig);
+          })
+          .catch(() => undefined);
+      }
       await this.sendRaw('Page.bringToFront', {}, sid).catch(() => undefined);
-      await this.sendRaw(
-        'Emulation.setDeviceMetricsOverride',
-        {
-          width: this.viewport.width,
-          height: this.viewport.height,
-          deviceScaleFactor: this.viewport.dpr,
-          mobile: false,
-        },
-        sid,
-      ).catch(() => undefined);
     }
 
     if (this.frameSubscribers.size > 0) {
@@ -2003,10 +2211,12 @@ export class HostBrowserManager {
       return this.closeAll();
     }
 
+    this.touchActivity();
     const prevIndex = [...this.tabs.keys()].indexOf(targetId);
     this.closingTargets.add(targetId);
     await this.sendRaw('Target.closeTarget', { targetId }).catch(() => undefined);
     this.tabs.delete(targetId);
+    this.tabViewportSig.delete(targetId);
 
     const closedSid = this.targetToSession.get(targetId);
     if (closedSid) {
@@ -2035,7 +2245,7 @@ export class HostBrowserManager {
     // Target.getTargets reconciliations do not briefly see a dying target.
     const destroyDeadline = Date.now() + 600;
     while (this.closingTargets.has(targetId) && Date.now() < destroyDeadline) {
-      const currentTargets = await this.cdpTargets().catch(() => null);
+      const currentTargets = await this.fetchLiveCdpTargets().catch(() => null);
       if (!currentTargets || !currentTargets.some((t) => t.targetId === targetId)) {
         this.closingTargets.delete(targetId);
         break;
@@ -2084,6 +2294,7 @@ export class HostBrowserManager {
     }
 
     try {
+      this.touchActivity();
       const sessionId = await this.waitForTargetSession(resolvedTid);
       const navRes = (await this.sendRaw('Page.navigate', { url: checked.url }, sessionId)) as {
         frameId?: string;
@@ -2136,6 +2347,7 @@ export class HostBrowserManager {
     }
 
     try {
+      this.touchActivity();
       const sessionId = await this.waitForTargetSession(resolvedTid);
       if (action === 'reload') {
         await this.sendRaw('Page.reload', {}, sessionId);
@@ -2225,21 +2437,46 @@ export class HostBrowserManager {
 
     this.viewport = { width: nextW, height: nextH, dpr: nextDpr };
 
-    if (this.isRunning() && this.activeTabId) {
-      const sid = this.targetToSession.get(this.activeTabId);
-      if (sid) {
-        await this.sendRaw(
-          'Emulation.setDeviceMetricsOverride',
-          {
-            width: this.viewport.width,
-            height: this.viewport.height,
-            deviceScaleFactor: this.viewport.dpr,
-            mobile: false,
-          },
-          sid,
-        ).catch(() => undefined);
+    if (this.isRunning()) {
+      this.touchActivity();
+      const targetVpSig = this.currentViewportSig();
+      const metricsParams = {
+        width: this.viewport.width,
+        height: this.viewport.height,
+        deviceScaleFactor: this.viewport.dpr,
+        mobile: false,
+      };
+      // Apply active tab first for immediate visual responsiveness
+      if (this.activeTabId) {
+        const activeSid = this.targetToSession.get(this.activeTabId);
+        if (activeSid) {
+          await this.sendRaw('Emulation.setDeviceMetricsOverride', metricsParams, activeSid)
+            .then(() => {
+              if (this.activeTabId) {
+                this.tabViewportSig.set(this.activeTabId, targetVpSig);
+              }
+            })
+            .catch(() => undefined);
+        }
       }
-      if (changed && this.frameSubscribers.size > 0) {
+      // Keep all attached background tabs synchronized with the target viewport so tab switches
+      // and background screenshots render at exact dimensions without flicker
+      const bgUpdates: Array<Promise<unknown>> = [];
+      for (const [tid, sid] of this.targetToSession.entries()) {
+        if (tid === this.activeTabId) continue;
+        if (this.tabViewportSig.get(tid) === targetVpSig) continue;
+        bgUpdates.push(
+          this.sendRaw('Emulation.setDeviceMetricsOverride', metricsParams, sid)
+            .then(() => {
+              this.tabViewportSig.set(tid, targetVpSig);
+            })
+            .catch(() => undefined),
+        );
+      }
+      if (bgUpdates.length > 0) {
+        await Promise.allSettled(bgUpdates);
+      }
+      if (changed && this.frameSubscribers.size > 0 && this.activeTabId) {
         await this.syncScreencast(true);
       }
     }
@@ -2257,6 +2494,7 @@ export class HostBrowserManager {
     const format = options?.format ?? 'png';
     try {
       await this.ensureStarted();
+      this.touchActivity();
       const resolved = await this.resolveActiveOrTargetSession(targetId);
       const params: Record<string, unknown> = { format };
       if (format === 'jpeg') {
@@ -2301,15 +2539,19 @@ export class HostBrowserManager {
   // ---------------------------------------------------------------------------
 
   /**
-   * Subscribe to real-time JPEG screencast frames (quality 80, everyNthFrame 1).
+   * Subscribe to real-time JPEG screencast frames (default quality 82, everyNthFrame 1).
    * - Starts `Page.startScreencast` ONLY when >= 1 subscriber exists and browser is running
    * - Automatically switches screencast target when `activeTabId` changes
-   * - Immediately acknowledges every incoming frame via `Page.screencastFrameAck`
+   * - Respects optional `isBackpressured` predicate to pause CDP frame ACKs when WS consumers stall
    * - Stops screencast automatically when the last subscriber unsubscribes
    */
-  subscribeFrames(cb: (frame: HostBrowserFrameEvent) => void): () => void {
+  subscribeFrames(
+    cb: (frame: HostBrowserFrameEvent) => void,
+    options?: HostBrowserFrameSubscribeOptions,
+  ): () => void {
     const wasEmpty = this.frameSubscribers.size === 0;
-    this.frameSubscribers.add(cb);
+    this.frameSubscribers.set(cb, options ?? {});
+    this.clearIdleTimer();
 
     if (wasEmpty && this.isRunning() && this.activeTabId) {
       void this.syncScreencast();
@@ -2322,8 +2564,64 @@ export class HostBrowserManager {
       this.frameSubscribers.delete(cb);
       if (this.frameSubscribers.size === 0) {
         void this.syncScreencast();
+        if (this.isRunning()) {
+          this.touchActivity();
+        }
       }
     };
+  }
+
+  private areAllFrameSubscribersBackpressured(): boolean {
+    if (this.frameSubscribers.size === 0) return false;
+    for (const opts of this.frameSubscribers.values()) {
+      if (typeof opts.isBackpressured !== 'function' || !opts.isBackpressured()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private sendScreencastAck(ackId: number, cdpSessionId: string): void {
+    if (!this.isRunning()) return;
+    void this.sendRaw(
+      'Page.screencastFrameAck',
+      { sessionId: ackId },
+      cdpSessionId,
+      2_000,
+    ).catch(() => undefined);
+  }
+
+  private scheduleDeferredScreencastAck(ackId: number, cdpSessionId: string): void {
+    if (this.deferredAck) {
+      const prev = this.deferredAck;
+      this.clearDeferredScreencastAck();
+      this.sendScreencastAck(prev.ackId, prev.sessionId);
+    }
+    const entry = { ackId, sessionId: cdpSessionId, startedAt: Date.now() };
+    this.deferredAck = entry;
+
+    const poll = () => {
+      this.deferredAckTimer = null;
+      if (this.deferredAck !== entry) return;
+      if (!this.isRunning() || this.screencastSessionId !== entry.sessionId) {
+        this.deferredAck = null;
+        return;
+      }
+      const heldMs = Date.now() - entry.startedAt;
+      if (
+        !this.areAllFrameSubscribersBackpressured() ||
+        heldMs >= SCREENCAST_BACKPRESSURE_MAX_HOLD_MS
+      ) {
+        this.deferredAck = null;
+        this.sendScreencastAck(entry.ackId, entry.sessionId);
+        return;
+      }
+      this.deferredAckTimer = setTimeout(poll, SCREENCAST_BACKPRESSURE_POLL_MS);
+      this.deferredAckTimer.unref?.();
+    };
+
+    this.deferredAckTimer = setTimeout(poll, SCREENCAST_BACKPRESSURE_POLL_MS);
+    this.deferredAckTimer.unref?.();
   }
 
   private syncScreencast(forceRestart = false): Promise<void> {
@@ -2339,6 +2637,7 @@ export class HostBrowserManager {
 
     if (!shouldStream) {
       const oldSid = this.screencastSessionId;
+      this.clearDeferredScreencastAck();
       this.screencastSessionId = null;
       this.screencastTargetId = null;
       if (oldSid && this.isRunning()) {
@@ -2359,6 +2658,7 @@ export class HostBrowserManager {
 
     const oldSid = this.screencastSessionId;
     if (oldSid) {
+      this.clearDeferredScreencastAck();
       this.screencastSessionId = null;
       this.screencastTargetId = null;
       await this.sendRaw('Page.stopScreencast', {}, oldSid, 2_000).catch(() => undefined);
@@ -2369,15 +2669,18 @@ export class HostBrowserManager {
     this.screencastSessionId = desiredSid;
     this.screencastTargetId = desiredTargetId;
 
-    const maxWidth = Math.min(4096, Math.round(this.viewport.width * this.viewport.dpr));
-    const maxHeight = Math.min(2560, Math.round(this.viewport.height * this.viewport.dpr));
+    // Symmetric DPR-aware cap (4096px @ 1x, 5120px @ 2x, 6144px @ 3x) so narrow tall sidebars
+    // never get downscaled/blurred by an artificial 2560px height ceiling.
+    const dprCap = Math.max(4096, Math.min(6144, Math.round(2560 * Math.max(1, this.viewport.dpr))));
+    const maxWidth = Math.min(dprCap, Math.max(1, Math.round(this.viewport.width * this.viewport.dpr)));
+    const maxHeight = Math.min(dprCap, Math.max(1, Math.round(this.viewport.height * this.viewport.dpr)));
 
     await this.sendRaw('Page.bringToFront', {}, desiredSid, 2_000).catch(() => undefined);
     await this.sendRaw(
       'Page.startScreencast',
       {
         format: 'jpeg',
-        quality: 94,
+        quality: this.screencastQuality,
         maxWidth,
         maxHeight,
         everyNthFrame: 1,
@@ -2394,18 +2697,27 @@ export class HostBrowserManager {
 
   private handleScreencastFrame(params: Record<string, unknown>, cdpSessionId?: string): void {
     const ackId = typeof params.sessionId === 'number' ? params.sessionId : null;
-    // Immediately ACK the screencast frame so Chromium's compositor never stalls
-    if (ackId !== null && cdpSessionId) {
-      void this.sendRaw(
-        'Page.screencastFrameAck',
-        { sessionId: ackId },
-        cdpSessionId,
-        2_000,
-      ).catch(() => undefined);
+
+    if (this.frameSubscribers.size === 0 || !cdpSessionId || cdpSessionId !== this.screencastSessionId) {
+      if (ackId !== null && cdpSessionId) {
+        this.sendScreencastAck(ackId, cdpSessionId);
+      }
+      return;
     }
 
-    if (this.frameSubscribers.size === 0) return;
-    if (!cdpSessionId || cdpSessionId !== this.screencastSessionId) return;
+    // Backpressure: if every active frame consumer is backed up, skip base64 decode on Node's
+    // main thread and hold the CDP ACK briefly so Chromium naturally paces frame generation.
+    if (this.areAllFrameSubscribersBackpressured()) {
+      if (ackId !== null) {
+        this.scheduleDeferredScreencastAck(ackId, cdpSessionId);
+      }
+      return;
+    }
+
+    // Consumer is ready: immediately ACK the screencast frame so Chromium's compositor stays smooth
+    if (ackId !== null) {
+      this.sendScreencastAck(ackId, cdpSessionId);
+    }
 
     const dataB64 = typeof params.data === 'string' ? params.data : '';
     if (!dataB64) return;
@@ -2442,7 +2754,7 @@ export class HostBrowserManager {
       timestamp: Date.now(),
     };
 
-    for (const cb of this.frameSubscribers) {
+    for (const cb of this.frameSubscribers.keys()) {
       try {
         cb(event);
       } catch {
@@ -2462,6 +2774,7 @@ export class HostBrowserManager {
     if (!this.isRunning()) {
       return { ok: false, error: 'Host browser is not running' };
     }
+    this.touchActivity();
     try {
       const resolved = await this.resolveActiveOrTargetSession(targetId);
 

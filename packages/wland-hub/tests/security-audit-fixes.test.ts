@@ -11,7 +11,6 @@ import { applyTargetedFileEdits } from '../src/file-edit.js';
 import { HostFsRelayManager, resolveHarnessHostPath } from '../src/hostfs-relay.js';
 import { createHubServer } from '../src/server.js';
 import { isSensitiveHostRoot, resolveSafeSpacePath, SpaceConfigManager } from '../src/space-config.js';
-import { extractSpaceArchive, listSpaceTrash, moveEntryToTrash } from '../src/space-fs.js';
 import { VisualTraceRecorder } from '../src/trace-recorder.js';
 import { OsUserManager } from '../src/users.js';
 import {
@@ -410,45 +409,8 @@ test('P0-5/P0-6/P0-7/P0-8/P1-4/P2: APFS case blacklist, HostFS symlink+rename & 
     assert.equal(existsSync(outsideTarget), false);
     assert.throws(() => resolveHarnessHostPath('/host/repo/dangling', roots), /escapes/i);
 
-    // P0-6: Poisoned trash index.json with ../ name is ignored, and projects/<mount>/. cannot be trashed
     const spaceRoot = join(dir, 'space');
-    mkdirSync(join(spaceRoot, '.hi0', 'trash', 'items', 'item123456'), { recursive: true });
-    writeFileSync(join(spaceRoot, 'victim.txt'), 'keep', 'utf8');
-    writeFileSync(
-      join(spaceRoot, '.hi0', 'trash', 'index.json'),
-      JSON.stringify([
-        {
-          id: 'item123456',
-          name: '../../../../victim.txt',
-          originalPath: 'out/stolen.txt',
-          isDirectory: false,
-          size: 4,
-          ext: '.txt',
-          deletedAt: new Date().toISOString(),
-        },
-      ]),
-    );
-    assert.equal(listSpaceTrash(spaceRoot).length, 0);
-    assert.throws(
-      () =>
-        moveEntryToTrash(spaceRoot, 'projects/repo/.', [
-          { id: 'repo', name: 'repo', mountName: 'repo', hostPath: repo, addedAt: '' },
-        ]),
-      /protected|mount root/i,
-    );
-
-    // P0-6: Tar archive containing a symlink is rejected BEFORE extraction
-    const tarStage = join(dir, 'tar-stage');
-    mkdirSync(tarStage, { recursive: true });
-    symlinkSync(outside, join(tarStage, 'escape-link'), 'dir');
-    mkdirSync(join(spaceRoot, 'downloads'), { recursive: true });
-    const evilTar = join(spaceRoot, 'downloads', 'evil.tar');
-    execFileSync('tar', ['-cf', 'evil.tar', 'escape-link'], { cwd: tarStage });
-    renameSync(join(tarStage, 'evil.tar'), evilTar);
-    await assert.rejects(
-      () => extractSpaceArchive(spaceRoot, 'downloads/evil.tar'),
-      /符号链接|硬链接/,
-    );
+    mkdirSync(spaceRoot, { recursive: true });
 
     // P0-7: Docker relay blocks unmapped host binds (incl. case-insensitive JSON), privileged, host ns & chunked create
     const dockerCtx = { workspaceDir: spaceRoot, linkedFolders: [] };

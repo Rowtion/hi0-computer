@@ -26,7 +26,7 @@ import { MacScrollArea } from './components/MacScrollArea';
 import { DockOutputsStack } from './components/DockOutputsStack';
 import { ShellWindowChrome } from './components/ShellWindowChrome';
 import { SpaceQuickLookOverlay } from './components/SpaceQuickLookOverlay';
-import { ACTIVITY_IMAGE_EXTS, extOfName, normalizeWorkspaceRel } from './native-apps/activity-helpers';
+import { extOfName, normalizeWorkspaceRel } from './native-apps/activity-helpers';
 import { formatActivitySummary, type LocalizableActivitySummary } from './lib/activity-summary';
 import { isWindowsDesktopShell } from './lib/host-platform';
 import {
@@ -40,10 +40,7 @@ import {
   SystemLauncherIcon,
   SystemSettingsIcon,
 } from './AppIcon';
-import {
-  AgentActivityDrawer,
-  type IslandCustomAgentUser,
-} from './agent-island';
+import { AgentActivityDrawer } from './agent-island';
 import type {
   BlockedAgentNotice,
   LiveActivityEntry,
@@ -56,48 +53,39 @@ import {
   type ContextMenuEntry,
   type ContextMenuState,
 } from './SystemContextMenu';
-import { HostFolderApprovalBanner } from './chat/HostFolderApprovalBanner';
-import { HandoffBanner } from './chat/HandoffBanner';
-import type { RuntimeGpuInfo, RuntimeResourcesInfo, SettingsRouteId } from './chat/SettingsModal';
+import { HostFolderApprovalBanner } from './security/HostFolderApprovalBanner';
+import { HandoffBanner } from './security/HandoffBanner';
+import type { SettingsRouteId } from './settings/SettingsModal';
 import {
   mapRuntimeIdToNativeApp,
   NativeAppManager,
   type NativeAppId,
   type NativeAppWindowState,
 } from './native-apps/NativeAppManager';
-import { classifyWorkspaceFile } from './native-apps/file-types';
+import { classifyWorkspaceFile, isImageFile } from './lib/file-types';
 import type { ThemePreference } from './onboarding/Hi0Onboarding';
-import type { HostMcpClientStatus } from './onboarding/ai-agents';
-
-import { lazyWithReload, requestAppReload, shouldReloadForBuildId } from './lib/lazy-with-reload';
-
-const SettingsModal = lazyWithReload(() =>
-  import('./chat/SettingsModal').then((m) => ({ default: m.SettingsModal })),
-);
-const Hi0Onboarding = lazyWithReload(() =>
-  import('./onboarding/Hi0Onboarding').then((m) => ({ default: m.Hi0Onboarding })),
-);
 import {
   BUILTIN_AGENT_META,
   isBuiltinClientId,
 } from './onboarding/ai-agents';
-import type { Hi0UpdateInfo } from './components/UpdateAvailableModal';
-import { DemoUnsupportedModal } from './demo/DemoUnsupportedModal';
-import { getDemoCopy } from './demo/demo-helpers';
+import { lazyWithReload, requestAppReload, shouldReloadForBuildId } from './lib/lazy-with-reload';
+
+const SettingsModal = lazyWithReload(() =>
+  import('./settings/SettingsModal').then((m) => ({ default: m.SettingsModal })),
+);
+const Hi0Onboarding = lazyWithReload(() =>
+  import('./onboarding/Hi0Onboarding').then((m) => ({ default: m.Hi0Onboarding })),
+);
+import type { Hi0UpdateInfo } from './lib/use-in-app-updater';
 import {
   openInFinder,
   selectSpaceDir,
   type PendingHostFolderLinkRequest,
   type SpaceStatusResponse,
-} from './chat/space-types';
-import {
-  isHandoffVisible,
-  resolveHandoffTargetApp,
-} from './chat/security-helpers';
+} from './settings/space-types';
 import {
   computeDockApps,
   CORE_APP_CATEGORIES,
-  DEFAULT_GUEST_APPS,
   filterLauncherApps,
   findMatchingWindows,
   formatAppTitle,
@@ -109,74 +97,55 @@ import {
   type UnifiedAppCategory,
 } from './app-catalog';
 import { applyHostSuggestedLocale, setLocale, useI18n } from './i18n';
-import { appendViewerTokenToUrl } from './lib/hub-auth';
+import { appendViewerTokenToUrl, hubFetch } from './lib/hub-auth';
+import {
+  refreshHubStatus,
+  setHubApps,
+  setHubBootstrapIssue,
+  setHubControlPatch,
+  setHubWorkspaceDir,
+  useHubStatusPolling,
+} from './stores/hub-status-store';
+import { refreshMcpClients, useMcpClientsLease } from './stores/mcp-clients-store';
 import {
   WlandStage,
   type CapsuleActionPayload,
   type RuntimeAppId,
-  type StageBootstrapIssue,
 } from './WlandStage';
 import {
-  nextRandomWallpaper,
+  nextPresetWallpaper,
   selectWallpaper,
   syncCustomWallpaper,
   syncServerWallpaperState,
 } from './wallpapers';
-import { WallpaperCredit, WallpaperLayer } from './components/WallpaperLayer';
-
-interface LaunchCompatibilityIssue {
-  code: string;
-  app: string;
-  title?: string;
-  reason?: string;
-  suggestion?: string;
-  error?: string;
-  message?: string;
-  detectedAt?: number;
-}
-
-interface StatusResponse {
-  ok: boolean;
-  demoMode?: boolean;
-  demoExpiresAt?: number;
-  demoMcpUrl?: string;
-  demoSessionId?: string;
-  control: {
-    state: ControlState;
-    epoch: number;
-    locked?: boolean;
-  };
-  waitingExternalTakeover?: boolean;
-  vm: {
-    runtime: string;
-    vmName: string;
-    image: string;
-    vmRunning: boolean;
-    waylandReady: boolean;
-    firewallActive?: boolean;
-    blockedCidrs?: string[];
-    resources?: RuntimeResourcesInfo;
-    gpu?: RuntimeGpuInfo;
-    workspaceDir: string;
-    apps: GuestAppInfo[];
-    recentLaunchIssues?: LaunchCompatibilityIssue[];
-  };
-  bootstrap?: {
-    phase: string;
-    ready: boolean;
-    imagePresent?: boolean | null;
-    runtimeEngine?: 'apple-container' | 'wsl2' | 'docker' | 'podman';
-    error: string | null;
-    errorCode: string | null;
-    containerDownloadUrl?: string;
-  };
-}
+import { WallpaperLayer } from './components/WallpaperLayer';
 
 interface WallpaperResponse {
   ok: boolean;
   hasCustom: boolean;
   url: string | null;
   state?: unknown;
+}
+
+function shallowEqualWindows(a: readonly WindowEntry[], b: readonly WindowEntry[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.key !== y.key ||
+      x.appId !== y.appId ||
+      x.title !== y.title ||
+      x.focused !== y.focused ||
+      x.minimized !== y.minimized ||
+      x.maximized !== y.maximized ||
+      x.fullscreen !== y.fullscreen
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function detectImageMime(file: File): string {
@@ -326,99 +295,16 @@ export function App() {
       return false;
     }
   }, []);
-  const [demoMode, setDemoMode] = useState<boolean>(() => {
-    try {
-      const params = new URLSearchParams(window.location.search);
-      if (params.get('demo') === '1') return true;
-      const host = window.location.hostname.toLowerCase();
-      return host === 'demo.hi0.app' || host.startsWith('demo.');
-    } catch {
-      return false;
-    }
-  });
-  const [demoUnsupported, setDemoUnsupported] = useState<{ open: boolean; reason?: string | null }>({
-    open: false,
-    reason: null,
-  });
-  const showDemoUnsupported = useCallback((reason?: string) => {
-    setDemoUnsupported({ open: true, reason: reason ?? null });
-  }, []);
-
-  // In online demo mode, send a lightweight keep-alive heartbeat every 60s only while the tab
-  // is visible and the visitor is genuinely interacting (pointer/keyboard/video playback).
-  // Idle or closed tabs send nothing so the cloud sandbox reclaims cleanly after 5 minutes.
-  useEffect(() => {
-    if (!demoMode) return;
-    let lastActiveAt = Date.now();
-    let lastPingAt = Date.now();
-    let stopped = false;
-
-    const markActive = () => {
-      lastActiveAt = Date.now();
-    };
-
-    const isWatchingVideo = () =>
-      Array.from(document.querySelectorAll('video')).some(
-        (v) => !v.paused && !v.ended && v.readyState >= 2,
-      );
-
-    const sendPing = () => {
-      if (stopped || document.visibilityState !== 'visible') return;
-      const now = Date.now();
-      if (now - lastPingAt < 45_000) return;
-      if (now - lastActiveAt > 90_000 && !isWatchingVideo()) return;
-      lastPingAt = now;
-      void fetch('/api/demo/ping', { method: 'POST', keepalive: true })
-        .then((res) => {
-          if (res.status === 410) stopped = true;
-        })
-        .catch(() => undefined);
-    };
-
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        lastActiveAt = Date.now();
-        sendPing();
-      }
-    };
-
-    const events: Array<keyof WindowEventMap> = [
-      'pointerdown',
-      'pointermove',
-      'keydown',
-      'wheel',
-      'touchstart',
-    ];
-    for (const ev of events) {
-      window.addEventListener(ev, markActive, { passive: true });
-    }
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    const timer = window.setInterval(sendPing, 60_000);
-
-    return () => {
-      stopped = true;
-      window.clearInterval(timer);
-      for (const ev of events) {
-        window.removeEventListener(ev, markActive);
-      }
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-    };
-  }, [demoMode]);
   const [updateInfo, setUpdateInfo] = useState<Hi0UpdateInfo | null>(null);
   const updateCheckedOnBootRef = useRef(false);
-  const hasUpdateAvailable =
-    !demoMode && Boolean(updateInfo?.ok && updateInfo.updateAvailable && updateInfo.latestVersion);
+  const hasUpdateAvailable = Boolean(
+    updateInfo?.ok && updateInfo.updateAvailable && updateInfo.latestVersion,
+  );
 
   const [osOnboardingOpen, setOsOnboardingOpen] = useState<boolean>(() => {
     try {
       const params = new URLSearchParams(window.location.search);
-      const host = window.location.hostname.toLowerCase();
-      if (
-        params.get('demo') === '1' ||
-        params.get('embed') === '1' ||
-        host === 'demo.hi0.app' ||
-        host.startsWith('demo.')
-      ) {
+      if (params.get('embed') === '1') {
         return false;
       }
       if (params.get('onboarding') === '1') return true;
@@ -433,7 +319,7 @@ export function App() {
   // If opened from an external browser or IDE side-pane (fresh localStorage) while Hi0 Computer
   // is already initialized and running, skip onboarding automatically instead of re-prompting.
   useEffect(() => {
-    if (demoMode || embedMode || !osOnboardingOpen || onboardingAutoSkipCheckedRef.current) return;
+    if (embedMode || !osOnboardingOpen || onboardingAutoSkipCheckedRef.current) return;
     onboardingAutoSkipCheckedRef.current = true;
     try {
       const params = new URLSearchParams(window.location.search);
@@ -443,8 +329,10 @@ export function App() {
     }
     let cancelled = false;
     void Promise.all([
-      fetch('/api/space').then((r) => (r.ok ? (r.json() as Promise<{ ok?: boolean; initialized?: boolean }>) : null)),
-      fetch('/api/status').then((r) =>
+      hubFetch('/api/space').then((r) =>
+        r.ok ? (r.json() as Promise<{ ok?: boolean; initialized?: boolean }>) : null,
+      ),
+      hubFetch('/api/status').then((r) =>
         r.ok ? (r.json() as Promise<{ ok?: boolean; vm?: { waylandReady?: boolean } }>) : null,
       ),
     ])
@@ -463,39 +351,41 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [demoMode, embedMode, osOnboardingOpen]);
+  }, [embedMode, osOnboardingOpen]);
 
   const [customWallpaperUrl, setCustomWallpaperUrl] = useState<string | null>(null);
   const [uploadingWallpaper, setUploadingWallpaper] = useState(false);
 
-  const [controlState, setControlState] = useState<ControlState>('AGENT_CONTROL');
-  const [statusReady, setStatusReady] = useState(false);
+  const hubStatus = useHubStatusPolling(true);
+  const statusReady = hubStatus.loaded;
+  const controlState = hubStatus.controlState;
+  const controlLocked = hubStatus.controlLocked;
+  const waitingExternalTakeover = hubStatus.waitingExternalTakeover;
+  const waylandReady = hubStatus.waylandReady;
+  const vmRunning = hubStatus.vmRunning;
+  const bootstrapIssue = hubStatus.bootstrapIssue;
+  const vmResources = hubStatus.resources;
+  const vmGpu = hubStatus.gpu;
+  const firewallActive = hubStatus.firewallActive;
+  const blockedCidrs = hubStatus.blockedCidrs;
+  const workspaceDir = hubStatus.workspaceDir;
+  const apps = hubStatus.apps;
+
   const [hubOffline, setHubOffline] = useState(false);
   const [retryingOffline, setRetryingOffline] = useState(false);
   const hubOfflineRef = useRef(false);
-  const [controlLocked, setControlLocked] = useState<boolean>(false);
-  const [waitingExternalTakeover, setWaitingExternalTakeover] = useState<boolean>(false);
   const lastHumanInputAtRef = useRef<number>(Date.now());
-  const [waylandReady, setWaylandReady] = useState(false);
-  const [vmRunning, setVmRunning] = useState(false);
-  const [bootstrapIssue, setBootstrapIssue] = useState<StageBootstrapIssue | null>(null);
   const [retryingBootstrap, setRetryingBootstrap] = useState(false);
-  const [vmResources, setVmResources] = useState<RuntimeResourcesInfo | null>(null);
-  const [vmGpu, setVmGpu] = useState<RuntimeGpuInfo | null>(null);
-  const [firewallActive, setFirewallActive] = useState(false);
-  const [blockedCidrs, setBlockedCidrs] = useState<string[]>([]);
-  const [workspaceDir, setWorkspaceDir] = useState('');
-  const [apps, setApps] = useState<GuestAppInfo[]>(DEFAULT_GUEST_APPS);
 
   // Silently check for app updates on boot and surface a macOS-style red badge on Settings (never auto-popup).
   useEffect(() => {
-    if (demoMode || embedMode || osOnboardingOpen || updateCheckedOnBootRef.current) {
+    if (embedMode || osOnboardingOpen || updateCheckedOnBootRef.current) {
       return;
     }
     updateCheckedOnBootRef.current = true;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      void fetch('/api/system/update-check')
+      void hubFetch('/api/system/update-check')
         .then((res) => (res.ok ? res.json() : null))
         .then((data: Hi0UpdateInfo | null) => {
           if (cancelled || !data?.ok) return;
@@ -509,7 +399,7 @@ export function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [demoMode, embedMode, osOnboardingOpen]);
+  }, [embedMode, osOnboardingOpen]);
 
   useEffect(() => {
     if (!vmRunning) return;
@@ -518,7 +408,7 @@ export function App() {
       remoteThemeSyncRef.current = false;
       return;
     }
-    void fetch('/api/system/theme', {
+    void hubFetch('/api/system/theme', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ theme, preference: themePreference }),
@@ -534,11 +424,10 @@ export function App() {
   }, []);
   const getTopWindowZ = useCallback(() => windowZRef.current, []);
 
-  // First-Party Native System Apps state (产出文件白板, 快速预览, 活动窗口; 终端运行原生 Foot PTY)
+  // First-Party Native System Apps state (Outputs Board + Activity Window; previews open Quick Look overlay)
   const [focusedNativeApp, setFocusedNativeApp] = useState<NativeAppId | null>(null);
   const [nativeApps, setNativeApps] = useState<Record<NativeAppId, NativeAppWindowState>>({
     files: { id: 'files', open: false, minimized: false, zIndex: 100 },
-    preview: { id: 'preview', open: false, minimized: false, zIndex: 100 },
     activity: { id: 'activity', open: false, minimized: false, zIndex: 100 },
   });
 
@@ -546,28 +435,29 @@ export function App() {
   const [quickLookSiblings, setQuickLookSiblings] = useState<LiveWorkspaceOutput[] | null>(null);
   const quickLookAutoOpenedRef = useRef(false);
 
-  const openNativeApp = useCallback(
-    (id: NativeAppId, targetPath?: string | null, previewSiblings?: LiveWorkspaceOutput[]) => {
+  const openQuickLook = useCallback(
+    (targetPath?: string | null, previewSiblings?: LiveWorkspaceOutput[]) => {
       wlandRef.current?.input.blur();
-      // Global Preview is a lightweight desktop Quick Look overlay — never hijacks Files window
-      if (id === 'preview') {
-        const cleanTarget = targetPath ? normalizeWorkspaceRel(targetPath) : '';
-        if (cleanTarget) {
-          quickLookAutoOpenedRef.current = false;
-          setQuickLookSiblings(previewSiblings ?? null);
-          setQuickLookPath(cleanTarget);
-          return;
-        }
-        const fallbackOutput = recentOutputsRef.current.find((o) => !o.isDirectory);
-        if (fallbackOutput) {
-          quickLookAutoOpenedRef.current = false;
-          setQuickLookSiblings(previewSiblings ?? null);
-          setQuickLookPath(normalizeWorkspaceRel(fallbackOutput.path));
-          return;
-        }
-        // Nothing to quick-look yet; fall through to Files app
-        id = 'files';
+      const cleanTarget = targetPath ? normalizeWorkspaceRel(targetPath) : '';
+      if (cleanTarget) {
+        quickLookAutoOpenedRef.current = false;
+        setQuickLookSiblings(previewSiblings ?? null);
+        setQuickLookPath(cleanTarget);
+        return;
       }
+      const fallbackOutput = recentOutputsRef.current.find((o) => !o.isDirectory);
+      if (fallbackOutput) {
+        quickLookAutoOpenedRef.current = false;
+        setQuickLookSiblings(previewSiblings ?? null);
+        setQuickLookPath(normalizeWorkspaceRel(fallbackOutput.path));
+      }
+    },
+    [],
+  );
+
+  const openNativeApp = useCallback(
+    (id: NativeAppId, targetPath?: string | null) => {
+      wlandRef.current?.input.blur();
       const z = allocateWindowZ();
       setFocusedNativeApp(id);
       setNativeApps((prev) => ({
@@ -621,7 +511,6 @@ export function App() {
   }, []);
 
   const [windows, setWindows] = useState<WindowEntry[]>([]);
-  const [agentStageWindowCount, setAgentStageWindowCount] = useState(0);
   const [agentActivity, setAgentActivity] = useState<LocalizableActivitySummary | null>(null);
   const [activityEntries, setActivityEntries] = useState<LiveActivityEntry[]>([]);
   const [liveHierarchies, setLiveHierarchies] = useState<LiveActivityHierarchy[]>([]);
@@ -645,10 +534,6 @@ export function App() {
   const [recentMcpClients, setRecentMcpClients] = useState<Array<{ name: string; lastSeenAt: number }>>([]);
   const [blockedNotice, setBlockedNotice] = useState<BlockedAgentNotice | null>(null);
   const [activityDrawerOpen, setActivityDrawerOpen] = useState(false);
-  const [activityRequestedTab, setActivityRequestedTab] = useState<{
-    tab: 'stream' | 'outputs';
-    seq: number;
-  } | null>(null);
   const [dockOutputsOpen, setDockOutputsOpen] = useState(false);
   const [actionHighlight, setActionHighlight] = useState<LiveActivityHighlight | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
@@ -754,75 +639,16 @@ export function App() {
     [],
   );
   const [resetting, setResetting] = useState(false);
-  const [agentRevision, setAgentRevision] = useState(0);
   const [onboardingDefaultDir, setOnboardingDefaultDir] = useState<string | null>(null);
-  const [hostMcpClients, setHostMcpClients] = useState<HostMcpClientStatus[]>([]);
-  const [customAgentUsers, setCustomAgentUsers] = useState<IslandCustomAgentUser[]>([]);
-  const [mcpClientsLoaded, setMcpClientsLoaded] = useState(false);
   const [desktopRevealing, setDesktopRevealing] = useState(false);
   const autoConnectPromptedRef = useRef(false);
 
-  // Keep live host MCP client & custom agent connection state synced for the Dynamic Island
-  useEffect(() => {
-    if (demoMode || embedMode) return;
-    let cancelled = false;
-    const loadMcpClients = async () => {
-      try {
-        const res = await fetch('/api/mcp/clients');
-        if (!res.ok || cancelled) return;
-        const data = (await res.json()) as {
-          ok?: boolean;
-          clients?: HostMcpClientStatus[];
-          users?: Array<{
-            id: string;
-            displayName: string;
-            role: 'admin' | 'agent';
-            source?: 'builtin' | 'mcp-host' | 'manual';
-            enabled: boolean;
-            color: string;
-            lastSeenAt: number | null;
-          }>;
-        };
-        if (cancelled || !data.ok) return;
-        const clients = Array.isArray(data.clients) ? data.clients : [];
-        const users = Array.isArray(data.users) ? data.users : [];
-        const builtinUserIds = new Set(clients.map((c) => c.userId));
-        const customUsers: IslandCustomAgentUser[] = users
-          .filter(
-            (u) =>
-              u.role === 'agent' &&
-              u.enabled &&
-              !builtinUserIds.has(u.id) &&
-              (u.source !== 'mcp-host' || Boolean(u.lastSeenAt)),
-          )
-          .map((u) => ({
-            id: u.id,
-            displayName: u.displayName || u.id,
-            color: u.color || '#4c95f5',
-            enabled: u.enabled,
-            connected: Boolean(u.lastSeenAt),
-          }));
-        setHostMcpClients(clients);
-        setCustomAgentUsers(customUsers);
-        setMcpClientsLoaded(true);
-      } catch {
-        // Ignore transient network errors while booting
-      }
-    };
-    void loadMcpClients();
-    const timer = window.setInterval(() => void loadMcpClients(), 12_000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [demoMode, embedMode, agentRevision, osOnboardingOpen]);
-
-  const connectedAgentCount = useMemo(
-    () =>
-      hostMcpClients.filter((c) => c.connected).length +
-      customAgentUsers.filter((u) => u.enabled && Boolean(u.connected)).length,
-    [hostMcpClients, customAgentUsers],
-  );
+  // Unified shared /api/mcp/clients poller (paused when hidden or embedded)
+  const mcpClientsSnap = useMcpClientsLease(!embedMode);
+  const hostMcpClients = mcpClientsSnap.clients;
+  const customAgentUsers = mcpClientsSnap.customUsers;
+  const mcpClientsLoaded = mcpClientsSnap.loaded;
+  const connectedAgentCount = mcpClientsSnap.connectedCount;
 
   const wlandRef = useRef<Wland | null>(null);
   const hostBrowserOpenRef = useRef<(() => Promise<boolean>) | null>(null);
@@ -830,112 +656,60 @@ export function App() {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const handoffAutoRaisedRef = useRef(false);
 
-  const refreshStatus = useCallback(async () => {
-    try {
-      const res = await fetch('/api/status');
-      if (!res.ok) return;
-      const data = (await res.json()) as StatusResponse;
-      if (!data.ok) return;
-      setStatusReady(true);
-      if (data.demoMode) {
-        setDemoMode(true);
-        setOsOnboardingOpen(false);
+  // Sync onboarding reset & launch compatibility notifications from shared hub-status store
+  useEffect(() => {
+    if (hubStatus.needsOnboardingReset && !embedMode && !settingsOpenRef.current) {
+      try {
+        localStorage.removeItem('hi0.onboarding.v1.done');
+      } catch {
+        // Ignore storage errors
       }
-      setControlState(data.control.state);
-      setControlLocked(Boolean(data.control.locked));
-      setWaitingExternalTakeover(Boolean(data.waitingExternalTakeover));
-      setVmRunning(data.vm.vmRunning);
-      setWaylandReady(data.vm.waylandReady);
-      if (
-        !data.demoMode &&
-        !embedMode &&
-        !settingsOpenRef.current &&
-        !data.vm.waylandReady &&
-        data.bootstrap?.phase === 'idle' &&
-        data.bootstrap?.imagePresent === false
-      ) {
-        try {
-          localStorage.removeItem('hi0.onboarding.v1.done');
-        } catch {
-          // Ignore storage errors
-        }
-        setOsOnboardingOpen(true);
-      }
-      if (
-        !data.vm.waylandReady &&
-        data.bootstrap &&
-        (data.bootstrap.phase === 'error' || data.bootstrap.phase === 'need_container_cli')
-      ) {
-        setBootstrapIssue({
-          phase: data.bootstrap.phase,
-          runtimeEngine: data.bootstrap.runtimeEngine,
-          error: data.bootstrap.error ?? null,
-          errorCode: data.bootstrap.errorCode ?? null,
-          containerDownloadUrl: data.bootstrap.containerDownloadUrl,
-        });
-      } else {
-        setBootstrapIssue(null);
-      }
-      if (data.vm.resources) setVmResources(data.vm.resources);
-      if (data.vm.gpu) setVmGpu(data.vm.gpu);
-      setFirewallActive(Boolean(data.vm.firewallActive));
-      setBlockedCidrs(Array.isArray(data.vm.blockedCidrs) ? data.vm.blockedCidrs : []);
-      if (data.vm.workspaceDir) setWorkspaceDir(data.vm.workspaceDir);
-      if (Array.isArray(data.vm.apps) && data.vm.apps.length > 0) {
-        const hasHostBrowser = data.vm.apps.some((a) => a.id === 'chromium');
-        const nextApps = hasHostBrowser
-          ? data.vm.apps
-          : [DEFAULT_GUEST_APPS[0], ...data.vm.apps];
-        setApps(nextApps);
-      }
-      if (Array.isArray(data.vm.recentLaunchIssues)) {
-        for (const issue of data.vm.recentLaunchIssues) {
-          if (issue.code !== 'WAYLAND_INCOMPATIBLE') continue;
-          const dedupeKey = `${issue.app}:${issue.detectedAt ?? ''}`;
-          if (seenLaunchIssuesRef.current.has(dedupeKey)) continue;
-          seenLaunchIssuesRef.current.add(dedupeKey);
-          const label = issue.title || issue.app;
-          pushDesktopToast(
-            {
-              id: `wayland-incompat-${issue.app}-${issue.detectedAt ?? Date.now()}`,
-              title: t('desktop.launch.waylandIncompatibleTitle', { label }),
-              body: t('desktop.launch.waylandIncompatibleReason'),
-              tone: 'warning',
-              createdAt: new Date().toISOString(),
-            },
-            11000,
-          );
-        }
-      }
-    } catch {
-      // Hub booting
+      setOsOnboardingOpen(true);
     }
-  }, [pushDesktopToast, t]);
+  }, [hubStatus.needsOnboardingReset, embedMode]);
+
+  useEffect(() => {
+    for (const issue of hubStatus.recentLaunchIssues) {
+      if (issue.code !== 'WAYLAND_INCOMPATIBLE') continue;
+      const dedupeKey = `${issue.app}:${issue.detectedAt ?? ''}`;
+      if (seenLaunchIssuesRef.current.has(dedupeKey)) continue;
+      seenLaunchIssuesRef.current.add(dedupeKey);
+      const label = issue.title || issue.app;
+      pushDesktopToast(
+        {
+          id: `wayland-incompat-${issue.app}-${issue.detectedAt ?? Date.now()}`,
+          title: t('desktop.launch.waylandIncompatibleTitle', { label }),
+          body: t('desktop.launch.waylandIncompatibleReason'),
+          tone: 'warning',
+          createdAt: new Date().toISOString(),
+        },
+        11000,
+      );
+    }
+  }, [hubStatus.recentLaunchIssues, pushDesktopToast, t]);
+
+  const refreshStatus = useCallback(async () => {
+    await refreshHubStatus();
+  }, []);
 
   const refreshWallpaper = useCallback(async () => {
     try {
-      const res = await fetch('/api/wallpaper');
+      const res = await hubFetch('/api/wallpaper');
       if (!res.ok) return;
       const data = (await res.json()) as WallpaperResponse;
       if (!data.ok) return;
       const resolvedUrl = data.url ? appendViewerTokenToUrl(data.url) : data.url;
       setCustomWallpaperUrl(resolvedUrl);
-      syncCustomWallpaper(resolvedUrl, Boolean(data.hasCustom));
-      syncServerWallpaperState(data.state ?? null, {
-        customUrl: resolvedUrl,
-        hasCustom: Boolean(data.hasCustom),
-      });
+      syncCustomWallpaper(data.hasCustom ? resolvedUrl : null);
+      syncServerWallpaperState(data.state ?? null);
     } catch {
       // Ignore
     }
   }, []);
 
   useEffect(() => {
-    void refreshStatus();
     void refreshWallpaper();
-    const timer = window.setInterval(() => void refreshStatus(), 2500);
-    return () => window.clearInterval(timer);
-  }, [refreshStatus, refreshWallpaper]);
+  }, [refreshWallpaper]);
 
   useEffect(() => {
     let cancelled = false;
@@ -943,15 +717,15 @@ export function App() {
 
     const checkSpace = async () => {
       try {
-        const res = await fetch('/api/space');
+        const res = await hubFetch('/api/space');
         if (cancelled) return;
         if (!res.ok) return;
         const data = (await res.json()) as SpaceStatusResponse;
         if (cancelled || !data.ok) return;
-        if (data.spaceDir) setWorkspaceDir(data.spaceDir);
+        if (data.spaceDir) setHubWorkspaceDir(data.spaceDir);
         if (!data.initialized) {
           setOnboardingDefaultDir(data.defaultSpaceDir || data.spaceDir);
-          if (!demoMode && !embedMode) {
+          if (!embedMode) {
             setOsOnboardingOpen(true);
             try {
               localStorage.removeItem('hi0.onboarding.v1.done');
@@ -974,7 +748,7 @@ export function App() {
       cancelled = true;
       if (retryTimer !== null) window.clearTimeout(retryTimer);
     };
-  }, []);
+  }, [embedMode]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1042,11 +816,13 @@ export function App() {
                 triggerBuildReloadIfVisible();
               }
             }
-            setControlState(msg.state);
-            setControlLocked(Boolean(msg.locked));
+            setHubControlPatch({
+              controlState: msg.state,
+              controlLocked: Boolean(msg.locked),
+              ...(msg.state !== 'AWAITING_HUMAN' ? { waitingExternalTakeover: false } : {}),
+            });
             if (msg.state !== 'AWAITING_HUMAN') {
               setTakeoverReason(null);
-              setWaitingExternalTakeover(false);
             } else {
               if (msg.takeover?.reason) {
                 setTakeoverReason(msg.takeover.reason);
@@ -1094,11 +870,8 @@ export function App() {
           } else if (msg.type === 'wallpaper.changed') {
             const resolvedUrl = msg.url ? appendViewerTokenToUrl(msg.url) : msg.url;
             setCustomWallpaperUrl(resolvedUrl);
-            syncCustomWallpaper(resolvedUrl, Boolean(msg.hasCustom));
-            syncServerWallpaperState(msg.state ?? null, {
-              customUrl: resolvedUrl,
-              hasCustom: Boolean(msg.hasCustom),
-            });
+            syncCustomWallpaper(msg.hasCustom ? resolvedUrl : null);
+            syncServerWallpaperState(msg.state ?? null);
           } else {
             const ext = msg as unknown as {
               type?: string;
@@ -1141,7 +914,7 @@ export function App() {
           wsRef.current = null;
         }
         if (!cancelled) {
-          void fetch('/api/health', { cache: 'no-store' })
+          void hubFetch('/api/health', { cache: 'no-store' })
             .then((r) => {
               if (!r.ok) throw new Error(`HTTP ${r.status}`);
             })
@@ -1376,7 +1149,7 @@ export function App() {
     const onKeyDown = (ev: KeyboardEvent) => {
       if (
         controlState === 'AGENT_CONTROL' ||
-        (!demoMode && !embedMode && (onboardingDefaultDir !== null || osOnboardingOpen))
+        (!embedMode && (onboardingDefaultDir !== null || osOnboardingOpen))
       ) {
         return;
       }
@@ -1390,7 +1163,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [controlState, demoMode, embedMode, launcherOpen, settingsOpen, osOnboardingOpen, onboardingDefaultDir]);
+  }, [controlState, embedMode, launcherOpen, settingsOpen, osOnboardingOpen, onboardingDefaultDir]);
 
   useEffect(() => {
     if (controlState !== 'AGENT_CONTROL') return;
@@ -1399,7 +1172,7 @@ export function App() {
     setContextMenu(null);
   }, [controlState]);
 
-  const handoffVisible = isHandoffVisible(controlState);
+  const handoffVisible = controlState === 'AWAITING_HUMAN';
   const folderApprovalVisible = pendingFolderLinks.length > 0;
 
   useEffect(() => {
@@ -1408,7 +1181,7 @@ export function App() {
       return;
     }
     if (handoffAutoRaisedRef.current) return;
-    const targetApp = resolveHandoffTargetApp('chromium');
+    const targetApp = 'chromium';
     const targetInfo = apps.find((a) => a.id === targetApp);
     const matched = findMatchingWindows(windows, targetInfo ?? targetApp);
     if (matched.length > 0) {
@@ -1435,11 +1208,10 @@ export function App() {
   const handleTakeover = useCallback(
     (locked = true) => {
       lastHumanInputAtRef.current = Date.now();
-      setControlState('HUMAN_TAKEOVER');
-      setControlLocked(locked);
+      setHubControlPatch({ controlState: 'HUMAN_TAKEOVER', controlLocked: locked });
       const sent = sendControl({ type: 'control.takeover', clientId: consoleClientId, locked });
       if (!sent) {
-        void fetch('/api/control/takeover', {
+        void hubFetch('/api/control/takeover', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ clientId: consoleClientId, locked }),
@@ -1448,10 +1220,6 @@ export function App() {
     },
     [sendControl, consoleClientId],
   );
-
-  const handleTemporaryTakeover = useCallback(() => {
-    handleTakeover(false);
-  }, [handleTakeover]);
 
   const handleLockHuman = useCallback(() => {
     handleTakeover(true);
@@ -1468,7 +1236,7 @@ export function App() {
       clearClipboard: true,
     });
     if (!sent) {
-      void fetch('/api/control/handback', {
+      void hubFetch('/api/control/handback', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ clientId: consoleClientId }),
@@ -1477,18 +1245,18 @@ export function App() {
   }, [sendControl, consoleClientId]);
 
   const handlePauseAgent = useCallback(() => {
-    setControlState('PAUSED');
+    setHubControlPatch({ controlState: 'PAUSED' });
     const sent = sendControl({ type: 'control.pause', clientId: consoleClientId });
     if (!sent) {
-      void fetch('/api/control/pause', { method: 'POST' }).catch(() => null);
+      void hubFetch('/api/control/pause', { method: 'POST' }).catch(() => null);
     }
   }, [sendControl, consoleClientId]);
 
   const handleResumeAgent = useCallback(() => {
-    setControlState('AGENT_CONTROL');
+    setHubControlPatch({ controlState: 'AGENT_CONTROL' });
     const sent = sendControl({ type: 'control.resume', clientId: consoleClientId });
     if (!sent) {
-      void fetch('/api/control/resume', { method: 'POST' }).catch(() => null);
+      void hubFetch('/api/control/resume', { method: 'POST' }).catch(() => null);
     }
   }, [sendControl, consoleClientId]);
 
@@ -1515,11 +1283,10 @@ export function App() {
     const prev = prevControlStateForPreviewRef.current;
     prevControlStateForPreviewRef.current = controlState;
 
-    const rankPreviewable = (item: Pick<LiveWorkspaceOutput, 'name' | 'kind' | 'path'>): number => {
-      if (item.kind === 'studio' || item.path.includes('__studio__/')) return 0;
+    const rankPreviewable = (item: Pick<LiveWorkspaceOutput, 'name'>): number => {
       const ext = extOfName(item.name);
       if (ext === '.html' || ext === '.htm') return 1;
-      if (ACTIVITY_IMAGE_EXTS.has(ext)) return 2;
+      if (isImageFile(item.name)) return 2;
       if (ext === '.pdf') return 3;
       if (ext === '.md' || ext === '.markdown' || ext === '.txt') return 4;
       if (ext === '.csv' || ext === '.tsv') return 5;
@@ -1610,21 +1377,13 @@ export function App() {
   async function handleOpenWorkspaceOutput(workspacePath: string) {
     markOutputsSeen();
     const cleanRel = workspacePath.replace(/^\/workspace\/?/, '').replace(/^\/+/, '');
-    if (demoMode && cleanRel && !workspacePath.trim().endsWith('/')) {
-      quickLookAutoOpenedRef.current = false;
-      setQuickLookSiblings(null);
-      setQuickLookPath(normalizeWorkspaceRel(cleanRel));
-      return;
-    }
     const cls = classifyWorkspaceFile(cleanRel);
     if (cls.kind === 'video' || cls.kind === 'archive' || cls.kind === 'installer' || cls.kind === 'binary') {
       void openInFinder(cleanRel);
       return;
     }
     if (cls.kind === 'preview' || cls.kind === 'editor' || cls.kind === 'browser') {
-      quickLookAutoOpenedRef.current = false;
-      setQuickLookSiblings(null);
-      setQuickLookPath(normalizeWorkspaceRel(cleanRel));
+      openQuickLook(cleanRel);
       return;
     }
     if (!cleanRel || workspacePath.trim().endsWith('/')) {
@@ -1632,7 +1391,7 @@ export function App() {
       return;
     }
     try {
-      const res = await fetch('/api/workspace/open', {
+      const res = await hubFetch('/api/workspace/open', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: workspacePath }),
@@ -1664,8 +1423,8 @@ export function App() {
     }
   }
 
-  async function launchApp(id: RuntimeAppId, options?: { forceContainer?: boolean }) {
-    const nativeId = options?.forceContainer ? null : mapRuntimeIdToNativeApp(id);
+  async function launchApp(id: RuntimeAppId) {
+    const nativeId = mapRuntimeIdToNativeApp(id);
     if (nativeId) {
       setLauncherOpen(false);
       openNativeApp(nativeId);
@@ -1698,7 +1457,7 @@ export function App() {
     const existing = findMatchingWindows(windows, entry ?? id);
     if (existing.length > 0) {
       existing[0].raise();
-    } else if (id === 'chromium' && !options?.forceContainer && hostBrowserOpenRef.current) {
+    } else if (id === 'chromium' && hostBrowserOpenRef.current) {
       markLaunching(id);
       try {
         const opened = await hostBrowserOpenRef.current();
@@ -1711,7 +1470,7 @@ export function App() {
     } else {
       markLaunching(id);
       try {
-        const res = await fetch('/api/apps/launch', {
+        const res = await hubFetch('/api/apps/launch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ app: id }),
@@ -1727,9 +1486,7 @@ export function App() {
         };
         if (!res.ok || !body.ok) {
           clearLaunching(id);
-          if (demoMode) {
-            showDemoUnsupported(getDemoCopy(locale).unsupported.defaultBody);
-          } else if (body.code === 'WAYLAND_INCOMPATIBLE') {
+          if (body.code === 'WAYLAND_INCOMPATIBLE') {
             if (body.detectedAt) {
               seenLaunchIssuesRef.current.add(`${id}:${body.detectedAt}`);
             }
@@ -1812,13 +1569,9 @@ export function App() {
 
   async function handleUninstallApp(id: string) {
     if (uninstallingAppId === id) return;
-    if (demoMode) {
-      showDemoUnsupported(getDemoCopy(locale).unsupported.defaultBody);
-      return;
-    }
     setUninstallingAppId(id);
     try {
-      const res = await fetch('/api/apps/uninstall', {
+      const res = await hubFetch('/api/apps/uninstall', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ app: id }),
@@ -1839,7 +1592,7 @@ export function App() {
           return next;
         });
         if (Array.isArray(data.apps)) {
-          setApps(data.apps);
+          setHubApps(data.apps);
         } else {
           await refreshStatus();
         }
@@ -1872,7 +1625,7 @@ export function App() {
     if (!file) return;
     setUploadingWallpaper(true);
     try {
-      const res = await fetch('/api/wallpaper', {
+      const res = await hubFetch('/api/wallpaper', {
         method: 'POST',
         headers: {
           'Content-Type': detectImageMime(file),
@@ -1882,8 +1635,9 @@ export function App() {
       if (!res.ok) return;
       const body = (await res.json()) as WallpaperResponse;
       if (body.ok && body.url) {
-        setCustomWallpaperUrl(body.url);
-        syncCustomWallpaper(body.url, true);
+        const resolvedUrl = appendViewerTokenToUrl(body.url);
+        setCustomWallpaperUrl(resolvedUrl);
+        syncCustomWallpaper(resolvedUrl);
         void selectWallpaper({ kind: 'custom' });
       }
     } finally {
@@ -1892,15 +1646,15 @@ export function App() {
   }
 
   async function handleRemoveCustomWallpaper() {
-    await fetch('/api/wallpaper', { method: 'DELETE' });
+    await hubFetch('/api/wallpaper', { method: 'DELETE' });
     setCustomWallpaperUrl(null);
-    syncCustomWallpaper(null, false);
+    syncCustomWallpaper(null);
   }
 
   async function handleResetVm() {
     setResetting(true);
     try {
-      await fetch('/api/session/reset', { method: 'POST' });
+      await hubFetch('/api/session/reset', { method: 'POST' });
       await refreshStatus();
     } finally {
       setResetting(false);
@@ -1915,11 +1669,11 @@ export function App() {
       if (!result.ok || !result.spaceDir) {
         return;
       }
-      setWorkspaceDir(result.spaceDir);
-      setBootstrapIssue(null);
-      setAgentRevision((r) => r + 1);
+      setHubWorkspaceDir(result.spaceDir);
+      setHubBootstrapIssue(null);
+      void refreshMcpClients();
       if (!waylandReady) {
-        void fetch('/api/system/bootstrap/start', {
+        void hubFetch('/api/system/bootstrap/start', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ forceRetry: true }),
@@ -1947,9 +1701,9 @@ export function App() {
   async function handleRetryBootstrapFromStage() {
     if (retryingBootstrap) return;
     setRetryingBootstrap(true);
-    setBootstrapIssue(null);
+    setHubBootstrapIssue(null);
     try {
-      await fetch('/api/system/bootstrap/start', {
+      await hubFetch('/api/system/bootstrap/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ forceRetry: true }),
@@ -1964,7 +1718,7 @@ export function App() {
 
   async function handleOpenExternalUrl(url: string) {
     try {
-      const res = await fetch('/api/system/open-external', {
+      const res = await hubFetch('/api/system/open-external', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url }),
@@ -2207,7 +1961,7 @@ export function App() {
         );
       }
 
-      if (source === 'launcher' && !demoMode && item.installed && !item.preinstalled && item.kind !== 'builtin') {
+      if (source === 'launcher' && item.installed && !item.preinstalled && item.kind !== 'builtin') {
         items.push(
           { type: 'separator', id: 'sep-uninstall' },
           {
@@ -2230,7 +1984,6 @@ export function App() {
     },
     [
       closeNativeApp,
-      demoMode,
       uninstallingAppId,
       focusNativeApp,
       minimizeNativeApp,
@@ -2252,7 +2005,7 @@ export function App() {
       const target = ev.target instanceof HTMLElement ? ev.target : null;
       if (
         target?.closest(
-          '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-dock-stack-popover, .hi0-launcher, .hi0-ctx-menu, .hi0-chat-shell, .hi0-chat-fab, .hi0-wallpaper-credit, [role="dialog"]',
+          '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-dock-stack-popover, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
         )
       ) {
         return;
@@ -2267,7 +2020,7 @@ export function App() {
             id: 'wallpaper-next',
             label: t('menu.desktop.nextWallpaper'),
             icon: <Shuffle size={14} aria-hidden="true" />,
-            onSelect: () => void nextRandomWallpaper(),
+            onSelect: () => nextPresetWallpaper(),
           },
           {
             type: 'item',
@@ -2298,6 +2051,7 @@ export function App() {
       refreshStatus,
       refreshWallpaper,
       t,
+      theme,
     ],
   );
 
@@ -2399,14 +2153,13 @@ export function App() {
   );
   const latestActivityEntry = runningActivityEntry ?? activityEntries[0] ?? null;
   const agentWorking = agentActive;
-  const setupModalOpen = !demoMode && !embedMode && (osOnboardingOpen || onboardingDefaultDir !== null);
+  const setupModalOpen = !embedMode && (osOnboardingOpen || onboardingDefaultDir !== null);
   const agentStageMode = agentActive && !setupModalOpen;
 
   // On a brand-new desktop with zero connected agents, gently bloom the Dynamic Island
   // Connect view once after onboarding dissolves so the user immediately sees how to connect.
   useEffect(() => {
     if (
-      demoMode ||
       embedMode ||
       setupModalOpen ||
       !mcpClientsLoaded ||
@@ -2423,7 +2176,6 @@ export function App() {
     }, 440);
     return () => window.clearTimeout(timer);
   }, [
-    demoMode,
     embedMode,
     setupModalOpen,
     mcpClientsLoaded,
@@ -2479,7 +2231,7 @@ export function App() {
     if (retryingOffline) return;
     setRetryingOffline(true);
     try {
-      const res = await fetch('/api/health', { cache: 'no-store' });
+      const res = await hubFetch('/api/health', { cache: 'no-store' });
       if (res.ok) {
         hubOfflineRef.current = false;
         setHubOffline(false);
@@ -2531,10 +2283,9 @@ export function App() {
       }
       onContextMenu={handleDesktopContextMenu}
     >
-      {/* Layer 0: Offline-First Photography / Atmospheric Wallpaper + Subtle Photographer Credit */}
+      {/* Layer 0: Local Atmospheric Wallpaper */}
       <WallpaperLayer theme={theme} />
       <div className="hi0-wallpaper-scrim" aria-hidden="true" />
-      <WallpaperCredit />
 
       {/* Layer 1: Live Transparent Rootless Wayland Workspace */}
       <WlandStage
@@ -2555,7 +2306,6 @@ export function App() {
         }}
         onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
         apps={apps}
-        agentBusy={false}
         agentIdentity={activeAgentIdentity}
         agentRecentSteps={agentRecentSteps}
         actionHighlight={actionHighlight}
@@ -2568,8 +2318,6 @@ export function App() {
             handleLockHuman();
           }
         }}
-        onOpenActivity={() => setActivityDrawerOpen(true)}
-        onAgentStageCountChange={setAgentStageWindowCount}
         onWlandReady={(wl) => {
           wlandRef.current = wl;
         }}
@@ -2577,7 +2325,7 @@ export function App() {
           hostBrowserOpenRef.current = openHostBrowser;
         }}
         onWindowsChange={(list) => {
-          setWindows(list);
+          setWindows((prev) => (shallowEqualWindows(prev, list) ? prev : list));
           if (list.length < prevWindowCountRef.current) {
             if (closeRefreshTimerRef.current !== null) {
               window.clearTimeout(closeRefreshTimerRef.current);
@@ -2693,11 +2441,10 @@ export function App() {
       {!folderApprovalVisible && !fullscreenWindow && !setupModalOpen ? (
         <>
           <AgentActivityDrawer
-            demoMode={demoMode}
+            embedMode={embedMode}
             handoffActive={handoffVisible}
             open={activityDrawerOpen}
             onOpenChange={setActivityDrawerOpen}
-            requestedTab={activityRequestedTab}
             controlState={controlState}
             controlLocked={controlLocked}
             agentStageActive={agentStageMode}
@@ -2710,7 +2457,7 @@ export function App() {
             connectedAgentCount={connectedAgentCount}
             hostMcpClients={hostMcpClients}
             customAgentUsers={customAgentUsers}
-            onAgentChanged={() => setAgentRevision((r) => r + 1)}
+            onAgentChanged={() => void refreshMcpClients()}
             blockedNotice={blockedNotice}
             onDismissBlocked={() => setBlockedNotice(null)}
             onHandback={handleHandback}
@@ -2719,11 +2466,6 @@ export function App() {
             onPauseAgent={handlePauseAgent}
             onResumeAgent={handleResumeAgent}
             onOpenOutput={(path) => void handleOpenWorkspaceOutput(path)}
-            onRenamedSession={(traceId, nextTitle) => {
-              setLiveHierarchies((prev) =>
-                prev.map((h) => (h.traceId === traceId ? { ...h, traceTitle: nextTitle } : h)),
-              );
-            }}
             onViewOutputs={() => markOutputsSeen()}
             onExpandWindow={(initialView) => {
               setActivityDrawerOpen(false);
@@ -2942,7 +2684,7 @@ export function App() {
           outputs={recentOutputs}
           unseenCount={unseenOutputsCount}
           onOpenOutput={(path) => void handleOpenWorkspaceOutput(path)}
-          onOpenFinder={demoMode ? undefined : () => void handleOpenSpaceFinder()}
+          onOpenFinder={() => void handleOpenSpaceFinder()}
           onViewAllOutputs={() => {
             setDockOutputsOpen(false);
             setActivityDrawerOpen(false);
@@ -3119,37 +2861,25 @@ export function App() {
         </div>
       ) : null}
 
-      {/* First-Party Native System Apps (Outputs Board, Quick Look Preview, Activity) */}
+      {/* First-Party Native System Apps (Outputs Board + Activity) */}
       <NativeAppManager
-        demoMode={demoMode}
         windows={nativeApps}
         focusedId={focusedNativeApp}
-        apps={apps}
         recentOutputs={recentOutputs}
         activityEntries={activityEntries}
         liveHierarchies={liveHierarchies}
-        vmResources={vmResources}
-        vmGpu={vmGpu}
-        resetting={resetting}
-        onResetVm={() => void handleResetVm()}
-        agentRevision={agentRevision}
-        onAgentChanged={() => setAgentRevision((r) => r + 1)}
         agentControlActive={agentActive}
-        theme={theme}
-        onThemeChange={handleUserThemePreferenceChange}
-        onOpenSettings={() => setSettingsOpen(true)}
         onFocus={focusNativeApp}
         onMinimize={minimizeNativeApp}
         onClose={closeNativeApp}
-        onOpenFileInApp={(appId, relPath, siblings) => openNativeApp(appId, relPath, siblings)}
-        onOpenOutput={(path) => void handleOpenWorkspaceOutput(path)}
+        onOpenQuickLook={(relPath, siblings) => openQuickLook(relPath, siblings)}
+        onOpenMcpSettings={() => openSettingsAt('mcp')}
       />
 
       {/* Lightweight Desktop Quick Look Overlay (the single unified preview across Hi0) */}
       <SpaceQuickLookOverlay
         filePath={quickLookPath}
         recentOutputs={quickLookSiblings ?? recentOutputs}
-        demoMode={demoMode}
         onClose={() => {
           quickLookAutoOpenedRef.current = false;
           setQuickLookPath(null);
@@ -3161,14 +2891,13 @@ export function App() {
         }}
       />
 
-      {/* System Settings Window (General + Appearance & Wallpaper) */}
+      {/* System Settings Window (General + Appearance & Wallpaper + AI Apps + Resources & Network) */}
       {settingsOpen ? (
         <Suspense fallback={null}>
           <SettingsModal
             open={settingsOpen}
             onOpenChange={setSettingsOpen}
             requestedRoute={settingsRequestedRoute}
-            demoMode={demoMode}
             theme={theme}
             themePreference={themePreference}
             onThemeChange={handleUserThemePreferenceChange}
@@ -3182,33 +2911,28 @@ export function App() {
             workspaceDir={workspaceDir}
             firewallActive={firewallActive}
             blockedCidrs={blockedCidrs}
+            vmResources={vmResources}
+            vmGpu={vmGpu}
+            onAgentChanged={() => void refreshMcpClients()}
             onOpenSpaceFinder={() => void handleOpenSpaceFinder()}
             onChangeSpaceDir={() => void handleChangeSpaceDir()}
-            onOpenMcp={() => {
-              setSettingsOpen(false);
-              openNativeApp('activity', 'mcp');
-            }}
-            onOpenResources={() => {
-              setSettingsOpen(false);
-              openNativeApp('activity', 'resources');
-            }}
             initialUpdateInfo={updateInfo}
             onUpdateInfoChange={setUpdateInfo}
             onUninstalled={({ removedRuntime, removedAppData }) => {
               setSettingsOpen(false);
               autoConnectPromptedRef.current = false;
-              setAgentRevision((r) => r + 1);
+              void refreshMcpClients();
               if (removedRuntime || removedAppData) {
                 try {
                   localStorage.removeItem('hi0.onboarding.v1.done');
                 } catch {
                   // Ignore storage errors
                 }
-                setWorkspaceDir('');
+                setHubWorkspaceDir('');
                 setWindows([]);
                 setOnboardingDefaultDir('');
                 setOsOnboardingOpen(true);
-                void fetch('/api/space')
+                void hubFetch('/api/space')
                   .then((r) => (r.ok ? r.json() : null))
                   .then(
                     (
@@ -3242,12 +2966,12 @@ export function App() {
             spaceInitialized={onboardingDefaultDir === null}
             onSpaceInitialized={(dir) => {
               setOnboardingDefaultDir(null);
-              setWorkspaceDir(dir);
-              setAgentRevision((r) => r + 1);
+              setHubWorkspaceDir(dir);
+              void refreshMcpClients();
               void refreshStatus();
             }}
             onAgentChanged={() => {
-              setAgentRevision((r) => r + 1);
+              void refreshMcpClients();
             }}
             onComplete={() => {
               try {
@@ -3258,7 +2982,7 @@ export function App() {
               setDesktopRevealing(true);
               window.setTimeout(() => setDesktopRevealing(false), 640);
               setOsOnboardingOpen(false);
-              setAgentRevision((r) => r + 1);
+              void refreshMcpClients();
               void refreshStatus();
             }}
             onClose={() => {
@@ -3267,14 +2991,6 @@ export function App() {
             }}
           />
         </Suspense>
-      ) : null}
-
-      {demoMode ? (
-        <DemoUnsupportedModal
-          open={demoUnsupported.open}
-          reason={demoUnsupported.reason}
-          onClose={() => setDemoUnsupported({ open: false, reason: null })}
-        />
       ) : null}
 
       <SystemContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />

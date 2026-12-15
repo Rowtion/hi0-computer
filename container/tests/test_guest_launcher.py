@@ -256,6 +256,7 @@ Exec={py_bin}
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
                 self.assertTrue(health["firewallActive"])
+                self.assertNotIn("cdpReady", health)
                 self.assertEqual(health["blockedCidrs"], ["10.0.0.0/8", "192.168.0.0/16"])
                 app_ids = {a["id"] for a in health["apps"]}
                 self.assertTrue(any(a["id"] == "foot" and a["pinnedInDock"] for a in health["apps"]))
@@ -263,22 +264,6 @@ Exec={py_bin}
                 self.assertNotIn("nautilus", app_ids)
                 self.assertNotIn("canvas", app_ids)
                 self.assertFalse(any(a.get("kind") == "webapp" for a in health["apps"]))
-
-                # GET /apps and GET /firewall/status endpoints
-                apps_req = urllib.request.Request(f"http://127.0.0.1:{port}/apps", headers=auth_headers)
-                with urllib.request.urlopen(apps_req, timeout=5) as resp:
-                    self.assertEqual(resp.status, 200)
-                    apps_body = json.loads(resp.read().decode("utf-8"))
-                self.assertTrue(apps_body["ok"])
-                self.assertTrue(any(a["id"] == "foot" for a in apps_body["apps"]))
-
-                fw_req = urllib.request.Request(f"http://127.0.0.1:{port}/firewall/status", headers=auth_headers)
-                with urllib.request.urlopen(fw_req, timeout=5) as resp:
-                    self.assertEqual(resp.status, 200)
-                    fw_body = json.loads(resp.read().decode("utf-8"))
-                self.assertTrue(fw_body["ok"])
-                self.assertTrue(fw_body["firewallActive"])
-                self.assertEqual(fw_body["blockedCidrs"], ["10.0.0.0/8", "192.168.0.0/16"])
 
                 # DELETE /apps/uninstall removes user-installed apps and protects built-in `foot`
                 rm_foot_req = urllib.request.Request(
@@ -360,6 +345,9 @@ Exec={py_bin}
         self.assertEqual(env["UV_TOOL_DIR"], "/opt/hi0-apps/user/uv/tools")
         self.assertEqual(env["UV_TOOL_BIN_DIR"], "/opt/hi0-apps/user/bin")
         self.assertEqual(env["UV_CACHE_DIR"], "/opt/hi0-apps/user/uv/cache")
+        self.assertEqual(env["PYTHONUSERBASE"], "/opt/hi0-apps/user/python")
+        self.assertIn("/opt/hi0-apps/user/python/bin", env["PATH"])
+        self.assertNotIn("py-tools", env["PATH"])
         self.assertEqual(env.get("GSK_RENDERER"), "cairo")
 
         # Non-empty DRI directory present -> GSK_RENDERER is NOT forced to cairo
@@ -472,40 +460,54 @@ Categories=TextEditor;
             st = guest_launcher.status_payload()
         self.assertEqual(st["resources"], res)
 
-    def test_apply_theme_and_environment_inspector_and_pkg_validation(self) -> None:
+    def test_slim_apply_theme_and_environment_inspector(self) -> None:
+        gtk3_ini = os.path.join(self.tmp.name, ".config", "gtk-3.0", "settings.ini")
+        os.makedirs(os.path.dirname(gtk3_ini), exist_ok=True)
+        with open(gtk3_ini, "w", encoding="utf-8") as f:
+            f.write("[Settings]\ngtk-icon-theme-name=Adwaita\ngtk-application-prefer-dark-theme=1\n")
+
         real_isdir = os.path.isdir
-        with mock.patch("os.path.isdir", side_effect=lambda p: False if p == "/home/guiuser" else real_isdir(p)), \
-             mock.patch("os.path.expanduser", return_value=self.tmp.name), \
-             mock.patch("shutil.which", return_value=None):
+        with mock.patch(
+            "os.path.isdir",
+            side_effect=lambda p: False if p in ("/home/guiuser", "/usr/share/icons/Adwaita") else real_isdir(p),
+        ), mock.patch("os.path.expanduser", return_value=self.tmp.name):
             res_light = guest_launcher.apply_theme("light")
             self.assertTrue(res_light["ok"])
             self.assertEqual(res_light["theme"], "light")
+            self.assertNotIn("cdpPagesSynced", res_light)
+            self.assertNotIn("gsettingsSynced", res_light)
             gtk4 = os.path.join(self.tmp.name, ".config", "gtk-4.0", "settings.ini")
             with open(gtk4, "r", encoding="utf-8") as f:
                 self.assertIn("gtk-application-prefer-dark-theme=0", f.read())
+            with open(gtk3_ini, "r", encoding="utf-8") as f:
+                gtk3_text = f.read()
+            self.assertIn("gtk-application-prefer-dark-theme=0", gtk3_text)
+            self.assertIn("gtk-icon-theme-name=hicolor", gtk3_text)
+            self.assertNotIn("gtk-icon-theme-name=Adwaita", gtk3_text)
 
             res_dark = guest_launcher.apply_theme("dark")
             self.assertEqual(res_dark["theme"], "dark")
             with open(gtk4, "r", encoding="utf-8") as f:
                 self.assertIn("gtk-application-prefer-dark-theme=1", f.read())
 
-            # P2-18: theme sync must NOT forcibly disable VS Code security.workspace.trust.enabled
-            vscode_settings_path = os.path.join(self.tmp.name, ".config", "Code", "User", "settings.json")
-            with open(vscode_settings_path, "r", encoding="utf-8") as f:
-                vscode_cfg = json.load(f)
-            self.assertNotIn("security.workspace.trust.enabled", vscode_cfg)
-            self.assertEqual(vscode_cfg["workbench.colorTheme"], "Default Dark Modern")
+            for forbidden in (
+                os.path.join(self.tmp.name, ".config", "Code", "User", "settings.json"),
+                os.path.join(self.tmp.name, ".config", "qt5ct", "qt5ct.conf"),
+                os.path.join(self.tmp.name, ".config", "qt6ct", "qt6ct.conf"),
+                os.path.join(self.tmp.name, ".config", "GIMP", "3.0", "gimprc"),
+                os.path.join(self.tmp.name, ".config", "obsidian", "obsidian.json"),
+                os.path.join(self.tmp.name, ".config", "audacity", "audacity.cfg"),
+                os.path.join(self.tmp.name, ".config", "inkscape", "preferences.xml"),
+            ):
+                self.assertFalse(os.path.exists(forbidden), f"Removed app config should not be created: {forbidden}")
+            self.assertFalse(any(p.startswith(("/etc/", "/root/")) for p in res_dark["updatedFiles"]))
 
         env = guest_launcher.inspect_environment()
         self.assertTrue(env["ok"])
         self.assertIn("python", env)
         self.assertIsInstance(env["python"]["packages"], list)
         self.assertIsInstance(env["cliTools"], list)
-
-        # Reject shell metacharacters in Python package installer
-        bad = guest_launcher.manage_python_packages("install", ["numpy; rm -rf /"])
-        self.assertFalse(bad["ok"])
-        self.assertIn("Invalid Python package specifier", bad["error"])
+        self.assertFalse(hasattr(guest_launcher, "manage_python_packages"))
 
     def test_get_env_reads_venv_metadata_readonly_without_executing_python(self) -> None:
         """Security P0-2: GET /env MUST inspect .venv/dist-info/METADATA in-process and NEVER execute .venv/bin/python3."""
@@ -567,7 +569,9 @@ Categories=TextEditor;
         self.assertNotIn("leaked-secret-pkg", pkgs_by_name)
         self.assertNotIn("pwn", pkgs_by_name)
 
-    def test_deleted_legacy_routes_return_404_and_sdk_css_returns_200(self) -> None:
+    def test_deleted_legacy_routes_return_404_and_body_cap_enforced(self) -> None:
+        import http.client
+
         server = guest_launcher.ThreadingHTTPServer(("127.0.0.1", 0), guest_launcher.Handler)
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -577,13 +581,11 @@ Categories=TextEditor;
         try:
             with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": test_token}):
                 for removed_get in (
+                    "/apps",
+                    "/firewall/status",
+                    "/sdk/hi0-app.css",
+                    "/cdp/targets",
                     "/apps/canvas",
-                    "/apps/draw-guess",
-                    "/apps/canvas/icon.svg",
-                    "/apps/draw-guess/icon.svg",
-                    "/apps/canvas/config",
-                    "/apps/draw-guess/agents",
-                    "/browser/t/t1",
                     "/browser/tabs",
                     "/vault/events",
                     "/capabilities",
@@ -594,17 +596,16 @@ Categories=TextEditor;
                     self.assertEqual(ctx.exception.code, 404)
 
                 for removed_post in (
+                    "/uninstall",
+                    "/apps/uninstall",
+                    "/env/python/install",
+                    "/env/python/uninstall",
+                    "/cdp/command",
+                    "/cdp/batch",
                     "/browser/tabs/new",
-                    "/browser/tabs/activate",
-                    "/browser/tabs/close",
-                    "/browser/tabs/navigate",
-                    "/browser/tabs/history",
-                    "/browser/close-all",
                     "/vault/git-credential",
-                    "/vault/git-credential/reply",
                     "/install",
                     "/capabilities/install",
-                    "/capabilities/uninstall",
                 ):
                     req = urllib.request.Request(
                         f"http://127.0.0.1:{port}{removed_post}",
@@ -616,33 +617,43 @@ Categories=TextEditor;
                         urllib.request.urlopen(req, timeout=3)
                     self.assertEqual(ctx.exception.code, 404)
 
-                # /sdk/hi0-app.css stays served for design-system & Agent WebApp SDK
-                css_req = urllib.request.Request(f"http://127.0.0.1:{port}/sdk/hi0-app.css", headers=auth_headers)
-                with urllib.request.urlopen(css_req, timeout=3) as resp:
-                    self.assertEqual(resp.status, 200)
-                    self.assertIn("text/css", resp.headers.get("Content-Type", ""))
-                    css = resp.read().decode("utf-8")
-                    self.assertIn("--hi0-canvas:", css)
+                # Oversized Content-Length (> 2 MiB) MUST return 413 without reading body into memory
+                conn_big = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn_big.putrequest("POST", "/launch")
+                conn_big.putheader("X-Hi0-Launcher-Token", test_token)
+                conn_big.putheader("Content-Type", "application/json")
+                conn_big.putheader("Content-Length", str(guest_launcher.MAX_JSON_BODY_BYTES + 1))
+                conn_big.endheaders()
+                resp_big = conn_big.getresponse()
+                _ = resp_big.read()
+                self.assertEqual(resp_big.status, 413)
+                conn_big.close()
+
+                # Malformed / negative Content-Length MUST return 400
+                for bad_cl in ("not-a-number", "-12"):
+                    conn_bad = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn_bad.putrequest("POST", "/launch")
+                    conn_bad.putheader("X-Hi0-Launcher-Token", test_token)
+                    conn_bad.putheader("Content-Length", bad_cl)
+                    conn_bad.endheaders()
+                    resp_bad = conn_bad.getresponse()
+                    _ = resp_bad.read()
+                    self.assertEqual(resp_bad.status, 400, f"Expected 400 for Content-Length={bad_cl}")
+                    conn_bad.close()
         finally:
             server.shutdown()
             server.server_close()
 
-    def test_electron_desktop_app_auto_flag_injection_and_cdp_loopback_merge(self) -> None:
+    def test_electron_desktop_app_auto_flag_injection(self) -> None:
         merged = guest_launcher.merge_launch_args(
             [
                 "--ozone-platform=wayland",
                 "--enable-features=UseOzonePlatform",
                 "--enable-features=WaylandWindowDecorations,UseOzonePlatform",
-                "--remote-debugging-address=0.0.0.0",
-            ],
-            cdp_port=9230,
-            app_id="vscode",
+            ]
         )
         feature_flags = [a for a in merged if a.startswith("--enable-features=")]
         self.assertEqual(feature_flags, ["--enable-features=UseOzonePlatform,WaylandWindowDecorations"])
-        self.assertIn("--remote-debugging-port=9230", merged)
-        self.assertIn("--remote-debugging-address=127.0.0.1", merged)
-        self.assertNotIn("--remote-debugging-address=0.0.0.0", merged)
 
         # Dynamically discovered Electron .desktop app gets automatic pure-Wayland flags
         electron_dir = os.path.join(self.tmp.name, "opt-code")
@@ -776,7 +787,7 @@ Exec={plain_bin} --foo %U
         # Zero-custody password policy: browser password capture script & vault event queue must be absent
         self.assertFalse(hasattr(guest_launcher, "VAULT_CAPTURE_SCRIPT"))
         self.assertFalse(hasattr(guest_launcher, "pop_vault_events"))
-        self.assertFalse(hasattr(guest_launcher.CdpPipeClient, "_arm_target_vault"))
+        self.assertFalse(hasattr(guest_launcher, "CdpPipeClient"))
 
     def test_wsl2_dxg_gpu_acceleration_and_software_fallback(self) -> None:
         gpu_path = os.path.join(self.runtime_dir, "gpu.json")
@@ -1174,98 +1185,6 @@ Exec={plain_bin} --foo %U
         # Empty state list (e.g. minimal stubs) stays permissive
         self.assertIsNone(bridge._check_actionability([], "click"))
 
-    def test_cdp_pipe_call_batch_and_oversize_frame_recovery(self) -> None:
-        c2s_r, c2s_w = os.pipe()
-        s2c_r, s2c_w = os.pipe()
-        client = guest_launcher.CdpPipeClient(c2s_w, s2c_r)
-        received_chunks: list[bytes] = []
-
-        def fake_chromium() -> None:
-            try:
-                buf = bytearray()
-                while True:
-                    chunk = os.read(c2s_r, 65536)
-                    if not chunk:
-                        break
-                    received_chunks.append(chunk)
-                    buf.extend(chunk)
-                    while True:
-                        sep = buf.find(b"\x00")
-                        if sep == -1:
-                            break
-                        raw = bytes(buf[:sep])
-                        del buf[: sep + 1]
-                        if not raw:
-                            continue
-                        msg = json.loads(raw.decode("utf-8"))
-                        mid = msg["id"]
-                        method = msg["method"]
-                        if method == "Target.attachToTarget":
-                            reply = {"id": mid, "result": {"sessionId": "S-1"}}
-                        elif method == "Emulation.setEmulatedMedia":
-                            reply = {"id": mid, "result": {}}
-                        elif method == "Echo.test":
-                            reply = {"id": mid, "result": {"seq": msg.get("params", {}).get("seq")}}
-                        else:
-                            reply = {"id": mid, "result": {"ok": True}}
-                        os.write(s2c_w, (json.dumps(reply) + "\x00").encode("utf-8"))
-            except OSError:
-                pass
-            finally:
-                for fd in (c2s_r, s2c_w):
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-
-        server_thread = threading.Thread(target=fake_chromium, daemon=True)
-        server_thread.start()
-        try:
-            # Batch of 3 pipelined commands returns results in exact order
-            out = client.call_batch(
-                [
-                    ("Echo.test", {"seq": 1}),
-                    ("Echo.test", {"seq": 2}),
-                    ("Echo.test", {"seq": 3}),
-                ],
-                target_id="T-1",
-                timeout=5.0,
-            )
-            self.assertEqual(out["targetId"], "T-1")
-            self.assertEqual(out["results"], [{"seq": 1}, {"seq": 2}, {"seq": 3}])
-
-            # Reject oversized batch > MAX_CDP_BATCH_COMMANDS
-            with self.assertRaises(ValueError):
-                client.call_batch([("Echo.test", {"seq": i}) for i in range(guest_launcher.MAX_CDP_BATCH_COMMANDS + 1)], target_id="T-1")
-
-            # Oversize frame on pipe is safely discarded and subsequent valid RPC still succeeds
-            with mock.patch.object(guest_launcher, "MAX_CDP_FRAME_BYTES", 256):
-                os.write(s2c_w, b'{"method":"Noise.huge","data":"' + (b"x" * 512) + b'"}\x00')
-                ok_after = client.call("Echo.test", {"seq": 99}, target_id="T-1", timeout=5.0)
-                self.assertEqual(ok_after["result"], {"seq": 99})
-        finally:
-            client.close()
-            server_thread.join(timeout=2.0)
-
-    def test_cdp_ws_frame_limit_and_port_proxy_pool_cap(self) -> None:
-        # 1. Spoofed 64-bit WS frame length > MAX_CDP_FRAME_BYTES is rejected before allocation
-        ws = object.__new__(guest_launcher._SimpleCdpWebSocket)
-        ws.port = 9230
-        ws._closed = False
-        ws._sock = mock.Mock()
-        # FIN=1, opcode=1 (text), unmasked, len=127 + 8-byte length = 128 MiB
-        spoofed_header = bytes([0x81, 127]) + guest_launcher.struct.pack("!Q", 128 * 1024 * 1024)
-        ws._buf = bytearray(spoofed_header)
-        with self.assertRaises(ValueError):
-            ws.recv_text(timeout=1.0)
-        self.assertTrue(ws._closed)
-
-        # 2. CdpPortProxy bounds _conns at MAX_CDP_PORT_CONNS
-        proxy = guest_launcher.CdpPortProxy()
-        for i in range(guest_launcher.MAX_CDP_PORT_CONNS + 12):
-            proxy._get_or_create_conn_entry((9230, f"/devtools/page/tab-{i}"))
-        self.assertLessEqual(len(proxy._conns), guest_launcher.MAX_CDP_PORT_CONNS)
-
     def test_dpkg_status_mtime_cache_zero_fork(self) -> None:
         dpkg_status = os.path.join(self.tmp.name, "dpkg-status")
         with open(dpkg_status, "w", encoding="utf-8") as f:
@@ -1307,190 +1226,148 @@ Exec={plain_bin} --foo %U
             self.assertEqual(open_calls["count"], 2)
             run_mock.assert_not_called()
 
-    def test_launcher_token_enforcement_explicit_blocked_uids_and_fail_closed_loopback(self) -> None:
-        import http.client
+    def test_launcher_token_enforcement_fail_closed_and_dev_port_binds_and_ipv6_connect(self) -> None:
         import socket
+        import struct
 
-        # Unified guiuser model: no default shelluser UID 1001 block unless explicitly configured
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("HI0_BLOCKED_LOCAL_UIDS", None)
-            self.assertEqual(guest_launcher._resolve_blocked_local_uids(), set())
+        # Dual-UID helpers are permanently removed
+        self.assertFalse(hasattr(guest_launcher, "_resolve_blocked_local_uids"))
+        self.assertFalse(hasattr(guest_launcher, "_lookup_loopback_peer_uid"))
 
+        # 1. dev_ports reports accurate bind addresses (0.0.0.0, ::, 127.0.0.1, ::1, actual IPv4/IPv6, IPv4-mapped)
         proc_tcp = os.path.join(self.tmp.name, "proc-net-tcp")
         proc_tcp6 = os.path.join(self.tmp.name, "proc-net-tcp6")
         header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
 
         def ipv4_hex(ip_str: str, port_num: int) -> str:
-            word = guest_launcher.struct.unpack("=I", socket.inet_aton(ip_str))[0]
+            word = struct.unpack("=I", socket.inet_aton(ip_str))[0]
             return f"{word:08X}:{port_num:04X}"
 
         def ipv6_hex(ip_str: str, port_num: int) -> str:
-            words = guest_launcher.struct.unpack("=4I", socket.inet_pton(socket.AF_INET6, ip_str))
+            words = struct.unpack("=4I", socket.inet_pton(socket.AF_INET6, ip_str))
             return f"{words[0]:08X}{words[1]:08X}{words[2]:08X}{words[3]:08X}:{port_num:04X}"
 
         with open(proc_tcp, "w", encoding="utf-8") as f:
             f.write(header)
+            f.write(f"   0: {ipv4_hex('0.0.0.0', 3000)} 00000000:0000 0A 0:0 0:0 0 1000 0 10001\n")
+            f.write(f"   1: {ipv4_hex('127.0.0.1', 3001)} 00000000:0000 0A 0:0 0:0 0 1000 0 10002\n")
+            f.write(f"   2: {ipv4_hex('10.0.2.15', 3002)} 00000000:0000 0A 0:0 0:0 0 1000 0 10003\n")
         with open(proc_tcp6, "w", encoding="utf-8") as f:
             f.write(header)
+            f.write(f"   0: {ipv6_hex('::', 4000)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 10004\n")
+            f.write(f"   1: {ipv6_hex('::1', 4001)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 10005\n")
+            f.write(f"   2: {ipv6_hex('fe80::1', 4002)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 10006\n")
+            f.write(f"   3: {ipv6_hex('::ffff:192.168.64.2', 4003)} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 10007\n")
 
+        with mock.patch.object(guest_launcher, "PROC_NET_TCP_PATHS", (proc_tcp, proc_tcp6), create=True):
+            binds = {e["port"]: e["bind"] for e in guest_launcher._parse_proc_net_listen_inodes()}
+        self.assertEqual(
+            binds,
+            {
+                3000: "0.0.0.0",
+                3001: "127.0.0.1",
+                3002: "10.0.2.15",
+                4000: "::",
+                4001: "::1",
+                4002: "fe80::1",
+                4003: "192.168.64.2",
+            },
+        )
+
+        # 2. Token auth enforcement and fail-closed when HI0_LAUNCHER_TOKEN is unset
         server = ThreadingHTTPServer(("127.0.0.1", 0), guest_launcher.Handler)
         srv_port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            with mock.patch.object(guest_launcher, "PROC_NET_TCP_PATHS", (proc_tcp, proc_tcp6), create=True):
-                # 1. Explicit HI0_BLOCKED_LOCAL_UIDS blocks matching UID on GET, POST, and CONNECT
-                with mock.patch.dict(os.environ, {"HI0_BLOCKED_LOCAL_UIDS": "2022"}):
-                    for method, path, body in (
-                        ("GET", "/health", None),
-                        ("GET", "/clipboard", None),
-                        ("POST", "/launch", json.dumps({"app": "foot"})),
-                        ("CONNECT", "/dev/tunnel/3000", None),
-                    ):
-                        conn = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
-                        conn.connect()
-                        cli_ip, cli_port = conn.sock.getsockname()[:2]
-                        with open(proc_tcp, "w", encoding="utf-8") as f:
-                            f.write(header)
-                            f.write(
-                                f"   0: {ipv4_hex(cli_ip, cli_port)} {ipv4_hex('127.0.0.1', srv_port)} "
-                                f"01 00000000:00000000 00000000 00000000  2022        0 55555 1 0000000000000000\n"
+            with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": "super-secret-launcher-token"}):
+                with self.assertRaises(urllib.error.HTTPError) as ctx_no_tok:
+                    urllib.request.urlopen(f"http://127.0.0.1:{srv_port}/health", timeout=5)
+                self.assertEqual(ctx_no_tok.exception.code, 403)
+
+                bad_req = urllib.request.Request(
+                    f"http://127.0.0.1:{srv_port}/health",
+                    headers={"X-Hi0-Launcher-Token": "wrong-token"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_bad_tok:
+                    urllib.request.urlopen(bad_req, timeout=5)
+                self.assertEqual(ctx_bad_tok.exception.code, 403)
+
+                ok_req = urllib.request.Request(
+                    f"http://127.0.0.1:{srv_port}/health",
+                    headers={"X-Hi0-Launcher-Token": "super-secret-launcher-token"},
+                )
+                with urllib.request.urlopen(ok_req, timeout=5) as ok_resp:
+                    self.assertEqual(ok_resp.status, 200)
+
+            with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": ""}):
+                with self.assertRaises(urllib.error.HTTPError) as ctx_empty:
+                    urllib.request.urlopen(f"http://127.0.0.1:{srv_port}/health", timeout=5)
+                self.assertEqual(ctx_empty.exception.code, 403)
+
+            # 3. _connect_guest_loopback & do_CONNECT fall back from 127.0.0.1 to ::1 for IPv6-only dev servers
+            attempts: list[tuple[str, int]] = []
+            fake_v6_sock = mock.MagicMock()
+
+            def fake_create_conn(addr, timeout=None):
+                attempts.append(addr)
+                if addr[0] == "127.0.0.1":
+                    raise ConnectionRefusedError("IPv4 refused")
+                return fake_v6_sock
+
+            with mock.patch.object(guest_launcher.socket, "create_connection", side_effect=fake_create_conn):
+                got_sock = guest_launcher._connect_guest_loopback(5173)
+            self.assertIs(got_sock, fake_v6_sock)
+            self.assertEqual(attempts, [("127.0.0.1", 5173), ("::1", 5173)])
+
+            v6_srv: socket.socket | None = None
+            try:
+                v6_srv = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                v6_srv.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                v6_srv.bind(("::1", 0))
+                v6_srv.listen(2)
+            except OSError:
+                if v6_srv is not None:
+                    v6_srv.close()
+                v6_srv = None
+
+            if v6_srv is not None:
+                v6_port = v6_srv.getsockname()[1]
+
+                def echo_v6() -> None:
+                    try:
+                        conn, _ = v6_srv.accept()
+                        with conn:
+                            data = conn.recv(64)
+                            if data:
+                                conn.sendall(b"v6:" + data)
+                    except OSError:
+                        pass
+
+                t_v6 = threading.Thread(target=echo_v6, daemon=True)
+                t_v6.start()
+                try:
+                    with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": "v6-tok"}):
+                        with socket.create_connection(("127.0.0.1", srv_port), timeout=5) as cli:
+                            cli.sendall(
+                                f"CONNECT /dev/tunnel/{v6_port} HTTP/1.1\r\n"
+                                f"Host: 127.0.0.1:{srv_port}\r\n"
+                                "X-Hi0-Launcher-Token: v6-tok\r\n\r\n".encode("ascii")
                             )
-                        conn.request(method, path, body=body, headers={"Content-Type": "application/json"} if body else {})
-                        resp = conn.getresponse()
-                        _ = resp.read()
-                        self.assertEqual(resp.status, 403, f"Expected 403 for blocked UID {method} {path}")
-                        conn.close()
-
-                # 2. Loopback socket owned by guiuser (uid=1000) -> 200 OK when token is unset
-                conn_gui = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
-                conn_gui.connect()
-                cli_ip, cli_port = conn_gui.sock.getsockname()[:2]
-                with open(proc_tcp, "w", encoding="utf-8") as f:
-                    f.write(header)
-                    f.write(
-                        f"   0: {ipv4_hex(cli_ip, cli_port)} {ipv4_hex('127.0.0.1', srv_port)} "
-                        f"01 00000000:00000000 00000000 00000000  1000        0 55556 1 0000000000000000\n"
-                    )
-                conn_gui.request("GET", "/health")
-                resp_gui = conn_gui.getresponse()
-                _ = resp_gui.read()
-                self.assertEqual(resp_gui.status, 200)
-                conn_gui.close()
-
-                # 3. IPv6 ::1 + non-loopback container eth0 IP (172.17.0.2) lookup
-                with open(proc_tcp6, "w", encoding="utf-8") as f:
-                    f.write(header)
-                    f.write(
-                        f"   0: {ipv6_hex('::1', 54321)} {ipv6_hex('::1', srv_port)} "
-                        f"01 00000000:00000000 00000000 00000000  2022        0 55557 1 0000000000000000\n"
-                    )
-                self.assertEqual(
-                    guest_launcher._lookup_loopback_peer_uid("::1", 54321, "::1", srv_port),
-                    2022,
-                )
-                with open(proc_tcp, "w", encoding="utf-8") as f:
-                    f.write(header)
-                    f.write(
-                        f"   0: {ipv4_hex('172.17.0.2', 54322)} {ipv4_hex('172.17.0.2', srv_port)} "
-                        f"01 00000000:00000000 00000000 00000000  2022        0 55558 1 0000000000000000\n"
-                    )
-                self.assertEqual(
-                    guest_launcher._lookup_loopback_peer_uid("172.17.0.2", 54322, "172.17.0.2", srv_port),
-                    2022,
-                )
-                # External host peer not present in container /proc/net/tcp* resolves to None (never blocked)
-                self.assertIsNone(
-                    guest_launcher._lookup_loopback_peer_uid("172.17.0.1", 59999, "172.17.0.2", srv_port)
-                )
-                with mock.patch.dict(os.environ, {"HI0_BLOCKED_LOCAL_UIDS": "2022"}):
-                    fake_handler = object.__new__(guest_launcher.Handler)
-                    fake_handler.client_address = ("172.17.0.2", 54322)
-                    fake_handler.connection = mock.Mock()
-                    fake_handler.connection.getsockname.return_value = ("172.17.0.2", srv_port)
-                    fake_handler.headers = {}
-                    rejected_codes: list[int] = []
-                    fake_handler._send_json = lambda code, body: rejected_codes.append(code)  # type: ignore[assignment]
-                    self.assertFalse(fake_handler._authorize_request())
-                    self.assertEqual(rejected_codes, [403])
-
-                # 4. HI0_LAUNCHER_TOKEN enforcement when non-empty
-                with open(proc_tcp, "w", encoding="utf-8") as f:
-                    f.write(header)
-                with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": "super-secret-launcher-token"}):
-                    with self.assertRaises(urllib.error.HTTPError) as ctx_no_tok:
-                        urllib.request.urlopen(f"http://127.0.0.1:{srv_port}/health", timeout=5)
-                    self.assertEqual(ctx_no_tok.exception.code, 403)
-
-                    bad_req = urllib.request.Request(
-                        f"http://127.0.0.1:{srv_port}/health",
-                        headers={"X-Hi0-Launcher-Token": "wrong-token"},
-                    )
-                    with self.assertRaises(urllib.error.HTTPError) as ctx_bad_tok:
-                        urllib.request.urlopen(bad_req, timeout=5)
-                    self.assertEqual(ctx_bad_tok.exception.code, 403)
-
-                    ok_req = urllib.request.Request(
-                        f"http://127.0.0.1:{srv_port}/health",
-                        headers={"X-Hi0-Launcher-Token": "super-secret-launcher-token"},
-                    )
-                    with urllib.request.urlopen(ok_req, timeout=5) as ok_resp:
-                        self.assertEqual(ok_resp.status, 200)
-
-                    # Verified guiuser (uid=1000) on loopback without token can load read-only /sdk/hi0-app.css,
-                    # but MUST be rejected (403) on control routes (/health, /launch, /clipboard)
-                    conn_gui_asset = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
-                    conn_gui_asset.connect()
-                    cli_ip, cli_port = conn_gui_asset.sock.getsockname()[:2]
-                    with open(proc_tcp, "w", encoding="utf-8") as f:
-                        f.write(header)
-                        f.write(
-                            f"   0: {ipv4_hex(cli_ip, cli_port)} {ipv4_hex('127.0.0.1', srv_port)} "
-                            f"01 00000000:00000000 00:00000000 00000000  1000        0 55560 1 0000000000000000\n"
-                        )
-                    conn_gui_asset.request("GET", "/sdk/hi0-app.css")
-                    resp_asset = conn_gui_asset.getresponse()
-                    _ = resp_asset.read()
-                    self.assertEqual(resp_asset.status, 200)
-                    conn_gui_asset.close()
-
-                    conn_gui_ctrl = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
-                    conn_gui_ctrl.connect()
-                    cli_ip, cli_port = conn_gui_ctrl.sock.getsockname()[:2]
-                    with open(proc_tcp, "w", encoding="utf-8") as f:
-                        f.write(header)
-                        f.write(
-                            f"   0: {ipv4_hex(cli_ip, cli_port)} {ipv4_hex('127.0.0.1', srv_port)} "
-                            f"01 00000000:00000000 00:00000000 00000000  1000        0 55561 1 0000000000000000\n"
-                        )
-                    conn_gui_ctrl.request("GET", "/clipboard")
-                    resp_ctrl = conn_gui_ctrl.getresponse()
-                    _ = resp_ctrl.read()
-                    self.assertEqual(resp_ctrl.status, 403)
-                    conn_gui_ctrl.close()
-
-                # 5. Fail closed on loopback when HI0_LAUNCHER_TOKEN is unset and peer_uid is None or 0 (TCP_TIME_WAIT)
-                with open(proc_tcp, "w", encoding="utf-8") as f:
-                    f.write(header)
-                with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": ""}):
-                    with self.assertRaises(urllib.error.HTTPError) as ctx_none_uid:
-                        urllib.request.urlopen(f"http://127.0.0.1:{srv_port}/health", timeout=5)
-                    self.assertEqual(ctx_none_uid.exception.code, 403)
-
-                    conn_tw = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
-                    conn_tw.connect()
-                    cli_ip, cli_port = conn_tw.sock.getsockname()[:2]
-                    with open(proc_tcp, "w", encoding="utf-8") as f:
-                        f.write(header)
-                        f.write(
-                            f"   0: {ipv4_hex(cli_ip, cli_port)} {ipv4_hex('127.0.0.1', srv_port)} "
-                            f"06 00000000:00000000 00:00000000 00000000  0           0 55562 1 0000000000000000\n"
-                        )
-                    conn_tw.request("GET", "/health")
-                    resp_tw = conn_tw.getresponse()
-                    _ = resp_tw.read()
-                    self.assertEqual(resp_tw.status, 403, "TCP_TIME_WAIT / uid=0 on loopback without token MUST fail closed")
-                    conn_tw.close()
+                            resp_head = b""
+                            while b"\r\n\r\n" not in resp_head:
+                                chunk = cli.recv(256)
+                                if not chunk:
+                                    break
+                                resp_head += chunk
+                            self.assertIn(b"200 Connection Established", resp_head)
+                            cli.sendall(b"ping")
+                            cli.shutdown(socket.SHUT_WR)
+                            echoed = cli.recv(64)
+                            self.assertEqual(echoed, b"v6:ping")
+                finally:
+                    v6_srv.close()
+                    t_v6.join(timeout=2.0)
         finally:
             server.shutdown()
             server.server_close()
@@ -1724,17 +1601,19 @@ Exec={plain_bin} --foo %U
             server.shutdown()
             server.server_close()
 
-    def test_hi0_guest_subsystems_exported_and_browser_tabs_removed(self) -> None:
+    def test_hi0_guest_subsystems_exported_and_dead_modules_removed(self) -> None:
         self.assertFalse(hasattr(guest_launcher, "is_installed"))
         self.assertFalse(hasattr(guest_launcher, "list_browser_tabs"))
+        self.assertFalse(hasattr(guest_launcher, "CDP_CLIENT"))
+        self.assertFalse(hasattr(guest_launcher, "ALLOCATED_CDP_PORTS"))
         import hi0_guest
-        from hi0_guest import atspi_bridge, cdp_bridge, dev_ports, theme_sync
-        self.assertIs(guest_launcher.CdpPipeClient, cdp_bridge.CdpPipeClient)
+        from hi0_guest import atspi_bridge, dev_ports, theme_sync
         self.assertIs(guest_launcher.AtspiBridge, atspi_bridge.AtspiBridge)
         self.assertIs(guest_launcher.apply_theme, theme_sync.apply_theme)
         self.assertIs(guest_launcher.discover_dev_ports, dev_ports.discover_dev_ports)
         self.assertFalse(hasattr(hi0_guest, "browser_tabs"))
-        self.assertFalse(hasattr(hi0_guest, "list_browser_tabs"))
+        self.assertFalse(hasattr(hi0_guest, "cdp_bridge"))
+        self.assertFalse(hasattr(hi0_guest, "CdpPipeClient"))
 
     @staticmethod
     def _make_atspi_stubs():
@@ -2044,6 +1923,72 @@ Exec={plain_bin} --foo %U
         res_ok = bridge.act([0, 0, 0], "click", expected_role="push button", expected_name="Delete All")
         self.assertTrue(res_ok["ok"])
         self.assertEqual(invoked, ["click", "click"])
+
+    def test_atspi_input_roles_empty_live_name_mismatch_and_hung_dbus_timeout(self) -> None:
+        import time as _time
+
+        FakeAcc, make_atspi = self._make_atspi_stubs()
+        invoked: list[str] = []
+
+        # Text/input roles MUST enforce expected_name and refuse empty live_name bypass
+        entry_named = FakeAcc("entry", "Email", bounds=(20, 20, 200, 30), actions=["click"])
+        entry_unnamed = FakeAcc("text", "", bounds=(20, 60, 200, 30), actions=["click"])
+        pwd_box = FakeAcc("password text", "API Token", bounds=(20, 100, 200, 30), actions=["click"])
+        search_box = FakeAcc("search box", "Filter", bounds=(20, 140, 200, 30), actions=["click"])
+        doc_text = FakeAcc("document text", "Editor", bounds=(20, 180, 200, 30), actions=["click"])
+        tbl_cell = FakeAcc("table cell", "Cell B2", bounds=(20, 220, 120, 24), actions=["click"])
+        win = FakeAcc(
+            "frame",
+            "Form",
+            bounds=(0, 0, 400, 400),
+            children=[entry_named, entry_unnamed, pwd_box, search_box, doc_text, tbl_cell],
+        )
+        app = FakeAcc("application", "demo-app", children=[win])
+        desktop = FakeAcc("desktop frame", "main", children=[app])
+
+        bridge = guest_launcher.AtspiBridge()
+        bridge._atspi = make_atspi(desktop, invoked=invoked)
+
+        # Wrong expected_name on each text/input role must be refused with ELEMENT_MISMATCH
+        for idx, role_name in ((0, "entry"), (2, "password text"), (3, "search box"), (4, "document text"), (5, "table cell")):
+            res_bad = bridge.act([0, 0, idx], "click", expected_role=role_name, expected_name="Wrong Label")
+            self.assertFalse(res_bad["ok"], f"Expected mismatch on role {role_name}")
+            self.assertEqual(res_bad.get("errorCode"), "ELEMENT_MISMATCH")
+
+        # Empty live_name MUST NOT bypass expected_name check!
+        res_empty_live = bridge.act([0, 0, 1], "click", expected_role="text", expected_name="Search")
+        self.assertFalse(res_empty_live["ok"])
+        self.assertEqual(res_empty_live.get("errorCode"), "ELEMENT_MISMATCH")
+        self.assertEqual(res_empty_live.get("actualName"), "")
+        self.assertEqual(invoked, [])
+
+        # Bounded timeout guard against hung/slow D-Bus app in observe() and lock contention
+        slow_nodes = [
+            FakeAcc(
+                "push button",
+                f"Btn {i}",
+                bounds=(10, 10 + i * 20, 80, 18),
+                actions=["click"],
+                on_text_read=lambda _n: _time.sleep(0.03),
+            )
+            for i in range(15)
+        ]
+        slow_win = FakeAcc("frame", "Hung App", bounds=(0, 0, 400, 400), children=slow_nodes)
+        slow_app = FakeAcc("application", "hung-app", children=[slow_win])
+        slow_desktop = FakeAcc("desktop frame", "main", children=[slow_app])
+        bridge._atspi = make_atspi(slow_desktop)
+        obs_timeout = bridge.observe(app_filter="hung-app", timeout_sec=0.08)
+        self.assertTrue(obs_timeout["truncated"])
+        self.assertIn("timeout", obs_timeout["truncatedReasons"])
+        self.assertLess(len(obs_timeout["nodes"]), 15)
+
+        # Lock held by a hung D-Bus thread fails cleanly with TimeoutError instead of deadlocking forever
+        bridge._lock.acquire()
+        try:
+            with self.assertRaises(TimeoutError):
+                bridge.list_apps(timeout_sec=0.06)
+        finally:
+            bridge._lock.release()
 
 
 if __name__ == "__main__":

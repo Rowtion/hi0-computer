@@ -1,13 +1,13 @@
 /**
- * Hub Session Auth & MCP Sidebar Viewer Token plumbing (D2).
+ * Hub Session Auth & MCP Sidebar Viewer Token plumbing.
  *
  * - Normal desktop/browser console sessions authenticate automatically via the
  *   `HttpOnly; SameSite=Strict` `hi0_session` cookie established on startup.
  * - Embedded MCP side-pane sessions (`/embed-desktop?embed=1&mcp=1&token=...`)
  *   capture `?token=` into memory once before URL sanitization, attach
- *   `X-Hi0-Viewer-Token` on same-origin `/api/*` fetches, and append
- *   `viewerToken=` on WebSocket and authenticated media URLs so cross-site
- *   iframe cookie blocking never breaks the sidebar.
+ *   `X-Hi0-Viewer-Token` explicitly via `hubFetch()` on same-origin `/api/*`
+ *   requests, and append `viewerToken=` on WebSocket and authenticated media URLs
+ *   so cross-site iframe cookie blocking never breaks the sidebar.
  */
 
 export function extractViewerTokenFromSearch(search: string): string | null {
@@ -56,7 +56,13 @@ export function isSameOriginApiRequest(
 
 let cachedViewerToken: string | null =
   typeof window !== 'undefined' ? extractViewerTokenFromSearch(window.location.search) : null;
-let fetchPatched = false;
+
+export function initHubAuth(): void {
+  if (typeof window === 'undefined') return;
+  if (!cachedViewerToken) {
+    cachedViewerToken = extractViewerTokenFromSearch(window.location.search);
+  }
+}
 
 export function getMcpViewerToken(): string | null {
   return cachedViewerToken;
@@ -70,25 +76,26 @@ export function appendViewerTokenToUrl(url: string): string {
   return appendViewerToken(url, cachedViewerToken);
 }
 
-export function installHubAuthFetchInterceptor(): void {
-  if (typeof window === 'undefined' || fetchPatched) return;
-  if (!cachedViewerToken) {
-    cachedViewerToken = extractViewerTokenFromSearch(window.location.search);
+/**
+ * Explicit Hub API fetch helper — attaches `X-Hi0-Viewer-Token` on same-origin
+ * `/api/*` requests when running inside an authenticated MCP side-pane iframe,
+ * without monkey-patching global `window.fetch`.
+ */
+export function hubFetch(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<Response> {
+  const token = cachedViewerToken;
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1';
+  if (!token || !isSameOriginApiRequest(input, origin)) {
+    return fetchImpl(input, init);
   }
-  if (!cachedViewerToken || typeof window.fetch !== 'function') return;
-  fetchPatched = true;
-  const nativeFetch = window.fetch.bind(window);
-  window.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const token = cachedViewerToken;
-    if (!token || !isSameOriginApiRequest(input, window.location.origin)) {
-      return nativeFetch(input, init);
-    }
-    const headers = new Headers(
-      init?.headers ?? (input instanceof Request ? input.headers : undefined),
-    );
-    if (!headers.has('X-Hi0-Viewer-Token')) {
-      headers.set('X-Hi0-Viewer-Token', token);
-    }
-    return nativeFetch(input, { ...init, headers });
-  };
+  const headers = new Headers(
+    init?.headers ?? (typeof Request !== 'undefined' && input instanceof Request ? input.headers : undefined),
+  );
+  if (!headers.has('X-Hi0-Viewer-Token')) {
+    headers.set('X-Hi0-Viewer-Token', token);
+  }
+  return fetchImpl(input, { ...init, headers });
 }

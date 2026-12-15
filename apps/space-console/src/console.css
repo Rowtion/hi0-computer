@@ -186,58 +186,6 @@
   );
 }
 
-/* Subtle bottom-left photographer attribution (under windows, above wallpaper, clear of bottom-right FAB) */
-.hi0-wallpaper-credit {
-  position: fixed;
-  left: 18px;
-  right: auto;
-  bottom: 12px;
-  z-index: 1;
-  display: inline-flex;
-  align-items: center;
-  min-height: 24px;
-  max-width: 240px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 3px 8px;
-  border-radius: 6px;
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: 0.01em;
-  line-height: 1.4;
-  text-decoration: none;
-  color: rgb(255 255 255 / 0.56);
-  text-shadow: 0 1px 3px rgb(0 0 0 / 0.48);
-  transition: color 160ms ease, opacity 160ms ease, background-color 160ms ease;
-  user-select: none;
-}
-
-.hi0-wallpaper-credit:hover,
-.hi0-wallpaper-credit:focus-visible {
-  color: rgb(255 255 255 / 0.94);
-  background-color: rgb(0 0 0 / 0.24);
-  text-decoration: underline;
-  text-underline-offset: 2px;
-  outline: none;
-}
-
-:root[data-wallpaper-credit-tone='light'] .hi0-wallpaper-credit {
-  color: rgb(24 27 34 / 0.52);
-  text-shadow: 0 1px 3px rgb(255 255 255 / 0.52);
-}
-
-:root[data-wallpaper-credit-tone='light'] .hi0-wallpaper-credit:hover,
-:root[data-wallpaper-credit-tone='light'] .hi0-wallpaper-credit:focus-visible {
-  color: rgb(24 27 34 / 0.92);
-  background-color: rgb(255 255 255 / 0.36);
-}
-
-.hi0-desktop-root[data-fullscreen='true'] .hi0-wallpaper-credit {
-  opacity: 0;
-  pointer-events: none;
-}
-
 .hi0-live-stage {
   position: absolute;
   inset: 0;

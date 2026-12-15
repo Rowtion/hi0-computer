@@ -3,7 +3,7 @@ import type { WindowEntry } from 'wland/client';
 import type { BrowserTabItem } from './Hi0BrowserWindow';
 import type { LiveActivityHighlight } from '../types/activity';
 import { useI18n } from '../i18n';
-import { appendViewerTokenToUrl } from '../lib/hub-auth';
+import { appendViewerTokenToUrl, hubFetch } from '../lib/hub-auth';
 
 export const HOST_BROWSER_FRAME_MAGIC = 0x48; // 'H'
 export const HOST_BROWSER_FRAME_FORMAT_JPEG = 0x01;
@@ -22,7 +22,6 @@ export type BrowserBackendKind = 'host-cdp';
 export type HostBrowserActiveSurface = 'host-browser' | 'wayland' | null;
 export type HostBrowserUnavailableReason =
   | 'no_host_browser'
-  | 'demo_mode'
   | 'disabled'
   | 'launch_failed';
 
@@ -824,9 +823,17 @@ export function buildHostBrowserWsUrl(
   protocol: string,
   host: string,
   clientId?: string,
+  options?: { stateOnly?: boolean },
 ): string {
   const wsProto = protocol === 'https:' || protocol === 'wss:' ? 'wss' : 'ws';
-  const query = clientId ? `?clientId=${encodeURIComponent(clientId)}` : '';
+  const params: string[] = [];
+  if (clientId) {
+    params.push(`clientId=${encodeURIComponent(clientId)}`);
+  }
+  if (options?.stateOnly) {
+    params.push('stateOnly=1');
+  }
+  const query = params.length > 0 ? `?${params.join('&')}` : '';
   return appendViewerTokenToUrl(`${wsProto}://${host}/ws/host-browser${query}`);
 }
 
@@ -974,7 +981,7 @@ export function resolveHostBrowserPointerHighlight(opts: {
 }
 
 export interface UseHostBrowserControllerOptions {
-  isAgentControl: boolean;
+  clientId?: string;
   hasVisibleBrowserWindow: boolean;
   isClosingAll: () => boolean;
   onClearClosingState: () => void;
@@ -989,7 +996,6 @@ export interface UseHostBrowserControllerOptions {
     meta: { changed: boolean; source: 'status' | 'ws' },
   ) => void;
   onRefreshTabs: () => Promise<void>;
-  watchKey: string;
 }
 
 export function useHostBrowserController(opts: UseHostBrowserControllerOptions) {
@@ -1044,7 +1050,7 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
   const refreshStatusRef = useRef<() => Promise<boolean>>(async () => false);
   refreshStatusRef.current = async () => {
     try {
-      const res = await fetch('/api/browser/status', { cache: 'no-store' });
+      const res = await hubFetch('/api/browser/status', { cache: 'no-store' });
       if (!res.ok) return false;
       const data = (await res.json()) as Partial<HostBrowserStatusResponse>;
       if (!data.ok) return false;
@@ -1079,39 +1085,155 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
     }
   };
 
+  const handleStateChangeRef = useRef<(state: HostBrowserStateMessage) => void>(() => {});
+
   useEffect(() => {
     void refreshStatusRef.current();
-    const retry = window.setTimeout(() => void refreshStatusRef.current(), 1500);
+    const retry = window.setTimeout(() => {
+      if (!isHostBrowserModeRef.current) {
+        void refreshStatusRef.current();
+      }
+    }, 1500);
     return () => window.clearTimeout(retry);
   }, []);
 
+  // When the Host Browser window is hidden/minimized (or has no tabs open yet),
+  // maintain a lightweight stateOnly=1 WebSocket instead of polling /api/browser/status.
   useEffect(() => {
     if (!isHostBrowserMode || opts.hasVisibleBrowserWindow) return;
-    void refreshStatusRef.current();
-    const timer = window.setInterval(
-      () => {
-        if (document.visibilityState === 'visible') {
-          void refreshStatusRef.current();
+    if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+
+    let disposed = false;
+    let sleeping =
+      typeof document !== 'undefined' && shouldSleepHostBrowserStream(document.visibilityState);
+    let activeSocket: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let hiddenSleepTimer: number | null = null;
+    let attempt = 0;
+
+    const closeSocketQuietly = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (activeSocket) {
+        activeSocket.onopen = null;
+        activeSocket.onmessage = null;
+        activeSocket.onerror = null;
+        activeSocket.onclose = null;
+        try {
+          activeSocket.close();
+        } catch {
+          // Ignore
         }
-      },
-      opts.isAgentControl ? 200 : 1000,
-    );
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') {
-        void refreshStatusRef.current();
+        activeSocket = null;
       }
     };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisible);
-    };
-  }, [isHostBrowserMode, opts.hasVisibleBrowserWindow, opts.isAgentControl]);
 
-  useEffect(() => {
-    if (!isHostBrowserMode) return;
-    void refreshStatusRef.current();
-  }, [isHostBrowserMode, opts.watchKey]);
+    const scheduleReconnect = () => {
+      if (disposed || sleeping || reconnectTimer !== null) return;
+      const delay = computeReconnectDelayMs(attempt);
+      attempt += 1;
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        if (!disposed) connect();
+      }, delay);
+    };
+
+    const connect = () => {
+      if (disposed || sleeping) return;
+      const wsUrl = buildHostBrowserWsUrl(
+        window.location.protocol,
+        window.location.host,
+        opts.clientId,
+        { stateOnly: true },
+      );
+      let sock: WebSocket;
+      try {
+        sock = new WebSocket(wsUrl);
+      } catch {
+        scheduleReconnect();
+        return;
+      }
+      activeSocket = sock;
+      sock.onopen = () => {
+        if (disposed || activeSocket !== sock) return;
+        attempt = 0;
+      };
+      sock.onmessage = (ev: MessageEvent) => {
+        if (disposed || activeSocket !== sock || typeof ev.data !== 'string') return;
+        try {
+          const parsed = JSON.parse(ev.data) as Record<string, unknown>;
+          if (parsed.type === 'state' && parsed.backend === 'host-cdp') {
+            handleStateChangeRef.current(parsed as unknown as HostBrowserStateMessage);
+          }
+        } catch {
+          // Ignore malformed JSON control frame
+        }
+      };
+      sock.onerror = () => {
+        try {
+          sock.close();
+        } catch {
+          // Ignore
+        }
+      };
+      sock.onclose = () => {
+        if (activeSocket === sock) {
+          activeSocket = null;
+        }
+        if (!disposed) {
+          scheduleReconnect();
+        }
+      };
+    };
+
+    const onVisibilityOrOnline = () => {
+      if (disposed) return;
+      if (shouldSleepHostBrowserStream(document.visibilityState)) {
+        if (hiddenSleepTimer === null && !sleeping) {
+          hiddenSleepTimer = window.setTimeout(() => {
+            hiddenSleepTimer = null;
+            if (!disposed && shouldSleepHostBrowserStream(document.visibilityState)) {
+              sleeping = true;
+              closeSocketQuietly();
+            }
+          }, HOST_BROWSER_HIDDEN_SLEEP_MS);
+        }
+        return;
+      }
+      if (hiddenSleepTimer !== null) {
+        window.clearTimeout(hiddenSleepTimer);
+        hiddenSleepTimer = null;
+      }
+      if (sleeping || !activeSocket || activeSocket.readyState === WebSocket.CLOSED) {
+        sleeping = false;
+        if (reconnectTimer !== null) {
+          window.clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        attempt = 0;
+        connect();
+      }
+    };
+
+    if (!sleeping) {
+      connect();
+    }
+    window.addEventListener('online', onVisibilityOrOnline);
+    document.addEventListener('visibilitychange', onVisibilityOrOnline);
+
+    return () => {
+      disposed = true;
+      window.removeEventListener('online', onVisibilityOrOnline);
+      document.removeEventListener('visibilitychange', onVisibilityOrOnline);
+      if (hiddenSleepTimer !== null) {
+        window.clearTimeout(hiddenSleepTimer);
+        hiddenSleepTimer = null;
+      }
+      closeSocketQuietly();
+    };
+  }, [isHostBrowserMode, opts.hasVisibleBrowserWindow, opts.clientId]);
 
   useEffect(() => {
     return () => {
@@ -1146,6 +1268,7 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
     cur.onTabsSynced(reconciled.tabs, reconciled.activeTabId, !hadTabs && reconciled.tabs.length > 0);
     applyActiveSurface(state.activeSurface, 'ws');
   };
+  handleStateChangeRef.current = handleStateChange;
 
   const handleAgentCursor = (msg: HostBrowserCursorMessage) => {
     setCursor(msg);

@@ -20,7 +20,6 @@ import {
   safeReadSharedFile,
   safeWriteSharedFile,
 } from '../src/space-config.ts';
-import { extractSpaceArchive, isProtectedSpacePath } from '../src/space-fs.ts';
 import { resolveAllowedShellCwd } from '../src/vm-driver.ts';
 
 const HERE_DIR = dirname(fileURLToPath(import.meta.url));
@@ -477,7 +476,7 @@ test('P0-4 & P1-4: HostFsRelay blocks 2-hop lexical-cancellation symlinks, rejec
   }
 });
 
-test('P0-4 & P1-4: NFC path normalization, expanded isSensitiveHostRoot, safeReadSharedFile/safeWriteSharedFile, case-insensitive isProtectedSpacePath, and FAT-zip extractSpaceArchive guard', async () => {
+test('P0-4 & P1-4: NFC path normalization, expanded isSensitiveHostRoot, and safeReadSharedFile/safeWriteSharedFile symlink guards', async () => {
   // 1. NFC normalization in normalizeComparablePath & isPathEqualOrInside
   const nfd = '/home/alice/Caf\u0065\u0301/notes';
   const nfc = '/home/alice/Caf\u00e9';
@@ -530,73 +529,6 @@ test('P0-4 & P1-4: NFC path normalization, expanded isSensitiveHostRoot, safeRea
     mkdirSync(outsideDir, { recursive: true });
     symlinkSync(outsideDir, join(sharedRoot, 'linked-dir'));
     assert.throws(() => safeWriteSharedFile(sharedRoot, 'linked-dir/a.txt', 'PWN'), /symlink|EACCES/i);
-
-    // 4. Case-insensitive isProtectedSpacePath
-    assert.equal(isProtectedSpacePath('.HI0'), true);
-    assert.equal(isProtectedSpacePath('.Hi0/settings.json'), true);
-    assert.equal(isProtectedSpacePath('INPUT'), true);
-    assert.equal(isProtectedSpacePath('Out'), true);
-    assert.equal(isProtectedSpacePath('PROJECTS/my-repo'), true);
-    assert.equal(isProtectedSpacePath('HOST/my-repo'), true);
-    assert.equal(isProtectedSpacePath('out/report.pdf'), false);
-
-    // 5. extractSpaceArchive rejects symlink archive AND catches 7-char MS-DOS/FAT zip symlink/size metadata
-    const spaceDir = join(tmp, 'space');
-    mkdirSync(join(spaceDir, 'downloads'), { recursive: true });
-
-    // Create a Python zipfile with MS-DOS create_system=0 (7-char mode `-rw-a--` in `unzip -Zl`)
-    // AND test symlink archive rejection
-    const realZip = join(spaceDir, 'downloads', 'ok.zip');
-    execFileSync('python3', [
-      '-c',
-      `import zipfile
-with zipfile.ZipFile(${JSON.stringify(realZip)}, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-    zi = zipfile.ZipInfo("hello.txt")
-    zi.create_system = 0  # FAT / MS-DOS 7-char attributes in unzip -Zl
-    zf.writestr(zi, b"hello world")
-`,
-    ]);
-    const extracted = await extractSpaceArchive(spaceDir, 'downloads/ok.zip');
-    assert.equal(extracted.entryCount, 1);
-    assert.equal(readFileSync(join(spaceDir, extracted.extractedPath, 'hello.txt'), 'utf8'), 'hello world');
-
-    // Symlinked archive inside space MUST be rejected before extraction
-    const outsideZip = join(tmp, 'outside.zip');
-    writeFileSync(outsideZip, readFileSync(realZip));
-    symlinkSync(outsideZip, join(spaceDir, 'downloads', 'sym.zip'));
-    await assert.rejects(() => extractSpaceArchive(spaceDir, 'downloads/sym.zip'));
-
-    // MS-DOS/FAT create_system=0 + external_attr=0x20 (7-char `-rw-a--` mode in `unzip -Zl`) zip-bomb (>512 MB uncompressed)
-    // AND Unix zip symlink MUST both be rejected pre-extraction!
-    if (process.platform !== 'win32') {
-      const fatBombZip = join(spaceDir, 'downloads', 'fat-bomb.zip');
-      execFileSync('python3', [
-        '-c',
-        `import zipfile
-chunk = b"\\x00" * (32 * 1024 * 1024)
-with zipfile.ZipFile(${JSON.stringify(fatBombZip)}, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
-    for i in range(17):  # 17 * 32 MiB = 544 MiB > 512 MiB cap
-        zi = zipfile.ZipInfo(f"part_{i}.bin")
-        zi.create_system = 0
-        zi.external_attr = 0x20  # 7-char "-rw-a--" FAT attribute in unzip -Zl!
-        zf.writestr(zi, chunk, compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
-`,
-      ]);
-      await assert.rejects(() => extractSpaceArchive(spaceDir, 'downloads/fat-bomb.zip'), /512 MB/);
-
-      const unixSymZip = join(spaceDir, 'downloads', 'unix-sym.zip');
-      execFileSync('python3', [
-        '-c',
-        `import zipfile
-with zipfile.ZipFile(${JSON.stringify(unixSymZip)}, "w") as zf:
-    zi = zipfile.ZipInfo("evil_link")
-    zi.create_system = 3
-    zi.external_attr = (0o120777 << 16)
-    zf.writestr(zi, b"/etc/passwd")
-`,
-      ]);
-      await assert.rejects(() => extractSpaceArchive(spaceDir, 'downloads/unix-sym.zip'), /符号链接/);
-    }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

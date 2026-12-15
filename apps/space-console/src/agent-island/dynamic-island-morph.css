@@ -56,7 +56,7 @@
   will-change: transform;
   transition: background-color 240ms ease, box-shadow 260ms ease, color 220ms ease;
 
-  /* Scope dark-obsidian Abyss v2.2 tokens (WCAG AA >= 4.5:1) so ActivityHierarchyPanel & Outputs inside look crisp in both Light & Dark OS themes */
+  /* Scope dark-obsidian Abyss v2.2 tokens (WCAG AA >= 4.5:1) so ActivityTimeline & Outputs inside look crisp in both Light & Dark OS themes */
   --hi0-card: #0b0e13;
   --hi0-overlay: #11161d;
   --hi0-sunken: rgba(255, 255, 255, 0.06);

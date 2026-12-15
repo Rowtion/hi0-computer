@@ -5,9 +5,9 @@
  * Verifies:
  *   1. All foreground/background pairs in tokens.json meet WCAG AA (>= 4.5:1 for text, >= 7.0:1 for terminal)
  *      and typography locales converge strictly to zh-Hans & en.
- *   2. Generated runtime targets (Console, GTK4, GTK3, Qt, Foot, WebApp SDK) exist and match build-tokens.mjs byte-for-byte.
+ *   2. Generated runtime targets (space-console CSS tokens & Foot light/dark configs) exist and match build-tokens.mjs byte-for-byte.
  *   3. First-party icons in AppIcon.tsx follow borderless Switch 2 sculpted grammar (no Hi0IconPlate base plate).
- *   4. Built-in Canvas loads /sdk/hi0-app.css AFTER fallback tokens, and Foot configs remain Foot 1.21-safe.
+ *   4. Foot light/dark configs remain Foot 1.21-safe.
  *   5. Cloud & Abyss v2.2 MUST rules: zero `backdrop-filter: blur(...)` (`glassBlur: 0px`), zero `Sparkles` / literal `✨`.
  *   6. Bilingual i18n MUST rules: strictly `zh-Hans` & `en` locale directories with 1:1 namespace key parity.
  */
@@ -55,7 +55,7 @@ function walkFiles(dir, exts, out = []) {
 }
 
 const PLURAL_SUFFIX_RE = /_(zero|one|two|few|many|other)$/;
-const LOCALE_NAMESPACES = ['core', 'desktop', 'settings', 'chat', 'apps'];
+const LOCALE_NAMESPACES = ['core', 'desktop', 'settings', 'apps'];
 
 export function runDesignSystemChecks(opts = {}) {
   const pkgRoot = opts.pkgRoot ?? defaultPkgRoot;
@@ -104,7 +104,7 @@ export function runDesignSystemChecks(opts = {}) {
     }
   }
 
-  // 2. Verify all generated artifacts exist and match build-tokens.mjs byte-for-byte (ZERO BYTE DRIFT)
+  // 2. Verify generated artifacts exist and match build-tokens.mjs byte-for-byte (ZERO BYTE DRIFT)
   const expectedOutputs = Object.keys(expectedTargets);
   for (const [rel, expectedContent] of Object.entries(expectedTargets)) {
     const full = resolve(repoRoot, rel);
@@ -129,7 +129,7 @@ export function runDesignSystemChecks(opts = {}) {
     }
   }
 
-  // 4. Verify WebApp SDK & Console generated tokens match tokens.json control heights and required selectors
+  // 4. Verify Console generated tokens match tokens.json control heights
   const consoleTokensPath = resolve(repoRoot, 'apps/space-console/src/styles/generated-tokens.css');
   if (existsSync(consoleTokensPath)) {
     const consoleCss = readFileSync(consoleTokensPath, 'utf8');
@@ -143,29 +143,8 @@ export function runDesignSystemChecks(opts = {}) {
     }
   }
 
-  const sdkCssPath = resolve(repoRoot, 'container/configs/hi0-app.css');
-  if (existsSync(sdkCssPath)) {
-    const sdkCss = readFileSync(sdkCssPath, 'utf8');
-    for (const needle of [
-      ':root[data-theme="dark"]',
-      ':root[data-theme="light"]',
-      '--hi0-rim:',
-      '--hi0-radius-xl:',
-      `--hi0-control-h-sm: ${tokens.control?.height?.sm || '28px'};`,
-      `--hi0-control-h-md: ${tokens.control?.height?.md || '32px'};`,
-      `--hi0-control-h-lg: ${tokens.control?.height?.lg || '36px'};`,
-      '.hi0-btn',
-      '.hi0-badge',
-      '.hi0-alert',
-    ]) {
-      if (!sdkCss.includes(needle)) {
-        failures.push(`[WEBAPP SDK] container/configs/hi0-app.css missing required token/selector: ${needle}`);
-      }
-    }
-  }
-
-  // 5. Verify Foot configs remain Debian Trixie Foot 1.21.0 compatible ([colors] only; no [colors2] crash)
-  for (const rel of ['container/configs/foot-light.ini', 'container/configs/foot-dark.ini', 'container/configs/foot.ini']) {
+  // 5. Verify Foot light/dark configs remain Debian Trixie Foot 1.21.0 compatible ([colors] only; no [colors2] crash)
+  for (const rel of ['container/configs/foot-light.ini', 'container/configs/foot-dark.ini']) {
     const full = resolve(repoRoot, rel);
     if (existsSync(full)) {
       const ini = readFileSync(full, 'utf8');
@@ -180,7 +159,7 @@ export function runDesignSystemChecks(opts = {}) {
     }
   }
 
-  // 7. Verify Hi0 Official UI Primitives entry boundary, zero business coupling, no Sparkles / ✨ cliché, and HIG 2.0 CSS hygiene
+  // 6. Verify Hi0 Official UI Primitives entry boundary, zero business coupling, no Sparkles / ✨ cliché, and HIG 2.0 CSS hygiene
   const consoleSrcRoot = resolve(repoRoot, 'apps/space-console/src');
   const uiEntryPath = resolve(consoleSrcRoot, 'ui/index.tsx');
   const requiredOfficialExports = [
@@ -188,9 +167,6 @@ export function runDesignSystemChecks(opts = {}) {
     'Badge',
     'Alert',
     'Input',
-    'Textarea',
-    'PasswordField',
-    'Select',
     'Switch',
     'SegmentedControl',
     'Tooltip',
@@ -220,7 +196,7 @@ export function runDesignSystemChecks(opts = {}) {
 
   const consoleTsFiles = walkFiles(consoleSrcRoot, ['.ts', '.tsx']);
   const internalImportRe = /(?:import|export)[\s\S]*?from\s+['"]([^'"]*(?:components\/arc|vendor\/arc)[^'"]*)['"]/g;
-  const businessCouplingRe = /from\s+['"][^'"]*(?:\/chat\/|\/space\/|\/native-apps\/|\/onboarding\/|\/i18n\b|\/App\b)[^'"]*['"]/;
+  const businessCouplingRe = /from\s+['"][^'"]*(?:\/settings\/|\/security\/|\/space\/|\/native-apps\/|\/onboarding\/|\/i18n\b|\/App\b)[^'"]*['"]/;
 
   for (const full of consoleTsFiles) {
     const relPath = relative(repoRoot, full).replace(/\\/g, '/');
@@ -295,7 +271,7 @@ export function runDesignSystemChecks(opts = {}) {
     }
   }
 
-  // 9. Enforce Bilingual i18n (`zh-Hans` & `en` only) & 1:1 Namespace Key Parity
+  // 8. Enforce Bilingual i18n (`zh-Hans` & `en` only) & 1:1 Namespace Key Parity
   const localesDir = resolve(consoleSrcRoot, 'i18n/locales');
   if (existsSync(localesDir)) {
     const localeDirs = readdirSync(localesDir, { withFileTypes: true })

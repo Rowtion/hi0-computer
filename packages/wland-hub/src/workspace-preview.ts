@@ -30,26 +30,36 @@ const SPACE_PREVIEW_TOKEN_BYTES = 24;
 const SPACE_PREVIEW_TOKEN_RE = /^[a-f0-9]{48}$/;
 const MAX_SCOPED_PREVIEW_GRANTS = 256;
 
-const SPACE_PREVIEW_HTML_EXTENSIONS = new Set(['.html', '.htm']);
+const SPACE_PREVIEW_HTML_EXTENSIONS = new Set(['.html', '.htm', '.xhtml']);
 
 /**
- * Strict extension -> safe MIME type allowlist for controlled read-only Space HTML previews.
+ * Strict extension -> safe MIME type allowlist for controlled read-only Space previews
+ * (Host Browser HTML previews and isolated-origin QuickLook HTML/SVG/PDF/text/media previews).
  * Source code, shell scripts, env/secret files, keys, databases, archives, and extensionless
  * files are intentionally excluded and rejected with HTTP 403.
  */
 export const SPACE_PREVIEW_MIME_TYPES: Readonly<Record<string, string>> = {
   '.html': 'text/html; charset=utf-8',
   '.htm': 'text/html; charset=utf-8',
+  '.xhtml': 'application/xhtml+xml; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.markdown': 'text/markdown; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.tsv': 'text/tab-separated-values; charset=utf-8',
+  '.pdf': 'application/pdf',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.gif': 'image/gif',
   '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
   '.ico': 'image/x-icon',
   '.avif': 'image/avif',
   '.woff': 'font/woff',
@@ -466,24 +476,7 @@ export function renderBrowserNewTabHtml(options?: {
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>${title}</title>
 <style>
-  :root {
-    --bg: #f9f9fa;
-    --surface: #ffffff;
-    --fg: #18181b;
-    --muted: #525866;
-    --border: rgba(17, 19, 24, 0.085);
-    color-scheme: light;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #05070a;
-      --surface: #0b0e13;
-      --fg: #eaf0f7;
-      --muted: #92a2b4;
-      --border: rgba(196, 226, 248, 0.09);
-      color-scheme: dark;
-    }
-  }
+  :root,
   :root[data-theme="light"] {
     --bg: #f9f9fa;
     --surface: #ffffff;
@@ -499,6 +492,28 @@ export function renderBrowserNewTabHtml(options?: {
     --muted: #92a2b4;
     --border: rgba(196, 226, 248, 0.09);
     color-scheme: dark;
+  }
+  @media (prefers-color-scheme: light) {
+    :root,
+    :root[data-theme] {
+      --bg: #f9f9fa;
+      --surface: #ffffff;
+      --fg: #18181b;
+      --muted: #525866;
+      --border: rgba(17, 19, 24, 0.085);
+      color-scheme: light;
+    }
+  }
+  @media (prefers-color-scheme: dark) {
+    :root,
+    :root[data-theme] {
+      --bg: #05070a;
+      --surface: #0b0e13;
+      --fg: #eaf0f7;
+      --muted: #92a2b4;
+      --border: rgba(196, 226, 248, 0.09);
+      color-scheme: dark;
+    }
   }
   * { box-sizing: border-box; }
   html, body {
@@ -574,6 +589,8 @@ export interface WorkspacePreviewControllerOptions {
   getPreviewPort?: () => number | null;
   getTheme?: () => 'light' | 'dark';
   getLocale?: () => 'zh-Hans' | 'en';
+  /** Optional extra CSP frame-ancestors origins permitted to embed isolated preview iframes (in addition to loopback Hub/Console). */
+  getAllowedFrameAncestors?: () => readonly string[];
   maxFileBytes?: number;
 }
 
@@ -592,6 +609,11 @@ export interface WorkspacePreviewController {
     port: number;
   }): boolean;
   resolveWorkspaceHtmlUrl(rawTarget: string): string | null;
+  /**
+   * Issue a scoped preview URL on the isolated preview origin for HTML, SVG, PDF, image,
+   * or text files inside the active Space. Supports `(relPath)` or `(spaceDir, relPath)`.
+   */
+  issueFilePreviewUrl(spaceDirOrRelPath: string, maybeRelPath?: string): string | null;
   handleHttp(req: IncomingMessage, res: ServerResponse, url: URL): boolean;
 }
 
@@ -660,7 +682,9 @@ export function createWorkspacePreviewController(
   }): string | null => {
     const origin = getOrigin();
     if (!origin) return null;
-    const theme = opts?.theme ?? options.getTheme?.();
+    // Do NOT bake a static ?theme=dark into the default New Tab URL so CDP Emulation.setEmulatedMedia
+    // controls prefers-color-scheme dynamically across light/dark toggles without reloading tabs.
+    const theme = opts?.theme;
     const locale = opts?.locale ?? options.getLocale?.();
     const params = new URLSearchParams();
     if (theme === 'light' || theme === 'dark') params.set('theme', theme);
@@ -700,8 +724,12 @@ export function createWorkspacePreviewController(
   const isValidToken = (candidate: string | null | undefined): boolean =>
     lookupGrantByToken(candidate) !== null;
 
-  const issueScopedToken = (workspaceKey: string, relSegments: readonly string[]): string => {
-    const exactFileOnly = relSegments.length <= 1;
+  const issueScopedToken = (
+    workspaceKey: string,
+    relSegments: readonly string[],
+    forceExactFile?: boolean,
+  ): string => {
+    const exactFileOnly = forceExactFile === true || relSegments.length <= 1;
     const scopeSegments = exactFileOnly ? [...relSegments] : relSegments.slice(0, -1);
     const scopeKey = `${workspaceKey}::${exactFileOnly ? 'file' : 'dir'}::${scopeSegments.join('/')}`;
     const existing = tokenByScopeKey.get(scopeKey);
@@ -846,6 +874,69 @@ export function createWorkspacePreviewController(
     return `http://127.0.0.1:${previewPort}${SPACE_PREVIEW_ROUTE_PREFIX}${scopedToken}/${encodedRel}${extracted.search}${extracted.hash}`;
   };
 
+  const issueFilePreviewUrl = (
+    spaceDirOrRelPath: string,
+    maybeRelPath?: string,
+  ): string | null => {
+    const activeKey = getActiveWorkspaceKey();
+    if (!activeKey) return null;
+    const previewPort = getPort();
+    if (previewPort === null) return null;
+
+    const workspaceDir = options.getWorkspaceDir()?.trim() ?? '';
+    if (!workspaceDir) return null;
+
+    let rawRel: string;
+    if (typeof maybeRelPath === 'string') {
+      const requestedSpace = spaceDirOrRelPath.trim();
+      if (!requestedSpace) return null;
+      let requestedKey: string;
+      try {
+        requestedKey = normalizeComparablePath(realpathCanonical(resolve(requestedSpace)));
+      } catch {
+        requestedKey = normalizeComparablePath(resolve(requestedSpace));
+      }
+      if (requestedKey !== activeKey) return null;
+      rawRel = maybeRelPath;
+    } else {
+      rawRel = spaceDirOrRelPath;
+    }
+
+    if (typeof rawRel !== 'string') return null;
+    const trimmed = rawRel.trim();
+    if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || trimmed.includes('\\')) return null;
+
+    let cleanRel = trimmed;
+    const lower = cleanRel.toLowerCase();
+    if (lower.startsWith('file:///workspace/')) {
+      cleanRel = cleanRel.slice('file:///workspace/'.length);
+    } else if (cleanRel.startsWith('/workspace/')) {
+      cleanRel = cleanRel.slice('/workspace/'.length);
+    } else {
+      cleanRel = cleanRel.replace(/^\/+/, '');
+    }
+    cleanRel = cleanRel.split(/[?#]/, 1)[0] ?? '';
+    if (!cleanRel) return null;
+
+    const rawSegments = cleanRel.split('/');
+    const segCheck = validatePreviewRelSegments(rawSegments, { requireHtml: false });
+    if (!segCheck.ok) return null;
+
+    const fileCheck = resolveSafeWorkspacePreviewFile(workspaceDir, segCheck.segments, {
+      requireHtml: false,
+      maxBytes: maxFileBytes,
+    });
+    if (!fileCheck.ok) return null;
+
+    // Subdirectory HTML bundles may reference sibling CSS/JS/images; non-HTML files (PDF/SVG/text/images)
+    // and root-level files receive least-privilege exact-file-only grants.
+    const isHtmlSubtree =
+      SPACE_PREVIEW_HTML_EXTENSIONS.has(segCheck.ext) && segCheck.segments.length > 1;
+    const scopedToken = issueScopedToken(activeKey, segCheck.segments, !isHtmlSubtree);
+    const encodedRel = segCheck.segments.map((seg) => encodeURIComponent(seg)).join('/');
+    return `http://127.0.0.1:${previewPort}${SPACE_PREVIEW_ROUTE_PREFIX}${scopedToken}/${encodedRel}`;
+  };
+
   const handleHttp = (req: IncomingMessage, res: ServerResponse, url: URL): boolean => {
     const rawPathname = extractRawUrlPathname(req.url ?? url.pathname);
     const method = (req.method ?? '').toUpperCase();
@@ -871,8 +962,10 @@ export function createWorkspacePreviewController(
       }
       const qTheme = url.searchParams.get('theme');
       const qLocale = url.searchParams.get('locale');
+      // Only emit an explicit data-theme fallback when explicitly requested via ?theme=;
+      // otherwise let CSS @media (prefers-color-scheme) follow Emulation.setEmulatedMedia live.
       const theme: 'light' | 'dark' | undefined =
-        qTheme === 'light' || qTheme === 'dark' ? qTheme : options.getTheme?.();
+        qTheme === 'light' || qTheme === 'dark' ? qTheme : undefined;
       const locale: 'zh-Hans' | 'en' =
         qLocale === 'zh-Hans' || qLocale === 'en'
           ? qLocale
@@ -955,14 +1048,24 @@ export function createWorkspacePreviewController(
       return true;
     }
 
+    const extraAncestors = (options.getAllowedFrameAncestors?.() ?? [])
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && !/[\r\n;'"<>]/.test(s));
+    const frameAncestors = [
+      "'self'",
+      'http://127.0.0.1:*',
+      'http://localhost:*',
+      ...extraAncestors,
+    ].join(' ');
+
     res.writeHead(200, {
       'Content-Type': resolved.mimeType,
       'Content-Length': String(file.size),
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'no-store',
       'Referrer-Policy': 'no-referrer',
-      'Cross-Origin-Resource-Policy': 'same-origin',
-      'Content-Security-Policy': "frame-ancestors 'self'",
+      'Cross-Origin-Resource-Policy': 'same-site',
+      'Content-Security-Policy': `frame-ancestors ${frameAncestors}`,
       'X-Robots-Tag': 'noindex',
     });
     if (method === 'HEAD') {
@@ -1043,6 +1146,7 @@ export function createWorkspacePreviewController(
     isAllowedPreviewUrl,
     isAllowedBrowserLoopbackRequest,
     resolveWorkspaceHtmlUrl,
+    issueFilePreviewUrl,
     handleHttp,
   };
 }

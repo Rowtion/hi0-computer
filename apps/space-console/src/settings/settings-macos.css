@@ -1,0 +1,1967 @@
+/* Hi0 OS v2 — System Settings (HIG v2.0 Cloud & Abyss SSOT, Safe-Area Geometry, Switch 2 Focus) */
+
+.hi0-macset-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 4450;
+  display: grid;
+  place-items: center;
+  padding: 72px 18px 96px;
+  background: rgb(15 26 38 / 0.22);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .hi0-macset-backdrop {
+    background: rgb(5 7 10 / 0.56);
+  }
+}
+
+:root[data-theme='dark'] .hi0-macset-backdrop {
+  background: rgb(5 7 10 / 0.56);
+}
+
+.hi0-macset-shell {
+  position: relative;
+  width: min(920px, calc(100vw - 36px));
+  height: min(650px, calc(100vh - 168px));
+  max-height: min(650px, calc(100vh - 168px));
+  padding: 0;
+  border-radius: var(--radius-xl, 20px);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background: var(--hi0-chrome, #f3f4f6);
+  border: 1px solid var(--hi0-border);
+  box-shadow: var(--hi0-shadow-float);
+  color: var(--hi0-ink);
+  /* Bridge shared onboarding flow-step tokens (--ob-*) inside Settings (Cloud & Abyss) */
+  --ob-surface: var(--hi0-sunken);
+  --ob-card-bg: var(--hi0-card);
+  --ob-btn-bg: var(--hi0-control);
+  --ob-btn-hover: var(--hi0-control-hover);
+  --ob-btn-border: var(--hi0-border);
+  --ob-text: var(--hi0-ink);
+  --ob-text-strong: var(--hi0-ink-strong);
+  --ob-text-dim: var(--hi0-ink-secondary);
+  --ob-text-muted: var(--hi0-ink-tertiary);
+  --ob-blue: var(--hi0-accent);
+  --ob-blue-hover: var(--hi0-accent-hover);
+  --ob-blue-soft: var(--hi0-accent-soft);
+  --ob-green: var(--hi0-success);
+  --ob-danger: var(--hi0-danger);
+  --ob-iridescent: var(
+    --hi0-iridescent,
+    linear-gradient(120deg, #42b9ff 0%, #7f9cff 28%, #d78bf9 56%, #f89ec4 80%, #66d2ff 100%)
+  );
+  --ob-ease: var(--ease-standard, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .hi0-macset-shell {
+    background: var(--hi0-chrome, #070a0e);
+    border: 0;
+    box-shadow:
+      inset 0 1px 0 rgb(196 226 248 / 13%),
+      inset 0 0 0 1px rgb(196 226 248 / 5.5%),
+      0 0 0 0.5px rgb(0 0 0 / 72%),
+      0 14px 36px rgb(0 0 0 / 78%),
+      0 34px 82px rgb(0 0 0 / 88%);
+  }
+}
+
+:root[data-theme='dark'] .hi0-macset-shell {
+  background: var(--hi0-chrome, #070a0e);
+  border: 0;
+  box-shadow:
+    inset 0 1px 0 rgb(196 226 248 / 13%),
+    inset 0 0 0 1px rgb(196 226 248 / 5.5%),
+    0 0 0 0.5px rgb(0 0 0 / 72%),
+    0 14px 36px rgb(0 0 0 / 78%),
+    0 34px 82px rgb(0 0 0 / 88%);
+}
+
+.hi0-macset-shell:focus {
+  outline: none;
+}
+
+.hi0-macset__nav-item:focus-visible,
+.hi0-macset__close:focus-visible,
+.hi0-macset__back-crumb:focus-visible,
+.hi0-macset__row--drill:focus-visible,
+.hi0-macset__search-clear:focus-visible,
+.hi0-macset__wp-custom-act:focus-visible,
+.hi0-macset__uninstall-copy:focus-visible {
+  outline: 2px solid var(--hi0-accent, #1868c4);
+  outline-offset: 2px;
+}
+
+.hi0-macset {
+  display: grid;
+  grid-template-columns: 208px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  font-family: var(--font-ui);
+}
+
+/* Left Matte Borderless Sidebar (aligned with Hi0ActivityApp) */
+.hi0-macset__sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: 100%;
+  padding: 14px 10px 14px 12px;
+  background: transparent;
+  border-right: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.hi0-macset__search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.hi0-macset__search-icon {
+  position: absolute;
+  left: 10px;
+  color: var(--hi0-ink-tertiary);
+  pointer-events: none;
+}
+
+.hi0-macset__search {
+  width: 100%;
+  height: 32px;
+  padding: 0 26px 0 30px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: rgba(17, 19, 24, 0.055);
+  color: var(--hi0-ink);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  outline: none;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+:root[data-theme='dark'] .hi0-macset__search {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.hi0-macset__search::placeholder {
+  color: var(--hi0-ink-tertiary);
+}
+
+.hi0-macset__search:focus {
+  border-color: var(--hi0-accent);
+  background: var(--hi0-card);
+}
+
+.hi0-macset__search-clear {
+  position: absolute;
+  right: 7px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: var(--hi0-ink-tertiary);
+  cursor: pointer;
+}
+
+.hi0-macset__search-clear:hover {
+  background: var(--hi0-control-hover);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-macset__row--col {
+  flex-direction: column;
+  align-items: stretch !important;
+  gap: 7px !important;
+}
+
+.hi0-macset__inline-input--sm {
+  max-width: 240px;
+  text-align: right;
+}
+
+.hi0-macset__nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hi0-macset__nav-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 480;
+  color: var(--hi0-ink-secondary, #4f5563);
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background-color 130ms ease, color 130ms ease, box-shadow 130ms ease;
+}
+
+.hi0-macset__nav-item:hover:not([data-active='true']) {
+  color: var(--hi0-ink-strong, #111318);
+  background: rgba(17, 19, 24, 0.045);
+}
+
+:root[data-theme='dark'] .hi0-macset__nav-item:hover:not([data-active='true']) {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.055);
+}
+
+.hi0-macset__nav-item[data-active='true'] {
+  background: var(--hi0-card, #ffffff);
+  color: var(--hi0-ink-strong, #111318);
+  font-weight: 560;
+  box-shadow:
+    0 1px 2.5px rgba(17, 19, 24, 0.065),
+    0 0 0 0.5px rgba(17, 19, 24, 0.05);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .hi0-macset__nav-item[data-active='true'] {
+    background: rgba(255, 255, 255, 0.095);
+    color: #ffffff;
+    box-shadow:
+      inset 0 1px 0 rgba(196, 226, 248, 0.13),
+      0 1px 3px rgba(0, 0, 0, 0.32);
+  }
+}
+
+:root[data-theme='dark'] .hi0-macset__nav-item[data-active='true'] {
+  background: rgba(255, 255, 255, 0.095);
+  color: #ffffff;
+  box-shadow:
+    inset 0 1px 0 rgba(196, 226, 248, 0.13),
+    0 1px 3px rgba(0, 0, 0, 0.32);
+}
+
+.hi0-macset__nav-badge {
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill, 9999px);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-macset__nav-badge--alert,
+.hi0-macset__nav-item[data-active='true'] .hi0-macset__nav-badge--alert {
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  display: inline-grid;
+  place-items: center;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  background: var(--hi0-danger);
+  color: #ffffff;
+}
+
+.hi0-macset__row--update {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.hi0-macset__update-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
+
+.hi0-macset__update-notes {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-line;
+}
+
+/* Clean Monochrome Category Icons (Aligned with Kites Motion Rail) */
+.hi0-macset__cat-icon {
+  width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  color: currentColor;
+  flex-shrink: 0;
+}
+
+.hi0-macset__cat-icon svg {
+  width: 15.5px;
+  height: 15.5px;
+}
+
+/* Single Continuous Inset Sheet */
+.hi0-macset__main {
+  display: flex;
+  flex-direction: column;
+  height: calc(100% - 16px);
+  margin: 8px 8px 8px 0;
+  border-radius: 14px;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--hi0-card, #ffffff);
+  box-shadow:
+    0 1px 3px rgba(17, 19, 24, 0.04),
+    0 0 0 1px rgba(17, 19, 24, 0.06);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .hi0-macset__main {
+    background: var(--hi0-card, #0b0e13);
+    box-shadow:
+      inset 0 1px 0 rgba(196, 226, 248, 0.1),
+      0 0 0 1px rgba(196, 226, 248, 0.07),
+      0 10px 28px rgba(0, 0, 0, 0.36);
+  }
+}
+
+:root[data-theme='dark'] .hi0-macset__main {
+  background: var(--hi0-card, #0b0e13);
+  box-shadow:
+    inset 0 1px 0 rgba(196, 226, 248, 0.1),
+    0 0 0 1px rgba(196, 226, 248, 0.07),
+    0 10px 28px rgba(0, 0, 0, 0.36);
+}
+
+.hi0-macset__topbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 20px 22px 6px 26px;
+  flex-shrink: 0;
+  background: transparent;
+  border-bottom: 0;
+}
+
+.hi0-macset__back-crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px 9px 4px 5px;
+  margin-left: -6px;
+  border: 0;
+  background: transparent;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 520;
+  color: var(--hi0-ink-secondary);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.hi0-macset__back-crumb:hover {
+  background: rgba(17, 19, 24, 0.05);
+  color: var(--hi0-ink-strong);
+}
+
+:root[data-theme='dark'] .hi0-macset__back-crumb:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: #ffffff;
+}
+
+.hi0-macset__title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-macset__sidebar::-webkit-scrollbar,
+.hi0-macset__scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.hi0-macset__sidebar::-webkit-scrollbar-thumb,
+.hi0-macset__scroll::-webkit-scrollbar-thumb {
+  border-radius: var(--radius-pill, 9999px);
+  background: transparent;
+}
+
+.hi0-macset__sidebar:hover::-webkit-scrollbar-thumb,
+.hi0-macset__scroll:hover::-webkit-scrollbar-thumb {
+  background: rgba(17, 19, 24, 0.14);
+}
+
+:root[data-theme='dark'] .hi0-macset__sidebar:hover::-webkit-scrollbar-thumb,
+:root[data-theme='dark'] .hi0-macset__scroll:hover::-webkit-scrollbar-thumb {
+  background: rgba(196, 226, 248, 0.16);
+}
+
+.hi0-macset__close {
+  margin-left: auto;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: var(--hi0-ink-secondary);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.hi0-macset__close:hover {
+  background: rgba(17, 19, 24, 0.055);
+  color: var(--hi0-ink-strong);
+}
+
+:root[data-theme='dark'] .hi0-macset__close:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+}
+
+.hi0-macset__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 26px 32px;
+}
+
+/* Borderless Tonal Surface-on-Surface Groups (SettingsModal & Activity Inner Pages) */
+.hi0-macset .hi0-pref-stack,
+.hi0-act-panel .hi0-pref-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.hi0-macset__stack {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  max-width: 640px;
+}
+
+/* Borderless Tonal Surface-on-Surface Groups */
+.hi0-macset__section-label {
+  font-size: 12px;
+  font-weight: 540;
+  color: var(--hi0-ink-tertiary, #666d7c);
+  padding: 0 2px 7px;
+  letter-spacing: -0.005em;
+}
+
+.hi0-macset__group {
+  border-radius: 13px;
+  background: #f5f6f8;
+  border: 0;
+  box-shadow: none;
+  overflow: hidden;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .hi0-macset__group {
+    background: rgba(255, 255, 255, 0.042);
+  }
+}
+
+:root[data-theme='dark'] .hi0-macset__group {
+  background: rgba(255, 255, 255, 0.042);
+}
+
+.hi0-macset__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-height: 44px;
+  padding: 9px 14px;
+  font-size: 14px;
+}
+
+.hi0-macset__row + .hi0-macset__row {
+  border-top: 1px solid rgba(17, 19, 24, 0.05);
+}
+
+:root[data-theme='dark'] .hi0-macset__row + .hi0-macset__row {
+  border-top-color: rgba(196, 226, 248, 0.055);
+}
+
+.hi0-macset__row--drill {
+  width: 100%;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+  transition: background-color 110ms ease;
+}
+
+.hi0-macset__row--drill:hover {
+  background: var(--hi0-control-hover);
+}
+
+.hi0-macset__row-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.hi0-macset__row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.hi0-macset__row-title {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-macset__row-sub {
+  font-size: 12px;
+  color: var(--hi0-ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-macset__row-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+  color: var(--hi0-ink-secondary);
+  font-size: 13px;
+}
+
+.hi0-macset__mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Resource Bar */
+.hi0-macset__meter {
+  width: 100%;
+  height: 6px;
+  border-radius: var(--radius-pill, 9999px);
+  background: var(--hi0-sunken);
+  overflow: hidden;
+  margin-top: 6px;
+}
+
+.hi0-macset__meter-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--hi0-accent), #59b4ff);
+  transition: width 240ms var(--ease-standard, ease);
+}
+
+.hi0-macset__meter-fill[data-warn='true'] {
+  background: linear-gradient(90deg, var(--hi0-warning), var(--hi0-danger));
+}
+
+/* Environment Inspector Toolbar & Package Rows */
+.hi0-macset__toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hi0-macset__inline-input {
+  flex: 1;
+  min-width: 180px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid var(--hi0-border);
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  outline: none;
+}
+
+.hi0-macset__inline-input:focus {
+  border-color: var(--hi0-accent);
+  background: var(--hi0-control);
+}
+
+.hi0-macset__pkg-ver {
+  padding: 2px 7px;
+  border-radius: var(--radius-xs, 6px);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-macset__section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* Wallpaper Picker Cards with Switch 2 Hover-Only Iridescent Focus */
+.hi0-macset__wp-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  padding: 12px 14px;
+}
+
+.hi0-macset__wp-grid--photos {
+  gap: 8px;
+}
+
+.hi0-macset__wp-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+}
+
+.hi0-macset__wp-thumb {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  border-radius: var(--radius-sm, 8px);
+  border: 2px solid transparent;
+  transition: border-color 140ms ease, transform 140ms var(--ease-standard, ease);
+}
+
+.hi0-macset__wp-thumb::before,
+.hi0-macset__wp-photo-tile::before {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  border-radius: inherit;
+  padding: 2px;
+  background: var(--hi0-iridescent);
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 3;
+  transition: opacity var(--duration-fast, 120ms) var(--ease-standard, ease);
+}
+
+.hi0-macset__wp-random-bg {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(135deg, #1d2c52 0%, #3e254e 52%, #19382f 100%);
+}
+
+.hi0-macset__wp-photo-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.hi0-macset__wp-overlay-icon {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: rgb(0 0 0 / 0.28);
+  color: #ffffff;
+  filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.55));
+}
+
+.hi0-macset__wp-card:hover .hi0-macset__wp-thumb,
+.hi0-macset__wp-card:focus-visible .hi0-macset__wp-thumb {
+  transform: translateY(-1px);
+}
+
+.hi0-macset__wp-card:hover .hi0-macset__wp-thumb::before,
+.hi0-macset__wp-card:focus-visible .hi0-macset__wp-thumb::before {
+  opacity: 1;
+}
+
+.hi0-macset__wp-card[data-selected='true'] .hi0-macset__wp-thumb {
+  border-color: var(--hi0-accent);
+}
+
+.hi0-macset__wp-name {
+  font-size: 12px;
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-macset__wp-photo-tile {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  padding: 0;
+  border-radius: var(--radius-sm, 8px);
+  border: 2px solid transparent;
+  background: var(--hi0-sunken);
+  cursor: pointer;
+  transition: border-color 140ms ease, transform 140ms var(--ease-standard, ease), opacity 140ms ease;
+}
+
+.hi0-macset__wp-photo-tile:hover:not(:disabled),
+.hi0-macset__wp-photo-tile:focus-visible:not(:disabled) {
+  transform: translateY(-1px);
+  outline: none;
+}
+
+.hi0-macset__wp-photo-tile:hover:not(:disabled)::before,
+.hi0-macset__wp-photo-tile:focus-visible:not(:disabled)::before {
+  opacity: 1;
+}
+
+.hi0-macset__wp-photo-tile[data-selected='true'] {
+  border-color: var(--hi0-accent);
+}
+
+.hi0-macset__wp-photo-tile[data-offline-unavailable='true'] {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.hi0-macset__wp-photo-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--hi0-ink-tertiary);
+}
+
+.hi0-macset__wp-cached-dot {
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--hi0-success);
+  box-shadow: 0 0 0 1.5px rgb(0 0 0 / 0.55);
+}
+
+.hi0-macset__wp-more-tile {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  padding: 0;
+  border-radius: var(--radius-sm, 8px);
+  border: 1.5px dashed var(--hi0-border-strong);
+  background: transparent;
+  color: var(--hi0-ink-secondary);
+  cursor: pointer;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.hi0-macset__wp-more-tile:hover:not(:disabled),
+.hi0-macset__wp-more-tile:focus-visible:not(:disabled) {
+  border-color: var(--hi0-accent);
+  color: var(--hi0-ink-strong);
+  background: var(--hi0-accent-soft);
+  outline: none;
+}
+
+.hi0-macset__wp-more-tile:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.hi0-macset__wp-offline-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  margin-bottom: 6px;
+  border-radius: var(--radius-pill, 9999px);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--hi0-warning);
+  background: var(--hi0-warning-soft);
+}
+
+.hi0-macset__wp-status-row {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+.hi0-macset__wp-error {
+  font-size: 12px;
+  color: var(--hi0-warning);
+}
+
+.hi0-macset__wp-credit-row {
+  padding-top: 9px;
+  padding-bottom: 9px;
+}
+
+.hi0-macset__wp-credit-label {
+  font-size: 12px;
+  color: var(--hi0-ink-tertiary);
+}
+
+.hi0-macset__wp-credit-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 2px 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--hi0-ink-secondary);
+  text-decoration: none;
+  transition: color 120ms ease;
+}
+
+.hi0-macset__wp-credit-link:hover,
+.hi0-macset__wp-credit-link:focus-visible {
+  color: var(--hi0-ink-strong);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  outline: none;
+}
+
+.hi0-macset__notice {
+  padding: 10px 12px;
+  border-radius: var(--radius-md, 12px);
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--hi0-accent-soft);
+  border: 1px solid var(--hi0-border);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-macset__empty {
+  padding: 24px 14px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--hi0-ink-tertiary);
+}
+
+@media (max-width: 720px) {
+  .hi0-macset-backdrop {
+    padding: 52px 10px 84px;
+  }
+  .hi0-macset-shell {
+    width: min(920px, calc(100vw - 20px));
+    height: min(720px, calc(100vh - 136px));
+    max-height: min(720px, calc(100vh - 136px));
+  }
+  .hi0-macset {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .hi0-macset__sidebar {
+    height: auto;
+    padding: 10px 12px 8px;
+    gap: 8px;
+    border-right: 0;
+    border-bottom: 1px solid var(--hi0-border);
+    overflow: visible;
+  }
+  
+  .hi0-macset__nav {
+    flex-direction: row;
+    overflow-x: auto;
+    gap: 6px;
+    padding-bottom: 2px;
+    scrollbar-width: none;
+  }
+  .hi0-macset__nav::-webkit-scrollbar {
+    display: none;
+  }
+  .hi0-macset__nav-item {
+    flex: 0 0 auto;
+    width: auto;
+    white-space: nowrap;
+    padding: 6px 10px;
+  }
+  .hi0-macset__main {
+    margin: 0 8px 8px;
+  }
+  .hi0-macset__scroll {
+    padding: 14px 12px 24px;
+  }
+  .hi0-macset__row {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  
+  .hi0-macset__theme-grid {
+    gap: 8px;
+    padding: 12px;
+  }
+  .hi0-macset__wp-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  
+  
+}
+
+/* ── External Agent Skill Inspector & MCP Capabilities ───────────── */
+
+.hi0-inspect-chevron {
+  transition: transform 160ms ease;
+}
+
+.hi0-inspect-chevron[data-open='true'] {
+  transform: rotate(180deg);
+}
+
+.hi0-mcp-caps__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.hi0-mcp-caps__chip {
+  padding: 2px 7px;
+  border-radius: var(--radius-xs, 6px);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  background: var(--hi0-card);
+  color: var(--hi0-ink);
+  border: 1px solid var(--hi0-border);
+}
+
+.hi0-spin {
+  animation: hi0-spin-kf 0.9s linear infinite;
+}
+
+@keyframes hi0-spin-kf {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.hi0-macset__notice-card {
+  padding: 14px 16px;
+}
+
+.hi0-macset__notice-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.62;
+  color: var(--hi0-ink-secondary);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* ── About This System Hero ── */
+.hi0-macset__about-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 28px 16px 18px;
+}
+
+.hi0-macset__about-name {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--hi0-ink-strong);
+  margin-top: 4px;
+}
+
+.hi0-macset__about-ver {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--hi0-ink-secondary);
+  font-size: 13px;
+}
+
+/* ── Destructive Reset Container Confirmation Overlay ── */
+
+/* In-Place Expanding Confirmation Card (DESIGN.md: prefer inline morph over modal backdrop) */
+.hi0-macset__inline-confirm-wrap {
+  overflow: hidden;
+  border-top: 1px solid var(--hi0-border-subtle);
+  will-change: height, opacity;
+}
+
+.hi0-macset__inline-confirm {
+  padding: 12px 14px 14px;
+  background: color-mix(in srgb, var(--hi0-danger, #c93838) 6%, var(--hi0-sunken, #efeff2));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hi0-macset__inline-confirm-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.hi0-macset__inline-confirm-ico {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--hi0-danger-soft);
+  color: var(--hi0-danger);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.hi0-macset__inline-confirm-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.hi0-macset__inline-confirm-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-macset__inline-confirm-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-macset__inline-confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.hi0-macset__uninstall-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hi0-macset__uninstall-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--hi0-card, rgba(255, 255, 255, 0.55));
+  border: 1px solid var(--hi0-border-subtle);
+  cursor: pointer;
+}
+
+.hi0-macset__uninstall-item--disabled {
+  opacity: 0.62;
+  cursor: not-allowed;
+}
+
+.hi0-macset__uninstall-item input[type='checkbox'] {
+  margin: 2px 0 0;
+  accent-color: var(--hi0-danger);
+  flex-shrink: 0;
+  cursor: inherit;
+}
+
+.hi0-macset__uninstall-item-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.hi0-macset__uninstall-item-label {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--hi0-ink-strong);
+  line-height: 1.3;
+}
+
+.hi0-macset__uninstall-item-meta {
+  font-size: 11px;
+  color: var(--hi0-ink-secondary);
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-macset__uninstall-hint {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--hi0-sunken);
+  border: 1px solid var(--hi0-border-subtle);
+}
+
+.hi0-macset__uninstall-hint-label {
+  font-size: 11.5px;
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-macset__uninstall-cmd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-macset__uninstall-cmd code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-macset__uninstall-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--hi0-border-subtle);
+  background: var(--hi0-card);
+  color: var(--hi0-ink-primary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.hi0-macset__uninstall-copy:hover {
+  border-color: var(--hi0-border-strong, var(--hi0-border-subtle));
+}
+
+.hi0-macset__uninstall-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-macset__uninstall-error {
+  font-size: 12px;
+  color: var(--hi0-danger);
+  line-height: 1.4;
+}
+
+.hi0-macset__uninstall-done {
+  font-size: 12px;
+  font-weight: 520;
+  color: var(--hi0-ink-strong);
+  line-height: 1.4;
+}
+
+/* In-Button Progress Pill for Software Update */
+.hi0-update-progress-btn {
+  position: relative;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  min-width: 82px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: var(--hi0-accent, #1868c4);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 560;
+  cursor: pointer;
+  transition: background-color 140ms ease, transform 90ms ease, border-color 140ms ease;
+}
+
+.hi0-update-progress-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--hi0-accent, #1868c4) 88%, #ffffff);
+}
+
+.hi0-update-progress-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.hi0-update-progress-btn[data-busy='true'] {
+  background: color-mix(in srgb, var(--hi0-accent, #1868c4) 16%, var(--hi0-card, #ffffff));
+  border-color: color-mix(in srgb, var(--hi0-accent, #1868c4) 32%, transparent);
+  color: var(--hi0-accent, #1868c4);
+  cursor: default;
+}
+
+.hi0-update-progress-btn__fill {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--hi0-accent, #1868c4) 24%, transparent);
+  transform-origin: left center;
+  pointer-events: none;
+  will-change: transform;
+}
+
+.hi0-update-progress-btn__label {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  white-space: nowrap;
+}
+
+/* ── Appearance: Iconic 3-Card Visual Theme Picker ── */
+.hi0-macset__theme-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  padding: 14px;
+}
+
+.hi0-macset__theme-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  outline: none;
+}
+
+.hi0-macset__theme-preview {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1.5px solid var(--hi0-border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 140ms var(--ease-standard, ease), border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.hi0-macset__theme-preview::before {
+  content: '';
+  position: absolute;
+  inset: -1.5px;
+  border-radius: inherit;
+  padding: 2px;
+  background: var(--hi0-iridescent);
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 3;
+  transition: opacity 140ms ease;
+}
+
+.hi0-macset__theme-card:hover .hi0-macset__theme-preview,
+.hi0-macset__theme-card:focus-visible .hi0-macset__theme-preview {
+  transform: translateY(-1px);
+}
+
+.hi0-macset__theme-card:hover .hi0-macset__theme-preview::before,
+.hi0-macset__theme-card:focus-visible .hi0-macset__theme-preview::before {
+  opacity: 1;
+}
+
+.hi0-macset__theme-card[data-selected='true'] .hi0-macset__theme-preview {
+  border-color: var(--hi0-accent);
+  box-shadow: 0 0 0 2px var(--hi0-accent-soft);
+}
+
+.hi0-macset__theme-preview--light {
+  background: linear-gradient(155deg, #f7f9fc 0%, #e4ecf6 100%);
+  color: #1868c4;
+}
+
+.hi0-macset__theme-preview--dark {
+  background: linear-gradient(155deg, #101621 0%, #05070a 100%);
+  color: #7cc0ff;
+}
+
+.hi0-macset__theme-preview--system {
+  background: linear-gradient(112deg, #f2f5f9 0%, #e4ecf6 49.5%, #111824 50.5%, #06090e 100%);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-macset__theme-win {
+  position: absolute;
+  inset: 14% 12% 16%;
+  border-radius: 7px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.hi0-macset__theme-preview--light .hi0-macset__theme-win {
+  background: #ffffff;
+  border: 1px solid rgb(26 48 69 / 9%);
+  box-shadow: 0 4px 12px rgb(26 48 69 / 7%);
+}
+
+.hi0-macset__theme-preview--dark .hi0-macset__theme-win {
+  background: #141b26;
+  border: 1px solid rgb(196 226 248 / 12%);
+  box-shadow: 0 4px 12px rgb(0 0 0 / 50%);
+}
+
+.hi0-macset__theme-preview--system .hi0-macset__theme-win {
+  background: linear-gradient(112deg, #ffffff 0%, #ffffff 49.5%, #151d2a 50.5%, #151d2a 100%);
+  border: 1px solid rgb(120 145 170 / 22%);
+  box-shadow: 0 4px 12px rgb(15 23 42 / 14%);
+}
+
+.hi0-macset__theme-dots {
+  width: 24px;
+  height: 4px;
+  border-radius: 99px;
+  background: currentColor;
+  opacity: 0.25;
+}
+
+.hi0-macset__theme-lines {
+  width: 56%;
+  height: 6px;
+  border-radius: 4px;
+  background: currentColor;
+  opacity: 0.14;
+}
+
+.hi0-macset__theme-glyph {
+  position: relative;
+  z-index: 2;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: rgb(255 255 255 / 0.92);
+  color: #1868c4;
+  box-shadow: 0 2px 8px rgb(15 23 42 / 14%);
+}
+
+.hi0-macset__theme-preview--dark .hi0-macset__theme-glyph {
+  background: rgb(16 22 33 / 0.94);
+  color: #7cc0ff;
+  box-shadow: inset 0 1px 0 rgb(196 226 248 / 16%), 0 2px 8px rgb(0 0 0 / 55%);
+}
+
+.hi0-macset__theme-preview--system .hi0-macset__theme-glyph {
+  background: var(--hi0-card);
+  color: var(--hi0-accent);
+  border: 1px solid var(--hi0-border);
+}
+
+.hi0-macset__theme-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-macset__theme-card[data-selected='true'] .hi0-macset__theme-label {
+  color: var(--hi0-ink-strong);
+  font-weight: 600;
+}
+
+.hi0-macset__theme-check {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--hi0-accent);
+  color: #ffffff;
+  display: grid;
+  place-items: center;
+}
+
+/* ── Wallpaper Custom Upload Slot & Clear More Tile ── */
+.hi0-macset__wp-thumb--upload {
+  display: grid;
+  place-items: center;
+  background: var(--hi0-sunken);
+  border: 1.5px dashed var(--hi0-border-strong);
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-macset__wp-card:hover .hi0-macset__wp-thumb--upload {
+  border-color: var(--hi0-accent);
+  background: var(--hi0-accent-soft);
+  color: var(--hi0-accent);
+}
+
+.hi0-macset__wp-thumb--custom-filled {
+  position: relative;
+}
+
+.hi0-macset__wp-thumb-hit {
+  position: absolute;
+  inset: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.hi0-macset__wp-custom-actions {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  z-index: 4;
+  display: inline-flex;
+  gap: 4px;
+  opacity: 0;
+  transition: opacity 130ms ease;
+}
+
+.hi0-macset__wp-thumb--custom-filled:hover .hi0-macset__wp-custom-actions,
+.hi0-macset__wp-thumb--custom-filled:focus-within .hi0-macset__wp-custom-actions {
+  opacity: 1;
+}
+
+.hi0-macset__wp-custom-act {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 0;
+  background: rgb(11 14 19 / 0.78);
+  color: #ffffff;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.hi0-macset__wp-custom-act:hover {
+  background: var(--hi0-accent);
+}
+
+.hi0-macset__wp-custom-act--danger:hover {
+  background: var(--hi0-danger);
+}
+
+.hi0-macset__wp-overlay-icon--labeled {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.hi0-macset__wp-more-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.hi0-macset__wp-more-label {
+  font-size: 11px;
+  font-weight: 540;
+  line-height: 1.2;
+}
+
+/* ── Resources Discrete Range Sliders ── */
+.hi0-macset__slider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+}
+
+.hi0-macset__slider-badge {
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--hi0-accent-soft);
+  color: var(--hi0-accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.hi0-macset__discrete-slider {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  padding-top: 4px;
+}
+
+.hi0-macset__range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 24px;
+  padding: 9px 0;
+  background: linear-gradient(
+    90deg,
+    var(--hi0-accent) 0%,
+    var(--hi0-accent) var(--hi0-range-pct, 50%),
+    var(--hi0-sunken) var(--hi0-range-pct, 50%),
+    var(--hi0-sunken) 100%
+  );
+  background-clip: content-box;
+  border-radius: 999px;
+  outline: none;
+  cursor: pointer;
+  touch-action: pan-y;
+}
+
+.hi0-macset__range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 2px solid var(--hi0-accent);
+  box-shadow: 0 1px 4px rgb(15 23 42 / 22%);
+  cursor: pointer;
+  transition: transform 120ms ease, box-shadow 120ms ease;
+}
+
+.hi0-macset__range::-webkit-slider-thumb:hover {
+  transform: scale(1.1);
+  box-shadow: 0 0 0 4px var(--hi0-accent-soft), 0 2px 6px rgb(15 23 42 / 24%);
+}
+
+:root[data-theme='dark'] .hi0-macset__range::-webkit-slider-thumb {
+  background: #eaf0f7;
+  box-shadow: 0 2px 6px rgb(0 0 0 / 55%);
+}
+
+.hi0-macset__range-ticks {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.hi0-macset__range-tick {
+  border: 0;
+  background: transparent;
+  min-height: 24px;
+  min-width: 28px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--hi0-ink-tertiary);
+  cursor: pointer;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.hi0-macset__range-tick:hover {
+  color: var(--hi0-ink-strong);
+  background: var(--hi0-sunken);
+}
+
+.hi0-macset__range-tick[data-active='true'] {
+  color: var(--hi0-accent);
+  font-weight: 600;
+}
+
+/* ── AI Users GUI Orb Grid (Reuses Onboarding Icons & Switch 2 Iridescent Ring) ── */
+.hi0-ai-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 10px 6px;
+  padding: 16px 12px 14px;
+}
+
+.hi0-ai-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  padding: 10px 6px 8px;
+  border: 0;
+  border-radius: 14px;
+  background: transparent;
+  cursor: pointer;
+  outline: none;
+  text-align: center;
+  transition: background-color 130ms ease, opacity 140ms ease;
+}
+
+.hi0-ai-tile:hover,
+.hi0-ai-tile:focus-visible {
+  background: rgba(17, 19, 24, 0.04);
+}
+
+:root[data-theme='dark'] .hi0-ai-tile:hover,
+:root[data-theme='dark'] .hi0-ai-tile:focus-visible {
+  background: rgba(255, 255, 255, 0.055);
+}
+
+.hi0-ai-tile--muted {
+  opacity: 0.78;
+}
+
+.hi0-ai-tile--muted:hover {
+  opacity: 1;
+}
+
+.hi0-ai-orb {
+  position: relative;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  transition: transform 180ms var(--ease-standard, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.hi0-ai-orb .hi0-ob-brand-icon {
+  width: 54%;
+  height: 54%;
+  display: block;
+  object-fit: contain;
+  pointer-events: none;
+}
+
+.hi0-ai-orb--fullbleed .hi0-ob-brand-icon {
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+}
+
+.hi0-ai-orb .hi0-ob-brand-icon--invert {
+  filter: invert(1);
+}
+
+.hi0-ai-orb.hi0-ob-av-claude {
+  background: #fbf7f3;
+  box-shadow: inset 0 0 0 1px rgb(26 48 69 / 8%);
+}
+
+.hi0-ai-orb.hi0-ob-av-dark {
+  background: #0b0e13;
+  box-shadow: inset 0 0 0 1px rgb(196 226 248 / 12%);
+}
+
+.hi0-ai-orb.hi0-ob-av-light {
+  background: #ffffff;
+  box-shadow: inset 0 0 0 1px rgb(26 48 69 / 8%);
+}
+
+.hi0-ai-orb.hi0-ob-av-custom {
+  background: #4e5e70;
+}
+
+.hi0-ai-orb--md {
+  width: 58px;
+  height: 58px;
+}
+
+.hi0-ai-orb--lg {
+  width: 56px;
+  height: 56px;
+}
+
+:root[data-theme='dark'] .hi0-ai-orb.hi0-ob-av-dark {
+  background: #141a24;
+  box-shadow:
+    inset 0 1px 0 rgb(196 226 248 / 15%),
+    inset 0 0 0 1px rgb(196 226 248 / 9%);
+}
+
+.hi0-ai-orb[data-disabled='true'] {
+  opacity: 0.5;
+  filter: grayscale(0.4);
+}
+
+.hi0-ai-orb::before {
+  content: '';
+  position: absolute;
+  inset: -3.5px;
+  border-radius: 50%;
+  padding: 2.2px;
+  background: var(--hi0-iridescent);
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms ease;
+}
+
+.hi0-ai-tile:hover .hi0-ai-orb,
+.hi0-ai-tile:focus-visible .hi0-ai-orb {
+  transform: translateY(-2px);
+}
+
+.hi0-ai-tile:hover .hi0-ai-orb::before,
+.hi0-ai-tile:focus-visible .hi0-ai-orb::before {
+  opacity: 1;
+}
+
+.hi0-ai-orb--add {
+  background: var(--hi0-sunken);
+  border: 1.5px dashed var(--hi0-border-strong);
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-ai-tile:hover .hi0-ai-orb--add {
+  border-color: transparent;
+  color: var(--hi0-accent);
+  background: var(--hi0-accent-soft);
+}
+
+.hi0-ai-orb__initials {
+  color: #ffffff;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.hi0-ai-orb__badge {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  border: 2px solid var(--hi0-card);
+  display: grid;
+  place-items: center;
+  color: #ffffff;
+}
+
+.hi0-ai-orb__badge--live {
+  background: var(--hi0-success);
+}
+
+.hi0-ai-orb__badge--wait {
+  width: 14px;
+  height: 14px;
+  background: var(--hi0-accent);
+}
+
+.hi0-ai-tile__name {
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--hi0-ink-strong);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-ai-tile__meta {
+  font-size: 11px;
+  color: var(--hi0-ink-tertiary);
+  line-height: 1.25;
+}
+
+.hi0-ai-tile__meta[data-live='true'] {
+  color: var(--hi0-success);
+  font-weight: 560;
+}
+
+/* ── AI User Drill-Down Detail Subpage ── */
+.hi0-ai-detail-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hi0-ai-detail-hero {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 16px;
+}
+
+.hi0-ai-detail-hero__text {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.hi0-ai-detail-hero__title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--hi0-ink-strong);
+  letter-spacing: -0.015em;
+}
+
+.hi0-ai-detail-hero__badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.hi0-ai-detail-hero__cta {
+  flex-shrink: 0;
+}
+
+.hi0-ai-skills-bar {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--hi0-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hi0-ai-pill-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.hi0-ai-pill-tab {
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  color: var(--hi0-ink-secondary);
+  font-size: 12px;
+  font-weight: 520;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.hi0-ai-pill-tab:hover {
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-ai-pill-tab[data-active='true'] {
+  background: var(--hi0-accent-soft);
+  color: var(--hi0-accent);
+  font-weight: 600;
+}
+
+.hi0-ai-skills-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.hi0-ai-skill-row {
+  padding: 11px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hi0-ai-skill-row + .hi0-ai-skill-row {
+  border-top: 1px solid var(--hi0-border);
+}
+
+.hi0-ai-skill-row__top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.hi0-ai-skill-row__desc {
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-ai-skill-row__path {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--hi0-ink-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── Dedicated Apps Management Table (macOS Storage-Style Cloud & Abyss) ── */
+
+@media (prefers-reduced-motion: reduce) {
+  .hi0-macset__nav-item,
+.hi0-macset__theme-card,
+.hi0-macset__theme-preview,
+.hi0-macset__wp-card,
+.hi0-macset__wp-photo-tile,
+.hi0-macset__wp-more-tile,
+.hi0-macset__range::-webkit-slider-thumb,
+.hi0-ai-tile {
+    transition: opacity 120ms ease, background-color 120ms ease, border-color 120ms ease;
+  }
+  .hi0-macset__wp-photo-tile:hover,
+.hi0-macset__wp-photo-tile:focus-visible,
+.hi0-macset__range::-webkit-slider-thumb:hover {
+    transform: none;
+  }
+  .hi0-spin {
+    animation: none;
+  }
+}
+
+/* Grouped Preference Cards */
+.hi0-pref-stack {
+  display: grid;
+  gap: 14px;
+  align-content: start;
+}

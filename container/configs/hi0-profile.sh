@@ -25,10 +25,22 @@ export HISTFILESIZE=20000
 # Private-group umask for unified unprivileged guiuser (UID 1000, GID 1000)
 umask 0022
 
-# Automatically wire host Docker relay socket when enabled by Hi0 Hub
-if [ -S /run/hi0-docker/docker.sock ] && [ -z "${DOCKER_HOST:-}" ]; then
-  export DOCKER_HOST="unix:///run/hi0-docker/docker.sock"
+# Propagate Host Egress Proxy settings (upper & lower case) for L7 allowlisting
+if [ -f /run/hi0-proxy.env ] && [ ! -L /run/hi0-proxy.env ]; then
+  . /run/hi0-proxy.env
 fi
+_hi0_proxy_base="${HI0_EGRESS_PROXY_URL:-${HTTP_PROXY:-${http_proxy:-}}}"
+if [ -n "$_hi0_proxy_base" ] || [ -n "${HTTPS_PROXY:-${https_proxy:-}}" ] || [ -n "${ALL_PROXY:-${all_proxy:-}}" ]; then
+  export HTTP_PROXY="${HTTP_PROXY:-${http_proxy:-$_hi0_proxy_base}}"
+  export HTTPS_PROXY="${HTTPS_PROXY:-${https_proxy:-$_hi0_proxy_base}}"
+  export ALL_PROXY="${ALL_PROXY:-${all_proxy:-$_hi0_proxy_base}}"
+  export NO_PROXY="${NO_PROXY:-${no_proxy:-localhost,127.0.0.1,::1,.localhost}}"
+  export http_proxy="$HTTP_PROXY"
+  export https_proxy="$HTTPS_PROXY"
+  export all_proxy="$ALL_PROXY"
+  export no_proxy="$NO_PROXY"
+fi
+unset _hi0_proxy_base
 
 # Pure-Wayland / container-friendly GUI runtime hints for user-installed & Agent-built apps
 export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-GNOME}"

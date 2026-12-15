@@ -1,9 +1,5 @@
 /**
  * Isolated Dynamic Island & Execution Stream UI Suite (`agent-island`).
- *
- * Preserved as a clean, self-contained surface for Hi0's own System Agent / AI OS
- * workbench while keeping external MCP Computer Use views focused strictly on
- * screen-bound live execution and Deliverable Studios.
  */
 export {
   AgentActivityDrawer,
@@ -11,9 +7,13 @@ export {
   type AgentActivityDrawerProps,
 } from './AgentActivityDrawer';
 export {
-  ActivityHierarchyPanel,
-  type ActivityHierarchyPanelProps,
-} from './ActivityHierarchyPanel';
+  ActivityTimeline,
+  SpamSafeCopyButton,
+  computeRingSegments,
+  formatClockElapsed,
+  formatDurationMs,
+  type ActivityTimelineProps,
+} from './ActivityTimeline';
 export {
   DynamicIslandConnectView,
   type DynamicIslandConnectViewProps,

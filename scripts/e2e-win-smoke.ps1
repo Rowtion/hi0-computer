@@ -3,12 +3,12 @@
 .SYNOPSIS
   End-to-end Windows installer & runtime smoke test for Hi0 Computer.
   Verifies:
-    1. Silent NSIS per-user installation (/S) + installed layout + HKCU registry metadata
+    1. Silent Inno Setup installation (/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-) + installed layout + HKLM registry metadata
     2. Launching installed Hi0.exe -> bundled node.exe Hub readiness -> /api/status, /, /api/system/bootstrap
     3. Single-instance Named Mutex guard (second Hi0.exe exits cleanly without disrupting first)
     4. Bundled MCP stdio JSON-RPC (initialize + tools/list -> 4 Code Mode tools)
     5. Win32 Job Object cleanup (hard-killing Hi0.exe immediately tears down child node.exe Hub)
-    6. Silent NSIS uninstallation (Uninstall.exe /S) + clean file & registry removal
+    6. Silent Inno Setup uninstallation (unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART) + clean file & registry removal
 #>
 [CmdletBinding()]
 param(
@@ -29,11 +29,13 @@ if (-not $SetupExe) {
 Write-Host "E2E Smoke Test using installer: $SetupExe"
 
 $InstallDir = Join-Path $env:ProgramFiles 'Hi0'
-$RegKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hi0Computer'
+$RegKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hi0Computer_is1'
+$InstallDirRegKey = 'HKLM:\Software\Hi0Computer'
 $Hi0Exe = Join-Path $InstallDir 'Hi0.exe'
-$UninstallExe = Join-Path $InstallDir 'Uninstall.exe'
+$UninstallExe = Join-Path $InstallDir 'unins000.exe'
 $BundledNode = Join-Path $InstallDir 'runtime\node.exe'
 $BundledCli = Join-Path $InstallDir 'runtime\packages\wland-hub\dist\cli.js'
+$BundledHi0Cli = Join-Path $InstallDir 'runtime\packages\wland-hub\dist\hi0-cli.js'
 $BundledMcp = Join-Path $InstallDir 'runtime\packages\mcp-server\dist\stdio.js'
 $BundledConsole = Join-Path $InstallDir 'runtime\apps\space-console\dist\index.html'
 $LogsDir = Join-Path $env:LOCALAPPDATA 'Hi0\logs'
@@ -48,14 +50,14 @@ function Dump-Hi0Logs {
   }
 }
 
-# 1. Silent NSIS Install
-Write-Host '[1/6] Running silent NSIS install...'
-$installProc = Start-Process -FilePath $SetupExe -ArgumentList '/S' -Wait -PassThru
+# 1. Silent Inno Setup Install
+Write-Host '[1/6] Running silent Inno Setup install...'
+$installProc = Start-Process -FilePath $SetupExe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-' -Wait -PassThru
 if ($installProc.ExitCode -ne 0) {
-  throw "NSIS silent install failed with exit code $($installProc.ExitCode)"
+  throw "Inno Setup silent install failed with exit code $($installProc.ExitCode)"
 }
 
-foreach ($required in @($Hi0Exe, $UninstallExe, $BundledNode, $BundledCli, $BundledMcp, $BundledConsole)) {
+foreach ($required in @($Hi0Exe, $UninstallExe, $BundledNode, $BundledCli, $BundledHi0Cli, $BundledMcp, $BundledConsole)) {
   if (-not (Test-Path $required)) {
     throw "Expected installed file missing: $required"
   }
@@ -63,6 +65,10 @@ foreach ($required in @($Hi0Exe, $UninstallExe, $BundledNode, $BundledCli, $Bund
 $reg = Get-ItemProperty -Path $RegKey -ErrorAction Stop
 if ($reg.DisplayName -ne 'Hi0 Computer') {
   throw "Unexpected Uninstall DisplayName: $($reg.DisplayName)"
+}
+$installReg = Get-ItemProperty -Path $InstallDirRegKey -ErrorAction Stop
+if (-not $installReg.InstallDir) {
+  throw "Expected InstallDir value missing in $InstallDirRegKey"
 }
 Write-Host "  OK: Installed to $InstallDir (version $($reg.DisplayVersion))"
 
@@ -212,15 +218,15 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
   $env:HI0_DISABLE_UPDATE_CHECK = $prevDisableUpdate
 }
 
-# 6. Silent NSIS Uninstall
-Write-Host '[6/6] Running silent NSIS uninstall...'
-$uninstProc = Start-Process -FilePath $UninstallExe -ArgumentList '/S' -Wait -PassThru
+# 6. Silent Inno Setup Uninstall
+Write-Host '[6/6] Running silent Inno Setup uninstall...'
+$uninstProc = Start-Process -FilePath $UninstallExe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
 if ($uninstProc.ExitCode -ne 0) {
-  throw "NSIS silent uninstall failed with exit code $($uninstProc.ExitCode)"
+  throw "Inno Setup silent uninstall failed with exit code $($uninstProc.ExitCode)"
 }
-# NSIS self-deleting uninstaller copies itself to %TEMP% and runs asynchronously; wait briefly for files to clear
+# Inno Setup uninstaller stages a temporary copy to remove unins000.exe cleanly; wait briefly for files to clear
 for ($i = 0; $i -lt 25; $i++) {
-  if (-not (Test-Path $Hi0Exe) -and -not (Test-Path $RegKey)) {
+  if (-not (Test-Path $Hi0Exe) -and -not (Test-Path $RegKey) -and -not (Test-Path $InstallDirRegKey)) {
     break
   }
   Start-Sleep -Milliseconds 300
@@ -234,5 +240,12 @@ if (Test-Path (Join-Path $InstallDir 'runtime')) {
 if (Test-Path $RegKey) {
   throw "Uninstall registry key still exists after uninstall: $RegKey"
 }
-Write-Host '  OK: Cleanly uninstalled files and registry metadata'
+if (Test-Path $InstallDirRegKey) {
+  throw "InstallDir registry key still exists after uninstall: $InstallDirRegKey"
+}
+$ProgramDataHi0 = Join-Path $env:ProgramData 'Hi0'
+if (Test-Path $ProgramDataHi0) {
+  throw "ProgramData Hi0 directory still exists after uninstall: $ProgramDataHi0"
+}
+Write-Host '  OK: Cleanly uninstalled files, ProgramData, and registry metadata'
 Write-Host 'ALL WINDOWS E2E SMOKE CHECKS PASSED!'

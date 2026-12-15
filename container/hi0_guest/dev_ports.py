@@ -1,4 +1,4 @@
-"""Guest dev-port discovery, loopback socket UID auth guard, and bidirectional non-blocking TCP relay."""
+"""Guest dev-port discovery and bidirectional non-blocking TCP relay."""
 
 from __future__ import annotations
 
@@ -9,11 +9,6 @@ import select
 import socket
 import struct
 import time
-
-try:
-    import pwd
-except ImportError:  # pragma: no cover - Windows host fallback
-    pwd = None  # type: ignore[assignment]
 
 from . import launcher_attr
 
@@ -44,109 +39,20 @@ def _slugify_dev_alias(raw: str) -> str:
     return cleaned[:32].rstrip("-")
 
 
-def _normalize_ip(raw_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    if not raw_ip:
-        return None
-    clean = raw_ip.strip().split("%", 1)[0]
+def _parse_proc_net_bind_ip(hex_ip: str, is_v6: bool) -> str:
+    """Decode Linux `/proc/net/tcp{,6}` local hex address to canonical IP string (`0.0.0.0`, `::`, or actual IP)."""
     try:
-        ip_obj = ipaddress.ip_address(clean)
-    except ValueError:
-        return None
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        return ip_obj.ipv4_mapped
-    return ip_obj
-
-
-def _is_loopback_ip(raw_ip: str) -> bool:
-    ip_obj = _normalize_ip(raw_ip)
-    return ip_obj is not None and ip_obj.is_loopback
-
-
-def _is_same_host_ip(peer_ip: str, local_ip: str) -> bool:
-    if _is_loopback_ip(peer_ip):
-        return True
-    norm_peer = _normalize_ip(peer_ip)
-    norm_local = _normalize_ip(local_ip)
-    return norm_peer is not None and norm_local is not None and norm_peer == norm_local
-
-
-def _parse_proc_net_endpoint(token: str) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address | None, int | None]:
-    if ":" not in token:
-        return None, None
-    hex_ip, hex_port = token.split(":", 1)
-    try:
-        port = int(hex_port, 16)
-    except ValueError:
-        return None, None
-    try:
-        if len(hex_ip) == 8:
-            ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.IPv4Address(
-                struct.pack("=I", int(hex_ip, 16))
-            )
-            return ip_obj, port
-        if len(hex_ip) == 32:
+        if not is_v6 and len(hex_ip) == 8:
+            return str(ipaddress.IPv4Address(struct.pack("=I", int(hex_ip, 16))))
+        if is_v6 and len(hex_ip) == 32:
             words = [int(hex_ip[i : i + 8], 16) for i in range(0, 32, 8)]
             ip6 = ipaddress.IPv6Address(struct.pack("=4I", *words))
             if ip6.ipv4_mapped is not None:
-                return ip6.ipv4_mapped, port
-            return ip6, port
+                return str(ip6.ipv4_mapped)
+            return str(ip6)
     except (ValueError, struct.error):
-        return None, None
-    return None, None
-
-
-def _resolve_blocked_local_uids() -> set[int]:
-    """Return local container UIDs explicitly blocked via HI0_BLOCKED_LOCAL_UIDS (unified guiuser model)."""
-    raw = os.environ.get("HI0_BLOCKED_LOCAL_UIDS")
-    if raw is not None and raw.strip():
-        uids: set[int] = set()
-        for tok in re.split(r"[\s,;]+", raw.strip()):
-            if tok.isdigit():
-                uids.add(int(tok))
-        return uids
-    return set()
-
-
-def _lookup_loopback_peer_uid(
-    peer_ip: str,
-    peer_port: int,
-    local_ip: str,
-    local_port: int,
-) -> int | None:
-    """Inspect `/proc/net/tcp` and `/proc/net/tcp6` to find the local in-container UID owning a client socket."""
-    norm_peer = _normalize_ip(peer_ip)
-    if norm_peer is None:
-        return None
-    norm_local = _normalize_ip(local_ip)
-    tcp_paths = launcher_attr("PROC_NET_TCP_PATHS", PROC_NET_TCP_PATHS)
-
-    for proto_path in tcp_paths:
-        if not proto_path or not os.path.isfile(proto_path):
-            continue
-        try:
-            with open(proto_path, "r", encoding="utf-8", errors="ignore") as f:
-                lines = f.readlines()[1:]
-        except OSError:
-            continue
-        for line in lines:
-            parts = line.split()
-            if len(parts) < 8:
-                continue
-            if parts[3] == "0A":  # skip TCP_LISTEN sockets
-                continue
-            src_ip, src_port = _parse_proc_net_endpoint(parts[1])
-            if src_port != peer_port or src_ip != norm_peer:
-                continue
-            dst_ip, dst_port = _parse_proc_net_endpoint(parts[2])
-            if dst_port != local_port:
-                continue
-            if norm_local is not None and dst_ip is not None and dst_ip != norm_local:
-                continue
-            try:
-                return int(parts[7])
-            except ValueError:
-                continue
-    return None
+        pass
+    return "::" if is_v6 else "0.0.0.0"
 
 
 def _parse_proc_net_listen_inodes() -> list[dict]:
@@ -164,10 +70,7 @@ def _parse_proc_net_listen_inodes() -> list[dict]:
             continue
         for line in lines:
             parts = line.split()
-            if len(parts) < 10:
-                continue
-            state = parts[3]
-            if state != "0A":  # TCP_LISTEN
+            if len(parts) < 10 or parts[3] != "0A":  # TCP_LISTEN
                 continue
             local_addr = parts[1]
             if ":" not in local_addr:
@@ -180,10 +83,7 @@ def _parse_proc_net_listen_inodes() -> list[dict]:
                 continue
             if not _is_allowed_dev_port(port):
                 continue
-            if is_v6:
-                bind = "::" if hex_ip == "00000000000000000000000000000000" else "::1"
-            else:
-                bind = "0.0.0.0" if hex_ip == "00000000" else "127.0.0.1"
+            bind = _parse_proc_net_bind_ip(hex_ip, is_v6)
             prev = found.get(port)
             if prev is None:
                 found[port] = {"port": port, "bind": bind, "inodes": {inode}}
@@ -235,8 +135,7 @@ def _map_inodes_to_processes(target_inodes: set[int]) -> dict[int, dict]:
             pass
         try:
             with open(os.path.join(proc_root, pid_str, "cmdline"), "rb") as f:
-                raw = f.read().replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
-                cmdline = raw[:200]
+                cmdline = f.read().replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()[:200]
         except OSError:
             pass
         try:

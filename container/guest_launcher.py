@@ -1,45 +1,34 @@
 #!/usr/bin/env python3
-"""Minimal guest app launcher & private CDP/AT-SPI2 bridge for Hi0 App Runtime."""
+"""Minimal guest app launcher & AT-SPI2 / dev-port bridge for Hi0 App Runtime."""
 
-import base64
 from email.parser import HeaderParser
-try:
-    import fcntl
-except ImportError:  # Windows host running cross-platform unit tests
-    fcntl = None  # type: ignore[assignment]
 import glob
 import hashlib
 import hmac
-import html
-import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.metadata
 import json
-import math
 import os
-import posixpath
 try:
     import pwd
 except ImportError:
     pwd = None  # type: ignore[assignment]
 import re
-import secrets
 import shlex
-import stat
 import shutil
 import socket
-import struct
+import stat
 import subprocess
 import sys
-import tarfile
 import threading
 import time
 import urllib.parse
-import urllib.request
 
 _SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SELF_DIR not in sys.path:
     sys.path.insert(0, _SELF_DIR)
+
+MAX_JSON_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB request body cap
 
 PROC_ROOT = "/proc"
 DPKG_STATUS_PATH = "/var/lib/dpkg/status"
@@ -201,13 +190,13 @@ def _gui_env(wayland_display: str = "wayland-0") -> dict[str, str]:
     env = os.environ.copy()
     # Never leak the Hub<->launcher auth token into child GUI applications
     env.pop("HI0_LAUNCHER_TOKEN", None)
-    user_paths = "/opt/hi0-apps/user/bin:/opt/hi0-apps/user/py-tools/bin:/opt/hi0-apps/user/npm-global/bin:/opt/hi0-apps/user/bun/bin:/home/guiuser/.local/bin:/usr/games"
+    user_paths = "/opt/hi0-apps/user/bin:/opt/hi0-apps/user/python/bin:/opt/hi0-apps/user/npm-global/bin:/opt/hi0-apps/user/bun/bin:/home/guiuser/.local/bin:/usr/games"
     base_path = env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
     env.update(
         {
             "HOME": "/home/guiuser",
             "PATH": f"{user_paths}:{base_path}" if "/opt/hi0-apps/user/bin" not in base_path else base_path,
-            "PYTHONUSERBASE": "/opt/hi0-apps/user/py-tools",
+            "PYTHONUSERBASE": "/opt/hi0-apps/user/python",
             "NPM_CONFIG_PREFIX": "/opt/hi0-apps/user/npm-global",
             "UV_TOOL_DIR": "/opt/hi0-apps/user/uv/tools",
             "UV_TOOL_BIN_DIR": "/opt/hi0-apps/user/bin",
@@ -286,18 +275,21 @@ def read_firewall_status() -> dict:
         if not isinstance(raw, dict):
             return {"firewallActive": False, "egressMode": "all", "allowedDomains": [], "blockedCidrs": []}
         cidrs = [str(c) for c in (raw.get("blockedCidrs") or []) if isinstance(c, str) and c]
-        mode = str(raw.get("egressMode") or "all").strip().lower()
+        mode = str(raw.get("mode") or raw.get("egressMode") or "all").strip().lower()
         if mode not in ("all", "allowlist", "none"):
             mode = "all"
         allowed = [str(d) for d in (raw.get("allowedDomains") or []) if isinstance(d, str) and d]
         out: dict = {
             "firewallActive": bool(raw.get("firewallActive")),
+            "mode": mode,
             "egressMode": mode,
             "allowedDomains": allowed,
             "blockedCidrs": cidrs,
         }
-        if isinstance(raw.get("resolvedIpCount"), int):
-            out["resolvedIpCount"] = raw["resolvedIpCount"]
+        if isinstance(raw.get("egressProxyPort"), int):
+            out["egressProxyPort"] = raw["egressProxyPort"]
+        if isinstance(raw.get("wslConfinement"), str) and raw["wslConfinement"]:
+            out["wslConfinement"] = raw["wslConfinement"]
         if isinstance(raw.get("error"), str) and raw["error"]:
             out["firewallError"] = raw["error"]
         return out
@@ -731,22 +723,6 @@ def reap_retired_procs() -> None:
 # Zero-custody password policy: browser password capture and /vault/* endpoints have been permanently removed.
 
 
-from hi0_guest.cdp_bridge import (
-    CDP_BUF_SHRINK_THRESHOLD,
-    CdpPipeClient,
-    CdpPortProxy,
-    MAX_CDP_BATCH_COMMANDS,
-    MAX_CDP_FRAME_BYTES,
-    MAX_CDP_PORT_CONNS,
-    _SimpleCdpWebSocket,
-    _sanitize_loopback_ws_path,
-    _validate_cdp_port,
-    _validate_ws_path,
-)
-
-CDP_CLIENT: CdpPipeClient | None = None
-CDP_PORT_PROXY = CdpPortProxy()
-
 _DPKG_CACHE_LOCK = threading.Lock()
 _DPKG_CACHE_KEY: tuple[str, int, int] | None = None
 _DPKG_INSTALLED_SET: frozenset[str] = frozenset()
@@ -802,53 +778,18 @@ def is_entry_installed(meta: dict) -> bool:
         if "execCmd" in meta and meta["execCmd"]:
             return _is_binary_available(str(meta["execCmd"][0]))
         return True
-    exec_bin = str(meta.get("exec") or "")
-    if exec_bin and os.path.isabs(exec_bin) and _is_binary_available(exec_bin):
-        pkg_name = str(meta.get("pkg") or "")
-        if pkg_name:
-            return _is_dpkg_installed(pkg_name)
-        return True
     bin_name = str(meta.get("bin") or "")
     if bin_name and _is_binary_available(bin_name):
-        # If exec is a shared wrapper like "foot" (e.g. btop), ensure pkg or bin is actually present
-        pkg_name = str(meta.get("pkg") or "")
-        if bin_name == "foot" and pkg_name and pkg_name != "foot":
-            return _is_dpkg_installed(pkg_name)
         return True
     pkg_name = str(meta.get("pkg") or "")
-    if pkg_name and _is_dpkg_installed(pkg_name):
-        return True
-    return False
+    return bool(pkg_name and _is_dpkg_installed(pkg_name))
 
 
-ALLOCATED_CDP_PORTS: dict[str, int] = {}
-
-
-def _find_free_cdp_port(start: int = 9230, end: int = 9299) -> int:
-    used = set(ALLOCATED_CDP_PORTS.values())
-    for port in range(start, end + 1):
-        if port in used:
-            continue
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            try:
-                s.bind(("127.0.0.1", port))
-                return port
-            except OSError:
-                continue
-    return start
-
-
-def merge_launch_args(
-    args: list[str],
-    cdp_port: int | str | None = None,
-    app_id: str | None = None,
-) -> list[str]:
-    """Merge duplicate --enable-features flags into a single comma-separated flag and enforce loopback CDP."""
+def merge_launch_args(args: list[str]) -> list[str]:
+    """Merge duplicate --enable-features flags into a single comma-separated flag."""
     features: list[str] = []
     seen_features: set[str] = set()
     merged: list[str] = []
-    has_debug_port = False
-    has_debug_addr = False
 
     for raw in args:
         tok = str(raw)
@@ -859,35 +800,10 @@ def merge_launch_args(
                     seen_features.add(clean)
                     features.append(clean)
             continue
-        if tok.startswith("--remote-debugging-port="):
-            has_debug_port = True
-        if tok.startswith("--remote-debugging-address="):
-            has_debug_addr = True
-            # Force loopback isolation
-            merged.append("--remote-debugging-address=127.0.0.1")
-            continue
         merged.append(tok)
 
     if features:
         merged.append(f"--enable-features={','.join(features)}")
-
-    resolved_port: int | None = None
-    if isinstance(cdp_port, int) and 1024 <= cdp_port <= 65535:
-        resolved_port = cdp_port
-    elif cdp_port == "auto":
-        if app_id and app_id in ALLOCATED_CDP_PORTS:
-            resolved_port = ALLOCATED_CDP_PORTS[app_id]
-        else:
-            resolved_port = _find_free_cdp_port()
-            if app_id:
-                ALLOCATED_CDP_PORTS[app_id] = resolved_port
-
-    if resolved_port is not None and not has_debug_port:
-        merged.append(f"--remote-debugging-port={resolved_port}")
-        has_debug_port = True
-    if has_debug_port and not has_debug_addr:
-        merged.append("--remote-debugging-address=127.0.0.1")
-
     return merged
 
 
@@ -978,25 +894,11 @@ def build_app_cmd(app: str, args: list[str] | None = None, entry: dict | None = 
                     injected.append(flag)
             has_extra_features = any(tok.startswith("--enable-features=") for tok in extra)
             if has_extra_features:
-                merged = merge_launch_args([*injected, *extra], cdp_port=entry.get("cdpPort"), app_id=app)
+                merged = merge_launch_args([*injected, *extra])
                 return [*prefix, *merged]
-            merged = merge_launch_args(injected, cdp_port=entry.get("cdpPort"), app_id=app)
+            merged = merge_launch_args(injected)
             return [*prefix, *merged, *extra]
         return [*exec_cmd, *extra]
-    if kind == "builtin":
-        bin_name = str(entry.get("exec") or entry.get("bin") or app)
-        launch_args = [str(a) for a in (entry.get("launchArgs") or []) if isinstance(a, str)]
-        default_args = [str(a) for a in (entry.get("args") or []) if isinstance(a, str)]
-        if launch_args:
-            has_positional_extra = any(not tok.startswith("-") for tok in extra)
-            fallback_args = [] if has_positional_extra else default_args
-            combined = [*launch_args, *fallback_args, *extra]
-        elif extra:
-            combined = extra
-        else:
-            combined = default_args
-        merged = merge_launch_args(combined, cdp_port=entry.get("cdpPort"), app_id=app)
-        return [bin_name, *merged]
     raise ValueError(f"Unsupported app: {app}")
 
 
@@ -1066,10 +968,10 @@ def _launch_direct_target(target: str, clean_args: list[str]) -> dict | None:
             st = os.stat(real_path)
         except OSError as err:
             return {"ok": False, "error": str(err)}
-        if (st.st_mode & 0o022) != 0 or st.st_uid in _resolve_blocked_local_uids():
+        if (st.st_mode & 0o022) != 0:
             return {
                 "ok": False,
-                "error": f"Refusing to execute group/world-writable or unprivileged-owned file as guiuser: {real_path}",
+                "error": f"Refusing to execute group/world-writable file as guiuser: {real_path}",
             }
 
         ensure_workspace_subdirs()
@@ -1430,12 +1332,6 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
 
     ensure_workspace_subdirs()
 
-    if app == "obsidian":
-        _sync_obsidian_config(CURRENT_THEME == "dark")
-    elif app == "siyuan":
-        _sync_siyuan_config(CURRENT_THEME == "dark")
-        _patch_siyuan_native_frame()
-
     cmd = build_app_cmd(app, clean_args or None, entry=entry)
     env = _gui_env()
     _apply_gpu_env(env)
@@ -1585,12 +1481,7 @@ def is_running(
         meta = by_id.get(app)
     if not meta:
         return False, None
-    if meta.get("kind") == "cli":
-        return False, None
-    bin_name = str(meta.get("bin") or meta.get("exec") or "")
-    # For shared launchers (e.g. libreoffice --writer/--calc/--impress), rely on PROCESSES tracking or Wayland window matching
-    if os.path.basename(bin_name) in ("libreoffice", "soffice") and meta.get("launchArgs"):
-        return False, None
+    bin_name = str(meta.get("bin") or "")
     comm = os.path.basename(bin_name)[:15]
     if not comm:
         return False, None
@@ -1642,7 +1533,6 @@ def read_resource_profile() -> dict:
 
 
 CURRENT_THEME = "dark"
-PY_PKG_SPEC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-\[\],>=<!~]{0,120}$")
 CURATED_CLI_TOOLS = [
     ("python3", ["--version"]),
     ("pip3", ["--version"]),
@@ -1665,14 +1555,9 @@ CURATED_CLI_TOOLS = [
 from hi0_guest.theme_sync import (
     _copy_theme_asset,
     _discover_foot_ptys,
-    _foot_supports_sigusr_theme_switch,
     _parse_foot_osc_palette,
-    _patch_siyuan_native_frame,
     _resolve_theme_asset,
-    _sync_app_themes_and_profiles,
     _sync_foot_ptys_osc,
-    _sync_obsidian_config,
-    _sync_siyuan_config,
     _update_gtk_ini_dark,
     apply_theme,
 )
@@ -1915,81 +1800,6 @@ def inspect_environment() -> dict:
     }
 
 
-def manage_python_packages(action: str, packages: list[str]) -> dict:
-    """Install or uninstall Python packages cleanly inside the isolated container."""
-    clean_specs: list[str] = []
-    for raw in packages:
-        spec = str(raw).strip()
-        if not spec:
-            continue
-        if not PY_PKG_SPEC_RE.match(spec):
-            return {"ok": False, "error": f"Invalid Python package specifier: {spec}"}
-        clean_specs.append(spec)
-    if not clean_specs:
-        return {"ok": False, "error": "Provide at least one Python package name"}
-
-    uv_bin = shutil.which("uv")
-    pip_bin = shutil.which("pip3") or shutil.which("pip")
-    venv_dir = "/home/guiuser/.local/share/hi0-venv"
-    venv_py = os.path.join(venv_dir, "bin", "python3")
-    venv_pip = os.path.join(venv_dir, "bin", "pip")
-    is_root = os.geteuid() == 0
-
-    cmd: list[str]
-    if action == "install":
-        if uv_bin:
-            if is_root:
-                cmd = [uv_bin, "pip", "install", "--system", "--break-system-packages", *clean_specs]
-            else:
-                if not os.path.isfile(venv_py):
-                    os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
-                    subprocess.run([uv_bin, "venv", venv_dir], capture_output=True, text=True, timeout=30.0)
-                cmd = [uv_bin, "pip", "install", "--python", venv_py, *clean_specs]
-        elif pip_bin:
-            cmd = [pip_bin, "install", "--break-system-packages", *clean_specs]
-        else:
-            if not os.path.isfile(venv_pip):
-                os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
-                subprocess.run([sys.executable, "-m", "venv", venv_dir], capture_output=True, text=True, timeout=30.0)
-            if not os.path.isfile(venv_pip):
-                return {"ok": False, "error": "Neither uv nor pip is installed in this container"}
-            cmd = [venv_pip, "install", *clean_specs]
-    elif action == "uninstall":
-        if uv_bin:
-            if is_root:
-                cmd = [uv_bin, "pip", "uninstall", "--system", "--break-system-packages", *clean_specs]
-            elif os.path.isfile(venv_py):
-                cmd = [uv_bin, "pip", "uninstall", "--python", venv_py, *clean_specs]
-            else:
-                return {"ok": False, "error": "No user Python venv found to uninstall from"}
-        elif pip_bin:
-            cmd = [pip_bin, "uninstall", "-y", "--break-system-packages", *clean_specs]
-        elif os.path.isfile(venv_pip):
-            cmd = [venv_pip, "uninstall", "-y", *clean_specs]
-        else:
-            return {"ok": False, "error": "Neither uv nor pip is installed in this container"}
-    else:
-        return {"ok": False, "error": f"Unsupported action: {action}"}
-
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180.0)
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": "Python package operation timed out (180s)"}
-    except Exception as err:
-        return {"ok": False, "error": str(err)}
-
-    output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-4000:]
-    if proc.returncode != 0:
-        return {"ok": False, "error": output or f"Command failed with exit code {proc.returncode}"}
-    return {
-        "ok": True,
-        "action": action,
-        "packages": clean_specs,
-        "output": output,
-        "env": inspect_environment(),
-    }
-
-
 def status_payload() -> dict:
     reap_retired_procs()
     entries, _ = _resolve_all_apps()
@@ -2014,8 +1824,6 @@ def status_payload() -> dict:
             "pid": pid,
             "pinnedInDock": bool(meta.get("pinnedInDock", False)),
         }
-        if meta.get("url"):
-            item["url"] = str(meta["url"])
         if isinstance(meta.get("wmAppIds"), list) and meta["wmAppIds"]:
             item["wmAppIds"] = [str(w) for w in meta["wmAppIds"] if isinstance(w, str) and w]
         apps.append(item)
@@ -2025,7 +1833,6 @@ def status_payload() -> dict:
     out: dict = {
         "ok": True,
         "waylandReady": os.path.exists(WAYLAND_SOCKET),
-        "cdpReady": bool(CDP_CLIENT is not None and not CDP_CLIENT._closed),
         "firewallActive": fw["firewallActive"],
         "blockedCidrs": fw["blockedCidrs"],
         "theme": CURRENT_THEME,
@@ -2078,20 +1885,29 @@ from hi0_guest.dev_ports import (
     PROC_NET_TCP_PATHS,
     _DEV_PORT_RESERVED,
     _is_allowed_dev_port,
-    _is_loopback_ip,
-    _is_same_host_ip,
-    _lookup_loopback_peer_uid,
     _map_inodes_to_processes,
+    _parse_proc_net_bind_ip,
     _parse_proc_net_listen_inodes,
     _relay_bidirectional_sockets,
-    _resolve_blocked_local_uids,
     _slugify_dev_alias,
     discover_dev_ports,
 )
 
 ATSPI_BRIDGE = AtspiBridge()
 
-_LOCAL_GUI_STATIC_PATHS = frozenset({"/sdk/hi0-app.css"})
+
+def _connect_guest_loopback(port_num: int, timeout: float = 3.0) -> socket.socket:
+    """Connect to a guest loopback dev server, trying IPv4 127.0.0.1 first and falling back to IPv6 ::1."""
+    last_err: OSError | None = None
+    for host in ("127.0.0.1", "::1"):
+        try:
+            sock = socket.create_connection((host, port_num), timeout=timeout)
+            sock.settimeout(None)
+            return sock
+        except OSError as err:
+            last_err = err
+    assert last_err is not None
+    raise last_err
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2106,64 +1922,14 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(403, {"ok": False, "error": message})
 
     def _authorize_request(self, *, is_connect: bool = False) -> bool:
-        try:
-            peer_ip = str(self.client_address[0])
-            peer_port = int(self.client_address[1])
-            sock_name = self.connection.getsockname()
-            local_ip = str(sock_name[0])
-            local_port = int(sock_name[1])
-        except Exception:
-            peer_ip, peer_port, local_ip, local_port = "", 0, "", LAUNCHER_PORT
-
-        blocked_uids = _resolve_blocked_local_uids()
-        peer_uid: int | None = None
-        if peer_ip and peer_port > 0:
-            peer_uid = _lookup_loopback_peer_uid(peer_ip, peer_port, local_ip, local_port)
-            if peer_uid is not None and peer_uid in blocked_uids:
-                self._reject_forbidden("Forbidden: local unprivileged UID blocked", is_connect=is_connect)
-                return False
-
         expected_token = (os.environ.get("HI0_LAUNCHER_TOKEN") or "").strip()
+        if not expected_token:
+            self._reject_forbidden("Forbidden: HI0_LAUNCHER_TOKEN is not configured", is_connect=is_connect)
+            return False
         provided_token = (self.headers.get("X-Hi0-Launcher-Token") or "").strip()
-        token_valid = (
-            bool(expected_token)
-            and bool(provided_token)
-            and hmac.compare_digest(provided_token, expected_token)
-        )
-
-        if token_valid:
-            return True
-
-        # Allow in-container guiuser (strictly verified non-zero, non-blocked UID on loopback)
-        # to fetch read-only static SDK CSS (/sdk/hi0-app.css).
-        req_path = urllib.parse.urlsplit(getattr(self, "path", "") or "").path
-        is_local_gui_asset = (
-            not is_connect
-            and getattr(self, "command", "") == "GET"
-            and req_path in _LOCAL_GUI_STATIC_PATHS
-        )
-        if (
-            is_local_gui_asset
-            and _is_loopback_ip(peer_ip)
-            and peer_uid is not None
-            and peer_uid != 0
-            and peer_uid not in blocked_uids
-        ):
-            return True
-
-        if expected_token:
+        if not provided_token or not hmac.compare_digest(provided_token, expected_token):
             self._reject_forbidden("Forbidden: missing or invalid X-Hi0-Launcher-Token", is_connect=is_connect)
             return False
-
-        # Fail closed when HI0_LAUNCHER_TOKEN is not set and a local/loopback peer UID cannot be verified
-        # or resolves to uid=0 (e.g. TCP_TIME_WAIT / /proc/net/tcp miss).
-        if not peer_ip or (_is_same_host_ip(peer_ip, local_ip) and peer_uid in (None, 0)):
-            self._reject_forbidden(
-                "Forbidden: unverified loopback peer UID without X-Hi0-Launcher-Token",
-                is_connect=is_connect,
-            )
-            return False
-
         return True
 
     def _send_json(self, status: int, body: dict) -> None:
@@ -2174,18 +1940,31 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _read_json_body(self, allow_empty: bool = False) -> tuple[dict | None, str | None]:
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        if length <= 0:
-            return ({} if allow_empty else {}), None
+    def _read_json_body(self, allow_empty: bool = False) -> tuple[dict | None, str | None, int]:
+        raw_len = (self.headers.get("Content-Length") or "").strip()
+        if not raw_len:
+            return ({} if allow_empty else {}), None, 200
+        try:
+            length = int(raw_len)
+        except ValueError:
+            self.close_connection = True
+            return None, "Invalid Content-Length header", 400
+        if length < 0:
+            self.close_connection = True
+            return None, "Invalid Content-Length header", 400
+        if length > MAX_JSON_BODY_BYTES:
+            self.close_connection = True
+            return None, f"Request body too large (max {MAX_JSON_BODY_BYTES} bytes)", 413
+        if length == 0:
+            return ({} if allow_empty else {}), None, 200
         raw = self.rfile.read(length)
         try:
             body = json.loads(raw.decode("utf-8"))
         except Exception:
-            return None, "Invalid JSON"
+            return None, "Invalid JSON", 400
         if not isinstance(body, dict):
-            return None, "JSON body must be an object"
-        return body, None
+            return None, "JSON body must be an object", 400
+        return body, None, 200
 
     def do_GET(self) -> None:
         if not self._authorize_request():
@@ -2197,31 +1976,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as err:
                 self._send_json(500, {"ok": False, "error": str(err), "ports": []})
             return
-        if path == "/sdk/hi0-app.css":
-            css_path = _resolve_theme_asset("hi0-app.css")
-            if not css_path:
-                self._send_json(404, {"ok": False, "error": "hi0-app.css not found"})
-                return
-            try:
-                with open(css_path, "rb") as f:
-                    raw = f.read()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/css; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-            except OSError as err:
-                self._send_json(500, {"ok": False, "error": str(err)})
-            return
         if path == "/health":
             self._send_json(200, status_payload())
-            return
-        if path == "/apps":
-            self._send_json(200, {"ok": True, "apps": status_payload()["apps"]})
-            return
-        if path == "/firewall/status":
-            self._send_json(200, {"ok": True, **read_firewall_status()})
             return
         if path == "/launch/issues":
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -2234,34 +1990,12 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as err:
                 self._send_json(500, {"ok": False, "error": str(err)})
             return
-        if path == "/cdp/targets":
-            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-            raw_port = (qs.get("port") or [""])[0].strip()
-            if raw_port:
-                try:
-                    cdp_port = _validate_cdp_port(raw_port)
-                except ValueError as err:
-                    self._send_json(400, {"ok": False, "error": str(err), "targets": []})
-                    return
-                try:
-                    targets = CDP_PORT_PROXY.get_targets(cdp_port)
-                    self._send_json(200, {"ok": True, "targets": targets})
-                except Exception as err:
-                    self._send_json(502, {"ok": False, "error": str(err), "targets": []})
-                return
-            if CDP_CLIENT is None or CDP_CLIENT._closed:
-                self._send_json(503, {"ok": False, "error": "CDP pipe unavailable; specify ?port=<electronCdpPort>", "targets": []})
-                return
-            try:
-                targets = CDP_CLIENT.get_targets()
-                self._send_json(200, {"ok": True, "targets": targets})
-            except Exception as err:
-                self._send_json(502, {"ok": False, "error": str(err), "targets": []})
-            return
         if path == "/atspi/apps":
             try:
                 apps = ATSPI_BRIDGE.list_apps()
                 self._send_json(200, {"ok": True, "apps": apps})
+            except TimeoutError as err:
+                self._send_json(504, {"ok": False, "error": str(err), "apps": []})
             except Exception as err:
                 self._send_json(502, {"ok": False, "error": str(err), "apps": []})
             return
@@ -2352,9 +2086,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorize_request():
             return
         path = urllib.parse.urlsplit(self.path).path
-        body, err = self._read_json_body()
+        body, err, err_status = self._read_json_body()
         if err is not None or body is None:
-            self._send_json(400, {"ok": False, "error": err or "Invalid JSON"})
+            self._send_json(err_status, {"ok": False, "error": err or "Invalid JSON"})
             return
 
         if path == "/launch":
@@ -2366,102 +2100,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "error": str(exc)})
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
-            return
-        if path in ("/uninstall", "/apps/uninstall"):
-            app = str(body.get("app") or body.get("id") or "")
-            res = uninstall_app(app)
-            err_status = int(res.pop("status", 400)) if not res.get("ok") else 200
-            self._send_json(200 if res.get("ok") else err_status, res)
-            return
-        if path == "/cdp/command":
-            method = str(body.get("method", ""))
-            if not method:
-                self._send_json(400, {"ok": False, "error": "Missing CDP method"})
-                return
-            params = body.get("params")
-            if params is not None and not isinstance(params, dict):
-                self._send_json(400, {"ok": False, "error": "CDP params must be an object"})
-                return
-            target_id = body.get("targetId")
-            tid_str = str(target_id) if isinstance(target_id, str) and target_id else None
-            raw_cdp_port = body.get("cdpPort")
-            if raw_cdp_port is not None:
-                try:
-                    cdp_port = _validate_cdp_port(raw_cdp_port)
-                except ValueError as err:
-                    self._send_json(400, {"ok": False, "error": str(err)})
-                    return
-                try:
-                    out = CDP_PORT_PROXY.call(cdp_port, method, params, tid_str)
-                    self._send_json(200, {"ok": True, **out})
-                except TimeoutError as err:
-                    self._send_json(504, {"ok": False, "error": str(err)})
-                except Exception as err:
-                    self._send_json(502, {"ok": False, "error": str(err)})
-                return
-            if CDP_CLIENT is None or CDP_CLIENT._closed:
-                self._send_json(503, {"ok": False, "error": "CDP pipe unavailable; specify cdpPort"})
-                return
-            try:
-                out = CDP_CLIENT.call(method, params, tid_str)
-                self._send_json(200, {"ok": True, **out})
-            except TimeoutError as err:
-                self._send_json(504, {"ok": False, "error": str(err)})
-            except Exception as err:
-                self._send_json(502, {"ok": False, "error": str(err)})
-            return
-        if path == "/cdp/batch":
-            raw_commands = body.get("commands")
-            if not isinstance(raw_commands, list) or not raw_commands:
-                self._send_json(400, {"ok": False, "error": "commands must be a non-empty list"})
-                return
-            if len(raw_commands) > MAX_CDP_BATCH_COMMANDS:
-                self._send_json(
-                    400,
-                    {"ok": False, "error": f"commands exceeds max {MAX_CDP_BATCH_COMMANDS} items"},
-                )
-                return
-            commands: list[tuple[str, dict | None]] = []
-            for item in raw_commands:
-                if not isinstance(item, dict):
-                    self._send_json(400, {"ok": False, "error": "each batch item must be an object"})
-                    return
-                m = str(item.get("method", "")).strip()
-                if not m:
-                    self._send_json(400, {"ok": False, "error": "each batch item requires method"})
-                    return
-                p = item.get("params")
-                if p is not None and not isinstance(p, dict):
-                    self._send_json(400, {"ok": False, "error": "batch item params must be an object"})
-                    return
-                commands.append((m, p))
-            target_id = body.get("targetId")
-            tid_str = str(target_id) if isinstance(target_id, str) and target_id else None
-            raw_cdp_port = body.get("cdpPort")
-            if raw_cdp_port is not None:
-                try:
-                    cdp_port = _validate_cdp_port(raw_cdp_port)
-                except ValueError as err:
-                    self._send_json(400, {"ok": False, "error": str(err)})
-                    return
-                try:
-                    out = CDP_PORT_PROXY.call_batch(cdp_port, commands, tid_str)
-                    self._send_json(200, {"ok": True, **out})
-                except TimeoutError as err:
-                    self._send_json(504, {"ok": False, "error": str(err)})
-                except Exception as err:
-                    self._send_json(502, {"ok": False, "error": str(err)})
-                return
-            if CDP_CLIENT is None or CDP_CLIENT._closed:
-                self._send_json(503, {"ok": False, "error": "CDP pipe unavailable; specify cdpPort"})
-                return
-            try:
-                out = CDP_CLIENT.call_batch(commands, tid_str)
-                self._send_json(200, {"ok": True, **out})
-            except TimeoutError as err:
-                self._send_json(504, {"ok": False, "error": str(err)})
-            except Exception as err:
-                self._send_json(502, {"ok": False, "error": str(err)})
             return
         if path == "/atspi/observe":
             try:
@@ -2486,6 +2124,8 @@ class Handler(BaseHTTPRequestHandler):
                     include_offscreen=include_offscreen,
                 )
                 self._send_json(200, {"ok": True, **out})
+            except TimeoutError as err:
+                self._send_json(504, {"ok": False, "error": str(err)})
             except Exception as err:
                 self._send_json(502, {"ok": False, "error": str(err)})
             return
@@ -2509,6 +2149,8 @@ class Handler(BaseHTTPRequestHandler):
                     expected_name=expected_name,
                 )
                 self._send_json(200, out)
+            except TimeoutError as err:
+                self._send_json(504, {"ok": False, "error": str(err)})
             except Exception as err:
                 self._send_json(502, {"ok": False, "error": str(err)})
             return
@@ -2524,30 +2166,6 @@ class Handler(BaseHTTPRequestHandler):
             mode = str(body.get("theme") or "dark")
             res = apply_theme(mode)
             self._send_json(200 if res.get("ok") else 500, res)
-            return
-        if path == "/env/python/install":
-            raw_pkgs = body.get("packages")
-            if isinstance(raw_pkgs, str):
-                pkgs = [p for p in re.split(r"[\s,]+", raw_pkgs) if p]
-            elif isinstance(raw_pkgs, list):
-                pkgs = [str(p) for p in raw_pkgs]
-            else:
-                self._send_json(400, {"ok": False, "error": "Missing packages array or string"})
-                return
-            res = manage_python_packages("install", pkgs)
-            self._send_json(200 if res.get("ok") else 400, res)
-            return
-        if path == "/env/python/uninstall":
-            raw_pkg = body.get("package") or body.get("packages")
-            if isinstance(raw_pkg, str):
-                pkgs = [raw_pkg]
-            elif isinstance(raw_pkg, list):
-                pkgs = [str(p) for p in raw_pkg]
-            else:
-                self._send_json(400, {"ok": False, "error": "Missing package name"})
-                return
-            res = manage_python_packages("uninstall", pkgs)
-            self._send_json(200 if res.get("ok") else 400, res)
             return
         self._send_json(404, {"ok": False, "error": "Not found"})
 
@@ -2574,8 +2192,7 @@ class Handler(BaseHTTPRequestHandler):
 
         upstream: socket.socket | None = None
         try:
-            upstream = socket.create_connection(("127.0.0.1", port_num), timeout=5.0)
-            upstream.settimeout(None)
+            upstream = _connect_guest_loopback(port_num)
         except OSError as err:
             self.send_error(502, f"Cannot reach guest port {port_num}: {err}")
             return
@@ -2604,9 +2221,9 @@ class Handler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
         app_id = (query.get("id") or [""])[0]
         if not app_id:
-            body, err = self._read_json_body(allow_empty=True)
+            body, err, err_status = self._read_json_body(allow_empty=True)
             if err is not None or body is None:
-                self._send_json(400, {"ok": False, "error": err or "Invalid JSON"})
+                self._send_json(err_status, {"ok": False, "error": err or "Invalid JSON"})
                 return
             app_id = str(body.get("id") or "")
         try:

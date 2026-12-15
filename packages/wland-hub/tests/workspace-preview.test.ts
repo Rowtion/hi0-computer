@@ -1506,3 +1506,91 @@ test('Regression: omnibar /api/browser/tabs/new & /navigate resolve safe /worksp
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Wave 1 workspace-preview: /new-tab responds live to prefers-color-scheme and issueFilePreviewUrl serves scoped HTML/SVG/PDF/text previews for QuickLook', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-preview-w1-'));
+  const spaceDir = join(root, 'space');
+  const otherSpace = join(root, 'other-space');
+  mkdirSync(join(spaceDir, 'out', 'deck'), { recursive: true });
+  mkdirSync(otherSpace, { recursive: true });
+  writeFileSync(join(spaceDir, 'out', 'deck', 'index.html'), '<h1>Deck</h1>');
+  writeFileSync(join(spaceDir, 'out', 'deck', 'style.css'), 'h1{color:blue}');
+  writeFileSync(join(spaceDir, 'out', 'chart.svg'), '<svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/></svg>');
+  writeFileSync(join(spaceDir, 'out', 'report.pdf'), '%PDF-1.4\n%EOF\n');
+  writeFileSync(join(spaceDir, 'out', 'notes.txt'), 'hello quicklook');
+  writeFileSync(join(spaceDir, 'out', 'sibling.txt'), 'sibling secret');
+  writeFileSync(join(spaceDir, 'out', 'script.py'), 'print(1)');
+
+  const preview = createWorkspacePreviewController({
+    getWorkspaceDir: () => spaceDir,
+    getTheme: () => 'dark',
+    getLocale: () => 'en',
+  });
+  await preview.start();
+
+  try {
+    // 1. Default getNewTabUrl() must NOT hardcode ?theme=dark; /new-tab omits data-theme so CDP Emulation.setEmulatedMedia toggles live!
+    const defaultNewTab = preview.getNewTabUrl();
+    assert.ok(defaultNewTab);
+    assert.equal(new URL(defaultNewTab).searchParams.get('theme'), null);
+
+    const newTabRes = await fetch(defaultNewTab);
+    assert.equal(newTabRes.status, 200);
+    const newTabHtml = await newTabRes.text();
+    assert.equal(
+      /<html\b[^>]*data-theme=/i.test(newTabHtml),
+      false,
+      'Default /new-tab <html> must not hardcode data-theme="dark"',
+    );
+    assert.ok(newTabHtml.includes('@media (prefers-color-scheme: dark)'));
+    assert.ok(newTabHtml.includes('@media (prefers-color-scheme: light)'));
+
+    // Even when ?theme=dark is explicitly requested, @media (prefers-color-scheme: light) appears AFTER :root[data-theme="dark"]
+    const darkNewTabRes = await fetch(`${preview.getOrigin()}${SPACE_PREVIEW_NEW_TAB_PATH}?theme=dark`);
+    const darkHtml = await darkNewTabRes.text();
+    assert.ok(darkHtml.includes('data-theme="dark"'));
+    assert.ok(
+      darkHtml.indexOf(':root[data-theme="dark"]') < darkHtml.indexOf('@media (prefers-color-scheme: light)'),
+      'prefers-color-scheme media rules must override initial data-theme fallback',
+    );
+
+    // 2. issueFilePreviewUrl(spaceDir, relPath) works for HTML, SVG, PDF, and TXT on dedicated preview origin
+    const htmlUrl = preview.issueFilePreviewUrl(spaceDir, 'out/deck/index.html');
+    const svgUrl = preview.issueFilePreviewUrl(spaceDir, 'out/chart.svg');
+    const pdfUrl = preview.issueFilePreviewUrl(spaceDir, 'out/report.pdf');
+    const txtUrl = preview.issueFilePreviewUrl('out/notes.txt');
+    assert.ok(htmlUrl && svgUrl && pdfUrl && txtUrl);
+
+    // HTML in subdir gets subtree token so sibling CSS loads
+    const htmlToken = new URL(htmlUrl).pathname.slice(SPACE_PREVIEW_ROUTE_PREFIX.length).split('/')[0]!;
+    const cssRes = await fetch(`${preview.getOrigin()}${SPACE_PREVIEW_ROUTE_PREFIX}${htmlToken}/out/deck/style.css`);
+    assert.equal(cssRes.status, 200);
+
+    // Non-HTML files (SVG, PDF, TXT) serve with safe MIME + loopback frame-ancestors AND least-privilege exact-file-only token
+    const svgRes = await fetch(svgUrl);
+    assert.equal(svgRes.status, 200);
+    assert.equal(svgRes.headers.get('content-type'), 'image/svg+xml');
+    assert.match(svgRes.headers.get('content-security-policy') ?? '', /frame-ancestors 'self' http:\/\/127\.0\.0\.1:\*/);
+
+    const pdfRes = await fetch(pdfUrl);
+    assert.equal(pdfRes.status, 200);
+    assert.equal(pdfRes.headers.get('content-type'), 'application/pdf');
+
+    const txtRes = await fetch(txtUrl);
+    assert.equal(txtRes.status, 200);
+    assert.equal(txtRes.headers.get('content-type'), 'text/plain; charset=utf-8');
+    assert.equal(await txtRes.text(), 'hello quicklook');
+
+    // Exact-file token for notes.txt MUST NOT read sibling.txt in the same folder
+    const txtToken = new URL(txtUrl).pathname.slice(SPACE_PREVIEW_ROUTE_PREFIX.length).split('/')[0]!;
+    const siblingRes = await fetch(`${preview.getOrigin()}${SPACE_PREVIEW_ROUTE_PREFIX}${txtToken}/out/sibling.txt`);
+    assert.equal(siblingRes.status, 403);
+
+    // Non-allowlisted files (.py) and mismatched spaceDir are rejected
+    assert.equal(preview.issueFilePreviewUrl(spaceDir, 'out/script.py'), null);
+    assert.equal(preview.issueFilePreviewUrl(otherSpace, 'out/notes.txt'), null);
+  } finally {
+    await preview.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

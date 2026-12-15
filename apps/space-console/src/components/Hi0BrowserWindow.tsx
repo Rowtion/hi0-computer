@@ -61,7 +61,6 @@ export interface Hi0BrowserWindowProps {
   onCloseTab: (tabId: string) => void;
   onNavigate: (tabId: string, url: string) => void;
   onHistory: (tabId: string, action: 'back' | 'forward' | 'reload') => void;
-  onViewportResize: (width: number, height: number) => void;
 }
 
 const DEDICATED_PREVIEW_PATH_RE = /^\/preview\/[^/]+\/(.+)$/;
@@ -232,7 +231,6 @@ export function Hi0BrowserWindow({
   onCloseTab,
   onNavigate,
   onHistory,
-  onViewportResize,
 }: Hi0BrowserWindowProps) {
   const { t } = useI18n();
   const [editingUrl, setEditingUrl] = useState(false);
@@ -269,39 +267,6 @@ export function Hi0BrowserWindow({
     const activeEl = strip.querySelector<HTMLElement>('[data-active="true"]');
     activeEl?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
   }, [activeTab?.id, tabs.length]);
-
-  // Keep browser viewport dimensions reported cleanly
-  const onViewportResizeRef = useRef(onViewportResize);
-  onViewportResizeRef.current = onViewportResize;
-  useEffect(() => {
-    const el = viewportRef.current;
-    if (!el) return;
-    let raf = 0;
-    let lastW = 0;
-    let lastH = 0;
-    const report = () => {
-      raf = 0;
-      const rawW = Math.round(el.clientWidth);
-      const rawH = Math.round(el.clientHeight);
-      if (rawW < 100 || rawH < 100) return;
-      const w = Math.max(280, rawW);
-      const h = Math.max(200, rawH);
-      if (w === lastW && h === lastH) return;
-      lastW = w;
-      lastH = h;
-      onViewportResizeRef.current(w, h);
-    };
-    const ro = new ResizeObserver(() => {
-      if (raf) cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(report);
-    });
-    ro.observe(el);
-    report();
-    return () => {
-      ro.disconnect();
-      if (raf) cancelAnimationFrame(raf);
-    };
-  }, [viewportRef]);
 
   const activePointerCleanupRef = useRef<(() => void) | null>(null);
 

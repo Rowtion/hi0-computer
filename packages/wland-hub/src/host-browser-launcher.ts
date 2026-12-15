@@ -68,6 +68,8 @@ export interface ReapOrphanedHostBrowserResult {
   foundPidFile: boolean;
   reapedPid: number | null;
   removedLocks: string[];
+  /** True when an alive PID could not be verified or killed, so SingletonLock/lockfile deletion was safely skipped. */
+  skippedLockCleanup?: boolean;
 }
 
 export interface LaunchHostBrowserOptions {
@@ -163,7 +165,6 @@ function buildMacCandidates(homeDir: string): Array<{ path: string; name: string
     { app: 'Microsoft Edge.app', bin: 'Microsoft Edge', name: 'Microsoft Edge', kind: 'edge' },
     { app: 'Brave Browser.app', bin: 'Brave Browser', name: 'Brave Browser', kind: 'brave' },
     { app: 'Chromium.app', bin: 'Chromium', name: 'Chromium', kind: 'chromium' },
-    { app: 'Arc.app', bin: 'Arc', name: 'Arc', kind: 'arc' },
   ];
   const out: Array<{ path: string; name: string; kind: HostBrowserKind }> = [];
   for (const item of bundles) {
@@ -241,7 +242,7 @@ function buildLinuxCandidateGroups(): Array<{
   return [
     {
       names: ['chromium', 'chromium-browser'],
-      fixedPaths: ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium'],
+      fixedPaths: ['/usr/bin/chromium', '/usr/bin/chromium-browser'],
       displayName: 'Chromium',
       kind: 'chromium',
     },
@@ -273,9 +274,9 @@ function buildLinuxCandidateGroups(): Array<{
  * 1. `HI0_HOST_BROWSER=0` (or false/off/no) -> returns `null` (disabled)
  * 2. `HI0_HOST_BROWSER_BIN` explicit env override
  * 3. Platform default order:
- *    - macOS: Google Chrome -> Microsoft Edge -> Brave Browser -> Chromium -> Arc
+ *    - macOS: Google Chrome -> Microsoft Edge -> Brave Browser -> Chromium
  *    - Windows: Microsoft Edge -> Google Chrome -> Brave Browser
- *    - Linux: chromium -> google-chrome -> microsoft-edge -> brave-browser
+ *    - Linux: chromium -> google-chrome -> microsoft-edge -> brave-browser (excluding Snap sandboxed Chromium)
  */
 export function detectHostBrowser(options?: DetectHostBrowserOptions): HostBrowserBinary | null {
   const platform = options?.platform ?? process.platform;
@@ -349,9 +350,10 @@ export function detectHostBrowser(options?: DetectHostBrowserOptions): HostBrows
     return null;
   }
 
-  // Linux & other POSIX
+  // Linux & other POSIX (skip Snap-confined binaries which break --headless=new / --user-data-dir)
+  const linuxCheck = (p: string) => !p.startsWith('/snap/bin/') && check(p);
   for (const group of buildLinuxCandidateGroups()) {
-    const foundOnPath = findExecutableOnPath(group.names, env, platform, check);
+    const foundOnPath = findExecutableOnPath(group.names, env, platform, linuxCheck);
     if (foundOnPath) {
       return {
         path: foundOnPath,
@@ -361,7 +363,7 @@ export function detectHostBrowser(options?: DetectHostBrowserOptions): HostBrows
       };
     }
     for (const fixed of group.fixedPaths) {
-      if (check(fixed)) {
+      if (linuxCheck(fixed)) {
         return {
           path: fixed,
           name: group.displayName,
@@ -415,6 +417,8 @@ export function buildHostBrowserLaunchArgs(options: HostBrowserLaunchArgsOptions
     // at L7 inside HostEgressProxy while all other loopback/Hub endpoints remain 403-blocked.
     '--proxy-bypass-list=<-loopback>',
     '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+    // Prevent QUIC / HTTP3 over UDP from bypassing --proxy-server
+    '--disable-quic',
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-background-mode',
@@ -722,17 +726,51 @@ async function defaultReadProcessCommandLine(
     }
   }
   if (platform === 'win32') {
+    // Try fast wmic lookup first (~100ms when available on Windows 10/11 <=23H2),
+    // then fall back to PowerShell CIM with an 8s timeout (cold PowerShell often exceeds 2.5s).
+    const wmicResult = await new Promise<string | null>((resolveCmd) => {
+      try {
+        execFile(
+          'wmic',
+          ['process', 'where', `ProcessId=${pid}`, 'get', 'CommandLine', '/VALUE'],
+          { timeout: 2_500, windowsHide: true },
+          (err, stdout) => {
+            if (err) {
+              resolveCmd(null);
+              return;
+            }
+            const lines = String(stdout ?? '')
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter(Boolean);
+            for (const line of lines) {
+              if (line.toLowerCase().startsWith('commandline=')) {
+                const val = line.slice('commandline='.length).trim();
+                resolveCmd(val || null);
+                return;
+              }
+            }
+            resolveCmd(null);
+          },
+        );
+      } catch {
+        resolveCmd(null);
+      }
+    });
+    if (wmicResult) return wmicResult;
+
     return new Promise<string | null>((resolveCmd) => {
       try {
         execFile(
           'powershell.exe',
           [
+            '-NoLogo',
             '-NoProfile',
             '-NonInteractive',
             '-Command',
             `(Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}').CommandLine`,
           ],
-          { timeout: 2_500, windowsHide: true },
+          { timeout: 8_000, windowsHide: true },
           (err, stdout) => {
             if (err) {
               resolveCmd(null);
@@ -869,6 +907,7 @@ export async function reapOrphanedHostBrowser(
   }
 
   let reapedPid: number | null = null;
+  let skippedLockCleanup = false;
   if (foundPidFile) {
     const record = readHostBrowserPidFile(profileDir);
     if (record && record.pid !== process.pid) {
@@ -882,7 +921,11 @@ export async function reapOrphanedHostBrowser(
 
       if (profileMatches && checkAlive(record.pid)) {
         const cmdline = await readCmd(record.pid, platform).catch(() => null);
-        if (cmdline && commandLineMatchesProfileDir(cmdline, profileDir, record.profileDir, platform)) {
+        if (cmdline === null) {
+          // Process is alive, but command-line verification timed out or failed (e.g. slow WMI/PowerShell).
+          // NEVER delete SingletonLock/lockfile or PID file while an unverified live process may still own the profile!
+          skippedLockCleanup = true;
+        } else if (commandLineMatchesProfileDir(cmdline, profileDir, record.profileDir, platform)) {
           reapedPid = record.pid;
           if (platform === 'win32') {
             await taskkillFn(record.pid, false);
@@ -911,10 +954,19 @@ export async function reapOrphanedHostBrowser(
               }
             }
           }
+          if (checkAlive(record.pid)) {
+            skippedLockCleanup = true;
+          }
         }
       }
     }
-    removeHostBrowserPidFile(profileDir);
+    if (!skippedLockCleanup) {
+      removeHostBrowserPidFile(profileDir);
+    }
+  }
+
+  if (skippedLockCleanup) {
+    return { foundPidFile, reapedPid, removedLocks: [], skippedLockCleanup: true };
   }
 
   const removedLocks = clearStaleBrowserSingletonLocks(profileDir);
@@ -929,10 +981,13 @@ async function spawnAndDiscoverHostBrowser(
     platform: NodeJS.Platform;
     env: NodeJS.ProcessEnv;
     startupTimeoutMs: number;
+    skipLockCleanup?: boolean;
   },
 ): Promise<LaunchedHostBrowser> {
-  const { profileDir, platform, env, startupTimeoutMs } = options;
-  clearStaleBrowserSingletonLocks(profileDir);
+  const { profileDir, platform, env, startupTimeoutMs, skipLockCleanup } = options;
+  if (!skipLockCleanup) {
+    clearStaleBrowserSingletonLocks(profileDir);
+  }
 
   const child = spawn(binary.path, args, {
     env: buildSanitizedBrowserEnv(env),
@@ -1111,7 +1166,7 @@ export async function launchHostBrowser(options: LaunchHostBrowserOptions): Prom
   }
 
   mkdirSync(options.profileDir, { recursive: true, mode: 0o700 });
-  await reapOrphanedHostBrowser(options.profileDir, { platform });
+  const reapRes = await reapOrphanedHostBrowser(options.profileDir, { platform });
   const startupTimeoutMs = Math.max(2_000, Math.min(60_000, options.startupTimeoutMs ?? 15_000));
 
   // On headless Linux hosts without an X11/Wayland display (e.g. remote servers, CI runners),
@@ -1144,6 +1199,7 @@ export async function launchHostBrowser(options: LaunchHostBrowserOptions): Prom
       platform,
       env,
       startupTimeoutMs,
+      skipLockCleanup: reapRes.skippedLockCleanup,
     });
   } catch (err) {
     // On headless Windows VMs / RDP sessions or GPU-less Linux hosts, Chromium's GPU process
@@ -1176,6 +1232,7 @@ export async function launchHostBrowser(options: LaunchHostBrowserOptions): Prom
       platform,
       env,
       startupTimeoutMs,
+      skipLockCleanup: reapRes.skippedLockCleanup,
     });
   }
 }

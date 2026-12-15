@@ -76,17 +76,30 @@ jobs:
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Test Rust win-shell and win-installer unit tests
+      - name: Test Rust win-shell unit tests
         shell: pwsh
         run: |
           Push-Location apps/win-shell
           cargo test --target x86_64-pc-windows-msvc
           Pop-Location
-          Push-Location apps/win-installer
-          cargo test --target x86_64-pc-windows-msvc
-          Pop-Location
 
-      - name: Build self-contained Hi0 Windows x64 installer & portable ZIP
+      - name: Ensure Inno Setup 6 compiler (ISCC) is available
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $defaultIscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+            if (Test-Path $defaultIscc) {
+              Write-Host "Using preinstalled Inno Setup 6: $defaultIscc"
+            } else {
+              Write-Host "Installing Inno Setup 6 via Chocolatey..."
+              choco install innosetup -y --no-progress
+            }
+          } else {
+            Write-Host "Using Inno Setup compiler on PATH: $($iscc.Source)"
+          }
+
+      - name: Build self-contained Hi0 Windows x64 Inno Setup installer & portable ZIP
         shell: pwsh
         run: pwsh -File scripts/build-win.ps1 -Arch x64
 
@@ -149,7 +162,7 @@ jobs:
             uname -m
             test -x /usr/local/bin/wlandr
             grep -q "enabled = false" /etc/wsl.conf
-            id guiuser && id shelluser
+            id guiuser
             ls /usr/lib/x86_64-linux-gnu/libgallium-*.so
             ls /usr/lib/x86_64-linux-gnu/dri/libdril_dri.so
             grep -a -q "d3d12" /usr/lib/x86_64-linux-gnu/libgallium-*.so

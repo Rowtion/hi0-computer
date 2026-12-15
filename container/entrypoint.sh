@@ -137,11 +137,9 @@ PY
   fi
 fi
 
-safe_mkdir /run/hi0-gui /run/hi0-docker /host /var/lib/hi0-browser-profile /opt/hi0-apps /workspace/input /workspace/downloads /workspace/out
-safe_chown guiuser:guiuser /run/hi0-gui /var/lib/hi0-browser-profile
-safe_chmod 0700 /run/hi0-gui /var/lib/hi0-browser-profile
-safe_chown root:guiuser /run/hi0-docker
-safe_chmod 0750 /run/hi0-docker
+safe_mkdir /run/hi0-gui /host /opt/hi0-apps /workspace/input /workspace/downloads /workspace/out
+safe_chown guiuser:guiuser /run/hi0-gui
+safe_chmod 0700 /run/hi0-gui
 safe_chown guiuser:guiuser /host
 safe_chmod 0755 /host
 
@@ -183,7 +181,6 @@ safe_mkdir \
   /opt/hi0-apps/user/pnpm \
   /opt/hi0-apps/user/pipx \
   /opt/hi0-apps/user/python/bin \
-  /opt/hi0-apps/user/py-tools/bin \
   /opt/hi0-apps/user/R/library \
   /opt/hi0-apps/user/uv/tools \
   /opt/hi0-apps/user/uv/cache \
@@ -242,8 +239,6 @@ safe_chown guiuser:guiuser \
   /opt/hi0-apps/user/pipx \
   /opt/hi0-apps/user/python \
   /opt/hi0-apps/user/python/bin \
-  /opt/hi0-apps/user/py-tools \
-  /opt/hi0-apps/user/py-tools/bin \
   /opt/hi0-apps/user/R \
   /opt/hi0-apps/user/R/library \
   /opt/hi0-apps/user/uv \
@@ -281,7 +276,6 @@ if [ ! -f "$HI0_USER_PERMS_STAMP" ]; then
     /opt/hi0-apps/user/pnpm \
     /opt/hi0-apps/user/pipx \
     /opt/hi0-apps/user/python \
-    /opt/hi0-apps/user/py-tools \
     /opt/hi0-apps/user/R \
     /opt/hi0-apps/user/uv \
     /opt/hi0-apps/user/bun \
@@ -327,8 +321,6 @@ safe_chmod 0755 \
   /opt/hi0-apps/user/icons \
   /opt/hi0-apps/user/python \
   /opt/hi0-apps/user/python/bin \
-  /opt/hi0-apps/user/py-tools \
-  /opt/hi0-apps/user/py-tools/bin \
   /opt/hi0-apps/user/npm-global \
   /opt/hi0-apps/user/npm-global/bin \
   /opt/hi0-apps/user/pnpm \
@@ -605,6 +597,92 @@ if os.path.isdir(gpu_dir) and not os.path.islink(gpu_dir):
         raise
 PY
 
+# Propagate Host Egress Proxy env (HI0_EGRESS_PROXY_URL / HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY)
+# into /etc/environment and /run/hi0-proxy.env so shells, sudo apt-get, and GUI apps traverse HostEgressProxy.
+python3 - <<'PY' || true
+import os, shlex
+
+def _clean(val):
+    s = (val or "").strip()
+    if not s or any(ord(c) < 32 or ord(c) == 127 for c in s):
+        return ""
+    return s
+
+base = _clean(os.environ.get("HI0_EGRESS_PROXY_URL")) or _clean(os.environ.get("HTTP_PROXY")) or _clean(os.environ.get("http_proxy"))
+http_p = _clean(os.environ.get("HTTP_PROXY")) or _clean(os.environ.get("http_proxy")) or base
+https_p = _clean(os.environ.get("HTTPS_PROXY")) or _clean(os.environ.get("https_proxy")) or base
+all_p = _clean(os.environ.get("ALL_PROXY")) or _clean(os.environ.get("all_proxy")) or base
+no_p = _clean(os.environ.get("NO_PROXY")) or _clean(os.environ.get("no_proxy")) or "localhost,127.0.0.1,::1,.localhost"
+proxy_active = bool(http_p or https_p or all_p)
+
+proxy_keys = {
+    "HI0_EGRESS_PROXY_URL",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+}
+
+pairs = []
+if proxy_active:
+    if base:
+        pairs.append(("HI0_EGRESS_PROXY_URL", base))
+    if http_p:
+        pairs.extend([("HTTP_PROXY", http_p), ("http_proxy", http_p)])
+    if https_p:
+        pairs.extend([("HTTPS_PROXY", https_p), ("https_proxy", https_p)])
+    if all_p:
+        pairs.extend([("ALL_PROXY", all_p), ("all_proxy", all_p)])
+    pairs.extend([("NO_PROXY", no_p), ("no_proxy", no_p)])
+
+env_file = "/etc/environment"
+if not os.path.islink(env_file):
+    kept = []
+    if os.path.isfile(env_file):
+        with open(env_file, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                k = line.split("=", 1)[0].strip() if "=" in line else ""
+                if k not in proxy_keys:
+                    kept.append(line.rstrip("\r\n"))
+    for k, v in pairs:
+        kept.append(f"{k}={v}")
+    tmp_env = f"{env_file}.tmp.{os.getpid()}"
+    with open(tmp_env, "w", encoding="utf-8") as f:
+        f.write("\n".join(kept) + "\n")
+    os.chmod(tmp_env, 0o644)
+    os.replace(tmp_env, env_file)
+
+proxy_env_sh = "/run/hi0-proxy.env"
+if proxy_active:
+    tmp_sh = f"{proxy_env_sh}.tmp.{os.getpid()}"
+    with open(tmp_sh, "w", encoding="utf-8") as f:
+        for k, v in pairs:
+            f.write(f"export {k}={shlex.quote(v)}\n")
+    os.chmod(tmp_sh, 0o644)
+    os.replace(tmp_sh, proxy_env_sh)
+elif os.path.exists(proxy_env_sh) and not os.path.islink(proxy_env_sh):
+    try:
+        os.unlink(proxy_env_sh)
+    except OSError:
+        pass
+PY
+
+# WSL2 cgroupv2 confinement: prepare dedicated cgroup before firewall rules reference it
+HI0_WSL_CGROUP_PATH="${HI0_WSL_CGROUP_PATH:-/hi0-computer}"
+export HI0_WSL_CGROUP_PATH
+_WSL_CGROUP_DIR=""
+if [ "${HI0_WSL_MODE:-0}" = "1" ] && [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+  case "$HI0_WSL_CGROUP_PATH" in
+    /*)
+      _cg_norm="$(printf '%s' "$HI0_WSL_CGROUP_PATH" | sed 's:/*$::')"
+      if [ -n "$_cg_norm" ] && [ "$_cg_norm" != "/" ] \
+        && printf '%s' "$_cg_norm" | grep -Eq '^/[A-Za-z0-9._/-]+$' \
+        && ! printf '%s' "$_cg_norm" | grep -q '\.\.'; then
+        _WSL_CGROUP_DIR="/sys/fs/cgroup${_cg_norm}"
+        mkdir -p "$_WSL_CGROUP_DIR" 2>/dev/null || _WSL_CGROUP_DIR=""
+      fi
+      ;;
+  esac
+fi
+
 # Apply egress LAN/metadata firewall as root before launching guest processes
 if [ -x /usr/local/bin/hi0-firewall.sh ]; then
   /usr/local/bin/hi0-firewall.sh || true
@@ -617,6 +695,7 @@ export HOME=/home/guiuser
 export USER=guiuser
 export LOGNAME=guiuser
 export SHELL=/bin/bash
+export PYTHONUSERBASE=/opt/hi0-apps/user/python
 export PATH="/opt/hi0-apps/user/bin:/opt/hi0-apps/user/python/bin:/opt/hi0-apps/user/npm-global/bin:/opt/hi0-apps/user/pnpm:/opt/hi0-apps/user/bun/bin:/opt/hi0-apps/user/cargo/bin:/opt/hi0-apps/user/go/bin:/opt/hi0-apps/user/mise/shims:/home/guiuser/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/games"
 export CARGO_HOME=/opt/hi0-apps/user/cargo
 export RUSTUP_HOME=/opt/hi0-apps/user/rustup
@@ -650,23 +729,15 @@ export SDL_VIDEODRIVER=wayland
 export SAL_USE_VCLPLUGIN=gtk3
 export ADW_DISABLE_PORTAL=1
 export APPIMAGE_EXTRACT_AND_RUN=1
+if [ -f /run/hi0-proxy.env ] && [ ! -L /run/hi0-proxy.env ]; then
+  . /run/hi0-proxy.env
+fi
 if [ -z "$(ls -A /usr/lib/*/dri 2>/dev/null || true)" ]; then
   export GSK_RENDERER=cairo
 fi
 
 exec dbus-run-session -- sh -c '
   set -eu
-  if command -v gsettings >/dev/null 2>&1; then
-    gsettings set org.gnome.desktop.interface color-scheme prefer-dark >/dev/null 2>&1 || true
-    gsettings set org.gnome.desktop.interface toolkit-accessibility true >/dev/null 2>&1 || true
-    gsettings set org.gnome.desktop.interface accent-color blue >/dev/null 2>&1 || true
-    gsettings set org.gnome.desktop.interface font-name "Inter 10" >/dev/null 2>&1 || true
-    gsettings set org.gnome.desktop.interface document-font-name "Inter 10.5" >/dev/null 2>&1 || true
-    gsettings set org.gnome.desktop.interface monospace-font-name "JetBrains Mono 10" >/dev/null 2>&1 || true
-    gsettings set org.gnome.desktop.interface font-antialiasing grayscale >/dev/null 2>&1 || true
-    gsettings set org.gnome.desktop.interface font-hinting slight >/dev/null 2>&1 || true
-    gsettings set org.gnome.desktop.wm.preferences button-layout ":" >/dev/null 2>&1 || true
-  fi
   if [ -x /usr/libexec/at-spi-bus-launcher ]; then
     /usr/libexec/at-spi-bus-launcher --launch-immediately >/tmp/hi0-atspi.log 2>&1 &
     sleep 0.2
@@ -687,15 +758,21 @@ exec dbus-run-session -- sh -c '
 HI0_GUI_SESSION_EOF
 chmod 0755 /run/hi0-gui-session.sh
 
-# Plan A: Permanently drop CAP_NET_ADMIN & CAP_NET_RAW ON PID 1 ITSELF (uid/gid 1000)
-# WITHOUT setting no_new_privs so `sudo` works for apt/package installs while NO process
-# in the container (not even PID 1 or sudo root) retains CAP_NET_ADMIN / CAP_NET_RAW.
-# Reap all reparented orphan/zombie processes cleanly as PID 1.
-if command -v tini >/dev/null 2>&1; then
-  exec setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-net_admin,-net_raw --bounding-set=-net_admin,-net_raw -- tini -s -- /bin/sh /run/hi0-gui-session.sh
+# On WSL2, move PID 1 into the dedicated cgroupv2 BEFORE exec setpriv so even sudo UID 0
+# processes inherit cgroupv2 firewall confinement without affecting other WSL2 distros.
+if [ -n "$_WSL_CGROUP_DIR" ] && [ -w "${_WSL_CGROUP_DIR}/cgroup.procs" ]; then
+  printf '%s\n' "$$" > "${_WSL_CGROUP_DIR}/cgroup.procs" 2>/dev/null || true
 fi
 
-exec setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-net_admin,-net_raw --bounding-set=-net_admin,-net_raw -- python3 -c '
+# Plan A: Permanently drop CAP_NET_ADMIN, CAP_NET_RAW & CAP_SYS_ADMIN ON PID 1 ITSELF (uid/gid 1000)
+# WITHOUT setting no_new_privs so `sudo` works for apt/package installs while NO process
+# in the container (not even PID 1 or sudo root) retains CAP_NET_ADMIN / CAP_NET_RAW / CAP_SYS_ADMIN.
+# Reap all reparented orphan/zombie processes cleanly as PID 1 via tini.
+if command -v tini >/dev/null 2>&1; then
+  exec setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-net_admin,-net_raw,-sys_admin --bounding-set=-net_admin,-net_raw,-sys_admin -- tini -s -- /bin/sh /run/hi0-gui-session.sh
+fi
+
+exec setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-net_admin,-net_raw,-sys_admin --bounding-set=-net_admin,-net_raw,-sys_admin -- python3 -c '
 import os, signal, subprocess, sys
 child = subprocess.Popen(["/bin/sh", "/run/hi0-gui-session.sh"])
 def _forward(sig, _frame):

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -19,7 +19,7 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const LOCALES_DIR = join(__dirname, '../src/i18n/locales');
-const NAMESPACES = ['core', 'desktop', 'settings', 'chat', 'apps'] as const;
+const NAMESPACES = ['core', 'desktop', 'settings', 'apps'] as const;
 const FLAG_EMOJI_RE = /[\u{1F1E6}-\u{1F1FF}]{2}/u;
 const HAN_CHAR_RE = /[\u4e00-\u9fff]/;
 const NON_HAN_LOCALES = new Set<LocaleId>(['en']);
@@ -65,7 +65,10 @@ test('normalizeLocale maps Chinese variants to zh-Hans, English variants to en, 
   assert.equal(normalizeLocale(null), null);
 });
 
-test('both locales have 100% key parity, placeholder parity, and neutrality compliance across all 5 namespaces', () => {
+test('both locales have 100% key parity, placeholder parity, and neutrality compliance across all 4 namespaces (chat.json removed)', () => {
+  for (const { id: locale } of SUPPORTED_LOCALES) {
+    assert.equal(existsSync(join(LOCALES_DIR, locale, 'chat.json')), false, `${locale}/chat.json must stay deleted`);
+  }
   for (const ns of NAMESPACES) {
     const master = readNamespace('zh-Hans', ns);
     const masterKeys = Object.keys(master);
@@ -124,13 +127,13 @@ test('runtime setLocale switches between zh-Hans and en cleanly', async () => {
       const active = await setLocale(id, { persist: false });
       assert.equal(active, id);
       assert.equal(getLocale(), id);
-      const welcome = t('onboarding.welcome.heading');
-      assert.ok(welcome.length > 0 && welcome !== 'onboarding.welcome.heading');
+      const welcome = t('onboarding.os.hIdle');
+      assert.ok(welcome.length > 0 && welcome !== 'onboarding.os.hIdle');
     }
 
     await setLocale('en', { persist: false });
     assert.equal(t('common.save'), 'Save');
-    assert.equal(t('onboarding.step.welcome'), 'Welcome to Hi0 Computer');
+    assert.equal(t('onboarding.os.ctaStart'), 'Download & Set Up');
     assert.ok(tp('common.save', 1).length > 0);
 
     await setLocale('zh-Hans', { persist: false });
@@ -166,19 +169,44 @@ test('Windows zh-Hans tp() preserves Chinese "访达" -> "文件资源管理器"
   }
 });
 
-test('hi0_present and hi0_present_rpc are localized in trace-i18n, activity.status.live is translated in zh-Hans, and dead noMatchDesc is removed', async () => {
-  const { formatMcpToolName } = await import('../src/lib/trace-i18n');
-  assert.notEqual(formatMcpToolName('hi0_present', 'zh-Hans'), 'hi0_present');
-  assert.notEqual(formatMcpToolName('hi0_present', 'en'), 'hi0_present');
-  assert.notEqual(formatMcpToolName('hi0_present_rpc', 'zh-Hans'), 'hi0_present_rpc');
-  assert.notEqual(formatMcpToolName('hi0_present_rpc', 'en'), 'hi0_present_rpc');
+test('formatMcpToolName localizes active MCP tools directly and removed Studio/credential/demo/legacy keys stay pruned', async () => {
+  const { formatMcpToolName } = await import('../src/lib/activity-summary');
+  assert.equal(formatMcpToolName('hi0_execute', 'zh-Hans'), '代码执行');
+  assert.equal(formatMcpToolName('hi0_execute', 'en'), 'Code Mode');
+  assert.equal(formatMcpToolName('hi0_screenshot', 'zh-Hans'), '视觉截屏');
+  assert.equal(formatMcpToolName('hi0_screenshot', 'en'), 'Screenshot');
 
-  assert.equal(t('activity.status.live', undefined, 'zh-Hans'), '实时');
+  const zhApps = readNamespace('zh-Hans', 'apps');
+  const enApps = readNamespace('en', 'apps');
+  for (const removedAppKey of [
+    'mcpTool.hi0_present',
+    'mcpTool.hi0_present_rpc',
+    'outputs.kind.studio',
+    'quickLook.studioOffline',
+    'tracePhase.checkedApps',
+  ]) {
+    assert.equal(removedAppKey in zhApps, false, `zh-Hans/apps.json should not contain ${removedAppKey}`);
+    assert.equal(removedAppKey in enApps, false, `en/apps.json should not contain ${removedAppKey}`);
+  }
+
+  const zhSettings = readNamespace('zh-Hans', 'settings');
+  const enSettings = readNamespace('en', 'settings');
+  for (const removedSettingsKey of [
+    'settings.credentials.section',
+    'settings.network.lockedPreview',
+    'settings.wallpaper.curatedSection',
+    'settings.mcp.scanningHost',
+  ]) {
+    assert.equal(removedSettingsKey in zhSettings, false);
+    assert.equal(removedSettingsKey in enSettings, false);
+  }
 
   const zhDesktop = readNamespace('zh-Hans', 'desktop');
   const enDesktop = readNamespace('en', 'desktop');
   assert.equal('desktop.launcher.noMatchDesc' in zhDesktop, false);
   assert.equal('desktop.launcher.noMatchDesc' in enDesktop, false);
+  assert.ok('space.switchError' in zhDesktop && 'space.switchError' in enDesktop);
+  assert.ok('security.handoff.doneResume' in zhDesktop && 'security.handoff.doneResume' in enDesktop);
   for (const removedKey of [
     'catalog.app.store',
     'catalog.app.canvas',
@@ -187,6 +215,7 @@ test('hi0_present and hi0_present_rpc are localized in trace-i18n, activity.stat
     'catalog.tab.webapp',
     'desktop.launcher.installOnDemandAria',
     'menu.app.installAndOpen',
+    'stage.agentStrip.aria',
   ]) {
     assert.equal(removedKey in zhDesktop, false, `zh-Hans/desktop.json should not contain removed key ${removedKey}`);
     assert.equal(removedKey in enDesktop, false, `en/desktop.json should not contain removed key ${removedKey}`);

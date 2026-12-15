@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import type { EditorLanguage } from './file-types';
+import type { EditorLanguage } from '../lib/file-types';
 
 export type SyntaxTokenKind = 'plain' | 'kw' | 'str' | 'num' | 'cmt' | 'key' | 'tag' | 'op';
 

@@ -13,6 +13,7 @@ import {
   type MessageVars,
 } from './types';
 import { detectClientHostOs, type ClientHostOs } from '../lib/host-platform';
+import { hubFetch } from '../lib/hub-auth';
 
 export {
   DEFAULT_LOCALE,
@@ -169,7 +170,7 @@ export async function setLocale(
   if (options?.persist) {
     hubPersistedLocale = normalized;
     if (typeof fetch === 'function') {
-      void fetch('/api/system/preferences', {
+      void hubFetch('/api/system/preferences', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ language: normalized }),
@@ -415,7 +416,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     syncEnvironmentLocale(initial, false);
 
     let cancelled = false;
-    void fetch('/api/system/preferences', { cache: 'no-store' })
+    void hubFetch('/api/system/preferences', { cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { ok?: boolean; persisted?: boolean; preferences?: { language?: string } } | null) => {
         if (cancelled || !data?.ok || data.persisted === false) return;

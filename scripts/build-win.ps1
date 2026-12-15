@@ -2,13 +2,13 @@
 <#
 .SYNOPSIS
   Build self-contained Hi0 Computer Windows app (Hi0.exe + embedded Node.js + wland-hub + space-console)
-  and package both portable ZIP and NSIS Setup installer.
+  and package both portable ZIP and Inno Setup 6 installer.
 
 .PARAMETER Arch
   Target Windows architecture: x64 (default) or arm64.
 
 .PARAMETER SkipInstaller
-  Skip NSIS installer build and only output dist\Hi0-win-<arch>\ + portable ZIP.
+  Skip Inno Setup installer build and only output dist\Hi0-win-<arch>\ + portable ZIP.
 
 .PARAMETER NodeVersion
   Standalone Node.js version to embed (default: 22.14.0).
@@ -86,7 +86,7 @@ if (-not (Test-Path $CachedNodeExe)) {
 Copy-Item -Force $CachedNodeExe (Join-Path $RuntimeDir 'node.exe')
 
 # 5. Deploy production node_modules & built dist directly into runtime/ using flat hoisted layout
-#    (node-linker=hoisted avoids NTFS junctions that NSIS File /r flattens and breaks pnpm .pnpm resolution)
+#    (node-linker=hoisted avoids NTFS junctions that ZIP/Inno Setup packaging flattens and breaks pnpm .pnpm resolution)
 $HubDest = Join-Path $RuntimeDir 'packages\wland-hub'
 $McpDest = Join-Path $RuntimeDir 'packages\mcp-server'
 Push-Location $RootDir
@@ -124,7 +124,7 @@ if (Test-Path $PluginsSource) {
   }
 }
 
-# Prune any pnpm symlinks/junctions escaping runtime/ so Compress-Archive & NSIS stay self-contained
+# Prune any pnpm symlinks/junctions escaping runtime/ so portable ZIP & Inno Setup stay self-contained
 $PruneScript = @'
 const fs = require("fs");
 const path = require("path");
@@ -153,9 +153,10 @@ if (removed) console.log(`Pruned ${removed} external pnpm link(s)`);
 '@
 & (Join-Path $RuntimeDir 'node.exe') -e $PruneScript $RuntimeDir
 
-# Verify embedded node.exe, staged cli.js/stdio.js syntax, and real ESM dependency loading
+# Verify embedded node.exe, staged cli.js/hi0-cli.js/stdio.js syntax, and real ESM dependency loading
 $NodeVerOut = & (Join-Path $RuntimeDir 'node.exe') --version
 & (Join-Path $RuntimeDir 'node.exe') --check (Join-Path $HubDest 'dist\cli.js')
+& (Join-Path $RuntimeDir 'node.exe') --check (Join-Path $HubDest 'dist\hi0-cli.js')
 & (Join-Path $RuntimeDir 'node.exe') --check (Join-Path $McpDest 'dist\stdio.js')
 & (Join-Path $RuntimeDir 'node.exe') -e "const { pathToFileURL } = require('node:url'); Promise.all([import(pathToFileURL(process.argv[1]).href), import(pathToFileURL(process.argv[2]).href)]).then(() => console.log('Runtime ESM imports verified')).catch((e) => { console.error(e); process.exit(1); });" (Join-Path $HubDest 'dist\server.js') (Join-Path $McpDest 'dist\index.js')
 if ($LASTEXITCODE -ne 0) {
@@ -179,56 +180,74 @@ if ($TarExe -and $TarExe.Source) {
 }
 Write-Host "Built portable archive: $PortableZip"
 
-# 7. Build native Rust frameless Cloud/Abyss self-extracting installer (Hi0-<ver>-win-<arch>-setup.exe)
-#    Format: [Hi0Setup.exe stub] + [portable.zip payload] + [offset:u64LE][len:u64LE]["HI0SFX01"]
+# 7. Build standard bilingual Inno Setup 6 installer (Hi0-<ver>-win-<arch>-setup.exe)
+#    Produces a standard Authenticode-compatible installer & unins000.exe uninstaller.
 if (-not $SkipInstaller) {
-  $WinInstallerDir = Join-Path $RootDir 'apps\win-installer'
-  Push-Location $WinInstallerDir
-  try {
-    cargo build --release --target $RustTarget
-  } finally {
-    Pop-Location
+  $IsccExe = $null
+  $isccCandidates = @()
+  if ($env:HI0_ISCC_BIN) {
+    $isccCandidates += $env:HI0_ISCC_BIN
+  }
+  $cmdIscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
+  if (-not $cmdIscc) {
+    $cmdIscc = Get-Command iscc -ErrorAction SilentlyContinue
+  }
+  if ($cmdIscc -and $cmdIscc.Source) {
+    $isccCandidates += $cmdIscc.Source
+  }
+  if (${env:ProgramFiles(x86)}) {
+    $isccCandidates += (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe')
+  }
+  if ($env:ProgramFiles) {
+    $isccCandidates += (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
+  }
+  if ($env:LOCALAPPDATA) {
+    $isccCandidates += (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+  }
+  foreach ($cand in $isccCandidates) {
+    if ($cand -and (Test-Path $cand)) {
+      $IsccExe = $cand
+      break
+    }
+  }
+  if (-not $IsccExe) {
+    throw "Inno Setup 6 compiler (ISCC.exe) not found. Install Inno Setup 6 (e.g. 'winget install JRSoftware.InnoSetup' or 'choco install innosetup'), set HI0_ISCC_BIN, or pass -SkipInstaller."
   }
 
-  $StubExe = Join-Path $WinInstallerDir "target\$RustTarget\release\Hi0Setup.exe"
-  if (-not (Test-Path $StubExe)) {
-    throw "Expected built installer stub not found at $StubExe"
+  $FileVersion = '0.3.0.0'
+  if ($Version -match '^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?') {
+    $rev = if ($Matches[4]) { $Matches[4] } else { '0' }
+    $FileVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).$rev"
   }
 
-  $SetupOut = Join-Path $RootDir "dist\Hi0-$Version-win-$Arch-setup.exe"
+  $DistDir = Join-Path $RootDir 'dist'
+  $IssFile = Join-Path $RootDir 'apps\win-installer\hi0-setup.iss'
+  if (-not (Test-Path $IssFile)) {
+    throw "Inno Setup script not found at $IssFile"
+  }
+
+  $SetupBaseName = "Hi0-$Version-win-$Arch-setup"
+  $SetupOut = Join-Path $DistDir "$SetupBaseName.exe"
   if (Test-Path $SetupOut) {
     Remove-Item -Force $SetupOut
   }
 
-  $stubLen = [uint64](Get-Item $StubExe).Length
-  $payloadLen = [uint64](Get-Item $PortableZip).Length
-
-  $outStream = [System.IO.File]::Create($SetupOut)
-  try {
-    $stubStream = [System.IO.File]::OpenRead($StubExe)
-    try {
-      $stubStream.CopyTo($outStream)
-    } finally {
-      $stubStream.Dispose()
-    }
-
-    $zipStream = [System.IO.File]::OpenRead($PortableZip)
-    try {
-      $zipStream.CopyTo($outStream)
-    } finally {
-      $zipStream.Dispose()
-    }
-
-    $offsetBytes = [System.BitConverter]::GetBytes($stubLen)
-    $lenBytes = [System.BitConverter]::GetBytes($payloadLen)
-    $magicBytes = [System.Text.Encoding]::ASCII.GetBytes('HI0SFX01')
-    $outStream.Write($offsetBytes, 0, 8)
-    $outStream.Write($lenBytes, 0, 8)
-    $outStream.Write($magicBytes, 0, 8)
-  } finally {
-    $outStream.Dispose()
+  Write-Host "Compiling Inno Setup 6 installer via $IsccExe..."
+  & $IsccExe `
+    "/DMyAppVersion=$Version" `
+    "/DMyAppFileVersion=$FileVersion" `
+    "/DMyAppArch=$Arch" `
+    "/DMySourceDir=$StageDir" `
+    "/DMyOutputDir=$DistDir" `
+    "/DMyOutputBaseFilename=$SetupBaseName" `
+    $IssFile
+  if ($LASTEXITCODE -ne 0) {
+    throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
+  }
+  if (-not (Test-Path $SetupOut)) {
+    throw "Expected Inno Setup output not found at $SetupOut"
   }
 
   $setupMb = [math]::Round((Get-Item $SetupOut).Length / 1MB, 1)
-  Write-Host "Built native Hi0 SFX installer: $SetupOut (${setupMb} MB, stub=$([math]::Round($stubLen/1MB,2)) MB)"
+  Write-Host "Built Inno Setup installer: $SetupOut (${setupMb} MB)"
 }

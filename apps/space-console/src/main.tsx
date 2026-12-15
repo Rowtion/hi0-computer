@@ -2,13 +2,12 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles/global.css';
 import './console.css';
-import './chat/chat.css';
+import './security/handoff.css';
 import { App } from './App';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { getLocale, I18nProvider } from './i18n';
-import { installHubAuthFetchInterceptor } from './lib/hub-auth';
+import { initHubAuth } from './lib/hub-auth';
 import { requestAppReload } from './lib/lazy-with-reload';
-import { applyFirstPaintWallpaperHint } from './wallpapers';
 
 if (typeof window !== 'undefined') {
   window.addEventListener('vite:preloadError', (ev) => {
@@ -41,9 +40,8 @@ if (typeof document !== 'undefined' && typeof navigator !== 'undefined' && /Wind
   document.documentElement.dataset.os = 'windows';
 }
 
-installHubAuthFetchInterceptor();
+initHubAuth();
 applyInitialTheme();
-applyFirstPaintWallpaperHint();
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

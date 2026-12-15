@@ -184,7 +184,27 @@ const FAKE_IP_TUN_SUBNET = (() => {
   return bl;
 })();
 
-function hasActiveFakeIpTunInterface(): boolean {
+export const BLOCKED_LOCAL_HOSTNAME_SUFFIXES = [
+  '.localhost',
+  '.local',
+  '.lan',
+  '.internal',
+  '.home',
+  '.corp',
+  '.intranet',
+] as const;
+
+export const BLOCKED_REBIND_DOMAINS = [
+  'nip.io',
+  'sslip.io',
+  'xip.io',
+  'localtest.me',
+  'lvh.me',
+] as const;
+
+const DEV_PORT_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\.hi0\.localhost$/;
+
+export function hasActiveFakeIpTunInterface(): boolean {
   try {
     const ifaces = networkInterfaces();
     for (const [name, entries] of Object.entries(ifaces)) {
@@ -228,6 +248,32 @@ export function canonicalizeHostname(raw: string): string | null {
     return null;
   }
   return noDot;
+}
+
+/**
+ * Return a denial reason when `rawHost` is a local, corporate/internal, single-label,
+ * or known DNS-rebinding hostname that MUST ALWAYS be blocked — even when a host
+ * Fake-IP TUN (Clash/Surge/Mihomo `198.18.0.0/15`) is active.
+ */
+export function getBlockedLocalOrRebindHostnameReason(rawHost: string): string | null {
+  const host = canonicalizeHostname(rawHost);
+  if (!host) return 'malformed hostname';
+  // Bare IP literals are checked by classifyResolvedAddress (never allowed via Fake-IP TUN).
+  if (isIP(host) !== 0) return null;
+  if (!host.includes('.')) {
+    return 'single-label local hostname';
+  }
+  for (const suffix of BLOCKED_LOCAL_HOSTNAME_SUFFIXES) {
+    if (host.endsWith(suffix)) {
+      return 'reserved local/internal hostname';
+    }
+  }
+  for (const rebindDomain of BLOCKED_REBIND_DOMAINS) {
+    if (host === rebindDomain || host.endsWith(`.${rebindDomain}`)) {
+      return 'DNS-rebinding service hostname';
+    }
+  }
+  return null;
 }
 
 /**
@@ -317,11 +363,16 @@ export async function resolveAndGuardHost(
     return { ok: true, canonicalHost: host, resolvedIp: check.ip, family: check.family };
   }
 
+  const blockedHostnameReason = getBlockedLocalOrRebindHostnameReason(host);
   if (
-    !options?.allowLoopbackForTest &&
-    (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local'))
+    blockedHostnameReason &&
+    !(options?.allowLoopbackForTest && (host === 'localhost' || host.endsWith('.localhost')))
   ) {
-    return { ok: false, reason: 'resolved_address_denied', detail: `reserved local hostname (${host})` };
+    return {
+      ok: false,
+      reason: 'resolved_address_denied',
+      detail: `${blockedHostnameReason} (${host})`,
+    };
   }
 
   let answers: Array<{ address: string; family: number }>;
@@ -421,11 +472,13 @@ export interface HostEgressProxyOptions {
   lookupImpl?: DnsLookupFn;
   /**
    * Optional narrow L7 allowlist predicate evaluated ONLY on the `browser` listener
-   * for plain HTTP `GET`/`HEAD` requests targeting `127.0.0.1` (e.g. Hub's tokenized
-   * read-only `/api/space-preview/<token>/...` route). Never applies to `CONNECT`,
-   * `Upgrade`/WebSocket, non-GET/HEAD methods, or the container listener.
+   * for controlled loopback previews (`127.0.0.1:<previewPort>` GET/HEAD) and
+   * container dev-port proxies (`<port|alias>.hi0.localhost:<hubPort>` HTTP/WS/CONNECT).
+   * Never applies to the container listener.
    */
   browserLoopbackAllow?: BrowserLoopbackAllowFn;
+  /** Optional Fake-IP TUN interface detector override (primarily for deterministic unit tests). */
+  detectFakeIpTun?: () => boolean;
   onViolation?: (event: EgressViolationEvent) => void;
 }
 
@@ -436,6 +489,7 @@ export interface HostEgressProxyStatus {
   browserRunning?: boolean;
   browserUrl?: string | null;
   browserPort?: number | null;
+  fakeIpTunDetected: boolean;
   violationCount: number;
   totalViolations: number;
 }
@@ -454,6 +508,7 @@ export class HostEgressProxy {
   private readonly requestedBrowserPort: number;
   private readonly allowLoopbackForTest: boolean;
   private readonly lookupImpl?: DnsLookupFn;
+  private readonly detectFakeIpTun: () => boolean;
   private browserLoopbackAllow: BrowserLoopbackAllowFn | null;
   private readonly onViolation?: (event: EgressViolationEvent) => void;
   private readonly violations = new EgressViolationStore(100);
@@ -470,6 +525,7 @@ export class HostEgressProxy {
     this.requestedBrowserPort = options.browserPort ?? 0;
     this.allowLoopbackForTest = Boolean(options.allowLoopbackForTest);
     this.lookupImpl = options.lookupImpl;
+    this.detectFakeIpTun = options.detectFakeIpTun ?? hasActiveFakeIpTunInterface;
     this.browserLoopbackAllow = options.browserLoopbackAllow ?? null;
     this.onViolation = options.onViolation;
   }
@@ -485,13 +541,8 @@ export class HostEgressProxy {
     server.on('connect', (req, clientSocket, head) => {
       void this.handleConnect(req, clientSocket, head, source);
     });
-    server.on('upgrade', (_req, socket) => {
-      try {
-        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-      } catch {
-        // Ignore
-      }
-      socket.destroy();
+    server.on('upgrade', (req, socket, head) => {
+      void this.handleUpgrade(req, socket, head, source);
     });
     server.on('connection', (sock) => {
       this.activeSockets.add(sock);
@@ -603,6 +654,7 @@ export class HostEgressProxy {
       browserRunning: this.browserServer !== null && this.browserBoundPort !== null,
       browserPort: this.browserBoundPort,
       browserUrl: this.browserBoundPort !== null ? `http://127.0.0.1:${this.browserBoundPort}` : null,
+      fakeIpTunDetected: this.detectFakeIpTun(),
       violationCount: this.violations.list().length,
       totalViolations: this.violations.getTotalCount(),
     };
@@ -693,6 +745,7 @@ export class HostEgressProxy {
 
     const guarded = await resolveAndGuardHost(canonical, {
       allowLoopbackForTest: this.allowLoopbackForTest,
+      allowFakeIpTun: this.lookupImpl ? undefined : this.detectFakeIpTun(),
       lookupImpl: this.lookupImpl,
     });
     if (!guarded.ok) {
@@ -730,7 +783,27 @@ export class HostEgressProxy {
       return;
     }
 
-    const decision = await this.evaluateDestination('CONNECT', parsed.host, parsed.port, source);
+    const hostLower = parsed.host.trim().toLowerCase().replace(/\.+$/, '');
+    let isAllowedDevPortConnect = false;
+    if (source === 'browser' && DEV_PORT_HOST_RE.test(hostLower) && this.browserLoopbackAllow) {
+      try {
+        const connectUrl = new URL(`http://${hostLower}:${parsed.port}/`);
+        isAllowedDevPortConnect = Boolean(
+          this.browserLoopbackAllow({
+            method: 'CONNECT',
+            rawUrl: connectUrl.href,
+            url: connectUrl,
+            port: parsed.port,
+          }),
+        );
+      } catch {
+        isAllowedDevPortConnect = false;
+      }
+    }
+
+    const decision = isAllowedDevPortConnect
+      ? ({ ok: true, canonicalHost: hostLower, resolvedIp: '127.0.0.1', family: 4 } as const)
+      : await this.evaluateDestination('CONNECT', parsed.host, parsed.port, source);
     if (clientSocket.destroyed) return;
     if (!decision.ok) {
       const phrase = decision.status === 502 ? 'Bad Gateway' : decision.status === 400 ? 'Bad Request' : 'Forbidden';
@@ -774,6 +847,132 @@ export class HostEgressProxy {
     clientSocket.once('close', () => upstream.destroy());
   }
 
+  private async handleUpgrade(
+    req: IncomingMessage,
+    clientSocket: Duplex,
+    head: Buffer,
+    source: EgressViolationSource = 'container',
+  ): Promise<void> {
+    const reject403 = () => {
+      try {
+        if (!clientSocket.destroyed) {
+          clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        }
+      } catch {
+        // Ignore
+      }
+      clientSocket.destroy();
+    };
+
+    if (source !== 'browser' || !this.browserLoopbackAllow) {
+      reject403();
+      return;
+    }
+
+    const upgradeHdr = String(req.headers.upgrade ?? '').trim().toLowerCase();
+    if (upgradeHdr !== 'websocket') {
+      reject403();
+      return;
+    }
+
+    const rawReqUrl = req.url ?? '';
+    if (rawReqUrl.includes('\\')) {
+      reject403();
+      return;
+    }
+
+    let targetUrl: URL;
+    try {
+      targetUrl =
+        rawReqUrl.startsWith('http://') || rawReqUrl.startsWith('https://')
+          ? new URL(rawReqUrl)
+          : new URL(rawReqUrl || '/', `http://${req.headers.host ?? ''}`);
+    } catch {
+      reject403();
+      return;
+    }
+
+    const hostLower = targetUrl.hostname.toLowerCase();
+    const port = targetUrl.port ? Number.parseInt(targetUrl.port, 10) : 80;
+    const allowed =
+      targetUrl.protocol === 'http:' &&
+      DEV_PORT_HOST_RE.test(hostLower) &&
+      Number.isInteger(port) &&
+      port >= 1 &&
+      port <= 65535 &&
+      Boolean(
+        this.browserLoopbackAllow({
+          method: 'GET',
+          rawUrl: rawReqUrl,
+          url: targetUrl,
+          port,
+        }),
+      );
+
+    if (!allowed) {
+      reject403();
+      return;
+    }
+
+    const upstream: Socket = netConnect({
+      host: '127.0.0.1',
+      port,
+      family: 4,
+    });
+    this.activeSockets.add(upstream);
+    upstream.once('close', () => this.activeSockets.delete(upstream));
+    upstream.setTimeout(30_000, () => upstream.destroy());
+
+    let connected = false;
+    upstream.once('connect', () => {
+      connected = true;
+      upstream.setTimeout(0);
+      const lines: string[] = [`GET ${targetUrl.pathname}${targetUrl.search} HTTP/1.1`];
+      let hasHost = false;
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        const key = req.rawHeaders[i] ?? '';
+        const val = req.rawHeaders[i + 1] ?? '';
+        const low = key.toLowerCase();
+        if (
+          low === 'proxy-connection' ||
+          low === 'proxy-authorization' ||
+          low === 'proxy-authenticate'
+        ) {
+          continue;
+        }
+        if (low === 'host') {
+          lines.push(`Host: ${hostLower}:${port}`);
+          hasHost = true;
+          continue;
+        }
+        lines.push(`${key}: ${val}`);
+      }
+      if (!hasHost) {
+        lines.push(`Host: ${hostLower}:${port}`);
+      }
+      upstream.write(`${lines.join('\r\n')}\r\n\r\n`);
+      if (head && head.length > 0) {
+        upstream.write(head);
+      }
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+
+    upstream.once('error', () => {
+      if (!connected && !clientSocket.destroyed) {
+        try {
+          clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+        } catch {
+          // Ignore
+        }
+      }
+      clientSocket.destroy();
+    });
+
+    clientSocket.once('error', () => upstream.destroy());
+    clientSocket.once('close', () => upstream.destroy());
+  }
+
   private async handleHttpForward(
     req: IncomingMessage,
     res: ServerResponse,
@@ -803,7 +1002,7 @@ export class HostEgressProxy {
     const hostLower = targetUrl.hostname.toLowerCase();
     const isPreviewLoopbackCandidate =
       (method === 'GET' || method === 'HEAD') && hostLower === '127.0.0.1';
-    const isDevPortHostCandidate = /^\d+\.hi0\.localhost$/.test(hostLower);
+    const isDevPortHostCandidate = DEV_PORT_HOST_RE.test(hostLower);
     const isAllowedBrowserLoopback =
       source === 'browser' &&
       targetUrl.protocol === 'http:' &&

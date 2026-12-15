@@ -128,14 +128,34 @@ export function PixelStatusMatrix({
     const radius = Math.max(0.6, cell * 0.28);
     const trail = new Float32Array(grid * grid);
 
+    // Resolve CSS custom property once outside rAF and refresh only on theme attribute changes
+    // so the animation loop causes zero per-frame getComputedStyle forced reflows.
+    const resolveFillColor = (): string => {
+      if (!color.startsWith('var(')) return color;
+      const inner = color.slice(4, -1);
+      const commaIdx = inner.indexOf(',');
+      const varName = (commaIdx >= 0 ? inner.slice(0, commaIdx) : inner).trim();
+      const fallback = (commaIdx >= 0 ? inner.slice(commaIdx + 1) : '#60a5fa').trim() || '#60a5fa';
+      return getComputedStyle(canvas).getPropertyValue(varName).trim() || fallback;
+    };
+    let cachedFillColor = resolveFillColor();
+
+    let themeObserver: MutationObserver | null = null;
+    if (color.startsWith('var(') && typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
+      themeObserver = new MutationObserver(() => {
+        cachedFillColor = resolveFillColor();
+      });
+      themeObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-theme', 'data-hi0-theme'],
+      });
+    }
+
     const drawGrid = (values: Float32Array) => {
       ctx.save();
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, size, size);
-      const resolvedColor = color.startsWith('var(')
-        ? getComputedStyle(canvas).getPropertyValue(color.slice(4, -1).split(',')[0].trim()).trim() || '#60a5fa'
-        : color;
-      ctx.fillStyle = resolvedColor;
+      ctx.fillStyle = cachedFillColor;
 
       for (let y = 0; y < grid; y += 1) {
         for (let x = 0; x < grid; x += 1) {
@@ -162,7 +182,9 @@ export function PixelStatusMatrix({
         }
       }
       drawGrid(trail);
-      return;
+      return () => {
+        themeObserver?.disconnect();
+      };
     }
 
     let rafId = 0;
@@ -183,6 +205,7 @@ export function PixelStatusMatrix({
     rafId = requestAnimationFrame(tick);
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
+      themeObserver?.disconnect();
     };
   }, [active, color, reducedMotion, size, variant]);
 

@@ -145,14 +145,6 @@ export interface LiveWorkspaceOutput {
   /** Human-readable deliverable title declared by the Agent */
   title?: string;
   subtitle?: string;
-  kind?: 'file' | 'studio';
-  studio?: {
-    studioId: string;
-    port: number;
-    entryPath: string;
-    healthPath: string;
-    scriptPath?: string;
-  };
   previewPath?: string;
   revealPath?: string;
   area: 'out' | 'downloads' | 'user';

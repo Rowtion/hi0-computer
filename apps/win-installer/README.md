@@ -1,0 +1,32 @@
+# Hi0 Computer Windows Installer (Inno Setup 6)
+
+Standard Windows installer for Hi0 Computer built with **Inno Setup 6** (`ISCC.exe`).
+
+## Why Inno Setup 6
+
+- **Authenticode-safe**: Produces a standard signed PE installer (`Hi0-<ver>-win-<arch>-setup.exe`) and standard uninstaller (`unins000.exe`) with zero PE-truncation or custom SFX trailer conflicts.
+- **Bilingual**: Supports `English` and `ChineseSimplified` (`$0804`) out of the box (uses Inno Setup's bundled `ChineseSimplified.isl` when available, with a built-in fallback overlay in `Languages/ChineseSimplified.isl`).
+- **Safe process & upgrade handling**: Installs to `%ProgramFiles%\Hi0` (`AppId=Hi0Computer`), coordinates with `Hi0.exe` via `CloseApplications=yes` + `AppMutex=Local\Hi0ComputerSingleInstanceMutex`, cleans legacy per-user installs (`%LOCALAPPDATA%\Programs\Hi0`), and launches `Hi0.exe --show-window` de-elevated after interactive install.
+- **Single uninstaller source of truth**: `[UninstallRun]` invokes the bundled Node runtime with `runtime\packages\wland-hub\dist\hi0-cli.js uninstall --yes` (backed by `packages/wland-hub/src/uninstaller.ts`) before files are deleted, and `[UninstallDelete]` cleans `%ProgramData%\Hi0` and legacy `%LOCALAPPDATA%\Programs\Hi0`.
+
+## Building
+
+Run from the repository root on Windows (with Inno Setup 6 installed, preinstalled on GitHub `windows-latest` runners):
+
+```powershell
+pwsh -File scripts/build-win.ps1 -Arch x64
+```
+
+To compile the `.iss` script manually after staging `dist\Hi0-win-x64`:
+
+```powershell
+iscc /DMyAppVersion=0.3.0 /DMyAppFileVersion=0.3.0.0 /DMyAppArch=x64 `
+     /DMySourceDir=..\..\dist\Hi0-win-x64 /DMyOutputDir=..\..\dist `
+     apps\win-installer\hi0-setup.iss
+```
+
+## Silent Install & Uninstall Flags
+
+- Silent install: `Hi0-0.3.0-win-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-`
+- Silent upgrade + de-elevated relaunch: `Hi0-0.3.0-win-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR="C:\Program Files\Hi0" /RELAUNCH`
+- Silent uninstall: `"C:\Program Files\Hi0\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`

@@ -2,19 +2,7 @@
 set -eu
 
 exec python3 - "$@" <<'PY'
-from concurrent.futures import ThreadPoolExecutor, wait
-import hashlib
-import ipaddress
-import json
-import os
-import pwd
-import re
-import shutil
-import socket
-import subprocess
-import sys
-import time
-
+import hashlib, ipaddress, json, os, pwd, re, shutil, struct, subprocess, sys, urllib.parse
 try:
     import fcntl
 except ImportError:
@@ -22,97 +10,53 @@ except ImportError:
 
 STATUS_FILE = os.environ.get("HI0_FIREWALL_STATUS_FILE", "/run/hi0-firewall.json")
 POLICY_RUN_FILE = os.environ.get("HI0_EGRESS_RUN_POLICY_FILE", "/run/hi0-egress-policy.json")
-CACHE_FILE = os.environ.get("HI0_EGRESS_CACHE_FILE", "/run/hi0-egress-cache.json")
 LOCK_FILE = os.environ.get("HI0_EGRESS_LOCK_FILE", "/run/hi0-egress.lock")
 RESOLV_CONF = os.environ.get("HI0_RESOLV_CONF", "/etc/resolv.conf")
-
-CHAIN_NAME = "HI0_EGRESS"
-STAGE_CHAIN_NAME = "HI0_EGRESS_STAGE"
-IPV4_BLOCKED = [
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "169.254.0.0/16",
-    "100.64.0.0/10",
-    "198.18.0.0/15",
-    "168.63.129.16/32",
-    "192.0.0.0/24",
-]
-IPV6_BLOCKED = [
-    "fc00::/7",
-    "fe80::/10",
-    "::ffff:0:0/96",
-    "64:ff9b::/96",
-    "2002::/16",
-]
-BLOCKED_V4_NETS = [ipaddress.ip_network(c) for c in IPV4_BLOCKED]
-BLOCKED_V6_NETS = [ipaddress.ip_network(c) for c in IPV6_BLOCKED]
+PROC_NET_ROUTE = os.environ.get("HI0_PROC_NET_ROUTE", "/proc/net/route")
+CGROUP_ROOT = os.environ.get("HI0_CGROUP_ROOT", "/sys/fs/cgroup")
+CHAIN_NAME, STAGE_CHAIN_NAME = "HI0_EGRESS", "HI0_EGRESS_STAGE"
+IPV4_BLOCKED = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "198.18.0.0/15", "168.63.129.16/32", "192.0.0.0/24"]
+IPV6_BLOCKED = ["fc00::/7", "fe80::/10", "::ffff:0:0/96", "64:ff9b::/96", "2002::/16"]
+BLOCKED_V4, BLOCKED_V6 = [ipaddress.ip_network(c) for c in IPV4_BLOCKED], [ipaddress.ip_network(c) for c in IPV6_BLOCKED]
 DOMAIN_RE = re.compile(r"^(?:\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+_WAIT_UNSUPPORTED = set()
 
-MAX_DOMAINS = 64
-MAX_IPS_PER_DOMAIN = 64
-MAX_TOTAL_IPS = 512
-
-_WAIT_FLAG_UNSUPPORTED = set()
-
-
-def _parse_int_env(name, default, min_val, max_val):
-    raw = (os.environ.get(name) or "").strip()
-    if not raw:
-        return default
+def _port(raw, default=None):
     try:
-        val = int(raw)
-    except ValueError:
-        return default
-    return max(min_val, min(max_val, val))
-
-
-def _parse_float_env(name, default, min_val, max_val):
-    raw = (os.environ.get(name) or "").strip()
-    if not raw:
-        return default
-    try:
-        val = float(raw)
-    except ValueError:
-        return default
-    return max(min_val, min(max_val, val))
-
-
-def _sanitize_port(raw, fallback):
-    try:
-        val = int(str(raw).strip())
-        if 1 <= val <= 65535:
-            return str(val)
+        return v if 1 <= (v := int(str(raw).strip())) <= 65535 else default
     except (TypeError, ValueError):
-        pass
-    return str(fallback)
+        return default
 
+def _cg_path(raw):
+    v = re.sub(r"/+$", "", (raw or "").strip())
+    return v if (v.startswith("/") and v != "/" and ".." not in v and re.match(r"^/[A-Za-z0-9._/-]+$", v)) else "/hi0-computer"
 
 def atomic_write_json(path, payload):
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
+    if os.path.dirname(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(payload, f)
     os.chmod(tmp, 0o644)
     os.replace(tmp, path)
 
-
 def read_json_dict(path):
     try:
         with open(path, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        return raw if isinstance(raw, dict) else {}
+            return d if isinstance((d := json.load(f)), dict) else {}
     except (OSError, ValueError):
         return {}
 
+def _emit(payload):
+    try:
+        atomic_write_json(STATUS_FILE, payload)
+    except OSError:
+        pass
+    print(json.dumps(payload))
 
 def is_wsl():
-    if os.environ.get("HI0_WSL_MODE") == "1":
-        return True
-    if os.environ.get("HI0_WSL_MODE") == "0":
-        return False
+    if os.environ.get("HI0_WSL_MODE") in ("0", "1"):
+        return os.environ["HI0_WSL_MODE"] == "1"
     if os.path.exists("/proc/sys/fs/binfmt_misc/WSLInterop"):
         return True
     try:
@@ -121,696 +65,238 @@ def is_wsl():
     except OSError:
         return False
 
-
 def is_allowed_global_ip(ip_obj):
-    if (
-        not ip_obj.is_global
-        or ip_obj.is_private
-        or ip_obj.is_loopback
-        or ip_obj.is_link_local
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-        or ip_obj.is_unspecified
-    ):
+    if not ip_obj.is_global or ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_reserved or ip_obj.is_unspecified:
         return False
-    nets = BLOCKED_V4_NETS if ip_obj.version == 4 else BLOCKED_V6_NETS
-    for net in nets:
-        if ip_obj in net:
-            return False
-    return True
+    return not any(ip_obj in n for n in (BLOCKED_V4 if ip_obj.version == 4 else BLOCKED_V6))
 
+def _norm_extra_ips(raw):
+    v4, v6 = set(), set()
+    for x in (raw if isinstance(raw, list) else re.split(r"[\s,;]+", str(raw or ""))):
+        try:
+            net = ipaddress.ip_network(str(x or "").strip(), strict=False)
+        except ValueError:
+            continue
+        if is_allowed_global_ip(net.network_address) and is_allowed_global_ip(net.broadcast_address) and not any(net.overlaps(b) for b in (BLOCKED_V4 if net.version == 4 else BLOCKED_V6)):
+            (v4 if net.version == 4 else v6).add(str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net))
+    return sorted(v4), sorted(v6)
+
+def _resolve_proxy(req, saved):
+    url = (req.get("egressProxyUrl") or req.get("proxyUrl") or os.environ.get("HI0_EGRESS_PROXY_URL") or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or saved.get("egressProxyUrl") or "").strip()
+    host = (req.get("egressProxyHost") or req.get("hostGatewayIp") or req.get("proxyHost") or os.environ.get("HI0_EGRESS_PROXY_HOST") or os.environ.get("HI0_HOST_GATEWAY_IP") or saved.get("egressProxyHost") or "").strip()
+    port = _port(req.get("egressProxyPort") or req.get("proxyPort") or os.environ.get("HI0_EGRESS_PROXY_PORT") or saved.get("egressProxyPort"))
+    if url:
+        p = urllib.parse.urlparse(url if "://" in url else f"http://{url}")
+        host, port = host or (p.hostname or ""), (port if port is not None else _port(p.port))
+    ip_str = None
+    if host:
+        try:
+            ip = ipaddress.ip_address(host.split("%", 1)[0])
+            ip_str = str(ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip)
+        except ValueError:
+            pass
+    if port is not None and not ip_str:
+        try:
+            with open(PROC_NET_ROUTE, "r", encoding="utf-8", errors="ignore") as f:
+                for cols in (ln.split() for ln in f.readlines()[1:]):
+                    if len(cols) >= 3 and cols[1] == "00000000" and len(cols[2]) == 8 and not (gw := ipaddress.IPv4Address(struct.pack("=I", int(cols[2], 16)))).is_unspecified:
+                        return str(gw), port
+        except (OSError, ValueError, struct.error):
+            pass
+    return ip_str, port
 
 def read_nameservers(is_v6):
     out = []
-    seen = set()
     try:
         with open(RESOLV_CONF, "r", encoding="utf-8") as f:
-            for line in f:
-                stripped = line.strip()
-                if not stripped or stripped.startswith("#") or stripped.startswith(";"):
-                    continue
-                parts = stripped.split()
-                if len(parts) < 2 or parts[0] != "nameserver":
-                    continue
-                raw_ns = parts[1].split("%", 1)[0]
-                try:
-                    ip_obj = ipaddress.ip_address(raw_ns)
-                except ValueError:
-                    continue
-                if is_v6 and ip_obj.version != 6:
-                    continue
-                if not is_v6 and ip_obj.version != 4:
-                    continue
-                canonical = str(ip_obj)
-                if canonical not in seen:
-                    seen.add(canonical)
-                    out.append(canonical)
+            for parts in (ln.strip().split() for ln in f):
+                if len(parts) >= 2 and parts[0] == "nameserver":
+                    try:
+                        ip = ipaddress.ip_address(parts[1].split("%", 1)[0])
+                        if ip.version == (6 if is_v6 else 4) and str(ip) not in out:
+                            out.append(str(ip))
+                    except ValueError:
+                        pass
     except OSError:
         pass
     return out
 
-
-def _normalize_mode(raw):
-    mode = str(raw or "all").strip().lower()
-    if mode == "standard":
-        return "all"
-    if mode == "offline":
-        return "none"
-    if mode in ("all", "allowlist", "none"):
-        return mode
-    return "all"
-
-
-def _normalize_domains(raw_list):
-    out = []
-    seen = set()
-    if not isinstance(raw_list, list):
-        return out
-    for item in raw_list:
-        if not isinstance(item, str):
-            continue
-        dom = item.strip().lower().rstrip(".")
-        if not dom or not DOMAIN_RE.match(dom) or dom in seen:
-            continue
-        seen.add(dom)
-        out.append(dom)
-        if len(out) >= MAX_DOMAINS:
-            break
-    return out
-
-
-def load_policy_from_env_or_files():
-    env_mode_raw = (os.environ.get("HI0_EGRESS_MODE") or "").strip().lower()
-    if env_mode_raw in ("all", "standard", "allowlist", "none", "offline"):
-        env_domains_raw = [
-            d.strip()
-            for d in re.split(r"[\s,;]+", os.environ.get("HI0_EGRESS_ALLOWED_DOMAINS") or "")
-            if d.strip()
-        ]
-        return _normalize_mode(env_mode_raw), _normalize_domains(env_domains_raw)
-    if POLICY_RUN_FILE and not os.path.islink(POLICY_RUN_FILE) and os.path.isfile(POLICY_RUN_FILE):
-        raw = read_json_dict(POLICY_RUN_FILE)
-        if raw:
-            return _normalize_mode(raw.get("mode")), _normalize_domains(raw.get("allowedDomains") or [])
-    return "all", []
-
-
-def _resolve_single_host(host):
-    v4 = []
-    v6 = []
-    filtered_non_global = 0
-    try:
-        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    except OSError:
-        return v4, v6, filtered_non_global
-    for family, _t, _p, _c, sockaddr in infos:
-        addr_str = sockaddr[0].split("%", 1)[0]
-        try:
-            ip_obj = ipaddress.ip_address(addr_str)
-        except ValueError:
-            continue
-        if not is_allowed_global_ip(ip_obj):
-            filtered_non_global += 1
-            continue
-        if family == socket.AF_INET and ip_obj.version == 4:
-            v4.append(str(ip_obj))
-        elif family == socket.AF_INET6 and ip_obj.version == 6:
-            v6.append(str(ip_obj))
-    return v4, v6, filtered_non_global
-
-
-def resolve_domains_with_cache(domains, now_ts, grace_sec, dns_timeout_sec):
-    target_map = {}
-    unique_hosts = []
-    seen_hosts = set()
-    for dom in domains:
-        targets = [dom[2:], "www." + dom[2:]] if dom.startswith("*.") else [dom]
-        target_map[dom] = targets
-        for host in targets:
-            if host not in seen_hosts:
-                seen_hosts.add(host)
-                unique_hosts.append(host)
-
-    host_results = {}
-    if unique_hosts:
-        pool = ThreadPoolExecutor(max_workers=min(8, len(unique_hosts)))
-        try:
-            future_map = {pool.submit(_resolve_single_host, host): host for host in unique_hosts}
-            done, _pending = wait(future_map.keys(), timeout=dns_timeout_sec)
-            for fut in done:
-                host = future_map[fut]
-                try:
-                    host_results[host] = fut.result()
-                except Exception:
-                    host_results[host] = ([], [], 0)
-        finally:
-            pool.shutdown(wait=False)
-
-    existing_cache = read_json_dict(CACHE_FILE)
-    raw_domains_cache = existing_cache.get("domains") if isinstance(existing_cache.get("domains"), dict) else {}
-
-    next_cache_domains = {}
-    all_v4 = {}
-    all_v6 = {}
-    unresolved_domains = []
-    filtered_non_global_count = 0
-
-    for dom in domains:
-        prev_entry = raw_domains_cache.get(dom) if isinstance(raw_domains_cache.get(dom), dict) else {}
-        prev_v4 = prev_entry.get("v4") if isinstance(prev_entry.get("v4"), dict) else {}
-        prev_v6 = prev_entry.get("v6") if isinstance(prev_entry.get("v6"), dict) else {}
-
-        merged_v4 = {}
-        merged_v6 = {}
-
-        for ip_str, seen_at in prev_v4.items():
-            if not isinstance(ip_str, str) or not isinstance(seen_at, (int, float)):
-                continue
-            if now_ts - seen_at > grace_sec or seen_at > now_ts + 300:
-                continue
-            try:
-                ip_obj = ipaddress.ip_address(ip_str)
-            except ValueError:
-                continue
-            if ip_obj.version == 4 and is_allowed_global_ip(ip_obj):
-                merged_v4[str(ip_obj)] = float(seen_at)
-
-        for ip_str, seen_at in prev_v6.items():
-            if not isinstance(ip_str, str) or not isinstance(seen_at, (int, float)):
-                continue
-            if now_ts - seen_at > grace_sec or seen_at > now_ts + 300:
-                continue
-            try:
-                ip_obj = ipaddress.ip_address(ip_str)
-            except ValueError:
-                continue
-            if ip_obj.version == 6 and is_allowed_global_ip(ip_obj):
-                merged_v6[str(ip_obj)] = float(seen_at)
-
-        for host in target_map[dom]:
-            v4_list, v6_list, non_global = host_results.get(host, ([], [], 0))
-            filtered_non_global_count += non_global
-            for ip_str in v4_list:
-                merged_v4[ip_str] = now_ts
-            for ip_str in v6_list:
-                merged_v6[ip_str] = now_ts
-
-        # Bound per-domain cache, keeping most recently observed IPs
-        if len(merged_v4) > MAX_IPS_PER_DOMAIN:
-            merged_v4 = dict(sorted(merged_v4.items(), key=lambda kv: (-kv[1], kv[0]))[:MAX_IPS_PER_DOMAIN])
-        if len(merged_v6) > MAX_IPS_PER_DOMAIN:
-            merged_v6 = dict(sorted(merged_v6.items(), key=lambda kv: (-kv[1], kv[0]))[:MAX_IPS_PER_DOMAIN])
-
-        if not merged_v4 and not merged_v6:
-            unresolved_domains.append(dom)
-
-        next_cache_domains[dom] = {"v4": merged_v4, "v6": merged_v6}
-        for ip_str, ts in merged_v4.items():
-            if ip_str not in all_v4 or ts > all_v4[ip_str]:
-                all_v4[ip_str] = ts
-        for ip_str, ts in merged_v6.items():
-            if ip_str not in all_v6 or ts > all_v6[ip_str]:
-                all_v6[ip_str] = ts
-
-    # Global cap across all domains, preserving most recent IPs then sorting deterministically
-    v4_capped = sorted(
-        [ip for ip, _ts in sorted(all_v4.items(), key=lambda kv: (-kv[1], kv[0]))[:MAX_TOTAL_IPS]]
-    )
-    v6_capped = sorted(
-        [ip for ip, _ts in sorted(all_v6.items(), key=lambda kv: (-kv[1], kv[0]))[:MAX_TOTAL_IPS]]
-    )
-
-    try:
-        atomic_write_json(CACHE_FILE, {"version": 1, "updatedAt": now_ts, "domains": next_cache_domains})
-    except OSError:
-        pass
-
-    return v4_capped, v6_capped, unresolved_domains, filtered_non_global_count
-
-
-def clear_ip_cache():
-    try:
-        if os.path.exists(CACHE_FILE):
-            atomic_write_json(CACHE_FILE, {"version": 1, "updatedAt": time.time(), "domains": {}})
-    except OSError:
-        pass
-
-
-def _is_wait_flag_error(stderr_text):
-    lower = (stderr_text or "").lower()
-    return ("-w" in lower or "wait" in lower) and (
-        "unknown" in lower or "unrecognized" in lower or "invalid" in lower or "bad argument" in lower
-    )
-
-
-def run_ipt(tool, args):
-    if tool not in _WAIT_FLAG_UNSUPPORTED:
-        res = subprocess.run([tool, "-w", "5", *args], capture_output=True, text=True, timeout=8)
-        if res.returncode == 0 or not _is_wait_flag_error(res.stderr):
+def _run(tool, args, stdin_text=None):
+    t = 10 if stdin_text is not None else 8
+    if tool not in _WAIT_UNSUPPORTED:
+        res = subprocess.run([tool, "-w", "5", *args], input=stdin_text, capture_output=True, text=True, timeout=t)
+        low = (res.stderr or "").lower()
+        if res.returncode == 0 or not (("-w" in low or "wait" in low) and any(k in low for k in ("unknown", "unrecognized", "invalid", "bad argument"))):
             return res
-        _WAIT_FLAG_UNSUPPORTED.add(tool)
-    return subprocess.run([tool, *args], capture_output=True, text=True, timeout=8)
+        _WAIT_UNSUPPORTED.add(tool)
+    return subprocess.run([tool, *args], input=stdin_text, capture_output=True, text=True, timeout=t)
 
-
-def run_ipt_restore(restore_tool, rules_text):
-    if restore_tool not in _WAIT_FLAG_UNSUPPORTED:
-        res = subprocess.run(
-            [restore_tool, "-w", "5", "--noflush"],
-            input=rules_text,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if res.returncode == 0 or not _is_wait_flag_error(res.stderr):
-            return res
-        _WAIT_FLAG_UNSUPPORTED.add(restore_tool)
-    return subprocess.run(
-        [restore_tool, "--noflush"],
-        input=rules_text,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-
-
-def resolve_wsl_uids():
+def _wsl_specs(cg_path):
     try:
-        return [str(pwd.getpwnam("guiuser").pw_uid)]
+        uid = str(pwd.getpwnam("guiuser").pw_uid)
     except KeyError:
-        return ["1000"]
+        uid = "1000"
+    return ["OUTPUT", "-m", "cgroup", "--path", cg_path], ["OUTPUT", "-m", "owner", "--uid-owner", uid]
 
-
-def hook_specs(wsl_mode):
-    if wsl_mode:
-        return [["OUTPUT", "-m", "owner", "--uid-owner", uid] for uid in resolve_wsl_uids()]
-    return [["OUTPUT"]]
-
-
-def hooks_intact(tool, chain_name, wsl_mode):
-    for spec in hook_specs(wsl_mode):
-        chk = run_ipt(tool, ["-C", *spec, "-j", chain_name])
-        if chk.returncode != 0:
-            return False
-    return True
-
-
-def ensure_hooks(tool, chain_name, wsl_mode):
-    for spec in hook_specs(wsl_mode):
-        chk = run_ipt(tool, ["-C", *spec, "-j", chain_name])
-        if chk.returncode != 0:
-            ins = run_ipt(tool, ["-I", spec[0], "1", *spec[1:], "-j", chain_name])
-            if ins.returncode != 0:
-                return False, ins.stderr.strip() or f"{tool} OUTPUT hook failed"
-    for extra_chain in ("DOCKER-USER", "FORWARD"):
-        if run_ipt(tool, ["-L", extra_chain, "-n"]).returncode == 0:
-            if run_ipt(tool, ["-C", extra_chain, "-j", chain_name]).returncode != 0:
-                run_ipt(tool, ["-I", extra_chain, "1", "-j", chain_name])
-    return True, ""
-
-
-def remove_hooks(tool, chain_name, wsl_mode):
-    for spec in hook_specs(wsl_mode):
-        for _ in range(8):
-            if run_ipt(tool, ["-D", *spec, "-j", chain_name]).returncode != 0:
-                break
-    for extra_chain in ("DOCKER-USER", "FORWARD"):
-        if run_ipt(tool, ["-L", extra_chain, "-n"]).returncode == 0:
-            for _ in range(8):
-                if run_ipt(tool, ["-D", extra_chain, "-j", chain_name]).returncode != 0:
-                    break
-
-
-def build_chain_rules(chain_name, cidrs, nameservers, mode, allow_ips, display_port, launcher_port, state_mode, deny_target):
-    lines = [f"-A {chain_name} -o lo -j ACCEPT"]
-    if state_mode == "conntrack":
-        lines.append(f"-A {chain_name} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
-    elif state_mode == "state":
-        lines.append(f"-A {chain_name} -m state --state ESTABLISHED,RELATED -j ACCEPT")
-    if mode != "none":
-        for ns in nameservers:
-            lines.append(f"-A {chain_name} -p udp -d {ns} --dport 53 -j ACCEPT")
-            lines.append(f"-A {chain_name} -p tcp -d {ns} --dport 53 -j ACCEPT")
-    for cidr in cidrs:
-        lines.append(f"-A {chain_name} -d {cidr} -j {deny_target}")
-    if mode == "allowlist":
-        for ip_str in allow_ips:
-            lines.append(f"-A {chain_name} -d {ip_str} -j ACCEPT")
-        lines.append(f"-A {chain_name} -j {deny_target}")
-    elif mode == "none":
-        lines.append(f"-A {chain_name} -j {deny_target}")
-    return lines
-
-
-def apply_chain_via_restore(tool, cidrs, nameservers, mode, allow_ips, display_port, launcher_port, wsl_mode):
-    restore_tool = f"{tool}-restore"
-    if not shutil.which(restore_tool):
-        return False, "restore binary missing"
-    last_err = ""
-    for state_mode, deny_target in (
-        ("conntrack", "REJECT"),
-        ("conntrack", "DROP"),
-        ("state", "REJECT"),
-        ("state", "DROP"),
-    ):
-        rules = build_chain_rules(
-            CHAIN_NAME,
-            cidrs,
-            nameservers,
-            mode,
-            allow_ips,
-            display_port,
-            launcher_port,
-            state_mode,
-            deny_target,
-        )
-        script = "\n".join(["*filter", f":{CHAIN_NAME} - [0:0]", f"-F {CHAIN_NAME}", *rules, "COMMIT", ""])
-        res = run_ipt_restore(restore_tool, script)
-        if res.returncode == 0:
-            ok_hooks, err_hooks = ensure_hooks(tool, CHAIN_NAME, wsl_mode)
-            if ok_hooks:
-                return True, ""
-            return False, err_hooks
-        last_err = (res.stderr or "").strip() or f"{restore_tool} exit {res.returncode}"
-    return False, last_err
-
-
-def _reject_or_drop(tool, chain_name, extra_args=None):
-    base = ["-A", chain_name, *(extra_args or [])]
-    if run_ipt(tool, [*base, "-j", "REJECT"]).returncode == 0:
-        return True
-    return run_ipt(tool, [*base, "-j", "DROP"]).returncode == 0
-
-
-def _populate_chain_imperative(tool, chain_name, cidrs, nameservers, mode, allow_ips, display_port, launcher_port):
-    run_ipt(tool, ["-N", chain_name])
-    fl = run_ipt(tool, ["-F", chain_name])
-    if fl.returncode != 0:
-        return False, fl.stderr.strip() or f"{tool} -F {chain_name} failed"
-    run_ipt(tool, ["-A", chain_name, "-o", "lo", "-j", "ACCEPT"])
-    ct = run_ipt(tool, ["-A", chain_name, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
-    state_ok = ct.returncode == 0
-    if not state_ok:
-        st = run_ipt(tool, ["-A", chain_name, "-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
-        state_ok = st.returncode == 0
-    if mode != "none":
-        for ns in nameservers:
-            run_ipt(tool, ["-A", chain_name, "-p", "udp", "-d", ns, "--dport", "53", "-j", "ACCEPT"])
-            run_ipt(tool, ["-A", chain_name, "-p", "tcp", "-d", ns, "--dport", "53", "-j", "ACCEPT"])
-    for cidr in cidrs:
-        _reject_or_drop(tool, chain_name, ["-d", cidr])
-    if not state_ok:
-        run_ipt(tool, ["-A", chain_name, "-p", "tcp", "--sport", display_port, "-j", "ACCEPT"])
-        run_ipt(tool, ["-A", chain_name, "-p", "tcp", "--sport", launcher_port, "-j", "ACCEPT"])
-    if mode == "allowlist":
-        for ip_str in allow_ips:
-            run_ipt(tool, ["-A", chain_name, "-d", ip_str, "-j", "ACCEPT"])
-        _reject_or_drop(tool, chain_name)
-    elif mode == "none":
-        _reject_or_drop(tool, chain_name)
-    return True, ""
-
-
-def apply_chain_staging(tool, cidrs, nameservers, mode, allow_ips, display_port, launcher_port, wsl_mode):
-    already_hooked = hooks_intact(tool, CHAIN_NAME, wsl_mode)
-    if already_hooked:
-        ok_stage, err_stage = _populate_chain_imperative(
-            tool, STAGE_CHAIN_NAME, cidrs, nameservers, mode, allow_ips, display_port, launcher_port
-        )
-        if not ok_stage:
-            return False, err_stage
-        ok_stage_hook, err_stage_hook = ensure_hooks(tool, STAGE_CHAIN_NAME, wsl_mode)
-        if not ok_stage_hook:
-            run_ipt(tool, ["-F", STAGE_CHAIN_NAME])
-            run_ipt(tool, ["-X", STAGE_CHAIN_NAME])
-            return False, err_stage_hook
-        try:
-            ok_main, err_main = _populate_chain_imperative(
-                tool, CHAIN_NAME, cidrs, nameservers, mode, allow_ips, display_port, launcher_port
-            )
-            if not ok_main:
-                return False, err_main
-            ok_main_hook, err_main_hook = ensure_hooks(tool, CHAIN_NAME, wsl_mode)
-            if not ok_main_hook:
-                return False, err_main_hook
-        finally:
-            remove_hooks(tool, STAGE_CHAIN_NAME, wsl_mode)
-            run_ipt(tool, ["-F", STAGE_CHAIN_NAME])
-            run_ipt(tool, ["-X", STAGE_CHAIN_NAME])
+def _ensure_spec(tool, spec, cname):
+    if _run(tool, ["-C", *spec, "-j", cname]).returncode == 0:
         return True, ""
+    ins = _run(tool, ["-I", spec[0], "1", *spec[1:], "-j", cname])
+    return ins.returncode == 0, ins.stderr.strip() or f"{tool} hook failed"
 
-    ok_main, err_main = _populate_chain_imperative(
-        tool, CHAIN_NAME, cidrs, nameservers, mode, allow_ips, display_port, launcher_port
-    )
-    if not ok_main:
-        return False, err_main
-    return ensure_hooks(tool, CHAIN_NAME, wsl_mode)
-
-
-def apply_chain(tool, cidrs, nameservers, mode, allow_ips, display_port, launcher_port, wsl_mode):
-    ok_r, _err_r = apply_chain_via_restore(
-        tool, cidrs, nameservers, mode, allow_ips, display_port, launcher_port, wsl_mode
-    )
-    if ok_r:
-        return True, "", "restore"
-    ok_s, err_s = apply_chain_staging(
-        tool, cidrs, nameservers, mode, allow_ips, display_port, launcher_port, wsl_mode
-    )
-    if ok_s:
-        return True, "", "staging"
-    return False, err_s, "staging"
-
-
-def compute_rules_hash(mode, wsl_mode, display_port, launcher_port, v4_ns, v6_ns, v4_ips, v6_ips):
-    raw = json.dumps(
-        {
-            "v": 3,
-            "mode": mode,
-            "wsl": wsl_mode,
-            "displayPort": display_port,
-            "launcherPort": launcher_port,
-            "v4Blocked": IPV4_BLOCKED,
-            "v6Blocked": IPV6_BLOCKED,
-            "v4Ns": v4_ns,
-            "v6Ns": v6_ns,
-            "v4Ips": v4_ips,
-            "v6Ips": v6_ips,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
-
-
-def build_warning(mode, allowed, v4_ips, v6_ips, unresolved_domains, filtered_non_global):
-    if mode != "allowlist" or not allowed:
-        return None
-    total = len(v4_ips) + len(v6_ips)
-    if total == 0:
-        if filtered_non_global > 0:
-            return (
-                "Allowlist domains resolved only to non-global or Fake-IP addresses; "
-                "all external traffic stays blocked until real public IPs resolve."
-            )
-        return "None of the allowlisted domains resolved to public IP addresses."
-    if unresolved_domains:
-        preview = ", ".join(unresolved_domains[:4])
-        extra = f" (+{len(unresolved_domains) - 4} more)" if len(unresolved_domains) > 4 else ""
-        return f"Some allowlisted domains could not be resolved to public IPs: {preview}{extra}"
-    return None
-
-
-def _run_locked():
-    refresh_if_changed = False
-    explicit_req = None
-    for arg in sys.argv[1:]:
-        if arg == "--refresh-if-changed":
-            refresh_if_changed = True
-        elif arg.strip().startswith("{"):
+def ensure_hooks(tool, cname, wsl_mode, cg_path):
+    if wsl_mode:
+        cg_spec, uid_spec = _wsl_specs(cg_path)
+        if os.path.isfile(os.path.join(CGROUP_ROOT, "cgroup.controllers")):
             try:
-                parsed = json.loads(arg)
-                if isinstance(parsed, dict):
-                    explicit_req = parsed
-            except Exception:
-                explicit_req = {}
-
-    if explicit_req is not None:
-        mode = _normalize_mode(explicit_req.get("mode"))
-        allowed = _normalize_domains(explicit_req.get("allowedDomains") or [])
-        if explicit_req.get("refreshIfChanged") is True:
-            refresh_if_changed = True
-        try:
-            atomic_write_json(POLICY_RUN_FILE, {"mode": mode, "allowedDomains": allowed})
-        except OSError:
-            pass
-    else:
-        mode, allowed = load_policy_from_env_or_files()
-
-    if not shutil.which("iptables"):
-        payload = {
-            "ok": False,
-            "firewallActive": False,
-            "egressMode": mode,
-            "allowedDomains": allowed,
-            "blockedCidrs": [],
-            "error": "iptables binary not installed",
-        }
-        try:
-            atomic_write_json(STATUS_FILE, payload)
-        except OSError:
-            pass
-        print(json.dumps(payload))
-        return
-
-    now_ts = time.time()
-    grace_sec = _parse_int_env("HI0_EGRESS_IP_GRACE_SEC", 900, 0, 86400)
-    dns_timeout_sec = _parse_float_env("HI0_EGRESS_DNS_TIMEOUT_SEC", 5.0, 0.5, 12.0)
-
-    if mode == "allowlist":
-        v4_ips, v6_ips, unresolved_domains, filtered_non_global = resolve_domains_with_cache(
-            allowed, now_ts, grace_sec, dns_timeout_sec
-        )
-    else:
-        clear_ip_cache()
-        v4_ips, v6_ips, unresolved_domains, filtered_non_global = [], [], [], 0
-
-    wsl_mode = is_wsl()
-    display_port = _sanitize_port(os.environ.get("HI0_DISPLAY_PORT"), 48080)
-    launcher_port = _sanitize_port(os.environ.get("HI0_LAUNCHER_PORT"), 48081)
-    v4_ns = read_nameservers(False) if mode != "none" else []
-    v6_ns = read_nameservers(True) if mode != "none" else []
-    rules_hash = compute_rules_hash(mode, wsl_mode, display_port, launcher_port, v4_ns, v6_ns, v4_ips, v6_ips)
-    warning = build_warning(mode, allowed, v4_ips, v6_ips, unresolved_domains, filtered_non_global)
-
-    has_ip6tables = bool(shutil.which("ip6tables"))
-    if refresh_if_changed:
-        prev = read_json_dict(STATUS_FILE)
-        if (
-            prev.get("firewallActive") is True
-            and prev.get("rulesHash") == rules_hash
-            and hooks_intact("iptables", CHAIN_NAME, wsl_mode)
-            and (not has_ip6tables or prev.get("ipv6Active") is not True or hooks_intact("ip6tables", CHAIN_NAME, wsl_mode))
-        ):
-            payload = {
-                "ok": True,
-                "firewallActive": True,
-                "egressMode": mode,
-                "allowedDomains": allowed,
-                "resolvedIpCount": len(v4_ips) + len(v6_ips),
-                "resolvedIpv4Count": len(v4_ips),
-                "resolvedIpv6Count": len(v6_ips),
-                "unresolvedDomains": unresolved_domains,
-                "filteredNonGlobalCount": filtered_non_global,
-                "ipv6Active": bool(prev.get("ipv6Active")),
-                "blockedCidrs": prev.get("blockedCidrs") if isinstance(prev.get("blockedCidrs"), list) else list(IPV4_BLOCKED),
-                "rulesHash": rules_hash,
-                "applyMethod": "unchanged",
-                "unchanged": True,
-            }
-            if prev.get("ipv6Error"):
-                payload["ipv6Error"] = prev["ipv6Error"]
-            if warning:
-                payload["warning"] = warning
-            try:
-                atomic_write_json(STATUS_FILE, payload)
+                os.makedirs(os.path.join(CGROUP_ROOT, cg_path.lstrip("/")), exist_ok=True)
+                if _ensure_spec(tool, cg_spec, cname)[0]:
+                    while _run(tool, ["-D", *uid_spec, "-j", cname]).returncode == 0:
+                        pass
+                    return True, "", "cgroupv2"
             except OSError:
                 pass
-            print(json.dumps(payload))
-            return
+        return (*_ensure_spec(tool, uid_spec, cname), "uid-fallback")
+    ok_o, err_o = _ensure_spec(tool, ["OUTPUT"], cname)
+    if not ok_o:
+        return False, err_o, None
+    for extra in ("DOCKER-USER", "FORWARD"):
+        if _run(tool, ["-L", extra, "-n"]).returncode == 0:
+            _ensure_spec(tool, [extra], cname)
+    return True, "", None
 
-    ok4, err4, method4 = apply_chain(
-        "iptables", IPV4_BLOCKED, v4_ns, mode, v4_ips, display_port, launcher_port, wsl_mode
-    )
-    if not ok4:
-        payload = {
-            "ok": False,
-            "firewallActive": False,
-            "egressMode": mode,
-            "allowedDomains": allowed,
-            "resolvedIpCount": len(v4_ips) + len(v6_ips),
-            "resolvedIpv4Count": len(v4_ips),
-            "resolvedIpv6Count": len(v6_ips),
-            "unresolvedDomains": unresolved_domains,
-            "filteredNonGlobalCount": filtered_non_global,
-            "ipv6Active": False,
-            "blockedCidrs": [],
-            "error": f"iptables failed: {err4}",
-        }
+def hooks_intact(tool, cname, wsl_mode, cg_path, conf=None):
+    return _run(tool, ["-C", *(_wsl_specs(cg_path)[0 if conf == "cgroupv2" else 1] if wsl_mode else ["OUTPUT"]), "-j", cname]).returncode == 0
+
+def remove_hooks(tool, cname, wsl_mode, cg_path):
+    for spec in (list(_wsl_specs(cg_path)) if wsl_mode else [["OUTPUT"], *([x] for x in ("DOCKER-USER", "FORWARD") if _run(tool, ["-L", x, "-n"]).returncode == 0)]):
+        for _ in range(8):
+            if _run(tool, ["-D", *spec, "-j", cname]).returncode != 0:
+                break
+
+def build_chain_rules(cidrs, nameservers, mode, proxy_host, proxy_port, extra_ips, dp, lp, state_mode, deny, is_v6):
+    rules = [["-o", "lo", "-j", "ACCEPT"]]
+    if state_mode in ("conntrack", "state"):
+        rules.append(["-m", state_mode, "--ctstate" if state_mode == "conntrack" else "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
+    rules.extend([["-p", "tcp", "--sport", str(p), "!", "--syn", "-j", "ACCEPT"] for p in (dp, lp)])
+    if mode != "none" and proxy_host and proxy_port:
         try:
-            atomic_write_json(STATUS_FILE, payload)
+            pip = ipaddress.ip_address(proxy_host)
+            if pip.version == (6 if is_v6 else 4) and not pip.is_loopback:
+                rules.append(["-p", "tcp", "-d", str(pip), "--dport", str(proxy_port), "-j", "ACCEPT"])
+        except ValueError:
+            pass
+    if mode == "all":
+        for ns in nameservers:
+            rules.extend([["-p", "udp", "-d", ns, "--dport", "53", "-j", "ACCEPT"], ["-p", "tcp", "-d", ns, "--dport", "53", "-j", "ACCEPT"]])
+    rules.extend([["-d", c, "-j", deny] for c in cidrs])
+    if mode == "allowlist":
+        rules.extend([["-d", ip, "-j", "ACCEPT"] for ip in extra_ips] + [["-j", deny]])
+    elif mode == "none":
+        rules.append(["-j", deny])
+    return rules
+
+def apply_chain(tool, cidrs, nameservers, mode, proxy_host, proxy_port, extra_ips, dp, lp, wsl_mode, cg_path, is_v6):
+    restore = f"{tool}-restore"
+    if shutil.which(restore):
+        for st, deny in (("conntrack", "REJECT"), ("conntrack", "DROP"), ("state", "REJECT"), ("state", "DROP"), ("none", "REJECT"), ("none", "DROP")):
+            lines = [f"-A {CHAIN_NAME} {' '.join(r)}" for r in build_chain_rules(cidrs, nameservers, mode, proxy_host, proxy_port, extra_ips, dp, lp, st, deny, is_v6)]
+            if _run(restore, ["--noflush"], "\n".join(["*filter", f":{CHAIN_NAME} - [0:0]", f"-F {CHAIN_NAME}", *lines, "COMMIT", ""])).returncode == 0:
+                ok_h, err_h, conf = ensure_hooks(tool, CHAIN_NAME, wsl_mode, cg_path)
+                return ok_h, err_h, "restore", conf
+
+    def _pop(cname):
+        _run(tool, ["-N", cname])
+        if (fl := _run(tool, ["-F", cname])).returncode != 0:
+            return False, fl.stderr.strip() or f"{tool} -F {cname} failed"
+        st = "conntrack" if _run(tool, ["-A", cname, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"]).returncode == 0 else ("state" if _run(tool, ["-A", cname, "-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"]).returncode == 0 else "none")
+        _run(tool, ["-F", cname])
+        deny = "REJECT"
+        for r in build_chain_rules(cidrs, nameservers, mode, proxy_host, proxy_port, extra_ips, dp, lp, st, deny, is_v6):
+            rule = [*r[:-1], deny] if r[-1] == "REJECT" else r
+            if _run(tool, ["-A", cname, *rule]).returncode != 0 and rule[-1] == "REJECT":
+                deny = "DROP"
+                _run(tool, ["-A", cname, *rule[:-1], "DROP"])
+        return True, ""
+
+    staged = any(hooks_intact(tool, CHAIN_NAME, wsl_mode, cg_path, c) for c in (("cgroupv2", "uid-fallback") if wsl_mode else (None,)))
+    if staged and (not (s := _pop(STAGE_CHAIN_NAME))[0] or not ensure_hooks(tool, STAGE_CHAIN_NAME, wsl_mode, cg_path)[0]):
+        _run(tool, ["-F", STAGE_CHAIN_NAME]); _run(tool, ["-X", STAGE_CHAIN_NAME])
+        return False, s[1] or "stage hook failed", "staging", None
+    try:
+        ok_m, err_m = _pop(CHAIN_NAME)
+        if not ok_m:
+            return False, err_m, "staging", None
+        ok_h, err_h, conf = ensure_hooks(tool, CHAIN_NAME, wsl_mode, cg_path)
+        return ok_h, err_h, "staging", conf
+    finally:
+        if staged:
+            remove_hooks(tool, STAGE_CHAIN_NAME, wsl_mode, cg_path); _run(tool, ["-F", STAGE_CHAIN_NAME]); _run(tool, ["-X", STAGE_CHAIN_NAME])
+
+def _run_locked():
+    refresh, req = "--refresh-if-changed" in sys.argv[1:], {}
+    for a in sys.argv[1:]:
+        if a.strip().startswith("{"):
+            try:
+                req = p if isinstance((p := json.loads(a)), dict) else {}
+            except ValueError:
+                req = {}
+            break
+    saved = read_json_dict(POLICY_RUN_FILE) if (POLICY_RUN_FILE and not os.path.islink(POLICY_RUN_FILE) and os.path.isfile(POLICY_RUN_FILE)) else {}
+    norm_mode = lambda raw: {"standard": "all", "offline": "none"}.get(m := str(raw or "all").strip().lower(), m if m in ("all", "allowlist", "none") else "all")
+    norm_doms = lambda raw: list(dict.fromkeys(d for x in (raw if isinstance(raw, list) else re.split(r"[\s,;]+", str(raw or ""))) if (d := str(x or "").strip().lower().rstrip(".")) and DOMAIN_RE.match(d)))[:64]
+    if req:
+        mode, allowed, refresh = norm_mode(req.get("mode")), norm_doms(req.get("allowedDomains") or []), refresh or req.get("refreshIfChanged") is True
+    elif (os.environ.get("HI0_EGRESS_MODE") or "").strip():
+        mode, allowed = norm_mode(os.environ.get("HI0_EGRESS_MODE")), norm_doms(os.environ.get("HI0_EGRESS_ALLOWED_DOMAINS") or "")
+    else:
+        mode, allowed = (norm_mode(saved.get("mode")), norm_doms(saved.get("allowedDomains") or [])) if saved else ("all", [])
+    proxy_host, proxy_port = _resolve_proxy(req, saved)
+    extra_v4, extra_v6 = _norm_extra_ips(req.get("extraAllowedIps", req.get("extra_allowed_ips", os.environ.get("HI0_EGRESS_EXTRA_ALLOWED_IPS") or saved.get("extraAllowedIps") or [])))
+    dp, lp = _port(req.get("displayPort") or os.environ.get("HI0_DISPLAY_PORT"), 48080), _port(req.get("launcherPort") or os.environ.get("HI0_LAUNCHER_PORT"), 48081)
+    wsl_mode, cg_path = is_wsl(), _cg_path(req.get("wslCgroupPath") or os.environ.get("HI0_WSL_CGROUP_PATH"))
+    if req:
+        try:
+            atomic_write_json(POLICY_RUN_FILE, {"mode": mode, "allowedDomains": allowed, "egressProxyHost": proxy_host, "egressProxyPort": proxy_port, "extraAllowedIps": extra_v4 + extra_v6})
         except OSError:
             pass
-        print(json.dumps(payload))
-        return
-
-    active_cidrs = list(IPV4_BLOCKED)
-    ipv6_active = False
-    ipv6_error = None
-    if has_ip6tables:
-        ok6, err6, _method6 = apply_chain(
-            "ip6tables", IPV6_BLOCKED, v6_ns, mode, v6_ips, display_port, launcher_port, wsl_mode
-        )
+    if not shutil.which("iptables"):
+        return _emit({"ok": False, "firewallActive": False, "mode": mode, "egressMode": mode, "allowedDomains": allowed, "blockedCidrs": [], "error": "iptables binary not installed"})
+    v4_ns, v6_ns = (read_nameservers(False), read_nameservers(True)) if mode == "all" else ([], [])
+    rhash = hashlib.sha256(json.dumps({"v": 4, "mode": mode, "wsl": wsl_mode, "cg": cg_path, "dp": dp, "lp": lp, "ph": proxy_host, "pp": proxy_port, "v4n": v4_ns, "v6n": v6_ns, "e4": extra_v4, "e6": extra_v6, "b4": IPV4_BLOCKED, "b6": IPV6_BLOCKED}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    has_v6 = bool(shutil.which("ip6tables"))
+    if refresh and (prev := read_json_dict(STATUS_FILE)).get("firewallActive") is True and prev.get("rulesHash") == rhash and hooks_intact("iptables", CHAIN_NAME, wsl_mode, cg_path, prev.get("wslConfinement")) and (not has_v6 or prev.get("ipv6Active") is not True or hooks_intact("ip6tables", CHAIN_NAME, wsl_mode, cg_path, prev.get("wslConfinement"))):
+        return _emit({**prev, "ok": True, "firewallActive": True, "mode": mode, "egressMode": mode, "allowedDomains": allowed, "applyMethod": "unchanged", "unchanged": True})
+    ok4, err4, method4, wsl_conf = apply_chain("iptables", IPV4_BLOCKED, v4_ns, mode, proxy_host, proxy_port, extra_v4, dp, lp, wsl_mode, cg_path, False)
+    if not ok4:
+        return _emit({"ok": False, "firewallActive": False, "mode": mode, "egressMode": mode, "allowedDomains": allowed, "ipv6Active": False, "blockedCidrs": [], "error": f"iptables failed: {err4}", **({"wslConfinement": wsl_conf} if wsl_mode and wsl_conf else {})})
+    cidrs, v6_ok, v6_err = list(IPV4_BLOCKED), False, None
+    if has_v6:
+        ok6, err6, _, _ = apply_chain("ip6tables", IPV6_BLOCKED, v6_ns, mode, proxy_host, proxy_port, extra_v6, dp, lp, wsl_mode, cg_path, True)
         if ok6:
-            ipv6_active = True
-            active_cidrs.extend(IPV6_BLOCKED)
+            v6_ok, cidrs = True, [*cidrs, *IPV6_BLOCKED]
         elif err6:
-            ipv6_error = err6
-
-    payload = {
-        "ok": True,
-        "firewallActive": True,
-        "egressMode": mode,
-        "allowedDomains": allowed,
-        "resolvedIpCount": len(v4_ips) + len(v6_ips),
-        "resolvedIpv4Count": len(v4_ips),
-        "resolvedIpv6Count": len(v6_ips),
-        "unresolvedDomains": unresolved_domains,
-        "filteredNonGlobalCount": filtered_non_global,
-        "ipv6Active": ipv6_active,
-        "blockedCidrs": active_cidrs,
-        "rulesHash": rules_hash,
-        "applyMethod": method4,
-        "unchanged": False,
-    }
-    if ipv6_error:
-        payload["ipv6Error"] = ipv6_error
-    if warning:
-        payload["warning"] = warning
-    try:
-        atomic_write_json(STATUS_FILE, payload)
-    except OSError:
-        pass
-    print(json.dumps(payload))
-
+            v6_err = err6
+    _emit({"ok": True, "firewallActive": True, "mode": mode, "egressMode": mode, "allowedDomains": allowed, "egressProxyHost": proxy_host, "egressProxyPort": proxy_port, "extraAllowedIps": extra_v4 + extra_v6, "ipv6Active": v6_ok, "blockedCidrs": cidrs, "rulesHash": rhash, "applyMethod": method4, "unchanged": False, **({"wslConfinement": wsl_conf or "uid-fallback", "wslCgroupPath": cg_path} if wsl_mode else {}), **({"ipv6Error": v6_err} if v6_err else {})})
 
 def main():
     lock_fd = None
     if fcntl is not None and LOCK_FILE:
         try:
-            parent = os.path.dirname(LOCK_FILE)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
+            if os.path.dirname(LOCK_FILE):
+                os.makedirs(os.path.dirname(LOCK_FILE), exist_ok=True)
             lock_fd = open(LOCK_FILE, "w", encoding="utf-8")
             fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
         except OSError:
-            if lock_fd is not None:
-                try:
-                    lock_fd.close()
-                except OSError:
-                    pass
-                lock_fd = None
+            lock_fd = None
     try:
         _run_locked()
     finally:
         if lock_fd is not None:
             try:
-                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN); lock_fd.close()
             except OSError:
                 pass
-            try:
-                lock_fd.close()
-            except OSError:
-                pass
-
 
 if __name__ == "__main__":
     main()

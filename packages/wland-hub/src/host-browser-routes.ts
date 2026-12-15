@@ -6,6 +6,7 @@ import {
   validateHostBrowserNavigationUrl,
   type HostBrowserActiveSurface,
   type HostBrowserFrameEvent,
+  type HostBrowserFrameSubscribeOptions,
   type HostBrowserHistoryResult,
   type HostBrowserInputEvent,
   type HostBrowserMouseButton,
@@ -28,12 +29,42 @@ import type {
 } from './vm-driver.js';
 
 const MAX_WS_INCOMING_BYTES = 64 * 1024;
+const MAX_WS_BACKPRESSURE_BYTES = 512 * 1024;
 const MAX_WS_BUFFERED_BYTES = 4 * 1024 * 1024;
+const MAX_CLIENT_FRAMES_IN_FLIGHT = 2;
 const BROWSER_APP_ALIASES = new Set(['chromium', 'chromium-browser', 'chrome', 'browser']);
 const VALID_MOUSE_EVENT_TYPES = new Set(['mouseMoved', 'mousePressed', 'mouseReleased']);
 const VALID_MOUSE_BUTTONS = new Set(['none', 'left', 'middle', 'right', 'back', 'forward']);
 const VALID_KEY_EVENT_TYPES = new Set(['keyDown', 'keyUp', 'char']);
 const VALID_HISTORY_ACTIONS = new Set(['back', 'forward', 'reload']);
+
+const SURFACE_CLAIMING_CDP_METHODS = new Set([
+  'Page.navigate',
+  'Page.navigateToHistoryEntry',
+  'Page.reload',
+  'Page.bringToFront',
+  'Target.createTarget',
+  'Target.activateTarget',
+  'DOM.focus',
+  'DOM.setAttributeValue',
+  'DOM.setNodeValue',
+  'DOM.setOuterHTML',
+  'Emulation.setFocusEmulationEnabled',
+]);
+
+/**
+ * Determine whether an Agent CDP command represents an active navigation, tab-creation,
+ * focus, or input interaction that should claim `activeSurface = 'host-browser'`.
+ * Read-only introspection/probing (`Runtime.evaluate`, `DOM.getDocument`, `Accessibility.*`,
+ * `Page.captureScreenshot`, `Page.getFrameTree`, `Target.getTargets`, etc.) returns `false`
+ * so passive probes never steal active surface focus from Wayland apps.
+ */
+export function shouldCdpMethodClaimActiveSurface(method: string): boolean {
+  const clean = typeof method === 'string' ? method.trim() : '';
+  if (!clean) return false;
+  if (clean.startsWith('Input.')) return true;
+  return SURFACE_CLAIMING_CDP_METHODS.has(clean);
+}
 
 export const MIN_UNATTENDED_HOST_BROWSER_RESIZE_WIDTH = 1024;
 export const MIN_UNATTENDED_HOST_BROWSER_RESIZE_HEIGHT = 640;
@@ -62,6 +93,7 @@ export interface HostBrowserLike {
   ensureStarted(): Promise<void>;
   stop(graceMs?: number): Promise<void>;
   setDownloadsDir(dir: string, spaceDir?: string): Promise<void>;
+  switchProfileDir?(profileDir: string, downloadsDir?: string, spaceDir?: string): Promise<void>;
   setColorScheme?(theme: 'light' | 'dark'): Promise<void>;
   listTabs(): Promise<HostBrowserTabsResponse>;
   newTab(url?: string): Promise<HostBrowserTabsResponse>;
@@ -75,7 +107,10 @@ export interface HostBrowserLike {
     targetId?: string,
     options?: { format?: 'png' | 'jpeg'; quality?: number },
   ): Promise<HostBrowserScreenshotResult>;
-  subscribeFrames(cb: (frame: HostBrowserFrameEvent) => void): () => void;
+  subscribeFrames(
+    cb: (frame: HostBrowserFrameEvent) => void,
+    options?: HostBrowserFrameSubscribeOptions,
+  ): () => void;
   subscribeState(cb: (state: HostBrowserStateEvent) => void): () => void;
   dispatchInput(
     inputEvent: HostBrowserInputEvent,
@@ -273,6 +308,14 @@ export function normalizeHostBrowserUserUrl(
       error: `Loopback host ${trimmed} is not permitted in Host GPU Browser`,
     };
   }
+  // Bare container dev-port host input (`myapp.hi0.localhost:17700` or `5173.hi0.localhost:17700`)
+  // Checked BEFORE explicit-scheme detection because dots in hostname otherwise match RFC3986 scheme regex.
+  if (/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\.hi0\.localhost:\d+(?:[/?#].*)?$/i.test(trimmed)) {
+    const checked = validateHostBrowserNavigationUrl(`http://${trimmed}`, options);
+    return checked.ok
+      ? checked
+      : { ok: false, code: 'BLOCKED_URL', error: checked.error };
+  }
   // Explicit scheme (http:, https:, or forbidden schemes like javascript:, data:, chrome:, file:, devtools:)
   if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
     const checked = validateHostBrowserNavigationUrl(trimmed, options);
@@ -420,7 +463,10 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         }
       : undefined;
 
-  const wsClients = new Map<WebSocket, { clientId: string }>();
+  const wsClients = new Map<
+    WebSocket,
+    { clientId: string; stateOnly: boolean; framesInFlight: number }
+  >();
   let unsubFrames: (() => void) | null = null;
   let unsubState: (() => void) | null = null;
   let lastFramePacket: Buffer | null = null;
@@ -432,6 +478,29 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
   let cachedTabsEpoch = 0;
   let pendingSurfaceHydration: Promise<void> | null = null;
   let closed = false;
+
+  const hasFrameClients = (): boolean => {
+    for (const meta of wsClients.values()) {
+      if (!meta.stateOnly) return true;
+    }
+    return false;
+  };
+
+  const areAllFrameClientsBackpressured = (): boolean => {
+    let openFrameClients = 0;
+    for (const [client, meta] of wsClients.entries()) {
+      if (meta.stateOnly || client.readyState !== WebSocket.OPEN) continue;
+      openFrameClients += 1;
+      const buffered = typeof client.bufferedAmount === 'number' ? client.bufferedAmount : 0;
+      const backedUp =
+        buffered > MAX_WS_BACKPRESSURE_BYTES ||
+        meta.framesInFlight >= MAX_CLIENT_FRAMES_IN_FLIGHT;
+      if (!backedUp) {
+        return false;
+      }
+    }
+    return openFrameClients > 0;
+  };
 
   const isEnabled = (): boolean => !demoMode && !deps.disabled && Boolean(hostBrowser?.isAvailable());
 
@@ -571,36 +640,59 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
   };
 
   const broadcastCursor = (cursor: { x: number; y: number; action?: string; ts?: number }): void => {
-    if (wsClients.size === 0) return;
+    if (!hasFrameClients()) return;
     if (!Number.isFinite(cursor.x) || !Number.isFinite(cursor.y)) return;
-    broadcastText(
-      JSON.stringify({
-        type: 'cursor',
-        x: Math.round(cursor.x),
-        y: Math.round(cursor.y),
-        ...(cursor.action ? { action: cursor.action } : {}),
-        ts: typeof cursor.ts === 'number' && Number.isFinite(cursor.ts) ? cursor.ts : Date.now(),
-      }),
-    );
+    const payload = JSON.stringify({
+      type: 'cursor',
+      x: Math.round(cursor.x),
+      y: Math.round(cursor.y),
+      ...(cursor.action ? { action: cursor.action } : {}),
+      ts: typeof cursor.ts === 'number' && Number.isFinite(cursor.ts) ? cursor.ts : Date.now(),
+    });
+    for (const [client, meta] of wsClients.entries()) {
+      if (meta.stateOnly || client.readyState !== WebSocket.OPEN) continue;
+      try {
+        client.send(payload);
+      } catch {
+        // Ignore send errors on closing sockets
+      }
+    }
   };
 
   const ensureSubscriptions = (): void => {
     if (!hostBrowser || wsClients.size === 0) return;
-    if (!unsubFrames) {
-      unsubFrames = hostBrowser.subscribeFrames((frame) => {
-        lastFramePacket = frame.packet;
-        lastFrameTargetId = frame.targetId;
-        lastFrameViewportSig = `${frame.width}x${frame.height}`;
-        for (const client of wsClients.keys()) {
-          if (client.readyState !== WebSocket.OPEN) continue;
-          if (client.bufferedAmount > MAX_WS_BUFFERED_BYTES) continue;
-          try {
-            client.send(frame.packet, { binary: true });
-          } catch {
-            // Ignore transient send errors
+    if (hasFrameClients() && !unsubFrames) {
+      unsubFrames = hostBrowser.subscribeFrames(
+        (frame) => {
+          lastFramePacket = frame.packet;
+          lastFrameTargetId = frame.targetId;
+          lastFrameViewportSig = `${frame.width}x${frame.height}`;
+          for (const [client, meta] of wsClients.entries()) {
+            if (meta.stateOnly || client.readyState !== WebSocket.OPEN) continue;
+            const buffered = typeof client.bufferedAmount === 'number' ? client.bufferedAmount : 0;
+            if (
+              buffered > MAX_WS_BUFFERED_BYTES ||
+              meta.framesInFlight >= MAX_CLIENT_FRAMES_IN_FLIGHT
+            ) {
+              continue;
+            }
+            try {
+              const isRealWs = (client as unknown) instanceof WebSocket;
+              if (isRealWs) {
+                meta.framesInFlight += 1;
+                client.send(frame.packet, { binary: true }, () => {
+                  meta.framesInFlight = Math.max(0, meta.framesInFlight - 1);
+                });
+              } else {
+                client.send(frame.packet, { binary: true });
+              }
+            } catch {
+              meta.framesInFlight = Math.max(0, meta.framesInFlight - 1);
+            }
           }
-        }
-      });
+        },
+        { isBackpressured: areAllFrameClientsBackpressured },
+      );
     }
     if (!unsubState) {
       unsubState = hostBrowser.subscribeState((state) => {
@@ -629,14 +721,17 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
   };
 
   const teardownSubscriptionsIfIdle = (): void => {
-    if (wsClients.size > 0) return;
-    unsubFrames?.();
-    unsubFrames = null;
-    unsubState?.();
-    unsubState = null;
+    if (!hasFrameClients() && unsubFrames) {
+      unsubFrames();
+      unsubFrames = null;
+    }
+    if (wsClients.size === 0 && unsubState) {
+      unsubState();
+      unsubState = null;
+    }
   };
 
-  const sendInitialWsSnapshot = async (ws: WebSocket): Promise<void> => {
+  const sendInitialWsSnapshot = async (ws: WebSocket, stateOnly: boolean): Promise<void> => {
     if (!hostBrowser || ws.readyState !== WebSocket.OPEN) return;
     const st = hostBrowser.getStatus();
     const tabsRes = st.running ? await hostBrowser.listTabs().catch(() => null) : null;
@@ -658,6 +753,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     try {
       ws.send(JSON.stringify(statePayload));
       if (
+        !stateOnly &&
         st.running &&
         lastFramePacket &&
         st.activeTabId &&
@@ -867,12 +963,20 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       return;
     }
 
-    wsClients.set(ws, { clientId });
+    const rawStateOnly = reqUrl.searchParams.get('stateOnly')?.trim().toLowerCase();
+    const rawFrames = reqUrl.searchParams.get('frames')?.trim().toLowerCase();
+    const stateOnly =
+      rawStateOnly === '1' ||
+      rawStateOnly === 'true' ||
+      rawFrames === '0' ||
+      rawFrames === 'false';
+
+    wsClients.set(ws, { clientId, stateOnly, framesInFlight: 0 });
     ensureSubscriptions();
-    void sendInitialWsSnapshot(ws);
+    void sendInitialWsSnapshot(ws, stateOnly);
 
     ws.on('message', (data, isBinary) => {
-      if (isBinary || readOnly) return;
+      if (isBinary || readOnly || stateOnly) return;
       const buf = Buffer.isBuffer(data)
         ? data
         : Array.isArray(data)
@@ -1273,7 +1377,9 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (cursor) {
         broadcastCursor(cursor);
       }
-      setActiveSurface('host-browser');
+      if (shouldCdpMethodClaimActiveSurface(method)) {
+        setActiveSurface('host-browser');
+      }
       return hostBrowser.cdpCommand<T>(method, params, targetId);
     },
     cdpBatch: async (
@@ -1284,10 +1390,14 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         return { ok: false, error: 'Host GPU browser is unavailable' };
       }
       let bestCursor: { x: number; y: number; action: string } | null = null;
+      let shouldClaimSurface = false;
       for (const cmd of commands) {
         const safetyErr = validateCdpCommandSafety(cmd.method, cmd.params, navUrlOptions);
         if (safetyErr) {
           return { ok: false, targetId: targetId ?? null, error: safetyErr };
+        }
+        if (shouldCdpMethodClaimActiveSurface(cmd.method)) {
+          shouldClaimSurface = true;
         }
         const cur = extractCdpMouseCursor(cmd.method, cmd.params);
         if (cur) {
@@ -1299,7 +1409,9 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (bestCursor) {
         broadcastCursor(bestCursor);
       }
-      setActiveSurface('host-browser');
+      if (shouldClaimSurface) {
+        setActiveSurface('host-browser');
+      }
       return hostBrowser.cdpBatch(commands, targetId);
     },
   };
@@ -1308,6 +1420,32 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     if (!hostBrowser) return;
     try {
       await hostBrowser.setDownloadsDir(downloadsDir, spaceDir);
+    } catch {
+      // Non-fatal if browser closed mid-space-switch
+    }
+  };
+
+  const switchProfileDir = async (
+    profileDir: string,
+    downloadsDir?: string,
+    spaceDir?: string,
+  ): Promise<void> => {
+    if (!hostBrowser) return;
+    try {
+      if (typeof hostBrowser.switchProfileDir === 'function') {
+        await hostBrowser.switchProfileDir(profileDir, downloadsDir, spaceDir);
+      } else if (downloadsDir) {
+        await hostBrowser.setDownloadsDir(downloadsDir, spaceDir);
+      }
+      if (!hostBrowser.isRunning()) {
+        updateCachedTabs([]);
+        lastFramePacket = null;
+        lastFrameTargetId = null;
+        lastFrameViewportSig = null;
+        if (lastActiveSurface === 'host-browser') {
+          setActiveSurface(null, { running: false, tabs: [], activeTabId: null });
+        }
+      }
     } catch {
       // Non-fatal if browser closed mid-space-switch
     }
@@ -1359,6 +1497,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     attachWebSocket,
     broadcastCursor,
     updateDownloadsDir,
+    switchProfileDir,
     setColorScheme,
     close,
   };

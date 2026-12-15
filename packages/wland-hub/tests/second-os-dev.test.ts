@@ -713,14 +713,7 @@ test('DevPortProxyManager pins Origin port to hubPort, restricts hostForward por
       assert.equal(s.destroyed, true, 'Upstream tunnel socket must be destroyed when client aborts early');
     }
 
-    // 5. requestGuestHttp preserves multi-value Set-Cookie headers
-    const guestHttpRes = await proxy.requestGuestHttp(devPort, { method: 'GET', path: '/cookies' });
-    assert.equal(guestHttpRes.ok, true);
-    assert.deepEqual(guestHttpRes.setCookies, ['sid=alpha; Path=/', 'theme=dark; SameSite=Lax']);
-    assert.match(guestHttpRes.headers?.['set-cookie'] ?? '', /sid=alpha/);
-    assert.match(guestHttpRes.headers?.['set-cookie'] ?? '', /theme=dark/);
-
-    // 6. handlePortlessUpgrade rejects cross-port Origin and relays valid WS upgrades
+    // 5. handlePortlessUpgrade rejects cross-port Origin and relays valid WS upgrades
     const badWsUpgrade = await new Promise<string>((resolveLine, rejectSock) => {
       const sock = net.createConnection({ host: '127.0.0.1', port: hubPort }, () => {
         sock.write(

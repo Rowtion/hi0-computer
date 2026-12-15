@@ -1,20 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createHubServer } from '../src/server.js';
 import { ensureSpaceSubdirs, SpaceConfigManager } from '../src/space-config.js';
-import {
-  emptySpaceTrash,
-  extractSpaceArchive,
-  listSpaceTrash,
-  moveEntryToTrash,
-  permanentlyDeleteTrashItem,
-  readSafeSpaceText,
-  restoreSpaceTrashItem,
-} from '../src/space-fs.js';
+import { normalizeSpaceRelPath, readSafeSpaceText } from '../src/space-fs.js';
 
 function makeTempSpace(): string {
   const root = mkdtempSync(join(tmpdir(), 'hi0-space-fs-test-'));
@@ -23,49 +14,10 @@ function makeTempSpace(): string {
   return root;
 }
 
-test('Trash lifecycle: move to trash -> list -> collision-safe restore -> permanent delete -> empty', () => {
-  const root = makeTempSpace();
-  try {
-    const file = join(root, 'downloads', 'antigravity-linux.tar.gz');
-    writeFileSync(file, Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef]));
-
-    // Protected root cannot be trashed
-    assert.throws(() => moveEntryToTrash(root, 'downloads'), /protected/i);
-    assert.throws(() => moveEntryToTrash(root, '.hi0'), /protected/i);
-
-    // Move to Trash
-    const trashed = moveEntryToTrash(root, 'downloads/antigravity-linux.tar.gz');
-    assert.equal(existsSync(file), false);
-    assert.equal(trashed.originalPath, 'downloads/antigravity-linux.tar.gz');
-    assert.equal(trashed.name, 'antigravity-linux.tar.gz');
-
-    const listed = listSpaceTrash(root);
-    assert.equal(listed.length, 1);
-    assert.equal(listed[0].id, trashed.id);
-
-    // Create a file at the original location to verify restore never overwrites
-    writeFileSync(file, 'new-version');
-    const restored = restoreSpaceTrashItem(root, trashed.id);
-    assert.equal(restored.restoredPath, 'downloads/antigravity-linux (恢复).tar.gz');
-    assert.equal(readFileSync(file, 'utf8'), 'new-version');
-    assert.equal(existsSync(join(root, restored.restoredPath)), true);
-    assert.equal(listSpaceTrash(root).length, 0);
-
-    // Trash two files, permanently delete one, empty the other
-    const t1 = moveEntryToTrash(root, 'downloads/antigravity-linux.tar.gz');
-    const t2 = moveEntryToTrash(root, restored.restoredPath);
-    assert.equal(listSpaceTrash(root).length, 2);
-
-    permanentlyDeleteTrashItem(root, t1.id);
-    assert.equal(listSpaceTrash(root).length, 1);
-    assert.equal(listSpaceTrash(root)[0].id, t2.id);
-
-    const emptied = emptySpaceTrash(root);
-    assert.equal(emptied.deletedCount, 1);
-    assert.equal(listSpaceTrash(root).length, 0);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+test('normalizeSpaceRelPath normalizes workspace prefixes, separators, and relative segments', () => {
+  assert.equal(normalizeSpaceRelPath('/workspace/out/report.md'), 'out/report.md');
+  assert.equal(normalizeSpaceRelPath('\\notes\\./readme.md/'), 'notes/readme.md');
+  assert.equal(normalizeSpaceRelPath('./'), '');
 });
 
 test('readSafeSpaceText rejects binary archives and oversized files while reading UTF-8 text cleanly', () => {
@@ -100,25 +52,7 @@ test('readSafeSpaceText rejects binary archives and oversized files while readin
   }
 });
 
-test('extractSpaceArchive extracts safe tar.gz into sibling directory', async () => {
-  const root = makeTempSpace();
-  const stage = mkdtempSync(join(tmpdir(), 'hi0-tar-stage-'));
-  try {
-    mkdirSync(join(stage, 'pkg'), { recursive: true });
-    writeFileSync(join(stage, 'pkg', 'hello.txt'), 'from-archive', 'utf8');
-    const archivePath = join(root, 'downloads', 'sample-app.tar.gz');
-    execFileSync('tar', ['-czf', archivePath, '-C', stage, 'pkg']);
-
-    const extracted = await extractSpaceArchive(root, 'downloads/sample-app.tar.gz');
-    assert.equal(extracted.extractedPath, 'downloads/sample-app');
-    assert.equal(readFileSync(join(root, 'downloads', 'sample-app', 'pkg', 'hello.txt'), 'utf8'), 'from-archive');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-    rmSync(stage, { recursive: true, force: true });
-  }
-});
-
-test('HTTP Space FS routes support Trash, binary rejection, and Linux installer launch', async () => {
+test('HTTP Space FS routes support retired-endpoint 404s, binary rejection, and MCP workspace read', async () => {
   const root = makeTempSpace();
   const baseDataDir = mkdtempSync(join(tmpdir(), 'hi0-space-fs-data-'));
   const spaceConfig = new SpaceConfigManager(baseDataDir);

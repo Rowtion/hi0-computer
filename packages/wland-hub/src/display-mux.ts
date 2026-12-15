@@ -540,13 +540,6 @@ export class DisplayMux {
     return out;
   }
 
-  /**
-   * Disconnect upstream immediately (e.g. when entering AGENT_CONTROL so ShadowCompositor takes over).
-   */
-  disconnectUpstream(): void {
-    this.closeUpstream();
-  }
-
   close(): void {
     this.closing = true;
     this.closeUpstream();

@@ -1,0 +1,483 @@
+import { useEffect, useSyncExternalStore } from 'react';
+import type { ControlState } from '@hi0/protocol';
+import type { GuestAppInfo } from '../app-catalog';
+import { DEFAULT_GUEST_APPS } from '../app-catalog';
+import { hubFetch } from '../lib/hub-auth';
+import type { RuntimeGpuInfo, RuntimeResourcesInfo } from '../settings/SettingsModal';
+import type { StageBootstrapIssue } from '../WlandStage';
+
+export type NetworkEgressMode = 'all' | 'allowlist' | 'none';
+
+export interface LaunchCompatibilityIssue {
+  code: string;
+  app: string;
+  title?: string;
+  reason?: string;
+  suggestion?: string;
+  error?: string;
+  message?: string;
+  detectedAt?: number;
+}
+
+export interface HubStatusPayload {
+  ok?: boolean;
+  control?: {
+    state: ControlState;
+    epoch: number;
+    locked?: boolean;
+  };
+  waitingExternalTakeover?: boolean;
+  vm?: {
+    runtime?: string;
+    vmName?: string;
+    image?: string;
+    vmRunning?: boolean;
+    waylandReady?: boolean;
+    firewallActive?: boolean;
+    blockedCidrs?: string[];
+    egressMode?: NetworkEgressMode;
+    resources?: RuntimeResourcesInfo | null;
+    gpu?: RuntimeGpuInfo | null;
+    workspaceDir?: string;
+    apps?: GuestAppInfo[];
+    recentLaunchIssues?: LaunchCompatibilityIssue[];
+  };
+  bootstrap?: {
+    phase?: string;
+    ready?: boolean;
+    needsReboot?: boolean;
+    imagePresent?: boolean | null;
+    runtimeEngine?: 'apple-container' | 'wsl2' | 'docker' | 'podman';
+    error?: string | null;
+    errorCode?: string | null;
+    containerDownloadUrl?: string;
+  };
+  egressMode?: NetworkEgressMode;
+}
+
+export interface HubStatusSnapshot {
+  loaded: boolean;
+  controlState: ControlState;
+  controlLocked: boolean;
+  waitingExternalTakeover: boolean;
+  vmRunning: boolean;
+  waylandReady: boolean;
+  workspaceDir: string;
+  firewallActive: boolean;
+  blockedCidrs: readonly string[];
+  egressMode: NetworkEgressMode;
+  resources: RuntimeResourcesInfo | null;
+  gpu: RuntimeGpuInfo | null;
+  apps: GuestAppInfo[];
+  bootstrapIssue: StageBootstrapIssue | null;
+  needsOnboardingReset: boolean;
+  recentLaunchIssues: readonly LaunchCompatibilityIssue[];
+}
+
+const POLL_MS = 2_500;
+
+let snapshot: HubStatusSnapshot = {
+  loaded: false,
+  controlState: 'AGENT_CONTROL',
+  controlLocked: false,
+  waitingExternalTakeover: false,
+  vmRunning: false,
+  waylandReady: false,
+  workspaceDir: '',
+  firewallActive: false,
+  blockedCidrs: [],
+  egressMode: 'all',
+  resources: null,
+  gpu: null,
+  apps: [...DEFAULT_GUEST_APPS],
+  bootstrapIssue: null,
+  needsOnboardingReset: false,
+  recentLaunchIssues: [],
+};
+
+const listeners = new Set<() => void>();
+let pollConsumers = 0;
+let pollTimer: number | null = null;
+let inflight: Promise<HubStatusPayload | null> | null = null;
+let visibilityWired = false;
+let prefsSeeded = false;
+
+function emit(): void {
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+export function shallowEqualApps(a: readonly GuestAppInfo[], b: readonly GuestAppInfo[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.title !== y.title ||
+      x.kind !== y.kind ||
+      x.installed !== y.installed ||
+      x.preinstalled !== y.preinstalled ||
+      x.running !== y.running ||
+      x.pid !== y.pid ||
+      x.pinnedInDock !== y.pinnedInDock ||
+      x.category !== y.category ||
+      x.description !== y.description ||
+      x.url !== y.url ||
+      (x.wmAppIds?.join(',') ?? '') !== (y.wmAppIds?.join(',') ?? '')
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function shallowEqualStringList(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function shallowEqualResources(
+  a: RuntimeResourcesInfo | null,
+  b: RuntimeResourcesInfo | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.cpuCores === b.cpuCores &&
+    a.memoryTotalMb === b.memoryTotalMb &&
+    a.memoryAvailableMb === b.memoryAvailableMb &&
+    a.diskTotalGb === b.diskTotalGb &&
+    a.diskFreeGb === b.diskFreeGb
+  );
+}
+
+function shallowEqualGpu(a: RuntimeGpuInfo | null, b: RuntimeGpuInfo | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.mode === b.mode &&
+    a.available === b.available &&
+    a.active === b.active &&
+    a.backend === b.backend &&
+    a.cudaAvailable === b.cudaAvailable &&
+    a.adapter === b.adapter &&
+    a.chromiumGpu === b.chromiumGpu &&
+    a.fallbackActive === b.fallbackActive &&
+    a.reason === b.reason
+  );
+}
+
+function shallowEqualBootstrapIssue(
+  a: StageBootstrapIssue | null,
+  b: StageBootstrapIssue | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.phase === b.phase &&
+    a.runtimeEngine === b.runtimeEngine &&
+    a.error === b.error &&
+    a.errorCode === b.errorCode &&
+    a.containerDownloadUrl === b.containerDownloadUrl
+  );
+}
+
+function shallowEqualLaunchIssues(
+  a: readonly LaunchCompatibilityIssue[],
+  b: readonly LaunchCompatibilityIssue[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (
+      a[i].code !== b[i].code ||
+      a[i].app !== b[i].app ||
+      a[i].detectedAt !== b[i].detectedAt
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function normalizeEgressMode(raw: unknown, fallback: NetworkEgressMode): NetworkEgressMode {
+  if (raw === 'allowlist') return 'allowlist';
+  if (raw === 'none' || raw === 'offline') return 'none';
+  if (raw === 'all' || raw === 'standard') return 'all';
+  return fallback;
+}
+
+export function setHubEgressMode(mode: NetworkEgressMode): void {
+  if (snapshot.egressMode === mode) return;
+  snapshot = { ...snapshot, egressMode: mode };
+  emit();
+}
+
+export function setHubWorkspaceDir(workspaceDir: string): void {
+  if (snapshot.workspaceDir === workspaceDir) return;
+  snapshot = { ...snapshot, workspaceDir };
+  emit();
+}
+
+export function setHubBootstrapIssue(issue: StageBootstrapIssue | null): void {
+  if (shallowEqualBootstrapIssue(snapshot.bootstrapIssue, issue)) return;
+  snapshot = { ...snapshot, bootstrapIssue: issue };
+  emit();
+}
+
+export function setHubApps(nextApps: GuestAppInfo[]): void {
+  if (shallowEqualApps(snapshot.apps, nextApps)) return;
+  snapshot = { ...snapshot, apps: nextApps };
+  emit();
+}
+
+export function setHubControlPatch(patch: {
+  controlState?: ControlState;
+  controlLocked?: boolean;
+  waitingExternalTakeover?: boolean;
+}): void {
+  const nextState = patch.controlState ?? snapshot.controlState;
+  const nextLocked = patch.controlLocked ?? snapshot.controlLocked;
+  const nextWaiting = patch.waitingExternalTakeover ?? snapshot.waitingExternalTakeover;
+  if (
+    snapshot.controlState === nextState &&
+    snapshot.controlLocked === nextLocked &&
+    snapshot.waitingExternalTakeover === nextWaiting
+  ) {
+    return;
+  }
+  snapshot = {
+    ...snapshot,
+    controlState: nextState,
+    controlLocked: nextLocked,
+    waitingExternalTakeover: nextWaiting,
+  };
+  emit();
+}
+
+export function applyHubStatusPayload(data: HubStatusPayload): void {
+  if (data.ok === false) return;
+  const vm = data.vm;
+  const nextControlState = data.control?.state ?? snapshot.controlState;
+  const nextControlLocked =
+    data.control !== undefined ? Boolean(data.control.locked) : snapshot.controlLocked;
+  const nextWaitingExternal =
+    data.waitingExternalTakeover !== undefined
+      ? Boolean(data.waitingExternalTakeover)
+      : snapshot.waitingExternalTakeover;
+  const nextVmRunning = vm?.vmRunning !== undefined ? Boolean(vm.vmRunning) : snapshot.vmRunning;
+  const nextWaylandReady =
+    vm?.waylandReady !== undefined ? Boolean(vm.waylandReady) : snapshot.waylandReady;
+  const nextWorkspaceDir =
+    typeof vm?.workspaceDir === 'string' && vm.workspaceDir ? vm.workspaceDir : snapshot.workspaceDir;
+  const nextFirewallActive =
+    vm?.firewallActive !== undefined ? Boolean(vm.firewallActive) : snapshot.firewallActive;
+  const rawBlocked = Array.isArray(vm?.blockedCidrs) ? vm.blockedCidrs : snapshot.blockedCidrs;
+  const nextBlockedCidrs = shallowEqualStringList(snapshot.blockedCidrs, rawBlocked)
+    ? snapshot.blockedCidrs
+    : rawBlocked;
+  const nextEgressMode = normalizeEgressMode(
+    data.egressMode ?? vm?.egressMode,
+    snapshot.egressMode,
+  );
+
+  const rawResources = vm?.resources === undefined ? snapshot.resources : vm.resources ?? null;
+  const nextResources = shallowEqualResources(snapshot.resources, rawResources)
+    ? snapshot.resources
+    : rawResources;
+
+  const rawGpu = vm?.gpu === undefined ? snapshot.gpu : vm.gpu ?? null;
+  const nextGpu = shallowEqualGpu(snapshot.gpu, rawGpu) ? snapshot.gpu : rawGpu;
+
+  let candidateApps = snapshot.apps;
+  if (Array.isArray(vm?.apps) && vm.apps.length > 0) {
+    const hasHostBrowser = vm.apps.some((a) => a.id === 'chromium');
+    candidateApps = hasHostBrowser ? vm.apps : [DEFAULT_GUEST_APPS[0], ...vm.apps];
+  }
+  const nextApps = shallowEqualApps(snapshot.apps, candidateApps) ? snapshot.apps : candidateApps;
+
+  const rawIssue: StageBootstrapIssue | null =
+    !nextWaylandReady &&
+    data.bootstrap &&
+    (data.bootstrap.phase === 'error' || data.bootstrap.phase === 'need_container_cli')
+      ? {
+          phase: data.bootstrap.phase,
+          runtimeEngine: data.bootstrap.runtimeEngine,
+          error: data.bootstrap.error ?? null,
+          errorCode: data.bootstrap.errorCode ?? null,
+          containerDownloadUrl: data.bootstrap.containerDownloadUrl,
+        }
+      : null;
+  const nextBootstrapIssue = shallowEqualBootstrapIssue(snapshot.bootstrapIssue, rawIssue)
+    ? snapshot.bootstrapIssue
+    : rawIssue;
+
+  const nextNeedsOnboardingReset = Boolean(
+    !nextWaylandReady &&
+      data.bootstrap?.phase === 'idle' &&
+      data.bootstrap?.imagePresent === false,
+  );
+
+  const rawLaunchIssues = Array.isArray(vm?.recentLaunchIssues)
+    ? vm.recentLaunchIssues
+    : snapshot.recentLaunchIssues;
+  const nextLaunchIssues = shallowEqualLaunchIssues(snapshot.recentLaunchIssues, rawLaunchIssues)
+    ? snapshot.recentLaunchIssues
+    : rawLaunchIssues;
+
+  const changed =
+    !snapshot.loaded ||
+    snapshot.controlState !== nextControlState ||
+    snapshot.controlLocked !== nextControlLocked ||
+    snapshot.waitingExternalTakeover !== nextWaitingExternal ||
+    snapshot.vmRunning !== nextVmRunning ||
+    snapshot.waylandReady !== nextWaylandReady ||
+    snapshot.workspaceDir !== nextWorkspaceDir ||
+    snapshot.firewallActive !== nextFirewallActive ||
+    snapshot.blockedCidrs !== nextBlockedCidrs ||
+    snapshot.egressMode !== nextEgressMode ||
+    snapshot.resources !== nextResources ||
+    snapshot.gpu !== nextGpu ||
+    snapshot.apps !== nextApps ||
+    snapshot.bootstrapIssue !== nextBootstrapIssue ||
+    snapshot.needsOnboardingReset !== nextNeedsOnboardingReset ||
+    snapshot.recentLaunchIssues !== nextLaunchIssues;
+
+  if (!changed) return;
+
+  snapshot = {
+    loaded: true,
+    controlState: nextControlState,
+    controlLocked: nextControlLocked,
+    waitingExternalTakeover: nextWaitingExternal,
+    vmRunning: nextVmRunning,
+    waylandReady: nextWaylandReady,
+    workspaceDir: nextWorkspaceDir,
+    firewallActive: nextFirewallActive,
+    blockedCidrs: nextBlockedCidrs,
+    egressMode: nextEgressMode,
+    resources: nextResources,
+    gpu: nextGpu,
+    apps: nextApps,
+    bootstrapIssue: nextBootstrapIssue,
+    needsOnboardingReset: nextNeedsOnboardingReset,
+    recentLaunchIssues: nextLaunchIssues,
+  };
+  emit();
+}
+
+export async function refreshHubStatus(): Promise<HubStatusPayload | null> {
+  if (typeof fetch !== 'function') return null;
+  if (inflight) return inflight;
+  inflight = (async () => {
+    try {
+      const res = await hubFetch('/api/status');
+      if (!res.ok) return null;
+      const data = (await res.json()) as HubStatusPayload;
+      if (data.ok) {
+        applyHubStatusPayload(data);
+        return data;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      inflight = null;
+    }
+  })();
+  return inflight;
+}
+
+async function seedNetworkModeOnce(): Promise<void> {
+  if (prefsSeeded || typeof fetch !== 'function') return;
+  prefsSeeded = true;
+  try {
+    const res = await hubFetch('/api/system/preferences');
+    if (!res.ok) return;
+    const data = (await res.json()) as {
+      ok?: boolean;
+      preferences?: { network?: { mode?: string } };
+    };
+    const raw = data.preferences?.network?.mode;
+    if (data.ok && raw) {
+      setHubEgressMode(normalizeEgressMode(raw, 'all'));
+    }
+  } catch {
+    // Retry allowed if Hub wasn't up yet
+    prefsSeeded = false;
+  }
+}
+
+function isHidden(): boolean {
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+}
+
+function reconcileTimer(): void {
+  if (typeof window === 'undefined') return;
+  if (!visibilityWired && typeof document !== 'undefined') {
+    visibilityWired = true;
+    document.addEventListener('visibilitychange', () => {
+      if (!isHidden() && pollConsumers > 0) {
+        void refreshHubStatus();
+      }
+      reconcileTimer();
+    });
+  }
+  if (pollConsumers <= 0 || isHidden()) {
+    if (pollTimer !== null) {
+      window.clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    return;
+  }
+  if (pollTimer !== null) return;
+  pollTimer = window.setInterval(() => {
+    if (!isHidden()) {
+      void refreshHubStatus();
+    }
+  }, POLL_MS);
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function getHubStatusSnapshot(): HubStatusSnapshot {
+  return snapshot;
+}
+
+export function useHubStatusSelector<T>(selector: (s: HubStatusSnapshot) => T): T {
+  return useSyncExternalStore(
+    subscribe,
+    () => selector(snapshot),
+    () => selector(snapshot),
+  );
+}
+
+export function useHubStatusPolling(enabled = true): HubStatusSnapshot {
+  const snap = useSyncExternalStore(subscribe, getHubStatusSnapshot, getHubStatusSnapshot);
+  useEffect(() => {
+    if (!enabled) return;
+    pollConsumers += 1;
+    if (!isHidden()) {
+      void refreshHubStatus();
+      void seedNetworkModeOnce();
+    }
+    reconcileTimer();
+    return () => {
+      pollConsumers = Math.max(0, pollConsumers - 1);
+      reconcileTimer();
+    };
+  }, [enabled]);
+  return snap;
+}

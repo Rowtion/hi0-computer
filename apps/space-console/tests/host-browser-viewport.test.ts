@@ -239,6 +239,14 @@ test('computeCdpModifiers, mouse buttons, key payload builder, backoff, and WS U
     buildHostBrowserWsUrl('https:', 'demo.hi0.app', 'mcp-console'),
     'wss://demo.hi0.app/ws/host-browser?clientId=mcp-console',
   );
+  assert.equal(
+    buildHostBrowserWsUrl('http:', '127.0.0.1:19876', 'local-console', { stateOnly: true }),
+    'ws://127.0.0.1:19876/ws/host-browser?clientId=local-console&stateOnly=1',
+  );
+  assert.equal(
+    buildHostBrowserWsUrl('http:', '127.0.0.1:19876', undefined, { stateOnly: true }),
+    'ws://127.0.0.1:19876/ws/host-browser?stateOnly=1',
+  );
 });
 
 test('reconcileHostBrowserTabs, synthetic WindowEntry, and AgentPointerOverlay highlight resolution work cleanly', async () => {
@@ -372,7 +380,6 @@ test('HostBrowserViewport and Hi0BrowserWindow render cleanly with interactive/r
       onCloseTab: () => undefined,
       onNavigate: () => undefined,
       onHistory: () => undefined,
-      onViewportResize: () => undefined,
     }),
   );
   assert.match(browserWinHtml, /class="hi0-host-browser-viewport"/);
@@ -946,7 +953,6 @@ test('resolveHostBrowserSurfaceHandoff coordinates Host Browser vs Wayland z-ord
       onCloseTab: () => undefined,
       onNavigate: () => undefined,
       onHistory: () => undefined,
-      onViewportResize: () => undefined,
     }),
   );
   assert.match(errorAndGuideHtml, /role="alert"/, 'omnibar error must render inline alert');
@@ -1060,7 +1066,6 @@ test('Hi0BrowserWindow masks dedicated preview origin, legacy space-preview toke
       onCloseTab: () => undefined,
       onNavigate: () => undefined,
       onHistory: () => undefined,
-      onViewportResize: () => undefined,
     }),
   );
   assert.ok(
@@ -1079,5 +1084,23 @@ test('Hi0BrowserWindow masks dedicated preview origin, legacy space-preview toke
     stageSrc,
     /const targetLeft = Math\.round\(\(stageVp\.width - surfW \* s\) \/ 2\)/,
     'per-window center collapse bug must stay removed',
+  );
+  assert.doesNotMatch(
+    stageSrc,
+    /setInterval\([\s\S]{0,160}refreshBrowserTabsRef/,
+    'WlandStage must not poll /api/browser/tabs on an interval when WS pushes live tabs',
+  );
+  assert.match(
+    stageSrc,
+    /lastReportedWindowsJsonRef/,
+    'WlandStage must deduplicate POST /api/windows/state payloads',
+  );
+
+  const vpSrc = readFileSync(resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'), 'utf8');
+  assert.match(vpSrc, /stateOnly:\s*true/, 'Hidden Host Browser controller must use lightweight stateOnly=1 WS');
+  assert.doesNotMatch(
+    vpSrc,
+    /setInterval\([\s\S]{0,180}refreshStatusRef/,
+    'useHostBrowserController must not poll /api/browser/status on a 200ms timer',
   );
 });

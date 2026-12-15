@@ -8,24 +8,29 @@ import {
   FolderOpen,
   Globe,
   Layers,
-  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import type { LiveWorkspaceOutput } from '../types/activity';
-import { openInFinder } from '../chat/space-types';
+import { openInFinder } from '../settings/space-types';
 import { useI18n, type MessageKey } from '../i18n';
+import { extractFileExtension } from '../lib/file-types';
 import { detectClientHostOs } from '../lib/host-platform';
-import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import {
-  ACTIVITY_IMAGE_EXTS,
-  extOfName,
+  buildOutputThumbUrl,
+  buildSnippetCacheKey,
+  canFetchTextSnippet,
+  deliverableBoardKind,
+  fetchOutputSnippetsConcurrently,
+  getCachedSnippet,
+  groupAndSortOutputs,
   normalizeWorkspaceRel,
-} from '../native-apps/activity-helpers';
-import { classifyWorkspaceFile } from '../native-apps/file-types';
+  toWorkspaceDisplayPath,
+  type OutputSortMode,
+} from '../lib/outputs-model';
 import { Badge, Button, Tooltip } from '../ui';
 import './space-outputs-board.css';
 
-export type OutputSortMode = 'created' | 'modified' | 'user' | 'type';
+export type { OutputSortMode };
 
 export interface SpaceOutputsBoardProps {
   outputs: readonly LiveWorkspaceOutput[];
@@ -34,90 +39,6 @@ export interface SpaceOutputsBoardProps {
   onOpenOutput: (item: LiveWorkspaceOutput, orderedSiblings: LiveWorkspaceOutput[]) => void;
   onRemoveOutput?: (item: LiveWorkspaceOutput) => void;
   onOpenHostFileManager?: () => void;
-}
-
-type DeliverableKind = 'studio' | 'web' | 'image' | 'doc' | 'data' | 'other';
-
-interface BoardGroup {
-  id: string;
-  label: string;
-  color: string;
-  items: LiveWorkspaceOutput[];
-}
-
-const SNIPPET_CACHE = new Map<string, string>();
-
-function isStudioDeliverable(item: Pick<LiveWorkspaceOutput, 'kind' | 'path' | 'name'>): boolean {
-  return (
-    item.kind === 'studio' ||
-    item.path.includes('__studio__/') ||
-    item.name.endsWith('.studio')
-  );
-}
-
-function classifyDeliverableItem(item: LiveWorkspaceOutput): DeliverableKind {
-  if (isStudioDeliverable(item)) return 'studio';
-  return classifyDeliverableKind(item.name);
-}
-
-function classifyDeliverableKind(name: string): DeliverableKind {
-  const ext = extOfName(name);
-  if (ext === '.html' || ext === '.htm') return 'web';
-  if (ACTIVITY_IMAGE_EXTS.has(ext)) return 'image';
-  if (ext === '.csv' || ext === '.tsv' || ext === '.xlsx' || ext === '.parquet') return 'data';
-  if (
-    ext === '.pdf' ||
-    ext === '.md' ||
-    ext === '.markdown' ||
-    ext === '.txt' ||
-    ext === '.docx' ||
-    classifyWorkspaceFile(name).kind === 'editor'
-  ) {
-    return 'doc';
-  }
-  return 'other';
-}
-
-function deliverableKindMeta(
-  kind: DeliverableKind,
-  t: (key: MessageKey) => string,
-): { label: string; color: string; order: number } {
-  switch (kind) {
-    case 'studio':
-      return { label: t('outputs.kind.studio'), color: '#1868c4', order: -1 };
-    case 'web':
-      return { label: t('outputs.kind.web'), color: '#1868c4', order: 0 };
-    case 'image':
-      return { label: t('outputs.kind.image'), color: '#d97706', order: 1 };
-    case 'doc':
-      return { label: t('outputs.kind.doc'), color: '#6e56cf', order: 2 };
-    case 'data':
-      return { label: t('outputs.kind.data'), color: '#218358', order: 3 };
-    default:
-      return { label: t('outputs.kind.other'), color: '#6b7280', order: 4 };
-  }
-}
-
-function buildThumbUrlForRel(rawPath: string, mtimeMs?: number): string {
-  const rel = normalizeWorkspaceRel(rawPath);
-  const ext = extOfName(rel);
-  const qs = mtimeMs ? `&t=${Math.round(mtimeMs)}` : '';
-  if (ext === '.svg') {
-    return appendViewerTokenToUrl(`/api/space/file?path=${encodeURIComponent(rel)}${qs}`);
-  }
-  return appendViewerTokenToUrl(`/api/space/thumb?path=${encodeURIComponent(rel)}&w=520${qs}`);
-}
-
-function buildThumbUrl(item: LiveWorkspaceOutput): string {
-  return buildThumbUrlForRel(item.previewPath || item.path, item.mtimeMs);
-}
-
-function toDisplayPath(rawPath: string): string {
-  const clean = normalizeWorkspaceRel(rawPath);
-  if (clean.startsWith('host/') || clean.startsWith('projects/')) {
-    return `/${clean}`;
-  }
-  return `/workspace/${clean}`;
 }
 
 function formatCompactTime(ms: number, locale: string): string {
@@ -145,21 +66,6 @@ function formatCompactTime(ms: number, locale: string): string {
   }
 }
 
-function timeBucket(
-  ms: number,
-  todayStart: number,
-  yesterdayStart: number,
-  t: (key: MessageKey) => string,
-): { id: string; label: string; color: string; order: number } {
-  if (ms >= todayStart) {
-    return { id: 'today', label: t('outputs.time.today'), color: '#1868c4', order: 0 };
-  }
-  if (ms >= yesterdayStart) {
-    return { id: 'yesterday', label: t('outputs.time.yesterday'), color: '#d97706', order: 1 };
-  }
-  return { id: 'earlier', label: t('outputs.time.earlier'), color: '#6b7280', order: 2 };
-}
-
 function hostFileManagerLabel(t: (key: MessageKey) => string): { open: string; reveal: string } {
   const os = detectClientHostOs();
   if (os === 'windows') {
@@ -185,108 +91,26 @@ export function SpaceOutputsBoard({
   const [copiedRel, setCopiedRel] = useState<string | null>(null);
   const [snippets, setSnippets] = useState<Record<string, string>>({});
 
-  // Group and order deliverables strictly by the active sort dimension
-  const { groups, orderedFlat } = useMemo(() => {
-    const list = outputs.filter((o) => !o.isDirectory);
-    if (list.length === 0) return { groups: [] as BoardGroup[], orderedFlat: [] as LiveWorkspaceOutput[] };
+  const { groups, orderedFlat } = useMemo(
+    () => groupAndSortOutputs(outputs, sortMode, t),
+    [outputs, sortMode, t, locale],
+  );
 
-    const now = new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-    const yesterdayStart = todayStart - 86_400_000;
-
-    if (sortMode === 'created' || sortMode === 'modified') {
-      const getTs = (o: LiveWorkspaceOutput) =>
-        sortMode === 'created' ? o.createdAtMs || o.mtimeMs || 0 : o.mtimeMs || o.createdAtMs || 0;
-      const sorted = list.slice().sort((a, b) => getTs(b) - getTs(a));
-      const map = new Map<string, { order: number; group: BoardGroup }>();
-      for (const item of sorted) {
-        const b = timeBucket(getTs(item), todayStart, yesterdayStart, t);
-        let entry = map.get(b.id);
-        if (!entry) {
-          entry = { order: b.order, group: { id: b.id, label: b.label, color: b.color, items: [] } };
-          map.set(b.id, entry);
-        }
-        entry.group.items.push(item);
-      }
-      const gs = Array.from(map.values())
-        .sort((a, b) => a.order - b.order)
-        .map((x) => x.group);
-      return { groups: gs, orderedFlat: gs.flatMap((g) => g.items) };
-    }
-
-    if (sortMode === 'user') {
-      const sorted = list
-        .slice()
-        .sort((a, b) => (b.mtimeMs || b.createdAtMs || 0) - (a.mtimeMs || a.createdAtMs || 0));
-      const map = new Map<string, BoardGroup>();
-      for (const item of sorted) {
-        const uid = item.ownerUserId || item.ownerDisplayName || '__unknown__';
-        const label = item.ownerDisplayName || t('outputs.ownerFallback');
-        const color = item.ownerColor || '#1868c4';
-        let g = map.get(uid);
-        if (!g) {
-          g = { id: uid, label, color, items: [] };
-          map.set(uid, g);
-        }
-        g.items.push(item);
-      }
-      const gs = Array.from(map.values());
-      return { groups: gs, orderedFlat: gs.flatMap((g) => g.items) };
-    }
-
-    // sortMode === 'type'
-    const sorted = list
-      .slice()
-      .sort((a, b) => (b.createdAtMs || b.mtimeMs || 0) - (a.createdAtMs || a.mtimeMs || 0));
-    const map = new Map<DeliverableKind, { order: number; group: BoardGroup }>();
-    for (const item of sorted) {
-      const kind = classifyDeliverableItem(item);
-      const meta = deliverableKindMeta(kind, t);
-      let entry = map.get(kind);
-      if (!entry) {
-        entry = {
-          order: meta.order,
-          group: { id: kind, label: meta.label, color: meta.color, items: [] },
-        };
-        map.set(kind, entry);
-      }
-      entry.group.items.push(item);
-    }
-    const gs = Array.from(map.values())
-      .sort((a, b) => a.order - b.order)
-      .map((x) => x.group);
-    return { groups: gs, orderedFlat: gs.flatMap((g) => g.items) };
-  }, [outputs, sortMode, t, locale]);
-
-  // Lazily load concise text previews for doc/data deliverables
+  // Lazily load concise text previews for doc/data deliverables via mtime-keyed LRU cache (max 4 concurrent)
   useEffect(() => {
-    let cancelled = false;
+    const signal = { cancelled: false };
     const targets = orderedFlat
-      .filter((item) => {
-        const kind = classifyDeliverableItem(item);
-        if (kind === 'studio') return false;
-        const ext = extOfName(item.name);
-        const isBinaryOffice =
-          ext === '.pdf' ||
-          ext === '.docx' ||
-          ext === '.doc' ||
-          ext === '.pptx' ||
-          ext === '.ppt' ||
-          ext === '.odt' ||
-          ext === '.xlsx' ||
-          ext === '.xls' ||
-          ext === '.ods';
-        return !isBinaryOffice && (kind === 'doc' || kind === 'data');
-      })
+      .filter((item) => canFetchTextSnippet(item.name))
       .slice(0, 24);
 
     const immediate: Record<string, string> = {};
     const toFetch: LiveWorkspaceOutput[] = [];
     for (const item of targets) {
       const rel = normalizeWorkspaceRel(item.path);
-      const cached = SNIPPET_CACHE.get(rel);
+      const cacheKey = buildSnippetCacheKey(rel, item.mtimeMs);
+      const cached = getCachedSnippet(rel, item.mtimeMs);
       if (cached !== undefined) {
-        immediate[rel] = cached;
+        immediate[cacheKey] = cached;
       } else {
         toFetch.push(item);
       }
@@ -296,34 +120,21 @@ export function SpaceOutputsBoard({
     }
     if (toFetch.length === 0) return;
 
-    let idx = 0;
-    const worker = async () => {
-      while (!cancelled && idx < toFetch.length) {
-        const cur = toFetch[idx++];
-        const rel = normalizeWorkspaceRel(cur.path);
-        try {
-          const res = await fetch(`/api/space/text?path=${encodeURIComponent(rel)}`);
-          if (!res.ok || cancelled) continue;
-          const body = (await res.json().catch(() => null)) as { ok?: boolean; content?: string } | null;
-          const text = body?.ok && typeof body.content === 'string' ? body.content.slice(0, 360) : '';
-          SNIPPET_CACHE.set(rel, text);
-          if (!cancelled && text) {
-            setSnippets((prev) => ({ ...prev, [rel]: text }));
-          }
-        } catch {
-          // Non-fatal
-        }
-      }
-    };
-    const workers = Array.from({ length: Math.min(4, toFetch.length) }, () => worker());
-    void Promise.all(workers);
+    void fetchOutputSnippetsConcurrently(
+      toFetch,
+      (cacheKey, _rel, text) => {
+        setSnippets((prev) => ({ ...prev, [cacheKey]: text }));
+      },
+      signal,
+      4,
+    );
     return () => {
-      cancelled = true;
+      signal.cancelled = true;
     };
   }, [orderedFlat]);
 
   const handleCopyPath = (rel: string) => {
-    void navigator.clipboard?.writeText(toDisplayPath(rel)).then(() => {
+    void navigator.clipboard?.writeText(toWorkspaceDisplayPath(rel)).then(() => {
       setCopiedRel(rel);
       window.setTimeout(() => {
         setCopiedRel((cur) => (cur === rel ? null : cur));
@@ -368,23 +179,18 @@ export function SpaceOutputsBoard({
             <div className="hi0-outboard-grid">
               {group.items.map((item) => {
                 const rel = normalizeWorkspaceRel(item.path);
-                const kind = classifyDeliverableItem(item);
-                const isStudio = kind === 'studio';
-                const actionableRel = isStudio
-                  ? item.revealPath
-                    ? normalizeWorkspaceRel(item.revealPath)
-                    : ''
-                  : rel;
-                const ext = isStudio ? '' : extOfName(item.name).replace(/^\./, '').toUpperCase();
+                const kind = deliverableBoardKind(item.name);
+                const ext = extractFileExtension(item.name).replace(/^\./, '').toUpperCase();
                 const displayTitle = item.title?.trim() || item.name;
                 const ts =
                   sortMode === 'created'
                     ? item.createdAtMs || item.mtimeMs
                     : item.mtimeMs || item.createdAtMs || 0;
-                const snippet = snippets[rel];
-                const isCopied = Boolean(actionableRel && copiedRel === actionableRel);
+                const snippetKey = buildSnippetCacheKey(rel, item.mtimeMs);
+                const snippet = snippets[snippetKey];
+                const isCopied = copiedRel === rel;
                 const badgeTone: 'info' | 'danger' | 'success' | 'neutral' =
-                  kind === 'studio' || kind === 'web'
+                  kind === 'web'
                     ? 'info'
                     : ext === 'PDF'
                       ? 'danger'
@@ -392,13 +198,11 @@ export function SpaceOutputsBoard({
                         ? 'success'
                         : 'neutral';
                 const pillText =
-                  kind === 'studio'
-                    ? t('outputs.kind.studioShort')
-                    : kind === 'web'
-                      ? t('outputs.kind.webShort')
-                      : kind === 'image'
-                        ? ext || t('outputs.kind.imageShort')
-                        : ext || t('outputs.kind.docShort');
+                  kind === 'web'
+                    ? t('outputs.kind.webShort')
+                    : kind === 'image'
+                      ? ext || t('outputs.kind.imageShort')
+                      : ext || t('outputs.kind.docShort');
 
                 return (
                   <div
@@ -406,7 +210,7 @@ export function SpaceOutputsBoard({
                     role="button"
                     tabIndex={0}
                     className="hi0-outboard-card"
-                    title={isStudio ? displayTitle : `${displayTitle} (${item.name})`}
+                    title={`${displayTitle} (${item.name})`}
                     onClick={() => onOpenOutput(item, orderedFlat)}
                     onKeyDown={(ev) => {
                       if (ev.target !== ev.currentTarget) return;
@@ -422,30 +226,28 @@ export function SpaceOutputsBoard({
                       data-copied={isCopied}
                       onClick={(ev) => ev.stopPropagation()}
                     >
-                      {actionableRel ? (
-                        <Tooltip content={isCopied ? t('outputs.copiedPath') : t('outputs.copyPath')}>
-                          <button
-                            type="button"
-                            className="hi0-outboard-act-btn"
-                            data-copied={isCopied}
-                            aria-label={t('outputs.copyPath')}
-                            onClick={() => handleCopyPath(actionableRel)}
-                          >
-                            {isCopied ? (
-                              <Check size={12.5} aria-hidden="true" />
-                            ) : (
-                              <Copy size={12.5} aria-hidden="true" />
-                            )}
-                          </button>
-                        </Tooltip>
-                      ) : null}
-                      {onOpenHostFileManager && actionableRel ? (
+                      <Tooltip content={isCopied ? t('outputs.copiedPath') : t('outputs.copyPath')}>
+                        <button
+                          type="button"
+                          className="hi0-outboard-act-btn"
+                          data-copied={isCopied}
+                          aria-label={t('outputs.copyPath')}
+                          onClick={() => handleCopyPath(rel)}
+                        >
+                          {isCopied ? (
+                            <Check size={12.5} aria-hidden="true" />
+                          ) : (
+                            <Copy size={12.5} aria-hidden="true" />
+                          )}
+                        </button>
+                      </Tooltip>
+                      {onOpenHostFileManager ? (
                         <Tooltip content={hostOsLabels.reveal}>
                           <button
                             type="button"
                             className="hi0-outboard-act-btn"
                             aria-label={hostOsLabels.reveal}
-                            onClick={() => void openInFinder(actionableRel)}
+                            onClick={() => void openInFinder(rel)}
                           >
                             <FolderOpen size={12.5} aria-hidden="true" />
                           </button>
@@ -466,48 +268,10 @@ export function SpaceOutputsBoard({
                     </div>
 
                     {/* Visual Stage */}
-                    {kind === 'studio' ? (
-                      item.previewPath ? (
-                        <div className="hi0-outboard-stage hi0-outboard-stage--image">
-                          <img
-                            src={buildThumbUrl(item)}
-                            alt={displayTitle}
-                            className="hi0-outboard-img"
-                            loading="lazy"
-                            decoding="async"
-                            draggable={false}
-                          />
-                          <Badge size="sm" tone={badgeTone} className="hi0-outboard-type-pill">
-                            {pillText}
-                          </Badge>
-                        </div>
-                      ) : (
-                        <div className="hi0-outboard-stage">
-                          <div className="hi0-outboard-web">
-                            <div className="hi0-outboard-web__bar" aria-hidden="true">
-                              <span className="hi0-outboard-web__dot" />
-                              <span className="hi0-outboard-web__dot" />
-                              <span className="hi0-outboard-web__dot" />
-                            </div>
-                            <div className="hi0-outboard-web__body">
-                              <SlidersHorizontal size={22} strokeWidth={1.6} aria-hidden="true" />
-                              <span className="hi0-outboard-web__hint">
-                                {item.subtitle ||
-                                  (item.studio?.port
-                                    ? `:${item.studio.port}`
-                                    : t('outputs.kind.studioShort'))}
-                              </span>
-                            </div>
-                          </div>
-                          <Badge size="sm" tone={badgeTone} className="hi0-outboard-type-pill">
-                            {pillText}
-                          </Badge>
-                        </div>
-                      )
-                    ) : kind === 'image' ? (
+                    {kind === 'image' ? (
                       <div className="hi0-outboard-stage hi0-outboard-stage--image">
                         <img
-                          src={buildThumbUrl(item)}
+                          src={buildOutputThumbUrl(item.previewPath || item.path, item.mtimeMs, 520)}
                           alt={displayTitle}
                           className="hi0-outboard-img"
                           loading="lazy"
@@ -581,10 +345,7 @@ export function SpaceOutputsBoard({
                               aria-hidden="true"
                             />
                           ) : null}
-                          <span>
-                            {item.ownerDisplayName ||
-                              (isStudio ? t('outputs.kind.studioShort') : item.name)}
-                          </span>
+                          <span>{item.ownerDisplayName || item.name}</span>
                         </span>
                         <span className="hi0-outboard-time">
                           {formatCompactTime(ts, locale)}

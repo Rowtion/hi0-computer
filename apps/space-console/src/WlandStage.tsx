@@ -51,7 +51,7 @@ import {
   type HostBrowserActiveSurface,
 } from './components/HostBrowserViewport';
 import { t, useI18n } from './i18n';
-import { appendViewerTokenToUrl } from './lib/hub-auth';
+import { appendViewerTokenToUrl, hubFetch } from './lib/hub-auth';
 
 export type RuntimeAppId = string;
 
@@ -64,7 +64,7 @@ export interface CapsuleActionPayload {
   key: string;
   appId: string;
   title: string;
-  mode: 'ask' | 'summarize' | 'takeover';
+  mode: 'takeover';
 }
 
 export interface AgentStageIdentity {
@@ -101,7 +101,6 @@ export interface WlandStageProps {
   onChooseSpaceFolder?: () => void;
   onOpenExternalUrl?: (url: string) => void;
   apps?: readonly GuestAppInfo[];
-  agentBusy?: boolean;
   agentIdentity?: AgentStageIdentity | null;
   agentRecentSteps?: readonly AgentStageStepSummary[];
   actionHighlight?: LiveActivityHighlight | null;
@@ -110,9 +109,6 @@ export interface WlandStageProps {
   getTopWindowZ?: () => number;
   onWaylandWindowFocus?: () => void;
   onCapsuleAction?: (payload: CapsuleActionPayload) => void;
-  onRequestTakeover?: () => void;
-  onOpenActivity?: () => void;
-  onAgentStageCountChange?: (count: number) => void;
   onWlandReady?: (wl: Wland | null) => void;
   onWindowsChange?: (windows: WindowEntry[], stats: RendererStats) => void;
   onHostBrowserOpenReady?: (openHostBrowser: (() => Promise<boolean>) | null) => void;
@@ -186,7 +182,7 @@ function scheduleShadowViewportSync(width: number, decoratedWorkH: number): void
     shadowViewportSyncTimer = undefined;
     if (document.visibilityState !== 'visible') return;
     lastReportedShadowViewport = sig;
-    void fetch('/api/stage/viewport', {
+    void hubFetch('/api/stage/viewport', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ width: shadowW, height: shadowH }),
@@ -677,7 +673,6 @@ function syncAllWindows(
   wl: Wland,
   apps: readonly GuestAppInfo[],
   controlState: ControlState,
-  agentBusy: boolean,
   hiddenKeys: Set<string>,
   pinnedKeys: Set<string>,
   knownKeys: Set<string>,
@@ -866,9 +861,8 @@ function syncAllWindows(
     vw.element.dataset.focused = String(isFocused);
     vw.element.dataset.pinned = String(isPinned);
     vw.element.dataset.controlState = controlState;
-    const isAgentExecuting = Boolean(agentBusy && isFocused);
-    vw.element.dataset.agentActive = String(isAgentExecuting);
-    vw.element.dataset.agentBusy = String(isAgentExecuting);
+    vw.element.dataset.agentActive = 'false';
+    vw.element.dataset.agentBusy = 'false';
     standaloneWindows.push({ vw, isHidden, isFocused, effectiveZ });
   }
 
@@ -955,7 +949,6 @@ export function WlandStage({
   onChooseSpaceFolder,
   onOpenExternalUrl,
   apps = [],
-  agentBusy = false,
   agentIdentity = null,
   agentRecentSteps = [],
   actionHighlight = null,
@@ -964,9 +957,6 @@ export function WlandStage({
   getTopWindowZ,
   onWaylandWindowFocus,
   onCapsuleAction,
-  onRequestTakeover,
-  onOpenActivity,
-  onAgentStageCountChange,
   onWlandReady,
   onWindowsChange,
   onHostBrowserOpenReady,
@@ -992,12 +982,12 @@ export function WlandStage({
   const onWlandReadyRef = useRef(onWlandReady);
   const onCapsuleActionRef = useRef(onCapsuleAction);
   const controlStateRef = useRef<ControlState>(controlState);
-  const agentBusyRef = useRef(agentBusy);
   const nativeFocusedRef = useRef(nativeFocused);
   const allocateWindowZRef = useRef(allocateWindowZ);
   const getTopWindowZRef = useRef(getTopWindowZ);
   const onWaylandWindowFocusRef = useRef(onWaylandWindowFocus);
   const windowReportTimerRef = useRef<number | null>(null);
+  const lastReportedWindowsJsonRef = useRef<string>('');
   const capsuleRef = useRef<HTMLDivElement>(null);
   const onHostBrowserOpenReadyRef = useRef(onHostBrowserOpenReady);
   onHostBrowserOpenReadyRef.current = onHostBrowserOpenReady;
@@ -1013,7 +1003,6 @@ export function WlandStage({
   onWlandReadyRef.current = onWlandReady;
   onCapsuleActionRef.current = onCapsuleAction;
   controlStateRef.current = controlState;
-  agentBusyRef.current = agentBusy;
   nativeFocusedRef.current = nativeFocused;
   allocateWindowZRef.current = allocateWindowZ;
   getTopWindowZRef.current = getTopWindowZ;
@@ -1030,7 +1019,7 @@ export function WlandStage({
     let timer: number | null = null;
     const poll = async () => {
       try {
-        const res = await fetch('/api/system/bootstrap/apple-container');
+        const res = await hubFetch('/api/system/bootstrap/apple-container');
         if (res.ok && !cancelled) {
           const data = (await res.json()) as {
             ok?: boolean;
@@ -1284,7 +1273,7 @@ export function WlandStage({
 
   const refreshBrowserTabsRef = useRef<() => Promise<void>>(async () => {});
   const hostBrowser = useHostBrowserController({
-    isAgentControl: controlState === 'AGENT_CONTROL',
+    clientId,
     hasVisibleBrowserWindow: apiBrowserTabs.length > 0 && !browserMinimized,
     isClosingAll: () => browserClosingAllRef.current,
     onClearClosingState: clearBrowserClosingState,
@@ -1298,7 +1287,6 @@ export function WlandStage({
       applyHostBrowserHandoffRef.current(surface, { changed: meta.changed });
     },
     onRefreshTabs: () => refreshBrowserTabsRef.current(),
-    watchKey: `${controlState}:${actionHighlight?.actionId ?? ''}:${apps.length}:${apps.some((a) => a.id === 'chromium' && a.running) ? 1 : 0}`,
   });
 
   applyHostBrowserHandoffRef.current = (surface, opts) => {
@@ -1405,7 +1393,7 @@ export function WlandStage({
   refreshBrowserTabsRef.current = async () => {
     if (browserClosingAllRef.current) return;
     try {
-      const res = await fetch('/api/browser/tabs', { cache: 'no-store' });
+      const res = await hubFetch('/api/browser/tabs', { cache: 'no-store' });
       if (!res.ok) return;
       const data = (await res.json()) as {
         ok?: boolean;
@@ -1515,7 +1503,7 @@ export function WlandStage({
     windowZMapRef.current.delete(BROWSER_CAPSULE_KEY);
     requestAnimationFrame(() => publishCurrent());
 
-    void fetch('/api/browser/close-all', {
+    void hubFetch('/api/browser/close-all', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: '{}',
@@ -1567,11 +1555,18 @@ export function WlandStage({
           height: isHostEntry ? bRect.height : (el?.offsetHeight ?? 0),
         };
       });
-      void fetch('/api/windows/state', {
+      const serialized = JSON.stringify({ windows: payload });
+      if (serialized === lastReportedWindowsJsonRef.current) {
+        return;
+      }
+      lastReportedWindowsJsonRef.current = serialized;
+      void hubFetch('/api/windows/state', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ windows: payload }),
-      }).catch(() => null);
+        body: serialized,
+      }).catch(() => {
+        lastReportedWindowsJsonRef.current = '';
+      });
     }, 120);
   };
 
@@ -1658,7 +1653,6 @@ export function WlandStage({
         wl,
         appsRef.current,
         controlStateRef.current,
-        agentBusyRef.current,
         hiddenKeysRef.current,
         pinnedKeysRef.current,
         knownKeysRef.current,
@@ -1716,7 +1710,7 @@ export function WlandStage({
 
   useEffect(() => {
     publishCurrent();
-  }, [apps, controlState, agentBusy, locale]);
+  }, [apps, controlState, locale]);
 
   const isAgentControl = controlState === 'AGENT_CONTROL';
   isAgentControlRef.current = isAgentControl;
@@ -1852,10 +1846,6 @@ export function WlandStage({
     return () => cancelAnimationFrame(raf);
   }, [isAgentControl, stageViewport.width, stageViewport.height, browserRect, browserMaximized, liveSurfaceCount]);
 
-  useEffect(() => {
-    onAgentStageCountChange?.(isAgentControl ? liveSurfaceCount : 0);
-  }, [isAgentControl, liveSurfaceCount, onAgentStageCountChange]);
-
   // On-demand single lightweight JSON geometry lookup (zero polling, zero PNGs) for exact Agent pointer coordinates
   useEffect(() => {
     if (!isAgentControl || !actionHighlight) return;
@@ -1863,7 +1853,7 @@ export function WlandStage({
     if (agentGeomFetchedKeyRef.current === targetKey) return;
     agentGeomFetchedKeyRef.current = targetKey;
     let cancelled = false;
-    void fetch('/api/agent/stage', { cache: 'no-store' })
+    void hubFetch('/api/agent/stage', { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { ok?: boolean; windows?: AgentWindowGeometry[] } | null) => {
         if (cancelled || !data?.ok || !Array.isArray(data.windows)) return;
@@ -2021,7 +2011,6 @@ export function WlandStage({
     const resolveHydratedRect = (
       item: HubManualWindowLayout,
       vp: ViewportSize,
-      isDecoratedNonBrowser: boolean,
     ): WindowRect => {
       if (item.layout === 'left' || item.layout === 'right' || item.layout === 'center') {
         // computeSnapRect already reserves LAYOUT_INSETS.top (60 + 34px titlebar) & bottom Dock clearance
@@ -2031,11 +2020,9 @@ export function WlandStage({
       const srcH = Math.max(240, item.viewportHeight || 800);
       const scaleX = vp.width / srcW;
       const scaleY = vp.height / srcH;
-      const minW = isDecoratedNonBrowser ? 320 : 380;
+      const minW = 320;
       const maxW = Math.max(minW, vp.width - MAXIMIZE_SIDE_INSET * 2);
-      const minTop = isDecoratedNonBrowser
-        ? MAXIMIZE_TOP_OFFSET + TITLEBAR_HEIGHT
-        : MAXIMIZE_TOP_OFFSET;
+      const minTop = MAXIMIZE_TOP_OFFSET + TITLEBAR_HEIGHT;
       const maxH = Math.max(220, vp.height - minTop - DOCK_CLEARANCE);
       const width = Math.max(minW, Math.min(maxW, Math.round(item.width * scaleX)));
       const height = Math.max(220, Math.min(maxH, Math.round(item.height * scaleY)));
@@ -2069,13 +2056,13 @@ export function WlandStage({
         } else {
           if (raw?.maximized) raw.setMaximized(false);
           if (raw?.fullscreen) raw.setFullscreen(false);
-          applyWindowRect(wl, vw, resolveHydratedRect(item, vp, true));
+          applyWindowRect(wl, vw, resolveHydratedRect(item, vp));
         }
       }
     };
 
     const hydrateManualLayouts = (wl: Wland) => {
-      void fetch('/api/windows/layout', { cache: 'no-store' })
+      void hubFetch('/api/windows/layout', { cache: 'no-store' })
         .then((r) => (r.ok ? r.json() : null))
         .then(
           (
@@ -2091,36 +2078,17 @@ export function WlandStage({
             }
             const layoutWins = Array.isArray(data.windows) ? data.windows : [];
             if (layoutWins.length > 0) {
-              const vp = getStageViewport(el);
-              let latestBrowserItem: HubManualWindowLayout | null = null;
               pendingAgentLayouts.clear();
               for (const item of layoutWins) {
-                if (item.key === BROWSER_CAPSULE_KEY) {
-                  if (!latestBrowserItem || item.updatedAt >= latestBrowserItem.updatedAt) {
-                    latestBrowserItem = item;
-                  }
-                } else {
-                  pendingAgentLayouts.set(item.key, item);
-                }
-              }
-              if (latestBrowserItem) {
-                if (latestBrowserItem.layout === 'maximize') {
-                  setBrowserMaximized(true);
-                } else {
-                  setBrowserMaximized(false);
-                  setBrowserRect(resolveHydratedRect(latestBrowserItem, vp, false));
-                }
+                pendingAgentLayouts.set(item.key, item);
               }
               applyPendingAgentLayouts(wl);
             }
 
-            // Raise and focus whichever window the Agent was actively operating before handoff
+            // Raise and focus whichever Wayland window the Agent was actively operating before handoff
             const focusTargetKey = data.focusedKey ?? null;
             const focusTargetAppId = data.focusedAppId?.trim().toLowerCase() ?? null;
-            if (focusTargetKey === BROWSER_CAPSULE_KEY) {
-              focusActiveBrowserSurface();
-              publish(wl);
-            } else if (focusTargetKey || focusTargetAppId) {
+            if (focusTargetKey || focusTargetAppId) {
               const viewWins = wl.view.windows();
               const targetVw =
                 (focusTargetKey ? viewWins.find((w) => w.key === focusTargetKey) : undefined) ??
@@ -2173,7 +2141,6 @@ export function WlandStage({
           wl,
           appsRef.current,
           controlStateRef.current,
-          agentBusyRef.current,
           hiddenKeysRef.current,
           pinnedKeysRef.current,
           knownKeysRef.current,
@@ -2321,6 +2288,7 @@ export function WlandStage({
         window.clearTimeout(windowReportTimerRef.current);
         windowReportTimerRef.current = null;
       }
+      lastReportedWindowsJsonRef.current = '';
       resizeObserver?.disconnect();
       initializedKnownKeysRef.current = false;
       knownKeysRef.current.clear();
@@ -2372,22 +2340,6 @@ export function WlandStage({
     showBrowserInstallGuide,
   ]);
 
-  // Poll /api/browser/tabs while Host GPU Browser is visible so titles, URLs, and history stay fresh
-  useEffect(() => {
-    if (!hostBrowser.isHostBrowserMode || apiBrowserTabs.length === 0 || browserMinimized) return;
-    void refreshBrowserTabsRef.current();
-    const intervalMs = isAgentControl ? 900 : 1500;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState !== 'visible' || browserMinimizedRef.current) return;
-      void refreshBrowserTabsRef.current();
-    }, intervalMs);
-    return () => window.clearInterval(timer);
-  }, [hostBrowser.isHostBrowserMode, apiBrowserTabs.length, browserMinimized, isAgentControl]);
-
-  const handleBrowserViewportResize = () => {
-    // HostBrowserViewport drives its own ResizeObserver & CDP resize protocol
-  };
-
   const handleBrowserSelectTab = (tabId: string) => {
     userPickedBrowserTabRef.current = true;
     lastServerActiveTabIdRef.current = tabId;
@@ -2396,7 +2348,7 @@ export function WlandStage({
     setBrowserNavError(null);
     focusActiveBrowserSurface();
     requestAnimationFrame(() => publishCurrent());
-    void fetch('/api/browser/tabs/activate', {
+    void hubFetch('/api/browser/tabs/activate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: tabId }),
@@ -2424,7 +2376,7 @@ export function WlandStage({
     clearBrowserClosingState();
     browserClosingIdsRef.current.clear();
     setBrowserNavError(null);
-    return fetch('/api/browser/tabs/new', {
+    return hubFetch('/api/browser/tabs/new', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(url ? { url } : {}),
@@ -2531,7 +2483,7 @@ export function WlandStage({
     }
     requestAnimationFrame(() => publishCurrent());
 
-    void fetch('/api/browser/tabs/close', {
+    void hubFetch('/api/browser/tabs/close', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: tabId }),
@@ -2553,7 +2505,7 @@ export function WlandStage({
 
   const handleBrowserNavigate = (tabId: string, url: string) => {
     setBrowserNavError(null);
-    void fetch('/api/browser/tabs/navigate', {
+    void hubFetch('/api/browser/tabs/navigate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: tabId, url }),
@@ -2578,7 +2530,7 @@ export function WlandStage({
   };
 
   const handleBrowserHistory = (tabId: string, action: 'back' | 'forward' | 'reload') => {
-    void fetch('/api/browser/tabs/history', {
+    void hubFetch('/api/browser/tabs/history', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: tabId, action }),
@@ -2650,7 +2602,7 @@ export function WlandStage({
     }
   };
 
-  const isAgentWorking = Boolean(agentIdentity?.working || agentBusy);
+  const isAgentWorking = Boolean(agentIdentity?.working);
   const hasNarration = isAgentWorking || agentRecentSteps.length > 0;
   const activeAgentLabel = agentIdentity?.label?.trim() || '';
   const activeAgentColor = agentIdentity?.color || '';
@@ -2874,7 +2826,6 @@ export function WlandStage({
               onCloseTab={handleBrowserCloseTab}
               onNavigate={handleBrowserNavigate}
               onHistory={handleBrowserHistory}
-              onViewportResize={handleBrowserViewportResize}
             />,
             containerRef.current,
           )
@@ -3011,7 +2962,7 @@ export function WlandStage({
                     className="hi0-pill-retry hi0-pill-retry--primary"
                     disabled={busy}
                     onClick={() => {
-                      void fetch('/api/system/bootstrap/install-apple-container', { method: 'POST' })
+                      void hubFetch('/api/system/bootstrap/install-apple-container', { method: 'POST' })
                         .then((r) =>
                           r.json() as Promise<{
                             ok?: boolean;

@@ -6,6 +6,7 @@ from collections import deque
 import math
 import re
 import threading
+import time
 
 _ATSPI_REVERSE_DNS_TLDS = frozenset(
     {"org", "com", "net", "io", "app", "de", "uk", "md", "eu", "fr", "ch", "edu", "gov"}
@@ -146,11 +147,21 @@ def _atspi_title_matches(title_filter: str, win_title: str) -> bool:
 
 
 class AtspiBridge:
-    """Thread-safe lazy AT-SPI2 semantic tree observer & action executor."""
+    """Thread-safe lazy AT-SPI2 semantic tree observer & action executor with bounded D-Bus timeouts."""
+
+    DBUS_CALL_TIMEOUT_MS = 1500
+    DBUS_STARTUP_TIMEOUT_MS = 3000
+    DEFAULT_LIST_TIMEOUT_SEC = 3.0
+    DEFAULT_OBSERVE_TIMEOUT_SEC = 5.0
+    DEFAULT_ACT_TIMEOUT_SEC = 5.0
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._atspi = None
+
+    def _acquire_lock(self, timeout_sec: float) -> None:
+        if not self._lock.acquire(timeout=max(0.05, float(timeout_sec))):
+            raise TimeoutError("AT-SPI2 bridge timed out waiting for hung D-Bus app")
 
     def _lib(self):
         if self._atspi is not None:
@@ -160,6 +171,11 @@ class AtspiBridge:
         gi.require_version("Atspi", "2.0")
         from gi.repository import Atspi
 
+        if hasattr(Atspi, "set_timeout"):
+            try:
+                Atspi.set_timeout(self.DBUS_CALL_TIMEOUT_MS, self.DBUS_STARTUP_TIMEOUT_MS)
+            except Exception:
+                pass
         self._atspi = Atspi
         return Atspi
 
@@ -300,42 +316,68 @@ class AtspiBridge:
         except Exception:
             return None
 
-    def list_apps(self) -> list[dict]:
-        with self._lock:
+    def list_apps(self, timeout_sec: float = DEFAULT_LIST_TIMEOUT_SEC) -> list[dict]:
+        deadline = time.monotonic() + max(0.05, float(timeout_sec))
+        self._acquire_lock(timeout_sec)
+        try:
             Atspi = self._lib()
             desktop = Atspi.get_desktop(0)
             apps: list[dict] = []
-            for i in range(desktop.get_child_count()):
-                app = desktop.get_child_at_index(i)
+            try:
+                app_count = int(desktop.get_child_count() or 0)
+            except Exception:
+                return apps
+            for i in range(app_count):
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    app = desktop.get_child_at_index(i)
+                except Exception:
+                    continue
                 if app is None:
                     continue
                 wins: list[dict] = []
-                for j in range(app.get_child_count()):
-                    win = app.get_child_at_index(j)
-                    if win is None:
+                try:
+                    win_count = int(app.get_child_count() or 0)
+                except Exception:
+                    win_count = 0
+                for j in range(win_count):
+                    if time.monotonic() >= deadline:
+                        break
+                    try:
+                        win = app.get_child_at_index(j)
+                        if win is None:
+                            continue
+                        wins.append(
+                            {
+                                "index": j,
+                                "name": str(win.get_name() or ""),
+                                "role": str(win.get_role_name() or ""),
+                                "bounds": self._safe_rect(win, Atspi.CoordType.WINDOW),
+                            }
+                        )
+                    except Exception:
                         continue
-                    wins.append(
-                        {
-                            "index": j,
-                            "name": str(win.get_name() or ""),
-                            "role": str(win.get_role_name() or ""),
-                            "bounds": self._safe_rect(win, Atspi.CoordType.WINDOW),
-                        }
-                    )
                 pid = None
                 try:
                     pid = int(app.get_process_id())
                 except Exception:
                     pass
+                try:
+                    app_name = str(app.get_name() or "")
+                except Exception:
+                    app_name = ""
                 apps.append(
                     {
                         "index": i,
-                        "name": str(app.get_name() or ""),
+                        "name": app_name,
                         "pid": pid,
                         "windows": wins,
                     }
                 )
             return apps
+        finally:
+            self._lock.release()
 
     def observe(
         self,
@@ -345,8 +387,11 @@ class AtspiBridge:
         pid: int | None = None,
         query: str | None = None,
         include_offscreen: bool = False,
+        timeout_sec: float = DEFAULT_OBSERVE_TIMEOUT_SEC,
     ) -> dict:
-        with self._lock:
+        deadline = time.monotonic() + max(0.05, float(timeout_sec))
+        self._acquire_lock(timeout_sec)
+        try:
             Atspi = self._lib()
             desktop = Atspi.get_desktop(0)
             needle = (app_filter or "").strip()
@@ -356,11 +401,23 @@ class AtspiBridge:
             max_visited = 3200
             visited = 0
             target_pid = pid if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else None
+            truncated_reasons: set[str] = set()
+
+            try:
+                desktop_count = int(desktop.get_child_count() or 0)
+            except Exception:
+                desktop_count = 0
 
             target_apps = []
             if target_pid is not None:
-                for i in range(desktop.get_child_count()):
-                    app = desktop.get_child_at_index(i)
+                for i in range(desktop_count):
+                    if time.monotonic() >= deadline:
+                        truncated_reasons.add("timeout")
+                        break
+                    try:
+                        app = desktop.get_child_at_index(i)
+                    except Exception:
+                        continue
                     if app is None:
                         continue
                     try:
@@ -368,34 +425,60 @@ class AtspiBridge:
                     except Exception:
                         app_pid = None
                     if app_pid == target_pid:
-                        target_apps.append((i, app, str(app.get_name() or "")))
+                        try:
+                            target_apps.append((i, app, str(app.get_name() or "")))
+                        except Exception:
+                            target_apps.append((i, app, ""))
 
-            if not target_apps:
-                for i in range(desktop.get_child_count()):
-                    app = desktop.get_child_at_index(i)
-                    if app is None:
+            if not target_apps and time.monotonic() < deadline:
+                for i in range(desktop_count):
+                    if time.monotonic() >= deadline:
+                        truncated_reasons.add("timeout")
+                        break
+                    try:
+                        app = desktop.get_child_at_index(i)
+                        if app is None:
+                            continue
+                        app_name = str(app.get_name() or "")
+                    except Exception:
                         continue
-                    app_name = str(app.get_name() or "")
                     if needle and not _atspi_app_matches(needle, app_name):
                         continue
                     target_apps.append((i, app, app_name))
 
-            if not target_apps and title_needle:
-                for i in range(desktop.get_child_count()):
-                    app = desktop.get_child_at_index(i)
-                    if app is None:
-                        continue
-                    app_name = str(app.get_name() or "")
-                    for wi in range(app.get_child_count()):
-                        win = app.get_child_at_index(wi)
-                        if win is None:
+            if not target_apps and title_needle and time.monotonic() < deadline:
+                for i in range(desktop_count):
+                    if time.monotonic() >= deadline:
+                        truncated_reasons.add("timeout")
+                        break
+                    try:
+                        app = desktop.get_child_at_index(i)
+                        if app is None:
                             continue
-                        if _atspi_title_matches(title_needle, str(win.get_name() or "")):
-                            target_apps.append((i, app, app_name))
+                        app_name = str(app.get_name() or "")
+                        win_count = int(app.get_child_count() or 0)
+                    except Exception:
+                        continue
+                    for wi in range(win_count):
+                        if time.monotonic() >= deadline:
+                            truncated_reasons.add("timeout")
                             break
+                        try:
+                            win = app.get_child_at_index(wi)
+                            if win is None:
+                                continue
+                            if _atspi_title_matches(title_needle, str(win.get_name() or "")):
+                                target_apps.append((i, app, app_name))
+                                break
+                        except Exception:
+                            continue
 
             if not target_apps:
-                return {"appName": app_filter or "", "windowTitle": window_title or "", "windowBounds": None, "nodes": []}
+                is_timed_out = "timeout" in truncated_reasons
+                out_empty: dict = {"appName": app_filter or "", "windowTitle": window_title or "", "windowBounds": None, "nodes": []}
+                if is_timed_out:
+                    out_empty.update({"complete": False, "truncated": True, "truncatedReasons": ["timeout"]})
+                return out_empty
 
             interactive_roles = {
                 "push button",
@@ -442,7 +525,6 @@ class AtspiBridge:
             nodes: list[dict] = []
             low_priority_nodes: list[dict] = []
             hidden_query_matches: list[dict] = []
-            truncated_reasons: set[str] = set()
             offscreen_skipped = 0
             modal_blocking = False
             modal_title = ""
@@ -591,6 +673,9 @@ class AtspiBridge:
                             queue.append((ch, [*parent_path, ci], parent_depth + 1, child_in_popup))
 
                 while queue and visited < max_visited:
+                    if time.monotonic() >= deadline:
+                        truncated_reasons.add("timeout")
+                        break
                     if len(nodes) >= limit:
                         truncated_reasons.add("node_limit")
                         break
@@ -793,6 +878,9 @@ class AtspiBridge:
                         modal_title = modal_wins[0][4]
 
             for app_idx, wi, app_name, win, wtitle in matched_windows:
+                if time.monotonic() >= deadline:
+                    truncated_reasons.add("timeout")
+                    break
                 cur_win_bounds = self._safe_rect(win, Atspi.CoordType.WINDOW)
                 if not picked_app:
                     picked_app = app_name
@@ -885,6 +973,8 @@ class AtspiBridge:
             if modal_blocking and modal_title:
                 out["modalTitle"] = modal_title
             return out
+        finally:
+            self._lock.release()
 
     @staticmethod
     def _check_actionability(states: list[str], action: str) -> dict | None:
@@ -1003,8 +1093,10 @@ class AtspiBridge:
         text: str | None = None,
         expected_role: str | None = None,
         expected_name: str | None = None,
+        timeout_sec: float = DEFAULT_ACT_TIMEOUT_SEC,
     ) -> dict:
-        with self._lock:
+        self._acquire_lock(timeout_sec)
+        try:
             Atspi = self._lib()
             node = Atspi.get_desktop(0)
             for idx in path:
@@ -1038,7 +1130,7 @@ class AtspiBridge:
             if exp_role or exp_name:
                 live_role, live_name_raw = self._resolve_live_identity(node)
                 live_name = re.sub(r"\s+", " ", live_name_raw)
-                if exp_role and live_role and live_role.lower() != exp_role.lower():
+                if exp_role and (not live_role or live_role.lower() != exp_role.lower()):
                     return {
                         "ok": False,
                         "stale": True,
@@ -1068,10 +1160,15 @@ class AtspiBridge:
                     "combo box",
                     "spin button",
                     "slider",
+                    "text",
+                    "entry",
+                    "search box",
+                    "document text",
+                    "table cell",
+                    "password text",
                 }
                 if (
                     exp_name
-                    and live_name
                     and live_role.lower() in check_name_roles
                     and live_name.lower() != exp_name.lower()
                 ):
@@ -1225,3 +1322,5 @@ class AtspiBridge:
                 "bounds": bounds,
                 "screenBounds": screen_bounds,
             }
+        finally:
+            self._lock.release()

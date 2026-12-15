@@ -212,12 +212,6 @@ export function classifyFloatingDialogs(
 
   const FILE_CHOOSER_TITLE_RE =
     /^(save|save as|save file|open|open file|open files|choose|choose file|choose files|select|select file|select files|upload|all files|export|image export|print)\b/i;
-  const DOMAIN_DIALOG_APP_ID_RE =
-    /^[a-z0-9-]+(\.[a-z0-9-]+)*\.(com|org|net|io|app|dev|ai|co|cn|gov|edu)$/i;
-  const hasChromeWindow = visible.some((v) => {
-    const a = (v.appId ?? '').toLowerCase();
-    return a.startsWith('chrome-') || a === 'chromium' || a === 'chromium-browser';
-  });
 
   for (const [conn, group] of byConn.entries()) {
     if (group.length <= 1) {
@@ -229,8 +223,7 @@ export function classifyFloatingDialogs(
           visible.length > 1 &&
           (soleAppId.includes('portal') ||
             soleAppId.includes('filechooser') ||
-            FILE_CHOOSER_TITLE_RE.test(soleTitle) ||
-            (hasChromeWindow && DOMAIN_DIALOG_APP_ID_RE.test(soleAppId)));
+            FILE_CHOOSER_TITLE_RE.test(soleTitle));
         if (isStandaloneFileChooser) {
           floatingKeys.add(sole.key);
         } else {
@@ -260,7 +253,6 @@ export function classifyFloatingDialogs(
         !isFileChooserTitle &&
         (/^libreoffice-(writer|calc|impress|draw|math|base|startcenter)$/.test(wAppLower) ||
           /\blibreoffice\s+(writer|calc|impress|draw|math|base)\s*$/i.test(wTitle) ||
-          wAppLower.startsWith('chrome-') ||
           wAppLower === 'code' ||
           wAppLower === 'com.microsoft.vscode');
       if (isPrimaryDocumentWindow) continue;
@@ -383,7 +375,6 @@ export class ShadowCompositor {
   private commitWaiters = new Set<() => void>();
   private commitListeners = new Set<(seq: number) => void>();
   private windowChangeWaiters = new Set<() => void>();
-  private previewCache: { seq: number; at: number; png: Buffer } | null = null;
   private windowPreviewCache = new Map<string, { seq: number; at: number; png: Buffer }>();
   private encodedShotCache = new Map<
     string,
@@ -495,7 +486,6 @@ export class ShadowCompositor {
       return false;
     }
     this.viewport = { width: w, height: h };
-    this.previewCache = null;
     this.windowPreviewCache.clear();
     this.encodedShotCache.clear();
     if (this.headless && this.synced) {
@@ -929,7 +919,6 @@ export class ShadowCompositor {
     }
     this.connecting = null;
     this.synced = false;
-    this.previewCache = null;
     this.windowPreviewCache.clear();
     this.encodedShotCache.clear();
     if (this.headless) {
@@ -1874,22 +1863,5 @@ export class ShadowCompositor {
       fullHeight,
       ...(croppedRegion ? { croppedRegion } : {}),
     });
-  }
-
-  async getPreviewPng(): Promise<Buffer | null> {
-    if (!this.headless || !this.synced) return null;
-    this.touchActivity();
-    const visibleWins = this.headless.windows().filter((w) => !w.minimized && !w.hidden);
-    if (visibleWins.length === 0) return null;
-    const now = Date.now();
-    if (
-      this.previewCache &&
-      (this.previewCache.seq === this.commitSeq || now - this.previewCache.at < 250)
-    ) {
-      return this.previewCache.png;
-    }
-    const { png } = await this.screenshotPng();
-    this.previewCache = { seq: this.commitSeq, at: now, png };
-    return png;
   }
 }

@@ -1,7 +1,13 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import { Bot, Check, ChevronLeft, Copy, LoaderCircle, Plus, X } from 'lucide-react';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { useI18n } from '../i18n';
+import { hubFetch } from '../lib/hub-auth';
+import {
+  applyMcpClientsPayload,
+  useMcpClientsLease,
+  type CustomAgentSummary,
+} from '../stores/mcp-clients-store';
 import {
   BUILTIN_AGENT_META,
   isBuiltinClientId,
@@ -13,13 +19,7 @@ import {
   pickDefaultCustomAgentName,
 } from '../onboarding/custom-agent-prompt';
 
-export interface IslandCustomAgentUser {
-  id: string;
-  displayName: string;
-  color: string;
-  enabled: boolean;
-  connected?: boolean;
-}
+export type IslandCustomAgentUser = CustomAgentSummary;
 
 export interface DynamicIslandConnectViewProps {
   clients: HostMcpClientStatus[];
@@ -35,42 +35,36 @@ function resolveOrbToneClass(avClass?: string): string {
 }
 
 export function DynamicIslandConnectView({
-  clients,
-  customUsers,
+  clients: propClients,
+  customUsers: propCustomUsers,
   onClose,
   onAgentChanged,
 }: DynamicIslandConnectViewProps) {
   const { t, tp, locale } = useI18n();
 
-  const [localClients, setLocalClients] = useState<HostMcpClientStatus[]>(clients);
-  const [localCustomUsers, setLocalCustomUsers] = useState<IslandCustomAgentUser[]>(customUsers);
   const [subView, setSubView] = useState<'grid' | 'custom'>('grid');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [hintText, setHintText] = useState<string>('');
   const [hintTone, setHintTone] = useState<'idle' | 'ok' | 'error'>('idle');
   const [focusedClientId, setFocusedClientId] = useState<BuiltinClientId | null>(null);
 
-  // Inline custom Agent self-connect prompt state
   const [customName, setCustomName] = useState('');
   const [creatingCustom, setCreatingCustom] = useState(false);
-  const [customSnippet, setCustomSnippet] = useState<string | null>(null);
+  const [customToken, setCustomToken] = useState<string | null>(null);
+  const [includeToken, setIncludeToken] = useState(false);
   const [activeCustomUserId, setActiveCustomUserId] = useState<string | null>(null);
   const [copiedJson, setCopiedJson] = useState(false);
   const [customError, setCustomError] = useState<string | null>(null);
 
-  useEffect(() => {
-    setLocalClients(clients);
-  }, [clients]);
+  // Share ONE store across the app: fast-poll ONLY while waiting on custom handshake.
+  const store = useMcpClientsLease(true, subView === 'custom' && Boolean(activeCustomUserId));
+  const localClients = store.loaded ? store.clients : propClients;
+  const localCustomUsers = store.loaded ? store.customUsers : propCustomUsers;
 
-  useEffect(() => {
-    setLocalCustomUsers(customUsers);
-  }, [customUsers]);
-
-  // Show ONLY auto-detected installed built-in clients (plus any already-connected ones).
   const detectedClients = useMemo(
     () =>
       localClients
-        .filter((c) => c.detected || c.connected)
+        .filter((c) => isBuiltinClientId(c.id) && (c.detected || c.connected))
         .sort((a, b) => {
           if (a.connected !== b.connected) return a.connected ? -1 : 1;
           return 0;
@@ -84,62 +78,6 @@ export function DynamicIslandConnectView({
     return builtinConn + customConn;
   }, [localClients, localCustomUsers]);
 
-  // Poll handshake status live while waiting on the custom Agent prompt screen
-  useEffect(() => {
-    if (subView !== 'custom' || !activeCustomUserId) return;
-    let cancelled = false;
-    const pollClients = async () => {
-      try {
-        const res = await fetch('/api/mcp/clients');
-        if (!res.ok || cancelled) return;
-        const data = (await res.json()) as {
-          ok?: boolean;
-          clients?: HostMcpClientStatus[];
-          users?: Array<{
-            id: string;
-            displayName: string;
-            role: 'admin' | 'agent';
-            source?: 'builtin' | 'mcp-host' | 'manual';
-            enabled: boolean;
-            color: string;
-            lastSeenAt: number | null;
-          }>;
-        };
-        if (cancelled || !data.ok || !Array.isArray(data.users)) return;
-        const nextClients = Array.isArray(data.clients) ? data.clients : localClients;
-        const builtinIds = new Set(nextClients.map((c) => c.userId));
-        const nextCustomUsers: IslandCustomAgentUser[] = data.users
-          .filter(
-            (u) =>
-              u.role === 'agent' &&
-              u.enabled &&
-              !builtinIds.has(u.id) &&
-              (u.source !== 'mcp-host' || Boolean(u.lastSeenAt)),
-          )
-          .map((u) => ({
-            id: u.id,
-            displayName: u.displayName || u.id,
-            color: u.color || '#4c95f5',
-            enabled: u.enabled,
-            connected: Boolean(u.lastSeenAt),
-          }));
-        setLocalClients(nextClients);
-        setLocalCustomUsers(nextCustomUsers);
-        const activeUser = nextCustomUsers.find((u) => u.id === activeCustomUserId);
-        if (activeUser?.connected) {
-          onAgentChanged?.();
-        }
-      } catch {
-        // Ignore transient poll errors
-      }
-    };
-    const timer = window.setInterval(() => void pollClients(), 2000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [subView, activeCustomUserId, localClients, onAgentChanged]);
-
   const activePreviewId: BuiltinClientId | null = useMemo(() => {
     if (focusedClientId && focusedClientId in BUILTIN_AGENT_META) return focusedClientId;
     const firstConnected = detectedClients.find((c) => c.connected);
@@ -148,7 +86,7 @@ export function DynamicIslandConnectView({
   }, [detectedClients, focusedClientId]);
 
   const activePreviewMeta = activePreviewId ? BUILTIN_AGENT_META[activePreviewId] : null;
-  const totalOrbs = detectedClients.length + localCustomUsers.length + 1; // +1 for "+ Custom MCP"
+  const totalOrbs = detectedClients.length + localCustomUsers.length + 1;
   const gridLayout = totalOrbs <= 4 ? 'row' : totalOrbs <= 6 ? 'three' : 'four';
   const scrollable = totalOrbs > 8;
 
@@ -160,8 +98,10 @@ export function DynamicIslandConnectView({
     setHintText('');
     try {
       const res = client.connected
-        ? await fetch(`/api/mcp/clients/${encodeURIComponent(client.id)}`, { method: 'DELETE' })
-        : await fetch(`/api/mcp/clients/${encodeURIComponent(client.id)}/install`, { method: 'POST' });
+        ? await hubFetch(`/api/mcp/clients/${encodeURIComponent(client.id)}`, { method: 'DELETE' })
+        : await hubFetch(`/api/mcp/clients/${encodeURIComponent(client.id)}/install`, {
+            method: 'POST',
+          });
       const data = (await res.json().catch(() => ({ ok: false }))) as {
         ok?: boolean;
         clients?: HostMcpClientStatus[];
@@ -173,11 +113,7 @@ export function DynamicIslandConnectView({
         return;
       }
       if (Array.isArray(data.clients)) {
-        setLocalClients(data.clients);
-      } else {
-        setLocalClients((prev) =>
-          prev.map((c) => (c.id === client.id ? { ...c, connected: !client.connected } : c)),
-        );
+        applyMcpClientsPayload({ clients: data.clients });
       }
       onAgentChanged?.();
     } catch {
@@ -194,9 +130,8 @@ export function DynamicIslandConnectView({
     setCreatingCustom(true);
     setCustomError(null);
     try {
-      // When viewing an existing custom agent, rotate its token & regenerate its prompt instead of creating a duplicate.
       if (activeCustomUserId) {
-        const rotateRes = await fetch(
+        const rotateRes = await hubFetch(
           `/api/users/${encodeURIComponent(activeCustomUserId)}/rotate-token`,
           { method: 'POST' },
         );
@@ -209,11 +144,7 @@ export function DynamicIslandConnectView({
           setCustomError(rotateData.error || t('drawer.connect.error'));
           return;
         }
-        const prompt = buildCustomAgentConnectPrompt({ token: rotateData.token, locale });
-        setCustomSnippet(prompt);
-        void navigator.clipboard?.writeText(prompt).catch(() => null);
-        setCopiedJson(true);
-        window.setTimeout(() => setCopiedJson(false), 1800);
+        setCustomToken(rotateData.token);
         onAgentChanged?.();
         return;
       }
@@ -221,20 +152,14 @@ export function DynamicIslandConnectView({
       const targetName =
         customName.trim() ||
         pickDefaultCustomAgentName(localCustomUsers.map((u) => u.displayName));
-      const res = await fetch('/api/users', {
+      const res = await hubFetch('/api/users', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ displayName: targetName }),
       });
       const data = (await res.json().catch(() => ({ ok: false }))) as {
         ok?: boolean;
-        user?: {
-          id: string;
-          displayName: string;
-          color: string;
-          enabled: boolean;
-          lastSeenAt?: number | null;
-        };
+        user?: { id: string; displayName: string; color: string; enabled: boolean; lastSeenAt?: number | null };
         token?: string;
         error?: string;
       };
@@ -245,7 +170,7 @@ export function DynamicIslandConnectView({
       const created = data.user;
       let resolvedToken = typeof data.token === 'string' && data.token ? data.token : '';
       if (!resolvedToken) {
-        const rotateRes = await fetch(
+        const rotateRes = await hubFetch(
           `/api/users/${encodeURIComponent(created.id)}/rotate-token`,
           { method: 'POST' },
         );
@@ -261,30 +186,10 @@ export function DynamicIslandConnectView({
         resolvedToken = rotateData.token;
       }
 
-      const nextCustomUser: IslandCustomAgentUser = {
-        id: created.id,
-        displayName: created.displayName,
-        color: created.color,
-        enabled: created.enabled,
-        connected: Boolean(created.lastSeenAt),
-      };
-      setLocalCustomUsers((prev) => {
-        const idx = prev.findIndex((u) => u.id === created.id);
-        if (idx >= 0) {
-          const copy = [...prev];
-          copy[idx] = nextCustomUser;
-          return copy;
-        }
-        return [...prev, nextCustomUser];
-      });
-
-      const prompt = buildCustomAgentConnectPrompt({ token: resolvedToken, locale });
-      setCustomSnippet(prompt);
+      setCustomToken(resolvedToken);
+      setIncludeToken(false);
       setActiveCustomUserId(created.id);
       setCustomName('');
-      void navigator.clipboard?.writeText(prompt).catch(() => null);
-      setCopiedJson(true);
-      window.setTimeout(() => setCopiedJson(false), 1800);
       onAgentChanged?.();
     } catch {
       setCustomError(t('drawer.connect.error'));
@@ -292,6 +197,15 @@ export function DynamicIslandConnectView({
       setCreatingCustom(false);
     }
   }
+
+  const customSnippet = useMemo(() => {
+    if (!customToken && !activeCustomUserId) return null;
+    return buildCustomAgentConnectPrompt({
+      token: customToken,
+      includeToken,
+      locale,
+    });
+  }, [activeCustomUserId, customToken, includeToken, locale]);
 
   function handleCopySnippet() {
     if (!customSnippet) return;
@@ -316,6 +230,8 @@ export function DynamicIslandConnectView({
               setSubView('grid');
               setCustomError(null);
               setActiveCustomUserId(null);
+              setCustomToken(null);
+              setIncludeToken(false);
             }}
           >
             <ChevronLeft size={14} strokeWidth={2} aria-hidden="true" />
@@ -348,11 +264,7 @@ export function DynamicIslandConnectView({
             autoFocus={!activeCustomUserId}
             onChange={(ev) => setCustomName(ev.target.value)}
           />
-          <button
-            type="submit"
-            className="hi0-di-connect__done"
-            disabled={creatingCustom}
-          >
+          <button type="submit" className="hi0-di-connect__done" disabled={creatingCustom}>
             {creatingCustom ? <LoaderCircle size={13} className="hi0-di-spin-icon" /> : null}
             <span>
               {activeCustomUserId
@@ -362,7 +274,11 @@ export function DynamicIslandConnectView({
           </button>
         </form>
 
-        {customError ? <p className="hi0-di-connect__hint" data-tone="error">{customError}</p> : null}
+        {customError ? (
+          <p className="hi0-di-connect__hint" data-tone="error">
+            {customError}
+          </p>
+        ) : null}
 
         {customSnippet ? (
           <div className="hi0-di-custom__code">
@@ -383,14 +299,33 @@ export function DynamicIslandConnectView({
                   </>
                 )}
               </span>
-              <button
-                type="button"
-                className="hi0-di-custom__copy"
-                onClick={handleCopySnippet}
-              >
-                {copiedJson ? <Check size={11} aria-hidden="true" /> : <Copy size={11} aria-hidden="true" />}
-                <span>{copiedJson ? t('common.copied') : t('drawer.connect.customCopyJson')}</span>
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                {customToken ? (
+                  <button
+                    type="button"
+                    className="hi0-di-custom__copy"
+                    onClick={() => setIncludeToken((v) => !v)}
+                  >
+                    <span>
+                      {includeToken
+                        ? t('settings.mcp.tokenIncluded')
+                        : t('settings.mcp.includeToken')}
+                    </span>
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="hi0-di-custom__copy"
+                  onClick={handleCopySnippet}
+                >
+                  {copiedJson ? (
+                    <Check size={11} aria-hidden="true" />
+                  ) : (
+                    <Copy size={11} aria-hidden="true" />
+                  )}
+                  <span>{copiedJson ? t('common.copied') : t('drawer.connect.customCopyJson')}</span>
+                </button>
+              </div>
             </div>
             <pre className="hi0-di-custom__prompt">{customSnippet}</pre>
           </div>
@@ -433,7 +368,6 @@ export function DynamicIslandConnectView({
         </button>
       </div>
 
-      {/* Static hairline visual connection bridge */}
       <div className="hi0-di-bridge" aria-hidden="true">
         <div className="hi0-di-bridge-tile hi0-di-bridge-tile--brand">
           <Hi0ComputerMark style={{ height: 24, width: 24 }} />
@@ -466,13 +400,11 @@ export function DynamicIslandConnectView({
           : t('drawer.connect.subEmpty')}
       </p>
 
-      {/* Auto-detected clients + Custom MCP orb with adaptive columns & bounded scroll for power users */}
       <div className="hi0-di-orb-viewport" data-scrollable={scrollable}>
         <div className="hi0-di-orb-grid" data-layout={gridLayout}>
           {detectedClients.map((client) => {
             const meta = BUILTIN_AGENT_META[client.id];
             const isBusy = busyId === client.id;
-            const fullBleed = client.id === 'eve';
             return (
               <button
                 key={client.id}
@@ -490,9 +422,7 @@ export function DynamicIslandConnectView({
                 }}
                 onClick={() => void handleToggleClient(client)}
               >
-                <span
-                  className={`hi0-di-orb-circle ${resolveOrbToneClass(meta?.avClass)}${fullBleed ? ' hi0-di-orb-circle--full' : ''}`}
-                >
+                <span className={`hi0-di-orb-circle ${resolveOrbToneClass(meta?.avClass)}`}>
                   {isBusy ? (
                     <LoaderCircle size={18} className="hi0-di-spin-icon" aria-hidden="true" />
                   ) : meta ? (
@@ -516,7 +446,6 @@ export function DynamicIslandConnectView({
           })}
 
           {localCustomUsers.map((u) => {
-            const builtin = isBuiltinClientId(u.id) ? BUILTIN_AGENT_META[u.id] : null;
             const isConnected = u.enabled && Boolean(u.connected);
             return (
               <button
@@ -526,33 +455,20 @@ export function DynamicIslandConnectView({
                 data-connected={isConnected}
                 onClick={() => {
                   setCustomName(u.displayName);
-                  setCustomSnippet(null);
+                  setCustomToken(null);
+                  setIncludeToken(false);
                   setCustomError(null);
                   setActiveCustomUserId(u.id);
                   setSubView('custom');
                 }}
               >
                 <span
-                  className={`hi0-di-orb-circle ${builtin ? resolveOrbToneClass(builtin.avClass) : 'hi0-di-orb--custom'}`}
-                  style={!builtin && u.color ? { background: u.color } : undefined}
+                  className="hi0-di-orb-circle hi0-di-orb--custom"
+                  style={u.color ? { background: u.color } : undefined}
                 >
-                  {builtin ? (
-                    <img
-                      src={builtin.iconUrl}
-                      alt=""
-                      className={
-                        builtin.invertIcon
-                          ? 'hi0-di-orb-img hi0-di-orb-img--invert'
-                          : 'hi0-di-orb-img'
-                      }
-                      draggable={false}
-                      aria-hidden="true"
-                    />
-                  ) : (
-                    <span className="hi0-di-orb-initials" aria-hidden="true">
-                      {(u.displayName.trim().slice(0, 2) || 'AI').toUpperCase()}
-                    </span>
-                  )}
+                  <span className="hi0-di-orb-initials" aria-hidden="true">
+                    {(u.displayName.trim().slice(0, 2) || 'AI').toUpperCase()}
+                  </span>
                   <span className="hi0-di-orb-badge" aria-hidden="true">
                     <Check size={10} strokeWidth={3} />
                   </span>
@@ -562,13 +478,13 @@ export function DynamicIslandConnectView({
             );
           })}
 
-          {/* Always append "+ Custom Agent" orb */}
           <button
             type="button"
             className="hi0-di-orb-item"
             onClick={() => {
               setCustomName('');
-              setCustomSnippet(null);
+              setCustomToken(null);
+              setIncludeToken(false);
               setCustomError(null);
               setActiveCustomUserId(null);
               setSubView('custom');

@@ -20,6 +20,7 @@ import {
 import {
   createHostBrowserRouteController,
   normalizeHostBrowserUserUrl,
+  shouldCdpMethodClaimActiveSurface,
   shouldRouteAppLaunchToHostBrowser,
   type HostBrowserLike,
 } from '../src/host-browser-routes.js';
@@ -1506,5 +1507,146 @@ test('POST /api/space/select updates HostBrowser downloadsDir while idle, runnin
     if (existsSync(tmpRoot)) {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
+  }
+});
+
+test('Wave 1 routes hardening: read-only CDP does not steal activeSurface, ?stateOnly=1 / ?frames=0 streams state without screencast, and bare *.hi0.localhost aliases normalize to http://', async () => {
+  // 1. Unit check for shouldCdpMethodClaimActiveSurface
+  assert.equal(shouldCdpMethodClaimActiveSurface('Runtime.evaluate'), false);
+  assert.equal(shouldCdpMethodClaimActiveSurface('Page.captureScreenshot'), false);
+  assert.equal(shouldCdpMethodClaimActiveSurface('Page.getFrameTree'), false);
+  assert.equal(shouldCdpMethodClaimActiveSurface('DOM.getDocument'), false);
+  assert.equal(shouldCdpMethodClaimActiveSurface('Accessibility.getFullAXTree'), false);
+  assert.equal(shouldCdpMethodClaimActiveSurface('Target.getTargets'), false);
+  assert.equal(shouldCdpMethodClaimActiveSurface('Page.navigate'), true);
+  assert.equal(shouldCdpMethodClaimActiveSurface('Target.createTarget'), true);
+  assert.equal(shouldCdpMethodClaimActiveSurface('Target.activateTarget'), true);
+  assert.equal(shouldCdpMethodClaimActiveSurface('Page.bringToFront'), true);
+  assert.equal(shouldCdpMethodClaimActiveSurface('Input.dispatchMouseEvent'), true);
+  assert.equal(shouldCdpMethodClaimActiveSurface('Input.dispatchKeyEvent'), true);
+  assert.equal(shouldCdpMethodClaimActiveSurface('DOM.focus'), true);
+
+  // 2. Bare named dev-port alias normalizes to http:// (not https://)
+  const devAllowOpts = {
+    isAllowedLoopbackUrl: (u: URL) =>
+      u.protocol === 'http:' && u.hostname.endsWith('.hi0.localhost') && u.port === '17700',
+  };
+  assert.deepEqual(normalizeHostBrowserUserUrl('myapp.hi0.localhost:17700/app', devAllowOpts), {
+    ok: true,
+    url: 'http://myapp.hi0.localhost:17700/app',
+  });
+
+  // 3. Integration: read-only CDP probes preserve wayland activeSurface while navigation/input claim host-browser;
+  //    ?stateOnly=1 and ?frames=0 receive state/tabs updates WITHOUT starting screencast!
+  const mock = createMockHostBrowser({ available: true });
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    initialControlState: 'AGENT_CONTROL',
+    hostBrowser: mock.browser,
+  });
+
+  try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const wsBase = `ws://127.0.0.1:${hub.port}/ws/host-browser`;
+    const sessionQs = `sessionToken=${encodeURIComponent(hub.sessionToken)}`;
+
+    // Open state-only WS clients (?stateOnly=1 and ?frames=0)
+    const wsStateOnly = new WebSocket(`${wsBase}?clientId=console-state&stateOnly=1&${sessionQs}`, {
+      headers: { Origin: `http://127.0.0.1:${hub.port}` },
+    });
+    const wsFramesZero = new WebSocket(`${wsBase}?clientId=console-f0&frames=0&${sessionQs}`, {
+      headers: { Origin: `http://127.0.0.1:${hub.port}` },
+    });
+    const initState1 = waitForWsMessage(wsStateOnly, (m) => !m.isBinary && m.json?.type === 'state');
+    const initState2 = waitForWsMessage(wsFramesZero, (m) => !m.isBinary && m.json?.type === 'state');
+    await Promise.all([
+      new Promise<void>((r, j) => { wsStateOnly.once('open', r); wsStateOnly.once('error', j); }),
+      new Promise<void>((r, j) => { wsFramesZero.once('open', r); wsFramesZero.once('error', j); }),
+    ]);
+    await Promise.all([initState1, initState2]);
+
+    // ZERO frame subscribers -> Page.startScreencast is NEVER started for stateOnly/frames=0 clients!
+    assert.equal(mock.frameSubscriberCount(), 0);
+
+    let binaryCountOnStateOnly = 0;
+    wsStateOnly.on('message', (_d, isBin) => {
+      if (isBin) binaryCountOnStateOnly += 1;
+    });
+
+    // Opening a tab broadcasts live state & tabs to stateOnly client, still with 0 frame subscribers
+    const tabStatePromise = waitForWsMessage(
+      wsStateOnly,
+      (m) => !m.isBinary && m.json?.type === 'state' && m.json?.running === true,
+    );
+    await fetch(`${hub.url}/api/browser/tabs/new`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ url: 'https://example.com' }),
+    });
+    const tabState = await tabStatePromise;
+    assert.equal(Array.isArray(tabState.json?.tabs), true);
+    assert.equal(mock.frameSubscriberCount(), 0);
+
+    // Connect a full frame client -> frameSubscriberCount becomes 1; emitting a frame goes ONLY to full client
+    const wsFull = new WebSocket(`${wsBase}?clientId=console-full&${sessionQs}`, {
+      headers: { Origin: `http://127.0.0.1:${hub.port}` },
+    });
+    const fullInit = waitForWsMessage(wsFull, (m) => !m.isBinary && m.json?.type === 'state');
+    await new Promise<void>((r, j) => { wsFull.once('open', r); wsFull.once('error', j); });
+    await fullInit;
+    assert.equal(mock.frameSubscriberCount(), 1);
+
+    const fullFrameP = waitForWsMessage(wsFull, (m) => m.isBinary);
+    mock.emitFrame(Buffer.from([0xff, 0xd8, 0xff, 0xd9]), 1280, 800);
+    await fullFrameP;
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(binaryCountOnStateOnly, 0, 'stateOnly WS client must never receive binary JPEG frames');
+
+    // Closing the full client immediately stops screencast (frameSubscriberCount -> 0) while stateOnly stays alive
+    wsFull.close();
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(mock.frameSubscriberCount(), 0);
+
+    // 4. Read-only CDP surface isolation via direct controller bridge
+    const routes = createHostBrowserRouteController({
+      demoMode: false,
+      hostBrowser: mock.browser,
+      canForwardInput: () => false,
+      shadowClientId: '__hi0_shadow__',
+      isValidShadowAuthToken: () => false,
+      readJsonBody: async () => ({}),
+      sendJson: () => undefined,
+    });
+    const bridge = routes.getRuntimeBridge();
+    bridge.markWaylandActive();
+    assert.equal(bridge.getActiveSurface(), 'wayland');
+
+    // Read-only introspection commands & batches MUST keep activeSurface === 'wayland'
+    await bridge.cdpTargets();
+    await bridge.cdpCommand('Runtime.evaluate', { expression: 'document.title' });
+    await bridge.cdpCommand('Page.captureScreenshot', { format: 'png' });
+    await bridge.cdpCommand('DOM.getDocument', {});
+    await bridge.cdpBatch([{ method: 'Page.getFrameTree' }, { method: 'Runtime.evaluate', params: { expression: '1+1' } }]);
+    assert.equal(
+      bridge.getActiveSurface(),
+      'wayland',
+      'Read-only CDP probes must NEVER steal activeSurface from Wayland apps',
+    );
+
+    // Active navigation / input commands DO claim host-browser
+    await bridge.cdpCommand('Page.navigate', { url: 'https://example.org' });
+    assert.equal(bridge.getActiveSurface(), 'host-browser');
+
+    bridge.markWaylandActive();
+    assert.equal(bridge.getActiveSurface(), 'wayland');
+    await bridge.cdpBatch([{ method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: 10, y: 10 } }]);
+    assert.equal(bridge.getActiveSurface(), 'host-browser');
+
+    wsStateOnly.close();
+    wsFramesZero.close();
+    await routes.close();
+  } finally {
+    await hub.close();
   }
 });

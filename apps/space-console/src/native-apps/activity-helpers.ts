@@ -1,6 +1,14 @@
 import type { LiveActivityEntry, LiveWorkspaceOutput } from '../types/activity';
 import { t } from '../i18n';
-import { classifyWorkspaceFile } from './file-types';
+import {
+  classifyWorkspaceFile,
+  extractFileExtension,
+  IMAGE_EXTS,
+  type GalleryCategory,
+} from '../lib/file-types';
+import { normalizeWorkspaceRel } from '../lib/outputs-model';
+
+export { normalizeWorkspaceRel };
 
 export interface ActivityOsUserSummary {
   id: string;
@@ -96,17 +104,10 @@ export function selectRegisteredActivityAgents(
 
 export type ActivityGalleryCategory = 'all' | 'image' | 'doc' | 'data' | 'code';
 
-export const ACTIVITY_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.bmp']);
-const DOC_EXTS = new Set(['.md', '.mdx', '.markdown', '.txt', '.pdf', '.html', '.htm']);
-const DATA_EXTS = new Set(['.csv', '.tsv', '.json', '.jsonl', '.yaml', '.yml', '.parquet']);
-
-export function normalizeWorkspaceRel(p: string): string {
-  return p.replace(/^\/workspace\/?/, '').replace(/^\/+/, '');
-}
+export const ACTIVITY_IMAGE_EXTS = IMAGE_EXTS;
 
 export function extOfName(name: string): string {
-  const idx = name.lastIndexOf('.');
-  return idx >= 0 ? name.slice(idx).toLowerCase() : '';
+  return extractFileExtension(name);
 }
 
 export function formatByteSize(bytes: number): string {
@@ -154,14 +155,8 @@ export function formatFullTimestamp(ts?: number): string {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
-export function galleryCategoryOf(name: string): Exclude<ActivityGalleryCategory, 'all'> | 'other' {
-  const ext = extOfName(name);
-  if (ACTIVITY_IMAGE_EXTS.has(ext)) return 'image';
-  if (DOC_EXTS.has(ext)) return 'doc';
-  if (DATA_EXTS.has(ext)) return 'data';
-  const cls = classifyWorkspaceFile(name);
-  if (cls.isCode) return 'code';
-  return 'other';
+export function galleryCategoryOf(name: string): GalleryCategory {
+  return classifyWorkspaceFile(name).galleryCategory;
 }
 
 export function resolveEntryOutputs(
