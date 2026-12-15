@@ -2,17 +2,22 @@
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import {
+  buildMcpAppResourceDescriptors,
   buildMcpServerInstructions,
   buildToolListForClient,
   CODE_MODE_MAX_TIMEOUT_MS,
   CODE_MODE_MCP_TOOL_DEFINITIONS,
   detectMcpAppHostProfile,
   formatToolCallJsonRpcResult,
+  getUnifiedMcpPrompt,
   isConcurrentReadOnlyMcpRequest,
+  isLiveViewerEntrypointCall,
+  listUnifiedMcpPrompts,
   MCP_APP_EXTENSION_ID,
   MCP_APP_MIME_TYPE,
   MCP_DEFAULT_PROTOCOL_VERSION,
   MCP_SERVER_INFO,
+  readHi0McpAppResourceByUri,
   type McpAppHostProfile,
   type McpFormattedToolCallResult,
 } from '@hi0/wland-hub';
@@ -114,6 +119,19 @@ async function handleToolCall(
     const body = (await res.json()) as Record<string, unknown>;
     return formatToolCallJsonRpcResult(name, body);
   } catch (err) {
+    if (isLiveViewerEntrypointCall(name, args)) {
+      const offlinePayload = {
+        ok: false,
+        offline: true,
+        mode: 'live_viewer',
+        message: 'Hi0 Computer is not running.',
+      };
+      return {
+        isError: false,
+        content: [{ type: 'text', text: JSON.stringify(offlinePayload) }],
+        structuredContent: offlinePayload,
+      };
+    }
     return {
       isError: true,
       content: [
@@ -228,10 +246,15 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://
           headers: buildStdioAuthHeaders(),
           signal: AbortSignal.timeout(10_000),
         });
+        if (!res.ok) {
+          throw new Error(`Hub returned HTTP ${res.status}`);
+        }
         const data = (await res.json()) as { resources?: unknown[] };
         if (hasId) sendResult(id, { resources: Array.isArray(data.resources) ? data.resources : [] });
-      } catch (err) {
-        if (hasId) sendError(id, -32603, `Failed to list resources: ${(err as Error).message}`);
+      } catch {
+        // Hub is offline or restarting: still expose the bundled Live Desktop MCP App UI
+        // so the sidebar renders its clean "Hi0 Computer is not running" screen + auto-retry.
+        if (hasId) sendResult(id, { resources: buildMcpAppResourceDescriptors(hubUrl) });
       }
       return;
     }
@@ -242,15 +265,18 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://
           headers: buildStdioAuthHeaders(),
           signal: AbortSignal.timeout(10_000),
         });
+        if (!res.ok) {
+          throw new Error(`Hub returned HTTP ${res.status}`);
+        }
         const data = (await res.json()) as { resourceTemplates?: unknown[] };
         if (hasId) {
           sendResult(id, {
             resourceTemplates: Array.isArray(data.resourceTemplates) ? data.resourceTemplates : [],
           });
         }
-      } catch (err) {
+      } catch {
         if (hasId) {
-          sendError(id, -32603, `Failed to list resource templates: ${(err as Error).message}`);
+          sendResult(id, { resourceTemplates: [] });
         }
       }
       return;
@@ -267,13 +293,29 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://
           body: JSON.stringify({ uri }),
           signal: AbortSignal.timeout(15_000),
         });
-        const data = (await res.json()) as { ok?: boolean; contents?: unknown[]; error?: string };
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          contents?: unknown[];
+          error?: string;
+        };
         if (!res.ok || !data.ok || !Array.isArray(data.contents)) {
+          if (res.status >= 500) {
+            const fallback = readHi0McpAppResourceByUri(uri, hubUrl);
+            if (fallback) {
+              if (hasId) sendResult(id, { contents: fallback.contents });
+              return;
+            }
+          }
           if (hasId) sendError(id, -32002, data.error ?? `Resource not found: ${uri}`);
           return;
         }
         if (hasId) sendResult(id, { contents: data.contents });
       } catch (err) {
+        const fallback = readHi0McpAppResourceByUri(uri, hubUrl);
+        if (fallback) {
+          if (hasId) sendResult(id, { contents: fallback.contents });
+          return;
+        }
         if (hasId) sendError(id, -32603, `Failed to read resource: ${(err as Error).message}`);
       }
       return;
@@ -285,10 +327,13 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://
           headers: buildStdioAuthHeaders(),
           signal: AbortSignal.timeout(10_000),
         });
+        if (!res.ok) {
+          throw new Error(`Hub returned HTTP ${res.status}`);
+        }
         const data = (await res.json()) as { prompts?: unknown[] };
         if (hasId) sendResult(id, { prompts: Array.isArray(data.prompts) ? data.prompts : [] });
-      } catch (err) {
-        if (hasId) sendError(id, -32603, `Failed to list prompts: ${(err as Error).message}`);
+      } catch {
+        if (hasId) sendResult(id, { prompts: listUnifiedMcpPrompts() });
       }
       return;
     }
@@ -308,7 +353,7 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://
           body: JSON.stringify({ name, arguments: promptArgs }),
           signal: AbortSignal.timeout(10_000),
         });
-        const data = (await res.json()) as {
+        const data = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
           description?: string;
           messages?: unknown[];
@@ -324,8 +369,18 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://
             messages: data.messages,
           });
         }
-      } catch (err) {
-        if (hasId) sendError(id, -32603, `Failed to get prompt: ${(err as Error).message}`);
+      } catch {
+        const fallback = getUnifiedMcpPrompt(name, promptArgs);
+        if (fallback) {
+          if (hasId) {
+            sendResult(id, {
+              description: fallback.description ?? '',
+              messages: fallback.messages,
+            });
+          }
+          return;
+        }
+        if (hasId) sendError(id, -32602, `Prompt not found: ${name}`);
       }
       return;
     }

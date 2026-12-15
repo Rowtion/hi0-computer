@@ -535,3 +535,134 @@ test('computeStdioFetchTimeoutMs honors human_takeover timeoutSeconds up to 300s
   assert.equal(computeStdioFetchTimeoutMs('human_takeover', { timeoutSeconds: 300 }), 330_000);
   assert.equal(computeStdioFetchTimeoutMs('hi0_execute', { timeoutMs: 120_000 }), 150_000);
 });
+
+test('MCP stdio server serves bundled live-desktop.html and offline live_viewer status when Hi0 Hub is stopped', async () => {
+  // Reserve an ephemeral port and close it immediately so fetch fails deterministically with ECONNREFUSED
+  const { createServer } = await import('node:net');
+  const unusedPort = await new Promise<number>((resolvePort, rejectPort) => {
+    const srv = createServer();
+    srv.once('error', rejectPort);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close(() => resolvePort(port));
+    });
+  });
+  const offlineHubUrl = `http://127.0.0.1:${unusedPort}`;
+
+  const child = spawn(
+    process.execPath,
+    ['--import', 'tsx', resolve('src/stdio.ts')],
+    {
+      env: { ...process.env, HI0_HUB_URL: offlineHubUrl },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    },
+  );
+
+  const rl = createInterface({ input: child.stdout });
+  const pending = new Map<number, PendingRpcEntry>();
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed) as { id?: number };
+    if (typeof msg.id === 'number') {
+      const entry = pending.get(msg.id);
+      if (entry) {
+        clearTimeout(entry.timer);
+        pending.delete(msg.id);
+        entry.resolve(msg as Record<string, unknown>);
+      }
+    }
+  });
+
+  const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolveMsg, rejectMsg) => {
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) rejectMsg(new Error(`Timeout waiting for ${method}`));
+      }, 5000);
+      pending.set(id, { resolve: resolveMsg, timer });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  try {
+    await rpc(1, 'initialize', {
+      protocolVersion: '2025-03-26',
+      clientInfo: { name: 'antigravity-offline' },
+      capabilities: {
+        extensions: {
+          'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+        },
+      },
+    });
+
+    const listRes = (await rpc(2, 'resources/list')) as {
+      result?: { resources?: Array<{ uri: string }> };
+      error?: unknown;
+    };
+    assert.equal(listRes.error, undefined);
+    assert.ok(
+      listRes.result?.resources?.some((r) => r.uri === 'ui://hi0/live-desktop.html'),
+      'Offline resources/list must still expose ui://hi0/live-desktop.html',
+    );
+
+    const readRes = (await rpc(3, 'resources/read', {
+      uri: 'ui://hi0/live-desktop.html',
+    })) as {
+      result?: {
+        contents?: Array<{
+          uri: string;
+          mimeType: string;
+          text: string;
+          _meta?: { ui?: { csp?: { frameDomains?: string[] } } };
+        }>;
+      };
+      error?: unknown;
+    };
+    assert.equal(readRes.error, undefined, 'Offline resources/read must serve bundled UI instead of failing');
+    assert.equal(readRes.result?.contents?.[0]?.mimeType, 'text/html;profile=mcp-app');
+    assert.ok((readRes.result?.contents?.[0]?.text ?? '').startsWith('<!doctype html>'));
+    assert.ok(
+      readRes.result?.contents?.[0]?._meta?.ui?.csp?.frameDomains?.includes(offlineHubUrl),
+      'Offline fallback CSP must allow reconnecting to configured hubUrl once Hi0 launches',
+    );
+
+    // Live-viewer entrypoint poll returns clean offline state (no viewer grant, no noisy tool error)
+    const viewerPoll = (await rpc(4, 'tools/call', {
+      name: 'hi0_execute',
+      arguments: {},
+    })) as {
+      result?: {
+        isError: boolean;
+        structuredContent?: { ok?: boolean; offline?: boolean; mode?: string };
+        _meta?: Record<string, unknown>;
+      };
+    };
+    assert.equal(viewerPoll.result?.isError, false);
+    assert.equal(viewerPoll.result?.structuredContent?.offline, true);
+    assert.equal(viewerPoll.result?.structuredContent?.mode, 'live_viewer');
+    assert.equal(viewerPoll.result?._meta?.['hi0/viewer'], undefined);
+
+    // Real agent execution must still report isError: true when Hub is unreachable
+    const execCall = (await rpc(5, 'tools/call', {
+      name: 'hi0_execute',
+      arguments: { code: 'return 1;' },
+    })) as {
+      result?: { isError: boolean; content?: Array<{ text?: string }> };
+    };
+    assert.equal(execCall.result?.isError, true);
+    assert.match(execCall.result?.content?.[0]?.text ?? '', /Failed to reach Hi0 Hub/);
+
+    // Prompts also stay available offline
+    const promptsRes = (await rpc(6, 'prompts/list')) as {
+      result?: { prompts?: Array<{ name: string }> };
+      error?: unknown;
+    };
+    assert.equal(promptsRes.error, undefined);
+    assert.ok(promptsRes.result?.prompts?.some((p) => p.name === 'hi0-computer-workflow'));
+  } finally {
+    for (const entry of pending.values()) clearTimeout(entry.timer);
+    pending.clear();
+    rl.close();
+    await terminateChildProcess(child);
+  }
+});
