@@ -178,8 +178,6 @@
   "drawer.connect.customOrb": "Custom Agent",
   "drawer.connect.customBack": "Back to clients",
   "drawer.connect.customTitle": "Connect a custom AI agent",
-  "drawer.connect.customPlaceholder": "Agent name (optional, e.g. OpenHands)",
-  "drawer.connect.customCreate": "Generate & Copy Prompt",
   "drawer.connect.customRegenerate": "Rotate & Copy Prompt",
   "drawer.connect.customCopyJson": "Copy Prompt",
   "drawer.connect.done": "Done",

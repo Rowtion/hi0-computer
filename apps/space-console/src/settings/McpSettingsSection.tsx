@@ -9,7 +9,7 @@ import {
   Trash2,
   Unplug,
 } from 'lucide-react';
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import {
@@ -28,7 +28,6 @@ import {
 import {
   buildCustomAgentConnectPrompt,
   buildStandardMcpConfigJson,
-  pickDefaultCustomAgentName,
 } from '../onboarding/custom-agent-prompt';
 import './mcp-flow.css';
 
@@ -40,7 +39,6 @@ export interface McpSettingsSectionProps {
 type DetailSelection =
   | { kind: 'builtin'; clientId: BuiltinClientId }
   | { kind: 'custom-user'; userId: string }
-  | { kind: 'new-custom' }
   | null;
 
 function AgentOrb({
@@ -115,9 +113,9 @@ export function McpSettingsSection({
   const [copiedPromptUser, setCopiedPromptUser] = useState<string | null>(null);
   const [copiedStandardConfig, setCopiedStandardConfig] = useState(false);
 
-  const [customDraftName, setCustomDraftName] = useState('');
   const [creatingCustom, setCreatingCustom] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const ephemeralCustomRef = useRef<{ userId: string; copied: boolean } | null>(null);
 
   // Determine whether we are awaiting a custom agent handshake so the shared store can fast-poll.
   const storePreview = useMcpClientsLease(settingsOpen, false);
@@ -138,16 +136,42 @@ export function McpSettingsSection({
   const osUsers = storePreview.users;
   const loading = storePreview.loading;
 
+  const osUserByIdRef = useRef(osUserById);
+  osUserByIdRef.current = osUserById;
+
+  function cleanupUnusedEphemeralCustomUser() {
+    const eph = ephemeralCustomRef.current;
+    ephemeralCustomRef.current = null;
+    if (!eph || eph.copied) return;
+    const match = osUserByIdRef.current.get(eph.userId);
+    if (match?.lastSeenAt) return;
+    void hubFetch(`/api/users/${encodeURIComponent(eph.userId)}`, { method: 'DELETE' })
+      .then((res) => res.json().catch(() => null))
+      .then((data) => {
+        if (data && typeof data === 'object' && 'users' in data) {
+          applyMcpClientsPayload(data as { users?: McpOsUser[] });
+          onChanged?.();
+        }
+      })
+      .catch(() => null);
+  }
+
   useEffect(() => {
     if (!settingsOpen) {
+      cleanupUnusedEphemeralCustomUser();
       setSelection(null);
       setError(null);
       setRevealedToken(null);
-      setCustomDraftName('');
       return;
     }
     setError(null);
   }, [settingsOpen]);
+
+  useEffect(() => {
+    return () => {
+      cleanupUnusedEphemeralCustomUser();
+    };
+  }, []);
 
   async function handleHostClientToggle(client: HostMcpClientStatus) {
     setBusyClientId(client.id);
@@ -227,6 +251,9 @@ export function McpSettingsSection({
   }
 
   function copyPromptForUser(userId: string, token: string): void {
+    if (ephemeralCustomRef.current?.userId === userId) {
+      ephemeralCustomRef.current.copied = true;
+    }
     const prompt = buildCustomAgentConnectPrompt({ token, includeToken: true, locale });
     void navigator.clipboard?.writeText(prompt).catch(() => null);
     setCopiedPromptUser(userId);
@@ -286,19 +313,16 @@ export function McpSettingsSection({
     }
   }
 
-  async function handleCreateCustomUser(ev: FormEvent) {
-    ev.preventDefault();
+  async function handleAddCustomUser() {
     if (creatingCustom) return;
-    const displayName =
-      customDraftName.trim() ||
-      pickDefaultCustomAgentName(customRegisteredUsers.map((u) => u.displayName));
+    cleanupUnusedEphemeralCustomUser();
     setCreatingCustom(true);
     setError(null);
     try {
       const res = await hubFetch('/api/users', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ displayName }),
+        body: JSON.stringify({ autoName: true }),
       });
       const data = (await res.json().catch(() => ({ ok: false }))) as {
         ok?: boolean;
@@ -324,7 +348,7 @@ export function McpSettingsSection({
         setRevealedToken({ userId: data.user.id, token: resolvedToken });
       }
 
-      setCustomDraftName('');
+      ephemeralCustomRef.current = { userId: data.user.id, copied: false };
       setSelection({ kind: 'custom-user', userId: data.user.id });
       onChanged?.();
     } catch {
@@ -441,78 +465,6 @@ export function McpSettingsSection({
     );
   }
 
-  // ==================== Drill-Down: Create Custom AI User ====================
-  if (selection?.kind === 'new-custom') {
-    return (
-      <div className="hi0-pref-stack">
-        <div className="hi0-ai-detail-nav">
-          <button
-            type="button"
-            className="hi0-macset__back-crumb"
-            onClick={() => {
-              setSelection(null);
-              setError(null);
-            }}
-          >
-            <ChevronLeft size={15} aria-hidden="true" />
-            <span>{t('settings.mcp.backToList')}</span>
-          </button>
-        </div>
-
-        {error ? <Alert tone="danger" title={error} /> : null}
-
-        <form className="hi0-macset__group" onSubmit={(ev) => void handleCreateCustomUser(ev)}>
-          <div className="hi0-ai-detail-hero">
-            <AgentOrb customName={customDraftName || 'AI'} size="lg" />
-            <div className="hi0-ai-detail-hero__text">
-              <div className="hi0-ai-detail-hero__title">{t('settings.mcp.customTitle')}</div>
-              <span className="hi0-macset__row-sub">
-                /workspace/users/
-                {customDraftName
-                  .trim()
-                  .toLowerCase()
-                  .replace(/[^a-z0-9-]+/g, '-') || 'custom-agent'}
-              </span>
-            </div>
-          </div>
-
-          <div className="hi0-macset__row">
-            <span className="hi0-macset__row-title">{t('settings.mcp.fieldName')}</span>
-            <input
-              type="text"
-              className="hi0-macset__inline-input hi0-macset__inline-input--sm"
-              aria-label={t('settings.mcp.fieldName')}
-              placeholder={t('settings.mcp.customNamePlaceholder')}
-              value={customDraftName}
-              disabled={creatingCustom}
-              autoFocus
-              onChange={(ev) => setCustomDraftName(ev.target.value)}
-            />
-          </div>
-
-          <div className="hi0-macset__row" style={{ justifyContent: 'flex-end', gap: 8 }}>
-            <Button
-              type="button"
-              size="sm"
-              variant="secondary"
-              disabled={creatingCustom}
-              onClick={() => {
-                setSelection(null);
-                setError(null);
-              }}
-            >
-              {t('common.cancel')}
-            </Button>
-            <Button type="submit" size="sm" variant="primary" loading={creatingCustom}>
-              <Plus size={13} aria-hidden="true" />
-              <span>{t('drawer.connect.customCreate')}</span>
-            </Button>
-          </div>
-        </form>
-      </div>
-    );
-  }
-
   // ==================== Drill-Down: Custom Registered AI User Detail ====================
   if (selection?.kind === 'custom-user') {
     const user = osUserById.get(selection.userId);
@@ -523,7 +475,10 @@ export function McpSettingsSection({
             <button
               type="button"
               className="hi0-macset__back-crumb"
-              onClick={() => setSelection(null)}
+              onClick={() => {
+                cleanupUnusedEphemeralCustomUser();
+                setSelection(null);
+              }}
             >
               <ChevronLeft size={15} aria-hidden="true" />
               <span>{t('settings.mcp.backToList')}</span>
@@ -549,6 +504,7 @@ export function McpSettingsSection({
             type="button"
             className="hi0-macset__back-crumb"
             onClick={() => {
+              cleanupUnusedEphemeralCustomUser();
               setSelection(null);
               setError(null);
             }}
@@ -563,7 +519,7 @@ export function McpSettingsSection({
         <div className="hi0-macset__group">
           <div className="hi0-ai-detail-hero">
             <AgentOrb
-              customName={user.displayName}
+              customName={user.autoNamePending ? 'AI' : user.displayName}
               customColor={user.color}
               size="lg"
               connected={isCustomConnected}
@@ -571,7 +527,9 @@ export function McpSettingsSection({
               disabled={!user.enabled}
             />
             <div className="hi0-ai-detail-hero__text">
-              <div className="hi0-ai-detail-hero__title">{user.displayName}</div>
+              <div className="hi0-ai-detail-hero__title">
+                {user.autoNamePending ? t('drawer.connect.customTitle') : user.displayName}
+              </div>
               <div className="hi0-ai-detail-hero__badges">
                 <Badge size="sm" tone={isCustomConnected ? 'success' : 'neutral'}>
                   {!user.enabled
@@ -623,7 +581,16 @@ export function McpSettingsSection({
                 </Button>
               )}
             </div>
-            <pre className="hi0-mcp-prompt-box__pre">{activeCustomPrompt}</pre>
+            <pre
+              className="hi0-mcp-prompt-box__pre"
+              onCopy={() => {
+                if (ephemeralCustomRef.current?.userId === user.id) {
+                  ephemeralCustomRef.current.copied = true;
+                }
+              }}
+            >
+              {activeCustomPrompt}
+            </pre>
           </div>
         </div>
 
@@ -865,10 +832,8 @@ export function McpSettingsSection({
               <button
                 type="button"
                 className="hi0-ai-tile hi0-ai-tile--custom"
-                onClick={() => {
-                  setError(null);
-                  setSelection({ kind: 'new-custom' });
-                }}
+                disabled={creatingCustom}
+                onClick={() => void handleAddCustomUser()}
               >
                 <span className="hi0-ai-orb hi0-ai-orb--md hi0-ai-orb--add" aria-hidden="true">
                   <Plus size={22} strokeWidth={1.9} />

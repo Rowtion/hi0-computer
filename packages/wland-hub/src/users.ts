@@ -24,6 +24,7 @@ export interface OsUser {
   permissions: OsUserPermissions;
   token: string;
   tokenPreview: string;
+  autoNamePending?: boolean;
   createdAt: number;
   lastSeenAt: number | null;
   actionCount: number;
@@ -38,6 +39,7 @@ export interface CreateOsUserInput {
   source?: 'mcp-host' | 'manual';
   color?: string;
   readonly?: boolean;
+  autoNamePending?: boolean;
   trustLevel?: OsUserTrustLevel | 'sandbox';
   permissions?: Partial<Omit<OsUserPermissions, 'systemAdmin'>>;
 }
@@ -280,6 +282,7 @@ export class OsUserManager {
               permissions: perms,
               token,
               tokenPreview: maskUserToken(token),
+              ...(item.autoNamePending === true ? { autoNamePending: true } : {}),
               createdAt: typeof item.createdAt === 'number' ? item.createdAt : Date.now(),
               lastSeenAt: typeof item.lastSeenAt === 'number' ? item.lastSeenAt : null,
               actionCount: typeof item.actionCount === 'number' ? item.actionCount : 0,
@@ -494,6 +497,7 @@ export class OsUserManager {
       permissions: perms,
       token,
       tokenPreview: maskUserToken(token),
+      ...(input.autoNamePending ? { autoNamePending: true } : {}),
       createdAt: Date.now(),
       lastSeenAt: null,
       actionCount: 0,
@@ -539,6 +543,48 @@ export class OsUserManager {
     return this.get(existing.id);
   }
 
+  claimAutoName(userId: string, rawClientName: string): OsUser | null {
+    const existing = this.users.get(userId);
+    if (!existing || existing.role !== 'agent' || !existing.autoNamePending) {
+      return null;
+    }
+    const cleaned = rawClientName
+      .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 48);
+    if (!cleaned) return null;
+    const lower = cleaned.toLowerCase();
+    const genericNames = new Set([
+      'mcp-http',
+      'mcp-stdio',
+      'mcp',
+      'mcp-client',
+      'client',
+      'unknown',
+      'agent',
+      'custom-agent',
+      'custom agent',
+      'new-agent',
+      'new agent',
+      'curl',
+      'fetch',
+      'http',
+      'node',
+      'python',
+      'admin',
+      'hi0',
+      'hi0-builtin',
+      'hi0-computer',
+    ]);
+    if (genericNames.has(lower)) return null;
+    existing.name = cleaned;
+    existing.displayName = cleaned;
+    delete existing.autoNamePending;
+    this.save();
+    return this.get(existing.id);
+  }
+
   update(userId: string, patch: UpdateOsUserInput): OsUser | null {
     const existing = this.users.get(userId);
     if (!existing) return null;
@@ -555,6 +601,7 @@ export class OsUserManager {
     if (nextName) {
       existing.name = nextName;
       existing.displayName = nextName;
+      delete existing.autoNamePending;
     }
     if (typeof patch.enabled === 'boolean') {
       existing.enabled = patch.enabled;

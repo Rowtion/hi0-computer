@@ -16,6 +16,7 @@ export interface McpOsUser {
   trustLevel: 'collaborator' | 'sandbox' | 'readonly';
   homeDir: string;
   tokenPreview: string;
+  autoNamePending?: boolean;
   createdAt: number;
   lastSeenAt: number | null;
   actionCount: number;
@@ -27,6 +28,7 @@ export interface CustomAgentSummary {
   color: string;
   enabled: boolean;
   connected: boolean;
+  autoNamePending?: boolean;
 }
 
 export interface McpClientsSnapshot {
@@ -88,6 +90,7 @@ function computeDerived(
       color: u.color || '#4c95f5',
       enabled: u.enabled,
       connected: Boolean(u.lastSeenAt),
+      ...(u.autoNamePending ? { autoNamePending: true } : {}),
     }));
 
   const connectedIds = new Set<string>();

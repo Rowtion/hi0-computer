@@ -3002,16 +3002,24 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (req.method === 'POST' && url.pathname === '/api/users') {
       try {
         const body = await readJsonBody(req);
+        const autoName = body.autoName === true;
         const displayName =
           typeof body.displayName === 'string' && body.displayName.trim()
             ? body.displayName.trim()
             : typeof body.name === 'string'
               ? body.name.trim()
               : '';
-        const id = typeof body.id === 'string' ? body.id.trim() : undefined;
+        let id = typeof body.id === 'string' ? body.id.trim() : undefined;
+        let autoNamePending = false;
         if (!displayName && !id) {
-          sendJson(res, 400, { ok: false, error: 'Missing displayName or id' });
-          return;
+          if (!autoName) {
+            sendJson(res, 400, { ok: false, error: 'Missing displayName or id' });
+            return;
+          }
+          do {
+            id = `agent_${randomBytes(4).toString('hex')}`;
+          } while (osUsers.get(id));
+          autoNamePending = true;
         }
         const normalizedTarget = normalizeUserIdentity(id || displayName);
         if (normalizedTarget.id === 'admin') {
@@ -3030,8 +3038,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
         const readonly = typeof body.readonly === 'boolean' ? body.readonly : undefined;
         const user = osUsers.create({
           id,
-          displayName: displayName || id || 'Agent',
+          displayName: displayName || (autoNamePending ? 'New Agent' : id || 'Agent'),
           source: 'manual',
+          ...(autoNamePending ? { autoNamePending: true } : {}),
           ...(typeof body.color === 'string' ? { color: body.color } : {}),
           ...(readonly !== undefined ? { readonly } : {}),
           ...(trustLevel ? { trustLevel } : {}),

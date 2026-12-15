@@ -1,5 +1,5 @@
-import { useMemo, useState, type FormEvent } from 'react';
-import { Bot, Check, ChevronLeft, Copy, LoaderCircle, Plus, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Bot, Check, ChevronLeft, Copy, LoaderCircle, Plus, RotateCw, X } from 'lucide-react';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
@@ -7,6 +7,7 @@ import {
   applyMcpClientsPayload,
   useMcpClientsLease,
   type CustomAgentSummary,
+  type McpOsUser,
 } from '../stores/mcp-clients-store';
 import {
   BUILTIN_AGENT_META,
@@ -14,10 +15,7 @@ import {
   type BuiltinClientId,
   type HostMcpClientStatus,
 } from '../onboarding/ai-agents';
-import {
-  buildCustomAgentConnectPrompt,
-  pickDefaultCustomAgentName,
-} from '../onboarding/custom-agent-prompt';
+import { buildCustomAgentConnectPrompt } from '../onboarding/custom-agent-prompt';
 
 export type IslandCustomAgentUser = CustomAgentSummary;
 
@@ -48,12 +46,12 @@ export function DynamicIslandConnectView({
   const [hintTone, setHintTone] = useState<'idle' | 'ok' | 'error'>('idle');
   const [focusedClientId, setFocusedClientId] = useState<BuiltinClientId | null>(null);
 
-  const [customName, setCustomName] = useState('');
   const [creatingCustom, setCreatingCustom] = useState(false);
   const [customToken, setCustomToken] = useState<string | null>(null);
   const [activeCustomUserId, setActiveCustomUserId] = useState<string | null>(null);
   const [copiedJson, setCopiedJson] = useState(false);
   const [customError, setCustomError] = useState<string | null>(null);
+  const ephemeralCustomRef = useRef<{ userId: string; copied: boolean } | null>(null);
 
   // Share ONE store across the app: fast-poll ONLY while waiting on custom handshake.
   const store = useMcpClientsLease(true, subView === 'custom' && Boolean(activeCustomUserId));
@@ -123,71 +121,106 @@ export function DynamicIslandConnectView({
     }
   }
 
-  async function handleCreateCustom(ev: FormEvent) {
-    ev.preventDefault();
-    if (creatingCustom) return;
-    setCreatingCustom(true);
-    setCustomError(null);
-    try {
-      if (activeCustomUserId) {
-        const rotateRes = await hubFetch(
-          `/api/users/${encodeURIComponent(activeCustomUserId)}/rotate-token`,
-          { method: 'POST' },
-        );
-        const rotateData = (await rotateRes.json().catch(() => ({ ok: false }))) as {
-          ok?: boolean;
-          token?: string;
-          error?: string;
-        };
-        if (!rotateRes.ok || !rotateData.ok || !rotateData.token) {
-          setCustomError(rotateData.error || t('drawer.connect.error'));
-          return;
-        }
-        setCustomToken(rotateData.token);
-        onAgentChanged?.();
-        return;
-      }
+  const localCustomUsersRef = useRef(localCustomUsers);
+  localCustomUsersRef.current = localCustomUsers;
 
-      const targetName =
-        customName.trim() ||
-        pickDefaultCustomAgentName(localCustomUsers.map((u) => u.displayName));
+  function cleanupUnusedEphemeralSlot() {
+    const eph = ephemeralCustomRef.current;
+    ephemeralCustomRef.current = null;
+    if (!eph || eph.copied) return;
+    const match = localCustomUsersRef.current.find((u) => u.id === eph.userId);
+    if (match?.connected) return;
+    void hubFetch(`/api/users/${encodeURIComponent(eph.userId)}`, { method: 'DELETE' })
+      .then((res) => res.json().catch(() => null))
+      .then((data) => {
+        if (data && typeof data === 'object' && 'users' in data) {
+          applyMcpClientsPayload(data as { users?: McpOsUser[] });
+          onAgentChanged?.();
+        }
+      })
+      .catch(() => null);
+  }
+
+  useEffect(() => {
+    return () => {
+      cleanupUnusedEphemeralSlot();
+    };
+  }, []);
+
+  async function openNewCustomAgent() {
+    if (creatingCustom) return;
+    cleanupUnusedEphemeralSlot();
+    setSubView('custom');
+    setCustomError(null);
+    setActiveCustomUserId(null);
+    setCustomToken(null);
+    setCopiedJson(false);
+    setCreatingCustom(true);
+    try {
       const res = await hubFetch('/api/users', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ displayName: targetName }),
+        body: JSON.stringify({ autoName: true }),
       });
       const data = (await res.json().catch(() => ({ ok: false }))) as {
         ok?: boolean;
         user?: { id: string; displayName: string; color: string; enabled: boolean; lastSeenAt?: number | null };
         token?: string;
+        users?: McpOsUser[];
         error?: string;
       };
-      if (!res.ok || !data.ok || !data.user) {
+      if (!res.ok || !data.ok || !data.user || !data.token) {
         setCustomError(data.error || t('drawer.connect.error'));
         return;
       }
-      const created = data.user;
-      let resolvedToken = typeof data.token === 'string' && data.token ? data.token : '';
-      if (!resolvedToken) {
-        const rotateRes = await hubFetch(
-          `/api/users/${encodeURIComponent(created.id)}/rotate-token`,
-          { method: 'POST' },
-        );
-        const rotateData = (await rotateRes.json().catch(() => ({ ok: false }))) as {
-          ok?: boolean;
-          token?: string;
-          error?: string;
-        };
-        if (!rotateRes.ok || !rotateData.ok || !rotateData.token) {
-          setCustomError(rotateData.error || t('drawer.connect.error'));
-          return;
-        }
-        resolvedToken = rotateData.token;
+      if (Array.isArray(data.users)) {
+        applyMcpClientsPayload({ users: data.users });
       }
+      ephemeralCustomRef.current = { userId: data.user.id, copied: false };
+      setCustomToken(data.token);
+      setActiveCustomUserId(data.user.id);
+      onAgentChanged?.();
+    } catch {
+      setCustomError(t('drawer.connect.error'));
+    } finally {
+      setCreatingCustom(false);
+    }
+  }
 
-      setCustomToken(resolvedToken);
-      setActiveCustomUserId(created.id);
-      setCustomName('');
+  async function handleRegenerateCustomToken(userId: string) {
+    if (creatingCustom) return;
+    setCreatingCustom(true);
+    setCustomError(null);
+    try {
+      const rotateRes = await hubFetch(
+        `/api/users/${encodeURIComponent(userId)}/rotate-token`,
+        { method: 'POST' },
+      );
+      const rotateData = (await rotateRes.json().catch(() => ({ ok: false }))) as {
+        ok?: boolean;
+        token?: string;
+        users?: McpOsUser[];
+        error?: string;
+      };
+      if (!rotateRes.ok || !rotateData.ok || !rotateData.token) {
+        setCustomError(rotateData.error || t('drawer.connect.error'));
+        return;
+      }
+      if (Array.isArray(rotateData.users)) {
+        applyMcpClientsPayload({ users: rotateData.users });
+      }
+      setCustomToken(rotateData.token);
+      const nextPrompt = buildCustomAgentConnectPrompt({
+        token: rotateData.token,
+        includeToken: true,
+        locale,
+      });
+      void navigator.clipboard?.writeText(nextPrompt).catch(() => null);
+      if (ephemeralCustomRef.current?.userId === userId) {
+        ephemeralCustomRef.current.copied = true;
+      }
+      setCopiedJson(true);
+      window.setTimeout(() => setCopiedJson(false), 1600);
       onAgentChanged?.();
     } catch {
       setCustomError(t('drawer.connect.error'));
@@ -207,6 +240,9 @@ export function DynamicIslandConnectView({
 
   function handleCopySnippet() {
     if (!customSnippet) return;
+    if (ephemeralCustomRef.current && ephemeralCustomRef.current.userId === activeCustomUserId) {
+      ephemeralCustomRef.current.copied = true;
+    }
     void navigator.clipboard?.writeText(customSnippet).catch(() => null);
     setCopiedJson(true);
     window.setTimeout(() => setCopiedJson(false), 1600);
@@ -217,6 +253,10 @@ export function DynamicIslandConnectView({
       ? localCustomUsers.find((u) => u.id === activeCustomUserId) ?? null
       : null;
     const customHandshakeConnected = Boolean(activeCustomUser?.connected);
+    const customHeading =
+      activeCustomUser && !activeCustomUser.autoNamePending
+        ? activeCustomUser.displayName
+        : t('drawer.connect.customTitle');
 
     return (
       <div className="hi0-di-custom">
@@ -225,6 +265,7 @@ export function DynamicIslandConnectView({
             type="button"
             className="hi0-di-connect__back"
             onClick={() => {
+              cleanupUnusedEphemeralSlot();
               setSubView('grid');
               setCustomError(null);
               setActiveCustomUserId(null);
@@ -238,38 +279,16 @@ export function DynamicIslandConnectView({
             type="button"
             className="hi0-di-micro-btn"
             aria-label={t('common.close')}
-            onClick={onClose}
+            onClick={() => {
+              cleanupUnusedEphemeralSlot();
+              onClose();
+            }}
           >
             <X size={12.5} aria-hidden="true" />
           </button>
         </div>
 
-        <h3 className="hi0-di-custom__title">{t('drawer.connect.customTitle')}</h3>
-
-        <form className="hi0-di-custom__form" onSubmit={(ev) => void handleCreateCustom(ev)}>
-          <label className="hi0-sr-only" htmlFor="hi0-di-custom-agent-name">
-            {t('drawer.connect.customPlaceholder')}
-          </label>
-          <input
-            id="hi0-di-custom-agent-name"
-            type="text"
-            className="hi0-di-custom__input"
-            aria-label={t('drawer.connect.customPlaceholder')}
-            placeholder={t('drawer.connect.customPlaceholder')}
-            value={customName}
-            disabled={creatingCustom || Boolean(activeCustomUserId)}
-            autoFocus={!activeCustomUserId}
-            onChange={(ev) => setCustomName(ev.target.value)}
-          />
-          <button type="submit" className="hi0-di-connect__done" disabled={creatingCustom}>
-            {creatingCustom ? <LoaderCircle size={13} className="hi0-di-spin-icon" /> : null}
-            <span>
-              {activeCustomUserId
-                ? t('drawer.connect.customRegenerate')
-                : t('drawer.connect.customCreate')}
-            </span>
-          </button>
-        </form>
+        <h3 className="hi0-di-custom__title">{customHeading}</h3>
 
         {customError ? (
           <p className="hi0-di-connect__hint" data-tone="error">
@@ -296,27 +315,71 @@ export function DynamicIslandConnectView({
                   </>
                 )}
               </span>
-              <button
-                type="button"
-                className="hi0-di-custom__copy"
-                onClick={handleCopySnippet}
-              >
-                {copiedJson ? (
-                  <Check size={11} aria-hidden="true" />
-                ) : (
-                  <Copy size={11} aria-hidden="true" />
-                )}
-                <span>{copiedJson ? t('common.copied') : t('drawer.connect.customCopyJson')}</span>
-              </button>
+              {customToken ? (
+                <button
+                  type="button"
+                  className="hi0-di-custom__copy"
+                  onClick={handleCopySnippet}
+                >
+                  {copiedJson ? (
+                    <Check size={11} aria-hidden="true" />
+                  ) : (
+                    <Copy size={11} aria-hidden="true" />
+                  )}
+                  <span>{copiedJson ? t('common.copied') : t('drawer.connect.customCopyJson')}</span>
+                </button>
+              ) : activeCustomUserId ? (
+                <button
+                  type="button"
+                  className="hi0-di-custom__copy"
+                  disabled={creatingCustom}
+                  onClick={() => void handleRegenerateCustomToken(activeCustomUserId)}
+                >
+                  {creatingCustom ? (
+                    <LoaderCircle size={11} className="hi0-di-spin-icon" aria-hidden="true" />
+                  ) : (
+                    <RotateCw size={11} aria-hidden="true" />
+                  )}
+                  <span>{t('drawer.connect.customRegenerate')}</span>
+                </button>
+              ) : null}
             </div>
-            <pre className="hi0-di-custom__prompt">{customSnippet}</pre>
+            <pre
+              className="hi0-di-custom__prompt"
+              onCopy={() => {
+                if (
+                  ephemeralCustomRef.current &&
+                  ephemeralCustomRef.current.userId === activeCustomUserId
+                ) {
+                  ephemeralCustomRef.current.copied = true;
+                }
+              }}
+            >
+              {customSnippet}
+            </pre>
+          </div>
+        ) : creatingCustom ? (
+          <div className="hi0-di-custom__code">
+            <div className="hi0-di-custom__code-head">
+              <span className="hi0-di-custom__status">
+                <LoaderCircle size={11} className="hi0-di-spin-icon" aria-hidden="true" />
+                <span>{t('settings.mcp.status.awaitingHandshake')}</span>
+              </span>
+            </div>
           </div>
         ) : null}
 
         {connectedCount > 0 ? (
           <div className="hi0-di-connect__foot">
             <span />
-            <button type="button" className="hi0-di-connect__done" onClick={onClose}>
+            <button
+              type="button"
+              className="hi0-di-connect__done"
+              onClick={() => {
+                cleanupUnusedEphemeralSlot();
+                onClose();
+              }}
+            >
               {t('drawer.connect.done')}
             </button>
           </div>
@@ -436,7 +499,7 @@ export function DynamicIslandConnectView({
                 className="hi0-di-orb-item"
                 data-connected={isConnected}
                 onClick={() => {
-                  setCustomName(u.displayName);
+                  cleanupUnusedEphemeralSlot();
                   setCustomToken(null);
                   setCustomError(null);
                   setActiveCustomUserId(u.id);
@@ -462,13 +525,8 @@ export function DynamicIslandConnectView({
           <button
             type="button"
             className="hi0-di-orb-item"
-            onClick={() => {
-              setCustomName('');
-              setCustomToken(null);
-              setCustomError(null);
-              setActiveCustomUserId(null);
-              setSubView('custom');
-            }}
+            disabled={creatingCustom}
+            onClick={() => void openNewCustomAgent()}
           >
             <span className="hi0-di-orb-circle hi0-di-orb--add" aria-hidden="true">
               <Plus size={19} strokeWidth={2} />

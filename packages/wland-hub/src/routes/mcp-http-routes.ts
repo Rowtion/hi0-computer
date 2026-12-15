@@ -93,6 +93,7 @@ export interface McpHttpRouteDeps {
     'resolveByToken' | 'resolveExisting' | 'touch' | 'get'
   > & {
     checkToolAccess?: OsUserManager['checkToolAccess'];
+    claimAutoName?: OsUserManager['claimAutoName'];
   };
   sessionTracker: Pick<ActivitySessionTracker, 'endSessionBucket'>;
   arbiter: Pick<InputArbiter, 'getSnapshot'>;
@@ -324,7 +325,12 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
       });
       return true;
     }
-    deps.osUsers.touch(auth.user.id, false);
+    const claimedRestUser =
+      auth.user.autoNamePending && (headerClient || bodyClient)
+        ? deps.osUsers.claimAutoName?.(auth.user.id, headerClient || bodyClient)
+        : null;
+    const effectiveRestUser = claimedRestUser ?? auth.user;
+    deps.osUsers.touch(effectiveRestUser.id, false);
 
     const sessionHeader =
       typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
@@ -333,13 +339,13 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         ? req.headers['x-hi0-session-id'].trim()
         : '';
     const hostProfile = parseHeaderMcpAppProfile(req.headers['x-hi0-mcp-apps']);
-    const clientName = headerClient || bodyClient || auth.user.id;
-    const sessionKey = sessionHeader || auth.user.id;
+    const clientName = headerClient || bodyClient || effectiveRestUser.id;
+    const sessionKey = sessionHeader || effectiveRestUser.id;
 
     const dispatched = await dispatchMcpTool({
       toolName,
       args,
-      authenticatedUser: auth.user,
+      authenticatedUser: effectiveRestUser,
       bearerToken: auth.bearerToken,
       trustedInternalAdmin: auth.trustedInternalAdmin,
       clientName,
@@ -460,7 +466,12 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
           });
           return true;
         }
-        const resolvedUser = auth.user;
+        const selfReportedName =
+          (typeof info?.name === 'string' && info.name.trim()) || explicitClient || '';
+        const resolvedUser =
+          (auth.user.autoNamePending && selfReportedName
+            ? deps.osUsers.claimAutoName?.(auth.user.id, selfReportedName)
+            : null) ?? auth.user;
         deps.osUsers.touch(resolvedUser.id, false);
         sessionId = sessionId || randomUUID();
         const clientName =
@@ -549,7 +560,10 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         });
         return true;
       }
-      const authenticatedUser = auth.user;
+      const authenticatedUser =
+        (auth.user.autoNamePending && explicitClient
+          ? deps.osUsers.claimAutoName?.(auth.user.id, explicitClient)
+          : null) ?? auth.user;
       deps.osUsers.touch(authenticatedUser.id, false);
 
       if (method === 'tools/list') {

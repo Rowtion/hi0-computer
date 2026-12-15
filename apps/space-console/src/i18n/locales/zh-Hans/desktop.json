@@ -178,8 +178,6 @@
   "drawer.connect.customOrb": "自定义 Agent",
   "drawer.connect.customBack": "返回客户端列表",
   "drawer.connect.customTitle": "连接自定义 Agent",
-  "drawer.connect.customPlaceholder": "Agent 名称（选填，如 OpenHands）",
-  "drawer.connect.customCreate": "生成并复制指令",
   "drawer.connect.customRegenerate": "轮换令牌并复制指令",
   "drawer.connect.customCopyJson": "复制指令",
   "drawer.connect.done": "完成",

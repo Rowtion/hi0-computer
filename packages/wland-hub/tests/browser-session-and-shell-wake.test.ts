@@ -414,6 +414,84 @@ test('Hub E2E: /api/browser/clear-data enforces host session (403 for viewerToke
     } finally {
       embeddedWs.close();
     }
+
+    // 6. Custom agent auto-naming on MCP handshake: POST /api/users { autoName: true } -> initialize claims name once
+    const autoUserRes = await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Hi0-Session-Token': hub.sessionToken,
+      },
+      body: JSON.stringify({ autoName: true }),
+    });
+    assert.equal(autoUserRes.status, 200);
+    const autoUserBody = (await autoUserRes.json()) as {
+      ok: boolean;
+      token: string;
+      user: { id: string; displayName: string; autoNamePending?: boolean };
+    };
+    assert.equal(autoUserBody.ok, true);
+    assert.equal(autoUserBody.user.autoNamePending, true);
+    assert.ok(autoUserBody.token.startsWith('hi0_u_'));
+
+    // Generic clientInfo name is ignored so autoNamePending stays true
+    const genericInit = await fetch(`${hub.url}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${autoUserBody.token}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { clientInfo: { name: 'mcp-http' } },
+      }),
+    });
+    assert.equal(genericInit.status, 200);
+
+    // Real self-reported name ("OpenHands") claims the displayName and clears autoNamePending
+    const realInit = await fetch(`${hub.url}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${autoUserBody.token}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'initialize',
+        params: { clientInfo: { name: 'OpenHands' } },
+      }),
+    });
+    assert.equal(realInit.status, 200);
+
+    // Subsequent handshake with a different name must NOT overwrite the claimed name
+    const laterInit = await fetch(`${hub.url}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${autoUserBody.token}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'initialize',
+        params: { clientInfo: { name: 'OtherAgent' } },
+      }),
+    });
+    assert.equal(laterInit.status, 200);
+
+    const listUsersRes = await fetch(`${hub.url}/api/users`, {
+      headers: { 'X-Hi0-Session-Token': hub.sessionToken },
+    });
+    const listUsersBody = (await listUsersRes.json()) as {
+      users: Array<{ id: string; displayName: string; autoNamePending?: boolean }>;
+    };
+    const claimed = listUsersBody.users.find((u) => u.id === autoUserBody.user.id);
+    assert.ok(claimed);
+    assert.equal(claimed.displayName, 'OpenHands');
+    assert.equal(claimed.autoNamePending, undefined);
   } finally {
     await hub.close();
     rmSync(root, { recursive: true, force: true });
