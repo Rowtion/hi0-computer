@@ -199,6 +199,8 @@ const VALID_BUILTIN_WALLPAPER_IDS = new Set([
   'forest-veil',
   'paper-morning',
   'glacier-silk',
+  'solid-light',
+  'solid-dark',
 ]);
 
 function normalizeSharedWallpaperPhoto(raw: unknown): SharedWallpaperPhoto | null {

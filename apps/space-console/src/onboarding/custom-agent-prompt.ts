@@ -10,35 +10,6 @@ export function resolveMcpEndpoint(origin?: string): string {
 }
 
 /**
- * Builds standard Streamable HTTP MCP JSON config for any MCP-compatible client.
- * Never embeds a raw bearer token unless `includeToken: true` is explicitly toggled by the user.
- */
-export function buildStandardMcpConfigJson(options?: {
-  origin?: string;
-  token?: string | null;
-  includeToken?: boolean;
-}): string {
-  const endpoint = resolveMcpEndpoint(options?.origin);
-  const bearerValue =
-    options?.includeToken && options?.token ? options.token : MCP_TOKEN_PLACEHOLDER;
-  return JSON.stringify(
-    {
-      mcpServers: {
-        hi0: {
-          type: 'http',
-          url: endpoint,
-          headers: {
-            Authorization: `Bearer ${bearerValue}`,
-          },
-        },
-      },
-    },
-    null,
-    2,
-  );
-}
-
-/**
  * Builds an instruction snippet for connecting a custom/other AI client.
  * Security: omits raw bearer tokens by default (uses `<YOUR_HI0_TOKEN>`) unless
  * `includeToken: true` is explicitly selected by the user.

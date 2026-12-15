@@ -204,5 +204,13 @@
   "security.handoff.externalReadyBodyNamed": "Reply “done” in {{name}} so it can continue.",
   "security.handoff.externalReadyBody": "Tell your AI “done” in chat so it can continue.",
   "wallpaper.preset.solid-light": "Cloud Paper",
-  "wallpaper.preset.solid-dark": "Abyss Slate"
+  "wallpaper.preset.solid-dark": "Abyss Slate",
+  "wallpaper.error.offlineCached": "Offline — using a cached wallpaper",
+  "wallpaper.error.offlineBuiltin": "Offline — switched to a built-in wallpaper",
+  "wallpaper.error.galleryUnavailable": "Online gallery unavailable. Try a built-in wallpaper or upload your own.",
+  "wallpaper.error.galleryFallbackCached": "Online gallery unavailable — switched to a cached wallpaper",
+  "wallpaper.error.photoLoadFailed": "Couldn’t load this photo. Try again or pick a built-in wallpaper.",
+  "wallpaper.error.photoOfflineUncached": "You’re offline and this photo isn’t cached yet.",
+  "wallpaper.error.offlineMore": "You’re offline — can’t load more online wallpapers.",
+  "wallpaper.error.galleryUnavailableMore": "Online gallery unavailable. You can still use built-in or cached wallpapers."
 }

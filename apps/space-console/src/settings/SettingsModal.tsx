@@ -12,15 +12,13 @@ import {
   PlugZap,
   RefreshCw,
   RotateCcw,
-  Search,
   Settings,
-  ShieldCheck,
   Sun,
   SunMoon,
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { Badge, Button } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
@@ -118,50 +116,6 @@ const ROUTE_TITLE_KEYS: Record<SettingsRouteId, MessageKey> = {
   resources: 'settings.cat.resources',
 };
 
-const SEARCH_INDEX: Array<{
-  route: SettingsRouteId;
-  titleKey: MessageKey;
-  subtitleKey: MessageKey;
-  keywordsKey: MessageKey;
-}> = [
-  {
-    route: 'general/about',
-    titleKey: 'settings.route.generalAbout',
-    subtitleKey: 'settings.route.general',
-    keywordsKey: 'settings.search.about.keywords',
-  },
-  {
-    route: 'general/licenses',
-    titleKey: 'settings.route.generalLicenses',
-    subtitleKey: 'settings.route.generalAbout',
-    keywordsKey: 'settings.search.licenses.keywords',
-  },
-  {
-    route: 'general/language',
-    titleKey: 'settings.route.generalLanguage',
-    subtitleKey: 'settings.route.general',
-    keywordsKey: 'settings.search.language.keywords',
-  },
-  {
-    route: 'appearance',
-    titleKey: 'settings.route.appearance',
-    subtitleKey: 'settings.search.appearance.subtitle',
-    keywordsKey: 'settings.search.appearance.keywords',
-  },
-  {
-    route: 'mcp',
-    titleKey: 'settings.cat.mcp',
-    subtitleKey: 'settings.mcp.registeredSection',
-    keywordsKey: 'settings.search.mcp.keywords',
-  },
-  {
-    route: 'resources',
-    titleKey: 'settings.cat.resources',
-    subtitleKey: 'settings.network.section',
-    keywordsKey: 'settings.search.resources.keywords',
-  },
-];
-
 function categoryOfRoute(route: SettingsRouteId): SettingsCategoryId {
   return route.split('/')[0] as SettingsCategoryId;
 }
@@ -181,8 +135,6 @@ export interface SettingsModalProps {
   resetting: boolean;
   onResetVm: () => void;
   workspaceDir?: string;
-  firewallActive?: boolean;
-  blockedCidrs?: readonly string[];
   vmResources?: RuntimeResourcesInfo | null;
   vmGpu?: RuntimeGpuInfo | null;
   onAgentChanged?: () => void;
@@ -208,8 +160,6 @@ export function SettingsModal({
   resetting,
   onResetVm,
   workspaceDir = '',
-  firewallActive = false,
-  blockedCidrs = [],
   vmResources = null,
   vmGpu = null,
   onAgentChanged,
@@ -221,7 +171,6 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const { t, locale, setLocale, locales } = useI18n();
   const [route, setRoute] = useState<SettingsRouteId>('general');
-  const [search, setSearch] = useState('');
   const [savingLang, setSavingLang] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [clearBrowserConfirmOpen, setClearBrowserConfirmOpen] = useState(false);
@@ -236,7 +185,6 @@ export function SettingsModal({
   useEffect(() => {
     if (!requestedRoute) return;
     setRoute(requestedRoute.route);
-    setSearch('');
   }, [requestedRoute]);
 
   useEffect(() => {
@@ -341,22 +289,6 @@ export function SettingsModal({
     setRoute(next);
   }, []);
 
-  const searchHits = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return [];
-    return SEARCH_INDEX.map((item) => ({
-      route: item.route,
-      title: t(item.titleKey),
-      subtitle: t(item.subtitleKey),
-      keywords: t(item.keywordsKey),
-    })).filter(
-      (item) =>
-        item.title.toLowerCase().includes(q) ||
-        item.subtitle.toLowerCase().includes(q) ||
-        item.keywords.toLowerCase().includes(q),
-    );
-  }, [search, t]);
-
   const effectiveThemePref: ThemePreference = themePreference ?? theme;
   const applyThemePref = (next: ThemePreference) => {
     if (onThemePreferenceChange) {
@@ -423,82 +355,34 @@ export function SettingsModal({
         <div className="hi0-macset">
           {/* Left macOS Sidebar */}
           <aside className="hi0-macset__sidebar" aria-label={t('settings.sidebarAria')}>
-            <div className="hi0-macset__search-wrap">
-              <Search size={13} className="hi0-macset__search-icon" aria-hidden="true" />
-              <input
-                type="search"
-                className="hi0-macset__search"
-                placeholder={t('settings.searchPlaceholder')}
-                aria-label={t('settings.searchAria')}
-                value={search}
-                onChange={(ev) => setSearch(ev.target.value)}
-              />
-              {search ? (
-                <button
-                  type="button"
-                  className="hi0-macset__search-clear"
-                  aria-label={t('settings.clearSearchAria')}
-                  onClick={() => setSearch('')}
-                >
-                  <X size={11} aria-hidden="true" />
-                </button>
-              ) : null}
-            </div>
-
-            {search.trim() ? (
-              <nav className="hi0-macset__nav" aria-label={t('settings.searchResultsAria')}>
-                {searchHits.length > 0 ? (
-                  searchHits.map((hit) => (
-                    <button
-                      key={hit.route}
-                      type="button"
-                      className="hi0-macset__nav-item"
-                      data-active={currentRoute === hit.route}
-                      onClick={() => {
-                        navigate(hit.route);
-                        setSearch('');
-                      }}
-                    >
-                      <span className="hi0-macset__row-text">
-                        <span className="hi0-macset__row-title">{hit.title}</span>
-                        <span className="hi0-macset__row-sub">{hit.subtitle}</span>
+            <nav className="hi0-macset__nav" aria-label={t('settings.categoriesAria')}>
+              {CATEGORIES.map((cat) => {
+                const selected = activeCategory === cat.id;
+                const showUpdateBadge =
+                  cat.id === 'general' &&
+                  Boolean(updateInfo?.ok && updateInfo.updateAvailable && updateInfo.latestVersion);
+                return (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    className="hi0-macset__nav-item"
+                    data-active={selected}
+                    aria-current={selected ? 'page' : undefined}
+                    onClick={() => navigate(cat.id)}
+                  >
+                    <span className={`hi0-macset__cat-icon hi0-macset__cat-icon--${cat.tint}`}>
+                      {cat.icon}
+                    </span>
+                    <span>{t(cat.labelKey)}</span>
+                    {showUpdateBadge ? (
+                      <span className="hi0-macset__nav-badge hi0-macset__nav-badge--alert" aria-hidden="true">
+                        1
                       </span>
-                    </button>
-                  ))
-                ) : (
-                  <div className="hi0-macset__empty">{t('settings.noSearchResults')}</div>
-                )}
-              </nav>
-            ) : (
-              <nav className="hi0-macset__nav" aria-label={t('settings.categoriesAria')}>
-                {CATEGORIES.map((cat) => {
-                  const selected = activeCategory === cat.id;
-                  const showUpdateBadge =
-                    cat.id === 'general' &&
-                    Boolean(updateInfo?.ok && updateInfo.updateAvailable && updateInfo.latestVersion);
-                  return (
-                    <button
-                      key={cat.id}
-                      type="button"
-                      className="hi0-macset__nav-item"
-                      data-active={selected}
-                      aria-current={selected ? 'page' : undefined}
-                      onClick={() => navigate(cat.id)}
-                    >
-                      <span className={`hi0-macset__cat-icon hi0-macset__cat-icon--${cat.tint}`}>
-                        {cat.icon}
-                      </span>
-                      <span>{t(cat.labelKey)}</span>
-                      {showUpdateBadge ? (
-                        <span className="hi0-macset__nav-badge hi0-macset__nav-badge--alert" aria-hidden="true">
-                          1
-                        </span>
-                      ) : null}
-                    </button>
-                  );
-                })}
-              </nav>
-            )}
+                    ) : null}
+                  </button>
+                );
+              })}
+            </nav>
           </aside>
 
           {/* Right Content Pane */}
@@ -721,26 +605,20 @@ export function SettingsModal({
                       </button>
                     </div>
 
-                    <div className="hi0-macset__group">
-                      {workspaceDir ? (
+                    {workspaceDir ? (
+                      <div className="hi0-macset__group">
                         <div className="hi0-macset__row">
-                          <span className="hi0-macset__row-left" style={{ minWidth: 0 }}>
+                          <span className="hi0-macset__row-left" style={{ flex: 1, minWidth: 0 }}>
                             <span className="hi0-macset__cat-icon hi0-macset__cat-icon--blue">
                               <FolderOpen size={13} aria-hidden="true" />
                             </span>
-                            <span className="hi0-macset__row-text" style={{ minWidth: 0 }}>
+                            <span className="hi0-macset__row-text" style={{ flex: 1, minWidth: 0 }}>
                               <span className="hi0-macset__row-title">
                                 {t('settings.general.workspaceFolder')}
                               </span>
                               <span
-                                className="hi0-macset__row-sub hi0-macset__mono"
+                                className="hi0-macset__row-sub hi0-macset__mono hi0-macset__workspace-path"
                                 title={workspaceDir}
-                                style={{
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                  whiteSpace: 'nowrap',
-                                  maxWidth: 220,
-                                }}
                               >
                                 {workspaceDir}
                               </span>
@@ -761,30 +639,8 @@ export function SettingsModal({
                             ) : null}
                           </span>
                         </div>
-                      ) : null}
-
-                      <div className="hi0-macset__row">
-                        <span className="hi0-macset__row-left">
-                          <span className="hi0-macset__cat-icon hi0-macset__cat-icon--green">
-                            <ShieldCheck size={13} aria-hidden="true" />
-                          </span>
-                          <span className="hi0-macset__row-title">
-                            {t('settings.security.outboundFirewall')}
-                          </span>
-                        </span>
-                        <span className="hi0-macset__row-right">
-                          <Badge size="sm" tone={firewallActive ? 'success' : 'neutral'}>
-                            {firewallActive
-                              ? blockedCidrs.length > 0
-                                ? t('settings.security.firewallEnabledCidrs', {
-                                    count: blockedCidrs.length,
-                                  })
-                                : t('settings.security.firewallEnabled')
-                              : t('settings.security.firewallDisabled')}
-                          </Badge>
-                        </span>
                       </div>
-                    </div>
+                    ) : null}
 
                     <div className="hi0-macset__group">
                       <div className="hi0-macset__row">
@@ -793,7 +649,7 @@ export function SettingsModal({
                         </span>
                         <Button
                           size="sm"
-                          variant="secondary"
+                          variant={browserClearStatus === 'done' ? 'secondary' : 'danger'}
                           disabled={clearingBrowserData || resetting}
                           onClick={() => {
                             setBrowserClearStatus('idle');
@@ -1085,10 +941,28 @@ export function SettingsModal({
                                   className={`hi0-macset__theme-preview hi0-macset__theme-preview--${opt.value}`}
                                   aria-hidden="true"
                                 >
-                                  <span className="hi0-macset__theme-win">
-                                    <span className="hi0-macset__theme-dots" />
-                                    <span className="hi0-macset__theme-lines" />
-                                  </span>
+                                  {opt.value === 'system' ? (
+                                    <>
+                                      <span className="hi0-macset__theme-half hi0-macset__theme-half--light">
+                                        <span className="hi0-macset__theme-win hi0-macset__theme-win--light">
+                                          <span className="hi0-macset__theme-dots" />
+                                          <span className="hi0-macset__theme-lines" />
+                                        </span>
+                                      </span>
+                                      <span className="hi0-macset__theme-half hi0-macset__theme-half--dark">
+                                        <span className="hi0-macset__theme-win hi0-macset__theme-win--dark">
+                                          <span className="hi0-macset__theme-dots" />
+                                          <span className="hi0-macset__theme-lines" />
+                                        </span>
+                                      </span>
+                                      <span className="hi0-macset__theme-seam" />
+                                    </>
+                                  ) : (
+                                    <span className="hi0-macset__theme-win">
+                                      <span className="hi0-macset__theme-dots" />
+                                      <span className="hi0-macset__theme-lines" />
+                                    </span>
+                                  )}
                                   <span className="hi0-macset__theme-glyph">{opt.icon}</span>
                                 </span>
                                 <span className="hi0-macset__theme-label">
@@ -1107,6 +981,7 @@ export function SettingsModal({
                     </div>
 
                     <WallpaperSettingsSection
+                      active={open && currentRoute === 'appearance'}
                       customWallpaperUrl={customWallpaperUrl}
                       uploadingWallpaper={uploadingWallpaper}
                       onUploadWallpaper={onUploadWallpaper}

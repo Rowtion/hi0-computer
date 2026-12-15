@@ -27,7 +27,6 @@ import {
 } from '../onboarding/ai-agents';
 import {
   buildCustomAgentConnectPrompt,
-  buildStandardMcpConfigJson,
 } from '../onboarding/custom-agent-prompt';
 import './mcp-flow.css';
 
@@ -111,7 +110,6 @@ export function McpSettingsSection({
   );
   const [copiedTokenUser, setCopiedTokenUser] = useState<string | null>(null);
   const [copiedPromptUser, setCopiedPromptUser] = useState<string | null>(null);
-  const [copiedStandardConfig, setCopiedStandardConfig] = useState(false);
 
   const [creatingCustom, setCreatingCustom] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -392,8 +390,6 @@ export function McpSettingsSection({
     return { registeredBuiltins: reg, availableBuiltins: avail };
   }, [hostClients, osUserById]);
 
-  const standardMcpJson = useMemo(() => buildStandardMcpConfigJson(), []);
-
   function renderUserAccessCard(user: McpOsUser, allowDelete: boolean) {
     const busy = busyUserId === user.id;
     const revealed = revealedToken?.userId === user.id ? revealedToken.token : null;
@@ -541,11 +537,6 @@ export function McpSettingsSection({
                       ? t('settings.mcp.status.connected')
                       : t('settings.mcp.status.awaitingHandshake')}
                 </Badge>
-                {user.actionCount > 0 ? (
-                  <Badge size="sm" tone="neutral">
-                    {t('settings.mcp.actionCount', { count: user.actionCount })}
-                  </Badge>
-                ) : null}
               </div>
             </div>
           </div>
@@ -664,11 +655,6 @@ export function McpSettingsSection({
                       ? t('settings.mcp.status.notConnected')
                       : t('settings.mcp.status.notInstalled')}
                 </Badge>
-                {isConnected && user && user.actionCount > 0 ? (
-                  <Badge size="sm" tone="neutral">
-                    {t('settings.mcp.actionCount', { count: user.actionCount })}
-                  </Badge>
-                ) : null}
               </div>
             </div>
             {client ? (
@@ -850,45 +836,6 @@ export function McpSettingsSection({
           </div>
         </div>
       ) : null}
-
-      {/* Other Clients / Standard MCP Config Card */}
-      <div>
-        <div className="hi0-macset__section-head">
-          <span className="hi0-macset__section-label">
-            {t('settings.mcp.otherSupportedSection')}
-          </span>
-        </div>
-        <div className="hi0-macset__group">
-          <div className="hi0-mcp-prompt-box">
-            <div className="hi0-mcp-prompt-box__head">
-              <span className="hi0-mcp-prompt-box__label">
-                {t('settings.mcp.standardConfigTitle')}
-              </span>
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(standardMcpJson).catch(() => null);
-                  setCopiedStandardConfig(true);
-                  window.setTimeout(() => setCopiedStandardConfig(false), 1800);
-                }}
-              >
-                {copiedStandardConfig ? (
-                  <Check size={12} aria-hidden="true" />
-                ) : (
-                  <Copy size={12} aria-hidden="true" />
-                )}
-                <span>
-                  {copiedStandardConfig
-                    ? t('common.copied')
-                    : t('settings.mcp.copyStandardConfig')}
-                </span>
-              </Button>
-            </div>
-            <pre className="hi0-mcp-prompt-box__pre">{standardMcpJson}</pre>
-          </div>
-        </div>
-      </div>
     </div>
   );
 }

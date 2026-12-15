@@ -385,7 +385,7 @@ test('AgentActivityDrawer wires Working + Stop, single Locked takeover state (no
 
 test('DockOutputsStack binds data-open on running dot and custom agent prompts omit raw bearer tokens by default', async () => {
   const { DockOutputsStack } = await import('../src/components/DockOutputsStack');
-  const { buildCustomAgentConnectPrompt, buildStandardMcpConfigJson } = await import(
+  const { buildCustomAgentConnectPrompt } = await import(
     '../src/onboarding/custom-agent-prompt'
   );
   const dockHtml = renderToStaticMarkup(
@@ -416,13 +416,6 @@ test('DockOutputsStack binds data-open on running dot and custom agent prompts o
     includeToken: true,
   });
   assert.ok(optedInPrompt.includes(secret), 'explicit includeToken opt-in must include bearer token');
-
-  const defaultConfig = buildStandardMcpConfigJson({
-    origin: 'http://127.0.0.1:17700',
-    token: secret,
-  });
-  assert.ok(!defaultConfig.includes(secret), 'default standard MCP JSON config must not leak raw bearer token');
-  assert.ok(defaultConfig.includes('<YOUR_HI0_TOKEN>'));
 });
 
 test('MCP App live-desktop build complies with Cloud & Abyss WCAG AA contrast', () => {
@@ -861,4 +854,28 @@ test('Connected custom agents hide onboarding connect prompt box in Settings and
     connectViewSrc,
     /\{!customHandshakeConnected \? \(\s*<pre\s+className="hi0-di-custom__prompt"/,
   );
+});
+
+test('Settings polish: no sidebar search, no duplicate firewall row, no brew uninstall hint, no MCP JSON card/actionCount badge, full workspace path, unified danger buttons, clean wallpaper/auto-theme preview', () => {
+  const settingsSrc = readFileSync(resolve(consoleRoot, 'src/settings/SettingsModal.tsx'), 'utf8');
+  const mcpSrc = readFileSync(resolve(consoleRoot, 'src/settings/McpSettingsSection.tsx'), 'utf8');
+  const uninstallSrc = readFileSync(resolve(consoleRoot, 'src/settings/UninstallSection.tsx'), 'utf8');
+  const wpSrc = readFileSync(resolve(consoleRoot, 'src/settings/WallpaperSettingsSection.tsx'), 'utf8');
+  const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
+
+  assert.doesNotMatch(settingsSrc, /SEARCH_INDEX|hi0-macset__search/);
+  assert.doesNotMatch(settingsSrc, /settings\.security\.outboundFirewall/);
+  assert.doesNotMatch(settingsSrc, /maxWidth:\s*220/);
+  assert.match(settingsSrc, /variant=\{browserClearStatus === 'done' \? 'secondary' : 'danger'\}/);
+  assert.match(settingsSrc, /hi0-macset__theme-half--light/);
+  assert.match(settingsSrc, /hi0-macset__theme-half--dark/);
+
+  assert.doesNotMatch(mcpSrc, /standardConfigTitle|otherSupportedSection|settings\.mcp\.actionCount/);
+  assert.doesNotMatch(uninstallSrc, /appleContainerUninstallCommand|uninstallEngineHint/);
+  assert.match(wpSrc, /CURATED_PHOTOS/);
+
+  assert.doesNotMatch(settingsCss, /\.hi0-macset__wp-thumb::before|\.hi0-macset__theme-preview::before/);
+  assert.doesNotMatch(settingsCss, /\.hi0-macset__search\b/);
+  assert.match(settingsCss, /\.hi0-macset__theme-half--light[\s\S]*clip-path:\s*inset\(0 50% 0 0\)/);
+  assert.match(settingsCss, /\.hi0-macset__theme-half--dark[\s\S]*clip-path:\s*inset\(0 0 0 50%\)/);
 });

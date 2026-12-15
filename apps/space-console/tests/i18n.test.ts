@@ -194,12 +194,17 @@ test('formatMcpToolName localizes active MCP tools directly and removed Studio/c
   for (const removedSettingsKey of [
     'settings.credentials.section',
     'settings.network.lockedPreview',
-    'settings.wallpaper.curatedSection',
     'settings.mcp.scanningHost',
+    'settings.searchPlaceholder',
+    'settings.security.outboundFirewall',
+    'settings.general.uninstallEngineHint',
+    'settings.mcp.standardConfigTitle',
+    'settings.mcp.actionCount',
   ]) {
     assert.equal(removedSettingsKey in zhSettings, false);
     assert.equal(removedSettingsKey in enSettings, false);
   }
+  assert.ok('settings.wallpaper.curatedSection' in zhSettings && 'settings.wallpaper.curatedSection' in enSettings);
 
   const zhDesktop = readNamespace('zh-Hans', 'desktop');
   const enDesktop = readNamespace('en', 'desktop');

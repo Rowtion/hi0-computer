@@ -112,13 +112,13 @@ import {
   type RuntimeAppId,
 } from './WlandStage';
 import {
-  nextPresetWallpaper,
+  nextRandomWallpaper,
   selectWallpaper,
   syncCustomWallpaper,
   syncServerWallpaperState,
   syncWallpaperTheme,
 } from './wallpapers';
-import { WallpaperLayer } from './components/WallpaperLayer';
+import { WallpaperCredit, WallpaperLayer } from './components/WallpaperLayer';
 
 interface WallpaperResponse {
   ok: boolean;
@@ -358,8 +358,6 @@ export function App() {
   const bootstrapIssue = hubStatus.bootstrapIssue;
   const vmResources = hubStatus.resources;
   const vmGpu = hubStatus.gpu;
-  const firewallActive = hubStatus.firewallActive;
-  const blockedCidrs = hubStatus.blockedCidrs;
   const workspaceDir = hubStatus.workspaceDir;
   const apps = hubStatus.apps;
 
@@ -2017,7 +2015,7 @@ export function App() {
             id: 'wallpaper-next',
             label: t('menu.desktop.nextWallpaper'),
             icon: <Shuffle size={14} aria-hidden="true" />,
-            onSelect: () => nextPresetWallpaper(),
+            onSelect: () => void nextRandomWallpaper(),
           },
           {
             type: 'item',
@@ -2282,6 +2280,7 @@ export function App() {
     >
       {/* Layer 0: Local Atmospheric Wallpaper */}
       <WallpaperLayer theme={theme} />
+      <WallpaperCredit />
       <div className="hi0-wallpaper-scrim" aria-hidden="true" />
 
       {/* Layer 1: Live Transparent Rootless Wayland Workspace */}
@@ -2901,8 +2900,6 @@ export function App() {
             resetting={resetting}
             onResetVm={() => void handleResetVm()}
             workspaceDir={workspaceDir}
-            firewallActive={firewallActive}
-            blockedCidrs={blockedCidrs}
             vmResources={vmResources}
             vmGpu={vmGpu}
             onAgentChanged={() => void refreshMcpClients()}

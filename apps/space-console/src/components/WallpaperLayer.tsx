@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  photoCreditUrl,
   startWallpaperEngine,
   syncWallpaperTheme,
   useWallpaper,
@@ -48,9 +49,7 @@ export function WallpaperLayer({ theme }: WallpaperLayerProps) {
               draggable={false}
               style={item.css ? { background: item.css } : undefined}
               className={
-                incoming
-                  ? 'hi0-wallpaper__layer hi0-wallpaper__img hi0-wallpaper__layer--in'
-                  : 'hi0-wallpaper__layer hi0-wallpaper__img'
+                incoming ? 'hi0-wallpaper__layer hi0-wallpaper__img hi0-wallpaper__layer--in' : 'hi0-wallpaper__layer hi0-wallpaper__img'
               }
             />
           );
@@ -66,5 +65,23 @@ export function WallpaperLayer({ theme }: WallpaperLayerProps) {
         );
       })}
     </div>
+  );
+}
+
+export function WallpaperCredit() {
+  const photo = useWallpaper((s) => (s.shown?.kind === 'photo' ? s.shown.photo : undefined));
+  if (!photo?.author) return null;
+
+  return (
+    <a
+      className="hi0-wallpaper-credit"
+      href={photoCreditUrl(photo)}
+      target="_blank"
+      rel="noopener noreferrer"
+      title={`Photo by ${photo.author} on Unsplash`}
+      draggable={false}
+    >
+      {photo.author}
+    </a>
   );
 }

@@ -1,4 +1,4 @@
-import { AlertTriangle, Check, Copy, Loader2, Trash2 } from 'lucide-react';
+import { AlertTriangle, Loader2, Trash2 } from 'lucide-react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useState } from 'react';
 import { useI18n } from '../i18n';
@@ -21,7 +21,6 @@ interface UninstallPlanResponse {
     workspaceProtectedReason: string | null;
     appBundlePath: string | null;
     appleContainerInstalled: boolean;
-    appleContainerUninstallCommand: string | null;
     estimatedAppDataBytes: number;
   };
   error?: string;
@@ -34,7 +33,6 @@ interface UninstallExecuteResponse {
     willQuit: boolean;
     steps: Array<{ id: string; status: string; detail: string }>;
     errors: string[];
-    appleContainerUninstallCommand: string | null;
   };
   error?: string;
 }
@@ -72,7 +70,6 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
   const [submitting, setSubmitting] = useState(false);
   const [execError, setExecError] = useState<string | null>(null);
   const [doneMessage, setDoneMessage] = useState<string | null>(null);
-  const [copiedCmd, setCopiedCmd] = useState(false);
 
   const fetchPlan = useCallback(async () => {
     setLoadingPlan(true);
@@ -143,18 +140,6 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
       setExecError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
-    }
-  };
-
-  const handleCopyEngineCmd = async () => {
-    const cmd = plan?.appleContainerUninstallCommand;
-    if (!cmd) return;
-    try {
-      await navigator.clipboard.writeText(cmd);
-      setCopiedCmd(true);
-      window.setTimeout(() => setCopiedCmd(false), 1800);
-    } catch {
-      // Clipboard may be unavailable in restricted contexts
     }
   };
 
@@ -340,32 +325,6 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
                       </label>
                     ) : null}
                   </div>
-
-                  {plan.appleContainerUninstallCommand ? (
-                    <div className="hi0-macset__uninstall-hint">
-                      <span className="hi0-macset__uninstall-hint-label">
-                        {t('settings.general.uninstallEngineHint')}
-                      </span>
-                      <div className="hi0-macset__uninstall-cmd">
-                        <code className="hi0-macset__mono">
-                          {plan.appleContainerUninstallCommand}
-                        </code>
-                        <button
-                          type="button"
-                          className="hi0-macset__uninstall-copy"
-                          onClick={() => void handleCopyEngineCmd()}
-                          aria-label={copiedCmd ? t('common.copied') : t('common.copy')}
-                        >
-                          {copiedCmd ? (
-                            <Check size={12} aria-hidden="true" />
-                          ) : (
-                            <Copy size={12} aria-hidden="true" />
-                          )}
-                          <span>{copiedCmd ? t('common.copied') : t('common.copy')}</span>
-                        </button>
-                      </div>
-                    </div>
-                  ) : null}
                 </>
               ) : null}
 

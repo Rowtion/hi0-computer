@@ -1,85 +1,174 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import {
-  DEFAULT_WALLPAPER_PREFS,
+  CURATED_PHOTOS,
   WALLPAPER_PRESETS,
-  defaultPresetForTheme,
-  findWallpaperPreset,
-  getLocalizedWallpaperName,
-  isBuiltinPresetId,
+  defaultOfflinePreset,
+  meanColor,
+  parsePhoto,
+  parsePicsumList,
   parsePrefs,
+  photoCreditUrl,
+  photoHintCss,
+  photoSize,
+  photoUrl,
+  pickRandomPhoto,
+  resolveTone,
+  sampleRegionLuma,
+  selectCacheEvictions,
   selectionKey,
 } from '../src/wallpapers';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const wallpapersSrcPath = resolve(__dirname, '../src/wallpapers.ts');
+test('parsePrefs migrates legacy v2 wallpaper keys cleanly', () => {
+  // Removed personal photo IDs migrate cleanly to random photography mode
+  const migratedRemoved = parsePrefs(null, 'night-sakura');
+  assert.deepEqual(migratedRemoved.selection, { kind: 'random' });
 
-test('default wallpaper uses bundled local WebP preset with zero remote scraping', () => {
-  assert.equal(DEFAULT_WALLPAPER_PREFS.selection.kind, 'preset');
-  assert.equal(defaultPresetForTheme('light').id, 'paper-morning');
-  assert.equal(defaultPresetForTheme('dark').id, 'abyss-sea');
-  assert.ok(defaultPresetForTheme('light').image?.startsWith('/wallpapers/'));
-  assert.ok(defaultPresetForTheme('dark').image?.startsWith('/wallpapers/'));
+  // Surviving built-in CSS preset is preserved
+  const migratedPreset = parsePrefs(null, 'paper-morning');
+  assert.deepEqual(migratedPreset.selection, { kind: 'preset', id: 'paper-morning' });
 
-  const imagePresets = WALLPAPER_PRESETS.filter((p) => Boolean(p.image));
-  const solidPresets = WALLPAPER_PRESETS.filter((p) => !p.image);
-  assert.equal(imagePresets.length, 6);
-  assert.equal(solidPresets.length, 2);
-  assert.deepEqual(
-    solidPresets.map((p) => p.id),
-    ['solid-light', 'solid-dark'],
+  // Custom uploaded photo preference is preserved
+  const migratedCustom = parsePrefs(null, 'custom');
+  assert.deepEqual(migratedCustom.selection, { kind: 'custom' });
+});
+
+test('parsePrefs ignores legacy dim/blur fields and rejects malformed photo entries', () => {
+  const parsed = parsePrefs(
+    JSON.stringify({
+      selection: { kind: 'photo', photo: { id: 'abc', author: 'Bad', src: 'xyz' } },
+      dim: 4.2,
+      blur: true,
+      lastPhotoId: 'not-digits',
+    }),
   );
+  assert.deepEqual(parsed.selection, { kind: 'random' });
+  assert.equal(parsed.lastPhotoId, null);
+
+  const validPhoto = parsePrefs(
+    JSON.stringify({
+      selection: { kind: 'photo', photo: CURATED_PHOTOS[0] },
+      dim: -0.5,
+      blur: false,
+      lastPhotoId: '1022',
+    }),
+  );
+  assert.equal(selectionKey(validPhoto.selection), `photo:${CURATED_PHOTOS[0].id}`);
+  assert.equal(validPhoto.lastPhotoId, '1022');
+});
+
+test('pickRandomPhoto avoids repeats and works with single-photo offline cache', () => {
+  const two = CURATED_PHOTOS.slice(0, 2);
+  const picked = pickRandomPhoto(two, [two[0].id], () => 0);
+  assert.equal(picked?.id, two[1].id);
+
+  // When offline with only 1 cached photo, still returns that cached photo cleanly
+  const single = [CURATED_PHOTOS[0]];
+  const fallbackSingle = pickRandomPhoto(single, [single[0].id], () => 0);
+  assert.equal(fallbackSingle?.id, single[0].id);
+
+  assert.equal(pickRandomPhoto([], []), null);
+});
+
+test('photoSize caps to PHOTO_MAX_DIMENSION, respects native dimensions, and quantizes to 8px', () => {
+  const retina = photoSize(1728, 1117, 2, { w: 5000, h: 3333 });
+  assert.ok(retina.w <= 3840 && retina.h <= 3840);
+  assert.ok(retina.w >= 3400);
+  assert.equal(retina.w % 8, 0);
+  assert.equal(retina.h % 8, 0);
+
+  const smallNative = photoSize(1920, 1080, 2, { w: 1200, h: 800 });
+  assert.ok(smallNative.w <= 1200 && smallNative.h <= 800);
+  assert.equal(smallNative.w % 8, 0);
+  assert.equal(smallNative.h % 8, 0);
+
+  assert.equal(photoUrl('866', 1920, 1080), 'https://picsum.photos/id/866/1920/1080.jpg');
+  assert.equal(photoCreditUrl(CURATED_PHOTOS[0]), 'https://unsplash.com/photos/9RqA6tnT0gA');
+});
+
+test('CURATED_PHOTOS are high-res landscape, unique, and distinct from Unkernel', () => {
+  const unkernelIds = new Set([
+    '1022', '1042', '1019', '1015', '1018', '1016', '1036', '1043',
+    '1041', '1051', '10', '1002', '1039', '1044', '1050', '1037',
+    '122', '28', '29', '1053', '110', '124', '15', '16',
+  ]);
+  const seen = new Set<string>();
+  for (const photo of CURATED_PHOTOS) {
+    assert.ok(!seen.has(photo.id), `duplicate photo id ${photo.id}`);
+    assert.ok(!unkernelIds.has(photo.id), `overlaps with Unkernel id ${photo.id}`);
+    assert.ok(photo.w >= 4000 && photo.w > photo.h, `expected >=4000px landscape for ${photo.id}`);
+    seen.add(photo.id);
+  }
+});
+
+test('parsePicsumList keeps landscape entries and extracts Unsplash photo IDs', () => {
+  const list = parsePicsumList([
+    {
+      id: '200',
+      author: 'Landscape Author',
+      width: 4000,
+      height: 2500,
+      url: 'https://unsplash.com/photos/abc123XYZ',
+    },
+    {
+      id: '201',
+      author: 'Portrait Author',
+      width: 2000,
+      height: 3000,
+      url: 'https://unsplash.com/photos/port999',
+    },
+    {
+      id: 'bad-id',
+      author: 'Invalid',
+      width: 4000,
+      height: 2500,
+      url: 'https://unsplash.com/photos/bad',
+    },
+  ]);
+
+  assert.equal(list.length, 1);
+  assert.deepEqual(list[0], {
+    id: '200',
+    author: 'Landscape Author',
+    src: 'abc123XYZ',
+    w: 4000,
+    h: 2500,
+  });
+  assert.equal(parsePhoto(null), null);
+});
+
+test('sampleRegionLuma, meanColor, resolveTone, and photoHintCss behave accurately', () => {
+  // 2x2 image: top row white (255), bottom row black (0)
+  const rgba = new Uint8ClampedArray([
+    255, 255, 255, 255, 255, 255, 255, 255,
+    0, 0, 0, 255, 0, 0, 0, 255,
+  ]);
+  assert.ok(Math.abs(sampleRegionLuma(rgba, 2, 0, 0, 2, 1) - 1) < 1e-6);
+  assert.equal(sampleRegionLuma(rgba, 2, 0, 1, 2, 2), 0);
+  assert.equal(meanColor(rgba), '#808080');
+
+  assert.equal(resolveTone(0.9).light, true);
+  assert.equal(resolveTone(0.3).light, false);
+  assert.ok(photoHintCss('data:image/jpeg;base64,AA==', '#112233').includes('data:image/jpeg;base64,AA=='));
+  assert.ok(photoHintCss('data:image/jpeg;base64,AA==', '#112233').includes('#112233'));
+});
+
+test('selectCacheEvictions evicts oldest entries while protecting pinned & active photos', () => {
+  const entries = [
+    { id: '1', cachedAt: 100 },
+    { id: '2', cachedAt: 200 },
+    { id: '3', cachedAt: 300 },
+    { id: '4', cachedAt: 400 },
+    { id: '5', cachedAt: 500 },
+  ];
+  // Max 3 entries, protect id '1' (pinned) and id '5' (just loaded) -> should evict '2' and '3'
+  const evict = selectCacheEvictions(entries, 3, ['1', '5']);
+  assert.deepEqual(evict, ['2', '3']);
+});
+
+test('offline presets cover both dark and light themes with zero network assets', () => {
+  assert.equal(defaultOfflinePreset('light').id, 'paper-morning');
+  assert.equal(defaultOfflinePreset('dark').id, 'abyss-sea');
   assert.ok(WALLPAPER_PRESETS.some((p) => p.tone === 'light'));
   assert.ok(WALLPAPER_PRESETS.some((p) => p.tone === 'dark'));
-});
-
-test('parsePrefs preserves valid local/custom selections and migrates legacy random/photo selections cleanly', () => {
-  // Missing or legacy random/photo prefs migrate cleanly to theme-matched local WebP
-  assert.deepEqual(parsePrefs(null, 'light').selection, { kind: 'preset', id: 'paper-morning' });
-  assert.deepEqual(parsePrefs(null, 'dark').selection, { kind: 'preset', id: 'abyss-sea' });
-  assert.deepEqual(
-    parsePrefs(JSON.stringify({ selection: { kind: 'random' } }), 'light').selection,
-    { kind: 'preset', id: 'paper-morning' },
-  );
-  assert.deepEqual(
-    parsePrefs(
-      JSON.stringify({ selection: { kind: 'photo', photo: { id: '866', author: 'Test', src: 'abc' } } }),
-      'dark',
-    ).selection,
-    { kind: 'preset', id: 'abyss-sea' },
-  );
-
-  // Built-in preset and custom upload selections are preserved
-  const preset = parsePrefs(JSON.stringify({ selection: { kind: 'preset', id: 'glacier-silk' } }), 'dark');
-  assert.deepEqual(preset.selection, { kind: 'preset', id: 'glacier-silk' });
-  assert.equal(selectionKey(preset.selection), 'preset:glacier-silk');
-
-  const custom = parsePrefs(JSON.stringify({ selection: { kind: 'custom' } }), 'dark');
-  assert.deepEqual(custom.selection, { kind: 'custom' });
-  assert.equal(selectionKey(custom.selection), 'custom');
-});
-
-test('preset lookups and localization cover bundled WebPs and solid presets', () => {
-  assert.equal(isBuiltinPresetId('paper-morning'), true);
-  assert.equal(isBuiltinPresetId('solid-light'), true);
-  assert.equal(isBuiltinPresetId('solid-dark'), true);
-  assert.equal(isBuiltinPresetId('random'), false);
-  assert.equal(findWallpaperPreset('unknown-id').id, WALLPAPER_PRESETS[0].id);
-
-  assert.ok(getLocalizedWallpaperName('paper-morning', 'en').length > 0);
-  assert.ok(getLocalizedWallpaperName('solid-light', 'en').length > 0);
-  assert.ok(getLocalizedWallpaperName('solid-dark', 'zh-Hans').length > 0);
-});
-
-test('wallpapers.ts stays slim (< 350 LOC) with zero Picsum/Unsplash/CacheStorage/Canvas sampling', () => {
-  const src = readFileSync(wallpapersSrcPath, 'utf8');
-  const loc = src.trimEnd().split('\n').length;
-  assert.ok(loc < 350, `wallpapers.ts should be < 350 LOC, got ${loc}`);
-  assert.doesNotMatch(src, /picsum\.photos|unsplash\.com/i);
-  assert.doesNotMatch(src, /caches\.open|CacheStorage/i);
-  assert.doesNotMatch(src, /getImageData|createElement\(['"]canvas['"]\)/i);
-  assert.doesNotMatch(src, /hi0\.wallpaper\.hint/);
 });

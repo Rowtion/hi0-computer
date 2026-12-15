@@ -204,5 +204,13 @@
   "security.handoff.externalReadyBodyNamed": "在 {{name}} 里回复「好了」即可让它继续。",
   "security.handoff.externalReadyBody": "切回你的 AI 对话告诉它「好了」即可继续。",
   "wallpaper.preset.solid-light": "云白纯色",
-  "wallpaper.preset.solid-dark": "深渊纯色"
+  "wallpaper.preset.solid-dark": "深渊纯色",
+  "wallpaper.error.offlineCached": "当前离线，已使用本地缓存壁纸",
+  "wallpaper.error.offlineBuiltin": "当前离线，已自动切换为内置壁纸",
+  "wallpaper.error.galleryUnavailable": "暂无法连接在线图库，可切换内置壁纸或上传图片",
+  "wallpaper.error.galleryFallbackCached": "在线图库暂不可用，已切换本地缓存壁纸",
+  "wallpaper.error.photoLoadFailed": "该照片暂时无法加载，请稍后重试或选择内置壁纸",
+  "wallpaper.error.photoOfflineUncached": "当前处于离线状态，该照片尚未缓存",
+  "wallpaper.error.offlineMore": "当前处于离线状态，无法拉取更多在线壁纸",
+  "wallpaper.error.galleryUnavailableMore": "暂无法连接在线图库，可继续使用内置壁纸或缓存照片"
 }
