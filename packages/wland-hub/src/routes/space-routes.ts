@@ -6,6 +6,9 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
+  unlinkSync,
+  utimesSync,
   type Stats,
 } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -23,17 +26,67 @@ import type { RuntimeBootstrapManager } from '../runtime-bootstrap.js';
 import {
   resolveSafeSpacePath,
   safeOpenRegularFileNoFollow,
-  safeReadFileNoFollow,
   validateAndPrepareSpaceDir,
   type LinkedHostFolder,
   type SpaceConfigManager,
   type SpaceState,
 } from '../space-config.js';
 import { normalizeSpaceRelPath, readSafeSpaceText } from '../space-fs.js';
-import type { OsUserManager } from '../users.js';
 import type { VmStatus } from '../vm-driver.js';
 
 const execFileAsync = promisify(execFile);
+
+export const THUMB_CACHE_MAX_FILES = 200;
+export const THUMB_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Enforce an LRU cap (max file count & total byte budget) on `thumb-cache/`
+ * by evicting the oldest-mtime files first. Never follows symbolic links.
+ */
+export function pruneThumbCacheDir(
+  thumbDir: string,
+  maxFiles = THUMB_CACHE_MAX_FILES,
+  maxBytes = THUMB_CACHE_MAX_BYTES,
+): { removed: number; remainingFiles: number; remainingBytes: number } {
+  let names: string[];
+  try {
+    names = readdirSync(thumbDir);
+  } catch {
+    return { removed: 0, remainingFiles: 0, remainingBytes: 0 };
+  }
+  const items: Array<{ fullPath: string; mtimeMs: number; size: number }> = [];
+  let totalBytes = 0;
+  for (const name of names) {
+    const fullPath = join(thumbDir, name);
+    try {
+      const st = lstatSync(fullPath);
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      items.push({ fullPath, mtimeMs: st.mtimeMs, size: st.size });
+      totalBytes += st.size;
+    } catch {
+      // Ignore concurrently removed entries
+    }
+  }
+  if (items.length <= maxFiles && totalBytes <= maxBytes) {
+    return { removed: 0, remainingFiles: items.length, remainingBytes: totalBytes };
+  }
+  // Oldest first (LRU via mtime bumped on cache hits)
+  items.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  let removed = 0;
+  let remainingFiles = items.length;
+  for (const item of items) {
+    if (remainingFiles <= maxFiles && totalBytes <= maxBytes) break;
+    try {
+      unlinkSync(item.fullPath);
+      removed += 1;
+      remainingFiles -= 1;
+      totalBytes = Math.max(0, totalBytes - item.size);
+    } catch {
+      // Ignore unlink race
+    }
+  }
+  return { removed, remainingFiles, remainingBytes: totalBytes };
+}
 
 export const SPACE_MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
@@ -175,18 +228,17 @@ export interface PendingFolderLinkItem {
 }
 
 export function createSpaceRouteHandler(deps: {
-  demoMode: boolean;
   baseDataDir?: string;
   workspaceDir?: string;
   frameAncestorsHeader: string | null;
   spaceConfig: SpaceConfigManager | null;
   arbiter: InputArbiter;
-  osUsers: OsUserManager;
   bootstrap?: RuntimeBootstrapManager;
   vm?: {
     setWorkspaceDir?: (dir: string) => Promise<{ changed: boolean; recreated: boolean } | void>;
     status: () => Promise<VmStatus>;
   };
+  issueFilePreviewUrl: (spaceDir: string, relPath: string) => string | null;
   pendingFolderLinkRequests: Map<string, PendingFolderLinkItem>;
   getCurrentSpaceState: () => SpaceState;
   setCurrentSpaceState: (next: SpaceState) => void;
@@ -222,14 +274,13 @@ export function createSpaceRouteHandler(deps: {
     note?: string,
   ) => Promise<{ clipboardCleared: boolean }>;
   getLastHumanClientId: () => string;
-  onSpaceSelected: (spaceDir: string) => void;
+  onSpaceSelected: (spaceDir: string) => Promise<void> | void;
   openInFinder: (args: string[]) => Promise<void>;
   makeStateEvent: () => HubServerEvent;
   broadcastControlEvent: (ev: HubServerEvent) => void;
   broadcastActivityEvent: (ev: ActivityStreamEvent) => void;
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
-  sendDemoModeLocked: (res: ServerResponse) => void;
 }) {
   return async function handleSpaceRoute(
     req: IncomingMessage,
@@ -265,10 +316,6 @@ export function createSpaceRouteHandler(deps: {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/space/linked-folders') {
-      if (deps.demoMode) {
-        deps.sendDemoModeLocked(res);
-        return true;
-      }
       try {
         const body = await deps.readJsonBody(req);
         const hostPath = typeof body.hostPath === 'string' ? body.hostPath : '';
@@ -294,10 +341,6 @@ export function createSpaceRouteHandler(deps: {
       (url.pathname === '/api/space/linked-folders' ||
         url.pathname.startsWith('/api/space/linked-folders/'))
     ) {
-      if (deps.demoMode) {
-        deps.sendDemoModeLocked(res);
-        return true;
-      }
       try {
         const rawId = url.pathname.startsWith('/api/space/linked-folders/')
           ? decodeURIComponent(url.pathname.slice('/api/space/linked-folders/'.length))
@@ -326,10 +369,6 @@ export function createSpaceRouteHandler(deps: {
       url.pathname.startsWith('/api/space/linked-folders/requests/') &&
       url.pathname.endsWith('/resolve')
     ) {
-      if (deps.demoMode) {
-        deps.sendDemoModeLocked(res);
-        return true;
-      }
       const reqId = decodeURIComponent(
         url.pathname.slice('/api/space/linked-folders/requests/'.length, -'/resolve'.length),
       );
@@ -459,10 +498,6 @@ export function createSpaceRouteHandler(deps: {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/space/select') {
-      if (deps.demoMode) {
-        deps.sendDemoModeLocked(res);
-        return true;
-      }
       try {
         const body = await deps.readJsonBody(req);
         const requestedDir = typeof body.spaceDir === 'string' ? body.spaceDir : '';
@@ -488,8 +523,7 @@ export function createSpaceRouteHandler(deps: {
         }
 
         deps.setCurrentSpaceState(nextState);
-        deps.onSpaceSelected(nextState.spaceDir);
-        deps.osUsers.setWorkspaceDir(nextState.spaceDir);
+        await Promise.resolve(deps.onSpaceSelected(nextState.spaceDir));
 
         if (deps.vm?.setWorkspaceDir && prevSpaceDir !== nextState.spaceDir) {
           deps.bootstrap?.setVmReconfiguring?.(true);
@@ -516,10 +550,6 @@ export function createSpaceRouteHandler(deps: {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/space/open-finder') {
-      if (deps.demoMode) {
-        deps.sendDemoModeLocked(res);
-        return true;
-      }
       if (!currentSpaceState.spaceDir) {
         deps.sendJson(res, 400, { ok: false, error: 'Space directory is not configured' });
         return true;
@@ -666,8 +696,16 @@ export function createSpaceRouteHandler(deps: {
                 await execFileAsync('sips', ['-Z', String(maxDim), target, '--out', cachedPath], {
                   timeout: 4_000,
                 });
+                pruneThumbCacheDir(thumbDir);
               } catch {
                 // Fall back to original file
+              }
+            } else {
+              try {
+                const now = new Date();
+                utimesSync(cachedPath, now, now);
+              } catch {
+                // Non-fatal LRU mtime touch
               }
             }
             if (existsSync(cachedPath)) {
@@ -822,127 +860,42 @@ export function createSpaceRouteHandler(deps: {
       return true;
     }
 
-    if (req.method === 'GET' && url.pathname.startsWith('/api/space/preview/')) {
-      const rawPreviewPath = url.pathname.slice('/api/space/preview/'.length);
-      let rel = '';
-      try {
-        rel = rawPreviewPath
-          .split('/')
-          .map((seg) => decodeURIComponent(seg))
-          .join('/');
-      } catch {
-        deps.sendJson(res, 400, { ok: false, error: 'Malformed preview path' });
-        return true;
-      }
-      if (!rel.trim()) {
-        deps.sendJson(res, 400, { ok: false, error: 'Preview path is required' });
+    if (req.method === 'POST' && url.pathname === '/api/space/preview-url') {
+      const spaceRoot = currentSpaceState.spaceDir || deps.workspaceDir || '';
+      if (!spaceRoot) {
+        deps.sendJson(res, 404, { ok: false, error: 'Space directory is not configured' });
         return true;
       }
       try {
-        const target = resolveSafeSpacePath(
-          currentSpaceState.spaceDir,
-          rel,
-          deps.getEffectiveSpaceRoots(),
-        );
-        let opened: { fd: number; stats: Stats };
-        try {
-          opened = safeOpenRegularFileNoFollow(target);
-        } catch (openErr) {
-          const code = (openErr as NodeJS.ErrnoException)?.code;
-          if (code === 'ENOENT' || code === 'EISDIR') {
-            deps.sendJson(res, 404, { ok: false, error: 'File not found' });
-            return true;
-          }
-          throw openErr;
+        const body = await deps.readJsonBody(req);
+        const rel = typeof body.path === 'string' ? body.path.trim() : '';
+        if (!rel) {
+          deps.sendJson(res, 400, { ok: false, error: 'path is required' });
+          return true;
         }
-        let previewFd: number | null = opened.fd;
-        try {
-          const st = opened.stats;
-          const contentType = lookupMimeType(target);
-          const fileExt = extname(target).toLowerCase();
-          const isInteractiveHtml =
-            fileExt === '.html' ||
-            fileExt === '.htm' ||
-            fileExt === '.xhtml' ||
-            fileExt === '.mhtml' ||
-            fileExt === '.mht' ||
-            contentType.startsWith('text/html') ||
-            contentType.startsWith('application/xhtml+xml');
-          const isStaticMarkup =
-            fileExt === '.svg' ||
-            fileExt === '.svgz' ||
-            fileExt === '.xml' ||
-            fileExt === '.xsl' ||
-            fileExt === '.xslt' ||
-            contentType.startsWith('image/svg+xml') ||
-            contentType.startsWith('application/xml') ||
-            contentType.startsWith('text/xml');
-          const isPdf = fileExt === '.pdf' || contentType.startsWith('application/pdf');
-          const pdfFrameAncestors = deps.frameAncestorsHeader ?? "frame-ancestors 'self'";
-          const cspHeader = isInteractiveHtml
-            ? 'sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox'
-            : isStaticMarkup
-              ? "default-src 'none'; sandbox"
-              : isPdf
-                ? `default-src 'none'; object-src 'self'; script-src 'none'; base-uri 'none'; form-action 'none'; ${pdfFrameAncestors}`
-                : undefined;
-          const canInjectLinkHelper =
-            (fileExt === '.html' || fileExt === '.htm' || contentType.startsWith('text/html')) &&
-            st.size <= 15 * 1024 * 1024 &&
-            !req.headers.range;
-          if (canInjectLinkHelper) {
-            closeSync(previewFd);
-            previewFd = null;
-            const linkScript =
-              "<script>(function(){if(window.__hi0PreviewLinks)return;window.__hi0PreviewLinks=true;document.addEventListener('click',function(e){var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;if(!a)return;var raw=(a.getAttribute('href')||'').trim();if(!raw||raw.charAt(0)==='#')return;try{var base=new URL(window.location.href);var u=new URL(raw,base);if((u.protocol==='http:'||u.protocol==='https:')&&u.host!==base.host){e.preventDefault();window.open(u.href,'_blank','noopener,noreferrer');}}catch(_){}},true);})();</script>";
-            const { data: htmlBuf } = safeReadFileNoFollow(target, { maxBytes: 15 * 1024 * 1024 });
-            let html = htmlBuf.toString('utf8');
-            if (/<\/body>/i.test(html)) {
-              html = html.replace(/<\/body>/i, `${linkScript}</body>`);
-            } else if (/<head[^>]*>/i.test(html)) {
-              html = html.replace(/<head[^>]*>/i, (m) => `${m}${linkScript}`);
-            } else {
-              html = `${linkScript}${html}`;
-            }
-            const body = Buffer.from(html, 'utf8');
-            res.writeHead(200, {
-              'Content-Type': contentType,
-              'Content-Length': body.length,
-              'Accept-Ranges': 'bytes',
-              'X-Content-Type-Options': 'nosniff',
-              ...(cspHeader ? { 'Content-Security-Policy': cspHeader } : {}),
-              'Cache-Control': 'no-store',
-            });
-            res.end(body);
-            return true;
-          }
-          const fdToStream = previewFd;
-          previewFd = null;
-          streamFileWithPipeline(
-            req,
-            res,
-            target,
-            st,
-            {
-              'Content-Type': contentType,
-              'X-Content-Type-Options': 'nosniff',
-              ...(cspHeader ? { 'Content-Security-Policy': cspHeader } : {}),
-              'Cache-Control': 'no-store',
-            },
-            { supportRange: true, fd: fdToStream },
-          );
-        } finally {
-          if (previewFd !== null) {
-            try {
-              closeSync(previewFd);
-            } catch {
-              // Ignore
-            }
-          }
+        const previewUrl = deps.issueFilePreviewUrl(spaceRoot, rel);
+        if (!previewUrl) {
+          deps.sendJson(res, 403, {
+            ok: false,
+            error: 'Preview URL denied: file is missing, outside Space, or not an allowlisted preview type',
+          });
+          return true;
         }
+        deps.sendJson(res, 200, { ok: true, url: previewUrl });
       } catch (err) {
-        deps.sendJson(res, 403, { ok: false, error: (err as Error).message });
+        deps.sendJson(res, 400, { ok: false, error: (err as Error).message });
       }
+      return true;
+    }
+
+    // Same-origin `/api/space/preview/*` is permanently retired in favor of isolated-origin
+    // tokenized previews issued by `POST /api/space/preview-url`.
+    if (url.pathname.startsWith('/api/space/preview/')) {
+      deps.sendJson(res, 410, {
+        ok: false,
+        code: 'MOVED_TO_DEDICATED_PREVIEW_ORIGIN',
+        error: 'Same-origin /api/space/preview/ is retired. Request an isolated preview URL via POST /api/space/preview-url.',
+      });
       return true;
     }
 

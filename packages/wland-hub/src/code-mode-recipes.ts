@@ -52,9 +52,7 @@ chart.add_data(Reference(ws, min_col=2, max_col=5, min_row=1, max_row=len(rows) 
 chart.set_categories(Reference(ws, min_col=1, min_row=2, max_row=len(rows) + 1))
 ws.add_chart(chart, "H2")
 
-out_dir = os.getcwd() if os.getcwd().startswith("/host/") else "/workspace/out"
-os.makedirs(out_dir, exist_ok=True)
-out = os.path.join(out_dir, "channel_model.xlsx")
+out = hi0.out_path("channel_model.xlsx")
 wb.save(out)
 
 hi0.phase("Open workbook in LibreOffice Calc")
@@ -71,9 +69,7 @@ hi0.result({"file": out, "rows": len(rows)})`,
     language: 'python',
     example: `import os
 hi0.phase("Build interactive webpage")
-out_dir = os.getcwd() if os.getcwd().startswith("/host/") else "/workspace/out/demo"
-os.makedirs(out_dir, exist_ok=True)
-out = os.path.join(out_dir, "index.html")
+out = hi0.out_path("demo/index.html")
 with open(out, "w", encoding="utf-8") as f:
     f.write("<!doctype html><html><body><h1>Interactive Demo</h1></body></html>")
 
@@ -91,9 +87,7 @@ hi0.result({"url": f"file://{out}"})`,
     language: 'python',
     example: `import os
 hi0.phase("Write analysis report")
-out_dir = os.getcwd() if os.getcwd().startswith("/host/") else "/workspace/out"
-os.makedirs(out_dir, exist_ok=True)
-out = os.path.join(out_dir, "q3_report.md")
+out = hi0.out_path("q3_report.md")
 with open(out, "w", encoding="utf-8") as f:
     f.write("# Q3 Market Report\\n\\n## Key Findings\\n- Finding 1\\n")
 hi0.deliver(out, "Q3 Market Report")
@@ -115,9 +109,7 @@ hi0.phase("Generate data chart")
 fig, ax = plt.subplots(figsize=(8, 4.5), dpi=180)
 ax.bar(["Q1", "Q2", "Q3", "Q4"], [120, 155, 198, 260], color="#1868C4")
 ax.set_title("Quarterly Growth")
-out_dir = os.getcwd() if os.getcwd().startswith("/host/") else "/workspace/out"
-os.makedirs(out_dir, exist_ok=True)
-out = os.path.join(out_dir, "growth_chart.png")
+out = hi0.out_path("growth_chart.png")
 fig.savefig(out, bbox_inches="tight")
 hi0.deliver(out, "Quarterly Growth Chart")
 hi0.result({"file": out})`,
@@ -149,7 +141,7 @@ hi0.app.launch("inkscape", layout="maximize")
 hi0.result({"installed": "inkscape"})`,
   },
   {
-    id: 'gui_loop_batch',
+    id: 'gui_loop_automation',
     title: 'Multi-Step GUI & Browser Automation with Local Control Flow',
     keywords: ['browser', 'chromium', 'gui', 'click', 'form', 'scrape', 'loop', 'filter', 'observe', 'dom', '点击', '抓取', '表单', '批量'],
     summary:

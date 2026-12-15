@@ -32,7 +32,7 @@ test('searchCodeModeRecipes matches spreadsheets, webpages, reports, charts, and
   assert.equal(chartMatches[0].id, 'charts_images_svg');
 
   const guiMatches = searchCodeModeRecipes('browser form click loop');
-  assert.equal(guiMatches[0].id, 'gui_loop_batch');
+  assert.equal(guiMatches[0].id, 'gui_loop_automation');
 });
 
 test('CodeModeDispatcher runs real Python script with bidirectional hi0.* RPC, phase, deliver, and result', async () => {
@@ -352,15 +352,17 @@ test('Hub always exposes 4-tool Code Mode on /api/mcp/tools (legacy external exp
   }
 });
 
-test('Code Mode v1.1: local zero-RPC hi0.ui.wait, auto-chunking batch > 12 steps, workspacePath mount (Chinese name), and stale MCP session 404', async () => {
+test('Code Mode v1.1: local zero-RPC hi0.ui.wait, aligned hi0.ui.type/screenshot/pointer contracts, native linked folder workspacePath, and graceful stale MCP session', async () => {
   const wsDir = mkdtempSync(join(tmpdir(), 'hi0-cm-v11-'));
+  const spaceDir = join(wsDir, 'space');
   const chineseHostDir = join(wsDir, '未命名文件夹');
+  mkdirSync(spaceDir, { recursive: true });
   mkdirSync(chineseHostDir, { recursive: true });
-  const rpcCalls: Array<{ method: string; stepLen?: number }> = [];
+  const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
 
   const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
   try {
-    // 1. Local zero-RPC wait + transparent batch auto-chunking (27 steps -> 12 + 12 + 3) in Python
+    // 1. Local zero-RPC wait + aligned Python SDK contracts (ui.type submit=True, ui.screenshot target=..., ui.pointer right_click)
     const pyRes = await dispatcher.execute({
       language: 'python',
       cwd: wsDir,
@@ -369,31 +371,33 @@ test('Code Mode v1.1: local zero-RPC hi0.ui.wait, auto-chunking batch > 12 steps
 w1 = hi0.ui.wait(15)
 w2 = hi0.ui.wait(15)
 w3 = hi0.ui.wait(100, settled=True)
-steps = [{"action": "press", "key": "Tab"} for _ in range(27)]
-b = hi0.ui.act("batch", app="libreoffice-calc", steps=steps)
-hi0.result({"localWait": w1.get("local"), "chunks": b.get("chunks"), "executed": b.get("executedSteps")})
+hi0.ui.type("hello", submit=True)
+hi0.ui.screenshot(target="window", app="chromium")
+hi0.ui.pointer("right_click", x=42, y=84)
+hi0.result({"localWait": w1.get("local")})
 `,
       onRpcCall: async (req) => {
-        const steps = Array.isArray(req.params.steps) ? req.params.steps.length : undefined;
-        rpcCalls.push({ method: req.method, ...(steps !== undefined ? { stepLen: steps } : {}) });
-        return { id: req.id, ok: true, data: { executedSteps: steps ?? 1 } };
+        rpcCalls.push({ method: req.method, params: req.params });
+        return { id: req.id, ok: true, data: { ok: true } };
       },
     });
     assert.equal(pyRes.ok, true, pyRes.stderrTail);
-    assert.deepEqual(pyRes.result, { localWait: true, chunks: 3, executed: 27 });
-    // Pure waits cost 0 RPCs; only conditional wait (1) + 3 batch chunks (12, 12, 3) = 4 total RPCs!
+    assert.deepEqual(pyRes.result, { localWait: true });
+    // Pure waits cost 0 RPCs; conditional wait + type + screenshot + pointer = 4 RPCs
     assert.equal(pyRes.rpcCount, 4);
-    assert.deepEqual(rpcCalls, [
-      { method: 'ui_wait' },
-      { method: 'ui_act', stepLen: 12 },
-      { method: 'ui_act', stepLen: 12 },
-      { method: 'ui_act', stepLen: 3 },
-    ]);
+    assert.equal(rpcCalls[0]?.method, 'ui_wait');
+    assert.equal(rpcCalls[1]?.method, 'ui_type');
+    assert.equal(rpcCalls[1]?.params.submit, true);
+    assert.equal(rpcCalls[1]?.params.pressEnter, true);
+    assert.equal(rpcCalls[2]?.method, 'ui_screenshot');
+    assert.equal(rpcCalls[2]?.params.target, 'window');
+    assert.equal(rpcCalls[3]?.method, 'ui_pointer');
+    assert.equal(rpcCalls[3]?.params.action, 'right_click');
 
-    // 2. Hub HTTP MCP: stale Mcp-Session-Id returns 404; hi0_search(workspacePath) mounts Chinese host folder
+    // 2. Hub HTTP MCP: stale Mcp-Session-Id gracefully accepted; hi0_search(workspacePath) resolves native linked /projects/<name>
     const hub = await createHubServer({
       port: 0,
-      workspaceDir: wsDir,
+      workspaceDir: spaceDir,
       initialControlState: 'AGENT_CONTROL',
       codeModeSpawnSpec: localPythonSpawnSpec,
     });
@@ -402,11 +406,19 @@ hi0.result({"localWait": w1.get("local"), "chunks": b.get("chunks"), "executed":
       const cursorReg = await fetch(`${hub.url}/api/users`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ id: 'cursor', displayName: 'Cursor' }),
+        body: JSON.stringify({ id: 'cursor', displayName: 'Grok Build' }),
       });
       const cursorJson = (await cursorReg.json()) as { token?: string };
       assert.ok(cursorJson.token);
       const cursorAuth = { Authorization: `Bearer ${cursorJson.token}` };
+
+      // Pre-link host folder via human API -> mounts natively at /projects/<name>
+      const linkRes = await fetch(`${hub.url}/api/space/linked-folders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ hostPath: chineseHostDir, name: '未命名文件夹' }),
+      });
+      assert.equal(linkRes.status, 200);
 
       // Post-restart unknown Mcp-Session-Id MUST be gracefully accepted (never brick clients that don't auto-reinit on 404)
       const staleRes = await fetch(`${hub.url}/mcp?user=cursor`, {
@@ -420,7 +432,7 @@ hi0.result({"localWait": w1.get("local"), "chunks": b.get("chunks"), "executed":
       });
       assert.equal(staleRes.status, 200);
 
-      // Fresh initialize + hi0_search(workspacePath=chineseHostDir) auto-mounts /host/未命名文件夹
+      // Fresh initialize + hi0_search(workspacePath=chineseHostDir) resolves native /projects/<name>
       const initRes = await fetch(`${hub.url}/mcp?user=cursor`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...cursorAuth },
@@ -428,7 +440,7 @@ hi0.result({"localWait": w1.get("local"), "chunks": b.get("chunks"), "executed":
           jsonrpc: '2.0',
           id: 1,
           method: 'initialize',
-          params: { protocolVersion: '2024-11-05', clientInfo: { name: 'Cursor' } },
+          params: { protocolVersion: '2024-11-05', clientInfo: { name: 'Grok Build' } },
         }),
       });
       assert.equal(initRes.status, 200);
@@ -457,36 +469,8 @@ hi0.result({"localWait": w1.get("local"), "chunks": b.get("chunks"), "executed":
         };
       };
       assert.equal(searchData.ok, true);
-      // Without a FUSE VM running, defaultCwd safely falls back to /workspace/out with syncMode=deliver_mirror
-      assert.equal(searchData.data?.defaultCwd, '/workspace/out');
-      assert.equal(searchData.data?.mountedWorkspace?.containerPath, '/host/未命名文件夹');
-      assert.equal(searchData.data?.mountedWorkspace?.syncMode, 'deliver_mirror');
-
-      // Dual-guarantee host workspace copy: delivering a /workspace/out file mirrors it into the bound host folder
-      mkdirSync(join(wsDir, 'out'), { recursive: true });
-      const wsFile = join(wsDir, 'out', 'model.xlsx');
-      writeFileSync(wsFile, 'excel-bytes', 'utf8');
-      const deliverRes = await fetch(`${hub.url}/mcp?user=cursor`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid, ...cursorAuth },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 3,
-          method: 'tools/call',
-          params: {
-            name: 'hi0_execute',
-            arguments: {
-              language: 'python',
-              code: 'hi0.deliver("/workspace/out/model.xlsx", "2026 SaaS 模型")',
-            },
-          },
-        }),
-      });
-      assert.equal(deliverRes.status, 200);
-      const { existsSync, readFileSync } = await import('node:fs');
-      const mirroredPath = join(chineseHostDir, 'model.xlsx');
-      assert.equal(existsSync(mirroredPath), true, 'Expected delivered file mirrored into host workspace folder');
-      assert.equal(readFileSync(mirroredPath, 'utf8'), 'excel-bytes');
+      assert.ok(searchData.data?.mountedWorkspace?.containerPath.startsWith('/projects/'));
+      assert.equal(searchData.data?.mountedWorkspace?.syncMode, 'linked_folder');
     } finally {
       await hub.close();
     }

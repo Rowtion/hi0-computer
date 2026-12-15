@@ -21,7 +21,8 @@ import {
   type HostMcpClientId,
   type HostMcpClientStatus,
 } from './host-mcp.js';
-import type { VmRuntimeKind } from './platform.js';
+import { getDefaultBaseDataDir, type VmRuntimeKind } from './platform.js';
+import { OsUserManager } from './users.js';
 import {
   executeUninstall,
   inspectUninstallPlan,
@@ -612,6 +613,7 @@ export interface RunInitOptions {
 }
 
 export function runInit(options: RunInitOptions = {}, deps: Hi0CliDeps = {}): InitReport {
+  const platform = deps.platform ?? process.platform;
   const homeDir = deps.homeDir ?? homedir();
   const env = deps.env ?? process.env;
   const hubUrl = normalizeHubUrl(deps.hubUrl ?? env.HI0_HUB_URL);
@@ -619,12 +621,19 @@ export function runInit(options: RunInitOptions = {}, deps: Hi0CliDeps = {}): In
   const dryRun = Boolean(options.dryRun);
   const warnings: string[] = [];
 
+  const baseDataDir =
+    deps.baseDataDir ?? env.HI0_DATA_DIR ?? getDefaultBaseDataDir({ platform, homeDir });
+  const osUsers = new OsUserManager({
+    storePath: dryRun ? null : join(baseDataDir, 'users.json'),
+  });
+
   const registry = new HostMcpRegistry({
     homeDir,
     hubUrl,
     stdioCommand: deps.stdioCommand ?? process.execPath,
     stdioScriptPath: resolveStdioScriptPath(deps.stdioScriptPath),
     pathExists: checkExists,
+    getClientToken: (uid) => osUsers.get(uid)?.token,
   });
 
   const clientResults: InitClientResult[] = [];
@@ -683,7 +692,8 @@ export function runInit(options: RunInitOptions = {}, deps: Hi0CliDeps = {}): In
         continue;
       }
       try {
-        const installed = registry.install(id);
+        const osUser = osUsers.resolveOrCreate(id, 'mcp-host');
+        const installed = registry.install(id, { token: osUser.token });
         clientResults.push({
           id,
           name: installed.client.name,

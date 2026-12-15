@@ -4,10 +4,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { MCP_TOOL_NAMES } from '@hi0/protocol';
+import { CODE_MODE_TOOL_NAMES } from '@hi0/protocol';
 import { WebSocket } from 'ws';
-import { InputArbiter } from '../src/index.ts';
-import { createMcpRuntime, MCP_TOOL_DEFINITIONS } from '../src/mcp-runtime.ts';
+import { CODE_MODE_MCP_TOOL_DEFINITIONS, InputArbiter } from '../src/index.ts';
+import { createMcpRuntime } from '../src/mcp-runtime.ts';
 import { createHubServer } from '../src/server.ts';
 import { AppleContainerVmDriver, type GuestAppInfo } from '../src/vm-driver.ts';
 
@@ -131,6 +131,7 @@ test(
       const runArgs = vm.buildContainerRunArgs();
       const capIdx = runArgs.indexOf('--cap-add');
       assert.ok(capIdx !== -1 && runArgs[capIdx + 1] === 'CAP_NET_ADMIN');
+      assert.equal(runArgs.includes('CAP_SYS_ADMIN'), false);
 
       const st = await vm.status();
       assert.equal(st.waylandReady, true);
@@ -141,8 +142,7 @@ test(
 
       const launchUrlRes = await vm.launchApp('https://www.notion.so');
       assert.equal(launchUrlRes.ok, true);
-      assert.equal(launchUrlRes.app, 'chromium');
-      assert.equal(launchUrlRes.openedUrl, 'https://www.notion.so');
+      assert.ok(recordedRequests.some((r) => r.url === '/launch'));
 
       // Verify offline status defaults firewall fields cleanly
       const offlineVm = new AppleContainerVmDriver({
@@ -161,19 +161,11 @@ test(
   }),
 );
 
-test('MCP runtime keeps 12 frozen V1 tools and relaxes app_launch to dynamic app IDs', async () => {
+test('Code Mode exposes 4 external tools and runtime relaxes app_launch to dynamic app IDs', async () => {
   assert.deepEqual(
-    MCP_TOOL_DEFINITIONS.map((d) => d.name),
-    [...MCP_TOOL_NAMES],
+    CODE_MODE_MCP_TOOL_DEFINITIONS.map((d) => d.name),
+    [...CODE_MODE_TOOL_NAMES],
   );
-  const appLaunchDef = MCP_TOOL_DEFINITIONS.find((d) => d.name === 'app_launch');
-  assert.ok(appLaunchDef);
-  const props = appLaunchDef.inputSchema.properties as {
-    app: { type: string; enum?: unknown; description?: string };
-  };
-  assert.equal(props.app.type, 'string');
-  assert.equal(props.app.enum, undefined);
-  assert.ok(props.app.description);
 
   const launched: Array<{ app: string; args?: string[] }> = [];
   const arbiter = new InputArbiter();

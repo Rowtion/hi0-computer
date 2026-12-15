@@ -3,11 +3,11 @@
   "name": "hi0-computer",
   "displayName": "Hi0 Computer",
   "version": "0.3.0",
-  "description": "Isolated Linux desktop and interactive Deliverable Studios inside Antigravity via Code Mode MCP and MCP Apps.",
+  "description": "Isolated Linux desktop with live viewing and Human Takeover inside Antigravity via Code Mode MCP and MCP Apps.",
   "logo": "icon.svg",
   "suggestedPrompts": [
     "Open GitHub Trending in Hi0 Computer and summarize today's top repositories",
-    "Build a live interactive report Studio in Hi0 Computer",
+    "Analyze the workspace CSV and deliver a polished interactive HTML report in Hi0 Computer",
     "Visually inspect and debug our local web app in Hi0 Computer"
   ],
   "category": [
@@ -27,7 +27,6 @@
     "sandbox",
     "linux",
     "browser",
-    "studio",
     "hi0"
   ]
 }

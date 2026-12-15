@@ -20,9 +20,10 @@ import {
   type LinkedHostFolder,
 } from './space-config.js';
 import { ensureAppleContainerKernelFromMirror } from './apple-container-installer.js';
+import type { ContainerEgressProxyEndpoint } from './egress-proxy.js';
 import {
   DEFAULT_NETWORK_EGRESS_POLICY,
-  HI0_EGRESS_FIREWALL_APPLY_PY,
+  loadFirewallScript,
   normalizeNetworkEgressPolicy,
   type NetworkEgressApplyOptions,
   type NetworkEgressApplyStatus,
@@ -30,6 +31,7 @@ import {
 } from './network-egress.js';
 import {
   buildGuestCapLockedUserExecArgs,
+  DEFAULT_WSL_CGROUP_PATH,
   GUEST_SETPRIV_ARGS,
   GUEST_USER_HOME,
   GUEST_USER_NAME,
@@ -371,6 +373,10 @@ export interface VmDriverOptions {
   workspaceDir?: string;
   linkedFolders?: LinkedHostFolder[];
   egressPolicy?: NetworkEgressPolicy;
+  /** Optional container-reachable HostEgressProxy endpoint (`http://<hostGatewayIp>:<port>`). */
+  egressProxyEndpoint?: ContainerEgressProxyEndpoint | null;
+  /** Optional async resolver invoked before container launch / firewall push to bind/discover the live container proxy endpoint. */
+  resolveEgressProxyEndpoint?: () => Promise<ContainerEgressProxyEndpoint | null>;
   /**
    * Optional explicit per-boot `HI0_LAUNCHER_TOKEN` shared between Hub and `guest_launcher.py`.
    * When omitted in container modes, a fresh 256-bit random token is provisioned per boot.
@@ -506,19 +512,17 @@ export function resolveAllowedShellCwd(requestedCwd?: string): string {
   if (resolvedCwd === '/workspace' || resolvedCwd.startsWith('/workspace/')) {
     return resolvedCwd;
   }
-  if (resolvedCwd === '/projects' || resolvedCwd === '/host') {
+  if (resolvedCwd === '/projects') {
     return resolvedCwd;
   }
-  for (const prefix of ['/projects/', '/host/'] as const) {
-    if (resolvedCwd.startsWith(prefix)) {
-      const rest = resolvedCwd.slice(prefix.length);
-      const mountName = rest.split('/')[0] ?? '';
-      if (/^[A-Za-z0-9._-]+$/.test(mountName) && mountName !== '.' && mountName !== '..') {
-        return resolvedCwd;
-      }
+  if (resolvedCwd.startsWith('/projects/')) {
+    const rest = resolvedCwd.slice('/projects/'.length);
+    const mountName = rest.split('/')[0] ?? '';
+    if (/^[A-Za-z0-9._-]+$/.test(mountName) && mountName !== '.' && mountName !== '..') {
+      return resolvedCwd;
     }
   }
-  throw new Error(`Working directory must stay inside /workspace, /projects, or /host: ${resolvedCwd}`);
+  throw new Error(`Working directory must stay inside /workspace or /projects: ${resolvedCwd}`);
 }
 
 export abstract class BaseHttpGuestVmDriver {
@@ -536,7 +540,8 @@ export abstract class BaseHttpGuestVmDriver {
   workspaceDir: string;
   linkedFolders: LinkedHostFolder[];
   egressPolicy: NetworkEgressPolicy | null;
-  readonly profileDir: string;
+  egressProxyEndpoint: ContainerEgressProxyEndpoint | null;
+  private resolveEgressProxyEndpointFn: (() => Promise<ContainerEgressProxyEndpoint | null>) | null;
   readonly appsDir: string;
   readonly localMode: boolean;
 
@@ -562,7 +567,8 @@ export abstract class BaseHttpGuestVmDriver {
     this.egressPolicy = options.egressPolicy
       ? normalizeNetworkEgressPolicy(options.egressPolicy)
       : null;
-    this.profileDir = join(this.baseDataDir, 'browser-profile');
+    this.egressProxyEndpoint = options.egressProxyEndpoint ?? null;
+    this.resolveEgressProxyEndpointFn = options.resolveEgressProxyEndpoint ?? null;
     this.appsDir = join(this.baseDataDir, 'apps');
     this.localMode = Boolean(options.localMode);
     if (options.launcherToken !== undefined) {
@@ -650,16 +656,14 @@ export abstract class BaseHttpGuestVmDriver {
       );
     }
     ensureSpaceSubdirs(this.workspaceDir);
-    for (const internalDir of [this.profileDir, this.appsDir]) {
-      if (!existsSync(internalDir)) {
-        mkdirSync(internalDir, { recursive: true });
-      }
-      if (process.platform !== 'win32') {
-        try {
-          chmodSync(internalDir, 0o755);
-        } catch {
-          // Non-fatal
-        }
+    if (!existsSync(this.appsDir)) {
+      mkdirSync(this.appsDir, { recursive: true });
+    }
+    if (process.platform !== 'win32') {
+      try {
+        chmodSync(this.appsDir, 0o755);
+      } catch {
+        // Non-fatal
       }
     }
     const mountIdPath = join(this.appsDir, '.hi0-mount-id');
@@ -688,20 +692,50 @@ export abstract class BaseHttpGuestVmDriver {
     options?: { cwd?: string; user?: 'root' | 'shelluser' | 'guiuser'; interactive?: boolean },
   ): GuestExecSpec;
 
-  buildDockerRelaySpawnSpec(): GuestExecSpec {
-    return this.buildGuestPythonSpawnSpec(['/usr/local/lib/hi0/hi0_docker_proxy.py'], {
-      cwd: '/workspace',
-      user: 'root',
-      interactive: true,
-    });
+  setEgressProxyEndpoint(endpoint: ContainerEgressProxyEndpoint | null): void {
+    this.egressProxyEndpoint = endpoint;
   }
 
-  buildHostFsRelaySpawnSpec(): GuestExecSpec {
-    return this.buildGuestPythonSpawnSpec(['-u', '/usr/local/lib/hi0/hi0_hostfs_fuse.py'], {
-      cwd: '/workspace',
-      user: 'root',
-      interactive: true,
-    });
+  setEgressProxyEndpointResolver(
+    resolver: (() => Promise<ContainerEgressProxyEndpoint | null>) | null,
+  ): void {
+    this.resolveEgressProxyEndpointFn = resolver;
+  }
+
+  protected async refreshEgressProxyEndpoint(): Promise<ContainerEgressProxyEndpoint | null> {
+    if (this.resolveEgressProxyEndpointFn) {
+      try {
+        const resolved = await this.resolveEgressProxyEndpointFn();
+        if (resolved) {
+          this.egressProxyEndpoint = resolved;
+        }
+      } catch {
+        // Keep last known endpoint if gateway detection transiently fails
+      }
+    }
+    return this.egressProxyEndpoint;
+  }
+
+  protected buildEgressProxyEnvEntries(): string[] {
+    const ep = this.egressProxyEndpoint;
+    if (!ep || !ep.url) return [];
+    const noProxy = 'localhost,127.0.0.1,::1,.localhost';
+    const entries = [
+      `HI0_EGRESS_PROXY_URL=${ep.url}`,
+      `HI0_EGRESS_PROXY_PORT=${ep.port}`,
+      `HTTP_PROXY=${ep.url}`,
+      `HTTPS_PROXY=${ep.url}`,
+      `http_proxy=${ep.url}`,
+      `https_proxy=${ep.url}`,
+      `ALL_PROXY=${ep.url}`,
+      `all_proxy=${ep.url}`,
+      `NO_PROXY=${noProxy}`,
+      `no_proxy=${noProxy}`,
+    ];
+    if (ep.hostGatewayIp) {
+      entries.push(`HI0_HOST_GATEWAY_IP=${ep.hostGatewayIp}`);
+    }
+    return entries;
   }
 
   /**
@@ -1056,47 +1090,6 @@ export abstract class BaseHttpGuestVmDriver {
     const trimmedApp = app.trim();
     if (/^(?:libreoffice|soffice|scalc|swriter|simpress)/i.test(trimmedApp)) {
       await this.ensureLibreOfficeNoAlienWarning();
-    }
-    const browserTabUrl =
-      /^https?:\/\//i.test(trimmedApp) && (!args || args.length === 0)
-        ? trimmedApp
-        : trimmedApp === 'chromium' &&
-            args &&
-            args.length === 1 &&
-            typeof args[0] === 'string' &&
-            args[0].trim().length > 0 &&
-            !args[0].trim().startsWith('-')
-          ? args[0].trim()
-          : null;
-    if (browserTabUrl) {
-      try {
-        const tabRes = await fetch(`http://127.0.0.1:${this.launcherPort}/browser/tabs/new`, {
-          method: 'POST',
-          headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ url: browserTabUrl }),
-          signal: AbortSignal.timeout(10_000),
-        });
-        if (tabRes.ok) {
-          const tabBody = (await tabRes.json()) as {
-            ok?: boolean;
-            tab?: { id?: string; url?: string; targetId?: string | null };
-            tabs?: unknown[];
-          };
-          if (tabBody.ok) {
-            return {
-              ok: true,
-              app: 'chromium',
-              alreadyRunning: (tabBody.tabs?.length ?? 0) > 1,
-              openedUrl: tabBody.tab?.url ?? browserTabUrl,
-              ...(tabBody.tab?.targetId ? { targetId: tabBody.tab.targetId } : {}),
-              ...(tabBody.tab?.id ? { tabId: tabBody.tab.id } : {}),
-              cdp: true,
-            };
-          }
-        }
-      } catch {
-        // Fall back to standard /launch endpoint if /browser/tabs/new is unavailable
-      }
     }
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/launch`, {
       method: 'POST',
@@ -1610,16 +1603,37 @@ export abstract class BaseHttpGuestVmDriver {
       };
     }
     try {
-      const payloadArg = JSON.stringify({
-        ...normalized,
+      await this.refreshEgressProxyEndpoint();
+      const payloadObj: Record<string, unknown> = {
+        mode: normalized.mode,
+        allowedDomains: normalized.allowedDomains,
+        ...(this.egressProxyEndpoint
+          ? {
+              egressProxyUrl: this.egressProxyEndpoint.url,
+              hostGatewayIp: this.egressProxyEndpoint.hostGatewayIp,
+              egressProxyPort: this.egressProxyEndpoint.port,
+            }
+          : {}),
+        ...(this.runtime === 'wsl2'
+          ? {
+              wslCgroupPath: DEFAULT_WSL_CGROUP_PATH,
+              displayPort: this.displayPort,
+              launcherPort: this.launcherPort,
+            }
+          : {
+              displayPort: 48080,
+              launcherPort: 48081,
+            }),
         ...(applyOptions?.refreshIfChanged ? { refreshIfChanged: true } : {}),
-      });
-      // Pipe the host-authoritative Python firewall script over stdin (`python3 - <payload>`)
+      };
+      const payloadArg = JSON.stringify(payloadObj);
+      const firewallScript = loadFirewallScript();
+      // Pipe the single-source `container/firewall.sh` over stdin (`/bin/sh -s -- <payload>`)
       // via root exec so container-disk firewall.sh cannot be tampered with and Windows WSL 2
       // never hits Win32's 32,767-char CreateProcessW command-line limit.
-      const execResult = await this.execGuestRootCommand(['python3', '-', payloadArg], {
+      const execResult = await this.execGuestRootCommand(['/bin/sh', '-s', '--', payloadArg], {
         timeoutMs: 15_000,
-        stdin: HI0_EGRESS_FIREWALL_APPLY_PY,
+        stdin: firewallScript,
         maxBufferBytes: 1024 * 1024,
       });
       if (!execResult.ok) {
@@ -1648,18 +1662,11 @@ export abstract class BaseHttpGuestVmDriver {
         firewallActive: Boolean(parsed.firewallActive),
         mode: normalized.mode,
         allowedDomains: normalized.allowedDomains,
-        ...(typeof parsed.resolvedIpCount === 'number' ? { resolvedIpCount: parsed.resolvedIpCount } : {}),
-        ...(typeof parsed.resolvedIpv4Count === 'number' ? { resolvedIpv4Count: parsed.resolvedIpv4Count } : {}),
-        ...(typeof parsed.resolvedIpv6Count === 'number' ? { resolvedIpv6Count: parsed.resolvedIpv6Count } : {}),
-        ...(Array.isArray(parsed.unresolvedDomains)
-          ? {
-              unresolvedDomains: parsed.unresolvedDomains.filter(
-                (d): d is string => typeof d === 'string',
-              ),
-            }
+        ...(typeof parsed.egressProxyHost === 'string' || parsed.egressProxyHost === null
+          ? { egressProxyHost: parsed.egressProxyHost as string | null }
           : {}),
-        ...(typeof parsed.filteredNonGlobalCount === 'number'
-          ? { filteredNonGlobalCount: parsed.filteredNonGlobalCount }
+        ...(typeof parsed.egressProxyPort === 'number' || parsed.egressProxyPort === null
+          ? { egressProxyPort: parsed.egressProxyPort as number | null }
           : {}),
         ...(typeof parsed.ipv6Active === 'boolean' ? { ipv6Active: parsed.ipv6Active } : {}),
         ...(typeof parsed.ipv6Error === 'string' && parsed.ipv6Error ? { ipv6Error: parsed.ipv6Error } : {}),
@@ -1668,6 +1675,12 @@ export abstract class BaseHttpGuestVmDriver {
           : {}),
         ...(applyMethod ? { applyMethod } : {}),
         ...(typeof parsed.unchanged === 'boolean' ? { unchanged: parsed.unchanged } : {}),
+        ...(typeof parsed.wslConfinement === 'string' && parsed.wslConfinement
+          ? { wslConfinement: parsed.wslConfinement }
+          : {}),
+        ...(typeof parsed.wslCgroupPath === 'string' && parsed.wslCgroupPath
+          ? { wslCgroupPath: parsed.wslCgroupPath }
+          : {}),
         ...(typeof parsed.warning === 'string' && parsed.warning ? { warning: parsed.warning } : {}),
         ...(typeof parsed.error === 'string' && parsed.error ? { error: parsed.error } : {}),
         appliedAt: Date.now(),
@@ -1757,8 +1770,6 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
       this.vmName,
       '--cap-add',
       'CAP_NET_ADMIN',
-      '--cap-add',
-      'CAP_SYS_ADMIN',
       '-c',
       String(this.cpus),
       '-m',
@@ -1784,10 +1795,9 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
             `HI0_EGRESS_ALLOWED_DOMAINS=${this.egressPolicy.allowedDomains.join(',')}`,
           ]
         : []),
+      ...this.buildEgressProxyEnvEntries().flatMap((entry) => ['-e', entry]),
       '--mount',
       `type=virtiofs,source=${this.workspaceDir},target=/workspace`,
-      '--mount',
-      `type=virtiofs,source=${this.profileDir},target=/var/lib/hi0-browser-profile`,
       '--mount',
       `type=virtiofs,source=${this.appsDir},target=/opt/hi0-apps`,
     ];
@@ -1966,6 +1976,7 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
         // Ignore if not found
       }
       this.rotateLauncherToken();
+      await this.refreshEgressProxyEndpoint();
       await this.runContainer(this.buildContainerRunArgs(), 60_000);
     }
   }

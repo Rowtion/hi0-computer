@@ -21,9 +21,7 @@ import {
   resolveCompactWindowRef,
 } from './compact-snapshot.js';
 import type { HostBrowserRuntimeBridge } from './host-browser-routes.js';
-import type { HarnessRootEntry } from './hostfs-relay.js';
 import type { CropRegion } from './image-codec.js';
-import { MCP_TOOL_DEFINITIONS, type McpToolSchemaDescriptor } from './mcp-tool-schemas.js';
 import {
   isSensitiveFieldMeta,
   REDACTED_VALUE,
@@ -70,7 +68,11 @@ import type {
   VmStatus,
 } from './vm-driver.js';
 
-export { MCP_TOOL_DEFINITIONS, type McpToolSchemaDescriptor };
+export interface McpToolSchemaDescriptor {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
 
 export interface RuntimeHighlightPayload {
   x: number;
@@ -237,11 +239,10 @@ async function waitForLaunchedWindow(
   app: string,
   info?: GuestAppInfo,
   timeoutMs = 3500,
-  options?: { beforeKeys?: Set<string>; args?: string[]; tabId?: string; resolvedApp?: string },
+  options?: { beforeKeys?: Set<string>; args?: string[]; resolvedApp?: string },
 ) {
   const needles = buildAppWindowNeedles(app, info, options?.resolvedApp);
   const directTarget = isDirectLaunchTarget(app);
-  const tabAppIdNeedle = undefined;
   const argNeedles: string[] = [];
   for (const rawArg of options?.args ?? []) {
     const clean = rawArg.trim();
@@ -258,8 +259,6 @@ async function waitForLaunchedWindow(
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const wins = shadow.windows();
-    const matchesTab = (w: { appId: string }) =>
-      Boolean(tabAppIdNeedle && w.appId.toLowerCase().includes(tabAppIdNeedle));
     const matchesApp = (w: { appId: string; title: string }) => {
       const appId = w.appId.toLowerCase();
       const title = w.title.toLowerCase();
@@ -270,18 +269,12 @@ async function waitForLaunchedWindow(
       return argNeedles.length > 0 && argNeedles.some((n) => title.includes(n));
     };
 
-    // 0. Exact browser tab window match when guest_launcher returned tabId (e.g. canvas, chromium URL)
-    if (tabAppIdNeedle) {
-      const exactTab = wins.find((w) => matchesTab(w));
-      if (exactTab) return exactTab;
-    }
-
     // 1. Prefer a brand-new window matching arg or app (or any newly mapped window for browser/direct launches)
     if (beforeKeys && beforeKeys.size > 0) {
       const brandNew =
         wins.find((w) => !beforeKeys.has(w.key) && matchesArg(w)) ??
         wins.find((w) => !beforeKeys.has(w.key) && matchesApp(w)) ??
-        (directTarget || options?.resolvedApp === 'chromium' || app.trim().toLowerCase() === 'canvas'
+        (directTarget || options?.resolvedApp === 'chromium'
           ? wins.find((w) => !beforeKeys.has(w.key))
           : undefined);
       if (brandNew) return brandNew;
@@ -374,51 +367,6 @@ function extractUrlHostPath(rawUrl?: string): { host?: string; path?: string; is
   }
 }
 
-const KNOWN_ELECTRON_CDP_ROUTES: ReadonlyArray<{
-  cdpPort: number;
-  ids: readonly string[];
-  wmAppIds: readonly string[];
-}> = [
-  {
-    cdpPort: 9230,
-    ids: ['vscode', 'app-vscode', 'code', 'visual studio code'],
-    wmAppIds: ['code', 'code-url-handler', 'com.microsoft.vscode', 'vscode'],
-  },
-  {
-    cdpPort: 9231,
-    ids: ['obsidian', 'app-obsidian'],
-    wmAppIds: ['obsidian', 'md.obsidian.obsidian'],
-  },
-];
-
-function matchKnownElectronCdpPort(
-  app?: string,
-  win?: { appId: string; title: string },
-): number | undefined {
-  const appClean = app?.trim().toLowerCase();
-  if (appClean) {
-    for (const entry of KNOWN_ELECTRON_CDP_ROUTES) {
-      if (entry.ids.includes(appClean) || entry.wmAppIds.includes(appClean)) {
-        return entry.cdpPort;
-      }
-    }
-    return undefined;
-  }
-  const winAppLower = (win?.appId || '').trim().toLowerCase();
-  if (!winAppLower) return undefined;
-  for (const entry of KNOWN_ELECTRON_CDP_ROUTES) {
-    if (entry.wmAppIds.includes(winAppLower) || entry.ids.includes(winAppLower)) {
-      return entry.cdpPort;
-    }
-  }
-  for (const entry of KNOWN_ELECTRON_CDP_ROUTES) {
-    if (entry.wmAppIds.some((w) => w.length >= 4 && winAppLower.includes(w))) {
-      return entry.cdpPort;
-    }
-  }
-  return undefined;
-}
-
 export function resolveCdpRoute(
   app?: string,
   win?: { appId: string; title: string },
@@ -432,17 +380,12 @@ export function resolveCdpRoute(
     };
   }
 
-  const electronPort = matchKnownElectronCdpPort(app, app ? undefined : win);
-  if (electronPort !== undefined) {
-    return { useCdp: true, cdpPort: electronPort };
-  }
-
   if (app) {
     const l = app.trim().toLowerCase();
     if (l.startsWith('http://') || l.startsWith('https://') || l.startsWith('file://')) {
       return { useCdp: true, isBrowserUrl: true };
     }
-    if (l.includes('chrom') || l.includes('browser') || l === 'canvas') {
+    if (l.includes('chrom') || l.includes('browser')) {
       return { useCdp: true };
     }
     return { useCdp: false };
@@ -709,12 +652,6 @@ export function createMcpRuntime(options: {
       hostForwardPort?: number | null;
     }>
   >;
-  getDockerRelayStatus?: () => {
-    enabled: boolean;
-    active: boolean;
-    guestSocketPath: string;
-  };
-  getHarnessRoots?: (sessionId?: string) => HarnessRootEntry[];
   waitForHandback?: (req: { timeoutMs: number; reason: string }) => Promise<{
     handedBack: boolean;
     cancelled?: boolean;
@@ -1701,50 +1638,6 @@ export function createMcpRuntime(options: {
     }
   }
 
-  async function attachPostActionObserve(
-    res: ToolResponse<unknown>,
-    hint: { windowId?: string; app?: string; targetId?: string; cdpPort?: number },
-    hooks?: {
-      onShellChunk?: (stream: 'stdout' | 'stderr', chunk: string) => void;
-      onHighlight?: (highlight: RuntimeHighlightPayload) => void;
-      userId?: string;
-    },
-  ): Promise<ToolResponse<unknown>> {
-    if (!res.ok || !res.data || typeof res.data !== 'object') return res;
-    try {
-      const obs = await executeToolInner(
-        'ui_observe',
-        {
-          ...(hint.windowId ? { windowId: hint.windowId } : {}),
-          ...(hint.app ? { app: hint.app } : {}),
-          ...(hint.targetId ? { targetId: hint.targetId } : {}),
-          ...(hint.cdpPort !== undefined ? { cdpPort: hint.cdpPort } : {}),
-          maxNodes: 35,
-          includeOffscreen: false,
-        },
-        hooks,
-      );
-      if (!obs.ok || !obs.data || typeof obs.data !== 'object') return res;
-      const obsData = obs.data as Record<string, unknown>;
-      return {
-        ...res,
-        data: {
-          ...(res.data as Record<string, unknown>),
-          autoObserve: {
-            channel: obsData.channel,
-            snapshotId: obsData.snapshotId,
-            windowId: obsData.windowId ?? null,
-            title: obsData.windowTitle ?? obsData.title ?? '',
-            totalNodes: obsData.totalNodes ?? 0,
-            nodes: obsData.nodes ?? [],
-          },
-        },
-      };
-    } catch {
-      return res;
-    }
-  }
-
   async function executeTool(
     tool: McpToolName,
     input: Record<string, unknown> = {},
@@ -1773,43 +1666,6 @@ export function createMcpRuntime(options: {
     },
   ): Promise<ToolResponse<unknown>> {
     let res = await executeToolInner(tool, input, hooks);
-
-    // Auto-Observe Delta: when ui_act opens a new dialog/window (or includeObserve=true),
-    // attach compact semantic nodes in the same turn to eliminate a follow-up ui_observe round-trip.
-    if (res.ok && res.data && typeof res.data === 'object' && input.includeObserve !== false) {
-      const dataObj = res.data as Record<string, unknown>;
-      const winDelta =
-        dataObj.windowDelta && typeof dataObj.windowDelta === 'object'
-          ? (dataObj.windowDelta as { opened?: Array<{ windowId?: string; appId?: string }> })
-          : undefined;
-      const firstOpened = Array.isArray(winDelta?.opened) ? winDelta.opened[0] : undefined;
-      const launchedWin =
-        tool === 'app_launch' && dataObj.window && typeof dataObj.window === 'object'
-          ? (dataObj.window as { windowId?: string; appId?: string })
-          : undefined;
-      const shouldAutoObserve =
-        (tool === 'ui_act' && (Boolean(firstOpened) || input.includeObserve === true)) ||
-        (tool === 'app_launch' && input.includeObserve === true);
-
-      if (shouldAutoObserve) {
-        res = await attachPostActionObserve(
-          res,
-          {
-            windowId:
-              firstOpened?.windowId ??
-              launchedWin?.windowId ??
-              (typeof input.windowId === 'string' ? input.windowId : undefined),
-            app:
-              firstOpened?.appId ??
-              launchedWin?.appId ??
-              (typeof input.app === 'string' ? input.app : undefined),
-            targetId: typeof input.targetId === 'string' ? input.targetId : undefined,
-            cdpPort: parseValidCdpPort(input.cdpPort),
-          },
-          hooks,
-        );
-      }
-    }
 
     if (
       res.ok &&
@@ -1876,23 +1732,34 @@ export function createMcpRuntime(options: {
       if (!parsedKind.success) {
         return makeFail(
           'ACTION_BLOCKED',
-          'Invalid takeover kind; expected login, 2fa, captcha, or review.',
+          'Invalid takeover kind; expected login, 2fa, captcha, payment, review, or other.',
         );
       }
       const reason =
         typeof input.reason === 'string' && input.reason.trim()
           ? input.reason.trim()
           : 'Human takeover requested';
-      const windowId =
-        typeof input.windowId === 'string' && input.windowId.trim()
-          ? input.windowId.trim()
-          : 'chromium';
+      const reqApp = typeof input.app === 'string' && input.app.trim() ? input.app.trim() : undefined;
+      const reqWindowId =
+        typeof input.windowId === 'string' && input.windowId.trim() ? input.windowId.trim() : undefined;
+      let resolvedWindowId = reqWindowId ?? reqApp ?? 'chromium';
+      if (shadow && (reqWindowId || reqApp)) {
+        await shadow.ensureConnected().catch(() => null);
+        const targetWin = findMatchingWindow({ windowId: reqWindowId, app: reqApp });
+        if (targetWin) {
+          resolvedWindowId = targetWin.key;
+          if (action === 'request' && !targetWin.focused) {
+            await shadow.windowAction({ windowId: targetWin.key }, 'focus').catch(() => null);
+          }
+        }
+      }
+      const windowId = resolvedWindowId;
       const shouldWait = Boolean(options.waitForHandback) && input.waitForHandback !== false;
       const rawTimeoutSec =
         typeof input.timeoutSeconds === 'number' && Number.isFinite(input.timeoutSeconds)
           ? input.timeoutSeconds
           : 45;
-      const timeoutMs = Math.max(50, Math.min(120_000, Math.round(rawTimeoutSec * 1000)));
+      const timeoutMs = Math.max(50, Math.min(300_000, Math.round(rawTimeoutSec * 1000)));
 
       if (action === 'wait') {
         if (snap.state === 'AGENT_CONTROL') {
@@ -1903,10 +1770,11 @@ export function createMcpRuntime(options: {
             elapsedMs: 0,
             clipboardCleared: true,
             windowId,
+            ...(reqApp ? { app: reqApp } : {}),
             kind: parsedKind.data,
             reason,
             nextAction:
-              'Human already handed control back. Call ui_observe first because the page changed and the session epoch incremented.',
+              'Human already handed control back. Re-observe with hi0.ui.observe() or hi0_search because the page changed and the session epoch incremented.',
           });
         }
         if (snap.state !== 'AWAITING_HUMAN') {
@@ -1929,6 +1797,7 @@ export function createMcpRuntime(options: {
           state: 'AWAITING_HUMAN',
           status: 'awaiting_human',
           windowId,
+          ...(reqApp ? { app: reqApp } : {}),
           kind: parsedKind.data,
           reason,
         });
@@ -1944,10 +1813,11 @@ export function createMcpRuntime(options: {
           clipboardCleared: waitRes.clipboardCleared,
           ...(waitRes.note ? { note: waitRes.note } : {}),
           windowId,
+          ...(reqApp ? { app: reqApp } : {}),
           kind: parsedKind.data,
           reason,
           nextAction:
-            'Human completed the action and handed control back. Call ui_observe first because the page changed and the session epoch incremented.',
+            'Human completed the action and handed control back. Re-observe with hi0.ui.observe() or hi0_search because the page changed and the session epoch incremented.',
         });
       }
       if (waitRes.cancelled) {
@@ -1961,6 +1831,7 @@ export function createMcpRuntime(options: {
         status: 'still_waiting',
         elapsedMs: waitRes.elapsedMs,
         windowId,
+        ...(reqApp ? { app: reqApp } : {}),
         kind: parsedKind.data,
         reason,
         nextAction:
@@ -2079,8 +1950,7 @@ export function createMcpRuntime(options: {
         });
         const controlSnap = arbiter.getSnapshot();
         const controlCtx = describeControlContext(controlSnap);
-        const dockerRelayStatus = options.getDockerRelayStatus?.();
-        const harnessRoots = options.getHarnessRoots?.(hooks?.sessionId) ?? [];
+        const linkedFolders = options.getLinkedFolders?.() ?? [];
         return makeOk({
           vmRunning: st.vmRunning,
           waylandReady: st.waylandReady,
@@ -2096,13 +1966,14 @@ export function createMcpRuntime(options: {
             kind: controlSnap.takeover?.kind ?? null,
           },
           ...(st.resources ? { resources: st.resources } : {}),
-          ...(harnessRoots.length > 0
+          ...(linkedFolders.length > 0
             ? {
-                harnessRoots: harnessRoots.map((r) => ({
-                  name: r.name,
-                  mountName: r.mountName,
-                  containerPath: r.containerPath,
-                  readOnly: r.readOnly,
+                linkedFolders: linkedFolders.map((f) => ({
+                  id: f.id,
+                  name: f.name,
+                  mountName: f.mountName,
+                  containerPath: `/projects/${f.mountName}`,
+                  readOnly: Boolean(f.readOnly),
                 })),
               }
             : {}),
@@ -2115,14 +1986,6 @@ export function createMcpRuntime(options: {
                   url: p.url,
                   ...(p.hostForwardPort ? { hostForwardUrl: `http://127.0.0.1:${p.hostForwardPort}` } : {}),
                 })),
-              }
-            : {}),
-          ...(dockerRelayStatus?.enabled
-            ? {
-                dockerRelay: {
-                  active: dockerRelayStatus.active,
-                  guestSocketPath: dockerRelayStatus.guestSocketPath,
-                },
               }
             : {}),
           apps: reconciledApps,
@@ -2205,15 +2068,10 @@ export function createMcpRuntime(options: {
         }
         let windowInfo: Record<string, unknown> | undefined;
         if (shadow) {
-          const resTabId =
-            typeof (res as { tabId?: unknown }).tabId === 'string'
-              ? (res as { tabId: string }).tabId
-              : undefined;
           const resApp = typeof res.app === 'string' ? res.app : undefined;
           const win = await waitForLaunchedWindow(shadow, app, appInfo, 3500, {
             beforeKeys,
             args,
-            tabId: resTabId,
             resolvedApp: resApp,
           }).catch(() => undefined);
           if (win) {
@@ -2872,210 +2730,6 @@ export function createMcpRuntime(options: {
         let targetId = typeof input.targetId === 'string' ? input.targetId : undefined;
         let cdpPort: number | undefined = reqCdpPort;
 
-        if (action === 'batch') {
-          const rawSteps = Array.isArray(input.steps) ? input.steps : [];
-          if (rawSteps.length === 0) {
-            return makeFail('ACTION_BLOCKED', 'batch requires a non-empty steps array');
-          }
-          if (rawSteps.length > 12) {
-            return makeFail('ACTION_BLOCKED', `batch supports at most 12 steps (got ${rawSteps.length})`);
-          }
-          const stepDelayMs =
-            typeof input.stepDelayMs === 'number'
-              ? Math.max(0, Math.min(Math.round(input.stepDelayMs), 1000))
-              : 120;
-          const stopOnWindowChange = input.stopOnWindowChange === true;
-          const batchWindowsBefore = shadow ? shadow.windows() : [];
-          const batchBeforeKeys = new Set(batchWindowsBefore.map((w) => w.key));
-          const batchBeforeFocused = batchWindowsBefore.find((w) => w.focused)?.key ?? null;
-          const stepResults: Array<Record<string, unknown>> = [];
-          let stoppedEarly = false;
-          let stoppedReason: string | undefined;
-
-          for (let i = 0; i < rawSteps.length; i += 1) {
-            const rawStep = rawSteps[i];
-            if (!rawStep || typeof rawStep !== 'object' || Array.isArray(rawStep)) {
-              return makeFail('ACTION_BLOCKED', `Batch step ${i + 1} must be an object`);
-            }
-            const stepObj = rawStep as Record<string, unknown>;
-            const stepAction = String(stepObj.action ?? '');
-            if (stepAction === 'batch') {
-              return makeFail('ACTION_BLOCKED', 'Nested batch inside batch is not allowed');
-            }
-
-            let stepRes: ToolResponse<unknown>;
-            if (stepAction === 'wait') {
-              const waitPayload: Record<string, unknown> = {
-                ...(reqApp ? { app: reqApp } : {}),
-                ...(targetId ? { targetId } : {}),
-                ...(reqCdpPort !== undefined ? { cdpPort: reqCdpPort } : {}),
-                ...stepObj,
-              };
-              delete waitPayload.action;
-              stepRes = await executeToolInner('ui_wait', waitPayload, hooks);
-            } else if (stepAction === 'window') {
-              const winPayload: Record<string, unknown> = {
-                ...(reqWindowId ? { windowId: reqWindowId } : {}),
-                ...(reqApp ? { app: reqApp } : {}),
-                ...(targetId ? { targetId } : {}),
-                ...(reqCdpPort !== undefined ? { cdpPort: reqCdpPort } : {}),
-                ...stepObj,
-                action: String(stepObj.windowAction ?? stepObj.subAction ?? 'focus'),
-              };
-              delete winPayload.windowAction;
-              delete winPayload.subAction;
-              delete winPayload.includeScreenshot;
-              stepRes = await executeToolInner('app_window', winPayload, hooks);
-            } else {
-              const stepPayload: Record<string, unknown> = {
-                ...(reqWindowId ? { windowId: reqWindowId } : {}),
-                ...(reqApp ? { app: reqApp } : {}),
-                ...(reqChannel !== 'auto' ? { channel: reqChannel } : {}),
-                ...(typeof input.coordinateSpace === 'string' ? { coordinateSpace: input.coordinateSpace } : {}),
-                ...(targetId ? { targetId } : {}),
-                ...(reqCdpPort !== undefined ? { cdpPort: reqCdpPort } : {}),
-                ...stepObj,
-              };
-              delete stepPayload.includeScreenshot;
-              delete stepPayload.includeObserve;
-              stepRes = await executeToolInner('ui_act', stepPayload, hooks);
-            }
-
-            if (!stepRes.ok) {
-              const stepRetry = stepRes.disposition?.retry === 'safe' ? 'safe' : 'reobserve_first';
-              const stepDelivery =
-                i > 0 || stepRes.disposition?.delivery === 'dispatched' ? 'dispatched' : 'not_delivered';
-              return makeFail(
-                stepRes.error?.code ?? 'ACTION_BLOCKED',
-                `Batch failed at step ${i + 1}/${rawSteps.length}: ${stepRes.error?.message ?? 'unknown error'}`,
-                stepRetry,
-                stepDelivery,
-              );
-            }
-            stepResults.push({
-              step: i + 1,
-              action: stepAction,
-              data: stepRes.data ?? null,
-            });
-            if (stopOnWindowChange && shadow && i < rawSteps.length - 1) {
-              const stepWinDelta =
-                stepRes.data && typeof stepRes.data === 'object'
-                  ? (stepRes.data as { windowDelta?: { opened?: unknown[] } }).windowDelta
-                  : undefined;
-              const openedNow =
-                (Array.isArray(stepWinDelta?.opened) && stepWinDelta.opened.length > 0) ||
-                shadow.windows().some((w) => !batchBeforeKeys.has(w.key));
-              if (openedNow) {
-                stoppedEarly = true;
-                stoppedReason = 'window_opened';
-                break;
-              }
-            }
-            if (i < rawSteps.length - 1 && stepDelayMs > 0 && stepAction !== 'wait') {
-              await new Promise((r) => setTimeout(r, stepDelayMs));
-            }
-          }
-
-          let batchWindowDelta:
-            | {
-                opened?: Array<{ windowId: string; appId: string; title: string; bounds: { x: number; y: number; width: number; height: number } }>;
-                closed?: string[];
-                focusedWindowId?: string | null;
-              }
-            | undefined;
-          if (shadow) {
-            const batchWindowsAfter = shadow.windows();
-            const afterKeys = new Set(batchWindowsAfter.map((w) => w.key));
-            const opened = batchWindowsAfter
-              .filter((w) => !batchBeforeKeys.has(w.key))
-              .map((w) => ({
-                windowId: w.key,
-                appId: w.appId,
-                title: w.title,
-                bounds: { x: w.x, y: w.y, width: w.width, height: w.height },
-              }));
-            const closed = batchWindowsBefore.filter((w) => !afterKeys.has(w.key)).map((w) => w.key);
-            const afterFocused = batchWindowsAfter.find((w) => w.focused)?.key ?? null;
-            if (opened.length > 0 || closed.length > 0 || afterFocused !== batchBeforeFocused) {
-              batchWindowDelta = {
-                ...(opened.length > 0 ? { opened } : {}),
-                ...(closed.length > 0 ? { closed } : {}),
-                ...(afterFocused !== batchBeforeFocused ? { focusedWindowId: afterFocused } : {}),
-              };
-            }
-          }
-
-          return makeOk(
-            {
-              action: 'batch',
-              completedSteps: stepResults.length,
-              totalSteps: rawSteps.length,
-              ...(stoppedEarly ? { stoppedEarly: true, stoppedReason } : {}),
-              results: stepResults,
-              ...(batchWindowDelta ? { windowDelta: batchWindowDelta } : {}),
-            },
-            { settled: true },
-          );
-        }
-
-        if (action === 'fill_credential') {
-          return makeFail(
-            'ACTION_BLOCKED',
-            'Hi0 does not store or custody passwords by design. Call human_takeover({ reason: "Please sign in" }) so the user can enter credentials directly.',
-          );
-        }
-
-        if (action === 'navigate') {
-          const url = typeof input.url === 'string' ? input.url.trim() : '';
-          if (!isAllowedNavigationUrl(url)) {
-            return makeFail('ACTION_BLOCKED', 'URL must use http://, https://, about:, or file:///workspace/...');
-          }
-          if (shadow && (reqWindowId || reqApp)) {
-            await shadow.ensureConnected().catch(() => null);
-          }
-          const matchedWin =
-            reqWindowId || reqApp ? findMatchingWindow({ windowId: reqWindowId, app: reqApp }) : undefined;
-          const cdpRoute = resolveCdpRoute(reqApp, matchedWin, reqCdpPort);
-          cdpPort = reqCdpPort ?? cdpRoute.cdpPort;
-          targetId = await resolveCdpTargetId(targetId, cdpRoute, { app: reqApp, win: matchedWin });
-          await focusWindowForCdpTarget(targetId, cdpPort, {
-            windowId: reqWindowId,
-            app: reqApp,
-            win: matchedWin,
-          });
-          const effectiveUrl = await resolveNavigationUrlForCdp(url, cdpPort, targetId);
-          const cdp = await requireCdp();
-          const nav = await cdp<{ errorText?: string }>(
-            'Page.navigate',
-            { url: effectiveUrl },
-            targetId,
-            cdpPort,
-          );
-          if (!nav.ok || nav.result?.errorText) {
-            return makeFail(
-              'ACTION_BLOCKED',
-              nav.error ?? nav.result?.errorText ?? 'Navigation failed',
-              'reobserve_first',
-              'dispatched',
-            );
-          }
-          invalidateCdpSnapshots(nav.targetId ?? targetId, cdpPort);
-          const after = await waitCdpNavigateSummary(
-            nav.targetId ?? targetId,
-            cdpPort,
-            250,
-          );
-          return makeOk(
-            {
-              action,
-              ...(cdpPort !== undefined ? { cdpPort } : {}),
-              url: after.value.url,
-              title: after.value.title,
-            },
-            { settled: true, urlChanged: after.value.url, titleChanged: after.value.title },
-          );
-        }
-
         let effectiveRef = ref;
         const reqQuery = typeof input.query === 'string' ? input.query.trim() : '';
         if (
@@ -3255,8 +2909,6 @@ export function createMcpRuntime(options: {
                 : null;
             if ((action === 'click' || action === 'hover') && atspiPath && vm?.atspiAct) {
               const atspiWindowsBefore = shadow ? shadow.windows() : [];
-              const atspiBeforeKeys = new Set(atspiWindowsBefore.map((w) => w.key));
-              const atspiBeforeFocused = atspiWindowsBefore.find((w) => w.focused)?.key ?? null;
               const res = await vm.atspiAct({
                 path: atspiPath,
                 action: action === 'hover' ? 'focus' : 'click',
@@ -3264,35 +2916,10 @@ export function createMcpRuntime(options: {
                 ...(resolvedNode.name ? { expectedName: resolvedNode.name } : {}),
               });
               if (res.ok) {
-                let atspiWindowDelta:
-                  | {
-                      opened?: Array<{ windowId: string; appId: string; title: string; bounds: { x: number; y: number; width: number; height: number } }>;
-                      closed?: string[];
-                      focusedWindowId?: string | null;
-                    }
-                  | undefined;
-                if (shadow && action === 'click') {
-                  await new Promise((r) => setTimeout(r, 120));
-                  const atspiWindowsAfter = shadow.windows();
-                  const afterKeys = new Set(atspiWindowsAfter.map((w) => w.key));
-                  const opened = atspiWindowsAfter
-                    .filter((w) => !atspiBeforeKeys.has(w.key))
-                    .map((w) => ({
-                      windowId: w.key,
-                      appId: w.appId,
-                      title: w.title,
-                      bounds: { x: w.x, y: w.y, width: w.width, height: w.height },
-                    }));
-                  const closed = atspiWindowsBefore.filter((w) => !afterKeys.has(w.key)).map((w) => w.key);
-                  const afterFocused = atspiWindowsAfter.find((w) => w.focused)?.key ?? null;
-                  if (opened.length > 0 || closed.length > 0 || afterFocused !== atspiBeforeFocused) {
-                    atspiWindowDelta = {
-                      ...(opened.length > 0 ? { opened } : {}),
-                      ...(closed.length > 0 ? { closed } : {}),
-                      ...(afterFocused !== atspiBeforeFocused ? { focusedWindowId: afterFocused } : {}),
-                    };
-                  }
-                }
+                const atspiWindowDelta =
+                  shadow && action === 'click'
+                    ? await waitForWindowDelta(atspiWindowsBefore, 120)
+                    : undefined;
                 return makeOk(
                   {
                     action,
@@ -3320,7 +2947,7 @@ export function createMcpRuntime(options: {
                 ...(resolvedNode.name ? { expectedName: resolvedNode.name } : {}),
               });
               if (res.ok) {
-                if (input.submit && shadow) {
+                if ((input.submit || input.pressEnter || input.press_enter) && shadow) {
                   await shadow.pointerAction({ action: 'key', key: 'Enter' }).catch(() => null);
                 }
                 return makeOk(
@@ -3525,7 +3152,7 @@ export function createMcpRuntime(options: {
             const text = typeof input.text === 'string' ? input.text : '';
             if (text) {
               await shadow.typeText(text, {
-                pressEnter: Boolean(input.submit),
+                pressEnter: Boolean(input.submit || input.pressEnter || input.press_enter),
                 clipboardCopy: vm?.setGuestClipboard ? (t) => vm.setGuestClipboard!(t) : undefined,
                 terminalPaste: (targetWin?.appId ?? '').toLowerCase().includes('foot'),
                 windowKey: targetWin?.key,
@@ -3652,14 +3279,14 @@ export function createMcpRuntime(options: {
           if (text) {
             await cdp('Input.insertText', { text }, targetId, cdpPort);
           }
-          if (input.submit) {
+          if (input.submit || input.pressEnter || input.press_enter) {
             await dispatchCdpKey('Enter', targetId, cdpPort);
           }
         } else if (action === 'type') {
           const text = typeof input.text === 'string' ? input.text : '';
           const cdp = await requireCdp();
           await cdp('Input.insertText', { text }, targetId, cdpPort);
-          if (input.submit) {
+          if (input.submit || input.pressEnter || input.press_enter) {
             await dispatchCdpKey('Enter', targetId, cdpPort);
           }
         } else if (action === 'press') {
@@ -3718,7 +3345,8 @@ export function createMcpRuntime(options: {
       }
 
       if (tool === 'ui_pointer') {
-        const action = String(input.action ?? '');
+        const rawAction = String(input.action ?? '');
+        const action = rawAction === 'right_click' ? 'click' : rawAction;
         const reqChannel = typeof input.channel === 'string' ? input.channel : 'auto';
         const rawCoordSpace = input.coordinateSpace ?? input.coordinate_space;
         const reqCoordSpace = typeof rawCoordSpace === 'string' ? rawCoordSpace : 'desktop';
@@ -3748,7 +3376,13 @@ export function createMcpRuntime(options: {
             'drag requires numeric start and end coordinates: x, y, endX, endY',
           );
         }
-        const button = (input.button === 'right' || input.button === 'middle' ? input.button : 'left') as Button;
+        const button = (
+          rawAction === 'right_click'
+            ? 'right'
+            : input.button === 'right' || input.button === 'middle'
+              ? input.button
+              : 'left'
+        ) as Button;
         const wantCdp = reqChannel === 'cdp' || Boolean(targetId) || reqCdpPort !== undefined;
         let ptrWinOrigin: { x: number; y: number } | undefined;
         let ptrOriginWinId: string | undefined;
@@ -4099,7 +3733,8 @@ export function createMcpRuntime(options: {
             : undefined;
 
           return makeOk({
-            action,
+            action: rawAction,
+            button,
             channel: 'compositor',
             x,
             y,
@@ -4211,7 +3846,8 @@ export function createMcpRuntime(options: {
           return makeFail('ACTION_BLOCKED', `Unsupported ui_pointer action: ${action}`);
         }
         return makeOk({
-          action,
+          action: rawAction,
+          button,
           channel: 'cdp',
           ...(ptrCdpPort !== undefined ? { cdpPort: ptrCdpPort } : {}),
           x,
@@ -4221,6 +3857,7 @@ export function createMcpRuntime(options: {
 
       if (tool === 'ui_type') {
         const text = typeof input.text === 'string' ? input.text : '';
+        const shouldPressEnter = Boolean(input.pressEnter || input.submit || input.press_enter);
         const reqChannel = typeof input.channel === 'string' ? input.channel : 'auto';
         let targetId = typeof input.targetId === 'string' ? input.targetId : undefined;
         const app = typeof input.app === 'string' ? input.app : undefined;
@@ -4249,7 +3886,7 @@ export function createMcpRuntime(options: {
               await shadow.pointerAction({ action: 'key', key: 'Backspace' });
             }
             const res = await shadow.typeText(text, {
-              pressEnter: Boolean(input.pressEnter),
+              pressEnter: shouldPressEnter,
               clipboardCopy: vm?.setGuestClipboard ? (t) => vm.setGuestClipboard!(t) : undefined,
               terminalPaste: (activeWin?.appId ?? '').toLowerCase().includes('foot'),
               windowKey: activeWin?.key,
@@ -4260,7 +3897,8 @@ export function createMcpRuntime(options: {
               windowId: activeWin?.key ?? null,
               typedLength: text.length,
               cleared: Boolean(input.clear),
-              pressEnter: Boolean(input.pressEnter),
+              pressEnter: shouldPressEnter,
+              submit: shouldPressEnter,
             });
           }
         } else if (shadow && (windowId || app)) {
@@ -4295,7 +3933,7 @@ export function createMcpRuntime(options: {
             await dispatchCdpKey('Enter', targetId, typeCdpPort);
           }
         }
-        if (input.pressEnter) {
+        if (shouldPressEnter) {
           await dispatchCdpKey('Enter', targetId, typeCdpPort);
         }
         return makeOk({
@@ -4303,7 +3941,8 @@ export function createMcpRuntime(options: {
           ...(typeCdpPort !== undefined ? { cdpPort: typeCdpPort } : {}),
           ...(targetId ? { targetId } : {}),
           typedLength: text.length,
-          pressEnter: Boolean(input.pressEnter),
+          pressEnter: shouldPressEnter,
+          submit: shouldPressEnter,
         });
       }
 
@@ -4314,7 +3953,12 @@ export function createMcpRuntime(options: {
         const parsedPort = parseOptionalCdpPortInput(input.cdpPort);
         if (parsedPort.error) return makeFail('ACTION_BLOCKED', parsedPort.error);
         const reqCdpPort = parsedPort.port;
-        const explicitScope = typeof input.scope === 'string' ? input.scope : undefined;
+        const explicitScope =
+          typeof input.scope === 'string'
+            ? input.scope
+            : typeof input.target === 'string'
+              ? input.target
+              : undefined;
         const scope =
           explicitScope ??
           (targetId || reqCdpPort !== undefined || input.fullPage
@@ -4695,12 +4339,10 @@ export function createMcpRuntime(options: {
       if (tool === 'workspace_files') {
         const wsRoot = await resolveWorkspaceRoot();
         const linkedFolders = options.getLinkedFolders?.() ?? [];
-        const harnessRoots = options.getHarnessRoots?.(hooks?.sessionId) ?? [];
         return await executeWorkspaceFilesTool({
           wsRoot,
           input,
           linkedFolders,
-          harnessRoots,
           requestHostFolderLink: options.requestHostFolderLink,
           makeOk,
           makeFail,

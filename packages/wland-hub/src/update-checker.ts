@@ -222,11 +222,16 @@ function parseManifestUpdateResult(
       : null;
   const notesRaw = typeof manifest.notes === 'string' ? manifest.notes.trim() : '';
   const notes = notesRaw ? (notesRaw.length > 600 ? `${notesRaw.slice(0, 597)}...` : notesRaw) : null;
+  const isUnsignedWindows =
+    platform === 'win32' &&
+    !process.env.HI0_WINDOWS_SIGNER_SUBJECT?.trim() &&
+    !process.env.HI0_WINDOWS_SIGNER_THUMBPRINT?.trim();
   return {
     ok: true,
     currentVersion,
     latestVersion,
     updateAvailable,
+    ...(isUnsignedWindows ? { canSelfUpdate: false } : {}),
     prerelease: Boolean(manifest.prerelease),
     releaseName:
       typeof manifest.releaseName === 'string' && manifest.releaseName.trim()
@@ -487,11 +492,16 @@ export async function checkForHi0Update(options: {
     const notesRaw = typeof latest.body === 'string' ? latest.body.trim() : '';
     const notes = notesRaw ? (notesRaw.length > 600 ? `${notesRaw.slice(0, 597)}...` : notesRaw) : null;
 
+    const isUnsignedWindows =
+      platform === 'win32' &&
+      !process.env.HI0_WINDOWS_SIGNER_SUBJECT?.trim() &&
+      !process.env.HI0_WINDOWS_SIGNER_THUMBPRINT?.trim();
     const result: UpdateCheckResult = {
       ok: true,
       currentVersion,
       latestVersion,
       updateAvailable,
+      ...(isUnsignedWindows ? { canSelfUpdate: false } : {}),
       prerelease: Boolean(latest.prerelease),
       releaseName: typeof latest.name === 'string' && latest.name.trim() ? latest.name.trim() : `v${latestVersion}`,
       releaseUrl,

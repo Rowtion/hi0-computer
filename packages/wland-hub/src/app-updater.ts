@@ -1,10 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
-  createReadStream,
-  createWriteStream,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -19,6 +16,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { computeFileSha256, downloadSingleStream } from './download-manager.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -139,7 +137,7 @@ export function isValidSelfUpdateTargetApp(
   return false;
 }
 
-export function verifyWindowsInstallerSfx(exePath: string): void {
+export function verifyWindowsInstallerPe(exePath: string): void {
   const size = statSync(exePath).size;
   if (size < 64) {
     throw new Error('Downloaded Windows installer is truncated');
@@ -151,33 +149,6 @@ export function verifyWindowsInstallerSfx(exePath: string): void {
     if (header[0] !== 0x4d || header[1] !== 0x5a) {
       throw new Error('Downloaded Windows installer is not a valid PE executable');
     }
-    // Scan up to the trailing 64 KB backwards so Authenticode / SignPath PKCS#7
-    // signatures appended after the HI0SFX01 trailer validate cleanly.
-    const scanLen = Math.min(size, 65_536);
-    const scanStart = size - scanLen;
-    const tail = Buffer.alloc(scanLen);
-    readSync(fd, tail, 0, scanLen, scanStart);
-    const magic = Buffer.from('HI0SFX01', 'ascii');
-    let searchFrom = scanLen - 8;
-    while (searchFrom >= 16) {
-      const idx = tail.lastIndexOf(magic, searchFrom);
-      if (idx < 16) break;
-      const trailerStart = idx - 16;
-      const trailerFilePos = scanStart + trailerStart;
-      const offset = Number(tail.readBigUInt64LE(trailerStart));
-      const len = Number(tail.readBigUInt64LE(trailerStart + 8));
-      if (
-        Number.isFinite(offset) &&
-        Number.isFinite(len) &&
-        offset > 0 &&
-        len > 0 &&
-        offset + len === trailerFilePos
-      ) {
-        return;
-      }
-      searchFrom = idx - 1;
-    }
-    throw new Error('Downloaded Windows installer is missing a valid HI0SFX01 payload trailer');
   } finally {
     closeSync(fd);
   }
@@ -215,7 +186,7 @@ export function buildWindowsApplyUpdateScript(params: {
     '}',
     'if (Test-Path $stagedExe) {',
     "  $cleanTargetDir = $targetDir.TrimEnd('\\', '/')",
-    '  $argList = @(\'/S\', (\'/D="\' + $cleanTargetDir + \'"\'), \'--relaunch\')',
+    '  $argList = @(\'/VERYSILENT\', \'/SUPPRESSMSGBOXES\', \'/NORESTART\', \'/SP-\', (\'/DIR="\' + $cleanTargetDir + \'"\'), \'/RELAUNCH\')',
     '  try {',
     '    Start-Process -FilePath $stagedExe -ArgumentList $argList -Verb RunAs -Wait -ErrorAction Stop',
     '  } catch {',
@@ -299,17 +270,6 @@ rm -rf "$STAGING_ROOT" 2>/dev/null || true
 /usr/bin/open -n "$TARGET" --args --show-window >/dev/null 2>&1 || true
 rm -f "$0" 2>/dev/null || true
 `;
-}
-
-async function computeFileSha256(filePath: string): Promise<string> {
-  const hash = createHash('sha256');
-  await new Promise<void>((resolvePromise, rejectPromise) => {
-    const stream = createReadStream(filePath);
-    stream.on('data', (chunk) => hash.update(chunk));
-    stream.on('end', () => resolvePromise());
-    stream.on('error', rejectPromise);
-  });
-  return hash.digest('hex').toLowerCase();
 }
 
 async function defaultExecFile(
@@ -432,7 +392,20 @@ export class MacAppUpdater {
   }
 
   canSelfUpdate(): boolean {
-    return isValidSelfUpdateTargetApp(this.targetAppPath, this.platform);
+    if (!isValidSelfUpdateTargetApp(this.targetAppPath, this.platform)) {
+      return false;
+    }
+    // On Windows, fail fast before downloading 100+ MB when Authenticode signing is
+    // not configured (unsigned builds direct users to the GitHub Releases page).
+    if (
+      this.platform === 'win32' &&
+      this.verifyWindowsAuthenticode &&
+      !this.expectedWindowsSignerSubject &&
+      !this.expectedWindowsSignerThumbprint
+    ) {
+      return false;
+    }
+    return true;
   }
 
   getSnapshot(): AppUpdateSnapshot {
@@ -483,107 +456,28 @@ export class MacAppUpdater {
   }
 
   private async downloadFile(url: string, destPath: string, expectedSize: number): Promise<void> {
-    const controller = new AbortController();
-    let stallTimer: ReturnType<typeof setTimeout> | null = null;
-    const resetTimer = () => {
-      if (stallTimer) clearTimeout(stallTimer);
-      stallTimer = setTimeout(() => {
-        controller.abort(new Error(`Update download stalled after ${this.stallTimeoutMs}ms`));
-      }, this.stallTimeoutMs);
-    };
-
-    resetTimer();
-    let res: Response | null = null;
-    let currentUrl = url;
-    const MAX_REDIRECTS = 5;
-    try {
-      for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-        const candidate = await this.fetchFn(currentUrl, {
-          redirect: 'manual',
-          signal: controller.signal,
+    await downloadSingleStream({
+      url,
+      destPath,
+      fetchFn: this.fetchFn,
+      stallTimeoutMs: this.stallTimeoutMs,
+      expectedSizeBytes: expectedSize,
+      validateRedirectUrl: (nextUrl) =>
+        isAllowedUpdateDownloadUrl(nextUrl, { allowRedirectHosts: true }),
+      maxRedirects: 5,
+      onProgress: ({ downloadedBytes, totalBytes, speedBps }) => {
+        const effectiveTotal = totalBytes > 0 ? totalBytes : expectedSize;
+        const percent =
+          effectiveTotal > 0 ? Math.min(99, Math.floor((downloadedBytes / effectiveTotal) * 100)) : 0;
+        this.update({
+          phase: 'downloading',
+          downloadedBytes,
+          totalBytes: effectiveTotal,
+          percent,
+          speedBps,
         });
-        if (
-          candidate.status === 301 ||
-          candidate.status === 302 ||
-          candidate.status === 303 ||
-          candidate.status === 307 ||
-          candidate.status === 308
-        ) {
-          const location = candidate.headers.get('location');
-          if (!location) {
-            throw new Error(`HTTP ${candidate.status} redirect missing Location header`);
-          }
-          const resolvedNext = new URL(location, currentUrl).toString();
-          if (!isAllowedUpdateDownloadUrl(resolvedNext, { allowRedirectHosts: true })) {
-            throw new Error(`Update redirect points to disallowed host: ${new URL(resolvedNext).hostname}`);
-          }
-          currentUrl = resolvedNext;
-          resetTimer();
-          continue;
-        }
-        res = candidate;
-        break;
-      }
-      if (!res) {
-        throw new Error('Too many redirects while downloading update');
-      }
-    } catch (err) {
-      if (stallTimer) clearTimeout(stallTimer);
-      throw err;
-    }
-
-    if (!res.ok || !res.body) {
-      if (stallTimer) clearTimeout(stallTimer);
-      throw new Error(`HTTP ${res.status} while downloading update`);
-    }
-
-    const headerLen = Number(res.headers.get('content-length') || 0);
-    const totalBytes = Number.isFinite(headerLen) && headerLen > 0 ? headerLen : expectedSize;
-    const writer = createWriteStream(destPath);
-    const reader = res.body.getReader();
-    const startedAt = Date.now();
-    let downloadedBytes = 0;
-    let lastReportAt = 0;
-
-    try {
-      for (;;) {
-        resetTimer();
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value || value.byteLength === 0) continue;
-        downloadedBytes += value.byteLength;
-        if (!writer.write(Buffer.from(value.buffer, value.byteOffset, value.byteLength))) {
-          await new Promise<void>((resolveDrain, rejectDrain) => {
-            writer.once('drain', resolveDrain);
-            writer.once('error', rejectDrain);
-          });
-        }
-        const now = Date.now();
-        if (now - lastReportAt >= 120 || (totalBytes > 0 && downloadedBytes >= totalBytes)) {
-          const elapsedSec = Math.max(0.05, (now - startedAt) / 1000);
-          const percent = totalBytes > 0 ? Math.min(99, Math.floor((downloadedBytes / totalBytes) * 100)) : 0;
-          this.update({
-            phase: 'downloading',
-            downloadedBytes,
-            totalBytes,
-            percent,
-            speedBps: Math.round(downloadedBytes / elapsedSec),
-          });
-          lastReportAt = now;
-        }
-      }
-      await new Promise<void>((resolveEnd, rejectEnd) => {
-        writer.end(() => resolveEnd());
-        writer.once('error', rejectEnd);
-      });
-    } catch (err) {
-      writer.destroy();
-      rmSync(destPath, { force: true });
-      throw err;
-    } finally {
-      if (stallTimer) clearTimeout(stallTimer);
-      reader.releaseLock();
-    }
+      },
+    });
   }
 
   private async verifyWindowsInstallerSignature(exePath: string): Promise<void> {
@@ -880,7 +774,7 @@ export class MacAppUpdater {
         renameSync(partPath, cachedExePath);
       }
 
-      verifyWindowsInstallerSfx(cachedExePath);
+      verifyWindowsInstallerPe(cachedExePath);
       if (this.verifyWindowsAuthenticode && (process.platform === 'win32' || this.hasCustomExecFileFn)) {
         await this.verifyWindowsInstallerSignature(cachedExePath);
       }

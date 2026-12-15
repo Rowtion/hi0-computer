@@ -15,7 +15,10 @@ import {
   type GuestExecSpec,
   type VmDriverOptions,
 } from './vm-driver.js';
-import { buildGuestCapLockedUserExecArgs } from './vm-exec-security.js';
+import {
+  buildWslCgroupCapLockedUserExecArgs,
+  DEFAULT_WSL_CGROUP_PATH,
+} from './vm-exec-security.js';
 
 export type WslExecFn = (
   args: string[],
@@ -1147,6 +1150,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       '--',
       'env',
       'HI0_WSL_MODE=1',
+      `HI0_WSL_CGROUP_PATH=${DEFAULT_WSL_CGROUP_PATH}`,
       `HI0_GPU=${gpuMode}`,
       `HI0_CHROMIUM_GPU=${chromiumGpu}`,
       `HI0_CHROMIUM_LODPI=${chromiumLodpi}`,
@@ -1160,6 +1164,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
             `HI0_EGRESS_ALLOWED_DOMAINS=${this.egressPolicy.allowedDomains.join(',')}`,
           ]
         : []),
+      ...this.buildEgressProxyEnvEntries(),
       `HI0_MOUNT_WORKSPACE_WIN=${workspaceWin}`,
       `HI0_MOUNT_WORKSPACE_B64=${workspaceB64}`,
       `HI0_MOUNT_PROJECTS_B64=${projectsB64}`,
@@ -1191,6 +1196,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
     this.lastEntryStderr = '';
     this.rotateLauncherToken();
+    await this.refreshEgressProxyEndpoint();
     const args = this.buildEntrypointCommandArgs();
     const proc = this.spawnWslFn(this.activeWslBin(), args, this.wslEnv());
     this.guestEntryProc = proc;
@@ -1271,7 +1277,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         '--cd',
         resolvedCwd,
         '--',
-        ...buildGuestCapLockedUserExecArgs(['/bin/bash', '-lc', command]),
+        ...buildWslCgroupCapLockedUserExecArgs(['/bin/bash', '-lc', command]),
       ],
       env: this.wslEnv(),
     };
@@ -1286,7 +1292,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         '-u',
         'root',
         '--',
-        ...buildGuestCapLockedUserExecArgs(['python3', '-c', pyScript, arg]),
+        ...buildWslCgroupCapLockedUserExecArgs(['python3', '-c', pyScript, arg]),
       ],
       env: this.wslEnv(),
     };
@@ -1310,7 +1316,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     if (targetUser === 'root') {
       args.push('python3', ...pythonArgs);
     } else {
-      args.push(...buildGuestCapLockedUserExecArgs(['python3', ...pythonArgs]));
+      args.push(...buildWslCgroupCapLockedUserExecArgs(['python3', ...pythonArgs]));
     }
     return {
       command: this.activeWslBin(),

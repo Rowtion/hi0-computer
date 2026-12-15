@@ -1,18 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MCP_TOOL_NAMES } from '@hi0/protocol';
+import { CODE_MODE_TOOL_NAMES } from '@hi0/protocol';
 import {
   formatToolCallJsonRpcResult,
   InputArbiter,
   isConcurrentReadOnlyMcpRequest,
 } from '@hi0/wland-hub';
-import { MCP_TOOL_CATALOG } from '../src/index.ts';
+import { buildMcpServerInstructions, CODE_MODE_MCP_TOOL_DEFINITIONS } from '../src/index.ts';
 
-test('MCP_TOOL_CATALOG matches the 12 frozen V1 tools in exact order', () => {
+test('CODE_MODE_MCP_TOOL_DEFINITIONS matches the 4 external Code Mode tools in exact order', () => {
   assert.deepEqual(
-    MCP_TOOL_CATALOG.map((item) => item.name),
-    [...MCP_TOOL_NAMES],
+    CODE_MODE_MCP_TOOL_DEFINITIONS.map((item) => item.name),
+    [...CODE_MODE_TOOL_NAMES],
   );
+  const instructions = buildMcpServerInstructions({ userId: 'codex' });
+  assert.match(instructions, /Code Mode/i);
+  assert.match(instructions, /pure-Wayland/i);
+  assert.equal(instructions.includes('ui_observe'), false);
+  assert.equal(instructions.includes('/host/'), false);
 });
 
 test('McpProtocolCore formats tool replies without leaking _meta and classifies read-only calls', () => {
@@ -40,14 +45,14 @@ test('McpProtocolCore formats tool replies without leaking _meta and classifies 
   assert.equal(
     isConcurrentReadOnlyMcpRequest({
       method: 'tools/call',
-      params: { name: 'workspace_files', arguments: { action: 'read' } },
+      params: { name: 'hi0_search', arguments: { query: 'browser' } },
     }),
     true,
   );
   assert.equal(
     isConcurrentReadOnlyMcpRequest({
       method: 'tools/call',
-      params: { name: 'workspace_files', arguments: { action: 'write' } },
+      params: { name: 'hi0_execute', arguments: { code: 'hi0.result(1)' } },
     }),
     false,
   );

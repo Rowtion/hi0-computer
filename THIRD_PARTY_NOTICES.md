@@ -75,9 +75,6 @@ The container image contains unmodified upstream packages from Debian Trixie (`m
 - **Fragment Mono** — Copyright 2022 The Fragment Mono Project Authors (https://github.com/weiweihuanghuang/fragment-mono), licensed under **SIL OFL 1.1** (used in `@hi0/website`).
 - **Geist / Geist Mono** — Copyright Vercel Inc. (https://vercel.com/font), licensed under **SIL OFL 1.1** (used in `@hi0/float-surface` demo).
 
-### Wallpapers
-- Online desktop photography wallpapers are fetched on demand via **Lorem Picsum** (`https://picsum.photos`), sourced from **Unsplash** under the Unsplash License (https://unsplash.com/license). Hi0 displays photographer attribution and links directly to the original Unsplash photo page on the desktop.
-
 ---
 
 ## 4. Permissive JavaScript / TypeScript Runtime Dependencies

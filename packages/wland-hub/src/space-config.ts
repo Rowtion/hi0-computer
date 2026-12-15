@@ -687,6 +687,115 @@ export function safeMkdirNoFollow(dirPath: string, boundaryRoot?: string): void 
   }
 }
 
+function lstatOrNull(targetPath: string): Stats | null {
+  try {
+    return lstatSync(targetPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+/**
+ * Create/verify intermediate directory segments under `rootDir` while refusing any symlink component.
+ */
+export function ensureSubdirNoSymlink(rootDir: string, relDirSegments: readonly string[]): string {
+  const root = resolve(rootDir);
+  const rootStat = lstatOrNull(root);
+  if (rootStat) {
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new Error(`ELOOP: Workspace root is a symlink or non-directory: ${root}`);
+    }
+  } else {
+    mkdirSync(root, { recursive: true });
+  }
+
+  let cur = root;
+  for (const seg of relDirSegments) {
+    if (!seg || seg === '.' || seg === '..' || seg.includes('/') || seg.includes('\\')) {
+      throw new Error(`Invalid workspace subpath segment: ${seg}`);
+    }
+    cur = join(cur, seg);
+    const st = lstatOrNull(cur);
+    if (st) {
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`ELOOP: Refusing symlink or non-directory in workspace subpath: ${cur}`);
+      }
+    } else {
+      mkdirSync(cur, { mode: 0o755 });
+      const created = lstatOrNull(cur);
+      if (!created || created.isSymbolicLink() || !created.isDirectory()) {
+        throw new Error(`ELOOP: Workspace directory check failed after mkdir: ${cur}`);
+      }
+    }
+  }
+  return cur;
+}
+
+/**
+ * Open a file inside `rootDir` (`relSegments`) for truncated write while verifying every ancestor
+ * directory and the target file itself are NOT symbolic links (`lstatSync` + `O_NOFOLLOW`).
+ */
+export function openWorkspaceSubpathForWriteNoSymlink(
+  rootDir: string,
+  relSegments: readonly string[],
+  options?: { exclusiveIfMissingOnly?: boolean },
+): { fd: number; filePath: string; alreadyExisted?: boolean } {
+  if (relSegments.length === 0) {
+    throw new Error('relSegments must not be empty');
+  }
+  const parentDir = ensureSubdirNoSymlink(rootDir, relSegments.slice(0, -1));
+  const leaf = relSegments[relSegments.length - 1];
+  if (!leaf || leaf === '.' || leaf === '..' || leaf.includes('/') || leaf.includes('\\')) {
+    throw new Error(`Invalid workspace filename: ${leaf}`);
+  }
+  const filePath = join(parentDir, leaf);
+  const st = lstatOrNull(filePath);
+  if (st) {
+    if (st.isSymbolicLink() || st.isDirectory()) {
+      throw new Error(`ELOOP: Refusing to write through symlink or directory: ${filePath}`);
+    }
+    if (options?.exclusiveIfMissingOnly) {
+      return { fd: -1, filePath, alreadyExisted: true };
+    }
+  }
+  const noFollowFlag = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
+  const exclFlag = options?.exclusiveIfMissingOnly ? constants.O_EXCL : constants.O_TRUNC;
+  const fd = openSync(
+    filePath,
+    constants.O_WRONLY | constants.O_CREAT | exclFlag | noFollowFlag,
+    0o644,
+  );
+  return { fd, filePath };
+}
+
+/**
+ * Safely write a file at `rootDir/<relSegments>` without following any symlink ancestor or leaf.
+ */
+export function writeWorkspaceSubpathNoSymlink(
+  rootDir: string,
+  relSegments: readonly string[],
+  content: string | Buffer,
+  options?: { ifMissingOnly?: boolean },
+): string {
+  const opened = openWorkspaceSubpathForWriteNoSymlink(rootDir, relSegments, {
+    exclusiveIfMissingOnly: options?.ifMissingOnly,
+  });
+  if (opened.alreadyExisted || opened.fd < 0) {
+    return opened.filePath;
+  }
+  try {
+    const buf = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
+    let written = 0;
+    while (written < buf.length) {
+      written += writeSync(opened.fd, buf, written, buf.length - written);
+    }
+    return opened.filePath;
+  } finally {
+    closeSync(opened.fd);
+  }
+}
+
 /**
  * Safely copy a file or directory tree without following symlinks (`O_NOFOLLOW` + `fstatSync`).
  */

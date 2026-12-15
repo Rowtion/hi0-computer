@@ -14,14 +14,11 @@ import { pipeline } from 'node:stream';
 import { promisify } from 'node:util';
 import type { MacAppUpdater } from '../app-updater.js';
 import type { DevPortProxyManager } from '../dev-port-proxy.js';
-import type { HostDockerRelayManager } from '../docker-relay.js';
 import type { HostEgressProxy } from '../egress-proxy.js';
-import type { HostFsRelayManager } from '../hostfs-relay.js';
 import type {
   NetworkEgressApplyStatus,
   NetworkEgressMode,
   NetworkEgressPolicy,
-  NetworkEgressRefresher,
 } from '../network-egress.js';
 import { openExternalUrlOnHost } from '../platform.js';
 import type { RuntimeBootstrapManager } from '../runtime-bootstrap.js';
@@ -121,17 +118,6 @@ export function detectWallpaperImageMime(buf: Buffer): string | null {
     }
   }
   return null;
-}
-
-function isDemoBlockedSystemRoute(method: string, pathname: string): boolean {
-  if (method === 'PUT' && pathname === '/api/wallpaper/state') return true;
-  if (method === 'POST' && pathname === '/api/wallpaper') return true;
-  if (method === 'DELETE' && pathname === '/api/wallpaper') return true;
-  if (method === 'DELETE' && pathname === '/api/system/egress/violations') return true;
-  if (method === 'POST' && pathname === '/api/system/open-external') return true;
-  if (method === 'GET' && pathname === '/api/system/uninstall-plan') return true;
-  if (method === 'POST' && pathname === '/api/system/uninstall') return true;
-  return false;
 }
 
 function findCurrentWallpaper(wallpaperDir: string | null): {
@@ -280,7 +266,6 @@ export interface SystemPreferences {
 }
 
 export function createSystemRouteHandler(deps: {
-  demoMode: boolean;
   wallpaperDir: string | null;
   preferencesStorePath: string | null;
   hostCpuCores: number;
@@ -288,12 +273,9 @@ export function createSystemRouteHandler(deps: {
   appUpdater: MacAppUpdater;
   checkForUpdate?: typeof checkForHi0Update;
   egressProxy: HostEgressProxy | null;
-  egressRefresher: NetworkEgressRefresher;
   spaceConfig: SpaceConfigManager | null;
   bootstrap?: RuntimeBootstrapManager;
   shadow?: ShadowCompositor;
-  dockerRelay: HostDockerRelayManager;
-  hostFsRelay: HostFsRelayManager;
   devPortProxy: DevPortProxyManager;
   recentMcpClients: Map<string, number>;
   vm?: {
@@ -330,7 +312,6 @@ export function createSystemRouteHandler(deps: {
   onLocaleChanged?: (payload: { locale: string; source: string }) => void;
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
-  sendDemoModeLocked: (res: ServerResponse) => void;
 }) {
   let uninstallInFlight = false;
 
@@ -339,11 +320,6 @@ export function createSystemRouteHandler(deps: {
     res: ServerResponse,
     url: URL,
   ): Promise<boolean> {
-    if (deps.demoMode && isDemoBlockedSystemRoute(req.method ?? 'GET', url.pathname)) {
-      deps.sendDemoModeLocked(res);
-      return true;
-    }
-
     if (req.method === 'GET' && url.pathname === '/api/wallpaper') {
       const current = findCurrentWallpaper(deps.wallpaperDir);
       const updatedAt = current ? Math.round(current.mtimeMs) : null;
@@ -536,10 +512,6 @@ export function createSystemRouteHandler(deps: {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/system/open-external') {
-      if (deps.demoMode) {
-        deps.sendDemoModeLocked(res);
-        return true;
-      }
       try {
         const body = await deps.readJsonBody(req);
         const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
@@ -579,10 +551,6 @@ export function createSystemRouteHandler(deps: {
     }
 
     if (req.method === 'DELETE' && url.pathname === '/api/system/egress/violations') {
-      if (deps.demoMode) {
-        deps.sendDemoModeLocked(res);
-        return true;
-      }
       deps.egressProxy?.clearViolations();
       deps.sendJson(res, 200, { ok: true });
       return true;
@@ -640,14 +608,13 @@ export function createSystemRouteHandler(deps: {
         (process.env.HI0_DISABLE_UPDATE_CHECK === '1' ||
           process.env.CI === 'true' ||
           process.env.GITHUB_ACTIONS === 'true');
-      if (deps.demoMode || skipOutboundCheck) {
+      if (skipOutboundCheck) {
         deps.sendJson(res, 200, {
           ok: true,
-          demoMode: deps.demoMode || undefined,
           currentVersion: CURRENT_HI0_VERSION,
           latestVersion: CURRENT_HI0_VERSION,
           updateAvailable: false,
-          canSelfUpdate: deps.demoMode ? false : deps.appUpdater.canSelfUpdate(),
+          canSelfUpdate: deps.appUpdater.canSelfUpdate(),
           prerelease: false,
           releaseName: null,
           releaseUrl: DEFAULT_RELEASES_PAGE_URL,
@@ -671,14 +638,14 @@ export function createSystemRouteHandler(deps: {
     if (req.method === 'GET' && url.pathname === '/api/system/update-status') {
       deps.sendJson(res, 200, {
         ok: true,
-        canSelfUpdate: deps.demoMode ? false : deps.appUpdater.canSelfUpdate(),
+        canSelfUpdate: deps.appUpdater.canSelfUpdate(),
         updater: deps.appUpdater.getSnapshot(),
       });
       return true;
     }
 
     if (req.method === 'POST' && url.pathname === '/api/system/update-download') {
-      if (deps.demoMode || !deps.appUpdater.canSelfUpdate()) {
+      if (!deps.appUpdater.canSelfUpdate()) {
         deps.sendJson(res, 400, {
           ok: false,
           error: 'In-app self-update is only supported in an installed Hi0 Computer app',
@@ -725,7 +692,7 @@ export function createSystemRouteHandler(deps: {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/system/update-apply') {
-      if (deps.demoMode || !deps.appUpdater.canSelfUpdate()) {
+      if (!deps.appUpdater.canSelfUpdate()) {
         deps.sendJson(res, 400, {
           ok: false,
           error: 'In-app self-update is only supported in an installed Hi0 Computer app',
@@ -745,10 +712,6 @@ export function createSystemRouteHandler(deps: {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/system/uninstall-plan') {
-      if (deps.demoMode) {
-        deps.sendDemoModeLocked(res);
-        return true;
-      }
       try {
         const plan = await inspectUninstallPlan(deps.buildUninstallerDeps());
         deps.sendJson(res, 200, { ok: true, plan });
@@ -762,10 +725,6 @@ export function createSystemRouteHandler(deps: {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/system/uninstall') {
-      if (deps.demoMode) {
-        deps.sendDemoModeLocked(res);
-        return true;
-      }
       if (uninstallInFlight) {
         deps.sendJson(res, 409, { ok: false, error: 'Uninstall is already in progress' });
         return true;
@@ -795,13 +754,8 @@ export function createSystemRouteHandler(deps: {
           deps.bootstrap?.setVmReconfiguring?.(true);
           deps.abortActiveCodeModeRuns();
           if (uninstallOpts.removeRuntime) {
-            deps.egressRefresher.sync({ mode: 'all', allowedDomains: [] });
             deps.shadow?.disconnect();
-            await Promise.allSettled([
-              deps.dockerRelay.stop(),
-              deps.hostFsRelay.stop(),
-              deps.devPortProxy.close(),
-            ]);
+            await Promise.allSettled([deps.devPortProxy.close()]);
           }
         }
         const result = await executeUninstall(uninstallOpts, deps.buildUninstallerDeps());
@@ -839,7 +793,6 @@ export function createSystemRouteHandler(deps: {
     if (req.method === 'GET' && url.pathname === '/api/system/preferences') {
       deps.sendJson(res, 200, {
         ok: true,
-        demoMode: deps.demoMode,
         persisted: Boolean(deps.preferencesStorePath && existsSync(deps.preferencesStorePath)),
         preferences: deps.getSystemPreferences(),
         appliedQuota: deps.getAppliedQuota(),
@@ -876,16 +829,6 @@ export function createSystemRouteHandler(deps: {
       const networkChanged =
         nextNetwork.mode !== currentPrefs.network.mode ||
         nextNetwork.allowedDomains.join(',') !== currentPrefs.network.allowedDomains.join(',');
-
-      if (
-        deps.demoMode &&
-        (nextCpu !== currentPrefs.resourceQuota.cpuCores ||
-          nextMem !== currentPrefs.resourceQuota.memoryGb ||
-          networkChanged)
-      ) {
-        deps.sendDemoModeLocked(res);
-        return true;
-      }
 
       const nextScenes = deps.normalizeScenes(body.scenes, currentPrefs.scenes);
       const localeChanged = nextLang !== currentPrefs.language;

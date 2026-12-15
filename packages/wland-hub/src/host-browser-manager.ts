@@ -351,7 +351,6 @@ export type HostBrowserActiveSurface = 'host-browser' | 'wayland' | null;
 
 export type HostBrowserUnavailableReason =
   | 'no_host_browser'
-  | 'demo_mode'
   | 'disabled'
   | 'launch_failed';
 

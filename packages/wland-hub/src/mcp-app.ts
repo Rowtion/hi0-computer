@@ -3,29 +3,13 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ControlState } from '@hi0/protocol';
-import type { WebSocket } from 'ws';
 import type { InputArbiter } from './arbiter.js';
 import type { McpToolSchemaDescriptor } from './mcp-runtime.js';
-import type { ShadowCompositor } from './shadow-compositor.js';
 import type { VmStatus } from './vm-driver.js';
 
 export const MCP_APP_EXTENSION_ID = 'io.modelcontextprotocol/ui';
 export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 export const HI0_MCP_APP_RESOURCE_URI = 'ui://hi0/live-desktop.html';
-
-export const HI0_MCP_APP_HIDDEN_TOOL_NAMES = [
-  'hi0_app_frame',
-  'hi0_app_control',
-  'hi0_app_input',
-] as const;
-
-export type Hi0McpAppHiddenToolName = (typeof HI0_MCP_APP_HIDDEN_TOOL_NAMES)[number];
-
-const HI0_MCP_APP_HIDDEN_TOOL_SET = new Set<string>(HI0_MCP_APP_HIDDEN_TOOL_NAMES);
-
-export function isHi0McpAppHiddenTool(name: string): name is Hi0McpAppHiddenToolName {
-  return HI0_MCP_APP_HIDDEN_TOOL_SET.has(name);
-}
 
 export type McpAppHostProfile = 'none' | 'antigravity' | 'openai' | 'inline';
 
@@ -86,93 +70,13 @@ export interface McpAppToolListItem {
   _meta?: Record<string, unknown>;
 }
 
-const APP_ONLY_TOOL_DEFINITIONS: readonly McpAppToolListItem[] = [
-  {
-    name: 'hi0_app_frame',
-    description: 'Internal MCP App bridge: fetch live desktop frame and control state.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        sinceSeq: { type: 'number' },
-        quality: { type: 'number' },
-        theme: { type: 'string', enum: ['dark', 'light'] },
-        windowId: { type: 'string' },
-        viewerToken: { type: 'string' },
-      },
-      additionalProperties: false,
-    },
-    _meta: {
-      ui: { visibility: ['app'] },
-    },
-  },
-  {
-    name: 'hi0_app_control',
-    description: 'Internal MCP App bridge: trigger takeover, handback, or window focus.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['takeover', 'handback', 'focus_window', 'launch_app', 'refresh_grant'],
-        },
-        windowId: { type: 'string' },
-        appId: { type: 'string', enum: ['chromium', 'foot'] },
-        viewerToken: { type: 'string' },
-      },
-      required: ['action'],
-      additionalProperties: false,
-    },
-    _meta: {
-      ui: { visibility: ['app'] },
-    },
-  },
-  {
-    name: 'hi0_app_input',
-    description: 'Internal MCP App bridge: forward human pointer/keyboard input while in HUMAN_TAKEOVER.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        kind: {
-          type: 'string',
-          enum: [
-            'click',
-            'double_click',
-            'right_click',
-            'move',
-            'mouse_down',
-            'mouse_up',
-            'scroll',
-            'type',
-            'key',
-          ],
-        },
-        x: { type: 'number' },
-        y: { type: 'number' },
-        deltaX: { type: 'number' },
-        deltaY: { type: 'number' },
-        text: { type: 'string' },
-        key: { type: 'string' },
-        viewerToken: { type: 'string' },
-      },
-      required: ['kind'],
-      additionalProperties: false,
-    },
-    _meta: {
-      ui: { visibility: ['app'] },
-    },
-  },
-];
-
-// Antigravity deduplicates aux_pane tabs per tool name, so only hi0_execute owns the
-// Code Mode aux_pane + global entrypoints (avoiding duplicate "Hi0 Computer" side-pane tabs).
-const ANTIGRAVITY_AUX_PANE_TOOLS = new Set(['hi0_execute', 'ui_screenshot']);
+const ANTIGRAVITY_AUX_PANE_TOOLS = new Set(['hi0_execute']);
 const ANTIGRAVITY_GLOBAL_ENTRYPOINT_TOOLS = new Set(['hi0_execute']);
 const ANTIGRAVITY_INLINE_VIEW_TOOLS = new Set(['human_takeover']);
-// OpenAI ChatGPT.app / Codex (@openai/mcp-extensions): mirror single canonical entrypoint on hi0_execute.
-const OPENAI_ENTRYPOINT_TOOLS = new Set(['hi0_execute', 'ui_screenshot']);
+const OPENAI_ENTRYPOINT_TOOLS = new Set(['hi0_execute']);
 const OPENAI_GLOBAL_ENTRYPOINT_TOOLS = new Set(['hi0_execute']);
 const OPENAI_INLINE_VIEW_TOOLS = new Set(['human_takeover']);
-const INLINE_HOST_VIEW_TOOLS = new Set(['hi0_screenshot', 'human_takeover', 'ui_screenshot']);
+const INLINE_HOST_VIEW_TOOLS = new Set(['hi0_screenshot', 'human_takeover']);
 
 export function isHi0McpAppViewToolForHost(
   name: string,
@@ -207,7 +111,7 @@ export function buildToolListForClient(
         : 'none'
       : profileOrSupported;
 
-  const mapped: McpAppToolListItem[] = baseTools.map((t) => {
+  return baseTools.map((t) => {
     const item: McpAppToolListItem = {
       name: t.name,
       description: t.description,
@@ -280,8 +184,6 @@ export function buildToolListForClient(
       return item;
     }
 
-    // Inline-only SEP-1865 hosts (Claude Desktop, etc.):
-    // Do NOT attach UI to high-frequency `hi0_execute` to prevent chat bubble spam.
     if (INLINE_HOST_VIEW_TOOLS.has(t.name)) {
       item._meta = {
         ui: { resourceUri: HI0_MCP_APP_RESOURCE_URI },
@@ -290,11 +192,6 @@ export function buildToolListForClient(
     }
     return item;
   });
-
-  if (profile !== 'none') {
-    mapped.push(...APP_ONLY_TOOL_DEFINITIONS);
-  }
-  return mapped;
 }
 
 export interface McpViewerGrant {
@@ -306,12 +203,12 @@ export interface McpViewerGrant {
 }
 
 export interface McpViewerMeta {
-  wsUrl: string;
   httpUrl: string;
+  embedUrl: string;
   token: string;
   expiresAt: number;
   canControl: boolean;
-  controlState: string;
+  controlState: ControlState;
   epoch: number;
 }
 
@@ -320,8 +217,8 @@ const GRANT_REUSE_MARGIN_MS = 10 * 60 * 1000;
 const MAX_ACTIVE_GRANTS = 128;
 
 /**
- * Short-lived scoped viewer grant registry for `/ws/mcp-viewer`.
- * Tokens are only delivered to MCP App iframes via `_meta['hi0/viewer']` (never in model-visible text).
+ * Short-lived scoped viewer grant registry for embedded `space-console` (`/embed-desktop`).
+ * Tokens are delivered strictly via `_meta['hi0/viewer']` (never in model-visible text).
  */
 export class McpViewerGrantStore {
   private readonly grantsByToken = new Map<string, McpViewerGrant>();
@@ -487,7 +384,7 @@ export function buildMcpAppResourceDescriptors(
       uri: HI0_MCP_APP_RESOURCE_URI,
       name: 'Hi0 Computer Live Desktop',
       description:
-        'Live Wayland desktop stage for Hi0 Computer with window switching and Human Takeover.',
+        'Live Wayland desktop stage for Hi0 Computer embedding space-console.',
       mimeType: MCP_APP_MIME_TYPE,
       _meta: {
         ui: {
@@ -514,7 +411,6 @@ export function readHi0McpAppResourceByUri(
     return null;
   }
   const htmlPath = resolveBundledHtmlPath('mcp-app-live.html', 'HI0_MCP_APP_HTML');
-  const prefersBorder = false;
   if (!htmlPath) return null;
   let html: string;
   try {
@@ -523,7 +419,6 @@ export function readHi0McpAppResourceByUri(
     return null;
   }
   const { connectDomains, frameDomains } = resolveMcpAppCspDomains(httpOrigin);
-  const csp: Record<string, unknown> = { connectDomains, frameDomains };
   return {
     contents: [
       {
@@ -532,8 +427,8 @@ export function readHi0McpAppResourceByUri(
         text: html,
         _meta: {
           ui: {
-            csp,
-            prefersBorder,
+            csp: { connectDomains, frameDomains },
+            prefersBorder: false,
           },
         },
       },
@@ -541,253 +436,23 @@ export function readHi0McpAppResourceByUri(
   };
 }
 
-export interface ViewerAgentCursor {
-  seq: number;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  kind: string;
-  from?: { x: number; y: number };
-  to?: { x: number; y: number };
-  windowKey?: string;
-  agentName: string;
-  agentColor?: string;
-  label: string;
-  at: number;
-}
-
-export interface ViewerActivitySummary {
-  actionId: string;
-  agentName: string;
-  agentColor?: string;
-  tool: string;
-  status: 'running' | 'ok' | 'error' | 'blocked';
-  phase?: string;
-  summary: string;
-  language?: string;
-  codePreview?: string;
-  outputTail?: string;
-  elapsedMs?: number;
-  startedAt: number;
-  deliverables?: Array<{ path: string; title: string }>;
-}
-
 export interface McpAppLiveControllerDeps {
-  arbiter: Pick<InputArbiter, 'getSnapshot' | 'attachHumanController'>;
-  shadow?: ShadowCompositor | null;
+  arbiter: Pick<InputArbiter, 'getSnapshot'>;
   vm?: {
     status: () => Promise<VmStatus>;
-    setGuestClipboard?: (text: string) => Promise<void>;
   };
   grantStore: McpViewerGrantStore;
   getHttpOrigin: () => string;
-  getActivePhase: () => string | null;
-  getActivitySnapshot?: () => {
-    liveActivity: ViewerActivitySummary | null;
-    recentActivities: ViewerActivitySummary[];
-  };
-  performHumanTakeover: (clientId: string, locked?: boolean) => void | Promise<void>;
-  performHumanHandback: (clientId: string, clearClipboard?: boolean) => Promise<{ clipboardCleared: boolean }>;
-  launchQuickApp?: (appId: 'chromium' | 'foot') => Promise<{ ok: boolean; error?: string }>;
 }
-
-interface ViewerWindowBadge {
-  id: string;
-  title: string;
-  appId?: string;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  focused?: boolean;
-  maximized?: boolean;
-  order?: number;
-}
-
-export interface McpAppStateSnapshot {
-  controlState: ControlState;
-  epoch: number;
-  locked: boolean;
-  takeoverReason: string | null;
-  takeoverKind: string | null;
-  activePhase: string | null;
-  vmRunning: boolean;
-  waylandReady: boolean;
-  width: number;
-  height: number;
-  windows: ViewerWindowBadge[];
-  cursor?: ViewerAgentCursor | null;
-  liveActivity?: ViewerActivitySummary | null;
-  recentActivities?: ViewerActivitySummary[];
-}
-
-const CURSOR_TTL_MS = 5_500;
-const ALLOWED_QUICK_LAUNCH_APPS = new Set<'chromium' | 'foot'>([
-  'chromium',
-  'foot',
-]);
 
 export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
-  const activeSockets = new Set<WebSocket>();
-  const statePushers = new Set<() => void>();
-  let statePushTimer: ReturnType<typeof setTimeout> | null = null;
-  let cursorSeq = 0;
-  let latestCursor: ViewerAgentCursor | null = null;
-
-  const notifyStateChanged = (): void => {
-    if (statePushers.size === 0) return;
-    if (statePushTimer) return;
-    statePushTimer = setTimeout(() => {
-      statePushTimer = null;
-      for (const push of statePushers) {
-        try {
-          push();
-        } catch {
-          // Ignore individual socket failure
-        }
-      }
-    }, 24);
-    statePushTimer.unref?.();
-  };
-
-  const getFreshCursor = (): ViewerAgentCursor | null => {
-    if (!latestCursor) return null;
-    if (Date.now() - latestCursor.at > CURSOR_TTL_MS) return null;
-    return latestCursor;
-  };
-
-  const broadcastCursorToSockets = (cursor: ViewerAgentCursor): void => {
-    const payload = JSON.stringify({ type: 'cursor', cursor });
-    for (const sock of activeSockets) {
-      if (sock.readyState !== sock.OPEN) continue;
-      try {
-        sock.send(payload);
-      } catch {
-        // Ignore write error on closing socket
-      }
-    }
-  };
-
-  const notifyAgentCursor = (input: {
-    x: number;
-    y: number;
-    width?: number;
-    height?: number;
-    kind?: string;
-    from?: { x: number; y: number };
-    to?: { x: number; y: number };
-    windowKey?: string;
-    agentName?: string;
-    agentColor?: string;
-    label?: string;
-  }): ViewerAgentCursor => {
-    const w =
-      typeof input.width === 'number' && Number.isFinite(input.width)
-        ? Math.max(0, Math.round(input.width))
-        : 0;
-    const h =
-      typeof input.height === 'number' && Number.isFinite(input.height)
-        ? Math.max(0, Math.round(input.height))
-        : 0;
-    const rawX = typeof input.x === 'number' && Number.isFinite(input.x) ? input.x : 0;
-    const rawY = typeof input.y === 'number' && Number.isFinite(input.y) ? input.y : 0;
-    const tipX = input.to ? Math.round(input.to.x) : Math.round(rawX + (w > 4 ? w * 0.5 : 0));
-    const tipY = input.to ? Math.round(input.to.y) : Math.round(rawY + (h > 4 ? h * 0.5 : 0));
-    const next: ViewerAgentCursor = {
-      seq: ++cursorSeq,
-      x: tipX,
-      y: tipY,
-      width: w,
-      height: h,
-      kind: (input.kind || 'move').slice(0, 32),
-      ...(input.from ? { from: { x: Math.round(input.from.x), y: Math.round(input.from.y) } } : {}),
-      ...(input.to ? { to: { x: Math.round(input.to.x), y: Math.round(input.to.y) } } : {}),
-      ...(input.windowKey ? { windowKey: input.windowKey } : {}),
-      agentName: (input.agentName || 'Agent').trim().slice(0, 40) || 'Agent',
-      ...(input.agentColor ? { agentColor: input.agentColor.slice(0, 24) } : {}),
-      label: (input.label || deps.getActivePhase() || '').trim().slice(0, 80),
-      at: Date.now(),
-    };
-    latestCursor = next;
-    broadcastCursorToSockets(next);
-    return next;
-  };
-
-  const updateAgentCursorLabel = (label: string, agentName?: string, agentColor?: string): void => {
-    const fresh = getFreshCursor();
-    if (!fresh) return;
-    // Never overwrite a stale static pointer with unrelated code-mode phase text or extend its TTL
-    if (Date.now() - fresh.at > 1_200) return;
-    const next: ViewerAgentCursor = {
-      ...fresh,
-      seq: ++cursorSeq,
-      label: label.trim().slice(0, 80),
-      ...(agentName ? { agentName: agentName.trim().slice(0, 40) } : {}),
-      ...(agentColor ? { agentColor: agentColor.slice(0, 24) } : {}),
-    };
-    latestCursor = next;
-    broadcastCursorToSockets(next);
-  };
-  const VM_STATUS_CACHE_TTL_MS = 3_000;
-  let cachedVmStatus: {
-    at: number;
-    status: VmStatus | null;
-    state: ControlState;
-    epoch: number;
-    locked: boolean;
-  } | null = null;
-  let vmStatusInFlight: Promise<VmStatus | null> | null = null;
-
-  const invalidateVmStatusCache = (): void => {
-    cachedVmStatus = null;
-  };
-
-  const getCachedVmStatus = async (snap: {
-    state: ControlState;
-    epoch: number;
-    locked: boolean;
-  }): Promise<VmStatus | null> => {
-    if (!deps.vm) return null;
-    const now = Date.now();
-    if (
-      cachedVmStatus &&
-      now - cachedVmStatus.at < VM_STATUS_CACHE_TTL_MS &&
-      cachedVmStatus.state === snap.state &&
-      cachedVmStatus.epoch === snap.epoch &&
-      cachedVmStatus.locked === snap.locked
-    ) {
-      return cachedVmStatus.status;
-    }
-    if (vmStatusInFlight) {
-      return vmStatusInFlight;
-    }
-    const reqSnap = { state: snap.state, epoch: snap.epoch, locked: snap.locked };
-    vmStatusInFlight = deps.vm
-      .status()
-      .catch(() => null)
-      .then((st) => {
-        cachedVmStatus = {
-          at: Date.now(),
-          status: st,
-          state: reqSnap.state,
-          epoch: reqSnap.epoch,
-          locked: reqSnap.locked,
-        };
-        return st;
-      })
-      .finally(() => {
-        vmStatusInFlight = null;
-      });
-    return vmStatusInFlight;
-  };
-
   const toViewerMeta = (grant: McpViewerGrant): McpViewerMeta => {
-    const { httpOrigin, wsOrigin } = resolveMcpAppCspDomains(deps.getHttpOrigin());
+    const { httpOrigin } = resolveMcpAppCspDomains(deps.getHttpOrigin());
     const snap = deps.arbiter.getSnapshot();
+    const embedUrl = `${httpOrigin}/embed-desktop?embed=1&mcp=1&token=${encodeURIComponent(grant.token)}`;
     return {
-      wsUrl: `${wsOrigin}/ws/mcp-viewer`,
       httpUrl: httpOrigin,
+      embedUrl,
       token: grant.token,
       expiresAt: grant.expiresAt,
       canControl: grant.canControl,
@@ -805,685 +470,6 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
     return toViewerMeta(grant);
   };
 
-  const captureShadowFrame = async (opts: {
-    windowKey: string | null;
-    quality: number;
-    matteTheme: 'dark' | 'light';
-  }) => {
-    if (!deps.shadow) return null;
-    const maybeAsync = (
-      deps.shadow as ShadowCompositor & {
-        captureActiveWindowJpegAsync?: (
-          options: typeof opts,
-        ) => Promise<ReturnType<ShadowCompositor['captureActiveWindowJpeg']>>;
-      }
-    ).captureActiveWindowJpegAsync;
-    if (typeof maybeAsync === 'function') {
-      return await maybeAsync.call(deps.shadow, opts);
-    }
-    return deps.shadow.captureActiveWindowJpeg(opts);
-  };
-
-  const buildStateSnapshot = async (): Promise<McpAppStateSnapshot> => {
-    const snap = deps.arbiter.getSnapshot();
-    const vmSt = await getCachedVmStatus(snap);
-    const viewport = deps.shadow?.getViewport() ?? { width: 1280, height: 800 };
-    const stageSnap = deps.shadow?.getStageSnapshot();
-    const windows: ViewerWindowBadge[] = (stageSnap?.windows ?? [])
-      .filter((w) => !w.minimized)
-      .sort((a, b) => a.order - b.order)
-      .map((w) => ({
-        id: w.key,
-        title: w.title || w.appId || w.key,
-        appId: w.appId,
-        x: w.x,
-        y: w.y,
-        width: w.width,
-        height: w.height,
-        focused: Boolean(w.focused),
-        maximized: Boolean(w.maximized),
-        order: w.order,
-      }));
-
-    const actSnap = deps.getActivitySnapshot?.();
-    return {
-      controlState: snap.state,
-      epoch: snap.epoch,
-      locked: snap.locked,
-      takeoverReason: snap.takeover?.reason ?? null,
-      takeoverKind: snap.takeover?.kind ?? null,
-      activePhase: deps.getActivePhase(),
-      vmRunning: Boolean(vmSt?.vmRunning),
-      waylandReady: Boolean(vmSt?.waylandReady || deps.shadow?.isConnected()),
-      width: viewport.width,
-      height: viewport.height,
-      windows,
-      cursor: snap.state === 'AGENT_CONTROL' ? getFreshCursor() : null,
-      ...(actSnap
-        ? {
-            liveActivity: actSnap.liveActivity,
-            recentActivities: actSnap.recentActivities,
-          }
-        : {}),
-    };
-  };
-
-  const canViewerAccessLiveStage = (clientId: string): boolean => {
-    const snap = deps.arbiter.getSnapshot();
-    if (snap.state === 'PAUSED') return false;
-    if (snap.state === 'AGENT_CONTROL') return true;
-    if (snap.state === 'HUMAN_TAKEOVER' && snap.idleYielded) return true;
-    return snap.controllerClientId === null || snap.controllerClientId === clientId;
-  };
-
-  const dispatchTakeoverGatedInput = async (
-    input: Record<string, unknown>,
-    clientId: string,
-  ): Promise<{ ok: boolean; error?: string }> => {
-    const snap = deps.arbiter.getSnapshot();
-    const isLockedTakeover = snap.state === 'HUMAN_TAKEOVER' && snap.locked;
-    const isAwaitingHuman = snap.state === 'AWAITING_HUMAN';
-    if (!isLockedTakeover && !isAwaitingHuman) {
-      return { ok: false, error: 'TAKEOVER_REQUIRED: Click Take Over before sending input.' };
-    }
-    if (snap.controllerClientId === null) {
-      try {
-        deps.arbiter.attachHumanController(clientId);
-      } catch {
-        return { ok: false, error: 'TAKEOVER_REQUIRED: Unable to attach human controller.' };
-      }
-    } else if (snap.controllerClientId !== clientId) {
-      return {
-        ok: false,
-        error: 'CONTROL_NOT_OWNED: Another human controller holds active takeover.',
-      };
-    }
-    if (!deps.shadow) {
-      return { ok: false, error: 'Display compositor is not connected.' };
-    }
-    const kind = typeof input.kind === 'string' ? input.kind : '';
-    const x = typeof input.x === 'number' && Number.isFinite(input.x) ? Math.round(input.x) : 0;
-    const y = typeof input.y === 'number' && Number.isFinite(input.y) ? Math.round(input.y) : 0;
-
-    if (kind === 'click') {
-      await deps.shadow.pointerAction({ action: 'click', x, y, button: 'left' });
-    } else if (kind === 'double_click') {
-      await deps.shadow.pointerAction({ action: 'dblclick', x, y, button: 'left' });
-    } else if (kind === 'right_click') {
-      await deps.shadow.pointerAction({ action: 'click', x, y, button: 'right' });
-    } else if (kind === 'move') {
-      await deps.shadow.pointerAction({ action: 'move', x, y });
-    } else if (kind === 'mouse_down') {
-      await deps.shadow.pointerAction({ action: 'down', x, y, button: 'left' });
-    } else if (kind === 'mouse_up') {
-      await deps.shadow.pointerAction({ action: 'up', x, y, button: 'left' });
-    } else if (kind === 'scroll') {
-      const deltaX = typeof input.deltaX === 'number' && Number.isFinite(input.deltaX) ? input.deltaX : 0;
-      const deltaY = typeof input.deltaY === 'number' && Number.isFinite(input.deltaY) ? input.deltaY : 120;
-      await deps.shadow.pointerAction({ action: 'wheel', x, y, deltaX, deltaY });
-    } else if (kind === 'type') {
-      const text = typeof input.text === 'string' ? input.text : '';
-      if (text) {
-        await deps.shadow.typeText(text, {
-          clipboardCopy: deps.vm?.setGuestClipboard
-            ? async (txt) => deps.vm!.setGuestClipboard!(txt)
-            : undefined,
-        });
-      }
-    } else if (kind === 'key') {
-      const key = typeof input.key === 'string' ? input.key.trim() : '';
-      if (key) {
-        await deps.shadow.pointerAction({ action: 'key', key });
-      }
-    } else {
-      return { ok: false, error: `Unsupported input kind: ${kind}` };
-    }
-    return { ok: true };
-  };
-
-  const applyControlAction = async (
-    action: string,
-    clientId: string,
-    windowId?: string,
-    appId?: string,
-  ): Promise<{ ok: boolean; state: McpAppStateSnapshot; error?: string }> => {
-    const snap = deps.arbiter.getSnapshot();
-    if (action === 'takeover') {
-      if (
-        snap.state === 'HUMAN_TAKEOVER' &&
-        snap.locked &&
-        snap.controllerClientId !== null &&
-        snap.controllerClientId !== clientId
-      ) {
-        return {
-          ok: false,
-          state: await buildStateSnapshot(),
-          error: 'CONTROL_NOT_OWNED: Another human controller holds active takeover.',
-        };
-      }
-      invalidateVmStatusCache();
-      await deps.performHumanTakeover(clientId, true);
-    } else if (action === 'handback') {
-      if (snap.state !== 'HUMAN_TAKEOVER' && snap.state !== 'AWAITING_HUMAN') {
-        return {
-          ok: false,
-          state: await buildStateSnapshot(),
-          error: `INVALID_CONTROL_STATE: Cannot hand back from ${snap.state}.`,
-        };
-      }
-      if (snap.controllerClientId !== null && snap.controllerClientId !== clientId) {
-        return {
-          ok: false,
-          state: await buildStateSnapshot(),
-          error: 'CONTROL_NOT_OWNED: Viewer does not hold active human takeover.',
-        };
-      }
-      invalidateVmStatusCache();
-      try {
-        await deps.performHumanHandback(clientId, true);
-      } catch (err) {
-        return {
-          ok: false,
-          state: await buildStateSnapshot(),
-          error: `CONTROL_NOT_OWNED: ${(err as Error).message}`,
-        };
-      }
-    } else if (action === 'focus_window') {
-      if (!canViewerAccessLiveStage(clientId)) {
-        return {
-          ok: false,
-          state: await buildStateSnapshot(),
-          error: 'HUMAN_IN_CONTROL: Another human controller holds active takeover.',
-        };
-      }
-      if (deps.shadow && windowId) {
-        await deps.shadow.windowAction({ windowId }, 'focus').catch(() => undefined);
-      }
-    } else if (action === 'launch_app') {
-      if (!canViewerAccessLiveStage(clientId)) {
-        return {
-          ok: false,
-          state: await buildStateSnapshot(),
-          error: 'HUMAN_IN_CONTROL: Another human controller holds active takeover.',
-        };
-      }
-      const cleanApp = (appId ?? '').trim() as 'chromium' | 'foot';
-      if (!ALLOWED_QUICK_LAUNCH_APPS.has(cleanApp) || !deps.launchQuickApp) {
-        return {
-          ok: false,
-          state: await buildStateSnapshot(),
-          error: `Unsupported quick-launch app: ${appId ?? ''}`,
-        };
-      }
-      invalidateVmStatusCache();
-      const launched = await deps.launchQuickApp(cleanApp);
-      if (!launched.ok) {
-        return {
-          ok: false,
-          state: await buildStateSnapshot(),
-          error: launched.error || `Failed to launch ${cleanApp}`,
-        };
-      }
-    } else {
-      return {
-        ok: false,
-        state: await buildStateSnapshot(),
-        error: `Unknown control action: ${action}`,
-      };
-    }
-    return { ok: true, state: await buildStateSnapshot() };
-  };
-
-  const handleHiddenToolCall = async (
-    toolName: Hi0McpAppHiddenToolName,
-    args: Record<string, unknown>,
-    ctx: { sessionKey: string; userId: string; canControl?: boolean },
-  ): Promise<{
-    isError: boolean;
-    content: Array<Record<string, unknown>>;
-    structuredContent: Record<string, unknown>;
-    _meta: Record<string, unknown>;
-  }> => {
-    // Dedicated Live Desktop viewer grant refresh works across all MCP Apps profiles (including
-    // Claude Desktop `inline` and readonly users) even when the previous viewerToken expired or
-    // the Hub restarted. Credentials remain strictly inside `_meta['hi0/viewer']`.
-    if (toolName === 'hi0_app_control' && args.action === 'refresh_grant') {
-      return await handleEntrypointLaunch(ctx);
-    }
-
-    const rawToken = typeof args.viewerToken === 'string' ? args.viewerToken.trim() : '';
-    const grant = deps.grantStore.validate(rawToken);
-    if (!grant || (ctx.userId && grant.userId !== ctx.userId)) {
-      const errPayload = {
-        ok: false,
-        error: 'INVALID_VIEWER_TOKEN: Scoped MCP App viewer token required.',
-      };
-      return {
-        isError: true,
-        content: [{ type: 'text', text: JSON.stringify(errPayload) }],
-        structuredContent: errPayload,
-        _meta: {},
-      };
-    }
-
-    const viewerMeta = toViewerMeta(grant);
-    const clientId = `mcp-app:${grant.userId}`;
-
-    if (toolName === 'hi0_app_frame') {
-      if (!canViewerAccessLiveStage(clientId)) {
-        const state = await buildStateSnapshot();
-        const errPayload = {
-          ok: false,
-          error: 'HUMAN_IN_CONTROL: Live desktop frame capture blocked while another human controller holds takeover.',
-          state,
-        };
-        return {
-          isError: true,
-          content: [{ type: 'text', text: JSON.stringify(errPayload) }],
-          structuredContent: errPayload,
-          _meta: { 'hi0/viewer': viewerMeta },
-        };
-      }
-
-      const sinceSeq = typeof args.sinceSeq === 'number' && Number.isFinite(args.sinceSeq) ? args.sinceSeq : -1;
-      const quality = typeof args.quality === 'number' && Number.isFinite(args.quality) ? args.quality : 90;
-
-      if (deps.shadow && !deps.shadow.isConnected()) {
-        await deps.shadow.ensureConnected(2500).catch(() => null);
-      }
-      const state = await buildStateSnapshot();
-      const currentSeq = deps.shadow?.getCommitSeq() ?? -1;
-      if (sinceSeq >= 0 && currentSeq >= 0 && currentSeq === sinceSeq) {
-        const payload = {
-          ok: true,
-          unchanged: true,
-          commitSeq: currentSeq,
-          width: state.width,
-          height: state.height,
-          state,
-        };
-        return {
-          isError: false,
-          content: [{ type: 'text', text: JSON.stringify(payload) }],
-          structuredContent: payload,
-          _meta: { 'hi0/viewer': viewerMeta },
-        };
-      }
-
-      const theme = args.theme === 'light' ? 'light' : 'dark';
-      const requestedWindowId = typeof args.windowId === 'string' && args.windowId ? args.windowId : null;
-      const frame = await captureShadowFrame({
-        windowKey: requestedWindowId,
-        quality,
-        matteTheme: theme,
-      });
-      const payload = {
-        ok: true,
-        unchanged: false,
-        hasWindow: Boolean(frame),
-        commitSeq: frame?.commitSeq ?? currentSeq,
-        width: frame?.width ?? 0,
-        height: frame?.height ?? 0,
-        offsetX: frame?.offsetX ?? 0,
-        offsetY: frame?.offsetY ?? 0,
-        windowId: frame?.windowId ?? null,
-        ...(frame ? { dataBase64: frame.data.toString('base64'), mimeType: 'image/jpeg' } : {}),
-        state,
-      };
-      return {
-        isError: false,
-        content: [{ type: 'text', text: JSON.stringify({ ok: true, commitSeq: payload.commitSeq, state }) }],
-        structuredContent: payload,
-        _meta: { 'hi0/viewer': viewerMeta },
-      };
-    }
-
-    if (toolName === 'hi0_app_control') {
-      if (!grant.canControl) {
-        const errPayload = {
-          ok: false,
-          error: 'FORBIDDEN: Read-only viewer does not have desktop control permission.',
-        };
-        return {
-          isError: true,
-          content: [{ type: 'text', text: JSON.stringify(errPayload) }],
-          structuredContent: errPayload,
-          _meta: { 'hi0/viewer': viewerMeta },
-        };
-      }
-      const action = typeof args.action === 'string' ? args.action : '';
-      const windowId = typeof args.windowId === 'string' ? args.windowId : undefined;
-      const appId = typeof args.appId === 'string' ? args.appId : undefined;
-      const res = await applyControlAction(action, clientId, windowId, appId);
-      const nextViewerMeta = toViewerMeta(grant);
-      return {
-        isError: !res.ok,
-        content: [{ type: 'text', text: JSON.stringify(res) }],
-        structuredContent: res,
-        _meta: { 'hi0/viewer': nextViewerMeta },
-      };
-    }
-
-    // hi0_app_input
-    if (!grant.canControl) {
-      const errPayload = {
-        ok: false,
-        error: 'FORBIDDEN: Read-only viewer does not have desktop control permission.',
-      };
-      return {
-        isError: true,
-        content: [{ type: 'text', text: JSON.stringify(errPayload) }],
-        structuredContent: errPayload,
-        _meta: { 'hi0/viewer': viewerMeta },
-      };
-    }
-    const res = await dispatchTakeoverGatedInput(args, clientId);
-    return {
-      isError: !res.ok,
-      content: [{ type: 'text', text: JSON.stringify(res) }],
-      structuredContent: res,
-      _meta: { 'hi0/viewer': viewerMeta },
-    };
-  };
-
-  const FOCUS_DEBOUNCE_MS = 200;
-
-  const attachWebSocket = (ws: WebSocket, grant: McpViewerGrant): void => {
-    activeSockets.add(ws);
-    const clientId = `mcp-app:${grant.userId}`;
-    let lastFrameSig = '';
-    let lastStateSig = '';
-    let matteTheme: 'dark' | 'light' = 'dark';
-    let pinnedWindowId: string | null = null;
-    let autoTargetWindowId: string | null = null;
-    let focusCandidateId: string | null = null;
-    let focusCandidateSince = 0;
-    let lastReconnectAttemptAt = 0;
-    let lastFrameSentAt = 0;
-    let commitPumpTimer: ReturnType<typeof setTimeout> | null = null;
-    let pumping = false;
-    let pendingCommitWhilePumping = false;
-    let closed = false;
-    const MIN_FRAME_INTERVAL_MS = 28;
-
-    const sendJsonMsg = (obj: Record<string, unknown>) => {
-      if (closed || ws.readyState !== ws.OPEN) return;
-      try {
-        ws.send(JSON.stringify(obj));
-      } catch {
-        // Ignore write error on closing socket
-      }
-    };
-
-    const pushStateIfChanged = async (force = false): Promise<McpAppStateSnapshot | null> => {
-      if (closed || ws.readyState !== ws.OPEN) return null;
-      const base = await buildStateSnapshot();
-      if (pinnedWindowId && !base.windows.some((w) => w.id === pinnedWindowId)) {
-        pinnedWindowId = null;
-      }
-      const state = { ...base, pinnedWindowId };
-      const sig = JSON.stringify(state);
-      if (force || sig !== lastStateSig) {
-        lastStateSig = sig;
-        sendJsonMsg({ type: 'state', state });
-      }
-      return base;
-    };
-
-    const resolveTargetWindowId = (visibleWins: ViewerWindowBadge[]): string | null => {
-      if (visibleWins.length === 0) {
-        autoTargetWindowId = null;
-        focusCandidateId = null;
-        return null;
-      }
-      if (pinnedWindowId && visibleWins.some((w) => w.id === pinnedWindowId)) {
-        focusCandidateId = null;
-        return pinnedWindowId;
-      }
-      pinnedWindowId = null;
-      const focusedId =
-        visibleWins.find((w) => w.focused)?.id ?? visibleWins[visibleWins.length - 1]?.id ?? null;
-      if (!autoTargetWindowId || !visibleWins.some((w) => w.id === autoTargetWindowId)) {
-        autoTargetWindowId = focusedId;
-        focusCandidateId = null;
-        return autoTargetWindowId;
-      }
-      if (focusedId === autoTargetWindowId) {
-        focusCandidateId = null;
-        return autoTargetWindowId;
-      }
-      const now = Date.now();
-      if (focusCandidateId !== focusedId) {
-        focusCandidateId = focusedId;
-        focusCandidateSince = now;
-      } else if (now - focusCandidateSince >= FOCUS_DEBOUNCE_MS) {
-        autoTargetWindowId = focusedId;
-        focusCandidateId = null;
-      }
-      return autoTargetWindowId;
-    };
-
-    const pumpTick = async (forceFrame = false) => {
-      if (closed || pumping || ws.readyState !== ws.OPEN) return;
-      pumping = true;
-      try {
-        const state = await pushStateIfChanged(false);
-        if (!deps.shadow) return;
-        if (!deps.shadow.isConnected()) {
-          const now = Date.now();
-          if (state?.vmRunning && now - lastReconnectAttemptAt >= 1500) {
-            lastReconnectAttemptAt = now;
-            await deps.shadow.ensureConnected(2000).catch(() => null);
-          }
-          if (!deps.shadow.isConnected()) return;
-        }
-        const visibleWins = state?.windows ?? [];
-        const targetWindowId = resolveTargetWindowId(visibleWins);
-        const seq = deps.shadow.getCommitSeq();
-        const winKey = visibleWins
-          .map((w) => `${w.id}@${w.x},${w.y},${w.width}x${w.height}:${w.focused ? 1 : 0}`)
-          .join('|');
-        const frameSig = `${seq}:${targetWindowId ?? ''}:${winKey}:${matteTheme}`;
-        if ((forceFrame || frameSig !== lastFrameSig) && ws.bufferedAmount < 512 * 1024 && canViewerAccessLiveStage(clientId)) {
-          const captured = await captureShadowFrame({
-            windowKey: targetWindowId,
-            quality: 90,
-            matteTheme,
-          });
-          if (!closed && ws.readyState === ws.OPEN) {
-            lastFrameSig = frameSig;
-            lastFrameSentAt = Date.now();
-            if (captured) {
-              sendJsonMsg({
-                type: 'frame_meta',
-                commitSeq: captured.commitSeq,
-                width: captured.width,
-                height: captured.height,
-                offsetX: captured.offsetX,
-                offsetY: captured.offsetY,
-                windowId: captured.windowId,
-              });
-              ws.send(captured.data, { binary: true });
-            } else {
-              sendJsonMsg({ type: 'no_window' });
-            }
-          }
-        }
-      } finally {
-        pumping = false;
-        if (pendingCommitWhilePumping && !closed) {
-          pendingCommitWhilePumping = false;
-          scheduleCommitPump();
-        }
-      }
-    };
-
-    const scheduleCommitPump = () => {
-      if (closed || ws.readyState !== ws.OPEN) return;
-      if (pumping) {
-        pendingCommitWhilePumping = true;
-        return;
-      }
-      const elapsed = Date.now() - lastFrameSentAt;
-      if (elapsed >= MIN_FRAME_INTERVAL_MS) {
-        if (commitPumpTimer) {
-          clearTimeout(commitPumpTimer);
-          commitPumpTimer = null;
-        }
-        void pumpTick(false);
-        return;
-      }
-      if (!commitPumpTimer) {
-        commitPumpTimer = setTimeout(() => {
-          commitPumpTimer = null;
-          void pumpTick(false);
-        }, MIN_FRAME_INTERVAL_MS - elapsed);
-        commitPumpTimer.unref?.();
-      }
-    };
-
-    const unsubscribeCommit = deps.shadow?.onCommit?.(() => {
-      scheduleCommitPump();
-    });
-    const pushStateNow = () => {
-      if (closed || ws.readyState !== ws.OPEN) return;
-      void pushStateIfChanged(false);
-    };
-    statePushers.add(pushStateNow);
-
-    void (async () => {
-      if (deps.shadow && !deps.shadow.isConnected()) {
-        lastReconnectAttemptAt = Date.now();
-        await deps.shadow.ensureConnected(2500).catch(() => null);
-      }
-      await pushStateIfChanged(true);
-      await pumpTick(true);
-    })();
-
-    // Fallback heartbeat for activity/window state sync and reconnect checks (commits push immediately!)
-    const interval = setInterval(() => {
-      void pumpTick(false);
-    }, 180);
-    interval.unref?.();
-
-    let wsTaskChain: Promise<void> = Promise.resolve();
-    const enqueueWsTask = (fn: () => Promise<void>): void => {
-      wsTaskChain = wsTaskChain
-        .then(async () => {
-          if (!closed) await fn();
-        })
-        .catch(() => {
-          // Keep queue alive across transient errors
-        });
-    };
-
-    ws.on('message', (raw) => {
-      if (closed) return;
-      let msg: Record<string, unknown>;
-      try {
-        msg = JSON.parse(String(raw)) as Record<string, unknown>;
-      } catch {
-        return;
-      }
-      const type = typeof msg.type === 'string' ? msg.type : '';
-      if (type === 'theme') {
-        const nextTheme = msg.theme === 'light' ? 'light' : 'dark';
-        if (nextTheme !== matteTheme) {
-          matteTheme = nextTheme;
-          void pumpTick(true);
-        }
-      } else if (type === 'pin_window') {
-        const windowId = typeof msg.windowId === 'string' && msg.windowId ? msg.windowId : null;
-        pinnedWindowId = windowId;
-        focusCandidateId = null;
-        enqueueWsTask(async () => {
-          if (windowId) {
-            autoTargetWindowId = windowId;
-            if (grant.canControl) {
-              await applyControlAction('focus_window', clientId, windowId);
-            }
-          }
-          await pushStateIfChanged(true);
-          await pumpTick(true);
-        });
-      } else if (type === 'focus_window') {
-        if (!grant.canControl) {
-          sendJsonMsg({
-            type: 'error',
-            error: 'FORBIDDEN: Read-only viewer does not have desktop control permission.',
-          });
-          return;
-        }
-        const windowId = typeof msg.windowId === 'string' && msg.windowId ? msg.windowId : undefined;
-        pinnedWindowId = windowId ?? null;
-        focusCandidateId = null;
-        enqueueWsTask(async () => {
-          await applyControlAction('focus_window', clientId, windowId);
-          await pushStateIfChanged(true);
-          await pumpTick(true);
-        });
-      } else if (type === 'takeover' || type === 'handback') {
-        if (!grant.canControl) {
-          sendJsonMsg({
-            type: 'error',
-            error: 'FORBIDDEN: Read-only viewer does not have desktop control permission.',
-          });
-          return;
-        }
-        enqueueWsTask(async () => {
-          await applyControlAction(type, clientId);
-          await pushStateIfChanged(true);
-        });
-      } else if (type === 'launch_app') {
-        if (!grant.canControl) {
-          sendJsonMsg({
-            type: 'error',
-            error: 'FORBIDDEN: Read-only viewer does not have desktop control permission.',
-          });
-          return;
-        }
-        const appId = typeof msg.appId === 'string' ? msg.appId : undefined;
-        enqueueWsTask(async () => {
-          const r = await applyControlAction('launch_app', clientId, undefined, appId);
-          if (!r.ok && r.error) {
-            sendJsonMsg({ type: 'error', error: r.error });
-          }
-          await pushStateIfChanged(true);
-          await pumpTick(true);
-        });
-      } else if (type === 'input') {
-        if (!grant.canControl) {
-          sendJsonMsg({
-            type: 'error',
-            error: 'FORBIDDEN: Read-only viewer does not have desktop control permission.',
-          });
-          return;
-        }
-        enqueueWsTask(async () => {
-          const r = await dispatchTakeoverGatedInput(msg, clientId);
-          if (!r.ok) {
-            sendJsonMsg({ type: 'error', error: r.error });
-          }
-        });
-      }
-    });
-
-    const cleanup = () => {
-      if (closed) return;
-      closed = true;
-      activeSockets.delete(ws);
-      statePushers.delete(pushStateNow);
-      clearInterval(interval);
-      if (commitPumpTimer) {
-        clearTimeout(commitPumpTimer);
-        commitPumpTimer = null;
-      }
-      unsubscribeCommit?.();
-    };
-    ws.on('close', cleanup);
-    ws.on('error', cleanup);
-  };
-
   const handleEntrypointLaunch = async (ctx: {
     sessionKey: string;
     userId: string;
@@ -1494,10 +480,20 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
     structuredContent: Record<string, unknown>;
     _meta: Record<string, unknown>;
   }> => {
-    invalidateVmStatusCache();
-    const state = await buildStateSnapshot();
+    const snap = deps.arbiter.getSnapshot();
+    const vmSt = deps.vm ? await deps.vm.status().catch(() => null) : null;
     const viewerMeta = buildViewerMeta(ctx.sessionKey, ctx.userId, ctx.canControl ?? true);
-    const payload = { ok: true, mode: 'live_viewer', state };
+    const payload = {
+      ok: true,
+      mode: 'live_viewer',
+      state: {
+        controlState: snap.state,
+        epoch: snap.epoch,
+        locked: snap.locked,
+        vmRunning: Boolean(vmSt?.vmRunning),
+        waylandReady: Boolean(vmSt?.waylandReady),
+      },
+    };
     return {
       isError: false,
       content: [{ type: 'text', text: JSON.stringify(payload) }],
@@ -1508,29 +504,8 @@ export function createMcpAppLiveController(deps: McpAppLiveControllerDeps) {
 
   return {
     buildViewerMeta,
-    buildStateSnapshot,
-    invalidateVmStatusCache,
     handleEntrypointLaunch,
-    handleHiddenToolCall,
-    attachWebSocket,
-    notifyStateChanged,
-    notifyAgentCursor,
-    updateAgentCursorLabel,
-    activeViewerCount: () => activeSockets.size,
-    closeAll: () => {
-      if (statePushTimer) {
-        clearTimeout(statePushTimer);
-        statePushTimer = null;
-      }
-      statePushers.clear();
-      for (const ws of [...activeSockets]) {
-        try {
-          ws.close();
-        } catch {
-          // Ignore close error
-        }
-      }
-      activeSockets.clear();
-    },
+    revokeSession: (sessionKey: string) => deps.grantStore.revokeSession(sessionKey),
+    activeViewerCount: () => deps.grantStore.size(),
   };
 }

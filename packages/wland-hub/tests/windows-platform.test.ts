@@ -9,7 +9,7 @@ import {
   buildWindowsApplyUpdateScript,
   isValidSelfUpdateTargetApp,
   MacAppUpdater,
-  verifyWindowsInstallerSfx,
+  verifyWindowsInstallerPe,
 } from '../src/app-updater.js';
 import { DockerVmDriver } from '../src/docker-vm-driver.js';
 import {
@@ -522,7 +522,7 @@ test('HostMcpRegistry detects Windows npm shims, LocalAppData IDE binaries, and 
     assert.equal(reg.getClient('claude-code')?.detected, true);
     assert.equal(reg.getClient('cursor')?.detected, true);
     assert.equal(reg.getClient('codex')?.detected, true);
-    assert.equal(reg.getClient('windsurf')?.detected, false);
+    assert.equal(reg.getClient('windsurf'), null);
     assert.equal(
       findWinStorePackageFamilyName(fakeHome, ['OpenAI.ChatGPT-Desktop_'], (p) => existing.has(p)),
       'OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0',
@@ -597,7 +597,7 @@ test('buildWslInstallPowerShellScript builds offline DISM + official WSL 2 MSI C
   }
 });
 
-test('MacAppUpdater supports Windows in-app self-update with SHA-256, HI0SFX01 verification, and apply script', async () => {
+test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verification, unsigned gating, and Inno Setup apply script', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-win-updater-'));
   const installDir = join(dir, 'Hi0');
   const cacheDir = join(dir, 'cache');
@@ -608,16 +608,21 @@ test('MacAppUpdater supports Windows in-app self-update with SHA-256, HI0SFX01 v
     assert.equal(isValidSelfUpdateTargetApp(installDir, 'win32'), true);
     assert.equal(isValidSelfUpdateTargetApp(dir, 'win32'), false);
 
-    // Build a minimal valid PE + HI0SFX01 installer payload + simulated 12 KB Authenticode signature tail
-    const stub = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(64, 0x90)]);
-    const payload = Buffer.from('PK\x03\x04FAKE_ZIP_PAYLOAD_DATA');
-    const trailer = Buffer.alloc(24);
-    trailer.writeBigUInt64LE(BigInt(stub.length), 0);
-    trailer.writeBigUInt64LE(BigInt(payload.length), 8);
-    trailer.write('HI0SFX01', 16, 'ascii');
-    const fakeAuthenticodeTail = Buffer.alloc(12_288, 0x30);
-    const sfxBytes = Buffer.concat([stub, payload, trailer, fakeAuthenticodeTail]);
-    const sha256 = createHash('sha256').update(sfxBytes).digest('hex');
+    // Unsigned Windows builds without configured signer subject/thumbprint return canSelfUpdate=false
+    const unsignedUpdater = new MacAppUpdater({
+      cacheDir,
+      targetAppPath: installDir,
+      shellPid: 4321,
+      platform: 'win32',
+      verifyWindowsAuthenticode: true,
+      expectedWindowsSignerSubject: null,
+      expectedWindowsSignerThumbprint: null,
+    });
+    assert.equal(unsignedUpdater.canSelfUpdate(), false);
+
+    // Build a minimal valid PE executable (Inno Setup installer stub)
+    const peBytes = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(1024, 0x90)]);
+    const sha256 = createHash('sha256').update(peBytes).digest('hex');
 
     let spawnedScriptPath: string | null = null;
     const updater = new MacAppUpdater({
@@ -627,9 +632,9 @@ test('MacAppUpdater supports Windows in-app self-update with SHA-256, HI0SFX01 v
       platform: 'win32',
       verifyWindowsAuthenticode: false,
       fetchFn: async () =>
-        new Response(sfxBytes, {
+        new Response(peBytes, {
           status: 200,
-          headers: { 'content-length': String(sfxBytes.length) },
+          headers: { 'content-length': String(peBytes.length) },
         }),
       spawnDetachedFn: (scriptPath) => {
         spawnedScriptPath = scriptPath;
@@ -647,25 +652,28 @@ test('MacAppUpdater supports Windows in-app self-update with SHA-256, HI0SFX01 v
     assert.equal(missingShaSnap.phase, 'error');
     assert.match(missingShaSnap.error ?? '', /SHA-256/i);
 
-    // Valid Cloudflare R2 download + SHA-256 + HI0SFX01 verification succeeds
+    // Valid Cloudflare R2 download + SHA-256 + PE MZ verification succeeds
     const readySnap = await updater.downloadAndStage({
       version: '0.1.8',
       url: 'https://dl.hi0.app/releases/v0.1.8/Hi0-0.1.8-win-x64-setup.exe',
       sha256,
-      sizeBytes: sfxBytes.length,
+      sizeBytes: peBytes.length,
     });
     assert.equal(readySnap.phase, 'ready_to_restart');
     assert.ok(readySnap.stagedAppPath);
-    verifyWindowsInstallerSfx(readySnap.stagedAppPath!);
+    verifyWindowsInstallerPe(readySnap.stagedAppPath!);
 
-    // Apply emits UTF-8 PowerShell script invoking /S /D=<installDir> --relaunch
+    // Apply emits UTF-8 PowerShell script invoking Inno Setup silent args
     const applyingSnap = updater.applyUpdateAndRestart();
     assert.equal(applyingSnap.phase, 'applying');
     assert.ok(spawnedScriptPath);
     const psBody = readFileSync(spawnedScriptPath!, 'utf8');
-    assert.match(psBody, /--relaunch/);
-    assert.match(psBody, /\/S/);
-    assert.ok(psBody.includes("'/D=\"' + $cleanTargetDir + '\"'"));
+    assert.match(psBody, /\/VERYSILENT/);
+    assert.match(psBody, /\/SUPPRESSMSGBOXES/);
+    assert.match(psBody, /\/NORESTART/);
+    assert.match(psBody, /\/SP-/);
+    assert.ok(psBody.includes("'/DIR=\"' + $cleanTargetDir + '\"'"));
+    assert.match(psBody, /\/RELAUNCH/);
     assert.match(psBody, /-Verb RunAs -Wait/);
 
     const customPs = buildWindowsApplyUpdateScript({

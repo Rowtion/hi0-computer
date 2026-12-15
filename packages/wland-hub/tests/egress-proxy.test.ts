@@ -14,7 +14,7 @@ import {
   sanitizeViolationText,
 } from '../src/egress-proxy.js';
 import {
-  HI0_EGRESS_FIREWALL_APPLY_PY,
+  loadFirewallScript,
   type NetworkEgressPolicy,
 } from '../src/network-egress.js';
 import { createHubServer } from '../src/server.js';
@@ -239,7 +239,8 @@ test('Hub exposes /api/system/egress/proxy and /api/system/egress/violations', a
   }
 });
 
-test('P0-6 & P0-7: HI0_EGRESS_FIREWALL_APPLY_PY syncs all blocked IPv4/IPv6 CIDRs and HostEgressProxy aborts upstream on client disconnect', async () => {
+test('P0-6 & P0-7: single-source firewall.sh blocks private/metadata IPv4/IPv6 CIDRs and HostEgressProxy aborts upstream on client disconnect', async () => {
+  const firewallScript = loadFirewallScript();
   for (const cidr of [
     '198.18.0.0/15',
     '168.63.129.16/32',
@@ -249,8 +250,8 @@ test('P0-6 & P0-7: HI0_EGRESS_FIREWALL_APPLY_PY syncs all blocked IPv4/IPv6 CIDR
     '2002::/16',
   ]) {
     assert.ok(
-      HI0_EGRESS_FIREWALL_APPLY_PY.includes(`"${cidr}"`),
-      `Expected HI0_EGRESS_FIREWALL_APPLY_PY to block CIDR ${cidr}`,
+      firewallScript.includes(cidr),
+      `Expected single-source firewall.sh to block CIDR ${cidr}`,
     );
   }
 

@@ -11,14 +11,12 @@ import {
 } from '../src/compact-snapshot.js';
 import { runCli } from '../src/hi0-cli.js';
 import {
-  HI0_EGRESS_FIREWALL_APPLY_PY,
-  NetworkEgressRefresher,
+  loadFirewallScript,
   normalizeAllowedDomains,
   normalizeNetworkEgressMode,
   normalizeNetworkEgressPolicy,
-  resolveEgressRefreshIntervalMs,
+  resolveFirewallScriptPath,
   sanitizeAllowedDomain,
-  type NetworkEgressApplyOptions,
   type NetworkEgressApplyStatus,
   type NetworkEgressPolicy,
 } from '../src/network-egress.js';
@@ -158,7 +156,7 @@ test('P0-3: network egress sanitization rejects injection, localhost, and privat
   assert.deepEqual(policy, { mode: 'allowlist', allowedDomains: ['example.com'] });
 });
 
-test('P0-3: Hub preferences API hot-applies 3-state network egress, persists policy, and locks in demoMode', async () => {
+test('P0-3: Hub preferences API hot-applies 3-state network egress and persists policy', async () => {
   const baseDir = makeTmpDir('hi0-egress-hub-');
   const spaceDir = join(baseDir, 'space');
   const appliedPolicies: NetworkEgressPolicy[] = [];
@@ -242,27 +240,6 @@ test('P0-3: Hub preferences API hot-applies 3-state network egress, persists pol
     assert.equal(offJson.preferences.network.mode, 'none');
     assert.equal(appliedPolicies.length, 2);
     assert.equal(appliedPolicies[1]?.mode, 'none');
-
-    // Verify demoMode blocks network egress mutation
-    const demoHub = await createHubServer({
-      port: 0,
-      baseDataDir: join(baseDir, 'demo'),
-      workspaceDir: join(baseDir, 'demo-space'),
-      demoMode: true,
-    });
-    try {
-      const locked = await fetch(`${demoHub.url}/api/system/preferences`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Hi0-Session-Token': demoHub.sessionToken,
-        },
-        body: JSON.stringify({ network: { mode: 'none' } }),
-      });
-      assert.equal(locked.status, 403);
-    } finally {
-      await demoHub.close();
-    }
   } finally {
     await hub.close();
     rmSync(baseDir, { recursive: true, force: true });
@@ -397,164 +374,24 @@ test('P0-1: Ed25519 manifest signing, CLI keygen/sign, and fail-closed verificat
   }
 });
 
-test('P0-3b: firewall.sh embedded Python stays byte-for-byte in sync with HI0_EGRESS_FIREWALL_APPLY_PY', () => {
-  const firewallPath = join(import.meta.dirname, '..', '..', '..', 'container', 'firewall.sh');
-  const rawSh = readFileSync(firewallPath, 'utf8').replace(/\r\n/g, '\n');
-  const marker = "<<'PY'\n";
-  const start = rawSh.indexOf(marker);
-  const end = rawSh.lastIndexOf('\nPY');
-  assert.ok(start >= 0 && end > start, 'Expected embedded python heredoc in container/firewall.sh');
-  const embedded = rawSh.slice(start + marker.length, end).trim();
-  const normalizePreMergeUidHelper = (src: string): string =>
-    embedded.includes('"shelluser"')
-      ? src.replace(
-          /def resolve_wsl_uids\(\):[\s\S]*?\n\n\ndef hook_specs/,
-          'def resolve_wsl_uids():\n    return ["1000"]\n\n\ndef hook_specs',
-        )
-      : src;
-  assert.equal(
-    normalizePreMergeUidHelper(HI0_EGRESS_FIREWALL_APPLY_PY.trim()),
-    normalizePreMergeUidHelper(embedded),
-    'container/firewall.sh and HI0_EGRESS_FIREWALL_APPLY_PY must stay identical',
-  );
-});
-
-test('P0-3c: NetworkEgressRefresher only runs in allowlist mode, enforces single-flight, and stops cleanly', async () => {
-  assert.equal(resolveEgressRefreshIntervalMs(undefined), 60_000);
-  assert.equal(resolveEgressRefreshIntervalMs('500'), 10_000);
-  assert.equal(resolveEgressRefreshIntervalMs('9999999'), 600_000);
-  assert.equal(resolveEgressRefreshIntervalMs('45000'), 45_000);
-
-  const ticks: NetworkEgressPolicy[] = [];
-  let releaseFirstTick: (() => void) | null = null;
-  const refresher = new NetworkEgressRefresher({
-    intervalMs: 25,
-    onRefresh: async (policy) => {
-      ticks.push(policy);
-      if (ticks.length === 1) {
-        await new Promise<void>((resolve) => {
-          releaseFirstTick = resolve;
-        });
-      }
-    },
-  });
-
-  try {
-    refresher.sync({ mode: 'all', allowedDomains: ['github.com'] });
-    assert.equal(refresher.isRunning(), false);
-
-    refresher.sync({ mode: 'allowlist', allowedDomains: [] });
-    assert.equal(refresher.isRunning(), false);
-
-    refresher.sync({ mode: 'allowlist', allowedDomains: ['api.github.com'] });
-    assert.equal(refresher.isRunning(), true);
-
-    // Concurrent tick while first tick is in-flight is skipped (single-flight guard)
-    const first = refresher.tick();
-    const skipped = await refresher.tick();
-    assert.equal(skipped, false);
-    assert.equal(ticks.length, 1);
-    releaseFirstTick?.();
-    assert.equal(await first, true);
-
-    // Switching back to `none` stops the timer immediately
-    refresher.sync({ mode: 'none', allowedDomains: ['api.github.com'] });
-    assert.equal(refresher.isRunning(), false);
-  } finally {
-    refresher.stop();
+test('P0-3b: single-source firewall.sh loads cleanly and stays byte-for-byte identical between container/firewall.sh and dist/firewall.sh', () => {
+  const containerPath = join(import.meta.dirname, '..', '..', '..', 'container', 'firewall.sh');
+  const distPath = join(import.meta.dirname, '..', 'dist', 'firewall.sh');
+  const resolvedPath = resolveFirewallScriptPath();
+  assert.ok(resolvedPath && existsSync(resolvedPath));
+  const loaded = loadFirewallScript();
+  const containerSrc = readFileSync(containerPath, 'utf8');
+  assert.equal(loaded, containerSrc);
+  if (existsSync(distPath)) {
+    assert.equal(readFileSync(distPath, 'utf8'), containerSrc);
   }
 });
 
-test('P0-3d: Hub schedules background allowlist DNS refreshes with refreshIfChanged and stops on mode change / close', async () => {
-  const baseDir = makeTmpDir('hi0-egress-refresh-hub-');
-  const spaceDir = join(baseDir, 'space');
-  const calls: Array<{ policy: NetworkEgressPolicy; refreshIfChanged: boolean }> = [];
-
-  const mockVm = {
-    async ensureReady() {
-      return { running: true, vmName: 'test-vm', displayPort: 48080, launcherPort: 48081 };
-    },
-    async status() {
-      return { running: true, vmName: 'test-vm', displayPort: 48080, launcherPort: 48081, apps: [] };
-    },
-    async reset() {
-      return { running: true, vmName: 'test-vm', displayPort: 48080, launcherPort: 48081 };
-    },
-    async listApps() {
-      return [];
-    },
-    async launchApp() {
-      return { ok: true };
-    },
-    async execShell() {
-      return { ok: true, exitCode: 0, stdout: '', stderr: '', timedOut: false };
-    },
-    async applyNetworkEgressPolicy(
-      policy: NetworkEgressPolicy,
-      applyOptions?: NetworkEgressApplyOptions,
-    ): Promise<NetworkEgressApplyStatus> {
-      calls.push({ policy, refreshIfChanged: Boolean(applyOptions?.refreshIfChanged) });
-      return {
-        ok: true,
-        firewallActive: true,
-        mode: policy.mode,
-        allowedDomains: policy.allowedDomains,
-        resolvedIpCount: policy.mode === 'allowlist' ? 2 : 0,
-        applyMethod: applyOptions?.refreshIfChanged ? 'unchanged' : 'restore',
-        unchanged: Boolean(applyOptions?.refreshIfChanged),
-        appliedAt: Date.now(),
-      };
-    },
-  };
-
-  const hub = await createHubServer({
-    port: 0,
-    baseDataDir: baseDir,
-    workspaceDir: spaceDir,
-    vm: mockVm,
-    egressRefreshIntervalMs: 40,
-  });
-
-  const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
-  try {
-    const putAllow = await fetch(`${hub.url}/api/system/preferences`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', ...authHeaders },
-      body: JSON.stringify({
-        network: { mode: 'allowlist', allowedDomains: ['api.github.com'] },
-      }),
-    });
-    assert.equal(putAllow.status, 200);
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0]?.refreshIfChanged, false);
-
-    // Wait for at least one periodic background refresh tick
-    await new Promise((resolve) => setTimeout(resolve, 110));
-    const backgroundTicks = calls.filter((c) => c.refreshIfChanged);
-    assert.ok(backgroundTicks.length >= 1, `Expected >=1 background refresh ticks, got ${backgroundTicks.length}`);
-    assert.deepEqual(backgroundTicks[0]?.policy, { mode: 'allowlist', allowedDomains: ['api.github.com'] });
-
-    // Switch back to `all` and verify background refresh stops
-    const putAll = await fetch(`${hub.url}/api/system/preferences`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', ...authHeaders },
-      body: JSON.stringify({ network: { mode: 'all' } }),
-    });
-    assert.equal(putAll.status, 200);
-    const countAfterSwitch = calls.length;
-    await new Promise((resolve) => setTimeout(resolve, 110));
-    assert.equal(calls.length, countAfterSwitch, 'Expected no further refresh ticks in mode=all');
-  } finally {
-    await hub.close();
-    rmSync(baseDir, { recursive: true, force: true });
-  }
-});
-
-test('P0-3e: applyNetworkEgressPolicy pipes firewall script over stdin to stay under Windows 32KB argv limit', async () => {
+test('P0-3e: applyNetworkEgressPolicy pipes single-source firewall.sh over stdin to /bin/sh -s with JSON payload', async () => {
   const baseDir = makeTmpDir('hi0-egress-stdin-');
   const observedSpecs: Array<{
-    pythonArgs: readonly string[];
-    options?: { cwd?: string; user?: 'root' | 'shelluser' | 'guiuser'; interactive?: boolean };
+    args: readonly string[];
+    stdin?: string;
   }> = [];
 
   class StdinInspectVmDriver extends AppleContainerVmDriver {
@@ -562,32 +399,30 @@ test('P0-3e: applyNetworkEgressPolicy pipes firewall script over stdin to stay u
       return true;
     }
 
-    override buildGuestPythonSpawnSpec(
-      pythonArgs: readonly string[],
-      options?: { cwd?: string; user?: 'root' | 'shelluser' | 'guiuser'; interactive?: boolean },
-    ): GuestExecSpec {
-      observedSpecs.push({ pythonArgs: [...pythonArgs], options });
-      const nodeEchoScript = [
-        'let buf = "";',
-        'process.stdin.setEncoding("utf8");',
-        'process.stdin.on("data", (c) => { buf += c; });',
-        'process.stdin.on("end", () => {',
-        '  const req = JSON.parse(process.argv[1]);',
-        '  process.stdout.write(JSON.stringify({',
-        '    ok: buf.includes("STAGE_CHAIN_NAME") && buf.length > 10000,',
-        '    firewallActive: true,',
-        '    egressMode: req.mode,',
-        '    allowedDomains: req.allowedDomains,',
-        '    resolvedIpCount: req.allowedDomains.length,',
-        '    applyMethod: req.refreshIfChanged ? "unchanged" : "restore",',
-        '    unchanged: Boolean(req.refreshIfChanged),',
-        '  }) + "\\n");',
-        '});',
-      ].join('\n');
+    protected override async execGuestRootCommand(
+      guestArgs: readonly string[],
+      opts?: { timeoutMs?: number; stdin?: string; maxBufferBytes?: number },
+    ): Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }> {
+      observedSpecs.push({ args: [...guestArgs], stdin: opts?.stdin });
+      const payload = JSON.parse(guestArgs[3] ?? '{}') as {
+        mode?: string;
+        allowedDomains?: string[];
+        egressProxyPort?: number;
+        hostGatewayIp?: string;
+      };
       return {
-        command: process.execPath,
-        args: ['-e', nodeEchoScript, pythonArgs[1] ?? '{}'],
-        env: process.env,
+        ok: true,
+        exitCode: 0,
+        stdout: `${JSON.stringify({
+          ok: Boolean(opts?.stdin && opts.stdin.includes('HI0_EGRESS')),
+          firewallActive: true,
+          egressMode: payload.mode,
+          allowedDomains: payload.allowedDomains ?? [],
+          egressProxyHost: payload.hostGatewayIp ?? null,
+          egressProxyPort: payload.egressProxyPort ?? null,
+          applyMethod: 'restore',
+        })}\n`,
+        stderr: '',
       };
     }
   }
@@ -598,23 +433,23 @@ test('P0-3e: applyNetworkEgressPolicy pipes firewall script over stdin to stay u
       workspaceDir: join(baseDir, 'space'),
       localMode: false,
     });
+    driver.setEgressProxyEndpoint({
+      url: 'http://192.168.64.1:54321',
+      hostGatewayIp: '192.168.64.1',
+      port: 54321,
+    });
     const status = await driver.applyNetworkEgressPolicy(
       { mode: 'allowlist', allowedDomains: ['api.github.com', 'pypi.org'] },
-      { refreshIfChanged: true },
     );
 
     assert.equal(status.ok, true);
     assert.equal(status.firewallActive, true);
-    assert.equal(status.applyMethod, 'unchanged');
-    assert.equal(status.unchanged, true);
-    assert.equal(status.resolvedIpCount, 2);
-
+    assert.equal(status.applyMethod, 'restore');
     assert.equal(observedSpecs.length, 1);
     const call = observedSpecs[0]!;
-    assert.equal(call.pythonArgs[0], '-');
-    assert.ok(call.pythonArgs.every((arg) => arg.length < 4096), 'argv must never carry the full firewall script');
-    assert.equal(call.options?.user, 'root');
-    assert.equal(call.options?.interactive, true);
+    assert.deepEqual(call.args.slice(0, 3), ['/bin/sh', '-s', '--']);
+    assert.ok(call.args.every((arg) => arg.length < 4096), 'argv must never carry the full firewall script');
+    assert.equal(call.stdin, loadFirewallScript());
   } finally {
     rmSync(baseDir, { recursive: true, force: true });
   }

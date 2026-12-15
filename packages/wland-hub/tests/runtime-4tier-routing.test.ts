@@ -52,7 +52,7 @@ function makeBaseVm(overrides: Partial<McpVmController> = {}): McpVmController {
   };
 }
 
-test('resolveCdpRoute routes Electron Store apps, WebApps, explicit ports, and native AT-SPI apps cleanly', () => {
+test('resolveCdpRoute routes explicit cdpPorts, browser URLs, chrome-* windows, and native AT-SPI apps cleanly', () => {
   // Valid vs invalid explicit ports
   assert.equal(parseValidCdpPort(9230), 9230);
   assert.equal(parseValidCdpPort(1024), 1024);
@@ -62,26 +62,7 @@ test('resolveCdpRoute routes Electron Store apps, WebApps, explicit ports, and n
   assert.equal(parseValidCdpPort(9230.5), undefined);
   assert.equal(parseValidCdpPort('9230'), undefined);
 
-  // Electron apps backed by STORE_CATALOG (by appId, store id, or wmAppId)
-  const vscodeByApp = resolveCdpRoute('vscode');
-  assert.equal(vscodeByApp.useCdp, true);
-  assert.equal(vscodeByApp.cdpPort, 9230);
-
-  const vscodeByWin = resolveCdpRoute(undefined, {
-    appId: 'com.microsoft.VSCode',
-    title: 'index.ts - Visual Studio Code',
-  });
-  assert.equal(vscodeByWin.useCdp, true);
-  assert.equal(vscodeByWin.cdpPort, 9230);
-
-  const obsidianByWin = resolveCdpRoute(undefined, {
-    appId: 'md.obsidian.Obsidian',
-    title: 'My Vault - Obsidian',
-  });
-  assert.equal(obsidianByWin.useCdp, true);
-  assert.equal(obsidianByWin.cdpPort, 9231);
-
-  // Explicit cdpPort override
+  // Explicit cdpPort override routes cleanly to CDP
   const customElectron = resolveCdpRoute('custom-electron', undefined, 9245);
   assert.equal(customElectron.useCdp, true);
   assert.equal(customElectron.cdpPort, 9245);
@@ -107,7 +88,7 @@ test('resolveCdpRoute routes Electron Store apps, WebApps, explicit ports, and n
   assert.equal(marimoByWin.useCdp, true);
   assert.equal(marimoByWin.cdpPort, undefined);
 
-  // Native non-CDP Store apps never misroute to Chromium even when a Chromium window is passed
+  // Native non-CDP apps never misroute to Chromium even when a Chromium window is passed
   for (const nativeApp of ['gimp', 'okular', 'gnome-calculator', 'aisleriot', 'libreoffice-writer']) {
     const r = resolveCdpRoute(nativeApp, { appId: 'chromium', title: 'Chromium' });
     assert.equal(r.useCdp, false, `Expected ${nativeApp} not to route to CDP`);
@@ -331,8 +312,8 @@ test('MCP runtime routes multi-port Electron CDP and WebApp targets across obser
     shadow: fakeShadow as unknown as Parameters<typeof createMcpRuntime>[0]['shadow'],
   });
 
-  // 1. ui_observe on VS Code routes to port 9230 and persists cdpPort on snapshot
-  const obsVs = await runtime.executeTool('ui_observe', { app: 'vscode' });
+  // 1. ui_observe with explicit cdpPort=9230 persists cdpPort on snapshot
+  const obsVs = await runtime.executeTool('ui_observe', { app: 'vscode', cdpPort: 9230 });
   assert.equal(obsVs.ok, true);
   const vsData = obsVs.data as { channel: string; cdpPort?: number; nodes: Array<{ ref: string }> };
   assert.equal(vsData.channel, 'cdp');
@@ -355,19 +336,20 @@ test('MCP runtime routes multi-port Electron CDP and WebApp targets across obser
   assert.equal(cdpCalls[0]?.targetId, 'TAB_HOPP');
   assert.equal(cdpCalls[0]?.cdpPort, undefined);
 
-  // 4. ui_type / ui_pointer / ui_wait route to VS Code's port 9230
+  // 4. ui_type / ui_pointer / ui_wait route to explicit cdpPort=9230
   cdpCalls.length = 0;
-  const typeVs = await runtime.executeTool('ui_type', { app: 'vscode', text: 'const x = 1;' });
+  const typeVs = await runtime.executeTool('ui_type', { app: 'vscode', cdpPort: 9230, text: 'const x = 1;' });
   assert.equal(typeVs.ok, true);
   assert.equal((typeVs.data as { channel: string; cdpPort?: number }).channel, 'cdp');
   assert.equal((typeVs.data as { cdpPort?: number }).cdpPort, 9230);
   assert.ok(cdpCalls.some((c) => c.method === 'Input.insertText' && c.cdpPort === 9230));
 
-  // 4b. ui_type with explicit channel='cdp' + windowId still resolves VS Code cdpPort and WebApp targetId
+  // 4b. ui_type with explicit channel='cdp' + cdpPort + windowId still resolves cdpPort and WebApp targetId
   cdpCalls.length = 0;
   const typeVsByWin = await runtime.executeTool('ui_type', {
     windowId: 'c1s1',
     channel: 'cdp',
+    cdpPort: 9230,
     text: 'by-win',
   });
   assert.equal(typeVsByWin.ok, true);
@@ -384,8 +366,8 @@ test('MCP runtime routes multi-port Electron CDP and WebApp targets across obser
   assert.equal((typeHoppByWin.data as { targetId?: string }).targetId, 'TAB_HOPP');
   assert.ok(cdpCalls.some((c) => c.method === 'Input.insertText' && c.targetId === 'TAB_HOPP'));
 
-  // 4c. Chromium pipe navigation must NOT invalidate VS Code (port 9230) snapshot refs
-  const navChrom = await runtime.executeTool('ui_act', {
+  // 4c. Chromium navigation via app_window must NOT invalidate explicit cdpPort=9230 snapshot refs
+  const navChrom = await runtime.executeTool('app_window', {
     action: 'navigate',
     url: 'https://example.org',
   });
@@ -425,7 +407,7 @@ test('MCP runtime routes multi-port Electron CDP and WebApp targets across obser
   assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchMouseEvent' && c.cdpPort === 9230));
 
   cdpCalls.length = 0;
-  const waitVs = await runtime.executeTool('ui_wait', { app: 'vscode', text: 'Explorer Ready', timeoutMs: 500 });
+  const waitVs = await runtime.executeTool('ui_wait', { app: 'vscode', cdpPort: 9230, text: 'Explorer Ready', timeoutMs: 500 });
   assert.equal(waitVs.ok, true);
   assert.ok(cdpCalls.some((c) => c.method === 'Runtime.evaluate' && c.cdpPort === 9230));
   assert.ok(targetQueries.includes(9230));
@@ -504,158 +486,13 @@ test('resolveAtspiWindowOrigin fuses geometry origin and CSD surface origin accu
   );
 });
 
-test('guest_launcher.py CdpPortProxy RFC 6455 WS client and AT-SPI matching/fallback work cleanly', () => {
+test('guest_launcher.py AT-SPI matching and fallback work cleanly', () => {
   const pyScript = `
-import base64, hashlib, json, socket, struct, sys, threading
+import sys
 sys.path.insert(0, ${JSON.stringify(resolve(repoRoot, 'container'))})
 import guest_launcher as gl
 
-# 1. Port validation & loopback-only WS path sanitization
-assert gl._validate_cdp_port(9230) == 9230
-assert gl._validate_cdp_port("9231") == 9231
-for bad in (80, 1023, 65536, -1, True, False, "abc", None):
-    try:
-        gl._validate_cdp_port(bad)
-        raise AssertionError(f"Expected ValueError for {bad!r}")
-    except ValueError:
-        pass
-
-assert gl._sanitize_loopback_ws_path("ws://127.0.0.1:9230/devtools/page/P1", "/fallback") == "/devtools/page/P1"
-for bad_ws in (
-    "ws://10.0.0.5:9230/devtools/page/P1",
-    "ws://127.0.0.1:9230/devtools/page/P1 HTTP/1.1\\r\\nX-Inject: 1",
-    "ws://127.0.0.1:9230/bad\\npath",
-):
-    try:
-        gl._sanitize_loopback_ws_path(bad_ws, "/fallback")
-        raise AssertionError(f"Should reject unsafe WS URL: {bad_ws!r}")
-    except ValueError:
-        pass
-for bad_path in ("no-leading-slash", "/has space", "/has\\r\\nheader"):
-    try:
-        gl._validate_ws_path(bad_path)
-        raise AssertionError(f"Should reject unsafe WS path: {bad_path!r}")
-    except ValueError:
-        pass
-
-# 2. Real local RFC 6455 WS + HTTP /json/list server (tests PING->PONG, unsolicited event, >65KB fragmented response)
-WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-big_blob = "X" * 70000
-srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(("127.0.0.1", 0))
-port = srv.getsockname()[1]
-srv.listen(5)
-
-def send_ws_frame(conn, opcode, payload, fin=True):
-    b0 = (0x80 if fin else 0x00) | (opcode & 0x0F)
-    n = len(payload)
-    if n < 126:
-        hdr = bytes([b0, n])
-    elif n < 65536:
-        hdr = bytes([b0, 126]) + struct.pack("!H", n)
-    else:
-        hdr = bytes([b0, 127]) + struct.pack("!Q", n)
-    conn.sendall(hdr + payload)
-
-def recv_ws_frame(conn):
-    def exact(n):
-        buf = bytearray()
-        while len(buf) < n:
-            ch = conn.recv(n - len(buf))
-            if not ch:
-                raise EOFError()
-            buf.extend(ch)
-        return bytes(buf)
-    b0, b1 = exact(2)
-    opcode = b0 & 0x0F
-    masked = bool(b1 & 0x80)
-    length = b1 & 0x7F
-    if length == 126:
-        (length,) = struct.unpack("!H", exact(2))
-    elif length == 127:
-        (length,) = struct.unpack("!Q", exact(8))
-    mask = exact(4) if masked else b""
-    data = exact(length) if length else b""
-    if masked:
-        data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
-    return opcode, data
-
-stop_ev = threading.Event()
-pong_seen = []
-
-def serve():
-    srv.settimeout(0.5)
-    while not stop_ev.is_set():
-        try:
-            conn, _ = srv.accept()
-        except socket.timeout:
-            continue
-        except OSError:
-            break
-        try:
-            req = b""
-            while b"\\r\\n\\r\\n" not in req:
-                ch = conn.recv(4096)
-                if not ch:
-                    break
-                req += ch
-            first_line = req.split(b"\\r\\n", 1)[0].decode("ascii")
-            if first_line.startswith("GET /json/list"):
-                body = json.dumps([
-                    {"id": "W1", "type": "service_worker", "title": "sw", "url": "https://a/sw.js", "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/page/W1"},
-                    {"id": "P1", "type": "page", "title": "VS Code", "url": "vscode-file://workbench", "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/page/P1"},
-                ]).encode("utf-8")
-                conn.sendall(
-                    b"HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: "
-                    + str(len(body)).encode()
-                    + b"\\r\\n\\r\\n"
-                    + body
-                )
-            elif "Upgrade: websocket" in req.decode("iso-8859-1"):
-                key = ""
-                for line in req.decode("iso-8859-1").split("\\r\\n"):
-                    if line.lower().startswith("sec-websocket-key:"):
-                        key = line.split(":", 1)[1].strip()
-                accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
-                conn.sendall(
-                    (
-                        "HTTP/1.1 101 Switching Protocols\\r\\n"
-                        "Upgrade: websocket\\r\\n"
-                        "Connection: Upgrade\\r\\n"
-                        f"Sec-WebSocket-Accept: {accept}\\r\\n\\r\\n"
-                    ).encode("ascii")
-                )
-                op, data = recv_ws_frame(conn)
-                msg = json.loads(data.decode("utf-8"))
-                # Send unsolicited event, PING, and fragmented >65KB response
-                send_ws_frame(conn, 0x1, json.dumps({"method": "Runtime.consoleAPICalled", "params": {}}).encode("utf-8"))
-                send_ws_frame(conn, 0x9, b"hi0ping")
-                pong_op, pong_data = recv_ws_frame(conn)
-                if pong_op == 0xA:
-                    pong_seen.append(pong_data)
-                resp_bytes = json.dumps({"id": msg["id"], "result": {"result": {"value": big_blob}}}).encode("utf-8")
-                send_ws_frame(conn, 0x1, resp_bytes[:1024], fin=False)
-                send_ws_frame(conn, 0x0, resp_bytes[1024:], fin=True)
-        finally:
-            conn.close()
-
-t = threading.Thread(target=serve, daemon=True)
-t.start()
-try:
-    proxy = gl.CdpPortProxy()
-    targets = proxy.get_targets(port)
-    assert len(targets) == 2
-    assert targets[0]["targetId"] == "P1" and targets[0]["type"] == "page"
-    res = proxy.call(port, "Runtime.evaluate", {"expression": "'big'"})
-    assert res["targetId"] == "P1"
-    assert res["result"]["result"]["value"] == big_blob
-    assert pong_seen == [b"hi0ping"]
-finally:
-    stop_ev.set()
-    srv.close()
-
-# 3. AT-SPI app matching, reverse-DNS last segment, version suffixes, aliases
+# 1. AT-SPI app matching, reverse-DNS last segment, version suffixes, aliases
 assert gl._atspi_app_matches("org.gimp.GIMP", "gimp-3.0")
 assert gl._atspi_app_matches("gimp-3.0", "org.gimp.GIMP")
 assert gl._atspi_app_matches("libreoffice-writer", "soffice.bin")
@@ -837,13 +674,15 @@ test('server autoYieldOnAgentTask reclaims AGENT_CONTROL on ui_observe so immedi
 
   try {
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
-    const callTool = async (tool: string, input: Record<string, unknown>) => {
-      const res = await fetch(`${hub.url}/api/mcp/call`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ tool, input }),
-      });
-      return (await res.json()) as { ok: boolean; epoch: number; controlState: string; data?: Record<string, unknown>; error?: { code: string } };
+    void authHeaders;
+    const callTool = async (tool: Parameters<typeof hub.runMcpTool>[0], input: Record<string, unknown>) => {
+      return (await hub.runMcpTool(tool, input, { trustedInternalAdmin: true })) as {
+        ok: boolean;
+        epoch: number;
+        controlState: string;
+        data?: Record<string, unknown>;
+        error?: { code: string };
+      };
     };
 
     const obs = await callTool('ui_observe', { targetId: 'T1' });
@@ -875,12 +714,10 @@ test('server autoYieldOnAgentTask automatically yields back to unlocked Idle aft
   });
 
   try {
-    const res = await fetch(`${hub.url}/api/mcp/call`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Hi0-Session-Token': hub.sessionToken },
-      body: JSON.stringify({ tool: 'app_list', input: {} }),
-    });
-    const body = (await res.json()) as { ok: boolean; controlState: string };
+    const body = (await hub.runMcpTool('app_list', {}, { trustedInternalAdmin: true })) as {
+      ok: boolean;
+      controlState: string;
+    };
     assert.equal(body.ok, true);
     assert.equal(body.controlState, 'AGENT_CONTROL');
     assert.equal(hub.arbiter.getSnapshot().state, 'AGENT_CONTROL');
@@ -1100,13 +937,15 @@ test('idle yield between ui_observe and ui_act preserves epoch, while real human
 
   try {
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
-    const callTool = async (tool: string, input: Record<string, unknown>) => {
-      const res = await fetch(`${hub.url}/api/mcp/call`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ tool, input }),
-      });
-      return (await res.json()) as { ok: boolean; epoch: number; controlState: string; data?: Record<string, unknown>; error?: { code: string } };
+    void authHeaders;
+    const callTool = async (tool: Parameters<typeof hub.runMcpTool>[0], input: Record<string, unknown>) => {
+      return (await hub.runMcpTool(tool, input, { trustedInternalAdmin: true })) as {
+        ok: boolean;
+        epoch: number;
+        controlState: string;
+        data?: Record<string, unknown>;
+        error?: { code: string };
+      };
     };
 
     // 1. Observe page -> get @e ref

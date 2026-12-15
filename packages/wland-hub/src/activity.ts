@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { extname, join, posix } from 'node:path';
 import type {
@@ -8,7 +9,16 @@ import type {
   ErrorCode,
   McpToolName,
 } from '@hi0/protocol';
-import type { VisualTracePhase, VisualTracePhaseKind, VisualTracePlan } from './trace-phases.js';
+import {
+  classifyStepForPhase,
+  formatCoalescedPhaseTitle,
+  inferPhaseKindFromTitle,
+  isNoisePhaseArtifact,
+  resolveDeclaredPhaseKind,
+  type VisualTracePhase,
+  type VisualTracePhaseKind,
+  type VisualTracePlan,
+} from './trace-phases.js';
 import type { ShellRunRecord, ShellRunStatus } from './shell-stream.js';
 
 export type { ShellRunRecord, ShellRunStatus };
@@ -755,7 +765,6 @@ export function snapshotWorkspaceTree(workspaceDir: string | undefined): Map<str
 
   walk(join(workspaceDir, 'out'), 'out', 0);
   walk(join(workspaceDir, 'downloads'), 'downloads', 0);
-  walk(join(workspaceDir, 'users'), 'users', 0);
   return map;
 }
 
@@ -793,4 +802,642 @@ export function resolveWorkspaceOpenTarget(
     return { app: 'chromium', args: [`file://${encoded}`] };
   }
   return { app: 'foot', args: ['-D', posix.dirname(normalized)] };
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight in-memory Session / Turn / Phase grouping (replaces 2,800 LOC
+// trace-recorder.ts with a bounded O(1) ring buffer, zero deep JSON clones,
+// and zero disk/frame persistence overhead).
+// ---------------------------------------------------------------------------
+
+export interface WorkDeclaration {
+  action?: 'new_session' | 'new_turn' | 'continue_turn';
+  sessionId?: string;
+  sessionTitle?: string;
+  turnId?: string;
+  turnTitle?: string;
+  phaseTitle?: string;
+  phaseKind?: VisualTracePhaseKind;
+  outputs?: Array<{ path: string; title: string }>;
+}
+
+export interface RecentSessionSummary {
+  sessionId: string;
+  title: string;
+  turnCount: number;
+  stepCount: number;
+  updatedAt: number;
+  status: 'running' | 'ok' | 'error' | 'blocked';
+}
+
+export interface ActivitySessionMeta {
+  sessionId: string;
+  traceId: string;
+  traceTitle: string;
+  turnId: string;
+  turnTitle: string;
+  traceSource: 'explicit' | 'declared' | 'inferred';
+  phaseId?: string;
+  phaseKind?: VisualTracePhaseKind;
+  phaseTitle?: string;
+  phaseStepCount?: number;
+  phaseElapsedMs?: number;
+  liveHierarchy: ActivityLiveHierarchy;
+}
+
+function cleanLabel(raw: unknown, maxLen = 120): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.replace(/\s+/g, ' ').trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1)}…` : trimmed;
+}
+
+export function parseWorkDeclaration(raw: unknown): WorkDeclaration | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const rawAction = typeof obj.action === 'string' ? obj.action.trim().toLowerCase() : '';
+  const explicitAction: WorkDeclaration['action'] =
+    rawAction === 'new_session' || rawAction === 'new_turn' || rawAction === 'continue_turn'
+      ? rawAction
+      : rawAction === 'complete_turn'
+        ? 'continue_turn'
+        : undefined;
+  const sessionId = cleanLabel(obj.sessionId, 80);
+  const sessionTitle = cleanLabel(obj.sessionTitle, 120);
+  const turnId = cleanLabel(obj.turnId, 80);
+  const turnTitle = cleanLabel(obj.turnTitle, 120);
+  const phaseTitle = cleanLabel(obj.phaseTitle, 120);
+  const VALID_PHASE_KINDS = new Set<VisualTracePhaseKind>([
+    'read',
+    'search',
+    'edit',
+    'run',
+    'test',
+    'gui',
+    'browse',
+    'inspect',
+    'wait',
+    'takeover',
+    'custom',
+  ]);
+  const rawKind = typeof obj.phaseKind === 'string' ? obj.phaseKind.trim().toLowerCase() : '';
+  const phaseKind = rawKind
+    ? VALID_PHASE_KINDS.has(rawKind as VisualTracePhaseKind)
+      ? (rawKind as VisualTracePhaseKind)
+      : inferPhaseKindFromTitle(phaseTitle ?? rawKind)
+    : undefined;
+
+  let outputs: Array<{ path: string; title: string }> | undefined;
+  if (Array.isArray(obj.outputs)) {
+    const parsed: Array<{ path: string; title: string }> = [];
+    for (const item of obj.outputs) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const o = item as Record<string, unknown>;
+      const path = cleanLabel(o.path, 260);
+      const title = cleanLabel(o.title, 120);
+      if (path && title) {
+        parsed.push({ path, title });
+      }
+      if (parsed.length >= 24) break;
+    }
+    if (parsed.length > 0) outputs = parsed;
+  }
+
+  const action: WorkDeclaration['action'] =
+    explicitAction ?? (outputs || phaseTitle || turnTitle ? 'continue_turn' : undefined);
+  if (!action && !sessionId && !sessionTitle && !turnId && !turnTitle && !phaseTitle && !outputs) {
+    return null;
+  }
+  return {
+    ...(action ? { action } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    ...(sessionTitle ? { sessionTitle } : {}),
+    ...(turnId ? { turnId } : {}),
+    ...(turnTitle ? { turnTitle } : {}),
+    ...(phaseTitle ? { phaseTitle } : {}),
+    ...(phaseKind ? { phaseKind } : {}),
+    ...(outputs ? { outputs } : {}),
+  };
+}
+
+interface InternalTurnState {
+  turnId: string;
+  turnIndex: number;
+  turnTitle: string;
+  startedAt: number;
+  finishedAt: number;
+  status: 'running' | 'ok' | 'error' | 'blocked';
+  stepCount: number;
+  phases: VisualTracePhase[];
+  activePhaseId?: string;
+  pendingDeclaredPhase?: { title: string; kind: VisualTracePhaseKind };
+}
+
+interface InternalSessionState {
+  bucketKey: string;
+  sessionId: string;
+  traceId: string;
+  traceTitle: string;
+  traceSource: 'explicit' | 'declared' | 'inferred';
+  client: string;
+  userId?: string;
+  userDisplayName?: string;
+  userColor?: string;
+  createdAt: number;
+  updatedAt: number;
+  turnCount: number;
+  totalSteps: number;
+  turnBoundaryPending: boolean;
+  currentTurn: InternalTurnState;
+}
+
+const MAX_TRACKED_SESSIONS = 24;
+const MAX_PHASES_PER_TURN = 32;
+const MAX_TARGETS_PER_PHASE = 8;
+const MAX_OUTPUTS_PER_PHASE = 8;
+
+function clonePhaseShallow(p: VisualTracePhase): VisualTracePhase {
+  return {
+    ...p,
+    stepSeqs: [...p.stepSeqs],
+    targets: [...p.targets],
+    outputs: [...p.outputs],
+  };
+}
+
+function buildHierarchySnapshot(s: InternalSessionState): ActivityLiveHierarchy {
+  const turn = s.currentTurn;
+  const now = Date.now();
+  return {
+    ...(s.userId ? { userId: s.userId } : {}),
+    ...(s.userDisplayName ? { userDisplayName: s.userDisplayName } : {}),
+    ...(s.userColor ? { userColor: s.userColor } : {}),
+    client: s.client,
+    sessionId: s.sessionId,
+    traceId: s.traceId,
+    traceTitle: s.traceTitle,
+    traceSource: s.traceSource,
+    turnId: turn.turnId,
+    turnIndex: turn.turnIndex,
+    turnTitle: turn.turnTitle,
+    turnStartedAt: turn.startedAt,
+    turnElapsedMs: Math.max(0, (turn.status === 'running' ? now : turn.finishedAt) - turn.startedAt),
+    turnStatus: turn.status,
+    phases: turn.phases.map(clonePhaseShallow),
+    ...(turn.activePhaseId ? { activePhaseId: turn.activePhaseId } : {}),
+    stepCount: turn.stepCount,
+  };
+}
+
+export class ActivitySessionTracker {
+  private readonly sessions = new Map<string, InternalSessionState>();
+  private readonly bucketToTraceId = new Map<string, string>();
+  private seq = 0;
+
+  private makeId(prefix: string): string {
+    return `${prefix}_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
+  }
+
+  private resolveBucketKey(ctx: { sessionId?: string; userId?: string; client?: string }): string {
+    return ctx.sessionId?.trim() || ctx.userId?.trim() || ctx.client?.trim() || 'default';
+  }
+
+  private evictIfNeeded(): void {
+    while (this.sessions.size > MAX_TRACKED_SESSIONS) {
+      let oldestId: string | null = null;
+      let oldestTs = Infinity;
+      for (const [id, sess] of this.sessions.entries()) {
+        if (sess.updatedAt < oldestTs) {
+          oldestTs = sess.updatedAt;
+          oldestId = id;
+        }
+      }
+      if (!oldestId) break;
+      const dropped = this.sessions.get(oldestId);
+      this.sessions.delete(oldestId);
+      if (dropped && this.bucketToTraceId.get(dropped.bucketKey) === oldestId) {
+        this.bucketToTraceId.delete(dropped.bucketKey);
+      }
+    }
+  }
+
+  private createSession(
+    bucketKey: string,
+    ctx: {
+      sessionId?: string;
+      userId?: string;
+      userDisplayName?: string;
+      userColor?: string;
+      client?: string;
+      title?: string;
+      source?: 'explicit' | 'declared' | 'inferred';
+      turnTitle?: string;
+    },
+  ): InternalSessionState {
+    const now = Date.now();
+    const traceId = this.makeId('tr');
+    const sessionId = ctx.sessionId?.trim() || traceId;
+    const title = cleanLabel(ctx.title, 120) || cleanLabel(ctx.turnTitle, 120) || 'Session';
+    const turn: InternalTurnState = {
+      turnId: this.makeId('turn'),
+      turnIndex: 1,
+      turnTitle: cleanLabel(ctx.turnTitle, 120) || title,
+      startedAt: now,
+      finishedAt: now,
+      status: 'running',
+      stepCount: 0,
+      phases: [],
+    };
+    const sess: InternalSessionState = {
+      bucketKey,
+      sessionId,
+      traceId,
+      traceTitle: title,
+      traceSource: ctx.source ?? 'inferred',
+      client: ctx.client?.trim() || ctx.userId?.trim() || 'agent',
+      ...(ctx.userId ? { userId: ctx.userId } : {}),
+      ...(ctx.userDisplayName ? { userDisplayName: ctx.userDisplayName } : {}),
+      ...(ctx.userColor ? { userColor: ctx.userColor } : {}),
+      createdAt: now,
+      updatedAt: now,
+      turnCount: 1,
+      totalSteps: 0,
+      turnBoundaryPending: false,
+      currentTurn: turn,
+    };
+    this.sessions.set(traceId, sess);
+    this.bucketToTraceId.set(bucketKey, traceId);
+    this.evictIfNeeded();
+    return sess;
+  }
+
+  private getOrCreateSession(ctx: {
+    sessionId?: string;
+    userId?: string;
+    userDisplayName?: string;
+    userColor?: string;
+    client?: string;
+    title?: string;
+  }): InternalSessionState {
+    const bucketKey = this.resolveBucketKey(ctx);
+    const activeId = this.bucketToTraceId.get(bucketKey);
+    const existing = activeId ? this.sessions.get(activeId) : undefined;
+    if (existing) {
+      if (ctx.userId) existing.userId = ctx.userId;
+      if (ctx.userDisplayName) existing.userDisplayName = ctx.userDisplayName;
+      if (ctx.userColor) existing.userColor = ctx.userColor;
+      if (ctx.client) existing.client = ctx.client;
+      if (existing.turnBoundaryPending) {
+        existing.turnBoundaryPending = false;
+        const now = Date.now();
+        existing.turnCount += 1;
+        existing.currentTurn = {
+          turnId: this.makeId('turn'),
+          turnIndex: existing.turnCount,
+          turnTitle: cleanLabel(ctx.title, 120) || existing.traceTitle,
+          startedAt: now,
+          finishedAt: now,
+          status: 'running',
+          stepCount: 0,
+          phases: [],
+        };
+      }
+      return existing;
+    }
+    return this.createSession(bucketKey, ctx);
+  }
+
+  applyDeclaration(
+    decl: WorkDeclaration,
+    ctx: {
+      sessionId?: string;
+      userId?: string;
+      userDisplayName?: string;
+      userColor?: string;
+      client?: string;
+      title?: string;
+    },
+  ): ActivitySessionMeta {
+    const bucketKey = this.resolveBucketKey({
+      sessionId: decl.sessionId ?? ctx.sessionId,
+      userId: ctx.userId,
+      client: ctx.client,
+    });
+    const now = Date.now();
+    let sess: InternalSessionState | undefined;
+
+    if (decl.action === 'new_session') {
+      sess = this.createSession(bucketKey, {
+        ...ctx,
+        sessionId: decl.sessionId ?? ctx.sessionId,
+        title: decl.sessionTitle ?? decl.turnTitle ?? ctx.title,
+        turnTitle: decl.turnTitle ?? decl.sessionTitle ?? ctx.title,
+        source: 'declared',
+      });
+    } else {
+      const existingId = this.bucketToTraceId.get(bucketKey);
+      sess = existingId ? this.sessions.get(existingId) : undefined;
+      if (!sess) {
+        sess = this.createSession(bucketKey, {
+          ...ctx,
+          sessionId: decl.sessionId ?? ctx.sessionId,
+          title: decl.sessionTitle ?? decl.turnTitle ?? ctx.title,
+          turnTitle: decl.turnTitle ?? decl.sessionTitle ?? ctx.title,
+          source: 'declared',
+        });
+      } else {
+        if (decl.sessionTitle) {
+          sess.traceTitle = decl.sessionTitle;
+          sess.traceSource = 'declared';
+        }
+        if (decl.action === 'new_turn' || sess.turnBoundaryPending) {
+          sess.turnBoundaryPending = false;
+          sess.turnCount += 1;
+          sess.currentTurn = {
+            turnId: decl.turnId || this.makeId('turn'),
+            turnIndex: sess.turnCount,
+            turnTitle: decl.turnTitle || cleanLabel(ctx.title, 120) || sess.traceTitle,
+            startedAt: now,
+            finishedAt: now,
+            status: 'running',
+            stepCount: 0,
+            phases: [],
+          };
+        } else if (decl.turnTitle) {
+          sess.currentTurn.turnTitle = decl.turnTitle;
+        }
+      }
+    }
+
+    if (decl.phaseTitle) {
+      const kind = decl.phaseKind ?? inferPhaseKindFromTitle(decl.phaseTitle);
+      const turn = sess.currentTurn;
+      turn.pendingDeclaredPhase = { title: decl.phaseTitle, kind };
+      const phaseId = this.makeId('ph');
+      const phase: VisualTracePhase = {
+        id: phaseId,
+        index: turn.phases.length,
+        kind,
+        title: decl.phaseTitle,
+        groupKey: `declared:${decl.phaseTitle.toLowerCase()}`,
+        source: 'declared',
+        status: 'running',
+        startedAt: now,
+        finishedAt: now,
+        elapsedMs: 0,
+        stepCount: 0,
+        stepSeqs: [],
+        targets: [],
+        outputs: [],
+        ...(sess.userId ? { userId: sess.userId } : {}),
+        client: sess.client,
+      };
+      turn.phases.push(phase);
+      if (turn.phases.length > MAX_PHASES_PER_TURN) {
+        turn.phases.splice(0, turn.phases.length - MAX_PHASES_PER_TURN);
+      }
+      turn.activePhaseId = phaseId;
+    }
+
+    sess.updatedAt = now;
+    const activePhase = sess.currentTurn.phases.find((p) => p.id === sess!.currentTurn.activePhaseId);
+    return {
+      sessionId: sess.sessionId,
+      traceId: sess.traceId,
+      traceTitle: sess.traceTitle,
+      turnId: sess.currentTurn.turnId,
+      turnTitle: sess.currentTurn.turnTitle,
+      traceSource: sess.traceSource,
+      ...(activePhase
+        ? {
+            phaseId: activePhase.id,
+            phaseKind: activePhase.kind,
+            phaseTitle: activePhase.title,
+            phaseStepCount: activePhase.stepCount,
+            phaseElapsedMs: activePhase.elapsedMs,
+          }
+        : {}),
+      liveHierarchy: buildHierarchySnapshot(sess),
+    };
+  }
+
+  declareLivePhase(
+    phaseTitle: string,
+    ctx: {
+      sessionId?: string;
+      userId?: string;
+      userDisplayName?: string;
+      userColor?: string;
+      client?: string;
+    },
+  ): ActivityLiveHierarchy | null {
+    const clean = cleanLabel(phaseTitle, 120);
+    if (!clean) return null;
+    return this.applyDeclaration({ phaseTitle: clean }, ctx).liveHierarchy;
+  }
+
+  peekLiveMeta(ctx: {
+    sessionId?: string;
+    userId?: string;
+    userDisplayName?: string;
+    userColor?: string;
+    client?: string;
+    title?: string;
+  }): ActivitySessionMeta {
+    const sess = this.getOrCreateSession(ctx);
+    const now = Date.now();
+    sess.updatedAt = now;
+    sess.currentTurn.status = 'running';
+    if (sess.traceSource === 'inferred' && sess.totalSteps === 0 && ctx.title) {
+      const lbl = cleanLabel(ctx.title, 120);
+      if (lbl) {
+        sess.traceTitle = lbl;
+        sess.currentTurn.turnTitle = lbl;
+      }
+    }
+    const activePhase = sess.currentTurn.phases.find((p) => p.id === sess.currentTurn.activePhaseId);
+    return {
+      sessionId: sess.sessionId,
+      traceId: sess.traceId,
+      traceTitle: sess.traceTitle,
+      turnId: sess.currentTurn.turnId,
+      turnTitle: sess.currentTurn.turnTitle,
+      traceSource: sess.traceSource,
+      ...(activePhase
+        ? {
+            phaseId: activePhase.id,
+            phaseKind: activePhase.kind,
+            phaseTitle: activePhase.title,
+            phaseStepCount: activePhase.stepCount,
+            phaseElapsedMs: activePhase.elapsedMs,
+          }
+        : {}),
+      liveHierarchy: buildHierarchySnapshot(sess),
+    };
+  }
+
+  recordCompletedActivity(
+    entry: ActivityEntry,
+    ctx: {
+      sessionId?: string;
+      input?: Record<string, unknown>;
+      activeApp?: string;
+      resultTitle?: string;
+      resultUrl?: string;
+    } = {},
+  ): ActivitySessionMeta {
+    const sess = this.getOrCreateSession({
+      sessionId: ctx.sessionId ?? entry.sessionId,
+      userId: entry.userId,
+      userDisplayName: entry.userDisplayName,
+      userColor: entry.userColor,
+      client: entry.client,
+      title: entry.summary,
+    });
+    const turn = sess.currentTurn;
+    const now = entry.finishedAt ?? Date.now();
+    this.seq += 1;
+    const stepSeq = this.seq;
+
+    const classified = classifyStepForPhase(entry, ctx.input, {
+      activeApp: ctx.activeApp,
+      resultTitle: ctx.resultTitle,
+      resultUrl: ctx.resultUrl,
+    });
+
+    let phase = turn.phases[turn.phases.length - 1];
+    const canCoalesce =
+      Boolean(phase) &&
+      ((phase!.source === 'declared' && turn.pendingDeclaredPhase !== undefined) ||
+        phase!.groupKey === classified.groupKey ||
+        (classified.absorbIntoGui && (phase!.kind === 'gui' || phase!.kind === 'browse')));
+
+    if (!canCoalesce || !phase) {
+      const phaseId = this.makeId('ph');
+      phase = {
+        id: phaseId,
+        index: turn.phases.length,
+        kind: classified.kind,
+        title: classified.singleTitle,
+        groupKey: classified.groupKey,
+        source: 'coalesced',
+        status: entry.status,
+        startedAt: entry.startedAt,
+        finishedAt: now,
+        elapsedMs: Math.max(0, now - entry.startedAt),
+        stepCount: 0,
+        stepSeqs: [],
+        targets: [],
+        outputs: [],
+        ...(entry.userId ? { userId: entry.userId } : {}),
+        client: entry.client,
+      };
+      turn.phases.push(phase);
+      if (turn.phases.length > MAX_PHASES_PER_TURN) {
+        turn.phases.splice(0, turn.phases.length - MAX_PHASES_PER_TURN);
+      }
+    }
+
+    phase.stepCount += 1;
+    phase.stepSeqs.push(stepSeq);
+    if (phase.stepSeqs.length > 64) {
+      phase.stepSeqs.splice(0, phase.stepSeqs.length - 64);
+    }
+    phase.finishedAt = now;
+    phase.elapsedMs = Math.max(0, now - phase.startedAt);
+    phase.status = entry.status;
+    if (classified.target && !phase.targets.includes(classified.target) && phase.targets.length < MAX_TARGETS_PER_PHASE) {
+      phase.targets.push(classified.target);
+    }
+    if (Array.isArray(entry.workspaceDiff)) {
+      for (const p of entry.workspaceDiff) {
+        if (!isNoisePhaseArtifact(p) && !phase.outputs.includes(p) && phase.outputs.length < MAX_OUTPUTS_PER_PHASE) {
+          phase.outputs.push(p);
+        }
+      }
+    }
+    if (phase.source !== 'declared') {
+      phase.title = formatCoalescedPhaseTitle(phase, classified);
+    }
+
+    turn.activePhaseId = phase.id;
+    turn.stepCount += 1;
+    turn.finishedAt = now;
+    turn.status = entry.status;
+    sess.totalSteps += 1;
+    sess.updatedAt = now;
+
+    return {
+      sessionId: sess.sessionId,
+      traceId: sess.traceId,
+      traceTitle: sess.traceTitle,
+      turnId: turn.turnId,
+      turnTitle: turn.turnTitle,
+      traceSource: sess.traceSource,
+      phaseId: phase.id,
+      phaseKind: phase.kind,
+      phaseTitle: phase.title,
+      phaseStepCount: phase.stepCount,
+      phaseElapsedMs: phase.elapsedMs,
+      liveHierarchy: buildHierarchySnapshot(sess),
+    };
+  }
+
+  markTurnBoundary(sessionId?: string): void {
+    if (sessionId) {
+      const id = this.bucketToTraceId.get(sessionId);
+      const sess = id ? this.sessions.get(id) : undefined;
+      if (sess) {
+        sess.turnBoundaryPending = true;
+        if (sess.currentTurn.status === 'running') {
+          sess.currentTurn.status = 'ok';
+          sess.currentTurn.finishedAt = Date.now();
+        }
+      }
+      return;
+    }
+    for (const sess of this.sessions.values()) {
+      sess.turnBoundaryPending = true;
+      if (sess.currentTurn.status === 'running') {
+        sess.currentTurn.status = 'ok';
+        sess.currentTurn.finishedAt = Date.now();
+      }
+    }
+  }
+
+  endSessionBucket(sessionId: string): void {
+    const clean = sessionId.trim();
+    if (!clean) return;
+    const id = this.bucketToTraceId.get(clean);
+    if (id) {
+      const sess = this.sessions.get(id);
+      if (sess && sess.currentTurn.status === 'running') {
+        sess.currentTurn.status = 'ok';
+        sess.currentTurn.finishedAt = Date.now();
+      }
+      this.bucketToTraceId.delete(clean);
+    }
+  }
+
+  listRecentSessions(limit = 5): RecentSessionSummary[] {
+    const clamped = Math.max(1, Math.min(24, limit));
+    return [...this.sessions.values()]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, clamped)
+      .map((s) => ({
+        sessionId: s.sessionId,
+        title: s.traceTitle,
+        turnCount: s.turnCount,
+        stepCount: s.totalSteps,
+        updatedAt: s.updatedAt,
+        status: s.currentTurn.status,
+      }));
+  }
+
+  getLiveHierarchies(limit = 12): ActivityLiveHierarchy[] {
+    return [...this.sessions.values()]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, Math.max(1, limit))
+      .map(buildHierarchySnapshot);
+  }
 }

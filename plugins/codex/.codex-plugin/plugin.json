@@ -1,7 +1,7 @@
 {
   "name": "hi0-computer",
   "version": "0.3.0",
-  "description": "Drive an isolated Linux desktop and interactive Deliverable Studios directly inside ChatGPT and Codex via MCP Apps.",
+  "description": "Drive an isolated Linux desktop with live viewing and Human Takeover directly inside ChatGPT and Codex via MCP Apps.",
   "author": {
     "name": "Hi0"
   },
@@ -14,27 +14,25 @@
     "sandbox",
     "linux-desktop",
     "browser",
-    "studio",
     "hi0"
   ],
   "skills": "../../skills/",
   "interface": {
     "displayName": "Hi0 Computer",
-    "shortDescription": "Isolated Linux desktop and interactive Deliverable Studios for your agent.",
-    "longDescription": "Hi0 Computer gives ChatGPT and Codex a dedicated, isolated Linux desktop with a GPU-accelerated browser, live desktop viewing, instant Human Takeover for logins/2FA, and interactive inline Deliverable Studios. Requires the Hi0 Computer desktop app running locally.",
+    "shortDescription": "Isolated Linux desktop with live viewing and Human Takeover for your agent.",
+    "longDescription": "Hi0 Computer gives ChatGPT and Codex a dedicated, isolated Linux desktop with a GPU-accelerated browser, live desktop viewing, and instant Human Takeover for logins and 2FA. Requires the Hi0 Computer desktop app running locally.",
     "developerName": "Hi0",
     "category": "Productivity",
     "capabilities": [
       "Computer use",
       "MCP Apps",
       "Isolated Linux desktop",
-      "Human takeover",
-      "Deliverable studios"
+      "Human takeover"
     ],
     "websiteURL": "https://hi0.app",
     "defaultPrompt": [
       "Open GitHub Trending in Hi0 Computer and summarize today's top repositories.",
-      "Build a live interactive report Studio in Hi0 Computer from the data in this workspace.",
+      "Analyze the data in this workspace and deliver a polished HTML report in Hi0 Computer.",
       "Debug our web app visually inside Hi0 Computer's browser."
     ],
     "brandColor": "#1868C4",

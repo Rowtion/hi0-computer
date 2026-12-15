@@ -1,17 +1,14 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { WebSocket } from 'ws';
+import { ActivitySessionTracker } from '../src/activity.js';
 import { MacAppUpdater } from '../src/app-updater.js';
-import { DockerRequestPathRewriter, rewriteDockerCreatePayload } from '../src/docker-relay.js';
 import { applyTargetedFileEdits } from '../src/file-edit.js';
-import { HostFsRelayManager, resolveHarnessHostPath } from '../src/hostfs-relay.js';
 import { createHubServer } from '../src/server.js';
 import { isSensitiveHostRoot, resolveSafeSpacePath, SpaceConfigManager } from '../src/space-config.js';
-import { VisualTraceRecorder } from '../src/trace-recorder.js';
 import { OsUserManager } from '../src/users.js';
 import {
   RuntimeBootstrapManager,
@@ -358,9 +355,8 @@ test('P0-2/P0-3/P0-4/P1-6/P1-8: Hub blocks .app RCE, thumb/xml XSS, admin impers
   }
 });
 
-test('P0-5/P0-6/P0-7/P0-8/P1-4/P2: APFS case blacklist, HostFS symlink+rename & dangling create, Trash/Archive escapes, Docker fail-closed, codesign anchor & memory trace', async () => {
+test('P0-5/P0-8/P1-4/P2: APFS case blacklist, codesign anchor, readonly RBAC, edit amplification guard, and bounded in-memory session tracker', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-sec-sandbox-'));
-  const outside = mkdtempSync(join(tmpdir(), 'hi0-sec-out-'));
   try {
     // P0-5: macOS APFS case-insensitive sensitive root blocking (incl. ~/Library/Application Support & /etc/*)
     const macOpts = { platform: 'darwin' as const, homeDir: '/Users/alice' };
@@ -369,75 +365,6 @@ test('P0-5/P0-6/P0-7/P0-8/P1-4/P2: APFS case blacklist, HostFS symlink+rename & 
     assert.equal(isSensitiveHostRoot('/Users/alice/Library/Application Support/Hi0', macOpts), true);
     assert.equal(isSensitiveHostRoot('/etc/ssh', macOpts), true);
     assert.equal(isSensitiveHostRoot('/Users/alice/Projects/demo', macOpts), false);
-
-    // P0-6: HostFS symlink + rename depth-shift jailbreak & dangling symlink O_CREAT blocked
-    const repo = join(dir, 'repo');
-    mkdirSync(join(repo, 'a', 'b'), { recursive: true });
-    const relay = new HostFsRelayManager();
-    const roots = relay.setSessionRoots('s1', [{ path: repo, name: 'repo' }]);
-    assert.equal(roots.length, 1);
-
-    const rootLookup = relay.handleRpcRequest('lookup', { parent: 1, name: 'repo' });
-    const rootIno = (rootLookup.attr as { ino: number }).ino;
-    const aIno = (relay.handleRpcRequest('lookup', { parent: rootIno, name: 'a' }).attr as { ino: number }).ino;
-    const bIno = (relay.handleRpcRequest('lookup', { parent: aIno, name: 'b' }).attr as { ino: number }).ino;
-
-    // Create relative symlink inside a/b pointing to ../../ (valid at depth 2 -> repo root)
-    const symOk = relay.handleRpcRequest('symlink', { parent: bIno, name: 'up', target: '../..' });
-    assert.equal(symOk.ok, true);
-    // Moving it up to root would resolve outside repo -> MUST be blocked with EACCES!
-    const renEscape = relay.handleRpcRequest('rename', {
-      parent: bIno,
-      name: 'up',
-      newParent: rootIno,
-      newName: 'escaped',
-    });
-    assert.equal(renEscape.ok, false);
-    assert.equal(renEscape.errno, 'EACCES');
-
-    // Dangling symlink pointing outside root -> create MUST return EACCES and NOT create outside file
-    const outsideTarget = join(outside, 'pwned.txt');
-    symlinkSync(outsideTarget, join(repo, 'dangling'));
-    const createRes = relay.handleRpcRequest('create', {
-      parent: rootIno,
-      name: 'dangling',
-      flags: 0x42,
-      mode: 0o644,
-    });
-    assert.equal(createRes.ok, false);
-    assert.equal(createRes.errno, 'EACCES');
-    assert.equal(existsSync(outsideTarget), false);
-    assert.throws(() => resolveHarnessHostPath('/host/repo/dangling', roots), /escapes/i);
-
-    const spaceRoot = join(dir, 'space');
-    mkdirSync(spaceRoot, { recursive: true });
-
-    // P0-7: Docker relay blocks unmapped host binds (incl. case-insensitive JSON), privileged, host ns & chunked create
-    const dockerCtx = { workspaceDir: spaceRoot, linkedFolders: [] };
-    const rawHostBind = rewriteDockerCreatePayload(
-      JSON.stringify({ Image: 'alpine', hostconfig: { binds: ['/:/host'] } }),
-      dockerCtx,
-    );
-    assert.equal(rawHostBind.blocked, true);
-
-    const privCreate = rewriteDockerCreatePayload(
-      JSON.stringify({ Image: 'alpine', HostConfig: { Privileged: true } }),
-      dockerCtx,
-    );
-    assert.equal(privCreate.blocked, true);
-
-    const pidHost = rewriteDockerCreatePayload(
-      JSON.stringify({ Image: 'alpine', HostConfig: { PidMode: 'host' } }),
-      dockerCtx,
-    );
-    assert.equal(pidHost.blocked, true);
-
-    const rewriter = new DockerRequestPathRewriter(() => dockerCtx);
-    const chunkedOut = rewriter.push(
-      Buffer.from('POST //v1.45/containers/create HTTP/1.1\r\nHost: docker\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n'),
-    );
-    assert.equal(chunkedOut, null);
-    assert.ok(rewriter.blockedReason);
 
     // P0-8: codesign -dvv line-anchoring defeats Executable path spoofing
     const fakeApp = join(dir, 'Hi0.app');
@@ -457,7 +384,6 @@ test('P0-5/P0-6/P0-7/P0-8/P1-4/P2: APFS case blacklist, HostFS symlink+rename & 
           mkdirSync(join(args[1]!, 'Contents'), { recursive: true });
           writeFileSync(join(args[1]!, 'Contents', 'Info.plist'), '<plist/>', 'utf8');
         } else if (file === 'codesign' && args[0] === '-dvv') {
-          // Spoofed Identifier/TeamIdentifier embedded inside Executable= path line!
           return {
             stdout: '',
             stderr:
@@ -475,12 +401,13 @@ test('P0-5/P0-6/P0-7/P0-8/P1-4/P2: APFS case blacklist, HostFS symlink+rename & 
     assert.match(spoofSnap.error ?? '', /bundle identifier|Team ID/i);
 
     // P1-4: readonly user blocked from workspace_files(edit) and human_takeover
-    const userMgr = new OsUserManager({ storePath: join(dir, 'users.json'), workspaceDir: spaceRoot });
+    const userMgr = new OsUserManager({ storePath: join(dir, 'users.json') });
     assert.equal(userMgr.resolveExisting('admin'), null);
     assert.throws(() => userMgr.create({ id: 'admin', displayName: 'Fake Admin' }));
     const ro = userMgr.create({ id: 'viewer-bot', displayName: 'Viewer', trustLevel: 'readonly' });
     assert.equal(userMgr.checkToolAccess(ro, 'workspace_files', { action: 'edit' }).allowed, false);
     assert.equal(userMgr.checkToolAccess(ro, 'human_takeover', {}).allowed, false);
+    userMgr.close();
 
     // P2-5: applyTargetedFileEdits blocks exponential amplification
     const amp = applyTargetedFileEdits('a'.repeat(10_000), [
@@ -488,38 +415,29 @@ test('P0-5/P0-6/P0-7/P0-8/P1-4/P2: APFS case blacklist, HostFS symlink+rename & 
     ]);
     assert.equal(amp.ok, false);
 
-    // P2-2: renameTrace in memory-only mode never creates __memory__ on disk
-    const prevCwd = process.cwd();
-    process.chdir(dir);
-    try {
-      const memRec = new VisualTraceRecorder({ getTracesDir: () => undefined });
-      const rec = memRec.recordCompletedActivity(
-        {
-          id: 'a1',
-          actionId: 'a1',
-          client: 'claude-code',
-          userId: 'claude-code',
-          userDisplayName: 'Claude Code',
-          userColor: '#f97316',
-          tool: 'app_list',
-          tier: 'T0',
-          summary: 'list',
-          status: 'ok',
-          startedAt: Date.now(),
-          finishedAt: Date.now(),
-          elapsedMs: 1,
-        },
-        { sessionId: 'mem-sess' },
-      );
-      if (rec?.traceId) {
-        memRec.renameTrace(rec.traceId, { title: 'Renamed In Memory' });
-      }
-      assert.equal(existsSync(join(dir, '__memory__')), false);
-    } finally {
-      process.chdir(prevCwd);
-    }
+    // Lightweight in-memory ActivitySessionTracker records sessions without touching disk
+    const tracker = new ActivitySessionTracker();
+    tracker.recordCompletedActivity(
+      {
+        id: 'a1',
+        actionId: 'a1',
+        client: 'claude-code',
+        userId: 'claude-code',
+        userDisplayName: 'Claude Code',
+        userColor: '#f97316',
+        tool: 'hi0_search',
+        tier: 'T0',
+        summary: 'search',
+        status: 'ok',
+        startedAt: Date.now(),
+        finishedAt: Date.now(),
+        elapsedMs: 1,
+        outputTail: '',
+      },
+      { sessionId: 'mem-sess' },
+    );
+    assert.equal(tracker.listRecentSessions(5).length, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
-    rmSync(outside, { recursive: true, force: true });
   }
 });

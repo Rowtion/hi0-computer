@@ -1,8 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import {
-  createReadStream,
-  createWriteStream,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -13,6 +10,7 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { computeFileSha256, downloadSingleStream } from './download-manager.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -74,94 +72,6 @@ export interface AppleContainerKernelMirrorOptions {
   fetchFn?: typeof fetch;
   extractTarGzFn?: (archivePath: string, targetDir: string) => Promise<void>;
   runContainer: (args: string[], timeoutMs?: number) => Promise<string>;
-}
-
-async function computeSha256(filePath: string): Promise<string> {
-  const hash = createHash('sha256');
-  await new Promise<void>((resolve, reject) => {
-    const stream = createReadStream(filePath);
-    stream.on('data', (chunk) => hash.update(chunk));
-    stream.on('end', () => resolve());
-    stream.on('error', reject);
-  });
-  return hash.digest('hex').toLowerCase();
-}
-
-async function downloadToFile(
-  url: string,
-  destPath: string,
-  fetchFn: typeof fetch,
-  stallTimeoutMs: number,
-  onProgress?: (downloadedBytes: number, totalBytes: number, speedBps: number) => void,
-): Promise<void> {
-  const controller = new AbortController();
-  let stallTimer: ReturnType<typeof setTimeout> | null = null;
-  const resetStallTimer = () => {
-    if (stallTimer) clearTimeout(stallTimer);
-    stallTimer = setTimeout(() => {
-      controller.abort(new Error(`Download stalled after ${stallTimeoutMs}ms`));
-    }, stallTimeoutMs);
-  };
-
-  resetStallTimer();
-  let response: Response;
-  try {
-    response = await fetchFn(url, {
-      redirect: 'follow',
-      signal: controller.signal,
-    });
-  } catch (err) {
-    if (stallTimer) clearTimeout(stallTimer);
-    throw err;
-  }
-
-  if (!response.ok || !response.body) {
-    if (stallTimer) clearTimeout(stallTimer);
-    throw new Error(`HTTP ${response.status} while downloading ${url}`);
-  }
-
-  const contentLengthHeader = response.headers.get('content-length');
-  const parsedLength = contentLengthHeader ? Number(contentLengthHeader) : 0;
-  const totalBytes = Number.isFinite(parsedLength) && parsedLength > 0 ? parsedLength : 0;
-
-  const writer = createWriteStream(destPath);
-  const reader = response.body.getReader();
-  const startedAt = Date.now();
-  let downloadedBytes = 0;
-  let lastProgressAt = 0;
-
-  try {
-    for (;;) {
-      resetStallTimer();
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-      downloadedBytes += value.byteLength;
-      if (!writer.write(Buffer.from(value.buffer, value.byteOffset, value.byteLength))) {
-        await new Promise<void>((resolve, reject) => {
-          writer.once('drain', resolve);
-          writer.once('error', reject);
-        });
-      }
-      const now = Date.now();
-      if (onProgress && (now - lastProgressAt >= 120 || (totalBytes > 0 && downloadedBytes >= totalBytes))) {
-        const elapsedSec = Math.max(0.05, (now - startedAt) / 1000);
-        onProgress(downloadedBytes, totalBytes, Math.round(downloadedBytes / elapsedSec));
-        lastProgressAt = now;
-      }
-    }
-    await new Promise<void>((resolve, reject) => {
-      writer.end(() => resolve());
-      writer.once('error', reject);
-    });
-  } catch (err) {
-    writer.destroy();
-    rmSync(destPath, { force: true });
-    throw err;
-  } finally {
-    if (stallTimer) clearTimeout(stallTimer);
-    reader.releaseLock();
-  }
 }
 
 async function defaultOpenPkg(pkgPath: string): Promise<void> {
@@ -264,7 +174,7 @@ export class AppleContainerInstaller {
           speedBps: 0,
           pkgPath,
         });
-        const actual = await computeSha256(pkgPath);
+        const actual = await computeFileSha256(pkgPath);
         if (actual === this.expectedSha256) {
           await this.openPkgFn(pkgPath);
           this.update({ phase: 'opened', pkgPath, percent: 100, error: null });
@@ -289,17 +199,24 @@ export class AppleContainerInstaller {
         });
 
         try {
-          await downloadToFile(url, partPath, this.fetchFn, this.stallTimeoutMs, (dl, total, speedBps) => {
-            const effectiveTotal = total > 0 ? total : this.expectedSizeBytes;
-            const percent =
-              effectiveTotal > 0 ? Math.min(99, Math.floor((dl / effectiveTotal) * 100)) : 0;
-            this.update({
-              phase: 'downloading',
-              downloadedBytes: dl,
-              totalBytes: effectiveTotal,
-              percent,
-              speedBps,
-            });
+          await downloadSingleStream({
+            url,
+            destPath: partPath,
+            fetchFn: this.fetchFn,
+            stallTimeoutMs: this.stallTimeoutMs,
+            expectedSizeBytes: this.expectedSizeBytes,
+            onProgress: ({ downloadedBytes: dl, totalBytes: total, speedBps }) => {
+              const effectiveTotal = total > 0 ? total : this.expectedSizeBytes;
+              const percent =
+                effectiveTotal > 0 ? Math.min(99, Math.floor((dl / effectiveTotal) * 100)) : 0;
+              this.update({
+                phase: 'downloading',
+                downloadedBytes: dl,
+                totalBytes: effectiveTotal,
+                percent,
+                speedBps,
+              });
+            },
           });
 
           const finalSize = statSync(partPath).size;
@@ -311,7 +228,7 @@ export class AppleContainerInstaller {
             speedBps: 0,
           });
 
-          const actualSha = await computeSha256(partPath);
+          const actualSha = await computeFileSha256(partPath);
           if (actualSha !== this.expectedSha256) {
             rmSync(partPath, { force: true });
             throw new Error(
@@ -378,9 +295,14 @@ export async function ensureAppleContainerKernelFromMirror(
   const workDir = mkdtempSync(join(tmpdir(), 'hi0-apple-kernel-'));
   try {
     const archivePath = join(workDir, APPLE_CONTAINER_KERNEL_ARCHIVE_FILENAME);
-    await downloadToFile(mirrorUrl, archivePath, fetchFn, 30_000);
+    await downloadSingleStream({
+      url: mirrorUrl,
+      destPath: archivePath,
+      fetchFn,
+      stallTimeoutMs: 30_000,
+    });
 
-    const archiveSha = await computeSha256(archivePath);
+    const archiveSha = await computeFileSha256(archivePath);
     if (archiveSha !== expectedArchiveSha256) {
       throw new Error(
         `Kernel archive checksum mismatch (expected ${expectedArchiveSha256.slice(0, 12)}, got ${archiveSha.slice(0, 12)})`,
@@ -393,7 +315,7 @@ export async function ensureAppleContainerKernelFromMirror(
       throw new Error(`Extracted kernel binary missing: ${binaryName}`);
     }
 
-    const binarySha = await computeSha256(extractedBinaryPath);
+    const binarySha = await computeFileSha256(extractedBinaryPath);
     if (binarySha !== expectedBinarySha256) {
       throw new Error(
         `Kernel binary checksum mismatch (expected ${expectedBinarySha256.slice(0, 12)}, got ${binarySha.slice(0, 12)})`,

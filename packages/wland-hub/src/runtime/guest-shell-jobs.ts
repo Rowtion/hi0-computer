@@ -5,7 +5,7 @@ import type { ShellExecResult } from '../vm-driver.js';
 import {
   openWorkspaceSubpathForWriteNoSymlink,
   writeWorkspaceSubpathNoSymlink,
-} from './workspace-files-engine.js';
+} from '../space-config.js';
 
 export interface BackgroundShellJob {
   jobId: string;

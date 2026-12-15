@@ -5,27 +5,29 @@ import type { ToolResponse } from '@hi0/protocol';
 import { createMcpHttpRouteHandler, type McpHttpRouteDeps } from '../src/routes/mcp-http-routes.js';
 
 function createHarness(overrides: Partial<McpHttpRouteDeps> = {}) {
-  const clearedRoots: string[] = [];
-  const endedTraceBuckets: string[] = [];
+  const endedSessions: string[] = [];
   const recordedClients: string[] = [];
   const toolCalls: Array<{ tool: string; args: Record<string, unknown>; sessionId?: string }> = [];
 
   const registeredUser = {
     id: 'codex',
-    displayName: 'Codex',
+    name: 'ChatGPT · Codex',
+    displayName: 'ChatGPT · Codex',
     role: 'agent' as const,
+    source: 'mcp-host' as const,
     enabled: true,
-    color: '#3b82f6',
+    readonly: false,
+    color: '#10b981',
+    token: 'valid-tok',
+    tokenPreview: 'valid-tok',
     createdAt: 1,
     lastSeenAt: 1,
-    permissions: {} as never,
-    trustLevel: 'standard' as const,
-    credentialScopes: [],
+    actionCount: 0,
+    permissions: { desktopControl: true, shellExec: true, systemAdmin: false },
+    trustLevel: 'collaborator' as const,
   };
 
   const deps: McpHttpRouteDeps = {
-    demoMode: false,
-    mcpToolMode: 'code',
     getActivePort: () => 17700,
     maxSessions: 2,
     osUsers: {
@@ -34,22 +36,11 @@ function createHarness(overrides: Partial<McpHttpRouteDeps> = {}) {
       resolveExisting: (id) => (id === 'codex' ? registeredUser : null),
       touch: () => {},
       get: (id) => (id === 'codex' ? registeredUser : undefined),
-      containerHomePath: (u) => `/workspace/users/${u.id}`,
     },
-    hostFsRelay: {
-      clearSessionRoots: (sid) => {
-        clearedRoots.push(sid);
-      },
-      setSessionRoots: () => [],
-      getSessionRoots: () => [],
-    },
-    traceRecorder: {
+    sessionTracker: {
       endSessionBucket: (sid) => {
-        endedTraceBuckets.push(sid);
+        endedSessions.push(sid);
       },
-    },
-    dockerRelay: {
-      getStatus: () => ({ enabled: false, running: false, hostSocketPath: null, guestSocketPath: '/run/hi0-docker/docker.sock' }),
     },
     arbiter: {
       getSnapshot: () => ({
@@ -91,8 +82,6 @@ function createHarness(overrides: Partial<McpHttpRouteDeps> = {}) {
       if (typeof auth === 'string' && auth.startsWith('Bearer ')) return auth.slice(7).trim();
       return undefined;
     },
-    enforceSingleDemoAgent: () => {},
-    filterApprovedHarnessRoots: (roots) => roots,
     recordMcpClient: (c) => {
       recordedClients.push(c);
     },
@@ -124,11 +113,11 @@ function createHarness(overrides: Partial<McpHttpRouteDeps> = {}) {
   };
 
   const handler = createMcpHttpRouteHandler(deps);
-  return { handler, clearedRoots, endedTraceBuckets, recordedClients, toolCalls };
+  return { handler, endedSessions, recordedClients, toolCalls };
 }
 
-test('MCP HTTP route handler enforces method/auth rules, evicts sessions, and formats image tool replies', async () => {
-  const { handler, clearedRoots, endedTraceBuckets, recordedClients, toolCalls } = createHarness();
+test('MCP HTTP route handler enforces method/auth/Code-Mode-only rules, evicts sessions, and formats image tool replies', async () => {
+  const { handler, endedSessions, recordedClients, toolCalls } = createHarness();
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const handled = await handler.handleRequest(req, res, url);
@@ -228,6 +217,24 @@ test('MCP HTTP route handler enforces method/auth rules, evicts sessions, and fo
     assert.doesNotMatch(execJson.result.content[1]?.text ?? '', /screenshotBase64/);
     assert.equal(toolCalls[0]?.sessionId, sid1);
 
+    // External tools/call rejects hidden V1 primitive (shell_exec) with ACTION_BLOCKED
+    const blockedV1Res = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid1, ...authHeader },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 41,
+        method: 'tools/call',
+        params: { name: 'shell_exec', arguments: { command: 'id' } },
+      }),
+    });
+    assert.equal(blockedV1Res.status, 200);
+    const blockedV1Json = (await blockedV1Res.json()) as {
+      result: { isError: boolean; content: Array<{ text?: string }> };
+    };
+    assert.equal(blockedV1Json.result.isError, true);
+    assert.match(blockedV1Json.result.content[0]?.text ?? '', /ACTION_BLOCKED|Code Mode/i);
+
     // Session eviction at maxSessions=2
     const init2 = await fetch(`${baseUrl}/mcp?user=codex`, {
       method: 'POST',
@@ -243,21 +250,20 @@ test('MCP HTTP route handler enforces method/auth rules, evicts sessions, and fo
     const sid3 = init3.headers.get('mcp-session-id')!;
     assert.equal(handler.sessionCount(), 2);
 
-    // DELETE on durable logical session must NOT end trace bucket, while non-durable does
+    // DELETE on durable logical session must NOT end session tracker, while non-durable does
     const del2 = await fetch(`${baseUrl}/mcp`, {
       method: 'DELETE',
       headers: { 'Mcp-Session-Id': sid2, ...authHeader },
     });
     assert.equal(del2.status, 204);
-    assert.deepEqual(clearedRoots, [sid2]);
-    assert.deepEqual(endedTraceBuckets, []);
+    assert.deepEqual(endedSessions, []);
 
     const del3 = await fetch(`${baseUrl}/mcp`, {
       method: 'DELETE',
       headers: { 'Mcp-Session-Id': sid3, ...authHeader },
     });
     assert.equal(del3.status, 204);
-    assert.deepEqual(endedTraceBuckets, [sid3]);
+    assert.deepEqual(endedSessions, [sid3]);
 
     // Malformed JSON -> 400 parse error -32700
     const badRes = await fetch(`${baseUrl}/mcp`, {
@@ -269,6 +275,7 @@ test('MCP HTTP route handler enforces method/auth rules, evicts sessions, and fo
     const badJson = (await badRes.json()) as { error: { code: number } };
     assert.equal(badJson.error.code, -32700);
   } finally {
+    server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });

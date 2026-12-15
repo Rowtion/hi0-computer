@@ -14,26 +14,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { gzipSync } from 'node:zlib';
 import WebSocket from 'ws';
 import {
   MacAppUpdater,
 } from '../src/app-updater.js';
-import {
-  CredentialSentinelRegistry,
-  CredentialSubstitutionProxy,
-} from '../src/credential-proxy.js';
-import {
-  HI0_DOCKER_MANAGED_LABEL_KEY,
-  HI0_DOCKER_MANAGED_LABEL_VALUE,
-  extractManagedDockerObjectRef,
-  injectManagedLabelFilterIntoRequestLine,
-  rewriteDockerCreatePayload,
-  validateDockerBuildRequestTarget,
-  validateDockerExecCreatePayload,
-  validateDockerNetworkCreatePayload,
-  validateDockerVolumeCreatePayload,
-} from '../src/docker-relay.js';
 import { DockerVmDriver } from '../src/docker-vm-driver.js';
 import { validateHostBrowserCdpCommand } from '../src/host-browser-manager.js';
 import {
@@ -41,7 +25,6 @@ import {
   normalizeHostBrowserUserUrl,
 } from '../src/host-browser-routes.js';
 import { HostMcpRegistry } from '../src/host-mcp.js';
-import { HostFsRelayManager, resolveHarnessHostPath } from '../src/hostfs-relay.js';
 import { OBSERVE_EXPRESSION } from '../src/runtime/cdp-dom-engine.js';
 import { createHubServer } from '../src/server.js';
 import {
@@ -52,6 +35,7 @@ import {
 import { checkForHi0Update, clearUpdateCheckCache } from '../src/update-checker.js';
 import { generateUpdateSigningKeyPair, signReleaseManifest } from '../src/update-signature.js';
 import { OsUserManager } from '../src/users.js';
+import { AppleContainerVmDriver } from '../src/vm-driver.js';
 import {
   LEGACY_SPACE_PREVIEW_ROUTE_PREFIX,
   SPACE_PREVIEW_NEW_TAB_PATH,
@@ -375,12 +359,17 @@ test('P1-1 + D2: Hub Session Auth gates privileged HTTP/WS routes, supports one-
       '/api/users',
       '/api/system/preferences',
       '/api/space/linked-folders',
-      '/api/credentials',
       '/api/mcp/clients',
     ]) {
       const r = await fetch(`${hub.url}${path}`);
       assert.equal(r.status, 401, `Expected 401 for unauthenticated ${path}, got ${r.status}`);
     }
+
+    // Deleted credential-proxy route returns 404 even when authenticated
+    const retiredCreds = await fetch(`${hub.url}/api/credentials`, {
+      headers: { 'X-Hi0-Session-Token': hub.sessionToken },
+    });
+    assert.equal(retiredCreds.status, 404);
 
     // Unauthenticated /ws/control rejected with 401
     await assert.rejects(
@@ -431,7 +420,7 @@ test('P1-1 + D2: Hub Session Auth gates privileged HTTP/WS routes, supports one-
     assert.equal(postAuth.status, 200);
     assert.match(String(postAuth.headers['set-cookie'] ?? ''), /hi0_session=/);
 
-    // Readonly MCP viewerToken (obtained via MCP initialize + hi0_app_control refresh_grant) cannot mutate system routes or send /ws/control takeover
+    // Readonly MCP viewerToken (obtained via MCP initialize + hi0_execute canvas open) cannot mutate system routes or send /ws/control takeover
     const roUserRes = await fetch(`${hub.url}/api/users`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Hi0-Session-Token': hub.sessionToken },
@@ -465,7 +454,7 @@ test('P1-1 + D2: Hub Session Auth gates privileged HTTP/WS routes, supports one-
         jsonrpc: '2.0',
         id: 2,
         method: 'tools/call',
-        params: { name: 'hi0_app_control', arguments: { action: 'refresh_grant' } },
+        params: { name: 'hi0_execute', arguments: {} },
       }),
     });
     const roGrantBody = (await roGrantRes.json()) as {
@@ -498,78 +487,7 @@ test('P1-1 + D2: Hub Session Auth gates privileged HTTP/WS routes, supports one-
   }
 });
 
-test('P0-3 + D3: Docker Relay stamps hi0.managed=true, filters lists, blocks non-managed host objects, /build?networkmode=host, and dangerous HostConfig fields', () => {
-  const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-v03-docker-'));
-  const workspaceDir = join(tmpDir, 'workspace');
-  mkdirSync(workspaceDir, { recursive: true });
-
-  try {
-    const ctx = { workspaceHostDir: workspaceDir };
-    // Container create stamps hi0.managed=true
-    const created = rewriteDockerCreatePayload(
-      JSON.stringify({ Image: 'alpine:latest', Cmd: ['echo', 'ok'] }),
-      ctx,
-    );
-    assert.equal(Boolean(created.blocked), false);
-    const parsed = JSON.parse(created.body) as { Labels?: Record<string, string> };
-    assert.equal(parsed.Labels?.[HI0_DOCKER_MANAGED_LABEL_KEY], HI0_DOCKER_MANAGED_LABEL_VALUE);
-
-    // Blocks DeviceRequests, Runtime, CgroupParent, CAP_CHECKPOINT_RESTORE, non-default SELinux label
-    for (const payload of [
-      { Image: 'alpine', HostConfig: { DeviceRequests: [{ Count: -1 }] } },
-      { Image: 'alpine', HostConfig: { Runtime: 'nvidia' } },
-      { Image: 'alpine', HostConfig: { CgroupParent: '/system.slice' } },
-      { Image: 'alpine', HostConfig: { CapAdd: ['CHECKPOINT_RESTORE'] } },
-      { Image: 'alpine', HostConfig: { SecurityOpt: ['label=type:spc_t'] } },
-    ]) {
-      const res = rewriteDockerCreatePayload(JSON.stringify(payload), ctx);
-      assert.equal(res.blocked, true, `Expected rejection for ${JSON.stringify(payload)}`);
-    }
-
-    // Volume & network create stamp hi0.managed=true
-    const vol = validateDockerVolumeCreatePayload(JSON.stringify({ Name: 'hi0-data' }));
-    assert.equal(Boolean(vol.blocked), false);
-    assert.equal(
-      (JSON.parse(vol.body) as { Labels?: Record<string, string> }).Labels?.[HI0_DOCKER_MANAGED_LABEL_KEY],
-      HI0_DOCKER_MANAGED_LABEL_VALUE,
-    );
-    const net = validateDockerNetworkCreatePayload(JSON.stringify({ Name: 'hi0-net', Driver: 'bridge' }));
-    assert.equal(Boolean(net.blocked), false);
-    assert.equal(
-      (JSON.parse(net.body) as { Labels?: Record<string, string> }).Labels?.[HI0_DOCKER_MANAGED_LABEL_KEY],
-      HI0_DOCKER_MANAGED_LABEL_VALUE,
-    );
-
-    // Exec create rejects Privileged: true
-    assert.equal(validateDockerExecCreatePayload(JSON.stringify({ Privileged: true, Cmd: ['id'] })).blocked, true);
-
-    // /build blocks networkmode=host, /session blocked
-    assert.equal(validateDockerBuildRequestTarget('/v1.45/build?networkmode=host').ok, false);
-    assert.equal(validateDockerBuildRequestTarget('/v1.45/build?networkmode=default').ok, true);
-
-    // List endpoints inject hi0.managed=true filter
-    const rewrittenList = injectManagedLabelFilterIntoRequestLine('GET /v1.45/containers/json?all=1 HTTP/1.1');
-    assert.ok(rewrittenList.includes('hi0.managed%3Dtrue') || rewrittenList.includes('hi0.managed=true'));
-
-    // Single-object routes extract managed object ref for ownership enforcement
-    assert.deepEqual(extractManagedDockerObjectRef('GET', '/v1.45/containers/host-db-1/json'), {
-      kind: 'container',
-      id: 'host-db-1',
-    });
-    assert.deepEqual(extractManagedDockerObjectRef('DELETE', '/v1.45/volumes/host-vol'), {
-      kind: 'volume',
-      id: 'host-vol',
-    });
-    assert.deepEqual(extractManagedDockerObjectRef('GET', '/v1.45/networks/host-net'), {
-      kind: 'network',
-      id: 'host-net',
-    });
-  } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test('D4=A & D5=B: DockerVmDriver omits SYS_ADMIN and /dev/fuse; vm-driver uses guiuser + host root exec with zero guest sudo and delegates webapp/local-service uninstall to launcher', async () => {
+test('D4=A & D5=B: Apple & Docker drivers omit SYS_ADMIN and /dev/fuse; vm-driver uses guiuser + setpriv (-net_admin,-net_raw,-sys_admin) and delegates webapp/local-service uninstall to launcher', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-v03-driver-'));
   const launcherRequests: Array<{ method: string; url: string }> = [];
   const fakeLauncher = createHttpServer((req, res) => {
@@ -584,7 +502,6 @@ test('D4=A & D5=B: DockerVmDriver omits SYS_ADMIN and /dev/fuse; vm-driver uses 
     const driver = new DockerVmDriver({
       vmName: 'hi0-test-vm',
       workspaceDir: join(tmpDir, 'ws'),
-      profileDir: join(tmpDir, 'profile'),
       appsDir: join(tmpDir, 'apps'),
       displayPort: 48080,
       launcherPort: fakeLauncherPort,
@@ -598,6 +515,13 @@ test('D4=A & D5=B: DockerVmDriver omits SYS_ADMIN and /dev/fuse; vm-driver uses 
     assert.equal(args.includes('/dev/fuse'), false);
     assert.equal(args.includes('--device'), false);
     assert.equal(args.includes('NET_ADMIN'), true);
+
+    const appleDriver = new AppleContainerVmDriver({
+      baseDataDir: tmpDir,
+      workspaceDir: join(tmpDir, 'ws'),
+    });
+    const appleArgs = appleDriver.buildContainerRunArgs();
+    assert.equal(appleArgs.some((a) => a.includes('SYS_ADMIN')), false);
 
     // Unprivileged local-service (`marimo`) delegates uninstall to guest launcher DELETE /apps/uninstall
     const marimoRes = await driver.uninstallApp('marimo');
@@ -618,7 +542,8 @@ test('D4=A & D5=B: DockerVmDriver omits SYS_ADMIN and /dev/fuse; vm-driver uses 
     assert.equal(vmDriverSrc.includes('/usr/local/sbin/hi0-uninstall-app'), false);
     assert.equal(vmDriverSrc.includes('/usr/local/sbin/hi0-capability'), false);
     assert.equal(GUEST_SETPRIV_ARGS[0], 'setpriv');
-    assert.ok(GUEST_SETPRIV_ARGS.includes('--bounding-set=-net_admin,-net_raw'));
+    assert.ok(GUEST_SETPRIV_ARGS.includes('--bounding-set=-net_admin,-net_raw,-sys_admin'));
+    assert.ok(GUEST_SETPRIV_ARGS.includes('--inh-caps=-net_admin,-net_raw,-sys_admin'));
     assert.equal(GUEST_SETPRIV_ARGS.includes('--no-new-privs'), false);
   } finally {
     fakeLauncher.closeAllConnections?.();
@@ -627,7 +552,7 @@ test('D4=A & D5=B: DockerVmDriver omits SYS_ADMIN and /dev/fuse; vm-driver uses 
   }
 });
 
-test('P1-2 + P1-3 + D6: HostMcpRegistry provisions per-client Bearer tokens, rejects admin in resolveOrCreate, preserves Grok Build, and blocks readonly link_host_folder & evil WS Origin', async () => {
+test('P1-2 + P1-3 + D6: HostMcpRegistry provisions per-client Bearer tokens, rejects admin in resolveOrCreate, preserves Grok Build, and blocks evil WS Origin + retired /ws/mcp-viewer', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-v03-mcp-'));
   try {
     const users = new OsUserManager({ storePath: join(tmpDir, 'users.json') });
@@ -643,8 +568,9 @@ test('P1-2 + P1-3 + D6: HostMcpRegistry provisions per-client Bearer tokens, rej
     mkdirSync(fakeHome, { recursive: true });
     const registry = new HostMcpRegistry({
       homeDir: fakeHome,
-      platform: 'darwin',
       hubUrl: 'http://127.0.0.1:17700',
+      stdioCommand: '/usr/local/bin/node',
+      stdioScriptPath: '/opt/hi0/stdio.js',
     });
     const issuedToken = 'hi0_u_test_bearer_token_1234567890abcdef';
     const installRes = registry.install('cursor', { token: issuedToken });
@@ -652,7 +578,7 @@ test('P1-2 + P1-3 + D6: HostMcpRegistry provisions per-client Bearer tokens, rej
     const written = readFileSync(installRes.client.configPath, 'utf8');
     assert.ok(written.includes(`Bearer ${issuedToken}`));
 
-    // Tokenless /mcp returns 401, and /ws/mcp-viewer rejects evil Origin
+    // Tokenless /mcp returns 401; /ws/control rejects evil Origin; retired /ws/mcp-viewer returns 404
     const hub = await createHubServer({
       port: 0,
       host: '127.0.0.1',
@@ -700,133 +626,41 @@ test('P1-2 + P1-3 + D6: HostMcpRegistry provisions per-client Bearer tokens, rej
           jsonrpc: '2.0',
           id: 2,
           method: 'tools/call',
-          params: { name: 'hi0_app_control', arguments: { action: 'refresh_grant' } },
+          params: { name: 'hi0_execute', arguments: {} },
         }),
       });
       const grantBody = (await grantR.json()) as {
         result: { _meta?: { 'hi0/viewer'?: { token: string } } };
       };
       const viewerTok = grantBody.result._meta?.['hi0/viewer']?.token!;
+      assert.ok(viewerTok);
       await assert.rejects(
         () =>
-          connectWs(`ws://127.0.0.1:${hub.port}/ws/mcp-viewer?token=${viewerTok}`, {
+          connectWs(`ws://127.0.0.1:${hub.port}/ws/control?viewerToken=${viewerTok}`, {
             Origin: 'https://evil.example',
           }),
         /WS_HTTP_403/,
+      );
+      await assert.rejects(
+        () =>
+          connectWs(`ws://127.0.0.1:${hub.port}/ws/mcp-viewer?token=${viewerTok}`, {
+            Origin: hub.url,
+          }),
+        /WS_HTTP_401/,
+      );
+      await assert.rejects(
+        () =>
+          connectWs(`ws://127.0.0.1:${hub.port}/ws/mcp-viewer`, {
+            Origin: hub.url,
+            'X-Hi0-Session-Token': hub.sessionToken,
+          }),
+        /socket hang up|WS_HTTP_404/,
       );
     } finally {
       await hub.close();
     }
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test('P1-4: CredentialSubstitutionProxy enforces credentialScopes, egressPolicy, and raw-byte scrubs binary & gzip responses (rejecting unknown Content-Encoding)', async () => {
-  const secret = 'sk-supersecret-v03-credential-token-999999';
-  const registry = new CredentialSentinelRegistry();
-  const registered = registry.register({
-    id: 'openai',
-    envVar: 'OPENAI_API_KEY',
-    realValue: secret,
-    allowedHosts: ['api.example.test'],
-  });
-  assert.equal(registered.ok, true);
-  if (!registered.ok) throw new Error(registered.error);
-  const binding = registered.binding;
-
-  // Upstream server returning secret in binary octet-stream, gzipped body, and unknown encoding
-  const upstream = createHttpServer((req, res) => {
-    if (req.url === '/binary') {
-      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
-      res.end(Buffer.from(`bin:${secret}:end`, 'utf8'));
-      return;
-    }
-    if (req.url === '/gzip') {
-      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Encoding': 'gzip' });
-      res.end(gzipSync(Buffer.from(`gz:${secret}:end`, 'utf8')));
-      return;
-    }
-    if (req.url === '/unknown-enc') {
-      res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Encoding': 'x-opaque' });
-      res.end(Buffer.from(`opaque:${secret}`, 'utf8'));
-      return;
-    }
-    res.writeHead(200, { 'Content-Type': 'text/plain' });
-    res.end(`echo:${req.headers.authorization ?? ''}`);
-  });
-  await new Promise<void>((r) => upstream.listen(0, '127.0.0.1', () => r()));
-  const upstreamPort = (upstream.address() as AddressInfo).port;
-
-  const egressPolicy = { mode: 'allowlist' as const, allowedDomains: ['api.example.test'] };
-  const egressViolations: string[] = [];
-  const proxy = new CredentialSubstitutionProxy({
-    registry,
-    allowLoopbackForTest: true,
-    lookupImpl: async () => [{ address: '127.0.0.1', family: 4 }],
-    getEgressPolicy: () => egressPolicy,
-    onEgressViolation: (v) => egressViolations.push(v.host),
-  });
-
-  try {
-    // Scope enforcement on registry.getGuestEnvMap & proxy.executeHostFetch
-    const deniedEnv = registry.getGuestEnvMap(() => false);
-    assert.equal(deniedEnv.OPENAI_API_KEY, undefined);
-    const allowedEnv = registry.getGuestEnvMap((credId) => credId === 'openai');
-    assert.equal(allowedEnv.OPENAI_API_KEY, binding.sentinel);
-
-    const deniedFetch = await proxy.executeHostFetch({
-      url: `http://api.example.test:${upstreamPort}/echo`,
-      headers: { Authorization: `Bearer ${binding.sentinel}` },
-      isCredentialAllowed: () => false,
-      egressPolicy,
-    });
-    assert.equal(deniedFetch.ok, false);
-    assert.match(deniedFetch.error ?? '', /scope|denied|access|permitted|not allowed|credential/i);
-
-    // Binary response with application/octet-stream is raw-byte scrubbed
-    const binRes = await proxy.executeHostFetch({
-      url: `http://api.example.test:${upstreamPort}/binary`,
-      headers: { Authorization: `Bearer ${binding.sentinel}` },
-      isCredentialAllowed: (credId) => credId === 'openai',
-      egressPolicy,
-    });
-    assert.equal(binRes.ok, true);
-    assert.equal(binRes.body.includes(secret), false);
-
-    // Gzip response is decompressed and scrubbed
-    const gzRes = await proxy.executeHostFetch({
-      url: `http://api.example.test:${upstreamPort}/gzip`,
-      headers: { Authorization: `Bearer ${binding.sentinel}` },
-      isCredentialAllowed: (credId) => credId === 'openai',
-      egressPolicy,
-    });
-    assert.equal(gzRes.ok, true);
-    assert.equal(gzRes.body.includes(secret), false);
-
-    // Unknown Content-Encoding is rejected (never passed through unscrubbed)
-    const encRes = await proxy.executeHostFetch({
-      url: `http://api.example.test:${upstreamPort}/unknown-enc`,
-      headers: { Authorization: `Bearer ${binding.sentinel}` },
-      isCredentialAllowed: (credId) => credId === 'openai',
-      egressPolicy,
-    });
-    assert.equal(encRes.ok, false);
-
-    // Egress policy blocks non-allowlisted host via HTTP proxy
-    const started = await proxy.start();
-    const blockedViaProxy = await rawHttp({
-      port: started.port,
-      method: 'GET',
-      path: '/forward/blocked.example.com/secret',
-      headers: { Host: `127.0.0.1:${started.port}` },
-    });
-    assert.equal(blockedViaProxy.status, 403);
-    assert.ok(egressViolations.includes('blocked.example.com'));
-  } finally {
-    await proxy.stop();
-    upstream.closeAllConnections?.();
-    await new Promise<void>((r) => upstream.close(() => r()));
   }
 });
 
@@ -899,13 +733,7 @@ test('P1-5: Update checker enforces pinned signature & blocks unsigned GitHub fa
     const installDir = join(tmpDir, 'install');
     mkdirSync(join(installDir, 'runtime'), { recursive: true });
     writeFileSync(join(installDir, 'Hi0.exe'), 'MZ-stub');
-    const stub = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(62, 0)]);
-    const sfxPayload = Buffer.from('PK\x03\x04dummy-zip-payload');
-    const trailer = Buffer.alloc(24);
-    trailer.writeBigUInt64LE(BigInt(stub.length), 0);
-    trailer.writeBigUInt64LE(BigInt(sfxPayload.length), 8);
-    trailer.write('HI0SFX01', 16, 'ascii');
-    const fakeExe = Buffer.concat([stub, sfxPayload, trailer]);
+    const fakeExe = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(1024, 0x90)]);
     const exeSha = createHash('sha256').update(fakeExe).digest('hex');
 
     const badSubjectUpdater = new MacAppUpdater({
@@ -914,6 +742,7 @@ test('P1-5: Update checker enforces pinned signature & blocks unsigned GitHub fa
       shellPid: 7777,
       platform: 'win32',
       verifyWindowsAuthenticode: true,
+      expectedWindowsSignerSubject: /Rowtion/i,
       fetchFn: async () =>
         new Response(fakeExe, {
           status: 200,
@@ -977,7 +806,7 @@ test('P1-5: Update checker enforces pinned signature & blocks unsigned GitHub fa
   assert.ok(wslDriverSrc.includes('%SystemRoot%\\Temp'));
 });
 
-test('P1-6 + P2s: demoMode blocks host mutations; wallpaper rejects spoofed HTML + serves nosniff/sandbox; favicon respects egress; CDP blocks dangerous methods; DOM redacts data-hi0-secret', async () => {
+test('P1-6 + P2s: retired demo routes return 404; wallpaper rejects spoofed HTML + serves nosniff/sandbox; favicon leaks zero DuckDuckGo traffic; CDP blocks dangerous methods; DOM redacts data-hi0-secret', async () => {
   // CDP external command blocklist
   for (const method of [
     'Target.createBrowserContext',
@@ -1006,45 +835,8 @@ test('P1-6 + P2s: demoMode blocks host mutations; wallpaper rejects spoofed HTML
   const uninstallerSrc = readFileSync(fileURLToPath(new URL('../src/uninstaller.ts', import.meta.url)), 'utf8');
   assert.match(uninstallerSrc, /flag:\s*'wx'/);
 
-  // Demo mode write guard blocks mutations across routes
-  const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-v03-demo-'));
-  const demoHub = await createHubServer({
-    port: 0,
-    host: '127.0.0.1',
-    demoMode: true,
-    userStorePath: join(tmpDir, 'demo-users.json'),
-    wallpaperDir: join(tmpDir, 'demo-wp'),
-    preferencesStorePath: join(tmpDir, 'demo-prefs.json'),
-    hostBrowser: null,
-  });
-  try {
-    const auth = {
-      'Content-Type': 'application/json',
-      'X-Hi0-Session-Token': demoHub.sessionToken,
-    };
-    const rUsers = await fetch(`${demoHub.url}/api/users`, {
-      method: 'POST',
-      headers: auth,
-      body: JSON.stringify({ id: 'intruder' }),
-    });
-    assert.equal(rUsers.status, 403);
-    const rMcp = await fetch(`${demoHub.url}/api/mcp/clients/cursor/install`, {
-      method: 'POST',
-      headers: auth,
-      body: JSON.stringify({}),
-    });
-    assert.equal(rMcp.status, 403);
-    const rWp = await fetch(`${demoHub.url}/api/wallpaper`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'image/png', 'X-Hi0-Session-Token': demoHub.sessionToken },
-      body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    });
-    assert.equal(rWp.status, 403);
-  } finally {
-    await demoHub.close();
-  }
-
-  // Live Hub: wallpaper magic-byte check, nosniff + sandbox CSP, favicon egress respect
+  // Live Hub: retired demo routes, wallpaper magic-byte check, nosniff + sandbox CSP, zero-leak favicon
+  const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-v03-p16-'));
   const hub = await createHubServer({
     port: 0,
     host: '127.0.0.1',
@@ -1054,6 +846,10 @@ test('P1-6 + P2s: demoMode blocks host mutations; wallpaper rejects spoofed HTML
   });
   try {
     const authHdr = { 'X-Hi0-Session-Token': hub.sessionToken };
+
+    // Deleted demo subsystem returns 404
+    const demoState = await fetch(`${hub.url}/api/demo/state`, { headers: authHdr });
+    assert.equal(demoState.status, 404);
 
     // Spoofed HTML declared as image/png -> 400
     const spoofedWp = await fetch(`${hub.url}/api/wallpaper`, {
@@ -1079,30 +875,27 @@ test('P1-6 + P2s: demoMode blocks host mutations; wallpaper rejects spoofed HTML
     assert.equal(getWp.headers.get('x-content-type-options'), 'nosniff');
     assert.match(getWp.headers.get('content-security-policy') ?? '', /default-src 'none'.*sandbox/);
 
-    // Set egress policy to 'none' -> /api/browser/favicon returns 204 without outbound fetch
-    await fetch(`${hub.url}/api/system/preferences`, {
-      method: 'PUT',
-      headers: { ...authHdr, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ network: { mode: 'none', allowedDomains: [] } }),
-    });
-    const favOffline = await fetch(`${hub.url}/api/browser/favicon?host=example.com`, { headers: authHdr });
-    assert.equal(favOffline.status, 204);
-
-    // Set egress policy to 'allowlist' -> non-allowlisted domain returns 204
-    await fetch(`${hub.url}/api/system/preferences`, {
-      method: 'PUT',
-      headers: { ...authHdr, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ network: { mode: 'allowlist', allowedDomains: ['allowed.example'] } }),
-    });
-    const favBlocked = await fetch(`${hub.url}/api/browser/favicon?host=blocked.example`, { headers: authHdr });
-    assert.equal(favBlocked.status, 204);
+    // /api/browser/favicon ALWAYS returns 204 locally (never sends hostnames to icons.duckduckgo.com)
+    for (const mode of ['all', 'none', 'allowlist'] as const) {
+      await fetch(`${hub.url}/api/system/preferences`, {
+        method: 'PUT',
+        headers: { ...authHdr, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          network: { mode, allowedDomains: mode === 'allowlist' ? ['allowed.example'] : [] },
+        }),
+      });
+      const favRes = await fetch(`${hub.url}/api/browser/favicon?host=secret.corp.example`, {
+        headers: authHdr,
+      });
+      assert.equal(favRes.status, 204);
+    }
   } finally {
     await hub.close();
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('P1-7: Symlink O_NOFOLLOW + fstat confinement in space-config and hostfs-relay (incl. setattr fh.ino & readOnly)', () => {
+test('P1-7: Symlink O_NOFOLLOW + fstat confinement in space-config', () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-v03-symlink-'));
   const root = join(tmpDir, 'space');
   const outside = join(tmpDir, 'outside');
@@ -1120,55 +913,6 @@ test('P1-7: Symlink O_NOFOLLOW + fstat confinement in space-config and hostfs-re
     assert.throws(() => safeReadFileNoFollow(join(root, 'link.txt')), /ELOOP|symlink|symbolic link/i);
     assert.throws(() => safeWriteFileNoFollow(join(root, 'link.txt'), 'pwn'), /ELOOP|symlink|symbolic link/i);
     assert.equal(safeReadFileNoFollow(join(root, 'good.txt')).data.toString('utf8'), 'INSIDE_DATA');
-
-    // hostfs-relay resolveHarnessHostPath rejects symlinked segments & setattr enforces fh.ino === ino && !fh.readOnly
-    writeFileSync(join(root, 'other.txt'), 'OTHER_DATA');
-    const relay = new HostFsRelayManager();
-    const roots = relay.setSessionRoots('sess-v03', [{ path: root, name: 'testroot', readOnly: false }]);
-    assert.equal(roots.length, 1);
-    assert.throws(
-      () => resolveHarnessHostPath(`/host/${roots[0]!.mountName}/dirlink/newfile.txt`, roots),
-      /symlink|escape|outside/i,
-    );
-    const rootLookup = relay.handleRpcRequest('lookup', { parent: 1, name: roots[0]!.mountName }) as {
-      ok: boolean;
-      attr?: { ino: number };
-    };
-    assert.equal(rootLookup.ok, true);
-    const goodLookup = relay.handleRpcRequest('lookup', {
-      parent: rootLookup.attr!.ino,
-      name: 'good.txt',
-    }) as { ok: boolean; attr?: { ino: number } };
-    const otherLookup = relay.handleRpcRequest('lookup', {
-      parent: rootLookup.attr!.ino,
-      name: 'other.txt',
-    }) as { ok: boolean; attr?: { ino: number } };
-    assert.equal(goodLookup.ok, true);
-    assert.equal(otherLookup.ok, true);
-
-    // Open good.txt read-only (flags=0 -> O_RDONLY) -> setattr truncate must fail with EROFS
-    const roOpen = relay.handleRpcRequest('open', { ino: goodLookup.attr!.ino, flags: 0 }) as {
-      ok: boolean;
-      fh?: number;
-    };
-    assert.equal(roOpen.ok, true);
-    const setattrRo = relay.handleRpcRequest('setattr', {
-      ino: goodLookup.attr!.ino,
-      fh: roOpen.fh!,
-      size: 0,
-    });
-    assert.equal(setattrRo.ok, false);
-    assert.equal(setattrRo.errno, 'EROFS');
-
-    // Mismatched fh.ino !== ino -> setattr truncate must fail with EBADF
-    const setattrWrongIno = relay.handleRpcRequest('setattr', {
-      ino: otherLookup.attr!.ino,
-      fh: roOpen.fh!,
-      size: 0,
-    });
-    assert.equal(setattrWrongIno.ok, false);
-    assert.equal(setattrWrongIno.errno, 'EBADF');
-    relay.handleRpcRequest('release', { fh: roOpen.fh! });
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -1,32 +1,25 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
-  ALL_MCP_TOOL_NAMES,
+  CODE_MODE_TOOL_NAMES,
   type McpToolName,
   type ToolResponse,
 } from '@hi0/protocol';
-import { getCodeModeInstructions } from '../code-mode-mcp.js';
-import type { HostDockerRelayManager } from '../docker-relay.js';
-import type { HarnessRootInput, HostFsRelayManager } from '../hostfs-relay.js';
+import type { ActivitySessionTracker } from '../activity.js';
 import type { InputArbiter } from '../arbiter.js';
+import { buildMcpServerInstructions } from '../code-mode-mcp.js';
 import {
   buildToolListForClient,
   detectMcpAppHostProfile,
   HI0_MCP_APP_RESOURCE_URI,
-  isHi0McpAppHiddenTool,
   isHi0McpAppViewToolForHost,
   isLiveViewerEntrypointCall,
   MCP_APP_EXTENSION_ID,
   MCP_APP_MIME_TYPE,
   supportsLiveViewerEntrypoint,
-  type Hi0McpAppHiddenToolName,
   type McpAppHostProfile,
   type McpViewerMeta,
 } from '../mcp-app.js';
-import {
-  HI0_AGENT_PROACTIVE_GUIDE,
-  HI0_PURE_WAYLAND_POLICY_NOTE,
-} from '../mcp-extensions.js';
 import {
   buildMcpResourcesCatalog,
   checkMcpToolRbac,
@@ -40,7 +33,6 @@ import {
 } from '../mcp-protocol-core.js';
 import type { McpToolSchemaDescriptor } from '../mcp-runtime.js';
 import type { LinkedHostFolder } from '../space-config.js';
-import type { VisualTraceRecorder } from '../trace-recorder.js';
 import type { OsUser, OsUserManager } from '../users.js';
 import type { VmStatus } from '../vm-driver.js';
 
@@ -51,16 +43,17 @@ interface HttpMcpSessionMeta {
   mcpAppHostProfile?: McpAppHostProfile;
 }
 
+const ACTIVE_CODE_MODE_TOOL_SET = new Set<string>(CODE_MODE_TOOL_NAMES);
+
 export function canUserControlDesktop(user: OsUser): boolean {
   if (!user.enabled) return false;
   if (user.role === 'admin') return true;
-  if ((user.trustLevel as string) === 'readonly') return false;
+  if (user.readonly) return false;
   return user.permissions.desktopControl !== false;
 }
 
 export interface McpHttpRouteDeps {
-  demoMode: boolean;
-  /** Enforce per-client Bearer token authentication on external `/mcp` and `/api/mcp/call` requests (defaults to `!demoMode`). */
+  /** Enforce per-client Bearer token authentication on external `/mcp` and `/api/mcp/call` requests (defaults to `true`). */
   requireBearerToken?: boolean;
   /** Returns true when the incoming request carries a valid Hub Session token (trusted local Console). */
   isTrustedHubSession?: (req: IncomingMessage) => boolean;
@@ -93,27 +86,15 @@ export interface McpHttpRouteDeps {
       structuredContent: Record<string, unknown>;
       _meta?: Record<string, unknown>;
     }>;
-    handleHiddenToolCall: (
-      toolName: Hi0McpAppHiddenToolName,
-      args: Record<string, unknown>,
-      ctx: { sessionKey: string; userId: string; canControl?: boolean },
-    ) => Promise<{
-      isError: boolean;
-      content: Array<Record<string, unknown>>;
-      structuredContent: Record<string, unknown>;
-      _meta?: Record<string, unknown>;
-    }>;
     revokeSession: (sessionKey: string) => void;
   };
   osUsers: Pick<
     OsUserManager,
-    'resolveByToken' | 'resolveOrCreate' | 'resolveExisting' | 'touch' | 'get' | 'containerHomePath'
+    'resolveByToken' | 'resolveExisting' | 'touch' | 'get'
   > & {
     checkToolAccess?: OsUserManager['checkToolAccess'];
   };
-  hostFsRelay: Pick<HostFsRelayManager, 'clearSessionRoots' | 'setSessionRoots' | 'getSessionRoots'>;
-  traceRecorder: Pick<VisualTraceRecorder, 'endSessionBucket'>;
-  dockerRelay: Pick<HostDockerRelayManager, 'getStatus'>;
+  sessionTracker: Pick<ActivitySessionTracker, 'endSessionBucket'>;
   arbiter: Pick<InputArbiter, 'getSnapshot'>;
   vm?: {
     status: () => Promise<VmStatus>;
@@ -125,8 +106,6 @@ export interface McpHttpRouteDeps {
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
   extractBearerToken: (req: IncomingMessage, url: URL) => string | undefined;
-  enforceSingleDemoAgent: (userId: string) => void;
-  filterApprovedHarnessRoots: (roots: HarnessRootInput[]) => HarnessRootInput[];
   recordMcpClient: (clientName: string) => void;
   touchExternalAgentIdleTimer: () => void;
   runMcpTool: (
@@ -140,38 +119,6 @@ export interface McpHttpRouteDeps {
       trustedInternalAdmin?: boolean;
     },
   ) => Promise<ToolResponse<unknown>>;
-}
-
-function collectDeclaredHttpRoots(
-  req: IncomingMessage,
-  url: URL,
-  params: Record<string, unknown>,
-): HarnessRootInput[] {
-  const declaredHttpRoots: HarnessRootInput[] = [];
-  for (const qRoot of url.searchParams.getAll('root')) {
-    if (qRoot.trim()) declaredHttpRoots.push({ uri: qRoot.trim() });
-  }
-  const hdrRoots =
-    typeof req.headers['x-hi0-roots'] === 'string' ? req.headers['x-hi0-roots'].trim() : '';
-  if (hdrRoots) {
-    for (const part of hdrRoots.split(process.platform === 'win32' ? ';' : ',')) {
-      if (part.trim()) declaredHttpRoots.push({ uri: part.trim() });
-    }
-  }
-  const metaObj =
-    params._meta && typeof params._meta === 'object'
-      ? (params._meta as { roots?: unknown })
-      : null;
-  if (metaObj && Array.isArray(metaObj.roots)) {
-    for (const item of metaObj.roots) {
-      if (typeof item === 'string' && item.trim()) {
-        declaredHttpRoots.push({ uri: item.trim() });
-      } else if (item && typeof item === 'object') {
-        declaredHttpRoots.push(item as HarnessRootInput);
-      }
-    }
-  }
-  return declaredHttpRoots;
 }
 
 function parseHeaderMcpAppProfile(rawHeader: string | string[] | undefined): McpAppHostProfile {
@@ -193,12 +140,13 @@ type CallerAuthResult =
  * Unified MCP HTTP route handler covering BOTH Streamable HTTP (`GET|POST|DELETE /mcp`)
  * and local REST/stdio-bridge dispatch (`POST /api/mcp/call`).
  *
- * Eliminates duplicate auth/RBAC/hidden-tool/entrypoint logic between `server.ts` and `/mcp`.
+ * Strictly exposes ONLY the active Code Mode MCP tools externally (V1 primitives stay internal to `hi0_execute`).
  */
 export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
   const maxHttpMcpSessions = deps.maxSessions ?? 500;
   const httpMcpSessions = new Map<string, HttpMcpSessionMeta>();
-  const requireBearerToken = deps.requireBearerToken ?? !deps.demoMode;
+  const requireBearerToken = deps.requireBearerToken ?? true;
+  const activeToolNames = new Set(deps.activeMcpToolDefinitions.map((d) => d.name));
 
   function authenticateCaller(
     req: IncomingMessage,
@@ -230,26 +178,6 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
           ok: true,
           user: adminUser,
           trustedInternalAdmin: adminUser.role === 'admin',
-        };
-      }
-    }
-
-    if (deps.demoMode) {
-      try {
-        const demoUser = deps.osUsers.resolveOrCreate(rawIdentity || 'external-agent', 'mcp-host');
-        if (!demoUser.enabled) {
-          return {
-            ok: false,
-            status: 403,
-            message: `Agent user "${demoUser.displayName}" is disabled in Hi0.`,
-          };
-        }
-        return { ok: true, user: demoUser };
-      } catch {
-        return {
-          ok: false,
-          status: 403,
-          message: `Agent identity "${rawIdentity}" is not permitted.`,
         };
       }
     }
@@ -310,7 +238,6 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
     const resolvedUserId = authenticatedUser.id;
     const canControl = canUserControlDesktop(authenticatedUser);
 
-    // Enforce RBAC BEFORE hidden MCP App tools or entrypoint launches
     const rbac = checkMcpToolRbac(deps.osUsers, authenticatedUser, toolName, args);
     if (!rbac.allowed) {
       return {
@@ -319,15 +246,6 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         code: 'ACTION_BLOCKED',
         message: rbac.reason ?? 'Permission denied',
       };
-    }
-
-    if (isHi0McpAppHiddenTool(toolName) && deps.mcpApp) {
-      const hiddenRes = await deps.mcpApp.handleHiddenToolCall(toolName, args, {
-        sessionKey,
-        userId: resolvedUserId,
-        canControl,
-      });
-      return { kind: 'formatted', payload: hiddenRes as unknown as Record<string, unknown> };
     }
 
     if (
@@ -343,12 +261,15 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
       return { kind: 'formatted', payload: launchRes as unknown as Record<string, unknown> };
     }
 
-    if (!ALL_MCP_TOOL_NAMES.includes(toolName as McpToolName)) {
+    // Strictly expose ONLY active Code Mode tools externally — reject hidden V1 primitives!
+    const isPermittedExternalTool =
+      ACTIVE_CODE_MODE_TOOL_SET.has(toolName) && activeToolNames.has(toolName);
+    if (!isPermittedExternalTool) {
       return {
         kind: 'error',
         status: 400,
         code: 'ACTION_BLOCKED',
-        message: `Unknown MCP tool: ${toolName}`,
+        message: `Tool "${toolName}" is not exposed on the external Code Mode MCP surface. Use hi0_search, hi0_execute (with hi0.* SDK), hi0_screenshot, or human_takeover.`,
       };
     }
 
@@ -400,9 +321,6 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         error: { code: 'ACTION_BLOCKED', message: auth.message },
       });
       return true;
-    }
-    if (deps.demoMode && auth.user.role === 'agent') {
-      deps.enforceSingleDemoAgent(auth.user.id);
     }
     deps.osUsers.touch(auth.user.id, false);
 
@@ -474,9 +392,8 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         const meta = httpMcpSessions.get(sid);
         httpMcpSessions.delete(sid);
         deps.mcpApp?.revokeSession(sid);
-        deps.hostFsRelay.clearSessionRoots(sid);
         if (!meta?.logicalSessionId) {
-          deps.traceRecorder.endSessionBucket(sid);
+          deps.sessionTracker.endSessionBucket(sid);
         }
       }
       res.writeHead(204);
@@ -542,9 +459,6 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
           return true;
         }
         const resolvedUser = auth.user;
-        if (deps.demoMode && resolvedUser.role === 'agent') {
-          deps.enforceSingleDemoAgent(resolvedUser.id);
-        }
         deps.osUsers.touch(resolvedUser.id, false);
         sessionId = sessionId || randomUUID();
         const clientName =
@@ -568,19 +482,6 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
           ...(logicalSessionId ? { logicalSessionId } : {}),
           ...(supportsMcpApps ? { mcpAppHostProfile } : {}),
         });
-        if (!deps.demoMode) {
-          const declaredHttpRoots = collectDeclaredHttpRoots(req, url, params);
-          if (declaredHttpRoots.length > 0) {
-            const approvedHttpRoots = deps.filterApprovedHarnessRoots(declaredHttpRoots);
-            if (approvedHttpRoots.length > 0) {
-              deps.hostFsRelay.setSessionRoots(sessionId, approvedHttpRoots, {
-                client: clientName,
-                userId: resolvedUser.id,
-                source: 'http_header',
-              });
-            }
-          }
-        }
         deps.recordMcpClient(clientName);
         if (supportsMcpApps) {
           console.log(
@@ -589,21 +490,9 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         }
         const vmSt = deps.vm ? await deps.vm.status().catch(() => null) : null;
         const resInfo = vmSt?.resources;
-        const resourceSummary = resInfo
-          ? ` Runtime resources: ${resInfo.cpuCores} vCPU, ${resInfo.memoryTotalMb} MB RAM (${resInfo.memoryAvailableMb} MB available), ${resInfo.diskFreeGb} GB free in /workspace.`
-          : '';
-        const dockerRelaySt = deps.dockerRelay.getStatus();
-        const sessionHarnessRoots = deps.hostFsRelay.getSessionRoots(sessionId);
-        const harnessRootNote =
-          sessionHarnessRoots.length > 0
-            ? ` Harness roots mounted at: ${sessionHarnessRoots.map((r) => r.containerPath).join(', ')}.`
-            : '';
-        const devEnvNote = deps.demoMode
-          ? ''
-          : ` Dev proxy: http://<port|alias>.hi0.localhost:${deps.getActivePort()}.${harnessRootNote}${dockerRelaySt.running ? ` Host Docker active (${dockerRelaySt.guestSocketPath}).` : ''}`;
-        const demoContextNote = deps.demoMode
-          ? ' Note: this is a temporary Hi0 Online Demo cloud sandbox (resets when idle); great for trying live workflows right now, and for persistent local workspaces & full speed the user can run Hi0 locally on macOS (https://hi0.app).'
-          : '';
+        const linkedProjectPaths = deps
+          .getCurrentSpaceState()
+          .linkedFolders.map((f) => `/projects/${f.mountName}`);
         const payload = JSON.stringify({
           jsonrpc: '2.0',
           id,
@@ -618,7 +507,16 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
                 : {}),
             },
             serverInfo: MCP_SERVER_INFO,
-            instructions: `Connected to Hi0 as user "${resolvedUser.id}" (${resolvedUser.displayName}). Private home: ${deps.osUsers.containerHomePath(resolvedUser)}; workspace: /workspace.${resourceSummary}${devEnvNote} ${getCodeModeInstructions()} ${HI0_PURE_WAYLAND_POLICY_NOTE} ${HI0_AGENT_PROACTIVE_GUIDE}${demoContextNote}`,
+            instructions: buildMcpServerInstructions({
+              userId: resolvedUser.id,
+              userDisplayName: resolvedUser.displayName,
+              cpuCores: resInfo?.cpuCores,
+              memoryTotalMb: resInfo?.memoryTotalMb,
+              memoryAvailableMb: resInfo?.memoryAvailableMb,
+              diskFreeGb: resInfo?.diskFreeGb,
+              hubPort: deps.getActivePort(),
+              linkedProjectPaths,
+            }),
           },
         });
         res.writeHead(200, {
@@ -636,8 +534,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
       }
 
       const sessionMeta = sessionId ? httpMcpSessions.get(sessionId) : undefined;
-      const callerIdentity =
-        queryUser || headerUser || sessionMeta?.userId || explicitClient || (deps.demoMode ? 'external-agent' : '');
+      const callerIdentity = queryUser || headerUser || sessionMeta?.userId || explicitClient || '';
       const auth = authenticateCaller(req, url, callerIdentity, false);
       if (!auth.ok) {
         deps.sendJson(res, auth.status, {
@@ -651,9 +548,6 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         return true;
       }
       const authenticatedUser = auth.user;
-      if (deps.demoMode && authenticatedUser.role === 'agent') {
-        deps.enforceSingleDemoAgent(authenticatedUser.id);
-      }
       deps.osUsers.touch(authenticatedUser.id, false);
 
       if (method === 'tools/list') {
@@ -734,7 +628,6 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
           spaceDir: currentSpaceState.spaceDir || deps.workspaceDir || undefined,
           linkedFolders: currentSpaceState.linkedFolders,
           userId: resolvedUser.id,
-          userHome: deps.osUsers.containerHomePath(resolvedUser),
         });
         if (!result) {
           deps.sendJson(res, 200, {

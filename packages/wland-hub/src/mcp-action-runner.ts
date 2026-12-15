@@ -1,5 +1,4 @@
-import { copyFileSync, existsSync, lstatSync, statSync } from 'node:fs';
-import { basename, join, posix, resolve } from 'node:path';
+import { posix } from 'node:path';
 import type {
   ErrorCode,
   HubServerEvent,
@@ -12,33 +11,31 @@ import {
   formatToolInputPreview,
   formatToolResultPreview,
   inferActionTier,
+  parseWorkDeclaration,
   snapshotWorkspaceTree,
   type ActivityEntry,
+  type ActivitySessionTracker,
   type ActivityStreamEvent,
   type OutputOwnerInfo,
 } from './activity.js';
 import type { InputArbiter } from './arbiter.js';
 import { isAllowedCodeModeRpcMethod, type CodeModeDispatcher } from './code-mode-bridge.js';
+import {
+  CODE_MODE_DEFAULT_TIMEOUT_MS,
+  CODE_MODE_MAX_TIMEOUT_MS,
+} from './code-mode-mcp.js';
 import { searchCodeModeRecipes } from './code-mode-recipes.js';
 import { getSdkQuickReference } from './code-mode-sdk.js';
 import { formatCompactWindows, type CompactWindowEntry } from './compact-snapshot.js';
 import { computeExternalAgentIdleYieldMs } from './control-coordinator.js';
-import type { CredentialSubstitutionProxy } from './credential-proxy.js';
 import type { DeclaredOutputsStore } from './declared-outputs.js';
-import type { DemoDirector } from './demo-director.js';
-import type { HostDockerRelayManager } from './docker-relay.js';
-import type { HostEgressProxy } from './egress-proxy.js';
-import type { HostFsRelayManager } from './hostfs-relay.js';
-import type { McpBehaviorGovernor, SessionBehaviorContext } from './mcp-behavior.js';
 import type { createMcpRuntime, HostFolderLinkApprovalResult } from './mcp-runtime.js';
 import type { NetworkEgressPolicy } from './network-egress.js';
 import { redactSecretText } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import type { ShellRunRegistry } from './shell-stream.js';
-import { resolveSafeSpacePath, type LinkedHostFolder, type SpaceState } from './space-config.js';
-import { parseTraceWorkDeclaration, type VisualTraceRecorder } from './trace-recorder.js';
+import type { LinkedHostFolder, SpaceState } from './space-config.js';
 import type { OsUser, OsUserManager } from './users.js';
-import type { GuestAppInfo } from './vm-driver.js';
 
 const MAX_OUTPUT_TAIL_CHARS = 16_000;
 const MAX_ACTIVITY_ENTRIES = 500;
@@ -51,43 +48,34 @@ export interface McpToolCallMeta {
   turnId?: string;
   turnTitle?: string;
   nestedCodeMode?: boolean;
-  /** True ONLY for in-process trusted callers (built-in runner / un-aliased local console REST). */
+  /** True ONLY for in-process trusted callers (built-in runner / local console REST). */
   trustedInternalAdmin?: boolean;
 }
 
 export function createMcpActionRunner(deps: {
-  demoMode: boolean;
   autoYieldOnAgentTask: boolean;
   configuredExternalAgentIdleYieldMs?: number;
   workspaceDir?: string;
   arbiter: InputArbiter;
   osUsers: OsUserManager;
-  behaviorGovernor: McpBehaviorGovernor;
   shellRuns: ShellRunRegistry;
   declaredOutputs: DeclaredOutputsStore;
   outputOwners: Map<string, OutputOwnerInfo>;
   activityLog: ActivityEntry[];
   activeCodeModeAborts: Set<AbortController>;
-  credentialProxy: CredentialSubstitutionProxy | null;
-  egressProxy: HostEgressProxy | null;
   getMcpRuntime: () => ReturnType<typeof createMcpRuntime>;
   getShadow: () => ShadowCompositor | undefined;
-  getVmStatus?: () => Promise<{ apps?: GuestAppInfo[] } | null>;
-  getTraceRecorder: () => VisualTraceRecorder | null;
-  getHostFsRelay: () => HostFsRelayManager | null;
-  getDockerRelay: () => HostDockerRelayManager | null;
-  getDemoDirector: () => DemoDirector | null;
+  getSessionTracker: () => ActivitySessionTracker | null;
   getCurrentSpaceState: () => SpaceState;
   getEffectiveSpaceRoots: () => LinkedHostFolder[];
   getNetworkEgressPolicy: () => NetworkEgressPolicy;
   getOrCreateCodeModeDispatcher: () => CodeModeDispatcher | null;
-  enforceSingleDemoAgent: (keepUserId: string) => void;
   recordMcpClient: (clientName: string | undefined) => string;
   listOutputsWithOwners: (wsRoot: string | undefined) => ReturnType<DeclaredOutputsStore['list']>;
-  findApprovedHostRoot: (
+  findLinkedFolderForHostPath: (
     rawInput: string,
   ) =>
-    | { approved: true; hostPath: string; readOnly: boolean; alreadyInSpace: boolean }
+    | { approved: true; hostPath: string; containerPath: string; name: string; readOnly: boolean; alreadyInSpace: boolean }
     | { approved: false; hostPath?: string; error?: string };
   requestHostFolderLinkFromMcp: (req: {
     hostPath: string;
@@ -126,7 +114,6 @@ export function createMcpActionRunner(deps: {
   getLiveViewerCount?: () => number;
 }) {
   let actionSeq = 0;
-  let cachedBootApps: { at: number; apps: GuestAppInfo[] } | null = null;
 
   async function runMcpTool(
     tool: McpToolName,
@@ -158,12 +145,6 @@ export function createMcpActionRunner(deps: {
     if (!resolvedOsUser) {
       if (meta?.trustedInternalAdmin) {
         resolvedOsUser = deps.osUsers.get('admin')!;
-      } else if (deps.demoMode) {
-        try {
-          resolvedOsUser = deps.osUsers.resolveOrCreate(rawIdentity || 'preview-agent', 'mcp-host');
-        } catch {
-          resolvedOsUser = null;
-        }
       } else {
         resolvedOsUser = deps.osUsers.resolveExisting(rawIdentity);
       }
@@ -182,22 +163,13 @@ export function createMcpActionRunner(deps: {
       };
     }
     const osUser: OsUser = resolvedOsUser;
-    if (deps.demoMode && osUser.role === 'agent') {
-      deps.enforceSingleDemoAgent(osUser.id);
-    }
 
-    const workDeclaration = parseTraceWorkDeclaration(input.declare);
-    const hostFsRelay = deps.getHostFsRelay();
-    const traceRecorder = deps.getTraceRecorder();
+    const workDeclaration = parseWorkDeclaration(input.declare);
+    const sessionTracker = deps.getSessionTracker();
     const shadow = deps.getShadow();
     const currentSpaceState = deps.getCurrentSpaceState();
 
-    const rootSessionKey = meta?.sessionId || `user:${osUser.id}`;
-    let sessionPrimaryRoot = hostFsRelay?.getSessionRoots(rootSessionKey)[0];
-    let defaultSessionCwd =
-      sessionPrimaryRoot && hostFsRelay?.getStatus().running
-        ? sessionPrimaryRoot.containerPath
-        : '/workspace';
+    let defaultSessionCwd = '/workspace';
     const effectiveInput: Record<string, unknown> = { ...input };
     delete effectiveInput.declare;
     if (
@@ -207,7 +179,7 @@ export function createMcpActionRunner(deps: {
       effectiveInput.cwd = defaultSessionCwd;
     }
     if (tool === 'workspace_files' && effectiveInput.action === 'link_host_folder') {
-      effectiveInput._client = meta?.client || osUser.displayName || '外部 Agent';
+      effectiveInput._client = meta?.client || osUser.displayName || 'External Agent';
     }
 
     const tier = inferActionTier(tool, effectiveInput);
@@ -215,30 +187,14 @@ export function createMcpActionRunner(deps: {
     const client = deps.recordMcpClient(
       meta?.client === 'hi0-builtin' ? 'hi0-builtin' : meta?.client || osUser.id,
     );
-    const sessionWorkspaceName = meta?.sessionId
-      ? hostFsRelay?.getSessionRoots(meta.sessionId)[0]?.name
-      : undefined;
-    const liveTracePreview = traceRecorder?.peekLiveMeta(
-      {
-        client,
-        userId: osUser.id,
-        userDisplayName: osUser.displayName,
-        userColor: osUser.color,
-        summary,
-        tool,
-        ...(tool === 'shell_exec' && typeof effectiveInput.command === 'string'
-          ? { command: effectiveInput.command }
-          : {}),
-      },
-      {
-        input: effectiveInput,
-        sessionId: meta?.sessionId,
-        turnId: meta?.turnId,
-        turnTitle: meta?.turnTitle,
-        workspaceName: sessionWorkspaceName,
-        now: startedAt,
-      },
-    );
+    const liveTracePreview = sessionTracker?.peekLiveMeta({
+      client,
+      userId: osUser.id,
+      userDisplayName: osUser.displayName,
+      userColor: osUser.color,
+      sessionId: meta?.sessionId,
+      title: meta?.turnTitle || summary,
+    });
 
     const entry: ActivityEntry = {
       actionId,
@@ -262,12 +218,6 @@ export function createMcpActionRunner(deps: {
         : {}),
       ...(typeof liveTracePreview?.phaseElapsedMs === 'number'
         ? { phaseElapsedMs: liveTracePreview.phaseElapsedMs }
-        : {}),
-      ...(typeof liveTracePreview?.planStepIndex === 'number'
-        ? { planStepIndex: liveTracePreview.planStepIndex }
-        : {}),
-      ...(typeof liveTracePreview?.planTotalSteps === 'number'
-        ? { planTotalSteps: liveTracePreview.planTotalSteps }
         : {}),
       tier,
       tool,
@@ -331,36 +281,23 @@ export function createMcpActionRunner(deps: {
     deps.osUsers.touch(osUser.id, true);
 
     let startLiveHierarchy = liveTracePreview?.liveHierarchy;
-    if (workDeclaration && traceRecorder) {
-      const declaredMeta = traceRecorder.applyDeclaration(workDeclaration, {
+    if (workDeclaration && sessionTracker) {
+      const declaredMeta = sessionTracker.applyDeclaration(workDeclaration, {
         sessionId: meta?.sessionId,
         client,
         userId: osUser.id,
         userDisplayName: osUser.displayName,
         userColor: osUser.color,
-        workspaceName: sessionWorkspaceName,
-        now: startedAt,
       });
       if (declaredMeta) {
-        const postDeclarePreview = traceRecorder.peekLiveMeta(
-          {
-            client,
-            userId: osUser.id,
-            userDisplayName: osUser.displayName,
-            userColor: osUser.color,
-            summary,
-            tool,
-            ...(entry.command ? { command: entry.command } : {}),
-          },
-          {
-            input: effectiveInput,
-            sessionId: meta?.sessionId,
-            turnId: meta?.turnId,
-            turnTitle: meta?.turnTitle,
-            workspaceName: sessionWorkspaceName,
-            now: startedAt,
-          },
-        );
+        const postDeclarePreview = sessionTracker.peekLiveMeta({
+          client,
+          userId: osUser.id,
+          userDisplayName: osUser.displayName,
+          userColor: osUser.color,
+          sessionId: meta?.sessionId,
+          title: meta?.turnTitle || summary,
+        });
         if (declaredMeta.sessionId) entry.sessionId = declaredMeta.sessionId;
         entry.traceId = declaredMeta.traceId;
         entry.traceTitle = declaredMeta.traceTitle;
@@ -376,17 +313,10 @@ export function createMcpActionRunner(deps: {
         if (typeof postDeclarePreview.phaseElapsedMs === 'number') {
           entry.phaseElapsedMs = postDeclarePreview.phaseElapsedMs;
         }
-        if (typeof declaredMeta.planStepIndex === 'number') {
-          entry.planStepIndex = declaredMeta.planStepIndex;
-        }
-        if (typeof declaredMeta.planTotalSteps === 'number') {
-          entry.planTotalSteps = declaredMeta.planTotalSteps;
-        }
         startLiveHierarchy = postDeclarePreview.liveHierarchy ?? declaredMeta.liveHierarchy;
       }
     }
 
-    // Skip expensive double snapshotWorkspaceTree recursive walks for pure read-only / GUI observation tools
     const wsFilesAction =
       tool === 'workspace_files' && typeof effectiveInput.action === 'string'
         ? effectiveInput.action
@@ -489,62 +419,6 @@ export function createMcpActionRunner(deps: {
 
     const isBuiltinToolCall = meta?.client === 'hi0-builtin';
     const isNestedCodeMode = Boolean(meta?.nestedCodeMode);
-    const isDemoDirectorCall = meta?.client === 'Hi0 Demo Agent' || meta?.userId === 'hi0-demo';
-    const sessionKey = (meta?.sessionId?.trim() || `user:${osUser.id}`).slice(0, 128);
-    const enableShaping = !isBuiltinToolCall && !isDemoDirectorCall && !isNestedCodeMode;
-    let bootApps: GuestAppInfo[] | undefined;
-    if (enableShaping && deps.getVmStatus && !deps.behaviorGovernor.getScorecard(sessionKey)) {
-      const nowMs = Date.now();
-      if (cachedBootApps && nowMs - cachedBootApps.at < 15_000) {
-        bootApps = cachedBootApps.apps;
-      } else {
-        const vmSt = await deps.getVmStatus().catch(() => null);
-        if (vmSt?.apps) {
-          cachedBootApps = { at: nowMs, apps: vmSt.apps };
-          bootApps = vmSt.apps;
-        }
-      }
-    }
-    const behaviorCtx: SessionBehaviorContext = {
-      sessionKey,
-      client,
-      userId: osUser.id,
-      workspaceDir: currentSpaceState.spaceDir || deps.workspaceDir,
-      installedApps: bootApps,
-      viewport: shadow?.getViewport() ?? { width: 1280, height: 800 },
-      enableShaping,
-    };
-
-    const preGuard = deps.behaviorGovernor.beforeCall(behaviorCtx, tool, effectiveInput, startedAt);
-    if (preGuard.blocked) {
-      const snap = deps.arbiter.getSnapshot();
-      const blockedResult: ToolResponse<unknown> = {
-        ok: false,
-        epoch: snap.epoch,
-        controlState: snap.state,
-        error: {
-          code: 'ACTION_BLOCKED',
-          message: preGuard.message ?? 'Action blocked by Hi0 efficiency guard.',
-          ...(preGuard.hint ? { hint: preGuard.hint } : {}),
-          ...(preGuard.antiPattern ? { details: { reasonCode: preGuard.antiPattern } } : {}),
-        },
-        disposition: { delivery: 'not_delivered', retry: 'safe' },
-      };
-      const finishedAt = Date.now();
-      deps.behaviorGovernor.afterCall(behaviorCtx, tool, effectiveInput, blockedResult, {
-        reqAt: startedAt,
-        resAt: finishedAt,
-        hardBlocked: true,
-        blockedPattern: preGuard.antiPattern,
-      });
-      entry.status = 'blocked';
-      entry.finishedAt = finishedAt;
-      entry.elapsedMs = finishedAt - startedAt;
-      entry.errorCode = 'ACTION_BLOCKED';
-      entry.errorMessage = blockedResult.error?.message;
-      deps.broadcastActivityEvent({ type: 'activity.done', entry: { ...entry } });
-      return blockedResult;
-    }
 
     {
       const preSnap = deps.arbiter.getSnapshot();
@@ -645,66 +519,58 @@ export function createMcpActionRunner(deps: {
       }
     }
 
-    if (meta?.sessionId) {
-      hostFsRelay?.touchSession(meta.sessionId);
-    }
-
     let mountedWorkspaceInfo: {
       hostPath: string;
       containerPath: string;
       name: string;
-      syncMode: 'fuse_mount' | 'deliver_mirror';
-      note?: string;
+      syncMode: 'linked_folder';
     } | null = null;
     let result: ToolResponse<unknown> | undefined;
     let codeModeDeliveredCount = 0;
     const mcpRuntime = deps.getMcpRuntime();
-    const dockerRelay = deps.getDockerRelay();
     const egressPolicy = deps.getNetworkEgressPolicy();
 
     try {
-      if (!deps.demoMode) {
-        if (
-          (tool === 'hi0_search' || tool === 'hi0_execute') &&
-          typeof effectiveInput.workspacePath === 'string' &&
-          effectiveInput.workspacePath.trim() &&
-          hostFsRelay
-        ) {
-          const requestedWorkspacePath = effectiveInput.workspacePath.trim();
-          let approval = deps.findApprovedHostRoot(requestedWorkspacePath);
-          if (!approval.approved) {
-            if (approval.error) {
+      if (
+        (tool === 'hi0_search' || tool === 'hi0_execute') &&
+        typeof effectiveInput.workspacePath === 'string' &&
+        effectiveInput.workspacePath.trim()
+      ) {
+        const requestedWorkspacePath = effectiveInput.workspacePath.trim();
+        let approval = deps.findLinkedFolderForHostPath(requestedWorkspacePath);
+        if (!approval.approved) {
+          if (approval.error) {
+            const snap = deps.arbiter.getSnapshot();
+            result = {
+              ok: false,
+              error: {
+                code: 'ACTION_BLOCKED',
+                message: `Cannot link workspacePath "${requestedWorkspacePath}": ${approval.error}`,
+              },
+              epoch: intentEpoch,
+              controlState: snap.state,
+              disposition: { delivery: 'not_delivered', retry: 'safe' },
+            };
+          } else {
+            const linkAccess = deps.osUsers.checkToolAccess(osUser, 'workspace_files', {
+              action: 'link_host_folder',
+              path: requestedWorkspacePath,
+            });
+            if (!linkAccess.allowed) {
               const snap = deps.arbiter.getSnapshot();
               result = {
                 ok: false,
                 error: {
                   code: 'ACTION_BLOCKED',
-                  message: `Cannot mount workspacePath "${requestedWorkspacePath}": ${approval.error}`,
+                  message:
+                    linkAccess.reason ??
+                    `User "${osUser.displayName}" (${osUser.id}) is not allowed to request host folder linking.`,
                 },
                 epoch: intentEpoch,
                 controlState: snap.state,
                 disposition: { delivery: 'not_delivered', retry: 'safe' },
               };
             } else {
-              const linkAccess = deps.osUsers.checkToolAccess(osUser, 'workspace_files', {
-                action: 'link_host_folder',
-                path: requestedWorkspacePath,
-              });
-              if (!linkAccess.allowed) {
-                const snap = deps.arbiter.getSnapshot();
-                result = {
-                  ok: false,
-                  error: {
-                    code: 'ACTION_BLOCKED',
-                    message:
-                      linkAccess.reason ??
-                      `User "${osUser.displayName}" (${osUser.id}) is not allowed to request host folder linking.`,
-                  },
-                  epoch: intentEpoch,
-                  controlState: snap.state,
-                  disposition: { delivery: 'not_delivered', retry: 'safe' },
-                };
-              } else {
               const decision = await deps.requestHostFolderLinkFromMcp({
                 hostPath: requestedWorkspacePath,
                 client,
@@ -745,86 +611,19 @@ export function createMcpActionRunner(deps: {
                   disposition: { delivery: 'not_delivered', retry: 'safe' },
                 };
               } else {
-                approval = deps.findApprovedHostRoot(requestedWorkspacePath);
-              }
+                approval = deps.findLinkedFolderForHostPath(requestedWorkspacePath);
               }
             }
           }
-          if (approval.approved) {
-            const mounted = hostFsRelay.setSessionRoots(
-              rootSessionKey,
-              [{ path: approval.hostPath, readOnly: approval.readOnly }],
-              {
-                client,
-                userId: osUser.id,
-                source: 'http_header',
-              },
-            );
-            if (mounted.length > 0) {
-              sessionPrimaryRoot = mounted[0];
-              if (!hostFsRelay.getStatus().running) {
-                await hostFsRelay.ensureStarted().catch(() => false);
-              }
-              const fuseActive = hostFsRelay.getStatus().running;
-              defaultSessionCwd = fuseActive ? mounted[0].containerPath : '/workspace/out';
-              mountedWorkspaceInfo = {
-                hostPath: mounted[0].hostPath,
-                containerPath: mounted[0].containerPath,
-                name: mounted[0].name,
-                syncMode: fuseActive ? 'fuse_mount' : 'deliver_mirror',
-                ...(!fuseActive
-                  ? {
-                      note: `Container FUSE is unavailable in this runtime; write files into /workspace/out/ and call hi0.deliver(path, title) — Hi0 automatically mirrors delivered files into ${mounted[0].hostPath} (and hi0.files.list/read/write works directly on ${mounted[0].containerPath}).`,
-                    }
-                  : {}),
-              };
-            }
-          }
         }
-        if (
-          !result &&
-          (tool === 'shell_exec' ||
-            tool === 'hi0_execute' ||
-            tool === 'workspace_files' ||
-            tool === 'app_launch') &&
-          hostFsRelay &&
-          hostFsRelay.getActiveRoots().length > 0 &&
-          !hostFsRelay.getStatus().running
-        ) {
-          const needsHostFsSync =
-            defaultSessionCwd.startsWith('/host') ||
-            ((tool === 'shell_exec' || tool === 'hi0_execute') &&
-              typeof effectiveInput.cwd === 'string' &&
-              effectiveInput.cwd.trim().startsWith('/host')) ||
-            (tool === 'shell_exec' &&
-              typeof effectiveInput.command === 'string' &&
-              effectiveInput.command.includes('/host/')) ||
-            (tool === 'hi0_execute' &&
-              typeof effectiveInput.code === 'string' &&
-              effectiveInput.code.includes('/host/'));
-          if (needsHostFsSync) {
-            await hostFsRelay.ensureStarted().catch(() => false);
-          } else {
-            void hostFsRelay.ensureStarted().catch(() => false);
-          }
-        }
-        if (
-          (tool === 'shell_exec' || tool === 'hi0_execute') &&
-          dockerRelay &&
-          dockerRelay.isEnabled() &&
-          !dockerRelay.getStatus().running
-        ) {
-          const cmdText =
-            typeof effectiveInput.command === 'string'
-              ? effectiveInput.command
-              : typeof effectiveInput.code === 'string'
-                ? effectiveInput.code
-                : '';
-          if (/\bdocker\b/i.test(cmdText)) {
-            await dockerRelay.ensureStarted().catch(() => false);
-          } else {
-            void dockerRelay.ensureStarted().catch(() => false);
-          }
+        if (approval.approved) {
+          defaultSessionCwd = approval.containerPath;
+          mountedWorkspaceInfo = {
+            hostPath: approval.hostPath,
+            containerPath: approval.containerPath,
+            name: approval.name,
+            syncMode: 'linked_folder',
+          };
         }
       }
 
@@ -904,8 +703,8 @@ export function createMcpActionRunner(deps: {
               })),
               ...(includeSdk ? { sdkReference: getSdkQuickReference() } : {}),
               ...(recentDeliverables.length > 0 ? { recentDeliverables } : {}),
-              ...(traceRecorder?.isEnabled()
-                ? { recentSessions: traceRecorder.listRecentSessions(5) }
+              ...(sessionTracker
+                ? { recentSessions: sessionTracker.listRecentSessions(5) }
                 : {}),
             },
             disposition: { delivery: 'confirmed', retry: 'safe' },
@@ -913,7 +712,7 @@ export function createMcpActionRunner(deps: {
         }
       } else if (tool === 'hi0_screenshot') {
         const mappedInput: Record<string, unknown> = {
-          scope: effectiveInput.target === 'window' ? 'window' : 'desktop',
+          target: effectiveInput.target === 'window' ? 'window' : 'desktop',
           ...(typeof effectiveInput.app === 'string' && effectiveInput.app.trim()
             ? { app: effectiveInput.app.trim() }
             : {}),
@@ -940,8 +739,8 @@ export function createMcpActionRunner(deps: {
               : defaultSessionCwd;
           const timeoutMs =
             typeof effectiveInput.timeoutMs === 'number' && Number.isFinite(effectiveInput.timeoutMs)
-              ? Math.max(500, Math.min(110_000, Math.round(effectiveInput.timeoutMs)))
-              : 60_000;
+              ? Math.max(500, Math.min(CODE_MODE_MAX_TIMEOUT_MS, Math.round(effectiveInput.timeoutMs)))
+              : CODE_MODE_DEFAULT_TIMEOUT_MS;
           const dispatcher = deps.getOrCreateCodeModeDispatcher();
 
           if (!code.trim()) {
@@ -970,72 +769,14 @@ export function createMcpActionRunner(deps: {
             deps.activeCodeModeAborts.add(abortCtrl);
             try {
               const wsRootLive = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
-              const allowCredentialBinding = (bindingId: string): boolean =>
-                deps.osUsers.checkCredentialAccess(osUser, bindingId).allowed;
               const execRes = await dispatcher.execute({
                 language,
                 code,
                 cwd: execCwd,
                 timeoutMs,
                 signal: abortCtrl.signal,
-                extraEnv: deps.credentialProxy
-                  ? deps.credentialProxy.registry.getGuestEnvMap(allowCredentialBinding)
-                  : undefined,
                 onOutputChunk: appendOutput,
                 onRpcCall: async (rpcReq) => {
-                  if (rpcReq.method === '__hi0_net_fetch__') {
-                    if (!deps.credentialProxy) {
-                      return {
-                        id: rpcReq.id,
-                        ok: false,
-                        error: {
-                          code: 'ACTION_BLOCKED',
-                          message: 'Host-mediated fetch unavailable in demo mode',
-                        },
-                      };
-                    }
-                    const p =
-                      rpcReq.params && typeof rpcReq.params === 'object'
-                        ? (rpcReq.params as Record<string, unknown>)
-                        : {};
-                    const rawUrl = typeof p.url === 'string' ? p.url.trim() : '';
-                    const rawMethod = typeof p.method === 'string' ? p.method : 'GET';
-                    const rawHeaders: Record<string, string> = {};
-                    if (p.headers && typeof p.headers === 'object' && !Array.isArray(p.headers)) {
-                      for (const [hk, hv] of Object.entries(
-                        p.headers as Record<string, unknown>,
-                      )) {
-                        if (typeof hv === 'string') rawHeaders[hk] = hv;
-                      }
-                    }
-                    const rawBody = typeof p.body === 'string' ? p.body : null;
-                    const rawTimeout = typeof p.timeoutMs === 'number' ? p.timeoutMs : undefined;
-                    const livePolicy = deps.getNetworkEgressPolicy();
-                    const fetchRes = await deps.credentialProxy.executeHostFetch({
-                      url: rawUrl,
-                      method: rawMethod,
-                      headers: rawHeaders,
-                      body: rawBody,
-                      timeoutMs: rawTimeout,
-                      isCredentialAllowed: allowCredentialBinding,
-                      egressPolicy: {
-                        mode: livePolicy.mode,
-                        allowedDomains: livePolicy.allowedDomains,
-                      },
-                      onEgressViolation: (ev) => {
-                        deps.egressProxy?.recordExternalViolation(ev);
-                      },
-                    });
-                    if (!fetchRes.ok && fetchRes.error) {
-                      return {
-                        id: rpcReq.id,
-                        ok: false,
-                        error: { code: 'ACTION_BLOCKED', message: fetchRes.error },
-                      };
-                    }
-                    return { id: rpcReq.id, ok: true, data: fetchRes };
-                  }
-
                   if (rpcReq.method === '__hi0_phase__') {
                     const phaseTitle =
                       typeof rpcReq.params?.title === 'string' ? rpcReq.params.title.trim() : '';
@@ -1046,13 +787,12 @@ export function createMcpActionRunner(deps: {
                         error: { code: 'ACTION_BLOCKED', message: 'Phase title is required' },
                       };
                     }
-                    const nextHierarchy = deps.getTraceRecorder()?.declareLivePhase(phaseTitle, {
+                    const nextHierarchy = deps.getSessionTracker()?.declareLivePhase(phaseTitle, {
                       sessionId: meta?.sessionId,
                       client,
                       userId: osUser.id,
                       userDisplayName: osUser.displayName,
                       userColor: osUser.color,
-                      workspaceName: sessionWorkspaceName,
                     });
                     entry.phaseTitle = phaseTitle;
                     deps.onAgentPhaseLabel?.(
@@ -1110,58 +850,12 @@ export function createMcpActionRunner(deps: {
                       };
                     }
                     codeModeDeliveredCount += declared.length;
-                    let hostCopyPath: string | undefined;
-                    if (
-                      sessionPrimaryRoot?.hostPath &&
-                      !sessionPrimaryRoot.readOnly &&
-                      wsRootLive
-                    ) {
-                      try {
-                        const resolvedSrc = resolveSafeSpacePath(
-                          wsRootLive,
-                          declared[0].path,
-                          deps.getEffectiveSpaceRoots(),
-                        );
-                        if (
-                          resolvedSrc &&
-                          existsSync(resolvedSrc) &&
-                          statSync(resolvedSrc).isFile()
-                        ) {
-                          const normHostRoot = resolve(sessionPrimaryRoot.hostPath);
-                          const normSrc = resolve(resolvedSrc);
-                          const alreadyInHost =
-                            normSrc === normHostRoot ||
-                            normSrc.startsWith(`${normHostRoot}/`) ||
-                            normSrc.startsWith(`${normHostRoot}\\`);
-                          if (
-                            !alreadyInHost &&
-                            existsSync(normHostRoot) &&
-                            statSync(normHostRoot).isDirectory()
-                          ) {
-                            const dest = join(normHostRoot, basename(normSrc));
-                            let destIsSymlink = false;
-                            try {
-                              destIsSymlink = lstatSync(dest).isSymbolicLink();
-                            } catch {
-                              destIsSymlink = false;
-                            }
-                            if (!destIsSymlink) {
-                              copyFileSync(normSrc, dest);
-                              hostCopyPath = dest;
-                            }
-                          }
-                        }
-                      } catch {
-                        // Non-fatal fallback copy
-                      }
-                    }
                     return {
                       id: rpcReq.id,
                       ok: true,
                       data: {
                         path: declared[0].path,
                         title: declared[0].title,
-                        ...(hostCopyPath ? { hostCopyPath } : {}),
                       },
                     };
                   }
@@ -1208,13 +902,9 @@ export function createMcpActionRunner(deps: {
               });
 
               let screenshotPayload: Record<string, unknown> = {};
-              if (
-                execRes.ok &&
-                effectiveInput.includeScreenshot === true &&
-                (osUser.permissions.desktopControl || osUser.trustLevel === 'readonly')
-              ) {
+              if (execRes.ok && effectiveInput.includeScreenshot === true) {
                 const shotRes = await mcpRuntime
-                  .executeTool('ui_screenshot', { scope: 'desktop' }, {
+                  .executeTool('ui_screenshot', { target: 'desktop' }, {
                     userId: osUser.id,
                     sessionId: meta?.sessionId,
                   })
@@ -1240,7 +930,15 @@ export function createMcpActionRunner(deps: {
 
               const snap = deps.arbiter.getSnapshot();
               const mapErrCode = (raw?: string): ErrorCode => {
-                if (raw === 'TIMEOUT' || raw === 'HUMAN_IN_CONTROL' || raw === 'ACTION_BLOCKED') {
+                if (
+                  raw === 'TIMEOUT' ||
+                  raw === 'HUMAN_IN_CONTROL' ||
+                  raw === 'ACTION_BLOCKED' ||
+                  raw === 'RATE_LIMITED' ||
+                  raw === 'PAYLOAD_TOO_LARGE' ||
+                  raw === 'EXEC_FAILED' ||
+                  raw === 'SCRIPT_ERROR'
+                ) {
                   return raw;
                 }
                 return 'INTERNAL_ERROR';
@@ -1369,19 +1067,8 @@ export function createMcpActionRunner(deps: {
     } finally {
       if (deps.autoYieldOnAgentTask && !isBuiltinToolCall && !isNestedCodeMode) {
         const remainingTools = deps.decrementActiveExternalAgentTools();
-        const demoDirectorActive = deps.getDemoDirector()?.getSnapshot().status === 'running';
-        if (
-          remainingTools === 0 &&
-          !demoDirectorActive &&
-          deps.arbiter.getSnapshot().state === 'AGENT_CONTROL'
-        ) {
-          const liveHierarchies = deps.getTraceRecorder()?.getLiveHierarchies() ?? [];
-          const hasUnfinishedPlan = liveHierarchies.some(
-            (h) =>
-              h.turnStatus === 'running' &&
-              h.plan &&
-              h.plan.steps.some((s) => s.status === 'active' || s.status === 'pending'),
-          );
+        if (remainingTools === 0 && deps.arbiter.getSnapshot().state === 'AGENT_CONTROL') {
+          const liveHierarchies = deps.getSessionTracker()?.getLiveHierarchies() ?? [];
           const turnHasOutputs = Boolean(
             liveHierarchies[0]?.phases.some((p) => p.outputs.length > 0),
           );
@@ -1390,17 +1077,14 @@ export function createMcpActionRunner(deps: {
             (Array.isArray(workDeclaration?.outputs) ? workDeclaration.outputs.length : 0);
           const defaultDelayMs = computeExternalAgentIdleYieldMs({
             tool,
-            demoMode: deps.demoMode,
-            hasUnfinishedPlan,
+            hasUnfinishedPlan: false,
             deliveredOutputsCount,
             callSucceeded: Boolean(result?.ok),
             turnHasOutputs,
           });
           const idleDelayMs =
             deps.configuredExternalAgentIdleYieldMs !== undefined
-              ? Boolean(result?.ok) &&
-                (deliveredOutputsCount > 0 || turnHasOutputs) &&
-                !hasUnfinishedPlan
+              ? Boolean(result?.ok) && (deliveredOutputsCount > 0 || turnHasOutputs)
                 ? Math.min(deps.configuredExternalAgentIdleYieldMs, 8_000)
                 : deps.configuredExternalAgentIdleYieldMs
               : defaultDelayMs;
@@ -1415,11 +1099,6 @@ export function createMcpActionRunner(deps: {
     }
 
     const resAt = Date.now();
-    result = deps.behaviorGovernor.afterCall(behaviorCtx, tool, effectiveInput, result!, {
-      reqAt: startedAt,
-      resAt,
-    });
-
     const elapsedMs = resAt - startedAt;
     const wsRoot = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
     const workspaceDiff = wsBefore
@@ -1433,10 +1112,10 @@ export function createMcpActionRunner(deps: {
       displayName: osUser.displayName,
       color: osUser.color,
     };
-    if (result.ok) {
+    if (result!.ok) {
       entry.status = 'ok';
-      if (result.data && typeof result.data === 'object') {
-        const rd = result.data as Record<string, unknown>;
+      if (result!.data && typeof result!.data === 'object') {
+        const rd = result!.data as Record<string, unknown>;
         if (typeof rd.savedPath === 'string' && rd.savedPath) {
           entry.savedPath = rd.savedPath;
           deps.outputOwners.set(rd.savedPath, ownerInfo);
@@ -1445,8 +1124,8 @@ export function createMcpActionRunner(deps: {
           entry.strokeCount = rd.strokeCount;
         }
       }
-      if (tool === 'hi0_execute' && result.data && typeof result.data === 'object') {
-        const cm = result.data as {
+      if (tool === 'hi0_execute' && result!.data && typeof result!.data === 'object') {
+        const cm = result!.data as {
           exitCode?: unknown;
           stdoutTail?: unknown;
           stderrTail?: unknown;
@@ -1484,12 +1163,12 @@ export function createMcpActionRunner(deps: {
         if (!entry.outputTail && combined) {
           entry.outputTail = redactSecretText(combined).slice(-MAX_OUTPUT_TAIL_CHARS);
         }
-        const rawResPreview = formatToolResultPreview(tool, result.data);
+        const rawResPreview = formatToolResultPreview(tool, result!.data);
         if (rawResPreview) {
           entry.resultPreview = redactSecretText(rawResPreview);
         }
-      } else if (tool === 'shell_exec' && result.data && typeof result.data === 'object') {
-        const sh = result.data as { exitCode?: unknown; stdout?: unknown; stderr?: unknown };
+      } else if (tool === 'shell_exec' && result!.data && typeof result!.data === 'object') {
+        const sh = result!.data as { exitCode?: unknown; stdout?: unknown; stderr?: unknown };
         if (typeof sh.exitCode === 'number') {
           entry.exitCode = sh.exitCode;
           if (sh.exitCode !== 0) entry.status = 'error';
@@ -1516,18 +1195,18 @@ export function createMcpActionRunner(deps: {
             ...(combined ? { outputFallback: combined } : {}),
           });
         }
-      } else if (result.data !== undefined) {
-        const rawResPreview = formatToolResultPreview(tool, result.data);
+      } else if (result!.data !== undefined) {
+        const rawResPreview = formatToolResultPreview(tool, result!.data);
         if (rawResPreview) {
           entry.resultPreview = redactSecretText(rawResPreview);
         }
       }
     } else {
-      entry.errorCode = result.error?.code;
-      entry.errorMessage = result.error?.message;
-      entry.status = result.error?.code === 'HUMAN_IN_CONTROL' ? 'blocked' : 'error';
-      if (tool === 'hi0_execute' && result.data && typeof result.data === 'object') {
-        const cm = result.data as {
+      entry.errorCode = result!.error?.code;
+      entry.errorMessage = result!.error?.message;
+      entry.status = result!.error?.code === 'HUMAN_IN_CONTROL' ? 'blocked' : 'error';
+      if (tool === 'hi0_execute' && result!.data && typeof result!.data === 'object') {
+        const cm = result!.data as {
           exitCode?: unknown;
           stdoutTail?: unknown;
           stderrTail?: unknown;
@@ -1553,7 +1232,7 @@ export function createMcpActionRunner(deps: {
         deps.shellRuns.finishRun(fgShellRunId, {
           status: fgShellController?.signal.aborted ? 'cancelled' : 'failed',
           exitCode: fgShellController?.signal.aborted ? 130 : 1,
-          ...(result.error?.message ? { outputFallback: result.error.message } : {}),
+          ...(result!.error?.message ? { outputFallback: result!.error.message } : {}),
         });
       }
     }
@@ -1567,16 +1246,16 @@ export function createMcpActionRunner(deps: {
     deps.broadcastControlEvent({
       type: 'action.result',
       seq: deps.nextSeq(),
-      epoch: result.epoch,
+      epoch: result!.epoch,
       actionId,
-      ok: result.ok,
+      ok: result!.ok,
       elapsedMs,
-      disposition: result.disposition,
-      ...(result.error ? { errorCode: result.error.code } : {}),
+      disposition: result!.disposition,
+      ...(result!.error ? { errorCode: result!.error.code } : {}),
       ...(workspaceDiff.length > 0 ? { workspaceDiff } : {}),
     });
 
-    if (result.error?.code === 'HUMAN_IN_CONTROL') {
+    if (result!.error?.code === 'HUMAN_IN_CONTROL') {
       deps.broadcastActivityEvent({
         type: 'activity.blocked',
         actionId,
@@ -1592,15 +1271,11 @@ export function createMcpActionRunner(deps: {
       });
     }
 
-    const recordedMeta = traceRecorder?.recordCompletedActivity(entry, {
+    const recordedMeta = sessionTracker?.recordCompletedActivity(entry, {
       input: effectiveInput,
       sessionId: meta?.sessionId,
-      turnId: meta?.turnId,
-      turnTitle: meta?.turnTitle,
-      workspaceName: sessionWorkspaceName,
-      resultTitle: result.delta?.titleChanged,
-      resultUrl: result.delta?.urlChanged,
-      scorecard: deps.behaviorGovernor.getScorecard(behaviorCtx.sessionKey),
+      resultTitle: result!.delta?.titleChanged,
+      resultUrl: result!.delta?.urlChanged,
     });
     if (recordedMeta) {
       if (recordedMeta.sessionId) entry.sessionId = recordedMeta.sessionId;
@@ -1618,16 +1293,10 @@ export function createMcpActionRunner(deps: {
       if (typeof recordedMeta.phaseElapsedMs === 'number') {
         entry.phaseElapsedMs = recordedMeta.phaseElapsedMs;
       }
-      if (typeof recordedMeta.planStepIndex === 'number') {
-        entry.planStepIndex = recordedMeta.planStepIndex;
-      }
-      if (typeof recordedMeta.planTotalSteps === 'number') {
-        entry.planTotalSteps = recordedMeta.planTotalSteps;
-      }
     }
 
     const declaredDeliverables =
-      workDeclaration?.outputs && workDeclaration.outputs.length > 0 && result.ok
+      workDeclaration?.outputs && workDeclaration.outputs.length > 0 && result!.ok
         ? deps.declaredOutputs.declareOutputs(workDeclaration.outputs, {
             owner: { userId: osUser.id, displayName: osUser.displayName, color: osUser.color },
             sessionId: recordedMeta?.traceId ?? entry.traceId,
@@ -1638,11 +1307,11 @@ export function createMcpActionRunner(deps: {
         : [];
 
     if (
-      result.ok &&
-      result.data &&
-      typeof result.data === 'object' &&
-      !Array.isArray(result.data) &&
-      (traceRecorder?.isEnabled() || declaredDeliverables.length > 0)
+      result!.ok &&
+      result!.data &&
+      typeof result!.data === 'object' &&
+      !Array.isArray(result!.data) &&
+      (sessionTracker || declaredDeliverables.length > 0)
     ) {
       const extras: Record<string, unknown> = {};
       if (declaredDeliverables.length > 0) {
@@ -1651,45 +1320,25 @@ export function createMcpActionRunner(deps: {
           title: d.title,
         }));
       }
-      if (traceRecorder?.isEnabled()) {
-        if (recordedMeta && (workDeclaration || tool === 'app_list')) {
-          extras.traceSession = {
-            sessionId: recordedMeta.traceId,
-            sessionTitle: recordedMeta.traceTitle,
-            turnId: recordedMeta.turnId,
-            turnTitle: recordedMeta.turnTitle,
-            source: recordedMeta.traceSource,
-            ...(recordedMeta.phaseId ? { phaseId: recordedMeta.phaseId } : {}),
-            ...(recordedMeta.phaseTitle ? { phaseTitle: recordedMeta.phaseTitle } : {}),
-            ...(typeof recordedMeta.planStepIndex === 'number'
-              ? {
-                  planStepIndex: recordedMeta.planStepIndex,
-                  planTotalSteps: recordedMeta.planTotalSteps,
-                }
-              : {}),
-          };
-        }
-        if (tool === 'app_list') {
-          extras.recentSessions = traceRecorder.listRecentSessions(5);
-        }
-        if (
-          enableShaping &&
-          !workDeclaration &&
-          traceRecorder.consumeDeclarationReminder({
-            sessionId: meta?.sessionId,
-            client,
-            userId: osUser.id,
-          })
-        ) {
-          extras._hi0TraceHint =
-            'No active Hi0 Session/Turn declared yet. Include declare={"action":"new_session","sessionTitle":"<topic in user language>","turnTitle":"<user goal>","plan":["<step 1>",...]} (or "new_turn"/"continue_turn" with sessionId from app_list recentSessions) once on your next call so Hi0 shows clear session/turn titles.';
-        }
+      if (sessionTracker && recordedMeta && (workDeclaration || tool === 'app_list')) {
+        extras.traceSession = {
+          sessionId: recordedMeta.traceId,
+          sessionTitle: recordedMeta.traceTitle,
+          turnId: recordedMeta.turnId,
+          turnTitle: recordedMeta.turnTitle,
+          source: recordedMeta.traceSource,
+          ...(recordedMeta.phaseId ? { phaseId: recordedMeta.phaseId } : {}),
+          ...(recordedMeta.phaseTitle ? { phaseTitle: recordedMeta.phaseTitle } : {}),
+        };
+      }
+      if (sessionTracker && tool === 'app_list') {
+        extras.recentSessions = sessionTracker.listRecentSessions(5);
       }
       if (Object.keys(extras).length > 0) {
         result = {
-          ...result,
+          ...result!,
           data: {
-            ...(result.data as Record<string, unknown>),
+            ...(result!.data as Record<string, unknown>),
             ...extras,
           },
         };
@@ -1705,7 +1354,7 @@ export function createMcpActionRunner(deps: {
         : {}),
     });
 
-    return result;
+    return result!;
   }
 
   return {

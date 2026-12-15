@@ -3,7 +3,7 @@
   "name": "hi0-computer",
   "display_name": "Hi0 Computer",
   "version": "0.3.0",
-  "description": "Isolated Linux desktop and interactive Deliverable Studios via Code Mode MCP and MCP Apps.",
+  "description": "Isolated Linux desktop with live viewing and Human Takeover via Code Mode MCP and MCP Apps.",
   "author": {
     "name": "Hi0",
     "url": "https://hi0.app"

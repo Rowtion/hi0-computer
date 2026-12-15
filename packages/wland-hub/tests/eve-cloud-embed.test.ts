@@ -63,30 +63,29 @@ test('DockerVmDriver localMode builds local python3/runuser Code Mode spawn spec
   assert.ok(spec.args.includes('print("ok")'));
 });
 
-test('OsUserManager resolves Vercel eve agent identity profile cleanly', () => {
+test('OsUserManager resolves custom agent token profile cleanly', () => {
   const baseDir = mkdtempSync(join(tmpdir(), 'hi0-eve-user-'));
   try {
     const users = new OsUserManager({
       storePath: join(baseDir, 'users.json'),
-      workspaceDir: join(baseDir, 'space'),
     });
     const eveUser = users.resolveOrCreate('eve', 'mcp-host');
     assert.equal(eveUser.id, 'eve');
-    assert.equal(eveUser.displayName, 'eve');
-    assert.equal(eveUser.color, '#0070f3');
+    assert.equal(eveUser.name, 'Eve');
+    assert.ok(eveUser.token.length >= 16);
+    users.close();
   } finally {
     rmSync(baseDir, { recursive: true, force: true });
   }
 });
 
-test('POST /api/control/idle settles AGENT_CONTROL back to unlocked idle and demoMode populates 4-tier liveHierarchies', async () => {
+test('POST /api/control/idle settles AGENT_CONTROL back to unlocked idle and retired /api/demo & /api/traces routes return 404', async () => {
   const baseDir = mkdtempSync(join(tmpdir(), 'hi0-idle-demo-'));
   const spaceDir = join(baseDir, 'space');
   const hub = await createHubServer({
     port: 0,
     baseDataDir: baseDir,
     workspaceDir: spaceDir,
-    demoMode: true,
     initialControlState: 'AGENT_CONTROL',
     initialControlLocked: false,
   });
@@ -107,110 +106,10 @@ test('POST /api/control/idle settles AGENT_CONTROL back to unlocked idle and dem
     assert.equal(idleBody.control.idleYielded, true);
 
     const pingRes = await fetch(`${hub.url}/api/demo/ping`, { method: 'POST', headers: authHeaders });
-    assert.equal(pingRes.status, 200);
-
-    // Calling MCP hi0_search in demoMode with raw SDK client name should still label trace as 'eve'
-    const initRes = await fetch(`${hub.url}/mcp?user=eve`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'initialize',
-        params: {
-          protocolVersion: '2025-11-25',
-          clientInfo: { name: 'ai-sdk-mcp-client' },
-          capabilities: {},
-        },
-      }),
-    });
-    assert.equal(initRes.status, 200);
-    const sid = initRes.headers.get('mcp-session-id') ?? '';
-
-    const searchRes = await fetch(`${hub.url}/mcp?user=eve`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'mcp-session-id': sid },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 2,
-        method: 'tools/call',
-        params: { name: 'hi0_search', arguments: { query: 'apps' } },
-      }),
-    });
-    assert.equal(searchRes.status, 200);
-
-    // Closing the Streamable HTTP MCP transport via DELETE /mcp must preserve the archived 4-tier hierarchy
-    const deleteRes = await fetch(`${hub.url}/mcp`, {
-      method: 'DELETE',
-      headers: { 'mcp-session-id': sid },
-    });
-    assert.equal(deleteRes.status, 204);
+    assert.equal(pingRes.status, 404);
 
     const liveRes = await fetch(`${hub.url}/api/traces/live`, { headers: authHeaders });
-    assert.equal(liveRes.status, 200);
-    const liveData = (await liveRes.json()) as {
-      hierarchies?: Array<{ userDisplayName?: string; traceTitle?: string; turnStatus?: string }>;
-    };
-    assert.ok(Array.isArray(liveData.hierarchies) && liveData.hierarchies.length > 0);
-    assert.equal(liveData.hierarchies[0]?.userDisplayName, 'eve');
-    assert.ok(!(liveData.hierarchies[0]?.traceTitle ?? '').includes('ai-sdk-mcp-client'));
-    assert.notEqual(liveData.hierarchies[0]?.turnStatus, 'running');
-
-    // Logical session header (x-hi0-session-id) unifies steps across multiple transient HTTP transports
-    const logicalId = 'wrun_test_unified_session';
-    const initA = await fetch(`${hub.url}/mcp?user=eve`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-hi0-session-id': logicalId },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 10,
-        method: 'initialize',
-        params: { protocolVersion: '2025-11-25', clientInfo: { name: 'ai-sdk-mcp-client' }, capabilities: {} },
-      }),
-    });
-    const sidA = initA.headers.get('mcp-session-id') ?? '';
-    await fetch(`${hub.url}/mcp?user=eve`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'mcp-session-id': sidA, 'x-hi0-session-id': logicalId },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 11,
-        method: 'tools/call',
-        params: { name: 'hi0_search', arguments: { query: 'apps' } },
-      }),
-    });
-    await fetch(`${hub.url}/mcp`, { method: 'DELETE', headers: { 'mcp-session-id': sidA } });
-
-    const initB = await fetch(`${hub.url}/mcp?user=eve`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-hi0-session-id': logicalId },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 12,
-        method: 'initialize',
-        params: { protocolVersion: '2025-11-25', clientInfo: { name: 'ai-sdk-mcp-client' }, capabilities: {} },
-      }),
-    });
-    const sidB = initB.headers.get('mcp-session-id') ?? '';
-    await fetch(`${hub.url}/mcp?user=eve`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'mcp-session-id': sidB, 'x-hi0-session-id': logicalId },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 13,
-        method: 'tools/call',
-        params: { name: 'hi0_search', arguments: { query: 'windows' } },
-      }),
-    });
-    await fetch(`${hub.url}/mcp`, { method: 'DELETE', headers: { 'mcp-session-id': sidB } });
-
-    const unifiedRes = await fetch(`${hub.url}/api/traces/live`, { headers: authHeaders });
-    const unifiedData = (await unifiedRes.json()) as {
-      hierarchies?: Array<{ sessionId?: string; stepCount?: number }>;
-    };
-    const eveUnified = (unifiedData.hierarchies ?? []).filter((h) => h.sessionId === logicalId);
-    assert.equal(eveUnified.length, 1);
-    assert.equal(eveUnified[0]?.stepCount, 2);
+    assert.equal(liveRes.status, 404);
 
     const layoutRes = await fetch(`${hub.url}/api/windows/layout`, { headers: authHeaders });
     assert.equal(layoutRes.status, 200);

@@ -1,13 +1,8 @@
 import type { ControlState } from '@hi0/protocol';
+import { buildMcpServerInstructions } from './code-mode-mcp.js';
 import { getDefaultGuestArch, type GuestArch } from './platform.js';
 import type { GuestAppInfo, RuntimeResources } from './vm-driver.js';
 import type { LinkedHostFolder } from './space-config.js';
-
-export const HI0_PURE_WAYLAND_POLICY_NOTE =
-  'Display policy: Hi0 runs 100% pure Wayland on Linux with XWayland intentionally disabled. Built-in minimal desktop apps are `foot` terminal and the Host GPU Browser (`app_launch` with `https://...` URL). Install any Wayland-native GUI app (GTK3/GTK4, Qt5/Qt6 Wayland — add `qt6-wayland`/`qtwayland5` if needed, Electron Ozone Wayland, Gecko) or CLI tool on demand via passwordless capability-locked `sudo apt-get update && sudo apt-get install -y <pkg>` or preinstalled `uv`; newly installed `.desktop` apps are auto-discovered and immediately launchable via `app_launch`. Do NOT install X11-only GUI apps (e.g. ONLYOFFICE Desktop, WeChat/DingTalk Linux native, Krita, VLC 3, JetBrains Swing, WPS, Bruno, RStudio, Xmind) — they will fail with WAYLAND_INCOMPATIBLE.';
-
-export const HI0_AGENT_PROACTIVE_GUIDE =
-  'What Hi0 unlocks: you now have a full, isolated, observable Linux desktop runtime (pure Wayland, no XWayland) with passwordless `sudo` (kernel capability-locked so network/egress firewall cannot be modified), preinstalled `uv`, `foot` terminal, and the Host GPU Browser (`app_launch("https://...")`), where the user can watch every action live and click Take Over anytime. Need any CLI or GUI app (e.g. `gimp`, `inkscape`, `libreoffice-calc`, `ffmpeg`, `pandoc`, VS Code `.deb`, or Python packages)? Install freely on demand via `sudo apt-get update && sudo apt-get install -y <pkg>` or `uv`; newly installed Wayland-native GUI apps are automatically discovered via `.desktop` files and immediately launchable via `app_launch`. First-connection tip: once you finish the user\'s initial request (or right after connecting), briefly connect Hi0\'s capabilities to whatever project or task the user is working on and suggest 2-3 concrete, tailored next workflows.';
 
 export interface McpResourceDescriptor {
   uri: string;
@@ -64,7 +59,6 @@ export interface McpSpaceContext {
   resources?: RuntimeResources | null;
   apps: GuestAppInfo[];
   userId?: string;
-  userHome?: string;
   spaceDir?: string;
   linkedFolders?: readonly LinkedHostFolder[];
 }
@@ -75,12 +69,12 @@ export const MCP_PROMPTS: readonly McpPromptDescriptor[] = [
   {
     name: 'hi0-computer-workflow',
     description:
-      'Core 4-tier Computer Use routing (Shell -> CDP -> AT-SPI -> Vision) and human handoff rules for Hi0.',
+      'Code Mode execution workflow (`hi0_search`, `hi0_execute` + `hi0.*`, `hi0_screenshot`, `human_takeover`) for Hi0 Computer.',
   },
   {
     name: 'hi0-data-analysis',
     description:
-      'Reproducible scientific data analysis, background shell execution, and publication-grade figure reporting in /workspace.',
+      'Reproducible data analysis and figure reporting in `/workspace` using `hi0_execute` + `hi0.deliver`.',
     arguments: [
       {
         name: 'goal',
@@ -92,7 +86,7 @@ export const MCP_PROMPTS: readonly McpPromptDescriptor[] = [
   {
     name: 'hi0-web-research',
     description:
-      'Multi-page browser semantic observation via CDP and cited Markdown synthesis saved to /workspace/out.',
+      'Multi-page browser semantic observation via `hi0_execute` (`hi0.app.launch` + `hi0.ui.observe`) and cited Markdown synthesis.',
     arguments: [
       {
         name: 'topic',
@@ -109,7 +103,7 @@ export function listMcpResources(_apps: readonly GuestAppInfo[] = []): McpResour
       uri: 'hi0://space/overview',
       name: 'Hi0 Live Overview',
       description:
-        'Live control state, epoch, container resources, workspace paths, and installed desktop/web applications.',
+        'Live control state, epoch, container resources, workspace paths, linked /projects folders, and installed desktop/web applications.',
       mimeType: 'application/json',
     },
   ];
@@ -138,10 +132,17 @@ export function readMcpResource(
       (ctx.controlState === 'HUMAN_TAKEOVER' && !locked);
     const controlNote =
       ctx.controlState === 'HUMAN_TAKEOVER' && !locked
-        ? 'Human is casually interacting with the desktop; shell_exec and workspace_files remain active while GUI input waits.'
+        ? 'Human is casually interacting with the desktop; background code and file operations in hi0_execute remain active while GUI input waits.'
         : ctx.controlState !== 'AGENT_CONTROL'
           ? 'Human holds exclusive control; wait for handback before mutating state.'
           : undefined;
+    const linkedFolders = (ctx.linkedFolders ?? []).map((f) => ({
+      id: f.id,
+      name: f.name,
+      hostPath: f.hostPath,
+      containerPath: `/projects/${f.mountName}`,
+      ...(f.readOnly ? { readOnly: true } : {}),
+    }));
     const payload = {
       controlState: ctx.controlState,
       epoch: ctx.epoch,
@@ -156,19 +157,23 @@ export function readMcpResource(
       vmRunning: ctx.vmRunning,
       waylandReady: ctx.waylandReady,
       resources: ctx.resources ?? null,
-      agentGuidance: HI0_AGENT_PROACTIVE_GUIDE,
+      instructions: buildMcpServerInstructions({
+        userId: ctx.userId,
+        cpuCores: ctx.resources?.cpuCores,
+        memoryTotalMb: ctx.resources?.memoryTotalMb,
+        memoryAvailableMb: ctx.resources?.memoryAvailableMb,
+        diskFreeGb: ctx.resources?.diskFreeGb,
+        linkedProjectPaths: linkedFolders.map((f) => f.containerPath),
+      }),
       environment: {
         shell: '/bin/bash',
         arch: `linux/${ctx.guestArch ?? getDefaultGuestArch()}`,
         display: {
           protocol: 'wayland',
           xwayland: false,
-          policy: HI0_PURE_WAYLAND_POLICY_NOTE,
         },
         sudo: 'nopasswd-cap-locked',
         uv: true,
-        packageInstaller:
-          'Install any Debian package via `sudo apt-get update && sudo apt-get install -y <pkg>` (passwordless, kernel capability-locked so network/egress firewall cannot be modified), Python tools/packages via preinstalled `uv`/`uvx`, or custom .deb/tarball apps via `hi0-app register`. Newly installed Wayland-native `.desktop` apps are auto-discovered for `app_launch` (avoid X11-only GUI apps).',
         persistentUserAppsDir: '/opt/hi0-apps/user',
         pythonUserBase: '/opt/hi0-apps/user/python',
         rLibsUser: '/opt/hi0-apps/user/R/library',
@@ -178,17 +183,9 @@ export function readMcpResource(
         ...(ctx.spaceDir ? { hostPath: ctx.spaceDir } : {}),
         outputs: '/workspace/out',
         downloads: '/workspace/downloads',
-        sharedGlobal: '/workspace/global',
-        linkedFolders: (ctx.linkedFolders ?? []).map((f) => ({
-          id: f.id,
-          name: f.name,
-          hostPath: f.hostPath,
-          containerPath: `/projects/${f.mountName}`,
-          ...(f.readOnly ? { readOnly: true } : {}),
-        })),
+        linkedFolders,
         linkHint:
-          'When working on an existing host project folder outside the main Space (e.g. ~/Projects/wgcna), call workspace_files with action="link_host_folder" and path="<hostDir>" to request one-click human approval instead of creating a duplicate folder.',
-        ...(ctx.userHome ? { userHome: ctx.userHome } : {}),
+          'When working on an existing host project folder outside the active Space, pass workspacePath to hi0_search/hi0_execute or call hi0.files.link_host_folder("<hostDir>") inside hi0_execute to mount it at /projects/<name> with one-click human approval.',
         ...(ctx.userId ? { userId: ctx.userId } : {}),
       },
       installedApps,
@@ -217,22 +214,20 @@ export function getMcpPrompt(
   switch (name) {
     case 'hi0-computer-workflow':
       return {
-        description: 'Hi0 Computer 4-tier Computer Use routing and non-blocking workflow patterns.',
+        description: 'Hi0 Computer Code Mode workflow and human handoff rules.',
         messages: [
           {
             role: 'user',
             content: {
               type: 'text',
               text: [
-                '# Hi0 Computer Workflow',
+                '# Hi0 Computer Code Mode Workflow',
                 '',
-                '1. **Prefer Shell & Files (`shell_exec`, `workspace_files`)** for code, data, and downloads — these keep running cleanly even during casual human desktop touches.',
-                '2. **Tiered GUI Routing**: Use `ui_observe` + `ui_act` (T1 CDP / T2 AT-SPI2) first; reserve `ui_pointer` and `ui_screenshot` for visual canvases or visual QA.',
-                '3. **Install Any CLI or Wayland GUI App on Demand**: Built-in apps are minimal (`foot` terminal + Host GPU Browser via `app_launch("https://...")`). Whenever a task calls for real tools (`gimp`, `inkscape`, `libreoffice-calc`, `ffmpeg`, `pandoc`, VS Code `.deb`, or Python packages), install freely via `shell_exec` (`sudo apt-get update && sudo apt-get install -y <pkg>`, `uv`, or `.deb`/tarball + `hi0-app register`) — `sudo` is passwordless and kernel capability-locked so the egress firewall stays enforced. Newly installed Wayland-native `.desktop` apps are automatically discovered and immediately launchable via `app_launch`.',
-                '4. **Background Jobs**: Pass `background: true` to `shell_exec` for builds, dev servers, or training runs longer than 30s.',
-                '5. **Human Handoff**: Call `human_takeover` cleanly whenever login, 2FA, CAPTCHA, or payment appears.',
-                '6. **Pure Wayland Policy (No XWayland)**: Hi0 runs 100% pure Wayland on Linux with XWayland intentionally disabled. Prefer Host GPU Browser tabs (`app_launch("https://...")`), Wayland-native toolkits (GTK3/4, Qt5/6 Wayland — install `qt6-wayland`/`qtwayland5` if a Qt app needs the Wayland plugin, Electron Ozone Wayland, Gecko), or headless CLI. Do NOT install X11-only desktop clients (e.g. ONLYOFFICE Desktop, WeChat/DingTalk Linux native, Krita, VLC 3, JetBrains Swing, WPS, Bruno, RStudio, Xmind); if an app fails with `WAYLAND_INCOMPATIBLE`, explain why and switch to its web version in Host GPU Browser, a Wayland-native alternative, or headless CLI.',
-                '7. **Zero-Custody Passwords**: Hi0 never stores, captures, or custodies passwords or keys. Whenever login, 2FA, QR sign-in, or secret entry is needed, call `human_takeover` so the user enters credentials directly.',
+                '1. **Start with `hi0_search`**: Call `hi0_search(query=...)` once to inspect open windows, installed apps, linked `/projects/<name>` folders, and code recipes.',
+                '2. **Execute Multi-Step Work in ONE `hi0_execute` Script**: Write Python or JavaScript directly inside `/workspace` (or `/projects/<name>`) using the pre-imported `hi0` SDK (`hi0.app.*`, `hi0.ui.*`, `hi0.files.*`, `hi0.phase`, `hi0.deliver`, `hi0.result`). Prefer Python/shell file generation and `hi0.ui.snapshot()` / `hi0.ui.observe()` + `hi0.ui.click()` / `hi0.ui.fill()` over blind coordinate clicks.',
+                '3. **Install CLI Tools & Wayland-Native GUI Apps on Demand**: Built-ins are `foot` terminal and Host GPU Browser (`hi0.app.launch("https://...")`). Install packages freely inside `hi0_execute` via passwordless cap-locked `sudo apt-get update && sudo apt-get install -y <pkg>` or `uv`. Pure Wayland (no XWayland) — avoid X11-only desktop apps (they fail with `WAYLAND_INCOMPATIBLE`).',
+                '4. **Deliver & Verify**: Save final deliverables under `/workspace/out` (via `hi0.out_path(...)`), publish ONLY user-facing outputs with `hi0.deliver(path, title)`, and set `includeScreenshot=true` on your final `hi0_execute` call (or call `hi0_screenshot`) for visual QA.',
+                '5. **Zero-Custody Human Handoff**: Call `human_takeover` cleanly whenever login, 2FA, CAPTCHA, payment, or confirmation is needed. Hi0 never stores or custodies passwords.',
               ].join('\n'),
             },
           },
@@ -248,13 +243,12 @@ export function getMcpPrompt(
             content: {
               type: 'text',
               text: [
-                '# Data Analysis & Reporting in Hi0',
+                '# Data Analysis & Reporting in Hi0 (Code Mode)',
                 ...(goal ? ['', `Target objective: ${goal}`] : []),
                 '',
-                '1. Inspect available inputs and Python libraries with `workspace_files` and `shell_exec`.',
-                '2. Execute scripts inside `/workspace`; for jobs > 30s use `shell_exec({ command, background: true })` and poll status/logs.',
-                '3. Save reproducible scripts, 300 DPI PNG/SVG figures, and a concise HTML/Markdown report under `/workspace/out/`.',
-                '4. Visually inspect the rendered report via `app_launch({ app: "/workspace/out/report.html" })` + `ui_screenshot`.',
+                '1. Call `hi0_search(query="chart report")` to inspect workspace files, linked `/projects/<name>` folders, and recipes.',
+                '2. Run a self-contained Python script via `hi0_execute`: inspect inputs, install any needed packages with `uv`, compute analysis, generate 300 DPI PNG/SVG figures and a concise HTML/Markdown report under `hi0.out_path(...)` (`/workspace/out/`).',
+                '3. Call `hi0.deliver(report_path, "<Readable Report Title>")` for the final report and `hi0.app.launch("chromium", args=[f"file://{report_path}"], layout="maximize")` with `includeScreenshot=true` to visually inspect the rendered output.',
               ].join('\n'),
             },
           },
@@ -270,13 +264,13 @@ export function getMcpPrompt(
             content: {
               type: 'text',
               text: [
-                '# Web Research & Report Workflow in Hi0',
+                '# Web Research & Report Workflow in Hi0 (Code Mode)',
                 ...(topic ? ['', `Research topic: ${topic}`] : []),
                 '',
-                '1. Check session state via `hi0://space/overview` or `app_list()`.',
-                '2. Open target URLs with `app_launch({ app: "https://..." })` and inspect elements via `ui_observe({ query, includeOffscreen: false })`.',
-                '3. Trigger `human_takeover` if login, 2FA, or CAPTCHA blocks progress.',
-                '4. Write a clean cited summary to `/workspace/out/research-report.md` via `workspace_files`.',
+                '1. Call `hi0_search(query="browser")` (or read `hi0://space/overview`) to inspect live windows and recipes.',
+                '2. Inside `hi0_execute`, open target URLs with `hi0.app.launch("https://...", layout="maximize")`, wait briefly with `hi0.ui.wait(800)`, and extract structured links/content with `hi0.ui.snapshot()` or `hi0.ui.observe(app="chromium")` — filter inside the script instead of dumping raw trees.',
+                '3. Call `human_takeover` if login, 2FA, CAPTCHA, or payment blocks progress.',
+                '4. Write a clean cited Markdown summary to `hi0.out_path("research-report.md")` and publish it with `hi0.deliver(path, "<Topic Research Report>")`.',
               ].join('\n'),
             },
           },

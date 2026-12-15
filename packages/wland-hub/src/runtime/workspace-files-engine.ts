@@ -1,13 +1,9 @@
 import {
-  closeSync,
-  constants as fsConstants,
   existsSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readdirSync,
   statSync,
-  writeSync,
 } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import type { ErrorCode, ToolResponse } from '@hi0/protocol';
@@ -16,11 +12,6 @@ import {
   validateEditedFileSyntax,
   type FileEditOperation,
 } from '../file-edit.js';
-import {
-  mapHostPathToHarnessRoot,
-  resolveHarnessHostPath,
-  type HarnessRootEntry,
-} from '../hostfs-relay.js';
 import { isPathEqualOrInside, realpathCanonical, trimIncompleteUtf8Tail } from '../platform.js';
 import {
   resolveHostPathMapping,
@@ -65,7 +56,6 @@ function assertMountWritable(
   resolvedTarget: string,
   rawPath: string,
   linkedFolders: readonly LinkedHostFolder[],
-  harnessRoots: readonly HarnessRootEntry[],
 ): void {
   const canonTarget = canonicalizeForMountCompare(resolvedTarget);
   for (const folder of linkedFolders) {
@@ -80,63 +70,18 @@ function assertMountWritable(
       );
     }
   }
-  for (const root of harnessRoots) {
-    if (!root.readOnly) continue;
-    const canonRoot = canonicalizeForMountCompare(root.hostPath);
-    if (
-      isPathEqualOrInside(resolvedTarget, root.hostPath) ||
-      isPathEqualOrInside(canonTarget, canonRoot)
-    ) {
-      throw createActionBlockedError(
-        `Cannot modify read-only harness root "${root.name}" (${rawPath})`,
-      );
-    }
-  }
 }
 
 export function resolveSafeWorkspacePath(
   baseDir: string,
   relPath: string,
   linkedFolders: readonly LinkedHostFolder[] = [],
-  harnessRoots: readonly HarnessRootEntry[] = [],
   options?: { requireWritable?: boolean },
 ): string {
   const trimmed = relPath.trim();
-  const normalized = trimmed.replace(/\\/g, '/');
-  const canonicalHarnessRoots = harnessRoots.map((r) => ({
-    ...r,
-    hostPath: canonicalizeForMountCompare(r.hostPath),
-  }));
   let resolvedTarget: string;
 
-  if (normalized === '/host' || normalized.startsWith('/host/') || normalized.startsWith('host/')) {
-    const resolvedHost = resolveHarnessHostPath(normalized, canonicalHarnessRoots);
-    if (!resolvedHost) {
-      throw new Error(`Dynamic harness root not found for path: ${trimmed}`);
-    }
-    resolvedTarget = resolvedHost;
-  } else if (
-    canonicalHarnessRoots.length > 0 &&
-    !normalized.startsWith('/workspace') &&
-    !normalized.startsWith('/projects') &&
-    (trimmed.startsWith('~/') || trimmed.startsWith('/') || /^[A-Za-z]:[\\/]/.test(trimmed))
-  ) {
-    const harnessHit = mapHostPathToHarnessRoot(trimmed, canonicalHarnessRoots);
-    if (harnessHit) {
-      resolvedTarget = harnessHit.hostPath;
-    } else if (trimmed.startsWith('~/') || /^\/(Users|home|Volumes|private|tmp)\//.test(trimmed)) {
-      const mapped = resolveHostPathMapping(trimmed, baseDir, linkedFolders);
-      if (mapped.linked && mapped.containerPath) {
-        resolvedTarget = resolveSafeSpacePath(baseDir, mapped.containerPath, linkedFolders);
-      } else {
-        throw new Error(
-          `Host folder is not shared with Hi0 yet (${trimmed}). Call workspace_files with action="link_host_folder" and path="${trimmed}" to request user approval.`,
-        );
-      }
-    } else {
-      resolvedTarget = resolveSafeSpacePath(baseDir, relPath, linkedFolders);
-    }
-  } else if (trimmed.startsWith('~/') || /^\/(Users|home|Volumes|private|tmp)\//.test(trimmed)) {
+  if (trimmed.startsWith('~/') || /^\/(Users|home|Volumes|private|tmp)\//.test(trimmed)) {
     const mapped = resolveHostPathMapping(trimmed, baseDir, linkedFolders);
     if (mapped.linked && mapped.containerPath) {
       resolvedTarget = resolveSafeSpacePath(baseDir, mapped.containerPath, linkedFolders);
@@ -150,122 +95,15 @@ export function resolveSafeWorkspacePath(
   }
 
   if (options?.requireWritable) {
-    assertMountWritable(resolvedTarget, trimmed || relPath, linkedFolders, harnessRoots);
+    assertMountWritable(resolvedTarget, trimmed || relPath, linkedFolders);
   }
   return resolvedTarget;
-}
-
-function lstatOrNull(targetPath: string) {
-  try {
-    return lstatSync(targetPath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
-    throw err;
-  }
-}
-
-/**
- * Create/verify intermediate directory segments under `rootDir` while refusing any symlink component.
- */
-export function ensureSubdirNoSymlink(rootDir: string, relDirSegments: readonly string[]): string {
-  const root = resolve(rootDir);
-  const rootStat = lstatOrNull(root);
-  if (rootStat) {
-    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-      throw new Error(`ELOOP: Workspace root is a symlink or non-directory: ${root}`);
-    }
-  } else {
-    mkdirSync(root, { recursive: true });
-  }
-
-  let cur = root;
-  for (const seg of relDirSegments) {
-    if (!seg || seg === '.' || seg === '..' || seg.includes('/') || seg.includes('\\')) {
-      throw new Error(`Invalid workspace subpath segment: ${seg}`);
-    }
-    cur = join(cur, seg);
-    const st = lstatOrNull(cur);
-    if (st) {
-      if (st.isSymbolicLink() || !st.isDirectory()) {
-        throw new Error(`ELOOP: Refusing symlink or non-directory in workspace subpath: ${cur}`);
-      }
-    } else {
-      mkdirSync(cur, { mode: 0o755 });
-      const created = lstatOrNull(cur);
-      if (!created || created.isSymbolicLink() || !created.isDirectory()) {
-        throw new Error(`ELOOP: Workspace directory check failed after mkdir: ${cur}`);
-      }
-    }
-  }
-  return cur;
-}
-
-/**
- * Open a file inside `rootDir` (`relSegments`) for truncated write while verifying every ancestor
- * directory and the target file itself are NOT symbolic links (`lstatSync` + `O_NOFOLLOW`).
- */
-export function openWorkspaceSubpathForWriteNoSymlink(
-  rootDir: string,
-  relSegments: readonly string[],
-  options?: { exclusiveIfMissingOnly?: boolean },
-): { fd: number; filePath: string; alreadyExisted?: boolean } {
-  if (relSegments.length === 0) {
-    throw new Error('relSegments must not be empty');
-  }
-  const parentDir = ensureSubdirNoSymlink(rootDir, relSegments.slice(0, -1));
-  const leaf = relSegments[relSegments.length - 1];
-  if (!leaf || leaf === '.' || leaf === '..' || leaf.includes('/') || leaf.includes('\\')) {
-    throw new Error(`Invalid workspace filename: ${leaf}`);
-  }
-  const filePath = join(parentDir, leaf);
-  const st = lstatOrNull(filePath);
-  if (st) {
-    if (st.isSymbolicLink() || st.isDirectory()) {
-      throw new Error(`ELOOP: Refusing to write through symlink or directory: ${filePath}`);
-    }
-    if (options?.exclusiveIfMissingOnly) {
-      return { fd: -1, filePath, alreadyExisted: true };
-    }
-  }
-  const noFollowFlag = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
-  const exclFlag = options?.exclusiveIfMissingOnly ? fsConstants.O_EXCL : fsConstants.O_TRUNC;
-  const fd = openSync(
-    filePath,
-    fsConstants.O_WRONLY | fsConstants.O_CREAT | exclFlag | noFollowFlag,
-    0o644,
-  );
-  return { fd, filePath };
-}
-
-export function writeWorkspaceSubpathNoSymlink(
-  rootDir: string,
-  relSegments: readonly string[],
-  content: string | Buffer,
-  options?: { ifMissingOnly?: boolean },
-): string {
-  const opened = openWorkspaceSubpathForWriteNoSymlink(rootDir, relSegments, {
-    exclusiveIfMissingOnly: options?.ifMissingOnly,
-  });
-  if (opened.alreadyExisted || opened.fd < 0) {
-    return opened.filePath;
-  }
-  try {
-    const buf = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
-    let written = 0;
-    while (written < buf.length) {
-      written += writeSync(opened.fd, buf, written, buf.length - written);
-    }
-    return opened.filePath;
-  } finally {
-    closeSync(opened.fd);
-  }
 }
 
 export async function executeWorkspaceFilesTool(params: {
   wsRoot: string;
   input: Record<string, unknown>;
   linkedFolders: readonly LinkedHostFolder[];
-  harnessRoots: readonly HarnessRootEntry[];
   requestHostFolderLink?: (req: {
     hostPath: string;
     name?: string;
@@ -295,8 +133,7 @@ export async function executeWorkspaceFilesTool(params: {
     extra?: { hint?: string; details?: Record<string, unknown> },
   ) => ToolResponse<never>;
 }): Promise<ToolResponse<unknown>> {
-  const { wsRoot, input, linkedFolders, harnessRoots, requestHostFolderLink, makeOk, makeFail } =
-    params;
+  const { wsRoot, input, linkedFolders, requestHostFolderLink, makeOk, makeFail } = params;
   mkdirSync(wsRoot, { recursive: true });
   const action = typeof input.action === 'string' ? input.action : 'list';
   const rel = typeof input.path === 'string' ? input.path : '';
@@ -306,37 +143,10 @@ export async function executeWorkspaceFilesTool(params: {
       if (!rel.trim()) {
         return makeFail('ACTION_BLOCKED', 'path is required for workspace_files resolve_host_path');
       }
-      const harnessHit = mapHostPathToHarnessRoot(rel, harnessRoots);
-      if (harnessHit) {
-        return makeOk({
-          linked: true,
-          alreadyInSpace: false,
-          dynamicHarnessRoot: true,
-          hostPath: harnessHit.hostPath,
-          containerPath: harnessHit.containerPath,
-          mainSpaceHostPath: wsRoot,
-          harnessRoots: harnessRoots.map((r) => ({
-            name: r.name,
-            mountName: r.mountName,
-            hostPath: r.hostPath,
-            containerPath: r.containerPath,
-          })),
-        });
-      }
       const mapped = resolveHostPathMapping(rel, wsRoot, linkedFolders);
       return makeOk({
         ...mapped,
         mainSpaceHostPath: wsRoot,
-        ...(harnessRoots.length > 0
-          ? {
-              harnessRoots: harnessRoots.map((r) => ({
-                name: r.name,
-                mountName: r.mountName,
-                hostPath: r.hostPath,
-                containerPath: r.containerPath,
-              })),
-            }
-          : {}),
         linkedFolders: linkedFolders.map((f) => ({
           id: f.id,
           name: f.name,
@@ -349,19 +159,6 @@ export async function executeWorkspaceFilesTool(params: {
     if (action === 'link_host_folder') {
       if (!rel.trim()) {
         return makeFail('ACTION_BLOCKED', 'path is required for workspace_files link_host_folder');
-      }
-      const harnessHit = mapHostPathToHarnessRoot(rel, harnessRoots);
-      if (harnessHit) {
-        return makeOk({
-          linked: true,
-          alreadyInSpace: false,
-          alreadyLinked: true,
-          dynamicHarnessRoot: true,
-          reloaded: false,
-          hostPath: harnessHit.hostPath,
-          containerPath: harnessHit.containerPath,
-          spaceRelPath: '',
-        });
       }
       const mapped = resolveHostPathMapping(rel, wsRoot, linkedFolders);
       if (mapped.linked && mapped.containerPath) {
@@ -420,7 +217,7 @@ export async function executeWorkspaceFilesTool(params: {
 
     const requiresWriteOnTarget =
       action === 'write' || action === 'edit' || action === 'mkdir';
-    const target = resolveSafeWorkspacePath(wsRoot, rel, linkedFolders, harnessRoots, {
+    const target = resolveSafeWorkspacePath(wsRoot, rel, linkedFolders, {
       requireWritable: requiresWriteOnTarget,
     });
 
@@ -601,7 +398,7 @@ export async function executeWorkspaceFilesTool(params: {
       if (!existsSync(target)) {
         return makeFail('ACTION_BLOCKED', `Source path does not exist: ${rel}`);
       }
-      const destTarget = resolveSafeWorkspacePath(wsRoot, destRel, linkedFolders, harnessRoots, {
+      const destTarget = resolveSafeWorkspacePath(wsRoot, destRel, linkedFolders, {
         requireWritable: true,
       });
       safeCopyNoFollow(target, destTarget);

@@ -65,10 +65,8 @@ function makeSolidPng(width: number, height: number, r: number, g: number, b: nu
 }
 import { InputArbiter } from '../src/index.js';
 import {
-  createMcpAppLiveController,
   MCP_APP_EXTENSION_ID,
   MCP_APP_MIME_TYPE,
-  McpViewerGrantStore,
 } from '../src/mcp-app.js';
 import { createMcpRuntime } from '../src/mcp-runtime.js';
 import { createHubServer } from '../src/server.js';
@@ -110,7 +108,7 @@ test('P0-2a: InputArbiter blocks ui_screenshot, hi0_screenshot, and ui_observe d
   assert.equal(arbiter.guardMcpTool('hi0_screenshot'), null);
 });
 
-test('P0-2b & P0-2c: /api/mcp/call and /mcp gate hidden tools with auth + RBAC, block blank-header admin escalation, require viewerToken on hi0_app_frame, and enforce handback controller ownership', async () => {
+test('P0-2b & P0-2c: /api/mcp/call and /mcp block retired hidden polling tools & V1 primitives externally, block blank-header escalation, and enforce viewerToken control ownership', async () => {
   const wsDir = mkdtempSync(join(tmpdir(), 'hi0-sec-auth-'));
   mkdirSync(join(wsDir, 'out'), { recursive: true });
   const hub = await createHubServer({
@@ -121,7 +119,6 @@ test('P0-2b & P0-2c: /api/mcp/call and /mcp gate hidden tools with auth + RBAC, 
 
   try {
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
-    // Configure two agent users: collaborator ('agy-collab') and readonly ('ro-viewer')
     const collabRes = await fetch(`${hub.url}/api/users`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -151,73 +148,20 @@ test('P0-2b & P0-2c: /api/mcp/call and /mcp gate hidden tools with auth + RBAC, 
     assert.equal(anonWriteBody.ok, false);
     assert.equal(existsSync(join(wsDir, 'out', 'pwn.txt')), false);
 
-    // 2. Unauthenticated / revoked-token callers MUST be blocked BEFORE hidden tools & hi0_present_rpc
-    for (const hiddenTool of ['hi0_app_frame', 'hi0_app_control', 'hi0_app_input', 'hi0_present_rpc']) {
+    // 2. Unauthenticated / revoked-token callers MUST be blocked on retired hidden tools & V1 primitives
+    for (const hiddenTool of ['hi0_app_frame', 'hi0_app_control', 'hi0_app_input', 'hi0_present_rpc', 'shell_exec']) {
       const badTokRes = await fetch(`${hub.url}/api/mcp/call`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: 'Bearer hi0_u_000000000000000000000000',
         },
-        body: JSON.stringify({ tool: hiddenTool, input: { action: 'takeover', kind: 'health' } }),
+        body: JSON.stringify({ tool: hiddenTool, input: { action: 'takeover' } }),
       });
       assert.equal(badTokRes.status, 403, `Expected 403 for revoked token on ${hiddenTool}`);
     }
 
-    // 3. Readonly user MUST be blocked from invoking hidden tools on both /api/mcp/call and /mcp
-    const roHiddenHttp = await fetch(`${hub.url}/api/mcp/call`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${roJson.token}`,
-      },
-      body: JSON.stringify({ tool: 'hi0_app_frame', input: {} }),
-    });
-    assert.equal(roHiddenHttp.status, 403);
-
-    const roMcpInit = await fetch(`${hub.url}/mcp`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${roJson.token}`,
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'initialize',
-        params: {
-          protocolVersion: '2025-03-26',
-          clientInfo: { name: 'antigravity' },
-          capabilities: {
-            extensions: { [MCP_APP_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] } },
-          },
-        },
-      }),
-    });
-    assert.equal(roMcpInit.status, 200);
-    const roSid = roMcpInit.headers.get('mcp-session-id')!;
-
-    const roMcpHidden = await fetch(`${hub.url}/mcp`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${roJson.token}`,
-        'Mcp-Session-Id': roSid,
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 2,
-        method: 'tools/call',
-        params: { name: 'hi0_app_frame', arguments: {} },
-      }),
-    });
-    const roMcpHiddenBody = (await roMcpHidden.json()) as {
-      result?: { isError?: boolean };
-      error?: unknown;
-    };
-    assert.equal(Boolean(roMcpHiddenBody.error || roMcpHiddenBody.result?.isError), true);
-
-    // 4. Collaborator calling hi0_app_frame WITHOUT a pre-minted viewerToken MUST fail and MUST NOT mint a token
+    // 3. Even authenticated collaborators are blocked from retired hidden tools and raw V1 primitives externally
     const collabInit = await fetch(`${hub.url}/mcp`, {
       method: 'POST',
       headers: {
@@ -239,28 +183,28 @@ test('P0-2b & P0-2c: /api/mcp/call and /mcp gate hidden tools with auth + RBAC, 
     });
     const collabSid = collabInit.headers.get('mcp-session-id')!;
 
-    const unmintedFrameRes = await fetch(`${hub.url}/mcp`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${collabJson.token}`,
-        'Mcp-Session-Id': collabSid,
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 11,
-        method: 'tools/call',
-        params: { name: 'hi0_app_frame', arguments: {} },
-      }),
-    });
-    const unmintedFrameBody = (await unmintedFrameRes.json()) as {
-      result: { isError: boolean; content: Array<{ text: string }>; _meta?: Record<string, unknown> };
-    };
-    assert.equal(unmintedFrameBody.result.isError, true);
-    assert.match(unmintedFrameBody.result.content[0]?.text ?? '', /INVALID_VIEWER_TOKEN/);
-    assert.equal(unmintedFrameBody.result._meta?.['hi0/viewer'], undefined);
+    for (const blockedName of ['hi0_app_frame', 'hi0_app_control', 'hi0_app_input', 'shell_exec', 'workspace_files']) {
+      const blockedRes = await fetch(`${hub.url}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${collabJson.token}`,
+          'Mcp-Session-Id': collabSid,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 11,
+          method: 'tools/call',
+          params: { name: blockedName, arguments: {} },
+        }),
+      });
+      const blockedBody = (await blockedRes.json()) as {
+        result: { isError: boolean; content: Array<{ text: string }> };
+      };
+      assert.equal(blockedBody.result.isError, true, `Expected ${blockedName} rejected externally`);
+    }
 
-    // 5. Legitimate entrypoint launch mints viewerToken; with viewerToken, hi0_app_frame works in AGENT_CONTROL
+    // 4. Legitimate entrypoint launch mints viewerToken; readonly user gets canControl=false viewerToken
     const launchRes = await fetch(`${hub.url}/mcp`, {
       method: 'POST',
       headers: {
@@ -276,77 +220,57 @@ test('P0-2b & P0-2c: /api/mcp/call and /mcp gate hidden tools with auth + RBAC, 
       }),
     });
     const launchBody = (await launchRes.json()) as {
-      result: { _meta?: { 'hi0/viewer'?: { token: string } } };
+      result: { _meta?: { 'hi0/viewer'?: { token: string; canControl: boolean } } };
     };
     const viewerToken = launchBody.result._meta?.['hi0/viewer']?.token;
     assert.ok(viewerToken);
+    assert.equal(launchBody.result._meta?.['hi0/viewer']?.canControl, true);
 
-    const validFrameRes = await fetch(`${hub.url}/mcp`, {
+    const roInit = await fetch(`${hub.url}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${roJson.token}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 20,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          clientInfo: { name: 'antigravity' },
+          capabilities: {
+            extensions: { [MCP_APP_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] } },
+          },
+        },
+      }),
+    });
+    const roSid = roInit.headers.get('mcp-session-id')!;
+    const roLaunch = await fetch(`${hub.url}/mcp`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${collabJson.token}`,
-        'Mcp-Session-Id': collabSid,
+        Authorization: `Bearer ${roJson.token}`,
+        'Mcp-Session-Id': roSid,
       },
       body: JSON.stringify({
         jsonrpc: '2.0',
-        id: 13,
+        id: 21,
         method: 'tools/call',
-        params: { name: 'hi0_app_frame', arguments: { viewerToken } },
+        params: { name: 'hi0_execute', arguments: {} },
       }),
     });
-    const validFrameBody = (await validFrameRes.json()) as { result: { isError: boolean } };
-    assert.equal(validFrameBody.result.isError, false);
-
-    // 6. When local-console holds HUMAN_TAKEOVER, hi0_app_control(handback) from mcp-app viewer MUST NOT hijack handback!
-    const consoleTakeover = await fetch(`${hub.url}/api/control/takeover`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders },
-      body: JSON.stringify({ clientId: 'local-console', locked: true }),
-    });
-    assert.equal(consoleTakeover.status, 200);
-    assert.equal(hub.arbiter.getSnapshot().state, 'HUMAN_TAKEOVER');
-    assert.equal(hub.arbiter.getSnapshot().controllerClientId, 'local-console');
-
-    const hijackHandback = await fetch(`${hub.url}/mcp`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${collabJson.token}`,
-        'Mcp-Session-Id': collabSid,
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 14,
-        method: 'tools/call',
-        params: { name: 'hi0_app_control', arguments: { action: 'handback', viewerToken } },
-      }),
-    });
-    const hijackBody = (await hijackHandback.json()) as { result: { isError: boolean } };
-    assert.equal(hijackBody.result.isError, true);
-    assert.equal(hub.arbiter.getSnapshot().state, 'HUMAN_TAKEOVER');
-    assert.equal(hub.arbiter.getSnapshot().controllerClientId, 'local-console');
-
-    // And hi0_app_frame MUST NOT capture frames while local-console holds active HUMAN_TAKEOVER
-    const blockedFrame = await fetch(`${hub.url}/mcp`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${collabJson.token}`,
-        'Mcp-Session-Id': collabSid,
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 15,
-        method: 'tools/call',
-        params: { name: 'hi0_app_frame', arguments: { viewerToken } },
-      }),
-    });
-    const blockedFrameBody = (await blockedFrame.json()) as {
-      result: { isError: boolean; structuredContent?: { dataBase64?: string } };
+    const roLaunchBody = (await roLaunch.json()) as {
+      result: { _meta?: { 'hi0/viewer'?: { token: string; canControl: boolean } } };
     };
-    assert.equal(blockedFrameBody.result.isError, true);
-    assert.equal(blockedFrameBody.result.structuredContent?.dataBase64, undefined);
+    const roViewerToken = roLaunchBody.result._meta?.['hi0/viewer']?.token;
+    assert.ok(roViewerToken);
+    assert.equal(roLaunchBody.result._meta?.['hi0/viewer']?.canControl, false);
+
+    // Readonly viewerToken cannot invoke /api/control/takeover (403)
+    const roCtrl = await fetch(`${hub.url}/api/control/takeover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Hi0-Viewer-Token': roViewerToken },
+      body: JSON.stringify({ locked: true }),
+    });
+    assert.equal(roCtrl.status, 403);
   } finally {
     await hub.close();
     rmSync(wsDir, { recursive: true, force: true });
@@ -494,14 +418,11 @@ test('P0-4, P1-4 & P2-3: workspace_files readOnly enforcement, .hi0 & out/logs s
   const base = mkdtempSync(join(tmpdir(), 'hi0-fs-sec-'));
   const wsDir = join(base, 'space');
   const roLinkedDir = join(base, 'ro-linked');
-  const roHarnessDir = join(base, 'ro-harness');
   const outsideDir = join(base, 'outside-secret');
   mkdirSync(join(wsDir, 'out'), { recursive: true });
   mkdirSync(roLinkedDir, { recursive: true });
-  mkdirSync(roHarnessDir, { recursive: true });
   mkdirSync(outsideDir, { recursive: true });
   writeFileSync(join(roLinkedDir, 'readme.md'), '# Read Only Linked', 'utf8');
-  writeFileSync(join(roHarnessDir, 'doc.md'), '# Read Only Harness', 'utf8');
   writeFileSync(join(wsDir, 'out', 'src.txt'), 'copy-me', 'utf8');
   writeFileSync(join(wsDir, 'out', 'utf8.txt'), '你好世界Hello', 'utf8'); // '你'=3B, '好'=3B, '世'=3B, '界'=3B
   const outsideVictim = join(outsideDir, 'victim.json');
@@ -563,16 +484,6 @@ test('P0-4, P1-4 & P2-3: workspace_files readOnly enforcement, .hi0 & out/logs s
         mountName: 'ro-docs',
         readOnly: true,
         addedAt: new Date().toISOString(),
-      },
-    ],
-    getHarnessRoots: () => [
-      {
-        hostPath: roHarnessDir,
-        containerPath: '/host/ro-repo',
-        mountName: 'ro-repo',
-        name: 'ro-repo',
-        source: 'mcp_roots',
-        readOnly: true,
       },
     ],
     vm: {
@@ -651,7 +562,7 @@ test('P0-4, P1-4 & P2-3: workspace_files readOnly enforcement, .hi0 & out/logs s
     await new Promise((r) => setTimeout(r, 60));
     assert.equal(existsSync(join(outsideDir, 'job-1.log')), false);
 
-    // 3. Read-only linkedFolders and harnessRoots reject write, edit, mkdir, and copy destPath
+    // 3. Read-only linkedFolders reject write, edit, mkdir, and copy destPath
     const roWrite1 = await runtime.executeTool('workspace_files', {
       action: 'write',
       path: '/projects/ro-docs/hack.txt',
@@ -671,7 +582,7 @@ test('P0-4, P1-4 & P2-3: workspace_files readOnly enforcement, .hi0 & out/logs s
 
     const roMkdir1 = await runtime.executeTool('workspace_files', {
       action: 'mkdir',
-      path: '/host/ro-repo/new-dir',
+      path: '/projects/ro-docs/new-dir',
     });
     assert.equal(roMkdir1.ok, false);
     assert.equal(roMkdir1.error?.code, 'ACTION_BLOCKED');
@@ -684,18 +595,10 @@ test('P0-4, P1-4 & P2-3: workspace_files readOnly enforcement, .hi0 & out/logs s
     assert.equal(roCopy1.ok, false);
     assert.equal(roCopy1.error?.code, 'ACTION_BLOCKED');
 
-    const roCopy2 = await runtime.executeTool('workspace_files', {
-      action: 'copy',
-      path: '/workspace/out/src.txt',
-      destPath: '/host/ro-repo/copied.txt',
-    });
-    assert.equal(roCopy2.ok, false);
-    assert.equal(roCopy2.error?.code, 'ACTION_BLOCKED');
-
-    // Reading from read-only mounts still works!
+    // Reading from read-only /projects mount still works!
     const roRead = await runtime.executeTool('workspace_files', {
       action: 'read',
-      path: '/host/ro-repo/doc.md',
+      path: '/projects/ro-docs/readme.md',
     });
     assert.equal(roRead.ok, true);
 
@@ -726,7 +629,7 @@ test('P0-4, P1-4 & P2-3: workspace_files readOnly enforcement, .hi0 & out/logs s
   }
 });
 
-test('P1-1, P1-2, P2-2 & P2-5: mcp-app 3s vm.status cache, HTTP 206 Range on /api/space/file & preview, DisplayMux 32MiB cap, HI0_MCP_STDIO_PATH, and retired routes 404', async () => {
+test('P1-1, P1-2, P2-2 & P2-5: HTTP 206 Range on /api/space/file, retired same-origin /api/space/preview/* (410), DisplayMux 32MiB cap, HI0_MCP_STDIO_PATH, and retired routes 404', async () => {
   const wsDir = mkdtempSync(join(tmpdir(), 'hi0-perf-routes-'));
   mkdirSync(join(wsDir, 'out'), { recursive: true });
   const mediaBytes = Buffer.from('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'ascii'); // 36 bytes
@@ -747,75 +650,34 @@ test('P1-1, P1-2, P2-2 & P2-5: mcp-app 3s vm.status cache, HTTP 206 Range on /ap
     else process.env.HI0_STDIO_SCRIPT_PATH = prevStdioScript;
   }
 
-  // 2. mcp-app 3,000 ms vm.status() cache + invalidation on control state transition
-  let statusCalls = 0;
-  const appArbiter = new InputArbiter();
-  const grantStore = new McpViewerGrantStore();
-  const liveCtrl = createMcpAppLiveController({
-    arbiter: appArbiter,
-    grantStore,
-    vm: {
-      status: async () => {
-        statusCalls += 1;
-        return {
-          runtime: 'apple-container',
-          vmName: 'hi0-test',
-          image: 'hi0-runtime:v1',
-          vmRunning: true,
-          waylandReady: true,
-          workspaceDir: wsDir,
-          apps: [],
-        };
-      },
-    },
-    getHttpOrigin: () => 'http://127.0.0.1:17700',
-    getActivePhase: () => null,
-    performHumanTakeover: (cid) => {
-      appArbiter.takeover(cid, { locked: true });
-    },
-    performHumanHandback: async (cid) => {
-      appArbiter.handback(cid);
-      return { clipboardCleared: true };
-    },
-  });
-  await liveCtrl.buildStateSnapshot();
-  await liveCtrl.buildStateSnapshot();
-  await liveCtrl.buildStateSnapshot();
-  assert.equal(statusCalls, 1, 'Expected vm.status() to be cached across rapid 30Hz ticks');
-  appArbiter.takeover('mcp-app:u1', { locked: true });
-  await liveCtrl.buildStateSnapshot();
-  assert.equal(statusCalls, 2, 'Control state change must invalidate cached vm.status()');
-  liveCtrl.closeAll();
-
-  // 3. HTTP 206 Partial Content Range + retired routes 404 on Hub
+  // 2. HTTP 206 Partial Content Range on /api/space/file + 410 Gone on retired same-origin /api/space/preview/* + retired routes 404
   const hub = await createHubServer({
     port: 0,
     workspaceDir: wsDir,
   });
   try {
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
-    for (const endpoint of [
-      `${hub.url}/api/space/file?path=out/clip.mp4`,
-      `${hub.url}/api/space/preview/out/clip.mp4`,
-    ]) {
-      const fullRes = await fetch(endpoint, { headers: authHeaders });
-      assert.equal(fullRes.status, 200);
-      assert.equal(fullRes.headers.get('accept-ranges'), 'bytes');
+    const endpoint = `${hub.url}/api/space/file?path=out/clip.mp4`;
+    const fullRes = await fetch(endpoint, { headers: authHeaders });
+    assert.equal(fullRes.status, 200);
+    assert.equal(fullRes.headers.get('accept-ranges'), 'bytes');
 
-      const rangeRes = await fetch(endpoint, {
-        headers: { Range: 'bytes=10-19', ...authHeaders },
-      });
-      assert.equal(rangeRes.status, 206);
-      assert.equal(rangeRes.headers.get('accept-ranges'), 'bytes');
-      assert.equal(rangeRes.headers.get('content-range'), 'bytes 10-19/36');
-      assert.equal(rangeRes.headers.get('content-length'), '10');
-      assert.equal(Buffer.from(await rangeRes.arrayBuffer()).toString('ascii'), 'ABCDEFGHIJ');
+    const rangeRes = await fetch(endpoint, {
+      headers: { Range: 'bytes=10-19', ...authHeaders },
+    });
+    assert.equal(rangeRes.status, 206);
+    assert.equal(rangeRes.headers.get('accept-ranges'), 'bytes');
+    assert.equal(rangeRes.headers.get('content-range'), 'bytes 10-19/36');
+    assert.equal(rangeRes.headers.get('content-length'), '10');
+    assert.equal(Buffer.from(await rangeRes.arrayBuffer()).toString('ascii'), 'ABCDEFGHIJ');
 
-      const badRangeRes = await fetch(endpoint, {
-        headers: { Range: 'bytes=100-120', ...authHeaders },
-      });
-      assert.equal(badRangeRes.status, 416);
-    }
+    const badRangeRes = await fetch(endpoint, {
+      headers: { Range: 'bytes=100-120', ...authHeaders },
+    });
+    assert.equal(badRangeRes.status, 416);
+
+    const retiredPreview = await fetch(`${hub.url}/api/space/preview/out/clip.mp4`, { headers: authHeaders });
+    assert.equal(retiredPreview.status, 410);
 
     // Live GET /api/space/text still works
     const liveText = await fetch(`${hub.url}/api/space/text?path=out/note.txt`, { headers: authHeaders });
@@ -1026,25 +888,21 @@ test('P0-6, P0-8 & P1-1: casual takeover privacy fence under autoYieldOnAgentTas
     assert.equal(hub.arbiter.getSnapshot().locked, false);
     assert.equal(Boolean(hub.arbiter.getSnapshot().idleYielded), false);
 
-    const blockedObs = (await (
-      await fetch(`${hub.url}/api/mcp/call`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ tool: 'ui_observe', input: {} }),
-      })
-    ).json()) as { ok: boolean; error?: { code?: string } };
+    const blockedObs = (await hub.runMcpTool(
+      'ui_observe',
+      {},
+      { trustedInternalAdmin: true },
+    )) as { ok: boolean; error?: { code?: string } };
     assert.equal(blockedObs.ok, false);
     assert.equal(blockedObs.error?.code, 'HUMAN_IN_CONTROL');
     assert.equal(hub.arbiter.getSnapshot().state, 'HUMAN_TAKEOVER');
 
     // Non-visual background tool still works during casual takeover
-    const bgRes = (await (
-      await fetch(`${hub.url}/api/mcp/call`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ tool: 'app_list', input: {} }),
-      })
-    ).json()) as { ok: boolean };
+    const bgRes = (await hub.runMcpTool(
+      'app_list',
+      {},
+      { trustedInternalAdmin: true },
+    )) as { ok: boolean };
     assert.equal(bgRes.ok, true);
     assert.equal(hub.arbiter.getSnapshot().state, 'HUMAN_TAKEOVER');
 
@@ -1097,11 +955,11 @@ test('P0-6, P0-8 & P1-1: casual takeover privacy fence under autoYieldOnAgentTas
     assert.ok(clipboardWipes >= 2);
 
     // 5. P0-6d: REST POST /api/control/pause resolves waiting external human_takeover waiters!
-    // First reclaim AGENT_CONTROL from idleYielded via app_list
+    // First reclaim AGENT_CONTROL from idleYielded via hi0_search
     await fetch(`${hub.url}/api/mcp/call`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
-      body: JSON.stringify({ tool: 'app_list', input: {} }),
+      body: JSON.stringify({ tool: 'hi0_search', input: {} }),
     });
     assert.equal(hub.arbiter.getSnapshot().state, 'AGENT_CONTROL');
 
@@ -1110,7 +968,7 @@ test('P0-6, P0-8 & P1-1: casual takeover privacy fence under autoYieldOnAgentTas
       headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         tool: 'human_takeover',
-        input: { reason: 'Login test', waitForHandback: true, timeoutSec: 30 },
+        input: { reason: 'Login test', waitForHandback: true, timeoutSeconds: 30 },
       }),
     });
     // Wait until hub enters AWAITING_HUMAN

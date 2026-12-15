@@ -474,18 +474,16 @@ test('Seam 2: activeSurface is exposed on GET /api/browser/status and broadcast 
     };
     assert.equal(st1.activeSurface, 'host-browser');
 
-    // 3. Launching a Wayland app (via MCP app_launch -> markWaylandActive) immediately broadcasts activeSurface: 'wayland'
+    // 3. Launching a Wayland app (via internal app_launch -> markWaylandActive) immediately broadcasts activeSurface: 'wayland'
     const waylandStateP = waitForJsonWsMessage(
       ws,
       (m) => m.type === 'state' && m.activeSurface === 'wayland',
     );
-    const launchLo = (await (
-      await fetch(`${hub.url}/api/mcp/call`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ tool: 'app_launch', input: { app: 'libreoffice' } }),
-      })
-    ).json()) as { ok: boolean };
+    const launchLo = (await hub.runMcpTool(
+      'app_launch',
+      { app: 'libreoffice' },
+      { trustedInternalAdmin: true },
+    )) as { ok: boolean };
     assert.equal(launchLo.ok, true);
     assert.deepEqual(vmLaunches, ['libreoffice']);
 
@@ -1114,17 +1112,12 @@ test('Seam 3 (real Chrome E2E): app_launch opens Space HTML preview in Host GPU 
 
   try {
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
-    // 1. Launch /workspace/out/index.html via MCP app_launch -> opens in real Host GPU Browser on dedicated preview origin!
-    const launchRes = (await (
-      await fetch(`${hub.url}/api/mcp/call`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({
-          tool: 'app_launch',
-          input: { app: 'chromium', args: ['file:///workspace/out/index.html'] },
-        }),
-      })
-    ).json()) as { ok: boolean; data?: { backend?: string; openedUrl?: string; targetId?: string } };
+    // 1. Launch /workspace/out/index.html via internal app_launch -> opens in real Host GPU Browser on dedicated preview origin!
+    const launchRes = (await hub.runMcpTool(
+      'app_launch',
+      { app: 'chromium', args: ['file:///workspace/out/index.html'] },
+      { trustedInternalAdmin: true },
+    )) as { ok: boolean; data?: { backend?: string; openedUrl?: string; targetId?: string } };
     assert.equal(launchRes.ok, true);
     assert.equal(launchRes.data?.backend, 'host-cdp');
     assert.equal(containerLaunches.length, 0);
@@ -1136,13 +1129,11 @@ test('Seam 3 (real Chrome E2E): app_launch opens Space HTML preview in Host GPU 
     const deadline = Date.now() + 8_000;
     let renderedText = '';
     while (Date.now() < deadline) {
-      const obs = (await (
-        await fetch(`${hub.url}/api/mcp/call`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...authHeaders },
-          body: JSON.stringify({ tool: 'ui_observe', input: { app: 'chromium' } }),
-        })
-      ).json()) as {
+      const obs = (await hub.runMcpTool(
+        'ui_observe',
+        { app: 'chromium' },
+        { trustedInternalAdmin: true },
+      )) as {
         ok: boolean;
         data?: { title?: string; textSample?: string; nodes?: Array<{ name?: string }> };
       };
@@ -1171,16 +1162,11 @@ test('Seam 3 (real Chrome E2E): app_launch opens Space HTML preview in Host GPU 
     );
 
     // 3. MCP app_window(navigate) to another valid Space HTML file works seamlessly
-    const navPage2 = (await (
-      await fetch(`${hub.url}/api/mcp/call`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({
-          tool: 'app_window',
-          input: { action: 'navigate', url: 'file:///workspace/out/page2.html' },
-        }),
-      })
-    ).json()) as { ok: boolean; data?: { title?: string; url?: string } };
+    const navPage2 = (await hub.runMcpTool(
+      'app_window',
+      { action: 'navigate', url: 'file:///workspace/out/page2.html' },
+      { trustedInternalAdmin: true },
+    )) as { ok: boolean; data?: { title?: string; url?: string } };
     assert.equal(navPage2.ok, true);
     assert.ok(navPage2.data?.url?.includes(`${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out/page2.html`));
 
@@ -1203,16 +1189,11 @@ test('Seam 3 (real Chrome E2E): app_launch opens Space HTML preview in Host GPU 
       `http://127.0.0.1:${secretPort}/secret`,
       `http://localhost:${hub.previewPort}${SPACE_PREVIEW_ROUTE_PREFIX}${token}/out/index.html`,
     ]) {
-      const navRes = (await (
-        await fetch(`${hub.url}/api/mcp/call`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...authHeaders },
-          body: JSON.stringify({
-            tool: 'app_window',
-            input: { action: 'navigate', url: badNavUrl },
-          }),
-        })
-      ).json()) as { ok: boolean; error?: { code?: string } };
+      const navRes = (await hub.runMcpTool(
+        'app_window',
+        { action: 'navigate', url: badNavUrl },
+        { trustedInternalAdmin: true },
+      )) as { ok: boolean; error?: { code?: string } };
       assert.equal(navRes.ok, false, `Expected app_window(navigate) blocked for ${badNavUrl}`);
       assert.equal(navRes.error?.code, 'ACTION_BLOCKED');
     }

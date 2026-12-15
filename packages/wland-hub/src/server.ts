@@ -1,9 +1,9 @@
 import { execFile, spawn } from 'node:child_process';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { cpus as osCpus, homedir as osHomedir, tmpdir as osTmpdir, totalmem as osTotalmem } from 'node:os';
-import { dirname, extname, join, normalize, resolve } from 'node:path';
+import { dirname, extname, join, normalize, relative, resolve } from 'node:path';
 import { pipeline } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -14,6 +14,7 @@ import {
 } from '@hi0/protocol';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
+  ActivitySessionTracker,
   resolveWorkspaceOpenTarget,
   type ActivityEntry,
   type ActivityStreamEvent,
@@ -31,9 +32,7 @@ import {
   createControlCoordinator,
   type ExternalAgentIdleYieldContext,
 } from './control-coordinator.js';
-import { CredentialSubstitutionProxy } from './credential-proxy.js';
 import { DeclaredOutputsStore } from './declared-outputs.js';
-import { DemoDirector, isDemoScenarioId } from './demo-director.js';
 import {
   DevPortProxyManager,
   parsePortlessHost,
@@ -41,15 +40,17 @@ import {
 } from './dev-port-proxy.js';
 import { DisplayMux } from './display-mux.js';
 import {
-  HostDockerRelayManager,
-  resolveDockerRelayConfigPath,
-} from './docker-relay.js';
-import { HostEgressProxy, matchesAllowedDomain, type DnsLookupFn } from './egress-proxy.js';
+  detectContainerHostGatewayIp,
+  HostEgressProxy,
+  type ContainerEgressProxyEndpoint,
+  type DnsLookupFn,
+} from './egress-proxy.js';
 import {
   installHi0Skill,
   resolveBundledSkillSourceDir,
   resolveStdioScriptPath,
 } from './hi0-cli.js';
+import { reapOrphanedHostBrowser } from './host-browser-launcher.js';
 import { HostBrowserManager } from './host-browser-manager.js';
 import {
   createHostBrowserRouteController,
@@ -62,7 +63,6 @@ import {
   createWorkspacePreviewController,
   LEGACY_SPACE_PREVIEW_ROUTE_PREFIX,
 } from './workspace-preview.js';
-import { inspectHostAgentClient } from './host-agent-inspector.js';
 import {
   findWinStorePackageFamilyName,
   getHostMcpOpenApps,
@@ -72,7 +72,6 @@ import {
   isHostMcpClientId,
   type HostMcpClientId,
 } from './host-mcp.js';
-import { HostFsRelayManager, type HarnessRootInput } from './hostfs-relay.js';
 import { shutdownJpegWorker } from './image-codec.js';
 import { createMcpActionRunner } from './mcp-action-runner.js';
 import {
@@ -81,9 +80,7 @@ import {
   McpViewerGrantStore,
   readHi0McpAppResourceByUri,
   type McpViewerGrant,
-  type ViewerActivitySummary,
 } from './mcp-app.js';
-import { McpBehaviorGovernor } from './mcp-behavior.js';
 import {
   buildMcpResourcesCatalog,
   getUnifiedMcpPrompt,
@@ -97,7 +94,6 @@ import {
   type McpVmController,
 } from './mcp-runtime.js';
 import {
-  NetworkEgressRefresher,
   normalizeAllowedDomains,
   normalizeNetworkEgressMode,
   type NetworkEgressApplyOptions,
@@ -105,15 +101,14 @@ import {
   type NetworkEgressPolicy,
 } from './network-egress.js';
 import {
-  getDefaultBaseDataDir,
   getDefaultGuestArch,
   getHostPlatform,
   isPathEqualOrInside,
+  normalizeComparablePath,
   openPathInHostFileManager,
   type GuestArch,
   type VmRuntimeKind,
 } from './platform.js';
-import { createCredentialProxyRouteHandler } from './routes/credential-proxy-routes.js';
 import { createMcpHttpRouteHandler } from './routes/mcp-http-routes.js';
 import { createSpaceRouteHandler, type PendingFolderLinkItem } from './routes/space-routes.js';
 import {
@@ -127,33 +122,118 @@ import {
   type RuntimeBootstrapManager,
   type RuntimeBootstrapSnapshot,
 } from './runtime-bootstrap.js';
-import {
-  ensureSubdirNoSymlink,
-  writeWorkspaceSubpathNoSymlink,
-} from './runtime/workspace-files-engine.js';
 import { ShadowCompositor } from './shadow-compositor.js';
 import { ShellRunRegistry } from './shell-stream.js';
 import {
+  ensureSubdirNoSymlink,
   resolveSafeSpacePath,
   SpaceConfigManager,
   validateLinkedHostFolder,
+  writeWorkspaceSubpathNoSymlink,
   type LinkedHostFolder,
   type SpaceState,
 } from './space-config.js';
-import { VisualTraceRecorder } from './trace-recorder.js';
 import type { UninstallerDeps } from './uninstaller.js';
 import type { checkForHi0Update } from './update-checker.js';
 import {
   normalizeUserIdentity,
   OsUserManager,
   toPublicOsUser,
-  type OsUser,
   type OsUserTrustLevel,
 } from './users.js';
 import type { GuestAppInfo } from './vm-driver.js';
 import { WslRuntimeInstaller } from './wsl-runtime-installer.js';
 
 export { computeExternalAgentIdleYieldMs, type ExternalAgentIdleYieldContext };
+
+/**
+ * Compute the isolated per-Space Host Browser user-data profile directory:
+ * `<baseDataDir>/host-browser-profiles/<sha256(normalizedSpaceDir).slice(0,16)>`.
+ */
+export function computeSpaceBrowserProfileDir(baseDataDir: string, spaceDir: string): string {
+  const norm = normalizeComparablePath(resolve(spaceDir));
+  const hash = createHash('sha256').update(norm).digest('hex').slice(0, 16);
+  return join(resolve(baseDataDir), 'host-browser-profiles', hash);
+}
+
+/**
+ * Strict allowlist for scoped `viewerToken` authentication on `/api/*` endpoints.
+ * Everything not explicitly permitted here is DENIED with 403 (`SESSION_AUTH_REQUIRED`).
+ */
+export function isAllowedViewerApiRoute(
+  method: string,
+  pathname: string,
+  canControl: boolean,
+): boolean {
+  const m = method.toUpperCase();
+  const isRead = m === 'GET' || m === 'HEAD';
+
+  if (isRead && (pathname === '/api/health' || pathname === '/api/status')) {
+    return true;
+  }
+  if (
+    isRead &&
+    (pathname === '/api/space' ||
+      pathname === '/api/space/files' ||
+      pathname === '/api/space/file' ||
+      pathname === '/api/space/text' ||
+      pathname === '/api/space/thumb')
+  ) {
+    return true;
+  }
+  if (m === 'POST' && pathname === '/api/space/preview-url') {
+    return true;
+  }
+  if (isRead && /^\/api\/apps\/[^/]+\/icon$/.test(pathname)) {
+    return true;
+  }
+  if (pathname === '/api/browser' || pathname.startsWith('/api/browser/')) {
+    return isRead || canControl;
+  }
+  if (pathname === '/api/windows' || pathname.startsWith('/api/windows/')) {
+    return isRead || canControl;
+  }
+  if (pathname.startsWith('/api/control/')) {
+    return canControl;
+  }
+  if (m === 'POST' && (pathname === '/api/stage/viewport' || pathname === '/api/agent/handoff/resume')) {
+    return canControl;
+  }
+  if (isRead && pathname === '/api/agent/stage') {
+    return true;
+  }
+  if (isRead && (pathname === '/api/outputs' || pathname.startsWith('/api/outputs/'))) {
+    return true;
+  }
+  if (isRead && (pathname === '/api/wallpaper' || pathname.startsWith('/api/wallpaper/'))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Validate whether a Host Browser URL targets a permitted `<port|alias>.hi0.localhost:<hubPort>`
+ * dev-port proxy endpoint (blocking bare `hi0.localhost`, Hub's own port, and launcher port 48081).
+ */
+export function isAllowedDevPortUrl(u: URL, hubPort: number): boolean {
+  if (u.protocol !== 'http:') return false;
+  if (!hubPort || Number(u.port) !== hubPort) return false;
+  const lowerHost = u.hostname.toLowerCase();
+  if (!lowerHost.endsWith('.hi0.localhost')) return false;
+  const label = lowerHost.slice(0, -'.hi0.localhost'.length);
+  if (!label || label.includes('.')) return false;
+  if (/^\d+$/.test(label)) {
+    const guestPort = Number(label);
+    return (
+      Number.isInteger(guestPort) &&
+      guestPort >= 1 &&
+      guestPort <= 65535 &&
+      guestPort !== hubPort &&
+      guestPort !== 48081
+    );
+  }
+  return /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/.test(label);
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -196,6 +276,10 @@ export type VmController = McpVmController & {
   getEnvironment?: () => Promise<Record<string, unknown>>;
   setResourceQuota?: (quota: { cpus?: number; memoryGb?: number }) => void;
   setEgressPolicy?: (policy: NetworkEgressPolicy) => void;
+  setEgressProxyEndpoint?: (endpoint: ContainerEgressProxyEndpoint | null) => void;
+  setEgressProxyEndpointResolver?: (
+    resolver: () => Promise<ContainerEgressProxyEndpoint | null>,
+  ) => void;
   applyNetworkEgressPolicy?: (
     policy: NetworkEgressPolicy,
     applyOptions?: NetworkEgressApplyOptions,
@@ -214,8 +298,6 @@ export type VmController = McpVmController & {
     options?: { cwd?: string; user?: 'root' | 'guiuser'; interactive?: boolean },
   ) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   buildCodeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
-  buildDockerRelaySpawnSpec?: () => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
-  buildHostFsRelaySpawnSpec?: () => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   installWslEngine?: (opts?: { preDownloadedMsiPath?: string }) => Promise<{ ok: boolean; needsReboot: boolean; output: string }>;
 };
 
@@ -225,9 +307,6 @@ export interface HubServerOptions {
   staticDir?: string;
   baseDataDir?: string;
   devPortProxy?: DevPortProxyManager;
-  dockerRelay?: HostDockerRelayManager;
-  hostFsRelay?: HostFsRelayManager;
-  traceRecorder?: VisualTraceRecorder;
   spaceConfig?: SpaceConfigManager;
   wallpaperDir?: string;
   agentDir?: string;
@@ -248,12 +327,6 @@ export interface HubServerOptions {
   appUpdater?: MacAppUpdater;
   /** Optional update checker override for deterministic tests. */
   checkForUpdate?: typeof checkForHi0Update;
-  /** Optional periodic DNS refresh interval (ms) for `allowlist` egress mode (default 60s). */
-  egressRefreshIntervalMs?: number;
-  /** Test-only override enabling loopback targets for credential proxy / hi0.net.fetch tests. */
-  allowLoopbackCredentialProxyForTest?: boolean;
-  /** Test-only DNS lookup override for credential proxy / hi0.net.fetch tests. */
-  credentialProxyLookupImpl?: DnsLookupFn;
   /** Optional Host GPU Browser override (pass null to force container-wayland fallback in tests). */
   hostBrowser?: HostBrowserLike | null;
   /** Test-only override enabling loopback targets on HostEgressProxy. */
@@ -261,17 +334,6 @@ export interface HubServerOptions {
   /** Test-only DNS lookup override on HostEgressProxy. */
   egressProxyLookupImpl?: DnsLookupFn;
   openInFinder?: (args: string[]) => Promise<void>;
-  /**
-   * Online private preview mode (`HI0_DEMO_MODE=1`): locks resource quotas,
-   * host folder mounts, space switching, container reset, and extension pack mutations.
-   */
-  demoMode?: boolean;
-  /** Optional epoch ms when an ephemeral cloud preview session expires. */
-  demoExpiresAt?: number;
-  /** Optional public MCP endpoint URL for an ephemeral cloud preview session. */
-  demoMcpUrl?: string;
-  /** Optional cloud preview session identifier (used to reset browser onboarding state per session). */
-  demoSessionId?: string;
   /** Additional allowed HTTP Host patterns (exact host, `.suffix`, or `*`). */
   allowedHosts?: string[];
   /** Additional allowed Origin hostname patterns (exact host, `.suffix`, or `*`). */
@@ -283,7 +345,7 @@ export interface HubServerOptions {
    * when provided by the native shell, or a freshly generated 32-byte random hex token.
    */
   sessionToken?: string;
-  /** Enforce per-client Bearer token authentication on external `/mcp` and `/api/mcp/call` requests (defaults to `!demoMode`). */
+  /** Enforce per-client Bearer token authentication on external `/mcp` and `/api/mcp/call` requests (defaults to `true`). */
   requireMcpBearerToken?: boolean;
   /** Optional override for Code Mode runner spawn spec (used in isolated tests without a guest VM). */
   codeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
@@ -406,30 +468,6 @@ function timingSafeTokenMatch(expected: string, candidate: string | null | undef
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-/**
- * Validate `Origin` on `/ws/mcp-viewer` upgrades:
- * - Permits missing Origin (non-browser/Node clients), Hub origin, `null` (sandboxed MCP App
- *   iframe `srcdoc` inside Antigravity / Claude / VS Code), and desktop IDE webview schemes.
- * - Rejects arbitrary external web origins (e.g. `https://evil.example` or other local ports).
- */
-function isAllowedMcpViewerOrigin(
-  origin: string | undefined,
-  serverPort: number,
-  extraAllowedOrigins: readonly string[] = [],
-): boolean {
-  if (!origin || origin === 'null') return true;
-  const lower = origin.trim().toLowerCase();
-  if (
-    lower.startsWith('vscode-webview://') ||
-    lower.startsWith('antigravity://') ||
-    lower.startsWith('cursor://') ||
-    lower.startsWith('app://')
-  ) {
-    return true;
-  }
-  return isAllowedOrigin(origin, serverPort, extraAllowedOrigins);
-}
-
 const MAX_JSON_BODY_BYTES = 8 * 1024 * 1024;
 const DISALLOWED_CSRF_CONTENT_TYPE_RE = /^(?:text\/plain|application\/x-www-form-urlencoded|multipart\/form-data)(?:\s*;|$)/i;
 
@@ -482,7 +520,6 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 export async function createHubServer(options: HubServerOptions = {}) {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 17700;
-  const demoMode = options.demoMode ?? process.env.HI0_DEMO_MODE === '1';
   const envSessionToken = process.env.HI0_HUB_SESSION_TOKEN?.trim() ?? '';
   const sessionToken =
     options.sessionToken?.trim() && options.sessionToken.trim().length >= 32
@@ -512,17 +549,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     return false;
   };
   let currentTheme: 'light' | 'dark' = 'dark';
-  const envDemoExpires = Number(process.env.HI0_DEMO_EXPIRES_AT ?? '');
-  const demoExpiresAt =
-    typeof options.demoExpiresAt === 'number' && Number.isFinite(options.demoExpiresAt)
-      ? options.demoExpiresAt
-      : Number.isFinite(envDemoExpires) && envDemoExpires > 0
-        ? envDemoExpires
-        : null;
-  const demoMcpUrl =
-    (options.demoMcpUrl ?? process.env.HI0_DEMO_MCP_URL ?? '').trim() || null;
-  const demoSessionId =
-    (options.demoSessionId ?? process.env.HI0_DEMO_SESSION_ID ?? '').trim() || null;
   const extraAllowedHosts = [
     ...parseCsvList(process.env.HI0_ALLOWED_HOSTS),
     ...(options.allowedHosts ?? []).map((item) => item.trim().toLowerCase()).filter(Boolean),
@@ -555,13 +581,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
       : Number.isFinite(envExternalAgentIdleYieldMs) && envExternalAgentIdleYieldMs > 0
         ? envExternalAgentIdleYieldMs
         : undefined;
-  const sendDemoModeLocked = (res: ServerResponse) => {
-    sendJson(res, 403, {
-      ok: false,
-      code: 'DEMO_MODE_LOCKED',
-      error: 'Not supported in online demo. Download Hi0 for macOS to run locally.',
-    });
-  };
   // Ephemeral test servers (port: 0) must never default to the live container's 18080 display socket
   const upstreamDisplayWsUrl =
     options.upstreamDisplayWsUrl ?? (port === 0 ? 'ws://127.0.0.1:1/ws' : 'ws://127.0.0.1:18080/ws');
@@ -587,7 +606,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
         : null,
   );
   let cachedAppsSnapshot: { at: number; apps: GuestAppInfo[] } | null = null;
-  const faviconCache = new Map<string, { body: Buffer | null; contentType: string }>();
   async function getAppsSnapshot(): Promise<GuestAppInfo[]> {
     if (!options.vm) return [];
     if (cachedAppsSnapshot && Date.now() - cachedAppsSnapshot.at < 3_000) {
@@ -683,7 +701,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
         client.send(payload);
       }
     }
-    mcpAppLiveRef?.notifyStateChanged();
   }
 
   function makeStateEvent(): HubServerEvent {
@@ -706,10 +723,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     },
   });
   const recentMcpClients = new Map<string, number>();
-  const mcpSessionUserIds = new Map<string, string>();
   const activeMcpConsoleSockets = new Set<WebSocket>();
-  const behaviorGovernor = new McpBehaviorGovernor();
-  let traceRecorderRef: VisualTraceRecorder | null = null;
+  const sessionTracker = new ActivitySessionTracker();
 
   const controlCoordinator = createControlCoordinator({
     arbiter,
@@ -718,8 +733,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     initialControlLocked: options.initialControlLocked,
     autoYieldOnAgentTask,
     getShadow: () => shadowRef,
-    getActiveMcpAppViewerCount: () => mcpAppLiveRef?.activeViewerCount() ?? 0,
-    getTraceRecorder: () => traceRecorderRef,
+    getActiveMcpAppViewerCount: () => activeMcpConsoleSockets.size + (mcpAppLiveRef?.activeViewerCount() ?? 0),
+    getSessionTracker: () => sessionTracker,
     setGuestClipboard: options.vm?.setGuestClipboard
       ? (text) => options.vm!.setGuestClipboard!(text)
       : undefined,
@@ -760,18 +775,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     (options.baseDataDir ? join(resolve(options.baseDataDir), 'users.json') : null);
   const osUsers = new OsUserManager({
     storePath: usersStorePath,
-    workspaceDir: currentSpaceState.initialized
-      ? currentSpaceState.spaceDir || options.workspaceDir || null
-      : null,
   });
-  function enforceSingleDemoAgent(keepUserId: string) {
-    if (!demoMode) return;
-    for (const u of osUsers.list()) {
-      if (u.role === 'agent' && u.id !== keepUserId) {
-        osUsers.remove(u.id);
-      }
-    }
-  }
   const outputOwners = new Map<string, OutputOwnerInfo>();
   const declaredOutputs = new DeclaredOutputsStore({
     getSpaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
@@ -949,39 +953,16 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
   }
 
-  const egressRefresher = new NetworkEgressRefresher({
-    intervalMs: options.egressRefreshIntervalMs,
-    onRefresh: async (policy) => {
-      if (demoMode) return;
-      await applyAndRecordEgressPolicy(policy, { refreshIfChanged: true });
-    },
-  });
-
   const workspacePreview = createWorkspacePreviewController({
-    demoMode,
     getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir || null,
     getTheme: () => currentTheme,
     getLocale: () => (systemPreferences.language === 'zh-Hans' ? 'zh-Hans' : 'en'),
   });
 
-  const isAllowedHostBrowserDevPortUrl = (u: URL): boolean => {
-    if (demoMode || u.protocol !== 'http:') return false;
-    const hubPort = actualPort ?? port;
-    if (!hubPort || Number(u.port) !== hubPort) return false;
-    const m = u.hostname.toLowerCase().match(/^(\d{1,5})\.hi0\.localhost$/);
-    if (!m) return false;
-    const guestPort = Number(m[1]);
-    return (
-      Number.isInteger(guestPort) &&
-      guestPort >= 1 &&
-      guestPort <= 65535 &&
-      guestPort !== hubPort &&
-      guestPort !== 48081
-    );
-  };
+  const isAllowedHostBrowserDevPortUrl = (u: URL): boolean =>
+    isAllowedDevPortUrl(u, actualPort ?? port);
 
   const resolveHostBrowserDevPortUrl = (guestPort: number, suffix = '/'): string | null => {
-    if (demoMode) return null;
     const hubPort = actualPort ?? port;
     if (!hubPort || !Number.isInteger(guestPort) || guestPort < 1 || guestPort > 65535) return null;
     if (guestPort === hubPort || guestPort === 48081) return null;
@@ -992,45 +973,43 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const isAllowedHostBrowserLoopbackUrl = (u: URL): boolean =>
     workspacePreview.isAllowedPreviewUrl(u) || isAllowedHostBrowserDevPortUrl(u);
 
-  const egressProxy = !demoMode
-    ? new HostEgressProxy({
-        getPolicy: () => ({
-          mode: systemPreferences.network.mode,
-          allowedDomains: systemPreferences.network.allowedDomains,
-        }),
-        allowLoopbackForTest: options.allowLoopbackEgressForTest,
-        lookupImpl: options.egressProxyLookupImpl,
-        browserLoopbackAllow: (req) =>
-          workspacePreview.isAllowedBrowserLoopbackRequest(req) ||
-          isAllowedHostBrowserDevPortUrl(req.url),
-      })
-    : null;
+  const egressProxy = new HostEgressProxy({
+    getPolicy: () => ({
+      mode: systemPreferences.network.mode,
+      allowedDomains: systemPreferences.network.allowedDomains,
+    }),
+    allowLoopbackForTest: options.allowLoopbackEgressForTest,
+    lookupImpl: options.egressProxyLookupImpl,
+    browserLoopbackAllow: (req) =>
+      workspacePreview.isAllowedBrowserLoopbackRequest(req) ||
+      isAllowedHostBrowserDevPortUrl(req.url),
+  });
 
-  const credentialProxy = !demoMode
-    ? new CredentialSubstitutionProxy({
-        allowLoopbackForTest: options.allowLoopbackCredentialProxyForTest,
-        lookupImpl: options.credentialProxyLookupImpl,
-        getEgressPolicy: () => ({
-          mode: systemPreferences.network.mode,
-          allowedDomains: systemPreferences.network.allowedDomains,
-        }),
-        onEgressViolation: (ev) => {
-          egressProxy?.recordExternalViolation(ev);
-        },
-      })
-    : null;
+  const vmRuntimeForGateway: VmRuntimeKind =
+    options.vm?.runtime ??
+    (getHostPlatform() === 'win32'
+      ? 'wsl2'
+      : getHostPlatform() === 'darwin'
+        ? 'apple-container'
+        : 'docker');
+  const resolveContainerEgressEndpoint = async (): Promise<ContainerEgressProxyEndpoint | null> => {
+    const gatewayIp = detectContainerHostGatewayIp(vmRuntimeForGateway);
+    if (!gatewayIp) {
+      return egressProxy.getContainerGatewayEndpoint();
+    }
+    return await egressProxy
+      .ensureContainerGatewayListener(gatewayIp)
+      .catch(() => egressProxy.getContainerGatewayEndpoint());
+  };
+  options.vm?.setEgressProxyEndpointResolver?.(resolveContainerEgressEndpoint);
 
   async function applyAndRecordEgressPolicy(
     policy: NetworkEgressPolicy,
     applyOptions?: NetworkEgressApplyOptions,
   ): Promise<NetworkEgressApplyStatus> {
     options.vm?.setEgressPolicy?.(policy);
-    credentialProxy?.setEgressPolicy(policy);
     if (!applyOptions?.refreshIfChanged) {
       syncWorkspaceEgressPolicyFile(policy);
-    }
-    if (!demoMode && options.vm?.applyNetworkEgressPolicy) {
-      egressRefresher.sync(policy);
     }
     if (!options.vm?.applyNetworkEgressPolicy) {
       lastEgressStatus = {
@@ -1195,32 +1174,34 @@ export async function createHubServer(options: HubServerOptions = {}) {
     log: (msg) => console.log(msg),
   });
 
-  const ownedEphemeralHostBrowserProfileDir =
-    options.hostBrowser === undefined && !demoMode && !options.baseDataDir
+  const ownedEphemeralHostBrowserBaseDir =
+    options.hostBrowser === undefined && !options.baseDataDir
       ? join(osTmpdir(), `hi0-host-browser-${randomBytes(6).toString('hex')}`)
       : null;
-  const hostBrowserProfileDir = options.baseDataDir
-    ? join(resolve(options.baseDataDir), 'host-browser-profile')
-    : (ownedEphemeralHostBrowserProfileDir ?? join(osTmpdir(), 'hi0-host-browser-profile'));
+  const resolveSpaceBrowserProfileDir = (spaceDir: string): string => {
+    const base = options.baseDataDir
+      ? resolve(options.baseDataDir)
+      : (ownedEphemeralHostBrowserBaseDir ?? join(osTmpdir(), 'hi0-host-browser-data'));
+    const effectiveSpace = spaceDir.trim() || base;
+    return computeSpaceBrowserProfileDir(base, effectiveSpace);
+  };
   const hostBrowserSpaceDir =
-    currentSpaceState.spaceDir || options.workspaceDir || hostBrowserProfileDir;
+    currentSpaceState.spaceDir || options.workspaceDir || ownedEphemeralHostBrowserBaseDir || osTmpdir();
+  const hostBrowserProfileDir = resolveSpaceBrowserProfileDir(hostBrowserSpaceDir);
   const hostBrowserDownloadsDir = join(hostBrowserSpaceDir, 'downloads');
   const hostBrowserInstance: HostBrowserLike | null =
     options.hostBrowser !== undefined
       ? options.hostBrowser
-      : !demoMode && egressProxy
-        ? new HostBrowserManager({
-            profileDir: hostBrowserProfileDir,
-            downloadsDir: hostBrowserDownloadsDir,
-            spaceDir: hostBrowserSpaceDir,
-            egressProxy,
-            isAllowedLoopbackUrl: isAllowedHostBrowserLoopbackUrl,
-            defaultNewTabUrl: () => workspacePreview.getNewTabUrl(),
-            initialColorScheme: currentTheme,
-          })
-        : null;
+      : new HostBrowserManager({
+          profileDir: hostBrowserProfileDir,
+          downloadsDir: hostBrowserDownloadsDir,
+          spaceDir: hostBrowserSpaceDir,
+          egressProxy,
+          isAllowedLoopbackUrl: isAllowedHostBrowserLoopbackUrl,
+          defaultNewTabUrl: () => workspacePreview.getNewTabUrl(),
+          initialColorScheme: currentTheme,
+        });
   const hostBrowserRoutes = createHostBrowserRouteController({
-    demoMode,
     disabled: options.hostBrowser === null,
     hostBrowser: hostBrowserInstance,
     canForwardInput: (clientId) => arbiter.canForwardClientDisplayCall(clientId),
@@ -1265,7 +1246,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     isValidShadowAuthToken,
     readJsonBody: (req) => readJsonBody(req),
     sendJson,
-    cleanupProfileDir: ownedEphemeralHostBrowserProfileDir,
+    cleanupProfileDir: ownedEphemeralHostBrowserBaseDir,
   });
 
   const pendingFolderLinkRequests = new Map<string, PendingFolderLinkItem>();
@@ -1468,13 +1449,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     reason?: string;
     client?: string;
   }): Promise<HostFolderLinkApprovalResult> {
-    if (demoMode) {
-      return Promise.resolve({
-        status: 'denied',
-        approved: false,
-        error: 'Host folder linking is disabled in online preview mode.',
-      });
-    }
     // Validate path synchronously before prompting the user
     const checked = validateLinkedHostFolder(req.hostPath, currentSpaceState.spaceDir);
     if (checked.alreadyInSpace) {
@@ -1622,11 +1596,18 @@ export async function createHubServer(options: HubServerOptions = {}) {
   }
 
   let devPortProxyRef: DevPortProxyManager | null = null;
-  let dockerRelayRef: HostDockerRelayManager | null = null;
-  let hostFsRelayRef: HostFsRelayManager | null = null;
-  function findApprovedHostRoot(
+  function findLinkedFolderForHostPath(
     rawInput: string,
-  ): { approved: true; hostPath: string; readOnly: boolean; alreadyInSpace: boolean } | { approved: false; hostPath?: string; error?: string } {
+  ):
+    | {
+        approved: true;
+        hostPath: string;
+        containerPath: string;
+        name: string;
+        readOnly: boolean;
+        alreadyInSpace: boolean;
+      }
+    | { approved: false; hostPath?: string; error?: string } {
     let rawPath = rawInput.trim();
     if (!rawPath) return { approved: false, error: 'Empty host path' };
     if (/^file:\/\//i.test(rawPath)) {
@@ -1639,13 +1620,26 @@ export async function createHubServer(options: HubServerOptions = {}) {
     try {
       const checked = validateLinkedHostFolder(rawPath, currentSpaceState.spaceDir);
       if (checked.alreadyInSpace) {
-        return { approved: true, hostPath: checked.hostPath, readOnly: false, alreadyInSpace: true };
+        const rel = checked.spaceRelPath ?? '';
+        return {
+          approved: true,
+          hostPath: checked.hostPath,
+          containerPath: rel ? `/workspace/${rel}` : '/workspace',
+          name: checked.name,
+          readOnly: false,
+          alreadyInSpace: true,
+        };
       }
       for (const lf of currentSpaceState.linkedFolders) {
         if (isPathEqualOrInside(checked.hostPath, lf.hostPath)) {
+          const relSub = relative(lf.hostPath, checked.hostPath).split(/\\+/).join('/');
           return {
             approved: true,
             hostPath: checked.hostPath,
+            containerPath: relSub
+              ? `/projects/${lf.mountName}/${relSub}`
+              : `/projects/${lf.mountName}`,
+            name: lf.name,
             readOnly: Boolean(lf.readOnly),
             alreadyInSpace: false,
           };
@@ -1657,40 +1651,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
   }
 
-  function filterApprovedHarnessRoots(inputs: readonly HarnessRootInput[]): HarnessRootInput[] {
-    const approved: HarnessRootInput[] = [];
-    for (const item of inputs) {
-      const raw = (typeof item.path === 'string' && item.path.trim()) || (typeof item.uri === 'string' && item.uri.trim()) || '';
-      if (!raw) continue;
-      const check = findApprovedHostRoot(raw);
-      if (check.approved) {
-        approved.push({
-          ...item,
-          path: check.hostPath,
-          readOnly: Boolean(item.readOnly) || check.readOnly,
-        });
-      }
-    }
-    return approved;
-  }
-
-  const getEffectiveSpaceRoots = (): LinkedHostFolder[] => {
-    const base = [...currentSpaceState.linkedFolders];
-    const seen = new Set(base.map((f) => f.mountName.toLowerCase()));
-    for (const root of hostFsRelayRef?.getActiveRoots() ?? []) {
-      if (seen.has(root.mountName.toLowerCase())) continue;
-      seen.add(root.mountName.toLowerCase());
-      base.push({
-        id: `host:${root.mountName}`,
-        name: root.name,
-        hostPath: root.hostPath,
-        mountName: root.mountName,
-        ...(root.readOnly ? { readOnly: true } : {}),
-        addedAt: '',
-      });
-    }
-    return base;
-  };
+  const getEffectiveSpaceRoots = (): LinkedHostFolder[] => [...currentSpaceState.linkedFolders];
 
   const buildMcpRuntime = (workspaceDir?: string) =>
     createMcpRuntime({
@@ -1700,13 +1661,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
       hostBrowser: hostBrowserRoutes.getRuntimeBridge(),
       workspaceDir: workspaceDir || undefined,
       getLinkedFolders: () => currentSpaceState.linkedFolders,
-      getHarnessRoots: (sessionId) => {
-        if (!hostFsRelayRef) return [];
-        if (sessionId) {
-          return hostFsRelayRef.getSessionRoots(sessionId);
-        }
-        return hostFsRelayRef.getActiveRoots();
-      },
       requestHostFolderLink: (req) => requestHostFolderLinkFromMcp(req),
       listDevPorts: async () => {
         if (!devPortProxyRef) return [];
@@ -1719,17 +1673,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
           url: p.portlessUrl,
           hostForwardPort: p.hostForwardPort,
         }));
-      },
-      getDockerRelayStatus: () => {
-        if (!dockerRelayRef) {
-          return { enabled: false, active: false, guestSocketPath: '/run/hi0-docker/docker.sock' };
-        }
-        const st = dockerRelayRef.getStatus();
-        return {
-          enabled: st.enabled,
-          active: st.running,
-          guestSocketPath: st.guestSocketPath,
-        };
       },
       onTakeoverRequested: (takeoverReq) => {
         if ((mcpAppLiveRef?.activeViewerCount() ?? 0) === 0) {
@@ -1751,30 +1694,21 @@ export async function createHubServer(options: HubServerOptions = {}) {
     });
 
   let mcpRuntime = buildMcpRuntime(currentSpaceState.spaceDir);
-  let demoDirectorRef: DemoDirector | null = null;
 
   const { runMcpTool } = createMcpActionRunner({
-    demoMode,
     autoYieldOnAgentTask,
     configuredExternalAgentIdleYieldMs,
     workspaceDir: options.workspaceDir,
     arbiter,
     osUsers,
-    behaviorGovernor,
     shellRuns,
     declaredOutputs,
     outputOwners,
     activityLog,
     activeCodeModeAborts,
-    credentialProxy,
-    egressProxy,
     getMcpRuntime: () => mcpRuntime,
     getShadow: () => shadow,
-    getVmStatus: options.vm ? () => options.vm!.status() : undefined,
-    getTraceRecorder: () => traceRecorderRef,
-    getHostFsRelay: () => hostFsRelayRef,
-    getDockerRelay: () => dockerRelayRef,
-    getDemoDirector: () => demoDirectorRef,
+    getSessionTracker: () => sessionTracker,
     getCurrentSpaceState: () => currentSpaceState,
     getEffectiveSpaceRoots,
     getNetworkEgressPolicy: () => ({
@@ -1782,10 +1716,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
       allowedDomains: systemPreferences.network.allowedDomains,
     }),
     getOrCreateCodeModeDispatcher,
-    enforceSingleDemoAgent,
     recordMcpClient,
     listOutputsWithOwners,
-    findApprovedHostRoot,
+    findLinkedFolderForHostPath,
     requestHostFolderLinkFromMcp,
     isFolderApprovalTakeoverActive: () => folderApprovalTakeoverActive,
     setFolderApprovalTakeoverActive: (active) => {
@@ -1807,7 +1740,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     broadcastControlEvent,
     broadcastActivityEvent,
     onAgentCursor: (cursor) => {
-      mcpAppLiveRef?.notifyAgentCursor(cursor);
       if (
         hostBrowserRoutes.isEnabled() &&
         hostBrowserRoutes.getRuntimeBridge().isRunning() &&
@@ -1827,33 +1759,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
         });
       }
     },
-    onAgentPhaseLabel: (label, agentName, agentColor) => {
-      mcpAppLiveRef?.updateAgentCursorLabel(label, agentName, agentColor);
-    },
     getLiveViewerCount: () => activeMcpConsoleSockets.size + (mcpAppLiveRef?.activeViewerCount() ?? 0),
   });
-
-  const demoDirector = demoMode
-    ? new DemoDirector({
-        runTool: (tool, input, meta) => runMcpTool(tool, input, meta),
-        getControlSnapshot: () => arbiter.getSnapshot(),
-        handbackToAgent: () => {
-          const holder = arbiter.getSnapshot().controllerClientId || getLastHumanClientId();
-          void performHumanHandback(holder);
-        },
-        yieldToHumanIdle: () => {
-          clearExternalAgentIdleTimer();
-          if (arbiter.getSnapshot().state === 'AGENT_CONTROL') {
-            if ((mcpAppLiveRef?.activeViewerCount() ?? 0) === 0) {
-              shadow?.disconnect();
-            }
-            arbiter.takeover(getLastHumanClientId(), { locked: false, idleYield: true });
-            broadcastControlEvent(makeStateEvent());
-          }
-        },
-      })
-    : null;
-  demoDirectorRef = demoDirector;
 
   let liveWindows: DesktopWindowSummary[] = [];
   let actualPort: number | null = null;
@@ -1873,66 +1780,15 @@ export async function createHubServer(options: HubServerOptions = {}) {
     });
   devPortProxyRef = devPortProxy;
 
-  const hostFsRelay =
-    options.hostFsRelay ??
-    new HostFsRelayManager({
-      mountpoint: '/host',
-      buildRelaySpawnSpec: () => options.vm?.buildHostFsRelaySpawnSpec?.() ?? null,
-      log: (msg) => console.log(msg),
-    });
-  hostFsRelayRef = hostFsRelay;
-
-  const dockerRelay =
-    options.dockerRelay ??
-    new HostDockerRelayManager({
-      configFilePath: resolveDockerRelayConfigPath(
-        options.baseDataDir ?? getDefaultBaseDataDir(),
-      ),
-      getPathMapping: () => ({
-        workspaceDir: currentSpaceState.spaceDir || options.workspaceDir || '',
-        linkedFolders: currentSpaceState.linkedFolders,
-        harnessRoots: hostFsRelay.getActiveRoots(),
-      }),
-      buildRelaySpawnSpec: () => options.vm?.buildDockerRelaySpawnSpec?.() ?? null,
-    });
-  dockerRelayRef = dockerRelay;
-
-  // Pure in-memory 4-tier live execution stream (zero disk trace persistence or JPEG frame capture)
-  const traceRecorder =
-    options.traceRecorder ??
-    new VisualTraceRecorder({
-      getTracesDir: () => null,
-      captureFrame: () => null,
-      getViewport: () => shadow?.getViewport() ?? { width: 1280, height: 800 },
-      enabled: true,
-    });
-  traceRecorderRef = traceRecorder;
-
   const healGuestRelaysAfterVmRestart = () => {
     codeModeDispatcher?.reset();
-    if (demoMode) return;
-    if (hostFsRelay.getActiveRoots().length > 0) {
-      void hostFsRelay.ensureStarted().catch(() => false);
-    }
-    if (dockerRelay.isEnabled()) {
-      void dockerRelay.ensureStarted().catch(() => false);
-    }
     void applyAndRecordEgressPolicy({
       mode: systemPreferences.network.mode,
       allowedDomains: systemPreferences.network.allowedDomains,
     });
   };
 
-  const getMcpAppHttpOrigin = (): string => {
-    if (demoMcpUrl) {
-      try {
-        return new URL(demoMcpUrl).origin;
-      } catch {
-        // Fall back to loopback origin
-      }
-    }
-    return `http://${host}:${actualPort ?? port}`;
-  };
+  const getMcpAppHttpOrigin = (): string => `http://${host}:${actualPort ?? port}`;
 
   const mcpViewerGrants = new McpViewerGrantStore();
   const routeLocalServiceToHostBrowser = async (
@@ -1964,100 +1820,16 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
     return result;
   };
-  const launchGuestApp =
-    options.vm?.launchApp || hostBrowserRoutes.isEnabled()
-      ? async (app: string, args?: string[]) => {
-          const hostLaunched = await hostBrowserRoutes.tryLaunchApp(app, args);
-          if (hostLaunched) return hostLaunched;
-          if (!options.vm?.launchApp) {
-            return { ok: false, error: 'VM driver not configured' };
-          }
-          hostBrowserRoutes.getRuntimeBridge().markWaylandActive();
-          const res = await options.vm.launchApp(app, args);
-          return (await routeLocalServiceToHostBrowser(
-            res as unknown as Record<string, unknown>,
-          )) as unknown as typeof res;
-        }
-      : undefined;
-  const sanitizeViewerText = (raw: string | undefined): string => {
-    const trimmed = (raw || '').trim();
-    if (!trimmed) return '';
-    if (trimmed.startsWith('{') || trimmed.startsWith('[')) return '';
-    if (/^(?:ui_act|ui_observe|ui_screenshot|shell_exec|hi0_execute|hi0_search)\b/i.test(trimmed)) {
-      return '';
-    }
-    return trimmed;
-  };
-  const toViewerActivitySummary = (ent: ActivityEntry): ViewerActivitySummary => {
-    const rawCode = (ent.code || ent.command || ent.inputPreview || '').trim();
-    const codeLines =
-      rawCode && !rawCode.startsWith('{')
-        ? rawCode.split('\n').slice(0, 8).join('\n').slice(0, 420)
-        : undefined;
-    const rawOut = (ent.outputTail || ent.resultPreview || ent.errorMessage || '').trim();
-    const outLines =
-      rawOut && !rawOut.startsWith('{')
-        ? rawOut.split('\n').slice(-10).join('\n').slice(-640)
-        : undefined;
-    const delivered = ent.deliveredOutputs;
-    const cleanPhase = sanitizeViewerText(ent.phaseTitle);
-    const cleanSummary = sanitizeViewerText(ent.summary);
-    return {
-      actionId: ent.actionId,
-      agentName: (ent.userDisplayName || ent.client || 'Agent').slice(0, 40),
-      ...(ent.userColor ? { agentColor: ent.userColor } : {}),
-      tool: ent.tool,
-      status: ent.status,
-      ...(cleanPhase ? { phase: cleanPhase.slice(0, 80) } : {}),
-      summary: (cleanPhase || cleanSummary || '').slice(0, 120),
-      ...(ent.language ? { language: ent.language } : {}),
-      ...(codeLines ? { codePreview: codeLines } : {}),
-      ...(outLines ? { outputTail: outLines } : {}),
-      ...(typeof ent.elapsedMs === 'number' ? { elapsedMs: ent.elapsedMs } : {}),
-      startedAt: ent.startedAt,
-      ...(delivered && delivered.length > 0 ? { deliverables: delivered.slice(0, 4) } : {}),
-    };
-  };
 
   const mcpAppLive = createMcpAppLiveController({
     arbiter,
-    shadow,
     vm: options.vm,
     grantStore: mcpViewerGrants,
     getHttpOrigin: getMcpAppHttpOrigin,
-    getActivePhase: () => {
-      const running = activityLog.find((ent) => ent.status === 'running');
-      if (!running) return null;
-      return sanitizeViewerText(running.phaseTitle) || sanitizeViewerText(running.summary) || null;
-    },
-    getActivitySnapshot: () => {
-      const visible = activityLog.filter((ent) => ent.tier !== 'T0');
-      const running = visible.find((ent) => ent.status === 'running') ?? null;
-      return {
-        liveActivity: running ? toViewerActivitySummary(running) : null,
-        recentActivities: [],
-      };
-    },
-    performHumanTakeover,
-    performHumanHandback: (clientId, clearClipboard) =>
-      performHumanHandback(clientId, clearClipboard),
-    launchQuickApp: async (appId) => {
-      if (appId !== 'chromium' && appId !== 'foot') {
-        return { ok: false, error: `Unsupported quick-launch app: ${String(appId)}` };
-      }
-      if (!launchGuestApp) {
-        return { ok: false, error: 'VM driver not configured' };
-      }
-      const res = await launchGuestApp(appId);
-      return res.ok
-        ? { ok: true }
-        : { ok: false, error: res.error || `Failed to launch ${appId}` };
-    },
   });
   mcpAppLiveRef = mcpAppLive;
 
   const mcpHttpRoutes = createMcpHttpRouteHandler({
-    demoMode,
     requireBearerToken: options.requireMcpBearerToken,
     isTrustedHubSession: (req) => hasValidHubSession(req),
     getActivePort: () => actualPort ?? port,
@@ -2066,15 +1838,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
       buildResourceDescriptors: () => buildMcpAppResourceDescriptors(getMcpAppHttpOrigin()),
       readAppResource: (uri) => readHi0McpAppResourceByUri(uri, getMcpAppHttpOrigin()),
       handleEntrypointLaunch: mcpAppLive.handleEntrypointLaunch,
-      handleHiddenToolCall: mcpAppLive.handleHiddenToolCall,
       revokeSession: (sid) => {
         mcpViewerGrants.revokeSession(sid);
       },
     },
     osUsers,
-    hostFsRelay,
-    traceRecorder,
-    dockerRelay,
+    sessionTracker,
     arbiter,
     vm: options.vm,
     workspaceDir: options.workspaceDir,
@@ -2083,31 +1852,20 @@ export async function createHubServer(options: HubServerOptions = {}) {
     readJsonBody,
     sendJson,
     extractBearerToken,
-    enforceSingleDemoAgent,
-    filterApprovedHarnessRoots,
     recordMcpClient,
     touchExternalAgentIdleTimer,
     runMcpTool,
   });
 
-  const credentialProxyRoutes = createCredentialProxyRouteHandler({
-    demoMode,
-    proxy: credentialProxy,
-    readJsonBody,
-    sendJson,
-    sendDemoModeLocked,
-  });
-
   const handleSpaceRoutes = createSpaceRouteHandler({
-    demoMode,
     baseDataDir: options.baseDataDir,
     workspaceDir: options.workspaceDir,
     frameAncestorsHeader,
     spaceConfig,
     arbiter,
-    osUsers,
     bootstrap: options.bootstrap,
     vm: options.vm,
+    issueFilePreviewUrl: (spaceDir, relPath) => workspacePreview.issueFilePreviewUrl(spaceDir, relPath),
     pendingFolderLinkRequests,
     getCurrentSpaceState: () => currentSpaceState,
     setCurrentSpaceState: (next) => {
@@ -2125,7 +1883,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     resolveHandbackWaiters,
     performHumanHandback,
     getLastHumanClientId,
-    onSpaceSelected: (spaceDir) => {
+    onSpaceSelected: async (spaceDir) => {
       seedSpaceDirectory(spaceDir);
       syncWorkspaceLocaleFile(systemPreferences.language);
       syncWorkspaceEgressPolicyFile({
@@ -2134,7 +1892,15 @@ export async function createHubServer(options: HubServerOptions = {}) {
       });
       mcpRuntime.close();
       mcpRuntime = buildMcpRuntime(spaceDir);
-      void hostBrowserRoutes.updateDownloadsDir(join(spaceDir, 'downloads'), spaceDir);
+      const nextProfileDir = resolveSpaceBrowserProfileDir(spaceDir);
+      if (options.hostBrowser === undefined) {
+        await reapOrphanedHostBrowser(nextProfileDir).catch(() => null);
+      }
+      await hostBrowserRoutes.switchProfileDir(
+        nextProfileDir,
+        join(spaceDir, 'downloads'),
+        spaceDir,
+      );
     },
     openInFinder,
     makeStateEvent,
@@ -2142,11 +1908,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
     broadcastActivityEvent,
     readJsonBody: (req) => readJsonBody(req),
     sendJson,
-    sendDemoModeLocked,
   });
 
   const handleSystemRoutes = createSystemRouteHandler({
-    demoMode,
     wallpaperDir,
     preferencesStorePath,
     hostCpuCores,
@@ -2154,12 +1918,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
     appUpdater,
     checkForUpdate: options.checkForUpdate,
     egressProxy,
-    egressRefresher,
     spaceConfig,
     bootstrap: options.bootstrap,
     shadow,
-    dockerRelay,
-    hostFsRelay,
     devPortProxy,
     recentMcpClients,
     vm: options.vm,
@@ -2213,7 +1974,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     },
     readJsonBody: (req) => readJsonBody(req),
     sendJson,
-    sendDemoModeLocked,
   });
 
   type HubRequestAuth =
@@ -2245,55 +2005,15 @@ export async function createHubServer(options: HubServerOptions = {}) {
     pathname === '/api/mcp/resources' ||
     pathname === '/api/mcp/resources/read' ||
     pathname === '/api/mcp/prompts' ||
-    pathname === '/api/mcp/prompts/get' ||
-    pathname === '/api/mcp/session/roots';
-
-  const isHostAdminOnlyRoute = (method: string, pathname: string): boolean => {
-    if (pathname === '/api/docker-relay/toggle') return true;
-    if (pathname === '/api/system/uninstall' || pathname === '/api/system/uninstall-plan') return true;
-    if (pathname === '/api/system/update-download' || pathname === '/api/system/update-apply') return true;
-    if (
-      pathname === '/api/system/bootstrap/install-wsl' ||
-      pathname === '/api/system/bootstrap/install-apple-container'
-    ) {
-      return true;
-    }
-    if (pathname === '/api/space/select') return true;
-    if (method !== 'GET' && method !== 'HEAD') {
-      if (pathname === '/api/users' || pathname.startsWith('/api/users/')) return true;
-      if (pathname.startsWith('/api/credentials/')) return true;
-      if (pathname.startsWith('/api/mcp/clients/')) return true;
-      if (pathname.startsWith('/api/space/linked-folders')) return true;
-    }
-    return false;
-  };
-
-  const isDemoBlockedHubMutation = (method: string, pathname: string): boolean => {
-    if (method === 'POST' && pathname === '/api/system/bootstrap/install-wsl') return true;
-    if (method === 'POST' && pathname === '/api/system/bootstrap/install-apple-container') return true;
-    if (method === 'POST' && /^\/api\/mcp\/clients\/[^/]+\/(?:install|open)$/.test(pathname)) {
-      return true;
-    }
-    if (method === 'DELETE' && /^\/api\/mcp\/clients\/[^/]+$/.test(pathname)) return true;
-    if (
-      (method === 'POST' && pathname === '/api/users') ||
-      (method === 'POST' && /^\/api\/users\/[^/]+\/rotate-token$/.test(pathname)) ||
-      ((method === 'PATCH' || method === 'DELETE') && /^\/api\/users\/[^/]+$/.test(pathname))
-    ) {
-      return true;
-    }
-    return false;
-  };
+    pathname === '/api/mcp/prompts/get';
 
   const handleHttpRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     // Portless-style `<name|port>.hi0.localhost:<hubPort>` requests bypass Hub control APIs
     // and proxy directly to the matching guest dev server over the loopback CONNECT tunnel.
-    if (!demoMode) {
-      const portlessTarget = parsePortlessHost(req.headers.host);
-      if (portlessTarget) {
-        await devPortProxy.handlePortlessHttp(req, res, portlessTarget);
-        return;
-      }
+    const portlessTarget = parsePortlessHost(req.headers.host);
+    if (portlessTarget) {
+      await devPortProxy.handlePortlessHttp(req, res, portlessTarget);
+      return;
     }
 
     if (!isAllowedHost(req.headers.host, extraAllowedHosts)) {
@@ -2438,10 +2158,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
         spaceInitialized: Boolean(currentSpaceState.initialized),
         hostPlatform,
         hostArch: process.arch,
-        demoMode,
-        ...(demoExpiresAt ? { demoExpiresAt } : {}),
-        ...(demoMcpUrl ? { demoMcpUrl } : {}),
-        ...(demoSessionId ? { demoSessionId } : {}),
         previewOrigin: workspacePreview.getOrigin(),
         browserNewTabUrl: workspacePreview.getNewTabUrl(),
         hostBrowser: {
@@ -2454,11 +2170,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
         vm,
         ...(options.bootstrap ? { bootstrap: options.bootstrap.getSnapshot() } : {}),
       });
-      return;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/demo/ping') {
-      sendJson(res, 200, { ok: true, demoMode });
       return;
     }
 
@@ -2475,7 +2186,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         const bearerToken = extractBearerToken(req, url);
         const tokenUser = bearerToken ? osUsers.resolveByToken(bearerToken) : null;
         const hasMcpBridgeAuth =
-          hubAuth?.kind === 'session' || Boolean(tokenUser && tokenUser.enabled) || demoMode;
+          hubAuth?.kind === 'session' || Boolean(tokenUser && tokenUser.enabled);
         if (!hasMcpBridgeAuth) {
           sendJson(res, 401, {
             ok: false,
@@ -2495,27 +2206,18 @@ export async function createHubServer(options: HubServerOptions = {}) {
         }
         const methodUpper = (req.method ?? 'GET').toUpperCase();
         if (hubAuth.kind === 'viewer') {
-          if (!hubAuth.canControl && methodUpper !== 'GET' && methodUpper !== 'HEAD') {
+          if (!isAllowedViewerApiRoute(methodUpper, url.pathname, hubAuth.canControl)) {
+            const allowedWithControl = isAllowedViewerApiRoute(methodUpper, url.pathname, true);
             sendJson(res, 403, {
               ok: false,
-              code: 'FORBIDDEN',
-              error: 'Read-only MCP viewer cannot perform mutating operations',
-            });
-            return;
-          }
-          if (isHostAdminOnlyRoute(methodUpper, url.pathname)) {
-            sendJson(res, 403, {
-              ok: false,
-              code: 'SESSION_AUTH_REQUIRED',
-              error: 'Full Hub session authentication is required for host administration',
+              code: allowedWithControl ? 'FORBIDDEN' : 'SESSION_AUTH_REQUIRED',
+              error: allowedWithControl
+                ? 'Read-only MCP viewer cannot perform mutating operations'
+                : 'Full Hub session authentication is required for this endpoint',
             });
             return;
           }
         }
-      }
-      if (demoMode && isDemoBlockedHubMutation((req.method ?? 'GET').toUpperCase(), url.pathname)) {
-        sendDemoModeLocked(res);
-        return;
       }
     }
 
@@ -2549,38 +2251,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
     if (req.method === 'GET' && url.pathname === '/api/windows/state') {
       sendJson(res, 200, { ok: true, windows: liveWindows });
-      return;
-    }
-
-    if (url.pathname.startsWith('/api/demo/scenarios')) {
-      if (!demoMode || !demoDirector) {
-        sendJson(res, 403, { ok: false, error: 'Demo scenarios are only available in online demo mode' });
-        return;
-      }
-      if (req.method === 'GET' && url.pathname === '/api/demo/scenarios') {
-        sendJson(res, 200, { ok: true, ...demoDirector.getSnapshot() });
-        return;
-      }
-      if (req.method === 'POST' && url.pathname === '/api/demo/scenarios/stop') {
-        sendJson(res, 200, { ok: true, ...demoDirector.stop() });
-        return;
-      }
-      if (req.method === 'POST' && url.pathname === '/api/demo/scenarios/continue') {
-        sendJson(res, 200, { ok: true, ...demoDirector.continueFromCheckpoint() });
-        return;
-      }
-      const runMatch = url.pathname.match(/^\/api\/demo\/scenarios\/([^/]+)\/run$/);
-      if (req.method === 'POST' && runMatch) {
-        const scenarioId = decodeURIComponent(runMatch[1]);
-        if (!isDemoScenarioId(scenarioId)) {
-          sendJson(res, 400, { ok: false, error: `Unknown demo scenario: ${scenarioId}` });
-          return;
-        }
-        const snap = await demoDirector.start(scenarioId);
-        sendJson(res, 200, { ok: true, ...snap });
-        return;
-      }
-      sendJson(res, 404, { ok: false, error: 'Not found' });
       return;
     }
 
@@ -2764,79 +2434,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/browser/favicon') {
-      // P2 #14: Respect active network egress policy before making outbound favicon requests
-      const activeEgress = systemPreferences.network;
-      if (activeEgress.mode === 'none') {
-        res.writeHead(204, { 'Cache-Control': 'no-store' });
-        res.end();
-        return;
-      }
-      const host = (url.searchParams.get('host') ?? '').trim().toLowerCase();
-      if (
-        !host ||
-        host.length > 253 ||
-        !/^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$/.test(host) ||
-        host === 'localhost'
-      ) {
-        res.writeHead(404);
-        res.end();
-        return;
-      }
-      if (
-        activeEgress.mode === 'allowlist' &&
-        !matchesAllowedDomain(host, activeEgress.allowedDomains)
-      ) {
-        res.writeHead(204, { 'Cache-Control': 'no-store' });
-        res.end();
-        return;
-      }
-      const cached = faviconCache.get(host);
-      if (cached) {
-        if (!cached.body) {
-          res.writeHead(404);
-          res.end();
-          return;
-        }
-        res.writeHead(200, {
-          'Content-Type': cached.contentType,
-          'X-Content-Type-Options': 'nosniff',
-          'Content-Security-Policy': "default-src 'none'; sandbox",
-          'Cache-Control': 'public, max-age=86400',
-        });
-        res.end(cached.body);
-        return;
-      }
-      try {
-        const upstream = await fetch(`https://icons.duckduckgo.com/ip3/${encodeURIComponent(host)}.ico`, {
-          signal: AbortSignal.timeout(3500),
-        });
-        if (!upstream.ok) {
-          faviconCache.set(host, { body: null, contentType: '' });
-          res.writeHead(404);
-          res.end();
-          return;
-        }
-        const buf = Buffer.from(await upstream.arrayBuffer());
-        const rawCt = (upstream.headers.get('content-type') || 'image/x-icon').split(';')[0].trim().toLowerCase();
-        if (!rawCt.startsWith('image/') || buf.length === 0 || buf.length > 262_144) {
-          faviconCache.set(host, { body: null, contentType: '' });
-          res.writeHead(404);
-          res.end();
-          return;
-        }
-        if (faviconCache.size > 200) faviconCache.clear();
-        faviconCache.set(host, { body: buf, contentType: rawCt });
-        res.writeHead(200, {
-          'Content-Type': rawCt,
-          'X-Content-Type-Options': 'nosniff',
-          'Content-Security-Policy': "default-src 'none'; sandbox",
-          'Cache-Control': 'public, max-age=86400',
-        });
-        res.end(buf);
-      } catch {
-        res.writeHead(404);
-        res.end();
-      }
+      // Zero external hostname leak: never contact icons.duckduckgo.com or any third-party favicon proxy.
+      res.writeHead(204, { 'Cache-Control': 'no-store' });
+      res.end();
       return;
     }
 
@@ -2876,10 +2476,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
 
     if (req.method === 'POST' && url.pathname === '/api/apps/uninstall') {
-      if (demoMode) {
-        sendDemoModeLocked(res);
-        return;
-      }
       if (!options.vm) {
         sendJson(res, 501, { ok: false, error: 'VM driver not configured' });
         return;
@@ -2917,10 +2513,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/session/reset') {
-      if (demoMode) {
-        sendDemoModeLocked(res);
-        return;
-      }
       if (!options.vm) {
         sendJson(res, 501, { ok: false, error: 'VM driver not configured' });
         return;
@@ -2989,7 +2581,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
         spaceDir: currentSpaceState.spaceDir || options.workspaceDir || undefined,
         linkedFolders: currentSpaceState.linkedFolders,
         userId: resolvedUser?.id ?? userId,
-        userHome: resolvedUser ? osUsers.containerHomePath(resolvedUser) : undefined,
       });
       if (!result) {
         sendJson(res, 404, { ok: false, error: `Resource not found: ${uri}` });
@@ -3020,49 +2611,19 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
-    if (req.method === 'GET' && url.pathname === '/api/mcp/scorecard') {
-      const requestedSession = (url.searchParams.get('session') ?? '').trim();
-      if (requestedSession) {
-        const card = behaviorGovernor.getScorecard(requestedSession);
-        sendJson(res, card ? 200 : 404, card ? { ok: true, scorecard: card } : { ok: false, error: 'Session scorecard not found' });
-        return;
-      }
-      sendJson(res, 200, {
-        ok: true,
-        scorecards: behaviorGovernor.listScorecards(),
-      });
-      return;
-    }
-
-    if (req.method === 'DELETE' && url.pathname === '/api/mcp/scorecard') {
-      const requestedSession = (url.searchParams.get('session') ?? '').trim();
-      behaviorGovernor.resetSession(requestedSession || undefined);
-      sendJson(res, 200, { ok: true });
-      return;
-    }
-
     // Second-OS Portless Dev Server Sharing APIs
     if (req.method === 'GET' && url.pathname === '/api/dev-ports') {
-      if (demoMode) {
-        sendDemoModeLocked(res);
-        return;
-      }
       const ports = await devPortProxy.listSharedPorts();
       sendJson(res, 200, {
         ok: true,
         hubPort: actualPort ?? port,
         ports,
         aliases: devPortProxy.listAliases(),
-        forwards: devPortProxy.listHostForwards(),
       });
       return;
     }
 
     if (req.method === 'POST' && url.pathname === '/api/dev-ports/alias') {
-      if (demoMode) {
-        sendDemoModeLocked(res);
-        return;
-      }
       const body = (await readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
       const name = typeof body.name === 'string' ? body.name : '';
       const targetPort = Number(body.port);
@@ -3077,207 +2638,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
 
     if (req.method === 'DELETE' && url.pathname === '/api/dev-ports/alias') {
-      if (demoMode) {
-        sendDemoModeLocked(res);
-        return;
-      }
       const name = (url.searchParams.get('name') ?? '').trim();
       const removed = devPortProxy.removeAlias(name);
       sendJson(res, 200, { ok: true, removed });
-      return;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/dev-ports/forward') {
-      if (demoMode) {
-        sendDemoModeLocked(res);
-        return;
-      }
-      const body = (await readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
-      const guestPort = Number(body.guestPort ?? body.port);
-      const hostPort = body.hostPort !== undefined ? Number(body.hostPort) : undefined;
-      const outcome = await devPortProxy.startHostForward(guestPort, hostPort);
-      sendJson(res, outcome.ok ? 200 : 400, outcome);
-      return;
-    }
-
-    if (req.method === 'DELETE' && url.pathname === '/api/dev-ports/forward') {
-      if (demoMode) {
-        sendDemoModeLocked(res);
-        return;
-      }
-      const hostPort = Number(url.searchParams.get('hostPort') ?? url.searchParams.get('port'));
-      const stopped = Number.isInteger(hostPort) ? await devPortProxy.stopHostForward(hostPort) : false;
-      sendJson(res, 200, { ok: true, stopped });
-      return;
-    }
-
-    // Second-OS Host Docker Socket Relay APIs
-    if (req.method === 'GET' && url.pathname === '/api/docker-relay/status') {
-      if (demoMode) {
-        sendDemoModeLocked(res);
-        return;
-      }
-      sendJson(res, 200, { ok: true, ...dockerRelay.getStatus() });
-      return;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/docker-relay/toggle') {
-      if (demoMode) {
-        sendDemoModeLocked(res);
-        return;
-      }
-      const body = (await readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
-      const enabled = Boolean(body.enabled);
-      const status = await dockerRelay.setEnabled(enabled);
-      sendJson(res, 200, { ok: true, ...status });
-      return;
-    }
-
-    // Harness-Following Scoped HostFS Relay APIs (zero-restart, least-privilege workspace roots)
-    if (req.method === 'GET' && url.pathname === '/api/hostfs/status') {
-      sendJson(res, 200, { ok: true, ...hostFsRelay.getStatus(), sessions: hostFsRelay.listSessions() });
-      return;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/mcp/session/roots') {
-      if (demoMode) {
-        sendJson(res, 200, { ok: true, roots: [], mountpoint: hostFsRelay.mountpoint });
-        return;
-      }
-      const bearerToken = extractBearerToken(req, url);
-      const tokenUser = bearerToken ? osUsers.resolveByToken(bearerToken) : null;
-      if (bearerToken && !tokenUser) {
-        sendJson(res, 403, { ok: false, error: 'Invalid agent token' });
-        return;
-      }
-      const body = (await readJsonBody(req)) as Record<string, unknown>;
-      const sessionId =
-        (typeof body.sessionId === 'string' && body.sessionId.trim()) ||
-        (typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '');
-      if (!sessionId || sessionId.length > 128 || !/^[A-Za-z0-9._:-]+$/.test(sessionId)) {
-        sendJson(res, 400, { ok: false, error: 'Valid sessionId is required' });
-        return;
-      }
-      const rawIdentity =
-        (typeof body.userId === 'string' && body.userId.trim()) ||
-        (typeof req.headers['x-hi0-user'] === 'string' ? req.headers['x-hi0-user'].trim() : '') ||
-        (typeof body.client === 'string' && body.client.trim()) ||
-        '';
-      const callerUser =
-        tokenUser ??
-        (hubAuth?.kind === 'session' && rawIdentity ? osUsers.resolveExisting(rawIdentity) : null);
-      if (!callerUser || !callerUser.enabled) {
-        sendJson(res, 403, { ok: false, error: 'Registered enabled agent identity is required to attach session roots' });
-        return;
-      }
-      const rawRoots = Array.isArray(body.roots) ? (body.roots as HarnessRootInput[]) : [];
-      // Only permit host roots already approved in Space or persisted linkedFolders
-      const approvedRoots = filterApprovedHarnessRoots(rawRoots);
-      const source =
-        body.source === 'mcp_roots' ||
-        body.source === 'stdio_cwd' ||
-        body.source === 'http_header' ||
-        body.source === 'explicit'
-          ? body.source
-          : 'mcp_roots';
-      if (mcpSessionUserIds.size >= 500 && !mcpSessionUserIds.has(sessionId)) {
-        const oldest = mcpSessionUserIds.keys().next().value;
-        if (oldest !== undefined) mcpSessionUserIds.delete(oldest);
-      }
-      mcpSessionUserIds.set(sessionId, callerUser.id);
-      const active = hostFsRelay.setSessionRoots(sessionId, approvedRoots, {
-        client: typeof body.client === 'string' ? body.client : callerUser.id,
-        userId: callerUser.id,
-        source,
-      });
-      traceRecorder.onWorkspaceRootChanged(sessionId, active[0]?.name);
-      sendJson(res, 200, {
-        ok: true,
-        sessionId,
-        mountpoint: hostFsRelay.mountpoint,
-        roots: active,
-        fuseRunning: hostFsRelay.getStatus().running,
-      });
-      return;
-    }
-
-    if (req.method === 'DELETE' && url.pathname === '/api/mcp/session/roots') {
-      const sessionId =
-        url.searchParams.get('sessionId')?.trim() ||
-        (typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '');
-      const cleared = sessionId ? hostFsRelay.clearSessionRoots(sessionId) : false;
-      if (sessionId) {
-        mcpSessionUserIds.delete(sessionId);
-        traceRecorder.endSessionBucket(sessionId);
-        mcpViewerGrants.revokeSession(sessionId);
-      }
-      sendJson(res, 200, { ok: true, cleared });
-      return;
-    }
-
-    // Live 4-tier execution stream API (in-memory only; trace replay/export removed)
-    if (req.method === 'GET' && url.pathname === '/api/traces/live') {
-      sendJson(res, 200, {
-        ok: true,
-        enabled: traceRecorder.isEnabled(),
-        hierarchies: traceRecorder.getLiveHierarchies(),
-      });
-      return;
-    }
-
-    if (req.method === 'GET' && url.pathname === '/api/traces') {
-      sendJson(res, 200, {
-        ok: true,
-        enabled: traceRecorder.isEnabled(),
-        activeTraceId: traceRecorder.getActiveTraceId(),
-        activeTraceIds: traceRecorder.getActiveTraceIds(),
-        traces: traceRecorder.listTraces(),
-      });
-      return;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/traces/new') {
-      const body = (await readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
-      const title = typeof body.title === 'string' ? body.title : undefined;
-      const sessionId = typeof body.sessionId === 'string' ? body.sessionId : undefined;
-      const out = traceRecorder.startNewRun(title, sessionId);
-      sendJson(res, 200, {
-        ok: true,
-        previousTraceId: out.previousTraceId,
-        activeTraceId: traceRecorder.getActiveTraceId(sessionId),
-        activeTraceIds: traceRecorder.getActiveTraceIds(),
-      });
-      return;
-    }
-
-    const traceItemMatch = url.pathname.match(/^\/api\/traces\/([^/]+)$/);
-    if (traceItemMatch && (req.method === 'GET' || req.method === 'DELETE' || req.method === 'PATCH')) {
-      const traceId = decodeURIComponent(traceItemMatch[1]);
-      if (req.method === 'DELETE') {
-        const deleted = traceRecorder.deleteTrace(traceId);
-        sendJson(res, deleted ? 200 : 404, { ok: deleted });
-        return;
-      }
-      if (req.method === 'PATCH') {
-        const body = (await readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
-        const updated = traceRecorder.renameTrace(traceId, {
-          title: typeof body.title === 'string' ? body.title : undefined,
-          turnId: typeof body.turnId === 'string' ? body.turnId : undefined,
-          turnTitle: typeof body.turnTitle === 'string' ? body.turnTitle : undefined,
-        });
-        if (!updated) {
-          sendJson(res, 404, { ok: false, error: 'Session not found' });
-          return;
-        }
-        sendJson(res, 200, { ok: true, trace: updated });
-        return;
-      }
-      const trace = traceRecorder.getTrace(traceId);
-      if (!trace) {
-        sendJson(res, 404, { ok: false, error: 'Session not found' });
-        return;
-      }
-      sendJson(res, 200, { ok: true, trace });
       return;
     }
 
@@ -3309,18 +2672,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
         clients,
         users: osUsers.list(),
       });
-      return;
-    }
-
-    const mcpClientInspectMatch = url.pathname.match(/^\/api\/mcp\/clients\/([^/]+)\/inspect$/);
-    if (req.method === 'GET' && mcpClientInspectMatch) {
-      const clientId = decodeURIComponent(mcpClientInspectMatch[1]);
-      if (!isHostMcpClientId(clientId)) {
-        sendJson(res, 400, { ok: false, error: `Unsupported host MCP client: ${clientId}` });
-        return;
-      }
-      const report = inspectHostAgentClient(clientId, { homeDir: options.hostHomeDir });
-      sendJson(res, 200, { ok: true, report });
       return;
     }
 
@@ -3495,7 +2846,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         lastSeenAt: user?.lastSeenAt ?? null,
         latencyMs,
         toolCount: activeMcpToolDefinitions.length,
-        homeDir: user ? osUsers.containerHomePath(user) : `/workspace/users/${rawId}`,
+        homeDir: '/workspace',
         configPath: builtinClient?.configPath ?? null,
         endpoint: builtinClient?.endpoint ?? `${hubBase}/mcp?user=${encodeURIComponent(rawId)}`,
         ...(ok
@@ -3592,7 +2943,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
       sendJson(res, 200, {
         ok: true,
         users: osUsers.list(),
-        globalDir: '/workspace/global',
       });
       return;
     }
@@ -3600,7 +2950,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (req.method === 'POST' && url.pathname === '/api/users') {
       try {
         const body = await readJsonBody(req);
-        const displayName = typeof body.displayName === 'string' ? body.displayName.trim() : '';
+        const displayName =
+          typeof body.displayName === 'string' && body.displayName.trim()
+            ? body.displayName.trim()
+            : typeof body.name === 'string'
+              ? body.name.trim()
+              : '';
         const id = typeof body.id === 'string' ? body.id.trim() : undefined;
         if (!displayName && !id) {
           sendJson(res, 400, { ok: false, error: 'Missing displayName or id' });
@@ -3617,48 +2972,28 @@ export async function createHubServer(options: HubServerOptions = {}) {
             ? (body.permissions as Record<string, unknown>)
             : undefined;
         const trustLevel: OsUserTrustLevel | undefined =
-          body.trustLevel === 'collaborator' ||
-          body.trustLevel === 'sandbox' ||
-          body.trustLevel === 'readonly'
+          body.trustLevel === 'collaborator' || body.trustLevel === 'readonly'
             ? body.trustLevel
             : undefined;
-        const credentialScopes = Array.isArray(body.credentialScopes)
-          ? body.credentialScopes.map(String)
-          : undefined;
-        let user: OsUser;
-        if (demoMode && id && osUsers.get(id)) {
-          const existing = osUsers.get(id)!;
-          user =
-            osUsers.update(existing.id, {
-              ...(displayName ? { displayName } : {}),
-              enabled: true,
-            }) ?? existing;
-        } else {
-          user = osUsers.create({
-            id,
-            displayName: displayName || id || 'Agent',
-            source: 'manual',
-            ...(typeof body.color === 'string' ? { color: body.color } : {}),
-            ...(trustLevel ? { trustLevel } : {}),
-            ...(credentialScopes ? { credentialScopes } : {}),
-            ...(perms
-              ? {
-                  permissions: {
-                    ...(typeof perms.desktopControl === 'boolean'
-                      ? { desktopControl: perms.desktopControl }
-                      : {}),
-                    ...(typeof perms.shellExec === 'boolean' ? { shellExec: perms.shellExec } : {}),
-                    ...(typeof perms.globalReadWrite === 'boolean'
-                      ? { globalReadWrite: perms.globalReadWrite }
-                      : {}),
-                  },
-                }
-              : {}),
-          });
-        }
-        if (demoMode && user.role === 'agent') {
-          enforceSingleDemoAgent(user.id);
-        }
+        const readonly = typeof body.readonly === 'boolean' ? body.readonly : undefined;
+        const user = osUsers.create({
+          id,
+          displayName: displayName || id || 'Agent',
+          source: 'manual',
+          ...(typeof body.color === 'string' ? { color: body.color } : {}),
+          ...(readonly !== undefined ? { readonly } : {}),
+          ...(trustLevel ? { trustLevel } : {}),
+          ...(perms
+            ? {
+                permissions: {
+                  ...(typeof perms.desktopControl === 'boolean'
+                    ? { desktopControl: perms.desktopControl }
+                    : {}),
+                  ...(typeof perms.shellExec === 'boolean' ? { shellExec: perms.shellExec } : {}),
+                },
+              }
+            : {}),
+        });
         sendJson(res, 200, {
           ok: true,
           user: toPublicOsUser(osUsers.get(user.id) ?? user),
@@ -3708,20 +3043,19 @@ export async function createHubServer(options: HubServerOptions = {}) {
             ? (body.permissions as Record<string, unknown>)
             : undefined;
         const trustLevel: OsUserTrustLevel | undefined =
-          body.trustLevel === 'collaborator' ||
-          body.trustLevel === 'sandbox' ||
-          body.trustLevel === 'readonly'
+          body.trustLevel === 'collaborator' || body.trustLevel === 'readonly'
             ? body.trustLevel
             : undefined;
-        const credentialScopes = Array.isArray(body.credentialScopes)
-          ? body.credentialScopes.map(String)
-          : undefined;
         const updated = osUsers.update(targetId, {
-          ...(typeof body.displayName === 'string' ? { displayName: body.displayName } : {}),
+          ...(typeof body.displayName === 'string'
+            ? { displayName: body.displayName }
+            : typeof body.name === 'string'
+              ? { displayName: body.name }
+              : {}),
           ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
+          ...(typeof body.readonly === 'boolean' ? { readonly: body.readonly } : {}),
           ...(typeof body.color === 'string' ? { color: body.color } : {}),
           ...(trustLevel ? { trustLevel } : {}),
-          ...(credentialScopes !== undefined ? { credentialScopes } : {}),
           ...(perms
             ? {
                 permissions: {
@@ -3729,9 +3063,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
                     ? { desktopControl: perms.desktopControl }
                     : {}),
                   ...(typeof perms.shellExec === 'boolean' ? { shellExec: perms.shellExec } : {}),
-                  ...(typeof perms.globalReadWrite === 'boolean'
-                    ? { globalReadWrite: perms.globalReadWrite }
-                    : {}),
                 },
               }
             : {}),
@@ -3786,10 +3117,19 @@ export async function createHubServer(options: HubServerOptions = {}) {
         entries: [],
         recentOutputs: listOutputsWithOwners(wsRoot),
         recentClients: listRecentClients(),
-        liveHierarchies: traceRecorderRef?.getLiveHierarchies() ?? [],
+        liveHierarchies: sessionTracker.getLiveHierarchies(),
         shellRuns: shellRuns.listRuns(),
       });
       sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/outputs') {
+      const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
+      sendJson(res, 200, {
+        ok: true,
+        outputs: listOutputsWithOwners(wsRoot),
+      });
       return;
     }
 
@@ -3809,35 +3149,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
           entries: activityLog,
           recentOutputs: updatedOutputs,
           recentClients: listRecentClients(),
-          liveHierarchies: traceRecorderRef?.getLiveHierarchies() ?? [],
+          liveHierarchies: sessionTracker.getLiveHierarchies(),
           shellRuns: shellRuns.listRuns(),
         });
       }
       sendJson(res, 200, { ok: true, removed, recentOutputs: updatedOutputs });
-      return;
-    }
-
-    if (req.method === 'GET' && url.pathname === '/api/shell/runs') {
-      sendJson(res, 200, {
-        ok: true,
-        runs: shellRuns.listRuns(),
-      });
-      return;
-    }
-
-    if (req.method === 'POST' && /^\/api\/shell\/runs\/[^/]+\/cancel$/.test(url.pathname)) {
-      const encodedId = url.pathname.slice('/api/shell/runs/'.length, -'/cancel'.length);
-      const targetId = decodeURIComponent(encodedId);
-      const outcome = shellRuns.cancelRun(targetId);
-      if (!outcome.found) {
-        sendJson(res, 404, { ok: false, error: `Shell run not found: ${targetId}` });
-        return;
-      }
-      sendJson(res, 200, {
-        ok: true,
-        cancelled: outcome.cancelled,
-        run: outcome.run,
-      });
       return;
     }
 
@@ -3870,10 +3186,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
       } catch (err) {
         sendJson(res, 400, { ok: false, error: (err as Error).message });
       }
-      return;
-    }
-
-    if (await credentialProxyRoutes.handleRequest(req, res, url)) {
       return;
     }
 
@@ -3988,61 +3300,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
-    if (req.method === 'POST' && url.pathname === '/api/agent/stage/focus') {
-      if (!shadow || arbiter.getSnapshot().state !== 'AGENT_CONTROL') {
-        sendJson(res, 409, { ok: false, error: 'Agent control is not active' });
-        return;
-      }
-      try {
-        const body = await readJsonBody(req);
-        const key = typeof body.key === 'string' ? body.key.trim() : '';
-        if (!key) {
-          sendJson(res, 400, { ok: false, error: 'key is required' });
-          return;
-        }
-        await shadow.ensureConnected();
-        shadow.arrangeStrip(key);
-        const snap = shadow.getStageSnapshot();
-        sendJson(res, 200, { ok: true, ...(snap ?? {}) });
-      } catch (err) {
-        sendJson(res, 400, { ok: false, error: (err as Error).message });
-      }
-      return;
-    }
-
-    if (req.method === 'GET' && url.pathname === '/api/agent/window-preview.png') {
-      if (!shadow || arbiter.getSnapshot().state !== 'AGENT_CONTROL') {
-        res.writeHead(204);
-        res.end();
-        return;
-      }
-      const key = url.searchParams.get('key')?.trim() ?? '';
-      if (!key) {
-        res.writeHead(400);
-        res.end();
-        return;
-      }
-      try {
-        await shadow.ensureConnected();
-        const png = await shadow.getWindowPreviewPng(key);
-        if (!png) {
-          res.writeHead(204);
-          res.end();
-          return;
-        }
-        res.writeHead(200, {
-          'Content-Type': 'image/png',
-          'Content-Length': png.length,
-          'Cache-Control': 'no-store',
-        });
-        res.end(png);
-      } catch {
-        res.writeHead(204);
-        res.end();
-      }
-      return;
-    }
-
     if (staticDir && req.method === 'GET' && url.pathname === '/embed-desktop') {
       const grant = mcpViewerGrants.validate(url.searchParams.get('token'));
       if (!grant) {
@@ -4130,7 +3387,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const controlWss = new WebSocketServer({ noServer: true });
   const displayWss = new WebSocketServer({ noServer: true });
   const activityWss = new WebSocketServer({ noServer: true });
-  const mcpViewerWss = new WebSocketServer({ noServer: true });
   const hostBrowserWss = new WebSocketServer({ noServer: true });
 
   activityWss.on('connection', (ws) => {
@@ -4146,7 +3402,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         recentOutputs: listOutputsWithOwners(wsRoot),
         recentClients: listRecentClients(),
         pendingFolderLinkRequests: listPendingFolderLinkRequests(),
-        liveHierarchies: traceRecorderRef?.getLiveHierarchies() ?? [],
+        liveHierarchies: sessionTracker.getLiveHierarchies(),
         shellRuns: shellRuns.listRuns(),
       } satisfies ActivityStreamEvent),
     );
@@ -4191,15 +3447,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
         } else if (parsed.type === 'control.resume') {
           performResume();
         } else if (parsed.type === 'session.reset' && options.vm) {
-          if (demoMode) {
-            ws.send(
-              JSON.stringify({
-                type: 'error',
-                message: 'Session reset is disabled in online demo mode.',
-              }),
-            );
-            return;
-          }
           options.bootstrap?.setVmReconfiguring?.(true);
           try {
             await options.vm.reset();
@@ -4255,12 +3502,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
       // Prevent unhandled socket errors from crashing Hub
     });
     // Route WebSocket upgrades (e.g. Vite / Next.js HMR) for `<name|port>.hi0.localhost` directly to guest dev server
-    if (!demoMode) {
-      const portlessTarget = parsePortlessHost(req.headers.host);
-      if (portlessTarget) {
-        void devPortProxy.handlePortlessUpgrade(req, socket, head, portlessTarget);
-        return;
-      }
+    const portlessTarget = parsePortlessHost(req.headers.host);
+    if (portlessTarget) {
+      void devPortProxy.handlePortlessUpgrade(req, socket, head, portlessTarget);
+      return;
     }
 
     if (!isAllowedHost(req.headers.host, extraAllowedHosts)) {
@@ -4278,24 +3523,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     } catch {
       socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
       socket.destroy();
-      return;
-    }
-
-    if (url.pathname === '/ws/mcp-viewer') {
-      if (!isAllowedMcpViewerOrigin(req.headers.origin, actualPort ?? port, extraAllowedOrigins)) {
-        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-        socket.destroy();
-        return;
-      }
-      const grant = mcpViewerGrants.validate(url.searchParams.get('token'));
-      if (!grant) {
-        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-        socket.destroy();
-        return;
-      }
-      mcpViewerWss.handleUpgrade(req, socket, head, (ws) => {
-        mcpAppLive.attachWebSocket(ws, grant);
-      });
       return;
     }
 
@@ -4385,28 +3612,23 @@ export async function createHubServer(options: HubServerOptions = {}) {
     );
   }
 
-  if (!demoMode && (options.hostHomeDir || (port !== 0 && options.vm))) {
+  if (options.hostHomeDir || (port !== 0 && options.vm)) {
     try {
       syncOsUsersWithHostMcpClients();
     } catch {
       // Non-fatal if host home config cannot be inspected during startup
     }
   }
-  if (!demoMode && dockerRelay.isEnabled()) {
-    void dockerRelay.ensureStarted().catch(() => false);
+  if (options.hostBrowser === undefined) {
+    await reapOrphanedHostBrowser(hostBrowserProfileDir).catch(() => null);
   }
-  if (egressProxy) {
-    await egressProxy.start().catch(() => null);
-    await egressProxy.startBrowserListener().catch(() => null);
-  }
-  if (credentialProxy) {
-    await credentialProxy.start().catch(() => null);
-  }
-  if (!demoMode && options.vm?.applyNetworkEgressPolicy) {
-    egressRefresher.sync({
-      mode: systemPreferences.network.mode,
-      allowedDomains: systemPreferences.network.allowedDomains,
-    });
+  await egressProxy.start().catch(() => null);
+  await egressProxy.startBrowserListener().catch(() => null);
+  if (options.vm) {
+    const gwEndpoint = await resolveContainerEgressEndpoint().catch(() => null);
+    if (gwEndpoint) {
+      options.vm.setEgressProxyEndpoint?.(gwEndpoint);
+    }
   }
 
   return {
@@ -4418,13 +3640,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
     previewOrigin: previewInfo.origin,
     arbiter,
     requestHumanHandoff,
+    runMcpTool,
     async close() {
-      egressRefresher.stop();
+      osUsers.close();
       await hostBrowserRoutes.close();
       await workspacePreview.close();
-      await credentialProxy?.stop();
-      await egressProxy?.stop();
-      demoDirector?.stop();
+      await egressProxy.stop();
       abortActiveCodeModeRuns();
       codeModeDispatcher?.close();
       controlCoordinator.dispose();
@@ -4432,19 +3653,14 @@ export async function createHubServer(options: HubServerOptions = {}) {
       shellRuns.dispose();
       mcpRuntime.close();
       await devPortProxy.close();
-      await dockerRelay.stop();
-      await hostFsRelay.stop();
-      await traceRecorder.flush();
       shadow?.disconnect();
       shutdownJpegWorker();
       displayMux.close();
-      mcpAppLive.closeAll();
       for (const client of controlClients) client.close();
       for (const client of activityClients) client.close();
       controlWss.close();
       displayWss.close();
       activityWss.close();
-      mcpViewerWss.close();
       hostBrowserWss.close();
       httpServer.closeIdleConnections?.();
       httpServer.closeAllConnections?.();

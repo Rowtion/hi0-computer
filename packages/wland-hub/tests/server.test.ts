@@ -124,23 +124,32 @@ test('hub /api/mcp/tools and /api/mcp/call enforce HUMAN_IN_CONTROL, STALE_EPOCH
       ['hi0_search', 'hi0_execute', 'hi0_screenshot', 'human_takeover'],
     );
 
-    const blockedRes = await fetch(`${hub.url}/api/mcp/call`, {
+    // External /api/mcp/call strictly enforces Code Mode (blocks V1 primitives like workspace_files)
+    const extBlockedRes = await fetch(`${hub.url}/api/mcp/call`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ tool: 'workspace_files', input: { action: 'list' } }),
     });
-    const blocked = (await blockedRes.json()) as { ok: boolean; error?: { code: string } };
+    const extBlocked = (await extBlockedRes.json()) as { ok: boolean; error?: { code: string } };
+    assert.equal(extBlocked.ok, false);
+    assert.equal(extBlocked.error?.code, 'ACTION_BLOCKED');
+
+    // Internal Code Mode SDK RPC enforces HUMAN_IN_CONTROL, workspace_files, and STALE_EPOCH
+    const blocked = await hub.runMcpTool(
+      'workspace_files',
+      { action: 'list' },
+      { trustedInternalAdmin: true },
+    );
     assert.equal(blocked.ok, false);
     assert.equal(blocked.error?.code, 'HUMAN_IN_CONTROL');
 
     hub.arbiter.handback('local-console');
 
-    const readRes = await fetch(`${hub.url}/api/mcp/call`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders },
-      body: JSON.stringify({ tool: 'workspace_files', input: { action: 'read', path: 'out/hello.txt' } }),
-    });
-    const readBody = (await readRes.json()) as {
+    const readBody = (await hub.runMcpTool(
+      'workspace_files',
+      { action: 'read', path: 'out/hello.txt' },
+      { trustedInternalAdmin: true },
+    )) as {
       ok: boolean;
       epoch: number;
       data?: { content: string };
@@ -149,12 +158,11 @@ test('hub /api/mcp/tools and /api/mcp/call enforce HUMAN_IN_CONTROL, STALE_EPOCH
     assert.equal(readBody.epoch, 1);
     assert.equal(readBody.data?.content, 'hi0-ok');
 
-    const staleRes = await fetch(`${hub.url}/api/mcp/call`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders },
-      body: JSON.stringify({ tool: 'ui_act', input: { action: 'click', ref: '@e0:s1:n1' } }),
-    });
-    const staleBody = (await staleRes.json()) as { ok: boolean; error?: { code: string } };
+    const staleBody = await hub.runMcpTool(
+      'ui_act',
+      { action: 'click', ref: '@e0:s1:n1' },
+      { trustedInternalAdmin: true },
+    );
     assert.equal(staleBody.ok, false);
     assert.equal(staleBody.error?.code, 'STALE_EPOCH');
 
@@ -287,7 +295,8 @@ test('hub /mcp Streamable HTTP, /api/mcp/connect-info, and /ws/activity stream c
     const sessionId = initRes.headers.get('mcp-session-id');
     assert.ok(sessionId);
 
-    const blockedRes = await fetch(`${hub.url}/mcp`, {
+    // External /mcp blocks hidden V1 shell_exec while allowing active Code Mode tools (hi0_search)
+    const blockedExtRes = await fetch(`${hub.url}/mcp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessionId!, ...mcpAuth },
       body: JSON.stringify({
@@ -297,31 +306,43 @@ test('hub /mcp Streamable HTTP, /api/mcp/connect-info, and /ws/activity stream c
         params: { name: 'shell_exec', arguments: { command: 'echo blocked' } },
       }),
     });
-    const blockedBody = (await blockedRes.json()) as { result: { isError: boolean } };
-    assert.equal(blockedBody.result.isError, true);
+    const blockedExtBody = (await blockedExtRes.json()) as { result: { isError: boolean } };
+    assert.equal(blockedExtBody.result.isError, true);
+
+    // Internal Code Mode SDK shell_exec emits activity.blocked during HUMAN_TAKEOVER
+    const blockedInternal = await hub.runMcpTool(
+      'shell_exec',
+      { command: 'echo blocked' },
+      { client: 'claude-code', userId: 'claude-code', token: userJson.token },
+    );
+    assert.equal(blockedInternal.ok, false);
 
     hub.arbiter.handback('console');
 
-    const okRes = await fetch(`${hub.url}/mcp`, {
+    const searchRes = await fetch(`${hub.url}/mcp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessionId!, ...mcpAuth },
       body: JSON.stringify({
         jsonrpc: '2.0',
-        id: 3,
+        id: 20,
         method: 'tools/call',
-        params: {
-          name: 'shell_exec',
-          arguments: {
-            command: 'python3 analyze.py',
-            declare: {
-              outputs: [{ path: '/workspace/out/result.csv', title: '销售分析结果表' }],
-            },
-          },
-        },
+        params: { name: 'hi0_search', arguments: { query: 'files' } },
       }),
     });
-    const okBody = (await okRes.json()) as { result: { isError: boolean } };
-    assert.equal(okBody.result.isError, false);
+    const searchBody = (await searchRes.json()) as { result: { isError: boolean } };
+    assert.equal(searchBody.result.isError, false);
+
+    const okInternal = await hub.runMcpTool(
+      'shell_exec',
+      {
+        command: 'python3 analyze.py',
+        declare: {
+          outputs: [{ path: '/workspace/out/result.csv', title: '销售分析结果表' }],
+        },
+      },
+      { client: 'claude-code', userId: 'claude-code', token: userJson.token },
+    );
+    assert.equal(okInternal.ok, true);
 
     await new Promise((r) => setTimeout(r, 80));
 

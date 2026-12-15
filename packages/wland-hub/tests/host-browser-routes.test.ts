@@ -981,26 +981,22 @@ test('/ws/host-browser enforces origin/host auth, streams binary JPEG frames, an
     await new Promise((r) => setTimeout(r, 60));
     assert.equal(mock.dispatchedInputs.length, 3, 'Input must be blocked again after handback to AGENT_CONTROL');
 
-    // Trigger Agent ui_observe + ui_act click via /api/mcp/call and verify cursor broadcast over /ws/host-browser
-    const obsRes = (await (
-      await fetch(`${hub.url}/api/mcp/call`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ tool: 'ui_observe', input: { app: 'chromium' } }),
-      })
-    ).json()) as { ok: boolean; data?: { nodes?: Array<{ ref: string }> } };
+    // Trigger Agent ui_observe + ui_act click via internal Code Mode RPC runner and verify cursor broadcast over /ws/host-browser
+    const obsRes = (await hub.runMcpTool(
+      'ui_observe',
+      { app: 'chromium' },
+      { trustedInternalAdmin: true },
+    )) as { ok: boolean; data?: { nodes?: Array<{ ref: string }> } };
     assert.equal(obsRes.ok, true);
     const ref = obsRes.data?.nodes?.[0]?.ref;
     assert.ok(ref);
 
     const cursorPromise = waitForWsMessage(ws1, (m) => !m.isBinary && m.json?.type === 'cursor');
-    const actRes = (await (
-      await fetch(`${hub.url}/api/mcp/call`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ tool: 'ui_act', input: { action: 'click', ref } }),
-      })
-    ).json()) as { ok: boolean };
+    const actRes = (await hub.runMcpTool(
+      'ui_act',
+      { action: 'click', ref },
+      { trustedInternalAdmin: true },
+    )) as { ok: boolean };
     assert.equal(actRes.ok, true);
     const cursorMsg = await cursorPromise;
     assert.equal(cursorMsg.json?.x, 320);

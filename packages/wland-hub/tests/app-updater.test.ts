@@ -404,23 +404,17 @@ test('buildMacAtomicSwapScript safely quotes paths containing spaces', () => {
   assert.match(script, /\/usr\/bin\/open -n "\$TARGET" --args --show-window/);
 });
 
-test('Windows self-update quotes /D= for spaces, enforces Authenticode with actionable error, and writes win-shell handoff file', async () => {
+test('Windows self-update uses Inno Setup flags, reports canSelfUpdate=false when unsigned, enforces Authenticode, and writes win-shell handoff file', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hi0-win-p09-'));
   const installDir = join(root, 'Program Files', 'Hi0');
   mkdirSync(join(installDir, 'runtime'), { recursive: true });
   writeFileSync(join(installDir, 'Hi0.exe'), 'MZ_DUMMY');
 
-  const stub = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(64, 0x90)]);
-  const payload = Buffer.from('PK\x03\x04TEST_PAYLOAD');
-  const trailer = Buffer.alloc(24);
-  trailer.writeBigUInt64LE(BigInt(stub.length), 0);
-  trailer.writeBigUInt64LE(BigInt(payload.length), 8);
-  trailer.write('HI0SFX01', 16, 'ascii');
-  const sfxBytes = Buffer.concat([stub, payload, trailer]);
-  const sfxSha = sha256Hex(sfxBytes);
+  const installerBytes = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(128, 0x90)]);
+  const installerSha = sha256Hex(installerBytes);
 
   try {
-    // 1. PowerShell 5.1 Start-Process quoting keeps C:\Program Files\Hi0 intact
+    // 1. Inno Setup silent arguments keep C:\Program Files\Hi0 intact and pass /VERYSILENT ... /RELAUNCH
     const psScript = buildWindowsApplyUpdateScript({
       stagedExePath: 'C:\\Temp\\Hi0-0.3.0-setup.exe',
       targetInstallDir: 'C:\\Program Files\\Hi0\\',
@@ -428,15 +422,43 @@ test('Windows self-update quotes /D= for spaces, enforces Authenticode with acti
       shellPid: 7777,
     });
     assert.ok(psScript.includes("$cleanTargetDir = $targetDir.TrimEnd('\\', '/')"));
-    assert.ok(psScript.includes("'/D=\"' + $cleanTargetDir + '\"'"));
+    assert.ok(psScript.includes("'/VERYSILENT'"));
+    assert.ok(psScript.includes("'/SUPPRESSMSGBOXES'"));
+    assert.ok(psScript.includes("'/NORESTART'"));
+    assert.ok(psScript.includes("'/SP-'"));
+    assert.ok(psScript.includes("'/DIR=\"' + $cleanTargetDir + '\"'"));
+    assert.ok(psScript.includes("'/RELAUNCH'"));
 
-    // 2. Default verifyWindowsAuthenticode=true rejects unsigned installer with actionable GitHub Releases error
+    // 2. Unsigned Windows build (no signer subject/thumbprint) fails fast with canSelfUpdate()=false without downloading
+    let unsignedDownloadAttempted = false;
     const unsignedUpdater = new MacAppUpdater({
       cacheDir: join(root, 'cache-unsigned'),
       targetAppPath: installDir,
       shellPid: 7777,
       platform: 'win32',
-      fetchFn: async () => makeByteResponse(sfxBytes),
+      fetchFn: async () => {
+        unsignedDownloadAttempted = true;
+        return makeByteResponse(installerBytes);
+      },
+    });
+    assert.equal(unsignedUpdater.canSelfUpdate(), false);
+    const unsignedBlockedSnap = await unsignedUpdater.downloadAndStage({
+      version: '0.3.0',
+      url: 'https://dl.hi0.app/releases/v0.3.0/Hi0-0.3.0-win-x64-setup.exe',
+      sha256: installerSha,
+      sizeBytes: installerBytes.byteLength,
+    });
+    assert.equal(unsignedBlockedSnap.phase, 'error');
+    assert.equal(unsignedDownloadAttempted, false);
+
+    // 2b. Configured signer with unsigned downloaded PE rejects with actionable NotSigned + GitHub Releases error
+    const badSigUpdater = new MacAppUpdater({
+      cacheDir: join(root, 'cache-badsig'),
+      targetAppPath: installDir,
+      shellPid: 7777,
+      platform: 'win32',
+      expectedWindowsSignerSubject: 'CN=Hi0 Computer',
+      fetchFn: async () => makeByteResponse(installerBytes),
       execFileFn: async () => {
         const err = Object.assign(new Error('Command failed: powershell.exe'), {
           stdout: 'INVALID:NotSigned\r\n',
@@ -445,18 +467,17 @@ test('Windows self-update quotes /D= for spaces, enforces Authenticode with acti
         throw err;
       },
     });
-    const unsignedSnap = await unsignedUpdater.downloadAndStage({
+    const unsignedSnap = await badSigUpdater.downloadAndStage({
       version: '0.3.0',
       url: 'https://dl.hi0.app/releases/v0.3.0/Hi0-0.3.0-win-x64-setup.exe',
-      sha256: sfxSha,
-      sizeBytes: sfxBytes.byteLength,
+      sha256: installerSha,
+      sizeBytes: installerBytes.byteLength,
     });
     assert.equal(unsignedSnap.phase, 'error');
     assert.match(unsignedSnap.error ?? '', /NotSigned/i);
     assert.ok((unsignedSnap.error ?? '').includes(HI0_GITHUB_RELEASES_URL));
 
-    // 3. Valid Authenticode signature stages installer, and applyUpdateAndRestart writes handoff file
-    //    without spawning inside Node's Job Object when win-shell handoff is configured
+    // 3. Configured signer enables canSelfUpdate()=true, stages PE installer, and writes win-shell handoff file
     const handoffFile = join(root, 'handoff', 'pending-update.json');
     const spawnedDirect: string[] = [];
     const signedUpdater = new MacAppUpdater({
@@ -464,19 +485,21 @@ test('Windows self-update quotes /D= for spaces, enforces Authenticode with acti
       targetAppPath: installDir,
       shellPid: 7777,
       platform: 'win32',
+      expectedWindowsSignerSubject: 'CN=Hi0 Computer',
       windowsUpdateHandoffFile: handoffFile,
       windowsUpdateHandoffFallbackMs: 60,
-      fetchFn: async () => makeByteResponse(sfxBytes),
+      fetchFn: async () => makeByteResponse(installerBytes),
       execFileFn: async () => ({ stdout: 'VALID:CN=Hi0 Computer\r\n', stderr: '' }),
       spawnDetachedFn: (scriptPath) => {
         spawnedDirect.push(scriptPath);
       },
     });
+    assert.equal(signedUpdater.canSelfUpdate(), true);
     const signedSnap = await signedUpdater.downloadAndStage({
       version: '0.3.0',
       url: 'https://dl.hi0.app/releases/v0.3.0/Hi0-0.3.0-win-x64-setup.exe',
-      sha256: sfxSha,
-      sizeBytes: sfxBytes.byteLength,
+      sha256: installerSha,
+      sizeBytes: installerBytes.byteLength,
     });
     assert.equal(signedSnap.phase, 'ready_to_restart');
 

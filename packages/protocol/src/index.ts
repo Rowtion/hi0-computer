@@ -1,172 +1,164 @@
 import { z } from 'zod';
 
-export const ControlStateSchema = z.enum([
-  'AGENT_CONTROL',
-  'HUMAN_TAKEOVER',
-  'AWAITING_HUMAN',
-  'PAUSED',
+export type ControlState =
+  | 'AGENT_CONTROL'
+  | 'HUMAN_TAKEOVER'
+  | 'AWAITING_HUMAN'
+  | 'PAUSED';
+
+export type ActionTier = 'T0' | 'T1' | 'T2' | 'T2.5' | 'T3';
+
+export interface Disposition {
+  delivery: 'not_delivered' | 'dispatched' | 'confirmed';
+  retry: 'safe' | 'reobserve_first';
+}
+
+export type ErrorCode =
+  | 'HUMAN_IN_CONTROL'
+  | 'STALE_EPOCH'
+  | 'STALE_REF'
+  | 'WINDOW_NOT_FOUND'
+  | 'SEMANTIC_UNAVAILABLE'
+  | 'ACTION_BLOCKED'
+  | 'TIMEOUT'
+  | 'RATE_LIMITED'
+  | 'PAYLOAD_TOO_LARGE'
+  | 'EXEC_FAILED'
+  | 'SCRIPT_ERROR'
+  | 'INTERNAL_ERROR';
+
+export const TakeoverKindSchema = z.enum([
+  'login',
+  '2fa',
+  'captcha',
+  'payment',
+  'review',
+  'other',
 ]);
-export type ControlState = z.infer<typeof ControlStateSchema>;
-
-export const ActionTierSchema = z.enum(['T0', 'T1', 'T2', 'T2.5', 'T3']);
-export type ActionTier = z.infer<typeof ActionTierSchema>;
-
-export const DispositionSchema = z.object({
-  delivery: z.enum(['not_delivered', 'dispatched', 'confirmed']),
-  retry: z.enum(['safe', 'reobserve_first']),
-});
-export type Disposition = z.infer<typeof DispositionSchema>;
-
-export const ErrorCodeSchema = z.enum([
-  'HUMAN_IN_CONTROL',
-  'STALE_EPOCH',
-  'STALE_REF',
-  'WINDOW_NOT_FOUND',
-  'SEMANTIC_UNAVAILABLE',
-  'ACTION_BLOCKED',
-  'TIMEOUT',
-  'INTERNAL_ERROR',
-]);
-export type ErrorCode = z.infer<typeof ErrorCodeSchema>;
-
-export const TakeoverKindSchema = z.enum(['login', '2fa', 'captcha', 'review']);
 export type TakeoverKind = z.infer<typeof TakeoverKindSchema>;
 
-export const ChannelKindSchema = z.enum(['cdp', 'atspi', 'compositor']);
-export type ChannelKind = z.infer<typeof ChannelKindSchema>;
+export type ChannelKind = 'cdp' | 'atspi' | 'compositor';
 
-export const WindowDescriptorSchema = z.object({
-  windowId: z.string().min(1),
-  connId: z.number().int().nonnegative(),
-  surfaceId: z.number().int().nonnegative(),
-  pid: z.number().int().positive().nullable(),
-  appId: z.string(),
-  title: z.string(),
-  x: z.number(),
-  y: z.number(),
-  width: z.number().nonnegative(),
-  height: z.number().nonnegative(),
-  gx: z.number(),
-  gy: z.number(),
-  gw: z.number().nonnegative(),
-  gh: z.number().nonnegative(),
-  z: z.number().int(),
-  focused: z.boolean(),
-  channels: z.array(ChannelKindSchema),
-});
-export type WindowDescriptor = z.infer<typeof WindowDescriptorSchema>;
+export interface WindowDescriptor {
+  windowId: string;
+  connId: number;
+  surfaceId: number;
+  pid: number | null;
+  appId: string;
+  title: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  gx: number;
+  gy: number;
+  gw: number;
+  gh: number;
+  z: number;
+  focused: boolean;
+  channels: ChannelKind[];
+}
 
-export const ActivityHighlightKindSchema = z.enum(['element', 'click', 'drag', 'stroke', 'move']);
-export type ActivityHighlightKind = z.infer<typeof ActivityHighlightKindSchema>;
+export type ActivityHighlightKind = 'element' | 'click' | 'drag' | 'stroke' | 'move';
 
-export const ActivityHighlightPointSchema = z.object({
-  x: z.number(),
-  y: z.number(),
-});
-export type ActivityHighlightPoint = z.infer<typeof ActivityHighlightPointSchema>;
+export interface ActivityHighlightPoint {
+  x: number;
+  y: number;
+}
 
-export const ActivityHighlightSchema = z.object({
-  x: z.number(),
-  y: z.number(),
-  width: z.number().nonnegative(),
-  height: z.number().nonnegative(),
-  space: z.literal('viewport_logical'),
-  kind: ActivityHighlightKindSchema.optional(),
-  from: ActivityHighlightPointSchema.optional(),
-  to: ActivityHighlightPointSchema.optional(),
-  points: z.array(ActivityHighlightPointSchema).optional(),
-  durationMs: z.number().nonnegative().optional(),
-});
+export interface ActivityHighlight {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  space: 'viewport_logical';
+  kind?: ActivityHighlightKind;
+  from?: ActivityHighlightPoint;
+  to?: ActivityHighlightPoint;
+  points?: ActivityHighlightPoint[];
+  durationMs?: number;
+}
 
-export const ActivitySummaryI18nSchema = z.object({
-  key: z.string().min(1),
-  params: z.record(z.string(), z.union([z.string(), z.number()])).optional(),
-});
-export type ActivitySummaryI18n = z.infer<typeof ActivitySummaryI18nSchema>;
+export interface ActivitySummaryI18n {
+  key: string;
+  params?: Record<string, string | number>;
+}
 
-export const HubServerEventSchema = z.discriminatedUnion('type', [
-  z.object({
-    type: z.literal('session.state'),
-    seq: z.number().int().nonnegative(),
-    epoch: z.number().int().nonnegative(),
-    state: ControlStateSchema,
-    controllerClientId: z.string().nullable(),
-    locked: z.boolean().optional(),
-    takeover: z
-      .object({
-        windowId: z.string().min(1),
-        kind: TakeoverKindSchema,
-        reason: z.string(),
-      })
-      .optional(),
-  }),
-  z.object({
-    type: z.literal('windows.sync'),
-    seq: z.number().int().nonnegative(),
-    epoch: z.number().int().nonnegative(),
-    viewport: z.object({
-      width: z.literal(1280),
-      height: z.literal(800),
-      scale: z.literal(1),
-    }),
-    windows: z.array(WindowDescriptorSchema),
-  }),
-  z.object({
-    type: z.literal('action.intent'),
-    seq: z.number().int().nonnegative(),
-    epoch: z.number().int().nonnegative(),
-    actionId: z.string().min(1),
-    tier: ActionTierSchema,
-    tool: z.string().min(1),
-    windowId: z.string().min(1).optional(),
-    summary: z.string(),
-    summaryI18n: ActivitySummaryI18nSchema.optional(),
-    highlight: ActivityHighlightSchema.optional(),
-  }),
-  z.object({
-    type: z.literal('action.result'),
-    seq: z.number().int().nonnegative(),
-    epoch: z.number().int().nonnegative(),
-    actionId: z.string().min(1),
-    ok: z.boolean(),
-    elapsedMs: z.number().nonnegative(),
-    disposition: DispositionSchema,
-    errorCode: ErrorCodeSchema.optional(),
-    workspaceDiff: z.array(z.string()).optional(),
-  }),
-  z.object({
-    type: z.literal('takeover.requested'),
-    seq: z.number().int().nonnegative(),
-    epoch: z.number().int().nonnegative(),
-    windowId: z.string().min(1),
-    kind: TakeoverKindSchema,
-    reason: z.string(),
-  }),
-  z.object({
-    type: z.literal('wallpaper.changed'),
-    seq: z.number().int().nonnegative(),
-    hasCustom: z.boolean(),
-    url: z.string().nullable(),
-    updatedAt: z.number().nullable(),
-    state: z.unknown().nullable().optional(),
-  }),
-  z.object({
-    type: z.literal('theme.changed'),
-    seq: z.number().int().nonnegative(),
-    epoch: z.number().int().nonnegative(),
-    theme: z.enum(['light', 'dark']),
-    preference: z.enum(['system', 'light', 'dark']).optional(),
-    source: z.string().optional(),
-  }),
-  z.object({
-    type: z.literal('locale.changed'),
-    seq: z.number().int().nonnegative(),
-    epoch: z.number().int().nonnegative(),
-    locale: z.enum(['zh-Hans', 'en']),
-    source: z.string().optional(),
-  }),
-]);
-export type HubServerEvent = z.infer<typeof HubServerEventSchema>;
+export type HubServerEvent =
+  | {
+      type: 'session.state';
+      seq: number;
+      epoch: number;
+      state: ControlState;
+      controllerClientId: string | null;
+      locked?: boolean;
+      takeover?: {
+        windowId: string;
+        kind: TakeoverKind;
+        reason: string;
+      };
+    }
+  | {
+      type: 'windows.sync';
+      seq: number;
+      epoch: number;
+      viewport: { width: 1280; height: 800; scale: 1 };
+      windows: WindowDescriptor[];
+    }
+  | {
+      type: 'action.intent';
+      seq: number;
+      epoch: number;
+      actionId: string;
+      tier: ActionTier;
+      tool: string;
+      windowId?: string;
+      summary: string;
+      summaryI18n?: ActivitySummaryI18n;
+      highlight?: ActivityHighlight;
+    }
+  | {
+      type: 'action.result';
+      seq: number;
+      epoch: number;
+      actionId: string;
+      ok: boolean;
+      elapsedMs: number;
+      disposition: Disposition;
+      errorCode?: ErrorCode;
+      workspaceDiff?: string[];
+    }
+  | {
+      type: 'takeover.requested';
+      seq: number;
+      epoch: number;
+      windowId: string;
+      kind: TakeoverKind;
+      reason: string;
+    }
+  | {
+      type: 'wallpaper.changed';
+      seq: number;
+      hasCustom: boolean;
+      url: string | null;
+      updatedAt: number | null;
+      state?: unknown | null;
+    }
+  | {
+      type: 'theme.changed';
+      seq: number;
+      epoch: number;
+      theme: 'light' | 'dark';
+      preference?: 'system' | 'light' | 'dark';
+      source?: string;
+    }
+  | {
+      type: 'locale.changed';
+      seq: number;
+      epoch: number;
+      locale: 'zh-Hans' | 'en';
+      source?: string;
+    };
 
 export const HubClientCommandSchema = z.discriminatedUnion('type', [
   z.object({
@@ -193,7 +185,7 @@ export const HubClientCommandSchema = z.discriminatedUnion('type', [
 ]);
 export type HubClientCommand = z.infer<typeof HubClientCommandSchema>;
 
-/** Frozen V1 orthogonal MCP tool list (exactly 12 primitives). */
+/** Internal orthogonal runtime primitives invoked via Code Mode `hi0.*` SDK RPCs. */
 export const MCP_TOOL_NAMES = [
   'app_list',
   'app_launch',
@@ -211,7 +203,7 @@ export const MCP_TOOL_NAMES = [
 
 export type PrimitiveMcpToolName = (typeof MCP_TOOL_NAMES)[number];
 
-/** Compact 4-tool Code Mode MCP surface (Cloudflare Code Mode / Programmatic Tool Calling). */
+/** Compact 4-tool Code Mode MCP surface (the ONLY tools exposed to external MCP clients). */
 export const CODE_MODE_TOOL_NAMES = [
   'hi0_search',
   'hi0_execute',
@@ -221,7 +213,7 @@ export const CODE_MODE_TOOL_NAMES = [
 
 export type CodeModeToolName = (typeof CODE_MODE_TOOL_NAMES)[number];
 
-/** Complete set of MCP tools executable by Hi0 Hub (12 V1 primitives + Code Mode tools). */
+/** Complete set of internal + Code Mode tool names supported inside Hi0 Hub. */
 export const ALL_MCP_TOOL_NAMES = [
   ...MCP_TOOL_NAMES,
   'hi0_search',
@@ -288,15 +280,4 @@ export function parseNodeRef(ref: string): ParsedNodeRef | null {
     snapId: match[2],
     nodeId: match[3],
   };
-}
-
-export function assertRefEpoch(ref: string, currentEpoch: number): ParsedNodeRef {
-  const parsed = parseNodeRef(ref);
-  if (!parsed) {
-    throw new Error(`Invalid node ref format: ${ref}`);
-  }
-  if (parsed.epoch !== currentEpoch) {
-    throw new Error(`Stale node ref epoch ${parsed.epoch}; current epoch is ${currentEpoch}`);
-  }
-  return parsed;
 }

@@ -43,7 +43,7 @@ test('ShellRunRegistry streams redacted chunks and cancels running jobs cleanly'
   registry.dispose();
 });
 
-test('Hub streams foreground and background shell_exec over /ws/activity and supports /api/shell/runs/:id/cancel', async () => {
+test('Hub streams redacted shell_exec over /ws/activity, cancels on human lock, and retires orphan /api/shell/runs routes', async () => {
   const workDir = mkdtempSync(join(tmpdir(), 'hi0-shell-stream-'));
   const hub = await createHubServer({
     host: '127.0.0.1',
@@ -101,59 +101,44 @@ test('Hub streams foreground and background shell_exec over /ws/activity and sup
     });
     const userJson = (await userRes.json()) as { token?: string };
     assert.ok(userJson.token);
-    const mcpAuth = { Authorization: `Bearer ${userJson.token}` };
 
-    const installRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/install`, {
+    // Retired orphan /api/shell/runs endpoints return 404
+    const retiredList = await fetch(`${hub.url}/api/shell/runs`, { headers: authHeaders });
+    assert.equal(retiredList.status, 404);
+    const retiredCancel = await fetch(`${hub.url}/api/shell/runs/run-1/cancel`, {
       method: 'POST',
       headers: authHeaders,
     });
-    assert.equal(installRes.status, 200);
+    assert.equal(retiredCancel.status, 404);
 
-    const mcpUrl = `${hub.url}/mcp?user=claude-code`;
-    // Initialize MCP session first (matching standard Streamable HTTP MCP handshake)
-    const initResp = await fetch(mcpUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json, text/event-stream',
-        ...mcpAuth,
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 0,
-        method: 'initialize',
-        params: {
-          protocolVersion: '2025-03-26',
-          capabilities: {},
-          clientInfo: { name: 'shell-test-client', version: '1.0.0' },
-        },
-      }),
-    });
-    assert.equal(initResp.status, 200);
-    const mcpSessionId = initResp.headers.get('mcp-session-id') ?? '';
-    const mcpHeaders: Record<string, string> = {
-      'Content-Type': 'application/json',
-      Accept: 'application/json, text/event-stream',
-      ...mcpAuth,
-      ...(mcpSessionId ? { 'Mcp-Session-Id': mcpSessionId } : {}),
-    };
+    // 1. Short foreground shell_exec streams redacted shell.start / shell.chunk / shell.done
+    const quickRes = await hub.runMcpTool(
+      'shell_exec',
+      { command: 'echo hello' },
+      { client: 'claude-code', userId: 'claude-code', token: userJson.token },
+    );
+    assert.equal(quickRes.ok, true);
+    await new Promise((r) => setTimeout(r, 80));
 
-    // 1. Start a long foreground shell_exec and cancel it mid-flight via HTTP API
-    const fgPromise = fetch(mcpUrl, {
-      method: 'POST',
-      headers: mcpHeaders,
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'tools/call',
-        params: {
-          name: 'shell_exec',
-          arguments: { command: 'sleep 10' },
-        },
-      }),
-    });
+    assert.ok(
+      wsEvents.some(
+        (ev) => ev.type === 'shell.start' && (ev.run as { command?: string })?.command === 'echo hello',
+      ),
+      'Expected shell.start event',
+    );
+    const chunkEvs = wsEvents.filter((ev) => ev.type === 'shell.chunk');
+    assert.ok(chunkEvs.length > 0, 'Expected shell.chunk events');
+    const combinedChunks = chunkEvs.map((e) => String(e.chunk ?? '')).join('');
+    assert.doesNotMatch(combinedChunks, /ghp_1234567890/);
+    assert.match(combinedChunks, /\[redacted\]/);
 
-    // Wait for shell.start event
+    // 2. Long foreground shell_exec is aborted cleanly when human engages hard takeover lock
+    const fgPromise = hub.runMcpTool(
+      'shell_exec',
+      { command: 'sleep 10' },
+      { client: 'claude-code', userId: 'claude-code', token: userJson.token },
+    );
+
     let fgRunId = '';
     for (let i = 0; i < 40; i += 1) {
       const startEv = wsEvents.find(
@@ -165,67 +150,26 @@ test('Hub streams foreground and background shell_exec over /ws/activity and sup
       }
       await new Promise((r) => setTimeout(r, 25));
     }
-    assert.ok(fgRunId, 'Expected shell.start event for foreground shell_exec');
+    assert.ok(fgRunId, 'Expected shell.start event for long foreground shell_exec');
 
-    const cancelResp = await fetch(`${hub.url}/api/shell/runs/${encodeURIComponent(fgRunId)}/cancel`, {
+    const lockRes = await fetch(`${hub.url}/api/control/takeover`, {
       method: 'POST',
-      headers: authHeaders,
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ clientId: 'console', locked: true }),
     });
-    assert.equal(cancelResp.status, 200);
-    const cancelJson = (await cancelResp.json()) as { ok: boolean; cancelled: boolean; run: { status: string } };
-    assert.equal(cancelJson.ok, true);
-    assert.equal(cancelJson.cancelled, true);
-    assert.equal(cancelJson.run.status, 'cancelled');
+    assert.equal(lockRes.status, 200);
 
-    const fgRes = await fgPromise;
-    assert.equal(fgRes.status, 200);
-
-    // 2. Start a background shell_exec, verify live chunks and cancel via /api/shell/runs/:id/cancel
-    const bgRes = await fetch(mcpUrl, {
-      method: 'POST',
-      headers: mcpHeaders,
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 2,
-        method: 'tools/call',
-        params: {
-          name: 'shell_exec',
-          arguments: { command: 'sleep 20', background: true },
-        },
-      }),
-    });
-    assert.equal(bgRes.status, 200);
-
-    let bgRunId = '';
-    for (let i = 0; i < 40; i += 1) {
-      const startEv = wsEvents.find(
-        (ev) => ev.type === 'shell.start' && (ev.run as { background?: boolean })?.background === true,
-      );
-      if (startEv) {
-        bgRunId = (startEv.run as { runId: string }).runId;
-        break;
-      }
-      await new Promise((r) => setTimeout(r, 25));
-    }
-    assert.ok(bgRunId, 'Expected shell.start event for background shell_exec');
-
-    const listResp = await fetch(`${hub.url}/api/shell/runs`, { headers: authHeaders });
-    assert.equal(listResp.status, 200);
-    const listJson = (await listResp.json()) as { ok: boolean; runs: Array<{ runId: string; output: string }> };
-    assert.equal(listJson.ok, true);
-    const bgItem = listJson.runs.find((r) => r.runId === bgRunId);
-    assert.ok(bgItem);
-    assert.doesNotMatch(bgItem.output, /ghp_1234567890/);
-    assert.match(bgItem.output, /\[redacted\]/);
-
-    const cancelBgResp = await fetch(`${hub.url}/api/shell/runs/${encodeURIComponent(bgRunId)}/cancel`, {
-      method: 'POST',
-      headers: authHeaders,
-    });
-    assert.equal(cancelBgResp.status, 200);
-    const cancelBgJson = (await cancelBgResp.json()) as { cancelled: boolean; run: { status: string } };
-    assert.equal(cancelBgJson.cancelled, true);
-    assert.equal(cancelBgJson.run.status, 'cancelled');
+    await fgPromise;
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(
+      wsEvents.some(
+        (ev) =>
+          ev.type === 'shell.done' &&
+          (ev.run as { runId?: string; status?: string })?.runId === fgRunId &&
+          (ev.run as { status?: string })?.status === 'cancelled',
+      ),
+      'Expected shell.done cancelled event on human takeover lock',
+    );
   } finally {
     ws?.close();
     await hub.close();

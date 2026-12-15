@@ -290,10 +290,13 @@ test('executeUninstall supports WSL 2 on Windows and Docker on Linux', async () 
   }
 });
 
-test('Hub uninstall endpoints enforce confirm flag, support dryRun, and lock in demoMode', async () => {
+test('Hub uninstall endpoints enforce confirm flag, support dryRun, and clean legacy .hi0.bak & hi0-space artifacts', async () => {
   const home = makeTempDir();
   const baseDataDir = join(home, 'data');
   mkdirSync(baseDataDir, { recursive: true });
+  // Seed legacy .hi0.bak artifact to verify cleanup
+  const legacyBak = join(home, '.claude.json.hi0.bak');
+  writeFileSync(legacyBak, '{}', 'utf8');
 
   const mockExec = async (): Promise<UninstallExecResult> => ({
     ok: true,
@@ -315,24 +318,8 @@ test('Hub uninstall endpoints enforce confirm flag, support dryRun, and lock in 
     },
   });
 
-  const demoHub = await createHubServer({
-    port: 0,
-    host: '127.0.0.1',
-    demoMode: true,
-    baseDataDir,
-    hostHomeDir: home,
-    uninstallerDeps: {
-      platform: 'darwin',
-      homeDir: home,
-      env: {},
-      appBundlePath: null,
-      execFn: mockExec,
-    },
-  });
-
   try {
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
-    const demoAuthHeaders = { 'X-Hi0-Session-Token': demoHub.sessionToken };
 
     const planRes = await fetch(`${hub.url}/api/system/uninstall-plan`, { headers: authHeaders });
     assert.equal(planRes.status, 200);
@@ -356,6 +343,7 @@ test('Hub uninstall endpoints enforce confirm flag, support dryRun, and lock in 
     const dryJson = (await dryExec.json()) as { ok: boolean; result: { dryRun: boolean } };
     assert.equal(dryJson.ok, true);
     assert.equal(dryJson.result.dryRun, true);
+    assert.equal(existsSync(legacyBak), true);
 
     const realExec = await fetch(`${hub.url}/api/system/uninstall`, {
       method: 'POST',
@@ -369,6 +357,7 @@ test('Hub uninstall endpoints enforce confirm flag, support dryRun, and lock in 
       }),
     });
     assert.equal(realExec.status, 200);
+    assert.equal(existsSync(legacyBak), false, 'Legacy .hi0.bak file must be cleaned on uninstall');
     const bootAfter = await fetch(`${hub.url}/api/system/bootstrap`, { headers: authHeaders });
     assert.equal(bootAfter.status, 200);
     const bootJson = (await bootAfter.json()) as {
@@ -378,20 +367,8 @@ test('Hub uninstall endpoints enforce confirm flag, support dryRun, and lock in 
     assert.equal(bootJson.ok, true);
     assert.equal(bootJson.bootstrap.phase, 'idle');
     assert.equal(bootJson.bootstrap.ready, false);
-
-    const demoPlan = await fetch(`${demoHub.url}/api/system/uninstall-plan`, {
-      headers: demoAuthHeaders,
-    });
-    assert.equal(demoPlan.status, 403);
-    const demoExec = await fetch(`${demoHub.url}/api/system/uninstall`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...demoAuthHeaders },
-      body: JSON.stringify({ confirm: true, dryRun: true }),
-    });
-    assert.equal(demoExec.status, 403);
   } finally {
     await hub.close();
-    await demoHub.close();
     rmSync(home, { recursive: true, force: true });
   }
 });

@@ -75,7 +75,7 @@ def _rpc(method, params=None):
         payload = (json.dumps({"id": req_id, "method": method, "params": params or {}}, ensure_ascii=False) + "\n").encode("utf-8")
         if len(payload) > _MAX_RPC_FRAME_BYTES:
             raise Hi0RpcError(
-                f"RPC payload for {method} ({len(payload)} bytes) exceeds 3.8 MiB single-call limit; write large files directly via open() in /workspace or /host instead.",
+                f"RPC payload for {method} ({len(payload)} bytes) exceeds 3.8 MiB single-call limit; write large files directly via open() in /workspace or /projects instead.",
                 code="PAYLOAD_TOO_LARGE",
             )
         raw_line = None
@@ -159,7 +159,7 @@ class _UiNamespace:
         """Compact line-oriented @e accessibility/DOM snapshot (~60% fewer tokens than JSON)."""
         return self.observe(app=app, query=query, channel=channel, max_nodes=max_nodes, fmt="compact", **extra)
 
-    def act(self, action, ref=None, query=None, x=None, y=None, text=None, key=None, app=None, steps=None, **extra):
+    def act(self, action, ref=None, query=None, x=None, y=None, text=None, key=None, app=None, **extra):
         params = {"action": action, **extra}
         if ref is not None:
             params["ref"] = ref
@@ -175,29 +175,6 @@ class _UiNamespace:
             params["key"] = key
         if app is not None:
             params["app"] = app
-        if steps is not None:
-            if action == "batch" and isinstance(steps, list) and len(steps) > 12:
-                chunk_results = []
-                total_executed = 0
-                last_res = None
-                for i in range(0, len(steps), 12):
-                    chunk = steps[i : i + 12]
-                    chunk_params = {**params, "steps": chunk}
-                    res = _rpc("ui_act", chunk_params)
-                    last_res = res
-                    if isinstance(res, dict):
-                        chunk_results.append(res)
-                        total_executed += int(res.get("executedSteps", len(chunk)) or len(chunk))
-                    else:
-                        total_executed += len(chunk)
-                return {
-                    "ok": True,
-                    "chunked": True,
-                    "chunks": len(chunk_results),
-                    "executedSteps": total_executed,
-                    "last": last_res,
-                }
-            params["steps"] = steps
         return _rpc("ui_act", params)
 
     def click(self, target=None, x=None, y=None, app=None, **extra):
@@ -244,12 +221,14 @@ class _UiNamespace:
             params["windowId"] = window_id
         return _rpc("ui_act", params)
 
-    def type(self, text, clear=False, submit=False, app=None, **extra):
+    def type(self, text, clear=False, submit=False, press_enter=False, app=None, **extra):
+        press_enter_extra = extra.pop("pressEnter", False)
         params = {"text": text, **extra}
         if clear:
             params["clear"] = True
-        if submit:
+        if submit or press_enter or press_enter_extra:
             params["submit"] = True
+            params["pressEnter"] = True
         if app is not None:
             params["app"] = app
         return _rpc("ui_type", params)
@@ -269,8 +248,9 @@ class _UiNamespace:
             return {"waitedMs": delay_ms, "local": True}
         return _rpc("ui_wait", {"ms": ms, **extra})
 
-    def screenshot(self, target="desktop", app=None, save_as=None, region=None, **extra):
-        params = {"target": target, **extra}
+    def screenshot(self, target=None, scope=None, app=None, save_as=None, region=None, **extra):
+        resolved_target = target if target is not None else (scope if scope is not None else "desktop")
+        params = {"target": resolved_target, **extra}
         if app is not None:
             params["app"] = app
         if save_as is not None:
@@ -324,22 +304,6 @@ def deliver(path, title):
     return _rpc("__hi0_deliver__", {"path": str(path), "title": str(title)})
 
 
-class _NetNamespace:
-    def fetch(self, url, method="GET", headers=None, body=None, timeout_ms=20000):
-        """Host-mediated HTTPS fetch with egress domain allowlist & zero-custody credential substitution."""
-        params = {"url": str(url), "method": str(method or "GET")}
-        if isinstance(headers, dict):
-            params["headers"] = {str(k): str(v) for k, v in headers.items()}
-        if body is not None:
-            params["body"] = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)
-        if timeout_ms is not None:
-            params["timeoutMs"] = int(timeout_ms)
-        return _rpc("__hi0_net_fetch__", params)
-
-
-net = _NetNamespace()
-
-
 def result(value):
     """Set the concise structured return payload for hi0_execute."""
     try:
@@ -352,12 +316,12 @@ def result(value):
 
 
 def out_path(filename):
-    """Resolve a writable output file path (/host/<project> when mounted, else /workspace/out) and ensure parent dirs exist."""
+    """Resolve a writable output file path (/projects/<name> when in a linked project, else /workspace/out) and ensure parent dirs exist."""
     rel = str(filename or "").strip().lstrip("/")
     if not rel:
         raise ValueError("filename is required")
     cwd = os.getcwd()
-    if cwd.startswith("/host/"):
+    if cwd.startswith("/projects/"):
         base = cwd
     elif os.path.isdir("/workspace"):
         base = "/workspace/out"
@@ -470,7 +434,7 @@ function rpc(method, params = {}) {
       const err = new Error(
         'RPC payload for ' +
           method +
-          ' exceeds 3.8 MiB single-call limit; write large files directly via fs in /workspace or /host instead.',
+          ' exceeds 3.8 MiB single-call limit; write large files directly via fs in /workspace or /projects instead.',
       );
       err.code = 'PAYLOAD_TOO_LARGE';
       reject(err);
@@ -502,22 +466,7 @@ const hi0 = {
     observe: (opts = {}) => rpc('ui_observe', typeof opts === 'string' ? { app: opts } : opts),
     snapshot: (opts = {}) =>
       rpc('ui_observe', { ...(typeof opts === 'string' ? { app: opts } : opts), format: 'compact' }),
-    act: async (action, opts = {}) => {
-      if (action === 'batch' && Array.isArray(opts.steps) && opts.steps.length > 12) {
-        const steps = opts.steps;
-        let executedSteps = 0;
-        let last = null;
-        let chunks = 0;
-        for (let i = 0; i < steps.length; i += 12) {
-          const chunk = steps.slice(i, i + 12);
-          last = await rpc('ui_act', { ...opts, action: 'batch', steps: chunk });
-          executedSteps += chunk.length;
-          chunks += 1;
-        }
-        return { ok: true, chunked: true, chunks, executedSteps, last };
-      }
-      return rpc('ui_act', { action, ...opts });
-    },
+    act: (action, opts = {}) => rpc('ui_act', { action, ...opts }),
     click: (target, opts = {}) => {
       const base = typeof target === 'string'
         ? (target.startsWith('@') ? { ref: target } : { query: target })
@@ -532,7 +481,15 @@ const hi0 = {
     },
     clickText: (query, opts = {}) => rpc('ui_act', { action: 'click', query: String(query), ...opts }),
     fillLabel: (query, text, opts = {}) => rpc('ui_act', { action: 'fill', query: String(query), text: String(text), ...opts }),
-    type: (text, opts = {}) => rpc('ui_type', { text, ...opts }),
+    type: (text, opts = {}) => {
+      const submit = Boolean(opts.submit || opts.pressEnter || opts.press_enter);
+      const { press_enter: _ignored, ...rest } = opts;
+      return rpc('ui_type', {
+        text,
+        ...rest,
+        ...(submit ? { submit: true, pressEnter: true } : {}),
+      });
+    },
     pointer: (action, opts = {}) => rpc('ui_pointer', { action, ...opts }),
     wait: async (ms = 500, opts = {}) => {
       if (!opts || Object.keys(opts).length === 0) {
@@ -542,7 +499,10 @@ const hi0 = {
       }
       return rpc('ui_wait', { ms, ...opts });
     },
-    screenshot: (opts = {}) => rpc('ui_screenshot', opts),
+    screenshot: (opts = {}) => {
+      const target = opts.target ?? opts.scope ?? 'desktop';
+      return rpc('ui_screenshot', { ...opts, target });
+    },
   },
   files: {
     list: (path = '/workspace') => rpc('workspace_files', { action: 'list', path }),
@@ -550,22 +510,6 @@ const hi0 = {
     write: (path, content) => rpc('workspace_files', { action: 'write', path, content }),
     edit: (path, edits) => rpc('workspace_files', { action: 'edit', path, edits }),
     linkHostFolder: (hostPath, opts = {}) => rpc('workspace_files', { action: 'link_host_folder', hostPath, ...opts }),
-  },
-  net: {
-    fetch: (url, opts = {}) => {
-      const body = opts.body === undefined || opts.body === null
-        ? undefined
-        : typeof opts.body === 'string'
-          ? opts.body
-          : JSON.stringify(opts.body);
-      return rpc('__hi0_net_fetch__', {
-        url: String(url),
-        method: String(opts.method || 'GET'),
-        ...(opts.headers ? { headers: opts.headers } : {}),
-        ...(body !== undefined ? { body } : {}),
-        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
-      });
-    },
   },
   call: (tool, params = {}) => rpc(tool, params),
   phase: (title) => rpc('__hi0_phase__', { title: String(title) }),
@@ -586,7 +530,7 @@ const hi0 = {
     const rel = String(filename || '').trim().replace(/^\/+/, '');
     if (!rel) throw new Error('filename is required');
     const cwd = process.cwd();
-    const base = cwd.startsWith('/host/')
+    const base = cwd.startsWith('/projects/')
       ? cwd
       : fs.existsSync('/workspace')
         ? '/workspace/out'
@@ -847,11 +791,6 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None):
                     env[ek] = ev
         env["HI0_RPC_SOCK"] = rpc_endpoint
 
-        if cwd.startswith("/host/") and not os.path.isdir(cwd):
-            for _ in range(10):
-                if os.path.isdir(cwd):
-                    break
-                threading.Event().wait(0.08)
         work_cwd = cwd if os.path.isdir(cwd) else "/workspace" if os.path.isdir("/workspace") else run_dir
 
         if lang in ("js", "javascript", "node", "ts", "typescript"):
@@ -1040,24 +979,23 @@ const HI0_SDK_BASE_QUICK_REFERENCE = `
 hi0 SDK (pre-imported in hi0_execute for both Python and JavaScript):
   hi0.phase(title)                                     # Record milestone chapter on Hi0 Dynamic Island
   hi0.deliver(path, title)                             # Publish final user-facing deliverable to Hi0 Outputs Library (human title!)
-  hi0.net.fetch(url, method="GET", headers=None, body=None)  # Host-mediated HTTPS fetch (wildcard egress allowlist + zero-custody credential substitution)
   hi0.result(value)                                    # Return concise structured summary (JS can also just \`return value\`)
-  hi0.app.list()                                       # Live windows[{windowId, appId, title, ...}], installed apps, harnessRoots, devPorts
+  hi0.app.list()                                       # Live windows[{windowId, appId, title, ...}], installed apps, linkedFolders, devPorts
   hi0.app.launch(app, args?, layout?, bounds?)         # Launch app/URL/file ("maximize"|"left"|"right"|"center")
   hi0.app.window(action, app?, windowId?, layout?)     # focus|close|minimize|maximize|bounds|navigate|list (accepts @w1 short refs!)
   hi0.ui.snapshot(app?, query?, channel?, max_nodes?)  # Compact line-oriented @e text snapshot (~60% fewer tokens; preferred for LLM inspection!)
   hi0.ui.observe(app?, query?, channel?, maxNodes?)    # Structured JSON accessibility/DOM tree (filter inside script — never dump raw tree to LLM!)
-  hi0.ui.click(target_or_ref, x?, y?, app?)            # Click a valid @e ref (from ui.observe) or logical coords (x, y) — never pass raw text labels
-  hi0.ui.click_text(query, app?, window_id?)           # Locate and click a semantic control by visible label/text in one call (JS: clickText)
-  hi0.ui.fill(target_or_ref, text, app?)               # Fill input field
-  hi0.ui.fill_label(query, text, app?, window_id?)     # Locate and fill an input/combobox by visible label in one call (JS: fillLabel)
-  hi0.out_path(filename)                               # Writable output path (/host/<project> when mounted, else /workspace/out); creates parent dirs (JS: outPath)
-  hi0.ui.act("batch", app?, steps=[...])               # Auto-chunks ANY number of steps! Each step: {"action":"click","x":100,"y":200} | {"action":"dblclick",...} | {"action":"type","text":"..."} | {"action":"press","key":"Return"|"Ctrl+z"|"Tab"} | {"action":"wait","ms":150}
+  hi0.ui.click(target_or_ref, x?, y?, app?)            # Click an @e ref (from ui.observe/snapshot), a visible text label (query), or logical coords (x, y)
+  hi0.ui.click_text(query, app?, window_id?)           # Explicit alias to locate and click a semantic control by visible label/text (JS: clickText)
+  hi0.ui.fill(target_or_ref, text, app?)               # Fill input field by @e ref or visible label/placeholder text
+  hi0.ui.fill_label(query, text, app?, window_id?)     # Explicit alias to locate and fill an input/combobox by visible label (JS: fillLabel)
+  hi0.out_path(filename)                               # Writable output path (/projects/<name> when in a linked project, else /workspace/out); creates parent dirs (JS: outPath)
   hi0.ui.act("press", key="Ctrl+s", app?)              # Send key/shortcut ("Return", "Tab", "Escape", "Ctrl+c", "Ctrl+v", "Ctrl+z", "Ctrl+s")
-  hi0.ui.type(text, clear?, submit?, app?)             # Type UTF-8 text into focused control
+  hi0.ui.type(text, clear?, submit?, app?)             # Type UTF-8 text into focused control (accepts submit=True or press_enter=True / pressEnter: true)
   hi0.ui.pointer("drag", x=100, y=200, endX=300, endY=400, app?)  # Drag from (x,y) to (endX,endY); also "move"|"click"|"dblclick"|"right_click"|"wheel"|"key"|"stroke"
+  hi0.ui.screenshot(target="desktop", app?, region?)   # Capture desktop or window screenshot (accepts target= or scope=)
   hi0.ui.wait(ms)                                      # Pure delay sleeps locally (0 RPC cost!); pass settled=True / text="..." / window="..." for conditional wait
-  hi0.files.list/read/write/edit/link_host_folder(...) # Or use native open()/fs directly on os.getcwd() (/host/<project> when mounted, else /workspace)!
+  hi0.files.list/read/write/edit/link_host_folder(...) # Or use native open()/fs directly on /workspace or linked /projects/<name>!
 `.trim();
 
 export function getSdkQuickReference(): string {

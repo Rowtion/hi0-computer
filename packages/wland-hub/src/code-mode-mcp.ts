@@ -1,5 +1,8 @@
 import type { McpToolSchemaDescriptor } from './mcp-runtime.js';
 
+export const CODE_MODE_DEFAULT_TIMEOUT_MS = 60_000;
+export const CODE_MODE_MAX_TIMEOUT_MS = 180_000;
+
 const CODE_MODE_DECLARE_SCHEMA = {
   type: 'object',
   description:
@@ -26,33 +29,29 @@ const CODE_MODE_DECLARE_SCHEMA = {
 } as const;
 
 /**
- * Compact 4-tool Code Mode MCP Surface (inspired by Cloudflare Code Mode &
- * Anthropic Programmatic Tool Calling).
- *
- * Cuts upfront schema footprint and structurally steers external Agents into
- * single-turn code execution (Python/JS + `hi0` SDK) instead of 100-round GUI clicks.
+ * Compact 4-tool Code Mode MCP Surface (the ONLY external MCP surface).
  */
 export const CODE_MODE_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] = [
   {
     name: 'hi0_search',
     description:
-      'Discover live Hi0 Computer state (open windows, installed apps, active /host project mounts, devPorts, controlState, recentSessions) AND search on-demand high-speed code recipes + hi0 SDK signatures. Call once at task start (optionally with query like "spreadsheet", "webpage", "pdf", "chart", "browser") and pass declare={action:"new_session", sessionTitle, turnTitle}.',
+      'Discover live Hi0 Computer state (open windows, installed apps, linked /projects mounts, devPorts, controlState, recentSessions) AND search code recipes + hi0 SDK signatures. Call once at task start (optionally with query like "spreadsheet", "webpage", "pdf", "chart", "browser") and pass declare={action:"new_session", sessionTitle, turnTitle}.',
     inputSchema: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
           description:
-            'Optional topic/app query (e.g. "calc spreadsheet", "webpage html", "pdf report", "chart image", "browser loop") to fetch matching code recipes & Tool Use Examples.',
+            'Optional topic/app query (e.g. "spreadsheet", "webpage", "pdf", "chart", "browser") to fetch matching code recipes.',
         },
         includeSdk: {
           type: 'boolean',
-          description: 'Include full compact hi0 Python/JS SDK reference (default true on first call).',
+          description: 'Include compact hi0 Python/JS SDK reference (default true on first call).',
         },
         workspacePath: {
           type: 'string',
           description:
-            'Optional absolute host project folder path. Pass ONLY when the user task explicitly works on files inside that host folder (otherwise omit so Hi0 runs in its isolated Space without prompting for host folder access).',
+            'Optional absolute host project folder path to link at /projects/<name>. Pass ONLY when working directly on files in that host folder.',
         },
         declare: CODE_MODE_DECLARE_SCHEMA,
       },
@@ -62,7 +61,7 @@ export const CODE_MODE_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] 
   {
     name: 'hi0_execute',
     description:
-      'PRIMARY EXECUTION ENGINE (Hi0 Code Mode). Run a Python or JavaScript program inside the isolated Hi0 Linux container (pure Wayland, no XWayland; passwordless capability-locked `sudo` and `uv` preinstalled; built-in `foot` terminal + Host GPU Browser) with the pre-imported `hi0` SDK (`hi0.app.*`, `hi0.ui.*`, `hi0.files.*`, `hi0.phase(title)`, `hi0.deliver(path, title)`, `hi0.result(val)`). Need any CLI tool, Python package, or Wayland-native GUI app (`gimp`, `inkscape`, `libreoffice-calc`, `ffmpeg`, `pandoc`, VS Code `.deb`, `matplotlib`, etc.)? Install freely on demand via `sudo apt-get update && sudo apt-get install -y ...` or `uv`; newly installed `.desktop` apps are automatically discovered for `hi0.app.launch(...)`. Publish ONLY final user-facing deliverables via `hi0.deliver(path, title)`. Always write phase titles and deliverable titles in the same language as the user prompt. Set includeScreenshot=true to get a final visual verification screenshot in the SAME turn.',
+      'PRIMARY EXECUTION ENGINE (Hi0 Code Mode). Run a Python or JavaScript script inside the isolated pure-Wayland Hi0 Linux container (passwordless cap-locked `sudo`, `uv`, `foot` terminal, Host GPU Browser) with pre-imported `hi0` SDK (`hi0.app.*`, `hi0.ui.*`, `hi0.files.*`, `hi0.phase(title)`, `hi0.deliver(path, title)`, `hi0.result(val)`). Publish ONLY final user-facing deliverables via `hi0.deliver(path, title)` in the user language. Set includeScreenshot=true for final visual verification in the same turn.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -74,29 +73,29 @@ export const CODE_MODE_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] 
         code: {
           type: 'string',
           description:
-            'Self-contained Python or JavaScript script. In Python call `hi0.result(obj)` for structured output; in JS `return obj` directly. Call `hi0.phase("...")` for major milestones and `hi0.deliver(path, title)` for final user-facing deliverables with clear titles in the user language.',
+            'Self-contained Python or JavaScript script. In Python call `hi0.result(obj)` for structured output; in JS `return obj`. Call `hi0.phase("...")` for milestones and `hi0.deliver(path, title)` for final deliverables.',
         },
         title: {
           type: 'string',
-          description: 'Short human-readable milestone title matching the user conversation language (e.g. "Build Q3 revenue model").',
+          description: 'Short human-readable milestone title matching the user conversation language.',
         },
         cwd: {
           type: 'string',
-          description: 'Optional working directory inside container (defaults to active /host/<project> or /workspace).',
+          description: 'Optional working directory inside container (/workspace or /projects/<name>).',
         },
         workspacePath: {
           type: 'string',
           description:
-            'Optional absolute host project folder path to auto-mount at /host/<name>. Omit for standalone tasks in the isolated Hi0 Space.',
+            'Optional absolute host project folder path to link at /projects/<name>. Omit for standalone tasks in /workspace.',
         },
         timeoutMs: {
           type: 'number',
-          description: 'Timeout in milliseconds (default 60000, max 110000).',
+          description: `Timeout in milliseconds (default ${CODE_MODE_DEFAULT_TIMEOUT_MS}, max ${CODE_MODE_MAX_TIMEOUT_MS}).`,
         },
         includeScreenshot: {
           type: 'boolean',
           description:
-            'Capture and return ONE final desktop screenshot after the script completes so you can visually verify in the same turn without an extra LLM round-trip.',
+            'Capture and return ONE final desktop screenshot after the script completes in the same turn.',
         },
         declare: CODE_MODE_DECLARE_SCHEMA,
       },
@@ -107,7 +106,7 @@ export const CODE_MODE_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] 
   {
     name: 'hi0_screenshot',
     description:
-      'Capture a visual screenshot of Hi0 Computer or a specific window/region for visual verification. Prefer `hi0_execute(..., includeScreenshot=true)` at the end of a script — NEVER call hi0_screenshot after every small action.',
+      'Capture a visual screenshot of Hi0 Computer or a specific window/region. Prefer `hi0_execute(..., includeScreenshot=true)` at the end of a script.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -137,8 +136,20 @@ export const CODE_MODE_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] 
           description:
             'Optional: pass "wait" to continue waiting for an active human takeover or host-folder approval.',
         },
-        kind: { type: 'string', enum: ['login', 'captcha', 'payment', 'review', 'other'] },
+        kind: {
+          type: 'string',
+          enum: ['login', '2fa', 'captcha', 'payment', 'review', 'other'],
+        },
         app: { type: 'string', description: 'Optional app window to focus for the human.' },
+        windowId: { type: 'string', description: 'Optional windowId to focus for the human.' },
+        waitForHandback: {
+          type: 'boolean',
+          description: 'Wait for the human to hand control back before returning (default true).',
+        },
+        timeoutSeconds: {
+          type: 'number',
+          description: 'Maximum seconds to wait for human handback (default 45, max 300).',
+        },
         declare: CODE_MODE_DECLARE_SCHEMA,
       },
       required: ['reason'],
@@ -147,16 +158,56 @@ export const CODE_MODE_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] 
   },
 ];
 
-const HI0_CODE_MODE_BASE_INSTRUCTIONS = [
-  'Hi0 Efficiency Model — Code Mode (10-40x faster — every extra LLM round costs 10-30s):',
-  '1. Code First, Stage Second: use `hi0_execute` (Python or JavaScript with pre-imported `hi0` SDK) to generate spreadsheets (openpyxl), reports (markdown/docx/pdf), charts (matplotlib/Pillow/SVG), and interactive HTML pages in 1 turn, then call `hi0.app.launch(...)` to display them live in Hi0 Computer.',
-  '2. Keep Loops & Filtering in Code: NEVER do cell-by-cell or click-by-click LLM round-trips. Put `hi0.ui.observe()`, filtering, retries, and `for`/`if` GUI loops inside a single `hi0_execute` script so raw DOM/AT-SPI trees stay in the container.',
-  '3. Progressive Discovery & Optional Host Workspace: call `hi0_search(query=...)` once at start to inspect windows/apps and retrieve high-speed code recipes. Only pass `workspacePath` when the task explicitly operates on files in the user’s host project folder; omit it for standalone web research, reports, charts, HTML digests, or deliverables in the Hi0 Space.',
-  '4. Save & Publish ONLY Final Deliverables: write final files into `os.getcwd()` (which is `/host/<project>` when mounted, else `/workspace/out/`) AND call `hi0.deliver(path, "<clear human title in user language>")` — including files built inside GUI apps (save/export to disk first, then call `hi0.deliver`). NEVER publish debug screenshots, CSS/JS modules, or scratch files.',
-  '5. Self-Service Linux Packages & Pure Wayland: the container ships minimal (`foot` terminal + Host GPU Browser via `hi0.app.launch("https://...")` + preinstalled `uv`/`openpyxl`), with passwordless `sudo` (kernel capability-locked so egress firewall cannot be altered). Install any needed CLI, Python package, or Wayland-native GUI app freely via `sudo apt-get update && sudo apt-get install -y ...` or `uv` (newly installed `.desktop` apps are auto-discovered for `hi0.app.launch(...)`; avoid X11-only GUI apps since XWayland is disabled).',
-  '6. Milestones, Live Stage & Visual Checks: call `hi0.phase("<short milestone>")` at major transitions so Hi0 overlays live intent directly on the desktop screen. For live GUI workflows (Chromium browsing, Inkscape, GIMP, LibreOffice) when `hi0_search` reports `liveViewerOpen: false`, launch the initial app/URL in a quick 1-2s first `hi0_execute` call so the host opens the right-side live pane BEFORE your main browsing/editing loop — and leave the main GUI window open when finishing unless asked to close it. Pass `includeScreenshot=true` on your final `hi0_execute` instead of separate screenshot loops.',
-];
+export interface McpInstructionsContext {
+  userId?: string;
+  userDisplayName?: string;
+  cpuCores?: number;
+  memoryTotalMb?: number;
+  memoryAvailableMb?: number;
+  diskFreeGb?: number;
+  hubPort?: number;
+  linkedProjectPaths?: readonly string[];
+}
+
+/**
+ * Single-source concise MCP handshake `instructions` shared by BOTH HTTP `/mcp`
+ * and `packages/mcp-server/src/stdio.ts` (zero repetition across modules).
+ */
+export function buildMcpServerInstructions(ctx: McpInstructionsContext = {}): string {
+  const parts: string[] = [];
+  if (ctx.userId) {
+    parts.push(
+      `Connected to Hi0 Computer (isolated pure-Wayland Linux desktop, Code Mode MCP) as "${ctx.userId}"${ctx.userDisplayName ? ` (${ctx.userDisplayName})` : ''}.`,
+    );
+  } else {
+    parts.push('Connected to Hi0 Computer (isolated pure-Wayland Linux desktop, Code Mode MCP).');
+  }
+
+  const envBits: string[] = ['Workspace: /workspace (outputs in /workspace/out)'];
+  if (ctx.linkedProjectPaths && ctx.linkedProjectPaths.length > 0) {
+    envBits.push(`linked host folders: ${ctx.linkedProjectPaths.join(', ')}`);
+  }
+  if (ctx.cpuCores && ctx.memoryTotalMb) {
+    envBits.push(
+      `resources: ${ctx.cpuCores} vCPU, ${ctx.memoryTotalMb} MB RAM${ctx.memoryAvailableMb ? ` (${ctx.memoryAvailableMb} MB free)` : ''}${ctx.diskFreeGb !== undefined ? `, ${ctx.diskFreeGb} GB disk free` : ''}`,
+    );
+  }
+  if (ctx.hubPort) {
+    envBits.push(`dev proxy: http://<port|alias>.hi0.localhost:${ctx.hubPort}`);
+  }
+  parts.push(`${envBits.join('; ')}.`);
+
+  parts.push(
+    'Workflow: (1) Call `hi0_search(query=...)` once at start to inspect windows, apps, and recipes; pass `workspacePath` only when operating on a specific host folder. ' +
+      '(2) Put generation, filtering, retries, and GUI loops inside ONE `hi0_execute` Python/JS script with pre-imported `hi0` SDK (`hi0.app.*`, `hi0.ui.*`, `hi0.files.*`, `hi0.phase`, `hi0.deliver`, `hi0.result`); set `includeScreenshot=true` on the final call to verify visually. ' +
+      '(3) Write final deliverables to `/workspace/out` (or linked `/projects/<name>`) and call `hi0.deliver(path, title)` in the user language — never publish scratch/debug files. ' +
+      '(4) Pure Wayland (no XWayland): built-ins are `foot` terminal and Host GPU Browser (`hi0.app.launch("https://...")`). Install CLI tools, Python packages (`uv`), or Wayland-native GUI apps (GTK/Qt-Wayland/Electron-Wayland) freely via passwordless cap-locked `sudo apt-get update && sudo apt-get install -y <pkg>`; avoid X11-only GUI apps (fail with WAYLAND_INCOMPATIBLE). ' +
+      '(5) Call `human_takeover` for login, 2FA, CAPTCHA, payment, or confirmation; Hi0 never custodies passwords.',
+  );
+
+  return parts.join(' ');
+}
 
 export function getCodeModeInstructions(): string {
-  return HI0_CODE_MODE_BASE_INSTRUCTIONS.join(' ');
+  return buildMcpServerInstructions();
 }

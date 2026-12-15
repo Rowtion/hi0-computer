@@ -3,6 +3,10 @@ import { StringDecoder } from 'node:string_decoder';
 import type { McpToolName } from '@hi0/protocol';
 import type { GuestExecSpec } from './vm-driver.js';
 import {
+  CODE_MODE_DEFAULT_TIMEOUT_MS,
+  CODE_MODE_MAX_TIMEOUT_MS,
+} from './code-mode-mcp.js';
+import {
   CODE_MODE_DISPATCHER_PY,
   CODE_MODE_EXIT_PREFIX,
   CODE_MODE_READY_PREFIX,
@@ -125,12 +129,11 @@ export const CODE_MODE_ALLOWED_RPC_TOOLS = new Set<string>([
   '__hi0_phase__',
   '__hi0_deliver__',
   '__hi0_result__',
-  '__hi0_net_fetch__',
 ]);
 
 export function isAllowedCodeModeRpcMethod(
   method: string,
-): method is McpToolName | '__hi0_phase__' | '__hi0_deliver__' | '__hi0_result__' | '__hi0_net_fetch__' {
+): method is McpToolName | '__hi0_phase__' | '__hi0_deliver__' | '__hi0_result__' {
   return CODE_MODE_ALLOWED_RPC_TOOLS.has(method);
 }
 
@@ -288,7 +291,7 @@ export class CodeModeDispatcher {
             error: {
               code: 'PAYLOAD_TOO_LARGE',
               message:
-                'RPC frame exceeded 4 MiB NDJSON transport limit; write large payloads directly to /workspace or /host.',
+                'RPC frame exceeded 4 MiB NDJSON transport limit; write large payloads directly to /workspace or /projects.',
             },
           });
         }
@@ -591,11 +594,12 @@ export class CodeModeDispatcher {
       if (this.child !== child) return;
       const text = this.stderrDecoder.write(chunk);
       if (!text) return;
-      if (this.runs.size === 1) {
-        const sole = this.runs.values().next().value;
-        if (sole) {
-          sole.stderrTail = appendTail(sole.stderrTail, text);
-          sole.options.onOutputChunk?.('stderr', text);
+      if (this.runs.size >= 1) {
+        for (const activeRun of this.runs.values()) {
+          if (!activeRun.settled) {
+            activeRun.stderrTail = appendTail(activeRun.stderrTail, text);
+            activeRun.options.onOutputChunk?.('stderr', text);
+          }
         }
       }
     });
@@ -670,7 +674,10 @@ export class CodeModeDispatcher {
       };
     }
 
-    const timeoutMs = Math.max(1_000, Math.min(300_000, Math.round(options.timeoutMs || 60_000)));
+    const timeoutMs = Math.max(
+      1_000,
+      Math.min(CODE_MODE_MAX_TIMEOUT_MS, Math.round(options.timeoutMs || CODE_MODE_DEFAULT_TIMEOUT_MS)),
+    );
     const maxRpcCalls = Math.max(1, Math.min(1000, options.maxRpcCalls ?? DEFAULT_MAX_RPC_CALLS));
     const runId = `cm_${++this.nextRunSeq}`;
 

@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import {
   createReadStream,
   createWriteStream,
@@ -11,11 +10,14 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { open as fsOpen } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { Readable } from 'node:stream';
 import { createGunzip } from 'node:zlib';
+import {
+  computeFileSha256,
+  downloadParallelRanges,
+  downloadSingleStream,
+} from './download-manager.js';
 import {
   getDefaultGuestArch,
   getHostPlatform,
@@ -174,25 +176,6 @@ function engineDisplayName(runtime: VmRuntimeKind): string {
 
 function sanitizeFileStem(value: string): string {
   return value.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'hi0-runtime';
-}
-
-async function computeFileSha256(filePath: string): Promise<string> {
-  const hash = createHash('sha256');
-  await new Promise<void>((resolvePromise, rejectPromise) => {
-    const stream = createReadStream(filePath);
-    stream.on('data', (chunk) => hash.update(chunk));
-    stream.on('end', () => resolvePromise());
-    stream.on('error', rejectPromise);
-  });
-  return hash.digest('hex');
-}
-
-function parseContentRangeTotal(header: string | null): number | null {
-  if (!header) return null;
-  const match = header.match(/\/(\d+)$/);
-  if (!match) return null;
-  const total = Number(match[1]);
-  return Number.isFinite(total) && total > 0 ? total : null;
 }
 
 export function compareRuntimeVersions(a: string, b: string): number {
@@ -928,284 +911,37 @@ export class RuntimeBootstrapManager {
     };
   }
 
-  /**
-   * High-throughput 6-way parallel HTTP Range downloader with per-chunk resume state.
-   * Returns true if parallel download succeeded, or false to fall back to single-stream downloadWithResume.
-   */
   private async tryDownloadParallel(
     url: string,
     partPath: string,
     manifestSizeBytes: number,
     outerSignal: AbortSignal,
   ): Promise<boolean> {
-    const MIN_PARALLEL_BYTES = 16 * 1024 * 1024;
-    const CHUNK_SIZE = 8 * 1024 * 1024;
-    const CONCURRENCY = 6;
-    const MAX_CHUNK_RETRIES = 6;
-    const chunkStallTimeoutMs = Math.min(this.stallTimeoutMs, 25_000);
-
-    if (manifestSizeBytes < MIN_PARALLEL_BYTES || outerSignal.aborted) {
-      return false;
-    }
-
-    // Probe server Range support via HEAD
-    let totalBytes = manifestSizeBytes;
-    try {
-      const headCtrl = new AbortController();
-      const headTimer = setTimeout(() => headCtrl.abort(), 8_000);
-      const onAbort = () => headCtrl.abort();
-      outerSignal.addEventListener('abort', onAbort, { once: true });
-      try {
-        const headRes = await this.fetchFn(url, { method: 'HEAD', signal: headCtrl.signal });
-        if (!headRes.ok) return false;
-        const acceptRanges = (headRes.headers.get('accept-ranges') || '').toLowerCase();
-        const headerLen = Number(headRes.headers.get('content-length') || 0);
-        if (!acceptRanges.includes('bytes')) return false;
-        if (headerLen > 0) totalBytes = headerLen;
-        if (totalBytes < MIN_PARALLEL_BYTES) return false;
-      } finally {
-        clearTimeout(headTimer);
-        outerSignal.removeEventListener('abort', onAbort);
-      }
-    } catch {
-      return false;
-    }
-
-    const totalChunks = Math.ceil(totalBytes / CHUNK_SIZE);
-    const metaPath = `${partPath}.chunks.json`;
-    const completedSet = new Set<number>();
-
-    if (existsSync(partPath) && existsSync(metaPath)) {
-      try {
-        const saved = JSON.parse(readFileSync(metaPath, 'utf8')) as {
-          totalBytes?: number;
-          chunkSize?: number;
-          done?: number[];
-        };
-        if (
-          saved.totalBytes === totalBytes &&
-          saved.chunkSize === CHUNK_SIZE &&
-          Array.isArray(saved.done) &&
-          statSync(partPath).size === totalBytes
-        ) {
-          for (const idx of saved.done) {
-            if (Number.isInteger(idx) && idx >= 0 && idx < totalChunks) {
-              completedSet.add(idx);
-            }
-          }
-        }
-      } catch {
-        // Start fresh if metadata is corrupted
-      }
-    }
-
-    const saveMeta = () => {
-      try {
-        writeFileSync(
-          metaPath,
-          JSON.stringify({ totalBytes, chunkSize: CHUNK_SIZE, done: [...completedSet] }),
-          'utf8',
-        );
-      } catch {
-        // Non-fatal
-      }
-    };
-
-    const chunkByteLength = (idx: number) => {
-      const start = idx * CHUNK_SIZE;
-      const end = Math.min(totalBytes - 1, start + CHUNK_SIZE - 1);
-      return end - start + 1;
-    };
-
-    let completedBytes = 0;
-    for (const idx of completedSet) {
-      completedBytes += chunkByteLength(idx);
-    }
-
-    if (completedSet.size === totalChunks && existsSync(partPath) && statSync(partPath).size === totalBytes) {
-      try {
-        rmSync(metaPath, { force: true });
-      } catch {
-        // Ignore
-      }
-      this.patch({
-        phase: 'downloading',
-        sourceUrl: url,
-        downloadedBytes: totalBytes,
-        totalBytes,
-        percent: 100,
-        speedBps: 0,
-        etaSec: 0,
-      });
-      return true;
-    }
-
-    // Prepare target file sized to totalBytes
-    const openExisting = completedSet.size > 0 && existsSync(partPath) && statSync(partPath).size === totalBytes;
-    const fh = await fsOpen(partPath, openExisting ? 'r+' : 'w+');
-    try {
-      if (!openExisting) {
-        await fh.truncate(totalBytes);
-        completedSet.clear();
-        completedBytes = 0;
-        saveMeta();
-      }
-
-      const pendingChunks: number[] = [];
-      for (let i = 0; i < totalChunks; i += 1) {
-        if (!completedSet.has(i)) pendingChunks.push(i);
-      }
-
-      const inFlightBytes = new Map<number, number>();
-      let windowStartMs = Date.now();
-      let windowStartBytes = completedBytes;
-      let lastEmitMs = 0;
-
-      const emitProgress = (force = false) => {
-        const now = Date.now();
-        if (!force && now - lastEmitMs < 160) return;
-        let currentTotal = completedBytes;
-        for (const v of inFlightBytes.values()) currentTotal += v;
-        if (currentTotal > totalBytes) currentTotal = totalBytes;
-        const elapsedSec = Math.max(0.05, (now - windowStartMs) / 1000);
-        const speedBps = Math.max(0, Math.round((currentTotal - windowStartBytes) / elapsedSec));
-        const remaining = totalBytes > currentTotal ? totalBytes - currentTotal : 0;
-        const etaSec = speedBps > 0 ? Math.ceil(remaining / speedBps) : null;
-        const percent = Math.min(100, Math.round((currentTotal / totalBytes) * 100));
+    return downloadParallelRanges({
+      url,
+      destPath: partPath,
+      fetchFn: this.fetchFn,
+      stallTimeoutMs: this.stallTimeoutMs,
+      signal: outerSignal,
+      expectedSizeBytes: manifestSizeBytes,
+      minParallelBytes: 16 * 1024 * 1024,
+      chunkSizeBytes: 8 * 1024 * 1024,
+      concurrency: 6,
+      maxChunkRetries: 6,
+      matchUrlInMeta: false,
+      onProgress: ({ downloadedBytes, totalBytes, speedBps, etaSec }) => {
+        const percent = totalBytes > 0 ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
         this.patch({
           phase: 'downloading',
           sourceUrl: url,
-          downloadedBytes: currentTotal,
+          downloadedBytes,
           totalBytes,
           percent,
           speedBps,
           etaSec,
         });
-        lastEmitMs = now;
-        if (now - windowStartMs >= 3_000) {
-          windowStartMs = now;
-          windowStartBytes = currentTotal;
-        }
-      };
-
-      emitProgress(true);
-
-      let cursor = 0;
-      let fatalError: Error | null = null;
-      const runAbort = new AbortController();
-      const onOuterAbort = () => runAbort.abort(outerSignal.reason ?? new Error('Download aborted'));
-      outerSignal.addEventListener('abort', onOuterAbort, { once: true });
-
-      const downloadOneChunk = async (chunkIdx: number): Promise<void> => {
-        const start = chunkIdx * CHUNK_SIZE;
-        const end = Math.min(totalBytes - 1, start + CHUNK_SIZE - 1);
-        const expectedLen = end - start + 1;
-
-        for (let attempt = 1; attempt <= MAX_CHUNK_RETRIES; attempt += 1) {
-          if (runAbort.signal.aborted) throw new Error('下载已取消');
-          inFlightBytes.set(chunkIdx, 0);
-          const chunkCtrl = new AbortController();
-          const onRunAbort = () => chunkCtrl.abort();
-          runAbort.signal.addEventListener('abort', onRunAbort, { once: true });
-          let stallTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-            chunkCtrl.abort(new Error('分片下载超时'));
-          }, chunkStallTimeoutMs);
-
-          try {
-            const res = await this.fetchFn(url, {
-              headers: { Range: `bytes=${start}-${end}` },
-              signal: chunkCtrl.signal,
-            });
-            if (res.status !== 206 || !res.body) {
-              await res.body?.cancel().catch(() => undefined);
-              throw new Error(`Range HTTP ${res.status}`);
-            }
-            const reader = (res.body as ReadableStream<Uint8Array>).getReader();
-            let offset = start;
-            let written = 0;
-            try {
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (!value || value.byteLength === 0) continue;
-                if (stallTimer) clearTimeout(stallTimer);
-                stallTimer = setTimeout(() => {
-                  chunkCtrl.abort(new Error('分片数据停滞超时'));
-                }, chunkStallTimeoutMs);
-                await fh.write(value, 0, value.byteLength, offset);
-                offset += value.byteLength;
-                written += value.byteLength;
-                inFlightBytes.set(chunkIdx, written);
-                emitProgress();
-              }
-            } finally {
-              try {
-                reader.releaseLock();
-              } catch {
-                // Ignore
-              }
-            }
-            if (written !== expectedLen) {
-              throw new Error(`分片长度不完整 (${written}/${expectedLen})`);
-            }
-            inFlightBytes.delete(chunkIdx);
-            completedSet.add(chunkIdx);
-            completedBytes += expectedLen;
-            saveMeta();
-            emitProgress();
-            return;
-          } catch (err) {
-            inFlightBytes.delete(chunkIdx);
-            if (runAbort.signal.aborted || attempt >= MAX_CHUNK_RETRIES) {
-              throw err instanceof Error ? err : new Error(String(err));
-            }
-            await new Promise((r) => setTimeout(r, 350 * attempt));
-          } finally {
-            if (stallTimer) clearTimeout(stallTimer);
-            runAbort.signal.removeEventListener('abort', onRunAbort);
-          }
-        }
-      };
-
-      try {
-        const workerCount = Math.min(CONCURRENCY, pendingChunks.length);
-        await Promise.all(
-          Array.from({ length: workerCount }, async () => {
-            while (!fatalError && !runAbort.signal.aborted) {
-              const nextPos = cursor;
-              if (nextPos >= pendingChunks.length) break;
-              cursor += 1;
-              const chunkIdx = pendingChunks[nextPos];
-              try {
-                await downloadOneChunk(chunkIdx);
-              } catch (err) {
-                if (!fatalError) {
-                  fatalError = err instanceof Error ? err : new Error(String(err));
-                  runAbort.abort(fatalError);
-                }
-                break;
-              }
-            }
-          }),
-        );
-      } finally {
-        outerSignal.removeEventListener('abort', onOuterAbort);
-      }
-
-      if (fatalError) {
-        throw fatalError;
-      }
-
-      emitProgress(true);
-      try {
-        rmSync(metaPath, { force: true });
-      } catch {
-        // Ignore
-      }
-      return true;
-    } finally {
-      await fh.close().catch(() => undefined);
-    }
+      },
+    });
   }
 
   private async downloadWithResume(
@@ -1214,196 +950,33 @@ export class RuntimeBootstrapManager {
     manifestSizeBytes: number,
     outerSignal: AbortSignal,
   ): Promise<void> {
-    // If an incomplete parallel-chunk preallocated file exists, reset it before single-stream resume
-    // so we never send an invalid Range: bytes=totalBytes- (HTTP 416) or accept sparse uninitialized holes.
-    const parallelMetaPath = `${partPath}.chunks.json`;
-    if (existsSync(parallelMetaPath)) {
-      rmSync(parallelMetaPath, { force: true });
-      rmSync(partPath, { force: true });
-    }
-
-    let existingBytes = 0;
-    if (existsSync(partPath)) {
-      const st = statSync(partPath);
-      existingBytes = st.size;
-      if (manifestSizeBytes > 0 && existingBytes === manifestSizeBytes) {
+    const res = await downloadSingleStream({
+      url,
+      destPath: partPath,
+      fetchFn: this.fetchFn,
+      stallTimeoutMs: this.stallTimeoutMs,
+      signal: outerSignal,
+      expectedSizeBytes: manifestSizeBytes,
+      resume: true,
+      onProgress: ({ downloadedBytes, totalBytes, speedBps, etaSec }) => {
+        const percent = totalBytes > 0 ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
         this.patch({
           phase: 'downloading',
           sourceUrl: url,
-          downloadedBytes: existingBytes,
-          totalBytes: manifestSizeBytes,
-          percent: 100,
-          speedBps: 0,
-          etaSec: 0,
+          downloadedBytes,
+          totalBytes,
+          percent,
+          speedBps,
+          etaSec,
         });
-        return;
-      }
-      if (manifestSizeBytes > 0 && existingBytes > manifestSizeBytes) {
-        rmSync(partPath, { force: true });
-        existingBytes = 0;
-      }
-    }
-
-    const headers: Record<string, string> = {};
-    if (existingBytes > 0) {
-      headers.Range = `bytes=${existingBytes}-`;
-    }
-
-    this.patch({
-      phase: 'downloading',
-      sourceUrl: url,
-      downloadedBytes: existingBytes,
-      totalBytes: manifestSizeBytes,
-      percent: manifestSizeBytes > 0 ? Math.min(99, Math.round((existingBytes / manifestSizeBytes) * 100)) : 0,
+      },
     });
-
-    const reqController = new AbortController();
-    const onOuterAbort = () => reqController.abort(outerSignal.reason ?? new Error('Download aborted'));
-    if (outerSignal.aborted) {
-      throw new Error('下载已取消');
+    if (res.totalBytes > 0 && res.downloadedBytes < res.totalBytes) {
+      throw new Error(`下载未完成（${res.downloadedBytes}/${res.totalBytes} 字节）`);
     }
-    outerSignal.addEventListener('abort', onOuterAbort, { once: true });
-
-    let connectTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-      reqController.abort(new Error(`连接超时（${Math.round(this.stallTimeoutMs / 1000)}s）`));
-    }, this.stallTimeoutMs);
-
-    let res: Response;
-    try {
-      res = await this.fetchFn(url, { headers, signal: reqController.signal });
-      if (res.status === 416 && existingBytes > 0) {
-        rmSync(partPath, { force: true });
-        existingBytes = 0;
-        res = await this.fetchFn(url, { signal: reqController.signal });
-      }
-    } finally {
-      if (connectTimer) {
-        clearTimeout(connectTimer);
-        connectTimer = null;
-      }
-    }
-
-    if (!res.ok && res.status !== 206) {
-      outerSignal.removeEventListener('abort', onOuterAbort);
-      throw new Error(`HTTP ${res.status}`);
-    }
-
-    const isPartial = res.status === 206 && existingBytes > 0;
-    const writeStartOffset = isPartial ? existingBytes : 0;
-    const contentLength = Number(res.headers.get('content-length') || 0);
-    const rangeTotal = parseContentRangeTotal(res.headers.get('content-range'));
-    const totalBytes =
-      rangeTotal ??
-      (manifestSizeBytes > 0
-        ? manifestSizeBytes
-        : contentLength > 0
-          ? writeStartOffset + contentLength
-          : 0);
-
-    if (!res.body) {
-      outerSignal.removeEventListener('abort', onOuterAbort);
-      throw new Error('响应流为空');
-    }
-
-    const fileStream = createWriteStream(partPath, {
-      flags: isPartial ? 'a' : 'w',
-      highWaterMark: 1024 * 1024,
-    });
-
-    let downloaded = writeStartOffset;
-    let windowStartMs = Date.now();
-    let windowStartBytes = downloaded;
-    let lastEmitMs = 0;
-
-    const nodeReadable = Readable.fromWeb(
-      res.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>,
-    );
-
-    let stallTimer: ReturnType<typeof setTimeout> | null = null;
-    try {
-      await new Promise<void>((resolvePromise, rejectPromise) => {
-        let settled = false;
-        const fail = (err: Error) => {
-          if (settled) return;
-          settled = true;
-          if (stallTimer) clearTimeout(stallTimer);
-          nodeReadable.unpipe(fileStream);
-          nodeReadable.destroy();
-          fileStream.destroy();
-          rejectPromise(err);
-        };
-        const resetStallTimer = () => {
-          if (stallTimer) clearTimeout(stallTimer);
-          stallTimer = setTimeout(() => {
-            const timeoutErr = new Error(
-              `下载停滞超时（超过 ${Math.round(this.stallTimeoutMs / 1000)}s 未收到数据）`,
-            );
-            reqController.abort(timeoutErr);
-            fail(timeoutErr);
-          }, this.stallTimeoutMs);
-        };
-        const onReqAbort = () => {
-          const reason =
-            reqController.signal.reason instanceof Error
-              ? reqController.signal.reason
-              : new Error('下载已中止');
-          fail(reason);
-        };
-        reqController.signal.addEventListener('abort', onReqAbort, { once: true });
-        resetStallTimer();
-
-        nodeReadable.on('data', (chunk: Buffer | Uint8Array) => {
-          resetStallTimer();
-          downloaded += chunk.byteLength;
-          const now = Date.now();
-          if (now - lastEmitMs >= 160 || (totalBytes > 0 && downloaded >= totalBytes)) {
-            const elapsedSec = Math.max(0.05, (now - windowStartMs) / 1000);
-            const speedBps = Math.round((downloaded - windowStartBytes) / elapsedSec);
-            const remaining = totalBytes > downloaded ? totalBytes - downloaded : 0;
-            const etaSec = speedBps > 0 && totalBytes > 0 ? Math.ceil(remaining / speedBps) : null;
-            const percent =
-              totalBytes > 0 ? Math.min(100, Math.round((downloaded / totalBytes) * 100)) : 0;
-            this.patch({
-              downloadedBytes: downloaded,
-              totalBytes,
-              percent,
-              speedBps,
-              etaSec,
-            });
-            lastEmitMs = now;
-            if (now - windowStartMs >= 3_000) {
-              windowStartMs = now;
-              windowStartBytes = downloaded;
-            }
-          }
-        });
-        nodeReadable.on('error', (err) => fail(err as Error));
-        fileStream.on('error', (err) => fail(err as Error));
-        fileStream.on('finish', () => {
-          if (settled) return;
-          settled = true;
-          if (stallTimer) clearTimeout(stallTimer);
-          reqController.signal.removeEventListener('abort', onReqAbort);
-          resolvePromise();
-        });
-        nodeReadable.pipe(fileStream);
-      });
-    } catch (err) {
-      nodeReadable.destroy();
-      fileStream.destroy();
-      throw err;
-    } finally {
-      if (stallTimer) clearTimeout(stallTimer);
-      outerSignal.removeEventListener('abort', onOuterAbort);
-    }
-
-    if (totalBytes > 0 && downloaded < totalBytes) {
-      throw new Error(`下载未完成（${downloaded}/${totalBytes} 字节）`);
-    }
-
     this.patch({
-      downloadedBytes: downloaded,
-      totalBytes: totalBytes || downloaded,
+      downloadedBytes: res.downloadedBytes,
+      totalBytes: res.totalBytes || res.downloadedBytes,
       percent: 100,
       speedBps: 0,
       etaSec: 0,

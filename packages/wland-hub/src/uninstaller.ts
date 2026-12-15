@@ -634,7 +634,8 @@ export async function inspectUninstallPlan(deps: UninstallerDeps = {}): Promise<
         (d) =>
           d.toLowerCase() === vmName.toLowerCase() ||
           d.toLowerCase() === 'hi0-computer' ||
-          d.toLowerCase() === 'hi0computer',
+          d.toLowerCase() === 'hi0computer' ||
+          d.toLowerCase() === 'hi0-space',
       );
     }
   } else {
@@ -883,6 +884,27 @@ export async function executeUninstall(
 
   // 2. Host MCP configs & Agent Skills
   if (removeMcpAndSkills) {
+    if (!dryRun) {
+      // Always clean up any legacy `.hi0.bak` config backup files left behind by older versions,
+      // even when no active MCP client entries remain connected.
+      const cleanupRegistry = new HostMcpRegistry({
+        homeDir,
+        hubUrl,
+        stdioCommand: deps.stdioCommand ?? process.execPath,
+        stdioScriptPath: deps.stdioScriptPath ?? '',
+      });
+      for (const c of cleanupRegistry.listClients()) {
+        const bakPath = `${c.configPath}.hi0.bak`;
+        const bakStat = lstatSafe(bakPath);
+        if (bakStat && !bakStat.isSymbolicLink() && bakStat.isFile()) {
+          try {
+            rmSync(bakPath, { force: true });
+          } catch {
+            // Non-fatal legacy backup cleanup
+          }
+        }
+      }
+    }
     if (plan.connectedMcpClients.length === 0) {
       steps.push({ id: 'mcp-configs', status: 'skipped', detail: 'No connected MCP client entries found' });
     } else if (dryRun) {
@@ -1015,6 +1037,23 @@ export async function executeUninstall(
         } catch (err) {
           dataErrors.push(`${p}: ${err instanceof Error ? err.message : String(err)}`);
         }
+      }
+      // Clean up stale `$TMPDIR/hi0-apply-*` self-update staging directories
+      try {
+        const tmpRoot = tmpdir();
+        for (const entry of readdirSync(tmpRoot, { withFileTypes: true })) {
+          if (!entry.name.startsWith('hi0-apply-')) continue;
+          const full = join(tmpRoot, entry.name);
+          const est = lstatSafe(full);
+          if (!est || est.isSymbolicLink() || !est.isDirectory()) continue;
+          try {
+            rmSync(full, { recursive: true, force: true });
+          } catch {
+            // Best-effort cleanup of temp update dirs
+          }
+        }
+      } catch {
+        // Ignore inaccessible tmpdir
       }
       if (dataErrors.length > 0) errors.push(...dataErrors);
       steps.push({

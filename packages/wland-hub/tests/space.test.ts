@@ -80,8 +80,7 @@ test(
       assert.notEqual(statSync(join(customSpace, 'downloads')).mode & 0o777, 0o777);
       assert.notEqual(statSync(join(customSpace, 'out')).mode & 0o777, 0o777);
 
-      // Internal profileDir & appsDir are hardened to 0o755 (P2)
-      assert.equal(statSync(vm.profileDir).mode & 0o777, 0o755);
+      // Internal appsDir is hardened to 0o755 (P2)
       assert.equal(statSync(vm.appsDir).mode & 0o777, 0o755);
     }
 
@@ -93,6 +92,8 @@ test(
     assert.ok(runArgs.includes(`HI0_HOST_UID=${uid}`));
     assert.ok(runArgs.includes(`HI0_HOST_GID=${gid}`));
     assert.ok(runArgs.includes(`type=virtiofs,source=${customSpace},target=/workspace`));
+    assert.equal(runArgs.some((a) => a.includes('/var/lib/hi0-browser-profile')), false);
+    assert.equal(runArgs.some((a) => a.includes('SYS_ADMIN')), false);
   }),
 );
 
@@ -199,8 +200,8 @@ test(
       });
       assert.equal(symlinkEscapeRes.status, 403);
 
-      // 3b. GET /api/space/preview/* serves HTML with sandbox popups (no allow-same-origin),
-      // injects external link helper, serves relative assets, and blocks encoded traversal
+      // 3b. Same-origin GET /api/space/preview/* is permanently retired (410 Gone);
+      // POST /api/space/preview-url issues isolated previewOrigin URLs serving HTML + relative assets and blocking traversal
       mkdirSync(join(chosenSpace, 'out', 'digest', 'assets'), { recursive: true });
       writeFileSync(
         join(chosenSpace, 'out', 'digest', 'index.html'),
@@ -208,31 +209,39 @@ test(
         'utf8',
       );
       writeFileSync(join(chosenSpace, 'out', 'digest', 'assets', 'app.css'), 'body{color:red}', 'utf8');
-      const previewHtmlRes = await fetch(`${hub.url}/api/space/preview/out/digest/index.html`, {
+
+      const retiredSameOriginRes = await fetch(`${hub.url}/api/space/preview/out/digest/index.html`, {
         headers: authHeaders,
       });
+      assert.equal(retiredSameOriginRes.status, 410);
+
+      const previewMintRes = await fetch(`${hub.url}/api/space/preview-url`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ path: 'out/digest/index.html' }),
+      });
+      assert.equal(previewMintRes.status, 200);
+      const previewMintBody = (await previewMintRes.json()) as { ok: boolean; url: string };
+      assert.equal(previewMintBody.ok, true);
+      assert.ok(previewMintBody.url.startsWith(`${hub.previewOrigin}/`));
+
+      const previewHtmlRes = await fetch(previewMintBody.url);
       assert.equal(previewHtmlRes.status, 200);
       assert.equal(previewHtmlRes.headers.get('cache-control'), 'no-store');
       assert.equal(previewHtmlRes.headers.get('x-content-type-options'), 'nosniff');
-      const previewCsp = previewHtmlRes.headers.get('content-security-policy') ?? '';
-      assert.match(previewCsp, /sandbox/i);
-      assert.match(previewCsp, /allow-scripts/i);
-      assert.match(previewCsp, /allow-popups/i);
-      assert.match(previewCsp, /allow-popups-to-escape-sandbox/i);
-      assert.doesNotMatch(previewCsp, /allow-same-origin/i);
       const previewHtmlBody = await previewHtmlRes.text();
-      assert.match(previewHtmlBody, /__hi0PreviewLinks/);
-      assert.match(previewHtmlBody, /https:\/\/example\.com\/item/);
+      assert.match(previewHtmlBody, /<h1>Digest<\/h1>/);
 
-      const previewCssRes = await fetch(`${hub.url}/api/space/preview/out/digest/assets/app.css`, {
-        headers: authHeaders,
-      });
+      const previewCssUrl = new URL('assets/app.css', previewMintBody.url).toString();
+      const previewCssRes = await fetch(previewCssUrl);
       assert.equal(previewCssRes.status, 200);
       assert.match(previewCssRes.headers.get('content-type') ?? '', /^text\/css/);
       assert.equal(await previewCssRes.text(), 'body{color:red}');
 
-      const previewEscapeRes = await fetch(`${hub.url}/api/space/preview/%2e%2e%2foutside-secret.txt`, {
-        headers: authHeaders,
+      const previewEscapeRes = await fetch(`${hub.url}/api/space/preview-url`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ path: '../outside-secret.txt' }),
       });
       assert.equal(previewEscapeRes.status, 403);
 
@@ -360,20 +369,16 @@ test(
         body: JSON.stringify({ id: 'cursor', displayName: 'Grok Build' }),
       });
 
-      // Trigger MCP workspace_files link_host_folder in background (waits for user approval)
-      const mcpPromise = fetch(`${hub.url}/api/mcp/call`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({
-          tool: 'workspace_files',
-          client: 'cursor',
-          input: {
-            action: 'link_host_folder',
-            path: hostProject,
-            reason: '运行 WGCNA 共表达网络分析',
-          },
-        }),
-      }).then((r) => r.json() as Promise<{ ok: boolean; data?: Record<string, unknown> }>);
+      // Trigger internal Code Mode SDK workspace_files link_host_folder in background (waits for user approval)
+      const mcpPromise = hub.runMcpTool(
+        'workspace_files',
+        {
+          action: 'link_host_folder',
+          path: hostProject,
+          reason: '运行 WGCNA 共表达网络分析',
+        },
+        { client: 'cursor', userId: 'cursor' },
+      ) as Promise<{ ok: boolean; data?: Record<string, unknown> }>;
 
       // Poll pending approval request and approve it
       let reqId = '';
@@ -409,17 +414,12 @@ test(
       assert.equal(mcpOut.data?.reloaded, true);
       assert.equal(vmLinkedUpdates, 1);
 
-      // Now MCP workspace_files (list & read) and GET /api/space/text can read the exact host file
-      const listRes = await fetch(`${hub.url}/api/mcp/call`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({
-          tool: 'workspace_files',
-          client: 'cursor',
-          input: { action: 'list', path: '/projects/wgcna' },
-        }),
-      });
-      const listOut = (await listRes.json()) as {
+      // Now internal Code Mode SDK workspace_files (list & read) can read the exact host file
+      const listOut = (await hub.runMcpTool(
+        'workspace_files',
+        { action: 'list', path: '/projects/wgcna' },
+        { client: 'cursor', userId: 'cursor' },
+      )) as {
         ok: boolean;
         data?: { entries?: Array<{ name: string }> };
       };
@@ -429,16 +429,11 @@ test(
         ['expr.csv'],
       );
 
-      const readRes = await fetch(`${hub.url}/api/mcp/call`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({
-          tool: 'workspace_files',
-          client: 'cursor',
-          input: { action: 'read', path: '/projects/wgcna/expr.csv' },
-        }),
-      });
-      const readOut = (await readRes.json()) as { ok: boolean; data?: { content?: string } };
+      const readOut = (await hub.runMcpTool(
+        'workspace_files',
+        { action: 'read', path: '/projects/wgcna/expr.csv' },
+        { client: 'cursor', userId: 'cursor' },
+      )) as { ok: boolean; data?: { content?: string } };
       assert.equal(readOut.ok, true);
       assert.ok(readOut.data?.content?.includes('TP53,12.4'));
 
@@ -648,7 +643,7 @@ test(
         data?: { mountedWorkspace?: { hostPath?: string; containerPath?: string } };
       };
       assert.equal(mountedSearch.ok, true);
-      assert.equal(mountedSearch.data?.mountedWorkspace?.containerPath, '/host/outside-a');
+      assert.equal(mountedSearch.data?.mountedWorkspace?.containerPath, '/projects/outside-a');
 
       // 5. Fallback: if another unapproved folder waits in AWAITING_HUMAN and agent drops workspacePath,
       // pending banner dismisses cleanly and hi0_search proceeds in /workspace/out

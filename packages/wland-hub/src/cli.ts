@@ -13,7 +13,6 @@ const defaultStaticDir = resolve(here, '../../../apps/space-console/dist');
 
 async function main() {
   const cloudLocal = process.env.HI0_CLOUD_LOCAL === '1';
-  const demoMode = process.env.HI0_DEMO_MODE === '1';
   const preferredHubPort = Number(process.env.HI0_HUB_PORT ?? (cloudLocal ? 8080 : 17700));
   const strictHubPort = cloudLocal || process.env.HI0_HUB_PORT_STRICT === '1';
   const port = strictHubPort
@@ -106,11 +105,10 @@ async function main() {
     autoYieldOnAgentTask: true,
     vm,
     bootstrap,
-    demoMode,
   });
 
   console.log(
-    `[hi0-hub] listening on ${hub.url}${cloudLocal ? ' (cloud-local)' : ''}${demoMode ? ' (demo-mode)' : ''}`,
+    `[hi0-hub] listening on ${hub.url}${cloudLocal ? ' (cloud-local)' : ''}`,
   );
 
   // Only auto-start runtime bootstrap when this workspace has already completed first-run setup.

@@ -72,8 +72,6 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
       '-v',
       `${this.workspaceDir}:/workspace`,
       '-v',
-      `${this.profileDir}:/var/lib/hi0-browser-profile`,
-      '-v',
       `${this.appsDir}:/opt/hi0-apps`,
     ];
 
@@ -94,6 +92,9 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
         '-e',
         `HI0_EGRESS_ALLOWED_DOMAINS=${this.egressPolicy.allowedDomains.join(',')}`,
       );
+    }
+    for (const entry of this.buildEgressProxyEnvEntries()) {
+      args.push('-e', entry);
     }
 
     for (const folder of this.linkedFolders) {
@@ -235,6 +236,7 @@ export class DockerVmDriver extends BaseHttpGuestVmDriver {
         // Ignore
       }
       this.rotateLauncherToken();
+      await this.refreshEgressProxyEndpoint();
       await this.execCliFn(this.buildContainerRunArgs(), 60_000);
     }
   }

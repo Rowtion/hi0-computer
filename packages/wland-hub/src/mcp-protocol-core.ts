@@ -1,8 +1,5 @@
 import type { ControlState, ToolResponse } from '@hi0/protocol';
-import {
-  HI0_MCP_APP_RESOURCE_URI,
-  isHi0McpAppHiddenTool,
-} from './mcp-app.js';
+import { HI0_MCP_APP_RESOURCE_URI } from './mcp-app.js';
 import {
   getMcpPrompt,
   listMcpResources,
@@ -146,8 +143,7 @@ export function isConcurrentReadOnlyMcpRequest(msg: {
       toolName === 'hi0_search' ||
       toolName === 'ui_observe' ||
       toolName === 'ui_screenshot' ||
-      toolName === 'hi0_screenshot' ||
-      toolName === 'hi0_app_frame'
+      toolName === 'hi0_screenshot'
     ) {
       return true;
     }
@@ -173,9 +169,7 @@ export function isConcurrentReadOnlyMcpRequest(msg: {
 }
 
 /**
- * Shared RBAC enforcement across `/api/mcp/call` and `/mcp`, executed BEFORE any
- * hidden MCP App tool (`hi0_app_frame` / `hi0_app_control` / `hi0_app_input`)
- * or standard MCP tool runs.
+ * Shared RBAC enforcement across `/api/mcp/call` and `/mcp`.
  */
 export function checkMcpToolRbac(
   osUsers: { checkToolAccess?: OsUserManager['checkToolAccess'] },
@@ -194,24 +188,6 @@ export function checkMcpToolRbac(
     if (!base.allowed) {
       return base;
     }
-  }
-  if (user.role === 'admin') {
-    return { allowed: true };
-  }
-  if (isHi0McpAppHiddenTool(toolName)) {
-    const isReadOnlyGrantRefresh =
-      toolName === 'hi0_app_control' && input?.action === 'refresh_grant';
-    if (
-      !isReadOnlyGrantRefresh &&
-      ((user.trustLevel as string) === 'readonly' ||
-        (user.permissions && user.permissions.desktopControl === false))
-    ) {
-      return {
-        allowed: false,
-        reason: `User "${user.displayName}" (${user.id}) does not have desktop control permission to invoke ${toolName}.`,
-      };
-    }
-    return { allowed: true };
   }
   return { allowed: true };
 }
@@ -252,7 +228,6 @@ export function readUnifiedMcpResource(
     spaceDir?: string;
     linkedFolders: LinkedHostFolder[];
     userId?: string;
-    userHome?: string;
   },
 ) {
   return readMcpResource(uri, ctx);

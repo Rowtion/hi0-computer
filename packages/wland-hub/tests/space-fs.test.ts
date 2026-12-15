@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { formatToolCallJsonRpcResult } from '../src/mcp-protocol-core.js';
 import { createHubServer } from '../src/server.js';
 import { ensureSpaceSubdirs, SpaceConfigManager } from '../src/space-config.js';
 import { normalizeSpaceRelPath, readSafeSpaceText } from '../src/space-fs.js';
@@ -151,24 +152,27 @@ test('HTTP Space FS routes support retired-endpoint 404s, binary rejection, and 
     };
     const overview = JSON.parse(ovJson.contents[0].text) as {
       control: { state: string; locked: boolean; canRunShell: boolean; canDriveGui: boolean };
-      environment: { shell: string; packageInstaller: string; rLibsUser: string };
+      instructions: string;
+      environment: { shell: string; sudo: string; uv: boolean; rLibsUser: string };
       workspace: { root: string; outputs: string };
     };
     assert.equal(overview.environment.shell, '/bin/bash');
-    assert.match(overview.environment.packageInstaller, /sudo apt-get/);
-    assert.match(overview.environment.packageInstaller, /uv/);
+    assert.equal(overview.environment.sudo, 'nopasswd-cap-locked');
+    assert.equal(overview.environment.uv, true);
     assert.equal(overview.environment.rLibsUser, '/opt/hi0-apps/user/R/library');
     assert.equal(overview.workspace.outputs, '/workspace/out');
     assert.equal(overview.control.canRunShell, true);
+    assert.match(overview.instructions, /hi0_execute/);
+    assert.equal(overview.instructions.includes('/host/'), false);
 
-    // Casual human takeover (locked=false) allows workspace_files and attaches explicit control context
+    // Casual human takeover (locked=false) allows internal workspace_files and attaches explicit control context
     await fetch(`${hub.url}/api/control/takeover`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ clientId: 'viewer-1', locked: false }),
     });
 
-    // Write a tiny valid 1x1 PNG into /workspace/out/plot.png and read via /mcp -> native MCP image block
+    // Write a tiny valid 1x1 PNG into /workspace/out/plot.png
     mkdirSync(join(root, 'out'), { recursive: true });
     const png1x1 = Buffer.from(
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
@@ -184,7 +188,8 @@ test('HTTP Space FS routes support retired-endpoint 404s, binary rejection, and 
     const cursorUserJson = (await cursorUserRes.json()) as { token?: string };
     assert.ok(cursorUserJson.token);
 
-    const mcpImgRes = await fetch(`${hub.url}/mcp?user=cursor`, {
+    // External /mcp strictly blocks V1 workspace_files tool calls
+    const extBlockedRes = await fetch(`${hub.url}/mcp?user=cursor`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -201,18 +206,22 @@ test('HTTP Space FS routes support retired-endpoint 404s, binary rejection, and 
         },
       }),
     });
-    assert.equal(mcpImgRes.status, 200);
-    const mcpImgJson = (await mcpImgRes.json()) as {
-      result: {
-        isError: boolean;
-        content: Array<{ type: string; data?: string; mimeType?: string; text?: string }>;
-      };
-    };
-    assert.equal(mcpImgJson.result.isError, false);
-    assert.equal(mcpImgJson.result.content[0].type, 'image');
-    assert.equal(mcpImgJson.result.content[0].mimeType, 'image/png');
-    assert.equal(mcpImgJson.result.content[0].data, png1x1.toString('base64'));
-    const metaText = JSON.parse(mcpImgJson.result.content[1].text ?? '{}') as {
+    assert.equal(extBlockedRes.status, 200);
+    const extBlockedJson = (await extBlockedRes.json()) as { result: { isError: boolean } };
+    assert.equal(extBlockedJson.result.isError, true);
+
+    // Internal Code Mode SDK RPC workspace_files reads PNG cleanly with native MCP image block + control metadata
+    const imgToolRes = await hub.runMcpTool(
+      'workspace_files',
+      { action: 'read', path: 'out/plot.png' },
+      { client: 'cursor', userId: 'cursor', token: cursorUserJson.token },
+    );
+    const formatted = formatToolCallJsonRpcResult('workspace_files', imgToolRes);
+    assert.equal(formatted.isError, false);
+    assert.equal(formatted.content[0]?.type, 'image');
+    assert.equal((formatted.content[0] as { mimeType?: string }).mimeType, 'image/png');
+    assert.equal((formatted.content[0] as { data?: string }).data, png1x1.toString('base64'));
+    const metaText = JSON.parse((formatted.content[1] as { text?: string })?.text ?? '{}') as {
       controlState: string;
       control?: { locked: boolean; canRunShell: boolean; canWriteFiles: boolean; canDriveGui: boolean; note?: string };
     };

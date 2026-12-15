@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
-import { pathToFileURL } from 'node:url';
 import { createHubServer } from '@hi0/wland-hub/server';
 
 interface PendingRpcEntry {
@@ -29,7 +28,7 @@ async function terminateChildProcess(child: ChildProcessWithoutNullStreams): Pro
 async function registerTestAgent(
   hub: { url: string; sessionToken: string },
   id: string,
-  displayName: string,
+  name: string,
 ): Promise<string> {
   const regRes = await fetch(`${hub.url}/api/users`, {
     method: 'POST',
@@ -37,7 +36,7 @@ async function registerTestAgent(
       'Content-Type': 'application/json',
       'X-Hi0-Session-Token': hub.sessionToken,
     },
-    body: JSON.stringify({ id, displayName }),
+    body: JSON.stringify({ id, name }),
   });
   assert.equal(regRes.ok, true);
   const regJson = (await regRes.json()) as { token?: string };
@@ -45,7 +44,7 @@ async function registerTestAgent(
   return regJson.token;
 }
 
-test('MCP stdio server speaks initialize, tools/list (4 Code Mode tools), and tools/call against hub', async () => {
+test('MCP stdio server speaks initialize, tools/list (4 Code Mode tools), and enforces Code Mode surface', async () => {
   const wsDir = mkdtempSync(join(tmpdir(), 'hi0-mcp-ws-'));
   mkdirSync(join(wsDir, 'out'), { recursive: true });
   writeFileSync(join(wsDir, 'out', 'probe.txt'), 'stdio-verified', 'utf8');
@@ -96,9 +95,10 @@ test('MCP stdio server speaks initialize, tools/list (4 Code Mode tools), and to
     };
     assert.equal(init.result?.serverInfo?.name, 'hi0-computer');
     assert.match(init.result?.instructions ?? '', /Code Mode/i);
-    assert.match(init.result?.instructions ?? '', /pure Wayland/i);
+    assert.match(init.result?.instructions ?? '', /pure-Wayland/i);
     assert.match(init.result?.instructions ?? '', /XWayland/i);
-    assert.match(init.result?.instructions ?? '', /First-connection tip/i);
+    assert.equal((init.result?.instructions ?? '').includes('/host/'), false);
+    assert.equal((init.result?.instructions ?? '').includes('ui_observe'), false);
 
     const listed = (await rpc(2, 'tools/list')) as {
       result?: { tools?: Array<{ name: string; description?: string }> };
@@ -111,21 +111,31 @@ test('MCP stdio server speaks initialize, tools/list (4 Code Mode tools), and to
     const execTool = listed.result?.tools?.find((t) => t.name === 'hi0_execute');
     assert.match(execTool?.description ?? '', /hi0\.deliver|Code Mode/i);
 
-    const blockedCall = (await rpc(3, 'tools/call', {
-      name: 'workspace_files',
-      arguments: { action: 'read', path: 'out/probe.txt' },
+    // During locked HUMAN_TAKEOVER, hi0_search is blocked by InputArbiter privacy fence
+    const blockedByHuman = (await rpc(3, 'tools/call', {
+      name: 'hi0_search',
+      arguments: { query: 'browser' },
     })) as { result?: { isError: boolean; content: Array<{ text: string }> } };
-    assert.equal(blockedCall.result?.isError, true);
-    assert.match(blockedCall.result?.content[0]?.text ?? '', /HUMAN_IN_CONTROL/);
+    assert.equal(blockedByHuman.result?.isError, true);
+    assert.match(blockedByHuman.result?.content[0]?.text ?? '', /HUMAN_IN_CONTROL/);
 
     hub.arbiter.handback('console');
 
-    const okCall = (await rpc(4, 'tools/call', {
+    // Hidden V1 primitives remain strictly blocked on external stdio/HTTP MCP even in AGENT_CONTROL
+    const hiddenV1Call = (await rpc(31, 'tools/call', {
       name: 'workspace_files',
       arguments: { action: 'read', path: 'out/probe.txt' },
     })) as { result?: { isError: boolean; content: Array<{ text: string }> } };
-    assert.equal(okCall.result?.isError, false);
-    assert.match(okCall.result?.content[0]?.text ?? '', /stdio-verified/);
+    assert.equal(hiddenV1Call.result?.isError, true);
+    assert.match(hiddenV1Call.result?.content[0]?.text ?? '', /ACTION_BLOCKED|Code Mode/i);
+
+    // Code Mode hi0_search succeeds after handback
+    const searchCall = (await rpc(4, 'tools/call', {
+      name: 'hi0_search',
+      arguments: { query: 'browser' },
+    })) as { result?: { isError: boolean; content: Array<{ text: string }> } };
+    assert.equal(searchCall.result?.isError, false);
+    assert.match(searchCall.result?.content[0]?.text ?? '', /hi0\.app\.launch|controlState/i);
 
     const resourcesRes = (await rpc(5, 'resources/list')) as {
       result?: { resources?: Array<{ uri: string }> };
@@ -136,8 +146,11 @@ test('MCP stdio server speaks initialize, tools/list (4 Code Mode tools), and to
     const overviewRes = (await rpc(6, 'resources/read', {
       uri: 'hi0://space/overview',
     })) as { result?: { contents?: Array<{ text: string }> } };
-    assert.match(overviewRes.result?.contents?.[0]?.text ?? '', /sudo apt-get/i);
-    assert.match(overviewRes.result?.contents?.[0]?.text ?? '', /nopasswd-cap-locked/i);
+    const overviewText = overviewRes.result?.contents?.[0]?.text ?? '';
+    assert.match(overviewText, /sudo apt-get/i);
+    assert.match(overviewText, /hi0_execute/);
+    assert.equal(overviewText.includes('/host/'), false);
+    assert.equal(overviewText.includes('ui_observe'), false);
 
     const removedStoreRes = (await rpc(61, 'resources/read', {
       uri: 'hi0://store/catalog',
@@ -157,7 +170,11 @@ test('MCP stdio server speaks initialize, tools/list (4 Code Mode tools), and to
     const promptGetRes = (await rpc(8, 'prompts/get', {
       name: 'hi0-computer-workflow',
     })) as { result?: { messages?: Array<{ content: { text: string } }> } };
-    assert.match(promptGetRes.result?.messages?.[0]?.content?.text ?? '', /4-tier|Tiered GUI/i);
+    const promptText = promptGetRes.result?.messages?.[0]?.content?.text ?? '';
+    assert.match(promptText, /hi0_search/);
+    assert.match(promptText, /hi0_execute/);
+    assert.equal(promptText.includes('ui_observe'), false);
+    assert.equal(promptText.includes('shell_exec'), false);
   } finally {
     for (const entry of pending.values()) clearTimeout(entry.timer);
     pending.clear();
@@ -168,171 +185,9 @@ test('MCP stdio server speaks initialize, tools/list (4 Code Mode tools), and to
   }
 });
 
-test('MCP stdio server queries client roots/list, syncs to Hub /host, and follows roots/list_changed live', async () => {
-  const baseTmp = mkdtempSync(join(tmpdir(), 'hi0-mcp-roots-'));
-  const wsDir = join(baseTmp, 'space');
-  const repoA = join(baseTmp, 'project-alpha');
-  const repoB = join(baseTmp, 'project-beta');
-  mkdirSync(wsDir, { recursive: true });
-  mkdirSync(repoA, { recursive: true });
-  mkdirSync(repoB, { recursive: true });
-  writeFileSync(join(repoA, 'a.txt'), 'from-alpha', 'utf8');
-  writeFileSync(join(repoB, 'b.txt'), 'from-beta', 'utf8');
-
-  const hub = await createHubServer({
-    port: 0,
-    workspaceDir: wsDir,
-    initialControlState: 'AGENT_CONTROL',
-  });
-  const agentToken = await registerTestAgent(hub, 'cursor-test', 'Cursor Test');
-
-  const child = spawn(
-    process.execPath,
-    ['--import', 'tsx', resolve('src/stdio.ts')],
-    {
-      env: { ...process.env, HI0_HUB_URL: hub.url, HI0_TOKEN: agentToken },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    },
-  );
-
-  let currentRoots = [{ uri: pathToFileURL(repoA).href, name: 'project-alpha' }];
-  let rootsListRequests = 0;
-
-  const rl = createInterface({ input: child.stdout });
-  const pending = new Map<number, PendingRpcEntry>();
-  rl.on('line', (line) => {
-    const msg = JSON.parse(line) as { id?: number | string; method?: string };
-    // Answer server-initiated roots/list request like Cursor / Claude Code / VS Code
-    if (msg.method === 'roots/list' && msg.id !== undefined) {
-      rootsListRequests += 1;
-      child.stdin.write(
-        JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { roots: currentRoots } }) + '\n',
-      );
-      return;
-    }
-    if (typeof msg.id === 'number') {
-      const entry = pending.get(msg.id);
-      if (entry) {
-        clearTimeout(entry.timer);
-        pending.delete(msg.id);
-        entry.resolve(msg as Record<string, unknown>);
-      }
-    }
-  });
-
-  const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
-    new Promise<Record<string, unknown>>((resolveMsg, rejectMsg) => {
-      const timer = setTimeout(() => {
-        if (pending.delete(id)) rejectMsg(new Error(`Timeout waiting for ${method}`));
-      }, 5000);
-      pending.set(id, { resolve: resolveMsg, timer });
-      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-    });
-
-  const waitUntil = async (fn: () => Promise<boolean>, timeoutMs = 3000) => {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (await fn()) return;
-      await new Promise((r) => setTimeout(r, 25));
-    }
-    throw new Error('Condition timed out');
-  };
-
-  try {
-    // Approve project-alpha and project-beta as human-linked host folders (A2 security boundary)
-    for (const [hostPath, name] of [
-      [repoA, 'project-alpha'],
-      [repoB, 'project-beta'],
-    ] as const) {
-      const linkRes = await fetch(`${hub.url}/api/space/linked-folders`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Hi0-Session-Token': hub.sessionToken,
-        },
-        body: JSON.stringify({ hostPath, name }),
-      });
-      assert.equal(linkRes.status, 200);
-    }
-
-    await rpc(1, 'initialize', {
-      protocolVersion: '2024-11-05',
-      clientInfo: { name: 'cursor-test' },
-      capabilities: { roots: { listChanged: true } },
-    });
-    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
-
-    await waitUntil(async () => {
-      const st = (await (
-        await fetch(`${hub.url}/api/hostfs/status`, {
-          headers: { 'X-Hi0-Session-Token': hub.sessionToken },
-        })
-      ).json()) as {
-        activeRoots?: Array<{ mountName: string }>;
-      };
-      return Boolean(st.activeRoots?.some((r) => r.mountName === 'project-alpha'));
-    });
-    assert.equal(rootsListRequests, 1);
-
-    // Read file from project-alpha via /host/project-alpha/a.txt with zero manual folder linking!
-    const readA = (await rpc(2, 'tools/call', {
-      name: 'workspace_files',
-      arguments: { action: 'read', path: '/host/project-alpha/a.txt' },
-    })) as { result?: { isError: boolean; content: Array<{ text: string }> } };
-    assert.equal(readA.result?.isError, false);
-    assert.match(readA.result?.content[0]?.text ?? '', /from-alpha/);
-
-    // Switch workspace in IDE -> notifications/roots/list_changed -> project-beta replaces project-alpha!
-    currentRoots = [{ uri: pathToFileURL(repoB).href, name: 'project-beta' }];
-    child.stdin.write(
-      JSON.stringify({ jsonrpc: '2.0', method: 'notifications/roots/list_changed' }) + '\n',
-    );
-    await waitUntil(async () => {
-      const st = (await (
-        await fetch(`${hub.url}/api/hostfs/status`, {
-          headers: { 'X-Hi0-Session-Token': hub.sessionToken },
-        })
-      ).json()) as {
-        activeRoots?: Array<{ mountName: string }>;
-      };
-      return (
-        Boolean(st.activeRoots?.some((r) => r.mountName === 'project-beta')) &&
-        !st.activeRoots?.some((r) => r.mountName === 'project-alpha')
-      );
-    });
-    assert.equal(rootsListRequests, 2);
-
-    // Old project-alpha is now blocked; project-beta is immediately readable!
-    const readOldA = (await rpc(3, 'tools/call', {
-      name: 'workspace_files',
-      arguments: { action: 'read', path: '/host/project-alpha/a.txt' },
-    })) as { result?: { isError: boolean } };
-    assert.equal(readOldA.result?.isError, true);
-
-    const readB = (await rpc(4, 'tools/call', {
-      name: 'workspace_files',
-      arguments: { action: 'read', path: '/host/project-beta/b.txt' },
-    })) as { result?: { isError: boolean; content: Array<{ text: string }> } };
-    assert.equal(readB.result?.isError, false);
-    assert.match(readB.result?.content[0]?.text ?? '', /from-beta/);
-  } finally {
-    for (const entry of pending.values()) clearTimeout(entry.timer);
-    pending.clear();
-    rl.close();
-    await terminateChildProcess(child);
-    await hub.close();
-    rmSync(baseTmp, { recursive: true, force: true });
-  }
-});
-
-test('MCP stdio server negotiates SEP-1865 MCP Apps, reads ui://hi0/live-desktop.html, and isolates viewer grant in _meta', async () => {
+test('MCP stdio server negotiates single-stack SEP-1865 MCP Apps (zero hi0_app_* polling tools) and isolates viewer grant in _meta', async () => {
   const wsDir = mkdtempSync(join(tmpdir(), 'hi0-mcp-stdio-app-'));
   mkdirSync(join(wsDir, 'out'), { recursive: true });
-  writeFileSync(
-    join(wsDir, 'out', 'card.svg'),
-    '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#0ea5e9"/></svg>',
-    'utf8',
-  );
   const hub = await createHubServer({
     port: 0,
     workspaceDir: wsDir,
@@ -397,12 +252,11 @@ test('MCP stdio server negotiates SEP-1865 MCP Apps, reads ui://hi0/live-desktop
       result?: { tools?: Array<{ name: string; _meta?: Record<string, unknown> }> };
     };
     const names = listRes.result?.tools?.map((t) => t.name) ?? [];
-    assert.ok(names.includes('hi0_screenshot'));
+    assert.deepEqual(names, ['hi0_search', 'hi0_execute', 'hi0_screenshot', 'human_takeover']);
+    assert.equal(names.includes('hi0_app_frame'), false);
+    assert.equal(names.includes('hi0_app_control'), false);
+    assert.equal(names.includes('hi0_app_input'), false);
     assert.equal(names.includes('hi0_present'), false);
-    assert.equal(names.includes('hi0_present_rpc'), false);
-    assert.ok(names.includes('hi0_app_frame'));
-    assert.ok(names.includes('hi0_app_control'));
-    assert.ok(names.includes('hi0_app_input'));
 
     const uiRes = (await rpc(3, 'resources/read', {
       uri: 'ui://hi0/live-desktop.html',
@@ -410,9 +264,12 @@ test('MCP stdio server negotiates SEP-1865 MCP Apps, reads ui://hi0/live-desktop
       result?: { contents?: Array<{ mimeType: string; text: string }> };
     };
     assert.equal(uiRes.result?.contents?.[0]?.mimeType, 'text/html;profile=mcp-app');
-    assert.ok(uiRes.result?.contents?.[0]?.text.startsWith('<!doctype html>'));
+    const html = uiRes.result?.contents?.[0]?.text ?? '';
+    assert.ok(html.startsWith('<!doctype html>'));
+    assert.match(html, /embed-desktop/);
+    assert.equal(html.includes('/ws/mcp-viewer'), false);
 
-    const unmintedFrameRes = (await rpc(39, 'tools/call', {
+    const removedPollRes = (await rpc(39, 'tools/call', {
       name: 'hi0_app_frame',
       arguments: { sinceSeq: -1 },
     })) as {
@@ -421,8 +278,8 @@ test('MCP stdio server negotiates SEP-1865 MCP Apps, reads ui://hi0/live-desktop
         content: Array<{ text?: string }>;
       };
     };
-    assert.equal(unmintedFrameRes.result?.isError, true);
-    assert.match(unmintedFrameRes.result?.content?.[0]?.text ?? '', /INVALID_VIEWER_TOKEN/);
+    assert.equal(removedPollRes.result?.isError, true);
+    assert.match(removedPollRes.result?.content?.[0]?.text ?? '', /ACTION_BLOCKED|Unknown MCP tool/i);
 
     const execLaunchRes = (await rpc(4, 'tools/call', {
       name: 'hi0_execute',
@@ -432,30 +289,20 @@ test('MCP stdio server negotiates SEP-1865 MCP Apps, reads ui://hi0/live-desktop
         isError: boolean;
         content: Array<{ type: string; text?: string }>;
         structuredContent?: { mode?: string };
-        _meta?: { 'hi0/viewer'?: { token: string; wsUrl: string } };
+        _meta?: { 'hi0/viewer'?: { token: string; embedUrl: string } };
       };
     };
     assert.equal(execLaunchRes.result?.isError, false);
     assert.equal(execLaunchRes.result?.structuredContent?.mode, 'live_viewer');
     const token = execLaunchRes.result?._meta?.['hi0/viewer']?.token;
+    const embedUrl = execLaunchRes.result?._meta?.['hi0/viewer']?.embedUrl ?? '';
     assert.ok(token && token.length >= 32);
+    assert.match(embedUrl, /\/embed-desktop\?embed=1&mcp=1&token=/);
     assert.equal(
       JSON.stringify(execLaunchRes.result?.content).includes(token),
       false,
       'Stdio bridge must strip _meta before serializing content text',
     );
-
-    const frameRes = (await rpc(5, 'tools/call', {
-      name: 'hi0_app_frame',
-      arguments: { sinceSeq: -1, viewerToken: token },
-    })) as {
-      result?: {
-        isError: boolean;
-        structuredContent?: { state?: { controlState?: string } };
-      };
-    };
-    assert.equal(frameRes.result?.isError, false);
-    assert.equal(frameRes.result?.structuredContent?.state?.controlState, 'AGENT_CONTROL');
   } finally {
     for (const entry of pending.values()) clearTimeout(entry.timer);
     pending.clear();
@@ -570,7 +417,7 @@ test('stdio MCP server negotiates OpenAI (ChatGPT/Codex) MCP Apps profile and li
   }
 });
 
-test('P0-7: stdio dispatches ping, tools/list, resources/read, hi0_app_control handback & hi0_app_frame out-of-band without deadlocking behind active human_takeover', async () => {
+test('P0-7: stdio dispatches ping and tools/list out-of-band without deadlocking behind active human_takeover', async () => {
   const wsDir = mkdtempSync(join(tmpdir(), 'hi0-stdio-oob-'));
   const hub = await createHubServer({
     port: 0,
@@ -624,7 +471,6 @@ test('P0-7: stdio dispatches ping, tools/list, resources/read, hi0_app_control h
       },
     });
 
-    // Mint a viewer grant via empty-code hi0_execute({})
     const viewerRes = (await rpc(2, 'tools/call', {
       name: 'hi0_execute',
       arguments: {},
@@ -632,47 +478,38 @@ test('P0-7: stdio dispatches ping, tools/list, resources/read, hi0_app_control h
     const viewerToken = viewerRes.result?._meta?.['hi0/viewer']?.token ?? '';
     assert.ok(viewerToken.length >= 32);
 
-    // Start a blocking human_takeover wait (30s timeout) — DO NOT await yet!
     const takeoverPromise = rpc(
       3,
       'tools/call',
       {
         name: 'human_takeover',
-        arguments: { reason: 'Sign in test', waitForHandback: true, timeoutSec: 30 },
+        arguments: { reason: 'Sign in test', kind: 'payment', waitForHandback: true, timeoutSeconds: 30 },
       },
       10_000,
     );
 
-    // Wait until Hub enters AWAITING_HUMAN
     const deadline = Date.now() + 3000;
     while (hub.arbiter.getSnapshot().state !== 'AWAITING_HUMAN' && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 15));
     }
     assert.equal(hub.arbiter.getSnapshot().state, 'AWAITING_HUMAN');
 
-    // While human_takeover is blocking, ping, tools/list, resources/read, and hi0_app_frame MUST respond immediately!
     const pingRes = (await rpc(4, 'ping', {}, 2000)) as { result?: Record<string, unknown> };
     assert.deepEqual(pingRes.result, {});
 
     const listRes = (await rpc(5, 'tools/list', {}, 2000)) as { result?: { tools?: unknown[] } };
-    assert.ok((listRes.result?.tools?.length ?? 0) > 0);
+    assert.equal(listRes.result?.tools?.length, 4);
 
-    const frameRes = (await rpc(
-      6,
-      'tools/call',
-      { name: 'hi0_app_frame', arguments: { sinceSeq: -1, viewerToken } },
-      2000,
-    )) as { result?: { isError: boolean } };
-    assert.equal(frameRes.result?.isError, false);
-
-    // And hi0_app_control({ action: 'handback' }) MUST NOT deadlock behind human_takeover — it resolves it!
-    const handbackRes = (await rpc(
-      7,
-      'tools/call',
-      { name: 'hi0_app_control', arguments: { action: 'handback', viewerToken } },
-      2000,
-    )) as { result?: { isError: boolean } };
-    assert.equal(handbackRes.result?.isError, false);
+    // Embedded space-console viewer hands control back via /api/control/handback using viewerToken
+    const handbackRes = await fetch(`${hub.url}/api/control/handback`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Hi0-Viewer-Token': viewerToken,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(handbackRes.status, 200);
 
     const takeoverRes = (await takeoverPromise) as {
       result?: { isError: boolean; content?: Array<{ text?: string }> };
@@ -680,95 +517,6 @@ test('P0-7: stdio dispatches ping, tools/list, resources/read, hi0_app_control h
     assert.equal(takeoverRes.result?.isError, false);
     assert.match(takeoverRes.result?.content?.[0]?.text ?? '', /"status":"handed_back"/);
     assert.equal(hub.arbiter.getSnapshot().state, 'AGENT_CONTROL');
-  } finally {
-    for (const entry of pending.values()) clearTimeout(entry.timer);
-    pending.clear();
-    rl.close();
-    await terminateChildProcess(child);
-    await hub.close();
-    rmSync(wsDir, { recursive: true, force: true });
-  }
-});
-
-test('MCP stdio server completely removes Studio Apps while preserving Live Desktop MCP App', async () => {
-  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-mcp-stdio-gate-'));
-  const hub = await createHubServer({
-    port: 0,
-    workspaceDir: wsDir,
-    initialControlState: 'AGENT_CONTROL',
-  });
-  const agentToken = await registerTestAgent(hub, 'stdio-default', 'Stdio Default');
-
-  const childEnv: NodeJS.ProcessEnv = { ...process.env, HI0_HUB_URL: hub.url, HI0_TOKEN: agentToken };
-  const child = spawn(
-    process.execPath,
-    ['--import', 'tsx', resolve('src/stdio.ts')],
-    {
-      env: childEnv,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    },
-  );
-
-  const rl = createInterface({ input: child.stdout });
-  const pending = new Map<number, PendingRpcEntry>();
-  rl.on('line', (line) => {
-    const msg = JSON.parse(line) as { id?: number };
-    if (typeof msg.id === 'number') {
-      const entry = pending.get(msg.id);
-      if (entry) {
-        clearTimeout(entry.timer);
-        pending.delete(msg.id);
-        entry.resolve(msg as Record<string, unknown>);
-      }
-    }
-  });
-
-  const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
-    new Promise<Record<string, unknown>>((resolveMsg, rejectMsg) => {
-      const timer = setTimeout(() => {
-        if (pending.delete(id)) rejectMsg(new Error(`Timeout waiting for ${method}`));
-      }, 5000);
-      pending.set(id, { resolve: resolveMsg, timer });
-      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-    });
-
-  try {
-    const initRes = (await rpc(1, 'initialize', {
-      protocolVersion: '2025-03-26',
-      clientInfo: { name: 'stdio-default' },
-      capabilities: {
-        extensions: {
-          'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
-        },
-      },
-    })) as { result?: { instructions?: string } };
-    assert.equal(initRes.result?.instructions?.includes('hi0_present'), false);
-
-    const listRes = (await rpc(2, 'tools/list')) as {
-      result?: { tools?: Array<{ name: string }> };
-    };
-    const names = listRes.result?.tools?.map((t) => t.name) ?? [];
-    assert.ok(names.includes('hi0_execute'));
-    assert.ok(names.includes('hi0_app_frame'));
-    assert.equal(names.includes('hi0_present'), false);
-    assert.equal(names.includes('hi0_present_rpc'), false);
-
-    const liveRes = (await rpc(3, 'resources/read', { uri: 'ui://hi0/live-desktop.html' })) as {
-      result?: { contents?: Array<{ text: string }> };
-    };
-    assert.ok(liveRes.result?.contents?.[0]?.text.startsWith('<!doctype html>'));
-
-    const presentUiRes = (await rpc(4, 'resources/read', {
-      uri: 'ui://hi0/present-card.html',
-    })) as { error?: { code: number } };
-    assert.equal(presentUiRes.error?.code, -32002);
-
-    const blockedPresent = (await rpc(5, 'tools/call', {
-      name: 'hi0_present',
-      arguments: { title: 'Blocked Studio' },
-    })) as { result?: { isError: boolean; content?: Array<{ text?: string }> } };
-    assert.equal(blockedPresent.result?.isError, true);
-    assert.match(blockedPresent.result?.content?.[0]?.text ?? '', /Unknown MCP tool|ACTION_BLOCKED/i);
   } finally {
     for (const entry of pending.values()) clearTimeout(entry.timer);
     pending.clear();

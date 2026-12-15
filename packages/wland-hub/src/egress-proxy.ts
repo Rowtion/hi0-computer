@@ -7,9 +7,10 @@ import {
   type ServerResponse,
 } from 'node:http';
 import { BlockList, connect as netConnect, isIP, type Socket } from 'node:net';
-import { networkInterfaces } from 'node:os';
+import { networkInterfaces, type NetworkInterfaceInfo } from 'node:os';
 import type { Duplex } from 'node:stream';
 import type { NetworkEgressPolicy } from './network-egress.js';
+import type { VmRuntimeKind } from './platform.js';
 
 /**
  * Display-unsafe control, bidi, zero-width, and Unicode Tags characters
@@ -482,10 +483,77 @@ export interface HostEgressProxyOptions {
   onViolation?: (event: EgressViolationEvent) => void;
 }
 
+export interface ContainerEgressProxyEndpoint {
+  /** Host IP reachable from inside the guest container (e.g. `192.168.64.1`, `172.17.0.1`, `127.0.0.1`). */
+  hostGatewayIp: string;
+  /** Bound TCP port of the HostEgressProxy container listener. */
+  port: number;
+  /** Full HTTP proxy URL passed to guest `HI0_EGRESS_PROXY_URL` / `HTTP_PROXY` / `HTTPS_PROXY`. */
+  url: string;
+}
+
+const PRIVATE_OR_LOOPBACK_V4 = (() => {
+  const bl = new BlockList();
+  bl.addSubnet('127.0.0.0', 8, 'ipv4');
+  bl.addSubnet('10.0.0.0', 8, 'ipv4');
+  bl.addSubnet('172.16.0.0', 12, 'ipv4');
+  bl.addSubnet('192.168.0.0', 16, 'ipv4');
+  bl.addSubnet('100.64.0.0', 10, 'ipv4');
+  return bl;
+})();
+
+function isPrivateOrLoopbackIpv4(ip: string): boolean {
+  return isIP(ip) === 4 && PRIVATE_OR_LOOPBACK_V4.check(ip, 'ipv4');
+}
+
+function isNonLoopbackPrivateIpv4(ip: string): boolean {
+  return isPrivateOrLoopbackIpv4(ip) && !ip.startsWith('127.');
+}
+
+/**
+ * Detect the private host bridge/gateway IPv4 address reachable from inside the
+ * active guest VM/container runtime (`apple-container` vmnet `bridge1xx`,
+ * Windows WSL 2 `vEthernet (WSL*)`, Linux `docker0`/`podman0`), falling back to
+ * `127.0.0.1` for local/mirrored/Docker Desktop runtimes. Never returns a public LAN IP.
+ */
+export function detectContainerHostGatewayIp(
+  runtime: VmRuntimeKind,
+  ifaces: NodeJS.Dict<NetworkInterfaceInfo[]> = networkInterfaces(),
+): string | null {
+  const findIpv4 = (namePattern: RegExp): string | null => {
+    for (const [name, entries] of Object.entries(ifaces)) {
+      if (!entries || !namePattern.test(name)) continue;
+      for (const entry of entries) {
+        if (entry.family === 'IPv4' && !entry.internal && isNonLoopbackPrivateIpv4(entry.address)) {
+          return entry.address;
+        }
+      }
+    }
+    return null;
+  };
+
+  if (runtime === 'apple-container') {
+    // Apple Virtualization / vmnet shared network creates `bridge100`, `bridge101`, ...
+    return findIpv4(/^bridge1\d\d$/i) ?? findIpv4(/^bridge\d+$/i);
+  }
+  if (runtime === 'wsl2') {
+    return findIpv4(/vethernet.*wsl/i) ?? '127.0.0.1';
+  }
+  if (runtime === 'docker' || runtime === 'podman') {
+    return (
+      findIpv4(/^(?:docker0|podman0|cni-podman0)$/i) ??
+      (process.platform === 'linux' ? findIpv4(/^br-[a-f0-9]+$/i) : '127.0.0.1')
+    );
+  }
+  return '127.0.0.1';
+}
+
 export interface HostEgressProxyStatus {
   running: boolean;
   url: string | null;
   port: number | null;
+  containerGatewayUrl?: string | null;
+  containerGatewayPort?: number | null;
   browserRunning?: boolean;
   browserUrl?: string | null;
   browserPort?: number | null;
@@ -514,6 +582,9 @@ export class HostEgressProxy {
   private readonly violations = new EgressViolationStore(100);
   private server: Server | null = null;
   private boundPort: number | null = null;
+  private gatewayServer: Server | null = null;
+  private gatewayBindHost: string | null = null;
+  private gatewayBoundPort: number | null = null;
   private browserServer: Server | null = null;
   private browserBoundPort: number | null = null;
   private readonly activeSockets = new Set<Duplex>();
@@ -601,6 +672,80 @@ export class HostEgressProxy {
     return { port: this.browserBoundPort, url: `http://127.0.0.1:${this.browserBoundPort}` };
   }
 
+  /**
+   * Ensure a container-reachable `HostEgressProxy` listener is bound on the given
+   * private virtual bridge / gateway IPv4 (e.g. macOS vmnet `192.168.64.1`, WSL 2
+   * `vEthernet (WSL)` IP, Linux `docker0`, or `127.0.0.1`). Refuses public IPs and `0.0.0.0`.
+   */
+  async ensureContainerGatewayListener(hostIp: string): Promise<ContainerEgressProxyEndpoint> {
+    const cleanHost = hostIp.trim();
+    if (!isPrivateOrLoopbackIpv4(cleanHost)) {
+      throw new Error(`Refusing to bind container egress proxy on non-private address: ${cleanHost}`);
+    }
+    if (cleanHost === this.bindHost) {
+      const started = await this.start();
+      return {
+        hostGatewayIp: this.bindHost,
+        port: started.port,
+        url: `http://${this.bindHost}:${started.port}`,
+      };
+    }
+    if (this.gatewayServer && this.gatewayBindHost === cleanHost && this.gatewayBoundPort !== null) {
+      return {
+        hostGatewayIp: cleanHost,
+        port: this.gatewayBoundPort,
+        url: `http://${cleanHost}:${this.gatewayBoundPort}`,
+      };
+    }
+    if (this.gatewayServer) {
+      const prev = this.gatewayServer;
+      this.gatewayServer = null;
+      this.gatewayBindHost = null;
+      this.gatewayBoundPort = null;
+      await new Promise<void>((resolve) => prev.close(() => resolve()));
+    }
+    const server = this.createListenerServer('container');
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, cleanHost, () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    if (!port) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      throw new Error(`Failed to bind container egress proxy on ${cleanHost}`);
+    }
+    this.gatewayServer = server;
+    this.gatewayBindHost = cleanHost;
+    this.gatewayBoundPort = port;
+    return {
+      hostGatewayIp: cleanHost,
+      port,
+      url: `http://${cleanHost}:${port}`,
+    };
+  }
+
+  getContainerGatewayEndpoint(): ContainerEgressProxyEndpoint | null {
+    if (this.gatewayServer && this.gatewayBindHost && this.gatewayBoundPort !== null) {
+      return {
+        hostGatewayIp: this.gatewayBindHost,
+        port: this.gatewayBoundPort,
+        url: `http://${this.gatewayBindHost}:${this.gatewayBoundPort}`,
+      };
+    }
+    if (this.server && this.boundPort !== null) {
+      return {
+        hostGatewayIp: this.bindHost,
+        port: this.boundPort,
+        url: `http://${this.bindHost}:${this.boundPort}`,
+      };
+    }
+    return null;
+  }
+
   getBrowserPort(): number | null {
     return this.browserBoundPort;
   }
@@ -621,9 +766,13 @@ export class HostEgressProxy {
 
   async stop(): Promise<void> {
     const srv = this.server;
+    const gwSrv = this.gatewayServer;
     const browserSrv = this.browserServer;
     this.server = null;
     this.boundPort = null;
+    this.gatewayServer = null;
+    this.gatewayBindHost = null;
+    this.gatewayBoundPort = null;
     this.browserServer = null;
     this.browserBoundPort = null;
     for (const sock of this.activeSockets) {
@@ -638,6 +787,9 @@ export class HostEgressProxy {
     if (srv) {
       closes.push(new Promise<void>((resolve) => srv.close(() => resolve())));
     }
+    if (gwSrv) {
+      closes.push(new Promise<void>((resolve) => gwSrv.close(() => resolve())));
+    }
     if (browserSrv) {
       closes.push(new Promise<void>((resolve) => browserSrv.close(() => resolve())));
     }
@@ -651,6 +803,12 @@ export class HostEgressProxy {
       running: this.server !== null && this.boundPort !== null,
       port: this.boundPort,
       url: this.boundPort !== null ? `http://${this.bindHost}:${this.boundPort}` : null,
+      ...(this.gatewayServer && this.gatewayBindHost && this.gatewayBoundPort !== null
+        ? {
+            containerGatewayPort: this.gatewayBoundPort,
+            containerGatewayUrl: `http://${this.gatewayBindHost}:${this.gatewayBoundPort}`,
+          }
+        : {}),
       browserRunning: this.browserServer !== null && this.browserBoundPort !== null,
       browserPort: this.browserBoundPort,
       browserUrl: this.browserBoundPort !== null ? `http://127.0.0.1:${this.browserBoundPort}` : null,

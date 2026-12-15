@@ -144,7 +144,6 @@ export interface HostBrowserRuntimeBridge {
 }
 
 export interface HostBrowserRouteControllerDeps {
-  demoMode: boolean;
   disabled?: boolean;
   hostBrowser: HostBrowserLike | null;
   canForwardInput: (clientId: string) => boolean;
@@ -447,7 +446,7 @@ function validateCdpCommandSafety(
 }
 
 export function createHostBrowserRouteController(deps: HostBrowserRouteControllerDeps) {
-  const { demoMode, hostBrowser, canForwardInput, readJsonBody, sendJson } = deps;
+  const { hostBrowser, canForwardInput, readJsonBody, sendJson } = deps;
   const canForwardResize = deps.canForwardResize ?? canForwardInput;
   const navUrlOptions: HostBrowserNavigationUrlOptions | undefined = deps.isAllowedLoopbackUrl
     ? { isAllowedLoopbackUrl: deps.isAllowedLoopbackUrl }
@@ -502,10 +501,9 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     return openFrameClients > 0;
   };
 
-  const isEnabled = (): boolean => !demoMode && !deps.disabled && Boolean(hostBrowser?.isAvailable());
+  const isEnabled = (): boolean => !deps.disabled && Boolean(hostBrowser?.isAvailable());
 
   const getUnavailableReason = (): HostBrowserUnavailableReason | undefined => {
-    if (demoMode) return 'demo_mode';
     if (deps.disabled) return 'disabled';
     if (!hostBrowser || !hostBrowser.isAvailable()) return 'no_host_browser';
     return hostBrowser.getStatus().unavailableReason;

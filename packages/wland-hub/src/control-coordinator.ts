@@ -4,11 +4,14 @@ import type {
   McpToolName,
   TakeoverKind,
 } from '@hi0/protocol';
-import type { ActivityEntry, ActivityStreamEvent } from './activity.js';
+import type {
+  ActivityEntry,
+  ActivitySessionTracker,
+  ActivityStreamEvent,
+} from './activity.js';
 import type { InputArbiter } from './arbiter.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import type { ShellRunRegistry } from './shell-stream.js';
-import type { VisualTraceRecorder } from './trace-recorder.js';
 
 export interface HumanHandoffParams {
   reason: string;
@@ -17,8 +20,7 @@ export interface HumanHandoffParams {
 
 export interface ExternalAgentIdleYieldContext {
   tool: McpToolName;
-  demoMode: boolean;
-  hasUnfinishedPlan: boolean;
+  hasUnfinishedPlan?: boolean;
   deliveredOutputsCount: number;
   callSucceeded: boolean;
   turnHasOutputs?: boolean;
@@ -51,6 +53,7 @@ export function computeExternalAgentIdleYieldMs(ctx: ExternalAgentIdleYieldConte
 function inferTakeoverKind(reason: string): TakeoverKind {
   if (/captcha|验证码/i.test(reason)) return 'captcha';
   if (/2fa|otp|totp|mfa|双重/i.test(reason)) return '2fa';
+  if (/payment|checkout|billing|pay\b|支付|付款/i.test(reason)) return 'payment';
   if (/login|sign\s*in|登录|密码/i.test(reason)) return 'login';
   return 'review';
 }
@@ -63,7 +66,7 @@ export function createControlCoordinator(deps: {
   autoYieldOnAgentTask: boolean;
   getShadow: () => ShadowCompositor | undefined;
   getActiveMcpAppViewerCount: () => number;
-  getTraceRecorder: () => VisualTraceRecorder | null;
+  getSessionTracker: () => ActivitySessionTracker | null;
   setGuestClipboard?: (text: string) => Promise<void>;
   abortActiveCodeModeRuns: () => void;
   shellRuns: ShellRunRegistry;
@@ -134,7 +137,7 @@ export function createControlCoordinator(deps: {
         deps.getShadow()?.disconnect();
       }
       deps.arbiter.takeover(lastHumanClientId, { locked: false, idleYield: true });
-      deps.getTraceRecorder()?.markTurnBoundary();
+      deps.getSessionTracker()?.markTurnBoundary();
       deps.broadcastControlEvent(deps.makeStateEvent());
       return true;
     }
@@ -273,7 +276,7 @@ export function createControlCoordinator(deps: {
     if (effectiveLocked) {
       deps.abortActiveCodeModeRuns();
       deps.shellRuns.cancelAllRunning();
-      deps.getTraceRecorder()?.markTurnBoundary();
+      deps.getSessionTracker()?.markTurnBoundary();
     }
     if (prevState === 'AGENT_CONTROL') {
       const now = Date.now();

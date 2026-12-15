@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import {
   DeclaredOutputsStore,
   normalizeDeclaredOutputPath,
-  parseTraceWorkDeclaration,
+  parseWorkDeclaration,
 } from '../src/index.js';
 
 test('normalizeDeclaredOutputPath normalizes workspace, host, and projects paths safely', () => {
@@ -24,8 +24,8 @@ test('normalizeDeclaredOutputPath normalizes workspace, host, and projects paths
   assert.equal(normalizeDeclaredOutputPath('/workspace/out/../../secret'), null);
 });
 
-test('parseTraceWorkDeclaration accepts outputs with or without explicit action', () => {
-  const onlyOutputs = parseTraceWorkDeclaration({
+test('parseWorkDeclaration accepts outputs with or without explicit action', () => {
+  const onlyOutputs = parseWorkDeclaration({
     outputs: [{ path: '/workspace/out/solar/index.html', title: '太阳系交互网页' }],
   });
   assert.ok(onlyOutputs);
@@ -34,7 +34,7 @@ test('parseTraceWorkDeclaration accepts outputs with or without explicit action'
     { path: '/workspace/out/solar/index.html', title: '太阳系交互网页' },
   ]);
 
-  const completed = parseTraceWorkDeclaration({
+  const completed = parseWorkDeclaration({
     action: 'complete_turn',
     outputs: [{ path: 'out/report.pdf', title: 'Q3 调研报告' }],
   });

@@ -123,8 +123,8 @@ test('P0 stale ref: older snapshot ref is rejected after a newer ui_observe or n
   assert.equal(actStale.ok, false);
   assert.equal(actStale.error?.code, 'STALE_REF');
 
-  // Navigate also invalidates s2 ref
-  const navRes = await runtime.executeTool('ui_act', {
+  // Navigate via app_window also invalidates s2 ref
+  const navRes = await runtime.executeTool('app_window', {
     action: 'navigate',
     targetId: 'T1',
     url: 'https://example.org/post',
@@ -1044,21 +1044,15 @@ test('ui_observe compacts duplicate text/internal fields and filters noisy GTK A
   assert.deepEqual(node.actions, ['click']);
 });
 
-test('BaseHttpGuestVmDriver.launchApp routes chromium URL launches through /browser/tabs/new', async () => {
+test('BaseHttpGuestVmDriver.launchApp launches chromium via /launch (never dead /browser/tabs/new)', async () => {
   const { createServer } = await import('node:http');
   const { AppleContainerVmDriver } = await import('../dist/vm-driver.js');
   const seenPaths: string[] = [];
   const srv = createServer((req, res) => {
     seenPaths.push(req.url ?? '');
-    if (req.url === '/browser/tabs/new') {
+    if (req.url === '/launch') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          ok: true,
-          tab: { id: 't2', url: 'https://example.com', targetId: 'TARGET-2' },
-          tabs: [{ id: 't1' }, { id: 't2' }],
-        }),
-      );
+      res.end(JSON.stringify({ ok: true, app: 'chromium', pid: 222 }));
       return;
     }
     res.writeHead(404);
@@ -1071,10 +1065,7 @@ test('BaseHttpGuestVmDriver.launchApp routes chromium URL launches through /brow
     const vm = new AppleContainerVmDriver({ launcherPort: port });
     const res = await vm.launchApp('chromium', ['https://example.com']);
     assert.equal(res.ok, true);
-    assert.equal(res.tabId, 't2');
-    assert.equal(res.targetId, 'TARGET-2');
-    assert.equal(res.alreadyRunning, true);
-    assert.deepEqual(seenPaths, ['/browser/tabs/new']);
+    assert.deepEqual(seenPaths, ['/launch']);
   } finally {
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
@@ -1469,7 +1460,7 @@ test('normalizeKeyChordSequence supports X11 keysyms and multi-chord sequences; 
   assert.ok(pointerCalls.some((p) => p.action === 'dblclick' && p.x === 428 && p.y === 165));
 });
 
-test('pixelsToWheelDetents converts pixel deltas to Wayland detents; coordinateSpace="window", ui_act batch, ui_type clear, and includeScreenshot work end-to-end', async () => {
+test('pixelsToWheelDetents converts pixel deltas to Wayland detents; coordinateSpace="window", ui_type clear/submit, and includeScreenshot work end-to-end', async () => {
   // 1. Scroll unit conversion: 120px = 1 detent, default 240px = 2 detents, clamped at ±20
   assert.equal(pixelsToWheelDetents(0), 0);
   assert.equal(pixelsToWheelDetents(120), 1);
@@ -1584,47 +1575,20 @@ test('pixelsToWheelDetents converts pixel deltas to Wayland detents; coordinateS
   assert.equal(ptrStroke.ok, true);
   assert.deepEqual(strokeCalls[0], [[{ x: 138, y: 60 }, { x: 178, y: 100 }]]);
 
-  // 5. ui_act(batch) executes multiple steps in one turn inheriting windowId & coordinateSpace, plus attaches 1 screenshot
-  const shotsBeforeBatch = shotCount;
-  const batchRes = await runtime.executeTool('ui_act', {
-    action: 'batch',
-    windowId: 'c18s26',
-    coordinateSpace: 'window',
-    stepDelayMs: 0,
-    includeScreenshot: 'desktop',
-    steps: [
-      { action: 'click', x: 20, y: 30 },
-      { action: 'fill', text: '0000FF', submit: true },
-    ],
-  });
-  assert.equal(batchRes.ok, true);
-  const batchData = batchRes.data as { completedSteps: number; totalSteps: number; screenshotScope?: string; dataBase64?: string };
-  assert.equal(batchData.completedSteps, 2);
-  assert.equal(batchData.totalSteps, 2);
-  assert.equal(batchData.screenshotScope, 'desktop');
-  assert.ok(typeof batchData.dataBase64 === 'string');
-  assert.equal(shotCount, shotsBeforeBatch + 1);
-  assert.ok(pointerCalls.some((p) => p.action === 'click' && p.x === 148 && p.y === 70));
-  assert.ok(typedTexts.includes('0000FF'));
-
-  // Nested batch must be rejected
-  const nestedRes = await runtime.executeTool('ui_act', {
-    action: 'batch',
-    steps: [{ action: 'batch', steps: [{ action: 'press', key: 'Enter' }] }],
-  });
-  assert.equal(nestedRes.ok, false);
-
-  // 6. ui_type(clear=true) sends Ctrl+A + Backspace before typing
+  // 5. ui_type(clear=true) sends Ctrl+A + Backspace before typing and honors submit=true
+  void shotCount;
   pointerCalls.length = 0;
   const typeRes = await runtime.executeTool('ui_type', {
     windowId: 'c18s26',
     text: 'hello',
     clear: true,
-    pressEnter: true,
+    submit: true,
   });
   assert.equal(typeRes.ok, true);
   assert.equal(pointerCalls[0]?.key, 'ControlLeft+KeyA');
   assert.equal(pointerCalls[1]?.key, 'Backspace');
+  assert.equal((typeRes.data as { pressEnter?: boolean; submit?: boolean }).pressEnter, true);
+  assert.equal((typeRes.data as { pressEnter?: boolean; submit?: boolean }).submit, true);
   assert.ok(typedTexts.includes('hello'));
 });
 

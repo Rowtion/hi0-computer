@@ -1,4 +1,8 @@
 export {
+  ActivitySessionTracker,
+  parseWorkDeclaration,
+} from './activity.js';
+export {
   describeControlContext,
   InputArbiter,
   type ArbiterSnapshot,
@@ -6,8 +10,12 @@ export {
   type TransitionEffects,
 } from './arbiter.js';
 export {
+  buildMcpServerInstructions,
+  CODE_MODE_DEFAULT_TIMEOUT_MS,
+  CODE_MODE_MAX_TIMEOUT_MS,
   CODE_MODE_MCP_TOOL_DEFINITIONS,
   getCodeModeInstructions,
+  type McpInstructionsContext,
 } from './code-mode-mcp.js';
 export {
   DeclaredOutputsStore,
@@ -19,9 +27,7 @@ export {
   clientSupportsMcpApps,
   createMcpAppLiveController,
   detectMcpAppHostProfile,
-  HI0_MCP_APP_HIDDEN_TOOL_NAMES,
   HI0_MCP_APP_RESOURCE_URI,
-  isHi0McpAppHiddenTool,
   isHi0McpAppViewToolForHost,
   isLiveViewerEntrypointCall,
   MCP_APP_EXTENSION_ID,
@@ -29,13 +35,10 @@ export {
   McpViewerGrantStore,
   readHi0McpAppResourceByUri,
   supportsLiveViewerEntrypoint,
-  type Hi0McpAppHiddenToolName,
   type McpAppHostProfile,
   type McpViewerGrant,
   type McpViewerMeta,
 } from './mcp-app.js';
-export { HI0_BEHAVIOR_CHARTER, McpBehaviorGovernor } from './mcp-behavior.js';
-export { HI0_AGENT_PROACTIVE_GUIDE, HI0_PURE_WAYLAND_POLICY_NOTE } from './mcp-extensions.js';
 export {
   buildMcpResourcesCatalog,
   checkMcpToolRbac,
@@ -51,10 +54,8 @@ export {
 } from './mcp-protocol-core.js';
 export {
   createMcpRuntime,
-  MCP_TOOL_DEFINITIONS,
   type HostFolderLinkApprovalResult,
   type McpToolSchemaDescriptor,
   type McpVmController,
 } from './mcp-runtime.js';
 export { ShadowCompositor } from './shadow-compositor.js';
-export { parseTraceWorkDeclaration, VisualTraceRecorder } from './trace-recorder.js';

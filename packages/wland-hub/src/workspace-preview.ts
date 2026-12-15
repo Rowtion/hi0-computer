@@ -583,7 +583,6 @@ export function renderBrowserNewTabHtml(options?: {
 }
 
 export interface WorkspacePreviewControllerOptions {
-  demoMode?: boolean;
   getWorkspaceDir: () => string | null | undefined;
   /** Optional explicit preview port provider (for unit tests without binding a socket). */
   getPreviewPort?: () => number | null;
@@ -655,7 +654,6 @@ function sendPreviewError(
 export function createWorkspacePreviewController(
   options: WorkspacePreviewControllerOptions,
 ): WorkspacePreviewController {
-  const demoMode = Boolean(options.demoMode);
   const maxFileBytes = options.maxFileBytes ?? MAX_SPACE_PREVIEW_FILE_BYTES;
   const grantsByToken = new Map<string, PreviewScopeGrant>();
   const tokenByScopeKey = new Map<string, string>();
@@ -694,7 +692,6 @@ export function createWorkspacePreviewController(
   };
 
   const getActiveWorkspaceKey = (): string | null => {
-    if (demoMode) return null;
     const dir = options.getWorkspaceDir()?.trim() ?? '';
     if (!dir) return null;
     try {
@@ -996,11 +993,6 @@ export function createWorkspacePreviewController(
       Boolean(rawPathname && rawPathname.startsWith(SPACE_PREVIEW_ROUTE_PREFIX));
     if (!matchesPrefix) {
       return false;
-    }
-
-    if (demoMode) {
-      sendPreviewError(req, res, 404, 'Space preview is disabled in demo mode');
-      return true;
     }
 
     if (method !== 'GET' && method !== 'HEAD') {
