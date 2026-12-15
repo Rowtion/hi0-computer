@@ -1105,30 +1105,16 @@ test('Hi0BrowserWindow masks dedicated preview origin, legacy space-preview toke
   );
 });
 
-test('Hi0BrowserWindow renders minimalist search-only New Tab, loading bar, utility actions, zoom pill, and context menu', async () => {
+test('Hi0BrowserWindow renders minimalist search-only New Tab, loading bar, and context menu without right-toolbar clutter', async () => {
   const {
     Hi0BrowserWindow,
-    isExternalOpenableUrl,
     isNewTabBrowserUrl,
-    stepBrowserZoom,
   } = await import('../src/components/Hi0BrowserWindow');
 
   assert.equal(isNewTabBrowserUrl(''), true);
   assert.equal(isNewTabBrowserUrl('about:blank'), true);
   assert.equal(isNewTabBrowserUrl('http://127.0.0.1:49210/new-tab?locale=zh-Hans'), true);
   assert.equal(isNewTabBrowserUrl('https://github.com/trending'), false);
-
-  assert.equal(isExternalOpenableUrl('https://github.com/trending'), true);
-  assert.equal(isExternalOpenableUrl('http://127.0.0.1:49210/new-tab'), false);
-  assert.equal(isExternalOpenableUrl('http://5173.hi0.localhost:17700/'), false);
-  assert.equal(isExternalOpenableUrl('file:///etc/passwd'), false);
-
-  assert.equal(stepBrowserZoom(1, 'in'), 1.1);
-  assert.equal(stepBrowserZoom(1.1, 'in'), 1.25);
-  assert.equal(stepBrowserZoom(1, 'out'), 0.9);
-  assert.equal(stepBrowserZoom(1.5, 'reset'), 1);
-  assert.equal(stepBrowserZoom(2, 'in'), 2);
-  assert.equal(stepBrowserZoom(0.5, 'out'), 0.5);
 
   const baseProps = {
     rect: { x: 20, y: 66, width: 960, height: 640 },
@@ -1169,10 +1155,10 @@ test('Hi0BrowserWindow renders minimalist search-only New Tab, loading bar, util
   assert.match(newTabHtml, /hi0-browser-newtab__form/);
   assert.match(newTabHtml, /hi0-browser-newtab__input/);
   assert.match(newTabHtml, /hi0-browser-newtab__submit/);
-  assert.doesNotMatch(newTabHtml, /hi0-browser-newtab__sites/);
+  assert.doesNotMatch(newTabHtml, /hi0-browser-actions-group/);
   assert.doesNotMatch(newTabHtml, /127\.0\.0\.1:49210/);
 
-  // 2. Loading web page renders 2px progress bar, tab spinner, zoom pill, utility buttons & context menu
+  // 2. Loading web page renders 2px progress bar, tab spinner & context menu (no right toolbar/overflow menu)
   const loadingPageHtml = renderToStaticMarkup(
     React.createElement(Hi0BrowserWindow, {
       ...baseProps,
@@ -1188,8 +1174,6 @@ test('Hi0BrowserWindow renders minimalist search-only New Tab, loading bar, util
         },
       ],
       activeTabId: 't-web',
-      zoom: 1.25,
-      onZoomChange: () => undefined,
       contextMenu: {
         clientX: 300,
         clientY: 260,
@@ -1200,7 +1184,7 @@ test('Hi0BrowserWindow renders minimalist search-only New Tab, loading bar, util
   );
   assert.match(loadingPageHtml, /hi0-browser-progress" data-loading="true"/);
   assert.match(loadingPageHtml, /hi0-browser-tab-spinner/);
-  assert.match(loadingPageHtml, /125%/);
   assert.match(loadingPageHtml, /hi0-browser-menu--context/);
+  assert.doesNotMatch(loadingPageHtml, /hi0-browser-actions-group/);
   assert.doesNotMatch(loadingPageHtml, /hi0-browser-newtab__form/);
 });

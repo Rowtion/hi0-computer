@@ -36,7 +36,6 @@ import {
   Hi0BrowserWindow,
   isNewTabBrowserUrl,
   type BrowserContextMenuState,
-  type BrowserFindResult,
   type BrowserHistoryAction,
   type BrowserRect,
   type BrowserTabItem,
@@ -56,7 +55,7 @@ import {
   type HostBrowserContextRequest,
 } from './components/HostBrowserViewport';
 import { t, useI18n } from './i18n';
-import { appendViewerTokenToUrl, getMcpViewerToken, hubFetch } from './lib/hub-auth';
+import { appendViewerTokenToUrl, hubFetch } from './lib/hub-auth';
 
 export type RuntimeAppId = string;
 
@@ -2562,53 +2561,6 @@ export function WlandStage({
       .catch(() => null);
   };
 
-  const handleBrowserZoomChange = (nextZoom: number) => {
-    hostBrowser.setZoom(nextZoom);
-    void hubFetch('/api/browser/tabs/zoom', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ zoom: nextZoom }),
-    })
-      .then((r) => r.json())
-      .then((data: { ok?: boolean; zoom?: number }) => {
-        if (data.ok && typeof data.zoom === 'number' && Number.isFinite(data.zoom)) {
-          hostBrowser.setZoom(data.zoom);
-        }
-      })
-      .catch(() => null);
-  };
-
-  const handleBrowserFindInPage = async (
-    tabId: string,
-    query: string,
-    options?: { backwards?: boolean; clear?: boolean },
-  ): Promise<BrowserFindResult> => {
-    try {
-      const res = await hubFetch('/api/browser/tabs/find', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          id: tabId,
-          query,
-          backwards: Boolean(options?.backwards),
-          clear: Boolean(options?.clear),
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        total?: number;
-        current?: number;
-      };
-      return {
-        ok: Boolean(res.ok && data.ok !== false),
-        total: typeof data.total === 'number' ? data.total : 0,
-        current: typeof data.current === 'number' ? data.current : 0,
-      };
-    } catch {
-      return { ok: false, total: 0, current: 0 };
-    }
-  };
-
   const handleBrowserContextMenuRequest = (req: HostBrowserContextRequest) => {
     const seq = ++browserContextReqSeqRef.current;
     setBrowserContextMenu({
@@ -2645,28 +2597,6 @@ export function WlandStage({
         },
       )
       .catch(() => null);
-  };
-
-  const handleBrowserClearData = async (): Promise<{ ok: boolean; error?: string }> => {
-    try {
-      const res = await hubFetch('/api/browser/clear-data', { method: 'POST' });
-      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-      if (!res.ok || data.ok === false) {
-        return { ok: false, error: data.error };
-      }
-      closedBrowserUrlsRef.current = [];
-      setBrowserContextMenu(null);
-      setApiBrowserTabs([]);
-      apiBrowserTabsRef.current = [];
-      setBrowserActiveTabId(null);
-      browserActiveTabIdRef.current = null;
-      hostBrowser.setZoom(1);
-      // Immediately re-open a fresh clean New Tab so the window stays open and ready
-      void handleBrowserNewTab();
-      return { ok: true };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
-    }
   };
 
   const runCapsuleLayout = (
@@ -2923,9 +2853,7 @@ export function WlandStage({
               focused={browserFocused}
               agentControlActive={isAgentControl}
               zIndex={browserZIndex}
-              zoom={hostBrowser.zoom}
               lastDownload={hostBrowser.lastDownload}
-              canClearSession={!getMcpViewerToken()}
               contextMenu={browserContextMenu}
               onDismissContextMenu={() => {
                 browserContextReqSeqRef.current += 1;
@@ -2965,9 +2893,6 @@ export function WlandStage({
               onReopenClosedTab={handleBrowserReopenClosedTab}
               onNavigate={handleBrowserNavigate}
               onHistory={handleBrowserHistory}
-              onZoomChange={handleBrowserZoomChange}
-              onFindInPage={handleBrowserFindInPage}
-              onClearBrowserData={handleBrowserClearData}
             />,
             containerRef.current,
           )

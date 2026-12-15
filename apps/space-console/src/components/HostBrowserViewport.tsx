@@ -55,7 +55,6 @@ export interface HostBrowserStatusResponse {
   activeTabId: string | null;
   tabCount: number;
   viewport: HostBrowserViewportSize;
-  zoom?: number;
   lastDownload?: HostBrowserDownloadNotice | null;
   activeSurface?: HostBrowserActiveSurface;
 }
@@ -67,7 +66,6 @@ export interface HostBrowserStateMessage {
   tabs: BrowserTabItem[];
   activeTabId: string | null;
   viewport: HostBrowserViewportSize;
-  zoom?: number;
   lastDownload?: HostBrowserDownloadNotice | null;
   activeSurface?: HostBrowserActiveSurface;
 }
@@ -1025,7 +1023,6 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
     height: 800,
     dpr: 2,
   });
-  const [zoom, setZoom] = useState<number>(1);
   const [lastDownload, setLastDownload] = useState<HostBrowserDownloadNotice | null>(null);
   const [activeSurface, setActiveSurface] = useState<HostBrowserActiveSurface>(null);
   const activeSurfaceRef = useRef<HostBrowserActiveSurface>(null);
@@ -1078,9 +1075,6 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
       if (data.available) {
         markHostBrowserMode();
         updateViewport(data.viewport);
-        if (typeof data.zoom === 'number' && Number.isFinite(data.zoom) && data.zoom > 0) {
-          setZoom(data.zoom);
-        }
         if (data.lastDownload) {
           setLastDownload((prev) =>
             prev?.id === data.lastDownload?.id ? prev : data.lastDownload ?? null,
@@ -1275,9 +1269,6 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
 
   const handleStateChange = (state: HostBrowserStateMessage) => {
     updateViewport(state.viewport);
-    if (typeof state.zoom === 'number' && Number.isFinite(state.zoom) && state.zoom > 0) {
-      setZoom(state.zoom);
-    }
     if (state.lastDownload) {
       setLastDownload((prev) =>
         prev?.id === state.lastDownload?.id ? prev : state.lastDownload ?? null,
@@ -1324,8 +1315,6 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
     unavailableReason,
     unavailableReasonRef,
     viewport,
-    zoom,
-    setZoom,
     lastDownload,
     activeSurface,
     activeSurfaceRef,

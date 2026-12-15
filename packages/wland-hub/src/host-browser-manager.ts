@@ -378,19 +378,6 @@ export interface HostBrowserContextInfo {
   error?: string;
 }
 
-export interface HostBrowserFindResult {
-  ok: boolean;
-  total: number;
-  current: number;
-  error?: string;
-}
-
-export interface HostBrowserZoomResult {
-  ok: boolean;
-  zoom: number;
-  error?: string;
-}
-
 export interface HostBrowserViewport {
   width: number;
   height: number;
@@ -413,7 +400,6 @@ export interface HostBrowserStatus {
   activeTabId: string | null;
   tabCount: number;
   viewport: HostBrowserViewport;
-  zoom?: number;
   lastDownload?: HostBrowserDownloadNotice | null;
   activeSurface?: HostBrowserActiveSurface;
   binary: { name: string; kind: HostBrowserKind; path: string } | null;
@@ -477,7 +463,6 @@ export interface HostBrowserStateEvent {
   tabs: HostBrowserTabItem[];
   activeTabId: string | null;
   viewport: HostBrowserViewport;
-  zoom?: number;
   lastDownload?: HostBrowserDownloadNotice | null;
   activeSurface?: HostBrowserActiveSurface;
 }
@@ -763,14 +748,6 @@ interface TrackedTab {
   loadingTimer?: ReturnType<typeof setTimeout>;
 }
 
-export const MIN_HOST_BROWSER_ZOOM = 0.5;
-export const MAX_HOST_BROWSER_ZOOM = 2.0;
-
-export function clampHostBrowserZoom(val: number | undefined, fallback = 1): number {
-  if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return fallback;
-  return Math.max(MIN_HOST_BROWSER_ZOOM, Math.min(MAX_HOST_BROWSER_ZOOM, Math.round(val * 100) / 100));
-}
-
 const BROWSER_SCOPE_PREFIXES = ['Browser.', 'SystemInfo.'];
 const BROWSER_SCOPE_METHODS = new Set([
   'Target.getTargets',
@@ -856,7 +833,6 @@ export class HostBrowserManager {
   private readonly launchImpl: typeof launchHostBrowser;
 
   private viewport: HostBrowserViewport;
-  private zoomFactor = 1;
   private readonly pendingDownloads = new Map<string, string>();
   private lastDownload: HostBrowserDownloadNotice | null = null;
   private detectedBinary: HostBrowserBinary | null | undefined = undefined;
@@ -966,30 +942,7 @@ export class HostBrowserManager {
   }
 
   private currentViewportSig(): string {
-    return `${this.viewport.width}x${this.viewport.height}@${this.viewport.dpr}z${this.zoomFactor}`;
-  }
-
-  private computeEffectiveDeviceMetrics(): {
-    width: number;
-    height: number;
-    deviceScaleFactor: number;
-    mobile: false;
-  } {
-    const z = this.zoomFactor;
-    if (z === 1) {
-      return {
-        width: this.viewport.width,
-        height: this.viewport.height,
-        deviceScaleFactor: this.viewport.dpr,
-        mobile: false,
-      };
-    }
-    return {
-      width: Math.max(240, Math.round(this.viewport.width / z)),
-      height: Math.max(200, Math.round(this.viewport.height / z)),
-      deviceScaleFactor: Math.max(0.5, Math.min(4, Math.round(this.viewport.dpr * z * 100) / 100)),
-      mobile: false,
-    };
+    return `${this.viewport.width}x${this.viewport.height}@${this.viewport.dpr}`;
   }
 
   private setTabLoading(tab: TrackedTab, loading: boolean): boolean {
@@ -1208,7 +1161,6 @@ export class HostBrowserManager {
       activeTabId: running ? this.activeTabId : null,
       tabCount: running ? this.tabs.size : 0,
       viewport: { ...this.viewport },
-      zoom: this.zoomFactor,
       lastDownload: this.lastDownload,
       binary: bin ? { name: bin.name, kind: bin.kind, path: bin.path } : null,
       pid: running && this.browser ? this.browser.pid : null,
@@ -1243,7 +1195,6 @@ export class HostBrowserManager {
       tabs: running ? this.snapshotTabs() : [],
       activeTabId: running ? this.activeTabId : null,
       viewport: { ...this.viewport },
-      zoom: this.zoomFactor,
       lastDownload: this.lastDownload,
     };
     for (const cb of this.stateSubscribers) {
@@ -1975,7 +1926,12 @@ export class HostBrowserManager {
         const vpSig = this.currentViewportSig();
         await this.sendRaw(
           'Emulation.setDeviceMetricsOverride',
-          this.computeEffectiveDeviceMetrics(),
+          {
+            width: this.viewport.width,
+            height: this.viewport.height,
+            deviceScaleFactor: this.viewport.dpr,
+            mobile: false,
+          },
           sessionId,
         )
           .then(() => {
@@ -2409,7 +2365,12 @@ export class HostBrowserManager {
       if (this.tabViewportSig.get(targetId) !== targetVpSig) {
         await this.sendRaw(
           'Emulation.setDeviceMetricsOverride',
-          this.computeEffectiveDeviceMetrics(),
+          {
+            width: this.viewport.width,
+            height: this.viewport.height,
+            deviceScaleFactor: this.viewport.dpr,
+            mobile: false,
+          },
           sid,
         )
           .then(() => {
@@ -2688,7 +2649,12 @@ export class HostBrowserManager {
     if (this.isRunning()) {
       this.touchActivity();
       const targetVpSig = this.currentViewportSig();
-      const metricsParams = this.computeEffectiveDeviceMetrics();
+      const metricsParams = {
+        width: this.viewport.width,
+        height: this.viewport.height,
+        deviceScaleFactor: this.viewport.dpr,
+        mobile: false,
+      };
       // Apply active tab first for immediate visual responsiveness
       if (this.activeTabId) {
         const activeSid = this.targetToSession.get(this.activeTabId);
@@ -2730,53 +2696,6 @@ export class HostBrowserManager {
     return { ...this.viewport };
   }
 
-  async setZoom(zoom: number): Promise<HostBrowserZoomResult> {
-    const nextZoom = clampHostBrowserZoom(zoom, this.zoomFactor);
-    const changed = nextZoom !== this.zoomFactor;
-    this.zoomFactor = nextZoom;
-
-    if (this.isRunning() && changed) {
-      this.touchActivity();
-      const targetVpSig = this.currentViewportSig();
-      const metricsParams = this.computeEffectiveDeviceMetrics();
-      if (this.activeTabId) {
-        const activeSid = this.targetToSession.get(this.activeTabId);
-        if (activeSid) {
-          await this.sendRaw('Emulation.setDeviceMetricsOverride', metricsParams, activeSid)
-            .then(() => {
-              if (this.activeTabId) {
-                this.tabViewportSig.set(this.activeTabId, targetVpSig);
-              }
-            })
-            .catch(() => undefined);
-        }
-      }
-      const bgUpdates: Array<Promise<unknown>> = [];
-      for (const [tid, sid] of this.targetToSession.entries()) {
-        if (tid === this.activeTabId) continue;
-        if (this.tabViewportSig.get(tid) === targetVpSig) continue;
-        bgUpdates.push(
-          this.sendRaw('Emulation.setDeviceMetricsOverride', metricsParams, sid)
-            .then(() => {
-              this.tabViewportSig.set(tid, targetVpSig);
-            })
-            .catch(() => undefined),
-        );
-      }
-      if (bgUpdates.length > 0) {
-        await Promise.allSettled(bgUpdates);
-      }
-      if (this.frameSubscribers.size > 0 && this.activeTabId) {
-        await this.syncScreencast(true);
-      }
-    }
-
-    if (changed) {
-      this.emitState();
-    }
-    return { ok: true, zoom: this.zoomFactor };
-  }
-
   async inspectContext(targetId: string, x: number, y: number): Promise<HostBrowserContextInfo> {
     if (!this.isRunning()) {
       return { ok: false, error: 'Host browser is not running' };
@@ -2784,9 +2703,8 @@ export class HostBrowserManager {
     try {
       this.touchActivity();
       const resolved = await this.resolveActiveOrTargetSession(targetId || undefined);
-      const z = this.zoomFactor || 1;
-      const px = Math.max(0, Math.min(16384, (Number.isFinite(x) ? x : 0) / z));
-      const py = Math.max(0, Math.min(16384, (Number.isFinite(y) ? y : 0) / z));
+      const px = Math.max(0, Math.min(16384, Number.isFinite(x) ? x : 0));
+      const py = Math.max(0, Math.min(16384, Number.isFinite(y) ? y : 0));
       const expr = `(() => {
         const el = document.elementFromPoint(${px}, ${py});
         const anchor = el && typeof el.closest === 'function' ? el.closest('a[href]') : null;
@@ -2826,93 +2744,6 @@ export class HostBrowserManager {
     } catch (err) {
       return {
         ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
-  }
-
-  async findInPage(
-    targetId: string,
-    query: string,
-    options?: { backwards?: boolean; clear?: boolean },
-  ): Promise<HostBrowserFindResult> {
-    if (!this.isRunning()) {
-      return { ok: false, total: 0, current: 0, error: 'Host browser is not running' };
-    }
-    try {
-      this.touchActivity();
-      const resolved = await this.resolveActiveOrTargetSession(targetId || undefined);
-      const q = typeof query === 'string' ? query : '';
-      if (options?.clear || !q) {
-        await this.sendRaw(
-          'Runtime.evaluate',
-          { expression: '(() => { window.getSelection && window.getSelection().removeAllRanges(); return true; })()', returnByValue: true },
-          resolved.sessionId,
-          2_500,
-        ).catch(() => undefined);
-        return { ok: true, total: 0, current: 0 };
-      }
-      const backwards = Boolean(options?.backwards);
-      const expr = `(() => {
-        const q = ${JSON.stringify(q)};
-        const qLower = q.toLowerCase();
-        const found = typeof window.find === 'function'
-          ? window.find(q, false, ${backwards ? 'true' : 'false'}, true, false, false, false)
-          : false;
-        let total = 0;
-        let current = 0;
-        const sel = window.getSelection ? window.getSelection() : null;
-        const anchorNode = sel && sel.rangeCount > 0 ? sel.getRangeAt(0).startContainer : null;
-        const anchorOffset = sel && sel.rangeCount > 0 ? sel.getRangeAt(0).startOffset : -1;
-        const root = document.body || document.documentElement;
-        if (root && typeof document.createTreeWalker === 'function') {
-          const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-          let node = walker.nextNode();
-          while (node) {
-            const p = node.parentElement;
-            const tag = p ? p.tagName : '';
-            if (tag !== 'SCRIPT' && tag !== 'STYLE' && tag !== 'NOSCRIPT' && p && p.offsetParent !== null) {
-              const txt = (node.nodeValue || '').toLowerCase();
-              let idx = 0;
-              while ((idx = txt.indexOf(qLower, idx)) !== -1) {
-                total += 1;
-                if (node === anchorNode && idx === anchorOffset) {
-                  current = total;
-                }
-                idx += Math.max(1, qLower.length);
-              }
-            }
-            node = walker.nextNode();
-          }
-        }
-        if (found && current === 0 && total > 0) current = 1;
-        if (!found && total === 0) current = 0;
-        if (sel && sel.rangeCount > 0) {
-          const range = sel.getRangeAt(0);
-          const targetEl = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
-          if (targetEl && typeof targetEl.scrollIntoView === 'function') {
-            targetEl.scrollIntoView({ block: 'center', inline: 'nearest' });
-          }
-        }
-        return { total, current };
-      })()`;
-      const evalRes = (await this.sendRaw(
-        'Runtime.evaluate',
-        { expression: expr, returnByValue: true },
-        resolved.sessionId,
-        3_000,
-      )) as { result?: { value?: { total?: unknown; current?: unknown } } };
-      const val = evalRes?.result?.value;
-      return {
-        ok: true,
-        total: typeof val?.total === 'number' ? val.total : 0,
-        current: typeof val?.current === 'number' ? val.current : 0,
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        total: 0,
-        current: 0,
         error: err instanceof Error ? err.message : String(err),
       };
     }
@@ -3216,9 +3047,8 @@ export class HostBrowserManager {
         inputEvent.type === 'mouseReleased'
       ) {
         const eventType = inputEvent.type === 'mouse' ? inputEvent.eventType : inputEvent.type;
-        const z = this.zoomFactor || 1;
-        const x = (Number.isFinite(inputEvent.x) ? inputEvent.x : 0) / z;
-        const y = (Number.isFinite(inputEvent.y) ? inputEvent.y : 0) / z;
+        const x = Number.isFinite(inputEvent.x) ? inputEvent.x : 0;
+        const y = Number.isFinite(inputEvent.y) ? inputEvent.y : 0;
         const defaultBtn: HostBrowserMouseButton = eventType === 'mouseMoved' ? 'none' : 'left';
         const button = inputEvent.button ?? defaultBtn;
         const clickCount =
@@ -3252,11 +3082,10 @@ export class HostBrowserManager {
       }
 
       if (inputEvent.type === 'wheel' || inputEvent.type === 'mouseWheel') {
-        const z = this.zoomFactor || 1;
-        const x = (Number.isFinite(inputEvent.x) ? inputEvent.x : 0) / z;
-        const y = (Number.isFinite(inputEvent.y) ? inputEvent.y : 0) / z;
-        const deltaX = (Number.isFinite(inputEvent.deltaX) ? inputEvent.deltaX : 0) / z;
-        const deltaY = (Number.isFinite(inputEvent.deltaY) ? inputEvent.deltaY : 0) / z;
+        const x = Number.isFinite(inputEvent.x) ? inputEvent.x : 0;
+        const y = Number.isFinite(inputEvent.y) ? inputEvent.y : 0;
+        const deltaX = Number.isFinite(inputEvent.deltaX) ? inputEvent.deltaX : 0;
+        const deltaY = Number.isFinite(inputEvent.deltaY) ? inputEvent.deltaY : 0;
         const modifiers = typeof inputEvent.modifiers === 'number' ? inputEvent.modifiers : 0;
 
         await this.sendRaw(

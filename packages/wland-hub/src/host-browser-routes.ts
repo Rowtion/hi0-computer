@@ -6,7 +6,6 @@ import {
   validateHostBrowserNavigationUrl,
   type HostBrowserActiveSurface,
   type HostBrowserContextInfo,
-  type HostBrowserFindResult,
   type HostBrowserFrameEvent,
   type HostBrowserFrameSubscribeOptions,
   type HostBrowserHistoryAction,
@@ -22,7 +21,6 @@ import {
   type HostBrowserTabsResponse,
   type HostBrowserUnavailableReason,
   type HostBrowserViewport,
-  type HostBrowserZoomResult,
 } from './host-browser-manager.js';
 import type {
   CdpBatchCommand,
@@ -106,13 +104,7 @@ export interface HostBrowserLike {
   closeTab(targetId: string): Promise<HostBrowserTabsResponse>;
   navigate(targetId: string, url: string): Promise<HostBrowserNavigateResult>;
   history(targetId: string, action: HostBrowserHistoryAction): Promise<HostBrowserHistoryResult>;
-  setZoom?(zoom: number): Promise<HostBrowserZoomResult>;
   inspectContext?(targetId: string, x: number, y: number): Promise<HostBrowserContextInfo>;
-  findInPage?(
-    targetId: string,
-    query: string,
-    options?: { backwards?: boolean; clear?: boolean },
-  ): Promise<HostBrowserFindResult>;
   resizeViewport(width: number, height: number, dpr?: number): Promise<HostBrowserViewport>;
   closeAll(): Promise<HostBrowserTabsResponse>;
   captureScreenshot(
@@ -565,7 +557,6 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       tabs,
       activeTabId,
       viewport: st.viewport,
-      zoom: st.zoom ?? 1,
       lastDownload: st.lastDownload ?? null,
       activeSurface: lastActiveSurface,
     };
@@ -1171,9 +1162,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           normalizedPath === '/api/browser/tabs/close' ||
           normalizedPath === '/api/browser/tabs/navigate' ||
           normalizedPath === '/api/browser/tabs/history' ||
-          normalizedPath === '/api/browser/tabs/context' ||
-          normalizedPath === '/api/browser/tabs/find' ||
-          normalizedPath === '/api/browser/tabs/zoom'));
+          normalizedPath === '/api/browser/tabs/context'));
 
     if (!isTabsRoute) {
       return false;
@@ -1361,35 +1350,6 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           const x = typeof body.x === 'number' && Number.isFinite(body.x) ? body.x : 0;
           const y = typeof body.y === 'number' && Number.isFinite(body.y) ? body.y : 0;
           const result = await hostBrowser.inspectContext(tabId, x, y);
-          sendJson(res, result.ok ? 200 : 400, result);
-          return true;
-        }
-
-        if (normalizedPath === '/api/browser/tabs/find') {
-          if (!hostBrowser.findInPage) {
-            sendJson(res, 501, { ok: false, total: 0, current: 0, error: 'Find in page is unavailable' });
-            return true;
-          }
-          const query = typeof body.query === 'string' ? body.query : '';
-          const backwards = body.backwards === true;
-          const clear = body.clear === true;
-          const result = await hostBrowser.findInPage(tabId, query, { backwards, clear });
-          sendJson(res, result.ok ? 200 : 400, result);
-          return true;
-        }
-
-        if (normalizedPath === '/api/browser/tabs/zoom') {
-          if (!hostBrowser.setZoom) {
-            sendJson(res, 501, { ok: false, zoom: 1, error: 'Zoom is unavailable' });
-            return true;
-          }
-          const zoom = typeof body.zoom === 'number' && Number.isFinite(body.zoom) ? body.zoom : 1;
-          const result = await hostBrowser.setZoom(zoom);
-          if (result.ok) {
-            lastFramePacket = null;
-            lastFrameTargetId = null;
-            lastFrameViewportSig = null;
-          }
           sendJson(res, result.ok ? 200 : 400, result);
           return true;
         }

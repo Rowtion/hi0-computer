@@ -2,26 +2,20 @@ import { useEffect, useId, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
-  Check,
   CheckCircle2,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
-  ChevronUp,
   Copy,
   ExternalLink,
   Folder,
   Globe,
   Link2,
   Lock,
-  Minus,
-  MoreHorizontal,
   Plus,
   RefreshCw,
   RotateCw,
   Search,
   Terminal,
-  Trash2,
   X,
 } from 'lucide-react';
 import { AppIcon } from '../AppIcon';
@@ -59,12 +53,6 @@ export interface BrowserContextMenuState {
   isEditable?: boolean;
 }
 
-export interface BrowserFindResult {
-  ok: boolean;
-  total: number;
-  current: number;
-}
-
 export type BrowserHistoryAction = 'back' | 'forward' | 'reload' | 'stop';
 
 export interface Hi0BrowserWindowProps {
@@ -76,9 +64,7 @@ export interface Hi0BrowserWindowProps {
   focused: boolean;
   agentControlActive?: boolean;
   zIndex: number;
-  zoom?: number;
   lastDownload?: HostBrowserDownloadNotice | null;
-  canClearSession?: boolean;
   contextMenu?: BrowserContextMenuState | null;
   onDismissContextMenu?: () => void;
   viewportRef: React.RefObject<HTMLDivElement | null>;
@@ -101,13 +87,6 @@ export interface Hi0BrowserWindowProps {
   onReopenClosedTab?: () => void;
   onNavigate: (tabId: string, url: string) => void;
   onHistory: (tabId: string, action: BrowserHistoryAction) => void;
-  onZoomChange?: (nextZoom: number) => void;
-  onFindInPage?: (
-    tabId: string,
-    query: string,
-    options?: { backwards?: boolean; clear?: boolean },
-  ) => Promise<BrowserFindResult>;
-  onClearBrowserData?: () => Promise<{ ok: boolean; error?: string }>;
 }
 
 const DEDICATED_PREVIEW_PATH_RE = /^\/preview\/[^/]+\/(.+)$/;
@@ -120,23 +99,6 @@ const HOST_BROWSER_INSTALL_OPTIONS = [
   { id: 'edge', label: 'Microsoft Edge', url: 'https://www.microsoft.com/edge' },
   { id: 'brave', label: 'Brave', url: 'https://brave.com/download/' },
 ] as const;
-
-export const BROWSER_ZOOM_STEPS = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2] as const;
-
-export function stepBrowserZoom(current: number, direction: 'in' | 'out' | 'reset'): number {
-  if (direction === 'reset') return 1;
-  const normalized = Number.isFinite(current) && current > 0 ? current : 1;
-  if (direction === 'in') {
-    for (const step of BROWSER_ZOOM_STEPS) {
-      if (step > normalized + 0.005) return step;
-    }
-    return BROWSER_ZOOM_STEPS[BROWSER_ZOOM_STEPS.length - 1];
-  }
-  for (let i = BROWSER_ZOOM_STEPS.length - 1; i >= 0; i -= 1) {
-    if (BROWSER_ZOOM_STEPS[i] < normalized - 0.005) return BROWSER_ZOOM_STEPS[i];
-  }
-  return BROWSER_ZOOM_STEPS[0];
-}
 
 export function isNewTabBrowserUrl(rawUrl: string | null | undefined): boolean {
   if (!rawUrl || rawUrl === 'about:blank') return true;
@@ -153,24 +115,6 @@ export function isNewTabBrowserUrl(rawUrl: string | null | undefined): boolean {
     // Non-URL string
   }
   return false;
-}
-
-export function isExternalOpenableUrl(rawUrl: string | null | undefined): boolean {
-  if (!rawUrl || isNewTabBrowserUrl(rawUrl)) return false;
-  try {
-    const u = new URL(rawUrl);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-    if (
-      u.hostname === '127.0.0.1' ||
-      u.hostname === 'localhost' ||
-      u.hostname.endsWith('.hi0.localhost')
-    ) {
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export function splitDisplayUrl(rawUrl: string): {
@@ -381,9 +325,7 @@ export function Hi0BrowserWindow({
   focused,
   agentControlActive = false,
   zIndex,
-  zoom = 1,
   lastDownload = null,
-  canClearSession = false,
   contextMenu = null,
   onDismissContextMenu,
   viewportRef,
@@ -406,31 +348,15 @@ export function Hi0BrowserWindow({
   onReopenClosedTab,
   onNavigate,
   onHistory,
-  onZoomChange,
-  onFindInPage,
-  onClearBrowserData,
 }: Hi0BrowserWindowProps) {
   const { t } = useI18n();
   const winRef = useRef<HTMLDivElement>(null);
   const newTabInputId = useId();
-  const findInputId = useId();
 
   const [editingUrl, setEditingUrl] = useState(false);
   const [draftUrl, setDraftUrl] = useState('');
   const [newTabQuery, setNewTabQuery] = useState('');
   const [rechecking, setRechecking] = useState(false);
-  const [copiedUrl, setCopiedUrl] = useState(false);
-
-  const [overflowOpen, setOverflowOpen] = useState(false);
-  const [confirmClear, setConfirmClear] = useState(false);
-  const [clearingSession, setClearingSession] = useState(false);
-
-  const [findOpen, setFindOpen] = useState(false);
-  const [findQuery, setFindQuery] = useState('');
-  const [findMatches, setFindMatches] = useState<{ total: number; current: number }>({
-    total: 0,
-    current: 0,
-  });
 
   // Track only downloads that complete after this window mounted
   const initialDownloadIdRef = useRef<string | null>(lastDownload?.id ?? null);
@@ -438,22 +364,15 @@ export function Hi0BrowserWindow({
 
   const inputRef = useRef<HTMLInputElement>(null);
   const newTabInputRef = useRef<HTMLInputElement>(null);
-  const findInputRef = useRef<HTMLInputElement>(null);
-  const overflowBtnRef = useRef<HTMLButtonElement>(null);
-  const overflowMenuRef = useRef<HTMLDivElement>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
   const tabstripRef = useRef<HTMLDivElement>(null);
   const tabButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
-  const copiedTimerRef = useRef<number | null>(null);
 
   const activeTab = tabs.find((item) => item.id === activeTabId) ?? tabs[0] ?? null;
   const display = splitDisplayUrl(activeTab?.url ?? '');
   const showInstallGuide = Boolean(unavailableReason) && tabs.length === 0;
   const isNewTab = !showInstallGuide && Boolean(activeTab) && isNewTabBrowserUrl(activeTab?.url);
   const showNewTabOverlay = isNewTab && !agentControlActive;
-  const canCopyCurrentUrl = Boolean(display.editable);
-  const canOpenExternal = isExternalOpenableUrl(activeTab?.url);
-  const zoomPercent = Math.round((Number.isFinite(zoom) && zoom > 0 ? zoom : 1) * 100);
   const isLoading = Boolean(activeTab?.loading);
 
   useEffect(() => {
@@ -470,11 +389,6 @@ export function Hi0BrowserWindow({
   useEffect(() => {
     setEditingUrl(false);
     setNewTabQuery('');
-    setOverflowOpen(false);
-    setConfirmClear(false);
-    setFindOpen(false);
-    setFindQuery('');
-    setFindMatches({ total: 0, current: 0 });
     onDismissNavigationError?.();
     onDismissContextMenu?.();
   }, [activeTab?.id]);
@@ -490,16 +404,6 @@ export function Hi0BrowserWindow({
     return () => cancelAnimationFrame(raf);
   }, [showNewTabOverlay, focused, editingUrl, activeTab?.id]);
 
-  // Focus Find-in-Page input when opened
-  useEffect(() => {
-    if (!findOpen) return;
-    const raf = requestAnimationFrame(() => {
-      findInputRef.current?.focus();
-      findInputRef.current?.select();
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [findOpen]);
-
   // Show ephemeral download pill for newly completed downloads
   useEffect(() => {
     if (!lastDownload || lastDownload.id === initialDownloadIdRef.current) return;
@@ -511,14 +415,6 @@ export function Hi0BrowserWindow({
     return () => window.clearTimeout(timer);
   }, [lastDownload?.id]);
 
-  useEffect(() => {
-    return () => {
-      if (copiedTimerRef.current !== null) {
-        window.clearTimeout(copiedTimerRef.current);
-      }
-    };
-  }, []);
-
   // Keep active tab scrolled cleanly into view inside horizontal strip
   useEffect(() => {
     const strip = tabstripRef.current;
@@ -526,37 +422,6 @@ export function Hi0BrowserWindow({
     const activeEl = strip.querySelector<HTMLElement>('[data-active="true"]');
     activeEl?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
   }, [activeTab?.id, tabs.length]);
-
-  // Close overflow menu on outside pointerdown or Escape
-  useEffect(() => {
-    if (!overflowOpen) return;
-    const onPointerDown = (ev: PointerEvent) => {
-      const target = ev.target as Node | null;
-      if (
-        overflowMenuRef.current?.contains(target) ||
-        overflowBtnRef.current?.contains(target)
-      ) {
-        return;
-      }
-      setOverflowOpen(false);
-      setConfirmClear(false);
-    };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        ev.stopPropagation();
-        setOverflowOpen(false);
-        setConfirmClear(false);
-        overflowBtnRef.current?.focus();
-      }
-    };
-    window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
-    };
-  }, [overflowOpen]);
 
   // Close web context menu on outside pointerdown, blur, or Escape
   useEffect(() => {
@@ -593,28 +458,6 @@ export function Hi0BrowserWindow({
     };
   }, []);
 
-  const closeFindBar = () => {
-    setFindOpen(false);
-    setFindMatches({ total: 0, current: 0 });
-    if (activeTab && onFindInPage) {
-      void onFindInPage(activeTab.id, '', { clear: true });
-    }
-  };
-
-  const runFind = (query: string, backwards = false) => {
-    if (!activeTab || !onFindInPage) return;
-    if (!query) {
-      setFindMatches({ total: 0, current: 0 });
-      void onFindInPage(activeTab.id, '', { clear: true });
-      return;
-    }
-    void onFindInPage(activeTab.id, query, { backwards }).then((res) => {
-      if (res.ok) {
-        setFindMatches({ total: res.total, current: res.current });
-      }
-    });
-  };
-
   // Desktop browser keyboard shortcuts — strictly gated on focused && !agentControlActive
   useEffect(() => {
     if (!focused || agentControlActive || showInstallGuide) return;
@@ -625,9 +468,7 @@ export function Hi0BrowserWindow({
       if (
         ev.key === 'Escape' &&
         !editingUrl &&
-        !overflowOpen &&
         !contextMenu &&
-        !findOpen &&
         activeTab?.loading
       ) {
         ev.preventDefault();
@@ -670,23 +511,6 @@ export function Hi0BrowserWindow({
         ev.preventDefault();
         ev.stopPropagation();
         onHistory(activeTab.id, 'reload');
-      } else if (k === 'f' && activeTab && !isNewTab && onFindInPage) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        setOverflowOpen(false);
-        setFindOpen(true);
-      } else if ((k === '=' || k === '+') && onZoomChange) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        onZoomChange(stepBrowserZoom(zoom, 'in'));
-      } else if (k === '-' && onZoomChange) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        onZoomChange(stepBrowserZoom(zoom, 'out'));
-      } else if (k === '0' && onZoomChange) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        onZoomChange(1);
       } else if (/^[1-9]$/.test(k) && tabs.length > 1) {
         ev.preventDefault();
         ev.stopPropagation();
@@ -702,20 +526,14 @@ export function Hi0BrowserWindow({
     agentControlActive,
     showInstallGuide,
     editingUrl,
-    overflowOpen,
     contextMenu,
-    findOpen,
-    isNewTab,
     activeTab,
     tabs,
-    zoom,
     onNewTab,
     onCloseTab,
     onReopenClosedTab,
     onSelectTab,
     onHistory,
-    onFindInPage,
-    onZoomChange,
     onDismissNavigationError,
   ]);
 
@@ -810,20 +628,6 @@ export function Hi0BrowserWindow({
     onNavigate(activeTab.id, trimmed);
   };
 
-  const handleCopyCurrentUrl = async () => {
-    if (!display.editable) return;
-    const ok = await copyTextToClipboard(display.editable);
-    if (!ok) return;
-    setCopiedUrl(true);
-    if (copiedTimerRef.current !== null) {
-      window.clearTimeout(copiedTimerRef.current);
-    }
-    copiedTimerRef.current = window.setTimeout(() => {
-      copiedTimerRef.current = null;
-      setCopiedUrl(false);
-    }, 1500);
-  };
-
   const handleTabKeyDown = (ev: React.KeyboardEvent<HTMLButtonElement>, idx: number, tabId: string) => {
     if (tabs.length === 0) return;
     let targetIdx: number | null = null;
@@ -886,16 +690,12 @@ export function Hi0BrowserWindow({
     const relY = bounds ? contextMenu.clientY - bounds.top : contextMenu.clientY;
     const maxW = bounds ? bounds.width : rect.width;
     const maxH = bounds ? bounds.height : rect.height;
-    const menuW = 208;
-    const menuH = 220;
+    const menuW = 204;
+    const menuH = 190;
     const left = Math.max(8, Math.min(relX, Math.max(8, maxW - menuW - 8)));
     const top = Math.max(44, Math.min(relY, Math.max(44, maxH - menuH - 8)));
     return { left, top };
   })();
-
-  const isMac =
-    typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent);
-  const modKey = isMac ? '⌘' : 'Ctrl+';
 
   return (
     <div
@@ -1095,7 +895,7 @@ export function Hi0BrowserWindow({
         </div>
       </div>
 
-      {/* Row 2: Unified navigation + centered pill omnibar + compact right actions */}
+      {/* Row 2: Unified navigation + centered pill omnibar */}
       {!showInstallGuide ? (
         <div className="hi0-browser-navbar">
           <div className="hi0-browser-nav-group">
@@ -1206,82 +1006,6 @@ export function Hi0BrowserWindow({
             )}
           </div>
 
-          <div className="hi0-browser-actions-group">
-            {zoomPercent !== 100 && onZoomChange ? (
-              <button
-                type="button"
-                className="hi0-browser-zoom-pill"
-                title={t('browser.zoom.reset')}
-                aria-label={t('browser.zoom.reset')}
-                onPointerDown={(ev) => ev.stopPropagation()}
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  onZoomChange(1);
-                }}
-              >
-                {zoomPercent}%
-              </button>
-            ) : null}
-
-            <button
-              type="button"
-              className="hi0-browser-action-btn"
-              data-copied={String(copiedUrl)}
-              disabled={!canCopyCurrentUrl}
-              title={copiedUrl ? t('browser.copiedUrl') : t('browser.copyUrl')}
-              aria-label={copiedUrl ? t('browser.copiedUrl') : t('browser.copyUrl')}
-              onPointerDown={(ev) => ev.stopPropagation()}
-              onClick={(ev) => {
-                ev.stopPropagation();
-                void handleCopyCurrentUrl();
-              }}
-            >
-              {copiedUrl ? (
-                <Check size={13.5} strokeWidth={2.2} aria-hidden="true" />
-              ) : (
-                <Copy size={13} strokeWidth={1.85} aria-hidden="true" />
-              )}
-            </button>
-
-            <button
-              type="button"
-              className="hi0-browser-action-btn"
-              disabled={!canOpenExternal}
-              title={t('browser.openInHost')}
-              aria-label={t('browser.openInHost')}
-              onPointerDown={(ev) => ev.stopPropagation()}
-              onClick={(ev) => {
-                ev.stopPropagation();
-                if (activeTab?.url && canOpenExternal) {
-                  openExternal(activeTab.url);
-                }
-              }}
-            >
-              <ExternalLink size={13} strokeWidth={1.85} aria-hidden="true" />
-            </button>
-
-            <button
-              ref={overflowBtnRef}
-              type="button"
-              className="hi0-browser-action-btn"
-              data-active={String(overflowOpen)}
-              aria-haspopup="menu"
-              aria-expanded={overflowOpen}
-              aria-label={t('browser.moreActions')}
-              title={t('browser.moreActions')}
-              onPointerDown={(ev) => ev.stopPropagation()}
-              onClick={(ev) => {
-                ev.stopPropagation();
-                setOverflowOpen((prev) => {
-                  if (prev) setConfirmClear(false);
-                  return !prev;
-                });
-              }}
-            >
-              <MoreHorizontal size={14.5} strokeWidth={1.9} aria-hidden="true" />
-            </button>
-          </div>
-
           <div
             className="hi0-browser-progress"
             data-loading={String(isLoading)}
@@ -1289,119 +1013,6 @@ export function Hi0BrowserWindow({
           >
             <div className="hi0-browser-progress__bar" />
           </div>
-        </div>
-      ) : null}
-
-      {/* Compact Overflow Menu (⋯): Zoom, Find in Page, Clear Browser Sessions */}
-      {overflowOpen && !showInstallGuide ? (
-        <div
-          ref={overflowMenuRef}
-          className="hi0-browser-menu hi0-browser-menu--overflow"
-          role="menu"
-          aria-label={t('browser.moreActions')}
-          onPointerDown={(ev) => ev.stopPropagation()}
-        >
-          {onZoomChange ? (
-            <div className="hi0-browser-menu__zoom-row">
-              <span>{t('browser.zoom.label')}</span>
-              <div className="hi0-browser-menu__zoom-controls">
-                <button
-                  type="button"
-                  className="hi0-browser-menu__zoom-btn"
-                  disabled={zoom <= BROWSER_ZOOM_STEPS[0]}
-                  aria-label={t('browser.zoom.out')}
-                  title={t('browser.zoom.out')}
-                  onClick={() => onZoomChange(stepBrowserZoom(zoom, 'out'))}
-                >
-                  <Minus size={12} strokeWidth={2} />
-                </button>
-                <button
-                  type="button"
-                  className="hi0-browser-menu__zoom-btn"
-                  aria-label={t('browser.zoom.reset')}
-                  title={t('browser.zoom.reset')}
-                  onClick={() => onZoomChange(1)}
-                >
-                  {zoomPercent}%
-                </button>
-                <button
-                  type="button"
-                  className="hi0-browser-menu__zoom-btn"
-                  disabled={zoom >= BROWSER_ZOOM_STEPS[BROWSER_ZOOM_STEPS.length - 1]}
-                  aria-label={t('browser.zoom.in')}
-                  title={t('browser.zoom.in')}
-                  onClick={() => onZoomChange(stepBrowserZoom(zoom, 'in'))}
-                >
-                  <Plus size={12} strokeWidth={2} />
-                </button>
-              </div>
-            </div>
-          ) : null}
-
-          {onFindInPage ? (
-            <button
-              type="button"
-              role="menuitem"
-              className="hi0-browser-menu__item"
-              disabled={!activeTab || isNewTab}
-              onClick={() => {
-                setOverflowOpen(false);
-                setFindOpen(true);
-              }}
-            >
-              <Search size={13.5} strokeWidth={1.85} aria-hidden="true" />
-              <span className="hi0-browser-menu__item-label">{t('browser.findInPage')}</span>
-              <span className="hi0-browser-menu__kbd">{modKey}F</span>
-            </button>
-          ) : null}
-
-          {canClearSession && onClearBrowserData ? (
-            <>
-              <div className="hi0-browser-menu__divider" role="separator" />
-              {confirmClear ? (
-                <div className="hi0-browser-menu__confirm">
-                  <div className="hi0-browser-menu__confirm-text">
-                    {t('browser.clearSessionsConfirm')}
-                  </div>
-                  <div className="hi0-browser-menu__confirm-actions">
-                    <button
-                      type="button"
-                      className="hi0-browser-menu__confirm-btn"
-                      disabled={clearingSession}
-                      onClick={() => setConfirmClear(false)}
-                    >
-                      {t('common.cancel')}
-                    </button>
-                    <button
-                      type="button"
-                      className="hi0-browser-menu__confirm-btn hi0-browser-menu__confirm-btn--danger"
-                      disabled={clearingSession}
-                      onClick={() => {
-                        setClearingSession(true);
-                        void onClearBrowserData().finally(() => {
-                          setClearingSession(false);
-                          setConfirmClear(false);
-                          setOverflowOpen(false);
-                        });
-                      }}
-                    >
-                      {t('browser.clearSessionsAction')}
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="hi0-browser-menu__item hi0-browser-menu__item--danger"
-                  onClick={() => setConfirmClear(true)}
-                >
-                  <Trash2 size={13.5} strokeWidth={1.85} aria-hidden="true" />
-                  <span className="hi0-browser-menu__item-label">{t('browser.clearSessions')}</span>
-                </button>
-              )}
-            </>
-          ) : null}
         </div>
       ) : null}
 
@@ -1513,25 +1124,6 @@ export function Hi0BrowserWindow({
             <RotateCw size={13} strokeWidth={1.85} aria-hidden="true" />
             <span className="hi0-browser-menu__item-label">{t('common.refresh')}</span>
           </button>
-
-          {canOpenExternal && activeTab?.url ? (
-            <>
-              <div className="hi0-browser-menu__divider" role="separator" />
-              <button
-                type="button"
-                role="menuitem"
-                className="hi0-browser-menu__item"
-                onClick={() => {
-                  const target = activeTab.url;
-                  onDismissContextMenu?.();
-                  openExternal(target);
-                }}
-              >
-                <ExternalLink size={13.5} strokeWidth={1.85} aria-hidden="true" />
-                <span className="hi0-browser-menu__item-label">{t('browser.openInHost')}</span>
-              </button>
-            </>
-          ) : null}
         </div>
       ) : null}
 
@@ -1648,85 +1240,6 @@ export function Hi0BrowserWindow({
                     <ArrowRight size={15} strokeWidth={2.1} aria-hidden="true" />
                   </button>
                 </form>
-              </div>
-            ) : null}
-
-            {/* Floating Find-in-Page Bar (⌘F) */}
-            {findOpen && !isNewTab ? (
-              <div
-                className="hi0-browser-findbar"
-                role="search"
-                aria-label={t('browser.findInPage')}
-                onPointerDown={(ev) => ev.stopPropagation()}
-              >
-                <label htmlFor={findInputId} className="hi0-sr-only">
-                  {t('browser.findPlaceholder')}
-                </label>
-                <input
-                  id={findInputId}
-                  ref={findInputRef}
-                  type="text"
-                  className="hi0-browser-findbar__input"
-                  value={findQuery}
-                  placeholder={t('browser.findPlaceholder')}
-                  autoComplete="off"
-                  spellCheck={false}
-                  onChange={(ev) => {
-                    const next = ev.target.value;
-                    setFindQuery(next);
-                    runFind(next, false);
-                  }}
-                  onKeyDown={(ev) => {
-                    ev.stopPropagation();
-                    if (ev.key === 'Escape') {
-                      ev.preventDefault();
-                      closeFindBar();
-                      return;
-                    }
-                    if (ev.key === 'Enter') {
-                      ev.preventDefault();
-                      if (isImeConfirmKey(ev)) return;
-                      runFind(findQuery, ev.shiftKey);
-                    }
-                  }}
-                  onKeyUp={(ev) => ev.stopPropagation()}
-                />
-                {findQuery ? (
-                  <span className="hi0-browser-findbar__count">
-                    {findMatches.total > 0
-                      ? `${findMatches.current} / ${findMatches.total}`
-                      : '0 / 0'}
-                  </span>
-                ) : null}
-                <button
-                  type="button"
-                  className="hi0-browser-findbar__btn"
-                  disabled={!findQuery}
-                  aria-label={t('browser.findPrev')}
-                  title={t('browser.findPrev')}
-                  onClick={() => runFind(findQuery, true)}
-                >
-                  <ChevronUp size={14} strokeWidth={2} />
-                </button>
-                <button
-                  type="button"
-                  className="hi0-browser-findbar__btn"
-                  disabled={!findQuery}
-                  aria-label={t('browser.findNext')}
-                  title={t('browser.findNext')}
-                  onClick={() => runFind(findQuery, false)}
-                >
-                  <ChevronDown size={14} strokeWidth={2} />
-                </button>
-                <button
-                  type="button"
-                  className="hi0-browser-findbar__btn"
-                  aria-label={t('common.close')}
-                  title={t('common.close')}
-                  onClick={closeFindBar}
-                >
-                  <X size={13} strokeWidth={2} />
-                </button>
               </div>
             ) : null}
 
