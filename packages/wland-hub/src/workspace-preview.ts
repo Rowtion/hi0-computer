@@ -462,10 +462,6 @@ export function renderBrowserNewTabHtml(options?: {
   const locale: 'zh-Hans' | 'en' = options?.locale === 'zh-Hans' ? 'zh-Hans' : 'en';
   const isZh = locale === 'zh-Hans';
   const title = isZh ? '新标签页 · Hi0' : 'New Tab · Hi0';
-  const heading = isZh ? 'Hi0 浏览器' : 'Hi0 Browser';
-  const hint = isZh
-    ? '在上方地址栏输入网址、搜索关键词，或访问 localhost 端口预览。'
-    : 'Enter a URL, search query, or localhost dev server address above.';
   const themeAttr =
     options?.theme === 'light' || options?.theme === 'dark' ? ` data-theme="${options.theme}"` : '';
 
@@ -479,28 +475,16 @@ export function renderBrowserNewTabHtml(options?: {
   :root,
   :root[data-theme="light"] {
     --bg: #f9f9fa;
-    --surface: #ffffff;
-    --fg: #18181b;
-    --muted: #525866;
-    --border: rgba(17, 19, 24, 0.085);
     color-scheme: light;
   }
   :root[data-theme="dark"] {
     --bg: #05070a;
-    --surface: #0b0e13;
-    --fg: #eaf0f7;
-    --muted: #92a2b4;
-    --border: rgba(196, 226, 248, 0.09);
     color-scheme: dark;
   }
   @media (prefers-color-scheme: light) {
     :root,
     :root[data-theme] {
       --bg: #f9f9fa;
-      --surface: #ffffff;
-      --fg: #18181b;
-      --muted: #525866;
-      --border: rgba(17, 19, 24, 0.085);
       color-scheme: light;
     }
   }
@@ -508,77 +492,19 @@ export function renderBrowserNewTabHtml(options?: {
     :root,
     :root[data-theme] {
       --bg: #05070a;
-      --surface: #0b0e13;
-      --fg: #eaf0f7;
-      --muted: #92a2b4;
-      --border: rgba(196, 226, 248, 0.09);
       color-scheme: dark;
     }
   }
-  * { box-sizing: border-box; }
   html, body {
     margin: 0;
     padding: 0;
     width: 100%;
     height: 100%;
     background: var(--bg);
-    color: var(--fg);
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-    -webkit-font-smoothing: antialiased;
-  }
-  .wrap {
-    min-height: 100%;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 32px 24px;
-  }
-  .card {
-    max-width: 440px;
-    width: 100%;
-    padding: 28px 28px 26px;
-    border-radius: 16px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    text-align: center;
-  }
-  .mark {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 38px;
-    height: 38px;
-    border-radius: 11px;
-    border: 1px solid var(--border);
-    background: var(--bg);
-    font-size: 13px;
-    font-weight: 600;
-    letter-spacing: -0.02em;
-    margin-bottom: 14px;
-  }
-  h1 {
-    margin: 0 0 8px;
-    font-size: 16px;
-    font-weight: 600;
-    letter-spacing: -0.015em;
-  }
-  p {
-    margin: 0;
-    font-size: 13px;
-    line-height: 1.55;
-    color: var(--muted);
   }
 </style>
 </head>
-<body>
-  <main class="wrap">
-    <section class="card">
-      <div class="mark" aria-hidden="true">Hi0</div>
-      <h1>${heading}</h1>
-      <p>${hint}</p>
-    </section>
-  </main>
-</body>
+<body></body>
 </html>`;
 }
 

@@ -31,6 +31,19 @@ export interface HostBrowserViewportSize {
   dpr: number;
 }
 
+export interface HostBrowserDownloadNotice {
+  id: string;
+  filename: string;
+  completedAt: number;
+}
+
+export interface HostBrowserContextRequest {
+  clientX: number;
+  clientY: number;
+  viewportX: number;
+  viewportY: number;
+}
+
 export interface HostBrowserStatusResponse {
   ok: boolean;
   backend: BrowserBackendKind | string;
@@ -42,6 +55,8 @@ export interface HostBrowserStatusResponse {
   activeTabId: string | null;
   tabCount: number;
   viewport: HostBrowserViewportSize;
+  zoom?: number;
+  lastDownload?: HostBrowserDownloadNotice | null;
   activeSurface?: HostBrowserActiveSurface;
 }
 
@@ -52,6 +67,8 @@ export interface HostBrowserStateMessage {
   tabs: BrowserTabItem[];
   activeTabId: string | null;
   viewport: HostBrowserViewportSize;
+  zoom?: number;
+  lastDownload?: HostBrowserDownloadNotice | null;
   activeSurface?: HostBrowserActiveSurface;
 }
 
@@ -151,6 +168,8 @@ export interface HostBrowserViewportProps {
   onAgentCursor?: (cursor: HostBrowserCursorMessage) => void;
   /** Called when the user interacts with the canvas so the parent window can raise/focus. */
   onInteract?: () => void;
+  /** Called when the user right-clicks on the interactive canvas (Shift+RightClick still passes through to the page). */
+  onContextMenuRequest?: (req: HostBrowserContextRequest) => void;
   /** Called when the /ws/host-browser WebSocket connection state changes. */
   onConnectionChange?: (state: 'connecting' | 'connected' | 'reconnecting') => void;
 }
@@ -1006,6 +1025,8 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
     height: 800,
     dpr: 2,
   });
+  const [zoom, setZoom] = useState<number>(1);
+  const [lastDownload, setLastDownload] = useState<HostBrowserDownloadNotice | null>(null);
   const [activeSurface, setActiveSurface] = useState<HostBrowserActiveSurface>(null);
   const activeSurfaceRef = useRef<HostBrowserActiveSurface>(null);
   const [cursor, setCursor] = useState<HostBrowserCursorMessage | null>(null);
@@ -1057,6 +1078,14 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
       if (data.available) {
         markHostBrowserMode();
         updateViewport(data.viewport);
+        if (typeof data.zoom === 'number' && Number.isFinite(data.zoom) && data.zoom > 0) {
+          setZoom(data.zoom);
+        }
+        if (data.lastDownload) {
+          setLastDownload((prev) =>
+            prev?.id === data.lastDownload?.id ? prev : data.lastDownload ?? null,
+          );
+        }
         const cur = optsRef.current;
         if (cur.isClosingAll()) return true;
         const tabCount = typeof data.tabCount === 'number' ? data.tabCount : 0;
@@ -1246,6 +1275,14 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
 
   const handleStateChange = (state: HostBrowserStateMessage) => {
     updateViewport(state.viewport);
+    if (typeof state.zoom === 'number' && Number.isFinite(state.zoom) && state.zoom > 0) {
+      setZoom(state.zoom);
+    }
+    if (state.lastDownload) {
+      setLastDownload((prev) =>
+        prev?.id === state.lastDownload?.id ? prev : state.lastDownload ?? null,
+      );
+    }
     const cur = optsRef.current;
     if (cur.isClosingAll()) {
       if (!state.running || state.tabs.length === 0) {
@@ -1287,6 +1324,9 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
     unavailableReason,
     unavailableReasonRef,
     viewport,
+    zoom,
+    setZoom,
+    lastDownload,
     activeSurface,
     activeSurfaceRef,
     cursor,
@@ -1335,6 +1375,7 @@ export function HostBrowserViewport({
   onStateChange,
   onAgentCursor,
   onInteract,
+  onContextMenuRequest,
   onConnectionChange,
 }: HostBrowserViewportProps) {
   const { t } = useI18n();
@@ -1351,6 +1392,8 @@ export function HostBrowserViewport({
   onAgentCursorRef.current = onAgentCursor;
   const onInteractRef = useRef(onInteract);
   onInteractRef.current = onInteract;
+  const onContextMenuRequestRef = useRef(onContextMenuRequest);
+  onContextMenuRequestRef.current = onContextMenuRequest;
   const onConnectionChangeRef = useRef(onConnectionChange);
   onConnectionChangeRef.current = onConnectionChange;
 
@@ -1986,6 +2029,11 @@ export function HostBrowserViewport({
     if (!canvas) return;
     ev.preventDefault();
     onInteractRef.current?.();
+    // Keep text selection intact when opening Hi0's native context menu on plain right-click.
+    // Shift+RightClick still passes through to web apps with custom JS context menus.
+    if (ev.button === 2 && !ev.shiftKey && onContextMenuRequestRef.current) {
+      return;
+    }
     positionImeAnchor(ev.clientX, ev.clientY);
     focusInputTarget();
 
@@ -2126,6 +2174,23 @@ export function HostBrowserViewport({
   const handleContextMenu = (ev: React.MouseEvent<HTMLCanvasElement>) => {
     ev.preventDefault();
     ev.stopPropagation();
+    if (!interactiveRef.current || ev.shiftKey) return;
+    const cb = onContextMenuRequestRef.current;
+    const canvas = canvasRef.current;
+    if (!cb || !canvas) return;
+    onInteractRef.current?.();
+    const pt = mapClientPointToViewport(
+      ev.clientX,
+      ev.clientY,
+      canvas.getBoundingClientRect(),
+      getLogicalViewport(),
+    );
+    cb({
+      clientX: ev.clientX,
+      clientY: ev.clientY,
+      viewportX: pt.x,
+      viewportY: pt.y,
+    });
   };
 
   // Compute exact display box matching the remote viewport aspect ratio

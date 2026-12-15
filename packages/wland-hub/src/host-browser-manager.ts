@@ -1,6 +1,6 @@
 import { chmodSync, lstatSync, mkdirSync, rmSync, type Stats } from 'node:fs';
 import { BlockList, isIP } from 'node:net';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import WebSocket, { type RawData } from 'ws';
 import type { HostEgressProxy } from './egress-proxy.js';
 import {
@@ -359,6 +359,36 @@ export interface HostBrowserTabItem {
   url: string;
   canGoBack: boolean;
   canGoForward: boolean;
+  loading?: boolean;
+}
+
+export interface HostBrowserDownloadNotice {
+  id: string;
+  filename: string;
+  completedAt: number;
+}
+
+export type HostBrowserHistoryAction = 'back' | 'forward' | 'reload' | 'stop';
+
+export interface HostBrowserContextInfo {
+  ok: boolean;
+  linkUrl?: string;
+  selectionText?: string;
+  isEditable?: boolean;
+  error?: string;
+}
+
+export interface HostBrowserFindResult {
+  ok: boolean;
+  total: number;
+  current: number;
+  error?: string;
+}
+
+export interface HostBrowserZoomResult {
+  ok: boolean;
+  zoom: number;
+  error?: string;
 }
 
 export interface HostBrowserViewport {
@@ -383,6 +413,8 @@ export interface HostBrowserStatus {
   activeTabId: string | null;
   tabCount: number;
   viewport: HostBrowserViewport;
+  zoom?: number;
+  lastDownload?: HostBrowserDownloadNotice | null;
   activeSurface?: HostBrowserActiveSurface;
   binary: { name: string; kind: HostBrowserKind; path: string } | null;
   pid: number | null;
@@ -411,7 +443,7 @@ export interface HostBrowserNavigateResult {
 export interface HostBrowserHistoryResult {
   ok: boolean;
   backend: 'host-cdp';
-  action: 'back' | 'forward' | 'reload';
+  action: HostBrowserHistoryAction;
   noop?: boolean;
   error?: string;
 }
@@ -445,6 +477,8 @@ export interface HostBrowserStateEvent {
   tabs: HostBrowserTabItem[];
   activeTabId: string | null;
   viewport: HostBrowserViewport;
+  zoom?: number;
+  lastDownload?: HostBrowserDownloadNotice | null;
   activeSurface?: HostBrowserActiveSurface;
 }
 
@@ -724,6 +758,17 @@ interface TrackedTab {
   url: string;
   canGoBack: boolean;
   canGoForward: boolean;
+  loading?: boolean;
+  mainFrameId?: string;
+  loadingTimer?: ReturnType<typeof setTimeout>;
+}
+
+export const MIN_HOST_BROWSER_ZOOM = 0.5;
+export const MAX_HOST_BROWSER_ZOOM = 2.0;
+
+export function clampHostBrowserZoom(val: number | undefined, fallback = 1): number {
+  if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return fallback;
+  return Math.max(MIN_HOST_BROWSER_ZOOM, Math.min(MAX_HOST_BROWSER_ZOOM, Math.round(val * 100) / 100));
 }
 
 const BROWSER_SCOPE_PREFIXES = ['Browser.', 'SystemInfo.'];
@@ -811,6 +856,9 @@ export class HostBrowserManager {
   private readonly launchImpl: typeof launchHostBrowser;
 
   private viewport: HostBrowserViewport;
+  private zoomFactor = 1;
+  private readonly pendingDownloads = new Map<string, string>();
+  private lastDownload: HostBrowserDownloadNotice | null = null;
   private detectedBinary: HostBrowserBinary | null | undefined = undefined;
   private browser: LaunchedHostBrowser | null = null;
   private ws: WebSocket | null = null;
@@ -918,7 +966,50 @@ export class HostBrowserManager {
   }
 
   private currentViewportSig(): string {
-    return `${this.viewport.width}x${this.viewport.height}@${this.viewport.dpr}`;
+    return `${this.viewport.width}x${this.viewport.height}@${this.viewport.dpr}z${this.zoomFactor}`;
+  }
+
+  private computeEffectiveDeviceMetrics(): {
+    width: number;
+    height: number;
+    deviceScaleFactor: number;
+    mobile: false;
+  } {
+    const z = this.zoomFactor;
+    if (z === 1) {
+      return {
+        width: this.viewport.width,
+        height: this.viewport.height,
+        deviceScaleFactor: this.viewport.dpr,
+        mobile: false,
+      };
+    }
+    return {
+      width: Math.max(240, Math.round(this.viewport.width / z)),
+      height: Math.max(200, Math.round(this.viewport.height / z)),
+      deviceScaleFactor: Math.max(0.5, Math.min(4, Math.round(this.viewport.dpr * z * 100) / 100)),
+      mobile: false,
+    };
+  }
+
+  private setTabLoading(tab: TrackedTab, loading: boolean): boolean {
+    const prev = Boolean(tab.loading);
+    if (tab.loadingTimer) {
+      clearTimeout(tab.loadingTimer);
+      tab.loadingTimer = undefined;
+    }
+    tab.loading = loading;
+    if (loading) {
+      tab.loadingTimer = setTimeout(() => {
+        tab.loadingTimer = undefined;
+        if (tab.loading) {
+          tab.loading = false;
+          this.emitState();
+        }
+      }, 25_000);
+      tab.loadingTimer.unref?.();
+    }
+    return prev !== loading;
   }
 
   private clearIdleTimer(): void {
@@ -1117,6 +1208,8 @@ export class HostBrowserManager {
       activeTabId: running ? this.activeTabId : null,
       tabCount: running ? this.tabs.size : 0,
       viewport: { ...this.viewport },
+      zoom: this.zoomFactor,
+      lastDownload: this.lastDownload,
       binary: bin ? { name: bin.name, kind: bin.kind, path: bin.path } : null,
       pid: running && this.browser ? this.browser.pid : null,
       debugPort: running && this.browser ? this.browser.debugPort : null,
@@ -1134,6 +1227,7 @@ export class HostBrowserManager {
         url: tab.url,
         canGoBack: tab.canGoBack,
         canGoForward: tab.canGoForward,
+        loading: Boolean(tab.loading),
       });
     }
     return out;
@@ -1149,6 +1243,8 @@ export class HostBrowserManager {
       tabs: running ? this.snapshotTabs() : [],
       activeTabId: running ? this.activeTabId : null,
       viewport: { ...this.viewport },
+      zoom: this.zoomFactor,
+      lastDownload: this.lastDownload,
     };
     for (const cb of this.stateSubscribers) {
       try {
@@ -1358,7 +1454,14 @@ export class HostBrowserManager {
     this.ws = null;
     this.screencastSessionId = null;
     this.screencastTargetId = null;
+    for (const tab of this.tabs.values()) {
+      if (tab.loadingTimer) {
+        clearTimeout(tab.loadingTimer);
+        tab.loadingTimer = undefined;
+      }
+    }
     this.tabs.clear();
+    this.pendingDownloads.clear();
     this.targetToSession.clear();
     this.sessionToTarget.clear();
     this.sessionReady.clear();
@@ -1502,12 +1605,12 @@ export class HostBrowserManager {
     switch (method) {
       case 'Browser.downloadWillBegin': {
         // Defense-in-depth against runtime symlink swap on downloadsDir after startup
+        const guid = typeof params.guid === 'string' ? params.guid : '';
         const checked = resolveSafeHostBrowserDownloadsDir(this.downloadsDir, this.spaceDir, {
           platform: this.platform,
           createMissing: false,
         });
         if (!checked.ok) {
-          const guid = typeof params.guid === 'string' ? params.guid : '';
           if (guid) {
             void this.sendRaw('Browser.cancelDownload', { guid }).catch(() => undefined);
           }
@@ -1515,6 +1618,31 @@ export class HostBrowserManager {
             behavior: 'deny',
             eventsEnabled: true,
           }).catch(() => undefined);
+          return;
+        }
+        if (guid) {
+          const rawSuggested =
+            typeof params.suggestedFilename === 'string' ? params.suggestedFilename.trim() : '';
+          const safeName = basename(rawSuggested.replace(/\\/g, '/')) || 'download';
+          this.pendingDownloads.set(guid, safeName.slice(0, 160));
+        }
+        return;
+      }
+      case 'Browser.downloadProgress': {
+        const guid = typeof params.guid === 'string' ? params.guid : '';
+        const state = typeof params.state === 'string' ? params.state : '';
+        if (!guid) return;
+        if (state === 'completed') {
+          const filename = this.pendingDownloads.get(guid) ?? 'download';
+          this.pendingDownloads.delete(guid);
+          this.lastDownload = {
+            id: guid,
+            filename,
+            completedAt: Date.now(),
+          };
+          this.emitState();
+        } else if (state === 'canceled') {
+          this.pendingDownloads.delete(guid);
         }
         return;
       }
@@ -1607,6 +1735,11 @@ export class HostBrowserManager {
           this.closingTargets.delete(tid);
         }
         if (tid && this.tabs.has(tid)) {
+          const doomed = this.tabs.get(tid);
+          if (doomed?.loadingTimer) {
+            clearTimeout(doomed.loadingTimer);
+            doomed.loadingTimer = undefined;
+          }
           this.tabs.delete(tid);
           this.tabViewportSig.delete(tid);
           const sid = this.targetToSession.get(tid);
@@ -1643,10 +1776,38 @@ export class HostBrowserManager {
         }
         return;
       }
+      case 'Page.frameStartedLoading': {
+        if (!sessionId) return;
+        const tid = this.sessionToTarget.get(sessionId);
+        const frameId = typeof params.frameId === 'string' ? params.frameId : undefined;
+        const tab = tid ? this.tabs.get(tid) : undefined;
+        if (tab && (!tab.mainFrameId || !frameId || frameId === tab.mainFrameId)) {
+          if (!tab.mainFrameId && frameId) {
+            tab.mainFrameId = frameId;
+          }
+          if (this.setTabLoading(tab, true)) {
+            this.emitState();
+          }
+        }
+        return;
+      }
+      case 'Page.frameStoppedLoading':
+      case 'Page.loadEventFired': {
+        if (!sessionId) return;
+        const tid = this.sessionToTarget.get(sessionId);
+        const frameId = typeof params.frameId === 'string' ? params.frameId : undefined;
+        const tab = tid ? this.tabs.get(tid) : undefined;
+        if (tab && (!frameId || !tab.mainFrameId || frameId === tab.mainFrameId)) {
+          if (this.setTabLoading(tab, false)) {
+            this.emitState();
+          }
+        }
+        return;
+      }
       case 'Page.frameNavigated': {
         if (!sessionId) return;
         const tid = this.sessionToTarget.get(sessionId);
-        const frame = params.frame as { parentId?: string; url?: string } | undefined;
+        const frame = params.frame as { id?: string; parentId?: string; url?: string } | undefined;
         if (tid && frame && !frame.parentId && typeof frame.url === 'string') {
           if (isForbiddenHostBrowserTargetUrl(frame.url)) {
             this.neutralizeForbiddenTarget(tid, sessionId);
@@ -1654,6 +1815,9 @@ export class HostBrowserManager {
           }
           const tab = this.tabs.get(tid);
           if (tab) {
+            if (typeof frame.id === 'string' && frame.id) {
+              tab.mainFrameId = frame.id;
+            }
             tab.url = frame.url;
             void this.refreshTabHistoryFlags(tid).finally(() => this.emitState());
           }
@@ -1811,12 +1975,7 @@ export class HostBrowserManager {
         const vpSig = this.currentViewportSig();
         await this.sendRaw(
           'Emulation.setDeviceMetricsOverride',
-          {
-            width: this.viewport.width,
-            height: this.viewport.height,
-            deviceScaleFactor: this.viewport.dpr,
-            mobile: false,
-          },
+          this.computeEffectiveDeviceMetrics(),
           sessionId,
         )
           .then(() => {
@@ -2250,12 +2409,7 @@ export class HostBrowserManager {
       if (this.tabViewportSig.get(targetId) !== targetVpSig) {
         await this.sendRaw(
           'Emulation.setDeviceMetricsOverride',
-          {
-            width: this.viewport.width,
-            height: this.viewport.height,
-            deviceScaleFactor: this.viewport.dpr,
-            mobile: false,
-          },
+          this.computeEffectiveDeviceMetrics(),
           sid,
         )
           .then(() => {
@@ -2381,6 +2535,10 @@ export class HostBrowserManager {
       const tab = this.tabs.get(resolvedTid);
       if (tab) {
         tab.url = checked.url;
+        if (navRes.frameId) {
+          tab.mainFrameId = navRes.frameId;
+        }
+        this.setTabLoading(tab, !navRes.errorText);
       }
       await this.refreshTabHistoryFlags(resolvedTid);
       this.emitState();
@@ -2404,7 +2562,7 @@ export class HostBrowserManager {
 
   async history(
     targetId: string,
-    action: 'back' | 'forward' | 'reload',
+    action: HostBrowserHistoryAction,
   ): Promise<HostBrowserHistoryResult> {
     if (!this.isRunning()) {
       return {
@@ -2427,7 +2585,19 @@ export class HostBrowserManager {
     try {
       this.touchActivity();
       const sessionId = await this.waitForTargetSession(resolvedTid);
+      const tab = this.tabs.get(resolvedTid);
+      if (action === 'stop') {
+        await this.sendRaw('Page.stopLoading', {}, sessionId, 3_000);
+        if (tab && this.setTabLoading(tab, false)) {
+          this.emitState();
+        }
+        return { ok: true, backend: 'host-cdp', action };
+      }
       if (action === 'reload') {
+        if (tab) {
+          this.setTabLoading(tab, true);
+          this.emitState();
+        }
         await this.sendRaw('Page.reload', {}, sessionId);
         return { ok: true, backend: 'host-cdp', action };
       }
@@ -2518,12 +2688,7 @@ export class HostBrowserManager {
     if (this.isRunning()) {
       this.touchActivity();
       const targetVpSig = this.currentViewportSig();
-      const metricsParams = {
-        width: this.viewport.width,
-        height: this.viewport.height,
-        deviceScaleFactor: this.viewport.dpr,
-        mobile: false,
-      };
+      const metricsParams = this.computeEffectiveDeviceMetrics();
       // Apply active tab first for immediate visual responsiveness
       if (this.activeTabId) {
         const activeSid = this.targetToSession.get(this.activeTabId);
@@ -2563,6 +2728,194 @@ export class HostBrowserManager {
       this.emitState();
     }
     return { ...this.viewport };
+  }
+
+  async setZoom(zoom: number): Promise<HostBrowserZoomResult> {
+    const nextZoom = clampHostBrowserZoom(zoom, this.zoomFactor);
+    const changed = nextZoom !== this.zoomFactor;
+    this.zoomFactor = nextZoom;
+
+    if (this.isRunning() && changed) {
+      this.touchActivity();
+      const targetVpSig = this.currentViewportSig();
+      const metricsParams = this.computeEffectiveDeviceMetrics();
+      if (this.activeTabId) {
+        const activeSid = this.targetToSession.get(this.activeTabId);
+        if (activeSid) {
+          await this.sendRaw('Emulation.setDeviceMetricsOverride', metricsParams, activeSid)
+            .then(() => {
+              if (this.activeTabId) {
+                this.tabViewportSig.set(this.activeTabId, targetVpSig);
+              }
+            })
+            .catch(() => undefined);
+        }
+      }
+      const bgUpdates: Array<Promise<unknown>> = [];
+      for (const [tid, sid] of this.targetToSession.entries()) {
+        if (tid === this.activeTabId) continue;
+        if (this.tabViewportSig.get(tid) === targetVpSig) continue;
+        bgUpdates.push(
+          this.sendRaw('Emulation.setDeviceMetricsOverride', metricsParams, sid)
+            .then(() => {
+              this.tabViewportSig.set(tid, targetVpSig);
+            })
+            .catch(() => undefined),
+        );
+      }
+      if (bgUpdates.length > 0) {
+        await Promise.allSettled(bgUpdates);
+      }
+      if (this.frameSubscribers.size > 0 && this.activeTabId) {
+        await this.syncScreencast(true);
+      }
+    }
+
+    if (changed) {
+      this.emitState();
+    }
+    return { ok: true, zoom: this.zoomFactor };
+  }
+
+  async inspectContext(targetId: string, x: number, y: number): Promise<HostBrowserContextInfo> {
+    if (!this.isRunning()) {
+      return { ok: false, error: 'Host browser is not running' };
+    }
+    try {
+      this.touchActivity();
+      const resolved = await this.resolveActiveOrTargetSession(targetId || undefined);
+      const z = this.zoomFactor || 1;
+      const px = Math.max(0, Math.min(16384, (Number.isFinite(x) ? x : 0) / z));
+      const py = Math.max(0, Math.min(16384, (Number.isFinite(y) ? y : 0) / z));
+      const expr = `(() => {
+        const el = document.elementFromPoint(${px}, ${py});
+        const anchor = el && typeof el.closest === 'function' ? el.closest('a[href]') : null;
+        const linkUrl = anchor && typeof anchor.href === 'string' ? anchor.href : '';
+        const sel = window.getSelection ? String(window.getSelection() || '').trim().slice(0, 10000) : '';
+        const tag = el ? (el.tagName || '').toLowerCase() : '';
+        const isEditable = Boolean(el && (tag === 'input' || tag === 'textarea' || el.isContentEditable));
+        return { linkUrl, selectionText: sel, isEditable };
+      })()`;
+      const evalRes = (await this.sendRaw(
+        'Runtime.evaluate',
+        { expression: expr, returnByValue: true },
+        resolved.sessionId,
+        3_000,
+      )) as { result?: { value?: { linkUrl?: unknown; selectionText?: unknown; isEditable?: unknown } } };
+      const val = evalRes?.result?.value;
+      const rawLink = typeof val?.linkUrl === 'string' ? val.linkUrl.trim() : '';
+      let safeLink: string | undefined;
+      if (rawLink) {
+        const checked = validateHostBrowserNavigationUrl(rawLink, {
+          isAllowedLoopbackUrl: this.isAllowedLoopbackUrl,
+        });
+        if (checked.ok && checked.url !== 'about:blank') {
+          safeLink = checked.url;
+        }
+      }
+      const selectionText =
+        typeof val?.selectionText === 'string' && val.selectionText.length > 0
+          ? val.selectionText
+          : undefined;
+      return {
+        ok: true,
+        ...(safeLink ? { linkUrl: safeLink } : {}),
+        ...(selectionText ? { selectionText } : {}),
+        isEditable: Boolean(val?.isEditable),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async findInPage(
+    targetId: string,
+    query: string,
+    options?: { backwards?: boolean; clear?: boolean },
+  ): Promise<HostBrowserFindResult> {
+    if (!this.isRunning()) {
+      return { ok: false, total: 0, current: 0, error: 'Host browser is not running' };
+    }
+    try {
+      this.touchActivity();
+      const resolved = await this.resolveActiveOrTargetSession(targetId || undefined);
+      const q = typeof query === 'string' ? query : '';
+      if (options?.clear || !q) {
+        await this.sendRaw(
+          'Runtime.evaluate',
+          { expression: '(() => { window.getSelection && window.getSelection().removeAllRanges(); return true; })()', returnByValue: true },
+          resolved.sessionId,
+          2_500,
+        ).catch(() => undefined);
+        return { ok: true, total: 0, current: 0 };
+      }
+      const backwards = Boolean(options?.backwards);
+      const expr = `(() => {
+        const q = ${JSON.stringify(q)};
+        const qLower = q.toLowerCase();
+        const found = typeof window.find === 'function'
+          ? window.find(q, false, ${backwards ? 'true' : 'false'}, true, false, false, false)
+          : false;
+        let total = 0;
+        let current = 0;
+        const sel = window.getSelection ? window.getSelection() : null;
+        const anchorNode = sel && sel.rangeCount > 0 ? sel.getRangeAt(0).startContainer : null;
+        const anchorOffset = sel && sel.rangeCount > 0 ? sel.getRangeAt(0).startOffset : -1;
+        const root = document.body || document.documentElement;
+        if (root && typeof document.createTreeWalker === 'function') {
+          const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+          let node = walker.nextNode();
+          while (node) {
+            const p = node.parentElement;
+            const tag = p ? p.tagName : '';
+            if (tag !== 'SCRIPT' && tag !== 'STYLE' && tag !== 'NOSCRIPT' && p && p.offsetParent !== null) {
+              const txt = (node.nodeValue || '').toLowerCase();
+              let idx = 0;
+              while ((idx = txt.indexOf(qLower, idx)) !== -1) {
+                total += 1;
+                if (node === anchorNode && idx === anchorOffset) {
+                  current = total;
+                }
+                idx += Math.max(1, qLower.length);
+              }
+            }
+            node = walker.nextNode();
+          }
+        }
+        if (found && current === 0 && total > 0) current = 1;
+        if (!found && total === 0) current = 0;
+        if (sel && sel.rangeCount > 0) {
+          const range = sel.getRangeAt(0);
+          const targetEl = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
+          if (targetEl && typeof targetEl.scrollIntoView === 'function') {
+            targetEl.scrollIntoView({ block: 'center', inline: 'nearest' });
+          }
+        }
+        return { total, current };
+      })()`;
+      const evalRes = (await this.sendRaw(
+        'Runtime.evaluate',
+        { expression: expr, returnByValue: true },
+        resolved.sessionId,
+        3_000,
+      )) as { result?: { value?: { total?: unknown; current?: unknown } } };
+      const val = evalRes?.result?.value;
+      return {
+        ok: true,
+        total: typeof val?.total === 'number' ? val.total : 0,
+        current: typeof val?.current === 'number' ? val.current : 0,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        total: 0,
+        current: 0,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   async captureScreenshot(
@@ -2863,8 +3216,9 @@ export class HostBrowserManager {
         inputEvent.type === 'mouseReleased'
       ) {
         const eventType = inputEvent.type === 'mouse' ? inputEvent.eventType : inputEvent.type;
-        const x = Number.isFinite(inputEvent.x) ? inputEvent.x : 0;
-        const y = Number.isFinite(inputEvent.y) ? inputEvent.y : 0;
+        const z = this.zoomFactor || 1;
+        const x = (Number.isFinite(inputEvent.x) ? inputEvent.x : 0) / z;
+        const y = (Number.isFinite(inputEvent.y) ? inputEvent.y : 0) / z;
         const defaultBtn: HostBrowserMouseButton = eventType === 'mouseMoved' ? 'none' : 'left';
         const button = inputEvent.button ?? defaultBtn;
         const clickCount =
@@ -2898,10 +3252,11 @@ export class HostBrowserManager {
       }
 
       if (inputEvent.type === 'wheel' || inputEvent.type === 'mouseWheel') {
-        const x = Number.isFinite(inputEvent.x) ? inputEvent.x : 0;
-        const y = Number.isFinite(inputEvent.y) ? inputEvent.y : 0;
-        const deltaX = Number.isFinite(inputEvent.deltaX) ? inputEvent.deltaX : 0;
-        const deltaY = Number.isFinite(inputEvent.deltaY) ? inputEvent.deltaY : 0;
+        const z = this.zoomFactor || 1;
+        const x = (Number.isFinite(inputEvent.x) ? inputEvent.x : 0) / z;
+        const y = (Number.isFinite(inputEvent.y) ? inputEvent.y : 0) / z;
+        const deltaX = (Number.isFinite(inputEvent.deltaX) ? inputEvent.deltaX : 0) / z;
+        const deltaY = (Number.isFinite(inputEvent.deltaY) ? inputEvent.deltaY : 0) / z;
         const modifiers = typeof inputEvent.modifiers === 'number' ? inputEvent.modifiers : 0;
 
         await this.sendRaw(

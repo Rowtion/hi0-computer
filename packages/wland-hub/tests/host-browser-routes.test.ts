@@ -227,7 +227,7 @@ function createMockHostBrowser(options?: { available?: boolean }): MockHostBrows
       emitState();
       return { ok: true, backend: 'host-cdp', tabId: tid, url: checked.url };
     },
-    history: async (targetId: string, action: 'back' | 'forward' | 'reload') => {
+    history: async (targetId: string, action: 'back' | 'forward' | 'reload' | 'stop') => {
       const tid = targetId && tabs.has(targetId) ? targetId : activeTabId;
       if (!running || !tid || !tabs.has(tid)) {
         return { ok: false, backend: 'host-cdp', action, error: 'Tab not found' };
@@ -235,6 +235,22 @@ function createMockHostBrowser(options?: { available?: boolean }): MockHostBrows
       emitState();
       return { ok: true, backend: 'host-cdp', action };
     },
+    setZoom: async (nextZoom: number) => {
+      const clamped = Math.max(0.5, Math.min(2, Math.round(nextZoom * 100) / 100));
+      emitState();
+      return { ok: true, zoom: clamped };
+    },
+    inspectContext: async (_targetId: string, x: number, y: number) => ({
+      ok: true,
+      linkUrl: x > 100 ? 'https://example.com/link' : undefined,
+      selectionText: y > 50 ? 'selected text' : undefined,
+      isEditable: false,
+    }),
+    findInPage: async (_targetId: string, query: string, opts?: { clear?: boolean }) => ({
+      ok: true,
+      total: opts?.clear || !query ? 0 : 3,
+      current: opts?.clear || !query ? 0 : 1,
+    }),
     resizeViewport: async (width: number, height: number, dpr?: number) => {
       viewport = {
         width: Math.round(width),
@@ -1642,6 +1658,87 @@ test('Wave 1 routes hardening: read-only CDP does not steal activeSurface, ?stat
     wsStateOnly.close();
     wsFramesZero.close();
     await routes.close();
+  } finally {
+    await hub.close();
+  }
+});
+
+test('POST /api/browser/tabs/{history(stop),zoom,context,find} work end-to-end and clamp zoom', async () => {
+  const { clampHostBrowserZoom } = await import('../src/host-browser-manager.js');
+  assert.equal(clampHostBrowserZoom(0.1), 0.5);
+  assert.equal(clampHostBrowserZoom(3.5), 2);
+  assert.equal(clampHostBrowserZoom(1.25), 1.25);
+  assert.equal(clampHostBrowserZoom(Number.NaN, 1), 1);
+
+  const mock = createMockHostBrowser({ available: true });
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    hostBrowser: mock.browser,
+  });
+
+  try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken, 'Content-Type': 'application/json' };
+    const created = (await (
+      await fetch(`${hub.url}/api/browser/tabs/new`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ url: 'https://example.com' }),
+      })
+    ).json()) as { ok: boolean; activeTabId: string };
+    assert.equal(created.ok, true);
+
+    const stopRes = (await (
+      await fetch(`${hub.url}/api/browser/tabs/history`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ id: created.activeTabId, action: 'stop' }),
+      })
+    ).json()) as { ok: boolean; action: string };
+    assert.equal(stopRes.ok, true);
+    assert.equal(stopRes.action, 'stop');
+
+    const zoomRes = (await (
+      await fetch(`${hub.url}/api/browser/tabs/zoom`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ zoom: 1.5 }),
+      })
+    ).json()) as { ok: boolean; zoom: number };
+    assert.equal(zoomRes.ok, true);
+    assert.equal(zoomRes.zoom, 1.5);
+
+    const ctxRes = (await (
+      await fetch(`${hub.url}/api/browser/tabs/context`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ id: created.activeTabId, x: 160, y: 90 }),
+      })
+    ).json()) as { ok: boolean; linkUrl?: string; selectionText?: string };
+    assert.equal(ctxRes.ok, true);
+    assert.equal(ctxRes.linkUrl, 'https://example.com/link');
+    assert.equal(ctxRes.selectionText, 'selected text');
+
+    const findRes = (await (
+      await fetch(`${hub.url}/api/browser/tabs/find`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ id: created.activeTabId, query: 'Example' }),
+      })
+    ).json()) as { ok: boolean; total: number; current: number };
+    assert.equal(findRes.ok, true);
+    assert.equal(findRes.total, 3);
+    assert.equal(findRes.current, 1);
+
+    const clearFindRes = (await (
+      await fetch(`${hub.url}/api/browser/tabs/find`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ id: created.activeTabId, query: '', clear: true }),
+      })
+    ).json()) as { ok: boolean; total: number; current: number };
+    assert.equal(clearFindRes.ok, true);
+    assert.equal(clearFindRes.total, 0);
   } finally {
     await hub.close();
   }

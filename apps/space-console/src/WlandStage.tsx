@@ -34,6 +34,10 @@ import {
 } from './window-layout';
 import {
   Hi0BrowserWindow,
+  isNewTabBrowserUrl,
+  type BrowserContextMenuState,
+  type BrowserFindResult,
+  type BrowserHistoryAction,
   type BrowserRect,
   type BrowserTabItem,
 } from './components/Hi0BrowserWindow';
@@ -49,9 +53,10 @@ import {
   shouldSleepHostBrowserStream,
   useHostBrowserController,
   type HostBrowserActiveSurface,
+  type HostBrowserContextRequest,
 } from './components/HostBrowserViewport';
 import { t, useI18n } from './i18n';
-import { appendViewerTokenToUrl, hubFetch } from './lib/hub-auth';
+import { appendViewerTokenToUrl, getMcpViewerToken, hubFetch } from './lib/hub-auth';
 
 export type RuntimeAppId = string;
 
@@ -1141,6 +1146,9 @@ export function WlandStage({
   const [apiBrowserTabs, setApiBrowserTabs] = useState<BrowserTabItem[]>([]);
   const [browserActiveTabId, setBrowserActiveTabId] = useState<string | null>(null);
   const [browserNavError, setBrowserNavError] = useState<string | null>(null);
+  const [browserContextMenu, setBrowserContextMenu] = useState<BrowserContextMenuState | null>(null);
+  const browserContextReqSeqRef = useRef(0);
+  const closedBrowserUrlsRef = useRef<string[]>([]);
   const [showBrowserInstallGuide, setShowBrowserInstallGuide] = useState(false);
   const lastServerActiveTabIdRef = useRef<string | null>(null);
   const userPickedBrowserTabRef = useRef(false);
@@ -2459,6 +2467,13 @@ export function WlandStage({
   }, []);
 
   const handleBrowserCloseTab = (tabId: string) => {
+    const closingTab = apiBrowserTabsRef.current.find((item) => item.id === tabId);
+    if (closingTab?.url && !isNewTabBrowserUrl(closingTab.url)) {
+      closedBrowserUrlsRef.current.push(closingTab.url);
+      if (closedBrowserUrlsRef.current.length > 20) {
+        closedBrowserUrlsRef.current.shift();
+      }
+    }
     const remainingTabs = apiBrowserTabsRef.current.filter((item) => item.id !== tabId);
     if (remainingTabs.length === 0) {
       closeHostBrowser();
@@ -2529,7 +2544,13 @@ export function WlandStage({
       });
   };
 
-  const handleBrowserHistory = (tabId: string, action: 'back' | 'forward' | 'reload') => {
+  const handleBrowserReopenClosedTab = () => {
+    const lastUrl = closedBrowserUrlsRef.current.pop();
+    if (!lastUrl) return;
+    void handleBrowserNewTab(lastUrl);
+  };
+
+  const handleBrowserHistory = (tabId: string, action: BrowserHistoryAction) => {
     void hubFetch('/api/browser/tabs/history', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -2539,6 +2560,113 @@ export function WlandStage({
         window.setTimeout(() => void refreshBrowserTabsRef.current(), 350);
       })
       .catch(() => null);
+  };
+
+  const handleBrowserZoomChange = (nextZoom: number) => {
+    hostBrowser.setZoom(nextZoom);
+    void hubFetch('/api/browser/tabs/zoom', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ zoom: nextZoom }),
+    })
+      .then((r) => r.json())
+      .then((data: { ok?: boolean; zoom?: number }) => {
+        if (data.ok && typeof data.zoom === 'number' && Number.isFinite(data.zoom)) {
+          hostBrowser.setZoom(data.zoom);
+        }
+      })
+      .catch(() => null);
+  };
+
+  const handleBrowserFindInPage = async (
+    tabId: string,
+    query: string,
+    options?: { backwards?: boolean; clear?: boolean },
+  ): Promise<BrowserFindResult> => {
+    try {
+      const res = await hubFetch('/api/browser/tabs/find', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: tabId,
+          query,
+          backwards: Boolean(options?.backwards),
+          clear: Boolean(options?.clear),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        total?: number;
+        current?: number;
+      };
+      return {
+        ok: Boolean(res.ok && data.ok !== false),
+        total: typeof data.total === 'number' ? data.total : 0,
+        current: typeof data.current === 'number' ? data.current : 0,
+      };
+    } catch {
+      return { ok: false, total: 0, current: 0 };
+    }
+  };
+
+  const handleBrowserContextMenuRequest = (req: HostBrowserContextRequest) => {
+    const seq = ++browserContextReqSeqRef.current;
+    setBrowserContextMenu({
+      clientX: req.clientX,
+      clientY: req.clientY,
+    });
+    const tabId = browserActiveTabIdRef.current ?? apiBrowserTabsRef.current[0]?.id ?? '';
+    void hubFetch('/api/browser/tabs/context', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: tabId, x: req.viewportX, y: req.viewportY }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then(
+        (
+          data: {
+            ok?: boolean;
+            linkUrl?: string;
+            selectionText?: string;
+            isEditable?: boolean;
+          } | null,
+        ) => {
+          if (!data?.ok || browserContextReqSeqRef.current !== seq) return;
+          setBrowserContextMenu((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  ...(data.linkUrl ? { linkUrl: data.linkUrl } : {}),
+                  ...(data.selectionText ? { selectionText: data.selectionText } : {}),
+                  isEditable: Boolean(data.isEditable),
+                }
+              : prev,
+          );
+        },
+      )
+      .catch(() => null);
+  };
+
+  const handleBrowserClearData = async (): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await hubFetch('/api/browser/clear-data', { method: 'POST' });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || data.ok === false) {
+        return { ok: false, error: data.error };
+      }
+      closedBrowserUrlsRef.current = [];
+      setBrowserContextMenu(null);
+      setApiBrowserTabs([]);
+      apiBrowserTabsRef.current = [];
+      setBrowserActiveTabId(null);
+      browserActiveTabIdRef.current = null;
+      hostBrowser.setZoom(1);
+      // Immediately re-open a fresh clean New Tab so the window stays open and ready
+      void handleBrowserNewTab();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
   };
 
   const runCapsuleLayout = (
@@ -2704,9 +2832,11 @@ export function WlandStage({
       onAgentCursor={hostBrowser.handleAgentCursor}
       onConnectionChange={(state) => setHostBrowserConnected(state === 'connected')}
       onInteract={() => {
+        setBrowserContextMenu(null);
         focusActiveBrowserSurface();
         requestAnimationFrame(() => publishCurrent());
       }}
+      onContextMenuRequest={handleBrowserContextMenuRequest}
     />
   ) : undefined;
 
@@ -2793,6 +2923,14 @@ export function WlandStage({
               focused={browserFocused}
               agentControlActive={isAgentControl}
               zIndex={browserZIndex}
+              zoom={hostBrowser.zoom}
+              lastDownload={hostBrowser.lastDownload}
+              canClearSession={!getMcpViewerToken()}
+              contextMenu={browserContextMenu}
+              onDismissContextMenu={() => {
+                browserContextReqSeqRef.current += 1;
+                setBrowserContextMenu(null);
+              }}
               viewportRef={browserViewportRef}
               viewportSlot={hostBrowserViewportSlot}
               viewportOverlay={browserViewportOverlay}
@@ -2824,8 +2962,12 @@ export function WlandStage({
                 void handleBrowserNewTab(url);
               }}
               onCloseTab={handleBrowserCloseTab}
+              onReopenClosedTab={handleBrowserReopenClosedTab}
               onNavigate={handleBrowserNavigate}
               onHistory={handleBrowserHistory}
+              onZoomChange={handleBrowserZoomChange}
+              onFindInPage={handleBrowserFindInPage}
+              onClearBrowserData={handleBrowserClearData}
             />,
             containerRef.current,
           )

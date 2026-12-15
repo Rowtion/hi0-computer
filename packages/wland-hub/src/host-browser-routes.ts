@@ -5,8 +5,11 @@ import {
   validateHostBrowserCdpCommand,
   validateHostBrowserNavigationUrl,
   type HostBrowserActiveSurface,
+  type HostBrowserContextInfo,
+  type HostBrowserFindResult,
   type HostBrowserFrameEvent,
   type HostBrowserFrameSubscribeOptions,
+  type HostBrowserHistoryAction,
   type HostBrowserHistoryResult,
   type HostBrowserInputEvent,
   type HostBrowserMouseButton,
@@ -19,6 +22,7 @@ import {
   type HostBrowserTabsResponse,
   type HostBrowserUnavailableReason,
   type HostBrowserViewport,
+  type HostBrowserZoomResult,
 } from './host-browser-manager.js';
 import type {
   CdpBatchCommand,
@@ -36,7 +40,7 @@ const BROWSER_APP_ALIASES = new Set(['chromium', 'chromium-browser', 'chrome', '
 const VALID_MOUSE_EVENT_TYPES = new Set(['mouseMoved', 'mousePressed', 'mouseReleased']);
 const VALID_MOUSE_BUTTONS = new Set(['none', 'left', 'middle', 'right', 'back', 'forward']);
 const VALID_KEY_EVENT_TYPES = new Set(['keyDown', 'keyUp', 'char']);
-const VALID_HISTORY_ACTIONS = new Set(['back', 'forward', 'reload']);
+const VALID_HISTORY_ACTIONS = new Set(['back', 'forward', 'reload', 'stop']);
 
 const SURFACE_CLAIMING_CDP_METHODS = new Set([
   'Page.navigate',
@@ -101,7 +105,14 @@ export interface HostBrowserLike {
   activateTab(targetId: string): Promise<HostBrowserTabsResponse>;
   closeTab(targetId: string): Promise<HostBrowserTabsResponse>;
   navigate(targetId: string, url: string): Promise<HostBrowserNavigateResult>;
-  history(targetId: string, action: 'back' | 'forward' | 'reload'): Promise<HostBrowserHistoryResult>;
+  history(targetId: string, action: HostBrowserHistoryAction): Promise<HostBrowserHistoryResult>;
+  setZoom?(zoom: number): Promise<HostBrowserZoomResult>;
+  inspectContext?(targetId: string, x: number, y: number): Promise<HostBrowserContextInfo>;
+  findInPage?(
+    targetId: string,
+    query: string,
+    options?: { backwards?: boolean; clear?: boolean },
+  ): Promise<HostBrowserFindResult>;
   resizeViewport(width: number, height: number, dpr?: number): Promise<HostBrowserViewport>;
   closeAll(): Promise<HostBrowserTabsResponse>;
   captureScreenshot(
@@ -554,6 +565,8 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       tabs,
       activeTabId,
       viewport: st.viewport,
+      zoom: st.zoom ?? 1,
+      lastDownload: st.lastDownload ?? null,
       activeSurface: lastActiveSurface,
     };
   };
@@ -1157,7 +1170,10 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           normalizedPath === '/api/browser/tabs/activate' ||
           normalizedPath === '/api/browser/tabs/close' ||
           normalizedPath === '/api/browser/tabs/navigate' ||
-          normalizedPath === '/api/browser/tabs/history'));
+          normalizedPath === '/api/browser/tabs/history' ||
+          normalizedPath === '/api/browser/tabs/context' ||
+          normalizedPath === '/api/browser/tabs/find' ||
+          normalizedPath === '/api/browser/tabs/zoom'));
 
     if (!isTabsRoute) {
       return false;
@@ -1314,13 +1330,13 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
               ok: false,
               backend: 'host-cdp',
               code: 'INVALID_URL',
-              error: 'action must be back, forward, or reload',
+              error: 'action must be back, forward, reload, or stop',
             });
             return true;
           }
           const result = await hostBrowser.history(
             tabId,
-            action as 'back' | 'forward' | 'reload',
+            action as HostBrowserHistoryAction,
           );
           if (result.ok) {
             const list = await hostBrowser.listTabs().catch(() => null);
@@ -1334,6 +1350,47 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
             return true;
           }
           sendJson(res, 400, { code: 'NAVIGATE_FAILED', ...result });
+          return true;
+        }
+
+        if (normalizedPath === '/api/browser/tabs/context') {
+          if (!hostBrowser.inspectContext) {
+            sendJson(res, 501, { ok: false, error: 'Context inspection is unavailable' });
+            return true;
+          }
+          const x = typeof body.x === 'number' && Number.isFinite(body.x) ? body.x : 0;
+          const y = typeof body.y === 'number' && Number.isFinite(body.y) ? body.y : 0;
+          const result = await hostBrowser.inspectContext(tabId, x, y);
+          sendJson(res, result.ok ? 200 : 400, result);
+          return true;
+        }
+
+        if (normalizedPath === '/api/browser/tabs/find') {
+          if (!hostBrowser.findInPage) {
+            sendJson(res, 501, { ok: false, total: 0, current: 0, error: 'Find in page is unavailable' });
+            return true;
+          }
+          const query = typeof body.query === 'string' ? body.query : '';
+          const backwards = body.backwards === true;
+          const clear = body.clear === true;
+          const result = await hostBrowser.findInPage(tabId, query, { backwards, clear });
+          sendJson(res, result.ok ? 200 : 400, result);
+          return true;
+        }
+
+        if (normalizedPath === '/api/browser/tabs/zoom') {
+          if (!hostBrowser.setZoom) {
+            sendJson(res, 501, { ok: false, zoom: 1, error: 'Zoom is unavailable' });
+            return true;
+          }
+          const zoom = typeof body.zoom === 'number' && Number.isFinite(body.zoom) ? body.zoom : 1;
+          const result = await hostBrowser.setZoom(zoom);
+          if (result.ok) {
+            lastFramePacket = null;
+            lastFrameTargetId = null;
+            lastFrameViewportSig = null;
+          }
+          sendJson(res, result.ok ? 200 : 400, result);
           return true;
         }
       } catch (err) {
