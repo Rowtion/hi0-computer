@@ -181,11 +181,12 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
   assert.doesNotMatch(onboardingCss, /\.hi0-os-ob__orb-grid\s*\{[^}]*overflow-y:\s*auto/i);
 
   // Ready-state orb picker retires progress card, uses accessible role="checkbox" orb toggles,
-  // stops 450ms bootstrap poll on isReady, and replaces WebGL shader with pure CSS wave surface
+  // stops 450ms bootstrap poll on isReady, and preserves the 60fps WebGL liquid wave shader
   const onboardingSrc = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');
   assert.doesNotMatch(onboardingSrc, /MCP Apps/);
   assert.doesNotMatch(onboardingSrc, /disabled=\{client\.connected/);
-  assert.doesNotMatch(onboardingSrc, /getContext\(['"]webgl['"]\)|WAVE_FS_SRC/);
+  assert.match(onboardingSrc, /WAVE_FS_SRC/);
+  assert.match(onboardingSrc, /WaveBackgroundCanvas/);
   assert.match(onboardingSrc, /if \(!open \|\| !confirmed \|\| isReady\) return;/);
   assert.match(onboardingSrc, /role="checkbox"/);
   assert.match(onboardingSrc, /connectConnectedSummary/);

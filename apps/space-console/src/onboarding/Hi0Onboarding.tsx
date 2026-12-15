@@ -72,6 +72,127 @@ export interface Hi0OnboardingProps {
   onClose?: () => void;
 }
 
+const WAVE_VS_SRC = `
+  attribute vec2 a_pos;
+  void main() {
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+  }
+`;
+
+const WAVE_FS_SRC = `
+  precision highp float;
+  uniform vec2 u_res;
+  uniform float u_time;
+  uniform float u_prog;
+  uniform float u_lag;
+  uniform float u_vel;
+  uniform float u_energy;
+  uniform float u_dark;
+
+  float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+
+  float waveFront(float y, float t, float prog, float amp, float vel) {
+    float yc = y - 0.5;
+    float bow = cos(yc * 3.14159) * 0.028 * amp;
+    float slosh = yc * (sin(t * 0.85) * 0.068 + vel * 0.45) * amp;
+    float sWave = sin(y * 3.35 - t * 1.15) * 0.032 * amp;
+    float harmonic = cos(y * 5.2 + t * 0.72) * 0.008 * amp;
+    return prog + bow + slosh + sWave + harmonic;
+  }
+
+  void main() {
+    vec2 uv = gl_FragCoord.xy / u_res;
+    float x = uv.x;
+    float y = uv.y;
+    float px = 1.4 / max(u_res.x, 1.0);
+
+    float edgeDamp = smoothstep(0.0, 0.08, u_prog) * (1.0 - smoothstep(0.98, 1.08, u_prog));
+    float amp = u_energy * (0.28 + 0.72 * edgeDamp);
+
+    float front = waveFront(y, u_time, u_prog, amp, u_vel);
+    float d = front - x;
+    float inside = smoothstep(-px, px, d);
+
+    vec3 bgCol = u_dark > 0.5
+      ? vec3(0.063, 0.071, 0.094)
+      : vec3(0.972, 0.980, 0.992);
+
+    if (inside <= 0.001) {
+      float n0 = (hash12(gl_FragCoord.xy) - 0.5) * 0.008;
+      gl_FragColor = vec4(bgCol + n0, 1.0);
+      return;
+    }
+
+    float dist = max(d, 0.0);
+    float yc = y - 0.5;
+
+    float echo1 = u_lag - 0.055
+      - yc * (0.095 + sin(u_time * 0.72 + 0.8) * 0.045) * amp
+      + sin(y * 3.8 + u_time * 0.95 + 1.1) * 0.036 * amp;
+    float f1Dist = abs(x - echo1);
+    float silk1 = exp(-f1Dist * 19.0) * (1.0 - smoothstep(0.02, 0.38, dist)) * (0.58 + 0.42 * sin(y * 3.14159));
+
+    float echo2 = u_lag - 0.125
+      + yc * (0.115 + cos(u_time * 0.63 + 2.1) * 0.04) * amp
+      + cos(y * 3.1 - u_time * 0.82 + 2.4) * 0.042 * amp;
+    float f2Dist = abs(x - echo2);
+    float silk2 = exp(-f2Dist * 14.0) * (1.0 - smoothstep(0.03, 0.50, dist)) * (0.45 + 0.55 * cos(yc * 2.6));
+
+    float causticPhase = (dist * 11.0 - y * 2.4) - u_time * 0.85 + sin(y * 4.2 + u_time * 0.6) * 0.65;
+    float caustic = pow(0.5 + 0.5 * sin(causticPhase), 3.0) * exp(-dist * 4.8) * 0.16;
+    float rimSpot = 0.74 + 0.34 * sin(y * 3.14159 + sin(u_time * 0.65) * 0.45);
+
+    vec3 fillCol;
+    if (u_dark > 0.5) {
+      vec3 abyss    = vec3(0.012, 0.024, 0.068);
+      vec3 deepBlue = vec3(0.035, 0.115, 0.390);
+      vec3 cobalt   = vec3(0.115, 0.325, 0.940);
+      vec3 electric = vec3(0.320, 0.620, 1.000);
+      vec3 iceRim   = vec3(0.840, 0.960, 1.000);
+
+      float bodyGlow = exp(-dist * 3.2);
+      float coreGlow = exp(-dist * 9.5);
+      float rimGlow  = exp(-dist * 26.0) * rimSpot;
+      float hotCrest = exp(-dist * 88.0) * (0.82 + 0.28 * rimSpot);
+      float leftFade = smoothstep(-0.05, 0.25, x);
+
+      fillCol = mix(vec3(0.010, 0.018, 0.048), abyss, leftFade);
+      fillCol += deepBlue * bodyGlow * 0.85;
+      fillCol += cobalt   * (coreGlow * 0.82 + silk1 * 0.48 + silk2 * 0.30 + caustic);
+      fillCol += electric * (rimGlow * 0.76 + silk1 * 0.22);
+      fillCol += iceRim   * hotCrest * 0.82;
+    } else {
+      vec3 waterFar  = vec3(0.895, 0.942, 0.998);
+      vec3 waterMid  = vec3(0.680, 0.835, 1.000);
+      vec3 azure     = vec3(0.280, 0.585, 0.990);
+      vec3 royalBlue = vec3(0.090, 0.365, 0.945);
+      vec3 specular  = vec3(0.880, 0.960, 1.000);
+
+      float bodyGlow = exp(-dist * 3.0);
+      float coreGlow = exp(-dist * 8.5);
+      float rimBand  = exp(-dist * 24.0) * rimSpot;
+      float hotCrest = exp(-dist * 75.0);
+      float edgeLine = exp(-dist * 140.0);
+
+      fillCol = mix(vec3(0.935, 0.962, 0.998), waterFar, smoothstep(-0.05, 0.25, x));
+      fillCol = mix(fillCol, waterMid,  clamp(bodyGlow * 0.78 + silk2 * 0.58, 0.0, 1.0));
+      fillCol = mix(fillCol, azure,     clamp(coreGlow * 0.72 + silk1 * 0.68 + caustic * 0.85, 0.0, 1.0));
+      fillCol = mix(fillCol, royalBlue, clamp(rimBand  * 0.76 + silk1 * 0.26, 0.0, 1.0));
+      fillCol = mix(fillCol, specular,  clamp(hotCrest * 0.62, 0.0, 1.0));
+      fillCol = mix(fillCol, vec3(0.08, 0.34, 0.92), clamp(edgeLine * 0.85, 0.0, 1.0));
+    }
+
+    vec3 col = mix(bgCol, fillCol, inside);
+    float grain = (hash12(gl_FragCoord.xy + fract(u_time * 17.0) * 64.0) - 0.5) * (u_dark > 0.5 ? 0.018 : 0.010);
+    col = clamp(col + grain, 0.0, 1.0);
+    gl_FragColor = vec4(col, 1.0);
+  }
+`;
+
 function formatDisplayPath(raw: string): string {
   if (!raw) return '~/Hi0-Computer';
   return raw.replace(/^\/Users\/[^/]+/, '~').replace(/^\/home\/[^/]+/, '~');
@@ -175,29 +296,226 @@ function resolveWaveStepRatio(snap: RuntimeBootstrapSnapshot | null, confirmed: 
   }
 }
 
-function WaveProgressSurface({
+function WaveBackgroundCanvas({
   targetProgress,
   energyMode,
+  isDark,
   reducedMotion,
 }: {
   targetProgress: number;
   energyMode: 'running' | 'paused' | 'done';
+  isDark: boolean;
   reducedMotion: boolean;
 }) {
-  const pct = Math.max(0, Math.min(100, Math.round(targetProgress * 1000) / 10));
-  return (
-    <div
-      className="hi0-os-ob__wave-surface"
-      data-energy={reducedMotion ? 'static' : energyMode}
-      style={{ '--hi0-wave-pct': `${pct}%` } as React.CSSProperties}
-      aria-hidden="true"
-    >
-      <div className="hi0-os-ob__wave-fill">
-        <div className="hi0-os-ob__wave-caustic" />
-        <div className="hi0-os-ob__wave-crest" />
-      </div>
-    </div>
-  );
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [glFailed, setGlFailed] = useState(false);
+
+  const propsRef = useRef({ targetProgress, energyMode, isDark, reducedMotion });
+  propsRef.current = { targetProgress, energyMode, isDark, reducedMotion };
+  const drawStaticRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const gl = canvas.getContext('webgl', {
+      alpha: false,
+      antialias: false,
+      powerPreference: 'high-performance',
+    });
+    if (!gl) {
+      setGlFailed(true);
+      return;
+    }
+
+    const compileShader = (type: number, src: string) => {
+      const shader = gl.createShader(type);
+      if (!shader) return null;
+      gl.shaderSource(shader, src);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        gl.deleteShader(shader);
+        return null;
+      }
+      return shader;
+    };
+
+    const vs = compileShader(gl.VERTEX_SHADER, WAVE_VS_SRC);
+    const fs = compileShader(gl.FRAGMENT_SHADER, WAVE_FS_SRC);
+    if (!vs || !fs) {
+      if (vs) gl.deleteShader(vs);
+      if (fs) gl.deleteShader(fs);
+      setGlFailed(true);
+      return;
+    }
+
+    const program = gl.createProgram();
+    if (!program) {
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      setGlFailed(true);
+      return;
+    }
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      gl.deleteProgram(program);
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      setGlFailed(true);
+      return;
+    }
+
+    gl.useProgram(program);
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const posLoc = gl.getAttribLocation(program, 'a_pos');
+    gl.enableVertexAttribArray(posLoc);
+    gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+    const loc = {
+      res: gl.getUniformLocation(program, 'u_res'),
+      time: gl.getUniformLocation(program, 'u_time'),
+      prog: gl.getUniformLocation(program, 'u_prog'),
+      lag: gl.getUniformLocation(program, 'u_lag'),
+      vel: gl.getUniformLocation(program, 'u_vel'),
+      energy: gl.getUniformLocation(program, 'u_energy'),
+      dark: gl.getUniformLocation(program, 'u_dark'),
+    };
+
+    const state = {
+      display: propsRef.current.targetProgress,
+      lag: Math.max(0, propsRef.current.targetProgress - 0.03),
+      vel: 0,
+      energy: 1,
+      t: 1.6,
+      lastTs: 0,
+    };
+
+    const paintFrame = (
+      timeVal: number,
+      progVal: number,
+      lagVal: number,
+      velVal: number,
+      energyVal: number,
+      darkVal: boolean,
+    ) => {
+      const parent = canvas.parentElement;
+      const rect = parent?.getBoundingClientRect();
+      if (!rect || rect.width <= 1 || rect.height <= 1) return;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const tw = Math.round(rect.width * dpr);
+      const th = Math.round(rect.height * dpr);
+      if (canvas.width !== tw || canvas.height !== th) {
+        canvas.width = tw;
+        canvas.height = th;
+        gl.viewport(0, 0, tw, th);
+      }
+      gl.uniform2f(loc.res, tw, th);
+      gl.uniform1f(loc.time, timeVal);
+      gl.uniform1f(loc.prog, progVal);
+      gl.uniform1f(loc.lag, lagVal);
+      gl.uniform1f(loc.vel, velVal);
+      gl.uniform1f(loc.energy, energyVal);
+      gl.uniform1f(loc.dark, darkVal ? 1.0 : 0.0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    };
+
+    drawStaticRef.current = () => {
+      const { targetProgress: tgt, isDark: dark } = propsRef.current;
+      const clamped = Math.max(0, Math.min(1.07, tgt));
+      const lag = clamped > 0 ? Math.max(0, clamped - 0.03) : 0;
+      paintFrame(1.6, clamped, lag, 0, 0.72, dark);
+    };
+
+    let rafId = 0;
+    const stopLoop = () => {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
+    const render = (ts: number) => {
+      if (propsRef.current.reducedMotion) {
+        stopLoop();
+        drawStaticRef.current?.();
+        return;
+      }
+      const dt = state.lastTs ? Math.min(0.05, (ts - state.lastTs) / 1000) : 0.016;
+      state.lastTs = ts;
+      state.t += dt;
+
+      const { targetProgress: tgt, energyMode: mode, isDark: dark } = propsRef.current;
+      const prevDisplay = state.display;
+      const rate = 1 - Math.exp(-dt * 4.2);
+      const lagRate = 1 - Math.exp(-dt * 2.2);
+      state.display += (tgt - state.display) * rate;
+      state.lag += (state.display - state.lag) * lagRate;
+
+      const instVel = dt > 0 ? (state.display - prevDisplay) / dt : 0;
+      state.vel += (instVel - state.vel) * (1 - Math.exp(-dt * 6.0));
+
+      const targetEnergy = mode === 'done' ? 0.25 : mode === 'paused' ? 0.55 : 1.0;
+      state.energy += (targetEnergy - state.energy) * (1 - Math.exp(-dt * 2.5));
+
+      paintFrame(
+        state.t,
+        state.display,
+        state.lag,
+        Math.max(-0.35, Math.min(0.35, state.vel)),
+        state.energy,
+        dark,
+      );
+      rafId = window.requestAnimationFrame(render);
+    };
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && canvas.parentElement) {
+      ro = new ResizeObserver(() => {
+        if (propsRef.current.reducedMotion) {
+          drawStaticRef.current?.();
+        }
+      });
+      ro.observe(canvas.parentElement);
+    }
+
+    if (propsRef.current.reducedMotion) {
+      drawStaticRef.current();
+    } else {
+      rafId = window.requestAnimationFrame(render);
+    }
+
+    return () => {
+      stopLoop();
+      drawStaticRef.current = null;
+      ro?.disconnect();
+      gl.deleteBuffer(buffer);
+      gl.deleteProgram(program);
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+    };
+  }, [reducedMotion]);
+
+  useEffect(() => {
+    if (reducedMotion) {
+      drawStaticRef.current?.();
+    }
+  }, [targetProgress, energyMode, isDark, reducedMotion]);
+
+  if (glFailed) {
+    const clamped = Math.max(0, Math.min(1, targetProgress));
+    return (
+      <div
+        className="hi0-os-ob__reduced-bar"
+        style={{ transform: `scaleX(${clamped})` }}
+        aria-hidden="true"
+      />
+    );
+  }
+
+  return <canvas ref={canvasRef} className="hi0-os-ob__wave-canvas" aria-hidden="true" />;
 }
 
 function SpinnerIcon() {
@@ -228,6 +546,20 @@ export function Hi0Onboarding({
 }: Hi0OnboardingProps) {
   const { t, locale, setLocale } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
+
+  const [isDark, setIsDark] = useState<boolean>(() => {
+    if (typeof document === 'undefined') return true;
+    return document.documentElement.dataset.theme === 'dark';
+  });
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const sync = () => setIsDark(document.documentElement.dataset.theme === 'dark');
+    sync();
+    const obs = new MutationObserver(sync);
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    return () => obs.disconnect();
+  }, []);
 
   const [langMenuOpen, setLangMenuOpen] = useState(false);
   const langWrapRef = useRef<HTMLDivElement | null>(null);
@@ -630,7 +962,7 @@ export function Hi0Onboarding({
     [bootstrap, confirmed],
   );
   const waveRatio = useMemo(() => resolveWaveStepRatio(bootstrap, confirmed), [bootstrap, confirmed]);
-  const waveTarget = isReady ? 1 : confirmed ? Math.max(0.04, waveRatio) : 0;
+  const waveTarget = isReady ? 1.07 : confirmed ? Math.max(0.04, waveRatio) : 0;
 
   // Map real backend bootstrap phase into the 4 strictly progressive rows
   const phase = bootstrap?.phase ?? 'idle';
@@ -976,7 +1308,7 @@ export function Hi0Onboarding({
         <h1 className="hi0-os-ob__title">{headingText}</h1>
         <p className="hi0-os-ob__subtitle">{subtitleText}</p>
 
-        {/* Unified CSS Gradient Wave Progress Vessel — retires cleanly when ready-state AI app picker appears */}
+        {/* Unified WebGL Liquid Wave Progress Vessel — retires cleanly when ready-state AI app picker appears */}
         <div
           className="hi0-os-ob__mount"
           data-shown={confirmed}
@@ -986,9 +1318,10 @@ export function Hi0Onboarding({
             {!showConnectChecklist ? (
               <div className="hi0-os-ob__card">
                 {confirmed ? (
-                  <WaveProgressSurface
+                  <WaveBackgroundCanvas
                     targetProgress={waveTarget}
                     energyMode={isReady ? 'done' : isNeedEngine || isError ? 'paused' : 'running'}
+                    isDark={isDark}
                     reducedMotion={reducedMotion}
                   />
                 ) : null}
