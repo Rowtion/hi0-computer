@@ -955,7 +955,10 @@ export function Hi0BrowserWindow({
           {tabs.map((tab, idx) => {
             const isActive = tab.id === activeTab?.id;
             const tabDisplay = splitDisplayUrl(tab.url);
-            const tabLabel = tab.title || tabDisplay.host || t('browser.newTab');
+            const tabLabel =
+              tabDisplay.kind === 'new-tab'
+                ? t('browser.newTab')
+                : tab.title || tabDisplay.host || t('browser.newTab');
             return (
               <div
                 key={tab.id}

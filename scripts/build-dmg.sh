@@ -22,11 +22,10 @@ read_bundle_version() {
 
 BUNDLED_VERSION="$(read_bundle_version "$APP_DIR")"
 if [[ "${HI0_SKIP_APP_BUILD:-0}" != "1" ]]; then
-  if [[ ! -d "$APP_DIR/Contents/Resources/runtime" || "$BUNDLED_VERSION" != "$VERSION" ]]; then
-    echo "Building self-contained Hi0.app (bundled='${BUNDLED_VERSION:-missing}', target='$VERSION')..."
-    HI0_VERSION="$VERSION" HI0_BUNDLE_RUNTIME=1 bash "$ROOT_DIR/apps/mac-shell/build.sh"
-    BUNDLED_VERSION="$(read_bundle_version "$APP_DIR")"
-  fi
+  echo "Building workspace packages and self-contained Hi0.app (target='$VERSION')..."
+  pnpm --dir "$ROOT_DIR" build
+  HI0_VERSION="$VERSION" HI0_BUNDLE_RUNTIME=1 bash "$ROOT_DIR/apps/mac-shell/build.sh"
+  BUNDLED_VERSION="$(read_bundle_version "$APP_DIR")"
 fi
 
 if [[ ! -d "$APP_DIR" ]]; then

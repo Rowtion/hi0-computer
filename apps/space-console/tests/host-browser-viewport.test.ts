@@ -1151,10 +1151,18 @@ test('Hi0BrowserWindow renders minimalist search-only New Tab, loading bar, util
   };
 
   // 1. New Tab renders ONLY the centered large search box (no recent-sites grid or placeholder card)
+  //    and always masks raw 127.0.0.1:<port>/new-tab tab titles to the localized New Tab label
   const newTabHtml = renderToStaticMarkup(
     React.createElement(Hi0BrowserWindow, {
       ...baseProps,
-      tabs: [{ id: 't-new', appId: 'chromium', title: 'New Tab', url: 'http://127.0.0.1:49210/new-tab' }],
+      tabs: [
+        {
+          id: 't-new',
+          appId: 'chromium',
+          title: '127.0.0.1:49210/new-tab?locale=zh-Hans',
+          url: 'http://127.0.0.1:49210/new-tab?locale=zh-Hans',
+        },
+      ],
       activeTabId: 't-new',
     }),
   );
@@ -1162,6 +1170,7 @@ test('Hi0BrowserWindow renders minimalist search-only New Tab, loading bar, util
   assert.match(newTabHtml, /hi0-browser-newtab__input/);
   assert.match(newTabHtml, /hi0-browser-newtab__submit/);
   assert.doesNotMatch(newTabHtml, /hi0-browser-newtab__sites/);
+  assert.doesNotMatch(newTabHtml, /127\.0\.0\.1:49210/);
 
   // 2. Loading web page renders 2px progress bar, tab spinner, zoom pill, utility buttons & context menu
   const loadingPageHtml = renderToStaticMarkup(
