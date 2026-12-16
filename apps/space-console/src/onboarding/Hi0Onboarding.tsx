@@ -228,7 +228,11 @@ export function computeDefaultSelectedClientIds(
   clients: readonly HostMcpClientStatus[],
 ): BuiltinClientId[] {
   return selectOnboardingClients(clients)
-    .filter((c) => !c.connected && ONBOARDING_PRECHECK_CLIENT_IDS.has(c.id))
+    .filter(
+      (c) =>
+        !c.connected &&
+        (Boolean(c.needsUpgrade) || ONBOARDING_PRECHECK_CLIENT_IDS.has(c.id)),
+    )
     .map((c) => c.id);
 }
 
@@ -1468,74 +1472,102 @@ export function Hi0Onboarding({
               </div>
             ) : (
               <section
-                className="hi0-os-ob__connect-stage"
+                className="hi0-os-ob__connect-card"
                 aria-label={t('onboarding.os.connectTitle')}
               >
-                <div
-                  className="hi0-os-ob__orb-grid"
-                  data-dense={visibleConnectClients.length > 5 || undefined}
-                >
-                  {visibleConnectClients.map((client) => {
-                    const meta = BUILTIN_AGENT_META[client.id];
-                    const displayName = meta?.name ?? client.name;
-                    const isChecked = selectedClientIds.includes(client.id);
-                    return (
-                      <button
-                        key={client.id}
-                        type="button"
-                        role="checkbox"
-                        aria-checked={isChecked}
-                        disabled={connectingClients}
-                        className="hi0-os-ob__orb-tile"
-                        data-selected={isChecked || undefined}
-                        onClick={() => toggleClientSelection(client.id)}
-                      >
-                        <span
-                          className={`hi0-os-ob__orb ${meta?.avClass ?? 'hi0-ob-av-light'}`}
-                          aria-hidden="true"
-                        >
-                          {meta ? (
-                            <img
-                              src={meta.iconUrl}
-                              alt=""
-                              className={
-                                meta.invertIcon
-                                  ? 'hi0-os-ob__orb-icon hi0-os-ob__orb-icon--invert'
-                                  : 'hi0-os-ob__orb-icon'
-                              }
-                            />
-                          ) : null}
-                          <span className="hi0-os-ob__orb-check">
-                            <Check size={12} strokeWidth={3} />
-                          </span>
-                        </span>
-                        <span className="hi0-os-ob__orb-name">{displayName}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-                {hiddenConnectCount > 0 ? (
-                  <button
-                    type="button"
-                    className="hi0-os-ob__orb-more"
-                    onClick={() => setShowAllConnectClients(true)}
-                  >
-                    {t('onboarding.os.connectMore', { count: hiddenConnectCount })}
-                  </button>
-                ) : null}
-                {alreadyConnectedSummary ? (
-                  <div className="hi0-os-ob__connected-note">
-                    <Check size={13} strokeWidth={2.3} aria-hidden="true" />
-                    <span>
-                      {t('onboarding.os.connectConnectedSummary', {
-                        names: alreadyConnectedSummary,
+                <div className="hi0-os-ob__connect-head">
+                  <span className="hi0-os-ob__card-title">{t('onboarding.os.connectTitle')}</span>
+                  {pendingSelectedClients.length > 0 ? (
+                    <Badge size="sm" tone="info">
+                      {t('onboarding.os.connectSelectedCount', {
+                        count: pendingSelectedClients.length,
                       })}
-                    </span>
+                    </Badge>
+                  ) : null}
+                </div>
+                <div className="hi0-os-ob__connect-body">
+                  <div
+                    className="hi0-os-ob__orb-grid"
+                    data-dense={visibleConnectClients.length > 5 || undefined}
+                  >
+                    {visibleConnectClients.map((client) => {
+                      const meta = BUILTIN_AGENT_META[client.id];
+                      const displayName = meta?.name ?? client.name;
+                      const isChecked = selectedClientIds.includes(client.id);
+                      const statusTone = client.needsUpgrade
+                        ? 'warn'
+                        : isChecked
+                          ? 'selected'
+                          : 'idle';
+                      const statusLabel = client.needsUpgrade
+                        ? t('onboarding.os.connectStatusUpgrade')
+                        : isChecked
+                          ? t('onboarding.os.connectStatusSelected')
+                          : t('onboarding.os.connectStatusAvailable');
+                      return (
+                        <button
+                          key={client.id}
+                          type="button"
+                          role="checkbox"
+                          aria-checked={isChecked}
+                          disabled={connectingClients}
+                          className="hi0-os-ob__orb-tile"
+                          data-selected={isChecked || undefined}
+                          data-upgrade={client.needsUpgrade ? 'true' : undefined}
+                          onClick={() => toggleClientSelection(client.id)}
+                        >
+                          <span
+                            className={`hi0-os-ob__orb ${meta?.avClass ?? 'hi0-ob-av-light'}`}
+                            aria-hidden="true"
+                          >
+                            {meta ? (
+                              <img
+                                src={meta.iconUrl}
+                                alt=""
+                                className={
+                                  meta.invertIcon
+                                    ? 'hi0-os-ob__orb-icon hi0-os-ob__orb-icon--invert'
+                                    : 'hi0-os-ob__orb-icon'
+                                }
+                              />
+                            ) : null}
+                            <span className="hi0-os-ob__orb-check">
+                              <Check size={12} strokeWidth={3} />
+                            </span>
+                          </span>
+                          <span className="hi0-os-ob__orb-name">{displayName}</span>
+                          <span className="hi0-os-ob__orb-status" data-tone={statusTone}>
+                            {statusLabel}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
-                ) : null}
-                {connectError ? (
-                  <div className="hi0-os-ob__connect-err" role="alert">
-                    {connectError}
+                  {hiddenConnectCount > 0 ? (
+                    <button
+                      type="button"
+                      className="hi0-os-ob__orb-more"
+                      onClick={() => setShowAllConnectClients(true)}
+                    >
+                      {t('onboarding.os.connectMore', { count: hiddenConnectCount })}
+                    </button>
+                  ) : null}
+                  {connectError ? (
+                    <div className="hi0-os-ob__connect-err" role="alert">
+                      {connectError}
+                    </div>
+                  ) : null}
+                </div>
+                {alreadyConnectedSummary ? (
+                  <div className="hi0-os-ob__connect-footer">
+                    <div className="hi0-os-ob__connected-note">
+                      <Check size={13} strokeWidth={2.4} aria-hidden="true" />
+                      <span>
+                        {t('onboarding.os.connectConnectedSummary', {
+                          names: alreadyConnectedSummary,
+                        })}
+                      </span>
+                    </div>
                   </div>
                 ) : null}
               </section>

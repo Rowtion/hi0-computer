@@ -15,7 +15,7 @@ export const MCP_DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 
 export const MCP_SERVER_INFO = {
   name: 'hi0-computer',
-  version: '0.3.0',
+  version: '0.3.1',
 } as const;
 
 export interface McpFormattedToolCallResult {

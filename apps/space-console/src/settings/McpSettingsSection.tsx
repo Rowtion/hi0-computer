@@ -384,6 +384,7 @@ export function McpSettingsSection({
       return (ub?.actionCount ?? 0) - (ua?.actionCount ?? 0);
     });
     avail.sort((a, b) => {
+      if (Boolean(a.needsUpgrade) !== Boolean(b.needsUpgrade)) return a.needsUpgrade ? -1 : 1;
       if (a.detected !== b.detected) return a.detected ? -1 : 1;
       return 0;
     });
@@ -646,14 +647,25 @@ export function McpSettingsSection({
             <div className="hi0-ai-detail-hero__text">
               <div className="hi0-ai-detail-hero__title">{client?.name ?? meta.name}</div>
               <div className="hi0-ai-detail-hero__badges">
-                <Badge size="sm" tone={isConnected && isEnabled ? 'success' : 'neutral'}>
+                <Badge
+                  size="sm"
+                  tone={
+                    isConnected && isEnabled
+                      ? 'success'
+                      : client?.needsUpgrade
+                        ? 'warning'
+                        : 'neutral'
+                  }
+                >
                   {isConnected
                     ? !isEnabled
                       ? t('settings.mcp.statusDisabled')
                       : t('settings.mcp.status.connected')
-                    : client?.detected
-                      ? t('settings.mcp.status.notConnected')
-                      : t('settings.mcp.status.notInstalled')}
+                    : client?.needsUpgrade
+                      ? t('settings.mcp.status.needsUpgrade')
+                      : client?.detected
+                        ? t('settings.mcp.status.notConnected')
+                        : t('settings.mcp.status.notInstalled')}
                 </Badge>
               </div>
             </div>
@@ -677,7 +689,11 @@ export function McpSettingsSection({
                     onClick={() => void handleHostClientToggle(client)}
                   >
                     <PlugZap size={13} aria-hidden="true" />
-                    <span>{t('settings.mcp.oneClickConnect')}</span>
+                    <span>
+                      {client.needsUpgrade
+                        ? t('settings.mcp.updateConfigButton')
+                        : t('settings.mcp.oneClickConnect')}
+                    </span>
                   </Button>
                 )}
               </div>
@@ -812,10 +828,15 @@ export function McpSettingsSection({
                 >
                   <AgentOrb clientId={client.id} />
                   <span className="hi0-ai-tile__name">{client.name}</span>
-                  <span className="hi0-ai-tile__meta">
-                    {client.detected
-                      ? t('settings.mcp.status.notConnected')
-                      : t('settings.mcp.status.notInstalled')}
+                  <span
+                    className="hi0-ai-tile__meta"
+                    data-warn={client.needsUpgrade ? 'true' : undefined}
+                  >
+                    {client.needsUpgrade
+                      ? t('settings.mcp.status.needsUpgrade')
+                      : client.detected
+                        ? t('settings.mcp.status.notConnected')
+                        : t('settings.mcp.status.notInstalled')}
                   </span>
                 </button>
               ))}

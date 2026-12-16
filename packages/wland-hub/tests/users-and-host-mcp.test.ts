@@ -567,3 +567,144 @@ test('P1-4: TOML quoted segment removal, Codex HTTP->stdio install upgrade, dual
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('HostMcpRegistry detects stale legacy port 17700 as needsUpgrade (never connected) and auto-migrates loopback clients to 1108 while preserving remote URLs', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-host-mcp-port-migrate-'));
+  try {
+    mkdirSync(join(tmp, '.gemini', 'config'), { recursive: true });
+    writeFileSync(
+      join(tmp, '.gemini', 'config', 'mcp_config.json'),
+      JSON.stringify(
+        {
+          mcpServers: {
+            other: { command: 'other-bin' },
+            hi0: {
+              command: '/Applications/Hi0.app/Contents/Resources/runtime/node',
+              args: ['/Applications/Hi0.app/Contents/Resources/runtime/packages/mcp-server/dist/stdio.js'],
+              env: {
+                HI0_HUB_URL: 'http://127.0.0.1:17700',
+                HI0_USER: 'antigravity',
+                HI0_TOKEN: 'hi0_u_keep_agy',
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    mkdirSync(join(tmp, '.codex'), { recursive: true });
+    writeFileSync(
+      join(tmp, '.codex', 'config.toml'),
+      [
+        '# user comment preserved',
+        '[mcp_servers.other]',
+        'command = "other"',
+        '',
+        '[mcp_servers.hi0]',
+        'command = "/Applications/Hi0.app/Contents/Resources/runtime/node"',
+        'args = ["/Applications/Hi0.app/Contents/Resources/runtime/packages/mcp-server/dist/stdio.js"]',
+        'startup_timeout_sec = 30',
+        'tool_timeout_sec = 300',
+        '',
+        '[mcp_servers.hi0.env]',
+        'HI0_HUB_URL = "http://127.0.0.1:17700"',
+        'HI0_USER = "codex"',
+        'HI0_TOKEN = "hi0_u_keep_codex"',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    writeFileSync(
+      join(tmp, '.claude.json'),
+      JSON.stringify(
+        {
+          mcpServers: {
+            hi0: {
+              type: 'http',
+              url: 'http://127.0.0.1:17700/mcp?user=claude-code',
+              headers: { Authorization: 'Bearer hi0_u_keep_cc' },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    mkdirSync(join(tmp, '.cursor'), { recursive: true });
+    writeFileSync(
+      join(tmp, '.cursor', 'mcp.json'),
+      JSON.stringify(
+        {
+          mcpServers: {
+            hi0: {
+              url: 'https://remote-hi0.example.com/mcp?user=cursor',
+              headers: { Authorization: 'Bearer hi0_u_remote' },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    const reg = new HostMcpRegistry({
+      homeDir: tmp,
+      hubUrl: 'http://127.0.0.1:1108',
+      stdioCommand: '/Applications/Hi0.app/Contents/Resources/runtime/node',
+      stdioScriptPath: '/Applications/Hi0.app/Contents/Resources/runtime/packages/mcp-server/dist/stdio.js',
+      pathExists: (p) => p.startsWith(tmp) && existsSync(p),
+    });
+
+    // Before migration: stale 17700 configs MUST NOT falsely report connected: true
+    for (const id of ['antigravity', 'codex', 'claude-code'] as const) {
+      const c = reg.getClient(id)!;
+      assert.equal(c.connected, false, `${id} pointing to legacy port 17700 must not report connected`);
+      assert.equal(c.needsUpgrade, true, `${id} pointing to legacy port 17700 must report needsUpgrade`);
+      assert.ok(c.configuredHubUrl?.includes('17700'));
+    }
+
+    // Remote custom URL also reports needsUpgrade against local 1108, and MUST NOT be overwritten
+    const cursorBefore = reg.getClient('cursor')!;
+    assert.equal(cursorBefore.connected, false);
+    assert.equal(cursorBefore.needsUpgrade, true);
+
+    const syncRes = reg.syncStaleClientConfigs();
+    assert.deepEqual(syncRes.failed, []);
+    assert.deepEqual(syncRes.migrated, ['antigravity', 'codex', 'claude-code']);
+
+    // After migration: all 3 loopback clients are connected on 1108 with tokens & unrelated servers preserved
+    for (const id of ['antigravity', 'codex', 'claude-code'] as const) {
+      const c = reg.getClient(id)!;
+      assert.equal(c.connected, true, `${id} should be connected after migration`);
+      assert.equal(c.needsUpgrade, undefined, `${id} should clear needsUpgrade after migration`);
+    }
+
+    const agyAfter = JSON.parse(readFileSync(join(tmp, '.gemini', 'config', 'mcp_config.json'), 'utf8'));
+    assert.equal(agyAfter.mcpServers.hi0.env.HI0_HUB_URL, 'http://127.0.0.1:1108');
+    assert.equal(agyAfter.mcpServers.hi0.env.HI0_TOKEN, 'hi0_u_keep_agy');
+    assert.ok(agyAfter.mcpServers.other);
+
+    const codexAfter = readFileSync(join(tmp, '.codex', 'config.toml'), 'utf8');
+    assert.ok(codexAfter.includes('# user comment preserved'));
+    assert.ok(codexAfter.includes('[mcp_servers.other]'));
+    assert.ok(codexAfter.includes('HI0_HUB_URL = "http://127.0.0.1:1108"'));
+    assert.ok(codexAfter.includes('HI0_TOKEN = "hi0_u_keep_codex"'));
+
+    const ccAfter = JSON.parse(readFileSync(join(tmp, '.claude.json'), 'utf8'));
+    assert.equal(ccAfter.mcpServers.hi0.url, 'http://127.0.0.1:1108/mcp?user=claude-code');
+    assert.equal(ccAfter.mcpServers.hi0.headers.Authorization, 'Bearer hi0_u_keep_cc');
+
+    // Remote custom URL stayed untouched
+    const cursorAfter = JSON.parse(readFileSync(join(tmp, '.cursor', 'mcp.json'), 'utf8'));
+    assert.equal(cursorAfter.mcpServers.hi0.url, 'https://remote-hi0.example.com/mcp?user=cursor');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

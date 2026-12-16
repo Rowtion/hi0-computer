@@ -123,6 +123,26 @@ async function main() {
     `[hi0-hub] listening on ${hub.url}${cloudLocal ? ' (cloud-local)' : ''}`,
   );
 
+  // Silently migrate any already-connected local MCP client configs still pointing at a legacy
+  // Hub port (e.g. 17700 -> 1108) or legacy transport so upgrades stay zero-friction.
+  if (!cloudLocal && process.env.HI0_DISABLE_MCP_AUTOSYNC !== '1' && port === DEFAULT_HI0_HUB_PORT) {
+    try {
+      const syncRes = hub.syncStaleMcpClients();
+      if (syncRes.migrated.length > 0) {
+        console.log(
+          `[hi0-hub] auto-migrated MCP client configs to ${hub.url}: ${syncRes.migrated.join(', ')}`,
+        );
+      }
+      if (syncRes.failed.length > 0) {
+        console.warn(
+          `[hi0-hub] MCP client auto-migration warnings: ${syncRes.failed.map((f) => `${f.id}(${f.error})`).join(', ')}`,
+        );
+      }
+    } catch (err) {
+      console.warn('[hi0-hub] MCP client auto-migration skipped:', (err as Error).message);
+    }
+  }
+
   // Only auto-start runtime bootstrap when this workspace has already completed first-run setup.
   // On a brand-new install, keep bootstrap in 'idle' so no ~520MB download begins until the user
   // explicitly confirms inside the full-screen Hi0 Computer onboarding screen.

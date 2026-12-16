@@ -1149,7 +1149,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
   function syncOsUsersWithHostMcpClients(): ReturnType<HostMcpRegistry['listClients']> {
     const clients = getHostMcpRegistry().listClients();
     for (const c of clients) {
-      if (c.connected) {
+      if (c.connected || c.needsUpgrade) {
         if (!osUsers.get(c.userId)) {
           osUsers.resolveOrCreate(c.userId, 'mcp-host');
         }
@@ -1161,6 +1161,29 @@ export async function createHubServer(options: HubServerOptions = {}) {
       }
     }
     return clients;
+  }
+
+  function syncStaleMcpClients(): {
+    migrated: HostMcpClientId[];
+    failed: Array<{ id: HostMcpClientId; error: string }>;
+  } {
+    const registry = getHostMcpRegistry();
+    const res = registry.syncStaleClientConfigs({
+      getOrCreateToken: (id) => osUsers.resolveOrCreate(id, 'mcp-host').token,
+    });
+    for (const clientId of res.migrated) {
+      try {
+        installHi0Skill({
+          sourceDir: resolveBundledSkillSourceDir(),
+          homeDir: options.hostHomeDir ?? osHomedir(),
+          includeClaude: clientId === 'claude-code',
+          includeCodex: clientId === 'codex',
+        });
+      } catch {
+        // Non-fatal if skill directory is temporarily unwritable
+      }
+    }
+    return res;
   }
 
   function buildUninstallerDeps(): UninstallerDeps {
@@ -2213,7 +2236,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       sendJson(res, 200, {
         ok: true,
         authRequired: true,
-        appVersion: process.env.HI0_APP_VERSION || '0.3.0',
+        appVersion: process.env.HI0_APP_VERSION || '0.3.1',
       });
       return;
     }
@@ -2247,7 +2270,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       sendJson(res, 200, {
         ok: true,
         authRequired: true,
-        appVersion: process.env.HI0_APP_VERSION || '0.3.0',
+        appVersion: process.env.HI0_APP_VERSION || '0.3.1',
         spaceInitialized: Boolean(currentSpaceState.initialized),
         hostPlatform,
         hostArch: process.arch,
@@ -3772,6 +3795,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     arbiter,
     requestHumanHandoff,
     runMcpTool,
+    syncStaleMcpClients,
     async close() {
       osUsers.close();
       await hostBrowserRoutes.close();

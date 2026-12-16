@@ -69,6 +69,11 @@ import {
 import { classifyWorkspaceFile, isImageFile } from './lib/file-types';
 import type { ThemePreference } from './onboarding/Hi0Onboarding';
 import {
+  resolveInitialOnboardingGate,
+  resolveOnboardingFromServer,
+  type OnboardingGateState,
+} from './onboarding/onboarding-gate';
+import {
   BUILTIN_AGENT_META,
   isBuiltinClientId,
 } from './onboarding/ai-agents';
@@ -297,57 +302,94 @@ export function App() {
     updateInfo?.ok && updateInfo.updateAvailable && updateInfo.latestVersion,
   );
 
-  const [osOnboardingOpen, setOsOnboardingOpen] = useState<boolean>(() => {
+  const [onboardingGate, setOnboardingGate] = useState<OnboardingGateState>(() => {
     try {
-      const params = new URLSearchParams(window.location.search);
-      if (params.get('embed') === '1') {
-        return false;
-      }
-      if (params.get('onboarding') === '1') return true;
-      if (params.get('onboarding') === '0') return false;
-      return localStorage.getItem('hi0.onboarding.v1.done') !== 'true';
+      return resolveInitialOnboardingGate({
+        search: window.location.search,
+        doneFlag: localStorage.getItem('hi0.onboarding.v1.done'),
+      });
     } catch {
-      return false;
+      return 'done';
     }
   });
-  const onboardingAutoSkipCheckedRef = useRef(false);
+  const setOsOnboardingOpen = useCallback((open: boolean) => {
+    setOnboardingGate(open ? 'open' : 'done');
+  }, []);
+  const osOnboardingOpen = onboardingGate === 'open';
+  const onboardingChecking = onboardingGate === 'checking';
 
-  // If opened from an external browser or IDE side-pane (fresh localStorage) while Hi0 Computer
-  // is already initialized and running, skip onboarding automatically instead of re-prompting.
+  // Resolve port-independent onboarding completion against Hub `/api/space` + `/api/status`
+  // before ever rendering first-run onboarding, so upgrades across Hub ports (e.g. 17700 -> 1108)
+  // or fresh browser visits never flash or trap already-configured users in onboarding.
   useEffect(() => {
-    if (embedMode || !osOnboardingOpen || onboardingAutoSkipCheckedRef.current) return;
-    onboardingAutoSkipCheckedRef.current = true;
-    try {
-      const params = new URLSearchParams(window.location.search);
-      if (params.get('onboarding') === '1') return;
-    } catch {
-      // Ignore URL errors
-    }
+    if (embedMode || onboardingGate !== 'checking') return;
     let cancelled = false;
-    void Promise.all([
-      hubFetch('/api/space').then((r) =>
-        r.ok ? (r.json() as Promise<{ ok?: boolean; initialized?: boolean }>) : null,
-      ),
-      hubFetch('/api/status').then((r) =>
-        r.ok ? (r.json() as Promise<{ ok?: boolean; vm?: { waylandReady?: boolean } }>) : null,
-      ),
-    ])
-      .then(([space, status]) => {
+    let retryTimer: number | null = null;
+    let attempts = 0;
+
+    const probe = async () => {
+      attempts += 1;
+      try {
+        const [space, status] = await Promise.all([
+          hubFetch('/api/space').then((r) =>
+            r.ok ? (r.json() as Promise<{ ok?: boolean; initialized?: boolean }>) : null,
+          ),
+          hubFetch('/api/status').then((r) =>
+            r.ok
+              ? (r.json() as Promise<{
+                  ok?: boolean;
+                  vm?: { waylandReady?: boolean; vmRunning?: boolean };
+                  bootstrap?: { phase?: string; ready?: boolean; imagePresent?: boolean | null };
+                }>)
+              : null,
+          ),
+        ]);
         if (cancelled) return;
-        if (space?.ok && space.initialized && status?.ok && status.vm?.waylandReady) {
+        const decision = resolveOnboardingFromServer({ space, status });
+        if (decision === 'skip') {
           try {
             localStorage.setItem('hi0.onboarding.v1.done', 'true');
           } catch {
             // Ignore storage errors
           }
-          setOsOnboardingOpen(false);
+          setOnboardingGate('done');
+          return;
         }
-      })
-      .catch(() => null);
+        if (decision === 'open') {
+          setOnboardingGate('open');
+          return;
+        }
+        if (attempts < 12) {
+          retryTimer = window.setTimeout(() => void probe(), 180);
+        } else {
+          // If Hub already has an initialized space and bootstrap is still checking/idle, don't trap in onboarding
+          if (space?.ok && space.initialized) {
+            try {
+              localStorage.setItem('hi0.onboarding.v1.done', 'true');
+            } catch {
+              // Ignore storage errors
+            }
+            setOnboardingGate('done');
+          } else {
+            setOnboardingGate('open');
+          }
+        }
+      } catch {
+        if (cancelled) return;
+        if (attempts < 12) {
+          retryTimer = window.setTimeout(() => void probe(), 250);
+        } else {
+          setOnboardingGate('done');
+        }
+      }
+    };
+
+    void probe();
     return () => {
       cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
     };
-  }, [embedMode, osOnboardingOpen]);
+  }, [embedMode, onboardingGate]);
 
   const [customWallpaperUrl, setCustomWallpaperUrl] = useState<string | null>(null);
   const [uploadingWallpaper, setUploadingWallpaper] = useState(false);
@@ -2173,6 +2215,7 @@ export function App() {
     if (
       embedMode ||
       setupModalOpen ||
+      onboardingChecking ||
       !mcpClientsLoaded ||
       connectedAgentCount > 0 ||
       activityEntries.length > 0 ||
@@ -2189,6 +2232,7 @@ export function App() {
   }, [
     embedMode,
     setupModalOpen,
+    onboardingChecking,
     mcpClientsLoaded,
     connectedAgentCount,
     activityEntries.length,

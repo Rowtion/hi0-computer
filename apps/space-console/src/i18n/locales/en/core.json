@@ -59,6 +59,10 @@
   "onboarding.os.ctaSkipConnect": "Skip for now",
   "onboarding.os.connectMore": "Show {{count}} more",
   "onboarding.os.connectConnectedSummary": "Connected: {{names}}",
+  "onboarding.os.connectStatusSelected": "Selected",
+  "onboarding.os.connectStatusAvailable": "Available",
+  "onboarding.os.connectStatusUpgrade": "Update needed",
+  "onboarding.os.connectSelectedCount": "{{count}} selected",
   "onboarding.os.ctaConnecting": "Connecting…",
   "onboarding.os.connectError": "Couldn’t connect: {{names}}. Retry or uncheck to continue."
 }

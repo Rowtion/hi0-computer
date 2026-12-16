@@ -362,15 +362,15 @@ test('Hub 1-click MCP install registers OsUser + installs skill, and GET /api/mc
   mkdirSync(join(home, '.cursor'), { recursive: true });
   mkdirSync(join(home, '.codex'), { recursive: true });
 
-  // Pre-configure codex via CLI before Hub starts (simulates `hi0 init`)
-  runInit({ clients: ['codex'], noSkill: true }, { homeDir: home, hubUrl: 'http://127.0.0.1:1108' });
-
   const hub = await createHubServer({
     port: 0,
     host: '127.0.0.1',
     baseDataDir,
     hostHomeDir: home,
   });
+
+  // Pre-configure codex via CLI pointing at this Hub (simulates `hi0 init`)
+  runInit({ clients: ['codex'], noSkill: true }, { homeDir: home, hubUrl: hub.url });
 
   try {
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };

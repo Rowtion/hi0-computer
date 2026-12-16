@@ -169,8 +169,47 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
     [],
   );
 
-  // Only detected & unconnected pre-check hosts are pre-checked
+  // Only detected & unconnected pre-check hosts (or any client needing upgrade) are pre-checked
   assert.deepEqual(computeDefaultSelectedClientIds(sample), ['antigravity', 'codex']);
+  assert.deepEqual(
+    computeDefaultSelectedClientIds(
+      filterTier1Clients([
+        { ...makeClient('claude-code', true, false), needsUpgrade: true },
+        makeClient('cursor', true, false),
+      ]),
+    ),
+    ['claude-code'],
+  );
+
+  // Port-independent onboarding gate skips onboarding cleanly on upgrades across Hub ports
+  const { resolveInitialOnboardingGate, resolveOnboardingFromServer } = await import(
+    '../src/onboarding/onboarding-gate'
+  );
+  assert.equal(resolveInitialOnboardingGate({ search: '', doneFlag: null }), 'checking');
+  assert.equal(resolveInitialOnboardingGate({ search: '', doneFlag: 'true' }), 'done');
+  assert.equal(resolveInitialOnboardingGate({ search: '?onboarding=1', doneFlag: 'true' }), 'open');
+  assert.equal(resolveInitialOnboardingGate({ search: '?embed=1', doneFlag: null }), 'done');
+  assert.equal(
+    resolveOnboardingFromServer({
+      space: { ok: true, initialized: true },
+      status: { ok: true, vm: { waylandReady: false, vmRunning: false }, bootstrap: { phase: 'starting_vm', imagePresent: true } },
+    }),
+    'skip',
+  );
+  assert.equal(
+    resolveOnboardingFromServer({
+      space: { ok: true, initialized: false },
+      status: { ok: true, vm: { waylandReady: false }, bootstrap: { phase: 'idle' } },
+    }),
+    'open',
+  );
+  assert.equal(
+    resolveOnboardingFromServer({
+      space: { ok: true, initialized: true },
+      status: { ok: true, vm: { waylandReady: false }, bootstrap: { phase: 'checking' } },
+    }),
+    'retry',
+  );
 
   // Onboarding CSS preserves Switch-2 circular orb toggles with >= 44px hit targets, :focus-visible ring,
   // top-safe flex centering (no top clipping), and zero blur / inner scrollbars

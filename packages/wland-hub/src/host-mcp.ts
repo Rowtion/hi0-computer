@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { DEFAULT_HI0_HUB_PORT } from '@hi0/protocol';
 import { getAppSupportDir } from './platform.js';
 
 export const HOST_MCP_CLIENT_IDS = [
@@ -20,8 +21,10 @@ export interface HostMcpClientStatus {
   transport: 'http' | 'stdio';
   detected: boolean;
   connected: boolean;
-  /** True when a legacy config (e.g. HTTP Codex `url = ...`) exists and needs upgrade to current transport. */
+  /** True when an existing config entry points to a legacy transport or mismatched Hub port/URL and needs update. */
   needsUpgrade?: boolean;
+  /** Existing Hub URL recorded in the client config when it differs from the running Hub. */
+  configuredHubUrl?: string;
   serverName: string;
   configPath: string;
   endpoint: string;
@@ -136,39 +139,130 @@ export function removeTomlMcpServer(content: string, serverNames: readonly strin
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + (out.length > 0 ? '\n' : '');
 }
 
+function parseTomlStringValue(rawValue: string): string | undefined {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return undefined;
+  const quote = trimmed[0];
+  if (quote === '"') {
+    let out = '';
+    let escape = false;
+    for (let i = 1; i < trimmed.length; i += 1) {
+      const ch = trimmed[i];
+      if (escape) {
+        if (ch === 'n') out += '\n';
+        else if (ch === 'r') out += '\r';
+        else if (ch === 't') out += '\t';
+        else out += ch;
+        escape = false;
+        continue;
+      }
+      if (ch === '\\') {
+        escape = true;
+        continue;
+      }
+      if (ch === '"') {
+        return out;
+      }
+      out += ch;
+    }
+    return undefined;
+  }
+  if (quote === "'") {
+    const end = trimmed.indexOf("'", 1);
+    return end > 0 ? trimmed.slice(1, end) : undefined;
+  }
+  const commentIdx = trimmed.indexOf('#');
+  const bare = (commentIdx >= 0 ? trimmed.slice(0, commentIdx) : trimmed).trim();
+  return bare || undefined;
+}
+
+function extractBearerHeaderToken(rawHeader: string | undefined): string | undefined {
+  if (!rawHeader) return undefined;
+  const m = rawHeader.trim().match(/^Bearer\s+(.+)$/i);
+  const tok = m?.[1]?.trim();
+  return tok || undefined;
+}
+
 export function inspectTomlMcpServer(
   content: string,
   serverNames: readonly string[],
-): { present: boolean; hasCommand: boolean; hasUrl: boolean } {
+): {
+  present: boolean;
+  hasCommand: boolean;
+  hasUrl: boolean;
+  url?: string;
+  hubUrl?: string;
+  token?: string;
+} {
   const lines = content.split(/\r?\n/);
   const headerRe = /^\s*\[([^\]]+)\]\s*(?:#.*)?$/;
   const targets = new Set(serverNames.map((n) => n.toLowerCase()));
   let present = false;
   let hasCommand = false;
   let hasUrl = false;
-  let inTargetMainTable = false;
+  let url: string | undefined;
+  let hubUrl: string | undefined;
+  let token: string | undefined;
+  let section: 'none' | 'main' | 'env' | 'headers' = 'none';
 
   for (const line of lines) {
     const headerMatch = line.match(headerRe);
     if (headerMatch) {
       const segs = parseTomlTableHeaderSegments(headerMatch[1]).map((s) => s.toLowerCase());
-      inTargetMainTable = segs.length === 2 && segs[0] === 'mcp_servers' && targets.has(segs[1]);
-      if (inTargetMainTable) {
+      if (segs.length === 2 && segs[0] === 'mcp_servers' && targets.has(segs[1])) {
         present = true;
+        section = 'main';
+      } else if (
+        segs.length === 3 &&
+        segs[0] === 'mcp_servers' &&
+        targets.has(segs[1]) &&
+        segs[2] === 'env'
+      ) {
+        section = 'env';
+      } else if (
+        segs.length === 3 &&
+        segs[0] === 'mcp_servers' &&
+        targets.has(segs[1]) &&
+        segs[2] === 'http_headers'
+      ) {
+        section = 'headers';
+      } else {
+        section = 'none';
       }
       continue;
     }
-    if (!inTargetMainTable) continue;
-    const stripped = line.replace(/#.*$/, '').trim();
-    if (!stripped) continue;
-    const kv = stripped.match(/^([a-zA-Z0-9_-]+)\s*=/);
-    if (!kv) continue;
-    const key = kv[1].toLowerCase();
-    if (key === 'command') hasCommand = true;
-    else if (key === 'url') hasUrl = true;
+    if (section === 'none') continue;
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const rawKey = trimmed.slice(0, eqIdx).trim().replace(/^['"]|['"]$/g, '');
+    const keyLower = rawKey.toLowerCase();
+    const val = parseTomlStringValue(trimmed.slice(eqIdx + 1));
+    if (section === 'main') {
+      if (keyLower === 'command') hasCommand = true;
+      else if (keyLower === 'url') {
+        hasUrl = true;
+        if (val) url = val;
+      }
+    } else if (section === 'env') {
+      if (keyLower === 'hi0_hub_url' && val) hubUrl = val;
+      else if (keyLower === 'hi0_token' && val) token = val;
+    } else if (section === 'headers') {
+      if (keyLower === 'authorization' && val) {
+        token = token ?? extractBearerHeaderToken(val);
+      }
+    }
   }
 
-  return { present, hasCommand, hasUrl };
+  return {
+    present,
+    hasCommand,
+    hasUrl,
+    ...(url ? { url } : {}),
+    ...(hubUrl ? { hubUrl } : {}),
+    ...(token ? { token } : {}),
+  };
 }
 
 export function hasTomlMcpServer(content: string, serverNames: readonly string[]): boolean {
@@ -298,18 +392,93 @@ function getNestedRecord(
   return cur as Record<string, unknown>;
 }
 
-function hasJsonMcpServerAt(filePath: string, keyPaths: readonly (readonly string[])[]): boolean {
+interface InspectedJsonMcpServer {
+  present: boolean;
+  hasCommand: boolean;
+  hasUrl: boolean;
+  url?: string;
+  hubUrl?: string;
+  token?: string;
+}
+
+function inspectJsonMcpServerAt(
+  filePath: string,
+  keyPaths: readonly (readonly string[])[],
+): InspectedJsonMcpServer {
   try {
     const obj = readJsonObject(filePath);
     for (const keyPath of keyPaths) {
       const map = getNestedRecord(obj, keyPath);
-      if (map && LEGACY_SERVER_KEYS.some((k) => Boolean(map[k]))) {
-        return true;
+      if (!map) continue;
+      for (const k of LEGACY_SERVER_KEYS) {
+        const raw = map[k];
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        const entry = raw as Record<string, unknown>;
+        const hasCommand = typeof entry.command === 'string' && entry.command.trim().length > 0;
+        const url = typeof entry.url === 'string' && entry.url.trim() ? entry.url.trim() : undefined;
+        const hasUrl = Boolean(url);
+        const envObj =
+          entry.env && typeof entry.env === 'object' && !Array.isArray(entry.env)
+            ? (entry.env as Record<string, unknown>)
+            : null;
+        const hubUrl =
+          typeof envObj?.HI0_HUB_URL === 'string' && envObj.HI0_HUB_URL.trim()
+            ? envObj.HI0_HUB_URL.trim()
+            : undefined;
+        const envToken =
+          typeof envObj?.HI0_TOKEN === 'string' && envObj.HI0_TOKEN.trim()
+            ? envObj.HI0_TOKEN.trim()
+            : undefined;
+        const headersObj =
+          entry.headers && typeof entry.headers === 'object' && !Array.isArray(entry.headers)
+            ? (entry.headers as Record<string, unknown>)
+            : null;
+        const authHeader =
+          typeof headersObj?.Authorization === 'string'
+            ? headersObj.Authorization
+            : typeof headersObj?.authorization === 'string'
+              ? headersObj.authorization
+              : undefined;
+        const token = envToken ?? extractBearerHeaderToken(authHeader);
+        return {
+          present: true,
+          hasCommand,
+          hasUrl,
+          ...(url ? { url } : {}),
+          ...(hubUrl ? { hubUrl } : {}),
+          ...(token ? { token } : {}),
+        };
       }
     }
-    return false;
+    return { present: false, hasCommand: false, hasUrl: false };
   } catch {
-    return false;
+    return { present: false, hasCommand: false, hasUrl: false };
+  }
+}
+
+function parseNormalizedHubOrigin(
+  rawUrl: string | undefined,
+): { key: string; port: number; isLoopback: boolean } | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const rawHost = parsed.hostname.toLowerCase();
+    const isLoopback = rawHost === '127.0.0.1' || rawHost === 'localhost' || rawHost === '::1';
+    const canonicalHost = isLoopback ? '127.0.0.1' : rawHost;
+    const port = parsed.port
+      ? Number.parseInt(parsed.port, 10)
+      : parsed.protocol === 'https:'
+        ? 443
+        : 80;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return {
+      key: `${parsed.protocol}//${canonicalHost}:${port}`,
+      port,
+      isLoopback,
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -687,104 +856,172 @@ export class HostMcpRegistry {
     return false;
   }
 
-  private needsTransportUpgrade(id: HostMcpClientId): boolean {
+  private inspectClientEntry(id: HostMcpClientId): {
+    present: boolean;
+    connected: boolean;
+    needsUpgrade: boolean;
+    configuredHubUrl?: string;
+    token?: string;
+    isLoopbackUrl: boolean;
+  } {
     const def = this.defFor(id);
-    if (def.format !== 'toml' || def.transport !== 'stdio') return false;
-    const cfg = this.configPathFor(id);
-    if (!existsSync(cfg)) return false;
-    try {
-      const info = inspectTomlMcpServer(readFileSync(cfg, 'utf8'), LEGACY_SERVER_KEYS);
-      return info.present && info.hasUrl && !info.hasCommand;
-    } catch {
-      return false;
-    }
-  }
-
-  hasAnyInstalledEntry(id: HostMcpClientId): boolean {
-    const def = this.defFor(id);
+    const expectedOrigin = parseNormalizedHubOrigin(this.hubUrl);
     const paths = this.allConfigPathsFor(id);
+    let fallbackStale: {
+      configuredHubUrl?: string;
+      token?: string;
+      isLoopbackUrl: boolean;
+    } | null = null;
+
     for (const cfg of paths) {
       if (!existsSync(cfg)) continue;
+      let inspected: InspectedJsonMcpServer;
       if (def.format === 'toml') {
         try {
-          if (hasTomlMcpServer(readFileSync(cfg, 'utf8'), LEGACY_SERVER_KEYS)) return true;
+          inspected = inspectTomlMcpServer(readFileSync(cfg, 'utf8'), LEGACY_SERVER_KEYS);
         } catch {
-          // Ignore unreadable config
+          continue;
         }
       } else {
         const keyPaths: Array<readonly string[]> = [];
         if (def.jsonKeyPath) keyPaths.push(def.jsonKeyPath);
         if (def.altJsonKeyPaths) keyPaths.push(...def.altJsonKeyPaths);
-        if (hasJsonMcpServerAt(cfg, keyPaths)) return true;
+        inspected = inspectJsonMcpServerAt(cfg, keyPaths);
       }
-    }
-    return false;
-  }
+      if (!inspected.present) continue;
 
-  private isConnected(id: HostMcpClientId): boolean {
-    const def = this.defFor(id);
-    const paths = this.allConfigPathsFor(id);
-    for (const cfg of paths) {
-      if (!existsSync(cfg)) continue;
-      if (def.format === 'toml') {
-        try {
-          const info = inspectTomlMcpServer(readFileSync(cfg, 'utf8'), LEGACY_SERVER_KEYS);
-          if (!info.present) continue;
-          if (def.transport === 'stdio') {
-            if (info.hasCommand && !info.hasUrl) return true;
-            continue;
-          }
-          return true;
-        } catch {
-          continue;
+      if (def.transport === 'stdio') {
+        const transportOk = inspected.hasCommand && !inspected.hasUrl;
+        const rawConfigured = inspected.hubUrl ?? inspected.url;
+        const configuredOrigin = parseNormalizedHubOrigin(rawConfigured);
+        const urlMatches = inspected.hubUrl
+          ? Boolean(configuredOrigin && expectedOrigin && configuredOrigin.key === expectedOrigin.key)
+          : !inspected.hasUrl && (!expectedOrigin || expectedOrigin.port === DEFAULT_HI0_HUB_PORT);
+
+        if (transportOk && urlMatches) {
+          return {
+            present: true,
+            connected: true,
+            needsUpgrade: false,
+            ...(rawConfigured ? { configuredHubUrl: rawConfigured } : {}),
+            ...(inspected.token ? { token: inspected.token } : {}),
+            isLoopbackUrl: configuredOrigin ? configuredOrigin.isLoopback : true,
+          };
         }
+        if (!fallbackStale) {
+          fallbackStale = {
+            ...(rawConfigured ? { configuredHubUrl: rawConfigured } : {}),
+            ...(inspected.token ? { token: inspected.token } : {}),
+            isLoopbackUrl: configuredOrigin ? configuredOrigin.isLoopback : !rawConfigured,
+          };
+        }
+        continue;
       }
-      const keyPaths: Array<readonly string[]> = [];
-      if (def.jsonKeyPath) keyPaths.push(def.jsonKeyPath);
-      if (def.altJsonKeyPaths) keyPaths.push(...def.altJsonKeyPaths);
-      if (hasJsonMcpServerAt(cfg, keyPaths)) return true;
+
+      // HTTP transport: entry must specify a URL whose origin/port matches this Hub
+      const configuredOrigin = parseNormalizedHubOrigin(inspected.url);
+      const urlMatches = Boolean(
+        inspected.hasUrl && configuredOrigin && expectedOrigin && configuredOrigin.key === expectedOrigin.key,
+      );
+      if (urlMatches) {
+        return {
+          present: true,
+          connected: true,
+          needsUpgrade: false,
+          ...(inspected.url ? { configuredHubUrl: inspected.url } : {}),
+          ...(inspected.token ? { token: inspected.token } : {}),
+          isLoopbackUrl: configuredOrigin ? configuredOrigin.isLoopback : false,
+        };
+      }
+      if (!fallbackStale) {
+        fallbackStale = {
+          ...(inspected.url ? { configuredHubUrl: inspected.url } : {}),
+          ...(inspected.token ? { token: inspected.token } : {}),
+          isLoopbackUrl: configuredOrigin ? configuredOrigin.isLoopback : false,
+        };
+      }
     }
-    return false;
-  }
 
-  listClients(): HostMcpClientStatus[] {
-    return CLIENT_DEFS.map((d) => {
-      const ctx = this.buildCtx(d.id);
-      const needsUpgrade = this.needsTransportUpgrade(d.id);
+    if (fallbackStale) {
       return {
-        id: d.id,
-        name: d.name,
-        userId: d.id,
-        transport: d.transport,
-        detected: this.isDetected(d.id),
-        connected: this.isConnected(d.id),
-        ...(needsUpgrade ? { needsUpgrade: true } : {}),
-        serverName: SERVER_KEY,
-        configPath: this.configPathFor(d.id),
-        endpoint: ctx.endpoint,
-        manualCommand: d.buildManualCommand(ctx),
+        present: true,
+        connected: false,
+        needsUpgrade: true,
+        ...(fallbackStale.configuredHubUrl ? { configuredHubUrl: fallbackStale.configuredHubUrl } : {}),
+        ...(fallbackStale.token ? { token: fallbackStale.token } : {}),
+        isLoopbackUrl: fallbackStale.isLoopbackUrl,
       };
-    });
+    }
+
+    return {
+      present: false,
+      connected: false,
+      needsUpgrade: false,
+      isLoopbackUrl: false,
+    };
   }
 
-  getClient(id: string): HostMcpClientStatus | null {
-    if (!isHostMcpClientId(id)) return null;
-    const d = this.defFor(id);
-    const ctx = this.buildCtx(id);
-    const needsUpgrade = this.needsTransportUpgrade(d.id);
+  hasAnyInstalledEntry(id: HostMcpClientId): boolean {
+    return this.inspectClientEntry(id).present;
+  }
+
+  private buildClientStatus(d: HostMcpClientDef): HostMcpClientStatus {
+    const ctx = this.buildCtx(d.id);
+    const entry = this.inspectClientEntry(d.id);
     return {
       id: d.id,
       name: d.name,
       userId: d.id,
       transport: d.transport,
       detected: this.isDetected(d.id),
-      connected: this.isConnected(d.id),
-      ...(needsUpgrade ? { needsUpgrade: true } : {}),
+      connected: entry.connected,
+      ...(entry.needsUpgrade ? { needsUpgrade: true } : {}),
+      ...(entry.needsUpgrade && entry.configuredHubUrl
+        ? { configuredHubUrl: entry.configuredHubUrl }
+        : {}),
       serverName: SERVER_KEY,
       configPath: this.configPathFor(d.id),
       endpoint: ctx.endpoint,
       manualCommand: d.buildManualCommand(ctx),
     };
+  }
+
+  listClients(): HostMcpClientStatus[] {
+    return CLIENT_DEFS.map((d) => this.buildClientStatus(d));
+  }
+
+  getClient(id: string): HostMcpClientStatus | null {
+    if (!isHostMcpClientId(id)) return null;
+    return this.buildClientStatus(this.defFor(id));
+  }
+
+  /**
+   * Automatically upgrade any existing local-loopback `hi0` MCP client configs whose Hub port
+   * or transport is outdated (for example, migrating legacy `127.0.0.1:17700` entries to `1108`
+   * or legacy Codex HTTP entries to stdio), while never touching custom remote URLs or clients
+   * that the user has not previously connected.
+   */
+  syncStaleClientConfigs(options?: {
+    getOrCreateToken?: (id: HostMcpClientId) => string | undefined;
+  }): {
+    migrated: HostMcpClientId[];
+    failed: Array<{ id: HostMcpClientId; error: string }>;
+  } {
+    const migrated: HostMcpClientId[] = [];
+    const failed: Array<{ id: HostMcpClientId; error: string }> = [];
+    for (const id of HOST_MCP_CLIENT_IDS) {
+      const entry = this.inspectClientEntry(id);
+      if (!entry.needsUpgrade || !entry.isLoopbackUrl) continue;
+      try {
+        const token =
+          options?.getOrCreateToken?.(id) ?? this.getClientToken?.(id) ?? entry.token;
+        this.install(id, { token });
+        migrated.push(id);
+      } catch (err) {
+        failed.push({ id, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    return { migrated, failed };
   }
 
   install(

@@ -214,7 +214,7 @@ if (-not $SkipInstaller) {
     throw "Inno Setup 6 compiler (ISCC.exe) not found. Install Inno Setup 6 (e.g. 'winget install JRSoftware.InnoSetup' or 'choco install innosetup'), set HI0_ISCC_BIN, or pass -SkipInstaller."
   }
 
-  $FileVersion = '0.3.0.0'
+  $FileVersion = '0.3.1.0'
   if ($Version -match '^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?') {
     $rev = if ($Matches[4]) { $Matches[4] } else { '0' }
     $FileVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).$rev"

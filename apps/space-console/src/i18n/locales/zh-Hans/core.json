@@ -59,6 +59,10 @@
   "onboarding.os.ctaSkipConnect": "暂不接入，直接进入",
   "onboarding.os.connectMore": "显示其余 {{count}} 个应用",
   "onboarding.os.connectConnectedSummary": "已接入：{{names}}",
+  "onboarding.os.connectStatusSelected": "将接入",
+  "onboarding.os.connectStatusAvailable": "未接入",
+  "onboarding.os.connectStatusUpgrade": "需更新",
+  "onboarding.os.connectSelectedCount": "已选 {{count}} 项",
   "onboarding.os.ctaConnecting": "正在接入…",
   "onboarding.os.connectError": "以下应用接入失败：{{names}}。可重试或取消勾选直接进入。"
 }

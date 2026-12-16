@@ -25,6 +25,8 @@ export interface HostMcpClientStatus {
   transport: 'http' | 'stdio';
   detected: boolean;
   connected: boolean;
+  needsUpgrade?: boolean;
+  configuredHubUrl?: string;
   serverName: string;
   configPath: string;
   endpoint: string;
@@ -91,7 +93,7 @@ export function isBuiltinClientId(value: string | null | undefined): value is Bu
  * normalizing display names to the canonical Tier-1 labels.
  */
 export function filterTier1Clients(
-  rawClients: readonly { id: string }[],
+  rawClients: readonly ({ id: string } & Partial<Omit<HostMcpClientStatus, 'id'>>)[],
 ): HostMcpClientStatus[] {
   const byId = new Map<BuiltinClientId, HostMcpClientStatus>();
   for (const raw of rawClients) {

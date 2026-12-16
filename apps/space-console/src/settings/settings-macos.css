@@ -1707,6 +1707,11 @@
   font-weight: 560;
 }
 
+.hi0-ai-tile__meta[data-warn='true'] {
+  color: var(--hi0-warning);
+  font-weight: 560;
+}
+
 /* ── AI User Drill-Down Detail Subpage ── */
 .hi0-ai-detail-nav {
   display: flex;
