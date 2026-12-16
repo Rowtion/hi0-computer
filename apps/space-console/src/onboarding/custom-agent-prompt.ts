@@ -4,7 +4,7 @@ export function resolveMcpEndpoint(origin?: string): string {
   const fallbackOrigin =
     typeof window !== 'undefined' && window.location?.origin
       ? window.location.origin
-      : 'http://127.0.0.1:17700';
+      : 'http://127.0.0.1:1108';
   const baseOrigin = (origin || fallbackOrigin).replace(/\/+$/, '');
   return `${baseOrigin}/mcp`;
 }

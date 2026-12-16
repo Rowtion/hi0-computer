@@ -8,6 +8,7 @@ import { pipeline } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
+  DEFAULT_HI0_HUB_PORT,
   HubClientCommandSchema,
   type ControlState,
   type HubServerEvent,
@@ -533,7 +534,7 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 
 export async function createHubServer(options: HubServerOptions = {}) {
   const host = options.host ?? '127.0.0.1';
-  const port = options.port ?? 17700;
+  const port = options.port ?? DEFAULT_HI0_HUB_PORT;
   const envSessionToken = process.env.HI0_HUB_SESSION_TOKEN?.trim() ?? '';
   const sessionToken =
     options.sessionToken?.trim() && options.sessionToken.trim().length >= 32

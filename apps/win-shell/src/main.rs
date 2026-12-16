@@ -1180,7 +1180,7 @@ fn main() {
     let preferred_port: u16 = env::var("HI0_HUB_PORT")
         .ok()
         .and_then(|v| v.trim().parse::<u16>().ok())
-        .unwrap_or(17700);
+        .unwrap_or(1108);
 
     let (session_token, has_external_token) =
         resolve_hub_session_token(env::var("HI0_HUB_SESSION_TOKEN").ok().as_deref());
@@ -1991,8 +1991,8 @@ mod tests {
                 auth_required: false,
             })
         );
-        let stale_script = build_terminate_stale_hub_ps_script(17700);
-        assert!(stale_script.contains("17700"));
+        let stale_script = build_terminate_stale_hub_ps_script(1108);
+        assert!(stale_script.contains("1108"));
         assert!(stale_script.contains("wland-hub"));
     }
 
@@ -2013,10 +2013,10 @@ mod tests {
         assert_eq!(gen.len(), 64);
         assert!(!from_env);
 
-        let url = build_hub_auth_url("127.0.0.1", 17700, &tok1);
-        assert_eq!(url, format!("http://127.0.0.1:17700/?sessionToken={tok1}"));
+        let url = build_hub_auth_url("127.0.0.1", 1108, &tok1);
+        assert_eq!(url, format!("http://127.0.0.1:1108/?sessionToken={tok1}"));
         assert_eq!(
-            classify_main_frame_navigation(&url, 17700, true),
+            classify_main_frame_navigation(&url, 1108, true),
             MainFrameNavPolicy::Allow
         );
 
@@ -2109,44 +2109,44 @@ mod tests {
 
     #[test]
     fn enforces_webview2_ipc_origin_and_subframe_path_isolation() {
-        assert!(is_trusted_ipc_sender_uri("about:blank", 17700, false));
-        assert!(is_trusted_ipc_sender_uri("data:text/html;charset=utf-8,<html>", 17700, false));
-        assert!(!is_trusted_ipc_sender_uri("about:blank", 17700, true));
+        assert!(is_trusted_ipc_sender_uri("about:blank", 1108, false));
+        assert!(is_trusted_ipc_sender_uri("data:text/html;charset=utf-8,<html>", 1108, false));
+        assert!(!is_trusted_ipc_sender_uri("about:blank", 1108, true));
 
-        assert!(is_trusted_ipc_sender_uri("http://127.0.0.1:17700/", 17700, true));
-        assert!(is_trusted_ipc_sender_uri("http://localhost:17700/design-system?x=1", 17700, true));
-        assert!(is_trusted_ipc_sender_uri("http://hi0.localhost:17700/", 17700, true));
-        assert!(!is_trusted_ipc_sender_uri("http://hi0.localhost:17700/api/status", 17700, true));
-        assert!(!is_trusted_ipc_sender_uri("http://127.0.0.1:19999/", 17700, true));
-        assert!(!is_trusted_ipc_sender_uri("https://evil.example/", 17700, true));
+        assert!(is_trusted_ipc_sender_uri("http://127.0.0.1:1108/", 1108, true));
+        assert!(is_trusted_ipc_sender_uri("http://localhost:1108/design-system?x=1", 1108, true));
+        assert!(is_trusted_ipc_sender_uri("http://hi0.localhost:1108/", 1108, true));
+        assert!(!is_trusted_ipc_sender_uri("http://hi0.localhost:1108/api/status", 1108, true));
+        assert!(!is_trusted_ipc_sender_uri("http://127.0.0.1:19999/", 1108, true));
+        assert!(!is_trusted_ipc_sender_uri("https://evil.example/", 1108, true));
         assert!(!is_trusted_ipc_sender_uri(
-            "http://127.0.0.1:17700/api/mcp-app-proxy/frame/tok/index.html",
-            17700,
+            "http://127.0.0.1:1108/api/mcp-app-proxy/frame/tok/index.html",
+            1108,
             true
         ));
         assert!(!is_trusted_ipc_sender_uri(
-            "http://127.0.0.1:17700/api/space/preview/report.html",
-            17700,
+            "http://127.0.0.1:1108/api/space/preview/report.html",
+            1108,
             true
         ));
         assert!(!is_trusted_ipc_sender_uri(
-            "http://127.0.0.1:17700//api/mcp-app-proxy/frame/tok/index.html",
-            17700,
+            "http://127.0.0.1:1108//api/mcp-app-proxy/frame/tok/index.html",
+            1108,
             true
         ));
         assert!(!is_trusted_ipc_sender_uri(
-            "http://127.0.0.1:17700/%61pi/mcp-app-proxy/frame/tok/index.html",
-            17700,
+            "http://127.0.0.1:1108/%61pi/mcp-app-proxy/frame/tok/index.html",
+            1108,
             true
         ));
         assert!(!is_trusted_ipc_sender_uri(
-            "http://127.0.0.1:17700/%2f%41PI/status",
-            17700,
+            "http://127.0.0.1:1108/%2f%41PI/status",
+            1108,
             true
         ));
         assert!(!is_trusted_ipc_sender_uri(
-            "http://127.0.0.1:17700/api",
-            17700,
+            "http://127.0.0.1:1108/api",
+            1108,
             true
         ));
     }
@@ -2263,27 +2263,27 @@ mod tests {
     #[test]
     fn guards_new_window_requests_and_webview_crash_loops() {
         assert_eq!(
-            classify_new_window_request("https://docs.example.com/guide", 17700),
+            classify_new_window_request("https://docs.example.com/guide", 1108),
             NewWindowPolicy::OpenExternal
         );
         assert_eq!(
-            classify_new_window_request("http://127.0.0.1:17700/", 17700),
+            classify_new_window_request("http://127.0.0.1:1108/", 1108),
             NewWindowPolicy::OpenExternal
         );
         assert_eq!(
-            classify_new_window_request("http://127.0.0.1:17700/api/status", 17700),
+            classify_new_window_request("http://127.0.0.1:1108/api/status", 1108),
             NewWindowPolicy::Block
         );
         assert_eq!(
-            classify_new_window_request("http://hi0.localhost:17700/%61pi/status", 17700),
+            classify_new_window_request("http://hi0.localhost:1108/%61pi/status", 1108),
             NewWindowPolicy::Block
         );
         assert_eq!(
-            classify_new_window_request("javascript:alert(1)", 17700),
+            classify_new_window_request("javascript:alert(1)", 1108),
             NewWindowPolicy::Block
         );
         assert_eq!(
-            classify_new_window_request("file:///C:/Windows/win.ini", 17700),
+            classify_new_window_request("file:///C:/Windows/win.ini", 1108),
             NewWindowPolicy::Block
         );
 

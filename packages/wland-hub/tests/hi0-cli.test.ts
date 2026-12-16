@@ -61,7 +61,7 @@ test('runInit configures detected MCP clients, installs skill to .agents and .cl
     mkdirSync(join(home, '.claude'), { recursive: true });
 
     // Dry run must not write any files
-    const dry = runInit({ dryRun: true }, { homeDir: home, hubUrl: 'http://127.0.0.1:17700' });
+    const dry = runInit({ dryRun: true }, { homeDir: home, hubUrl: 'http://127.0.0.1:1108' });
     assert.equal(dry.ok, true);
     assert.equal(dry.dryRun, true);
     assert.ok(dry.clients.some((c) => c.id === 'codex' && c.status === 'dry_run'));
@@ -70,7 +70,7 @@ test('runInit configures detected MCP clients, installs skill to .agents and .cl
     assert.equal(existsSync(join(home, '.agents', 'skills', 'hi0-computer', 'SKILL.md')), false);
 
     // Real init writes MCP configs and copies skill to .agents, .claude, and .codex
-    const first = runInit({}, { homeDir: home, hubUrl: 'http://127.0.0.1:17700' });
+    const first = runInit({}, { homeDir: home, hubUrl: 'http://127.0.0.1:1108' });
     assert.equal(first.ok, true);
     assert.ok(first.clients.some((c) => c.id === 'codex' && c.status === 'configured'));
     assert.ok(first.clients.some((c) => c.id === 'claude-code' && c.status === 'configured'));
@@ -80,7 +80,7 @@ test('runInit configures detected MCP clients, installs skill to .agents and .cl
     const codexToml = readFileSync(join(home, '.codex', 'config.toml'), 'utf8');
     assert.ok(codexToml.includes('[mcp_servers.hi0]'));
     assert.ok(codexToml.includes('[mcp_servers.hi0.env]'));
-    assert.ok(codexToml.includes('HI0_HUB_URL = "http://127.0.0.1:17700"'));
+    assert.ok(codexToml.includes('HI0_HUB_URL = "http://127.0.0.1:1108"'));
     assert.ok(codexToml.includes('HI0_USER = "codex"'));
 
     assert.equal(existsSync(join(home, '.agents', 'skills', 'hi0-computer', 'SKILL.md')), true);
@@ -92,7 +92,7 @@ test('runInit configures detected MCP clients, installs skill to .agents and .cl
     assert.equal(existsSync(join(home, '.codex', 'skills', 'hi0-computer', 'SKILL.md')), true);
 
     // Second run reports already_connected instead of duplicating entries
-    const second = runInit({}, { homeDir: home, hubUrl: 'http://127.0.0.1:17700' });
+    const second = runInit({}, { homeDir: home, hubUrl: 'http://127.0.0.1:1108' });
     assert.equal(second.ok, true);
     assert.ok(second.clients.some((c) => c.id === 'codex' && c.status === 'already_connected'));
     assert.ok(second.clients.some((c) => c.id === 'claude-code' && c.status === 'already_connected'));
@@ -112,7 +112,7 @@ test('runInit supports --clients, --no-skill, --skill-only, and rejects unknown 
 
     const noSkill = runInit(
       { clients: ['cursor'], noSkill: true },
-      { homeDir: home, hubUrl: 'http://127.0.0.1:17700' },
+      { homeDir: home, hubUrl: 'http://127.0.0.1:1108' },
     );
     assert.equal(noSkill.ok, true);
     assert.equal(noSkill.skills.length, 0);
@@ -150,7 +150,7 @@ test('runDoctor reports pass when runtime, hub, clients, and skill are healthy',
   const home = makeTempHome();
   try {
     mkdirSync(join(home, '.codex'), { recursive: true });
-    runInit({ clients: ['codex'] }, { homeDir: home, hubUrl: 'http://127.0.0.1:17700' });
+    runInit({ clients: ['codex'] }, { homeDir: home, hubUrl: 'http://127.0.0.1:1108' });
 
     const mockExec = async (file: string, args: string[]): Promise<ExecResult> => {
       if (file === 'container' && args[0] === '--version') {
@@ -296,7 +296,7 @@ test('hi0 uninstall previews without --yes and executes cleanup when --yes is pa
   const home = makeTempHome();
   try {
     mkdirSync(join(home, '.codex'), { recursive: true });
-    runInit({ clients: ['codex'] }, { homeDir: home, hubUrl: 'http://127.0.0.1:17700' });
+    runInit({ clients: ['codex'] }, { homeDir: home, hubUrl: 'http://127.0.0.1:1108' });
 
     const baseDataDir = join(home, 'Library', 'Application Support', 'Hi0');
     mkdirSync(baseDataDir, { recursive: true });
@@ -363,7 +363,7 @@ test('Hub 1-click MCP install registers OsUser + installs skill, and GET /api/mc
   mkdirSync(join(home, '.codex'), { recursive: true });
 
   // Pre-configure codex via CLI before Hub starts (simulates `hi0 init`)
-  runInit({ clients: ['codex'], noSkill: true }, { homeDir: home, hubUrl: 'http://127.0.0.1:17700' });
+  runInit({ clients: ['codex'], noSkill: true }, { homeDir: home, hubUrl: 'http://127.0.0.1:1108' });
 
   const hub = await createHubServer({
     port: 0,

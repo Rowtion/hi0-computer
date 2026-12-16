@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
+import { DEFAULT_HI0_HUB_URL } from '@hi0/protocol';
 import {
   buildMcpAppResourceDescriptors,
   buildMcpServerInstructions,
@@ -182,7 +183,7 @@ function isOutOfBandStdioRequest(msg: JsonRpcRequest): boolean {
   return false;
 }
 
-export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? 'http://127.0.0.1:17700'): void {
+export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_HI0_HUB_URL): void {
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   let writeChain = Promise.resolve();
   const explicitUser = (process.env.HI0_USER ?? '').trim().slice(0, 64);

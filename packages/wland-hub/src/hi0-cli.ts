@@ -14,6 +14,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { DEFAULT_HI0_HUB_PORT, DEFAULT_HI0_HUB_URL } from '@hi0/protocol';
 import {
   HOST_MCP_CLIENT_IDS,
   HostMcpRegistry,
@@ -118,7 +119,7 @@ export interface Hi0CliDeps {
   spawnDetachedCleanupFn?: UninstallerDeps['spawnDetachedCleanupFn'];
 }
 
-const DEFAULT_HUB_URL = 'http://127.0.0.1:17700';
+const DEFAULT_HUB_URL = DEFAULT_HI0_HUB_URL;
 
 function defaultExecFn(file: string, args: string[], timeoutMs = 5_000): Promise<ExecResult> {
   return execFileAsync(file, args, { timeout: timeoutMs, windowsHide: true })
@@ -430,7 +431,7 @@ async function checkHubStatus(
         label: 'Hi0 Computer Hub',
         status: 'fail',
         detail: `HTTP ${res.status} from ${hubUrl}/api/status`,
-        advice: 'Check whether another process is occupying port 17700, or restart Hi0 Computer.',
+        advice: `Check whether another process is occupying port ${DEFAULT_HI0_HUB_PORT}, or restart Hi0 Computer.`,
       };
     }
     const data = (await res.json()) as {

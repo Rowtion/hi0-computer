@@ -326,7 +326,7 @@ test('HostBrowserManager enables Runtime/Network, auto-handles JS dialogs, and e
       const handled = await controller.handleHttp(
         { method } as http.IncomingMessage,
         res,
-        new URL(`http://127.0.0.1:17700${path}`),
+        new URL(`http://127.0.0.1:1108${path}`),
       );
       assert.equal(handled, true);
       return { status, body: JSON.parse(raw) as Record<string, unknown> };

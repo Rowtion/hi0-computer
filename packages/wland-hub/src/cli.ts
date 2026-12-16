@@ -2,6 +2,7 @@
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DEFAULT_HI0_HUB_PORT } from '@hi0/protocol';
 import { CftInstaller, isCftAutoInstallDisabled } from './cft-installer.js';
 import { createHubServer } from './server.js';
 import { findAvailableLocalPort } from './port-utils.js';
@@ -14,7 +15,9 @@ const defaultStaticDir = resolve(here, '../../../apps/space-console/dist');
 
 async function main() {
   const cloudLocal = process.env.HI0_CLOUD_LOCAL === '1';
-  const preferredHubPort = Number(process.env.HI0_HUB_PORT ?? (cloudLocal ? 8080 : 17700));
+  const preferredHubPort = Number(
+    process.env.HI0_HUB_PORT ?? (cloudLocal ? 8080 : DEFAULT_HI0_HUB_PORT),
+  );
   const strictHubPort = cloudLocal || process.env.HI0_HUB_PORT_STRICT === '1';
   const port = strictHubPort
     ? preferredHubPort

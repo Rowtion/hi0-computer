@@ -11,6 +11,7 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { DEFAULT_HI0_HUB_URL } from '@hi0/protocol';
 import { EXPECTED_BUNDLE_IDENTIFIER } from './app-updater.js';
 import { HostMcpRegistry, type HostMcpClientId } from './host-mcp.js';
 import {
@@ -600,7 +601,7 @@ export async function inspectUninstallPlan(deps: UninstallerDeps = {}): Promise<
     deps.baseDataDir ??
     env.HI0_DATA_DIR ??
     getDefaultBaseDataDir({ platform, homeDir });
-  const hubUrl = (deps.hubUrl ?? env.HI0_HUB_URL ?? 'http://127.0.0.1:17700').replace(/\/+$/, '');
+  const hubUrl = (deps.hubUrl ?? env.HI0_HUB_URL ?? DEFAULT_HI0_HUB_URL).replace(/\/+$/, '');
   const execFn = deps.execFn ?? makeDefaultExecFn(platform, env);
 
   let containers: string[] = [];
@@ -732,7 +733,7 @@ export async function executeUninstall(
   const platform = deps.platform ?? process.platform;
   const homeDir = deps.homeDir ?? homedir();
   const env = deps.env ?? process.env;
-  const hubUrl = (deps.hubUrl ?? env.HI0_HUB_URL ?? 'http://127.0.0.1:17700').replace(/\/+$/, '');
+  const hubUrl = (deps.hubUrl ?? env.HI0_HUB_URL ?? DEFAULT_HI0_HUB_URL).replace(/\/+$/, '');
   const execFn = deps.execFn ?? makeDefaultExecFn(platform, env);
   const plan = await inspectUninstallPlan(deps);
 

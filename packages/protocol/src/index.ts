@@ -1,5 +1,8 @@
 import { z } from 'zod';
 
+export const DEFAULT_HI0_HUB_PORT = 1108;
+export const DEFAULT_HI0_HUB_URL = `http://127.0.0.1:${DEFAULT_HI0_HUB_PORT}`;
+
 export type ControlState =
   | 'AGENT_CONTROL'
   | 'HUMAN_TAKEOVER'

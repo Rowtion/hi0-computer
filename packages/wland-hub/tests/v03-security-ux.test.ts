@@ -568,7 +568,7 @@ test('P1-2 + P1-3 + D6: HostMcpRegistry provisions per-client Bearer tokens, rej
     mkdirSync(fakeHome, { recursive: true });
     const registry = new HostMcpRegistry({
       homeDir: fakeHome,
-      hubUrl: 'http://127.0.0.1:17700',
+      hubUrl: 'http://127.0.0.1:1108',
       stdioCommand: '/usr/local/bin/node',
       stdioScriptPath: '/opt/hi0/stdio.js',
     });
@@ -928,12 +928,12 @@ test('UX P0-1 + D11: Omnibar converts search queries & routes localhost:<port> v
 
   // localhost:3000/app -> DevPortProxy http://3000.hi0.localhost:<hubPort>/app
   const devPort = normalizeHostBrowserUserUrl('localhost:3000/app?x=1', {
-    resolveDevPortUrl: (port, suffix = '') => `http://${port}.hi0.localhost:17700${suffix}`,
+    resolveDevPortUrl: (port, suffix = '') => `http://${port}.hi0.localhost:1108${suffix}`,
     isAllowedLoopbackUrl: (url) => /^\d+\.hi0\.localhost$/i.test(url.hostname),
   });
   assert.equal(devPort.ok, true);
   if (devPort.ok) {
-    assert.equal(devPort.url, 'http://3000.hi0.localhost:17700/app?x=1');
+    assert.equal(devPort.url, 'http://3000.hi0.localhost:1108/app?x=1');
   }
 
   // POST /api/system/theme calls HostBrowser.setColorScheme & broadcasts theme.changed; PUT /api/system/preferences broadcasts locale.changed

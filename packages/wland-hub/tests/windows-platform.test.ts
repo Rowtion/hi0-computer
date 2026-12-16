@@ -514,7 +514,7 @@ test('HostMcpRegistry detects Windows npm shims, LocalAppData IDE binaries, and 
     ]);
     const reg = new HostMcpRegistry({
       homeDir: fakeHome,
-      hubUrl: 'http://127.0.0.1:17700',
+      hubUrl: 'http://127.0.0.1:1108',
       stdioCommand: 'node.exe',
       stdioScriptPath: 'C:\\Program Files\\Hi0\\runtime\\stdio.js',
       pathExists: (p) => existing.has(p),

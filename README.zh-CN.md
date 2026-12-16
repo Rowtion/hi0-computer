@@ -93,7 +93,7 @@ https://github.com/user-attachments/assets/b7ac810e-4ff0-4343-82fa-98ceada8f025
    {
      "mcpServers": {
        "hi0": {
-         "url": "http://127.0.0.1:17700/mcp"
+         "url": "http://127.0.0.1:1108/mcp"
        }
      }
    }
@@ -101,7 +101,7 @@ https://github.com/user-attachments/assets/b7ac810e-4ff0-4343-82fa-98ceada8f025
 
 ## Code Mode MCP 工具面
 
-通过 Streamable HTTP（`http://127.0.0.1:17700/mcp`）或 stdio（`@hi0/mcp-server`）暴露精简的 4 工具 Code Mode 接口：
+通过 Streamable HTTP（`http://127.0.0.1:1108/mcp`）或 stdio（`@hi0/mcp-server`）暴露精简的 4 工具 Code Mode 接口：
 
 | 工具 | 作用 |
 | :--- | :--- |
@@ -136,7 +136,7 @@ hi0.result({"file": out})
 
 ```text
 任意 MCP 客户端 (Claude Code, Codex, Grok Build, Antigravity, OpenClaw, 自定义客户端, ...)
-        │  Streamable HTTP (http://127.0.0.1:17700/mcp) 或 stdio (@hi0/mcp-server)
+        │  Streamable HTTP (http://127.0.0.1:1108/mcp) 或 stdio (@hi0/mcp-server)
         ▼
   Hi0 Hub (packages/wland-hub)
     ├── InputArbiter         基于 epoch 的人机控制权仲裁 + 密码去敏 + 高危自动接管
@@ -168,7 +168,7 @@ hi0.result({"file": out})
 ```bash
 pnpm install
 pnpm build
-pnpm hub:start                        # http://127.0.0.1:17700
+pnpm hub:start                        # http://127.0.0.1:1108
 # Linux 下使用 Docker / Podman 启动：
 # HI0_VM_RUNTIME=docker pnpm hub:start
 ```

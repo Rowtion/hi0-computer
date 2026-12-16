@@ -275,7 +275,7 @@ test('P0-4b integration: DevPortProxyManager attaches launcher auth headers to /
   const proxy = new DevPortProxyManager({
     getLauncherPort: () => addr.port,
     getLauncherAuthHeaders: () => ({ 'X-Hi0-Launcher-Token': expectedToken }),
-    getHubPort: () => 17700,
+    getHubPort: () => 1108,
   });
 
   try {

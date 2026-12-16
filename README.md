@@ -93,7 +93,7 @@ Pick whichever flow fits your setup:
    {
      "mcpServers": {
        "hi0": {
-         "url": "http://127.0.0.1:17700/mcp"
+         "url": "http://127.0.0.1:1108/mcp"
        }
      }
    }
@@ -101,7 +101,7 @@ Pick whichever flow fits your setup:
 
 ## Code Mode MCP Surface
 
-Hi0 Computer exposes 4 tools over Streamable HTTP (`http://127.0.0.1:17700/mcp`) and stdio (`@hi0/mcp-server`):
+Hi0 Computer exposes 4 tools over Streamable HTTP (`http://127.0.0.1:1108/mcp`) and stdio (`@hi0/mcp-server`):
 
 | Tool | Purpose |
 | :--- | :--- |
@@ -136,7 +136,7 @@ hi0.result({"file": out})
 
 ```text
 Any MCP Client (Claude Code, Codex, Grok Build, Antigravity, OpenClaw, Custom, ...)
-        │  Streamable HTTP (http://127.0.0.1:17700/mcp) or stdio (@hi0/mcp-server)
+        │  Streamable HTTP (http://127.0.0.1:1108/mcp) or stdio (@hi0/mcp-server)
         ▼
   Hi0 Hub (packages/wland-hub)
     ├── InputArbiter         epoch-gated human/agent control + password redaction + auto takeover
@@ -168,7 +168,7 @@ Requires Node.js `>= 22`, `pnpm@10`, plus Apple `container` + Xcode Command Line
 ```bash
 pnpm install
 pnpm build
-pnpm hub:start                        # http://127.0.0.1:17700
+pnpm hub:start                        # http://127.0.0.1:1108
 # On Linux with Docker / Podman:
 # HI0_VM_RUNTIME=docker pnpm hub:start
 ```

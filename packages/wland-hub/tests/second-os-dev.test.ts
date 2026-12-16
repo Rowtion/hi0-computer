@@ -17,7 +17,7 @@ import { ShadowCompositor } from '../src/shadow-compositor.ts';
 import { resolveAllowedShellCwd } from '../src/vm-driver.ts';
 
 test('parsePortlessHost and isValidDevPort validate portless subdomains and reserved ports', () => {
-  assert.deepEqual(parsePortlessHost('5173.hi0.localhost:17700'), {
+  assert.deepEqual(parsePortlessHost('5173.hi0.localhost:1108'), {
     label: '5173',
     directPort: 5173,
   });
@@ -25,12 +25,12 @@ test('parsePortlessHost and isValidDevPort validate portless subdomains and rese
     label: 'my-app',
     directPort: null,
   });
-  assert.deepEqual(parsePortlessHost('48080.hi0.localhost:17700'), {
+  assert.deepEqual(parsePortlessHost('48080.hi0.localhost:1108'), {
     label: '48080',
     directPort: null,
   });
-  assert.equal(parsePortlessHost('127.0.0.1:17700'), null);
-  assert.equal(parsePortlessHost('localhost:17700'), null);
+  assert.equal(parsePortlessHost('127.0.0.1:1108'), null);
+  assert.equal(parsePortlessHost('localhost:1108'), null);
   assert.equal(parsePortlessHost('a.b.hi0.localhost'), null);
   assert.equal(isValidDevPort(5173), true);
   assert.equal(isValidDevPort(48080), false);
@@ -196,7 +196,7 @@ test('Portless HTTP proxy, alias routing, and host local TCP forward work end-to
     // Ensure standalone DevPortProxyManager also enforces alias validation
     const standalone = new DevPortProxyManager({
       getLauncherPort: () => null,
-      getHubPort: () => 17700,
+      getHubPort: () => 1108,
     });
     assert.equal(standalone.setAlias('1234', 3000).ok, false);
     assert.equal(standalone.setAlias('bad_name', 3000).ok, false);
@@ -249,7 +249,7 @@ test('MCP runtime surfaces portless devPorts in app_list and background shell st
         process: 'node',
         suggestedName: 'my-web',
         alias: 'web',
-        url: 'http://web.hi0.localhost:17700',
+        url: 'http://web.hi0.localhost:1108',
         hostForwardPort: 5173,
       },
     ],
@@ -265,7 +265,7 @@ test('MCP runtime surfaces portless devPorts in app_list and background shell st
       port: 5173,
       process: 'node',
       name: 'web',
-      url: 'http://web.hi0.localhost:17700',
+      url: 'http://web.hi0.localhost:1108',
       hostForwardUrl: 'http://127.0.0.1:5173',
     },
   ]);
@@ -281,7 +281,7 @@ test('MCP runtime surfaces portless devPorts in app_list and background shell st
   assert.equal(stRes.ok, true);
   const stData = stRes.data as { devPorts?: Array<{ port: number; name: string; url: string }> };
   assert.deepEqual(stData.devPorts, [
-    { port: 5173, name: 'web', url: 'http://web.hi0.localhost:17700' },
+    { port: 5173, name: 'web', url: 'http://web.hi0.localhost:1108' },
   ]);
 });
 

@@ -131,7 +131,7 @@ test('inspectUninstallPlan and executeUninstall cleanly remove macOS runtime, MC
     mkdirSync(join(home, '.codex'), { recursive: true });
     const registry = new HostMcpRegistry({
       homeDir: home,
-      hubUrl: 'http://127.0.0.1:17700',
+      hubUrl: 'http://127.0.0.1:1108',
       stdioCommand: process.execPath,
       stdioScriptPath: '/tmp/stdio.js',
     });

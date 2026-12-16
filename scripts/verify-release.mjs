@@ -5,7 +5,7 @@
  * Verifies:
  *   1. Local build outputs & macOS Hi0.app / DMG artifact freshness (zero stale bundle drift)
  *   2. Remote dl.hi0.app slim runtime manifest & multi-arch artifact availability (unless --offline)
- *   3. Live isolated Hub contract smoke on ephemeral `port: 0` (never touches live port 17700):
+ *   3. Live isolated Hub contract smoke on ephemeral `port: 0` (never touches live port 1108):
  *      - Isolated previewOrigin + MCP App CSP `frameDomains`
  *      - Sandboxed HTML Quick Look (`Origin: null`, `CORP: cross-origin`, sibling PNG/JSON, no sidebar-blocking frame-ancestors)
  *      - Embedded PDF Quick Look (`viewerToken` omits restrictive `frame-ancestors 'self'`)

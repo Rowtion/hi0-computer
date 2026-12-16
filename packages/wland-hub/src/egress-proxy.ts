@@ -469,7 +469,7 @@ export interface BrowserLoopbackRewriteResult {
   dialHost: '127.0.0.1';
   /** Controlled host port to dial (e.g. Hi0 Hub port serving DevPortProxy). */
   dialPort: number;
-  /** Upstream Host header selecting the guest dev port (e.g. `8976.hi0.localhost:17700`). */
+  /** Upstream Host header selecting the guest dev port (e.g. `8976.hi0.localhost:1108`). */
   forwardHostHeader: string;
   /** Strip browser Origin/Authorization headers (e.g. cross-origin OAuth redirects sending Origin: null). */
   stripOrigin?: boolean;

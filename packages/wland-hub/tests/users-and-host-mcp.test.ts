@@ -172,7 +172,7 @@ test('HostMcpRegistry strictly converges to 5 Tier-1 clients, creates zero .hi0.
     };
     const reg = new HostMcpRegistry({
       homeDir: tmp,
-      hubUrl: 'http://127.0.0.1:17700',
+      hubUrl: 'http://127.0.0.1:1108',
       stdioCommand: '/usr/local/bin/node',
       stdioScriptPath: '/opt/hi0/stdio.js',
       pathExists: (p) => p.startsWith(tmp) && existsSync(p),
@@ -209,7 +209,7 @@ test('HostMcpRegistry strictly converges to 5 Tier-1 clients, creates zero .hi0.
     assert.ok(claudeJson.mcpServers.existing);
     assert.deepEqual(claudeJson.mcpServers.hi0, {
       type: 'http',
-      url: 'http://127.0.0.1:17700/mcp?user=claude-code',
+      url: 'http://127.0.0.1:1108/mcp?user=claude-code',
       headers: { Authorization: 'Bearer hi0_u_test_claudecode' },
     });
 
@@ -237,21 +237,21 @@ test('HostMcpRegistry strictly converges to 5 Tier-1 clients, creates zero .hi0.
     assert.ok(!codexAfter.includes('[mcp_servers.hi0]'));
 
     // Standalone TOML helper idempotency
-    const toml1 = upsertTomlHttpMcpServer('', 'hi0', 'http://127.0.0.1:17700/mcp?user=codex');
-    const toml2 = upsertTomlHttpMcpServer(toml1, 'hi0', 'http://127.0.0.1:17700/mcp?user=codex');
+    const toml1 = upsertTomlHttpMcpServer('', 'hi0', 'http://127.0.0.1:1108/mcp?user=codex');
+    const toml2 = upsertTomlHttpMcpServer(toml1, 'hi0', 'http://127.0.0.1:1108/mcp?user=codex');
     assert.equal(toml1, toml2);
     assert.equal(removeTomlMcpServer(toml2, ['hi0']).trim(), '');
 
     const stdio1 = upsertTomlStdioMcpServer(toml1, 'hi0', {
       command: '/usr/local/bin/node',
       scriptPath: '/opt/hi0/stdio.js',
-      hubUrl: 'http://127.0.0.1:17700',
+      hubUrl: 'http://127.0.0.1:1108',
       userId: 'codex',
     });
     const stdio2 = upsertTomlStdioMcpServer(stdio1, 'hi0', {
       command: '/usr/local/bin/node',
       scriptPath: '/opt/hi0/stdio.js',
-      hubUrl: 'http://127.0.0.1:17700',
+      hubUrl: 'http://127.0.0.1:1108',
       userId: 'codex',
     });
     assert.equal(stdio1, stdio2);
@@ -261,7 +261,7 @@ test('HostMcpRegistry strictly converges to 5 Tier-1 clients, creates zero .hi0.
     // ChatGPT.app alone triggers codex detection on macOS
     const chatgptOnlyReg = new HostMcpRegistry({
       homeDir: join(tmp, 'empty-home'),
-      hubUrl: 'http://127.0.0.1:17700',
+      hubUrl: 'http://127.0.0.1:1108',
       stdioCommand: '/usr/local/bin/node',
       stdioScriptPath: '/opt/hi0/stdio.js',
       platform: 'darwin',
@@ -459,13 +459,13 @@ test('P1-4: TOML quoted segment removal, Codex HTTP->stdio install upgrade, dual
       'command = "other"',
       '',
       '[mcp_servers."hi0"]',
-      'url = "http://127.0.0.1:17700/mcp?user=codex"',
+      'url = "http://127.0.0.1:1108/mcp?user=codex"',
       '',
       '[mcp_servers."hi0".env]',
       'FOO = "bar"',
       '',
       "[mcp_servers.'hi0-runtime']",
-      'url = "http://127.0.0.1:17700/mcp"',
+      'url = "http://127.0.0.1:1108/mcp"',
       '',
     ].join('\n');
     const stripped = removeTomlMcpServer(quotedToml, ['hi0', 'hi0-runtime']);
@@ -495,7 +495,7 @@ test('P1-4: TOML quoted segment removal, Codex HTTP->stdio install upgrade, dual
 
     const reg = new HostMcpRegistry({
       homeDir: tmp,
-      hubUrl: 'http://127.0.0.1:17700',
+      hubUrl: 'http://127.0.0.1:1108',
       stdioCommand: 'C:\\Program Files\\Hi0\\runtime\\node.exe',
       stdioScriptPath: 'C:\\Program Files\\Hi0\\runtime\\packages\\mcp-server\\dist\\stdio.js',
       pathExists: (p) => p.startsWith(tmp) && existsSync(p),

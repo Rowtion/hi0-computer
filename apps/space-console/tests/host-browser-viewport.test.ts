@@ -1042,11 +1042,11 @@ test('Hi0BrowserWindow masks dedicated preview origin, legacy space-preview toke
   assert.equal(devPortSplit.path, '/dashboard?tab=1');
 
   // 4b. Named DevPortProxy (<alias>.hi0.localhost:<hubPort>) masks Hub port as clean <alias>.hi0.localhost
-  const namedDevPortSplit = splitDisplayUrl('http://demo-app.hi0.localhost:17700/settings?tab=2');
+  const namedDevPortSplit = splitDisplayUrl('http://demo-app.hi0.localhost:1108/settings?tab=2');
   assert.equal(namedDevPortSplit.host, 'demo-app.hi0.localhost');
   assert.equal(namedDevPortSplit.path, '/settings?tab=2');
   assert.equal(namedDevPortSplit.kind, 'localhost');
-  assert.equal(namedDevPortSplit.editable, 'http://demo-app.hi0.localhost:17700/settings?tab=2');
+  assert.equal(namedDevPortSplit.editable, 'http://demo-app.hi0.localhost:1108/settings?tab=2');
 
   const previewWinHtml = renderToStaticMarkup(
     React.createElement(Hi0BrowserWindow, {

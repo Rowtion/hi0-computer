@@ -485,10 +485,10 @@ test('HostEgressProxy browserPort tags source="browser", shares single policy/st
     // 5. Loopback / *.hi0.localhost / IPv6 [::1] / IMDS on browserPort are strictly 403-blocked & tagged source="browser"
     policy = { mode: 'all', allowedDomains: [] };
     for (const [label, authority] of [
-      ['127.0.0.1', '127.0.0.1:17700'],
-      ['localhost', 'localhost:17700'],
-      ['demo.hi0.localhost', 'demo.hi0.localhost:17700'],
-      ['[::1]', '[::1]:17700'],
+      ['127.0.0.1', '127.0.0.1:1108'],
+      ['localhost', 'localhost:1108'],
+      ['demo.hi0.localhost', 'demo.hi0.localhost:1108'],
+      ['[::1]', '[::1]:1108'],
       ['169.254.169.254', '169.254.169.254:80'],
     ]) {
       const res = await connectViaProxy(browserPort, authority);
@@ -499,15 +499,15 @@ test('HostEgressProxy browserPort tags source="browser", shares single policy/st
     }
 
     // Also verify HTTP forward on [::1] and demo.hi0.localhost
-    const httpV6 = await httpViaProxy(browserPort, 'http://[::1]:17700/api/status', '[::1]:17700');
+    const httpV6 = await httpViaProxy(browserPort, 'http://[::1]:1108/api/status', '[::1]:1108');
     assert.equal(httpV6.status, 403);
     assert.equal(proxy.getViolations().at(-1)?.source, 'browser');
     assert.equal(proxy.getViolations().at(-1)?.reason, 'resolved_address_denied');
 
     const httpHi0 = await httpViaProxy(
       browserPort,
-      'http://demo.hi0.localhost:17700/secret',
-      'demo.hi0.localhost:17700',
+      'http://demo.hi0.localhost:1108/secret',
+      'demo.hi0.localhost:1108',
     );
     assert.equal(httpHi0.status, 403);
     assert.equal(proxy.getViolations().at(-1)?.source, 'browser');
@@ -1442,7 +1442,7 @@ test('Wave 1 launcher & URL hardening: excludes /snap/bin/chromium, adds --disab
   const allowDevOrPreview = {
     isAllowedLoopbackUrl: (u: URL) =>
       (u.hostname === '127.0.0.1' && u.port === '18889' && u.pathname.startsWith('/preview/')) ||
-      (u.hostname.endsWith('.hi0.localhost') && u.port === '17700'),
+      (u.hostname.endsWith('.hi0.localhost') && u.port === '1108'),
   };
   for (const denied of [
     'http://10.0.0.1/admin',
@@ -1463,11 +1463,11 @@ test('Wave 1 launcher & URL hardening: excludes /snap/bin/chromium, adds --disab
     );
   }
   assert.equal(
-    validateHostBrowserNavigationUrl('http://5173.hi0.localhost:17700/', allowDevOrPreview).ok,
+    validateHostBrowserNavigationUrl('http://5173.hi0.localhost:1108/', allowDevOrPreview).ok,
     true,
   );
   assert.equal(
-    validateHostBrowserNavigationUrl('http://myapp.hi0.localhost:17700/dashboard', allowDevOrPreview).ok,
+    validateHostBrowserNavigationUrl('http://myapp.hi0.localhost:1108/dashboard', allowDevOrPreview).ok,
     true,
   );
   assert.equal(

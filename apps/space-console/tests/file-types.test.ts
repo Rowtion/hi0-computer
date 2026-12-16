@@ -152,9 +152,9 @@ test('tokenizeCodeLine highlights keywords, strings, comments, and keys', () => 
   assert.ok(tsTokens.some((tok) => tok.kind === 'str' && tok.text === '"Hi0"'));
   assert.ok(tsTokens.some((tok) => tok.kind === 'cmt' && tok.text === '// note'));
 
-  const jsonTokens = tokenizeCodeLine('  "port": 17700,', 'json');
+  const jsonTokens = tokenizeCodeLine('  "port": 1108,', 'json');
   assert.ok(jsonTokens.some((tok) => tok.kind === 'key' && tok.text === '"port"'));
-  assert.ok(jsonTokens.some((tok) => tok.kind === 'num' && tok.text === '17700'));
+  assert.ok(jsonTokens.some((tok) => tok.kind === 'num' && tok.text === '1108'));
 });
 
 test('First-party app titles localize cleanly and third-party desktop apps preserve their title', () => {

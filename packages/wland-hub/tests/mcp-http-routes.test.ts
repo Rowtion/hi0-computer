@@ -28,7 +28,7 @@ function createHarness(overrides: Partial<McpHttpRouteDeps> = {}) {
   };
 
   const deps: McpHttpRouteDeps = {
-    getActivePort: () => 17700,
+    getActivePort: () => 1108,
     maxSessions: 2,
     osUsers: {
       resolveByToken: (tok) => (tok === 'valid-tok' ? registeredUser : null),

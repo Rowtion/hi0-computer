@@ -62,14 +62,14 @@ function sendProxyHttpRequest(options: {
 test('DevPortProxyManager OAuth callback allowlist enforces port bounds, TTL clamping/expiry, revocation, and direct-port resolution', async () => {
   const proxy = new DevPortProxyManager({
     getLauncherPort: () => null,
-    getHubPort: () => 17700,
+    getHubPort: () => 1108,
     fetchGuestPorts: async () => [],
   });
 
   // Reject reserved/invalid ports
   assert.equal(proxy.allowOAuthCallback(80).ok, false);
   assert.equal(proxy.allowOAuthCallback(443).ok, false);
-  assert.equal(proxy.allowOAuthCallback(17700).ok, false);
+  assert.equal(proxy.allowOAuthCallback(1108).ok, false);
   assert.equal(proxy.allowOAuthCallback(48080).ok, false);
   assert.equal(proxy.allowOAuthCallback(48081).ok, false);
   assert.equal(proxy.allowOAuthCallback(9222).ok, false);
@@ -368,23 +368,23 @@ hi0.result({"exposed": exposed, "oauth": oauth, "revoked": revoked, "unexposed":
 });
 
 test('shouldRouteAppLaunchToHostBrowser routes named *.hi0.localhost URLs returned by hi0.app.expose to Host GPU Browser', () => {
-  const allow = (u: URL) => isAllowedDevPortUrl(u, 17700);
+  const allow = (u: URL) => isAllowedDevPortUrl(u, 1108);
   const byApp = shouldRouteAppLaunchToHostBrowser(
     'chromium',
-    ['http://demo-app.hi0.localhost:17700/dashboard'],
+    ['http://demo-app.hi0.localhost:1108/dashboard'],
     { isAllowedLoopbackUrl: allow },
   );
   assert.deepEqual(byApp, {
     route: true,
-    url: 'http://demo-app.hi0.localhost:17700/dashboard',
+    url: 'http://demo-app.hi0.localhost:1108/dashboard',
   });
 
-  const direct = shouldRouteAppLaunchToHostBrowser('http://demo-app.hi0.localhost:17700', [], {
+  const direct = shouldRouteAppLaunchToHostBrowser('http://demo-app.hi0.localhost:1108', [], {
     isAllowedLoopbackUrl: allow,
   });
   assert.deepEqual(direct, {
     route: true,
-    url: 'http://demo-app.hi0.localhost:17700/',
+    url: 'http://demo-app.hi0.localhost:1108/',
   });
 
   // Unrelated loopback or wrong port still refused

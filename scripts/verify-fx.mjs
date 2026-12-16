@@ -35,7 +35,7 @@ const ROOT = resolve(__dirname, '..');
 
 function parseArgs(argv) {
   const opts = {
-    hubUrl: (process.env.HI0_HUB_URL || 'http://127.0.0.1:17700').replace(/\/+$/, ''),
+    hubUrl: (process.env.HI0_HUB_URL || 'http://127.0.0.1:1108').replace(/\/+$/, ''),
     scenarios: ['s1', 's2', 's4'],
     all: false,
     dryRun: false,

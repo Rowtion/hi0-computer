@@ -309,15 +309,15 @@ test('Wave 2: Per-Space host-browser-profile isolation, named *.hi0.localhost de
   }
 
   // 3. Named *.hi0.localhost:<hubPort> allowlist validation
-  assert.equal(isAllowedDevPortUrl(new URL('http://3000.hi0.localhost:17700/app'), 17700), true);
-  assert.equal(isAllowedDevPortUrl(new URL('http://web-app.hi0.localhost:17700/'), 17700), true);
-  assert.equal(isAllowedDevPortUrl(new URL('http://a.hi0.localhost:17700/'), 17700), true);
-  assert.equal(isAllowedDevPortUrl(new URL('http://hi0.localhost:17700/'), 17700), false);
-  assert.equal(isAllowedDevPortUrl(new URL('http://sub.web.hi0.localhost:17700/'), 17700), false);
-  assert.equal(isAllowedDevPortUrl(new URL('http://17700.hi0.localhost:17700/'), 17700), false);
-  assert.equal(isAllowedDevPortUrl(new URL('http://48081.hi0.localhost:17700/'), 17700), false);
-  assert.equal(isAllowedDevPortUrl(new URL('http://3000.hi0.localhost:9999/'), 17700), false);
-  assert.equal(isAllowedDevPortUrl(new URL('https://web.hi0.localhost:17700/'), 17700), false);
+  assert.equal(isAllowedDevPortUrl(new URL('http://3000.hi0.localhost:1108/app'), 1108), true);
+  assert.equal(isAllowedDevPortUrl(new URL('http://web-app.hi0.localhost:1108/'), 1108), true);
+  assert.equal(isAllowedDevPortUrl(new URL('http://a.hi0.localhost:1108/'), 1108), true);
+  assert.equal(isAllowedDevPortUrl(new URL('http://hi0.localhost:1108/'), 1108), false);
+  assert.equal(isAllowedDevPortUrl(new URL('http://sub.web.hi0.localhost:1108/'), 1108), false);
+  assert.equal(isAllowedDevPortUrl(new URL('http://1108.hi0.localhost:1108/'), 1108), false);
+  assert.equal(isAllowedDevPortUrl(new URL('http://48081.hi0.localhost:1108/'), 1108), false);
+  assert.equal(isAllowedDevPortUrl(new URL('http://3000.hi0.localhost:9999/'), 1108), false);
+  assert.equal(isAllowedDevPortUrl(new URL('https://web.hi0.localhost:1108/'), 1108), false);
 
   // 4. thumb-cache LRU eviction enforces maxFiles and maxBytes and skips symlinks
   const thumbDir = join(tmpDir, 'thumb-cache');
@@ -561,7 +561,7 @@ test('Wave 2: Egress proxy container gateway env wiring across Apple/Docker/WSL 
       {
         homeDir: fakeHome,
         baseDataDir: fakeData,
-        hubUrl: 'http://127.0.0.1:17700',
+        hubUrl: 'http://127.0.0.1:1108',
         stdioCommand: '/usr/local/bin/node',
         stdioScriptPath: '/opt/hi0/stdio.js',
         pathExists: (p) => p.startsWith(fakeHome) && existsSync(p),

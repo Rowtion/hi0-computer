@@ -326,7 +326,7 @@ export function normalizeHostBrowserUserUrl(
       error: `Loopback host ${trimmed} is not permitted in Host GPU Browser`,
     };
   }
-  // Bare container dev-port host input (`myapp.hi0.localhost:17700` or `5173.hi0.localhost:17700`)
+  // Bare container dev-port host input (`myapp.hi0.localhost:1108` or `5173.hi0.localhost:1108`)
   // Checked BEFORE explicit-scheme detection because dots in hostname otherwise match RFC3986 scheme regex.
   if (/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\.hi0\.localhost:\d+(?:[/?#].*)?$/i.test(trimmed)) {
     const checked = validateHostBrowserNavigationUrl(`http://${trimmed}`, options);

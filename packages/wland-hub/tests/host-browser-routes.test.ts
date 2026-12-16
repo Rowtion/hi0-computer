@@ -609,7 +609,7 @@ test('normalizeHostBrowserUserUrl and shouldRouteAppLaunchToHostBrowser enforce 
     shouldRouteAppLaunchToHostBrowser('chromium', ['http://127.0.0.1:48081/apps/canvas']),
     { route: false },
   );
-  assert.deepEqual(shouldRouteAppLaunchToHostBrowser('http://demo.hi0.localhost:17700/'), {
+  assert.deepEqual(shouldRouteAppLaunchToHostBrowser('http://demo.hi0.localhost:1108/'), {
     route: false,
   });
   assert.deepEqual(shouldRouteAppLaunchToHostBrowser('http://localhost:3000/'), {
@@ -1531,11 +1531,11 @@ test('Wave 1 routes hardening: read-only CDP does not steal activeSurface, ?stat
   // 2. Bare named dev-port alias normalizes to http:// (not https://)
   const devAllowOpts = {
     isAllowedLoopbackUrl: (u: URL) =>
-      u.protocol === 'http:' && u.hostname.endsWith('.hi0.localhost') && u.port === '17700',
+      u.protocol === 'http:' && u.hostname.endsWith('.hi0.localhost') && u.port === '1108',
   };
-  assert.deepEqual(normalizeHostBrowserUserUrl('myapp.hi0.localhost:17700/app', devAllowOpts), {
+  assert.deepEqual(normalizeHostBrowserUserUrl('myapp.hi0.localhost:1108/app', devAllowOpts), {
     ok: true,
-    url: 'http://myapp.hi0.localhost:17700/app',
+    url: 'http://myapp.hi0.localhost:1108/app',
   });
 
   // 3. Integration: read-only CDP probes preserve wayland activeSurface while navigation/input claim host-browser;

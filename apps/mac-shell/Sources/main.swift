@@ -323,7 +323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var statusBrowserItem: NSMenuItem?
     private var statusReloadItem: NSMenuItem?
     private var statusQuitItem: NSMenuItem?
-    private var hubPort: Int = Int(ProcessInfo.processInfo.environment["HI0_HUB_PORT"] ?? "") ?? 17700
+    private var hubPort: Int = Int(ProcessInfo.processInfo.environment["HI0_HUB_PORT"] ?? "") ?? 1108
     private var hubURL: URL { URL(string: "http://127.0.0.1:\(hubPort)")! }
     private var hubAuthURL: URL {
         URL(string: "http://127.0.0.1:\(hubPort)/?sessionToken=\(hubSessionToken)") ?? hubURL

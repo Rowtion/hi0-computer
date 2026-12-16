@@ -142,7 +142,7 @@ test('Hi0Onboarding orders the 5 Tier-1 clients strictly and pre-checks unconnec
     connected,
     serverName: 'hi0',
     configPath: `/tmp/${id}`,
-    endpoint: `http://127.0.0.1:17700/mcp?user=${id}`,
+    endpoint: `http://127.0.0.1:1108/mcp?user=${id}`,
     manualCommand: '',
   });
 
@@ -407,7 +407,7 @@ test('DockOutputsStack binds data-open on running dot, omits hover tooltip/popov
 
   const secret = 'hi0_super_secret_token_999';
   const defaultPrompt = buildCustomAgentConnectPrompt({
-    origin: 'http://127.0.0.1:17700',
+    origin: 'http://127.0.0.1:1108',
     token: secret,
     locale: 'en',
   });
@@ -415,7 +415,7 @@ test('DockOutputsStack binds data-open on running dot, omits hover tooltip/popov
   assert.ok(defaultPrompt.includes('<YOUR_HI0_TOKEN>'));
 
   const optedInPrompt = buildCustomAgentConnectPrompt({
-    origin: 'http://127.0.0.1:17700',
+    origin: 'http://127.0.0.1:1108',
     token: secret,
     locale: 'en',
     includeToken: true,
@@ -492,7 +492,7 @@ test('allowBlockedEgressDomainViaApi preserves saved allowlist on failed GET and
 test('stale lazy chunks and changed Hub consoleBuildId trigger clean reload', async () => {
   const { isStaleChunkError, shouldReloadForBuildId } = await import('../src/lib/lazy-with-reload');
   assert.equal(
-    isStaleChunkError(new TypeError('Failed to fetch dynamically imported module: http://127.0.0.1:17700/assets/SettingsModal-old.js')),
+    isStaleChunkError(new TypeError('Failed to fetch dynamically imported module: http://127.0.0.1:1108/assets/SettingsModal-old.js')),
     true,
   );
   assert.equal(isStaleChunkError(new Error('Importing a module script failed.')), true);
@@ -597,14 +597,14 @@ test('Quick Look Studio iframe CSP allows loopback/hi0.localhost origins and MCP
   };
   openQuickLookExternalUrl('https://example.com/docs', {
     win: {
-      location: { search: '?mcp=1', href: 'http://localhost:17700/?mcp=1' },
+      location: { search: '?mcp=1', href: 'http://localhost:1108/?mcp=1' },
       parent: parentStub,
       open: (u) => opened.push(u),
     },
   });
   openQuickLookExternalUrl('/api/mcp-app-proxy/frame/tok123?__hi0_theme=light', {
     win: {
-      location: { search: '?mcp=1', href: 'http://hi0.localhost:17700/?mcp=1' },
+      location: { search: '?mcp=1', href: 'http://hi0.localhost:1108/?mcp=1' },
       parent: parentStub,
       open: (u) => opened.push(u),
     },
@@ -614,7 +614,7 @@ test('Quick Look Studio iframe CSP allows loopback/hi0.localhost origins and MCP
     {
       msg: {
         type: 'hi0-mcp-open-url',
-        url: 'http://hi0.localhost:17700/api/mcp-app-proxy/frame/tok123?__hi0_theme=light',
+        url: 'http://hi0.localhost:1108/api/mcp-app-proxy/frame/tok123?__hi0_theme=light',
       },
       origin: '*',
     },
@@ -623,21 +623,21 @@ test('Quick Look Studio iframe CSP allows loopback/hi0.localhost origins and MCP
 
   // Outside MCP embed mode, opens directly in a new tab
   posted.length = 0;
-  openQuickLookExternalUrl('http://127.0.0.1:17700/api/mcp-app-proxy/frame/tok123', {
+  openQuickLookExternalUrl('http://127.0.0.1:1108/api/mcp-app-proxy/frame/tok123', {
     win: {
-      location: { search: '', href: 'http://127.0.0.1:17700/' },
+      location: { search: '', href: 'http://127.0.0.1:1108/' },
       parent: parentStub,
       open: (u) => opened.push(u),
     },
   });
   assert.equal(posted.length, 0);
-  assert.deepEqual(opened, ['http://127.0.0.1:17700/api/mcp-app-proxy/frame/tok123']);
+  assert.deepEqual(opened, ['http://127.0.0.1:1108/api/mcp-app-proxy/frame/tok123']);
 
   // Non-http(s) URLs are rejected
   opened.length = 0;
   openQuickLookExternalUrl('javascript:alert(1)', {
     win: {
-      location: { search: '?mcp=1', href: 'http://127.0.0.1:17700/?mcp=1' },
+      location: { search: '?mcp=1', href: 'http://127.0.0.1:1108/?mcp=1' },
       parent: parentStub,
       open: (u) => opened.push(u),
     },
@@ -815,16 +815,16 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
   assert.equal(extractViewerTokenFromSearch('?embed=1&mcp=1&token=abc123'), 'abc123');
   assert.equal(extractViewerTokenFromSearch('?token=abc123'), null);
   assert.equal(
-    appendViewerToken('ws://127.0.0.1:17700/ws/control?clientId=mcp', 'tok99'),
-    'ws://127.0.0.1:17700/ws/control?clientId=mcp&viewerToken=tok99',
+    appendViewerToken('ws://127.0.0.1:1108/ws/control?clientId=mcp', 'tok99'),
+    'ws://127.0.0.1:1108/ws/control?clientId=mcp&viewerToken=tok99',
   );
   assert.equal(
     appendViewerToken('/api/wallpaper/current', 'tok99'),
     '/api/wallpaper/current?viewerToken=tok99',
   );
-  assert.equal(isSameOriginApiRequest('/api/status', 'http://127.0.0.1:17700'), true);
-  assert.equal(isSameOriginApiRequest('http://127.0.0.1:17700/api/status', 'http://127.0.0.1:17700'), true);
-  assert.equal(isSameOriginApiRequest('https://evil.example/api/status', 'http://127.0.0.1:17700'), false);
+  assert.equal(isSameOriginApiRequest('/api/status', 'http://127.0.0.1:1108'), true);
+  assert.equal(isSameOriginApiRequest('http://127.0.0.1:1108/api/status', 'http://127.0.0.1:1108'), true);
+  assert.equal(isSameOriginApiRequest('https://evil.example/api/status', 'http://127.0.0.1:1108'), false);
 });
 
 test('Window layout capsule floating bar (.hi0-capsule-island / .hi0-win-pill) is globally removed', () => {
