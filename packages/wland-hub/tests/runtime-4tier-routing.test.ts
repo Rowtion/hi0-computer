@@ -734,111 +734,93 @@ test('server autoYieldOnAgentTask automatically yields back to unlocked Idle aft
 });
 
 test('computeExternalAgentIdleYieldMs holds AGENT_CONTROL briefly mid-task and yields promptly after outputs', () => {
-  // Discovery probes hold AGENT_CONTROL for 90s while the model composes its script
+  // Discovery probes hold AGENT_CONTROL briefly (15s) while the model composes its script
   assert.equal(
     computeExternalAgentIdleYieldMs({
       tool: 'hi0_search',
-      demoMode: false,
       hasUnfinishedPlan: false,
       deliveredOutputsCount: 0,
       callSucceeded: true,
     }),
-    90_000,
+    15_000,
   );
   assert.equal(
     computeExternalAgentIdleYieldMs({
       tool: 'app_list',
-      demoMode: false,
       hasUnfinishedPlan: false,
       deliveredOutputsCount: 0,
       callSucceeded: true,
     }),
-    90_000,
+    15_000,
   );
   assert.equal(
     computeExternalAgentIdleYieldMs({
       tool: 'hi0_execute',
-      demoMode: false,
       hasUnfinishedPlan: false,
       deliveredOutputsCount: 0,
       callSucceeded: true,
     }),
-    45_000,
+    12_000,
   );
-  // Trailing verification calls on a turn that already delivered outputs yield promptly (8s)
+  // Trailing verification calls on a turn that already delivered outputs, exposed a dev port, or took a screenshot yield promptly (5s)
   assert.equal(
     computeExternalAgentIdleYieldMs({
       tool: 'hi0_execute',
-      demoMode: false,
       hasUnfinishedPlan: false,
       deliveredOutputsCount: 0,
       callSucceeded: true,
       turnHasOutputs: true,
     }),
-    8_000,
+    5_000,
   );
-  // Failed execution (even if partial output delivered) keeps full 3m window for retry
   assert.equal(
     computeExternalAgentIdleYieldMs({
       tool: 'hi0_execute',
-      demoMode: false,
+      hasUnfinishedPlan: false,
+      deliveredOutputsCount: 0,
+      exposedDevPortCount: 1,
+      callSucceeded: true,
+    }),
+    5_000,
+  );
+  assert.equal(
+    computeExternalAgentIdleYieldMs({
+      tool: 'hi0_screenshot',
+      hasUnfinishedPlan: false,
+      deliveredOutputsCount: 0,
+      callSucceeded: true,
+    }),
+    5_000,
+  );
+  // Failed execution keeps a bounded 20s window for retry instead of trapping the user for minutes
+  assert.equal(
+    computeExternalAgentIdleYieldMs({
+      tool: 'hi0_execute',
       hasUnfinishedPlan: false,
       deliveredOutputsCount: 1,
       callSucceeded: false,
     }),
-    180_000,
+    20_000,
   );
-  // Unfinished declared plan keeps full 3m window even after an intermediate delivery
+  // Unfinished declared plan keeps 20s window even after an intermediate delivery
   assert.equal(
     computeExternalAgentIdleYieldMs({
       tool: 'hi0_execute',
-      demoMode: false,
       hasUnfinishedPlan: true,
       deliveredOutputsCount: 1,
       callSucceeded: true,
     }),
-    180_000,
+    20_000,
   );
-  // Successful delivery with no unfinished plan yields promptly in 8s
+  // Successful delivery with no unfinished plan yields promptly in 5s
   assert.equal(
     computeExternalAgentIdleYieldMs({
       tool: 'hi0_execute',
-      demoMode: false,
       hasUnfinishedPlan: false,
       deliveredOutputsCount: 1,
       callSucceeded: true,
     }),
-    8_000,
-  );
-  assert.equal(
-    computeExternalAgentIdleYieldMs({
-      tool: 'hi0_search',
-      demoMode: true,
-      hasUnfinishedPlan: false,
-      deliveredOutputsCount: 0,
-      callSucceeded: true,
-    }),
-    90_000,
-  );
-  assert.equal(
-    computeExternalAgentIdleYieldMs({
-      tool: 'hi0_execute',
-      demoMode: true,
-      hasUnfinishedPlan: false,
-      deliveredOutputsCount: 0,
-      callSucceeded: true,
-    }),
-    45_000,
-  );
-  assert.equal(
-    computeExternalAgentIdleYieldMs({
-      tool: 'hi0_execute',
-      demoMode: true,
-      hasUnfinishedPlan: false,
-      deliveredOutputsCount: 1,
-      callSucceeded: true,
-    }),
-    8_000,
+    5_000,
   );
 });
 

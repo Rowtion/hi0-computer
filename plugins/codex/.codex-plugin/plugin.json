@@ -1,6 +1,6 @@
 {
   "name": "hi0-computer",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Drive an isolated Linux desktop with live viewing and Human Takeover directly inside ChatGPT and Codex via MCP Apps.",
   "author": {
     "name": "Hi0"

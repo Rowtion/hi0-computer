@@ -21,9 +21,11 @@ import {
   resolveCompactWindowRef,
 } from './compact-snapshot.js';
 import type { HostBrowserRuntimeBridge } from './host-browser-routes.js';
-import type { CropRegion } from './image-codec.js';
+import { cropRgbaImage, encodeJPEGAsync, type CropRegion } from './image-codec.js';
 import type { McpAppHostProfile } from './mcp-app.js';
 import {
+  decodePngToRgba,
+  encodeRgbaToPng,
   isSensitiveFieldMeta,
   REDACTED_VALUE,
   redactPngRegions,
@@ -4126,13 +4128,19 @@ export function createMcpRuntime(options: {
             ? Math.max(40, Math.min(95, Math.round(input.quality)))
             : 82;
         const cdpRegion = parseRegionInput(input.region);
+        // Never pass `clip` to CDP Page.captureScreenshot for viewport-local region crops:
+        // Chromium temporarily resizes the live compositor viewport to the clip box, which
+        // leaks resized frames into the live Page.startScreencast stream and flashes the UI.
+        // Instead capture full-viewport PNG without `clip` and crop locally in Node.
+        const useLocalRegionCrop = Boolean(cdpRegion && !input.fullPage);
+        const captureFormat: 'png' | 'jpeg' = useLocalRegionCrop ? 'png' : cdpFormat;
         const [shot, vpEval] = await Promise.all([
           cdp<{ data?: string }>(
             'Page.captureScreenshot',
             {
-              format: cdpFormat,
-              ...(cdpFormat === 'jpeg' ? { quality: cdpQuality } : {}),
-              ...(cdpRegion
+              format: captureFormat,
+              ...(captureFormat === 'jpeg' ? { quality: cdpQuality } : {}),
+              ...(cdpRegion && !useLocalRegionCrop
                 ? { clip: { x: cdpRegion.x, y: cdpRegion.y, width: cdpRegion.width, height: cdpRegion.height, scale: 1 } }
                 : {}),
               ...(input.fullPage ? { captureBeyondViewport: true } : {}),
@@ -4154,7 +4162,7 @@ export function createMcpRuntime(options: {
         if (!shot.ok || !shot.result?.data) {
           return makeFail('SEMANTIC_UNAVAILABLE', shot.error ?? 'Failed to capture screenshot');
         }
-        let cdpFinalFormat: 'png' | 'jpeg' = cdpFormat;
+        let cdpFinalFormat: 'png' | 'jpeg' = captureFormat;
         let finalImgBuf: Buffer = Buffer.from(shot.result.data, 'base64');
         const cdpSensitiveRects = Array.isArray(vpEval?.value?.sensitiveRects)
           ? vpEval!.value.sensitiveRects
@@ -4168,7 +4176,7 @@ export function createMcpRuntime(options: {
               'Page.captureScreenshot',
               {
                 format: 'png',
-                ...(cdpRegion
+                ...(cdpRegion && !useLocalRegionCrop
                   ? { clip: { x: cdpRegion.x, y: cdpRegion.y, width: cdpRegion.width, height: cdpRegion.height, scale: 1 } }
                   : {}),
                 ...(input.fullPage ? { captureBeyondViewport: true } : {}),
@@ -4187,8 +4195,28 @@ export function createMcpRuntime(options: {
             redactedCount = redacted.redactedCount;
           }
         }
-        const savedPath = rawCdpSaveAs ? await saveOutPng(finalImgBuf, rawCdpSaveAs) : undefined;
         const vp = vpEval?.value && vpEval.value.width > 0 ? vpEval.value : undefined;
+        if (useLocalRegionCrop && cdpRegion) {
+          const decoded = decodePngToRgba(finalImgBuf);
+          if (decoded) {
+            const scaleX = vp && vp.width > 0 ? decoded.width / vp.width : 1;
+            const scaleY = vp && vp.height > 0 ? decoded.height / vp.height : 1;
+            const { image: cropped } = cropRgbaImage(decoded, {
+              x: cdpRegion.x * scaleX,
+              y: cdpRegion.y * scaleY,
+              width: cdpRegion.width * scaleX,
+              height: cdpRegion.height * scaleY,
+            });
+            if (cdpWantsPng || redactedCount > 0) {
+              finalImgBuf = encodeRgbaToPng(cropped);
+              cdpFinalFormat = 'png';
+            } else {
+              finalImgBuf = await encodeJPEGAsync(cropped, cdpQuality);
+              cdpFinalFormat = 'jpeg';
+            }
+          }
+        }
+        const savedPath = rawCdpSaveAs ? await saveOutPng(finalImgBuf, rawCdpSaveAs) : undefined;
         return makeOk({
           mimeType: cdpFinalFormat === 'jpeg' ? 'image/jpeg' : 'image/png',
           scope: 'cdp',

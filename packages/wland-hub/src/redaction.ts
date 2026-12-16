@@ -411,3 +411,171 @@ export function redactPngRegions(
 
   return { png: encoded, redactedCount: clampedRects.length };
 }
+
+/**
+ * Decode a non-interlaced 8-bit PNG buffer into tightly packed RGBA pixels (pure Node.js zlib).
+ */
+export function decodePngToRgba(
+  png: Buffer,
+): { width: number; height: number; data: Uint8Array<ArrayBuffer> } | null {
+  if (png.length < 33 || !png.subarray(0, 8).equals(PNG_SIG)) {
+    return null;
+  }
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let compression = 0;
+  let filterMethod = 0;
+  let interlace = 0;
+  const idatChunks: Buffer[] = [];
+
+  let offset = 8;
+  while (offset + 12 <= png.length) {
+    const length = png.readUInt32BE(offset);
+    const type = png.subarray(offset + 4, offset + 8).toString('ascii');
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    if (dataEnd + 4 > png.length) break;
+    const data = png.subarray(dataStart, dataEnd);
+    if (type === 'IHDR' && data.length >= 13) {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8]!;
+      colorType = data[9]!;
+      compression = data[10]!;
+      filterMethod = data[11]!;
+      interlace = data[12]!;
+    } else if (type === 'IDAT') {
+      idatChunks.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+    offset = dataEnd + 4;
+  }
+
+  const bpp = bytesPerPixelForColorType(colorType);
+  if (
+    width <= 0 ||
+    height <= 0 ||
+    bitDepth !== 8 ||
+    bpp === null ||
+    compression !== 0 ||
+    filterMethod !== 0 ||
+    interlace !== 0 ||
+    idatChunks.length === 0
+  ) {
+    return null;
+  }
+
+  let inflated: Buffer;
+  try {
+    inflated = inflateSync(Buffer.concat(idatChunks));
+  } catch {
+    return null;
+  }
+
+  const stride = width * bpp;
+  if (inflated.length < height * (1 + stride)) {
+    return null;
+  }
+
+  const pixels = Buffer.allocUnsafe(height * stride);
+  for (let y = 0; y < height; y += 1) {
+    const srcRowStart = y * (1 + stride);
+    const filterType = inflated[srcRowStart]!;
+    const dstRowStart = y * stride;
+    for (let i = 0; i < stride; i += 1) {
+      const raw = inflated[srcRowStart + 1 + i]!;
+      const left = i >= bpp ? pixels[dstRowStart + i - bpp]! : 0;
+      const up = y > 0 ? pixels[dstRowStart - stride + i]! : 0;
+      const upLeft = y > 0 && i >= bpp ? pixels[dstRowStart - stride + i - bpp]! : 0;
+      let val: number;
+      switch (filterType) {
+        case 0:
+          val = raw;
+          break;
+        case 1:
+          val = (raw + left) & 0xff;
+          break;
+        case 2:
+          val = (raw + up) & 0xff;
+          break;
+        case 3:
+          val = (raw + ((left + up) >>> 1)) & 0xff;
+          break;
+        case 4:
+          val = (raw + paethPredictor(left, up, upLeft)) & 0xff;
+          break;
+        default:
+          return null;
+      }
+      pixels[dstRowStart + i] = val;
+    }
+  }
+
+  const rgba = new Uint8Array(new ArrayBuffer(width * height * 4));
+  if (bpp === 4) {
+    rgba.set(pixels);
+  } else {
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const src = y * stride + x * bpp;
+        const dst = (y * width + x) * 4;
+        if (bpp === 3) {
+          rgba[dst] = pixels[src]!;
+          rgba[dst + 1] = pixels[src + 1]!;
+          rgba[dst + 2] = pixels[src + 2]!;
+          rgba[dst + 3] = 255;
+        } else if (bpp === 2) {
+          const g = pixels[src]!;
+          rgba[dst] = g;
+          rgba[dst + 1] = g;
+          rgba[dst + 2] = g;
+          rgba[dst + 3] = pixels[src + 1]!;
+        } else {
+          const g = pixels[src]!;
+          rgba[dst] = g;
+          rgba[dst + 1] = g;
+          rgba[dst + 2] = g;
+          rgba[dst + 3] = 255;
+        }
+      }
+    }
+  }
+  return { width, height, data: rgba };
+}
+
+/**
+ * Encode tightly packed RGBA pixels into a standard 8-bit RGBA PNG buffer.
+ */
+export function encodeRgbaToPng(image: {
+  width: number;
+  height: number;
+  data: Uint8Array;
+}): Buffer {
+  const { width, height, data } = image;
+  const stride = width * 4;
+  const rawOut = Buffer.allocUnsafe(height * (1 + stride));
+  for (let y = 0; y < height; y += 1) {
+    const dst = y * (1 + stride);
+    rawOut[dst] = 0; // Filter type 0 (None)
+    const srcStart = y * stride;
+    rawOut.set(data.subarray(srcStart, srcStart + stride), dst + 1);
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  const compressed = deflateSync(rawOut, { level: 6 });
+  return Buffer.concat([
+    PNG_SIG,
+    makePngChunk('IHDR', ihdr),
+    makePngChunk('IDAT', compressed),
+    makePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}

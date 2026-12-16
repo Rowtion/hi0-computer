@@ -233,6 +233,10 @@ export function AgentActivityDrawer({
     () => entries.find((e) => e.status === 'running') ?? null,
     [entries],
   );
+  const runningCodeModeEntry = useMemo(
+    () => entries.find((e) => e.status === 'running' && e.tool === 'hi0_execute') ?? null,
+    [entries],
+  );
 
   const isBlocked = Boolean(blockedNotice && controlState === 'HUMAN_TAKEOVER');
   const [polledBlockedDomain, setPolledBlockedDomain] = useState<string | null>(null);
@@ -516,22 +520,52 @@ export function AgentActivityDrawer({
   const latestPhaseTitle =
     liveHierarchies[0]?.phases[liveHierarchies[0].phases.length - 1]?.title;
 
-  const compactTitle = runningEntry
-    ? runningEntry.phaseTitle ||
-      runningEntry.turnTitle ||
-      formatActivitySummary(runningEntry, locale)
-    : isLockedMode
-      ? controlState === 'AWAITING_HUMAN'
-        ? t('desktop.control.awaitingHuman')
-        : t('drawer.state.locked')
-      : isAgentShieldActive
-        ? latestPhaseTitle ||
-          liveHierarchies[0]?.traceTitle ||
-          entries[0]?.phaseTitle ||
-          (entries[0] ? formatActivitySummary(entries[0], locale) : t('drawer.state.agentManaging'))
-        : liveHierarchies[0]?.traceTitle ||
-          entries[0]?.phaseTitle ||
-          (entries[0] ? formatActivitySummary(entries[0], locale) : t('drawer.state.hi0Ready'));
+  const rawCompactTitle = runningCodeModeEntry
+    ? runningCodeModeEntry.phaseTitle ||
+      latestPhaseTitle ||
+      runningCodeModeEntry.turnTitle ||
+      formatActivitySummary(runningCodeModeEntry, locale)
+    : runningEntry
+      ? runningEntry.phaseTitle ||
+        runningEntry.turnTitle ||
+        formatActivitySummary(runningEntry, locale)
+      : isLockedMode
+        ? controlState === 'AWAITING_HUMAN'
+          ? t('desktop.control.awaitingHuman')
+          : t('drawer.state.locked')
+        : isAgentShieldActive
+          ? latestPhaseTitle ||
+            liveHierarchies[0]?.traceTitle ||
+            entries[0]?.phaseTitle ||
+            (entries[0] ? formatActivitySummary(entries[0], locale) : t('drawer.state.agentManaging'))
+          : liveHierarchies[0]?.traceTitle ||
+            entries[0]?.phaseTitle ||
+            (entries[0] ? formatActivitySummary(entries[0], locale) : t('drawer.state.hi0Ready'));
+
+  // Throttle high-frequency nested tool label churn (e.g. 20Hz loops) so MorphingLabel never strobes,
+  // while updating immediately on explicit phase milestones or mode transitions.
+  const [compactTitle, setCompactTitle] = useState(rawCompactTitle);
+  const lastTitleSwapAtRef = useRef(0);
+  const lastPhaseTitleRef = useRef<string | undefined>(runningCodeModeEntry?.phaseTitle ?? latestPhaseTitle);
+  useEffect(() => {
+    const activePhase = runningCodeModeEntry?.phaseTitle ?? latestPhaseTitle;
+    const phaseChanged = Boolean(activePhase && activePhase !== lastPhaseTitleRef.current);
+    lastPhaseTitleRef.current = activePhase;
+    if (rawCompactTitle === compactTitle) return;
+    const now = Date.now();
+    const minDwellMs = 320;
+    const elapsed = now - lastTitleSwapAtRef.current;
+    if (!isVisuallyWorking || phaseChanged || elapsed >= minDwellMs) {
+      lastTitleSwapAtRef.current = now;
+      setCompactTitle(rawCompactTitle);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      lastTitleSwapAtRef.current = Date.now();
+      setCompactTitle(rawCompactTitle);
+    }, minDwellMs - elapsed);
+    return () => window.clearTimeout(timer);
+  }, [rawCompactTitle, compactTitle, isVisuallyWorking, runningCodeModeEntry?.phaseTitle, latestPhaseTitle]);
 
   const compactBadge =
     runningEntry?.planStepIndex && runningEntry?.planTotalSteps

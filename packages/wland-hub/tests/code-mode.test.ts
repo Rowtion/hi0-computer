@@ -479,3 +479,27 @@ hi0.result({"localWait": w1.get("local")})
     rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test('CodeModeDispatcher default RPC quota accommodates high-frequency loops beyond 500 calls', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-highfreq-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
+  try {
+    const res = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `
+for _ in range(600):
+    hi0.app.list()
+hi0.result({"completed": 600})
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(res.ok, true, `Expected ok, got stderr: ${res.stderrTail}`);
+    assert.equal(res.rpcCount, 600);
+    assert.deepEqual(res.result, { completed: 600 });
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});

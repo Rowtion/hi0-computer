@@ -1080,7 +1080,19 @@ export function App() {
           if (msg.type === 'activity.snapshot') {
             setActivityEntries(Array.isArray(msg.entries) ? msg.entries : []);
             const incomingOutputs = Array.isArray(msg.recentOutputs) ? msg.recentOutputs : [];
+            recentOutputsRef.current = incomingOutputs;
             setRecentOutputs(incomingOutputs);
+            if (!activitySnapshotReadyRef.current) {
+              activitySnapshotReadyRef.current = true;
+              const runStartFloor = agentRunStartedAtRef.current - 2_000;
+              for (const item of incomingOutputs) {
+                if (item.isDirectory) continue;
+                const rel = normalizeWorkspaceRel(item.path);
+                if (item.mtimeMs < runStartFloor && !agentRunBaselineRef.current.has(rel)) {
+                  agentRunBaselineRef.current.set(rel, item.mtimeMs);
+                }
+              }
+            }
             // Seed baseline watermark once on first launch so historical workspace files never show a stale badge
             setOutputsSeenAtMs((prev) => {
               if (prev !== null) return prev;
@@ -1316,6 +1328,8 @@ export function App() {
 
   // Auto-open Quick Look preview for the primary deliverable when an Agent task finishes
   const prevControlStateForPreviewRef = useRef<ControlState | null>(null);
+  const activitySnapshotReadyRef = useRef(false);
+  const agentRunStartedAtRef = useRef<number>(Date.now());
   const agentRunBaselineRef = useRef<Map<string, number>>(new Map());
   const lastAutoPreviewSigRef = useRef<string | null>(null);
   const controlLockedRef = useRef(controlLocked);
@@ -1350,6 +1364,7 @@ export function App() {
 
     if (prev === null) {
       if (controlState === 'AGENT_CONTROL') {
+        agentRunStartedAtRef.current = Date.now();
         agentRunBaselineRef.current = snapshotOutputs();
       }
       return;
@@ -1363,6 +1378,7 @@ export function App() {
         setQuickLookPath(null);
         setQuickLookSiblings(null);
       } else if (prev !== 'AWAITING_HUMAN') {
+        agentRunStartedAtRef.current = Date.now();
         agentRunBaselineRef.current = snapshotOutputs();
       }
       return;
@@ -1372,15 +1388,19 @@ export function App() {
       prev === 'AGENT_CONTROL' &&
       controlState === 'HUMAN_TAKEOVER' &&
       !controlLockedRef.current &&
+      activitySnapshotReadyRef.current &&
       Date.now() - lastHumanInputAtRef.current >= 1500
     ) {
       if (quickLookPathRef.current || settingsOpenRef.current) {
         return;
       }
       const baseline = agentRunBaselineRef.current;
+      const runStartFloor = agentRunStartedAtRef.current - 2_000;
       const candidates = recentOutputsRef.current
         .filter((o) => {
           if (o.isDirectory) return false;
+          // Never auto-open historical deliverables modified before this Agent run started
+          if (o.mtimeMs < runStartFloor) return false;
           const rel = normalizeWorkspaceRel(o.path);
           const prevMtime = baseline.get(rel);
           if (prevMtime !== undefined && o.mtimeMs <= prevMtime) return false;

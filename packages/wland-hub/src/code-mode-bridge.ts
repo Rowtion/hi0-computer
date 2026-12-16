@@ -62,7 +62,7 @@ export interface CodeModeExecutionResult {
 }
 
 const MAX_TAIL_CHARS = 6_000;
-const DEFAULT_MAX_RPC_CALLS = 500;
+const DEFAULT_MAX_RPC_CALLS = 2500;
 const MAX_LINE_BUF_CHARS = 4 * 1024 * 1024;
 
 function appendTail(current: string, chunk: string): string {
@@ -694,7 +694,7 @@ export class CodeModeDispatcher {
       1_000,
       Math.min(CODE_MODE_MAX_TIMEOUT_MS, Math.round(options.timeoutMs || CODE_MODE_DEFAULT_TIMEOUT_MS)),
     );
-    const maxRpcCalls = Math.max(1, Math.min(1000, options.maxRpcCalls ?? DEFAULT_MAX_RPC_CALLS));
+    const maxRpcCalls = Math.max(1, Math.min(5000, options.maxRpcCalls ?? DEFAULT_MAX_RPC_CALLS));
     const runId = `cm_${++this.nextRunSeq}`;
 
     return await new Promise<CodeModeExecutionResult>((resolvePromise) => {

@@ -51,6 +51,7 @@ export interface McpToolCallMeta {
   hostProfile?: McpAppHostProfile;
   turnId?: string;
   turnTitle?: string;
+  phaseTitle?: string;
   nestedCodeMode?: boolean;
   /** True ONLY for in-process trusted callers (built-in runner / local console REST). */
   trustedInternalAdmin?: boolean;
@@ -314,7 +315,9 @@ export function createMcpActionRunner(deps: {
         : {}),
       ...(liveTracePreview?.phaseId ? { phaseId: liveTracePreview.phaseId } : {}),
       ...(liveTracePreview?.phaseKind ? { phaseKind: liveTracePreview.phaseKind } : {}),
-      ...(liveTracePreview?.phaseTitle ? { phaseTitle: liveTracePreview.phaseTitle } : {}),
+      ...(liveTracePreview?.phaseTitle || meta?.phaseTitle
+        ? { phaseTitle: liveTracePreview?.phaseTitle || meta?.phaseTitle }
+        : {}),
       ...(typeof liveTracePreview?.phaseStepCount === 'number'
         ? { phaseStepCount: liveTracePreview.phaseStepCount }
         : {}),
@@ -577,6 +580,7 @@ export function createMcpActionRunner(deps: {
     } | null = null;
     let result: ToolResponse<unknown> | undefined;
     let codeModeDeliveredCount = 0;
+    let codeModeExposedCount = 0;
     const mcpRuntime = deps.getMcpRuntime();
     const egressPolicy = deps.getNetworkEgressPolicy();
 
@@ -1047,6 +1051,7 @@ export function createMcpActionRunner(deps: {
                       hubPort > 0
                         ? `http://${outcome.alias}.hi0.localhost:${hubPort}`
                         : `http://${outcome.alias}.hi0.localhost`;
+                    codeModeExposedCount += 1;
                     return {
                       id: rpcReq.id,
                       ok: true,
@@ -1144,6 +1149,7 @@ export function createMcpActionRunner(deps: {
                       hostProfile: meta?.hostProfile,
                       turnId: meta?.turnId,
                       turnTitle: meta?.turnTitle,
+                      phaseTitle: entry.phaseTitle,
                       nestedCodeMode: true,
                       trustedInternalAdmin: Boolean(
                         meta?.trustedInternalAdmin && osUser.id === 'admin',
@@ -1365,13 +1371,15 @@ export function createMcpActionRunner(deps: {
               tool,
               hasUnfinishedPlan: false,
               deliveredOutputsCount,
+              exposedDevPortCount: codeModeExposedCount,
               callSucceeded: Boolean(result?.ok),
               turnHasOutputs,
             });
             const idleDelayMs =
               deps.configuredExternalAgentIdleYieldMs !== undefined
-                ? Boolean(result?.ok) && (deliveredOutputsCount > 0 || turnHasOutputs)
-                  ? Math.min(deps.configuredExternalAgentIdleYieldMs, 8_000)
+                ? Boolean(result?.ok) &&
+                  (deliveredOutputsCount > 0 || turnHasOutputs || codeModeExposedCount > 0)
+                  ? Math.min(deps.configuredExternalAgentIdleYieldMs, 5_000)
                   : deps.configuredExternalAgentIdleYieldMs
                 : defaultDelayMs;
             deps.scheduleExternalAgentIdleYield(idleDelayMs);

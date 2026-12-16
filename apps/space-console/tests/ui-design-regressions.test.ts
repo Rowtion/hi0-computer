@@ -1042,4 +1042,14 @@ test('Outputs Moodboard canvas, unified Quick Look metadata card, XLSX preview, 
   const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
   assert.match(handoffCss, /\.hi0-handoff-cluster\s*\{[^}]*top:\s*12px;/s);
   assert.match(handoffCss, /-webkit-line-clamp:\s*2;/);
+  // 6) Quick Look auto-preview requires activity.snapshot hydration + mtime >= agentRunStartedAt - 2000
+  assert.match(appSrc, /activitySnapshotReadyRef\.current/);
+  assert.match(appSrc, /if \(o\.mtimeMs < runStartFloor\) return false;/);
+  // 7) Dynamic Island pins active hi0_execute phase title and throttles high-frequency label churn
+  const islandSrc = readFileSync(
+    resolve(consoleRoot, 'src/agent-island/AgentActivityDrawer.tsx'),
+    'utf8',
+  );
+  assert.match(islandSrc, /const runningCodeModeEntry = useMemo/);
+  assert.match(islandSrc, /const minDwellMs = 320;/);
 });

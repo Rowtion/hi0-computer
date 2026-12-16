@@ -4,6 +4,8 @@ import { deflateSync, inflateSync } from 'node:zlib';
 import { InputArbiter } from '../src/index.js';
 import { createMcpRuntime } from '../src/mcp-runtime.js';
 import {
+  decodePngToRgba,
+  encodeRgbaToPng,
   isSensitiveFieldMeta,
   REDACTED_VALUE,
   redactPngRegions,
@@ -276,4 +278,87 @@ test('ui_observe redacts AT-SPI password text and CDP password values + secret t
   assert.deepEqual(decodeRgbaPngPixel(maskedPng, 80, 20, 17), [100, 116, 139, 255]);
 
   runtime.close();
+});
+
+test('ui_screenshot with CDP viewport region crops locally without passing clip to Page.captureScreenshot', async () => {
+  // Build an 80x60 RGBA image: white background with a bright orange 30x20 patch at (20, 15)
+  const rawRgba = new Uint8Array(new ArrayBuffer(80 * 60 * 4));
+  for (let y = 0; y < 60; y += 1) {
+    for (let x = 0; x < 80; x += 1) {
+      const idx = (y * 80 + x) * 4;
+      const inPatch = x >= 20 && x < 50 && y >= 15 && y < 35;
+      rawRgba[idx] = inPatch ? 242 : 255;
+      rawRgba[idx + 1] = inPatch ? 177 : 255;
+      rawRgba[idx + 2] = inPatch ? 121 : 255;
+      rawRgba[idx + 3] = 255;
+    }
+  }
+  const encodedPng = encodeRgbaToPng({ width: 80, height: 60, data: rawRgba });
+  const roundTrip = decodePngToRgba(encodedPng);
+  assert.ok(roundTrip);
+  assert.equal(roundTrip.width, 80);
+  assert.equal(roundTrip.height, 60);
+
+  const captureCalls: Array<Record<string, unknown>> = [];
+  const arbiter = new InputArbiter();
+  const runtime = createMcpRuntime({
+    arbiter,
+    vm: {
+      cdpCommand: async (method, params) => {
+        if (method === 'Runtime.evaluate') {
+          return {
+            ok: true,
+            targetId: 't1',
+            result: {
+              result: {
+                value: {
+                  width: 80,
+                  height: 60,
+                  dpr: 1,
+                  sensitiveRects: [],
+                },
+              },
+            },
+          };
+        }
+        if (method === 'Page.captureScreenshot') {
+          captureCalls.push({ ...(params ?? {}) });
+          return {
+            ok: true,
+            targetId: 't1',
+            result: { data: encodedPng.toString('base64') },
+          };
+        }
+        return { ok: true, targetId: 't1', result: {} };
+      },
+    } as never,
+  });
+
+  try {
+    const shotRes = await runtime.executeTool('ui_screenshot', {
+      scope: 'cdp',
+      format: 'png',
+      region: { x: 20, y: 15, width: 30, height: 20 },
+    });
+    assert.equal(shotRes.ok, true);
+    assert.equal(captureCalls.length, 1);
+    // Crucial regression guard: never pass `clip` to CDP for viewport-local crops
+    // (Chromium resizes the live compositor viewport and flashes Page.startScreencast).
+    assert.equal(captureCalls[0]!.clip, undefined);
+
+    const shotData = shotRes.data as { dataBase64: string; mimeType: string };
+    assert.equal(shotData.mimeType, 'image/png');
+    const cropped = decodePngToRgba(Buffer.from(shotData.dataBase64, 'base64'));
+    assert.ok(cropped);
+    assert.equal(cropped.width, 30);
+    assert.equal(cropped.height, 20);
+    // Center pixel inside cropped region must match the orange patch (242, 177, 121, 255)
+    const centerIdx = (10 * 30 + 15) * 4;
+    assert.deepEqual(
+      [cropped.data[centerIdx], cropped.data[centerIdx + 1], cropped.data[centerIdx + 2], cropped.data[centerIdx + 3]],
+      [242, 177, 121, 255],
+    );
+  } finally {
+    runtime.close();
+  }
 });

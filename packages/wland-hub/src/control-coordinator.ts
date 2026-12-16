@@ -22,6 +22,7 @@ export interface ExternalAgentIdleYieldContext {
   tool: McpToolName;
   hasUnfinishedPlan?: boolean;
   deliveredOutputsCount: number;
+  exposedDevPortCount?: number;
   callSucceeded: boolean;
   turnHasOutputs?: boolean;
 }
@@ -39,15 +40,21 @@ export interface HandbackWaitResolution {
  */
 export function computeExternalAgentIdleYieldMs(ctx: ExternalAgentIdleYieldContext): number {
   if (!ctx.callSucceeded || ctx.hasUnfinishedPlan) {
-    return 180_000;
+    return 20_000;
   }
-  if (ctx.deliveredOutputsCount > 0 || ctx.turnHasOutputs) {
-    return 8_000;
+  if (
+    ctx.deliveredOutputsCount > 0 ||
+    ctx.turnHasOutputs ||
+    (ctx.exposedDevPortCount ?? 0) > 0 ||
+    ctx.tool === 'hi0_screenshot' ||
+    ctx.tool === 'ui_screenshot'
+  ) {
+    return 5_000;
   }
   if (ctx.tool === 'hi0_search' || ctx.tool === 'app_list' || ctx.tool === 'ui_observe') {
-    return 90_000;
+    return 15_000;
   }
-  return 45_000;
+  return 12_000;
 }
 
 function inferTakeoverKind(reason: string): TakeoverKind {
