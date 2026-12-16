@@ -9,7 +9,8 @@ import { WebSocketServer } from 'ws';
 import {
   buildCftBinaryPath,
   buildCftDownloadUrls,
-  CFT_MIRROR_BASE_URL,
+  CFT_EXPECTED_SHA256,
+  CFT_FALLBACK_MIRROR_BASE_URL,
   CFT_PINNED_VERSION,
   CFT_UPSTREAM_BASE_URL,
   CftInstaller,
@@ -354,21 +355,48 @@ test('HostBrowserManager enables Runtime/Network, auto-handles JS dialogs, and e
   }
 });
 
-test('CftInstaller supports Cloudflare mirror-first download, SHA-256 verification, upstream fallback, and detectHostBrowser priority', async () => {
+test('CftInstaller prefers official Google upstream, falls back to SHA-256-verified npmmirror, refuses tampered/unverified mirror archives, and detects installed CfT', async () => {
   assert.equal(resolveCftPlatform('darwin', 'arm64'), 'mac-arm64');
   assert.equal(resolveCftPlatform('darwin', 'x64'), 'mac-x64');
   assert.equal(resolveCftPlatform('win32', 'x64'), 'win64');
   assert.equal(resolveCftPlatform('linux', 'arm64'), 'linux-arm64');
 
+  // All 6 platforms must carry pinned 64-hex official Google SHA-256 digests
+  for (const plat of ['mac-arm64', 'mac-x64', 'win64', 'win32', 'linux64', 'linux-arm64'] as const) {
+    assert.match(CFT_EXPECTED_SHA256[plat], /^[0-9a-f]{64}$/, `Pinned SHA-256 required for ${plat}`);
+  }
+
+  // Default order: Google official first, public npmmirror fallback second (zero Hi0 self-hosted binary mirror)
   const defaultUrls = buildCftDownloadUrls({
     version: CFT_PINNED_VERSION,
     cftPlatform: 'mac-arm64',
-    mirrorBaseUrl: CFT_MIRROR_BASE_URL,
   });
   assert.deepEqual(defaultUrls, [
-    `${CFT_MIRROR_BASE_URL}/${CFT_PINNED_VERSION}/mac-arm64/chrome-mac-arm64.zip`,
     `${CFT_UPSTREAM_BASE_URL}/${CFT_PINNED_VERSION}/mac-arm64/chrome-mac-arm64.zip`,
+    `${CFT_FALLBACK_MIRROR_BASE_URL}/${CFT_PINNED_VERSION}/mac-arm64/chrome-mac-arm64.zip`,
   ]);
+
+  // Enterprise custom mirror override goes first when explicitly configured
+  const customUrls = buildCftDownloadUrls({
+    version: CFT_PINNED_VERSION,
+    cftPlatform: 'mac-arm64',
+    customMirrorBaseUrl: 'https://artifacts.corp.example/cft',
+  });
+  assert.deepEqual(customUrls, [
+    `https://artifacts.corp.example/cft/${CFT_PINNED_VERSION}/mac-arm64/chrome-mac-arm64.zip`,
+    `${CFT_UPSTREAM_BASE_URL}/${CFT_PINNED_VERSION}/mac-arm64/chrome-mac-arm64.zip`,
+    `${CFT_FALLBACK_MIRROR_BASE_URL}/${CFT_PINNED_VERSION}/mac-arm64/chrome-mac-arm64.zip`,
+  ]);
+
+  // Passing fallbackMirrorBaseUrl: null disables public fallback mirror
+  assert.deepEqual(
+    buildCftDownloadUrls({
+      version: CFT_PINNED_VERSION,
+      cftPlatform: 'mac-arm64',
+      fallbackMirrorBaseUrl: null,
+    }),
+    [`${CFT_UPSTREAM_BASE_URL}/${CFT_PINNED_VERSION}/mac-arm64/chrome-mac-arm64.zip`],
+  );
 
   const cacheDir = makeTempDir('hi0-cft-cache-');
   const staleDir = join(cacheDir, '140.0.0.0');
@@ -378,24 +406,25 @@ test('CftInstaller supports Cloudflare mirror-first download, SHA-256 verificati
   const goodSha = sha256Buf(goodZip);
 
   const requestedUrls: string[] = [];
-  const fakeFetch: typeof fetch = async (input) => {
+  const fakeFetchFallbackSuccess: typeof fetch = async (input) => {
     const url = String(input);
     requestedUrls.push(url);
-    if (url.startsWith(CFT_MIRROR_BASE_URL)) {
-      // Simulate corrupt response on mirror -> must reject SHA-256 and fall back to upstream
-      return new Response(badZip, { status: 200, headers: { 'content-length': String(badZip.length) } });
+    if (url.startsWith(CFT_UPSTREAM_BASE_URL)) {
+      // Simulate Google official storage unreachable (e.g., Mainland China without proxy)
+      return new Response('unavailable', { status: 503 });
     }
     return new Response(goodZip, { status: 200, headers: { 'content-length': String(goodZip.length) } });
   };
 
   try {
+    // 1. Official upstream fails -> falls back to npmmirror -> passes SHA-256 verification -> extracts
     const installer = new CftInstaller({
       cacheDir,
       version: CFT_PINNED_VERSION,
       platform: 'darwin',
       arch: 'arm64',
       expectedSha256ByPlatform: { 'mac-arm64': goodSha },
-      fetchFn: fakeFetch,
+      fetchFn: fakeFetchFallbackSuccess,
       extractZipFn: async (_zipPath, destDir) => {
         const rel = resolveCftRelativeBinaryPath('mac-arm64');
         const target = join(destDir, ...rel);
@@ -409,9 +438,58 @@ test('CftInstaller supports Cloudflare mirror-first download, SHA-256 verificati
     assert.equal(snap.percent, 100);
     assert.ok(snap.binaryPath && existsSync(snap.binaryPath));
     assert.equal(requestedUrls.length, 2);
-    assert.ok(requestedUrls[0]?.startsWith(CFT_MIRROR_BASE_URL));
-    assert.ok(requestedUrls[1]?.startsWith(CFT_UPSTREAM_BASE_URL));
+    assert.ok(requestedUrls[0]?.startsWith(CFT_UPSTREAM_BASE_URL));
+    assert.ok(requestedUrls[1]?.startsWith(CFT_FALLBACK_MIRROR_BASE_URL));
     assert.equal(existsSync(staleDir), false, 'Old CfT version directory should be pruned');
+
+    // 2. Tampered npmmirror payload must be rejected by SHA-256 and never extracted
+    const tamperCache = makeTempDir('hi0-cft-tamper-');
+    let extractedTamper = false;
+    try {
+      const tamperInstaller = new CftInstaller({
+        cacheDir: tamperCache,
+        version: CFT_PINNED_VERSION,
+        platform: 'darwin',
+        arch: 'arm64',
+        expectedSha256ByPlatform: { 'mac-arm64': goodSha },
+        fetchFn: async (input) => {
+          const url = String(input);
+          if (url.startsWith(CFT_UPSTREAM_BASE_URL)) return new Response('down', { status: 503 });
+          return new Response(badZip, { status: 200, headers: { 'content-length': String(badZip.length) } });
+        },
+        extractZipFn: async () => {
+          extractedTamper = true;
+        },
+      });
+      const failSnap = await tamperInstaller.ensureInstalled();
+      assert.equal(failSnap.phase, 'error');
+      assert.match(failSnap.error || '', /SHA-256 mismatch/i);
+      assert.equal(extractedTamper, false);
+    } finally {
+      rmSync(tamperCache, { recursive: true, force: true });
+    }
+
+    // 3. Custom unpinned version without SHA-256 refuses third-party public fallback mirror
+    const unpinnedCache = makeTempDir('hi0-cft-unpinned-');
+    const unpinnedReqs: string[] = [];
+    try {
+      const unpinnedInstaller = new CftInstaller({
+        cacheDir: unpinnedCache,
+        version: '999.0.0.0',
+        platform: 'darwin',
+        arch: 'arm64',
+        fetchFn: async (input) => {
+          unpinnedReqs.push(String(input));
+          return new Response('down', { status: 503 });
+        },
+      });
+      const unpinnedSnap = await unpinnedInstaller.ensureInstalled();
+      assert.equal(unpinnedSnap.phase, 'error');
+      assert.equal(unpinnedReqs.length, 1, 'Must never hit unverified public fallback mirror without SHA-256');
+      assert.ok(unpinnedReqs[0]?.startsWith(CFT_UPSTREAM_BASE_URL));
+    } finally {
+      rmSync(unpinnedCache, { recursive: true, force: true });
+    }
 
     // detectHostBrowser must pick installed CfT ahead of system Chrome/Edge
     const expectedCftBin = buildCftBinaryPath(cacheDir, CFT_PINNED_VERSION, 'mac-arm64', 'darwin');
@@ -471,7 +549,7 @@ test('HostBrowserManager prefers CftInstaller binary and falls back gracefully t
         totalBytes: 100,
         percent: 100,
         speedBps: 0,
-        sourceUrl: `${CFT_MIRROR_BASE_URL}/mock.zip`,
+        sourceUrl: `${CFT_UPSTREAM_BASE_URL}/mock.zip`,
         binaryPath: '/cache/cft/Google Chrome for Testing',
         error: null,
         updatedAt: Date.now(),

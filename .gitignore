@@ -74,6 +74,5 @@ __pycache__/
 !/scripts/export-runtime-image.sh
 !/scripts/verify-release.mjs
 !/scripts/verify-fx.mjs
-!/scripts/sync-cft-mirror.mjs
 /docs/review/
 /docs/design/prototypes/

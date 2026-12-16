@@ -25,15 +25,22 @@ export type CftPlatform =
   | 'linux-arm64';
 
 export const CFT_PINNED_VERSION = '159.0.8154.107';
-export const CFT_MIRROR_BASE_URL = 'https://dl.hi0.app/deps/cft';
 export const CFT_UPSTREAM_BASE_URL = 'https://storage.googleapis.com/chrome-for-testing-public';
+export const CFT_FALLBACK_MIRROR_BASE_URL = 'https://cdn.npmmirror.com/binaries/chrome-for-testing';
 
 /**
- * Optional pinned SHA-256 digests populated by `scripts/sync-cft-mirror.mjs`.
- * When a digest is set for the current platform, `CftInstaller` strictly verifies
- * the downloaded archive before extraction regardless of mirror or upstream source.
+ * Official Google Chrome for Testing SHA-256 digests for `CFT_PINNED_VERSION`.
+ * Every download (from Google official storage or public fallback mirror) is strictly
+ * SHA-256 verified before extraction so third-party mirrors can never serve tampered bytes.
  */
-export const CFT_EXPECTED_SHA256: Partial<Record<CftPlatform, string>> = {};
+export const CFT_EXPECTED_SHA256: Readonly<Record<CftPlatform, string>> = {
+  'mac-arm64': 'fc62ec5f509e67da3e354f9ca1b65621965120fb7aa4dfa7e40521586b18351a',
+  'mac-x64': '922ce038d97d8280ec79fe32cd64c96177673ec1633350345d68a2cc733a9ebf',
+  win64: '7eac7362d6c9208bcc0add657aa0ea3db41d04f053c8315fed47e0fd36503b99',
+  win32: '0752bcda494b115701c7a3116c07cb2adf3098e411f5a1273c03ca2741ea92b8',
+  linux64: '76051ef38b0273029d6593f9a6667e626dc7b7ae1651d036c62986782777bc6c',
+  'linux-arm64': '622b5569caf0799a88ce7bea5c962c885f2bf61f9519d2e51dae33c9a9f5b2d4',
+};
 
 export type CftInstallPhase =
   | 'idle'
@@ -66,8 +73,11 @@ export interface CftInstallerLike {
 export interface CftInstallerOptions {
   cacheDir?: string;
   version?: string;
-  mirrorBaseUrl?: string | null;
+  /** Optional enterprise/private mirror override tried before Google official storage. */
+  customMirrorBaseUrl?: string | null;
   upstreamBaseUrl?: string;
+  /** Public community fallback mirror (defaults to npmmirror; pass `null` to disable). */
+  fallbackMirrorBaseUrl?: string | null;
   expectedSha256ByPlatform?: Partial<Record<CftPlatform, string>>;
   platform?: NodeJS.Platform;
   arch?: string;
@@ -175,8 +185,9 @@ export function buildCftBinaryPath(
 export function buildCftDownloadUrls(options: {
   version: string;
   cftPlatform: CftPlatform;
-  mirrorBaseUrl?: string | null;
+  customMirrorBaseUrl?: string | null;
   upstreamBaseUrl?: string;
+  fallbackMirrorBaseUrl?: string | null;
 }): string[] {
   const filename = `chrome-${options.cftPlatform}.zip`;
   const urls: string[] = [];
@@ -188,10 +199,16 @@ export function buildCftDownloadUrls(options: {
       urls.push(candidate);
     }
   };
-  // Cloudflare R2 mirror (`dl.hi0.app`) first for fast global + Mainland China delivery;
-  // official Google Storage bucket immediately follows as automatic fallback.
-  pushUrl(options.mirrorBaseUrl);
+  // 1. Optional enterprise/private mirror explicitly configured via HI0_CFT_MIRROR_URL
+  pushUrl(options.customMirrorBaseUrl);
+  // 2. Official Google Storage bucket (primary — Hi0 never hosts or redistributes CfT binaries)
   pushUrl(options.upstreamBaseUrl ?? CFT_UPSTREAM_BASE_URL);
+  // 3. Public CN community mirror fallback (strictly SHA-256 verified against Google official digest)
+  const fallback =
+    options.fallbackMirrorBaseUrl === undefined
+      ? CFT_FALLBACK_MIRROR_BASE_URL
+      : options.fallbackMirrorBaseUrl;
+  pushUrl(fallback);
   return urls;
 }
 
@@ -253,16 +270,19 @@ async function defaultExtractZip(
 }
 
 /**
- * Manages pinned, Google-signed Chrome for Testing binaries with Cloudflare R2 mirror
- * (`dl.hi0.app/deps/cft/...`) primary delivery and official Google Storage fallback.
+ * Manages pinned, Google-signed Chrome for Testing binaries downloaded on demand
+ * from Google's official storage bucket (`storage.googleapis.com`) with SHA-256-verified
+ * fallback to the public `npmmirror` community mirror. Hi0 does not host or redistribute
+ * Chrome binaries.
  */
 export class CftInstaller implements CftInstallerLike {
   private readonly cacheDir: string;
   private readonly version: string;
   private readonly platform: NodeJS.Platform;
   private readonly cftPlatform: CftPlatform | null;
-  private readonly mirrorBaseUrl: string | null;
+  private readonly customMirrorBaseUrl: string | null;
   private readonly upstreamBaseUrl: string;
+  private readonly fallbackMirrorBaseUrl: string | null;
   private readonly expectedSha256ByPlatform: Partial<Record<CftPlatform, string>>;
   private readonly fetchFn: typeof fetch;
   private readonly extractZipFn: (
@@ -283,20 +303,38 @@ export class CftInstaller implements CftInstallerLike {
     this.version = options.version?.trim() || env.HI0_CFT_VERSION?.trim() || CFT_PINNED_VERSION;
     const home = options.homeDir ?? homedir();
     this.cacheDir = options.cacheDir ?? resolveDefaultCftCacheDir(env, this.platform, home);
-    this.mirrorBaseUrl =
-      options.mirrorBaseUrl !== undefined
-        ? options.mirrorBaseUrl
-        : env.HI0_CFT_MIRROR_BASE_URL !== undefined
-          ? env.HI0_CFT_MIRROR_BASE_URL.trim() || null
-          : CFT_MIRROR_BASE_URL;
+
+    const envMirrorRaw = (env.HI0_CFT_MIRROR_URL ?? env.HI0_CFT_MIRROR_BASE_URL)?.trim();
+    const envDisablesFallback =
+      envMirrorRaw !== undefined &&
+      ['0', 'false', 'off', 'none'].includes(envMirrorRaw.toLowerCase());
+
+    this.customMirrorBaseUrl =
+      options.customMirrorBaseUrl !== undefined
+        ? options.customMirrorBaseUrl?.trim() || null
+        : envMirrorRaw && !envDisablesFallback
+          ? envMirrorRaw
+          : null;
     this.upstreamBaseUrl = options.upstreamBaseUrl?.trim() || CFT_UPSTREAM_BASE_URL;
-    this.expectedSha256ByPlatform = options.expectedSha256ByPlatform ?? CFT_EXPECTED_SHA256;
+    this.fallbackMirrorBaseUrl =
+      options.fallbackMirrorBaseUrl !== undefined
+        ? options.fallbackMirrorBaseUrl?.trim() || null
+        : envDisablesFallback
+          ? null
+          : CFT_FALLBACK_MIRROR_BASE_URL;
+    this.expectedSha256ByPlatform =
+      options.expectedSha256ByPlatform ??
+      (this.version === CFT_PINNED_VERSION ? CFT_EXPECTED_SHA256 : {});
     this.fetchFn = options.fetchFn ?? fetch;
     this.extractZipFn = options.extractZipFn ?? defaultExtractZip;
-    this.stallTimeoutMs = options.stallTimeoutMs ?? 30_000;
+    this.stallTimeoutMs = options.stallTimeoutMs ?? 20_000;
 
-    this.allowedHosts = new Set(['dl.hi0.app', 'storage.googleapis.com']);
-    for (const raw of [this.mirrorBaseUrl, this.upstreamBaseUrl]) {
+    this.allowedHosts = new Set(['storage.googleapis.com', 'cdn.npmmirror.com']);
+    for (const raw of [
+      this.customMirrorBaseUrl,
+      this.upstreamBaseUrl,
+      this.fallbackMirrorBaseUrl,
+    ]) {
       if (!raw) continue;
       try {
         this.allowedHosts.add(new URL(raw).hostname.toLowerCase());
@@ -385,9 +423,11 @@ export class CftInstaller implements CftInstallerLike {
     const urls = buildCftDownloadUrls({
       version: this.version,
       cftPlatform,
-      mirrorBaseUrl: this.mirrorBaseUrl,
+      customMirrorBaseUrl: this.customMirrorBaseUrl,
       upstreamBaseUrl: this.upstreamBaseUrl,
+      fallbackMirrorBaseUrl: this.fallbackMirrorBaseUrl,
     });
+    const cleanFallbackBase = this.fallbackMirrorBaseUrl?.replace(/\/+$/, '') || null;
 
     let lastError = 'No download URLs configured for Chrome for Testing';
     let downloadedFrom: string | null = null;
@@ -395,6 +435,16 @@ export class CftInstaller implements CftInstallerLike {
     for (const url of urls) {
       if (!isAllowedCftUrl(url, this.allowedHosts)) {
         lastError = `Rejected non-allowlisted CfT download URL: ${url}`;
+        continue;
+      }
+
+      const isPublicFallbackMirror = Boolean(
+        cleanFallbackBase &&
+          url.startsWith(`${cleanFallbackBase}/`) &&
+          !url.startsWith(`${this.upstreamBaseUrl.replace(/\/+$/, '')}/`),
+      );
+      if (isPublicFallbackMirror && !expectedSha) {
+        lastError = `Skipped public fallback mirror without pinned SHA-256: ${url}`;
         continue;
       }
 
