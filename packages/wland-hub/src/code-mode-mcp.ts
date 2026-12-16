@@ -35,14 +35,14 @@ export const CODE_MODE_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] 
   {
     name: 'hi0_search',
     description:
-      'Discover live Hi0 Computer state (open windows, installed apps, linked /projects mounts, devPorts, controlState, recentSessions) AND search code recipes + hi0 SDK signatures. Call once at task start (optionally with query like "spreadsheet", "webpage", "pdf", "chart", "browser") and pass declare={action:"new_session", sessionTitle, turnTitle}.',
+      'Discover live Hi0 Computer state (open windows, installed apps, linked /projects mounts, devPorts, controlState, recentSessions) AND search code recipes + hi0 SDK signatures. Call once at task start (optionally with query like "deploy", "spreadsheet", "webpage", "pdf", "chart", "browser") and pass declare={action:"new_session", sessionTitle, turnTitle}.',
     inputSchema: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
           description:
-            'Optional topic/app query (e.g. "spreadsheet", "webpage", "pdf", "chart", "browser") to fetch matching code recipes.',
+            'Optional topic/app query (e.g. "deploy", "spreadsheet", "webpage", "pdf", "chart", "browser") to fetch matching code recipes.',
         },
         includeSdk: {
           type: 'boolean',

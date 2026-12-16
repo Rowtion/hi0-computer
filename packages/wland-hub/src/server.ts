@@ -986,8 +986,21 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getLocale: () => (systemPreferences.language === 'zh-Hans' ? 'zh-Hans' : 'en'),
   });
 
+  let devPortProxyRef: DevPortProxyManager | null = null;
+
   const isAllowedHostBrowserDevPortUrl = (u: URL): boolean =>
     isAllowedDevPortUrl(u, actualPort ?? port);
+
+  const isAllowedHostBrowserOAuthCallbackUrl = (u: URL): boolean => {
+    if (u.protocol !== 'http:') return false;
+    const h = u.hostname.toLowerCase();
+    if (h !== 'localhost' && h !== '127.0.0.1') return false;
+    const targetPort = u.port ? Number.parseInt(u.port, 10) : 80;
+    const hubPort = actualPort ?? port;
+    if (!Number.isInteger(targetPort) || targetPort < 1024 || targetPort > 65535) return false;
+    if (hubPort > 0 && targetPort === hubPort) return false;
+    return Boolean(devPortProxyRef?.hasActiveOAuthCallback(targetPort));
+  };
 
   const resolveHostBrowserDevPortUrl = (guestPort: number, suffix = '/'): string | null => {
     const hubPort = actualPort ?? port;
@@ -998,7 +1011,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
   };
 
   const isAllowedHostBrowserLoopbackUrl = (u: URL): boolean =>
-    workspacePreview.isAllowedPreviewUrl(u) || isAllowedHostBrowserDevPortUrl(u);
+    workspacePreview.isAllowedPreviewUrl(u) ||
+    isAllowedHostBrowserDevPortUrl(u) ||
+    isAllowedHostBrowserOAuthCallbackUrl(u);
 
   const egressProxy = new HostEgressProxy({
     getPolicy: () => ({
@@ -1010,6 +1025,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
     browserLoopbackAllow: (req) =>
       workspacePreview.isAllowedBrowserLoopbackRequest(req) ||
       isAllowedHostBrowserDevPortUrl(req.url),
+    browserLoopbackRewrite: (req) => {
+      const hubPort = actualPort ?? port;
+      if (!hubPort || hubPort <= 0) return null;
+      if (!isAllowedHostBrowserOAuthCallbackUrl(req.url)) return null;
+      return {
+        dialHost: '127.0.0.1',
+        dialPort: hubPort,
+        forwardHostHeader: `${req.port}.hi0.localhost:${hubPort}`,
+        stripOrigin: true,
+      };
+    },
   });
 
   const vmRuntimeForGateway: VmRuntimeKind =
@@ -1646,7 +1672,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     });
   }
 
-  let devPortProxyRef: DevPortProxyManager | null = null;
   function findLinkedFolderForHostPath(
     rawInput: string,
   ):
@@ -1759,6 +1784,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     activeCodeModeAborts,
     getMcpRuntime: () => mcpRuntime,
     getHostBrowser: () => hostBrowserInstance,
+    getDevPortProxy: () => devPortProxyRef,
+    getHubPort: () => actualPort ?? port,
     getShadow: () => shadow,
     getSessionTracker: () => sessionTracker,
     getCurrentSpaceState: () => currentSpaceState,
@@ -2693,7 +2720,26 @@ export async function createHubServer(options: HubServerOptions = {}) {
         hubPort: actualPort ?? port,
         ports,
         aliases: devPortProxy.listAliases(),
+        oauthCallbacks: devPortProxy.listOAuthCallbacks(),
       });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/dev-ports/oauth-callback') {
+      const body = (await readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
+      const targetPort = Number(body.port);
+      const ttlSeconds = typeof body.ttlSeconds === 'number' ? body.ttlSeconds : 300;
+      const outcome = devPortProxy.allowOAuthCallback(targetPort, ttlSeconds * 1000);
+      sendJson(res, outcome.ok ? 200 : 400, outcome);
+      return;
+    }
+
+    if (req.method === 'DELETE' && url.pathname === '/api/dev-ports/oauth-callback') {
+      const targetPort = Number(url.searchParams.get('port'));
+      const revoked = Number.isInteger(targetPort)
+        ? devPortProxy.revokeOAuthCallback(targetPort)
+        : false;
+      sendJson(res, 200, { ok: true, port: targetPort, revoked });
       return;
     }
 

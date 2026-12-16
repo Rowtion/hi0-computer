@@ -17,6 +17,10 @@ hi0.app.launch("chromium", args=["https://example.com"], layout="maximize")
 hi0.app.launch("libreoffice-calc", args=[out], layout="maximize")
 hi0.app.window("focus", app="chromium")                       # focus|close|minimize|maximize|bounds|navigate|list
 hi0.app.window("bounds", app="vscode", layout="left")         # layout: maximize|left|right|center
+hi0.app.expose("my-app", 5173)                                # named preview URL: http://my-app.hi0.localhost:<hubPort>
+hi0.app.unexpose("my-app")                                    # remove named preview alias
+hi0.app.allow_oauth_callback(8976, ttl_sec=300)               # tunnel Host Browser http://localhost:8976/* OAuth redirect into container (JS: allowOAuthCallback)
+hi0.app.revoke_oauth_callback(8976)                           # revoke OAuth callback early (JS: revokeOAuthCallback)
 
 # Semantic observation & GUI input (keep loops in code!)
 snap = hi0.ui.snapshot(app="chromium", query="Sign in", max_nodes=80)  # compact line-oriented @e text snapshot (60%+ fewer tokens)
@@ -37,6 +41,9 @@ hi0.ui.act("batch", app="libreoffice-calc", steps=[
 hi0.ui.pointer("drag", x=120, y=180, endX=460, endY=320, app="inkscape")
 hi0.ui.wait(400)                                                       # local sleep (0 RPC cost)
 hi0.ui.wait(2000, settled=True)                                        # wait for UI frame settle
+hi0.ui.console(level="error")                                          # live browser console errors & exceptions
+hi0.ui.network(failed_only=True)                                       # live browser 4xx/5xx & failed requests
+hi0.ui.dialogs()                                                       # auto-handled alert/confirm/prompt logs & policy
 
 # Workspace & host files (or use standard Python open() / Node fs directly)
 hi0.files.list("/workspace/out")
@@ -68,6 +75,9 @@ Build Markdown, HTML->PDF, or `.docx` (`python-docx`) in Python, optionally conv
 hi0.app.launch("vscode", args=["/workspace/project"], layout="left")
 hi0.app.launch("chromium", args=["http://127.0.0.1:4173"], layout="right")
 ```
+
+### 5. Deploy & Preview a GitHub Repo or Project
+Call `hi0_search("deploy")` for the full Hi0 deployment playbook. Clone into `/workspace/apps/<name>`, start the server on a free port, call `hi0.app.expose(name, port)` to get `http://<name>.hi0.localhost:<hubPort>`, launch it in Chromium, and verify with `hi0.ui.console(level="error")` + `hi0.ui.network(failed_only=True)` + `includeScreenshot: true`. For external deploy CLIs needing browser OAuth on `http://localhost:<port>`, call `hi0.app.allow_oauth_callback(port)` before `human_takeover(kind="login")`.
 
 ## Troubleshooting & Skills CLI
 

@@ -69,6 +69,23 @@ export function createMcpActionRunner(deps: {
   activeCodeModeAborts: Set<AbortController>;
   getMcpRuntime: () => ReturnType<typeof createMcpRuntime>;
   getHostBrowser?: () => HostBrowserLike | null;
+  getDevPortProxy?: () => {
+    setAlias(name: string, port: number): { ok: boolean; alias?: string; port?: number; error?: string };
+    removeAlias(name: string): boolean;
+    allowOAuthCallback(
+      port: number,
+      ttlMs?: number,
+    ): {
+      ok: boolean;
+      port?: number;
+      expiresAt?: number;
+      ttlSeconds?: number;
+      callbackOrigin?: string;
+      error?: string;
+    };
+    revokeOAuthCallback(port: number): boolean;
+  } | null;
+  getHubPort?: () => number;
   getShadow: () => ShadowCompositor | undefined;
   getSessionTracker: () => ActivitySessionTracker | null;
   getCurrentSpaceState: () => SpaceState;
@@ -985,6 +1002,109 @@ export function createMcpActionRunner(deps: {
                         limit: typeof p.limit === 'number' ? p.limit : undefined,
                         clear: p.clear === true,
                       }),
+                    };
+                  }
+
+                  if (rpcReq.method === '__hi0_dev_port_expose__') {
+                    const proxy = deps.getDevPortProxy?.();
+                    if (!proxy) {
+                      return {
+                        id: rpcReq.id,
+                        ok: false,
+                        error: { code: 'INTERNAL_ERROR', message: 'DevPortProxy is unavailable' },
+                      };
+                    }
+                    const p = rpcReq.params ?? {};
+                    const name = typeof p.name === 'string' ? p.name : '';
+                    const targetPort = Number(p.port);
+                    const outcome = proxy.setAlias(name, targetPort);
+                    if (!outcome.ok || !outcome.alias) {
+                      return {
+                        id: rpcReq.id,
+                        ok: false,
+                        error: {
+                          code: 'INVALID_PARAMS',
+                          message: outcome.error ?? 'Failed to register dev port alias',
+                        },
+                      };
+                    }
+                    const hubPort = deps.getHubPort?.() ?? 0;
+                    const url =
+                      hubPort > 0
+                        ? `http://${outcome.alias}.hi0.localhost:${hubPort}`
+                        : `http://${outcome.alias}.hi0.localhost`;
+                    return {
+                      id: rpcReq.id,
+                      ok: true,
+                      data: {
+                        ok: true,
+                        alias: outcome.alias,
+                        port: outcome.port,
+                        url,
+                        portlessUrl: url,
+                      },
+                    };
+                  }
+
+                  if (rpcReq.method === '__hi0_dev_port_unexpose__') {
+                    const proxy = deps.getDevPortProxy?.();
+                    if (!proxy) {
+                      return {
+                        id: rpcReq.id,
+                        ok: false,
+                        error: { code: 'INTERNAL_ERROR', message: 'DevPortProxy is unavailable' },
+                      };
+                    }
+                    const p = rpcReq.params ?? {};
+                    const name = typeof p.name === 'string' ? p.name : '';
+                    const removed = proxy.removeAlias(name);
+                    return {
+                      id: rpcReq.id,
+                      ok: true,
+                      data: { ok: true, name: name.trim().toLowerCase(), removed },
+                    };
+                  }
+
+                  if (rpcReq.method === '__hi0_oauth_callback__') {
+                    const proxy = deps.getDevPortProxy?.();
+                    if (!proxy) {
+                      return {
+                        id: rpcReq.id,
+                        ok: false,
+                        error: { code: 'INTERNAL_ERROR', message: 'DevPortProxy is unavailable' },
+                      };
+                    }
+                    const p = rpcReq.params ?? {};
+                    const targetPort = Number(p.port);
+                    if (p.revoke === true) {
+                      const revoked = proxy.revokeOAuthCallback(targetPort);
+                      return {
+                        id: rpcReq.id,
+                        ok: true,
+                        data: { ok: true, port: targetPort, revoked },
+                      };
+                    }
+                    const rawTtlSec =
+                      typeof p.ttlSeconds === 'number'
+                        ? p.ttlSeconds
+                        : typeof p.ttl_sec === 'number'
+                          ? p.ttl_sec
+                          : 300;
+                    const outcome = proxy.allowOAuthCallback(targetPort, rawTtlSec * 1000);
+                    if (!outcome.ok) {
+                      return {
+                        id: rpcReq.id,
+                        ok: false,
+                        error: {
+                          code: 'INVALID_PARAMS',
+                          message: outcome.error ?? 'Invalid guest OAuth callback port',
+                        },
+                      };
+                    }
+                    return {
+                      id: rpcReq.id,
+                      ok: true,
+                      data: outcome,
                     };
                   }
 

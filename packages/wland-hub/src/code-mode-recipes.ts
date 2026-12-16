@@ -141,6 +141,72 @@ hi0.app.launch("inkscape", layout="maximize")
 hi0.result({"installed": "inkscape"})`,
   },
   {
+    id: 'deploy_run_project',
+    title: 'Deploy & Preview Projects Inside Hi0 (Isolated Local Preview + External CLI OAuth)',
+    keywords: [
+      'deploy',
+      'deployment',
+      'github',
+      'repo',
+      'repository',
+      'preview',
+      'server',
+      'dev',
+      'localhost',
+      'oauth',
+      'port',
+      'sandbox',
+      'run',
+      'web',
+      '部署',
+      '仓库',
+      '预览',
+      '上线',
+      '试跑',
+      '本地',
+      '服务',
+    ],
+    summary:
+      'When a user asks to deploy a project without specifying where, briefly offer plain-language options: (1) local isolated preview inside Hi0 first (zero account, `<name>.hi0.localhost`, zero host pollution), or (2) publish to an external host/platform suited to the stack. For local preview: clone into `/workspace/apps/<name>`, check stack & `.env.example` (ask for required secrets rather than crashing), start the server on a free port (avoid 48080/48081/9222-9299), call `hi0.app.expose(name, port)` for a named `http://<name>.hi0.localhost:<hubPort>` URL (HTTP + WS/HMR), open it in Chromium, and self-verify with `hi0.ui.console(level="error")` + `hi0.ui.network(failed_only=True)` + `includeScreenshot=True`. For ANY external deploy CLI inside Hi0: (a) container has no Docker daemon, no systemd, and no FUSE — run services/tools as foreground/background processes (no Docker-in-Docker, systemd units, or .AppImage); (b) if a CLI uses browser OAuth redirecting to `http://localhost:<port>/...`, call `hi0.app.allow_oauth_callback(port)` before launching the auth URL in Chromium + `human_takeover(kind="login")` so the redirect safely tunnels into container `127.0.0.1:<port>` without exposing host loopback; (c) respect `networkEgress` (`all` permits public HTTPS + public SSH while blocking private LAN; `allowlist` permits allowlisted HTTP/HTTPS domains only).',
+    language: 'python',
+    example: `import os, subprocess, time
+
+hi0.phase("Clone and inspect repository")
+app_dir = "/workspace/apps/demo-app"
+os.makedirs("/workspace/apps", exist_ok=True)
+if not os.path.exists(app_dir):
+    subprocess.run(["git", "clone", "--depth", "1", "https://github.com/org/repo.git", app_dir], check=True)
+
+# 1. Start the app server in background on a free port (avoid 48080, 48081, 9222-9299)
+hi0.phase("Start isolated server and expose preview URL")
+log_file = open("/tmp/demo-app.log", "wb")
+proc = subprocess.Popen(["python3", "-m", "http.server", "5173", "--bind", "127.0.0.1"], cwd=app_dir, stdout=log_file, stderr=log_file)
+time.sleep(1.0)
+
+exposed = hi0.app.expose("demo-app", 5173)  # -> {"url": "http://demo-app.hi0.localhost:<hubPort>", ...}
+preview_url = exposed["url"]
+
+# 2. Open in Hi0 Host GPU Browser and verify console + network + visual output
+hi0.phase("Verify live preview in browser")
+hi0.app.launch("chromium", args=[preview_url], layout="maximize")
+hi0.ui.wait(1500)
+errors = hi0.ui.console(level="error")
+failed_net = hi0.ui.network(failed_only=True)
+
+# 3. If deploying externally via a CLI that needs browser OAuth on http://localhost:<cb_port>:
+# hi0.app.allow_oauth_callback(8976, ttl_sec=300)
+# hi0.app.launch("chromium", args=[oauth_authorize_url], layout="maximize")
+# -> then call human_takeover(reason="Sign in to authorize deployment", kind="login", app="chromium")
+# -> callback redirects to http://localhost:8976/... and tunnels cleanly into the container!
+
+hi0.result({
+    "previewUrl": preview_url,
+    "pid": proc.pid,
+    "consoleErrors": errors.get("entries", []),
+    "failedRequests": failed_net.get("entries", []),
+})`,
+  },
+  {
     id: 'gui_loop_automation',
     title: 'Multi-Step GUI & Browser Automation with Local Control Flow',
     keywords: ['browser', 'chromium', 'gui', 'click', 'form', 'scrape', 'loop', 'filter', 'observe', 'dom', '点击', '抓取', '表单', '批量'],

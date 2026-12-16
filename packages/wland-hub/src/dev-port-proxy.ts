@@ -223,6 +223,7 @@ export class DevPortProxyManager {
 
   private readonly aliases = new Map<string, number>();
   private readonly forwards = new Map<number, ActiveHostForward>();
+  private readonly oauthCallbacks = new Map<number, number>();
   private cachedPorts: { at: number; ports: DiscoveredGuestPort[] } | null = null;
 
   constructor(options: DevPortProxyManagerOptions) {
@@ -293,6 +294,87 @@ export class DevPortProxyManager {
 
   listAliases(): Record<string, number> {
     return Object.fromEntries(this.aliases.entries());
+  }
+
+  private pruneExpiredOAuthCallbacks(now = Date.now()): void {
+    for (const [port, expiresAt] of this.oauthCallbacks.entries()) {
+      if (expiresAt <= now) {
+        this.oauthCallbacks.delete(port);
+      }
+    }
+  }
+
+  /**
+   * Temporarily allow Host GPU Browser OAuth redirects targeting `http://localhost:<guestPort>/*`
+   * to be tunneled strictly into the isolated guest container's `127.0.0.1:<guestPort>` via
+   * DevPortProxy (never dialing host loopback services). Expires automatically after `ttlMs`.
+   */
+  allowOAuthCallback(
+    guestPort: number,
+    ttlMs = 5 * 60_000,
+  ): {
+    ok: boolean;
+    port?: number;
+    expiresAt?: number;
+    ttlSeconds?: number;
+    callbackOrigin?: string;
+    error?: string;
+  } {
+    const hubPort = this.getHubPort();
+    if (
+      !Number.isInteger(guestPort) ||
+      guestPort < 1024 ||
+      !isValidDevPort(guestPort) ||
+      (hubPort > 0 && guestPort === hubPort)
+    ) {
+      return {
+        ok: false,
+        error: `Invalid or reserved guest OAuth callback port: ${String(guestPort)}`,
+      };
+    }
+    const now = Date.now();
+    this.pruneExpiredOAuthCallbacks(now);
+    const clampedTtlMs = Math.max(
+      10_000,
+      Math.min(15 * 60_000, Number.isFinite(ttlMs) ? Math.round(ttlMs) : 5 * 60_000),
+    );
+    if (!this.oauthCallbacks.has(guestPort) && this.oauthCallbacks.size >= 16) {
+      const oldestKey = this.oauthCallbacks.keys().next().value;
+      if (typeof oldestKey === 'number') {
+        this.oauthCallbacks.delete(oldestKey);
+      }
+    }
+    const expiresAt = now + clampedTtlMs;
+    this.oauthCallbacks.set(guestPort, expiresAt);
+    return {
+      ok: true,
+      port: guestPort,
+      expiresAt,
+      ttlSeconds: Math.round(clampedTtlMs / 1000),
+      callbackOrigin: `http://localhost:${guestPort}`,
+    };
+  }
+
+  revokeOAuthCallback(guestPort: number): boolean {
+    return this.oauthCallbacks.delete(guestPort);
+  }
+
+  hasActiveOAuthCallback(guestPort: number, now = Date.now()): boolean {
+    const expiresAt = this.oauthCallbacks.get(guestPort);
+    if (expiresAt === undefined) return false;
+    if (expiresAt <= now) {
+      this.oauthCallbacks.delete(guestPort);
+      return false;
+    }
+    return true;
+  }
+
+  listOAuthCallbacks(now = Date.now()): Array<{ port: number; expiresAt: number }> {
+    this.pruneExpiredOAuthCallbacks(now);
+    return Array.from(this.oauthCallbacks.entries()).map(([port, expiresAt]) => ({
+      port,
+      expiresAt,
+    }));
   }
 
   async discoverPorts(forceFresh = false): Promise<DiscoveredGuestPort[]> {
@@ -380,6 +462,7 @@ export class DevPortProxyManager {
   async resolvePortForHost(parsed: ParsedPortlessHost): Promise<number | null> {
     if (parsed.directPort !== null) {
       if (!isValidDevPort(parsed.directPort)) return null;
+      if (this.hasActiveOAuthCallback(parsed.directPort)) return parsed.directPort;
       // Only allow proxying to explicitly aliased or actively discovered guest dev ports
       for (const aliasedPort of this.aliases.values()) {
         if (aliasedPort === parsed.directPort) return parsed.directPort;
@@ -519,7 +602,10 @@ export class DevPortProxyManager {
           method: req.method ?? 'GET',
           path: req.url ?? '/',
           headers: fwdHeaders,
-          agent: false,
+          // NOTE: Do NOT set `agent: false` alongside `createConnection`!
+          // In Node.js, `agent: false` constructs a fresh default http.Agent that ignores
+          // `options.createConnection` and dials host localhost:<guestPort> directly instead of
+          // using the guest container CONNECT tunnel socket `upstream`.
           createConnection: () => upstream,
         },
         (proxyRes) => {
@@ -761,6 +847,7 @@ export class DevPortProxyManager {
   }
 
   async close(): Promise<void> {
+    this.oauthCallbacks.clear();
     const entries = Array.from(this.forwards.values());
     this.forwards.clear();
     await Promise.all(

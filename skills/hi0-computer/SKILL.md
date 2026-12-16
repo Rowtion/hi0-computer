@@ -13,7 +13,7 @@ Always load live, version-matched capabilities directly from the running Hi0 run
 
 1. **Orient dynamically once (`hi0_search`)**
    - Call `hi0_search` at task start to fetch the version-matched `hi0` SDK reference, topic code recipes, compact window snapshot (`@w1`, `@w2`, ...), installed apps, active `/host/<project>` mounts, `devPorts`, `networkEgress` policy (`all` | `allowlist` | `none`), and control state.
-   - Pass a topic `query` (e.g. `"spreadsheet"`, `"webpage"`, `"pdf"`, `"chart"`, `"browser"`) and `declare: { action: "new_session" | "new_turn", sessionTitle, turnTitle }` in the user's language.
+   - Pass a topic `query` (e.g. `"deploy"`, `"spreadsheet"`, `"webpage"`, `"pdf"`, `"chart"`, `"browser"`) and `declare: { action: "new_session" | "new_turn", sessionTitle, turnTitle }` in the user's language.
    - Only pass `workspacePath` when the task explicitly operates on files inside a host project directory; omit it for standalone web research, reports, charts, HTML digests, or deliverables in the Hi0 Space.
    - *Done when* you know the target mount/output path, relevant running windows, network egress mode, and applicable recipe.
 
@@ -44,5 +44,6 @@ Always load live, version-matched capabilities directly from the running Hi0 run
 - **Respect network egress policy**: if `hi0_search` reports `networkEgress.mode === "none"` (offline) or `"allowlist"`, do not spin retrying blocked external URLs — work offline or tell the user which domain needs allowlisting.
 - **Keep summaries compact**: pass `@e` refs returned by `hi0.ui.snapshot()` / `hi0.ui.observe()` or logical `(x, y)` coordinates to `hi0.ui.click(...)`; filter inside code and return concise summaries via `hi0.result(...)`.
 - **Keep deliverables clean**: reserve `hi0.deliver(...)` for finished user files; leave scratch scripts, debug screenshots, and auxiliary `.css`/`.js` helpers undeclared.
+- **Deploy & preview projects cleanly**: when asked to run or deploy a repository/app in Hi0, call `hi0_search("deploy")` first; if the user did not specify a destination, briefly clarify local isolated preview (`hi0.app.expose(name, port)` -> `http://<name>.hi0.localhost:<hubPort>`) vs publishing online, verify live pages with `hi0.ui.console(level="error")` + `hi0.ui.network(failed_only=True)`, and use `hi0.app.allow_oauth_callback(port)` before `human_takeover(kind="login")` whenever a CLI needs a `http://localhost:<port>` OAuth redirect.
 - **Avoid loopback console recursion**: serve preview servers on a free port (such as `4173` or `5173`) or open `file:///workspace/...` directly rather than Hi0's own hub port.
 - **Verify visually before claiming success**: inspect the screenshot returned by `includeScreenshot: true` (or a targeted `hi0_screenshot`) whenever visual layout, charts, diagrams, or rendered webpages matter.

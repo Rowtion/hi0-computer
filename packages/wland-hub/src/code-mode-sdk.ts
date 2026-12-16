@@ -141,6 +141,22 @@ class _AppNamespace:
             params["url"] = url
         return _rpc("app_window", params)
 
+    def expose(self, name, port):
+        """Register a named portless preview URL (http://<name>.hi0.localhost:<hubPort>) for a container server port."""
+        return _rpc("__hi0_dev_port_expose__", {"name": str(name), "port": int(port)})
+
+    def unexpose(self, name):
+        """Remove a previously registered named portless preview alias."""
+        return _rpc("__hi0_dev_port_unexpose__", {"name": str(name)})
+
+    def allow_oauth_callback(self, port, ttl_sec=300):
+        """Temporarily tunnel Host Browser OAuth redirects to http://localhost:<port>/* into container 127.0.0.1:<port>."""
+        return _rpc("__hi0_oauth_callback__", {"port": int(port), "ttlSeconds": int(ttl_sec)})
+
+    def revoke_oauth_callback(self, port):
+        """Immediately revoke a temporary container OAuth loopback callback tunnel."""
+        return _rpc("__hi0_oauth_callback__", {"port": int(port), "revoke": True})
+
 
 class _UiNamespace:
     def observe(self, app=None, query=None, channel=None, max_nodes=80, fmt=None, **extra):
@@ -491,6 +507,15 @@ const hi0 = {
       return rpc('app_launch', { app, ...opts });
     },
     window: (action, opts = {}) => rpc('app_window', { action, ...opts }),
+    expose: (name, port) => rpc('__hi0_dev_port_expose__', { name: String(name), port: Number(port) }),
+    unexpose: (name) => rpc('__hi0_dev_port_unexpose__', { name: String(name) }),
+    allowOAuthCallback: (port, opts = {}) =>
+      rpc('__hi0_oauth_callback__', {
+        port: Number(port),
+        ...(typeof opts === 'number' ? { ttlSeconds: opts } : opts),
+      }),
+    revokeOAuthCallback: (port) =>
+      rpc('__hi0_oauth_callback__', { port: Number(port), revoke: true }),
   },
   ui: {
     observe: (opts = {}) => rpc('ui_observe', typeof opts === 'string' ? { app: opts } : opts),
@@ -1044,6 +1069,8 @@ hi0 SDK (pre-imported in hi0_execute for both Python and JavaScript):
   hi0.app.list()                                       # Live windows[{windowId, appId, title, ...}], installed apps, linkedFolders, devPorts
   hi0.app.launch(app, args?, layout?, bounds?)         # Launch app/URL/file ("maximize"|"left"|"right"|"center")
   hi0.app.window(action, app?, windowId?, layout?)     # focus|close|minimize|maximize|bounds|navigate|list (accepts @w1 short refs!)
+  hi0.app.expose(name, port) / hi0.app.unexpose(name)  # Bind/remove named preview URL \`http://<name>.hi0.localhost:<hubPort>\` for a container dev server
+  hi0.app.allow_oauth_callback(port, ttl_sec=300)      # Tunnel Host Browser \`http://localhost:<port>/*\` OAuth callbacks safely into container \`127.0.0.1:<port>\` (JS: allowOAuthCallback / revokeOAuthCallback)
   hi0.ui.snapshot(app?, query?, channel?, max_nodes?)  # Compact line-oriented @e text snapshot (~60% fewer tokens; preferred for LLM inspection!)
   hi0.ui.observe(app?, query?, channel?, maxNodes?)    # Structured JSON accessibility/DOM tree (filter inside script — never dump raw tree to LLM!)
   hi0.ui.click(target_or_ref, x?, y?, app?)            # Click an @e ref (from ui.observe/snapshot), a visible text label (query), or logical coords (x, y)

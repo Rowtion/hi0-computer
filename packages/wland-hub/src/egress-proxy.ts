@@ -464,6 +464,24 @@ export type BrowserLoopbackAllowFn = (req: {
   port: number;
 }) => boolean;
 
+export interface BrowserLoopbackRewriteResult {
+  /** Always loopback IP hosting Hi0's controlled DevPortProxy endpoint (never direct host target). */
+  dialHost: '127.0.0.1';
+  /** Controlled host port to dial (e.g. Hi0 Hub port serving DevPortProxy). */
+  dialPort: number;
+  /** Upstream Host header selecting the guest dev port (e.g. `8976.hi0.localhost:17700`). */
+  forwardHostHeader: string;
+  /** Strip browser Origin/Authorization headers (e.g. cross-origin OAuth redirects sending Origin: null). */
+  stripOrigin?: boolean;
+}
+
+export type BrowserLoopbackRewriteFn = (req: {
+  method: string;
+  rawUrl: string;
+  url: URL;
+  port: number;
+}) => BrowserLoopbackRewriteResult | null;
+
 export interface HostEgressProxyOptions {
   getPolicy: () => NetworkEgressPolicy;
   host?: string;
@@ -478,6 +496,13 @@ export interface HostEgressProxyOptions {
    * Never applies to the container listener.
    */
   browserLoopbackAllow?: BrowserLoopbackAllowFn;
+  /**
+   * Optional narrow L7 loopback rewrite evaluated ONLY on the `browser` listener
+   * for short-lived container OAuth callbacks (`http://localhost:<guestPort>/*`),
+   * forwarding them strictly through Hi0 Hub's DevPortProxy into the isolated container
+   * rather than dialing host loopback services. Never applies to the container listener.
+   */
+  browserLoopbackRewrite?: BrowserLoopbackRewriteFn;
   /** Optional Fake-IP TUN interface detector override (primarily for deterministic unit tests). */
   detectFakeIpTun?: () => boolean;
   onViolation?: (event: EgressViolationEvent) => void;
@@ -578,6 +603,7 @@ export class HostEgressProxy {
   private readonly lookupImpl?: DnsLookupFn;
   private readonly detectFakeIpTun: () => boolean;
   private browserLoopbackAllow: BrowserLoopbackAllowFn | null;
+  private browserLoopbackRewrite: BrowserLoopbackRewriteFn | null;
   private readonly onViolation?: (event: EgressViolationEvent) => void;
   private readonly violations = new EgressViolationStore(100);
   private server: Server | null = null;
@@ -598,11 +624,16 @@ export class HostEgressProxy {
     this.lookupImpl = options.lookupImpl;
     this.detectFakeIpTun = options.detectFakeIpTun ?? hasActiveFakeIpTunInterface;
     this.browserLoopbackAllow = options.browserLoopbackAllow ?? null;
+    this.browserLoopbackRewrite = options.browserLoopbackRewrite ?? null;
     this.onViolation = options.onViolation;
   }
 
   setBrowserLoopbackAllow(fn: BrowserLoopbackAllowFn | null): void {
     this.browserLoopbackAllow = fn;
+  }
+
+  setBrowserLoopbackRewrite(fn: BrowserLoopbackRewriteFn | null): void {
+    this.browserLoopbackRewrite = fn;
   }
 
   private createListenerServer(source: EgressViolationSource): Server {
@@ -1206,9 +1237,35 @@ export class HostEgressProxy {
         }),
       );
 
+    const isOAuthLoopbackCandidate =
+      !isAllowedBrowserLoopback &&
+      source === 'browser' &&
+      targetUrl.protocol === 'http:' &&
+      (method === 'GET' || method === 'HEAD' || method === 'POST') &&
+      (hostLower === 'localhost' || hostLower === '127.0.0.1') &&
+      Number.isInteger(port) &&
+      port >= 1024 &&
+      port <= 65535 &&
+      !rawReqUrl.includes('\\');
+    const browserRewrite = isOAuthLoopbackCandidate
+      ? (this.browserLoopbackRewrite?.({
+          method,
+          rawUrl: rawReqUrl,
+          url: targetUrl,
+          port,
+        }) ?? null)
+      : null;
+
     const decision = isAllowedBrowserLoopback
       ? ({ ok: true, canonicalHost: hostLower, resolvedIp: '127.0.0.1', family: 4 } as const)
-      : await this.evaluateDestination('HTTP', targetUrl.hostname, port, source);
+      : browserRewrite
+        ? ({
+            ok: true,
+            canonicalHost: hostLower,
+            resolvedIp: browserRewrite.dialHost,
+            family: 4,
+          } as const)
+        : await this.evaluateDestination('HTTP', targetUrl.hostname, port, source);
     if (req.destroyed || res.destroyed) return;
     if (!decision.ok) {
       res.writeHead(decision.status, {
@@ -1230,19 +1287,25 @@ export class HostEgressProxy {
       ) {
         continue;
       }
+      if (browserRewrite?.stripOrigin && (lk === 'origin' || lk === 'authorization')) {
+        continue;
+      }
       outHeaders[k] = v;
     }
-    outHeaders.host = isAllowedBrowserLoopback
-      ? isPreviewLoopbackCandidate
-        ? `127.0.0.1:${port}`
-        : `${hostLower}:${port}`
-      : targetUrl.host;
+    const dialPort = browserRewrite ? browserRewrite.dialPort : port;
+    outHeaders.host = browserRewrite
+      ? browserRewrite.forwardHostHeader
+      : isAllowedBrowserLoopback
+        ? isPreviewLoopbackCandidate
+          ? `127.0.0.1:${port}`
+          : `${hostLower}:${port}`
+        : targetUrl.host;
 
     let activeUpRes: IncomingMessage | null = null;
     const upReq = httpRequest(
       {
         host: decision.resolvedIp,
-        port,
+        port: dialPort,
         family: decision.family,
         method: req.method,
         path: `${targetUrl.pathname}${targetUrl.search}`,
