@@ -169,7 +169,7 @@ test('detectHostBrowser supports HI0_HOST_BROWSER=0 disable, HI0_HOST_BROWSER_BI
     'Arc.app must NOT be auto-detected on macOS',
   );
 
-  // Windows priority: Microsoft Edge -> Google Chrome -> Brave
+  // Windows priority: Google Chrome -> Microsoft Edge -> Brave (prefer clean Chrome over Edge quirks)
   const winPaths = new Set([
     'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
     'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
@@ -186,18 +186,18 @@ test('detectHostBrowser supports HI0_HOST_BROWSER=0 disable, HI0_HOST_BROWSER_BI
       env: winEnv,
       existsSyncImpl: (p) => winPaths.has(p),
     })?.kind,
-    'edge',
+    'chrome',
   );
-  winPaths.delete('C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe');
+  winPaths.delete('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe');
   assert.equal(
     detectHostBrowser({
       platform: 'win32',
       env: winEnv,
       existsSyncImpl: (p) => winPaths.has(p),
     })?.kind,
-    'chrome',
+    'edge',
   );
-  winPaths.delete('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe');
+  winPaths.delete('C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe');
   assert.equal(
     detectHostBrowser({
       platform: 'win32',

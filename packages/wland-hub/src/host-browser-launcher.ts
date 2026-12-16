@@ -14,21 +14,26 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, posix, resolve, win32 } from 'node:path';
+import { resolveInstalledCftBinary } from './cft-installer.js';
 import { findExecutableOnPath, realpathCanonical } from './platform.js';
 
-export type HostBrowserKind = 'chrome' | 'edge' | 'brave' | 'chromium' | 'arc' | 'custom';
+export type HostBrowserKind = 'cft' | 'chrome' | 'edge' | 'brave' | 'chromium' | 'arc' | 'custom';
 
 export interface HostBrowserBinary {
   path: string;
   name: string;
   kind: HostBrowserKind;
-  source: 'env' | 'platform';
+  source: 'env' | 'cft' | 'platform';
 }
 
 export interface DetectHostBrowserOptions {
   platform?: NodeJS.Platform;
+  arch?: string;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
+  cftCacheDir?: string;
+  /** Skip checking installed Chrome for Testing cache (e.g. when falling back explicitly to system browsers). */
+  skipCft?: boolean;
   /** Override file existence check (primarily for cross-platform unit tests). */
   existsSyncImpl?: (candidatePath: string) => boolean;
 }
@@ -109,11 +114,13 @@ export const HOST_BROWSER_DISABLED_FEATURES = [
   'AutofillServerCommunication',
   // Prevent macOS Chromium from cloning /Applications/*.app into temp bundles on boot
   'MacAppCodeSignClone',
-  // Prevent Windows Microsoft Edge Startup Boost / Sidebar / Hub background helpers
+  // Prevent Windows Microsoft Edge Startup Boost / Sidebar / Hub / Sleeping Tabs background interference
   'EdgeStartupBoost',
   'msEdgeSidebarV2',
   'msEdgeWorkspaces',
   'msEdgeHubApp',
+  'msEdgeSleepingTabs',
+  'CalculateNativeWinOcclusion',
 ].join(',');
 
 const DEVTOOLS_LISTENING_RE = /DevTools listening on (ws:\/\/127\.0\.0\.1:(\d+)\/devtools\/browser\/[^\s]+)/;
@@ -137,6 +144,7 @@ export function isHostBrowserDisabled(env: NodeJS.ProcessEnv = process.env): boo
 
 function inferBrowserKind(binPath: string): HostBrowserKind {
   const lower = binPath.toLowerCase();
+  if (lower.includes('chrome for testing') || /chrome-(?:mac|win|linux)/.test(lower)) return 'cft';
   if (lower.includes('edge') || lower.includes('msedge')) return 'edge';
   if (lower.includes('brave')) return 'brave';
   if (lower.includes('arc.app') || basename(lower) === 'arc') return 'arc';
@@ -199,16 +207,16 @@ function buildWindowsCandidates(
 
   const specs: Array<{ roots: string[]; rel: string[]; name: string; kind: HostBrowserKind }> = [
     {
-      roots: [pf86, pf, localAppData],
-      rel: ['Microsoft', 'Edge', 'Application', 'msedge.exe'],
-      name: 'Microsoft Edge',
-      kind: 'edge',
-    },
-    {
       roots: [pf, pf86, localAppData],
       rel: ['Google', 'Chrome', 'Application', 'chrome.exe'],
       name: 'Google Chrome',
       kind: 'chrome',
+    },
+    {
+      roots: [pf86, pf, localAppData],
+      rel: ['Microsoft', 'Edge', 'Application', 'msedge.exe'],
+      name: 'Microsoft Edge',
+      kind: 'edge',
     },
     {
       roots: [pf, pf86, localAppData],
@@ -273,13 +281,15 @@ function buildLinuxCandidateGroups(): Array<{
  * Priority:
  * 1. `HI0_HOST_BROWSER=0` (or false/off/no) -> returns `null` (disabled)
  * 2. `HI0_HOST_BROWSER_BIN` explicit env override
- * 3. Platform default order:
+ * 3. Pinned Chrome for Testing (CfT) binary in Hi0 runtime cache (unless `skipCft` or `HI0_HOST_BROWSER_PREFER_SYSTEM=1`)
+ * 4. Platform fallback order:
  *    - macOS: Google Chrome -> Microsoft Edge -> Brave Browser -> Chromium
- *    - Windows: Microsoft Edge -> Google Chrome -> Brave Browser
+ *    - Windows: Google Chrome -> Microsoft Edge -> Brave Browser
  *    - Linux: chromium -> google-chrome -> microsoft-edge -> brave-browser (excluding Snap sandboxed Chromium)
  */
 export function detectHostBrowser(options?: DetectHostBrowserOptions): HostBrowserBinary | null {
   const platform = options?.platform ?? process.platform;
+  const arch = options?.arch ?? process.arch;
   const env = options?.env ?? process.env;
   const home = options?.homeDir ?? homedir();
   const check = options?.existsSyncImpl ?? ((p: string) => defaultExecutableCheck(p, platform));
@@ -311,6 +321,25 @@ export function detectHostBrowser(options?: DetectHostBrowserOptions): HostBrows
     return null;
   }
 
+  if (!options?.skipCft && env.HI0_HOST_BROWSER_PREFER_SYSTEM !== '1') {
+    const installedCft = resolveInstalledCftBinary({
+      cacheDir: options?.cftCacheDir,
+      platform,
+      arch,
+      env,
+      homeDir: home,
+      existsSyncImpl: check,
+    });
+    if (installedCft) {
+      return {
+        path: installedCft.path,
+        name: `Chrome for Testing (${installedCft.version})`,
+        kind: 'cft',
+        source: 'cft',
+      };
+    }
+  }
+
   if (platform === 'darwin') {
     for (const cand of buildMacCandidates(home)) {
       if (check(cand.path)) {
@@ -337,8 +366,8 @@ export function detectHostBrowser(options?: DetectHostBrowserOptions): HostBrows
       }
     }
     const pathCandidates: Array<{ names: string[]; name: string; kind: HostBrowserKind }> = [
-      { names: ['msedge.exe'], name: 'Microsoft Edge', kind: 'edge' },
       { names: ['chrome.exe'], name: 'Google Chrome', kind: 'chrome' },
+      { names: ['msedge.exe'], name: 'Microsoft Edge', kind: 'edge' },
       { names: ['brave.exe'], name: 'Brave Browser', kind: 'brave' },
     ];
     for (const entry of pathCandidates) {
@@ -423,6 +452,10 @@ export function buildHostBrowserLaunchArgs(options: HostBrowserLaunchArgsOptions
     '--no-default-browser-check',
     '--disable-background-mode',
     '--disable-background-networking',
+    // Prevent background Agent tabs from throttling JS timers or freezing while occluded
+    '--disable-background-timer-throttling',
+    '--disable-renderer-backgrounding',
+    '--disable-backgrounding-occluded-windows',
     '--disable-component-update',
     '--disable-component-extensions-with-background-pages',
     // Prevent Chromium's 19s SchedulePeriodicTasks from spawning GoogleUpdater (--wake-all),

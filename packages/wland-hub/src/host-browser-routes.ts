@@ -5,7 +5,12 @@ import {
   validateHostBrowserCdpCommand,
   validateHostBrowserNavigationUrl,
   type HostBrowserActiveSurface,
+  type HostBrowserConsoleQuery,
+  type HostBrowserConsoleResult,
   type HostBrowserContextInfo,
+  type HostBrowserDialogPolicy,
+  type HostBrowserDialogQuery,
+  type HostBrowserDialogResult,
   type HostBrowserFrameEvent,
   type HostBrowserFrameSubscribeOptions,
   type HostBrowserHistoryAction,
@@ -14,6 +19,8 @@ import {
   type HostBrowserMouseButton,
   type HostBrowserNavigateResult,
   type HostBrowserNavigationUrlOptions,
+  type HostBrowserNetworkQuery,
+  type HostBrowserNetworkResult,
   type HostBrowserScreenshotResult,
   type HostBrowserStateEvent,
   type HostBrowserStatus,
@@ -127,6 +134,10 @@ export interface HostBrowserLike {
     targetId?: string,
   ): Promise<CdpCommandResult<T>>;
   cdpBatch(commands: readonly CdpBatchCommand[], targetId?: string): Promise<CdpBatchResult>;
+  getConsoleLogs?(options?: HostBrowserConsoleQuery): HostBrowserConsoleResult;
+  getNetworkLogs?(options?: HostBrowserNetworkQuery): HostBrowserNetworkResult;
+  getDialogLogs?(options?: HostBrowserDialogQuery): HostBrowserDialogResult;
+  setDialogPolicy?(policy: HostBrowserDialogPolicy): HostBrowserDialogPolicy;
 }
 
 export interface HostBrowserRuntimeBridge {
@@ -145,6 +156,10 @@ export interface HostBrowserRuntimeBridge {
     targetId?: string,
   ): Promise<CdpCommandResult<T>>;
   cdpBatch(commands: readonly CdpBatchCommand[], targetId?: string): Promise<CdpBatchResult>;
+  getConsoleLogs?(options?: HostBrowserConsoleQuery): HostBrowserConsoleResult;
+  getNetworkLogs?(options?: HostBrowserNetworkQuery): HostBrowserNetworkResult;
+  getDialogLogs?(options?: HostBrowserDialogQuery): HostBrowserDialogResult;
+  setDialogPolicy?(policy: HostBrowserDialogPolicy): HostBrowserDialogPolicy;
 }
 
 export interface HostBrowserRouteControllerDeps {
@@ -1075,6 +1090,8 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           tabCount: st.tabCount,
           viewport: st.viewport,
           activeSurface: lastActiveSurface,
+          ...(st.binary ? { binary: st.binary } : {}),
+          ...(st.cft ? { cft: st.cft } : {}),
           previewOrigin,
           newTabUrl,
         });
@@ -1093,6 +1110,85 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           newTabUrl,
         });
       }
+      return true;
+    }
+
+    if (req.method === 'GET' && normalizedPath === '/api/browser/console') {
+      if (!isEnabled() || !hostBrowser?.getConsoleLogs) {
+        sendJson(res, 503, { ok: false, error: 'Host browser diagnostics unavailable.' });
+        return true;
+      }
+      const sinceRaw = url.searchParams.get('sinceSeq');
+      const limitRaw = url.searchParams.get('limit');
+      sendJson(
+        res,
+        200,
+        hostBrowser.getConsoleLogs({
+          targetId: url.searchParams.get('targetId') ?? undefined,
+          level: url.searchParams.get('level') ?? undefined,
+          sinceSeq: sinceRaw ? Number(sinceRaw) : undefined,
+          limit: limitRaw ? Number(limitRaw) : undefined,
+          clear: url.searchParams.get('clear') === '1' || url.searchParams.get('clear') === 'true',
+        }),
+      );
+      return true;
+    }
+
+    if (req.method === 'GET' && normalizedPath === '/api/browser/network') {
+      if (!isEnabled() || !hostBrowser?.getNetworkLogs) {
+        sendJson(res, 503, { ok: false, error: 'Host browser diagnostics unavailable.' });
+        return true;
+      }
+      const sinceRaw = url.searchParams.get('sinceSeq');
+      const statusMinRaw = url.searchParams.get('statusMin');
+      const limitRaw = url.searchParams.get('limit');
+      sendJson(
+        res,
+        200,
+        hostBrowser.getNetworkLogs({
+          targetId: url.searchParams.get('targetId') ?? undefined,
+          sinceSeq: sinceRaw ? Number(sinceRaw) : undefined,
+          failedOnly:
+            url.searchParams.get('failedOnly') === '1' ||
+            url.searchParams.get('failedOnly') === 'true',
+          statusMin: statusMinRaw ? Number(statusMinRaw) : undefined,
+          limit: limitRaw ? Number(limitRaw) : undefined,
+          clear: url.searchParams.get('clear') === '1' || url.searchParams.get('clear') === 'true',
+        }),
+      );
+      return true;
+    }
+
+    if (req.method === 'GET' && normalizedPath === '/api/browser/dialogs') {
+      if (!isEnabled() || !hostBrowser?.getDialogLogs) {
+        sendJson(res, 503, { ok: false, error: 'Host browser diagnostics unavailable.' });
+        return true;
+      }
+      const limitRaw = url.searchParams.get('limit');
+      sendJson(
+        res,
+        200,
+        hostBrowser.getDialogLogs({
+          targetId: url.searchParams.get('targetId') ?? undefined,
+          limit: limitRaw ? Number(limitRaw) : undefined,
+          clear: url.searchParams.get('clear') === '1' || url.searchParams.get('clear') === 'true',
+        }),
+      );
+      return true;
+    }
+
+    if (req.method === 'POST' && normalizedPath === '/api/browser/dialogs/policy') {
+      if (!isEnabled() || !hostBrowser?.setDialogPolicy) {
+        sendJson(res, 503, { ok: false, error: 'Host browser diagnostics unavailable.' });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const action = body.action === 'accept' ? 'accept' : 'dismiss';
+      const promptText = typeof body.promptText === 'string' ? body.promptText : undefined;
+      const policy = hostBrowser.setDialogPolicy(
+        promptText !== undefined ? { action, promptText } : { action },
+      );
+      sendJson(res, 200, { ok: true, policy });
       return true;
     }
 

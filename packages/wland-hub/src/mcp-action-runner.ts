@@ -29,6 +29,7 @@ import { getSdkQuickReference } from './code-mode-sdk.js';
 import { formatCompactWindows, type CompactWindowEntry } from './compact-snapshot.js';
 import { computeExternalAgentIdleYieldMs } from './control-coordinator.js';
 import type { DeclaredOutputsStore } from './declared-outputs.js';
+import type { HostBrowserLike } from './host-browser-routes.js';
 import type { McpAppHostProfile } from './mcp-app.js';
 import type { createMcpRuntime, HostFolderLinkApprovalResult } from './mcp-runtime.js';
 import type { NetworkEgressPolicy } from './network-egress.js';
@@ -67,6 +68,7 @@ export function createMcpActionRunner(deps: {
   activityLog: ActivityEntry[];
   activeCodeModeAborts: Set<AbortController>;
   getMcpRuntime: () => ReturnType<typeof createMcpRuntime>;
+  getHostBrowser?: () => HostBrowserLike | null;
   getShadow: () => ShadowCompositor | undefined;
   getSessionTracker: () => ActivitySessionTracker | null;
   getCurrentSpaceState: () => SpaceState;
@@ -888,6 +890,101 @@ export function createMcpActionRunner(deps: {
                         path: declared[0].path,
                         title: declared[0].title,
                       },
+                    };
+                  }
+
+                  if (rpcReq.method === '__hi0_browser_console__') {
+                    const browser = deps.getHostBrowser?.();
+                    if (!browser?.getConsoleLogs) {
+                      return {
+                        id: rpcReq.id,
+                        ok: true,
+                        data: { ok: true, targetId: null, entries: [], lastSeq: 0, errorCount: 0 },
+                      };
+                    }
+                    const p = rpcReq.params ?? {};
+                    return {
+                      id: rpcReq.id,
+                      ok: true,
+                      data: browser.getConsoleLogs({
+                        targetId: typeof p.targetId === 'string' ? p.targetId : undefined,
+                        level: typeof p.level === 'string' ? p.level : undefined,
+                        sinceSeq: typeof p.sinceSeq === 'number' ? p.sinceSeq : undefined,
+                        limit: typeof p.limit === 'number' ? p.limit : undefined,
+                        clear: p.clear === true,
+                      }),
+                    };
+                  }
+
+                  if (rpcReq.method === '__hi0_browser_network__') {
+                    const browser = deps.getHostBrowser?.();
+                    if (!browser?.getNetworkLogs) {
+                      return {
+                        id: rpcReq.id,
+                        ok: true,
+                        data: { ok: true, targetId: null, entries: [], lastSeq: 0, failedCount: 0 },
+                      };
+                    }
+                    const p = rpcReq.params ?? {};
+                    return {
+                      id: rpcReq.id,
+                      ok: true,
+                      data: browser.getNetworkLogs({
+                        targetId: typeof p.targetId === 'string' ? p.targetId : undefined,
+                        sinceSeq: typeof p.sinceSeq === 'number' ? p.sinceSeq : undefined,
+                        failedOnly: p.failedOnly === true || p.failed_only === true,
+                        statusMin:
+                          typeof p.statusMin === 'number'
+                            ? p.statusMin
+                            : typeof p.status_min === 'number'
+                              ? p.status_min
+                              : undefined,
+                        limit: typeof p.limit === 'number' ? p.limit : undefined,
+                        clear: p.clear === true,
+                      }),
+                    };
+                  }
+
+                  if (rpcReq.method === '__hi0_browser_dialogs__') {
+                    const browser = deps.getHostBrowser?.();
+                    if (!browser?.getDialogLogs) {
+                      return {
+                        id: rpcReq.id,
+                        ok: true,
+                        data: {
+                          ok: true,
+                          targetId: null,
+                          entries: [],
+                          lastSeq: 0,
+                          policy: { action: 'dismiss' },
+                        },
+                      };
+                    }
+                    const p = rpcReq.params ?? {};
+                    if (
+                      (p.action === 'accept' || p.action === 'dismiss') &&
+                      typeof browser.setDialogPolicy === 'function'
+                    ) {
+                      const promptText =
+                        typeof p.promptText === 'string'
+                          ? p.promptText
+                          : typeof p.prompt_text === 'string'
+                            ? p.prompt_text
+                            : undefined;
+                      browser.setDialogPolicy(
+                        promptText !== undefined
+                          ? { action: p.action, promptText }
+                          : { action: p.action },
+                      );
+                    }
+                    return {
+                      id: rpcReq.id,
+                      ok: true,
+                      data: browser.getDialogLogs({
+                        targetId: typeof p.targetId === 'string' ? p.targetId : undefined,
+                        limit: typeof p.limit === 'number' ? p.limit : undefined,
+                        clear: p.clear === true,
+                      }),
                     };
                   }
 

@@ -2,6 +2,7 @@
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CftInstaller, isCftAutoInstallDisabled } from './cft-installer.js';
 import { createHubServer } from './server.js';
 import { findAvailableLocalPort } from './port-utils.js';
 import { RuntimeBootstrapManager } from './runtime-bootstrap.js';
@@ -88,6 +89,13 @@ async function main() {
         cacheDir: join(vm.baseDataDir, 'runtime-cache'),
       });
 
+  const cftInstaller =
+    cloudLocal || isCftAutoInstallDisabled()
+      ? undefined
+      : new CftInstaller({
+          cacheDir: join(baseDataDir, 'runtime', 'cft'),
+        });
+
   const staticDir = process.env.HI0_CONSOLE_DIST ?? (existsSync(defaultStaticDir) ? defaultStaticDir : undefined);
 
   const hub = await createHubServer({
@@ -105,6 +113,7 @@ async function main() {
     autoYieldOnAgentTask: true,
     vm,
     bootstrap,
+    cftInstaller,
   });
 
   console.log(
@@ -116,6 +125,9 @@ async function main() {
   // explicitly confirms inside the full-screen Hi0 Computer onboarding screen.
   if (bootstrap) {
     if (initialSpace.initialized || process.env.HI0_AUTO_BOOTSTRAP === '1') {
+      void cftInstaller?.ensureInstalled().catch((err) => {
+        console.warn('[hi0-hub] Chrome for Testing warmup warning:', (err as Error).message);
+      });
       bootstrap
         .start()
         .then((snap) => {

@@ -1,5 +1,166 @@
+const DOM_DEEP_TRAVERSAL_SNIPPET = `
+  const MAX_TRAVERSE_DEPTH = 8;
+  const getFrameContentOffset = (frameEl) => {
+    try {
+      const r = frameEl.getBoundingClientRect();
+      const win = (frameEl.ownerDocument && frameEl.ownerDocument.defaultView) || window;
+      const cs = win.getComputedStyle(frameEl);
+      return {
+        x: r.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0),
+        y: r.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0),
+      };
+    } catch {
+      return { x: 0, y: 0 };
+    }
+  };
+  const getAncestorFrames = (el) => {
+    const frames = [];
+    let curDoc = el && el.ownerDocument;
+    let guard = 0;
+    while (curDoc && curDoc !== document && guard < MAX_TRAVERSE_DEPTH) {
+      guard += 1;
+      let frameEl = null;
+      try {
+        const win = curDoc.defaultView;
+        frameEl = win && win.frameElement ? win.frameElement : null;
+      } catch {
+        break;
+      }
+      if (!frameEl) break;
+      frames.unshift(frameEl);
+      curDoc = frameEl.ownerDocument;
+    }
+    return frames;
+  };
+  const getViewportOffsetForElement = (el) => {
+    let ox = 0;
+    let oy = 0;
+    for (const f of getAncestorFrames(el)) {
+      const fo = getFrameContentOffset(f);
+      ox += fo.x;
+      oy += fo.y;
+    }
+    return { x: ox, y: oy };
+  };
+  const deepContains = (ancestor, node) => {
+    if (!ancestor || !node) return false;
+    if (ancestor === node) return true;
+    try {
+      if (typeof ancestor.contains === 'function' && ancestor.contains(node)) return true;
+    } catch {}
+    let cur = node;
+    let guard = 0;
+    while (cur && guard < 64) {
+      guard += 1;
+      if (cur === ancestor) return true;
+      if (cur.parentNode) {
+        cur = cur.parentNode;
+      } else if (cur.host) {
+        cur = cur.host;
+      } else {
+        break;
+      }
+    }
+    return false;
+  };
+  const deepElementFromPoint = (topX, topY) => {
+    let root = document;
+    let x = topX;
+    let y = topY;
+    let last = null;
+    for (let depth = 0; depth < 16; depth++) {
+      let hit = null;
+      try {
+        hit = typeof root.elementFromPoint === 'function' ? root.elementFromPoint(x, y) : null;
+      } catch {
+        break;
+      }
+      if (!hit || hit === last) return hit || last;
+      last = hit;
+      if (hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function') {
+        try {
+          const inner = hit.shadowRoot.elementFromPoint(x, y);
+          if (inner && inner !== hit) {
+            root = hit.shadowRoot;
+            continue;
+          }
+        } catch {}
+      }
+      const ht = hit.tagName ? hit.tagName.toUpperCase() : '';
+      if (ht === 'IFRAME' || ht === 'FRAME') {
+        try {
+          const fdoc = hit.contentDocument;
+          if (fdoc) {
+            const fo = getFrameContentOffset(hit);
+            x -= fo.x;
+            y -= fo.y;
+            root = fdoc;
+            continue;
+          }
+        } catch {}
+      }
+      return hit;
+    }
+    return last;
+  };
+  const deepQueryAllWithOffsets = (rootDoc, selector, maxScanned = 6000) => {
+    const out = [];
+    const seenEls = new Set();
+    const seenRoots = new Set();
+    let scanned = 0;
+    const visit = (root, ox, oy, depth) => {
+      if (!root || depth > MAX_TRAVERSE_DEPTH || seenRoots.has(root) || scanned >= maxScanned) return;
+      seenRoots.add(root);
+      try {
+        const matched = root.querySelectorAll(selector);
+        for (const el of matched) {
+          if (!seenEls.has(el)) {
+            seenEls.add(el);
+            out.push({ el, offsetX: ox, offsetY: oy });
+          }
+        }
+      } catch {}
+      let all = [];
+      try {
+        all = root.querySelectorAll('*');
+      } catch {
+        return;
+      }
+      for (const el of all) {
+        scanned += 1;
+        if (scanned >= maxScanned) break;
+        if (el.shadowRoot) {
+          visit(el.shadowRoot, ox, oy, depth + 1);
+        }
+        const t = el.tagName ? el.tagName.toUpperCase() : '';
+        if (t === 'IFRAME' || t === 'FRAME') {
+          try {
+            const fdoc = el.contentDocument;
+            if (fdoc) {
+              const r = el.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0) {
+                const fo = getFrameContentOffset(el);
+                visit(fdoc, ox + fo.x, oy + fo.y, depth + 1);
+              }
+            }
+          } catch {}
+        }
+      }
+    };
+    visit(rootDoc, 0, 0, 0);
+    return out;
+  };
+`;
+
 const DOM_IDENTITY_HELPERS_SNIPPET = `
   const cleanText = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+  const resolveRootQueryScope = (el) => {
+    try {
+      const rn = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
+      if (rn && typeof rn.querySelector === 'function') return rn;
+    } catch {}
+    return el.ownerDocument || document;
+  };
   const resolveDomRole = (el, tag, inputType) =>
     el.getAttribute('role') ||
     (tag === 'a'
@@ -16,10 +177,14 @@ const DOM_IDENTITY_HELPERS_SNIPPET = `
                 ? 'heading'
                 : tag);
   const resolveAccessibleName = (el, tag) => {
+    const scope = resolveRootQueryScope(el);
+    const doc = el.ownerDocument || document;
     const labelledBy = el.getAttribute('aria-labelledby');
     if (labelledBy) {
       const parts = labelledBy.split(/\\s+/).map((id) => {
-        const ref = document.getElementById(id);
+        const ref =
+          (typeof scope.getElementById === 'function' ? scope.getElementById(id) : null) ||
+          (typeof doc.getElementById === 'function' ? doc.getElementById(id) : null);
         return ref ? cleanText(ref.innerText || ref.textContent) : '';
       }).filter(Boolean);
       if (parts.length > 0) return parts.join(' ').slice(0, 120);
@@ -77,17 +242,19 @@ export const OBSERVE_EXPRESSION = `(snapId, maxNodes, rawQuery) => {
   const limit = Math.max(1, Math.min(Number(maxNodes) || 60, 120));
   const queryNeedle = typeof rawQuery === 'string' ? rawQuery.trim().toLowerCase() : '';
   const selector = 'a[href],button,input,textarea,select,option,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="option"],[role="tab"],[role="menuitem"],[role="menubar"],[role="treeitem"],[role="row"],[role="listitem"],[role="combobox"],[role="switch"],[role="gridcell"],[role="status"],[role="alert"],[role="heading"],[role="dialog"],[aria-live],h1,h2,h3,canvas,svg';
-  const els = Array.from(document.querySelectorAll(selector));
+${DOM_DEEP_TRAVERSAL_SNIPPET}
+  const entries = deepQueryAllWithOffsets(document, selector);
   if (queryNeedle) {
-    const seenEls = new Set(els);
+    const seenEls = new Set(entries.map((entry) => entry.el));
     let extraMatches = 0;
-    for (const candidate of document.querySelectorAll('p,span,div,li,td,th,label,h4,h5,h6')) {
+    for (const candidateEntry of deepQueryAllWithOffsets(document, 'p,span,div,li,td,th,label,h4,h5,h6')) {
       if (extraMatches >= 12) break;
+      const candidate = candidateEntry.el;
       if (seenEls.has(candidate) || candidate.children.length > 2) continue;
       const txt = String(candidate.innerText || candidate.textContent || '').replace(/\\s+/g, ' ').trim();
       if (!txt || txt.length > 180) continue;
       if (txt.toLowerCase().includes(queryNeedle)) {
-        els.push(candidate);
+        entries.push(candidateEntry);
         seenEls.add(candidate);
         extraMatches += 1;
       }
@@ -105,11 +272,22 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
 
   const nodes = [];
   const chartRectIndexByKey = new Map();
-  for (const el of els) {
+  for (const entry of entries) {
     if (nodes.length >= limit) break;
+    const el = entry.el;
+    const ox = entry.offsetX;
+    const oy = entry.offsetY;
     const tag = el.tagName.toLowerCase();
     if (tag === 'option') continue;
-    let rect = el.getBoundingClientRect();
+    const rawRect = el.getBoundingClientRect();
+    let rect = {
+      left: rawRect.left + ox,
+      top: rawRect.top + oy,
+      right: rawRect.right + ox,
+      bottom: rawRect.bottom + oy,
+      width: rawRect.width,
+      height: rawRect.height,
+    };
     if (rect.width <= 0 || rect.height <= 0) continue;
     if (
       (tag === 'canvas' || tag === 'svg') &&
@@ -117,22 +295,32 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     ) {
       continue;
     }
-    const style = window.getComputedStyle(el);
+    const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    const style = elWin.getComputedStyle(el);
     if (style.visibility === 'hidden' || style.display === 'none') continue;
     const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : undefined;
     if (tag === 'input' && (inputType === 'radio' || inputType === 'checkbox')) {
+      const scope = resolveRootQueryScope(el);
       const lbl =
         (typeof el.closest === 'function' && el.closest('label')) ||
-        (el.id ? document.querySelector('label[for="' + CSS.escape(el.id) + '"]') : null);
+        (el.id ? scope.querySelector('label[for="' + CSS.escape(el.id) + '"]') : null);
       if (lbl) {
-        const lr = lbl.getBoundingClientRect();
+        const rawLr = lbl.getBoundingClientRect();
+        const lr = {
+          left: rawLr.left + ox,
+          top: rawLr.top + oy,
+          right: rawLr.right + ox,
+          bottom: rawLr.bottom + oy,
+          width: rawLr.width,
+          height: rawLr.height,
+        };
         const rawCx = Math.round(rect.left + rect.width / 2);
         const rawCy = Math.round(rect.top + rect.height / 2);
         const hit =
           rawCx >= 0 && rawCy >= 0 && rawCx <= vw && rawCy <= vh
-            ? document.elementFromPoint(rawCx, rawCy)
+            ? deepElementFromPoint(rawCx, rawCy)
             : null;
-        const occluded = Boolean(hit && hit !== el && !el.contains(hit) && !lbl.contains(hit));
+        const occluded = Boolean(hit && hit !== el && !deepContains(el, hit) && !deepContains(lbl, hit));
         const hiddenOrCustom =
           parseFloat(style.opacity || '1') === 0 || rect.width <= 2 || rect.height <= 2 || occluded;
         if (hiddenOrCustom && lr.width > 4 && lr.height > 4) {
@@ -206,7 +394,7 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
       role,
       name: accessibleName,
       text: isSensitive || tag === 'canvas' || tag === 'svg' ? '' : cleanText(el.innerText || el.textContent).slice(0, 120),
-      href: el instanceof HTMLAnchorElement ? el.href : undefined,
+      href: tag === 'a' && typeof el.href === 'string' && el.href ? el.href : undefined,
       value: isSensitive
         ? rawValue && rawValue.length > 0
           ? '[redacted]'
@@ -253,30 +441,48 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
       const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
       const parts = [];
       let totalLen = 0;
-      const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT, {
-        acceptNode(node) {
-          let cur = node.parentElement;
-          while (cur) {
-            if (skipTags.has(cur.tagName)) return NodeFilter.FILTER_REJECT;
-            if (
-              cur.hasAttribute('data-hi0-secret') ||
-              cur.getAttribute('data-secret') === 'true'
-            ) {
-              return NodeFilter.FILTER_REJECT;
+      const visitedRoots = new Set();
+      const walkRoot = (root, depth) => {
+        if (!root || depth > MAX_TRAVERSE_DEPTH || visitedRoots.has(root) || totalLen >= 4200) return;
+        visitedRoots.add(root);
+        const doc = root.ownerDocument || (root.nodeType === 9 ? root : document);
+        const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+          acceptNode(node) {
+            if (node.nodeType === Node.ELEMENT_NODE) {
+              if (skipTags.has(node.tagName)) return NodeFilter.FILTER_REJECT;
+              if (
+                node.hasAttribute('data-hi0-secret') ||
+                node.getAttribute('data-secret') === 'true'
+              ) {
+                return NodeFilter.FILTER_REJECT;
+              }
+              return NodeFilter.FILTER_ACCEPT;
             }
-            cur = cur.parentElement;
+            return NodeFilter.FILTER_ACCEPT;
+          },
+        });
+        let n;
+        while ((n = walker.nextNode())) {
+          if (totalLen >= 4200) break;
+          if (n.nodeType === Node.ELEMENT_NODE) {
+            if (n.shadowRoot) {
+              walkRoot(n.shadowRoot, depth + 1);
+            }
+            if (n.tagName === 'IFRAME' || n.tagName === 'FRAME') {
+              try {
+                const fbody = n.contentDocument && (n.contentDocument.body || n.contentDocument.documentElement);
+                if (fbody) walkRoot(fbody, depth + 1);
+              } catch {}
+            }
+            continue;
           }
-          return NodeFilter.FILTER_ACCEPT;
-        },
-      });
-      let n;
-      while ((n = walker.nextNode())) {
-        const s = (n.nodeValue || '').replace(/\\s+/g, ' ').trim();
-        if (!s) continue;
-        parts.push(s);
-        totalLen += s.length + 1;
-        if (totalLen >= 4200) break;
-      }
+          const s = (n.nodeValue || '').replace(/\\s+/g, ' ').trim();
+          if (!s) continue;
+          parts.push(s);
+          totalLen += s.length + 1;
+        }
+      };
+      walkRoot(rootEl, 0);
       return parts.join(' ');
     } catch {
       return '';
@@ -315,6 +521,9 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
 export const SCROLL_REF_INTO_VIEW_EXPRESSION = `async (snapId, nodeId, expectedRole, expectedName) => {
   const el = window.__hi0Refs && window.__hi0Refs[snapId] && window.__hi0Refs[snapId][nodeId];
   if (!el || !el.isConnected) return null;
+${DOM_DEEP_TRAVERSAL_SNIPPET}
+  const ancestorFrames = getAncestorFrames(el);
+  if (ancestorFrames.some((f) => !f.isConnected)) return null;
   let target = el;
   const tag = (el.tagName || '').toLowerCase();
   const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : undefined;
@@ -333,21 +542,24 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
       }
     }
   }
+  const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
   if (tag === 'input' && (el.type === 'radio' || el.type === 'checkbox')) {
-    const st = window.getComputedStyle(el);
+    const st = elWin.getComputedStyle(el);
     const er = el.getBoundingClientRect();
+    const curOff = getViewportOffsetForElement(el);
+    const scope = resolveRootQueryScope(el);
     const lbl =
       (typeof el.closest === 'function' && el.closest('label')) ||
-      (el.id ? document.querySelector('label[for="' + CSS.escape(el.id) + '"]') : null);
+      (el.id ? scope.querySelector('label[for="' + CSS.escape(el.id) + '"]') : null);
     if (lbl) {
       const lr = lbl.getBoundingClientRect();
-      const rawCx = Math.round(er.left + er.width / 2);
-      const rawCy = Math.round(er.top + er.height / 2);
+      const rawCx = Math.round(er.left + curOff.x + er.width / 2);
+      const rawCy = Math.round(er.top + curOff.y + er.height / 2);
       const rawHit =
         rawCx >= 0 && rawCy >= 0 && rawCx <= (window.innerWidth || 0) && rawCy <= (window.innerHeight || 0)
-          ? document.elementFromPoint(rawCx, rawCy)
+          ? deepElementFromPoint(rawCx, rawCy)
           : null;
-      const occluded = Boolean(rawHit && rawHit !== el && !el.contains(rawHit) && !lbl.contains(rawHit));
+      const occluded = Boolean(rawHit && rawHit !== el && !deepContains(el, rawHit) && !deepContains(lbl, rawHit));
       if (
         (parseFloat(st.opacity || '1') === 0 || er.width <= 2 || er.height <= 2 || st.pointerEvents === 'none' || occluded) &&
         lr.width > 4 &&
@@ -358,25 +570,32 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     }
   }
   const waitFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  for (const frameEl of ancestorFrames) {
+    if (typeof frameEl.scrollIntoView === 'function') {
+      frameEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    }
+  }
   if (typeof target.scrollIntoView === 'function') {
     target.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   }
   await waitFrame();
+  let off = getViewportOffsetForElement(target);
   let r = target.getBoundingClientRect();
   let vw = window.innerWidth || 0;
   let vh = window.innerHeight || 0;
-  let cx = Math.round(r.left + r.width / 2);
-  let cy = Math.round(r.top + r.height / 2);
+  let cx = Math.round(r.left + off.x + r.width / 2);
+  let cy = Math.round(r.top + off.y + r.height / 2);
   if (cy < 0 || cy > vh || cx < 0 || cx > vw) {
     window.scrollBy({ left: cx - vw / 2, top: cy - vh / 2, behavior: 'instant' });
     await waitFrame();
+    off = getViewportOffsetForElement(target);
     r = target.getBoundingClientRect();
-    cx = Math.round(r.left + r.width / 2);
-    cy = Math.round(r.top + r.height / 2);
+    cx = Math.round(r.left + off.x + r.width / 2);
+    cy = Math.round(r.top + off.y + r.height / 2);
   }
   const inViewport = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx <= vw && cy <= vh;
-  const hit = inViewport ? document.elementFromPoint(cx, cy) : null;
-  const hitMatches = !hit || hit === target || target.contains(hit) || hit.contains(target) || hit === el;
+  const hit = inViewport ? deepElementFromPoint(cx, cy) : null;
+  const hitMatches = !hit || hit === target || deepContains(target, hit) || deepContains(hit, target) || hit === el;
   return { x: cx, y: cy, inViewport, hitMatches, viewport: { width: vw, height: vh } };
 }`;
 
@@ -615,6 +834,37 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
   let observer = null;
   let pollTimer = null;
   let deadlineTimer = null;
+  const deepHasSelector = (root, sel, depth = 0, seen = new Set()) => {
+    if (!root || depth > 8 || seen.has(root)) return false;
+    seen.add(root);
+    if (root.querySelector(sel)) return true;
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot && deepHasSelector(el.shadowRoot, sel, depth + 1, seen)) return true;
+      const t = el.tagName ? el.tagName.toUpperCase() : '';
+      if (t === 'IFRAME' || t === 'FRAME') {
+        try {
+          if (el.contentDocument && deepHasSelector(el.contentDocument, sel, depth + 1, seen)) return true;
+        } catch {}
+      }
+    }
+    return false;
+  };
+  const deepHasText = (root, needle, depth = 0, seen = new Set()) => {
+    if (!root || depth > 8 || seen.has(root)) return false;
+    seen.add(root);
+    const txt = (root.body ? root.body.innerText : root.textContent) || '';
+    if (txt.includes(needle)) return true;
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot && deepHasText(el.shadowRoot, needle, depth + 1, seen)) return true;
+      const t = el.tagName ? el.tagName.toUpperCase() : '';
+      if (t === 'IFRAME' || t === 'FRAME') {
+        try {
+          if (el.contentDocument && deepHasText(el.contentDocument, needle, depth + 1, seen)) return true;
+        } catch {}
+      }
+    }
+    return false;
+  };
   const check = () => {
     const url = location.href || '';
     const title = document.title || '';
@@ -622,12 +872,12 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
     let hasSelector = true;
     if (selector) {
       try {
-        hasSelector = Boolean(document.querySelector(selector));
+        hasSelector = deepHasSelector(document, selector);
       } catch (err) {
         return { matched: false, invalidSelector: true, error: String((err && err.message) || err), url, title };
       }
     }
-    const textOk = !needleText || ((document.body && document.body.innerText) || '').includes(needleText);
+    const textOk = !needleText || deepHasText(document, needleText);
     if (urlOk && hasSelector && textOk) {
       return { matched: true, url, title, hasSelector };
     }
@@ -661,7 +911,8 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
       observer.observe(root, { childList: true, subtree: true, characterData: true, attributes: true });
     }
   } catch {}
-  if (urlContains) {
+  // Also poll lightly so mutations inside open Shadow DOM or same-origin iframes wake promptly.
+  if (urlContains || selector || needleText) {
     pollTimer = setInterval(onChange, 60);
   }
   deadlineTimer = setTimeout(() => finish(check()), budget);
@@ -676,8 +927,11 @@ export function buildSensitiveRectsProbeExpression(fullPage: boolean): string {
     const fullPage = ${Boolean(fullPage)};
     const sx = fullPage ? (window.scrollX || 0) : 0;
     const sy = fullPage ? (window.scrollY || 0) : 0;
-    for (const el of document.querySelectorAll('input,textarea,[data-hi0-secret],[data-secret="true"]')) {
-      const style = window.getComputedStyle(el);
+${DOM_DEEP_TRAVERSAL_SNIPPET}
+    for (const entry of deepQueryAllWithOffsets(document, 'input,textarea,[data-hi0-secret],[data-secret="true"]')) {
+      const el = entry.el;
+      const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const style = elWin.getComputedStyle(el);
       if (style.display === 'none' || style.visibility === 'hidden') continue;
       const r = el.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) continue;
@@ -688,7 +942,7 @@ export function buildSensitiveRectsProbeExpression(fullPage: boolean): string {
       const dataSecret = el.hasAttribute('data-hi0-secret') || (el.getAttribute('data-secret') || '').toLowerCase() === 'true';
       const hit = dataSecret || t === 'password' || ac.some((x) => acSet.has(x)) || [el.getAttribute('name'), el.id, el.getAttribute('aria-label'), el.getAttribute('placeholder')].filter(Boolean).some((s) => re.test(String(s)));
       if (hit) {
-        rects.push({ x: (r.left + sx) * dpr, y: (r.top + sy) * dpr, width: r.width * dpr, height: r.height * dpr });
+        rects.push({ x: (r.left + entry.offsetX + sx) * dpr, y: (r.top + entry.offsetY + sy) * dpr, width: r.width * dpr, height: r.height * dpr });
       }
     }
     return { width: window.innerWidth || 0, height: window.innerHeight || 0, dpr, sensitiveRects: rects };

@@ -29,6 +29,7 @@
     "hi0:uninstall": "node packages/wland-hub/dist/hi0-cli.js uninstall",
     "verify:release": "node scripts/verify-release.mjs",
     "verify:fx": "node scripts/verify-fx.mjs",
+    "cft:sync": "node scripts/sync-cft-mirror.mjs",
     "mac:build": "bash apps/mac-shell/build.sh",
     "mac:dmg": "bash scripts/build-dmg.sh",
     "win:build": "pwsh -File scripts/build-win.ps1 -Arch x64",

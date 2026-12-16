@@ -27,6 +27,7 @@ import { AppleContainerInstaller } from './apple-container-installer.js';
 import { describeControlContext, InputArbiter } from './arbiter.js';
 import { CodeModeDispatcher } from './code-mode-bridge.js';
 import { CODE_MODE_MCP_TOOL_DEFINITIONS } from './code-mode-mcp.js';
+import type { CftInstallerLike } from './cft-installer.js';
 import {
   computeExternalAgentIdleYieldMs,
   createControlCoordinator,
@@ -332,6 +333,8 @@ export interface HubServerOptions {
   vm?: VmController;
   bootstrap?: RuntimeBootstrapManager;
   appleContainerInstaller?: AppleContainerInstaller;
+  /** Optional pinned Chrome for Testing installer (enabled in production CLI; omitted in hermetic tests). */
+  cftInstaller?: CftInstallerLike | null;
   wslRuntimeInstaller?: WslRuntimeInstaller;
   appUpdater?: MacAppUpdater;
   /** Optional update checker override for deterministic tests. */
@@ -1225,6 +1228,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
           isAllowedLoopbackUrl: isAllowedHostBrowserLoopbackUrl,
           defaultNewTabUrl: () => workspacePreview.getNewTabUrl(),
           initialColorScheme: currentTheme ?? 'dark',
+          cftInstaller: options.cftInstaller ?? null,
         });
   const hostBrowserRoutes = createHostBrowserRouteController({
     disabled: options.hostBrowser === null,
@@ -1754,6 +1758,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     activityLog,
     activeCodeModeAborts,
     getMcpRuntime: () => mcpRuntime,
+    getHostBrowser: () => hostBrowserInstance,
     getShadow: () => shadow,
     getSessionTracker: () => sessionTracker,
     getCurrentSpaceState: () => currentSpaceState,
@@ -2448,6 +2453,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
           forceRetry: body?.forceRetry !== false,
         })
         .catch(() => null);
+      // Warm up pinned Chrome for Testing in parallel with container image bootstrap
+      void options.cftInstaller?.ensureInstalled().catch(() => null);
       sendJson(res, 200, { ok: true, bootstrap: options.bootstrap.getSnapshot() });
       return;
     }

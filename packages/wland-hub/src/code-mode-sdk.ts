@@ -259,6 +259,36 @@ class _UiNamespace:
             params["region"] = region
         return _rpc("ui_screenshot", params)
 
+    def console(self, level=None, limit=50, clear=False, since_seq=None, target_id=None):
+        params = {"limit": limit, "clear": bool(clear)}
+        if level is not None:
+            params["level"] = str(level)
+        if since_seq is not None:
+            params["sinceSeq"] = int(since_seq)
+        if target_id is not None:
+            params["targetId"] = str(target_id)
+        return _rpc("__hi0_browser_console__", params)
+
+    def network(self, failed_only=False, status_min=None, limit=50, clear=False, since_seq=None, target_id=None):
+        params = {"failedOnly": bool(failed_only), "limit": limit, "clear": bool(clear)}
+        if status_min is not None:
+            params["statusMin"] = int(status_min)
+        if since_seq is not None:
+            params["sinceSeq"] = int(since_seq)
+        if target_id is not None:
+            params["targetId"] = str(target_id)
+        return _rpc("__hi0_browser_network__", params)
+
+    def dialogs(self, limit=20, clear=False, action=None, prompt_text=None, target_id=None):
+        params = {"limit": limit, "clear": bool(clear)}
+        if action is not None:
+            params["action"] = str(action)
+        if prompt_text is not None:
+            params["promptText"] = str(prompt_text)
+        if target_id is not None:
+            params["targetId"] = str(target_id)
+        return _rpc("__hi0_browser_dialogs__", params)
+
 
 class _FilesNamespace:
     def list(self, path="/workspace"):
@@ -503,6 +533,9 @@ const hi0 = {
       const target = opts.target ?? opts.scope ?? 'desktop';
       return rpc('ui_screenshot', { ...opts, target });
     },
+    console: (opts = {}) => rpc('__hi0_browser_console__', typeof opts === 'string' ? { level: opts } : opts),
+    network: (opts = {}) => rpc('__hi0_browser_network__', opts),
+    dialogs: (opts = {}) => rpc('__hi0_browser_dialogs__', opts),
   },
   files: {
     list: (path = '/workspace') => rpc('workspace_files', { action: 'list', path }),
@@ -1022,6 +1055,9 @@ hi0 SDK (pre-imported in hi0_execute for both Python and JavaScript):
   hi0.ui.type(text, clear?, submit?, app?)             # Type UTF-8 text into focused control (accepts submit=True or press_enter=True / pressEnter: true)
   hi0.ui.pointer("drag", x=100, y=200, endX=300, endY=400, app?)  # Drag from (x,y) to (endX,endY); also "move"|"click"|"dblclick"|"right_click"|"wheel"|"key"|"stroke"
   hi0.ui.screenshot(target="desktop", app?, region?)   # Capture desktop or window screenshot (accepts target= or scope=)
+  hi0.ui.console(level?, limit?, clear?)               # Read live browser console/exception logs (level="error"|"warning"|"all")
+  hi0.ui.network(failed_only?, status_min?, limit?)    # Read live browser HTTP/network entries and failures (4xx/5xx/net errors)
+  hi0.ui.dialogs(limit?, action?, prompt_text?)        # Read auto-handled alert/confirm/prompt logs or set policy ("dismiss"|"accept")
   hi0.ui.wait(ms)                                      # Pure delay sleeps locally (0 RPC cost!); pass settled=True / text="..." / window="..." for conditional wait
   hi0.files.list/read/write/edit/link_host_folder(...) # Or use native open()/fs directly on /workspace or linked /projects/<name>!
 `.trim();

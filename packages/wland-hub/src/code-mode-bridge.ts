@@ -129,11 +129,21 @@ export const CODE_MODE_ALLOWED_RPC_TOOLS = new Set<string>([
   '__hi0_phase__',
   '__hi0_deliver__',
   '__hi0_result__',
+  '__hi0_browser_console__',
+  '__hi0_browser_network__',
+  '__hi0_browser_dialogs__',
 ]);
 
 export function isAllowedCodeModeRpcMethod(
   method: string,
-): method is McpToolName | '__hi0_phase__' | '__hi0_deliver__' | '__hi0_result__' {
+): method is
+  | McpToolName
+  | '__hi0_phase__'
+  | '__hi0_deliver__'
+  | '__hi0_result__'
+  | '__hi0_browser_console__'
+  | '__hi0_browser_network__'
+  | '__hi0_browser_dialogs__' {
   return CODE_MODE_ALLOWED_RPC_TOOLS.has(method);
 }
 

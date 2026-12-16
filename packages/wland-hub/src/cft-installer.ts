@@ -1,0 +1,532 @@
+import { execFile } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { join, posix, win32 } from 'node:path';
+import { promisify } from 'node:util';
+import { computeFileSha256, downloadSingleStream } from './download-manager.js';
+
+const execFileAsync = promisify(execFile);
+
+export type CftPlatform =
+  | 'mac-arm64'
+  | 'mac-x64'
+  | 'win64'
+  | 'win32'
+  | 'linux64'
+  | 'linux-arm64';
+
+export const CFT_PINNED_VERSION = '159.0.8154.107';
+export const CFT_MIRROR_BASE_URL = 'https://dl.hi0.app/deps/cft';
+export const CFT_UPSTREAM_BASE_URL = 'https://storage.googleapis.com/chrome-for-testing-public';
+
+/**
+ * Optional pinned SHA-256 digests populated by `scripts/sync-cft-mirror.mjs`.
+ * When a digest is set for the current platform, `CftInstaller` strictly verifies
+ * the downloaded archive before extraction regardless of mirror or upstream source.
+ */
+export const CFT_EXPECTED_SHA256: Partial<Record<CftPlatform, string>> = {};
+
+export type CftInstallPhase =
+  | 'idle'
+  | 'downloading'
+  | 'verifying'
+  | 'extracting'
+  | 'ready'
+  | 'error';
+
+export interface CftInstallSnapshot {
+  phase: CftInstallPhase;
+  version: string;
+  cftPlatform: CftPlatform | null;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  speedBps: number;
+  sourceUrl: string | null;
+  binaryPath: string | null;
+  error: string | null;
+  updatedAt: number;
+}
+
+export interface CftInstallerLike {
+  getSnapshot(): CftInstallSnapshot;
+  getInstalledBinaryPath(): string | null;
+  ensureInstalled(): Promise<CftInstallSnapshot>;
+}
+
+export interface CftInstallerOptions {
+  cacheDir?: string;
+  version?: string;
+  mirrorBaseUrl?: string | null;
+  upstreamBaseUrl?: string;
+  expectedSha256ByPlatform?: Partial<Record<CftPlatform, string>>;
+  platform?: NodeJS.Platform;
+  arch?: string;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  fetchFn?: typeof fetch;
+  extractZipFn?: (zipPath: string, destDir: string, platform: NodeJS.Platform) => Promise<void>;
+  stallTimeoutMs?: number;
+}
+
+export function isCftAutoInstallDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.HI0_CFT_AUTO_INSTALL?.trim().toLowerCase();
+  return raw === '0' || raw === 'false' || raw === 'off' || raw === 'no';
+}
+
+export function resolveCftPlatform(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): CftPlatform | null {
+  if (platform === 'darwin') {
+    return arch === 'arm64' ? 'mac-arm64' : arch === 'x64' ? 'mac-x64' : null;
+  }
+  if (platform === 'win32') {
+    if (arch === 'ia32') return 'win32';
+    if (arch === 'x64' || arch === 'arm64') return 'win64';
+    return null;
+  }
+  if (platform === 'linux') {
+    if (arch === 'arm64') return 'linux-arm64';
+    if (arch === 'x64') return 'linux64';
+    return null;
+  }
+  return null;
+}
+
+export function resolveCftRelativeBinaryPath(cftPlatform: CftPlatform): readonly string[] {
+  switch (cftPlatform) {
+    case 'mac-arm64':
+      return [
+        'chrome-mac-arm64',
+        'Google Chrome for Testing.app',
+        'Contents',
+        'MacOS',
+        'Google Chrome for Testing',
+      ];
+    case 'mac-x64':
+      return [
+        'chrome-mac-x64',
+        'Google Chrome for Testing.app',
+        'Contents',
+        'MacOS',
+        'Google Chrome for Testing',
+      ];
+    case 'win64':
+      return ['chrome-win64', 'chrome.exe'];
+    case 'win32':
+      return ['chrome-win32', 'chrome.exe'];
+    case 'linux64':
+      return ['chrome-linux64', 'chrome'];
+    case 'linux-arm64':
+      return ['chrome-linux-arm64', 'chrome'];
+  }
+}
+
+export function resolveDefaultCftCacheDir(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  homeDir: string = homedir(),
+): string {
+  const override = env.HI0_CFT_CACHE_DIR?.trim();
+  if (override) return override;
+  if (platform === 'win32') {
+    const localAppData =
+      env.LOCALAPPDATA?.trim() ||
+      env.LocalAppData?.trim() ||
+      win32.join(homeDir, 'AppData', 'Local');
+    return win32.join(localAppData, 'Hi0', 'runtime', 'cft');
+  }
+  return posix.join(homeDir, '.hi0', 'runtime', 'cft');
+}
+
+export function buildCftInstallDir(
+  cacheDir: string,
+  version: string,
+  cftPlatform: CftPlatform,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const pathImpl = platform === 'win32' ? win32 : posix;
+  return pathImpl.join(cacheDir, version, cftPlatform);
+}
+
+export function buildCftBinaryPath(
+  cacheDir: string,
+  version: string,
+  cftPlatform: CftPlatform,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const pathImpl = platform === 'win32' ? win32 : posix;
+  return pathImpl.join(
+    buildCftInstallDir(cacheDir, version, cftPlatform, platform),
+    ...resolveCftRelativeBinaryPath(cftPlatform),
+  );
+}
+
+export function buildCftDownloadUrls(options: {
+  version: string;
+  cftPlatform: CftPlatform;
+  mirrorBaseUrl?: string | null;
+  upstreamBaseUrl?: string;
+}): string[] {
+  const filename = `chrome-${options.cftPlatform}.zip`;
+  const urls: string[] = [];
+  const pushUrl = (base: string | null | undefined) => {
+    const clean = typeof base === 'string' ? base.trim().replace(/\/+$/, '') : '';
+    if (!clean) return;
+    const candidate = `${clean}/${options.version}/${options.cftPlatform}/${filename}`;
+    if (!urls.includes(candidate)) {
+      urls.push(candidate);
+    }
+  };
+  // Cloudflare R2 mirror (`dl.hi0.app`) first for fast global + Mainland China delivery;
+  // official Google Storage bucket immediately follows as automatic fallback.
+  pushUrl(options.mirrorBaseUrl);
+  pushUrl(options.upstreamBaseUrl ?? CFT_UPSTREAM_BASE_URL);
+  return urls;
+}
+
+export function resolveInstalledCftBinary(options?: {
+  cacheDir?: string;
+  version?: string;
+  platform?: NodeJS.Platform;
+  arch?: string;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  existsSyncImpl?: (p: string) => boolean;
+}): { path: string; version: string; cftPlatform: CftPlatform } | null {
+  const platform = options?.platform ?? process.platform;
+  const arch = options?.arch ?? process.arch;
+  const env = options?.env ?? process.env;
+  const cftPlatform = resolveCftPlatform(platform, arch);
+  if (!cftPlatform) return null;
+  const version = options?.version ?? env.HI0_CFT_VERSION?.trim() ?? CFT_PINNED_VERSION;
+  const home = options?.homeDir ?? homedir();
+  const cacheDir = options?.cacheDir ?? resolveDefaultCftCacheDir(env, platform, home);
+  const check = options?.existsSyncImpl ?? existsSync;
+  const binPath = buildCftBinaryPath(cacheDir, version, cftPlatform, platform);
+  if (!check(binPath)) return null;
+  return { path: binPath, version, cftPlatform };
+}
+
+function isAllowedCftUrl(rawUrl: string, allowedHosts: ReadonlySet<string>): boolean {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    // Allow loopback HTTP strictly for local integration tests; require HTTPS for remote hosts.
+    const isLoopback = u.hostname === '127.0.0.1' || u.hostname === 'localhost';
+    if (u.protocol === 'http:' && !isLoopback) return false;
+    return allowedHosts.has(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+async function defaultExtractZip(
+  zipPath: string,
+  destDir: string,
+  platform: NodeJS.Platform,
+): Promise<void> {
+  mkdirSync(destDir, { recursive: true });
+  if (platform === 'darwin') {
+    // `ditto -xk` preserves Apple code signatures, symlinks, and .app bundle metadata without quarantine.
+    await execFileAsync('ditto', ['-xk', zipPath, destDir], { timeout: 120_000 });
+    return;
+  }
+  if (platform === 'win32') {
+    await execFileAsync('tar', ['-xf', zipPath, '-C', destDir], {
+      timeout: 180_000,
+      windowsHide: true,
+    });
+    return;
+  }
+  await execFileAsync('unzip', ['-q', '-o', zipPath, '-d', destDir], { timeout: 120_000 });
+}
+
+/**
+ * Manages pinned, Google-signed Chrome for Testing binaries with Cloudflare R2 mirror
+ * (`dl.hi0.app/deps/cft/...`) primary delivery and official Google Storage fallback.
+ */
+export class CftInstaller implements CftInstallerLike {
+  private readonly cacheDir: string;
+  private readonly version: string;
+  private readonly platform: NodeJS.Platform;
+  private readonly cftPlatform: CftPlatform | null;
+  private readonly mirrorBaseUrl: string | null;
+  private readonly upstreamBaseUrl: string;
+  private readonly expectedSha256ByPlatform: Partial<Record<CftPlatform, string>>;
+  private readonly fetchFn: typeof fetch;
+  private readonly extractZipFn: (
+    zipPath: string,
+    destDir: string,
+    platform: NodeJS.Platform,
+  ) => Promise<void>;
+  private readonly stallTimeoutMs: number;
+  private readonly allowedHosts: Set<string>;
+  private inFlight: Promise<CftInstallSnapshot> | null = null;
+  private snapshot: CftInstallSnapshot;
+
+  constructor(options: CftInstallerOptions = {}) {
+    const env = options.env ?? process.env;
+    this.platform = options.platform ?? process.platform;
+    const arch = options.arch ?? process.arch;
+    this.cftPlatform = resolveCftPlatform(this.platform, arch);
+    this.version = options.version?.trim() || env.HI0_CFT_VERSION?.trim() || CFT_PINNED_VERSION;
+    const home = options.homeDir ?? homedir();
+    this.cacheDir = options.cacheDir ?? resolveDefaultCftCacheDir(env, this.platform, home);
+    this.mirrorBaseUrl =
+      options.mirrorBaseUrl !== undefined
+        ? options.mirrorBaseUrl
+        : env.HI0_CFT_MIRROR_BASE_URL !== undefined
+          ? env.HI0_CFT_MIRROR_BASE_URL.trim() || null
+          : CFT_MIRROR_BASE_URL;
+    this.upstreamBaseUrl = options.upstreamBaseUrl?.trim() || CFT_UPSTREAM_BASE_URL;
+    this.expectedSha256ByPlatform = options.expectedSha256ByPlatform ?? CFT_EXPECTED_SHA256;
+    this.fetchFn = options.fetchFn ?? fetch;
+    this.extractZipFn = options.extractZipFn ?? defaultExtractZip;
+    this.stallTimeoutMs = options.stallTimeoutMs ?? 30_000;
+
+    this.allowedHosts = new Set(['dl.hi0.app', 'storage.googleapis.com']);
+    for (const raw of [this.mirrorBaseUrl, this.upstreamBaseUrl]) {
+      if (!raw) continue;
+      try {
+        this.allowedHosts.add(new URL(raw).hostname.toLowerCase());
+      } catch {
+        // Ignore malformed custom URL; rejected at download time
+      }
+    }
+
+    const existingPath = this.getInstalledBinaryPath();
+    this.snapshot = {
+      phase: existingPath ? 'ready' : 'idle',
+      version: this.version,
+      cftPlatform: this.cftPlatform,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      percent: existingPath ? 100 : 0,
+      speedBps: 0,
+      sourceUrl: null,
+      binaryPath: existingPath,
+      error: null,
+      updatedAt: Date.now(),
+    };
+  }
+
+  getSnapshot(): CftInstallSnapshot {
+    return { ...this.snapshot };
+  }
+
+  getInstalledBinaryPath(): string | null {
+    if (!this.cftPlatform) return null;
+    const binPath = buildCftBinaryPath(this.cacheDir, this.version, this.cftPlatform, this.platform);
+    return existsSync(binPath) ? binPath : null;
+  }
+
+  private update(patch: Partial<CftInstallSnapshot>): void {
+    this.snapshot = {
+      ...this.snapshot,
+      ...patch,
+      updatedAt: Date.now(),
+    };
+  }
+
+  async ensureInstalled(): Promise<CftInstallSnapshot> {
+    const existing = this.getInstalledBinaryPath();
+    if (existing) {
+      this.update({
+        phase: 'ready',
+        percent: 100,
+        binaryPath: existing,
+        error: null,
+      });
+      return this.getSnapshot();
+    }
+
+    if (!this.cftPlatform) {
+      this.update({
+        phase: 'error',
+        error: `Chrome for Testing is unsupported on ${this.platform}/${process.arch}`,
+      });
+      return this.getSnapshot();
+    }
+
+    if (this.inFlight) {
+      return this.inFlight;
+    }
+
+    this.inFlight = this.doInstall(this.cftPlatform).finally(() => {
+      this.inFlight = null;
+    });
+    return this.inFlight;
+  }
+
+  private async doInstall(cftPlatform: CftPlatform): Promise<CftInstallSnapshot> {
+    const versionRoot = join(this.cacheDir, this.version);
+    const targetDir = buildCftInstallDir(this.cacheDir, this.version, cftPlatform, this.platform);
+    const expectedBinPath = buildCftBinaryPath(
+      this.cacheDir,
+      this.version,
+      cftPlatform,
+      this.platform,
+    );
+    mkdirSync(versionRoot, { recursive: true });
+
+    const zipPath = join(versionRoot, `chrome-${cftPlatform}.zip`);
+    const expectedSha = this.expectedSha256ByPlatform[cftPlatform]?.trim().toLowerCase() || null;
+    const urls = buildCftDownloadUrls({
+      version: this.version,
+      cftPlatform,
+      mirrorBaseUrl: this.mirrorBaseUrl,
+      upstreamBaseUrl: this.upstreamBaseUrl,
+    });
+
+    let lastError = 'No download URLs configured for Chrome for Testing';
+    let downloadedFrom: string | null = null;
+
+    for (const url of urls) {
+      if (!isAllowedCftUrl(url, this.allowedHosts)) {
+        lastError = `Rejected non-allowlisted CfT download URL: ${url}`;
+        continue;
+      }
+
+      this.update({
+        phase: 'downloading',
+        sourceUrl: url,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        percent: 0,
+        speedBps: 0,
+        error: null,
+      });
+
+      try {
+        await downloadSingleStream({
+          url,
+          destPath: zipPath,
+          fetchFn: this.fetchFn,
+          stallTimeoutMs: this.stallTimeoutMs,
+          resume: true,
+          validateRedirectUrl: (nextUrl) => isAllowedCftUrl(nextUrl, this.allowedHosts),
+          onProgress: (info) => {
+            const pct =
+              info.totalBytes > 0
+                ? Math.min(99, Math.round((info.downloadedBytes / info.totalBytes) * 100))
+                : 0;
+            this.update({
+              phase: 'downloading',
+              downloadedBytes: info.downloadedBytes,
+              totalBytes: info.totalBytes,
+              percent: pct,
+              speedBps: info.speedBps,
+            });
+          },
+        });
+
+        if (expectedSha) {
+          this.update({ phase: 'verifying', percent: 99 });
+          const actualSha = await computeFileSha256(zipPath);
+          if (actualSha !== expectedSha) {
+            rmSync(zipPath, { force: true });
+            lastError = `SHA-256 mismatch from ${url}: expected ${expectedSha}, got ${actualSha}`;
+            continue;
+          }
+        }
+
+        downloadedFrom = url;
+        break;
+      } catch (err) {
+        rmSync(zipPath, { force: true });
+        lastError = `${url}: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+
+    if (!downloadedFrom) {
+      this.update({
+        phase: 'error',
+        error: `Failed to download Chrome for Testing ${this.version}: ${lastError}`,
+      });
+      return this.getSnapshot();
+    }
+
+    let stagingDir: string | null = null;
+    try {
+      this.update({ phase: 'extracting', percent: 99, sourceUrl: downloadedFrom });
+      stagingDir = mkdtempSync(join(versionRoot, `.cft-${cftPlatform}-`));
+      await this.extractZipFn(zipPath, stagingDir, this.platform);
+
+      const stagedBin = join(stagingDir, ...resolveCftRelativeBinaryPath(cftPlatform));
+      if (!existsSync(stagedBin)) {
+        throw new Error(`Extracted archive missing expected binary (${stagedBin})`);
+      }
+
+      if (this.platform !== 'win32') {
+        try {
+          chmodSync(stagedBin, 0o755);
+        } catch {
+          // Non-fatal if already executable
+        }
+      }
+
+      rmSync(targetDir, { recursive: true, force: true });
+      renameSync(stagingDir, targetDir);
+      stagingDir = null;
+
+      writeFileSync(
+        join(targetDir, '.ready.json'),
+        JSON.stringify(
+          {
+            version: this.version,
+            cftPlatform,
+            sourceUrl: downloadedFrom,
+            installedAt: new Date().toISOString(),
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+
+      // Reclaim archive disk space (~160 MB) immediately once verified & extracted.
+      rmSync(zipPath, { force: true });
+      this.pruneOldVersions();
+
+      this.update({
+        phase: 'ready',
+        percent: 100,
+        binaryPath: expectedBinPath,
+        error: null,
+      });
+      return this.getSnapshot();
+    } catch (err) {
+      if (stagingDir) {
+        rmSync(stagingDir, { recursive: true, force: true });
+      }
+      rmSync(zipPath, { force: true });
+      this.update({
+        phase: 'error',
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return this.getSnapshot();
+    }
+  }
+
+  private pruneOldVersions(): void {
+    try {
+      for (const entry of readdirSync(this.cacheDir)) {
+        if (entry === this.version || entry.startsWith('.')) continue;
+        rmSync(join(this.cacheDir, entry), { recursive: true, force: true });
+      }
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+}

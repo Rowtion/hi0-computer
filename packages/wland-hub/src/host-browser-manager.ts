@@ -2,7 +2,24 @@ import { chmodSync, lstatSync, mkdirSync, rmSync, type Stats } from 'node:fs';
 import { BlockList, isIP } from 'node:net';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import WebSocket, { type RawData } from 'ws';
+import type { CftInstallerLike, CftInstallSnapshot } from './cft-installer.js';
 import type { HostEgressProxy } from './egress-proxy.js';
+import {
+  HostBrowserDiagnosticsStore,
+  type HostBrowserConsoleEntry,
+  type HostBrowserConsoleLevel,
+  type HostBrowserConsoleQuery,
+  type HostBrowserConsoleResult,
+  type HostBrowserDialogAction,
+  type HostBrowserDialogEntry,
+  type HostBrowserDialogPolicy,
+  type HostBrowserDialogQuery,
+  type HostBrowserDialogResult,
+  type HostBrowserDialogType,
+  type HostBrowserNetworkEntry,
+  type HostBrowserNetworkQuery,
+  type HostBrowserNetworkResult,
+} from './host-browser-diagnostics.js';
 import {
   detectHostBrowser,
   launchHostBrowser,
@@ -11,6 +28,22 @@ import {
   type HostBrowserKind,
   type LaunchedHostBrowser,
 } from './host-browser-launcher.js';
+
+export type {
+  HostBrowserConsoleEntry,
+  HostBrowserConsoleLevel,
+  HostBrowserConsoleQuery,
+  HostBrowserConsoleResult,
+  HostBrowserDialogAction,
+  HostBrowserDialogEntry,
+  HostBrowserDialogPolicy,
+  HostBrowserDialogQuery,
+  HostBrowserDialogResult,
+  HostBrowserDialogType,
+  HostBrowserNetworkEntry,
+  HostBrowserNetworkQuery,
+  HostBrowserNetworkResult,
+};
 import { isPathEqualOrInside, normalizeComparablePath, realpathCanonical } from './platform.js';
 import type {
   CdpBatchCommand,
@@ -402,7 +435,8 @@ export interface HostBrowserStatus {
   viewport: HostBrowserViewport;
   lastDownload?: HostBrowserDownloadNotice | null;
   activeSurface?: HostBrowserActiveSurface;
-  binary: { name: string; kind: HostBrowserKind; path: string } | null;
+  binary: { name: string; kind: HostBrowserKind; path: string; source?: HostBrowserBinary['source'] } | null;
+  cft?: CftInstallSnapshot;
   pid: number | null;
   debugPort: number | null;
 }
@@ -719,6 +753,8 @@ export interface HostBrowserManagerOptions {
   idleShutdownMs?: number;
   /** Default JPEG quality for CDP Page.startScreencast (default 82). */
   screencastQuality?: number;
+  /** Optional pinned Chrome for Testing installer used before falling back to system Chrome/Edge. */
+  cftInstaller?: CftInstallerLike | null;
   launchImpl?: typeof launchHostBrowser;
 }
 
@@ -830,6 +866,7 @@ export class HostBrowserManager {
   private colorScheme: 'light' | 'dark' | null = null;
   private normalizedUserAgent: string | null = null;
   private lastLaunchFailed = false;
+  private readonly cftInstaller: CftInstallerLike | null;
   private readonly launchImpl: typeof launchHostBrowser;
 
   private viewport: HostBrowserViewport;
@@ -858,6 +895,7 @@ export class HostBrowserManager {
   private readonly stateSubscribers = new Set<(state: HostBrowserStateEvent) => void>();
   private readonly neutralizingTargets = new Set<string>();
   private readonly closingTargets = new Set<string>();
+  private readonly diagnostics = new HostBrowserDiagnosticsStore();
   private screencastSessionId: string | null = null;
   private screencastTargetId: string | null = null;
   private screencastSyncQueue: Promise<void> = Promise.resolve();
@@ -904,6 +942,7 @@ export class HostBrowserManager {
     this.isAllowedLoopbackUrl = options.isAllowedLoopbackUrl;
     this.defaultNewTabUrlFn = options.defaultNewTabUrl;
     this.colorScheme = options.initialColorScheme ?? null;
+    this.cftInstaller = options.cftInstaller ?? null;
     this.launchImpl = options.launchImpl ?? launchHostBrowser;
     this.viewport = {
       width: clampViewportDimension(options.viewport?.width ?? 1280, 100, 4096, 1280),
@@ -914,6 +953,22 @@ export class HostBrowserManager {
 
   private resolveBinary(): HostBrowserBinary | null {
     if (this.explicitBinary) return this.explicitBinary;
+    if (
+      this.cftInstaller &&
+      !this.env.HI0_HOST_BROWSER_BIN?.trim() &&
+      this.env.HI0_HOST_BROWSER_PREFER_SYSTEM !== '1'
+    ) {
+      const cftPath = this.cftInstaller.getInstalledBinaryPath();
+      if (cftPath) {
+        const snap = this.cftInstaller.getSnapshot();
+        return {
+          path: cftPath,
+          name: `Chrome for Testing (${snap.version})`,
+          kind: 'cft',
+          source: 'cft',
+        };
+      }
+    }
     if (this.detectedBinary === undefined) {
       this.detectedBinary = detectHostBrowser({ platform: this.platform, env: this.env });
     }
@@ -921,7 +976,8 @@ export class HostBrowserManager {
   }
 
   isAvailable(): boolean {
-    return this.resolveBinary() !== null;
+    if (this.resolveBinary() !== null) return true;
+    return Boolean(this.cftInstaller && this.cftInstaller.getSnapshot().cftPlatform !== null);
   }
 
   isRunning(): boolean {
@@ -1145,9 +1201,12 @@ export class HostBrowserManager {
 
   getStatus(): HostBrowserStatus {
     const bin = this.resolveBinary();
+    const cftSnap = this.cftInstaller ? this.cftInstaller.getSnapshot() : undefined;
+    const canInstallCft = Boolean(cftSnap && cftSnap.cftPlatform !== null);
+    const available = bin !== null || canInstallCft;
     const running = this.isRunning();
     const unavailableReason: HostBrowserUnavailableReason | undefined =
-      bin === null
+      !available
         ? 'no_host_browser'
         : this.lastLaunchFailed && !running
           ? 'launch_failed'
@@ -1155,14 +1214,15 @@ export class HostBrowserManager {
     return {
       ok: true,
       backend: 'host-cdp',
-      available: bin !== null,
+      available,
       ...(unavailableReason ? { unavailableReason } : {}),
       running,
       activeTabId: running ? this.activeTabId : null,
       tabCount: running ? this.tabs.size : 0,
       viewport: { ...this.viewport },
       lastDownload: this.lastDownload,
-      binary: bin ? { name: bin.name, kind: bin.kind, path: bin.path } : null,
+      binary: bin ? { name: bin.name, kind: bin.kind, path: bin.path, source: bin.source } : null,
+      ...(cftSnap ? { cft: cftSnap } : {}),
       pid: running && this.browser ? this.browser.pid : null,
       debugPort: running && this.browser ? this.browser.debugPort : null,
     };
@@ -1258,7 +1318,26 @@ export class HostBrowserManager {
   }
 
   private async doStart(): Promise<void> {
-    const binary = this.resolveBinary();
+    let binary: HostBrowserBinary | null = null;
+    if (
+      !this.explicitBinary &&
+      this.cftInstaller &&
+      !this.env.HI0_HOST_BROWSER_BIN?.trim() &&
+      this.env.HI0_HOST_BROWSER_PREFER_SYSTEM !== '1'
+    ) {
+      const cftSnap = await this.cftInstaller.ensureInstalled().catch(() => null);
+      if (cftSnap?.phase === 'ready' && cftSnap.binaryPath) {
+        binary = {
+          path: cftSnap.binaryPath,
+          name: `Chrome for Testing (${cftSnap.version})`,
+          kind: 'cft',
+          source: 'cft',
+        };
+      }
+    }
+    if (!binary) {
+      binary = this.resolveBinary();
+    }
     if (!binary) {
       throw new Error('Host browser binary is unavailable or disabled');
     }
@@ -1419,6 +1498,7 @@ export class HostBrowserManager {
     this.tabViewportSig.clear();
     this.neutralizingTargets.clear();
     this.closingTargets.clear();
+    this.diagnostics.clearAll();
     this.activeTabId = null;
 
     for (const req of this.pending.values()) {
@@ -1427,6 +1507,33 @@ export class HostBrowserManager {
     }
     this.pending.clear();
     this.emitState();
+  }
+
+  private resolveDiagnosticTargetId(requested?: string): string | null {
+    const clean = typeof requested === 'string' ? requested.trim() : '';
+    if (clean && this.tabs.has(clean)) return clean;
+    if (this.activeTabId && this.tabs.has(this.activeTabId)) return this.activeTabId;
+    const first = this.tabs.keys().next().value as string | undefined;
+    return first ?? (clean || null);
+  }
+
+  getConsoleLogs(options?: HostBrowserConsoleQuery): HostBrowserConsoleResult {
+    const targetId = this.resolveDiagnosticTargetId(options?.targetId);
+    return this.diagnostics.getConsoleLogs(targetId, options);
+  }
+
+  getNetworkLogs(options?: HostBrowserNetworkQuery): HostBrowserNetworkResult {
+    const targetId = this.resolveDiagnosticTargetId(options?.targetId);
+    return this.diagnostics.getNetworkLogs(targetId, options);
+  }
+
+  getDialogLogs(options?: HostBrowserDialogQuery): HostBrowserDialogResult {
+    const targetId = this.resolveDiagnosticTargetId(options?.targetId);
+    return this.diagnostics.getDialogLogs(targetId, options);
+  }
+
+  setDialogPolicy(policy: HostBrowserDialogPolicy): HostBrowserDialogPolicy {
+    return this.diagnostics.setDialogPolicy(policy);
   }
 
   async stop(graceMs?: number): Promise<void> {
@@ -1693,6 +1800,7 @@ export class HostBrowserManager {
           }
           this.tabs.delete(tid);
           this.tabViewportSig.delete(tid);
+          this.diagnostics.deleteTarget(tid);
           const sid = this.targetToSession.get(tid);
           if (sid) {
             this.targetToSession.delete(tid);
@@ -1770,6 +1878,7 @@ export class HostBrowserManager {
               tab.mainFrameId = frame.id;
             }
             tab.url = frame.url;
+            this.diagnostics.onTopFrameNavigated(tid);
             void this.refreshTabHistoryFlags(tid).finally(() => this.emitState());
           }
         }
@@ -1790,6 +1899,66 @@ export class HostBrowserManager {
       }
       case 'Page.screencastFrame': {
         this.handleScreencastFrame(params, sessionId);
+        return;
+      }
+      case 'Runtime.consoleAPICalled': {
+        if (!sessionId) return;
+        const tid = this.sessionToTarget.get(sessionId);
+        if (tid) {
+          this.diagnostics.recordConsoleApiCalled(tid, params);
+        }
+        return;
+      }
+      case 'Runtime.exceptionThrown': {
+        if (!sessionId) return;
+        const tid = this.sessionToTarget.get(sessionId);
+        if (tid) {
+          this.diagnostics.recordExceptionThrown(tid, params);
+        }
+        return;
+      }
+      case 'Network.requestWillBeSent': {
+        if (!sessionId) return;
+        const tid = this.sessionToTarget.get(sessionId);
+        if (tid) {
+          this.diagnostics.recordRequestWillBeSent(tid, params);
+        }
+        return;
+      }
+      case 'Network.responseReceived': {
+        if (!sessionId) return;
+        const tid = this.sessionToTarget.get(sessionId);
+        if (tid) {
+          this.diagnostics.recordResponseReceived(tid, params);
+        }
+        return;
+      }
+      case 'Network.loadingFailed': {
+        if (!sessionId) return;
+        const tid = this.sessionToTarget.get(sessionId);
+        if (tid) {
+          this.diagnostics.recordLoadingFailed(tid, params);
+        }
+        return;
+      }
+      case 'Page.javascriptDialogOpening': {
+        if (!sessionId) return;
+        const tid = this.sessionToTarget.get(sessionId) ?? this.activeTabId;
+        const { policy } = tid
+          ? this.diagnostics.recordDialogOpening(tid, params)
+          : { policy: this.diagnostics.getDialogPolicy() };
+        // Always auto-handle native JS dialogs immediately so Runtime.evaluate & CDP batches never deadlock.
+        void this.sendRaw(
+          'Page.handleJavaScriptDialog',
+          {
+            accept: policy.action === 'accept',
+            ...(policy.action === 'accept' && policy.promptText !== undefined
+              ? { promptText: policy.promptText }
+              : {}),
+          },
+          sessionId,
+          5_000,
+        ).catch(() => undefined);
         return;
       }
       default:
@@ -1914,8 +2083,12 @@ export class HostBrowserManager {
           sessionId,
         ).catch(() => undefined);
 
-        // Layer 3: Enable Page domain & intercept native OS file chooser dialogs
+        // Layer 3: Enable Page, Runtime, and Network domains & intercept native OS file chooser dialogs
         await this.sendRaw('Page.enable', {}, sessionId).catch(() => undefined);
+        await this.sendRaw('Runtime.enable', {}, sessionId).catch(() => undefined);
+        await this.sendRaw('Network.enable', { maxPostDataSize: 0 }, sessionId).catch(
+          () => undefined,
+        );
         await this.sendRaw(
           'Page.setInterceptFileChooserDialog',
           { enabled: true },
