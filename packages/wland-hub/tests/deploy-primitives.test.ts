@@ -14,7 +14,8 @@ import {
 } from '../src/code-mode-sdk.js';
 import { DevPortProxyManager } from '../src/dev-port-proxy.js';
 import { HostEgressProxy } from '../src/egress-proxy.js';
-import { createHubServer } from '../src/server.js';
+import { shouldRouteAppLaunchToHostBrowser } from '../src/host-browser-routes.js';
+import { createHubServer, isAllowedDevPortUrl } from '../src/server.js';
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -364,6 +365,35 @@ hi0.result({"exposed": exposed, "oauth": oauth, "revoked": revoked, "unexposed":
     await hub.close();
     rmSync(baseDir, { recursive: true, force: true });
   }
+});
+
+test('shouldRouteAppLaunchToHostBrowser routes named *.hi0.localhost URLs returned by hi0.app.expose to Host GPU Browser', () => {
+  const allow = (u: URL) => isAllowedDevPortUrl(u, 17700);
+  const byApp = shouldRouteAppLaunchToHostBrowser(
+    'chromium',
+    ['http://demo-app.hi0.localhost:17700/dashboard'],
+    { isAllowedLoopbackUrl: allow },
+  );
+  assert.deepEqual(byApp, {
+    route: true,
+    url: 'http://demo-app.hi0.localhost:17700/dashboard',
+  });
+
+  const direct = shouldRouteAppLaunchToHostBrowser('http://demo-app.hi0.localhost:17700', [], {
+    isAllowedLoopbackUrl: allow,
+  });
+  assert.deepEqual(direct, {
+    route: true,
+    url: 'http://demo-app.hi0.localhost:17700/',
+  });
+
+  // Unrelated loopback or wrong port still refused
+  const wrongPort = shouldRouteAppLaunchToHostBrowser(
+    'chromium',
+    ['http://demo-app.hi0.localhost:19999/'],
+    { isAllowedLoopbackUrl: allow },
+  );
+  assert.equal(wrongPort.route, false);
 });
 
 test('searchCodeModeRecipes returns vendor-neutral deploy_run_project recipe for EN and ZH deployment queries', () => {

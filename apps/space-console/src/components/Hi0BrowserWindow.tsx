@@ -91,6 +91,7 @@ const DEDICATED_PREVIEW_PATH_RE = /^\/preview\/[^/]+\/(.+)$/;
 const LEGACY_SPACE_PREVIEW_PATH_RE = /^\/api\/space-preview\/[^/]+\/(.+)$/;
 const NEW_TAB_PATH_RE = /^\/new-tab\/?$/;
 const DEV_PORT_PROXY_HOST_RE = /^(\d+)\.hi0\.localhost$/i;
+const NAMED_DEV_PORT_PROXY_HOST_RE = /^([a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?)\.hi0\.localhost$/i;
 
 const HOST_BROWSER_INSTALL_OPTIONS = [
   { id: 'chrome', label: 'Google Chrome', url: 'https://www.google.com/chrome/' },
@@ -178,6 +179,24 @@ export function splitDisplayUrl(rawUrl: string): {
           host: `localhost:${port}`,
           path: decodedPath ? `/${decodedPath}` : '',
           editable: `http://localhost:${port}${editablePath}`,
+          kind: 'localhost',
+        };
+      }
+
+      const namedDevPortMatch = u.hostname.match(NAMED_DEV_PORT_PROXY_HOST_RE);
+      if (namedDevPortMatch) {
+        const aliasHost = `${namedDevPortMatch[1].toLowerCase()}.hi0.localhost`;
+        const cleanPath = `${u.pathname === '/' ? '' : u.pathname}${u.search}`.replace(/^\/+/, '');
+        let decodedPath = cleanPath;
+        try {
+          decodedPath = decodeURIComponent(cleanPath);
+        } catch {
+          // Preserve raw segment if malformed escape
+        }
+        return {
+          host: aliasHost,
+          path: decodedPath ? `/${decodedPath}` : '',
+          editable: rawUrl,
           kind: 'localhost',
         };
       }

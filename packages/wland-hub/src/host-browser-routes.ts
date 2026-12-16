@@ -360,6 +360,8 @@ export interface ShouldRouteAppLaunchOptions {
   resolveSpacePreviewUrl?: (rawTarget: string) => string | null;
   /** Optional resolver mapping container `localhost:<port>` targets to `http://<port>.hi0.localhost:<hubPort>/...`. */
   resolveDevPortUrl?: (port: number, suffix?: string) => string | null;
+  /** Optional narrow allowlist predicate permitting controlled loopback URLs (e.g. `<alias>.hi0.localhost:<hubPort>`). */
+  isAllowedLoopbackUrl?: (url: URL) => boolean;
 }
 
 /**
@@ -389,7 +391,12 @@ export function shouldRouteAppLaunchToHostBrowser(
       }
       return { route: false };
     }
-    const checked = validateHostBrowserNavigationUrl(rawTarget);
+    const checked = validateHostBrowserNavigationUrl(
+      rawTarget,
+      options?.isAllowedLoopbackUrl
+        ? { isAllowedLoopbackUrl: options.isAllowedLoopbackUrl }
+        : undefined,
+    );
     if (!checked.ok) {
       return { route: false };
     }
@@ -398,7 +405,7 @@ export function shouldRouteAppLaunchToHostBrowser(
     }
     try {
       const parsed = new URL(checked.url);
-      if (isLocalOrContainerHostname(parsed.hostname)) {
+      if (isLocalOrContainerHostname(parsed.hostname) && !options?.isAllowedLoopbackUrl?.(parsed)) {
         return { route: false };
       }
       return { route: true, url: checked.url };
@@ -1017,6 +1024,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     const route = shouldRouteAppLaunchToHostBrowser(app, args, {
       resolveSpacePreviewUrl: deps.resolveSpacePreviewUrl,
       resolveDevPortUrl: deps.resolveDevPortUrl,
+      isAllowedLoopbackUrl: deps.isAllowedLoopbackUrl,
     });
     if (!route.route) return null;
 
