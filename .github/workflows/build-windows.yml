@@ -43,9 +43,14 @@ jobs:
         run: pnpm build && pnpm typecheck
 
       - name: Run unit tests on Windows
+        shell: pwsh
         env:
           HI0_VAULT_KEYFILE_ONLY: '0'
-        run: pnpm test
+        run: |
+          pnpm --filter @hi0/protocol build
+          pnpm --filter @hi0/wland-hub build
+          pnpm -r --filter '!@hi0/wland-hub' test
+          pnpm --filter @hi0/wland-hub exec node --import tsx --test --test-concurrency=2 "tests/*.test.ts"
 
       - name: Verify design system
         run: pnpm design:check

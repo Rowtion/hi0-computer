@@ -709,7 +709,7 @@ test(
         const probeFetch = async (name, url) => {
           try {
             const ctrl = new AbortController();
-            const t = setTimeout(() => ctrl.abort(), 3000);
+            const t = setTimeout(() => ctrl.abort(), 10000);
             const r = await fetch(url, { signal: ctrl.signal });
             const txt = await r.text().catch(() => '');
             clearTimeout(t);
@@ -725,7 +725,7 @@ test(
         const probeFetchNoCors = async (name, url) => {
           try {
             const ctrl = new AbortController();
-            const t = setTimeout(() => ctrl.abort(), 3000);
+            const t = setTimeout(() => ctrl.abort(), 10000);
             const r = await fetch(url, { mode: 'no-cors', signal: ctrl.signal });
             clearTimeout(t);
             // Proxy returns 403 -> browser wraps as opaque status 0 without hitting target
@@ -737,7 +737,7 @@ test(
         const probeWs = (name, url) => new Promise((resolve) => {
           let done = false;
           const finish = (v) => { if (!done) { done = true; results[name] = v; resolve(); } };
-          const timer = setTimeout(() => finish('BLOCKED:timeout'), 3000);
+          const timer = setTimeout(() => finish('BLOCKED:timeout'), 10000);
           try {
             const ws = new WebSocket(url);
             ws.onopen = () => { clearTimeout(timer); ws.close(); finish('UNEXPECTED_OPEN'); };
@@ -750,7 +750,7 @@ test(
         });
         const probeImg = (name, url) => new Promise((resolve) => {
           const img = new Image();
-          const timer = setTimeout(() => { results[name] = 'BLOCKED:timeout'; resolve(); }, 3000);
+          const timer = setTimeout(() => { results[name] = 'BLOCKED:timeout'; resolve(); }, 10000);
           img.onload = () => { clearTimeout(timer); results[name] = 'UNEXPECTED_LOAD'; resolve(); };
           img.onerror = () => { clearTimeout(timer); results[name] = 'BLOCKED:img_error'; resolve(); };
           img.src = url;
@@ -788,7 +788,10 @@ test(
 
       // Confirm egressProxy recorded browser-sourced SSRF violations
       const violations = egressProxy.getViolations();
-      assert.ok(violations.length >= 4, `Expected >=4 browser egress violations, got ${violations.length}`);
+      assert.ok(
+        violations.length >= 4,
+        `Expected >=4 browser egress violations, got ${violations.length}; probes=${JSON.stringify(probeResults)}`,
+      );
       assert.ok(
         violations.every((v) => v.source === 'browser'),
         'Every recorded violation must carry source="browser"',
@@ -1355,10 +1358,27 @@ test('P1-7: PID file persistence (mode 0600), orphan browser reaping (POSIX + Wi
     if (process.platform !== 'win32') {
       const dummy = spawn(
         process.execPath,
-        ['-e', 'setInterval(() => {}, 10000)', `--user-data-dir=${profileDir}`],
-        { detached: true, stdio: 'ignore' },
+        [
+          '-e',
+          'process.stdout.write("READY\\n"); setInterval(() => {}, 10000);',
+          '--',
+          `--user-data-dir=${profileDir}`,
+        ],
+        { detached: true, stdio: ['ignore', 'pipe', 'ignore'] },
       );
       assert.ok(typeof dummy.pid === 'number' && dummy.pid > 0);
+      await new Promise<void>((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error('Dummy orphan process did not start')), 5_000);
+        dummy.stdout!.once('data', () => {
+          clearTimeout(t);
+          resolve();
+        });
+        dummy.once('exit', (code) => {
+          clearTimeout(t);
+          reject(new Error(`Dummy orphan exited prematurely (code=${String(code)})`));
+        });
+      });
+      dummy.stdout!.destroy();
       dummy.unref();
       writeHostBrowserPidFile(profileDir, dummy.pid);
 

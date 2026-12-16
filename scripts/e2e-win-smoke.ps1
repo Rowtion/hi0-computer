@@ -142,10 +142,11 @@ try {
   Write-Host "  OK: Console HTML (200) + /api/system/bootstrap auth & payload (engine=$($boot.runtimeEngine), format=$($boot.runtimeImageFormat), phase=$($boot.phase))"
 
   $updResp = Invoke-RestMethod -Uri "http://127.0.0.1:$TestPort/api/system/update-status" -Headers $sessionHeaders -TimeoutSec 5
-  if ($updResp.ok -ne $true -or $updResp.canSelfUpdate -ne $true) {
-    throw "Expected Windows canSelfUpdate=true on installed Hi0, got: $($updResp | ConvertTo-Json -Compress)"
+  $hasWinSignerPin = [bool]($env:HI0_WINDOWS_SIGNER_SUBJECT -or $env:HI0_WINDOWS_SIGNER_THUMBPRINT)
+  if ($updResp.ok -ne $true -or $updResp.canSelfUpdate -ne $hasWinSignerPin) {
+    throw "Unexpected Windows update-status (expected canSelfUpdate=$hasWinSignerPin): $($updResp | ConvertTo-Json -Compress)"
   }
-  Write-Host "  OK: /api/system/update-status reports canSelfUpdate=true"
+  Write-Host "  OK: /api/system/update-status reports canSelfUpdate=$($updResp.canSelfUpdate) (signerPin=$hasWinSignerPin)"
 
   # 3. Single-instance Named Mutex verification
   Write-Host '[3/6] Verifying single-instance Named Mutex...'
