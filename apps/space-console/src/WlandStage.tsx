@@ -1588,8 +1588,9 @@ export function WlandStage({
   }, [apps, controlState, locale]);
 
   const isAgentControl = controlState === 'AGENT_CONTROL';
+  const isAgentStage = controlState === 'AGENT_CONTROL' || controlState === 'AWAITING_HUMAN';
   isAgentControlRef.current = isAgentControl;
-  const wasAgentControlRef = useRef(false);
+  const wasAgentStageRef = useRef(false);
   const [liveSurfaceCount, setLiveSurfaceCount] = useState(0);
   const [agentWindowGeoms, setAgentWindowGeoms] = useState<Record<string, AgentWindowGeometry>>({});
   const agentGeomFetchedKeyRef = useRef<string | null>(null);
@@ -1651,12 +1652,14 @@ export function WlandStage({
     });
   }, [stageViewport.width, stageViewport.height, browserMaximized, clientId]);
 
-  // Continuous 120 FPS /ws/display across AGENT_CONTROL <-> HUMAN_TAKEOVER (zero PNG polling, zero reconnects)
+  // Continuous 120 FPS /ws/display across AGENT_CONTROL <-> AWAITING_HUMAN <-> HUMAN_TAKEOVER
+  // Keep the Agent Stage layout undisturbed during in-place AWAITING_HUMAN takeover; only run
+  // classic desktop window reclamping when actually leaving Agent Stage.
   useEffect(() => {
     const wl = wlandRef.current;
     const el = containerRef.current;
     if (isAgentControl) {
-      wasAgentControlRef.current = true;
+      wasAgentStageRef.current = true;
       userPickedBrowserTabRef.current = false;
       if (hostBrowser.isHostBrowserModeRef.current && hostBrowser.activeSurfaceRef.current) {
         applyHostBrowserHandoffRef.current(hostBrowser.activeSurfaceRef.current, { changed: true });
@@ -1666,8 +1669,15 @@ export function WlandStage({
     }
 
     agentGeomFetchedKeyRef.current = null;
-    if (wasAgentControlRef.current) {
-      wasAgentControlRef.current = false;
+    if (isAgentStage) {
+      // AWAITING_HUMAN in-place takeover: stay on Agent Stage without desktop relayout churn.
+      wasAgentStageRef.current = true;
+      requestAnimationFrame(() => publishCurrent());
+      return;
+    }
+
+    if (wasAgentStageRef.current) {
+      wasAgentStageRef.current = false;
       if (wl && el) {
         syncStageBounds(wl, el);
         const vp = getStageViewport(el);
@@ -1712,7 +1722,7 @@ export function WlandStage({
         void refreshBrowserTabsRef.current();
       }
     }
-  }, [isAgentControl]);
+  }, [isAgentControl, isAgentStage]);
 
   // Re-fit read-only scaled Wayland surfaces whenever viewport or browser frame changes during AGENT_CONTROL
   useEffect(() => {

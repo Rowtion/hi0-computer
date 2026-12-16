@@ -1726,6 +1726,9 @@ export class HostBrowserManager {
           if (this.screencastSessionId === sid) {
             this.screencastSessionId = null;
             this.screencastTargetId = null;
+            if (this.frameSubscribers.size > 0 && this.activeTabId) {
+              void this.syncScreencast();
+            }
           }
         }
         return;
@@ -2043,6 +2046,18 @@ export class HostBrowserManager {
       Boolean(params.waitingForDebugger),
     );
     this.sessionReady.set(sessionId, ready);
+    if (info.type === 'page' && !info.url?.startsWith('devtools://')) {
+      void ready.then(() => {
+        if (
+          this.isRunning() &&
+          this.activeTabId === targetId &&
+          this.frameSubscribers.size > 0 &&
+          this.screencastSessionId !== sessionId
+        ) {
+          void this.syncScreencast();
+        }
+      });
+    }
   }
 
   /**
@@ -2995,7 +3010,11 @@ export class HostBrowserManager {
     this.frameSubscribers.set(cb, options ?? {});
     this.clearIdleTimer();
 
-    if (wasEmpty && this.isRunning() && this.activeTabId) {
+    if (
+      (wasEmpty || !this.screencastSessionId || this.screencastTargetId !== this.activeTabId) &&
+      this.isRunning() &&
+      this.activeTabId
+    ) {
       void this.syncScreencast();
     }
 
@@ -3011,6 +3030,20 @@ export class HostBrowserManager {
         }
       }
     };
+  }
+
+  /**
+   * Ensure live CDP screencast is actively streaming for the current active tab
+   * whenever >= 1 frame subscriber is attached (recovers cleanly after renderer swaps
+   * or transient startScreencast failures).
+   */
+  async ensureScreencast(): Promise<void> {
+    if (!this.isRunning() || !this.activeTabId || this.frameSubscribers.size === 0) {
+      return;
+    }
+    if (!this.screencastSessionId || this.screencastTargetId !== this.activeTabId) {
+      await this.syncScreencast();
+    }
   }
 
   private areAllFrameSubscribersBackpressured(): boolean {
@@ -3205,6 +3238,29 @@ export class HostBrowserManager {
     }
   }
 
+  private async sendInputWithRecovery(
+    method: 'Input.dispatchMouseEvent' | 'Input.dispatchKeyEvent',
+    params: Record<string, unknown>,
+    targetId?: string,
+  ): Promise<void> {
+    const resolved = await this.resolveActiveOrTargetSession(targetId);
+    try {
+      await this.sendRaw(method, params, resolved.sessionId);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/session.*not found|target closed|not attached/i.test(msg)) {
+        throw err;
+      }
+      if (this.targetToSession.get(resolved.targetId) === resolved.sessionId) {
+        this.targetToSession.delete(resolved.targetId);
+      }
+      this.sessionToTarget.delete(resolved.sessionId);
+      this.sessionReady.delete(resolved.sessionId);
+      const retried = await this.resolveActiveOrTargetSession(targetId);
+      await this.sendRaw(method, params, retried.sessionId);
+    }
+  }
+
   /**
    * Dispatch a native trusted CDP input event (`isTrusted === true`) to the active
    * (or specified) page target without moving the host cursor or stealing focus.
@@ -3218,8 +3274,6 @@ export class HostBrowserManager {
     }
     this.touchActivity();
     try {
-      const resolved = await this.resolveActiveOrTargetSession(targetId);
-
       if (
         inputEvent.type === 'mouse' ||
         inputEvent.type === 'mouseMoved' ||
@@ -3245,7 +3299,7 @@ export class HostBrowserManager {
               : 0;
         const modifiers = typeof inputEvent.modifiers === 'number' ? inputEvent.modifiers : 0;
 
-        await this.sendRaw(
+        await this.sendInputWithRecovery(
           'Input.dispatchMouseEvent',
           {
             type: eventType,
@@ -3256,7 +3310,7 @@ export class HostBrowserManager {
             clickCount,
             modifiers,
           },
-          resolved.sessionId,
+          targetId,
         );
         return { ok: true };
       }
@@ -3268,7 +3322,7 @@ export class HostBrowserManager {
         const deltaY = Number.isFinite(inputEvent.deltaY) ? inputEvent.deltaY : 0;
         const modifiers = typeof inputEvent.modifiers === 'number' ? inputEvent.modifiers : 0;
 
-        await this.sendRaw(
+        await this.sendInputWithRecovery(
           'Input.dispatchMouseEvent',
           {
             type: 'mouseWheel',
@@ -3278,7 +3332,7 @@ export class HostBrowserManager {
             deltaY,
             modifiers,
           },
-          resolved.sessionId,
+          targetId,
         );
         return { ok: true };
       }
@@ -3331,7 +3385,7 @@ export class HostBrowserManager {
         if (typeof inputEvent.autoRepeat === 'boolean') params.autoRepeat = inputEvent.autoRepeat;
         if (typeof inputEvent.isKeypad === 'boolean') params.isKeypad = inputEvent.isKeypad;
 
-        await this.sendRaw('Input.dispatchKeyEvent', params, resolved.sessionId);
+        await this.sendInputWithRecovery('Input.dispatchKeyEvent', params, targetId);
         return { ok: true };
       }
 

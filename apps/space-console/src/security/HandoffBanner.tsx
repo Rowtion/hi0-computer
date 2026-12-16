@@ -112,7 +112,9 @@ export function HandoffBanner({
             <Hand size={14} strokeWidth={2.1} className="hi0-handoff-bar__icon" aria-hidden="true" />
 
             <div className="hi0-handoff-bar__body">
-              <span className="hi0-handoff-bar__reason">{reason}</span>
+              <span className="hi0-handoff-bar__reason" title={reason}>
+                {reason}
+              </span>
 
               {error ? (
                 <span className="hi0-handoff-bar__error" role="alert">

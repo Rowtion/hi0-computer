@@ -1,6 +1,6 @@
 [package]
 name = "hi0-win-shell"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "Lightweight native Windows desktop shell for Hi0 Computer (Edge WebView2)"
 license = "Apache-2.0"

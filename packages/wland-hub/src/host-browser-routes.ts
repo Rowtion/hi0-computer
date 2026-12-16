@@ -2,6 +2,7 @@ import { rmSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { WebSocket } from 'ws';
 import {
+  encodeHostBrowserFrame,
   validateHostBrowserCdpCommand,
   validateHostBrowserNavigationUrl,
   type HostBrowserActiveSurface,
@@ -122,6 +123,7 @@ export interface HostBrowserLike {
     cb: (frame: HostBrowserFrameEvent) => void,
     options?: HostBrowserFrameSubscribeOptions,
   ): () => void;
+  ensureScreencast?(): Promise<void>;
   subscribeState(cb: (state: HostBrowserStateEvent) => void): () => void;
   dispatchInput(
     inputEvent: HostBrowserInputEvent,
@@ -777,15 +779,65 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     };
     try {
       ws.send(JSON.stringify(statePayload));
-      if (
-        !stateOnly &&
-        st.running &&
-        lastFramePacket &&
-        st.activeTabId &&
-        lastFrameTargetId === st.activeTabId &&
-        ws.bufferedAmount <= MAX_WS_BUFFERED_BYTES
-      ) {
-        ws.send(lastFramePacket, { binary: true });
+      if (!stateOnly && st.running && st.activeTabId) {
+        void hostBrowser.ensureScreencast?.().catch(() => undefined);
+        if (
+          lastFramePacket &&
+          lastFrameTargetId === st.activeTabId &&
+          ws.bufferedAmount <= MAX_WS_BUFFERED_BYTES
+        ) {
+          ws.send(lastFramePacket, { binary: true });
+        } else {
+          // If the page is static and Page.startScreencast does not emit a fresh frame
+          // within a short grace window, capture one fallback JPEG seed frame so the
+          // viewer never stays stuck on a blank or stale canvas.
+          const seedTargetId = st.activeTabId;
+          const seedTimer = setTimeout(() => {
+            if (
+              closed ||
+              ws.readyState !== WebSocket.OPEN ||
+              ws.bufferedAmount > MAX_WS_BUFFERED_BYTES ||
+              (lastFramePacket && lastFrameTargetId === seedTargetId)
+            ) {
+              return;
+            }
+            const curStatus = hostBrowser.getStatus();
+            if (!curStatus.running || curStatus.activeTabId !== seedTargetId) {
+              return;
+            }
+            void hostBrowser
+              .captureScreenshot(seedTargetId, { format: 'jpeg', quality: 80 })
+              .then((shot) => {
+                if (
+                  closed ||
+                  !shot.ok ||
+                  !shot.buffer ||
+                  shot.buffer.length === 0 ||
+                  ws.readyState !== WebSocket.OPEN ||
+                  ws.bufferedAmount > MAX_WS_BUFFERED_BYTES ||
+                  (lastFramePacket && lastFrameTargetId === seedTargetId)
+                ) {
+                  return;
+                }
+                const latestStatus = hostBrowser.getStatus();
+                if (!latestStatus.running || latestStatus.activeTabId !== seedTargetId) {
+                  return;
+                }
+                const packet = encodeHostBrowserFrame(shot.width, shot.height, 0, shot.buffer);
+                lastFramePacket = packet;
+                lastFrameTargetId = seedTargetId;
+                lastFrameViewportSig = `${shot.width}x${shot.height}`;
+                try {
+                  ws.send(packet, { binary: true });
+                } catch {
+                  // Ignore closed socket
+                }
+              })
+              .catch(() => undefined);
+          }, 180);
+          seedTimer.unref?.();
+          ws.once('close', () => clearTimeout(seedTimer));
+        }
       }
     } catch {
       // Ignore closed socket

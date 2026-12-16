@@ -187,7 +187,10 @@ export function createControlCoordinator(deps: {
     }
   }
 
-  function waitForExternalHandback(timeoutMs: number): Promise<{
+  function waitForExternalHandback(
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<{
     handedBack: boolean;
     cancelled?: boolean;
     elapsedMs: number;
@@ -198,33 +201,61 @@ export function createControlCoordinator(deps: {
   }> {
     const startedAt = Date.now();
     return new Promise((resolve) => {
+      let settled = false;
+      const finish = (res: HandbackWaitResolution) => {
+        if (settled) return;
+        settled = true;
+        handbackWaiters.delete(waiter);
+        clearTimeout(waiter.timer);
+        signal?.removeEventListener('abort', onAbort);
+        const snap = deps.arbiter.getSnapshot();
+        resolve({
+          handedBack: res.handedBack,
+          ...(res.cancelled ? { cancelled: true } : {}),
+          elapsedMs: Date.now() - startedAt,
+          ...(res.note ? { note: res.note } : {}),
+          state: snap.state,
+          epoch: snap.epoch,
+          clipboardCleared: res.clipboardCleared,
+        });
+      };
+      const onAbort = () => {
+        if (settled) return;
+        handbackWaiters.delete(waiter);
+        clearTimeout(waiter.timer);
+        if (
+          handbackWaiters.size === 0 &&
+          deps.arbiter.getSnapshot().state === 'AWAITING_HUMAN'
+        ) {
+          transitionSeq += 1;
+          if (deps.getActiveMcpAppViewerCount() === 0) {
+            deps.getShadow()?.disconnect();
+          }
+          deps.arbiter.takeover(lastHumanClientId, {
+            locked: false,
+            idleYield: true,
+            bumpEpoch: true,
+          });
+          deps.getSessionTracker()?.markTurnBoundary();
+          deps.broadcastControlEvent(deps.makeStateEvent());
+        }
+        finish({ handedBack: false, cancelled: true, clipboardCleared: false });
+      };
       const waiter = {
-        resolve: (res: HandbackWaitResolution) => {
-          const snap = deps.arbiter.getSnapshot();
-          resolve({
-            handedBack: res.handedBack,
-            ...(res.cancelled ? { cancelled: true } : {}),
-            elapsedMs: Date.now() - startedAt,
-            ...(res.note ? { note: res.note } : {}),
-            state: snap.state,
-            epoch: snap.epoch,
-            clipboardCleared: res.clipboardCleared,
-          });
-        },
+        resolve: finish,
         timer: setTimeout(() => {
-          handbackWaiters.delete(waiter);
-          const snap = deps.arbiter.getSnapshot();
-          resolve({
-            handedBack: false,
-            elapsedMs: Date.now() - startedAt,
-            state: snap.state,
-            epoch: snap.epoch,
-            clipboardCleared: false,
-          });
+          finish({ handedBack: false, clipboardCleared: false });
         }, timeoutMs),
       };
       waiter.timer.unref?.();
       handbackWaiters.add(waiter);
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+        } else {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      }
     });
   }
 
@@ -311,9 +342,23 @@ export function createControlCoordinator(deps: {
     if (deps.arbiter.getSnapshot().state !== 'PAUSED') return;
     transitionSeq += 1;
     deps.arbiter.resume();
-    const shadow = deps.getShadow();
-    if (shadow) {
-      void shadow.ensureConnected().catch(() => null);
+    if (
+      deps.autoYieldOnAgentTask &&
+      activeExternalAgentTools === 0 &&
+      !hasWaitingExternalTakeover()
+    ) {
+      // Pausing aborted all active runs; settle cleanly to unlocked Idle so the UI is
+      // immediately usable and the next external MCP tool call seamlessly resumes.
+      if (deps.getActiveMcpAppViewerCount() === 0) {
+        deps.getShadow()?.disconnect();
+      }
+      deps.arbiter.takeover(lastHumanClientId, { locked: false, idleYield: true });
+      deps.getSessionTracker()?.markTurnBoundary();
+    } else {
+      const shadow = deps.getShadow();
+      if (shadow) {
+        void shadow.ensureConnected().catch(() => null);
+      }
     }
     deps.broadcastControlEvent(deps.makeStateEvent());
   }
@@ -361,9 +406,22 @@ export function createControlCoordinator(deps: {
           void shadow.ensureConnected().catch(() => null);
         }
       }
-      deps.broadcastControlEvent(deps.makeStateEvent());
       if (hasWaitingExternalTakeover()) {
+        deps.broadcastControlEvent(deps.makeStateEvent());
         resolveHandbackWaiters({ handedBack: true, note, clipboardCleared });
+      } else if (
+        deps.autoYieldOnAgentTask &&
+        activeExternalAgentTools === 0 &&
+        deps.arbiter.getSnapshot().state === 'AGENT_CONTROL'
+      ) {
+        if (deps.getActiveMcpAppViewerCount() === 0) {
+          deps.getShadow()?.disconnect();
+        }
+        deps.arbiter.takeover(lastHumanClientId, { locked: false, idleYield: true });
+        deps.getSessionTracker()?.markTurnBoundary();
+        deps.broadcastControlEvent(deps.makeStateEvent());
+      } else {
+        deps.broadcastControlEvent(deps.makeStateEvent());
       }
       return { clipboardCleared };
     } finally {

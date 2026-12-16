@@ -1708,3 +1708,170 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('HostBrowserManager auto-recovers screencast on renderer detach/reattach and retries stale-session input', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-hb-recover-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'downloads');
+
+  const cdpSent: Array<{ method: string; sessionId?: string; params?: Record<string, unknown> }> = [];
+  let activeCdpSocket: import('ws').WebSocket | null = null;
+  let attachCount = 0;
+  let staleInputRejectedOnce = false;
+
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => wss.once('listening', r));
+  const cdpPort = (wss.address() as AddressInfo).port;
+
+  wss.on('connection', (ws) => {
+    activeCdpSocket = ws;
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8')) as {
+        id: number;
+        method: string;
+        sessionId?: string;
+        params?: Record<string, unknown>;
+      };
+      cdpSent.push({ method: msg.method, sessionId: msg.sessionId, params: msg.params });
+
+      if (msg.method === 'Target.getTargets') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: {
+              targetInfos: [
+                { targetId: 'T1', type: 'page', title: 'Google Sign-In', url: 'https://accounts.google.com/' },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.createTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { targetId: 'T1' } }));
+        ws.send(
+          JSON.stringify({
+            method: 'Target.attachedToTarget',
+            params: {
+              sessionId: 'S1',
+              targetInfo: { targetId: 'T1', type: 'page', title: 'Google Sign-In', url: 'https://accounts.google.com/' },
+              waitingForDebugger: false,
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        attachCount += 1;
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: `S-reattach-${attachCount}` } }));
+        return;
+      }
+      if (msg.method === 'Input.dispatchMouseEvent' && msg.sessionId === 'S-swapped' && !staleInputRejectedOnce) {
+        staleInputRejectedOnce = true;
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            error: { code: -32001, message: 'Session with given id not found.' },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Page.getNavigationHistory') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: { currentIndex: 0, entries: [{ id: 1, url: 'https://accounts.google.com/', title: 'Sign in' }] },
+          }),
+        );
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  let fakeAlive = false;
+  const fakeLaunch: typeof import('../src/host-browser-launcher.js').launchHostBrowser = async (opts) => {
+    fakeAlive = true;
+    const exitCbs = new Set<(code: number | null, signal: NodeJS.Signals | null) => void>();
+    return {
+      binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+      pid: 22345,
+      wsUrl: `ws://127.0.0.1:${cdpPort}`,
+      debugPort: cdpPort,
+      profileDir: opts.profileDir,
+      process: {} as unknown as import('node:child_process').ChildProcess,
+      isAlive: () => fakeAlive,
+      stop: async () => {
+        fakeAlive = false;
+        for (const cb of exitCbs) cb(0, null);
+      },
+      onExit: (cb) => {
+        exitCbs.add(cb);
+        return () => exitCbs.delete(cb);
+      },
+    };
+  };
+
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    launchImpl: fakeLaunch,
+  });
+
+  try {
+    await mgr.newTab('https://accounts.google.com/');
+    const unsub = mgr.subscribeFrames(() => undefined);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const firstSc = cdpSent.filter((c) => c.method === 'Page.startScreencast');
+    assert.equal(firstSc.length, 1);
+
+    // Simulate cross-origin/COOP renderer swap: old session detaches, new session attaches for same active tab T1
+    activeCdpSocket!.send(
+      JSON.stringify({
+        method: 'Target.detachedFromTarget',
+        params: { sessionId: firstSc[0]!.sessionId, targetId: 'T1' },
+      }),
+    );
+    activeCdpSocket!.send(
+      JSON.stringify({
+        method: 'Target.attachedToTarget',
+        params: {
+          sessionId: 'S-swapped',
+          targetInfo: { targetId: 'T1', type: 'page', title: 'Google Docs', url: 'https://docs.google.com/' },
+          waitingForDebugger: false,
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 60));
+
+    const scSessions = cdpSent
+      .filter((c) => c.method === 'Page.startScreencast')
+      .map((c) => c.sessionId);
+    assert.ok(
+      scSessions.includes('S-swapped'),
+      `Expected screencast to auto-restart on swapped session S-swapped, got: ${scSessions.join(', ')}`,
+    );
+
+    // Input against stale session S-swapped rejects once, evicts stale session, re-attaches, and retries cleanly
+    const inputRes = await mgr.dispatchInput({
+      type: 'mouse',
+      eventType: 'mousePressed',
+      x: 200,
+      y: 160,
+      button: 'left',
+      clickCount: 1,
+    });
+    assert.equal(inputRes.ok, true, `Expected stale-session input retry to succeed, got: ${inputRes.error}`);
+    assert.equal(staleInputRejectedOnce, true);
+
+    unsub();
+  } finally {
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});

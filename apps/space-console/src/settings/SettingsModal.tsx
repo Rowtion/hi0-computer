@@ -39,7 +39,7 @@ import { UninstallSection } from './UninstallSection';
 import thirdPartyNoticesRaw from '../../../../THIRD_PARTY_NOTICES.md?raw';
 import './settings-macos.css';
 
-const HI0_OS_VERSION = '0.3.1';
+const HI0_OS_VERSION = '0.3.2';
 
 export type SettingsCategoryId = 'general' | 'appearance' | 'mcp' | 'resources';
 

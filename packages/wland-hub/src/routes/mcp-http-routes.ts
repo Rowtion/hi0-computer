@@ -119,6 +119,7 @@ export interface McpHttpRouteDeps {
       sessionId?: string;
       hostProfile?: McpAppHostProfile;
       trustedInternalAdmin?: boolean;
+      signal?: AbortSignal;
     },
   ) => Promise<ToolResponse<unknown>>;
 }
@@ -147,8 +148,44 @@ type CallerAuthResult =
 export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
   const maxHttpMcpSessions = deps.maxSessions ?? 500;
   const httpMcpSessions = new Map<string, HttpMcpSessionMeta>();
+  const inFlightHttpCalls = new Map<string, AbortController>();
   const requireBearerToken = deps.requireBearerToken ?? true;
   const activeToolNames = new Set(deps.activeMcpToolDefinitions.map((d) => d.name));
+
+  function createRequestAbortScope(
+    req: IncomingMessage,
+    res: ServerResponse,
+    trackingKeys: string[] = [],
+  ): { signal: AbortSignal; cleanup: () => void } {
+    const controller = new AbortController();
+    const triggerAbort = () => {
+      if (!controller.signal.aborted) {
+        controller.abort(new Error('MCP client disconnected or cancelled request'));
+      }
+    };
+    const onResClose = () => {
+      if (!res.writableEnded) {
+        triggerAbort();
+      }
+    };
+    req.once('aborted', triggerAbort);
+    res.once('close', onResClose);
+    for (const key of trackingKeys) {
+      inFlightHttpCalls.set(key, controller);
+    }
+    return {
+      signal: controller.signal,
+      cleanup: () => {
+        req.off('aborted', triggerAbort);
+        res.off('close', onResClose);
+        for (const key of trackingKeys) {
+          if (inFlightHttpCalls.get(key) === controller) {
+            inFlightHttpCalls.delete(key);
+          }
+        }
+      },
+    };
+  }
 
   function authenticateCaller(
     req: IncomingMessage,
@@ -221,6 +258,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
     sessionKey: string;
     effectiveSessionId?: string;
     hostProfile: McpAppHostProfile;
+    signal?: AbortSignal;
   }): Promise<
     | { kind: 'formatted'; payload: Record<string, unknown> }
     | { kind: 'raw_tool'; payload: ToolResponse<unknown>; viewerMeta?: Record<string, unknown> }
@@ -236,6 +274,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
       sessionKey,
       effectiveSessionId,
       hostProfile,
+      signal,
     } = options;
     const resolvedUserId = authenticatedUser.id;
     const canControl = canUserControlDesktop(authenticatedUser);
@@ -282,6 +321,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
       sessionId: effectiveSessionId,
       hostProfile,
       trustedInternalAdmin,
+      signal,
     });
     const viewerMeta =
       deps.mcpApp && isHi0McpAppViewToolForHost(toolName, hostProfile)
@@ -342,17 +382,33 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
     const clientName = headerClient || bodyClient || effectiveRestUser.id;
     const sessionKey = sessionHeader || effectiveRestUser.id;
 
-    const dispatched = await dispatchMcpTool({
-      toolName,
-      args,
-      authenticatedUser: effectiveRestUser,
-      bearerToken: auth.bearerToken,
-      trustedInternalAdmin: auth.trustedInternalAdmin,
-      clientName,
-      sessionKey,
-      effectiveSessionId: logicalSessionId || sessionHeader || undefined,
-      hostProfile,
-    });
+    const abortScope = createRequestAbortScope(req, res);
+    let dispatched: Awaited<ReturnType<typeof dispatchMcpTool>>;
+    try {
+      dispatched = await dispatchMcpTool({
+        toolName,
+        args,
+        authenticatedUser: effectiveRestUser,
+        bearerToken: auth.bearerToken,
+        trustedInternalAdmin: auth.trustedInternalAdmin,
+        clientName,
+        sessionKey,
+        effectiveSessionId: logicalSessionId || sessionHeader || undefined,
+        hostProfile,
+        signal: abortScope.signal,
+      });
+    } finally {
+      abortScope.cleanup();
+    }
+
+    if (res.writableEnded || res.destroyed) {
+      return true;
+    }
+    if (abortScope.signal.aborted) {
+      res.writeHead(202);
+      res.end();
+      return true;
+    }
 
     if (dispatched.kind === 'error') {
       deps.sendJson(res, dispatched.status, {
@@ -435,6 +491,24 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         typeof req.headers['x-hi0-user'] === 'string' ? req.headers['x-hi0-user'].trim() : '';
       const explicitClient =
         typeof req.headers['x-hi0-client'] === 'string' ? req.headers['x-hi0-client'].trim() : '';
+
+      if (method === 'notifications/cancelled') {
+        const reqId = params.requestId;
+        if (reqId !== undefined && reqId !== null) {
+          const candidates = sessionId
+            ? [`${sessionId}:${String(reqId)}`, `:${String(reqId)}`]
+            : [`:${String(reqId)}`];
+          for (const key of candidates) {
+            const ctrl = inFlightHttpCalls.get(key);
+            if (ctrl && !ctrl.signal.aborted) {
+              ctrl.abort(new Error('MCP request cancelled by client'));
+            }
+          }
+        }
+        res.writeHead(202);
+        res.end();
+        return true;
+      }
 
       if (method === 'notifications/initialized' || method.startsWith('notifications/')) {
         res.writeHead(202);
@@ -701,17 +775,34 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         const clientName = sessionMeta?.clientName || explicitClient || resolvedUserId;
         const hostProfile = sessionMeta?.mcpAppHostProfile ?? 'none';
 
-        const dispatched = await dispatchMcpTool({
-          toolName,
-          args,
-          authenticatedUser,
-          bearerToken: auth.bearerToken,
-          clientName,
-          sessionKey: sessionId || resolvedUserId,
-          effectiveSessionId:
-            logicalSessionId || sessionMeta?.logicalSessionId || sessionId || undefined,
-          hostProfile,
-        });
+        const trackingKeys = hasId && id !== null ? [`${sessionId}:${String(id)}`] : [];
+        const abortScope = createRequestAbortScope(req, res, trackingKeys);
+        let dispatched: Awaited<ReturnType<typeof dispatchMcpTool>>;
+        try {
+          dispatched = await dispatchMcpTool({
+            toolName,
+            args,
+            authenticatedUser,
+            bearerToken: auth.bearerToken,
+            clientName,
+            sessionKey: sessionId || resolvedUserId,
+            effectiveSessionId:
+              logicalSessionId || sessionMeta?.logicalSessionId || sessionId || undefined,
+            hostProfile,
+            signal: abortScope.signal,
+          });
+        } finally {
+          abortScope.cleanup();
+        }
+
+        if (res.writableEnded || res.destroyed) {
+          return true;
+        }
+        if (abortScope.signal.aborted) {
+          res.writeHead(202);
+          res.end();
+          return true;
+        }
 
         if (dispatched.kind === 'error') {
           const errPayload = {

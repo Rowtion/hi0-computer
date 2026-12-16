@@ -1196,6 +1196,7 @@ export function App() {
     const onKeyDown = (ev: KeyboardEvent) => {
       if (
         controlState === 'AGENT_CONTROL' ||
+        controlState === 'AWAITING_HUMAN' ||
         (!embedMode && (onboardingDefaultDir !== null || osOnboardingOpen))
       ) {
         return;
@@ -1300,7 +1301,6 @@ export function App() {
   }, [sendControl, consoleClientId]);
 
   const handleResumeAgent = useCallback(() => {
-    setHubControlPatch({ controlState: 'AGENT_CONTROL' });
     const sent = sendControl({ type: 'control.resume', clientId: consoleClientId });
     if (!sent) {
       void hubFetch('/api/control/resume', { method: 'POST' }).catch(() => null);
@@ -2207,7 +2207,10 @@ export function App() {
   const latestActivityEntry = runningActivityEntry ?? activityEntries[0] ?? null;
   const agentWorking = agentActive;
   const setupModalOpen = !embedMode && (osOnboardingOpen || onboardingDefaultDir !== null);
-  const agentStageMode = agentActive && !setupModalOpen;
+  // Keep the focused dock-free Agent Stage active during AWAITING_HUMAN so human takeover
+  // unlocks pointer/keyboard interaction in-place without switching back to classic desktop.
+  const agentStageMode =
+    (controlState === 'AGENT_CONTROL' || controlState === 'AWAITING_HUMAN') && !setupModalOpen;
 
   // On a brand-new desktop with zero connected agents, gently bloom the Dynamic Island
   // Connect view once after onboarding dissolves so the user immediately sees how to connect.
@@ -2489,7 +2492,7 @@ export function App() {
         showDragStrip={!fullscreenWindow && !setupModalOpen}
       />
 
-      {!folderApprovalVisible && !fullscreenWindow && !setupModalOpen ? (
+      {!handoffVisible && !folderApprovalVisible && !fullscreenWindow && !setupModalOpen ? (
         <>
           <AgentActivityDrawer
             embedMode={embedMode}

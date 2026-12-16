@@ -1080,3 +1080,197 @@ test('P1-1: Hub canForwardResize blocks mcp-console side-pane resizes during AGE
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Takeover cancellation (REST disconnect + /mcp notifications/cancelled) and PAUSED resume settle cleanly to unlocked Idle', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cancel-resume-'));
+  const baseDataDir = join(tmp, 'app-support');
+  const spaceDir = join(tmp, 'space');
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    baseDataDir,
+    workspaceDir: spaceDir,
+    initialControlState: 'HUMAN_TAKEOVER',
+    initialControlLocked: false,
+    initialControllerClientId: 'local-console',
+    autoYieldOnAgentTask: true,
+    requireBearerTokenOnMcp: false,
+    vm: {
+      runtime: 'apple-container',
+      vmName: 'test-vm',
+      status: async () => ({
+        runtime: 'apple-container',
+        vmName: 'test-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir: spaceDir,
+        apps: [],
+      }),
+      ensureRunning: async () => ({
+        runtime: 'apple-container',
+        vmName: 'test-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir: spaceDir,
+        apps: [],
+      }),
+      launchApp: async () => ({ ok: true }),
+      reset: async () => ({
+        runtime: 'apple-container',
+        vmName: 'test-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir: spaceDir,
+        apps: [],
+      }),
+    },
+  });
+
+  try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const regRes = await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ id: 'antigravity', name: 'Antigravity' }),
+    });
+    assert.equal(regRes.ok, true);
+    const { token: agentToken } = (await regRes.json()) as { token: string };
+    assert.ok(agentToken && agentToken.length >= 16);
+    const mcpBearerHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${agentToken}`,
+    };
+
+    // 1. Reclaim AGENT_CONTROL then start blocking human_takeover via /api/mcp/call and abort the HTTP request
+    const searchRes = await fetch(`${hub.url}/api/mcp/call`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ tool: 'hi0_search', input: {} }),
+    });
+    assert.equal(searchRes.status, 200);
+    assert.equal(hub.arbiter.getSnapshot().state, 'AGENT_CONTROL');
+
+    const restAbort = new AbortController();
+    const restTakeoverPromise = fetch(`${hub.url}/api/mcp/call`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({
+        tool: 'human_takeover',
+        input: { kind: 'login', reason: 'Sign in to Google Docs', timeoutSeconds: 30 },
+      }),
+      signal: restAbort.signal,
+    }).catch((err: unknown) => err);
+
+    const waitAwaiting = async () => {
+      const deadline = Date.now() + 8000;
+      while (hub.arbiter.getSnapshot().state !== 'AWAITING_HUMAN' && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(hub.arbiter.getSnapshot().state, 'AWAITING_HUMAN');
+    };
+    await waitAwaiting();
+    const epochBeforeAbort = hub.arbiter.getSnapshot().epoch;
+
+    restAbort.abort();
+    await restTakeoverPromise;
+
+    const exitDeadline = Date.now() + 2000;
+    while (hub.arbiter.getSnapshot().state === 'AWAITING_HUMAN' && Date.now() < exitDeadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const afterAbort = hub.arbiter.getSnapshot();
+    assert.equal(afterAbort.state, 'HUMAN_TAKEOVER', 'Aborting human_takeover HTTP call must exit AWAITING_HUMAN immediately');
+    assert.equal(afterAbort.locked, false);
+    assert.equal(afterAbort.idleYielded, true);
+    assert.ok(afterAbort.epoch > epochBeforeAbort);
+
+    const statusAfterAbort = (await (await fetch(`${hub.url}/api/status`)).json()) as {
+      waitingExternalTakeover?: boolean;
+    };
+    assert.equal(statusAfterAbort.waitingExternalTakeover, false);
+
+    // 2. Streamable HTTP /mcp notifications/cancelled aborts in-flight human_takeover and exits AWAITING_HUMAN
+    const initRes = await fetch(`${hub.url}/mcp`, {
+      method: 'POST',
+      headers: mcpBearerHeaders,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26', clientInfo: { name: 'antigravity' } },
+      }),
+    });
+    assert.equal(initRes.status, 200);
+    const mcpSessionId = initRes.headers.get('mcp-session-id') ?? '';
+    assert.ok(mcpSessionId.length > 0);
+
+    const httpTakeoverPromise = fetch(`${hub.url}/mcp`, {
+      method: 'POST',
+      headers: {
+        ...mcpBearerHeaders,
+        'Mcp-Session-Id': mcpSessionId,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 42,
+        method: 'tools/call',
+        params: {
+          name: 'human_takeover',
+          arguments: { kind: 'login', reason: 'Sign in via Streamable HTTP', timeoutSeconds: 30 },
+        },
+      }),
+    });
+
+    await waitAwaiting();
+
+    const cancelNotifRes = await fetch(`${hub.url}/mcp`, {
+      method: 'POST',
+      headers: {
+        ...mcpBearerHeaders,
+        'Mcp-Session-Id': mcpSessionId,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: 42, reason: 'User cancelled task' },
+      }),
+    });
+    assert.equal(cancelNotifRes.status, 202);
+
+    const httpExitDeadline = Date.now() + 2000;
+    while (hub.arbiter.getSnapshot().state === 'AWAITING_HUMAN' && Date.now() < httpExitDeadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(hub.arbiter.getSnapshot().state, 'HUMAN_TAKEOVER');
+    assert.equal(hub.arbiter.getSnapshot().idleYielded, true);
+    const cancelledHttpRes = await httpTakeoverPromise;
+    assert.equal(cancelledHttpRes.status, 202);
+
+    // 3. PAUSED -> /api/control/resume under autoYieldOnAgentTask settles to unlocked Idle (not ghost AGENT_CONTROL)
+    const pauseRes = await fetch(`${hub.url}/api/control/pause`, { method: 'POST', headers: authHeaders });
+    assert.equal(pauseRes.status, 200);
+    assert.equal(hub.arbiter.getSnapshot().state, 'PAUSED');
+
+    const resumeRes = await fetch(`${hub.url}/api/control/resume`, { method: 'POST', headers: authHeaders });
+    assert.equal(resumeRes.status, 200);
+    const afterResume = hub.arbiter.getSnapshot();
+    assert.equal(afterResume.state, 'HUMAN_TAKEOVER', 'Resuming PAUSED with no active external agent must settle to unlocked Idle');
+    assert.equal(afterResume.locked, false);
+    assert.equal(afterResume.idleYielded, true);
+
+    // Next MCP tool call succeeds immediately after resume!
+    const nextSearch = await fetch(`${hub.url}/api/mcp/call`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ tool: 'hi0_search', input: {} }),
+    });
+    const nextBody = (await nextSearch.json()) as { ok: boolean };
+    assert.equal(nextBody.ok, true);
+  } finally {
+    await hub.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

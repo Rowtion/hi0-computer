@@ -2075,9 +2075,25 @@ export function HostBrowserViewport({
         modifiers: computeCdpModifiers(up),
       });
     };
+    const onWinBlur = () => {
+      cleanup();
+      if (!interactiveRef.current) return;
+      flushQueuedMove();
+      const upBtn = mapMouseButton(pressedButton);
+      sendMessage({
+        type: 'mouse',
+        eventType: 'mouseReleased',
+        x: pt.x,
+        y: pt.y,
+        ...(upBtn ? { button: upBtn } : {}),
+        clickCount: 1,
+        modifiers: 0,
+      });
+    };
     const cleanup = () => {
       window.removeEventListener('mousemove', onWinMove);
       window.removeEventListener('mouseup', onWinUp);
+      window.removeEventListener('blur', onWinBlur);
       if (dragCleanupRef.current === cleanup) {
         dragCleanupRef.current = null;
       }
@@ -2085,6 +2101,7 @@ export function HostBrowserViewport({
     dragCleanupRef.current = cleanup;
     window.addEventListener('mousemove', onWinMove);
     window.addEventListener('mouseup', onWinUp);
+    window.addEventListener('blur', onWinBlur);
   };
 
   const handleMouseMove = (ev: React.MouseEvent<HTMLCanvasElement>) => {

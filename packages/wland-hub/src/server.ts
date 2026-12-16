@@ -1790,7 +1790,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         });
         broadcastControlEvent(makeStateEvent());
       },
-      waitForHandback: ({ timeoutMs }) => waitForExternalHandback(timeoutMs),
+      waitForHandback: ({ timeoutMs, signal }) => waitForExternalHandback(timeoutMs, signal),
     });
 
   let mcpRuntime = buildMcpRuntime(currentSpaceState.spaceDir);
@@ -1832,6 +1832,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getLastHumanClientId,
     setLastHumanClientId,
     clearExternalAgentIdleTimer,
+    settleExternalAgentIdle,
     incrementActiveExternalAgentTools,
     decrementActiveExternalAgentTools,
     scheduleExternalAgentIdleYield,
@@ -2236,7 +2237,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       sendJson(res, 200, {
         ok: true,
         authRequired: true,
-        appVersion: process.env.HI0_APP_VERSION || '0.3.1',
+        appVersion: process.env.HI0_APP_VERSION || '0.3.2',
       });
       return;
     }
@@ -2270,7 +2271,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       sendJson(res, 200, {
         ok: true,
         authRequired: true,
-        appVersion: process.env.HI0_APP_VERSION || '0.3.1',
+        appVersion: process.env.HI0_APP_VERSION || '0.3.2',
         spaceInitialized: Boolean(currentSpaceState.initialized),
         hostPlatform,
         hostArch: process.arch,

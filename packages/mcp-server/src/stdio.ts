@@ -80,6 +80,7 @@ async function handleToolCall(
   userId?: string,
   sessionId?: string,
   mcpAppHostProfile: McpAppHostProfile = 'none',
+  cancelSignal?: AbortSignal,
 ): Promise<McpFormattedToolCallResult> {
   const name = typeof params?.name === 'string' ? params.name : '';
   const args =
@@ -95,6 +96,10 @@ async function handleToolCall(
   }
 
   const fetchTimeoutMs = computeStdioFetchTimeoutMs(name, args);
+  const timeoutSignal = AbortSignal.timeout(fetchTimeoutMs);
+  const requestSignal = cancelSignal
+    ? AbortSignal.any([cancelSignal, timeoutSignal])
+    : timeoutSignal;
 
   try {
     const headers = buildStdioAuthHeaders({
@@ -114,12 +119,26 @@ async function handleToolCall(
       method: 'POST',
       headers,
       body: JSON.stringify({ tool: name, input: args }),
-      signal: AbortSignal.timeout(fetchTimeoutMs),
+      signal: requestSignal,
     });
 
     const body = (await res.json()) as Record<string, unknown>;
     return formatToolCallJsonRpcResult(name, body);
   } catch (err) {
+    if (cancelSignal?.aborted) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              ok: false,
+              error: { code: 'CANCELLED', message: 'MCP tool call cancelled by client.' },
+            }),
+          },
+        ],
+      };
+    }
     if (isLiveViewerEntrypointCall(name, args)) {
       const offlinePayload = {
         ok: false,
@@ -190,11 +209,23 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
   let clientName = explicitUser || 'mcp-stdio';
   const stdioSessionId = `stdio_${randomUUID().slice(0, 12)}`;
   let mcpAppHostProfile: McpAppHostProfile = 'none';
+  const inFlightRequests = new Map<string, AbortController>();
 
   const dispatchMessage = async (msg: JsonRpcRequest): Promise<void> => {
     const id = msg.id !== undefined ? msg.id : null;
     const hasId = msg.id !== undefined;
     const method = msg.method ?? '';
+
+    if (method === 'notifications/cancelled') {
+      const reqId = msg.params?.requestId;
+      if (reqId !== undefined && reqId !== null) {
+        const ctrl = inFlightRequests.get(String(reqId));
+        if (ctrl && !ctrl.signal.aborted) {
+          ctrl.abort(new Error('MCP request cancelled by client'));
+        }
+      }
+      return;
+    }
 
     if (method.startsWith('notifications/')) {
       return;
@@ -387,15 +418,29 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
     }
 
     if (method === 'tools/call') {
-      const result = await handleToolCall(
-        hubUrl,
-        msg.params,
-        clientName,
-        explicitUser || clientName,
-        stdioSessionId,
-        mcpAppHostProfile,
-      );
-      if (hasId) sendResult(id, result);
+      const reqKey = hasId && id !== null ? String(id) : null;
+      const cancelController = new AbortController();
+      if (reqKey) {
+        inFlightRequests.set(reqKey, cancelController);
+      }
+      try {
+        const result = await handleToolCall(
+          hubUrl,
+          msg.params,
+          clientName,
+          explicitUser || clientName,
+          stdioSessionId,
+          mcpAppHostProfile,
+          cancelController.signal,
+        );
+        if (hasId && !cancelController.signal.aborted) {
+          sendResult(id, result);
+        }
+      } finally {
+        if (reqKey && inFlightRequests.get(reqKey) === cancelController) {
+          inFlightRequests.delete(reqKey);
+        }
+      }
       return;
     }
 
@@ -435,6 +480,15 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
     } else {
       writeChain = writeChain.then(safeDispatch).catch(() => {});
     }
+  });
+
+  rl.on('close', () => {
+    for (const ctrl of inFlightRequests.values()) {
+      if (!ctrl.signal.aborted) {
+        ctrl.abort(new Error('MCP stdio transport closed'));
+      }
+    }
+    inFlightRequests.clear();
   });
 }
 

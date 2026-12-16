@@ -54,6 +54,8 @@ export interface McpToolCallMeta {
   nestedCodeMode?: boolean;
   /** True ONLY for in-process trusted callers (built-in runner / local console REST). */
   trustedInternalAdmin?: boolean;
+  /** Aborted when the MCP caller cancels the request or disconnects. */
+  signal?: AbortSignal;
 }
 
 export function createMcpActionRunner(deps: {
@@ -114,6 +116,7 @@ export function createMcpActionRunner(deps: {
   getLastHumanClientId: () => string;
   setLastHumanClientId: (clientId: string) => void;
   clearExternalAgentIdleTimer: () => void;
+  settleExternalAgentIdle?: () => boolean;
   incrementActiveExternalAgentTools: () => void;
   decrementActiveExternalAgentTools: () => number;
   scheduleExternalAgentIdleYield: (delayMs: number) => void;
@@ -423,6 +426,12 @@ export function createMcpActionRunner(deps: {
       !effectiveInput.jobAction;
     const fgShellController = isForegroundShellCommand ? new AbortController() : null;
     const fgShellRunId = isForegroundShellCommand ? actionId : null;
+    const onCallerAbortShell =
+      fgShellController && meta?.signal ? () => fgShellController.abort() : null;
+    if (fgShellController && meta?.signal && onCallerAbortShell) {
+      if (meta.signal.aborted) fgShellController.abort();
+      else meta.signal.addEventListener('abort', onCallerAbortShell, { once: true });
+    }
 
     const appendOutput = (stream: 'stdout' | 'stderr', rawChunk: string) => {
       if (!rawChunk) return;
@@ -816,6 +825,11 @@ export function createMcpActionRunner(deps: {
               });
             }
             const abortCtrl = new AbortController();
+            const onCallerAbortCode = meta?.signal ? () => abortCtrl.abort() : null;
+            if (meta?.signal && onCallerAbortCode) {
+              if (meta.signal.aborted) abortCtrl.abort();
+              else meta.signal.addEventListener('abort', onCallerAbortCode, { once: true });
+            }
             deps.activeCodeModeAborts.add(abortCtrl);
             try {
               const wsRootLive = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
@@ -1231,6 +1245,9 @@ export function createMcpActionRunner(deps: {
                 },
               };
             } finally {
+              if (meta?.signal && onCallerAbortCode) {
+                meta.signal.removeEventListener('abort', onCallerAbortCode);
+              }
               deps.activeCodeModeAborts.delete(abortCtrl);
             }
           }
@@ -1252,6 +1269,7 @@ export function createMcpActionRunner(deps: {
         result = await mcpRuntime.executeTool(tool, effectiveInput, {
           userId: osUser.id,
           sessionId: meta?.sessionId,
+          ...(meta?.signal ? { signal: meta.signal } : {}),
           onShellChunk: appendOutput,
           ...(fgShellController ? { shellSignal: fgShellController.signal } : {}),
           onShellBackgroundStart: (info) => {
@@ -1327,30 +1345,37 @@ export function createMcpActionRunner(deps: {
         });
       }
     } finally {
+      if (meta?.signal && onCallerAbortShell) {
+        meta.signal.removeEventListener('abort', onCallerAbortShell);
+      }
       if (deps.autoYieldOnAgentTask && !isBuiltinToolCall && !isNestedCodeMode) {
         const remainingTools = deps.decrementActiveExternalAgentTools();
         if (remainingTools === 0 && deps.arbiter.getSnapshot().state === 'AGENT_CONTROL') {
-          const liveHierarchies = deps.getSessionTracker()?.getLiveHierarchies() ?? [];
-          const turnHasOutputs = Boolean(
-            liveHierarchies[0]?.phases.some((p) => p.outputs.length > 0),
-          );
-          const deliveredOutputsCount =
-            codeModeDeliveredCount +
-            (Array.isArray(workDeclaration?.outputs) ? workDeclaration.outputs.length : 0);
-          const defaultDelayMs = computeExternalAgentIdleYieldMs({
-            tool,
-            hasUnfinishedPlan: false,
-            deliveredOutputsCount,
-            callSucceeded: Boolean(result?.ok),
-            turnHasOutputs,
-          });
-          const idleDelayMs =
-            deps.configuredExternalAgentIdleYieldMs !== undefined
-              ? Boolean(result?.ok) && (deliveredOutputsCount > 0 || turnHasOutputs)
-                ? Math.min(deps.configuredExternalAgentIdleYieldMs, 8_000)
-                : deps.configuredExternalAgentIdleYieldMs
-              : defaultDelayMs;
-          deps.scheduleExternalAgentIdleYield(idleDelayMs);
+          if (meta?.signal?.aborted && deps.settleExternalAgentIdle) {
+            deps.settleExternalAgentIdle();
+          } else {
+            const liveHierarchies = deps.getSessionTracker()?.getLiveHierarchies() ?? [];
+            const turnHasOutputs = Boolean(
+              liveHierarchies[0]?.phases.some((p) => p.outputs.length > 0),
+            );
+            const deliveredOutputsCount =
+              codeModeDeliveredCount +
+              (Array.isArray(workDeclaration?.outputs) ? workDeclaration.outputs.length : 0);
+            const defaultDelayMs = computeExternalAgentIdleYieldMs({
+              tool,
+              hasUnfinishedPlan: false,
+              deliveredOutputsCount,
+              callSucceeded: Boolean(result?.ok),
+              turnHasOutputs,
+            });
+            const idleDelayMs =
+              deps.configuredExternalAgentIdleYieldMs !== undefined
+                ? Boolean(result?.ok) && (deliveredOutputsCount > 0 || turnHasOutputs)
+                  ? Math.min(deps.configuredExternalAgentIdleYieldMs, 8_000)
+                  : deps.configuredExternalAgentIdleYieldMs
+                : defaultDelayMs;
+            deps.scheduleExternalAgentIdleYield(idleDelayMs);
+          }
         }
       }
     }

@@ -666,3 +666,146 @@ test('MCP stdio server serves bundled live-desktop.html and offline live_viewer 
     await terminateChildProcess(child);
   }
 });
+
+test('stdio server aborts in-flight human_takeover on notifications/cancelled and exits AWAITING_HUMAN cleanly', async () => {
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    initialControlState: 'AGENT_CONTROL',
+    autoYieldOnAgentTask: true,
+    requireBearerTokenOnMcp: false,
+    vm: {
+      runtime: 'apple-container',
+      vmName: 'test-vm',
+      status: async () => ({
+        runtime: 'apple-container',
+        vmName: 'test-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir: '/tmp/hi0-stdio-cancel',
+        apps: [],
+      }),
+      ensureRunning: async () => ({
+        runtime: 'apple-container',
+        vmName: 'test-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir: '/tmp/hi0-stdio-cancel',
+        apps: [],
+      }),
+      launchApp: async () => ({ ok: true }),
+      reset: async () => ({
+        runtime: 'apple-container',
+        vmName: 'test-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir: '/tmp/hi0-stdio-cancel',
+        apps: [],
+      }),
+    },
+  });
+  const agentToken = await registerTestAgent(hub, 'antigravity-cancel', 'Antigravity');
+
+  const child = spawn(
+    process.execPath,
+    ['--import', 'tsx', resolve('src/stdio.ts')],
+    {
+      env: {
+        ...process.env,
+        HI0_HUB_URL: hub.url,
+        HI0_USER: 'antigravity-cancel',
+        HI0_TOKEN: agentToken,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    },
+  );
+  const rl = createInterface({ input: child.stdout });
+  const receivedResponses: Array<Record<string, unknown>> = [];
+  const pending = new Map<
+    number,
+    { resolve: (msg: Record<string, unknown>) => void; timer: ReturnType<typeof setTimeout> }
+  >();
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed) as Record<string, unknown>;
+    receivedResponses.push(msg);
+    const entry = typeof msg.id === 'number' ? pending.get(msg.id) : undefined;
+    if (entry) {
+      pending.delete(msg.id as number);
+      clearTimeout(entry.timer);
+      entry.resolve(msg);
+    }
+  });
+
+  const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolveMsg, rejectMsg) => {
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) rejectMsg(new Error(`Timeout waiting for ${method}`));
+      }, 5000);
+      pending.set(id, { resolve: resolveMsg, timer });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  try {
+    await rpc(1, 'initialize', {
+      protocolVersion: '2025-03-26',
+      clientInfo: { name: 'antigravity-cancel' },
+    });
+
+    // Send blocking human_takeover (id=99) without awaiting its response
+    child.stdin.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 99,
+        method: 'tools/call',
+        params: {
+          name: 'human_takeover',
+          arguments: { kind: 'login', reason: 'Sign in', timeoutSeconds: 30 },
+        },
+      }) + '\n',
+    );
+
+    const awaitDeadline = Date.now() + 3000;
+    while (hub.arbiter.getSnapshot().state !== 'AWAITING_HUMAN' && Date.now() < awaitDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(hub.arbiter.getSnapshot().state, 'AWAITING_HUMAN');
+
+    // Send MCP notifications/cancelled for requestId=99
+    child.stdin.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: 99, reason: 'User cancelled' },
+      }) + '\n',
+    );
+
+    const cancelDeadline = Date.now() + 3000;
+    while (hub.arbiter.getSnapshot().state === 'AWAITING_HUMAN' && Date.now() < cancelDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(hub.arbiter.getSnapshot().state, 'HUMAN_TAKEOVER');
+    assert.equal(hub.arbiter.getSnapshot().idleYielded, true);
+
+    // Wait briefly and verify server did NOT emit a JSON-RPC response for cancelled id=99,
+    // and stdio remains responsive for subsequent pings.
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(
+      receivedResponses.some((r) => r.id === 99),
+      false,
+      'Cancelled request must not emit a JSON-RPC response',
+    );
+    const pingRes = await rpc(100, 'ping');
+    assert.deepEqual(pingRes.result, {});
+  } finally {
+    for (const entry of pending.values()) clearTimeout(entry.timer);
+    pending.clear();
+    rl.close();
+    await terminateChildProcess(child);
+    await hub.close();
+  }
+});

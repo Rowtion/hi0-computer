@@ -1016,4 +1016,30 @@ test('Outputs Moodboard canvas, unified Quick Look metadata card, XLSX preview, 
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   assert.match(appSrc, /const hasTileMenu\s*=/);
   assert.match(appSrc, /\{hasTileMenu \? \(\s*<button[\s\S]*?hi0-launcher__tile-menu/);
+
+  // In-place Agent Stage takeover invariants:
+  // 1) AWAITING_HUMAN stays in dock-free agentStageMode while .hi0-agent-control-shield stays AGENT_CONTROL-only
+  assert.match(
+    appSrc,
+    /const agentStageMode =\s*\(controlState === 'AGENT_CONTROL' \|\| controlState === 'AWAITING_HUMAN'\) && !setupModalOpen;/,
+  );
+  // 2) AgentActivityDrawer is suppressed while HandoffBanner is visible (single top bar, zero overlap on browser tabs)
+  assert.match(
+    appSrc,
+    /\{!handoffVisible && !folderApprovalVisible && !fullscreenWindow && !setupModalOpen \? \(/,
+  );
+  // 3) WlandStage preserves Agent Stage during AWAITING_HUMAN without classic desktop relayout churn
+  const stageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
+  assert.match(
+    stageSrc,
+    /const isAgentStage = controlState === 'AGENT_CONTROL' \|\| controlState === 'AWAITING_HUMAN';/,
+  );
+  assert.match(stageSrc, /if \(isAgentStage\) \{/);
+  // 4) HostBrowserViewport cleans up window drag listeners on blur (iframe focus loss safety)
+  const vpSrc = readFileSync(resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'), 'utf8');
+  assert.match(vpSrc, /window\.addEventListener\('blur', onWinBlur\)/);
+  // 5) HandoffBanner clamps reason to 2 lines and sits cleanly at top: 12px above browser chrome
+  const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
+  assert.match(handoffCss, /\.hi0-handoff-cluster\s*\{[^}]*top:\s*12px;/s);
+  assert.match(handoffCss, /-webkit-line-clamp:\s*2;/);
 });

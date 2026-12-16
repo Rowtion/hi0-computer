@@ -655,7 +655,11 @@ export function createMcpRuntime(options: {
       hostForwardPort?: number | null;
     }>
   >;
-  waitForHandback?: (req: { timeoutMs: number; reason: string }) => Promise<{
+  waitForHandback?: (req: {
+    timeoutMs: number;
+    reason: string;
+    signal?: AbortSignal;
+  }) => Promise<{
     handedBack: boolean;
     cancelled?: boolean;
     elapsedMs: number;
@@ -1666,6 +1670,7 @@ export function createMcpRuntime(options: {
       onHighlight?: (highlight: RuntimeHighlightPayload) => void;
       userId?: string;
       sessionId?: string;
+      signal?: AbortSignal;
     },
   ): Promise<ToolResponse<unknown>> {
     let res = await executeToolInner(tool, input, hooks);
@@ -1723,6 +1728,7 @@ export function createMcpRuntime(options: {
       onHighlight?: (highlight: RuntimeHighlightPayload) => void;
       userId?: string;
       sessionId?: string;
+      signal?: AbortSignal;
     },
   ): Promise<ToolResponse<unknown>> {
     const ref = typeof input.ref === 'string' ? input.ref : undefined;
@@ -1806,7 +1812,11 @@ export function createMcpRuntime(options: {
         });
       }
 
-      const waitRes = await options.waitForHandback({ timeoutMs, reason });
+      const waitRes = await options.waitForHandback({
+        timeoutMs,
+        reason,
+        ...(hooks?.signal ? { signal: hooks.signal } : {}),
+      });
       if (waitRes.handedBack) {
         return makeOk({
           state: waitRes.state,

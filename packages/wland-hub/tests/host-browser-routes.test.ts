@@ -1696,3 +1696,42 @@ test('POST /api/browser/tabs/{history(stop),context} work end-to-end', async () 
     await hub.close();
   }
 });
+
+test('/ws/host-browser delivers a fallback seed JPEG frame on static pages when screencast emits nothing', async () => {
+  const mock = createMockHostBrowser({ available: true });
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    initialControlState: 'AWAITING_HUMAN',
+    hostBrowser: mock.browser,
+  });
+
+  try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken, 'Content-Type': 'application/json' };
+    await fetch(`${hub.url}/api/browser/tabs/new`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ url: 'https://example.com' }),
+    });
+
+    const wsUrl = `ws://127.0.0.1:${hub.port}/ws/host-browser?clientId=mcp-console&sessionToken=${encodeURIComponent(hub.sessionToken)}`;
+    const ws = new WebSocket(wsUrl, {
+      headers: { Origin: `http://127.0.0.1:${hub.port}` },
+    });
+    const seedFramePromise = waitForWsMessage(ws, (m) => m.isBinary, 2_000);
+    await new Promise<void>((r, j) => {
+      ws.once('open', r);
+      ws.once('error', j);
+    });
+
+    // Do NOT emit any live screencast frame; the 180ms static-page fallback must seed a JPEG frame
+    const seedMsg = await seedFramePromise;
+    const decoded = decodeHostBrowserFrame(seedMsg.data);
+    assert.ok(decoded, 'Expected valid binary host-browser frame packet');
+    assert.equal(decoded.seq, 0);
+    assert.ok(decoded.jpeg.length > 0);
+    ws.close();
+  } finally {
+    await hub.close();
+  }
+});
