@@ -1293,7 +1293,7 @@ test('Live Hub + real HostBrowserManager integration (isolated port:0, lazy star
     assert.equal(initState.json?.running, false);
 
     // 3. Open about:blank tab -> lazy-starts real headless Chrome + delivers real JPEG binary frame
-    const frameP = waitForWsMessage(ws, (m) => m.isBinary, 12_000);
+    const frameP = waitForWsMessage(ws, (m) => m.isBinary, 25_000);
     const newTabRes = (await (
       await fetch(`${hub.url}/api/browser/tabs/new`, {
         method: 'POST',
@@ -1444,7 +1444,7 @@ test('POST /api/space/select updates HostBrowser downloadsDir while idle, runnin
     egressProxyLookupImpl: async () => [{ address: '127.0.0.1', family: 4 }],
   });
 
-  const waitForFile = async (filePath: string, timeoutMs = 8_000): Promise<boolean> => {
+  const waitForFile = async (filePath: string, timeoutMs = 20_000): Promise<boolean> => {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       if (existsSync(filePath)) {

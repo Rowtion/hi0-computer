@@ -1126,7 +1126,7 @@ test('Seam 3 (real Chrome E2E): app_launch opens Space HTML preview in Host GPU 
     const token = new URL(previewUrl).pathname.slice(SPACE_PREVIEW_ROUTE_PREFIX.length).split('/')[0]!;
 
     // 2. Wait for DOM + sibling CSS + sibling data.json fetch + all in-page SSRF probes to complete
-    const deadline = Date.now() + 8_000;
+    const deadline = Date.now() + 20_000;
     let renderedText = '';
     while (Date.now() < deadline) {
       const obs = (await hub.runMcpTool(

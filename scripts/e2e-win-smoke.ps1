@@ -75,9 +75,12 @@ Write-Host "  OK: Installed to $InstallDir (version $($reg.DisplayVersion))"
 # 2. Launch installed Hi0.exe on isolated port & wait for Hub readiness
 Write-Host "[2/6] Launching installed Hi0.exe on port $TestPort..."
 $prevPort = $env:HI0_HUB_PORT
+$prevSessionToken = $env:HI0_HUB_SESSION_TOKEN
 $prevVault = $env:HI0_VAULT_KEYFILE_ONLY
 $prevDisableUpdate = $env:HI0_DISABLE_UPDATE_CHECK
+$TestSessionToken = ([guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N'))
 $env:HI0_HUB_PORT = "$TestPort"
+$env:HI0_HUB_SESSION_TOKEN = $TestSessionToken
 $env:HI0_VAULT_KEYFILE_ONLY = '0'
 $env:HI0_DISABLE_UPDATE_CHECK = '1'
 
@@ -119,14 +122,26 @@ try {
   if ($htmlResp.StatusCode -ne 200 -or $htmlResp.Content -notmatch '<div id="root"') {
     throw "Unexpected console HTML response (status $($htmlResp.StatusCode))"
   }
-  $bootResp = Invoke-RestMethod -Uri "http://127.0.0.1:$TestPort/api/system/bootstrap" -TimeoutSec 5
+  $sessionHeaders = @{ 'X-Hi0-Session-Token' = $TestSessionToken }
+  $unauthBlocked = $false
+  try {
+    Invoke-WebRequest -Uri "http://127.0.0.1:$TestPort/api/system/bootstrap" -UseBasicParsing -TimeoutSec 5 | Out-Null
+  } catch {
+    if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 401) {
+      $unauthBlocked = $true
+    }
+  }
+  if (-not $unauthBlocked) {
+    throw 'Expected unauthenticated /api/system/bootstrap to return HTTP 401 AUTH_REQUIRED'
+  }
+  $bootResp = Invoke-RestMethod -Uri "http://127.0.0.1:$TestPort/api/system/bootstrap" -Headers $sessionHeaders -TimeoutSec 5
   $boot = if ($bootResp.bootstrap) { $bootResp.bootstrap } else { $bootResp }
   if ($bootResp.ok -ne $true -or $boot.runtimeEngine -ne 'wsl2' -or $boot.guestArch -ne 'amd64' -or $boot.runtimeImageFormat -ne 'wsl-rootfs') {
     throw "Unexpected bootstrap payload: $($bootResp | ConvertTo-Json -Compress)"
   }
-  Write-Host "  OK: Console HTML (200) + /api/system/bootstrap (engine=$($boot.runtimeEngine), format=$($boot.runtimeImageFormat), phase=$($boot.phase))"
+  Write-Host "  OK: Console HTML (200) + /api/system/bootstrap auth & payload (engine=$($boot.runtimeEngine), format=$($boot.runtimeImageFormat), phase=$($boot.phase))"
 
-  $updResp = Invoke-RestMethod -Uri "http://127.0.0.1:$TestPort/api/system/update-status" -TimeoutSec 5
+  $updResp = Invoke-RestMethod -Uri "http://127.0.0.1:$TestPort/api/system/update-status" -Headers $sessionHeaders -TimeoutSec 5
   if ($updResp.ok -ne $true -or $updResp.canSelfUpdate -ne $true) {
     throw "Expected Windows canSelfUpdate=true on installed Hi0, got: $($updResp | ConvertTo-Json -Compress)"
   }
@@ -214,6 +229,7 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
     Stop-Process -Id $hi0Proc.Id -Force -ErrorAction SilentlyContinue
   }
   $env:HI0_HUB_PORT = $prevPort
+  $env:HI0_HUB_SESSION_TOKEN = $prevSessionToken
   $env:HI0_VAULT_KEYFILE_ONLY = $prevVault
   $env:HI0_DISABLE_UPDATE_CHECK = $prevDisableUpdate
 }

@@ -19,6 +19,7 @@ import {
   upsertTomlHttpMcpServer,
   upsertTomlStdioMcpServer,
 } from '../src/host-mcp.js';
+import { getAppSupportDir } from '../src/platform.js';
 import { createHubServer, type VmController } from '../src/server.js';
 import { OsUserManager, normalizeUserIdentity } from '../src/users.js';
 
@@ -160,9 +161,10 @@ test('HostMcpRegistry strictly converges to 5 Tier-1 clients, creates zero .hi0.
       join(tmp, '.gemini', 'antigravity', 'mcp_config.json'),
       JSON.stringify({ mcpServers: { colab: { command: 'colab' } } }),
     );
-    mkdirSync(join(tmp, 'Library', 'Application Support', 'Claude'), { recursive: true });
+    const claudeDesktopDir = join(getAppSupportDir(tmp), 'Claude');
+    mkdirSync(claudeDesktopDir, { recursive: true });
     writeFileSync(
-      join(tmp, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json'),
+      join(claudeDesktopDir, 'claude_desktop_config.json'),
       JSON.stringify({ mcpServers: {} }),
     );
 

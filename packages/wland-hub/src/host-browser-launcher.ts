@@ -1207,7 +1207,7 @@ export async function launchHostBrowser(options: LaunchHostBrowserOptions): Prom
     }
   }
   const reapRes = await reapOrphanedHostBrowser(options.profileDir, { platform });
-  const startupTimeoutMs = Math.max(2_000, Math.min(60_000, options.startupTimeoutMs ?? 15_000));
+  const startupTimeoutMs = Math.max(2_000, Math.min(60_000, options.startupTimeoutMs ?? 30_000));
 
   // On headless Linux hosts without an X11/Wayland display (e.g. remote servers, CI runners),
   // Chromium's hardware GPU compositor and small /dev/shm can crash-loop in `--headless=new`,

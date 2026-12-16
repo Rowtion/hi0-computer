@@ -923,7 +923,7 @@ export class HostBrowserManager {
     this.platform = options.platform ?? process.platform;
     this.env = options.env ?? process.env;
     this.explicitBinary = options.binary;
-    this.startupTimeoutMs = options.startupTimeoutMs ?? 15_000;
+    this.startupTimeoutMs = options.startupTimeoutMs ?? 30_000;
     this.commandTimeoutMs = Math.max(1_000, Math.min(60_000, options.commandTimeoutMs ?? 15_000));
     if (typeof options.idleShutdownMs === 'number' && Number.isFinite(options.idleShutdownMs)) {
       this.idleShutdownMs = Math.max(0, Math.round(options.idleShutdownMs));
@@ -2496,6 +2496,13 @@ export class HostBrowserManager {
 
     const list = await this.listTabs();
     const tab = list.tabs.find((t) => t.targetId === targetId);
+    if (targetUrl !== 'about:blank' && tab && (!tab.url || tab.url === 'about:blank')) {
+      tab.url = targetUrl;
+      const tracked = this.tabs.get(targetId);
+      if (tracked && (!tracked.url || tracked.url === 'about:blank')) {
+        tracked.url = targetUrl;
+      }
+    }
     this.emitState();
     return {
       ok: true,
