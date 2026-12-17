@@ -3,7 +3,13 @@ import type { WindowEntry } from 'wland/client';
 import type { BrowserTabItem } from './Hi0BrowserWindow';
 import type { LiveActivityHighlight } from '../types/activity';
 import { useI18n } from '../i18n';
-import { appendViewerTokenToUrl, hubFetch } from '../lib/hub-auth';
+import {
+  appendViewerTokenToUrl,
+  getMcpViewerToken,
+  hubFetch,
+  onMcpViewerTokenChange,
+  requestMcpViewerTokenRefresh,
+} from '../lib/hub-auth';
 
 export const HOST_BROWSER_FRAME_MAGIC = 0x48; // 'H'
 export const HOST_BROWSER_FRAME_FORMAT_JPEG = 0x01;
@@ -171,6 +177,8 @@ export interface HostBrowserViewportProps {
   onContextMenuRequest?: (req: HostBrowserContextRequest) => void;
   /** Called when the /ws/host-browser WebSocket connection state changes. */
   onConnectionChange?: (state: 'connecting' | 'connected' | 'reconnecting') => void;
+  /** Optional key (e.g. Hub controlState) whose changes immediately break reconnect backoff. */
+  reconnectWakeKey?: string | number;
 }
 
 /**
@@ -1119,6 +1127,10 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
   refreshStatusRef.current = async () => {
     try {
       const res = await hubFetch('/api/browser/status', { cache: 'no-store' });
+      if (res.status === 401) {
+        requestMcpViewerTokenRefresh();
+        return false;
+      }
       if (!res.ok) return false;
       const data = (await res.json()) as Partial<HostBrowserStatusResponse>;
       if (!data.ok) return false;
@@ -1183,6 +1195,21 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
     let reconnectTimer: number | null = null;
     let hiddenSleepTimer: number | null = null;
     let attempt = 0;
+
+    let lastAuthProbeMs = 0;
+    const probeViewerTokenExpiry = () => {
+      if (disposed || sleeping || !getMcpViewerToken()) return;
+      const now = Date.now();
+      if (now - lastAuthProbeMs < 3_000) return;
+      lastAuthProbeMs = now;
+      void hubFetch('/api/browser/status', { cache: 'no-store' })
+        .then((res) => {
+          if (!disposed && res.status === 401) {
+            requestMcpViewerTokenRefresh();
+          }
+        })
+        .catch(() => undefined);
+    };
 
     const closeSocketQuietly = () => {
       if (reconnectTimer !== null) {
@@ -1256,6 +1283,7 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
           activeSocket = null;
         }
         if (!disposed) {
+          probeViewerTokenExpiry();
           scheduleReconnect();
         }
       };
@@ -1290,15 +1318,35 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
       }
     };
 
+    const unsubToken = onMcpViewerTokenChange(() => {
+      if (disposed) return;
+      void refreshStatusRef.current();
+      if (
+        typeof document !== 'undefined' &&
+        shouldSleepHostBrowserStream(document.visibilityState)
+      ) {
+        return;
+      }
+      sleeping = false;
+      if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
+        closeSocketQuietly();
+        attempt = 0;
+        connect();
+      }
+    });
+
     if (!sleeping) {
       connect();
     }
     window.addEventListener('online', onVisibilityOrOnline);
+    window.addEventListener('focus', onVisibilityOrOnline);
     document.addEventListener('visibilitychange', onVisibilityOrOnline);
 
     return () => {
       disposed = true;
+      unsubToken();
       window.removeEventListener('online', onVisibilityOrOnline);
+      window.removeEventListener('focus', onVisibilityOrOnline);
       document.removeEventListener('visibilitychange', onVisibilityOrOnline);
       if (hiddenSleepTimer !== null) {
         window.clearTimeout(hiddenSleepTimer);
@@ -1416,12 +1464,14 @@ export function HostBrowserViewport({
   onInteract,
   onContextMenuRequest,
   onConnectionChange,
+  reconnectWakeKey,
 }: HostBrowserViewportProps) {
   const { t } = useI18n();
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const wakeReconnectRef = useRef<() => void>(() => {});
 
   const interactiveRef = useRef(interactive);
   interactiveRef.current = interactive;
@@ -1613,6 +1663,10 @@ export function HostBrowserViewport({
     sendCurrentViewportResizeRef.current(false);
   }, [interactive]);
 
+  useEffect(() => {
+    wakeReconnectRef.current();
+  }, [reconnectWakeKey, interactive]);
+
   // WebSocket stream connection, latest-frame-only JPEG decoder, and clean backoff reconnect
   useEffect(() => {
     if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
@@ -1627,6 +1681,21 @@ export function HostBrowserViewport({
 
     let pendingFrame: DecodedHostBrowserFrame | null = null;
     let decoding = false;
+
+    let lastAuthProbeMs = 0;
+    const probeViewerTokenExpiry = () => {
+      if (disposed || sleeping || !getMcpViewerToken()) return;
+      const now = Date.now();
+      if (now - lastAuthProbeMs < 3_000) return;
+      lastAuthProbeMs = now;
+      void hubFetch('/api/browser/status', { cache: 'no-store' })
+        .then((res) => {
+          if (!disposed && res.status === 401) {
+            requestMcpViewerTokenRefresh();
+          }
+        })
+        .catch(() => undefined);
+    };
 
     const closeActiveSocketQuietly = () => {
       if (reconnectTimer !== null) {
@@ -1916,10 +1985,42 @@ export function HostBrowserViewport({
           activeSocket = null;
         }
         if (!disposed) {
+          probeViewerTokenExpiry();
           scheduleReconnect();
         }
       };
     };
+
+    const wakeIfDisconnected = () => {
+      if (disposed) return;
+      if (
+        typeof document !== 'undefined' &&
+        shouldSleepHostBrowserStream(document.visibilityState)
+      ) {
+        return;
+      }
+      if (hiddenSleepTimer !== null) {
+        window.clearTimeout(hiddenSleepTimer);
+        hiddenSleepTimer = null;
+      }
+      if (sleeping) {
+        sleeping = false;
+        attempt = 0;
+        lastSentResizeSigRef.current = '';
+        connect();
+        return;
+      }
+      if (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED) {
+        if (reconnectTimer !== null) {
+          window.clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        attempt = 0;
+        lastSentResizeSigRef.current = '';
+        connect();
+      }
+    };
+    wakeReconnectRef.current = wakeIfDisconnected;
 
     const onVisibilityOrOnline = () => {
       if (disposed) return;
@@ -1959,15 +2060,36 @@ export function HostBrowserViewport({
       }
     };
 
+    const unsubToken = onMcpViewerTokenChange(() => {
+      if (disposed) return;
+      if (
+        typeof document !== 'undefined' &&
+        shouldSleepHostBrowserStream(document.visibilityState)
+      ) {
+        return;
+      }
+      sleeping = false;
+      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+        closeActiveSocketQuietly();
+        attempt = 0;
+        lastSentResizeSigRef.current = '';
+        connect();
+      }
+    });
+
     if (!sleeping) {
       connect();
     }
     window.addEventListener('online', onVisibilityOrOnline);
+    window.addEventListener('focus', onVisibilityOrOnline);
     document.addEventListener('visibilitychange', onVisibilityOrOnline);
 
     return () => {
       disposed = true;
+      wakeReconnectRef.current = () => {};
+      unsubToken();
       window.removeEventListener('online', onVisibilityOrOnline);
+      window.removeEventListener('focus', onVisibilityOrOnline);
       document.removeEventListener('visibilitychange', onVisibilityOrOnline);
       if (hiddenSleepTimer !== null) {
         window.clearTimeout(hiddenSleepTimer);

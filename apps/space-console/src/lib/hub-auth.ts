@@ -57,6 +57,9 @@ export function isSameOriginApiRequest(
 let cachedViewerToken: string | null =
   typeof window !== 'undefined' ? extractViewerTokenFromSearch(window.location.search) : null;
 
+const viewerTokenListeners = new Set<(token: string | null) => void>();
+let lastTokenRefreshRequestMs = 0;
+
 export function initHubAuth(): void {
   if (typeof window === 'undefined') return;
   if (!cachedViewerToken) {
@@ -68,8 +71,49 @@ export function getMcpViewerToken(): string | null {
   return cachedViewerToken;
 }
 
+export function updateMcpViewerToken(token: string | null): boolean {
+  const next = token?.trim() || null;
+  if (next === cachedViewerToken) return false;
+  cachedViewerToken = next;
+  for (const listener of Array.from(viewerTokenListeners)) {
+    try {
+      listener(next);
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+  return true;
+}
+
+export function onMcpViewerTokenChange(listener: (token: string | null) => void): () => void {
+  viewerTokenListeners.add(listener);
+  return () => {
+    viewerTokenListeners.delete(listener);
+  };
+}
+
+/**
+ * Ask the parent MCP App wrapper (`live-desktop.ts`) for a fresh scoped viewer grant
+ * when a Hub HTTP/WS endpoint rejects the current `viewerToken` with 401.
+ * Throttled so simultaneous reconnecting sockets never flood the MCP host.
+ */
+export function requestMcpViewerTokenRefresh(minIntervalMs = 3_000): boolean {
+  if (typeof window === 'undefined' || !cachedViewerToken) return false;
+  if (!window.parent || window.parent === window) return false;
+  const now = Date.now();
+  if (now - lastTokenRefreshRequestMs < minIntervalMs) return false;
+  lastTokenRefreshRequestMs = now;
+  try {
+    window.parent.postMessage({ type: 'hi0-mcp-token-expired' }, '*');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function setMcpViewerTokenForTest(token: string | null): void {
   cachedViewerToken = token;
+  lastTokenRefreshRequestMs = 0;
 }
 
 export function appendViewerTokenToUrl(url: string): string {

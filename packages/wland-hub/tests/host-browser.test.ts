@@ -35,6 +35,7 @@ import {
   HostBrowserManager,
   isForbiddenHostBrowserTargetUrl,
   parseJpegDimensions,
+  resolveCdpEditCommands,
   resolveSafeHostBrowserDownloadsDir,
   validateHostBrowserCdpCommand,
   validateHostBrowserNavigationUrl,
@@ -1877,6 +1878,96 @@ test('HostBrowserManager auto-recovers screencast on renderer detach/reattach an
   }
 });
 
+test('resolveCdpEditCommands maps primary-modifier shortcuts and HostBrowserManager.dispatchInput attaches commands on keyDown only', async () => {
+  // Pure unit checks (CDP modifiers: Alt=1, Control=2, Meta=4, Shift=8)
+  assert.deepEqual(resolveCdpEditCommands('v', 4), ['Paste']);
+  assert.deepEqual(resolveCdpEditCommands('V', 4 | 8), ['PasteAndMatchStyle']);
+  assert.deepEqual(resolveCdpEditCommands('c', 2), ['Copy']);
+  assert.deepEqual(resolveCdpEditCommands('x', 4), ['Cut']);
+  assert.deepEqual(resolveCdpEditCommands('a', 2), ['SelectAll']);
+  assert.deepEqual(resolveCdpEditCommands('z', 4), ['Undo']);
+  assert.deepEqual(resolveCdpEditCommands('Z', 4 | 8), ['Redo']);
+  assert.deepEqual(resolveCdpEditCommands('y', 2), ['Redo']);
+  assert.equal(resolveCdpEditCommands('y', 4), undefined);
+  assert.equal(resolveCdpEditCommands('v', 1 | 4), undefined); // Alt+Meta+v must not trigger Paste
+  assert.equal(resolveCdpEditCommands('v', 0), undefined);
+  assert.equal(resolveCdpEditCommands('a', 4 | 8), undefined);
+
+  // Live HostBrowserManager.dispatchInput verification
+  const root = mkdtempSync(join(tmpdir(), 'hi0-cdp-edit-cmds-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'space', 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  const cdpPort = (wss.address() as { port: number }).port;
+  const keyEvents: Array<Record<string, unknown>> = [];
+
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(String(raw)) as { id: number; method: string; params?: Record<string, unknown> };
+      if (msg.method === 'Target.createTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { targetId: 'T_EDIT' } }));
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: 'S_EDIT' } }));
+        return;
+      }
+      if (msg.method === 'Target.getTargets') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: {
+              targetInfos: [{ targetId: 'T_EDIT', type: 'page', title: 'Excalidraw', url: 'https://excalidraw.com/' }],
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Input.dispatchKeyEvent') {
+        keyEvents.push(msg.params ?? {});
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    launchImpl: async (opts) => ({
+      binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+      pid: 22347,
+      wsUrl: `ws://127.0.0.1:${cdpPort}`,
+      debugPort: cdpPort,
+      profileDir: opts.profileDir,
+      process: {} as unknown as import('node:child_process').ChildProcess,
+      isAlive: () => true,
+      stop: async () => undefined,
+      onExit: () => () => undefined,
+    }),
+  });
+
+  try {
+    await mgr.newTab('https://excalidraw.com/');
+    await mgr.dispatchInput({ type: 'key', eventType: 'keyDown', key: 'v', code: 'KeyV', modifiers: 4 });
+    await mgr.dispatchInput({ type: 'key', eventType: 'keyUp', key: 'v', code: 'KeyV', modifiers: 4 });
+
+    assert.equal(keyEvents.length, 2);
+    assert.deepEqual(keyEvents[0]?.commands, ['Paste']);
+    assert.equal(keyEvents[1]?.commands, undefined);
+  } finally {
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 function makeMinimalJpegWithSize(width: number, height: number, sofMarker = 0xc0): Uint8Array {
   // Minimal valid JPEG SOI + SOF0/SOF2 header with big-endian height/width + EOI
   const buf = new Uint8Array(21);
@@ -2019,6 +2110,96 @@ test('parseJpegDimensions parses SOF0/SOF2 headers and HostBrowserManager self-h
     assert.ok(scAfter > scBefore, 'Aspect drift must restart Page.startScreencast');
 
     unsub();
+  } finally {
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('resolveCdpEditCommands maps primary-modifier shortcuts and HostBrowserManager.dispatchInput attaches commands on keyDown only', async () => {
+  // Pure unit checks (CDP modifiers: Alt=1, Control=2, Meta=4, Shift=8)
+  assert.deepEqual(resolveCdpEditCommands('v', 4), ['Paste']);
+  assert.deepEqual(resolveCdpEditCommands('V', 4 | 8), ['PasteAndMatchStyle']);
+  assert.deepEqual(resolveCdpEditCommands('c', 2), ['Copy']);
+  assert.deepEqual(resolveCdpEditCommands('x', 4), ['Cut']);
+  assert.deepEqual(resolveCdpEditCommands('a', 2), ['SelectAll']);
+  assert.deepEqual(resolveCdpEditCommands('z', 4), ['Undo']);
+  assert.deepEqual(resolveCdpEditCommands('Z', 4 | 8), ['Redo']);
+  assert.deepEqual(resolveCdpEditCommands('y', 2), ['Redo']);
+  assert.equal(resolveCdpEditCommands('y', 4), undefined);
+  assert.equal(resolveCdpEditCommands('v', 1 | 4), undefined); // Alt+Meta+v must not trigger Paste
+  assert.equal(resolveCdpEditCommands('v', 0), undefined);
+  assert.equal(resolveCdpEditCommands('a', 4 | 8), undefined);
+
+  // Live HostBrowserManager.dispatchInput verification
+  const root = mkdtempSync(join(tmpdir(), 'hi0-cdp-edit-cmds-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'space', 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  const cdpPort = (wss.address() as { port: number }).port;
+  const keyEvents: Array<Record<string, unknown>> = [];
+
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(String(raw)) as { id: number; method: string; params?: Record<string, unknown> };
+      if (msg.method === 'Target.createTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { targetId: 'T_EDIT' } }));
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: 'S_EDIT' } }));
+        return;
+      }
+      if (msg.method === 'Target.getTargets') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: {
+              targetInfos: [{ targetId: 'T_EDIT', type: 'page', title: 'Excalidraw', url: 'https://excalidraw.com/' }],
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Input.dispatchKeyEvent') {
+        keyEvents.push(msg.params ?? {});
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    launchImpl: async (opts) => ({
+      binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+      pid: 22347,
+      wsUrl: `ws://127.0.0.1:${cdpPort}`,
+      debugPort: cdpPort,
+      profileDir: opts.profileDir,
+      process: {} as unknown as import('node:child_process').ChildProcess,
+      isAlive: () => true,
+      stop: async () => undefined,
+      onExit: () => () => undefined,
+    }),
+  });
+
+  try {
+    await mgr.newTab('https://excalidraw.com/');
+    await mgr.dispatchInput({ type: 'key', eventType: 'keyDown', key: 'v', code: 'KeyV', modifiers: 4 });
+    await mgr.dispatchInput({ type: 'key', eventType: 'keyUp', key: 'v', code: 'KeyV', modifiers: 4 });
+
+    assert.equal(keyEvents.length, 2);
+    assert.deepEqual(keyEvents[0]?.commands, ['Paste']);
+    assert.equal(keyEvents[1]?.commands, undefined);
   } finally {
     await mgr.stop();
     await new Promise<void>((r) => wss.close(() => r()));

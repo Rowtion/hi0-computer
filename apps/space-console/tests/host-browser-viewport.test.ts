@@ -1238,3 +1238,44 @@ test('Hi0BrowserWindow renders minimalist search-only New Tab, loading bar, and 
   assert.doesNotMatch(loadingPageHtml, /hi0-browser-actions-group/);
   assert.doesNotMatch(loadingPageHtml, /hi0-browser-newtab__form/);
 });
+
+test('MCP sidebar viewerToken hot-update, focus wakeup, and reconnectWakeKey sync prevent stale reconnecting panes', async () => {
+  const {
+    appendViewerTokenToUrl,
+    getMcpViewerToken,
+    onMcpViewerTokenChange,
+    setMcpViewerTokenForTest,
+    updateMcpViewerToken,
+  } = await import('../src/lib/hub-auth');
+
+  setMcpViewerTokenForTest('old-token-1111111111111111');
+  const seen: Array<string | null> = [];
+  const unsub = onMcpViewerTokenChange((tok) => seen.push(tok));
+  try {
+    assert.equal(updateMcpViewerToken('old-token-1111111111111111'), false);
+    assert.equal(seen.length, 0);
+
+    assert.equal(updateMcpViewerToken('new-token-2222222222222222'), true);
+    assert.equal(getMcpViewerToken(), 'new-token-2222222222222222');
+    assert.deepEqual(seen, ['new-token-2222222222222222']);
+    assert.equal(
+      appendViewerTokenToUrl('ws://127.0.0.1:1108/ws/host-browser?clientId=mcp-console'),
+      'ws://127.0.0.1:1108/ws/host-browser?clientId=mcp-console&viewerToken=new-token-2222222222222222',
+    );
+  } finally {
+    unsub();
+    setMcpViewerTokenForTest(null);
+  }
+
+  const vpSrc = readFileSync(resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'), 'utf8');
+  const stageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+
+  assert.match(vpSrc, /window\.addEventListener\('focus',\s*onVisibilityOrOnline\)/);
+  assert.match(vpSrc, /onMcpViewerTokenChange\(/);
+  assert.match(vpSrc, /requestMcpViewerTokenRefresh\(/);
+  assert.match(vpSrc, /reconnectWakeKey\?:/);
+  assert.match(stageSrc, /reconnectWakeKey=\{controlState\}/);
+  assert.match(appSrc, /updateMcpViewerToken\(msg\.viewerToken\.trim\(\)\)/);
+  assert.match(appSrc, /window\.addEventListener\('focus',\s*onWake\)/);
+});

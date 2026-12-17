@@ -20,6 +20,7 @@ import {
   formatCompactWindows,
   resolveCompactWindowRef,
 } from './compact-snapshot.js';
+import { resolveCdpEditCommands } from './host-browser-manager.js';
 import type { HostBrowserRuntimeBridge } from './host-browser-routes.js';
 import { cropRgbaImage, encodeJPEGAsync, type CropRegion } from './image-codec.js';
 import type { McpAppHostProfile } from './mcp-app.js';
@@ -1368,6 +1369,7 @@ export function createMcpRuntime(options: {
   ): Promise<void> {
     const info = parseCdpKeyCombo(keyName);
     const modField = info.modifiers > 0 ? { modifiers: info.modifiers } : {};
+    const editCommands = resolveCdpEditCommands(info.key, info.modifiers);
     await cdpBatchOrSequential(
       [
         {
@@ -1379,6 +1381,7 @@ export function createMcpRuntime(options: {
             windowsVirtualKeyCode: info.keyCode,
             nativeVirtualKeyCode: info.keyCode,
             ...modField,
+            ...(editCommands ? { commands: editCommands } : {}),
             ...(!info.modifiers && (info.key === '\r' || info.key === 'Enter') ? { text: '\r' } : {}),
           },
         },
@@ -3398,7 +3401,21 @@ export function createMcpRuntime(options: {
               ? input.button
               : 'left'
         ) as Button;
-        const wantCdp = reqChannel === 'cdp' || Boolean(targetId) || reqCdpPort !== undefined;
+        let wantCdp = reqChannel === 'cdp' || Boolean(targetId) || reqCdpPort !== undefined;
+        let matchedPtrWin: ReturnType<ShadowCompositor['findWindow']>;
+        if (shadow && (reqWindowId || reqApp) && (wantCdp || reqChannel !== 'compositor')) {
+          await shadow.ensureConnected().catch(() => null);
+          matchedPtrWin = findMatchingWindow({ windowId: reqWindowId, app: reqApp });
+        }
+        if (!wantCdp && reqChannel !== 'compositor' && reqApp && !reqWindowId && !matchedPtrWin) {
+          const appCdpRoute = resolveCdpRoute(reqApp, undefined, reqCdpPort);
+          if (
+            appCdpRoute.useCdp &&
+            (await resolveUseHostBrowserForCdp(reqCdpPort ?? appCdpRoute.cdpPort, targetId))
+          ) {
+            wantCdp = true;
+          }
+        }
         let ptrWinOrigin: { x: number; y: number } | undefined;
         let ptrOriginWinId: string | undefined;
         if (!wantCdp && reqCoordSpace === 'window' && action !== 'key') {
@@ -3416,13 +3433,6 @@ export function createMcpRuntime(options: {
           if (endX !== undefined) endX = Math.round(ptrWinOrigin.x + endX);
           if (endY !== undefined) endY = Math.round(ptrWinOrigin.y + endY);
         }
-        if (wantCdp && shadow && (reqWindowId || reqApp)) {
-          await shadow.ensureConnected().catch(() => null);
-        }
-        const matchedPtrWin =
-          wantCdp && shadow && (reqWindowId || reqApp)
-            ? findMatchingWindow({ windowId: reqWindowId, app: reqApp })
-            : undefined;
         const ptrCdpRoute = wantCdp
           ? resolveCdpRoute(reqApp, matchedPtrWin, reqCdpPort)
           : { useCdp: false };

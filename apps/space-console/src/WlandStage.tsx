@@ -49,7 +49,11 @@ import {
   type HostBrowserContextRequest,
 } from './components/HostBrowserViewport';
 import { t, useI18n } from './i18n';
-import { appendViewerTokenToUrl, hubFetch } from './lib/hub-auth';
+import {
+  appendViewerTokenToUrl,
+  hubFetch,
+  requestMcpViewerTokenRefresh,
+} from './lib/hub-auth';
 
 export type RuntimeAppId = string;
 
@@ -1317,6 +1321,10 @@ export function WlandStage({
     if (browserClosingAllRef.current) return;
     try {
       const res = await hubFetch('/api/browser/tabs', { cache: 'no-store' });
+      if (res.status === 401) {
+        requestMcpViewerTokenRefresh();
+        return;
+      }
       if (!res.ok) return;
       const data = (await res.json()) as {
         ok?: boolean;
@@ -2577,6 +2585,7 @@ export function WlandStage({
       interactive={!isAgentControl}
       clientId={clientId}
       remoteViewport={hostBrowser.viewport}
+      reconnectWakeKey={controlState}
       onStateChange={hostBrowser.handleStateChange}
       onAgentCursor={hostBrowser.handleAgentCursor}
       onConnectionChange={(state) => setHostBrowserConnected(state === 'connected')}

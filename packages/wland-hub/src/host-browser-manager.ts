@@ -289,6 +289,36 @@ export interface DecodedHostBrowserFrame {
   jpeg: Buffer;
 }
 
+/**
+ * Map standard primary-modifier editing shortcuts (`Meta`/`Control` + `a/c/v/x/z/y`,
+ * without `Alt`) to Chromium Blink editor command names for CDP `Input.dispatchKeyEvent`.
+ * Headless Chromium on macOS does not trigger native clipboard/selection/undo commands
+ * from synthetic `Meta+v` / `Control+c` keyDown events unless `commands` is supplied.
+ */
+export function resolveCdpEditCommands(
+  key: string | undefined,
+  modifiers: number,
+): string[] | undefined {
+  if (!key || typeof modifiers !== 'number') return undefined;
+  const hasPrimaryMod = (modifiers & (2 | 4)) !== 0; // Control (2) or Meta (4)
+  const hasAlt = (modifiers & 1) !== 0;
+  if (!hasPrimaryMod || hasAlt) return undefined;
+  const hasShift = (modifiers & 8) !== 0;
+  const low = key.toLowerCase();
+  if (low === 'v') {
+    return [hasShift ? 'PasteAndMatchStyle' : 'Paste'];
+  }
+  if (low === 'z') {
+    return [hasShift ? 'Redo' : 'Undo'];
+  }
+  if (hasShift) return undefined;
+  if (low === 'c') return ['Copy'];
+  if (low === 'x') return ['Cut'];
+  if (low === 'a') return ['SelectAll'];
+  if (low === 'y' && (modifiers & 2) !== 0) return ['Redo'];
+  return undefined;
+}
+
 export function decodeHostBrowserFrame(packet: Buffer | Uint8Array): DecodedHostBrowserFrame | null {
   const buf = Buffer.isBuffer(packet)
     ? packet
@@ -3457,6 +3487,12 @@ export class HostBrowserManager {
         }
         if (typeof inputEvent.autoRepeat === 'boolean') params.autoRepeat = inputEvent.autoRepeat;
         if (typeof inputEvent.isKeypad === 'boolean') params.isKeypad = inputEvent.isKeypad;
+        if (eventType === 'keyDown') {
+          const editCommands = resolveCdpEditCommands(inputEvent.key, modifiers);
+          if (editCommands) {
+            params.commands = editCommands;
+          }
+        }
 
         await this.sendInputWithRecovery('Input.dispatchKeyEvent', params, targetId);
         return { ok: true };

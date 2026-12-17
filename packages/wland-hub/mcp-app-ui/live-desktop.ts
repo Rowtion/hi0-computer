@@ -29,6 +29,7 @@ const app = new App(
 let currentGrant: ViewerGrantMeta | null = null;
 let embedState: 'idle' | 'loading' | 'ready' | 'offline' = 'idle';
 let embeddedOrigin = '';
+let embeddedToken = '';
 let loadTimer: number | null = null;
 let retryTimer: number | null = null;
 let refreshInFlight: Promise<boolean> | null = null;
@@ -101,14 +102,15 @@ function clearTimers(): void {
 }
 
 function postHostContextToConsole(): void {
-  if (embedState !== 'ready' || !elConsoleFrame.contentWindow) return;
+  if (embedState !== 'ready' || !elConsoleFrame.contentWindow || !embeddedOrigin) return;
   try {
     elConsoleFrame.contentWindow.postMessage(
       {
         type: 'hi0-mcp-host-context',
         locale: resolveUiLocale(),
+        ...(embeddedToken ? { viewerToken: embeddedToken } : {}),
       },
-      embeddedOrigin || '*',
+      embeddedOrigin,
     );
   } catch {
     // Ignore cross-origin postMessage errors while frame is navigating
@@ -130,6 +132,7 @@ function setOffline(): void {
   clearTimers();
   embedState = 'offline';
   embeddedOrigin = '';
+  embeddedToken = '';
   elShell.classList.remove('is-ready');
   elConsoleFrame.removeAttribute('src');
   renderStatus(true);
@@ -140,15 +143,19 @@ function mountConsoleIframe(grant: ViewerGrantMeta): boolean {
   if (!grant.httpUrl || !grant.token) return false;
   const cleanHttp = grant.httpUrl.replace(/\/+$/, '');
   if (embedState === 'ready' && embeddedOrigin === cleanHttp) {
+    if (embeddedToken !== grant.token) {
+      embeddedToken = grant.token;
+    }
     postHostContextToConsole();
     return true;
   }
-  if (embedState === 'loading' && embeddedOrigin === cleanHttp) {
+  if (embedState === 'loading' && embeddedOrigin === cleanHttp && embeddedToken === grant.token) {
     return true;
   }
 
   clearTimers();
   embeddedOrigin = cleanHttp;
+  embeddedToken = grant.token;
   embedState = 'loading';
   elShell.classList.remove('is-ready');
   renderStatus(false);
@@ -167,6 +174,7 @@ function mountConsoleIframe(grant: ViewerGrantMeta): boolean {
     if (document.hidden) {
       embedState = 'idle';
       embeddedOrigin = '';
+      embeddedToken = '';
       return;
     }
     setOffline();
@@ -256,10 +264,15 @@ window.addEventListener('message', (ev: MessageEvent) => {
   if (msg.type === 'hi0-mcp-console-reload') {
     embedState = 'idle';
     embeddedOrigin = '';
+    embeddedToken = '';
     elShell.classList.remove('is-ready');
     void refreshViewerGrant().then((ok) => {
       if (!ok && currentGrant) mountConsoleIframe(currentGrant);
     });
+    return;
+  }
+  if (msg.type === 'hi0-mcp-token-expired') {
+    void refreshViewerGrant();
     return;
   }
   if (
@@ -287,6 +300,7 @@ elRetryBtn.addEventListener('click', () => {
   clearTimers();
   embedState = 'idle';
   embeddedOrigin = '';
+  embeddedToken = '';
   renderStatus(false);
   void refreshViewerGrant().then((ok) => {
     if (!ok) {
@@ -309,7 +323,7 @@ app.onhostcontextchanged = (ctx) => {
   applyHostContext(ctx);
 };
 
-document.addEventListener('visibilitychange', () => {
+const onSurfaceWake = () => {
   if (document.hidden) {
     clearTimers();
     return;
@@ -323,7 +337,10 @@ document.addEventListener('visibilitychange', () => {
   } else if (currentGrant) {
     mountConsoleIframe(currentGrant);
   }
-});
+};
+
+document.addEventListener('visibilitychange', onSurfaceWake);
+window.addEventListener('focus', onSurfaceWake);
 
 async function bootstrap(): Promise<void> {
   renderStatus(false);

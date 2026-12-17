@@ -1500,3 +1500,114 @@ test('ui_type(app="chromium") routes to Host Browser CDP even when no Wayland ch
     `Expected Input.insertText call with "#1971c2", got: ${JSON.stringify(cdpCalls)}`,
   );
 });
+
+test('ui_pointer(app="chromium") implicitly routes to Host Browser CDP when no Wayland window exists and attaches Blink edit commands on shortcuts', async () => {
+  const cdpCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  const fakeShadow = {
+    ensureConnected: async () => undefined,
+    listWindows: () => [],
+    windows: () => [],
+    findWindow: () => undefined,
+  };
+  const fakeHostBrowser = {
+    shouldRouteDefaultCdp: () => true,
+    isAvailable: () => true,
+    isRunning: () => true,
+    getStatus: () => ({
+      running: true,
+      available: true,
+      executablePath: '/mock/chrome',
+      tabs: [{ targetId: 'HB1', title: 'Excalidraw', url: 'https://excalidraw.com/', active: true }],
+      activeTargetId: 'HB1',
+      viewport: { width: 1280, height: 800, dpr: 2 },
+    }),
+    cdpTargets: async () => [
+      { targetId: 'HB1', type: 'page', title: 'Excalidraw', url: 'https://excalidraw.com/' },
+    ],
+    cdpCommand: async (method: string, params?: Record<string, unknown>) => {
+      cdpCalls.push({ method, params });
+      return { ok: true, targetId: 'HB1', result: {} };
+    },
+    cdpBatch: async (cmds: Array<{ method: string; params?: Record<string, unknown> }>) => {
+      for (const cmd of cmds) cdpCalls.push(cmd);
+      return { ok: true, results: cmds.map(() => ({ ok: true, result: {} })) };
+    },
+  };
+  const arbiter = new InputArbiter();
+  const runtime = createMcpRuntime({
+    arbiter,
+    vm: makeBaseVm(),
+    shadow: fakeShadow as never,
+    hostBrowser: fakeHostBrowser as never,
+  });
+
+  // 1. Click without explicit channel="cdp" routes to Host Browser CDP
+  const clickRes = await runtime.executeTool('ui_pointer', {
+    action: 'click',
+    app: 'chromium',
+    x: 420,
+    y: 310,
+  });
+  assert.equal(clickRes.ok, true, `Expected ui_pointer click to route to Host Browser CDP: ${JSON.stringify(clickRes)}`);
+  assert.equal((clickRes.data as { channel?: string } | undefined)?.channel, 'cdp');
+  assert.ok(
+    cdpCalls.some((c) => c.method === 'Input.dispatchMouseEvent' && c.params?.type === 'mousePressed' && c.params?.x === 420 && c.params?.y === 310),
+  );
+
+  // 2. Meta+v key chord dispatches commands: ['Paste'] on keyDown and omits commands on keyUp
+  cdpCalls.length = 0;
+  const pasteRes = await runtime.executeTool('ui_pointer', {
+    action: 'key',
+    app: 'chromium',
+    key: 'Meta+v',
+  });
+  assert.equal(pasteRes.ok, true);
+  assert.equal((pasteRes.data as { channel?: string } | undefined)?.channel, 'cdp');
+  const keyDown = cdpCalls.find(
+    (c) => c.method === 'Input.dispatchKeyEvent' && c.params?.type === 'keyDown',
+  );
+  const keyUp = cdpCalls.find(
+    (c) => c.method === 'Input.dispatchKeyEvent' && c.params?.type === 'keyUp',
+  );
+  assert.deepEqual(keyDown?.params?.commands, ['Paste']);
+  assert.equal(keyUp?.params?.commands, undefined);
+
+  // 3. When a Wayland Chromium window DOES exist, auto channel keeps Wayland compositor routing
+  const compositorActions: Array<Record<string, unknown>> = [];
+  const wlWin = {
+    key: 'c1s1',
+    appId: 'chromium',
+    title: 'Wayland Chromium',
+    x: 0,
+    y: 0,
+    width: 1280,
+    height: 800,
+    focused: true,
+    minimized: false,
+  };
+  const waylandShadow = {
+    ensureConnected: async () => undefined,
+    listWindows: () => [wlWin],
+    windows: () => [wlWin],
+    findWindow: () => wlWin,
+    windowAction: async () => wlWin,
+    pointerAction: async (evt: Record<string, unknown>) => {
+      compositorActions.push(evt);
+    },
+  };
+  const waylandRuntime = createMcpRuntime({
+    arbiter: new InputArbiter(),
+    vm: makeBaseVm(),
+    shadow: waylandShadow as never,
+    hostBrowser: fakeHostBrowser as never,
+  });
+  const wlClick = await waylandRuntime.executeTool('ui_pointer', {
+    action: 'click',
+    app: 'chromium',
+    x: 200,
+    y: 150,
+  });
+  assert.equal(wlClick.ok, true);
+  assert.equal((wlClick.data as { channel?: string } | undefined)?.channel, 'compositor');
+  assert.equal(compositorActions.length, 1);
+});

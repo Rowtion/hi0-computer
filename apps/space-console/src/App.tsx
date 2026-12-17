@@ -106,7 +106,13 @@ import {
   type UnifiedAppCategory,
 } from './app-catalog';
 import { applyHostSuggestedLocale, setLocale, useI18n } from './i18n';
-import { appendViewerTokenToUrl, hubFetch } from './lib/hub-auth';
+import {
+  appendViewerTokenToUrl,
+  hubFetch,
+  onMcpViewerTokenChange,
+  requestMcpViewerTokenRefresh,
+  updateMcpViewerToken,
+} from './lib/hub-auth';
 import {
   refreshHubStatus,
   setHubApps,
@@ -266,10 +272,13 @@ export function App() {
     }
     const onHostMessage = (ev: MessageEvent) => {
       if (ev.source !== window.parent) return;
-      const msg = ev.data as { type?: unknown; locale?: unknown } | null;
+      const msg = ev.data as { type?: unknown; locale?: unknown; viewerToken?: unknown } | null;
       if (!msg || typeof msg !== 'object' || msg.type !== 'hi0-mcp-host-context') return;
       if (typeof msg.locale === 'string' && msg.locale.trim()) {
         applyHostSuggestedLocale(msg.locale.trim());
+      }
+      if (typeof msg.viewerToken === 'string' && msg.viewerToken.trim()) {
+        updateMcpViewerToken(msg.viewerToken.trim());
       }
     };
     window.addEventListener('message', onHostMessage);
@@ -964,6 +973,15 @@ export function App() {
           void hubFetch('/api/health', { cache: 'no-store' })
             .then((r) => {
               if (!r.ok) throw new Error(`HTTP ${r.status}`);
+              if (mcpEmbedMode && window.parent !== window) {
+                void hubFetch('/api/status', { cache: 'no-store' })
+                  .then((sr) => {
+                    if (!cancelled && sr.status === 401) {
+                      requestMcpViewerTokenRefresh();
+                    }
+                  })
+                  .catch(() => undefined);
+              }
             })
             .catch(() => {
               if (cancelled) return;
@@ -1000,13 +1018,34 @@ export function App() {
       }
     };
 
+    const unsubViewerToken = onMcpViewerTokenChange(() => {
+      if (cancelled) return;
+      void refreshStatus();
+      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+        if (retryTimer !== null) {
+          window.clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        try {
+          ws?.close();
+        } catch {
+          // Ignore
+        }
+        attempt = 0;
+        connect();
+      }
+    });
+
     connect();
     window.addEventListener('online', onWake);
+    window.addEventListener('focus', onWake);
     document.addEventListener('visibilitychange', onWake);
 
     return () => {
       cancelled = true;
+      unsubViewerToken();
       window.removeEventListener('online', onWake);
+      window.removeEventListener('focus', onWake);
       document.removeEventListener('visibilitychange', onWake);
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       if (highlightTimerRef.current !== null) {

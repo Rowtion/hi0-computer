@@ -214,6 +214,7 @@ export interface McpViewerMeta {
 
 const DEFAULT_GRANT_TTL_MS = 60 * 60 * 1000;
 const GRANT_REUSE_MARGIN_MS = 10 * 60 * 1000;
+const GRANT_ROTATION_GRACE_MS = 2 * 60 * 1000;
 const MAX_ACTIVE_GRANTS = 128;
 
 /**
@@ -224,9 +225,17 @@ export class McpViewerGrantStore {
   private readonly grantsByToken = new Map<string, McpViewerGrant>();
   private readonly tokenBySession = new Map<string, string>();
   private readonly ttlMs: number;
+  private readonly reuseMarginMs: number;
+  private readonly rotationGraceMs: number;
 
-  constructor(ttlMs = DEFAULT_GRANT_TTL_MS) {
+  constructor(
+    ttlMs = DEFAULT_GRANT_TTL_MS,
+    reuseMarginMs = GRANT_REUSE_MARGIN_MS,
+    rotationGraceMs = GRANT_ROTATION_GRACE_MS,
+  ) {
     this.ttlMs = ttlMs;
+    this.reuseMarginMs = reuseMarginMs;
+    this.rotationGraceMs = rotationGraceMs;
   }
 
   private pruneExpired(now = Date.now()): void {
@@ -251,11 +260,23 @@ export class McpViewerGrantStore {
         existing &&
         existing.userId === userId &&
         existing.canControl === canControl &&
-        existing.expiresAt - now > GRANT_REUSE_MARGIN_MS
+        existing.expiresAt - now > this.reuseMarginMs
       ) {
         return existing;
       }
-      this.grantsByToken.delete(existingToken);
+      if (
+        existing &&
+        existing.userId === userId &&
+        existing.canControl === canControl &&
+        existing.expiresAt > now &&
+        this.rotationGraceMs > 0
+      ) {
+        // Keep the predecessor token valid for a bounded grace window during proactive
+        // rotation so an open MCP side-pane iframe can adopt the new token without 401 drops.
+        existing.expiresAt = Math.min(existing.expiresAt, now + this.rotationGraceMs);
+      } else {
+        this.grantsByToken.delete(existingToken);
+      }
       this.tokenBySession.delete(sessionKey);
     }
 
@@ -296,10 +317,12 @@ export class McpViewerGrantStore {
   }
 
   revokeSession(sessionKey: string): void {
-    const token = this.tokenBySession.get(sessionKey);
-    if (!token) return;
     this.tokenBySession.delete(sessionKey);
-    this.grantsByToken.delete(token);
+    for (const [token, grant] of this.grantsByToken) {
+      if (grant.sessionKey === sessionKey) {
+        this.grantsByToken.delete(token);
+      }
+    }
   }
 
   size(): number {

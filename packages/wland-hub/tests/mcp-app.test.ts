@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -434,4 +434,40 @@ test('McpViewerGrantStore issues, validates with timing-safe match, preserves ca
   store.revokeSession('s1');
   assert.equal(store.validate(rw.token), null);
   assert.equal(store.validate(ro.token)?.userId, 'ro-bot');
+});
+
+test('McpViewerGrantStore preserves predecessor during rotation grace window, revokes on downgrade/session delete, and live-desktop pushes rotated tokens', async () => {
+  // Short TTL (200ms), reuseMargin (160ms -> rotates after 40ms), grace window (120ms)
+  const store = new McpViewerGrantStore(200, 160, 120);
+  const first = store.issue('s-rot', 'antigravity', true);
+  await new Promise((r) => setTimeout(r, 50));
+
+  const rotated = store.issue('s-rot', 'antigravity', true);
+  assert.notEqual(rotated.token, first.token, 'Grant should rotate once remaining TTL <= reuseMargin');
+  assert.ok(store.validate(rotated.token), 'New rotated grant must be valid');
+  assert.ok(
+    store.validate(first.token),
+    'Predecessor grant must remain valid during bounded rotation grace window',
+  );
+
+  // Explicit revokeSession must invalidate BOTH active and grace-window predecessor tokens
+  store.revokeSession('s-rot');
+  assert.equal(store.validate(rotated.token), null);
+  assert.equal(store.validate(first.token), null);
+
+  // Permission downgrade (canControl: true -> false) must revoke predecessor immediately (no grace)
+  const rw = store.issue('s-down', 'antigravity', true);
+  const ro = store.issue('s-down', 'antigravity', false);
+  assert.equal(store.validate(rw.token), null);
+  assert.equal(store.validate(ro.token)?.canControl, false);
+
+  // live-desktop.ts must track embeddedToken, push rotated viewerToken to embeddedOrigin, and handle hi0-mcp-token-expired
+  const liveDesktopSrc = readFileSync(
+    new URL('../mcp-app-ui/live-desktop.ts', import.meta.url),
+    'utf8',
+  );
+  assert.match(liveDesktopSrc, /embeddedToken/);
+  assert.match(liveDesktopSrc, /viewerToken:\s*embeddedToken/);
+  assert.match(liveDesktopSrc, /hi0-mcp-token-expired/);
+  assert.match(liveDesktopSrc, /window\.addEventListener\('focus'/);
 });
