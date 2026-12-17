@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "hi0-computer",
   "display_name": "Hi0 Computer",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Isolated Linux desktop with live viewing and Human Takeover via Code Mode MCP and MCP Apps.",
   "author": {
     "name": "Hi0",

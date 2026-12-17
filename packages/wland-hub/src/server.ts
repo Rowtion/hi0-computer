@@ -2237,7 +2237,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       sendJson(res, 200, {
         ok: true,
         authRequired: true,
-        appVersion: process.env.HI0_APP_VERSION || '0.3.3',
+        appVersion: process.env.HI0_APP_VERSION || '0.3.4',
       });
       return;
     }
@@ -2271,7 +2271,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       sendJson(res, 200, {
         ok: true,
         authRequired: true,
-        appVersion: process.env.HI0_APP_VERSION || '0.3.3',
+        appVersion: process.env.HI0_APP_VERSION || '0.3.4',
         spaceInitialized: Boolean(currentSpaceState.initialized),
         hostPlatform,
         hostArch: process.arch,

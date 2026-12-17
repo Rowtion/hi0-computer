@@ -22,7 +22,7 @@ const elStatusHint = document.getElementById('status-hint') as HTMLParagraphElem
 const elRetryBtn = document.getElementById('btn-retry') as HTMLButtonElement;
 
 const app = new App(
-  { name: 'Hi0 Computer', version: '0.3.3' },
+  { name: 'Hi0 Computer', version: '0.3.4' },
   { availableDisplayModes: ['inline', 'fullscreen'] },
 );
 
