@@ -36,6 +36,22 @@ export function formatMcpToolName(tool: string | null | undefined, locale?: Loca
   return clean;
 }
 
+const KNOWN_POINTER_VERBS = new Set([
+  'drag',
+  'click',
+  'dblclick',
+  'right_click',
+  'move',
+  'wheel',
+  'scroll',
+  'down',
+  'up',
+  'key',
+  'mousePressed',
+  'mouseMoved',
+  'mouseReleased',
+]);
+
 /**
  * Formats an MCP activity summary in the active UI locale.
  * Prefers structured `summaryI18n` sent by wland-hub so switching languages live
@@ -49,7 +65,20 @@ export function formatActivitySummary(
   const fallback = item.summary ?? '';
   const spec = item.summaryI18n;
   if (spec && typeof spec.key === 'string' && spec.key.trim()) {
-    return tDynamic(spec.key, fallback, spec.params, locale);
+    let params = spec.params;
+    if (
+      (spec.key === 'activity.tool.pointerCoords' ||
+        spec.key === 'activity.tool.pointerAction') &&
+      params &&
+      typeof params.action === 'string' &&
+      KNOWN_POINTER_VERBS.has(params.action)
+    ) {
+      params = {
+        ...params,
+        action: tDynamic(`activity.pointerVerb.${params.action}`, params.action, undefined, locale),
+      };
+    }
+    return tDynamic(spec.key, fallback, params, locale);
   }
   return fallback;
 }

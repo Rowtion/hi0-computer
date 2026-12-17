@@ -68,6 +68,7 @@ export interface HostBrowserStateMessage {
   viewport: HostBrowserViewportSize;
   lastDownload?: HostBrowserDownloadNotice | null;
   activeSurface?: HostBrowserActiveSurface;
+  hasDesktopViewer?: boolean;
 }
 
 export interface HostBrowserCursorMessage {
@@ -267,15 +268,20 @@ function isProtectedHostBrowserViewer(opts: {
 /**
  * Prevent narrow embedded MCP side panes (< 1024px) from fighting a wide desktop `Hi0.app`
  * viewer for aspect-ratio control of the shared Host GPU Browser viewport (D12).
- * When the remote browser already holds a desktop-class viewport, the narrow sidebar simply
- * contain-fits it cleanly instead of pushing a conflicting portrait resize.
+ * When a standalone desktop viewer is actively connected (`hasDesktopViewer !== false`) and
+ * the remote browser already holds a desktop-class viewport, the narrow sidebar yields and
+ * contain-fits it cleanly. When NO desktop viewer is connected (`hasDesktopViewer === false`),
+ * the MCP side pane is allowed to resize to its own aspect ratio (at >= 1024px desktop width)
+ * to eliminate black letterbox bars.
  */
 export function shouldYieldViewportResizeToDesktop(opts: {
   width: number;
   clientId?: string;
   remoteViewport?: ViewportSizeLike | null;
+  hasDesktopViewer?: boolean;
 }): boolean {
   if (!isMcpSidebarViewer(opts.clientId)) return false;
+  if (opts.hasDesktopViewer === false) return false;
   if (!Number.isFinite(opts.width) || opts.width >= MIN_UNATTENDED_BROWSER_RESIZE_WIDTH) {
     return false;
   }
@@ -285,6 +291,42 @@ export function shouldYieldViewportResizeToDesktop(opts: {
       rv.width >= MIN_UNATTENDED_BROWSER_RESIZE_WIDTH &&
       rv.height >= MIN_UNATTENDED_BROWSER_RESIZE_HEIGHT,
   );
+}
+
+/**
+ * Choose display dimensions for aspect-preserving `<canvas>` placement.
+ * Normally follows `serverViewport`, but if the actual decoded JPEG bitmap's aspect ratio
+ * diverges from `serverViewport` by >3% (e.g. during a transient resize or CDP screencast
+ * desync), locks the CSS display box to `lastBitmapSize` so pixels are never stretched.
+ */
+export function resolveHostBrowserDisplayDims(opts: {
+  serverViewport?: ViewportSizeLike | null;
+  lastFrameSize?: ViewportSizeLike | null;
+  lastBitmapSize?: ViewportSizeLike | null;
+}): ViewportSizeLike | null {
+  const bm =
+    opts.lastBitmapSize && opts.lastBitmapSize.width > 0 && opts.lastBitmapSize.height > 0
+      ? opts.lastBitmapSize
+      : null;
+  const sv =
+    opts.serverViewport && opts.serverViewport.width > 0 && opts.serverViewport.height > 0
+      ? { width: opts.serverViewport.width, height: opts.serverViewport.height }
+      : null;
+  if (bm && sv) {
+    const bmRatio = bm.width / bm.height;
+    const svRatio = sv.width / sv.height;
+    const drift = Math.abs(bmRatio - svRatio) / Math.max(bmRatio, svRatio);
+    if (drift > 0.03) {
+      return bm;
+    }
+    return sv;
+  }
+  if (sv) return sv;
+  if (bm) return bm;
+  if (opts.lastFrameSize && opts.lastFrameSize.width > 0 && opts.lastFrameSize.height > 0) {
+    return opts.lastFrameSize;
+  }
+  return null;
 }
 
 /**
@@ -991,7 +1033,15 @@ export function resolveHostBrowserPointerHighlight(opts: {
       to: { x: opts.hostBrowserCursor.x, y: opts.hostBrowserCursor.y },
       userDisplayName: opts.agentLabel || 'Agent',
       userColor: opts.agentColor || undefined,
-      ...(opts.hostBrowserCursor.action ? { summary: opts.hostBrowserCursor.action } : {}),
+      ...(opts.hostBrowserCursor.action
+        ? {
+            summary: opts.hostBrowserCursor.action,
+            summaryI18n: {
+              key: 'activity.tool.pointerAction',
+              params: { action: opts.hostBrowserCursor.action },
+            },
+          }
+        : {}),
     };
   }
   return null;
@@ -1403,11 +1453,14 @@ export function HostBrowserViewport({
   const [containerSize, setContainerSize] = useState<ViewportSizeLike>({ width: 0, height: 0 });
   const [serverViewport, setServerViewport] = useState<HostBrowserViewportSize | null>(remoteViewport);
   const [lastFrameSize, setLastFrameSize] = useState<ViewportSizeLike | null>(null);
+  const [lastBitmapSize, setLastBitmapSize] = useState<ViewportSizeLike | null>(null);
 
   const serverViewportRef = useRef<HostBrowserViewportSize | null>(remoteViewport);
   const lastSentResizeRef = useRef<HostBrowserViewportSize | null>(null);
   const lastSentResizeSigRef = useRef<string>('');
   const lastFrameSizeRef = useRef<ViewportSizeLike | null>(null);
+  const lastBitmapSizeRef = useRef<ViewportSizeLike | null>(null);
+  const hasDesktopViewerRef = useRef<boolean | undefined>(undefined);
 
   // Sync external remoteViewport updates (from /api/browser/status or parent)
   useEffect(() => {
@@ -1476,6 +1529,7 @@ export function HostBrowserViewport({
         width: wrapper.clientWidth,
         clientId,
         remoteViewport: serverViewportRef.current,
+        hasDesktopViewer: hasDesktopViewerRef.current,
       })
     ) {
       return;
@@ -1604,12 +1658,16 @@ export function HostBrowserViewport({
       const blob = new Blob([frame.jpegBytes], { type: 'image/jpeg' });
       if (typeof createImageBitmap === 'function') {
         let bitmap: ImageBitmap | null = null;
+        let bmW = 0;
+        let bmH = 0;
         try {
           bitmap = await createImageBitmap(blob);
           if (disposed) return;
-          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
+          bmW = bitmap.width;
+          bmH = bitmap.height;
+          if (canvas.width !== bmW || canvas.height !== bmH) {
+            canvas.width = bmW;
+            canvas.height = bmH;
           }
           ctx.drawImage(bitmap, 0, 0);
         } catch {
@@ -1619,6 +1677,16 @@ export function HostBrowserViewport({
           bitmap?.close();
         }
         if (bitmap) {
+          if (
+            bmW > 0 &&
+            bmH > 0 &&
+            (!lastBitmapSizeRef.current ||
+              lastBitmapSizeRef.current.width !== bmW ||
+              lastBitmapSizeRef.current.height !== bmH)
+          ) {
+            lastBitmapSizeRef.current = { width: bmW, height: bmH };
+            setLastBitmapSize(lastBitmapSizeRef.current);
+          }
           if (
             !lastFrameSizeRef.current ||
             lastFrameSizeRef.current.width !== frame.width ||
@@ -1637,6 +1705,8 @@ export function HostBrowserViewport({
 
       // Fallback decode path via Blob URL + HTMLImageElement
       const url = URL.createObjectURL(blob);
+      let decodedW = 0;
+      let decodedH = 0;
       try {
         await new Promise<void>((resolve, reject) => {
           const img = new Image();
@@ -1647,6 +1717,8 @@ export function HostBrowserViewport({
               if (targetCtx) {
                 const w = img.naturalWidth || frame.width;
                 const h = img.naturalHeight || frame.height;
+                decodedW = w;
+                decodedH = h;
                 if (target.width !== w || target.height !== h) {
                   target.width = w;
                   target.height = h;
@@ -1660,6 +1732,16 @@ export function HostBrowserViewport({
           img.src = url;
         });
         if (!disposed) {
+          if (
+            decodedW > 0 &&
+            decodedH > 0 &&
+            (!lastBitmapSizeRef.current ||
+              lastBitmapSizeRef.current.width !== decodedW ||
+              lastBitmapSizeRef.current.height !== decodedH)
+          ) {
+            lastBitmapSizeRef.current = { width: decodedW, height: decodedH };
+            setLastBitmapSize(lastBitmapSizeRef.current);
+          }
           if (
             !lastFrameSizeRef.current ||
             lastFrameSizeRef.current.width !== frame.width ||
@@ -1751,6 +1833,10 @@ export function HostBrowserViewport({
             const parsed = JSON.parse(ev.data) as Record<string, unknown>;
             if (parsed.type === 'state' && parsed.backend === 'host-cdp') {
               const stateMsg = parsed as unknown as HostBrowserStateMessage;
+              const prevHasDesktopViewer = hasDesktopViewerRef.current;
+              if (typeof stateMsg.hasDesktopViewer === 'boolean') {
+                hasDesktopViewerRef.current = stateMsg.hasDesktopViewer;
+              }
               if (
                 stateMsg.viewport &&
                 stateMsg.viewport.width > 0 &&
@@ -1765,7 +1851,12 @@ export function HostBrowserViewport({
                     ? prev
                     : stateMsg.viewport,
                 );
-                if (stateMsg.running && interactiveRef.current && !isMcpSidebarViewer(clientId)) {
+                const isSidePaneSolo =
+                  isMcpSidebarViewer(clientId) && stateMsg.hasDesktopViewer === false;
+                if (
+                  stateMsg.running &&
+                  ((interactiveRef.current && !isMcpSidebarViewer(clientId)) || isSidePaneSolo)
+                ) {
                   const wrapper = wrapperRef.current;
                   const target = wrapper
                     ? resolveHostBrowserTargetViewport({
@@ -1780,7 +1871,9 @@ export function HostBrowserViewport({
                     (target.width !== stateMsg.viewport.width ||
                       target.height !== stateMsg.viewport.height)
                   ) {
-                    sendCurrentViewportResizeRef.current(false);
+                    sendCurrentViewportResizeRef.current(
+                      isSidePaneSolo && prevHasDesktopViewer !== false,
+                    );
                   }
                 }
               }
@@ -2199,13 +2292,12 @@ export function HostBrowserViewport({
     });
   };
 
-  // Compute exact display box matching the remote viewport aspect ratio
-  const contentDims: ViewportSizeLike | null =
-    serverViewport && serverViewport.width > 0 && serverViewport.height > 0
-      ? { width: serverViewport.width, height: serverViewport.height }
-      : lastFrameSize && lastFrameSize.width > 0 && lastFrameSize.height > 0
-        ? lastFrameSize
-        : null;
+  // Compute exact display box matching the unstretched remote viewport / bitmap aspect ratio
+  const contentDims = resolveHostBrowserDisplayDims({
+    serverViewport,
+    lastFrameSize,
+    lastBitmapSize,
+  });
 
   const displayBox =
     containerSize.width > 0 && containerSize.height > 0 && contentDims

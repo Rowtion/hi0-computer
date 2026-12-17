@@ -1008,6 +1008,57 @@ test('shouldYieldViewportResizeToDesktop prevents narrow MCP sidebar from fighti
     }),
     false,
   );
+  // Narrow MCP sidebar does NOT yield when Hub reports no standalone desktop viewer is connected
+  assert.equal(
+    shouldYieldViewportResizeToDesktop({
+      clientId: 'mcp-console',
+      width: 671,
+      remoteViewport: { width: 1280, height: 800 },
+      hasDesktopViewer: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldYieldViewportResizeToDesktop({
+      clientId: 'mcp-console',
+      width: 671,
+      remoteViewport: { width: 1280, height: 800 },
+      hasDesktopViewer: true,
+    }),
+    true,
+  );
+});
+
+test('resolveHostBrowserDisplayDims guards <canvas> against aspect-ratio stretch on bitmap/viewport drift', async () => {
+  const { resolveHostBrowserDisplayDims } = await import('../src/components/HostBrowserViewport');
+
+  // Matching aspect ratios prefer logical serverViewport
+  assert.deepEqual(
+    resolveHostBrowserDisplayDims({
+      serverViewport: { width: 1280, height: 800 },
+      lastBitmapSize: { width: 2560, height: 1600 },
+    }),
+    { width: 1280, height: 800 },
+  );
+
+  // >3% aspect-ratio divergence locks to actual decoded bitmap dimensions so pixels never stretch
+  assert.deepEqual(
+    resolveHostBrowserDisplayDims({
+      serverViewport: { width: 1160, height: 646 },
+      lastBitmapSize: { width: 2048, height: 1480 },
+    }),
+    { width: 2048, height: 1480 },
+  );
+
+  // Clean fallback chain when serverViewport or bitmap is absent
+  assert.deepEqual(
+    resolveHostBrowserDisplayDims({
+      serverViewport: null,
+      lastFrameSize: { width: 1024, height: 640 },
+      lastBitmapSize: null,
+    }),
+    { width: 1024, height: 640 },
+  );
 });
 
 test('Hi0BrowserWindow masks dedicated preview origin, legacy space-preview tokens, new-tab, and DevPortProxy URLs (D11 + D7)', async () => {

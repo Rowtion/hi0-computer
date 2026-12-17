@@ -53,6 +53,33 @@ test('formatActivitySummary localizes structured MCP tool summaries across EN an
       en: 'File write · /workspace/out/report.md',
       zh: '文件 write · /workspace/out/report.md',
     },
+    {
+      summary: 'Pointer drag (910, 138)',
+      summaryI18n: {
+        key: 'activity.tool.pointerCoords',
+        params: { action: 'drag', x: 910, y: 138 },
+      },
+      en: 'Drag (910, 138)',
+      zh: '拖拽 (910, 138)',
+    },
+    {
+      summary: 'Pointer click',
+      summaryI18n: {
+        key: 'activity.tool.pointerAction',
+        params: { action: 'click' },
+      },
+      en: 'Click',
+      zh: '点击',
+    },
+    {
+      summary: 'mousePressed',
+      summaryI18n: {
+        key: 'activity.tool.pointerAction',
+        params: { action: 'mousePressed' },
+      },
+      en: 'Click',
+      zh: '点击',
+    },
   ];
 
   await setLocale('en', { persist: false });

@@ -2287,23 +2287,6 @@ export function App() {
       working: agentWorking,
     };
   }, [agentActive, latestActivityEntry, runningActivityEntry, actionHighlight?.userColor, agentActivity, agentWorking, theme, locale]);
-  const agentRecentSteps = useMemo(
-    () =>
-      activityEntries.slice(0, 3).map((ent) => ({
-        id: ent.actionId,
-        userLabel: ent.userDisplayName || ent.client || 'Agent',
-        userColor:
-          ent.userColor && ent.userColor.toLowerCase() !== '#64748b'
-            ? ent.userColor
-            : theme === 'light'
-              ? '#1868c4'
-              : '#3888f0',
-        summary: formatActivitySummary(ent, locale),
-        status: ent.status,
-        elapsedMs: ent.elapsedMs,
-      })),
-    [activityEntries, theme, locale],
-  );
 
   const handleRetryOffline = useCallback(async () => {
     if (retryingOffline) return;
@@ -2386,7 +2369,6 @@ export function App() {
         onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
         apps={apps}
         agentIdentity={activeAgentIdentity}
-        agentRecentSteps={agentRecentSteps}
         actionHighlight={actionHighlight}
         nativeFocused={focusedNativeApp !== null}
         allocateWindowZ={allocateWindowZ}

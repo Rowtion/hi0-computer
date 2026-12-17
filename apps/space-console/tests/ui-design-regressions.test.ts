@@ -1045,11 +1045,18 @@ test('Outputs Moodboard canvas, unified Quick Look metadata card, XLSX preview, 
   // 6) Quick Look auto-preview requires activity.snapshot hydration + mtime >= agentRunStartedAt - 2000
   assert.match(appSrc, /activitySnapshotReadyRef\.current/);
   assert.match(appSrc, /if \(o\.mtimeMs < runStartFloor\) return false;/);
-  // 7) Dynamic Island pins active hi0_execute phase title and throttles high-frequency label churn
+  // 7) Dynamic Island pins active hi0_execute phase title, throttles churn, and uses 430px compact width
   const islandSrc = readFileSync(
     resolve(consoleRoot, 'src/agent-island/AgentActivityDrawer.tsx'),
     'utf8',
   );
   assert.match(islandSrc, /const runningCodeModeEntry = useMemo/);
   assert.match(islandSrc, /const minDwellMs = 320;/);
+  assert.match(islandSrc, /morphMode === 'compact'\s*\?\s*430/);
+  // 8) No duplicate bottom narration pill (single top Dynamic Island status surface per DESIGN.md)
+  assert.doesNotMatch(stageSrc, /hi0-agent-bottom|hi0-agent-narration/);
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  assert.doesNotMatch(consoleCss, /\.hi0-agent-bottom|\.hi0-agent-narration/);
+  // 9) HostBrowserViewport guards against bitmap/viewport aspect-ratio stretch
+  assert.match(vpSrc, /resolveHostBrowserDisplayDims\(/);
 });

@@ -490,6 +490,36 @@ export interface HostBrowserFrameEvent {
   timestamp: number;
 }
 
+export function parseJpegDimensions(buf: Uint8Array): { width: number; height: number } | null {
+  if (!buf || buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) {
+    return null;
+  }
+  let offset = 2;
+  while (offset + 4 <= buf.length) {
+    if (buf[offset] !== 0xff) break;
+    while (offset < buf.length && buf[offset] === 0xff) {
+      offset += 1;
+    }
+    if (offset >= buf.length) break;
+    const marker = buf[offset]!;
+    offset += 1;
+    if (marker === 0xd9 || marker === 0xda) break; // EOI / SOS
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue; // standalone markers
+    if (offset + 2 > buf.length) break;
+    const segLen = (buf[offset]! << 8) | buf[offset + 1]!;
+    if (segLen < 2 || offset + segLen > buf.length) break;
+    // SOF0 / SOF1 / SOF2 / SOF3 baseline & progressive frame headers
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2 || marker === 0xc3) {
+      if (segLen < 7) return null;
+      const height = (buf[offset + 3]! << 8) | buf[offset + 4]!;
+      const width = (buf[offset + 5]! << 8) | buf[offset + 6]!;
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    offset += segLen;
+  }
+  return null;
+}
+
 export interface HostBrowserStateEvent {
   type: 'state';
   backend: 'host-cdp';
@@ -499,6 +529,7 @@ export interface HostBrowserStateEvent {
   viewport: HostBrowserViewport;
   lastDownload?: HostBrowserDownloadNotice | null;
   activeSurface?: HostBrowserActiveSurface;
+  hasDesktopViewer?: boolean;
 }
 
 export type HostBrowserMouseButton = 'none' | 'left' | 'middle' | 'right' | 'back' | 'forward';
@@ -899,6 +930,7 @@ export class HostBrowserManager {
   private screencastSessionId: string | null = null;
   private screencastTargetId: string | null = null;
   private screencastSyncQueue: Promise<void> = Promise.resolve();
+  private lastScreencastSelfHealAt = 0;
   private deferredAckTimer: ReturnType<typeof setTimeout> | null = null;
   private deferredAck: { ackId: number; sessionId: string; startedAt: number } | null = null;
   private lastActivityAt = Date.now();
@@ -3144,6 +3176,25 @@ export class HostBrowserManager {
     this.screencastSessionId = desiredSid;
     this.screencastTargetId = desiredTargetId;
 
+    const targetVpSig = this.currentViewportSig();
+    if (this.tabViewportSig.get(desiredTargetId) !== targetVpSig) {
+      await this.sendRaw(
+        'Emulation.setDeviceMetricsOverride',
+        {
+          width: this.viewport.width,
+          height: this.viewport.height,
+          deviceScaleFactor: this.viewport.dpr,
+          mobile: false,
+        },
+        desiredSid,
+        3_000,
+      )
+        .then(() => {
+          this.tabViewportSig.set(desiredTargetId, targetVpSig);
+        })
+        .catch(() => undefined);
+    }
+
     // Symmetric DPR-aware cap (4096px @ 1x, 5120px @ 2x, 6144px @ 3x) so narrow tall sidebars
     // never get downscaled/blurred by an artificial 2560px height ceiling.
     const dprCap = Math.max(4096, Math.min(6144, Math.round(2560 * Math.max(1, this.viewport.dpr))));
@@ -3217,12 +3268,34 @@ export class HostBrowserManager {
     const jpeg = Buffer.from(dataB64, 'base64');
     if (jpeg.length === 0) return;
 
+    // Guard against Chromium headless screencast frames whose JPEG aspect ratio drifts from
+    // `this.viewport` (e.g. clipped height after rapid tab/renderer transitions): report the
+    // unstretched dimensions to viewers and schedule a debounced device-metrics + screencast heal.
+    let frameWidth = width;
+    let frameHeight = height;
+    const jpegDims = parseJpegDimensions(jpeg);
+    if (jpegDims && this.viewport.width > 0 && this.viewport.height > 0) {
+      const jpegAr = jpegDims.width / jpegDims.height;
+      const vpAr = this.viewport.width / this.viewport.height;
+      if (Math.abs(jpegAr - vpAr) / vpAr > 0.03) {
+        const dpr = Math.max(1, this.viewport.dpr);
+        frameWidth = clampViewportDimension(Math.round(jpegDims.width / dpr), 1, 0xffff, width);
+        frameHeight = clampViewportDimension(Math.round(jpegDims.height / dpr), 1, 0xffff, height);
+        const now = Date.now();
+        if (now - this.lastScreencastSelfHealAt >= 1_500 && this.activeTabId) {
+          this.lastScreencastSelfHealAt = now;
+          this.tabViewportSig.delete(this.activeTabId);
+          void this.syncScreencast(true);
+        }
+      }
+    }
+
     const seq = ++this.frameSeq;
-    const packet = encodeHostBrowserFrame(width, height, seq, jpeg);
+    const packet = encodeHostBrowserFrame(frameWidth, frameHeight, seq, jpeg);
     const event: HostBrowserFrameEvent = {
       targetId: this.screencastTargetId ?? this.activeTabId ?? '',
-      width,
-      height,
+      width: frameWidth,
+      height: frameHeight,
       seq,
       jpeg,
       packet,

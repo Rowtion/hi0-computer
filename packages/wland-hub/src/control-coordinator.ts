@@ -40,7 +40,7 @@ export interface HandbackWaitResolution {
  */
 export function computeExternalAgentIdleYieldMs(ctx: ExternalAgentIdleYieldContext): number {
   if (!ctx.callSucceeded || ctx.hasUnfinishedPlan) {
-    return 20_000;
+    return 25_000;
   }
   if (
     ctx.deliveredOutputsCount > 0 ||
@@ -52,9 +52,12 @@ export function computeExternalAgentIdleYieldMs(ctx: ExternalAgentIdleYieldConte
     return 5_000;
   }
   if (ctx.tool === 'hi0_search' || ctx.tool === 'app_list' || ctx.tool === 'ui_observe') {
-    return 15_000;
+    return 20_000;
   }
-  return 12_000;
+  // Intermediate hi0_execute / action steps without final outputs or exposed dev ports keep the
+  // focused Agent Stage alive across normal 15-25s LLM reasoning pauses so Hi0 doesn't flicker
+  // back to Idle + Dock mid-task.
+  return 30_000;
 }
 
 function inferTakeoverKind(reason: string): TakeoverKind {

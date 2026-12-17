@@ -498,7 +498,7 @@ export function AgentActivityDrawer({
       : morphMode === 'alert' || morphMode === 'egress-blocked'
         ? 356
         : morphMode === 'compact'
-          ? 340
+          ? 430
           : 'auto';
 
   const targetHeight: number | 'auto' =

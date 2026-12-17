@@ -221,6 +221,7 @@ test('formatMcpToolName localizes active MCP tools directly and removed Studio/c
     'desktop.launcher.installOnDemandAria',
     'menu.app.installAndOpen',
     'stage.agentStrip.aria',
+    'stage.agentStrip.executingFallback',
   ]) {
     assert.equal(removedKey in zhDesktop, false, `zh-Hans/desktop.json should not contain removed key ${removedKey}`);
     assert.equal(removedKey in enDesktop, false, `en/desktop.json should not contain removed key ${removedKey}`);

@@ -3888,33 +3888,42 @@ export function createMcpRuntime(options: {
         ) {
           await shadow.ensureConnected();
           activeWin = findMatchingWindow({ windowId, app });
-          if (windowId || app) {
-            if (!activeWin) {
-              return makeFail('WINDOW_NOT_FOUND', `Window not found (${windowId ?? app})`);
+          const appCdpRoute = resolveCdpRoute(app, activeWin, reqCdpPort);
+          const implicitHostBrowserCdp =
+            !activeWin &&
+            !windowId &&
+            appCdpRoute.useCdp &&
+            reqChannel !== 'compositor' &&
+            (await resolveUseHostBrowserForCdp(reqCdpPort ?? appCdpRoute.cdpPort, targetId));
+          if (!implicitHostBrowserCdp) {
+            if (windowId || app) {
+              if (!activeWin) {
+                return makeFail('WINDOW_NOT_FOUND', `Window not found (${windowId ?? app})`);
+              }
+              activeWin = await shadow.windowAction({ windowId: activeWin.key }, 'focus');
             }
-            activeWin = await shadow.windowAction({ windowId: activeWin.key }, 'focus');
-          }
-          const typeRoute = resolveCdpRoute(app, activeWin, reqCdpPort);
-          if (reqChannel === 'compositor' || !typeRoute.useCdp) {
-            if (input.clear === true) {
-              await shadow.pointerAction({ action: 'key', key: 'ControlLeft+KeyA' });
-              await shadow.pointerAction({ action: 'key', key: 'Backspace' });
+            const typeRoute = resolveCdpRoute(app, activeWin, reqCdpPort);
+            if (reqChannel === 'compositor' || !typeRoute.useCdp) {
+              if (input.clear === true) {
+                await shadow.pointerAction({ action: 'key', key: 'ControlLeft+KeyA' });
+                await shadow.pointerAction({ action: 'key', key: 'Backspace' });
+              }
+              const res = await shadow.typeText(text, {
+                pressEnter: shouldPressEnter,
+                clipboardCopy: vm?.setGuestClipboard ? (t) => vm.setGuestClipboard!(t) : undefined,
+                terminalPaste: (activeWin?.appId ?? '').toLowerCase().includes('foot'),
+                windowKey: activeWin?.key,
+              });
+              return makeOk({
+                channel: 'compositor',
+                method: res.method,
+                windowId: activeWin?.key ?? null,
+                typedLength: text.length,
+                cleared: Boolean(input.clear),
+                pressEnter: shouldPressEnter,
+                submit: shouldPressEnter,
+              });
             }
-            const res = await shadow.typeText(text, {
-              pressEnter: shouldPressEnter,
-              clipboardCopy: vm?.setGuestClipboard ? (t) => vm.setGuestClipboard!(t) : undefined,
-              terminalPaste: (activeWin?.appId ?? '').toLowerCase().includes('foot'),
-              windowKey: activeWin?.key,
-            });
-            return makeOk({
-              channel: 'compositor',
-              method: res.method,
-              windowId: activeWin?.key ?? null,
-              typedLength: text.length,
-              cleared: Boolean(input.clear),
-              pressEnter: shouldPressEnter,
-              submit: shouldPressEnter,
-            });
           }
         } else if (shadow && (windowId || app)) {
           await shadow.ensureConnected().catch(() => null);

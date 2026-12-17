@@ -506,6 +506,23 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
   let pendingSurfaceHydration: Promise<void> | null = null;
   let closed = false;
 
+  const isMcpSidebarClientId = (id: string): boolean =>
+    id === 'mcp-console' || id.startsWith('mcp-app:');
+
+  const isDesktopFrameClient = (meta: { clientId: string; stateOnly: boolean }): boolean =>
+    !meta.stateOnly &&
+    meta.clientId !== deps.shadowClientId &&
+    !isMcpSidebarClientId(meta.clientId);
+
+  const hasDesktopFrameClients = (): boolean => {
+    for (const [client, meta] of wsClients.entries()) {
+      if (!isDesktopFrameClient(meta)) continue;
+      if (client.readyState === WebSocket.CLOSING || client.readyState === WebSocket.CLOSED) continue;
+      return true;
+    }
+    return false;
+  };
+
   const hasFrameClients = (): boolean => {
     for (const meta of wsClients.values()) {
       if (!meta.stateOnly) return true;
@@ -542,8 +559,9 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     cachedTabsEpoch += 1;
   };
 
-  const broadcastText = (payload: string): void => {
+  const broadcastText = (payload: string, excludeWs?: WebSocket): void => {
     for (const client of wsClients.keys()) {
+      if (excludeWs && client === excludeWs) continue;
       if (client.readyState === WebSocket.OPEN) {
         try {
           client.send(payload);
@@ -554,9 +572,38 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     }
   };
 
-  const broadcastStateEvent = (event: HostBrowserStateEvent): void => {
+  const broadcastStateEvent = (event: HostBrowserStateEvent, excludeWs?: WebSocket): void => {
     lastBroadcastSurface = event.activeSurface ?? null;
-    broadcastText(JSON.stringify(event));
+    broadcastText(
+      JSON.stringify({
+        ...event,
+        hasDesktopViewer: event.hasDesktopViewer ?? hasDesktopFrameClients(),
+      }),
+      excludeWs,
+    );
+  };
+
+  const broadcastViewerPresenceUpdate = (excludeWs?: WebSocket): void => {
+    if (closed || !hostBrowser || !isEnabled() || wsClients.size === 0) return;
+    const st = hostBrowser.getStatus();
+    if (st.running && st.tabCount > 0 && cachedTabs.length === 0) {
+      void hostBrowser
+        .listTabs()
+        .then((tabsRes) => {
+          if (closed || !hostBrowser || !isEnabled() || wsClients.size === 0) return;
+          if (tabsRes.ok && tabsRes.tabs.length > 0) {
+            updateCachedTabs(tabsRes.tabs);
+          }
+          const latest = hostBrowser.getStatus();
+          if (latest.running && latest.tabCount > 0 && cachedTabs.length === 0) return;
+          const snap = buildStateSnapshot();
+          if (snap) broadcastStateEvent(snap, excludeWs);
+        })
+        .catch(() => undefined);
+      return;
+    }
+    const snap = buildStateSnapshot();
+    if (snap) broadcastStateEvent(snap, excludeWs);
   };
 
   const buildStateSnapshot = (overrides?: {
@@ -583,6 +630,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       viewport: st.viewport,
       lastDownload: st.lastDownload ?? null,
       activeSurface: lastActiveSurface,
+      hasDesktopViewer: hasDesktopFrameClients(),
     };
   };
 
@@ -776,6 +824,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       activeTabId: tabsRes?.activeTabId ?? st.activeTabId,
       viewport: st.viewport,
       activeSurface: lastActiveSurface,
+      hasDesktopViewer: hasDesktopFrameClients(),
     };
     try {
       ws.send(JSON.stringify(statePayload));
@@ -1048,9 +1097,13 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       rawFrames === '0' ||
       rawFrames === 'false';
 
+    const hadDesktopBefore = hasDesktopFrameClients();
     wsClients.set(ws, { clientId, stateOnly, framesInFlight: 0 });
     ensureSubscriptions();
     void sendInitialWsSnapshot(ws, stateOnly);
+    if (wsClients.size > 1 && hasDesktopFrameClients() !== hadDesktopBefore) {
+      broadcastViewerPresenceUpdate(ws);
+    }
 
     ws.on('message', (data, isBinary) => {
       if (isBinary || readOnly || stateOnly) return;
@@ -1064,8 +1117,12 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     });
 
     const detach = () => {
-      if (!wsClients.delete(ws)) return;
+      const removed = wsClients.get(ws);
+      if (!removed || !wsClients.delete(ws)) return;
       teardownSubscriptionsIfIdle();
+      if (wsClients.size > 0 && isDesktopFrameClient(removed) && !hasDesktopFrameClients()) {
+        broadcastViewerPresenceUpdate();
+      }
     };
     ws.on('close', detach);
     ws.on('error', detach);

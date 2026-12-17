@@ -34,6 +34,7 @@ import {
   HOST_BROWSER_FRAME_MAGIC,
   HostBrowserManager,
   isForbiddenHostBrowserTargetUrl,
+  parseJpegDimensions,
   resolveSafeHostBrowserDownloadsDir,
   validateHostBrowserCdpCommand,
   validateHostBrowserNavigationUrl,
@@ -1867,6 +1868,155 @@ test('HostBrowserManager auto-recovers screencast on renderer detach/reattach an
     });
     assert.equal(inputRes.ok, true, `Expected stale-session input retry to succeed, got: ${inputRes.error}`);
     assert.equal(staleInputRejectedOnce, true);
+
+    unsub();
+  } finally {
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function makeMinimalJpegWithSize(width: number, height: number, sofMarker = 0xc0): Uint8Array {
+  // Minimal valid JPEG SOI + SOF0/SOF2 header with big-endian height/width + EOI
+  const buf = new Uint8Array(21);
+  buf[0] = 0xff;
+  buf[1] = 0xd8; // SOI
+  buf[2] = 0xff;
+  buf[3] = sofMarker; // SOF0 or SOF2
+  buf[4] = 0x00;
+  buf[5] = 0x11; // segment length 17
+  buf[6] = 0x08; // precision
+  buf[7] = (height >> 8) & 0xff;
+  buf[8] = height & 0xff;
+  buf[9] = (width >> 8) & 0xff;
+  buf[10] = width & 0xff;
+  buf[19] = 0xff;
+  buf[20] = 0xd9; // EOI
+  return buf;
+}
+
+test('parseJpegDimensions parses SOF0/SOF2 headers and HostBrowserManager self-heals screencast aspect drift', async () => {
+  assert.deepEqual(parseJpegDimensions(makeMinimalJpegWithSize(2048, 1280, 0xc0)), {
+    width: 2048,
+    height: 1280,
+  });
+  assert.deepEqual(parseJpegDimensions(makeMinimalJpegWithSize(1160, 944, 0xc2)), {
+    width: 1160,
+    height: 944,
+  });
+  assert.equal(parseJpegDimensions(new Uint8Array([0x89, 0x50, 0x4e, 0x47])), null);
+
+  const root = mkdtempSync(join(tmpdir(), 'hi0-aspect-heal-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const cdpSent: Array<{ method: string; sessionId?: string; params?: Record<string, unknown> }> = [];
+  let activeSocket: import('ws').WebSocket | null = null;
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
+  const cdpPort = (wss.address() as { port: number }).port;
+
+  wss.on('connection', (ws) => {
+    activeSocket = ws;
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as {
+        id: number;
+        method: string;
+        sessionId?: string;
+        params?: Record<string, unknown>;
+      };
+      cdpSent.push({ method: msg.method, sessionId: msg.sessionId, params: msg.params });
+      if (msg.method === 'Target.createTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { targetId: 'T1' } }));
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: 'S1' } }));
+        return;
+      }
+      if (msg.method === 'Target.getTargets') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: {
+              targetInfos: [
+                { targetId: 'T1', type: 'page', title: 'Canvas', url: 'https://excalidraw.com/' },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  const fakeLaunch: typeof import('../src/host-browser-launcher.js').launchHostBrowser = async (opts) => {
+    let fakeAlive = true;
+    const exitCbs = new Set<(code: number | null, signal: NodeJS.Signals | null) => void>();
+    return {
+      binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+      pid: 22346,
+      wsUrl: `ws://127.0.0.1:${cdpPort}`,
+      debugPort: cdpPort,
+      profileDir: opts.profileDir,
+      process: {} as unknown as import('node:child_process').ChildProcess,
+      isAlive: () => fakeAlive,
+      stop: async () => {
+        fakeAlive = false;
+        for (const cb of exitCbs) cb(0, null);
+      },
+      onExit: (cb) => {
+        exitCbs.add(cb);
+        return () => exitCbs.delete(cb);
+      },
+    };
+  };
+
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    launchImpl: fakeLaunch,
+  });
+
+  try {
+    await mgr.newTab('https://excalidraw.com/');
+    const frames: HostBrowserFrameEvent[] = [];
+    const unsub = mgr.subscribeFrames((f) => frames.push(f));
+    await new Promise((r) => setTimeout(r, 40));
+
+    const metricsBefore = cdpSent.filter((c) => c.method === 'Emulation.setDeviceMetricsOverride').length;
+    const scBefore = cdpSent.filter((c) => c.method === 'Page.startScreencast').length;
+
+    // Emit a DPR=2 screencast frame whose JPEG dimensions (2560x2080, 1.23:1) diverge >3% from viewport (1280x800, 1.60:1)
+    const driftedJpeg = makeMinimalJpegWithSize(2560, 2080);
+    activeSocket!.send(
+      JSON.stringify({
+        method: 'Page.screencastFrame',
+        sessionId: 'S1',
+        params: {
+          sessionId: 7,
+          data: Buffer.from(driftedJpeg).toString('base64'),
+          metadata: { deviceWidth: 1280, deviceHeight: 800, pageScaleFactor: 1 },
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.equal(frames.length, 1);
+    assert.equal(frames[0]!.width, 1280);
+    assert.equal(frames[0]!.height, 1040, 'Frame header must report unstretched JPEG dimensions');
+
+    const metricsAfter = cdpSent.filter((c) => c.method === 'Emulation.setDeviceMetricsOverride').length;
+    const scAfter = cdpSent.filter((c) => c.method === 'Page.startScreencast').length;
+    assert.ok(metricsAfter > metricsBefore, 'Aspect drift must re-apply Emulation.setDeviceMetricsOverride');
+    assert.ok(scAfter > scBefore, 'Aspect drift must restart Page.startScreencast');
 
     unsub();
   } finally {

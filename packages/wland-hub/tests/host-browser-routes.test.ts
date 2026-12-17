@@ -1735,3 +1735,59 @@ test('/ws/host-browser delivers a fallback seed JPEG frame on static pages when 
     await hub.close();
   }
 });
+
+test('/ws/host-browser reports hasDesktopViewer=false for solo MCP side pane and flips live when desktop viewer attaches/detaches', async () => {
+  const mock = createMockHostBrowser({ available: true });
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    hostBrowser: mock.browser,
+  });
+
+  try {
+    const mcpUrl = `ws://127.0.0.1:${hub.port}/ws/host-browser?clientId=mcp-console&sessionToken=${encodeURIComponent(hub.sessionToken)}`;
+    const desktopUrl = `ws://127.0.0.1:${hub.port}/ws/host-browser?clientId=local-console&sessionToken=${encodeURIComponent(hub.sessionToken)}`;
+    const headers = { Origin: `http://127.0.0.1:${hub.port}` };
+
+    const mcpWs = new WebSocket(mcpUrl, { headers });
+    const initialStateP = waitForWsMessage(
+      mcpWs,
+      (m) => !m.isBinary && m.data.toString().includes('"type":"state"'),
+      2_000,
+    );
+    await new Promise<void>((r, j) => {
+      mcpWs.once('open', r);
+      mcpWs.once('error', j);
+    });
+    const initialState = JSON.parse((await initialStateP).data.toString()) as {
+      hasDesktopViewer?: boolean;
+    };
+    assert.equal(initialState.hasDesktopViewer, false);
+
+    // Connecting desktop viewer flips hasDesktopViewer -> true on MCP side pane
+    const flippedTrueP = waitForWsMessage(
+      mcpWs,
+      (m) => !m.isBinary && m.data.toString().includes('"hasDesktopViewer":true'),
+      2_000,
+    );
+    const desktopWs = new WebSocket(desktopUrl, { headers });
+    await new Promise<void>((r, j) => {
+      desktopWs.once('open', r);
+      desktopWs.once('error', j);
+    });
+    await flippedTrueP;
+
+    // Disconnecting desktop viewer flips hasDesktopViewer -> false again
+    const flippedFalseP = waitForWsMessage(
+      mcpWs,
+      (m) => !m.isBinary && m.data.toString().includes('"hasDesktopViewer":false'),
+      2_000,
+    );
+    desktopWs.close();
+    await flippedFalseP;
+
+    mcpWs.close();
+  } finally {
+    await hub.close();
+  }
+});

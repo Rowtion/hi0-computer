@@ -65,15 +65,6 @@ export interface AgentStageIdentity {
   working: boolean;
 }
 
-export interface AgentStageStepSummary {
-  id: string;
-  userLabel: string;
-  userColor: string;
-  summary: string;
-  status: string;
-  elapsedMs?: number;
-}
-
 export interface StageBootstrapIssue {
   phase: 'error' | 'need_container_cli';
   runtimeEngine?: 'apple-container' | 'wsl2' | 'docker' | 'podman';
@@ -93,7 +84,6 @@ export interface WlandStageProps {
   onOpenExternalUrl?: (url: string) => void;
   apps?: readonly GuestAppInfo[];
   agentIdentity?: AgentStageIdentity | null;
-  agentRecentSteps?: readonly AgentStageStepSummary[];
   actionHighlight?: LiveActivityHighlight | null;
   nativeFocused?: boolean;
   allocateWindowZ?: () => number;
@@ -897,7 +887,6 @@ export function WlandStage({
   onOpenExternalUrl,
   apps = [],
   agentIdentity = null,
-  agentRecentSteps = [],
   actionHighlight = null,
   nativeFocused = false,
   allocateWindowZ,
@@ -2473,8 +2462,6 @@ export function WlandStage({
       .catch(() => null);
   };
 
-  const isAgentWorking = Boolean(agentIdentity?.working);
-  const hasNarration = isAgentWorking || agentRecentSteps.length > 0;
   const activeAgentLabel = agentIdentity?.label?.trim() || '';
   const activeAgentColor = agentIdentity?.color || '';
 
@@ -2500,11 +2487,30 @@ export function WlandStage({
       const logicalW = hostBrowser.viewport.width > 0 ? hostBrowser.viewport.width : vpW;
       const logicalH = hostBrowser.viewport.height > 0 ? hostBrowser.viewport.height : vpH;
       if (vpW > 0 && vpH > 0 && logicalW > 0 && logicalH > 0) {
-        const contained = computeContainedRect(vpW, vpH, logicalW, logicalH);
+        const canvasEl = browserViewportRef.current.querySelector<HTMLCanvasElement>(
+          '.hi0-host-browser-canvas',
+        );
+        const box =
+          canvasEl && canvasEl.offsetWidth > 0 && canvasEl.offsetHeight > 0
+            ? {
+                left: canvasEl.offsetLeft,
+                top: canvasEl.offsetTop,
+                width: canvasEl.offsetWidth,
+                height: canvasEl.offsetHeight,
+              }
+            : (() => {
+                const contained = computeContainedRect(vpW, vpH, logicalW, logicalH);
+                return {
+                  left: contained.left,
+                  top: contained.top,
+                  width: contained.width,
+                  height: contained.height,
+                };
+              })();
         return {
           kind: 'browser' as const,
           highlight: hostBrowserHighlight,
-          box: { left: contained.left, top: contained.top, width: contained.width, height: contained.height },
+          box,
           logicalWin: { x: 0, y: 0, width: logicalW, height: logicalH },
         };
       }
@@ -2614,44 +2620,6 @@ export function WlandStage({
           }}
         >
           <AgentPointerOverlay highlight={actionHighlight} win={livePointerPlacement.logicalWin} />
-        </div>
-      ) : null}
-
-      {/* Grounded Live Agent Status & Narration Pill over live 120 FPS Wayland stage */}
-      {isAgentControl && hasNarration ? (
-        <div className="hi0-agent-bottom">
-          <div className="hi0-agent-narration" data-working={isAgentWorking}>
-            <span
-              className="hi0-agent-narration__dot"
-              data-working={isAgentWorking}
-              style={activeAgentColor ? { backgroundColor: activeAgentColor } : undefined}
-              aria-hidden="true"
-            />
-            {isAgentWorking ? (
-              <>
-                <span className="hi0-agent-narration__who">
-                  {activeAgentLabel || 'Agent'}
-                </span>
-                <span className="hi0-agent-narration__text">
-                  {agentIdentity?.actionSummary || t('stage.agentStrip.executingFallback')}
-                </span>
-              </>
-            ) : (
-              <>
-                <span className="hi0-agent-narration__who">
-                  {agentRecentSteps[0].userLabel}
-                </span>
-                <span className="hi0-agent-narration__text">
-                  {agentRecentSteps[0].summary}
-                </span>
-                {agentRecentSteps.length > 1 ? (
-                  <span className="hi0-agent-narration__trail">
-                    {agentRecentSteps[1].summary}
-                  </span>
-                ) : null}
-              </>
-            )}
-          </div>
         </div>
       ) : null}
 

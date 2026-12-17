@@ -733,8 +733,8 @@ test('server autoYieldOnAgentTask automatically yields back to unlocked Idle aft
   }
 });
 
-test('computeExternalAgentIdleYieldMs holds AGENT_CONTROL briefly mid-task and yields promptly after outputs', () => {
-  // Discovery probes hold AGENT_CONTROL briefly (15s) while the model composes its script
+test('computeExternalAgentIdleYieldMs holds AGENT_CONTROL across thinking pauses and yields promptly after outputs', () => {
+  // Discovery probes hold AGENT_CONTROL (20s) while the model composes its script
   assert.equal(
     computeExternalAgentIdleYieldMs({
       tool: 'hi0_search',
@@ -742,7 +742,7 @@ test('computeExternalAgentIdleYieldMs holds AGENT_CONTROL briefly mid-task and y
       deliveredOutputsCount: 0,
       callSucceeded: true,
     }),
-    15_000,
+    20_000,
   );
   assert.equal(
     computeExternalAgentIdleYieldMs({
@@ -751,8 +751,9 @@ test('computeExternalAgentIdleYieldMs holds AGENT_CONTROL briefly mid-task and y
       deliveredOutputsCount: 0,
       callSucceeded: true,
     }),
-    15_000,
+    20_000,
   );
+  // Normal intermediate hi0_execute steps stay calmly on the Agent Stage across 15-25s LLM pauses (30s)
   assert.equal(
     computeExternalAgentIdleYieldMs({
       tool: 'hi0_execute',
@@ -760,7 +761,7 @@ test('computeExternalAgentIdleYieldMs holds AGENT_CONTROL briefly mid-task and y
       deliveredOutputsCount: 0,
       callSucceeded: true,
     }),
-    12_000,
+    30_000,
   );
   // Trailing verification calls on a turn that already delivered outputs, exposed a dev port, or took a screenshot yield promptly (5s)
   assert.equal(
@@ -792,7 +793,7 @@ test('computeExternalAgentIdleYieldMs holds AGENT_CONTROL briefly mid-task and y
     }),
     5_000,
   );
-  // Failed execution keeps a bounded 20s window for retry instead of trapping the user for minutes
+  // Failed execution keeps a bounded 25s window for retry instead of trapping the user for minutes
   assert.equal(
     computeExternalAgentIdleYieldMs({
       tool: 'hi0_execute',
@@ -800,9 +801,9 @@ test('computeExternalAgentIdleYieldMs holds AGENT_CONTROL briefly mid-task and y
       deliveredOutputsCount: 1,
       callSucceeded: false,
     }),
-    20_000,
+    25_000,
   );
-  // Unfinished declared plan keeps 20s window even after an intermediate delivery
+  // Unfinished declared plan keeps 25s window even after an intermediate delivery
   assert.equal(
     computeExternalAgentIdleYieldMs({
       tool: 'hi0_execute',
@@ -810,7 +811,7 @@ test('computeExternalAgentIdleYieldMs holds AGENT_CONTROL briefly mid-task and y
       deliveredOutputsCount: 1,
       callSucceeded: true,
     }),
-    20_000,
+    25_000,
   );
   // Successful delivery with no unfinished plan yields promptly in 5s
   assert.equal(
@@ -1449,4 +1450,53 @@ test('CDP ui_pointer without app focuses Chromium over a focused GTK file choose
   assert.equal(highlights[0].windowKey, 'c1s1');
   assert.deepEqual(highlights[0].from, { x: 228, y: 156 });
   assert.deepEqual(highlights[0].to, { x: 408, y: 256 });
+});
+
+test('ui_type(app="chromium") routes to Host Browser CDP even when no Wayland chromium window exists', async () => {
+  const cdpCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  const fakeShadow = {
+    ensureConnected: async () => undefined,
+    listWindows: () => [],
+    findWindow: () => undefined,
+  };
+  const fakeHostBrowser = {
+    shouldRouteDefaultCdp: () => true,
+    isAvailable: () => true,
+    isRunning: () => true,
+    getStatus: () => ({
+      running: true,
+      available: true,
+      executablePath: '/mock/chrome',
+      tabs: [{ targetId: 'HB1', title: 'Excalidraw', url: 'https://excalidraw.com/', active: true }],
+      activeTargetId: 'HB1',
+      viewport: { width: 1280, height: 800, dpr: 2 },
+    }),
+    cdpTargets: async () => [
+      { targetId: 'HB1', type: 'page', title: 'Excalidraw', url: 'https://excalidraw.com/' },
+    ],
+    cdpCommand: async (method: string, params?: Record<string, unknown>) => {
+      cdpCalls.push({ method, params });
+      return { ok: true, targetId: 'HB1', result: {} };
+    },
+    cdpBatch: async () => ({ ok: true, results: [] }),
+  };
+  const arbiter = new InputArbiter();
+  const runtime = createMcpRuntime({
+    arbiter,
+    vm: makeBaseVm(),
+    shadow: fakeShadow as never,
+    hostBrowser: fakeHostBrowser as never,
+  });
+
+  const res = await runtime.executeTool('ui_type', {
+    app: 'chromium',
+    text: '#1971c2',
+    submit: true,
+  });
+  assert.equal(res.ok, true, `Expected ui_type(app="chromium") to succeed via Host Browser CDP, got: ${JSON.stringify(res)}`);
+  assert.equal((res.data as { channel?: string } | undefined)?.channel, 'cdp');
+  assert.ok(
+    cdpCalls.some((c) => c.method === 'Input.insertText' && c.params?.text === '#1971c2'),
+    `Expected Input.insertText call with "#1971c2", got: ${JSON.stringify(cdpCalls)}`,
+  );
 });
