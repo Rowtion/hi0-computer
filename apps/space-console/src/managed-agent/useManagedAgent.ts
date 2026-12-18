@@ -135,6 +135,12 @@ function upsertSessionSummary(
   return next.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
+export function formatSessionTitlePreview(rawText: string): string {
+  const clean = rawText.replace(/\s+/g, ' ').trim();
+  if (!clean) return 'New Session';
+  return clean.length <= 56 ? clean : `${clean.slice(0, 55)}…`;
+}
+
 function ensureStreamingState(
   prev: ManagedStreamingTurnState | undefined,
   sessionId: string,
@@ -257,7 +263,9 @@ export function applyManagedEventToSnapshot(
       patchSummary({
         status: 'running',
         pendingQuestion: null,
-        ...(promptText && !baseSummary.title ? { title: promptText.slice(0, 64) } : {}),
+        ...(promptText && (!baseSummary.title || baseSummary.title === 'New Session')
+          ? { title: formatSessionTitlePreview(promptText) }
+          : {}),
         ...(promptText ? { lastMessagePreview: promptText.slice(0, 140) } : {}),
       });
       if (ev.userMessage) {
@@ -749,7 +757,7 @@ export async function sendManagedPrompt(
       : (opts?.sessionId ?? snapshot.stageSessionId ?? snapshot.selectedSessionId);
 
     if (!targetId) {
-      const created = await createManagedSession(text.slice(0, 60), fetchImpl);
+      const created = await createManagedSession(undefined, fetchImpl);
       targetId = created?.id ?? null;
     }
     if (!targetId) {
@@ -762,6 +770,7 @@ export async function sendManagedPrompt(
     }
 
     const now = Date.now();
+    const optimisticTitle = formatSessionTitlePreview(text);
     const optimisticUserMsg: ManagedMessage = {
       id: `local_user_${now}`,
       sessionId: targetId,
@@ -776,7 +785,10 @@ export async function sendManagedPrompt(
       const nextSummary: ManagedSessionSummary = existingSummary
         ? {
             ...existingSummary,
-            title: existingSummary.title || text.slice(0, 60),
+            title:
+              existingSummary.title && existingSummary.title !== 'New Session'
+                ? existingSummary.title
+                : optimisticTitle,
             status: 'running',
             lastMessagePreview: text.slice(0, 140),
             updatedAt: now,
@@ -784,7 +796,7 @@ export async function sendManagedPrompt(
         : {
             id: targetId!,
             agentId: 'default-operator',
-            title: text.slice(0, 60),
+            title: optimisticTitle,
             status: 'running',
             provider: prev.config.activeProvider,
             model: prev.config.model,

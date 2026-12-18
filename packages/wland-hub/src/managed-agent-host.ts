@@ -653,6 +653,66 @@ function createDefaultInMemoryBackend(
   const eventLog: ManagedSessionEvent[] = [];
   let eventSeq = 0;
 
+  const STRUCTURAL_KEYS = new Set<string>([
+    'id',
+    'sessionId',
+    'agentId',
+    'turnId',
+    'messageId',
+    'callId',
+    'toolName',
+    'requestId',
+    'provider',
+    'activeProvider',
+    'model',
+    'status',
+    'role',
+    'mode',
+    'type',
+    'action',
+    'stopReason',
+    'queuedAs',
+    'code',
+  ]);
+
+  function scrubInMemoryText(raw: string): string {
+    if (!raw) return raw;
+    let out = redactSecretText(raw);
+    const secrets: string[] = [];
+    for (const rec of providerStore.values()) {
+      const k = rec.apiKey.trim();
+      if (k.length >= 6) {
+        secrets.push(k);
+      }
+    }
+    secrets.sort((a, b) => b.length - a.length);
+    for (const secret of secrets) {
+      if (out.includes(secret)) {
+        out = out.split(secret).join('[REDACTED]');
+      }
+    }
+    return out;
+  }
+
+  function scrubInMemoryStructured<T>(val: T, parentKey?: string): T {
+    if (val === null || val === undefined) return val;
+    if (typeof val === 'string') {
+      if (parentKey && STRUCTURAL_KEYS.has(parentKey)) return val;
+      return scrubInMemoryText(val) as unknown as T;
+    }
+    if (Array.isArray(val)) {
+      return val.map((item) => scrubInMemoryStructured(item)) as unknown as T;
+    }
+    if (typeof val === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        out[k] = scrubInMemoryStructured(v, k);
+      }
+      return out as T;
+    }
+    return val;
+  }
+
   function ensureProviderRecord(id: ManagedProviderId): StoredProviderSecret {
     let rec = providerStore.get(id);
     if (!rec) {
@@ -715,12 +775,16 @@ function createDefaultInMemoryBackend(
     return {
       id: rec.id,
       agentId: rec.agentId,
-      title: rec.title,
+      title: scrubInMemoryText(rec.title),
       status: rec.status,
       provider: rec.provider,
       model: rec.model,
-      ...(rec.lastMessagePreview ? { lastMessagePreview: rec.lastMessagePreview } : {}),
-      pendingQuestion: rec.pendingQuestion ? structuredClone(rec.pendingQuestion) : null,
+      ...(rec.lastMessagePreview
+        ? { lastMessagePreview: scrubInMemoryText(rec.lastMessagePreview) }
+        : {}),
+      pendingQuestion: rec.pendingQuestion
+        ? scrubInMemoryStructured(structuredClone(rec.pendingQuestion))
+        : null,
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt,
     };
@@ -731,7 +795,11 @@ function createDefaultInMemoryBackend(
       ...toSummary(rec),
       messages: rec.messages.map((m) => ({
         ...m,
-        ...(m.toolTraces ? { toolTraces: m.toolTraces.map((t) => ({ ...t })) } : {}),
+        text: scrubInMemoryText(m.text),
+        ...(m.thought ? { thought: scrubInMemoryText(m.thought) } : {}),
+        ...(m.toolTraces
+          ? { toolTraces: m.toolTraces.map((t) => scrubInMemoryStructured({ ...t })) }
+          : {}),
       })),
     };
   }
@@ -745,8 +813,9 @@ function createDefaultInMemoryBackend(
 
   function emitEvent(draft: EventDraft): ManagedSessionEvent {
     eventSeq += 1;
+    const scrubbedDraft = scrubInMemoryStructured(draft);
     const ev = {
-      ...draft,
+      ...scrubbedDraft,
       seq: eventSeq,
       timestamp: Date.now(),
     } as ManagedSessionEvent;
@@ -759,7 +828,7 @@ function createDefaultInMemoryBackend(
   }
 
   function deriveTitle(rawText: string): string {
-    const oneLine = rawText.replace(/\s+/g, ' ').trim();
+    const oneLine = scrubInMemoryText(rawText).replace(/\s+/g, ' ').trim();
     if (!oneLine) return 'New Session';
     return oneLine.length <= 56 ? oneLine : `${oneLine.slice(0, 55)}…`;
   }
@@ -1382,10 +1451,11 @@ function createDefaultInMemoryBackend(
       const now = Date.now();
       // Always mint wrun_<hex> session IDs compatible with libfx/durable-world
       const id = `wrun_${randomBytes(12).toString('hex')}`;
+      const scrubbedTitle = input?.title ? scrubInMemoryText(input.title.trim()) : '';
       const rec: InternalSessionRecord = {
         id,
         agentId: input?.agentId?.trim() || DEFAULT_AGENT_ID,
-        title: input?.title?.trim() || 'New Session',
+        title: scrubbedTitle || 'New Session',
         status: 'idle',
         provider,
         model: input?.model?.trim() || curCfg.model,

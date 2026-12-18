@@ -611,11 +611,6 @@ export function AgentModelsSettingsSection({
                   ? t('settings.agent.apiKeySavedPlaceholder', { masked: savedMaskedKey })
                   : t('settings.agent.apiKeyPlaceholder')
               }
-              description={
-                savedHasApiKey && !apiKeyDraft
-                  ? t('settings.agent.apiKeySavedHint', { masked: savedMaskedKey })
-                  : undefined
-              }
               revealAriaLabel={t('settings.agent.revealKeyAria')}
               concealAriaLabel={t('settings.agent.concealKeyAria')}
               value={apiKeyDraft}

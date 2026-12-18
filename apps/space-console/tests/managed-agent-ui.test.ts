@@ -852,3 +852,68 @@ test('applyManagedEventToSnapshot reconciles local_user_* optimistic messages an
   assert.equal(snap.streamingBySession.wrun_proto_1?.tools[0]?.status, 'completed');
   assert.equal(snap.streamingBySession.wrun_proto_1?.tools[0]?.outputPreview, 'Wrote 24 bytes');
 });
+
+test('formatSessionTitlePreview appends ellipsis cleanly and sendManagedPrompt avoids chopped 60-char titles', async () => {
+  const {
+    formatSessionTitlePreview,
+    resetManagedAgentStoreForTest,
+    sendManagedPrompt,
+  } = await import('../src/managed-agent/useManagedAgent');
+
+  resetManagedAgentStoreForTest();
+  const longPrompt =
+    'Draft release-v0.4.md in /workspace/out and summarize the highlights cleanly';
+  const formatted = formatSessionTitlePreview(longPrompt);
+  assert.equal(formatted.length, 56);
+  assert.ok(formatted.endsWith('…'));
+
+  const createBodies: Array<Record<string, unknown>> = [];
+  await sendManagedPrompt(longPrompt, 'auto', {
+    forceNewSession: true,
+    fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/managed/sessions') && init?.method === 'POST') {
+        createBodies.push(JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            session: {
+              id: 'wrun_title_test',
+              agentId: 'default-operator',
+              title: 'New Session',
+              status: 'idle',
+              provider: 'anthropic',
+              model: 'claude-sonnet-4-5',
+              createdAt: 1000,
+              updatedAt: 1000,
+              messages: [],
+            },
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          accepted: true,
+          mode: 'prompt',
+          session: {
+            id: 'wrun_title_test',
+            agentId: 'default-operator',
+            title: formatted,
+            status: 'running',
+            provider: 'anthropic',
+            model: 'claude-sonnet-4-5',
+            createdAt: 1000,
+            updatedAt: 1010,
+            messages: [],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch,
+  });
+
+  assert.equal(createBodies.length, 1);
+  assert.equal(createBodies[0]?.title, undefined);
+});

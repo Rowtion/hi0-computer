@@ -169,7 +169,6 @@
   "settings.agent.apiKeyOptionalLabel": "API Key (Optional)",
   "settings.agent.apiKeyPlaceholder": "Paste API key…",
   "settings.agent.apiKeySavedPlaceholder": "Saved ({{masked}}) · enter new key to replace",
-  "settings.agent.apiKeySavedHint": "Saved key: {{masked}}",
   "settings.agent.revealKeyAria": "Show API key",
   "settings.agent.concealKeyAria": "Hide API key",
   "settings.agent.modelPresetLabel": "Recommended Model",

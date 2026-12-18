@@ -64,6 +64,28 @@ const VALID_PROVIDERS = new Set<string>(MANAGED_PROVIDER_IDS);
 const VALID_EFFORT_MODES = new Set<string>(MANAGED_EFFORT_MODES);
 const VALID_SESSION_STATUSES = new Set<string>(MANAGED_SESSION_STATUSES);
 
+const STRUCTURAL_UNSCRUBBED_KEYS = new Set<string>([
+  'id',
+  'sessionId',
+  'agentId',
+  'turnId',
+  'messageId',
+  'callId',
+  'toolName',
+  'requestId',
+  'provider',
+  'activeProvider',
+  'model',
+  'status',
+  'role',
+  'mode',
+  'type',
+  'action',
+  'stopReason',
+  'queuedAs',
+  'code',
+]);
+
 export interface StoredProviderOAuthToken {
   accessToken: string;
   refreshToken?: string;
@@ -462,6 +484,7 @@ export class ManagedSessionStore {
         }
       }
     }
+    secrets.sort((a, b) => b.length - a.length);
     return secrets;
   }
 
@@ -474,6 +497,27 @@ export class ManagedSessionStore {
       }
     }
     return out;
+  }
+
+  private scrubStructured<T>(value: T, parentKey?: string): T {
+    if (value === null || value === undefined) return value;
+    if (typeof value === 'string') {
+      if (parentKey && STRUCTURAL_UNSCRUBBED_KEYS.has(parentKey)) {
+        return value;
+      }
+      return this.scrubString(value) as unknown as T;
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => this.scrubStructured(item)) as unknown as T;
+    }
+    if (typeof value === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = this.scrubStructured(v, k);
+      }
+      return out as T;
+    }
+    return value;
   }
 
   private getPreset(providerId: ManagedProviderId): ManagedProviderPreset {
@@ -785,7 +829,8 @@ export class ManagedSessionStore {
     let pendingQuestion: ManagedQuestionRequest | null | undefined;
     if (row.pending_question_json !== null) {
       try {
-        pendingQuestion = JSON.parse(row.pending_question_json) as ManagedQuestionRequest;
+        const parsed = JSON.parse(row.pending_question_json) as ManagedQuestionRequest;
+        pendingQuestion = this.scrubStructured(parsed);
       } catch {
         pendingQuestion = null;
       }
@@ -794,7 +839,7 @@ export class ManagedSessionStore {
     const summary: ManagedSessionSummary = {
       id: row.id,
       agentId: row.agent_id,
-      title: row.title,
+      title: this.scrubString(row.title),
       status: (VALID_SESSION_STATUSES.has(row.status)
         ? row.status
         : 'idle') as ManagedSessionStatus,
@@ -802,7 +847,9 @@ export class ManagedSessionStore {
         ? row.provider
         : 'anthropic') as ManagedProviderId,
       model: row.model,
-      ...(row.last_message_preview ? { lastMessagePreview: row.last_message_preview } : {}),
+      ...(row.last_message_preview
+        ? { lastMessagePreview: this.scrubString(row.last_message_preview) }
+        : {}),
       ...(pendingQuestion !== undefined ? { pendingQuestion } : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -816,7 +863,7 @@ export class ManagedSessionStore {
       try {
         const parsed = JSON.parse(row.tool_traces_json);
         if (Array.isArray(parsed)) {
-          toolTraces = parsed as ManagedToolTrace[];
+          toolTraces = this.scrubStructured(parsed as ManagedToolTrace[]);
         }
       } catch {
         toolTraces = undefined;
@@ -830,8 +877,8 @@ export class ManagedSessionStore {
         row.role === 'user' || row.role === 'assistant' || row.role === 'system'
           ? row.role
           : 'assistant',
-      text: row.text,
-      ...(row.thought ? { thought: row.thought } : {}),
+      text: this.scrubString(row.text),
+      ...(row.thought ? { thought: this.scrubString(row.thought) } : {}),
       ...(row.mode === 'prompt' || row.mode === 'steer' || row.mode === 'followup'
         ? { mode: row.mode }
         : {}),
@@ -860,7 +907,8 @@ export class ManagedSessionStore {
       (provider === publicCfg.activeProvider
         ? publicCfg.model
         : this.getProviderCredentials(provider).model);
-    const title = input?.title?.trim() || 'New Session';
+    const scrubbedRawTitle = input?.title ? this.scrubString(input.title.trim()) : '';
+    const title = scrubbedRawTitle || 'New Session';
     const status = input?.status ?? 'idle';
     const now = Date.now();
 
@@ -1012,7 +1060,7 @@ export class ManagedSessionStore {
         ? existing.pending_question_json
         : patch.pendingQuestion === null
           ? null
-          : JSON.stringify(patch.pendingQuestion);
+          : JSON.stringify(this.scrubStructured(patch.pendingQuestion));
 
     this.db
       .prepare(
@@ -1089,7 +1137,9 @@ export class ManagedSessionStore {
     const now = input.createdAt ?? Date.now();
     const safeText = this.scrubString(input.text);
     const safeThought = input.thought !== undefined ? this.scrubString(input.thought) : null;
-    const toolTracesJson = input.toolTraces ? JSON.stringify(input.toolTraces) : null;
+    const toolTracesJson = input.toolTraces
+      ? JSON.stringify(this.scrubStructured(input.toolTraces))
+      : null;
 
     this.runInSavepoint(() => {
       const session = this.db
@@ -1180,7 +1230,7 @@ export class ManagedSessionStore {
         ? existing.tool_traces_json
         : patch.toolTraces === null
           ? null
-          : JSON.stringify(patch.toolTraces);
+          : JSON.stringify(this.scrubStructured(patch.toolTraces));
     const nextStopReason =
       patch.stopReason === undefined ? existing.stop_reason : patch.stopReason;
     const now = Date.now();
@@ -1231,10 +1281,7 @@ export class ManagedSessionStore {
   }
 
   private sanitizeEventPayload<T extends ManagedSessionEventInput>(input: T): T {
-    const rawJson = JSON.stringify(input);
-    const scrubbedJson = this.scrubString(rawJson);
-    if (scrubbedJson === rawJson) return input;
-    return JSON.parse(scrubbedJson) as T;
+    return this.scrubStructured(input);
   }
 
   /**
@@ -1314,13 +1361,13 @@ export class ManagedSessionStore {
       } catch {
         rest = {};
       }
-      return {
+      return this.scrubStructured({
         ...rest,
         type: row.type,
         seq: row.seq,
         sessionId: row.session_id,
         timestamp: row.timestamp,
-      } as ManagedSessionEvent;
+      } as ManagedSessionEvent);
     });
   }
 

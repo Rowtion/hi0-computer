@@ -169,7 +169,6 @@
   "settings.agent.apiKeyOptionalLabel": "API 密钥（可选）",
   "settings.agent.apiKeyPlaceholder": "输入 API 密钥…",
   "settings.agent.apiKeySavedPlaceholder": "已保存（{{masked}}）· 输入新密钥可替换",
-  "settings.agent.apiKeySavedHint": "当前已保存：{{masked}}",
   "settings.agent.revealKeyAria": "显示密钥",
   "settings.agent.concealKeyAria": "隐藏密钥",
   "settings.agent.modelPresetLabel": "常用模型",

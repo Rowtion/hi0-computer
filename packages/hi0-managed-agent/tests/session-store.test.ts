@@ -104,8 +104,12 @@ test('ManagedSessionStore enforces 0o700/0o600 SQLite permissions and never leak
     const observedEvents: ManagedSessionEvent[] = [];
     const unsubscribe = store.subscribe((ev) => observedEvents.push(ev));
 
-    const session = store.createSession();
+    const session = store.createSession({
+      title: `Audit ${rawAnthropicKey} and ${rawOAuthAccess}`,
+    });
     assert.match(session.id, /^wrun_[0-9a-f]{32}$/);
+    assert.equal(session.title.includes(rawAnthropicKey), false);
+    assert.equal(session.title.includes(rawOAuthAccess), false);
 
     const msg = store.appendMessage({
       sessionId: session.id,
@@ -117,6 +121,50 @@ test('ManagedSessionStore enforces 0o700/0o600 SQLite permissions and never leak
     assert.equal(msg.text.includes(rawOAuthAccess), false);
     assert.ok(msg.text.includes('[REDACTED]'));
 
+    const asstWithToolSecrets = store.appendMessage({
+      sessionId: session.id,
+      role: 'assistant',
+      text: 'Checked credentials.',
+      toolTraces: [
+        {
+          callId: 'tc_sec_1',
+          toolName: 'shell',
+          status: 'completed',
+          startedAt: 100,
+          endedAt: 120,
+          inputPreview: `curl -H "x-api-key: ${rawAnthropicKey}"`,
+          outputPreview: `refresh=${rawOAuthRefresh}`,
+        },
+      ],
+    });
+    store.updateMessage(asstWithToolSecrets.id, {
+      toolTraces: [
+        {
+          callId: 'tc_sec_1',
+          toolName: 'shell',
+          status: 'completed',
+          startedAt: 100,
+          endedAt: 130,
+          inputPreview: `key=${rawShortSecret}`,
+          outputPreview: `token=${rawOAuthAccess} / ${rawOAuthRefresh}`,
+        },
+      ],
+    });
+    store.updateSession(session.id, {
+      pendingQuestion: {
+        requestId: 'qreq_sec_1',
+        sessionId: session.id,
+        createdAt: 140,
+        questions: [
+          {
+            id: 'q1',
+            question: `Rotate ${rawAnthropicKey} or ${rawOAuthAccess}?`,
+            allowFreeForm: true,
+          },
+        ],
+      },
+    });
+
     const failedEvent = store.appendEvent({
       type: 'turn.failed',
       sessionId: session.id,
@@ -125,6 +173,8 @@ test('ManagedSessionStore enforces 0o700/0o600 SQLite permissions and never leak
     unsubscribe();
 
     const allEventsJson = JSON.stringify({
+      status: store.getStatusResponse(),
+      sessions: store.listSessions(),
       failedEvent,
       observedEvents,
       replayed: store.listEventsAfter(0),
