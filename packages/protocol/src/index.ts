@@ -284,3 +284,5 @@ export function parseNodeRef(ref: string): ParsedNodeRef | null {
     nodeId: match[3],
   };
 }
+
+export * from './managed-agent.js';
