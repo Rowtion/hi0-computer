@@ -23,6 +23,7 @@ import {
   type ManagedSessionSummary,
   type ManagedToolTrace,
 } from '@hi0/protocol';
+import { MANAGED_PROVIDER_PRESETS, maskApiKey } from './providers.js';
 import {
   createDurableSessionId,
   hardenSqliteFilePermissions,
@@ -55,132 +56,13 @@ export const BUILTIN_DEFAULT_OPERATOR_BLUEPRINT: Omit<
   isBuiltin: true,
 };
 
-export const DEFAULT_MANAGED_PROVIDER_PRESETS: readonly ManagedProviderPreset[] = [
-  {
-    id: 'anthropic',
-    label: 'Anthropic',
-    authKind: 'api_key',
-    defaultBaseUrl: 'https://api.anthropic.com/v1',
-    defaultModel: 'claude-sonnet-4-5',
-    suggestedModels: ['claude-sonnet-4-5', 'claude-opus-4-1', 'claude-haiku-4-5'],
-  },
-  {
-    id: 'openai',
-    label: 'OpenAI',
-    authKind: 'api_key',
-    defaultBaseUrl: 'https://api.openai.com/v1',
-    defaultModel: 'gpt-4.1',
-    suggestedModels: ['gpt-5', 'gpt-4.1', 'gpt-4.1-mini', 'o4-mini'],
-  },
-  {
-    id: 'gemini',
-    label: 'Gemini',
-    authKind: 'api_key',
-    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    defaultModel: 'gemini-2.5-pro',
-    suggestedModels: ['gemini-2.5-pro', 'gemini-2.5-flash'],
-  },
-  {
-    id: 'gateway',
-    label: 'AI Gateway',
-    authKind: 'api_key',
-    defaultBaseUrl: '',
-    defaultModel: 'anthropic/claude-sonnet-4-5',
-    suggestedModels: [
-      'anthropic/claude-sonnet-4-5',
-      'anthropic/claude-haiku-4-5',
-      'openai/gpt-5',
-      'google/gemini-2.5-pro',
-    ],
-  },
-  {
-    id: 'openrouter',
-    label: 'OpenRouter',
-    authKind: 'api_key',
-    defaultBaseUrl: 'https://openrouter.ai/api/v1',
-    defaultModel: 'anthropic/claude-sonnet-4.5',
-    suggestedModels: [
-      'anthropic/claude-sonnet-4.5',
-      'anthropic/claude-opus-4.1',
-      'openai/gpt-5',
-      'google/gemini-2.5-pro',
-      'deepseek/deepseek-chat-v3',
-    ],
-  },
-  {
-    id: 'deepseek',
-    label: 'DeepSeek',
-    authKind: 'api_key',
-    defaultBaseUrl: 'https://api.deepseek.com/v1',
-    defaultModel: 'deepseek-chat',
-    suggestedModels: ['deepseek-chat', 'deepseek-reasoner'],
-  },
-  {
-    id: 'codex',
-    label: 'ChatGPT Plan',
-    authKind: 'oauth',
-    defaultBaseUrl: '',
-    defaultModel: 'gpt-5',
-    suggestedModels: ['gpt-5', 'gpt-5-codex', 'o4-mini'],
-    supportsOAuth: true,
-  },
-  {
-    id: 'grok',
-    label: 'Grok Plan',
-    authKind: 'oauth',
-    defaultBaseUrl: '',
-    defaultModel: 'grok-4',
-    suggestedModels: ['grok-4', 'grok-3'],
-    supportsOAuth: true,
-  },
-  {
-    id: 'ollama',
-    label: 'Ollama',
-    authKind: 'optional_key',
-    defaultBaseUrl: 'http://127.0.0.1:11434/v1',
-    defaultModel: 'qwen2.5-coder:14b',
-    suggestedModels: ['qwen2.5-coder:14b', 'llama3.3:70b', 'deepseek-r1:14b'],
-    isLocal: true,
-  },
-  {
-    id: 'lmstudio',
-    label: 'LM Studio',
-    authKind: 'optional_key',
-    defaultBaseUrl: 'http://127.0.0.1:1234/v1',
-    defaultModel: 'default',
-    suggestedModels: ['default'],
-    isLocal: true,
-  },
-  {
-    id: 'custom',
-    label: 'Custom OpenAI-Compatible',
-    authKind: 'api_key',
-    defaultBaseUrl: '',
-    defaultModel: 'gpt-4o-mini',
-    suggestedModels: [],
-  },
-];
-
 const PRESET_BY_ID = new Map<ManagedProviderId, ManagedProviderPreset>(
-  DEFAULT_MANAGED_PROVIDER_PRESETS.map((preset) => [preset.id, preset]),
+  MANAGED_PROVIDER_PRESETS.map((preset) => [preset.id, preset]),
 );
 
 const VALID_PROVIDERS = new Set<string>(MANAGED_PROVIDER_IDS);
 const VALID_EFFORT_MODES = new Set<string>(MANAGED_EFFORT_MODES);
 const VALID_SESSION_STATUSES = new Set<string>(MANAGED_SESSION_STATUSES);
-
-export function maskApiKey(rawKey: string | null | undefined): string | undefined {
-  if (typeof rawKey !== 'string') return undefined;
-  const trimmed = rawKey.trim();
-  if (!trimmed) return undefined;
-  if (trimmed.length <= 10) {
-    return '••••••••';
-  }
-  if (trimmed.length <= 16) {
-    return `${trimmed.slice(0, 3)}••••${trimmed.slice(-2)}`;
-  }
-  return `${trimmed.slice(0, 6)}••••${trimmed.slice(-4)}`;
-}
 
 export interface StoredProviderOAuthToken {
   accessToken: string;
@@ -595,7 +477,7 @@ export class ManagedSessionStore {
   }
 
   private getPreset(providerId: ManagedProviderId): ManagedProviderPreset {
-    return PRESET_BY_ID.get(providerId) ?? DEFAULT_MANAGED_PROVIDER_PRESETS[0]!;
+    return PRESET_BY_ID.get(providerId) ?? MANAGED_PROVIDER_PRESETS[0]!;
   }
 
   /**

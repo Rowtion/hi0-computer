@@ -155,6 +155,7 @@ export type ManagedSessionEvent =
       callId?: string;
       toolName?: string;
       inputPreview?: string;
+      tool?: ManagedToolTrace;
       trace?: ManagedToolTrace;
     })
   | (ManagedSessionEventBase & {
@@ -164,6 +165,7 @@ export type ManagedSessionEvent =
       outputPreview?: string;
       isError?: boolean;
       status?: 'completed' | 'failed';
+      tool?: ManagedToolTrace;
       trace?: ManagedToolTrace;
     })
   | (ManagedSessionEventBase & {

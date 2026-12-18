@@ -216,12 +216,25 @@ export function applyManagedEventToSnapshot(
     const existingDetail = sessionDetails[sid];
     if (!existingDetail) return;
     if (existingDetail.messages.some((m) => m.id === msg.id)) return;
+    const optimisticIdx =
+      msg.role === 'user' && !msg.id.startsWith('local_')
+        ? existingDetail.messages.findIndex(
+            (m) =>
+              (m.id.startsWith('local_user_') || m.id.startsWith('local_steer_')) &&
+              m.role === 'user' &&
+              m.text === msg.text,
+          )
+        : -1;
+    const nextMessages =
+      optimisticIdx >= 0
+        ? existingDetail.messages.map((m, idx) => (idx === optimisticIdx ? msg : m))
+        : [...existingDetail.messages, msg];
     sessionDetails = {
       ...sessionDetails,
       [sid]: {
         ...existingDetail,
         updatedAt: Math.max(existingDetail.updatedAt, msg.createdAt || ts),
-        messages: [...existingDetail.messages, msg],
+        messages: nextMessages,
       },
     };
   };
@@ -298,7 +311,8 @@ export function applyManagedEventToSnapshot(
 
     case 'tool.started': {
       const cur = ensureStreamingState(streamingBySession[sid], sid, ts);
-      const trace: ManagedToolTrace = ev.trace ?? {
+      const incoming = ev.tool ?? ev.trace;
+      const trace: ManagedToolTrace = incoming ?? {
         callId: ev.callId || `tool_${ts}_${cur.tools.length}`,
         toolName: ev.toolName || 'tool',
         status: 'running',
@@ -316,22 +330,23 @@ export function applyManagedEventToSnapshot(
 
     case 'tool.completed': {
       const cur = ensureStreamingState(streamingBySession[sid], sid, ts);
-      const targetCallId = ev.trace?.callId ?? ev.callId;
+      const incoming = ev.tool ?? ev.trace;
+      const targetCallId = incoming?.callId ?? ev.callId;
       const nextTools = cur.tools.some((t) => t.callId === targetCallId)
         ? cur.tools.map((t) =>
             t.callId === targetCallId
               ? {
                   ...t,
-                  ...(ev.trace ?? {}),
-                  status: ev.trace?.status ?? ev.status ?? (ev.isError ? 'failed' : 'completed'),
-                  endedAt: ev.trace?.endedAt ?? ts,
-                  outputPreview: ev.trace?.outputPreview ?? ev.outputPreview ?? t.outputPreview,
-                  isError: ev.trace?.isError ?? ev.isError ?? t.isError,
+                  ...(incoming ?? {}),
+                  status: incoming?.status ?? ev.status ?? (ev.isError ? 'failed' : 'completed'),
+                  endedAt: incoming?.endedAt ?? ts,
+                  outputPreview: incoming?.outputPreview ?? ev.outputPreview ?? t.outputPreview,
+                  isError: incoming?.isError ?? ev.isError ?? t.isError,
                 }
               : t,
           )
-        : ev.trace
-          ? [...cur.tools, ev.trace]
+        : incoming
+          ? [...cur.tools, incoming]
           : cur.tools;
       streamingBySession = {
         ...streamingBySession,

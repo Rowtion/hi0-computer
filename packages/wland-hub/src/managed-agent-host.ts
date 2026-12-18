@@ -1,0 +1,2294 @@
+import { randomBytes } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { existsSync, statSync } from 'node:fs';
+import {
+  createSandboxKernelTools,
+  MAX_IMAGE_FILE_BYTES,
+  type FxAgentHostTool,
+  type FxToolContext,
+  type FxToolResult,
+  type SandboxExecutionBackend,
+  type SandboxImageAttachment,
+  type SandboxToolActivityEvent,
+} from '@hi0/managed-agent';
+import type {
+  HubServerEvent,
+  ManagedAgentStatusResponse,
+  ManagedEffortMode,
+  ManagedInputMode,
+  ManagedMessage,
+  ManagedProviderId,
+  ManagedProviderPreset,
+  ManagedProviderPublicConfig,
+  ManagedQuestionItem,
+  ManagedQuestionRequest,
+  ManagedSessionDetail,
+  ManagedSessionEvent,
+  ManagedSessionStatus,
+  ManagedSessionSummary,
+  ManagedToolTrace,
+  McpToolName,
+  ToolResponse,
+} from '@hi0/protocol';
+import {
+  createDurableManagedAgentBackend,
+  type DurableManagedAgentBackendOptions,
+} from './managed-agent-durable-backend.js';
+import {
+  diffWorkspaceTree,
+  resolveWorkspaceOpenTarget,
+  snapshotWorkspaceTree,
+  type ActivityEntry,
+  type ActivitySessionTracker,
+  type ActivityStreamEvent,
+  type WorkspaceOutputItem,
+} from './activity.js';
+import type { InputArbiter } from './arbiter.js';
+import { CODE_MODE_MCP_TOOL_DEFINITIONS } from './code-mode-mcp.js';
+import type { DeclaredOutputsStore } from './declared-outputs.js';
+import type { McpToolCallMeta } from './mcp-action-runner.js';
+import { formatToolCallJsonRpcResult } from './mcp-protocol-core.js';
+import type { McpToolSchemaDescriptor } from './mcp-runtime.js';
+import { redactSecretText } from './redaction.js';
+import type { ShadowCompositor } from './shadow-compositor.js';
+import type { ShellRunRegistry } from './shell-stream.js';
+import { resolveSafeSpacePath, type LinkedHostFolder, type SpaceState } from './space-config.js';
+import type { OsUserManager } from './users.js';
+import type { LaunchAppResult, ShellExecResult, VmStatus } from './vm-driver.js';
+
+export { createDurableManagedAgentBackend, type DurableManagedAgentBackendOptions };
+const MAX_ACTIVITY_ENTRIES = 500;
+const MAX_OUTPUT_TAIL_CHARS = 16_000;
+const MAX_IN_MEMORY_EVENTS = 4_000;
+const BUILTIN_CLIENT_NAME = 'hi0-builtin';
+const DEFAULT_AGENT_ID = 'default-operator';
+
+export const MANAGED_WHOLE_COMPUTER_TOOL_NAMES = [
+  'hi0_search',
+  'hi0_execute',
+  'hi0_screenshot',
+  'human_takeover',
+  'hi0_present',
+] as const;
+
+export type ManagedWholeComputerToolName = (typeof MANAGED_WHOLE_COMPUTER_TOOL_NAMES)[number];
+
+export const DEFAULT_MANAGED_PROVIDER_PRESETS: readonly ManagedProviderPreset[] = [
+  {
+    id: 'anthropic',
+    label: 'Anthropic',
+    authKind: 'api_key',
+    defaultBaseUrl: 'https://api.anthropic.com/v1',
+    defaultModel: 'claude-sonnet-4-5',
+    suggestedModels: ['claude-sonnet-4-5', 'claude-opus-4-1', 'claude-haiku-4-5'],
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI',
+    authKind: 'api_key',
+    defaultBaseUrl: 'https://api.openai.com/v1',
+    defaultModel: 'gpt-4.1',
+    suggestedModels: ['gpt-5', 'gpt-4.1', 'gpt-4.1-mini', 'o4-mini'],
+  },
+  {
+    id: 'gemini',
+    label: 'Gemini',
+    authKind: 'api_key',
+    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    defaultModel: 'gemini-2.5-pro',
+    suggestedModels: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+  },
+  {
+    id: 'gateway',
+    label: 'AI Gateway',
+    authKind: 'api_key',
+    defaultBaseUrl: 'https://ai-gateway.vercel.sh/v1',
+    defaultModel: 'anthropic/claude-sonnet-4.5',
+    suggestedModels: [
+      'anthropic/claude-sonnet-4.5',
+      'anthropic/claude-haiku-4.5',
+      'openai/gpt-5',
+      'google/gemini-2.5-pro',
+    ],
+  },
+  {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    authKind: 'api_key',
+    defaultBaseUrl: 'https://openrouter.ai/api/v1',
+    defaultModel: 'anthropic/claude-sonnet-4.5',
+    suggestedModels: [
+      'anthropic/claude-sonnet-4.5',
+      'openai/gpt-5',
+      'google/gemini-2.5-pro',
+      'deepseek/deepseek-chat-v3',
+    ],
+  },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    authKind: 'api_key',
+    defaultBaseUrl: 'https://api.deepseek.com/v1',
+    defaultModel: 'deepseek-chat',
+    suggestedModels: ['deepseek-chat', 'deepseek-reasoner'],
+  },
+  {
+    id: 'ollama',
+    label: 'Ollama',
+    authKind: 'optional_key',
+    defaultBaseUrl: 'http://127.0.0.1:11434/v1',
+    defaultModel: 'qwen2.5-coder:14b',
+    suggestedModels: ['qwen2.5-coder:14b', 'llama3.3:70b', 'deepseek-r1:14b'],
+    isLocal: true,
+  },
+  {
+    id: 'lmstudio',
+    label: 'LM Studio',
+    authKind: 'optional_key',
+    defaultBaseUrl: 'http://127.0.0.1:1234/v1',
+    defaultModel: 'default',
+    suggestedModels: ['default'],
+    isLocal: true,
+  },
+  {
+    id: 'custom',
+    label: 'Custom OpenAI-Compatible',
+    authKind: 'api_key',
+    defaultBaseUrl: '',
+    defaultModel: 'gpt-4o-mini',
+    suggestedModels: [],
+  },
+  {
+    id: 'codex',
+    label: 'ChatGPT Plan',
+    authKind: 'oauth',
+    defaultBaseUrl: '',
+    defaultModel: 'gpt-5',
+    suggestedModels: ['gpt-5', 'gpt-5-codex', 'o4-mini'],
+    supportsOAuth: true,
+  },
+  {
+    id: 'grok',
+    label: 'Grok Plan',
+    authKind: 'oauth',
+    defaultBaseUrl: '',
+    defaultModel: 'grok-4',
+    suggestedModels: ['grok-4', 'grok-3'],
+    supportsOAuth: true,
+  },
+];
+
+const VALID_PROVIDER_IDS = new Set<ManagedProviderId>(
+  DEFAULT_MANAGED_PROVIDER_PRESETS.map((p) => p.id),
+);
+const VALID_EFFORT_MODES = new Set<ManagedEffortMode>(['auto_fast', 'low', 'medium', 'high']);
+
+export function isValidManagedProviderId(value: unknown): value is ManagedProviderId {
+  return typeof value === 'string' && VALID_PROVIDER_IDS.has(value as ManagedProviderId);
+}
+
+export function isValidManagedEffortMode(value: unknown): value is ManagedEffortMode {
+  return typeof value === 'string' && VALID_EFFORT_MODES.has(value as ManagedEffortMode);
+}
+
+export function maskSecretKey(rawKey: string): string {
+  const trimmed = rawKey.trim();
+  if (!trimmed) return '';
+  if (trimmed.length <= 8) {
+    return `${trimmed.slice(0, 2)}••••`;
+  }
+  return `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`;
+}
+
+export type ManagedOAuthProviderId = 'codex' | 'grok';
+
+export interface ManagedProviderConfigPatch {
+  provider?: ManagedProviderId;
+  activeProvider?: ManagedProviderId;
+  model?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  effortMode?: ManagedEffortMode;
+  setActive?: boolean;
+}
+
+export interface ManagedProviderTestInput {
+  provider?: ManagedProviderId;
+  activeProvider?: ManagedProviderId;
+  model?: string;
+  baseUrl?: string;
+  apiKey?: string;
+}
+
+export interface ManagedProviderTestResult {
+  ok: boolean;
+  provider: ManagedProviderId;
+  providerId?: ManagedProviderId;
+  model: string;
+  latencyMs: number;
+  models?: string[];
+  message?: string;
+  error?: string;
+}
+
+export type ManagedOAuthStartResult =
+  | {
+      ok: true;
+      flowId: string;
+      provider: ManagedOAuthProviderId;
+      providerId: ManagedOAuthProviderId;
+      mode: 'pkce';
+      url: string;
+      authUrl: string;
+    }
+  | {
+      ok: true;
+      flowId: string;
+      provider: ManagedOAuthProviderId;
+      providerId: ManagedOAuthProviderId;
+      mode: 'device';
+      verificationUrl: string;
+      url: string;
+      authUrl: string;
+      userCode: string;
+      intervalMs: number;
+      expiresAt: number;
+    };
+
+export interface ManagedOAuthCompleteInput {
+  flowId: string;
+  callbackUrl?: string;
+  providerId?: ManagedOAuthProviderId;
+}
+
+export interface ManagedOAuthCompleteResult {
+  ok: true;
+  status: 'authorized' | 'pending';
+  provider: ManagedOAuthProviderId;
+  providerId: ManagedOAuthProviderId;
+  accountLabel?: string | null;
+  config: ManagedProviderPublicConfig;
+}
+
+export interface ManagedPromptImageInput {
+  mimeType: string;
+  data: string;
+}
+
+export interface ManagedSubmitInputOptions {
+  mode?: ManagedInputMode;
+  images?: readonly ManagedPromptImageInput[];
+}
+
+export interface ManagedSubmitInputResult {
+  accepted: true;
+  mode: 'prompt' | 'steer' | 'followup';
+  session: ManagedSessionSummary;
+}
+
+export interface ManagedAnswerInput {
+  requestId: string;
+  action?: 'answered' | 'declined';
+  answers?: Record<string, string | string[]>;
+}
+
+/**
+ * Pluggable execution & persistence backend interface for `ManagedAgentHost`.
+ * `integrator` can supply a durable SQLite + `ManagedFxDriver` implementation directly
+ * via `createManagedAgentHost({ backend })`, while tests or unconfigured startups run
+ * cleanly against the built-in in-memory implementation.
+ */
+export interface ManagedAgentBackend {
+  getPresets(): readonly ManagedProviderPreset[];
+  getPublicConfig(): ManagedProviderPublicConfig;
+  isConfigured(): boolean;
+  updateProviderConfig(patch: ManagedProviderConfigPatch): Promise<ManagedProviderPublicConfig>;
+  testProviderConnection(input: ManagedProviderTestInput): Promise<ManagedProviderTestResult>;
+  startOAuth(
+    providerId: ManagedOAuthProviderId,
+    mode?: 'pkce' | 'device',
+  ): Promise<ManagedOAuthStartResult>;
+  completeOAuth(input: ManagedOAuthCompleteInput): Promise<ManagedOAuthCompleteResult>;
+  logoutOAuth(providerId: ManagedOAuthProviderId): Promise<ManagedProviderPublicConfig>;
+  listSessions(limit?: number): ManagedSessionSummary[];
+  getActiveSession(): ManagedSessionSummary | null;
+  createSession(input?: {
+    title?: string;
+    agentId?: string;
+    provider?: ManagedProviderId;
+    model?: string;
+  }): ManagedSessionDetail;
+  getSession(sessionId: string): ManagedSessionDetail | null;
+  deleteSession(sessionId: string): Promise<boolean>;
+  submitInput(
+    sessionId: string,
+    text: string,
+    options?: ManagedSubmitInputOptions,
+  ): Promise<ManagedSubmitInputResult>;
+  steerSession(sessionId: string, text: string): Promise<ManagedSubmitInputResult>;
+  cancelSession(sessionId: string): Promise<ManagedSessionSummary | null>;
+  answerQuestion(
+    sessionId: string,
+    input: ManagedAnswerInput,
+  ): Promise<{ resolved: boolean; session: ManagedSessionSummary | null }>;
+  listEventsAfter(afterSeq: number, sessionId?: string): ManagedSessionEvent[];
+  subscribeEvents(listener: (event: ManagedSessionEvent) => void): () => void;
+  notifyWaitingHuman?(sessionId: string, waiting: boolean): void;
+  close(): Promise<void> | void;
+}
+
+export interface ManagedAgentBackendFactoryContext {
+  tools: FxAgentHostTool[];
+  baseDataDir?: string;
+  getSpaceDir: () => string | undefined;
+  getLinkedProjectPaths?: () => string[];
+  onTurnStarted: (info: { sessionId: string; sessionTitle: string; turnTitle: string }) => void;
+  onTurnFinished: (info: { sessionId: string; hasRemainingActiveTurns: boolean }) => void;
+}
+
+export interface ManagedTurnExecutorContext {
+  sessionId: string;
+  text: string;
+  images?: readonly ManagedPromptImageInput[];
+  tools: readonly FxAgentHostTool[];
+  signal: AbortSignal;
+  emitTextDelta: (delta: string) => void;
+  emitThoughtDelta: (delta: string) => void;
+  askQuestions: (
+    questions: readonly ManagedQuestionItem[],
+    allowPartialAnswers?: boolean,
+  ) => Promise<{
+    action: 'answered' | 'declined';
+    answers: Record<string, string | string[]>;
+  }>;
+  consumeSteers: () => string[];
+}
+
+export interface DefaultManagedBackendHooks {
+  turnExecutor?: (ctx: ManagedTurnExecutorContext) => Promise<{
+    text?: string;
+    thought?: string;
+    stopReason?: string;
+  } | void>;
+  probeProvider?: (params: {
+    provider: ManagedProviderId;
+    model: string;
+    baseUrl: string;
+    apiKey?: string;
+    oauthConnected: boolean;
+  }) => Promise<{ ok: boolean; message?: string; error?: string }>;
+  oauthDriver?: {
+    start?: (
+      providerId: ManagedOAuthProviderId,
+      mode?: 'pkce' | 'device',
+    ) => Promise<Omit<ManagedOAuthStartResult, 'ok' | 'provider' | 'providerId'>>;
+    complete?: (input: {
+      flowId: string;
+      providerId: ManagedOAuthProviderId;
+      mode: 'pkce' | 'device';
+      callbackUrl?: string;
+    }) => Promise<{ status: 'authorized' | 'pending'; accountLabel?: string | null }>;
+  };
+}
+
+export interface ManagedAgentHostDeps {
+  baseDataDir?: string;
+  workspaceDir?: string;
+  autoYieldOnAgentTask?: boolean;
+  arbiter: InputArbiter;
+  osUsers: OsUserManager;
+  shellRuns: ShellRunRegistry;
+  declaredOutputs: DeclaredOutputsStore;
+  activityLog: ActivityEntry[];
+  vm?: {
+    status: () => Promise<VmStatus>;
+    ensureRunning?: () => Promise<VmStatus>;
+    launchApp?: (app: string, args?: string[]) => Promise<LaunchAppResult>;
+    execShell?: (
+      command: string,
+      options?: {
+        cwd?: string;
+        timeoutMs?: number;
+        signal?: AbortSignal;
+        onChunk?: (stream: 'stdout' | 'stderr', chunk: string) => void;
+      },
+    ) => Promise<ShellExecResult>;
+  };
+  getShadow?: () => ShadowCompositor | undefined;
+  getSessionTracker: () => ActivitySessionTracker | null;
+  getCurrentSpaceState: () => SpaceState;
+  getEffectiveSpaceRoots: () => LinkedHostFolder[];
+  listOutputsWithOwners: (wsRoot: string | undefined) => WorkspaceOutputItem[];
+  recordMcpClient: (clientName: string | undefined) => string;
+  getLastHumanClientId: () => string;
+  setLastHumanClientId: (clientId: string) => void;
+  settleExternalAgentIdle: () => boolean;
+  runMcpTool: (
+    tool: McpToolName,
+    input: Record<string, unknown>,
+    meta?: McpToolCallMeta,
+  ) => Promise<ToolResponse<unknown>>;
+  nextSeq: () => number;
+  makeStateEvent: () => HubServerEvent;
+  broadcastControlEvent: (ev: HubServerEvent) => void;
+  broadcastActivityEvent: (ev: ActivityStreamEvent) => void;
+  backend?:
+    | ManagedAgentBackend
+    | ((ctx: ManagedAgentBackendFactoryContext) => ManagedAgentBackend);
+  defaultBackendHooks?: DefaultManagedBackendHooks;
+}
+
+export interface ManagedAgentHost {
+  readonly tools: readonly FxAgentHostTool[];
+  getStatus(): ManagedAgentStatusResponse;
+  getProviders(): {
+    ok: true;
+    presets: readonly ManagedProviderPreset[];
+    config: ManagedProviderPublicConfig;
+    configured: boolean;
+  };
+  updateProviderConfig(patch: ManagedProviderConfigPatch): Promise<{
+    ok: true;
+    configured: boolean;
+    config: ManagedProviderPublicConfig;
+  }>;
+  testProviderConnection(input: ManagedProviderTestInput): Promise<ManagedProviderTestResult>;
+  startOAuth(
+    providerId: ManagedOAuthProviderId,
+    mode?: 'pkce' | 'device',
+  ): Promise<ManagedOAuthStartResult>;
+  completeOAuth(input: ManagedOAuthCompleteInput): Promise<ManagedOAuthCompleteResult>;
+  logoutOAuth(providerId: ManagedOAuthProviderId): Promise<{
+    ok: true;
+    provider: ManagedOAuthProviderId;
+    providerId: ManagedOAuthProviderId;
+    config: ManagedProviderPublicConfig;
+  }>;
+  listSessions(limit?: number): {
+    ok: true;
+    sessions: ManagedSessionSummary[];
+    activeSessionId: string | null;
+  };
+  createSession(input?: {
+    title?: string;
+    agentId?: string;
+    provider?: ManagedProviderId;
+    model?: string;
+  }): ManagedSessionDetail;
+  getSession(sessionId: string): ManagedSessionDetail | null;
+  deleteSession(sessionId: string): Promise<boolean>;
+  submitInput(
+    sessionId: string,
+    text: string,
+    options?: ManagedSubmitInputOptions,
+  ): Promise<ManagedSubmitInputResult>;
+  steerSession(sessionId: string, text: string): Promise<ManagedSubmitInputResult>;
+  cancelSession(sessionId: string): Promise<ManagedSessionSummary | null>;
+  answerQuestion(
+    sessionId: string,
+    input: ManagedAnswerInput,
+  ): Promise<{ resolved: boolean; session: ManagedSessionSummary | null }>;
+  listEventsAfter(afterSeq: number, sessionId?: string): ManagedSessionEvent[];
+  subscribeEvents(listener: (event: ManagedSessionEvent) => void): () => void;
+  close(): Promise<void>;
+}
+
+const HI0_PRESENT_SCHEMA: McpToolSchemaDescriptor = {
+  name: 'hi0_present',
+  description:
+    'Publish one or more final user-facing deliverables from /workspace (or linked /projects/<name>) into Hi0 Outputs Board, and optionally open/showcase the primary deliverable on the live stage.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      path: {
+        type: 'string',
+        description: 'Primary deliverable path inside /workspace/out/... or /projects/<name>/...',
+      },
+      title: {
+        type: 'string',
+        description: 'Human-readable deliverable title in the user conversation language.',
+      },
+      outputs: {
+        type: 'array',
+        description: 'Optional batch of deliverables [{ path, title }] to publish together.',
+        items: {
+          type: 'object',
+          properties: {
+            path: { type: 'string' },
+            title: { type: 'string' },
+          },
+          required: ['path', 'title'],
+          additionalProperties: false,
+        },
+      },
+      openOnStage: {
+        type: 'boolean',
+        description: 'Open the primary deliverable on the Hi0 desktop stage when true (default false).',
+      },
+    },
+    additionalProperties: false,
+  },
+};
+
+/**
+ * Convert an in-process Hi0 MCP `ToolResponse` (`hi0_screenshot`, `hi0_execute(..., includeScreenshot: true)`, etc.)
+ * into either a plain JSON text string or a multimodal `libfx` `FxToolResult` (`{ type: 'libfx.tool-result', text, images }`)
+ * so the built-in Managed Agent actually sees desktop/window screenshots in its multimodal context.
+ */
+export function convertMcpToolResponseToFxResult(
+  toolName: string,
+  rawResult: ToolResponse<unknown>,
+): string | FxToolResult {
+  const formatted = formatToolCallJsonRpcResult(toolName, rawResult);
+  const textParts: string[] = [];
+  const images: SandboxImageAttachment[] = [];
+
+  for (const block of formatted.content) {
+    if (block.type === 'text' && typeof block.text === 'string') {
+      textParts.push(block.text);
+    } else if (
+      block.type === 'image' &&
+      typeof block.data === 'string' &&
+      block.data.length > 0
+    ) {
+      const mimeType =
+        typeof block.mimeType === 'string' && block.mimeType.trim()
+          ? block.mimeType.trim()
+          : 'image/png';
+      const estimatedRawBytes = Math.floor((block.data.length * 3) / 4);
+      if (estimatedRawBytes <= MAX_IMAGE_FILE_BYTES && images.length < 8) {
+        images.push({
+          type: 'image',
+          mimeType,
+          mediaType: mimeType,
+          data: block.data,
+        });
+      }
+    }
+  }
+
+  const text = textParts.join('\n') || JSON.stringify(rawResult);
+  if (images.length > 0) {
+    return {
+      type: 'libfx.tool-result',
+      text,
+      images,
+      ...(formatted.isError ? { isError: true } : {}),
+    };
+  }
+  if (formatted.isError) {
+    return {
+      type: 'libfx.tool-result',
+      text,
+      images: [],
+      isError: true,
+    };
+  }
+  return text;
+}
+
+function createDefaultInMemoryBackend(
+  factoryCtx: ManagedAgentBackendFactoryContext,
+  hooks?: DefaultManagedBackendHooks,
+): ManagedAgentBackend {
+  const presets = [...DEFAULT_MANAGED_PROVIDER_PRESETS];
+  const presetMap = new Map<ManagedProviderId, ManagedProviderPreset>(
+    presets.map((p) => [p.id, p]),
+  );
+
+  interface StoredProviderSecret {
+    model: string;
+    baseUrl: string;
+    apiKey: string;
+    oauthConnected: boolean;
+    oauthAccountLabel?: string;
+  }
+
+  interface InternalSessionRecord {
+    id: string;
+    agentId: string;
+    title: string;
+    status: ManagedSessionStatus;
+    provider: ManagedProviderId;
+    model: string;
+    lastMessagePreview?: string;
+    pendingQuestion: ManagedQuestionRequest | null;
+    createdAt: number;
+    updatedAt: number;
+    messages: ManagedMessage[];
+  }
+
+  interface ActiveTurnHandle {
+    abortController: AbortController;
+    steers: string[];
+    followups: Array<{ text: string; images?: readonly ManagedPromptImageInput[] }>;
+    pendingQuestionResolver:
+      | ((res: {
+          action: 'answered' | 'declined';
+          answers: Record<string, string | string[]>;
+        }) => void)
+      | null;
+  }
+
+  const providerStore = new Map<ManagedProviderId, StoredProviderSecret>();
+  let activeProvider: ManagedProviderId = 'anthropic';
+  let effortMode: ManagedEffortMode = 'auto_fast';
+  let activeSessionId: string | null = null;
+
+  const sessions = new Map<string, InternalSessionRecord>();
+  const activeTurns = new Map<string, ActiveTurnHandle>();
+  const pendingOAuthFlows = new Map<
+    string,
+    {
+      flowId: string;
+      providerId: ManagedOAuthProviderId;
+      mode: 'pkce' | 'device';
+      createdAt: number;
+    }
+  >();
+
+  const emitter = new EventEmitter();
+  emitter.setMaxListeners(0);
+  const eventLog: ManagedSessionEvent[] = [];
+  let eventSeq = 0;
+
+  function ensureProviderRecord(id: ManagedProviderId): StoredProviderSecret {
+    let rec = providerStore.get(id);
+    if (!rec) {
+      const preset = presetMap.get(id) ?? presets[0]!;
+      rec = {
+        model: preset.defaultModel,
+        baseUrl: preset.defaultBaseUrl,
+        apiKey: '',
+        oauthConnected: false,
+      };
+      providerStore.set(id, rec);
+    }
+    return rec;
+  }
+
+  function isProviderReady(id: ManagedProviderId): boolean {
+    const preset = presetMap.get(id);
+    const rec = providerStore.get(id);
+    if (!preset) return false;
+    if (preset.authKind === 'optional_key') {
+      return Boolean(rec);
+    }
+    if (preset.authKind === 'oauth') {
+      return Boolean(rec?.oauthConnected);
+    }
+    return Boolean(rec?.apiKey && rec.apiKey.trim().length > 0);
+  }
+
+  function getPublicConfig(): ManagedProviderPublicConfig {
+    const cur = ensureProviderRecord(activeProvider);
+    const configuredProviders: ManagedProviderPublicConfig['configuredProviders'] = {};
+    for (const [pid, rec] of providerStore.entries()) {
+      const hasKey = rec.apiKey.trim().length > 0;
+      if (hasKey || rec.oauthConnected || pid === activeProvider) {
+        configuredProviders[pid] = {
+          model: rec.model,
+          baseUrl: rec.baseUrl,
+          hasApiKey: hasKey,
+          ...(hasKey ? { maskedApiKey: maskSecretKey(rec.apiKey) } : {}),
+          oauthConnected: rec.oauthConnected,
+          ...(rec.oauthAccountLabel ? { oauthAccountLabel: rec.oauthAccountLabel } : {}),
+        };
+      }
+    }
+    const activeHasKey = cur.apiKey.trim().length > 0;
+    return {
+      activeProvider,
+      model: cur.model,
+      baseUrl: cur.baseUrl,
+      effortMode,
+      hasApiKey: activeHasKey,
+      ...(activeHasKey ? { maskedApiKey: maskSecretKey(cur.apiKey) } : {}),
+      oauthConnected: cur.oauthConnected,
+      ...(cur.oauthAccountLabel ? { oauthAccountLabel: cur.oauthAccountLabel } : {}),
+      configuredProviders,
+    };
+  }
+
+  function toSummary(rec: InternalSessionRecord): ManagedSessionSummary {
+    return {
+      id: rec.id,
+      agentId: rec.agentId,
+      title: rec.title,
+      status: rec.status,
+      provider: rec.provider,
+      model: rec.model,
+      ...(rec.lastMessagePreview ? { lastMessagePreview: rec.lastMessagePreview } : {}),
+      pendingQuestion: rec.pendingQuestion ? structuredClone(rec.pendingQuestion) : null,
+      createdAt: rec.createdAt,
+      updatedAt: rec.updatedAt,
+    };
+  }
+
+  function toDetail(rec: InternalSessionRecord): ManagedSessionDetail {
+    return {
+      ...toSummary(rec),
+      messages: rec.messages.map((m) => ({
+        ...m,
+        ...(m.toolTraces ? { toolTraces: m.toolTraces.map((t) => ({ ...t })) } : {}),
+      })),
+    };
+  }
+
+  type EventDraft = {
+    [K in ManagedSessionEvent['type']]: Omit<
+      Extract<ManagedSessionEvent, { type: K }>,
+      'seq' | 'timestamp'
+    >;
+  }[ManagedSessionEvent['type']];
+
+  function emitEvent(draft: EventDraft): ManagedSessionEvent {
+    eventSeq += 1;
+    const ev = {
+      ...draft,
+      seq: eventSeq,
+      timestamp: Date.now(),
+    } as ManagedSessionEvent;
+    eventLog.push(ev);
+    if (eventLog.length > MAX_IN_MEMORY_EVENTS) {
+      eventLog.splice(0, eventLog.length - MAX_IN_MEMORY_EVENTS);
+    }
+    emitter.emit('event', ev);
+    return ev;
+  }
+
+  function deriveTitle(rawText: string): string {
+    const oneLine = rawText.replace(/\s+/g, ' ').trim();
+    if (!oneLine) return 'New Session';
+    return oneLine.length <= 56 ? oneLine : `${oneLine.slice(0, 55)}…`;
+  }
+
+  async function runTurnLoop(
+    rec: InternalSessionRecord,
+    initialText: string,
+    initialImages: readonly ManagedPromptImageInput[] | undefined,
+  ): Promise<void> {
+    let nextPrompt: { text: string; images?: readonly ManagedPromptImageInput[] } | undefined = {
+      text: initialText,
+      images: initialImages,
+    };
+
+    while (nextPrompt) {
+      const currentPrompt = nextPrompt;
+      nextPrompt = undefined;
+
+      const handle: ActiveTurnHandle = {
+        abortController: new AbortController(),
+        steers: [],
+        followups: [],
+        pendingQuestionResolver: null,
+      };
+      activeTurns.set(rec.id, handle);
+
+      const curCfg = ensureProviderRecord(activeProvider);
+      rec.provider = activeProvider;
+      rec.model = curCfg.model;
+      rec.status = 'running';
+      rec.updatedAt = Date.now();
+      if (rec.messages.length <= 1 && rec.title === 'New Session' && currentPrompt.text.trim()) {
+        rec.title = deriveTitle(currentPrompt.text);
+      }
+
+      factoryCtx.onTurnStarted({
+        sessionId: rec.id,
+        sessionTitle: rec.title,
+        turnTitle: deriveTitle(currentPrompt.text),
+      });
+
+      const assistantMsgId = `msg_${randomBytes(8).toString('hex')}`;
+      emitEvent({
+        sessionId: rec.id,
+        type: 'session.updated',
+        session: toSummary(rec),
+      });
+      emitEvent({
+        sessionId: rec.id,
+        type: 'turn.started',
+        turnId: assistantMsgId,
+        provider: rec.provider,
+        model: rec.model,
+        mode: 'prompt',
+      });
+
+      let assistantText = '';
+      let assistantThought = '';
+      const toolTraces: ManagedToolTrace[] = [];
+
+      const wrappedTools: FxAgentHostTool[] = factoryCtx.tools.map((tool) => ({
+        ...tool,
+        execute: async (toolInput: unknown, toolCtx: FxToolContext) => {
+          const callId = toolCtx?.executionId || `call_${randomBytes(6).toString('hex')}`;
+          const inputPreview = JSON.stringify(toolInput ?? {}).slice(0, 240);
+          const trace: ManagedToolTrace = {
+            callId,
+            toolName: tool.name,
+            status: 'running',
+            startedAt: Date.now(),
+            inputPreview,
+          };
+          toolTraces.push(trace);
+          emitEvent({
+            sessionId: rec.id,
+            type: 'tool.started',
+            tool: { ...trace },
+            turnId: assistantMsgId,
+          });
+          try {
+            const out = await tool.execute(toolInput, toolCtx);
+            const isErr =
+              Boolean(out && typeof out === 'object' && (out as FxToolResult).isError === true);
+            const preview =
+              typeof out === 'string'
+                ? out.slice(0, 240)
+                : out && typeof out === 'object' && 'text' in out
+                  ? String((out as FxToolResult).text).slice(0, 240)
+                  : JSON.stringify(out).slice(0, 240);
+            trace.status = isErr ? 'failed' : 'completed';
+            trace.endedAt = Date.now();
+            trace.outputPreview = preview;
+            trace.isError = isErr;
+            emitEvent({
+              sessionId: rec.id,
+              type: 'tool.completed',
+              tool: { ...trace },
+              turnId: assistantMsgId,
+            });
+            return out;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            trace.status = 'failed';
+            trace.endedAt = Date.now();
+            trace.outputPreview = msg.slice(0, 240);
+            trace.isError = true;
+            emitEvent({
+              sessionId: rec.id,
+              type: 'tool.completed',
+              tool: { ...trace },
+              turnId: assistantMsgId,
+            });
+            throw err;
+          }
+        },
+      }));
+
+      try {
+        if (!hooks?.turnExecutor && !isProviderReady(activeProvider)) {
+          throw new Error(
+            `Provider "${activeProvider}" is not configured yet. Configure an API key or OAuth sign-in in Settings -> Agent Models.`,
+          );
+        }
+
+        const execOutcome = hooks?.turnExecutor
+          ? await hooks.turnExecutor({
+              sessionId: rec.id,
+              text: currentPrompt.text,
+              images: currentPrompt.images,
+              tools: wrappedTools,
+              signal: handle.abortController.signal,
+              emitTextDelta: (delta) => {
+                if (!delta) return;
+                assistantText += delta;
+                emitEvent({
+                  sessionId: rec.id,
+                  type: 'text.delta',
+                  delta,
+                  messageId: assistantMsgId,
+                });
+              },
+              emitThoughtDelta: (delta) => {
+                if (!delta) return;
+                assistantThought += delta;
+                emitEvent({
+                  sessionId: rec.id,
+                  type: 'thought.delta',
+                  delta,
+                  messageId: assistantMsgId,
+                });
+              },
+              askQuestions: async (questions, allowPartialAnswers) => {
+                const reqObj: ManagedQuestionRequest = {
+                  requestId: `qreq_${randomBytes(8).toString('hex')}`,
+                  sessionId: rec.id,
+                  ...(allowPartialAnswers !== undefined ? { allowPartialAnswers } : {}),
+                  questions: [...questions],
+                  createdAt: Date.now(),
+                };
+                rec.pendingQuestion = reqObj;
+                rec.status = 'waiting_question';
+                rec.updatedAt = Date.now();
+                emitEvent({
+                  sessionId: rec.id,
+                  type: 'question.asked',
+                  question: structuredClone(reqObj),
+                  turnId: assistantMsgId,
+                });
+                emitEvent({
+                  sessionId: rec.id,
+                  type: 'session.updated',
+                  session: toSummary(rec),
+                });
+
+                return await new Promise((resolveQ, rejectQ) => {
+                  const onAbort = () => {
+                    handle.pendingQuestionResolver = null;
+                    rec.pendingQuestion = null;
+                    rejectQ(new Error('Turn cancelled while awaiting user answer'));
+                  };
+                  if (handle.abortController.signal.aborted) {
+                    onAbort();
+                    return;
+                  }
+                  handle.abortController.signal.addEventListener('abort', onAbort, { once: true });
+                  handle.pendingQuestionResolver = (answerPayload) => {
+                    handle.abortController.signal.removeEventListener('abort', onAbort);
+                    handle.pendingQuestionResolver = null;
+                    rec.pendingQuestion = null;
+                    rec.status = 'running';
+                    rec.updatedAt = Date.now();
+                    emitEvent({
+                      sessionId: rec.id,
+                      type: 'question.answered',
+                      requestId: reqObj.requestId,
+                      action: answerPayload.action,
+                      answers: answerPayload.answers,
+                    });
+                    emitEvent({
+                      sessionId: rec.id,
+                      type: 'session.updated',
+                      session: toSummary(rec),
+                    });
+                    resolveQ(answerPayload);
+                  };
+                });
+              },
+              consumeSteers: () => {
+                const drained = [...handle.steers];
+                handle.steers.length = 0;
+                return drained;
+              },
+            })
+          : {
+              text: '',
+              stopReason: 'end_turn',
+            };
+
+        if (handle.abortController.signal.aborted) {
+          rec.pendingQuestion = null;
+          rec.status = 'cancelled';
+          rec.updatedAt = Date.now();
+          emitEvent({
+            sessionId: rec.id,
+            type: 'turn.failed',
+            error: 'Turn cancelled by user.',
+            code: 'CANCELLED',
+            cancelled: true,
+          });
+          emitEvent({
+            sessionId: rec.id,
+            type: 'session.updated',
+            session: toSummary(rec),
+          });
+        } else {
+          if (execOutcome && typeof execOutcome.text === 'string' && !assistantText) {
+            assistantText = execOutcome.text;
+            if (assistantText) {
+              emitEvent({
+                sessionId: rec.id,
+                type: 'text.delta',
+                delta: assistantText,
+                messageId: assistantMsgId,
+              });
+            }
+          }
+          if (execOutcome && typeof execOutcome.thought === 'string' && !assistantThought) {
+            assistantThought = execOutcome.thought;
+          }
+
+          const stopReason =
+            (execOutcome && typeof execOutcome.stopReason === 'string'
+              ? execOutcome.stopReason
+              : undefined) || 'end_turn';
+          const assistantMsg: ManagedMessage = {
+            id: assistantMsgId,
+            sessionId: rec.id,
+            role: 'assistant',
+            text: assistantText,
+            ...(assistantThought ? { thought: assistantThought } : {}),
+            ...(toolTraces.length > 0 ? { toolTraces } : {}),
+            createdAt: Date.now(),
+            stopReason,
+          };
+          rec.messages.push(assistantMsg);
+          rec.lastMessagePreview = assistantText.slice(0, 140) || rec.lastMessagePreview;
+          rec.pendingQuestion = null;
+
+          if (handle.followups.length > 0) {
+            const queued = handle.followups.shift()!;
+            const remainingFollowups = [...handle.followups];
+            emitEvent({
+              sessionId: rec.id,
+              type: 'turn.completed',
+              message: assistantMsg,
+              stopReason,
+            });
+            activeTurns.delete(rec.id);
+            nextPrompt = queued;
+            // Preserve any additional followups on next loop iteration after handle creation
+            if (remainingFollowups.length > 0) {
+              queueMicrotask(() => {
+                const nextHandle = activeTurns.get(rec.id);
+                if (nextHandle) {
+                  nextHandle.followups.push(...remainingFollowups);
+                }
+              });
+            }
+            continue;
+          }
+
+          rec.status = 'idle';
+          rec.updatedAt = Date.now();
+          emitEvent({
+            sessionId: rec.id,
+            type: 'turn.completed',
+            message: assistantMsg,
+            stopReason,
+            status: rec.status,
+          });
+          emitEvent({
+            sessionId: rec.id,
+            type: 'session.updated',
+            session: toSummary(rec),
+          });
+        }
+      } catch (err) {
+        const isAbort = handle.abortController.signal.aborted;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        rec.pendingQuestion = null;
+        rec.status = isAbort ? 'cancelled' : 'error';
+        rec.updatedAt = Date.now();
+        emitEvent({
+          sessionId: rec.id,
+          type: 'turn.failed',
+          error: isAbort ? 'Turn cancelled by user.' : errMsg,
+          code: isAbort ? 'CANCELLED' : 'TURN_ERROR',
+          cancelled: isAbort,
+        });
+        emitEvent({
+          sessionId: rec.id,
+          type: 'session.updated',
+          session: toSummary(rec),
+        });
+      } finally {
+        activeTurns.delete(rec.id);
+        if (!nextPrompt) {
+          factoryCtx.onTurnFinished({
+            sessionId: rec.id,
+            hasRemainingActiveTurns: activeTurns.size > 0,
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    getPresets: () => presets,
+    getPublicConfig,
+    isConfigured: () => Boolean(hooks?.turnExecutor) || isProviderReady(activeProvider),
+    async updateProviderConfig(patch) {
+      const targetProvider = patch.provider ?? patch.activeProvider ?? activeProvider;
+      if (!isValidManagedProviderId(targetProvider)) {
+        throw new Error(`Unsupported managed provider: ${String(targetProvider)}`);
+      }
+      const rec = ensureProviderRecord(targetProvider);
+      if (typeof patch.model === 'string' && patch.model.trim()) {
+        rec.model = patch.model.trim();
+      }
+      if (typeof patch.baseUrl === 'string') {
+        rec.baseUrl = patch.baseUrl.trim();
+      }
+      if (patch.clearApiKey === true) {
+        rec.apiKey = '';
+      } else if (typeof patch.apiKey === 'string' && patch.apiKey.trim()) {
+        rec.apiKey = patch.apiKey.trim();
+      }
+      if (patch.effortMode !== undefined) {
+        if (!isValidManagedEffortMode(patch.effortMode)) {
+          throw new Error(`Invalid effortMode: ${String(patch.effortMode)}`);
+        }
+        effortMode = patch.effortMode;
+      }
+      if (
+        patch.activeProvider !== undefined ||
+        patch.setActive === true ||
+        patch.provider !== undefined
+      ) {
+        if (patch.setActive !== false) {
+          activeProvider = targetProvider;
+        }
+      }
+      return getPublicConfig();
+    },
+    async testProviderConnection(input) {
+      const started = Date.now();
+      const targetProvider = input.provider ?? input.activeProvider ?? activeProvider;
+      if (!isValidManagedProviderId(targetProvider)) {
+        return {
+          ok: false,
+          provider: activeProvider,
+          model: '',
+          latencyMs: Math.max(0, Date.now() - started),
+          error: `Unsupported provider: ${String(targetProvider)}`,
+        };
+      }
+      const saved = ensureProviderRecord(targetProvider);
+      const preset = presetMap.get(targetProvider)!;
+      const model =
+        typeof input.model === 'string' && input.model.trim() ? input.model.trim() : saved.model;
+      const baseUrl =
+        typeof input.baseUrl === 'string' && input.baseUrl.trim()
+          ? input.baseUrl.trim()
+          : saved.baseUrl;
+      const apiKey =
+        typeof input.apiKey === 'string' && input.apiKey.trim()
+          ? input.apiKey.trim()
+          : saved.apiKey;
+
+      if (hooks?.probeProvider) {
+        const probeRes = await hooks.probeProvider({
+          provider: targetProvider,
+          model,
+          baseUrl,
+          apiKey: apiKey || undefined,
+          oauthConnected: saved.oauthConnected,
+        });
+        return {
+          ok: probeRes.ok,
+          provider: targetProvider,
+          model,
+          latencyMs: Math.max(1, Date.now() - started),
+          ...(probeRes.message ? { message: probeRes.message } : {}),
+          ...(probeRes.error ? { error: probeRes.error } : {}),
+        };
+      }
+
+      if (preset.authKind === 'oauth' && !saved.oauthConnected) {
+        return {
+          ok: false,
+          provider: targetProvider,
+          model,
+          latencyMs: Math.max(0, Date.now() - started),
+          error: `Sign in with ${preset.label} OAuth before testing connection.`,
+        };
+      }
+      if (preset.authKind === 'api_key' && !apiKey) {
+        return {
+          ok: false,
+          provider: targetProvider,
+          model,
+          latencyMs: Math.max(0, Date.now() - started),
+          error: `API key is required for ${preset.label}.`,
+        };
+      }
+
+      if (baseUrl) {
+        try {
+          const cleanBase = baseUrl.replace(/\/+$/, '');
+          const probeUrl =
+            targetProvider === 'anthropic' ? `${cleanBase}/models` : `${cleanBase}/models`;
+          const headers: Record<string, string> = {};
+          if (targetProvider === 'anthropic' && apiKey) {
+            headers['x-api-key'] = apiKey;
+            headers['anthropic-version'] = '2023-06-01';
+          } else if (apiKey) {
+            headers.authorization = `Bearer ${apiKey}`;
+          }
+          const resp = await fetch(probeUrl, {
+            method: 'GET',
+            headers,
+            signal: AbortSignal.timeout(8_000),
+          });
+          const latencyMs = Math.max(1, Date.now() - started);
+          if (!resp.ok) {
+            return {
+              ok: false,
+              provider: targetProvider,
+              model,
+              latencyMs,
+              error: `Provider returned HTTP ${resp.status}.`,
+            };
+          }
+          return {
+            ok: true,
+            provider: targetProvider,
+            model,
+            latencyMs,
+            message: 'Connection verified.',
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            provider: targetProvider,
+            model,
+            latencyMs: Math.max(1, Date.now() - started),
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+
+      return {
+        ok: true,
+        provider: targetProvider,
+        model,
+        latencyMs: Math.max(1, Date.now() - started),
+        message: 'Credentials present.',
+      };
+    },
+    async startOAuth(providerId, mode) {
+      if (providerId !== 'codex' && providerId !== 'grok') {
+        throw new Error(`Provider "${String(providerId)}" does not use OAuth sign-in.`);
+      }
+      if (hooks?.oauthDriver?.start) {
+        const custom = await hooks.oauthDriver.start(providerId, mode);
+        pendingOAuthFlows.set(custom.flowId, {
+          flowId: custom.flowId,
+          providerId,
+          mode: custom.mode,
+          createdAt: Date.now(),
+        });
+        return {
+          ok: true,
+          provider: providerId,
+          providerId,
+          ...custom,
+        } as ManagedOAuthStartResult;
+      }
+
+      const flowId = `oauth_${randomBytes(10).toString('hex')}`;
+      const effectiveMode: 'pkce' | 'device' =
+        mode ?? (providerId === 'grok' ? 'device' : 'pkce');
+      pendingOAuthFlows.set(flowId, {
+        flowId,
+        providerId,
+        mode: effectiveMode,
+        createdAt: Date.now(),
+      });
+
+      if (effectiveMode === 'device') {
+        const verificationUrl =
+          providerId === 'grok' ? 'https://accounts.x.ai/device' : 'https://auth.openai.com/device';
+        return {
+          ok: true,
+          flowId,
+          provider: providerId,
+          providerId,
+          mode: 'device',
+          verificationUrl,
+          url: verificationUrl,
+          authUrl: verificationUrl,
+          userCode: 'HI0-DEVICE',
+          intervalMs: 5_000,
+          expiresAt: Date.now() + 10 * 60_000,
+        };
+      }
+
+      const url =
+        providerId === 'codex'
+          ? `https://auth.openai.com/oauth/authorize?state=${flowId}`
+          : `https://accounts.x.ai/oauth/authorize?state=${flowId}`;
+      return {
+        ok: true,
+        flowId,
+        provider: providerId,
+        providerId,
+        mode: 'pkce',
+        url,
+        authUrl: url,
+      };
+    },
+    async completeOAuth(input) {
+      const flow = pendingOAuthFlows.get(input.flowId);
+      if (!flow) {
+        throw new Error('OAuth sign-in flow expired or not found. Start sign-in again.');
+      }
+      if (flow.mode === 'pkce' && (!input.callbackUrl || !input.callbackUrl.trim())) {
+        throw new Error('callbackUrl is required to complete PKCE OAuth sign-in.');
+      }
+
+      let status: 'authorized' | 'pending' = 'authorized';
+      let accountLabel: string | null = `${flow.providerId}-plan`;
+      if (hooks?.oauthDriver?.complete) {
+        const res = await hooks.oauthDriver.complete({
+          flowId: flow.flowId,
+          providerId: flow.providerId,
+          mode: flow.mode,
+          callbackUrl: input.callbackUrl,
+        });
+        status = res.status;
+        accountLabel = res.accountLabel ?? null;
+      }
+
+      if (status === 'authorized') {
+        const rec = ensureProviderRecord(flow.providerId);
+        rec.oauthConnected = true;
+        rec.oauthAccountLabel = accountLabel ?? undefined;
+        activeProvider = flow.providerId;
+        pendingOAuthFlows.delete(flow.flowId);
+      }
+
+      return {
+        ok: true,
+        status,
+        provider: flow.providerId,
+        providerId: flow.providerId,
+        accountLabel,
+        config: getPublicConfig(),
+      };
+    },
+    async logoutOAuth(providerId) {
+      if (providerId !== 'codex' && providerId !== 'grok') {
+        throw new Error(`Provider "${String(providerId)}" is not an OAuth provider.`);
+      }
+      const rec = ensureProviderRecord(providerId);
+      rec.oauthConnected = false;
+      delete rec.oauthAccountLabel;
+      return getPublicConfig();
+    },
+    listSessions(limit = 50) {
+      const ordered = Array.from(sessions.values())
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, Math.max(1, Math.min(200, limit)));
+      return ordered.map(toSummary);
+    },
+    getActiveSession() {
+      if (activeSessionId) {
+        const cur = sessions.get(activeSessionId);
+        if (cur) return toSummary(cur);
+      }
+      const latest = Array.from(sessions.values()).sort((a, b) => b.updatedAt - a.updatedAt)[0];
+      return latest ? toSummary(latest) : null;
+    },
+    createSession(input) {
+      const provider =
+        input?.provider && isValidManagedProviderId(input.provider)
+          ? input.provider
+          : activeProvider;
+      const curCfg = ensureProviderRecord(provider);
+      const now = Date.now();
+      // Always mint wrun_<hex> session IDs compatible with libfx/durable-world
+      const id = `wrun_${randomBytes(12).toString('hex')}`;
+      const rec: InternalSessionRecord = {
+        id,
+        agentId: input?.agentId?.trim() || DEFAULT_AGENT_ID,
+        title: input?.title?.trim() || 'New Session',
+        status: 'idle',
+        provider,
+        model: input?.model?.trim() || curCfg.model,
+        pendingQuestion: null,
+        createdAt: now,
+        updatedAt: now,
+        messages: [],
+      };
+      sessions.set(id, rec);
+      activeSessionId = id;
+      emitEvent({
+        sessionId: id,
+        type: 'session.updated',
+        session: toSummary(rec),
+      });
+      return toDetail(rec);
+    },
+    getSession(sessionId) {
+      const rec = sessions.get(sessionId);
+      return rec ? toDetail(rec) : null;
+    },
+    async deleteSession(sessionId) {
+      const rec = sessions.get(sessionId);
+      if (!rec) return false;
+      const running = activeTurns.get(sessionId);
+      if (running) {
+        running.abortController.abort(new Error('Session deleted'));
+        activeTurns.delete(sessionId);
+      }
+      sessions.delete(sessionId);
+      if (activeSessionId === sessionId) {
+        const nextLatest = Array.from(sessions.values()).sort(
+          (a, b) => b.updatedAt - a.updatedAt,
+        )[0];
+        activeSessionId = nextLatest?.id ?? null;
+      }
+      return true;
+    },
+    async submitInput(sessionId, text, options) {
+      const rec = sessions.get(sessionId);
+      if (!rec) {
+        const err = new Error(`Session not found: ${sessionId}`) as Error & { statusCode?: number };
+        err.statusCode = 404;
+        throw err;
+      }
+      activeSessionId = sessionId;
+      const requestedMode: ManagedInputMode = options?.mode ?? 'auto';
+      const runningTurn = activeTurns.get(sessionId);
+
+      if (runningTurn) {
+        if (requestedMode === 'followup') {
+          const userMsg: ManagedMessage = {
+            id: `msg_${randomBytes(8).toString('hex')}`,
+            sessionId,
+            role: 'user',
+            text,
+            mode: 'followup',
+            createdAt: Date.now(),
+          };
+          rec.messages.push(userMsg);
+          rec.lastMessagePreview = text.slice(0, 140);
+          rec.updatedAt = Date.now();
+          runningTurn.followups.push({ text, images: options?.images });
+          emitEvent({
+            sessionId,
+            type: 'session.updated',
+            session: toSummary(rec),
+          });
+          return {
+            accepted: true,
+            mode: 'followup',
+            session: toSummary(rec),
+          };
+        }
+
+        if (requestedMode === 'prompt') {
+          const err = new Error(
+            'A turn is already running on this session; use mode="steer" or mode="followup".',
+          ) as Error & { statusCode?: number };
+          err.statusCode = 409;
+          throw err;
+        }
+
+        // 'auto' or 'steer' while a turn is running -> inject live steer
+        const steerMsg: ManagedMessage = {
+          id: `msg_${randomBytes(8).toString('hex')}`,
+          sessionId,
+          role: 'user',
+          text,
+          mode: 'steer',
+          createdAt: Date.now(),
+        };
+        rec.messages.push(steerMsg);
+        rec.lastMessagePreview = text.slice(0, 140);
+        rec.updatedAt = Date.now();
+        runningTurn.steers.push(text);
+        emitEvent({
+          sessionId,
+          type: 'steer.accepted',
+          text,
+          messageId: steerMsg.id,
+        });
+        return {
+          accepted: true,
+          mode: 'steer',
+          session: toSummary(rec),
+        };
+      }
+
+      // No turn running -> start prompt turn
+      const userMsg: ManagedMessage = {
+        id: `msg_${randomBytes(8).toString('hex')}`,
+        sessionId,
+        role: 'user',
+        text,
+        mode: 'prompt',
+        createdAt: Date.now(),
+      };
+      rec.messages.push(userMsg);
+      rec.lastMessagePreview = text.slice(0, 140);
+      rec.status = 'running';
+      rec.updatedAt = Date.now();
+      if (rec.messages.length === 1 && rec.title === 'New Session' && text.trim()) {
+        rec.title = deriveTitle(text);
+      }
+
+      void runTurnLoop(rec, text, options?.images);
+      return {
+        accepted: true,
+        mode: 'prompt',
+        session: toSummary(rec),
+      };
+    },
+    async steerSession(sessionId, text) {
+      return await this.submitInput(sessionId, text, { mode: 'steer' });
+    },
+    async cancelSession(sessionId) {
+      const rec = sessions.get(sessionId);
+      if (!rec) return null;
+      const running = activeTurns.get(sessionId);
+      if (running) {
+        running.followups.length = 0;
+        running.abortController.abort(new Error('Cancelled by user'));
+      } else if (rec.status === 'running' || rec.status === 'waiting_question') {
+        rec.pendingQuestion = null;
+        rec.status = 'cancelled';
+        rec.updatedAt = Date.now();
+        emitEvent({
+          sessionId,
+          type: 'session.updated',
+          session: toSummary(rec),
+        });
+      }
+      return toSummary(rec);
+    },
+    async answerQuestion(sessionId, input) {
+      const rec = sessions.get(sessionId);
+      if (!rec) {
+        return { resolved: false, session: null };
+      }
+      const running = activeTurns.get(sessionId);
+      if (
+        !rec.pendingQuestion ||
+        rec.pendingQuestion.requestId !== input.requestId ||
+        !running?.pendingQuestionResolver
+      ) {
+        return { resolved: false, session: toSummary(rec) };
+      }
+      const action = input.action === 'declined' ? 'declined' : 'answered';
+      running.pendingQuestionResolver({
+        action,
+        answers: input.answers ?? {},
+      });
+      return { resolved: true, session: toSummary(rec) };
+    },
+    listEventsAfter(afterSeq, sessionId) {
+      return eventLog.filter(
+        (ev) => ev.seq > afterSeq && (sessionId === undefined || ev.sessionId === sessionId),
+      );
+    },
+    subscribeEvents(listener) {
+      emitter.on('event', listener);
+      return () => {
+        emitter.off('event', listener);
+      };
+    },
+    notifyWaitingHuman(sessionId, waiting) {
+      const rec = sessions.get(sessionId);
+      if (!rec) return;
+      const nextStatus: ManagedSessionStatus = waiting
+        ? 'waiting_human'
+        : activeTurns.has(sessionId)
+          ? 'running'
+          : 'idle';
+      if (rec.status !== nextStatus) {
+        rec.status = nextStatus;
+        rec.updatedAt = Date.now();
+        emitEvent({
+          sessionId,
+          type: 'session.updated',
+          session: toSummary(rec),
+        });
+      }
+    },
+    async close() {
+      for (const [, handle] of activeTurns.entries()) {
+        handle.followups.length = 0;
+        handle.abortController.abort(new Error('ManagedAgentHost closing'));
+      }
+      activeTurns.clear();
+      emitter.removeAllListeners();
+    },
+  };
+}
+
+/**
+ * Built-In Managed Agent Host inside `wland-hub`:
+ * - Assembles the 6 Sandboxed `fx` Kernel Coding Primitives + 5 Hi0 Whole-Computer Tools (11 tools).
+ * - Coordinates `AGENT_CONTROL` acquisition/yield with `InputArbiter` & `ControlCoordinator`.
+ * - Streams live execution milestones to `ActivitySessionTracker`, `ShellRunRegistry`, and `DeclaredOutputsStore`
+ *   so Dynamic Island, `StageLiveStreamStrip`, and Outputs Board light up seamlessly.
+ */
+export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgentHost {
+  let kernelActionSeq = 0;
+  const inflightKernelEntries = new Map<
+    string,
+    {
+      entry: ActivityEntry;
+      wsBefore: ReturnType<typeof snapshotWorkspaceTree> | null;
+      shellRunId: string | null;
+    }
+  >();
+
+  function resolveBuiltinUser() {
+    const admin = deps.osUsers.get('admin');
+    return {
+      userId: admin?.id ?? 'admin',
+      displayName: admin?.displayName ?? 'Hi0 Agent',
+      color: admin?.color ?? '#2563eb',
+    };
+  }
+
+  function recordKernelToolActivity(ev: SandboxToolActivityEvent): void {
+    const user = resolveBuiltinUser();
+    const client = deps.recordMcpClient(BUILTIN_CLIENT_NAME);
+    const tracker = deps.getSessionTracker();
+    const wsRoot = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
+    const mappedTool: McpToolName = ev.toolName === 'shell' ? 'shell_exec' : 'workspace_files';
+    const isMutatingKernelTool =
+      ev.toolName === 'edit_file' || ev.toolName === 'write_file' || ev.toolName === 'shell';
+    const tier = ev.toolName === 'shell' ? 'T2' : isMutatingKernelTool ? 'T1' : 'T0';
+    const rawSummary = ev.summary || ev.toolName;
+    const safeSummary = redactSecretText(rawSummary);
+    const key = `${ev.sessionId}:${ev.callId}`;
+
+    if (ev.phase === 'blocked') {
+      kernelActionSeq += 1;
+      const actionId = `mact_${kernelActionSeq}`;
+      const now = Date.now();
+      const entry: ActivityEntry = {
+        actionId,
+        client,
+        userId: user.userId,
+        userDisplayName: user.displayName,
+        userColor: user.color,
+        sessionId: ev.sessionId,
+        tier,
+        tool: mappedTool,
+        summary: safeSummary,
+        status: 'blocked',
+        startedAt: now - (ev.elapsedMs ?? 0),
+        finishedAt: now,
+        elapsedMs: ev.elapsedMs ?? 0,
+        errorCode: ev.errorCode ?? 'HUMAN_IN_CONTROL',
+        ...(ev.outputPreview ? { errorMessage: redactSecretText(ev.outputPreview) } : {}),
+        outputTail: '',
+      };
+      deps.activityLog.unshift(entry);
+      if (deps.activityLog.length > MAX_ACTIVITY_ENTRIES) {
+        deps.activityLog.length = MAX_ACTIVITY_ENTRIES;
+      }
+      deps.broadcastActivityEvent({
+        type: 'activity.blocked',
+        actionId,
+        client,
+        userId: user.userId,
+        userDisplayName: user.displayName,
+        userColor: user.color,
+        tool: mappedTool,
+        summary: safeSummary,
+        errorCode: ev.errorCode ?? 'HUMAN_IN_CONTROL',
+        at: now,
+      });
+      deps.broadcastActivityEvent({ type: 'activity.done', entry: { ...entry } });
+      return;
+    }
+
+    if (ev.phase === 'start') {
+      kernelActionSeq += 1;
+      const actionId = `mact_${kernelActionSeq}`;
+      const now = Date.now();
+      const livePreview = tracker?.peekLiveMeta({
+        sessionId: ev.sessionId,
+        client,
+        userId: user.userId,
+        userDisplayName: user.displayName,
+        userColor: user.color,
+        title: safeSummary,
+      });
+
+      const commandText =
+        ev.toolName === 'shell' && typeof ev.input?.command === 'string'
+          ? redactSecretText(ev.input.command)
+          : undefined;
+      const cwdText =
+        ev.toolName === 'shell' && typeof ev.input?.cwd === 'string' && ev.input.cwd.trim()
+          ? ev.input.cwd.trim()
+          : '/workspace';
+
+      const entry: ActivityEntry = {
+        actionId,
+        client,
+        userId: user.userId,
+        userDisplayName: user.displayName,
+        userColor: user.color,
+        sessionId: livePreview?.sessionId ?? ev.sessionId,
+        ...(livePreview?.traceId ? { traceId: livePreview.traceId } : {}),
+        ...(livePreview?.traceTitle ? { traceTitle: livePreview.traceTitle } : {}),
+        ...(livePreview?.turnId ? { turnId: livePreview.turnId } : {}),
+        ...(livePreview?.turnTitle ? { turnTitle: livePreview.turnTitle } : {}),
+        ...(livePreview?.traceSource ? { traceSource: livePreview.traceSource } : {}),
+        ...(livePreview?.phaseId ? { phaseId: livePreview.phaseId } : {}),
+        ...(livePreview?.phaseKind ? { phaseKind: livePreview.phaseKind } : {}),
+        ...(livePreview?.phaseTitle ? { phaseTitle: livePreview.phaseTitle } : {}),
+        tier,
+        tool: mappedTool,
+        summary: safeSummary,
+        ...(commandText ? { command: commandText, cwd: cwdText } : {}),
+        ...(ev.input ? { inputPreview: redactSecretText(JSON.stringify(ev.input).slice(0, 240)) } : {}),
+        status: 'running',
+        startedAt: now,
+        outputTail: '',
+      };
+      deps.activityLog.unshift(entry);
+      if (deps.activityLog.length > MAX_ACTIVITY_ENTRIES) {
+        deps.activityLog.length = MAX_ACTIVITY_ENTRIES;
+      }
+
+      const wsBefore = isMutatingKernelTool ? snapshotWorkspaceTree(wsRoot) : null;
+      const shellRunId = ev.toolName === 'shell' && commandText ? actionId : null;
+      if (shellRunId && commandText) {
+        deps.shellRuns.startRun(
+          {
+            runId: shellRunId,
+            actionId,
+            client,
+            userId: user.userId,
+            userDisplayName: user.displayName,
+            userColor: user.color,
+            command: commandText,
+            cwd: cwdText,
+            background: false,
+          },
+          null,
+        );
+      }
+
+      inflightKernelEntries.set(key, { entry, wsBefore, shellRunId });
+      deps.broadcastControlEvent({
+        type: 'action.intent',
+        seq: deps.nextSeq(),
+        epoch: deps.arbiter.getSnapshot().epoch,
+        actionId,
+        tier,
+        tool: mappedTool,
+        summary: safeSummary,
+      });
+      deps.broadcastActivityEvent({
+        type: 'activity.start',
+        entry: { ...entry },
+        ...(livePreview?.liveHierarchy ? { liveHierarchy: livePreview.liveHierarchy } : {}),
+      });
+      return;
+    }
+
+    if (ev.phase === 'chunk') {
+      const inflight = inflightKernelEntries.get(key);
+      if (!inflight || !ev.chunk) return;
+      const stream = ev.stream ?? 'stdout';
+      const safeChunk = redactSecretText(ev.chunk);
+      inflight.entry.outputTail = (inflight.entry.outputTail + safeChunk).slice(
+        -MAX_OUTPUT_TAIL_CHARS,
+      );
+      if (inflight.shellRunId) {
+        deps.shellRuns.appendChunk(inflight.shellRunId, stream, safeChunk);
+      }
+      deps.broadcastActivityEvent({
+        type: 'activity.chunk',
+        actionId: inflight.entry.actionId,
+        stream,
+        chunk: safeChunk,
+      });
+      return;
+    }
+
+    if (ev.phase === 'done') {
+      const inflight = inflightKernelEntries.get(key);
+      if (!inflight) return;
+      inflightKernelEntries.delete(key);
+
+      const finishedAt = Date.now();
+      const elapsedMs = ev.elapsedMs ?? Math.max(0, finishedAt - inflight.entry.startedAt);
+      const ok = ev.ok !== false && !ev.isError;
+      inflight.entry.status = ok ? 'ok' : 'error';
+      inflight.entry.finishedAt = finishedAt;
+      inflight.entry.elapsedMs = elapsedMs;
+      if (ev.outputPreview) {
+        const cleanPreview = redactSecretText(ev.outputPreview);
+        inflight.entry.resultPreview = cleanPreview;
+        if (!inflight.entry.outputTail) {
+          inflight.entry.outputTail = cleanPreview;
+        }
+        if (!ok) {
+          inflight.entry.errorCode = ev.errorCode ?? 'EXEC_FAILED';
+          inflight.entry.errorMessage = cleanPreview;
+        }
+      }
+
+      if (inflight.wsBefore) {
+        const wsAfter = snapshotWorkspaceTree(wsRoot);
+        const diff = diffWorkspaceTree(inflight.wsBefore, wsAfter);
+        if (diff.length > 0) {
+          inflight.entry.workspaceDiff = diff;
+        }
+      }
+
+      if (inflight.shellRunId) {
+        deps.shellRuns.finishRun(inflight.shellRunId, {
+          status: ok ? 'completed' : 'failed',
+          exitCode: ok ? 0 : 1,
+        });
+      }
+
+      const completedMeta = tracker?.recordCompletedActivity(inflight.entry, {
+        sessionId: ev.sessionId,
+        input: ev.input,
+      });
+      if (completedMeta) {
+        inflight.entry.phaseId = completedMeta.phaseId;
+        inflight.entry.phaseKind = completedMeta.phaseKind;
+        inflight.entry.phaseTitle = completedMeta.phaseTitle;
+        inflight.entry.phaseStepCount = completedMeta.phaseStepCount;
+        inflight.entry.phaseElapsedMs = completedMeta.phaseElapsedMs;
+      }
+
+      deps.broadcastControlEvent({
+        type: 'action.result',
+        seq: deps.nextSeq(),
+        epoch: deps.arbiter.getSnapshot().epoch,
+        actionId: inflight.entry.actionId,
+        ok,
+        elapsedMs,
+        disposition: {
+          delivery: ok ? 'confirmed' : 'not_delivered',
+          retry: 'safe',
+        },
+        ...(inflight.entry.errorCode ? { errorCode: inflight.entry.errorCode } : {}),
+        ...(inflight.entry.workspaceDiff ? { workspaceDiff: inflight.entry.workspaceDiff } : {}),
+      });
+      deps.broadcastActivityEvent({
+        type: 'activity.done',
+        entry: { ...inflight.entry },
+        recentOutputs: deps.listOutputsWithOwners(wsRoot),
+        ...(completedMeta?.liveHierarchy ? { liveHierarchy: completedMeta.liveHierarchy } : {}),
+      });
+    }
+  }
+
+  function checkSandboxControlGate() {
+    const snap = deps.arbiter.getSnapshot();
+    if (snap.state === 'AGENT_CONTROL') {
+      return { allowed: true as const, controlState: 'AGENT_CONTROL' as const };
+    }
+    return {
+      allowed: false as const,
+      controlState: snap.state,
+      code: 'HUMAN_IN_CONTROL' as const,
+      message: `Tool execution blocked because Hi0 is in "${snap.state}" (HUMAN_IN_CONTROL). Hand control back to Agent in Hi0 before running tools.`,
+    };
+  }
+
+  const sandboxBackend: SandboxExecutionBackend = {
+    checkControlGate: checkSandboxControlGate,
+    getWorkspaceRoot: () => deps.getCurrentSpaceState().spaceDir || deps.workspaceDir,
+    getLinkedRoots: () =>
+      deps.getEffectiveSpaceRoots().map((folder) => ({
+        mountName: folder.mountName,
+        hostPath: folder.hostPath,
+        readOnly: Boolean(folder.readOnly),
+      })),
+    isContainerAvailable: async () => {
+      if (!deps.vm?.execShell) return false;
+      const st = await deps.vm.status().catch(() => null);
+      if (st?.vmRunning) return true;
+      if (deps.vm.ensureRunning) {
+        const started = await deps.vm.ensureRunning().catch(() => null);
+        return Boolean(started?.vmRunning);
+      }
+      return false;
+    },
+    execInContainer: async (command, opts) => {
+      if (!deps.vm?.execShell) {
+        throw new Error('Hi0 container runtime is not configured');
+      }
+      const res = await deps.vm.execShell(command, {
+        cwd: opts.cwd,
+        timeoutMs: opts.timeoutMs,
+        signal: opts.signal,
+        onChunk: opts.onChunk,
+      });
+      return {
+        exitCode: res.exitCode,
+        stdout: res.stdout,
+        stderr: res.stderr,
+      };
+    },
+    onActivity: recordKernelToolActivity,
+  };
+
+  const sandboxKernelTools = createSandboxKernelTools(sandboxBackend);
+
+  // Build the 5 Hi0 Whole-Computer Tools bridged in-process as FxAgentHostTool[]
+  let backendRef: ManagedAgentBackend | null = null;
+  const codeModeByName = new Map(CODE_MODE_MCP_TOOL_DEFINITIONS.map((d) => [d.name, d]));
+  const makeWholeComputerTool = (
+    name: 'hi0_search' | 'hi0_execute' | 'hi0_screenshot' | 'human_takeover',
+    flags: { idempotent: boolean; writes: boolean },
+  ): FxAgentHostTool<Record<string, unknown>> => {
+    const def = codeModeByName.get(name)!;
+    return {
+      name,
+      description: def.description,
+      inputSchema: def.inputSchema,
+      idempotent: flags.idempotent,
+      writes: flags.writes,
+      execute: async (rawInput, context) => {
+        const input =
+          rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) ? rawInput : {};
+        if (name !== 'human_takeover') {
+          const gate = checkSandboxControlGate();
+          if (!gate.allowed) {
+            return {
+              type: 'libfx.tool-result',
+              text: `[HUMAN_IN_CONTROL] ${gate.message}`,
+              images: [],
+              isError: true,
+            };
+          }
+        } else {
+          backendRef?.notifyWaitingHuman?.(context.sessionId, true);
+        }
+
+        try {
+          const rawRes = await deps.runMcpTool(name, input, {
+            client: BUILTIN_CLIENT_NAME,
+            sessionId: context.sessionId,
+            trustedInternalAdmin: true,
+            signal: context.signal,
+          });
+          return convertMcpToolResponseToFxResult(name, rawRes);
+        } finally {
+          if (name === 'human_takeover') {
+            backendRef?.notifyWaitingHuman?.(context.sessionId, false);
+          }
+        }
+      },
+    };
+  };
+
+  const hi0PresentTool: FxAgentHostTool<Record<string, unknown>> = {
+    name: 'hi0_present',
+    description: HI0_PRESENT_SCHEMA.description,
+    inputSchema: HI0_PRESENT_SCHEMA.inputSchema,
+    idempotent: false,
+    writes: true,
+    execute: async (rawInput, context) => {
+      const gate = checkSandboxControlGate();
+      if (!gate.allowed) {
+        return {
+          type: 'libfx.tool-result',
+          text: `[HUMAN_IN_CONTROL] ${gate.message}`,
+          images: [],
+          isError: true,
+        };
+      }
+
+      const input =
+        rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) ? rawInput : {};
+      const items: Array<{ path: string; title: string }> = [];
+      if (typeof input.path === 'string' && input.path.trim()) {
+        items.push({
+          path: input.path.trim(),
+          title: typeof input.title === 'string' ? input.title.trim() : '',
+        });
+      }
+      if (Array.isArray(input.outputs)) {
+        for (const entry of input.outputs) {
+          if (!entry || typeof entry !== 'object') continue;
+          const obj = entry as Record<string, unknown>;
+          if (typeof obj.path === 'string' && obj.path.trim()) {
+            items.push({
+              path: obj.path.trim(),
+              title: typeof obj.title === 'string' ? obj.title.trim() : '',
+            });
+          }
+        }
+      }
+
+      if (items.length === 0) {
+        return {
+          type: 'libfx.tool-result',
+          text: '[INVALID_INPUT] hi0_present requires `{ path, title }` or non-empty `outputs: [{ path, title }]`.',
+          images: [],
+          isError: true,
+        };
+      }
+
+      const wsRoot = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
+      const extraRoots = deps.getEffectiveSpaceRoots();
+      const user = resolveBuiltinUser();
+      const client = deps.recordMcpClient(BUILTIN_CLIENT_NAME);
+      const tracker = deps.getSessionTracker();
+
+      for (const item of items) {
+        if (wsRoot) {
+          try {
+            const rel = item.path.replace(/^\/workspace\/?/, '').replace(/^\/+/, '');
+            const abs = resolveSafeSpacePath(wsRoot, rel, extraRoots);
+            if (!existsSync(abs) || statSync(abs).isDirectory()) {
+              return {
+                type: 'libfx.tool-result',
+                text: `[NOT_FOUND] Deliverable file does not exist or is a directory: ${item.path}`,
+                images: [],
+                isError: true,
+              };
+            }
+          } catch (err) {
+            return {
+              type: 'libfx.tool-result',
+              text: `[ACTION_BLOCKED] ${(err as Error).message}`,
+              images: [],
+              isError: true,
+            };
+          }
+        }
+      }
+
+      const declared = deps.declaredOutputs.declareOutputs(items, {
+        owner: {
+          userId: user.userId,
+          displayName: user.displayName,
+          color: user.color,
+        },
+        sessionId: context.sessionId,
+        wsRoot,
+        extraRoots,
+      });
+
+      if (declared.length === 0) {
+        return {
+          type: 'libfx.tool-result',
+          text: '[ACTION_BLOCKED] Deliverable paths were rejected by workspace path validation.',
+          images: [],
+          isError: true,
+        };
+      }
+
+      let openedOnStage = false;
+      if (input.openOnStage === true && deps.vm?.launchApp && declared[0]) {
+        try {
+          const openTarget = resolveWorkspaceOpenTarget(declared[0].path, false);
+          const launchRes = await deps.vm.launchApp(openTarget.app, openTarget.args);
+          openedOnStage = Boolean(launchRes.ok);
+        } catch {
+          openedOnStage = false;
+        }
+      }
+
+      kernelActionSeq += 1;
+      const now = Date.now();
+      const summary = `Present deliverable: ${declared.map((d) => d.title).join(', ')}`;
+      const actEntry: ActivityEntry = {
+        actionId: `mact_${kernelActionSeq}`,
+        client,
+        userId: user.userId,
+        userDisplayName: user.displayName,
+        userColor: user.color,
+        sessionId: context.sessionId,
+        tier: 'T1',
+        tool: 'workspace_files',
+        summary,
+        deliveredOutputs: declared.map((d) => ({ path: d.path, title: d.title })),
+        status: 'ok',
+        startedAt: now,
+        finishedAt: now,
+        elapsedMs: 0,
+        outputTail: summary,
+      };
+      deps.activityLog.unshift(actEntry);
+      if (deps.activityLog.length > MAX_ACTIVITY_ENTRIES) {
+        deps.activityLog.length = MAX_ACTIVITY_ENTRIES;
+      }
+      const completedMeta = tracker?.recordCompletedActivity(actEntry, {
+        sessionId: context.sessionId,
+        input,
+      });
+      deps.broadcastActivityEvent({
+        type: 'activity.done',
+        entry: { ...actEntry },
+        recentOutputs: deps.listOutputsWithOwners(wsRoot),
+        ...(completedMeta?.liveHierarchy ? { liveHierarchy: completedMeta.liveHierarchy } : {}),
+      });
+
+      return JSON.stringify({
+        ok: true,
+        presented: declared.map((d) => ({ path: d.path, title: d.title })),
+        openedOnStage,
+      });
+    },
+  };
+
+  const hybridTools: FxAgentHostTool[] = [
+    ...sandboxKernelTools,
+    makeWholeComputerTool('hi0_search', { idempotent: true, writes: false }),
+    makeWholeComputerTool('hi0_execute', { idempotent: false, writes: true }),
+    makeWholeComputerTool('hi0_screenshot', { idempotent: true, writes: false }),
+    makeWholeComputerTool('human_takeover', { idempotent: false, writes: true }),
+    hi0PresentTool,
+  ];
+
+  /**
+   * When the human starts a Managed Agent prompt from an unlocked desktop (`!snap.locked`),
+   * seamlessly enter `AGENT_CONTROL`. Never overrides an explicit human lock or `PAUSED` state!
+   */
+  function acquireAgentControlIfUnlocked(): void {
+    const snap = deps.arbiter.getSnapshot();
+    if (snap.state === 'HUMAN_TAKEOVER' && !snap.locked) {
+      if (snap.controllerClientId) {
+        deps.setLastHumanClientId(snap.controllerClientId);
+      }
+      deps.arbiter.handback(snap.controllerClientId ?? deps.getLastHumanClientId(), {
+        clearClipboard: false,
+        preserveEpochIfIdle: true,
+      });
+      deps.broadcastControlEvent(deps.makeStateEvent());
+      const shadow = deps.getShadow?.();
+      if (shadow) {
+        void shadow.ensureConnected().catch(() => null);
+      }
+    }
+  }
+
+  function onTurnStarted(info: {
+    sessionId: string;
+    sessionTitle: string;
+    turnTitle: string;
+  }): void {
+    acquireAgentControlIfUnlocked();
+    const user = resolveBuiltinUser();
+    const client = deps.recordMcpClient(BUILTIN_CLIENT_NAME);
+    const tracker = deps.getSessionTracker();
+    tracker?.applyDeclaration(
+      {
+        action: 'new_turn',
+        sessionId: info.sessionId,
+        sessionTitle: info.sessionTitle,
+        turnTitle: info.turnTitle,
+      },
+      {
+        sessionId: info.sessionId,
+        client,
+        userId: user.userId,
+        userDisplayName: user.displayName,
+        userColor: user.color,
+        title: info.turnTitle,
+      },
+    );
+  }
+
+  function onTurnFinished(info: { sessionId: string; hasRemainingActiveTurns: boolean }): void {
+    const tracker = deps.getSessionTracker();
+    tracker?.markTurnBoundary();
+    if (!info.hasRemainingActiveTurns && deps.autoYieldOnAgentTask) {
+      deps.settleExternalAgentIdle();
+    }
+  }
+
+  const factoryCtx: ManagedAgentBackendFactoryContext = {
+    tools: hybridTools,
+    baseDataDir: deps.baseDataDir,
+    getSpaceDir: () => deps.getCurrentSpaceState().spaceDir || deps.workspaceDir,
+    getLinkedProjectPaths: () =>
+      deps.getEffectiveSpaceRoots().map((folder) => `/projects/${folder.mountName}`),
+    onTurnStarted,
+    onTurnFinished,
+  };
+
+  const backend: ManagedAgentBackend =
+    typeof deps.backend === 'function'
+      ? deps.backend(factoryCtx)
+      : deps.backend
+        ? deps.backend
+        : deps.defaultBackendHooks?.turnExecutor
+          ? createDefaultInMemoryBackend(factoryCtx, deps.defaultBackendHooks)
+          : createDurableManagedAgentBackend(factoryCtx, { hooks: deps.defaultBackendHooks });
+  backendRef = backend;
+
+  return {
+    tools: hybridTools,
+    getStatus(): ManagedAgentStatusResponse {
+      return {
+        ok: true,
+        configured: backend.isConfigured(),
+        config: backend.getPublicConfig(),
+        activeSession: backend.getActiveSession(),
+        recentSessions: backend.listSessions(20),
+      };
+    },
+    getProviders() {
+      return {
+        ok: true,
+        presets: backend.getPresets(),
+        config: backend.getPublicConfig(),
+        configured: backend.isConfigured(),
+      };
+    },
+    async updateProviderConfig(patch) {
+      const config = await backend.updateProviderConfig(patch);
+      return {
+        ok: true,
+        configured: backend.isConfigured(),
+        config,
+      };
+    },
+    async testProviderConnection(input) {
+      return await backend.testProviderConnection(input);
+    },
+    async startOAuth(providerId, mode) {
+      return await backend.startOAuth(providerId, mode);
+    },
+    async completeOAuth(input) {
+      return await backend.completeOAuth(input);
+    },
+    async logoutOAuth(providerId) {
+      const config = await backend.logoutOAuth(providerId);
+      return {
+        ok: true,
+        provider: providerId,
+        providerId,
+        config,
+      };
+    },
+    listSessions(limit) {
+      const active = backend.getActiveSession();
+      return {
+        ok: true,
+        sessions: backend.listSessions(limit),
+        activeSessionId: active?.id ?? null,
+      };
+    },
+    createSession(input) {
+      return backend.createSession(input);
+    },
+    getSession(sessionId) {
+      return backend.getSession(sessionId);
+    },
+    async deleteSession(sessionId) {
+      return await backend.deleteSession(sessionId);
+    },
+    async submitInput(sessionId, text, options) {
+      const requestedMode = options?.mode ?? 'auto';
+      if (requestedMode === 'auto' || requestedMode === 'prompt') {
+        acquireAgentControlIfUnlocked();
+      }
+      return await backend.submitInput(sessionId, text, options);
+    },
+    async steerSession(sessionId, text) {
+      return await backend.steerSession(sessionId, text);
+    },
+    async cancelSession(sessionId) {
+      return await backend.cancelSession(sessionId);
+    },
+    async answerQuestion(sessionId, input) {
+      return await backend.answerQuestion(sessionId, input);
+    },
+    listEventsAfter(afterSeq, sessionId) {
+      return backend.listEventsAfter(afterSeq, sessionId);
+    },
+    subscribeEvents(listener) {
+      return backend.subscribeEvents(listener);
+    },
+    async close() {
+      await backend.close();
+    },
+  };
+}

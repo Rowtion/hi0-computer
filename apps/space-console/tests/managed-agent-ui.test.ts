@@ -766,3 +766,89 @@ test('Pure Stage First UI components render cleanly acrosszh-Hans/en and strictl
     assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b/, `${relCss} must use CSS tokens without hardcoded hex colors`);
   }
 });
+
+test('applyManagedEventToSnapshot reconciles local_user_* optimistic messages and @hi0/protocol { tool } payloads', async () => {
+  const {
+    applyManagedEventToSnapshot,
+    getManagedAgentSnapshot,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+
+  resetManagedAgentStoreForTest();
+  let snap = getManagedAgentSnapshot();
+  snap = {
+    ...snap,
+    sessionDetails: {
+      wrun_proto_1: {
+        id: 'wrun_proto_1',
+        agentId: 'default-operator',
+        title: 'Inspect repo',
+        status: 'running',
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        createdAt: 1000,
+        updatedAt: 1000,
+        messages: [
+          {
+            id: 'local_user_1000',
+            sessionId: 'wrun_proto_1',
+            role: 'user',
+            text: 'Inspect repo',
+            mode: 'prompt',
+            createdAt: 1000,
+          },
+        ],
+      },
+    },
+  };
+
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 1,
+    sessionId: 'wrun_proto_1',
+    timestamp: 1005,
+    type: 'turn.started',
+    userMessage: {
+      id: 'mmsg_canonical_1',
+      sessionId: 'wrun_proto_1',
+      role: 'user',
+      text: 'Inspect repo',
+      mode: 'prompt',
+      createdAt: 1005,
+    },
+  });
+  assert.equal(snap.sessionDetails.wrun_proto_1?.messages.length, 1);
+  assert.equal(snap.sessionDetails.wrun_proto_1?.messages[0]?.id, 'mmsg_canonical_1');
+
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 2,
+    sessionId: 'wrun_proto_1',
+    timestamp: 1010,
+    type: 'tool.started',
+    tool: {
+      callId: 'call_p1',
+      toolName: 'write_file',
+      status: 'running',
+      startedAt: 1010,
+      inputPreview: '{"path":"notes.md"}',
+    },
+  });
+  assert.equal(snap.streamingBySession.wrun_proto_1?.tools[0]?.toolName, 'write_file');
+
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 3,
+    sessionId: 'wrun_proto_1',
+    timestamp: 1020,
+    type: 'tool.completed',
+    tool: {
+      callId: 'call_p1',
+      toolName: 'write_file',
+      status: 'completed',
+      startedAt: 1010,
+      endedAt: 1020,
+      outputPreview: 'Wrote 24 bytes',
+      isError: false,
+    },
+  });
+  assert.equal(snap.streamingBySession.wrun_proto_1?.tools[0]?.status, 'completed');
+  assert.equal(snap.streamingBySession.wrun_proto_1?.tools[0]?.outputPreview, 'Wrote 24 bytes');
+});

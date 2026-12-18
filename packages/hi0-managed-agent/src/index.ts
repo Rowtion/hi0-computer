@@ -2,3 +2,27 @@ export * from './sqlite-world.js';
 export * from './session-store.js';
 export * from './untrusted.js';
 export * from './approvals.js';
+export * from './sandbox-kernel-tools.js';
+export * from './anthropic-messages-fetch.js';
+export * from './providers.js';
+export * from './oauth.js';
+export * from './adaptive-effort.js';
+export * from './prompts.js';
+export * from './fx-driver.js';
+export type {
+  ManagedDriverEvent,
+  ManagedEventEnvelope,
+  ManagedInputImage,
+  ManagedOAuthCredentials,
+  ManagedQuestionAnswerPayload,
+  ManagedQuestionAnswerValue,
+  ManagedResolvedProviderConfig,
+  ManagedSessionEventPayload,
+  ManagedTurnUsage,
+} from './types.js';
+export type {
+  FxAgentHostTool,
+  FxToolContext,
+  FxToolImage,
+  FxToolResult,
+} from 'libfx';

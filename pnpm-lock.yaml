@@ -110,6 +110,9 @@ importers:
 
   packages/wland-hub:
     dependencies:
+      '@hi0/managed-agent':
+        specifier: workspace:*
+        version: link:../hi0-managed-agent
       '@hi0/protocol':
         specifier: workspace:*
         version: link:../protocol

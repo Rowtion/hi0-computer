@@ -1,0 +1,807 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer, request as httpRequest, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+import type { FxToolResult } from '@hi0/managed-agent';
+import type { ManagedSessionEvent } from '@hi0/protocol';
+import { convertMcpToolResponseToFxResult } from '../src/managed-agent-host.js';
+import { McpViewerGrantStore } from '../src/mcp-app.js';
+import { createHubServer } from '../src/server.js';
+import type { VmStatus } from '../src/vm-driver.js';
+
+const tempDirs: string[] = [];
+const closers: Array<() => Promise<void>> = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), `hi0-managed-routes-${prefix}-`));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (closers.length > 0) {
+    const fn = closers.pop();
+    if (fn) {
+      await fn().catch(() => undefined);
+    }
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+// Valid 1x1 PNG
+const TINY_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+function makeMockVmStatus(workspaceDir: string): VmStatus {
+  return {
+    runtime: 'apple-container',
+    vmName: 'hi0-test-mock-vm',
+    image: 'hi0-runtime:v1',
+    guestArch: 'arm64',
+    vmRunning: true,
+    waylandReady: false,
+    firewallActive: true,
+    blockedCidrs: [],
+    workspaceDir,
+    apps: [{ id: 'foot', name: 'Foot Terminal', installed: true }],
+  };
+}
+
+async function openSseReader(url: string, headers: Record<string, string>) {
+  const events: ManagedSessionEvent[] = [];
+  const comments: string[] = [];
+  let buffer = '';
+
+  const conn = await new Promise<{
+    statusCode: number;
+    contentType: string;
+    destroy: () => void;
+  }>((resolveConn, rejectConn) => {
+    const req = httpRequest(url, { method: 'GET', headers }, (res) => {
+      res.setEncoding('utf8');
+      res.on('data', (chunk: string) => {
+        buffer += chunk;
+        let idx: number;
+        while ((idx = buffer.indexOf('\n\n')) !== -1) {
+          const frame = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          for (const line of frame.split('\n')) {
+            if (line.startsWith(':')) {
+              comments.push(line);
+            } else if (line.startsWith('data:')) {
+              const rawJson = line.slice(5).trim();
+              if (rawJson) {
+                events.push(JSON.parse(rawJson) as ManagedSessionEvent);
+              }
+            }
+          }
+        }
+      });
+      resolveConn({
+        statusCode: res.statusCode ?? 0,
+        contentType: String(res.headers['content-type'] ?? ''),
+        destroy: () => {
+          res.destroy();
+          req.destroy();
+        },
+      });
+    });
+    req.on('error', (err) => {
+      if ((err as NodeJS.ErrnoException).code !== 'ECONNRESET') {
+        rejectConn(err);
+      }
+    });
+    req.end();
+  });
+
+  async function waitForEvent(
+    predicate: (ev: ManagedSessionEvent) => boolean,
+    timeoutMs = 8_000,
+  ): Promise<ManagedSessionEvent> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const hit = events.find(predicate);
+      if (hit) return hit;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    throw new Error(
+      `Timed out waiting for SSE event; saw: ${events.map((e) => e.type).join(', ')}`,
+    );
+  }
+
+  return {
+    ...conn,
+    events,
+    comments,
+    waitForEvent,
+  };
+}
+
+describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () => {
+  it('enforces Hub session auth on /api/managed/* (401 unauthenticated, invalid token rejected)', async () => {
+    const baseDataDir = makeTempDir('auth-data');
+    const workspaceDir = makeTempDir('auth-ws');
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir,
+      workspaceDir,
+      hostBrowser: null,
+      managedAgentHooks: {
+        oauthDriver: {
+          start: async () => ({
+            flowId: 'flow_grok_device_test',
+            mode: 'device' as const,
+            verificationUrl: 'https://accounts.x.ai/device',
+            url: 'https://accounts.x.ai/device',
+            authUrl: 'https://accounts.x.ai/device',
+            userCode: 'HI0-DEVICE',
+            intervalMs: 5_000,
+            expiresAt: Date.now() + 300_000,
+          }),
+          complete: async () => ({
+            status: 'authorized' as const,
+            accountLabel: 'grok-plan',
+          }),
+        },
+      },
+    });
+    closers.push(() => hub.close());
+
+    // Unauthenticated -> 401
+    const unauthStatus = await fetch(`${hub.url}/api/managed/status`);
+    assert.equal(unauthStatus.status, 401);
+
+    const unauthSse = await fetch(`${hub.url}/api/managed/events`);
+    assert.equal(unauthSse.status, 401);
+
+    // Invalid viewer token -> 401
+    const fakeViewerStore = new McpViewerGrantStore();
+    const fakeViewer = fakeViewerStore.issue({
+      sessionKey: 'ext-sess',
+      userId: 'admin',
+      canControl: true,
+    });
+    const badViewerRes = await fetch(`${hub.url}/api/managed/status`, {
+      headers: { 'X-Hi0-Viewer-Token': fakeViewer.token },
+    });
+    assert.equal(badViewerRes.status, 401);
+
+    // Valid Hub session token -> 200
+    const okRes = await fetch(`${hub.url}/api/managed/status`, {
+      headers: { 'X-Hi0-Session-Token': hub.sessionToken },
+    });
+    assert.equal(okRes.status, 200);
+    const body = (await okRes.json()) as { ok: boolean; configured: boolean };
+    assert.equal(body.ok, true);
+    assert.equal(body.configured, false);
+
+    // Cookie exchange (`/api/auth/session`) + query `?sessionToken=` auth on SSE also work
+    const cookieRes = await fetch(`${hub.url}/api/auth/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: hub.sessionToken }),
+    });
+    assert.equal(cookieRes.status, 200);
+    const setCookie = cookieRes.headers.get('set-cookie') ?? '';
+    const cookieHeader = setCookie.split(';')[0] ?? '';
+    assert.match(cookieHeader, /^hi0_session=/);
+
+    const viaCookie = await fetch(`${hub.url}/api/managed/status`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(viaCookie.status, 200);
+
+    // Grok Device OAuth flow (start -> userCode -> complete -> logout)
+    const grokStart = await fetch(`${hub.url}/api/managed/oauth/start`, {
+      method: 'POST',
+      headers: {
+        'X-Hi0-Session-Token': hub.sessionToken,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ providerId: 'grok' }),
+    });
+    assert.equal(grokStart.status, 200);
+    const grokStartJson = (await grokStart.json()) as {
+      ok: boolean;
+      flowId: string;
+      mode: string;
+      userCode: string;
+      verificationUrl: string;
+    };
+    assert.equal(grokStartJson.mode, 'device');
+    assert.ok(grokStartJson.userCode.length > 0);
+    assert.match(grokStartJson.verificationUrl, /^https:\/\//);
+
+    const grokDone = await fetch(`${hub.url}/api/managed/oauth/complete`, {
+      method: 'POST',
+      headers: {
+        'X-Hi0-Session-Token': hub.sessionToken,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ flowId: grokStartJson.flowId }),
+    });
+    assert.equal(grokDone.status, 200);
+    const grokDoneJson = (await grokDone.json()) as {
+      status: string;
+      config: { activeProvider: string; oauthConnected: boolean };
+    };
+    assert.equal(grokDoneJson.status, 'authorized');
+    assert.equal(grokDoneJson.config.activeProvider, 'grok');
+    assert.equal(grokDoneJson.config.oauthConnected, true);
+  });
+
+  it('manages provider presets, masks API keys, probes connections, and runs OAuth start/complete/logout', async () => {
+    const baseDataDir = makeTempDir('providers-data');
+    const workspaceDir = makeTempDir('providers-ws');
+
+    // Local port:0 mock provider HTTP server for POST /api/managed/providers/test
+    let receivedAuthHeader = '';
+    const mockProviderServer: Server = createServer((req, res) => {
+      receivedAuthHeader = String(req.headers['x-api-key'] || req.headers.authorization || '');
+      if (req.url === '/v1/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'claude-sonnet-4-5' }] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((r) => mockProviderServer.listen(0, '127.0.0.1', r));
+    closers.push(
+      () =>
+        new Promise<void>((resolveClose) => {
+          mockProviderServer.close(() => resolveClose());
+        }),
+    );
+    const providerPort = (mockProviderServer.address() as { port: number }).port;
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir,
+      workspaceDir,
+      hostBrowser: null,
+      managedAgentHooks: {
+        oauthDriver: {
+          start: async () => ({
+            flowId: 'flow_codex_pkce_test',
+            mode: 'pkce' as const,
+            url: 'https://auth.openai.com/oauth/authorize?state=flow_codex_pkce_test',
+            authUrl: 'https://auth.openai.com/oauth/authorize?state=flow_codex_pkce_test',
+          }),
+          complete: async () => ({
+            status: 'authorized' as const,
+            accountLabel: 'codex-plan',
+          }),
+        },
+      },
+    });
+    closers.push(() => hub.close());
+
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
+
+    // 1. List 11 presets
+    const presetsRes = await fetch(`${hub.url}/api/managed/providers`, { headers: authHeaders });
+    assert.equal(presetsRes.status, 200);
+    const presetsBody = (await presetsRes.json()) as {
+      ok: boolean;
+      presets: Array<{ id: string }>;
+      configured: boolean;
+    };
+    assert.equal(presetsBody.ok, true);
+    assert.equal(presetsBody.presets.length, 11);
+
+    // 2. Save Anthropic config & ensure raw secret is NEVER exposed
+    const rawSecret = 'sk-ant-super-secret-value-9988';
+    const saveRes = await fetch(`${hub.url}/api/managed/providers/config`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        provider: 'anthropic',
+        baseUrl: `http://127.0.0.1:${providerPort}/v1`,
+        model: 'claude-sonnet-4-5',
+        apiKey: rawSecret,
+        effortMode: 'medium',
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+    const saveText = await saveRes.text();
+    assert.equal(saveText.includes(rawSecret), false, 'Raw API key must never appear in response');
+    const saveJson = JSON.parse(saveText) as {
+      ok: boolean;
+      configured: boolean;
+      config: { hasApiKey: boolean; maskedApiKey?: string; effortMode: string };
+    };
+    assert.equal(saveJson.configured, true);
+    assert.equal(saveJson.config.hasApiKey, true);
+    assert.match(saveJson.config.maskedApiKey ?? '', /^sk-a••••9988$/);
+    assert.equal(saveJson.config.effortMode, 'medium');
+
+    // 3. Test provider connection using saved secret
+    const testRes = await fetch(`${hub.url}/api/managed/providers/test`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ provider: 'anthropic' }),
+    });
+    assert.equal(testRes.status, 200);
+    const testJson = (await testRes.json()) as {
+      ok: boolean;
+      latencyMs: number;
+      provider: string;
+    };
+    assert.equal(testJson.ok, true);
+    assert.equal(testJson.provider, 'anthropic');
+    assert.ok(testJson.latencyMs >= 1);
+    assert.equal(receivedAuthHeader, rawSecret);
+
+    // 4. OAuth PKCE start -> complete -> logout
+    const oauthStartRes = await fetch(`${hub.url}/api/managed/oauth/start`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ provider: 'codex' }),
+    });
+    assert.equal(oauthStartRes.status, 200);
+    const oauthStart = (await oauthStartRes.json()) as {
+      ok: boolean;
+      flowId: string;
+      mode: string;
+      authUrl: string;
+    };
+    assert.equal(oauthStart.ok, true);
+    assert.equal(oauthStart.mode, 'pkce');
+    assert.match(oauthStart.authUrl, /^https:\/\//);
+
+    const oauthCompleteRes = await fetch(`${hub.url}/api/managed/oauth/complete`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        flowId: oauthStart.flowId,
+        callbackUrl: 'http://localhost:1455/auth/callback?code=mock_code',
+      }),
+    });
+    assert.equal(oauthCompleteRes.status, 200);
+    const oauthComplete = (await oauthCompleteRes.json()) as {
+      ok: boolean;
+      status: string;
+      config: { activeProvider: string; oauthConnected: boolean };
+    };
+    assert.equal(oauthComplete.status, 'authorized');
+    assert.equal(oauthComplete.config.activeProvider, 'codex');
+    assert.equal(oauthComplete.config.oauthConnected, true);
+
+    const oauthLogoutRes = await fetch(`${hub.url}/api/managed/oauth/logout`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ provider: 'codex' }),
+    });
+    assert.equal(oauthLogoutRes.status, 200);
+    const oauthLogout = (await oauthLogoutRes.json()) as {
+      ok: boolean;
+      config: { oauthConnected: boolean };
+    };
+    assert.equal(oauthLogout.config.oauthConnected, false);
+  });
+
+  it('streams SSE events + heartbeats, replays afterSeq, and handles steer, followup, ask_user_questions answer, and cancel', async () => {
+    const baseDataDir = makeTempDir('sse-data');
+    const workspaceDir = makeTempDir('sse-ws');
+
+    const observedSteers: string[] = [];
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir,
+      workspaceDir,
+      hostBrowser: null,
+      managedSseHeartbeatMs: 110,
+      managedAgentHooks: {
+        turnExecutor: async (ctx) => {
+          if (ctx.text === 'ask-me') {
+            ctx.emitThoughtDelta('Need user preference before proceeding.');
+            const decision = await ctx.askQuestions([
+              {
+                id: 'framework',
+                question: 'Which chart library should we use?',
+                options: [
+                  { id: 'svg', label: 'Pure SVG' },
+                  { id: 'canvas', label: 'Canvas 2D' },
+                ],
+              },
+            ]);
+            const picked = String(decision.answers.framework ?? decision.action);
+            ctx.emitTextDelta(`Selected: ${picked}`);
+            return { stopReason: 'end_turn' };
+          }
+
+          if (ctx.text === 'steerable-turn') {
+            ctx.emitTextDelta('Working step 1... ');
+            await new Promise((r) => setTimeout(r, 120));
+            observedSteers.push(...ctx.consumeSteers());
+            ctx.emitTextDelta(`Steers=[${observedSteers.join('|')}]`);
+            return { stopReason: 'end_turn' };
+          }
+
+          if (ctx.text === 'hang-until-cancel') {
+            await new Promise<void>((_, reject) => {
+              ctx.signal.addEventListener(
+                'abort',
+                () => reject(new Error('Aborted')),
+                { once: true },
+              );
+            });
+            return;
+          }
+
+          ctx.emitTextDelta(`Echo: ${ctx.text}`);
+          return { stopReason: 'end_turn' };
+        },
+      },
+    });
+    closers.push(() => hub.close());
+
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
+
+    // Create session (verifying wrun_<hex> ID compatibility with libfx durable-world)
+    const createRes = await fetch(`${hub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ title: 'Interactive Stage Run' }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as {
+      ok: boolean;
+      session: { id: string; title: string };
+    };
+    const sessionId = created.session.id;
+    assert.match(sessionId, /^wrun_[0-9a-f]{24}$/);
+
+    // Connect live SSE stream
+    const sse = await openSseReader(
+      `${hub.url}/api/managed/events?sessionId=${encodeURIComponent(sessionId)}`,
+      { 'X-Hi0-Session-Token': hub.sessionToken },
+    );
+    assert.equal(sse.statusCode, 200);
+    assert.match(sse.contentType, /text\/event-stream/);
+
+    // Wait >110ms to confirm `: ping` heartbeat arrives
+    await new Promise((r) => setTimeout(r, 160));
+    assert.ok(
+      sse.comments.some((c) => c.includes('ping')),
+      `Expected SSE heartbeat ": ping", saw: ${sse.comments.join(', ')}`,
+    );
+
+    // 1. Question pause -> POST /answer resume
+    const askPromptRes = await fetch(
+      `${hub.url}/api/managed/sessions/${encodeURIComponent(sessionId)}/prompt`,
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ text: 'ask-me' }),
+      },
+    );
+    assert.equal(askPromptRes.status, 200);
+
+    const askedEv = (await sse.waitForEvent((e) => e.type === 'question.asked')) as Extract<
+      ManagedSessionEvent,
+      { type: 'question.asked' }
+    >;
+    assert.equal(askedEv.question.questions[0]?.id, 'framework');
+
+    const answerRes = await fetch(
+      `${hub.url}/api/managed/sessions/${encodeURIComponent(sessionId)}/answer`,
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          requestId: askedEv.question.requestId,
+          action: 'answered',
+          answers: { framework: 'Pure SVG' },
+        }),
+      },
+    );
+    assert.equal(answerRes.status, 200);
+
+    const firstTurnDone = await sse.waitForEvent((e) => e.type === 'turn.completed');
+    assert.ok(firstTurnDone.seq > askedEv.seq);
+
+    // 2. Mid-turn steer + queued followup
+    const steerStartRes = await fetch(
+      `${hub.url}/api/managed/sessions/${encodeURIComponent(sessionId)}/prompt`,
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ text: 'steerable-turn' }),
+      },
+    );
+    assert.equal(steerStartRes.status, 200);
+
+    await sse.waitForEvent(
+      (e) => e.type === 'text.delta' && e.delta.includes('Working step 1'),
+    );
+
+    const steerRes = await fetch(
+      `${hub.url}/api/managed/sessions/${encodeURIComponent(sessionId)}/steer`,
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ text: 'Use dark palette' }),
+      },
+    );
+    assert.equal(steerRes.status, 200);
+
+    const followupRes = await fetch(
+      `${hub.url}/api/managed/sessions/${encodeURIComponent(sessionId)}/prompt`,
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ text: 'followup-check', mode: 'followup' }),
+      },
+    );
+    assert.equal(followupRes.status, 200);
+    const followupJson = (await followupRes.json()) as { mode: string };
+    assert.equal(followupJson.mode, 'followup');
+
+    await sse.waitForEvent((e) => e.type === 'steer.accepted');
+    await sse.waitForEvent(
+      (e) => e.type === 'text.delta' && e.delta.includes('Echo: followup-check'),
+    );
+
+    // Verify afterSeq replay on a second SSE client
+    const replaySse = await openSseReader(
+      `${hub.url}/api/managed/events?sessionId=${encodeURIComponent(sessionId)}&afterSeq=${firstTurnDone.seq}`,
+      { 'X-Hi0-Session-Token': hub.sessionToken },
+    );
+    await replaySse.waitForEvent((e) => e.type === 'steer.accepted');
+    assert.ok(replaySse.events.every((e) => e.seq > firstTurnDone.seq));
+    replaySse.destroy();
+
+    // 3. Cancel active turn
+    await fetch(`${hub.url}/api/managed/sessions/${encodeURIComponent(sessionId)}/prompt`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: 'hang-until-cancel' }),
+    });
+    const cancelRes = await fetch(
+      `${hub.url}/api/managed/sessions/${encodeURIComponent(sessionId)}/cancel`,
+      {
+        method: 'POST',
+        headers: authHeaders,
+      },
+    );
+    assert.equal(cancelRes.status, 200);
+    await sse.waitForEvent(
+      (e) => e.type === 'turn.failed' && e.code === 'CANCELLED',
+    );
+
+    sse.destroy();
+
+    // 4. Fetch session detail & delete session
+    const detailRes = await fetch(
+      `${hub.url}/api/managed/sessions/${encodeURIComponent(sessionId)}`,
+      { headers: authHeaders },
+    );
+    assert.equal(detailRes.status, 200);
+    const detailJson = (await detailRes.json()) as {
+      session: { messages: Array<{ role: string; text: string }> };
+    };
+    assert.ok(detailJson.session.messages.some((m) => m.text.includes('Selected: Pure SVG')));
+
+    const delRes = await fetch(
+      `${hub.url}/api/managed/sessions/${encodeURIComponent(sessionId)}`,
+      { method: 'DELETE', headers: authHeaders },
+    );
+    assert.equal(delRes.status, 200);
+
+    const afterDelRes = await fetch(
+      `${hub.url}/api/managed/sessions/${encodeURIComponent(sessionId)}`,
+      { headers: authHeaders },
+    );
+    assert.equal(afterDelRes.status, 404);
+  });
+
+  it('bridges 6+5 hybrid tools in-process with multimodal screenshot FxToolResult, Dynamic Island activity tracking, and HUMAN_IN_CONTROL lock', async () => {
+    const baseDataDir = makeTempDir('bridge-data');
+    const workspaceDir = makeTempDir('bridge-ws');
+
+    let shellCommandsRun: string[] = [];
+    let screenshotResultRef: unknown = null;
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir,
+      workspaceDir,
+      hostBrowser: null,
+      // Start in unlocked Idle just like production Pure Stage
+      initialControlState: 'HUMAN_TAKEOVER',
+      initialControlLocked: false,
+      autoYieldOnAgentTask: true,
+      vm: {
+        status: async () => makeMockVmStatus(workspaceDir),
+        ensureRunning: async () => makeMockVmStatus(workspaceDir),
+        launchApp: async () => ({ ok: true, app: 'chromium', pid: 4242 }),
+        reset: async () => makeMockVmStatus(workspaceDir),
+        execShell: async (cmd, opts) => {
+          shellCommandsRun.push(cmd);
+          opts?.onChunk?.('stdout', 'built report successfully\n');
+          return { exitCode: 0, stdout: 'built report successfully\n', stderr: '' };
+        },
+      },
+      managedAgentHooks: {
+        turnExecutor: async (ctx) => {
+          const byName = Object.fromEntries(ctx.tools.map((t) => [t.name, t]));
+          const toolCtx = {
+            signal: ctx.signal,
+            executionId: 'call_hybrid_1',
+            sessionId: ctx.sessionId,
+          };
+
+          // 1. Write deliverable via sandbox kernel write_file
+          await byName.write_file!.execute(
+            { path: 'out/summary.md', content: '# Executive Summary\nAll green.\n' },
+            { ...toolCtx, executionId: 'call_write_1' },
+          );
+
+          // 2. Run container shell via sandbox kernel shell
+          await byName.shell!.execute(
+            { command: 'ls -la /workspace/out' },
+            { ...toolCtx, executionId: 'call_shell_1' },
+          );
+
+          // 3. Publish deliverable via Whole-Computer hi0_present
+          await byName.hi0_present!.execute(
+            { path: '/workspace/out/summary.md', title: 'Executive Summary', openOnStage: true },
+            { ...toolCtx, executionId: 'call_present_1' },
+          );
+
+          // 4. Query computer state via Whole-Computer hi0_search
+          const searchOut = await byName.hi0_search!.execute(
+            { query: 'report', includeSdk: false },
+            { ...toolCtx, executionId: 'call_search_1' },
+          );
+          screenshotResultRef = searchOut;
+
+          ctx.emitTextDelta('Completed 6+5 hybrid workflow.');
+          return { stopReason: 'end_turn' };
+        },
+      },
+    });
+    closers.push(() => hub.close());
+
+    // Verify all 11 (6+5) tools are registered on ManagedAgentHost
+    assert.deepEqual(
+      hub.managedAgentHost.tools.map((t) => t.name),
+      [
+        'read_file',
+        'glob_files',
+        'grep_files',
+        'edit_file',
+        'write_file',
+        'shell',
+        'hi0_search',
+        'hi0_execute',
+        'hi0_screenshot',
+        'human_takeover',
+        'hi0_present',
+      ],
+    );
+
+    // Verify convertMcpToolResponseToFxResult converts both hi0_screenshot and hi0_execute(includeScreenshot: true)
+    // base64 payloads into libfx's `{ type: 'libfx.tool-result', text, images }` without leaking base64 into text!
+    const convertedShot = convertMcpToolResponseToFxResult('hi0_screenshot', {
+      ok: true,
+      epoch: 1,
+      controlState: 'AGENT_CONTROL',
+      data: {
+        mimeType: 'image/png',
+        width: 1280,
+        height: 800,
+        dataBase64: TINY_PNG_BASE64,
+      },
+      disposition: { delivery: 'confirmed', retry: 'safe' },
+    }) as FxToolResult;
+    assert.equal(convertedShot.type, 'libfx.tool-result');
+    assert.equal(convertedShot.images.length, 1);
+    assert.equal(convertedShot.images[0]?.mimeType, 'image/png');
+    assert.equal((convertedShot.images[0] as { data?: string })?.data, TINY_PNG_BASE64);
+    assert.equal(convertedShot.text.includes(TINY_PNG_BASE64), false);
+
+    const convertedExec = convertMcpToolResponseToFxResult('hi0_execute', {
+      ok: true,
+      epoch: 1,
+      controlState: 'AGENT_CONTROL',
+      data: {
+        result: { ok: true },
+        screenshotMimeType: 'image/jpeg',
+        screenshotBase64: TINY_PNG_BASE64,
+      },
+      disposition: { delivery: 'confirmed', retry: 'safe' },
+    }) as FxToolResult;
+    assert.equal(convertedExec.type, 'libfx.tool-result');
+    assert.equal(convertedExec.images.length, 1);
+    assert.equal(convertedExec.images[0]?.mimeType, 'image/jpeg');
+    assert.equal(convertedExec.text.includes(TINY_PNG_BASE64), false);
+
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
+
+    // Run full Managed Agent turn from unlocked Idle stage
+    const sess = hub.managedAgentHost.createSession({ title: 'Hybrid Stage Run' });
+    const sse = await openSseReader(
+      `${hub.url}/api/managed/events?sessionId=${encodeURIComponent(sess.id)}`,
+      { 'X-Hi0-Session-Token': hub.sessionToken },
+    );
+
+    const promptRes = await fetch(
+      `${hub.url}/api/managed/sessions/${encodeURIComponent(sess.id)}/prompt`,
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ text: 'Generate and present summary' }),
+      },
+    );
+    assert.equal(promptRes.status, 200);
+    await sse.waitForEvent((e) => e.type === 'turn.completed');
+    sse.destroy();
+
+    assert.deepEqual(shellCommandsRun, ['ls -la /workspace/out']);
+    assert.equal(typeof screenshotResultRef, 'string');
+
+    // Verify Outputs Board received the deliverable from hi0_present
+    const outputsRes = await fetch(`${hub.url}/api/outputs`, { headers: authHeaders });
+    const outputsJson = (await outputsRes.json()) as {
+      outputs: Array<{ path: string; title: string }>;
+    };
+    assert.equal(outputsJson.outputs.length, 1);
+    assert.equal(outputsJson.outputs[0]?.path, '/workspace/out/summary.md');
+    assert.equal(outputsJson.outputs[0]?.title, 'Executive Summary');
+
+    // Verify ActivityTracker recorded kernel + whole-computer milestones for Dynamic Island & StageLiveStreamStrip
+    const activityRes = await fetch(`${hub.url}/api/activity`, { headers: authHeaders });
+    const activityJson = (await activityRes.json()) as {
+      entries: Array<{ summary: string; status: string; client: string }>;
+    };
+    assert.ok(
+      activityJson.entries.some((e) => e.summary.includes('write_file out/summary.md')),
+      'Expected write_file milestone in ActivityTracker',
+    );
+    assert.ok(
+      activityJson.entries.some((e) => e.summary.includes('shell ls -la /workspace/out')),
+      'Expected shell milestone in ActivityTracker',
+    );
+    assert.ok(
+      activityJson.entries.some((e) => e.summary.includes('Present deliverable: Executive Summary')),
+      'Expected hi0_present milestone in ActivityTracker',
+    );
+
+    // Finally, lock human takeover and confirm BOTH kernel and whole-computer tools fail closed with HUMAN_IN_CONTROL
+    hub.arbiter.takeover('local-console', { locked: true });
+    const byName = Object.fromEntries(hub.managedAgentHost.tools.map((t) => [t.name, t]));
+    const lockedKernel = (await byName.write_file!.execute(
+      { path: 'out/blocked.md', content: 'nope' },
+      { signal: new AbortController().signal, executionId: 'c_lock_1', sessionId: sess.id },
+    )) as FxToolResult;
+    assert.equal(lockedKernel.isError, true);
+    assert.match(lockedKernel.text, /HUMAN_IN_CONTROL/);
+
+    const lockedWhole = (await byName.hi0_search!.execute(
+      { query: 'blocked' },
+      { signal: new AbortController().signal, executionId: 'c_lock_2', sessionId: sess.id },
+    )) as FxToolResult;
+    assert.equal(lockedWhole.isError, true);
+    assert.match(lockedWhole.text, /HUMAN_IN_CONTROL/);
+  });
+});

@@ -59,3 +59,38 @@ export {
   type McpVmController,
 } from './mcp-runtime.js';
 export { ShadowCompositor } from './shadow-compositor.js';
+export {
+  convertMcpToolResponseToFxResult,
+  createDurableManagedAgentBackend,
+  createManagedAgentHost,
+  DEFAULT_MANAGED_PROVIDER_PRESETS,
+  isValidManagedEffortMode,
+  isValidManagedProviderId,
+  MANAGED_WHOLE_COMPUTER_TOOL_NAMES,
+  maskSecretKey,
+  type DefaultManagedBackendHooks,
+  type DurableManagedAgentBackendOptions,
+  type ManagedAgentBackend,
+  type ManagedAgentBackendFactoryContext,
+  type ManagedAgentHost,
+  type ManagedAgentHostDeps,
+  type ManagedAnswerInput,
+  type ManagedOAuthCompleteInput,
+  type ManagedOAuthCompleteResult,
+  type ManagedOAuthProviderId,
+  type ManagedOAuthStartResult,
+  type ManagedPromptImageInput,
+  type ManagedProviderConfigPatch,
+  type ManagedProviderTestInput,
+  type ManagedProviderTestResult,
+  type ManagedSubmitInputOptions,
+  type ManagedSubmitInputResult,
+  type ManagedTurnExecutorContext,
+  type ManagedWholeComputerToolName,
+} from './managed-agent-host.js';
+export {
+  createManagedAgentRouteController,
+  DEFAULT_MANAGED_SSE_HEARTBEAT_MS,
+  type ManagedAgentRouteController,
+  type ManagedAgentRouteDeps,
+} from './routes/managed-agent-routes.js';

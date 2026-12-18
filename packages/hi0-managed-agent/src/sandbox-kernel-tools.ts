@@ -1,0 +1,2241 @@
+import { randomBytes } from 'node:crypto';
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeSync,
+  type Dirent,
+  type Stats,
+} from 'node:fs';
+import { basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
+import type { ControlState, ErrorCode } from '@hi0/protocol';
+import type { FxAgentHostTool, FxToolContext, FxToolImage, FxToolResult } from 'libfx';
+
+export const DEFAULT_READ_LINE_COUNT = 250;
+export const MAX_READ_LINE_COUNT = 1_000;
+export const MAX_READ_FILE_BYTES = 128 * 1024;
+/** 3.75 MiB raw image cap -> <= 5 MiB base64 inside libfx's out-of-band SHA-256 image store. */
+export const MAX_IMAGE_FILE_BYTES = Math.floor(3.75 * 1024 * 1024); // 3,932,160 bytes
+export const MAX_GLOB_LISTED_MATCHES = 200;
+export const DEFAULT_GREP_HEAD_LIMIT = 100;
+export const MAX_GREP_HEAD_LIMIT = 500;
+export const MAX_GREP_CONTEXT_LINES = 10;
+export const MAX_GREP_SCAN_FILE_BYTES = 4 * 1024 * 1024;
+export const MAX_WRITE_FILE_BYTES = 8 * 1024 * 1024;
+export const DEFAULT_SHELL_TIMEOUT_MS = 60_000;
+export const MAX_SHELL_TIMEOUT_MS = 180_000;
+export const MAX_TOOL_RESULT_BYTES = 48 * 1024;
+
+export const SANDBOX_KERNEL_TOOL_NAMES = [
+  'read_file',
+  'glob_files',
+  'grep_files',
+  'edit_file',
+  'write_file',
+  'shell',
+] as const;
+
+export type SandboxKernelToolName = (typeof SANDBOX_KERNEL_TOOL_NAMES)[number];
+
+export interface SandboxLinkedRoot {
+  /** Mount name exposed inside container at `/projects/<mountName>`. */
+  mountName: string;
+  /** Host directory backing `/projects/<mountName>`. */
+  hostPath: string;
+  /** When true, `edit_file` and `write_file` refuse mutations inside this root. */
+  readOnly?: boolean;
+}
+
+export type SandboxControlGateResult =
+  | {
+      allowed: true;
+      controlState: 'AGENT_CONTROL';
+    }
+  | {
+      allowed: false;
+      controlState: ControlState;
+      code?: 'HUMAN_IN_CONTROL';
+      message?: string;
+    };
+
+export interface SandboxShellExecOptions {
+  cwd: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  onChunk?: (stream: 'stdout' | 'stderr', chunk: string) => void;
+}
+
+export interface SandboxShellExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  timedOut?: boolean;
+  aborted?: boolean;
+}
+
+export interface SandboxToolActivityEvent {
+  phase: 'start' | 'chunk' | 'done' | 'blocked';
+  toolName: SandboxKernelToolName;
+  callId: string;
+  sessionId: string;
+  input?: Record<string, unknown>;
+  summary?: string;
+  stream?: 'stdout' | 'stderr';
+  chunk?: string;
+  ok?: boolean;
+  isError?: boolean;
+  errorCode?: ErrorCode;
+  outputPreview?: string;
+  elapsedMs?: number;
+}
+
+/**
+ * Strict sandbox isolation boundary for the 6 `fx` coding primitives.
+ *
+ * - Filesystem tools operate EXCLUSIVELY on the mapped Space `/workspace` root
+ *   (plus optional explicitly linked `/projects/<mountName>` roots), verifying
+ *   `realpath` and rejecting any `..` traversal or symlink escape.
+ * - `shell` executes EXCLUSIVELY through `execInContainer` inside the isolated
+ *   Hi0 container VM and NEVER falls back to host `child_process`.
+ */
+export interface SandboxExecutionBackend {
+  checkControlGate: () =>
+    | ControlState
+    | SandboxControlGateResult
+    | Promise<ControlState | SandboxControlGateResult>;
+  getWorkspaceRoot: () => string | null | undefined | Promise<string | null | undefined>;
+  getLinkedRoots?: () => readonly SandboxLinkedRoot[] | Promise<readonly SandboxLinkedRoot[]>;
+  isContainerAvailable?: () => boolean | Promise<boolean>;
+  execInContainer?: (
+    command: string,
+    options: SandboxShellExecOptions,
+  ) => Promise<SandboxShellExecResult>;
+  onActivity?: (event: SandboxToolActivityEvent) => void;
+}
+
+export type SandboxImageAttachment = FxToolImage & {
+  mediaType?: string;
+};
+
+class SandboxJailError extends Error {
+  readonly code:
+    | 'HUMAN_IN_CONTROL'
+    | 'SANDBOX_UNINITIALIZED'
+    | 'SANDBOX_PATH_ESCAPED'
+    | 'SANDBOX_SYMLINK_ESCAPED'
+    | 'READ_ONLY_ROOT'
+    | 'NOT_FOUND'
+    | 'IS_DIRECTORY'
+    | 'NOT_DIRECTORY'
+    | 'BINARY_FILE'
+    | 'IMAGE_TOO_LARGE'
+    | 'FILE_TOO_LARGE'
+    | 'EDIT_CONFLICT'
+    | 'INVALID_INPUT'
+    | 'CONTAINER_OFFLINE'
+    | 'CANCELLED';
+
+  constructor(code: SandboxJailError['code'], message: string) {
+    super(message);
+    this.name = 'SandboxJailError';
+    this.code = code;
+  }
+}
+
+interface AllowedSandboxRoot {
+  kind: 'workspace' | 'project';
+  virtualPrefix: string; // '/workspace' or '/projects/<mountName>'
+  mountName?: string;
+  hostRealPath: string;
+  readOnly: boolean;
+}
+
+interface ResolvedSandboxTarget {
+  root: AllowedSandboxRoot;
+  allRoots: readonly AllowedSandboxRoot[];
+  relSegments: string[];
+  virtualPath: string;
+  hostPath: string;
+}
+
+const SUPPORTED_IMAGE_EXTENSIONS: Readonly<Record<string, string>> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+};
+
+function makeToolErrorResult(code: string, message: string): FxToolResult {
+  return {
+    type: 'libfx.tool-result',
+    text: `[${code}] ${message}`,
+    images: [],
+    isError: true,
+  };
+}
+
+function normalizeComparableHostPath(p: string): string {
+  const resolved = resolve(p);
+  if (process.platform === 'win32') {
+    return resolved.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+  }
+  return resolved === '/' ? '/' : resolved.replace(/\/+$/, '');
+}
+
+function isHostPathEqualOrInside(candidatePath: string, rootRealPath: string): boolean {
+  const normCandidate = normalizeComparableHostPath(candidatePath);
+  const normRoot = normalizeComparableHostPath(rootRealPath);
+  if (normCandidate === normRoot) return true;
+  const rel = relative(normRoot, normCandidate);
+  return Boolean(rel) && !rel.startsWith('..') && !rel.startsWith(sep) && !/^[A-Za-z]:/.test(rel);
+}
+
+function lstatOrNull(targetPath: string): Stats | null {
+  try {
+    return lstatSync(targetPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return null;
+    }
+    throw err;
+  }
+}
+
+async function enforceControlGate(backend: SandboxExecutionBackend): Promise<void> {
+  const raw = await backend.checkControlGate();
+  if (typeof raw === 'string') {
+    if (raw !== 'AGENT_CONTROL') {
+      throw new SandboxJailError(
+        'HUMAN_IN_CONTROL',
+        `Tool execution blocked because Hi0 controlState is "${raw}" (HUMAN_IN_CONTROL). Wait for control to return to AGENT_CONTROL.`,
+      );
+    }
+    return;
+  }
+  if (!raw || raw.allowed !== true || raw.controlState !== 'AGENT_CONTROL') {
+    const state = raw?.controlState ?? 'HUMAN_TAKEOVER';
+    const customMsg = raw && 'message' in raw && typeof raw.message === 'string' ? raw.message : '';
+    throw new SandboxJailError(
+      'HUMAN_IN_CONTROL',
+      customMsg ||
+        `Tool execution blocked because Hi0 controlState is "${state}" (HUMAN_IN_CONTROL). Wait for control to return to AGENT_CONTROL.`,
+    );
+  }
+}
+
+async function loadAllowedSandboxRoots(
+  backend: SandboxExecutionBackend,
+): Promise<{ workspace: AllowedSandboxRoot; projects: Map<string, AllowedSandboxRoot>; all: AllowedSandboxRoot[] }> {
+  const rawWs = await backend.getWorkspaceRoot();
+  const trimmedWs = typeof rawWs === 'string' ? rawWs.trim() : '';
+  if (!trimmedWs) {
+    throw new SandboxJailError(
+      'SANDBOX_UNINITIALIZED',
+      'Hi0 Space /workspace directory is not initialized.',
+    );
+  }
+  const resolvedWs = resolve(trimmedWs);
+  if (!existsSync(resolvedWs)) {
+    mkdirSync(resolvedWs, { recursive: true });
+  }
+  const wsStat = statSync(resolvedWs);
+  if (!wsStat.isDirectory()) {
+    throw new SandboxJailError(
+      'SANDBOX_UNINITIALIZED',
+      'Configured Hi0 Space /workspace path is not a directory.',
+    );
+  }
+  const wsReal = realpathSync(resolvedWs);
+  const workspace: AllowedSandboxRoot = {
+    kind: 'workspace',
+    virtualPrefix: '/workspace',
+    hostRealPath: wsReal,
+    readOnly: false,
+  };
+
+  const projects = new Map<string, AllowedSandboxRoot>();
+  const all: AllowedSandboxRoot[] = [workspace];
+  const linkedList = (await backend.getLinkedRoots?.()) ?? [];
+  for (const item of linkedList) {
+    if (!item || typeof item.mountName !== 'string' || typeof item.hostPath !== 'string') continue;
+    const mountName = item.mountName.trim();
+    if (!mountName || mountName === '.' || mountName === '..' || !/^[A-Za-z0-9._-]+$/.test(mountName)) {
+      continue;
+    }
+    const hostAbs = resolve(item.hostPath);
+    if (!existsSync(hostAbs)) continue;
+    try {
+      const st = statSync(hostAbs);
+      if (!st.isDirectory()) continue;
+      const real = realpathSync(hostAbs);
+      const root: AllowedSandboxRoot = {
+        kind: 'project',
+        virtualPrefix: `/projects/${mountName}`,
+        mountName,
+        hostRealPath: real,
+        readOnly: Boolean(item.readOnly),
+      };
+      projects.set(mountName, root);
+      all.push(root);
+    } catch {
+      continue;
+    }
+  }
+
+  return { workspace, projects, all };
+}
+
+function isInsideAllowedRoots(
+  realCandidate: string,
+  roots: readonly AllowedSandboxRoot[],
+  requireWritable: boolean,
+): boolean {
+  for (const root of roots) {
+    if (requireWritable && root.readOnly) continue;
+    if (isHostPathEqualOrInside(realCandidate, root.hostRealPath)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function resolveSandboxedPath(
+  backend: SandboxExecutionBackend,
+  rawInputPath: string | undefined,
+  options: {
+    allowRootDir: boolean;
+    allowMissingParents: boolean;
+    allowMissingLeaf: boolean;
+    requireWritable: boolean;
+    rejectLeafSymlink: boolean;
+  },
+): Promise<ResolvedSandboxTarget> {
+  const { workspace, projects, all } = await loadAllowedSandboxRoots(backend);
+  const raw = typeof rawInputPath === 'string' ? rawInputPath.trim() : '';
+
+  if (raw.includes('\0')) {
+    throw new SandboxJailError('SANDBOX_PATH_ESCAPED', 'Null byte in path is forbidden.');
+  }
+  if (/^[A-Za-z]:[\\/]/.test(raw) || /^[A-Za-z]:$/.test(raw) || raw.startsWith('\\\\') || raw.startsWith('//')) {
+    throw new SandboxJailError(
+      'SANDBOX_PATH_ESCAPED',
+      `Host OS path "${raw}" is forbidden; paths must stay within /workspace or linked /projects/<name>.`,
+    );
+  }
+  if (raw === '~' || raw.startsWith('~/') || raw.startsWith('~\\')) {
+    throw new SandboxJailError(
+      'SANDBOX_PATH_ESCAPED',
+      `Home path "${raw}" is forbidden; paths must stay within /workspace or linked /projects/<name>.`,
+    );
+  }
+
+  const normalized = raw.replace(/\\/g, '/');
+  let selectedRoot: AllowedSandboxRoot = workspace;
+  let relPart = normalized;
+
+  if (!normalized || normalized === '.') {
+    selectedRoot = workspace;
+    relPart = '';
+  } else if (normalized.startsWith('/')) {
+    if (normalized === '/workspace') {
+      selectedRoot = workspace;
+      relPart = '';
+    } else if (normalized.startsWith('/workspace/')) {
+      selectedRoot = workspace;
+      relPart = normalized.slice('/workspace/'.length);
+    } else if (normalized === '/projects' || normalized === '/projects/') {
+      throw new SandboxJailError(
+        'SANDBOX_PATH_ESCAPED',
+        'Path "/projects" requires an explicitly linked project folder name (/projects/<name>).',
+      );
+    } else if (normalized.startsWith('/projects/')) {
+      const afterProjects = normalized.slice('/projects/'.length);
+      const slashIdx = afterProjects.indexOf('/');
+      const mountName = slashIdx === -1 ? afterProjects : afterProjects.slice(0, slashIdx);
+      if (!mountName || mountName === '.' || mountName === '..') {
+        throw new SandboxJailError(
+          'SANDBOX_PATH_ESCAPED',
+          `Path "${raw}" escapes sandbox roots.`,
+        );
+      }
+      const linked = projects.get(mountName);
+      if (!linked) {
+        throw new SandboxJailError(
+          'SANDBOX_PATH_ESCAPED',
+          `Project root "/projects/${mountName}" is not linked to this Hi0 Space.`,
+        );
+      }
+      selectedRoot = linked;
+      relPart = slashIdx === -1 ? '' : afterProjects.slice(slashIdx + 1);
+    } else {
+      throw new SandboxJailError(
+        'SANDBOX_PATH_ESCAPED',
+        `Absolute path "${raw}" is outside sandbox /workspace and linked /projects/<name> roots.`,
+      );
+    }
+  }
+
+  const rawSegments = relPart.split('/');
+  const cleanSegments: string[] = [];
+  for (const seg of rawSegments) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (cleanSegments.length === 0) {
+        throw new SandboxJailError(
+          'SANDBOX_PATH_ESCAPED',
+          `Path traversal "${raw}" escapes sandbox root "${selectedRoot.virtualPrefix}".`,
+        );
+      }
+      cleanSegments.pop();
+      continue;
+    }
+    cleanSegments.push(seg);
+  }
+
+  if (cleanSegments.length === 0 && !options.allowRootDir) {
+    throw new SandboxJailError(
+      'INVALID_INPUT',
+      `Path "${raw || selectedRoot.virtualPrefix}" points to a root directory; expected a file path.`,
+    );
+  }
+
+  if (options.requireWritable && selectedRoot.readOnly) {
+    throw new SandboxJailError(
+      'READ_ONLY_ROOT',
+      `Linked root "${selectedRoot.virtualPrefix}" is read-only; writes and edits are not permitted.`,
+    );
+  }
+
+  const virtualPath =
+    cleanSegments.length === 0
+      ? selectedRoot.virtualPrefix
+      : `${selectedRoot.virtualPrefix}/${cleanSegments.join('/')}`;
+
+  // Walk every component from selectedRoot.hostRealPath to enforce symlink & realpath confinement.
+  let curHost = selectedRoot.hostRealPath;
+  for (let i = 0; i < cleanSegments.length; i += 1) {
+    const seg = cleanSegments[i]!;
+    const isLeaf = i === cleanSegments.length - 1;
+    const candidate = join(curHost, seg);
+    const lst = lstatOrNull(candidate);
+
+    if (!lst) {
+      if (isLeaf && options.allowMissingLeaf) {
+        curHost = candidate;
+        break;
+      }
+      if (!isLeaf && options.allowMissingParents) {
+        curHost = join(curHost, ...cleanSegments.slice(i));
+        break;
+      }
+      throw new SandboxJailError('NOT_FOUND', `Path does not exist: ${virtualPath}`);
+    }
+
+    if (lst.isSymbolicLink()) {
+      if (isLeaf && options.rejectLeafSymlink) {
+        throw new SandboxJailError(
+          'SANDBOX_SYMLINK_ESCAPED',
+          `Refusing to write or edit through symbolic link: ${virtualPath}`,
+        );
+      }
+      let realTarget: string;
+      try {
+        realTarget = realpathSync(candidate);
+      } catch {
+        throw new SandboxJailError(
+          'SANDBOX_SYMLINK_ESCAPED',
+          `Dangling or cyclic symbolic link rejected in sandbox: ${virtualPath}`,
+        );
+      }
+      if (!isInsideAllowedRoots(realTarget, all, options.requireWritable)) {
+        throw new SandboxJailError(
+          'SANDBOX_SYMLINK_ESCAPED',
+          `Symbolic link escapes allowed sandbox roots: ${virtualPath}`,
+        );
+      }
+      if (!isLeaf) {
+        const targetStat = statSync(realTarget);
+        if (!targetStat.isDirectory()) {
+          throw new SandboxJailError(
+            'NOT_DIRECTORY',
+            `Ancestor segment "${seg}" is not a directory in ${virtualPath}`,
+          );
+        }
+      }
+      curHost = realTarget;
+      continue;
+    }
+
+    if (!isLeaf && !lst.isDirectory()) {
+      throw new SandboxJailError(
+        'NOT_DIRECTORY',
+        `Ancestor segment "${seg}" is not a directory in ${virtualPath}`,
+      );
+    }
+    curHost = candidate;
+  }
+
+  // Final realpath check on the deepest existing path
+  let checkPath = curHost;
+  while (!existsSync(checkPath)) {
+    const parent = dirname(checkPath);
+    if (parent === checkPath) break;
+    checkPath = parent;
+  }
+  const checkReal = realpathSync(checkPath);
+  if (!isInsideAllowedRoots(checkReal, all, options.requireWritable)) {
+    throw new SandboxJailError(
+      'SANDBOX_PATH_ESCAPED',
+      `Resolved path escapes allowed sandbox roots: ${virtualPath}`,
+    );
+  }
+
+  return {
+    root: selectedRoot,
+    allRoots: all,
+    relSegments: cleanSegments,
+    virtualPath,
+    hostPath: curHost,
+  };
+}
+
+async function resolveSandboxedContainerCwd(
+  backend: SandboxExecutionBackend,
+  rawCwd: string | undefined,
+): Promise<string> {
+  const { projects } = await loadAllowedSandboxRoots(backend);
+  const trimmed = typeof rawCwd === 'string' ? rawCwd.trim() : '';
+  if (!trimmed || trimmed === '.') return '/workspace';
+  if (trimmed.includes('\0') || /^[A-Za-z]:/.test(trimmed) || trimmed.startsWith('~')) {
+    throw new SandboxJailError(
+      'SANDBOX_PATH_ESCAPED',
+      `Shell cwd "${trimmed}" is outside container /workspace and linked /projects/<name> roots.`,
+    );
+  }
+
+  const normalized = trimmed.replace(/\\/g, '/');
+  let prefix = '/workspace';
+  let relPart = normalized;
+
+  if (normalized.startsWith('/')) {
+    if (normalized === '/workspace') {
+      return '/workspace';
+    }
+    if (normalized.startsWith('/workspace/')) {
+      prefix = '/workspace';
+      relPart = normalized.slice('/workspace/'.length);
+    } else if (normalized.startsWith('/projects/')) {
+      const after = normalized.slice('/projects/'.length);
+      const slashIdx = after.indexOf('/');
+      const mountName = slashIdx === -1 ? after : after.slice(0, slashIdx);
+      if (!mountName || !projects.has(mountName)) {
+        throw new SandboxJailError(
+          'SANDBOX_PATH_ESCAPED',
+          `Shell cwd "${trimmed}" references unlinked project "/projects/${mountName}".`,
+        );
+      }
+      prefix = `/projects/${mountName}`;
+      relPart = slashIdx === -1 ? '' : after.slice(slashIdx + 1);
+    } else {
+      throw new SandboxJailError(
+        'SANDBOX_PATH_ESCAPED',
+        `Shell cwd "${trimmed}" must stay inside /workspace or linked /projects/<name>.`,
+      );
+    }
+  }
+
+  const cleanSegments: string[] = [];
+  for (const seg of relPart.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (cleanSegments.length === 0) {
+        throw new SandboxJailError(
+          'SANDBOX_PATH_ESCAPED',
+          `Shell cwd "${trimmed}" escapes "${prefix}".`,
+        );
+      }
+      cleanSegments.pop();
+      continue;
+    }
+    cleanSegments.push(seg);
+  }
+
+  return cleanSegments.length === 0 ? prefix : `${prefix}/${cleanSegments.join('/')}`;
+}
+
+function detectImageMimeType(filePath: string, headerBuf: Buffer): string | null {
+  if (
+    headerBuf.length >= 8 &&
+    headerBuf[0] === 0x89 &&
+    headerBuf[1] === 0x50 &&
+    headerBuf[2] === 0x4e &&
+    headerBuf[3] === 0x47 &&
+    headerBuf[4] === 0x0d &&
+    headerBuf[5] === 0x0a &&
+    headerBuf[6] === 0x1a &&
+    headerBuf[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (headerBuf.length >= 3 && headerBuf[0] === 0xff && headerBuf[1] === 0xd8 && headerBuf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    headerBuf.length >= 6 &&
+    headerBuf[0] === 0x47 &&
+    headerBuf[1] === 0x49 &&
+    headerBuf[2] === 0x46 &&
+    headerBuf[3] === 0x38 &&
+    (headerBuf[4] === 0x37 || headerBuf[4] === 0x39) &&
+    headerBuf[5] === 0x61
+  ) {
+    return 'image/gif';
+  }
+  if (
+    headerBuf.length >= 12 &&
+    headerBuf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    headerBuf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  const ext = extname(filePath).toLowerCase();
+  return SUPPORTED_IMAGE_EXTENSIONS[ext] ?? null;
+}
+
+function isProbablyBinary(buf: Buffer): boolean {
+  if (buf.length === 0) return false;
+  if (
+    buf.length >= 2 &&
+    ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff))
+  ) {
+    return false;
+  }
+  const sampleLen = Math.min(buf.length, 8_192);
+  let suspicious = 0;
+  for (let i = 0; i < sampleLen; i += 1) {
+    const b = buf[i]!;
+    if (b === 0x00) return true;
+    if (b < 0x07 || (b > 0x0d && b < 0x20 && b !== 0x1b)) {
+      suspicious += 1;
+    }
+  }
+  return suspicious / sampleLen > 0.25;
+}
+
+function readRegularFileBytes(
+  filePath: string,
+  options?: { maxBytes?: number; failIfLargerThan?: number },
+): { data: Buffer; size: number } {
+  const st = statSync(filePath);
+  if (st.isDirectory()) {
+    throw new SandboxJailError('IS_DIRECTORY', 'Target path is a directory, not a file.');
+  }
+  if (!st.isFile()) {
+    throw new SandboxJailError('INVALID_INPUT', 'Target path is not a regular file.');
+  }
+  if (options?.failIfLargerThan !== undefined && st.size > options.failIfLargerThan) {
+    throw new SandboxJailError(
+      'FILE_TOO_LARGE',
+      `File size (${st.size} bytes) exceeds limit (${options.failIfLargerThan} bytes).`,
+    );
+  }
+  const fd = openSync(filePath, fsConstants.O_RDONLY);
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) {
+      throw new SandboxJailError('INVALID_INPUT', 'Target changed during open and is not a regular file.');
+    }
+    if (options?.failIfLargerThan !== undefined && fst.size > options.failIfLargerThan) {
+      throw new SandboxJailError(
+        'FILE_TOO_LARGE',
+        `File size (${fst.size} bytes) exceeds limit (${options.failIfLargerThan} bytes).`,
+      );
+    }
+    const toRead =
+      options?.maxBytes !== undefined ? Math.min(fst.size, Math.max(0, options.maxBytes)) : fst.size;
+    const buf = Buffer.allocUnsafe(toRead);
+    let offset = 0;
+    while (offset < toRead) {
+      const n = readSync(fd, buf, offset, toRead - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return {
+      data: offset === toRead ? buf : buf.subarray(0, offset),
+      size: fst.size,
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function ensureConfinedParentDirectory(
+  targetHostPath: string,
+  allowedRoots: readonly AllowedSandboxRoot[],
+): string {
+  const parentDir = dirname(targetHostPath);
+  const missing: string[] = [];
+  let cur = parentDir;
+
+  while (!existsSync(cur)) {
+    const nextParent = dirname(cur);
+    if (nextParent === cur) break;
+    missing.unshift(basename(cur));
+    cur = nextParent;
+  }
+
+  const existingLst = lstatSync(cur);
+  let curReal = existingLst.isSymbolicLink() ? realpathSync(cur) : realpathSync(cur);
+  if (!isInsideAllowedRoots(curReal, allowedRoots, true)) {
+    throw new SandboxJailError(
+      'SANDBOX_PATH_ESCAPED',
+      'Parent directory resolves outside writable sandbox roots.',
+    );
+  }
+
+  for (const part of missing) {
+    curReal = join(curReal, part);
+    try {
+      mkdirSync(curReal, { mode: 0o755 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+        throw err;
+      }
+    }
+    const createdLst = lstatSync(curReal);
+    if (createdLst.isSymbolicLink()) {
+      throw new SandboxJailError(
+        'SANDBOX_SYMLINK_ESCAPED',
+        `Symlink directory component rejected during parent mkdir: ${part}`,
+      );
+    }
+    if (!createdLst.isDirectory()) {
+      throw new SandboxJailError('NOT_DIRECTORY', `Parent segment "${part}" is not a directory.`);
+    }
+  }
+
+  const finalParentReal = realpathSync(parentDir);
+  if (!isInsideAllowedRoots(finalParentReal, allowedRoots, true)) {
+    throw new SandboxJailError(
+      'SANDBOX_PATH_ESCAPED',
+      'Parent directory resolves outside writable sandbox roots.',
+    );
+  }
+  return finalParentReal;
+}
+
+function atomicWriteSandboxFile(
+  resolved: ResolvedSandboxTarget,
+  content: string,
+): { bytes: number; lines: number } {
+  const buf = Buffer.from(content, 'utf8');
+  if (buf.length > MAX_WRITE_FILE_BYTES) {
+    throw new SandboxJailError(
+      'FILE_TOO_LARGE',
+      `Content (${buf.length} bytes) exceeds maximum single-file write size (${MAX_WRITE_FILE_BYTES} bytes).`,
+    );
+  }
+
+  const parentReal = ensureConfinedParentDirectory(resolved.hostPath, resolved.allRoots);
+  const leafName = basename(resolved.hostPath);
+  const finalTarget = join(parentReal, leafName);
+
+  let mode = 0o644;
+  const existing = lstatOrNull(finalTarget);
+  if (existing) {
+    if (existing.isSymbolicLink()) {
+      throw new SandboxJailError(
+        'SANDBOX_SYMLINK_ESCAPED',
+        `Refusing to write through symbolic link: ${resolved.virtualPath}`,
+      );
+    }
+    if (existing.isDirectory()) {
+      throw new SandboxJailError(
+        'IS_DIRECTORY',
+        `Refusing to overwrite directory: ${resolved.virtualPath}`,
+      );
+    }
+    mode = existing.mode & 0o777 || 0o644;
+  }
+
+  const tmpPath = join(
+    parentReal,
+    `.${leafName}.hi0tmp.${process.pid}.${randomBytes(6).toString('hex')}`,
+  );
+  const openFlags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    fsConstants.O_EXCL |
+    (fsConstants.O_NOFOLLOW ?? 0);
+
+  const fd = openSync(tmpPath, openFlags, mode);
+  let closed = false;
+  try {
+    let offset = 0;
+    while (offset < buf.length) {
+      offset += writeSync(fd, buf, offset, buf.length - offset);
+    }
+    closeSync(fd);
+    closed = true;
+
+    const recheck = lstatOrNull(finalTarget);
+    if (recheck) {
+      if (recheck.isSymbolicLink()) {
+        throw new SandboxJailError(
+          'SANDBOX_SYMLINK_ESCAPED',
+          `Refusing to write through symbolic link: ${resolved.virtualPath}`,
+        );
+      }
+      if (recheck.isDirectory()) {
+        throw new SandboxJailError(
+          'IS_DIRECTORY',
+          `Refusing to overwrite directory: ${resolved.virtualPath}`,
+        );
+      }
+    }
+
+    renameSync(tmpPath, finalTarget);
+  } catch (err) {
+    if (!closed) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close failure
+      }
+    }
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore temp cleanup failure
+    }
+    throw err;
+  }
+
+  const lines = content.length === 0 ? 0 : content.split(/\r?\n/).length;
+  return { bytes: buf.length, lines };
+}
+
+/**
+ * Trim incomplete trailing UTF-8 sequence from a head slice.
+ */
+export function trimUtf8HeadBuffer(buf: Buffer, maxBytes: number): string {
+  if (maxBytes <= 0 || buf.length === 0) return '';
+  if (buf.length <= maxBytes) return buf.toString('utf8');
+  let end = maxBytes;
+  // Walk back at most 3 continuation bytes to see if a multi-byte sequence was split at `end`
+  let i = end - 1;
+  let contCount = 0;
+  while (i >= 0 && contCount < 3 && (buf[i]! & 0xc0) === 0x80) {
+    i -= 1;
+    contCount += 1;
+  }
+  if (i >= 0) {
+    const lead = buf[i]!;
+    let expectedLen = 1;
+    if ((lead & 0x80) === 0x00) expectedLen = 1;
+    else if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+    else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+    else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+    else {
+      // Orphan continuation byte
+      end = i;
+    }
+    if (i + expectedLen > end) {
+      end = i;
+    }
+  }
+  return buf.subarray(0, Math.max(0, end)).toString('utf8');
+}
+
+/**
+ * Trim incomplete leading UTF-8 continuation bytes from a tail slice.
+ */
+export function trimUtf8TailBuffer(buf: Buffer, maxBytes: number): string {
+  if (maxBytes <= 0 || buf.length === 0) return '';
+  if (buf.length <= maxBytes) return buf.toString('utf8');
+  let start = buf.length - maxBytes;
+  while (start < buf.length && (buf[start]! & 0xc0) === 0x80) {
+    start += 1;
+  }
+  return buf.subarray(start).toString('utf8');
+}
+
+/**
+ * Head + tail UTF-8 byte-budget formatter guaranteeing `Buffer.byteLength(output, 'utf8') <= maxBytes`.
+ */
+export function truncateHeadTailUtf8(text: string, maxBytes: number): {
+  text: string;
+  truncated: boolean;
+  originalBytes: number;
+  omittedBytes: number;
+} {
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.length <= maxBytes) {
+    return { text, truncated: false, originalBytes: buf.length, omittedBytes: 0 };
+  }
+  // Reserve space for truncation notice
+  const estimatedNotice = `\n... [truncated ${buf.length} bytes (head + tail preserved)] ...\n`;
+  const noticeReserve = Buffer.byteLength(estimatedNotice, 'utf8') + 24;
+  if (maxBytes <= noticeReserve + 16) {
+    const clipped = trimUtf8HeadBuffer(buf, maxBytes);
+    return {
+      text: clipped,
+      truncated: true,
+      originalBytes: buf.length,
+      omittedBytes: Math.max(0, buf.length - Buffer.byteLength(clipped, 'utf8')),
+    };
+  }
+  const payloadBudget = maxBytes - noticeReserve;
+  const headBudget = Math.ceil(payloadBudget * 0.5);
+  const tailBudget = payloadBudget - headBudget;
+  const head = trimUtf8HeadBuffer(buf, headBudget);
+  const tail = trimUtf8TailBuffer(buf, tailBudget);
+  const keptBytes = Buffer.byteLength(head, 'utf8') + Buffer.byteLength(tail, 'utf8');
+  const omittedBytes = Math.max(0, buf.length - keptBytes);
+  const marker = `\n... [truncated ${omittedBytes} bytes (head + tail preserved)] ...\n`;
+  const combined = `${head}${marker}${tail}`;
+  if (Buffer.byteLength(combined, 'utf8') > maxBytes) {
+    return {
+      text: trimUtf8HeadBuffer(Buffer.from(combined, 'utf8'), maxBytes),
+      truncated: true,
+      originalBytes: buf.length,
+      omittedBytes,
+    };
+  }
+  return {
+    text: combined,
+    truncated: true,
+    originalBytes: buf.length,
+    omittedBytes,
+  };
+}
+
+/**
+ * Bounded head + tail ring buffer used while streaming large container stdout/stderr
+ * so memory never grows unbounded even if a command emits hundreds of megabytes.
+ */
+class HeadTailByteRing {
+  private readonly headCap: number;
+  private readonly tailCap: number;
+  private headChunks: Buffer[] = [];
+  private headBytes = 0;
+  private tailBuf: Buffer = Buffer.alloc(0);
+  private totalBytes = 0;
+
+  constructor(maxKeptBytes: number) {
+    this.headCap = Math.ceil(maxKeptBytes * 0.5);
+    this.tailCap = Math.max(1024, maxKeptBytes - this.headCap);
+  }
+
+  append(chunk: string): void {
+    if (!chunk) return;
+    const buf = Buffer.from(chunk, 'utf8');
+    if (buf.length === 0) return;
+    this.totalBytes += buf.length;
+
+    if (this.headBytes < this.headCap) {
+      const need = this.headCap - this.headBytes;
+      if (buf.length <= need) {
+        this.headChunks.push(buf);
+        this.headBytes += buf.length;
+        return;
+      }
+      this.headChunks.push(buf.subarray(0, need));
+      this.headBytes += need;
+      const overflow = buf.subarray(need);
+      this.appendToTail(overflow);
+      return;
+    }
+    this.appendToTail(buf);
+  }
+
+  private appendToTail(buf: Buffer): void {
+    if (buf.length >= this.tailCap) {
+      this.tailBuf = Buffer.from(buf.subarray(buf.length - this.tailCap));
+      return;
+    }
+    const combinedLen = this.tailBuf.length + buf.length;
+    if (combinedLen <= this.tailCap) {
+      this.tailBuf = Buffer.concat([this.tailBuf, buf], combinedLen);
+      return;
+    }
+    const keepOld = this.tailCap - buf.length;
+    this.tailBuf = Buffer.concat([this.tailBuf.subarray(this.tailBuf.length - keepOld), buf], this.tailCap);
+  }
+
+  getTotalBytes(): number {
+    return this.totalBytes;
+  }
+
+  render(budgetBytes: number): string {
+    const headRaw = Buffer.concat(this.headChunks, this.headBytes);
+    if (this.tailBuf.length === 0 && headRaw.length <= budgetBytes) {
+      return headRaw.toString('utf8');
+    }
+    if (this.totalBytes <= this.headBytes + this.tailBuf.length) {
+      const full = Buffer.concat([headRaw, this.tailBuf], headRaw.length + this.tailBuf.length);
+      return truncateHeadTailUtf8(full.toString('utf8'), budgetBytes).text;
+    }
+    const reserve = 88;
+    if (budgetBytes <= reserve + 16) {
+      return trimUtf8HeadBuffer(headRaw, budgetBytes);
+    }
+    const payloadBudget = budgetBytes - reserve;
+    const hBudget = Math.min(headRaw.length, Math.ceil(payloadBudget * 0.5));
+    const tBudget = Math.min(this.tailBuf.length, payloadBudget - hBudget);
+    const headStr = trimUtf8HeadBuffer(headRaw, hBudget);
+    const tailStr = trimUtf8TailBuffer(this.tailBuf, tBudget);
+    const omitted = Math.max(
+      0,
+      this.totalBytes - Buffer.byteLength(headStr, 'utf8') - Buffer.byteLength(tailStr, 'utf8'),
+    );
+    const notice = `\n... [truncated ${omitted} bytes (head + tail preserved)] ...\n`;
+    const combined = `${headStr}${notice}${tailStr}`;
+    if (Buffer.byteLength(combined, 'utf8') > budgetBytes) {
+      return trimUtf8HeadBuffer(Buffer.from(combined, 'utf8'), budgetBytes);
+    }
+    return combined;
+  }
+}
+
+function expandSimpleBraces(pattern: string): string[] {
+  const open = pattern.indexOf('{');
+  if (open === -1) return [pattern];
+  const close = pattern.indexOf('}', open + 1);
+  if (close === -1) return [pattern];
+  const prefix = pattern.slice(0, open);
+  const suffix = pattern.slice(close + 1);
+  const alts = pattern
+    .slice(open + 1, close)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (alts.length === 0) return [pattern];
+  const results: string[] = [];
+  for (const alt of alts.slice(0, 16)) {
+    for (const expanded of expandSimpleBraces(`${prefix}${alt}${suffix}`)) {
+      results.push(expanded);
+      if (results.length >= 32) return results;
+    }
+  }
+  return results;
+}
+
+function globToSingleRegExp(rawPattern: string): RegExp {
+  const pat = rawPattern
+    .replace(/\\/g, '/')
+    .replace(/^(?:\.\/)+/, '')
+    .replace(/^\/+/, '');
+  let regex = '^';
+  let i = 0;
+  while (i < pat.length) {
+    const ch = pat[i]!;
+    if (ch === '*') {
+      if (pat[i + 1] === '*') {
+        if (pat[i + 2] === '/') {
+          // Zero or more directory levels
+          regex += '(?:[^/]+/)*';
+          i += 3;
+          continue;
+        }
+        regex += '.*';
+        i += 2;
+        continue;
+      }
+      regex += '[^/]*';
+      i += 1;
+      continue;
+    }
+    if (ch === '?') {
+      regex += '[^/]';
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      const closeIdx = pat.indexOf(']', i + 1);
+      if (closeIdx !== -1) {
+        let cls = pat.slice(i + 1, closeIdx);
+        if (cls.startsWith('!')) {
+          cls = `^${cls.slice(1)}`;
+        }
+        cls = cls.replace(/\\/g, '\\\\');
+        regex += `[${cls}]`;
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    if ('+.^$|()\\{}'.includes(ch)) {
+      regex += `\\${ch}`;
+    } else {
+      regex += ch;
+    }
+    i += 1;
+  }
+  regex += '$';
+  return new RegExp(regex);
+}
+
+export function compileGlobMatcher(rawPattern: string): (relPosixPath: string) => boolean {
+  const trimmed = rawPattern.trim().replace(/\\/g, '/');
+  const variants = expandSimpleBraces(trimmed || '*');
+  const regexes = variants.map((v) => globToSingleRegExp(v));
+  return (relPosixPath: string) => {
+    const normalized = relPosixPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    return regexes.some((re) => re.test(normalized));
+  };
+}
+
+function patternExplicitlyNamesDir(rawPattern: string | undefined, dirName: string): boolean {
+  if (!rawPattern) return false;
+  const norm = rawPattern.replace(/\\/g, '/');
+  const escaped = dirName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|/)${escaped}(?:/|$)`).test(norm);
+}
+
+interface WalkedSandboxFile {
+  relPosixPath: string;
+  virtualPath: string;
+  hostRealPath: string;
+}
+
+function walkConfinedFiles(params: {
+  baseHostPath: string;
+  baseVirtualPath: string;
+  allowedRoots: readonly AllowedSandboxRoot[];
+  includeGit: boolean;
+  includeNodeModules: boolean;
+  signal?: AbortSignal;
+  maxFiles?: number;
+}): WalkedSandboxFile[] {
+  const {
+    baseHostPath,
+    baseVirtualPath,
+    allowedRoots,
+    includeGit,
+    includeNodeModules,
+    signal,
+    maxFiles = 25_000,
+  } = params;
+
+  const baseReal = realpathSync(baseHostPath);
+  const visitedDirs = new Set<string>([normalizeComparableHostPath(baseReal)]);
+  const files: WalkedSandboxFile[] = [];
+
+  const visit = (hostDir: string, relPrefix: string) => {
+    if (signal?.aborted || files.length >= maxFiles) return;
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(hostDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+    for (const entry of entries) {
+      if (signal?.aborted || files.length >= maxFiles) return;
+      const name = entry.name;
+      if (name === '.git' && !includeGit) continue;
+      if (name === 'node_modules' && !includeNodeModules) continue;
+
+      const relPosix = relPrefix ? `${relPrefix}/${name}` : name;
+      const childPath = join(hostDir, name);
+
+      if (entry.isSymbolicLink()) {
+        let targetReal: string;
+        try {
+          targetReal = realpathSync(childPath);
+        } catch {
+          // Skip dangling/cyclic symlinks
+          continue;
+        }
+        if (!isInsideAllowedRoots(targetReal, allowedRoots, false)) {
+          // Never expose or traverse symlinks escaping sandbox roots
+          continue;
+        }
+        let targetStat: Stats;
+        try {
+          targetStat = statSync(targetReal);
+        } catch {
+          continue;
+        }
+        if (targetStat.isDirectory()) {
+          const normKey = normalizeComparableHostPath(targetReal);
+          if (visitedDirs.has(normKey)) continue;
+          visitedDirs.add(normKey);
+          visit(targetReal, relPosix);
+        } else if (targetStat.isFile()) {
+          files.push({
+            relPosixPath: relPosix,
+            virtualPath: posix.join(baseVirtualPath, relPosix),
+            hostRealPath: targetReal,
+          });
+        }
+        continue;
+      }
+
+      if (entry.isDirectory()) {
+        let dirReal: string;
+        try {
+          dirReal = realpathSync(childPath);
+        } catch {
+          continue;
+        }
+        if (!isInsideAllowedRoots(dirReal, allowedRoots, false)) continue;
+        const normKey = normalizeComparableHostPath(dirReal);
+        if (visitedDirs.has(normKey)) continue;
+        visitedDirs.add(normKey);
+        visit(dirReal, relPosix);
+      } else if (entry.isFile()) {
+        files.push({
+          relPosixPath: relPosix,
+          virtualPath: posix.join(baseVirtualPath, relPosix),
+          hostRealPath: childPath,
+        });
+      }
+    }
+  };
+
+  visit(baseReal, '');
+  return files;
+}
+
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(value)));
+}
+
+function emitActivity(
+  backend: SandboxExecutionBackend,
+  event: SandboxToolActivityEvent,
+): void {
+  try {
+    backend.onActivity?.(event);
+  } catch {
+    // Telemetry hooks must never break tool execution
+  }
+}
+
+function mapErrorCode(err: unknown): ErrorCode {
+  if (err instanceof SandboxJailError) {
+    if (err.code === 'HUMAN_IN_CONTROL') return 'HUMAN_IN_CONTROL';
+    if (err.code === 'CONTAINER_OFFLINE') return 'EXEC_FAILED';
+    if (err.code === 'CANCELLED') return 'TIMEOUT';
+    return 'ACTION_BLOCKED';
+  }
+  return 'EXEC_FAILED';
+}
+
+function formatBoundedShellOutput(
+  res: {
+    exitCode: number;
+    cwd: string;
+    timedOut?: boolean;
+    aborted?: boolean;
+    stdoutRing: HeadTailByteRing;
+    stderrRing: HeadTailByteRing;
+  },
+  maxTotalBytes: number = MAX_TOOL_RESULT_BYTES,
+): string {
+  const statusNotes: string[] = [`exit_code: ${res.exitCode}`, `cwd: ${res.cwd}`];
+  if (res.timedOut) statusNotes.push('timed_out: true');
+  if (res.aborted) statusNotes.push('cancelled: true');
+  const header = `${statusNotes.join(' | ')}\n`;
+
+  const stdoutBytes = res.stdoutRing.getTotalBytes();
+  const stderrBytes = res.stderrRing.getTotalBytes();
+  if (stdoutBytes === 0 && stderrBytes === 0) {
+    return `${header}(no output)`;
+  }
+
+  const labelOverhead = 48;
+  const remaining = Math.max(256, maxTotalBytes - Buffer.byteLength(header, 'utf8') - labelOverhead);
+
+  let stdoutBudget = remaining;
+  let stderrBudget = 0;
+  if (stdoutBytes > 0 && stderrBytes > 0) {
+    if (stdoutBytes + stderrBytes <= remaining) {
+      stdoutBudget = stdoutBytes;
+      stderrBudget = stderrBytes;
+    } else if (stderrBytes <= Math.floor(remaining * 0.25)) {
+      stderrBudget = stderrBytes;
+      stdoutBudget = remaining - stderrBudget;
+    } else if (stdoutBytes <= Math.floor(remaining * 0.5)) {
+      stdoutBudget = stdoutBytes;
+      stderrBudget = remaining - stdoutBudget;
+    } else {
+      stdoutBudget = Math.floor(remaining * 0.7);
+      stderrBudget = remaining - stdoutBudget;
+    }
+  } else if (stderrBytes > 0) {
+    stdoutBudget = 0;
+    stderrBudget = remaining;
+  }
+
+  const parts: string[] = [header];
+  if (stdoutBytes > 0 && stdoutBudget > 0) {
+    parts.push(`stdout:\n${res.stdoutRing.render(stdoutBudget)}`);
+  }
+  if (stderrBytes > 0 && stderrBudget > 0) {
+    parts.push(`${stdoutBytes > 0 ? '\n' : ''}stderr:\n${res.stderrRing.render(stderrBudget)}`);
+  }
+
+  const joined = parts.join('');
+  if (Buffer.byteLength(joined, 'utf8') <= maxTotalBytes) {
+    return joined;
+  }
+  return truncateHeadTailUtf8(joined, maxTotalBytes).text;
+}
+
+/**
+ * Create the 6 Sandboxed `fx` Kernel Coding Primitives (`FxAgentHostTool[]`).
+ *
+ * Read-only tools (`read_file`, `glob_files`, `grep_files`) declare
+ * `{ idempotent: true, writes: false }` so `libfx` parallelizes up to 16 reads,
+ * while mutating/execution tools (`edit_file`, `write_file`, `shell`) declare
+ * `{ idempotent: false, writes: true }` so `libfx` serializes them safely.
+ */
+export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAgentHostTool[] {
+  const wrapTool = <TInput extends Record<string, unknown>>(
+    toolName: SandboxKernelToolName,
+    summarize: (input: TInput) => string,
+    fn: (input: TInput, context: FxToolContext) => Promise<string | FxToolResult>,
+  ) => {
+    return async (rawInput: TInput, context: FxToolContext): Promise<string | FxToolResult> => {
+      const input = (rawInput && typeof rawInput === 'object' ? rawInput : {}) as TInput;
+      const startedAt = Date.now();
+      const callId = context?.executionId || `${toolName}_${startedAt}`;
+      const sessionId = context?.sessionId || 'managed';
+      const summary = summarize(input);
+
+      try {
+        await enforceControlGate(backend);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        emitActivity(backend, {
+          phase: 'blocked',
+          toolName,
+          callId,
+          sessionId,
+          input,
+          summary,
+          ok: false,
+          isError: true,
+          errorCode: 'HUMAN_IN_CONTROL',
+          outputPreview: msg,
+          elapsedMs: Date.now() - startedAt,
+        });
+        return makeToolErrorResult('HUMAN_IN_CONTROL', msg);
+      }
+
+      emitActivity(backend, {
+        phase: 'start',
+        toolName,
+        callId,
+        sessionId,
+        input,
+        summary,
+      });
+
+      try {
+        const out = await fn(input, context);
+        const isErr = typeof out !== 'string' && out.isError === true;
+        const textPreview = (typeof out === 'string' ? out : out.text).slice(0, 400);
+        emitActivity(backend, {
+          phase: 'done',
+          toolName,
+          callId,
+          sessionId,
+          input,
+          summary,
+          ok: !isErr,
+          isError: isErr,
+          ...(isErr ? { errorCode: 'EXEC_FAILED' as const } : {}),
+          outputPreview: textPreview,
+          elapsedMs: Date.now() - startedAt,
+        });
+        return out;
+      } catch (err) {
+        const code = err instanceof SandboxJailError ? err.code : 'EXEC_FAILED';
+        const msg = err instanceof Error ? err.message : String(err);
+        emitActivity(backend, {
+          phase: code === 'HUMAN_IN_CONTROL' ? 'blocked' : 'done',
+          toolName,
+          callId,
+          sessionId,
+          input,
+          summary,
+          ok: false,
+          isError: true,
+          errorCode: mapErrorCode(err),
+          outputPreview: `[${code}] ${msg}`.slice(0, 400),
+          elapsedMs: Date.now() - startedAt,
+        });
+        return makeToolErrorResult(code, msg);
+      }
+    };
+  };
+
+  const readFileTool: FxAgentHostTool<{
+    path: string;
+    start_line?: number;
+    line_count?: number;
+  }> = {
+    name: 'read_file',
+    description:
+      'Read numbered lines from a UTF-8 file or inspect an image (PNG/JPEG/GIF/WebP <= 3.75 MiB) inside the Hi0 /workspace sandbox (or linked /projects/<name>). 1-based start_line, default 250 lines, max 1000 lines, 128 KiB byte cap.',
+    idempotent: true,
+    writes: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'File path relative to /workspace (or /workspace/... or /projects/<name>/...).',
+        },
+        start_line: {
+          type: 'integer',
+          minimum: 1,
+          description: '1-based starting line number (default 1).',
+        },
+        line_count: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_READ_LINE_COUNT,
+          description: `Number of lines to read (default ${DEFAULT_READ_LINE_COUNT}, max ${MAX_READ_LINE_COUNT}).`,
+        },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+    execute: wrapTool(
+      'read_file',
+      (input) => `read_file ${typeof input.path === 'string' ? input.path : ''}`.trim(),
+      async (input) => {
+        if (typeof input.path !== 'string' || !input.path.trim()) {
+          throw new SandboxJailError('INVALID_INPUT', '`path` is required for read_file.');
+        }
+        const resolved = await resolveSandboxedPath(backend, input.path, {
+          allowRootDir: false,
+          allowMissingParents: false,
+          allowMissingLeaf: false,
+          requireWritable: false,
+          rejectLeafSymlink: false,
+        });
+
+        const st = statSync(resolved.hostPath);
+        if (st.isDirectory()) {
+          throw new SandboxJailError(
+            'IS_DIRECTORY',
+            `"${resolved.virtualPath}" is a directory. Use glob_files to list files inside a directory.`,
+          );
+        }
+
+        const headerSample = readRegularFileBytes(resolved.hostPath, { maxBytes: 32 });
+        const imageMime = detectImageMimeType(resolved.hostPath, headerSample.data);
+        if (imageMime) {
+          if (headerSample.size > MAX_IMAGE_FILE_BYTES) {
+            throw new SandboxJailError(
+              'IMAGE_TOO_LARGE',
+              `Image "${resolved.virtualPath}" is ${headerSample.size} bytes, exceeding the 3.75 MiB (${MAX_IMAGE_FILE_BYTES} bytes) multimodal attachment limit.`,
+            );
+          }
+          const { data } = readRegularFileBytes(resolved.hostPath, {
+            failIfLargerThan: MAX_IMAGE_FILE_BYTES,
+          });
+          const base64 = data.toString('base64');
+          const img: SandboxImageAttachment = {
+            type: 'image',
+            mimeType: imageMime,
+            mediaType: imageMime,
+            data: base64,
+          };
+          return {
+            type: 'libfx.tool-result',
+            text: `Read image ${resolved.virtualPath} (${imageMime}, ${data.length} bytes)`,
+            images: [img],
+          };
+        }
+
+        // Read text file (cap raw disk read so multi-GB files never exhaust memory)
+        const MAX_RAW_TEXT_SCAN_BYTES = 16 * 1024 * 1024;
+        const { data: rawBuf, size: totalFileBytes } = readRegularFileBytes(resolved.hostPath, {
+          maxBytes: MAX_RAW_TEXT_SCAN_BYTES,
+        });
+        if (isProbablyBinary(rawBuf)) {
+          throw new SandboxJailError(
+            'BINARY_FILE',
+            `"${resolved.virtualPath}" (${totalFileBytes} bytes) is a binary file and cannot be read as UTF-8 text.`,
+          );
+        }
+
+        const text =
+          rawBuf.length < totalFileBytes
+            ? trimUtf8HeadBuffer(rawBuf, rawBuf.length)
+            : rawBuf.toString('utf8');
+
+        if (text.length === 0 && totalFileBytes === 0) {
+          return `${resolved.virtualPath} (empty file, 0 lines)`;
+        }
+
+        const allLines = text.split(/\r?\n/);
+        const totalLines = allLines.length;
+        const startLine = clampInt(input.start_line, 1, 1, Math.max(1, totalLines + 1));
+        const lineCount = clampInt(
+          input.line_count,
+          DEFAULT_READ_LINE_COUNT,
+          1,
+          MAX_READ_LINE_COUNT,
+        );
+
+        if (startLine > totalLines) {
+          return `${resolved.virtualPath}: start_line ${startLine} is past end of file (${totalLines} total lines).`;
+        }
+
+        const maxEndLine = Math.min(totalLines, startLine + lineCount - 1);
+        const padWidth = String(maxEndLine).length;
+        const outputLines: string[] = [];
+        const footerReserveBytes = 192;
+        const contentBudget = MAX_READ_FILE_BYTES - footerReserveBytes;
+        let usedBytes = 0;
+        let lastIncludedLine = startLine - 1;
+        let hitByteCap = false;
+
+        for (let lineNo = startLine; lineNo <= maxEndLine; lineNo += 1) {
+          const rawLine = allLines[lineNo - 1] ?? '';
+          const prefix = `${String(lineNo).padStart(padWidth, ' ')}| `;
+          const formatted = `${prefix}${rawLine}`;
+          const lineBytes = Buffer.byteLength(formatted, 'utf8') + 1;
+
+          if (usedBytes + lineBytes > contentBudget) {
+            if (outputLines.length === 0) {
+              // Single ultra-long line (e.g. minified bundle): clip cleanly within byte budget
+              const remain = Math.max(64, contentBudget - Buffer.byteLength(prefix, 'utf8') - 32);
+              const clipped = trimUtf8HeadBuffer(Buffer.from(rawLine, 'utf8'), remain);
+              outputLines.push(`${prefix}${clipped} ... [line truncated at 128 KiB cap]`);
+              lastIncludedLine = lineNo;
+            }
+            hitByteCap = true;
+            break;
+          }
+
+          outputLines.push(formatted);
+          usedBytes += lineBytes;
+          lastIncludedLine = lineNo;
+        }
+
+        const moreLinesRemain = lastIncludedLine < totalLines || rawBuf.length < totalFileBytes;
+        const footerParts = [
+          `[${resolved.virtualPath}: lines ${startLine}-${lastIncludedLine} of ${totalLines}${rawBuf.length < totalFileBytes ? '+' : ''}]`,
+        ];
+        if (hitByteCap) {
+          footerParts.push(
+            `[Output capped at 128 KiB; pass start_line=${lastIncludedLine + 1} to continue]`,
+          );
+        } else if (moreLinesRemain) {
+          footerParts.push(`[Pass start_line=${lastIncludedLine + 1} to read further]`);
+        }
+
+        return `${outputLines.join('\n')}\n${footerParts.join(' ')}`;
+      },
+    ),
+  };
+
+  const globFilesTool: FxAgentHostTool<{
+    pattern: string;
+    path?: string;
+    mode?: 'matches' | 'count';
+  }> = {
+    name: 'glob_files',
+    description:
+      'Find files by glob pattern inside the Hi0 /workspace sandbox (or linked /projects/<name>). Skips .git and node_modules by default unless named in pattern; caps listed matches at 200 with total count hint.',
+    idempotent: true,
+    writes: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pattern: {
+          type: 'string',
+          description: 'Glob pattern such as "**/*.ts", "src/*.tsx", or "*.json".',
+        },
+        path: {
+          type: 'string',
+          description: 'Optional directory inside /workspace or /projects/<name> (defaults to /workspace).',
+        },
+        mode: {
+          type: 'string',
+          enum: ['matches', 'count'],
+          description: 'Return listed file paths ("matches", default, max 200) or total match count ("count").',
+        },
+      },
+      required: ['pattern'],
+      additionalProperties: false,
+    },
+    execute: wrapTool(
+      'glob_files',
+      (input) => `glob_files ${typeof input.pattern === 'string' ? input.pattern : ''}`.trim(),
+      async (input, context) => {
+        if (typeof input.pattern !== 'string' || !input.pattern.trim()) {
+          throw new SandboxJailError('INVALID_INPUT', '`pattern` is required for glob_files.');
+        }
+        if (input.pattern.includes('..')) {
+          throw new SandboxJailError(
+            'SANDBOX_PATH_ESCAPED',
+            '`..` segments are not permitted in glob_files pattern.',
+          );
+        }
+
+        const resolved = await resolveSandboxedPath(backend, input.path, {
+          allowRootDir: true,
+          allowMissingParents: false,
+          allowMissingLeaf: false,
+          requireWritable: false,
+          rejectLeafSymlink: false,
+        });
+
+        const st = statSync(resolved.hostPath);
+        if (!st.isDirectory()) {
+          throw new SandboxJailError(
+            'NOT_DIRECTORY',
+            `"${resolved.virtualPath}" is not a directory.`,
+          );
+        }
+
+        const includeGit =
+          patternExplicitlyNamesDir(input.pattern, '.git') ||
+          patternExplicitlyNamesDir(resolved.virtualPath, '.git');
+        const includeNodeModules =
+          patternExplicitlyNamesDir(input.pattern, 'node_modules') ||
+          patternExplicitlyNamesDir(resolved.virtualPath, 'node_modules');
+
+        const matcher = compileGlobMatcher(input.pattern);
+        const candidates = walkConfinedFiles({
+          baseHostPath: resolved.hostPath,
+          baseVirtualPath: resolved.virtualPath,
+          allowedRoots: resolved.allRoots,
+          includeGit,
+          includeNodeModules,
+          signal: context.signal,
+        });
+
+        const matched: string[] = [];
+        for (const file of candidates) {
+          if (matcher(file.relPosixPath)) {
+            matched.push(file.virtualPath);
+          }
+        }
+
+        const mode = input.mode === 'count' ? 'count' : 'matches';
+        if (mode === 'count') {
+          return `${matched.length} matching files in ${resolved.virtualPath} for pattern "${input.pattern}".`;
+        }
+
+        if (matched.length === 0) {
+          return `No files matched "${input.pattern}" in ${resolved.virtualPath}.`;
+        }
+
+        const listed = matched.slice(0, MAX_GLOB_LISTED_MATCHES);
+        if (matched.length > MAX_GLOB_LISTED_MATCHES) {
+          return `${listed.join('\n')}\n... [Showing ${MAX_GLOB_LISTED_MATCHES} of ${matched.length} total matching files; narrow pattern or path to view more]`;
+        }
+        return `${listed.join('\n')}\n[${matched.length} matching file${matched.length === 1 ? '' : 's'}]`;
+      },
+    ),
+  };
+
+  const grepFilesTool: FxAgentHostTool<{
+    pattern: string;
+    path?: string;
+    include?: string;
+    case_insensitive?: boolean;
+    mode?: 'matches' | 'files_with_matches' | 'count';
+    head_limit?: number;
+    offset?: number;
+    context_lines?: number;
+  }> = {
+    name: 'grep_files',
+    description:
+      'Literal plain-text search across files inside the Hi0 /workspace sandbox (or linked /projects/<name>). Supports include glob, case_insensitive, mode ("matches" | "files_with_matches" | "count"), head_limit, offset, and context_lines.',
+    idempotent: true,
+    writes: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pattern: {
+          type: 'string',
+          description: 'Non-empty literal plain-text string to search for.',
+        },
+        path: {
+          type: 'string',
+          description: 'Optional directory or single file path inside /workspace or /projects/<name>.',
+        },
+        include: {
+          type: 'string',
+          description: 'Optional file glob filter (e.g. "*.ts" or "src/**/*.tsx").',
+        },
+        case_insensitive: {
+          type: 'boolean',
+          description: 'Case-insensitive literal search when true (default false).',
+        },
+        mode: {
+          type: 'string',
+          enum: ['matches', 'files_with_matches', 'count'],
+          description: 'Output mode (default "matches").',
+        },
+        head_limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_GREP_HEAD_LIMIT,
+          description: `Maximum items to return after offset (default ${DEFAULT_GREP_HEAD_LIMIT}, max ${MAX_GREP_HEAD_LIMIT}).`,
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          description: '0-based result offset for pagination (default 0).',
+        },
+        context_lines: {
+          type: 'integer',
+          minimum: 0,
+          maximum: MAX_GREP_CONTEXT_LINES,
+          description: 'Number of surrounding context lines around each match (0-10, default 0).',
+        },
+      },
+      required: ['pattern'],
+      additionalProperties: false,
+    },
+    execute: wrapTool(
+      'grep_files',
+      (input) => `grep_files "${typeof input.pattern === 'string' ? input.pattern.slice(0, 48) : ''}"`,
+      async (input, context) => {
+        if (typeof input.pattern !== 'string' || input.pattern.length === 0) {
+          throw new SandboxJailError(
+            'INVALID_INPUT',
+            '`pattern` must be a non-empty literal string for grep_files.',
+          );
+        }
+
+        const resolved = await resolveSandboxedPath(backend, input.path, {
+          allowRootDir: true,
+          allowMissingParents: false,
+          allowMissingLeaf: false,
+          requireWritable: false,
+          rejectLeafSymlink: false,
+        });
+
+        const includeRaw = typeof input.include === 'string' ? input.include.trim() : '';
+        if (includeRaw.includes('..')) {
+          throw new SandboxJailError(
+            'SANDBOX_PATH_ESCAPED',
+            '`..` segments are not permitted in grep_files include glob.',
+          );
+        }
+        const includeHasSlash = includeRaw.replace(/\\/g, '/').includes('/');
+        const includeMatcher = includeRaw ? compileGlobMatcher(includeRaw) : null;
+
+        const st = statSync(resolved.hostPath);
+        let filesToScan: WalkedSandboxFile[];
+        if (st.isFile()) {
+          filesToScan = [
+            {
+              relPosixPath: basename(resolved.virtualPath),
+              virtualPath: resolved.virtualPath,
+              hostRealPath: realpathSync(resolved.hostPath),
+            },
+          ];
+        } else if (st.isDirectory()) {
+          const includeGit =
+            patternExplicitlyNamesDir(includeRaw, '.git') ||
+            patternExplicitlyNamesDir(resolved.virtualPath, '.git');
+          const includeNodeModules =
+            patternExplicitlyNamesDir(includeRaw, 'node_modules') ||
+            patternExplicitlyNamesDir(resolved.virtualPath, 'node_modules');
+          filesToScan = walkConfinedFiles({
+            baseHostPath: resolved.hostPath,
+            baseVirtualPath: resolved.virtualPath,
+            allowedRoots: resolved.allRoots,
+            includeGit,
+            includeNodeModules,
+            signal: context.signal,
+          });
+        } else {
+          throw new SandboxJailError(
+            'INVALID_INPUT',
+            `"${resolved.virtualPath}" is neither a regular file nor a directory.`,
+          );
+        }
+
+        const caseInsensitive = input.case_insensitive === true;
+        const needle = caseInsensitive ? input.pattern.toLowerCase() : input.pattern;
+        const mode =
+          input.mode === 'files_with_matches' || input.mode === 'count' ? input.mode : 'matches';
+        const headLimit = clampInt(input.head_limit, DEFAULT_GREP_HEAD_LIMIT, 1, MAX_GREP_HEAD_LIMIT);
+        const offset = clampInt(input.offset, 0, 0, 1_000_000);
+        const contextLines = clampInt(input.context_lines, 0, 0, MAX_GREP_CONTEXT_LINES);
+
+        const matchedFiles: Array<{ virtualPath: string; count: number }> = [];
+        const matchBlocks: string[] = [];
+        let totalOccurrences = 0;
+
+        for (const candidate of filesToScan) {
+          if (context.signal?.aborted) break;
+          if (includeMatcher) {
+            const matchTarget = includeHasSlash
+              ? candidate.relPosixPath
+              : basename(candidate.relPosixPath);
+            if (!includeMatcher(matchTarget)) continue;
+          }
+
+          let rawBuf: Buffer;
+          try {
+            const res = readRegularFileBytes(candidate.hostRealPath, {
+              failIfLargerThan: MAX_GREP_SCAN_FILE_BYTES,
+            });
+            rawBuf = res.data;
+          } catch {
+            continue;
+          }
+          if (isProbablyBinary(rawBuf)) continue;
+
+          const content = rawBuf.toString('utf8');
+          const haystackWhole = caseInsensitive ? content.toLowerCase() : content;
+          if (!haystackWhole.includes(needle)) continue;
+
+          const lines = content.split(/\r?\n/);
+          const matchedLineIndices: number[] = [];
+          let fileMatchCount = 0;
+
+          for (let idx = 0; idx < lines.length; idx += 1) {
+            const line = lines[idx]!;
+            const hayLine = caseInsensitive ? line.toLowerCase() : line;
+            let searchPos = 0;
+            let foundOnLine = false;
+            while (searchPos <= hayLine.length) {
+              const hit = hayLine.indexOf(needle, searchPos);
+              if (hit === -1) break;
+              foundOnLine = true;
+              fileMatchCount += 1;
+              searchPos = hit + Math.max(1, needle.length);
+            }
+            if (foundOnLine) {
+              matchedLineIndices.push(idx);
+            }
+          }
+
+          if (fileMatchCount === 0) continue;
+          totalOccurrences += fileMatchCount;
+          matchedFiles.push({ virtualPath: candidate.virtualPath, count: fileMatchCount });
+
+          if (mode === 'matches') {
+            const hitSet = new Set(matchedLineIndices);
+            for (const lineIdx of matchedLineIndices) {
+              if (contextLines === 0) {
+                const textLine = (lines[lineIdx] ?? '').slice(0, 500);
+                matchBlocks.push(`${candidate.virtualPath}:${lineIdx + 1}: ${textLine}`);
+              } else {
+                const startCtx = Math.max(0, lineIdx - contextLines);
+                const endCtx = Math.min(lines.length - 1, lineIdx + contextLines);
+                const blockLines: string[] = [];
+                for (let c = startCtx; c <= endCtx; c += 1) {
+                  const sepChar = hitSet.has(c) ? ':' : '-';
+                  const textLine = (lines[c] ?? '').slice(0, 500);
+                  blockLines.push(`${candidate.virtualPath}${sepChar}${c + 1}${sepChar} ${textLine}`);
+                }
+                matchBlocks.push(blockLines.join('\n'));
+              }
+            }
+          }
+        }
+
+        if (matchedFiles.length === 0) {
+          return `No matches found for "${input.pattern}" in ${resolved.virtualPath}.`;
+        }
+
+        if (mode === 'files_with_matches') {
+          const page = matchedFiles.slice(offset, offset + headLimit).map((f) => f.virtualPath);
+          const footer = `[Showing ${page.length} of ${matchedFiles.length} matching files (${totalOccurrences} total matches)]`;
+          return truncateHeadTailUtf8(`${page.join('\n')}\n${footer}`, MAX_TOOL_RESULT_BYTES).text;
+        }
+
+        if (mode === 'count') {
+          const page = matchedFiles
+            .slice(offset, offset + headLimit)
+            .map((f) => `${f.virtualPath}: ${f.count}`);
+          const footer = `[Total: ${totalOccurrences} matches across ${matchedFiles.length} files]`;
+          return truncateHeadTailUtf8(`${page.join('\n')}\n${footer}`, MAX_TOOL_RESULT_BYTES).text;
+        }
+
+        const page = matchBlocks.slice(offset, offset + headLimit);
+        const joiner = contextLines > 0 ? '\n--\n' : '\n';
+        const footer = `[Showing ${page.length} of ${matchBlocks.length} matching lines (${totalOccurrences} occurrences across ${matchedFiles.length} files)]`;
+        return truncateHeadTailUtf8(`${page.join(joiner)}\n${footer}`, MAX_TOOL_RESULT_BYTES).text;
+      },
+    ),
+  };
+
+  const editFileTool: FxAgentHostTool<{
+    path: string;
+    old_string: string;
+    new_string: string;
+    replace_all?: boolean;
+  }> = {
+    name: 'edit_file',
+    description:
+      'Perform an exact atomic string replacement (`old_string` -> `new_string`) inside a UTF-8 file in the Hi0 /workspace sandbox (or writable linked /projects/<name>). Fails safely with recovery guidance on 0 matches or ambiguous multiple matches.',
+    idempotent: false,
+    writes: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Target file path inside /workspace or writable /projects/<name>.',
+        },
+        old_string: {
+          type: 'string',
+          description: 'Exact existing text to replace (must be non-empty and match uniquely unless replace_all is true).',
+        },
+        new_string: {
+          type: 'string',
+          description: 'Replacement text.',
+        },
+        replace_all: {
+          type: 'boolean',
+          description: 'Replace every occurrence of old_string when true (default false).',
+        },
+      },
+      required: ['path', 'old_string', 'new_string'],
+      additionalProperties: false,
+    },
+    execute: wrapTool(
+      'edit_file',
+      (input) => `edit_file ${typeof input.path === 'string' ? input.path : ''}`.trim(),
+      async (input) => {
+        if (typeof input.path !== 'string' || !input.path.trim()) {
+          throw new SandboxJailError('INVALID_INPUT', '`path` is required for edit_file.');
+        }
+        if (typeof input.old_string !== 'string' || input.old_string.length === 0) {
+          throw new SandboxJailError(
+            'INVALID_INPUT',
+            '`old_string` must be a non-empty string for edit_file. Use write_file to create or overwrite an entire file.',
+          );
+        }
+        if (typeof input.new_string !== 'string') {
+          throw new SandboxJailError('INVALID_INPUT', '`new_string` must be a string for edit_file.');
+        }
+        if (input.old_string === input.new_string) {
+          throw new SandboxJailError(
+            'EDIT_CONFLICT',
+            '`old_string` and `new_string` are identical; provide a modified `new_string`.',
+          );
+        }
+
+        const resolved = await resolveSandboxedPath(backend, input.path, {
+          allowRootDir: false,
+          allowMissingParents: false,
+          allowMissingLeaf: false,
+          requireWritable: true,
+          rejectLeafSymlink: true,
+        });
+
+        const { data: rawBuf } = readRegularFileBytes(resolved.hostPath, {
+          failIfLargerThan: MAX_WRITE_FILE_BYTES,
+        });
+        if (isProbablyBinary(rawBuf)) {
+          throw new SandboxJailError(
+            'BINARY_FILE',
+            `Cannot apply text edit_file to binary file "${resolved.virtualPath}".`,
+          );
+        }
+
+        const original = rawBuf.toString('utf8');
+        const matchOffsets: number[] = [];
+        let cursor = 0;
+        while (cursor <= original.length) {
+          const hit = original.indexOf(input.old_string, cursor);
+          if (hit === -1) break;
+          matchOffsets.push(hit);
+          cursor = hit + input.old_string.length;
+        }
+
+        if (matchOffsets.length === 0) {
+          throw new SandboxJailError(
+            'EDIT_CONFLICT',
+            `0 matches found for \`old_string\` in ${resolved.virtualPath}. Recovery: call \`read_file\` on ${resolved.virtualPath} around the target section to inspect exact current lines, whitespace, and indentation before retrying \`edit_file\`.`,
+          );
+        }
+
+        const replaceAll = input.replace_all === true;
+        if (!replaceAll && matchOffsets.length > 1) {
+          const lineNumbers = matchOffsets.slice(0, 10).map((offset) => {
+            let line = 1;
+            for (let i = 0; i < offset; i += 1) {
+              if (original.charCodeAt(i) === 10) line += 1;
+            }
+            return line;
+          });
+          const extra = matchOffsets.length > 10 ? ', ...' : '';
+          throw new SandboxJailError(
+            'EDIT_CONFLICT',
+            `Ambiguous edit: \`old_string\` matched ${matchOffsets.length} locations in ${resolved.virtualPath} (at lines ${lineNumbers.join(', ')}${extra}). Recovery: include more surrounding lines in \`old_string\` to uniquely identify the target block, or pass \`replace_all: true\` to replace all ${matchOffsets.length} occurrences.`,
+          );
+        }
+
+        let updated: string;
+        if (replaceAll) {
+          updated = original.split(input.old_string).join(input.new_string);
+        } else {
+          const first = matchOffsets[0]!;
+          updated =
+            original.slice(0, first) +
+            input.new_string +
+            original.slice(first + input.old_string.length);
+        }
+
+        const { bytes } = atomicWriteSandboxFile(resolved, updated);
+        return `Edited ${resolved.virtualPath} (${matchOffsets.length} replacement${matchOffsets.length === 1 ? '' : 's'}, ${bytes} bytes).`;
+      },
+    ),
+  };
+
+  const writeFileTool: FxAgentHostTool<{
+    path: string;
+    content: string;
+  }> = {
+    name: 'write_file',
+    description:
+      'Create parent directories as needed and atomically write UTF-8 content to a file inside the Hi0 /workspace sandbox (or writable linked /projects/<name>).',
+    idempotent: false,
+    writes: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Target file path inside /workspace or writable /projects/<name>.',
+        },
+        content: {
+          type: 'string',
+          description: 'Full UTF-8 file content to write atomically.',
+        },
+      },
+      required: ['path', 'content'],
+      additionalProperties: false,
+    },
+    execute: wrapTool(
+      'write_file',
+      (input) => `write_file ${typeof input.path === 'string' ? input.path : ''}`.trim(),
+      async (input) => {
+        if (typeof input.path !== 'string' || !input.path.trim()) {
+          throw new SandboxJailError('INVALID_INPUT', '`path` is required for write_file.');
+        }
+        if (typeof input.content !== 'string') {
+          throw new SandboxJailError('INVALID_INPUT', '`content` string is required for write_file.');
+        }
+
+        const resolved = await resolveSandboxedPath(backend, input.path, {
+          allowRootDir: false,
+          allowMissingParents: true,
+          allowMissingLeaf: true,
+          requireWritable: true,
+          rejectLeafSymlink: true,
+        });
+
+        const { bytes, lines } = atomicWriteSandboxFile(resolved, input.content);
+        return `Wrote ${resolved.virtualPath} (${bytes} bytes, ${lines} lines).`;
+      },
+    ),
+  };
+
+  const shellTool: FxAgentHostTool<{
+    command: string;
+    cwd?: string;
+    timeout_ms?: number;
+  }> = {
+    name: 'shell',
+    description:
+      'Execute a shell command strictly inside the isolated Hi0 Linux container VM (/workspace or linked /projects/<name>). Honors AbortSignal cancellation and enforces a 48 KiB head+tail output budget. Never executes on the host OS.',
+    idempotent: false,
+    writes: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: {
+          type: 'string',
+          description: 'Shell command to execute inside the Hi0 container.',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional working directory inside container (defaults to "/workspace").',
+        },
+        timeout_ms: {
+          type: 'integer',
+          minimum: 100,
+          maximum: MAX_SHELL_TIMEOUT_MS,
+          description: `Execution timeout in milliseconds (default ${DEFAULT_SHELL_TIMEOUT_MS}, max ${MAX_SHELL_TIMEOUT_MS}).`,
+        },
+      },
+      required: ['command'],
+      additionalProperties: false,
+    },
+    execute: wrapTool(
+      'shell',
+      (input) => `shell ${typeof input.command === 'string' ? input.command.slice(0, 64) : ''}`.trim(),
+      async (input, context) => {
+        if (typeof input.command !== 'string' || !input.command.trim()) {
+          throw new SandboxJailError('INVALID_INPUT', '`command` must be a non-empty string for shell.');
+        }
+        if (context.signal?.aborted) {
+          throw new SandboxJailError('CANCELLED', 'Shell command cancelled before execution.');
+        }
+
+        const containerCwd = await resolveSandboxedContainerCwd(backend, input.cwd);
+        const timeoutMs = clampInt(
+          input.timeout_ms,
+          DEFAULT_SHELL_TIMEOUT_MS,
+          100,
+          MAX_SHELL_TIMEOUT_MS,
+        );
+
+        const available = backend.execInContainer
+          ? backend.isContainerAvailable
+            ? await backend.isContainerAvailable()
+            : true
+          : false;
+        if (!available || !backend.execInContainer) {
+          throw new SandboxJailError(
+            'CONTAINER_OFFLINE',
+            'Hi0 container runtime is offline or unavailable. For host safety, `shell` executes exclusively inside the isolated Hi0 Linux container VM and never falls back to the host OS. Ensure the Hi0 container runtime is running first (or use read_file/glob_files/grep_files/edit_file/write_file on /workspace).',
+          );
+        }
+
+        const stdoutRing = new HeadTailByteRing(MAX_TOOL_RESULT_BYTES);
+        const stderrRing = new HeadTailByteRing(MAX_TOOL_RESULT_BYTES);
+        let streamedStdout = false;
+        let streamedStderr = false;
+
+        const execController = new AbortController();
+        let timedOut = false;
+        const timer = setTimeout(() => {
+          timedOut = true;
+          execController.abort(new Error(`Shell command timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        timer.unref?.();
+
+        const onCallerAbort = () => {
+          execController.abort(context.signal?.reason ?? new Error('Cancelled'));
+        };
+        if (context.signal) {
+          if (context.signal.aborted) {
+            clearTimeout(timer);
+            throw new SandboxJailError('CANCELLED', 'Shell command cancelled.');
+          }
+          context.signal.addEventListener('abort', onCallerAbort, { once: true });
+        }
+
+        const callId = context.executionId || `shell_${Date.now()}`;
+        const sessionId = context.sessionId || 'managed';
+
+        const abortWait = new Promise<SandboxShellExecResult>((resolveAbort) => {
+          execController.signal.addEventListener(
+            'abort',
+            () => {
+              resolveAbort({
+                exitCode: timedOut ? 124 : 130,
+                stdout: '',
+                stderr: timedOut
+                  ? `Command timed out after ${timeoutMs}ms`
+                  : 'Command cancelled via AbortSignal',
+                timedOut,
+                aborted: !timedOut,
+              });
+            },
+            { once: true },
+          );
+        });
+
+        let execRes: SandboxShellExecResult;
+        try {
+          execRes = await Promise.race([
+            backend.execInContainer(input.command, {
+              cwd: containerCwd,
+              timeoutMs,
+              signal: execController.signal,
+              onChunk: (stream, chunk) => {
+                if (!chunk) return;
+                if (stream === 'stdout') {
+                  streamedStdout = true;
+                  stdoutRing.append(chunk);
+                } else {
+                  streamedStderr = true;
+                  stderrRing.append(chunk);
+                }
+                emitActivity(backend, {
+                  phase: 'chunk',
+                  toolName: 'shell',
+                  callId,
+                  sessionId,
+                  stream,
+                  chunk,
+                });
+              },
+            }),
+            abortWait,
+          ]);
+        } finally {
+          clearTimeout(timer);
+          context.signal?.removeEventListener('abort', onCallerAbort);
+        }
+
+        if (!streamedStdout && execRes.stdout) {
+          stdoutRing.append(execRes.stdout);
+        }
+        if (!streamedStderr && execRes.stderr) {
+          stderrRing.append(execRes.stderr);
+        }
+
+        const wasAborted = Boolean(execRes.aborted || context.signal?.aborted);
+        const wasTimedOut = Boolean(execRes.timedOut || timedOut);
+        const formatted = formatBoundedShellOutput(
+          {
+            exitCode: execRes.exitCode,
+            cwd: containerCwd,
+            timedOut: wasTimedOut,
+            aborted: wasAborted,
+            stdoutRing,
+            stderrRing,
+          },
+          MAX_TOOL_RESULT_BYTES,
+        );
+
+        if (wasAborted || wasTimedOut || execRes.exitCode !== 0) {
+          return {
+            type: 'libfx.tool-result',
+            text: formatted,
+            images: [],
+            isError: true,
+          };
+        }
+        return formatted;
+      },
+    ),
+  };
+
+  return [
+    readFileTool,
+    globFilesTool,
+    grepFilesTool,
+    editFileTool,
+    writeFileTool,
+    shellTool,
+  ];
+}

@@ -1,0 +1,581 @@
+import assert from 'node:assert/strict';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { after, describe, it } from 'node:test';
+import { createFxAgent, memory, type FxToolResult } from 'libfx/node';
+import {
+  ANTHROPIC_API_VERSION,
+  ANTHROPIC_HIGH_THINKING_BUDGET,
+  ANTHROPIC_MEDIUM_THINKING_BUDGET,
+  createAnthropicMessagesFetch,
+  resolveAnthropicThinkingBudget,
+  supportsAnthropicExtendedThinking,
+} from '../src/anthropic-messages-fetch.js';
+import { buildCustomProviderModelsMap } from '../src/providers.js';
+
+const TINY_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+interface CapturedAnthropicRequest {
+  method: string;
+  url: string;
+  headers: Record<string, string | string[] | undefined>;
+  body: Record<string, unknown>;
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  const text = Buffer.concat(chunks).toString('utf8');
+  return text ? (JSON.parse(text) as Record<string, unknown>) : {};
+}
+
+function writeFragmentedSse(res: ServerResponse, events: Array<{ event: string; data: unknown }>): void {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache',
+    connection: 'keep-alive',
+  });
+  const fullPayload = events
+    .map((e) => `event: ${e.event}\ndata: ${JSON.stringify(e.data)}\n\n`)
+    .join('');
+
+  // Deliberately slice mid-frame across multiple writes to exercise chunked SSE line reassembly.
+  const step = 37;
+  for (let offset = 0; offset < fullPayload.length; offset += step) {
+    res.write(fullPayload.slice(offset, offset + step));
+  }
+  res.end();
+}
+
+describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () => {
+  const serversToClose: Array<() => Promise<void>> = [];
+
+  after(async () => {
+    for (const closeFn of serversToClose) {
+      await closeFn();
+    }
+  });
+
+  it('detects extended thinking support and maps effort budgets accurately', () => {
+    assert.equal(supportsAnthropicExtendedThinking('claude-sonnet-4-5'), true);
+    assert.equal(supportsAnthropicExtendedThinking('claude-opus-4-1'), true);
+    assert.equal(supportsAnthropicExtendedThinking('claude-haiku-4-5'), true);
+    assert.equal(supportsAnthropicExtendedThinking('claude-3-7-sonnet-latest'), true);
+    assert.equal(supportsAnthropicExtendedThinking('claude-3-5-sonnet-20241022'), false);
+    assert.equal(supportsAnthropicExtendedThinking('claude-3-haiku-20240307'), false);
+    assert.equal(supportsAnthropicExtendedThinking('gpt-4.1'), false);
+
+    assert.equal(resolveAnthropicThinkingBudget('claude-sonnet-4-5', 'low'), null);
+    assert.equal(
+      resolveAnthropicThinkingBudget('claude-sonnet-4-5', 'medium'),
+      ANTHROPIC_MEDIUM_THINKING_BUDGET,
+    );
+    assert.equal(
+      resolveAnthropicThinkingBudget('claude-sonnet-4-5', 'high'),
+      ANTHROPIC_HIGH_THINKING_BUDGET,
+    );
+  });
+
+  it('executes a real createFxAgent multi-turn tool + vision + thinking + cache_control roundtrip against a 127.0.0.1:0 /v1/messages SSE server', async () => {
+    const captured: CapturedAnthropicRequest[] = [];
+
+    const server = createServer(async (req, res) => {
+      const body = await readJsonBody(req);
+      captured.push({
+        method: req.method ?? 'GET',
+        url: req.url ?? '',
+        headers: req.headers,
+        body,
+      });
+
+      if (req.url === '/passthrough') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ passthrough: true }));
+        return;
+      }
+
+      if (req.url !== '/v1/messages') {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: `Unexpected route ${req.url}` }));
+        return;
+      }
+
+      if (body.stream === false) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'msg_nonstream_1',
+            type: 'message',
+            role: 'assistant',
+            model: body.model,
+            content: [{ type: 'text', text: 'pong-json' }],
+            stop_reason: 'end_turn',
+            usage: {
+              input_tokens: 12,
+              output_tokens: 3,
+              cache_read_input_tokens: 5,
+              cache_creation_input_tokens: 2,
+            },
+          }),
+        );
+        return;
+      }
+
+      const callNumber = captured.filter((c) => c.url === '/v1/messages' && c.body.stream !== false).length;
+
+      if (callNumber === 1) {
+        // Turn 1: thinking + signature + zero-arg tool_use + streamed-arg tool_use
+        writeFragmentedSse(res, [
+          {
+            event: 'message_start',
+            data: {
+              type: 'message_start',
+              message: {
+                id: 'msg_ant_turn1',
+                type: 'message',
+                role: 'assistant',
+                model: 'claude-sonnet-4-5',
+                content: [],
+                stop_reason: null,
+                usage: {
+                  input_tokens: 120,
+                  output_tokens: 1,
+                  cache_creation_input_tokens: 80,
+                  cache_read_input_tokens: 40,
+                },
+              },
+            },
+          },
+          { event: 'ping', data: { type: 'ping' } },
+          {
+            event: 'content_block_start',
+            data: {
+              type: 'content_block_start',
+              index: 0,
+              content_block: { type: 'thinking', thinking: '' },
+            },
+          },
+          {
+            event: 'content_block_delta',
+            data: {
+              type: 'content_block_delta',
+              index: 0,
+              delta: { type: 'thinking_delta', thinking: 'Inspecting user diagram ' },
+            },
+          },
+          {
+            event: 'content_block_delta',
+            data: {
+              type: 'content_block_delta',
+              index: 0,
+              delta: { type: 'thinking_delta', thinking: 'and capturing stage.' },
+            },
+          },
+          {
+            event: 'content_block_delta',
+            data: {
+              type: 'content_block_delta',
+              index: 0,
+              delta: { type: 'signature_delta', signature: 'sig_verified_turn_1' },
+            },
+          },
+          {
+            event: 'content_block_stop',
+            data: { type: 'content_block_stop', index: 0 },
+          },
+          {
+            event: 'content_block_start',
+            data: {
+              type: 'content_block_start',
+              index: 1,
+              content_block: {
+                type: 'tool_use',
+                id: 'toolu_capture_1',
+                name: 'capture_stage',
+                input: {},
+              },
+            },
+          },
+          {
+            event: 'content_block_delta',
+            data: {
+              type: 'content_block_delta',
+              index: 1,
+              delta: { type: 'input_json_delta', partial_json: '{"target":' },
+            },
+          },
+          {
+            event: 'content_block_delta',
+            data: {
+              type: 'content_block_delta',
+              index: 1,
+              delta: { type: 'input_json_delta', partial_json: '"desktop"}' },
+            },
+          },
+          {
+            event: 'content_block_stop',
+            data: { type: 'content_block_stop', index: 1 },
+          },
+          {
+            event: 'message_delta',
+            data: {
+              type: 'message_delta',
+              delta: { stop_reason: 'tool_use', stop_sequence: null },
+              usage: { output_tokens: 34 },
+            },
+          },
+          {
+            event: 'message_stop',
+            data: { type: 'message_stop' },
+          },
+        ]);
+        return;
+      }
+
+      // Turn 2: final assistant answer after inspecting tool_result + tool image
+      writeFragmentedSse(res, [
+        {
+          event: 'message_start',
+          data: {
+            type: 'message_start',
+            message: {
+              id: 'msg_ant_turn2',
+              type: 'message',
+              role: 'assistant',
+              model: 'claude-sonnet-4-5',
+              content: [],
+              stop_reason: null,
+              usage: {
+                input_tokens: 150,
+                output_tokens: 1,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 200,
+              },
+            },
+          },
+        },
+        {
+          event: 'content_block_start',
+          data: {
+            type: 'content_block_start',
+            index: 0,
+            content_block: { type: 'text', text: '' },
+          },
+        },
+        {
+          event: 'content_block_delta',
+          data: {
+            type: 'content_block_delta',
+            index: 0,
+            delta: { type: 'text_delta', text: 'Stage verified: ' },
+          },
+        },
+        {
+          event: 'content_block_delta',
+          data: {
+            type: 'content_block_delta',
+            index: 0,
+            delta: { type: 'text_delta', text: '1x1 PNG matches.' },
+          },
+        },
+        {
+          event: 'content_block_stop',
+          data: { type: 'content_block_stop', index: 0 },
+        },
+        {
+          event: 'message_delta',
+          data: {
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn', stop_sequence: null },
+            usage: { output_tokens: 18 },
+          },
+        },
+        {
+          event: 'message_stop',
+          data: { type: 'message_stop' },
+        },
+      ]);
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    serversToClose.push(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    );
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}/v1`;
+
+    const anthropicFetch = createAnthropicMessagesFetch({ baseUrl });
+
+    // Verify passthrough for unrelated endpoints and non-streaming translation
+    const passRes = await anthropicFetch(`http://127.0.0.1:${port}/passthrough`, {
+      method: 'GET',
+    });
+    assert.deepEqual(await passRes.json(), { passthrough: true });
+
+    const nonStreamRes = await anthropicFetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer test-ant-secret-key',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-5',
+        stream: false,
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+    });
+    const nonStreamJson = (await nonStreamRes.json()) as {
+      object: string;
+      choices: Array<{ message: { content: string }; finish_reason: string }>;
+    };
+    assert.equal(nonStreamJson.object, 'chat.completion');
+    assert.equal(nonStreamJson.choices[0]?.message.content, 'pong-json');
+    assert.equal(nonStreamJson.choices[0]?.finish_reason, 'stop');
+
+    // Now drive a real libfx createFxAgent session through multi-turn tool + vision + thinking!
+    const agent = createFxAgent({
+      name: 'test-anthropic-fidelity',
+      durability: memory(),
+      instructions: 'You are the Hi0 visual verifier.',
+      provider: {
+        name: 'hi0_anthropic',
+        baseUrl,
+        models: buildCustomProviderModelsMap('anthropic', 'claude-sonnet-4-5'),
+      },
+      credentials: () => ({ apiKey: 'test-ant-secret-key' }),
+      model: { id: 'claude-sonnet-4-5', effort: 'high' },
+      tools: [
+        {
+          name: 'capture_stage',
+          description: 'Capture stage screenshot',
+          idempotent: true,
+          inputSchema: {
+            type: 'object',
+            properties: {
+              target: { type: 'string' },
+            },
+            required: ['target'],
+          },
+          execute: async (input: { target: string }): Promise<FxToolResult> => {
+            assert.equal(input.target, 'desktop');
+            return {
+              type: 'libfx.tool-result',
+              text: JSON.stringify({ ok: true, target: input.target }),
+              images: [
+                {
+                  type: 'image',
+                  mimeType: 'image/png',
+                  data: TINY_PNG_BASE64,
+                },
+              ],
+            };
+          },
+        },
+      ],
+      fetch: anthropicFetch,
+      handOffOnSigterm: false,
+    });
+
+    try {
+      const sessionId = await agent.newSessionId();
+      const session = agent.session(sessionId, {
+        model: { id: 'claude-sonnet-4-5', effort: 'high' },
+      });
+
+      const turn = session.prompt([
+        { type: 'text', text: 'Compare this reference image with the live desktop.' },
+        { type: 'image', mimeType: 'image/png', data: TINY_PNG_BASE64 },
+      ]);
+
+      const turnEvents: Array<Record<string, unknown>> = [];
+      for await (const ev of turn) {
+        turnEvents.push(ev as unknown as Record<string, unknown>);
+      }
+      const result = await turn.result;
+
+      assert.equal(result.stopReason, 'end_turn');
+      assert.equal((result.usage?.outputTokens ?? 0) > 0, true);
+      assert.equal((result.usage?.cacheReadTokens ?? 0) > 0, true);
+
+      const reasoningText = turnEvents
+        .filter((e) => e.type === 'reasoning_delta')
+        .map((e) => String(e.delta))
+        .join('');
+      const assistantText = turnEvents
+        .filter((e) => e.type === 'text_delta')
+        .map((e) => String(e.delta))
+        .join('');
+
+      assert.equal(reasoningText, 'Inspecting user diagram and capturing stage.');
+      assert.equal(assistantText, 'Stage verified: 1x1 PNG matches.');
+
+      const streamCalls = captured.filter(
+        (c) => c.url === '/v1/messages' && c.body.stream === true,
+      );
+      assert.equal(streamCalls.length, 2);
+
+      // Verify Request 1 native Anthropic headers, system cache_control, tools input_schema, thinking, and prompt image!
+      const req1 = streamCalls[0]!;
+      assert.equal(req1.headers['x-api-key'], 'test-ant-secret-key');
+      assert.equal(req1.headers['anthropic-version'], ANTHROPIC_API_VERSION);
+      assert.equal(req1.headers.authorization, undefined);
+
+      const sys1 = req1.body.system as Array<Record<string, unknown>>;
+      assert.equal(Array.isArray(sys1) && sys1.length === 1, true);
+      assert.equal(sys1[0]?.text, 'You are the Hi0 visual verifier.');
+      assert.deepEqual(sys1[0]?.cache_control, { type: 'ephemeral' });
+
+      assert.deepEqual(req1.body.thinking, {
+        type: 'enabled',
+        budget_tokens: ANTHROPIC_HIGH_THINKING_BUDGET,
+      });
+      assert.equal(
+        typeof req1.body.max_tokens === 'number' &&
+          req1.body.max_tokens >= ANTHROPIC_HIGH_THINKING_BUDGET + 4096,
+        true,
+      );
+
+      const tools1 = req1.body.tools as Array<Record<string, unknown>>;
+      assert.equal(tools1.length, 1);
+      assert.equal(tools1[0]?.name, 'capture_stage');
+      assert.equal((tools1[0]?.input_schema as Record<string, unknown>)?.type, 'object');
+      assert.deepEqual(tools1[0]?.cache_control, { type: 'ephemeral' });
+
+      const msgs1 = req1.body.messages as Array<{
+        role: string;
+        content: Array<Record<string, unknown>>;
+      }>;
+      assert.equal(msgs1.length, 1);
+      assert.equal(msgs1[0]?.role, 'user');
+      const imageBlock1 = msgs1[0]?.content.find((b) => b.type === 'image');
+      assert.deepEqual(imageBlock1, {
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: 'image/png',
+          data: TINY_PNG_BASE64,
+        },
+        cache_control: { type: 'ephemeral' },
+      });
+
+      // Verify Request 2 replays signed thinking + tool_use on assistant AND merges tool_result + tool image into one user message with cache_control!
+      const req2 = streamCalls[1]!;
+      const msgs2 = req2.body.messages as Array<{
+        role: string;
+        content: Array<Record<string, unknown>>;
+      }>;
+      assert.equal(msgs2.length, 3);
+      assert.deepEqual(
+        msgs2.map((m) => m.role),
+        ['user', 'assistant', 'user'],
+      );
+
+      const assistantContent2 = msgs2[1]!.content;
+      assert.deepEqual(assistantContent2[0], {
+        type: 'thinking',
+        thinking: 'Inspecting user diagram and capturing stage.',
+        signature: 'sig_verified_turn_1',
+      });
+      assert.deepEqual(assistantContent2[1], {
+        type: 'tool_use',
+        id: 'toolu_capture_1',
+        name: 'capture_stage',
+        input: { target: 'desktop' },
+      });
+
+      const mergedUserContent2 = msgs2[2]!.content;
+      // Anthropic invariant: tool_result MUST come first in the merged user message before trailing text/image blocks!
+      assert.equal(mergedUserContent2[0]?.type, 'tool_result');
+      assert.equal(mergedUserContent2[0]?.tool_use_id, 'toolu_capture_1');
+      const toolImageBlock = mergedUserContent2.find((b) => b.type === 'image');
+      assert.ok(toolImageBlock, 'Expected tool screenshot image block in merged user message');
+      const lastUserBlock = mergedUserContent2[mergedUserContent2.length - 1]!;
+      assert.deepEqual(lastUserBlock.cache_control, { type: 'ephemeral' });
+    } finally {
+      await agent.close();
+    }
+  });
+
+  it('omits extended thinking when effort is low to prevent slow idle thinking on interactive stage turns', async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const server = createServer(async (req, res) => {
+      const body = await readJsonBody(req);
+      capturedBodies.push(body);
+      writeFragmentedSse(res, [
+        {
+          event: 'message_start',
+          data: {
+            type: 'message_start',
+            message: {
+              id: 'msg_low_1',
+              type: 'message',
+              role: 'assistant',
+              model: 'claude-sonnet-4-5',
+              content: [],
+              stop_reason: null,
+              usage: { input_tokens: 10, output_tokens: 1 },
+            },
+          },
+        },
+        {
+          event: 'content_block_start',
+          data: {
+            type: 'content_block_start',
+            index: 0,
+            content_block: { type: 'text', text: '' },
+          },
+        },
+        {
+          event: 'content_block_delta',
+          data: {
+            type: 'content_block_delta',
+            index: 0,
+            delta: { type: 'text_delta', text: 'Fast reply!' },
+          },
+        },
+        { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+        {
+          event: 'message_delta',
+          data: {
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn' },
+            usage: { output_tokens: 4 },
+          },
+        },
+        { event: 'message_stop', data: { type: 'message_stop' } },
+      ]);
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    serversToClose.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}/v1`;
+
+    const agent = createFxAgent({
+      name: 'test-anthropic-low-effort',
+      durability: memory(),
+      provider: {
+        name: 'hi0_anthropic',
+        baseUrl,
+        models: buildCustomProviderModelsMap('anthropic', 'claude-sonnet-4-5'),
+      },
+      credentials: () => ({ apiKey: 'test-ant-key' }),
+      model: { id: 'claude-sonnet-4-5', effort: 'low' },
+      fetch: createAnthropicMessagesFetch({ baseUrl }),
+      handOffOnSigterm: false,
+    });
+
+    try {
+      const turn = agent.prompt('Say hi fast');
+      const result = await turn.result;
+      assert.equal(result.stopReason, 'end_turn');
+      assert.equal(capturedBodies.length, 1);
+      assert.equal(capturedBodies[0]?.thinking, undefined);
+    } finally {
+      await agent.close();
+    }
+  });
+});

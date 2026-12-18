@@ -112,6 +112,8 @@ import {
   type GuestArch,
   type VmRuntimeKind,
 } from './platform.js';
+import { createManagedAgentHost, type DefaultManagedBackendHooks, type ManagedAgentBackend, type ManagedAgentBackendFactoryContext } from './managed-agent-host.js';
+import { createManagedAgentRouteController } from './routes/managed-agent-routes.js';
 import { createMcpHttpRouteHandler } from './routes/mcp-http-routes.js';
 import { createSpaceRouteHandler, type PendingFolderLinkItem } from './routes/space-routes.js';
 import {
@@ -211,6 +213,9 @@ export function isAllowedViewerApiRoute(
     return canControl;
   }
   if (isRead && pathname === '/api/agent/stage') {
+    return true;
+  }
+  if (isRead && /^\/api\/managed\/(?:status|providers|events|sessions(?:\/[^/]+)?)$/.test(pathname)) {
     return true;
   }
   if (isRead && (pathname === '/api/outputs' || pathname.startsWith('/api/outputs/'))) {
@@ -370,6 +375,9 @@ export interface HubServerOptions {
   folderApprovalWaitMs?: number;
   /** Optional idle TTL in ms for an unanswered pending folder approval banner (default 900_000). */
   folderApprovalTtlMs?: number;
+  managedAgentBackend?: ManagedAgentBackend | ((ctx: ManagedAgentBackendFactoryContext) => ManagedAgentBackend);
+  managedAgentHooks?: DefaultManagedBackendHooks;
+  managedSseHeartbeatMs?: number;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -2093,6 +2101,19 @@ export async function createHubServer(options: HubServerOptions = {}) {
     sendJson,
   });
 
+  const managedAgentHost = createManagedAgentHost({
+    baseDataDir: options.baseDataDir, workspaceDir: options.workspaceDir, autoYieldOnAgentTask,
+    arbiter, osUsers, shellRuns, declaredOutputs, activityLog, vm: options.vm,
+    getShadow: () => shadow, getSessionTracker: () => sessionTracker,
+    getCurrentSpaceState: () => currentSpaceState, getEffectiveSpaceRoots, listOutputsWithOwners,
+    recordMcpClient, getLastHumanClientId, setLastHumanClientId, settleExternalAgentIdle, runMcpTool,
+    nextSeq: () => { seq += 1; return seq; }, makeStateEvent, broadcastControlEvent, broadcastActivityEvent,
+    backend: options.managedAgentBackend, defaultBackendHooks: options.managedAgentHooks,
+  });
+  const managedAgentRoutes = createManagedAgentRouteController({
+    host: managedAgentHost, readJsonBody: (req) => readJsonBody(req), sendJson, sseHeartbeatMs: options.managedSseHeartbeatMs,
+  });
+
   type HubRequestAuth =
     | { kind: 'session'; canControl: true }
     | { kind: 'viewer'; grant: McpViewerGrant; canControl: boolean }
@@ -3364,6 +3385,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
+    if (await managedAgentRoutes.handleRequest(req, res, url)) return;
+
     if (req.method === 'POST' && url.pathname === '/api/agent/handoff/resume') {
       try {
         const body = await readJsonBody(req);
@@ -3809,8 +3832,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
     arbiter,
     requestHumanHandoff,
     runMcpTool,
+    managedAgentHost,
     syncStaleMcpClients,
     async close() {
+      managedAgentRoutes.close();
+      await managedAgentHost.close();
       osUsers.close();
       await hostBrowserRoutes.close();
       await workspacePreview.close();

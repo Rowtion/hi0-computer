@@ -49,6 +49,8 @@ export interface ManagedProviderPreset {
   suggestedModels: string[];
   supportsOAuth?: boolean;
   isLocal?: boolean;
+  editableBaseUrl?: boolean;
+  envVars?: string[];
 }
 
 export interface ManagedConfiguredProviderSummary {
