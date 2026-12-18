@@ -2639,6 +2639,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
       try {
         options.bootstrap?.setVmReconfiguring?.(true);
         const vm = await options.vm.reset();
+        cachedAppsSnapshot = null;
+        iconStore.clear();
         appliedQuota = { ...systemPreferences.resourceQuota };
         healGuestRelaysAfterVmRestart();
         sendJson(res, 200, { ok: true, vm, control: arbiter.getSnapshot() });
@@ -3178,10 +3180,21 @@ export async function createHubServer(options: HubServerOptions = {}) {
         sendJson(res, 404, { ok: false, error: `User not found: ${targetId}` });
         return;
       }
+      let syncedClientConfig = false;
+      const registry = getHostMcpRegistry();
+      if (isHostMcpClientId(targetId)) {
+        try {
+          syncedClientConfig = registry.syncClientTokenIfLocal(targetId, rotated.token);
+        } catch {
+          // Non-fatal if client config file is read-only; listClients() will flag needsUpgrade
+        }
+      }
       sendJson(res, 200, {
         ok: true,
         user: rotated.user,
         token: rotated.token,
+        syncedClientConfig,
+        clients: registry.listClients(),
         users: osUsers.list(),
       });
       return;

@@ -1,9 +1,194 @@
 /* ============================================================================
- * Hi0 Activity Window — Kites Motion Synthesis (Cloud & Abyss v2.1)
- * - Matte frameless collapsible sidebar (200px ↔ 56px icon rail, ⌘B)
+ * Hi0 Activity Full-Screen Canvas — Kites Motion Synthesis (Cloud & Abyss v2.2)
+ * - Full-screen pure matte surface matching SpaceOutputsBoard (zero floating chrome)
+ * - Matte frameless collapsible sidebar (212px ↔ 56px icon rail, ⌘B)
  * - Single continuous inset sheet (pure alabaster / deep obsidian, zero dot-matrix)
  * - Borderless checklist & subway-track step disclosure (zero box-in-box nesting)
  * ============================================================================ */
+
+.hi0-act-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 4285;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--hi0-chrome, #f4f4f6);
+  color: var(--hi0-ink, #1c1f26);
+  font-family: var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .hi0-act-fullscreen {
+    background: var(--hi0-chrome, #070a0e);
+  }
+}
+
+:root[data-theme='dark'] .hi0-act-fullscreen {
+  background: var(--hi0-chrome, #070a0e);
+}
+
+.hi0-act-fullscreen__header {
+  position: relative;
+  height: 54px;
+  padding: 0 20px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  -webkit-app-region: drag;
+}
+
+:root[data-hi0-shell='windows'] .hi0-act-fullscreen__header {
+  padding-top: 24px;
+  height: 78px;
+}
+
+.hi0-act-fullscreen__switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--hi0-card, #ffffff);
+  border: 1px solid var(--hi0-border, rgba(17, 19, 24, 0.085));
+  box-shadow:
+    0 4px 16px rgba(17, 19, 24, 0.07),
+    0 1px 2px rgba(17, 19, 24, 0.04);
+  -webkit-app-region: no-drag;
+}
+
+:root[data-theme='dark'] .hi0-act-fullscreen__switcher {
+  background: var(--hi0-card, #0b0e13);
+  border-color: var(--hi0-border, rgba(196, 226, 248, 0.09));
+  box-shadow:
+    inset 0 1px 0 rgba(196, 226, 248, 0.12),
+    0 8px 24px rgba(0, 0, 0, 0.42);
+}
+
+.hi0-act-fullscreen__tab {
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--hi0-ink-secondary, #525866);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 520;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.hi0-act-fullscreen__tab[data-active='true'] {
+  background: var(--hi0-sunken, #efeff2);
+  color: var(--hi0-ink-strong, #111318);
+  font-weight: 560;
+  cursor: default;
+}
+
+.hi0-act-fullscreen__tab[data-active='false']:hover {
+  color: var(--hi0-ink-strong, #111318);
+  background: rgba(17, 19, 24, 0.045);
+}
+
+:root[data-theme='dark'] .hi0-act-fullscreen__tab[data-active='true'] {
+  background: var(--hi0-control, #121720);
+  color: #ffffff;
+}
+
+:root[data-theme='dark'] .hi0-act-fullscreen__tab[data-active='false']:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.hi0-act-fullscreen__badge {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  padding: 0 5px;
+  height: 17px;
+  min-width: 17px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--hi0-sunken, #efeff2);
+  color: var(--hi0-ink-secondary, #525866);
+}
+
+:root[data-theme='dark'] .hi0-act-fullscreen__badge {
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--hi0-ink-secondary, #92a2b4);
+}
+
+.hi0-act-fullscreen__actions {
+  position: absolute;
+  right: 20px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  -webkit-app-region: no-drag;
+}
+
+:root[data-hi0-shell='windows'] .hi0-act-fullscreen__actions {
+  top: calc(50% + 12px);
+}
+
+.hi0-act-fullscreen__close {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid var(--hi0-border, rgba(17, 19, 24, 0.085));
+  background: var(--hi0-card, #ffffff);
+  color: var(--hi0-ink, #1c1f26);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow:
+    0 4px 16px rgba(17, 19, 24, 0.07),
+    0 1px 2px rgba(17, 19, 24, 0.04);
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.hi0-act-fullscreen__close:hover {
+  background: var(--hi0-control-hover, #f2f3f6);
+  border-color: var(--hi0-border-strong, rgba(17, 19, 24, 0.16));
+}
+
+:root[data-theme='dark'] .hi0-act-fullscreen__close {
+  background: var(--hi0-card, #0b0e13);
+  border-color: var(--hi0-border, rgba(196, 226, 248, 0.09));
+  color: #eaf0f7;
+  box-shadow:
+    inset 0 1px 0 rgba(196, 226, 248, 0.12),
+    0 8px 24px rgba(0, 0, 0, 0.42);
+}
+
+:root[data-theme='dark'] .hi0-act-fullscreen__close:hover {
+  background: var(--hi0-control, #121720);
+}
+
+.hi0-act-fullscreen__close:focus-visible,
+.hi0-act-fullscreen__tab:focus-visible {
+  outline: 2px solid var(--hi0-accent, #1868c4);
+  outline-offset: 2px;
+}
+
+.hi0-act-fullscreen__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  padding: 0 12px 12px 4px;
+  box-sizing: border-box;
+}
 
 .hi0-act-shell {
   container-type: inline-size;
@@ -17,11 +202,6 @@
   color: var(--hi0-ink, #1c1f26);
   font-family: var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif);
   overflow: hidden;
-}
-
-/* Seamless integration with Hi0NativeWindow titlebar */
-.hi0-window--native:has(.hi0-act-shell) > .hi0-win-bar {
-  border-bottom-color: transparent;
 }
 
 @media (prefers-color-scheme: dark) {

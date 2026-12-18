@@ -1,13 +1,13 @@
-import { Suspense } from 'react';
+import { Suspense, useEffect } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { Activity, Layers, X } from 'lucide-react';
 import { lazyWithReload } from '../lib/lazy-with-reload';
 import type {
   LiveActivityEntry,
   LiveActivityHierarchy,
   LiveWorkspaceOutput,
 } from '../types/activity';
-import { AppIcon } from '../AppIcon';
-import { useI18n, type MessageKey } from '../i18n';
-import { Hi0NativeWindow } from './Hi0NativeWindow';
+import { useI18n } from '../i18n';
 
 const Hi0ActivityApp = lazyWithReload(() =>
   import('./Hi0ActivityApp').then((m) => ({ default: m.Hi0ActivityApp })),
@@ -23,29 +23,9 @@ export interface NativeAppWindowState {
   targetPath?: string | null;
 }
 
-const APP_META: Record<
-  NativeAppId,
-  {
-    titleKey: MessageKey;
-    iconId: string;
-    defaultRect: (vw: number, vh: number) => { x: number; y: number; width: number; height: number };
-  }
-> = {
-  activity: {
-    titleKey: 'apps.activity',
-    iconId: 'activity',
-    defaultRect: (vw, vh) => ({
-      x: Math.max(20, Math.round((vw - 1080) / 2)),
-      y: Math.max(54, Math.round((vh - 660) / 2) - 6),
-      width: Math.min(1080, vw - 40),
-      height: Math.min(660, vh - 136),
-    }),
-  },
-};
-
 /**
- * Maps runtime app IDs to host-native React windows.
- * Note: Outputs open directly in the full-screen infinite Moodboard canvas (`SpaceOutputsBoard`).
+ * Maps runtime app IDs to host-native full-screen React surfaces.
+ * Note: Outputs open in `SpaceOutputsBoard`; Activity opens in the matching full-screen matte canvas.
  */
 export function mapRuntimeIdToNativeApp(runtimeAppId: string): NativeAppId | null {
   if (runtimeAppId === 'activity' || runtimeAppId === '__hi0_activity__') return 'activity';
@@ -59,59 +39,98 @@ export interface NativeAppManagerProps {
   activityEntries?: LiveActivityEntry[];
   liveHierarchies?: LiveActivityHierarchy[];
   agentControlActive?: boolean;
+  /** True when Quick Look or Settings modal sits above the Activity canvas (prevents Esc stealing). */
+  overlayAboveActive?: boolean;
   onFocus: (id: NativeAppId) => void;
   onMinimize: (id: NativeAppId) => void;
   onClose: (id: NativeAppId) => void;
   onOpenQuickLook: (relPath: string, siblings?: LiveWorkspaceOutput[]) => void;
+  onOpenOutputs?: () => void;
   onOpenMcpSettings?: () => void;
 }
 
 export function NativeAppManager({
   windows,
-  focusedId,
   recentOutputs,
   activityEntries = [],
   liveHierarchies = [],
-  agentControlActive = false,
-  onFocus,
-  onMinimize,
+  overlayAboveActive = false,
   onClose,
   onOpenQuickLook,
+  onOpenOutputs,
   onOpenMcpSettings,
 }: NativeAppManagerProps) {
   const { t } = useI18n();
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-  const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+  const reducedMotion = useReducedMotion() ?? false;
+  const st = windows.activity;
+  const isOpen = Boolean(st?.open && !st.minimized);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape' || overlayAboveActive) return;
+      ev.preventDefault();
+      onClose('activity');
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, overlayAboveActive, onClose]);
 
   return (
-    <>
-      {(Object.keys(APP_META) as NativeAppId[]).map((id) => {
-        const st = windows[id];
-        if (!st?.open || st.minimized) return null;
-        const meta = APP_META[id];
-        const localizedMetaTitle = t(meta.titleKey);
-        const icon = (
-          <AppIcon
-            app={{ id: meta.iconId, title: localizedMetaTitle, kind: 'builtin', installed: true }}
-            size={18}
-          />
-        );
-        const resolvedZIndex =
-          agentControlActive && id === 'activity'
-            ? Math.max(st.zIndex, 4245)
-            : st.zIndex;
-        return (
-          <Hi0NativeWindow
-            key={id}
-            title={localizedMetaTitle}
-            icon={icon}
-            focused={focusedId === id}
-            zIndex={resolvedZIndex}
-            initialRect={meta.defaultRect(vw, vh)}
-            onFocus={() => onFocus(id)}
-            onMinimize={() => onMinimize(id)}
-            onClose={() => onClose(id)}
-          >
+    <AnimatePresence>
+      {isOpen ? (
+        <motion.div
+          key="hi0-activity-fullscreen"
+          className="hi0-act-fullscreen"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('apps.activity')}
+          initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.992 }}
+          animate={{ opacity: 1, scale: 1 }}
+          exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.992 }}
+          transition={{ duration: reducedMotion ? 0.1 : 0.18, ease: [0.22, 1, 0.36, 1] }}
+        >
+          <header className="hi0-act-fullscreen__header">
+            <div className="hi0-act-fullscreen__switcher" role="tablist" aria-label={t('apps.activity')}>
+              <span className="hi0-act-fullscreen__tab" data-active="true" role="tab" aria-selected="true">
+                <Activity size={13.5} strokeWidth={1.9} aria-hidden="true" />
+                <span>{t('apps.activity')}</span>
+              </span>
+              {onOpenOutputs ? (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected="false"
+                  className="hi0-act-fullscreen__tab"
+                  data-active="false"
+                  onClick={() => {
+                    onClose('activity');
+                    onOpenOutputs();
+                  }}
+                >
+                  <Layers size={13.5} strokeWidth={1.85} aria-hidden="true" />
+                  <span>{t('dock.outputs.title')}</span>
+                  {recentOutputs.length > 0 ? (
+                    <span className="hi0-act-fullscreen__badge">{recentOutputs.length}</span>
+                  ) : null}
+                </button>
+              ) : null}
+            </div>
+
+            <div className="hi0-act-fullscreen__actions">
+              <button
+                type="button"
+                className="hi0-act-fullscreen__close"
+                aria-label={t('activity.fullscreen.closeAria')}
+                title={t('activity.fullscreen.closeAria')}
+                onClick={() => onClose('activity')}
+              >
+                <X size={16} strokeWidth={1.9} aria-hidden="true" />
+              </button>
+            </div>
+          </header>
+
+          <div className="hi0-act-fullscreen__body">
             <Suspense
               fallback={
                 <div
@@ -124,7 +143,7 @@ export function NativeAppManager({
                     height: '100%',
                     fontSize: 13,
                     color: 'var(--hi0-ink-secondary)',
-                    background: 'var(--hi0-canvas)',
+                    background: 'var(--hi0-chrome)',
                   }}
                 >
                   {t('quickLook.loading')}
@@ -139,9 +158,9 @@ export function NativeAppManager({
                 onOpenMcpSettings={onOpenMcpSettings}
               />
             </Suspense>
-          </Hi0NativeWindow>
-        );
-      })}
-    </>
+          </div>
+        </motion.div>
+      ) : null}
+    </AnimatePresence>
   );
 }

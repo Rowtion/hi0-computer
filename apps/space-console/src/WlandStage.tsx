@@ -95,7 +95,7 @@ export interface WlandStageProps {
   onWaylandWindowFocus?: () => void;
   onWlandReady?: (wl: Wland | null) => void;
   onWindowsChange?: (windows: WindowEntry[], stats: RendererStats) => void;
-  onHostBrowserOpenReady?: (openHostBrowser: (() => Promise<boolean>) | null) => void;
+  onHostBrowserOpenReady?: (openHostBrowser: ((url?: string) => Promise<boolean>) | null) => void;
 }
 
 type DragSnapZone = 'left' | 'right' | 'maximize' | null;
@@ -2307,8 +2307,8 @@ export function WlandStage({
       });
   };
 
-  const openHostBrowserRef = useRef<() => Promise<boolean>>(async () => false);
-  openHostBrowserRef.current = async () => {
+  const openHostBrowserRef = useRef<(url?: string) => Promise<boolean>>(async () => false);
+  openHostBrowserRef.current = async (url?: string) => {
     clearBrowserClosingState();
     browserClosingIdsRef.current.clear();
     if (!hostBrowser.isHostBrowserModeRef.current) {
@@ -2323,6 +2323,9 @@ export function WlandStage({
         return true;
       }
     }
+    if (url) {
+      return handleBrowserNewTab(url);
+    }
     if (apiBrowserTabsRef.current.length > 0) {
       restoreHostBrowser();
       return true;
@@ -2331,7 +2334,7 @@ export function WlandStage({
   };
 
   useEffect(() => {
-    const open = () => openHostBrowserRef.current();
+    const open = (url?: string) => openHostBrowserRef.current(url);
     onHostBrowserOpenReadyRef.current?.(open);
     return () => onHostBrowserOpenReadyRef.current?.(null);
   }, []);

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { WebSocket } from 'ws';
 import {
+  buildNormalizedUserAgentOverride,
   DEFAULT_HOST_BROWSER_IDLE_MS,
   HostBrowserManager,
   normalizeHeadlessUserAgent,
@@ -88,6 +89,49 @@ test('Browser session preservation: DEFAULT_HOST_BROWSER_IDLE_MS=0, standard Chr
     null,
   );
   assert.equal(normalizeHeadlessUserAgent(''), null);
+
+  // buildNormalizedUserAgentOverride preserves UA-CH metadata (Sec-CH-UA / navigator.userAgentData)
+  const macOverride = buildNormalizedUserAgentOverride({
+    userAgent:
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36',
+    product: 'Chrome/159.0.8154.58',
+    browserKind: 'chrome',
+    platform: 'darwin',
+    arch: 'arm64',
+  });
+  assert.ok(macOverride);
+  assert.equal(macOverride.userAgent.includes('HeadlessChrome'), false);
+  assert.equal(macOverride.userAgentMetadata.platform, 'macOS');
+  assert.equal(macOverride.userAgentMetadata.architecture, 'arm');
+  assert.equal(macOverride.userAgentMetadata.fullVersion, '159.0.8154.58');
+  assert.ok(
+    macOverride.userAgentMetadata.brands.some(
+      (b) => b.brand === 'Google Chrome' && b.version === '159',
+    ),
+  );
+
+  const winEdgeOverride = buildNormalizedUserAgentOverride({
+    userAgent:
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 HeadlessChrome/134.0.0.0 Safari/537.36',
+    browserKind: 'edge',
+    platform: 'win32',
+    arch: 'x64',
+  });
+  assert.ok(winEdgeOverride);
+  assert.equal(winEdgeOverride.userAgentMetadata.platform, 'Windows');
+  assert.equal(winEdgeOverride.userAgentMetadata.architecture, 'x86');
+  assert.ok(
+    winEdgeOverride.userAgentMetadata.brands.some(
+      (b) => b.brand === 'Microsoft Edge' && b.version === '134',
+    ),
+  );
+  assert.equal(
+    buildNormalizedUserAgentOverride({
+      userAgent: 'Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36',
+      browserKind: 'chrome',
+    }),
+    null,
+  );
 
   const root = mkdtempSync(join(tmpdir(), 'hi0-clear-browser-data-'));
   const profileDir = join(root, 'profile');

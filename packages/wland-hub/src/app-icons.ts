@@ -87,6 +87,11 @@ export class AppIconStore {
     }
   }
 
+  clear(): void {
+    this.memoryCache.clear();
+    this.negativeCache.clear();
+  }
+
   async resolveIcon(
     app: GuestAppInfo,
     readContainerIcon?: (appId: string) => Promise<ResolvedAppIcon | null>,

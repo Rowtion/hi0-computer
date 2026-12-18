@@ -198,10 +198,7 @@ export function Hi0ActivityApp({
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'b') {
-        const root = shellRef.current;
-        if (!root) return;
-        const winEl = root.closest('.hi0-window--native');
-        if (winEl && winEl.getAttribute('data-focused') === 'false') return;
+        if (!shellRef.current) return;
         ev.preventDefault();
         setManualCollapsed((cur) => !(cur ?? autoNarrow));
       }

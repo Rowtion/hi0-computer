@@ -218,5 +218,14 @@
   "wallpaper.error.photoLoadFailed": "该照片暂时无法加载，请稍后重试或选择内置壁纸",
   "wallpaper.error.photoOfflineUncached": "当前处于离线状态，该照片尚未缓存",
   "wallpaper.error.offlineMore": "当前处于离线状态，无法拉取更多在线壁纸",
-  "wallpaper.error.galleryUnavailableMore": "暂无法连接在线图库，可继续使用内置壁纸或缓存照片"
+  "wallpaper.error.galleryUnavailableMore": "暂无法连接在线图库，可继续使用内置壁纸或缓存照片",
+  "idle.homeAria": "空间工作台首页",
+  "idle.quickActionsAria": "快捷操作",
+  "idle.openBrowser": "浏览器",
+  "idle.agentsLabel": "已连接 Agent",
+  "idle.connectAgent": "连接 Agent",
+  "idle.servicesLabel": "运行中服务",
+  "idle.recentOutputsLabel": "最近产出",
+  "idle.viewAllOutputs": "查看全部",
+  "stream.openFullActivity": "查看完整执行流"
 }

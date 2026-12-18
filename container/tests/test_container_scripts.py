@@ -67,6 +67,8 @@ class TestContainerScriptsHardening(unittest.TestCase):
         for req_pkg in (
             "ca-certificates",
             "curl",
+            "git",
+            "jq",
             "tar",
             "gzip",
             "bzip2",

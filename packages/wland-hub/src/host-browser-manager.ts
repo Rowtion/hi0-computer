@@ -64,10 +64,25 @@ export const HOST_BROWSER_FRAME_HEADER_BYTES = 10;
 export const DEFAULT_HOST_BROWSER_IDLE_MS = 0;
 export const DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY = 82;
 
+export interface NormalizedUserAgentOverride {
+  userAgent: string;
+  userAgentMetadata: {
+    brands: Array<{ brand: string; version: string }>;
+    fullVersionList: Array<{ brand: string; version: string }>;
+    fullVersion: string;
+    platform: string;
+    platformVersion: string;
+    architecture: string;
+    model: string;
+    mobile: boolean;
+    bitness: string;
+  };
+}
+
 /**
  * Strip Chrome's `HeadlessChrome/` marker from `--headless=new` User-Agent strings so
- * normal user logins (Google, SSO, enterprise portals) via Human Takeover are not
- * rejected as non-interactive bots. Returns `null` if no rewrite is needed.
+ * normal user logins (SSO, enterprise portals) via Human Takeover are not rejected as
+ * non-interactive bots. Returns `null` if no rewrite is needed.
  */
 export function normalizeHeadlessUserAgent(userAgent: string): string | null {
   if (typeof userAgent !== 'string' || !userAgent.includes('HeadlessChrome/')) {
@@ -75,6 +90,75 @@ export function normalizeHeadlessUserAgent(userAgent: string): string | null {
   }
   const normalized = userAgent.replace(/HeadlessChrome\//g, 'Chrome/');
   return normalized !== userAgent ? normalized : null;
+}
+
+/**
+ * Build a complete `Emulation.setUserAgentOverride` payload that preserves accurate
+ * UA Client Hints (`Sec-CH-UA`, `Sec-CH-UA-Platform`, `navigator.userAgentData`).
+ * Calling `Emulation.setUserAgentOverride` with only `userAgent` wipes Chromium's
+ * Client Hints to empty arrays and omits `Sec-CH-UA*` headers.
+ */
+export function buildNormalizedUserAgentOverride(options: {
+  userAgent: string;
+  product?: string;
+  browserKind?: HostBrowserKind;
+  platform?: NodeJS.Platform;
+  arch?: string;
+}): NormalizedUserAgentOverride | null {
+  const normalized = normalizeHeadlessUserAgent(options.userAgent);
+  if (!normalized) return null;
+
+  const productVer =
+    typeof options.product === 'string'
+      ? options.product.match(/\/(\d+(?:\.\d+)*)/)?.[1]
+      : undefined;
+  const uaVer = normalized.match(/Chrome\/(\d+(?:\.\d+)*)/)?.[1];
+  const fullVersion = productVer || uaVer || '134.0.0.0';
+  const major = fullVersion.split('.')[0] || '134';
+
+  const vendorBrand =
+    options.browserKind === 'edge'
+      ? 'Microsoft Edge'
+      : options.browserKind === 'brave'
+        ? 'Brave'
+        : options.browserKind === 'chrome' || options.browserKind === 'cft'
+          ? 'Google Chrome'
+          : null;
+
+  const brands: Array<{ brand: string; version: string }> = [
+    { brand: 'Chromium', version: major },
+    ...(vendorBrand ? [{ brand: vendorBrand, version: major }] : []),
+    { brand: 'Not_A Brand', version: '24' },
+  ];
+  const fullVersionList: Array<{ brand: string; version: string }> = [
+    { brand: 'Chromium', version: fullVersion },
+    ...(vendorBrand ? [{ brand: vendorBrand, version: fullVersion }] : []),
+    { brand: 'Not_A Brand', version: '24.0.0.0' },
+  ];
+
+  const plat = options.platform ?? process.platform;
+  const arch = options.arch ?? process.arch;
+  const platformName =
+    plat === 'darwin' ? 'macOS' : plat === 'win32' ? 'Windows' : 'Linux';
+  const platformVersion =
+    plat === 'darwin' ? '15.0.0' : plat === 'win32' ? '15.0.0' : '6.0.0';
+  const architecture = arch === 'arm64' ? 'arm' : 'x86';
+  const bitness = arch === 'ia32' ? '32' : '64';
+
+  return {
+    userAgent: normalized,
+    userAgentMetadata: {
+      brands,
+      fullVersionList,
+      fullVersion,
+      platform: platformName,
+      platformVersion,
+      architecture,
+      model: '',
+      mobile: false,
+      bitness,
+    },
+  };
 }
 const SCREENCAST_BACKPRESSURE_POLL_MS = 35;
 const SCREENCAST_BACKPRESSURE_MAX_HOLD_MS = 500;
@@ -925,7 +1009,7 @@ export class HostBrowserManager {
   private readonly isAllowedLoopbackUrl?: (url: URL) => boolean;
   private readonly defaultNewTabUrlFn?: () => string | null;
   private colorScheme: 'light' | 'dark' | null = null;
-  private normalizedUserAgent: string | null = null;
+  private normalizedUaOverride: NormalizedUserAgentOverride | null = null;
   private lastLaunchFailed = false;
   private readonly cftInstaller: CftInstallerLike | null;
   private readonly launchImpl: typeof launchHostBrowser;
@@ -1441,13 +1525,19 @@ export class HostBrowserManager {
       // 1. Restrict browser downloads strictly to symlink-verified workspace downloadsDir (fail-closed -> deny)
       await this.applyDownloadBehavior();
 
-      // 1b. Query browser version to normalize `HeadlessChrome/` -> `Chrome/` UA for normal user logins
+      // 1b. Query browser version to normalize `HeadlessChrome/` -> `Chrome/` UA while preserving UA-CH metadata
       const verInfo = (await this.sendRaw('Browser.getVersion', {}, undefined, 5_000).catch(
         () => undefined,
-      )) as { userAgent?: unknown } | undefined;
-      this.normalizedUserAgent =
+      )) as { userAgent?: unknown; product?: unknown } | undefined;
+      this.normalizedUaOverride =
         typeof verInfo?.userAgent === 'string'
-          ? normalizeHeadlessUserAgent(verInfo.userAgent)
+          ? buildNormalizedUserAgentOverride({
+              userAgent: verInfo.userAgent,
+              product: typeof verInfo.product === 'string' ? verInfo.product : undefined,
+              browserKind: launched.binary.kind,
+              platform: this.platform,
+              arch: process.arch,
+            })
           : null;
 
       // 2. Discover targets so tab lifecycle stays synchronized
@@ -1542,7 +1632,7 @@ export class HostBrowserManager {
   private cleanupDisconnectedState(): void {
     this.clearIdleTimer();
     this.clearDeferredScreencastAck();
-    this.normalizedUserAgent = null;
+    this.normalizedUaOverride = null;
     this.ws = null;
     this.screencastSessionId = null;
     this.screencastTargetId = null;
@@ -2142,11 +2232,11 @@ export class HostBrowserManager {
         sessionId,
       ).catch(() => undefined);
 
-      // Layer 1b: Normalize `HeadlessChrome/` -> `Chrome/` UA so Human Takeover logins work naturally
-      if (this.normalizedUserAgent) {
+      // Layer 1b: Normalize `HeadlessChrome/` -> `Chrome/` UA with full UA-CH metadata so Sec-CH-UA stays intact
+      if (this.normalizedUaOverride) {
         await this.sendRaw(
           'Emulation.setUserAgentOverride',
-          { userAgent: this.normalizedUserAgent },
+          this.normalizedUaOverride as unknown as Record<string, unknown>,
           sessionId,
           5_000,
         ).catch(() => undefined);

@@ -26,6 +26,8 @@ import { MacScrollArea } from './components/MacScrollArea';
 import { DockOutputsStack } from './components/DockOutputsStack';
 import { ShellWindowChrome } from './components/ShellWindowChrome';
 import { SpaceOutputsBoard } from './components/SpaceOutputsBoard';
+import { SpaceIdleHome } from './components/SpaceIdleHome';
+import { StageLiveStreamStrip } from './components/StageLiveStreamStrip';
 import {
   SpaceQuickLookOverlay,
   type QuickLookOriginRect,
@@ -701,7 +703,7 @@ export function App() {
   const connectedAgentCount = mcpClientsSnap.connectedCount;
 
   const wlandRef = useRef<Wland | null>(null);
-  const hostBrowserOpenRef = useRef<(() => Promise<boolean>) | null>(null);
+  const hostBrowserOpenRef = useRef<((url?: string) => Promise<boolean>) | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const handoffAutoRaisedRef = useRef(false);
@@ -1766,8 +1768,37 @@ export function App() {
   async function handleResetVm() {
     setResetting(true);
     try {
-      await hubFetch('/api/session/reset', { method: 'POST' });
+      const res = await hubFetch('/api/session/reset', { method: 'POST' });
+      const data = (await res.json().catch(() => ({ ok: false }))) as {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        pushDesktopToast({
+          id: `reset-err-${Date.now()}`,
+          title: t('settings.general.resetFailed'),
+          body: data.error ?? t('desktop.error.serviceUnavailable'),
+          tone: 'warning',
+          createdAt: new Date().toISOString(),
+        });
+        return;
+      }
+      setWindows([]);
       await refreshStatus();
+      pushDesktopToast({
+        id: `reset-ok-${Date.now()}`,
+        title: t('settings.general.resetSuccess'),
+        tone: 'info',
+        createdAt: new Date().toISOString(),
+      });
+    } catch {
+      pushDesktopToast({
+        id: `reset-net-err-${Date.now()}`,
+        title: t('settings.general.resetFailed'),
+        body: t('desktop.error.serviceUnavailable'),
+        tone: 'warning',
+        createdAt: new Date().toISOString(),
+      });
     } finally {
       setResetting(false);
     }
@@ -2117,7 +2148,7 @@ export function App() {
       const target = ev.target instanceof HTMLElement ? ev.target : null;
       if (
         target?.closest(
-          '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-mb-fullscreen, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
+          '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-idle-home__panel, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
         )
       ) {
         return;
@@ -2270,6 +2301,50 @@ export function App() {
   // unlocks pointer/keyboard interaction in-place without switching back to classic desktop.
   const agentStageMode =
     (controlState === 'AGENT_CONTROL' || controlState === 'AWAITING_HUMAN') && !setupModalOpen;
+
+  const idleConnectedAgents = useMemo(() => {
+    const list: Array<{ id: string; name: string }> = [];
+    for (const client of hostMcpClients) {
+      if (client.connected) {
+        list.push({ id: client.id, name: client.name });
+      }
+    }
+    for (const custom of customAgentUsers) {
+      if (custom.connected) {
+        list.push({ id: custom.id, name: custom.displayName });
+      }
+    }
+    return list;
+  }, [hostMcpClients, customAgentUsers]);
+
+  const hasVisibleStageWindow = useMemo(
+    () => windows.some((w) => !w.minimized),
+    [windows],
+  );
+  const activityFullscreenOpen = Boolean(nativeApps.activity?.open && !nativeApps.activity.minimized);
+  const idleHomeVisible =
+    !agentStageMode &&
+    !setupModalOpen &&
+    !onboardingChecking &&
+    !hubOffline &&
+    !outputsBoardOpen &&
+    !activityFullscreenOpen &&
+    !settingsOpen &&
+    !launcherOpen &&
+    !Boolean(quickLookPath) &&
+    !handoffVisible &&
+    !folderApprovalVisible &&
+    !hasVisibleStageWindow;
+
+  const liveStreamVisible =
+    agentActive &&
+    Boolean(runningActivityEntry) &&
+    (runningActivityEntry?.tool === 'hi0_execute' || runningActivityEntry?.tool === 'shell_exec') &&
+    !activityFullscreenOpen &&
+    !outputsBoardOpen &&
+    !Boolean(quickLookPath) &&
+    !handoffVisible &&
+    !folderApprovalVisible;
 
   // On a brand-new desktop with zero connected agents, gently bloom the Dynamic Island
   // Connect view once after onboarding dissolves so the user immediately sees how to connect.
@@ -2577,12 +2652,52 @@ export function App() {
       ) : null}
 
       {/* Fallback quiet activity pill only when activity drawer has no entries yet */}
-      {!handoffVisible && !folderApprovalVisible && agentActivity && activityEntries.length === 0 ? (
+      {!handoffVisible && !folderApprovalVisible && !liveStreamVisible && agentActivity && activityEntries.length === 0 ? (
         <div className="hi0-stage-pill" role="status">
           <span className="hi0-pill-dot hi0-pill-dot--agent" />
           <span>{formatActivitySummary(agentActivity, locale)}</span>
         </div>
       ) : null}
+
+      {/* Idle Space Home — quiet workspace entry card when zero windows are open */}
+      <SpaceIdleHome
+        visible={idleHomeVisible}
+        embedMode={embedMode}
+        connectedAgents={idleConnectedAgents}
+        mcpClientsLoaded={mcpClientsLoaded}
+        recentOutputs={recentOutputs}
+        onLaunchBrowser={() => void launchApp('chromium')}
+        onLaunchTerminal={() => void launchApp('foot')}
+        onOpenOutputs={() => {
+          setActivityDrawerOpen(false);
+          setLauncherOpen(false);
+          setOutputsBoardOpen(true);
+        }}
+        onOpenActivity={() => {
+          setActivityDrawerOpen(false);
+          setLauncherOpen(false);
+          openNativeApp('activity');
+        }}
+        onOpenMcpSettings={() => openSettingsAt('mcp')}
+        onOpenOutputItem={(relPath, siblings) => openQuickLook(relPath, siblings)}
+        onOpenServiceUrl={(url) => {
+          if (hostBrowserOpenRef.current) {
+            void hostBrowserOpenRef.current(url);
+          } else {
+            void handleOpenExternalUrl(url);
+          }
+        }}
+      />
+
+      {/* Live T3 Execution Tail Strip during Code Mode / shell streaming */}
+      <StageLiveStreamStrip
+        entry={runningActivityEntry}
+        visible={liveStreamVisible}
+        onOpenActivity={() => {
+          setActivityDrawerOpen(false);
+          openNativeApp('activity');
+        }}
+      />
 
       {/* Fullscreen Top Edge Exit Bar & Bottom Dock Reveal Sensor */}
       {fullscreenWindow ? (
@@ -2649,7 +2764,7 @@ export function App() {
             aria-expanded={launcherOpen}
             onClick={() => setLauncherOpen((prev) => !prev)}
           >
-            <SystemLauncherIcon size={34} />
+            <SystemLauncherIcon size={26} />
           </button>
         </Tooltip>
 
@@ -2681,7 +2796,7 @@ export function App() {
                 onClick={() => handleDockAppClick(item)}
                 onContextMenu={(ev) => openAppContextMenu(ev, item, 'dock')}
               >
-                <AppIcon app={item} size={34} />
+                <AppIcon app={item} size={26} />
                 <span className="hi0-dock__dot" data-open={isOpen} aria-hidden="true" />
               </button>
             </Tooltip>
@@ -2708,7 +2823,7 @@ export function App() {
               setSettingsOpen((prev) => !prev);
             }}
           >
-            <SystemSettingsIcon size={34} />
+            <SystemSettingsIcon size={26} />
             {hasUpdateAvailable ? (
               <span className="hi0-dock__badge" aria-hidden="true">
                 1
@@ -2761,7 +2876,7 @@ export function App() {
                   onClick={() => handleDockAppClick(item)}
                   onContextMenu={(ev) => openAppContextMenu(ev, item, 'dock')}
                 >
-                  <AppIcon app={item} size={34} />
+                  <AppIcon app={item} size={26} />
                   <span className="hi0-dock__dot" data-open={isOpen} aria-hidden="true" />
                 </button>
               </Tooltip>
@@ -2959,7 +3074,7 @@ export function App() {
         </div>
       ) : null}
 
-      {/* First-Party Native System Apps (Activity) */}
+      {/* First-Party Native Full-Screen Activity Surface */}
       <NativeAppManager
         windows={nativeApps}
         focusedId={focusedNativeApp}
@@ -2967,10 +3082,16 @@ export function App() {
         activityEntries={activityEntries}
         liveHierarchies={liveHierarchies}
         agentControlActive={agentActive}
+        overlayAboveActive={Boolean(quickLookPath) || settingsOpen || outputsBoardOpen}
         onFocus={focusNativeApp}
         onMinimize={minimizeNativeApp}
         onClose={closeNativeApp}
         onOpenQuickLook={(relPath, siblings) => openQuickLook(relPath, siblings)}
+        onOpenOutputs={() => {
+          setActivityDrawerOpen(false);
+          setLauncherOpen(false);
+          setOutputsBoardOpen(true);
+        }}
         onOpenMcpSettings={() => openSettingsAt('mcp')}
       />
 

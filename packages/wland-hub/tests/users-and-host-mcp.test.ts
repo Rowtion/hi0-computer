@@ -708,3 +708,115 @@ test('HostMcpRegistry detects stale legacy port 17700 as needsUpgrade (never con
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('HostMcpRegistry detects token drift & broken stdio paths as needsUpgrade, and POST /api/users/:id/rotate-token auto-syncs local built-in client config', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-host-mcp-drift-'));
+  try {
+    const fakeNode = join(tmp, 'node');
+    const fakeStdio = join(tmp, 'stdio.js');
+    writeFileSync(fakeNode, '#!/bin/sh\n', 'utf8');
+    writeFileSync(fakeStdio, '// stdio\n', 'utf8');
+
+    // 1) Token mismatch & broken stdio script path both trigger needsUpgrade and heal via syncStaleClientConfigs
+    mkdirSync(join(tmp, '.gemini', 'config'), { recursive: true });
+    writeFileSync(
+      join(tmp, '.gemini', 'config', 'mcp_config.json'),
+      JSON.stringify({
+        mcpServers: {
+          hi0: {
+            command: fakeNode,
+            args: [join(tmp, 'deleted-old-bundle', 'stdio.js')],
+            env: {
+              HI0_HUB_URL: 'http://127.0.0.1:1108',
+              HI0_USER: 'antigravity',
+              HI0_TOKEN: 'hi0_u_stale_token',
+            },
+          },
+        },
+      }),
+      'utf8',
+    );
+    writeFileSync(
+      join(tmp, '.claude.json'),
+      JSON.stringify({
+        mcpServers: {
+          hi0: {
+            type: 'http',
+            url: 'http://127.0.0.1:1108/mcp?user=claude-code',
+            headers: { Authorization: 'Bearer hi0_u_old_cc_token' },
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const activeTokens: Record<string, string> = {
+      antigravity: 'hi0_u_fresh_agy_token',
+      'claude-code': 'hi0_u_fresh_cc_token',
+    };
+    const reg = new HostMcpRegistry({
+      homeDir: tmp,
+      hubUrl: 'http://127.0.0.1:1108',
+      stdioCommand: fakeNode,
+      stdioScriptPath: fakeStdio,
+      pathExists: (p) => existsSync(p),
+      getClientToken: (id) => activeTokens[id],
+    });
+
+    assert.equal(reg.getClient('antigravity')?.connected, false);
+    assert.equal(reg.getClient('antigravity')?.needsUpgrade, true);
+    assert.equal(reg.getClient('claude-code')?.connected, false);
+    assert.equal(reg.getClient('claude-code')?.needsUpgrade, true);
+
+    const healed = reg.syncStaleClientConfigs();
+    assert.deepEqual(healed.failed, []);
+    assert.deepEqual(healed.migrated, ['antigravity', 'claude-code']);
+    assert.equal(reg.getClient('antigravity')?.connected, true);
+    assert.equal(reg.getClient('claude-code')?.connected, true);
+
+    // 2) Live Hub POST /api/users/claude-code/rotate-token rewrites local ~/.claude.json automatically
+    const hubHome = join(tmp, 'hub-home');
+    mkdirSync(hubHome, { recursive: true });
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostHomeDir: hubHome,
+      userStorePath: join(tmp, 'users.json'),
+      spaceStorePath: join(tmp, 'spaces.json'),
+      hostBrowser: null,
+    });
+    try {
+      const auth = { 'X-Hi0-Session-Token': hub.sessionToken };
+      const installRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/install`, {
+        method: 'POST',
+        headers: auth,
+      });
+      assert.equal(installRes.status, 200);
+
+      const rotRes = await fetch(`${hub.url}/api/users/claude-code/rotate-token`, {
+        method: 'POST',
+        headers: auth,
+      });
+      assert.equal(rotRes.status, 200);
+      const rotJson = (await rotRes.json()) as {
+        ok: boolean;
+        token: string;
+        syncedClientConfig: boolean;
+        clients: Array<{ id: string; connected: boolean }>;
+      };
+      assert.equal(rotJson.ok, true);
+      assert.equal(rotJson.syncedClientConfig, true);
+      assert.equal(rotJson.clients.find((c) => c.id === 'claude-code')?.connected, true);
+
+      const ccDisk = JSON.parse(readFileSync(join(hubHome, '.claude.json'), 'utf8'));
+      assert.equal(
+        ccDisk.mcpServers.hi0.headers.Authorization,
+        `Bearer ${rotJson.token}`,
+      );
+    } finally {
+      await hub.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

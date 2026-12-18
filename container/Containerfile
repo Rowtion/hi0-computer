@@ -24,6 +24,8 @@ RUN set -eu; \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
+    git \
+    jq \
     tar \
     gzip \
     bzip2 \

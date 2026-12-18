@@ -115,15 +115,77 @@ async function handleToolCall(
     if (mcpAppHostProfile !== 'none') {
       headers['X-Hi0-Mcp-Apps'] = mcpAppHostProfile;
     }
-    const res = await fetch(`${hubUrl}/api/mcp/call`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ tool: name, input: args }),
-      signal: requestSignal,
-    });
+    const fetchOnce = () =>
+      fetch(`${hubUrl}/api/mcp/call`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ tool: name, input: args }),
+        signal: requestSignal,
+      });
 
-    const body = (await res.json()) as Record<string, unknown>;
-    return formatToolCallJsonRpcResult(name, body);
+    let res: Response;
+    try {
+      res = await fetchOnce();
+    } catch (firstErr) {
+      if (cancelSignal?.aborted || requestSignal.aborted) {
+        throw firstErr;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      if (cancelSignal?.aborted || requestSignal.aborted) {
+        throw firstErr;
+      }
+      res = await fetchOnce();
+    }
+
+    const rawText = await res.text();
+    let parsedBody: Record<string, unknown> | null = null;
+    if (rawText.trim()) {
+      try {
+        const parsed = JSON.parse(rawText) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          parsedBody = parsed as Record<string, unknown>;
+        }
+      } catch {
+        parsedBody = null;
+      }
+    }
+
+    if (!parsedBody) {
+      if (res.status === 401 || res.status === 403) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                ok: false,
+                error: {
+                  code: 'UNAUTHORIZED',
+                  message: `Hi0 Hub rejected MCP credentials (HTTP ${res.status}). Reconnect or update config in Hi0 Settings -> AI Apps.`,
+                },
+              }),
+            },
+          ],
+        };
+      }
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              ok: false,
+              error: {
+                code: 'INTERNAL_ERROR',
+                message: `Hi0 Hub returned HTTP ${res.status} with non-JSON response.`,
+              },
+            }),
+          },
+        ],
+      };
+    }
+
+    return formatToolCallJsonRpcResult(name, parsedBody);
   } catch (err) {
     if (cancelSignal?.aborted) {
       return {

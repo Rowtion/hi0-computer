@@ -18,7 +18,7 @@ export interface DockOutputsStackProps {
  * Rich Cloud/Sky layered cards matching Files & Notes tactile craft in both Light Cloud and Dark Abyss.
  */
 function DockOutputsSculptedIcon({
-  size = 34,
+  size = 26,
   thumbUrl,
 }: {
   size?: number;
@@ -162,7 +162,7 @@ export function DockOutputsStack({
         onClick={onToggleOutputs}
       >
         <DockOutputsSculptedIcon
-          size={34}
+          size={26}
           thumbUrl={
             topImage
               ? buildOutputThumbUrl(topImage.previewPath || topImage.path, topImage.mtimeMs, 160)

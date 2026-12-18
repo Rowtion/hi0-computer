@@ -110,6 +110,19 @@ export function McpSettingsSection({
   );
   const [copiedTokenUser, setCopiedTokenUser] = useState<string | null>(null);
   const [copiedPromptUser, setCopiedPromptUser] = useState<string | null>(null);
+  const [copiedManualClient, setCopiedManualClient] = useState<string | null>(null);
+  const [testingClientId, setTestingClientId] = useState<string | null>(null);
+  const [testResultByClient, setTestResultByClient] = useState<
+    Record<
+      string,
+      {
+        ok: boolean;
+        liveHandshake?: boolean;
+        latencyMs?: number;
+        error?: string;
+      }
+    >
+  >({});
 
   const [creatingCustom, setCreatingCustom] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -160,6 +173,7 @@ export function McpSettingsSection({
       setSelection(null);
       setError(null);
       setRevealedToken(null);
+      setTestResultByClient({});
       return;
     }
     setError(null);
@@ -194,11 +208,51 @@ export function McpSettingsSection({
         return;
       }
       applyMcpClientsPayload(data);
+      setTestResultByClient((prev) => {
+        const next = { ...prev };
+        delete next[client.id];
+        return next;
+      });
       onChanged?.();
     } catch {
       setError(t('settings.mcp.serviceUnavailable'));
     } finally {
       setBusyClientId(null);
+    }
+  }
+
+  async function handleTestClientConnection(clientId: string) {
+    setTestingClientId(clientId);
+    setError(null);
+    try {
+      const res = await hubFetch(`/api/mcp/clients/${encodeURIComponent(clientId)}/test`, {
+        method: 'POST',
+      });
+      const data = (await res.json().catch(() => ({ ok: false }))) as {
+        ok?: boolean;
+        liveHandshake?: boolean;
+        latencyMs?: number;
+        error?: string;
+      };
+      setTestResultByClient((prev) => ({
+        ...prev,
+        [clientId]: {
+          ok: Boolean(res.ok && data.ok),
+          liveHandshake: Boolean(data.liveHandshake),
+          latencyMs: typeof data.latencyMs === 'number' ? data.latencyMs : undefined,
+          error: data.error,
+        },
+      }));
+    } catch {
+      setTestResultByClient((prev) => ({
+        ...prev,
+        [clientId]: {
+          ok: false,
+          error: t('settings.mcp.serviceUnavailable'),
+        },
+      }));
+    } finally {
+      setTestingClientId(null);
     }
   }
 
@@ -221,6 +275,11 @@ export function McpSettingsSection({
         return;
       }
       applyMcpClientsPayload(data);
+      setTestResultByClient((prev) => {
+        const next = { ...prev };
+        delete next[user.id];
+        return next;
+      });
       onChanged?.();
     } catch {
       setError(t('settings.mcp.serviceUnavailable'));
@@ -701,12 +760,77 @@ export function McpSettingsSection({
           </div>
         </div>
 
-        {client?.configPath ? (
+        {client ? (
           <div className="hi0-macset__group">
+            {client.configPath ? (
+              <div className="hi0-macset__row">
+                <span className="hi0-macset__row-title">{t('settings.mcp.configPathLabel')}</span>
+                <code className="hi0-macset__pkg-ver">{client.configPath}</code>
+              </div>
+            ) : null}
+
             <div className="hi0-macset__row">
-              <span className="hi0-macset__row-title">{t('settings.mcp.configPathLabel')}</span>
-              <code className="hi0-macset__pkg-ver">{client.configPath}</code>
+              <span className="hi0-macset__row-title">{t('settings.mcp.testConnection')}</span>
+              <div className="hi0-macset__row-right">
+                {testResultByClient[client.id] ? (
+                  <Badge
+                    size="sm"
+                    tone={testResultByClient[client.id].ok ? 'success' : 'danger'}
+                  >
+                    {testResultByClient[client.id].ok
+                      ? testResultByClient[client.id].liveHandshake
+                        ? t('settings.mcp.testPassedHandshake', {
+                            ms: testResultByClient[client.id].latencyMs ?? 1,
+                          })
+                        : t('settings.mcp.testPassed', {
+                            ms: testResultByClient[client.id].latencyMs ?? 1,
+                          })
+                      : testResultByClient[client.id].error || t('settings.mcp.testFailed')}
+                  </Badge>
+                ) : null}
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={testingClientId === client.id}
+                  onClick={() => void handleTestClientConnection(client.id)}
+                >
+                  <span>
+                    {testingClientId === client.id
+                      ? t('settings.mcp.testing')
+                      : t('settings.mcp.testConnection')}
+                  </span>
+                </Button>
+              </div>
             </div>
+
+            {client.manualCommand ? (
+              <div className="hi0-macset__row">
+                <span className="hi0-macset__row-title">{t('settings.mcp.manualConfigLabel')}</span>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(client.manualCommand).catch(() => null);
+                    setCopiedManualClient(client.id);
+                    window.setTimeout(
+                      () => setCopiedManualClient((prev) => (prev === client.id ? null : prev)),
+                      1600,
+                    );
+                  }}
+                >
+                  {copiedManualClient === client.id ? (
+                    <Check size={12} aria-hidden="true" />
+                  ) : (
+                    <Copy size={12} aria-hidden="true" />
+                  )}
+                  <span>
+                    {copiedManualClient === client.id
+                      ? t('common.copied')
+                      : t('settings.mcp.copyManualConfig')}
+                  </span>
+                </Button>
+              </div>
+            ) : null}
           </div>
         ) : null}
 

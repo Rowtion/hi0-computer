@@ -218,5 +218,14 @@
   "wallpaper.error.photoLoadFailed": "Couldn’t load this photo. Try again or pick a built-in wallpaper.",
   "wallpaper.error.photoOfflineUncached": "You’re offline and this photo isn’t cached yet.",
   "wallpaper.error.offlineMore": "You’re offline — can’t load more online wallpapers.",
-  "wallpaper.error.galleryUnavailableMore": "Online gallery unavailable. You can still use built-in or cached wallpapers."
+  "wallpaper.error.galleryUnavailableMore": "Online gallery unavailable. You can still use built-in or cached wallpapers.",
+  "idle.homeAria": "Space workspace home",
+  "idle.quickActionsAria": "Quick actions",
+  "idle.openBrowser": "Browser",
+  "idle.agentsLabel": "Connected agents",
+  "idle.connectAgent": "Connect Agent",
+  "idle.servicesLabel": "Running services",
+  "idle.recentOutputsLabel": "Recent outputs",
+  "idle.viewAllOutputs": "View all",
+  "stream.openFullActivity": "Open full stream"
 }

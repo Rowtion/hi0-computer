@@ -31,6 +31,40 @@ interface AnsiSpan {
   bold?: boolean;
 }
 
+function StreamingConsolePre({
+  running,
+  tailLen,
+  children,
+}: {
+  running: boolean;
+  tailLen: number;
+  children: ReactNode;
+}) {
+  const preRef = useRef<HTMLPreElement | null>(null);
+  const pinnedRef = useRef(true);
+
+  useEffect(() => {
+    const el = preRef.current;
+    if (!el || !running || !pinnedRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [running, tailLen]);
+
+  return (
+    <pre
+      ref={preRef}
+      className="hi0-act-console__pre"
+      onScroll={() => {
+        const el = preRef.current;
+        if (!el) return;
+        const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+        pinnedRef.current = distFromBottom <= 28;
+      }}
+    >
+      {children}
+    </pre>
+  );
+}
+
 const ANSI_SGR_RE = /\x1b\[([0-9;]*)m/g;
 const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ANSI_OTHER_RE = /\x1b\[[0-9;?]*[A-LN-Za-z]/g;
@@ -837,7 +871,10 @@ function FullActivityTimeline({
                       <div className="hi0-act-console__cmd">$ {step.command}</div>
                     ) : null}
                     {outputSpans.length > 0 || step.status === 'running' ? (
-                      <pre className="hi0-act-console__pre">
+                      <StreamingConsolePre
+                        running={step.status === 'running'}
+                        tailLen={cleanedTail.length}
+                      >
                         {outputSpans.map((span, idx) => (
                           <span
                             key={idx}
@@ -852,7 +889,7 @@ function FullActivityTimeline({
                         {step.status === 'running' ? (
                           <span className="hi0-act-cursor" aria-hidden="true" />
                         ) : null}
-                      </pre>
+                      </StreamingConsolePre>
                     ) : cleanedResult ? (
                       <pre className="hi0-act-console__pre">{cleanedResult}</pre>
                     ) : null}

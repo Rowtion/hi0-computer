@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { DEFAULT_HI0_HUB_PORT } from '@hi0/protocol';
 import { getAppSupportDir } from './platform.js';
 
@@ -190,6 +190,8 @@ export function inspectTomlMcpServer(
   present: boolean;
   hasCommand: boolean;
   hasUrl: boolean;
+  command?: string;
+  scriptPath?: string;
   url?: string;
   hubUrl?: string;
   token?: string;
@@ -200,6 +202,8 @@ export function inspectTomlMcpServer(
   let present = false;
   let hasCommand = false;
   let hasUrl = false;
+  let command: string | undefined;
+  let scriptPath: string | undefined;
   let url: string | undefined;
   let hubUrl: string | undefined;
   let token: string | undefined;
@@ -238,10 +242,19 @@ export function inspectTomlMcpServer(
     if (eqIdx <= 0) continue;
     const rawKey = trimmed.slice(0, eqIdx).trim().replace(/^['"]|['"]$/g, '');
     const keyLower = rawKey.toLowerCase();
-    const val = parseTomlStringValue(trimmed.slice(eqIdx + 1));
+    const rawRhs = trimmed.slice(eqIdx + 1);
+    const val = parseTomlStringValue(rawRhs);
     if (section === 'main') {
-      if (keyLower === 'command') hasCommand = true;
-      else if (keyLower === 'url') {
+      if (keyLower === 'command') {
+        hasCommand = true;
+        if (val) command = val;
+      } else if (keyLower === 'args') {
+        const trimmedArr = rawRhs.trim();
+        if (trimmedArr.startsWith('[')) {
+          const firstArg = parseTomlStringValue(trimmedArr.slice(1));
+          if (firstArg) scriptPath = firstArg;
+        }
+      } else if (keyLower === 'url') {
         hasUrl = true;
         if (val) url = val;
       }
@@ -259,6 +272,8 @@ export function inspectTomlMcpServer(
     present,
     hasCommand,
     hasUrl,
+    ...(command ? { command } : {}),
+    ...(scriptPath ? { scriptPath } : {}),
     ...(url ? { url } : {}),
     ...(hubUrl ? { hubUrl } : {}),
     ...(token ? { token } : {}),
@@ -396,6 +411,8 @@ interface InspectedJsonMcpServer {
   present: boolean;
   hasCommand: boolean;
   hasUrl: boolean;
+  command?: string;
+  scriptPath?: string;
   url?: string;
   hubUrl?: string;
   token?: string;
@@ -414,7 +431,15 @@ function inspectJsonMcpServerAt(
         const raw = map[k];
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
         const entry = raw as Record<string, unknown>;
-        const hasCommand = typeof entry.command === 'string' && entry.command.trim().length > 0;
+        const command =
+          typeof entry.command === 'string' && entry.command.trim().length > 0
+            ? entry.command.trim()
+            : undefined;
+        const hasCommand = Boolean(command);
+        const scriptPath =
+          Array.isArray(entry.args) && typeof entry.args[0] === 'string' && entry.args[0].trim()
+            ? entry.args[0].trim()
+            : undefined;
         const url = typeof entry.url === 'string' && entry.url.trim() ? entry.url.trim() : undefined;
         const hasUrl = Boolean(url);
         const envObj =
@@ -444,6 +469,8 @@ function inspectJsonMcpServerAt(
           present: true,
           hasCommand,
           hasUrl,
+          ...(command ? { command } : {}),
+          ...(scriptPath ? { scriptPath } : {}),
           ...(url ? { url } : {}),
           ...(hubUrl ? { hubUrl } : {}),
           ...(token ? { token } : {}),
@@ -856,7 +883,10 @@ export class HostMcpRegistry {
     return false;
   }
 
-  private inspectClientEntry(id: HostMcpClientId): {
+  private inspectClientEntry(
+    id: HostMcpClientId,
+    tokenOverride?: string,
+  ): {
     present: boolean;
     connected: boolean;
     needsUpgrade: boolean;
@@ -866,6 +896,7 @@ export class HostMcpRegistry {
   } {
     const def = this.defFor(id);
     const expectedOrigin = parseNormalizedHubOrigin(this.hubUrl);
+    const expectedToken = (tokenOverride ?? this.getClientToken?.(id) ?? '').trim() || undefined;
     const paths = this.allConfigPathsFor(id);
     let fallbackStale: {
       configuredHubUrl?: string;
@@ -890,6 +921,8 @@ export class HostMcpRegistry {
       }
       if (!inspected.present) continue;
 
+      const tokenMatches = !expectedToken || inspected.token === expectedToken;
+
       if (def.transport === 'stdio') {
         const transportOk = inspected.hasCommand && !inspected.hasUrl;
         const rawConfigured = inspected.hubUrl ?? inspected.url;
@@ -897,8 +930,23 @@ export class HostMcpRegistry {
         const urlMatches = inspected.hubUrl
           ? Boolean(configuredOrigin && expectedOrigin && configuredOrigin.key === expectedOrigin.key)
           : !inspected.hasUrl && (!expectedOrigin || expectedOrigin.port === DEFAULT_HI0_HUB_PORT);
+        const commandBroken = Boolean(
+          inspected.command &&
+            inspected.command !== this.stdioCommand &&
+            isAbsolute(inspected.command) &&
+            this.checkExists(this.stdioCommand) &&
+            !this.checkExists(inspected.command),
+        );
+        const scriptBroken = Boolean(
+          inspected.scriptPath &&
+            inspected.scriptPath !== this.stdioScriptPath &&
+            isAbsolute(inspected.scriptPath) &&
+            this.checkExists(this.stdioScriptPath) &&
+            !this.checkExists(inspected.scriptPath),
+        );
+        const pathsOk = !commandBroken && !scriptBroken;
 
-        if (transportOk && urlMatches) {
+        if (transportOk && urlMatches && tokenMatches && pathsOk) {
           return {
             present: true,
             connected: true,
@@ -918,12 +966,12 @@ export class HostMcpRegistry {
         continue;
       }
 
-      // HTTP transport: entry must specify a URL whose origin/port matches this Hub
+      // HTTP transport: entry must specify a URL whose origin/port matches this Hub and valid token
       const configuredOrigin = parseNormalizedHubOrigin(inspected.url);
       const urlMatches = Boolean(
         inspected.hasUrl && configuredOrigin && expectedOrigin && configuredOrigin.key === expectedOrigin.key,
       );
-      if (urlMatches) {
+      if (urlMatches && tokenMatches) {
         return {
           present: true,
           connected: true,
@@ -965,9 +1013,20 @@ export class HostMcpRegistry {
     return this.inspectClientEntry(id).present;
   }
 
-  private buildClientStatus(d: HostMcpClientDef): HostMcpClientStatus {
-    const ctx = this.buildCtx(d.id);
-    const entry = this.inspectClientEntry(d.id);
+  /**
+   * Re-sync a single built-in client's local loopback config after its Bearer token is rotated,
+   * without touching custom remote URLs or clients that are not currently configured.
+   */
+  syncClientTokenIfLocal(id: HostMcpClientId, token: string): boolean {
+    const entry = this.inspectClientEntry(id);
+    if (!entry.present || !entry.isLoopbackUrl) return false;
+    this.install(id, { token });
+    return true;
+  }
+
+  private buildClientStatus(d: HostMcpClientDef, tokenOverride?: string): HostMcpClientStatus {
+    const ctx = this.buildCtx(d.id, tokenOverride);
+    const entry = this.inspectClientEntry(d.id, tokenOverride);
     return {
       id: d.id,
       name: d.name,
@@ -1071,7 +1130,7 @@ export class HostMcpRegistry {
       }
     }
 
-    return { ok: true, client: this.getClient(id)! };
+    return { ok: true, client: this.buildClientStatus(def, options?.token) };
   }
 
   uninstall(id: HostMcpClientId): { ok: true; client: HostMcpClientStatus } {

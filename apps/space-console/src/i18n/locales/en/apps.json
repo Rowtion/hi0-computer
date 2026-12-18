@@ -118,6 +118,7 @@
   "activity.run.deliverables_one": "{{count}} file",
   "activity.run.deliverables_other": "{{count}} files",
   "activity.history.earlier": "Earlier",
+  "activity.fullscreen.closeAria": "Close Activity (Esc)",
   "activity.defaultRunTitle": "Agent Run",
   "activity.defaultAgentName": "Agent"
 }

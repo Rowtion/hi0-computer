@@ -868,14 +868,14 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
 
 test('Window layout capsule floating bar (.hi0-capsule-island / .hi0-win-pill) is globally removed', () => {
   const stageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
-  const nativeWinSrc = readFileSync(resolve(consoleRoot, 'src/native-apps/Hi0NativeWindow.tsx'), 'utf8');
+  const nativeMgrSrc = readFileSync(resolve(consoleRoot, 'src/native-apps/NativeAppManager.tsx'), 'utf8');
   const browserWinSrc = readFileSync(resolve(consoleRoot, 'src/components/Hi0BrowserWindow.tsx'), 'utf8');
   const browserCss = readFileSync(resolve(consoleRoot, 'src/components/hi0-browser.css'), 'utf8');
   const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
 
   for (const [name, src] of [
     ['WlandStage.tsx', stageSrc],
-    ['Hi0NativeWindow.tsx', nativeWinSrc],
+    ['NativeAppManager.tsx', nativeMgrSrc],
     ['Hi0BrowserWindow.tsx', browserWinSrc],
     ['hi0-browser.css', browserCss],
     ['console.css', consoleCss],
@@ -883,6 +883,7 @@ test('Window layout capsule floating bar (.hi0-capsule-island / .hi0-win-pill) i
     assert.doesNotMatch(src, /hi0-capsule-island|hi0-capsule-btn|hi0-win-pill|hi0-browser-brand-btn/, `${name} must not retain removed window capsule UI`);
   }
   assert.doesNotMatch(browserWinSrc, /onOpenCapsule/, 'Hi0BrowserWindow must not expose clickable capsule trigger');
+  assert.match(nativeMgrSrc, /hi0-act-fullscreen/, 'Activity must open as a pure full-screen matte canvas');
 });
 
 test('Connected custom agents hide onboarding connect prompt box in Settings and Dynamic Island', () => {
@@ -1059,4 +1060,128 @@ test('Outputs Moodboard canvas, unified Quick Look metadata card, XLSX preview, 
   assert.doesNotMatch(consoleCss, /\.hi0-agent-bottom|\.hi0-agent-narration/);
   // 9) HostBrowserViewport guards against bitmap/viewport aspect-ratio stretch
   assert.match(vpSrc, /resolveHostBrowserDisplayDims\(/);
+});
+
+test('v0.3.5 UI polish: SpaceIdleHome, StageLiveStreamStrip, full-screen Activity, slim Dock, and macOS fullscreen toolbar fix', async () => {
+  const { SpaceIdleHome } = await import('../src/components/SpaceIdleHome');
+  const { StageLiveStreamStrip, extractLiveTailLines } = await import(
+    '../src/components/StageLiveStreamStrip'
+  );
+
+  // SpaceIdleHome hides completely when visible=false and renders actions + agents + outputs when visible=true
+  const hiddenHome = renderToStaticMarkup(
+    React.createElement(SpaceIdleHome, {
+      visible: false,
+      embedMode: false,
+      connectedAgents: [],
+      mcpClientsLoaded: true,
+      recentOutputs: [],
+      onLaunchBrowser: () => undefined,
+      onLaunchTerminal: () => undefined,
+      onOpenOutputs: () => undefined,
+      onOpenActivity: () => undefined,
+      onOpenMcpSettings: () => undefined,
+      onOpenOutputItem: () => undefined,
+      onOpenServiceUrl: () => undefined,
+    }),
+  );
+  assert.equal(hiddenHome, '');
+
+  const visibleHome = renderToStaticMarkup(
+    React.createElement(SpaceIdleHome, {
+      visible: true,
+      embedMode: false,
+      connectedAgents: [{ id: 'antigravity', name: 'Antigravity' }],
+      mcpClientsLoaded: true,
+      recentOutputs: [
+        {
+          path: '/workspace/out/report.html',
+          name: 'report.html',
+          title: 'Daily Report',
+          area: 'out',
+          isDirectory: false,
+          size: 2048,
+          mtimeMs: Date.now(),
+        },
+      ],
+      onLaunchBrowser: () => undefined,
+      onLaunchTerminal: () => undefined,
+      onOpenOutputs: () => undefined,
+      onOpenActivity: () => undefined,
+      onOpenMcpSettings: () => undefined,
+      onOpenOutputItem: () => undefined,
+      onOpenServiceUrl: () => undefined,
+    }),
+  );
+  assert.match(visibleHome, /hi0-idle-home__panel/);
+  assert.match(visibleHome, /Antigravity/);
+  assert.match(visibleHome, /Daily Report/);
+
+  // StageLiveStreamStrip strips ANSI escapes, keeps last 2 lines, and falls back to command
+  assert.deepEqual(
+    extractLiveTailLines(
+      {
+        actionId: 'a1',
+        client: 'antigravity',
+        tier: 'T3',
+        tool: 'hi0_execute',
+        summary: 'Run build',
+        status: 'running',
+        startedAt: Date.now(),
+        outputTail: '\x1b[32mline1\x1b[0m\nline2\n\x1b[1mline3\x1b[0m\n',
+      },
+      2,
+    ),
+    ['line2', 'line3'],
+  );
+  assert.deepEqual(
+    extractLiveTailLines(
+      {
+        actionId: 'a2',
+        client: 'antigravity',
+        tier: 'T3',
+        tool: 'shell_exec',
+        summary: 'Install deps',
+        command: 'git status',
+        status: 'running',
+        startedAt: Date.now(),
+        outputTail: '',
+      },
+      2,
+    ),
+    ['$ git status'],
+  );
+
+  const liveStripHtml = renderToStaticMarkup(
+    React.createElement(StageLiveStreamStrip, {
+      visible: true,
+      entry: {
+        actionId: 'a3',
+        client: 'antigravity',
+        tier: 'T3',
+        tool: 'hi0_execute',
+        summary: 'Build project',
+        status: 'running',
+        startedAt: Date.now(),
+        outputTail: 'Compiling step 1\nCompiled cleanly\n',
+      },
+      onOpenActivity: () => undefined,
+    }),
+  );
+  assert.match(liveStripHtml, /hi0-live-stream/);
+  assert.match(liveStripHtml, /Compiled cleanly/);
+
+  // Full-screen Activity CSS, slim Dock dimensions, and macOS native fullscreen white-strip fix
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  assert.match(consoleCss, /\.hi0-dock__item\s*\{[^}]*width:\s*36px;/s);
+  const idleCss = readFileSync(resolve(consoleRoot, 'src/components/space-idle-home.css'), 'utf8');
+  assert.doesNotMatch(idleCss, /backdrop-filter\s*:\s*[^;]*blur\(/i);
+  const streamCss = readFileSync(resolve(consoleRoot, 'src/components/stage-live-stream.css'), 'utf8');
+  assert.doesNotMatch(streamCss, /backdrop-filter\s*:\s*[^;]*blur\(/i);
+  assert.match(streamCss, /z-index:\s*4245;/);
+
+  const macShellSwift = readFileSync(resolve(consoleRoot, '../mac-shell/Sources/main.swift'), 'utf8');
+  assert.match(macShellSwift, /willUseFullScreenPresentationOptions/);
+  assert.match(macShellSwift, /windowWillEnterFullScreen/);
+  assert.match(macShellSwift, /windowDidExitFullScreen/);
 });

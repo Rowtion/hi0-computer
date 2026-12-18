@@ -92,7 +92,7 @@
   "settings.mcp.identityToken": "Identity Token",
   "settings.mcp.rotateToken": "Rotate",
   "settings.general.resetConfirmTitle": "Reset Container Environment?",
-  "settings.general.resetConfirmWarning": "Warning: This will permanently erase all installed apps, runtime packages, and container files. This action cannot be undone.",
+  "settings.general.resetConfirmWarning": "This rebuilds a fresh container and clears installed apps, packages, and container-local files. Your host workspace folder (/workspace) and Hi0 settings are preserved.",
   "settings.general.resetConfirmAction": "Erase & Reset Container",
   "settings.about.betaTag": "Beta",
   "settings.mcp.registeredSection": "Registered & Connected",
@@ -137,5 +137,14 @@
   "settings.general.workspaceFolder": "Workspace Folder",
   "settings.general.openFolder": "Open",
   "settings.general.changeFolder": "Change…",
-  "settings.mcp.configPathLabel": "Config"
+  "settings.mcp.configPathLabel": "Config",
+  "settings.mcp.testConnection": "Test Connection",
+  "settings.mcp.testing": "Testing…",
+  "settings.mcp.testPassed": "Reachable · {{ms}} ms (awaiting client call)",
+  "settings.mcp.testPassedHandshake": "Verified · {{ms}} ms",
+  "settings.mcp.testFailed": "Connection check failed",
+  "settings.mcp.manualConfigLabel": "Manual Setup",
+  "settings.mcp.copyManualConfig": "Copy Config",
+  "settings.general.resetSuccess": "Container environment reset to a clean state",
+  "settings.general.resetFailed": "Failed to reset container environment"
 }

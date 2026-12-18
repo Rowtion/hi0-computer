@@ -308,6 +308,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var activateObserver: NSObjectProtocol?
     private var isShowingQuitAlert = false
     private var window: NSWindow!
+    private var unifiedToolbar: NSToolbar?
     private var webView: WKWebView!
     private var hubProcess: Process?
     private var hubStdinPipe: Pipe?
@@ -556,6 +557,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
         let toolbar = NSToolbar(identifier: "Hi0UnifiedToolbar")
+        unifiedToolbar = toolbar
         window.toolbar = toolbar
         window.toolbarStyle = .unified
         window.minSize = NSSize(width: 960, height: 640)
@@ -580,6 +582,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         hideMainWindow()
         return false
+    }
+
+    func window(
+        _ window: NSWindow,
+        willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions
+    ) -> NSApplication.PresentationOptions {
+        [.fullScreen, .autoHideMenuBar, .autoHideToolbar]
+    }
+
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        window.toolbar?.isVisible = false
+        window.toolbar = nil
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        if window.toolbar == nil, let toolbar = unifiedToolbar {
+            window.toolbar = toolbar
+            window.toolbarStyle = .unified
+        }
+        window.toolbar?.isVisible = true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
