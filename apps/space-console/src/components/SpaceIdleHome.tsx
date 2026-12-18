@@ -267,19 +267,22 @@ export function SpaceIdleHome({
           <div className="hi0-idle-home__row">
             <span className="hi0-idle-home__label">{t('idle.agentsLabel')}</span>
             <div className="hi0-idle-home__chips">
-              {connectedAgents.length > 0 ? (
-                connectedAgents.slice(0, 4).map((agent) => (
-                  <button
-                    key={agent.id}
-                    type="button"
-                    className="hi0-idle-home__chip"
-                    onClick={onOpenMcpSettings}
-                  >
-                    <span className="hi0-idle-home__dot" aria-hidden="true" />
-                    <span>{agent.name}</span>
-                  </button>
-                ))
-              ) : (
+              {connectedAgents.slice(0, 4).map((agent) => (
+                <button
+                  key={agent.id}
+                  type="button"
+                  className="hi0-idle-home__chip"
+                  onClick={
+                    agent.id === 'hi0-managed' && onOpenAgentSettings
+                      ? onOpenAgentSettings
+                      : onOpenMcpSettings
+                  }
+                >
+                  <span className="hi0-idle-home__dot" aria-hidden="true" />
+                  <span>{agent.name}</span>
+                </button>
+              ))}
+              {!connectedAgents.some((agent) => agent.id !== 'hi0-managed') ? (
                 <button
                   type="button"
                   className="hi0-idle-home__chip hi0-idle-home__chip--cta"
@@ -288,7 +291,7 @@ export function SpaceIdleHome({
                   <PlugZap size={13} strokeWidth={1.85} aria-hidden="true" />
                   <span>{t('idle.connectAgent')}</span>
                 </button>
-              )}
+              ) : null}
             </div>
           </div>
         ) : null}

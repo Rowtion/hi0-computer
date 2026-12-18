@@ -702,10 +702,11 @@ export function App() {
   const hostMcpClients = mcpClientsSnap.clients;
   const customAgentUsers = mcpClientsSnap.customUsers;
   const mcpClientsLoaded = mcpClientsSnap.loaded;
-  const connectedAgentCount = mcpClientsSnap.connectedCount;
 
   // Built-in Managed Agent store + SSE stream (Pure Stage First)
   const managedAgent = useManagedAgent(!embedMode);
+  const connectedAgentCount = mcpClientsSnap.connectedCount + (managedAgent.configured ? 1 : 0);
+  const agentStatusLoaded = mcpClientsLoaded && managedAgent.loaded;
 
   const wlandRef = useRef<Wland | null>(null);
   const hostBrowserOpenRef = useRef<((url?: string) => Promise<boolean>) | null>(null);
@@ -1351,12 +1352,27 @@ export function App() {
   }, [sendControl, consoleClientId]);
 
   const handlePauseAgent = useCallback(() => {
+    const managedRunning =
+      managedAgent.activeSession?.status === 'running' ||
+      managedAgent.activeSession?.status === 'waiting_question' ||
+      managedAgent.stageSession?.status === 'running' ||
+      managedAgent.stageSession?.status === 'waiting_question';
+    if (managedRunning) {
+      void managedAgent.cancel();
+    }
+    const hasRunningExternalMcp = activityEntries.some(
+      (entry) => entry.status === 'running' && Boolean(entry.client) && entry.client !== 'hi0-builtin',
+    );
+    if (managedRunning && !hasRunningExternalMcp) {
+      handleTakeover(false);
+      return;
+    }
     setHubControlPatch({ controlState: 'PAUSED' });
     const sent = sendControl({ type: 'control.pause', clientId: consoleClientId });
     if (!sent) {
       void hubFetch('/api/control/pause', { method: 'POST' }).catch(() => null);
     }
-  }, [sendControl, consoleClientId]);
+  }, [activityEntries, consoleClientId, handleTakeover, managedAgent, sendControl]);
 
   const handleResumeAgent = useCallback(() => {
     const sent = sendControl({ type: 'control.resume', clientId: consoleClientId });
@@ -2309,6 +2325,10 @@ export function App() {
 
   const idleConnectedAgents = useMemo(() => {
     const list: Array<{ id: string; name: string }> = [];
+    if (managedAgent.configured) {
+      const modelLabel = (managedAgent.config.model || managedAgent.config.activeProvider).trim();
+      list.push({ id: 'hi0-managed', name: `Hi0 (${modelLabel})` });
+    }
     for (const client of hostMcpClients) {
       if (client.connected) {
         list.push({ id: client.id, name: client.name });
@@ -2320,7 +2340,13 @@ export function App() {
       }
     }
     return list;
-  }, [hostMcpClients, customAgentUsers]);
+  }, [
+    managedAgent.configured,
+    managedAgent.config.model,
+    managedAgent.config.activeProvider,
+    hostMcpClients,
+    customAgentUsers,
+  ]);
 
   const hasVisibleStageWindow = useMemo(
     () => windows.some((w) => !w.minimized),
@@ -2380,7 +2406,7 @@ export function App() {
       embedMode ||
       setupModalOpen ||
       onboardingChecking ||
-      !mcpClientsLoaded ||
+      !agentStatusLoaded ||
       connectedAgentCount > 0 ||
       managedAgent.configured ||
       managedAgent.sessions.length > 0 ||
@@ -2399,7 +2425,7 @@ export function App() {
     embedMode,
     setupModalOpen,
     onboardingChecking,
-    mcpClientsLoaded,
+    agentStatusLoaded,
     connectedAgentCount,
     managedAgent.configured,
     managedAgent.sessions.length,
@@ -2654,7 +2680,7 @@ export function App() {
             recentOutputs={recentOutputs}
             unseenOutputsCount={unseenOutputsCount}
             recentClientCount={recentMcpClients.length}
-            mcpClientsLoaded={mcpClientsLoaded}
+            mcpClientsLoaded={agentStatusLoaded}
             connectedAgentCount={connectedAgentCount}
             hostMcpClients={hostMcpClients}
             customAgentUsers={customAgentUsers}
@@ -2695,7 +2721,7 @@ export function App() {
         visible={idleHomeVisible}
         embedMode={embedMode}
         connectedAgents={idleConnectedAgents}
-        mcpClientsLoaded={mcpClientsLoaded}
+        mcpClientsLoaded={agentStatusLoaded}
         recentOutputs={recentOutputs}
         managedConfigured={managedAgent.configured}
         managedModelLabel={managedAgent.config.model || managedAgent.config.activeProvider}

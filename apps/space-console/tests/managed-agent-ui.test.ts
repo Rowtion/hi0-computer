@@ -917,3 +917,34 @@ test('formatSessionTitlePreview appends ellipsis cleanly and sendManagedPrompt a
   assert.equal(createBodies.length, 1);
   assert.equal(createBodies[0]?.title, undefined);
 });
+
+test('SpaceIdleHome shows built-in Hi0 Managed Agent pill alongside external MCP Connect CTA when configured', async () => {
+  const { SpaceIdleHome } = await import('../src/components/SpaceIdleHome');
+
+  const html = renderToStaticMarkup(
+    React.createElement(SpaceIdleHome, {
+      visible: true,
+      embedMode: false,
+      connectedAgents: [{ id: 'hi0-managed', name: 'Hi0 (claude-sonnet-4-5)' }],
+      mcpClientsLoaded: true,
+      recentOutputs: [],
+      managedConfigured: true,
+      managedModelLabel: 'claude-sonnet-4-5',
+      managedLatestSession: null,
+      managedSending: false,
+      onSubmitManagedPrompt: () => undefined,
+      onOpenAgentSettings: () => undefined,
+      onReopenManagedSession: () => undefined,
+      onLaunchBrowser: () => undefined,
+      onLaunchTerminal: () => undefined,
+      onOpenOutputs: () => undefined,
+      onOpenActivity: () => undefined,
+      onOpenMcpSettings: () => undefined,
+      onOpenOutputItem: () => undefined,
+      onOpenServiceUrl: () => undefined,
+    }),
+  );
+
+  assert.match(html, /Hi0 \(claude-sonnet-4-5\)/);
+  assert.match(html, /Connect Agent/);
+});
