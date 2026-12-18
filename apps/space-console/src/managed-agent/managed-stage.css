@@ -1,0 +1,214 @@
+/* Hi0 Managed Stage Capsule & Question Card — Cloud & Abyss v2.2 Matte (glassBlur: 0px) */
+
+.hi0-mstage-anchor {
+  position: fixed;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  z-index: 4246;
+  width: min(640px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+  font-family: var(--font-ui);
+  transition: bottom var(--duration-normal, 220ms) var(--ease-standard);
+}
+
+.hi0-mstage-anchor[data-dock-visible='true'] {
+  bottom: 76px;
+}
+
+/* ── Question Card (in-place above Stage Capsule or inside Activity Sheet) ── */
+
+.hi0-mqcard {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md, 12px);
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-border-strong);
+  box-shadow: var(--hi0-shadow-float);
+  color: var(--hi0-ink);
+}
+
+.hi0-mqcard--inline {
+  box-shadow: none;
+  border-color: var(--hi0-border);
+  background: var(--hi0-sunken);
+}
+
+.hi0-mqcard__list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.hi0-mqcard__item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hi0-mqcard__qhead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hi0-mqcard__question {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 560;
+  line-height: 1.45;
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-mqcard__options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.hi0-mqcard__opt-desc {
+  font-size: 11.5px;
+  color: var(--hi0-ink-secondary);
+  margin-left: 4px;
+}
+
+.hi0-mqcard__footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--hi0-border-subtle);
+}
+
+/* ── Live Steer & Post-Turn Stage Capsule ────────────────────────────────── */
+
+.hi0-mstage {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md, 12px);
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-border-strong);
+  box-shadow: var(--hi0-shadow-float);
+  color: var(--hi0-ink);
+}
+
+.hi0-mstage__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.hi0-mstage__head-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.hi0-mstage__title {
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--hi0-ink-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-mstage__tool-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--hi0-ink-secondary);
+  white-space: nowrap;
+}
+
+.hi0-mstage__head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.hi0-mstage__body {
+  font-size: 13px;
+  line-height: 1.52;
+  color: var(--hi0-ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.hi0-mstage__body[data-expanded='true'] {
+  display: block;
+  -webkit-line-clamp: unset;
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.hi0-mstage__body--mono {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--hi0-ink-secondary);
+  background: var(--hi0-sunken);
+  padding: 6px 8px;
+  border-radius: var(--radius-xs, 6px);
+}
+
+.hi0-mstage__body--error {
+  color: var(--hi0-danger);
+}
+
+.hi0-mstage__controls {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.hi0-mstage__mode-switch {
+  flex-shrink: 0;
+}
+
+.hi0-mstage__input-slot {
+  flex: 1;
+  min-width: 0;
+}
+
+@media (max-width: 560px) {
+  .hi0-mstage__controls {
+    flex-wrap: wrap;
+  }
+
+  .hi0-mstage__input-slot {
+    flex-basis: 100%;
+    order: -1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hi0-mstage-anchor {
+    transition: none;
+  }
+}

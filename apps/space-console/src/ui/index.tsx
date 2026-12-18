@@ -3,6 +3,19 @@
 import type { ComponentProps } from "react";
 import { Button as BaseButton } from "../components/arc/button/button";
 import { Input as BaseInput } from "../components/arc/input/input";
+import {
+  Textarea as BaseTextarea,
+  type TextareaProps,
+} from "../components/arc/textarea/textarea";
+import {
+  PasswordField as BasePasswordField,
+  type PasswordFieldProps,
+} from "../components/arc/password-field/password-field";
+import {
+  Select as BaseSelect,
+  type SelectOption,
+  type SelectProps,
+} from "../components/arc/select/select";
 import { Switch as BaseSwitch } from "../components/arc/switch/switch";
 import { EmptyState as BaseEmptyState } from "../components/arc/empty-state/empty-state";
 import BaseSegmentedControl from "../components/arc/segmented-control/segmented-control";
@@ -21,7 +34,14 @@ import { Alert as BaseAlert } from "../vendor/arc/registry/components/alert/aler
 import "./arc.css";
 
 export { motionTokens } from "../components/arc/motion-tokens";
-export type { ExpandingSearchItem, ExpandingSearchProps };
+export type {
+  ExpandingSearchItem,
+  ExpandingSearchProps,
+  PasswordFieldProps,
+  SelectOption,
+  SelectProps,
+  TextareaProps,
+};
 
 export function Button({ className, ...props }: ComponentProps<typeof BaseButton>) {
   return <BaseButton {...props} className={["arc-ui", className].filter(Boolean).join(" ")} />;
@@ -43,6 +63,30 @@ export function Input(props: ComponentProps<typeof BaseInput>) {
   return (
     <div className="arc-ui">
       <BaseInput {...props} />
+    </div>
+  );
+}
+
+export function Textarea(props: ComponentProps<typeof BaseTextarea>) {
+  return (
+    <div className="arc-ui">
+      <BaseTextarea {...props} />
+    </div>
+  );
+}
+
+export function PasswordField(props: ComponentProps<typeof BasePasswordField>) {
+  return (
+    <div className="arc-ui">
+      <BasePasswordField {...props} />
+    </div>
+  );
+}
+
+export function Select(props: ComponentProps<typeof BaseSelect>) {
+  return (
+    <div className="arc-ui">
+      <BaseSelect {...props} />
     </div>
   );
 }

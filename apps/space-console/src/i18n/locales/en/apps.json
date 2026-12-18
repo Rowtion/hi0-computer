@@ -120,5 +120,21 @@
   "activity.history.earlier": "Earlier",
   "activity.fullscreen.closeAria": "Close Activity (Esc)",
   "activity.defaultRunTitle": "Agent Run",
-  "activity.defaultAgentName": "Agent"
+  "activity.defaultAgentName": "Agent",
+  "activity.managed.section": "Managed Sessions",
+  "activity.managed.newSession": "New Session",
+  "activity.managed.emptyTitle": "No managed sessions yet",
+  "activity.managed.configureAction": "Configure Model",
+  "activity.managed.untitled": "New Session",
+  "activity.managed.deleteAction": "Delete",
+  "activity.managed.roleUser": "You",
+  "activity.managed.roleAssistant": "Hi0 Agent",
+  "activity.managed.roleSystem": "System",
+  "activity.managed.modeSteer": "Steer",
+  "activity.managed.modeFollowup": "Follow-up",
+  "activity.managed.thoughtLabel": "Reasoning",
+  "activity.managed.toolsCount_one": "{{count}} tool call",
+  "activity.managed.toolsCount_other": "{{count}} tool calls",
+  "activity.managed.composerLabel": "Message Hi0 Agent",
+  "activity.managed.resumePlaceholder": "Continue this session…"
 }

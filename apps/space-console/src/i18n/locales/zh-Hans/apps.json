@@ -120,5 +120,21 @@
   "activity.history.earlier": "更早记录",
   "activity.fullscreen.closeAria": "关闭活动视图 (Esc)",
   "activity.defaultRunTitle": "Agent 运行",
-  "activity.defaultAgentName": "Agent"
+  "activity.defaultAgentName": "Agent",
+  "activity.managed.section": "内置会话",
+  "activity.managed.newSession": "新建会话",
+  "activity.managed.emptyTitle": "暂无内置 Agent 会话",
+  "activity.managed.configureAction": "配置模型",
+  "activity.managed.untitled": "新会话",
+  "activity.managed.deleteAction": "删除",
+  "activity.managed.roleUser": "你",
+  "activity.managed.roleAssistant": "Hi0 Agent",
+  "activity.managed.roleSystem": "系统",
+  "activity.managed.modeSteer": "纠偏",
+  "activity.managed.modeFollowup": "追问",
+  "activity.managed.thoughtLabel": "思考摘要",
+  "activity.managed.toolsCount_one": "{{count}} 次工具调用",
+  "activity.managed.toolsCount_other": "{{count}} 次工具调用",
+  "activity.managed.composerLabel": "发送消息",
+  "activity.managed.resumePlaceholder": "在此会话中继续提问或下达指令…"
 }

@@ -27,7 +27,9 @@ import { DockOutputsStack } from './components/DockOutputsStack';
 import { ShellWindowChrome } from './components/ShellWindowChrome';
 import { SpaceOutputsBoard } from './components/SpaceOutputsBoard';
 import { SpaceIdleHome } from './components/SpaceIdleHome';
-import { StageLiveStreamStrip } from './components/StageLiveStreamStrip';
+import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLiveStreamStrip';
+import { ManagedStageBar } from './managed-agent/ManagedStageBar';
+import { useManagedAgent } from './managed-agent/useManagedAgent';
 import {
   SpaceQuickLookOverlay,
   type QuickLookOriginRect,
@@ -701,6 +703,9 @@ export function App() {
   const customAgentUsers = mcpClientsSnap.customUsers;
   const mcpClientsLoaded = mcpClientsSnap.loaded;
   const connectedAgentCount = mcpClientsSnap.connectedCount;
+
+  // Built-in Managed Agent store + SSE stream (Pure Stage First)
+  const managedAgent = useManagedAgent(!embedMode);
 
   const wlandRef = useRef<Wland | null>(null);
   const hostBrowserOpenRef = useRef<((url?: string) => Promise<boolean>) | null>(null);
@@ -2322,8 +2327,24 @@ export function App() {
     [windows],
   );
   const activityFullscreenOpen = Boolean(nativeApps.activity?.open && !nativeApps.activity.minimized);
+  const managedStageBarVisible =
+    !embedMode &&
+    managedAgent.stageVisible &&
+    Boolean(managedAgent.stageSession) &&
+    !setupModalOpen &&
+    !onboardingChecking &&
+    !hubOffline &&
+    !outputsBoardOpen &&
+    !activityFullscreenOpen &&
+    !settingsOpen &&
+    !launcherOpen &&
+    !Boolean(quickLookPath) &&
+    !handoffVisible &&
+    !folderApprovalVisible;
+
   const idleHomeVisible =
     !agentStageMode &&
+    !managedStageBarVisible &&
     !setupModalOpen &&
     !onboardingChecking &&
     !hubOffline &&
@@ -2338,6 +2359,7 @@ export function App() {
 
   const liveStreamVisible =
     agentActive &&
+    !managedStageBarVisible &&
     Boolean(runningActivityEntry) &&
     (runningActivityEntry?.tool === 'hi0_execute' || runningActivityEntry?.tool === 'shell_exec') &&
     !activityFullscreenOpen &&
@@ -2345,6 +2367,11 @@ export function App() {
     !Boolean(quickLookPath) &&
     !handoffVisible &&
     !folderApprovalVisible;
+
+  const managedLiveTail = useMemo(
+    () => extractLiveTailLines(runningActivityEntry, 2),
+    [runningActivityEntry?.actionId, runningActivityEntry?.outputTail, runningActivityEntry?.command],
+  );
 
   // On a brand-new desktop with zero connected agents, gently bloom the Dynamic Island
   // Connect view once after onboarding dissolves so the user immediately sees how to connect.
@@ -2355,6 +2382,8 @@ export function App() {
       onboardingChecking ||
       !mcpClientsLoaded ||
       connectedAgentCount > 0 ||
+      managedAgent.configured ||
+      managedAgent.sessions.length > 0 ||
       activityEntries.length > 0 ||
       recentOutputs.length > 0 ||
       autoConnectPromptedRef.current
@@ -2372,6 +2401,8 @@ export function App() {
     onboardingChecking,
     mcpClientsLoaded,
     connectedAgentCount,
+    managedAgent.configured,
+    managedAgent.sessions.length,
     activityEntries.length,
     recentOutputs.length,
   ]);
@@ -2666,6 +2697,19 @@ export function App() {
         connectedAgents={idleConnectedAgents}
         mcpClientsLoaded={mcpClientsLoaded}
         recentOutputs={recentOutputs}
+        managedConfigured={managedAgent.configured}
+        managedModelLabel={managedAgent.config.model || managedAgent.config.activeProvider}
+        managedLatestSession={managedAgent.sessions[0] ?? null}
+        managedSending={managedAgent.sending}
+        onSubmitManagedPrompt={(text) =>
+          void managedAgent.sendPrompt(text, 'prompt', { forceNewSession: true })
+        }
+        onOpenAgentSettings={() => openSettingsAt('agent')}
+        onReopenManagedSession={(sessionId) => {
+          setActivityDrawerOpen(false);
+          setLauncherOpen(false);
+          openNativeApp('activity', `managed:${sessionId}`);
+        }}
         onLaunchBrowser={() => void launchApp('chromium')}
         onLaunchTerminal={() => void launchApp('foot')}
         onOpenOutputs={() => {
@@ -2676,7 +2720,7 @@ export function App() {
         onOpenActivity={() => {
           setActivityDrawerOpen(false);
           setLauncherOpen(false);
-          openNativeApp('activity');
+          openNativeApp('activity', null);
         }}
         onOpenMcpSettings={() => openSettingsAt('mcp')}
         onOpenOutputItem={(relPath, siblings) => openQuickLook(relPath, siblings)}
@@ -2687,6 +2731,34 @@ export function App() {
             void handleOpenExternalUrl(url);
           }
         }}
+      />
+
+      {/* Built-in Managed Agent Live Steer Capsule & In-Place Question Card */}
+      <ManagedStageBar
+        visible={managedStageBarVisible}
+        dockVisible={!agentStageMode && (!Boolean(fullscreenWindow) || dockPeek)}
+        session={managedAgent.stageSession}
+        streaming={managedAgent.stageStreaming}
+        lastError={managedAgent.lastError}
+        hasOutputs={recentOutputs.some((o) => !o.isDirectory)}
+        liveActivityTail={managedLiveTail}
+        onSteer={(text) => managedAgent.steer(text)}
+        onSendPrompt={(text, mode) => managedAgent.sendPrompt(text, mode)}
+        onCancel={() => managedAgent.cancel()}
+        onAnswerQuestion={(requestId, answers, action) =>
+          managedAgent.answerQuestion(requestId, answers, action)
+        }
+        onOpenSession={(sessionId) => {
+          setActivityDrawerOpen(false);
+          setLauncherOpen(false);
+          openNativeApp('activity', `managed:${sessionId}`);
+        }}
+        onOpenOutputs={() => {
+          setActivityDrawerOpen(false);
+          setLauncherOpen(false);
+          setOutputsBoardOpen(true);
+        }}
+        onDismiss={() => managedAgent.dismissStageCapsule()}
       />
 
       {/* Live T3 Execution Tail Strip during Code Mode / shell streaming */}
@@ -3093,6 +3165,7 @@ export function App() {
           setOutputsBoardOpen(true);
         }}
         onOpenMcpSettings={() => openSettingsAt('mcp')}
+        onOpenAgentSettings={() => openSettingsAt('agent')}
       />
 
       {/* Full-Screen Infinite Moodboard Outputs Canvas */}

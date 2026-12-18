@@ -272,3 +272,56 @@
   outline: 2px solid var(--hi0-accent, #1868c4);
   outline-offset: 2px;
 }
+
+/* ── Pure Stage Idle Command Composer (Cloud & Abyss v2.2 Matte) ─────────── */
+
+.hi0-idle-home__composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md, 12px);
+  background: var(--hi0-sunken);
+  border: 1px solid var(--hi0-border);
+  user-select: text;
+  transition:
+    border-color var(--duration-fast, 120ms) var(--ease-standard),
+    box-shadow var(--duration-fast, 120ms) var(--ease-standard);
+}
+
+.hi0-idle-home__composer:focus-within {
+  border-color: var(--hi0-accent);
+  box-shadow: 0 0 0 2px var(--hi0-accent-soft);
+}
+
+.hi0-idle-home__composer textarea {
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 2px 0 4px !important;
+  min-height: 42px;
+}
+
+.hi0-idle-home__composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hi0-idle-home__composer-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.hi0-idle-home__session-label {
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+

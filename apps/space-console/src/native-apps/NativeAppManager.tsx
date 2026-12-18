@@ -47,6 +47,7 @@ export interface NativeAppManagerProps {
   onOpenQuickLook: (relPath: string, siblings?: LiveWorkspaceOutput[]) => void;
   onOpenOutputs?: () => void;
   onOpenMcpSettings?: () => void;
+  onOpenAgentSettings?: () => void;
 }
 
 export function NativeAppManager({
@@ -59,11 +60,16 @@ export function NativeAppManager({
   onOpenQuickLook,
   onOpenOutputs,
   onOpenMcpSettings,
+  onOpenAgentSettings,
 }: NativeAppManagerProps) {
   const { t } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
   const st = windows.activity;
   const isOpen = Boolean(st?.open && !st.minimized);
+  const initialManagedSessionId =
+    st?.targetPath && st.targetPath.startsWith('managed:')
+      ? st.targetPath.slice('managed:'.length)
+      : null;
 
   useEffect(() => {
     if (!isOpen) return;
@@ -154,8 +160,10 @@ export function NativeAppManager({
                 entries={activityEntries}
                 liveHierarchies={liveHierarchies}
                 recentOutputs={recentOutputs}
+                initialManagedSessionId={initialManagedSessionId}
                 onOpenOutput={(p) => onOpenQuickLook(p)}
                 onOpenMcpSettings={onOpenMcpSettings}
+                onOpenAgentSettings={onOpenAgentSettings}
               />
             </Suspense>
           </div>

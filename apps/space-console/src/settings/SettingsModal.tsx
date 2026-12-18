@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  Bot,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -32,6 +33,7 @@ import {
 } from '../lib/use-in-app-updater';
 import { useI18n, type LocaleId, type MessageKey } from '../i18n';
 import type { ThemePreference } from '../onboarding/Hi0Onboarding';
+import { AgentModelsSettingsSection } from './AgentModelsSettingsSection';
 import { McpSettingsSection } from './McpSettingsSection';
 import { ResourcesSettingsSection } from './ResourcesSettingsSection';
 import { WallpaperSettingsSection } from './WallpaperSettingsSection';
@@ -41,7 +43,7 @@ import './settings-macos.css';
 
 const HI0_OS_VERSION = '0.3.4';
 
-export type SettingsCategoryId = 'general' | 'appearance' | 'mcp' | 'resources';
+export type SettingsCategoryId = 'general' | 'appearance' | 'agent' | 'mcp' | 'resources';
 
 export type SettingsRouteId =
   | 'general'
@@ -49,6 +51,7 @@ export type SettingsRouteId =
   | 'general/licenses'
   | 'general/language'
   | 'appearance'
+  | 'agent'
   | 'mcp'
   | 'resources';
 
@@ -93,6 +96,12 @@ const CATEGORIES: NavCategoryItem[] = [
     tint: 'blue',
   },
   {
+    id: 'agent',
+    labelKey: 'settings.cat.agent',
+    icon: <Bot size={13} aria-hidden="true" />,
+    tint: 'blue',
+  },
+  {
     id: 'mcp',
     labelKey: 'settings.cat.mcp',
     icon: <PlugZap size={13} aria-hidden="true" />,
@@ -112,6 +121,7 @@ const ROUTE_TITLE_KEYS: Record<SettingsRouteId, MessageKey> = {
   'general/licenses': 'settings.route.generalLicenses',
   'general/language': 'settings.route.generalLanguage',
   appearance: 'settings.route.appearance',
+  agent: 'settings.route.agent',
   mcp: 'settings.cat.mcp',
   resources: 'settings.cat.resources',
 };
@@ -988,6 +998,14 @@ export function SettingsModal({
                       onRemoveCustomWallpaper={onRemoveCustomWallpaper}
                     />
                   </>
+                ) : null}
+
+                {/* ==================== Built-in Agent & Models ==================== */}
+                {currentRoute === 'agent' ? (
+                  <AgentModelsSettingsSection
+                    active={open && currentRoute === 'agent'}
+                    onChanged={onAgentChanged}
+                  />
                 ) : null}
 
                 {/* ==================== AI Apps (MCP) ==================== */}

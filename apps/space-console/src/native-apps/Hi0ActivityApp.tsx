@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/react';
-import { Activity, ArrowUpRight, ChevronRight, PlugZap } from 'lucide-react';
+import { Activity, ArrowUpRight, Bot, ChevronRight, MessageSquare, PlugZap, Plus } from 'lucide-react';
+import { Button, Tooltip } from '../ui';
+import { ManagedSessionDetailView } from '../managed-agent/ManagedSessionDetailView';
+import { useManagedAgent } from '../managed-agent/useManagedAgent';
 import type {
   LiveActivityEntry,
   LiveActivityHierarchy,
@@ -34,8 +37,10 @@ export interface Hi0ActivityAppProps {
   entries: LiveActivityEntry[];
   liveHierarchies?: LiveActivityHierarchy[];
   recentOutputs: LiveWorkspaceOutput[];
+  initialManagedSessionId?: string | null;
   onOpenOutput: (path: string) => void;
   onOpenMcpSettings?: () => void;
+  onOpenAgentSettings?: () => void;
 }
 
 interface RunDeliverable {
@@ -151,8 +156,10 @@ export function Hi0ActivityApp({
   entries,
   liveHierarchies = [],
   recentOutputs,
+  initialManagedSessionId = null,
   onOpenOutput,
   onOpenMcpSettings,
+  onOpenAgentSettings,
 }: Hi0ActivityAppProps) {
   const { t, tp, locale } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
@@ -161,10 +168,20 @@ export function Hi0ActivityApp({
   const copyTimersRef = useRef<Record<string, number>>({});
 
   const mcpStore = useMcpClientsLease(true);
+  const managed = useManagedAgent(true);
 
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
+  const [managedViewId, setManagedViewId] = useState<string | null>(() => initialManagedSessionId);
   const [manualCollapsed, setManualCollapsed] = useState<boolean | null>(null);
   const [autoNarrow, setAutoNarrow] = useState(false);
+
+  useEffect(() => {
+    if (!initialManagedSessionId) return;
+    setManagedViewId(initialManagedSessionId);
+    if (initialManagedSessionId !== '__empty__') {
+      void managed.selectSession(initialManagedSessionId);
+    }
+  }, [initialManagedSessionId, managed.selectSession]);
 
   const [expandedHistoryRuns, setExpandedHistoryRuns] = useState<Record<string, boolean>>({});
   const [copiedKeys, setCopiedKeys] = useState<Record<string, boolean>>({});
@@ -629,6 +646,29 @@ export function Hi0ActivityApp({
   const primaryStory = runStories[0] ?? null;
   const earlierStories = runStories.slice(1);
 
+  const activeManagedSession = useMemo(() => {
+    if (!managedViewId || managedViewId === '__empty__') return null;
+    return (
+      managed.sessionDetails[managedViewId] ??
+      managed.sessions.find((s) => s.id === managedViewId) ??
+      null
+    );
+  }, [managedViewId, managed.sessionDetails, managed.sessions]);
+
+  const activeManagedStreaming =
+    managedViewId && managedViewId !== '__empty__'
+      ? (managed.streamingBySession[managedViewId] ?? null)
+      : null;
+
+  const handleCreateManagedSession = async () => {
+    const created = await managed.createNewSession();
+    if (created) {
+      setManagedViewId(created.id);
+    } else {
+      setManagedViewId('__empty__');
+    }
+  };
+
   const renderRailButton = (opts: {
     key: string;
     active: boolean;
@@ -693,24 +733,77 @@ export function Hi0ActivityApp({
           <nav className="hi0-act-rail__group">
             {renderRailButton({
               key: 'all-activity',
-              active: selectedUserId === null,
+              active: managedViewId === null && selectedUserId === null,
               icon: <Activity size={15.5} strokeWidth={1.9} aria-hidden="true" />,
               label: t('activity.stream.allActivity'),
-              live: anyRunning && selectedUserId !== null,
-              onClick: () => setSelectedUserId(null),
+              live: anyRunning && (managedViewId !== null || selectedUserId !== null),
+              onClick: () => {
+                setManagedViewId(null);
+                setSelectedUserId(null);
+              },
             })}
 
             {agents.map((agent) =>
               renderRailButton({
                 key: `agent-${agent.id}`,
-                active: selectedUserId === agent.id,
+                active: managedViewId === null && selectedUserId === agent.id,
                 icon: <AgentBrandMark id={agent.id} color={agent.color} size={15.5} colored />,
                 label: agent.name,
                 live: agent.working,
-                onClick: () =>
-                  setSelectedUserId((cur) => (cur === agent.id ? null : agent.id)),
+                onClick: () => {
+                  setManagedViewId(null);
+                  setSelectedUserId((cur) =>
+                    managedViewId === null && cur === agent.id ? null : agent.id,
+                  );
+                },
               }),
             )}
+
+            <div className="hi0-act-rail__divider" aria-hidden="true" />
+
+            {!railCollapsed ? (
+              <div className="hi0-act-rail__section-head">
+                <span className="hi0-act-rail__section-title">
+                  {t('activity.managed.section')}
+                </span>
+                <Tooltip content={t('activity.managed.newSession')}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label={t('activity.managed.newSession')}
+                    onClick={() => void handleCreateManagedSession()}
+                  >
+                    <Plus size={13} aria-hidden="true" />
+                  </Button>
+                </Tooltip>
+              </div>
+            ) : null}
+
+            {managed.sessions.length > 0
+              ? managed.sessions.slice(0, 24).map((sess) => {
+                  const isLive =
+                    sess.status === 'running' ||
+                    sess.status === 'waiting_question' ||
+                    sess.status === 'waiting_human';
+                  return renderRailButton({
+                    key: `managed-${sess.id}`,
+                    active: managedViewId === sess.id,
+                    icon: <MessageSquare size={15} strokeWidth={1.85} aria-hidden="true" />,
+                    label: sess.title.trim() || t('activity.managed.untitled'),
+                    live: isLive,
+                    onClick: () => {
+                      setManagedViewId(sess.id);
+                      void managed.selectSession(sess.id);
+                    },
+                  });
+                })
+              : renderRailButton({
+                  key: 'managed-empty',
+                  active: managedViewId !== null,
+                  icon: <Bot size={15.5} strokeWidth={1.85} aria-hidden="true" />,
+                  label: t('activity.managed.section'),
+                  onClick: () => setManagedViewId('__empty__'),
+                })}
           </nav>
         </LayoutGroup>
       </motion.aside>
@@ -722,14 +815,46 @@ export function Hi0ActivityApp({
         <div className="hi0-act-sheet__scroll">
           <AnimatePresence mode="wait" initial={false}>
             <motion.div
-              key={`pane-activity-${selectedUserId ?? 'all'}`}
+              key={
+                managedViewId !== null
+                  ? `pane-managed-${managedViewId}`
+                  : `pane-activity-${selectedUserId ?? 'all'}`
+              }
               className="hi0-act-flow"
               initial={reducedMotion ? false : { opacity: 0, y: 4 }}
               animate={{ opacity: 1, y: 0 }}
               exit={reducedMotion ? undefined : { opacity: 0, y: -4 }}
               transition={{ duration: 0.15, ease: [0.16, 1, 0.3, 1] }}
             >
-              {primaryStory ? (
+              {managedViewId !== null ? (
+                <ManagedSessionDetailView
+                  configured={managed.configured}
+                  session={activeManagedSession}
+                  streaming={activeManagedStreaming}
+                  sending={managed.sending}
+                  lastError={managed.lastError}
+                  onCreateSession={handleCreateManagedSession}
+                  onDeleteSession={async (id) => {
+                    const ok = await managed.deleteSession(id);
+                    if (ok) {
+                      const nextFirst = managed.sessions.find((s) => s.id !== id);
+                      setManagedViewId(nextFirst ? nextFirst.id : '__empty__');
+                      if (nextFirst) {
+                        void managed.selectSession(nextFirst.id);
+                      }
+                    }
+                  }}
+                  onSendPrompt={(text, mode, sid) =>
+                    managed.sendPrompt(text, mode, { sessionId: sid })
+                  }
+                  onSteer={(text, sid) => managed.steer(text, sid)}
+                  onCancel={(sid) => managed.cancel(sid)}
+                  onAnswerQuestion={(reqId, answers, action, sid) =>
+                    managed.answerQuestion(reqId, answers, action, sid)
+                  }
+                  onOpenAgentSettings={onOpenAgentSettings}
+                />
+              ) : primaryStory ? (
                 <>
                   {renderPrimaryRun(primaryStory)}
 

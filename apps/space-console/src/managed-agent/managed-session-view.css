@@ -1,0 +1,225 @@
+/* Hi0 Managed Session Trajectory View — Cloud & Abyss v2.2 Matte Inset Sheet (glassBlur: 0px) */
+
+.hi0-msess {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  min-height: 100%;
+  max-width: 780px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.hi0-msess__empty-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 56px 16px;
+}
+
+.hi0-msess__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--hi0-border);
+  flex-wrap: wrap;
+}
+
+.hi0-msess__heading {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.hi0-msess__title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 590;
+  line-height: 1.35;
+  color: var(--hi0-ink-strong);
+  word-break: break-word;
+}
+
+.hi0-msess__meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--hi0-ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.hi0-msess__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.hi0-msess__stream {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  flex: 1;
+}
+
+.hi0-msess__turn {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--hi0-border-subtle);
+}
+
+.hi0-msess__turn:last-child {
+  border-bottom: 0;
+}
+
+.hi0-msess__turn-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--hi0-ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.hi0-msess__role {
+  font-weight: 580;
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-msess__turn[data-role='user'] .hi0-msess__text {
+  background: var(--hi0-sunken);
+  padding: 10px 12px;
+  border-radius: var(--radius-md, 12px);
+}
+
+.hi0-msess__text {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--hi0-ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.hi0-msess__thought-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hi0-msess__thought-pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink-secondary);
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.hi0-msess__tools {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-left: 10px;
+  border-left: 2px solid var(--hi0-border-strong);
+}
+
+.hi0-msess__tool-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.hi0-msess__tool-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hi0-msess__tool-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--hi0-ink);
+}
+
+.hi0-msess__tool-dur {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--hi0-ink-tertiary);
+}
+
+.hi0-msess__tool-io {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink-secondary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.48;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.hi0-msess__composer {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md, 12px);
+  background: var(--hi0-sunken);
+  border: 1px solid var(--hi0-border);
+  margin-top: auto;
+  transition:
+    border-color var(--duration-fast, 120ms) var(--ease-standard),
+    box-shadow var(--duration-fast, 120ms) var(--ease-standard);
+}
+
+.hi0-msess__composer:focus-within {
+  border-color: var(--hi0-accent);
+  box-shadow: 0 0 0 2px var(--hi0-accent-soft);
+}
+
+.hi0-msess__composer textarea {
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 2px 0 4px !important;
+  min-height: 42px;
+}
+
+.hi0-msess__composer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hi0-msess__live-input {
+  flex: 1;
+  min-width: 180px;
+}

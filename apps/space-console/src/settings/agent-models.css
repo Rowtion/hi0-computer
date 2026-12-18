@@ -1,0 +1,133 @@
+/* Hi0 Agent & Models Settings — Cloud & Abyss v2.2 Matte Inset Sheet (glassBlur: 0px) */
+
+.hi0-agset {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.hi0-agset__card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 15px 16px;
+  border-radius: 13px;
+  background: var(--hi0-sunken);
+  border: 0;
+}
+
+.hi0-agset__head-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.hi0-agset__provider-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.hi0-agset__status-wrap {
+  display: flex;
+  align-items: center;
+  height: var(--control-height-md, 32px);
+  flex-shrink: 0;
+}
+
+.hi0-agset__grid-two {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 640px) {
+  .hi0-agset__grid-two {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.hi0-agset__effort-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.hi0-agset__field-label {
+  font-size: var(--text-control, 13px);
+  font-weight: 500;
+  color: var(--hi0-ink);
+}
+
+.hi0-agset__oauth-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.hi0-agset__oauth-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.hi0-agset__oauth-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hi0-agset__oauth-flow {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-border);
+}
+
+.hi0-agset__device-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.hi0-agset__device-code {
+  font-family: var(--font-mono);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
+  color: var(--hi0-ink-strong);
+  padding: 4px 10px;
+  border-radius: var(--radius-xs, 6px);
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-border);
+  user-select: all;
+}
+
+.hi0-agset__device-hint {
+  font-size: var(--text-caption, 12px);
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-agset__footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hi0-agset__tabular {
+  font-variant-numeric: tabular-nums;
+}
