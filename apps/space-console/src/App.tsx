@@ -28,8 +28,10 @@ import { ShellWindowChrome } from './components/ShellWindowChrome';
 import { SpaceOutputsBoard } from './components/SpaceOutputsBoard';
 import { SpaceIdleHome } from './components/SpaceIdleHome';
 import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLiveStreamStrip';
-import { ManagedStageBar } from './managed-agent/ManagedStageBar';
-import { TopWindowSwitcher } from './managed-agent/SpotlightQuickLauncher';
+import { DesktopEdgeSidebar } from './managed-agent/DesktopEdgeSidebar';
+import { DesktopWidgetLayer } from './managed-agent/DesktopWidgetLayer';
+import { SpiritOrbDock } from './managed-agent/SpiritOrbDock';
+import { useDesktopCustomization } from './managed-agent/useDesktopCustomization';
 import { useManagedAgent } from './managed-agent/useManagedAgent';
 import {
   SpaceQuickLookOverlay,
@@ -705,8 +707,10 @@ export function App() {
   const customAgentUsers = mcpClientsSnap.customUsers;
   const mcpClientsLoaded = mcpClientsSnap.loaded;
 
-  // Built-in Managed Agent store + SSE stream (Pure Stage First)
+  // Built-in Managed Agent store + SSE stream + Spirit Orb & Desktop Widget Customization
   const managedAgent = useManagedAgent(!embedMode);
+  const desktopCustom = useDesktopCustomization(!embedMode);
+  const [edgeSidebarOpen, setEdgeSidebarOpen] = useState(false);
   const connectedAgentCount = mcpClientsSnap.connectedCount + (managedAgent.configured ? 1 : 0);
   const agentStatusLoaded = mcpClientsLoaded && managedAgent.loaded;
 
@@ -2171,7 +2175,7 @@ export function App() {
       const target = ev.target instanceof HTMLElement ? ev.target : null;
       if (
         target?.closest(
-          '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-idle-home__panel, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
+          '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-idle-home__panel, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
         )
       ) {
         return;
@@ -2383,37 +2387,6 @@ export function App() {
     [runningActivityEntry?.actionId, runningActivityEntry?.outputTail, runningActivityEntry?.command],
   );
 
-  // Global Cmd+J / Ctrl+J Spotlight Command Capsule focus & drawer toggle anywhere on the desktop (Cmd+K remains Launchpad)
-  useEffect(() => {
-    if (embedMode) return;
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (!(ev.metaKey || ev.ctrlKey) || ev.shiftKey || ev.altKey) return;
-      if (ev.key.toLowerCase() !== 'j') return;
-      if (setupModalOpen || onboardingChecking || hubOffline) return;
-      ev.preventDefault();
-      const inputEl = document.querySelector<HTMLInputElement>('.hi0-mstage__bare-input');
-      const isFocused = document.activeElement === inputEl;
-      if (managedAgent.stageVisible && managedAgent.stageSession && isFocused && !inputEl?.value.trim()) {
-        const isRunning =
-          managedAgent.stageSession.status === 'running' ||
-          managedAgent.stageSession.status === 'waiting_question' ||
-          managedAgent.stageSession.status === 'waiting_human';
-        if (!isRunning) {
-          managedAgent.dismissStageCapsule();
-          inputEl?.blur();
-          return;
-        }
-      }
-      if (!managedAgent.stageVisible && managedAgent.sessions.length > 0 && isFocused) {
-        managedAgent.reopenStageSession(managedAgent.sessions[0].id);
-        return;
-      }
-      inputEl?.focus();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [embedMode, setupModalOpen, onboardingChecking, hubOffline, managedAgent]);
-
   // On a brand-new desktop with zero connected agents, gently bloom the Dynamic Island
   // Connect view once after onboarding dissolves so the user immediately sees how to connect.
   useEffect(() => {
@@ -2534,6 +2507,47 @@ export function App() {
       <WallpaperLayer theme={theme} />
       <WallpaperCredit />
       <div className="hi0-wallpaper-scrim" aria-hidden="true" />
+
+      {/* Layer 0.5: Wallpaper-Level Desktop Widget Layer (0 widgets on Day 0; grown by Agent or Linux ricing) */}
+      {!embedMode ? (
+        <DesktopWidgetLayer
+          widgets={desktopCustom.widgets}
+          waylandReady={waylandReady}
+          openWindowCount={windows.filter((w) => !w.minimized).length}
+          outputsCount={recentOutputs.filter((o) => !o.isDirectory).length}
+          onRemoveWidget={(id) => void desktopCustom.removeWidget(id)}
+          onLaunchBrowser={() => {
+            const browserApp = apps.find((a) => a.id === 'chromium');
+            if (browserApp) handleDockAppClick(browserApp);
+            else void launchApp('chromium');
+          }}
+          onLaunchTerminal={() => {
+            const termApp = apps.find((a) => a.id === 'foot');
+            if (termApp) handleDockAppClick(termApp);
+            else void launchApp('foot');
+          }}
+          onOpenOutputs={() => {
+            setActivityDrawerOpen(false);
+            setLauncherOpen(false);
+            setOutputsBoardOpen(true);
+          }}
+          onOpenWallpapers={() => openSettingsAt('appearance')}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenAllApps={() => setLauncherOpen(true)}
+          onLaunchAppById={(appId) => {
+            const found = apps.find((a) => a.id === appId);
+            if (found) handleDockAppClick(found);
+            else void launchApp(appId);
+          }}
+          onOpenUrl={(url) => {
+            if (hostBrowserOpenRef.current) {
+              void hostBrowserOpenRef.current(url);
+            } else {
+              void handleOpenExternalUrl(url);
+            }
+          }}
+        />
+      ) : null}
 
       {/* Layer 1: Live Transparent Rootless Wayland Workspace */}
       <WlandStage
@@ -2726,11 +2740,6 @@ export function App() {
             toasts={toasts}
             onDismissToast={(id) => setToasts((prev) => prev.filter((item) => item.id !== id))}
           />
-          <TopWindowSwitcher
-            windows={windows}
-            windowsShell={windowsShell}
-            visible={!embedMode && !agentStageMode}
-          />
         </>
       ) : null}
       {!handoffVisible && !folderApprovalVisible && !liveStreamVisible && agentActivity && activityEntries.length === 0 ? (
@@ -2783,66 +2792,69 @@ export function App() {
         }}
       />
 
-      {/* Built-in Managed Agent Form 1 Permanent Spotlight Command Capsule & Reading Drawer */}
-      <ManagedStageBar
+      {/* Collapsible Left Edge Sidebar (Outputs, Apps, Sessions & Settings — hidden at rest on Day 0) */}
+      <DesktopEdgeSidebar
         visible={managedStageBarVisible}
-        dockVisible={false}
-        configured={managedAgent.configured}
-        drawerOpen={managedAgent.stageVisible && Boolean(managedAgent.stageSession)}
-        session={managedAgent.stageSession}
-        recentSessions={managedAgent.sessions}
-        streaming={managedAgent.stageStreaming}
-        activeModelLabel={managedAgent.config.model}
-        lastError={managedAgent.lastError}
-        hasOutputs={recentOutputs.some((o) => !o.isDirectory)}
+        open={edgeSidebarOpen}
+        onOpenChange={setEdgeSidebarOpen}
+        outputs={recentOutputs}
         unseenOutputsCount={unseenOutputsCount}
-        hasUpdateAvailable={hasUpdateAvailable}
-        liveActivityTail={managedLiveTail}
         apps={apps}
-        windows={windows}
-        onSteer={(text) => managedAgent.steer(text)}
+        sessions={managedAgent.sessions}
+        activeSessionId={managedAgent.stageSession?.id ?? managedAgent.selectedSession?.id ?? null}
+        widgetCount={desktopCustom.widgets.length}
+        hasUpdateAvailable={hasUpdateAvailable}
+        onOpenOutputsBoard={() => {
+          setActivityDrawerOpen(false);
+          setLauncherOpen(false);
+          setOutputsBoardOpen(true);
+        }}
+        onOpenOutputItem={(relPath, siblings) => openQuickLook(relPath, siblings)}
+        onLaunchBrowser={() => {
+          const browserApp = apps.find((a) => a.id === 'chromium');
+          if (browserApp) handleDockAppClick(browserApp);
+          else void launchApp('chromium');
+        }}
+        onLaunchTerminal={() => {
+          const termApp = apps.find((a) => a.id === 'foot');
+          if (termApp) handleDockAppClick(termApp);
+          else void launchApp('foot');
+        }}
+        onOpenLaunchpad={() => setLauncherOpen(true)}
+        onLaunchApp={(app) => handleDockAppClick(app)}
+        onOpenWallpapers={() => openSettingsAt('appearance')}
+        onClearWidgets={() => void desktopCustom.clearWidgets()}
+        onSelectSession={(sessionId) => {
+          void managedAgent.selectSession(sessionId, true);
+        }}
+        onCreateNewSession={() => {
+          void managedAgent.createNewSession();
+        }}
+        onOpenAgentSettings={() => openSettingsAt('agent')}
+        onOpenSystemSettings={() => setSettingsOpen(true)}
+      />
+
+      {/* Sculptural WebGL Spirit Orb (Default bottom-center, draggable to corners, side-docked panel) */}
+      <SpiritOrbDock
+        visible={managedStageBarVisible}
+        configured={managedAgent.configured}
+        orbStyle={desktopCustom.orbStyle}
+        session={managedAgent.stageSession}
+        streaming={managedAgent.stageStreaming}
+        lastError={managedAgent.lastError}
+        liveActivityTail={managedLiveTail}
         onSendPrompt={(text, mode, opts) => managedAgent.sendPrompt(text, mode, opts)}
         onCancel={() => managedAgent.cancel()}
         onAnswerQuestion={(requestId, answers, action) =>
           managedAgent.answerQuestion(requestId, answers, action)
         }
-        onOpenSession={(sessionId) => {
+        onCreateNewSession={() => managedAgent.createNewSession()}
+        onOpenFullActivitySession={(sessionId) => {
           setActivityDrawerOpen(false);
           setLauncherOpen(false);
           openNativeApp('activity', `managed:${sessionId}`);
         }}
-        onReopenStageSession={(sessionId) => managedAgent.reopenStageSession(sessionId)}
-        onOpenOutputs={() => {
-          setActivityDrawerOpen(false);
-          setLauncherOpen(false);
-          setOutputsBoardOpen(true);
-        }}
         onOpenAgentSettings={() => openSettingsAt('agent')}
-        onOpenSystemSettings={() => setSettingsOpen(true)}
-        onOpenActivity={() => {
-          setActivityDrawerOpen(false);
-          setLauncherOpen(false);
-          openNativeApp('activity', null);
-        }}
-        onOpenAllApps={() => setLauncherOpen(true)}
-        onLaunchBrowser={() => {
-          const browserApp = apps.find((a) => a.id === 'chromium');
-          if (browserApp) {
-            handleDockAppClick(browserApp);
-          } else {
-            void launchApp('chromium');
-          }
-        }}
-        onLaunchTerminal={() => {
-          const termApp = apps.find((a) => a.id === 'foot');
-          if (termApp) {
-            handleDockAppClick(termApp);
-          } else {
-            void launchApp('foot');
-          }
-        }}
-        onLaunchApp={(app) => handleDockAppClick(app)}
-        onDismiss={() => managedAgent.dismissStageCapsule()}
       />
 
       {/* Live T3 Execution Tail Strip during Code Mode / shell streaming */}

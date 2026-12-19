@@ -659,7 +659,7 @@ test('Managed Agent REST store actions (including live model fetch, 1-click quic
 test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and StageModelPopover render cleanly across zh-Hans/en and strictly obey Cloud & Abyss v2.2 matte CSS rules', async () => {
   const { setLocale } = await import('../src/i18n');
   const { SpaceIdleHome } = await import('../src/components/SpaceIdleHome');
-  const { ManagedStageBar } = await import('../src/managed-agent/ManagedStageBar');
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
   const { ManagedSessionDetailView } = await import('../src/managed-agent/ManagedSessionDetailView');
   const { StageModelPopover } = await import('../src/managed-agent/StageModelPopover');
   const { AgentModelsSettingsSection } = await import('../src/settings/AgentModelsSettingsSection');
@@ -820,107 +820,67 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   assert.match(comboboxOpenHtml, /Thinking/);
   assert.match(comboboxOpenHtml, /Vision/);
 
-  // 5. ManagedStageBar running + pendingQuestion renders in-place Question Card, Steer/Follow-up toggle, and Stop button
-  const runningQuestionHtml = renderToStaticMarkup(
-    React.createElement(ManagedStageBar, {
+  // 5. SpiritOrbDock defaults to bottom-center resting WebGL Spirit Orb and shows live execution whisper pill + Stop when running
+  const restingOrbHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
       visible: true,
-      dockVisible: false,
+      configured: true,
+      session: null,
+      streaming: null,
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+    }),
+  );
+  assert.match(restingOrbHtml, /data-stage="orb"/);
+  assert.match(restingOrbHtml, /data-anchor="bottom-center"/);
+  assert.match(restingOrbHtml, /data-panel-side="right"/);
+  assert.match(restingOrbHtml, /class="zero-orb"/);
+
+  const runningOrbHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: true,
       session: {
         id: 'sess_live',
         agentId: 'default-operator',
         title: 'Deploy preview service',
-        status: 'waiting_question',
+        status: 'running',
         provider: 'anthropic',
         model: 'claude-sonnet-5-5',
-        pendingQuestion: {
-          requestId: 'q_42',
-          sessionId: 'sess_live',
-          createdAt: 3000,
-          questions: [
-            {
-              id: 'port',
-              header: 'Port',
-              question: 'Which port should the server bind?',
-              options: [
-                { id: '3000', label: '3000' },
-                { id: '8080', label: '8080' },
-              ],
-            },
-          ],
-        },
         createdAt: 2900,
         updatedAt: 3000,
       },
       streaming: {
         sessionId: 'sess_live',
-        text: 'Preparing dev server configuration...',
-        thought: '',
+        text: '',
+        thought: 'Checking active Wayland surfaces',
         tools: [
           {
             callId: 't1',
-            toolName: 'read_file',
-            status: 'completed',
+            toolName: 'hi0_execute',
+            status: 'running',
             startedAt: 2910,
-            endedAt: 2940,
           },
         ],
         startedAt: 2900,
       },
-      onSteer: () => undefined,
+      lastError: null,
       onSendPrompt: () => undefined,
       onCancel: () => undefined,
       onAnswerQuestion: () => undefined,
-      onOpenSession: () => undefined,
-      onDismiss: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
     }),
   );
-  assert.match(runningQuestionHtml, /data-dock-visible="false"/);
-  assert.match(runningQuestionHtml, /Which port should the server bind\?/);
-  assert.match(runningQuestionHtml, /Decline/);
-  assert.match(runningQuestionHtml, /Submit/);
-  assert.match(runningQuestionHtml, /Steer/);
-  assert.match(runningQuestionHtml, /Follow-up/);
-  assert.match(runningQuestionHtml, /Stop/);
-
-  // 6. ManagedStageBar post-turn settled card sits above Dock (data-dock-visible="true") with Full Session & Outputs jump
-  const settledStageHtml = renderToStaticMarkup(
-    React.createElement(ManagedStageBar, {
-      visible: true,
-      dockVisible: true,
-      hasOutputs: true,
-      session: {
-        id: 'sess_done',
-        agentId: 'default-operator',
-        title: 'Export SVG diagram',
-        status: 'idle',
-        provider: 'openai',
-        model: 'gpt-6.3-astra',
-        createdAt: 1000,
-        updatedAt: 2000,
-        messages: [
-          {
-            id: 'a1',
-            sessionId: 'sess_done',
-            role: 'assistant',
-            text: 'Saved diagram to /workspace/out/architecture.svg.',
-            createdAt: 1990,
-          },
-        ],
-      },
-      streaming: null,
-      onSteer: () => undefined,
-      onSendPrompt: () => undefined,
-      onCancel: () => undefined,
-      onAnswerQuestion: () => undefined,
-      onOpenSession: () => undefined,
-      onOpenOutputs: () => undefined,
-      onDismiss: () => undefined,
-    }),
-  );
-  assert.match(settledStageHtml, /data-dock-visible="true"/);
-  assert.match(settledStageHtml, /Saved diagram to \/workspace\/out\/architecture\.svg\./);
-  assert.match(settledStageHtml, /Full Session/);
-  assert.match(settledStageHtml, /Outputs/);
+  assert.match(runningOrbHtml, /hi0-spirit-dock__live-pill/);
+  assert.match(runningOrbHtml, /hi0_execute/);
+  assert.match(runningOrbHtml, /Stop/);
 
   // 7. AgentModelsSettingsSection (unconfigured) lists all 13 grouped catalog providers + Add Relay + single ModelPickerCombobox (zero duplicate Recommended Model + Model ID)
   const settingsUnconfHtml = renderToStaticMarkup(
@@ -1278,8 +1238,8 @@ test('ProviderBrandIcon renders authentic SVG brand marks for every builtin prov
   );
 });
 
-test('ManagedStageBar Spotlight Reading Drawer renders full nested Markdown without raw ** or 3-line clamp and App auto-retracts Dock', async () => {
-  const { ManagedStageBar } = await import('../src/managed-agent/ManagedStageBar');
+test('ManagedMarkdown renders full nested GFM without raw ** or 3-line clamp and App retires desktop Dock', async () => {
+  const { ManagedMarkdown } = await import('../src/managed-agent/ManagedMarkdown');
 
   const mdText = [
     '今天 Hacker News 首页讨论集中在 **AI 模型与安全、开源/安全大事件**：',
@@ -1290,38 +1250,7 @@ test('ManagedStageBar Spotlight Reading Drawer renders full nested Markdown with
     '  * [Rattle Language](https://news.ycombinator.com)',
   ].join('\n');
 
-  const html = renderToStaticMarkup(
-    React.createElement(ManagedStageBar, {
-      visible: true,
-      dockVisible: false,
-      session: {
-        id: 'sess_hn',
-        agentId: 'default-operator',
-        title: '帮我看看 hacker news 今天都在聊什么',
-        status: 'idle',
-        provider: 'gemini',
-        model: 'gemini-4-neon',
-        createdAt: 1000,
-        updatedAt: 2000,
-        messages: [
-          {
-            id: 'm1',
-            sessionId: 'sess_hn',
-            role: 'assistant',
-            text: mdText,
-            createdAt: 1990,
-          },
-        ],
-      },
-      streaming: null,
-      onSteer: () => undefined,
-      onSendPrompt: () => undefined,
-      onCancel: () => undefined,
-      onAnswerQuestion: () => undefined,
-      onOpenSession: () => undefined,
-      onDismiss: () => undefined,
-    }),
-  );
+  const html = renderToStaticMarkup(React.createElement(ManagedMarkdown, { text: mdText }));
 
   assert.doesNotMatch(html, /\*\*AI 模型与安全/);
   assert.match(html, /<strong>AI 模型与安全、开源\/安全大事件<\/strong>/);
@@ -1336,125 +1265,134 @@ test('ManagedStageBar Spotlight Reading Drawer renders full nested Markdown with
   assert.match(appSrc, /const dockHidden\s*=\s*[\s\S]*?!embedMode/);
 });
 
-test('Form 1 Spotlight Command Capsule renders resting 1-line capsule, Quick Launcher 4 tiles + slash filter, and quiet TopWindowSwitcher', async () => {
-  const { ManagedStageBar } = await import('../src/managed-agent/ManagedStageBar');
-  const {
-    filterSpotlightSlashItems,
-    SpotlightQuickLauncher,
-    TopWindowSwitcher,
-  } = await import('../src/managed-agent/SpotlightQuickLauncher');
+test('Day-0 clean desktop: DesktopWidgetLayer renders zero nodes when empty, grows Linux-ricing widgets when populated, and DesktopEdgeSidebar tucks Outputs cleanly', async () => {
+  const { DesktopWidgetLayer } = await import('../src/managed-agent/DesktopWidgetLayer');
+  const { DesktopEdgeSidebar } = await import('../src/managed-agent/DesktopEdgeSidebar');
 
-  // 1. Resting 1-line Spotlight Capsule (drawerOpen=false) renders [⊞] launcher button, model pill, Spotlight input, last-reply shortcut, and Cmd+J kbd
-  const restingHtml = renderToStaticMarkup(
-    React.createElement(ManagedStageBar, {
-      visible: true,
-      configured: true,
-      drawerOpen: false,
-      session: null,
-      recentSessions: [
-        {
-          id: 'sess_hn',
-          agentId: 'default-operator',
-          title: '帮我看看 hacker news 今天都在聊什么',
-          status: 'idle',
-          provider: 'gemini',
-          model: 'gemini-4-neon',
-          createdAt: 1000,
-          updatedAt: 2000,
-        },
-      ],
-      streaming: null,
-      activeModelLabel: 'gemini-4-neon',
-      onSteer: () => undefined,
-      onSendPrompt: () => undefined,
-      onCancel: () => undefined,
-      onAnswerQuestion: () => undefined,
-      onOpenSession: () => undefined,
-      onReopenStageSession: () => undefined,
+  // 1. Day-0 clean desktop renders empty string (0 DOM nodes)
+  const emptyLayerHtml = renderToStaticMarkup(
+    React.createElement(DesktopWidgetLayer, {
+      widgets: [],
+      waylandReady: true,
+      openWindowCount: 0,
+      outputsCount: 0,
+      onRemoveWidget: () => undefined,
       onLaunchBrowser: () => undefined,
       onLaunchTerminal: () => undefined,
       onOpenOutputs: () => undefined,
-      onOpenSystemSettings: () => undefined,
-      onDismiss: () => undefined,
-    }),
-  );
-  assert.match(restingHtml, /data-mode="capsule"/);
-  assert.match(restingHtml, /data-action="spotlight-launcher-toggle"/);
-  assert.match(restingHtml, /Ask Hi0 anything, or type \/ to launch apps…/);
-  assert.match(restingHtml, /data-action="reopen-last-reply"/);
-  assert.match(restingHtml, /⌘J/);
-
-  // 2. SpotlightQuickLauncher renders 4 core tiles + recent sessions + slash command filtering
-  const launcherHtml = renderToStaticMarkup(
-    React.createElement(SpotlightQuickLauncher, {
-      open: true,
-      slashQuery: null,
-      highlightIndex: 0,
-      unseenOutputsCount: 2,
-      recentSessions: [
-        {
-          id: 'sess_hn',
-          agentId: 'default-operator',
-          title: 'Hacker News Summary',
-          status: 'idle',
-          provider: 'gemini',
-          model: 'gemini-4-neon',
-          createdAt: 1000,
-          updatedAt: 2000,
-        },
-      ],
-      onClose: () => undefined,
-      onLaunchApp: () => undefined,
-      onLaunchBrowser: () => undefined,
-      onLaunchTerminal: () => undefined,
-      onOpenOutputs: () => undefined,
+      onOpenWallpapers: () => undefined,
       onOpenSettings: () => undefined,
-      onOpenActivity: () => undefined,
       onOpenAllApps: () => undefined,
+      onLaunchAppById: () => undefined,
+      onOpenUrl: () => undefined,
+    }),
+  );
+  assert.equal(emptyLayerHtml, '');
+
+  // 2. Populated wallpaper widgets render system telemetry, quick apps, and live feed cards in slots
+  const grownLayerHtml = renderToStaticMarkup(
+    React.createElement(DesktopWidgetLayer, {
+      widgets: [
+        {
+          id: 'sys-umbriel',
+          kind: 'system-stats',
+          slot: 'top-left',
+          tone: 'dark',
+          title: 'Hi0 Arch · Wayland',
+          updatedAt: 1000,
+        },
+        {
+          id: 'quick-dock',
+          kind: 'quick-apps',
+          slot: 'bottom-left',
+          tone: 'dark',
+          apps: ['chromium', 'foot', 'outputs'],
+          updatedAt: 1001,
+        },
+        {
+          id: 'hn-radar',
+          kind: 'feed-card',
+          slot: 'top-right',
+          tone: 'auto',
+          title: 'Hacker News Top',
+          badge: 'LIVE',
+          items: [{ label: 'Expanding our safeguards', meta: '309 pts' }],
+          updatedAt: 1002,
+        },
+      ],
+      waylandReady: true,
+      openWindowCount: 1,
+      outputsCount: 2,
+      onRemoveWidget: () => undefined,
+      onLaunchBrowser: () => undefined,
+      onLaunchTerminal: () => undefined,
+      onOpenOutputs: () => undefined,
+      onOpenWallpapers: () => undefined,
+      onOpenSettings: () => undefined,
+      onOpenAllApps: () => undefined,
+      onLaunchAppById: () => undefined,
+      onOpenUrl: () => undefined,
+    }),
+  );
+  assert.match(grownLayerHtml, /Hi0 Arch · Wayland/);
+  assert.match(grownLayerHtml, /data-tone="dark"/);
+  assert.match(grownLayerHtml, /Hacker News Top/);
+  assert.match(grownLayerHtml, /Expanding our safeguards/);
+
+  // 3. DesktopEdgeSidebar collapses to quiet edge trigger at rest and houses Outputs when opened
+  const closedSidebarHtml = renderToStaticMarkup(
+    React.createElement(DesktopEdgeSidebar, {
+      visible: true,
+      open: false,
+      onOpenChange: () => undefined,
+      outputs: [{ path: 'out/report.md', name: 'report.md', area: 'out', size: 128, mtimeMs: 1000, isDirectory: false }],
+      unseenOutputsCount: 2,
+      apps: [],
+      sessions: [],
+      activeSessionId: null,
+      widgetCount: 0,
+      onOpenOutputsBoard: () => undefined,
+      onOpenOutputItem: () => undefined,
+      onLaunchBrowser: () => undefined,
+      onLaunchTerminal: () => undefined,
+      onOpenLaunchpad: () => undefined,
+      onLaunchApp: () => undefined,
+      onOpenWallpapers: () => undefined,
+      onClearWidgets: () => undefined,
       onSelectSession: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+      onOpenSystemSettings: () => undefined,
     }),
   );
-  assert.match(launcherHtml, /Outputs/);
-  assert.match(launcherHtml, /All Apps/);
-  assert.match(launcherHtml, /Hacker News Summary/);
+  assert.match(closedSidebarHtml, /hi0-edge-trigger/);
+  assert.match(closedSidebarHtml, /data-open="false"/);
 
-  const slashFiltered = filterSpotlightSlashItems(
-    [
-      { id: '1', label: 'Browser', command: '/browser', kind: 'core', run: () => undefined },
-      { id: '2', label: 'Terminal', command: '/terminal', kind: 'core', run: () => undefined },
-    ],
-    'term',
-  );
-  assert.equal(slashFiltered.length, 1);
-  assert.equal(slashFiltered[0]?.command, '/terminal');
-
-  // 3. TopWindowSwitcher stays completely invisible for 0 or 1 visible window, and appears for minimized or 2+ windows
-  const noop = () => undefined;
-  const singleVisibleWin = {
-    key: '__hi0_browser__',
-    title: 'Hacker News',
-    appId: 'chromium',
-    decorated: true,
-    focused: true,
-    minimized: false,
-    maximized: false,
-    fullscreen: false,
-    raise: noop,
-    minimize: noop,
-    restore: noop,
-    close: noop,
-    setMaximized: noop,
-    setFullscreen: noop,
-    setVisible: noop,
-  };
-  assert.equal(
-    renderToStaticMarkup(React.createElement(TopWindowSwitcher, { windows: [singleVisibleWin] })),
-    '',
-  );
-  const singleMinimizedHtml = renderToStaticMarkup(
-    React.createElement(TopWindowSwitcher, {
-      windows: [{ ...singleVisibleWin, minimized: true }],
+  const openSidebarHtml = renderToStaticMarkup(
+    React.createElement(DesktopEdgeSidebar, {
+      visible: true,
+      open: true,
+      onOpenChange: () => undefined,
+      outputs: [{ path: 'out/report.md', name: 'report.md', area: 'out', size: 128, mtimeMs: 1000, isDirectory: false }],
+      unseenOutputsCount: 1,
+      apps: [],
+      sessions: [],
+      activeSessionId: null,
+      widgetCount: 3,
+      onOpenOutputsBoard: () => undefined,
+      onOpenOutputItem: () => undefined,
+      onLaunchBrowser: () => undefined,
+      onLaunchTerminal: () => undefined,
+      onOpenLaunchpad: () => undefined,
+      onLaunchApp: () => undefined,
+      onOpenWallpapers: () => undefined,
+      onClearWidgets: () => undefined,
+      onSelectSession: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+      onOpenSystemSettings: () => undefined,
     }),
   );
-  assert.match(singleMinimizedHtml, /Hacker News/);
+  assert.match(openSidebarHtml, /data-open="true"/);
+  assert.match(openSidebarHtml, /report\.md/);
 });

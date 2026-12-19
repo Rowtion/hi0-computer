@@ -1208,13 +1208,24 @@ export async function deleteManagedSession(
   }
 }
 
+export interface ManagedPromptImageAttachment {
+  mimeType: string;
+  data: string;
+}
+
 export async function sendManagedPrompt(
   rawText: string,
   mode: ManagedInputMode = 'auto',
-  opts?: { sessionId?: string | null; forceNewSession?: boolean; fetchImpl?: typeof fetch },
+  opts?: {
+    sessionId?: string | null;
+    forceNewSession?: boolean;
+    images?: readonly ManagedPromptImageAttachment[];
+    fetchImpl?: typeof fetch;
+  },
 ): Promise<ManagedSessionDetail | null> {
   const text = rawText.trim();
-  if (!text) return null;
+  const images = opts?.images && opts.images.length > 0 ? opts.images : undefined;
+  if (!text && !images) return null;
   const fetchImpl = opts?.fetchImpl;
 
   setSnapshot((prev) => ({ ...prev, sending: true, lastError: null }));
@@ -1317,7 +1328,11 @@ export async function sendManagedPrompt(
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, mode }),
+        body: JSON.stringify({
+          text,
+          mode,
+          ...(images ? { images } : {}),
+        }),
       },
       fetchImpl,
     );
@@ -1718,7 +1733,11 @@ export function useManagedAgent(enabled = true) {
     (
       text: string,
       mode: ManagedInputMode = 'auto',
-      opts?: { sessionId?: string | null; forceNewSession?: boolean },
+      opts?: {
+        sessionId?: string | null;
+        forceNewSession?: boolean;
+        images?: readonly ManagedPromptImageAttachment[];
+      },
     ) => sendManagedPrompt(text, mode, opts),
     [],
   );

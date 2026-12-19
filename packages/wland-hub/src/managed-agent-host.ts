@@ -3,8 +3,12 @@ import { EventEmitter } from 'node:events';
 import { existsSync, statSync } from 'node:fs';
 import {
   BUILTIN_DEC_2026_CATALOG_MODELS,
+  createDesktopCustomizationTools,
   createSandboxKernelTools,
+  DesktopCustomizationStore,
   fetchProviderModels as fetchUpstreamProviderModels,
+  type DesktopCustomizationPatch,
+  type DesktopCustomizationState,
   getExternalCatalogSnapshot,
   getManagedProviderPreset,
   inferModelCapabilities,
@@ -456,6 +460,9 @@ export interface ManagedAgentHost {
   ): Promise<{ resolved: boolean; session: ManagedSessionSummary | null }>;
   listEventsAfter(afterSeq: number, sessionId?: string): ManagedSessionEvent[];
   subscribeEvents(listener: (event: ManagedSessionEvent) => void): () => void;
+  getDesktopCustomization(): DesktopCustomizationState;
+  updateDesktopCustomization(patch: DesktopCustomizationPatch): DesktopCustomizationState;
+  subscribeDesktopCustomization(listener: (state: DesktopCustomizationState) => void): () => void;
   close(): Promise<void>;
 }
 
@@ -2328,6 +2335,12 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     },
   };
 
+  const desktopStore = new DesktopCustomizationStore({
+    resolveRootDir: () =>
+      deps.getCurrentSpaceState().spaceDir || deps.workspaceDir || deps.baseDataDir || null,
+  });
+  const desktopCustomizationTools = createDesktopCustomizationTools(desktopStore);
+
   const hybridTools: FxAgentHostTool[] = [
     ...sandboxKernelTools,
     makeWholeComputerTool('hi0_search', { idempotent: true, writes: false }),
@@ -2335,6 +2348,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     makeWholeComputerTool('hi0_screenshot', { idempotent: true, writes: false }),
     makeWholeComputerTool('human_takeover', { idempotent: false, writes: true }),
     hi0PresentTool,
+    ...desktopCustomizationTools,
   ];
 
   /**
@@ -2529,6 +2543,15 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     },
     subscribeEvents(listener) {
       return backend.subscribeEvents(listener);
+    },
+    getDesktopCustomization() {
+      return desktopStore.getState();
+    },
+    updateDesktopCustomization(patch) {
+      return desktopStore.applyPatch(patch);
+    },
+    subscribeDesktopCustomization(listener) {
+      return desktopStore.subscribe(listener);
     },
     async close() {
       await backend.close();

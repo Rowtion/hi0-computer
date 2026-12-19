@@ -1,5 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { mintCustomProfileId, normalizeRelayProtocol } from '@hi0/managed-agent';
+import {
+  mintCustomProfileId,
+  normalizeRelayProtocol,
+  type DesktopCustomizationPatch,
+} from '@hi0/managed-agent';
 import type {
   ManagedEffortMode,
   ManagedInputMode,
@@ -129,6 +133,66 @@ export function createManagedAgentRouteController(
     // GET /api/managed/status
     if (method === 'GET' && pathname === '/api/managed/status') {
       sendJson(res, 200, host.getStatus());
+      return true;
+    }
+
+    // GET /api/managed/desktop
+    if (method === 'GET' && pathname === '/api/managed/desktop') {
+      sendJson(res, 200, { ok: true, state: host.getDesktopCustomization() });
+      return true;
+    }
+
+    // PUT / POST /api/managed/desktop
+    if ((method === 'PUT' || method === 'POST') && pathname === '/api/managed/desktop') {
+      try {
+        const body = await readJsonBody(req);
+        const state = host.updateDesktopCustomization(body as DesktopCustomizationPatch);
+        sendJson(res, 200, { ok: true, state });
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
+      return true;
+    }
+
+    // GET /api/managed/desktop/events (SSE live stream for Spirit Orb & wallpaper widget blooms)
+    if (method === 'GET' && pathname === '/api/managed/desktop/events') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.flushHeaders?.();
+      let closed = false;
+      const pushState = (state: unknown) => {
+        if (closed || res.writableEnded || res.destroyed) return;
+        res.write(`data: ${JSON.stringify({ type: 'desktop.updated', state })}\n\n`);
+      };
+      pushState(host.getDesktopCustomization());
+      const unsub = host.subscribeDesktopCustomization((nextState) => {
+        pushState(nextState);
+      });
+      const heartbeat = setInterval(() => {
+        if (closed || res.writableEnded || res.destroyed) {
+          cleanupDesktopSse();
+          return;
+        }
+        res.write(': ping\n\n');
+      }, heartbeatMs);
+      heartbeat.unref?.();
+      const cleanupDesktopSse = () => {
+        if (closed) return;
+        closed = true;
+        clearInterval(heartbeat);
+        unsub();
+        activeSseCleanups.delete(cleanupDesktopSse);
+        if (!res.writableEnded && !res.destroyed) {
+          res.end();
+        }
+      };
+      activeSseCleanups.add(cleanupDesktopSse);
+      req.on('close', cleanupDesktopSse);
+      res.on('close', cleanupDesktopSse);
       return true;
     }
 

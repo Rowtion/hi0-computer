@@ -808,7 +808,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     });
     closers.push(() => hub.close());
 
-    // Verify all 11 (6+5) tools are registered on ManagedAgentHost
+    // Verify all 13 (6+5+2) tools are registered on ManagedAgentHost
     assert.deepEqual(
       hub.managedAgentHost.tools.map((t) => t.name),
       [
@@ -823,6 +823,8 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
         'hi0_screenshot',
         'human_takeover',
         'hi0_present',
+        'orb_appearance',
+        'desktop_customize',
       ],
     );
 
