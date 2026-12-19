@@ -69,7 +69,12 @@ function parseArgs(argv) {
     else if (a === '--effort' && argv[i + 1]) opts.effort = argv[++i];
     else if (a === '--timeout' && argv[i + 1]) opts.timeoutSec = Number(argv[++i]) || 240;
   }
-  if (opts.all) opts.scenarios = ['s1', 's2', 's3', 's4', 's5'];
+  if (opts.all) {
+    opts.scenarios =
+      opts.mode === 'managed'
+        ? ['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8']
+        : ['s1', 's2', 's3', 's4', 's5'];
+  }
   return opts;
 }
 
@@ -283,6 +288,32 @@ function buildScenarios(runTag, mode, spaceDir) {
   ];
   const s5Unlock = randomInt(51000, 98999);
 
+  const s6State = {
+    askTriggered: false,
+    finalExistedBeforeAsk: false,
+    turnFinishedWhenAskReturned: true,
+    askAnswer: '',
+    askDurationMs: 0,
+    sawSidecarCompletedSse: false,
+    heartbeats: 0,
+    askError: null,
+  };
+  const s7OverrideToken = `STEER_OVERRIDE_${randomInt(10000, 99999)}`;
+  const s7State = {
+    steerSent: false,
+    steerAcceptedApi: false,
+    sawSteerAcceptedSse: false,
+    steerError: null,
+  };
+  const s8ChoiceCode = `ABYSS_MATTE_${randomInt(1000, 9999)}`;
+  const s8State = {
+    answered: false,
+    sawWaitingQuestion: false,
+    sawQuestionAsked: false,
+    sawQuestionAnswered: false,
+    answerError: null,
+  };
+
   return {
     s1: {
       id: 's1',
@@ -389,6 +420,209 @@ function buildScenarios(runTag, mode, spaceDir) {
         };
       },
     },
+    s6: {
+      id: 's6',
+      name: 'Text Full-Duplex Sidecar Ask While Running (Zero Worker Interruption)',
+      prompt: [
+        `Task: In a SINGLE \`hi0_execute\` (Python) call, run a two-phase ~12-second task:`,
+        `1. Create \`/workspace/out/${runTag}-s6\`, call \`hi0.phase("PHASE_ALPHA_4921")\`, write \`"ACTIVE_MARKER=PHASE_ALPHA_4921\\n"\` to \`/workspace/out/${runTag}-s6/phase.log\`, print \`"ACTIVE_MARKER=PHASE_ALPHA_4921"\` with \`flush=True\`, and call \`time.sleep(12)\`.`,
+        `2. After the 12-second sleep completes, call \`hi0.phase("PHASE_BETA_DONE")\` and write \`"COMPLETED:PHASE_ALPHA_4921->PHASE_BETA_DONE\\n"\` to \`/workspace/out/${runTag}-s6/final.txt\`.`,
+        'Return a brief 1-sentence confirmation when done.',
+      ].join('\n'),
+      onManagedEvent(ev, ctx) {
+        if (ev.type === 'turn.heartbeat') {
+          s6State.heartbeats += 1;
+        }
+        if (ev.type === 'sidecar.completed') {
+          s6State.sawSidecarCompletedSse = true;
+        }
+        const toolName = ev.toolName || ev.tool?.toolName || ev.trace?.toolName || '';
+        if (
+          !s6State.askTriggered &&
+          ((ev.type === 'tool.started' && (!toolName || toolName === 'hi0_execute')) ||
+            (ev.type === 'turn.heartbeat' && ev.phase === 'executing_tool'))
+        ) {
+          s6State.askTriggered = true;
+          return (async () => {
+            const phaseLogPath = join(spaceDir, 'out', `${runTag}-s6`, 'phase.log');
+            const finalPath = join(spaceDir, 'out', `${runTag}-s6`, 'final.txt');
+            const deadline = Date.now() + 5_000;
+            while (Date.now() < deadline && !existsSync(phaseLogPath) && !ctx.isFinished()) {
+              await new Promise((r) => setTimeout(r, 250));
+            }
+            if (!existsSync(phaseLogPath)) {
+              await new Promise((r) => setTimeout(r, 1_500));
+            }
+            s6State.finalExistedBeforeAsk = existsSync(finalPath);
+            const askStarted = Date.now();
+            try {
+              const askRes = await ctx.api(
+                `/api/managed/sessions/${encodeURIComponent(ctx.sessionId)}/ask`,
+                {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    text: 'Which phase marker is currently executing right now, and has final.txt been written yet?',
+                  }),
+                },
+              );
+              s6State.turnFinishedWhenAskReturned = ctx.isFinished();
+              s6State.askAnswer = String(askRes.answer || '');
+              s6State.askDurationMs = Number(askRes.durationMs || Date.now() - askStarted);
+            } catch (err) {
+              s6State.askError = err instanceof Error ? err.message : String(err);
+            }
+          })();
+        }
+        return undefined;
+      },
+      verify() {
+        const finalPath = join(spaceDir, 'out', `${runTag}-s6`, 'final.txt');
+        const finalContent = existsSync(finalPath) ? readFileSync(finalPath, 'utf8').trim() : '';
+        const finalOk = finalContent.includes('COMPLETED:PHASE_ALPHA_4921->PHASE_BETA_DONE');
+        const askReferencedLiveState =
+          /PHASE_ALPHA_4921/i.test(s6State.askAnswer) || /hi0_execute/i.test(s6State.askAnswer);
+        const askBeforeFinish =
+          !s6State.askError &&
+          !s6State.finalExistedBeforeAsk &&
+          !s6State.turnFinishedWhenAskReturned;
+        const ok =
+          finalOk &&
+          askReferencedLiveState &&
+          askBeforeFinish &&
+          s6State.sawSidecarCompletedSse;
+        return {
+          ok,
+          detail: ok
+            ? `sidecar ask=${s6State.askDurationMs}ms before finish (referenced PHASE_ALPHA_4921, sse=sidecar.completed, heartbeats=${s6State.heartbeats}) + final.txt=${finalContent.length}B`
+            : `askBeforeFinish=${askBeforeFinish} refState=${askReferencedLiveState} sse=${s6State.sawSidecarCompletedSse} finalOk=${finalOk} askErr=${s6State.askError ?? 'none'} ans=${JSON.stringify(s6State.askAnswer.slice(0, 120))}`,
+        };
+      },
+    },
+    s7: {
+      id: 's7',
+      name: 'Live Mid-Run Steer Redirection',
+      prompt: [
+        `Task: First call \`hi0_execute\` (Python) to create \`/workspace/out/${runTag}-s7/step1.txt\` containing \`"STEP1_RUNNING\\n"\` and call \`time.sleep(8)\` so live mid-run steering instructions can arrive.`,
+        'After that tool call returns, carry out any steered instructions and provide a brief summary.',
+      ].join('\n'),
+      onManagedEvent(ev, ctx) {
+        if (ev.type === 'steer.accepted') {
+          s7State.sawSteerAcceptedSse = true;
+        }
+        if (ev.type === 'tool.started' && !s7State.steerSent) {
+          s7State.steerSent = true;
+          return (async () => {
+            await new Promise((r) => setTimeout(r, 1_500));
+            if (ctx.isFinished()) return;
+            try {
+              const steerRes = await ctx.api(
+                `/api/managed/sessions/${encodeURIComponent(ctx.sessionId)}/prompt`,
+                {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    mode: 'steer',
+                    text: `LIVE STEER OVERRIDE: Before completing this turn, write the exact override token "${s7OverrideToken}" to /workspace/out/${runTag}-s7/override.txt and include "${s7OverrideToken}" in your final reply.`,
+                  }),
+                },
+              );
+              s7State.steerAcceptedApi = Boolean(steerRes.accepted);
+            } catch (err) {
+              s7State.steerError = err instanceof Error ? err.message : String(err);
+            }
+          })();
+        }
+        return undefined;
+      },
+      verify(_sd, replyText = '') {
+        const overridePath = join(spaceDir, 'out', `${runTag}-s7`, 'override.txt');
+        const fileText = existsSync(overridePath) ? readFileSync(overridePath, 'utf8') : '';
+        const fileHasToken = fileText.includes(s7OverrideToken);
+        const replyHasToken = String(replyText).includes(s7OverrideToken);
+        const ok =
+          !s7State.steerError &&
+          s7State.steerAcceptedApi &&
+          s7State.sawSteerAcceptedSse &&
+          (fileHasToken || replyHasToken);
+        return {
+          ok,
+          detail: ok
+            ? `steer.accepted verified + token ${s7OverrideToken} (${fileHasToken ? 'override.txt' : 'reply'}${fileHasToken && replyHasToken ? ' + reply' : ''})`
+            : `accepted=${s7State.steerAcceptedApi} sse=${s7State.sawSteerAcceptedSse} file=${fileHasToken} reply=${replyHasToken} err=${s7State.steerError ?? 'none'}`,
+        };
+      },
+    },
+    s8: {
+      id: 's8',
+      name: 'Needs-You Decision Pause & Resume (ask_user_questions)',
+      prompt: [
+        `Task: Before writing any output file, you MUST call \`ask_user_questions\` with 1 question (id: "theme_choice") offering 2 options: "Cloud Light" and "${s8ChoiceCode}".`,
+        `Wait for the user's answer, then write the exact chosen option string into \`/workspace/out/${runTag}-s8/choice.txt\` and confirm in 1 sentence.`,
+      ].join('\n'),
+      onManagedEvent(ev, ctx) {
+        if (ev.type === 'session.updated') {
+          const st = ev.session?.status ?? ev.status;
+          if (st === 'waiting_question') s8State.sawWaitingQuestion = true;
+        }
+        if (ev.type === 'question.answered') {
+          s8State.sawQuestionAnswered = true;
+        }
+        if (ev.type === 'question.asked' && !s8State.answered) {
+          s8State.answered = true;
+          s8State.sawQuestionAsked = true;
+          const req = ev.question || ev.request;
+          const requestId = req?.requestId;
+          const firstQ = Array.isArray(req?.questions) ? req.questions[0] : null;
+          const qId = firstQ?.id || 'theme_choice';
+          const matchedOpt = Array.isArray(firstQ?.options)
+            ? firstQ.options.find(
+                (o) =>
+                  String(o?.label || '').includes(s8ChoiceCode) ||
+                  String(o?.id || '').includes(s8ChoiceCode),
+              )
+            : null;
+          const chosenVal = matchedOpt?.label || matchedOpt?.id || s8ChoiceCode;
+          return (async () => {
+            await new Promise((r) => setTimeout(r, 350));
+            try {
+              if (!requestId) {
+                throw new Error('Missing requestId in question.asked event');
+              }
+              await ctx.api(
+                `/api/managed/sessions/${encodeURIComponent(ctx.sessionId)}/answer`,
+                {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    requestId,
+                    action: 'answered',
+                    answers: { [qId]: chosenVal },
+                  }),
+                },
+              );
+            } catch (err) {
+              s8State.answerError = err instanceof Error ? err.message : String(err);
+            }
+          })();
+        }
+        return undefined;
+      },
+      verify(_sd, replyText = '') {
+        const choicePath = join(spaceDir, 'out', `${runTag}-s8`, 'choice.txt');
+        const choiceText = existsSync(choicePath) ? readFileSync(choicePath, 'utf8').trim() : '';
+        const fileOk = choiceText.includes(s8ChoiceCode);
+        const ok =
+          !s8State.answerError &&
+          s8State.sawQuestionAsked &&
+          s8State.sawWaitingQuestion &&
+          s8State.sawQuestionAnswered &&
+          fileOk;
+        return {
+          ok,
+          detail: ok
+            ? `paused on waiting_question -> answered ${s8ChoiceCode} -> choice.txt=${choiceText.length}B`
+            : `asked=${s8State.sawQuestionAsked} waiting=${s8State.sawWaitingQuestion} answered=${s8State.sawQuestionAnswered} fileOk=${fileOk} err=${s8State.answerError ?? 'none'}`,
+        };
+      },
+    },
   };
 }
 
@@ -438,6 +672,13 @@ async function runManagedScenario(opts, sc) {
 
   const abortCtrl = new AbortController();
   const timer = setTimeout(() => abortCtrl.abort(), opts.timeoutSec * 1000);
+  const pendingHookTasks = [];
+  const hookErrors = [];
+  const hookCtx = {
+    sessionId,
+    isFinished: () => finished,
+    api: (path, init) => managedApi(opts.hubUrl, opts.sessionToken, path, init),
+  };
 
   const ssePromise = (async () => {
     const res = await fetch(
@@ -471,6 +712,17 @@ async function runManagedScenario(opts, sc) {
           const gap = now - lastEventAt;
           if (gap > maxGapMs) maxGapMs = gap;
           lastEventAt = now;
+
+          if (typeof sc.onManagedEvent === 'function') {
+            const maybePromise = sc.onManagedEvent(ev, hookCtx);
+            if (maybePromise && typeof maybePromise.then === 'function') {
+              pendingHookTasks.push(
+                maybePromise.catch((hookErr) => {
+                  hookErrors.push(hookErr instanceof Error ? hookErr.message : String(hookErr));
+                }),
+              );
+            }
+          }
 
           if (ev.type === 'text.delta' && typeof ev.delta === 'string') {
             replyText += ev.delta;
@@ -521,6 +773,12 @@ async function runManagedScenario(opts, sc) {
       },
     );
     await ssePromise;
+    if (pendingHookTasks.length > 0) {
+      await Promise.allSettled(pendingHookTasks);
+    }
+    if (!turnError && hookErrors.length > 0) {
+      turnError = hookErrors.join('; ');
+    }
     if (!finished && !turnError) {
       turnError = `Timed out after ${opts.timeoutSec}s`;
     }
@@ -553,7 +811,7 @@ async function main() {
 
   if (opts.mode === 'managed') {
     const statusRes = await managedApi(opts.hubUrl, opts.sessionToken, '/api/managed/status');
-    if (!spaceDir) {
+    if (!process.env.HI0_WORKSPACE_DIR?.trim()) {
       const spRes = await managedApi(opts.hubUrl, opts.sessionToken, '/api/space').catch(() => null);
       if (typeof spRes?.spaceDir === 'string' && spRes.spaceDir.trim()) {
         spaceDir = spRes.spaceDir.trim();
@@ -841,7 +1099,7 @@ async function main() {
     if (!opts.keepTmp) {
       rmSync(qaDir, { recursive: true, force: true });
       if (spaceDir) {
-        for (const id of ['s1', 's2', 's3', 's4', 's5']) {
+        for (const id of ['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8']) {
           rmSync(join(spaceDir, 'out', `${runTag}-${id}`), { recursive: true, force: true });
         }
       }

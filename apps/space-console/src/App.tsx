@@ -30,7 +30,7 @@ import { SpaceIdleHome } from './components/SpaceIdleHome';
 import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLiveStreamStrip';
 import { DesktopEdgeSidebar } from './managed-agent/DesktopEdgeSidebar';
 import { DesktopWidgetLayer } from './managed-agent/DesktopWidgetLayer';
-import { SpiritOrbDock } from './managed-agent/SpiritOrbDock';
+import { SpiritOrbDock, type SpiritOrbStage } from './managed-agent/SpiritOrbDock';
 import { useDesktopCustomization } from './managed-agent/useDesktopCustomization';
 import { useManagedAgent } from './managed-agent/useManagedAgent';
 import {
@@ -711,6 +711,14 @@ export function App() {
   const managedAgent = useManagedAgent(!embedMode);
   const desktopCustom = useDesktopCustomization(!embedMode);
   const [edgeSidebarOpen, setEdgeSidebarOpen] = useState(false);
+  const [orbRequestedStage, setOrbRequestedStage] = useState<{
+    stage: SpiritOrbStage;
+    seq: number;
+  } | null>(null);
+  const [islandNeedsYouCount, setIslandNeedsYouCount] = useState<number | null>(null);
+  const requestOrbStage = useCallback((stage: SpiritOrbStage) => {
+    setOrbRequestedStage((prev) => ({ stage, seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
   const connectedAgentCount = mcpClientsSnap.connectedCount + (managedAgent.configured ? 1 : 0);
   const agentStatusLoaded = mcpClientsLoaded && managedAgent.loaded;
 
@@ -2396,21 +2404,46 @@ export function App() {
     return null;
   }, [managedAgent.stageStreaming?.tools]);
 
+  const managedHeartbeat = managedAgent.stageHeartbeat;
   const managedStatusSummary = useMemo(() => {
     if (!managedIsRunning) return null;
     if (managedRunningTool) {
-      return `${managedRunningTool.toolName}${managedLiveTail[0] ? ` · ${managedLiveTail[0]}` : ''}`;
+      const hbDetail =
+        managedHeartbeat?.phase === 'executing_tool' && managedHeartbeat.detail
+          ? managedHeartbeat.detail
+          : null;
+      const tail = managedLiveTail[0] || hbDetail;
+      return `${managedRunningTool.toolName}${tail ? ` · ${tail}` : ''}`;
+    }
+    if (managedHeartbeat) {
+      if (managedHeartbeat.activeToolName) {
+        return `${managedHeartbeat.activeToolName}${managedHeartbeat.detail ? ` · ${managedHeartbeat.detail}` : ''}`;
+      }
+      if (managedHeartbeat.detail) {
+        return managedHeartbeat.detail;
+      }
     }
     const thought = managedAgent.stageStreaming?.thought?.replace(/\s+/g, ' ').trim();
     if (thought) return thought.slice(-64);
     return t('managed.stage.thinking');
-  }, [managedAgent.stageStreaming?.thought, managedIsRunning, managedLiveTail, managedRunningTool, t]);
+  }, [
+    managedAgent.stageStreaming?.thought,
+    managedHeartbeat,
+    managedIsRunning,
+    managedLiveTail,
+    managedRunningTool,
+    t,
+  ]);
 
-  const managedPendingQuestion = managedAgent.stageSession?.pendingQuestion ?? null;
-  const stageNeedsYouCount =
+  const managedPendingQuestion =
+    managedAgent.stageSession?.pendingQuestion ??
+    managedAgent.sessions.find((s) => s.pendingQuestion)?.pendingQuestion ??
+    null;
+  const fallbackNeedsYouCount =
     (managedPendingQuestion ? 1 : 0) +
     (controlState === 'AWAITING_HUMAN' ? 1 : 0) +
     (blockedNotice && controlState === 'HUMAN_TAKEOVER' ? 1 : 0);
+  const stageNeedsYouCount = islandNeedsYouCount ?? fallbackNeedsYouCount;
 
   // On a brand-new desktop with zero connected agents, gently bloom the Dynamic Island
   // Connect view once after onboarding dissolves so the user immediately sees how to connect.
@@ -2750,8 +2783,14 @@ export function App() {
             onStopManaged={() => void managedAgent.cancel()}
             pendingQuestion={managedPendingQuestion}
             onAnswerQuestion={(requestId, answers, action) =>
-              managedAgent.answerQuestion(requestId, answers, action)
+              managedAgent.answerQuestion(
+                requestId,
+                answers,
+                action,
+                managedPendingQuestion?.sessionId,
+              )
             }
+            onNeedsYouCountChange={setIslandNeedsYouCount}
             takeoverReason={takeoverReason}
             blockedNotice={blockedNotice}
             onDismissBlocked={() => setBlockedNotice(null)}
@@ -2801,6 +2840,7 @@ export function App() {
           setActivityDrawerOpen(false);
           setLauncherOpen(false);
           managedAgent.reopenStageSession(sessionId);
+          requestOrbStage('panel');
         }}
         onLaunchBrowser={() => void launchApp('chromium')}
         onLaunchTerminal={() => void launchApp('foot')}
@@ -2860,8 +2900,14 @@ export function App() {
         onSelectSession={(sessionId) => {
           void managedAgent.selectSession(sessionId, true);
         }}
+        onOpenSessionPanel={() => {
+          requestOrbStage('panel');
+        }}
+        onRenameSession={(sessionId, title) => managedAgent.renameSession(sessionId, title)}
+        onDeleteSession={(sessionId) => managedAgent.deleteSession(sessionId)}
         onCreateNewSession={() => {
           void managedAgent.createNewSession();
+          requestOrbStage('panel');
         }}
         onOpenAgentSettings={() => openSettingsAt('agent')}
         onOpenSystemSettings={() => setSettingsOpen(true)}
@@ -2874,6 +2920,10 @@ export function App() {
         orbStyle={desktopCustom.orbStyle}
         session={managedAgent.stageSession}
         streaming={managedAgent.stageStreaming}
+        heartbeat={managedAgent.stageHeartbeat}
+        sidecarStream={managedAgent.stageSidecar}
+        requestedStage={orbRequestedStage}
+        onDismissSidecar={(queryId) => managedAgent.dismissSidecar(queryId)}
         lastError={managedAgent.lastError}
         liveActivityTail={managedLiveTail}
         pendingDecisionsCount={stageNeedsYouCount}

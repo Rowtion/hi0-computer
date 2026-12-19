@@ -1652,3 +1652,141 @@ test('v0.4 Spirit Orb 8-state machine, shadow-spirit silhouette, Edge-Rail exclu
   assert.match(needsYouIslandHtml, /#9f86d081/);
   assert.match(needsYouIslandHtml, /data-action="approve-connector"/);
 });
+
+test('Duplex sidecar ask + turn.heartbeat SSE reducer & store preserve active worker turn without interruption', async () => {
+  const { setMcpViewerTokenForTest } = await import('../src/lib/hub-auth.js');
+  const {
+    applyManagedEventToSnapshot,
+    askManagedSession,
+    dismissManagedSidecar,
+    getManagedAgentSnapshot,
+    resetManagedAgentStoreForTest,
+    sendManagedPrompt,
+  } = await import('../src/managed-agent/useManagedAgent.js');
+
+  setMcpViewerTokenForTest('tok_duplex_test');
+  resetManagedAgentStoreForTest();
+
+  let snap = getManagedAgentSnapshot();
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 1,
+    sessionId: 'sess_dup_1',
+    timestamp: 1000,
+    type: 'turn.started',
+    turnId: 'turn_1',
+    prompt: 'Run multi-phase task',
+  });
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 2,
+    sessionId: 'sess_dup_1',
+    timestamp: 3500,
+    type: 'turn.heartbeat',
+    turnId: 'turn_1',
+    phase: 'executing_tool',
+    elapsedMs: 2500,
+    activeToolName: 'hi0_execute',
+    detail: 'PHASE_ALPHA_4921 · 128 B',
+  });
+  assert.equal(snap.heartbeatsBySession.sess_dup_1?.activeToolName, 'hi0_execute');
+  assert.equal(snap.heartbeatsBySession.sess_dup_1?.detail, 'PHASE_ALPHA_4921 · 128 B');
+
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 3,
+    sessionId: 'sess_dup_1',
+    timestamp: 3600,
+    type: 'sidecar.started',
+    queryId: 'q_1',
+    question: 'Which phase is running?',
+  });
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 4,
+    sessionId: 'sess_dup_1',
+    timestamp: 3700,
+    type: 'sidecar.delta',
+    queryId: 'q_1',
+    delta: 'Currently executing ',
+  });
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 5,
+    sessionId: 'sess_dup_1',
+    timestamp: 3800,
+    type: 'sidecar.completed',
+    queryId: 'q_1',
+    question: 'Which phase is running?',
+    answer: 'Currently executing PHASE_ALPHA_4921.',
+    durationMs: 200,
+  });
+
+  assert.equal(snap.sessions[0]?.status, 'running');
+  assert.equal(snap.sidecarBySession.sess_dup_1?.length, 1);
+  assert.equal(snap.sidecarBySession.sess_dup_1?.[0]?.status, 'completed');
+  assert.match(snap.sidecarBySession.sess_dup_1?.[0]?.answer ?? '', /PHASE_ALPHA_4921/);
+
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 6,
+    sessionId: 'sess_dup_1',
+    timestamp: 6000,
+    type: 'turn.completed',
+    text: 'All phases done.',
+  });
+  assert.equal(snap.heartbeatsBySession.sess_dup_1, undefined);
+  assert.equal(snap.sessions[0]?.status, 'idle');
+
+  // Verify live store `sendManagedPrompt(..., 'ask')` -> `POST /api/managed/sessions/:id/ask`
+  const askCalls: string[] = [];
+  const mockAskFetch: typeof fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    askCalls.push(url);
+    if (url === '/api/managed/sessions') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          session: {
+            id: 'sess_live_ask',
+            agentId: 'default-operator',
+            title: 'Live Duplex',
+            status: 'running',
+            provider: 'anthropic',
+            model: 'claude-sonnet-5-5',
+            createdAt: 100,
+            updatedAt: 100,
+            messages: [],
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url === '/api/managed/sessions/sess_live_ask/ask') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          queryId: 'q_live_9',
+          question: 'What marker?',
+          answer: 'Marker PHASE_ALPHA_4921 is active.',
+          durationMs: 145,
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  await sendManagedPrompt('What marker?', 'ask', { fetchImpl: mockAskFetch });
+  const afterAsk = getManagedAgentSnapshot();
+  assert.ok(askCalls.includes('/api/managed/sessions/sess_live_ask/ask'));
+  assert.equal(afterAsk.sidecarBySession.sess_live_ask?.length, 1);
+  assert.equal(afterAsk.sidecarBySession.sess_live_ask?.[0]?.queryId, 'q_live_9');
+  assert.match(afterAsk.sidecarBySession.sess_live_ask?.[0]?.answer ?? '', /PHASE_ALPHA_4921/);
+
+  const directAsk = await askManagedSession('Second sidecar check?', {
+    sessionId: 'sess_live_ask',
+    fetchImpl: mockAskFetch,
+  });
+  assert.equal(directAsk?.status, 'completed');
+
+  dismissManagedSidecar('q_live_9', 'sess_live_ask');
+  assert.equal(getManagedAgentSnapshot().sidecarBySession.sess_live_ask?.length, 0);
+
+  resetManagedAgentStoreForTest();
+  setMcpViewerTokenForTest(null);
+});

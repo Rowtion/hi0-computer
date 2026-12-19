@@ -172,7 +172,9 @@ export interface ManagedMessage {
   role: 'user' | 'assistant' | 'system';
   text: string;
   thought?: string;
-  mode?: 'prompt' | 'steer' | 'followup';
+  mode?: 'prompt' | 'steer' | 'followup' | 'ask';
+  sidecar?: boolean;
+  queryId?: string;
   toolTraces?: ManagedToolTrace[];
   createdAt: number;
   stopReason?: string;

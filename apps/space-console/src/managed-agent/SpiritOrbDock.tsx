@@ -457,6 +457,19 @@ export function SpiritOrbDock({
     [session],
   );
 
+  const panelSidecarEntries = useMemo<readonly ManagedSidecarStreamEntry[]>(() => {
+    if (sidecarEntries.length === 0) return [];
+    return sidecarEntries.filter(
+      (sc) =>
+        !messages.some(
+          (m) =>
+            m.queryId === sc.queryId ||
+            m.id === `mmsg_ask_a_${sc.queryId}` ||
+            m.id === `mmsg_ask_u_${sc.queryId}`,
+        ),
+    );
+  }, [messages, sidecarEntries]);
+
   const latestAssistantMsg = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       if (messages[i]?.role === 'assistant') return messages[i];
@@ -1102,7 +1115,7 @@ export function SpiritOrbDock({
               </header>
 
               <div ref={bodyScrollRef} className="hi0-spirit-panel__body">
-                {messages.length === 0 && !isRunning && sidecarEntries.length === 0 ? (
+                {messages.length === 0 && !isRunning && panelSidecarEntries.length === 0 ? (
                   <div className="hi0-spirit-panel__empty">
                     <p>{t('managed.orb.emptyHint')}</p>
                   </div>
@@ -1172,7 +1185,7 @@ export function SpiritOrbDock({
                   </article>
                 ) : null}
 
-                {sidecarEntries.map((sc) => (
+                {panelSidecarEntries.map((sc) => (
                   <article
                     key={sc.queryId}
                     className="hi0-spirit-sidecar hi0-spirit-sidecar--inline"

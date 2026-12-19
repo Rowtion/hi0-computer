@@ -98,6 +98,7 @@ export interface AgentActivityDrawerProps {
     id: string,
     decision: 'approve' | 'deny',
   ) => Promise<unknown> | void;
+  onNeedsYouCountChange?: (count: number) => void;
   blockedNotice: BlockedAgentNotice | null;
   blockedEgressDomain?: string | null;
   onQuickAllowDomain?: (domain: string) => Promise<void> | void;
@@ -222,6 +223,7 @@ export function AgentActivityDrawer({
   takeoverReason = null,
   pendingApprovals,
   onDecideApproval,
+  onNeedsYouCountChange,
   blockedNotice,
   blockedEgressDomain,
   onQuickAllowDomain,
@@ -387,7 +389,7 @@ export function AgentActivityDrawer({
       if (endpointUnsupported) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       try {
-        const res = await hubFetch('/api/connectors/approvals');
+        const res = await hubFetch('/api/connectors/approvals?status=pending');
         if (cancelled) return;
         if (res.status === 404) {
           endpointUnsupported = true;
@@ -396,13 +398,17 @@ export function AgentActivityDrawer({
         if (!res.ok) return;
         const data = (await res.json()) as {
           ok?: boolean;
-          approvals?: NeedsYouApprovalItem[];
-          pending?: NeedsYouApprovalItem[];
-          items?: NeedsYouApprovalItem[];
+          approvals?: Array<NeedsYouApprovalItem & { status?: string }>;
+          pending?: Array<NeedsYouApprovalItem & { status?: string }>;
+          items?: Array<NeedsYouApprovalItem & { status?: string }>;
         };
         if (cancelled || data?.ok === false) return;
         const list = data.approvals ?? data.pending ?? data.items ?? [];
-        setPolledApprovals(Array.isArray(list) ? list : []);
+        setPolledApprovals(
+          Array.isArray(list)
+            ? list.filter((item) => !item.status || item.status === 'pending')
+            : [],
+        );
       } catch {
         // Ignore offline/transient fetch errors
       }
@@ -454,6 +460,10 @@ export function AgentActivityDrawer({
     blockedEgressDomain: activeBlockedDomain,
     pendingApprovals: activeApprovals,
   });
+
+  useEffect(() => {
+    onNeedsYouCountChange?.(needsYouCount);
+  }, [needsYouCount, onNeedsYouCountChange]);
 
   const decisionSig = `${pendingQuestion?.requestId ?? ''}|${isAwaitingHuman ? '1' : '0'}|${activeBlockedNotice ? '1' : '0'}|${activeBlockedDomain ?? ''}|${activeApprovals.map((a) => a.id).join(',')}`;
   const [collapsedDecisionSig, setCollapsedDecisionSig] = useState<string | null>(null);
