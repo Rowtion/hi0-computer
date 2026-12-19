@@ -302,14 +302,60 @@ private struct ShellWakeCommand: Decodable {
     let sessionKey: String?
 }
 
+private final class FullBleedWindow: NSWindow {
+    var isTransitioningOrInFullScreen = false
+
+    override var contentLayoutRect: NSRect {
+        if isTransitioningOrInFullScreen || styleMask.contains(.fullScreen) {
+            return NSRect(origin: .zero, size: frame.size)
+        }
+        return super.contentLayoutRect
+    }
+}
+
+private final class FullBleedWebView: WKWebView {
+    override var safeAreaInsets: NSEdgeInsets {
+        NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+    }
+
+    override var safeAreaRect: NSRect {
+        bounds
+    }
+}
+
+private final class FullBleedContainerView: NSView {
+    weak var hostedWebView: WKWebView?
+
+    override var safeAreaInsets: NSEdgeInsets {
+        NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+    }
+
+    override var safeAreaRect: NSRect {
+        bounds
+    }
+
+    override func layout() {
+        super.layout()
+        if let webView = hostedWebView, webView.frame != bounds {
+            webView.frame = bounds
+        }
+    }
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        super.resizeSubviews(withOldSize: oldSize)
+        hostedWebView?.frame = bounds
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     private let singleInstanceLock: SingleInstanceLock
     private let logger = RotatingFileLogger()
     private var activateObserver: NSObjectProtocol?
     private var isShowingQuitAlert = false
-    private var window: NSWindow!
+    private var window: FullBleedWindow!
+    private var containerView: FullBleedContainerView!
     private var unifiedToolbar: NSToolbar?
-    private var webView: WKWebView!
+    private var webView: FullBleedWebView!
     private var hubProcess: Process?
     private var hubStdinPipe: Pipe?
     private var hubStdoutPipe: Pipe?
@@ -508,8 +554,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
           };
           var markShell = function() {
-            if (document.documentElement) {
-              document.documentElement.dataset.hi0Shell = 'macos';
+            var root = document.documentElement;
+            if (root) {
+              root.dataset.hi0Shell = 'macos';
+              if (!root.dataset.hi0Fullscreen) {
+                root.dataset.hi0Fullscreen = 'false';
+                root.style.setProperty('--hi0-macos-titlebar-inset', '28px');
+              }
             }
           };
           markShell();
@@ -533,25 +584,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         )
         config.userContentController = userContent
 
-        webView = WKWebView(frame: .zero, configuration: config)
+        let shellBgColor = NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(srgbRed: 5.0 / 255.0, green: 7.0 / 255.0, blue: 10.0 / 255.0, alpha: 1.0)
+                : NSColor(srgbRed: 249.0 / 255.0, green: 249.0 / 255.0, blue: 250.0 / 255.0, alpha: 1.0)
+        }
+
+        let initialRect = NSRect(x: 0, y: 0, width: 1360, height: 880)
+        webView = FullBleedWebView(frame: initialRect, configuration: config)
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = false
+        webView.autoresizingMask = [.width, .height]
+        webView.wantsLayer = true
         webView.setValue(false, forKey: "drawsBackground")
+        webView.underPageBackgroundColor = shellBgColor
 
-        window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1360, height: 880),
+        containerView = FullBleedContainerView(frame: initialRect)
+        containerView.wantsLayer = true
+        containerView.autoresizingMask = [.width, .height]
+        containerView.hostedWebView = webView
+        containerView.addSubview(webView)
+
+        window = FullBleedWindow(
+            contentRect: initialRect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         window.delegate = self
         window.isReleasedWhenClosed = false
-        window.backgroundColor = NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                ? NSColor(srgbRed: 5.0 / 255.0, green: 7.0 / 255.0, blue: 10.0 / 255.0, alpha: 1.0)
-                : NSColor(srgbRed: 249.0 / 255.0, green: 249.0 / 255.0, blue: 250.0 / 255.0, alpha: 1.0)
-        }
+        window.backgroundColor = shellBgColor
         window.title = "Hi0 Computer"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
@@ -562,7 +625,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.toolbarStyle = .unified
         window.minSize = NSSize(width: 960, height: 640)
         window.center()
-        window.contentView = webView
+        window.contentView = containerView
 
         if showWindowOnLaunch {
             showMainWindow()
@@ -584,24 +647,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return false
     }
 
+    private func syncFullScreenStateToDOM(_ isFullScreen: Bool) {
+        let fsLiteral = isFullScreen ? "true" : "false"
+        let insetLiteral = isFullScreen ? "0px" : "28px"
+        let js = """
+        (function() {
+          var r = document.documentElement;
+          if (!r) return;
+          r.dataset.hi0Fullscreen = '\(fsLiteral)';
+          r.style.setProperty('--hi0-macos-titlebar-inset', '\(insetLiteral)');
+        })();
+        """
+        webView?.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    private func enforceFullBleedChrome(fullScreen: Bool) {
+        window.isTransitioningOrInFullScreen = fullScreen
+        if !window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.insert(.fullSizeContentView)
+        }
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        if let container = containerView {
+            let targetSize = window.contentView?.superview?.bounds.size ?? window.frame.size
+            if fullScreen && container.frame.size != targetSize {
+                container.frame = NSRect(origin: .zero, size: targetSize)
+            }
+            webView.frame = container.bounds
+            container.needsLayout = true
+            webView.needsLayout = true
+        }
+        syncFullScreenStateToDOM(fullScreen)
+    }
+
     func window(
         _ window: NSWindow,
         willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions
     ) -> NSApplication.PresentationOptions {
-        [.fullScreen, .autoHideMenuBar, .autoHideToolbar]
+        // Detach the empty unified NSToolbar BEFORE AppKit constructs NSToolbarFullScreenWindow so
+        // native macOS fullscreen never allocates a reserved 38–52pt white toolbar/titlebar strip.
+        self.window.isTransitioningOrInFullScreen = true
+        if self.window.toolbar != nil {
+            self.window.toolbar?.isVisible = false
+            self.window.toolbar = nil
+        }
+        enforceFullBleedChrome(fullScreen: true)
+        return [.fullScreen, .autoHideMenuBar]
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {
-        window.toolbar?.isVisible = false
-        window.toolbar = nil
+        if window.toolbar != nil {
+            window.toolbar?.isVisible = false
+            window.toolbar = nil
+        }
+        enforceFullBleedChrome(fullScreen: true)
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        enforceFullBleedChrome(fullScreen: true)
+    }
+
+    func windowWillExitFullScreen(_ notification: Notification) {
+        window.isTransitioningOrInFullScreen = false
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
+        window.isTransitioningOrInFullScreen = false
         if window.toolbar == nil, let toolbar = unifiedToolbar {
             window.toolbar = toolbar
             window.toolbarStyle = .unified
         }
         window.toolbar?.isVisible = true
+        enforceFullBleedChrome(fullScreen: false)
+    }
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        self.window.isTransitioningOrInFullScreen = false
+        if self.window.toolbar == nil, let toolbar = unifiedToolbar {
+            self.window.toolbar = toolbar
+            self.window.toolbarStyle = .unified
+        }
+        self.window.toolbar?.isVisible = true
+        enforceFullBleedChrome(fullScreen: false)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -940,6 +1068,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         logShell("didFinish url=\(redactedURLForLog(webView.url))")
+        syncFullScreenStateToDOM(window.isTransitioningOrInFullScreen || window.styleMask.contains(.fullScreen))
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {

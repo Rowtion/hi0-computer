@@ -81,6 +81,12 @@
   pointer-events: auto;
 }
 
+:root[data-hi0-fullscreen='true'] .hi0-os-ob__drag-strip {
+  display: none;
+  height: 0;
+  pointer-events: none;
+}
+
 :root[data-hi0-shell='windows'] .hi0-os-ob__drag-strip {
   right: 138px;
   pointer-events: auto;

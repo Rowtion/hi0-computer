@@ -28,79 +28,246 @@ import type {
   ManagedInputMode,
   ManagedSessionDetail,
   ManagedSessionSummary,
+  ManagedSidecarStreamEntry,
   ManagedStreamingTurnState,
   ManagedToolTrace,
+  ManagedTurnHeartbeat,
 } from './types';
 import type { ManagedPromptImageAttachment } from './useManagedAgent';
-import { ZeroSpiritOrb } from './ZeroSpiritOrb';
+import { resolveZeroOrbState, ZeroSpiritOrb, type ZeroOrbState } from './ZeroSpiritOrb';
 
 export type SpiritOrbStage = 'orb' | 'capsule' | 'panel';
 
-export type SpiritOrbAnchor =
-  | 'bottom-center'
-  | 'bottom-left'
-  | 'bottom-right'
-  | 'top-left'
-  | 'top-right';
+export type SpiritOrbEdge = 'left' | 'right' | 'top' | 'bottom';
 
-const ANCHOR_STORAGE_KEY = 'hi0.spiritOrb.anchor';
+export interface SpiritOrbRailPosition {
+  edge: SpiritOrbEdge;
+  /** Normalized [0..1] coordinate along the rail (x/vw for top/bottom, y/vh for left/right). */
+  ratio: number;
+}
+
+export interface ViewportSize {
+  width: number;
+  height: number;
+}
+
+export const DEFAULT_ORB_RAIL: SpiritOrbRailPosition = {
+  edge: 'bottom',
+  ratio: 0.5,
+};
+
+export const ORB_DIAMETER_PX = 62;
+export const ORB_RADIUS_PX = ORB_DIAMETER_PX / 2;
+export const ORB_EDGE_MARGIN_PX = 18;
+/** Minimum vertical clearance from top of screen so maximized window `— □ ×` controls & browser tabs are NEVER covered. */
+export const ORB_TOP_CLEARANCE_PX = 60;
+export const ORB_CORNER_INSET_PX = 56;
+export const ORB_TOP_RIGHT_CONTROLS_INSET_PX = 168;
+export const ORB_TOP_LEFT_TRIGGER_INSET_PX = 76;
+/** Top-center Dynamic Island exclusion half-width (`|x - vw/2| >= 220px` on top rail). */
+export const ORB_TOP_ISLAND_EXCLUSION_HALF_PX = 220;
+
+const RAIL_STORAGE_KEY = 'hi0.spiritOrb.rail';
+const LEGACY_ANCHOR_STORAGE_KEY = 'hi0.spiritOrb.anchor';
 
 const MORPH_SPRING = {
   type: 'spring' as const,
-  stiffness: 250,
-  damping: 27,
+  stiffness: 260,
+  damping: 28,
   mass: 0.85,
 };
 
-function readPersistedAnchor(): SpiritOrbAnchor {
-  try {
-    if (typeof localStorage === 'undefined') return 'bottom-center';
-    const raw = localStorage.getItem(ANCHOR_STORAGE_KEY);
-    if (
-      raw === 'bottom-center' ||
-      raw === 'bottom-left' ||
-      raw === 'bottom-right' ||
-      raw === 'top-left' ||
-      raw === 'top-right'
-    ) {
-      return raw;
+function clampNum(val: number, min: number, max: number): number {
+  if (max < min) return (min + max) / 2;
+  return Math.max(min, Math.min(max, val));
+}
+
+function getViewportSize(): ViewportSize {
+  if (typeof window === 'undefined') {
+    return { width: 1440, height: 900 };
+  }
+  return {
+    width: Math.max(360, window.innerWidth || 1440),
+    height: Math.max(320, window.innerHeight || 900),
+  };
+}
+
+export function resolveSafeRailPoint(
+  rail: SpiritOrbRailPosition,
+  viewport: ViewportSize,
+): {
+  x: number;
+  y: number;
+  safeRatio: number;
+  panelSide: 'left' | 'right';
+  tooltipPlacement: 'top' | 'bottom' | 'left' | 'right';
+} {
+  const vw = Math.max(360, viewport.width);
+  const vh = Math.max(320, viewport.height);
+  const rawRatio = Number.isFinite(rail.ratio) ? clampNum(rail.ratio, 0, 1) : 0.5;
+
+  if (rail.edge === 'left') {
+    const x = ORB_EDGE_MARGIN_PX + ORB_RADIUS_PX;
+    const minY = ORB_TOP_CLEARANCE_PX + ORB_RADIUS_PX;
+    const maxY = Math.max(minY, vh - ORB_CORNER_INSET_PX - ORB_RADIUS_PX);
+    const y = clampNum(rawRatio * vh, minY, maxY);
+    return {
+      x,
+      y,
+      safeRatio: clampNum(y / vh, 0, 1),
+      panelSide: 'left',
+      tooltipPlacement: 'right',
+    };
+  }
+
+  if (rail.edge === 'right') {
+    const x = vw - ORB_EDGE_MARGIN_PX - ORB_RADIUS_PX;
+    const minY = ORB_TOP_CLEARANCE_PX + ORB_RADIUS_PX;
+    const maxY = Math.max(minY, vh - ORB_CORNER_INSET_PX - ORB_RADIUS_PX);
+    const y = clampNum(rawRatio * vh, minY, maxY);
+    return {
+      x,
+      y,
+      safeRatio: clampNum(y / vh, 0, 1),
+      panelSide: 'right',
+      tooltipPlacement: 'left',
+    };
+  }
+
+  if (rail.edge === 'top') {
+    const y = ORB_TOP_CLEARANCE_PX + ORB_RADIUS_PX;
+    const minX = Math.max(ORB_CORNER_INSET_PX, ORB_TOP_LEFT_TRIGGER_INSET_PX) + ORB_RADIUS_PX;
+    const maxX = Math.max(
+      minX,
+      vw - Math.max(ORB_CORNER_INSET_PX, ORB_TOP_RIGHT_CONTROLS_INSET_PX) - ORB_RADIUS_PX,
+    );
+    let x = clampNum(rawRatio * vw, minX, maxX);
+    const centerX = vw / 2;
+
+    if (Math.abs(x - centerX) < ORB_TOP_ISLAND_EXCLUSION_HALF_PX) {
+      const leftCandidate = centerX - ORB_TOP_ISLAND_EXCLUSION_HALF_PX;
+      const rightCandidate = centerX + ORB_TOP_ISLAND_EXCLUSION_HALF_PX;
+      const leftValid = leftCandidate >= minX;
+      const rightValid = rightCandidate <= maxX;
+
+      if (leftValid && rightValid) {
+        x = rawRatio * vw <= centerX ? leftCandidate : rightCandidate;
+      } else if (leftValid) {
+        x = leftCandidate;
+      } else if (rightValid) {
+        x = rightCandidate;
+      }
     }
+
+    return {
+      x,
+      y,
+      safeRatio: clampNum(x / vw, 0, 1),
+      panelSide: x < vw / 2 ? 'left' : 'right',
+      tooltipPlacement: 'bottom',
+    };
+  }
+
+  // Default: 'bottom' rail
+  const y = vh - ORB_EDGE_MARGIN_PX - ORB_RADIUS_PX;
+  const minX = ORB_CORNER_INSET_PX + ORB_RADIUS_PX;
+  const maxX = Math.max(minX, vw - ORB_CORNER_INSET_PX - ORB_RADIUS_PX);
+  const x = clampNum(rawRatio * vw, minX, maxX);
+  return {
+    x,
+    y,
+    safeRatio: clampNum(x / vw, 0, 1),
+    panelSide: x < vw * 0.42 ? 'left' : 'right',
+    tooltipPlacement: 'top',
+  };
+}
+
+export function snapPointToSafeEdgeRail(
+  clientX: number,
+  clientY: number,
+  viewport: ViewportSize,
+): SpiritOrbRailPosition {
+  const vw = Math.max(360, viewport.width);
+  const vh = Math.max(320, viewport.height);
+  const ratioX = clampNum(clientX / vw, 0, 1);
+  const ratioY = clampNum(clientY / vh, 0, 1);
+
+  const candidates: SpiritOrbRailPosition[] = [
+    { edge: 'bottom', ratio: ratioX },
+    { edge: 'left', ratio: ratioY },
+    { edge: 'right', ratio: ratioY },
+    { edge: 'top', ratio: ratioX },
+  ];
+
+  let best: SpiritOrbRailPosition = DEFAULT_ORB_RAIL;
+  let bestDist = Infinity;
+
+  for (const cand of candidates) {
+    const pt = resolveSafeRailPoint(cand, viewport);
+    const dist = Math.hypot(clientX - pt.x, clientY - pt.y);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = { edge: cand.edge, ratio: Number(pt.safeRatio.toFixed(4)) };
+    }
+  }
+
+  return best;
+}
+
+export function inferRunningInputMode(text: string): 'ask' | 'steer' {
+  const clean = text.trim();
+  if (!clean) return 'ask';
+  if (
+    /[?？]$/.test(clean) ||
+    /^(?:what|how|where|why|which|who|status|progress|is\s+it|are\s+you|did\s+it|can\s+you\s+tell|做到哪|什么情况|进度|现在在|多少|为什么|怎么|完成了吗|还在)/i.test(
+      clean,
+    )
+  ) {
+    return 'ask';
+  }
+  return 'ask';
+}
+
+function readPersistedRail(): SpiritOrbRailPosition {
+  try {
+    if (typeof localStorage === 'undefined') return { ...DEFAULT_ORB_RAIL };
+    const raw = localStorage.getItem(RAIL_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SpiritOrbRailPosition> | null;
+      if (
+        parsed &&
+        (parsed.edge === 'left' ||
+          parsed.edge === 'right' ||
+          parsed.edge === 'top' ||
+          parsed.edge === 'bottom') &&
+        typeof parsed.ratio === 'number' &&
+        Number.isFinite(parsed.ratio)
+      ) {
+        return {
+          edge: parsed.edge,
+          ratio: clampNum(parsed.ratio, 0, 1),
+        };
+      }
+    }
+    const legacy = localStorage.getItem(LEGACY_ANCHOR_STORAGE_KEY);
+    if (legacy === 'bottom-left') return { edge: 'bottom', ratio: 0.08 };
+    if (legacy === 'bottom-right') return { edge: 'bottom', ratio: 0.92 };
+    if (legacy === 'top-left') return { edge: 'left', ratio: 0.14 };
+    if (legacy === 'top-right') return { edge: 'right', ratio: 0.14 };
   } catch {
     // Ignore storage errors
   }
-  return 'bottom-center';
+  return { ...DEFAULT_ORB_RAIL };
 }
 
-function writePersistedAnchor(anchor: SpiritOrbAnchor): void {
+function writePersistedRail(rail: SpiritOrbRailPosition): void {
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(ANCHOR_STORAGE_KEY, anchor);
+      localStorage.setItem(RAIL_STORAGE_KEY, JSON.stringify(rail));
     }
   } catch {
     // Ignore storage errors
   }
-}
-
-function computeNearestAnchor(clientX: number, clientY: number): SpiritOrbAnchor {
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-  const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
-  const candidates: Array<{ anchor: SpiritOrbAnchor; x: number; y: number }> = [
-    { anchor: 'bottom-center', x: vw * 0.5, y: vh - 48 },
-    { anchor: 'bottom-left', x: 56, y: vh - 48 },
-    { anchor: 'bottom-right', x: vw - 56, y: vh - 48 },
-    { anchor: 'top-left', x: 56, y: 56 },
-    { anchor: 'top-right', x: vw - 56, y: 56 },
-  ];
-  let best: SpiritOrbAnchor = 'bottom-center';
-  let bestDist = Infinity;
-  for (const c of candidates) {
-    const d = Math.hypot(clientX - c.x, clientY - c.y);
-    if (d < bestDist) {
-      bestDist = d;
-      best = c.anchor;
-    }
-  }
-  return best;
 }
 
 export interface SpiritOrbDockProps {
@@ -111,6 +278,13 @@ export interface SpiritOrbDockProps {
   streaming: ManagedStreamingTurnState | null;
   lastError: string | null;
   liveActivityTail?: readonly string[];
+  heartbeat?: ManagedTurnHeartbeat | null;
+  sidecarStream?: ManagedSidecarStreamEntry | readonly ManagedSidecarStreamEntry[] | null;
+  pendingDecisionsCount?: number;
+  initialStage?: SpiritOrbStage;
+  requestedStage?: { stage: SpiritOrbStage; seq: number } | null;
+  onStageChange?: (stage: SpiritOrbStage) => void;
+  onDismissSidecar?: (queryId?: string) => void;
   onSendPrompt: (
     text: string,
     mode?: ManagedInputMode,
@@ -139,6 +313,13 @@ export function SpiritOrbDock({
   streaming,
   lastError,
   liveActivityTail,
+  heartbeat,
+  sidecarStream,
+  pendingDecisionsCount = 0,
+  initialStage = 'orb',
+  requestedStage,
+  onStageChange,
+  onDismissSidecar,
   onSendPrompt,
   onCancel,
   onAnswerQuestion,
@@ -149,10 +330,27 @@ export function SpiritOrbDock({
   const { t } = useI18n();
   const reducedMotion = useReducedMotion();
 
-  const [stage, setStage] = useState<SpiritOrbStage>('orb');
-  const [anchor, setAnchor] = useState<SpiritOrbAnchor>(() => readPersistedAnchor());
+  const [stage, setStageState] = useState<SpiritOrbStage>(initialStage);
+  const setStage = useCallback(
+    (next: SpiritOrbStage | ((prev: SpiritOrbStage) => SpiritOrbStage)) => {
+      setStageState((prev) => {
+        const resolved = typeof next === 'function' ? next(prev) : next;
+        if (resolved !== prev) {
+          onStageChange?.(resolved);
+        }
+        return resolved;
+      });
+    },
+    [onStageChange],
+  );
+
+  const [rail, setRail] = useState<SpiritOrbRailPosition>(() => readPersistedRail());
+  const [viewport, setViewport] = useState<ViewportSize>(() => getViewportSize());
   const [orbHovered, setOrbHovered] = useState(false);
+  const [composerFocused, setComposerFocused] = useState(false);
   const [draft, setDraft] = useState('');
+  const [runningMode, setRunningMode] = useState<'ask' | 'steer'>('ask');
+  const [dismissedSidecarId, setDismissedSidecarId] = useState<string | null>(null);
   const [pendingImages, setPendingImages] = useState<
     Array<ManagedPromptImageAttachment & { previewUrl: string; name: string }>
   >([]);
@@ -167,9 +365,25 @@ export function SpiritOrbDock({
     pointerId: number;
     startX: number;
     startY: number;
+    originCenterX: number;
+    originCenterY: number;
     moved: boolean;
   } | null>(null);
   const lastAutoOpenedTurnKeyRef = useRef<string | null>(null);
+  const lastRequestedSeqRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => setViewport(getViewportSize());
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
+    if (!requestedStage || requestedStage.seq === lastRequestedSeqRef.current) return;
+    lastRequestedSeqRef.current = requestedStage.seq;
+    setStage(requestedStage.stage);
+  }, [requestedStage, setStage]);
 
   const resolvedOrbStyle = useMemo(
     () => normalizeClientOrbStyle(orbStyle ?? DEFAULT_ORB_STYLE),
@@ -189,15 +403,57 @@ export function SpiritOrbDock({
     [activeTools],
   );
 
-  const orbVisualState: 'idle' | 'thinking' | 'acting' | 'error' = useMemo(() => {
-    if (session?.status === 'error' || Boolean(lastError && !isRunning)) return 'error';
-    if (!isRunning) return 'idle';
-    if (runningTool) return 'acting';
-    return 'thinking';
-  }, [isRunning, lastError, runningTool, session?.status]);
+  const sidecarEntries = useMemo<readonly ManagedSidecarStreamEntry[]>(() => {
+    if (!sidecarStream) return [];
+    const list = Array.isArray(sidecarStream) ? sidecarStream : [sidecarStream];
+    return list.filter(
+      (entry): entry is ManagedSidecarStreamEntry =>
+        Boolean(entry && (!entry.sessionId || !session?.id || entry.sessionId === session.id)),
+    );
+  }, [session?.id, sidecarStream]);
+
+  const latestSidecar =
+    sidecarEntries.length > 0 ? sidecarEntries[sidecarEntries.length - 1] : null;
+
+  const isComposing =
+    (stage === 'capsule' || stage === 'panel') &&
+    (draft.trim().length > 0 || pendingImages.length > 0 || composerFocused);
+
+  const needsYouActive =
+    Boolean(pendingQuestion) ||
+    session?.status === 'waiting_question' ||
+    session?.status === 'waiting_human' ||
+    pendingDecisionsCount > 0;
+
+  const orbVisualState: ZeroOrbState = useMemo(
+    () =>
+      resolveZeroOrbState({
+        sessionStatus: session?.status ?? null,
+        isRunning: session?.status === 'running',
+        hasError: Boolean(lastError && !isRunning),
+        needsYou: needsYouActive,
+        isComposing,
+        activeToolName: runningTool?.toolName ?? heartbeat?.activeToolName ?? null,
+        activeToolInputPreview: runningTool?.inputPreview ?? heartbeat?.detail ?? null,
+        heartbeatPhase: heartbeat?.phase ?? null,
+      }),
+    [
+      heartbeat?.activeToolName,
+      heartbeat?.detail,
+      heartbeat?.phase,
+      isComposing,
+      isRunning,
+      lastError,
+      needsYouActive,
+      runningTool?.inputPreview,
+      runningTool?.toolName,
+      session?.status,
+    ],
+  );
 
   const messages = useMemo(
-    () => (session && 'messages' in session && Array.isArray(session.messages) ? session.messages : []),
+    () =>
+      session && 'messages' in session && Array.isArray(session.messages) ? session.messages : [],
     [session],
   );
 
@@ -207,13 +463,6 @@ export function SpiritOrbDock({
     }
     return null;
   }, [messages]);
-
-  // Auto-morph to capsule when Agent asks a structured clarifying question
-  useEffect(() => {
-    if (pendingQuestion && stage === 'orb' && visible) {
-      setStage('capsule');
-    }
-  }, [pendingQuestion, stage, visible]);
 
   // Auto-dock side panel when a substantive Markdown answer arrives (without blocking center window!)
   useEffect(() => {
@@ -230,14 +479,22 @@ export function SpiritOrbDock({
     if (!isRunning && latestAssistantMsg?.text && latestAssistantMsg.text.trim().length > 80) {
       const key = `${session?.id ?? 's'}:msg:${latestAssistantMsg.id}`;
       if (lastAutoOpenedTurnKeyRef.current === null) {
-        // Initial mount with historical session: stay as clean quiet Spirit Orb on Day 0 / reload!
         lastAutoOpenedTurnKeyRef.current = key;
       } else if (lastAutoOpenedTurnKeyRef.current !== key && stage !== 'panel') {
         lastAutoOpenedTurnKeyRef.current = key;
         setStage('panel');
       }
     }
-  }, [isRunning, latestAssistantMsg, messages.length, session?.id, stage, streaming?.text, visible]);
+  }, [
+    isRunning,
+    latestAssistantMsg,
+    messages.length,
+    session?.id,
+    setStage,
+    stage,
+    streaming?.text,
+    visible,
+  ]);
 
   // Focus input when morphing to capsule or panel
   useEffect(() => {
@@ -251,10 +508,12 @@ export function SpiritOrbDock({
         }
         panelInputRef.current?.focus();
       });
+    } else {
+      setComposerFocused(false);
     }
   }, [stage, visible]);
 
-  // Auto-scroll panel body on streaming updates
+  // Auto-scroll panel body on streaming or sidecar updates
   useLayoutEffect(() => {
     if (stage !== 'panel' || !bodyScrollRef.current) return;
     const el = bodyScrollRef.current;
@@ -262,7 +521,15 @@ export function SpiritOrbDock({
     if (nearBottom) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [stage, messages.length, streaming?.text, streaming?.thought, activeTools.length]);
+  }, [
+    stage,
+    messages.length,
+    streaming?.text,
+    streaming?.thought,
+    activeTools.length,
+    latestSidecar?.answer,
+    sidecarEntries.length,
+  ]);
 
   // Global Cmd+J / Ctrl+J toggle anywhere on desktop
   useEffect(() => {
@@ -289,11 +556,11 @@ export function SpiritOrbDock({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [draft, stage, visible]);
+  }, [draft, setStage, stage, visible]);
 
   // Click outside on bare desktop collapses `capsule` -> `orb` cleanly
   useEffect(() => {
-    if (stage !== 'capsule' || pendingQuestion) return;
+    if (stage !== 'capsule') return;
     const onPointerDown = (ev: PointerEvent) => {
       const target = ev.target as Node | null;
       if (!target || !rootRef.current) return;
@@ -302,7 +569,7 @@ export function SpiritOrbDock({
     };
     window.addEventListener('pointerdown', onPointerDown, true);
     return () => window.removeEventListener('pointerdown', onPointerDown, true);
-  }, [pendingQuestion, stage]);
+  }, [setStage, stage]);
 
   const appendImageFiles = useCallback((files: FileList | File[]) => {
     const list = Array.from(files).filter((f) => f.type.startsWith('image/')).slice(0, 4);
@@ -347,9 +614,8 @@ export function SpiritOrbDock({
     [appendImageFiles],
   );
 
-  const handleSubmit = useCallback(
-    (ev?: React.FormEvent) => {
-      ev?.preventDefault();
+  const submitWithMode = useCallback(
+    (overrideMode?: ManagedInputMode) => {
       if (!configured) {
         onOpenAgentSettings();
         return;
@@ -361,15 +627,20 @@ export function SpiritOrbDock({
       setDraft('');
       setPendingImages([]);
 
-      // Zero mode-switch friction: `auto` steers immediately when running, or starts a turn when idle!
-      const forceNew = !isRunning && stage === 'capsule' && Boolean(session && messages.length > 0);
-      void onSendPrompt(trimmed || '请参考附图执行。', 'auto', {
+      const resolvedMode: ManagedInputMode =
+        overrideMode ?? (isRunning ? runningMode : 'prompt');
+      const forceNew =
+        !isRunning && stage === 'capsule' && Boolean(session && messages.length > 0);
+
+      setDismissedSidecarId(null);
+      void onSendPrompt(trimmed || t('managed.orb.imagePromptFallback'), resolvedMode, {
         ...(forceNew ? { forceNewSession: true } : { sessionId: session?.id ?? null }),
         ...(imgs.length > 0 ? { images: imgs } : {}),
       });
 
-      // If submitted from capsule, collapse to unobtrusive live Orb so stage window stays completely clear!
-      if (stage === 'capsule') {
+      // Keep capsule open on non-interrupting sidecar `ask` so the live reply streams right above/in-place;
+      // collapse to unobtrusive Spirit Orb for main stage tasks / steer so the desktop stays clear.
+      if (stage === 'capsule' && resolvedMode !== 'ask') {
         setStage('orb');
       }
     },
@@ -381,12 +652,24 @@ export function SpiritOrbDock({
       onOpenAgentSettings,
       onSendPrompt,
       pendingImages,
+      runningMode,
       session,
+      setStage,
       stage,
+      t,
     ],
   );
 
-  // Free 2D Pointer Drag on Orb with 5-zone edge/center snap
+  const handleSubmit = useCallback(
+    (ev?: React.FormEvent) => {
+      ev?.preventDefault();
+      submitWithMode();
+    },
+    [submitWithMode],
+  );
+
+  const safePoint = useMemo(() => resolveSafeRailPoint(rail, viewport), [rail, viewport]);
+
   const handleOrbPointerDown = (ev: React.PointerEvent<HTMLButtonElement>) => {
     if (ev.button !== 0) return;
     ev.currentTarget.setPointerCapture(ev.pointerId);
@@ -394,6 +677,8 @@ export function SpiritOrbDock({
       pointerId: ev.pointerId,
       startX: ev.clientX,
       startY: ev.clientY,
+      originCenterX: safePoint.x,
+      originCenterY: safePoint.y,
       moved: false,
     };
   };
@@ -420,9 +705,13 @@ export function SpiritOrbDock({
       setStage('capsule');
       return;
     }
-    const nextAnchor = computeNearestAnchor(ev.clientX, ev.clientY);
-    setAnchor(nextAnchor);
-    writePersistedAnchor(nextAnchor);
+    const dropX = st.originCenterX + (ev.clientX - st.startX);
+    const dropY = st.originCenterY + (ev.clientY - st.startY);
+    const currentVp = getViewportSize();
+    setViewport(currentVp);
+    const nextRail = snapPointToSafeEdgeRail(dropX, dropY, currentVp);
+    setRail(nextRail);
+    writePersistedRail(nextRail);
     setDragOffset(null);
   };
 
@@ -435,26 +724,66 @@ export function SpiritOrbDock({
     return null;
   }
 
-  // When stage === 'panel', automatically dock to left or right edge so center window is NEVER blocked!
-  const panelSide: 'left' | 'right' =
-    anchor === 'bottom-left' || anchor === 'top-left' ? 'left' : 'right';
+  const panelSide = safePoint.panelSide;
 
-  const liveStepSummary = runningTool
-    ? `${runningTool.toolName}${liveActivityTail?.[0] ? ` · ${liveActivityTail[0]}` : ''}`
-    : streaming?.thought
-      ? streaming.thought.replace(/\s+/g, ' ').trim().slice(-64)
-      : isRunning
-        ? t('managed.stage.thinking')
-        : '';
+  const hoverStatusSummary = needsYouActive
+    ? t('managed.status.waitingQuestion')
+    : runningTool
+      ? `${runningTool.toolName}${liveActivityTail?.[0] ? ` · ${liveActivityTail[0]}` : ''}`
+      : heartbeat?.activeToolName
+        ? `${heartbeat.activeToolName}${heartbeat.detail ? ` · ${heartbeat.detail}` : ''}`
+        : streaming?.thought
+          ? streaming.thought.replace(/\s+/g, ' ').trim().slice(-56)
+          : isRunning
+            ? t('managed.stage.thinking')
+            : t('managed.orb.hoverWakeHint');
+
+  const capsuleWidth = Math.min(436, Math.max(280, viewport.width - 32));
+  const capsuleLeft = clampNum(
+    safePoint.x - capsuleWidth / 2,
+    16,
+    Math.max(16, viewport.width - capsuleWidth - 16),
+  );
+  const capsuleStyle: React.CSSProperties =
+    rail.edge === 'bottom'
+      ? {
+          left: `${Math.round(capsuleLeft)}px`,
+          bottom: `${ORB_EDGE_MARGIN_PX}px`,
+        }
+      : {
+          left: `${Math.round(capsuleLeft)}px`,
+          top: `${Math.round(
+            clampNum(
+              safePoint.y - 26,
+              ORB_TOP_CLEARANCE_PX,
+              Math.max(ORB_TOP_CLEARANCE_PX, viewport.height - 74),
+            ),
+          )}px`,
+        };
+
+  const dockPositionStyle: React.CSSProperties | undefined =
+    stage === 'orb'
+      ? {
+          left: `${Math.round(safePoint.x - ORB_RADIUS_PX)}px`,
+          top: `${Math.round(safePoint.y - ORB_RADIUS_PX)}px`,
+        }
+      : stage === 'capsule'
+        ? capsuleStyle
+        : undefined;
+
+  const showCapsuleSidecarCard =
+    stage === 'capsule' &&
+    Boolean(latestSidecar && latestSidecar.queryId !== dismissedSidecarId);
 
   return (
     <div
       ref={rootRef}
       className="hi0-spirit-dock"
       data-stage={stage}
-      data-anchor={anchor}
+      data-edge={rail.edge}
       data-panel-side={panelSide}
       data-dragging={Boolean(dragOffset)}
+      style={dockPositionStyle}
     >
       <input
         ref={fileInputRef}
@@ -472,53 +801,59 @@ export function SpiritOrbDock({
         }}
       />
 
-      {/* Overhead clarifying question card above Capsule */}
-      {stage === 'capsule' && pendingQuestion ? (
-        <div className="hi0-spirit-dock__overhead">
-          <ManagedQuestionCard
-            request={pendingQuestion}
-            onAnswer={(reqId, answers) => onAnswerQuestion(reqId, answers, 'answered')}
-            onDecline={(reqId) => onAnswerQuestion(reqId, {}, 'declined')}
+      {/* Hover-only single-line matte status tooltip on resting Orb (zero always-on live-pill pileup) */}
+      {stage === 'orb' && orbHovered && !dragOffset ? (
+        <div
+          className="hi0-spirit-dock__hover-tip"
+          data-placement={safePoint.tooltipPlacement}
+          role="tooltip"
+        >
+          <span
+            className="hi0-spirit-dock__hover-dot"
+            data-state={orbVisualState}
+            aria-hidden="true"
           />
+          <span className="hi0-spirit-dock__hover-text">{hoverStatusSummary}</span>
         </div>
       ) : null}
 
-      {/* Compact live execution whisper pill beside/above resting Orb while working on stage */}
-      {stage === 'orb' && isRunning ? (
-        <div className="hi0-spirit-dock__live-pill" role="status" aria-live="polite">
-          <button
-            type="button"
-            className="hi0-spirit-dock__live-text"
-            onClick={() => setStage('capsule')}
-            title={t('managed.orb.steerHint')}
-          >
-            <span className="hi0-spirit-dock__live-dot" aria-hidden="true" />
-            <span>{liveStepSummary || t('managed.stage.running')}</span>
-          </button>
-          <button
-            type="button"
-            className="hi0-spirit-dock__live-expand"
-            onClick={() => setStage('panel')}
-            aria-label={t('managed.orb.openPanel')}
-            title={t('managed.orb.openPanel')}
-          >
-            <ChevronUp size={13} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            className="hi0-spirit-dock__live-stop"
-            onClick={() => void onCancel()}
-            aria-label={t('managed.stage.stop')}
-            title={t('managed.stage.stop')}
-          >
-            <Square size={10} fill="currentColor" aria-hidden="true" />
-          </button>
+      {/* Inline non-interrupting Sidecar Q&A reply above Capsule when asking mid-run */}
+      {showCapsuleSidecarCard && latestSidecar ? (
+        <div className="hi0-spirit-dock__overhead">
+          <div className="hi0-spirit-sidecar" data-status={latestSidecar.status}>
+            <div className="hi0-spirit-sidecar__head">
+              <span className="hi0-spirit-sidecar__badge">{t('managed.duplex.sidecarBadge')}</span>
+              <span className="hi0-spirit-sidecar__q">{latestSidecar.question}</span>
+              <button
+                type="button"
+                className="hi0-spirit-sidecar__close"
+                aria-label={t('common.close')}
+                onClick={() => {
+                  setDismissedSidecarId(latestSidecar.queryId);
+                  onDismissSidecar?.(latestSidecar.queryId);
+                }}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            </div>
+            <div className="hi0-spirit-sidecar__body">
+              {latestSidecar.status === 'failed' ? (
+                <span className="hi0-spirit-sidecar__err">
+                  {latestSidecar.error || t('managed.status.error')}
+                </span>
+              ) : latestSidecar.answer ? (
+                <ManagedMarkdown text={latestSidecar.answer} />
+              ) : (
+                <span className="hi0-spirit-sidecar__pending">{t('managed.stage.thinking')}</span>
+              )}
+            </div>
+          </div>
         </div>
       ) : null}
 
       {/* Single continuous morphing shell: Orb <-> Quick Capsule <-> Side-Docked Panel */}
       <motion.section
-        layout={!reducedMotion && !dragOffset}
+        layout={!reducedMotion && !dragOffset && stage !== 'orb'}
         className={`hi0-spirit-shell hi0-spirit-shell--${stage}`}
         data-stage={stage}
         data-tone={isLightOrb ? 'light' : 'dark'}
@@ -608,11 +943,15 @@ export function SpiritOrbDock({
                   type="text"
                   className="hi0-spirit-capsule__input"
                   value={draft}
+                  onFocus={() => setComposerFocused(true)}
+                  onBlur={() => setComposerFocused(false)}
                   onChange={(ev) => setDraft(ev.target.value)}
                   onPaste={handlePaste}
                   placeholder={
                     isRunning
-                      ? t('managed.orb.steerPlaceholder')
+                      ? runningMode === 'ask'
+                        ? t('managed.duplex.askPlaceholder')
+                        : t('managed.duplex.steerPlaceholder')
                       : t('managed.orb.askPlaceholder')
                   }
                   aria-label={t('managed.orb.askPlaceholder')}
@@ -629,6 +968,37 @@ export function SpiritOrbDock({
               )}
 
               <div className="hi0-spirit-capsule__actions">
+                {configured && isRunning ? (
+                  <div
+                    className="hi0-spirit-duplex-switch"
+                    role="group"
+                    aria-label={t('managed.duplex.modeAria')}
+                  >
+                    <button
+                      type="button"
+                      className="hi0-spirit-duplex-switch__btn"
+                      data-mode-option="ask"
+                      data-active={runningMode === 'ask'}
+                      aria-pressed={runningMode === 'ask'}
+                      title={t('managed.duplex.askHint')}
+                      onClick={() => setRunningMode('ask')}
+                    >
+                      {t('managed.duplex.ask')}
+                    </button>
+                    <button
+                      type="button"
+                      className="hi0-spirit-duplex-switch__btn"
+                      data-mode-option="steer"
+                      data-active={runningMode === 'steer'}
+                      aria-pressed={runningMode === 'steer'}
+                      title={t('managed.duplex.steerHint')}
+                      onClick={() => setRunningMode('steer')}
+                    >
+                      {t('managed.duplex.steer')}
+                    </button>
+                  </div>
+                ) : null}
+
                 {configured ? (
                   <button
                     type="button"
@@ -641,23 +1011,18 @@ export function SpiritOrbDock({
                   </button>
                 ) : null}
 
-                {isRunning ? (
-                  <button
-                    type="button"
-                    className="hi0-spirit-capsule__icon-btn hi0-spirit-capsule__icon-btn--stop"
-                    onClick={() => void onCancel()}
-                    aria-label={t('managed.stage.stop')}
-                    title={t('managed.stage.stop')}
-                  >
-                    <Square size={11} fill="currentColor" aria-hidden="true" />
-                  </button>
-                ) : null}
-
                 {draft.trim().length > 0 || pendingImages.length > 0 ? (
                   <button
                     type="submit"
                     className="hi0-spirit-capsule__send-btn"
-                    aria-label={t('managed.stage.run')}
+                    data-send-mode={isRunning ? runningMode : 'prompt'}
+                    aria-label={
+                      isRunning
+                        ? runningMode === 'ask'
+                          ? t('managed.duplex.ask')
+                          : t('managed.duplex.steer')
+                        : t('managed.stage.run')
+                    }
                   >
                     <ArrowUp size={15} strokeWidth={2.2} aria-hidden="true" />
                   </button>
@@ -694,9 +1059,9 @@ export function SpiritOrbDock({
                       <span className="hi0-spirit-panel__dot" aria-hidden="true" />
                       <span>
                         {isRunning
-                          ? runningTool
-                            ? runningTool.toolName
-                            : t('managed.stage.thinking')
+                          ? runningTool?.toolName ||
+                            heartbeat?.activeToolName ||
+                            t('managed.stage.thinking')
                           : t('managed.orb.ready')}
                       </span>
                     </span>
@@ -737,7 +1102,7 @@ export function SpiritOrbDock({
               </header>
 
               <div ref={bodyScrollRef} className="hi0-spirit-panel__body">
-                {messages.length === 0 && !isRunning ? (
+                {messages.length === 0 && !isRunning && sidecarEntries.length === 0 ? (
                   <div className="hi0-spirit-panel__empty">
                     <p>{t('managed.orb.emptyHint')}</p>
                   </div>
@@ -807,6 +1172,34 @@ export function SpiritOrbDock({
                   </article>
                 ) : null}
 
+                {sidecarEntries.map((sc) => (
+                  <article
+                    key={sc.queryId}
+                    className="hi0-spirit-sidecar hi0-spirit-sidecar--inline"
+                    data-status={sc.status}
+                  >
+                    <div className="hi0-spirit-sidecar__head">
+                      <span className="hi0-spirit-sidecar__badge">
+                        {t('managed.duplex.sidecarBadge')}
+                      </span>
+                      <span className="hi0-spirit-sidecar__q">{sc.question}</span>
+                    </div>
+                    <div className="hi0-spirit-sidecar__body">
+                      {sc.status === 'failed' ? (
+                        <span className="hi0-spirit-sidecar__err">
+                          {sc.error || t('managed.status.error')}
+                        </span>
+                      ) : sc.answer ? (
+                        <ManagedMarkdown text={sc.answer} />
+                      ) : (
+                        <span className="hi0-spirit-sidecar__pending">
+                          {t('managed.stage.thinking')}
+                        </span>
+                      )}
+                    </div>
+                  </article>
+                ))}
+
                 {lastError && !isRunning ? (
                   <div className="hi0-spirit-panel__error" role="alert">
                     {lastError}
@@ -819,6 +1212,7 @@ export function SpiritOrbDock({
                   <div className="hi0-spirit-panel__question">
                     <ManagedQuestionCard
                       request={pendingQuestion}
+                      inline
                       onAnswer={(reqId, answers) => onAnswerQuestion(reqId, answers, 'answered')}
                       onDecline={(reqId) => onAnswerQuestion(reqId, {}, 'declined')}
                     />
@@ -844,12 +1238,50 @@ export function SpiritOrbDock({
                   </div>
                 ) : null}
 
+                {configured && isRunning ? (
+                  <div className="hi0-spirit-panel__duplex-bar">
+                    <div
+                      className="hi0-spirit-duplex-switch hi0-spirit-duplex-switch--panel"
+                      role="group"
+                      aria-label={t('managed.duplex.modeAria')}
+                    >
+                      <button
+                        type="button"
+                        className="hi0-spirit-duplex-switch__btn"
+                        data-mode-option="ask"
+                        data-active={runningMode === 'ask'}
+                        aria-pressed={runningMode === 'ask'}
+                        onClick={() => setRunningMode('ask')}
+                      >
+                        {t('managed.duplex.ask')}
+                      </button>
+                      <button
+                        type="button"
+                        className="hi0-spirit-duplex-switch__btn"
+                        data-mode-option="steer"
+                        data-active={runningMode === 'steer'}
+                        aria-pressed={runningMode === 'steer'}
+                        onClick={() => setRunningMode('steer')}
+                      >
+                        {t('managed.duplex.steer')}
+                      </button>
+                    </div>
+                    <span className="hi0-spirit-panel__duplex-hint">
+                      {runningMode === 'ask'
+                        ? t('managed.duplex.askHint')
+                        : t('managed.duplex.steerHint')}
+                    </span>
+                  </div>
+                ) : null}
+
                 <form className="hi0-spirit-panel__composer" onSubmit={handleSubmit}>
                   <textarea
                     ref={panelInputRef}
                     rows={1}
                     className="hi0-spirit-panel__textarea"
                     value={draft}
+                    onFocus={() => setComposerFocused(true)}
+                    onBlur={() => setComposerFocused(false)}
                     onChange={(ev) => setDraft(ev.target.value)}
                     onPaste={handlePaste}
                     onKeyDown={(ev) => {
@@ -860,7 +1292,9 @@ export function SpiritOrbDock({
                     }}
                     placeholder={
                       isRunning
-                        ? t('managed.orb.steerPlaceholder')
+                        ? runningMode === 'ask'
+                          ? t('managed.duplex.askPlaceholder')
+                          : t('managed.duplex.steerPlaceholder')
                         : t('managed.orb.askPlaceholder')
                     }
                     aria-label={t('managed.orb.askPlaceholder')}
@@ -889,8 +1323,15 @@ export function SpiritOrbDock({
                     <button
                       type="submit"
                       className="hi0-spirit-panel__send-btn"
+                      data-send-mode={isRunning ? runningMode : 'prompt'}
                       disabled={!draft.trim() && pendingImages.length === 0 && configured}
-                      aria-label={t('managed.stage.run')}
+                      aria-label={
+                        isRunning
+                          ? runningMode === 'ask'
+                            ? t('managed.duplex.ask')
+                            : t('managed.duplex.steer')
+                          : t('managed.stage.run')
+                      }
                     >
                       <ArrowUp size={15} strokeWidth={2.2} aria-hidden="true" />
                     </button>

@@ -820,7 +820,7 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   assert.match(comboboxOpenHtml, /Thinking/);
   assert.match(comboboxOpenHtml, /Vision/);
 
-  // 5. SpiritOrbDock defaults to bottom-center resting WebGL Spirit Orb and shows live execution whisper pill + Stop when running
+  // 5. SpiritOrbDock defaults to bottom edge-rail (ratio 0.5) shadow-spirit WebGL Orb and eliminates the duplicate always-on live-pill bar while running
   const restingOrbHtml = renderToStaticMarkup(
     React.createElement(SpiritOrbDock, {
       visible: true,
@@ -837,9 +837,10 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
     }),
   );
   assert.match(restingOrbHtml, /data-stage="orb"/);
-  assert.match(restingOrbHtml, /data-anchor="bottom-center"/);
+  assert.match(restingOrbHtml, /data-edge="bottom"/);
   assert.match(restingOrbHtml, /data-panel-side="right"/);
   assert.match(restingOrbHtml, /class="zero-orb"/);
+  assert.match(restingOrbHtml, /data-silhouette="spirit"/);
 
   const runningOrbHtml = renderToStaticMarkup(
     React.createElement(SpiritOrbDock, {
@@ -878,9 +879,12 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
       onOpenAgentSettings: () => undefined,
     }),
   );
-  assert.match(runningOrbHtml, /hi0-spirit-dock__live-pill/);
-  assert.match(runningOrbHtml, /hi0_execute/);
-  assert.match(runningOrbHtml, /Stop/);
+  assert.doesNotMatch(
+    runningOrbHtml,
+    /hi0-spirit-dock__live-pill/,
+    'Resting Spirit Orb must NOT hang a duplicate always-on live-pill Stop bar while running',
+  );
+  assert.match(runningOrbHtml, /data-visual="acting"/);
 
   // 7. AgentModelsSettingsSection (unconfigured) lists all 13 grouped catalog providers + Add Relay + single ModelPickerCombobox (zero duplicate Recommended Model + Model ID)
   const settingsUnconfHtml = renderToStaticMarkup(
@@ -1395,4 +1399,256 @@ test('Day-0 clean desktop: DesktopWidgetLayer renders zero nodes when empty, gro
   );
   assert.match(openSidebarHtml, /data-open="true"/);
   assert.match(openSidebarHtml, /report\.md/);
+});
+
+test('v0.4 Spirit Orb 8-state machine, shadow-spirit silhouette, Edge-Rail exclusion zones, Duplex Ask/Steer sidecar UI, and physical-click Needs-You Dynamic Island tray', async () => {
+  const { DEFAULT_ORB_STYLE, normalizeClientOrbStyle } = await import(
+    '../src/managed-agent/orb-style'
+  );
+  const { ZeroSpiritOrb, resolveZeroOrbState } = await import(
+    '../src/managed-agent/ZeroSpiritOrb'
+  );
+  const {
+    ORB_RADIUS_PX,
+    ORB_TOP_ISLAND_EXCLUSION_HALF_PX,
+    SpiritOrbDock,
+    resolveSafeRailPoint,
+    snapPointToSafeEdgeRail,
+  } = await import('../src/managed-agent/SpiritOrbDock');
+  const {
+    AgentActivityDrawer,
+    countNeedsYouDecisions,
+    isTrustedPhysicalEvent,
+  } = await import('../src/agent-island');
+
+  // 1. Default silhouette is 'spirit' (Decision 1A) and switchable back to 'sphere'
+  assert.equal(DEFAULT_ORB_STYLE.silhouette, 'spirit');
+  assert.equal(normalizeClientOrbStyle({ silhouette: 'sphere' }).silhouette, 'sphere');
+  assert.equal(normalizeClientOrbStyle({}).silhouette, 'spirit');
+
+  // 2. All 8 data-driven states resolve deterministically and render distinct data-visual attributes
+  assert.equal(resolveZeroOrbState({}), 'idle');
+  assert.equal(resolveZeroOrbState({ isComposing: true }), 'composing');
+  assert.equal(resolveZeroOrbState({ isRunning: true }), 'thinking');
+  assert.equal(
+    resolveZeroOrbState({ isRunning: true, activeToolName: 'hi0_screenshot' }),
+    'scanning',
+  );
+  assert.equal(
+    resolveZeroOrbState({
+      isRunning: true,
+      activeToolName: 'hi0_execute',
+      activeToolInputPreview: 'await hi0.ui.observe()',
+    }),
+    'scanning',
+  );
+  assert.equal(
+    resolveZeroOrbState({
+      isRunning: true,
+      activeToolName: 'hi0_execute',
+      activeToolInputPreview: 'await hi0.shell("pnpm test")',
+    }),
+    'acting',
+  );
+  assert.equal(resolveZeroOrbState({ sessionStatus: 'waiting_question' }), 'needs_you');
+  assert.equal(resolveZeroOrbState({ sessionStatus: 'error' }), 'error');
+
+  for (const st of [
+    'idle',
+    'sleep',
+    'composing',
+    'thinking',
+    'scanning',
+    'acting',
+    'needs_you',
+    'error',
+  ] as const) {
+    const orbHtml = renderToStaticMarkup(
+      React.createElement(ZeroSpiritOrb, { state: st, hovered: st === 'idle' || st === 'acting', interactive: false }),
+    );
+    assert.match(orbHtml, new RegExp(`data-visual="${st}"`));
+    if (st === 'idle') {
+      assert.match(orbHtml, /zero-orb__wake-glyph/, 'Hovered idle Spirit Orb renders wake glyph');
+    }
+    if (st === 'acting') {
+      assert.match(orbHtml, /zero-orb__spinner/, 'Hovered acting Spirit Orb renders arc ring');
+    }
+  }
+
+  // 3. Edge-Rail magnetic snapping strictly respects Dynamic Island & top-right — □ × window control exclusion zones
+  const vp = { width: 1440, height: 900 };
+  const dropOnTopIsland = snapPointToSafeEdgeRail(718, 22, vp);
+  const resolvedTopIsland = resolveSafeRailPoint(dropOnTopIsland, vp);
+  assert.ok(
+    Math.abs(resolvedTopIsland.x - vp.width / 2) >= ORB_TOP_ISLAND_EXCLUSION_HALF_PX,
+    `Top rail must shift clear of Dynamic Island: got x=${resolvedTopIsland.x}`,
+  );
+  assert.ok(
+    resolvedTopIsland.y - ORB_RADIUS_PX >= 56,
+    `Top rail must keep >= 56px vertical clearance: got top=${resolvedTopIsland.y - ORB_RADIUS_PX}`,
+  );
+
+  const dropOnTopRightControls = snapPointToSafeEdgeRail(1428, 12, vp);
+  const resolvedTopRight = resolveSafeRailPoint(dropOnTopRightControls, vp);
+  assert.ok(
+    resolvedTopRight.y - ORB_RADIUS_PX >= 56,
+    `Top-right corner drop must stay >= 56px below window — □ × controls: got top=${resolvedTopRight.y - ORB_RADIUS_PX}`,
+  );
+
+  // 4. Duplex Ask vs Steer toggle & inline sidecarStream render in side-docked panel
+  const duplexPanelHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: true,
+      initialStage: 'panel',
+      session: {
+        id: 'sess_dup',
+        agentId: 'default-operator',
+        title: 'Multi-step build',
+        status: 'running',
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        createdAt: 1000,
+        updatedAt: 1100,
+        messages: [],
+      },
+      streaming: {
+        sessionId: 'sess_dup',
+        text: '',
+        thought: 'Running step 2',
+        tools: [{ callId: 'c1', toolName: 'hi0_execute', status: 'running', startedAt: 1010 }],
+        startedAt: 1000,
+      },
+      sidecarStream: {
+        queryId: 'sq_1',
+        sessionId: 'sess_dup',
+        question: 'What step is currently running?',
+        answer: 'Currently executing **PHASE_ALPHA_4921** with zero interruption.',
+        status: 'completed',
+      },
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+    }),
+  );
+  assert.match(duplexPanelHtml, /data-mode-option="ask"/);
+  assert.match(duplexPanelHtml, /data-mode-option="steer"/);
+  assert.match(duplexPanelHtml, /PHASE_ALPHA_4921/);
+  assert.match(duplexPanelHtml, /Sidecar/);
+
+  // 5. Top Dynamic Island single-source Managed Agent running capsule + NeedsYouTray physical-click gate
+  assert.equal(isTrustedPhysicalEvent({ isTrusted: false }), false);
+  assert.equal(isTrustedPhysicalEvent({ nativeEvent: { isTrusted: false }, isTrusted: true }), false);
+  assert.equal(isTrustedPhysicalEvent({ nativeEvent: { isTrusted: true } }), true);
+  assert.equal(
+    countNeedsYouDecisions({
+      pendingQuestion: {
+        requestId: 'rq_1',
+        sessionId: 's1',
+        createdAt: 100,
+        questions: [{ id: 'q1', question: 'Pick target?' }],
+      },
+      awaitingHuman: true,
+      blockedEgressDomain: 'api.example.com',
+      pendingApprovals: [{ id: 'ap_1', connector: 'github', tool: 'github_merge_pr' }],
+    }),
+    4,
+  );
+
+  const sereneIdleIslandHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: false,
+      onOpenChange: () => undefined,
+      controlState: 'HUMAN_TAKEOVER',
+      controlLocked: false,
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 1,
+      mcpClientsLoaded: true,
+      connectedAgentCount: 1,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(sereneIdleIslandHtml, /data-serene="true"/);
+
+  const managedRunningIslandHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: false,
+      onOpenChange: () => undefined,
+      controlState: 'HUMAN_TAKEOVER',
+      managedRunning: true,
+      managedStatusSummary: 'hi0_execute · PHASE_ALPHA',
+      onStopManaged: () => undefined,
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 1,
+      mcpClientsLoaded: true,
+      connectedAgentCount: 1,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(managedRunningIslandHtml, /data-state="working"/);
+  assert.match(managedRunningIslandHtml, /PHASE_ALPHA/);
+  assert.match(managedRunningIslandHtml, /data-action="stop-agent"/);
+
+  const needsYouIslandHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: false,
+      onOpenChange: () => undefined,
+      controlState: 'HUMAN_TAKEOVER',
+      pendingQuestion: {
+        requestId: 'rq_77',
+        sessionId: 's_77',
+        createdAt: 100,
+        questions: [
+          {
+            id: 'format',
+            header: 'Output',
+            question: 'Which report format do you prefer?',
+            options: [
+              { id: 'pdf', label: 'PDF' },
+              { id: 'html', label: 'HTML' },
+            ],
+          },
+        ],
+      },
+      pendingApprovals: [
+        {
+          id: 'appr_1',
+          connector: 'github',
+          toolName: 'github_merge_pr',
+          summary: 'Merge PR #42 into main',
+          argHash: '9f86d081884c7d65',
+        },
+      ],
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 1,
+      mcpClientsLoaded: true,
+      connectedAgentCount: 1,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(needsYouIslandHtml, /data-mode="needs-you"/);
+  assert.match(needsYouIslandHtml, /Needs You/);
+  assert.match(needsYouIslandHtml, /Which report format do you prefer\?/);
+  assert.match(needsYouIslandHtml, /github_merge_pr/);
+  assert.match(needsYouIslandHtml, /#9f86d081/);
+  assert.match(needsYouIslandHtml, /data-action="approve-connector"/);
 });

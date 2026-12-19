@@ -32,7 +32,27 @@ export type ManagedSessionStatus =
   | 'cancelled'
   | 'error';
 
-export type ManagedInputMode = 'auto' | 'prompt' | 'steer' | 'followup';
+export type ManagedInputMode = 'auto' | 'ask' | 'prompt' | 'steer' | 'followup';
+
+export interface ManagedSidecarStreamEntry {
+  queryId: string;
+  sessionId?: string;
+  question: string;
+  answer: string;
+  status: 'streaming' | 'completed' | 'failed';
+  error?: string;
+  durationMs?: number;
+  timestamp?: number;
+}
+
+export interface ManagedTurnHeartbeat {
+  turnId?: string;
+  phase: 'thinking' | 'generating_tool' | 'executing_tool';
+  elapsedMs: number;
+  activeToolName?: string;
+  detail?: string;
+  timestamp?: number;
+}
 
 export interface ManagedModelInfo {
   id: string;
@@ -249,6 +269,37 @@ export type ManagedSessionEvent =
       error?: string;
       message?: string;
       cancelled?: boolean;
+    })
+  | (ManagedSessionEventBase & {
+      type: 'turn.heartbeat';
+      turnId?: string;
+      phase: 'thinking' | 'generating_tool' | 'executing_tool';
+      elapsedMs: number;
+      activeToolName?: string;
+      detail?: string;
+    })
+  | (ManagedSessionEventBase & {
+      type: 'sidecar.started';
+      queryId: string;
+      question: string;
+      activeTurnId?: string;
+    })
+  | (ManagedSessionEventBase & {
+      type: 'sidecar.delta';
+      queryId: string;
+      delta: string;
+    })
+  | (ManagedSessionEventBase & {
+      type: 'sidecar.completed';
+      queryId: string;
+      question: string;
+      answer: string;
+      durationMs: number;
+    })
+  | (ManagedSessionEventBase & {
+      type: 'sidecar.failed';
+      queryId: string;
+      error: string;
     });
 
 export interface ManagedAgentStatusResponse {

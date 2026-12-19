@@ -2387,6 +2387,31 @@ export function App() {
     [runningActivityEntry?.actionId, runningActivityEntry?.outputTail, runningActivityEntry?.command],
   );
 
+  const managedIsRunning = managedAgent.stageSession?.status === 'running';
+  const managedRunningTool = useMemo(() => {
+    const tools = managedAgent.stageStreaming?.tools ?? [];
+    for (let i = tools.length - 1; i >= 0; i -= 1) {
+      if (tools[i]?.status === 'running') return tools[i];
+    }
+    return null;
+  }, [managedAgent.stageStreaming?.tools]);
+
+  const managedStatusSummary = useMemo(() => {
+    if (!managedIsRunning) return null;
+    if (managedRunningTool) {
+      return `${managedRunningTool.toolName}${managedLiveTail[0] ? ` · ${managedLiveTail[0]}` : ''}`;
+    }
+    const thought = managedAgent.stageStreaming?.thought?.replace(/\s+/g, ' ').trim();
+    if (thought) return thought.slice(-64);
+    return t('managed.stage.thinking');
+  }, [managedAgent.stageStreaming?.thought, managedIsRunning, managedLiveTail, managedRunningTool, t]);
+
+  const managedPendingQuestion = managedAgent.stageSession?.pendingQuestion ?? null;
+  const stageNeedsYouCount =
+    (managedPendingQuestion ? 1 : 0) +
+    (controlState === 'AWAITING_HUMAN' ? 1 : 0) +
+    (blockedNotice && controlState === 'HUMAN_TAKEOVER' ? 1 : 0);
+
   // On a brand-new desktop with zero connected agents, gently bloom the Dynamic Island
   // Connect view once after onboarding dissolves so the user immediately sees how to connect.
   useEffect(() => {
@@ -2720,6 +2745,14 @@ export function App() {
             hostMcpClients={hostMcpClients}
             customAgentUsers={customAgentUsers}
             onAgentChanged={() => void refreshMcpClients()}
+            managedRunning={managedIsRunning}
+            managedStatusSummary={managedStatusSummary}
+            onStopManaged={() => void managedAgent.cancel()}
+            pendingQuestion={managedPendingQuestion}
+            onAnswerQuestion={(requestId, answers, action) =>
+              managedAgent.answerQuestion(requestId, answers, action)
+            }
+            takeoverReason={takeoverReason}
             blockedNotice={blockedNotice}
             onDismissBlocked={() => setBlockedNotice(null)}
             onHandback={handleHandback}
@@ -2843,6 +2876,7 @@ export function App() {
         streaming={managedAgent.stageStreaming}
         lastError={managedAgent.lastError}
         liveActivityTail={managedLiveTail}
+        pendingDecisionsCount={stageNeedsYouCount}
         onSendPrompt={(text, mode, opts) => managedAgent.sendPrompt(text, mode, opts)}
         onCancel={() => managedAgent.cancel()}
         onAnswerQuestion={(requestId, answers, action) =>
