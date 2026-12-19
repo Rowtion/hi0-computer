@@ -1264,4 +1264,16 @@ test('ProviderBrandIcon renders authentic SVG brand marks for every builtin prov
     }),
   );
   assert.match(relayHtml, /^<svg\b/);
+
+  // Regression guard: auto-fetch useEffects in AgentModelsSettingsSection must never depend on
+  // handleFetchModels or fetchingModels state (which previously caused a 650ms infinite fetch loop).
+  const settingsSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/AgentModelsSettingsSection.tsx'),
+    'utf8',
+  );
+  assert.match(settingsSrc, /autoFetchedDraftSigRef/);
+  assert.doesNotMatch(
+    settingsSrc,
+    /useEffect\([\s\S]*?,\s*\[[^\]]*\bhandleFetchModels\b[^\]]*\]\)/,
+  );
 });

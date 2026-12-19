@@ -212,6 +212,8 @@ export function AgentModelsSettingsSection({
   const [copiedDeviceCode, setCopiedDeviceCode] = useState(false);
 
   const autoFetchedKeyRef = useRef<string>('');
+  const autoFetchedDraftSigRef = useRef<string>('');
+  const fetchingModelsRef = useRef(false);
   const didHydrateInitialRef = useRef(false);
 
   useEffect(() => {
@@ -266,6 +268,7 @@ export function AgentModelsSettingsSection({
           (nextProtocol === 'anthropic-messages' ? 'claude-sonnet-5-5' : 'gpt-6.3-astra'),
       );
       setApiKeyDraft('');
+      autoFetchedDraftSigRef.current = '';
       setFetchModelsError(null);
       setDrawerTestResult(null);
       setSaveFeedback('idle');
@@ -345,6 +348,7 @@ export function AgentModelsSettingsSection({
     setBaseUrlDraft('');
     setModelDraft('claude-sonnet-5-5');
     setApiKeyDraft('');
+    autoFetchedDraftSigRef.current = '';
     setFetchModelsError(null);
     setDrawerTestResult(null);
     setSaveFeedback('idle');
@@ -404,8 +408,9 @@ export function AgentModelsSettingsSection({
 
   const handleFetchModels = useCallback(
     async (overrideKey?: string) => {
-      if (!activeDrawerProviderId || fetchingModels) return;
+      if (!activeDrawerProviderId || fetchingModelsRef.current) return;
       if (currentPreset.authKind === 'oauth') return;
+      fetchingModelsRef.current = true;
       setFetchingModels(true);
       setFetchModelsError(null);
       try {
@@ -424,12 +429,12 @@ export function AgentModelsSettingsSection({
           setModelDraft(result.models[0].id);
         }
       } finally {
+        fetchingModelsRef.current = false;
         setFetchingModels(false);
       }
     },
     [
       activeDrawerProviderId,
-      fetchingModels,
       currentPreset,
       apiKeyDraft,
       drawerTarget?.mode,
@@ -439,29 +444,34 @@ export function AgentModelsSettingsSection({
     ],
   );
 
-  // Auto-fetch live models when opening OpenRouter / AI Gateway / Ollama / LM Studio or a provider with a saved key
+  const handleFetchModelsRef = useRef(handleFetchModels);
+  handleFetchModelsRef.current = handleFetchModels;
+
+  // Auto-fetch live models once per unique drawer open for OpenRouter / AI Gateway / Ollama / LM Studio or saved keys
   useEffect(() => {
     if (!active || !activeDrawerProviderId || currentPreset.authKind === 'oauth') return;
+    if (apiKeyDraft.trim().length > 0) return;
     const isRelayNew = drawerTarget?.mode === 'relay-new';
     const shouldAutoFetch =
       !isRelayNew && (Boolean(currentPreset.autoFetchModels) || savedHasApiKey);
     if (!shouldAutoFetch) return;
-    const sig = `${drawerTarget?.mode}:${activeDrawerProviderId}:${baseUrlDraft.trim()}`;
+    const sig = `${drawerTarget?.mode}:${activeDrawerProviderId}:${baseUrlDraft.trim()}:${protocolDraft}`;
     if (autoFetchedKeyRef.current === sig) return;
     autoFetchedKeyRef.current = sig;
-    void handleFetchModels();
+    void handleFetchModelsRef.current();
   }, [
     active,
     activeDrawerProviderId,
+    apiKeyDraft,
     currentPreset.authKind,
     currentPreset.autoFetchModels,
     savedHasApiKey,
     drawerTarget?.mode,
     baseUrlDraft,
-    handleFetchModels,
+    protocolDraft,
   ]);
 
-  // Auto-fetch live models smoothly after pasting/typing a fresh API key
+  // Auto-fetch live models once per unique pasted/typed API key (never re-triggering on fetchingModels state flip)
   useEffect(() => {
     const cleanKey = apiKeyDraft.trim();
     if (!active || !activeDrawerProviderId || cleanKey.length < 10) return;
@@ -471,11 +481,14 @@ export function AgentModelsSettingsSection({
     ) {
       return;
     }
+    const draftSig = `${drawerTarget?.mode}:${activeDrawerProviderId}:${baseUrlDraft.trim()}:${protocolDraft}:${cleanKey}`;
+    if (autoFetchedDraftSigRef.current === draftSig) return;
     const timer = window.setTimeout(() => {
-      void handleFetchModels(cleanKey);
+      autoFetchedDraftSigRef.current = draftSig;
+      void handleFetchModelsRef.current(cleanKey);
     }, 650);
     return () => window.clearTimeout(timer);
-  }, [active, activeDrawerProviderId, apiKeyDraft, baseUrlDraft, drawerTarget?.mode, handleFetchModels]);
+  }, [active, activeDrawerProviderId, apiKeyDraft, baseUrlDraft, protocolDraft, drawerTarget?.mode]);
 
   const handleTestDrawerConnection = async () => {
     if (!activeDrawerProviderId || testingId) return;
