@@ -97,6 +97,16 @@ export {
   type ManagedAgentRouteDeps,
 } from './routes/managed-agent-routes.js';
 export {
+  attachManagedLiveWebSocketUpgrade,
+  createManagedLiveWebSocketController,
+  isAllowedLiveWebSocketOrigin,
+  isLoopbackRemoteAddress,
+  MANAGED_LIVE_WS_PATH,
+  type ManagedLiveRequestAuth,
+  type ManagedLiveWebSocketController,
+  type ManagedLiveWebSocketDeps,
+} from './managed-live-ws.js';
+export {
   buildBotGitAuthor,
   buildGitHubAppManifest,
   buildGitHubAutonomyPrompt,

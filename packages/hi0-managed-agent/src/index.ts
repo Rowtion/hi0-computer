@@ -14,6 +14,7 @@ export * from './intelligent-ui-spec.js';
 export * from './desktop-customization.js';
 export * from './fx-driver.js';
 export * from './duplex-sidecar.js';
+export * from './gemini-live-duplex.js';
 export type {
   ManagedDriverEvent,
   ManagedEventEnvelope,

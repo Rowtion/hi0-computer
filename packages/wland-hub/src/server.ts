@@ -119,6 +119,7 @@ import {
 } from './connectors/index.js';
 import { createConnectorRouteController } from './routes/connector-routes.js';
 import { createManagedAgentRouteController } from './routes/managed-agent-routes.js';
+import { createManagedLiveWebSocketController } from './managed-live-ws.js';
 import { createMcpHttpRouteHandler } from './routes/mcp-http-routes.js';
 import { createSpaceRouteHandler, type PendingFolderLinkItem } from './routes/space-routes.js';
 import {
@@ -3731,6 +3732,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
     displayMux.attachViewer(clientWs, effectiveClientId);
   });
 
+  const managedLiveWs = createManagedLiveWebSocketController({
+    host: managedAgentHost,
+    getServerPort: () => actualPort ?? port,
+    extraAllowedOrigins,
+    authenticateRequest: (req, url) => authenticateHubRequest(req, url),
+    getShadow: () => shadow,
+    getVmStatus: options.vm ? () => options.vm!.status() : undefined,
+    listRecentOutputs: () =>
+      listOutputsWithOwners(currentSpaceState.spaceDir || options.workspaceDir),
+  });
+
   httpServer.on('upgrade', (req, socket, head) => {
     socket.on('error', () => {
       // Prevent unhandled socket errors from crashing Hub
@@ -3757,6 +3769,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     } catch {
       socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
       socket.destroy();
+      return;
+    }
+
+    if (managedLiveWs.handleUpgrade(req, socket, head, url)) {
       return;
     }
 
@@ -3889,6 +3905,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     connectors: connectorSubsystem,
     syncStaleMcpClients,
     async close() {
+      await managedLiveWs.close();
       await connectorSubsystem.close();
       managedAgentRoutes.close();
       await managedAgentHost.close();
