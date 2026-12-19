@@ -2143,6 +2143,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
   // Build the 5 Hi0 Whole-Computer Tools bridged in-process as FxAgentHostTool[]
   let backendRef: ManagedAgentBackend | null = null;
   const codeModeByName = new Map(CODE_MODE_MCP_TOOL_DEFINITIONS.map((d) => [d.name, d]));
+  const BUILTIN_HI0_SEARCH_DESCRIPTION =
+    'On-demand Hi0 Computer inspector: query currently open Wayland windows, installed desktop apps, linked /projects mounts, devPorts, or specialized Code Mode recipes when unknown. Built-in Managed Agent sessions are already active and core `hi0` Python SDK signatures are already in your system instructions — do NOT call `hi0_search` routinely at task start; jump directly to `/workspace` primitives or `hi0_execute` unless you specifically need to discover unknown open windows/ports or the user explicitly asks for `hi0_search`.';
+
   const makeWholeComputerTool = (
     name: 'hi0_search' | 'hi0_execute' | 'hi0_screenshot' | 'human_takeover',
     flags: { idempotent: boolean; writes: boolean },
@@ -2150,7 +2153,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     const def = codeModeByName.get(name)!;
     return {
       name,
-      description: def.description,
+      description: name === 'hi0_search' ? BUILTIN_HI0_SEARCH_DESCRIPTION : def.description,
       inputSchema: def.inputSchema,
       idempotent: flags.idempotent,
       writes: flags.writes,

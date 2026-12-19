@@ -180,6 +180,8 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
       'Before the first tool call, always send one short update stating the goal and next step.',
       'Report what you did, how you checked it, the result, and what remains uncertain.',
       'UI_UNCHANGED_AFTER_ACTIONS',
+      'do NOT call `hi0_search` routinely at task start',
+      'hi0.ui.eval(js_expr',
     ]) {
       assert.equal(
         prompt.includes(fxClause),
@@ -187,6 +189,11 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
         `System instructions must include fx clause: ${fxClause}`,
       );
     }
+    assert.equal(
+      prompt.includes('once at start'),
+      false,
+      'Built-in Managed Agent prompt must not force an upfront hi0_search roundtrip',
+    );
 
     const policy = new AdaptiveEffortPolicy();
     const dynamicDefault = policy.resolveModelOptions({
