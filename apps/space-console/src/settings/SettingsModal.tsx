@@ -8,6 +8,7 @@ import {
   FolderOpen,
   Globe,
   Info,
+  Link2,
   Moon,
   Palette,
   PlugZap,
@@ -34,6 +35,7 @@ import {
 import { useI18n, type LocaleId, type MessageKey } from '../i18n';
 import type { ThemePreference } from '../onboarding/Hi0Onboarding';
 import { AgentModelsSettingsSection } from './AgentModelsSettingsSection';
+import { ConnectorsSettingsSection } from './ConnectorsSettingsSection';
 import { McpSettingsSection } from './McpSettingsSection';
 import { ResourcesSettingsSection } from './ResourcesSettingsSection';
 import { WallpaperSettingsSection } from './WallpaperSettingsSection';
@@ -43,7 +45,13 @@ import './settings-macos.css';
 
 const HI0_OS_VERSION = '0.3.4';
 
-export type SettingsCategoryId = 'general' | 'appearance' | 'agent' | 'mcp' | 'resources';
+export type SettingsCategoryId =
+  | 'general'
+  | 'appearance'
+  | 'agent'
+  | 'connectors'
+  | 'mcp'
+  | 'resources';
 
 export type SettingsRouteId =
   | 'general'
@@ -52,6 +60,7 @@ export type SettingsRouteId =
   | 'general/language'
   | 'appearance'
   | 'agent'
+  | 'connectors'
   | 'mcp'
   | 'resources';
 
@@ -102,6 +111,12 @@ const CATEGORIES: NavCategoryItem[] = [
     tint: 'blue',
   },
   {
+    id: 'connectors',
+    labelKey: 'settings.cat.connectors',
+    icon: <Link2 size={13} aria-hidden="true" />,
+    tint: 'teal',
+  },
+  {
     id: 'mcp',
     labelKey: 'settings.cat.mcp',
     icon: <PlugZap size={13} aria-hidden="true" />,
@@ -122,6 +137,7 @@ const ROUTE_TITLE_KEYS: Record<SettingsRouteId, MessageKey> = {
   'general/language': 'settings.route.generalLanguage',
   appearance: 'settings.route.appearance',
   agent: 'settings.route.agent',
+  connectors: 'settings.route.connectors',
   mcp: 'settings.cat.mcp',
   resources: 'settings.cat.resources',
 };
@@ -1004,6 +1020,14 @@ export function SettingsModal({
                 {currentRoute === 'agent' ? (
                   <AgentModelsSettingsSection
                     active={open && currentRoute === 'agent'}
+                    onChanged={onAgentChanged}
+                  />
+                ) : null}
+
+                {/* ==================== Agent-Identity Connectors ==================== */}
+                {currentRoute === 'connectors' ? (
+                  <ConnectorsSettingsSection
+                    active={open && currentRoute === 'connectors'}
                     onChanged={onAgentChanged}
                   />
                 ) : null}

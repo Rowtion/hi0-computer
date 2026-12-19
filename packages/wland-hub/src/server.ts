@@ -113,6 +113,11 @@ import {
   type VmRuntimeKind,
 } from './platform.js';
 import { createManagedAgentHost, type DefaultManagedBackendHooks, type ManagedAgentBackend, type ManagedAgentBackendFactoryContext } from './managed-agent-host.js';
+import {
+  createConnectorSubsystem,
+  type CreateConnectorSubsystemOptions,
+} from './connectors/index.js';
+import { createConnectorRouteController } from './routes/connector-routes.js';
 import { createManagedAgentRouteController } from './routes/managed-agent-routes.js';
 import { createMcpHttpRouteHandler } from './routes/mcp-http-routes.js';
 import { createSpaceRouteHandler, type PendingFolderLinkItem } from './routes/space-routes.js';
@@ -378,6 +383,7 @@ export interface HubServerOptions {
   managedAgentBackend?: ManagedAgentBackend | ((ctx: ManagedAgentBackendFactoryContext) => ManagedAgentBackend);
   managedAgentHooks?: DefaultManagedBackendHooks;
   managedSseHeartbeatMs?: number;
+  connectorOptions?: Omit<CreateConnectorSubsystemOptions, 'dataDir' | 'getWorkspaceDir'>;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -2101,6 +2107,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
     sendJson,
   });
 
+  const connectorSubsystem = createConnectorSubsystem({
+    dataDir: options.baseDataDir,
+    getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
+    autoConnectSlackOnBoot: Boolean(options.baseDataDir),
+    ...options.connectorOptions,
+  });
+
   const managedAgentHost = createManagedAgentHost({
     baseDataDir: options.baseDataDir, workspaceDir: options.workspaceDir, autoYieldOnAgentTask,
     arbiter, osUsers, shellRuns, declaredOutputs, activityLog, vm: options.vm,
@@ -2114,9 +2127,18 @@ export async function createHubServer(options: HubServerOptions = {}) {
     recordMcpClient, getLastHumanClientId, setLastHumanClientId, settleExternalAgentIdle, runMcpTool,
     nextSeq: () => { seq += 1; return seq; }, makeStateEvent, broadcastControlEvent, broadcastActivityEvent,
     backend: options.managedAgentBackend, defaultBackendHooks: options.managedAgentHooks,
+    extraTools: connectorSubsystem.agentTools,
   });
+  connectorSubsystem.bindManagedAgentHost(managedAgentHost);
   const managedAgentRoutes = createManagedAgentRouteController({
     host: managedAgentHost, readJsonBody: (req) => readJsonBody(req), sendJson, sseHeartbeatMs: options.managedSseHeartbeatMs,
+  });
+  const connectorRoutes = createConnectorRouteController({
+    connectors: connectorSubsystem,
+    getHubHttpOrigin: () => `http://${host}:${actualPort ?? port}`,
+    isTrustedHubSession: (req, url) => hasValidHubSession(req, url),
+    readJsonBody: (req) => readJsonBody(req),
+    sendJson,
   });
 
   type HubRequestAuth =
@@ -2319,6 +2341,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
     // Streamable HTTP `/mcp` and unified REST `/api/mcp/call` enforce per-client Bearer token
     // or trusted Hub session auth inside `mcpHttpRoutes`.
     if (await mcpHttpRoutes.handleRequest(req, res, url)) {
+      return;
+    }
+
+    // GitHub App Manifest browser GET callback validates single-use cryptographic `state`
+    // (cross-site top-level 302 redirects from github.com omit `SameSite=Strict` cookies).
+    if (await connectorRoutes.handleBrowserRedirectFlow(req, res, url)) {
       return;
     }
 
@@ -3392,6 +3420,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
     if (await managedAgentRoutes.handleRequest(req, res, url)) return;
 
+    if (await connectorRoutes.handleRequest(req, res, url)) return;
+
     if (req.method === 'POST' && url.pathname === '/api/agent/handoff/resume') {
       try {
         const body = await readJsonBody(req);
@@ -3847,8 +3877,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     requestHumanHandoff,
     runMcpTool,
     managedAgentHost,
+    connectors: connectorSubsystem,
     syncStaleMcpClients,
     async close() {
+      await connectorSubsystem.close();
       managedAgentRoutes.close();
       await managedAgentHost.close();
       osUsers.close();
