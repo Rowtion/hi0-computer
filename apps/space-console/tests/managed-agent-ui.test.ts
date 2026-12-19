@@ -1277,3 +1277,61 @@ test('ProviderBrandIcon renders authentic SVG brand marks for every builtin prov
     /useEffect\([\s\S]*?,\s*\[[^\]]*\bhandleFetchModels\b[^\]]*\]\)/,
   );
 });
+
+test('ManagedStageBar Spotlight Reading Drawer renders full nested Markdown without raw ** or 3-line clamp and App auto-retracts Dock', async () => {
+  const { ManagedStageBar } = await import('../src/managed-agent/ManagedStageBar');
+
+  const mdText = [
+    '今天 Hacker News 首页讨论集中在 **AI 模型与安全、开源/安全大事件**：',
+    '',
+    '### 1. AI 与大模型',
+    '* **Anthropic 焦点**：',
+    '  * **Expanding our safeguards**（`anthropic.com`，264 评论）',
+    '  * [Rattle Language](https://news.ycombinator.com)',
+  ].join('\n');
+
+  const html = renderToStaticMarkup(
+    React.createElement(ManagedStageBar, {
+      visible: true,
+      dockVisible: false,
+      session: {
+        id: 'sess_hn',
+        agentId: 'default-operator',
+        title: '帮我看看 hacker news 今天都在聊什么',
+        status: 'idle',
+        provider: 'gemini',
+        model: 'gemini-4-neon',
+        createdAt: 1000,
+        updatedAt: 2000,
+        messages: [
+          {
+            id: 'm1',
+            sessionId: 'sess_hn',
+            role: 'assistant',
+            text: mdText,
+            createdAt: 1990,
+          },
+        ],
+      },
+      streaming: null,
+      onSteer: () => undefined,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onOpenSession: () => undefined,
+      onDismiss: () => undefined,
+    }),
+  );
+
+  assert.doesNotMatch(html, /\*\*AI 模型与安全/);
+  assert.match(html, /<strong>AI 模型与安全、开源\/安全大事件<\/strong>/);
+  assert.match(html, /<h3>1\. AI 与大模型<\/h3>/);
+  assert.match(html, /<ul><li><span><strong>Anthropic 焦点<\/strong>：<\/span><ul><li>/);
+  assert.match(html, /<code class="hi0-mmd__inline-code">anthropic\.com<\/code>/);
+
+  const stageCss = readFileSync(resolve(consoleRoot, 'src/managed-agent/managed-stage.css'), 'utf8');
+  assert.doesNotMatch(stageCss, /-webkit-line-clamp:\s*3/);
+
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /const dockHidden\s*=\s*[\s\S]*?managedStageBarVisible/);
+});

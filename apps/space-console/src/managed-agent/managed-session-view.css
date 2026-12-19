@@ -129,12 +129,19 @@
   word-break: break-word;
 }
 
+.hi0-msess__markdown {
+  font-size: 14px;
+  line-height: 1.66;
+}
+
 .hi0-msess__tools {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding-left: 10px;
-  border-left: 2px solid var(--hi0-border-strong);
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--hi0-sunken);
+  border: 1px solid var(--hi0-border);
 }
 
 .hi0-msess__tool-item {

@@ -75,6 +75,31 @@ export interface ManagedAgentSnapshot {
   lastSeq: number;
 }
 
+const STAGE_SESSION_STORAGE_KEY = 'hi0.managed.stageSessionId';
+
+function readPersistedStageSessionId(): string | null {
+  try {
+    if (typeof sessionStorage === 'undefined') return null;
+    const raw = sessionStorage.getItem(STAGE_SESSION_STORAGE_KEY)?.trim() ?? '';
+    return raw || null;
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedStageSessionId(id: string | null): void {
+  try {
+    if (typeof sessionStorage === 'undefined') return;
+    if (id) {
+      sessionStorage.setItem(STAGE_SESSION_STORAGE_KEY, id);
+    } else {
+      sessionStorage.removeItem(STAGE_SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota or SSR sandbox errors
+  }
+}
+
 const INITIAL_SNAPSHOT: ManagedAgentSnapshot = {
   loaded: false,
   available: false,
@@ -1043,6 +1068,11 @@ export async function refreshManagedStatus(fetchImpl?: typeof fetch): Promise<vo
               s.status === 'waiting_human',
           )) ?? null;
 
+    const persistedStageId = readPersistedStageSessionId();
+    const restoredStageId =
+      runningOrWaiting?.id ??
+      (prevStageCandidate(snapshot.stageSessionId, persistedStageId, mergedSessions));
+
     setSnapshot((prev) => ({
       ...prev,
       loaded: true,
@@ -1059,16 +1089,26 @@ export async function refreshManagedStatus(fetchImpl?: typeof fetch): Promise<vo
         runningOrWaiting?.id ??
         (prev.stageSessionId && mergedSessions.some((s) => s.id === prev.stageSessionId)
           ? prev.stageSessionId
-          : null),
+          : restoredStageId),
     }));
 
-    const targetDetailId = runningOrWaiting?.id ?? active?.id;
+    const targetDetailId = runningOrWaiting?.id ?? restoredStageId ?? active?.id;
     if (targetDetailId && !snapshot.sessionDetails[targetDetailId]) {
       void fetchManagedSessionDetail(targetDetailId, fetchImpl);
     }
   } catch {
     setSnapshot((prev) => ({ ...prev, loaded: true }));
   }
+}
+
+function prevStageCandidate(
+  currentId: string | null,
+  persistedId: string | null,
+  sessions: readonly ManagedSessionSummary[],
+): string | null {
+  if (currentId && sessions.some((s) => s.id === currentId)) return currentId;
+  if (persistedId && sessions.some((s) => s.id === persistedId)) return persistedId;
+  return null;
 }
 
 export async function selectManagedSession(
@@ -1243,6 +1283,7 @@ export async function sendManagedPrompt(
             messages: [optimisticUserMsg],
           };
 
+      writePersistedStageSessionId(targetId);
       return {
         ...prev,
         selectedSessionId: targetId,
@@ -1491,6 +1532,7 @@ export async function answerManagedQuestion(
 }
 
 export function dismissManagedStageCapsule(): void {
+  writePersistedStageSessionId(null);
   setSnapshot((prev) => {
     const target = prev.sessions.find((s) => s.id === prev.stageSessionId);
     return {
@@ -1503,6 +1545,7 @@ export function dismissManagedStageCapsule(): void {
 export function reopenManagedStageSession(sessionId?: string | null): void {
   const targetId = sessionId ?? snapshot.sessions[0]?.id ?? null;
   if (!targetId) return;
+  writePersistedStageSessionId(targetId);
   setSnapshot((prev) => ({
     ...prev,
     selectedSessionId: targetId,

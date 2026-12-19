@@ -1,7 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
-  Bot,
   Check,
   ChevronDown,
   ChevronUp,
@@ -11,8 +10,9 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { Badge, Button, Input, SegmentedControl } from '../ui';
+import { Badge, Button, SegmentedControl, Tooltip } from '../ui';
 import { useI18n } from '../i18n';
+import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
 import { StageModelPopover } from './StageModelPopover';
 import type {
@@ -67,9 +67,13 @@ export function ManagedStageBar({
   const { t } = useI18n();
   const [draft, setDraft] = useState('');
   const [runInputMode, setRunInputMode] = useState<'steer' | 'followup'>('steer');
-  const [expanded, setExpanded] = useState(false);
+  const [folded, setFolded] = useState(false);
   const [submittingQuestion, setSubmittingQuestion] = useState(false);
   const [sentNotice, setSentNotice] = useState<'steer' | 'followup' | null>(null);
+
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const readerRef = useRef<HTMLDivElement | null>(null);
+  const userScrolledUpRef = useRef(false);
 
   const isRunning = Boolean(
     session &&
@@ -107,20 +111,65 @@ export function ManagedStageBar({
     [t],
   );
 
+  const streamingText = streaming?.text.trim() || '';
+  const toolPreview =
+    activeTool?.outputPreview?.trim() ||
+    activeTool?.inputPreview?.trim() ||
+    (liveActivityTail.length > 0 ? liveActivityTail.join('\n') : '');
+
+  const bodyText = !session
+    ? ''
+    : isRunning
+      ? streamingText || toolPreview
+      : session.status === 'error'
+        ? lastError || session.lastMessagePreview || ''
+        : latestAssistantText;
+
+  const bodyIsMono = isRunning && !streamingText && Boolean(toolPreview);
+
+  // Automatically unfold when a new session or newly completed reply arrives
+  useEffect(() => {
+    setFolded(false);
+    userScrolledUpRef.current = false;
+  }, [session?.id, session?.status]);
+
+  // Smoothly auto-follow streaming text unless the user scrolled up to read earlier paragraphs
+  useEffect(() => {
+    if (!isRunning || folded || !streamingText) return;
+    const el = readerRef.current;
+    if (!el || userScrolledUpRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [isRunning, folded, streamingText]);
+
+  // Global Escape dismisses the settled Spotlight Drawer cleanly (returning the Dock)
+  useEffect(() => {
+    if (!visible || isRunning) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape') return;
+      if (draft.trim().length > 0) return;
+      // Don't hijack Escape if a child model popover dialog is currently open
+      if (rootRef.current?.querySelector('[role="dialog"], [role="listbox"]')) return;
+      ev.preventDefault();
+      onDismiss();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [visible, isRunning, draft, onDismiss]);
+
   if (!visible || !session) return null;
 
   const pendingQuestion = session.pendingQuestion ?? null;
 
-  const statusTone =
+  const dotTone =
     session.status === 'running'
-      ? ('info' as const)
+      ? 'running'
       : session.status === 'waiting_question' || session.status === 'waiting_human'
-        ? ('warning' as const)
+        ? 'waiting'
         : session.status === 'error'
-          ? ('danger' as const)
+          ? 'error'
           : session.status === 'cancelled'
-            ? ('neutral' as const)
-            : ('success' as const);
+            ? 'cancelled'
+            : 'completed';
 
   const statusLabel =
     session.status === 'running'
@@ -134,21 +183,6 @@ export function ManagedStageBar({
             : session.status === 'cancelled'
               ? t('managed.status.cancelled')
               : t('managed.status.completed');
-
-  const streamingText = streaming?.text.trim() || '';
-  const toolPreview =
-    activeTool?.outputPreview?.trim() ||
-    activeTool?.inputPreview?.trim() ||
-    (liveActivityTail.length > 0 ? liveActivityTail.join('\n') : '');
-
-  const bodyText = isRunning
-    ? streamingText || toolPreview
-    : session.status === 'error'
-      ? lastError || session.lastMessagePreview || ''
-      : latestAssistantText;
-
-  const bodyIsMono = isRunning && !streamingText && Boolean(toolPreview);
-  const canExpand = !isRunning && bodyText.length > 180;
 
   const handleSubmitInline = () => {
     const clean = draft.trim();
@@ -164,12 +198,17 @@ export function ManagedStageBar({
       }
       window.setTimeout(() => setSentNotice(null), 1600);
     } else {
+      setFolded(false);
+      userScrolledUpRef.current = false;
       void onSendPrompt(clean, 'prompt');
     }
   };
 
+  const hasBody = Boolean(bodyText);
+
   return (
     <div
+      ref={rootRef}
       className="hi0-mstage-anchor"
       data-dock-visible={dockVisible ? 'true' : 'false'}
       role="region"
@@ -199,27 +238,29 @@ export function ManagedStageBar({
         />
       ) : null}
 
-      <div className="hi0-mstage" data-status={session.status}>
+      <div
+        className="hi0-mstage"
+        data-status={session.status}
+        data-folded={folded ? 'true' : 'false'}
+        data-has-body={hasBody && !folded ? 'true' : 'false'}
+      >
+        {/* Quiet Single-Line Spotlight Header */}
         <div className="hi0-mstage__head">
           <div className="hi0-mstage__head-left">
-            <Badge size="sm" tone={statusTone} icon={<Bot size={11.5} />}>
-              {statusLabel}
-            </Badge>
-
-            {session.title.trim() ? (
-              <span className="hi0-mstage__title">{session.title}</span>
-            ) : null}
-
-            <StageModelPopover
-              placement="top"
-              compact
-              modelLabel={activeModelLabel || session.model}
-              onManageProviders={onOpenAgentSettings}
+            <span
+              className="hi0-mstage__dot"
+              data-tone={dotTone}
+              title={statusLabel}
+              aria-label={statusLabel}
             />
 
+            <span className="hi0-mstage__title">
+              {session.title.trim() || statusLabel}
+            </span>
+
             {isRunning && activeTool ? (
-              <span className="hi0-mstage__tool-meta">
-                <Terminal size={11.5} aria-hidden="true" />
+              <span className="hi0-mstage__tool-chip">
+                <Terminal size={11} aria-hidden="true" />
                 <span>{activeTool.toolName}</span>
                 {streaming && streaming.tools.length > 1 ? (
                   <span>· {streaming.tools.length}</span>
@@ -235,66 +276,86 @@ export function ManagedStageBar({
           </div>
 
           <div className="hi0-mstage__head-actions">
-            {canExpand ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => setExpanded((prev) => !prev)}
-              >
-                {expanded ? (
-                  <ChevronDown size={13} aria-hidden="true" />
-                ) : (
-                  <ChevronUp size={13} aria-hidden="true" />
-                )}
-                <span>{expanded ? t('managed.collapseReply') : t('managed.expandReply')}</span>
-              </Button>
-            ) : null}
-
             {!isRunning && hasOutputs && onOpenOutputs ? (
-              <Button size="sm" variant="ghost" onClick={onOpenOutputs}>
-                <Layers size={12.5} aria-hidden="true" />
-                <span>{t('managed.openOutputs')}</span>
-              </Button>
+              <Tooltip content={t('managed.openOutputs')}>
+                <button
+                  type="button"
+                  className="hi0-mstage__icon-btn"
+                  aria-label={t('managed.openOutputs')}
+                  onClick={onOpenOutputs}
+                >
+                  <Layers size={13.5} aria-hidden="true" />
+                </button>
+              </Tooltip>
             ) : null}
 
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => onOpenSession(session.id)}
-            >
-              <span>{t('managed.openSession')}</span>
-              <ArrowUpRight size={12.5} aria-hidden="true" />
-            </Button>
+            {hasBody ? (
+              <Tooltip content={folded ? t('managed.expandReply') : t('managed.collapseReply')}>
+                <button
+                  type="button"
+                  className="hi0-mstage__icon-btn"
+                  aria-label={folded ? t('managed.expandReply') : t('managed.collapseReply')}
+                  aria-expanded={!folded}
+                  onClick={() => setFolded((prev) => !prev)}
+                >
+                  {folded ? (
+                    <ChevronUp size={14.5} aria-hidden="true" />
+                  ) : (
+                    <ChevronDown size={14.5} aria-hidden="true" />
+                  )}
+                </button>
+              </Tooltip>
+            ) : null}
+
+            <Tooltip content={t('managed.openSession')}>
+              <button
+                type="button"
+                className="hi0-mstage__icon-btn"
+                aria-label={t('managed.openSession')}
+                onClick={() => onOpenSession(session.id)}
+              >
+                <ArrowUpRight size={14} aria-hidden="true" />
+              </button>
+            </Tooltip>
 
             {!isRunning ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                aria-label={t('managed.dismissReplyAria')}
-                onClick={onDismiss}
-              >
-                <X size={13.5} aria-hidden="true" />
-              </Button>
+              <Tooltip content={t('managed.dismissReplyAria')}>
+                <button
+                  type="button"
+                  className="hi0-mstage__icon-btn"
+                  aria-label={t('managed.dismissReplyAria')}
+                  onClick={onDismiss}
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </Tooltip>
             ) : null}
           </div>
         </div>
 
-        {bodyText ? (
-          <div
-            className={[
-              'hi0-mstage__body',
-              bodyIsMono ? 'hi0-mstage__body--mono' : '',
-              session.status === 'error' ? 'hi0-mstage__body--error' : '',
-            ]
-              .filter(Boolean)
-              .join(' ')}
-            data-expanded={expanded ? 'true' : 'false'}
-          >
-            {bodyText}
-          </div>
+        {/* Full Editorial Markdown Reading Sheet (Zero 3-Line Clamping!) */}
+        {hasBody && !folded ? (
+          bodyIsMono ? (
+            <div className="hi0-mstage__mono-strip">{bodyText}</div>
+          ) : session.status === 'error' ? (
+            <div className="hi0-mstage__error-body">{bodyText}</div>
+          ) : (
+            <div
+              ref={readerRef}
+              className="hi0-mstage__reader"
+              onScroll={(ev) => {
+                const el = ev.currentTarget;
+                const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 28;
+                userScrolledUpRef.current = !nearBottom;
+              }}
+            >
+              <ManagedMarkdown text={bodyText} />
+            </div>
+          )
         ) : null}
 
-        <div className="hi0-mstage__controls">
+        {/* Seamless Flush Composer Footer (Zero Nested Input Border Box) */}
+        <div className="hi0-mstage__composer">
           {isRunning ? (
             <div className="hi0-mstage__mode-switch">
               <SegmentedControl
@@ -304,53 +365,64 @@ export function ManagedStageBar({
                 onValueChange={(v) => setRunInputMode(v as 'steer' | 'followup')}
               />
             </div>
-          ) : null}
-
-          <div className="hi0-mstage__input-slot">
-            <Input
-              label={t('managed.composerAria')}
-              hideLabel
-              value={draft}
-              placeholder={
-                isRunning
-                  ? runInputMode === 'steer'
-                    ? t('managed.steerPlaceholder')
-                    : t('managed.followupPlaceholder')
-                  : t('managed.continuePlaceholder')
-              }
-              onChange={(ev) => setDraft(ev.target.value)}
-              onKeyDown={(ev) => {
-                if (ev.key === 'Enter' && !ev.nativeEvent.isComposing) {
-                  ev.preventDefault();
-                  handleSubmitInline();
-                }
-              }}
-            />
-          </div>
-
-          {isRunning ? (
-            <>
-              {draft.trim() ? (
-                <Button size="sm" variant="primary" onClick={handleSubmitInline}>
-                  <CornerDownLeft size={13} aria-hidden="true" />
-                </Button>
-              ) : null}
-              <Button size="sm" variant="danger" onClick={() => void onCancel()}>
-                <Square size={11.5} aria-hidden="true" />
-                <span>{t('managed.stopAction')}</span>
-              </Button>
-            </>
           ) : (
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={!draft.trim()}
-              onClick={handleSubmitInline}
-            >
-              <CornerDownLeft size={13} aria-hidden="true" />
-              <span>{t('managed.sendAction')}</span>
-            </Button>
+            <StageModelPopover
+              placement="top"
+              compact
+              modelLabel={activeModelLabel || session.model}
+              onManageProviders={onOpenAgentSettings}
+            />
           )}
+
+          <input
+            type="text"
+            className="hi0-mstage__bare-input"
+            aria-label={t('managed.composerAria')}
+            value={draft}
+            placeholder={
+              isRunning
+                ? runInputMode === 'steer'
+                  ? t('managed.steerPlaceholder')
+                  : t('managed.followupPlaceholder')
+                : t('managed.continuePlaceholder')
+            }
+            onChange={(ev) => setDraft(ev.target.value)}
+            onKeyDown={(ev) => {
+              if (ev.key === 'Enter' && !ev.nativeEvent.isComposing) {
+                ev.preventDefault();
+                handleSubmitInline();
+              } else if (ev.key === 'Escape' && !draft.trim() && !isRunning) {
+                ev.preventDefault();
+                onDismiss();
+              }
+            }}
+          />
+
+          <div className="hi0-mstage__composer-actions">
+            {isRunning ? (
+              <>
+                {draft.trim() ? (
+                  <Button size="sm" variant="primary" onClick={handleSubmitInline}>
+                    <CornerDownLeft size={13} aria-hidden="true" />
+                  </Button>
+                ) : null}
+                <Button size="sm" variant="danger" onClick={() => void onCancel()}>
+                  <Square size={11.5} aria-hidden="true" />
+                  <span>{t('managed.stopAction')}</span>
+                </Button>
+              </>
+            ) : (
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={!draft.trim()}
+                onClick={handleSubmitInline}
+              >
+                <CornerDownLeft size={13} aria-hidden="true" />
+                <span>{t('managed.sendAction')}</span>
+              </Button>
+            )}
+          </div>
         </div>
       </div>
     </div>

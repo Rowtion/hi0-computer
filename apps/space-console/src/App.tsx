@@ -2400,6 +2400,57 @@ export function App() {
     [runningActivityEntry?.actionId, runningActivityEntry?.outputTail, runningActivityEntry?.command],
   );
 
+  // Global Cmd+J / Ctrl+J Spotlight Reading Drawer toggle anywhere on the desktop (Cmd+K remains Launchpad)
+  useEffect(() => {
+    if (embedMode) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (!(ev.metaKey || ev.ctrlKey) || ev.shiftKey || ev.altKey) return;
+      if (ev.key.toLowerCase() !== 'j') return;
+      if (setupModalOpen || onboardingChecking || hubOffline) return;
+      ev.preventDefault();
+      if (managedStageBarVisible) {
+        const isRunning =
+          managedAgent.stageSession?.status === 'running' ||
+          managedAgent.stageSession?.status === 'waiting_question' ||
+          managedAgent.stageSession?.status === 'waiting_human';
+        if (!isRunning) {
+          managedAgent.dismissStageCapsule();
+        } else {
+          document.querySelector<HTMLInputElement>('.hi0-mstage__bare-input')?.focus();
+        }
+        return;
+      }
+      if (!managedAgent.configured) {
+        openSettingsAt('agent');
+        return;
+      }
+      if (managedAgent.sessions.length > 0) {
+        managedAgent.reopenStageSession(managedAgent.sessions[0].id);
+        window.requestAnimationFrame(() => {
+          document.querySelector<HTMLInputElement>('.hi0-mstage__bare-input')?.focus();
+        });
+      } else {
+        void managedAgent.createNewSession().then((created) => {
+          if (created?.id) {
+            managedAgent.reopenStageSession(created.id);
+            window.requestAnimationFrame(() => {
+              document.querySelector<HTMLInputElement>('.hi0-mstage__bare-input')?.focus();
+            });
+          }
+        });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    embedMode,
+    setupModalOpen,
+    onboardingChecking,
+    hubOffline,
+    managedStageBarVisible,
+    managedAgent,
+  ]);
+
   // On a brand-new desktop with zero connected agents, gently bloom the Dynamic Island
   // Connect view once after onboarding dissolves so the user immediately sees how to connect.
   useEffect(() => {
@@ -2741,7 +2792,7 @@ export function App() {
         onReopenManagedSession={(sessionId) => {
           setActivityDrawerOpen(false);
           setLauncherOpen(false);
-          openNativeApp('activity', `managed:${sessionId}`);
+          managedAgent.reopenStageSession(sessionId);
         }}
         onLaunchBrowser={() => void launchApp('chromium')}
         onLaunchTerminal={() => void launchApp('foot')}
@@ -2766,10 +2817,10 @@ export function App() {
         }}
       />
 
-      {/* Built-in Managed Agent Live Steer Capsule & In-Place Question Card */}
+      {/* Built-in Managed Agent Spotlight Reading Drawer & Live Steer Capsule */}
       <ManagedStageBar
         visible={managedStageBarVisible}
-        dockVisible={!agentStageMode && (!Boolean(fullscreenWindow) || dockPeek)}
+        dockVisible={false}
         session={managedAgent.stageSession}
         streaming={managedAgent.stageStreaming}
         activeModelLabel={managedAgent.config.model}
@@ -2844,9 +2895,12 @@ export function App() {
         </>
       ) : null}
 
-      {/* Layer 3: Centered Glass Bottom Dock (Quiet Native macOS feel; auto-hidden during Agent Stage) */}
+      {/* Layer 3: Centered Glass Bottom Dock (Quiet Native macOS feel; auto-hidden during Agent Stage or Spotlight Reading Drawer) */}
       {(() => {
-        const dockHidden = agentStageMode || (Boolean(fullscreenWindow) && !dockPeek);
+        const dockHidden =
+          agentStageMode ||
+          managedStageBarVisible ||
+          (Boolean(fullscreenWindow) && !dockPeek);
         return (
       <nav
         className="hi0-dock"

@@ -22,6 +22,7 @@ import {
 } from '../ui';
 import { useI18n } from '../i18n';
 import { formatClockTime } from '../native-apps/activity-helpers';
+import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
 import type {
   ManagedInputMode,
@@ -322,7 +323,13 @@ export function ManagedSessionDetailView({
                 <ToolTracesList traces={msg.toolTraces} />
               ) : null}
 
-              {msg.text.trim() ? <p className="hi0-msess__text">{msg.text}</p> : null}
+              {msg.text.trim() ? (
+                msg.role === 'user' ? (
+                  <p className="hi0-msess__text">{msg.text}</p>
+                ) : (
+                  <ManagedMarkdown text={msg.text} className="hi0-msess__markdown" />
+                )
+              ) : null}
             </article>
           );
         })}
@@ -342,7 +349,7 @@ export function ManagedSessionDetailView({
             ) : null}
             {streaming.tools.length > 0 ? <ToolTracesList traces={streaming.tools} /> : null}
             {streaming.text.trim() ? (
-              <p className="hi0-msess__text">{streaming.text}</p>
+              <ManagedMarkdown text={streaming.text} className="hi0-msess__markdown" />
             ) : null}
           </article>
         ) : null}
