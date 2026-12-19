@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createSign, randomBytes, timingSafeEqual } from 'node:crypto';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { redactSecretText } from '../redaction.js';
@@ -1273,7 +1273,54 @@ export class GitHubAppConnector {
       .trim()
       .replace(/^\/workspace\/?/, '')
       .replace(/^\/+/, '');
-    const hostRepoDir = relCwd ? resolveSafeSpacePath(wsRoot, relCwd) : wsRoot;
+    let hostRepoDir: string;
+    let dotGitPath: string;
+    try {
+      hostRepoDir = relCwd ? resolveSafeSpacePath(wsRoot, relCwd) : resolveSafeSpacePath(wsRoot, '.');
+      const dotGitRel = relCwd ? join(relCwd, '.git') : '.git';
+      dotGitPath = resolveSafeSpacePath(wsRoot, dotGitRel);
+    } catch (pathErr) {
+      throw new ConnectorHttpError(
+        'UNSAFE_GIT_DIRECTORY',
+        403,
+        `Refusing git push: ${pathErr instanceof Error ? pathErr.message : 'repository path escapes /workspace'}`,
+      );
+    }
+
+    // Security Gate (P0): Verify `hostRepoDir` and `hostRepoDir/.git` are real directories inside `wsRoot`
+    // (rejecting `.git` symlinks, plain `gitdir: /outside/...` redirect files, `.git/commondir` escapes, or `.git/config` symlinks).
+    const repoDirStat = lstatSync(hostRepoDir, { throwIfNoEntry: false });
+    if (!repoDirStat || repoDirStat.isSymbolicLink() || !repoDirStat.isDirectory()) {
+      throw new ConnectorHttpError(
+        'UNSAFE_GIT_DIRECTORY',
+        403,
+        'Refusing git push: target repository path must be a real directory inside /workspace.',
+      );
+    }
+    const dotGitStat = lstatSync(dotGitPath, { throwIfNoEntry: false });
+    if (!dotGitStat || dotGitStat.isSymbolicLink() || !dotGitStat.isDirectory()) {
+      throw new ConnectorHttpError(
+        'UNSAFE_GIT_DIRECTORY',
+        403,
+        'Refusing git push: repository .git must be a real directory inside /workspace (symlinks and gitdir redirect files are forbidden).',
+      );
+    }
+    const commonDirStat = lstatSync(join(dotGitPath, 'commondir'), { throwIfNoEntry: false });
+    if (commonDirStat) {
+      throw new ConnectorHttpError(
+        'UNSAFE_GIT_DIRECTORY',
+        403,
+        'Refusing git push: .git/commondir redirects are forbidden inside untrusted workspaces.',
+      );
+    }
+    const gitConfigStat = lstatSync(join(dotGitPath, 'config'), { throwIfNoEntry: false });
+    if (gitConfigStat && gitConfigStat.isSymbolicLink()) {
+      throw new ConnectorHttpError(
+        'UNSAFE_GIT_DIRECTORY',
+        403,
+        'Refusing git push: .git/config must not be a symbolic link.',
+      );
+    }
 
     const author = this.getBotGitAuthor();
     if (!author) {
@@ -1309,14 +1356,39 @@ export class GitHubAppConnector {
         chmodSync(askPassScript, 0o700);
       }
 
+      const allowLoopbackHttp =
+        /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(this.gitRemoteBase);
+
       const args = [
         '-c',
+        'core.hooksPath=/dev/null',
+        '-c',
+        'core.fsmonitor=false',
+        '-c',
+        'core.sshCommand=false',
+        '-c',
+        'core.askPass=',
+        '-c',
+        'protocol.allow=never',
+        '-c',
+        'protocol.https.allow=always',
+        ...(allowLoopbackHttp ? ['-c', 'protocol.http.allow=always'] : []),
+        '-c',
         'credential.helper=',
+        '-c',
+        'http.proxy=',
+        '-c',
+        'https.proxy=',
+        '-c',
+        'http.extraHeader=',
+        '-c',
+        'http.cookieFile=',
         '-c',
         `user.name=${author.name}`,
         '-c',
         `user.email=${author.email}`,
         'push',
+        '--no-verify',
         ...(input.force ? ['--force-with-lease'] : []),
         remoteUrl,
         `HEAD:refs/heads/${branch}`,
@@ -1326,9 +1398,15 @@ export class GitHubAppConnector {
         cwd: hostRepoDir,
         args,
         env: {
-          ...process.env,
+          PATH: process.env.PATH ?? '/usr/bin:/bin:/usr/sbin:/sbin',
+          HOME: askPassDir,
+          TMPDIR: askPassDir,
+          LANG: process.env.LANG ?? 'C.UTF-8',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: '/dev/null',
           GIT_TERMINAL_PROMPT: '0',
           GIT_ASKPASS: askPassScript,
+          SSH_ASKPASS: askPassScript,
           HI0_GIT_EPHEMERAL_TOKEN: token,
         },
         signal: input.signal,

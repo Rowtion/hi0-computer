@@ -159,6 +159,37 @@ export function createMcpActionRunner(deps: {
 }) {
   let actionSeq = 0;
 
+  function redactArbitraryValue(value: unknown, depth = 0): unknown {
+    if (depth > 8 || value === null || value === undefined) return value;
+    if (typeof value === 'string') return redactSecretText(value);
+    if (Array.isArray(value)) {
+      return value.map((item) => redactArbitraryValue(item, depth + 1));
+    }
+    if (typeof value === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = redactArbitraryValue(v, depth + 1);
+      }
+      return out;
+    }
+    return value;
+  }
+
+  const BROWSER_OBSERVE_RPC_METHODS = new Set<string>([
+    '__hi0_browser_console__',
+    '__hi0_browser_network__',
+    '__hi0_browser_dialogs__',
+    '__hi0_browser_eval__',
+  ]);
+
+  const WORKSPACE_MUTATING_RPC_METHODS = new Set<string>([
+    '__hi0_deliver__',
+    '__hi0_dev_port_expose__',
+    '__hi0_dev_port_unexpose__',
+    '__hi0_oauth_callback__',
+    '__hi0_desktop_customize__',
+  ]);
+
   async function runMcpTool(
     tool: McpToolName,
     input: Record<string, unknown>,
@@ -930,6 +961,33 @@ export function createMcpActionRunner(deps: {
                     return { id: rpcReq.id, ok: true, data: { title: phaseTitle } };
                   }
 
+                  // Enforce Human-Takeover Privacy Fence (`HUMAN_IN_CONTROL`) on all custom `__hi0_*` RPCs
+                  if (BROWSER_OBSERVE_RPC_METHODS.has(rpcReq.method)) {
+                    const browserBlocked = deps.arbiter.guardMcpTool('ui_observe');
+                    if (browserBlocked) {
+                      return {
+                        id: rpcReq.id,
+                        ok: false,
+                        error: browserBlocked.error ?? {
+                          code: 'HUMAN_IN_CONTROL',
+                          message: 'Channel locked; human holds control.',
+                        },
+                      };
+                    }
+                  } else if (WORKSPACE_MUTATING_RPC_METHODS.has(rpcReq.method)) {
+                    const wsBlocked = deps.arbiter.guardMcpTool('workspace_files');
+                    if (wsBlocked) {
+                      return {
+                        id: rpcReq.id,
+                        ok: false,
+                        error: wsBlocked.error ?? {
+                          code: 'HUMAN_IN_CONTROL',
+                          message: 'Channel locked; human holds control.',
+                        },
+                      };
+                    }
+                  }
+
                   if (rpcReq.method === '__hi0_deliver__') {
                     const rawPath =
                       typeof rpcReq.params?.path === 'string' ? rpcReq.params.path.trim() : '';
@@ -1159,7 +1217,7 @@ export function createMcpActionRunner(deps: {
                     return {
                       id: rpcReq.id,
                       ok: true,
-                      data: cdpRes.result?.result?.value ?? null,
+                      data: redactArbitraryValue(cdpRes.result?.result?.value ?? null),
                     };
                   }
 

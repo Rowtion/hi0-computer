@@ -71,10 +71,36 @@ const SLOT_LABEL_KEY: Record<DesktopWidgetSlot, MessageKey> = {
   'bottom-right': 'managed.widgets.slot.bottomRight',
 };
 
-function buildSandboxedHtmlDoc(rawHtml: string, isDarkTone: boolean): string {
+export const CUSTOM_WIDGET_IFRAME_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; media-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none';";
+
+export function sanitizeCustomWidgetHtmlClient(raw: string): string {
+  return raw
+    .slice(0, 24_000)
+    .replace(/<script\b[\s\S]*?<\/script>/gi, '')
+    .replace(/<script\b[^>]*\/?>/gi, '')
+    .replace(/<iframe\b[\s\S]*?<\/iframe>/gi, '')
+    .replace(/<iframe\b[^>]*\/?>/gi, '')
+    .replace(/<object\b[\s\S]*?<\/object>/gi, '')
+    .replace(/<object\b[^>]*\/?>/gi, '')
+    .replace(/<(?:meta|link|base|embed|applet)\b[^>]*\/?>/gi, '')
+    .replace(/<\/?(?:head|html|body)\b[^>]*>/gi, '')
+    .replace(/<\/style/gi, '')
+    .replace(/@import\b[^;{}]*(?:;|$)/gi, '')
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/(?:javascript|vbscript)\s*:/gi, 'blocked:')
+    .replace(
+      /\b(src|href|xlink:href|srcset|poster|action|formaction|background)\s*=\s*(?:"\s*(?:https?:|\/\/)[^"]*"|'\s*(?:https?:|\/\/)[^']*'|(?:\s*(?:https?:|\/\/)[^\s>]+))/gi,
+      '$1=""',
+    )
+    .replace(/url\(\s*(['"]?)\s*(?:https?:|\/\/)[^)]*\)/gi, 'url($1about:blank$1)');
+}
+
+export function buildSandboxedHtmlDoc(rawHtml: string, isDarkTone: boolean): string {
   const fg = isDarkTone ? '#eaf0f7' : '#111318';
   const muted = isDarkTone ? '#92a2b4' : '#525866';
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"/><style>
+  const safeBody = sanitizeCustomWidgetHtmlClient(rawHtml);
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"/><meta http-equiv="Content-Security-Policy" content="${CUSTOM_WIDGET_IFRAME_CSP}"/><style>
     * { box-sizing: border-box; }
     html, body {
       margin: 0;
@@ -87,7 +113,7 @@ function buildSandboxedHtmlDoc(rawHtml: string, isDarkTone: boolean): string {
       overflow: hidden;
     }
     .muted { color: ${muted}; }
-  </style></head><body>${rawHtml}</body></html>`;
+  </style></head><body>${safeBody}</body></html>`;
 }
 
 export function DesktopWidgetLayer({
@@ -399,6 +425,7 @@ export function DesktopWidgetLayer({
             <iframe
               title={w.title || w.id}
               sandbox=""
+              referrerPolicy="no-referrer"
               className="hi0-dwidget__iframe"
               style={{ height: w.height ?? 140 }}
               srcDoc={buildSandboxedHtmlDoc(w.html || '', isDarkTone)}

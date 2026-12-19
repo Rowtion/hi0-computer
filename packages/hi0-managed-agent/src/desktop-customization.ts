@@ -282,16 +282,31 @@ function sanitizeWidgetId(raw: unknown, fallbackPrefix = 'widget'): string {
 }
 
 /**
- * Strips `<script>`, inline event handlers (`on*=`), and `javascript:` URIs as
- * defense-in-depth (the frontend also renders `custom-html` inside `<iframe sandbox="">`).
+ * Strips `<script>`, `<meta>`, `<link>`, `<base>`, `<iframe>`, `<object>`, `<embed>`,
+ * structural breakout tags (`</style`, `</head`, `</html`, `</body`), inline event handlers (`on*=`),
+ * `javascript:`/`vbscript:` URIs, CSS `@import`, and external network resource URLs (`https?://`, `//`)
+ * so `custom-html` widgets cannot exfiltrate data over the host network.
  */
 export function sanitizeCustomWidgetHtml(raw: string): string {
   return raw
     .slice(0, MAX_CUSTOM_HTML_CHARS)
     .replace(/<script\b[\s\S]*?<\/script>/gi, '')
     .replace(/<script\b[^>]*\/?>/gi, '')
+    .replace(/<iframe\b[\s\S]*?<\/iframe>/gi, '')
+    .replace(/<iframe\b[^>]*\/?>/gi, '')
+    .replace(/<object\b[\s\S]*?<\/object>/gi, '')
+    .replace(/<object\b[^>]*\/?>/gi, '')
+    .replace(/<(?:meta|link|base|embed|applet)\b[^>]*\/?>/gi, '')
+    .replace(/<\/?(?:head|html|body)\b[^>]*>/gi, '')
+    .replace(/<\/style/gi, '')
+    .replace(/@import\b[^;{}]*(?:;|$)/gi, '')
     .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/javascript\s*:/gi, 'blocked:');
+    .replace(/(?:javascript|vbscript)\s*:/gi, 'blocked:')
+    .replace(
+      /\b(src|href|xlink:href|srcset|poster|action|formaction|background)\s*=\s*(?:"\s*(?:https?:|\/\/)[^"]*"|'\s*(?:https?:|\/\/)[^']*'|(?:\s*(?:https?:|\/\/)[^\s>]+))/gi,
+      '$1=""',
+    )
+    .replace(/url\(\s*(['"]?)\s*(?:https?:|\/\/)[^)]*\)/gi, 'url($1about:blank$1)');
 }
 
 export function normalizeDesktopWidget(

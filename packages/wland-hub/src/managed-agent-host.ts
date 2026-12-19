@@ -2888,6 +2888,12 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
   }
 
   async function captureStageFrame(sessionId: string): Promise<ManagedStageFrame | null> {
+    // Privacy Fence (`runtime-v1.md` §1.2 & §2.2 Rule 2): Suppress both fresh screenshots and cached
+    // stage frames whenever a human holds active control (`HUMAN_IN_CONTROL`).
+    if (deps.arbiter.guardMcpTool('ui_screenshot')) {
+      return null;
+    }
+
     if (deps.defaultBackendHooks?.captureStageFrame) {
       return (await deps.defaultBackendHooks.captureStageFrame(sessionId)) ?? null;
     }

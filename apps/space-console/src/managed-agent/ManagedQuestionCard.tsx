@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import { Check } from 'lucide-react';
+import { isTrustedPhysicalEvent } from '../agent-island/NeedsYouTray';
 import { Badge, Button, Input } from '../ui';
 import { useI18n } from '../i18n';
 import type { ManagedQuestionItem, ManagedQuestionRequest } from './types';
@@ -72,8 +73,8 @@ export function ManagedQuestionCard({
     ? answeredCount > 0
     : answeredCount >= request.questions.length && request.questions.length > 0;
 
-  const handleSubmit = () => {
-    if (!canSubmit || submitting) return;
+  const handleSubmit = (ev: MouseEvent | KeyboardEvent) => {
+    if (!isTrustedPhysicalEvent(ev) || !canSubmit || submitting) return;
     void onAnswer(request.requestId, resolvedAnswers);
   };
 
@@ -109,7 +110,10 @@ export function ManagedQuestionCard({
                         variant={active ? 'primary' : 'secondary'}
                         aria-pressed={active}
                         disabled={submitting}
-                        onClick={() => toggleOption(q, value)}
+                        onClick={(ev) => {
+                          if (!isTrustedPhysicalEvent(ev)) return;
+                          toggleOption(q, value);
+                        }}
                       >
                         {active ? <Check size={12} aria-hidden="true" /> : null}
                         <span>{opt.label}</span>
@@ -131,8 +135,9 @@ export function ManagedQuestionCard({
                   }
                   onKeyDown={(ev) => {
                     if (ev.key === 'Enter' && !ev.nativeEvent.isComposing && canSubmit) {
+                      if (!isTrustedPhysicalEvent(ev)) return;
                       ev.preventDefault();
-                      handleSubmit();
+                      handleSubmit(ev);
                     }
                   }}
                 />
@@ -147,7 +152,10 @@ export function ManagedQuestionCard({
           size="sm"
           variant="ghost"
           disabled={submitting}
-          onClick={() => void onDecline(request.requestId)}
+          onClick={(ev) => {
+            if (!isTrustedPhysicalEvent(ev)) return;
+            void onDecline(request.requestId);
+          }}
         >
           <span>{t('managed.question.decline')}</span>
         </Button>
@@ -156,7 +164,7 @@ export function ManagedQuestionCard({
           variant="primary"
           loading={submitting}
           disabled={!canSubmit}
-          onClick={handleSubmit}
+          onClick={(ev) => handleSubmit(ev)}
         >
           <Check size={13} aria-hidden="true" />
           <span>{t('managed.question.submit')}</span>

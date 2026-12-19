@@ -2116,8 +2116,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const connectorSubsystem = createConnectorSubsystem({
     dataDir: options.baseDataDir,
     getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
-    captureStagePhoto: async () =>
-      (await shadow?.screenshotPng(undefined, { scale: 1 }).catch(() => null))?.png ?? null,
+    captureStagePhoto: async () => {
+      if (arbiter.guardMcpTool('ui_screenshot')) {
+        return null;
+      }
+      return (await shadow?.screenshotPng(undefined, { scale: 1 }).catch(() => null))?.png ?? null;
+    },
     autoConnectSlackOnBoot: Boolean(options.baseDataDir),
     autoConnectTelegramOnBoot: Boolean(options.baseDataDir),
     ...options.connectorOptions,
@@ -3737,6 +3741,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getServerPort: () => actualPort ?? port,
     extraAllowedOrigins,
     authenticateRequest: (req, url) => authenticateHubRequest(req, url),
+    arbiter,
     getShadow: () => shadow,
     getVmStatus: options.vm ? () => options.vm!.status() : undefined,
     listRecentOutputs: () =>

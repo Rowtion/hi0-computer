@@ -192,9 +192,11 @@ export class SlackSocketConnector {
     if (!clean) return false;
     // Direct messages with @Hi0 are always user-initiated 1:1 conversations
     if (clean.startsWith('D')) return true;
-    if (this.invitedChannels.has(clean)) return true;
     const allowed = this.vault.getPublicSnapshot().slack.allowedChannels;
-    return allowed.some((item) => item.toLowerCase() === clean.toLowerCase());
+    if (allowed.length > 0) {
+      return allowed.some((item) => item.toLowerCase() === clean.toLowerCase());
+    }
+    return this.invitedChannels.has(clean);
   }
 
   async verifyBotIdentity(): Promise<{
@@ -425,10 +427,7 @@ export class SlackSocketConnector {
       return;
     }
 
-    // Record channel as invited since Slack delivered an `app_mention` or DM from it
-    this.invitedChannels.add(channel);
-
-    // Enforce optional explicit `allowedChannels` boundary for non-DM channels
+    // Enforce optional explicit `allowedChannels` boundary for non-DM channels BEFORE recording invitation
     const allowedChannels = this.vault.getPublicSnapshot().slack.allowedChannels;
     if (
       allowedChannels.length > 0 &&
@@ -437,6 +436,9 @@ export class SlackSocketConnector {
     ) {
       return;
     }
+
+    // Record channel as invited only after passing the fail-closed `allowedChannels` filter
+    this.invitedChannels.add(channel);
 
     const rawMsgText = typeof event.text === 'string' ? event.text : '';
     const cleanedText = stripLeadingBotMention(rawMsgText, botUserId) || rawMsgText.trim();
@@ -563,6 +565,17 @@ export class SlackSocketConnector {
       };
       err.code = 'INVALID_SLACK_THREAD';
       err.statusCode = 400;
+      throw err;
+    }
+    if (!this.isChannelInvitedOrAllowed(channel)) {
+      const err = new Error(
+        `Slack channel "${channel}" is not in the invited or allowlisted channels.`,
+      ) as Error & {
+        code?: string;
+        statusCode?: number;
+      };
+      err.code = 'CHANNEL_NOT_ALLOWLISTED';
+      err.statusCode = 403;
       throw err;
     }
 

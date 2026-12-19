@@ -10,7 +10,7 @@ import {
   type ManagedDuplexAudioEvent,
   type ManagedStageFrame,
 } from '@hi0/managed-agent';
-import type { ManagedSessionEvent } from '@hi0/protocol';
+import type { ManagedSessionEvent, McpToolName } from '@hi0/protocol';
 import WebSocket, { WebSocketServer } from 'ws';
 import type { WorkspaceOutputItem } from './activity.js';
 import type { ManagedAgentHost } from './managed-agent-host.js';
@@ -33,6 +33,7 @@ export interface ManagedLiveWebSocketDeps {
   extraAllowedOrigins?: readonly string[];
   authenticateRequest: (req: IncomingMessage, url: URL) => ManagedLiveRequestAuth;
   getShadow?: () => ShadowCompositor | undefined;
+  arbiter?: { guardMcpTool: (tool: McpToolName) => unknown };
   getVmStatus?: () => Promise<VmStatus | null>;
   listRecentOutputs?: () => readonly WorkspaceOutputItem[];
   stageVisionIntervalMs?: number;
@@ -158,6 +159,11 @@ export function createManagedLiveWebSocketController(
   const captureCompactStageJpeg = async (
     sessionId: string,
   ): Promise<ManagedStageFrame | null> => {
+    // Privacy Fence (`runtime-v1.md` §1.2 & §2.2 Rule 2): Never capture or stream desktop stage frames
+    // to cloud Live models while a human holds active control (`AWAITING_HUMAN`, `PAUSED`, `HUMAN_TAKEOVER`).
+    if (deps.arbiter?.guardMcpTool('ui_screenshot')) {
+      return null;
+    }
     const shadow = deps.getShadow?.();
     if (shadow) {
       const vmStatus = deps.getVmStatus ? await deps.getVmStatus().catch(() => null) : null;
@@ -206,7 +212,8 @@ export function createManagedLiveWebSocketController(
   };
 
   const buildStageExtras = (): GeminiLiveStageExtras => {
-    const shadow = deps.getShadow?.();
+    const observeBlocked = Boolean(deps.arbiter?.guardMcpTool('ui_observe'));
+    const shadow = observeBlocked ? undefined : deps.getShadow?.();
     const rawWindows = shadow ? shadow.windows() : [];
     const openWindows = rawWindows
       .filter((w) => !w.hidden)
