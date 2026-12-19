@@ -83,7 +83,7 @@ export interface ZeroSpiritOrbProps {
 }
 
 const DEFAULT_SLEEP_MS = 18_000;
-const SLEEP_TILT_RAD = (-22 * Math.PI) / 180;
+const SLEEP_TILT_RAD = (22 * Math.PI) / 180;
 
 const VERT_QUAD = `
 attribute vec2 aPos;
@@ -159,174 +159,211 @@ float smin(float a, float b, float k) {
   return mix(b, a, h) - k * h * (1.0 - h);
 }
 
-float sdTaperedCapsule(vec2 p, vec2 a, vec2 b, float ra, float rb) {
-  vec2 ba = b - a;
-  float l2 = max(dot(ba, ba), 0.0001);
-  float h = clamp(dot(p - a, ba) / l2, 0.0, 1.0);
-  float r = mix(ra, rb, h * h * (3.0 - 2.0 * h));
-  return length((p - a) - ba * h) - r;
+// Exact 2D triangle signed distance (Inigo Quilez)
+float sdTriangle(vec2 p, vec2 p0, vec2 p1, vec2 p2) {
+  vec2 e0 = p1 - p0, e1 = p2 - p1, e2 = p0 - p2;
+  vec2 v0 = p - p0,  v1 = p - p1,  v2 = p - p2;
+  vec2 pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 0.00001), 0.0, 1.0);
+  vec2 pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 0.00001), 0.0, 1.0);
+  vec2 pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 0.00001), 0.0, 1.0);
+  float s = sign(e0.x * e2.y - e0.y * e2.x);
+  vec2 d = min(
+    min(
+      vec2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),
+      vec2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x))
+    ),
+    vec2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x))
+  );
+  return -sqrt(max(d.x, 0.0)) * sign(d.y);
 }
 
 float evalSilhouetteSdf(vec2 q, float pulse, float t, float energy) {
-  float dSphere = length(q) - 0.495 * pulse;
+  float dSphere = length(q) - 0.475 * pulse;
   if (uSilhouette < 0.005) {
     return dSphere;
   }
 
-  vec2 qBody = q + vec2(0.0, 0.032);
-  qBody.x *= 1.0 + 0.075 * clamp(qBody.y, -0.45, 0.52);
-  qBody.y *= 1.03;
-  float dBody = length(qBody) - 0.468 * pulse;
+  // Wide plush cat/owl spirit head pivoting slightly forward in 3D so extreme gaze yaw keeps eyes inside the velvety cheek
+  vec2 headPivot = vec2(sin(uRot.x) * 0.068, -sin(uRot.y) * 0.045) * pulse;
+  vec2 qHead = q - vec2(0.0, 0.018) - headPivot;
+  vec2 headRad = vec2(0.456, 0.368) * pulse;
+  float dHead = (length(qHead / headRad) - 1.0) * min(headRad.x, headRad.y);
 
-  float twitchL = sin(t * 1.32) * 0.011 * (0.35 + 0.65 * energy);
-  float twitchR = cos(t * 1.18 + 1.2) * 0.011 * (0.35 + 0.65 * energy);
+  // Full rounded-triangle cat/owl spirit ears placed slightly behind the front eye plane (z = -0.10)
+  // so 3D yaw naturally juts the trailing ear wide and tucks the leading ear over the brow.
+  float twitchL = sin(t * 1.28) * 0.010 * (0.3 + 0.7 * energy);
+  float twitchR = cos(t * 1.16 + 1.1) * 0.010 * (0.3 + 0.7 * energy);
 
-  vec3 baseL = rot3D(vec3(-0.255, 0.305, 0.07), uRot.x, uRot.y);
-  vec3 tipL = rot3D(vec3(-0.392 + twitchL, 0.562, 0.03), uRot.x, uRot.y);
-  vec3 baseR = rot3D(vec3(0.255, 0.305, 0.07), uRot.x, uRot.y);
-  vec3 tipR = rot3D(vec3(0.392 + twitchR, 0.562, 0.03), uRot.x, uRot.y);
+  vec2 lA = rot3D(vec3(-0.408, -0.015, -0.05), uRot.x, uRot.y).xy * pulse;
+  vec2 lB = rot3D(vec3(-0.452 + twitchL, 0.462, -0.11), uRot.x, uRot.y).xy * pulse;
+  vec2 lC = rot3D(vec3(-0.012, 0.248, -0.07), uRot.x, uRot.y).xy * pulse;
 
-  float depthScaleL = 0.86 + 0.16 * clamp(tipL.z + 0.55, 0.0, 1.0);
-  float depthScaleR = 0.86 + 0.16 * clamp(tipR.z + 0.55, 0.0, 1.0);
+  vec2 rA = rot3D(vec3(0.408, -0.015, -0.05), uRot.x, uRot.y).xy * pulse;
+  vec2 rB = rot3D(vec3(0.452 + twitchR, 0.462, -0.11), uRot.x, uRot.y).xy * pulse;
+  vec2 rC = rot3D(vec3(0.012, 0.248, -0.07), uRot.x, uRot.y).xy * pulse;
 
-  float dEarL = sdTaperedCapsule(
-    q,
-    baseL.xy * pulse,
-    tipL.xy * pulse,
-    0.132 * pulse * depthScaleL,
-    0.050 * pulse * depthScaleL
-  );
-  float dEarR = sdTaperedCapsule(
-    q,
-    baseR.xy * pulse,
-    tipR.xy * pulse,
-    0.132 * pulse * depthScaleR,
-    0.050 * pulse * depthScaleR
-  );
+  float cornerR = 0.046 * pulse;
+  float dEarL = sdTriangle(q, lA, lB, lC) - cornerR;
+  float dEarR = sdTriangle(q, rA, rB, rC) - cornerR;
 
-  float dSpirit = smin(dBody, min(dEarL, dEarR), 0.092);
+  float dHeadEars = smin(dHead, min(dEarL, dEarR), 0.055 * pulse);
+
+  // Organic asymmetric lower ink-wisp tail lobe drifting gently below the right-center cheek
+  vec2 tailDrift = vec2(
+    0.125 + sin(t * 0.62) * 0.036 - uRot.x * 0.09,
+    -0.295 + cos(t * 0.52) * 0.024
+  ) * pulse;
+  vec2 qTail = q - tailDrift;
+  vec2 tailRad = vec2(0.225, 0.235) * pulse;
+  float dTail = (length(qTail / tailRad) - 1.0) * min(tailRad.x, tailRad.y);
+
+  float dSpirit = smin(dHeadEars, dTail, 0.185 * pulse);
   return mix(dSphere, dSpirit, uSilhouette);
 }
 
 void main() {
   vec2 p = vUv * 2.0 - 1.0;
-  p.y -= 0.045;
+  p.y -= 0.02;
 
   vec2 pr = rotCCW(p, uRot.z);
 
   float t = uTime;
   float energy = uEnergy;
 
-  float lowerMask = smoothstep(0.18, -0.58, pr.y);
-  float mistScale = 0.28 + 0.96 * uMist;
-  float breathX = (fbm(pr * 2.15 + vec2(t * 0.30, -t * 0.24)) - 0.5) * 0.044 * lowerMask * mistScale;
-  float breathY = (fbm(pr * 2.05 + vec2(-t * 0.22, t * 0.32) + 3.7) - 0.5) * 0.038 * lowerMask * mistScale;
+  // Keep upper ear peaks crisp & geometric while cheeks, crown valley & lower tail breathe like ink smoke
+  float earPeakMask = smoothstep(0.14, 0.36, pr.y) * smoothstep(0.15, 0.34, abs(pr.x)) * uSilhouette;
+  float smokeMask = clamp(1.0 - earPeakMask, 0.0, 1.0);
+  float lowerMask = smoothstep(0.20, -0.56, pr.y);
+  float mistScale = 0.30 + 0.95 * uMist;
+
+  float breathX = (fbm(pr * 2.10 + vec2(t * 0.28, -t * 0.22)) - 0.5) * 0.048 * lowerMask * mistScale;
+  float breathY = (fbm(pr * 2.00 + vec2(-t * 0.20, t * 0.30) + 3.7) - 0.5) * 0.042 * lowerMask * mistScale;
   float actBeat = 1.0 + sin(t * 4.2) * 0.014 * uAct;
-  float pulse = (1.0 + sin(t * (1.08 + energy * 1.05)) * (0.011 + 0.008 * energy)) * actBeat;
+  float pulse = (1.0 + sin(t * (1.05 + energy * 1.05)) * (0.010 + 0.008 * energy)) * actBeat;
 
-  vec2 qHead = pr - vec2(breathX, breathY);
+  vec2 q = pr - vec2(breathX, breathY) * smokeMask;
 
-  float rawSdf = evalSilhouetteSdf(qHead, pulse, t, energy);
-  float inkDiffusion = (fbm(qHead * 3.8 + vec2(t * 0.26, -t * 0.31)) - 0.5)
-    * (0.014 + 0.034 * lowerMask) * mistScale;
-  float sdf = rawSdf + inkDiffusion;
-
-  float edgeWidth = mix(0.018, 0.028 + 0.074 * uMist, lowerMask);
-  float bodyAlpha = 1.0 - smoothstep(-edgeWidth * 0.55, edgeWidth * 0.92, sdf);
-
-  float eps = 0.012;
-  float gx = evalSilhouetteSdf(qHead + vec2(eps, 0.0), pulse, t, energy)
-           - evalSilhouetteSdf(qHead - vec2(eps, 0.0), pulse, t, energy);
-  float gy = evalSilhouetteSdf(qHead + vec2(0.0, eps), pulse, t, energy)
-           - evalSilhouetteSdf(qHead - vec2(0.0, eps), pulse, t, energy);
-  vec2 grad = vec2(gx, gy) / (2.0 * eps);
-  float depthDome = clamp(-rawSdf / 0.48, 0.0, 1.0);
-  vec2 domeXY = clamp(grad * (1.0 - depthDome * 0.72) + qHead * 0.72, -0.98, 0.98);
-  float nz = sqrt(max(0.015, 1.0 - min(0.985, dot(domeXY, domeXY))));
-  vec3 worldN = normalize(vec3(domeXY, nz));
-
-  vec3 lightDir = normalize(vec3(-0.30 + uRot.x * 0.24, 0.50 - uRot.y * 0.22, 0.82));
-  float diff = clamp(dot(worldN, lightDir), 0.0, 1.0);
-  float fresnel = pow(1.0 - clamp(worldN.z, 0.0, 1.0), 2.15);
+  float rawSdf = evalSilhouetteSdf(q, pulse, t, energy);
+  float inkWisp = (fbm(q * 3.4 + vec2(t * 0.24, -t * 0.29)) - 0.5)
+    * (0.004 + 0.040 * lowerMask * smokeMask) * mistScale;
+  float sdf = rawSdf + inkWisp;
 
   float luma = dot(uBodyColor, vec3(0.2126, 0.7152, 0.0722));
   float isLight = smoothstep(0.45, 0.62, luma);
 
-  vec3 darkShaded = uBodyColor
-    + mix(vec3(0.08, 0.09, 0.13), uAccentColor * 0.44, 0.55) * pow(diff, 2.25) * (0.66 + 0.34 * energy)
-    + mix(vec3(0.24, 0.28, 0.36), uAccentColor, 0.42) * fresnel * (0.14 + 0.22 * uDark);
+  // Chromatic dispersion palette: electric cyan -> royal blue -> vivid violet -> warm magenta
+  vec3 cCyan = mix(vec3(0.13, 0.83, 0.94), uAccentColor, uCustomTint * 0.32);
+  vec3 cBlue = mix(vec3(0.23, 0.51, 0.96), uAccentColor, uCustomTint * 0.26);
+  vec3 cViolet = mix(vec3(0.55, 0.36, 0.96), uAccentColor, uCustomTint * 0.25);
+  vec3 cMagenta = mix(vec3(0.93, 0.28, 0.60), uAccentColor, uCustomTint * 0.30);
 
-  vec3 lightShadow = mix(uBodyColor * 0.93, uAccentColor, 0.25);
-  vec3 lightShaded = mix(lightShadow, uBodyColor, smoothstep(0.10, 0.86, diff));
-  lightShaded = mix(lightShaded, uBodyColor, fresnel * 0.62);
+  // Outer smoky chromatic dispersion halo (straddling the ink-to-air boundary, suppressed on sharp ear tips)
+  float warp1 = fbm(q * 2.5 + vec2(t * 0.26, -t * 0.20));
+  float warp2 = fbm(q * 2.4 + vec2(-t * 0.18, t * 0.24) + 5.1);
 
-  vec3 color = mix(darkShaded, lightShaded, isLight);
+  // Optical prism offset: cyan-blue refracts along outer-left/crown mist, violet-magenta along inner-left/right/tail mist
+  vec2 dispAxis = rotCCW(vec2(-0.72, 0.48), sin(t * 0.35) * 0.45);
+  float sdfCool = sdf + dot(dispAxis, vec2(0.026, -0.022)) + (warp1 - 0.5) * 0.036;
+  float sdfWarm = sdf - dot(dispAxis, vec2(0.024, -0.020)) + (warp2 - 0.5) * 0.040;
 
-  if (uAura > 0.005) {
-    float n = fbm(worldN.xy * 2.1 + vec2(t * 0.20, -t * 0.16));
-    float wash = smoothstep(0.28, 0.82, n * 0.72 + fresnel * 0.55) * uAura * 0.50;
-    color = mix(color, uAccentColor, wash);
-  }
+  // On dark Abyss themes, allow a subtle whisper rim around the upper ear contour so the cat-ear silhouette separates cleanly from #05070A
+  float haloMask = mix(smokeMask, max(smokeMask, 0.19), uDark);
+  float coolBand = exp(-pow((sdfCool - 0.004) / 0.056, 2.0)) * haloMask;
+  float warmBand = exp(-pow((sdfWarm + 0.010) / 0.064, 2.0)) * haloMask;
 
-  vec3 cCyan = mix(vec3(0.14, 0.86, 0.98), uAccentColor, uCustomTint * 0.35);
-  vec3 cViolet = mix(vec3(0.54, 0.36, 0.98), uAccentColor, uCustomTint * 0.28);
-  vec3 cMagenta = mix(vec3(0.95, 0.27, 0.74), uAccentColor, uCustomTint * 0.32);
+  // Angular modulation so cyan-blue and violet-magenta dance organically around the smoky aura
+  float angle = atan(q.y + 0.06, q.x);
+  float coolWave = 0.5 + 0.5 * cos(angle - 2.35 + sin(t * 0.42) * 0.7 + warp1 * 1.4);
+  float warmWave = 0.5 + 0.5 * sin(angle * 1.3 + 0.6 - t * 0.38 + warp2 * 1.6);
 
-  if (uPrism > 0.004) {
-    float warpA = fbm(worldN.xy * 2.35 + vec2(t * 0.28, -t * 0.22));
-    float warpB = fbm(worldN.xy * 2.25 + vec2(-t * 0.19, t * 0.25) + 4.3);
-    vec2 flow = worldN.xy + vec2(warpA - 0.5, warpB - 0.5) * 0.62;
-    float phase = flow.x * 1.45 + flow.y * 1.15 - t * 0.52;
-    vec3 prism = mix(cCyan, cViolet, smoothstep(-0.45, 0.25, sin(phase * 1.8)));
-    prism = mix(prism, cMagenta, smoothstep(0.15, 0.88, sin(phase * 1.8 - 1.3)));
+  vec3 coolCol = mix(cBlue, cCyan, smoothstep(0.25, 0.85, coolWave));
+  vec3 warmCol = mix(cViolet, cMagenta, smoothstep(0.22, 0.82, warmWave));
 
-    float ribbon = smoothstep(0.18, 0.78, warpA * 0.68 + fresnel * 0.48 + depthDome * 0.22);
-    float prismAmt = ribbon * uPrism * mix(0.52, 0.36, isLight);
-    color = mix(color, prism, clamp(prismAmt, 0.0, 0.72));
-  }
+  float activeBoost = clamp(uPrism * 0.58 + uCompose * 0.32 + uAct * 0.46 + uScan * 0.38 + uAura * 0.45, 0.0, 0.85);
+  // Subtle living prism dispersion at rest (0.48 in Cloud, 0.62 in Abyss for crisp dark separation)
+  float baseDispersion = mix(0.48, 0.62, uDark) * (1.0 - uNeedsYou * 0.85) * (1.0 - uError * 0.85);
+  float chromaStrength = clamp(baseDispersion + activeBoost, 0.0, 1.15);
 
-  if (uCompose > 0.004) {
-    float browFocus = exp(-dot(qHead - vec2(uRot.x * 0.16, 0.06), qHead - vec2(uRot.x * 0.16, 0.06)) * 11.0);
-    vec3 focusTint = mix(cCyan, cViolet, 0.42);
-    color = mix(color, focusTint, clamp((browFocus * 0.30 + fresnel * 0.22) * uCompose, 0.0, 0.46));
-  }
+  float coolAlpha = coolBand * (0.38 + 0.62 * coolWave) * chromaStrength;
+  float warmAlpha = warmBand * (0.42 + 0.58 * warmWave) * chromaStrength;
 
-  if (uAct > 0.004) {
-    float pulseWave = 0.5 + 0.5 * sin(t * 4.2);
-    float coreBand = smoothstep(0.52, 0.04, length(qHead)) * (0.28 + 0.42 * pulseWave);
-    vec3 actTint = mix(cCyan, cViolet, 0.5 + 0.5 * sin(t * 2.1));
-    color = mix(color, actTint, clamp((coreBand * 0.42 + fresnel * 0.32) * uAct, 0.0, 0.58));
+  // Needs-You warm amber-gold smoky aura & Error restrained crimson rim aura
+  vec3 amberCol = mix(vec3(0.96, 0.60, 0.12), vec3(1.0, 0.82, 0.38), warmWave);
+  float amberHalo = exp(-pow((sdf + 0.004) / 0.066, 2.0)) * haloMask * (0.72 + 0.28 * sin(t * 2.2)) * uNeedsYou;
+
+  vec3 errCol = mix(vec3(0.82, 0.14, 0.24), vec3(0.96, 0.32, 0.40), coolWave);
+  float errHalo = exp(-pow((sdf + 0.002) / 0.062, 2.0)) * haloMask * uError;
+
+  // Solid velvety body mask + dark smoky ink skirt so Cloud chromatic halo looks like refracted dark ink mist
+  float edgeWidth = mix(0.011, 0.024 + 0.058 * uMist, lowerMask * smokeMask);
+  float inkAlpha = 1.0 - smoothstep(-edgeWidth * 0.65, edgeWidth * 0.90, sdf);
+  float smokeSkirt = exp(-pow(max(0.0, sdf) / (0.055 + 0.035 * lowerMask), 1.65)) * smokeMask * 0.42 * (1.0 - isLight);
+
+  // Dark ink body: 100% pure matte velvety void black across the entire inner head & ear seams
+  // (ZERO SDF-gradient pinch crease and ZERO grey rubber-ball specular lighting!).
+  vec3 darkCore = uBodyColor * 0.85;
+  // Light porcelain body: gentle soft dome shading without ear-seam creases
+  float softDome = clamp(1.0 - length(q * vec2(1.0, 1.05)) * 0.85, 0.0, 1.0);
+  vec3 lightCore = mix(mix(uBodyColor * 0.94, uAccentColor, 0.20), uBodyColor, smoothstep(0.05, 0.85, softDome));
+  vec3 baseBody = mix(darkCore, lightCore, isLight);
+
+  // Protect deep void-black eye & inner-face contrast: chromatic tint only kisses the outer penumbra (sdf > -0.075)
+  float innerVoidLock = smoothstep(-0.015, -0.085, sdf);
+  float penumbraMask = (1.0 - innerVoidLock) * smokeMask;
+
+  vec3 bodyCol = baseBody;
+  bodyCol = mix(bodyCol, warmCol, clamp(warmAlpha * 0.68 * penumbraMask, 0.0, 0.68));
+  bodyCol = mix(bodyCol, coolCol, clamp(coolAlpha * 0.64 * penumbraMask, 0.0, 0.66));
+
+  if (uPrism > 0.01 || uAct > 0.01) {
+    float swirl = fbm(q * 2.8 + vec2(t * 0.36, -t * 0.30));
+    vec3 aurora = mix(cCyan, cViolet, smoothstep(0.2, 0.75, swirl));
+    aurora = mix(aurora, cMagenta, smoothstep(0.45, 0.92, 1.0 - swirl));
+    float actPulse = uAct > 0.01 ? (0.65 + 0.35 * sin(t * 4.2)) : 1.0;
+    float rimAurora = smoothstep(-0.14, 0.02, sdf) * smokeMask * max(uPrism, uAct * 0.85) * actPulse;
+    bodyCol = mix(bodyCol, aurora, clamp(rimAurora * mix(0.62, 0.42, isLight), 0.0, 0.64));
   }
 
   if (uScan > 0.004) {
-    float diag = qHead.x * 0.74 + qHead.y * 0.67;
-    float sweep = mix(-0.74, 0.74, fract(t * 0.46));
+    float diag = q.x * 0.74 + q.y * 0.67;
+    float sweep = mix(-0.72, 0.72, fract(t * 0.48));
     float delta = diag - sweep;
-    float scanCore = exp(-delta * delta * 96.0);
-    float scanTrail = exp(-max(0.0, -delta) * 7.2) * step(delta, 0.0) * 0.46;
-    vec3 scanCol = mix(cMagenta, cCyan, smoothstep(-0.14, 0.06, delta));
-    scanCol = mix(scanCol, vec3(0.96, 0.99, 1.0), scanCore * 0.45);
-    float scanMask = clamp((scanCore * 0.92 + scanTrail) * uScan, 0.0, 0.88);
-    color = mix(color, scanCol, scanMask);
+    float scanCore = exp(-delta * delta * 110.0);
+    float scanTrail = exp(-max(0.0, -delta) * 7.8) * step(delta, 0.0) * 0.42;
+    vec3 scanCol = mix(cMagenta, cCyan, smoothstep(-0.12, 0.05, delta));
+    // Keep inner eye zone crisp (cap interior mix at 0.56 so pure-white eyes stay unmistakable)
+    float scanCap = mix(0.84, 0.54, innerVoidLock);
+    float scanAmt = clamp((scanCore * 0.90 + scanTrail) * uScan, 0.0, scanCap);
+    bodyCol = mix(bodyCol, scanCol, scanAmt);
   }
 
   if (uNeedsYou > 0.004) {
-    float amberBreath = 0.5 + 0.5 * sin(t * 2.15);
-    vec3 warmCore = vec3(0.96, 0.62, 0.16);
-    vec3 warmRim = vec3(1.0, 0.82, 0.42);
-    vec3 amberCol = mix(warmCore, warmRim, fresnel * 0.65 + amberBreath * 0.35);
-    float amberAmt = (depthDome * 0.34 + fresnel * 0.52) * (0.68 + 0.32 * amberBreath) * uNeedsYou;
-    color = mix(color, amberCol, clamp(amberAmt * mix(0.76, 0.52, isLight), 0.0, 0.68));
+    bodyCol = mix(bodyCol, amberCol, clamp(amberHalo * 0.82 * (1.0 - innerVoidLock * 0.82), 0.0, 0.72));
   }
 
   if (uError > 0.004) {
-    vec3 crimsonRim = mix(vec3(0.84, 0.20, 0.25), vec3(0.88, 0.26, 0.30), isLight);
-    vec3 crimsonCore = mix(vec3(0.24, 0.04, 0.06), vec3(0.99, 0.88, 0.89), isLight);
-    color = mix(color, crimsonCore, uError * 0.36);
-    color = mix(color, crimsonRim, clamp(fresnel * 0.78 * uError, 0.0, 0.72));
+    bodyCol = mix(bodyCol, errCol, clamp(errHalo * 0.85 * (1.0 - innerVoidLock * 0.78), 0.0, 0.74));
   }
 
-  gl_FragColor = vec4(color * bodyAlpha, bodyAlpha);
+  // Composite outer chromatic dispersion + dark ink-smoke skirt around the velvety ink silhouette
+  vec3 smokeTint = mix(darkCore, mix(cViolet, cBlue, 0.5) * 0.22, 0.55);
+  vec3 haloPremul =
+    smokeTint * smokeSkirt +
+    coolCol * (coolAlpha * 0.58) +
+    warmCol * (warmAlpha * 0.60) +
+    amberCol * (amberHalo * 0.76) +
+    errCol * (errHalo * 0.76);
+  float haloAlpha = clamp(
+    smokeSkirt + coolAlpha * 0.52 + warmAlpha * 0.54 + amberHalo * 0.70 + errHalo * 0.70,
+    0.0,
+    0.88
+  );
+
+  // Over operator: solid velvety ink body sits cleanly over the outer chromatic mist halo
+  vec3 outPremul = bodyCol * inkAlpha + haloPremul * (1.0 - inkAlpha);
+  float outAlpha = clamp(inkAlpha + haloAlpha * (1.0 - inkAlpha), 0.0, 1.0);
+
+  gl_FragColor = vec4(outPremul, outAlpha);
 }
 `;
 
@@ -339,6 +376,7 @@ uniform float uTime;
 uniform float uRoll;
 uniform float uEnergy;
 uniform float uMist;
+uniform float uSilhouette;
 
 float hash(vec2 p) {
   return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
@@ -362,32 +400,35 @@ vec2 rotCCW(vec2 v, float a) {
 
 void main() {
   vec2 p = vUv * 2.0 - 1.0;
-  p.y -= 0.045;
+  p.y -= 0.02;
   vec2 pr = rotCCW(p, uRoll);
 
-  float mistMod = noise(pr * 2.8 + vec2(uTime * 0.20, -uTime * 0.26));
-  float verticalWeight = smoothstep(0.24, -0.54, pr.y);
-  float crownSoft = 0.12 * smoothstep(0.28, 0.62, length(pr));
-  float blurWeight = clamp(verticalWeight + crownSoft + (mistMod - 0.5) * 0.12 * verticalWeight, 0.0, 1.0);
+  // Keep triangular cat-ear peaks crisp while crown valley, cheeks, and wispy lower tail billow into ink smoke
+  float earPeakSharpness = smoothstep(0.12, 0.36, pr.y) * smoothstep(0.15, 0.34, abs(pr.x)) * uSilhouette;
+  float mistMod = noise(pr * 2.6 + vec2(uTime * 0.20, -uTime * 0.25));
+  float verticalSmoke = smoothstep(0.34, -0.52, pr.y);
+  float valleyMist = smoothstep(0.26, 0.0, abs(pr.x)) * smoothstep(0.05, 0.36, pr.y) * 0.42 * uSilhouette;
+  float rawWeight = clamp(verticalSmoke + valleyMist + (mistMod - 0.5) * 0.14 * verticalSmoke, 0.0, 1.0);
+  float blurWeight = rawWeight * (1.0 - 0.88 * earPeakSharpness);
 
-  float maxRadius = mix(0.006, 0.108, uMist) + 0.010 * uEnergy * uMist;
-  float radius = mix(0.0045, maxRadius, blurWeight * blurWeight);
+  float maxRadius = mix(0.008, 0.106, uMist) + 0.012 * uEnergy * uMist;
+  float radius = mix(0.0035, maxRadius, pow(blurWeight, 1.45));
 
   const float GOLDEN = 2.39996323;
   vec4 acc = vec4(0.0);
   float wSum = 0.0;
 
   vec4 center = texture2D(uTex, vUv);
-  acc += center * 1.65;
-  wSum += 1.65;
+  acc += center * 1.55;
+  wSum += 1.55;
 
-  for (int i = 1; i <= 20; i++) {
+  for (int i = 1; i <= 22; i++) {
     float fi = float(i);
-    float frac = sqrt(fi / 20.0);
+    float frac = sqrt(fi / 22.0);
     float ang = fi * GOLDEN + uTime * 0.10;
     vec2 off = vec2(cos(ang), sin(ang)) * (frac * radius);
-    off.y -= blurWeight * 0.0065 * uMist * frac;
-    float w = exp(-frac * frac * 2.15);
+    off.y -= blurWeight * 0.0075 * uMist * frac;
+    float w = exp(-frac * frac * 2.05);
     vec2 sampleUv = clamp(vUv + off, vec2(0.002), vec2(0.998));
     acc += texture2D(uTex, sampleUv) * w;
     wSum += w;
@@ -641,12 +682,30 @@ export function ZeroSpiritOrb({
       roll: gl.getUniformLocation(blurProg, 'uRoll'),
       energy: gl.getUniformLocation(blurProg, 'uEnergy'),
       mist: gl.getUniformLocation(blurProg, 'uMist'),
+      silhouette: gl.getUniformLocation(blurProg, 'uSilhouette'),
     };
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const canvasPx = Math.round(108 * dpr);
-    canvas.width = canvasPx;
-    canvas.height = canvasPx;
+    const syncCanvasBackingSize = () => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const hostSize = rootRef.current?.clientWidth || 62;
+      const targetPx = Math.max(84, Math.min(256, Math.round(hostSize * 1.74 * dpr)));
+      if (canvas.width !== targetPx || canvas.height !== targetPx) {
+        canvas.width = targetPx;
+        canvas.height = targetPx;
+      }
+      return targetPx;
+    };
+
+    let canvasPx = syncCanvasBackingSize();
+    const resizeObs =
+      typeof ResizeObserver !== 'undefined' && rootRef.current
+        ? new ResizeObserver(() => {
+            canvasPx = syncCanvasBackingSize();
+          })
+        : null;
+    if (resizeObs && rootRef.current) {
+      resizeObs.observe(rootRef.current);
+    }
 
     let simTime = Math.random() * 10;
     let lastTs = performance.now();
@@ -678,8 +737,9 @@ export function ZeroSpiritOrb({
     let poseUntil = 0;
     let idlePose = { yaw: 0, pitch: 0, roll: 0 };
 
-    const EYE_THETA = 0.335;
-    const EYE_PHI = -0.04;
+    // Wide-set expressive Inkling eyes matching ref_contact_sheet.png while staying cleanly inside the cheek at full 3D yaw
+    const EYE_THETA = 0.43;
+    const EYE_PHI = -0.05;
     const leftBase = {
       x: Math.sin(-EYE_THETA) * Math.cos(EYE_PHI),
       y: Math.sin(EYE_PHI),
@@ -706,7 +766,7 @@ export function ZeroSpiritOrb({
         const dir = Math.random() < 0.5 ? -1 : 1;
         idlePose = {
           yaw: dir * (0.32 + Math.random() * 0.22),
-          pitch: (Math.random() - 0.55) * 0.20,
+          pitch: (Math.random() - 0.55) * 0.18,
           roll: dir * (0.10 + Math.random() * 0.10),
         };
         poseUntil = now + 1500 + Math.random() * 1400;
@@ -738,32 +798,32 @@ export function ZeroSpiritOrb({
         wantPitch = 0.05;
         wantRoll = shake * 0.26;
       } else if (curState === 'scanning') {
-        wantYaw = reducedMotion ? 0 : Math.sin(simTime * 2.15) * 0.36;
-        wantPitch = 0.24 + (reducedMotion ? 0 : Math.cos(simTime * 1.4) * 0.05);
-        wantRoll = wantYaw * 0.22;
+        wantYaw = reducedMotion ? 0 : Math.sin(simTime * 2.15) * 0.34;
+        wantPitch = 0.22 + (reducedMotion ? 0 : Math.cos(simTime * 1.4) * 0.05);
+        wantRoll = wantYaw * 0.20;
       } else if (curState === 'acting') {
-        wantYaw = reducedMotion ? 0 : Math.sin(simTime * 1.85) * 0.46;
-        wantPitch = reducedMotion ? 0 : Math.cos(simTime * 1.35) * 0.14;
-        wantRoll = reducedMotion ? 0 : Math.sin(simTime * 1.15) * 0.15;
+        wantYaw = reducedMotion ? 0 : Math.sin(simTime * 1.85) * 0.44;
+        wantPitch = reducedMotion ? 0 : Math.cos(simTime * 1.35) * 0.13;
+        wantRoll = reducedMotion ? 0 : Math.sin(simTime * 1.15) * 0.14;
       } else if (curState === 'thinking') {
-        wantYaw = reducedMotion ? 0.14 : Math.sin(simTime * 1.1) * 0.34 + 0.15;
-        wantPitch = -0.22 + (reducedMotion ? 0 : Math.cos(simTime * 0.82) * 0.08);
-        wantRoll = 0.12 + (reducedMotion ? 0 : Math.sin(simTime * 0.78) * 0.08);
+        wantYaw = reducedMotion ? 0.14 : Math.sin(simTime * 1.1) * 0.32 + 0.14;
+        wantPitch = -0.20 + (reducedMotion ? 0 : Math.cos(simTime * 0.82) * 0.08);
+        wantRoll = 0.11 + (reducedMotion ? 0 : Math.sin(simTime * 0.78) * 0.08);
       } else if (curState === 'composing') {
         wantYaw = pointerRef.current.active ? pointerRef.current.x * 0.32 : 0;
-        wantPitch = 0.08;
+        wantPitch = 0.07;
         wantRoll = wantYaw * 0.16;
       } else if (curState === 'needs_you') {
         wantYaw = pointerRef.current.active ? pointerRef.current.x * 0.24 : 0;
-        wantPitch = -0.04;
+        wantPitch = -0.03;
         wantRoll = 0;
       } else if (isSleeping) {
-        wantYaw = -0.18;
-        wantPitch = 0.16;
+        wantYaw = 0.12;
+        wantPitch = 0.08;
         wantRoll = SLEEP_TILT_RAD;
       } else if (pointerRef.current.active) {
-        wantYaw = pointerRef.current.x * 0.62;
-        wantPitch = pointerRef.current.y * 0.30;
+        wantYaw = pointerRef.current.x * 0.58;
+        wantPitch = pointerRef.current.y * 0.28;
         wantRoll = pointerRef.current.x * 0.18;
       } else if (now < poseUntil) {
         wantYaw = idlePose.yaw;
@@ -805,8 +865,8 @@ export function ZeroSpiritOrb({
                 : isHovered
                   ? 0.68
                   : isSleeping
-                    ? 0.08
-                    : 0.22;
+                    ? 0.10
+                    : 0.24;
 
       const targetPrism =
         curState === 'thinking'
@@ -816,9 +876,9 @@ export function ZeroSpiritOrb({
             : curState === 'scanning'
               ? 0.64
               : curState === 'composing'
-                ? 0.38
+                ? 0.44
                 : isHovered && curState === 'idle'
-                  ? 0.26
+                  ? 0.42
                   : 0.0;
       const targetScan = curState === 'scanning' ? 1.0 : 0.0;
       const targetAct = curState === 'acting' ? 1.0 : 0.0;
@@ -900,11 +960,12 @@ export function ZeroSpiritOrb({
       gl.uniform1f(bU.roll, roll);
       gl.uniform1f(bU.energy, energy);
       gl.uniform1f(bU.mist, curMist);
+      gl.uniform1f(bU.silhouette, silhouetteMix);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
 
       const cx = 50;
-      const cy = 49;
-      const rSvg = curState === 'composing' ? 26.4 : 25.2;
+      const cy = 49.5;
+      const rSvg = curState === 'composing' ? 24.4 : 23.6;
       const rollDeg = (roll * 180) / Math.PI;
       const blinking = !reducedMotion && now < blinkEndAt;
 
@@ -921,13 +982,13 @@ export function ZeroSpiritOrb({
 
       const pupilBoost =
         curState === 'composing'
-          ? 1.18
+          ? 1.15
           : curState === 'needs_you'
-            ? 1.10
+            ? 1.08
             : isHovered
               ? 1.07
               : 1.0;
-      const baseR = 3.35 * pupilBoost;
+      const baseR = 4.05 * pupilBoost;
 
       const eyeMode = isSleeping ? 'sleep' : curStyle.eyeStyle;
 
@@ -938,17 +999,17 @@ export function ZeroSpiritOrb({
             : eyeMode === 'calm'
               ? 1.18
               : curState === 'scanning'
-                ? 1.12
+                ? 1.10
                 : 1.0;
         const ryScale =
           eyeMode === 'oval'
-            ? 1.32
+            ? 1.30
             : eyeMode === 'calm'
               ? 0.48
               : curState === 'scanning'
-                ? 0.74
+                ? 0.76
                 : 1.0;
-        const ryFinal = blinking ? 0.35 : baseR * ryScale;
+        const ryFinal = blinking ? 0.42 : baseR * ryScale;
 
         leftEllipseRef.current.setAttribute('cx', lx.toFixed(2));
         leftEllipseRef.current.setAttribute('cy', ly.toFixed(2));
@@ -984,13 +1045,35 @@ export function ZeroSpiritOrb({
             'transform',
             `rotate(${rollDeg.toFixed(2)} ${rx.toFixed(2)} ${ry.toFixed(2)})`,
           );
+        } else if (eyeMode === 'sleep') {
+          const lw = 3.45 * lScaleX;
+          const rw = 3.45 * rScaleX;
+          const lRy = 2.95;
+          const rRy = 2.95;
+          const yOff = -0.6;
+          // True semicircular downward crescent arcs (◡ ◡) aligned parallel with the tilted head
+          leftPathRef.current.setAttribute(
+            'd',
+            `M ${(lx - lw).toFixed(2)} ${(ly + yOff).toFixed(2)} A ${lw.toFixed(2)} ${lRy.toFixed(2)} 0 0 0 ${(lx + lw).toFixed(2)} ${(ly + yOff).toFixed(2)}`,
+          );
+          leftPathRef.current.setAttribute(
+            'transform',
+            `rotate(${rollDeg.toFixed(2)} ${lx.toFixed(2)} ${ly.toFixed(2)})`,
+          );
+
+          rightPathRef.current.setAttribute(
+            'd',
+            `M ${(rx - rw).toFixed(2)} ${(ry + yOff).toFixed(2)} A ${rw.toFixed(2)} ${rRy.toFixed(2)} 0 0 0 ${(rx + rw).toFixed(2)} ${(ry + yOff).toFixed(2)}`,
+          );
+          rightPathRef.current.setAttribute(
+            'transform',
+            `rotate(${rollDeg.toFixed(2)} ${rx.toFixed(2)} ${ry.toFixed(2)})`,
+          );
         } else {
-          const lw = 3.35 * lScaleX;
-          const rw = 3.35 * rScaleX;
-          // In 'sleep' mode: happy closed downward crescent-arc eyes (◡ ◡, positive curveDy);
-          // in 'happy' mode: cheerful upward smile arcs (◠ ◠, negative curveDy).
-          const curveDy = eyeMode === 'happy' ? (blinking ? -1.2 : -3.4) : 3.45;
-          const yOff = eyeMode === 'happy' ? 1.1 : -0.4;
+          const lw = 3.55 * lScaleX;
+          const rw = 3.55 * rScaleX;
+          const curveDy = blinking ? -1.3 : -3.8;
+          const yOff = 1.2;
           leftPathRef.current.setAttribute(
             'd',
             `M ${(lx - lw).toFixed(2)} ${(ly + yOff).toFixed(2)} Q ${lx.toFixed(2)} ${(ly + yOff + curveDy).toFixed(2)} ${(lx + lw).toFixed(2)} ${(ly + yOff).toFixed(2)}`,
@@ -1036,6 +1119,7 @@ export function ZeroSpiritOrb({
 
     return () => {
       renderOnceRef.current = null;
+      resizeObs?.disconnect();
       window.cancelAnimationFrame(rafId);
       gl.deleteBuffer(quadBuf);
       gl.deleteFramebuffer(fbo);
@@ -1064,7 +1148,6 @@ export function ZeroSpiritOrb({
   const usesPathEyes =
     effectiveEyeMode === 'sleep' || effectiveEyeMode === 'happy' || effectiveEyeMode === 'spark';
   const isFilledPath = effectiveEyeMode === 'spark';
-  const showWakeGlyph = visualState === 'idle' && hovered;
   const showHoverActRing = visualState === 'acting' && hovered;
 
   return (
@@ -1100,18 +1183,18 @@ export function ZeroSpiritOrb({
           <g className="zero-orb__eyes">
             <path
               ref={leftPathRef}
-              d="M 38.2 48.6 Q 41.5 52.05 44.8 48.6"
+              d="M 36.6 50.1 A 3.45 2.95 0 0 0 43.5 50.1"
               fill={isFilledPath ? style.eyeColor : 'none'}
               stroke={isFilledPath ? 'none' : style.eyeColor}
-              strokeWidth="1.95"
+              strokeWidth="1.75"
               strokeLinecap="round"
             />
             <path
               ref={rightPathRef}
-              d="M 55.2 48.6 Q 58.5 52.05 61.8 48.6"
+              d="M 56.5 50.1 A 3.45 2.95 0 0 0 63.4 50.1"
               fill={isFilledPath ? style.eyeColor : 'none'}
               stroke={isFilledPath ? 'none' : style.eyeColor}
-              strokeWidth="1.95"
+              strokeWidth="1.75"
               strokeLinecap="round"
             />
           </g>
@@ -1119,36 +1202,22 @@ export function ZeroSpiritOrb({
           <g className="zero-orb__eyes">
             <ellipse
               ref={leftEllipseRef}
-              cx="41.5"
-              cy="49"
-              rx="3.35"
-              ry="3.35"
+              cx="40.05"
+              cy="50.68"
+              rx="4.05"
+              ry="4.05"
               fill={style.eyeColor}
             />
             <ellipse
               ref={rightEllipseRef}
-              cx="58.5"
-              cy="49"
-              rx="3.35"
-              ry="3.35"
+              cx="59.95"
+              cy="50.68"
+              rx="4.05"
+              ry="4.05"
               fill={style.eyeColor}
             />
           </g>
         )}
-
-        {showWakeGlyph ? (
-          <g className="zero-orb__wake-glyph" aria-hidden="true">
-            <path
-              d="M 46.2 63.4 L 50 60.4 L 53.8 63.4"
-              fill="none"
-              stroke={style.eyeColor}
-              strokeOpacity="0.86"
-              strokeWidth="1.65"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </g>
-        ) : null}
 
         {showHoverActRing ? (
           <g ref={spinnerRef} aria-hidden="true">

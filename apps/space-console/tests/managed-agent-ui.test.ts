@@ -1468,7 +1468,11 @@ test('v0.4 Spirit Orb 8-state machine, shadow-spirit silhouette, Edge-Rail exclu
     );
     assert.match(orbHtml, new RegExp(`data-visual="${st}"`));
     if (st === 'idle') {
-      assert.match(orbHtml, /zero-orb__wake-glyph/, 'Hovered idle Spirit Orb renders wake glyph');
+      assert.doesNotMatch(
+        orbHtml,
+        /zero-orb__wake-glyph/,
+        'Hovered idle Spirit Orb never draws a frown-mouth chevron on the face',
+      );
     }
     if (st === 'acting') {
       assert.match(orbHtml, /zero-orb__spinner/, 'Hovered acting Spirit Orb renders arc ring');

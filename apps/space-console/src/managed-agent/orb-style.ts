@@ -35,11 +35,11 @@ export const ORB_PRESETS: readonly OrbPresetItem[] = [
   {
     preset: 'ink',
     silhouette: 'spirit',
-    bodyColor: '#07080d',
+    bodyColor: '#040509',
     accentColor: '#2c3244',
     eyeColor: '#ffffff',
     eyeStyle: 'dot',
-    mistSoftness: 0.58,
+    mistSoftness: 0.62,
     auraIntensity: 0,
   },
   {
