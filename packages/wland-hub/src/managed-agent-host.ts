@@ -391,6 +391,7 @@ export interface ManagedAgentHostDeps {
     | ManagedAgentBackend
     | ((ctx: ManagedAgentBackendFactoryContext) => ManagedAgentBackend);
   defaultBackendHooks?: DefaultManagedBackendHooks;
+  extraTools?: readonly FxAgentHostTool[];
 }
 
 export interface ManagedAgentHost {
@@ -2369,6 +2370,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     makeWholeComputerTool('human_takeover', { idempotent: false, writes: true }),
     hi0PresentTool,
     ...desktopCustomizationTools,
+    ...(deps.extraTools ?? []),
   ];
 
   /**
