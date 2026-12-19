@@ -12,6 +12,7 @@ export * from './adaptive-effort.js';
 export * from './prompts.js';
 export * from './desktop-customization.js';
 export * from './fx-driver.js';
+export * from './duplex-sidecar.js';
 export type {
   ManagedDriverEvent,
   ManagedEventEnvelope,

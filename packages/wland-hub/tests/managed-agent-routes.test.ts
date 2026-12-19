@@ -1,12 +1,21 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { createServer, request as httpRequest, type Server } from 'node:http';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  createServer,
+  request as httpRequest,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import type { FxToolResult } from '@hi0/managed-agent';
 import type { ManagedSessionEvent } from '@hi0/protocol';
-import { convertMcpToolResponseToFxResult } from '../src/managed-agent-host.js';
+import {
+  convertMcpToolResponseToFxResult,
+  createDurableManagedAgentBackend,
+} from '../src/managed-agent-host.js';
 import { McpViewerGrantStore } from '../src/mcp-app.js';
 import { createHubServer } from '../src/server.js';
 import type { VmStatus } from '../src/vm-driver.js';
@@ -944,5 +953,468 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     )) as FxToolResult;
     assert.equal(lockedWhole.isError, true);
     assert.match(lockedWhole.text, /HUMAN_IN_CONTROL/);
+  });
+
+  it('renames sessions via PATCH /api/managed/sessions/:id, emits session.updated, and enforces auth & CSRF headers on PATCH and POST /ask', async () => {
+    const baseDataDir = makeTempDir('rename-data');
+    const workspaceDir = makeTempDir('rename-ws');
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir,
+      workspaceDir,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
+
+    const created = hub.managedAgentHost.createSession({ title: 'Draft Exploration' });
+    const sessionPath = `/api/managed/sessions/${encodeURIComponent(created.id)}`;
+
+    // 1. Unauthenticated requests -> 401
+    const unauthPatch = await fetch(`${hub.url}${sessionPath}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Nope' }),
+    });
+    assert.equal(unauthPatch.status, 401);
+
+    const unauthAsk = await fetch(`${hub.url}${sessionPath}/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'status?' }),
+    });
+    assert.equal(unauthAsk.status, 401);
+
+    // 2. Spoofed Host, cross-site Origin, and Sec-Fetch-Site: cross-site -> 403
+    const sendRawHttp = (
+      method: string,
+      path: string,
+      headers: Record<string, string>,
+      body: string,
+    ) =>
+      new Promise<number>((resolveStatus, rejectErr) => {
+        const req = httpRequest(
+          {
+            host: '127.0.0.1',
+            port: hub.port,
+            method,
+            path,
+            headers: {
+              ...headers,
+              'Content-Length': String(Buffer.byteLength(body)),
+            },
+          },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolveStatus(res.statusCode ?? 0));
+          },
+        );
+        req.on('error', rejectErr);
+        req.end(body);
+      });
+
+    for (const [method, path] of [
+      ['PATCH', sessionPath],
+      ['POST', `${sessionPath}/ask`],
+    ] as const) {
+      const payload = JSON.stringify({ title: 'Spoofed', text: 'status?' });
+      assert.equal(
+        await sendRawHttp(
+          method,
+          path,
+          { ...authHeaders, Host: 'evil.example.com' },
+          payload,
+        ),
+        403,
+      );
+      assert.equal(
+        await sendRawHttp(
+          method,
+          path,
+          { ...authHeaders, Origin: 'https://evil.example.com' },
+          payload,
+        ),
+        403,
+      );
+      assert.equal(
+        await sendRawHttp(
+          method,
+          path,
+          { ...authHeaders, 'Sec-Fetch-Site': 'cross-site' },
+          payload,
+        ),
+        403,
+      );
+    }
+
+    // 3. Empty title -> 400; unknown session -> 404
+    const emptyPatch = await fetch(`${hub.url}${sessionPath}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ title: '   ' }),
+    });
+    assert.equal(emptyPatch.status, 400);
+
+    const missingPatch = await fetch(
+      `${hub.url}/api/managed/sessions/wrun_000000000000000000000000`,
+      {
+        method: 'PATCH',
+        headers: authHeaders,
+        body: JSON.stringify({ title: 'Valid' }),
+      },
+    );
+    assert.equal(missingPatch.status, 404);
+
+    // 4. Valid PATCH renames session in SQLite and emits monotonic `session.updated` on SSE
+    const sse = await openSseReader(
+      `${hub.url}/api/managed/events?sessionId=${encodeURIComponent(created.id)}`,
+      { 'X-Hi0-Session-Token': hub.sessionToken },
+    );
+
+    const patchRes = await fetch(`${hub.url}${sessionPath}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ title: '  Q4 Financial Audit  ' }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patchJson = (await patchRes.json()) as {
+      ok: boolean;
+      session: { id: string; title: string };
+    };
+    assert.equal(patchJson.ok, true);
+    assert.equal(patchJson.session.title, 'Q4 Financial Audit');
+
+    const updatedEv = await sse.waitForEvent(
+      (ev) => ev.type === 'session.updated' && ev.session.title === 'Q4 Financial Audit',
+    );
+    assert.equal(updatedEv.sessionId, created.id);
+    sse.destroy();
+
+    const getRes = await fetch(`${hub.url}${sessionPath}`, { headers: authHeaders });
+    assert.equal(getRes.status, 200);
+    const getJson = (await getRes.json()) as { session: { title: string } };
+    assert.equal(getJson.session.title, 'Q4 Financial Audit');
+  });
+
+  it('runs concurrent full-duplex sidecar ask (<300ms) + turn.heartbeat over durable SQLite + libfx while a 2s worker tool finishes uninterrupted', async () => {
+    const baseDataDir = makeTempDir('duplex-data');
+    const workspaceDir = makeTempDir('duplex-ws');
+
+    const readMockJson = async (req: IncomingMessage): Promise<Record<string, unknown>> => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const raw = Buffer.concat(chunks).toString('utf8');
+      return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    };
+
+    const writeMockOpenAiSse = (
+      res: ServerResponse,
+      opts: {
+        contentChunks?: string[];
+        toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+      },
+    ) => {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+      });
+      const id = `cmpl_${Date.now()}`;
+      const emitDelta = (delta: Record<string, unknown>, finishReason: string | null = null) => {
+        res.write(
+          `data: ${JSON.stringify({
+            id,
+            object: 'chat.completion.chunk',
+            choices: [{ index: 0, delta, finish_reason: finishReason }],
+          })}\n\n`,
+        );
+      };
+      emitDelta({ role: 'assistant' });
+      for (const part of opts.contentChunks ?? []) {
+        emitDelta({ content: part });
+      }
+      if (opts.toolCalls && opts.toolCalls.length > 0) {
+        opts.toolCalls.forEach((tc, index) => {
+          emitDelta({
+            tool_calls: [
+              {
+                index,
+                id: tc.id,
+                type: 'function',
+                function: {
+                  name: tc.name,
+                  arguments: JSON.stringify(tc.arguments),
+                },
+              },
+            ],
+          });
+        });
+        emitDelta({}, 'tool_calls');
+      } else {
+        emitDelta({}, 'stop');
+      }
+      res.write('data: [DONE]\n\n');
+      res.end();
+    };
+
+    let workerCalls = 0;
+    let lastSidecarText = '';
+    let lastSidecarHasImage = false;
+    let lastSidecarHasTools = true;
+
+    const mockLlmServer: Server = createServer(async (req, res) => {
+      if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+        const body = await readMockJson(req);
+        const msgs = Array.isArray(body.messages) ? body.messages : [];
+        const flatParts: string[] = [];
+        let sawImage = false;
+        for (const m of msgs) {
+          if (!m || typeof m !== 'object') continue;
+          const c = (m as { content?: unknown }).content;
+          if (typeof c === 'string') flatParts.push(c);
+          else if (Array.isArray(c)) {
+            for (const block of c) {
+              if (!block || typeof block !== 'object') continue;
+              const b = block as Record<string, unknown>;
+              if (b.type === 'text' && typeof b.text === 'string') flatParts.push(b.text);
+              if (b.type === 'image_url') sawImage = true;
+            }
+          }
+        }
+        const joined = flatParts.join('\n');
+
+        if (joined.includes('<live_execution_snapshot>')) {
+          lastSidecarText = joined;
+          lastSidecarHasImage = sawImage;
+          lastSidecarHasTools = Array.isArray(body.tools) && body.tools.length > 0;
+          writeMockOpenAiSse(res, {
+            contentChunks: [
+              'Active marker: PHASE_ALPHA_4921 ',
+              'and file STEP_FILE_7711 (stage frame ok).',
+            ],
+          });
+          return;
+        }
+
+        workerCalls += 1;
+        if (workerCalls === 1) {
+          writeMockOpenAiSse(res, {
+            contentChunks: ['Starting 2s container pipeline.'],
+            toolCalls: [
+              {
+                id: 'call_pipeline_1',
+                name: 'shell',
+                arguments: { command: 'python3 /workspace/pipeline.py' },
+              },
+            ],
+          });
+          return;
+        }
+
+        writeMockOpenAiSse(res, {
+          contentChunks: ['Pipeline finished with 0 interruption.'],
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((r) => mockLlmServer.listen(0, '127.0.0.1', r));
+    closers.push(
+      () =>
+        new Promise<void>((resolveClose) => {
+          mockLlmServer.close(() => resolveClose());
+        }),
+    );
+    const llmPort = (mockLlmServer.address() as { port: number }).port;
+
+    let shellStartedResolve!: () => void;
+    const shellStartedPromise = new Promise<void>((r) => {
+      shellStartedResolve = r;
+    });
+    let shellAborted = false;
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir,
+      workspaceDir,
+      hostBrowser: null,
+      vm: {
+        status: async () => makeMockVmStatus(workspaceDir),
+        ensureRunning: async () => makeMockVmStatus(workspaceDir),
+        launchApp: async () => ({ ok: true, app: 'foot', pid: 1001 }),
+        reset: async () => makeMockVmStatus(workspaceDir),
+        execShell: async (_cmd, opts) => {
+          opts?.signal?.addEventListener(
+            'abort',
+            () => {
+              shellAborted = true;
+            },
+            { once: true },
+          );
+          opts?.onChunk?.('stdout', 'STDOUT_MARKER=PHASE_ALPHA_4921\n');
+          mkdirSync(join(workspaceDir, 'out'), { recursive: true });
+          writeFileSync(
+            join(workspaceDir, 'out', 'live-marker.txt'),
+            'STEP_FILE_7711_IN_PROGRESS\n',
+            'utf8',
+          );
+          shellStartedResolve();
+          await new Promise((r) => setTimeout(r, 1_900));
+          return {
+            exitCode: 0,
+            stdout: 'STDOUT_MARKER=PHASE_ALPHA_4921\nDONE\n',
+            stderr: '',
+          };
+        },
+      },
+      managedAgentBackend: (ctx) =>
+        createDurableManagedAgentBackend(ctx, {
+          heartbeatIntervalMs: 90,
+          hooks: {
+            captureStageFrame: async () => ({
+              mimeType: 'image/png',
+              data: TINY_PNG_BASE64,
+            }),
+          },
+        }),
+    });
+    closers.push(() => hub.close());
+
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
+
+    // Configure local OpenAI mock provider
+    const cfgRes = await fetch(`${hub.url}/api/managed/providers/config`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        provider: 'openai',
+        baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+        model: 'gpt-5.4',
+        apiKey: 'sk-duplex-route-key',
+        effortMode: 'low',
+      }),
+    });
+    assert.equal(cfgRes.status, 200);
+
+    const createRes = await fetch(`${hub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ title: 'Duplex Live Verification' }),
+    });
+    assert.equal(createRes.status, 201);
+    const { session } = (await createRes.json()) as { session: { id: string } };
+    const sessionPath = `/api/managed/sessions/${encodeURIComponent(session.id)}`;
+
+    // Warm up sidecar WASM agent once so the mid-tool latency measurement tests pure duplex execution
+    const warmupRes = await fetch(`${hub.url}${sessionPath}/ask`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: 'Ready?', includeStageFrame: false }),
+    });
+    assert.equal(warmupRes.status, 200);
+
+    const sse = await openSseReader(
+      `${hub.url}/api/managed/events?sessionId=${encodeURIComponent(session.id)}`,
+      { 'X-Hi0-Session-Token': hub.sessionToken },
+    );
+
+    // 1. Start 1.9s primary worker turn
+    const promptRes = await fetch(`${hub.url}${sessionPath}/prompt`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: 'Run multi-phase pipeline' }),
+    });
+    assert.equal(promptRes.status, 200);
+
+    await shellStartedPromise;
+
+    // 2. Confirm `turn.heartbeat` fires during the 1.9s silent tool execution
+    const heartbeatEv = (await sse.waitForEvent(
+      (ev) => ev.type === 'turn.heartbeat' && ev.phase === 'executing_tool',
+    )) as Extract<ManagedSessionEvent, { type: 'turn.heartbeat' }>;
+    assert.equal(heartbeatEv.activeToolName, 'shell');
+    assert.match(heartbeatEv.detail ?? '', /PHASE_ALPHA_4921/);
+
+    // 3. Fire concurrent POST /api/managed/sessions/:id/ask mid-tool (<300ms!)
+    const askT0 = Date.now();
+    const askRes = await fetch(`${hub.url}${sessionPath}/ask`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: '现在做到哪一步了？' }),
+    });
+    const askLatency = Date.now() - askT0;
+    assert.equal(askRes.status, 200);
+    assert.ok(askLatency < 300, `Expected POST /ask < 300ms, got ${askLatency}ms`);
+
+    const askJson = (await askRes.json()) as {
+      ok: boolean;
+      mode: string;
+      queryId: string;
+      answer: string;
+      durationMs: number;
+      activeTurnId?: string;
+    };
+    assert.equal(askJson.ok, true);
+    assert.equal(askJson.mode, 'ask');
+    assert.ok(askJson.activeTurnId);
+    assert.match(askJson.answer, /PHASE_ALPHA_4921/);
+    assert.match(askJson.answer, /STEP_FILE_7711/);
+
+    // Verify live stdout, recently written workspace file, and stage image reached the tool-free sidecar LLM
+    assert.equal(lastSidecarHasTools, false);
+    assert.equal(lastSidecarHasImage, true);
+    assert.match(lastSidecarText, /PHASE_ALPHA_4921/);
+    assert.match(lastSidecarText, /STEP_FILE_7711_IN_PROGRESS/);
+
+    // Also verify autoRouteAsk on POST /prompt routes pure status question to 'ask' while running!
+    const autoAskRes = await fetch(`${hub.url}${sessionPath}/prompt`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: 'what is the current progress?', autoRouteAsk: true }),
+    });
+    assert.equal(autoAskRes.status, 200);
+    const autoAskJson = (await autoAskRes.json()) as { mode: string; answer?: string };
+    assert.equal(autoAskJson.mode, 'ask');
+    assert.match(autoAskJson.answer ?? '', /PHASE_ALPHA_4921/);
+
+    await sse.waitForEvent(
+      (ev) => ev.type === 'sidecar.completed' && ev.queryId === askJson.queryId,
+    );
+
+    // 4. Primary worker turn finishes cleanly with 0 interruption
+    const completedEv = (await sse.waitForEvent(
+      (ev) => ev.type === 'turn.completed',
+    )) as Extract<ManagedSessionEvent, { type: 'turn.completed' }>;
+    assert.equal(shellAborted, false);
+    assert.match(completedEv.message?.text ?? '', /Pipeline finished with 0 interruption/);
+    sse.destroy();
+
+    const detailRes = await fetch(`${hub.url}${sessionPath}`, { headers: authHeaders });
+    const detailJson = (await detailRes.json()) as {
+      session: {
+        status: string;
+        messages: Array<{ role: string; text: string; mode?: string; sidecar?: boolean }>;
+      };
+    };
+    assert.equal(detailJson.session.status, 'idle');
+    assert.ok(
+      detailJson.session.messages.some(
+        (m) => m.sidecar === true && m.mode === 'ask' && m.text.includes('PHASE_ALPHA_4921'),
+      ),
+    );
+    assert.ok(
+      detailJson.session.messages.some(
+        (m) => !m.sidecar && m.text.includes('Pipeline finished with 0 interruption'),
+      ),
+    );
   });
 });

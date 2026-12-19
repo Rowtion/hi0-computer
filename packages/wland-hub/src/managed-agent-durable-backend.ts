@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import {
   AdaptiveEffortPolicy,
   BUILTIN_DEC_2026_CATALOG_MODELS,
+  classifyRunningInputIntent,
   composeManagedAgentInstructions,
   createSqliteDurability,
   EXTERNAL_CATALOG_CACHE_TTL_MS,
@@ -12,6 +13,7 @@ import {
   inferModelCapabilities,
   isValidManagedProviderId,
   MANAGED_PROVIDER_PRESETS,
+  ManagedDuplexSidecar,
   ManagedFxDriver,
   ManagedOAuthSessionManager,
   ManagedSessionStore,
@@ -28,6 +30,7 @@ import {
 } from '@hi0/managed-agent';
 import {
   MANAGED_EFFORT_MODES,
+  type ManagedAskResponse,
   type ManagedCatalogResponse,
   type ManagedEffortMode,
   type ManagedInputMode,
@@ -55,6 +58,8 @@ export interface DurableManagedAgentBackendOptions {
   dbPath?: string;
   /** Optional custom `fetch` for model requests / provider probes / OAuth flows in isolated tests. */
   fetchImpl?: typeof fetch;
+  /** Optional silent-gap heartbeat interval override in ms (defaults to `2500` ms). */
+  heartbeatIntervalMs?: number;
   /** Optional hooks for partial test overrides (`probeProvider`, `oauthDriver`). */
   hooks?: DefaultManagedBackendHooks;
 }
@@ -423,7 +428,100 @@ export function createDurableManagedAgentBackend(
         });
         return;
       }
+
+      case 'turn.heartbeat': {
+        store.appendEvent({
+          type: 'turn.heartbeat',
+          sessionId,
+          turnId: payload.turnId,
+          phase: payload.phase,
+          elapsedMs: payload.elapsedMs,
+          ...(payload.activeToolName ? { activeToolName: payload.activeToolName } : {}),
+          ...(payload.detail ? { detail: payload.detail } : {}),
+        });
+        return;
+      }
+
+      case 'sidecar.started': {
+        store.appendEvent({
+          type: 'sidecar.started',
+          sessionId,
+          queryId: payload.queryId,
+          question: payload.question,
+          ...(payload.activeTurnId ? { activeTurnId: payload.activeTurnId } : {}),
+        });
+        return;
+      }
+
+      case 'sidecar.delta': {
+        store.appendEvent({
+          type: 'sidecar.delta',
+          sessionId,
+          queryId: payload.queryId,
+          delta: payload.delta,
+        });
+        return;
+      }
+
+      case 'sidecar.completed': {
+        store.appendEvent({
+          type: 'sidecar.completed',
+          sessionId,
+          queryId: payload.queryId,
+          question: payload.question,
+          answer: payload.answer,
+          durationMs: payload.durationMs,
+        });
+        return;
+      }
+
+      case 'sidecar.failed': {
+        store.appendEvent({
+          type: 'sidecar.failed',
+          sessionId,
+          queryId: payload.queryId,
+          error: payload.error,
+        });
+        return;
+      }
     }
+  };
+
+  const resolveSessionProviderConfig = (sessionId?: string): ManagedResolvedProviderConfig => {
+    const activeCreds = store.getProviderCredentials();
+    if (sessionId) {
+      const sess = store.getSession(sessionId);
+      if (
+        sess &&
+        sess.provider !== activeCreds.provider &&
+        !store.isProviderConfigured(activeCreds.provider) &&
+        store.isProviderConfigured(sess.provider)
+      ) {
+        return toDriverProviderConfig(store.getProviderCredentials(sess.provider), sess.model);
+      }
+    }
+    return toDriverProviderConfig(activeCreds);
+  };
+
+  const persistRefreshedOAuth = (
+    providerId: 'codex' | 'grok',
+    refreshed: {
+      accessToken: string;
+      refreshToken?: string;
+      accountId?: string;
+      expiresAt?: number;
+    },
+  ): void => {
+    const prev = store.getProviderCredentials(providerId);
+    store.setOAuthCredentials(providerId, {
+      accessToken: refreshed.accessToken,
+      ...(refreshed.refreshToken ? { refreshToken: refreshed.refreshToken } : {}),
+      ...(refreshed.accountId || prev.oauth?.accountLabel
+        ? { accountLabel: refreshed.accountId ?? prev.oauth?.accountLabel }
+        : {}),
+      ...(refreshed.expiresAt !== undefined ? { expiresAt: refreshed.expiresAt } : {}),
+      setActive: false,
+    });
   };
 
   fxDriver = new ManagedFxDriver({
@@ -432,33 +530,13 @@ export function createDurableManagedAgentBackend(
     tools: factoryCtx.tools,
     effortPolicy,
     fetchImpl: options.fetchImpl,
-    resolveProviderConfig: (sessionId) => {
-      const activeCreds = store.getProviderCredentials();
-      if (sessionId) {
-        const sess = store.getSession(sessionId);
-        if (
-          sess &&
-          sess.provider !== activeCreds.provider &&
-          !store.isProviderConfigured(activeCreds.provider) &&
-          store.isProviderConfigured(sess.provider)
-        ) {
-          return toDriverProviderConfig(store.getProviderCredentials(sess.provider), sess.model);
-        }
-      }
-      return toDriverProviderConfig(activeCreds);
-    },
-    onOAuthCredentialsRefreshed: (providerId, refreshed) => {
-      const prev = store.getProviderCredentials(providerId);
-      store.setOAuthCredentials(providerId, {
-        accessToken: refreshed.accessToken,
-        ...(refreshed.refreshToken ? { refreshToken: refreshed.refreshToken } : {}),
-        ...(refreshed.accountId || prev.oauth?.accountLabel
-          ? { accountLabel: refreshed.accountId ?? prev.oauth?.accountLabel }
-          : {}),
-        ...(refreshed.expiresAt !== undefined ? { expiresAt: refreshed.expiresAt } : {}),
-        setActive: false,
-      });
-    },
+    ...(options.heartbeatIntervalMs !== undefined
+      ? { heartbeatIntervalMs: options.heartbeatIntervalMs }
+      : {}),
+    getLiveToolActivity: (sessionId, activeToolName) =>
+      factoryCtx.getLiveToolActivity?.(sessionId, activeToolName) ?? null,
+    resolveProviderConfig: resolveSessionProviderConfig,
+    onOAuthCredentialsRefreshed: persistRefreshedOAuth,
     instructions: ({ sessionId }) => {
       const sess = store.getSession(sessionId);
       const blueprint = sess ? store.getAgent(sess.agentId) : store.getAgent();
@@ -473,6 +551,60 @@ export function createDurableManagedAgentBackend(
     },
     emitEvent: (sessionId, payload) => {
       handleDriverEvent(sessionId, payload);
+    },
+  });
+
+  const duplexSidecar = new ManagedDuplexSidecar({
+    fetchImpl: options.fetchImpl,
+    resolveProviderConfig: resolveSessionProviderConfig,
+    onOAuthCredentialsRefreshed: persistRefreshedOAuth,
+    buildSnapshot: async (sessionId, snapOpts) => {
+      const sess = store.getSession(sessionId);
+      const recentMessages = store.listMessages(sessionId).slice(-6);
+      const isRunning = fxDriver.isSessionRunning(sessionId);
+      const activeTurn = fxDriver.getActiveTurnTelemetry(sessionId);
+      const stageFrame =
+        snapOpts?.includeStageFrame !== false
+          ? ((await hooks?.captureStageFrame?.(sessionId)) ??
+              (await factoryCtx.captureStageFrame?.(sessionId)) ??
+              null)
+          : null;
+      return {
+        sessionId,
+        ...(sess?.title ? { sessionTitle: sess.title } : {}),
+        isRunning,
+        recentMessages,
+        activeTurn,
+        stageFrame,
+      };
+    },
+    emitEvent: (sessionId, payload) => {
+      handleDriverEvent(sessionId, payload);
+    },
+    onCompleted: (outcome) => {
+      if (!store.getSession(outcome.sessionId)) return;
+      const workerBusy = fxDriver.isSessionRunning(outcome.sessionId);
+      store.appendMessage({
+        id: `mmsg_ask_u_${outcome.queryId}`,
+        sessionId: outcome.sessionId,
+        role: 'user',
+        text: outcome.question,
+        mode: 'ask',
+        sidecar: true,
+        queryId: outcome.queryId,
+        updateSessionPreview: !workerBusy,
+      });
+      store.appendMessage({
+        id: `mmsg_ask_a_${outcome.queryId}`,
+        sessionId: outcome.sessionId,
+        role: 'assistant',
+        text: outcome.answer,
+        mode: 'ask',
+        sidecar: true,
+        queryId: outcome.queryId,
+        stopReason: 'sidecar',
+        updateSessionPreview: !workerBusy,
+      });
     },
   });
 
@@ -896,12 +1028,60 @@ export function createDurableManagedAgentBackend(
       return store.getSessionDetail(sessionId);
     },
 
+    renameSession(sessionId, title) {
+      return store.renameSession(sessionId, title);
+    },
+
     async deleteSession(sessionId) {
       if (!store.getSession(sessionId)) {
         return false;
       }
       await fxDriver.cancelSession(sessionId);
       return store.deleteSession(sessionId);
+    },
+
+    async askSession(sessionId, question, askOptions): Promise<ManagedAskResponse> {
+      const existing = store.getSession(sessionId);
+      if (!existing) {
+        const err = new Error(`Session not found: ${sessionId}`) as Error & { statusCode?: number };
+        err.statusCode = 404;
+        throw err;
+      }
+      const cleanQuestion = question.trim();
+      if (!cleanQuestion) {
+        const err = new Error('Non-empty text or question is required for ask.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const driverImages: ManagedInputImage[] | undefined = askOptions?.images?.map((img) => ({
+        mimeType: img.mimeType,
+        data: img.data,
+      }));
+
+      const outcome = await duplexSidecar.askWhileRunning({
+        sessionId,
+        question: cleanQuestion,
+        ...(driverImages ? { images: driverImages } : {}),
+        ...(askOptions?.includeStageFrame !== undefined
+          ? { includeStageFrame: askOptions.includeStageFrame }
+          : {}),
+        ...(askOptions?.signal ? { signal: askOptions.signal } : {}),
+      });
+
+      return {
+        ok: true,
+        accepted: true,
+        mode: 'ask',
+        queryId: outcome.queryId,
+        question: outcome.question,
+        answer: outcome.answer,
+        durationMs: outcome.durationMs,
+        ...(outcome.activeTurnId ? { activeTurnId: outcome.activeTurnId } : {}),
+        session: store.getSession(sessionId) ?? existing,
+      };
     },
 
     async submitInput(sessionId, text, submitOptions) {
@@ -912,9 +1092,36 @@ export function createDurableManagedAgentBackend(
         throw err;
       }
 
-      store.setActiveSessionId(sessionId);
       const requestedMode: ManagedInputMode = submitOptions?.mode ?? 'auto';
       const isRunning = fxDriver.isSessionRunning(sessionId);
+
+      const shouldRouteToSidecarAsk =
+        requestedMode === 'ask' ||
+        (requestedMode === 'auto' &&
+          submitOptions?.autoRouteAsk === true &&
+          isRunning &&
+          classifyRunningInputIntent(text) === 'ask');
+
+      if (shouldRouteToSidecarAsk) {
+        const asked = await this.askSession(sessionId, text, {
+          ...(submitOptions?.images ? { images: submitOptions.images } : {}),
+          ...(submitOptions?.includeStageFrame !== undefined
+            ? { includeStageFrame: submitOptions.includeStageFrame }
+            : {}),
+        });
+        return {
+          accepted: true,
+          mode: 'ask',
+          queryId: asked.queryId,
+          question: asked.question,
+          answer: asked.answer,
+          durationMs: asked.durationMs,
+          ...(asked.activeTurnId ? { activeTurnId: asked.activeTurnId } : {}),
+          session: asked.session,
+        };
+      }
+
+      store.setActiveSessionId(sessionId);
 
       if (isRunning && requestedMode === 'prompt') {
         const err = new Error(
@@ -1065,6 +1272,7 @@ export function createDurableManagedAgentBackend(
     async close() {
       if (closed) return;
       closed = true;
+      await duplexSidecar.close();
       await fxDriver.close();
       worldInstance.close();
       store.close();

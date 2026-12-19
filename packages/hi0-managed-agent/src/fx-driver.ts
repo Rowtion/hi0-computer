@@ -44,10 +44,50 @@ import type {
   ManagedResolvedProviderConfig,
   ManagedSessionEvent,
   ManagedSessionEventPayload,
+  ManagedTurnHeartbeatPhase,
   ManagedTurnUsage,
 } from './types.js';
 
 export const ASK_USER_QUESTIONS_TOOL_NAME = 'ask_user_questions';
+export const DEFAULT_TURN_HEARTBEAT_INTERVAL_MS = 2_500;
+
+export interface ManagedLiveToolActivitySnapshot {
+  phaseTitle?: string;
+  stdoutBytes?: number;
+  outputTail?: string;
+  recentFiles?: ReadonlyArray<{ path: string; preview: string }>;
+}
+
+export interface ManagedActiveToolTelemetry {
+  callId: string;
+  toolName: string;
+  inputPreview?: string;
+  startedAt: number;
+  elapsedMs: number;
+}
+
+export interface ManagedCompletedToolTelemetry {
+  callId: string;
+  toolName: string;
+  isError: boolean;
+  durationMs: number;
+  outputPreview?: string;
+}
+
+export interface ManagedActiveTurnTelemetry {
+  sessionId: string;
+  turnId: string;
+  messageId: string;
+  promptText: string;
+  startedAt: number;
+  elapsedMs: number;
+  phase: ManagedTurnHeartbeatPhase;
+  accumulatedThought: string;
+  accumulatedText: string;
+  activeTool?: ManagedActiveToolTelemetry;
+  completedTools: readonly ManagedCompletedToolTelemetry[];
+  liveToolActivity?: ManagedLiveToolActivitySnapshot | null;
+}
 
 export interface SubmitManagedInputOptions {
   mode?: ManagedInputMode;
@@ -87,6 +127,20 @@ interface QueuedFollowupEntry {
   reject: (error: unknown) => void;
 }
 
+interface LiveTurnMutableState {
+  promptText: string;
+  startedAt: number;
+  lastStreamActivityAt: number;
+  hadTextSinceBoundary: boolean;
+  accumulatedText: string;
+  accumulatedThought: string;
+  activeTools: Map<
+    string,
+    { callId: string; toolName: string; inputPreview?: string; startedAt: number }
+  >;
+  completedTools: ManagedCompletedToolTelemetry[];
+}
+
 interface ActiveSessionRun {
   sessionId: string;
   fxSessionId: string;
@@ -96,6 +150,7 @@ interface ActiveSessionRun {
   abortController: AbortController;
   cancelled: boolean;
   completion: Promise<ManagedTurnCompletion>;
+  liveState: LiveTurnMutableState;
 }
 
 interface PendingQuestionState {
@@ -151,6 +206,20 @@ export interface ManagedFxDriverOptions {
   ) => string | null | undefined | Promise<string | null | undefined>;
   /** Optional callback to persist newly minted `fxSessionId` (`wrun_...`) for a Hi0 `sessionId`. */
   saveFxSessionId?: (sessionId: string, fxSessionId: string) => void | Promise<void>;
+  /**
+   * Silent-gap progress heartbeat interval in ms during active turns (defaults to `2500` ms).
+   * Whenever `>= heartbeatIntervalMs` elapses with zero `text_delta` / `reasoning_delta` /
+   * `tool_start` / `tool_end`, `turn.heartbeat` is emitted. Set `0` to disable.
+   */
+  heartbeatIntervalMs?: number;
+  /**
+   * Optional live tool stdout / phase / workspace progress inspector used by both
+   * `turn.heartbeat` and `ManagedDuplexSidecar` (`askWhileRunning`).
+   */
+  getLiveToolActivity?: (
+    sessionId: string,
+    activeToolName?: string,
+  ) => ManagedLiveToolActivitySnapshot | null | undefined;
   /** Optional factory override for unit testing. */
   createAgent?: (options: FxNodeAgentOptions) => FxAgent;
 }
@@ -318,6 +387,61 @@ export class ManagedFxDriver {
 
   isSessionRunning(sessionId: string): boolean {
     return this.activeRuns.has(sessionId);
+  }
+
+  getActiveTurnId(sessionId: string): string | null {
+    return this.activeTurnIds.get(sessionId) ?? this.activeRuns.get(sessionId)?.turnId ?? null;
+  }
+
+  getActiveTurnTelemetry(sessionId: string): ManagedActiveTurnTelemetry | null {
+    const run = this.activeRuns.get(sessionId);
+    if (!run || run.cancelled) {
+      return null;
+    }
+    const now = Date.now();
+    const st = run.liveState;
+    const activeList = [...st.activeTools.values()];
+    const latestTool = activeList.length > 0 ? activeList[activeList.length - 1] : undefined;
+    const phase: ManagedTurnHeartbeatPhase = latestTool
+      ? 'executing_tool'
+      : st.hadTextSinceBoundary
+        ? 'generating_tool'
+        : 'thinking';
+
+    let liveToolActivity: ManagedLiveToolActivitySnapshot | null = null;
+    if (this.options.getLiveToolActivity) {
+      try {
+        liveToolActivity =
+          this.options.getLiveToolActivity(sessionId, latestTool?.toolName) ?? null;
+      } catch {
+        liveToolActivity = null;
+      }
+    }
+
+    return {
+      sessionId,
+      turnId: run.turnId,
+      messageId: run.messageId,
+      promptText: st.promptText,
+      startedAt: st.startedAt,
+      elapsedMs: Math.max(0, now - st.startedAt),
+      phase,
+      accumulatedThought: st.accumulatedThought,
+      accumulatedText: st.accumulatedText,
+      ...(latestTool
+        ? {
+            activeTool: {
+              callId: latestTool.callId,
+              toolName: latestTool.toolName,
+              ...(latestTool.inputPreview ? { inputPreview: latestTool.inputPreview } : {}),
+              startedAt: latestTool.startedAt,
+              elapsedMs: Math.max(0, now - latestTool.startedAt),
+            },
+          }
+        : {}),
+      completedTools: [...st.completedTools],
+      ...(liveToolActivity ? { liveToolActivity } : {}),
+    };
   }
 
   getPendingQuestion(sessionId: string): ManagedQuestionRequest | null {
@@ -1022,6 +1146,7 @@ export class ManagedFxDriver {
       },
     } as unknown as FxSession;
 
+    const nowInit = Date.now();
     const runRecord: ActiveSessionRun = {
       sessionId: params.sessionId,
       fxSessionId: '',
@@ -1031,6 +1156,16 @@ export class ManagedFxDriver {
       abortController,
       cancelled: false,
       completion: runPromise,
+      liveState: {
+        promptText: params.text,
+        startedAt: nowInit,
+        lastStreamActivityAt: nowInit,
+        hadTextSinceBoundary: false,
+        accumulatedText: '',
+        accumulatedThought: '',
+        activeTools: new Map(),
+        completedTools: [],
+      },
     };
     this.activeRuns.set(params.sessionId, runRecord);
     this.activeTurnIds.set(params.sessionId, params.turnId);
@@ -1164,6 +1299,69 @@ export class ManagedFxDriver {
     });
 
     const promptInput = buildPromptInput(params.text, params.images);
+    const turnStartedAt = Date.now();
+    runRecord.liveState.startedAt = turnStartedAt;
+    runRecord.liveState.lastStreamActivityAt = turnStartedAt;
+
+    const heartbeatIntervalMs =
+      this.options.heartbeatIntervalMs === undefined
+        ? DEFAULT_TURN_HEARTBEAT_INTERVAL_MS
+        : Math.max(0, Math.floor(this.options.heartbeatIntervalMs));
+
+    const formatHeartbeatDetail = (
+      phase: ManagedTurnHeartbeatPhase,
+      now: number,
+      latestTool?: { toolName: string; inputPreview?: string; startedAt: number },
+    ): string | undefined => {
+      if (phase === 'executing_tool' && latestTool) {
+        let live: ManagedLiveToolActivitySnapshot | null | undefined;
+        try {
+          live = this.options.getLiveToolActivity?.(sessionId, latestTool.toolName);
+        } catch {
+          live = null;
+        }
+        const parts: string[] = [];
+        const toolSec = ((now - latestTool.startedAt) / 1000).toFixed(1);
+        parts.push(`${latestTool.toolName} (${toolSec}s)`);
+        if (live?.phaseTitle?.trim()) {
+          parts.push(live.phaseTitle.trim().slice(0, 80));
+        }
+        if (typeof live?.stdoutBytes === 'number' && live.stdoutBytes > 0) {
+          parts.push(`${live.stdoutBytes} B stdout`);
+        }
+        if (live?.outputTail?.trim()) {
+          const tailLines = live.outputTail
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+          const lastLine = tailLines[tailLines.length - 1];
+          if (lastLine) {
+            parts.push(lastLine.length > 140 ? `${lastLine.slice(0, 139)}…` : lastLine);
+          }
+        } else if (latestTool.inputPreview?.trim()) {
+          const cleanIn = latestTool.inputPreview.replace(/\s+/g, ' ').trim();
+          parts.push(cleanIn.length > 100 ? `${cleanIn.slice(0, 99)}…` : cleanIn);
+        }
+        return parts.join(' · ');
+      }
+
+      if (phase === 'generating_tool') {
+        return `Generating tool call (${((now - turnStartedAt) / 1000).toFixed(1)}s)`;
+      }
+
+      const thoughtTail = runRecord.liveState.accumulatedThought.trim();
+      if (thoughtTail) {
+        const lines = thoughtTail
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const lastLine = lines[lines.length - 1];
+        if (lastLine) {
+          return lastLine.length > 140 ? `${lastLine.slice(0, 139)}…` : lastLine;
+        }
+      }
+      return `Thinking (${((now - turnStartedAt) / 1000).toFixed(1)}s)`;
+    };
 
     for (let attempt = 0; attempt < 3; attempt += 1) {
       let accumulatedText = '';
@@ -1173,6 +1371,53 @@ export class ManagedFxDriver {
       let hadToolError = false;
       let emittedStreamActivity = false;
       const toolStartTimes = new Map<string, number>();
+
+      runRecord.liveState.accumulatedText = '';
+      runRecord.liveState.accumulatedThought = '';
+      runRecord.liveState.hadTextSinceBoundary = false;
+      runRecord.liveState.activeTools.clear();
+      runRecord.liveState.completedTools = [];
+      runRecord.liveState.lastStreamActivityAt = Date.now();
+
+      let attemptActive = true;
+      let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+      if (heartbeatIntervalMs > 0) {
+        const silenceThresholdMs = Math.max(10, heartbeatIntervalMs - 25);
+        heartbeatTimer = setInterval(() => {
+          if (
+            !attemptActive ||
+            runRecord.cancelled ||
+            runRecord.abortController.signal.aborted
+          ) {
+            return;
+          }
+          if (this.getPendingQuestion(sessionId)) {
+            return;
+          }
+          const now = Date.now();
+          if (now - runRecord.liveState.lastStreamActivityAt < silenceThresholdMs) {
+            return;
+          }
+          const activeList = [...runRecord.liveState.activeTools.values()];
+          const latestTool =
+            activeList.length > 0 ? activeList[activeList.length - 1] : undefined;
+          const phase: ManagedTurnHeartbeatPhase = latestTool
+            ? 'executing_tool'
+            : runRecord.liveState.hadTextSinceBoundary
+              ? 'generating_tool'
+              : 'thinking';
+          const detail = formatHeartbeatDetail(phase, now, latestTool);
+          void this.emit(sessionId, {
+            type: 'turn.heartbeat',
+            turnId,
+            phase,
+            elapsedMs: Math.max(0, now - turnStartedAt),
+            ...(latestTool ? { activeToolName: latestTool.toolName } : {}),
+            ...(detail ? { detail } : {}),
+          }).catch(() => {});
+        }, heartbeatIntervalMs);
+        heartbeatTimer.unref?.();
+      }
 
       try {
         const sessionModelOptions: FxModelOptions = isNativeGoogle
@@ -1206,6 +1451,8 @@ export class ManagedFxDriver {
         for await (const ev of fxTurn) {
           if (ev.type === 'text_delta' && typeof ev.delta === 'string') {
             emittedStreamActivity = true;
+            runRecord.liveState.lastStreamActivityAt = Date.now();
+            runRecord.liveState.hadTextSinceBoundary = true;
             let effectiveDelta = ev.delta;
             if (hadToolSinceLastText && effectiveDelta.length > 0) {
               if (
@@ -1220,6 +1467,7 @@ export class ManagedFxDriver {
               hadToolSinceLastText = false;
             }
             accumulatedText += effectiveDelta;
+            runRecord.liveState.accumulatedText = accumulatedText;
             await this.emit(sessionId, {
               type: 'text.delta',
               turnId,
@@ -1229,6 +1477,7 @@ export class ManagedFxDriver {
             });
           } else if (ev.type === 'reasoning_delta' && typeof ev.delta === 'string') {
             emittedStreamActivity = true;
+            runRecord.liveState.lastStreamActivityAt = Date.now();
             let effectiveThoughtDelta = ev.delta;
             if (hadToolSinceLastThought && effectiveThoughtDelta.length > 0) {
               if (
@@ -1245,6 +1494,7 @@ export class ManagedFxDriver {
               hadToolSinceLastThought = false;
             }
             accumulatedThought += effectiveThoughtDelta;
+            runRecord.liveState.accumulatedThought = accumulatedThought;
             await this.emit(sessionId, {
               type: 'thought.delta',
               turnId,
@@ -1256,10 +1506,19 @@ export class ManagedFxDriver {
             emittedStreamActivity = true;
             hadToolSinceLastText = true;
             hadToolSinceLastThought = true;
-            toolStartTimes.set(ev.id, Date.now());
+            const startedAtNow = Date.now();
+            runRecord.liveState.lastStreamActivityAt = startedAtNow;
+            runRecord.liveState.hadTextSinceBoundary = false;
+            toolStartTimes.set(ev.id, startedAtNow);
             const inputPreview = ev.inputTruncated
               ? truncatePreview(ev.inputPreview)
               : truncatePreview(ev.input);
+            runRecord.liveState.activeTools.set(ev.id, {
+              callId: ev.id,
+              toolName: ev.name,
+              ...(inputPreview ? { inputPreview } : {}),
+              startedAt: startedAtNow,
+            });
             await this.emit(sessionId, {
               type: 'tool.started',
               turnId,
@@ -1269,12 +1528,23 @@ export class ManagedFxDriver {
             });
           } else if (ev.type === 'tool_end') {
             emittedStreamActivity = true;
-            const startedAt = toolStartTimes.get(ev.id) ?? Date.now();
+            const endedAtNow = Date.now();
+            runRecord.liveState.lastStreamActivityAt = endedAtNow;
+            runRecord.liveState.hadTextSinceBoundary = false;
+            runRecord.liveState.activeTools.delete(ev.id);
+            const startedAt = toolStartTimes.get(ev.id) ?? endedAtNow;
             toolStartTimes.delete(ev.id);
-            const durationMs = Math.max(0, Date.now() - startedAt);
+            const durationMs = Math.max(0, endedAtNow - startedAt);
             this.effortPolicy.recordToolOutcome(sessionId, ev.isError);
             if (ev.isError) hadToolError = true;
             const outputPreview = truncatePreview(ev.content);
+            runRecord.liveState.completedTools.push({
+              callId: ev.id,
+              toolName: ev.name,
+              isError: ev.isError,
+              durationMs,
+              ...(outputPreview ? { outputPreview } : {}),
+            });
             await this.emit(sessionId, {
               type: 'tool.completed',
               turnId,
@@ -1431,10 +1701,16 @@ export class ManagedFxDriver {
           messageId: currentMessageId,
           text: accumulatedText,
           thought: accumulatedThought,
-          stopReason: 'error',
+          stopReason: errorMsg ? 'error' : 'error',
           error: errorMsg,
           ...(errCode !== undefined ? { errorCode: String(errCode) } : {}),
         };
+      } finally {
+        attemptActive = false;
+        if (heartbeatTimer) {
+          clearInterval(heartbeatTimer);
+          heartbeatTimer = null;
+        }
       }
     }
 

@@ -83,9 +83,13 @@ const STRUCTURAL_UNSCRUBBED_KEYS = new Set<string>([
   'sessionId',
   'agentId',
   'turnId',
+  'activeTurnId',
+  'queryId',
   'messageId',
   'callId',
   'toolName',
+  'activeToolName',
+  'phase',
   'requestId',
   'provider',
   'providerId',
@@ -180,6 +184,8 @@ interface MessageRow {
   text: string;
   thought: string | null;
   mode: string | null;
+  is_sidecar: number | null;
+  query_id: string | null;
   tool_traces_json: string | null;
   stop_reason: string | null;
   created_at: number;
@@ -313,6 +319,8 @@ export class ManagedSessionStore {
         text TEXT NOT NULL,
         thought TEXT,
         mode TEXT,
+        is_sidecar INTEGER NOT NULL DEFAULT 0,
+        query_id TEXT,
         tool_traces_json TEXT,
         stop_reason TEXT,
         created_at INTEGER NOT NULL
@@ -354,6 +362,25 @@ export class ManagedSessionStore {
     for (const [colName, colType] of addCols) {
       if (!existingCols.has(colName)) {
         this.db.exec(`ALTER TABLE provider_credentials ADD COLUMN ${colName} ${colType}`);
+      }
+    }
+
+    const existingMsgCols = new Set(
+      (
+        this.db.prepare('PRAGMA table_info(managed_messages)').all() as Array<{
+          name?: string;
+        }>
+      )
+        .map((c) => c.name)
+        .filter((n): n is string => typeof n === 'string'),
+    );
+    const addMsgCols: Array<[string, string]> = [
+      ['is_sidecar', 'INTEGER NOT NULL DEFAULT 0'],
+      ['query_id', 'TEXT'],
+    ];
+    for (const [colName, colType] of addMsgCols) {
+      if (!existingMsgCols.has(colName)) {
+        this.db.exec(`ALTER TABLE managed_messages ADD COLUMN ${colName} ${colType}`);
       }
     }
   }
@@ -1309,6 +1336,7 @@ export class ManagedSessionStore {
       }
     }
 
+    const isSidecar = row.is_sidecar === 1 || row.mode === 'ask' || row.stop_reason === 'sidecar';
     const msg: ManagedMessage = {
       id: row.id,
       sessionId: row.session_id,
@@ -1318,9 +1346,14 @@ export class ManagedSessionStore {
           : 'assistant',
       text: this.scrubString(row.text),
       ...(row.thought ? { thought: this.scrubString(row.thought) } : {}),
-      ...(row.mode === 'prompt' || row.mode === 'steer' || row.mode === 'followup'
+      ...(row.mode === 'prompt' ||
+      row.mode === 'steer' ||
+      row.mode === 'followup' ||
+      row.mode === 'ask'
         ? { mode: row.mode }
         : {}),
+      ...(isSidecar ? { sidecar: true } : {}),
+      ...(row.query_id ? { queryId: row.query_id } : {}),
       ...(toolTraces ? { toolTraces } : {}),
       createdAt: row.created_at,
       ...(row.stop_reason ? { stopReason: row.stop_reason } : {}),
@@ -1536,6 +1569,23 @@ export class ManagedSessionStore {
     return updated;
   }
 
+  renameSession(sessionId: string, title: string): ManagedSessionSummary | null {
+    const normalized = typeof title === 'string' ? title.replace(/\s+/g, ' ').trim() : '';
+    const cleaned = this.scrubString(normalized).trim().slice(0, 120);
+    if (!cleaned) {
+      const err = new Error('Session title must not be empty.') as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!this.getSession(sessionId)) {
+      return null;
+    }
+    return this.updateSession(sessionId, {
+      title: cleaned,
+      emitEvent: true,
+    });
+  }
+
   deleteSession(sessionId: string): boolean {
     return this.runInSavepoint(() => {
       this.db.prepare('DELETE FROM managed_events WHERE session_id = ?').run(sessionId);
@@ -1567,15 +1617,20 @@ export class ManagedSessionStore {
     role: 'user' | 'assistant' | 'system';
     text: string;
     thought?: string;
-    mode?: 'prompt' | 'steer' | 'followup';
+    mode?: 'prompt' | 'steer' | 'followup' | 'ask';
+    sidecar?: boolean;
+    queryId?: string;
     toolTraces?: ManagedToolTrace[];
     stopReason?: string;
     createdAt?: number;
+    updateSessionPreview?: boolean;
   }): ManagedMessage {
     const id = input.id ?? `mmsg_${randomUUID().replaceAll('-', '')}`;
     const now = input.createdAt ?? Date.now();
     const safeText = this.scrubString(input.text);
     const safeThought = input.thought !== undefined ? this.scrubString(input.thought) : null;
+    const isSidecar = input.sidecar === true || input.mode === 'ask';
+    const queryId = typeof input.queryId === 'string' && input.queryId.trim() ? input.queryId.trim() : null;
     const toolTracesJson = input.toolTraces
       ? JSON.stringify(this.scrubStructured(input.toolTraces))
       : null;
@@ -1592,8 +1647,8 @@ export class ManagedSessionStore {
       this.db
         .prepare(
           `INSERT INTO managed_messages (
-            id, session_id, role, text, thought, mode, tool_traces_json, stop_reason, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -1602,34 +1657,39 @@ export class ManagedSessionStore {
           safeText,
           safeThought,
           input.mode ?? null,
+          isSidecar ? 1 : 0,
+          queryId,
           toolTracesJson,
           input.stopReason ?? null,
           now,
         );
 
-      const preview = summarizePreview(safeText);
-      const shouldAutoTitle =
-        input.role === 'user' &&
-        safeText.trim().length > 0 &&
-        (!session.title || session.title === 'New Session');
-      const nextTitle = shouldAutoTitle
-        ? this.scrubString(deriveSessionTitle(safeText))
-        : session.title;
+      if (input.updateSessionPreview !== false) {
+        const preview = summarizePreview(safeText);
+        const shouldAutoTitle =
+          !isSidecar &&
+          input.role === 'user' &&
+          safeText.trim().length > 0 &&
+          (!session.title || session.title === 'New Session');
+        const nextTitle = shouldAutoTitle
+          ? this.scrubString(deriveSessionTitle(safeText))
+          : session.title;
 
-      this.db
-        .prepare(
-          `UPDATE managed_sessions
-           SET title = ?,
-               last_message_preview = COALESCE(?, last_message_preview),
-               updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(nextTitle, preview || null, now, input.sessionId);
+        this.db
+          .prepare(
+            `UPDATE managed_sessions
+             SET title = ?,
+                 last_message_preview = COALESCE(?, last_message_preview),
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(nextTitle, preview || null, now, input.sessionId);
+      }
     });
 
     const row = this.db
       .prepare(
-        `SELECT seq, id, session_id, role, text, thought, mode, tool_traces_json, stop_reason, created_at
+        `SELECT seq, id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
          FROM managed_messages
          WHERE id = ?`,
       )
@@ -1649,7 +1709,7 @@ export class ManagedSessionStore {
   ): ManagedMessage | null {
     const existing = this.db
       .prepare(
-        `SELECT seq, id, session_id, role, text, thought, mode, tool_traces_json, stop_reason, created_at
+        `SELECT seq, id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
          FROM managed_messages
          WHERE id = ?`,
       )
@@ -1697,7 +1757,7 @@ export class ManagedSessionStore {
 
     const updatedRow = this.db
       .prepare(
-        `SELECT seq, id, session_id, role, text, thought, mode, tool_traces_json, stop_reason, created_at
+        `SELECT seq, id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
          FROM managed_messages
          WHERE id = ?`,
       )
@@ -1709,7 +1769,7 @@ export class ManagedSessionStore {
   listMessages(sessionId: string): ManagedMessage[] {
     const rows = this.db
       .prepare(
-        `SELECT seq, id, session_id, role, text, thought, mode, tool_traces_json, stop_reason, created_at
+        `SELECT seq, id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
          FROM managed_messages
          WHERE session_id = ?
          ORDER BY seq ASC`,

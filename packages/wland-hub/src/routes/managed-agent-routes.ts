@@ -21,7 +21,13 @@ import {
 
 export const DEFAULT_MANAGED_SSE_HEARTBEAT_MS = 15_000;
 
-const VALID_INPUT_MODES = new Set<ManagedInputMode>(['auto', 'prompt', 'steer', 'followup']);
+const VALID_INPUT_MODES = new Set<ManagedInputMode>([
+  'auto',
+  'prompt',
+  'steer',
+  'followup',
+  'ask',
+]);
 
 export interface ManagedAgentRouteDeps {
   host: ManagedAgentHost;
@@ -735,7 +741,7 @@ export function createManagedAgentRouteController(
 
     // Session item & sub-resource routes: /api/managed/sessions/:id(/...)
     const sessionMatch = pathname.match(
-      /^\/api\/managed\/sessions\/([^/]+)(?:\/(prompt|steer|cancel|answer))?$/,
+      /^\/api\/managed\/sessions\/([^/]+)(?:\/(prompt|steer|ask|cancel|answer))?$/,
     );
     if (sessionMatch) {
       let sessionId: string;
@@ -762,6 +768,34 @@ export function createManagedAgentRouteController(
           return true;
         }
 
+        if (method === 'PATCH') {
+          try {
+            const body = await readJsonBody(req);
+            const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
+            if (!rawTitle) {
+              sendJson(res, 400, {
+                ok: false,
+                code: 'INVALID_TITLE',
+                error: 'Non-empty title is required.',
+              });
+              return true;
+            }
+            const renamed = host.renameSession(sessionId, rawTitle);
+            if (!renamed) {
+              sendJson(res, 404, {
+                ok: false,
+                code: 'NOT_FOUND',
+                error: `Managed session not found: ${sessionId}`,
+              });
+              return true;
+            }
+            sendJson(res, 200, { ok: true, session: renamed });
+          } catch (err) {
+            sendErrorFromException(sendJson, res, err);
+          }
+          return true;
+        }
+
         if (method === 'DELETE') {
           const deleted = await host.deleteSession(sessionId);
           if (!deleted) {
@@ -775,6 +809,37 @@ export function createManagedAgentRouteController(
           sendJson(res, 200, { ok: true, deleted: true, id: sessionId });
           return true;
         }
+      }
+
+      if (subAction === 'ask' && method === 'POST') {
+        try {
+          const body = await readJsonBody(req);
+          const rawQuestion =
+            typeof body.text === 'string' && body.text.trim()
+              ? body.text
+              : typeof body.question === 'string'
+                ? body.question
+                : '';
+          if (!rawQuestion.trim()) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'EMPTY_QUESTION',
+              error: 'Non-empty text or question is required for ask.',
+            });
+            return true;
+          }
+          const images = parseImagesInput(body.images);
+          const includeStageFrame =
+            typeof body.includeStageFrame === 'boolean' ? body.includeStageFrame : undefined;
+          const asked = await host.askSession(sessionId, rawQuestion, {
+            ...(images ? { images } : {}),
+            ...(includeStageFrame !== undefined ? { includeStageFrame } : {}),
+          });
+          sendJson(res, 200, asked);
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
       }
 
       if (subAction === 'prompt' && method === 'POST') {
@@ -798,13 +863,17 @@ export function createManagedAgentRouteController(
             sendJson(res, 400, {
               ok: false,
               code: 'INVALID_INPUT_MODE',
-              error: 'mode must be one of "auto", "prompt", "steer", or "followup".',
+              error: 'mode must be one of "auto", "prompt", "steer", "followup", or "ask".',
             });
             return true;
           }
           const submitted = await host.submitInput(sessionId, text, {
             mode: (rawMode as ManagedInputMode | undefined) ?? 'auto',
             ...(images ? { images } : {}),
+            ...(body.autoRouteAsk === true ? { autoRouteAsk: true } : {}),
+            ...(typeof body.includeStageFrame === 'boolean'
+              ? { includeStageFrame: body.includeStageFrame }
+              : {}),
           });
           sendJson(res, 200, { ok: true, ...submitted });
         } catch (err) {

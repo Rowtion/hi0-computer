@@ -11,6 +11,7 @@ import {
   MANAGED_EFFORT_MODES,
   MANAGED_SESSION_STATUSES,
   MANAGED_INPUT_MODES,
+  MANAGED_TURN_HEARTBEAT_PHASES,
   ManagedProviderIdSchema,
   ManagedSessionEventSchema,
   formatNodeRef,
@@ -203,7 +204,12 @@ test('Managed Agent protocol enums and event discriminated union cover all canon
     'cancelled',
     'error',
   ]);
-  assert.deepEqual([...MANAGED_INPUT_MODES], ['auto', 'prompt', 'steer', 'followup']);
+  assert.deepEqual([...MANAGED_INPUT_MODES], ['auto', 'prompt', 'steer', 'followup', 'ask']);
+  assert.deepEqual([...MANAGED_TURN_HEARTBEAT_PHASES], [
+    'thinking',
+    'generating_tool',
+    'executing_tool',
+  ]);
 
   for (const id of MANAGED_PROVIDER_IDS) {
     assert.equal(ManagedProviderIdSchema.parse(id), id);
@@ -268,9 +274,55 @@ test('Managed Agent protocol enums and event discriminated union cover all canon
     { type: 'steer.accepted', seq: 9, sessionId: 'sess_1', timestamp: 1008, text: 'Use TypeScript' },
     { type: 'turn.completed', seq: 10, sessionId: 'sess_1', timestamp: 1009, stopReason: 'end_turn' },
     { type: 'turn.failed', seq: 11, sessionId: 'sess_1', timestamp: 1010, error: 'Cancelled', cancelled: true },
+    {
+      type: 'turn.heartbeat',
+      seq: 12,
+      sessionId: 'sess_1',
+      timestamp: 1011,
+      turnId: 't1',
+      phase: 'executing_tool',
+      elapsedMs: 2500,
+      activeToolName: 'hi0_execute',
+      detail: '128 B stdout · PHASE_ALPHA',
+    },
+    {
+      type: 'sidecar.started',
+      seq: 13,
+      sessionId: 'sess_1',
+      timestamp: 1012,
+      queryId: 'ask_1',
+      question: 'What step is running?',
+      activeTurnId: 't1',
+    },
+    {
+      type: 'sidecar.delta',
+      seq: 14,
+      sessionId: 'sess_1',
+      timestamp: 1013,
+      queryId: 'ask_1',
+      delta: 'Currently executing PHASE_ALPHA.',
+    },
+    {
+      type: 'sidecar.completed',
+      seq: 15,
+      sessionId: 'sess_1',
+      timestamp: 1014,
+      queryId: 'ask_1',
+      question: 'What step is running?',
+      answer: 'Currently executing PHASE_ALPHA.',
+      durationMs: 95,
+    },
+    {
+      type: 'sidecar.failed',
+      seq: 16,
+      sessionId: 'sess_1',
+      timestamp: 1015,
+      queryId: 'ask_2',
+      error: 'Upstream timeout',
+    },
   ];
 
-  assert.equal(events.length, 11);
+  assert.equal(events.length, 16);
   for (const ev of events) {
     const parsed = ManagedSessionEventSchema.parse(ev);
     assert.equal(parsed.type, ev.type);

@@ -1,9 +1,10 @@
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, statSync } from 'node:fs';
-import { posix } from 'node:path';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, posix } from 'node:path';
 import {
   BUILTIN_DEC_2026_CATALOG_MODELS,
+  classifyRunningInputIntent,
   createDesktopCustomizationTools,
   createSandboxKernelTools,
   DesktopCustomizationStore,
@@ -25,6 +26,8 @@ import {
   type FxAgentHostTool,
   type FxToolContext,
   type FxToolResult,
+  type ManagedLiveToolActivitySnapshot,
+  type ManagedStageFrame,
   type SandboxExecutionBackend,
   type SandboxImageAttachment,
   type SandboxToolActivityEvent,
@@ -32,6 +35,7 @@ import {
 import type {
   HubServerEvent,
   ManagedAgentStatusResponse,
+  ManagedAskResponse,
   ManagedCatalogResponse,
   ManagedCustomProfileId,
   ManagedCustomProfileUpsert,
@@ -219,12 +223,25 @@ export interface ManagedPromptImageInput {
 export interface ManagedSubmitInputOptions {
   mode?: ManagedInputMode;
   images?: readonly ManagedPromptImageInput[];
+  autoRouteAsk?: boolean;
+  includeStageFrame?: boolean;
 }
 
 export interface ManagedSubmitInputResult {
   accepted: true;
-  mode: 'prompt' | 'steer' | 'followup';
+  mode: 'prompt' | 'steer' | 'followup' | 'ask';
   session: ManagedSessionSummary;
+  queryId?: string;
+  question?: string;
+  answer?: string;
+  durationMs?: number;
+  activeTurnId?: string;
+}
+
+export interface ManagedAskSessionOptions {
+  images?: readonly ManagedPromptImageInput[];
+  includeStageFrame?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface ManagedAnswerInput {
@@ -270,7 +287,13 @@ export interface ManagedAgentBackend {
     model?: string;
   }): ManagedSessionDetail;
   getSession(sessionId: string): ManagedSessionDetail | null;
+  renameSession(sessionId: string, title: string): ManagedSessionSummary | null;
   deleteSession(sessionId: string): Promise<boolean>;
+  askSession(
+    sessionId: string,
+    question: string,
+    options?: ManagedAskSessionOptions,
+  ): Promise<ManagedAskResponse>;
   submitInput(
     sessionId: string,
     text: string,
@@ -293,6 +316,11 @@ export interface ManagedAgentBackendFactoryContext {
   baseDataDir?: string;
   getSpaceDir: () => string | undefined;
   getLinkedProjectPaths?: () => string[];
+  getLiveToolActivity?: (
+    sessionId: string,
+    activeToolName?: string,
+  ) => ManagedLiveToolActivitySnapshot | null;
+  captureStageFrame?: (sessionId: string) => Promise<ManagedStageFrame | null>;
   onTurnStarted: (info: { sessionId: string; sessionTitle: string; turnTitle: string }) => void;
   onTurnFinished: (info: { sessionId: string; hasRemainingActiveTurns: boolean }) => void;
 }
@@ -315,12 +343,29 @@ export interface ManagedTurnExecutorContext {
   consumeSteers: () => string[];
 }
 
+export interface ManagedSidecarExecutorContext {
+  sessionId: string;
+  queryId: string;
+  question: string;
+  isRunning: boolean;
+  recentMessages: readonly ManagedMessage[];
+  liveToolActivity: ManagedLiveToolActivitySnapshot | null;
+  stageFrame: ManagedStageFrame | null;
+  images?: readonly ManagedPromptImageInput[];
+  signal: AbortSignal;
+  emitDelta: (delta: string) => void;
+}
+
 export interface DefaultManagedBackendHooks {
   turnExecutor?: (ctx: ManagedTurnExecutorContext) => Promise<{
     text?: string;
     thought?: string;
     stopReason?: string;
   } | void>;
+  sidecarExecutor?: (
+    ctx: ManagedSidecarExecutorContext,
+  ) => Promise<string | { answer: string }>;
+  captureStageFrame?: (sessionId: string) => Promise<ManagedStageFrame | null>;
   probeProvider?: (params: {
     provider: ManagedProviderId;
     model: string;
@@ -451,7 +496,13 @@ export interface ManagedAgentHost {
     model?: string;
   }): ManagedSessionDetail;
   getSession(sessionId: string): ManagedSessionDetail | null;
+  renameSession(sessionId: string, title: string): ManagedSessionSummary | null;
   deleteSession(sessionId: string): Promise<boolean>;
+  askSession(
+    sessionId: string,
+    question: string,
+    options?: ManagedAskSessionOptions,
+  ): Promise<ManagedAskResponse>;
   submitInput(
     sessionId: string,
     text: string,
@@ -643,9 +694,13 @@ function createDefaultInMemoryBackend(
     'sessionId',
     'agentId',
     'turnId',
+    'activeTurnId',
+    'queryId',
     'messageId',
     'callId',
     'toolName',
+    'activeToolName',
+    'phase',
     'requestId',
     'provider',
     'activeProvider',
@@ -1630,6 +1685,30 @@ function createDefaultInMemoryBackend(
       const rec = sessions.get(sessionId);
       return rec ? toDetail(rec) : null;
     },
+    renameSession(sessionId, title) {
+      const normalized = typeof title === 'string' ? title.replace(/\s+/g, ' ').trim() : '';
+      const cleaned = scrubInMemoryText(normalized).trim().slice(0, 120);
+      if (!cleaned) {
+        const err = new Error('Session title must not be empty.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+      const rec = sessions.get(sessionId);
+      if (!rec) {
+        return null;
+      }
+      rec.title = cleaned;
+      rec.updatedAt = Date.now();
+      const summary = toSummary(rec);
+      emitEvent({
+        sessionId,
+        type: 'session.updated',
+        session: summary,
+      });
+      return summary;
+    },
     async deleteSession(sessionId) {
       const rec = sessions.get(sessionId);
       if (!rec) return false;
@@ -1647,6 +1726,172 @@ function createDefaultInMemoryBackend(
       }
       return true;
     },
+    async askSession(sessionId, question, askOptions) {
+      const rec = sessions.get(sessionId);
+      if (!rec) {
+        const err = new Error(`Session not found: ${sessionId}`) as Error & { statusCode?: number };
+        err.statusCode = 404;
+        throw err;
+      }
+      const cleanQuestion = question.trim();
+      if (!cleanQuestion) {
+        const err = new Error('Non-empty text or question is required for ask.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const startedAt = Date.now();
+      const queryId = `ask_${randomBytes(10).toString('hex')}`;
+      const isRunning = activeTurns.has(sessionId);
+      const liveToolActivity = factoryCtx.getLiveToolActivity?.(sessionId) ?? null;
+      const stageFrame =
+        askOptions?.includeStageFrame !== false
+          ? ((await hooks?.captureStageFrame?.(sessionId)) ??
+              (await factoryCtx.captureStageFrame?.(sessionId)) ??
+              null)
+          : null;
+
+      emitEvent({
+        sessionId,
+        type: 'sidecar.started',
+        queryId,
+        question: cleanQuestion,
+      });
+
+      const abortController = new AbortController();
+      const onParentAbort = () => abortController.abort();
+      if (askOptions?.signal) {
+        if (askOptions.signal.aborted) abortController.abort();
+        else askOptions.signal.addEventListener('abort', onParentAbort, { once: true });
+      }
+
+      let answer = '';
+      try {
+        if (hooks?.sidecarExecutor) {
+          const out = await hooks.sidecarExecutor({
+            sessionId,
+            queryId,
+            question: cleanQuestion,
+            isRunning,
+            recentMessages: rec.messages.slice(-6),
+            liveToolActivity,
+            stageFrame,
+            images: askOptions?.images,
+            signal: abortController.signal,
+            emitDelta: (delta) => {
+              if (!delta) return;
+              answer += delta;
+              emitEvent({
+                sessionId,
+                type: 'sidecar.delta',
+                queryId,
+                delta,
+              });
+            },
+          });
+          const returnedText =
+            typeof out === 'string'
+              ? out
+              : out && typeof out.answer === 'string'
+                ? out.answer
+                : '';
+          if (returnedText && !answer) {
+            answer = returnedText;
+            emitEvent({
+              sessionId,
+              type: 'sidecar.delta',
+              queryId,
+              delta: returnedText,
+            });
+          }
+        } else {
+          const parts: string[] = [
+            isRunning ? 'Worker turn is actively running.' : 'Session is currently idle.',
+          ];
+          if (liveToolActivity?.phaseTitle) {
+            parts.push(`Phase: ${liveToolActivity.phaseTitle}`);
+          }
+          if (liveToolActivity?.outputTail?.trim()) {
+            parts.push(`Live output: ${liveToolActivity.outputTail.trim().slice(-240)}`);
+          }
+          if (stageFrame) {
+            parts.push(`Stage frame attached (${stageFrame.mimeType}).`);
+          }
+          answer = parts.join(' ');
+          emitEvent({
+            sessionId,
+            type: 'sidecar.delta',
+            queryId,
+            delta: answer,
+          });
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        emitEvent({
+          sessionId,
+          type: 'sidecar.failed',
+          queryId,
+          error: errMsg,
+        });
+        throw err;
+      } finally {
+        if (askOptions?.signal) {
+          askOptions.signal.removeEventListener('abort', onParentAbort);
+        }
+      }
+
+      const now = Date.now();
+      const durationMs = Math.max(1, now - startedAt);
+      rec.messages.push(
+        {
+          id: `msg_ask_u_${queryId}`,
+          sessionId,
+          role: 'user',
+          text: cleanQuestion,
+          mode: 'ask',
+          sidecar: true,
+          queryId,
+          createdAt: now,
+        },
+        {
+          id: `msg_ask_a_${queryId}`,
+          sessionId,
+          role: 'assistant',
+          text: answer,
+          mode: 'ask',
+          sidecar: true,
+          queryId,
+          stopReason: 'sidecar',
+          createdAt: now,
+        },
+      );
+      if (!isRunning) {
+        rec.lastMessagePreview = answer.slice(0, 140) || rec.lastMessagePreview;
+        rec.updatedAt = now;
+      }
+
+      emitEvent({
+        sessionId,
+        type: 'sidecar.completed',
+        queryId,
+        question: cleanQuestion,
+        answer,
+        durationMs,
+      });
+
+      return {
+        ok: true,
+        accepted: true,
+        mode: 'ask',
+        queryId,
+        question: cleanQuestion,
+        answer,
+        durationMs,
+        session: toSummary(rec),
+      };
+    },
     async submitInput(sessionId, text, options) {
       const rec = sessions.get(sessionId);
       if (!rec) {
@@ -1654,9 +1899,36 @@ function createDefaultInMemoryBackend(
         err.statusCode = 404;
         throw err;
       }
-      activeSessionId = sessionId;
       const requestedMode: ManagedInputMode = options?.mode ?? 'auto';
       const runningTurn = activeTurns.get(sessionId);
+
+      const shouldRouteToSidecarAsk =
+        requestedMode === 'ask' ||
+        (requestedMode === 'auto' &&
+          options?.autoRouteAsk === true &&
+          Boolean(runningTurn) &&
+          classifyRunningInputIntent(text) === 'ask');
+
+      if (shouldRouteToSidecarAsk) {
+        const asked = await this.askSession(sessionId, text, {
+          ...(options?.images ? { images: options.images } : {}),
+          ...(options?.includeStageFrame !== undefined
+            ? { includeStageFrame: options.includeStageFrame }
+            : {}),
+        });
+        return {
+          accepted: true,
+          mode: 'ask',
+          queryId: asked.queryId,
+          question: asked.question,
+          answer: asked.answer,
+          durationMs: asked.durationMs,
+          ...(asked.activeTurnId ? { activeTurnId: asked.activeTurnId } : {}),
+          session: asked.session,
+        };
+      }
+
+      activeSessionId = sessionId;
 
       if (runningTurn) {
         if (requestedMode === 'followup') {
@@ -2142,9 +2414,23 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
 
   // Build the 5 Hi0 Whole-Computer Tools bridged in-process as FxAgentHostTool[]
   let backendRef: ManagedAgentBackend | null = null;
+  let latestCachedStageFrame: { frame: ManagedStageFrame; capturedAt: number } | null = null;
   const codeModeByName = new Map(CODE_MODE_MCP_TOOL_DEFINITIONS.map((d) => [d.name, d]));
   const BUILTIN_HI0_SEARCH_DESCRIPTION =
     'On-demand Hi0 Computer inspector: query currently open Wayland windows, installed desktop apps, linked /projects mounts, devPorts, or specialized Code Mode recipes when unknown. Built-in Managed Agent sessions are already active and core `hi0` Python SDK signatures are already in your system instructions — do NOT call `hi0_search` routinely at task start; jump directly to `/workspace` primitives or `hi0_execute` unless you specifically need to discover unknown open windows/ports or the user explicitly asks for `hi0_search`.';
+
+  const resolveHi0SessionId = (context: FxToolContext): string => {
+    if (
+      context.context &&
+      typeof context.context === 'object' &&
+      !Array.isArray(context.context) &&
+      typeof (context.context as Record<string, unknown>).hi0SessionId === 'string'
+    ) {
+      const raw = ((context.context as Record<string, unknown>).hi0SessionId as string).trim();
+      if (raw) return raw;
+    }
+    return context.sessionId;
+  };
 
   const makeWholeComputerTool = (
     name: 'hi0_search' | 'hi0_execute' | 'hi0_screenshot' | 'human_takeover',
@@ -2158,6 +2444,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       idempotent: flags.idempotent,
       writes: flags.writes,
       execute: async (rawInput, context) => {
+        const hi0SessionId = resolveHi0SessionId(context);
         const input =
           rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) ? rawInput : {};
         if (name !== 'human_takeover') {
@@ -2171,20 +2458,37 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
             };
           }
         } else {
-          backendRef?.notifyWaitingHuman?.(context.sessionId, true);
+          backendRef?.notifyWaitingHuman?.(hi0SessionId, true);
         }
 
         try {
           const rawRes = await deps.runMcpTool(name, input, {
             client: BUILTIN_CLIENT_NAME,
-            sessionId: context.sessionId,
+            sessionId: hi0SessionId,
             trustedInternalAdmin: true,
             signal: context.signal,
           });
-          return convertMcpToolResponseToFxResult(name, rawRes);
+          const converted = convertMcpToolResponseToFxResult(name, rawRes);
+          if (
+            typeof converted === 'object' &&
+            converted.type === 'libfx.tool-result' &&
+            converted.images.length > 0
+          ) {
+            const newest = converted.images[converted.images.length - 1];
+            if (newest && typeof newest.data === 'string' && newest.data) {
+              latestCachedStageFrame = {
+                frame: {
+                  mimeType: newest.mimeType || 'image/png',
+                  data: newest.data,
+                },
+                capturedAt: Date.now(),
+              };
+            }
+          }
+          return converted;
         } finally {
           if (name === 'human_takeover') {
-            backendRef?.notifyWaitingHuman?.(context.sessionId, false);
+            backendRef?.notifyWaitingHuman?.(hi0SessionId, false);
           }
         }
       },
@@ -2274,13 +2578,14 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         }
       }
 
+      const hi0SessionId = resolveHi0SessionId(context);
       const declared = deps.declaredOutputs.declareOutputs(items, {
         owner: {
           userId: user.userId,
           displayName: user.displayName,
           color: user.color,
         },
-        sessionId: context.sessionId,
+        sessionId: hi0SessionId,
         wsRoot,
         extraRoots,
       });
@@ -2321,7 +2626,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         userId: user.userId,
         userDisplayName: user.displayName,
         userColor: user.color,
-        sessionId: context.sessionId,
+        sessionId: hi0SessionId,
         tier: 'T1',
         tool: 'workspace_files',
         summary,
@@ -2337,7 +2642,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         deps.activityLog.length = MAX_ACTIVITY_ENTRIES;
       }
       const completedMeta = tracker?.recordCompletedActivity(actEntry, {
-        sessionId: context.sessionId,
+        sessionId: hi0SessionId,
         input,
       });
       deps.broadcastActivityEvent({
@@ -2428,12 +2733,149 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     }
   }
 
+  function collectRecentWorkspaceFiles(
+    wsRoot: string | undefined,
+    sinceMs: number,
+  ): Array<{ path: string; preview: string }> {
+    if (!wsRoot || !existsSync(wsRoot)) return [];
+    const SKIP_DIRS = new Set(['.git', 'node_modules', '.venv', '__pycache__', '.cache']);
+    const candidates: Array<{ virtualPath: string; hostPath: string; mtimeMs: number }> = [];
+
+    const scanDir = (dirPath: string, relPrefix: string, depth: number) => {
+      if (depth > 3 || candidates.length >= 24) return;
+      let entries;
+      try {
+        entries = readdirSync(dirPath, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const d of entries) {
+        if (d.name.startsWith('.')) continue;
+        const full = join(dirPath, d.name);
+        const rel = relPrefix ? `${relPrefix}/${d.name}` : d.name;
+        if (d.isDirectory()) {
+          if (!SKIP_DIRS.has(d.name)) {
+            scanDir(full, rel, depth + 1);
+          }
+          continue;
+        }
+        if (!d.isFile()) continue;
+        try {
+          const st = statSync(full);
+          if (st.size > 0 && st.size <= 16_384 && st.mtimeMs >= sinceMs) {
+            candidates.push({
+              virtualPath: `/workspace/${rel}`,
+              hostPath: full,
+              mtimeMs: st.mtimeMs,
+            });
+          }
+        } catch {
+          // Ignore transient unlink races while worker script runs
+        }
+      }
+    };
+
+    scanDir(wsRoot, '', 0);
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+    const results: Array<{ path: string; preview: string }> = [];
+    for (const c of candidates.slice(0, 4)) {
+      try {
+        const buf = readFileSync(c.hostPath);
+        const slice = buf.subarray(0, Math.min(buf.length, 600));
+        if (slice.includes(0x00)) continue;
+        const preview = redactSecretText(slice.toString('utf8')).trim();
+        if (preview) {
+          results.push({ path: c.virtualPath, preview });
+        }
+      } catch {
+        // Ignore unreadable transient files
+      }
+    }
+    return results;
+  }
+
+  function getLiveToolActivity(sessionId: string): ManagedLiveToolActivitySnapshot | null {
+    const runningEntry =
+      deps.activityLog.find((e) => e.status === 'running' && e.sessionId === sessionId) ??
+      deps.activityLog.find((e) => e.status === 'running' && e.client === BUILTIN_CLIENT_NAME) ??
+      null;
+
+    const shellRun = runningEntry ? deps.shellRuns.getRun(runningEntry.actionId) : null;
+    const rawTail =
+      shellRun && shellRun.output.length > (runningEntry?.outputTail?.length ?? 0)
+        ? shellRun.output
+        : (runningEntry?.outputTail ?? '');
+    const safeTail = rawTail ? redactSecretText(rawTail) : '';
+    const stdoutBytes = safeTail ? Buffer.byteLength(safeTail, 'utf8') : 0;
+    const wsRoot = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
+    const sinceMs = (runningEntry?.startedAt ?? Date.now()) - 1_500;
+    const recentFiles = collectRecentWorkspaceFiles(wsRoot, sinceMs);
+
+    if (!runningEntry && recentFiles.length === 0) {
+      return null;
+    }
+
+    return {
+      ...(runningEntry?.phaseTitle ? { phaseTitle: runningEntry.phaseTitle } : {}),
+      stdoutBytes,
+      ...(safeTail ? { outputTail: safeTail } : {}),
+      ...(recentFiles.length > 0 ? { recentFiles } : {}),
+    };
+  }
+
+  async function captureStageFrame(sessionId: string): Promise<ManagedStageFrame | null> {
+    if (deps.defaultBackendHooks?.captureStageFrame) {
+      return (await deps.defaultBackendHooks.captureStageFrame(sessionId)) ?? null;
+    }
+
+    const shadow = deps.getShadow?.();
+    if (shadow && deps.vm) {
+      const vmSt = await deps.vm.status().catch(() => null);
+      if (vmSt?.vmRunning && vmSt?.waylandReady) {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          const shot = await Promise.race([
+            shadow.screenshotEncoded(undefined, {
+              format: 'jpeg',
+              quality: 72,
+              scale: 0.75,
+            }),
+            new Promise<null>((resolveTimeout) => {
+              timer = setTimeout(() => resolveTimeout(null), 600);
+              timer.unref?.();
+            }),
+          ]);
+          if (shot && shot.data.length > 0) {
+            const frame: ManagedStageFrame = {
+              mimeType: shot.mimeType,
+              data: shot.data.toString('base64'),
+            };
+            latestCachedStageFrame = { frame, capturedAt: Date.now() };
+            return frame;
+          }
+        } catch {
+          // Fall back to cached frame below
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
+    }
+
+    if (latestCachedStageFrame && Date.now() - latestCachedStageFrame.capturedAt <= 60_000) {
+      return latestCachedStageFrame.frame;
+    }
+    return null;
+  }
+
   const factoryCtx: ManagedAgentBackendFactoryContext = {
     tools: hybridTools,
     baseDataDir: deps.baseDataDir,
     getSpaceDir: () => deps.getCurrentSpaceState().spaceDir || deps.workspaceDir,
     getLinkedProjectPaths: () =>
       deps.getEffectiveSpaceRoots().map((folder) => `/projects/${folder.mountName}`),
+    getLiveToolActivity,
+    captureStageFrame,
     onTurnStarted,
     onTurnFinished,
   };
@@ -2539,12 +2981,24 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     getSession(sessionId) {
       return backend.getSession(sessionId);
     },
+    renameSession(sessionId, title) {
+      return backend.renameSession(sessionId, title);
+    },
     async deleteSession(sessionId) {
       return await backend.deleteSession(sessionId);
     },
+    async askSession(sessionId, question, options) {
+      return await backend.askSession(sessionId, question, options);
+    },
     async submitInput(sessionId, text, options) {
       const requestedMode = options?.mode ?? 'auto';
-      if (requestedMode === 'auto' || requestedMode === 'prompt') {
+      if (requestedMode === 'prompt' || (requestedMode === 'auto' && !options?.autoRouteAsk)) {
+        acquireAgentControlIfUnlocked();
+      } else if (
+        requestedMode === 'auto' &&
+        options?.autoRouteAsk &&
+        classifyRunningInputIntent(text) !== 'ask'
+      ) {
         acquireAgentControlIfUnlocked();
       }
       return await backend.submitInput(sessionId, text, options);

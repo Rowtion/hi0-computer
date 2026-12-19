@@ -87,9 +87,17 @@ export const MANAGED_SESSION_STATUSES = [
 export const ManagedSessionStatusSchema = z.enum(MANAGED_SESSION_STATUSES);
 export type ManagedSessionStatus = z.infer<typeof ManagedSessionStatusSchema>;
 
-export const MANAGED_INPUT_MODES = ['auto', 'prompt', 'steer', 'followup'] as const;
+export const MANAGED_INPUT_MODES = ['auto', 'prompt', 'steer', 'followup', 'ask'] as const;
 export const ManagedInputModeSchema = z.enum(MANAGED_INPUT_MODES);
 export type ManagedInputMode = z.infer<typeof ManagedInputModeSchema>;
+
+export const MANAGED_TURN_HEARTBEAT_PHASES = [
+  'thinking',
+  'generating_tool',
+  'executing_tool',
+] as const;
+export const ManagedTurnHeartbeatPhaseSchema = z.enum(MANAGED_TURN_HEARTBEAT_PHASES);
+export type ManagedTurnHeartbeatPhase = z.infer<typeof ManagedTurnHeartbeatPhaseSchema>;
 
 export type ManagedProviderCategory = 'oauth' | 'cloud' | 'local' | 'custom';
 
@@ -232,7 +240,9 @@ export const ManagedMessageSchema = z.object({
   role: z.enum(['user', 'assistant', 'system']),
   text: z.string(),
   thought: z.string().optional(),
-  mode: z.enum(['prompt', 'steer', 'followup']).optional(),
+  mode: z.enum(['prompt', 'steer', 'followup', 'ask']).optional(),
+  sidecar: z.boolean().optional(),
+  queryId: z.string().optional(),
   toolTraces: z.array(ManagedToolTraceSchema).optional(),
   createdAt: z.number(),
   stopReason: z.string().optional(),
@@ -244,7 +254,9 @@ export interface ManagedMessage {
   role: 'user' | 'assistant' | 'system';
   text: string;
   thought?: string;
-  mode?: 'prompt' | 'steer' | 'followup';
+  mode?: 'prompt' | 'steer' | 'followup' | 'ask';
+  sidecar?: boolean;
+  queryId?: string;
   toolTraces?: ManagedToolTrace[];
   createdAt: number;
   stopReason?: string;
@@ -353,6 +365,37 @@ export type ManagedSessionEvent =
       error: string;
       code?: string;
       cancelled?: boolean;
+    })
+  | (ManagedSessionEventBase & {
+      type: 'turn.heartbeat';
+      turnId: string;
+      phase: ManagedTurnHeartbeatPhase;
+      elapsedMs: number;
+      activeToolName?: string;
+      detail?: string;
+    })
+  | (ManagedSessionEventBase & {
+      type: 'sidecar.started';
+      queryId: string;
+      question: string;
+      activeTurnId?: string;
+    })
+  | (ManagedSessionEventBase & {
+      type: 'sidecar.delta';
+      queryId: string;
+      delta: string;
+    })
+  | (ManagedSessionEventBase & {
+      type: 'sidecar.completed';
+      queryId: string;
+      question: string;
+      answer: string;
+      durationMs: number;
+    })
+  | (ManagedSessionEventBase & {
+      type: 'sidecar.failed';
+      queryId: string;
+      error: string;
     });
 
 export type ManagedSessionEventType = ManagedSessionEvent['type'];
@@ -435,6 +478,37 @@ export const ManagedSessionEventSchema = z.discriminatedUnion('type', [
     code: z.string().optional(),
     cancelled: z.boolean().optional(),
   }),
+  ManagedSessionEventBaseSchema.extend({
+    type: z.literal('turn.heartbeat'),
+    turnId: z.string().min(1),
+    phase: ManagedTurnHeartbeatPhaseSchema,
+    elapsedMs: z.number().nonnegative(),
+    activeToolName: z.string().optional(),
+    detail: z.string().optional(),
+  }),
+  ManagedSessionEventBaseSchema.extend({
+    type: z.literal('sidecar.started'),
+    queryId: z.string().min(1),
+    question: z.string(),
+    activeTurnId: z.string().optional(),
+  }),
+  ManagedSessionEventBaseSchema.extend({
+    type: z.literal('sidecar.delta'),
+    queryId: z.string().min(1),
+    delta: z.string(),
+  }),
+  ManagedSessionEventBaseSchema.extend({
+    type: z.literal('sidecar.completed'),
+    queryId: z.string().min(1),
+    question: z.string(),
+    answer: z.string(),
+    durationMs: z.number().nonnegative(),
+  }),
+  ManagedSessionEventBaseSchema.extend({
+    type: z.literal('sidecar.failed'),
+    queryId: z.string().min(1),
+    error: z.string(),
+  }),
 ]);
 
 export interface ManagedAgentStatusResponse {
@@ -456,9 +530,38 @@ export const ManagedPromptRequestSchema = z.object({
   text: z.string(),
   mode: ManagedInputModeSchema.optional(),
   images: z.array(ManagedImageInputSchema).optional(),
+  autoRouteAsk: z.boolean().optional(),
 });
 
 export type ManagedPromptRequest = z.infer<typeof ManagedPromptRequestSchema>;
+
+export const ManagedAskRequestSchema = z.object({
+  text: z.string().optional(),
+  question: z.string().optional(),
+  images: z.array(ManagedImageInputSchema).optional(),
+  stream: z.boolean().optional(),
+  includeStageFrame: z.boolean().optional(),
+});
+
+export type ManagedAskRequest = z.infer<typeof ManagedAskRequestSchema>;
+
+export interface ManagedAskResponse {
+  ok: true;
+  accepted: true;
+  mode: 'ask';
+  queryId: string;
+  question: string;
+  answer: string;
+  durationMs: number;
+  activeTurnId?: string;
+  session: ManagedSessionSummary;
+}
+
+export const ManagedSessionRenameRequestSchema = z.object({
+  title: z.string().min(1),
+});
+
+export type ManagedSessionRenameRequest = z.infer<typeof ManagedSessionRenameRequestSchema>;
 
 export const ManagedSteerRequestSchema = z.object({
   text: z.string().min(1),

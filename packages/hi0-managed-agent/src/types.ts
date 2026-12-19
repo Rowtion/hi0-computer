@@ -1,6 +1,8 @@
 import type {
   ControlState,
   ManagedAgentStatusResponse,
+  ManagedAskRequest,
+  ManagedAskResponse,
   ManagedAuthKind,
   ManagedBuiltinProviderId,
   ManagedCatalogResponse,
@@ -24,14 +26,18 @@ import type {
   ManagedQuestionRequest,
   ManagedRelayProtocol,
   ManagedSessionDetail,
+  ManagedSessionRenameRequest,
   ManagedSessionStatus,
   ManagedSessionSummary,
   ManagedToolTrace,
+  ManagedTurnHeartbeatPhase,
 } from '@hi0/protocol';
 
 export type {
   ControlState,
   ManagedAgentStatusResponse,
+  ManagedAskRequest,
+  ManagedAskResponse,
   ManagedAuthKind,
   ManagedBuiltinProviderId,
   ManagedCatalogResponse,
@@ -55,9 +61,11 @@ export type {
   ManagedQuestionRequest,
   ManagedRelayProtocol,
   ManagedSessionDetail,
+  ManagedSessionRenameRequest,
   ManagedSessionStatus,
   ManagedSessionSummary,
   ManagedToolTrace,
+  ManagedTurnHeartbeatPhase,
 };
 
 export interface ManagedOAuthCredentials {
@@ -178,6 +186,37 @@ export type ManagedSessionEventPayload =
       messageId?: string;
       error: string;
       code?: string;
+    }
+  | {
+      type: 'turn.heartbeat';
+      turnId: string;
+      phase: ManagedTurnHeartbeatPhase;
+      elapsedMs: number;
+      activeToolName?: string;
+      detail?: string;
+    }
+  | {
+      type: 'sidecar.started';
+      queryId: string;
+      question: string;
+      activeTurnId?: string;
+    }
+  | {
+      type: 'sidecar.delta';
+      queryId: string;
+      delta: string;
+    }
+  | {
+      type: 'sidecar.completed';
+      queryId: string;
+      question: string;
+      answer: string;
+      durationMs: number;
+    }
+  | {
+      type: 'sidecar.failed';
+      queryId: string;
+      error: string;
     };
 
 export type ManagedDriverEvent = ManagedEventEnvelope & ManagedSessionEventPayload;
