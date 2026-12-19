@@ -79,6 +79,7 @@ export interface StageBootstrapIssue {
 
 export interface WlandStageProps {
   waylandReady: boolean;
+  systemWaking?: boolean;
   controlState: ControlState;
   clientId?: string;
   bootstrapIssue?: StageBootstrapIssue | null;
@@ -882,6 +883,7 @@ function syncAllWindows(
 
 export function WlandStage({
   waylandReady,
+  systemWaking = false,
   controlState,
   clientId = 'local-console',
   bootstrapIssue = null,
@@ -2793,7 +2795,7 @@ export function WlandStage({
               ) : null}
             </div>
           );
-        })() : !hasEverBeenReady && !hideWaylandDisplayPill && !(hostBrowser.isHostBrowserMode && hasBrowserWindow && !browserMinimized) ? (
+        })() : systemWaking && !hasEverBeenReady && !hideWaylandDisplayPill && !(hostBrowser.isHostBrowserMode && hasBrowserWindow && !browserMinimized) ? (
           <div className="hi0-stage-pill" role="status">
             <span className="hi0-pill-dot" />
             <span>{t('stage.status.waking')}</span>

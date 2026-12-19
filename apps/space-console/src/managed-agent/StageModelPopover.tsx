@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Bot,
   Check,
   ChevronDown,
   RefreshCw,
@@ -10,6 +9,7 @@ import {
 } from 'lucide-react';
 import { Badge, Button, SegmentedControl } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
+import { ProviderBrandIcon } from './ProviderBrandIcon';
 import {
   classifyLatencyTone,
   DEFAULT_MANAGED_PROVIDER_PRESETS,
@@ -166,10 +166,15 @@ export function StageModelPopover({
       .filter((g) => g.models.length > 0);
   }, [connectedCards, query, t]);
 
+  const activeCard = useMemo(
+    () => connectedCards.find((c) => c.isActive) ?? connectedCards[0],
+    [connectedCards],
+  );
+  const activeProviderId = activeCard?.id ?? config.activeProvider ?? 'anthropic';
   const activeDisplayModel =
     modelLabel?.trim() ||
     config.model?.trim() ||
-    connectedCards[0]?.model ||
+    activeCard?.model ||
     'claude-sonnet-5-5';
 
   const handleSelectModel = (card: ConnectedManagedProviderCard, nextModel: string) => {
@@ -212,7 +217,12 @@ export function StageModelPopover({
         aria-label={t('managed.switcher.triggerAria', { model: activeDisplayModel })}
         onClick={() => setOpen((prev) => !prev)}
       >
-        <Bot size={12.5} aria-hidden="true" className="hi0-stmp__pill-ico" />
+        <ProviderBrandIcon
+          providerId={activeProviderId}
+          protocol={activeCard?.protocol}
+          size={13}
+          className="hi0-stmp__pill-ico"
+        />
         <span className="hi0-stmp__pill-label">{activeDisplayModel}</span>
         <ChevronDown size={12} strokeWidth={2} aria-hidden="true" className="hi0-stmp__pill-chev" />
       </button>
@@ -290,7 +300,11 @@ export function StageModelPopover({
                   <div className="hi0-stmp__group-head">
                     <span className="hi0-stmp__group-title">
                       <span className="hi0-stmp__mono" aria-hidden="true">
-                        {card.monogram}
+                        <ProviderBrandIcon
+                          providerId={card.id}
+                          protocol={card.protocol}
+                          size={12.5}
+                        />
                       </span>
                       <span>{providerTitle}</span>
                       {typeof card.lastLatencyMs === 'number' ? (

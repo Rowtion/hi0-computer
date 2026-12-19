@@ -440,6 +440,75 @@ test('shouldHideWaylandStatusPill suppresses Wayland reconnecting pill only when
   );
 });
 
+test('isWaylandSystemWaking only reports waking during active container boot/download phases, never when idle or parked', async () => {
+  const { isWaylandSystemWaking } = await import('../src/stores/hub-status-store');
+
+  assert.equal(
+    isWaylandSystemWaking({
+      statusLoaded: false,
+      vmRunning: false,
+      waylandReady: false,
+      bootstrapPhase: null,
+    }),
+    false,
+  );
+  assert.equal(
+    isWaylandSystemWaking({
+      statusLoaded: true,
+      vmRunning: false,
+      waylandReady: false,
+      bootstrapPhase: null,
+    }),
+    false,
+  );
+  assert.equal(
+    isWaylandSystemWaking({
+      statusLoaded: true,
+      vmRunning: false,
+      waylandReady: false,
+      bootstrapPhase: 'idle',
+    }),
+    false,
+  );
+  for (const phase of [
+    'checking',
+    'starting_engine',
+    'downloading',
+    'verifying',
+    'importing',
+    'starting_vm',
+  ]) {
+    assert.equal(
+      isWaylandSystemWaking({
+        statusLoaded: true,
+        vmRunning: false,
+        waylandReady: false,
+        bootstrapPhase: phase,
+      }),
+      true,
+      `expected phase=${phase} to report waking`,
+    );
+  }
+  assert.equal(
+    isWaylandSystemWaking({
+      statusLoaded: true,
+      vmRunning: true,
+      waylandReady: false,
+      bootstrapPhase: 'idle',
+    }),
+    true,
+  );
+  assert.equal(
+    isWaylandSystemWaking({
+      statusLoaded: true,
+      vmRunning: true,
+      waylandReady: true,
+      bootstrapPhase: 'ready',
+    }),
+    false,
+  );
+});
+
 test('hidden background tabs sleep /ws/host-browser and /ws/display streams cleanly', async () => {
   const { HOST_BROWSER_HIDDEN_SLEEP_MS, shouldSleepHostBrowserStream } = await import(
     '../src/components/HostBrowserViewport'

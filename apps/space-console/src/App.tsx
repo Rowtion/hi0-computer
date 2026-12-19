@@ -118,6 +118,7 @@ import {
   updateMcpViewerToken,
 } from './lib/hub-auth';
 import {
+  isWaylandSystemWaking,
   refreshHubStatus,
   setHubApps,
   setHubBootstrapIssue,
@@ -2523,6 +2524,12 @@ export function App() {
       {/* Layer 1: Live Transparent Rootless Wayland Workspace */}
       <WlandStage
         waylandReady={waylandReady}
+        systemWaking={isWaylandSystemWaking({
+          statusLoaded: hubStatus.loaded,
+          vmRunning: hubStatus.vmRunning,
+          waylandReady: hubStatus.waylandReady,
+          bootstrapPhase: hubStatus.bootstrapPhase,
+        })}
         controlState={controlState}
         clientId={consoleClientId}
         bootstrapIssue={bootstrapIssue}

@@ -28,7 +28,6 @@ import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 import {
   classifyLatencyTone,
   DEFAULT_MANAGED_PROVIDER_PRESETS,
-  getProviderMonogram,
   isCustomRelayProviderId,
   mergeProviderModelInfos,
   mergeProviderPresets,
@@ -44,6 +43,7 @@ import {
   type ManagedProviderTestResponse,
   type ManagedRelayProtocol,
 } from '../managed-agent/types';
+import { ProviderBrandIcon } from '../managed-agent/ProviderBrandIcon';
 import {
   fetchManagedProviderModels,
   listConnectedManagedProviders,
@@ -1312,7 +1312,11 @@ export function AgentModelsSettingsSection({
                         data-active={card.isActive ? 'true' : 'false'}
                         aria-hidden="true"
                       >
-                        {card.monogram}
+                        <ProviderBrandIcon
+                          providerId={card.id}
+                          protocol={card.protocol}
+                          size={17}
+                        />
                       </span>
 
                       <div className="hi0-agcard__meta">
@@ -1482,7 +1486,7 @@ export function AgentModelsSettingsSection({
                       >
                         <span className="hi0-agcat__row-left">
                           <span className="hi0-agcat__mono" aria-hidden="true">
-                            {preset.monogram ?? getProviderMonogram(preset.id, preset.label)}
+                            <ProviderBrandIcon providerId={preset.id} size={15.5} />
                           </span>
                           <span className="hi0-agcat__name">{displayName}</span>
                           {previewModel ? (

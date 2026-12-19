@@ -62,6 +62,7 @@ export interface HubStatusSnapshot {
   waitingExternalTakeover: boolean;
   vmRunning: boolean;
   waylandReady: boolean;
+  bootstrapPhase: string | null;
   workspaceDir: string;
   firewallActive: boolean;
   blockedCidrs: readonly string[];
@@ -74,6 +75,31 @@ export interface HubStatusSnapshot {
   recentLaunchIssues: readonly LaunchCompatibilityIssue[];
 }
 
+const ACTIVE_BOOTSTRAP_PHASES = new Set([
+  'checking',
+  'starting_engine',
+  'downloading',
+  'verifying',
+  'importing',
+  'starting_vm',
+]);
+
+/**
+ * Only show "Waking system…" when the container / Wayland compositor is genuinely in the process
+ * of booting or downloading — never when the runtime is intentionally idle / parked or absent.
+ */
+export function isWaylandSystemWaking(opts: {
+  statusLoaded: boolean;
+  vmRunning: boolean;
+  waylandReady: boolean;
+  bootstrapPhase: string | null;
+}): boolean {
+  if (opts.waylandReady) return false;
+  if (!opts.statusLoaded) return false;
+  if (opts.vmRunning) return true;
+  return opts.bootstrapPhase !== null && ACTIVE_BOOTSTRAP_PHASES.has(opts.bootstrapPhase);
+}
+
 const POLL_MS = 2_500;
 
 let snapshot: HubStatusSnapshot = {
@@ -83,6 +109,7 @@ let snapshot: HubStatusSnapshot = {
   waitingExternalTakeover: false,
   vmRunning: false,
   waylandReady: false,
+  bootstrapPhase: null,
   workspaceDir: '',
   firewallActive: false,
   blockedCidrs: [],
@@ -275,6 +302,12 @@ export function applyHubStatusPayload(data: HubStatusPayload): void {
   const nextVmRunning = vm?.vmRunning !== undefined ? Boolean(vm.vmRunning) : snapshot.vmRunning;
   const nextWaylandReady =
     vm?.waylandReady !== undefined ? Boolean(vm.waylandReady) : snapshot.waylandReady;
+  const nextBootstrapPhase =
+    data.bootstrap !== undefined
+      ? typeof data.bootstrap?.phase === 'string'
+        ? data.bootstrap.phase
+        : null
+      : snapshot.bootstrapPhase;
   const nextWorkspaceDir =
     typeof vm?.workspaceDir === 'string' && vm.workspaceDir ? vm.workspaceDir : snapshot.workspaceDir;
   const nextFirewallActive =
@@ -339,6 +372,7 @@ export function applyHubStatusPayload(data: HubStatusPayload): void {
     snapshot.waitingExternalTakeover !== nextWaitingExternal ||
     snapshot.vmRunning !== nextVmRunning ||
     snapshot.waylandReady !== nextWaylandReady ||
+    snapshot.bootstrapPhase !== nextBootstrapPhase ||
     snapshot.workspaceDir !== nextWorkspaceDir ||
     snapshot.firewallActive !== nextFirewallActive ||
     snapshot.blockedCidrs !== nextBlockedCidrs ||
@@ -359,6 +393,7 @@ export function applyHubStatusPayload(data: HubStatusPayload): void {
     waitingExternalTakeover: nextWaitingExternal,
     vmRunning: nextVmRunning,
     waylandReady: nextWaylandReady,
+    bootstrapPhase: nextBootstrapPhase,
     workspaceDir: nextWorkspaceDir,
     firewallActive: nextFirewallActive,
     blockedCidrs: nextBlockedCidrs,

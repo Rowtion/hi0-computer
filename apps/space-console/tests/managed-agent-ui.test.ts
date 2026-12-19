@@ -1244,3 +1244,24 @@ test('SpaceIdleHome shows built-in Hi0 Managed Agent pill alongside external MCP
   assert.match(html, /Hi0 \(claude-sonnet-5-5\)/);
   assert.match(html, /Connect Agent/);
 });
+
+test('ProviderBrandIcon renders authentic SVG brand marks for every builtin provider and custom relay without 2-letter text monograms', async () => {
+  const { ProviderBrandIcon } = await import('../src/managed-agent/ProviderBrandIcon');
+  const { DEFAULT_MANAGED_PROVIDER_PRESETS } = await import('../src/managed-agent/types');
+
+  for (const preset of DEFAULT_MANAGED_PROVIDER_PRESETS) {
+    const html = renderToStaticMarkup(
+      React.createElement(ProviderBrandIcon, { providerId: preset.id, size: 16 }),
+    );
+    assert.match(html, /^<svg\b/, `expected <svg> brand mark for provider=${preset.id}`);
+  }
+
+  const relayHtml = renderToStaticMarkup(
+    React.createElement(ProviderBrandIcon, {
+      providerId: 'custom:packycode',
+      protocol: 'anthropic-messages',
+      size: 16,
+    }),
+  );
+  assert.match(relayHtml, /^<svg\b/);
+});
