@@ -1173,6 +1173,81 @@ export async function createManagedSession(
   }
 }
 
+export async function renameManagedSession(
+  id: string,
+  rawTitle: string,
+  fetchImpl?: typeof fetch,
+): Promise<ManagedSessionSummary | null> {
+  const title = rawTitle.replace(/\s+/g, ' ').trim();
+  if (!id || !title) return null;
+  try {
+    const res = await hubFetch(
+      `/api/managed/sessions/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title }),
+      },
+      fetchImpl,
+    );
+    if (res.status === 401) {
+      requestMcpViewerTokenRefresh();
+      return null;
+    }
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => ({ ok: true }))) as
+      | { ok?: boolean; session?: ManagedSessionSummary | ManagedSessionDetail }
+      | ManagedSessionSummary;
+    if ('ok' in data && data.ok === false) return null;
+
+    const serverSession =
+      'session' in data && data.session
+        ? data.session
+        : 'id' in data && typeof data.id === 'string'
+          ? (data as ManagedSessionSummary)
+          : null;
+
+    let resolved: ManagedSessionSummary | null = serverSession
+      ? { ...serverSession, title: serverSession.title?.trim() || title }
+      : null;
+
+    setSnapshot((prev) => {
+      const existing =
+        prev.sessions.find((s) => s.id === id) ??
+        (prev.activeSession?.id === id ? prev.activeSession : null);
+      const updated: ManagedSessionSummary | null = resolved
+        ? existing
+          ? { ...existing, ...resolved }
+          : resolved
+        : existing
+          ? { ...existing, title }
+          : null;
+      if (!updated) return prev;
+      resolved = updated;
+      const existingDetail = prev.sessionDetails[id];
+      return {
+        ...prev,
+        sessions: upsertSessionSummary(prev.sessions, updated),
+        activeSession: prev.activeSession?.id === id ? updated : prev.activeSession,
+        sessionDetails: existingDetail
+          ? {
+              ...prev.sessionDetails,
+              [id]: {
+                ...existingDetail,
+                ...updated,
+                messages: existingDetail.messages,
+              },
+            }
+          : prev.sessionDetails,
+      };
+    });
+
+    return resolved;
+  } catch {
+    return null;
+  }
+}
+
 export async function deleteManagedSession(
   id: string,
   fetchImpl?: typeof fetch,
@@ -1769,6 +1844,11 @@ export function useManagedAgent(enabled = true) {
 
   const createNewSession = useCallback((title?: string) => createManagedSession(title), []);
 
+  const renameSession = useCallback(
+    (id: string, title: string) => renameManagedSession(id, title),
+    [],
+  );
+
   const deleteSession = useCallback((id: string) => deleteManagedSession(id), []);
 
   const refreshStatus = useCallback(() => refreshManagedStatus(), []);
@@ -1810,6 +1890,7 @@ export function useManagedAgent(enabled = true) {
     answerQuestion,
     selectSession,
     createNewSession,
+    renameSession,
     deleteSession,
     refreshStatus,
     dismissStageCapsule: dismissManagedStageCapsule,
