@@ -4,6 +4,7 @@ import {
   createWland,
   createWsLink,
   ROLE_TOPLEVEL,
+  setSelectionText,
   type ViewWindow,
   type WindowEntry,
   type Wland,
@@ -2048,7 +2049,10 @@ export function WlandStage({
       webgl: 'auto',
       decorations: 'server',
       manageDisplay: false,
-      clipboard: true,
+      // Keep Wayland clipboard isolated from focus-triggered navigator.clipboard.readText()
+      // polling (which repeatedly triggers browser clipboard-read permission popups);
+      // explicit user paste gestures are bridged cleanly via the DOM `paste` event below.
+      clipboard: false,
       dnd: true,
       onWindowsChange() {
         if (!instance || cancelled) return;
@@ -2143,6 +2147,15 @@ export function WlandStage({
         scheduleReconnect();
       });
 
+    const onExplicitPaste = (ev: ClipboardEvent) => {
+      if (cancelled || !instance || isAgentControlRef.current) return;
+      const text = ev.clipboardData?.getData('text/plain');
+      if (text) {
+        setSelectionText(instance.engine, text);
+      }
+    };
+    el.addEventListener('paste', onExplicitPaste, true);
+
     const onWakeOrVisible = () => {
       if (cancelled || document.visibilityState === 'hidden') return;
       if (retryTimer !== undefined) {
@@ -2157,6 +2170,7 @@ export function WlandStage({
 
     return () => {
       cancelled = true;
+      el.removeEventListener('paste', onExplicitPaste, true);
       window.removeEventListener('online', onWakeOrVisible);
       document.removeEventListener('visibilitychange', onWakeOrVisible);
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);
