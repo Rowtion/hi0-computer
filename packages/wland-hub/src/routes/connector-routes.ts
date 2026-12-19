@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   buildSlackManifestUrl,
+  handlePhase2ConnectorRoutes,
   normalizeAllowlistChannels,
   normalizeAllowlistRepos,
   type ConnectorSubsystem,
@@ -204,10 +205,22 @@ export function createConnectorRouteController(
         ok: true,
         github: snap.github,
         slack: snap.slack,
+        telegram: snap.telegram,
         policy: snap.policy,
         pendingApprovalsCount: connectors.broker.approvals.getPendingCount(),
         approvals,
       });
+      return true;
+    }
+
+    // Phase 2 Zero-Public-IP routes (`/api/connectors/telegram/*` & `/api/connectors/github/autonomy`)
+    if (
+      await handlePhase2ConnectorRoutes(req, res, url, {
+        connectors,
+        readJsonBody,
+        sendJson,
+      })
+    ) {
       return true;
     }
 
@@ -265,6 +278,9 @@ export function createConnectorRouteController(
             ...(typeof body.etagPollerEnabled === 'boolean'
               ? { etagPollerEnabled: body.etagPollerEnabled }
               : {}),
+            ...(typeof body.autoTriageMentions === 'boolean'
+              ? { autoTriageMentions: body.autoTriageMentions }
+              : {}),
             secrets: {
               pem: body.pem as string,
               ...(typeof body.webhookSecret === 'string'
@@ -287,10 +303,16 @@ export function createConnectorRouteController(
             ...(typeof body.etagPollerEnabled === 'boolean'
               ? { etagPollerEnabled: body.etagPollerEnabled }
               : {}),
+            ...(typeof body.autoTriageMentions === 'boolean'
+              ? { autoTriageMentions: body.autoTriageMentions }
+              : {}),
           });
         }
 
-        if (githubStatus.connected && githubStatus.etagPollerEnabled) {
+        if (
+          githubStatus.connected &&
+          (githubStatus.etagPollerEnabled || githubStatus.autoTriageMentions)
+        ) {
           connectors.github.startPoller();
         } else {
           connectors.github.stopPoller();
@@ -319,6 +341,7 @@ export function createConnectorRouteController(
         const body = await readJsonBody(req).catch((): Record<string, unknown> => ({}));
         const repo = typeof body.repo === 'string' && body.repo.trim() ? body.repo.trim() : undefined;
         const polled = await connectors.github.pollNotificationsOnce({ repo });
+        await connectors.githubAutonomy.flushPendingBatches();
         sendJson(res, 200, polled);
       } catch (err) {
         sendConnectorError(sendJson, res, err);

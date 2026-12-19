@@ -1,11 +1,16 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Check,
+  Copy,
   ExternalLink,
   GitBranch,
+  KeyRound,
   MessageSquare,
+  Send,
   ShieldCheck,
   X,
 } from 'lucide-react';
+import { isTrustedPhysicalEvent } from '../agent-island/NeedsYouTray';
 import {
   Alert,
   Badge,
@@ -37,6 +42,8 @@ interface GitHubConnectorStatus {
   installationId: number | null;
   allowedRepos: string[];
   etagPollerEnabled: boolean;
+  autoTriageMentions: boolean;
+  processedMentionIds?: string[];
   lastEtag: string | null;
   lastVerifiedAt: number | null;
   updatedAt: number | null;
@@ -51,6 +58,21 @@ interface SlackConnectorStatus {
   teamName: string | null;
   socketConnected: boolean;
   allowedChannels: string[];
+  lastVerifiedAt: number | null;
+  updatedAt: number | null;
+}
+
+interface TelegramConnectorStatus {
+  id: 'telegram';
+  connected: boolean;
+  actorType: 'agent';
+  identityLabel: string | null;
+  botUsername: string | null;
+  botId: number | null;
+  allowedChatIds: string[];
+  pollingActive: boolean;
+  lastUpdateOffset: number;
+  pairingCodeExpiresAt: number | null;
   lastVerifiedAt: number | null;
   updatedAt: number | null;
 }
@@ -71,7 +93,7 @@ type ConnectorApprovalStatus =
 
 interface ConnectorApprovalItem {
   id: string;
-  connector: 'github' | 'slack';
+  connector: 'github' | 'slack' | 'telegram';
   tool: string;
   summary: string;
   argHash: string;
@@ -83,6 +105,7 @@ interface ConnectorsStatusPayload {
   ok: boolean;
   github: GitHubConnectorStatus;
   slack: SlackConnectorStatus;
+  telegram?: TelegramConnectorStatus;
   policy: ConnectorApprovalPolicy;
   pendingApprovalsCount: number;
   approvals: ConnectorApprovalItem[];
@@ -106,6 +129,7 @@ const DEFAULT_GITHUB: GitHubConnectorStatus = {
   installationId: null,
   allowedRepos: [],
   etagPollerEnabled: false,
+  autoTriageMentions: false,
   lastEtag: null,
   lastVerifiedAt: null,
   updatedAt: null,
@@ -120,6 +144,21 @@ const DEFAULT_SLACK: SlackConnectorStatus = {
   teamName: null,
   socketConnected: false,
   allowedChannels: [],
+  lastVerifiedAt: null,
+  updatedAt: null,
+};
+
+const DEFAULT_TELEGRAM: TelegramConnectorStatus = {
+  id: 'telegram',
+  connected: false,
+  actorType: 'agent',
+  identityLabel: null,
+  botUsername: null,
+  botId: null,
+  allowedChatIds: [],
+  pollingActive: false,
+  lastUpdateOffset: 0,
+  pairingCodeExpiresAt: null,
   lastVerifiedAt: null,
   updatedAt: null,
 };
@@ -139,6 +178,7 @@ export function ConnectorsSettingsSection({
 
   const [github, setGithub] = useState<GitHubConnectorStatus>(DEFAULT_GITHUB);
   const [slack, setSlack] = useState<SlackConnectorStatus>(DEFAULT_SLACK);
+  const [telegram, setTelegram] = useState<TelegramConnectorStatus>(DEFAULT_TELEGRAM);
   const [policy, setPolicy] = useState<ConnectorApprovalPolicy>(DEFAULT_POLICY);
   const [approvals, setApprovals] = useState<ConnectorApprovalItem[]>([]);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -170,7 +210,32 @@ export function ConnectorsSettingsSection({
     error?: string;
   } | null>(null);
 
+  // Telegram form state
+  const [tgTokenDraft, setTgTokenDraft] = useState('');
+  const [tgChatDraft, setTgChatDraft] = useState('');
+  const [tgBusy, setTgBusy] = useState(false);
+  const [tgTesting, setTgTesting] = useState(false);
+  const [tgTestFeedback, setTgTestFeedback] = useState<{
+    ok: boolean;
+    ms: number;
+    error?: string;
+  } | null>(null);
+  const [tgPairingCode, setTgPairingCode] = useState<{
+    code: string;
+    expiresAt: number;
+  } | null>(null);
+  const [tgPairCopied, setTgPairCopied] = useState(false);
+  const copyResetTimerRef = useRef<number | null>(null);
+
   const [decidingId, setDecidingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyResetTimerRef.current !== null) {
+        window.clearTimeout(copyResetTimerRef.current);
+      }
+    };
+  }, []);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -181,8 +246,13 @@ export function ConnectorsSettingsSection({
       }
       const data = (await res.json()) as ConnectorsStatusPayload;
       if (data.ok) {
-        setGithub(data.github);
-        setSlack(data.slack);
+        setGithub({ ...DEFAULT_GITHUB, ...data.github });
+        setSlack({ ...DEFAULT_SLACK, ...data.slack });
+        const nextTg = data.telegram ? { ...DEFAULT_TELEGRAM, ...data.telegram } : DEFAULT_TELEGRAM;
+        setTelegram(nextTg);
+        if (!nextTg.pairingCodeExpiresAt || nextTg.pairingCodeExpiresAt <= Date.now()) {
+          setTgPairingCode(null);
+        }
         setPolicy(data.policy);
         setApprovals(Array.isArray(data.approvals) ? data.approvals : []);
         setSlackChannelsDraft((data.slack.allowedChannels ?? []).join(', '));
@@ -197,6 +267,20 @@ export function ConnectorsSettingsSection({
     if (!active) return;
     void loadStatus();
   }, [active, loadStatus]);
+
+  // Live refresh while a 6-digit Telegram pairing code is active so `/pair <code>` reveals the new chat ID chip immediately
+  useEffect(() => {
+    if (!active || !tgPairingCode || tgPairingCode.expiresAt <= Date.now()) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void loadStatus();
+    }, 2_500);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [active, tgPairingCode, loadStatus]);
 
   const handleLaunchGitHubManifest = async () => {
     setGhBusy(true);
@@ -255,7 +339,7 @@ export function ConnectorsSettingsSection({
         setErrorBanner(data.error || t('settings.connectors.saveError'));
         return;
       }
-      setGithub(data.github);
+      setGithub({ ...DEFAULT_GITHUB, ...data.github });
       setGhManualPem('');
       onChanged?.();
     } catch {
@@ -286,7 +370,34 @@ export function ConnectorsSettingsSection({
         setErrorBanner(data.error || t('settings.connectors.saveError'));
         return;
       }
-      setGithub(data.github);
+      setGithub({ ...DEFAULT_GITHUB, ...data.github });
+      onChanged?.();
+    } catch {
+      setErrorBanner(t('settings.connectors.saveError'));
+    } finally {
+      setGhBusy(false);
+    }
+  };
+
+  const handleToggleGitHubAutonomy = async (checked: boolean) => {
+    setGhBusy(true);
+    setErrorBanner(null);
+    try {
+      const res = await hubFetch('/api/connectors/github/autonomy', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoTriageMentions: checked }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        github?: GitHubConnectorStatus;
+        error?: string;
+      };
+      if (!res.ok || !data.ok || !data.github) {
+        setErrorBanner(data.error || t('settings.connectors.saveError'));
+        return;
+      }
+      setGithub({ ...DEFAULT_GITHUB, ...data.github });
       onChanged?.();
     } catch {
       setErrorBanner(t('settings.connectors.saveError'));
@@ -322,7 +433,7 @@ export function ConnectorsSettingsSection({
         error?: string;
         github?: GitHubConnectorStatus;
       };
-      if (data.github) setGithub(data.github);
+      if (data.github) setGithub({ ...DEFAULT_GITHUB, ...data.github });
       setGhTestFeedback({
         ok: Boolean(res.ok && data.ok),
         ms: data.latencyMs ?? 0,
@@ -344,7 +455,7 @@ export function ConnectorsSettingsSection({
         ok?: boolean;
         github?: GitHubConnectorStatus;
       };
-      if (data.github) setGithub(data.github);
+      if (data.github) setGithub({ ...DEFAULT_GITHUB, ...data.github });
       onChanged?.();
     } finally {
       setGhBusy(false);
@@ -392,7 +503,7 @@ export function ConnectorsSettingsSection({
         setErrorBanner(data.error || t('settings.connectors.saveError'));
         return;
       }
-      setSlack(data.slack);
+      setSlack({ ...DEFAULT_SLACK, ...data.slack });
       setSlackXappDraft('');
       setSlackXoxbDraft('');
       onChanged?.();
@@ -414,7 +525,7 @@ export function ConnectorsSettingsSection({
         error?: string;
         slack?: SlackConnectorStatus;
       };
-      if (data.slack) setSlack(data.slack);
+      if (data.slack) setSlack({ ...DEFAULT_SLACK, ...data.slack });
       setSlackTestFeedback({
         ok: Boolean(res.ok && data.ok),
         ms: data.latencyMs ?? 0,
@@ -436,10 +547,174 @@ export function ConnectorsSettingsSection({
         ok?: boolean;
         slack?: SlackConnectorStatus;
       };
-      if (data.slack) setSlack(data.slack);
+      if (data.slack) setSlack({ ...DEFAULT_SLACK, ...data.slack });
       onChanged?.();
     } finally {
       setSlackBusy(false);
+    }
+  };
+
+  const handleConnectTelegram = async () => {
+    const trimmed = tgTokenDraft.trim();
+    if (!trimmed && !telegram.connected) return;
+    setTgBusy(true);
+    setErrorBanner(null);
+    try {
+      const res = await hubFetch('/api/connectors/telegram/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(trimmed ? { botToken: trimmed } : {}),
+          allowedChatIds: telegram.allowedChatIds,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        telegram?: TelegramConnectorStatus;
+        error?: string;
+      };
+      if (!res.ok || !data.ok || !data.telegram) {
+        setErrorBanner(data.error || t('settings.connectors.saveError'));
+        return;
+      }
+      setTelegram({ ...DEFAULT_TELEGRAM, ...data.telegram });
+      setTgTokenDraft('');
+      onChanged?.();
+    } catch {
+      setErrorBanner(t('settings.connectors.saveError'));
+    } finally {
+      setTgBusy(false);
+    }
+  };
+
+  const handleStartTelegramPairing = async () => {
+    setTgBusy(true);
+    setErrorBanner(null);
+    try {
+      const res = await hubFetch('/api/connectors/telegram/pair', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        code?: string;
+        expiresAt?: number;
+        telegram?: TelegramConnectorStatus;
+        error?: string;
+      };
+      if (!res.ok || !data.ok || !data.code || !data.expiresAt) {
+        setErrorBanner(data.error || t('settings.connectors.saveError'));
+        return;
+      }
+      if (data.telegram) {
+        setTelegram({ ...DEFAULT_TELEGRAM, ...data.telegram });
+      }
+      setTgPairingCode({ code: data.code, expiresAt: data.expiresAt });
+    } catch {
+      setErrorBanner(t('settings.connectors.saveError'));
+    } finally {
+      setTgBusy(false);
+    }
+  };
+
+  const handleCopyPairingCommand = async (code: string) => {
+    try {
+      await navigator.clipboard?.writeText(`/pair ${code}`);
+      setTgPairCopied(true);
+      if (copyResetTimerRef.current !== null) {
+        window.clearTimeout(copyResetTimerRef.current);
+      }
+      copyResetTimerRef.current = window.setTimeout(() => {
+        setTgPairCopied(false);
+        copyResetTimerRef.current = null;
+      }, 1800);
+    } catch {
+      // Clipboard API unavailable
+    }
+  };
+
+  const updateTelegramAllowlist = async (nextChatIds: string[]) => {
+    setTgBusy(true);
+    setErrorBanner(null);
+    try {
+      const res = await hubFetch('/api/connectors/telegram/allowlist', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ allowedChatIds: nextChatIds }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        telegram?: TelegramConnectorStatus;
+        error?: string;
+      };
+      if (!res.ok || !data.ok || !data.telegram) {
+        setErrorBanner(data.error || t('settings.connectors.saveError'));
+        return;
+      }
+      setTelegram({ ...DEFAULT_TELEGRAM, ...data.telegram });
+      onChanged?.();
+    } catch {
+      setErrorBanner(t('settings.connectors.saveError'));
+    } finally {
+      setTgBusy(false);
+    }
+  };
+
+  const handleAddTelegramChat = () => {
+    const entries = tgChatDraft
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter((s) => /^-?\d{1,20}$/.test(s) && s !== '0');
+    if (entries.length === 0) return;
+    const merged = Array.from(new Set([...telegram.allowedChatIds, ...entries]));
+    setTgChatDraft('');
+    void updateTelegramAllowlist(merged);
+  };
+
+  const handleRemoveTelegramChat = (chatId: string) => {
+    const next = telegram.allowedChatIds.filter((c) => c !== chatId);
+    void updateTelegramAllowlist(next);
+  };
+
+  const handleTestTelegram = async () => {
+    setTgTesting(true);
+    setTgTestFeedback(null);
+    try {
+      const res = await hubFetch('/api/connectors/telegram/test', { method: 'POST' });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        latencyMs?: number;
+        error?: string;
+        telegram?: TelegramConnectorStatus;
+      };
+      if (data.telegram) setTelegram({ ...DEFAULT_TELEGRAM, ...data.telegram });
+      setTgTestFeedback({
+        ok: Boolean(res.ok && data.ok),
+        ms: data.latencyMs ?? 0,
+        error: data.error,
+      });
+    } catch {
+      setTgTestFeedback({ ok: false, ms: 0 });
+    } finally {
+      setTgTesting(false);
+    }
+  };
+
+  const handleDisconnectTelegram = async () => {
+    setTgBusy(true);
+    setTgTestFeedback(null);
+    setTgPairingCode(null);
+    try {
+      const res = await hubFetch('/api/connectors/telegram/disconnect', { method: 'POST' });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        telegram?: TelegramConnectorStatus;
+      };
+      if (data.telegram) setTelegram({ ...DEFAULT_TELEGRAM, ...data.telegram });
+      onChanged?.();
+    } finally {
+      setTgBusy(false);
     }
   };
 
@@ -491,6 +766,8 @@ export function ConnectorsSettingsSection({
     return 'neutral';
   };
 
+  const pairingValid = Boolean(tgPairingCode && tgPairingCode.expiresAt > Date.now());
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
       {errorBanner ? (
@@ -528,7 +805,7 @@ export function ConnectorsSettingsSection({
         <div className="hi0-macset__group">
           <div className="hi0-macset__row">
             <span className="hi0-macset__row-left">
-              <span className="hi0-macset__cat-icon hi0-macset__cat-icon--gray">
+              <span className="hi0-macset__cat-icon">
                 <GitBranch size={13} aria-hidden="true" />
               </span>
               <span className="hi0-macset__row-text">
@@ -761,6 +1038,20 @@ export function ConnectorsSettingsSection({
               }}
             />
           </div>
+
+          <div className="hi0-macset__row">
+            <span className="hi0-macset__row-title">
+              {t('settings.connectors.github.autoTriageLabel')}
+            </span>
+            <Switch
+              checked={github.autoTriageMentions}
+              aria-label={t('settings.connectors.github.autoTriageLabel')}
+              disabled={ghBusy}
+              onCheckedChange={(checked) => {
+                void handleToggleGitHubAutonomy(checked);
+              }}
+            />
+          </div>
         </div>
       </div>
 
@@ -795,7 +1086,7 @@ export function ConnectorsSettingsSection({
         <div className="hi0-macset__group">
           <div className="hi0-macset__row">
             <span className="hi0-macset__row-left">
-              <span className="hi0-macset__cat-icon hi0-macset__cat-icon--purple">
+              <span className="hi0-macset__cat-icon">
                 <MessageSquare size={13} aria-hidden="true" />
               </span>
               <span className="hi0-macset__row-text">
@@ -906,7 +1197,262 @@ export function ConnectorsSettingsSection({
         </div>
       </div>
 
-      {/* ==================== 3. Argument-Hash Approval Policy & Ledger ==================== */}
+      {/* ==================== 3. Telegram Bot · Zero-IP Long-Polling ==================== */}
+      <div>
+        <div
+          className="hi0-macset__section-label"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
+          <span>{t('settings.connectors.telegram.sectionTitle')}</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            {telegram.connected ? (
+              <Badge size="sm" tone={telegram.pollingActive ? 'success' : 'info'}>
+                {telegram.pollingActive
+                  ? t('settings.connectors.telegram.pollingLiveBadge')
+                  : t('settings.connectors.telegram.pollingIdleBadge')}
+              </Badge>
+            ) : null}
+            <Badge size="sm" tone={telegram.connected ? 'success' : 'neutral'}>
+              {telegram.connected && telegram.identityLabel
+                ? telegram.identityLabel
+                : t('settings.connectors.notConnected')}
+            </Badge>
+          </span>
+        </div>
+
+        <div className="hi0-macset__group">
+          <div className="hi0-macset__row">
+            <span className="hi0-macset__row-left">
+              <span className="hi0-macset__cat-icon">
+                <Send size={13} aria-hidden="true" />
+              </span>
+              <span className="hi0-macset__row-text">
+                <span className="hi0-macset__row-title">
+                  {telegram.connected && telegram.identityLabel
+                    ? telegram.identityLabel
+                    : 'Telegram Bot'}
+                </span>
+                {telegram.connected && telegram.botId ? (
+                  <span
+                    className="hi0-macset__row-sub hi0-macset__mono"
+                    style={{ fontVariantNumeric: 'tabular-nums' }}
+                  >
+                    ID: {telegram.botId}
+                  </span>
+                ) : null}
+              </span>
+            </span>
+
+            <span className="hi0-macset__row-right" style={{ gap: 8 }}>
+              {tgTestFeedback ? (
+                <Badge size="sm" tone={tgTestFeedback.ok ? 'success' : 'danger'}>
+                  {tgTestFeedback.ok
+                    ? t('settings.connectors.testPassed', { ms: tgTestFeedback.ms })
+                    : tgTestFeedback.error || t('settings.connectors.testFailed')}
+                </Badge>
+              ) : null}
+              {telegram.connected ? (
+                <>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    loading={tgTesting}
+                    onClick={() => void handleTestTelegram()}
+                  >
+                    {tgTesting
+                      ? t('settings.connectors.testing')
+                      : t('settings.connectors.testAction')}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    disabled={tgBusy}
+                    onClick={() => void handleDisconnectTelegram()}
+                  >
+                    {t('settings.connectors.disconnectAction')}
+                  </Button>
+                </>
+              ) : null}
+            </span>
+          </div>
+
+          <div className="hi0-macset__row hi0-macset__row--col">
+            <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, width: '100%' }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <PasswordField
+                  label={t('settings.connectors.telegram.tokenLabel')}
+                  value={tgTokenDraft}
+                  placeholder={
+                    telegram.connected
+                      ? t('settings.connectors.telegram.tokenSavedPlaceholder')
+                      : t('settings.connectors.telegram.tokenPlaceholder')
+                  }
+                  revealAriaLabel={t('settings.connectors.revealSecretAria')}
+                  concealAriaLabel={t('settings.connectors.concealSecretAria')}
+                  disabled={tgBusy}
+                  onChange={(ev) => setTgTokenDraft(ev.currentTarget.value)}
+                />
+              </div>
+              <Button
+                size="sm"
+                variant="primary"
+                loading={tgBusy}
+                disabled={!telegram.connected && !tgTokenDraft.trim().includes(':')}
+                onClick={() => void handleConnectTelegram()}
+              >
+                {t('settings.connectors.telegram.saveConnectAction')}
+              </Button>
+            </div>
+          </div>
+
+          {/* 1-Click 6-Digit Pairing Flow */}
+          {telegram.connected ? (
+            <div className="hi0-macset__row">
+              <span className="hi0-macset__row-left">
+                <span className="hi0-macset__cat-icon">
+                  <KeyRound size={13} aria-hidden="true" />
+                </span>
+                <span className="hi0-macset__row-text">
+                  <span className="hi0-macset__row-title">
+                    {t('settings.connectors.telegram.pairLabel')}
+                  </span>
+                  {pairingValid && tgPairingCode ? (
+                    <span className="hi0-macset__row-sub">
+                      {t('settings.connectors.telegram.pairSendCommandHint', {
+                        bot: telegram.identityLabel ?? '@bot',
+                      })}
+                    </span>
+                  ) : null}
+                </span>
+              </span>
+
+              <span className="hi0-macset__row-right" style={{ gap: 8 }}>
+                {pairingValid && tgPairingCode ? (
+                  <>
+                    <Badge
+                      size="md"
+                      tone="info"
+                      className="hi0-macset__mono"
+                      style={{ fontVariantNumeric: 'tabular-nums' }}
+                    >
+                      /pair {tgPairingCode.code}
+                    </Badge>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void handleCopyPairingCommand(tgPairingCode.code)}
+                    >
+                      {tgPairCopied ? (
+                        <Check size={12} aria-hidden="true" />
+                      ) : (
+                        <Copy size={12} aria-hidden="true" />
+                      )}
+                      <span>
+                        {tgPairCopied
+                          ? t('settings.connectors.telegram.copiedPairBadge')
+                          : t('settings.connectors.telegram.copyPairAction')}
+                      </span>
+                    </Button>
+                  </>
+                ) : null}
+                <Button
+                  size="sm"
+                  variant={pairingValid ? 'secondary' : 'primary'}
+                  disabled={tgBusy}
+                  onClick={() => void handleStartTelegramPairing()}
+                >
+                  {pairingValid
+                    ? t('settings.connectors.telegram.pairRefreshAction')
+                    : t('settings.connectors.telegram.pairAction')}
+                </Button>
+              </span>
+            </div>
+          ) : null}
+
+          {/* Fail-Closed Allowed Chat IDs Chips */}
+          <div className="hi0-macset__row hi0-macset__row--col">
+            <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, width: '100%' }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <Input
+                  label={t('settings.connectors.telegram.allowlistLabel')}
+                  value={tgChatDraft}
+                  placeholder={t('settings.connectors.telegram.allowlistPlaceholder')}
+                  disabled={tgBusy}
+                  onChange={(ev) => setTgChatDraft(ev.currentTarget.value)}
+                  onKeyDown={(ev) => {
+                    if (ev.key === 'Enter') {
+                      ev.preventDefault();
+                      handleAddTelegramChat();
+                    }
+                  }}
+                />
+              </div>
+              <Badge
+                size="sm"
+                tone={telegram.allowedChatIds.length > 0 ? 'info' : 'warning'}
+              >
+                {telegram.allowedChatIds.length > 0
+                  ? t('settings.connectors.telegram.chatsCountBadge', {
+                      count: telegram.allowedChatIds.length,
+                    })
+                  : t('settings.connectors.telegram.zeroChatsBadge')}
+              </Badge>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={tgBusy || !tgChatDraft.trim()}
+                onClick={handleAddTelegramChat}
+              >
+                {t('settings.connectors.telegram.addChatAction')}
+              </Button>
+            </div>
+
+            {telegram.allowedChatIds.length > 0 ? (
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: 6,
+                  marginTop: 8,
+                  width: '100%',
+                }}
+              >
+                {telegram.allowedChatIds.map((chatId) => (
+                  <span
+                    key={chatId}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}
+                  >
+                    <Badge
+                      size="sm"
+                      tone="neutral"
+                      className="hi0-macset__mono"
+                      style={{ fontVariantNumeric: 'tabular-nums' }}
+                    >
+                      {chatId}
+                    </Badge>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={tgBusy}
+                      aria-label={t('settings.connectors.telegram.removeChatAria', { chatId })}
+                      onClick={() => handleRemoveTelegramChat(chatId)}
+                    >
+                      <X size={11} aria-hidden="true" />
+                    </Button>
+                  </span>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </div>
+
+      {/* ==================== 4. Argument-Hash Approval Policy & Ledger ==================== */}
       <div>
         <div className="hi0-macset__section-label">
           {t('settings.connectors.policy.sectionTitle')}
@@ -1008,7 +1554,10 @@ export function ConnectorsSettingsSection({
                       size="sm"
                       variant="primary"
                       loading={decidingId === item.id}
-                      onClick={() => void handleDecideApproval(item.id, 'approve')}
+                      onClick={(ev) => {
+                        if (!isTrustedPhysicalEvent(ev)) return;
+                        void handleDecideApproval(item.id, 'approve');
+                      }}
                     >
                       {t('settings.connectors.approvals.approveAction')}
                     </Button>
@@ -1016,7 +1565,10 @@ export function ConnectorsSettingsSection({
                       size="sm"
                       variant="danger"
                       disabled={decidingId === item.id}
-                      onClick={() => void handleDecideApproval(item.id, 'deny')}
+                      onClick={(ev) => {
+                        if (!isTrustedPhysicalEvent(ev)) return;
+                        void handleDecideApproval(item.id, 'deny');
+                      }}
                     >
                       {t('settings.connectors.approvals.denyAction')}
                     </Button>
