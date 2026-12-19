@@ -95,14 +95,15 @@ export class AdaptiveEffortPolicy {
       desiredEffort = input.effortMode;
     } else if (input.background) {
       desiredEffort = 'high';
+    } else if (input.providerId === 'gemini') {
+      // On Google `/v1beta/interactions`, `thinking_level: "high"` (or `'default'`) causes 25-33s
+      // silent stalls before tool-call JSON finishes streaming, especially on quick script retries.
+      // Keep foreground `auto_fast` Gemini turns at `'medium'` (users who explicitly want `'high'`
+      // can pick `effortMode: 'high'` or run in background).
+      desiredEffort = 'medium';
     } else if (sessionState.escalated || sessionState.consecutiveToolErrors >= 2) {
       desiredEffort = 'high';
     } else if (isComplexEngineeringPrompt(input.promptText)) {
-      desiredEffort = 'medium';
-    } else if (input.providerId === 'gemini') {
-      // On Google `/v1beta/interactions`, omitting `thinking_level` (`'default'`) defaults to maximum
-      // `'high'` thinking (~12-17s pause on every tool turn). `'medium'` preserves full visual/code
-      // reasoning accuracy at ~3x lower per-step latency, while escalating to `'high'` on errors.
       desiredEffort = 'medium';
     } else {
       desiredEffort = 'default';

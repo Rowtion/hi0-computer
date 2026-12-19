@@ -305,6 +305,18 @@ class _UiNamespace:
             params["targetId"] = str(target_id)
         return _rpc("__hi0_browser_dialogs__", params)
 
+    def eval(self, expression, target_id=None, await_promise=True, app=None, window_id=None, cdp_port=None):
+        params = {"expression": str(expression), "awaitPromise": bool(await_promise)}
+        if target_id is not None:
+            params["targetId"] = str(target_id)
+        if app is not None:
+            params["app"] = str(app)
+        if window_id is not None:
+            params["windowId"] = str(window_id)
+        if cdp_port is not None:
+            params["cdpPort"] = int(cdp_port)
+        return _rpc("__hi0_browser_eval__", params)
+
 
 class _FilesNamespace:
     def list(self, path="/workspace"):
@@ -561,6 +573,11 @@ const hi0 = {
     console: (opts = {}) => rpc('__hi0_browser_console__', typeof opts === 'string' ? { level: opts } : opts),
     network: (opts = {}) => rpc('__hi0_browser_network__', opts),
     dialogs: (opts = {}) => rpc('__hi0_browser_dialogs__', opts),
+    eval: (expression, opts = {}) =>
+      rpc('__hi0_browser_eval__', {
+        expression: String(expression),
+        ...(typeof opts === 'string' ? { targetId: opts } : opts),
+      }),
   },
   files: {
     list: (path = '/workspace') => rpc('workspace_files', { action: 'list', path }),
@@ -699,6 +716,7 @@ def _build_base_env(tpl_dir):
     env.setdefault("UV_CACHE_DIR", os.path.join(user_apps, "uv", "cache"))
     env.setdefault("PIP_USER", "1")
     env.setdefault("PIP_BREAK_SYSTEM_PACKAGES", "1")
+    env.setdefault("UV_BREAK_SYSTEM_PACKAGES", "1")
     env.setdefault("R_LIBS_USER", os.path.join(user_apps, "R", "library"))
 
     extra_bins = [
@@ -1082,6 +1100,7 @@ hi0 SDK (pre-imported in hi0_execute for both Python and JavaScript):
   hi0.ui.type(text, clear?, submit?, app?)             # Type UTF-8 text into focused control (accepts submit=True or press_enter=True / pressEnter: true)
   hi0.ui.pointer("drag", x=100, y=200, endX=300, endY=400, app?)  # Drag from (x,y) to (endX,endY); also "move"|"click"|"dblclick"|"right_click"|"wheel"|"key"|"stroke"
   hi0.ui.screenshot(target="desktop", app?, region?)   # Capture desktop or window screenshot (accepts target= or scope=)
+  hi0.ui.eval(js_expr, target_id?, await_promise?)     # Evaluate JS expression in active browser page via CDP & return value directly (DOM, localStorage, <canvas> state in 1ms!)
   hi0.ui.console(level?, limit?, clear?)               # Read live browser console/exception logs (level="error"|"warning"|"all")
   hi0.ui.network(failed_only?, status_min?, limit?)    # Read live browser HTTP/network entries and failures (4xx/5xx/net errors)
   hi0.ui.dialogs(limit?, action?, prompt_text?)        # Read auto-handled alert/confirm/prompt logs or set policy ("dismiss"|"accept")

@@ -467,6 +467,7 @@ class TestFirewallHardening(unittest.TestCase):
             lock_file = os.path.join(tmp, "fw.lock")
             proxy_env_file = os.path.join(tmp, "hi0-proxy.env")
             etc_env_file = os.path.join(tmp, "environment")
+            apt_proxy_file = os.path.join(tmp, "99hi0-proxy")
             with open(etc_env_file, "w", encoding="utf-8") as f:
                 f.write("PATH=/usr/local/bin:/usr/bin\nHTTP_PROXY=http://192.168.64.1:52218\n")
             _write_fake_iptables_bin(bin_dir, include_ip6tables=False, log_path=log_path, state_path=state_path)
@@ -478,6 +479,7 @@ class TestFirewallHardening(unittest.TestCase):
                 "HI0_EGRESS_LOCK_FILE": lock_file,
                 "HI0_PROXY_ENV_FILE": proxy_env_file,
                 "HI0_ETC_ENVIRONMENT_FILE": etc_env_file,
+                "HI0_APT_PROXY_CONF_FILE": apt_proxy_file,
                 "HI0_WSL_MODE": "0",
             }
             payload = json.dumps({
@@ -498,6 +500,10 @@ class TestFirewallHardening(unittest.TestCase):
             self.assertIn("PATH=/usr/local/bin:/usr/bin", etc_text)
             self.assertIn("HTTP_PROXY=http://192.168.64.1:17708", etc_text)
             self.assertNotIn("52218", etc_text)
+            with open(apt_proxy_file, "r", encoding="utf-8") as f:
+                apt_text = f.read()
+            self.assertIn('Acquire::http::Proxy "http://192.168.64.1:17708";', apt_text)
+            self.assertIn('Acquire::https::Proxy "http://192.168.64.1:17708";', apt_text)
 
 
 if __name__ == "__main__":

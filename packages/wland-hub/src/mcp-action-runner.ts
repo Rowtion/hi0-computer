@@ -1065,6 +1065,94 @@ export function createMcpActionRunner(deps: {
                     };
                   }
 
+                  if (rpcReq.method === '__hi0_browser_eval__') {
+                    const p = rpcReq.params ?? {};
+                    const expression = typeof p.expression === 'string' ? p.expression : '';
+                    const targetId =
+                      typeof p.targetId === 'string'
+                        ? p.targetId
+                        : typeof p.target_id === 'string'
+                          ? p.target_id
+                          : undefined;
+                    const app = typeof p.app === 'string' ? p.app : undefined;
+                    const windowId =
+                      typeof p.windowId === 'string'
+                        ? p.windowId
+                        : typeof p.window_id === 'string'
+                          ? p.window_id
+                          : undefined;
+                    const cdpPort =
+                      typeof p.cdpPort === 'number'
+                        ? p.cdpPort
+                        : typeof p.cdp_port === 'number'
+                          ? p.cdp_port
+                          : undefined;
+                    const awaitPromise =
+                      p.awaitPromise !== false && p.await_promise !== false;
+
+                    const runtime = deps.getMcpRuntime();
+                    if (typeof runtime.evaluateBrowserJs === 'function') {
+                      const evalRes = await runtime.evaluateBrowserJs({
+                        expression,
+                        targetId,
+                        app,
+                        windowId,
+                        cdpPort,
+                        awaitPromise,
+                      });
+                      if (!evalRes.ok) {
+                        return {
+                          id: rpcReq.id,
+                          ok: false,
+                          error: evalRes.error ?? {
+                            code: 'ACTION_BLOCKED',
+                            message: 'hi0.ui.eval failed',
+                          },
+                        };
+                      }
+                      return {
+                        id: rpcReq.id,
+                        ok: true,
+                        data: evalRes.data ?? null,
+                      };
+                    }
+                    const browser = deps.getHostBrowser?.();
+                    if (!browser?.cdpCommand) {
+                      return {
+                        id: rpcReq.id,
+                        ok: false,
+                        error: { code: 'INTERNAL_ERROR', message: 'CDP bridge is not configured' },
+                      };
+                    }
+                    const cdpRes = await browser.cdpCommand<{
+                      result?: { value?: unknown };
+                      exceptionDetails?: { text?: string; exception?: { description?: string } };
+                    }>(
+                      'Runtime.evaluate',
+                      { expression, returnByValue: true, awaitPromise },
+                      targetId,
+                    );
+                    if (!cdpRes.ok || cdpRes.result?.exceptionDetails) {
+                      return {
+                        id: rpcReq.id,
+                        ok: false,
+                        error: {
+                          code: 'ACTION_BLOCKED',
+                          message:
+                            cdpRes.result?.exceptionDetails?.exception?.description ??
+                            cdpRes.result?.exceptionDetails?.text ??
+                            cdpRes.error ??
+                            'CDP Runtime.evaluate failed',
+                        },
+                      };
+                    }
+                    return {
+                      id: rpcReq.id,
+                      ok: true,
+                      data: cdpRes.result?.result?.value ?? null,
+                    };
+                  }
+
                   if (rpcReq.method === '__hi0_dev_port_expose__') {
                     const proxy = deps.getDevPortProxy?.();
                     if (!proxy) {

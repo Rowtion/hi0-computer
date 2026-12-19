@@ -4415,9 +4415,114 @@ export function createMcpRuntime(options: {
     }
   }
 
+  function redactEvalValue(val: unknown, depth = 0): unknown {
+    if (depth > 20 || val === null || val === undefined) return val;
+    if (typeof val === 'string') return redactSecretText(val);
+    if (typeof val !== 'object') return val;
+    if (Array.isArray(val)) return val.map((item) => redactEvalValue(item, depth + 1));
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      out[k] = redactEvalValue(v, depth + 1);
+    }
+    return out;
+  }
+
+  async function evaluateBrowserJs(input: {
+    expression: string;
+    targetId?: string;
+    app?: string;
+    windowId?: string;
+    cdpPort?: number;
+    awaitPromise?: boolean;
+  }): Promise<ToolResponse<unknown>> {
+    const blocked = arbiter.guardMcpTool('ui_observe', {});
+    if (blocked) {
+      return blocked;
+    }
+    const expression = typeof input.expression === 'string' ? input.expression : '';
+    if (!expression.trim()) {
+      return makeFail('ACTION_BLOCKED', 'hi0.ui.eval requires a non-empty JavaScript expression');
+    }
+    if (Buffer.byteLength(expression, 'utf8') > 256 * 1024) {
+      return makeFail('ACTION_BLOCKED', 'hi0.ui.eval expression exceeds 256 KiB limit');
+    }
+    try {
+      const cdp = await requireCdp();
+      if (shadow && (input.windowId || input.app)) {
+        await shadow.ensureConnected().catch(() => null);
+      }
+      const matchedWin =
+        input.windowId || input.app
+          ? findMatchingWindow({ windowId: input.windowId, app: input.app })
+          : shadow?.windows().find((w) => w.focused);
+      const cdpRoute = resolveCdpRoute(input.app, matchedWin);
+      const effectiveCdpPort =
+        typeof input.cdpPort === 'number' && Number.isInteger(input.cdpPort)
+          ? input.cdpPort
+          : cdpRoute.cdpPort;
+      const effectiveTargetId = await resolveCdpTargetId(input.targetId, cdpRoute, {
+        app: input.app,
+        win: matchedWin,
+      });
+
+      const res = await cdp<{
+        result?: {
+          type?: string;
+          subtype?: string;
+          value?: unknown;
+          unserializableValue?: string;
+          description?: string;
+        };
+        exceptionDetails?: {
+          text?: string;
+          exception?: { description?: string; value?: unknown };
+        };
+      }>(
+        'Runtime.evaluate',
+        {
+          expression,
+          returnByValue: true,
+          awaitPromise: input.awaitPromise !== false,
+        },
+        effectiveTargetId,
+        effectiveCdpPort,
+      );
+      if (!res.ok) {
+        return makeFail('ACTION_BLOCKED', redactSecretText(res.error ?? 'CDP Runtime.evaluate failed'));
+      }
+      if (res.result?.exceptionDetails) {
+        const exc = res.result.exceptionDetails;
+        const rawErr =
+          exc.exception?.description ||
+          (typeof exc.exception?.value === 'string' ? exc.exception.value : '') ||
+          exc.text ||
+          'Browser JavaScript evaluation threw an exception';
+        return makeFail('ACTION_BLOCKED', redactSecretText(rawErr));
+      }
+      const remoteObj = res.result?.result;
+      let rawValue: unknown =
+        remoteObj && 'value' in remoteObj
+          ? remoteObj.value
+          : remoteObj?.unserializableValue !== undefined
+            ? remoteObj.unserializableValue
+            : null;
+      rawValue = redactEvalValue(rawValue);
+      const serialized = JSON.stringify(rawValue ?? null);
+      if (serialized && Buffer.byteLength(serialized, 'utf8') > 256 * 1024) {
+        return makeFail(
+          'ACTION_BLOCKED',
+          `hi0.ui.eval result (${Buffer.byteLength(serialized, 'utf8')} bytes) exceeds 256 KiB limit; slice or summarize inside JS before returning.`,
+        );
+      }
+      return makeOk(rawValue);
+    } catch (err) {
+      return makeFail('INTERNAL_ERROR', redactSecretText((err as Error).message));
+    }
+  }
+
   function close(): void {
     shellJobManager.close();
   }
 
-  return { executeTool, close };
+  return { executeTool, evaluateBrowserJs, close };
 }

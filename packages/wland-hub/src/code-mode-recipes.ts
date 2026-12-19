@@ -133,8 +133,8 @@ if not shutil.which("inkscape"):
         ["sudo", "apt-get", "install", "-y", "--no-install-recommends", "inkscape"],
         check=True,
     )
-# Install Python packages quickly with preinstalled uv:
-# subprocess.run(["uv", "pip", "install", "--system", "matplotlib", "pillow"], check=True)
+# Install Python packages quickly with preinstalled uv (UV_BREAK_SYSTEM_PACKAGES=1 is preconfigured):
+# subprocess.run(["uv", "pip", "install", "--system", "--break-system-packages", "matplotlib", "pillow"], check=True)
 
 # Newly installed Wayland-native .desktop apps are auto-discovered immediately:
 hi0.app.launch("inkscape", layout="maximize")
@@ -209,13 +209,16 @@ hi0.result({
   {
     id: 'gui_loop_automation',
     title: 'Multi-Step GUI & Browser Automation with Verified Observation Loops',
-    keywords: ['browser', 'chromium', 'gui', 'click', 'form', 'scrape', 'loop', 'filter', 'observe', 'dom', '点击', '抓取', '表单', '批量'],
+    keywords: ['browser', 'chromium', 'gui', 'click', 'form', 'scrape', 'loop', 'filter', 'observe', 'dom', 'canvas', 'eval', '2048', 'game', '点击', '抓取', '表单', '批量'],
     summary:
-      'Use Python (`language="python"`, always preinstalled) to run continuous observe -> act -> verify loops inside ONE hi0_execute script (avoid splitting continuous workflows into tiny multi-turn LLM batches). Check hi0.ui.observe(...) for modals/DOM state, or compare hi0.ui.screenshot()["dataBase64"] inside Python for <canvas> apps to detect no-op inputs immediately, and pass includeScreenshot=True on completion.',
+      'Use Python (`language="python"`, always preinstalled) to run continuous observe -> act -> verify loops inside ONE hi0_execute script. For browser/<canvas> pages, read live DOM, `localStorage`, JS state, or `<canvas>` pixels in 1ms via `hi0.ui.eval(js_expr)` (never write custom Python PNG/JPEG decoders!). Check `hi0.ui.observe(...)` for modals, save helper solvers >60 lines to `/workspace/*.py` via `write_file` + `edit_file` rather than regenerating giant inline `code` strings, and pass `includeScreenshot=True` on completion.',
     language: 'python',
     example: `hi0.phase("Open page and inspect interactive elements")
 hi0.app.launch("https://example.com", layout="maximize")
 hi0.ui.wait(800)
+
+# Read live DOM / localStorage / <canvas> state directly over CDP in 1ms:
+page_meta = hi0.ui.eval("({ title: document.title, storageKeys: Object.keys(localStorage) })")
 
 obs = hi0.ui.observe(app="chromium", maxNodes=120)
 nodes = obs.get("nodes", []) if isinstance(obs, dict) else []
@@ -224,7 +227,7 @@ links = [
     for n in nodes
     if n.get("role") == "link" and (n.get("name") or "").strip()
 ][:10]
-hi0.result({"count": len(links), "links": links})`,
+hi0.result({"page": page_meta, "count": len(links), "links": links})`,
   },
 ];
 

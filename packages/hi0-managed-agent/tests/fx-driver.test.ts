@@ -208,6 +208,28 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     });
     assert.equal(geminiAuto.effort, 'medium');
 
+    // Foreground `auto_fast` on Gemini stays capped at `'medium'` even after 2 consecutive tool errors
+    // so simple script retries never incur 30s `thinking_level: "high"` freezes, whereas explicit `'high'`
+    // or background runs still honor `'high'`.
+    policy.recordToolOutcome('s_gemini_err', true);
+    policy.recordToolOutcome('s_gemini_err', true);
+    const geminiAfterErrors = policy.resolveModelOptions({
+      sessionId: 's_gemini_err',
+      providerId: 'gemini',
+      model: 'gemini-4-neon',
+      effortMode: 'auto_fast',
+      promptText: 'Play 2048',
+    });
+    assert.equal(geminiAfterErrors.effort, 'medium');
+    const geminiExplicitHigh = policy.resolveModelOptions({
+      sessionId: 's_gemini_err',
+      providerId: 'gemini',
+      model: 'gemini-4-neon',
+      effortMode: 'high',
+      promptText: 'Play 2048',
+    });
+    assert.equal(geminiExplicitHigh.effort, 'high');
+
     const explicitLow = policy.resolveModelOptions({
       sessionId: 's_policy',
       providerId: 'gemini',

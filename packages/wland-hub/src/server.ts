@@ -3820,6 +3820,15 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (gwEndpoint) {
       options.vm.setEgressProxyEndpoint?.(gwEndpoint);
     }
+    if (options.vm.applyNetworkEgressPolicy) {
+      const st = await options.vm.status().catch(() => null);
+      if (st?.vmRunning === true) {
+        await applyAndRecordEgressPolicy({
+          mode: systemPreferences.network.mode,
+          allowedDomains: systemPreferences.network.allowedDomains,
+        }).catch(() => undefined);
+      }
+    }
   }
 
   return {
