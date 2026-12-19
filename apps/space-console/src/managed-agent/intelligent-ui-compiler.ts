@@ -889,7 +889,12 @@ export function normalizeHi0UiNode(raw: unknown, depth = 0): Hi0UiNode | null {
     return null;
   }
   const obj = raw as Record<string, unknown>;
-  const rawType = typeof obj.type === 'string' ? obj.type.trim().toLowerCase() : '';
+  const rawType =
+    typeof obj.type === 'string'
+      ? obj.type.trim().toLowerCase()
+      : typeof obj.kind === 'string'
+        ? obj.kind.trim().toLowerCase()
+        : '';
   const id = cleanStr(obj.id, 64);
 
   const parseChildren = (input: unknown): Hi0UiNode[] => {

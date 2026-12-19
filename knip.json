@@ -2,7 +2,9 @@
   "$schema": "https://unpkg.com/knip@5/schema.json",
   "ignoreBinaries": [
     "pwsh",
-    "reg.exe"
+    "reg.exe",
+    "say",
+    "espeak-ng"
   ],
   "workspaces": {
     "packages/wland-hub": {

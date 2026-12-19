@@ -613,6 +613,10 @@ export function IntelligentUiRenderer({
       ? rawChecked.filter((x): x is string => typeof x === 'string')
       : node.items.filter((it) => it.defaultChecked).map((it) => it.id);
     const checkedSet = new Set(checkedList);
+    const checkedCount = node.items.reduce(
+      (acc, it) => acc + (checkedSet.has(it.id) ? 1 : 0),
+      0,
+    );
 
     const toggleItem = (itemId: string) => {
       const next = checkedSet.has(itemId)
@@ -627,7 +631,7 @@ export function IntelligentUiRenderer({
           <div className="hi0-iui__checklist-head">
             <span className="hi0-iui__section-title">{node.label}</span>
             <span className="hi0-iui__checklist-count tabular-nums">
-              {checkedSet.size}/{node.items.length}
+              {checkedCount}/{node.items.length}
             </span>
           </div>
         ) : null}

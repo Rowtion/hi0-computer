@@ -72,7 +72,7 @@ function parseArgs(argv) {
   if (opts.all) {
     opts.scenarios =
       opts.mode === 'managed'
-        ? ['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8']
+        ? ['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8', 's9', 's10']
         : ['s1', 's2', 's3', 's4', 's5'];
   }
   return opts;
@@ -175,6 +175,63 @@ function isValidXlsxWithFormula(filePath) {
     { encoding: 'utf8' },
   );
   return check.status === 0 && check.stdout.includes('HAS_FORMULA');
+}
+
+function synthesizeSpokenPcm16Le16k(spokenText) {
+  const wavPath = join(tmpdir(), `hi0-live-voice-${Date.now()}-${randomInt(1000, 9999)}.wav`);
+  try {
+    if (process.platform === 'darwin') {
+      const sayRes = spawnSync(
+        'say',
+        ['-o', wavPath, '--data-format=LEI16@16000', spokenText],
+        { encoding: 'utf8', timeout: 15_000 },
+      );
+      if (sayRes.status !== 0 || !existsSync(wavPath)) {
+        throw new Error(`macOS say TTS failed: ${(sayRes.stderr || sayRes.stdout || '').trim()}`);
+      }
+    } else {
+      const espeakRes = spawnSync(
+        'espeak-ng',
+        ['-w', wavPath, spokenText],
+        { encoding: 'utf8', timeout: 15_000 },
+      );
+      if (espeakRes.status !== 0 || !existsSync(wavPath)) {
+        throw new Error(`TTS synthesis unavailable (need macOS say or espeak-ng)`);
+      }
+    }
+    const wavBuf = readFileSync(wavPath);
+    const dataIdx = wavBuf.indexOf(Buffer.from('data'));
+    const pcmOffset = dataIdx >= 0 && dataIdx + 8 < wavBuf.length ? dataIdx + 8 : 44;
+    return wavBuf.subarray(pcmOffset);
+  } finally {
+    rmSync(wavPath, { force: true });
+  }
+}
+
+function extractHi0UiBlocks(markdownText) {
+  const blocks = [];
+  const lines = String(markdownText || '').replace(/\r\n/g, '\n').split('\n');
+  let i = 0;
+  while (i < lines.length) {
+    const trimmed = lines[i].trim();
+    const m = /^```(\S*)/.exec(trimmed);
+    if (m) {
+      const lang = (m[1] || '').toLowerCase();
+      i += 1;
+      const body = [];
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        body.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      if (lang === 'hi0-ui' || lang === 'hi0_ui') {
+        blocks.push(body.join('\n').trim());
+      }
+      continue;
+    }
+    i += 1;
+  }
+  return blocks;
 }
 
 function buildCanvasChallengeHtml(secretNums, unlockCode) {
@@ -313,6 +370,21 @@ function buildScenarios(runTag, mode, spaceDir) {
     sawQuestionAnswered: false,
     answerError: null,
   };
+  const s9StageToken = `LIVE_DUPLEX_${randomInt(1000, 9999)}`;
+  const s9State = {
+    readyModel: '',
+    readyMode: '',
+    inputRateHz: 0,
+    outputRateHz: 0,
+    audioInBytes: 0,
+    audioOutBytes: 0,
+    completedTools: [],
+    sawTokenInSnapshot: false,
+    outputTranscript: '',
+    liveError: null,
+  };
+  const s10WidgetToken = `RICING_STAGE_${randomInt(1000, 9999)}`;
+  const s10CardToken = `INLINE_IUI_${randomInt(1000, 9999)}`;
 
   return {
     s1: {
@@ -623,6 +695,335 @@ function buildScenarios(runTag, mode, spaceDir) {
         };
       },
     },
+    s9: {
+      id: 's9',
+      name: 'Live Duplex Voice WebSocket (/api/managed/live) + Stage Tool Grounding',
+      async customManagedRunner(opts) {
+        const started = Date.now();
+        let lastEventAt = started;
+        let maxGapMs = 0;
+        let toolCalls = 0;
+        let toolErrors = 0;
+
+        const created = await managedApi(opts.hubUrl, opts.sessionToken, '/api/managed/sessions', {
+          method: 'POST',
+          body: JSON.stringify({
+            title: `[QA-s9] Live Stage ${s9StageToken}`,
+            ...(opts.provider ? { provider: opts.provider } : {}),
+            ...(opts.model ? { model: opts.model } : {}),
+          }),
+        });
+        const sessionId = created.session.id;
+
+        try {
+          const pcm = synthesizeSpokenPcm16Le16k(
+            'Please call get live stage status right now and tell me the current status of my desktop session in one short sentence.',
+          );
+          const wsBase = opts.hubUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+          const wsUrl = new URL(`${wsBase}/api/managed/live`);
+          wsUrl.searchParams.set('sessionId', sessionId);
+          if (opts.sessionToken) {
+            wsUrl.searchParams.set('sessionToken', opts.sessionToken);
+          }
+
+          await new Promise((resolveDone) => {
+            let settled = false;
+            let settleTimer = null;
+            let streamClosed = false;
+
+            const ws = new WebSocket(wsUrl.toString(), {
+              headers: {
+                Origin: opts.hubUrl,
+                ...(opts.sessionToken ? { 'X-Hi0-Session-Token': opts.sessionToken } : {}),
+              },
+            });
+
+            const finish = (errMsg = null) => {
+              if (settled) return;
+              settled = true;
+              streamClosed = true;
+              if (errMsg && !s9State.liveError) s9State.liveError = errMsg;
+              if (settleTimer) clearTimeout(settleTimer);
+              clearTimeout(hardTimer);
+              try {
+                if (ws.readyState === 1 || ws.readyState === 0) ws.close(1000, 'qa-done');
+              } catch {
+                // Ignore close race
+              }
+              resolveDone();
+            };
+
+            const hardTimer = setTimeout(() => {
+              finish(
+                s9State.audioOutBytes > 0 && s9State.completedTools.length > 0
+                  ? null
+                  : 'Timed out waiting for live duplex voice + stage tool completion',
+              );
+            }, Math.min(45_000, opts.timeoutSec * 1000));
+
+            const scheduleSettleCheck = () => {
+              if (
+                s9State.readyModel &&
+                s9State.completedTools.length > 0 &&
+                s9State.audioOutBytes >= 24_000 &&
+                s9State.outputTranscript.trim().length >= 16
+              ) {
+                if (settleTimer) clearTimeout(settleTimer);
+                settleTimer = setTimeout(() => finish(null), 1_100);
+              }
+            };
+
+            ws.addEventListener('message', (ev) => {
+              const now = Date.now();
+              const gap = now - lastEventAt;
+              if (gap > maxGapMs) maxGapMs = gap;
+              lastEventAt = now;
+
+              let msg;
+              try {
+                msg = JSON.parse(String(ev.data));
+              } catch {
+                return;
+              }
+
+              if (msg.type === 'live.ready') {
+                s9State.readyModel = String(msg.model || '');
+                s9State.readyMode = String(msg.mode || '');
+                s9State.inputRateHz = Number(msg.inputSampleRateHz || 0);
+                s9State.outputRateHz = Number(msg.outputSampleRateHz || 0);
+
+                void (async () => {
+                  for (let off = 0; off < pcm.length; off += 640) {
+                    if (streamClosed || ws.readyState !== 1) return;
+                    const chunk = pcm.subarray(off, Math.min(off + 640, pcm.length));
+                    s9State.audioInBytes += chunk.length;
+                    ws.send(
+                      JSON.stringify({
+                        type: 'audio.input',
+                        data: chunk.toString('base64'),
+                        sampleRateHz: 16000,
+                      }),
+                    );
+                    await new Promise((r) => setTimeout(r, 14));
+                  }
+                  const silenceB64 = Buffer.alloc(640).toString('base64');
+                  for (let i = 0; i < 65; i += 1) {
+                    if (streamClosed || ws.readyState !== 1) return;
+                    ws.send(
+                      JSON.stringify({
+                        type: 'audio.input',
+                        data: silenceB64,
+                        sampleRateHz: 16000,
+                      }),
+                    );
+                    await new Promise((r) => setTimeout(r, 20));
+                  }
+                })();
+                return;
+              }
+
+              if (msg.type === 'tool.call') {
+                if (msg.status === 'started') {
+                  toolCalls += 1;
+                } else if (msg.status === 'completed') {
+                  s9State.completedTools.push(String(msg.name || 'tool'));
+                  const preview = String(msg.resultPreview || '');
+                  if (preview.includes(sessionId) || preview.includes(s9StageToken)) {
+                    s9State.sawTokenInSnapshot = true;
+                  }
+                  scheduleSettleCheck();
+                } else if (msg.status === 'error') {
+                  toolErrors += 1;
+                }
+                return;
+              }
+
+              if (msg.type === 'audio.output' && typeof msg.data === 'string') {
+                s9State.audioOutBytes += Buffer.byteLength(msg.data, 'base64');
+                scheduleSettleCheck();
+                return;
+              }
+
+              if (msg.type === 'transcript.output') {
+                if (typeof msg.text === 'string' && msg.text.trim()) {
+                  s9State.outputTranscript = msg.text.trim();
+                } else if (typeof msg.delta === 'string') {
+                  s9State.outputTranscript += msg.delta;
+                }
+                if (
+                  msg.final &&
+                  s9State.completedTools.length > 0 &&
+                  s9State.audioOutBytes >= 24_000
+                ) {
+                  finish(null);
+                  return;
+                }
+                scheduleSettleCheck();
+                return;
+              }
+
+              if (msg.type === 'live.error') {
+                finish(`live.error(${msg.code || 'unknown'}): ${msg.error || 'error'}`);
+              }
+            });
+
+            ws.addEventListener('error', () => {
+              finish('WebSocket error connecting to /api/managed/live');
+            });
+
+            ws.addEventListener('close', (ev) => {
+              if (!settled) {
+                finish(
+                  s9State.audioOutBytes > 0 && s9State.completedTools.length > 0
+                    ? null
+                    : `WS closed early (code=${ev.code || 0})`,
+                );
+              }
+            });
+          });
+        } finally {
+          if (!opts.keepTmp) {
+            await managedApi(
+              opts.hubUrl,
+              opts.sessionToken,
+              `/api/managed/sessions/${encodeURIComponent(sessionId)}`,
+              { method: 'DELETE' },
+            ).catch(() => null);
+          }
+        }
+
+        return {
+          elapsedMs: Date.now() - started,
+          maxGapSec: Number((maxGapMs / 1000).toFixed(1)),
+          toolCalls: Math.max(toolCalls, s9State.completedTools.length),
+          toolErrors,
+          replyText: s9State.outputTranscript,
+          error: s9State.liveError,
+        };
+      },
+      verify() {
+        const handshakeOk =
+          Boolean(s9State.readyModel) &&
+          s9State.inputRateHz === 16000 &&
+          s9State.outputRateHz === 24000;
+        const toolOk = s9State.completedTools.some(
+          (name) => name === 'get_live_stage_status' || name === 'get_live_stage_snapshot',
+        );
+        const audioOk = s9State.audioOutBytes >= 24_000;
+        const transcriptOk = s9State.outputTranscript.trim().length >= 12;
+        const ok =
+          !s9State.liveError &&
+          handshakeOk &&
+          toolOk &&
+          s9State.sawTokenInSnapshot &&
+          audioOk &&
+          transcriptOk;
+        return {
+          ok,
+          detail: ok
+            ? `model=${s9State.readyModel} (${s9State.readyMode}), tool=${s9State.completedTools[0]} (${s9StageToken}), pcmOut=${s9State.audioOutBytes}B, caption=${s9State.outputTranscript.length}ch`
+            : `err=${s9State.liveError ?? 'none'} model=${s9State.readyModel} tools=[${s9State.completedTools.join(',')}] tokenSnap=${s9State.sawTokenInSnapshot} pcmOut=${s9State.audioOutBytes}B caption=${JSON.stringify(s9State.outputTranscript.slice(0, 80))}`,
+        };
+      },
+    },
+    s10: {
+      id: 's10',
+      name: 'Intelligent UI Streaming Card + Grown Desktop Widget (hi0.desktop) + Pure Reset',
+      prompt: [
+        `Task: Complete BOTH steps below cleanly:`,
+        `1. Inside \`hi0_execute\` (Python), call \`hi0.desktop.pin_ui("qa-s10-monitor", ui_doc, slot="top-right", title="QA Stage Monitor", badge="${s10WidgetToken}")\` to grow a live \`"intelligent-ui"\` desktop widget on the wallpaper stage, where \`ui_doc\` is a valid \`Hi0UiDocument\` dict (\`{"version": 1, "title": "QA Stage Monitor", "badge": "${s10WidgetToken}", "root": {"type": "stack", "children": [...]}}\`) containing at least a \`{"type": "metric", "label": "CPU", "value": "18%"}\`, a \`{"type": "sparkline", "label": "Throughput", "values": [32, 48, 44, 61, 78]}\`, and a \`{"type": "slider", "stateKey": "threshold", "label": "Alert Threshold", "min": 0, "max": 100, "defaultValue": 75}\`. Call \`hi0.desktop.list()\` to verify it is pinned, and LEAVE it pinned (do NOT clear widgets yourself so QA can inspect the grown desktop stage!).`,
+        `2. In your final assistant Markdown reply, include a fenced \`\`\`hi0-ui JSON block (\`version: 1\`, \`title: "Release Readiness"\`, \`badge: "${s10CardToken}"\`) whose \`root\` (\`"type": "stack"\`) contains a \`"metric"\`, a \`"bar-chart"\` (or \`"sparkline"\`), an interactive \`"slider"\`, and an interactive \`"checklist"\` (at least 2 items).`,
+      ].join('\n'),
+      async verify(_sd, replyText = '', opts) {
+        let desktopSnap = null;
+        let resetCleanOk = false;
+        let verifyErr = null;
+        try {
+          desktopSnap = await managedApi(
+            opts.hubUrl,
+            opts.sessionToken,
+            '/api/managed/desktop',
+          );
+        } catch (err) {
+          verifyErr = err instanceof Error ? err.message : String(err);
+        } finally {
+          if (!opts?.keepTmp && opts?.hubUrl) {
+            await managedApi(opts.hubUrl, opts.sessionToken, '/api/managed/desktop', {
+              method: 'PUT',
+              body: JSON.stringify({ clearWidgets: true }),
+            }).catch(() => null);
+            const afterClear = await managedApi(
+              opts.hubUrl,
+              opts.sessionToken,
+              '/api/managed/desktop',
+            ).catch(() => null);
+            const afterList =
+              afterClear?.state?.widgets ??
+              afterClear?.customization?.widgets ??
+              afterClear?.widgets ??
+              null;
+            resetCleanOk = Array.isArray(afterList) && afterList.length === 0;
+          } else {
+            resetCleanOk = true;
+          }
+        }
+
+        const widgets =
+          desktopSnap?.state?.widgets ??
+          desktopSnap?.customization?.widgets ??
+          desktopSnap?.widgets ??
+          [];
+        const grownWidget = Array.isArray(widgets)
+          ? widgets.find(
+              (w) =>
+                w &&
+                w.kind === 'intelligent-ui' &&
+                (w.id === 'qa-s10-monitor' ||
+                  JSON.stringify(w).includes(s10WidgetToken)),
+            )
+          : null;
+        const grownHasToken = grownWidget
+          ? JSON.stringify(grownWidget).includes(s10WidgetToken)
+          : false;
+
+        const blocks = extractHi0UiBlocks(replyText);
+        let parsedInlineDoc = null;
+        for (const rawBlock of blocks) {
+          try {
+            const cand = JSON.parse(rawBlock);
+            if (cand && typeof cand === 'object' && cand.root) {
+              parsedInlineDoc = cand;
+              break;
+            }
+          } catch {
+            // Try next block
+          }
+        }
+        const inlineRaw = parsedInlineDoc ? JSON.stringify(parsedInlineDoc) : '';
+        const inlineHasToken = inlineRaw.includes(s10CardToken);
+        const inlineHasControls =
+          inlineRaw.includes('"metric"') &&
+          (inlineRaw.includes('"bar-chart"') || inlineRaw.includes('"sparkline"')) &&
+          inlineRaw.includes('"slider"') &&
+          inlineRaw.includes('"checklist"');
+
+        const ok =
+          !verifyErr &&
+          Boolean(grownWidget) &&
+          grownHasToken &&
+          Boolean(parsedInlineDoc) &&
+          inlineHasToken &&
+          inlineHasControls &&
+          resetCleanOk;
+
+        return {
+          ok,
+          detail: ok
+            ? `grown=${grownWidget.id}@${grownWidget.slot || 'slot'} (${s10WidgetToken}) + inline hi0-ui (${s10CardToken}) + pureReset=0 widgets`
+            : `grown=${Boolean(grownWidget)} grownTok=${grownHasToken} inline=${Boolean(parsedInlineDoc)} inlineTok=${inlineHasToken} controls=${inlineHasControls} reset=${resetCleanOk} err=${verifyErr ?? 'none'}`,
+        };
+      },
+    },
   };
 }
 
@@ -651,6 +1052,9 @@ async function managedApi(hubUrl, sessionToken, path, init = {}) {
 }
 
 async function runManagedScenario(opts, sc) {
+  if (typeof sc.customManagedRunner === 'function') {
+    return sc.customManagedRunner(opts);
+  }
   const created = await managedApi(opts.hubUrl, opts.sessionToken, '/api/managed/sessions', {
     method: 'POST',
     body: JSON.stringify({
@@ -849,7 +1253,7 @@ async function main() {
         sc.setup?.();
         console.log(`Running [${sc.id}] ${sc.name}...`);
         const out = await runManagedScenario(opts, sc);
-        const verify = sc.verify(spaceDir, out.replyText);
+        const verify = await sc.verify(spaceDir, out.replyText, opts);
         const ok = !out.error && verify.ok;
         const record = {
           id: sc.id,
@@ -877,6 +1281,10 @@ async function main() {
         }
       }
       if (!opts.keepTmp) {
+        await managedApi(opts.hubUrl, opts.sessionToken, '/api/managed/desktop', {
+          method: 'PUT',
+          body: JSON.stringify({ clearWidgets: true }),
+        }).catch(() => null);
         const tabsRes = await managedApi(opts.hubUrl, opts.sessionToken, '/api/browser/tabs').catch(
           () => null,
         );

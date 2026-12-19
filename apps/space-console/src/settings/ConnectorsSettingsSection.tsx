@@ -1544,7 +1544,7 @@ export function ConnectorsSettingsSection({
                     </Badge>
                   </span>
                   <span className="hi0-macset__row-sub hi0-macset__mono">
-                    {item.tool} · sha256:{item.argHash.slice(0, 12)}
+                    {item.tool} · sha256:{(item.argHash || '').slice(0, 12)}
                   </span>
                 </span>
 
