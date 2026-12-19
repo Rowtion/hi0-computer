@@ -31,6 +31,7 @@
     "verify:fx": "node scripts/verify-fx.mjs",
     "verify:managed": "node scripts/verify-fx.mjs --mode managed",
     "mac:build": "bash apps/mac-shell/build.sh",
+    "preview:mac-app": "bash scripts/build-preview-mac-app.sh",
     "mac:dmg": "bash scripts/build-dmg.sh",
     "win:build": "pwsh -File scripts/build-win.ps1 -Arch x64",
     "win:portable": "pwsh -File scripts/build-win.ps1 -Arch x64 -SkipInstaller"
