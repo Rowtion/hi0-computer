@@ -6,13 +6,24 @@ import {
   FolderOutput,
   Globe,
   Image as ImageIcon,
+  LayoutGrid,
+  RotateCcw,
   Settings,
   Terminal,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
-import { useI18n } from '../i18n';
-import type { DesktopWidgetItem, DesktopWidgetSlot } from './useDesktopCustomization';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useI18n, type MessageKey } from '../i18n';
+import {
+  IntelligentUiRenderer,
+  type Hi0UiHostActionHandlers,
+} from './IntelligentUiRenderer';
+import { normalizeHi0UiDocument } from './intelligent-ui-compiler';
+import {
+  patchDesktopCustomization,
+  type DesktopWidgetItem,
+  type DesktopWidgetSlot,
+} from './useDesktopCustomization';
 
 export interface DesktopWidgetLayerProps {
   widgets: readonly DesktopWidgetItem[];
@@ -20,6 +31,9 @@ export interface DesktopWidgetLayerProps {
   openWindowCount: number;
   outputsCount: number;
   onRemoveWidget: (id: string) => void;
+  onMoveWidgetSlot?: (id: string, slot: DesktopWidgetSlot) => void;
+  onClearWidgets?: () => void;
+  onSendPrompt?: (prompt: string) => void;
   onLaunchBrowser: () => void;
   onLaunchTerminal: () => void;
   onOpenOutputs: () => void;
@@ -38,6 +52,24 @@ const SLOTS: readonly DesktopWidgetSlot[] = [
   'middle-right',
   'bottom-right',
 ];
+
+const SLOT_MATRIX_ORDER: readonly DesktopWidgetSlot[] = [
+  'top-left',
+  'top-right',
+  'middle-left',
+  'middle-right',
+  'bottom-left',
+  'bottom-right',
+];
+
+const SLOT_LABEL_KEY: Record<DesktopWidgetSlot, MessageKey> = {
+  'top-left': 'managed.widgets.slot.topLeft',
+  'middle-left': 'managed.widgets.slot.middleLeft',
+  'bottom-left': 'managed.widgets.slot.bottomLeft',
+  'top-right': 'managed.widgets.slot.topRight',
+  'middle-right': 'managed.widgets.slot.middleRight',
+  'bottom-right': 'managed.widgets.slot.bottomRight',
+};
 
 function buildSandboxedHtmlDoc(rawHtml: string, isDarkTone: boolean): string {
   const fg = isDarkTone ? '#eaf0f7' : '#111318';
@@ -64,6 +96,9 @@ export function DesktopWidgetLayer({
   openWindowCount,
   outputsCount,
   onRemoveWidget,
+  onMoveWidgetSlot,
+  onClearWidgets,
+  onSendPrompt,
   onLaunchBrowser,
   onLaunchTerminal,
   onOpenOutputs,
@@ -75,6 +110,7 @@ export function DesktopWidgetLayer({
 }: DesktopWidgetLayerProps) {
   const { t, locale } = useI18n();
   const [now, setNow] = useState(() => new Date());
+  const [slotPickerWidgetId, setSlotPickerWidgetId] = useState<string | null>(null);
 
   const hasClock = useMemo(() => widgets.some((w) => w.kind === 'clock-card'), [widgets]);
 
@@ -83,6 +119,80 @@ export function DesktopWidgetLayer({
     const timer = window.setInterval(() => setNow(new Date()), 15_000);
     return () => window.clearInterval(timer);
   }, [hasClock]);
+
+  useEffect(() => {
+    if (!slotPickerWidgetId || typeof window === 'undefined') return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setSlotPickerWidgetId(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [slotPickerWidgetId]);
+
+  const triggerQuickAction = useCallback(
+    (rawId: string) => {
+      const key = rawId.trim().toLowerCase();
+      if (key === 'chromium' || key === 'browser' || key === 'web') {
+        onLaunchBrowser();
+      } else if (key === 'foot' || key === 'terminal' || key === 'term' || key === 'shell') {
+        onLaunchTerminal();
+      } else if (key === 'outputs' || key === 'files' || key === 'out') {
+        onOpenOutputs();
+      } else if (key === 'wallpapers' || key === 'walls' || key === 'wallpaper') {
+        onOpenWallpapers();
+      } else if (key === 'settings' || key === 'preferences') {
+        onOpenSettings();
+      } else if (key === 'apps' || key === 'launchpad') {
+        onOpenAllApps();
+      } else {
+        onLaunchAppById(rawId);
+      }
+    },
+    [
+      onLaunchAppById,
+      onLaunchBrowser,
+      onLaunchTerminal,
+      onOpenAllApps,
+      onOpenOutputs,
+      onOpenSettings,
+      onOpenWallpapers,
+    ],
+  );
+
+  const uiHostActions: Hi0UiHostActionHandlers = useMemo(
+    () => ({
+      onSendPrompt,
+      onLaunchApp: (appId) => triggerQuickAction(appId),
+      onOpenOutputs,
+      onOpenWallpapers,
+      onOpenSettings,
+      onOpenUrl,
+    }),
+    [
+      onOpenOutputs,
+      onOpenSettings,
+      onOpenUrl,
+      onOpenWallpapers,
+      onSendPrompt,
+      triggerQuickAction,
+    ],
+  );
+
+  const handleSelectSlot = useCallback(
+    (widgetId: string, targetSlot: DesktopWidgetSlot) => {
+      setSlotPickerWidgetId(null);
+      if (onMoveWidgetSlot) {
+        onMoveWidgetSlot(widgetId, targetSlot);
+      } else {
+        void patchDesktopCustomization({
+          upsertWidget: { id: widgetId, slot: targetSlot },
+        });
+      }
+    },
+    [onMoveWidgetSlot],
+  );
 
   // Day 0: Pure clean desktop — zero DOM nodes when no widgets exist!
   if (widgets.length === 0) {
@@ -97,25 +207,6 @@ export function DesktopWidgetLayer({
     const slot = SLOTS.includes(w.slot) ? w.slot : 'top-left';
     bySlot.get(slot)!.push(w);
   }
-
-  const triggerQuickAction = (rawId: string) => {
-    const key = rawId.trim().toLowerCase();
-    if (key === 'chromium' || key === 'browser' || key === 'web') {
-      onLaunchBrowser();
-    } else if (key === 'foot' || key === 'terminal' || key === 'term' || key === 'shell') {
-      onLaunchTerminal();
-    } else if (key === 'outputs' || key === 'files' || key === 'out') {
-      onOpenOutputs();
-    } else if (key === 'wallpapers' || key === 'walls' || key === 'wallpaper') {
-      onOpenWallpapers();
-    } else if (key === 'settings' || key === 'preferences') {
-      onOpenSettings();
-    } else if (key === 'apps' || key === 'launchpad') {
-      onOpenAllApps();
-    } else {
-      onLaunchAppById(rawId);
-    }
-  };
 
   const quickActionMeta = (rawId: string) => {
     const key = rawId.trim().toLowerCase();
@@ -150,6 +241,23 @@ export function DesktopWidgetLayer({
     const isDarkTone = w.tone === 'dark' || (w.tone === 'auto' && systemDark);
 
     switch (w.kind) {
+      case 'intelligent-ui': {
+        const doc = w.ui ? normalizeHi0UiDocument(w.ui) : null;
+        if (!doc) return null;
+        return (
+          <IntelligentUiRenderer
+            document={doc}
+            scopeKey={`desktop:${w.id}`}
+            surface="desktop"
+            hidePinAction
+            titleOverride={w.title}
+            subtitleOverride={w.subtitle}
+            badgeOverride={w.badge}
+            onAction={uiHostActions}
+          />
+        );
+      }
+
       case 'system-stats': {
         const winPct = Math.min(100, Math.max(12, openWindowCount * 22 + (waylandReady ? 18 : 6)));
         const outPct = Math.min(100, Math.max(8, outputsCount * 14));
@@ -308,35 +416,94 @@ export function DesktopWidgetLayer({
         if (list.length === 0) return null;
         return (
           <div key={slot} className={`hi0-dwidget-slot hi0-dwidget-slot--${slot}`}>
-            {list.map((w) => (
-              <section
-                key={w.id}
-                className="hi0-dwidget"
-                data-kind={w.kind}
-                data-tone={w.tone}
-                style={{
-                  width: w.width ? `${w.width}px` : undefined,
-                  transform:
-                    w.offsetX || w.offsetY
-                      ? `translate3d(${w.offsetX ?? 0}px, ${w.offsetY ?? 0}px, 0)`
-                      : undefined,
-                }}
-              >
-                <button
-                  type="button"
-                  className="hi0-dwidget__remove"
-                  onClick={() => onRemoveWidget(w.id)}
-                  aria-label={t('managed.widgets.removeAria')}
-                  title={t('managed.widgets.removeAria')}
+            {list.map((w) => {
+              const slotPickerOpen = slotPickerWidgetId === w.id;
+              return (
+                <section
+                  key={w.id}
+                  className="hi0-dwidget"
+                  data-widget-id={w.id}
+                  data-kind={w.kind}
+                  data-tone={w.tone}
+                  data-hi0-theme={
+                    w.tone === 'dark' ? 'dark' : w.tone === 'light' ? 'light' : undefined
+                  }
+                  style={{
+                    width: w.width ? `${w.width}px` : undefined,
+                    transform:
+                      w.offsetX || w.offsetY
+                        ? `translate3d(${w.offsetX ?? 0}px, ${w.offsetY ?? 0}px, 0)`
+                        : undefined,
+                  }}
                 >
-                  <X size={12} aria-hidden="true" />
-                </button>
-                {renderWidgetBody(w)}
-              </section>
-            ))}
+                  <div className="hi0-dwidget__actions">
+                    <button
+                      type="button"
+                      className="hi0-dwidget__slot-btn"
+                      data-action="move-widget-slot"
+                      data-open={slotPickerOpen || undefined}
+                      onClick={() =>
+                        setSlotPickerWidgetId((prev) => (prev === w.id ? null : w.id))
+                      }
+                      aria-label={t('managed.widgets.moveSlotAria')}
+                      aria-expanded={slotPickerOpen}
+                      title={t('managed.widgets.moveSlotAria')}
+                    >
+                      <LayoutGrid size={11.5} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="hi0-dwidget__remove"
+                      onClick={() => onRemoveWidget(w.id)}
+                      aria-label={t('managed.widgets.removeAria')}
+                      title={t('managed.widgets.removeAria')}
+                    >
+                      <X size={12} aria-hidden="true" />
+                    </button>
+                  </div>
+
+                  {slotPickerOpen ? (
+                    <div
+                      className="hi0-dwidget__slot-picker"
+                      role="menu"
+                      aria-label={t('managed.widgets.moveSlotAria')}
+                    >
+                      {SLOT_MATRIX_ORDER.map((candidateSlot) => (
+                        <button
+                          key={candidateSlot}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={w.slot === candidateSlot}
+                          className="hi0-dwidget__slot-cell"
+                          data-slot={candidateSlot}
+                          data-active={w.slot === candidateSlot || undefined}
+                          onClick={() => handleSelectSlot(w.id, candidateSlot)}
+                        >
+                          {t(SLOT_LABEL_KEY[candidateSlot])}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+
+                  {renderWidgetBody(w)}
+                </section>
+              );
+            })}
           </div>
         );
       })}
+
+      {onClearWidgets ? (
+        <button
+          type="button"
+          className="hi0-dwidget-reset-pill"
+          data-action="reset-pure-desktop"
+          onClick={onClearWidgets}
+        >
+          <RotateCcw size={11.5} aria-hidden="true" />
+          <span>{t('managed.widgets.resetPureDesktop')}</span>
+        </button>
+      ) : null}
     </div>
   );
 }

@@ -1,5 +1,11 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
+import {
+  normalizeDesktopWidget,
+  type DesktopCustomizationPatch,
+  type DesktopCustomizationState,
+  type DesktopWidgetItem,
+} from '@hi0/managed-agent';
 import type {
   ErrorCode,
   HubServerEvent,
@@ -90,6 +96,10 @@ export function createMcpActionRunner(deps: {
     revokeOAuthCallback(port: number): boolean;
   } | null;
   getHubPort?: () => number;
+  getDesktopCustomization?: () => {
+    getDesktopCustomization(): DesktopCustomizationState;
+    updateDesktopCustomization(patch: DesktopCustomizationPatch): DesktopCustomizationState;
+  } | null;
   getShadow: () => ShadowCompositor | undefined;
   getSessionTracker: () => ActivitySessionTracker | null;
   getCurrentSpaceState: () => SpaceState;
@@ -1254,6 +1264,138 @@ export function createMcpActionRunner(deps: {
                       id: rpcReq.id,
                       ok: true,
                       data: outcome,
+                    };
+                  }
+
+                  if (rpcReq.method === '__hi0_desktop_customize__') {
+                    const desktopHost = deps.getDesktopCustomization?.();
+                    if (!desktopHost) {
+                      return {
+                        id: rpcReq.id,
+                        ok: false,
+                        error: {
+                          code: 'INTERNAL_ERROR',
+                          message: 'DesktopCustomizationStore is unavailable',
+                        },
+                      };
+                    }
+                    const p = rpcReq.params ?? {};
+                    const action = typeof p.action === 'string' ? p.action.trim() : 'list';
+
+                    if (action === 'list') {
+                      const state = desktopHost.getDesktopCustomization();
+                      return {
+                        id: rpcReq.id,
+                        ok: true,
+                        data: {
+                          ok: true,
+                          widgetCount: state.widgets.length,
+                          widgets: state.widgets,
+                        },
+                      };
+                    }
+
+                    if (action === 'clear_widgets') {
+                      const next = desktopHost.updateDesktopCustomization({ clearWidgets: true });
+                      return {
+                        id: rpcReq.id,
+                        ok: true,
+                        data: {
+                          ok: true,
+                          cleared: true,
+                          widgetCount: next.widgets.length,
+                          widgets: next.widgets,
+                        },
+                      };
+                    }
+
+                    if (action === 'remove_widget') {
+                      const targetId = typeof p.id === 'string' ? p.id.trim() : '';
+                      if (!targetId) {
+                        return {
+                          id: rpcReq.id,
+                          ok: false,
+                          error: {
+                            code: 'INVALID_PARAMS',
+                            message: 'hi0.desktop.remove requires a non-empty widget id',
+                          },
+                        };
+                      }
+                      const next = desktopHost.updateDesktopCustomization({
+                        removeWidgetId: targetId,
+                      });
+                      return {
+                        id: rpcReq.id,
+                        ok: true,
+                        data: {
+                          ok: true,
+                          removedId: targetId.toLowerCase(),
+                          widgetCount: next.widgets.length,
+                          widgets: next.widgets,
+                        },
+                      };
+                    }
+
+                    if (action === 'upsert_widget') {
+                      const nested =
+                        p.widget && typeof p.widget === 'object' && !Array.isArray(p.widget)
+                          ? (p.widget as Record<string, unknown>)
+                          : {};
+                      const rawWidget = {
+                        ...p,
+                        ...nested,
+                      } as Partial<DesktopWidgetItem> & Record<string, unknown>;
+                      delete rawWidget.action;
+                      delete rawWidget.widget;
+
+                      const current = desktopHost.getDesktopCustomization();
+                      const rawId = typeof rawWidget.id === 'string' ? rawWidget.id.trim().toLowerCase() : '';
+                      const cleanSlug = rawId
+                        .replace(/[^a-z0-9_-]+/g, '-')
+                        .replace(/^-+|-+$/g, '')
+                        .slice(0, 48);
+                      const existing = cleanSlug
+                        ? current.widgets.find((w) => w.id === cleanSlug)
+                        : undefined;
+                      const validated = normalizeDesktopWidget(
+                        cleanSlug ? { ...rawWidget, id: cleanSlug } : rawWidget,
+                        existing,
+                      );
+                      if (!validated) {
+                        return {
+                          id: rpcReq.id,
+                          ok: false,
+                          error: {
+                            code: 'INVALID_PARAMS',
+                            message:
+                              rawWidget.kind === 'intelligent-ui'
+                                ? 'Invalid intelligent-ui widget: requires a valid Hi0UiDocument in `ui`'
+                                : 'Invalid desktop widget payload or unsupported widget kind',
+                          },
+                        };
+                      }
+                      const next = desktopHost.updateDesktopCustomization({
+                        upsertWidget: validated,
+                      });
+                      return {
+                        id: rpcReq.id,
+                        ok: true,
+                        data: {
+                          ok: true,
+                          widget: validated,
+                          widgetCount: next.widgets.length,
+                          widgets: next.widgets,
+                        },
+                      };
+                    }
+
+                    return {
+                      id: rpcReq.id,
+                      ok: false,
+                      error: {
+                        code: 'INVALID_PARAMS',
+                        message: `Unsupported hi0.desktop action: ${action}`,
+                      },
                     };
                   }
 

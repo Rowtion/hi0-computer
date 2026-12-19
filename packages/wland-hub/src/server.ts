@@ -1808,6 +1808,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     });
 
   let mcpRuntime = buildMcpRuntime(currentSpaceState.spaceDir);
+  let desktopBridgeRef: Pick<
+    ReturnType<typeof createManagedAgentHost>,
+    'getDesktopCustomization' | 'updateDesktopCustomization'
+  > | null = null;
 
   const { runMcpTool } = createMcpActionRunner({
     autoYieldOnAgentTask,
@@ -1824,6 +1828,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getHostBrowser: () => hostBrowserInstance,
     getDevPortProxy: () => devPortProxyRef,
     getHubPort: () => actualPort ?? port,
+    getDesktopCustomization: () => desktopBridgeRef,
     getShadow: () => shadow,
     getSessionTracker: () => sessionTracker,
     getCurrentSpaceState: () => currentSpaceState,
@@ -2132,6 +2137,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     backend: options.managedAgentBackend, defaultBackendHooks: options.managedAgentHooks,
     extraTools: connectorSubsystem.agentTools,
   });
+  desktopBridgeRef = managedAgentHost;
   connectorSubsystem.bindManagedAgentHost(managedAgentHost);
   const managedAgentRoutes = createManagedAgentRouteController({
     host: managedAgentHost, readJsonBody: (req) => readJsonBody(req), sendJson, sseHeartbeatMs: options.managedSseHeartbeatMs,

@@ -362,9 +362,122 @@ class _FilesNamespace:
         return _rpc("workspace_files", params)
 
 
+class _DesktopNamespace:
+    def list(self):
+        """List all live desktop widgets currently pinned to the host wallpaper stage."""
+        return _rpc("__hi0_desktop_customize__", {"action": "list"})
+
+    def pin_widget(
+        self,
+        widget_or_id=None,
+        kind=None,
+        slot=None,
+        tone=None,
+        title=None,
+        subtitle=None,
+        badge=None,
+        width=None,
+        height=None,
+        offset_x=None,
+        offset_y=None,
+        apps=None,
+        items=None,
+        html=None,
+        ui=None,
+        **extra,
+    ):
+        """Grow or update a live desktop widget on the host wallpaper stage."""
+        params = {"action": "upsert_widget"}
+        if isinstance(widget_or_id, dict):
+            params.update(widget_or_id)
+        elif widget_or_id is not None:
+            params["id"] = str(widget_or_id)
+        params.update(extra)
+        if kind is not None:
+            params["kind"] = str(kind)
+        if slot is not None:
+            params["slot"] = str(slot)
+        if tone is not None:
+            params["tone"] = str(tone)
+        if title is not None:
+            params["title"] = str(title)
+        if subtitle is not None:
+            params["subtitle"] = str(subtitle)
+        if badge is not None:
+            params["badge"] = str(badge)
+        if width is not None:
+            params["width"] = int(width)
+        if height is not None:
+            params["height"] = int(height)
+        if offset_x is not None:
+            params["offsetX"] = int(offset_x)
+        if offset_y is not None:
+            params["offsetY"] = int(offset_y)
+        if apps is not None:
+            params["apps"] = list(apps)
+        if items is not None:
+            params["items"] = list(items)
+        if html is not None:
+            params["html"] = str(html)
+        if ui is not None:
+            params["ui"] = ui
+        if "kind" not in params:
+            params["kind"] = "intelligent-ui" if "ui" in params else "feed-card"
+        return _rpc("__hi0_desktop_customize__", params)
+
+    def pin_ui(
+        self,
+        id_or_doc=None,
+        ui=None,
+        slot=None,
+        tone=None,
+        title=None,
+        subtitle=None,
+        badge=None,
+        width=None,
+        **extra,
+    ):
+        """Pin or update a native interactive hi0-ui component tree on the host desktop stage."""
+        params = {"action": "upsert_widget", "kind": "intelligent-ui", **extra}
+        doc = ui
+        if isinstance(id_or_doc, dict) and ui is None:
+            doc = id_or_doc
+            if "id" in id_or_doc and "id" not in params:
+                params["id"] = str(id_or_doc["id"])
+        elif id_or_doc is not None:
+            params["id"] = str(id_or_doc)
+        if doc is None:
+            raise ValueError("hi0.desktop.pin_ui requires a Hi0UiDocument dict (ui)")
+        params["ui"] = doc
+        resolved_slot = slot if slot is not None else (doc.get("slot") if isinstance(doc, dict) else None)
+        resolved_tone = tone if tone is not None else (doc.get("tone") if isinstance(doc, dict) else None)
+        if resolved_slot is not None:
+            params["slot"] = str(resolved_slot)
+        if resolved_tone is not None:
+            params["tone"] = str(resolved_tone)
+        if title is not None:
+            params["title"] = str(title)
+        if subtitle is not None:
+            params["subtitle"] = str(subtitle)
+        if badge is not None:
+            params["badge"] = str(badge)
+        if width is not None:
+            params["width"] = int(width)
+        return _rpc("__hi0_desktop_customize__", params)
+
+    def remove(self, widget_id):
+        """Remove a desktop widget by ID."""
+        return _rpc("__hi0_desktop_customize__", {"action": "remove_widget", "id": str(widget_id)})
+
+    def clear(self):
+        """Remove all desktop widgets and return the host stage to Day-0 purity."""
+        return _rpc("__hi0_desktop_customize__", {"action": "clear_widgets"})
+
+
 app = _AppNamespace()
 ui = _UiNamespace()
 files = _FilesNamespace()
+desktop = _DesktopNamespace()
 
 
 def call(tool, params=None):
@@ -614,6 +727,46 @@ const hi0 = {
     write: (path, content) => rpc('workspace_files', { action: 'write', path, content }),
     edit: (path, edits) => rpc('workspace_files', { action: 'edit', path, edits }),
     linkHostFolder: (hostPath, opts = {}) => rpc('workspace_files', { action: 'link_host_folder', hostPath, ...opts }),
+  },
+  desktop: {
+    list: () => rpc('__hi0_desktop_customize__', { action: 'list' }),
+    pinWidget: (widgetOrId, opts = {}) => {
+      const base =
+        widgetOrId && typeof widgetOrId === 'object'
+          ? { ...widgetOrId, ...opts }
+          : { ...(widgetOrId ? { id: String(widgetOrId) } : {}), ...opts };
+      if (!base.kind) {
+        base.kind = base.ui ? 'intelligent-ui' : 'feed-card';
+      }
+      return rpc('__hi0_desktop_customize__', { action: 'upsert_widget', ...base });
+    },
+    pin_widget: (widgetOrId, opts = {}) => hi0.desktop.pinWidget(widgetOrId, opts),
+    pinUi: (idOrDoc, uiOrOpts = {}, maybeOpts = {}) => {
+      if (idOrDoc && typeof idOrDoc === 'object') {
+        const doc = idOrDoc;
+        return rpc('__hi0_desktop_customize__', {
+          action: 'upsert_widget',
+          kind: 'intelligent-ui',
+          ...(doc.id ? { id: String(doc.id) } : {}),
+          ...(doc.slot ? { slot: String(doc.slot) } : {}),
+          ...(doc.tone ? { tone: String(doc.tone) } : {}),
+          ...uiOrOpts,
+          ui: doc,
+        });
+      }
+      return rpc('__hi0_desktop_customize__', {
+        action: 'upsert_widget',
+        kind: 'intelligent-ui',
+        ...(idOrDoc ? { id: String(idOrDoc) } : {}),
+        ...maybeOpts,
+        ui: uiOrOpts,
+      });
+    },
+    pin_ui: (idOrDoc, uiOrOpts = {}, maybeOpts = {}) =>
+      hi0.desktop.pinUi(idOrDoc, uiOrOpts, maybeOpts),
+    remove: (widgetId) =>
+      rpc('__hi0_desktop_customize__', { action: 'remove_widget', id: String(widgetId) }),
+    clear: () => rpc('__hi0_desktop_customize__', { action: 'clear_widgets' }),
   },
   call: (tool, params = {}) => rpc(tool, params),
   phase: (title) => rpc('__hi0_phase__', { title: String(title) }),
@@ -1135,6 +1288,7 @@ hi0 SDK (pre-imported in hi0_execute for both Python and JavaScript):
   hi0.ui.dialogs(limit?, action?, prompt_text?)        # Read auto-handled alert/confirm/prompt logs or set policy ("dismiss"|"accept")
   hi0.ui.wait(ms)                                      # Pure delay sleeps locally (0 RPC cost!); pass settled=True / text="..." / window="..." for conditional wait
   hi0.files.list/read/write/edit/link_host_folder(...) # Or use native open()/fs directly on /workspace or linked /projects/<name>!
+  hi0.desktop.list/pin_ui/pin_widget/remove/clear(...) # Grow, update, or clear live desktop widgets ("intelligent-ui", "system-stats", "feed-card", etc.) on the host wallpaper stage
 `.trim();
 
 export function getSdkQuickReference(): string {
