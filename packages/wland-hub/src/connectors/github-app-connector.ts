@@ -244,7 +244,32 @@ export interface GitHubNotificationPollResult {
     repository: string | null;
     updatedAt: string | null;
     url: string | null;
+    subjectType?: string | null;
+    latestCommentUrl?: string | null;
   }>;
+}
+
+export interface GitHubIssueCommentSnapshot {
+  id: string;
+  body: string;
+  author: string | null;
+  authorType: string | null;
+  htmlUrl: string | null;
+  createdAt: string | null;
+}
+
+export interface GitHubIssueThreadContext {
+  repo: string;
+  owner: string;
+  repoName: string;
+  number: number;
+  title: string;
+  body: string;
+  state: string;
+  isPullRequest: boolean;
+  htmlUrl: string | null;
+  author: string | null;
+  latestComment: GitHubIssueCommentSnapshot | null;
 }
 
 export interface GitPushExecInput {
@@ -342,6 +367,9 @@ export class GitHubAppConnector {
   private readonly tokenCache = new Map<string, CachedInstallationToken>();
   private readonly etagByEndpoint = new Map<string, string>();
   private readonly seenNotificationIds = new Set<string>();
+  private readonly notificationListeners = new Set<
+    (items: GitHubNotificationPollResult['items']) => void
+  >();
   private pollerTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: GitHubAppConnectorOptions) {
@@ -353,6 +381,15 @@ export class GitHubAppConnector {
     this.gitExecImpl = options.gitExecImpl ?? defaultGitExec;
     this.getWorkspaceDir = options.getWorkspaceDir;
     this.onInboundNotifications = options.onInboundNotifications;
+  }
+
+  subscribeNotifications(
+    listener: (items: GitHubNotificationPollResult['items']) => void,
+  ): () => void {
+    this.notificationListeners.add(listener);
+    return () => {
+      this.notificationListeners.delete(listener);
+    };
   }
 
   setEndpoints(endpoints: {
@@ -1026,6 +1063,9 @@ export class GitHubAppConnector {
             : typeof obj.html_url === 'string'
               ? obj.html_url
               : null,
+        subjectType: typeof subject?.type === 'string' ? subject.type : null,
+        latestCommentUrl:
+          typeof subject?.latest_comment_url === 'string' ? subject.latest_comment_url : null,
       };
       if (!this.seenNotificationIds.has(id)) {
         this.seenNotificationIds.add(id);
@@ -1037,11 +1077,20 @@ export class GitHubAppConnector {
       }
     }
 
-    if (freshItems.length > 0 && this.onInboundNotifications) {
-      try {
-        this.onInboundNotifications(freshItems);
-      } catch {
-        // Isolate notification callback failure
+    if (freshItems.length > 0) {
+      if (this.onInboundNotifications) {
+        try {
+          this.onInboundNotifications(freshItems);
+        } catch {
+          // Isolate notification callback failure
+        }
+      }
+      for (const listener of this.notificationListeners) {
+        try {
+          listener(freshItems);
+        } catch {
+          // Isolate subscriber errors
+        }
       }
     }
 
@@ -1070,6 +1119,123 @@ export class GitHubAppConnector {
       clearInterval(this.pollerTimer);
       this.pollerTimer = null;
     }
+  }
+
+  /**
+   * Fetches an allowlisted repository Issue or Pull Request context together with its latest comment
+   * for autonomous `@<slug>[bot]` mention triage.
+   */
+  async fetchIssueOrPrContext(
+    repoFullName: string,
+    issueNumber: number,
+    options?: { latestCommentUrl?: string | null; signal?: AbortSignal },
+  ): Promise<GitHubIssueThreadContext> {
+    if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
+      throw new ConnectorHttpError('INVALID_ISSUE_NUMBER', 400, 'Valid issueNumber is required.');
+    }
+    const { owner, repo, fullName } = this.assertRepoAllowlisted(repoFullName);
+
+    const { data: issueData } = await this.githubRepoFetch(fullName, `/issues/${issueNumber}`, {
+      signal: options?.signal,
+    });
+    const issueObj = (
+      issueData && typeof issueData === 'object' ? issueData : {}
+    ) as Record<string, unknown>;
+    const issueUser =
+      issueObj.user && typeof issueObj.user === 'object'
+        ? (issueObj.user as Record<string, unknown>)
+        : null;
+
+    let latestComment: GitHubIssueCommentSnapshot | null = null;
+    const expectedRepoPrefix = `/repos/${encodeURIComponent(owner).toLowerCase()}/${encodeURIComponent(repo).toLowerCase()}/`;
+
+    if (options?.latestCommentUrl) {
+      try {
+        const parsedCommentUrl = new URL(options.latestCommentUrl);
+        if (parsedCommentUrl.pathname.toLowerCase().startsWith(expectedRepoPrefix)) {
+          const subpath = parsedCommentUrl.pathname.slice(
+            `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`.length,
+          );
+          if (/^\/(?:issues|pulls)\/comments\/\d+$/.test(subpath)) {
+            const { data: commentData } = await this.githubRepoFetch(fullName, subpath, {
+              signal: options.signal,
+            });
+            if (commentData && typeof commentData === 'object' && !Array.isArray(commentData)) {
+              const cObj = commentData as Record<string, unknown>;
+              const cUser =
+                cObj.user && typeof cObj.user === 'object'
+                  ? (cObj.user as Record<string, unknown>)
+                  : null;
+              if (cObj.id !== undefined) {
+                latestComment = {
+                  id: String(cObj.id),
+                  body: typeof cObj.body === 'string' ? cObj.body : '',
+                  author: typeof cUser?.login === 'string' ? cUser.login : null,
+                  authorType: typeof cUser?.type === 'string' ? cUser.type : null,
+                  htmlUrl: typeof cObj.html_url === 'string' ? cObj.html_url : null,
+                  createdAt: typeof cObj.created_at === 'string' ? cObj.created_at : null,
+                };
+              }
+            }
+          }
+        }
+      } catch {
+        // Fall back to listing issue comments below
+      }
+    }
+
+    if (!latestComment) {
+      const { data: commentsList } = await this.githubRepoFetch(
+        fullName,
+        `/issues/${issueNumber}/comments?per_page=20`,
+        { signal: options?.signal },
+      ).catch(() => ({ data: [] }));
+      if (Array.isArray(commentsList) && commentsList.length > 0) {
+        const cleanSlug = (this.vault.getPublicSnapshot().github.appSlug ?? '').toLowerCase();
+        for (let i = commentsList.length - 1; i >= 0; i -= 1) {
+          const raw = commentsList[i];
+          if (!raw || typeof raw !== 'object') continue;
+          const cObj = raw as Record<string, unknown>;
+          const cUser =
+            cObj.user && typeof cObj.user === 'object'
+              ? (cObj.user as Record<string, unknown>)
+              : null;
+          const login = typeof cUser?.login === 'string' ? cUser.login : null;
+          if (
+            cleanSlug &&
+            login &&
+            (login.toLowerCase() === cleanSlug || login.toLowerCase() === `${cleanSlug}[bot]`)
+          ) {
+            continue;
+          }
+          if (cObj.id !== undefined) {
+            latestComment = {
+              id: String(cObj.id),
+              body: typeof cObj.body === 'string' ? cObj.body : '',
+              author: login,
+              authorType: typeof cUser?.type === 'string' ? cUser.type : null,
+              htmlUrl: typeof cObj.html_url === 'string' ? cObj.html_url : null,
+              createdAt: typeof cObj.created_at === 'string' ? cObj.created_at : null,
+            };
+            break;
+          }
+        }
+      }
+    }
+
+    return {
+      repo: fullName,
+      owner,
+      repoName: repo,
+      number: Number(issueObj.number ?? issueNumber),
+      title: typeof issueObj.title === 'string' ? issueObj.title : `Issue #${issueNumber}`,
+      body: typeof issueObj.body === 'string' ? issueObj.body : '',
+      state: typeof issueObj.state === 'string' ? issueObj.state : 'open',
+      isPullRequest: Boolean(issueObj.pull_request),
+      htmlUrl: typeof issueObj.html_url === 'string' ? issueObj.html_url : null,
+      author: typeof issueUser?.login === 'string' ? issueUser.login : null,
+      latestComment,
+    };
   }
 
   /**
@@ -1309,31 +1475,79 @@ export class GitHubAppConnector {
         },
       },
       {
-        name: 'github_create_pr',
+        name: 'github_create_pull_request',
         connector: 'github',
-        title: 'Create GitHub Pull Request as [bot]',
+        title: 'Create GitHub Pull Request as [bot] (Approval Gated)',
         description:
-          'Open a new pull request authored by <slug>[bot] on an allowlisted GitHub repository.',
-        keywords: ['github', 'create', 'open', 'pr', 'pull', 'request', 'bot'],
+          'Open a pull request authored by <slug>[bot] via POST /repos/{owner}/{repo}/pulls using a 1-hour repo-scoped ghs_ installation token. Enforces repository allowlist and SHA-256 argument-hash human approval in Needs You.',
+        keywords: [
+          'github',
+          'create',
+          'open',
+          'pull',
+          'request',
+          'pr',
+          'bot',
+          'approval',
+          'branch',
+        ],
         writes: true,
         idempotent: false,
-        summarizeCall: (args) =>
-          `Create PR on ${String(args.repo ?? '')}: "${String(args.title ?? '')}" (${String(args.head ?? '')} -> ${String(args.base ?? '')})`,
+        alwaysRequireApproval: true,
+        defaultApprovalPolicy: 'needs_approval',
+        validateBeforeApproval: (args) => {
+          const rawRepo =
+            typeof args.owner === 'string' &&
+            args.owner.trim() &&
+            typeof args.repo === 'string' &&
+            !args.repo.includes('/')
+              ? `${args.owner.trim()}/${args.repo.trim()}`
+              : typeof args.repo === 'string'
+                ? args.repo
+                : '';
+          this.assertRepoAllowlisted(rawRepo);
+        },
+        summarizeCall: (args) => {
+          const repoLabel =
+            typeof args.owner === 'string' &&
+            args.owner.trim() &&
+            typeof args.repo === 'string' &&
+            !args.repo.includes('/')
+              ? `${args.owner.trim()}/${args.repo.trim()}`
+              : String(args.repo ?? '');
+          return `Open PR on ${repoLabel}: "${String(args.title ?? '')}" (${String(args.head ?? '')} -> ${String(args.base ?? '')})`;
+        },
         inputSchema: {
           type: 'object',
           properties: {
-            repo: { type: 'string', description: 'Allowlisted repository in "owner/repo" format.' },
+            repo: {
+              type: 'string',
+              description:
+                'Allowlisted repository in "owner/repo" format (or short repo name when owner is also provided).',
+            },
+            owner: {
+              type: 'string',
+              description: 'Optional repository owner when repo is a short repository name.',
+            },
             title: { type: 'string', description: 'Pull request title.' },
-            head: { type: 'string', description: 'Source branch name.' },
+            head: { type: 'string', description: 'Source branch name (e.g. "hi0/fix-42").' },
             base: { type: 'string', description: 'Target base branch name (e.g. "main").' },
             body: { type: 'string', description: 'Markdown pull request description.' },
-            draft: { type: 'boolean', description: 'Create as draft PR.' },
+            draft: { type: 'boolean', description: 'Create as draft pull request.' },
           },
           required: ['repo', 'title', 'head', 'base'],
           additionalProperties: false,
         },
         execute: async (args, ctx) => {
-          const repo = typeof args.repo === 'string' ? args.repo : '';
+          const repo =
+            typeof args.owner === 'string' &&
+            args.owner.trim() &&
+            typeof args.repo === 'string' &&
+            !args.repo.includes('/')
+              ? `${args.owner.trim()}/${args.repo.trim()}`
+              : typeof args.repo === 'string'
+                ? args.repo
+                : '';
           const title = typeof args.title === 'string' ? args.title.trim() : '';
           const head = typeof args.head === 'string' ? args.head.trim() : '';
           const base = typeof args.base === 'string' ? args.base.trim() : '';
@@ -1361,8 +1575,54 @@ export class GitHubAppConnector {
             title: obj.title,
             state: obj.state,
             htmlUrl: obj.html_url ?? null,
+            head,
+            base,
             authorIdentity: this.vault.getPublicSnapshot().github.identityLabel,
           };
+        },
+      },
+      {
+        name: 'github_git_push',
+        connector: 'github',
+        title: 'Push Workspace Branch to GitHub (Approval Gated)',
+        description:
+          'Approval-gated host-side Git branch push to an allowlisted GitHub repository as <slug>[bot] before opening a pull request.',
+        keywords: ['github', 'git', 'push', 'branch', 'approval', 'bot', 'remote'],
+        writes: true,
+        idempotent: false,
+        alwaysRequireApproval: true,
+        defaultApprovalPolicy: 'needs_approval',
+        validateBeforeApproval: (args) => {
+          const repo = typeof args.repo === 'string' ? args.repo : '';
+          this.assertRepoAllowlisted(repo);
+        },
+        summarizeCall: (args) =>
+          `Push branch "${String(args.branch ?? '')}" to ${String(args.repo ?? '')}${args.force ? ' (force-with-lease)' : ''}`,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            repo: { type: 'string', description: 'Allowlisted repository in "owner/repo" format.' },
+            branch: { type: 'string', description: 'Target remote branch name (e.g. "hi0/fix-42").' },
+            cwd: {
+              type: 'string',
+              description: 'Optional workspace subdirectory path (e.g. "/workspace/gh-acme-webapp-42").',
+            },
+            force: {
+              type: 'boolean',
+              description: 'Use --force-with-lease.',
+            },
+          },
+          required: ['repo', 'branch'],
+          additionalProperties: false,
+        },
+        execute: async (args, ctx) => {
+          return await this.pushBranchFromWorkspace({
+            repo: typeof args.repo === 'string' ? args.repo : '',
+            branch: typeof args.branch === 'string' ? args.branch : '',
+            ...(typeof args.cwd === 'string' ? { cwd: args.cwd } : {}),
+            ...(typeof args.force === 'boolean' ? { force: args.force } : {}),
+            signal: ctx.signal,
+          });
         },
       },
       {
@@ -1518,5 +1778,6 @@ export class GitHubAppConnector {
     this.tokenCache.clear();
     this.pendingTickets.clear();
     this.pendingStates.clear();
+    this.notificationListeners.clear();
   }
 }

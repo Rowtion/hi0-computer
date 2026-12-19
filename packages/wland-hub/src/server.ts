@@ -2110,7 +2110,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const connectorSubsystem = createConnectorSubsystem({
     dataDir: options.baseDataDir,
     getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
+    captureStagePhoto: async () =>
+      (await shadow?.screenshotPng(undefined, { scale: 1 }).catch(() => null))?.png ?? null,
     autoConnectSlackOnBoot: Boolean(options.baseDataDir),
+    autoConnectTelegramOnBoot: Boolean(options.baseDataDir),
     ...options.connectorOptions,
   });
 

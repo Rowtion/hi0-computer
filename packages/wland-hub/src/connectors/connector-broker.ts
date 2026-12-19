@@ -28,9 +28,12 @@ export interface ConnectorToolDefinition {
   writes: boolean;
   idempotent: boolean;
   alwaysRequireApproval?: boolean;
+  defaultApprovalPolicy?: 'auto' | 'needs_approval';
+  validateBeforeApproval?: (args: Record<string, unknown>) => void;
   shouldRequireApproval?: (
     args: Record<string, unknown>,
     policy: ConnectorApprovalPolicy,
+    ctx?: { sessionId?: string | null },
   ) => boolean;
   summarizeCall?: (args: Record<string, unknown>) => string;
   inputSchema: ConnectorToolSchema;
@@ -141,6 +144,12 @@ const STEM_ALIASES: Readonly<Record<string, string>> = {
   repository: 'repo',
   repos: 'repo',
   notifications: 'notification',
+  photos: 'photo',
+  images: 'image',
+  charts: 'chart',
+  screenshots: 'screenshot',
+  chats: 'chat',
+  bots: 'bot',
 };
 
 /**
@@ -636,12 +645,15 @@ export class ConnectorBroker {
 
   private isConnectorConnected(connector: ConnectorId): boolean {
     const snap = this.vault.getPublicSnapshot();
-    return connector === 'github' ? snap.github.connected : snap.slack.connected;
+    if (connector === 'github') return snap.github.connected;
+    if (connector === 'telegram') return snap.telegram.connected;
+    return snap.slack.connected;
   }
 
   doesToolRequireApproval(
     tool: ConnectorToolDefinition,
     args: Record<string, unknown> = {},
+    ctx?: { sessionId?: string | null },
   ): boolean {
     const policy = this.vault.getApprovalPolicy();
     if (tool.alwaysRequireApproval) return true;
@@ -654,7 +666,10 @@ export class ConnectorBroker {
       return policy.requireApprovalForUninvitedChannel;
     }
     if (tool.shouldRequireApproval) {
-      return tool.shouldRequireApproval(args, policy);
+      return tool.shouldRequireApproval(args, policy, ctx);
+    }
+    if (tool.defaultApprovalPolicy === 'needs_approval') {
+      return true;
     }
     return false;
   }
@@ -735,7 +750,10 @@ export class ConnectorBroker {
     const slackState = snap.slack.connected
       ? `connected as ${snap.slack.identityLabel}${snap.slack.socketConnected ? ' [Socket Mode live]' : ''}`
       : 'not connected';
-    return `GitHub [bot] (${ghState}); Slack @Hi0 (${slackState}). Use connector_search_tools(query) to load exact schemas on demand.`;
+    const tgState = snap.telegram.connected
+      ? `connected as ${snap.telegram.identityLabel}${snap.telegram.pollingActive ? ' [Long-Polling live]' : ''} (${snap.telegram.allowedChatIds.length} allowlisted chats)`
+      : 'not connected';
+    return `GitHub [bot] (${ghState}); Slack @Hi0 (${slackState}); Telegram (${tgState}). Use connector_search_tools(query) to load exact schemas on demand.`;
   }
 
   async callTool(input: {
@@ -764,8 +782,26 @@ export class ConnectorBroker {
         : {};
     const sessionId = input.sessionId ?? null;
 
+    if (toolDef.validateBeforeApproval) {
+      try {
+        toolDef.validateBeforeApproval(args);
+      } catch (err) {
+        const typed = err as { code?: string; statusCode?: number; message?: string };
+        const rawMessage = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          status: 'error',
+          code: typeof typed?.code === 'string' ? typed.code : 'CONNECTOR_VALIDATION_ERROR',
+          tool: toolDef.name,
+          connector: toolDef.connector,
+          error: redactSecretText(rawMessage),
+          ...(typeof typed?.statusCode === 'number' ? { statusCode: typed.statusCode } : {}),
+        };
+      }
+    }
+
     let approvedItemId: string | undefined;
-    if (this.doesToolRequireApproval(toolDef, args)) {
+    if (this.doesToolRequireApproval(toolDef, args, { sessionId })) {
       const summary =
         toolDef.summarizeCall?.(args) ??
         `${toolDef.connector}:${toolDef.name}(${Object.keys(args).join(', ')})`;
@@ -847,7 +883,7 @@ export function createConnectorAgentTools(broker: ConnectorBroker): FxAgentHostT
   const searchTool: FxAgentHostTool<Record<string, unknown>> = {
     name: 'connector_search_tools',
     description:
-      'Search local Agent-Identity Connectors (GitHub <slug>[bot], Slack @Hi0) using zero-cost local BM25 lexical ranking to load exact tool schemas before calling connector_call.',
+      'Search local Agent-Identity Connectors (GitHub <slug>[bot], Slack @Hi0, Telegram Bot) using zero-cost local BM25 lexical ranking to load exact tool schemas before calling connector_call.',
     inputSchema: {
       type: 'object',
       properties: {
