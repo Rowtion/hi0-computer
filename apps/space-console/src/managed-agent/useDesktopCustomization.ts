@@ -9,13 +9,15 @@ import {
   normalizeClientOrbStyle,
   type AgentOrbStyle,
 } from './orb-style';
+import type { Hi0UiDocument } from './intelligent-ui-compiler';
 
 export type DesktopWidgetKind =
   | 'system-stats'
   | 'quick-apps'
   | 'feed-card'
   | 'clock-card'
-  | 'custom-html';
+  | 'custom-html'
+  | 'intelligent-ui';
 
 export type DesktopWidgetSlot =
   | 'top-left'
@@ -49,6 +51,7 @@ export interface DesktopWidgetItem {
   apps?: string[];
   items?: DesktopWidgetFeedEntry[];
   html?: string;
+  ui?: Hi0UiDocument;
   updatedAt: number;
 }
 
@@ -261,12 +264,19 @@ export function useDesktopCustomization(enabled = true) {
     [],
   );
 
+  const moveWidgetSlot = useCallback(
+    (id: string, slot: DesktopWidgetSlot) =>
+      patchDesktopCustomization({ upsertWidget: { id, slot } }),
+    [],
+  );
+
   return {
     ...snap,
     updateOrbStyle,
     removeWidget,
     clearWidgets,
     updateWidget,
+    moveWidgetSlot,
     refresh: refreshDesktopCustomization,
   };
 }

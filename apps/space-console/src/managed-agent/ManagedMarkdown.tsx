@@ -3,6 +3,7 @@ import { Check, Copy } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { EditorLanguage } from '../lib/file-types';
 import { renderHighlightedCode } from '../native-apps/editor-render';
+import { IntelligentUiMarkdownBlock } from './IntelligentUiRenderer';
 
 export interface ManagedMarkdownProps {
   text: string;
@@ -273,6 +274,7 @@ export function renderManagedMarkdownBlocks(source: string): ReactNode[] {
   const blocks: ReactNode[] = [];
   let i = 0;
   let key = 0;
+  let hi0UiBlockIdx = 0;
 
   while (i < lines.length) {
     const line = lines[i];
@@ -292,8 +294,24 @@ export function renderManagedMarkdownBlocks(source: string): ReactNode[] {
         codeLines.push(lines[i]);
         i += 1;
       }
-      if (i < lines.length) i += 1;
-      blocks.push(<CodeFenceBlock key={key++} langTag={langTag} code={codeLines.join('\n')} />);
+      const fenceClosed = i < lines.length;
+      if (fenceClosed) i += 1;
+      const rawCode = codeLines.join('\n');
+      const normalizedLang = langTag.toLowerCase();
+      if (normalizedLang === 'hi0-ui' || normalizedLang === 'hi0_ui') {
+        const uiIdx = hi0UiBlockIdx++;
+        blocks.push(
+          <IntelligentUiMarkdownBlock
+            key={`hi0ui-${uiIdx}`}
+            blockKey={`block-${uiIdx}`}
+            rawCode={rawCode}
+            fenceClosed={fenceClosed}
+            fallback={<CodeFenceBlock langTag={langTag} code={rawCode} />}
+          />,
+        );
+        continue;
+      }
+      blocks.push(<CodeFenceBlock key={key++} langTag={langTag} code={rawCode} />);
       continue;
     }
 

@@ -10,6 +10,7 @@ import {
   Pin,
   PinOff,
   RefreshCw,
+  RotateCcw,
   Search,
   Shuffle,
   Trash2,
@@ -30,6 +31,10 @@ import { SpaceIdleHome } from './components/SpaceIdleHome';
 import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLiveStreamStrip';
 import { DesktopEdgeSidebar } from './managed-agent/DesktopEdgeSidebar';
 import { DesktopWidgetLayer } from './managed-agent/DesktopWidgetLayer';
+import {
+  IntelligentUiActionProvider,
+  type Hi0UiHostActionHandlers,
+} from './managed-agent/IntelligentUiRenderer';
 import { SpiritOrbDock, type SpiritOrbStage } from './managed-agent/SpiritOrbDock';
 import { useDesktopCustomization } from './managed-agent/useDesktopCustomization';
 import { useManagedAgent } from './managed-agent/useManagedAgent';
@@ -2207,6 +2212,18 @@ export function App() {
             icon: <Palette size={14} aria-hidden="true" />,
             onSelect: () => openSettingsAt('appearance'),
           },
+          ...(desktopCustom.widgets.length > 0
+            ? [
+                { type: 'separator' as const, id: 'sep-desktop-pure' },
+                {
+                  type: 'item' as const,
+                  id: 'reset-pure-desktop',
+                  label: t('managed.widgets.resetPureDesktop'),
+                  icon: <RotateCcw size={14} aria-hidden="true" />,
+                  onSelect: () => void desktopCustom.clearWidgets(),
+                },
+              ]
+            : []),
           { type: 'separator', id: 'sep-desktop-refresh' },
           {
             type: 'item',
@@ -2225,12 +2242,44 @@ export function App() {
     },
     [
       controlState,
+      desktopCustom,
       openSettingsAt,
       refreshStatus,
       refreshWallpaper,
       t,
       theme,
     ],
+  );
+
+  const intelligentUiActions = useMemo<Hi0UiHostActionHandlers>(
+    () => ({
+      onSendPrompt: (prompt) => {
+        requestOrbStage('panel');
+        void managedAgent.sendPrompt(prompt);
+      },
+      onLaunchApp: (rawAppId) => {
+        const key = rawAppId.trim().toLowerCase();
+        const canonical = key === 'browser' || key === 'web' ? 'chromium' : key === 'terminal' || key === 'shell' ? 'foot' : rawAppId;
+        const found = apps.find((a) => a.id === canonical);
+        if (found) handleDockAppClick(found);
+        else void launchApp(canonical);
+      },
+      onOpenOutputs: () => {
+        setActivityDrawerOpen(false);
+        setLauncherOpen(false);
+        setOutputsBoardOpen(true);
+      },
+      onOpenWallpapers: () => openSettingsAt('appearance'),
+      onOpenSettings: () => setSettingsOpen(true),
+      onOpenUrl: (url) => {
+        if (hostBrowserOpenRef.current) {
+          void hostBrowserOpenRef.current(url);
+        } else {
+          void handleOpenExternalUrl(url);
+        }
+      },
+    }),
+    [apps, handleDockAppClick, handleOpenExternalUrl, launchApp, managedAgent, openSettingsAt, requestOrbStage],
   );
 
   const hasOtherCategoryApps = useMemo(() => {
@@ -2547,6 +2596,7 @@ export function App() {
   }
 
   return (
+    <IntelligentUiActionProvider handlers={intelligentUiActions}>
     <div
       className="hi0-desktop-root"
       data-agent-active={agentActive}
@@ -2574,6 +2624,12 @@ export function App() {
           openWindowCount={windows.filter((w) => !w.minimized).length}
           outputsCount={recentOutputs.filter((o) => !o.isDirectory).length}
           onRemoveWidget={(id) => void desktopCustom.removeWidget(id)}
+          onMoveWidgetSlot={(id, slot) => void desktopCustom.moveWidgetSlot(id, slot)}
+          onClearWidgets={() => void desktopCustom.clearWidgets()}
+          onSendPrompt={(prompt) => {
+            requestOrbStage('panel');
+            void managedAgent.sendPrompt(prompt);
+          }}
           onLaunchBrowser={() => {
             const browserApp = apps.find((a) => a.id === 'chromium');
             if (browserApp) handleDockAppClick(browserApp);
@@ -3527,5 +3583,6 @@ export function App() {
         </DialogContent>
       </Dialog>
     </div>
+    </IntelligentUiActionProvider>
   );
 }

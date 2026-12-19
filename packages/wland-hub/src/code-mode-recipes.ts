@@ -229,6 +229,51 @@ links = [
 ][:10]
 hi0.result({"page": page_meta, "count": len(links), "links": links})`,
   },
+  {
+    id: 'desktop_intelligent_ui',
+    title: 'Grow Live Desktop Widgets & Intelligent UI Cards (hi0.desktop)',
+    keywords: [
+      'desktop',
+      'widget',
+      'widgets',
+      'ricing',
+      'pin',
+      'monitor',
+      'telemetry',
+      'intelligent-ui',
+      'hi0-ui',
+      '桌面',
+      '组件',
+      '小组件',
+      '监控',
+      '卡片',
+    ],
+    summary:
+      'Grow, update, or clear persistent interactive desktop widgets on the host wallpaper stage directly from Python inside `hi0_execute` via `hi0.desktop.pin_ui(...)`, `hi0.desktop.pin_widget(...)`, `hi0.desktop.list()`, `hi0.desktop.remove(id)`, and `hi0.desktop.clear()`.',
+    language: 'python',
+    example: `import os
+
+load_1m = round(os.getloadavg()[0], 2)
+hi0.desktop.pin_ui(
+    "linux-monitor",
+    {
+        "title": "Hi0 Sandbox Monitor",
+        "badge": "LIVE",
+        "root": {
+            "type": "stack",
+            "gap": "sm",
+            "children": [
+                {"type": "metric", "label": "1m Load Avg", "value": load_1m, "tone": "info"},
+                {"type": "slider", "stateKey": "workers", "label": "Worker Pool", "min": 1, "max": 16, "defaultValue": 4},
+                {"type": "metric", "label": "Throughput", "expression": "workers * 125", "unit": "req/s", "tone": "success"},
+            ],
+        },
+    },
+    slot="top-right",
+    tone="auto",
+)
+hi0.result(hi0.desktop.list())`,
+  },
 ];
 
 export function searchCodeModeRecipes(

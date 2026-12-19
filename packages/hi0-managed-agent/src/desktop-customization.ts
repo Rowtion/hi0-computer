@@ -1,6 +1,11 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { FxAgentHostTool } from 'libfx/node';
+import {
+  compileStreamingHi0Ui,
+  normalizeHi0UiDocument,
+  type Hi0UiDocument,
+} from './intelligent-ui-spec.js';
 
 export type AgentOrbPreset = 'ink' | 'cloud' | 'slate' | 'cobalt' | 'jade' | 'amber' | 'custom';
 export type AgentOrbEyeStyle = 'dot' | 'oval' | 'happy' | 'calm' | 'spark';
@@ -113,7 +118,8 @@ export type DesktopWidgetKind =
   | 'quick-apps'
   | 'feed-card'
   | 'clock-card'
-  | 'custom-html';
+  | 'custom-html'
+  | 'intelligent-ui';
 
 export type DesktopWidgetSlot =
   | 'top-left'
@@ -147,6 +153,7 @@ export interface DesktopWidgetItem {
   apps?: string[];
   items?: DesktopWidgetFeedEntry[];
   html?: string;
+  ui?: Hi0UiDocument;
   updatedAt: number;
 }
 
@@ -171,6 +178,7 @@ const VALID_WIDGET_KINDS = new Set<DesktopWidgetKind>([
   'feed-card',
   'clock-card',
   'custom-html',
+  'intelligent-ui',
 ]);
 
 const VALID_WIDGET_SLOTS = new Set<DesktopWidgetSlot>([
@@ -381,6 +389,21 @@ export function normalizeDesktopWidget(
       ? sanitizeCustomWidgetHtml(raw.html)
       : existing?.html;
 
+  let ui: Hi0UiDocument | undefined = existing?.ui;
+  if (raw.ui !== undefined) {
+    if (typeof raw.ui === 'string') {
+      const compiled = compileStreamingHi0Ui(raw.ui, { fenceClosed: true });
+      ui = compiled.ok && compiled.document ? compiled.document : undefined;
+    } else if (raw.ui && typeof raw.ui === 'object') {
+      ui = normalizeHi0UiDocument(raw.ui) ?? undefined;
+    } else {
+      ui = undefined;
+    }
+  }
+  if (rawKind === 'intelligent-ui' && !ui) {
+    return null;
+  }
+
   return {
     id,
     kind: rawKind,
@@ -396,6 +419,7 @@ export function normalizeDesktopWidget(
     ...(apps && apps.length > 0 ? { apps } : {}),
     ...(items ? { items } : {}),
     ...(html ? { html } : {}),
+    ...(ui ? { ui } : {}),
     updatedAt: Date.now(),
   };
 }
@@ -482,6 +506,7 @@ export class DesktopCustomizationStore {
         ...w,
         ...(w.apps ? { apps: [...w.apps] } : {}),
         ...(w.items ? { items: w.items.map((it) => ({ ...it })) } : {}),
+        ...(w.ui ? { ui: JSON.parse(JSON.stringify(w.ui)) as Hi0UiDocument } : {}),
       })),
     };
   }
@@ -515,7 +540,9 @@ export class DesktopCustomizationStore {
     );
     if (!normalized) {
       throw new Error(
-        'Invalid widget kind. Expected one of: "system-stats", "quick-apps", "feed-card", "clock-card", or "custom-html".',
+        raw.kind === 'intelligent-ui'
+          ? 'Invalid "intelligent-ui" widget: requires a valid `ui` Hi0UiDocument object (e.g. { title, root: { type: "stack", children: [...] } }).'
+          : 'Invalid widget kind. Expected one of: "intelligent-ui", "system-stats", "quick-apps", "feed-card", "clock-card", or "custom-html".',
       );
     }
     const nextWidgets = [...this.state.widgets];
@@ -708,9 +735,16 @@ export function createDesktopCustomizationTools(
         },
         kind: {
           type: 'string',
-          enum: ['system-stats', 'quick-apps', 'feed-card', 'clock-card', 'custom-html'],
+          enum: [
+            'intelligent-ui',
+            'system-stats',
+            'quick-apps',
+            'feed-card',
+            'clock-card',
+            'custom-html',
+          ],
           description:
-            'Widget kind: "system-stats" (live OS/VM/window telemetry), "quick-apps" (vertical launcher for chromium/foot/outputs/wallpapers/settings), "feed-card" (live digest/monitor list), "clock-card" (date/time status card), or "custom-html" (bespoke HTML+CSS ricing card).',
+            'Widget kind: "intelligent-ui" (native interactive Hi0 component tree with metrics, SVG charts, sliders, toggles, checklists, and host action buttons — preferred!), "system-stats" (live OS/VM/window telemetry), "quick-apps" (vertical launcher), "feed-card" (digest list), "clock-card" (date/time status card), or "custom-html" (scriptless static HTML+CSS card).',
         },
         slot: {
           type: 'string',
@@ -765,6 +799,11 @@ export function createDesktopCustomizationTools(
           type: 'string',
           description:
             'For "custom-html": self-contained HTML + <style> markup rendered inside a scriptless sandboxed desktop card.',
+        },
+        ui: {
+          type: 'object',
+          description:
+            'For "intelligent-ui": declarative Hi0UiDocument { id?, title?, subtitle?, badge?, initialState?, root: Hi0UiNode } using layout (card/stack/row/grid/tabs/divider), data (metric/sparkline/bar-chart/progress/key-value/table/badge/text/code), and stateful controls (slider/toggle/segmented/select/checklist/action-button).',
         },
         width: {
           type: 'number',
