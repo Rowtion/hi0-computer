@@ -20,7 +20,7 @@
   },
   "dependencies": {
     "@hi0/protocol": "workspace:*",
-    "libfx": "0.0.20"
+    "libfx": "0.0.21"
   },
   "devDependencies": {
     "typescript": "^5.9.3"
