@@ -11,6 +11,7 @@ import {
   getExternalCatalogSnapshot,
   getManagedProviderPreset,
   inferModelCapabilities,
+  isNativeGoogleGeminiUrl,
   isValidManagedProviderId,
   MANAGED_PROVIDER_PRESETS,
   ManagedDuplexSidecar,
@@ -24,6 +25,7 @@ import {
   SqliteDurableWorld,
   syncExternalModelCatalog,
   type ManagedInputImage,
+  type ManagedLiveExecutionSnapshot,
   type ManagedResolvedProviderConfig,
   type ManagedSessionEventPayload,
   type ResolvedProviderCredentials,
@@ -554,30 +556,35 @@ export function createDurableManagedAgentBackend(
     },
   });
 
+  const buildLiveSnapshot = async (
+    sessionId: string,
+    snapOpts?: { includeStageFrame?: boolean },
+  ): Promise<ManagedLiveExecutionSnapshot> => {
+    const sess = store.getSession(sessionId);
+    const recentMessages = store.listMessages(sessionId).slice(-6);
+    const isRunning = fxDriver.isSessionRunning(sessionId);
+    const activeTurn = fxDriver.getActiveTurnTelemetry(sessionId);
+    const stageFrame =
+      snapOpts?.includeStageFrame !== false
+        ? ((await hooks?.captureStageFrame?.(sessionId)) ??
+            (await factoryCtx.captureStageFrame?.(sessionId)) ??
+            null)
+        : null;
+    return {
+      sessionId,
+      ...(sess?.title ? { sessionTitle: sess.title } : {}),
+      isRunning,
+      recentMessages,
+      activeTurn,
+      stageFrame,
+    };
+  };
+
   const duplexSidecar = new ManagedDuplexSidecar({
     fetchImpl: options.fetchImpl,
     resolveProviderConfig: resolveSessionProviderConfig,
     onOAuthCredentialsRefreshed: persistRefreshedOAuth,
-    buildSnapshot: async (sessionId, snapOpts) => {
-      const sess = store.getSession(sessionId);
-      const recentMessages = store.listMessages(sessionId).slice(-6);
-      const isRunning = fxDriver.isSessionRunning(sessionId);
-      const activeTurn = fxDriver.getActiveTurnTelemetry(sessionId);
-      const stageFrame =
-        snapOpts?.includeStageFrame !== false
-          ? ((await hooks?.captureStageFrame?.(sessionId)) ??
-              (await factoryCtx.captureStageFrame?.(sessionId)) ??
-              null)
-          : null;
-      return {
-        sessionId,
-        ...(sess?.title ? { sessionTitle: sess.title } : {}),
-        isRunning,
-        recentMessages,
-        activeTurn,
-        stageFrame,
-      };
-    },
+    buildSnapshot: buildLiveSnapshot,
     emitEvent: (sessionId, payload) => {
       handleDriverEvent(sessionId, payload);
     },
@@ -1267,6 +1274,53 @@ export function createDurableManagedAgentBackend(
           emitEvent: true,
         });
       }
+    },
+
+    resolveLiveVoiceCredentials(sessionId) {
+      if (sessionId) {
+        const sess = store.getSession(sessionId);
+        if (sess) {
+          const sessCreds = store.getProviderCredentials(sess.provider);
+          if (
+            (sess.provider === 'gemini' || isNativeGoogleGeminiUrl(sessCreds.baseUrl)) &&
+            sessCreds.apiKey?.trim()
+          ) {
+            return {
+              apiKey: sessCreds.apiKey.trim(),
+              baseUrl: sessCreds.baseUrl,
+            };
+          }
+        }
+      }
+      const geminiCreds = store.getProviderCredentials('gemini');
+      if (geminiCreds.apiKey?.trim()) {
+        return {
+          apiKey: geminiCreds.apiKey.trim(),
+          baseUrl: geminiCreds.baseUrl,
+        };
+      }
+      const pub = store.getPublicConfig();
+      for (const profile of pub.customProfiles ?? []) {
+        const pid = (profile.id || profile.profileId) as ManagedProviderId;
+        if (!pid || !isValidManagedProviderId(pid)) continue;
+        const c = store.getProviderCredentials(pid);
+        if (isNativeGoogleGeminiUrl(c.baseUrl) && c.apiKey?.trim()) {
+          return {
+            apiKey: c.apiKey.trim(),
+            baseUrl: c.baseUrl,
+          };
+        }
+      }
+      const envKey =
+        process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || '';
+      if (envKey) {
+        return { apiKey: envKey };
+      }
+      return null;
+    },
+
+    async getLiveExecutionSnapshot(sessionId, snapOpts) {
+      return await buildLiveSnapshot(sessionId, snapOpts);
     },
 
     async close() {

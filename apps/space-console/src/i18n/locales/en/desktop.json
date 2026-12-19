@@ -310,5 +310,14 @@
   "managed.duplex.sidecarBadge": "Sidecar",
   "drawer.needsYou.title": "Needs You",
   "drawer.needsYou.collapseAria": "Minimize decision tray",
-  "drawer.needsYou.approve": "Approve"
+  "drawer.needsYou.approve": "Approve",
+  "managed.voice.startAria": "Start Live Duplex Voice",
+  "managed.voice.stopAria": "Stop Live Duplex Voice",
+  "managed.voice.connecting": "Connecting Live Voice…",
+  "managed.voice.listening": "Listening…",
+  "managed.voice.speaking": "Speaking…",
+  "managed.voice.youBadge": "You",
+  "managed.voice.agentBadge": "Hi0",
+  "managed.voice.workerBadge": "Stage",
+  "managed.voice.configureKey": "Configure Gemini Key"
 }

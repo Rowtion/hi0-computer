@@ -5,6 +5,8 @@ import {
   ChevronUp,
   ExternalLink,
   ImagePlus,
+  Mic,
+  MicOff,
   Minus,
   Plus,
   Settings,
@@ -34,6 +36,11 @@ import type {
   ManagedTurnHeartbeat,
 } from './types';
 import type { ManagedPromptImageAttachment } from './useManagedAgent';
+import {
+  useLiveDuplexVoice,
+  type LiveVoiceCaption,
+  type LiveVoiceStatus,
+} from './useLiveDuplexVoice';
 import { resolveZeroOrbState, ZeroSpiritOrb, type ZeroOrbState } from './ZeroSpiritOrb';
 
 export type SpiritOrbStage = 'orb' | 'capsule' | 'panel';
@@ -281,6 +288,12 @@ export interface SpiritOrbDockProps {
   heartbeat?: ManagedTurnHeartbeat | null;
   sidecarStream?: ManagedSidecarStreamEntry | readonly ManagedSidecarStreamEntry[] | null;
   pendingDecisionsCount?: number;
+  liveVoiceActive?: boolean;
+  voiceLevel?: number;
+  liveVoiceStatus?: LiveVoiceStatus;
+  liveCaption?: LiveVoiceCaption | null;
+  liveVoiceError?: string | null;
+  onToggleLiveVoice?: () => void;
   initialStage?: SpiritOrbStage;
   requestedStage?: { stage: SpiritOrbStage; seq: number } | null;
   onStageChange?: (stage: SpiritOrbStage) => void;
@@ -316,6 +329,12 @@ export function SpiritOrbDock({
   heartbeat,
   sidecarStream,
   pendingDecisionsCount = 0,
+  liveVoiceActive: controlledLiveVoiceActive,
+  voiceLevel: controlledVoiceLevel,
+  liveVoiceStatus: controlledLiveVoiceStatus,
+  liveCaption: controlledLiveCaption,
+  liveVoiceError: controlledLiveVoiceError,
+  onToggleLiveVoice,
   initialStage = 'orb',
   requestedStage,
   onStageChange,
@@ -390,6 +409,44 @@ export function SpiritOrbDock({
     [orbStyle],
   );
   const isLightOrb = perceivedLuma(resolvedOrbStyle.bodyColor) > 0.55;
+
+  const liveVoice = useLiveDuplexVoice({
+    sessionId: session?.id ?? null,
+    configured,
+    onOpenAgentSettings,
+  });
+
+  useEffect(() => {
+    if (!visible && liveVoice.active) {
+      liveVoice.stop();
+    }
+  }, [liveVoice, visible]);
+
+  const effectiveLiveVoiceActive = controlledLiveVoiceActive ?? liveVoice.active;
+  const effectiveVoiceLevel = controlledVoiceLevel ?? liveVoice.voiceLevel;
+  const effectiveLiveVoiceStatus: LiveVoiceStatus =
+    controlledLiveVoiceStatus ??
+    (effectiveLiveVoiceActive && liveVoice.status === 'idle' ? 'listening' : liveVoice.status);
+  const effectiveLiveCaption =
+    controlledLiveCaption !== undefined ? controlledLiveCaption : liveVoice.caption;
+  const effectiveLiveVoiceError =
+    controlledLiveVoiceError !== undefined ? controlledLiveVoiceError : liveVoice.error;
+  const [dismissedVoiceError, setDismissedVoiceError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!effectiveLiveVoiceError) {
+      setDismissedVoiceError(null);
+    }
+  }, [effectiveLiveVoiceError]);
+
+  const handleToggleVoice = useCallback(() => {
+    setDismissedVoiceError(null);
+    if (onToggleLiveVoice) {
+      onToggleLiveVoice();
+      return;
+    }
+    liveVoice.toggle();
+  }, [liveVoice, onToggleLiveVoice]);
 
   const isRunning =
     session?.status === 'running' ||
@@ -788,6 +845,85 @@ export function SpiritOrbDock({
     stage === 'capsule' &&
     Boolean(latestSidecar && latestSidecar.queryId !== dismissedSidecarId);
 
+  const visibleVoiceError =
+    effectiveLiveVoiceError && effectiveLiveVoiceError !== dismissedVoiceError
+      ? effectiveLiveVoiceError
+      : null;
+  const showLiveCaptionStrip = effectiveLiveVoiceActive || Boolean(visibleVoiceError);
+
+  const renderLiveCaptionStrip = (variant: 'orb' | 'capsule' | 'panel') => {
+    if (!showLiveCaptionStrip) return null;
+    const isError = !effectiveLiveVoiceActive && Boolean(visibleVoiceError);
+    const speakerLabel = isError
+      ? t('managed.status.error')
+      : effectiveLiveCaption?.speaker === 'user'
+        ? t('managed.voice.youBadge')
+        : effectiveLiveCaption?.speaker === 'milestone'
+          ? t('managed.voice.workerBadge')
+          : t('managed.voice.agentBadge');
+    const captionText = isError
+      ? visibleVoiceError!
+      : effectiveLiveCaption?.text ||
+        (effectiveLiveVoiceStatus === 'connecting'
+          ? t('managed.voice.connecting')
+          : effectiveLiveVoiceStatus === 'speaking'
+            ? t('managed.voice.speaking')
+            : t('managed.voice.listening'));
+
+    return (
+      <div
+        className={`hi0-spirit-live-caption hi0-spirit-live-caption--${variant}`}
+        data-status={isError ? 'error' : effectiveLiveVoiceStatus}
+        data-speaker={effectiveLiveCaption?.speaker ?? 'assistant'}
+        data-placement={variant === 'orb' ? safePoint.tooltipPlacement : undefined}
+        role="status"
+        aria-live="polite"
+      >
+        <span
+          className="hi0-spirit-live-caption__dot"
+          style={
+            effectiveLiveVoiceActive && !reducedMotion
+              ? { transform: `scale(${(1 + effectiveVoiceLevel * 0.45).toFixed(3)})` }
+              : undefined
+          }
+          aria-hidden="true"
+        />
+        <span className="hi0-spirit-live-caption__badge">{speakerLabel}</span>
+        <span className="hi0-spirit-live-caption__text">{captionText}</span>
+        {isError ? (
+          liveVoice.errorCode === 'gemini_api_key_required' ? (
+            <button
+              type="button"
+              className="hi0-spirit-live-caption__cta"
+              onClick={onOpenAgentSettings}
+            >
+              {t('managed.voice.configureKey')}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="hi0-spirit-live-caption__mute"
+              aria-label={t('common.close')}
+              onClick={() => setDismissedVoiceError(visibleVoiceError)}
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
+          )
+        ) : (
+          <button
+            type="button"
+            className="hi0-spirit-live-caption__mute"
+            onClick={handleToggleVoice}
+            aria-label={t('managed.voice.stopAria')}
+            title={t('managed.voice.stopAria')}
+          >
+            <MicOff size={12} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div
       ref={rootRef}
@@ -796,6 +932,7 @@ export function SpiritOrbDock({
       data-edge={rail.edge}
       data-panel-side={panelSide}
       data-dragging={Boolean(dragOffset)}
+      data-live-voice={effectiveLiveVoiceActive ? 'true' : undefined}
       style={dockPositionStyle}
     >
       <input
@@ -814,8 +951,13 @@ export function SpiritOrbDock({
         }}
       />
 
+      {/* Rolling live single-line transcript caption bar on resting Spirit Orb when Live Voice is active */}
+      {stage === 'orb' && showLiveCaptionStrip && !dragOffset
+        ? renderLiveCaptionStrip('orb')
+        : null}
+
       {/* Hover-only single-line matte status tooltip on resting Orb (zero always-on live-pill pileup) */}
-      {stage === 'orb' && orbHovered && !dragOffset ? (
+      {stage === 'orb' && orbHovered && !dragOffset && !showLiveCaptionStrip ? (
         <div
           className="hi0-spirit-dock__hover-tip"
           data-placement={safePoint.tooltipPlacement}
@@ -830,37 +972,40 @@ export function SpiritOrbDock({
         </div>
       ) : null}
 
-      {/* Inline non-interrupting Sidecar Q&A reply above Capsule when asking mid-run */}
-      {showCapsuleSidecarCard && latestSidecar ? (
+      {/* Inline non-interrupting Sidecar Q&A reply and/or Live Voice transcript strip above Capsule */}
+      {(showCapsuleSidecarCard && latestSidecar) || (stage === 'capsule' && showLiveCaptionStrip) ? (
         <div className="hi0-spirit-dock__overhead">
-          <div className="hi0-spirit-sidecar" data-status={latestSidecar.status}>
-            <div className="hi0-spirit-sidecar__head">
-              <span className="hi0-spirit-sidecar__badge">{t('managed.duplex.sidecarBadge')}</span>
-              <span className="hi0-spirit-sidecar__q">{latestSidecar.question}</span>
-              <button
-                type="button"
-                className="hi0-spirit-sidecar__close"
-                aria-label={t('common.close')}
-                onClick={() => {
-                  setDismissedSidecarId(latestSidecar.queryId);
-                  onDismissSidecar?.(latestSidecar.queryId);
-                }}
-              >
-                <X size={12} aria-hidden="true" />
-              </button>
+          {stage === 'capsule' && showLiveCaptionStrip ? renderLiveCaptionStrip('capsule') : null}
+          {showCapsuleSidecarCard && latestSidecar ? (
+            <div className="hi0-spirit-sidecar" data-status={latestSidecar.status}>
+              <div className="hi0-spirit-sidecar__head">
+                <span className="hi0-spirit-sidecar__badge">{t('managed.duplex.sidecarBadge')}</span>
+                <span className="hi0-spirit-sidecar__q">{latestSidecar.question}</span>
+                <button
+                  type="button"
+                  className="hi0-spirit-sidecar__close"
+                  aria-label={t('common.close')}
+                  onClick={() => {
+                    setDismissedSidecarId(latestSidecar.queryId);
+                    onDismissSidecar?.(latestSidecar.queryId);
+                  }}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              </div>
+              <div className="hi0-spirit-sidecar__body">
+                {latestSidecar.status === 'failed' ? (
+                  <span className="hi0-spirit-sidecar__err">
+                    {latestSidecar.error || t('managed.status.error')}
+                  </span>
+                ) : latestSidecar.answer ? (
+                  <ManagedMarkdown text={latestSidecar.answer} />
+                ) : (
+                  <span className="hi0-spirit-sidecar__pending">{t('managed.stage.thinking')}</span>
+                )}
+              </div>
             </div>
-            <div className="hi0-spirit-sidecar__body">
-              {latestSidecar.status === 'failed' ? (
-                <span className="hi0-spirit-sidecar__err">
-                  {latestSidecar.error || t('managed.status.error')}
-                </span>
-              ) : latestSidecar.answer ? (
-                <ManagedMarkdown text={latestSidecar.answer} />
-              ) : (
-                <span className="hi0-spirit-sidecar__pending">{t('managed.stage.thinking')}</span>
-              )}
-            </div>
-          </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -909,6 +1054,8 @@ export function SpiritOrbDock({
                 state={orbVisualState}
                 orbStyle={resolvedOrbStyle}
                 hovered={orbHovered}
+                voiceLevel={effectiveVoiceLevel}
+                liveVoiceActive={effectiveLiveVoiceActive}
               />
             </motion.button>
           ) : stage === 'capsule' ? (
@@ -1024,6 +1171,30 @@ export function SpiritOrbDock({
                   </button>
                 ) : null}
 
+                <button
+                  type="button"
+                  className="hi0-spirit-capsule__icon-btn hi0-spirit-voice-btn"
+                  data-active={effectiveLiveVoiceActive}
+                  aria-pressed={effectiveLiveVoiceActive}
+                  onClick={handleToggleVoice}
+                  aria-label={
+                    effectiveLiveVoiceActive
+                      ? t('managed.voice.stopAria')
+                      : t('managed.voice.startAria')
+                  }
+                  title={
+                    effectiveLiveVoiceActive
+                      ? t('managed.voice.stopAria')
+                      : t('managed.voice.startAria')
+                  }
+                >
+                  {effectiveLiveVoiceActive ? (
+                    <MicOff size={15} aria-hidden="true" />
+                  ) : (
+                    <Mic size={15} aria-hidden="true" />
+                  )}
+                </button>
+
                 {draft.trim().length > 0 || pendingImages.length > 0 ? (
                   <button
                     type="submit"
@@ -1082,6 +1253,29 @@ export function SpiritOrbDock({
                 </div>
 
                 <div className="hi0-spirit-panel__tools">
+                  <button
+                    type="button"
+                    className="hi0-spirit-panel__tool-btn hi0-spirit-voice-btn"
+                    data-active={effectiveLiveVoiceActive}
+                    aria-pressed={effectiveLiveVoiceActive}
+                    onClick={handleToggleVoice}
+                    aria-label={
+                      effectiveLiveVoiceActive
+                        ? t('managed.voice.stopAria')
+                        : t('managed.voice.startAria')
+                    }
+                    title={
+                      effectiveLiveVoiceActive
+                        ? t('managed.voice.stopAria')
+                        : t('managed.voice.startAria')
+                    }
+                  >
+                    {effectiveLiveVoiceActive ? (
+                      <MicOff size={14} aria-hidden="true" />
+                    ) : (
+                      <Mic size={14} aria-hidden="true" />
+                    )}
+                  </button>
                   <button
                     type="button"
                     className="hi0-spirit-panel__tool-btn"
@@ -1287,6 +1481,8 @@ export function SpiritOrbDock({
                   </div>
                 ) : null}
 
+                {showLiveCaptionStrip ? renderLiveCaptionStrip('panel') : null}
+
                 <form className="hi0-spirit-panel__composer" onSubmit={handleSubmit}>
                   <textarea
                     ref={panelInputRef}
@@ -1321,6 +1517,29 @@ export function SpiritOrbDock({
                       title={t('managed.orb.attachImage')}
                     >
                       <ImagePlus size={15} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="hi0-spirit-panel__attach-btn hi0-spirit-voice-btn"
+                      data-active={effectiveLiveVoiceActive}
+                      aria-pressed={effectiveLiveVoiceActive}
+                      onClick={handleToggleVoice}
+                      aria-label={
+                        effectiveLiveVoiceActive
+                          ? t('managed.voice.stopAria')
+                          : t('managed.voice.startAria')
+                      }
+                      title={
+                        effectiveLiveVoiceActive
+                          ? t('managed.voice.stopAria')
+                          : t('managed.voice.startAria')
+                      }
+                    >
+                      {effectiveLiveVoiceActive ? (
+                        <MicOff size={15} aria-hidden="true" />
+                      ) : (
+                        <Mic size={15} aria-hidden="true" />
+                      )}
                     </button>
                     {isRunning ? (
                       <button

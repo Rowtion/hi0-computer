@@ -1,0 +1,749 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { createServer, type IncomingMessage } from 'node:http';
+import type { AddressInfo, Socket } from 'node:net';
+import { after, describe, it } from 'node:test';
+import type { Duplex } from 'node:stream';
+import {
+  GEMINI_BIDI_FALLBACK_MODELS,
+  GEMINI_LIVE_DUPLEX_DEFAULT_MODEL,
+  GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES,
+  GEMINI_LIVE_SILENCE_20MS_BASE64,
+  GEMINI_LIVE_SILENCE_20MS_BYTES,
+  GeminiLiveDuplexTransport,
+  type GeminiLiveToolCallTelemetry,
+  type ManagedDuplexAudioEvent,
+  type ManagedLiveExecutionSnapshot,
+} from '../src/index.js';
+
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+interface MockWsPeer {
+  readonly url: string;
+  sendJson(payload: Record<string, unknown>, asBinary?: boolean): void;
+  close(code?: number, reason?: string): void;
+}
+
+interface MockWsServer {
+  readonly baseUrl: string;
+  close(): Promise<void>;
+}
+
+function encodeServerWsFrame(opcode: number, payload: Buffer): Buffer {
+  const len = payload.length;
+  if (len < 126) {
+    const header = Buffer.alloc(2);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = len;
+    return Buffer.concat([header, payload]);
+  }
+  if (len < 65_536) {
+    const header = Buffer.alloc(4);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+    return Buffer.concat([header, payload]);
+  }
+  const header = Buffer.alloc(10);
+  header[0] = 0x80 | (opcode & 0x0f);
+  header[1] = 127;
+  header.writeBigUInt64BE(BigInt(len), 2);
+  return Buffer.concat([header, payload]);
+}
+
+async function startMockWsServer(
+  onConnect: (
+    peer: MockWsPeer,
+    hooks: {
+      onJson: (fn: (msg: Record<string, unknown>) => void) => void;
+      onClose: (fn: () => void) => void;
+    },
+  ) => void,
+): Promise<MockWsServer> {
+  const sockets = new Set<Duplex>();
+  const server = createServer((_req, res) => {
+    res.writeHead(426);
+    res.end('Upgrade Required');
+  });
+
+  server.on('upgrade', (req: IncomingMessage, socket: Duplex) => {
+    const key = req.headers['sec-websocket-key'];
+    if (typeof key !== 'string') {
+      socket.destroy();
+      return;
+    }
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    socket.on('error', () => sockets.delete(socket));
+
+    const accept = createHash('sha1')
+      .update(key + WS_GUID)
+      .digest('base64');
+
+    socket.write(
+      [
+        'HTTP/1.1 101 Switching Protocols',
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Accept: ${accept}`,
+        '\r\n',
+      ].join('\r\n'),
+    );
+
+    const jsonListeners: Array<(msg: Record<string, unknown>) => void> = [];
+    const closeListeners: Array<() => void> = [];
+    let rxBuf = Buffer.alloc(0);
+
+    const peer: MockWsPeer = {
+      url: req.url ?? '/',
+      sendJson(payload, asBinary = true) {
+        if (socket.destroyed) return;
+        const bytes = Buffer.from(JSON.stringify(payload), 'utf8');
+        socket.write(encodeServerWsFrame(asBinary ? 0x02 : 0x01, bytes));
+      },
+      close(code = 1000, reason = '') {
+        if (socket.destroyed) return;
+        const reasonBytes = Buffer.from(reason, 'utf8');
+        const payload = Buffer.alloc(2 + reasonBytes.length);
+        payload.writeUInt16BE(code, 0);
+        reasonBytes.copy(payload, 2);
+        socket.write(encodeServerWsFrame(0x08, payload));
+        socket.end();
+      },
+    };
+
+    onConnect(peer, {
+      onJson: (fn) => jsonListeners.push(fn),
+      onClose: (fn) => closeListeners.push(fn),
+    });
+
+    socket.on('data', (chunk: Buffer) => {
+      rxBuf = Buffer.concat([rxBuf, chunk]);
+      while (rxBuf.length >= 2) {
+        const first = rxBuf[0]!;
+        const second = rxBuf[1]!;
+        const opcode = first & 0x0f;
+        const masked = (second & 0x80) !== 0;
+        let payloadLen = second & 0x7f;
+        let offset = 2;
+
+        if (payloadLen === 126) {
+          if (rxBuf.length < 4) return;
+          payloadLen = rxBuf.readUInt16BE(2);
+          offset = 4;
+        } else if (payloadLen === 127) {
+          if (rxBuf.length < 10) return;
+          payloadLen = Number(rxBuf.readBigUInt64BE(2));
+          offset = 10;
+        }
+
+        const maskBytes = masked ? 4 : 0;
+        if (rxBuf.length < offset + maskBytes + payloadLen) {
+          return;
+        }
+
+        let payload = rxBuf.subarray(offset + maskBytes, offset + maskBytes + payloadLen);
+        if (masked) {
+          const mask = rxBuf.subarray(offset, offset + 4);
+          const unmasked = Buffer.alloc(payloadLen);
+          for (let i = 0; i < payloadLen; i += 1) {
+            unmasked[i] = payload[i]! ^ mask[i % 4]!;
+          }
+          payload = unmasked;
+        }
+
+        rxBuf = rxBuf.subarray(offset + maskBytes + payloadLen);
+
+        if (opcode === 0x08) {
+          for (const fn of closeListeners) fn();
+          socket.end();
+          return;
+        }
+        if (opcode === 0x09) {
+          socket.write(encodeServerWsFrame(0x0a, payload));
+          continue;
+        }
+        if (opcode === 0x01 || opcode === 0x02) {
+          try {
+            const parsed = JSON.parse(payload.toString('utf8')) as Record<string, unknown>;
+            for (const fn of jsonListeners) fn(parsed);
+          } catch {
+            // Ignore non-JSON test frames
+          }
+        }
+      }
+    });
+
+    socket.on('close', () => {
+      for (const fn of closeListeners) fn();
+    });
+  });
+
+  await new Promise<void>((resolveListen) => {
+    server.listen(0, '127.0.0.1', resolveListen);
+  });
+  const port = (server.address() as AddressInfo).port;
+
+  return {
+    baseUrl: `http://127.0.0.1:${port}/v1beta`,
+    async close() {
+      for (const sock of sockets) {
+        (sock as Socket).destroy();
+      }
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    },
+  };
+}
+
+function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 2_500,
+  label = 'condition',
+): Promise<void> {
+  const started = Date.now();
+  return new Promise((resolveWait, rejectWait) => {
+    const tick = () => {
+      if (predicate()) {
+        resolveWait();
+        return;
+      }
+      if (Date.now() - started > timeoutMs) {
+        rejectWait(new Error(`Timed out waiting for ${label} after ${timeoutMs}ms`));
+        return;
+      }
+      setTimeout(tick, 15);
+    };
+    tick();
+  });
+}
+
+describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + BidiGenerateContent fallback)', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  after(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (fn) await fn();
+    }
+  });
+
+  it('runs primary gemini-live-duplex-1 over /v1beta/interactions/live with silence keepalive, 1 FPS JPEG vision, async <50ms worker dispatch, transcripts, 24kHz audio, and barge-in', async () => {
+    const receivedWireMessages: Array<{ url: string; msg: Record<string, unknown> }> = [];
+    const peers: MockWsPeer[] = [];
+
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      peers.push(peer);
+      hooks.onJson((msg) => {
+        receivedWireMessages.push({ url: peer.url, msg });
+        if (msg.event_type === 'interaction.create') {
+          peer.sendJson(
+            {
+              interaction_id: 'v1_live_test_001',
+              event_type: 'interaction.created',
+            },
+            true,
+          );
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    let backgroundWorkerResolve!: () => void;
+    let backgroundWorkerRunning = false;
+    let dispatchedInstruction = '';
+    let stopCalled = false;
+    const toolTelemetries: GeminiLiveToolCallTelemetry[] = [];
+
+    const transport = new GeminiLiveDuplexTransport({
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeTestLiveDuplexKey_001',
+        baseUrl: mockServer.baseUrl,
+      }),
+      silenceThresholdMs: 70,
+      keepaliveCheckIntervalMs: 25,
+      minVideoIntervalMs: 100,
+      onToolCall: (t) => toolTelemetries.push(t),
+      workerBridge: {
+        dispatchOrSteer: async ({ sessionId, instruction }) => {
+          dispatchedInstruction = instruction;
+          const action = backgroundWorkerRunning ? 'steered' : 'dispatched';
+          backgroundWorkerRunning = true;
+          // Simulate long-running background container job WITHOUT blocking the return!
+          void new Promise<void>((r) => {
+            backgroundWorkerResolve = r;
+          }).then(() => {
+            backgroundWorkerRunning = false;
+          });
+          return {
+            accepted: true,
+            sessionId,
+            action,
+            status: 'running',
+          };
+        },
+        stopWorker: async (sessionId) => {
+          stopCalled = true;
+          backgroundWorkerRunning = false;
+          backgroundWorkerResolve?.();
+          return {
+            stopped: true,
+            sessionId,
+            status: 'cancelled',
+          };
+        },
+        getStageExtras: () => ({
+          openWindows: [{ appId: 'chromium', title: 'Hi0 Stage Dashboard', active: true }],
+          recentOutputs: [{ path: 'report.pdf', name: 'report.pdf' }],
+        }),
+      },
+    });
+    cleanups.push(() => transport.detach());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    transport.subscribe((ev) => events.push(ev));
+
+    const snapshot: ManagedLiveExecutionSnapshot = {
+      sessionId: 'msess_voice_01',
+      sessionTitle: 'Voice Duplex Session',
+      isRunning: false,
+      recentMessages: [],
+      activeTurn: null,
+    };
+
+    await transport.attach({ sessionId: 'msess_voice_01' }, () => ({
+      ...snapshot,
+      isRunning: backgroundWorkerRunning,
+    }));
+
+    assert.equal(transport.connected, true);
+    assert.equal(transport.protocolMode, 'interactions_live');
+    assert.equal(transport.modelId, GEMINI_LIVE_DUPLEX_DEFAULT_MODEL);
+    assert.equal(transport.currentInteractionId, 'v1_live_test_001');
+    assert.equal(events[0]?.type, 'audio.ready');
+
+    // Verify wire URL and `interaction.create` structure
+    const createWire = receivedWireMessages[0]!;
+    assert.match(createWire.url, /^\/v1beta\/interactions\/live\?key=/);
+    assert.equal(createWire.msg.event_type, 'interaction.create');
+    assert.equal(createWire.msg.model, 'gemini-live-duplex-1');
+    assert.equal(createWire.msg.store, false);
+    const wireTools = createWire.msg.tools as Array<{ type: string; name: string }>;
+    assert.ok(Array.isArray(wireTools));
+    assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'get_live_stage_status'));
+    assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'dispatch_or_steer_worker'));
+    assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'stop_active_worker'));
+
+    // 1. Send real 16kHz PCM audio input chunk
+    const sampleChunk = Buffer.alloc(640, 7);
+    transport.sendAudioFrame({
+      pcm16: sampleChunk,
+      sampleRateHz: 16_000,
+      channels: 1,
+      timestamp: Date.now(),
+    });
+
+    await waitForCondition(
+      () =>
+        receivedWireMessages.some(
+          (m) =>
+            m.msg.event_type === 'input.audio.append' &&
+            m.msg.data === sampleChunk.toString('base64'),
+        ),
+      1_500,
+      'client PCM audio append',
+    );
+
+    // 2. Stop sending audio and verify automatic 20ms zero-PCM silence keepalive fires
+    await waitForCondition(
+      () =>
+        receivedWireMessages.some(
+          (m) =>
+            m.msg.event_type === 'input.audio.append' &&
+            m.msg.data === GEMINI_LIVE_SILENCE_20MS_BASE64,
+        ),
+      1_500,
+      '20ms zero-PCM silence keepalive frame',
+    );
+    assert.equal(
+      Buffer.from(GEMINI_LIVE_SILENCE_20MS_BASE64, 'base64').length,
+      GEMINI_LIVE_SILENCE_20MS_BYTES,
+    );
+
+    // 3. Verify 1 FPS Stage Vision (`input.video.append` < 44 KiB accepted, > 44 KiB rejected)
+    const validJpegBase64 = Buffer.alloc(1_024, 0xff).toString('base64');
+    const oversizedJpegBase64 = Buffer.alloc(GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES + 512, 0xaa).toString(
+      'base64',
+    );
+    assert.equal(
+      transport.sendVideoFrame({ mimeType: 'image/jpeg', data: oversizedJpegBase64 }),
+      false,
+    );
+    assert.equal(
+      transport.sendVideoFrame({ mimeType: 'image/jpeg', data: validJpegBase64 }),
+      true,
+    );
+    // Immediate back-to-back frame within throttle interval is skipped unless forced
+    assert.equal(
+      transport.sendVideoFrame({ mimeType: 'image/jpeg', data: validJpegBase64 }),
+      false,
+    );
+
+    await waitForCondition(
+      () =>
+        receivedWireMessages.some(
+          (m) =>
+            m.msg.event_type === 'input.video.append' &&
+            m.msg.mime_type === 'image/jpeg' &&
+            m.msg.data === validJpegBase64,
+        ),
+      1_500,
+      'input.video.append 1 FPS frame',
+    );
+
+    // 4. Server streams user ASR + model rolling captions + 24kHz audio + async function_call
+    const activePeer = peers[0]!;
+    activePeer.sendJson({
+      event_type: 'output.transcript.start',
+      transcript_id: 'tr_u_1',
+      source: 'user',
+    });
+    activePeer.sendJson({
+      event_type: 'output.transcript.delta',
+      transcript_id: 'tr_u_1',
+      text: 'Build a revenue chart in Python',
+    });
+    activePeer.sendJson({
+      event_type: 'output.transcript.stop',
+      transcript_id: 'tr_u_1',
+    });
+
+    const dispatchSentAt = Date.now();
+    activePeer.sendJson({
+      event_type: 'function_call',
+      call_id: 'fc_dispatch_01',
+      name: 'dispatch_or_steer_worker',
+      arguments: {
+        instruction: 'Generate a Q4 revenue chart in /workspace/revenue.png using matplotlib.',
+      },
+    });
+
+    // Immediately stream 24kHz model speech audio while background worker is still running
+    const outPcm24k = Buffer.alloc(1_920, 3).toString('base64');
+    activePeer.sendJson({
+      event_type: 'output.audio.start',
+      stream_id: 'out_0',
+      mime_type: 'audio/pcm;rate=24000',
+    });
+    activePeer.sendJson({
+      event_type: 'output.audio.append',
+      stream_id: 'out_0',
+      data: outPcm24k,
+    });
+    activePeer.sendJson({
+      event_type: 'output.transcript.start',
+      transcript_id: 'tr_m_1',
+      source: 'model',
+    });
+    activePeer.sendJson({
+      event_type: 'output.transcript.delta',
+      transcript_id: 'tr_m_1',
+      text: 'On it — rendering your Q4 chart in the background.',
+    });
+
+    await waitForCondition(
+      () =>
+        receivedWireMessages.some(
+          (m) =>
+            m.msg.event_type === 'function_result' && m.msg.call_id === 'fc_dispatch_01',
+        ),
+      1_500,
+      'async dispatch_or_steer_worker function_result',
+    );
+    const dispatchRoundTripMs = Date.now() - dispatchSentAt;
+    assert.equal(dispatchedInstruction.includes('revenue.png'), true);
+    assert.equal(backgroundWorkerRunning, true);
+    const completedDispatchTelemetry = toolTelemetries.find(
+      (t) => t.callId === 'fc_dispatch_01' && t.status === 'completed',
+    );
+    assert.ok(completedDispatchTelemetry);
+    assert.ok(
+      (completedDispatchTelemetry.durationMs ?? dispatchRoundTripMs) < 50,
+      `Expected async worker dispatch handler < 50ms, got ${completedDispatchTelemetry.durationMs}ms`,
+    );
+
+    const fnResultMsg = receivedWireMessages.find(
+      (m) => m.msg.event_type === 'function_result' && m.msg.call_id === 'fc_dispatch_01',
+    )!.msg;
+    const parsedFnResult = JSON.parse(String(fnResultMsg.result)) as Record<string, unknown>;
+    assert.equal(parsedFnResult.accepted, true);
+    assert.equal(parsedFnResult.action, 'dispatched');
+    assert.equal(parsedFnResult.status, 'running');
+
+    // Push worker milestone & query `get_live_stage_status`
+    transport.pushWorkerMilestone({
+      kind: 'turn.completed',
+      sessionId: 'msess_voice_01',
+      summary: 'Saved /workspace/revenue.png',
+      timestamp: Date.now(),
+    });
+
+    activePeer.sendJson({
+      event_type: 'function_call',
+      call_id: 'fc_status_01',
+      name: 'get_live_stage_status',
+      arguments: {},
+    });
+
+    await waitForCondition(
+      () =>
+        receivedWireMessages.some(
+          (m) => m.msg.event_type === 'function_result' && m.msg.call_id === 'fc_status_01',
+        ),
+      1_500,
+      'get_live_stage_status function_result',
+    );
+    const statusResultMsg = receivedWireMessages.find(
+      (m) => m.msg.event_type === 'function_result' && m.msg.call_id === 'fc_status_01',
+    )!.msg;
+    const parsedStatusResult = JSON.parse(String(statusResultMsg.result)) as {
+      workerRunning: boolean;
+      openWindows: Array<{ title: string }>;
+      recentMilestones: Array<{ summary: string }>;
+    };
+    assert.equal(parsedStatusResult.workerRunning, true);
+    assert.equal(parsedStatusResult.openWindows[0]?.title, 'Hi0 Stage Dashboard');
+    assert.equal(parsedStatusResult.recentMilestones[0]?.summary, 'Saved /workspace/revenue.png');
+
+    // 5. Verify `stop_active_worker` tool call
+    activePeer.sendJson({
+      event_type: 'function_call',
+      call_id: 'fc_stop_01',
+      name: 'stop_active_worker',
+      arguments: {},
+    });
+    await waitForCondition(
+      () =>
+        receivedWireMessages.some(
+          (m) => m.msg.event_type === 'function_result' && m.msg.call_id === 'fc_stop_01',
+        ),
+      1_500,
+      'stop_active_worker function_result',
+    );
+    assert.equal(stopCalled, true);
+
+    // 6. Verify `output.interrupted` instant barge-in event
+    activePeer.sendJson({
+      event_type: 'output.interrupted',
+    });
+
+    await waitForCondition(
+      () => events.some((e) => e.type === 'audio.barge_in'),
+      1_500,
+      'audio.barge_in event',
+    );
+
+    assert.ok(
+      events.some(
+        (e) =>
+          e.type === 'audio.output' &&
+          e.frame.sampleRateHz === 24_000 &&
+          e.frame.pcm16 === outPcm24k,
+      ),
+    );
+    assert.ok(
+      events.some(
+        (e) =>
+          e.type === 'audio.transcript.input' &&
+          e.text.includes('Build a revenue chart') &&
+          e.final === true,
+      ),
+    );
+    assert.ok(
+      events.some(
+        (e) =>
+          e.type === 'audio.transcript.output' && e.delta.includes('rendering your Q4 chart'),
+      ),
+    );
+
+    // 7. Verify `interaction.requires_reconnection` seamless reconnect
+    activePeer.sendJson({
+      event_type: 'interaction.requires_reconnection',
+    });
+    await waitForCondition(() => peers.length >= 2, 1_500, 'seamless reconnection');
+    assert.equal(transport.connected, true);
+
+    await transport.detach();
+    assert.equal(transport.connected, false);
+  });
+
+  it('falls back automatically to BidiGenerateContent (models/gemini-4-live) when gemini-live-duplex-1 is unavailable and scrubs API keys on failure', async () => {
+    const setupMessages: Array<{ url: string; msg: Record<string, unknown> }> = [];
+    let activeBidiPeer: MockWsPeer | null = null;
+
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      hooks.onJson((msg) => {
+        setupMessages.push({ url: peer.url, msg });
+        if (peer.url.includes('/interactions/live')) {
+          peer.sendJson({
+            event_type: 'error',
+            error: { message: 'Model gemini-live-duplex-1 not enabled for this key' },
+          });
+          peer.close(1007, 'Unsupported model');
+          return;
+        }
+        if ('setup' in msg) {
+          activeBidiPeer = peer;
+          peer.sendJson({ setupComplete: {} });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    const transport = new GeminiLiveDuplexTransport({
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSySecretKeyNeverLeak_999',
+        baseUrl: mockServer.baseUrl,
+      }),
+      workerBridge: {
+        dispatchOrSteer: async ({ sessionId }) => ({
+          accepted: true,
+          sessionId,
+          action: 'dispatched',
+          status: 'running',
+        }),
+        stopWorker: async (sessionId) => ({
+          stopped: true,
+          sessionId,
+          status: 'cancelled',
+        }),
+      },
+    });
+    cleanups.push(() => transport.detach());
+    transport.subscribe((e) => events.push(e));
+
+    await transport.attach({ sessionId: 'msess_bidi_01', voiceName: 'Aoede' }, () => ({
+      sessionId: 'msess_bidi_01',
+      isRunning: false,
+      recentMessages: [],
+    }));
+
+    assert.equal(transport.connected, true);
+    assert.equal(transport.protocolMode, 'bidi');
+    assert.equal(transport.modelId, GEMINI_BIDI_FALLBACK_MODELS[0]);
+
+    // Verify `realtimeInput` audio + `serverContent` + `toolCall` -> `toolResponse` on Bidi fallback
+    transport.sendAudioFrame({
+      pcm16: Buffer.alloc(640, 2),
+      sampleRateHz: 16_000,
+      channels: 1,
+      timestamp: Date.now(),
+    });
+    await waitForCondition(
+      () => setupMessages.some((m) => 'realtimeInput' in m.msg),
+      1_500,
+      'bidi realtimeInput',
+    );
+
+    assert.ok(activeBidiPeer);
+    (activeBidiPeer as MockWsPeer).sendJson({
+      toolCall: {
+        functionCalls: [
+          {
+            id: 'bidi_call_1',
+            name: 'get_live_stage_status',
+            args: {},
+          },
+        ],
+      },
+    });
+
+    await waitForCondition(
+      () => setupMessages.some((m) => 'toolResponse' in m.msg),
+      1_500,
+      'bidi toolResponse',
+    );
+
+    (activeBidiPeer as MockWsPeer).sendJson({
+      serverContent: {
+        inputTranscription: { text: 'Hello there', finished: true },
+        outputTranscription: { text: 'Hi from Gemini 4 Live!', finished: false },
+        modelTurn: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: 'audio/pcm;rate=24000',
+                data: Buffer.alloc(960, 5).toString('base64'),
+              },
+            },
+          ],
+        },
+        turnComplete: true,
+      },
+    });
+
+    await waitForCondition(
+      () => events.some((e) => e.type === 'audio.output'),
+      1_500,
+      'bidi audio.output',
+    );
+    assert.ok(
+      events.some((e) => e.type === 'audio.transcript.output' && e.delta.includes('Gemini 4 Live')),
+    );
+    await transport.detach();
+
+    // Also verify zero raw API key leakage when both primary & fallback reject
+    const secretKey = 'AIzaSyTopSecretMustBeScrubbed123456';
+    const rejectServer = await startMockWsServer((peer) => {
+      peer.close(1008, `Rejected key ${secretKey}`);
+    });
+    cleanups.push(() => rejectServer.close());
+
+    const failEvents: ManagedDuplexAudioEvent[] = [];
+    const failingTransport = new GeminiLiveDuplexTransport({
+      resolveCredentials: () => ({
+        apiKey: secretKey,
+        baseUrl: rejectServer.baseUrl,
+      }),
+    });
+    failingTransport.subscribe((e) => failEvents.push(e));
+
+    await assert.rejects(
+      () =>
+        failingTransport.attach({ sessionId: 'msess_fail' }, () => ({
+          sessionId: 'msess_fail',
+          isRunning: false,
+          recentMessages: [],
+        })),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.equal(msg.includes(secretKey), false, 'Error must never expose raw API key');
+        return true;
+      },
+    );
+    for (const ev of failEvents) {
+      assert.equal(JSON.stringify(ev).includes(secretKey), false);
+    }
+  });
+
+  it(
+    'performs a non-destructive live handshake against Google AI Studio when GEMINI_API_KEY is set',
+    { skip: !process.env.GEMINI_API_KEY?.trim() },
+    async () => {
+      const apiKey = process.env.GEMINI_API_KEY!.trim();
+      const transport = new GeminiLiveDuplexTransport({
+        resolveCredentials: () => ({ apiKey }),
+      });
+      cleanups.push(() => transport.detach());
+
+      await transport.attach({ sessionId: 'msess_live_ping' }, () => ({
+        sessionId: 'msess_live_ping',
+        isRunning: false,
+        recentMessages: [],
+      }));
+      assert.equal(transport.connected, true);
+      await transport.detach();
+      assert.equal(transport.connected, false);
+    },
+  );
+});

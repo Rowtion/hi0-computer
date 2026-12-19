@@ -310,5 +310,14 @@
   "managed.duplex.sidecarBadge": "旁路秒回",
   "drawer.needsYou.title": "需要你确认",
   "drawer.needsYou.collapseAria": "暂时收起待办托盘",
-  "drawer.needsYou.approve": "批准执行"
+  "drawer.needsYou.approve": "批准执行",
+  "managed.voice.startAria": "开启全双工实时语音",
+  "managed.voice.stopAria": "结束全双工实时语音",
+  "managed.voice.connecting": "正在连接实时语音…",
+  "managed.voice.listening": "正在聆听…",
+  "managed.voice.speaking": "正在说话…",
+  "managed.voice.youBadge": "你",
+  "managed.voice.agentBadge": "Hi0",
+  "managed.voice.workerBadge": "现场",
+  "managed.voice.configureKey": "配置 Gemini 密钥"
 }

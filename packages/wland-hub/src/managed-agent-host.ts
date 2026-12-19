@@ -16,6 +16,7 @@ import {
   inferModelCapabilities,
   isCustomProfileId,
   isLoopbackUrl,
+  isNativeGoogleGeminiUrl,
   isValidManagedProviderId as isValidManagedProviderIdCore,
   MANAGED_PROVIDER_PRESETS,
   MAX_IMAGE_FILE_BYTES,
@@ -26,6 +27,7 @@ import {
   type FxAgentHostTool,
   type FxToolContext,
   type FxToolResult,
+  type ManagedLiveExecutionSnapshot,
   type ManagedLiveToolActivitySnapshot,
   type ManagedStageFrame,
   type SandboxExecutionBackend,
@@ -308,6 +310,15 @@ export interface ManagedAgentBackend {
   listEventsAfter(afterSeq: number, sessionId?: string): ManagedSessionEvent[];
   subscribeEvents(listener: (event: ManagedSessionEvent) => void): () => void;
   notifyWaitingHuman?(sessionId: string, waiting: boolean): void;
+  resolveLiveVoiceCredentials?(sessionId?: string): {
+    apiKey: string;
+    baseUrl?: string;
+    model?: string;
+  } | null;
+  getLiveExecutionSnapshot?(
+    sessionId: string,
+    options?: { includeStageFrame?: boolean },
+  ): Promise<ManagedLiveExecutionSnapshot>;
   close(): Promise<void> | void;
 }
 
@@ -520,6 +531,15 @@ export interface ManagedAgentHost {
   getDesktopCustomization(): DesktopCustomizationState;
   updateDesktopCustomization(patch: DesktopCustomizationPatch): DesktopCustomizationState;
   subscribeDesktopCustomization(listener: (state: DesktopCustomizationState) => void): () => void;
+  resolveLiveVoiceCredentials(sessionId?: string): {
+    apiKey: string;
+    baseUrl?: string;
+    model?: string;
+  } | null;
+  getLiveExecutionSnapshot(
+    sessionId: string,
+    options?: { includeStageFrame?: boolean },
+  ): Promise<ManagedLiveExecutionSnapshot>;
   close(): Promise<void>;
 }
 
@@ -2086,6 +2106,47 @@ function createDefaultInMemoryBackend(
         });
       }
     },
+    resolveLiveVoiceCredentials() {
+      const geminiEntry = providerStore.get('gemini');
+      if (geminiEntry?.apiKey?.trim()) {
+        return {
+          apiKey: geminiEntry.apiKey.trim(),
+          baseUrl: geminiEntry.baseUrl,
+        };
+      }
+      for (const [, entry] of providerStore.entries()) {
+        if (entry.baseUrl && isNativeGoogleGeminiUrl(entry.baseUrl) && entry.apiKey?.trim()) {
+          return {
+            apiKey: entry.apiKey.trim(),
+            baseUrl: entry.baseUrl,
+          };
+        }
+      }
+      const envKey =
+        process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || '';
+      if (envKey) {
+        return { apiKey: envKey };
+      }
+      return null;
+    },
+    async getLiveExecutionSnapshot(sessionId, snapOpts) {
+      const rec = sessions.get(sessionId);
+      const isRunning = activeTurns.has(sessionId);
+      const stageFrame =
+        snapOpts?.includeStageFrame !== false
+          ? ((await hooks?.captureStageFrame?.(sessionId)) ??
+              (await factoryCtx.captureStageFrame?.(sessionId)) ??
+              null)
+          : null;
+      return {
+        sessionId,
+        ...(rec?.title ? { sessionTitle: rec.title } : {}),
+        isRunning,
+        recentMessages: rec ? rec.messages.slice(-6) : [],
+        activeTurn: null,
+        stageFrame,
+      };
+    },
     async close() {
       for (const [, handle] of activeTurns.entries()) {
         handle.followups.length = 0;
@@ -3028,6 +3089,30 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     },
     subscribeDesktopCustomization(listener) {
       return desktopStore.subscribe(listener);
+    },
+    resolveLiveVoiceCredentials(sessionId) {
+      if (backend.resolveLiveVoiceCredentials) {
+        return backend.resolveLiveVoiceCredentials(sessionId);
+      }
+      const envKey =
+        process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || '';
+      return envKey ? { apiKey: envKey } : null;
+    },
+    async getLiveExecutionSnapshot(sessionId, snapOpts) {
+      if (backend.getLiveExecutionSnapshot) {
+        return await backend.getLiveExecutionSnapshot(sessionId, snapOpts);
+      }
+      const sess = backend.getSession(sessionId);
+      const stageFrame =
+        snapOpts?.includeStageFrame !== false ? await captureStageFrame(sessionId) : null;
+      return {
+        sessionId,
+        ...(sess?.title ? { sessionTitle: sess.title } : {}),
+        isRunning: sess?.status === 'running',
+        recentMessages: sess?.messages?.slice(-6) ?? [],
+        activeTurn: null,
+        stageFrame,
+      };
     },
     async close() {
       await backend.close();

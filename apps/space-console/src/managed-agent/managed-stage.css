@@ -2160,3 +2160,185 @@
   width: 100%;
   justify-content: flex-start;
 }
+
+/* ── Live Duplex Voice Toggle & Rolling Single-Line Matte Caption Strip ── */
+
+.hi0-spirit-voice-btn[data-active='true'] {
+  background: var(--hi0-accent);
+  color: var(--hi0-accent-on);
+  border-color: transparent;
+}
+
+.hi0-spirit-voice-btn[data-active='true']:hover {
+  background: var(--hi0-accent);
+  color: var(--hi0-accent-on);
+  opacity: 0.92;
+}
+
+.hi0-spirit-dock__overhead {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hi0-spirit-live-caption {
+  pointer-events: auto;
+  height: 32px;
+  padding: 0 6px 0 11px;
+  border-radius: 10px;
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-border-strong);
+  box-shadow: var(--hi0-shadow-float);
+  color: var(--hi0-ink-strong);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 510;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.hi0-spirit-live-caption--orb {
+  position: absolute;
+  border-radius: 999px;
+  width: max-content;
+  max-width: min(340px, calc(100vw - 104px));
+  z-index: 5;
+}
+
+.hi0-spirit-live-caption--orb[data-placement='top'] {
+  left: 50%;
+  bottom: calc(100% + 10px);
+  transform: translateX(-50%);
+}
+
+.hi0-spirit-live-caption--orb[data-placement='bottom'] {
+  left: 50%;
+  top: calc(100% + 10px);
+  transform: translateX(-50%);
+}
+
+.hi0-spirit-live-caption--orb[data-placement='right'] {
+  left: calc(100% + 10px);
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.hi0-spirit-live-caption--orb[data-placement='left'] {
+  right: calc(100% + 10px);
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.hi0-spirit-live-caption--capsule {
+  width: 100%;
+}
+
+.hi0-spirit-live-caption--panel {
+  height: 30px;
+  border-radius: 8px;
+  background: var(--hi0-sunken);
+  border-color: var(--hi0-border);
+  box-shadow: none;
+}
+
+.hi0-spirit-live-caption__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--hi0-accent);
+  flex-shrink: 0;
+  transition: transform 90ms linear;
+}
+
+.hi0-spirit-live-caption[data-status='speaking'] .hi0-spirit-live-caption__dot {
+  background: var(--hi0-success);
+}
+
+.hi0-spirit-live-caption[data-status='connecting'] .hi0-spirit-live-caption__dot {
+  background: var(--hi0-warning);
+}
+
+.hi0-spirit-live-caption[data-status='error'] .hi0-spirit-live-caption__dot {
+  background: var(--hi0-danger);
+}
+
+.hi0-spirit-live-caption__badge {
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--hi0-sunken);
+  border: 1px solid var(--hi0-border);
+  color: var(--hi0-ink-secondary);
+  font-size: 10.5px;
+  font-weight: 560;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.hi0-spirit-live-caption--panel .hi0-spirit-live-caption__badge {
+  background: var(--hi0-card);
+}
+
+.hi0-spirit-live-caption[data-speaker='user'] .hi0-spirit-live-caption__badge {
+  color: var(--hi0-accent-text);
+  background: var(--hi0-accent-soft);
+  border-color: transparent;
+}
+
+.hi0-spirit-live-caption[data-status='error'] .hi0-spirit-live-caption__badge {
+  color: var(--hi0-danger);
+}
+
+.hi0-spirit-live-caption__text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-spirit-live-caption[data-status='error'] .hi0-spirit-live-caption__text {
+  color: var(--hi0-danger);
+}
+
+.hi0-spirit-live-caption__mute {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--hi0-ink-secondary);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.hi0-spirit-live-caption__mute:hover {
+  background: var(--hi0-control-hover);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-spirit-live-caption__cta {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--hi0-border-strong);
+  background: var(--hi0-control);
+  color: var(--hi0-ink-strong);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.hi0-spirit-live-caption__cta:hover {
+  background: var(--hi0-control-hover);
+}

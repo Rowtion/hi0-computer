@@ -76,6 +76,10 @@ export interface ZeroSpiritOrbProps {
   state: ZeroOrbState;
   orbStyle?: AgentOrbStyle | null;
   hovered?: boolean;
+  /** Smoothed real-time vocal RMS energy in [0..1] (max of mic & model speech) during Live Duplex Voice. */
+  voiceLevel?: number;
+  /** Whether Live Duplex Voice mode is actively connected/listening. */
+  liveVoiceActive?: boolean;
   /** Milliseconds of inactivity in idle before gently tilting (~22°) and closing crescent eyes to nap. */
   sleepAfterMs?: number;
   /** Disable cursor proximity gaze & sleep timer for static settings preview swatches. */
@@ -113,6 +117,7 @@ uniform float uScan;
 uniform float uAct;
 uniform float uNeedsYou;
 uniform float uCompose;
+uniform float uVoice;
 uniform float uCustomTint;
 
 float hash(vec2 p) {
@@ -234,12 +239,13 @@ void main() {
   float earPeakMask = smoothstep(0.14, 0.36, pr.y) * smoothstep(0.15, 0.34, abs(pr.x)) * uSilhouette;
   float smokeMask = clamp(1.0 - earPeakMask, 0.0, 1.0);
   float lowerMask = smoothstep(0.20, -0.56, pr.y);
-  float mistScale = 0.30 + 0.95 * uMist;
+  float mistScale = 0.30 + 0.95 * uMist + 0.24 * uVoice;
 
   float breathX = (fbm(pr * 2.10 + vec2(t * 0.28, -t * 0.22)) - 0.5) * 0.048 * lowerMask * mistScale;
   float breathY = (fbm(pr * 2.00 + vec2(-t * 0.20, t * 0.30) + 3.7) - 0.5) * 0.042 * lowerMask * mistScale;
   float actBeat = 1.0 + sin(t * 4.2) * 0.014 * uAct;
-  float pulse = (1.0 + sin(t * (1.05 + energy * 1.05)) * (0.010 + 0.008 * energy)) * actBeat;
+  float vocalBeat = 1.0 + uVoice * 0.052 + sin(t * 9.2) * 0.014 * uVoice;
+  float pulse = (1.0 + sin(t * (1.05 + energy * 1.05)) * (0.010 + 0.008 * energy)) * actBeat * vocalBeat;
 
   vec2 q = pr - vec2(breathX, breathY) * smokeMask;
 
@@ -268,8 +274,10 @@ void main() {
 
   // On dark Abyss themes, allow a subtle whisper rim around the upper ear contour so the cat-ear silhouette separates cleanly from #05070A
   float haloMask = mix(smokeMask, max(smokeMask, 0.19), uDark);
-  float coolBand = exp(-pow((sdfCool - 0.004) / 0.056, 2.0)) * haloMask;
-  float warmBand = exp(-pow((sdfWarm + 0.010) / 0.064, 2.0)) * haloMask;
+  float coolSpread = 0.056 + 0.024 * uVoice;
+  float warmSpread = 0.064 + 0.026 * uVoice;
+  float coolBand = exp(-pow((sdfCool - 0.004) / coolSpread, 2.0)) * haloMask;
+  float warmBand = exp(-pow((sdfWarm + 0.010) / warmSpread, 2.0)) * haloMask;
 
   // Angular modulation so cyan-blue and violet-magenta dance organically around the smoky aura
   float angle = atan(q.y + 0.06, q.x);
@@ -279,7 +287,7 @@ void main() {
   vec3 coolCol = mix(cBlue, cCyan, smoothstep(0.25, 0.85, coolWave));
   vec3 warmCol = mix(cViolet, cMagenta, smoothstep(0.22, 0.82, warmWave));
 
-  float activeBoost = clamp(uPrism * 0.58 + uCompose * 0.32 + uAct * 0.46 + uScan * 0.38 + uAura * 0.45, 0.0, 0.85);
+  float activeBoost = clamp(uPrism * 0.58 + uCompose * 0.32 + uAct * 0.46 + uScan * 0.38 + uVoice * 0.56 + uAura * 0.45, 0.0, 0.92);
   // Subtle living prism dispersion at rest (0.48 in Cloud, 0.62 in Abyss for crisp dark separation)
   float baseDispersion = mix(0.48, 0.62, uDark) * (1.0 - uNeedsYou * 0.85) * (1.0 - uError * 0.85);
   float chromaStrength = clamp(baseDispersion + activeBoost, 0.0, 1.15);
@@ -315,12 +323,12 @@ void main() {
   bodyCol = mix(bodyCol, warmCol, clamp(warmAlpha * 0.68 * penumbraMask, 0.0, 0.68));
   bodyCol = mix(bodyCol, coolCol, clamp(coolAlpha * 0.64 * penumbraMask, 0.0, 0.66));
 
-  if (uPrism > 0.01 || uAct > 0.01) {
+  if (uPrism > 0.01 || uAct > 0.01 || uVoice > 0.02) {
     float swirl = fbm(q * 2.8 + vec2(t * 0.36, -t * 0.30));
     vec3 aurora = mix(cCyan, cViolet, smoothstep(0.2, 0.75, swirl));
     aurora = mix(aurora, cMagenta, smoothstep(0.45, 0.92, 1.0 - swirl));
     float actPulse = uAct > 0.01 ? (0.65 + 0.35 * sin(t * 4.2)) : 1.0;
-    float rimAurora = smoothstep(-0.14, 0.02, sdf) * smokeMask * max(uPrism, uAct * 0.85) * actPulse;
+    float rimAurora = smoothstep(-0.14, 0.02, sdf) * smokeMask * max(max(uPrism, uAct * 0.85), uVoice * 0.90) * actPulse;
     bodyCol = mix(bodyCol, aurora, clamp(rimAurora * mix(0.62, 0.42, isLight), 0.0, 0.64));
   }
 
@@ -515,6 +523,8 @@ export function ZeroSpiritOrb({
   state,
   orbStyle,
   hovered = false,
+  voiceLevel = 0,
+  liveVoiceActive = false,
   sleepAfterMs = DEFAULT_SLEEP_MS,
   interactive = true,
 }: ZeroSpiritOrbProps) {
@@ -532,12 +542,12 @@ export function ZeroSpiritOrb({
 
   const visualState: ZeroOrbVisualState =
     state === 'sleep'
-      ? hovered && interactive
+      ? (hovered || liveVoiceActive) && interactive
         ? 'idle'
         : 'sleep'
       : state !== 'idle'
         ? state
-        : idleSleeping && !hovered
+        : idleSleeping && !hovered && !liveVoiceActive
           ? 'sleep'
           : 'idle';
 
@@ -547,6 +557,10 @@ export function ZeroSpiritOrb({
   styleRef.current = style;
   const hoveredRef = useRef(hovered);
   hoveredRef.current = hovered;
+  const voiceLevelRef = useRef(voiceLevel);
+  voiceLevelRef.current = Number.isFinite(voiceLevel) ? Math.max(0, Math.min(1, voiceLevel)) : 0;
+  const liveVoiceActiveRef = useRef(liveVoiceActive);
+  liveVoiceActiveRef.current = Boolean(liveVoiceActive);
 
   const errorShakeStartRef = useRef<number>(0);
   const prevStateForShakeRef = useRef<ZeroOrbVisualState>(visualState);
@@ -563,13 +577,13 @@ export function ZeroSpiritOrb({
       setIdleSleeping(false);
       return;
     }
-    if (state !== 'idle' || hovered) {
+    if (state !== 'idle' || hovered || liveVoiceActive) {
       setIdleSleeping(false);
       return;
     }
     const timer = window.setTimeout(() => setIdleSleeping(true), sleepAfterMs);
     return () => window.clearTimeout(timer);
-  }, [state, hovered, sleepAfterMs, interactive]);
+  }, [state, hovered, liveVoiceActive, sleepAfterMs, interactive]);
 
   useEffect(() => {
     if (!interactive) return;
@@ -674,6 +688,7 @@ export function ZeroSpiritOrb({
       act: gl.getUniformLocation(sceneProg, 'uAct'),
       needsYou: gl.getUniformLocation(sceneProg, 'uNeedsYou'),
       compose: gl.getUniformLocation(sceneProg, 'uCompose'),
+      voice: gl.getUniformLocation(sceneProg, 'uVoice'),
       customTint: gl.getUniformLocation(sceneProg, 'uCustomTint'),
     };
     const bU = {
@@ -722,6 +737,7 @@ export function ZeroSpiritOrb({
     let actMix = 0;
     let needsYouMix = 0;
     let composeMix = 0;
+    let voiceMix = 0;
     let silhouetteMix = styleRef.current.silhouette === 'sphere' ? 0 : 1;
 
     const initBody = hexToRgb01(styleRef.current.bodyColor);
@@ -853,7 +869,15 @@ export function ZeroSpiritOrb({
         roll += rollV * dt;
       }
 
-      const targetEnergy =
+      const voiceActive = liveVoiceActiveRef.current;
+      const rawVoiceLevel = voiceLevelRef.current;
+      const targetVoice = voiceActive ? Math.max(0.14, rawVoiceLevel) : rawVoiceLevel;
+      const voiceRate = snapImmediate
+        ? 1
+        : Math.min(1, dt * (targetVoice > voiceMix ? 18.0 : 8.5));
+      voiceMix += (targetVoice - voiceMix) * voiceRate;
+
+      const baseTargetEnergy =
         curState === 'acting' || curState === 'scanning'
           ? 0.94
           : curState === 'thinking'
@@ -867,8 +891,11 @@ export function ZeroSpiritOrb({
                   : isSleeping
                     ? 0.10
                     : 0.24;
+      const targetEnergy = voiceActive
+        ? Math.max(baseTargetEnergy, 0.54 + voiceMix * 0.44)
+        : Math.max(baseTargetEnergy, voiceMix * 0.85);
 
-      const targetPrism =
+      const baseTargetPrism =
         curState === 'thinking'
           ? 0.95
           : curState === 'acting'
@@ -880,6 +907,9 @@ export function ZeroSpiritOrb({
                 : isHovered && curState === 'idle'
                   ? 0.42
                   : 0.0;
+      const targetPrism = voiceActive
+        ? Math.max(baseTargetPrism, 0.34 + voiceMix * 0.62)
+        : Math.max(baseTargetPrism, voiceMix * 0.75);
       const targetScan = curState === 'scanning' ? 1.0 : 0.0;
       const targetAct = curState === 'acting' ? 1.0 : 0.0;
       const targetNeedsYou = curState === 'needs_you' ? 1.0 : 0.0;
@@ -941,6 +971,7 @@ export function ZeroSpiritOrb({
       gl.uniform1f(sU.act, actMix);
       gl.uniform1f(sU.needsYou, needsYouMix);
       gl.uniform1f(sU.compose, composeMix);
+      gl.uniform1f(sU.voice, voiceMix);
       gl.uniform1f(sU.customTint, customTint);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
 
@@ -981,13 +1012,14 @@ export function ZeroSpiritOrb({
       const rScaleX = Math.max(0.45, Math.sqrt(Math.max(0, rp.z)));
 
       const pupilBoost =
-        curState === 'composing'
+        (curState === 'composing'
           ? 1.15
           : curState === 'needs_you'
             ? 1.08
             : isHovered
               ? 1.07
-              : 1.0;
+              : 1.0) *
+        (1.0 + voiceMix * 0.08);
       const baseR = 4.05 * pupilBoost;
 
       const eyeMode = isSleeping ? 'sleep' : curStyle.eyeStyle;
@@ -1135,6 +1167,8 @@ export function ZeroSpiritOrb({
   }, [
     visualState,
     hovered,
+    voiceLevel,
+    liveVoiceActive,
     style.silhouette,
     style.bodyColor,
     style.accentColor,
@@ -1158,6 +1192,7 @@ export function ZeroSpiritOrb({
       data-silhouette={style.silhouette}
       data-tone={isLightOrb ? 'light' : 'dark'}
       data-hovered={hovered}
+      data-live-voice={liveVoiceActive ? 'true' : undefined}
       data-webgl={webglReady}
       aria-hidden="true"
     >
