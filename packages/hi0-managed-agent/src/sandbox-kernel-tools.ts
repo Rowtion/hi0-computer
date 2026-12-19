@@ -1393,7 +1393,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
   }> = {
     name: 'read_file',
     description:
-      'Read numbered lines from a UTF-8 file or inspect an image (PNG/JPEG/GIF/WebP <= 3.75 MiB) inside the Hi0 /workspace sandbox (or linked /projects/<name>). 1-based start_line, default 250 lines, max 1000 lines, 128 KiB byte cap.',
+      'Read a UTF-8 text file as numbered lines, or view an image file (PNG/JPEG/GIF/WebP <= 3.75 MiB) inside the Hi0 /workspace sandbox (or linked /projects/<name>). For part of a large file, pass 1-based start_line and line_count (default 250, max 1000, 128 KiB cap).',
     idempotent: true,
     writes: false,
     inputSchema: {
@@ -1558,7 +1558,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
   }> = {
     name: 'glob_files',
     description:
-      'Find files by glob pattern inside the Hi0 /workspace sandbox (or linked /projects/<name>). Skips .git and node_modules by default unless named in pattern; caps listed matches at 200 with total count hint.',
+      'Find files whose paths match a glob pattern inside the Hi0 /workspace sandbox (or linked /projects/<name>). mode="count" returns only the number of matches; skips .git and node_modules by default unless named in pattern (max 200 listed paths).',
     idempotent: true,
     writes: false,
     inputSchema: {
@@ -1665,7 +1665,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
   }> = {
     name: 'grep_files',
     description:
-      'Literal plain-text search across files inside the Hi0 /workspace sandbox (or linked /projects/<name>). Supports include glob, case_insensitive, mode ("matches" | "files_with_matches" | "count"), head_limit, offset, and context_lines.',
+      'Search file contents for literal plain text (not a regex) inside the Hi0 /workspace sandbox (or linked /projects/<name>). Supports include glob, case_insensitive, mode ("matches" | "files_with_matches" | "count"), head_limit, offset, and context_lines.',
     idempotent: true,
     writes: false,
     inputSchema: {
@@ -1890,7 +1890,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
   }> = {
     name: 'edit_file',
     description:
-      'Perform an exact atomic string replacement (`old_string` -> `new_string`) inside a UTF-8 file in the Hi0 /workspace sandbox (or writable linked /projects/<name>). Fails safely with recovery guidance on 0 matches or ambiguous multiple matches.',
+      'Replace old_string with new_string in an existing UTF-8 file inside /workspace (or writable /projects/<name>). old_string must match the file exactly, including whitespace, and appear uniquely unless replace_all is true. One reply has a limited number of output tokens: make at most a few edits in each reply, and split a large change across several replies.',
     idempotent: false,
     writes: true,
     inputSchema: {
@@ -2013,7 +2013,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
   }> = {
     name: 'write_file',
     description:
-      'Create parent directories as needed and atomically write UTF-8 content to a file inside the Hi0 /workspace sandbox (or writable linked /projects/<name>).',
+      'Create a file, or overwrite one, with the complete UTF-8 content given inside /workspace (or writable /projects/<name>). One reply has a limited number of output tokens: write a large file in parts, the first with write_file and the rest with edit_file in later replies.',
     idempotent: false,
     writes: true,
     inputSchema: {
@@ -2063,7 +2063,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
   }> = {
     name: 'shell',
     description:
-      'Execute a shell command strictly inside the isolated Hi0 Linux container VM (/workspace or linked /projects/<name>). Honors AbortSignal cancellation and enforces a 48 KiB head+tail output budget. Never executes on the host OS.',
+      'Run a shell command strictly inside the isolated Hi0 Linux container VM (/workspace or linked /projects/<name>; never on the host OS). Each call starts a new shell, so cd and export do not carry over. Honors cancellation and enforces a 48 KiB head+tail output cap. To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat.',
     idempotent: false,
     writes: true,
     inputSchema: {

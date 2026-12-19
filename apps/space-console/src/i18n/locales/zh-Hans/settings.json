@@ -202,7 +202,7 @@
   "settings.agent.capThinking": "思考",
   "settings.agent.capVision": "视觉",
   "settings.agent.effortLabel": "思考强度",
-  "settings.agent.effort.auto_fast": "自适应快速",
+  "settings.agent.effort.auto_fast": "自动（动态思考）",
   "settings.agent.effort.medium": "均衡",
   "settings.agent.effort.high": "深度",
   "settings.agent.oauthAccountLabel": "订阅账号",

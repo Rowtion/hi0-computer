@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import type {
   ErrorCode,
@@ -837,6 +838,47 @@ export function createMcpActionRunner(deps: {
             deps.activeCodeModeAborts.add(abortCtrl);
             try {
               const wsRootLive = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
+              const UI_MUTATING_RPC_METHODS = new Set<string>(['ui_act', 'ui_pointer', 'ui_type']);
+              let uiInputActionCount = 0;
+              let preFirstUiHash: string | null = null;
+              let preFirstUiCaptured = false;
+              let midLoopUiHash: string | null = null;
+              let midLoopUiCaptured = false;
+
+              const captureDesktopFrameSample = async (): Promise<{
+                hash: string;
+                dataBase64: string;
+                mimeType: string;
+                width?: number;
+                height?: number;
+              } | null> => {
+                const shotRes = await mcpRuntime
+                  .executeTool(
+                    'ui_screenshot',
+                    { target: 'desktop' },
+                    {
+                      userId: osUser.id,
+                      sessionId: meta?.sessionId,
+                    },
+                  )
+                  .catch(() => null);
+                const shotData =
+                  shotRes?.ok && shotRes.data && typeof shotRes.data === 'object'
+                    ? (shotRes.data as Record<string, unknown>)
+                    : null;
+                if (!shotData || typeof shotData.dataBase64 !== 'string' || !shotData.dataBase64) {
+                  return null;
+                }
+                const hash = createHash('sha256').update(shotData.dataBase64).digest('hex');
+                return {
+                  hash,
+                  dataBase64: shotData.dataBase64,
+                  mimeType: typeof shotData.mimeType === 'string' ? shotData.mimeType : 'image/png',
+                  ...(typeof shotData.width === 'number' ? { width: shotData.width } : {}),
+                  ...(typeof shotData.height === 'number' ? { height: shotData.height } : {}),
+                };
+              };
+
               const execRes = await dispatcher.execute({
                 language,
                 code,
@@ -1138,6 +1180,19 @@ export function createMcpActionRunner(deps: {
                     };
                   }
 
+                  if (UI_MUTATING_RPC_METHODS.has(rpcReq.method)) {
+                    if (!preFirstUiCaptured) {
+                      preFirstUiCaptured = true;
+                      const sample = await captureDesktopFrameSample();
+                      preFirstUiHash = sample?.hash ?? null;
+                    } else if (uiInputActionCount === 4 && !midLoopUiCaptured) {
+                      midLoopUiCaptured = true;
+                      const sample = await captureDesktopFrameSample();
+                      midLoopUiHash = sample?.hash ?? null;
+                    }
+                    uiInputActionCount += 1;
+                  }
+
                   const subRes = await runMcpTool(
                     rpcReq.method as McpToolName,
                     rpcReq.params && typeof rpcReq.params === 'object' ? rpcReq.params : {},
@@ -1171,29 +1226,56 @@ export function createMcpActionRunner(deps: {
               });
 
               let screenshotPayload: Record<string, unknown> = {};
-              if (execRes.ok && effectiveInput.includeScreenshot === true) {
-                const shotRes = await mcpRuntime
-                  .executeTool('ui_screenshot', { target: 'desktop' }, {
-                    userId: osUser.id,
-                    sessionId: meta?.sessionId,
-                  })
-                  .catch(() => null);
-                const shotData =
-                  shotRes?.ok && shotRes.data && typeof shotRes.data === 'object'
-                    ? (shotRes.data as Record<string, unknown>)
-                    : null;
-                if (shotData && typeof shotData.dataBase64 === 'string') {
-                  screenshotPayload = {
-                    screenshotBase64: shotData.dataBase64,
-                    screenshotMimeType:
-                      typeof shotData.mimeType === 'string' ? shotData.mimeType : 'image/png',
-                    ...(typeof shotData.width === 'number'
-                      ? { screenshotWidth: shotData.width }
-                      : {}),
-                    ...(typeof shotData.height === 'number'
-                      ? { screenshotHeight: shotData.height }
-                      : {}),
-                  };
+              let uiVerificationPayload: Record<string, unknown> = {};
+              const shouldCapturePostFrame =
+                execRes.ok &&
+                (effectiveInput.includeScreenshot === true ||
+                  (uiInputActionCount >= 5 && (preFirstUiHash !== null || midLoopUiHash !== null)));
+
+              if (shouldCapturePostFrame) {
+                const postSample = await captureDesktopFrameSample();
+                if (postSample) {
+                  let unchangedCount = 0;
+                  if (uiInputActionCount >= 1 && preFirstUiHash && postSample.hash === preFirstUiHash) {
+                    unchangedCount = uiInputActionCount;
+                  } else if (
+                    uiInputActionCount >= 8 &&
+                    midLoopUiHash &&
+                    postSample.hash === midLoopUiHash
+                  ) {
+                    unchangedCount = uiInputActionCount - 4;
+                  }
+
+                  if (unchangedCount > 0) {
+                    uiVerificationPayload = {
+                      uiActionCount: uiInputActionCount,
+                      uiChanged: false,
+                      unchangedUiActions: unchangedCount,
+                      warning:
+                        unchangedCount === uiInputActionCount
+                          ? `UI_UNCHANGED_AFTER_ACTIONS: Desktop pixels did not change at all after ${uiInputActionCount} UI input action(s). Inputs were ignored or blocked by a modal, unfocused element, or terminal screen state. Inspect the screenshot/DOM directly and do NOT assume your actions succeeded or extrapolate from loop counters.`
+                          : `UI_UNCHANGED_AFTER_ACTIONS: Desktop pixels stopped changing for the last ${unchangedCount} of ${uiInputActionCount} UI input actions (likely blocked by a confirmation modal, game-over overlay, or lost focus). Inspect the attached screenshot and report strictly what is visible on screen.`,
+                    };
+                  } else if (uiInputActionCount > 0 && preFirstUiHash) {
+                    uiVerificationPayload = {
+                      uiActionCount: uiInputActionCount,
+                      uiChanged: true,
+                    };
+                  }
+
+                  // Attach screenshot when requested OR automatically when a multi-step UI loop got stuck!
+                  if (effectiveInput.includeScreenshot === true || unchangedCount > 0) {
+                    screenshotPayload = {
+                      screenshotBase64: postSample.dataBase64,
+                      screenshotMimeType: postSample.mimeType,
+                      ...(postSample.width !== undefined
+                        ? { screenshotWidth: postSample.width }
+                        : {}),
+                      ...(postSample.height !== undefined
+                        ? { screenshotHeight: postSample.height }
+                        : {}),
+                    };
+                  }
                 }
               }
 
@@ -1234,6 +1316,7 @@ export function createMcpActionRunner(deps: {
                   elapsedMs: execRes.elapsedMs,
                   rpcCount: execRes.rpcCount,
                   deliveredOutputs: execRes.deliveredOutputs,
+                  ...uiVerificationPayload,
                   ...(liveWindowsText ? { windowsText: liveWindowsText } : {}),
                   ...screenshotPayload,
                 },

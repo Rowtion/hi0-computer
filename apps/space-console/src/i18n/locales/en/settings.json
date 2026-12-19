@@ -202,7 +202,7 @@
   "settings.agent.capThinking": "Thinking",
   "settings.agent.capVision": "Vision",
   "settings.agent.effortLabel": "Reasoning Effort",
-  "settings.agent.effort.auto_fast": "Auto Fast",
+  "settings.agent.effort.auto_fast": "Auto (Dynamic)",
   "settings.agent.effort.medium": "Medium",
   "settings.agent.effort.high": "High",
   "settings.agent.oauthAccountLabel": "Subscription Account",

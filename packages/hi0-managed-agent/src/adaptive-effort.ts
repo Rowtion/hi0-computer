@@ -44,11 +44,13 @@ export function isUnsupportedModelCapabilityCode(code: unknown): code is
 }
 
 /**
- * Adaptive Effort Policy eliminating slow idle thinking ("雷霆大思考") on interactive turns:
- * - `auto_fast` (foreground stage default): starts at `effort: 'low'` (`'medium'` for explicitly
- *   complex build/debug prompts) with `fast: true` when supported.
+ * Adaptive Effort Policy aligned with `fx` CLI's native `"default"` dynamic reasoning:
+ * - `auto_fast` (foreground default): uses `effort: 'default'` so frontier models dynamically
+ *   allocate reasoning tokens per step (instead of throttling visual inspection down to `'low'`),
+ *   stepping up explicitly to `'medium'` on heavy architecture/debug prompts. Does not blindly
+ *   force `fast: true` on providers that lack a fast lane.
  * - Escalates to `effort: 'high'` for the next retry turn if 2 consecutive tool errors occur,
- *   then relaxes back once tools succeed.
+ *   then relaxes back to `'default'` once tools succeed.
  * - Background / unwatched runs use `effort: 'high'`.
  * - Caches per-model `LIBFX_MODEL_UNSUPPORTED_FAST` / `LIBFX_MODEL_UNSUPPORTED_EFFORT` boundaries
  *   and produces stripped fallback `FxModelOptions` for transparent zero-drop retries.
@@ -88,31 +90,22 @@ export class AdaptiveEffortPolicy {
     const sessionState = this.getOrCreateSessionState(input.sessionId);
 
     let desiredEffort: FxEffort;
-    let desiredFast = false;
 
     if (input.effortMode === 'low' || input.effortMode === 'medium' || input.effortMode === 'high') {
       desiredEffort = input.effortMode;
-      desiredFast = false;
     } else if (input.background) {
       desiredEffort = 'high';
-      desiredFast = false;
     } else if (sessionState.escalated || sessionState.consecutiveToolErrors >= 2) {
       desiredEffort = 'high';
-      desiredFast = false;
     } else if (isComplexEngineeringPrompt(input.promptText)) {
       desiredEffort = 'medium';
-      desiredFast = true;
     } else {
-      desiredEffort = 'low';
-      desiredFast = true;
+      desiredEffort = 'default';
     }
 
     const result: FxModelOptions = { id: modelId };
-    if (!this.unsupportedEffort.has(capKey)) {
+    if (desiredEffort === 'default' || !this.unsupportedEffort.has(capKey)) {
       result.effort = desiredEffort;
-    }
-    if (desiredFast && !this.unsupportedFast.has(capKey)) {
-      result.fast = true;
     }
     return result;
   }

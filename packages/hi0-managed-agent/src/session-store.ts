@@ -68,9 +68,9 @@ export const BUILTIN_DEFAULT_OPERATOR_BLUEPRINT: Omit<
   id: DEFAULT_AGENT_BLUEPRINT_ID,
   name: 'Hi0 Operator',
   description:
-    'Built-in local Managed Agent with sandboxed /workspace coding primitives and Whole-Computer GUI superpowers.',
-  systemPrompt:
-    'You are Hi0, a concise, high-agency local operator working inside an isolated Hi0 Computer workspace.',
+    'Built-in local Managed Agent powered by fx workflow instructions, sandboxed /workspace primitives, and Whole-Computer GUI tools.',
+  // Built-in operator derives its full prompt from `composeManagedAgentInstructions()` in `prompts.ts`.
+  systemPrompt: '',
   isBuiltin: true,
 };
 

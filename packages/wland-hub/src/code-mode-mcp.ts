@@ -61,14 +61,15 @@ export const CODE_MODE_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] 
   {
     name: 'hi0_execute',
     description:
-      'PRIMARY EXECUTION ENGINE (Hi0 Code Mode). Run a Python or JavaScript script inside the isolated pure-Wayland Hi0 Linux container (passwordless cap-locked `sudo`, `uv`, `foot` terminal, Host GPU Browser) with pre-imported `hi0` SDK (`hi0.app.*`, `hi0.ui.*`, `hi0.files.*`, `hi0.phase(title)`, `hi0.deliver(path, title)`, `hi0.result(val)`). Publish ONLY final user-facing deliverables via `hi0.deliver(path, title)` in the user language. Set includeScreenshot=true for final visual verification in the same turn.',
+      'PRIMARY EXECUTION ENGINE (Hi0 Code Mode). Run a Python script (default, always preinstalled with `uv`) inside the isolated pure-Wayland Hi0 Linux container (passwordless cap-locked `sudo`, `foot` terminal, Host GPU Browser) with pre-imported `hi0` SDK (`hi0.app.*`, `hi0.ui.*`, `hi0.files.*`, `hi0.phase(title)`, `hi0.deliver(path, title)`, `hi0.result(val)`). In interactive GUI/browser automation, observe state every small batch of inputs rather than running blind loops, and set includeScreenshot=true on the final step to verify visually. Publish ONLY final user-facing deliverables via `hi0.deliver(path, title)` in the user language.',
     inputSchema: {
       type: 'object',
       properties: {
         language: {
           type: 'string',
           enum: ['python', 'javascript'],
-          description: 'Script runtime inside the container (default "python"). Both have `hi0` pre-imported.',
+          description:
+            'Script runtime inside the container (default "python", always preinstalled; "javascript" requires `node` to be installed in the container first). Both pre-import `hi0`.',
         },
         code: {
           type: 'string',
@@ -199,7 +200,7 @@ export function buildMcpServerInstructions(ctx: McpInstructionsContext = {}): st
 
   parts.push(
     'Workflow: (1) Call `hi0_search(query=...)` once at start to inspect windows, apps, and recipes; pass `workspacePath` only when operating on a specific host folder. ' +
-      '(2) Put generation, filtering, retries, and GUI loops inside ONE `hi0_execute` Python/JS script with pre-imported `hi0` SDK (`hi0.app.*`, `hi0.ui.*`, `hi0.files.*`, `hi0.phase`, `hi0.deliver`, `hi0.result`); set `includeScreenshot=true` on the final call to verify visually. ' +
+      '(2) Run generation, filtering, and verified short-step GUI loops inside `hi0_execute` Python scripts with pre-imported `hi0` SDK (`hi0.app.*`, `hi0.ui.*`, `hi0.files.*`, `hi0.phase`, `hi0.deliver`, `hi0.result`); observe state after small input batches (avoid blind multi-dozen keystroke loops) and set `includeScreenshot=true` on the final call to verify visually. ' +
       '(3) Write final deliverables to `/workspace/out` (or linked `/projects/<name>`) and call `hi0.deliver(path, title)` in the user language — never publish scratch/debug files. ' +
       '(4) Pure Wayland (no XWayland): built-ins are `foot` terminal and Host GPU Browser (`hi0.app.launch("https://...")`). Install CLI tools, Python packages (`uv`), or Wayland-native GUI apps (GTK/Qt-Wayland/Electron-Wayland) freely via passwordless cap-locked `sudo apt-get update && sudo apt-get install -y <pkg>`; avoid X11-only GUI apps (fail with WAYLAND_INCOMPATIBLE). ' +
       '(5) Call `human_takeover` for login, 2FA, CAPTCHA, payment, or confirmation; Hi0 never custodies passwords.',

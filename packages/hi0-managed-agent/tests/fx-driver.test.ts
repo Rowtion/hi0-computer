@@ -160,6 +160,8 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
       'human_takeover',
       'hi0_present',
       'ask_user_questions',
+      'desktop_customize',
+      'orb_appearance',
     ]) {
       assert.equal(
         prompt.includes(toolName),
@@ -168,16 +170,43 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
       );
     }
 
+    // Verify authentic `fx` 5-section workflow structure and anti-hallucination verification clauses
+    for (const fxClause of [
+      '# Identity and context',
+      '# Working on a task',
+      '# Safety',
+      '# Tools and verification',
+      '# Communication',
+      'Before the first tool call, always send one short update stating the goal and next step.',
+      'Report what you did, how you checked it, the result, and what remains uncertain.',
+      'UI_UNCHANGED_AFTER_ACTIONS',
+    ]) {
+      assert.equal(
+        prompt.includes(fxClause),
+        true,
+        `System instructions must include fx clause: ${fxClause}`,
+      );
+    }
+
     const policy = new AdaptiveEffortPolicy();
-    const fastDefault = policy.resolveModelOptions({
+    const dynamicDefault = policy.resolveModelOptions({
       sessionId: 's_policy',
       providerId: 'anthropic',
       model: 'claude-sonnet-5-5',
       effortMode: 'auto_fast',
       promptText: 'Open Hacker News',
     });
-    assert.equal(fastDefault.effort, 'low');
-    assert.equal(fastDefault.fast, true);
+    assert.equal(dynamicDefault.effort, 'default');
+    assert.equal(dynamicDefault.fast, undefined);
+
+    const explicitLow = policy.resolveModelOptions({
+      sessionId: 's_policy',
+      providerId: 'gemini',
+      model: 'gemini-4-neon',
+      effortMode: 'low',
+      promptText: 'Quick ping',
+    });
+    assert.equal(explicitLow.effort, 'low');
 
     const complexBuild = policy.resolveModelOptions({
       sessionId: 's_policy',
@@ -200,7 +229,7 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     assert.equal(backgroundRun.fast, undefined);
   });
 
-  it('verifies LIBFX_MODEL_UNSUPPORTED_FAST fallback, OpenAI multi-turn tool calls, 2-error effort escalation + relaxation, and dynamic OpenAI -> Anthropic provider switch', async () => {
+  it('verifies LIBFX_MODEL_UNSUPPORTED_EFFORT fallback, OpenAI multi-turn tool calls, 2-error effort escalation + relaxation, and dynamic OpenAI -> Anthropic provider switch', async () => {
     const openAiRequests: Array<Record<string, unknown>> = [];
     const anthropicRequests: Array<Record<string, unknown>> = [];
 
@@ -266,7 +295,7 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
       providerId: 'deepseek',
       model: 'deepseek-chat',
       baseUrl: `http://127.0.0.1:${openAiPort}/v1`,
-      effortMode: 'auto_fast',
+      effortMode: 'medium',
       apiKey: 'test-openai-key',
     };
 
@@ -299,19 +328,21 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     });
     cleanups.push(() => driver.close());
 
-    // 1. `auto_fast` on `deepseek-chat` attempts `fast: true` & `effort: 'low'`, hits real LIBFX_MODEL_UNSUPPORTED_FAST
-    //    and LIBFX_MODEL_UNSUPPORTED_EFFORT, downgrades transparently, and completes cleanly!
+    // 1. Explicit `medium` on `deepseek-chat` hits real LIBFX_MODEL_UNSUPPORTED_EFFORT,
+    //    downgrades transparently, and completes cleanly!
     const sub1 = await driver.submitInput('sess_adaptive', 'Quick ping');
     const done1 = await sub1.completion;
     assert.equal(done1.stopReason, 'end_turn');
     assert.equal(done1.text, 'Fallback on deepseek-chat succeeded!');
 
-    // 2. Switch model to `gpt-6.3-astra` (which advertises reasoningEfforts):
-    //    Turn A starts at `reasoning_effort: "low"`, triggers 2 consecutive tool errors -> escalates next turn to `"high"`!
+    // 2. Switch model to `gpt-6.3-astra` in `auto_fast`:
+    //    Turn A starts at native `effort: "default"` (`reasoning_effort: undefined`),
+    //    triggers 2 consecutive tool errors -> escalates next turn to `"high"`!
     currentConfig = {
       ...currentConfig,
       providerId: 'openai',
       model: 'gpt-6.3-astra',
+      effortMode: 'auto_fast',
     };
     const sub2 = await driver.submitInput('sess_adaptive', 'Trigger two tool failures');
     const done2 = await sub2.completion;
@@ -319,9 +350,9 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     assert.equal(effortPolicy.getSessionState('sess_adaptive').escalated, true);
 
     const gptFirstReq = openAiRequests.find((r) => r.model === 'gpt-6.3-astra');
-    assert.equal(gptFirstReq?.reasoning_effort, 'low');
+    assert.equal(gptFirstReq?.reasoning_effort, undefined);
 
-    // Turn B: escalated retry turn MUST run with `reasoning_effort: "high"`, and tool success relaxes policy back to `"low"`!
+    // Turn B: escalated retry turn MUST run with `reasoning_effort: "high"`, and tool success relaxes policy back to `"default"`!
     const beforeEscalatedIdx = openAiRequests.length;
     const sub3 = await driver.submitInput('sess_adaptive', 'Retry after escalation');
     const done3 = await sub3.completion;
@@ -329,11 +360,11 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     assert.equal(openAiRequests[beforeEscalatedIdx]?.reasoning_effort, 'high');
     assert.equal(effortPolicy.getSessionState('sess_adaptive').escalated, false);
 
-    // Turn C: relaxed back to `reasoning_effort: "low"`!
+    // Turn C: relaxed back to native dynamic `"default"` (`reasoning_effort: undefined`)!
     const beforeRelaxedIdx = openAiRequests.length;
     const sub4 = await driver.submitInput('sess_adaptive', 'Simple follow-up check');
     await sub4.completion;
-    assert.equal(openAiRequests[beforeRelaxedIdx]?.reasoning_effort, 'low');
+    assert.equal(openAiRequests[beforeRelaxedIdx]?.reasoning_effort, undefined);
 
     // 3. Dynamically switch active provider from OpenAI to Anthropic `/v1/messages` AND a custom Anthropic-protocol relay on the SAME session!
     currentConfig = {

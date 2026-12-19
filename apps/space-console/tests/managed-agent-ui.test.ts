@@ -784,7 +784,7 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   assert.match(popoverOpenHtml, /claude-sonnet-5-5/);
   assert.match(popoverOpenHtml, /gemini-4-carbon/);
   assert.match(popoverOpenHtml, /138 ms/);
-  assert.match(popoverOpenHtml, /Auto Fast/);
+  assert.match(popoverOpenHtml, /Auto \(Dynamic\)/);
   assert.match(popoverOpenHtml, /Manage Providers…/);
 
   // 4. Unified Searchable ModelPickerCombobox renders capability badges + Fetch Models button + live model list
@@ -906,7 +906,7 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
     'Local Engines',
     'Ollama',
     'LM Studio',
-    'Auto Fast',
+    'Auto (Dynamic)',
     'Medium',
     'High',
     'Test',

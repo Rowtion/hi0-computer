@@ -208,20 +208,23 @@ hi0.result({
   },
   {
     id: 'gui_loop_automation',
-    title: 'Multi-Step GUI & Browser Automation with Local Control Flow',
+    title: 'Multi-Step GUI & Browser Automation with Verified Observation Loops',
     keywords: ['browser', 'chromium', 'gui', 'click', 'form', 'scrape', 'loop', 'filter', 'observe', 'dom', '点击', '抓取', '表单', '批量'],
     summary:
-      'Run observe -> filter -> conditional click/fill loops inside ONE hi0_execute script so large DOM/AT-SPI trees stay in the container and zero extra LLM round-trips are wasted.',
-    language: 'javascript',
-    example: `await hi0.phase("Scrape and filter page items");
-await hi0.app.launch("https://example.com", { layout: "maximize" });
-await hi0.ui.wait(800);
-const obs = await hi0.ui.observe({ app: "chromium", maxNodes: 120 });
-const links = (obs?.nodes || [])
-  .filter((n) => n.role === "link" && n.name)
-  .slice(0, 10)
-  .map((n) => ({ ref: n.ref, name: n.name }));
-return { count: links.length, links };`,
+      'Use Python (`language="python"`, always preinstalled) to run observe -> act -> re-observe loops inside hi0_execute. Never run blind loops of dozens of inputs without checking hi0.ui.observe(...) for modals, focus changes, or completion states, and pass includeScreenshot=True on the final call.',
+    language: 'python',
+    example: `hi0.phase("Open page and inspect interactive elements")
+hi0.app.launch("https://example.com", layout="maximize")
+hi0.ui.wait(800)
+
+obs = hi0.ui.observe(app="chromium", maxNodes=120)
+nodes = obs.get("nodes", []) if isinstance(obs, dict) else []
+links = [
+    {"ref": n.get("ref"), "name": (n.get("name") or "").strip()}
+    for n in nodes
+    if n.get("role") == "link" and (n.get("name") or "").strip()
+][:10]
+hi0.result({"count": len(links), "links": links})`,
   },
 ];
 

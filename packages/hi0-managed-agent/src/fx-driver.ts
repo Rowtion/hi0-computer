@@ -362,7 +362,7 @@ export class ManagedFxDriver {
     return {
       name: ASK_USER_QUESTIONS_TOOL_NAME,
       description:
-        'Present 1 to 4 concise structured clarifying questions to the user and wait for their selection. Call ONLY when genuinely blocked on ambiguous user intent.',
+        'Ask the user 1 to 4 multiple-choice questions when a decision blocks you, such as a preference the workspace cannot answer. The user can also type an answer, so do not add an "Other" option. The user may see the text you write before this call only as a short summary, so put everything the user needs to decide, such as findings and tradeoffs, in the questions.',
       idempotent: false,
       writes: false,
       inputSchema: {
