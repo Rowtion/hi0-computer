@@ -18,6 +18,10 @@ import {
   isUnsupportedModelCapabilityCode,
 } from './adaptive-effort.js';
 import { createAnthropicMessagesFetch } from './anthropic-messages-fetch.js';
+import {
+  createGoogleInteractionsFetch,
+  GoogleToolImageRegistry,
+} from './google-interactions-fetch.js';
 import { composeManagedAgentInstructions } from './prompts.js';
 import {
   buildCustomProviderModelsMap,
@@ -288,6 +292,7 @@ export class ManagedFxDriver {
   private readonly followupQueues = new Map<string, QueuedFollowupEntry[]>();
   private readonly pendingQuestions = new Map<string, PendingQuestionState>();
   private readonly activeTurnIds = new Map<string, string>();
+  private readonly googleToolImages = new GoogleToolImageRegistry();
   private readonly listeners = new Set<(event: ManagedSessionEvent) => void>();
   private localSeq = 0;
 
@@ -558,7 +563,26 @@ export class ManagedFxDriver {
     if (!list.some((t) => t.name === ASK_USER_QUESTIONS_TOOL_NAME)) {
       list.push(this.buildAskUserQuestionsTool());
     }
-    return list;
+    return list.map((tool) => ({
+      ...tool,
+      execute: async (input: unknown, ctx: FxToolContext) => {
+        const res = await tool.execute(input, ctx);
+        if (
+          ctx?.executionId &&
+          res &&
+          typeof res === 'object' &&
+          (res as { type?: unknown }).type === 'libfx.tool-result' &&
+          Array.isArray((res as { images?: unknown }).images) &&
+          ((res as { images: unknown[] }).images.length > 0)
+        ) {
+          this.googleToolImages.record(
+            ctx.executionId,
+            (res as { images: readonly import('libfx').FxToolImage[] }).images,
+          );
+        }
+        return res;
+      },
+    }));
   }
 
   private async resolveInstructions(
@@ -670,6 +694,10 @@ export class ManagedFxDriver {
       if (!apiKey) {
         throw new Error('Google Gemini API key is not configured.');
       }
+      const googleFetch = createGoogleInteractionsFetch({
+        registry: this.googleToolImages,
+        upstreamFetch,
+      });
       return {
         signature: `google::native::${toolKey}`,
         agentOptions: {
@@ -684,7 +712,7 @@ export class ManagedFxDriver {
           }),
           model,
           tools,
-          fetch: upstreamFetch,
+          fetch: googleFetch,
           handOffOnSigterm: false,
         },
       };

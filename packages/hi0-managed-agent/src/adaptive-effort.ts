@@ -99,6 +99,11 @@ export class AdaptiveEffortPolicy {
       desiredEffort = 'high';
     } else if (isComplexEngineeringPrompt(input.promptText)) {
       desiredEffort = 'medium';
+    } else if (input.providerId === 'gemini') {
+      // On Google `/v1beta/interactions`, omitting `thinking_level` (`'default'`) defaults to maximum
+      // `'high'` thinking (~12-17s pause on every tool turn). `'medium'` preserves full visual/code
+      // reasoning accuracy at ~3x lower per-step latency, while escalating to `'high'` on errors.
+      desiredEffort = 'medium';
     } else {
       desiredEffort = 'default';
     }

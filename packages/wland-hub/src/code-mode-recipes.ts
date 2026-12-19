@@ -211,7 +211,7 @@ hi0.result({
     title: 'Multi-Step GUI & Browser Automation with Verified Observation Loops',
     keywords: ['browser', 'chromium', 'gui', 'click', 'form', 'scrape', 'loop', 'filter', 'observe', 'dom', '点击', '抓取', '表单', '批量'],
     summary:
-      'Use Python (`language="python"`, always preinstalled) to run observe -> act -> re-observe loops inside hi0_execute. Never run blind loops of dozens of inputs without checking hi0.ui.observe(...) for modals, focus changes, or completion states, and pass includeScreenshot=True on the final call.',
+      'Use Python (`language="python"`, always preinstalled) to run continuous observe -> act -> verify loops inside ONE hi0_execute script (avoid splitting continuous workflows into tiny multi-turn LLM batches). Check hi0.ui.observe(...) for modals/DOM state, or compare hi0.ui.screenshot()["dataBase64"] inside Python for <canvas> apps to detect no-op inputs immediately, and pass includeScreenshot=True on completion.',
     language: 'python',
     example: `hi0.phase("Open page and inspect interactive elements")
 hi0.app.launch("https://example.com", layout="maximize")

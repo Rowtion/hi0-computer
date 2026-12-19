@@ -4,6 +4,7 @@ export * from './untrusted.js';
 export * from './approvals.js';
 export * from './sandbox-kernel-tools.js';
 export * from './anthropic-messages-fetch.js';
+export * from './google-interactions-fetch.js';
 export * from './model-catalog.js';
 export * from './providers.js';
 export * from './oauth.js';

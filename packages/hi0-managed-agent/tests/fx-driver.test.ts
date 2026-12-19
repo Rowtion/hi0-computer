@@ -199,6 +199,15 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     assert.equal(dynamicDefault.effort, 'default');
     assert.equal(dynamicDefault.fast, undefined);
 
+    const geminiAuto = policy.resolveModelOptions({
+      sessionId: 's_policy',
+      providerId: 'gemini',
+      model: 'gemini-4-neon',
+      effortMode: 'auto_fast',
+      promptText: 'Play 2048',
+    });
+    assert.equal(geminiAuto.effort, 'medium');
+
     const explicitLow = policy.resolveModelOptions({
       sessionId: 's_policy',
       providerId: 'gemini',
