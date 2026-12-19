@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, statSync } from 'node:fs';
+import { posix } from 'node:path';
 import {
   BUILTIN_DEC_2026_CATALOG_MODELS,
   createDesktopCustomizationTools,
@@ -365,6 +366,10 @@ export interface ManagedAgentHostDeps {
     ) => Promise<ShellExecResult>;
   };
   getShadow?: () => ShadowCompositor | undefined;
+  tryLaunchHostBrowser?: (
+    app: string,
+    args?: string[],
+  ) => Promise<{ ok: boolean } | null | undefined>;
   getSessionTracker: () => ActivitySessionTracker | null;
   getCurrentSpaceState: () => SpaceState;
   getEffectiveSpaceRoots: () => LinkedHostFolder[];
@@ -2203,21 +2208,26 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       const input =
         rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) ? rawInput : {};
       const items: Array<{ path: string; title: string }> = [];
+      const seenItemPaths = new Set<string>();
+      const pushUniqueItem = (rawPath: string, rawTitle: string) => {
+        const trimmedPath = rawPath.trim();
+        if (!trimmedPath) return;
+        const canonicalKey = posix.normalize(
+          trimmedPath.startsWith('/') ? trimmedPath : `/workspace/${trimmedPath}`,
+        );
+        if (seenItemPaths.has(canonicalKey)) return;
+        seenItemPaths.add(canonicalKey);
+        items.push({ path: trimmedPath, title: rawTitle.trim() });
+      };
       if (typeof input.path === 'string' && input.path.trim()) {
-        items.push({
-          path: input.path.trim(),
-          title: typeof input.title === 'string' ? input.title.trim() : '',
-        });
+        pushUniqueItem(input.path, typeof input.title === 'string' ? input.title : '');
       }
       if (Array.isArray(input.outputs)) {
         for (const entry of input.outputs) {
           if (!entry || typeof entry !== 'object') continue;
           const obj = entry as Record<string, unknown>;
           if (typeof obj.path === 'string' && obj.path.trim()) {
-            items.push({
-              path: obj.path.trim(),
-              title: typeof obj.title === 'string' ? obj.title.trim() : '',
-            });
+            pushUniqueItem(obj.path, typeof obj.title === 'string' ? obj.title : '');
           }
         }
       }
@@ -2282,11 +2292,18 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       }
 
       let openedOnStage = false;
-      if (input.openOnStage === true && deps.vm?.launchApp && declared[0]) {
+      if (input.openOnStage === true && declared[0]) {
         try {
           const openTarget = resolveWorkspaceOpenTarget(declared[0].path, false);
-          const launchRes = await deps.vm.launchApp(openTarget.app, openTarget.args);
-          openedOnStage = Boolean(launchRes.ok);
+          const hostRes = deps.tryLaunchHostBrowser
+            ? await deps.tryLaunchHostBrowser(openTarget.app, openTarget.args)
+            : null;
+          if (hostRes) {
+            openedOnStage = Boolean(hostRes.ok);
+          } else if (deps.vm?.launchApp) {
+            const launchRes = await deps.vm.launchApp(openTarget.app, openTarget.args);
+            openedOnStage = Boolean(launchRes.ok);
+          }
         } catch {
           openedOnStage = false;
         }

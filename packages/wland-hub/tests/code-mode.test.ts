@@ -847,6 +847,28 @@ hi0.result({
     assert.match(String(resultPayload.err), /canvas not mounted/);
     assert.ok(cdpCalls.some((c) => c.method === 'Runtime.evaluate'));
 
+    // Positional hi0.ui.click(x, y) and hi0.ui.press(key) ergonomics
+    const clickPressRes = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'python',
+        code: `
+c1 = hi0.ui.click(686, 335, app="chromium")
+c2 = hi0.ui.click(686, 335, "chromium")
+p1 = hi0.ui.press("Left", app="chromium")
+hi0.result({"c1": c1, "c2": c2, "p1": p1})
+`,
+      },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(clickPressRes.ok, true, JSON.stringify(clickPressRes));
+    const cpOut = (clickPressRes.data as Record<string, unknown>).result as Record<string, Record<string, unknown>>;
+    assert.equal(cpOut.c1.x, 686);
+    assert.equal(cpOut.c1.y, 335);
+    assert.equal(cpOut.c2.x, 686);
+    assert.equal(cpOut.c2.y, 335);
+    assert.equal(cpOut.p1.action, 'press');
+
     // Takeover fence: when human is in control, evaluateBrowserJs must return HUMAN_IN_CONTROL
     arbiter.takeover('human');
     const blockedEval = await runtime.evaluateBrowserJs({ expression: 'document.title' });

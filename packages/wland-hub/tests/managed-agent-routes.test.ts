@@ -788,10 +788,20 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
             { ...toolCtx, executionId: 'call_shell_1' },
           );
 
-          // 3. Publish deliverable via Whole-Computer hi0_present
-          await byName.hi0_present!.execute(
-            { path: '/workspace/out/summary.md', title: 'Executive Summary', openOnStage: true },
+          // 3. Publish deliverable via Whole-Computer hi0_present (passing both path & outputs must deduplicate!)
+          const presentRes = await byName.hi0_present!.execute(
+            {
+              path: '/workspace/out/summary.md',
+              title: 'Executive Summary',
+              outputs: [{ path: '/workspace/out/summary.md', title: 'Executive Summary' }],
+              openOnStage: true,
+            },
             { ...toolCtx, executionId: 'call_present_1' },
+          );
+          assert.equal(typeof presentRes, 'string');
+          assert.equal(
+            (JSON.parse(presentRes as string) as { presented: unknown[] }).presented.length,
+            1,
           );
 
           // 4. Query computer state via Whole-Computer hi0_search

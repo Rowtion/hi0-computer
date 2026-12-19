@@ -1158,6 +1158,8 @@ export class ManagedFxDriver {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       let accumulatedText = '';
       let accumulatedThought = '';
+      let hadToolSinceLastText = false;
+      let hadToolSinceLastThought = false;
       let hadToolError = false;
       let emittedStreamActivity = false;
       const toolStartTimes = new Map<string, number>();
@@ -1188,26 +1190,56 @@ export class ManagedFxDriver {
         for await (const ev of fxTurn) {
           if (ev.type === 'text_delta' && typeof ev.delta === 'string') {
             emittedStreamActivity = true;
-            accumulatedText += ev.delta;
+            let effectiveDelta = ev.delta;
+            if (hadToolSinceLastText && effectiveDelta.length > 0) {
+              if (
+                accumulatedText.trim().length > 0 &&
+                !accumulatedText.endsWith('\n\n') &&
+                !effectiveDelta.startsWith('\n\n')
+              ) {
+                const sep =
+                  accumulatedText.endsWith('\n') || effectiveDelta.startsWith('\n') ? '\n' : '\n\n';
+                effectiveDelta = sep + effectiveDelta;
+              }
+              hadToolSinceLastText = false;
+            }
+            accumulatedText += effectiveDelta;
             await this.emit(sessionId, {
               type: 'text.delta',
               turnId,
               messageId: currentMessageId,
-              delta: ev.delta,
+              delta: effectiveDelta,
               text: accumulatedText,
             });
           } else if (ev.type === 'reasoning_delta' && typeof ev.delta === 'string') {
             emittedStreamActivity = true;
-            accumulatedThought += ev.delta;
+            let effectiveThoughtDelta = ev.delta;
+            if (hadToolSinceLastThought && effectiveThoughtDelta.length > 0) {
+              if (
+                accumulatedThought.trim().length > 0 &&
+                !accumulatedThought.endsWith('\n\n') &&
+                !effectiveThoughtDelta.startsWith('\n\n')
+              ) {
+                const sep =
+                  accumulatedThought.endsWith('\n') || effectiveThoughtDelta.startsWith('\n')
+                    ? '\n'
+                    : '\n\n';
+                effectiveThoughtDelta = sep + effectiveThoughtDelta;
+              }
+              hadToolSinceLastThought = false;
+            }
+            accumulatedThought += effectiveThoughtDelta;
             await this.emit(sessionId, {
               type: 'thought.delta',
               turnId,
               messageId: currentMessageId,
-              delta: ev.delta,
+              delta: effectiveThoughtDelta,
               thought: accumulatedThought,
             });
           } else if (ev.type === 'tool_start') {
             emittedStreamActivity = true;
+            hadToolSinceLastText = true;
+            hadToolSinceLastThought = true;
             toolStartTimes.set(ev.id, Date.now());
             const inputPreview = ev.inputTruncated
               ? truncatePreview(ev.inputPreview)

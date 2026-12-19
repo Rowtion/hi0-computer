@@ -195,15 +195,34 @@ class _UiNamespace:
 
     def click(self, target=None, x=None, y=None, app=None, **extra):
         params = {"action": "click", **extra}
-        if isinstance(target, str):
+        if (
+            isinstance(target, (int, float))
+            and not isinstance(target, bool)
+            and isinstance(x, (int, float))
+            and not isinstance(x, bool)
+            and (y is None or (isinstance(y, str) and app is None))
+        ):
+            params["x"] = target
+            params["y"] = x
+            if isinstance(y, str) and app is None:
+                app = y
+        elif isinstance(target, str):
             if target.startswith("@"):
                 params["ref"] = target
             else:
                 params["query"] = target
-        if x is not None:
+        elif isinstance(target, dict):
+            params.update(target)
+        if x is not None and "x" not in params:
             params["x"] = x
-        if y is not None:
+        if y is not None and "y" not in params:
             params["y"] = y
+        if app is not None:
+            params["app"] = app
+        return _rpc("ui_act", params)
+
+    def press(self, key, app=None, **extra):
+        params = {"action": "press", "key": str(key), **extra}
         if app is not None:
             params["app"] = app
         return _rpc("ui_act", params)
@@ -534,7 +553,17 @@ const hi0 = {
     snapshot: (opts = {}) =>
       rpc('ui_observe', { ...(typeof opts === 'string' ? { app: opts } : opts), format: 'compact' }),
     act: (action, opts = {}) => rpc('ui_act', { action, ...opts }),
-    click: (target, opts = {}) => {
+    press: (key, opts = {}) =>
+      rpc('ui_act', {
+        action: 'press',
+        key: String(key),
+        ...(typeof opts === 'string' ? { app: opts } : opts),
+      }),
+    click: (target, opts = {}, extra = {}) => {
+      if (typeof target === 'number' && typeof opts === 'number') {
+        const rest = typeof extra === 'string' ? { app: extra } : (extra || {});
+        return rpc('ui_act', { action: 'click', x: target, y: opts, ...rest });
+      }
       const base = typeof target === 'string'
         ? (target.startsWith('@') ? { ref: target } : { query: target })
         : (target && typeof target === 'object' ? target : {});
@@ -1091,12 +1120,12 @@ hi0 SDK (pre-imported in hi0_execute for both Python and JavaScript):
   hi0.app.allow_oauth_callback(port, ttl_sec=300)      # Tunnel Host Browser \`http://localhost:<port>/*\` OAuth callbacks safely into container \`127.0.0.1:<port>\` (JS: allowOAuthCallback / revokeOAuthCallback)
   hi0.ui.snapshot(app?, query?, channel?, max_nodes?)  # Compact line-oriented @e text snapshot (~60% fewer tokens; preferred for LLM inspection!)
   hi0.ui.observe(app?, query?, channel?, maxNodes?)    # Structured JSON accessibility/DOM tree (filter inside script — never dump raw tree to LLM!)
-  hi0.ui.click(target_or_ref, x?, y?, app?)            # Click an @e ref (from ui.observe/snapshot), a visible text label (query), or logical coords (x, y)
+  hi0.ui.click(target_or_x, y?, app?)                  # Click an @e ref, visible text label, or logical coords (x, y) positionally or via x=, y=
   hi0.ui.click_text(query, app?, window_id?)           # Explicit alias to locate and click a semantic control by visible label/text (JS: clickText)
   hi0.ui.fill(target_or_ref, text, app?)               # Fill input field by @e ref or visible label/placeholder text
   hi0.ui.fill_label(query, text, app?, window_id?)     # Explicit alias to locate and fill an input/combobox by visible label (JS: fillLabel)
   hi0.out_path(filename)                               # Writable output path (/projects/<name> when in a linked project, else /workspace/out); creates parent dirs (JS: outPath)
-  hi0.ui.act("press", key="Ctrl+s", app?)              # Send key/shortcut ("Return", "Tab", "Escape", "Ctrl+c", "Ctrl+v", "Ctrl+z", "Ctrl+s")
+  hi0.ui.press(key, app?) / hi0.ui.act("press", key=...) # Send key/shortcut ("ArrowLeft", "Return", "Tab", "Escape", "Ctrl+c", "Ctrl+s")
   hi0.ui.type(text, clear?, submit?, app?)             # Type UTF-8 text into focused control (accepts submit=True or press_enter=True / pressEnter: true)
   hi0.ui.pointer("drag", x=100, y=200, endX=300, endY=400, app?)  # Drag from (x,y) to (endX,endY); also "move"|"click"|"dblclick"|"right_click"|"wheel"|"key"|"stroke"
   hi0.ui.screenshot(target="desktop", app?, region?)   # Capture desktop or window screenshot (accepts target= or scope=)

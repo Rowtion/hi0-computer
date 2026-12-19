@@ -1281,9 +1281,20 @@ export function createMcpActionRunner(deps: {
                     uiInputActionCount += 1;
                   }
 
+                  const rawSubParams =
+                    rpcReq.params && typeof rpcReq.params === 'object' ? rpcReq.params : {};
+                  const subParams =
+                    rpcReq.method === 'ui_act' &&
+                    rawSubParams.returnDelta === undefined &&
+                    (rawSubParams.action === 'press' ||
+                      rawSubParams.action === 'hover' ||
+                      rawSubParams.action === 'scroll')
+                      ? { ...rawSubParams, returnDelta: false }
+                      : rawSubParams;
+
                   const subRes = await runMcpTool(
                     rpcReq.method as McpToolName,
-                    rpcReq.params && typeof rpcReq.params === 'object' ? rpcReq.params : {},
+                    subParams,
                     {
                       client,
                       userId: osUser.id,

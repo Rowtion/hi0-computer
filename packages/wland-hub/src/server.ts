@@ -2104,7 +2104,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const managedAgentHost = createManagedAgentHost({
     baseDataDir: options.baseDataDir, workspaceDir: options.workspaceDir, autoYieldOnAgentTask,
     arbiter, osUsers, shellRuns, declaredOutputs, activityLog, vm: options.vm,
-    getShadow: () => shadow, getSessionTracker: () => sessionTracker,
+    getShadow: () => shadow,
+    tryLaunchHostBrowser: (app, args) =>
+      hostBrowserRoutes.isEnabled()
+        ? hostBrowserRoutes.tryLaunchApp(app, args)
+        : Promise.resolve(null),
+    getSessionTracker: () => sessionTracker,
     getCurrentSpaceState: () => currentSpaceState, getEffectiveSpaceRoots, listOutputsWithOwners,
     recordMcpClient, getLastHumanClientId, setLastHumanClientId, settleExternalAgentIdle, runMcpTool,
     nextSeq: () => { seq += 1; return seq; }, makeStateEvent, broadcastControlEvent, broadcastActivityEvent,
