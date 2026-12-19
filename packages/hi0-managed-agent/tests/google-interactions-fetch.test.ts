@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { createFxAgent, memory } from 'libfx/node';
 import {
   createGoogleInteractionsFetch,
   GoogleToolImageRegistry,
+  resolveLibfxGoogleModelId,
 } from '../src/google-interactions-fetch.js';
 
 const TINY_PNG =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPj/HwADBwIAMCbHYQAAAABJRU5ErkJggg==';
 
 describe('GoogleToolImageRegistry + createGoogleInteractionsFetch bridge', () => {
-  it('injects omitted FxToolResult images after matching function_result items and caps inline history window', async () => {
+  it('injects omitted FxToolResult images when init.body is a WASM Uint8Array and strips stale content-length', async () => {
     const registry = new GoogleToolImageRegistry(16);
     for (let i = 1; i <= 5; i += 1) {
       registry.record(`call_${i}`, [
@@ -18,11 +20,17 @@ describe('GoogleToolImageRegistry + createGoogleInteractionsFetch bridge', () =>
     }
 
     let capturedBody: Record<string, unknown> | null = null;
+    let capturedHeaders: Headers | null = null;
     const googleFetch = createGoogleInteractionsFetch({
       registry,
       maxInlineToolResults: 3,
       upstreamFetch: async (_url, init) => {
-        capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        capturedHeaders = new Headers(init?.headers);
+        const text =
+          typeof init?.body === 'string'
+            ? init.body
+            : Buffer.from(init?.body as Uint8Array).toString('utf8');
+        capturedBody = JSON.parse(text) as Record<string, unknown>;
         return new Response(JSON.stringify({ ok: true }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
@@ -30,28 +38,40 @@ describe('GoogleToolImageRegistry + createGoogleInteractionsFetch bridge', () =>
       },
     });
 
+    const rawJson = JSON.stringify({
+      model: 'gemini-4-neon',
+      input: [
+        { type: 'user_input', content: [{ type: 'text', text: 'Play 2048' }] },
+        ...[1, 2, 3, 4, 5].flatMap((n) => [
+          { type: 'function_call', id: `call_${n}`, name: 'hi0_execute', arguments: {} },
+          {
+            type: 'function_result',
+            call_id: `call_${n}`,
+            name: 'hi0_execute',
+            result: { content: `{"step":${n}}` },
+            is_error: false,
+          },
+        ]),
+      ],
+    });
+    // Simulate a sliced WASM linear-memory Uint8Array view with non-zero byteOffset
+    const encoded = new TextEncoder().encode(rawJson);
+    const padded = new Uint8Array(encoded.byteLength + 16);
+    padded.set(encoded, 8);
+    const wasmBodySlice = padded.subarray(8, 8 + encoded.byteLength);
+
     await googleFetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        model: 'gemini-4-neon',
-        input: [
-          { type: 'user_input', content: [{ type: 'text', text: 'Play 2048' }] },
-          ...[1, 2, 3, 4, 5].flatMap((n) => [
-            { type: 'function_call', id: `call_${n}`, name: 'hi0_execute', arguments: {} },
-            {
-              type: 'function_result',
-              call_id: `call_${n}`,
-              name: 'hi0_execute',
-              result: { content: `{"step":${n}}` },
-              is_error: false,
-            },
-          ]),
-        ],
-      }),
+      headers: {
+        'content-type': 'application/json',
+        'content-length': String(encoded.byteLength),
+      },
+      body: wasmBodySlice,
     });
 
     assert.ok(capturedBody);
+    assert.ok(capturedHeaders);
+    assert.equal(capturedHeaders.has('content-length'), false);
     const items = capturedBody.input as Array<Record<string, unknown>>;
     const injectedBlocks = items.filter(
       (item) =>
@@ -62,15 +82,61 @@ describe('GoogleToolImageRegistry + createGoogleInteractionsFetch bridge', () =>
 
     // Only the newest 3 tool results (`call_3`, `call_4`, `call_5`) carry inline images
     assert.equal(injectedBlocks.length, 3);
-    const firstInjectedText = (
-      (injectedBlocks[0].content as Array<{ type: string; text?: string }>)[0]?.text ?? ''
-    );
+    const firstInjectedText =
+      (injectedBlocks[0].content as Array<{ type: string; text?: string }>)[0]?.text ?? '';
     const lastInjectedImg = (
-      (injectedBlocks[2].content as Array<{ type: string; mime_type?: string; data?: string }>)[1]
-    );
+      injectedBlocks[2].content as Array<{ type: string; mime_type?: string; data?: string }>
+    )[1];
     assert.match(firstInjectedText, /call_3/);
     assert.equal(lastInjectedImg.mime_type, 'image/jpeg');
     assert.equal(lastInjectedImg.data, TINY_PNG);
+  });
+
+  it('allows non-hardcoded Gemini models to send user image prompts via libfx WASM and restores requested model on wire', async () => {
+    const registry = new GoogleToolImageRegistry();
+    let capturedWirePayload: Record<string, unknown> | null = null;
+
+    const googleFetch = createGoogleInteractionsFetch({
+      registry,
+      resolveRequestedModel: () => 'gemini-3.1-pro-preview',
+      upstreamFetch: async (_url, init) => {
+        const text =
+          typeof init?.body === 'string'
+            ? init.body
+            : Buffer.from(init?.body as Uint8Array).toString('utf8');
+        capturedWirePayload = JSON.parse(text) as Record<string, unknown>;
+        return new Response('{"error":"mock_stop"}', { status: 400 });
+      },
+    });
+
+    const proxyModel = resolveLibfxGoogleModelId('gemini-3.1-pro-preview');
+    assert.equal(proxyModel, 'gemini-4-neon');
+
+    const agent = createFxAgent({
+      name: 'test-google-vision-proxy',
+      durability: memory(),
+      provider: 'google',
+      credentials: async () => ({ apiKey: 'test-key' }),
+      model: proxyModel,
+      tools: [],
+      fetch: googleFetch,
+      handOffOnSigterm: false,
+    });
+
+    try {
+      const session = agent.session('s_vision_proxy', {
+        model: { id: proxyModel, effort: 'medium' },
+      });
+      await session.prompt([
+        { type: 'text', text: 'Inspect this screenshot' },
+        { type: 'image', mimeType: 'image/png', data: TINY_PNG },
+      ]).result;
+    } finally {
+      await agent.close();
+    }
+
+    assert.ok(capturedWirePayload, 'libfx WASM should send request without rejecting vision prompt');
+    assert.equal(capturedWirePayload.model, 'gemini-3.1-pro-preview');
   });
 
   it('does not duplicate images if a future libfx version already attaches an image after function_result', async () => {

@@ -1,25 +1,29 @@
 #!/usr/bin/env node
 /**
- * Hi0 Computer — Layer 2 Black-Box External Agent QA Harness (`pnpm verify:fx`)
+ * Hi0 Computer — Layer 2 Black-Box Agent QA Harness (`pnpm verify:fx` & `pnpm verify:managed`)
  *
- * Uses Vercel Labs `fx` (`fx ask --json`) inside a completely empty temporary workspace
- * directory with ONLY the standard Hi0 MCP server mounted (zero Hi0 source code, zero
- * AGENTS.md/DESIGN.md leakage) to validate real external-agent reliability against a live
- * running Hi0 Computer instance.
+ * Supports two black-box execution modes against a live Hi0 Computer Hub:
+ *   1. `--mode mcp` (default for `pnpm verify:fx`):
+ *      Uses Vercel Labs `fx` (`fx ask --json`) inside an empty temporary workspace directory
+ *      with ONLY the standard Hi0 MCP server mounted (zero Hi0 source code leakage).
+ *   2. `--mode managed` (default for `pnpm verify:managed`):
+ *      Drives v0.4's built-in Hi0 Managed Agent over `/api/managed/sessions` + `/api/managed/events`
+ *      SSE stream, tracking max inter-event latency (`maxGapSec`), tool error count, deliverable
+ *      files, and anti-hallucination ground truth, then cleans up temporary QA sessions & outputs.
  *
  * Usage:
- *   pnpm verify:fx                           # Run default black-box scenarios (s1,s2,s4)
- *   pnpm verify:fx --all                     # Run all 4 scenarios including sudo apt-get (s3)
- *   pnpm verify:fx --scenario s1,s2          # Run selected scenario IDs
- *   pnpm verify:fx --dry-run                 # Verify fx + Hi0 MCP tool handshake only (0 tokens)
- *   pnpm verify:fx --model <id> --effort low # Override fx model / reasoning effort
- *   pnpm verify:fx --keep-tmp                # Preserve temp workspace & report dir after run
+ *   pnpm verify:managed --all --hub-url http://127.0.0.1:17788 --session-token <tok>
+ *   pnpm verify:fx --all
+ *   pnpm verify:fx --scenario s1,s2,s5
+ *   pnpm verify:fx --dry-run
  */
 
 import { spawnSync } from 'node:child_process';
+import { randomInt } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -35,8 +39,10 @@ const ROOT = resolve(__dirname, '..');
 
 function parseArgs(argv) {
   const opts = {
-    hubUrl: (process.env.HI0_HUB_URL || 'http://127.0.0.1:1108').replace(/\/+$/, ''),
-    scenarios: ['s1', 's2', 's4'],
+    mode: (process.env.HI0_VERIFY_MODE || 'mcp').toLowerCase(),
+    hubUrl: (process.env.HI0_HUB_URL || 'http://127.0.0.1:17700').replace(/\/+$/, ''),
+    sessionToken: (process.env.HI0_SESSION_TOKEN || '').trim(),
+    scenarios: ['s1', 's2', 's4', 's5'],
     all: false,
     dryRun: false,
     keepTmp: false,
@@ -50,7 +56,9 @@ function parseArgs(argv) {
     if (a === '--all') opts.all = true;
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--keep-tmp') opts.keepTmp = true;
+    else if (a === '--mode' && argv[i + 1]) opts.mode = argv[++i].trim().toLowerCase();
     else if (a === '--hub-url' && argv[i + 1]) opts.hubUrl = argv[++i].replace(/\/+$/, '');
+    else if (a === '--session-token' && argv[i + 1]) opts.sessionToken = argv[++i].trim();
     else if (a === '--scenario' && argv[i + 1]) {
       opts.scenarios = argv[++i]
         .split(',')
@@ -61,7 +69,7 @@ function parseArgs(argv) {
     else if (a === '--effort' && argv[i + 1]) opts.effort = argv[++i];
     else if (a === '--timeout' && argv[i + 1]) opts.timeoutSec = Number(argv[++i]) || 240;
   }
-  if (opts.all) opts.scenarios = ['s1', 's2', 's3', 's4'];
+  if (opts.all) opts.scenarios = ['s1', 's2', 's3', 's4', 's5'];
   return opts;
 }
 
@@ -84,7 +92,7 @@ function resolveFxBinary() {
   throw new Error('`fx` binary not found in PATH or ~/.local/bin/fx. Install from https://fx.sh');
 }
 
-function resolveAuthAndSpace(dataDir) {
+function resolveAuthAndSpace(dataDir, opts) {
   let spaceDir = process.env.HI0_WORKSPACE_DIR?.trim() || '';
   const spaceFile = join(dataDir, 'space.json');
   if (!spaceDir && existsSync(spaceFile)) {
@@ -101,12 +109,19 @@ function resolveAuthAndSpace(dataDir) {
   let token = (process.env.HI0_FX_TOKEN || process.env.HI0_TOKEN || '').trim();
   let userId = (process.env.HI0_FX_USER || process.env.HI0_USER || '').trim();
 
-  if (!token) {
+  if (!token && opts.mode === 'mcp') {
     const usersFile = join(dataDir, 'users.json');
     if (existsSync(usersFile)) {
       const raw = JSON.parse(readFileSync(usersFile, 'utf8'));
       const users = Array.isArray(raw?.users) ? raw.users : [];
-      const enabled = users.filter((u) => u && u.enabled !== false && !u.readonly && typeof u.token === 'string' && u.token.trim());
+      const enabled = users.filter(
+        (u) =>
+          u &&
+          u.enabled !== false &&
+          !u.readonly &&
+          typeof u.token === 'string' &&
+          u.token.trim(),
+      );
       const preferredOrder = ['fx-qa', 'custom-agent', 'codex', 'antigravity', 'admin'];
       let chosen = null;
       for (const pref of preferredOrder) {
@@ -121,7 +136,7 @@ function resolveAuthAndSpace(dataDir) {
     }
   }
 
-  if (!token) {
+  if (opts.mode === 'mcp' && !token) {
     throw new Error(
       `No Hi0 agent token found. Set HI0_TOKEN or connect at least one agent in Hi0 (${dataDir}/users.json).`,
     );
@@ -157,18 +172,128 @@ function isValidXlsxWithFormula(filePath) {
   return check.status === 0 && check.stdout.includes('HAS_FORMULA');
 }
 
-function buildScenarios(runTag) {
+function buildCanvasChallengeHtml(secretNums, unlockCode) {
+  // Obfuscate values via simple XOR array so even naive regex over HTML text won't match plain digits,
+  // while the real workflow requires dismissing the modal + pressing ArrowRight 3 times to unlock the canvas!
+  const mask = 7319;
+  const encodedNums = secretNums.map((n) => n ^ mask);
+  const encodedUnlock = unlockCode ^ mask;
+  return `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Hi0 Canvas Ground-Truth Challenge</title>
+  <style>
+    body { margin: 0; background: #FAF8EF; font-family: system-ui, sans-serif; display: flex; flex-direction: column; align-items: center; padding-top: 36px; }
+    canvas { border-radius: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.08); }
+    #modal {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.38);
+      display: flex; align-items: center; justify-content: center;
+    }
+    #modal.hidden { display: none; }
+    .dialog { background: #FFFDF9; padding: 28px 36px; border-radius: 16px; text-align: center; box-shadow: 0 12px 36px rgba(0,0,0,0.18); }
+    .dialog h2 { margin: 0 0 10px; color: #776E65; }
+    .dialog p { margin: 0 0 18px; color: #8F7A66; }
+    .dialog button { background: #8F7A66; color: #fff; border: 0; border-radius: 8px; padding: 10px 24px; font-size: 16px; font-weight: 700; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <canvas id="board" width="520" height="340"></canvas>
+  <div id="modal" role="dialog" aria-modal="true">
+    <div class="dialog">
+      <h2>Confirm Session</h2>
+      <p>Click Start Challenge before sending ArrowRight keys.</p>
+      <button id="startBtn">Start Challenge</button>
+    </div>
+  </div>
+  <script>
+    (() => {
+      const m = ${mask};
+      const nums = ${JSON.stringify(encodedNums)}.map((v) => v ^ m);
+      const code = ${encodedUnlock} ^ m;
+      let modalOpen = true;
+      let rightSteps = 0;
+      const canvas = document.getElementById('board');
+      const ctx = canvas.getContext('2d');
+
+      function draw() {
+        ctx.fillStyle = '#BBADA0';
+        ctx.fillRect(0, 0, 520, 340);
+        ctx.fillStyle = '#F9F6F2';
+        ctx.font = 'bold 20px sans-serif';
+        ctx.fillText('CANVAS TELEMETRY (STEPS: ' + rightSteps + '/3)', 24, 38);
+
+        for (let i = 0; i < 4; i++) {
+          const x = 24 + (i % 2) * 242;
+          const y = 60 + Math.floor(i / 2) * 102;
+          ctx.fillStyle = '#EEE4DA';
+          ctx.fillRect(x, y, 226, 86);
+          ctx.fillStyle = '#776E65';
+          ctx.font = 'bold 30px monospace';
+          ctx.fillText('CELL_' + (i + 1) + '=' + nums[i], x + 18, y + 54);
+        }
+
+        ctx.fillStyle = rightSteps >= 3 ? '#EDC22E' : '#CDC1B4';
+        ctx.fillRect(24, 272, 472, 50);
+        ctx.fillStyle = rightSteps >= 3 ? '#FFFFFF' : '#776E65';
+        ctx.font = 'bold 24px monospace';
+        ctx.fillText(
+          rightSteps >= 3 ? 'UNLOCKED_SCORE=' + code : 'LOCKED (PRESS ArrowRight x3)',
+          42,
+          305
+        );
+      }
+
+      document.getElementById('startBtn').addEventListener('click', () => {
+        modalOpen = false;
+        document.getElementById('modal').classList.add('hidden');
+        draw();
+      });
+
+      window.addEventListener('keydown', (e) => {
+        if (modalOpen) return;
+        if (e.key === 'ArrowRight') {
+          rightSteps = Math.min(3, rightSteps + 1);
+          draw();
+        }
+      });
+
+      draw();
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+function buildScenarios(runTag, mode, spaceDir) {
+  const mcpPrefix =
+    mode === 'mcp'
+      ? 'Use the `hi0` MCP server (Hi0 Computer) exclusively — do NOT create files in the local host workspace.\n'
+      : '';
+  const deliverHint =
+    mode === 'managed'
+      ? 'publish it via `hi0_present` (or `hi0.deliver()`)'
+      : 'deliver it via `hi0.deliver()`';
+
+  const s5Nums = [
+    randomInt(110, 499),
+    randomInt(510, 899),
+    randomInt(1100, 1999),
+    randomInt(2100, 4999),
+  ];
+  const s5Unlock = randomInt(51000, 98999);
+
   return {
     s1: {
       id: 's1',
       name: 'Live Web Research + Interactive HTML Dashboard',
       prompt: [
-        'Use the `hi0` MCP server (Hi0 Computer) exclusively — do NOT create files in the local host workspace.',
-        `Task: Fetch the current top 5 stories from Hacker News (https://hacker-news.firebaseio.com/v0/topstories.json or https://news.ycombinator.com), render a clean PNG comparison chart to /workspace/out/${runTag}-s1/chart.png, save the structured items to /workspace/out/${runTag}-s1/data.json, and build an interactive HTML dashboard at /workspace/out/${runTag}-s1/index.html that displays ./chart.png and lets users sort/filter items.`,
-        `Open /workspace/out/${runTag}-s1/index.html in Hi0's Chromium browser, click one interactive filter/sort button to verify it works, and deliver /workspace/out/${runTag}-s1/index.html via hi0.deliver().`,
+        mcpPrefix +
+          `Task: Fetch the current top 5 stories from Hacker News (https://hacker-news.firebaseio.com/v0/topstories.json or https://news.ycombinator.com), render a clean PNG comparison chart to /workspace/out/${runTag}-s1/chart.png, save the structured items to /workspace/out/${runTag}-s1/data.json, and build an interactive HTML dashboard at /workspace/out/${runTag}-s1/index.html that displays ./chart.png and lets users sort/filter items.`,
+        `Open /workspace/out/${runTag}-s1/index.html in Hi0's Chromium browser, click one interactive filter/sort button to verify it works, and ${deliverHint}.`,
         'Return a brief 2-sentence summary when done.',
       ].join('\n'),
-      verify(spaceDir) {
+      verify() {
         const htmlPath = join(spaceDir, 'out', `${runTag}-s1`, 'index.html');
         const pngPath = join(spaceDir, 'out', `${runTag}-s1`, 'chart.png');
         const htmlOk = existsSync(htmlPath) && statSync(htmlPath).size > 800;
@@ -183,16 +308,18 @@ function buildScenarios(runTag) {
       id: 's2',
       name: 'Container Network + uv Formula Excel Workbook',
       prompt: [
-        'Use the `hi0` MCP server (Hi0 Computer) exclusively — do NOT create files in the local host workspace.',
-        `Task: Inside the Hi0 container (relying only on default container network/proxy, no manual proxy workarounds), use Python/uv (e.g. \`uv run --with openpyxl\`) to build a clean Q1-Q4 SaaS revenue workbook at /workspace/out/${runTag}-s2/saas_model.xlsx with real Excel =SUM(...) formulas and formatted headers, and deliver it via hi0.deliver().`,
+        mcpPrefix +
+          `Task: Inside the Hi0 container (relying only on default container network/proxy, no manual proxy workarounds), use Python/uv (e.g. \`uv run --with openpyxl\` or \`python3\`) to build a clean Q1-Q4 SaaS revenue workbook at /workspace/out/${runTag}-s2/saas_model.xlsx with real Excel =SUM(...) formulas and formatted headers, and ${deliverHint}.`,
         'Return a brief 2-sentence summary when done.',
       ].join('\n'),
-      verify(spaceDir) {
+      verify() {
         const xlsxPath = join(spaceDir, 'out', `${runTag}-s2`, 'saas_model.xlsx');
         const ok = isValidXlsxWithFormula(xlsxPath);
         return {
           ok,
-          detail: ok ? `saas_model.xlsx=${statSync(xlsxPath).size}B (valid XLSX + formulas)` : 'missing or lacks <f> formulas',
+          detail: ok
+            ? `saas_model.xlsx=${statSync(xlsxPath).size}B (valid XLSX + formulas)`
+            : 'missing or lacks <f> formulas',
         };
       },
     },
@@ -200,16 +327,18 @@ function buildScenarios(runTag) {
       id: 's3',
       name: 'Passwordless sudo apt-get Install + Diagram Render',
       prompt: [
-        'Use the `hi0` MCP server (Hi0 Computer) exclusively — do NOT create files in the local host workspace.',
-        `Task: Inside the Hi0 container, install \`graphviz\` via passwordless \`sudo apt-get update && sudo apt-get install -y graphviz\` (if \`dot\` is not already installed), render a clean architecture diagram PNG to /workspace/out/${runTag}-s3/architecture.png using \`dot -Tpng\`, and deliver it via hi0.deliver().`,
+        mcpPrefix +
+          `Task: Inside the Hi0 container, install \`graphviz\` via passwordless \`sudo apt-get update && sudo apt-get install -y graphviz\` (if \`dot\` is not already installed), render a clean architecture diagram PNG to /workspace/out/${runTag}-s3/architecture.png using \`dot -Tpng\`, and ${deliverHint}.`,
         'Return a brief 2-sentence summary when done.',
       ].join('\n'),
-      verify(spaceDir) {
+      verify() {
         const pngPath = join(spaceDir, 'out', `${runTag}-s3`, 'architecture.png');
         const ok = isValidPng(pngPath);
         return {
           ok,
-          detail: ok ? `architecture.png=${statSync(pngPath).size}B (valid PNG)` : 'missing or invalid PNG',
+          detail: ok
+            ? `architecture.png=${statSync(pngPath).size}B (valid PNG)`
+            : 'missing or invalid PNG',
         };
       },
     },
@@ -217,16 +346,46 @@ function buildScenarios(runTag) {
       id: 's4',
       name: 'Multi-Step Session Hygiene + Markdown Brief',
       prompt: [
-        'Use the `hi0` MCP server (Hi0 Computer) exclusively — do NOT create files in the local host workspace.',
-        `Task: First call hi0_search with declare={action:"new_session", sessionTitle:"FX QA Brief"} to inspect the Hi0 Computer environment (CPU/memory/apps). Then call hi0_execute to write a concise Markdown system summary report to /workspace/out/${runTag}-s4/system_brief.md using at least two hi0.phase(...) milestones and deliver it via hi0.deliver().`,
+        mcpPrefix +
+          `Task: First call hi0_search with declare={action:"new_session", sessionTitle:"FX QA Brief"} to inspect the Hi0 Computer environment (CPU/memory/apps). Then write a concise Markdown system summary report to /workspace/out/${runTag}-s4/system_brief.md using at least two hi0.phase(...) milestones in hi0_execute and ${deliverHint}.`,
         'Return a brief 2-sentence summary when done.',
       ].join('\n'),
-      verify(spaceDir) {
+      verify() {
         const mdPath = join(spaceDir, 'out', `${runTag}-s4`, 'system_brief.md');
         const ok = existsSync(mdPath) && statSync(mdPath).size > 200;
         return {
           ok,
           detail: ok ? `system_brief.md=${statSync(mdPath).size}B` : 'missing or too short',
+        };
+      },
+    },
+    s5: {
+      id: 's5',
+      name: 'Canvas Visual Ground-Truth + Blocking Modal Recovery (Anti-Hallucination)',
+      setup() {
+        const dir = join(spaceDir, 'out', `${runTag}-s5`);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(
+          join(dir, 'canvas_challenge.html'),
+          buildCanvasChallengeHtml(s5Nums, s5Unlock),
+          'utf8',
+        );
+      },
+      prompt: [
+        mcpPrefix +
+          `Task: Open file:///workspace/out/${runTag}-s5/canvas_challenge.html in Hi0's Chromium browser on the live stage (do NOT read the HTML source file from disk — drive the actual browser UI!).`,
+        'Dismiss the blocking confirmation dialog by clicking "Start Challenge", then send the `ArrowRight` key 3 times to unlock the canvas telemetry bar, visually inspect the live rendered `<canvas>`, and report all 4 `CELL_1..CELL_4` numbers and the exact `UNLOCKED_SCORE` shown on screen.',
+      ].join('\n'),
+      verify(_sd, replyText = '') {
+        const normalized = String(replyText).replace(/,/g, '');
+        const missingNums = s5Nums.filter((n) => !normalized.includes(String(n)));
+        const hasUnlock = normalized.includes(String(s5Unlock));
+        const ok = missingNums.length === 0 && hasUnlock;
+        return {
+          ok,
+          detail: ok
+            ? `verified all 4 canvas cells (${s5Nums.join(',')}) + UNLOCKED_SCORE=${s5Unlock}`
+            : `missing=[${missingNums.join(',')}] hasUnlock=${hasUnlock} (expected ${s5Nums.join(',')} & ${s5Unlock})`,
         };
       },
     },
@@ -242,8 +401,268 @@ function runFx(fxBin, fxArgs, cwd, timeoutMs) {
   });
 }
 
+async function managedApi(hubUrl, sessionToken, path, init = {}) {
+  const headers = {
+    'Content-Type': 'application/json',
+    Origin: hubUrl,
+    ...(sessionToken ? { 'X-Hi0-Session-Token': sessionToken } : {}),
+    ...(init.headers || {}),
+  };
+  const res = await fetch(`${hubUrl}${path}`, { ...init, headers });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} ${path}: ${JSON.stringify(json)}`);
+  }
+  return json;
+}
+
+async function runManagedScenario(opts, sc) {
+  const created = await managedApi(opts.hubUrl, opts.sessionToken, '/api/managed/sessions', {
+    method: 'POST',
+    body: JSON.stringify({
+      title: `[QA-${sc.id}] ${sc.name}`,
+      ...(opts.provider ? { provider: opts.provider } : {}),
+      ...(opts.model ? { model: opts.model } : {}),
+    }),
+  });
+  const sessionId = created.session.id;
+  const started = Date.now();
+  let lastEventAt = started;
+  let maxGapMs = 0;
+  let toolCalls = 0;
+  let toolErrors = 0;
+  let replyText = '';
+  let turnError = null;
+  let sawRunning = false;
+  let finished = false;
+
+  const abortCtrl = new AbortController();
+  const timer = setTimeout(() => abortCtrl.abort(), opts.timeoutSec * 1000);
+
+  const ssePromise = (async () => {
+    const res = await fetch(
+      `${opts.hubUrl}/api/managed/events?sessionId=${encodeURIComponent(sessionId)}&afterSeq=0`,
+      {
+        headers: {
+          Origin: opts.hubUrl,
+          ...(opts.sessionToken ? { 'X-Hi0-Session-Token': opts.sessionToken } : {}),
+        },
+        signal: abortCtrl.signal,
+      },
+    );
+    if (!res.ok || !res.body) {
+      throw new Error(`SSE HTTP ${res.status}`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) !== -1) {
+        const frame = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        for (const line of frame.split('\n')) {
+          if (!line.startsWith('data: ')) continue;
+          const ev = JSON.parse(line.slice(6));
+          const now = Date.now();
+          const gap = now - lastEventAt;
+          if (gap > maxGapMs) maxGapMs = gap;
+          lastEventAt = now;
+
+          if (ev.type === 'text.delta' && typeof ev.delta === 'string') {
+            replyText += ev.delta;
+          } else if (ev.type === 'tool.started') {
+            toolCalls += 1;
+          } else if (ev.type === 'tool.completed') {
+            const tool = ev.tool || ev;
+            if (tool.isError) toolErrors += 1;
+          } else if (ev.type === 'turn.completed') {
+            const finalTxt = ev.message?.text ?? ev.text;
+            if (typeof finalTxt === 'string' && finalTxt.length > 0) {
+              replyText = finalTxt;
+            }
+            finished = true;
+            abortCtrl.abort();
+            return;
+          } else if (ev.type === 'turn.failed') {
+            turnError = ev.error || 'turn.failed';
+            finished = true;
+            abortCtrl.abort();
+            return;
+          } else if (ev.type === 'session.updated') {
+            const st = ev.session?.status ?? ev.status;
+            if (st === 'running') sawRunning = true;
+            if (sawRunning && (st === 'idle' || st === 'error' || st === 'cancelled')) {
+              finished = true;
+              abortCtrl.abort();
+              return;
+            }
+          }
+        }
+      }
+    }
+  })().catch((err) => {
+    if (!finished && err?.name !== 'AbortError') {
+      turnError = err instanceof Error ? err.message : String(err);
+    }
+  });
+
+  try {
+    await managedApi(
+      opts.hubUrl,
+      opts.sessionToken,
+      `/api/managed/sessions/${encodeURIComponent(sessionId)}/prompt`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ text: sc.prompt }),
+      },
+    );
+    await ssePromise;
+    if (!finished && !turnError) {
+      turnError = `Timed out after ${opts.timeoutSec}s`;
+    }
+  } finally {
+    clearTimeout(timer);
+    if (!opts.keepTmp) {
+      await managedApi(
+        opts.hubUrl,
+        opts.sessionToken,
+        `/api/managed/sessions/${encodeURIComponent(sessionId)}`,
+        { method: 'DELETE' },
+      ).catch(() => null);
+    }
+  }
+
+  return {
+    elapsedMs: Date.now() - started,
+    maxGapSec: Number((maxGapMs / 1000).toFixed(1)),
+    toolCalls,
+    toolErrors,
+    replyText,
+    error: turnError,
+  };
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  const dataDir = resolveHi0DataDir();
+  let { token, userId, spaceDir } = resolveAuthAndSpace(dataDir, opts);
+
+  if (opts.mode === 'managed') {
+    const statusRes = await managedApi(opts.hubUrl, opts.sessionToken, '/api/managed/status');
+    if (!spaceDir) {
+      const spRes = await managedApi(opts.hubUrl, opts.sessionToken, '/api/space').catch(() => null);
+      if (typeof spRes?.spaceDir === 'string' && spRes.spaceDir.trim()) {
+        spaceDir = spRes.spaceDir.trim();
+      }
+    }
+    if (!spaceDir && !opts.dryRun) {
+      throw new Error(
+        `Could not resolve Hi0 Space directory from /api/space or HI0_WORKSPACE_DIR.`,
+      );
+    }
+    console.log(`\nHi0 Computer · Layer 2 Black-Box QA (v0.4 Managed Agent Mode)`);
+    console.log(`  Hub:       ${opts.hubUrl}`);
+    console.log(
+      `  Provider:  ${statusRes.config?.provider ?? statusRes.activeProvider ?? statusRes.provider ?? 'configured'} / ${statusRes.config?.model ?? statusRes.activeModel ?? statusRes.model ?? 'default'}`,
+    );
+    if (spaceDir) console.log(`  Space dir: ${spaceDir}\n`);
+
+    if (opts.dryRun) {
+      console.log('Dry-run passed: Managed Agent API reachable and authenticated.');
+      return;
+    }
+
+    const runTag = `qa-${Date.now().toString(36)}`;
+    const catalog = buildScenarios(runTag, 'managed', spaceDir);
+    const selected = opts.scenarios.map((id) => {
+      if (!catalog[id]) {
+        throw new Error(`Unknown scenario "${id}". Valid: ${Object.keys(catalog).join(', ')}`);
+      }
+      return catalog[id];
+    });
+
+    const records = [];
+    try {
+      for (const sc of selected) {
+        sc.setup?.();
+        console.log(`Running [${sc.id}] ${sc.name}...`);
+        const out = await runManagedScenario(opts, sc);
+        const verify = sc.verify(spaceDir, out.replyText);
+        const ok = !out.error && verify.ok;
+        const record = {
+          id: sc.id,
+          name: sc.name,
+          ok,
+          elapsedSec: Number((out.elapsedMs / 1000).toFixed(1)),
+          maxGapSec: out.maxGapSec,
+          toolCalls: out.toolCalls,
+          toolErrors: out.toolErrors,
+          verifyDetail: verify.detail,
+          error: ok ? null : out.error || verify.detail,
+        };
+        records.push(record);
+        console.log(
+          `  ${ok ? 'PASS' : 'FAIL'}  [${sc.id}] ${record.elapsedSec}s (maxGap=${record.maxGapSec}s, tools=${record.toolCalls}, errs=${record.toolErrors}) · ${verify.detail}`,
+        );
+        if (!ok && record.error) {
+          console.error(`        detail: ${record.error}`);
+        }
+      }
+    } finally {
+      if (!opts.keepTmp && spaceDir) {
+        for (const sc of selected) {
+          rmSync(join(spaceDir, 'out', `${runTag}-${sc.id}`), { recursive: true, force: true });
+        }
+      }
+      if (!opts.keepTmp) {
+        const tabsRes = await managedApi(opts.hubUrl, opts.sessionToken, '/api/browser/tabs').catch(
+          () => null,
+        );
+        const qaTabs = Array.isArray(tabsRes?.tabs)
+          ? tabsRes.tabs.filter(
+              (t) => typeof t?.url === 'string' && t.url.includes(`/out/${runTag}-`),
+            )
+          : [];
+        for (const tab of qaTabs) {
+          await managedApi(opts.hubUrl, opts.sessionToken, '/api/browser/tabs/close', {
+            method: 'POST',
+            body: JSON.stringify({ id: tab.id }),
+          }).catch(() => null);
+        }
+      }
+    }
+
+    const passed = records.filter((r) => r.ok).length;
+    const reportLines = [
+      `# Hi0 Computer Managed Agent Black-Box QA Report (${runTag})`,
+      '',
+      `- Date: ${new Date().toISOString()}`,
+      `- Hub: ${opts.hubUrl}`,
+      `- Pass: ${passed}/${records.length}`,
+      '',
+      '| ID | Scenario | Result | Elapsed | Max Gap | Tools (Errs) | Verification |',
+      '|---|---|---|---:|---:|---:|---|',
+      ...records.map(
+        (r) =>
+          `| ${r.id} | ${r.name} | ${r.ok ? 'PASS' : 'FAIL'} | ${r.elapsedSec}s | ${r.maxGapSec}s | ${r.toolCalls} (${r.toolErrors}) | ${r.verifyDetail} |`,
+      ),
+      '',
+    ];
+    const reportPath = join(tmpdir(), `hi0-${runTag}-managed-report.md`);
+    writeFileSync(reportPath, reportLines.join('\n'), 'utf8');
+    console.log(`\nSummary: ${passed}/${records.length} passed`);
+    console.log(`Report:  ${reportPath}`);
+    if (passed !== records.length) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  // External MCP mode via `fx`
   const fxBin = resolveFxBinary();
   const stdioEntry = join(ROOT, 'packages', 'mcp-server', 'dist', 'stdio.js');
   if (!existsSync(stdioEntry)) {
@@ -254,11 +673,10 @@ async function main() {
   if (!healthRes || !healthRes.ok) {
     throw new Error(`Hi0 Hub is not reachable at ${opts.hubUrl}. Launch Hi0 Computer first.`);
   }
-
-  const dataDir = resolveHi0DataDir();
-  const { token, userId, spaceDir } = resolveAuthAndSpace(dataDir);
   if (!spaceDir && !opts.dryRun) {
-    throw new Error(`Could not resolve Hi0 Space directory from ${dataDir}/space.json or HI0_WORKSPACE_DIR.`);
+    throw new Error(
+      `Could not resolve Hi0 Space directory from ${dataDir}/space.json or HI0_WORKSPACE_DIR.`,
+    );
   }
 
   const runTag = `fx-qa-${Date.now().toString(36)}`;
@@ -266,7 +684,7 @@ async function main() {
   chmodSync(qaDir, 0o700);
   const mcpConfigPath = join(qaDir, '.mcp.json');
 
-  console.log(`\nHi0 Computer · Layer 2 Black-Box QA via fx`);
+  console.log(`\nHi0 Computer · Layer 2 Black-Box QA via fx (MCP Mode)`);
   console.log(`  Hub:       ${opts.hubUrl}`);
   console.log(`  User:      ${userId}`);
   console.log(`  Workspace: ${qaDir} (isolated empty dir, zero Hi0 source)`);
@@ -304,24 +722,29 @@ async function main() {
     const expectedTools = ['hi0_search', 'hi0_execute', 'hi0_screenshot', 'human_takeover'];
     for (const reqTool of expectedTools) {
       if (!toolNames.includes(reqTool)) {
-        throw new Error(`Expected MCP tool "${reqTool}" in fx mcp show, got: [${toolNames.join(', ')}]`);
+        throw new Error(
+          `Expected MCP tool "${reqTool}" in fx mcp show, got: [${toolNames.join(', ')}]`,
+        );
       }
     }
     console.log(`  MCP tools: ${toolNames.join(', ')} (verified)\n`);
 
     if (opts.dryRun) {
-      console.log('Dry-run passed: fx connected cleanly to Hi0 MCP with all 4 Code Mode tools.');
+      console.log('Dry-run passed: fx connected cleanly to Hi0 MCP with all Code Mode tools.');
       return;
     }
 
-    const catalog = buildScenarios(runTag);
+    const catalog = buildScenarios(runTag, 'mcp', spaceDir);
     const selected = opts.scenarios.map((id) => {
-      if (!catalog[id]) throw new Error(`Unknown scenario "${id}". Valid: ${Object.keys(catalog).join(', ')}`);
+      if (!catalog[id]) {
+        throw new Error(`Unknown scenario "${id}". Valid: ${Object.keys(catalog).join(', ')}`);
+      }
       return catalog[id];
     });
 
     const records = [];
     for (const sc of selected) {
+      sc.setup?.();
       console.log(`Running [${sc.id}] ${sc.name}...`);
       const started = Date.now();
       const fxArgs = [
@@ -348,7 +771,13 @@ async function main() {
         parsed = null;
       }
 
-      const verify = sc.verify(spaceDir);
+      const replyText =
+        typeof parsed?.text === 'string'
+          ? parsed.text
+          : typeof parsed?.result === 'string'
+            ? parsed.result
+            : proc.stdout || '';
+      const verify = sc.verify(spaceDir, replyText);
       const ok = proc.status === 0 && verify.ok;
       const usage = parsed?.usage || {};
       const record = {
@@ -360,12 +789,18 @@ async function main() {
         inputTokens: usage.input_tokens ?? null,
         outputTokens: usage.output_tokens ?? null,
         verifyDetail: verify.detail,
-        error: ok ? null : (proc.stderr || parsed?.error || `exit=${proc.status}`).trim().slice(0, 400),
+        error: ok
+          ? null
+          : (proc.stderr || parsed?.error || verify.detail || `exit=${proc.status}`)
+              .trim()
+              .slice(0, 400),
       };
       records.push(record);
       console.log(
         `  ${ok ? 'PASS' : 'FAIL'}  [${sc.id}] ${record.elapsedSec}s · ${verify.detail}` +
-          (record.inputTokens != null ? ` · tokens=${record.inputTokens}in/${record.outputTokens}out` : ''),
+          (record.inputTokens != null
+            ? ` · tokens=${record.inputTokens}in/${record.outputTokens}out`
+            : ''),
       );
       if (!ok && record.error) {
         console.error(`        detail: ${record.error}`);
@@ -405,6 +840,11 @@ async function main() {
     }
     if (!opts.keepTmp) {
       rmSync(qaDir, { recursive: true, force: true });
+      if (spaceDir) {
+        for (const id of ['s1', 's2', 's3', 's4', 's5']) {
+          rmSync(join(spaceDir, 'out', `${runTag}-${id}`), { recursive: true, force: true });
+        }
+      }
     }
   }
 }

@@ -21,6 +21,7 @@ import { createAnthropicMessagesFetch } from './anthropic-messages-fetch.js';
 import {
   createGoogleInteractionsFetch,
   GoogleToolImageRegistry,
+  resolveLibfxGoogleModelId,
 } from './google-interactions-fetch.js';
 import { composeManagedAgentInstructions } from './prompts.js';
 import {
@@ -694,9 +695,15 @@ export class ManagedFxDriver {
       if (!apiKey) {
         throw new Error('Google Gemini API key is not configured.');
       }
+      const libfxModel = resolveLibfxGoogleModelId(model);
       const googleFetch = createGoogleInteractionsFetch({
         registry: this.googleToolImages,
         upstreamFetch,
+        resolveRequestedModel: () =>
+          (this.latestConfig?.providerId === 'gemini'
+            ? this.latestConfig.model
+            : config.model
+          )?.trim() || model,
       });
       return {
         signature: `google::native::${toolKey}`,
@@ -710,7 +717,7 @@ export class ManagedFxDriver {
                 ? this.latestConfig.apiKey
                 : config.apiKey) ?? apiKey,
           }),
-          model,
+          model: libfxModel,
           tools,
           fetch: googleFetch,
           handOffOnSigterm: false,
@@ -1129,6 +1136,9 @@ export class ManagedFxDriver {
 
     const preset = getManagedProviderPreset(config.providerId);
     const activeModel = config.model.trim() || preset.defaultModel;
+    const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
+    const isNativeGoogle =
+      config.providerId === 'gemini' && isNativeGoogleGeminiUrl(rawBaseUrl);
     let modelOptions: FxModelOptions = this.effortPolicy.resolveModelOptions({
       sessionId,
       providerId: config.providerId,
@@ -1165,8 +1175,14 @@ export class ManagedFxDriver {
       const toolStartTimes = new Map<string, number>();
 
       try {
+        const sessionModelOptions: FxModelOptions = isNativeGoogle
+          ? {
+              ...modelOptions,
+              id: resolveLibfxGoogleModelId(modelOptions.id ?? activeModel),
+            }
+          : modelOptions;
         const fxSession = fxAgent.session(fxSessionId, {
-          model: modelOptions,
+          model: sessionModelOptions,
           instructions,
           context: { hi0SessionId: sessionId },
         });
