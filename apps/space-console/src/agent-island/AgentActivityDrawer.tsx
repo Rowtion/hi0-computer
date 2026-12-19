@@ -51,6 +51,13 @@ import {
   RollingNumber,
   resolvePixelVariantForPhase,
 } from './MotionPrimitives';
+import {
+  NeedsYouTray,
+  countNeedsYouDecisions,
+  isTrustedPhysicalEvent,
+  type NeedsYouApprovalItem,
+} from './NeedsYouTray';
+import type { ManagedQuestionRequest } from '../managed-agent/types';
 import './dynamic-island-morph.css';
 
 export interface AgentActivityDrawerProps {
@@ -72,6 +79,25 @@ export interface AgentActivityDrawerProps {
   hostMcpClients?: HostMcpClientStatus[];
   customAgentUsers?: IslandCustomAgentUser[];
   onAgentChanged?: () => void;
+  /** Single-source Built-in Managed Agent live execution state */
+  managedRunning?: boolean;
+  managedStatusSummary?: string | null;
+  managedPhaseKind?: LiveActivityEntry['phaseKind'] | null;
+  managedStepBadge?: string | null;
+  onStopManaged?: () => void;
+  /** Unified "Needs You" decision inputs */
+  pendingQuestion?: ManagedQuestionRequest | null;
+  onAnswerQuestion?: (
+    requestId: string,
+    answers: Record<string, string | string[]>,
+    action?: 'answered' | 'declined',
+  ) => Promise<unknown> | void;
+  takeoverReason?: string | null;
+  pendingApprovals?: readonly NeedsYouApprovalItem[];
+  onDecideApproval?: (
+    id: string,
+    decision: 'approve' | 'deny',
+  ) => Promise<unknown> | void;
   blockedNotice: BlockedAgentNotice | null;
   blockedEgressDomain?: string | null;
   onQuickAllowDomain?: (domain: string) => Promise<void> | void;
@@ -186,6 +212,16 @@ export function AgentActivityDrawer({
   hostMcpClients = [],
   customAgentUsers = [],
   onAgentChanged,
+  managedRunning = false,
+  managedStatusSummary = null,
+  managedPhaseKind = null,
+  managedStepBadge = null,
+  onStopManaged,
+  pendingQuestion = null,
+  onAnswerQuestion,
+  takeoverReason = null,
+  pendingApprovals,
+  onDecideApproval,
   blockedNotice,
   blockedEgressDomain,
   onQuickAllowDomain,
@@ -321,7 +357,7 @@ export function AgentActivityDrawer({
   const [recentlyRunning, setRecentlyRunning] = useState(false);
   const prevRunningRef = useRef(false);
   useEffect(() => {
-    const isRunning = Boolean(runningEntry);
+    const isRunning = Boolean(runningEntry) || Boolean(managedRunning);
     if (isRunning) {
       prevRunningRef.current = true;
       setRecentlyRunning(false);
@@ -334,18 +370,105 @@ export function AgentActivityDrawer({
       setRecentlyRunning(false);
     }, 1800);
     return () => window.clearTimeout(timer);
-  }, [runningEntry]);
+  }, [managedRunning, runningEntry]);
+
+  // Optional host connector approvals poller when `pendingApprovals` prop is uncontrolled
+  const [polledApprovals, setPolledApprovals] = useState<NeedsYouApprovalItem[]>([]);
+  const [decidingApprovalId, setDecidingApprovalId] = useState<string | null>(null);
+  useEffect(() => {
+    if (embedMode || pendingApprovals !== undefined) {
+      setPolledApprovals([]);
+      return;
+    }
+    if (typeof window === 'undefined' || typeof fetch !== 'function') return;
+    let cancelled = false;
+    let endpointUnsupported = false;
+    const pollApprovals = async () => {
+      if (endpointUnsupported) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      try {
+        const res = await hubFetch('/api/connectors/approvals');
+        if (cancelled) return;
+        if (res.status === 404) {
+          endpointUnsupported = true;
+          return;
+        }
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          approvals?: NeedsYouApprovalItem[];
+          pending?: NeedsYouApprovalItem[];
+          items?: NeedsYouApprovalItem[];
+        };
+        if (cancelled || data?.ok === false) return;
+        const list = data.approvals ?? data.pending ?? data.items ?? [];
+        setPolledApprovals(Array.isArray(list) ? list : []);
+      } catch {
+        // Ignore offline/transient fetch errors
+      }
+    };
+    void pollApprovals();
+    const timer = window.setInterval(() => void pollApprovals(), 4_500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [embedMode, pendingApprovals]);
+
+  const activeApprovals = pendingApprovals ?? polledApprovals;
+
+  const handleDecideApproval = async (id: string, decision: 'approve' | 'deny') => {
+    if (decidingApprovalId) return;
+    setDecidingApprovalId(id);
+    try {
+      if (onDecideApproval) {
+        await Promise.resolve(onDecideApproval(id, decision));
+      } else {
+        const res = await hubFetch(`/api/connectors/approvals/${encodeURIComponent(id)}/decide`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ decision }),
+        });
+        if (res.ok) {
+          setPolledApprovals((prev) => prev.filter((item) => item.id !== id));
+        }
+      }
+    } finally {
+      setDecidingApprovalId(null);
+    }
+  };
 
   const isPaused = controlState === 'PAUSED';
   const isAwaitingHuman = controlState === 'AWAITING_HUMAN';
   const isHumanLocked = controlState === 'HUMAN_TAKEOVER' && controlLocked;
   const isLockedMode = isHumanLocked || isAwaitingHuman;
   const isAgentShieldActive = controlState === 'AGENT_CONTROL' || agentStageActive;
-  const isVisuallyWorking = Boolean(runningEntry) || recentlyRunning || isAgentShieldActive;
+  const isVisuallyWorking =
+    Boolean(runningEntry) || recentlyRunning || isAgentShieldActive || Boolean(managedRunning);
+
+  const activeBlockedNotice = isBlocked ? blockedNotice : null;
+  const needsYouCount = countNeedsYouDecisions({
+    pendingQuestion,
+    awaitingHuman: isAwaitingHuman,
+    blockedNotice: activeBlockedNotice,
+    blockedEgressDomain: activeBlockedDomain,
+    pendingApprovals: activeApprovals,
+  });
+
+  const decisionSig = `${pendingQuestion?.requestId ?? ''}|${isAwaitingHuman ? '1' : '0'}|${activeBlockedNotice ? '1' : '0'}|${activeBlockedDomain ?? ''}|${activeApprovals.map((a) => a.id).join(',')}`;
+  const [collapsedDecisionSig, setCollapsedDecisionSig] = useState<string | null>(null);
+  const needsYouCollapsed = needsYouCount > 0 && collapsedDecisionSig === decisionSig;
 
   const hasHistoryOrOutputs = entries.length > 0 || recentOutputs.length > 0;
   const isUnconnectedSystem = mcpClientsLoaded && connectedAgentCount === 0;
   const isEmptyUnconnected = isUnconnectedSystem && !hasHistoryOrOutputs;
+  const isSereneIdle =
+    !open &&
+    needsYouCount === 0 &&
+    !isPaused &&
+    !isLockedMode &&
+    !isVisuallyWorking &&
+    !isUnconnectedSystem;
 
   useEffect(() => {
     if (open && !prevOpenRef.current) {
@@ -356,18 +479,27 @@ export function AgentActivityDrawer({
     prevOpenRef.current = open;
   }, [open, isEmptyUnconnected]);
 
-  const islandState: 'blocked' | 'paused' | 'locked' | 'working' | 'unconnected' | 'ready' =
+  const islandState:
+    | 'blocked'
+    | 'needs-you'
+    | 'paused'
+    | 'locked'
+    | 'working'
+    | 'unconnected'
+    | 'ready' =
     activeBlockedDomain || isBlocked
       ? 'blocked'
-      : isPaused
-        ? 'paused'
-        : isLockedMode
-          ? 'locked'
-          : isVisuallyWorking
-            ? 'working'
-            : isUnconnectedSystem
-              ? 'unconnected'
-              : 'ready';
+      : needsYouCount > 0
+        ? 'needs-you'
+        : isPaused
+          ? 'paused'
+          : isLockedMode
+            ? 'locked'
+            : isVisuallyWorking
+              ? 'working'
+              : isUnconnectedSystem
+                ? 'unconnected'
+                : 'ready';
 
   useEffect(() => {
     if (!open) return;
@@ -461,6 +593,7 @@ export function AgentActivityDrawer({
     : { type: 'spring' as const, stiffness: 400, damping: 30, mass: 0.8 };
 
   const activePhaseKind =
+    managedPhaseKind ??
     runningEntry?.phaseKind ??
     liveHierarchies[0]?.phases.find((p) => p.id === liveHierarchies[0]?.activePhaseId)?.kind ??
     liveHierarchies[0]?.phases[liveHierarchies[0].phases.length - 1]?.kind ??
@@ -473,39 +606,39 @@ export function AgentActivityDrawer({
     | 'locked'
     | 'compact'
     | 'expanded'
-    | 'alert'
-    | 'egress-blocked' = open
+    | 'needs-you'
+    | 'needs-you-pill' = open
     ? 'expanded'
-    : activeBlockedDomain
-      ? 'egress-blocked'
-      : isBlocked && blockedNotice
-        ? 'alert'
-        : isPaused
-          ? 'paused'
-          : isLockedMode
-            ? 'locked'
-            : isVisuallyWorking
-              ? 'compact'
-              : isUnconnectedSystem
-                ? 'unconnected'
-                : 'idle';
+    : needsYouCount > 0
+      ? needsYouCollapsed
+        ? 'needs-you-pill'
+        : 'needs-you'
+      : isPaused
+        ? 'paused'
+        : isLockedMode
+          ? 'locked'
+          : isVisuallyWorking
+            ? 'compact'
+            : isUnconnectedSystem
+              ? 'unconnected'
+              : 'idle';
 
   const targetWidth: number | 'auto' =
     morphMode === 'expanded'
       ? expandedView === 'connect'
         ? 472
         : 520
-      : morphMode === 'alert' || morphMode === 'egress-blocked'
-        ? 356
+      : morphMode === 'needs-you'
+        ? 444
         : morphMode === 'compact'
           ? 430
           : 'auto';
 
   const targetHeight: number | 'auto' =
-    morphMode === 'expanded'
+    morphMode === 'expanded' || morphMode === 'needs-you'
       ? 'auto'
-      : morphMode === 'alert' || morphMode === 'egress-blocked'
-        ? 40
+      : isSereneIdle
+        ? 28
         : 36;
 
   const targetRadius =
@@ -513,34 +646,41 @@ export function AgentActivityDrawer({
       ? expandedView === 'connect'
         ? 24
         : 22
-      : morphMode === 'alert' || morphMode === 'egress-blocked'
-        ? 20
-        : 18;
+      : morphMode === 'needs-you'
+        ? 22
+        : isSereneIdle
+          ? 14
+          : 18;
 
   const latestPhaseTitle =
     liveHierarchies[0]?.phases[liveHierarchies[0].phases.length - 1]?.title;
 
-  const rawCompactTitle = runningCodeModeEntry
-    ? runningCodeModeEntry.phaseTitle ||
-      latestPhaseTitle ||
-      runningCodeModeEntry.turnTitle ||
-      formatActivitySummary(runningCodeModeEntry, locale)
-    : runningEntry
-      ? runningEntry.phaseTitle ||
-        runningEntry.turnTitle ||
-        formatActivitySummary(runningEntry, locale)
-      : isLockedMode
-        ? controlState === 'AWAITING_HUMAN'
-          ? t('desktop.control.awaitingHuman')
-          : t('drawer.state.locked')
-        : isAgentShieldActive
-          ? latestPhaseTitle ||
-            liveHierarchies[0]?.traceTitle ||
-            entries[0]?.phaseTitle ||
-            (entries[0] ? formatActivitySummary(entries[0], locale) : t('drawer.state.agentManaging'))
-          : liveHierarchies[0]?.traceTitle ||
-            entries[0]?.phaseTitle ||
-            (entries[0] ? formatActivitySummary(entries[0], locale) : t('drawer.state.hi0Ready'));
+  const rawCompactTitle =
+    managedRunning && managedStatusSummary
+      ? managedStatusSummary
+      : runningCodeModeEntry
+        ? runningCodeModeEntry.phaseTitle ||
+          latestPhaseTitle ||
+          runningCodeModeEntry.turnTitle ||
+          formatActivitySummary(runningCodeModeEntry, locale)
+        : runningEntry
+          ? runningEntry.phaseTitle ||
+            runningEntry.turnTitle ||
+            formatActivitySummary(runningEntry, locale)
+          : managedRunning
+            ? t('managed.stage.thinking')
+            : isLockedMode
+              ? controlState === 'AWAITING_HUMAN'
+                ? t('desktop.control.awaitingHuman')
+                : t('drawer.state.locked')
+              : isAgentShieldActive
+                ? latestPhaseTitle ||
+                  liveHierarchies[0]?.traceTitle ||
+                  entries[0]?.phaseTitle ||
+                  (entries[0] ? formatActivitySummary(entries[0], locale) : t('drawer.state.agentManaging'))
+                : liveHierarchies[0]?.traceTitle ||
+                  entries[0]?.phaseTitle ||
+                  (entries[0] ? formatActivitySummary(entries[0], locale) : t('drawer.state.hi0Ready'));
 
   // Throttle high-frequency nested tool label churn (e.g. 20Hz loops) so MorphingLabel never strobes,
   // while updating immediately on explicit phase milestones or mode transitions.
@@ -568,13 +708,17 @@ export function AgentActivityDrawer({
   }, [rawCompactTitle, compactTitle, isVisuallyWorking, runningCodeModeEntry?.phaseTitle, latestPhaseTitle]);
 
   const compactBadge =
-    runningEntry?.planStepIndex && runningEntry?.planTotalSteps
+    managedStepBadge ??
+    (runningEntry?.planStepIndex && runningEntry?.planTotalSteps
       ? `${runningEntry.planStepIndex}/${runningEntry.planTotalSteps}`
       : liveHierarchies[0]?.plan
         ? `${liveHierarchies[0].plan.currentStepIndex}/${liveHierarchies[0].plan.totalSteps}`
         : entries.length > 0
           ? String(entries.length)
-          : null;
+          : null);
+
+  const stopActionHandler =
+    managedRunning && onStopManaged ? onStopManaged : onPauseAgent;
 
   return (
     <div
@@ -590,8 +734,9 @@ export function AgentActivityDrawer({
           <motion.div
             layout={!reducedMotion}
             className="hi0-di-shell"
-            data-state={morphMode === 'alert' ? 'blocked' : islandState}
-            data-locked={isLockedMode ? 'true' : undefined}
+            data-state={islandState}
+            data-locked={isLockedMode || needsYouCount > 0 ? 'true' : undefined}
+            data-serene={isSereneIdle ? 'true' : undefined}
             data-mode={morphMode}
             data-open={open}
             style={{
@@ -605,65 +750,31 @@ export function AgentActivityDrawer({
             <span className="hi0-island__rim" aria-hidden="true" />
 
             <AnimatePresence mode="popLayout" initial={false}>
-              {morphMode === 'egress-blocked' && activeBlockedDomain ? (
+              {morphMode === 'needs-you' ? (
                 <motion.div
-                  key="mode-egress-blocked"
+                  key="mode-needs-you"
                   layout={reducedMotion ? false : 'position'}
-                  className="hi0-di-alert"
+                  className="hi0-di-needs-you-wrap"
                   initial={{ opacity: 0 }}
                   animate={{
                     opacity: 1,
-                    transition: { delay: reducedMotion ? 0 : 0.04, duration: 0.16, ease: [0.16, 1, 0.3, 1] },
+                    transition: {
+                      delay: reducedMotion ? 0 : 0.04,
+                      duration: 0.16,
+                      ease: [0.16, 1, 0.3, 1],
+                    },
                   }}
                   exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
                 >
-                  <span className="hi0-di-alert__ring" aria-hidden="true">
-                    <ShieldAlert size={14} />
-                  </span>
-                  <span className="hi0-di-alert__text" onClick={() => onOpenChange(true)}>
-                    {t('drawer.state.blockedDomain', { domain: activeBlockedDomain })}
-                  </span>
-                  <button
-                    type="button"
-                    className="hi0-di-alert__cta"
-                    data-action="allow-domain"
-                    disabled={allowingDomain}
-                    onClick={() => void handleAllowBlockedDomain(activeBlockedDomain)}
-                  >
-                    {t('drawer.action.allowDomain')}
-                  </button>
-                  <button
-                    type="button"
-                    className="hi0-di-micro-btn"
-                    aria-label={t('drawer.action.dismissRequestAria')}
-                    onClick={() => setDismissedBlockedDomain(activeBlockedDomain)}
-                  >
-                    <X size={13} aria-hidden="true" />
-                  </button>
-                </motion.div>
-              ) : morphMode === 'alert' && blockedNotice ? (
-                <motion.div
-                  key="mode-alert"
-                  layout={reducedMotion ? false : 'position'}
-                  className="hi0-di-alert"
-                  initial={{ opacity: 0 }}
-                  animate={{
-                    opacity: 1,
-                    transition: { delay: reducedMotion ? 0 : 0.04, duration: 0.16, ease: [0.16, 1, 0.3, 1] },
-                  }}
-                  exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
-                >
-                  <span className="hi0-di-alert__ring" aria-hidden="true">
-                    <Hand size={15} />
-                  </span>
-                  <span className="hi0-di-alert__text" onClick={() => onOpenChange(true)}>
-                    {t('drawer.requestSummary', { summary: formatActivitySummary(blockedNotice, locale) })}
-                  </span>
-                  <button
-                    type="button"
-                    className="hi0-di-alert__cta"
-                    data-action={controlLocked ? 'unlock-human' : 'hand-back'}
-                    onClick={() => {
+                  <NeedsYouTray
+                    pendingQuestion={pendingQuestion}
+                    onAnswerQuestion={onAnswerQuestion}
+                    awaitingHuman={isAwaitingHuman}
+                    takeoverReason={takeoverReason}
+                    onHandback={onHandback}
+                    blockedNotice={activeBlockedNotice}
+                    controlLocked={controlLocked}
+                    onResolveBlockedNotice={() => {
                       onDismissBlocked();
                       if (controlLocked) {
                         (onUnlockHuman ?? onHandback)();
@@ -671,18 +782,48 @@ export function AgentActivityDrawer({
                         onHandback();
                       }
                     }}
-                  >
-                    {controlLocked ? t('drawer.action.unlock') : t('drawer.action.handBack')}
-                  </button>
-                  <button
-                    type="button"
-                    className="hi0-di-micro-btn"
-                    aria-label={t('drawer.action.dismissRequestAria')}
-                    onClick={onDismissBlocked}
-                  >
-                    <X size={13} aria-hidden="true" />
-                  </button>
+                    onDismissBlocked={onDismissBlocked}
+                    blockedEgressDomain={activeBlockedDomain}
+                    allowingDomain={allowingDomain}
+                    onAllowDomain={(domain) => void handleAllowBlockedDomain(domain)}
+                    onDismissDomain={(domain) => setDismissedBlockedDomain(domain)}
+                    pendingApprovals={activeApprovals}
+                    decidingApprovalId={decidingApprovalId}
+                    onDecideApproval={handleDecideApproval}
+                    onCollapse={() => setCollapsedDecisionSig(decisionSig)}
+                  />
                 </motion.div>
+              ) : morphMode === 'needs-you-pill' ? (
+                <motion.button
+                  key="mode-needs-you-pill"
+                  layout={reducedMotion ? false : 'position'}
+                  type="button"
+                  className="hi0-di-pill-btn hi0-di-pill-btn--locked"
+                  aria-expanded={false}
+                  initial={{ opacity: 0 }}
+                  animate={{
+                    opacity: 1,
+                    transition: {
+                      delay: reducedMotion ? 0 : 0.04,
+                      duration: 0.16,
+                      ease: [0.16, 1, 0.3, 1],
+                    },
+                  }}
+                  exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
+                  onClick={(ev) => {
+                    if (!isTrustedPhysicalEvent(ev)) return;
+                    setCollapsedDecisionSig(null);
+                  }}
+                >
+                  <span className="hi0-di-status-dot" data-tone="amber" aria-hidden="true" />
+                  <MorphingLabel
+                    text={t('drawer.needsYou.title')}
+                    className="hi0-di-lock-pill__label"
+                  />
+                  <span className="hi0-di-lock-pill__badge">
+                    <RollingNumber value={String(needsYouCount)} />
+                  </span>
+                </motion.button>
               ) : morphMode === 'paused' ? (
                 <motion.div
                   key="mode-paused"
@@ -817,13 +958,13 @@ export function AgentActivityDrawer({
                       ) : null}
                     </span>
                   </button>
-                  {isVisuallyWorking && onPauseAgent ? (
+                  {isVisuallyWorking && stopActionHandler ? (
                     <button
                       type="button"
                       className="hi0-di-pill-cta hi0-di-pill-cta--stop"
                       data-action="stop-agent"
                       aria-label={t('drawer.action.stop')}
-                      onClick={onPauseAgent}
+                      onClick={stopActionHandler}
                     >
                       <Square size={9} fill="currentColor" aria-hidden="true" />
                       <span>{t('drawer.action.stop')}</span>
@@ -946,14 +1087,14 @@ export function AgentActivityDrawer({
                           </button>
                         </Tooltip>
                       ) : null}
-                      {isVisuallyWorking && !isPaused && onPauseAgent ? (
+                      {isVisuallyWorking && !isPaused && stopActionHandler ? (
                         <Tooltip content={t('drawer.action.stop')}>
                           <button
                             type="button"
                             className="hi0-di-micro-btn"
                             data-action="stop-agent"
                             aria-label={t('drawer.action.stop')}
-                            onClick={onPauseAgent}
+                            onClick={stopActionHandler}
                           >
                             <Square size={10} fill="currentColor" aria-hidden="true" />
                           </button>

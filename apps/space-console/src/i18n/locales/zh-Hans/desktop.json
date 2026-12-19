@@ -297,5 +297,18 @@
   "managed.widgets.windows": "活动窗口",
   "managed.widgets.wallpapers": "壁纸",
   "managed.widgets.browser": "浏览器",
-  "managed.widgets.terminal": "终端"
+  "managed.widgets.terminal": "终端",
+  "managed.orb.hoverWakeHint": "点击唤醒 Hi0 (⌘J)",
+  "managed.orb.imagePromptFallback": "请参考附图执行。",
+  "managed.duplex.modeAria": "运行中发送模式",
+  "managed.duplex.ask": "旁路问",
+  "managed.duplex.steer": "改向",
+  "managed.duplex.askHint": "秒回当前进度，不打断执行",
+  "managed.duplex.steerHint": "注入新指令改变当前执行方向",
+  "managed.duplex.askPlaceholder": "旁路询问进度或画面细节（不打断执行）…",
+  "managed.duplex.steerPlaceholder": "输入改向指令，立即调整当前任务…",
+  "managed.duplex.sidecarBadge": "旁路秒回",
+  "drawer.needsYou.title": "需要你确认",
+  "drawer.needsYou.collapseAria": "暂时收起待办托盘",
+  "drawer.needsYou.approve": "批准执行"
 }

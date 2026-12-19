@@ -297,5 +297,18 @@
   "managed.widgets.windows": "Open Windows",
   "managed.widgets.wallpapers": "Wallpapers",
   "managed.widgets.browser": "Browser",
-  "managed.widgets.terminal": "Terminal"
+  "managed.widgets.terminal": "Terminal",
+  "managed.orb.hoverWakeHint": "Click to ask Hi0 (⌘J)",
+  "managed.orb.imagePromptFallback": "Please follow the attached image.",
+  "managed.duplex.modeAria": "Mid-run input mode",
+  "managed.duplex.ask": "Ask",
+  "managed.duplex.steer": "Steer",
+  "managed.duplex.askHint": "Instant sidecar reply without interrupting",
+  "managed.duplex.steerHint": "Redirect the active task immediately",
+  "managed.duplex.askPlaceholder": "Ask progress or screen details without interrupting…",
+  "managed.duplex.steerPlaceholder": "Redirect the active task immediately…",
+  "managed.duplex.sidecarBadge": "Sidecar",
+  "drawer.needsYou.title": "Needs You",
+  "drawer.needsYou.collapseAria": "Minimize decision tray",
+  "drawer.needsYou.approve": "Approve"
 }
