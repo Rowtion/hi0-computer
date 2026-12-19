@@ -1333,5 +1333,128 @@ test('ManagedStageBar Spotlight Reading Drawer renders full nested Markdown with
   assert.doesNotMatch(stageCss, /-webkit-line-clamp:\s*3/);
 
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-  assert.match(appSrc, /const dockHidden\s*=\s*[\s\S]*?managedStageBarVisible/);
+  assert.match(appSrc, /const dockHidden\s*=\s*[\s\S]*?!embedMode/);
+});
+
+test('Form 1 Spotlight Command Capsule renders resting 1-line capsule, Quick Launcher 4 tiles + slash filter, and quiet TopWindowSwitcher', async () => {
+  const { ManagedStageBar } = await import('../src/managed-agent/ManagedStageBar');
+  const {
+    filterSpotlightSlashItems,
+    SpotlightQuickLauncher,
+    TopWindowSwitcher,
+  } = await import('../src/managed-agent/SpotlightQuickLauncher');
+
+  // 1. Resting 1-line Spotlight Capsule (drawerOpen=false) renders [⊞] launcher button, model pill, Spotlight input, last-reply shortcut, and Cmd+J kbd
+  const restingHtml = renderToStaticMarkup(
+    React.createElement(ManagedStageBar, {
+      visible: true,
+      configured: true,
+      drawerOpen: false,
+      session: null,
+      recentSessions: [
+        {
+          id: 'sess_hn',
+          agentId: 'default-operator',
+          title: '帮我看看 hacker news 今天都在聊什么',
+          status: 'idle',
+          provider: 'gemini',
+          model: 'gemini-4-neon',
+          createdAt: 1000,
+          updatedAt: 2000,
+        },
+      ],
+      streaming: null,
+      activeModelLabel: 'gemini-4-neon',
+      onSteer: () => undefined,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onOpenSession: () => undefined,
+      onReopenStageSession: () => undefined,
+      onLaunchBrowser: () => undefined,
+      onLaunchTerminal: () => undefined,
+      onOpenOutputs: () => undefined,
+      onOpenSystemSettings: () => undefined,
+      onDismiss: () => undefined,
+    }),
+  );
+  assert.match(restingHtml, /data-mode="capsule"/);
+  assert.match(restingHtml, /data-action="spotlight-launcher-toggle"/);
+  assert.match(restingHtml, /Ask Hi0 anything, or type \/ to launch apps…/);
+  assert.match(restingHtml, /data-action="reopen-last-reply"/);
+  assert.match(restingHtml, /⌘J/);
+
+  // 2. SpotlightQuickLauncher renders 4 core tiles + recent sessions + slash command filtering
+  const launcherHtml = renderToStaticMarkup(
+    React.createElement(SpotlightQuickLauncher, {
+      open: true,
+      slashQuery: null,
+      highlightIndex: 0,
+      unseenOutputsCount: 2,
+      recentSessions: [
+        {
+          id: 'sess_hn',
+          agentId: 'default-operator',
+          title: 'Hacker News Summary',
+          status: 'idle',
+          provider: 'gemini',
+          model: 'gemini-4-neon',
+          createdAt: 1000,
+          updatedAt: 2000,
+        },
+      ],
+      onClose: () => undefined,
+      onLaunchApp: () => undefined,
+      onLaunchBrowser: () => undefined,
+      onLaunchTerminal: () => undefined,
+      onOpenOutputs: () => undefined,
+      onOpenSettings: () => undefined,
+      onOpenActivity: () => undefined,
+      onOpenAllApps: () => undefined,
+      onSelectSession: () => undefined,
+    }),
+  );
+  assert.match(launcherHtml, /Outputs/);
+  assert.match(launcherHtml, /All Apps/);
+  assert.match(launcherHtml, /Hacker News Summary/);
+
+  const slashFiltered = filterSpotlightSlashItems(
+    [
+      { id: '1', label: 'Browser', command: '/browser', kind: 'core', run: () => undefined },
+      { id: '2', label: 'Terminal', command: '/terminal', kind: 'core', run: () => undefined },
+    ],
+    'term',
+  );
+  assert.equal(slashFiltered.length, 1);
+  assert.equal(slashFiltered[0]?.command, '/terminal');
+
+  // 3. TopWindowSwitcher stays completely invisible for 0 or 1 visible window, and appears for minimized or 2+ windows
+  const noop = () => undefined;
+  const singleVisibleWin = {
+    key: '__hi0_browser__',
+    title: 'Hacker News',
+    appId: 'chromium',
+    decorated: true,
+    focused: true,
+    minimized: false,
+    maximized: false,
+    fullscreen: false,
+    raise: noop,
+    minimize: noop,
+    restore: noop,
+    close: noop,
+    setMaximized: noop,
+    setFullscreen: noop,
+    setVisible: noop,
+  };
+  assert.equal(
+    renderToStaticMarkup(React.createElement(TopWindowSwitcher, { windows: [singleVisibleWin] })),
+    '',
+  );
+  const singleMinimizedHtml = renderToStaticMarkup(
+    React.createElement(TopWindowSwitcher, {
+      windows: [{ ...singleVisibleWin, minimized: true }],
+    }),
+  );
+  assert.match(singleMinimizedHtml, /Hacker News/);
 });

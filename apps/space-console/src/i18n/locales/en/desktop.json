@@ -265,5 +265,13 @@
   "managed.question.freeformLabel": "Your answer",
   "managed.question.freeformPlaceholder": "Type an answer…",
   "managed.question.submit": "Submit",
-  "managed.question.decline": "Decline"
+  "managed.question.decline": "Decline",
+  "managed.spotlightPlaceholder": "Ask Hi0 anything, or type / to launch apps…",
+  "managed.launcherAria": "Quick launcher and recent sessions",
+  "managed.launcherAllApps": "All Apps",
+  "managed.launcherRecentTitle": "Recent Sessions",
+  "managed.launcherAppsTitle": "Apps & System",
+  "managed.newSessionAction": "New Task",
+  "managed.reopenLastReply": "Show recent reply: {{title}}",
+  "managed.topWindowsAria": "Open windows switcher"
 }

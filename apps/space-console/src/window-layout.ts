@@ -14,7 +14,7 @@ export interface WindowRect {
 
 export const LAYOUT_INSETS = {
   top: 94,
-  bottom: 96,
+  bottom: 76,
   gutter: 16,
   gap: 12,
 } as const;

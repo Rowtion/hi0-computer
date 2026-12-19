@@ -29,6 +29,7 @@ import { SpaceOutputsBoard } from './components/SpaceOutputsBoard';
 import { SpaceIdleHome } from './components/SpaceIdleHome';
 import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLiveStreamStrip';
 import { ManagedStageBar } from './managed-agent/ManagedStageBar';
+import { TopWindowSwitcher } from './managed-agent/SpotlightQuickLauncher';
 import { useManagedAgent } from './managed-agent/useManagedAgent';
 import {
   SpaceQuickLookOverlay,
@@ -2349,29 +2350,9 @@ export function App() {
     customAgentUsers,
   ]);
 
-  const hasVisibleStageWindow = useMemo(
-    () => windows.some((w) => !w.minimized),
-    [windows],
-  );
   const activityFullscreenOpen = Boolean(nativeApps.activity?.open && !nativeApps.activity.minimized);
   const managedStageBarVisible =
     !embedMode &&
-    managedAgent.stageVisible &&
-    Boolean(managedAgent.stageSession) &&
-    !setupModalOpen &&
-    !onboardingChecking &&
-    !hubOffline &&
-    !outputsBoardOpen &&
-    !activityFullscreenOpen &&
-    !settingsOpen &&
-    !launcherOpen &&
-    !Boolean(quickLookPath) &&
-    !handoffVisible &&
-    !folderApprovalVisible;
-
-  const idleHomeVisible =
-    !agentStageMode &&
-    !managedStageBarVisible &&
     !setupModalOpen &&
     !onboardingChecking &&
     !hubOffline &&
@@ -2382,7 +2363,9 @@ export function App() {
     !Boolean(quickLookPath) &&
     !handoffVisible &&
     !folderApprovalVisible &&
-    !hasVisibleStageWindow;
+    (!Boolean(fullscreenWindow) || dockPeek);
+
+  const idleHomeVisible = false;
 
   const liveStreamVisible =
     agentActive &&
@@ -2400,7 +2383,7 @@ export function App() {
     [runningActivityEntry?.actionId, runningActivityEntry?.outputTail, runningActivityEntry?.command],
   );
 
-  // Global Cmd+J / Ctrl+J Spotlight Reading Drawer toggle anywhere on the desktop (Cmd+K remains Launchpad)
+  // Global Cmd+J / Ctrl+J Spotlight Command Capsule focus & drawer toggle anywhere on the desktop (Cmd+K remains Launchpad)
   useEffect(() => {
     if (embedMode) return;
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -2408,48 +2391,28 @@ export function App() {
       if (ev.key.toLowerCase() !== 'j') return;
       if (setupModalOpen || onboardingChecking || hubOffline) return;
       ev.preventDefault();
-      if (managedStageBarVisible) {
+      const inputEl = document.querySelector<HTMLInputElement>('.hi0-mstage__bare-input');
+      const isFocused = document.activeElement === inputEl;
+      if (managedAgent.stageVisible && managedAgent.stageSession && isFocused && !inputEl?.value.trim()) {
         const isRunning =
-          managedAgent.stageSession?.status === 'running' ||
-          managedAgent.stageSession?.status === 'waiting_question' ||
-          managedAgent.stageSession?.status === 'waiting_human';
+          managedAgent.stageSession.status === 'running' ||
+          managedAgent.stageSession.status === 'waiting_question' ||
+          managedAgent.stageSession.status === 'waiting_human';
         if (!isRunning) {
           managedAgent.dismissStageCapsule();
-        } else {
-          document.querySelector<HTMLInputElement>('.hi0-mstage__bare-input')?.focus();
+          inputEl?.blur();
+          return;
         }
-        return;
       }
-      if (!managedAgent.configured) {
-        openSettingsAt('agent');
-        return;
-      }
-      if (managedAgent.sessions.length > 0) {
+      if (!managedAgent.stageVisible && managedAgent.sessions.length > 0 && isFocused) {
         managedAgent.reopenStageSession(managedAgent.sessions[0].id);
-        window.requestAnimationFrame(() => {
-          document.querySelector<HTMLInputElement>('.hi0-mstage__bare-input')?.focus();
-        });
-      } else {
-        void managedAgent.createNewSession().then((created) => {
-          if (created?.id) {
-            managedAgent.reopenStageSession(created.id);
-            window.requestAnimationFrame(() => {
-              document.querySelector<HTMLInputElement>('.hi0-mstage__bare-input')?.focus();
-            });
-          }
-        });
+        return;
       }
+      inputEl?.focus();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    embedMode,
-    setupModalOpen,
-    onboardingChecking,
-    hubOffline,
-    managedStageBarVisible,
-    managedAgent,
-  ]);
+  }, [embedMode, setupModalOpen, onboardingChecking, hubOffline, managedAgent]);
 
   // On a brand-new desktop with zero connected agents, gently bloom the Dynamic Island
   // Connect view once after onboarding dissolves so the user immediately sees how to connect.
@@ -2763,10 +2726,13 @@ export function App() {
             toasts={toasts}
             onDismissToast={(id) => setToasts((prev) => prev.filter((item) => item.id !== id))}
           />
+          <TopWindowSwitcher
+            windows={windows}
+            windowsShell={windowsShell}
+            visible={!embedMode && !agentStageMode}
+          />
         </>
       ) : null}
-
-      {/* Fallback quiet activity pill only when activity drawer has no entries yet */}
       {!handoffVisible && !folderApprovalVisible && !liveStreamVisible && agentActivity && activityEntries.length === 0 ? (
         <div className="hi0-stage-pill" role="status">
           <span className="hi0-pill-dot hi0-pill-dot--agent" />
@@ -2817,18 +2783,25 @@ export function App() {
         }}
       />
 
-      {/* Built-in Managed Agent Spotlight Reading Drawer & Live Steer Capsule */}
+      {/* Built-in Managed Agent Form 1 Permanent Spotlight Command Capsule & Reading Drawer */}
       <ManagedStageBar
         visible={managedStageBarVisible}
         dockVisible={false}
+        configured={managedAgent.configured}
+        drawerOpen={managedAgent.stageVisible && Boolean(managedAgent.stageSession)}
         session={managedAgent.stageSession}
+        recentSessions={managedAgent.sessions}
         streaming={managedAgent.stageStreaming}
         activeModelLabel={managedAgent.config.model}
         lastError={managedAgent.lastError}
         hasOutputs={recentOutputs.some((o) => !o.isDirectory)}
+        unseenOutputsCount={unseenOutputsCount}
+        hasUpdateAvailable={hasUpdateAvailable}
         liveActivityTail={managedLiveTail}
+        apps={apps}
+        windows={windows}
         onSteer={(text) => managedAgent.steer(text)}
-        onSendPrompt={(text, mode) => managedAgent.sendPrompt(text, mode)}
+        onSendPrompt={(text, mode, opts) => managedAgent.sendPrompt(text, mode, opts)}
         onCancel={() => managedAgent.cancel()}
         onAnswerQuestion={(requestId, answers, action) =>
           managedAgent.answerQuestion(requestId, answers, action)
@@ -2838,12 +2811,37 @@ export function App() {
           setLauncherOpen(false);
           openNativeApp('activity', `managed:${sessionId}`);
         }}
+        onReopenStageSession={(sessionId) => managedAgent.reopenStageSession(sessionId)}
         onOpenOutputs={() => {
           setActivityDrawerOpen(false);
           setLauncherOpen(false);
           setOutputsBoardOpen(true);
         }}
         onOpenAgentSettings={() => openSettingsAt('agent')}
+        onOpenSystemSettings={() => setSettingsOpen(true)}
+        onOpenActivity={() => {
+          setActivityDrawerOpen(false);
+          setLauncherOpen(false);
+          openNativeApp('activity', null);
+        }}
+        onOpenAllApps={() => setLauncherOpen(true)}
+        onLaunchBrowser={() => {
+          const browserApp = apps.find((a) => a.id === 'chromium');
+          if (browserApp) {
+            handleDockAppClick(browserApp);
+          } else {
+            void launchApp('chromium');
+          }
+        }}
+        onLaunchTerminal={() => {
+          const termApp = apps.find((a) => a.id === 'foot');
+          if (termApp) {
+            handleDockAppClick(termApp);
+          } else {
+            void launchApp('foot');
+          }
+        }}
+        onLaunchApp={(app) => handleDockAppClick(app)}
         onDismiss={() => managedAgent.dismissStageCapsule()}
       />
 
@@ -2895,9 +2893,10 @@ export function App() {
         </>
       ) : null}
 
-      {/* Layer 3: Centered Glass Bottom Dock (Quiet Native macOS feel; auto-hidden during Agent Stage or Spotlight Reading Drawer) */}
+      {/* Layer 3: Legacy Bottom Dock (Retired on desktop in favor of Form 1 Spotlight Command Capsule; kept only for MCP embed fallback) */}
       {(() => {
         const dockHidden =
+          !embedMode ||
           agentStageMode ||
           managedStageBarVisible ||
           (Boolean(fullscreenWindow) && !dockPeek);

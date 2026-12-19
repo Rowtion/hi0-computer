@@ -265,5 +265,13 @@
   "managed.question.freeformLabel": "补充说明",
   "managed.question.freeformPlaceholder": "输入你的回答…",
   "managed.question.submit": "确认提交",
-  "managed.question.decline": "跳过"
+  "managed.question.decline": "跳过",
+  "managed.spotlightPlaceholder": "让 Hi0 执行任务，或输入 / 快速打开应用…",
+  "managed.launcherAria": "快捷启动器与最近对话",
+  "managed.launcherAllApps": "全部应用",
+  "managed.launcherRecentTitle": "最近对话",
+  "managed.launcherAppsTitle": "系统与应用",
+  "managed.newSessionAction": "新对话",
+  "managed.reopenLastReply": "展开最近对话：{{title}}",
+  "managed.topWindowsAria": "已打开窗口切换"
 }

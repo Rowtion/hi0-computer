@@ -110,7 +110,7 @@ interface AgentWindowGeometry {
 }
 
 const TITLEBAR_HEIGHT = 34;
-const DOCK_CLEARANCE = 96;
+const DOCK_CLEARANCE = 76;
 const MAXIMIZE_TOP_OFFSET = 60;
 const MAXIMIZE_SIDE_INSET = 12;
 const HOST_BROWSER_WINDOW_KEY = '__hi0_browser__';
