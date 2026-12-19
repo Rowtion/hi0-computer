@@ -2,16 +2,25 @@ import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import {
   AdaptiveEffortPolicy,
+  BUILTIN_DEC_2026_CATALOG_MODELS,
   composeManagedAgentInstructions,
   createSqliteDurability,
+  EXTERNAL_CATALOG_CACHE_TTL_MS,
+  fetchProviderModels as fetchUpstreamProviderModels,
+  getExternalCatalogSnapshot,
+  getManagedProviderPreset,
+  inferModelCapabilities,
   isValidManagedProviderId,
   MANAGED_PROVIDER_PRESETS,
   ManagedFxDriver,
   ManagedOAuthSessionManager,
   ManagedSessionStore,
+  mintCustomProfileId,
+  normalizeRelayProtocol,
   openManagedSqliteDb,
   probeProviderConnection,
   SqliteDurableWorld,
+  syncExternalModelCatalog,
   type ManagedInputImage,
   type ManagedResolvedProviderConfig,
   type ManagedSessionEventPayload,
@@ -19,9 +28,11 @@ import {
 } from '@hi0/managed-agent';
 import {
   MANAGED_EFFORT_MODES,
+  type ManagedCatalogResponse,
   type ManagedEffortMode,
   type ManagedInputMode,
   type ManagedMessage,
+  type ManagedProviderId,
   type ManagedSessionStatus,
   type ManagedToolTrace,
 } from '@hi0/protocol';
@@ -62,10 +73,13 @@ function toDriverProviderConfig(
 ): ManagedResolvedProviderConfig {
   return {
     providerId: creds.provider,
+    ...(creds.protocol ? { protocol: creds.protocol } : {}),
+    ...(creds.label ? { label: creds.label } : {}),
     model: modelOverride?.trim() || creds.model,
     baseUrl: creds.baseUrl,
     effortMode: creds.effortMode,
     ...(creds.apiKey ? { apiKey: creds.apiKey } : {}),
+    ...(creds.discoveredModels ? { discoveredModels: creds.discoveredModels } : {}),
     oauth: creds.oauth
       ? {
           accessToken: creds.oauth.accessToken,
@@ -464,14 +478,49 @@ export function createDurableManagedAgentBackend(
 
   let closed = false;
 
+  const maybeSyncCatalogInBackground = (force = false): Promise<void> => {
+    const cached = store.loadExternalCatalogCache();
+    const freshEnough =
+      !force &&
+      cached &&
+      Date.now() - cached.updatedAt < EXTERNAL_CATALOG_CACHE_TTL_MS &&
+      cached.models.length > 0;
+    if (freshEnough || closed) {
+      return Promise.resolve();
+    }
+    return syncExternalModelCatalog({
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      timeoutMs: 4_000,
+      force,
+    })
+      .then((synced) => {
+        if (synced && !closed) {
+          try {
+            store.saveExternalCatalogCache(synced);
+          } catch {
+            // Ignore write if store closed mid-flight
+          }
+        }
+      })
+      .catch(() => undefined);
+  };
+
   return {
     getPresets: () => MANAGED_PROVIDER_PRESETS,
     getPublicConfig: () => store.getPublicConfig(),
     isConfigured: () => store.isProviderConfigured(),
 
     async updateProviderConfig(patch) {
-      const targetProvider =
-        patch.provider ?? patch.activeProvider ?? store.getPublicConfig().activeProvider;
+      let targetProvider: ManagedProviderId;
+      if (patch.profileId && patch.profileId.trim()) {
+        const rawPid = patch.profileId.trim();
+        targetProvider = isValidManagedProviderId(rawPid)
+          ? rawPid
+          : mintCustomProfileId(rawPid, patch.label);
+      } else {
+        targetProvider =
+          patch.provider ?? patch.activeProvider ?? store.getPublicConfig().activeProvider;
+      }
       if (!isValidManagedProviderId(targetProvider)) {
         throw new Error(`Unsupported managed provider: ${String(targetProvider)}`);
       }
@@ -480,11 +529,18 @@ export function createDurableManagedAgentBackend(
       }
       const nextActive =
         patch.activeProvider ??
-        (patch.setActive !== false && patch.provider !== undefined ? patch.provider : undefined);
+        (patch.setActive !== false &&
+        (patch.provider !== undefined || patch.profileId !== undefined)
+          ? targetProvider
+          : undefined);
 
       return store.updateProviderConfig({
         provider: targetProvider,
         ...(nextActive !== undefined ? { activeProvider: nextActive } : {}),
+        ...(patch.label !== undefined ? { label: patch.label } : {}),
+        ...(patch.protocol !== undefined
+          ? { protocol: normalizeRelayProtocol(patch.protocol, targetProvider) }
+          : {}),
         ...(patch.model !== undefined ? { model: patch.model } : {}),
         ...(patch.baseUrl !== undefined ? { baseUrl: patch.baseUrl } : {}),
         ...(patch.apiKey !== undefined ? { apiKey: patch.apiKey } : {}),
@@ -493,22 +549,130 @@ export function createDurableManagedAgentBackend(
       });
     },
 
+    async upsertCustomProfile(input) {
+      return store.upsertCustomProfile(input);
+    },
+
+    async deleteProvider(providerId) {
+      if (!isValidManagedProviderId(providerId)) {
+        throw new Error(`Unsupported managed provider: ${String(providerId)}`);
+      }
+      if (providerId === 'codex' || providerId === 'grok') {
+        await oauthManager.disconnect(providerId).catch(() => undefined);
+      }
+      return store.deleteProvider(providerId);
+    },
+
+    async fetchProviderModels(input) {
+      const fallbackActive = store.getPublicConfig().activeProvider;
+      const targetProvider =
+        input.provider ?? input.providerId ?? input.activeProvider ?? fallbackActive;
+      if (!isValidManagedProviderId(targetProvider)) {
+        return {
+          ok: false,
+          provider: fallbackActive,
+          providerId: fallbackActive,
+          models: [],
+          modelInfos: [],
+          latencyMs: 0,
+          source: 'preset',
+          error: `Unsupported provider: ${String(targetProvider)}`,
+        };
+      }
+
+      const saved = store.getProviderCredentials(targetProvider);
+      const protocol =
+        input.protocol !== undefined
+          ? normalizeRelayProtocol(input.protocol, targetProvider)
+          : saved.protocol;
+      const baseUrl =
+        typeof input.baseUrl === 'string' && input.baseUrl.trim()
+          ? input.baseUrl.trim()
+          : saved.baseUrl;
+      const apiKey =
+        typeof input.apiKey === 'string' && input.apiKey.trim()
+          ? input.apiKey.trim()
+          : saved.apiKey;
+
+      const fetched = await fetchUpstreamProviderModels({
+        providerId: targetProvider,
+        ...(protocol ? { protocol } : {}),
+        baseUrl,
+        ...(apiKey ? { apiKey } : {}),
+        fetchImpl: options.fetchImpl,
+      });
+
+      const config = fetched.ok
+        ? store.recordProviderProbe(targetProvider, {
+            models: fetched.models,
+            modelInfos: fetched.modelInfos,
+          })
+        : store.getPublicConfig();
+
+      return {
+        ok: fetched.ok,
+        provider: targetProvider,
+        providerId: targetProvider,
+        models: fetched.models,
+        modelInfos: fetched.modelInfos,
+        latencyMs: fetched.latencyMs,
+        source: fetched.source,
+        config,
+        ...(fetched.error ? { error: fetched.error } : {}),
+      };
+    },
+
+    async getCatalog(catalogOpts) {
+      if (catalogOpts?.refresh) {
+        await maybeSyncCatalogInBackground(true);
+      } else {
+        void maybeSyncCatalogInBackground(false);
+      }
+
+      const ext = getExternalCatalogSnapshot();
+      const modelsByProvider: ManagedCatalogResponse['modelsByProvider'] = {};
+      for (const preset of MANAGED_PROVIDER_PRESETS) {
+        modelsByProvider[preset.id] = preset.suggestedModels.map((m) =>
+          inferModelCapabilities(m, preset.id, preset.protocol, 'preset'),
+        );
+      }
+      return {
+        ok: true,
+        updatedAt: ext.updatedAt || Date.now(),
+        source: ext.hasSyncedData ? 'synced' : 'builtin',
+        presets: MANAGED_PROVIDER_PRESETS,
+        modelsByProvider,
+        catalogModels:
+          ext.models.length > 0 ? ext.models : [...BUILTIN_DEC_2026_CATALOG_MODELS],
+      };
+    },
+
     async testProviderConnection(input) {
       const started = Date.now();
       const fallbackActive = store.getPublicConfig().activeProvider;
-      const targetProvider = input.provider ?? input.activeProvider ?? fallbackActive;
+      const targetProvider =
+        input.provider ?? input.providerId ?? input.activeProvider ?? fallbackActive;
       if (!isValidManagedProviderId(targetProvider)) {
         return {
           ok: false,
           provider: fallbackActive,
           providerId: fallbackActive,
           model: '',
+          verifiedModel: '',
           latencyMs: Math.max(0, Date.now() - started),
+          models: [],
+          modelInfos: [],
+          stage: 'models',
           error: `Unsupported provider: ${String(targetProvider)}`,
         };
       }
 
       const saved = store.getProviderCredentials(targetProvider);
+      const preset = getManagedProviderPreset(targetProvider);
+      const protocol =
+        input.protocol !== undefined
+          ? normalizeRelayProtocol(input.protocol, targetProvider)
+          : saved.protocol ?? preset.protocol;
       const model =
         typeof input.model === 'string' && input.model.trim() ? input.model.trim() : saved.model;
       const baseUrl =
@@ -528,12 +692,28 @@ export function createDurableManagedAgentBackend(
           apiKey,
           oauthConnected: Boolean(saved.oauth?.accessToken),
         });
+        const latencyMs = Math.max(1, Date.now() - started);
+        const fallbackInfos = preset.suggestedModels.map((m) =>
+          inferModelCapabilities(m, targetProvider, protocol, 'preset'),
+        );
+        const config = probeRes.ok
+          ? store.recordProviderProbe(targetProvider, {
+              models: fallbackInfos.map((m) => m.id),
+              modelInfos: fallbackInfos,
+              latencyMs,
+            })
+          : store.getPublicConfig();
         return {
           ok: probeRes.ok,
           provider: targetProvider,
           providerId: targetProvider,
           model,
-          latencyMs: Math.max(1, Date.now() - started),
+          verifiedModel: model,
+          latencyMs,
+          models: fallbackInfos.map((m) => m.id),
+          modelInfos: fallbackInfos,
+          stage: preset.authKind === 'oauth' ? 'oauth' : 'inference',
+          config,
           ...(probeRes.message ? { message: probeRes.message } : {}),
           ...(probeRes.error ? { error: probeRes.error } : {}),
         };
@@ -541,9 +721,13 @@ export function createDurableManagedAgentBackend(
 
       const probe = await probeProviderConnection({
         providerId: targetProvider,
+        ...(protocol ? { protocol } : {}),
         model,
         baseUrl,
         ...(apiKey ? { apiKey } : {}),
+        ...(typeof input.verifyInference === 'boolean'
+          ? { verifyInference: input.verifyInference }
+          : {}),
         oauthCredentials: saved.oauth
           ? {
               accessToken: saved.oauth.accessToken,
@@ -568,13 +752,22 @@ export function createDurableManagedAgentBackend(
         });
       }
 
+      const config = store.recordProviderProbe(targetProvider, {
+        ...(probe.models.length > 0 ? { models: probe.models, modelInfos: probe.modelInfos } : {}),
+        ...(probe.ok ? { latencyMs: Math.max(1, probe.latencyMs) } : {}),
+      });
+
       return {
         ok: probe.ok,
         provider: targetProvider,
         providerId: targetProvider,
-        model,
+        model: probe.verifiedModel || model,
+        verifiedModel: probe.verifiedModel || model,
         latencyMs: Math.max(1, probe.latencyMs),
         models: probe.models,
+        modelInfos: probe.modelInfos,
+        stage: probe.stage,
+        config,
         ...(probe.ok ? { message: 'Connection verified.' } : {}),
         ...(probe.error ? { error: probe.error } : {}),
       };

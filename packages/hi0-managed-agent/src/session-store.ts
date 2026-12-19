@@ -4,18 +4,22 @@ import { resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   MANAGED_EFFORT_MODES,
-  MANAGED_PROVIDER_IDS,
   MANAGED_SESSION_STATUSES,
   type ManagedAgentStatusResponse,
   type ManagedAuthKind,
   type ManagedConfiguredProviderSummary,
+  type ManagedCustomProfileId,
+  type ManagedCustomProfileUpsert,
+  type ManagedCustomRelayProfile,
   type ManagedEffortMode,
   type ManagedMessage,
+  type ManagedModelInfo,
   type ManagedProviderConfigUpdate,
   type ManagedProviderId,
   type ManagedProviderPreset,
   type ManagedProviderPublicConfig,
   type ManagedQuestionRequest,
+  type ManagedRelayProtocol,
   type ManagedSessionDetail,
   type ManagedSessionEvent,
   type ManagedSessionEventInput,
@@ -23,7 +27,21 @@ import {
   type ManagedSessionSummary,
   type ManagedToolTrace,
 } from '@hi0/protocol';
-import { MANAGED_PROVIDER_PRESETS, maskApiKey } from './providers.js';
+import {
+  hydrateExternalCatalogCache,
+  inferModelCapabilities,
+  type ExternalCatalogCachePayload,
+} from './model-catalog.js';
+import {
+  MANAGED_PROVIDER_PRESETS,
+  getManagedProviderPreset,
+  isCustomProfileId,
+  isLoopbackUrl,
+  isValidManagedProviderId,
+  maskApiKey,
+  mintCustomProfileId,
+  normalizeRelayProtocol,
+} from './providers.js';
 import {
   createDurableSessionId,
   hardenSqliteFilePermissions,
@@ -56,16 +74,12 @@ export const BUILTIN_DEFAULT_OPERATOR_BLUEPRINT: Omit<
   isBuiltin: true,
 };
 
-const PRESET_BY_ID = new Map<ManagedProviderId, ManagedProviderPreset>(
-  MANAGED_PROVIDER_PRESETS.map((preset) => [preset.id, preset]),
-);
-
-const VALID_PROVIDERS = new Set<string>(MANAGED_PROVIDER_IDS);
 const VALID_EFFORT_MODES = new Set<string>(MANAGED_EFFORT_MODES);
 const VALID_SESSION_STATUSES = new Set<string>(MANAGED_SESSION_STATUSES);
 
 const STRUCTURAL_UNSCRUBBED_KEYS = new Set<string>([
   'id',
+  'profileId',
   'sessionId',
   'agentId',
   'turnId',
@@ -74,8 +88,13 @@ const STRUCTURAL_UNSCRUBBED_KEYS = new Set<string>([
   'toolName',
   'requestId',
   'provider',
+  'providerId',
   'activeProvider',
+  'protocol',
   'model',
+  'verifiedModel',
+  'source',
+  'stage',
   'status',
   'role',
   'mode',
@@ -95,12 +114,15 @@ export interface StoredProviderOAuthToken {
 
 export interface ResolvedProviderCredentials {
   provider: ManagedProviderId;
+  label?: string;
+  protocol?: ManagedRelayProtocol;
   authKind: ManagedAuthKind;
   model: string;
   baseUrl: string;
   effortMode: ManagedEffortMode;
   apiKey?: string;
   oauth?: StoredProviderOAuthToken;
+  discoveredModels?: string[];
 }
 
 export interface ManagedSessionStoreOptions {
@@ -114,6 +136,8 @@ export interface ManagedSessionStoreOptions {
 
 interface ProviderCredentialRow {
   provider_id: string;
+  label: string | null;
+  protocol: string | null;
   model: string | null;
   base_url: string | null;
   api_key: string | null;
@@ -121,7 +145,18 @@ interface ProviderCredentialRow {
   oauth_refresh_token: string | null;
   oauth_account_label: string | null;
   oauth_expires_at: number | null;
+  discovered_models_json: string | null;
+  last_latency_ms: number | null;
+  last_tested_at: number | null;
+  created_at: number | null;
   updated_at: number;
+}
+
+interface TransientProbeCacheEntry {
+  models?: string[];
+  modelInfos?: ManagedModelInfo[];
+  lastLatencyMs?: number;
+  lastTestedAt?: number;
 }
 
 interface SessionRow {
@@ -180,6 +215,7 @@ export class ManagedSessionStore {
   readonly dbPath: string | null;
   private readonly ownsDb: boolean;
   private readonly emitter = new EventEmitter();
+  private readonly transientProbeCache = new Map<string, TransientProbeCacheEntry>();
   private txCounter = 0;
   private closed = false;
 
@@ -206,6 +242,7 @@ export class ManagedSessionStore {
     this.emitter.setMaxListeners(0);
     this.initSchema();
     this.seedDefaultAgentBlueprint();
+    this.hydrateCachedExternalCatalog();
 
     if (options.recoverRunningOnOpen !== false) {
       this.recoverInterruptedSessions();
@@ -236,6 +273,8 @@ export class ManagedSessionStore {
 
       CREATE TABLE IF NOT EXISTS provider_credentials (
         provider_id TEXT PRIMARY KEY,
+        label TEXT,
+        protocol TEXT,
         model TEXT,
         base_url TEXT,
         api_key TEXT,
@@ -243,6 +282,10 @@ export class ManagedSessionStore {
         oauth_refresh_token TEXT,
         oauth_account_label TEXT,
         oauth_expires_at INTEGER,
+        discovered_models_json TEXT,
+        last_latency_ms INTEGER,
+        last_tested_at INTEGER,
+        created_at INTEGER,
         updated_at INTEGER NOT NULL
       );
 
@@ -289,6 +332,30 @@ export class ManagedSessionStore {
       CREATE INDEX IF NOT EXISTS idx_managed_events_session_seq
         ON managed_events (session_id, seq ASC);
     `);
+
+    // Forward-compatible column migration for existing SQLite databases on disk
+    const existingCols = new Set(
+      (
+        this.db.prepare('PRAGMA table_info(provider_credentials)').all() as Array<{
+          name?: string;
+        }>
+      )
+        .map((c) => c.name)
+        .filter((n): n is string => typeof n === 'string'),
+    );
+    const addCols: Array<[string, string]> = [
+      ['label', 'TEXT'],
+      ['protocol', 'TEXT'],
+      ['discovered_models_json', 'TEXT'],
+      ['last_latency_ms', 'INTEGER'],
+      ['last_tested_at', 'INTEGER'],
+      ['created_at', 'INTEGER'],
+    ];
+    for (const [colName, colType] of addCols) {
+      if (!existingCols.has(colName)) {
+        this.db.exec(`ALTER TABLE provider_credentials ADD COLUMN ${colName} ${colType}`);
+      }
+    }
   }
 
   private runInSavepoint<T>(fn: () => T): T {
@@ -435,8 +502,8 @@ export class ManagedSessionStore {
 
   private getActiveProviderId(): ManagedProviderId {
     const stored = this.getSetting('active_provider');
-    if (stored && VALID_PROVIDERS.has(stored)) {
-      return stored as ManagedProviderId;
+    if (stored && isValidManagedProviderId(stored)) {
+      return stored;
     }
     return 'anthropic';
   }
@@ -452,10 +519,11 @@ export class ManagedSessionStore {
   private listRawCredentialRows(): ProviderCredentialRow[] {
     return this.db
       .prepare(
-        `SELECT provider_id, model, base_url, api_key,
+        `SELECT provider_id, label, protocol, model, base_url, api_key,
                 oauth_access_token, oauth_refresh_token, oauth_account_label, oauth_expires_at,
-                updated_at
-         FROM provider_credentials`,
+                discovered_models_json, last_latency_ms, last_tested_at, created_at, updated_at
+         FROM provider_credentials
+         ORDER BY COALESCE(created_at, updated_at) ASC, provider_id ASC`,
       )
       .all() as unknown as ProviderCredentialRow[];
   }
@@ -463,9 +531,9 @@ export class ManagedSessionStore {
   private getRawCredentialRow(providerId: ManagedProviderId): ProviderCredentialRow | undefined {
     return this.db
       .prepare(
-        `SELECT provider_id, model, base_url, api_key,
+        `SELECT provider_id, label, protocol, model, base_url, api_key,
                 oauth_access_token, oauth_refresh_token, oauth_account_label, oauth_expires_at,
-                updated_at
+                discovered_models_json, last_latency_ms, last_tested_at, created_at, updated_at
          FROM provider_credentials
          WHERE provider_id = ?`,
       )
@@ -521,7 +589,83 @@ export class ManagedSessionStore {
   }
 
   private getPreset(providerId: ManagedProviderId): ManagedProviderPreset {
-    return PRESET_BY_ID.get(providerId) ?? MANAGED_PROVIDER_PRESETS[0]!;
+    if (isValidManagedProviderId(providerId)) {
+      return getManagedProviderPreset(providerId);
+    }
+    return MANAGED_PROVIDER_PRESETS[0]!;
+  }
+
+  private parseDiscoveredModels(
+    rawJson: string | null | undefined,
+    providerId: ManagedProviderId,
+    protocol?: ManagedRelayProtocol,
+  ): { models?: string[]; modelInfos?: ManagedModelInfo[] } {
+    if (!rawJson) return {};
+    try {
+      const parsed = JSON.parse(rawJson) as unknown;
+      if (!Array.isArray(parsed) || parsed.length === 0) return {};
+      const infos: ManagedModelInfo[] = [];
+      const seen = new Set<string>();
+      for (const item of parsed) {
+        if (typeof item === 'string' && item.trim()) {
+          const id = item.trim();
+          if (!seen.has(id)) {
+            seen.add(id);
+            infos.push(inferModelCapabilities(id, providerId, protocol, 'live'));
+          }
+        } else if (item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string') {
+          const obj = item as ManagedModelInfo;
+          const id = obj.id.trim();
+          if (id && !seen.has(id)) {
+            seen.add(id);
+            infos.push({
+              ...inferModelCapabilities(id, providerId, protocol, obj.source ?? 'live'),
+              ...obj,
+              id,
+            });
+          }
+        }
+      }
+      if (infos.length === 0) return {};
+      return {
+        models: infos.map((m) => m.id),
+        modelInfos: infos,
+      };
+    } catch {
+      return {};
+    }
+  }
+
+  private hydrateCachedExternalCatalog(): void {
+    const raw = this.getSetting('external_model_catalog_cache_v1');
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as ExternalCatalogCachePayload;
+      hydrateExternalCatalogCache(parsed);
+    } catch {
+      // Ignore corrupt cache
+    }
+  }
+
+  loadExternalCatalogCache(): ExternalCatalogCachePayload | null {
+    const raw = this.getSetting('external_model_catalog_cache_v1');
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as ExternalCatalogCachePayload;
+      if (parsed && Array.isArray(parsed.models) && typeof parsed.updatedAt === 'number') {
+        hydrateExternalCatalogCache(parsed);
+        return parsed;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  saveExternalCatalogCache(payload: ExternalCatalogCachePayload): void {
+    hydrateExternalCatalogCache(payload);
+    this.setSetting('external_model_catalog_cache_v1', JSON.stringify(payload));
+    this.hardenPermissions();
   }
 
   /**
@@ -538,18 +682,36 @@ export class ManagedSessionStore {
     const configuredProviders: Partial<
       Record<ManagedProviderId, ManagedConfiguredProviderSummary>
     > = {};
+    const customProfiles: ManagedCustomRelayProfile[] = [];
 
     for (const row of rows) {
-      if (!VALID_PROVIDERS.has(row.provider_id)) continue;
-      const pid = row.provider_id as ManagedProviderId;
+      if (!isValidManagedProviderId(row.provider_id)) continue;
+      const pid = row.provider_id;
+      const preset = this.getPreset(pid);
       rowById.set(pid, row);
 
+      const protocol = row.protocol
+        ? normalizeRelayProtocol(row.protocol, pid)
+        : preset.protocol;
       const hasApiKey = Boolean(row.api_key && row.api_key.trim().length > 0);
       const masked = hasApiKey ? maskApiKey(row.api_key) : undefined;
       const oauthConnected = Boolean(
         row.oauth_access_token && row.oauth_access_token.trim().length > 0,
       );
+      const discovered = this.parseDiscoveredModels(row.discovered_models_json, pid, protocol);
+      const lastLatencyMs =
+        typeof row.last_latency_ms === 'number' && row.last_latency_ms > 0
+          ? row.last_latency_ms
+          : undefined;
+      const lastTestedAt =
+        typeof row.last_tested_at === 'number' && row.last_tested_at > 0
+          ? row.last_tested_at
+          : undefined;
+      const label = row.label?.trim() || undefined;
+
       const summary: ManagedConfiguredProviderSummary = {
+        ...(label ? { label } : {}),
+        ...(protocol ? { protocol } : {}),
         ...(row.model ? { model: row.model } : {}),
         ...(row.base_url !== null && row.base_url !== undefined ? { baseUrl: row.base_url } : {}),
         hasApiKey,
@@ -558,16 +720,44 @@ export class ManagedSessionStore {
         ...(oauthConnected && row.oauth_account_label
           ? { oauthAccountLabel: row.oauth_account_label }
           : {}),
+        ...(discovered.models ? { models: discovered.models } : {}),
+        ...(discovered.modelInfos ? { modelInfos: discovered.modelInfos } : {}),
+        ...(lastLatencyMs !== undefined ? { lastLatencyMs } : {}),
+        ...(lastTestedAt !== undefined ? { lastTestedAt } : {}),
       };
       configuredProviders[pid] = summary;
+
+      if (isCustomProfileId(pid)) {
+        customProfiles.push({
+          id: pid,
+          profileId: pid,
+          label: label ?? pid.slice('custom:'.length),
+          protocol: protocol ?? 'openai-chat-completions',
+          baseUrl: row.base_url ?? '',
+          model: row.model?.trim() || preset.defaultModel,
+          hasApiKey,
+          ...(masked ? { maskedApiKey: masked } : {}),
+          ...(discovered.models ? { models: discovered.models } : {}),
+          ...(discovered.modelInfos ? { modelInfos: discovered.modelInfos } : {}),
+          ...(lastLatencyMs !== undefined ? { lastLatencyMs } : {}),
+          ...(lastTestedAt !== undefined ? { lastTestedAt } : {}),
+          createdAt: row.created_at ?? row.updated_at,
+          updatedAt: row.updated_at,
+        });
+      }
     }
 
     const activeRow = rowById.get(activeProvider);
+    const activeSummary = configuredProviders[activeProvider];
     const hasApiKey = Boolean(activeRow?.api_key && activeRow.api_key.trim().length > 0);
     const maskedApiKey = hasApiKey ? maskApiKey(activeRow?.api_key) : undefined;
     const oauthConnected = Boolean(
       activeRow?.oauth_access_token && activeRow.oauth_access_token.trim().length > 0,
     );
+    const activeProtocol = activeRow?.protocol
+      ? normalizeRelayProtocol(activeRow.protocol, activeProvider)
+      : activePreset.protocol;
+    const activeLabel = activeRow?.label?.trim() || undefined;
 
     return {
       activeProvider,
@@ -576,6 +766,8 @@ export class ManagedSessionStore {
         activeRow?.base_url !== null && activeRow?.base_url !== undefined
           ? activeRow.base_url
           : activePreset.defaultBaseUrl,
+      ...(activeProtocol ? { protocol: activeProtocol } : {}),
+      ...(activeLabel ? { label: activeLabel } : {}),
       effortMode,
       hasApiKey,
       ...(maskedApiKey ? { maskedApiKey } : {}),
@@ -583,8 +775,19 @@ export class ManagedSessionStore {
       ...(oauthConnected && activeRow?.oauth_account_label
         ? { oauthAccountLabel: activeRow.oauth_account_label }
         : {}),
+      ...(activeSummary?.lastLatencyMs !== undefined
+        ? { lastLatencyMs: activeSummary.lastLatencyMs }
+        : {}),
+      ...(activeSummary?.lastTestedAt !== undefined
+        ? { lastTestedAt: activeSummary.lastTestedAt }
+        : {}),
       configuredProviders,
+      customProfiles,
     };
+  }
+
+  listCustomProfiles(): ManagedCustomRelayProfile[] {
+    return this.getPublicConfig().customProfiles ?? [];
   }
 
   /**
@@ -592,11 +795,11 @@ export class ManagedSessionStore {
    */
   isProviderConfigured(providerId?: ManagedProviderId): boolean {
     const pid = providerId ?? this.getActiveProviderId();
+    if (!isValidManagedProviderId(pid)) return false;
     const preset = this.getPreset(pid);
     const row = this.getRawCredentialRow(pid);
 
     if (preset.authKind === 'optional_key') {
-      // Local servers (Ollama / LM Studio) do not require an API key once selected/saved
       return Boolean(row);
     }
     if (preset.authKind === 'oauth') {
@@ -605,12 +808,11 @@ export class ManagedSessionStore {
           (row?.api_key && row.api_key.trim().length > 0),
       );
     }
-    if (pid === 'custom') {
+    if (pid === 'custom' || isCustomProfileId(pid)) {
+      const base = row?.base_url?.trim() ?? '';
+      if (!base) return false;
       return Boolean(
-        row?.api_key &&
-          row.api_key.trim().length > 0 &&
-          row.base_url &&
-          row.base_url.trim().length > 0,
+        (row?.api_key && row.api_key.trim().length > 0) || isLoopbackUrl(base),
       );
     }
     return Boolean(row?.api_key && row.api_key.trim().length > 0);
@@ -625,6 +827,9 @@ export class ManagedSessionStore {
     const preset = this.getPreset(pid);
     const effortMode = this.getEffortMode();
     const row = this.getRawCredentialRow(pid);
+    const protocol = row?.protocol
+      ? normalizeRelayProtocol(row.protocol, pid)
+      : preset.protocol;
 
     const apiKey = row?.api_key && row.api_key.trim().length > 0 ? row.api_key.trim() : undefined;
     const oauth: StoredProviderOAuthToken | undefined =
@@ -638,9 +843,12 @@ export class ManagedSessionStore {
               : {}),
           }
         : undefined;
+    const discovered = this.parseDiscoveredModels(row?.discovered_models_json, pid, protocol);
 
     return {
       provider: pid,
+      ...(row?.label?.trim() ? { label: row.label.trim() } : {}),
+      ...(protocol ? { protocol } : {}),
       authKind: preset.authKind,
       model: row?.model?.trim() || preset.defaultModel,
       baseUrl:
@@ -650,28 +858,41 @@ export class ManagedSessionStore {
       effortMode,
       ...(apiKey ? { apiKey } : {}),
       ...(oauth ? { oauth } : {}),
+      ...(discovered.models ? { discoveredModels: discovered.models } : {}),
     };
   }
 
   /**
-   * Persists BYOK provider settings (activeProvider, model, baseUrl, apiKey, effortMode)
+   * Persists BYOK provider settings (activeProvider, model, baseUrl, apiKey, protocol, label, effortMode)
    * and returns the masked public projection.
    */
   updateProviderConfig(update: ManagedProviderConfigUpdate): ManagedProviderPublicConfig {
     this.runInSavepoint(() => {
       const now = Date.now();
-      const targetProvider =
-        update.provider ?? update.activeProvider ?? this.getActiveProviderId();
-
-      if (!VALID_PROVIDERS.has(targetProvider)) {
-        throw new Error(`Unsupported ManagedProviderId: ${String(targetProvider)}`);
+      let resolvedTarget: ManagedProviderId;
+      if (update.profileId && update.profileId.trim()) {
+        const rawPid = update.profileId.trim();
+        resolvedTarget = isValidManagedProviderId(rawPid)
+          ? rawPid
+          : mintCustomProfileId(rawPid, update.label);
+      } else {
+        resolvedTarget =
+          update.provider ?? update.activeProvider ?? this.getActiveProviderId();
       }
 
-      if (update.activeProvider !== undefined) {
-        if (!VALID_PROVIDERS.has(update.activeProvider)) {
-          throw new Error(`Unsupported activeProvider: ${String(update.activeProvider)}`);
+      if (!isValidManagedProviderId(resolvedTarget)) {
+        throw new Error(`Unsupported ManagedProviderId: ${String(resolvedTarget)}`);
+      }
+
+      const desiredActive =
+        update.activeProvider ??
+        (update.setActive === true ? resolvedTarget : undefined);
+
+      if (desiredActive !== undefined) {
+        if (!isValidManagedProviderId(desiredActive)) {
+          throw new Error(`Unsupported activeProvider: ${String(desiredActive)}`);
         }
-        this.setSetting('active_provider', update.activeProvider);
+        this.setSetting('active_provider', desiredActive);
       }
 
       if (update.effortMode !== undefined) {
@@ -681,18 +902,41 @@ export class ManagedSessionStore {
         this.setSetting('effort_mode', update.effortMode);
       }
 
-      const preset = this.getPreset(targetProvider);
-      const existing = this.getRawCredentialRow(targetProvider);
+      const preset = this.getPreset(resolvedTarget);
+      const existing = this.getRawCredentialRow(resolvedTarget);
+      const inheritUnsavedCustomProbe =
+        !existing &&
+        isCustomProfileId(resolvedTarget) &&
+        !this.transientProbeCache.has(resolvedTarget);
+      const cachedProbe =
+        this.transientProbeCache.get(resolvedTarget) ??
+        (inheritUnsavedCustomProbe ? this.transientProbeCache.get('custom') : undefined);
+      if (inheritUnsavedCustomProbe && cachedProbe) {
+        this.transientProbeCache.delete('custom');
+      }
 
       const hasCredentialPatch =
         update.provider !== undefined ||
+        update.profileId !== undefined ||
         update.activeProvider !== undefined ||
+        update.label !== undefined ||
+        update.protocol !== undefined ||
         update.model !== undefined ||
         update.baseUrl !== undefined ||
         update.apiKey !== undefined ||
         update.clearApiKey === true;
 
       if (hasCredentialPatch) {
+        const nextLabel =
+          update.label !== undefined
+            ? update.label.trim() || null
+            : existing?.label ?? null;
+        const nextProtocol =
+          update.protocol !== undefined
+            ? normalizeRelayProtocol(update.protocol, resolvedTarget)
+            : existing?.protocol
+              ? normalizeRelayProtocol(existing.protocol, resolvedTarget)
+              : preset.protocol ?? null;
         const nextModel =
           update.model !== undefined
             ? update.model.trim() || preset.defaultModel
@@ -708,21 +952,41 @@ export class ManagedSessionStore {
               ? update.apiKey.trim() || null
               : existing?.api_key ?? null;
 
+        const nextDiscoveredJson =
+          existing?.discovered_models_json ??
+          (cachedProbe?.modelInfos && cachedProbe.modelInfos.length > 0
+            ? JSON.stringify(cachedProbe.modelInfos)
+            : cachedProbe?.models && cachedProbe.models.length > 0
+              ? JSON.stringify(cachedProbe.models)
+              : null);
+        const nextLatency =
+          existing?.last_latency_ms ?? cachedProbe?.lastLatencyMs ?? null;
+        const nextTestedAt =
+          existing?.last_tested_at ?? cachedProbe?.lastTestedAt ?? null;
+        const createdAt = existing?.created_at ?? now;
+
         this.db
           .prepare(
             `INSERT INTO provider_credentials (
-              provider_id, model, base_url, api_key,
+              provider_id, label, protocol, model, base_url, api_key,
               oauth_access_token, oauth_refresh_token, oauth_account_label, oauth_expires_at,
-              updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+              discovered_models_json, last_latency_ms, last_tested_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(provider_id) DO UPDATE SET
+              label = excluded.label,
+              protocol = excluded.protocol,
               model = excluded.model,
               base_url = excluded.base_url,
               api_key = excluded.api_key,
+              discovered_models_json = COALESCE(provider_credentials.discovered_models_json, excluded.discovered_models_json),
+              last_latency_ms = COALESCE(provider_credentials.last_latency_ms, excluded.last_latency_ms),
+              last_tested_at = COALESCE(provider_credentials.last_tested_at, excluded.last_tested_at),
               updated_at = excluded.updated_at`,
           )
           .run(
-            targetProvider,
+            resolvedTarget,
+            nextLabel,
+            nextProtocol,
             nextModel,
             nextBaseUrl,
             nextApiKey,
@@ -730,6 +994,10 @@ export class ManagedSessionStore {
             existing?.oauth_refresh_token ?? null,
             existing?.oauth_account_label ?? null,
             existing?.oauth_expires_at ?? null,
+            nextDiscoveredJson,
+            nextLatency,
+            nextTestedAt,
+            createdAt,
             now,
           );
       }
@@ -737,6 +1005,176 @@ export class ManagedSessionStore {
 
     this.hardenPermissions();
     return this.getPublicConfig();
+  }
+
+  /**
+   * Creates or updates a named CC Switch Multi-Relay Custom Profile (`custom:<slug>`),
+   * supporting both `'openai-chat-completions'` and `'anthropic-messages'` protocols.
+   */
+  upsertCustomProfile(input: ManagedCustomProfileUpsert): {
+    profile: ManagedCustomRelayProfile;
+    config: ManagedProviderPublicConfig;
+  } {
+    const label = input.label.trim();
+    if (!label) {
+      throw new Error('Custom relay profile label is required.');
+    }
+    const baseUrl = input.baseUrl.trim().replace(/\/+$/, '');
+    if (!baseUrl) {
+      throw new Error('Custom relay profile baseUrl is required.');
+    }
+
+    const existingIds = new Set(this.listRawCredentialRows().map((r) => r.provider_id));
+    const rawRequestedId = (input.id ?? input.profileId ?? '').trim();
+    let profileId: ManagedCustomProfileId;
+    if (rawRequestedId) {
+      profileId = mintCustomProfileId(rawRequestedId, label);
+    } else {
+      profileId = mintCustomProfileId(undefined, label, existingIds);
+    }
+
+    const protocol = normalizeRelayProtocol(input.protocol, profileId);
+    const defaultModelForProtocol =
+      protocol === 'anthropic-messages' ? 'claude-sonnet-5-5' : 'gpt-6.3-astra';
+    const existingRow = this.getRawCredentialRow(profileId);
+    const model =
+      input.model !== undefined
+        ? input.model.trim() || existingRow?.model || defaultModelForProtocol
+        : existingRow?.model || defaultModelForProtocol;
+
+    const config = this.updateProviderConfig({
+      provider: profileId,
+      ...(input.setActive !== false ? { activeProvider: profileId } : {}),
+      label,
+      protocol,
+      baseUrl,
+      model,
+      ...(input.apiKey !== undefined ? { apiKey: input.apiKey } : {}),
+      ...(input.clearApiKey === true ? { clearApiKey: true } : {}),
+      ...(input.effortMode !== undefined ? { effortMode: input.effortMode } : {}),
+    });
+
+    const profile =
+      (config.customProfiles ?? []).find((p) => p.id === profileId) ?? {
+        id: profileId,
+        profileId,
+        label,
+        protocol,
+        baseUrl,
+        model,
+        hasApiKey: Boolean(config.configuredProviders[profileId]?.hasApiKey),
+      };
+
+    return { profile, config };
+  }
+
+  /**
+   * Records discovered live `models` / `modelInfos` and end-to-end test `latencyMs`
+   * on a saved provider/profile (and caches transiently if tested prior to clicking Save).
+   */
+  recordProviderProbe(
+    providerId: ManagedProviderId,
+    probe: {
+      models?: string[];
+      modelInfos?: ManagedModelInfo[];
+      latencyMs?: number;
+      testedAt?: number;
+    },
+  ): ManagedProviderPublicConfig {
+    if (!isValidManagedProviderId(providerId)) {
+      return this.getPublicConfig();
+    }
+
+    const now = probe.testedAt ?? Date.now();
+    const prevCache = this.transientProbeCache.get(providerId) ?? {};
+    const nextCache: TransientProbeCacheEntry = {
+      ...prevCache,
+      ...(probe.models && probe.models.length > 0 ? { models: [...probe.models] } : {}),
+      ...(probe.modelInfos && probe.modelInfos.length > 0
+        ? { modelInfos: [...probe.modelInfos] }
+        : {}),
+      ...(typeof probe.latencyMs === 'number' && probe.latencyMs > 0
+        ? { lastLatencyMs: Math.round(probe.latencyMs), lastTestedAt: now }
+        : {}),
+    };
+    this.transientProbeCache.set(providerId, nextCache);
+
+    const existing = this.getRawCredentialRow(providerId);
+    if (existing) {
+      const modelsJson =
+        probe.modelInfos && probe.modelInfos.length > 0
+          ? JSON.stringify(probe.modelInfos)
+          : probe.models && probe.models.length > 0
+            ? JSON.stringify(probe.models)
+            : existing.discovered_models_json;
+      const nextLatency =
+        typeof probe.latencyMs === 'number' && probe.latencyMs > 0
+          ? Math.round(probe.latencyMs)
+          : existing.last_latency_ms;
+      const nextTestedAt =
+        typeof probe.latencyMs === 'number' && probe.latencyMs > 0
+          ? now
+          : existing.last_tested_at;
+
+      this.db
+        .prepare(
+          `UPDATE provider_credentials
+           SET discovered_models_json = ?,
+               last_latency_ms = ?,
+               last_tested_at = ?,
+               updated_at = ?
+           WHERE provider_id = ?`,
+        )
+        .run(modelsJson, nextLatency, nextTestedAt, Date.now(), providerId);
+      this.hardenPermissions();
+    }
+
+    return this.getPublicConfig();
+  }
+
+  /**
+   * Disconnects and removes a provider or custom relay profile cleanly (`DELETE /api/managed/providers/:id`).
+   * If the removed provider was active, automatically switches `active_provider` to the next configured provider.
+   */
+  deleteProvider(providerId: ManagedProviderId): {
+    deleted: boolean;
+    config: ManagedProviderPublicConfig;
+  } {
+    if (!isValidManagedProviderId(providerId)) {
+      throw new Error(`Unsupported ManagedProviderId: ${String(providerId)}`);
+    }
+
+    let deleted = false;
+    this.runInSavepoint(() => {
+      this.transientProbeCache.delete(providerId);
+      const res = this.db
+        .prepare('DELETE FROM provider_credentials WHERE provider_id = ?')
+        .run(providerId);
+      deleted = Number(res.changes) > 0;
+
+      if (this.getActiveProviderId() === providerId) {
+        const remainingRows = [...this.listRawCredentialRows()].sort(
+          (a, b) => b.updated_at - a.updated_at,
+        );
+        let fallbackActive: ManagedProviderId = 'anthropic';
+        for (const row of remainingRows) {
+          if (
+            isValidManagedProviderId(row.provider_id) &&
+            this.isProviderConfigured(row.provider_id)
+          ) {
+            fallbackActive = row.provider_id;
+            break;
+          }
+        }
+        this.setSetting('active_provider', fallbackActive);
+      }
+    });
+
+    this.hardenPermissions();
+    return {
+      deleted,
+      config: this.getPublicConfig(),
+    };
   }
 
   /**
@@ -751,7 +1189,7 @@ export class ManagedSessionStore {
       setActive?: boolean;
     },
   ): ManagedProviderPublicConfig {
-    if (!VALID_PROVIDERS.has(providerId)) {
+    if (!isValidManagedProviderId(providerId)) {
       throw new Error(`Unsupported ManagedProviderId: ${String(providerId)}`);
     }
     const accessToken = oauth.accessToken?.trim();
@@ -773,8 +1211,8 @@ export class ManagedSessionStore {
           `INSERT INTO provider_credentials (
             provider_id, model, base_url, api_key,
             oauth_access_token, oauth_refresh_token, oauth_account_label, oauth_expires_at,
-            updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(provider_id) DO UPDATE SET
             model = excluded.model,
             base_url = excluded.base_url,
@@ -797,6 +1235,7 @@ export class ManagedSessionStore {
           typeof oauth.expiresAt === 'number' && Number.isFinite(oauth.expiresAt)
             ? Math.round(oauth.expiresAt)
             : null,
+          existing?.created_at ?? now,
           now,
         );
     });
@@ -806,7 +1245,7 @@ export class ManagedSessionStore {
   }
 
   clearOAuthCredentials(providerId: ManagedProviderId): ManagedProviderPublicConfig {
-    if (!VALID_PROVIDERS.has(providerId)) {
+    if (!isValidManagedProviderId(providerId)) {
       throw new Error(`Unsupported ManagedProviderId: ${String(providerId)}`);
     }
     const now = Date.now();
@@ -843,7 +1282,7 @@ export class ManagedSessionStore {
       status: (VALID_SESSION_STATUSES.has(row.status)
         ? row.status
         : 'idle') as ManagedSessionStatus,
-      provider: (VALID_PROVIDERS.has(row.provider)
+      provider: (isValidManagedProviderId(row.provider)
         ? row.provider
         : 'anthropic') as ManagedProviderId,
       model: row.model,

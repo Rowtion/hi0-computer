@@ -702,23 +702,32 @@ export class ManagedFxDriver {
     }
 
     const hasApiKey = Boolean(apiKey);
-    const modelsMap = buildCustomProviderModelsMap(config.providerId, model);
+    const effectiveProtocol = config.protocol ?? preset.protocol;
+    const modelsMap = buildCustomProviderModelsMap(
+      config.providerId,
+      model,
+      effectiveProtocol,
+      config.discoveredModels,
+    );
     const modelKeysSig = Object.keys(modelsMap).sort().join('|');
-    const fetchForProvider =
-      config.providerId === 'anthropic'
-        ? createAnthropicMessagesFetch({
-            baseUrl: rawBaseUrl,
-            apiKey: () =>
-              this.latestConfig?.providerId === 'anthropic'
-                ? this.latestConfig.apiKey
-                : config.apiKey,
-            upstreamFetch,
-          })
-        : upstreamFetch;
+    const useAnthropicBridge =
+      config.providerId === 'anthropic' || effectiveProtocol === 'anthropic-messages';
+    const fetchForProvider = useAnthropicBridge
+      ? createAnthropicMessagesFetch({
+          baseUrl: rawBaseUrl,
+          apiKey: () =>
+            this.latestConfig?.providerId === config.providerId
+              ? this.latestConfig.apiKey
+              : config.apiKey,
+          upstreamFetch,
+          sendBearerAuthorization: config.providerId !== 'anthropic',
+        })
+      : upstreamFetch;
 
-    const providerName = `hi0_${config.providerId}`;
+    const safeProviderSlug = config.providerId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 56);
+    const providerName = `hi0_${safeProviderSlug}`;
     return {
-      signature: `custom::${config.providerId}::${rawBaseUrl}::key=${hasApiKey ? '1' : '0'}::models=${modelKeysSig}::${toolKey}`,
+      signature: `custom::${config.providerId}::${effectiveProtocol ?? 'default'}::${rawBaseUrl}::key=${hasApiKey ? '1' : '0'}::models=${modelKeysSig}::${toolKey}`,
       agentOptions: {
         name: agentName,
         durability: this.durability,
@@ -726,7 +735,7 @@ export class ManagedFxDriver {
           name: providerName,
           baseUrl: rawBaseUrl,
           models: modelsMap,
-          modelDefaults: inferCustomModelMetadata(config.providerId, model),
+          modelDefaults: inferCustomModelMetadata(config.providerId, model, effectiveProtocol),
         },
         ...(hasApiKey
           ? {

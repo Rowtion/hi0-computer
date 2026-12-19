@@ -8,12 +8,25 @@ import {
 import {
   DEFAULT_MANAGED_PROVIDER_PRESETS,
   DEFAULT_MANAGED_PUBLIC_CONFIG,
+  extractEndpointHost,
+  getProviderMonogram,
+  isCustomRelayProviderId,
+  mergeProviderModelInfos,
+  mergeProviderPresets,
+  normalizeRelayProtocol,
   type ManagedAgentStatusResponse,
+  type ManagedAuthKind,
+  type ManagedCustomRelayProfile,
+  type ManagedEffortMode,
   type ManagedInputMode,
   type ManagedMessage,
+  type ManagedModelInfo,
+  type ManagedProviderEntrySummary,
   type ManagedProviderId,
+  type ManagedProviderModelsResponse,
   type ManagedProviderPreset,
   type ManagedProviderPublicConfig,
+  type ManagedRelayProtocol,
   type ManagedSessionDetail,
   type ManagedSessionEvent,
   type ManagedSessionStatus,
@@ -22,12 +35,34 @@ import {
   type ManagedToolTrace,
 } from './types';
 
+export interface ConnectedManagedProviderCard {
+  id: ManagedProviderId;
+  label: string;
+  monogram: string;
+  authKind: ManagedAuthKind;
+  isCustomRelay: boolean;
+  isActive: boolean;
+  protocol: ManagedRelayProtocol;
+  model: string;
+  baseUrl: string;
+  endpointHost: string;
+  hasApiKey: boolean;
+  maskedApiKey?: string;
+  oauthConnected: boolean;
+  oauthAccountLabel?: string;
+  lastLatencyMs?: number;
+  lastTestedAt?: number;
+  models: ManagedModelInfo[];
+}
+
 export interface ManagedAgentSnapshot {
   loaded: boolean;
   available: boolean;
   configured: boolean;
   config: ManagedProviderPublicConfig;
   presets: readonly ManagedProviderPreset[];
+  discoveredModelsByProvider: Readonly<Record<string, readonly ManagedModelInfo[]>>;
+  latencyByProvider: Readonly<Record<string, number>>;
   sessions: readonly ManagedSessionSummary[];
   selectedSessionId: string | null;
   stageSessionId: string | null;
@@ -46,6 +81,8 @@ const INITIAL_SNAPSHOT: ManagedAgentSnapshot = {
   configured: false,
   config: DEFAULT_MANAGED_PUBLIC_CONFIG,
   presets: DEFAULT_MANAGED_PROVIDER_PRESETS,
+  discoveredModelsByProvider: {},
+  latencyByProvider: {},
   sessions: [],
   selectedSessionId: null,
   stageSessionId: null,
@@ -65,18 +102,188 @@ export function isManagedProviderConfigured(
 ): boolean {
   const preset = presets.find((p) => p.id === providerId);
   const entry = config.configuredProviders?.[providerId];
-  const isActive = config.activeProvider === providerId;
-  const authKind = preset?.authKind ?? (providerId === 'codex' || providerId === 'grok' ? 'oauth' : 'api_key');
+  const customList = config.customProfiles ?? config.profiles ?? [];
+  const customProfile = customList.find((p) => (p.id || p.profileId) === providerId);
+  const isActive =
+    config.activeProvider === providerId || config.activeProfileId === providerId;
+  const authKind =
+    preset?.authKind ??
+    (providerId === 'codex' || providerId === 'grok'
+      ? 'oauth'
+      : providerId === 'ollama' || providerId === 'lmstudio'
+        ? 'optional_key'
+        : 'api_key');
 
   if (authKind === 'oauth') {
     return Boolean((isActive && config.oauthConnected) || entry?.oauthConnected);
   }
   if (authKind === 'optional_key') {
-    const baseUrl = (isActive ? config.baseUrl : entry?.baseUrl) || preset?.defaultBaseUrl || '';
-    const model = (isActive ? config.model : entry?.model) || preset?.defaultModel || '';
+    if (isActive) {
+      const baseUrl = config.baseUrl || entry?.baseUrl || preset?.defaultBaseUrl || '';
+      const model = config.model || entry?.model || preset?.defaultModel || '';
+      return Boolean(baseUrl.trim() && model.trim());
+    }
+    if (!entry) return false;
+    const baseUrl = entry.baseUrl || preset?.defaultBaseUrl || '';
+    const model = entry.model || preset?.defaultModel || '';
     return Boolean(baseUrl.trim() && model.trim());
   }
+  if (customProfile) {
+    return Boolean(
+      customProfile.hasApiKey ||
+        entry?.hasApiKey ||
+        (isActive && config.hasApiKey) ||
+        customProfile.baseUrl?.trim(),
+    );
+  }
+  if (isCustomRelayProviderId(providerId)) {
+    return Boolean(
+      (isActive && config.hasApiKey) ||
+        entry?.hasApiKey ||
+        (entry?.baseUrl && entry.baseUrl.trim() && entry?.model && entry.model.trim()),
+    );
+  }
   return Boolean((isActive && config.hasApiKey) || entry?.hasApiKey);
+}
+
+export function listConnectedManagedProviders(
+  config: ManagedProviderPublicConfig,
+  presets: readonly ManagedProviderPreset[] = DEFAULT_MANAGED_PROVIDER_PRESETS,
+  discoveredModelsByProvider: Readonly<Record<string, readonly ManagedModelInfo[]>> = {},
+  latencyByProvider: Readonly<Record<string, number>> = {},
+): ConnectedManagedProviderCard[] {
+  const mergedPresets = mergeProviderPresets(DEFAULT_MANAGED_PROVIDER_PRESETS, presets);
+  const presetMap = new Map<string, ManagedProviderPreset>();
+  for (const p of mergedPresets) {
+    presetMap.set(p.id, p);
+  }
+
+  const cardsById = new Map<string, ConnectedManagedProviderCard>();
+  const activeKey = config.activeProfileId || config.activeProvider;
+
+  const addCard = (
+    id: ManagedProviderId,
+    entry?: ManagedProviderEntrySummary,
+    profile?: ManagedCustomRelayProfile,
+  ) => {
+    const preset = presetMap.get(id);
+    const isActive = activeKey === id || (config.activeProvider === id && !config.activeProfileId);
+    if (!isManagedProviderConfigured(config, mergedPresets, id)) return;
+
+    const isRelay = Boolean(profile) || isCustomRelayProviderId(id);
+    const label =
+      profile?.label?.trim() ||
+      entry?.label?.trim() ||
+      preset?.label ||
+      (id.startsWith('custom:') ? id.slice(7) : id);
+    const authKind: ManagedAuthKind =
+      preset?.authKind ??
+      (id === 'codex' || id === 'grok'
+        ? 'oauth'
+        : id === 'ollama' || id === 'lmstudio'
+          ? 'optional_key'
+          : 'api_key');
+
+    const protocol = normalizeRelayProtocol(
+      profile?.protocol ??
+        entry?.protocol ??
+        (isActive ? config.protocol : undefined) ??
+        preset?.protocol ??
+        (id === 'anthropic' ? 'anthropic-messages' : 'openai-chat-completions'),
+    );
+
+    const baseUrl =
+      (isActive ? config.baseUrl : undefined) ||
+      profile?.baseUrl ||
+      entry?.baseUrl ||
+      preset?.defaultBaseUrl ||
+      '';
+    const model =
+      (isActive ? config.model : undefined) ||
+      profile?.model ||
+      entry?.model ||
+      preset?.defaultModel ||
+      '';
+    const hasApiKey = Boolean(
+      (isActive && config.hasApiKey) || profile?.hasApiKey || entry?.hasApiKey,
+    );
+    const maskedApiKey =
+      (isActive ? config.maskedApiKey : undefined) ||
+      profile?.maskedApiKey ||
+      entry?.maskedApiKey;
+    const oauthConnected = Boolean(
+      (isActive && config.oauthConnected) || entry?.oauthConnected,
+    );
+    const oauthAccountLabel =
+      (isActive ? config.oauthAccountLabel : undefined) || entry?.oauthAccountLabel;
+    const lastLatencyMs =
+      latencyByProvider[id] ??
+      profile?.lastLatencyMs ??
+      entry?.lastLatencyMs ??
+      (isActive ? config.lastLatencyMs : undefined);
+    const lastTestedAt =
+      profile?.lastTestedAt ??
+      entry?.lastTestedAt ??
+      (isActive ? config.lastTestedAt : undefined);
+
+    const models = mergeProviderModelInfos({
+      currentModel: model,
+      liveInfos: discoveredModelsByProvider[id],
+      entryInfos: profile?.modelInfos ?? entry?.modelInfos,
+      entryIds: profile?.models ?? entry?.models,
+      presetInfos: preset?.modelInfos,
+      presetIds: preset?.suggestedModels,
+    });
+
+    cardsById.set(id, {
+      id,
+      label,
+      monogram: preset?.monogram ?? getProviderMonogram(id, label),
+      authKind,
+      isCustomRelay: isRelay,
+      isActive,
+      protocol,
+      model,
+      baseUrl,
+      endpointHost: extractEndpointHost(baseUrl, preset?.defaultBaseUrl),
+      hasApiKey,
+      ...(maskedApiKey ? { maskedApiKey } : {}),
+      oauthConnected,
+      ...(oauthAccountLabel ? { oauthAccountLabel } : {}),
+      ...(typeof lastLatencyMs === 'number' ? { lastLatencyMs } : {}),
+      ...(typeof lastTestedAt === 'number' ? { lastTestedAt } : {}),
+      models,
+    });
+  };
+
+  // 1. Custom Relay Profiles from explicit array
+  for (const profile of config.customProfiles ?? config.profiles ?? []) {
+    const pid = (profile.id || profile.profileId) as ManagedProviderId | undefined;
+    if (!pid) continue;
+    addCard(pid, config.configuredProviders?.[pid], profile);
+  }
+
+  // 2. Configured providers record (both built-ins and custom:* keys)
+  for (const [rawId, entry] of Object.entries(config.configuredProviders ?? {})) {
+    if (!entry || cardsById.has(rawId)) continue;
+    addCard(rawId as ManagedProviderId, entry);
+  }
+
+  // 3. Built-in presets (in case activeProvider is configured directly on root config)
+  for (const preset of mergedPresets) {
+    if (cardsById.has(preset.id)) continue;
+    addCard(preset.id, config.configuredProviders?.[preset.id]);
+  }
+
+  // 4. Active custom provider not yet in configuredProviders
+  if (activeKey && !cardsById.has(activeKey)) {
+    addCard(activeKey as ManagedProviderId, config.configuredProviders?.[activeKey]);
+  }
+
+  return Array.from(cardsById.values()).sort((a, b) => {
+    if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+    return 0;
+  });
 }
 
 export interface ParsedSseBatch {
@@ -521,16 +728,235 @@ export async function refreshManagedProviders(
     };
     const list = data.providers ?? data.presets;
     if (Array.isArray(list) && list.length > 0) {
+      const merged = mergeProviderPresets(DEFAULT_MANAGED_PROVIDER_PRESETS, list);
       setSnapshot((prev) => ({
         ...prev,
-        presets: list,
+        presets: merged,
       }));
-      return list;
+      return merged;
     }
   } catch {
     // Fallback to built-in presets silently
   }
   return snapshot.presets;
+}
+
+export function recordDiscoveredManagedModels(
+  providerId: ManagedProviderId,
+  models?: readonly string[],
+  modelInfos?: readonly ManagedModelInfo[],
+): readonly ManagedModelInfo[] {
+  const merged = mergeProviderModelInfos({
+    liveInfos: modelInfos,
+    liveIds: models,
+    entryInfos: snapshot.discoveredModelsByProvider[providerId],
+  });
+  if (merged.length > 0) {
+    setSnapshot((prev) => ({
+      ...prev,
+      discoveredModelsByProvider: {
+        ...prev.discoveredModelsByProvider,
+        [providerId]: merged,
+      },
+    }));
+  }
+  return merged;
+}
+
+export function recordManagedProviderLatency(
+  providerId: ManagedProviderId,
+  latencyMs: number,
+): void {
+  if (!Number.isFinite(latencyMs) || latencyMs <= 0) return;
+  const rounded = Math.max(1, Math.round(latencyMs));
+  setSnapshot((prev) => ({
+    ...prev,
+    latencyByProvider: {
+      ...prev.latencyByProvider,
+      [providerId]: rounded,
+    },
+  }));
+}
+
+export async function fetchManagedProviderModels(
+  params: {
+    providerId: ManagedProviderId;
+    baseUrl?: string;
+    apiKey?: string;
+    protocol?: ManagedRelayProtocol;
+  },
+  fetchImpl?: typeof fetch,
+): Promise<{ ok: boolean; models: ManagedModelInfo[]; error?: string }> {
+  try {
+    const isRelay = isCustomRelayProviderId(params.providerId);
+    const res = await hubFetch(
+      '/api/managed/providers/models',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: params.providerId,
+          providerId: params.providerId,
+          ...(isRelay ? { profileId: params.providerId } : {}),
+          ...(params.protocol ? { protocol: params.protocol } : {}),
+          ...(params.baseUrl?.trim() ? { baseUrl: params.baseUrl.trim() } : {}),
+          ...(params.apiKey?.trim() ? { apiKey: params.apiKey.trim() } : {}),
+        }),
+      },
+      fetchImpl,
+    );
+    const data = (await res
+      .json()
+      .catch(() => ({ ok: false }))) as ManagedProviderModelsResponse;
+    if (!res.ok || data.ok === false) {
+      return {
+        ok: false,
+        models: [...(snapshot.discoveredModelsByProvider[params.providerId] ?? [])],
+        error: data.error || `HTTP ${res.status}`,
+      };
+    }
+    const recorded = recordDiscoveredManagedModels(
+      params.providerId,
+      data.models,
+      data.modelInfos,
+    );
+    return { ok: true, models: [...recorded] };
+  } catch (err) {
+    return {
+      ok: false,
+      models: [...(snapshot.discoveredModelsByProvider[params.providerId] ?? [])],
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function quickSwitchManagedModel(
+  params: {
+    providerId?: ManagedProviderId;
+    model?: string;
+    baseUrl?: string;
+    protocol?: ManagedRelayProtocol;
+    effortMode?: ManagedEffortMode;
+  },
+  fetchImpl?: typeof fetch,
+): Promise<{ ok: boolean; error?: string }> {
+  const nextProvider = params.providerId ?? snapshot.config.activeProvider;
+  const isRelay = isCustomRelayProviderId(nextProvider);
+  const payload: Record<string, unknown> = {
+    activeProvider: nextProvider,
+    provider: nextProvider,
+    providerId: nextProvider,
+    ...(isRelay ? { profileId: nextProvider, activeProfileId: nextProvider } : {}),
+    ...(params.model?.trim() ? { model: params.model.trim() } : {}),
+    ...(params.baseUrl?.trim() ? { baseUrl: params.baseUrl.trim() } : {}),
+    ...(params.protocol ? { protocol: params.protocol } : {}),
+    ...(params.effortMode ? { effortMode: params.effortMode } : {}),
+    setActive: true,
+  };
+
+  setSnapshot((prev) => ({
+    ...prev,
+    config: {
+      ...prev.config,
+      activeProvider: nextProvider,
+      ...(params.model?.trim() ? { model: params.model.trim() } : {}),
+      ...(params.baseUrl?.trim() ? { baseUrl: params.baseUrl.trim() } : {}),
+      ...(params.protocol ? { protocol: params.protocol } : {}),
+      ...(params.effortMode ? { effortMode: params.effortMode } : {}),
+    },
+  }));
+
+  try {
+    const res = await hubFetch(
+      '/api/managed/providers/config',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      fetchImpl,
+    );
+    const data = (await res.json().catch(() => ({ ok: false }))) as {
+      ok?: boolean;
+      error?: string;
+    };
+    if (!res.ok || data.ok === false) {
+      await refreshManagedStatus(fetchImpl);
+      return { ok: false, error: data.error || `HTTP ${res.status}` };
+    }
+    await refreshManagedStatus(fetchImpl);
+    return { ok: true };
+  } catch (err) {
+    await refreshManagedStatus(fetchImpl);
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function removeManagedProvider(
+  providerId: ManagedProviderId,
+  opts?: { authKind?: ManagedAuthKind },
+  fetchImpl?: typeof fetch,
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const isOAuth =
+      opts?.authKind === 'oauth' || providerId === 'codex' || providerId === 'grok';
+    if (isOAuth) {
+      const res = await hubFetch(
+        '/api/managed/oauth/logout',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ providerId, provider: providerId }),
+        },
+        fetchImpl,
+      );
+      if (!res.ok) {
+        return { ok: false, error: `HTTP ${res.status}` };
+      }
+      await refreshManagedStatus(fetchImpl);
+      return { ok: true };
+    }
+
+    let res = await hubFetch(
+      `/api/managed/providers/${encodeURIComponent(providerId)}`,
+      { method: 'DELETE' },
+      fetchImpl,
+    );
+    if (res.status === 404 && isCustomRelayProviderId(providerId)) {
+      res = await hubFetch(
+        `/api/managed/providers/profiles/${encodeURIComponent(providerId)}`,
+        { method: 'DELETE' },
+        fetchImpl,
+      );
+    }
+    if (res.status === 404) {
+      res = await hubFetch(
+        '/api/managed/providers/config',
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider: providerId,
+            providerId,
+            clearApiKey: true,
+          }),
+        },
+        fetchImpl,
+      );
+    }
+    const data = (await res.json().catch(() => ({ ok: res.ok }))) as {
+      ok?: boolean;
+      error?: string;
+    };
+    if (!res.ok || data.ok === false) {
+      return { ok: false, error: data.error || `HTTP ${res.status}` };
+    }
+    await refreshManagedProviders(fetchImpl);
+    await refreshManagedStatus(fetchImpl);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 export async function fetchManagedSessionDetail(
@@ -601,7 +1027,8 @@ export async function refreshManagedStatus(fetchImpl?: typeof fetch): Promise<vo
     const configured =
       typeof data.configured === 'boolean'
         ? data.configured
-        : isManagedProviderConfigured(nextConfig, snapshot.presets);
+        : isManagedProviderConfigured(nextConfig, snapshot.presets) ||
+          listConnectedManagedProviders(nextConfig, snapshot.presets).length > 0;
 
     const runningOrWaiting =
       (active &&

@@ -12,6 +12,10 @@
   user-select: none;
 }
 
+.hi0-idle-home:has([data-open='true']) {
+  z-index: 4320;
+}
+
 .hi0-idle-home__panel {
   width: min(640px, 100%);
   display: flex;
@@ -323,5 +327,16 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.hi0-idle-home__unconf-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--control-height-sm, 28px);
+  padding: 0 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--hi0-ink-tertiary);
 }
 

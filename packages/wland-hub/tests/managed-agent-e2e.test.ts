@@ -70,7 +70,7 @@ function sendAnthropicSse(
       type: 'message',
       role: 'assistant',
       content: [],
-      model: 'claude-sonnet-4-5',
+      model: 'claude-sonnet-5-5',
       stop_reason: null,
       usage: {
         input_tokens: 120,
@@ -277,7 +277,7 @@ describe('Full-stack Managed Agent live libfx@0.0.20 + SqliteDurableWorld E2E & 
     const mockAnthropic = createServer(async (req, res) => {
       if (req.method === 'GET' && req.url === '/v1/models') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ data: [{ id: 'claude-sonnet-4-5' }] }));
+        res.end(JSON.stringify({ data: [{ id: 'claude-sonnet-5-5' }] }));
         return;
       }
       if (req.method === 'POST' && req.url === '/v1/messages') {
@@ -410,7 +410,7 @@ describe('Full-stack Managed Agent live libfx@0.0.20 + SqliteDurableWorld E2E & 
     const mockOpenAi = createServer(async (req, res) => {
       if (req.method === 'GET' && req.url === '/v1/models') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ data: [{ id: 'gpt-4.1' }] }));
+        res.end(JSON.stringify({ data: [{ id: 'gpt-6.3-astra' }] }));
         return;
       }
       if (req.method === 'POST' && req.url === '/v1/chat/completions') {
@@ -466,7 +466,7 @@ describe('Full-stack Managed Agent live libfx@0.0.20 + SqliteDurableWorld E2E & 
       body: JSON.stringify({
         activeProvider: 'anthropic',
         baseUrl: `http://127.0.0.1:${anthropicPort}/v1`,
-        model: 'claude-sonnet-4-5',
+        model: 'claude-sonnet-5-5',
         apiKey: antSecret,
         effortMode: 'medium',
       }),
@@ -649,7 +649,7 @@ describe('Full-stack Managed Agent live libfx@0.0.20 + SqliteDurableWorld E2E & 
       body: JSON.stringify({
         activeProvider: 'openai',
         baseUrl: `http://127.0.0.1:${openAiPort}/v1`,
-        model: 'gpt-4.1',
+        model: 'gpt-6.3-astra',
         apiKey: oaiSecret,
         effortMode: 'auto_fast',
       }),

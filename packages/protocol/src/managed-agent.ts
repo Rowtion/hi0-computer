@@ -7,6 +7,9 @@ export const MANAGED_PROVIDER_IDS = [
   'gateway',
   'openrouter',
   'deepseek',
+  'zai',
+  'moonshot',
+  'qwen',
   'custom',
   'ollama',
   'lmstudio',
@@ -14,8 +17,56 @@ export const MANAGED_PROVIDER_IDS = [
   'grok',
 ] as const;
 
-export const ManagedProviderIdSchema = z.enum(MANAGED_PROVIDER_IDS);
-export type ManagedProviderId = z.infer<typeof ManagedProviderIdSchema>;
+export type ManagedBuiltinProviderId = (typeof MANAGED_PROVIDER_IDS)[number];
+export type ManagedCustomProfileId = `custom:${string}`;
+
+export const MANAGED_CUSTOM_PROFILE_ID_REGEX = /^custom:[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$/;
+
+export const ManagedBuiltinProviderIdSchema = z.enum(MANAGED_PROVIDER_IDS);
+export const ManagedCustomProfileIdSchema = z
+  .string()
+  .regex(MANAGED_CUSTOM_PROFILE_ID_REGEX) as unknown as z.ZodType<ManagedCustomProfileId>;
+
+export const ManagedProviderIdSchema = z.union([
+  ManagedBuiltinProviderIdSchema,
+  ManagedCustomProfileIdSchema,
+]);
+export type ManagedProviderId = ManagedBuiltinProviderId | ManagedCustomProfileId;
+
+export const MANAGED_RELAY_PROTOCOLS = [
+  'openai-chat-completions',
+  'anthropic-messages',
+] as const;
+export const ManagedRelayProtocolSchema = z.enum(MANAGED_RELAY_PROTOCOLS);
+export type ManagedRelayProtocol = z.infer<typeof ManagedRelayProtocolSchema>;
+
+export const MANAGED_MODEL_SOURCES = ['live', 'catalog', 'preset'] as const;
+export const ManagedModelSourceSchema = z.enum(MANAGED_MODEL_SOURCES);
+export type ManagedModelSource = z.infer<typeof ManagedModelSourceSchema>;
+
+export const ManagedModelInfoSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().optional(),
+  provider: z.string().optional(),
+  contextWindow: z.number().int().positive().optional(),
+  maxOutputTokens: z.number().int().positive().optional(),
+  reasoning: z.boolean().optional(),
+  vision: z.boolean().optional(),
+  toolUse: z.boolean().optional(),
+  source: ManagedModelSourceSchema.optional(),
+});
+
+export interface ManagedModelInfo {
+  id: string;
+  name?: string;
+  provider?: string;
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  reasoning?: boolean;
+  vision?: boolean;
+  toolUse?: boolean;
+  source?: ManagedModelSource;
+}
 
 export const MANAGED_AUTH_KINDS = ['api_key', 'oauth', 'optional_key'] as const;
 export const ManagedAuthKindSchema = z.enum(MANAGED_AUTH_KINDS);
@@ -40,6 +91,8 @@ export const MANAGED_INPUT_MODES = ['auto', 'prompt', 'steer', 'followup'] as co
 export const ManagedInputModeSchema = z.enum(MANAGED_INPUT_MODES);
 export type ManagedInputMode = z.infer<typeof ManagedInputModeSchema>;
 
+export type ManagedProviderCategory = 'oauth' | 'cloud' | 'local' | 'custom';
+
 export interface ManagedProviderPreset {
   id: ManagedProviderId;
   label: string;
@@ -47,31 +100,62 @@ export interface ManagedProviderPreset {
   defaultBaseUrl: string;
   defaultModel: string;
   suggestedModels: string[];
+  modelInfos?: ManagedModelInfo[];
+  protocol?: ManagedRelayProtocol;
+  category?: ManagedProviderCategory;
   supportsOAuth?: boolean;
   isLocal?: boolean;
   editableBaseUrl?: boolean;
   envVars?: string[];
 }
 
+export interface ManagedCustomRelayProfile {
+  id: ManagedCustomProfileId;
+  profileId: ManagedCustomProfileId;
+  label: string;
+  protocol: ManagedRelayProtocol;
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  maskedApiKey?: string;
+  models?: string[];
+  modelInfos?: ManagedModelInfo[];
+  lastLatencyMs?: number;
+  lastTestedAt?: number;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
 export interface ManagedConfiguredProviderSummary {
+  label?: string;
+  protocol?: ManagedRelayProtocol;
   model?: string;
   baseUrl?: string;
   hasApiKey: boolean;
   maskedApiKey?: string;
   oauthConnected: boolean;
   oauthAccountLabel?: string;
+  models?: string[];
+  modelInfos?: ManagedModelInfo[];
+  lastLatencyMs?: number;
+  lastTestedAt?: number;
 }
 
 export interface ManagedProviderPublicConfig {
   activeProvider: ManagedProviderId;
   model: string;
   baseUrl: string;
+  protocol?: ManagedRelayProtocol;
+  label?: string;
   effortMode: ManagedEffortMode;
   hasApiKey: boolean;
   maskedApiKey?: string;
   oauthConnected: boolean;
   oauthAccountLabel?: string;
+  lastLatencyMs?: number;
+  lastTestedAt?: number;
   configuredProviders: Partial<Record<ManagedProviderId, ManagedConfiguredProviderSummary>>;
+  customProfiles?: ManagedCustomRelayProfile[];
 }
 
 export const ManagedQuestionOptionSchema = z.object({
@@ -393,11 +477,53 @@ export type ManagedQuestionAnswerRequest = z.infer<typeof ManagedQuestionAnswerR
 export const ManagedProviderConfigUpdateSchema = z.object({
   activeProvider: ManagedProviderIdSchema.optional(),
   provider: ManagedProviderIdSchema.optional(),
+  profileId: z.string().optional(),
+  label: z.string().optional(),
+  protocol: ManagedRelayProtocolSchema.optional(),
   model: z.string().optional(),
   baseUrl: z.string().optional(),
   apiKey: z.string().optional(),
   clearApiKey: z.boolean().optional(),
   effortMode: ManagedEffortModeSchema.optional(),
+  setActive: z.boolean().optional(),
 });
 
 export type ManagedProviderConfigUpdate = z.infer<typeof ManagedProviderConfigUpdateSchema>;
+
+export const ManagedCustomProfileUpsertSchema = z.object({
+  id: z.string().optional(),
+  profileId: z.string().optional(),
+  label: z.string().min(1),
+  protocol: ManagedRelayProtocolSchema.optional(),
+  baseUrl: z.string().min(1),
+  model: z.string().optional(),
+  apiKey: z.string().optional(),
+  clearApiKey: z.boolean().optional(),
+  effortMode: ManagedEffortModeSchema.optional(),
+  setActive: z.boolean().optional(),
+});
+
+export type ManagedCustomProfileUpsert = z.infer<typeof ManagedCustomProfileUpsertSchema>;
+
+export type ManagedProviderTestStage = 'inference' | 'models' | 'oauth';
+
+export interface ManagedProviderModelsResponse {
+  ok: boolean;
+  provider: ManagedProviderId;
+  providerId: ManagedProviderId;
+  models: string[];
+  modelInfos: ManagedModelInfo[];
+  latencyMs: number;
+  source: ManagedModelSource;
+  config?: ManagedProviderPublicConfig;
+  error?: string;
+}
+
+export interface ManagedCatalogResponse {
+  ok: true;
+  updatedAt: number;
+  source: 'builtin' | 'synced';
+  presets: readonly ManagedProviderPreset[];
+  modelsByProvider: Partial<Record<ManagedProviderId, ManagedModelInfo[]>>;
+  catalogModels: ManagedModelInfo[];
+}

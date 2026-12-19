@@ -88,7 +88,7 @@ function sendAnthropicSse(res: ServerResponse, text: string): void {
           id: 'msg_ant_switch',
           type: 'message',
           role: 'assistant',
-          model: 'claude-sonnet-4-5',
+          model: 'claude-sonnet-5-5',
           content: [],
           stop_reason: null,
           usage: { input_tokens: 25, output_tokens: 1 },
@@ -172,7 +172,7 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     const fastDefault = policy.resolveModelOptions({
       sessionId: 's_policy',
       providerId: 'anthropic',
-      model: 'claude-sonnet-4-5',
+      model: 'claude-sonnet-5-5',
       effortMode: 'auto_fast',
       promptText: 'Open Hacker News',
     });
@@ -182,7 +182,7 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     const complexBuild = policy.resolveModelOptions({
       sessionId: 's_policy',
       providerId: 'anthropic',
-      model: 'claude-sonnet-4-5',
+      model: 'claude-sonnet-5-5',
       effortMode: 'auto_fast',
       promptText: 'Please refactor the full-stack architecture and diagnose the root cause of the race condition.',
     });
@@ -191,7 +191,7 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     const backgroundRun = policy.resolveModelOptions({
       sessionId: 's_policy',
       providerId: 'anthropic',
-      model: 'claude-sonnet-4-5',
+      model: 'claude-sonnet-5-5',
       effortMode: 'auto_fast',
       promptText: 'Nightly report',
       background: true,
@@ -210,13 +210,13 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
       const messages = (body.messages as Array<Record<string, unknown>>) ?? [];
       const last = messages[messages.length - 1] ?? {};
 
-      // Scenario 1: simple gpt-4.1 turn (tests LIBFX_MODEL_UNSUPPORTED_FAST + LIBFX_MODEL_UNSUPPORTED_EFFORT fallback)
-      if (body.model === 'gpt-4.1') {
-        sendOpenAiSse(res, { content: 'Fallback on gpt-4.1 succeeded!' });
+      // Scenario 1: simple deepseek-chat turn (tests LIBFX_MODEL_UNSUPPORTED_FAST + LIBFX_MODEL_UNSUPPORTED_EFFORT fallback)
+      if (body.model === 'deepseek-chat') {
+        sendOpenAiSse(res, { content: 'Fallback on deepseek-chat succeeded!' });
         return;
       }
 
-      // Scenario 2: gpt-5 multi-turn tool execution + effort escalation
+      // Scenario 2: gpt-6.3-astra multi-turn tool execution + effort escalation
       const lastContent = JSON.stringify(last.content ?? '');
       if (last.role === 'user' && lastContent.includes('Trigger two tool failures')) {
         sendOpenAiSse(res, {
@@ -263,8 +263,8 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     const anthropicPort = (anthropicServer.address() as AddressInfo).port;
 
     let currentConfig: ManagedResolvedProviderConfig = {
-      providerId: 'openai',
-      model: 'gpt-4.1',
+      providerId: 'deepseek',
+      model: 'deepseek-chat',
       baseUrl: `http://127.0.0.1:${openAiPort}/v1`,
       effortMode: 'auto_fast',
       apiKey: 'test-openai-key',
@@ -299,26 +299,27 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     });
     cleanups.push(() => driver.close());
 
-    // 1. `auto_fast` on `gpt-4.1` attempts `fast: true` & `effort: 'low'`, hits real LIBFX_MODEL_UNSUPPORTED_FAST
+    // 1. `auto_fast` on `deepseek-chat` attempts `fast: true` & `effort: 'low'`, hits real LIBFX_MODEL_UNSUPPORTED_FAST
     //    and LIBFX_MODEL_UNSUPPORTED_EFFORT, downgrades transparently, and completes cleanly!
     const sub1 = await driver.submitInput('sess_adaptive', 'Quick ping');
     const done1 = await sub1.completion;
     assert.equal(done1.stopReason, 'end_turn');
-    assert.equal(done1.text, 'Fallback on gpt-4.1 succeeded!');
+    assert.equal(done1.text, 'Fallback on deepseek-chat succeeded!');
 
-    // 2. Switch model to `gpt-5` (which advertises reasoningEfforts):
+    // 2. Switch model to `gpt-6.3-astra` (which advertises reasoningEfforts):
     //    Turn A starts at `reasoning_effort: "low"`, triggers 2 consecutive tool errors -> escalates next turn to `"high"`!
     currentConfig = {
       ...currentConfig,
-      model: 'gpt-5',
+      providerId: 'openai',
+      model: 'gpt-6.3-astra',
     };
     const sub2 = await driver.submitInput('sess_adaptive', 'Trigger two tool failures');
     const done2 = await sub2.completion;
     assert.equal(done2.stopReason, 'end_turn');
     assert.equal(effortPolicy.getSessionState('sess_adaptive').escalated, true);
 
-    const gpt5FirstReq = openAiRequests.find((r) => r.model === 'gpt-5');
-    assert.equal(gpt5FirstReq?.reasoning_effort, 'low');
+    const gptFirstReq = openAiRequests.find((r) => r.model === 'gpt-6.3-astra');
+    assert.equal(gptFirstReq?.reasoning_effort, 'low');
 
     // Turn B: escalated retry turn MUST run with `reasoning_effort: "high"`, and tool success relaxes policy back to `"low"`!
     const beforeEscalatedIdx = openAiRequests.length;
@@ -334,10 +335,10 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     await sub4.completion;
     assert.equal(openAiRequests[beforeRelaxedIdx]?.reasoning_effort, 'low');
 
-    // 3. Dynamically switch active provider from OpenAI to Anthropic `/v1/messages` on the SAME session!
+    // 3. Dynamically switch active provider from OpenAI to Anthropic `/v1/messages` AND a custom Anthropic-protocol relay on the SAME session!
     currentConfig = {
       providerId: 'anthropic',
-      model: 'claude-sonnet-4-5',
+      model: 'claude-sonnet-5-5',
       baseUrl: `http://127.0.0.1:${anthropicPort}/v1`,
       effortMode: 'auto_fast',
       apiKey: 'test-anthropic-key',
@@ -347,6 +348,20 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     assert.equal(done5.stopReason, 'end_turn');
     assert.equal(done5.text, 'Switched seamlessly to Anthropic /v1/messages!');
     assert.equal(anthropicRequests.length, 1);
+
+    currentConfig = {
+      providerId: 'custom:hk-claude-relay',
+      protocol: 'anthropic-messages',
+      model: 'claude-fable-5-2',
+      baseUrl: `http://127.0.0.1:${anthropicPort}/v1`,
+      effortMode: 'auto_fast',
+      apiKey: 'test-relay-key',
+    };
+    const sub6 = await driver.submitInput('sess_adaptive', 'Continue on custom Anthropic relay');
+    const done6 = await sub6.completion;
+    assert.equal(done6.stopReason, 'end_turn');
+    assert.equal(anthropicRequests.length, 2);
+    assert.equal(anthropicRequests[1]?.model, 'claude-fable-5-2');
 
     // Verify monotonic event sequence numbers and core event types
     for (let i = 1; i < events.length; i += 1) {

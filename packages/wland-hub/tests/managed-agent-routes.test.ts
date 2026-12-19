@@ -241,13 +241,31 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     const baseDataDir = makeTempDir('providers-data');
     const workspaceDir = makeTempDir('providers-ws');
 
-    // Local port:0 mock provider HTTP server for POST /api/managed/providers/test
+    // Local port:0 mock provider HTTP server for POST /api/managed/providers/models & /test (2-stage)
     let receivedAuthHeader = '';
-    const mockProviderServer: Server = createServer((req, res) => {
+    let receivedMessagesCount = 0;
+    const mockProviderServer: Server = createServer(async (req, res) => {
       receivedAuthHeader = String(req.headers['x-api-key'] || req.headers.authorization || '');
-      if (req.url === '/v1/models') {
+      if (req.url === '/v1/models' && req.method === 'GET') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ data: [{ id: 'claude-sonnet-4-5' }] }));
+        res.end(
+          JSON.stringify({
+            data: [{ id: 'claude-sonnet-5-5' }, { id: 'claude-fable-5-2' }],
+          }),
+        );
+        return;
+      }
+      if (req.url === '/v1/messages' && req.method === 'POST') {
+        receivedMessagesCount += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'msg_test_1',
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'text', text: 'hi' }],
+          }),
+        );
         return;
       }
       res.writeHead(404);
@@ -289,16 +307,36 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
       'Content-Type': 'application/json',
     };
 
-    // 1. List 11 presets
+    // 1. List 14 December 2026 presets & query /api/managed/catalog
     const presetsRes = await fetch(`${hub.url}/api/managed/providers`, { headers: authHeaders });
     assert.equal(presetsRes.status, 200);
     const presetsBody = (await presetsRes.json()) as {
       ok: boolean;
-      presets: Array<{ id: string }>;
+      presets: Array<{ id: string; defaultModel: string }>;
+      customProfiles: Array<{ id: string }>;
       configured: boolean;
     };
     assert.equal(presetsBody.ok, true);
-    assert.equal(presetsBody.presets.length, 11);
+    assert.equal(presetsBody.presets.length, 14);
+    assert.equal(
+      presetsBody.presets.find((p) => p.id === 'anthropic')?.defaultModel,
+      'claude-sonnet-5-5',
+    );
+    assert.equal(presetsBody.presets.find((p) => p.id === 'zai')?.defaultModel, 'glm-5.4');
+    assert.equal(
+      presetsBody.presets.find((p) => p.id === 'moonshot')?.defaultModel,
+      'kimi-k3.1-pro',
+    );
+    assert.equal(presetsBody.presets.find((p) => p.id === 'qwen')?.defaultModel, 'qwen4-max');
+
+    const catalogRes = await fetch(`${hub.url}/api/managed/catalog`, { headers: authHeaders });
+    assert.equal(catalogRes.status, 200);
+    const catalogJson = (await catalogRes.json()) as {
+      ok: boolean;
+      catalogModels: Array<{ id: string; contextWindow?: number }>;
+    };
+    assert.equal(catalogJson.ok, true);
+    assert.ok(catalogJson.catalogModels.some((m) => m.id === 'claude-sonnet-5-5'));
 
     // 2. Save Anthropic config & ensure raw secret is NEVER exposed
     const rawSecret = 'sk-ant-super-secret-value-9988';
@@ -308,7 +346,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
       body: JSON.stringify({
         provider: 'anthropic',
         baseUrl: `http://127.0.0.1:${providerPort}/v1`,
-        model: 'claude-sonnet-4-5',
+        model: 'claude-sonnet-5-5',
         apiKey: rawSecret,
         effortMode: 'medium',
       }),
@@ -326,7 +364,22 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     assert.match(saveJson.config.maskedApiKey ?? '', /^sk-a••••9988$/);
     assert.equal(saveJson.config.effortMode, 'medium');
 
-    // 3. Test provider connection using saved secret
+    // 3. Live model list discovery (`POST /api/managed/providers/models`) + 2-stage connection & 1-token inference test (`POST /api/managed/providers/test`)
+    const modelsRes = await fetch(`${hub.url}/api/managed/providers/models`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ provider: 'anthropic' }),
+    });
+    assert.equal(modelsRes.status, 200);
+    const modelsJson = (await modelsRes.json()) as {
+      ok: boolean;
+      models: string[];
+      modelInfos: Array<{ id: string; contextWindow?: number; reasoning?: boolean }>;
+    };
+    assert.equal(modelsJson.ok, true);
+    assert.deepEqual(modelsJson.models, ['claude-fable-5-2', 'claude-sonnet-5-5']);
+    assert.equal(modelsJson.modelInfos[0]?.contextWindow, 1_000_000);
+
     const testRes = await fetch(`${hub.url}/api/managed/providers/test`, {
       method: 'POST',
       headers: authHeaders,
@@ -337,11 +390,87 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
       ok: boolean;
       latencyMs: number;
       provider: string;
+      providerId: string;
+      verifiedModel: string;
+      stage: string;
+      models: string[];
+      config: { configuredProviders: Record<string, { lastLatencyMs?: number; models?: string[] }> };
     };
     assert.equal(testJson.ok, true);
     assert.equal(testJson.provider, 'anthropic');
+    assert.equal(testJson.providerId, 'anthropic');
+    assert.equal(testJson.verifiedModel, 'claude-sonnet-5-5');
+    assert.equal(testJson.stage, 'inference');
     assert.ok(testJson.latencyMs >= 1);
     assert.equal(receivedAuthHeader, rawSecret);
+    assert.ok(receivedMessagesCount >= 1);
+    assert.ok((testJson.config.configuredProviders.anthropic?.lastLatencyMs ?? 0) >= 1);
+    assert.deepEqual(testJson.config.configuredProviders.anthropic?.models, [
+      'claude-fable-5-2',
+      'claude-sonnet-5-5',
+    ]);
+
+    // 3b. CC Switch Multi-Relay Custom Profiles (`POST /api/managed/providers/profiles` + `DELETE /api/managed/providers/:id`)
+    const relaySecret = 'sk-relay-hk-secret-token-4455';
+    const createProfileRes = await fetch(`${hub.url}/api/managed/providers/profiles`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        label: 'Claude HK Relay',
+        protocol: 'anthropic-messages',
+        baseUrl: `http://127.0.0.1:${providerPort}/v1`,
+        model: 'claude-fable-5-2',
+        apiKey: relaySecret,
+        setActive: true,
+      }),
+    });
+    assert.equal(createProfileRes.status, 200);
+    const createProfileRaw = await createProfileRes.text();
+    assert.equal(createProfileRaw.includes(relaySecret), false);
+    const createProfileJson = JSON.parse(createProfileRaw) as {
+      ok: boolean;
+      profile: { id: string; protocol: string; label: string };
+      config: { activeProvider: string };
+    };
+    assert.equal(createProfileJson.ok, true);
+    assert.equal(createProfileJson.profile.id, 'custom:claude-hk-relay');
+    assert.equal(createProfileJson.profile.protocol, 'anthropic-messages');
+    assert.equal(createProfileJson.config.activeProvider, 'custom:claude-hk-relay');
+
+    const relayTestRes = await fetch(`${hub.url}/api/managed/providers/test`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ provider: 'custom:claude-hk-relay' }),
+    });
+    assert.equal(relayTestRes.status, 200);
+    const relayTestJson = (await relayTestRes.json()) as {
+      ok: boolean;
+      stage: string;
+      verifiedModel: string;
+    };
+    assert.equal(relayTestJson.ok, true);
+    assert.equal(relayTestJson.stage, 'inference');
+    assert.equal(relayTestJson.verifiedModel, 'claude-fable-5-2');
+
+    // Delete custom relay profile via `DELETE /api/managed/providers/:id` -> falls back activeProvider to 'anthropic'
+    const delProfileRes = await fetch(
+      `${hub.url}/api/managed/providers/${encodeURIComponent('custom:claude-hk-relay')}`,
+      {
+        method: 'DELETE',
+        headers: authHeaders,
+      },
+    );
+    assert.equal(delProfileRes.status, 200);
+    const delProfileJson = (await delProfileRes.json()) as {
+      ok: boolean;
+      deleted: boolean;
+      config: { activeProvider: string };
+      customProfiles: unknown[];
+    };
+    assert.equal(delProfileJson.ok, true);
+    assert.equal(delProfileJson.deleted, true);
+    assert.equal(delProfileJson.config.activeProvider, 'anthropic');
+    assert.equal(delProfileJson.customProfiles.length, 0);
 
     // 4. OAuth PKCE start -> complete -> logout
     const oauthStartRes = await fetch(`${hub.url}/api/managed/oauth/start`, {

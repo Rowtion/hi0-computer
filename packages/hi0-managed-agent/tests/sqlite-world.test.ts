@@ -265,7 +265,7 @@ test('Real createFxAgent + createSqliteDurability persists multi-turn tool conve
       name: 'mock-openai',
       baseUrl: 'https://mock-provider.hi0.invalid/v1',
       models: {
-        'mock-gpt-4.1': {
+        'mock-gpt-6.3-astra': {
           contextWindow: 128_000,
           maxOutputTokens: 4096,
           supportsToolUse: true,
@@ -280,7 +280,7 @@ test('Real createFxAgent + createSqliteDurability persists multi-turn tool conve
       },
     },
     credentials: () => ({ apiKey: 'test-ephemeral-key' }),
-    model: 'mock-gpt-4.1',
+    model: 'mock-gpt-6.3-astra',
     instructions: 'You are a concise test assistant.',
     fetch: mockFetch,
     handOffOnSigterm: false,
@@ -457,7 +457,7 @@ test('Simulated process crash lease takeover (bootId change) immediately frees o
         },
       },
       credentials: () => ({ apiKey: 'test-ephemeral-key' }),
-      model: 'mock-gpt-4.1',
+      model: 'mock-gpt-6.3-astra',
       fetch: mockFetch,
       handOffOnSigterm: false,
       durability: createSqliteDurability(recoveredWorld),

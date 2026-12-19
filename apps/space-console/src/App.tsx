@@ -2765,6 +2765,7 @@ export function App() {
         dockVisible={!agentStageMode && (!Boolean(fullscreenWindow) || dockPeek)}
         session={managedAgent.stageSession}
         streaming={managedAgent.stageStreaming}
+        activeModelLabel={managedAgent.config.model}
         lastError={managedAgent.lastError}
         hasOutputs={recentOutputs.some((o) => !o.isDirectory)}
         liveActivityTail={managedLiveTail}
@@ -2784,6 +2785,7 @@ export function App() {
           setLauncherOpen(false);
           setOutputsBoardOpen(true);
         }}
+        onOpenAgentSettings={() => openSettingsAt('agent')}
         onDismiss={() => managedAgent.dismissStageCapsule()}
       />
 

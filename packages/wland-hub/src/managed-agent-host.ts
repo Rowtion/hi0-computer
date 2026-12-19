@@ -2,8 +2,21 @@ import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, statSync } from 'node:fs';
 import {
+  BUILTIN_DEC_2026_CATALOG_MODELS,
   createSandboxKernelTools,
+  fetchProviderModels as fetchUpstreamProviderModels,
+  getExternalCatalogSnapshot,
+  getManagedProviderPreset,
+  inferModelCapabilities,
+  isCustomProfileId,
+  isLoopbackUrl,
+  isValidManagedProviderId as isValidManagedProviderIdCore,
+  MANAGED_PROVIDER_PRESETS,
   MAX_IMAGE_FILE_BYTES,
+  mintCustomProfileId,
+  normalizeRelayProtocol,
+  probeProviderConnection,
+  syncExternalModelCatalog,
   type FxAgentHostTool,
   type FxToolContext,
   type FxToolResult,
@@ -14,14 +27,22 @@ import {
 import type {
   HubServerEvent,
   ManagedAgentStatusResponse,
+  ManagedCatalogResponse,
+  ManagedCustomProfileId,
+  ManagedCustomProfileUpsert,
+  ManagedCustomRelayProfile,
   ManagedEffortMode,
   ManagedInputMode,
   ManagedMessage,
+  ManagedModelInfo,
   ManagedProviderId,
+  ManagedProviderModelsResponse,
   ManagedProviderPreset,
   ManagedProviderPublicConfig,
+  ManagedProviderTestStage,
   ManagedQuestionItem,
   ManagedQuestionRequest,
+  ManagedRelayProtocol,
   ManagedSessionDetail,
   ManagedSessionEvent,
   ManagedSessionStatus,
@@ -73,118 +94,13 @@ export const MANAGED_WHOLE_COMPUTER_TOOL_NAMES = [
 
 export type ManagedWholeComputerToolName = (typeof MANAGED_WHOLE_COMPUTER_TOOL_NAMES)[number];
 
-export const DEFAULT_MANAGED_PROVIDER_PRESETS: readonly ManagedProviderPreset[] = [
-  {
-    id: 'anthropic',
-    label: 'Anthropic',
-    authKind: 'api_key',
-    defaultBaseUrl: 'https://api.anthropic.com/v1',
-    defaultModel: 'claude-sonnet-4-5',
-    suggestedModels: ['claude-sonnet-4-5', 'claude-opus-4-1', 'claude-haiku-4-5'],
-  },
-  {
-    id: 'openai',
-    label: 'OpenAI',
-    authKind: 'api_key',
-    defaultBaseUrl: 'https://api.openai.com/v1',
-    defaultModel: 'gpt-4.1',
-    suggestedModels: ['gpt-5', 'gpt-4.1', 'gpt-4.1-mini', 'o4-mini'],
-  },
-  {
-    id: 'gemini',
-    label: 'Gemini',
-    authKind: 'api_key',
-    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    defaultModel: 'gemini-2.5-pro',
-    suggestedModels: ['gemini-2.5-pro', 'gemini-2.5-flash'],
-  },
-  {
-    id: 'gateway',
-    label: 'AI Gateway',
-    authKind: 'api_key',
-    defaultBaseUrl: 'https://ai-gateway.vercel.sh/v1',
-    defaultModel: 'anthropic/claude-sonnet-4.5',
-    suggestedModels: [
-      'anthropic/claude-sonnet-4.5',
-      'anthropic/claude-haiku-4.5',
-      'openai/gpt-5',
-      'google/gemini-2.5-pro',
-    ],
-  },
-  {
-    id: 'openrouter',
-    label: 'OpenRouter',
-    authKind: 'api_key',
-    defaultBaseUrl: 'https://openrouter.ai/api/v1',
-    defaultModel: 'anthropic/claude-sonnet-4.5',
-    suggestedModels: [
-      'anthropic/claude-sonnet-4.5',
-      'openai/gpt-5',
-      'google/gemini-2.5-pro',
-      'deepseek/deepseek-chat-v3',
-    ],
-  },
-  {
-    id: 'deepseek',
-    label: 'DeepSeek',
-    authKind: 'api_key',
-    defaultBaseUrl: 'https://api.deepseek.com/v1',
-    defaultModel: 'deepseek-chat',
-    suggestedModels: ['deepseek-chat', 'deepseek-reasoner'],
-  },
-  {
-    id: 'ollama',
-    label: 'Ollama',
-    authKind: 'optional_key',
-    defaultBaseUrl: 'http://127.0.0.1:11434/v1',
-    defaultModel: 'qwen2.5-coder:14b',
-    suggestedModels: ['qwen2.5-coder:14b', 'llama3.3:70b', 'deepseek-r1:14b'],
-    isLocal: true,
-  },
-  {
-    id: 'lmstudio',
-    label: 'LM Studio',
-    authKind: 'optional_key',
-    defaultBaseUrl: 'http://127.0.0.1:1234/v1',
-    defaultModel: 'default',
-    suggestedModels: ['default'],
-    isLocal: true,
-  },
-  {
-    id: 'custom',
-    label: 'Custom OpenAI-Compatible',
-    authKind: 'api_key',
-    defaultBaseUrl: '',
-    defaultModel: 'gpt-4o-mini',
-    suggestedModels: [],
-  },
-  {
-    id: 'codex',
-    label: 'ChatGPT Plan',
-    authKind: 'oauth',
-    defaultBaseUrl: '',
-    defaultModel: 'gpt-5',
-    suggestedModels: ['gpt-5', 'gpt-5-codex', 'o4-mini'],
-    supportsOAuth: true,
-  },
-  {
-    id: 'grok',
-    label: 'Grok Plan',
-    authKind: 'oauth',
-    defaultBaseUrl: '',
-    defaultModel: 'grok-4',
-    suggestedModels: ['grok-4', 'grok-3'],
-    supportsOAuth: true,
-  },
-];
+export const DEFAULT_MANAGED_PROVIDER_PRESETS: readonly ManagedProviderPreset[] =
+  MANAGED_PROVIDER_PRESETS;
 
-const VALID_PROVIDER_IDS = new Set<ManagedProviderId>(
-  DEFAULT_MANAGED_PROVIDER_PRESETS.map((p) => p.id),
-);
 const VALID_EFFORT_MODES = new Set<ManagedEffortMode>(['auto_fast', 'low', 'medium', 'high']);
 
 export function isValidManagedProviderId(value: unknown): value is ManagedProviderId {
-  return typeof value === 'string' && VALID_PROVIDER_IDS.has(value as ManagedProviderId);
+  return isValidManagedProviderIdCore(value);
 }
 
 export function isValidManagedEffortMode(value: unknown): value is ManagedEffortMode {
@@ -205,6 +121,9 @@ export type ManagedOAuthProviderId = 'codex' | 'grok';
 export interface ManagedProviderConfigPatch {
   provider?: ManagedProviderId;
   activeProvider?: ManagedProviderId;
+  profileId?: string;
+  label?: string;
+  protocol?: ManagedRelayProtocol;
   model?: string;
   baseUrl?: string;
   apiKey?: string;
@@ -213,23 +132,39 @@ export interface ManagedProviderConfigPatch {
   setActive?: boolean;
 }
 
+export interface ManagedProviderModelsInput {
+  provider?: ManagedProviderId;
+  providerId?: ManagedProviderId;
+  activeProvider?: ManagedProviderId;
+  protocol?: ManagedRelayProtocol;
+  baseUrl?: string;
+  apiKey?: string;
+}
+
 export interface ManagedProviderTestInput {
   provider?: ManagedProviderId;
+  providerId?: ManagedProviderId;
   activeProvider?: ManagedProviderId;
+  protocol?: ManagedRelayProtocol;
   model?: string;
   baseUrl?: string;
   apiKey?: string;
+  verifyInference?: boolean;
 }
 
 export interface ManagedProviderTestResult {
   ok: boolean;
   provider: ManagedProviderId;
-  providerId?: ManagedProviderId;
+  providerId: ManagedProviderId;
   model: string;
+  verifiedModel: string;
   latencyMs: number;
-  models?: string[];
+  models: string[];
+  modelInfos: ManagedModelInfo[];
+  stage: ManagedProviderTestStage;
   message?: string;
   error?: string;
+  config?: ManagedProviderPublicConfig;
 }
 
 export type ManagedOAuthStartResult =
@@ -304,6 +239,16 @@ export interface ManagedAgentBackend {
   getPublicConfig(): ManagedProviderPublicConfig;
   isConfigured(): boolean;
   updateProviderConfig(patch: ManagedProviderConfigPatch): Promise<ManagedProviderPublicConfig>;
+  upsertCustomProfile(input: ManagedCustomProfileUpsert): Promise<{
+    profile: ManagedCustomRelayProfile;
+    config: ManagedProviderPublicConfig;
+  }>;
+  deleteProvider(providerId: ManagedProviderId): Promise<{
+    deleted: boolean;
+    config: ManagedProviderPublicConfig;
+  }>;
+  fetchProviderModels(input: ManagedProviderModelsInput): Promise<ManagedProviderModelsResponse>;
+  getCatalog(options?: { refresh?: boolean }): Promise<ManagedCatalogResponse>;
   testProviderConnection(input: ManagedProviderTestInput): Promise<ManagedProviderTestResult>;
   startOAuth(
     providerId: ManagedOAuthProviderId,
@@ -446,13 +391,33 @@ export interface ManagedAgentHost {
     ok: true;
     presets: readonly ManagedProviderPreset[];
     config: ManagedProviderPublicConfig;
+    customProfiles: ManagedCustomRelayProfile[];
     configured: boolean;
   };
+  getCatalog(options?: { refresh?: boolean }): Promise<ManagedCatalogResponse>;
   updateProviderConfig(patch: ManagedProviderConfigPatch): Promise<{
     ok: true;
     configured: boolean;
     config: ManagedProviderPublicConfig;
+    customProfiles: ManagedCustomRelayProfile[];
   }>;
+  upsertCustomProfile(input: ManagedCustomProfileUpsert): Promise<{
+    ok: true;
+    profile: ManagedCustomRelayProfile;
+    profiles: ManagedCustomRelayProfile[];
+    customProfiles: ManagedCustomRelayProfile[];
+    configured: boolean;
+    config: ManagedProviderPublicConfig;
+  }>;
+  deleteProvider(providerId: ManagedProviderId): Promise<{
+    ok: true;
+    deleted: boolean;
+    providerId: ManagedProviderId;
+    configured: boolean;
+    config: ManagedProviderPublicConfig;
+    customProfiles: ManagedCustomRelayProfile[];
+  }>;
+  fetchProviderModels(input: ManagedProviderModelsInput): Promise<ManagedProviderModelsResponse>;
   testProviderConnection(input: ManagedProviderTestInput): Promise<ManagedProviderTestResult>;
   startOAuth(
     providerId: ManagedOAuthProviderId,
@@ -598,11 +563,19 @@ function createDefaultInMemoryBackend(
   );
 
   interface StoredProviderSecret {
+    label?: string;
+    protocol?: ManagedRelayProtocol;
     model: string;
     baseUrl: string;
     apiKey: string;
     oauthConnected: boolean;
     oauthAccountLabel?: string;
+    models?: string[];
+    modelInfos?: ManagedModelInfo[];
+    lastLatencyMs?: number;
+    lastTestedAt?: number;
+    createdAt: number;
+    updatedAt: number;
   }
 
   interface InternalSessionRecord {
@@ -713,15 +686,23 @@ function createDefaultInMemoryBackend(
     return val;
   }
 
+  function resolvePresetSafe(id: ManagedProviderId): ManagedProviderPreset {
+    return presetMap.get(id) ?? getManagedProviderPreset(id);
+  }
+
   function ensureProviderRecord(id: ManagedProviderId): StoredProviderSecret {
     let rec = providerStore.get(id);
     if (!rec) {
-      const preset = presetMap.get(id) ?? presets[0]!;
+      const preset = resolvePresetSafe(id);
+      const now = Date.now();
       rec = {
+        ...(preset.protocol ? { protocol: preset.protocol } : {}),
         model: preset.defaultModel,
         baseUrl: preset.defaultBaseUrl,
         apiKey: '',
         oauthConnected: false,
+        createdAt: now,
+        updatedAt: now,
       };
       providerStore.set(id, rec);
     }
@@ -729,14 +710,18 @@ function createDefaultInMemoryBackend(
   }
 
   function isProviderReady(id: ManagedProviderId): boolean {
-    const preset = presetMap.get(id);
+    if (!isValidManagedProviderId(id)) return false;
+    const preset = resolvePresetSafe(id);
     const rec = providerStore.get(id);
-    if (!preset) return false;
     if (preset.authKind === 'optional_key') {
       return Boolean(rec);
     }
     if (preset.authKind === 'oauth') {
       return Boolean(rec?.oauthConnected);
+    }
+    if (id === 'custom' || isCustomProfileId(id)) {
+      const base = rec?.baseUrl?.trim() ?? '';
+      return Boolean(base && (rec?.apiKey?.trim() || isLoopbackUrl(base)));
     }
     return Boolean(rec?.apiKey && rec.apiKey.trim().length > 0);
   }
@@ -744,17 +729,43 @@ function createDefaultInMemoryBackend(
   function getPublicConfig(): ManagedProviderPublicConfig {
     const cur = ensureProviderRecord(activeProvider);
     const configuredProviders: ManagedProviderPublicConfig['configuredProviders'] = {};
+    const customProfiles: ManagedCustomRelayProfile[] = [];
+
     for (const [pid, rec] of providerStore.entries()) {
       const hasKey = rec.apiKey.trim().length > 0;
-      if (hasKey || rec.oauthConnected || pid === activeProvider) {
+      if (hasKey || rec.oauthConnected || pid === activeProvider || isCustomProfileId(pid)) {
         configuredProviders[pid] = {
+          ...(rec.label ? { label: rec.label } : {}),
+          ...(rec.protocol ? { protocol: rec.protocol } : {}),
           model: rec.model,
           baseUrl: rec.baseUrl,
           hasApiKey: hasKey,
           ...(hasKey ? { maskedApiKey: maskSecretKey(rec.apiKey) } : {}),
           oauthConnected: rec.oauthConnected,
           ...(rec.oauthAccountLabel ? { oauthAccountLabel: rec.oauthAccountLabel } : {}),
+          ...(rec.models ? { models: rec.models } : {}),
+          ...(rec.modelInfos ? { modelInfos: rec.modelInfos } : {}),
+          ...(rec.lastLatencyMs !== undefined ? { lastLatencyMs: rec.lastLatencyMs } : {}),
+          ...(rec.lastTestedAt !== undefined ? { lastTestedAt: rec.lastTestedAt } : {}),
         };
+      }
+      if (isCustomProfileId(pid)) {
+        customProfiles.push({
+          id: pid,
+          profileId: pid,
+          label: rec.label || pid.slice('custom:'.length),
+          protocol: rec.protocol ?? 'openai-chat-completions',
+          baseUrl: rec.baseUrl,
+          model: rec.model,
+          hasApiKey: hasKey,
+          ...(hasKey ? { maskedApiKey: maskSecretKey(rec.apiKey) } : {}),
+          ...(rec.models ? { models: rec.models } : {}),
+          ...(rec.modelInfos ? { modelInfos: rec.modelInfos } : {}),
+          ...(rec.lastLatencyMs !== undefined ? { lastLatencyMs: rec.lastLatencyMs } : {}),
+          ...(rec.lastTestedAt !== undefined ? { lastTestedAt: rec.lastTestedAt } : {}),
+          createdAt: rec.createdAt,
+          updatedAt: rec.updatedAt,
+        });
       }
     }
     const activeHasKey = cur.apiKey.trim().length > 0;
@@ -762,12 +773,17 @@ function createDefaultInMemoryBackend(
       activeProvider,
       model: cur.model,
       baseUrl: cur.baseUrl,
+      ...(cur.protocol ? { protocol: cur.protocol } : {}),
+      ...(cur.label ? { label: cur.label } : {}),
       effortMode,
       hasApiKey: activeHasKey,
       ...(activeHasKey ? { maskedApiKey: maskSecretKey(cur.apiKey) } : {}),
       oauthConnected: cur.oauthConnected,
       ...(cur.oauthAccountLabel ? { oauthAccountLabel: cur.oauthAccountLabel } : {}),
+      ...(cur.lastLatencyMs !== undefined ? { lastLatencyMs: cur.lastLatencyMs } : {}),
+      ...(cur.lastTestedAt !== undefined ? { lastTestedAt: cur.lastTestedAt } : {}),
       configuredProviders,
+      customProfiles,
     };
   }
 
@@ -1170,11 +1186,25 @@ function createDefaultInMemoryBackend(
     getPublicConfig,
     isConfigured: () => Boolean(hooks?.turnExecutor) || isProviderReady(activeProvider),
     async updateProviderConfig(patch) {
-      const targetProvider = patch.provider ?? patch.activeProvider ?? activeProvider;
+      let targetProvider: ManagedProviderId;
+      if (patch.profileId && patch.profileId.trim()) {
+        const rawPid = patch.profileId.trim();
+        targetProvider = isValidManagedProviderId(rawPid)
+          ? rawPid
+          : mintCustomProfileId(rawPid, patch.label);
+      } else {
+        targetProvider = patch.provider ?? patch.activeProvider ?? activeProvider;
+      }
       if (!isValidManagedProviderId(targetProvider)) {
         throw new Error(`Unsupported managed provider: ${String(targetProvider)}`);
       }
       const rec = ensureProviderRecord(targetProvider);
+      if (typeof patch.label === 'string') {
+        rec.label = patch.label.trim() || undefined;
+      }
+      if (patch.protocol !== undefined) {
+        rec.protocol = normalizeRelayProtocol(patch.protocol, targetProvider);
+      }
       if (typeof patch.model === 'string' && patch.model.trim()) {
         rec.model = patch.model.trim();
       }
@@ -1186,6 +1216,7 @@ function createDefaultInMemoryBackend(
       } else if (typeof patch.apiKey === 'string' && patch.apiKey.trim()) {
         rec.apiKey = patch.apiKey.trim();
       }
+      rec.updatedAt = Date.now();
       if (patch.effortMode !== undefined) {
         if (!isValidManagedEffortMode(patch.effortMode)) {
           throw new Error(`Invalid effortMode: ${String(patch.effortMode)}`);
@@ -1195,28 +1226,158 @@ function createDefaultInMemoryBackend(
       if (
         patch.activeProvider !== undefined ||
         patch.setActive === true ||
-        patch.provider !== undefined
+        patch.provider !== undefined ||
+        patch.profileId !== undefined
       ) {
         if (patch.setActive !== false) {
-          activeProvider = targetProvider;
+          activeProvider = patch.activeProvider ?? targetProvider;
         }
       }
       return getPublicConfig();
     },
-    async testProviderConnection(input) {
-      const started = Date.now();
-      const targetProvider = input.provider ?? input.activeProvider ?? activeProvider;
+    async upsertCustomProfile(input) {
+      const existingIds = new Set<string>(providerStore.keys());
+      const rawId = (input.id ?? input.profileId ?? '').trim();
+      const profileId: ManagedCustomProfileId = rawId
+        ? mintCustomProfileId(rawId, input.label)
+        : mintCustomProfileId(undefined, input.label, existingIds);
+      const protocol = normalizeRelayProtocol(input.protocol, profileId);
+      const defaultModel =
+        protocol === 'anthropic-messages' ? 'claude-sonnet-5-5' : 'gpt-6.3-astra';
+      const config = await this.updateProviderConfig({
+        provider: profileId,
+        label: input.label.trim(),
+        protocol,
+        baseUrl: input.baseUrl.trim().replace(/\/+$/, ''),
+        model: input.model?.trim() || providerStore.get(profileId)?.model || defaultModel,
+        ...(input.apiKey !== undefined ? { apiKey: input.apiKey } : {}),
+        ...(input.clearApiKey === true ? { clearApiKey: true } : {}),
+        ...(input.effortMode !== undefined ? { effortMode: input.effortMode } : {}),
+        setActive: input.setActive !== false,
+      });
+      const profile =
+        (config.customProfiles ?? []).find((p) => p.id === profileId) ?? {
+          id: profileId,
+          profileId,
+          label: input.label.trim(),
+          protocol,
+          baseUrl: input.baseUrl.trim().replace(/\/+$/, ''),
+          model: input.model?.trim() || defaultModel,
+          hasApiKey: Boolean(config.configuredProviders[profileId]?.hasApiKey),
+        };
+      return { profile, config };
+    },
+    async deleteProvider(providerId) {
+      if (!isValidManagedProviderId(providerId)) {
+        throw new Error(`Unsupported managed provider: ${String(providerId)}`);
+      }
+      const deleted = providerStore.delete(providerId);
+      if (activeProvider === providerId) {
+        let nextActive: ManagedProviderId = 'anthropic';
+        for (const [pid] of providerStore.entries()) {
+          if (isProviderReady(pid)) {
+            nextActive = pid;
+            break;
+          }
+        }
+        activeProvider = nextActive;
+      }
+      return { deleted, config: getPublicConfig() };
+    },
+    async fetchProviderModels(input) {
+      const targetProvider =
+        input.provider ?? input.providerId ?? input.activeProvider ?? activeProvider;
       if (!isValidManagedProviderId(targetProvider)) {
         return {
           ok: false,
           provider: activeProvider,
+          providerId: activeProvider,
+          models: [],
+          modelInfos: [],
+          latencyMs: 0,
+          source: 'preset',
+          error: `Unsupported provider: ${String(targetProvider)}`,
+        };
+      }
+      const saved = providerStore.get(targetProvider);
+      const protocol =
+        input.protocol ??
+        saved?.protocol ??
+        resolvePresetSafe(targetProvider).protocol;
+      const baseUrl =
+        typeof input.baseUrl === 'string' && input.baseUrl.trim()
+          ? input.baseUrl.trim()
+          : saved?.baseUrl ?? resolvePresetSafe(targetProvider).defaultBaseUrl;
+      const apiKey =
+        typeof input.apiKey === 'string' && input.apiKey.trim()
+          ? input.apiKey.trim()
+          : saved?.apiKey;
+      const fetched = await fetchUpstreamProviderModels({
+        providerId: targetProvider,
+        protocol,
+        baseUrl,
+        ...(apiKey ? { apiKey } : {}),
+      });
+      if (fetched.ok && saved) {
+        saved.models = fetched.models;
+        saved.modelInfos = fetched.modelInfos;
+      }
+      return {
+        ok: fetched.ok,
+        provider: targetProvider,
+        providerId: targetProvider,
+        models: fetched.models,
+        modelInfos: fetched.modelInfos,
+        latencyMs: fetched.latencyMs,
+        source: fetched.source,
+        config: getPublicConfig(),
+        ...(fetched.error ? { error: fetched.error } : {}),
+      };
+    },
+    async getCatalog(options) {
+      if (options?.refresh) {
+        await syncExternalModelCatalog({ force: true, timeoutMs: 4_000 });
+      }
+      const ext = getExternalCatalogSnapshot();
+      const modelsByProvider: ManagedCatalogResponse['modelsByProvider'] = {};
+      for (const preset of presets) {
+        modelsByProvider[preset.id] =
+          preset.modelInfos ??
+          preset.suggestedModels.map((m) =>
+            inferModelCapabilities(m, preset.id, preset.protocol, 'preset'),
+          );
+      }
+      return {
+        ok: true,
+        updatedAt: ext.updatedAt || Date.now(),
+        source: ext.hasSyncedData ? 'synced' : 'builtin',
+        presets,
+        modelsByProvider,
+        catalogModels:
+          ext.models.length > 0 ? ext.models : [...BUILTIN_DEC_2026_CATALOG_MODELS],
+      };
+    },
+    async testProviderConnection(input) {
+      const started = Date.now();
+      const targetProvider =
+        input.provider ?? input.providerId ?? input.activeProvider ?? activeProvider;
+      if (!isValidManagedProviderId(targetProvider)) {
+        return {
+          ok: false,
+          provider: activeProvider,
+          providerId: activeProvider,
           model: '',
+          verifiedModel: '',
           latencyMs: Math.max(0, Date.now() - started),
+          models: [],
+          modelInfos: [],
+          stage: 'models',
           error: `Unsupported provider: ${String(targetProvider)}`,
         };
       }
       const saved = ensureProviderRecord(targetProvider);
-      const preset = presetMap.get(targetProvider)!;
+      const preset = resolvePresetSafe(targetProvider);
+      const protocol = input.protocol ?? saved.protocol ?? preset.protocol;
       const model =
         typeof input.model === 'string' && input.model.trim() ? input.model.trim() : saved.model;
       const baseUrl =
@@ -1236,86 +1397,66 @@ function createDefaultInMemoryBackend(
           apiKey: apiKey || undefined,
           oauthConnected: saved.oauthConnected,
         });
+        const latencyMs = Math.max(1, Date.now() - started);
+        const fallbackInfos =
+          preset.modelInfos ??
+          preset.suggestedModels.map((m) =>
+            inferModelCapabilities(m, targetProvider, protocol, 'preset'),
+          );
+        if (probeRes.ok) {
+          saved.lastLatencyMs = latencyMs;
+          saved.lastTestedAt = Date.now();
+        }
         return {
           ok: probeRes.ok,
           provider: targetProvider,
+          providerId: targetProvider,
           model,
-          latencyMs: Math.max(1, Date.now() - started),
+          verifiedModel: model,
+          latencyMs,
+          models: fallbackInfos.map((m) => m.id),
+          modelInfos: fallbackInfos,
+          stage: preset.authKind === 'oauth' ? 'oauth' : 'inference',
+          config: getPublicConfig(),
           ...(probeRes.message ? { message: probeRes.message } : {}),
           ...(probeRes.error ? { error: probeRes.error } : {}),
         };
       }
 
-      if (preset.authKind === 'oauth' && !saved.oauthConnected) {
-        return {
-          ok: false,
-          provider: targetProvider,
-          model,
-          latencyMs: Math.max(0, Date.now() - started),
-          error: `Sign in with ${preset.label} OAuth before testing connection.`,
-        };
-      }
-      if (preset.authKind === 'api_key' && !apiKey) {
-        return {
-          ok: false,
-          provider: targetProvider,
-          model,
-          latencyMs: Math.max(0, Date.now() - started),
-          error: `API key is required for ${preset.label}.`,
-        };
-      }
+      const probe = await probeProviderConnection({
+        providerId: targetProvider,
+        protocol,
+        model,
+        baseUrl,
+        ...(apiKey ? { apiKey } : {}),
+        verifyInference: input.verifyInference,
+        oauthCredentials: saved.oauthConnected
+          ? { accessToken: 'in_memory_oauth_token', accountId: saved.oauthAccountLabel }
+          : null,
+      });
 
-      if (baseUrl) {
-        try {
-          const cleanBase = baseUrl.replace(/\/+$/, '');
-          const probeUrl =
-            targetProvider === 'anthropic' ? `${cleanBase}/models` : `${cleanBase}/models`;
-          const headers: Record<string, string> = {};
-          if (targetProvider === 'anthropic' && apiKey) {
-            headers['x-api-key'] = apiKey;
-            headers['anthropic-version'] = '2023-06-01';
-          } else if (apiKey) {
-            headers.authorization = `Bearer ${apiKey}`;
-          }
-          const resp = await fetch(probeUrl, {
-            method: 'GET',
-            headers,
-            signal: AbortSignal.timeout(8_000),
-          });
-          const latencyMs = Math.max(1, Date.now() - started);
-          if (!resp.ok) {
-            return {
-              ok: false,
-              provider: targetProvider,
-              model,
-              latencyMs,
-              error: `Provider returned HTTP ${resp.status}.`,
-            };
-          }
-          return {
-            ok: true,
-            provider: targetProvider,
-            model,
-            latencyMs,
-            message: 'Connection verified.',
-          };
-        } catch (err) {
-          return {
-            ok: false,
-            provider: targetProvider,
-            model,
-            latencyMs: Math.max(1, Date.now() - started),
-            error: err instanceof Error ? err.message : String(err),
-          };
-        }
+      if (probe.models.length > 0) {
+        saved.models = probe.models;
+        saved.modelInfos = probe.modelInfos;
+      }
+      if (probe.ok) {
+        saved.lastLatencyMs = Math.max(1, probe.latencyMs);
+        saved.lastTestedAt = Date.now();
       }
 
       return {
-        ok: true,
+        ok: probe.ok,
         provider: targetProvider,
-        model,
-        latencyMs: Math.max(1, Date.now() - started),
-        message: 'Credentials present.',
+        providerId: targetProvider,
+        model: probe.verifiedModel || model,
+        verifiedModel: probe.verifiedModel || model,
+        latencyMs: Math.max(1, probe.latencyMs),
+        models: probe.models,
+        modelInfos: probe.modelInfos,
+        stage: probe.stage,
+        config: getPublicConfig(),
+        ...(probe.ok ? { message: 'Connection verified.' } : {}),
+        ...(probe.error ? { error: probe.error } : {}),
       };
     },
     async startOAuth(providerId, mode) {
@@ -2285,12 +2426,17 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       };
     },
     getProviders() {
+      const config = backend.getPublicConfig();
       return {
         ok: true,
         presets: backend.getPresets(),
-        config: backend.getPublicConfig(),
+        config,
+        customProfiles: config.customProfiles ?? [],
         configured: backend.isConfigured(),
       };
+    },
+    async getCatalog(options) {
+      return await backend.getCatalog(options);
     },
     async updateProviderConfig(patch) {
       const config = await backend.updateProviderConfig(patch);
@@ -2298,7 +2444,34 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         ok: true,
         configured: backend.isConfigured(),
         config,
+        customProfiles: config.customProfiles ?? [],
       };
+    },
+    async upsertCustomProfile(input) {
+      const { profile, config } = await backend.upsertCustomProfile(input);
+      const customProfiles = config.customProfiles ?? [];
+      return {
+        ok: true,
+        profile,
+        profiles: customProfiles,
+        customProfiles,
+        configured: backend.isConfigured(),
+        config,
+      };
+    },
+    async deleteProvider(providerId) {
+      const { deleted, config } = await backend.deleteProvider(providerId);
+      return {
+        ok: true,
+        deleted,
+        providerId,
+        configured: backend.isConfigured(),
+        config,
+        customProfiles: config.customProfiles ?? [],
+      };
+    },
+    async fetchProviderModels(input) {
+      return await backend.fetchProviderModels(input);
     },
     async testProviderConnection(input) {
       return await backend.testProviderConnection(input);

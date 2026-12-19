@@ -17,6 +17,8 @@ export interface AnthropicMessagesFetchOptions {
   anthropicVersion?: string;
   /** Optional extra headers (e.g. beta flags for relays). */
   extraHeaders?: Record<string, string>;
+  /** Also attach `Authorization: Bearer <key>` alongside `x-api-key` for third-party Anthropic-compatible relays. */
+  sendBearerAuthorization?: boolean;
 }
 
 interface CacheControlEphemeral {
@@ -168,27 +170,16 @@ function requestEndpointOf(input: string | URL | Request): string | null {
 
 /**
  * Returns true when the Claude model family supports Anthropic Extended Thinking
- * (`thinking: { type: 'enabled', budget_tokens }`), i.e. Claude 3.7 and Claude 4/4.1/4.5/4.6+.
+ * (`thinking: { type: 'enabled', budget_tokens }`), including Claude 4.x, 5.x, and Fable.
  */
 export function supportsAnthropicExtendedThinking(modelId: string): boolean {
   const low = modelId.trim().toLowerCase();
   if (!low.includes('claude')) return false;
-  if (
-    low.includes('claude-2') ||
-    low.includes('claude-instant') ||
-    low.includes('claude-3-opus') ||
-    low.includes('claude-3-sonnet') ||
-    low.includes('claude-3-haiku') ||
-    low.includes('claude-3-5-') ||
-    low.includes('claude-3.5-')
-  ) {
+  if (low.includes('claude-fable')) return true;
+  if (/claude-(?:instant|[12]\b|3(?:[.-][05])?-(?:opus|sonnet|haiku))/.test(low)) {
     return false;
   }
-  return (
-    low.includes('claude-3-7') ||
-    low.includes('claude-3.7') ||
-    /claude-(?:[a-z]+-)?[4-9]/.test(low)
-  );
+  return /claude-(?:[a-z]+-)?(?:3[.-]7|[4-9])/.test(low);
 }
 
 export function resolveAnthropicThinkingBudget(
@@ -1271,6 +1262,9 @@ export function createAnthropicMessagesFetch(options: AnthropicMessagesFetchOpti
     outHeaders.set('anthropic-version', incomingHeaders.get('anthropic-version') || anthropicVersion);
     if (resolvedApiKey) {
       outHeaders.set('x-api-key', resolvedApiKey);
+      if (options.sendBearerAuthorization && !isOfficialAnthropic) {
+        outHeaders.set('authorization', `Bearer ${resolvedApiKey}`);
+      }
     }
     const incomingBeta = incomingHeaders.get('anthropic-beta');
     if (incomingBeta) {

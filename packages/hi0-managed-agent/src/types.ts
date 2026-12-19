@@ -2,16 +2,27 @@ import type {
   ControlState,
   ManagedAgentStatusResponse,
   ManagedAuthKind,
+  ManagedBuiltinProviderId,
+  ManagedCatalogResponse,
   ManagedConfiguredProviderSummary,
+  ManagedCustomProfileId,
+  ManagedCustomProfileUpsert,
+  ManagedCustomRelayProfile,
   ManagedEffortMode,
   ManagedInputMode,
   ManagedMessage,
+  ManagedModelInfo,
+  ManagedModelSource,
+  ManagedProviderCategory,
   ManagedProviderId,
+  ManagedProviderModelsResponse,
   ManagedProviderPreset,
   ManagedProviderPublicConfig,
+  ManagedProviderTestStage,
   ManagedQuestionItem,
   ManagedQuestionOption,
   ManagedQuestionRequest,
+  ManagedRelayProtocol,
   ManagedSessionDetail,
   ManagedSessionStatus,
   ManagedSessionSummary,
@@ -22,16 +33,27 @@ export type {
   ControlState,
   ManagedAgentStatusResponse,
   ManagedAuthKind,
+  ManagedBuiltinProviderId,
+  ManagedCatalogResponse,
   ManagedConfiguredProviderSummary,
+  ManagedCustomProfileId,
+  ManagedCustomProfileUpsert,
+  ManagedCustomRelayProfile,
   ManagedEffortMode,
   ManagedInputMode,
   ManagedMessage,
+  ManagedModelInfo,
+  ManagedModelSource,
+  ManagedProviderCategory,
   ManagedProviderId,
+  ManagedProviderModelsResponse,
   ManagedProviderPreset,
   ManagedProviderPublicConfig,
+  ManagedProviderTestStage,
   ManagedQuestionItem,
   ManagedQuestionOption,
   ManagedQuestionRequest,
+  ManagedRelayProtocol,
   ManagedSessionDetail,
   ManagedSessionStatus,
   ManagedSessionSummary,
@@ -47,11 +69,14 @@ export interface ManagedOAuthCredentials {
 
 export interface ManagedResolvedProviderConfig {
   providerId: ManagedProviderId;
+  protocol?: ManagedRelayProtocol;
+  label?: string;
   model: string;
   baseUrl: string;
   effortMode: ManagedEffortMode;
   apiKey?: string;
   oauth?: ManagedOAuthCredentials | null;
+  discoveredModels?: string[];
 }
 
 export type ManagedQuestionAnswerValue = string | string[];

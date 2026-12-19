@@ -1,8 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { mintCustomProfileId, normalizeRelayProtocol } from '@hi0/managed-agent';
 import type {
   ManagedEffortMode,
   ManagedInputMode,
   ManagedProviderId,
+  ManagedRelayProtocol,
   ManagedSessionEvent,
 } from '@hi0/protocol';
 import {
@@ -73,6 +75,22 @@ function parseAnswersRecord(raw: unknown): Record<string, string | string[]> {
   return result;
 }
 
+function parseOptionalRelayProtocol(raw: unknown): ManagedRelayProtocol | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  const low = raw.trim().toLowerCase();
+  if (low === 'anthropic-messages' || low === 'anthropic' || low === 'messages') {
+    return 'anthropic-messages';
+  }
+  if (
+    low === 'openai-chat-completions' ||
+    low === 'openai' ||
+    low === 'chat-completions'
+  ) {
+    return 'openai-chat-completions';
+  }
+  return undefined;
+}
+
 function sendErrorFromException(
   sendJson: ManagedAgentRouteDeps['sendJson'],
   res: ServerResponse,
@@ -114,18 +132,38 @@ export function createManagedAgentRouteController(
       return true;
     }
 
+    // GET / POST /api/managed/catalog (and /api/managed/catalog/refresh)
+    if (
+      (method === 'GET' && pathname === '/api/managed/catalog') ||
+      (method === 'POST' &&
+        (pathname === '/api/managed/catalog' || pathname === '/api/managed/catalog/refresh'))
+    ) {
+      try {
+        const refresh =
+          method === 'POST' ||
+          url.searchParams.get('refresh') === '1' ||
+          url.searchParams.get('refresh') === 'true';
+        const catalog = await host.getCatalog({ refresh });
+        sendJson(res, 200, catalog);
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
+      return true;
+    }
+
     // GET /api/managed/providers
     if (method === 'GET' && pathname === '/api/managed/providers') {
       sendJson(res, 200, host.getProviders());
       return true;
     }
 
-    // PUT /api/managed/providers/config (also accepts POST)
+    // PUT / POST /api/managed/providers/config
     if ((method === 'PUT' || method === 'POST') && pathname === '/api/managed/providers/config') {
       try {
         const body = await readJsonBody(req);
-        const rawProvider = body.provider ?? body.activeProvider;
-        if (rawProvider !== undefined && !isValidManagedProviderId(rawProvider)) {
+        const rawProvider = body.provider ?? body.providerId ?? body.activeProvider;
+        const hasProfileId = typeof body.profileId === 'string' && body.profileId.trim().length > 0;
+        if (!hasProfileId && rawProvider !== undefined && !isValidManagedProviderId(rawProvider)) {
           sendJson(res, 400, {
             ok: false,
             code: 'INVALID_PROVIDER',
@@ -141,13 +179,26 @@ export function createManagedAgentRouteController(
           });
           return true;
         }
+        const parsedProtocol = parseOptionalRelayProtocol(body.protocol);
+        const rawLabel =
+          typeof body.label === 'string'
+            ? body.label
+            : typeof body.name === 'string'
+              ? body.name
+              : undefined;
+        const resolvedProvider = isValidManagedProviderId(body.provider)
+          ? (body.provider as ManagedProviderId)
+          : isValidManagedProviderId(body.providerId)
+            ? (body.providerId as ManagedProviderId)
+            : undefined;
         const updated = await host.updateProviderConfig({
-          ...(isValidManagedProviderId(body.provider)
-            ? { provider: body.provider as ManagedProviderId }
-            : {}),
+          ...(resolvedProvider ? { provider: resolvedProvider } : {}),
           ...(isValidManagedProviderId(body.activeProvider)
             ? { activeProvider: body.activeProvider as ManagedProviderId }
             : {}),
+          ...(hasProfileId ? { profileId: (body.profileId as string).trim() } : {}),
+          ...(rawLabel !== undefined ? { label: rawLabel } : {}),
+          ...(parsedProtocol ? { protocol: parsedProtocol } : {}),
           ...(typeof body.model === 'string' ? { model: body.model } : {}),
           ...(typeof body.baseUrl === 'string' ? { baseUrl: body.baseUrl } : {}),
           ...(typeof body.apiKey === 'string' ? { apiKey: body.apiKey } : {}),
@@ -164,11 +215,24 @@ export function createManagedAgentRouteController(
       return true;
     }
 
-    // POST /api/managed/providers/test
-    if (method === 'POST' && pathname === '/api/managed/providers/test') {
+    // POST / GET /api/managed/providers/models (Live upstream model list discovery)
+    if (
+      (method === 'POST' || method === 'GET') &&
+      pathname === '/api/managed/providers/models'
+    ) {
       try {
-        const body = await readJsonBody(req);
-        const rawProvider = body.provider ?? body.activeProvider;
+        const body =
+          method === 'POST'
+            ? await readJsonBody(req)
+            : {
+                provider:
+                  url.searchParams.get('provider') ??
+                  url.searchParams.get('providerId') ??
+                  undefined,
+                protocol: url.searchParams.get('protocol') ?? undefined,
+                baseUrl: url.searchParams.get('baseUrl') ?? undefined,
+              };
+        const rawProvider = body.provider ?? body.providerId ?? body.activeProvider;
         if (rawProvider !== undefined && !isValidManagedProviderId(rawProvider)) {
           sendJson(res, 400, {
             ok: false,
@@ -177,18 +241,225 @@ export function createManagedAgentRouteController(
           });
           return true;
         }
-        const result = await host.testProviderConnection({
+        const parsedProtocol = parseOptionalRelayProtocol(body.protocol);
+        const modelsRes = await host.fetchProviderModels({
           ...(isValidManagedProviderId(body.provider)
             ? { provider: body.provider as ManagedProviderId }
+            : {}),
+          ...(isValidManagedProviderId(body.providerId)
+            ? { providerId: body.providerId as ManagedProviderId }
             : {}),
           ...(isValidManagedProviderId(body.activeProvider)
             ? { activeProvider: body.activeProvider as ManagedProviderId }
             : {}),
-          ...(typeof body.model === 'string' ? { model: body.model } : {}),
+          ...(parsedProtocol ? { protocol: parsedProtocol } : {}),
           ...(typeof body.baseUrl === 'string' ? { baseUrl: body.baseUrl } : {}),
           ...(typeof body.apiKey === 'string' ? { apiKey: body.apiKey } : {}),
         });
+        sendJson(res, 200, modelsRes);
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
+      return true;
+    }
+
+    // POST /api/managed/providers/test (True 2-stage /models + 1-token inference test)
+    if (method === 'POST' && pathname === '/api/managed/providers/test') {
+      try {
+        const body = await readJsonBody(req);
+        const rawProvider = body.provider ?? body.providerId ?? body.activeProvider;
+        if (rawProvider !== undefined && !isValidManagedProviderId(rawProvider)) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_PROVIDER',
+            error: `Unsupported provider: ${String(rawProvider)}`,
+          });
+          return true;
+        }
+        const parsedProtocol = parseOptionalRelayProtocol(body.protocol);
+        const result = await host.testProviderConnection({
+          ...(isValidManagedProviderId(body.provider)
+            ? { provider: body.provider as ManagedProviderId }
+            : {}),
+          ...(isValidManagedProviderId(body.providerId)
+            ? { providerId: body.providerId as ManagedProviderId }
+            : {}),
+          ...(isValidManagedProviderId(body.activeProvider)
+            ? { activeProvider: body.activeProvider as ManagedProviderId }
+            : {}),
+          ...(parsedProtocol ? { protocol: parsedProtocol } : {}),
+          ...(typeof body.model === 'string' ? { model: body.model } : {}),
+          ...(typeof body.baseUrl === 'string' ? { baseUrl: body.baseUrl } : {}),
+          ...(typeof body.apiKey === 'string' ? { apiKey: body.apiKey } : {}),
+          ...(typeof body.verifyInference === 'boolean'
+            ? { verifyInference: body.verifyInference }
+            : {}),
+        });
         sendJson(res, 200, result);
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
+      return true;
+    }
+
+    // GET / POST / PUT /api/managed/providers/profiles (CC Switch Multi-Relay Profiles)
+    if (pathname === '/api/managed/providers/profiles') {
+      if (method === 'GET') {
+        const snap = host.getProviders();
+        sendJson(res, 200, {
+          ok: true,
+          profiles: snap.customProfiles,
+          customProfiles: snap.customProfiles,
+          configured: snap.configured,
+          config: snap.config,
+        });
+        return true;
+      }
+
+      if (method === 'POST' || method === 'PUT') {
+        try {
+          const body = await readJsonBody(req);
+          const label =
+            typeof body.label === 'string' && body.label.trim()
+              ? body.label.trim()
+              : typeof body.name === 'string' && body.name.trim()
+                ? body.name.trim()
+                : '';
+          const baseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '';
+          if (!label || !baseUrl) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_CUSTOM_PROFILE',
+              error: 'Both label and baseUrl are required for a custom relay profile.',
+            });
+            return true;
+          }
+          const protocol = normalizeRelayProtocol(body.protocol);
+          const upserted = await host.upsertCustomProfile({
+            ...(typeof body.id === 'string' ? { id: body.id } : {}),
+            ...(typeof body.profileId === 'string' ? { profileId: body.profileId } : {}),
+            label,
+            protocol,
+            baseUrl,
+            ...(typeof body.model === 'string' ? { model: body.model } : {}),
+            ...(typeof body.apiKey === 'string' ? { apiKey: body.apiKey } : {}),
+            ...(body.clearApiKey === true ? { clearApiKey: true } : {}),
+            ...(isValidManagedEffortMode(body.effortMode)
+              ? { effortMode: body.effortMode as ManagedEffortMode }
+              : {}),
+            ...(typeof body.setActive === 'boolean' ? { setActive: body.setActive } : {}),
+          });
+          sendJson(res, 200, upserted);
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+    }
+
+    // PUT / PATCH / DELETE /api/managed/providers/profiles/:id
+    const profileItemMatch = pathname.match(/^\/api\/managed\/providers\/profiles\/([^/]+)$/);
+    if (profileItemMatch) {
+      let rawProfileId: string;
+      try {
+        rawProfileId = decodeURIComponent(profileItemMatch[1]!).trim();
+      } catch {
+        sendJson(res, 400, { ok: false, error: 'Malformed custom profile ID.' });
+        return true;
+      }
+      const profileId = isValidManagedProviderId(rawProfileId)
+        ? rawProfileId
+        : mintCustomProfileId(rawProfileId, rawProfileId);
+
+      if (method === 'DELETE') {
+        try {
+          const deleted = await host.deleteProvider(profileId);
+          sendJson(res, 200, {
+            ...deleted,
+            id: profileId,
+            profiles: deleted.customProfiles,
+          });
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+
+      if (method === 'PUT' || method === 'PATCH') {
+        try {
+          const body = await readJsonBody(req);
+          const existing = host
+            .getProviders()
+            .customProfiles.find((p) => p.id === profileId);
+          const label =
+            typeof body.label === 'string' && body.label.trim()
+              ? body.label.trim()
+              : typeof body.name === 'string' && body.name.trim()
+                ? body.name.trim()
+                : existing?.label ?? profileId.slice('custom:'.length);
+          const baseUrl =
+            typeof body.baseUrl === 'string' && body.baseUrl.trim()
+              ? body.baseUrl.trim()
+              : existing?.baseUrl ?? '';
+          if (!baseUrl) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_CUSTOM_PROFILE',
+              error: 'baseUrl is required.',
+            });
+            return true;
+          }
+          const protocol =
+            parseOptionalRelayProtocol(body.protocol) ??
+            existing?.protocol ??
+            'openai-chat-completions';
+          const upserted = await host.upsertCustomProfile({
+            id: profileId,
+            profileId,
+            label,
+            protocol,
+            baseUrl,
+            ...(typeof body.model === 'string'
+              ? { model: body.model }
+              : existing?.model
+                ? { model: existing.model }
+                : {}),
+            ...(typeof body.apiKey === 'string' ? { apiKey: body.apiKey } : {}),
+            ...(body.clearApiKey === true ? { clearApiKey: true } : {}),
+            ...(isValidManagedEffortMode(body.effortMode)
+              ? { effortMode: body.effortMode as ManagedEffortMode }
+              : {}),
+            ...(typeof body.setActive === 'boolean' ? { setActive: body.setActive } : {}),
+          });
+          sendJson(res, 200, upserted);
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+    }
+
+    // DELETE /api/managed/providers/:id (Disconnect / remove API-key provider or custom relay profile)
+    const deleteProviderMatch = pathname.match(/^\/api\/managed\/providers\/([^/]+)$/);
+    if (deleteProviderMatch && method === 'DELETE') {
+      let targetId: string;
+      try {
+        targetId = decodeURIComponent(deleteProviderMatch[1]!).trim();
+      } catch {
+        sendJson(res, 400, { ok: false, error: 'Malformed provider ID.' });
+        return true;
+      }
+      if (!isValidManagedProviderId(targetId)) {
+        sendJson(res, 400, {
+          ok: false,
+          code: 'INVALID_PROVIDER',
+          error: `Unsupported provider: ${targetId}`,
+        });
+        return true;
+      }
+      try {
+        const deleted = await host.deleteProvider(targetId);
+        sendJson(res, 200, deleted);
       } catch (err) {
         sendErrorFromException(sendJson, res, err);
       }

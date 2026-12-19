@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import {
   Activity,
   ArrowUpRight,
-  Bot,
   Globe,
   KeyRound,
   Layers,
@@ -12,6 +11,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import { Button, Textarea } from '../ui';
+import { StageModelPopover } from '../managed-agent/StageModelPopover';
 import type { ManagedSessionSummary } from '../managed-agent/types';
 import type { LiveWorkspaceOutput } from '../types/activity';
 import { useI18n } from '../i18n';
@@ -169,23 +169,16 @@ export function SpaceIdleHome({
             <div className="hi0-idle-home__composer-bar">
               <div className="hi0-idle-home__composer-meta">
                 {managedConfigured ? (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => onOpenAgentSettings?.()}
-                  >
-                    <Bot size={13} aria-hidden="true" />
-                    <span>{managedModelLabel || 'Model'}</span>
-                  </Button>
+                  <StageModelPopover
+                    modelLabel={managedModelLabel}
+                    placement="bottom"
+                    onManageProviders={onOpenAgentSettings}
+                  />
                 ) : (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => onOpenAgentSettings?.()}
-                  >
-                    <KeyRound size={13} aria-hidden="true" />
-                    <span>{t('managed.configureModel')}</span>
-                  </Button>
+                  <span className="hi0-idle-home__unconf-status">
+                    <KeyRound size={12.5} aria-hidden="true" />
+                    <span>{t('managed.noModelConfigured')}</span>
+                  </span>
                 )}
 
                 {managedLatestSession && onReopenManagedSession ? (
@@ -213,7 +206,11 @@ export function SpaceIdleHome({
                 disabled={managedConfigured ? !commandDraft.trim() : false}
                 onClick={handleComposerSubmit}
               >
-                <Send size={13} aria-hidden="true" />
+                {managedConfigured ? (
+                  <Send size={13} aria-hidden="true" />
+                ) : (
+                  <KeyRound size={13} aria-hidden="true" />
+                )}
                 <span>
                   {managedConfigured ? t('managed.sendAction') : t('managed.configureModel')}
                 </span>

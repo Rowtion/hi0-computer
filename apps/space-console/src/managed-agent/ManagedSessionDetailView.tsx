@@ -443,11 +443,8 @@ export function ManagedSessionDetailView({
               }}
             />
             <div className="hi0-msess__composer-row">
-              {!configured && onOpenAgentSettings ? (
-                <Button size="sm" variant="secondary" onClick={onOpenAgentSettings}>
-                  <KeyRound size={13} aria-hidden="true" />
-                  <span>{t('activity.managed.configureAction')}</span>
-                </Button>
+              {!configured ? (
+                <span className="hi0-agset__field-label">{t('managed.noModelConfigured')}</span>
               ) : (
                 <span />
               )}
@@ -458,7 +455,11 @@ export function ManagedSessionDetailView({
                 disabled={configured ? !draft.trim() : false}
                 onClick={handleSubmit}
               >
-                <Send size={13} aria-hidden="true" />
+                {configured ? (
+                  <Send size={13} aria-hidden="true" />
+                ) : (
+                  <KeyRound size={13} aria-hidden="true" />
+                )}
                 <span>
                   {configured ? t('managed.sendAction') : t('activity.managed.configureAction')}
                 </span>

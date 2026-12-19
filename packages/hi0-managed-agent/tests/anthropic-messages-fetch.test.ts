@@ -60,21 +60,22 @@ describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () =
   });
 
   it('detects extended thinking support and maps effort budgets accurately', () => {
-    assert.equal(supportsAnthropicExtendedThinking('claude-sonnet-4-5'), true);
-    assert.equal(supportsAnthropicExtendedThinking('claude-opus-4-1'), true);
-    assert.equal(supportsAnthropicExtendedThinking('claude-haiku-4-5'), true);
-    assert.equal(supportsAnthropicExtendedThinking('claude-3-7-sonnet-latest'), true);
-    assert.equal(supportsAnthropicExtendedThinking('claude-3-5-sonnet-20241022'), false);
-    assert.equal(supportsAnthropicExtendedThinking('claude-3-haiku-20240307'), false);
-    assert.equal(supportsAnthropicExtendedThinking('gpt-4.1'), false);
+    assert.equal(supportsAnthropicExtendedThinking('claude-sonnet-5-5'), true);
+    assert.equal(supportsAnthropicExtendedThinking('claude-opus-5-5'), true);
+    assert.equal(supportsAnthropicExtendedThinking('claude-haiku-5-5'), true);
+    assert.equal(supportsAnthropicExtendedThinking('claude-fable-5-2'), true);
+    assert.equal(supportsAnthropicExtendedThinking('claude-sonnet-4-6'), true);
+    assert.equal(supportsAnthropicExtendedThinking('claude-2.1'), false);
+    assert.equal(supportsAnthropicExtendedThinking('claude-instant-1.2'), false);
+    assert.equal(supportsAnthropicExtendedThinking('gpt-6.3-astra'), false);
 
-    assert.equal(resolveAnthropicThinkingBudget('claude-sonnet-4-5', 'low'), null);
+    assert.equal(resolveAnthropicThinkingBudget('claude-sonnet-5-5', 'low'), null);
     assert.equal(
-      resolveAnthropicThinkingBudget('claude-sonnet-4-5', 'medium'),
+      resolveAnthropicThinkingBudget('claude-sonnet-5-5', 'medium'),
       ANTHROPIC_MEDIUM_THINKING_BUDGET,
     );
     assert.equal(
-      resolveAnthropicThinkingBudget('claude-sonnet-4-5', 'high'),
+      resolveAnthropicThinkingBudget('claude-sonnet-5-5', 'high'),
       ANTHROPIC_HIGH_THINKING_BUDGET,
     );
   });
@@ -137,7 +138,7 @@ describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () =
                 id: 'msg_ant_turn1',
                 type: 'message',
                 role: 'assistant',
-                model: 'claude-sonnet-4-5',
+                model: 'claude-sonnet-5-5',
                 content: [],
                 stop_reason: null,
                 usage: {
@@ -245,7 +246,7 @@ describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () =
               id: 'msg_ant_turn2',
               type: 'message',
               role: 'assistant',
-              model: 'claude-sonnet-4-5',
+              model: 'claude-sonnet-5-5',
               content: [],
               stop_reason: null,
               usage: {
@@ -322,7 +323,7 @@ describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () =
         'content-type': 'application/json',
       },
       body: JSON.stringify({
-        model: 'claude-sonnet-4-5',
+        model: 'claude-sonnet-5-5',
         stream: false,
         messages: [{ role: 'user', content: 'ping' }],
       }),
@@ -343,10 +344,10 @@ describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () =
       provider: {
         name: 'hi0_anthropic',
         baseUrl,
-        models: buildCustomProviderModelsMap('anthropic', 'claude-sonnet-4-5'),
+        models: buildCustomProviderModelsMap('anthropic', 'claude-sonnet-5-5'),
       },
       credentials: () => ({ apiKey: 'test-ant-secret-key' }),
-      model: { id: 'claude-sonnet-4-5', effort: 'high' },
+      model: { id: 'claude-sonnet-5-5', effort: 'high' },
       tools: [
         {
           name: 'capture_stage',
@@ -382,7 +383,7 @@ describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () =
     try {
       const sessionId = await agent.newSessionId();
       const session = agent.session(sessionId, {
-        model: { id: 'claude-sonnet-4-5', effort: 'high' },
+        model: { id: 'claude-sonnet-5-5', effort: 'high' },
       });
 
       const turn = session.prompt([
@@ -513,7 +514,7 @@ describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () =
               id: 'msg_low_1',
               type: 'message',
               role: 'assistant',
-              model: 'claude-sonnet-4-5',
+              model: 'claude-sonnet-5-5',
               content: [],
               stop_reason: null,
               usage: { input_tokens: 10, output_tokens: 1 },
@@ -560,10 +561,10 @@ describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () =
       provider: {
         name: 'hi0_anthropic',
         baseUrl,
-        models: buildCustomProviderModelsMap('anthropic', 'claude-sonnet-4-5'),
+        models: buildCustomProviderModelsMap('anthropic', 'claude-sonnet-5-5'),
       },
       credentials: () => ({ apiKey: 'test-ant-key' }),
-      model: { id: 'claude-sonnet-4-5', effort: 'low' },
+      model: { id: 'claude-sonnet-5-5', effort: 'low' },
       fetch: createAnthropicMessagesFetch({ baseUrl }),
       handOffOnSigterm: false,
     });

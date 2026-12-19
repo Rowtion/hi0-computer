@@ -52,6 +52,75 @@ register(`data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').t
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
 
+test('December 2026 frontier presets, capability inference, latency tone, and relay slug helpers are accurate and free of stale 2024/2025 defaults', async () => {
+  const {
+    classifyLatencyTone,
+    DEFAULT_MANAGED_PROVIDER_PRESETS,
+    DEFAULT_MANAGED_PUBLIC_CONFIG,
+    extractEndpointHost,
+    formatContextWindowTag,
+    inferModelCapabilities,
+    slugifyRelayProfileId,
+  } = await import('../src/managed-agent/types');
+
+  assert.equal(DEFAULT_MANAGED_PUBLIC_CONFIG.model, 'claude-sonnet-5-5');
+
+  const ids = DEFAULT_MANAGED_PROVIDER_PRESETS.map((p) => p.id);
+  for (const expectedId of [
+    'codex',
+    'grok',
+    'anthropic',
+    'gemini',
+    'openai',
+    'gateway',
+    'openrouter',
+    'deepseek',
+    'zai',
+    'moonshot',
+    'qwen',
+    'ollama',
+    'lmstudio',
+    'custom',
+  ] as const) {
+    assert.ok(ids.includes(expectedId), `Missing provider preset: ${expectedId}`);
+  }
+
+  const serializedPresets = JSON.stringify(DEFAULT_MANAGED_PROVIDER_PRESETS);
+  assert.doesNotMatch(
+    serializedPresets,
+    /(?:gemini|qwen)[-_]?2\.|claude[-_]?3[-_]|gpt[-_]?4\./,
+    'Presets must contain zero stale 2024/2025 model defaults',
+  );
+
+  const sonnet55 = inferModelCapabilities('claude-sonnet-5-5');
+  assert.equal(sonnet55.contextWindow, 1_000_000);
+  assert.equal(formatContextWindowTag(sonnet55.contextWindow), '1M');
+  assert.equal(sonnet55.reasoning, true);
+  assert.equal(sonnet55.vision, true);
+
+  const gpt63 = inferModelCapabilities('gpt-6.3-astra');
+  assert.equal(formatContextWindowTag(gpt63.contextWindow), '1M');
+  assert.equal(gpt63.reasoning, true);
+  assert.equal(gpt63.vision, true);
+
+  const glm54 = inferModelCapabilities('glm-5.4');
+  assert.equal(formatContextWindowTag(glm54.contextWindow), '200K');
+  assert.equal(glm54.reasoning, true);
+
+  assert.equal(classifyLatencyTone(138), 'success');
+  assert.equal(classifyLatencyTone(640), 'warning');
+  assert.equal(classifyLatencyTone(1240), 'danger');
+
+  assert.equal(extractEndpointHost('https://api.anthropic.com/v1'), 'api.anthropic.com');
+  assert.equal(extractEndpointHost('http://127.0.0.1:11434/v1'), '127.0.0.1:11434');
+
+  assert.equal(slugifyRelayProfileId('OneAPI Claude'), 'custom:oneapi-claude');
+  assert.equal(
+    slugifyRelayProfileId('OneAPI Claude', ['custom:oneapi-claude']),
+    'custom:oneapi-claude-2',
+  );
+});
+
 test('parseManagedSseChunk parses incremental SSE frames, ignores : ping heartbeats, and buffers partial chunks', async () => {
   const { parseManagedSseChunk } = await import('../src/managed-agent/useManagedAgent');
 
@@ -76,6 +145,7 @@ test('applyManagedEventToSnapshot handles full turn lifecycle, tool traces, ques
     applyManagedEventToSnapshot,
     getManagedAgentSnapshot,
     isManagedProviderConfigured,
+    listConnectedManagedProviders,
     resetManagedAgentStoreForTest,
   } = await import('../src/managed-agent/useManagedAgent');
   const { DEFAULT_MANAGED_PUBLIC_CONFIG } = await import('../src/managed-agent/types');
@@ -83,8 +153,9 @@ test('applyManagedEventToSnapshot handles full turn lifecycle, tool traces, ques
   resetManagedAgentStoreForTest();
   let snap = getManagedAgentSnapshot();
 
-  // Provider configuration predicate covers API key, OAuth, and optional-key local engines
+  // Provider configuration predicate covers API key, OAuth, custom relays, and optional-key local engines (without false positives when unconfigured)
   assert.equal(isManagedProviderConfigured(DEFAULT_MANAGED_PUBLIC_CONFIG), false);
+  assert.equal(listConnectedManagedProviders(DEFAULT_MANAGED_PUBLIC_CONFIG).length, 0);
   assert.equal(
     isManagedProviderConfigured({
       ...DEFAULT_MANAGED_PUBLIC_CONFIG,
@@ -106,7 +177,7 @@ test('applyManagedEventToSnapshot handles full turn lifecycle, tool traces, ques
       ...DEFAULT_MANAGED_PUBLIC_CONFIG,
       activeProvider: 'ollama',
       baseUrl: 'http://127.0.0.1:11434/v1',
-      model: 'qwen2.5-coder:14b',
+      model: 'qwen4:35b-a3b',
     }),
     true,
   );
@@ -121,7 +192,7 @@ test('applyManagedEventToSnapshot handles full turn lifecycle, tool traces, ques
         title: 'Audit workspace',
         status: 'idle',
         provider: 'anthropic',
-        model: 'claude-sonnet-4-5',
+        model: 'claude-sonnet-5-5',
         createdAt: 1000,
         updatedAt: 1000,
         messages: [],
@@ -269,16 +340,20 @@ test('applyManagedEventToSnapshot handles full turn lifecycle, tool traces, ques
   assert.equal(snap.lastError, null);
 });
 
-test('Managed Agent REST store actions attach X-Hi0-Viewer-Token via hubFetch and update store deterministically', async () => {
+test('Managed Agent REST store actions (including live model fetch, 1-click quick switch, and provider removal) attach X-Hi0-Viewer-Token via hubFetch and update store deterministically', async () => {
   const { setMcpViewerTokenForTest } = await import('../src/lib/hub-auth');
   const {
     answerManagedQuestion,
     cancelManagedSession,
     deleteManagedSession,
     dismissManagedStageCapsule,
+    fetchManagedProviderModels,
     getManagedAgentSnapshot,
+    quickSwitchManagedModel,
+    recordManagedProviderLatency,
     refreshManagedProviders,
     refreshManagedStatus,
+    removeManagedProvider,
     reopenManagedStageSession,
     resetManagedAgentStoreForTest,
     selectManagedSession,
@@ -290,6 +365,8 @@ test('Managed Agent REST store actions attach X-Hi0-Viewer-Token via hubFetch an
   setMcpViewerTokenForTest('mcp_viewer_tok_42');
 
   const calls: Array<{ url: string; method: string; viewerHeader: string | null; body: unknown }> = [];
+  let activeProviderState = 'anthropic';
+  let activeModelState = 'claude-sonnet-5-5';
 
   const mockFetch: typeof fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input.toString();
@@ -309,8 +386,8 @@ test('Managed Agent REST store actions attach X-Hi0-Viewer-Token via hubFetch an
               label: 'Anthropic',
               authKind: 'api_key',
               defaultBaseUrl: 'https://api.anthropic.com/v1',
-              defaultModel: 'claude-sonnet-4-5',
-              suggestedModels: ['claude-sonnet-4-5'],
+              defaultModel: 'claude-sonnet-5-5',
+              suggestedModels: ['claude-sonnet-5-5', 'claude-opus-5-5'],
             },
           ],
         }),
@@ -324,20 +401,75 @@ test('Managed Agent REST store actions attach X-Hi0-Viewer-Token via hubFetch an
           ok: true,
           configured: true,
           config: {
-            activeProvider: 'anthropic',
-            model: 'claude-sonnet-4-5',
+            activeProvider: activeProviderState,
+            model: activeModelState,
             baseUrl: 'https://api.anthropic.com/v1',
             effortMode: 'auto_fast',
             hasApiKey: true,
             maskedApiKey: 'sk-ant-•••99',
             oauthConnected: false,
-            configuredProviders: {},
+            configuredProviders: {
+              anthropic: {
+                model: 'claude-sonnet-5-5',
+                baseUrl: 'https://api.anthropic.com/v1',
+                hasApiKey: true,
+                maskedApiKey: 'sk-ant-•••99',
+                oauthConnected: false,
+                lastLatencyMs: 138,
+              },
+              gemini: {
+                model: 'gemini-4-carbon',
+                baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+                hasApiKey: true,
+                maskedApiKey: 'AIza•••77',
+                oauthConnected: false,
+                lastLatencyMs: 215,
+              },
+            },
           },
           activeSession: null,
           recentSessions: [],
         }),
         { status: 200 },
       );
+    }
+
+    if (url === '/api/managed/providers/models' && method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          providerId: 'anthropic',
+          models: ['claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-2'],
+          modelInfos: [
+            {
+              id: 'claude-sonnet-5-5',
+              contextWindow: 1_000_000,
+              reasoning: true,
+              vision: true,
+              source: 'live',
+            },
+            {
+              id: 'claude-fable-5-2',
+              contextWindow: 1_000_000,
+              reasoning: true,
+              vision: true,
+              source: 'live',
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+
+    if (url === '/api/managed/providers/config' && method === 'PUT') {
+      const patch = (body ?? {}) as { activeProvider?: string; model?: string };
+      if (patch.activeProvider) activeProviderState = patch.activeProvider;
+      if (patch.model) activeModelState = patch.model;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+
+    if (url === '/api/managed/providers/gemini' && method === 'DELETE') {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }
 
     if (url === '/api/managed/sessions' && method === 'POST') {
@@ -350,7 +482,7 @@ test('Managed Agent REST store actions attach X-Hi0-Viewer-Token via hubFetch an
             title: 'Build landing page',
             status: 'idle',
             provider: 'anthropic',
-            model: 'claude-sonnet-4-5',
+            model: 'claude-sonnet-5-5',
             createdAt: 2000,
             updatedAt: 2000,
             messages: [],
@@ -370,7 +502,7 @@ test('Managed Agent REST store actions attach X-Hi0-Viewer-Token via hubFetch an
             title: 'Build landing page',
             status: 'running',
             provider: 'anthropic',
-            model: 'claude-sonnet-4-5',
+            model: 'claude-sonnet-5-5',
             pendingQuestion: {
               requestId: 'rq_9',
               sessionId: 'sess_101',
@@ -417,7 +549,7 @@ test('Managed Agent REST store actions attach X-Hi0-Viewer-Token via hubFetch an
             title: 'Build landing page',
             status: 'idle',
             provider: 'anthropic',
-            model: 'claude-sonnet-4-5',
+            model: 'claude-sonnet-5-5',
             createdAt: 2000,
             updatedAt: 2100,
             messages: [
@@ -455,6 +587,29 @@ test('Managed Agent REST store actions attach X-Hi0-Viewer-Token via hubFetch an
     assert.equal(getManagedAgentSnapshot().configured, true);
     assert.equal(getManagedAgentSnapshot().config.maskedApiKey, 'sk-ant-•••99');
 
+    // Live model discovery persists models in store
+    const fetched = await fetchManagedProviderModels(
+      { providerId: 'anthropic', baseUrl: 'https://api.anthropic.com/v1' },
+      mockFetch,
+    );
+    assert.equal(fetched.ok, true);
+    assert.ok(fetched.models.some((m) => m.id === 'claude-fable-5-2' && m.source === 'live'));
+
+    // 1-click quick switch updates activeProvider + model
+    const switched = await quickSwitchManagedModel(
+      { providerId: 'gemini', model: 'gemini-4-carbon' },
+      mockFetch,
+    );
+    assert.equal(switched.ok, true);
+    assert.equal(getManagedAgentSnapshot().config.activeProvider, 'gemini');
+    assert.equal(getManagedAgentSnapshot().config.model, 'gemini-4-carbon');
+
+    recordManagedProviderLatency('gemini', 142);
+    assert.equal(getManagedAgentSnapshot().latencyByProvider.gemini, 142);
+
+    const removed = await removeManagedProvider('gemini', { authKind: 'api_key' }, mockFetch);
+    assert.equal(removed.ok, true);
+
     await sendManagedPrompt('Build landing page', 'prompt', { fetchImpl: mockFetch });
     assert.equal(getManagedAgentSnapshot().selectedSessionId, 'sess_101');
     assert.equal(getManagedAgentSnapshot().stageSessionId, 'sess_101');
@@ -491,7 +646,7 @@ test('Managed Agent REST store actions attach X-Hi0-Viewer-Token via hubFetch an
     assert.equal(getManagedAgentSnapshot().sessions.length, 0);
 
     // Every single Hub API request carried X-Hi0-Viewer-Token
-    assert.ok(calls.length >= 8);
+    assert.ok(calls.length >= 11);
     for (const c of calls) {
       assert.equal(c.viewerHeader, 'mcp_viewer_tok_42', `Missing viewer token on ${c.method} ${c.url}`);
     }
@@ -501,16 +656,23 @@ test('Managed Agent REST store actions attach X-Hi0-Viewer-Token via hubFetch an
   }
 });
 
-test('Pure Stage First UI components render cleanly acrosszh-Hans/en and strictly obey Cloud & Abyss v2.2 matte CSS rules', async () => {
+test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and StageModelPopover render cleanly across zh-Hans/en and strictly obey Cloud & Abyss v2.2 matte CSS rules', async () => {
   const { setLocale } = await import('../src/i18n');
   const { SpaceIdleHome } = await import('../src/components/SpaceIdleHome');
   const { ManagedStageBar } = await import('../src/managed-agent/ManagedStageBar');
   const { ManagedSessionDetailView } = await import('../src/managed-agent/ManagedSessionDetailView');
+  const { StageModelPopover } = await import('../src/managed-agent/StageModelPopover');
   const { AgentModelsSettingsSection } = await import('../src/settings/AgentModelsSettingsSection');
+  const { ModelPickerCombobox } = await import('../src/settings/ModelPickerCombobox');
+  const {
+    refreshManagedStatus,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
 
+  resetManagedAgentStoreForTest();
   await setLocale('en', { persist: false, syncStorage: false });
 
-  // 1. SpaceIdleHome unconfigured shows Configure Model CTA
+  // 1. SpaceIdleHome unconfigured shows clean status label on left + EXACTLY ONE Configure Model CTA on right
   const idleUnconfHtml = renderToStaticMarkup(
     React.createElement(SpaceIdleHome, {
       visible: true,
@@ -530,9 +692,14 @@ test('Pure Stage First UI components render cleanly acrosszh-Hans/en and strictl
       onOpenServiceUrl: () => undefined,
     }),
   );
-  assert.match(idleUnconfHtml, /Configure Model/);
+  assert.match(idleUnconfHtml, /No model configured/);
+  assert.equal(
+    (idleUnconfHtml.match(/Configure Model/g) ?? []).length,
+    1,
+    'Unconfigured SpaceIdleHome must render exactly ONE Configure Model button (zero duplicate buttons)',
+  );
 
-  // 2. SpaceIdleHome configured shows active model pill + latest session quick reopen pill
+  // 2. SpaceIdleHome configured renders StageModelPopover trigger pill + latest session quick reopen pill
   const idleConfHtml = renderToStaticMarkup(
     React.createElement(SpaceIdleHome, {
       visible: true,
@@ -541,14 +708,14 @@ test('Pure Stage First UI components render cleanly acrosszh-Hans/en and strictl
       mcpClientsLoaded: true,
       recentOutputs: [],
       managedConfigured: true,
-      managedModelLabel: 'claude-sonnet-4-5',
+      managedModelLabel: 'claude-sonnet-5-5',
       managedLatestSession: {
         id: 'sess_prev',
         agentId: 'default-operator',
         title: 'Quarterly Revenue Chart',
         status: 'idle',
         provider: 'anthropic',
-        model: 'claude-sonnet-4-5',
+        model: 'claude-sonnet-5-5',
         createdAt: 1000,
         updatedAt: 2000,
       },
@@ -564,10 +731,96 @@ test('Pure Stage First UI components render cleanly acrosszh-Hans/en and strictl
       onOpenServiceUrl: () => undefined,
     }),
   );
-  assert.match(idleConfHtml, /claude-sonnet-4-5/);
+  assert.match(idleConfHtml, /data-action="stage-model-trigger"/);
+  assert.match(idleConfHtml, /claude-sonnet-5-5/);
   assert.match(idleConfHtml, /Resume: Quarterly Revenue Chart/);
 
-  // 3. ManagedStageBar running + pendingQuestion renders in-place Question Card, Steer/Follow-up toggle, and Stop button
+  // 3. StageModelPopover open popover lists multi-provider grouped models, latency badge, Effort selector, and Manage Providers CTA
+  const multiProviderConfig = {
+    activeProvider: 'anthropic' as const,
+    model: 'claude-sonnet-5-5',
+    baseUrl: 'https://api.anthropic.com/v1',
+    effortMode: 'auto_fast' as const,
+    hasApiKey: true,
+    oauthConnected: false,
+    configuredProviders: {
+      anthropic: {
+        model: 'claude-sonnet-5-5',
+        baseUrl: 'https://api.anthropic.com/v1',
+        hasApiKey: true,
+        oauthConnected: false,
+        lastLatencyMs: 138,
+      },
+      gemini: {
+        model: 'gemini-4-carbon',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        hasApiKey: true,
+        oauthConnected: false,
+        lastLatencyMs: 620,
+      },
+      'custom:oneapi-relay': {
+        label: 'OneAPI Claude Relay',
+        protocol: 'anthropic-messages' as const,
+        model: 'claude-opus-5-5',
+        baseUrl: 'https://relay.example.com/v1',
+        hasApiKey: true,
+        oauthConnected: false,
+        lastLatencyMs: 1180,
+      },
+    },
+  };
+
+  const popoverOpenHtml = renderToStaticMarkup(
+    React.createElement(StageModelPopover, {
+      defaultOpen: true,
+      configOverride: multiProviderConfig,
+      onManageProviders: () => undefined,
+    }),
+  );
+  assert.match(popoverOpenHtml, /data-provider-group="anthropic"/);
+  assert.match(popoverOpenHtml, /data-provider-group="gemini"/);
+  assert.match(popoverOpenHtml, /data-provider-group="custom:oneapi-relay"/);
+  assert.match(popoverOpenHtml, /OneAPI Claude Relay/);
+  assert.match(popoverOpenHtml, /claude-sonnet-5-5/);
+  assert.match(popoverOpenHtml, /gemini-4-carbon/);
+  assert.match(popoverOpenHtml, /138 ms/);
+  assert.match(popoverOpenHtml, /Auto Fast/);
+  assert.match(popoverOpenHtml, /Manage Providers…/);
+
+  // 4. Unified Searchable ModelPickerCombobox renders capability badges + Fetch Models button + live model list
+  const comboboxOpenHtml = renderToStaticMarkup(
+    React.createElement(ModelPickerCombobox, {
+      label: 'Model',
+      value: 'claude-sonnet-5-5',
+      onChange: () => undefined,
+      defaultOpen: true,
+      onFetchModels: () => undefined,
+      models: [
+        {
+          id: 'claude-sonnet-5-5',
+          contextWindow: 1_000_000,
+          reasoning: true,
+          vision: true,
+          source: 'live',
+        },
+        {
+          id: 'claude-opus-5-5',
+          contextWindow: 1_000_000,
+          reasoning: true,
+          vision: true,
+          source: 'catalog',
+        },
+      ],
+    }),
+  );
+  assert.match(comboboxOpenHtml, /Search or enter any model ID…/);
+  assert.match(comboboxOpenHtml, /data-action="fetch-models"/);
+  assert.match(comboboxOpenHtml, /Fetch Models/);
+  assert.match(comboboxOpenHtml, /1M/);
+  assert.match(comboboxOpenHtml, /Thinking/);
+  assert.match(comboboxOpenHtml, /Vision/);
+
+  // 5. ManagedStageBar running + pendingQuestion renders in-place Question Card, Steer/Follow-up toggle, and Stop button
   const runningQuestionHtml = renderToStaticMarkup(
     React.createElement(ManagedStageBar, {
       visible: true,
@@ -578,7 +831,7 @@ test('Pure Stage First UI components render cleanly acrosszh-Hans/en and strictl
         title: 'Deploy preview service',
         status: 'waiting_question',
         provider: 'anthropic',
-        model: 'claude-sonnet-4-5',
+        model: 'claude-sonnet-5-5',
         pendingQuestion: {
           requestId: 'q_42',
           sessionId: 'sess_live',
@@ -629,7 +882,7 @@ test('Pure Stage First UI components render cleanly acrosszh-Hans/en and strictl
   assert.match(runningQuestionHtml, /Follow-up/);
   assert.match(runningQuestionHtml, /Stop/);
 
-  // 4. ManagedStageBar post-turn settled card sits above Dock (data-dock-visible="true") with Full Session & Outputs jump
+  // 6. ManagedStageBar post-turn settled card sits above Dock (data-dock-visible="true") with Full Session & Outputs jump
   const settledStageHtml = renderToStaticMarkup(
     React.createElement(ManagedStageBar, {
       visible: true,
@@ -641,7 +894,7 @@ test('Pure Stage First UI components render cleanly acrosszh-Hans/en and strictl
         title: 'Export SVG diagram',
         status: 'idle',
         provider: 'openai',
-        model: 'gpt-5',
+        model: 'gpt-6.3-astra',
         createdAt: 1000,
         updatedAt: 2000,
         messages: [
@@ -669,34 +922,77 @@ test('Pure Stage First UI components render cleanly acrosszh-Hans/en and strictl
   assert.match(settledStageHtml, /Full Session/);
   assert.match(settledStageHtml, /Outputs/);
 
-  // 5. AgentModelsSettingsSection lists all 11 providers (including codex & grok OAuth) + reasoning effort + Test & Save
-  const settingsHtml = renderToStaticMarkup(
+  // 7. AgentModelsSettingsSection (unconfigured) lists all 13 grouped catalog providers + Add Relay + single ModelPickerCombobox (zero duplicate Recommended Model + Model ID)
+  const settingsUnconfHtml = renderToStaticMarkup(
     React.createElement(AgentModelsSettingsSection, {
       active: false,
     }),
   );
   for (const label of [
+    'Add Relay / Custom Endpoint',
+    'Subscription OAuth',
+    'ChatGPT Plan',
+    'Grok Plan',
+    'Official Cloud',
     'Anthropic',
-    'OpenAI',
     'Google Gemini',
-    'ChatGPT Plan (OAuth)',
-    'Grok Plan (OAuth)',
+    'OpenAI',
+    'Vercel AI Gateway',
     'OpenRouter',
     'DeepSeek',
-    'AI Gateway',
-    'Ollama (Local)',
-    'LM Studio (Local)',
-    'Custom (OpenAI-Compatible)',
+    'Z.AI GLM',
+    'Moonshot Kimi',
+    'Alibaba Qwen',
+    'Local Engines',
+    'Ollama',
+    'LM Studio',
     'Auto Fast',
     'Medium',
     'High',
-    'Test Connection',
-    'Save',
+    'Test',
+    'Save &amp; Use',
   ]) {
-    assert.ok(settingsHtml.includes(label), `AgentModelsSettingsSection missing "${label}"`);
+    assert.ok(settingsUnconfHtml.includes(label), `AgentModelsSettingsSection missing "${label}"`);
   }
+  assert.doesNotMatch(
+    settingsUnconfHtml,
+    /Recommended Model|Model ID/,
+    'Dual Recommended Model + Model ID double inputs must stay completely deleted',
+  );
 
-  // 6. ManagedSessionDetailView renders historical conversation + tool trajectory + resume composer in zh-Hans too
+  // 8. AgentModelsSettingsSection (multi-provider configured) renders CC Switch Connected Provider Cards with Active / 1-click Use, Latency pills, Protocol badge, Configure, and Remove
+  await refreshManagedStatus(async () =>
+    new Response(
+      JSON.stringify({
+        ok: true,
+        configured: true,
+        config: multiProviderConfig,
+        activeSession: null,
+        recentSessions: [],
+      }),
+      { status: 200 },
+    ),
+  );
+  const settingsCardsHtml = renderToStaticMarkup(
+    React.createElement(AgentModelsSettingsSection, {
+      active: false,
+    }),
+  );
+  assert.match(settingsCardsHtml, /Active/);
+  assert.match(settingsCardsHtml, /data-action="use-provider"/);
+  assert.match(settingsCardsHtml, /data-action="test-provider"/);
+  assert.match(settingsCardsHtml, /data-action="configure-provider"/);
+  assert.match(settingsCardsHtml, /data-action="remove-provider"/);
+  assert.match(settingsCardsHtml, /138 ms/);
+  assert.match(settingsCardsHtml, /620 ms/);
+  assert.match(settingsCardsHtml, /1180 ms/);
+  assert.match(settingsCardsHtml, /anthropic-messages/);
+  assert.match(settingsCardsHtml, /api\.anthropic\.com/);
+  assert.match(settingsCardsHtml, /relay\.example\.com/);
+
+  resetManagedAgentStoreForTest();
+
+  // 9. ManagedSessionDetailView renders historical conversation + tool trajectory + resume composer in zh-Hans too
   await setLocale('zh-Hans', { persist: false, syncStorage: false });
   const detailZhHtml = renderToStaticMarkup(
     React.createElement(ManagedSessionDetailView, {
@@ -707,7 +1003,7 @@ test('Pure Stage First UI components render cleanly acrosszh-Hans/en and strictl
         title: '分析构建耗时',
         status: 'idle',
         provider: 'anthropic',
-        model: 'claude-sonnet-4-5',
+        model: 'claude-sonnet-5-5',
         createdAt: 1000,
         updatedAt: 2500,
         messages: [
@@ -755,7 +1051,7 @@ test('Pure Stage First UI components render cleanly acrosszh-Hans/en and strictl
 
   await setLocale('en', { persist: false, syncStorage: false });
 
-  // 7. Strict Cloud & Abyss v2.2 Matte CSS check: zero backdrop-filter blur and zero hardcoded hex colors in new CSS files
+  // 10. Strict Cloud & Abyss v2.2 Matte CSS check: zero backdrop-filter blur and zero hardcoded hex colors in managed-agent & settings CSS files
   for (const relCss of [
     'src/settings/agent-models.css',
     'src/managed-agent/managed-stage.css',
@@ -785,7 +1081,7 @@ test('applyManagedEventToSnapshot reconciles local_user_* optimistic messages an
         title: 'Inspect repo',
         status: 'running',
         provider: 'anthropic',
-        model: 'claude-sonnet-4-5',
+        model: 'claude-sonnet-5-5',
         createdAt: 1000,
         updatedAt: 1000,
         messages: [
@@ -883,7 +1179,7 @@ test('formatSessionTitlePreview appends ellipsis cleanly and sendManagedPrompt a
               title: 'New Session',
               status: 'idle',
               provider: 'anthropic',
-              model: 'claude-sonnet-4-5',
+              model: 'claude-sonnet-5-5',
               createdAt: 1000,
               updatedAt: 1000,
               messages: [],
@@ -903,7 +1199,7 @@ test('formatSessionTitlePreview appends ellipsis cleanly and sendManagedPrompt a
             title: formatted,
             status: 'running',
             provider: 'anthropic',
-            model: 'claude-sonnet-4-5',
+            model: 'claude-sonnet-5-5',
             createdAt: 1000,
             updatedAt: 1010,
             messages: [],
@@ -925,11 +1221,11 @@ test('SpaceIdleHome shows built-in Hi0 Managed Agent pill alongside external MCP
     React.createElement(SpaceIdleHome, {
       visible: true,
       embedMode: false,
-      connectedAgents: [{ id: 'hi0-managed', name: 'Hi0 (claude-sonnet-4-5)' }],
+      connectedAgents: [{ id: 'hi0-managed', name: 'Hi0 (claude-sonnet-5-5)' }],
       mcpClientsLoaded: true,
       recentOutputs: [],
       managedConfigured: true,
-      managedModelLabel: 'claude-sonnet-4-5',
+      managedModelLabel: 'claude-sonnet-5-5',
       managedLatestSession: null,
       managedSending: false,
       onSubmitManagedPrompt: () => undefined,
@@ -945,6 +1241,6 @@ test('SpaceIdleHome shows built-in Hi0 Managed Agent pill alongside external MCP
     }),
   );
 
-  assert.match(html, /Hi0 \(claude-sonnet-4-5\)/);
+  assert.match(html, /Hi0 \(claude-sonnet-5-5\)/);
   assert.match(html, /Connect Agent/);
 });

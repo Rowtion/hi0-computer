@@ -54,7 +54,7 @@ test('ManagedSessionStore enforces 0o700/0o600 SQLite permissions and never leak
     // Save Anthropic API key & OpenAI short key & Codex OAuth credentials
     const pubAfterAnthropic = store.updateProviderConfig({
       activeProvider: 'anthropic',
-      model: 'claude-sonnet-4-5',
+      model: 'claude-sonnet-5-5',
       apiKey: rawAnthropicKey,
       effortMode: 'auto_fast',
     });
@@ -65,7 +65,7 @@ test('ManagedSessionStore enforces 0o700/0o600 SQLite permissions and never leak
     store.updateProviderConfig({
       provider: 'openai',
       apiKey: rawShortSecret,
-      model: 'gpt-4.1',
+      model: 'gpt-6.3-astra',
     });
 
     store.setOAuthCredentials('codex', {
@@ -184,10 +184,58 @@ test('ManagedSessionStore enforces 0o700/0o600 SQLite permissions and never leak
       assert.equal(allEventsJson.includes(secret), false, `Events or messages leaked ${secret}`);
     }
 
-    // Disconnect OAuth and clear API key
+    // Disconnect OAuth, test custom relay profiles + probe persistence + deleteProvider fallback
+    const customRelaySecret = 'sk-relay-super-secret-token-77665544';
+    store.recordProviderProbe('custom:claude-relay-hk', {
+      models: ['claude-sonnet-5-5', 'claude-fable-5-2'],
+      latencyMs: 138,
+    });
+    const { profile, config: cfgWithRelay } = store.upsertCustomProfile({
+      id: 'custom:claude-relay-hk',
+      label: 'Claude Relay HK',
+      protocol: 'anthropic-messages',
+      baseUrl: 'https://relay.example.com/v1',
+      model: 'claude-sonnet-5-5',
+      apiKey: customRelaySecret,
+      setActive: true,
+    });
+    assert.equal(profile.id, 'custom:claude-relay-hk');
+    assert.equal(profile.protocol, 'anthropic-messages');
+    assert.equal(profile.lastLatencyMs, 138);
+    assert.deepEqual(profile.models, ['claude-sonnet-5-5', 'claude-fable-5-2']);
+    assert.equal(cfgWithRelay.activeProvider, 'custom:claude-relay-hk');
+    assert.equal(JSON.stringify(cfgWithRelay).includes(customRelaySecret), false);
+
+    // Deleting active custom profile falls back activeProvider to a remaining configured provider
+    const afterDelete = store.deleteProvider('custom:claude-relay-hk');
+    assert.equal(afterDelete.deleted, true);
+    assert.equal(
+      ['codex', 'openai', 'anthropic'].includes(afterDelete.config.activeProvider),
+      true,
+    );
+    assert.equal(afterDelete.config.customProfiles?.length, 0);
+
+    // Pre-save probe on 'custom' inside "+ Add Relay" drawer transfers cleanly to newly minted custom:<slug>
+    store.recordProviderProbe('custom', {
+      models: ['claude-sonnet-5-5', 'claude-opus-5-5'],
+      latencyMs: 92,
+    });
+    const { profile: tokyoProfile } = store.upsertCustomProfile({
+      label: 'Tokyo Relay',
+      protocol: 'anthropic-messages',
+      baseUrl: 'https://tokyo.example.com/v1',
+      model: 'claude-sonnet-5-5',
+      apiKey: customRelaySecret,
+      setActive: true,
+    });
+    assert.equal(tokyoProfile.id, 'custom:tokyo-relay');
+    assert.equal(tokyoProfile.lastLatencyMs, 92);
+    assert.deepEqual(tokyoProfile.models, ['claude-sonnet-5-5', 'claude-opus-5-5']);
+    store.deleteProvider('custom:tokyo-relay');
+
     store.clearOAuthCredentials('codex');
     assert.equal(store.getPublicConfig().configuredProviders.codex?.oauthConnected, false);
-    store.updateProviderConfig({ provider: 'anthropic', clearApiKey: true });
+    store.updateProviderConfig({ activeProvider: 'anthropic', provider: 'anthropic', clearApiKey: true });
     assert.equal(store.getPublicConfig().hasApiKey, false);
   } finally {
     store.close();
@@ -206,7 +254,7 @@ test('ManagedSessionStore shares single WAL DB with SqliteDurableWorld, supports
 
     store.updateProviderConfig({
       activeProvider: 'ollama',
-      model: 'qwen2.5-coder:14b',
+      model: 'qwen4:35b-a3b',
     });
     assert.equal(store.isProviderConfigured('ollama'), true);
 

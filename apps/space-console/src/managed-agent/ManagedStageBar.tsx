@@ -14,6 +14,7 @@ import {
 import { Badge, Button, Input, SegmentedControl } from '../ui';
 import { useI18n } from '../i18n';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
+import { StageModelPopover } from './StageModelPopover';
 import type {
   ManagedInputMode,
   ManagedSessionDetail,
@@ -27,6 +28,7 @@ export interface ManagedStageBarProps {
   dockVisible?: boolean;
   session: ManagedSessionDetail | ManagedSessionSummary | null;
   streaming: ManagedStreamingTurnState | null;
+  activeModelLabel?: string;
   lastError?: string | null;
   hasOutputs?: boolean;
   liveActivityTail?: readonly string[];
@@ -40,6 +42,7 @@ export interface ManagedStageBarProps {
   ) => void | Promise<unknown>;
   onOpenSession: (sessionId: string) => void;
   onOpenOutputs?: () => void;
+  onOpenAgentSettings?: () => void;
   onDismiss: () => void;
 }
 
@@ -48,6 +51,7 @@ export function ManagedStageBar({
   dockVisible = false,
   session,
   streaming,
+  activeModelLabel,
   lastError = null,
   hasOutputs = false,
   liveActivityTail = [],
@@ -57,6 +61,7 @@ export function ManagedStageBar({
   onAnswerQuestion,
   onOpenSession,
   onOpenOutputs,
+  onOpenAgentSettings,
   onDismiss,
 }: ManagedStageBarProps) {
   const { t } = useI18n();
@@ -201,7 +206,16 @@ export function ManagedStageBar({
               {statusLabel}
             </Badge>
 
-            <span className="hi0-mstage__title">{session.title || session.model}</span>
+            {session.title.trim() ? (
+              <span className="hi0-mstage__title">{session.title}</span>
+            ) : null}
+
+            <StageModelPopover
+              placement="top"
+              compact
+              modelLabel={activeModelLabel || session.model}
+              onManageProviders={onOpenAgentSettings}
+            />
 
             {isRunning && activeTool ? (
               <span className="hi0-mstage__tool-meta">

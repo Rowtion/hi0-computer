@@ -184,6 +184,9 @@ test('Managed Agent protocol enums and event discriminated union cover all canon
     'gateway',
     'openrouter',
     'deepseek',
+    'zai',
+    'moonshot',
+    'qwen',
     'custom',
     'ollama',
     'lmstudio',
@@ -205,6 +208,7 @@ test('Managed Agent protocol enums and event discriminated union cover all canon
   for (const id of MANAGED_PROVIDER_IDS) {
     assert.equal(ManagedProviderIdSchema.parse(id), id);
   }
+  assert.equal(ManagedProviderIdSchema.parse('custom:claude-relay'), 'custom:claude-relay');
 
   const events: ManagedSessionEvent[] = [
     {
@@ -218,7 +222,7 @@ test('Managed Agent protocol enums and event discriminated union cover all canon
         title: 'Build app',
         status: 'running',
         provider: 'anthropic',
-        model: 'claude-sonnet-4-5',
+        model: 'claude-sonnet-5-5',
         createdAt: 900,
         updatedAt: 1000,
       },
