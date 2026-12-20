@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type {
   GeminiLiveBrowserActionInput,
   GeminiLiveDesktopInput,
@@ -43,6 +44,8 @@ export interface LiveReflexActuatorDeps {
   hostBrowser?: LiveReflexHostBrowserLike | null;
   getShadow?: () => ShadowCompositor | undefined;
   onAfterVisualMutation?: () => void | Promise<void>;
+  /** Milliseconds to let UI/modal/game-tile animations settle before post-action ground-truth diff (default 95ms). */
+  postActionSettleMs?: number;
 }
 
 export interface LiveReflexActuators {
@@ -60,8 +63,24 @@ interface RawDomPageSummary {
   textPreview?: string;
 }
 
+interface RawInteractiveProbe {
+  __hi0InteractiveProbe?: true;
+  url?: string;
+  title?: string;
+  scrollY?: number;
+  viewportW?: number;
+  viewportH?: number;
+  activeDialog?: { text: string; buttons: string[] } | null;
+  visibleButtons?: string[];
+  liveStateSummary?: string;
+  stateSig?: string;
+}
+
 const FORBIDDEN_URL_SCHEME_RE =
   /^(?:javascript|data|vbscript|blob|chrome|chrome-extension|devtools|view-source):/i;
+
+const NO_UI_CHANGE_WARNING =
+  'NO_UI_CHANGE: The screen and page state did NOT change after this action (possibly blocked by a confirmation dialog, unfocused canvas, invalid move direction, or missed target). Do NOT claim the action succeeded — check activeDialog / visibleButtons / liveStateSummary and respond honestly.';
 
 const READ_PAGE_SUMMARY_EXPR = `(() => {
   const clean = (s, max = 160) => String(s || '').replace(/\\s+/g, ' ').trim().slice(0, max);
@@ -107,6 +126,179 @@ const READ_PAGE_SUMMARY_EXPR = `(() => {
     textPreview = clean(document.body.innerText || document.body.textContent, 600);
   }
   return { readyState, url, title, headings, topItems, textPreview };
+})()`;
+
+/**
+ * Fast (< 5ms) post-action ground-truth probe across DOM apps, confirmation modals,
+ * localStorage game/app boards (such as play2048.co / 2048), and <canvas> pixels.
+ */
+const PROBE_INTERACTIVE_STATE_EXPR = `(() => {
+  const clean = (s, max = 140) => String(s || '').replace(/\\s+/g, ' ').trim().slice(0, max);
+  const fnv1a = (str) => {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(16);
+  };
+  const isVisible = (el) => {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4) return false;
+    const st = window.getComputedStyle(el);
+    return st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity || '1') > 0.04;
+  };
+  const extractButtonsIn = (root, cap = 10) => {
+    const out = [];
+    const seen = new Set();
+    const els = root.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"], a, div, span');
+    for (const el of els) {
+      if (out.length >= cap) break;
+      if (!isVisible(el)) continue;
+      const tag = el.tagName;
+      if (tag === 'DIV' || tag === 'SPAN') {
+        if (el.children.length > 2) continue;
+        if (window.getComputedStyle(el).cursor !== 'pointer') continue;
+      }
+      const label = clean(el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('value'), 44);
+      if (label.length >= 2 && label.length <= 40 && !seen.has(label)) {
+        seen.add(label);
+        out.push(label);
+      }
+    }
+    return out;
+  };
+
+  let activeDialog = null;
+  const dialogCandidates = Array.from(
+    document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'),
+  );
+  for (const el of document.querySelectorAll('div, section')) {
+    if (dialogCandidates.length >= 8) break;
+    if (!isVisible(el)) continue;
+    const st = window.getComputedStyle(el);
+    if ((st.position === 'fixed' || st.position === 'absolute') && parseInt(st.zIndex || '0', 10) >= 10) {
+      const r = el.getBoundingClientRect();
+      if (r.width >= 180 && r.width <= window.innerWidth * 0.94 && r.height >= 80 && r.height <= window.innerHeight * 0.9) {
+        dialogCandidates.push(el);
+      }
+    }
+  }
+  for (const dlg of dialogCandidates) {
+    if (!isVisible(dlg)) continue;
+    const btns = extractButtonsIn(dlg, 6);
+    const txt = clean(dlg.innerText || dlg.textContent, 200);
+    if (txt && (btns.length >= 1 || dlg.matches('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'))) {
+      activeDialog = { text: txt, buttons: btns };
+      break;
+    }
+  }
+
+  const visibleButtons = extractButtonsIn(document, 10);
+
+  // Extract compact live game/board/score state when present (DOM or same-origin localStorage)
+  const stateParts = [];
+  let rawStorageFinger = '';
+  try {
+    const ls = window.localStorage;
+    if (ls) {
+      for (let i = 0; i < Math.min(ls.length, 24); i++) {
+        const k = ls.key(i) || '';
+        if (!/game|board|grid|2048|score|state/i.test(k)) continue;
+        const v = ls.getItem(k) || '';
+        if (!v || v.length > 12000) continue;
+        rawStorageFinger += k + ':' + fnv1a(v) + ';';
+        if (v[0] === '{' || v[0] === '[') {
+          try {
+            const parsed = JSON.parse(v);
+            const obj = parsed && typeof parsed === 'object' ? (parsed.gameState || parsed.state || parsed) : null;
+            if (obj && typeof obj === 'object') {
+              if (typeof obj.score === 'number') stateParts.push('score=' + obj.score);
+              if (typeof obj.over === 'boolean' && obj.over) stateParts.push('gameOver=true');
+              if (typeof obj.won === 'boolean' && obj.won) stateParts.push('won=true');
+              const grid = obj.board || (obj.grid && obj.grid.cells) || obj.cells || obj.tiles;
+              if (Array.isArray(grid) && grid.length >= 2 && grid.length <= 8) {
+                const rows = grid.map((row) =>
+                  Array.isArray(row)
+                    ? row.map((c) => (c == null ? '.' : typeof c === 'number' ? c : (c.value ?? '.'))).join(',')
+                    : '',
+                ).filter(Boolean);
+                if (rows.length >= 2) stateParts.push('board=[' + rows.join(' / ') + ']');
+              }
+            }
+          } catch (_) {}
+        }
+      }
+    }
+  } catch (_) {}
+
+  if (!stateParts.some((p) => p.startsWith('board='))) {
+    const tileEls = Array.from(document.querySelectorAll('.tile, [class*="tile-"]')).filter(isVisible);
+    if (tileEls.length > 0 && tileEls.length <= 40) {
+      const vals = tileEls
+        .map((t) => clean(t.innerText || t.textContent, 12))
+        .filter((v) => /^\\d+$/.test(v));
+      if (vals.length > 0) {
+        stateParts.push('tiles=' + vals.slice(0, 16).join(','));
+      }
+    }
+  }
+
+  let canvasFinger = '';
+  try {
+    const canvases = Array.from(document.querySelectorAll('canvas')).filter(isVisible);
+    if (canvases.length > 0) {
+      const probeC = document.createElement('canvas');
+      probeC.width = 16;
+      probeC.height = 16;
+      const pctx = probeC.getContext('2d');
+      if (pctx) {
+        for (let ci = 0; ci < Math.min(2, canvases.length); ci++) {
+          pctx.clearRect(0, 0, 16, 16);
+          pctx.drawImage(canvases[ci], 0, 0, 16, 16);
+          const data = pctx.getImageData(0, 0, 16, 16).data;
+          let acc = '';
+          for (let p = 0; p < data.length; p += 16) {
+            acc += ((data[p] + data[p + 1] + data[p + 2]) >> 4).toString(16);
+          }
+          canvasFinger += fnv1a(acc) + ';';
+        }
+      }
+    }
+  } catch (_) {}
+
+  const bodyText = clean(document.body ? (document.body.innerText || document.body.textContent) : '', 420);
+  if (stateParts.length === 0 && bodyText) {
+    stateParts.push('text=' + bodyText.slice(0, 200));
+  }
+
+  const scrollY = Math.round(window.scrollY || 0);
+  const url = location.href || '';
+  const title = clean(document.title, 140);
+  const sigInput = [
+    url,
+    title,
+    scrollY,
+    activeDialog ? activeDialog.text + '|' + activeDialog.buttons.join(',') : '',
+    visibleButtons.join(','),
+    rawStorageFinger,
+    canvasFinger,
+    fnv1a(bodyText),
+  ].join('||');
+
+  return {
+    __hi0InteractiveProbe: true,
+    url,
+    title,
+    scrollY,
+    viewportW: Math.max(1, Math.round(window.innerWidth || 1280)),
+    viewportH: Math.max(1, Math.round(window.innerHeight || 800)),
+    activeDialog,
+    visibleButtons,
+    liveStateSummary: stateParts.join(' | ').slice(0, 320),
+    stateSig: fnv1a(sigInput),
+  };
 })()`;
 
 function sleep(ms: number): Promise<void> {
@@ -217,6 +409,38 @@ function sanitizeCompactPageSummary(raw: RawDomPageSummary | null | undefined): 
   };
 }
 
+function formatGroundedProbeFields(
+  before: RawInteractiveProbe | null,
+  after: RawInteractiveProbe | null,
+): Record<string, unknown> {
+  if (!after || !after.__hi0InteractiveProbe) {
+    return {};
+  }
+  const uiChanged = before && before.__hi0InteractiveProbe ? before.stateSig !== after.stateSig : true;
+  const activeDialog = after.activeDialog
+    ? {
+        text: redactSecretText(after.activeDialog.text).slice(0, 200),
+        buttons: (after.activeDialog.buttons ?? [])
+          .map((b) => redactSecretText(b).slice(0, 44))
+          .slice(0, 6),
+      }
+    : null;
+  const visibleButtons = (after.visibleButtons ?? [])
+    .map((b) => redactSecretText(b).slice(0, 44))
+    .slice(0, 10);
+  const liveStateSummary = after.liveStateSummary
+    ? redactSecretText(after.liveStateSummary).slice(0, 320)
+    : undefined;
+
+  return {
+    uiChanged,
+    ...(activeDialog ? { activeDialog } : {}),
+    ...(visibleButtons.length > 0 ? { visibleButtons } : {}),
+    ...(liveStateSummary ? { liveStateSummary } : {}),
+    ...(!uiChanged ? { warning: NO_UI_CHANGE_WARNING } : {}),
+  };
+}
+
 function pickPrimaryPageTarget(targets: readonly CdpTarget[]): CdpTarget | undefined {
   const pages = targets.filter(
     (t) =>
@@ -251,13 +475,13 @@ const CDP_KEY_MAP: Record<string, { key: string; code: string; vk: number; text?
 };
 
 export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveReflexActuators {
-  const notifyVisualMutation = (): void => {
+  let actionCounter = 0;
+  const settleDelayMs = Math.max(0, deps.postActionSettleMs ?? 95);
+
+  const notifyVisualMutation = async (): Promise<void> => {
     if (isExplicitPrivacyTakeoverActive(deps.arbiter)) return;
     try {
-      const maybe = deps.onAfterVisualMutation?.();
-      if (maybe && typeof (maybe as Promise<void>).catch === 'function') {
-        void (maybe as Promise<void>).catch(() => undefined);
-      }
+      await deps.onAfterVisualMutation?.();
     } catch {
       // Non-fatal
     }
@@ -330,6 +554,37 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
     }
   };
 
+  const probeInteractivePage = async (
+    cdpCommand: <R = unknown>(
+      method: string,
+      params?: Record<string, unknown>,
+      targetId?: string,
+    ) => Promise<CdpCommandResult<R>>,
+    targetId?: string,
+  ): Promise<RawInteractiveProbe | null> => {
+    const res = await evalCdpJson<RawInteractiveProbe>(
+      cdpCommand,
+      PROBE_INTERACTIVE_STATE_EXPR,
+      targetId,
+    );
+    return res && res.__hi0InteractiveProbe ? res : null;
+  };
+
+  const captureShadowHash = async (shadow: ShadowCompositor): Promise<string | null> => {
+    if (typeof shadow.screenshotEncoded !== 'function') return null;
+    try {
+      const shot = await shadow.screenshotEncoded(undefined, {
+        format: 'jpeg',
+        quality: 35,
+        scale: 0.25,
+      });
+      if (!shot?.data?.length) return null;
+      return createHash('sha256').update(shot.data).digest('hex').slice(0, 16);
+    } catch {
+      return null;
+    }
+  };
+
   const focusAndMaximizeWaylandChromium = async (): Promise<void> => {
     const shadow = deps.getShadow?.();
     if (!shadow) return;
@@ -353,6 +608,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
   return {
     async openUrlOrApp(input: GeminiLiveOpenUrlOrAppInput): Promise<Record<string, unknown>> {
       const startedAt = Date.now();
+      const actionSeq = ++actionCounter;
       if (isExplicitPrivacyTakeoverActive(deps.arbiter)) {
         return {
           ok: false,
@@ -366,6 +622,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         if (!normalizedUrl) {
           return {
             ok: false,
+            actionSeq,
             error: 'invalid_or_disallowed_url',
             elapsedMs: Date.now() - startedAt,
           };
@@ -398,6 +655,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
               if (!navOutcome.res.ok) {
                 return {
                   ok: false,
+                  actionSeq,
                   error: redactSecretText(navOutcome.res.error ?? 'navigation_failed'),
                   elapsedMs: Date.now() - startedAt,
                 };
@@ -405,6 +663,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
               if (navOutcome.res.result?.errorText) {
                 return {
                   ok: false,
+                  actionSeq,
                   error: redactSecretText(navOutcome.res.result.errorText),
                   elapsedMs: Date.now() - startedAt,
                 };
@@ -422,6 +681,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             if (launched && !launched.ok) {
               return {
                 ok: false,
+                actionSeq,
                 error: redactSecretText(launched.error ?? 'browser_launch_failed'),
                 elapsedMs: Date.now() - startedAt,
               };
@@ -435,6 +695,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             if (!launched.ok) {
               return {
                 ok: false,
+                actionSeq,
                 error: redactSecretText(launched.error ?? 'browser_launch_failed'),
                 elapsedMs: Date.now() - startedAt,
               };
@@ -446,6 +707,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           } else {
             return {
               ok: false,
+              actionSeq,
               error: 'browser_runtime_unavailable',
               elapsedMs: Date.now() - startedAt,
             };
@@ -490,7 +752,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           }
         }
 
-        notifyVisualMutation();
+        await notifyVisualMutation();
 
         const clean = sanitizeCompactPageSummary(rawSummary);
         const topHeadlinesOrTextPreview =
@@ -504,6 +766,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
 
         return {
           ok: true,
+          actionSeq,
           mode: usedFastPath ? 'fast_navigate' : 'cold_launch',
           elapsedMs: Date.now() - startedAt,
           url: clean.url || normalizedUrl,
@@ -516,6 +779,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       if (!rawApp) {
         return {
           ok: false,
+          actionSeq,
           error: 'missing_url_or_app',
           elapsedMs: Date.now() - startedAt,
         };
@@ -527,14 +791,16 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         if (res && !res.ok) {
           return {
             ok: false,
+            actionSeq,
             app: 'chromium',
             error: redactSecretText(res.error ?? 'launch_failed'),
             elapsedMs: Date.now() - startedAt,
           };
         }
-        notifyVisualMutation();
+        await notifyVisualMutation();
         return {
           ok: true,
+          actionSeq,
           app: 'chromium',
           elapsedMs: Date.now() - startedAt,
         };
@@ -543,6 +809,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       if (!deps.vm) {
         return {
           ok: false,
+          actionSeq,
           app: resolvedApp,
           error: 'vm_unavailable',
           elapsedMs: Date.now() - startedAt,
@@ -554,11 +821,14 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       if (!res.ok && resolvedApp !== rawApp.toLowerCase()) {
         res = await deps.vm.launchApp(rawApp.toLowerCase());
       }
-      notifyVisualMutation();
-      setTimeout(() => notifyVisualMutation(), 220).unref?.();
+      await notifyVisualMutation();
+      setTimeout(() => {
+        void notifyVisualMutation();
+      }, 220).unref?.();
 
       return {
         ok: res.ok,
+        actionSeq,
         app: res.app ?? resolvedApp,
         alreadyRunning: Boolean(res.alreadyRunning),
         elapsedMs: Date.now() - startedAt,
@@ -568,6 +838,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
 
     async browserAction(input: GeminiLiveBrowserActionInput): Promise<Record<string, unknown>> {
       const startedAt = Date.now();
+      const actionSeq = ++actionCounter;
       if (isExplicitPrivacyTakeoverActive(deps.arbiter)) {
         return {
           ok: false,
@@ -580,6 +851,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       if (!cdpBackend) {
         return {
           ok: false,
+          actionSeq,
           action: input.action,
           error: 'cdp_unavailable',
           elapsedMs: Date.now() - startedAt,
@@ -590,22 +862,29 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       const targetId = pickPrimaryPageTarget(targets)?.targetId;
 
       if (input.action === 'read_page') {
-        const raw = await evalCdpJson<RawDomPageSummary>(
-          cdpBackend.cdpCommand,
-          READ_PAGE_SUMMARY_EXPR,
-          targetId,
-        );
+        const [raw, interactive] = await Promise.all([
+          evalCdpJson<RawDomPageSummary>(
+            cdpBackend.cdpCommand,
+            READ_PAGE_SUMMARY_EXPR,
+            targetId,
+          ),
+          probeInteractivePage(cdpBackend.cdpCommand, targetId),
+        ]);
         if (!raw) {
           return {
             ok: false,
+            actionSeq,
             action: 'read_page',
             error: 'no_active_page',
             elapsedMs: Date.now() - startedAt,
           };
         }
         const clean = sanitizeCompactPageSummary(raw);
+        const grounded = formatGroundedProbeFields(null, interactive);
+        delete grounded.uiChanged;
         return {
           ok: true,
+          actionSeq,
           action: 'read_page',
           elapsedMs: Date.now() - startedAt,
           url: clean.url,
@@ -613,6 +892,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           headings: clean.headings,
           topItems: clean.topItems,
           ...(clean.textPreview ? { textPreview: clean.textPreview } : {}),
+          ...grounded,
         };
       }
 
@@ -621,35 +901,46 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         const mag = Math.max(40, Math.min(4_000, Math.round(input.amount || 560)));
         const delta = dir === 'up' ? -mag : mag;
         const scrollExpr = `(() => {
+          const prevScrollY = Math.round(window.scrollY || 0);
           window.scrollBy({ top: ${delta}, behavior: 'instant' });
+          const scrollY = Math.round(window.scrollY || 0);
           return {
             url: location.href || '',
             title: String(document.title || '').replace(/\\s+/g, ' ').trim().slice(0, 160),
-            scrollY: Math.round(window.scrollY || 0),
+            prevScrollY,
+            scrollY,
             maxScrollY: Math.max(0, Math.round((document.documentElement?.scrollHeight || 0) - window.innerHeight)),
           };
         })()`;
         const scrolled = await evalCdpJson<{
           url: string;
           title: string;
+          prevScrollY?: number;
           scrollY: number;
           maxScrollY: number;
         }>(cdpBackend.cdpCommand, scrollExpr, targetId);
-        notifyVisualMutation();
+        void notifyVisualMutation();
         if (!scrolled) {
           return {
             ok: false,
+            actionSeq,
             action: 'scroll',
             error: 'scroll_eval_failed',
             elapsedMs: Date.now() - startedAt,
           };
         }
+        const uiChanged =
+          typeof scrolled.prevScrollY === 'number'
+            ? scrolled.scrollY !== scrolled.prevScrollY
+            : true;
         return {
           ok: true,
+          actionSeq,
           action: 'scroll',
           direction: dir,
           scrollY: scrolled.scrollY,
           maxScrollY: scrolled.maxScrollY,
+          uiChanged,
           url: redactSecretText(scrolled.url).slice(0, 320),
           title: redactSecretText(scrolled.title).slice(0, 160),
           elapsedMs: Date.now() - startedAt,
@@ -661,27 +952,36 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         if (!query) {
           return {
             ok: false,
+            actionSeq,
             action: 'click_text',
             error: 'missing_text',
             elapsedMs: Date.now() - startedAt,
           };
         }
+
+        const beforeProbe = await probeInteractivePage(cdpBackend.cdpCommand, targetId);
+        void cdpBackend.cdpCommand('Page.bringToFront', {}, targetId).catch(() => undefined);
+
         const clickExpr = `((needleRaw) => {
           const needle = String(needleRaw || '').replace(/\\s+/g, ' ').trim().toLowerCase();
           if (!needle) return { found: false };
           const isVisible = (el) => {
+            if (!el || typeof el.getBoundingClientRect !== 'function') return false;
             const r = el.getBoundingClientRect();
             if (r.width < 2 || r.height < 2) return false;
             const st = window.getComputedStyle(el);
-            return st.visibility !== 'hidden' && st.display !== 'none';
+            return st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity || '1') > 0.04;
           };
-          const candidates = Array.from(
-            document.querySelectorAll(
-              'a, button, [role="button"], [role="link"], input[type="submit"], input[type="button"], summary',
-            ),
-          );
+          const primarySelector = 'a, button, [role="button"], [role="link"], input[type="submit"], input[type="button"], summary';
+          const candidates = Array.from(document.querySelectorAll(primarySelector));
+          for (const el of document.querySelectorAll('div, span, label')) {
+            if (el.children.length > 2 || !isVisible(el)) continue;
+            if (window.getComputedStyle(el).cursor === 'pointer') {
+              candidates.push(el);
+            }
+          }
           let best = null;
-          let bestRank = 99;
+          let bestScore = 999;
           let bestLabel = '';
           for (const el of candidates) {
             if (!isVisible(el)) continue;
@@ -692,27 +992,35 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
               el.getAttribute('value') ||
               '';
             const label = String(rawLabel).replace(/\\s+/g, ' ').trim();
-            if (!label) continue;
+            if (!label || label.length > 140) continue;
             const lower = label.toLowerCase();
             let rank = 99;
             if (lower === needle) rank = 0;
-            else if (lower.startsWith(needle)) rank = 1;
-            else if (lower.includes(needle)) rank = 2;
-            if (rank < bestRank) {
+            else if (lower.startsWith(needle)) rank = 2;
+            else if (lower.includes(needle)) rank = 4;
+            if (rank >= 99) continue;
+            const inDialog = Boolean(el.closest('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'));
+            const score = rank - (inDialog ? 1 : 0);
+            if (score < bestScore) {
               best = el;
-              bestRank = rank;
+              bestScore = score;
               bestLabel = label;
-              if (rank === 0) break;
+              if (score <= -1) break;
             }
           }
           if (!best) return { found: false };
           const prevUrl = location.href || '';
           best.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+          const rect = best.getBoundingClientRect();
+          const cx = Math.round(rect.left + rect.width / 2);
+          const cy = Math.round(rect.top + rect.height / 2);
           best.click();
           return {
             found: true,
             clickedText: bestLabel.slice(0, 160),
             prevUrl,
+            cx,
+            cy,
           };
         })(${JSON.stringify(query)})`;
 
@@ -720,21 +1028,71 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           found: boolean;
           clickedText?: string;
           prevUrl?: string;
+          cx?: number;
+          cy?: number;
         }>(cdpBackend.cdpCommand, clickExpr, targetId);
 
         if (!clicked?.found) {
+          const grounded = formatGroundedProbeFields(null, beforeProbe);
+          delete grounded.uiChanged;
           return {
             ok: false,
+            actionSeq,
             action: 'click_text',
             error: 'target_text_not_found',
             elapsedMs: Date.now() - startedAt,
+            ...grounded,
           };
         }
 
-        // Wait `<= 400ms` for navigation or DOM title update
-        let finalUrl = clicked.prevUrl ?? '';
-        let finalTitle = '';
-        const deadline = startedAt + 380;
+        if (beforeProbe && settleDelayMs > 0) {
+          await sleep(settleDelayMs);
+        }
+
+        let afterProbe = beforeProbe
+          ? await probeInteractivePage(cdpBackend.cdpCommand, targetId)
+          : null;
+
+        // If synthetic `.click()` did not change UI (e.g. React/Canvas PointerEvent handler),
+        // dispatch real CDP mouse press/release at `(cx, cy)` and re-probe!
+        if (
+          beforeProbe &&
+          afterProbe &&
+          beforeProbe.stateSig === afterProbe.stateSig &&
+          typeof clicked.cx === 'number' &&
+          typeof clicked.cy === 'number'
+        ) {
+          await cdpBackend
+            .cdpCommand(
+              'Input.dispatchMouseEvent',
+              { type: 'mouseMoved', x: clicked.cx, y: clicked.cy },
+              targetId,
+            )
+            .catch(() => null);
+          await cdpBackend
+            .cdpCommand(
+              'Input.dispatchMouseEvent',
+              { type: 'mousePressed', x: clicked.cx, y: clicked.cy, button: 'left', clickCount: 1 },
+              targetId,
+            )
+            .catch(() => null);
+          await cdpBackend
+            .cdpCommand(
+              'Input.dispatchMouseEvent',
+              { type: 'mouseReleased', x: clicked.cx, y: clicked.cy, button: 'left', clickCount: 1 },
+              targetId,
+            )
+            .catch(() => null);
+          if (settleDelayMs > 0) {
+            await sleep(settleDelayMs);
+          }
+          afterProbe = await probeInteractivePage(cdpBackend.cdpCommand, targetId);
+        }
+
+        // Wait up to 320ms total if navigation is in progress
+        let finalUrl = afterProbe?.url || clicked.prevUrl || '';
+        let finalTitle = afterProbe?.title || '';
+        const deadline = startedAt + 360;
         while (Date.now() < deadline) {
           const probe = await evalCdpJson<{ readyState: string; url: string; title: string }>(
             cdpBackend.cdpCommand,
@@ -744,7 +1102,10 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           if (probe) {
             finalUrl = probe.url || finalUrl;
             finalTitle = probe.title || finalTitle;
-            if (probe.readyState !== 'loading' && (finalUrl !== clicked.prevUrl || Date.now() - startedAt >= 45)) {
+            if (
+              probe.readyState !== 'loading' &&
+              (finalUrl !== clicked.prevUrl || Date.now() - startedAt >= 45)
+            ) {
               break;
             }
           }
@@ -752,22 +1113,30 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           await sleep(45);
         }
 
-        notifyVisualMutation();
+        if (beforeProbe && finalUrl !== afterProbe?.url) {
+          afterProbe = await probeInteractivePage(cdpBackend.cdpCommand, targetId);
+        }
+
+        await notifyVisualMutation();
+
         return {
           ok: true,
+          actionSeq,
           action: 'click_text',
           clickedText: redactSecretText(clicked.clickedText ?? query).slice(0, 160),
           url: redactSecretText(finalUrl).slice(0, 320),
           title: redactSecretText(finalTitle).slice(0, 180),
           elapsedMs: Date.now() - startedAt,
+          ...formatGroundedProbeFields(beforeProbe, afterProbe),
         };
       }
 
       if (input.action === 'reload') {
         const res = await cdpBackend.cdpCommand('Page.reload', {}, targetId);
-        notifyVisualMutation();
+        await notifyVisualMutation();
         return {
           ok: res.ok,
+          actionSeq,
           action: 'reload',
           elapsedMs: Date.now() - startedAt,
           ...(res.error ? { error: redactSecretText(res.error) } : {}),
@@ -782,6 +1151,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         if (!hist.ok || !Array.isArray(hist.result?.entries)) {
           return {
             ok: false,
+            actionSeq,
             action: input.action,
             error: redactSecretText(hist.error ?? 'history_unavailable'),
             elapsedMs: Date.now() - startedAt,
@@ -792,6 +1162,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         if (!targetEntry) {
           return {
             ok: false,
+            actionSeq,
             action: input.action,
             error: 'history_boundary_reached',
             elapsedMs: Date.now() - startedAt,
@@ -802,9 +1173,10 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           { entryId: targetEntry.id },
           targetId,
         );
-        notifyVisualMutation();
+        await notifyVisualMutation();
         return {
           ok: nav.ok,
+          actionSeq,
           action: input.action,
           url: redactSecretText(targetEntry.url ?? '').slice(0, 320),
           title: redactSecretText(targetEntry.title ?? '').slice(0, 180),
@@ -815,6 +1187,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
 
       return {
         ok: false,
+        actionSeq,
         error: 'unsupported_browser_action',
         elapsedMs: Date.now() - startedAt,
       };
@@ -822,6 +1195,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
 
     async desktopInput(input: GeminiLiveDesktopInput): Promise<Record<string, unknown>> {
       const startedAt = Date.now();
+      const actionSeq = ++actionCounter;
       if (isExplicitPrivacyTakeoverActive(deps.arbiter)) {
         return {
           ok: false,
@@ -843,18 +1217,50 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       if (routeToHostBrowser && deps.hostBrowser) {
         const targets = await deps.hostBrowser.cdpTargets().catch(() => []);
         const targetId = pickPrimaryPageTarget(targets)?.targetId;
+        const beforeProbe = await probeInteractivePage(deps.hostBrowser.cdpCommand, targetId);
+        void deps.hostBrowser.cdpCommand('Page.bringToFront', {}, targetId).catch(() => undefined);
 
         if (input.action === 'click') {
           if (typeof input.x !== 'number' || typeof input.y !== 'number') {
             return {
               ok: false,
+              actionSeq,
               action: 'click',
               error: 'missing_coordinates',
               elapsedMs: Date.now() - startedAt,
             };
           }
-          const x = Math.round(input.x);
-          const y = Math.round(input.y);
+          const vw = beforeProbe?.viewportW ?? 1280;
+          const vh = beforeProbe?.viewportH ?? 800;
+          let x = input.x;
+          let y = input.y;
+          // Normalize [0..1] ratio or out-of-viewport [0..1000] normalized coordinates to CSS pixels
+          if (x > 0 && x <= 1 && y > 0 && y <= 1) {
+            x *= vw;
+            y *= vh;
+          } else if ((x > vw || y > vh) && x <= 1000 && y <= 1000) {
+            x = (x / 1000) * vw;
+            y = (y / 1000) * vh;
+          }
+          x = Math.max(0, Math.min(vw - 1, Math.round(x)));
+          y = Math.max(0, Math.min(vh - 1, Math.round(y)));
+
+          const hitLabel = beforeProbe
+            ? await evalCdpJson<string>(
+                deps.hostBrowser.cdpCommand,
+                `(() => {
+                  const el = document.elementFromPoint(${x}, ${y});
+                  if (!el) return '';
+                  const txt = String(el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
+                  return el.tagName.toLowerCase() + (txt ? ':' + txt : '');
+                })()`,
+                targetId,
+              )
+            : null;
+
+          await deps.hostBrowser
+            .cdpCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, targetId)
+            .catch(() => null);
           await deps.hostBrowser.cdpCommand(
             'Input.dispatchMouseEvent',
             { type: 'mousePressed', x, y, button: 'left', clickCount: 1 },
@@ -865,13 +1271,24 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 },
             targetId,
           );
-          notifyVisualMutation();
+
+          if (beforeProbe && settleDelayMs > 0) {
+            await sleep(settleDelayMs);
+          }
+          const afterProbe = beforeProbe
+            ? await probeInteractivePage(deps.hostBrowser.cdpCommand, targetId)
+            : null;
+          await notifyVisualMutation();
+
           return {
             ok: rel.ok,
+            actionSeq,
             action: 'click',
             x,
             y,
+            ...(hitLabel ? { clickedElement: redactSecretText(hitLabel).slice(0, 80) } : {}),
             elapsedMs: Date.now() - startedAt,
+            ...formatGroundedProbeFields(beforeProbe, afterProbe),
           };
         }
 
@@ -879,6 +1296,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           if (!input.text) {
             return {
               ok: false,
+              actionSeq,
               action: 'type',
               error: 'missing_text',
               elapsedMs: Date.now() - startedAt,
@@ -889,11 +1307,19 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             { text: input.text },
             targetId,
           );
-          notifyVisualMutation();
+          if (beforeProbe && settleDelayMs > 0) {
+            await sleep(settleDelayMs);
+          }
+          const afterProbe = beforeProbe
+            ? await probeInteractivePage(deps.hostBrowser.cdpCommand, targetId)
+            : null;
+          await notifyVisualMutation();
           return {
             ok: ins.ok,
+            actionSeq,
             action: 'type',
             elapsedMs: Date.now() - startedAt,
+            ...formatGroundedProbeFields(beforeProbe, afterProbe),
           };
         }
 
@@ -902,11 +1328,31 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           if (!rawKey) {
             return {
               ok: false,
+              actionSeq,
               action: 'key',
               error: 'missing_key',
               elapsedMs: Date.now() - startedAt,
             };
           }
+
+          // Ensure document/game surface holds keyboard focus before dispatching key events
+          if (beforeProbe) {
+            await evalCdpJson(
+              deps.hostBrowser.cdpCommand,
+              `(() => {
+                if (typeof window.focus === 'function') window.focus();
+                const a = document.activeElement;
+                if (!a || a === document.documentElement) {
+                  const c = document.querySelector('canvas, [tabindex]');
+                  if (c && typeof c.focus === 'function') c.focus({ preventScroll: true });
+                  else if (document.body && typeof document.body.focus === 'function') document.body.focus({ preventScroll: true });
+                }
+                return true;
+              })()`,
+              targetId,
+            );
+          }
+
           const mapped =
             CDP_KEY_MAP[rawKey.toLowerCase()] ??
             (rawKey.length === 1
@@ -923,7 +1369,9 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
               type: mapped.text ? 'rawKeyDown' : 'keyDown',
               key: mapped.key,
               ...(mapped.code ? { code: mapped.code } : {}),
-              ...(mapped.vk ? { windowsVirtualKeyCode: mapped.vk, nativeVirtualKeyCode: mapped.vk } : {}),
+              ...(mapped.vk
+                ? { windowsVirtualKeyCode: mapped.vk, nativeVirtualKeyCode: mapped.vk }
+                : {}),
             },
             targetId,
           );
@@ -940,16 +1388,28 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
               type: 'keyUp',
               key: mapped.key,
               ...(mapped.code ? { code: mapped.code } : {}),
-              ...(mapped.vk ? { windowsVirtualKeyCode: mapped.vk, nativeVirtualKeyCode: mapped.vk } : {}),
+              ...(mapped.vk
+                ? { windowsVirtualKeyCode: mapped.vk, nativeVirtualKeyCode: mapped.vk }
+                : {}),
             },
             targetId,
           );
-          notifyVisualMutation();
+
+          if (beforeProbe && settleDelayMs > 0) {
+            await sleep(settleDelayMs);
+          }
+          const afterProbe = beforeProbe
+            ? await probeInteractivePage(deps.hostBrowser.cdpCommand, targetId)
+            : null;
+          await notifyVisualMutation();
+
           return {
             ok: up.ok,
+            actionSeq,
             action: 'key',
             key: rawKey,
             elapsedMs: Date.now() - startedAt,
+            ...formatGroundedProbeFields(beforeProbe, afterProbe),
           };
         }
       }
@@ -957,28 +1417,40 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       if (!shadow) {
         return {
           ok: false,
+          actionSeq,
           action: input.action,
           error: 'shadow_compositor_unavailable',
           elapsedMs: Date.now() - startedAt,
         };
       }
 
+      const beforeHash = await captureShadowHash(shadow);
+
       if (input.action === 'key') {
         const key = (input.key ?? '').trim();
         if (!key) {
           return {
             ok: false,
+            actionSeq,
             action: 'key',
             error: 'missing_key',
             elapsedMs: Date.now() - startedAt,
           };
         }
         await shadow.pointerAction({ action: 'key', key });
-        notifyVisualMutation();
+        if (beforeHash && settleDelayMs > 0) {
+          await sleep(settleDelayMs);
+        }
+        const afterHash = beforeHash ? await captureShadowHash(shadow) : null;
+        const uiChanged = beforeHash && afterHash ? beforeHash !== afterHash : undefined;
+        await notifyVisualMutation();
         return {
           ok: true,
+          actionSeq,
           action: 'key',
           key,
+          ...(uiChanged !== undefined ? { uiChanged } : {}),
+          ...(uiChanged === false ? { warning: NO_UI_CHANGE_WARNING } : {}),
           elapsedMs: Date.now() - startedAt,
         };
       }
@@ -987,6 +1459,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         if (typeof input.x !== 'number' || typeof input.y !== 'number') {
           return {
             ok: false,
+            actionSeq,
             action: 'click',
             error: 'missing_coordinates',
             elapsedMs: Date.now() - startedAt,
@@ -995,12 +1468,20 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         const x = Math.round(input.x);
         const y = Math.round(input.y);
         await shadow.pointerAction({ action: 'click', x, y });
-        notifyVisualMutation();
+        if (beforeHash && settleDelayMs > 0) {
+          await sleep(settleDelayMs);
+        }
+        const afterHash = beforeHash ? await captureShadowHash(shadow) : null;
+        const uiChanged = beforeHash && afterHash ? beforeHash !== afterHash : undefined;
+        await notifyVisualMutation();
         return {
           ok: true,
+          actionSeq,
           action: 'click',
           x,
           y,
+          ...(uiChanged !== undefined ? { uiChanged } : {}),
+          ...(uiChanged === false ? { warning: NO_UI_CHANGE_WARNING } : {}),
           elapsedMs: Date.now() - startedAt,
         };
       }
@@ -1009,22 +1490,32 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         if (typeof input.text !== 'string' || input.text.length === 0) {
           return {
             ok: false,
+            actionSeq,
             action: 'type',
             error: 'missing_text',
             elapsedMs: Date.now() - startedAt,
           };
         }
         await shadow.typeText(input.text);
-        notifyVisualMutation();
+        if (beforeHash && settleDelayMs > 0) {
+          await sleep(settleDelayMs);
+        }
+        const afterHash = beforeHash ? await captureShadowHash(shadow) : null;
+        const uiChanged = beforeHash && afterHash ? beforeHash !== afterHash : undefined;
+        await notifyVisualMutation();
         return {
           ok: true,
+          actionSeq,
           action: 'type',
+          ...(uiChanged !== undefined ? { uiChanged } : {}),
+          ...(uiChanged === false ? { warning: NO_UI_CHANGE_WARNING } : {}),
           elapsedMs: Date.now() - startedAt,
         };
       }
 
       return {
         ok: false,
+        actionSeq,
         error: 'unsupported_desktop_input_action',
         elapsedMs: Date.now() - startedAt,
       };

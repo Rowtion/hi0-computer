@@ -399,14 +399,16 @@ export function createManagedLiveWebSocketController(
       deps.stageVisionIntervalMs ?? STAGE_VISION_INTERVAL_MS,
     );
 
-    let pushImmediateStageFrameHook: (() => void) | null = null;
+    let pushImmediateStageFrameHook: (() => Promise<boolean>) | null = null;
     const reflexActuators = createLiveReflexActuators({
       arbiter: deps.arbiter,
       vm: deps.vm,
       hostBrowser: deps.hostBrowser,
       getShadow: deps.getShadow,
-      onAfterVisualMutation: () => {
-        pushImmediateStageFrameHook?.();
+      onAfterVisualMutation: async () => {
+        if (pushImmediateStageFrameHook) {
+          await pushImmediateStageFrameHook();
+        }
       },
     });
 
@@ -864,37 +866,38 @@ export function createManagedLiveWebSocketController(
     }
 
     // Stream 1 FPS desktop stage frames directly from host ShadowCompositor / HostBrowser (< 44 KiB JPEG)
-    const pushLiveStageVisionFrame = (force = false): void => {
-      if (cleanedUp || !transport.connected) return;
-      if (!force && stageVisionInFlight) return;
+    const pushLiveStageVisionFrame = async (force = false): Promise<boolean> => {
+      if (cleanedUp || !transport.connected) return false;
+      if (!force && stageVisionInFlight) return false;
       if (!force) {
         stageVisionInFlight = true;
       }
-      void captureCompactStageJpeg(activeSessionId)
-        .then((frame) => {
-          if (
-            frame &&
-            !cleanedUp &&
-            transport.connected &&
-            !isExplicitPrivacyTakeoverActive(deps.arbiter)
-          ) {
-            transport.sendVideoFrame(frame, force ? { force: true } : undefined);
-          }
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          if (!force) {
-            stageVisionInFlight = false;
-          }
-        });
+      try {
+        const frame = await captureCompactStageJpeg(activeSessionId);
+        if (
+          frame &&
+          !cleanedUp &&
+          transport.connected &&
+          !isExplicitPrivacyTakeoverActive(deps.arbiter)
+        ) {
+          return transport.sendVideoFrame(frame, force ? { force: true } : undefined);
+        }
+        return false;
+      } catch {
+        return false;
+      } finally {
+        if (!force) {
+          stageVisionInFlight = false;
+        }
+      }
     };
     pushImmediateStageFrameHook = () => pushLiveStageVisionFrame(true);
 
     // Push an immediate t=0 desktop JPEG frame right after `transport.attach(...)` succeeds!
-    pushLiveStageVisionFrame(true);
+    void pushLiveStageVisionFrame(true);
 
     stageVisionTimer = setInterval(() => {
-      pushLiveStageVisionFrame(false);
+      void pushLiveStageVisionFrame(false);
     }, visionIntervalMs);
     stageVisionTimer.unref?.();
   };

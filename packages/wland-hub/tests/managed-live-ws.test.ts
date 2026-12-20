@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import WebSocket, { WebSocketServer } from 'ws';
+import { createLiveReflexActuators } from '../src/managed-live-reflex.js';
 import {
   attachManagedLiveWebSocketUpgrade,
   isAllowedLiveWebSocketOrigin,
@@ -812,5 +813,146 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(typedTexts.length, 0);
 
     clientWs.close();
+  });
+
+  it('verifies post-action uiChanged, confirmation activeDialog, normalized coordinates, monotonic actionSeq across repeated keys, and awaited frame flush', async () => {
+    let boardSig = 'sig_board_1';
+    let modalOpen = false;
+    let frameFlushedCount = 0;
+    const dispatchedMouse: Array<{ type: string; x: number; y: number }> = [];
+    const dispatchedKeys: Array<{ type: string; key: string }> = [];
+
+    const reflex = createLiveReflexActuators({
+      postActionSettleMs: 10,
+      onAfterVisualMutation: async () => {
+        await new Promise((r) => setTimeout(r, 12));
+        frameFlushedCount += 1;
+      },
+      hostBrowser: {
+        isEnabled: () => true,
+        isRunning: () => true,
+        shouldPreferForDesktopScreenshot: () => true,
+        launchApp: async () => ({ ok: true }),
+        cdpTargets: async () => [
+          { targetId: 't_2048', type: 'page', title: '2048', url: 'https://play2048.co/' },
+        ],
+        cdpCommand: async <T = unknown>(method: string, params?: Record<string, unknown>) => {
+          if (method === 'Input.dispatchMouseEvent') {
+            dispatchedMouse.push({
+              type: String(params?.type ?? ''),
+              x: Number(params?.x ?? 0),
+              y: Number(params?.y ?? 0),
+            });
+            return { ok: true, result: {} as T };
+          }
+          if (method === 'Input.dispatchKeyEvent') {
+            const kt = String(params?.type ?? '');
+            const kk = String(params?.key ?? '');
+            dispatchedKeys.push({ type: kt, key: kk });
+            if (kt === 'keyUp' && kk === 'ArrowDown' && !modalOpen) {
+              boardSig = `sig_board_${dispatchedKeys.length}`;
+            }
+            return { ok: true, result: {} as T };
+          }
+          if (method === 'Runtime.evaluate') {
+            const expr = String(params?.expression ?? '');
+            if (expr.includes('__hi0InteractiveProbe')) {
+              return {
+                ok: true,
+                result: {
+                  result: {
+                    value: {
+                      __hi0InteractiveProbe: true,
+                      url: 'https://play2048.co/',
+                      title: '2048',
+                      scrollY: 0,
+                      viewportW: 1200,
+                      viewportH: 800,
+                      activeDialog: modalOpen
+                        ? {
+                            text: 'New Game Are you sure you want to start a new game?',
+                            buttons: ['Start New Game', 'Cancel'],
+                          }
+                        : null,
+                      visibleButtons: modalOpen
+                        ? ['Start New Game', 'Cancel']
+                        : ['New Game'],
+                      liveStateSummary: `score=64 | board=[2,4,.,.]`,
+                      stateSig: `${boardSig}:${modalOpen ? 'modal' : 'clean'}`,
+                    },
+                  },
+                } as T,
+              };
+            }
+            if (expr.includes('needleRaw')) {
+              if (expr.includes('"New Game"')) {
+                modalOpen = true;
+                return {
+                  ok: true,
+                  result: {
+                    result: {
+                      value: {
+                        found: true,
+                        clickedText: 'New Game',
+                        prevUrl: 'https://play2048.co/',
+                        cx: 1050,
+                        cy: 120,
+                      },
+                    },
+                  } as T,
+                };
+              }
+            }
+            if (expr.includes('readyState')) {
+              return {
+                ok: true,
+                result: {
+                  result: {
+                    value: {
+                      readyState: 'complete',
+                      url: 'https://play2048.co/',
+                      title: '2048',
+                    },
+                  },
+                } as T,
+              };
+            }
+          }
+          return { ok: true, result: {} as T };
+        },
+      },
+    });
+
+    // 1) Clicking "New Game" opens confirmation modal -> uiChanged: true + activeDialog exposed + frame awaited!
+    const clickNew = await reflex.browserAction({ action: 'click_text', text: 'New Game' });
+    assert.equal(clickNew.ok, true);
+    assert.equal(clickNew.actionSeq, 1);
+    assert.equal(clickNew.uiChanged, true);
+    assert.equal(frameFlushedCount, 1, 'onAfterVisualMutation must complete BEFORE tool result returns');
+    assert.deepEqual((clickNew.activeDialog as { buttons: string[] }).buttons, [
+      'Start New Game',
+      'Cancel',
+    ]);
+
+    // 2) Pressing ArrowDown while modal blocks board -> uiChanged: false + NO_UI_CHANGE warning!
+    const blockedDown = await reflex.desktopInput({ action: 'key', key: 'ArrowDown' });
+    assert.equal(blockedDown.ok, true);
+    assert.equal(blockedDown.actionSeq, 2);
+    assert.equal(blockedDown.uiChanged, false);
+    assert.match(String(blockedDown.warning ?? ''), /NO_UI_CHANGE/);
+
+    // 3) Consecutive ArrowDown moves once modal is closed -> distinct actionSeq 3 and 4, both uiChanged: true
+    modalOpen = false;
+    const down1 = await reflex.desktopInput({ action: 'key', key: 'ArrowDown' });
+    const down2 = await reflex.desktopInput({ action: 'key', key: 'ArrowDown' });
+    assert.equal(down1.actionSeq, 3);
+    assert.equal(down1.uiChanged, true);
+    assert.equal(down2.actionSeq, 4);
+    assert.equal(down2.uiChanged, true);
+
+    // 4) Out-of-viewport [0..1000] normalized coordinates scale cleanly to 1200x800 CSS viewport
+    const normClick = await reflex.desktopInput({ action: 'click', x: 500, y: 850 });
+    assert.equal(normClick.x, 600);
+    assert.equal(normClick.y, 680);
   });
 });

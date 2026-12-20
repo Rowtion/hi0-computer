@@ -2780,12 +2780,16 @@ export function App() {
         );
       })()}
 
-      {/* Full-viewport interaction shield during AGENT_CONTROL: only Dynamic Island (takeover) responds */}
+      {/* Full-viewport interaction shield during AGENT_CONTROL: in embedMode blocks clicks; on local desktop yields immediately to physical click so user is never locked out */}
       {agentActive ? (
         <div
           className="hi0-agent-control-shield"
           aria-hidden="true"
           onPointerDown={(ev) => {
+            if (!embedMode && ev.isTrusted) {
+              handleTakeover(false);
+              return;
+            }
             ev.preventDefault();
             ev.stopPropagation();
           }}

@@ -2423,7 +2423,10 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
 
   function checkSandboxControlGate() {
     const snap = deps.arbiter.getSnapshot();
-    if (snap.state === 'AGENT_CONTROL') {
+    // Built-in Managed Agent operates co-operatively on the user's unlocked desktop
+    // (`AGENT_CONTROL` or unlocked `HUMAN_TAKEOVER`), while strictly failing closed whenever
+    // the user explicitly locks takeover (`locked === true`), during `AWAITING_HUMAN`, or `PAUSED`.
+    if (snap.state === 'AGENT_CONTROL' || (snap.state === 'HUMAN_TAKEOVER' && !snap.locked)) {
       return { allowed: true as const, controlState: 'AGENT_CONTROL' as const };
     }
     return {
@@ -2523,6 +2526,12 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           backendRef?.notifyWaitingHuman?.(hi0SessionId, true);
         }
 
+        // Acquire `AGENT_CONTROL` ONLY for the brief execution of this MCP GUI tool call
+        // (never across 15-20s of LLM thinking or file/shell tools), and yield back to unlocked
+        // co-op desktop immediately when the tool finishes.
+        const acquiredTransientControl =
+          name !== 'human_takeover' ? acquireAgentControlIfUnlocked() : false;
+
         try {
           const rawRes = await deps.runMcpTool(name, input, {
             client: BUILTIN_CLIENT_NAME,
@@ -2551,6 +2560,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         } finally {
           if (name === 'human_takeover') {
             backendRef?.notifyWaitingHuman?.(hi0SessionId, false);
+          } else if (acquiredTransientControl && deps.autoYieldOnAgentTask) {
+            deps.settleExternalAgentIdle();
           }
         }
       },
@@ -2743,7 +2754,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
    * When the human starts a Managed Agent prompt from an unlocked desktop (`!snap.locked`),
    * seamlessly enter `AGENT_CONTROL`. Never overrides an explicit human lock or `PAUSED` state!
    */
-  function acquireAgentControlIfUnlocked(): void {
+  function acquireAgentControlIfUnlocked(): boolean {
     const snap = deps.arbiter.getSnapshot();
     if (snap.state === 'HUMAN_TAKEOVER' && !snap.locked) {
       if (snap.controllerClientId) {
@@ -2758,7 +2769,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       if (shadow) {
         void shadow.ensureConnected().catch(() => null);
       }
+      return true;
     }
+    return false;
   }
 
   function onTurnStarted(info: {
@@ -2766,7 +2779,6 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     sessionTitle: string;
     turnTitle: string;
   }): void {
-    acquireAgentControlIfUnlocked();
     const user = resolveBuiltinUser();
     const client = deps.recordMcpClient(BUILTIN_CLIENT_NAME);
     const tracker = deps.getSessionTracker();
@@ -3061,20 +3073,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       return await backend.askSession(sessionId, question, options);
     },
     async submitInput(sessionId, text, options) {
-      const requestedMode = options?.mode ?? 'auto';
-      if (requestedMode === 'prompt' || (requestedMode === 'auto' && !options?.autoRouteAsk)) {
-        acquireAgentControlIfUnlocked();
-      } else if (
-        requestedMode === 'auto' &&
-        options?.autoRouteAsk &&
-        classifyRunningInputIntent(text) !== 'ask'
-      ) {
-        acquireAgentControlIfUnlocked();
-      }
       return await backend.submitInput(sessionId, text, options);
     },
     async steerSession(sessionId, text) {
-      acquireAgentControlIfUnlocked();
       return await backend.steerSession(sessionId, text);
     },
     async cancelSession(sessionId) {

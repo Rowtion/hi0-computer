@@ -381,6 +381,12 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       sysInst.includes('CRITICAL GROUND-TRUTH RULE:'),
       'system_instruction must enforce ground-truth anti-hallucination & dispatch_or_steer_worker',
     );
+    assert.ok(
+      sysInst.includes('SKYDIVE DIRECT CONTROL & BREVITY RULE:') &&
+        sysInst.includes('CONSECUTIVE & REPEATED COMMANDS RULE:') &&
+        sysInst.includes('uiChanged === false'),
+      'system_instruction must enforce Skydive ultra-terse manipulation, consecutive repeated commands, and uiChanged honesty',
+    );
     assert.ok(sysInst.includes('worker_running: false'));
     assert.ok(sysInst.includes('open_windows_count: 1'));
     assert.equal(
