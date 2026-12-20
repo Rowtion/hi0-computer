@@ -10,9 +10,10 @@ import {
   type ManagedDuplexAudioEvent,
   type ManagedStageFrame,
 } from '@hi0/managed-agent';
-import type { ManagedSessionEvent, McpToolName } from '@hi0/protocol';
+import type { ManagedSessionEvent, ManagedSessionStatus, McpToolName } from '@hi0/protocol';
 import WebSocket, { WebSocketServer } from 'ws';
 import type { WorkspaceOutputItem } from './activity.js';
+import { isExplicitPrivacyTakeoverActive, type ArbiterSnapshot } from './arbiter.js';
 import type { ManagedAgentHost } from './managed-agent-host.js';
 import { redactSecretText } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
@@ -33,7 +34,10 @@ export interface ManagedLiveWebSocketDeps {
   extraAllowedOrigins?: readonly string[];
   authenticateRequest: (req: IncomingMessage, url: URL) => ManagedLiveRequestAuth;
   getShadow?: () => ShadowCompositor | undefined;
-  arbiter?: { guardMcpTool: (tool: McpToolName) => unknown };
+  arbiter?: {
+    getSnapshot?: () => Pick<ArbiterSnapshot, 'state' | 'locked'>;
+    guardMcpTool?: (tool: McpToolName) => unknown;
+  };
   getVmStatus?: () => Promise<VmStatus | null>;
   listRecentOutputs?: () => readonly WorkspaceOutputItem[];
   stageVisionIntervalMs?: number;
@@ -136,6 +140,14 @@ export function isAllowedLiveWebSocketOrigin(
   return false;
 }
 
+function isSessionBusyStatus(status: ManagedSessionStatus | string | undefined): boolean {
+  return (
+    status === 'running' ||
+    status === 'waiting_question' ||
+    status === 'waiting_human'
+  );
+}
+
 function sendSafeJson(ws: WebSocket, payload: Record<string, unknown>): void {
   if (ws.readyState !== WebSocket.OPEN) return;
   try {
@@ -160,8 +172,9 @@ export function createManagedLiveWebSocketController(
     sessionId: string,
   ): Promise<ManagedStageFrame | null> => {
     // Privacy Fence (`runtime-v1.md` §1.2 & §2.2 Rule 2): Never capture or stream desktop stage frames
-    // to cloud Live models while a human holds active control (`AWAITING_HUMAN`, `PAUSED`, `HUMAN_TAKEOVER`).
-    if (deps.arbiter?.guardMcpTool('ui_screenshot')) {
+    // to cloud Live models while an explicit human takeover or pause is locked (`AWAITING_HUMAN`,
+    // `PAUSED`, or locked `HUMAN_TAKEOVER`), while allowing unlocked casual cursor movement.
+    if (isExplicitPrivacyTakeoverActive(deps.arbiter)) {
       return null;
     }
     const shadow = deps.getShadow?.();
@@ -212,7 +225,7 @@ export function createManagedLiveWebSocketController(
   };
 
   const buildStageExtras = (): GeminiLiveStageExtras => {
-    const observeBlocked = Boolean(deps.arbiter?.guardMcpTool('ui_observe'));
+    const observeBlocked = isExplicitPrivacyTakeoverActive(deps.arbiter);
     const shadow = observeBlocked ? undefined : deps.getShadow?.();
     const rawWindows = shadow ? shadow.windows() : [];
     const openWindows = rawWindows
@@ -231,7 +244,7 @@ export function createManagedLiveWebSocketController(
     }));
 
     return {
-      ...(openWindows.length > 0 ? { openWindows } : {}),
+      openWindows,
       ...(recentOutputs.length > 0 ? { recentOutputs } : {}),
     };
   };
@@ -246,20 +259,45 @@ export function createManagedLiveWebSocketController(
         ? preferredModeParam
         : 'auto';
 
-    // Resolve or auto-create target Managed Session
+    // Resolve or auto-create target Managed Session:
+    // - Keep `requestedSessionId` ONLY when it is actively running (`running` / `waiting_*`)
+    //   or already a clean untouched empty `idle` session (`messages.length === 0`).
+    // - Otherwise (previous session is `idle` with old turns, `cancelled`, or `error`),
+    //   attach to a currently running session if `sessionId` wasn't specified, or reuse/create
+    //   a clean `'Live Voice'` session so stale prior conversations never bleed in.
+    const resolveCleanOrIdleEmptySessionId = (): string => {
+      const listed = deps.host.listSessions(10);
+      const emptyIdle = listed.sessions.find((s) => {
+        if (s.status !== 'idle') return false;
+        const detail = deps.host.getSession(s.id);
+        return Boolean(detail && detail.messages.length === 0);
+      });
+      return emptyIdle ? emptyIdle.id : deps.host.createSession({ title: 'Live Voice' }).id;
+    };
+
     const requestedSessionId = url.searchParams.get('sessionId')?.trim() ?? '';
     let activeSessionId = '';
-    if (requestedSessionId && deps.host.getSession(requestedSessionId)) {
-      activeSessionId = requestedSessionId;
-    } else {
-      const listed = deps.host.listSessions(1);
-      if (listed.activeSessionId && deps.host.getSession(listed.activeSessionId)) {
-        activeSessionId = listed.activeSessionId;
-      } else if (listed.sessions[0]?.id) {
-        activeSessionId = listed.sessions[0].id;
+    if (requestedSessionId) {
+      const requestedSession = deps.host.getSession(requestedSessionId);
+      if (
+        requestedSession &&
+        (isSessionBusyStatus(requestedSession.status) ||
+          (requestedSession.status === 'idle' && requestedSession.messages.length === 0))
+      ) {
+        activeSessionId = requestedSession.id;
       } else {
-        activeSessionId = deps.host.createSession({ title: 'Live Voice' }).id;
+        activeSessionId = resolveCleanOrIdleEmptySessionId();
       }
+    } else {
+      const listed = deps.host.listSessions(10);
+      const activeCandidate = listed.activeSessionId
+        ? deps.host.getSession(listed.activeSessionId)
+        : null;
+      const busySession =
+        activeCandidate && isSessionBusyStatus(activeCandidate.status)
+          ? activeCandidate
+          : listed.sessions.find((s) => isSessionBusyStatus(s.status));
+      activeSessionId = busySession ? busySession.id : resolveCleanOrIdleEmptySessionId();
     }
 
     const creds = deps.host.resolveLiveVoiceCredentials(activeSessionId);
@@ -284,10 +322,15 @@ export function createManagedLiveWebSocketController(
     let unsubscribeHostEvents: (() => void) | null = null;
     let unsubscribeTransport: (() => void) | null = null;
     const rollingOutputByQuery = new Map<string, string>();
+    const visionIntervalMs = Math.max(
+      250,
+      deps.stageVisionIntervalMs ?? STAGE_VISION_INTERVAL_MS,
+    );
 
     const transport = new GeminiLiveDuplexTransport({
       ...(requestedModel ? { model: requestedModel } : {}),
       preferredMode,
+      minVideoIntervalMs: Math.max(100, Math.floor(visionIntervalMs * 0.85)),
       ...(deps.createUpstreamWebSocket
         ? { createWebSocket: deps.createUpstreamWebSocket }
         : {
@@ -304,7 +347,7 @@ export function createManagedLiveWebSocketController(
       onToolCall: (telemetry) => {
         sendSafeJson(clientWs, {
           type: 'tool.call',
-          sessionId: telemetry.sessionId,
+          sessionId: activeSessionId || telemetry.sessionId,
           callId: telemetry.callId,
           name: telemetry.name,
           status: telemetry.status,
@@ -317,44 +360,79 @@ export function createManagedLiveWebSocketController(
       workerBridge: {
         dispatchOrSteer: async ({ instruction, mode }) => {
           const cleanInstruction = instruction.trim();
-          const currentSession = deps.host.getSession(activeSessionId);
-          const sessionBusy =
-            currentSession?.status === 'running' ||
-            currentSession?.status === 'waiting_question' ||
-            currentSession?.status === 'waiting_human';
-          const shouldSteer = mode === 'steer' || (mode !== 'prompt' && sessionBusy);
+          let currentSession = deps.host.getSession(activeSessionId);
+          if (!currentSession) {
+            currentSession = deps.host.createSession({ title: 'Live Voice' });
+            activeSessionId = currentSession.id;
+            sendSafeJson(clientWs, {
+              type: 'session.switched',
+              sessionId: activeSessionId,
+            });
+          }
+          const sessionBusy = isSessionBusyStatus(currentSession.status);
+          // Only steer when a turn is genuinely running/waiting; if the session is `idle`,
+          // `cancelled`, or `error`, ALWAYS dispatch a real prompt turn via `submitInput`.
+          const shouldSteer = sessionBusy && mode !== 'prompt';
 
           // Fire `libfx` Managed Session execution asynchronously without awaiting full turn completion
           // so the voice model receives immediate confirmation (< 50ms) and keeps speaking naturally!
           if (shouldSteer) {
-            void deps.host.steerSession(activeSessionId, cleanInstruction).catch((err) => {
+            const targetSessionId = activeSessionId;
+            void deps.host.steerSession(targetSessionId, cleanInstruction).catch((err) => {
               const safeErr = redactSecretText(
                 err instanceof Error ? err.message : String(err),
               );
               transport.pushWorkerMilestone({
                 kind: 'turn.failed',
-                sessionId: activeSessionId,
+                sessionId: targetSessionId,
                 summary: safeErr,
                 timestamp: Date.now(),
               });
             });
             return {
               accepted: true as const,
-              sessionId: activeSessionId,
+              sessionId: targetSessionId,
               action: 'steered' as const,
               status: 'running',
             };
           }
 
+          const dispatchSessionId = activeSessionId;
+          const recoverOnCancelledOrError =
+            currentSession.status === 'cancelled' || currentSession.status === 'error';
+
           void deps.host
-            .submitInput(activeSessionId, cleanInstruction, { mode: 'prompt' })
-            .catch((err) => {
+            .submitInput(dispatchSessionId, cleanInstruction, { mode: 'prompt' })
+            .catch(async (err) => {
+              if (recoverOnCancelledOrError && !cleanedUp) {
+                try {
+                  const fresh = deps.host.createSession({ title: 'Live Voice' });
+                  activeSessionId = fresh.id;
+                  sendSafeJson(clientWs, {
+                    type: 'session.switched',
+                    sessionId: activeSessionId,
+                  });
+                  await deps.host.submitInput(fresh.id, cleanInstruction, { mode: 'prompt' });
+                  return;
+                } catch (retryErr) {
+                  const safeRetryErr = redactSecretText(
+                    retryErr instanceof Error ? retryErr.message : String(retryErr),
+                  );
+                  transport.pushWorkerMilestone({
+                    kind: 'turn.failed',
+                    sessionId: activeSessionId,
+                    summary: safeRetryErr,
+                    timestamp: Date.now(),
+                  });
+                  return;
+                }
+              }
               const safeErr = redactSecretText(
                 err instanceof Error ? err.message : String(err),
               );
               transport.pushWorkerMilestone({
                 kind: 'turn.failed',
-                sessionId: activeSessionId,
+                sessionId: dispatchSessionId,
                 summary: safeErr,
                 timestamp: Date.now(),
               });
@@ -362,7 +440,7 @@ export function createManagedLiveWebSocketController(
 
           return {
             accepted: true as const,
-            sessionId: activeSessionId,
+            sessionId: dispatchSessionId,
             action: 'dispatched' as const,
             status: 'running',
           };
@@ -657,6 +735,18 @@ export function createManagedLiveWebSocketController(
       }
     });
 
+    // Warm ShadowCompositor before attach when not under explicit privacy takeover so
+    // `open_windows_count` at t=0 reflects real Wayland surfaces even if shadow was idle-disconnected.
+    if (!isExplicitPrivacyTakeoverActive(deps.arbiter)) {
+      const shadow = deps.getShadow?.();
+      if (shadow && typeof shadow.ensureConnected === 'function') {
+        const vmStatus = deps.getVmStatus ? await deps.getVmStatus().catch(() => null) : null;
+        if (vmStatus === null || Boolean(vmStatus.vmRunning && vmStatus.waylandReady)) {
+          await shadow.ensureConnected(1_200).catch(() => null);
+        }
+      }
+    }
+
     try {
       await transport.attach(
         {
@@ -688,23 +778,31 @@ export function createManagedLiveWebSocketController(
     }
 
     // Stream 1 FPS desktop stage frames directly from host ShadowCompositor (< 44 KiB JPEG)
-    const visionIntervalMs = Math.max(
-      250,
-      deps.stageVisionIntervalMs ?? STAGE_VISION_INTERVAL_MS,
-    );
-    stageVisionTimer = setInterval(() => {
+    const pushLiveStageVisionFrame = (force = false): void => {
       if (cleanedUp || stageVisionInFlight || !transport.connected) return;
       stageVisionInFlight = true;
       void captureCompactStageJpeg(activeSessionId)
         .then((frame) => {
-          if (frame && !cleanedUp && transport.connected) {
-            transport.sendVideoFrame(frame);
+          if (
+            frame &&
+            !cleanedUp &&
+            transport.connected &&
+            !isExplicitPrivacyTakeoverActive(deps.arbiter)
+          ) {
+            transport.sendVideoFrame(frame, force ? { force: true } : undefined);
           }
         })
         .catch(() => undefined)
         .finally(() => {
           stageVisionInFlight = false;
         });
+    };
+
+    // Push an immediate t=0 desktop JPEG frame right after `transport.attach(...)` succeeds!
+    pushLiveStageVisionFrame(true);
+
+    stageVisionTimer = setInterval(() => {
+      pushLiveStageVisionFrame(false);
     }, visionIntervalMs);
     stageVisionTimer.unref?.();
   };

@@ -377,7 +377,10 @@ test('Audit P1-2: Human-Takeover Privacy Fence blocks 1 FPS Live stage frames, s
   const upstreamHttp = createServer();
   const upstreamWss = new WebSocketServer({ server: upstreamHttp });
   let upstreamVideoFrames = 0;
+  let upstreamPeer: WebSocket | null = null;
+  const upstreamFunctionResults = new Map<string, Record<string, unknown>>();
   upstreamWss.on('connection', (sock) => {
+    upstreamPeer = sock;
     sock.on('message', (raw) => {
       const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
       if (msg.event_type === 'interaction.create') {
@@ -389,6 +392,11 @@ test('Audit P1-2: Human-Takeover Privacy Fence blocks 1 FPS Live stage frames, s
         );
       } else if (msg.event_type === 'input.video.append') {
         upstreamVideoFrames += 1;
+      } else if (msg.event_type === 'function_result' && typeof msg.call_id === 'string') {
+        upstreamFunctionResults.set(
+          msg.call_id,
+          JSON.parse(String(msg.result ?? '{}')) as Record<string, unknown>,
+        );
       }
     });
   });
@@ -451,10 +459,63 @@ test('Audit P1-2: Human-Takeover Privacy Fence blocks 1 FPS Live stage frames, s
       clientWs.once('error', rejectReady);
     });
 
-    // 1. In AGENT_CONTROL, 1 FPS stage vision captures frames normally
+    const queryStageOpenWindows = async (callId: string): Promise<Array<{ title?: string }>> => {
+      assert.ok(upstreamPeer, 'Expected upstream Gemini Live peer connection');
+      upstreamPeer.send(
+        JSON.stringify({
+          event_type: 'function_call',
+          call_id: callId,
+          name: 'get_live_stage_status',
+          arguments: {},
+        }),
+      );
+      const started = Date.now();
+      while (!upstreamFunctionResults.has(callId)) {
+        if (Date.now() - started > 2_000) {
+          throw new Error(`Timed out waiting for function_result ${callId}`);
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const res = upstreamFunctionResults.get(callId)!;
+      return Array.isArray(res.openWindows) ? (res.openWindows as Array<{ title?: string }>) : [];
+    };
+
+    // 1. In AGENT_CONTROL, 1 FPS stage vision captures frames normally & openWindows is visible
     await new Promise((r) => setTimeout(r, 650));
     assert.ok(shadowScreenshotCalls >= 1, 'Expected stage frames during AGENT_CONTROL');
     assert.ok(upstreamVideoFrames >= 1, 'Expected upstream video frames during AGENT_CONTROL');
+    const windowsInAgentCtrl = await queryStageOpenWindows('audit_status_agent');
+    assert.equal(windowsInAgentCtrl.length, 1);
+
+    // 1b. Unlocked casual cursor hover (`state === 'HUMAN_TAKEOVER' && locked === false`, e.g. moving
+    //     mouse to click the Mic button): external MCP `guardMcpTool` stays strictly blocked, while
+    //     first-party Live Duplex Voice 1 FPS vision & `openWindows` MUST keep working unblinded!
+    hub.arbiter.takeover('local-console', { locked: false });
+    assert.equal(hub.arbiter.getSnapshot().state, 'HUMAN_TAKEOVER');
+    assert.equal(hub.arbiter.getSnapshot().locked, false);
+    assert.equal(
+      hub.arbiter.guardMcpTool('ui_screenshot')?.error?.code,
+      'HUMAN_IN_CONTROL',
+      'External MCP guardMcpTool strictness must remain unchanged during unlocked casual hover',
+    );
+    const callsBeforeCasualHover = shadowScreenshotCalls;
+    const videoBeforeCasualHover = upstreamVideoFrames;
+    await new Promise((r) => setTimeout(r, 650));
+    assert.ok(
+      shadowScreenshotCalls > callsBeforeCasualHover,
+      'Live Voice 1 FPS stage capture must NOT be blinded by unlocked casual cursor hover',
+    );
+    assert.ok(
+      upstreamVideoFrames > videoBeforeCasualHover,
+      'Live Voice 1 FPS video feed must keep streaming during unlocked casual cursor hover',
+    );
+    const windowsInCasualHover = await queryStageOpenWindows('audit_status_casual_hover');
+    assert.equal(
+      windowsInCasualHover.length,
+      1,
+      'Live Voice openWindows must remain visible during unlocked casual cursor hover',
+    );
+    hub.arbiter.handback('local-console');
 
     // 2. Enter AWAITING_HUMAN (human takeover for password/2FA entry!)
     hub.arbiter.requestHumanTakeover({
@@ -469,12 +530,17 @@ test('Audit P1-2: Human-Takeover Privacy Fence blocks 1 FPS Live stage frames, s
     assert.equal(
       shadowScreenshotCalls,
       callsAtTakeover,
-      'ZERO stage frames may be captured while human holds takeover control',
+      'ZERO stage frames may be captured while human holds AWAITING_HUMAN takeover control',
     );
     assert.equal(
       upstreamVideoFrames,
       videoAtTakeover,
-      'ZERO video frames may stream to cloud Gemini Live during human takeover',
+      'ZERO video frames may stream to cloud Gemini Live during AWAITING_HUMAN takeover',
+    );
+    assert.equal(
+      (await queryStageOpenWindows('audit_status_awaiting_human')).length,
+      0,
+      'openWindows must be stripped during AWAITING_HUMAN takeover',
     );
 
     // 3. ManagedAgentHost.getLiveExecutionSnapshot(includeStageFrame: true) MUST return undefined stageFrame
@@ -488,6 +554,45 @@ test('Audit P1-2: Human-Takeover Privacy Fence blocks 1 FPS Live stage frames, s
       null,
       'captureStageFrame must suppress cached and fresh stage frames during takeover',
     );
+
+    // 3b. Locked HUMAN_TAKEOVER (`takeover('local-console', { locked: true })`) & PAUSED MUST ALSO 100% block!
+    hub.arbiter.takeover('local-console', { locked: true });
+    assert.equal(hub.arbiter.getSnapshot().locked, true);
+    const callsAtLockedTakeover = shadowScreenshotCalls;
+    const videoAtLockedTakeover = upstreamVideoFrames;
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(
+      shadowScreenshotCalls,
+      callsAtLockedTakeover,
+      'ZERO stage frames may be captured during locked HUMAN_TAKEOVER',
+    );
+    assert.equal(
+      upstreamVideoFrames,
+      videoAtLockedTakeover,
+      'ZERO video frames may stream during locked HUMAN_TAKEOVER',
+    );
+    assert.equal(
+      (await queryStageOpenWindows('audit_status_locked_takeover')).length,
+      0,
+      'openWindows must be stripped during locked HUMAN_TAKEOVER',
+    );
+    const snapDuringLockedTakeover = await hub.managedAgentHost.getLiveExecutionSnapshot(sid, {
+      includeStageFrame: true,
+    });
+    assert.equal(snapDuringLockedTakeover.stageFrame ?? null, null);
+
+    hub.arbiter.pause();
+    const callsAtPaused = shadowScreenshotCalls;
+    const videoAtPaused = upstreamVideoFrames;
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(shadowScreenshotCalls, callsAtPaused, 'ZERO stage frames may be captured while PAUSED');
+    assert.equal(upstreamVideoFrames, videoAtPaused, 'ZERO video frames may stream while PAUSED');
+    assert.equal(
+      (await queryStageOpenWindows('audit_status_paused')).length,
+      0,
+      'openWindows must be stripped while PAUSED',
+    );
+    hub.arbiter.resume();
 
     // 4. Custom `__hi0_*` Code-Mode RPCs fail closed with HUMAN_IN_CONTROL when takeover begins mid-script,
     //    and fallback `__hi0_browser_eval__` scrubs secrets via `redactSecretText`!

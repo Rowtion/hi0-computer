@@ -207,6 +207,16 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(readyFrame.inputSampleRateHz, 16_000);
     assert.equal(readyFrame.outputSampleRateHz, 24_000);
 
+    // Immediate t=0 host stage JPEG frame is pushed right after `transport.attach(...)` without waiting 1s!
+    await waitForCondition(
+      () =>
+        upstreamMessages.some(
+          (m) => m.event_type === 'input.video.append' && m.data === tinyJpegBase64,
+        ),
+      400,
+      'immediate t=0 stage JPEG pushed to upstream right after attach',
+    );
+
     // Send binary 16kHz PCM frame from browser -> reaches upstream `input.audio.append`
     const micPcm = Buffer.alloc(640, 0x11);
     clientWs.send(micPcm, { binary: true });
@@ -219,16 +229,6 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
         ),
       2_000,
       'binary 16kHz PCM forwarded to upstream',
-    );
-
-    // Wait ~1.1s so the host 1 FPS stage vision timer pushes `input.video.append` automatically
-    await waitForCondition(
-      () =>
-        upstreamMessages.some(
-          (m) => m.event_type === 'input.video.append' && m.data === tinyJpegBase64,
-        ),
-      2_500,
-      '1 FPS host stage JPEG pushed to upstream',
     );
 
     // Upstream triggers `dispatch_or_steer_worker` + `output.audio.append` + `output.interrupted`
@@ -314,6 +314,159 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       );
     }
 
+    clientWs.close();
+  });
+
+  it('starts a clean session when prior session is cancelled/idle (zero stale history leakage) and dispatches real worker turns even after cancellation', async () => {
+    const baseDir = makeTempDir('hub-clean');
+    const workspaceDir = makeTempDir('ws-clean');
+    const upstreamMessages: Record<string, unknown>[] = [];
+    let upstreamClient: WebSocket | null = null;
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+
+    upstreamWss.on('connection', (sock) => {
+      upstreamClient = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamMessages.push(parsed);
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_hub_clean_01',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    let holdFirstTurn = true;
+    const executedPrompts: Array<{ sessionId: string; text: string }> = [];
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      managedAgentHooks: {
+        turnExecutor: async (ctx) => {
+          executedPrompts.push({ sessionId: ctx.sessionId, text: ctx.text });
+          if (holdFirstTurn) {
+            await new Promise<void>((resolveHold, rejectHold) => {
+              ctx.signal.addEventListener(
+                'abort',
+                () => rejectHold(new Error('Cancelled by user')),
+                { once: true },
+              );
+              setTimeout(resolveHold, 5_000).unref?.();
+            });
+          }
+          ctx.emitTextDelta('Opened 2048 cleanly.');
+          return { text: 'Opened 2048 cleanly.', stopReason: 'end_turn' };
+        },
+      },
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyCleanSessionTestKey_001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    // Seed a stale cancelled Chinese 2048 session (exact reproduction of live user bug!)
+    const staleSession = hub.managedAgentHost.createSession({ title: '打把 2048试试' });
+    await hub.managedAgentHost.submitInput(
+      staleSession.id,
+      '已经打开 2048 网页了...现在开始自动打这一局 2048！',
+      { mode: 'prompt' },
+    );
+    await waitForCondition(() => executedPrompts.length === 1, 1_500, 'stale turn start');
+    await hub.managedAgentHost.cancelSession(staleSession.id);
+    await waitForCondition(
+      () => hub.managedAgentHost.getSession(staleSession.id)?.status === 'cancelled',
+      1_500,
+      'stale session cancelled',
+    );
+    holdFirstTurn = false;
+
+    // Connect `/api/managed/live?sessionId=<staleCancelledId>` (matching SpiritOrbDock behavior)
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?sessionId=${encodeURIComponent(staleSession.id)}`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (d) => {
+      browserMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready'),
+      2_500,
+      'live.ready on clean session',
+    );
+    const ready = browserMsgs.find((m) => m.type === 'live.ready')!;
+    assert.notEqual(
+      ready.sessionId,
+      staleSession.id,
+      'Must create/use a clean session instead of attaching to a cancelled session',
+    );
+
+    const createMsg = upstreamMessages.find((m) => m.event_type === 'interaction.create')!;
+    assert.equal(String(createMsg.system_instruction).includes('2048'), false);
+
+    // Also test switching onto the cancelled session explicitly and invoking dispatch_or_steer_worker
+    // (even with mode: "steer"!) -> MUST still call submitInput and emit a real `turn.started`!
+    clientWs.send(JSON.stringify({ type: 'session.switch', sessionId: staleSession.id }));
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'session.switched'),
+      1_500,
+      'session.switched ack',
+    );
+
+    assert.ok(upstreamClient);
+    (upstreamClient as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'call_cancelled_dispatch_1',
+        name: 'dispatch_or_steer_worker',
+        arguments: {
+          instruction: 'Please open 2048 in the browser',
+          mode: 'steer',
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () =>
+        executedPrompts.some(
+          (p) => p.text === 'Please open 2048 in the browser' && p.sessionId === staleSession.id,
+        ),
+      2_000,
+      'submitInput starts real worker turn even on cancelled session',
+    );
+    const eventsAfter = hub.managedAgentHost.listEventsAfter(0, staleSession.id);
+    assert.ok(
+      eventsAfter.filter((e) => e.type === 'turn.started').length >= 2,
+      'Expected a real second turn.started event on the cancelled session',
+    );
     clientWs.close();
   });
 });

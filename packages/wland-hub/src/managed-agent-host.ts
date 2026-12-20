@@ -75,7 +75,7 @@ import {
   type ActivityStreamEvent,
   type WorkspaceOutputItem,
 } from './activity.js';
-import type { InputArbiter } from './arbiter.js';
+import { isExplicitPrivacyTakeoverActive, type InputArbiter } from './arbiter.js';
 import { CODE_MODE_MCP_TOOL_DEFINITIONS } from './code-mode-mcp.js';
 import type { DeclaredOutputsStore } from './declared-outputs.js';
 import type { McpToolCallMeta } from './mcp-action-runner.js';
@@ -2889,8 +2889,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
 
   async function captureStageFrame(sessionId: string): Promise<ManagedStageFrame | null> {
     // Privacy Fence (`runtime-v1.md` §1.2 & §2.2 Rule 2): Suppress both fresh screenshots and cached
-    // stage frames whenever a human holds active control (`HUMAN_IN_CONTROL`).
-    if (deps.arbiter.guardMcpTool('ui_screenshot')) {
+    // stage frames whenever an explicit human takeover or pause is locked (`AWAITING_HUMAN`, `PAUSED`,
+    // or locked `HUMAN_TAKEOVER`), without blinding first-party Live Voice / Sidecar during unlocked hover.
+    if (isExplicitPrivacyTakeoverActive(deps.arbiter)) {
       return null;
     }
 
@@ -3073,6 +3074,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       return await backend.submitInput(sessionId, text, options);
     },
     async steerSession(sessionId, text) {
+      acquireAgentControlIfUnlocked();
       return await backend.steerSession(sessionId, text);
     },
     async cancelSession(sessionId) {

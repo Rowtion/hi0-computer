@@ -5,6 +5,7 @@ export {
 export {
   describeControlContext,
   InputArbiter,
+  isExplicitPrivacyTakeoverActive,
   type ArbiterSnapshot,
   type TakeoverRequest,
   type TransitionEffects,

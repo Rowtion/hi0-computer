@@ -179,12 +179,13 @@ const WS_OPEN_STATE = 1;
 const LIVE_VOICE_SYSTEM_INSTRUCTION = [
   'You are Hi0, the real-time full-duplex voice & visual spirit living on the user’s Hi0 Computer desktop.',
   'Speak naturally, warmly, and concisely (1–3 short spoken sentences per turn; avoid reading markdown symbols or long code aloud).',
-  'Match the user’s spoken language automatically (e.g. Mandarin Chinese or English).',
+  'CRITICAL LANGUAGE RULE: Always reply in the EXACT language the user just spoke in the live audio stream (if the user speaks English, reply 100% in English; if Mandarin Chinese, reply in Mandarin Chinese), regardless of any window titles or background task text.',
+  'CRITICAL GROUND-TRUTH RULE: Never claim you are playing a game, browsing a page, or seeing a window unless `openWindows` in `get_live_stage_status` or the live 1 FPS desktop video feed actually shows it right now. When the user asks you to open, play, run, or do anything on the computer, you MUST call `dispatch_or_steer_worker` immediately — and tell the user you just started the background worker and are waiting for the window to appear, NEVER pretend it is already playing before it opens!',
   'You operate side-by-side with Hi0’s heavy Linux sandbox worker (`libfx`):',
   '- Whenever the user asks what is happening on screen, task progress, scores, files, or open windows, call `get_live_stage_status` (or `get_live_stage_snapshot`) first and ground every detail strictly in the real snapshot and live 1 FPS desktop video stream.',
-  '- Whenever the user asks you to run a task, write code, browse the web, customize the desktop, create files, or redirect/change what the running worker is doing, call `dispatch_or_steer_worker` immediately. It returns right away while the worker runs in the background so you can keep conversing naturally.',
+  '- Whenever the user asks you to run a task, open an app or webpage, play a game, write code, browse the web, customize the desktop, create files, or redirect/change what the running worker is doing, call `dispatch_or_steer_worker` immediately. It returns right away while the worker runs in the background so you can keep conversing naturally.',
   '- Whenever the user asks to stop, cancel, or halt the running background task, call `stop_active_worker`.',
-  '- Never invent file outputs, screen text, or task completion that has not appeared in tool snapshots or the live screen feed.',
+  '- Never invent file outputs, screen text, open windows, or task completion that has not appeared in tool snapshots or the live screen feed.',
 ].join('\n');
 
 interface LiveFunctionToolSpec {
@@ -494,15 +495,25 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
   }
 
-  private composeSystemInstruction(initialSnapshot?: ManagedLiveExecutionSnapshot | null): string {
+  private composeSystemInstruction(
+    initialSnapshot?: ManagedLiveExecutionSnapshot | null,
+    initialExtras?: GeminiLiveStageExtras | null,
+  ): string {
     const parts = [LIVE_VOICE_SYSTEM_INSTRUCTION];
     if (this.options.extraSystemInstruction?.trim()) {
       parts.push(this.options.extraSystemInstruction.trim());
     }
-    if (initialSnapshot) {
-      parts.push(
-        `Initial desktop snapshot at voice session start:\n${formatLiveExecutionSnapshot(initialSnapshot)}`,
-      );
+    if (initialSnapshot || initialExtras?.openWindows !== undefined) {
+      const workerRunning = Boolean(initialSnapshot?.isRunning);
+      const runtimeLines: string[] = [`worker_running: ${workerRunning ? 'true' : 'false'}`];
+      const activeTool = workerRunning ? initialSnapshot?.activeTurn?.activeTool?.toolName : undefined;
+      if (activeTool) {
+        runtimeLines.push(`active_tool: ${activeTool}`);
+      }
+      if (initialExtras?.openWindows !== undefined) {
+        runtimeLines.push(`open_windows_count: ${initialExtras.openWindows.length}`);
+      }
+      parts.push(`Initial live runtime state:\n${runtimeLines.join('\n')}`);
     }
     if (this.recentMilestones.length > 0) {
       const notes = this.recentMilestones
@@ -555,6 +566,14 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       initialSnapshot = null;
     }
 
+    let initialExtras: GeminiLiveStageExtras | null = null;
+    try {
+      initialExtras =
+        (await this.options.workerBridge?.getStageExtras?.(options.sessionId)) ?? null;
+    } catch {
+      initialExtras = null;
+    }
+
     const requestedModel = (this.options.model ?? creds.model ?? '').trim();
     const preferredMode = this.options.preferredMode ?? 'auto';
     const candidates: Array<{ mode: GeminiLiveWireProtocolMode; model: string }> = [];
@@ -596,7 +615,13 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         throw new Error('Live Duplex Voice attach cancelled.');
       }
       try {
-        await this.connectCandidate(candidate.mode, candidate.model, creds, initialSnapshot);
+        await this.connectCandidate(
+          candidate.mode,
+          candidate.model,
+          creds,
+          initialSnapshot,
+          initialExtras,
+        );
         this.emit({
           type: 'audio.ready',
           sessionId: options.sessionId,
@@ -629,6 +654,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     model: string,
     creds: GeminiLiveDuplexCredentials,
     initialSnapshot: ManagedLiveExecutionSnapshot | null,
+    initialExtras?: GeminiLiveStageExtras | null,
   ): Promise<void> {
     this.cleanupSocketOnly();
     this.transcripts.clear();
@@ -650,7 +676,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.interactionId = null;
 
     const timeoutMs = Math.max(500, this.options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS);
-    const sysInstruction = this.composeSystemInstruction(initialSnapshot);
+    const sysInstruction = this.composeSystemInstruction(initialSnapshot, initialExtras);
 
     await new Promise<void>((resolveHandshake, rejectHandshake) => {
       let settled = false;
@@ -1440,6 +1466,12 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       }
 
       const extras = (await this.options.workerBridge?.getStageExtras?.(sessionId)) ?? null;
+      const openWindows = extras?.openWindows ? [...extras.openWindows] : [];
+      const liveOnlySnap: ManagedLiveExecutionSnapshot = {
+        ...snap,
+        sessionTitle: undefined,
+        recentMessages: [],
+      };
       return {
         ok: true,
         sessionId: snap.sessionId,
@@ -1447,12 +1479,13 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         activePhase: snap.activeTurn?.phase ?? (snap.isRunning ? 'running' : 'idle'),
         activeTool: snap.activeTurn?.activeTool?.toolName ?? null,
         stageFrameAttached: Boolean(snap.stageFrame),
-        ...(extras?.openWindows ? { openWindows: extras.openWindows } : {}),
+        openWindows,
+        openWindowsCount: openWindows.length,
         ...(extras?.recentOutputs ? { recentOutputs: extras.recentOutputs } : {}),
         ...(this.recentMilestones.length > 0
           ? { recentMilestones: this.recentMilestones.slice(-5) }
           : {}),
-        snapshot: formatLiveExecutionSnapshot(snap),
+        snapshot: formatLiveExecutionSnapshot(liveOnlySnap),
       };
     }
 
@@ -1485,12 +1518,21 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         instruction,
         mode,
       });
+      let openWindowsCount = 0;
+      try {
+        const extras = await this.options.workerBridge.getStageExtras?.(outcome.sessionId);
+        openWindowsCount = extras?.openWindows?.length ?? 0;
+      } catch {
+        openWindowsCount = 0;
+      }
       return {
         ok: true,
         accepted: outcome.accepted,
         sessionId: outcome.sessionId,
         action: outcome.action,
         status: outcome.status,
+        openWindowsCount,
+        note: 'Background worker turn just started asynchronously. Tell the user you are launching it now; do NOT claim the app/page is already open or playing until openWindows or live video shows it.',
       };
     }
 
@@ -1532,11 +1574,15 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.reconnectAttempts += 1;
     try {
       const latestSnap = await Promise.resolve(this.snapshotGetter()).catch(() => null);
+      const latestExtras = await Promise.resolve(
+        this.options.workerBridge?.getStageExtras?.(this.attachedOptions.sessionId),
+      ).catch(() => null);
       await this.connectCandidate(
         this.activeMode,
         this.activeModel,
         this.activeCreds,
         latestSnap,
+        latestExtras ?? null,
       );
       this.reconnectAttempts = 0;
     } catch (err) {

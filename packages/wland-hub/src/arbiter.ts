@@ -45,6 +45,51 @@ const IDLE_YIELDED_ALLOWED_TOOLS: ReadonlySet<McpToolName> = new Set([
   'hi0_screenshot',
 ]);
 
+/**
+ * Returns `true` ONLY when an explicit human takeover or session pause is locked
+ * (`AWAITING_HUMAN`, `PAUSED`, or `HUMAN_TAKEOVER` with `locked === true`).
+ *
+ * Unlocked casual cursor movement (`state === 'HUMAN_TAKEOVER' && locked === false`)
+ * returns `false` so first-party Live Duplex Voice `1 FPS` desktop vision and `openWindows`
+ * continue working while the human uses the Mic button, while strictly preserving the
+ * Human-Takeover Privacy Fence (`runtime-v1.md` §1.2) whenever takeover or pause is locked.
+ */
+export function isExplicitPrivacyTakeoverActive(
+  arbiterOrSnapshot:
+    | {
+        getSnapshot?: () => Pick<ArbiterSnapshot, 'state' | 'locked'>;
+        guardMcpTool?: (tool: McpToolName) => unknown;
+      }
+    | Pick<ArbiterSnapshot, 'state' | 'locked'>
+    | null
+    | undefined,
+): boolean {
+  if (!arbiterOrSnapshot) return false;
+  if ('state' in arbiterOrSnapshot && typeof arbiterOrSnapshot.state === 'string') {
+    return (
+      arbiterOrSnapshot.state === 'AWAITING_HUMAN' ||
+      arbiterOrSnapshot.state === 'PAUSED' ||
+      (arbiterOrSnapshot.state === 'HUMAN_TAKEOVER' && arbiterOrSnapshot.locked === true)
+    );
+  }
+  const arb = arbiterOrSnapshot as {
+    getSnapshot?: () => Pick<ArbiterSnapshot, 'state' | 'locked'>;
+    guardMcpTool?: (tool: McpToolName) => unknown;
+  };
+  if (typeof arb.getSnapshot === 'function') {
+    const snap = arb.getSnapshot();
+    return (
+      snap.state === 'AWAITING_HUMAN' ||
+      snap.state === 'PAUSED' ||
+      (snap.state === 'HUMAN_TAKEOVER' && snap.locked === true)
+    );
+  }
+  if (typeof arb.guardMcpTool === 'function') {
+    return Boolean(arb.guardMcpTool('ui_screenshot'));
+  }
+  return false;
+}
+
 export function describeControlContext(snap: ArbiterSnapshot): ToolControlContext {
   if (snap.state === 'AGENT_CONTROL') {
     return {

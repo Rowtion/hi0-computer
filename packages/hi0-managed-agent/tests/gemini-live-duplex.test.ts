@@ -304,9 +304,17 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
 
     const snapshot: ManagedLiveExecutionSnapshot = {
       sessionId: 'msess_voice_01',
-      sessionTitle: 'Voice Duplex Session',
+      sessionTitle: '打把 2048试试',
       isRunning: false,
-      recentMessages: [],
+      recentMessages: [
+        {
+          id: 'm_stale_1',
+          sessionId: 'msess_voice_01',
+          role: 'assistant',
+          text: '已经打开 2048 网页了...现在开始自动打这一局 2048！',
+          createdAt: Date.now() - 86_400_000,
+        },
+      ],
       activeTurn: null,
     };
 
@@ -321,12 +329,33 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(transport.currentInteractionId, 'v1_live_test_001');
     assert.equal(events[0]?.type, 'audio.ready');
 
-    // Verify wire URL and `interaction.create` structure
+    // Verify wire URL and `interaction.create` structure + anti-hallucination system_instruction invariants
     const createWire = receivedWireMessages[0]!;
     assert.match(createWire.url, /^\/v1beta\/interactions\/live\?key=/);
     assert.equal(createWire.msg.event_type, 'interaction.create');
     assert.equal(createWire.msg.model, 'gemini-live-duplex-1');
     assert.equal(createWire.msg.store, false);
+    const sysInst = String(createWire.msg.system_instruction ?? '');
+    assert.ok(
+      sysInst.includes('CRITICAL LANGUAGE RULE:'),
+      'system_instruction must enforce exact spoken language match',
+    );
+    assert.ok(
+      sysInst.includes('CRITICAL GROUND-TRUTH RULE:'),
+      'system_instruction must enforce ground-truth anti-hallucination & dispatch_or_steer_worker',
+    );
+    assert.ok(sysInst.includes('worker_running: false'));
+    assert.ok(sysInst.includes('open_windows_count: 1'));
+    assert.equal(
+      sysInst.includes('<recent_conversation>'),
+      false,
+      'system_instruction must NEVER inject stale <recent_conversation>',
+    );
+    assert.equal(
+      sysInst.includes('2048'),
+      false,
+      'system_instruction must NEVER inject stale session title or prior 2048 messages',
+    );
     const wireTools = createWire.msg.tools as Array<{ type: string; name: string }>;
     assert.ok(Array.isArray(wireTools));
     assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'get_live_stage_status'));
@@ -478,6 +507,11 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(parsedFnResult.accepted, true);
     assert.equal(parsedFnResult.action, 'dispatched');
     assert.equal(parsedFnResult.status, 'running');
+    assert.equal(parsedFnResult.openWindowsCount, 1);
+    assert.equal(
+      parsedFnResult.note,
+      'Background worker turn just started asynchronously. Tell the user you are launching it now; do NOT claim the app/page is already open or playing until openWindows or live video shows it.',
+    );
 
     // Push worker milestone & query `get_live_stage_status`
     transport.pushWorkerMilestone({
@@ -508,11 +542,19 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     const parsedStatusResult = JSON.parse(String(statusResultMsg.result)) as {
       workerRunning: boolean;
       openWindows: Array<{ title: string }>;
+      openWindowsCount: number;
       recentMilestones: Array<{ summary: string }>;
+      snapshot: string;
     };
     assert.equal(parsedStatusResult.workerRunning, true);
+    assert.equal(parsedStatusResult.openWindowsCount, 1);
     assert.equal(parsedStatusResult.openWindows[0]?.title, 'Hi0 Stage Dashboard');
     assert.equal(parsedStatusResult.recentMilestones[0]?.summary, 'Saved /workspace/revenue.png');
+    assert.equal(
+      parsedStatusResult.snapshot.includes('2048'),
+      false,
+      'get_live_stage_status snapshot must not leak stale prior conversation text',
+    );
 
     // 5. Verify `stop_active_worker` tool call
     activePeer.sendJson({
