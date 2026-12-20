@@ -894,4 +894,110 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       assert.equal(transport.connected, false);
     },
   );
+
+  it('keeps system prompts and tool schemas concise with zero single-scenario website/game anchors and supports multi-URL open_url_or_app', async () => {
+    const { composeManagedAgentInstructions } = await import('../src/prompts.js');
+    const managedPrompt = composeManagedAgentInstructions({
+      workspaceRoot: '/workspace',
+      hasComputerRuntime: true,
+    });
+
+    // Capture the live wire setup payload sent to Gemini Interactions Live
+    let createdMsg: Record<string, unknown> | null = null;
+    const capturedOpenInputs: Array<Record<string, unknown>> = [];
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          createdMsg = msg;
+          peer.sendJson({ interaction_id: 'v1_prompt_audit', event_type: 'interaction.created' });
+          peer.sendJson({
+            event_type: 'function_call',
+            call_id: 'fc_multi_1',
+            name: 'open_url_or_app',
+            arguments: {
+              urls: ['https://example.com/ai-report', 'https://example.org/model-hub'],
+              replaceActive: false,
+            },
+          });
+          peer.sendJson({
+            event_type: 'function_call',
+            call_id: 'fc_search_2',
+            name: 'open_url_or_app',
+            arguments: {
+              query: 'Wayland color management HDR protocol',
+              queries: ['Wayland color management HDR protocol', 'Niri scrollable tiling release'],
+            },
+          });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const transport = new GeminiLiveDuplexTransport({
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyPromptAuditKey_001',
+        baseUrl: mockServer.baseUrl,
+      }),
+      workerBridge: {
+        openUrlOrApp: async (input) => {
+          capturedOpenInputs.push(input as unknown as Record<string, unknown>);
+          return { ok: true, mode: 'multi_source_parallel', tabCount: 2 };
+        },
+        dispatchOrSteer: async ({ sessionId }) => ({
+          accepted: true,
+          sessionId,
+          action: 'dispatched',
+          status: 'running',
+        }),
+        stopWorker: async (sessionId) => ({ stopped: true, sessionId }),
+      },
+    });
+    cleanups.push(() => transport.detach());
+
+    await transport.attach({ sessionId: 'msess_audit' }, () => ({
+      sessionId: 'msess_audit',
+      isRunning: false,
+      recentMessages: [],
+    }));
+
+    const deadline = Date.now() + 1_500;
+    while (capturedOpenInputs.length < 2 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    assert.ok(createdMsg, 'interaction.create payload must be sent');
+    const wireText = `${JSON.stringify(createdMsg)}\n${managedPrompt}`;
+    const forbiddenAnchors = [
+      /news\.ycombinator\.com/i,
+      /hacker\s*news/i,
+      /play2048/i,
+      /\b2048\b/,
+      /点新游戏/,
+      /这边滑不动/,
+      /Start New Game,\s*Cancel/i,
+      /tile-sliding puzzle/i,
+    ];
+    for (const anchor of forbiddenAnchors) {
+      assert.doesNotMatch(
+        wireText,
+        anchor,
+        `System instructions and tool schemas must contain zero single-scenario anchor ${anchor}`,
+      );
+    }
+    assert.match(managedPrompt, /open_sources/);
+    assert.match(managedPrompt, /queries=/);
+    assert.equal(capturedOpenInputs.length, 2);
+    assert.deepEqual(capturedOpenInputs[0]?.urls, [
+      'https://example.com/ai-report',
+      'https://example.org/model-hub',
+    ]);
+    assert.equal(capturedOpenInputs[0]?.replaceActive, false);
+    assert.equal(capturedOpenInputs[1]?.query, 'Wayland color management HDR protocol');
+    assert.deepEqual(capturedOpenInputs[1]?.queries, [
+      'Wayland color management HDR protocol',
+      'Niri scrollable tiling release',
+    ]);
+
+    await transport.detach();
+  });
 });

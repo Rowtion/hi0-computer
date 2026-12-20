@@ -338,5 +338,19 @@
   "managed.voice.modelLive1": "Live 1",
   "managed.voice.switchModelAria": "切换实时语音模型（Duplex 1 / Live 1）",
   "managed.voice.modelDuplexHint": "gemini-live-duplex-1 · 点击切换为 gemini-live-1（多语种中文增强）",
-  "managed.voice.modelLiveHint": "gemini-live-1（多语种中文增强）· 点击切换为 gemini-live-duplex-1"
+  "managed.voice.modelLiveHint": "gemini-live-1（多语种中文增强）· 点击切换为 gemini-live-duplex-1",
+  "browser.layout.aria": "多页面排布视图",
+  "browser.layout.strip": "并排长卷",
+  "browser.layout.stripHint": "Niri 横向平铺并排长卷",
+  "browser.layout.overview": "总览平铺",
+  "browser.layout.overviewHint": "一屏平铺总览所有已打开页面",
+  "browser.layout.single": "单页聚焦",
+  "browser.layout.singleHint": "单页全宽聚焦当前标签",
+  "browser.layout.liveBadge": "当前交互",
+  "browser.layout.activateHint": "点击切换并交互：{{title}}",
+  "browser.layout.loadingPreview": "正在加载页面画面…",
+  "managed.sidebar.openBoardShort": "产出白板",
+  "managed.sidebar.viewAllCount": "全部 ({{count}})",
+  "managed.sidebar.backToOverview": "返回",
+  "managed.sidebar.settingsAction": "设置"
 }

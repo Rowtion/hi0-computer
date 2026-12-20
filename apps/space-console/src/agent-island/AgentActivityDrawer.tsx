@@ -62,6 +62,8 @@ import './dynamic-island-morph.css';
 
 export interface AgentActivityDrawerProps {
   embedMode?: boolean;
+  /** When true, keeps the top area clean during normal idle & built-in Agent runs; surfaces only on Needs You / Blocked / Paused / Locked / Toast / Open. */
+  ambientHidden?: boolean;
   handoffActive?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -121,6 +123,32 @@ export interface AgentActivityDrawerProps {
 }
 
 const DRAWER_FILE_PREVIEW_LIMIT = 12;
+
+export interface AmbientDynamicIslandVisibilityInput {
+  ambientHidden?: boolean;
+  open: boolean;
+  needsYouCount: number;
+  hasBlockedDomain: boolean;
+  isBlocked: boolean;
+  isPaused: boolean;
+  isLockedMode: boolean;
+  toastCount: number;
+}
+
+export function shouldShowAmbientDynamicIsland(
+  opts: AmbientDynamicIslandVisibilityInput,
+): boolean {
+  if (!opts.ambientHidden) return true;
+  return (
+    opts.open ||
+    opts.needsYouCount > 0 ||
+    opts.hasBlockedDomain ||
+    opts.isBlocked ||
+    opts.isPaused ||
+    opts.isLockedMode ||
+    opts.toastCount > 0
+  );
+}
 
 export async function allowBlockedEgressDomainViaApi(
   domain: string,
@@ -197,6 +225,7 @@ function AgentPillIcon({
 
 export function AgentActivityDrawer({
   embedMode = false,
+  ambientHidden = false,
   handoffActive = false,
   open,
   onOpenChange,
@@ -729,6 +758,21 @@ export function AgentActivityDrawer({
 
   const stopActionHandler =
     managedRunning && onStopManaged ? onStopManaged : onPauseAgent;
+
+  const shouldRenderIsland = shouldShowAmbientDynamicIsland({
+    ambientHidden,
+    open,
+    needsYouCount,
+    hasBlockedDomain: Boolean(activeBlockedDomain),
+    isBlocked,
+    isPaused,
+    isLockedMode,
+    toastCount: toasts.length,
+  });
+
+  if (!shouldRenderIsland) {
+    return null;
+  }
 
   return (
     <div

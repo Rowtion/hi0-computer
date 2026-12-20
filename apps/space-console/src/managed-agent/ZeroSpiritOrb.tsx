@@ -11,6 +11,7 @@ export type ZeroOrbState =
   | 'idle'
   | 'sleep'
   | 'composing'
+  | 'speaking'
   | 'thinking'
   | 'scanning'
   | 'acting'
@@ -27,6 +28,7 @@ export interface ResolveZeroOrbStateInput {
   transientError?: boolean;
   needsYou?: boolean;
   isComposing?: boolean;
+  isSpeaking?: boolean;
   liveVoiceActive?: boolean;
   activeToolName?: string | null;
   activeToolInputPreview?: string | null;
@@ -79,7 +81,13 @@ export function resolveZeroOrbState(input: ResolveZeroOrbStateInput): ZeroOrbSta
       }
       return 'acting';
     }
+    if (input.isSpeaking) {
+      return 'speaking';
+    }
     return 'thinking';
+  }
+  if (input.isSpeaking) {
+    return 'speaking';
   }
   if (input.isComposing || input.liveVoiceActive) {
     return 'composing';
@@ -155,6 +163,7 @@ const FRAG_SCENE = [
   'uniform float uAct;',
   'uniform float uNeedsYou;',
   'uniform float uCompose;',
+  'uniform float uSpeak;',
   'uniform float uSleep;',
   'uniform float uVoice;',
   'uniform vec3 uBands;',
@@ -200,14 +209,14 @@ const FRAG_SCENE = [
   '  float nb2 = (nyCycle - 0.29) / 0.065;',
   '  float nyBeat = (exp(-nb1 * nb1) + 0.65 * exp(-nb2 * nb2)) * uNeedsYou;',
   '',
-  '  float specialBeat = 1.0 + nyBeat * 0.016 + uVoice * 0.024;',
+  '  float specialBeat = 1.0 + nyBeat * 0.016 + uVoice * 0.024 + uSpeak * 0.018 * sin(t * 6.4);',
   '  float pulse = (1.0 + sin(t * (1.05 + energy * 0.80)) * (0.009 + 0.006 * energy)) * specialBeat;',
   '',
   '  vec2 bodyPivot = vec2(sin(uRot.x) * 0.044, -sin(uRot.y) * 0.034) * pulse;',
   '  vec2 qCenter = pr - bodyPivot;',
   '',
   '  float lowerMask = smoothstep(0.14, -0.56, qCenter.y);',
-  '  float turbSpeed = 1.0 + 0.60 * uPrism + 0.55 * uAct + 0.85 * uError + 0.60 * uVoice - 0.55 * uSleep;',
+  '  float turbSpeed = 1.0 + 0.60 * uPrism + 0.55 * uAct + 0.70 * uSpeak + 0.85 * uError + 0.60 * uVoice - 0.55 * uSleep;',
   '  float mistScale = (0.26 + 0.95 * uMist + 0.30 * uVoice) * (1.0 - 0.30 * uSleep);',
   '',
   '  float breathX = (fbm(qCenter * 2.1 + vec2(t * 0.28 * turbSpeed, -t * 0.23 * turbSpeed)) - 0.5) * 0.042 * lowerMask * mistScale;',
@@ -278,7 +287,7 @@ const FRAG_SCENE = [
   '    frontRingBand = ringGlow * smoothstep(0.05, -0.07, qRing.y);',
   '  }',
   '',
-  '  float idleSuppression = (1.0 - 0.82 * uSleep) * (1.0 - uNeedsYou * 0.92) * (1.0 - uError * 0.92) * (1.0 - uCompose * 0.72) * (1.0 - uAct * 0.65);',
+  '  float idleSuppression = (1.0 - 0.82 * uSleep) * (1.0 - uNeedsYou * 0.92) * (1.0 - uError * 0.92) * (1.0 - uCompose * 0.72) * (1.0 - uSpeak * 0.78) * (1.0 - uAct * 0.65);',
   '  float lowerEnv = smoothstep(0.12, -0.44, qCenter.y);',
   '  vec2 dispAxis = rotCCW(vec2(-0.72, 0.48), sin(t * 0.34) * 0.45);',
   '  float dIdleCool = abs(sdfBody + dot(dispAxis, vec2(0.022, -0.018)) + (warp1 - 0.5) * 0.028) / 0.058;',
@@ -311,9 +320,10 @@ const FRAG_SCENE = [
   '  float rLow = rGlow / spLow;',
   '  float rMid = rGlow / spMid;',
   '  float rHigh = rGlow / spHigh;',
-  '  float aLow  = exp(-rLow  * rLow)  * angLow  * (0.20 + 0.82 * uBands.x * uVoice) * uCompose;',
-  '  float aMid  = exp(-rMid  * rMid)  * angMid  * (0.24 + 0.90 * uBands.y * uVoice) * uCompose;',
-  '  float aHigh = exp(-rHigh * rHigh) * angHigh * (0.20 + 0.82 * uBands.z * uVoice) * uCompose;',
+  '  float voiceEnv = max(uCompose, uSpeak);',
+  '  float aLow  = exp(-rLow  * rLow)  * angLow  * (0.20 + 0.82 * uBands.x * uVoice) * voiceEnv;',
+  '  float aMid  = exp(-rMid  * rMid)  * angMid  * (0.24 + 0.90 * uBands.y * uVoice) * voiceEnv;',
+  '  float aHigh = exp(-rHigh * rHigh) * angHigh * (0.20 + 0.82 * uBands.z * uVoice) * voiceEnv;',
   '  vec3 colLow  = mix(cViolet, cMagenta, 0.42);',
   '  vec3 colMid  = mix(cCyan, cMint, 0.45);',
   '  vec3 colHigh = mix(cBlue, cViolet, 0.55);',
@@ -353,9 +363,15 @@ const FRAG_SCENE = [
   '  vec3 errCol = mix(vec3(0.88, 0.14, 0.25), vec3(0.99, 0.38, 0.45), 0.5 + 0.5 * cos(angle + warp1));',
   '  float errA = haloField360 * (0.78 * errPulse) * uError;',
   '',
+  '  // 7) Speaking: Opalescent pearl-mint & sky-cyan vocal ripple aura',
+  '  float speakWave = 0.5 + 0.5 * sin(angle * 2.0 - t * 3.1 + warp1 * 1.1);',
+  '  vec3 speakCol = mix(cMint, vec3(0.38, 0.86, 1.0), speakWave);',
+  '  float speakA = haloField360 * (0.48 + 0.38 * uVoice + 0.14 * speakWave) * uSpeak;',
+  '',
   '  float rim360 = smoothstep(-0.055, 0.008, sdfBody) * (0.35 + 0.65 * fresnel);',
   '  float rimScale = mix(0.46, 0.22, isLight) * rim360;',
   '  bodyCol = mix(bodyCol, baseListenCol, clamp(baseListenA * rimScale, 0.0, 0.22));',
+  '  bodyCol = mix(bodyCol, speakCol, clamp(speakA * rimScale * 1.15, 0.0, 0.34));',
   '  bodyCol = mix(bodyCol, thinkCol, clamp(thinkA * rimScale, 0.0, 0.36));',
   '  bodyCol = mix(bodyCol, scanCol, clamp(scanA * rimScale, 0.0, 0.34));',
   '  bodyCol = mix(bodyCol, actCol, clamp(actA * rimScale, 0.0, 0.32));',
@@ -382,6 +398,7 @@ const FRAG_SCENE = [
   '    mix(cBlue, cCyan, 0.55) * (idleCoolA * 0.62) +',
   '    mix(cViolet, cMagenta, 0.45) * (idleWarmA * 0.62) +',
   '    baseListenCol * (baseListenA * 0.72) +',
+  '    speakCol * (speakA * 0.78) +',
   '    livingPremul +',
   '    thinkCol * (thinkA * 0.76) +',
   '    scanCol * (scanA * 0.76) +',
@@ -391,7 +408,7 @@ const FRAG_SCENE = [
   '',
   '  float haloAlpha = clamp(',
   '    idleCoolA * 0.55 + idleWarmA * 0.55 +',
-  '    baseListenA * 0.66 + livingAlpha +',
+  '    baseListenA * 0.66 + speakA * 0.72 + livingAlpha +',
   '    thinkA * 0.70 + scanA * 0.70 + actA * 0.68 +',
   '    amberA * 0.82 + errA * 0.82,',
   '    0.0,',
@@ -779,6 +796,7 @@ export function ZeroSpiritOrb({
       act: gl.getUniformLocation(sceneProg, 'uAct'),
       needsYou: gl.getUniformLocation(sceneProg, 'uNeedsYou'),
       compose: gl.getUniformLocation(sceneProg, 'uCompose'),
+      speak: gl.getUniformLocation(sceneProg, 'uSpeak'),
       sleep: gl.getUniformLocation(sceneProg, 'uSleep'),
       voice: gl.getUniformLocation(sceneProg, 'uVoice'),
       bands: gl.getUniformLocation(sceneProg, 'uBands'),
@@ -828,6 +846,7 @@ export function ZeroSpiritOrb({
     let actMix = 0;
     let needsYouMix = 0;
     let composeMix = 0;
+    let speakMix = 0;
     let sleepMix = 0;
     let voiceMix = 0;
     let bandLow = 0.16;
@@ -865,6 +884,7 @@ export function ZeroSpiritOrb({
       const isSleep = curState === 'sleep';
       const isError = curState === 'error';
       const isCompose = curState === 'composing';
+      const isSpeak = curState === 'speaking';
 
       if (interactive && curState === 'idle' && !reducedMotion && now >= nextPoseAt) {
         const dir = Math.random() < 0.5 ? -1 : 1;
@@ -945,6 +965,12 @@ export function ZeroSpiritOrb({
         wantYaw = tp.yaw;
         wantPitch = tp.pitch;
         wantRoll = tp.roll;
+      } else if (isSpeak) {
+        const cadence = reducedMotion ? 0 : Math.sin(tSec * 4.8) * (0.045 + voiceLevelRef.current * 0.085);
+        const sway = reducedMotion ? 0 : Math.sin(tSec * 2.1) * 0.075;
+        wantYaw = (pointerRef.current.active ? pointerRef.current.x * 0.30 : 0) + sway;
+        wantPitch = -0.04 + cadence;
+        wantRoll = sway * 0.45;
       } else if (isCompose) {
         wantYaw = pointerRef.current.active ? pointerRef.current.x * 0.32 : 0;
         wantPitch = pointerRef.current.active ? pointerRef.current.y * 0.16 : -0.06;
@@ -994,8 +1020,8 @@ export function ZeroSpiritOrb({
       const voiceActive = liveVoiceActiveRef.current;
       const rawVoiceLevel = voiceLevelRef.current;
       const targetVoice =
-        voiceActive || isCompose
-          ? Math.max(voiceActive ? 0.14 : 0.06, rawVoiceLevel)
+        voiceActive || isCompose || isSpeak
+          ? Math.max(isSpeak ? 0.34 : voiceActive ? 0.14 : 0.06, rawVoiceLevel)
           : rawVoiceLevel;
       const voiceRate = snapImmediate
         ? 1
@@ -1023,19 +1049,21 @@ export function ZeroSpiritOrb({
       const baseE =
         curState === 'scanning'
           ? 0.86
-          : curState === 'acting'
-            ? 0.68
-            : curState === 'thinking'
-              ? 0.74
-              : curState === 'needs_you' || isCompose
-                ? 0.56
-                : isError
-                  ? 0.66
-                  : isHovered
-                    ? 0.64
-                    : isSleep
-                      ? 0.10
-                      : 0.24;
+          : isSpeak
+            ? 0.78
+            : curState === 'acting'
+              ? 0.68
+              : curState === 'thinking'
+                ? 0.74
+                : curState === 'needs_you' || isCompose
+                  ? 0.56
+                  : isError
+                    ? 0.66
+                    : isHovered
+                      ? 0.64
+                      : isSleep
+                        ? 0.10
+                        : 0.24;
       const targetEnergy =
         voiceMix > 0.02 ? Math.max(baseE, 0.52 + voiceMix * 0.40) : baseE;
 
@@ -1077,6 +1105,7 @@ export function ZeroSpiritOrb({
       actMix += ((curState === 'acting' ? 1 : 0) - actMix) * lr;
       needsYouMix += ((curState === 'needs_you' ? 1 : 0) - needsYouMix) * lr;
       composeMix += ((isCompose ? 1 : 0) - composeMix) * lr;
+      speakMix += ((isSpeak ? 1 : 0) - speakMix) * lr;
       sleepMix += ((isSleep ? 1 : 0) - sleepMix) * lr;
       nebulaMix += (targetNebula - nebulaMix) * lr;
 
@@ -1111,6 +1140,7 @@ export function ZeroSpiritOrb({
       gl.uniform1f(sU.act, actMix);
       gl.uniform1f(sU.needsYou, needsYouMix);
       gl.uniform1f(sU.compose, composeMix);
+      gl.uniform1f(sU.speak, speakMix);
       gl.uniform1f(sU.sleep, sleepMix);
       gl.uniform1f(sU.voice, voiceMix);
       gl.uniform3f(sU.bands, bandLow, bandMid, bandHigh);
@@ -1191,13 +1221,15 @@ export function ZeroSpiritOrb({
         const boost =
           curState === 'needs_you'
             ? 1.10
-            : isCompose
-              ? 1.07 + voiceMix * 0.03
-              : curState === 'acting'
-                ? 1.04
-                : isHovered
-                  ? 1.05
-                  : 1.0;
+            : isSpeak
+              ? 1.06 + voiceMix * 0.11
+              : isCompose
+                ? 1.07 + voiceMix * 0.03
+                : curState === 'acting'
+                  ? 1.04
+                  : isHovered
+                    ? 1.05
+                    : 1.0;
         const baseR = 3.60 * boost;
         const rxMul = curState === 'scanning' ? 0.78 : 0.85;
         const ryMul = curState === 'scanning' ? 1.24 : 1.22;

@@ -2,6 +2,7 @@ import './managed-stage.css';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   ArrowUp,
+  ChevronDown,
   ChevronUp,
   ExternalLink,
   ImagePlus,
@@ -48,6 +49,23 @@ import { resolveZeroOrbState, ZeroSpiritOrb, type ZeroOrbState } from './ZeroSpi
 export type SpiritOrbStage = 'orb' | 'capsule' | 'panel';
 
 export type SpiritOrbEdge = 'left' | 'right' | 'top' | 'bottom';
+
+export type SpiritOrbAnchor =
+  | 'top-left'
+  | 'top-center'
+  | 'top-right'
+  | 'bottom-left'
+  | 'bottom-center'
+  | 'bottom-right';
+
+export const SPIRIT_ORB_MAGNETIC_ANCHORS: readonly SpiritOrbAnchor[] = [
+  'top-left',
+  'top-center',
+  'top-right',
+  'bottom-left',
+  'bottom-center',
+  'bottom-right',
+] as const;
 
 export interface SpiritOrbRailPosition {
   edge: SpiritOrbEdge;
@@ -101,59 +119,69 @@ function getViewportSize(): ViewportSize {
   };
 }
 
+export function anchorToRailPosition(anchor: SpiritOrbAnchor): SpiritOrbRailPosition {
+  switch (anchor) {
+    case 'top-left':
+      return { edge: 'left', ratio: 0 };
+    case 'top-center':
+      return { edge: 'top', ratio: 0.5 };
+    case 'top-right':
+      return { edge: 'right', ratio: 0 };
+    case 'bottom-left':
+      return { edge: 'bottom', ratio: 0 };
+    case 'bottom-center':
+      return { edge: 'bottom', ratio: 0.5 };
+    case 'bottom-right':
+      return { edge: 'bottom', ratio: 1 };
+  }
+}
+
 export function resolveSafeRailPoint(
   rail: SpiritOrbRailPosition,
   viewport: ViewportSize,
+  opts?: { topIslandVisible?: boolean },
 ): {
   x: number;
   y: number;
   safeRatio: number;
   panelSide: 'left' | 'right';
+  verticalZone: 'top' | 'bottom';
+  horizontalAlign: 'left' | 'center' | 'right';
+  anchor: SpiritOrbAnchor;
   tooltipPlacement: 'top' | 'bottom' | 'left' | 'right';
 } {
   const vw = Math.max(360, viewport.width);
   const vh = Math.max(320, viewport.height);
   const rawRatio = Number.isFinite(rail.ratio) ? clampNum(rail.ratio, 0, 1) : 0.5;
+  const topIslandVisible = opts?.topIslandVisible ?? true;
+
+  let x: number;
+  let y: number;
+  let safeRatio: number;
 
   if (rail.edge === 'left') {
-    const x = ORB_EDGE_MARGIN_PX + ORB_RADIUS_PX;
+    x = ORB_EDGE_MARGIN_PX + ORB_RADIUS_PX;
     const minY = ORB_TOP_CLEARANCE_PX + ORB_RADIUS_PX;
-    const maxY = Math.max(minY, vh - ORB_CORNER_INSET_PX - ORB_RADIUS_PX);
-    const y = clampNum(rawRatio * vh, minY, maxY);
-    return {
-      x,
-      y,
-      safeRatio: clampNum(y / vh, 0, 1),
-      panelSide: 'left',
-      tooltipPlacement: 'right',
-    };
-  }
-
-  if (rail.edge === 'right') {
-    const x = vw - ORB_EDGE_MARGIN_PX - ORB_RADIUS_PX;
+    const maxY = Math.max(minY, vh - ORB_EDGE_MARGIN_PX - ORB_RADIUS_PX);
+    y = clampNum(rawRatio * vh, minY, maxY);
+    safeRatio = clampNum(y / vh, 0, 1);
+  } else if (rail.edge === 'right') {
+    x = vw - ORB_EDGE_MARGIN_PX - ORB_RADIUS_PX;
     const minY = ORB_TOP_CLEARANCE_PX + ORB_RADIUS_PX;
-    const maxY = Math.max(minY, vh - ORB_CORNER_INSET_PX - ORB_RADIUS_PX);
-    const y = clampNum(rawRatio * vh, minY, maxY);
-    return {
-      x,
-      y,
-      safeRatio: clampNum(y / vh, 0, 1),
-      panelSide: 'right',
-      tooltipPlacement: 'left',
-    };
-  }
-
-  if (rail.edge === 'top') {
-    const y = ORB_TOP_CLEARANCE_PX + ORB_RADIUS_PX;
+    const maxY = Math.max(minY, vh - ORB_EDGE_MARGIN_PX - ORB_RADIUS_PX);
+    y = clampNum(rawRatio * vh, minY, maxY);
+    safeRatio = clampNum(y / vh, 0, 1);
+  } else if (rail.edge === 'top') {
+    y = ORB_TOP_CLEARANCE_PX + ORB_RADIUS_PX;
     const minX = Math.max(ORB_CORNER_INSET_PX, ORB_TOP_LEFT_TRIGGER_INSET_PX) + ORB_RADIUS_PX;
     const maxX = Math.max(
       minX,
       vw - Math.max(ORB_CORNER_INSET_PX, ORB_TOP_RIGHT_CONTROLS_INSET_PX) - ORB_RADIUS_PX,
     );
-    let x = clampNum(rawRatio * vw, minX, maxX);
+    x = clampNum(rawRatio * vw, minX, maxX);
     const centerX = vw / 2;
 
-    if (Math.abs(x - centerX) < ORB_TOP_ISLAND_EXCLUSION_HALF_PX) {
+    if (topIslandVisible && Math.abs(x - centerX) < ORB_TOP_ISLAND_EXCLUSION_HALF_PX) {
       const leftCandidate = centerX - ORB_TOP_ISLAND_EXCLUSION_HALF_PX;
       const rightCandidate = centerX + ORB_TOP_ISLAND_EXCLUSION_HALF_PX;
       const leftValid = leftCandidate >= minX;
@@ -167,28 +195,94 @@ export function resolveSafeRailPoint(
         x = rightCandidate;
       }
     }
-
-    return {
-      x,
-      y,
-      safeRatio: clampNum(x / vw, 0, 1),
-      panelSide: x < vw / 2 ? 'left' : 'right',
-      tooltipPlacement: 'bottom',
-    };
+    safeRatio = clampNum(x / vw, 0, 1);
+  } else {
+    y = vh - ORB_EDGE_MARGIN_PX - ORB_RADIUS_PX;
+    const minX = ORB_EDGE_MARGIN_PX + ORB_RADIUS_PX;
+    const maxX = Math.max(minX, vw - ORB_EDGE_MARGIN_PX - ORB_RADIUS_PX);
+    x = clampNum(rawRatio * vw, minX, maxX);
+    safeRatio = clampNum(x / vw, 0, 1);
   }
 
-  // Default: 'bottom' rail
-  const y = vh - ORB_EDGE_MARGIN_PX - ORB_RADIUS_PX;
-  const minX = ORB_CORNER_INSET_PX + ORB_RADIUS_PX;
-  const maxX = Math.max(minX, vw - ORB_CORNER_INSET_PX - ORB_RADIUS_PX);
-  const x = clampNum(rawRatio * vw, minX, maxX);
+  const verticalZone: 'top' | 'bottom' = y < vh * 0.5 ? 'top' : 'bottom';
+  const horizontalAlign: 'left' | 'center' | 'right' =
+    x < vw * 0.34 ? 'left' : x > vw * 0.66 ? 'right' : 'center';
+  const panelSide: 'left' | 'right' = horizontalAlign === 'left' ? 'left' : 'right';
+  const anchor: SpiritOrbAnchor =
+    verticalZone === 'top'
+      ? horizontalAlign === 'left'
+        ? 'top-left'
+        : horizontalAlign === 'right'
+          ? 'top-right'
+          : 'top-center'
+      : horizontalAlign === 'left'
+        ? 'bottom-left'
+        : horizontalAlign === 'right'
+          ? 'bottom-right'
+          : 'bottom-center';
+
+  const tooltipPlacement: 'top' | 'bottom' | 'left' | 'right' =
+    verticalZone === 'top'
+      ? horizontalAlign === 'left'
+        ? 'right'
+        : horizontalAlign === 'right'
+          ? 'left'
+          : 'bottom'
+      : 'top';
+
   return {
     x,
     y,
-    safeRatio: clampNum(x / vw, 0, 1),
-    panelSide: x < vw * 0.42 ? 'left' : 'right',
-    tooltipPlacement: 'top',
+    safeRatio,
+    panelSide,
+    verticalZone,
+    horizontalAlign,
+    anchor,
+    tooltipPlacement,
   };
+}
+
+export interface MagneticAnchorTarget {
+  anchor: SpiritOrbAnchor;
+  rail: SpiritOrbRailPosition;
+  x: number;
+  y: number;
+}
+
+export function resolveMagneticAnchorPoints(
+  viewport: ViewportSize,
+  opts?: { topIslandVisible?: boolean },
+): MagneticAnchorTarget[] {
+  const topIslandVisible = opts?.topIslandVisible ?? false;
+  return SPIRIT_ORB_MAGNETIC_ANCHORS.map((anchor) => {
+    const rail = anchorToRailPosition(anchor);
+    const pt = resolveSafeRailPoint(rail, viewport, { topIslandVisible });
+    return {
+      anchor,
+      rail: { edge: rail.edge, ratio: Number(pt.safeRatio.toFixed(4)) },
+      x: pt.x,
+      y: pt.y,
+    };
+  });
+}
+
+export function snapPointToMagneticAnchor(
+  clientX: number,
+  clientY: number,
+  viewport: ViewportSize,
+  opts?: { topIslandVisible?: boolean },
+): MagneticAnchorTarget {
+  const targets = resolveMagneticAnchorPoints(viewport, opts);
+  let best = targets.find((t) => t.anchor === 'bottom-center') ?? targets[0]!;
+  let bestDist = Infinity;
+  for (const target of targets) {
+    const dist = Math.hypot(clientX - target.x, clientY - target.y);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = target;
+    }
+  }
+  return best;
 }
 
 export function snapPointToSafeEdgeRail(
@@ -234,12 +328,19 @@ export function inferRunningInputMode(text: string): 'ask' | 'steer' {
   ) {
     return 'ask';
   }
-  return 'ask';
+  return 'steer';
 }
 
 function readPersistedRail(): SpiritOrbRailPosition {
   try {
     if (typeof localStorage === 'undefined') return { ...DEFAULT_ORB_RAIL };
+    const storedAnchor = localStorage.getItem(LEGACY_ANCHOR_STORAGE_KEY);
+    if (
+      storedAnchor &&
+      (SPIRIT_ORB_MAGNETIC_ANCHORS as readonly string[]).includes(storedAnchor)
+    ) {
+      return anchorToRailPosition(storedAnchor as SpiritOrbAnchor);
+    }
     const raw = localStorage.getItem(RAIL_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<SpiritOrbRailPosition> | null;
@@ -252,27 +353,28 @@ function readPersistedRail(): SpiritOrbRailPosition {
         typeof parsed.ratio === 'number' &&
         Number.isFinite(parsed.ratio)
       ) {
-        return {
-          edge: parsed.edge,
-          ratio: clampNum(parsed.ratio, 0, 1),
-        };
+        const vp = getViewportSize();
+        const pt = resolveSafeRailPoint(
+          { edge: parsed.edge, ratio: clampNum(parsed.ratio, 0, 1) },
+          vp,
+          { topIslandVisible: false },
+        );
+        return snapPointToMagneticAnchor(pt.x, pt.y, vp, { topIslandVisible: false }).rail;
       }
     }
-    const legacy = localStorage.getItem(LEGACY_ANCHOR_STORAGE_KEY);
-    if (legacy === 'bottom-left') return { edge: 'bottom', ratio: 0.08 };
-    if (legacy === 'bottom-right') return { edge: 'bottom', ratio: 0.92 };
-    if (legacy === 'top-left') return { edge: 'left', ratio: 0.14 };
-    if (legacy === 'top-right') return { edge: 'right', ratio: 0.14 };
   } catch {
     // Ignore storage errors
   }
   return { ...DEFAULT_ORB_RAIL };
 }
 
-function writePersistedRail(rail: SpiritOrbRailPosition): void {
+function writePersistedRail(rail: SpiritOrbRailPosition, anchor?: SpiritOrbAnchor): void {
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(RAIL_STORAGE_KEY, JSON.stringify(rail));
+      if (anchor) {
+        localStorage.setItem(LEGACY_ANCHOR_STORAGE_KEY, anchor);
+      }
     }
   } catch {
     // Ignore storage errors
@@ -282,6 +384,8 @@ function writePersistedRail(rail: SpiritOrbRailPosition): void {
 export interface SpiritOrbDockProps {
   visible: boolean;
   configured: boolean;
+  /** Whether a top banner (Needs You / Handoff / External MCP Dynamic Island) is currently occupying top-center. */
+  topBannerVisible?: boolean;
   orbStyle?: AgentOrbStyle | null;
   session: ManagedSessionDetail | ManagedSessionSummary | null;
   streaming: ManagedStreamingTurnState | null;
@@ -327,6 +431,7 @@ export interface SpiritOrbDockProps {
 export function SpiritOrbDock({
   visible,
   configured,
+  topBannerVisible = false,
   orbStyle,
   session,
   streaming,
@@ -528,6 +633,29 @@ export function SpiritOrbDock({
   const [transientStepError, setTransientStepError] = useState(false);
   const seenErroredToolIdsRef = useRef<Set<string>>(new Set());
   const transientErrTimerRef = useRef<number | null>(null);
+  const hoverLeaveTimerRef = useRef<number | null>(null);
+
+  const scheduleHoverOpen = useCallback(() => {
+    if (hoverLeaveTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(hoverLeaveTimerRef.current);
+      hoverLeaveTimerRef.current = null;
+    }
+    setOrbHovered(true);
+  }, []);
+
+  const scheduleHoverClose = useCallback(() => {
+    if (hoverLeaveTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(hoverLeaveTimerRef.current);
+    }
+    if (typeof window === 'undefined') {
+      setOrbHovered(false);
+      return;
+    }
+    hoverLeaveTimerRef.current = window.setTimeout(() => {
+      hoverLeaveTimerRef.current = null;
+      setOrbHovered(false);
+    }, 150);
+  }, []);
 
   useEffect(() => {
     const seen = seenErroredToolIdsRef.current;
@@ -551,8 +679,13 @@ export function SpiritOrbDock({
 
   useEffect(
     () => () => {
-      if (transientErrTimerRef.current !== null && typeof window !== 'undefined') {
-        window.clearTimeout(transientErrTimerRef.current);
+      if (typeof window !== 'undefined') {
+        if (transientErrTimerRef.current !== null) {
+          window.clearTimeout(transientErrTimerRef.current);
+        }
+        if (hoverLeaveTimerRef.current !== null) {
+          window.clearTimeout(hoverLeaveTimerRef.current);
+        }
       }
     },
     [],
@@ -594,6 +727,9 @@ export function SpiritOrbDock({
     Boolean(liveReflexTool && liveReflexTool.status === 'error') ||
     Boolean(!effectiveLiveVoiceActive && visibleVoiceError);
 
+  const isLiveVoiceSpeaking =
+    effectiveLiveVoiceActive && effectiveLiveVoiceStatus === 'speaking';
+
   const orbVisualState: ZeroOrbState = useMemo(
     () =>
       resolveZeroOrbState({
@@ -603,6 +739,7 @@ export function SpiritOrbDock({
         transientError: effectiveTransientError,
         needsYou: needsYouActive,
         isComposing,
+        isSpeaking: isLiveVoiceSpeaking,
         liveVoiceActive: effectiveLiveVoiceActive,
         activeToolName:
           runningTool?.toolName ??
@@ -619,6 +756,7 @@ export function SpiritOrbDock({
       heartbeat?.detail,
       heartbeat?.phase,
       isComposing,
+      isLiveVoiceSpeaking,
       isRunning,
       lastError,
       liveReflexRunning,
@@ -860,7 +998,10 @@ export function SpiritOrbDock({
     [submitWithMode],
   );
 
-  const safePoint = useMemo(() => resolveSafeRailPoint(rail, viewport), [rail, viewport]);
+  const safePoint = useMemo(
+    () => resolveSafeRailPoint(rail, viewport, { topIslandVisible: topBannerVisible }),
+    [rail, topBannerVisible, viewport],
+  );
 
   const handleOrbPointerDown = (ev: React.PointerEvent<HTMLButtonElement>) => {
     if (ev.button !== 0) return;
@@ -901,9 +1042,11 @@ export function SpiritOrbDock({
     const dropY = st.originCenterY + (ev.clientY - st.startY);
     const currentVp = getViewportSize();
     setViewport(currentVp);
-    const nextRail = snapPointToSafeEdgeRail(dropX, dropY, currentVp);
-    setRail(nextRail);
-    writePersistedRail(nextRail);
+    const snapped = snapPointToMagneticAnchor(dropX, dropY, currentVp, {
+      topIslandVisible: topBannerVisible,
+    });
+    setRail(snapped.rail);
+    writePersistedRail(snapped.rail, snapped.anchor);
     setDragOffset(null);
   };
 
@@ -931,27 +1074,40 @@ export function SpiritOrbDock({
             : t('managed.orb.hoverWakeHint');
 
   const capsuleWidth = Math.min(436, Math.max(280, viewport.width - 32));
-  const capsuleLeft = clampNum(
-    safePoint.x - capsuleWidth / 2,
-    16,
-    Math.max(16, viewport.width - capsuleWidth - 16),
-  );
+  const capsuleLeft =
+    safePoint.horizontalAlign === 'left'
+      ? ORB_EDGE_MARGIN_PX
+      : safePoint.horizontalAlign === 'right'
+        ? Math.max(16, viewport.width - capsuleWidth - ORB_EDGE_MARGIN_PX)
+        : clampNum(
+            safePoint.x - capsuleWidth / 2,
+            16,
+            Math.max(16, viewport.width - capsuleWidth - 16),
+          );
   const capsuleStyle: React.CSSProperties =
-    rail.edge === 'bottom'
+    safePoint.verticalZone === 'bottom'
       ? {
           left: `${Math.round(capsuleLeft)}px`,
           bottom: `${ORB_EDGE_MARGIN_PX}px`,
         }
       : {
           left: `${Math.round(capsuleLeft)}px`,
-          top: `${Math.round(
-            clampNum(
-              safePoint.y - 26,
-              ORB_TOP_CLEARANCE_PX,
-              Math.max(ORB_TOP_CLEARANCE_PX, viewport.height - 74),
-            ),
-          )}px`,
+          top: `${ORB_TOP_CLEARANCE_PX}px`,
         };
+
+  const magneticSnapTargets =
+    stage === 'orb' && dragOffset
+      ? resolveMagneticAnchorPoints(viewport, { topIslandVisible: topBannerVisible })
+      : null;
+  const activeSnapAnchor =
+    stage === 'orb' && dragOffset
+      ? snapPointToMagneticAnchor(
+          safePoint.x + dragOffset.x,
+          safePoint.y + dragOffset.y,
+          viewport,
+          { topIslandVisible: topBannerVisible },
+        ).anchor
+      : null;
 
   const dockPositionStyle: React.CSSProperties | undefined =
     stage === 'orb'
@@ -1050,6 +1206,8 @@ export function SpiritOrbDock({
         data-speaker={activeSingleCaption?.speaker ?? 'assistant'}
         data-dual-track={showDual ? 'true' : undefined}
         data-placement={variant === 'orb' ? safePoint.tooltipPlacement : undefined}
+        data-halign={variant === 'orb' ? safePoint.horizontalAlign : undefined}
+        data-vzone={variant === 'orb' ? safePoint.verticalZone : undefined}
         role="status"
         aria-live="polite"
       >
@@ -1132,16 +1290,36 @@ export function SpiritOrbDock({
   };
 
   return (
-    <div
-      ref={rootRef}
-      className="hi0-spirit-dock"
-      data-stage={stage}
-      data-edge={rail.edge}
-      data-panel-side={panelSide}
-      data-dragging={Boolean(dragOffset)}
-      data-live-voice={effectiveLiveVoiceActive ? 'true' : undefined}
-      style={dockPositionStyle}
-    >
+    <>
+      {magneticSnapTargets ? (
+        <div className="hi0-spirit-snap-guides" aria-hidden="true">
+          {magneticSnapTargets.map((target) => (
+            <span
+              key={target.anchor}
+              className="hi0-spirit-snap-target"
+              data-anchor={target.anchor}
+              data-nearest={String(target.anchor === activeSnapAnchor)}
+              style={{
+                left: `${Math.round(target.x - ORB_RADIUS_PX)}px`,
+                top: `${Math.round(target.y - ORB_RADIUS_PX)}px`,
+              }}
+            />
+          ))}
+        </div>
+      ) : null}
+      <div
+        ref={rootRef}
+        className="hi0-spirit-dock"
+        data-stage={stage}
+        data-edge={rail.edge}
+        data-anchor={safePoint.anchor}
+        data-vzone={safePoint.verticalZone}
+        data-halign={safePoint.horizontalAlign}
+        data-panel-side={panelSide}
+        data-dragging={Boolean(dragOffset)}
+        data-live-voice={effectiveLiveVoiceActive ? 'true' : undefined}
+        style={dockPositionStyle}
+      >
       <input
         ref={fileInputRef}
         type="file"
@@ -1168,7 +1346,12 @@ export function SpiritOrbDock({
         <div
           className="hi0-spirit-dock__hover-tip"
           data-placement={safePoint.tooltipPlacement}
+          data-halign={safePoint.horizontalAlign}
+          data-vzone={safePoint.verticalZone}
+          data-interactive={isRunning ? 'true' : undefined}
           role="tooltip"
+          onPointerEnter={scheduleHoverOpen}
+          onPointerLeave={scheduleHoverClose}
         >
           <span
             className="hi0-spirit-dock__hover-dot"
@@ -1176,6 +1359,20 @@ export function SpiritOrbDock({
             aria-hidden="true"
           />
           <span className="hi0-spirit-dock__hover-text">{hoverStatusSummary}</span>
+          {isRunning ? (
+            <button
+              type="button"
+              className="hi0-spirit-dock__hover-stop"
+              onClick={(ev) => {
+                ev.stopPropagation();
+                void onCancel();
+              }}
+              aria-label={t('managed.stage.stop')}
+              title={t('managed.stage.stop')}
+            >
+              <Square size={9.5} fill="currentColor" aria-hidden="true" />
+            </button>
+          ) : null}
         </div>
       ) : null}
 
@@ -1248,10 +1445,10 @@ export function SpiritOrbDock({
               animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
               exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.88 }}
               transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
-              onPointerEnter={() => setOrbHovered(true)}
-              onPointerLeave={() => setOrbHovered(false)}
-              onFocus={() => setOrbHovered(true)}
-              onBlur={() => setOrbHovered(false)}
+              onPointerEnter={scheduleHoverOpen}
+              onPointerLeave={scheduleHoverClose}
+              onFocus={scheduleHoverOpen}
+              onBlur={scheduleHoverClose}
               onPointerDown={handleOrbPointerDown}
               onPointerMove={handleOrbPointerMove}
               onPointerUp={handleOrbPointerUp}
@@ -1402,6 +1599,18 @@ export function SpiritOrbDock({
                   )}
                 </button>
 
+                {configured && isRunning ? (
+                  <button
+                    type="button"
+                    className="hi0-spirit-capsule__stop-btn"
+                    onClick={() => void onCancel()}
+                    aria-label={t('managed.stage.stop')}
+                    title={t('managed.stage.stop')}
+                  >
+                    <Square size={10.5} fill="currentColor" aria-hidden="true" />
+                  </button>
+                ) : null}
+
                 {draft.trim().length > 0 || pendingImages.length > 0 ? (
                   <button
                     type="submit"
@@ -1425,7 +1634,11 @@ export function SpiritOrbDock({
                     aria-label={t('managed.orb.openPanel')}
                     title={t('managed.orb.openPanel')}
                   >
-                    <ChevronUp size={16} aria-hidden="true" />
+                    {safePoint.verticalZone === 'top' ? (
+                      <ChevronDown size={16} aria-hidden="true" />
+                    ) : (
+                      <ChevronUp size={16} aria-hidden="true" />
+                    )}
                   </button>
                 ) : null}
               </div>
@@ -1781,6 +1994,7 @@ export function SpiritOrbDock({
           )}
         </AnimatePresence>
       </motion.section>
-    </div>
+      </div>
+    </>
   );
 }

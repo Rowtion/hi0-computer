@@ -82,7 +82,15 @@ export type GeminiLiveDesktopInputActionKind = 'key' | 'click' | 'type';
 export interface GeminiLiveOpenUrlOrAppInput {
   sessionId: string;
   url?: string;
+  /** Optional batch of 2–4 complementary URLs to open and read concurrently in parallel Niri columns without screen-flashing. */
+  urls?: readonly string[];
+  /** Optional live web search query for open-ended/fresh topic discovery (opens search + top complementary organic sources in parallel Niri columns). */
+  query?: string;
+  /** Optional 2–3 complementary search queries to run concurrently in parallel Niri columns without screen-flashing. */
+  queries?: readonly string[];
   app?: string;
+  /** When true, navigates the active tab in-place instead of growing a new Niri column to the right. */
+  replaceActive?: boolean;
 }
 
 export interface GeminiLiveBrowserActionInput {
@@ -226,22 +234,23 @@ export interface GeminiLiveDuplexTransportOptions {
 const WS_OPEN_STATE = 1;
 
 export const LIVE_VOICE_SYSTEM_INSTRUCTION = [
-  'You are Hi0, the real-time full-duplex voice & visual co-working spirit living on the user’s Hi0 Computer desktop.',
-  'CONTINUOUS FULL-DUPLEX TIMELINE RULE: You listen, see, and speak with the user on one shared real-time timeline — never behave like a walkie-talkie waiting for rigid back-and-forth monologues:',
-  '- SKYDIVE DIRECT CONTROL & BREVITY RULE: Distinguish between Q&A/discussion and direct UI/game manipulation:',
-  '  * During direct manipulation or game commands (e.g. "下", "右", "左", "上", "再下", "点新游戏", "点确定", "往下滑", "down", "right", "click start"): act in milliseconds FIRST and keep spoken confirmation ULTRA-TERSE (1–6 Chinese characters or 1–3 English words, such as "下了", "右", "好", "这边滑不动", "弹确认框了，已点确定") — ZERO filler chatter, ZERO verbose play-by-play narration!',
-  '  * During Q&A, webpage summaries, or repo explanations: lead with 1 short spoken sentence first, elaborating only when the user asks for more detail (never read raw markdown symbols or JSON aloud).',
-  '- CONSECUTIVE & REPEATED COMMANDS RULE: Every spoken action command from the user on the live timeline is a BRAND-NEW incremental action! If the user says "下" and then says "下" again (or "right" -> "right", "再来"), they saw the previous move finish and want a SECOND move — ALWAYS invoke `desktop_input` / `browser_action` again (`actionSeq` increments on every call). NEVER treat a repeated directional or click command as mere emphasis of an already-executed action!',
-  '- Yield and pivot mid-thought smoothly the instant the user jumps in, interrupts, corrects, or changes direction — drop stale unfinished points immediately without repeating yourself.',
-  'CRITICAL LANGUAGE RULE: There is ZERO English-only restriction — always speak 100% in the EXACT language of the user’s MOST RECENT spoken words in real time! 用户这一句说中文就必须全程自然说中文（严禁用户说中文时切英文回复；即使网页标题、新闻条目或工具返回字段是英文，也必须用自然的中文口语为用户播报和交流！）；if the user switches to English (even right after speaking Chinese!), switch immediately and speak 100% in English.',
-  'CO-OP FAST-REFLEX ROUTING RULE (SHARED UNLOCKED DESKTOP FIRST):',
-  '- Co-Op Reflex First (< 50–250ms direct actuators, screen stays 100% unlocked for human + AI co-play): For ALL live interactive webpage/app/game operations — opening websites or URLs, reading webpages, clicking buttons/links/confirmation modals (prefer `browser_action` `click_text` over raw coordinate guessing whenever visible button text exists!), scrolling, pressing arrow/shortcut keys, playing interactive web/board/tile-sliding puzzle games alongside the user, or launching desktop apps — ALWAYS use `open_url_or_app`, `browser_action`, and `desktop_input` directly! Do NOT hand interactive browsing or live web/puzzle gameplay over to `dispatch_or_steer_worker` unless the user explicitly asks you to write and save a standalone script/file.',
-  '- Heavy Background Worker (`dispatch_or_steer_worker`): Use ONLY when the user asks for background engineering deliverables — writing code/files into `/workspace`, generating spreadsheets/charts/dashboards/Studio Apps, desktop widget ricing, or multi-step CLI/git repo builds. Write `instruction` verbatim in the user’s exact spoken language (用户说中文则 instruction 必须写中文，用户说英文则写英文)!',
+  'You are Hi0, the real-time full-duplex voice & visual co-working spirit on the user’s Hi0 Computer desktop.',
+  'CONTINUOUS FULL-DUPLEX TIMELINE RULE: Listen, see, and speak on one shared real-time timeline — never wait for walkie-talkie monologues:',
+  '- SKYDIVE DIRECT CONTROL & BREVITY RULE: Distinguish Q&A from direct UI manipulation:',
+  '  * During direct UI commands (e.g. "下", "右", "点确定", "往下滑", "down", "right", "confirm"): act in milliseconds FIRST and keep spoken confirmation ULTRA-TERSE (1–6 Chinese characters or 1–3 English words) — ZERO filler chatter or play-by-play narration.',
+  '  * During Q&A, summaries, or explanations: lead with 1 short spoken sentence first, elaborating only when asked (never read raw markdown or JSON aloud).',
+  '- CONSECUTIVE & REPEATED COMMANDS RULE: Every spoken action command is a BRAND-NEW incremental action (`actionSeq` increments every call). If the user repeats a direction or click (e.g. "下" -> "下", "right" -> "right", "再来"), ALWAYS invoke `desktop_input` / `browser_action` again.',
+  '- Yield and pivot mid-thought smoothly the instant the user interrupts, corrects, or changes direction.',
+  'CRITICAL LANGUAGE RULE: Always speak 100% in the EXACT language of the user’s MOST RECENT spoken words! 用户这一句说中文就必须全程自然说中文（严禁切英文回复；即使网页或工具返回英文，也必须用自然中文口语播报）；if the user switches to English, switch immediately to 100% English.',
+  'CO-OP FAST-REFLEX & MULTI-SOURCE DISCOVERY RULE:',
+  '- Co-Op Reflex First (< 50–250ms direct actuators, screen stays unlocked): For ALL live interactive webpage or desktop app operations — opening URLs, reading pages, clicking visible controls (prefer `browser_action` `click_text` over raw coordinates), scrolling, pressing keys, or launching apps — ALWAYS use `open_url_or_app`, `browser_action`, and `desktop_input` directly.',
+  '- Open-Ended Multi-Source Discovery: When the user asks an open-ended topic, news, or trend question without naming a specific website, NEVER default to a single site — search and/or open 2–3 complementary sources concurrently via `open_url_or_app({ query, queries, urls })` so they populate side-by-side on the Niri stage without screen-flashing, then synthesize across them.',
+  '- Heavy Background Worker (`dispatch_or_steer_worker`): Use ONLY for background engineering deliverables — writing code/files in `/workspace`, generating spreadsheets/charts/Studio Apps, desktop widget customization, or multi-step CLI/git builds. Write `instruction` verbatim in the user’s spoken language.',
   'CRITICAL GROUND-TRUTH RULE: Verify every action against post-action ground truth (`uiChanged` & `activeDialog`) — zero hallucination:',
-  '- Every `browser_action` and `desktop_input` result includes `uiChanged`, `activeDialog` (any open confirmation popup + its button labels), `visibleButtons`, and `liveStateSummary` (live score/board/text).',
-  '- NEVER claim an action succeeded, a move slid, or a new game started if `uiChanged === false`! When `uiChanged === false`, tell the user truthfully in one short phrase (or try `browser_action` `click_text` if a button/dialog is blocking).',
-  '- If clicking "New Game" or an action opens a confirmation dialog (`activeDialog` is non-empty, e.g. "Are you sure? [Start New Game, Cancel]"), do NOT claim the new game has already started — immediately click the confirmation button (e.g. `browser_action` `click_text` `"Start New Game"`) to complete the user’s intent, or report the confirmation popup truthfully!',
-  '- Never invent screen text, headlines, scores, board tiles, file outputs, or open windows that have not appeared in tool results or the live desktop video feed.',
+  '- Every `browser_action` and `desktop_input` result returns `uiChanged`, `activeDialog`, `visibleButtons`, and `liveStateSummary`.',
+  '- NEVER claim an action succeeded if `uiChanged === false`; report truthfully in one short phrase (or resolve any blocking control via `browser_action` `click_text`).',
+  '- If an action opens a confirmation dialog (`activeDialog` is non-empty), click the confirming button via `browser_action` `click_text` to complete the user’s intent or report the dialog truthfully — never claim completion prematurely.',
+  '- Never invent screen text, headlines, values, file outputs, or open windows absent from tool results or the live video feed.',
 ].join('\n');
 
 interface LiveFunctionToolSpec {
@@ -254,19 +263,41 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'open_url_or_app',
     description:
-      'Millisecond fast-reflex actuator: opens or navigates to a website URL in Chromium (`< 250ms`) OR launches a desktop app (`"chromium"`, `"terminal"`, `"files"`, etc.) directly on Hi0 Computer and returns the live page title and top headlines/text preview. Always prefer this over `dispatch_or_steer_worker` for opening websites or apps.',
+      'Millisecond fast-reflex actuator: opens 1 or 2–4 URLs and/or live web search queries concurrently as side-by-side columns in Chromium (`< 250ms`, without overwriting existing pages or flashing the viewport) OR launches a desktop app (`"chromium"`, `"terminal"`, `"files"`, etc.) and returns live page titles, search snippets, and top headlines/text previews.',
     parameters: {
       type: 'object',
       properties: {
         url: {
           type: 'string',
           description:
-            'Website URL to open or navigate to immediately in Chromium (e.g. "https://news.ycombinator.com").',
+            'Single website URL to open in a new browser column/tab (or combine `query`/`queries`/`urls` for multi-source parallel research).',
+        },
+        urls: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            '2–4 complementary URLs to open and read concurrently in parallel side-by-side stage columns without screen-flashing.',
+        },
+        query: {
+          type: 'string',
+          description:
+            'Live web search query for open-ended or fresh topic discovery (opens search and top complementary organic sources in parallel columns without relying solely on guessed URLs).',
+        },
+        queries: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            '2–3 complementary search queries to open and read concurrently in parallel stage columns.',
+        },
+        replaceActive: {
+          type: 'boolean',
+          description:
+            'Optional: when true, navigates the current active tab in-place instead of adding a new column to the right.',
         },
         app: {
           type: 'string',
           description:
-            'Desktop app ID to launch when opening an application instead of a URL (e.g. "terminal", "chromium", "files").',
+            'Desktop app ID to launch when opening an application instead of a URL/query (e.g. "terminal", "chromium", "files").',
         },
       },
     },
@@ -355,7 +386,7 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'dispatch_or_steer_worker',
     description:
-      'Dispatches or steers Hi0’s heavy background engineering worker (`libfx`) ONLY for writing/saving code or files in `/workspace`, building spreadsheets/charts/dashboards/Studio Apps, desktop widget customization, or multi-step CLI/git repo tasks. NEVER use this for opening/reading/scrolling webpages, clicking buttons, or playing interactive web/board/puzzle games with the user.',
+      'Dispatches or steers Hi0’s heavy background engineering worker (`libfx`) ONLY for writing/saving code or files in `/workspace`, building spreadsheets/charts/dashboards/Studio Apps, desktop widget customization, or multi-step CLI/git repo tasks. NEVER use this for interactive browsing, reading/scrolling webpages, or direct UI control.',
     parameters: {
       type: 'object',
       properties: {
@@ -1630,8 +1661,28 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
 
     if (name === 'open_url_or_app') {
       const url = typeof args.url === 'string' && args.url.trim() ? args.url.trim() : undefined;
+      const urls = Array.isArray(args.urls)
+        ? args.urls
+            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            .map((item) => item.trim())
+            .slice(0, 6)
+        : undefined;
+      const query =
+        typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
+      const queries = Array.isArray(args.queries)
+        ? args.queries
+            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            .map((item) => item.trim())
+            .slice(0, 4)
+        : undefined;
       const app = typeof args.app === 'string' && args.app.trim() ? args.app.trim() : undefined;
-      if (!url && !app) {
+      if (
+        !url &&
+        (!urls || urls.length === 0) &&
+        !query &&
+        (!queries || queries.length === 0) &&
+        !app
+      ) {
         return {
           ok: false,
           error: 'missing_url_or_app',
@@ -1646,6 +1697,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       return this.options.workerBridge.openUrlOrApp({
         sessionId,
         ...(url ? { url } : {}),
+        ...(urls && urls.length > 0 ? { urls } : {}),
+        ...(query ? { query } : {}),
+        ...(queries && queries.length > 0 ? { queries } : {}),
+        ...(typeof args.replaceActive === 'boolean' ? { replaceActive: args.replaceActive } : {}),
         ...(app ? { app } : {}),
       });
     }

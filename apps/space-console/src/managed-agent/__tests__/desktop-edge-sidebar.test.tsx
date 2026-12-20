@@ -102,6 +102,51 @@ test('Apps tab renders a pure deduplicated app list with zero duplicate Terminal
       pid: 410,
     },
     {
+      id: 'org.codeberg.dnkl.foot',
+      title: 'Foot',
+      kind: 'desktop',
+      installed: true,
+      preinstalled: true,
+      running: false,
+      pid: null,
+    },
+    {
+      id: 'org-codeberg-dnkl-foot',
+      title: 'Foot Wayland',
+      kind: 'desktop',
+      installed: true,
+      preinstalled: true,
+      running: false,
+      pid: null,
+    },
+    {
+      id: 'org.codeberg.dnkl.foot.desktop',
+      title: 'Foot Desktop File',
+      kind: 'desktop',
+      installed: true,
+      preinstalled: true,
+      running: false,
+      pid: null,
+    },
+    {
+      id: 'org.codeberg.dnkl.footclient.desktop',
+      title: 'Foot Client Desktop File',
+      kind: 'desktop',
+      installed: true,
+      preinstalled: true,
+      running: false,
+      pid: null,
+    },
+    {
+      id: 'settings.desktop',
+      title: 'Settings Desktop File',
+      kind: 'desktop',
+      installed: true,
+      preinstalled: true,
+      running: false,
+      pid: null,
+    },
+    {
       id: 'foot',
       title: 'Terminal',
       kind: 'builtin',
@@ -110,7 +155,7 @@ test('Apps tab renders a pure deduplicated app list with zero duplicate Terminal
       running: false,
       pid: null,
     },
-    // Duplicate terminal entries and hidden helpers must collapse cleanly into one single Terminal item
+    // Duplicate terminal entries, settings entries, and hidden helpers must collapse cleanly
     {
       id: 'foot',
       title: 'Terminal Duplicate',
@@ -132,6 +177,33 @@ test('Apps tab renders a pure deduplicated app list with zero duplicate Terminal
     {
       id: 'footclient',
       title: 'Foot Client',
+      kind: 'desktop',
+      installed: true,
+      preinstalled: true,
+      running: false,
+      pid: null,
+    },
+    {
+      id: 'org.codeberg.dnkl.footclient',
+      title: 'Foot Client Desktop',
+      kind: 'desktop',
+      installed: true,
+      preinstalled: true,
+      running: false,
+      pid: null,
+    },
+    {
+      id: '__hi0_settings__',
+      title: 'Settings',
+      kind: 'builtin',
+      installed: true,
+      preinstalled: true,
+      running: false,
+      pid: null,
+    },
+    {
+      id: 'settings',
+      title: 'Settings Alias',
       kind: 'desktop',
       installed: true,
       preinstalled: true,
@@ -654,4 +726,271 @@ test('desktop-sidebar.css & DesktopEdgeSidebar.tsx strictly obey Cloud & Abyss v
   );
   assert.match(sidebarTsx, /from '\.\.\/ui'/);
   assert.doesNotMatch(sidebarTsx, /components\/arc|vendor\/arc/);
+});
+
+test('Default Unified 3-Section Linear/Arc + Kosmik Sidebar renders lightweight single-row Sessions, 2-column visual Outputs cards, and clean Apps + Settings bottom bar', async () => {
+  const { setLocale } = await import('../../i18n');
+  const { DesktopEdgeSidebar } = await import('../DesktopEdgeSidebar');
+
+  await setLocale('en', { persist: false, syncStorage: false });
+  const now = Date.now();
+
+  const unifiedHtml = renderToStaticMarkup(
+    React.createElement(DesktopEdgeSidebar, {
+      ...baseSidebarProps(),
+      apps: [
+        { id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true, preinstalled: true, running: true, pid: 11 },
+        { id: 'foot', title: 'Terminal', kind: 'builtin', installed: true, preinstalled: true, running: false, pid: null },
+        { id: 'terminal', title: 'Terminal Dup', kind: 'builtin', installed: true, preinstalled: true, running: false, pid: null },
+        { id: 'launchpad', title: 'Launchpad', kind: 'builtin', installed: true, preinstalled: true, running: false, pid: null },
+        { id: 'wallpapers', title: 'Wallpapers', kind: 'builtin', installed: true, preinstalled: true, running: false, pid: null },
+      ],
+      sessions: [
+        {
+          id: 's_1',
+          agentId: 'default-operator',
+          title: 'Daily AI research digest',
+          status: 'running',
+          provider: 'anthropic',
+          model: 'claude-sonnet-5-5',
+          lastMessagePreview: 'Checking complementary sources…',
+          createdAt: now - 20_000,
+          updatedAt: now - 5_000,
+        },
+        {
+          id: 's_2',
+          agentId: 'default-operator',
+          title: 'Refactor sidebar layout',
+          status: 'idle',
+          provider: 'anthropic',
+          model: 'claude-sonnet-5-5',
+          createdAt: now - 3_600_000,
+          updatedAt: now - 1_800_000,
+        },
+      ],
+      activeSessionId: 's_1',
+      outputs: [
+        {
+          path: '/workspace/out/ai-digest.html',
+          name: 'ai-digest.html',
+          title: 'AI Digest Report',
+          area: 'out',
+          size: 18_400,
+          mtimeMs: now - 10_000,
+          isDirectory: false,
+        },
+        {
+          path: '/workspace/out/chart.png',
+          name: 'chart.png',
+          area: 'out',
+          size: 92_100,
+          mtimeMs: now - 30_000,
+          isDirectory: false,
+        },
+      ],
+      unseenOutputsCount: 1,
+    }),
+  );
+
+  // Unified 3-section home mode (no top 3-tab SegmentedControl clutter)
+  assert.match(unifiedHtml, /data-view="home"/);
+  assert.match(unifiedHtml, /data-sidebar-layout="unified-three-section"/);
+  assert.doesNotMatch(unifiedHtml, /hi0-dsidebar__seg-wrap/);
+
+  // Section 1: Lightweight compact single-row Sessions + quiet '+' icon button (no bulky preview rows)
+  assert.match(unifiedHtml, /data-sidebar-section="sessions"/);
+  assert.match(unifiedHtml, /data-session-id="s_1"[^>]*data-compact="true"/);
+  assert.match(unifiedHtml, /Daily AI research digest/);
+  assert.doesNotMatch(unifiedHtml, /Checking complementary sources…/);
+  assert.match(unifiedHtml, /hi0-dsidebar__section-icon-btn" data-action="new-session"/);
+
+  // Section 2: 2-column visual Outputs cards matching SpaceOutputsBoard + Board link
+  assert.match(unifiedHtml, /data-sidebar-section="outputs"/);
+  assert.match(unifiedHtml, /hi0-dsidebar__gallery--grid/);
+  assert.match(unifiedHtml, /data-action="open-outputs-board"/);
+  assert.match(unifiedHtml, /AI Digest Report/);
+  assert.match(unifiedHtml, /\/api\/space\/thumb\?path=out%2Fchart\.png/);
+
+  // Section 3: Clean bottom bar with strictly 2 entries (Apps launcher + Settings; zero agent-settings 3rd icon, Launchpad, or Wallpapers)
+  assert.match(unifiedHtml, /data-sidebar-section="bottom-bar"/);
+  assert.match(unifiedHtml, /data-action="open-apps-launcher"/);
+  assert.match(unifiedHtml, /data-action="open-system-settings"/);
+  assert.doesNotMatch(
+    unifiedHtml,
+    /data-action="open-agent-settings"/,
+    'Unified 3-section footer must render strictly 2 buttons (Apps + Settings)',
+  );
+  const footerMatch = /<footer[^>]*data-sidebar-section="bottom-bar"[^>]*>([\s\S]*?)<\/footer>/.exec(
+    unifiedHtml,
+  );
+  assert.ok(footerMatch, 'Expected bottom-bar footer in unified 3-section sidebar');
+  assert.equal(
+    (footerMatch[1].match(/<button\b/g) ?? []).length,
+    2,
+    'Bottom bar must contain exactly 2 button controls (Apps launcher + Settings)',
+  );
+  assert.doesNotMatch(unifiedHtml, /Wallpapers/);
+  assert.doesNotMatch(unifiedHtml, /Launchpad/);
+});
+
+test('DesktopEdgeSidebar, Hi0BrowserWindow, and SpiritOrbDock obey React Rules of Hooks with zero hooks after early returns across visible=false -> visible=true transitions', async () => {
+  const ts = (await import('typescript')).default;
+  const { DesktopEdgeSidebar } = await import('../DesktopEdgeSidebar');
+
+  // 1. Verify visible=false renders empty and visible=true renders full unified home markup
+  const hiddenHtml = renderToStaticMarkup(
+    React.createElement(DesktopEdgeSidebar, {
+      ...baseSidebarProps(),
+      visible: false,
+    }),
+  );
+  assert.equal(hiddenHtml, '');
+
+  const shownHtml = renderToStaticMarkup(
+    React.createElement(DesktopEdgeSidebar, {
+      ...baseSidebarProps(),
+      visible: true,
+    }),
+  );
+  assert.match(shownHtml, /data-sidebar-layout="unified-three-section"/);
+
+  // 2. Parse AST of all overhauled components to guarantee zero top-level hook calls occur after an early return
+  const componentFiles = [
+    { file: 'src/managed-agent/DesktopEdgeSidebar.tsx', fnName: 'DesktopEdgeSidebar' },
+    { file: 'src/managed-agent/SpiritOrbDock.tsx', fnName: 'SpiritOrbDock' },
+    { file: 'src/components/Hi0BrowserWindow.tsx', fnName: 'Hi0BrowserWindow' },
+  ];
+
+  const isHookCall = (node: import('typescript').Node): string | null => {
+    if (!ts.isCallExpression(node)) return null;
+    const expr = node.expression;
+    if (ts.isIdentifier(expr) && /^use[A-Z]/.test(expr.text)) {
+      return expr.text;
+    }
+    if (
+      ts.isPropertyAccessExpression(expr) &&
+      ts.isIdentifier(expr.name) &&
+      /^use[A-Z]/.test(expr.name.text)
+    ) {
+      return expr.name.text;
+    }
+    return null;
+  };
+
+  const statementContainsReturn = (stmt: import('typescript').Statement): boolean => {
+    let found = false;
+    const walk = (n: import('typescript').Node) => {
+      if (found) return;
+      if (
+        ts.isFunctionLike(n)
+      ) {
+        return;
+      }
+      if (ts.isReturnStatement(n)) {
+        found = true;
+        return;
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(stmt);
+    return found;
+  };
+
+  const collectHooksInStatement = (stmt: import('typescript').Statement): string[] => {
+    const hooks: string[] = [];
+    const walk = (n: import('typescript').Node) => {
+      if (ts.isFunctionLike(n)) return;
+      const hook = isHookCall(n);
+      if (hook) hooks.push(hook);
+      ts.forEachChild(n, walk);
+    };
+    walk(stmt);
+    return hooks;
+  };
+
+  for (const { file, fnName } of componentFiles) {
+    const absPath = resolve(consoleRoot, file);
+    const sourceText = readFileSync(absPath, 'utf8');
+    const sf = ts.createSourceFile(absPath, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    let targetBody: import('typescript').Block | null = null;
+    for (const stmt of sf.statements) {
+      if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === fnName && stmt.body) {
+        targetBody = stmt.body;
+        break;
+      }
+    }
+    assert.ok(targetBody, `Expected function declaration ${fnName} in ${file}`);
+    let seenEarlyReturn = false;
+    for (const stmt of targetBody.statements) {
+      const hooks = collectHooksInStatement(stmt);
+      if (seenEarlyReturn && hooks.length > 0) {
+        assert.fail(
+          `${file} (${fnName}) calls React hook(s) [${hooks.join(', ')}] after an early return statement`,
+        );
+      }
+      if (statementContainsReturn(stmt)) {
+        seenEarlyReturn = true;
+      }
+    }
+  }
+});
+
+test('deduplicateSidebarApps keeps non-Foot third-party terminals (alacritty, kitty) distinct while collapsing .desktop Foot/Settings variants', async () => {
+  const { deduplicateSidebarApps } = await import('../DesktopEdgeSidebar');
+  const deduped = deduplicateSidebarApps([
+    {
+      id: 'org.codeberg.dnkl.foot.desktop',
+      title: 'Foot',
+      kind: 'desktop',
+      category: 'terminal',
+      installed: true,
+      preinstalled: true,
+      running: false,
+      pid: null,
+    },
+    {
+      id: 'foot',
+      title: '终端',
+      kind: 'builtin',
+      category: 'dev',
+      installed: true,
+      preinstalled: true,
+      running: false,
+      pid: null,
+    },
+    {
+      id: 'alacritty',
+      title: 'Alacritty',
+      kind: 'desktop',
+      category: 'terminal',
+      installed: true,
+      preinstalled: false,
+      running: false,
+      pid: null,
+    },
+    {
+      id: 'kitty.desktop',
+      title: 'Kitty',
+      kind: 'desktop',
+      category: 'terminal',
+      installed: true,
+      preinstalled: false,
+      running: false,
+      pid: null,
+    },
+    {
+      id: 'settings.desktop',
+      title: 'System Settings',
+      kind: 'desktop',
+      installed: true,
+      preinstalled: true,
+      running: false,
+      pid: null,
+    },
+  ]);
+
+  assert.deepEqual(
+    deduped.map((a) => a.id),
+    ['foot', 'alacritty', 'kitty.desktop'],
+  );
 });

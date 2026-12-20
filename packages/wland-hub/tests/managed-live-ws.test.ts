@@ -6,7 +6,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import WebSocket, { WebSocketServer } from 'ws';
-import { createLiveReflexActuators } from '../src/managed-live-reflex.js';
+import { InputArbiter } from '../src/arbiter.js';
+import {
+  buildReflexSearchUrl,
+  createLiveReflexActuators,
+  isSafeExternalOrganicUrl,
+} from '../src/managed-live-reflex.js';
 import {
   attachManagedLiveWebSocketUpgrade,
   isAllowedLiveWebSocketOrigin,
@@ -954,5 +959,483 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     const normClick = await reflex.desktopInput({ action: 'click', x: 500, y: 850 });
     assert.equal(normClick.x, 600);
     assert.equal(normClick.y, 680);
+  });
+
+  it('grows new Niri columns to the right instead of overwriting active tabs and opens multi-source URLs in parallel without focus thrashing', async () => {
+    const arbiter = new InputArbiter();
+    const tabs: Array<{ id: string; targetId: string; title: string; url: string }> = [
+      { id: 'tab-1', targetId: 'tab-1', title: 'New Tab', url: 'about:blank' },
+    ];
+    let activeTabId = 'tab-1';
+    const openTabCalls: Array<{ url: string; background?: boolean }> = [];
+    const activateTabCalls: string[] = [];
+    const cdpNavigates: Array<{ targetId?: string; url: string }> = [];
+    const cdpBatches: Array<{ targetId?: string; methods: string[] }> = [];
+
+    const reflex = createLiveReflexActuators({
+      arbiter,
+      postActionSettleMs: 5,
+      vm: {
+        status: async () => ({
+          ok: true,
+          waylandSocket: 'wayland-0',
+          displayWidth: 1280,
+          displayHeight: 800,
+          apps: [],
+        }),
+        launchApp: async () => ({ ok: true }),
+      },
+      hostBrowser: {
+        isEnabled: () => true,
+        isRunning: () => true,
+        shouldPreferForDesktopScreenshot: () => true,
+        getActiveTabId: () => activeTabId,
+        launchApp: async () => ({ ok: true }),
+        openTab: async (url, options) => {
+          openTabCalls.push({ url, background: options?.background });
+          const id = `tab-${tabs.length + 1}`;
+          const item = { id, targetId: id, title: `Title ${id}: ${url}`, url };
+          tabs.push(item);
+          if (!options?.background) {
+            activeTabId = id;
+          }
+          return {
+            ok: true,
+            backend: 'host-cdp' as const,
+            activeTabId,
+            tab: item,
+            tabs: [...tabs],
+          };
+        },
+        activateTab: async (targetId: string) => {
+          activateTabCalls.push(targetId);
+          if (!tabs.some((t) => t.targetId === targetId)) {
+            return { ok: false, activeTabId, error: 'not_found' };
+          }
+          activeTabId = targetId;
+          return { ok: true, activeTabId };
+        },
+        cdpTargets: async () =>
+          tabs.map((t) => ({
+            targetId: t.targetId,
+            type: 'page',
+            title: t.title,
+            url: t.url,
+          })),
+        cdpBatch: async (commands, targetId) => {
+          cdpBatches.push({
+            targetId,
+            methods: commands.map((c) => c.method),
+          });
+          return { ok: true, results: commands.map(() => ({})) };
+        },
+        cdpCommand: async <T = unknown>(
+          method: string,
+          params?: Record<string, unknown>,
+          targetId?: string,
+        ) => {
+          if (method === 'Page.navigate') {
+            const url = String(params?.url ?? '');
+            cdpNavigates.push({ targetId, url });
+            const found = tabs.find((t) => t.targetId === (targetId ?? activeTabId));
+            if (found) {
+              found.url = url;
+              found.title = `Loaded ${url}`;
+            }
+            return { ok: true, result: {} as T };
+          }
+          if (method === 'Runtime.evaluate') {
+            const expr = String(params?.expression ?? '');
+            const found = tabs.find((t) => t.targetId === (targetId ?? activeTabId)) ?? tabs[0]!;
+            if (expr.includes('__hi0InteractiveProbe')) {
+              return {
+                ok: true,
+                result: {
+                  result: {
+                    value: {
+                      url: found.url,
+                      title: found.title,
+                      scrollY: 160,
+                      scrollX: 0,
+                      activeText: '',
+                      textDigest: `Digest for ${found.targetId}:${found.url}`,
+                    },
+                  },
+                } as T,
+              };
+            }
+            return {
+              ok: true,
+              result: {
+                result: {
+                  value: {
+                    readyState: 'complete',
+                    url: found.url,
+                    title: found.title,
+                    headings: [`Heading on ${found.targetId}`],
+                    topItems: [`Headline for ${found.url}`],
+                    textPreview: `Body preview on ${found.targetId}`,
+                  },
+                },
+              } as T,
+            };
+          }
+          return { ok: true, result: {} as T };
+        },
+      },
+    });
+
+    // 1. First URL replaces the initial blank tab cleanly (`fast_navigate`)
+    const first = await reflex.openUrlOrApp({
+      sessionId: 's_niri',
+      url: 'https://arxiv.org/list/cs.AI/recent',
+    });
+    assert.equal(first.ok, true);
+    assert.equal(first.mode, 'fast_navigate');
+    assert.equal(tabs.length, 1);
+    assert.equal(tabs[0]?.url, 'https://arxiv.org/list/cs.AI/recent');
+    assert.equal(activeTabId, 'tab-1');
+
+    // 2. Second distinct URL grows a NEW tab/column to the right (`new_tab`) instead of overwriting tab-1!
+    const second = await reflex.openUrlOrApp({
+      sessionId: 's_niri',
+      url: 'https://huggingface.co/papers',
+    });
+    assert.equal(second.ok, true);
+    assert.equal(second.mode, 'new_tab');
+    assert.equal(tabs.length, 2);
+    assert.equal(tabs[0]?.url, 'https://arxiv.org/list/cs.AI/recent', 'Column 1 must remain intact');
+    assert.equal(tabs[1]?.url, 'https://huggingface.co/papers', 'Column 2 grows to the right');
+    assert.equal(activeTabId, 'tab-2');
+
+    // 3. Re-opening an already open URL reuses AND activates that column (`reuse_tab`) without creating duplicates
+    activateTabCalls.length = 0;
+    const reused = await reflex.openUrlOrApp({
+      sessionId: 's_niri',
+      url: 'https://arxiv.org/list/cs.AI/recent/',
+    });
+    assert.equal(reused.ok, true);
+    assert.equal(reused.mode, 'reuse_tab');
+    assert.equal(tabs.length, 2);
+    assert.equal(activeTabId, 'tab-1', 'reuse_tab must activate the matching existing column');
+    assert.deepEqual(activateTabCalls, ['tab-1']);
+
+    // 4. Parallel multi-source discovery (`urls: [...]`) activates index 0 (`tab-3`), opens 2nd+ with background: true, and returns index 0 as lead
+    const multi = await reflex.openUrlOrApp({
+      sessionId: 's_niri',
+      urls: [
+        'https://techcrunch.com/category/artificial-intelligence/',
+        'https://simonwillison.net/',
+        'https://techcrunch.com/category/artificial-intelligence/', // duplicate deduped
+      ],
+    });
+    assert.equal(multi.ok, true);
+    assert.equal(multi.mode, 'multi_source_parallel');
+    assert.equal(tabs.length, 4);
+    assert.equal(openTabCalls[openTabCalls.length - 1]?.background, true);
+    assert.equal(activeTabId, 'tab-3', 'First source in parallel batch becomes active while 2nd+ open in background');
+    assert.equal(multi.url, 'https://techcrunch.com/category/artificial-intelligence/');
+    assert.match(String(multi.topHeadlinesOrTextPreview ?? ''), /Headline for https:\/\/techcrunch\.com/);
+    const multiSources = multi.sources as Array<Record<string, unknown>>;
+    assert.equal(multiSources.length, 2);
+    assert.match(String(multiSources[1]?.topHeadlinesOrTextPreview ?? ''), /Headline for https:\/\/simonwillison\.net\//);
+
+    // 5. Follow-up browserAction & desktopInput MUST target activeTabId (`tab-3`), NEVER hardcoded pages[0] (`tab-1`)!
+    const readActive = await reflex.browserAction({
+      sessionId: 's_niri',
+      action: 'read_page',
+    });
+    assert.equal(readActive.ok, true);
+    assert.equal(readActive.url, 'https://techcrunch.com/category/artificial-intelligence/');
+
+    cdpBatches.length = 0;
+    const scrolledActive = await reflex.browserAction({
+      sessionId: 's_niri',
+      action: 'scroll',
+      direction: 'down',
+      amount: 320,
+    });
+    assert.equal(scrolledActive.ok, true);
+    assert.ok(
+      cdpBatches.every((b) => b.targetId === 'tab-3'),
+      `Expected scroll CDP batches to target active tab-3, got ${JSON.stringify(cdpBatches)}`,
+    );
+
+    cdpBatches.length = 0;
+    const keyActive = await reflex.desktopInput({
+      sessionId: 's_niri',
+      action: 'key',
+      key: 'ArrowDown',
+    });
+    assert.equal(keyActive.ok, true);
+    assert.ok(
+      cdpBatches.every((b) => b.targetId === 'tab-3'),
+      `Expected desktopInput CDP batches to target active tab-3, got ${JSON.stringify(cdpBatches)}`,
+    );
+
+    // 6. Explicit `replaceActive: true` navigates active `tab-3` in-place WITHOUT clobbering Column 1 (`tab-1`)
+    const replaced = await reflex.openUrlOrApp({
+      sessionId: 's_niri',
+      url: 'https://openai.com/news/',
+      replaceActive: true,
+    });
+    assert.equal(replaced.ok, true);
+    assert.equal(replaced.mode, 'fast_navigate');
+    assert.equal(tabs.length, 4);
+    assert.equal(tabs[0]?.url, 'https://arxiv.org/list/cs.AI/recent', 'Column 1 must NOT be overwritten by replaceActive on tab-3');
+    assert.equal(tabs[2]?.url, 'https://openai.com/news/', 'Active Column 3 updated in-place');
+
+    // 7. Disallowed schemes fail closed cleanly
+    const badScheme = await reflex.openUrlOrApp({
+      sessionId: 's_niri',
+      urls: ['javascript:alert(1)', 'file:///etc/passwd'],
+    });
+    assert.equal(badScheme.ok, false);
+    assert.equal(badScheme.error, 'invalid_or_disallowed_url');
+
+    // 8. Search discovery (`query` / `queries`) builds safe search URLs, blocks SSRF organic links, and auto-opens top distinct-domain organic sources in background Niri columns
+    assert.equal(
+      buildReflexSearchUrl('Wayland HDR 2026'),
+      'https://duckduckgo.com/?q=Wayland%20HDR%202026',
+    );
+    assert.equal(isSafeExternalOrganicUrl('http://127.0.0.1:17700/api/status'), null);
+    assert.equal(isSafeExternalOrganicUrl('https://169.254.169.254/latest/meta-data'), null);
+    assert.equal(isSafeExternalOrganicUrl('https://localhost:8443/admin'), null);
+    assert.equal(isSafeExternalOrganicUrl('https://duckduckgo.com/?q=self'), null);
+    assert.equal(
+      isSafeExternalOrganicUrl('https://wayland.freedesktop.org/docs/html/'),
+      'https://wayland.freedesktop.org/docs/html/',
+    );
+
+    const searchTabs: Array<{ id: string; targetId: string; title: string; url: string }> = [
+      { id: 'stab-1', targetId: 'stab-1', title: 'New Tab', url: 'about:blank' },
+    ];
+    let searchActiveTabId = 'stab-1';
+    const searchOpenCalls: Array<{ url: string; background?: boolean }> = [];
+    const searchReflex = createLiveReflexActuators({
+      arbiter,
+      postActionSettleMs: 5,
+      hostBrowser: {
+        isEnabled: () => true,
+        isRunning: () => true,
+        getActiveTabId: () => searchActiveTabId,
+        launchApp: async () => ({ ok: true }),
+        openTab: async (url, options) => {
+          searchOpenCalls.push({ url, background: options?.background });
+          const id = `stab-${searchTabs.length + 1}`;
+          const item = { id, targetId: id, title: `Loaded ${url}`, url };
+          searchTabs.push(item);
+          if (!options?.background) {
+            searchActiveTabId = id;
+          }
+          return { ok: true, activeTabId: searchActiveTabId, tab: item };
+        },
+        activateTab: async (targetId: string) => {
+          searchActiveTabId = targetId;
+          return { ok: true, activeTabId: searchActiveTabId };
+        },
+        cdpTargets: async () =>
+          searchTabs.map((t) => ({
+            targetId: t.targetId,
+            type: 'page',
+            title: t.title,
+            url: t.url,
+          })),
+        cdpCommand: async <T = unknown>(
+          method: string,
+          params?: Record<string, unknown>,
+          targetId?: string,
+        ) => {
+          if (method === 'Page.navigate') {
+            const url = String(params?.url ?? '');
+            const found = searchTabs.find((t) => t.targetId === (targetId ?? searchActiveTabId));
+            if (found) {
+              found.url = url;
+              found.title = `SERP: ${url}`;
+            }
+            return { ok: true, result: {} as T };
+          }
+          if (method === 'Runtime.evaluate') {
+            const found =
+              searchTabs.find((t) => t.targetId === (targetId ?? searchActiveTabId)) ??
+              searchTabs[0]!;
+            const isSerp = found.url.startsWith('https://duckduckgo.com/');
+            return {
+              ok: true,
+              result: {
+                result: {
+                  value: {
+                    readyState: 'complete',
+                    url: found.url,
+                    title: found.title,
+                    headings: [isSerp ? 'Search Results' : `Article ${found.url}`],
+                    topItems: [isSerp ? 'Wayland Color Management — Official protocol update' : `Key takeaway from ${found.url}`],
+                    organicLinks: isSerp
+                      ? [
+                          'http://127.0.0.1:17700/ssrf-attempt',
+                          'https://wayland.freedesktop.org/color-management',
+                          'https://www.wayland.freedesktop.org/duplicate-domain',
+                          'https://lwn.net/Articles/wayland-hdr/',
+                        ]
+                      : [],
+                  },
+                },
+              } as T,
+            };
+          }
+          return { ok: true, result: {} as T };
+        },
+      },
+    });
+
+    const discovered = await searchReflex.openUrlOrApp({
+      sessionId: 's_search',
+      query: 'Wayland color management HDR',
+    });
+    assert.equal(discovered.ok, true);
+    assert.equal(discovered.mode, 'search_multi_source');
+    assert.equal(discovered.query, 'Wayland color management HDR');
+    assert.equal(
+      searchActiveTabId,
+      'stab-1',
+      'Search SERP stays active while discovered organic sources populate in background Niri columns',
+    );
+    assert.deepEqual(discovered.discoveredUrls, [
+      'https://wayland.freedesktop.org/color-management',
+      'https://lwn.net/Articles/wayland-hdr/',
+    ]);
+    assert.equal(searchTabs.length, 3);
+    assert.ok(
+      searchOpenCalls.every((c) => c.background === true),
+      'Auto-discovered complementary organic tabs must open with background: true to prevent screen-flashing',
+    );
+    const discoveredSources = discovered.sources as Array<Record<string, unknown>>;
+    assert.equal(discoveredSources.length, 3);
+
+    // Multi-query + explicit URL batch (`queries` + `urls`) opens concurrently side-by-side
+    const multiQueryRes = await searchReflex.openUrlOrApp({
+      sessionId: 's_search',
+      queries: ['on-device small language models', 'WebGPU inference benchmarks'],
+    });
+    assert.equal(multiQueryRes.ok, true);
+    assert.equal(multiQueryRes.mode, 'multi_source_parallel');
+    assert.deepEqual(multiQueryRes.queries, [
+      'on-device small language models',
+      'WebGPU inference benchmarks',
+    ]);
+
+    // Delayed SPA SERP hydration + cold-launch latency (> 900ms): must NOT exit prematurely on
+    // unhydrated `<title>... at DuckDuckGo</title>` shell or starve post-open polling!
+    let serpEvalCount = 0;
+    const delayedTabs: Array<{ id: string; targetId: string; title: string; url: string }> = [];
+    let delayedActiveId = '';
+    const delayedReflex = createLiveReflexActuators({
+      arbiter,
+      postActionSettleMs: 5,
+      hostBrowser: {
+        isEnabled: () => true,
+        isRunning: () => true,
+        getActiveTabId: () => delayedActiveId || null,
+        launchApp: async () => ({ ok: true }),
+        openTab: async (url, options) => {
+          if (delayedTabs.length === 0) {
+            // Simulate cold browser launch exceeding 900ms
+            await new Promise((r) => setTimeout(r, 910));
+          }
+          const id = `dtab-${delayedTabs.length + 1}`;
+          const item = { id, targetId: id, title: `Tab ${id}`, url };
+          delayedTabs.push(item);
+          if (!options?.background) delayedActiveId = id;
+          return { ok: true, activeTabId: delayedActiveId, tab: item };
+        },
+        activateTab: async (targetId: string) => {
+          delayedActiveId = targetId;
+          return { ok: true, activeTabId: delayedActiveId };
+        },
+        cdpTargets: async () =>
+          delayedTabs.map((t) => ({
+            targetId: t.targetId,
+            type: 'page',
+            title: t.title,
+            url: t.url,
+          })),
+        cdpCommand: async <T = unknown>(
+          method: string,
+          _params?: Record<string, unknown>,
+          targetId?: string,
+        ) => {
+          if (method === 'Runtime.evaluate') {
+            const found =
+              delayedTabs.find((t) => t.targetId === (targetId ?? delayedActiveId)) ??
+              delayedTabs[0]!;
+            if (found.url.startsWith('https://duckduckgo.com/')) {
+              serpEvalCount += 1;
+              if (serpEvalCount < 3) {
+                return {
+                  ok: true,
+                  result: {
+                    result: {
+                      value: {
+                        readyState: 'interactive',
+                        url: found.url,
+                        title: 'wayland niri at DuckDuckGo',
+                        headings: [],
+                        topItems: [],
+                        organicLinks: [],
+                      },
+                    },
+                  } as T,
+                };
+              }
+              return {
+                ok: true,
+                result: {
+                  result: {
+                    value: {
+                      readyState: 'complete',
+                      url: `${found.url}&ia=web`,
+                      title: 'wayland niri at DuckDuckGo',
+                      headings: [],
+                      topItems: ['GitHub - niri-wm/niri: Scrollable-tiling Wayland compositor'],
+                      organicLinks: [
+                        'https://github.com/niri-wm/niri',
+                        'https://itsfoss.com/niri-window-manager/',
+                      ],
+                    },
+                  },
+                } as T,
+              };
+            }
+            return {
+              ok: true,
+              result: {
+                result: {
+                  value: {
+                    readyState: 'complete',
+                    url: found.url,
+                    title: `Hydrated ${found.url}`,
+                    headings: ['Overview'],
+                    topItems: [`Summary for ${found.url}`],
+                  },
+                },
+              } as T,
+            };
+          }
+          return { ok: true, result: {} as T };
+        },
+      },
+    });
+
+    const hydratedRes = await delayedReflex.openUrlOrApp({
+      sessionId: 's_delayed_serp',
+      query: 'wayland niri',
+    });
+    assert.equal(hydratedRes.ok, true);
+    assert.ok(serpEvalCount >= 3, 'Must continue polling SERP past initial title-only SPA shell');
+    assert.equal(hydratedRes.mode, 'search_multi_source');
+    assert.deepEqual(hydratedRes.discoveredUrls, [
+      'https://github.com/niri-wm/niri',
+      'https://itsfoss.com/niri-window-manager/',
+    ]);
   });
 });

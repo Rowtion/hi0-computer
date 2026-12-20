@@ -179,6 +179,12 @@ export interface HostBrowserViewportProps {
   onConnectionChange?: (state: 'connecting' | 'connected' | 'reconnecting') => void;
   /** Optional key (e.g. Hub controlState) whose changes immediately break reconnect backoff. */
   reconnectWakeKey?: string | number;
+  /**
+   * When true (e.g. inside multi-column Niri Strip / Overview tiles < 1024px wide),
+   * preserve a >= 1024px desktop CSS viewport scaled to the tile's exact aspect ratio
+   * so websites never collapse into narrow mobile hamburger layouts.
+   */
+  preserveDesktopLayout?: boolean;
 }
 
 /**
@@ -372,6 +378,7 @@ export function resolveHostBrowserTargetViewport(opts: {
   height: number;
   interactive: boolean;
   clientId?: string;
+  preserveDesktopLayout?: boolean;
 }): ViewportSizeLike | null {
   if (!Number.isFinite(opts.width) || !Number.isFinite(opts.height)) {
     return null;
@@ -381,7 +388,7 @@ export function resolveHostBrowserTargetViewport(opts: {
   if (rawW < MIN_MEASURED_VIEWPORT_PX || rawH < MIN_MEASURED_VIEWPORT_PX) {
     return null;
   }
-  if (isProtectedHostBrowserViewer(opts)) {
+  if (isProtectedHostBrowserViewer(opts) || opts.preserveDesktopLayout) {
     if (rawW < MIN_UNATTENDED_BROWSER_RESIZE_WIDTH) {
       const targetWidth = MIN_UNATTENDED_BROWSER_RESIZE_WIDTH;
       const scaledHeight = Math.round(targetWidth * (opts.height / opts.width));
@@ -1465,6 +1472,7 @@ export function HostBrowserViewport({
   onContextMenuRequest,
   onConnectionChange,
   reconnectWakeKey,
+  preserveDesktopLayout = false,
 }: HostBrowserViewportProps) {
   const { t } = useI18n();
   const wrapperRef = useRef<HTMLDivElement | null>(null);
@@ -1475,6 +1483,8 @@ export function HostBrowserViewport({
 
   const interactiveRef = useRef(interactive);
   interactiveRef.current = interactive;
+  const preserveDesktopLayoutRef = useRef(preserveDesktopLayout);
+  preserveDesktopLayoutRef.current = preserveDesktopLayout;
   const onStateChangeRef = useRef(onStateChange);
   onStateChangeRef.current = onStateChange;
   const onAgentCursorRef = useRef(onAgentCursor);
@@ -1589,6 +1599,7 @@ export function HostBrowserViewport({
       height: wrapper.clientHeight,
       interactive: interactiveRef.current,
       clientId,
+      preserveDesktopLayout: preserveDesktopLayoutRef.current,
     });
     if (!target) return;
     if (
@@ -1662,6 +1673,10 @@ export function HostBrowserViewport({
     }
     sendCurrentViewportResizeRef.current(false);
   }, [interactive]);
+
+  useEffect(() => {
+    sendCurrentViewportResizeRef.current(true);
+  }, [preserveDesktopLayout]);
 
   useEffect(() => {
     wakeReconnectRef.current();
@@ -1933,6 +1948,7 @@ export function HostBrowserViewport({
                         height: wrapper.clientHeight,
                         interactive: interactiveRef.current,
                         clientId,
+                        preserveDesktopLayout: preserveDesktopLayoutRef.current,
                       })
                     : null;
                   if (

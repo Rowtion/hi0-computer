@@ -1616,6 +1616,21 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
     assert.equal(mgr.isRunning(), true);
     assert.equal(launchedProfiles.length, 1);
 
+    // 2nd+ tab must spawn at about:blank first so security/UA fence installs BEFORE Page.navigate
+    const createIdx = cdpSent.findIndex((c) => c.method === 'Target.createTarget');
+    assert.ok(createIdx >= 0, 'Expected Target.createTarget for 2nd tab');
+    assert.equal(cdpSent[createIdx]!.params?.url, 'about:blank');
+    const secondNavIdx = cdpSent.findIndex(
+      (c, idx) =>
+        idx > createIdx &&
+        c.method === 'Page.navigate' &&
+        c.params?.url === 'https://example.org/',
+    );
+    const secondFenceIdx = cdpSent.findIndex(
+      (c, idx) => idx > createIdx && c.method === 'Fetch.enable' && c.sessionId === 'S2',
+    );
+    assert.ok(secondFenceIdx > createIdx && secondNavIdx > secondFenceIdx);
+
     // Subscribe with backpressure probe initially false
     let backpressured = false;
     const receivedFrames: HostBrowserFrameEvent[] = [];

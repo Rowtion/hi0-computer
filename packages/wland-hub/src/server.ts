@@ -1827,6 +1827,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     activeCodeModeAborts,
     getMcpRuntime: () => mcpRuntime,
     getHostBrowser: () => hostBrowserInstance,
+    getHostBrowserBridge: () => hostBrowserRoutes.getRuntimeBridge(),
     getDevPortProxy: () => devPortProxyRef,
     getHubPort: () => actualPort ?? port,
     getDesktopCustomization: () => desktopBridgeRef,

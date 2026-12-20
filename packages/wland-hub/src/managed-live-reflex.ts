@@ -24,9 +24,26 @@ export interface LiveReflexVmLike {
 export interface LiveReflexHostBrowserLike {
   isEnabled(): boolean;
   isRunning(): boolean;
+  getActiveTabId?(): string | null;
   shouldPreferForDesktopScreenshot?(visibleWaylandWindowCount: number): boolean;
   markWaylandActive?(): void;
   launchApp(app: string, args?: string[]): Promise<LaunchAppResult | null>;
+  openTab?(
+    url: string,
+    options?: { background?: boolean },
+  ): Promise<{
+    ok: boolean;
+    tab?: { id?: string; targetId?: string; url?: string; title?: string };
+    activeTabId?: string | null;
+    error?: string;
+  } | null>;
+  activateTab?(
+    targetId: string,
+  ): Promise<{
+    ok: boolean;
+    activeTabId?: string | null;
+    error?: string;
+  } | null>;
   cdpTargets(): Promise<CdpTarget[]>;
   cdpCommand<T = unknown>(
     method: string,
@@ -46,6 +63,8 @@ export interface LiveReflexActuatorDeps {
   onAfterVisualMutation?: () => void | Promise<void>;
   /** Milliseconds to let UI/modal/game-tile animations settle before post-action ground-truth diff (default 95ms). */
   postActionSettleMs?: number;
+  /** Optional search engine query URL prefix override (defaults to `https://duckduckgo.com/?q=`). */
+  searchBaseUrl?: string;
 }
 
 export interface LiveReflexActuators {
@@ -54,12 +73,13 @@ export interface LiveReflexActuators {
   desktopInput(input: GeminiLiveDesktopInput): Promise<Record<string, unknown>>;
 }
 
-interface RawDomPageSummary {
+export interface RawDomPageSummary {
   readyState?: string;
   url?: string;
   title?: string;
   headings?: string[];
   topItems?: string[];
+  organicLinks?: string[];
   textPreview?: string;
 }
 
@@ -82,7 +102,7 @@ const FORBIDDEN_URL_SCHEME_RE =
 const NO_UI_CHANGE_WARNING =
   'NO_UI_CHANGE: The screen and page state did NOT change after this action (possibly blocked by a confirmation dialog, unfocused canvas, invalid move direction, or missed target). Do NOT claim the action succeeded — check activeDialog / visibleButtons / liveStateSummary and respond honestly.';
 
-const READ_PAGE_SUMMARY_EXPR = `(() => {
+export const READ_PAGE_SUMMARY_EXPR = `(() => {
   const clean = (s, max = 160) => String(s || '').replace(/\\s+/g, ' ').trim().slice(0, max);
   const isVisible = (el) => {
     if (!el || typeof el.getBoundingClientRect !== 'function') return false;
@@ -106,6 +126,58 @@ const READ_PAGE_SUMMARY_EXPR = `(() => {
     }
   }
   const topItems = [];
+  const organicLinks = [];
+  const seenHosts = new Set();
+  const skipHostRe = /(?:^|\\.)(?:duckduckgo\\.com|google\\.[a-z.]+|bing\\.com|yahoo\\.com|yandex\\.[a-z.]+|baidu\\.com)$/i;
+  const pushOrganicHref = (rawHref) => {
+    if (!rawHref || organicLinks.length >= 6) return;
+    try {
+      let u = new URL(rawHref, location.href);
+      if (skipHostRe.test(u.hostname.toLowerCase())) {
+        const redir = u.searchParams.get('uddg') || u.searchParams.get('url') || u.searchParams.get('q');
+        if (redir && /^https:\\/\\//i.test(redir)) {
+          u = new URL(redir);
+        } else {
+          return;
+        }
+      }
+      if (u.protocol !== 'https:' || u.username || u.password) return;
+      const h = u.hostname.toLowerCase();
+      if (!h || skipHostRe.test(h) || h === (location.hostname || '').toLowerCase() || h.includes(':')) return;
+      if (
+        /^(?:localhost|127\\.|10\\.|192\\.168\\.|169\\.254\\.|0\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.)/.test(h) ||
+        h.endsWith('.local') ||
+        h.endsWith('.localhost')
+      ) {
+        return;
+      }
+      const rootKey = h.replace(/^www\\./, '');
+      if (seenHosts.has(rootKey)) return;
+      seenHosts.add(rootKey);
+      organicLinks.push(u.toString());
+    } catch (_) {}
+  };
+  for (const resEl of document.querySelectorAll('article[data-testid="result"], .result, li.b_algo, #search .g')) {
+    if (!isVisible(resEl)) continue;
+    const h3El = resEl.querySelector('h3');
+    const linkEl =
+      resEl.querySelector('a[data-testid="result-title-a"][href], a.result__a[href], h2 a[href], h3 a[href]') ||
+      (h3El && typeof h3El.closest === 'function' ? h3El.closest('a[href]') : null);
+    if (linkEl) {
+      pushOrganicHref(linkEl.getAttribute('href') || linkEl.href);
+      if (topItems.length < 12) {
+        const titleTxt = clean(linkEl.innerText || linkEl.textContent, 110);
+        const snipEl = resEl.querySelector('[data-result="snippet"], .result__snippet, .b_caption p, [data-sncf]');
+        const snipTxt = snipEl ? clean(snipEl.innerText || snipEl.textContent, 120) : '';
+        const combined = snipTxt && titleTxt ? clean(titleTxt + ' — ' + snipTxt, 180) : titleTxt;
+        if (combined.length >= 8 && !seen.has(combined)) {
+          seen.add(combined);
+          if (titleTxt) seen.add(titleTxt);
+          topItems.push(combined);
+        }
+      }
+    }
+  }
   const collectItems = (selector) => {
     for (const el of document.querySelectorAll(selector)) {
       if (topItems.length >= 12) break;
@@ -123,14 +195,23 @@ const READ_PAGE_SUMMARY_EXPR = `(() => {
   }
   let textPreview = '';
   if (headings.length === 0 && topItems.length === 0 && document.body) {
-    textPreview = clean(document.body.innerText || document.body.textContent, 600);
+    const rendered = clean(document.body.innerText, 600);
+    if (rendered && !/<meta\\b|function\\s+\\w+\\s*\\(/i.test(rendered)) {
+      textPreview = rendered;
+    } else {
+      const clone = document.body.cloneNode(true);
+      for (const bad of clone.querySelectorAll('script, style, noscript, template, svg')) {
+        bad.remove();
+      }
+      textPreview = clean(clone.textContent, 600);
+    }
   }
-  return { readyState, url, title, headings, topItems, textPreview };
+  return { readyState, url, title, headings, topItems, organicLinks, textPreview };
 })()`;
 
 /**
  * Fast (< 5ms) post-action ground-truth probe across DOM apps, confirmation modals,
- * localStorage game/app boards (such as play2048.co / 2048), and <canvas> pixels.
+ * same-origin localStorage interactive boards, and <canvas> pixels.
  */
 const PROBE_INTERACTIVE_STATE_EXPR = `(() => {
   const clean = (s, max = 140) => String(s || '').replace(/\\s+/g, ' ').trim().slice(0, max);
@@ -205,7 +286,7 @@ const PROBE_INTERACTIVE_STATE_EXPR = `(() => {
     if (ls) {
       for (let i = 0; i < Math.min(ls.length, 24); i++) {
         const k = ls.key(i) || '';
-        if (!/game|board|grid|2048|score|state/i.test(k)) continue;
+        if (!/game|board|grid|puzzle|score|state/i.test(k)) continue;
         const v = ls.getItem(k) || '';
         if (!v || v.length > 12000) continue;
         rawStorageFinger += k + ':' + fnv1a(v) + ';';
@@ -308,6 +389,149 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
+export function isBlankOrNewTabPageUrl(rawUrl: string | null | undefined): boolean {
+  const trimmed = (rawUrl ?? '').trim();
+  if (!trimmed || trimmed === 'about:blank') return true;
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') &&
+      /^\/new-tab\/?$/.test(parsed.pathname)
+    ) {
+      return true;
+    }
+  } catch {
+    // Non-URL
+  }
+  return false;
+}
+
+export function normalizeComparableUrl(rawUrl: string | null | undefined): string {
+  const trimmed = (rawUrl ?? '').trim();
+  if (!trimmed) return '';
+  try {
+    const u = new URL(trimmed);
+    u.hash = '';
+    return u.toString().replace(/\/+$/, '');
+  } catch {
+    return trimmed.replace(/\/+$/, '');
+  }
+}
+
+export const DEFAULT_REFLEX_SEARCH_BASE_URL = 'https://duckduckgo.com/?q=';
+
+const SEARCH_ENGINE_HOST_RE =
+  /(?:^|\.)(?:duckduckgo\.com|google\.[a-z.]+|bing\.com|yahoo\.com|yandex\.[a-z.]+|baidu\.com)$/i;
+
+function isPrivateOrLocalHostname(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host === '::1' ||
+    host.includes(':')
+  ) {
+    return true;
+  }
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function buildReflexSearchUrl(
+  rawQuery: string,
+  searchBaseUrl = DEFAULT_REFLEX_SEARCH_BASE_URL,
+): string | null {
+  const clean = rawQuery.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 320);
+  if (!clean) return null;
+  const candidate = `${searchBaseUrl}${encodeURIComponent(clean)}`;
+  return normalizeReflexUrl(candidate);
+}
+
+export function isSearchEnginePageUrl(rawUrl: string | null | undefined): boolean {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return SEARCH_ENGINE_HOST_RE.test(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function isDomPageSummaryReady(
+  candidate: RawDomPageSummary | null | undefined,
+  expectedUrl: string,
+  previousUrl?: string,
+): boolean {
+  if (!candidate || candidate.readyState === 'loading') {
+    return false;
+  }
+  if (isBlankOrNewTabPageUrl(candidate.url) && !isBlankOrNewTabPageUrl(expectedUrl)) {
+    return false;
+  }
+  if (
+    previousUrl &&
+    previousUrl !== expectedUrl &&
+    candidate.url &&
+    candidate.url === previousUrl
+  ) {
+    return false;
+  }
+  if (isSearchEnginePageUrl(expectedUrl) || isSearchEnginePageUrl(candidate.url)) {
+    return (candidate.organicLinks?.length ?? 0) > 0 || (candidate.topItems?.length ?? 0) > 0;
+  }
+  const hasStructuredBody =
+    (candidate.topItems?.length ?? 0) > 0 ||
+    (candidate.headings?.length ?? 0) > 0 ||
+    Boolean(candidate.textPreview && candidate.textPreview.trim().length >= 20);
+  if (hasStructuredBody) {
+    return true;
+  }
+  return (
+    (candidate.readyState === 'complete' || candidate.readyState === undefined) &&
+    Boolean(candidate.title && candidate.title.trim())
+  );
+}
+
+export function isSafeExternalOrganicUrl(rawHref: string): string | null {
+  if (typeof rawHref !== 'string') return null;
+  const trimmed = rawHref.trim();
+  if (!trimmed || FORBIDDEN_URL_SCHEME_RE.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+      return null;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!host || !host.includes('.') || SEARCH_ENGINE_HOST_RE.test(host)) {
+      return null;
+    }
+    if (isPrivateOrLocalHostname(host)) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 export function normalizeReflexUrl(rawUrl: string): string | null {
   const trimmed = rawUrl.trim();
   if (!trimmed) return null;
@@ -359,16 +583,17 @@ export function resolveReflexAppId(rawApp: string): string {
   return SPOKEN_APP_ALIASES[clean] ?? clean;
 }
 
-function sanitizeCompactPageSummary(raw: RawDomPageSummary | null | undefined): {
+export function sanitizeCompactPageSummary(raw: RawDomPageSummary | null | undefined): {
   url: string;
   title: string;
   headings: string[];
   topItems: string[];
+  organicLinks: string[];
   textPreview?: string;
 } {
   const maxChars = 2_400;
   let usedChars = 0;
-  const takeClean = (val: unknown, itemCap = 160): string | null => {
+  const takeClean = (val: unknown, itemCap = 180): string | null => {
     if (typeof val !== 'string') return null;
     const scrubbed = redactSecretText(val).replace(/\s+/g, ' ').trim().slice(0, itemCap);
     if (!scrubbed) return null;
@@ -390,9 +615,23 @@ function sanitizeCompactPageSummary(raw: RawDomPageSummary | null | undefined): 
   const topItems: string[] = [];
   if (Array.isArray(raw?.topItems)) {
     for (const item of raw.topItems) {
-      const c = takeClean(item, 150);
+      const c = takeClean(item, 180);
       if (c) topItems.push(c);
       if (topItems.length >= 12) break;
+    }
+  }
+  const organicLinks: string[] = [];
+  const seenOrganicHosts = new Set<string>();
+  if (Array.isArray(raw?.organicLinks)) {
+    for (const link of raw.organicLinks) {
+      if (typeof link !== 'string') continue;
+      const safeUrl = isSafeExternalOrganicUrl(link);
+      if (!safeUrl) continue;
+      const hostKey = new URL(safeUrl).hostname.toLowerCase().replace(/^www\./, '');
+      if (seenOrganicHosts.has(hostKey)) continue;
+      seenOrganicHosts.add(hostKey);
+      organicLinks.push(safeUrl);
+      if (organicLinks.length >= 4) break;
     }
   }
   const textPreview =
@@ -405,6 +644,7 @@ function sanitizeCompactPageSummary(raw: RawDomPageSummary | null | undefined): 
     title,
     headings,
     topItems,
+    organicLinks,
     ...(textPreview ? { textPreview } : {}),
   };
 }
@@ -441,13 +681,23 @@ function formatGroundedProbeFields(
   };
 }
 
-function pickPrimaryPageTarget(targets: readonly CdpTarget[]): CdpTarget | undefined {
+export function pickActiveOrPrimaryPageTarget(
+  targets: readonly CdpTarget[],
+  activeTabId?: string | null,
+): CdpTarget | undefined {
   const pages = targets.filter(
     (t) =>
       t.type === 'page' &&
       !t.url.startsWith('devtools://') &&
       !t.url.startsWith('chrome-extension://'),
   );
+  const cleanActive = typeof activeTabId === 'string' ? activeTabId.trim() : '';
+  if (cleanActive) {
+    const matched = pages.find(
+      (t) => t.targetId === cleanActive || t.tabId === cleanActive,
+    );
+    if (matched) return matched;
+  }
   return pages[0];
 }
 
@@ -489,6 +739,8 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
 
   const resolveCdpBackend = (): {
     kind: 'host-browser' | 'vm';
+    getActiveTabId: () => string | null;
+    activateTab: (targetId: string) => Promise<void>;
     cdpTargets: () => Promise<CdpTarget[]>;
     cdpCommand: <T = unknown>(
       method: string,
@@ -500,6 +752,15 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       const hb = deps.hostBrowser;
       return {
         kind: 'host-browser',
+        getActiveTabId: () => hb.getActiveTabId?.() ?? null,
+        activateTab: async (targetId: string) => {
+          if (typeof hb.activateTab === 'function') {
+            await hb.activateTab(targetId).catch(() => undefined);
+            return;
+          }
+          await hb.cdpCommand('Target.activateTarget', { targetId }).catch(() => undefined);
+          await hb.cdpCommand('Page.bringToFront', {}, targetId).catch(() => undefined);
+        },
         cdpTargets: () => hb.cdpTargets().catch(() => []),
         cdpCommand: <T = unknown>(
           method: string,
@@ -512,6 +773,11 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       const vm = deps.vm;
       return {
         kind: 'vm',
+        getActiveTabId: () => null,
+        activateTab: async (targetId: string) => {
+          await vm.cdpCommand!('Target.activateTarget', { targetId }).catch(() => undefined);
+          await vm.cdpCommand!('Page.bringToFront', {}, targetId).catch(() => undefined);
+        },
         cdpTargets: () => (vm.cdpTargets ? vm.cdpTargets().catch(() => []) : Promise.resolve([])),
         cdpCommand: <T = unknown>(
           method: string,
@@ -617,9 +883,67 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         };
       }
 
+      const searchQueries: string[] = [];
+      const seenQueryKeys = new Set<string>();
+      const pushSearchQuery = (rawQ: unknown) => {
+        if (typeof rawQ !== 'string') return;
+        const cleanQ = rawQ.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+        if (!cleanQ || searchQueries.length >= 4) return;
+        const qKey = cleanQ.toLowerCase();
+        if (seenQueryKeys.has(qKey)) return;
+        seenQueryKeys.add(qKey);
+        searchQueries.push(cleanQ);
+      };
+      if (input.query) {
+        pushSearchQuery(input.query);
+      }
+      if (Array.isArray(input.queries)) {
+        for (const qItem of input.queries) {
+          pushSearchQuery(qItem);
+        }
+      }
+
+      const explicitRawUrls: string[] = [];
+      if (Array.isArray(input.urls)) {
+        for (const item of input.urls) {
+          if (typeof item === 'string' && item.trim()) {
+            explicitRawUrls.push(item.trim());
+          }
+        }
+      }
       if (input.url && input.url.trim()) {
-        const normalizedUrl = normalizeReflexUrl(input.url);
-        if (!normalizedUrl) {
+        if (explicitRawUrls.length === 0) {
+          explicitRawUrls.push(input.url.trim());
+        } else if (!explicitRawUrls.includes(input.url.trim())) {
+          explicitRawUrls.unshift(input.url.trim());
+        }
+      }
+
+      const searchTargetUrls: string[] = [];
+      for (const q of searchQueries) {
+        const searchUrl = buildReflexSearchUrl(q, deps.searchBaseUrl);
+        if (searchUrl) {
+          searchTargetUrls.push(searchUrl);
+        }
+      }
+
+      if (searchTargetUrls.length > 0 || explicitRawUrls.length > 0) {
+        const normalizedUrls: string[] = [];
+        const seenNormalized = new Set<string>();
+        const pushNormalized = (norm: string | null) => {
+          if (!norm || normalizedUrls.length >= 6) return;
+          const key = normalizeComparableUrl(norm);
+          if (seenNormalized.has(key)) return;
+          seenNormalized.add(key);
+          normalizedUrls.push(norm);
+        };
+        for (const sUrl of searchTargetUrls) {
+          pushNormalized(sUrl);
+        }
+        for (const candidateRaw of explicitRawUrls.slice(0, 6)) {
+          pushNormalized(normalizeReflexUrl(candidateRaw));
+        }
+        if (normalizedUrls.length === 0) {
           return {
             ok: false,
             actionSeq,
@@ -628,150 +952,464 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           };
         }
 
-        const cdpBackend = resolveCdpBackend();
-        let targetId: string | undefined;
-        let previousUrl: string | undefined;
-        let usedFastPath = false;
-
-        if (cdpBackend) {
-          const existingTargets = await cdpBackend.cdpTargets();
-          const primary = pickPrimaryPageTarget(existingTargets);
-          if (primary) {
-            usedFastPath = true;
-            targetId = primary.targetId;
-            previousUrl = primary.url;
-            void cdpBackend.cdpCommand('Page.bringToFront', {}, targetId).catch(() => undefined);
-            const navOutcome = await Promise.race([
-              cdpBackend
-                .cdpCommand<{ errorText?: string }>(
-                  'Page.navigate',
-                  { url: normalizedUrl },
-                  targetId,
-                )
-                .then((res) => ({ kind: 'done' as const, res })),
-              sleep(650).then(() => ({ kind: 'timeout' as const })),
-            ]);
-            if (navOutcome.kind === 'done') {
-              if (!navOutcome.res.ok) {
-                return {
-                  ok: false,
-                  actionSeq,
-                  error: redactSecretText(navOutcome.res.error ?? 'navigation_failed'),
-                  elapsedMs: Date.now() - startedAt,
-                };
-              }
-              if (navOutcome.res.result?.errorText) {
-                return {
-                  ok: false,
-                  actionSeq,
-                  error: redactSecretText(navOutcome.res.result.errorText),
-                  elapsedMs: Date.now() - startedAt,
-                };
-              }
+        const openSingleUrlTarget = async (
+          normalizedUrl: string,
+          opts: { replaceActive: boolean; background: boolean },
+        ): Promise<
+          | {
+              ok: true;
+              targetId?: string;
+              previousUrl?: string;
+              mode: 'fast_navigate' | 'new_tab' | 'reuse_tab' | 'cold_launch';
             }
-            if (cdpBackend.kind === 'vm') {
-              void focusAndMaximizeWaylandChromium();
+          | { ok: false; error: string }
+        > => {
+          const cdpBackend = resolveCdpBackend();
+          if (cdpBackend) {
+            const existingTargets = await cdpBackend.cdpTargets();
+            const pageTargets = existingTargets.filter(
+              (t) =>
+                t.type === 'page' &&
+                !t.url.startsWith('devtools://') &&
+                !t.url.startsWith('chrome-extension://'),
+            );
+            const targetNormKey = normalizeComparableUrl(normalizedUrl);
+            const exactExisting = pageTargets.find(
+              (t) => !isBlankOrNewTabPageUrl(t.url) && normalizeComparableUrl(t.url) === targetNormKey,
+            );
+            if (exactExisting) {
+              if (!opts.background) {
+                await cdpBackend.activateTab(exactExisting.targetId);
+              }
+              return {
+                ok: true,
+                targetId: exactExisting.targetId,
+                previousUrl: exactExisting.url,
+                mode: 'reuse_tab',
+              };
+            }
+
+            const blankExisting = pageTargets.find((t) => isBlankOrNewTabPageUrl(t.url));
+            const primary = pickActiveOrPrimaryPageTarget(
+              pageTargets,
+              cdpBackend.getActiveTabId(),
+            );
+            const reusableTarget = opts.replaceActive ? primary : blankExisting;
+
+            if (reusableTarget) {
+              if (!opts.background) {
+                await cdpBackend.activateTab(reusableTarget.targetId);
+              }
+              const navOutcome = await Promise.race([
+                cdpBackend
+                  .cdpCommand<{ errorText?: string }>(
+                    'Page.navigate',
+                    { url: normalizedUrl },
+                    reusableTarget.targetId,
+                  )
+                  .then((res) => ({ kind: 'done' as const, res })),
+                sleep(650).then(() => ({ kind: 'timeout' as const })),
+              ]);
+              if (navOutcome.kind === 'done') {
+                if (!navOutcome.res.ok) {
+                  return {
+                    ok: false,
+                    error: redactSecretText(navOutcome.res.error ?? 'navigation_failed'),
+                  };
+                }
+                if (navOutcome.res.result?.errorText) {
+                  return {
+                    ok: false,
+                    error: redactSecretText(navOutcome.res.result.errorText),
+                  };
+                }
+              }
+              if (!opts.background && cdpBackend.kind === 'vm') {
+                void focusAndMaximizeWaylandChromium();
+              }
+              return {
+                ok: true,
+                targetId: reusableTarget.targetId,
+                previousUrl: reusableTarget.url,
+                mode: 'fast_navigate',
+              };
+            }
+
+            // A real webpage is already open: grow a new Niri column to the right instead of overwriting!
+            if (primary) {
+              if (deps.hostBrowser?.isEnabled()) {
+                if (typeof deps.hostBrowser.openTab === 'function') {
+                  const tabRes = await deps.hostBrowser.openTab(
+                    normalizedUrl,
+                    opts.background ? { background: true } : undefined,
+                  );
+                  if (tabRes && !tabRes.ok) {
+                    return {
+                      ok: false,
+                      error: redactSecretText(tabRes.error ?? 'browser_launch_failed'),
+                    };
+                  }
+                  return {
+                    ok: true,
+                    targetId:
+                      tabRes?.tab?.targetId ??
+                      tabRes?.tab?.id ??
+                      (!opts.background ? (tabRes?.activeTabId ?? undefined) : undefined),
+                    mode: 'new_tab',
+                  };
+                }
+                const launched = await deps.hostBrowser.launchApp('chromium', [normalizedUrl]);
+                if (launched && !launched.ok) {
+                  return {
+                    ok: false,
+                    error: redactSecretText(launched.error ?? 'browser_launch_failed'),
+                  };
+                }
+                return {
+                  ok: true,
+                  targetId: launched?.targetId,
+                  mode: 'new_tab',
+                };
+              }
+
+              const createRes = await cdpBackend
+                .cdpCommand<{ targetId?: string }>(
+                  'Target.createTarget',
+                  opts.background
+                    ? { url: normalizedUrl, background: true }
+                    : { url: normalizedUrl },
+                )
+                .catch(() => ({ ok: false as const, result: undefined }));
+              const createdTid =
+                createRes.ok && typeof createRes.result?.targetId === 'string'
+                  ? createRes.result.targetId.trim()
+                  : '';
+              if (createdTid) {
+                if (!opts.background) {
+                  void cdpBackend
+                    .cdpCommand('Target.activateTarget', { targetId: createdTid })
+                    .catch(() => undefined);
+                  void cdpBackend
+                    .cdpCommand('Page.bringToFront', {}, createdTid)
+                    .catch(() => undefined);
+                  if (cdpBackend.kind === 'vm') {
+                    void focusAndMaximizeWaylandChromium();
+                  }
+                }
+                return {
+                  ok: true,
+                  targetId: createdTid,
+                  mode: 'new_tab',
+                };
+              }
+
+              // Fallback when a minimal CDP mock does not implement Target.createTarget
+              const navOutcome = await Promise.race([
+                cdpBackend
+                  .cdpCommand<{ errorText?: string }>(
+                    'Page.navigate',
+                    { url: normalizedUrl },
+                    primary.targetId,
+                  )
+                  .then((res) => ({ kind: 'done' as const, res })),
+                sleep(650).then(() => ({ kind: 'timeout' as const })),
+              ]);
+              if (navOutcome.kind === 'done') {
+                if (!navOutcome.res.ok) {
+                  return {
+                    ok: false,
+                    error: redactSecretText(navOutcome.res.error ?? 'navigation_failed'),
+                  };
+                }
+                if (navOutcome.res.result?.errorText) {
+                  return {
+                    ok: false,
+                    error: redactSecretText(navOutcome.res.result.errorText),
+                  };
+                }
+              }
+              return {
+                ok: true,
+                targetId: primary.targetId,
+                previousUrl: primary.url,
+                mode: 'fast_navigate',
+              };
             }
           }
-        }
 
-        if (!usedFastPath) {
+          // Cold browser launch
           if (deps.hostBrowser?.isEnabled()) {
+            if (typeof deps.hostBrowser.openTab === 'function') {
+              const tabRes = await deps.hostBrowser.openTab(
+                normalizedUrl,
+                opts.background ? { background: true } : undefined,
+              );
+              if (tabRes && !tabRes.ok) {
+                return {
+                  ok: false,
+                  error: redactSecretText(tabRes.error ?? 'browser_launch_failed'),
+                };
+              }
+              return {
+                ok: true,
+                targetId:
+                  tabRes?.tab?.targetId ??
+                  tabRes?.tab?.id ??
+                  (tabRes?.activeTabId ?? undefined),
+                mode: 'cold_launch',
+              };
+            }
             const launched = await deps.hostBrowser.launchApp('chromium', [normalizedUrl]);
             if (launched && !launched.ok) {
               return {
                 ok: false,
-                actionSeq,
                 error: redactSecretText(launched.error ?? 'browser_launch_failed'),
-                elapsedMs: Date.now() - startedAt,
               };
             }
-            if (launched?.targetId) {
-              targetId = launched.targetId;
-            }
-          } else if (deps.vm) {
+            return {
+              ok: true,
+              targetId: launched?.targetId,
+              mode: 'cold_launch',
+            };
+          }
+
+          if (deps.vm) {
             deps.hostBrowser?.markWaylandActive?.();
             const launched = await deps.vm.launchApp('chromium', [normalizedUrl]);
             if (!launched.ok) {
               return {
                 ok: false,
-                actionSeq,
                 error: redactSecretText(launched.error ?? 'browser_launch_failed'),
-                elapsedMs: Date.now() - startedAt,
               };
             }
-            if (launched.targetId) {
-              targetId = launched.targetId;
+            if (!opts.background) {
+              void focusAndMaximizeWaylandChromium();
             }
-            void focusAndMaximizeWaylandChromium();
-          } else {
+            return {
+              ok: true,
+              targetId: launched.targetId,
+              mode: 'cold_launch',
+            };
+          }
+
+          return {
+            ok: false,
+            error: 'browser_runtime_unavailable',
+          };
+        };
+
+        const pollPageSummary = async (
+          initialTargetId: string | undefined,
+          normalizedUrl: string,
+          previousUrl: string | undefined,
+          pollDeadline: number,
+        ): Promise<{
+          targetId?: string;
+          url: string;
+          pageTitle: string;
+          topHeadlinesOrTextPreview: string[];
+          organicLinks?: string[];
+        }> => {
+          let targetId = initialTargetId;
+          let rawSummary: RawDomPageSummary | null = null;
+          const activeCdp = resolveCdpBackend();
+          if (activeCdp) {
+            do {
+              if (!targetId) {
+                const latestTargets = await activeCdp.cdpTargets();
+                const matched = latestTargets.find(
+                  (t) =>
+                    t.type === 'page' &&
+                    normalizeComparableUrl(t.url) === normalizeComparableUrl(normalizedUrl),
+                );
+                targetId = (
+                  matched ?? pickActiveOrPrimaryPageTarget(latestTargets, activeCdp.getActiveTabId())
+                )?.targetId;
+              }
+              if (targetId || activeCdp.kind === 'host-browser') {
+                const candidate = await evalCdpJson<RawDomPageSummary>(
+                  activeCdp.cdpCommand,
+                  READ_PAGE_SUMMARY_EXPR,
+                  targetId,
+                );
+                if (candidate) {
+                  rawSummary = candidate;
+                  if (isDomPageSummaryReady(candidate, normalizedUrl, previousUrl)) {
+                    break;
+                  }
+                }
+              }
+              if (Date.now() + 45 >= pollDeadline) break;
+              await sleep(45);
+            } while (Date.now() < pollDeadline);
+          }
+
+          const clean = sanitizeCompactPageSummary(rawSummary);
+          const topHeadlinesOrTextPreview =
+            clean.topItems.length > 0
+              ? clean.topItems
+              : clean.headings.length > 0
+                ? clean.headings
+                : clean.textPreview
+                  ? [clean.textPreview]
+                  : [];
+
+          return {
+            ...(targetId ? { targetId } : {}),
+            url: clean.url || normalizedUrl,
+            pageTitle: clean.title,
+            topHeadlinesOrTextPreview,
+            ...(clean.organicLinks.length > 0 ? { organicLinks: clean.organicLinks } : {}),
+          };
+        };
+
+        if (normalizedUrls.length === 1) {
+          const singleUrl = normalizedUrls[0]!;
+          const opened = await openSingleUrlTarget(singleUrl, {
+            replaceActive: input.replaceActive === true,
+            background: false,
+          });
+          if (!opened.ok) {
             return {
               ok: false,
               actionSeq,
-              error: 'browser_runtime_unavailable',
+              error: opened.error,
               elapsedMs: Date.now() - startedAt,
             };
           }
-        }
 
-        // Brief non-blocking readiness & DOM headline poll (`<= 900ms` total budget, never hanging!)
-        let rawSummary: RawDomPageSummary | null = null;
-        const activeCdp = resolveCdpBackend();
-        if (activeCdp) {
-          const pollDeadline = startedAt + 860;
-          while (Date.now() < pollDeadline) {
-            if (!targetId) {
-              const latestTargets = await activeCdp.cdpTargets();
-              targetId = pickPrimaryPageTarget(latestTargets)?.targetId;
-            }
-            if (targetId || activeCdp.kind === 'host-browser') {
-              const candidate = await evalCdpJson<RawDomPageSummary>(
-                activeCdp.cdpCommand,
-                READ_PAGE_SUMMARY_EXPR,
-                targetId,
-              );
-              if (candidate) {
-                rawSummary = candidate;
-                const stillOldUrl = Boolean(
-                  previousUrl &&
-                    previousUrl !== normalizedUrl &&
-                    candidate.url &&
-                    candidate.url === previousUrl,
-                );
-                const hasContent =
-                  Boolean(candidate.title && candidate.title.trim()) ||
-                  (candidate.topItems?.length ?? 0) > 0 ||
-                  (candidate.headings?.length ?? 0) > 0;
-                if (!stillOldUrl && candidate.readyState !== 'loading' && hasContent) {
-                  break;
-                }
+          const singlePollBudgetMs = isSearchEnginePageUrl(singleUrl) ? 2_400 : 860;
+          const summary = await pollPageSummary(
+            opened.targetId,
+            singleUrl,
+            opened.previousUrl,
+            Date.now() + singlePollBudgetMs,
+          );
+
+          // Single-query search auto-discovery: when open_url_or_app({ query }) finds safe distinct-domain
+          // organic results on the SERP, automatically open up to 2 complementary sources in background Niri columns
+          // without stealing focus or flashing the viewport!
+          if (
+            searchQueries.length === 1 &&
+            explicitRawUrls.length === 0 &&
+            input.replaceActive !== true &&
+            summary.organicLinks &&
+            summary.organicLinks.length > 0
+          ) {
+            const complementaryUrls = summary.organicLinks.slice(0, 2);
+            const expandedSlots: Array<{
+              url: string;
+              targetId?: string;
+              previousUrl?: string;
+            }> = [];
+            for (const compUrl of complementaryUrls) {
+              const compOpened = await openSingleUrlTarget(compUrl, {
+                replaceActive: false,
+                background: true,
+              });
+              if (compOpened.ok) {
+                expandedSlots.push({
+                  url: compUrl,
+                  targetId: compOpened.targetId,
+                  previousUrl: compOpened.previousUrl,
+                });
               }
             }
-            if (Date.now() + 45 >= pollDeadline) break;
-            await sleep(45);
+            if (expandedSlots.length > 0) {
+              const compDeadline = Date.now() + 900;
+              const expandedSources = await Promise.all(
+                expandedSlots.map((slot) =>
+                  pollPageSummary(slot.targetId, slot.url, slot.previousUrl, compDeadline),
+                ),
+              );
+              await notifyVisualMutation();
+              return {
+                ok: true,
+                actionSeq,
+                mode: 'search_multi_source',
+                query: searchQueries[0],
+                elapsedMs: Date.now() - startedAt,
+                ...(summary.targetId ? { targetId: summary.targetId } : {}),
+                url: summary.url,
+                pageTitle: summary.pageTitle,
+                topHeadlinesOrTextPreview: summary.topHeadlinesOrTextPreview,
+                discoveredUrls: expandedSlots.map((s) => s.url),
+                sources: [summary, ...expandedSources],
+              };
+            }
+          }
+
+          await notifyVisualMutation();
+
+          return {
+            ok: true,
+            actionSeq,
+            mode: opened.mode,
+            ...(searchQueries.length === 1 ? { query: searchQueries[0] } : {}),
+            elapsedMs: Date.now() - startedAt,
+            ...(summary.targetId ? { targetId: summary.targetId } : {}),
+            url: summary.url,
+            pageTitle: summary.pageTitle,
+            topHeadlinesOrTextPreview: summary.topHeadlinesOrTextPreview,
+          };
+        }
+
+        // Concurrent Multi-Source Opening (`urls.length >= 2`):
+        // Activate only the primary first source (`idx === 0`) and open 2nd+ sources in background (`background: true`)
+        // so Columns 1 & 2 populate side-by-side on the Niri strip with zero focus thrashing or strobe-flashing!
+        const openedSlots: Array<{
+          url: string;
+          targetId?: string;
+          previousUrl?: string;
+        }> = [];
+        let firstError: string | null = null;
+
+        for (let idx = 0; idx < normalizedUrls.length; idx += 1) {
+          const u = normalizedUrls[idx]!;
+          const opened = await openSingleUrlTarget(u, {
+            replaceActive: idx === 0 && input.replaceActive === true,
+            background: idx > 0,
+          });
+          if (opened.ok) {
+            openedSlots.push({
+              url: u,
+              targetId: opened.targetId,
+              previousUrl: opened.previousUrl,
+            });
+          } else if (!firstError) {
+            firstError = opened.error;
           }
         }
 
+        if (openedSlots.length === 0) {
+          return {
+            ok: false,
+            actionSeq,
+            error: firstError ?? 'navigation_failed',
+            elapsedMs: Date.now() - startedAt,
+          };
+        }
+
+        const hasSearchTarget = openedSlots.some((s) => isSearchEnginePageUrl(s.url));
+        const sharedDeadline = Date.now() + (hasSearchTarget ? 2_400 : 1_050);
+        const sources = await Promise.all(
+          openedSlots.map((slot) =>
+            pollPageSummary(slot.targetId, slot.url, slot.previousUrl, sharedDeadline),
+          ),
+        );
+
         await notifyVisualMutation();
-
-        const clean = sanitizeCompactPageSummary(rawSummary);
-        const topHeadlinesOrTextPreview =
-          clean.topItems.length > 0
-            ? clean.topItems
-            : clean.headings.length > 0
-              ? clean.headings
-              : clean.textPreview
-                ? [clean.textPreview]
-                : [];
-
+        const lead = sources[0]!;
         return {
           ok: true,
           actionSeq,
-          mode: usedFastPath ? 'fast_navigate' : 'cold_launch',
+          mode: 'multi_source_parallel',
+          ...(searchQueries.length > 0 ? { queries: searchQueries } : {}),
           elapsedMs: Date.now() - startedAt,
-          url: clean.url || normalizedUrl,
-          pageTitle: clean.title,
-          topHeadlinesOrTextPreview,
+          url: lead.url,
+          pageTitle: lead.pageTitle,
+          topHeadlinesOrTextPreview: lead.topHeadlinesOrTextPreview,
+          sources,
         };
       }
 
@@ -859,7 +1497,10 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       }
 
       const targets = await cdpBackend.cdpTargets();
-      const targetId = pickPrimaryPageTarget(targets)?.targetId;
+      const targetId = pickActiveOrPrimaryPageTarget(
+        targets,
+        cdpBackend.getActiveTabId(),
+      )?.targetId;
 
       if (input.action === 'read_page') {
         const [raw, interactive] = await Promise.all([
@@ -1216,7 +1857,10 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
 
       if (routeToHostBrowser && deps.hostBrowser) {
         const targets = await deps.hostBrowser.cdpTargets().catch(() => []);
-        const targetId = pickPrimaryPageTarget(targets)?.targetId;
+        const targetId = pickActiveOrPrimaryPageTarget(
+          targets,
+          deps.hostBrowser.getActiveTabId?.(),
+        )?.targetId;
         const beforeProbe = await probeInteractivePage(deps.hostBrowser.cdpCommand, targetId);
         void deps.hostBrowser.cdpCommand('Page.bringToFront', {}, targetId).catch(() => undefined);
 

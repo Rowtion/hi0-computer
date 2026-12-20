@@ -127,7 +127,7 @@ function createMockHostBrowser(options?: { available?: boolean }): MockHostBrows
       activeTabId: running ? activeTabId : null,
       tabs: running ? Array.from(tabs.values()) : [],
     }),
-    newTab: async (url?: string) => {
+    newTab: async (url?: string, options?: { background?: boolean }) => {
       let targetUrl = 'about:blank';
       if (url && url.trim()) {
         const checked = validateHostBrowserNavigationUrl(url);
@@ -149,6 +149,7 @@ function createMockHostBrowser(options?: { available?: boolean }): MockHostBrows
         const existing = Array.from(tabs.values())[0]!;
         existing.url = targetUrl;
         existing.title = targetUrl === 'about:blank' ? 'New Tab' : targetUrl;
+        existing.snapshotSeq = 1;
         tab = existing;
       } else {
         const id = `tab-${++tabSeq}`;
@@ -160,10 +161,13 @@ function createMockHostBrowser(options?: { available?: boolean }): MockHostBrows
           url: targetUrl,
           canGoBack: false,
           canGoForward: false,
+          snapshotSeq: 1,
         };
         tabs.set(id, tab);
       }
-      activeTabId = tab.id;
+      if (!options?.background || !activeTabId) {
+        activeTabId = tab.id;
+      }
       emitState();
       return {
         ok: true,
@@ -171,6 +175,13 @@ function createMockHostBrowser(options?: { available?: boolean }): MockHostBrows
         tab,
         activeTabId,
         tabs: Array.from(tabs.values()),
+      };
+    },
+    getTabSnapshot: async (targetId: string) => {
+      if (!running || !tabs.has(targetId)) return null;
+      return {
+        buffer: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+        seq: tabs.get(targetId)?.snapshotSeq ?? 1,
       };
     },
     activateTab: async (targetId: string) => {
@@ -384,6 +395,26 @@ function createMockHostBrowser(options?: { available?: boolean }): MockHostBrows
                       height: 32,
                     },
                   ],
+                },
+              },
+            } as T,
+          };
+        }
+        if (expr.includes('topItems')) {
+          const tab = tabs.get(resolvedTid);
+          const tabUrl = tab?.url ?? 'https://example.com/';
+          return {
+            ok: true,
+            targetId: resolvedTid,
+            result: {
+              result: {
+                value: {
+                  readyState: 'complete',
+                  url: tabUrl,
+                  title: `Summary Title: ${tabUrl}`,
+                  headings: [`Heading for ${tabUrl}`],
+                  topItems: [`Top story on ${tabUrl}`],
+                  textPreview: `Body digest for ${tabUrl}`,
                 },
               },
             } as T,
@@ -1789,5 +1820,276 @@ test('/ws/host-browser reports hasDesktopViewer=false for solo MCP side pane and
     mcpWs.close();
   } finally {
     await hub.close();
+  }
+});
+
+test('Niri multi-column routes: background POST /api/browser/tabs/new, GET /api/browser/tabs/snapshot JPEG preview, and multi-URL app_launch', async () => {
+  const mock = createMockHostBrowser({ available: true });
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    hostBrowser: mock.browser,
+  });
+
+  try {
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      'X-Hi0-Session-Token': hub.sessionToken,
+    };
+
+    // 1. Missing id on /api/browser/tabs/snapshot -> 400
+    const missingIdRes = await fetch(`http://127.0.0.1:${hub.port}/api/browser/tabs/snapshot`, {
+      headers: { 'X-Hi0-Session-Token': hub.sessionToken },
+    });
+    assert.equal(missingIdRes.status, 400);
+
+    // 2. Open Column 1 in foreground, then Column 2 with background: true -> activeTabId stays Column 1!
+    const col1Res = await fetch(`http://127.0.0.1:${hub.port}/api/browser/tabs/new`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ url: 'https://arxiv.org' }),
+    });
+    assert.equal(col1Res.status, 200);
+    const col1Json = (await col1Res.json()) as { activeTabId: string; tabs: Array<{ id: string }> };
+    const firstTabId = col1Json.activeTabId;
+    assert.equal(col1Json.tabs.length, 1);
+
+    const col2Res = await fetch(`http://127.0.0.1:${hub.port}/api/browser/tabs/new`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ url: 'https://huggingface.co', background: true }),
+    });
+    assert.equal(col2Res.status, 200);
+    const col2Json = (await col2Res.json()) as {
+      activeTabId: string;
+      tab: { id: string; url: string };
+      tabs: Array<{ id: string; url: string }>;
+    };
+    assert.equal(col2Json.tabs.length, 2);
+    assert.equal(col2Json.activeTabId, firstTabId, 'Background tab must not steal activeTabId');
+    assert.equal(col2Json.tab.url, 'https://huggingface.co/');
+
+    // 3. GET /api/browser/tabs/snapshot returns image/jpeg for open background column and 404 for unknown tab
+    const snapRes = await fetch(
+      `http://127.0.0.1:${hub.port}/api/browser/tabs/snapshot?id=${encodeURIComponent(col2Json.tab.id)}`,
+      { headers: { 'X-Hi0-Session-Token': hub.sessionToken } },
+    );
+    assert.equal(snapRes.status, 200);
+    assert.equal(snapRes.headers.get('content-type'), 'image/jpeg');
+    const snapBytes = new Uint8Array(await snapRes.arrayBuffer());
+    assert.equal(snapBytes[0], 0xff);
+    assert.equal(snapBytes[1], 0xd8);
+
+    const unknownSnapRes = await fetch(
+      `http://127.0.0.1:${hub.port}/api/browser/tabs/snapshot?id=tab-nonexistent`,
+      { headers: { 'X-Hi0-Session-Token': hub.sessionToken } },
+    );
+    assert.equal(unknownSnapRes.status, 404);
+
+    // 4. POST /api/apps/launch with multiple URLs grows multiple right-hand tabs without overwriting
+    const multiLaunchRes = await fetch(`http://127.0.0.1:${hub.port}/api/apps/launch`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        app: 'chromium',
+        args: ['https://techcrunch.com', 'https://simonwillison.net'],
+      }),
+    });
+    assert.equal(multiLaunchRes.status, 200);
+    const tabsAfter = await mock.browser.listTabs();
+    assert.equal(tabsAfter.tabs.length, 4);
+  } finally {
+    await hub.close();
+  }
+});
+
+test('Code Mode hi0.app.open_sources (__hi0_browser_open_sources__) claims host-browser surface, deduplicates & reuses tabs, extracts parallel DOM summaries, and blocks unsafe schemes', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-open-sources-'));
+  const mock = createMockHostBrowser({ available: true });
+  const vm = makeStubVm();
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    workspaceDir: wsDir,
+    initialControlState: 'AGENT_CONTROL',
+    vm,
+    hostBrowser: mock.browser,
+    codeModeSpawnSpec: (runnerPyCode: string) => ({
+      command: 'python3',
+      args: ['-u', '-c', runnerPyCode],
+      env: process.env,
+    }),
+  });
+
+  try {
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      'X-Hi0-Session-Token': hub.sessionToken,
+    };
+
+    // 1. Launch Wayland app `foot` first so activeSurface becomes 'wayland'
+    const footRes = await fetch(`http://127.0.0.1:${hub.port}/api/apps/launch`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ app: 'foot' }),
+    });
+    assert.equal(footRes.status, 200);
+
+    // 2. Register MCP client and call hi0_execute with Python hi0.app.open_sources([...]) + includeScreenshot: true
+    const regRes = await fetch(`http://127.0.0.1:${hub.port}/api/users`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ id: 'research-agent', displayName: 'Research Agent' }),
+    });
+    const regJson = (await regRes.json()) as { token: string };
+    const mcpHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${regJson.token}`,
+    };
+
+    const callExecute = async (code: string, includeScreenshot = false) => {
+      const res = await fetch(`http://127.0.0.1:${hub.port}/mcp?user=research-agent`, {
+        method: 'POST',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 10,
+          method: 'tools/call',
+          params: {
+            name: 'hi0_execute',
+            arguments: {
+              language: 'python',
+              includeScreenshot,
+              code,
+            },
+          },
+        }),
+      });
+      assert.equal(res.status, 200);
+      return (await res.json()) as {
+        result: {
+          isError?: boolean;
+          content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+        };
+      };
+    };
+
+    const firstExec = await callExecute(
+      `
+res = hi0.app.open_sources([
+    "https://arxiv.org/list/cs.AI/recent",
+    "https://huggingface.co/papers",
+    "https://arxiv.org/list/cs.AI/recent/",
+])
+hi0.result(res)
+`,
+      true,
+    );
+    const firstTextBlock = firstExec.result.content.find((c) => c.type === 'text');
+    const firstPayload = JSON.parse(firstTextBlock?.text ?? '{}') as {
+      ok: boolean;
+      data?: {
+        result?: {
+          mode: string;
+          sources: Array<{
+            targetId: string;
+            url: string;
+            mode: string;
+            pageTitle: string;
+            headings: string[];
+            topItems: string[];
+            topHeadlinesOrTextPreview: string[];
+          }>;
+        };
+      };
+    };
+    assert.equal(firstPayload.ok, true, `Expected ok, got ${firstTextBlock?.text}`);
+    assert.equal(firstPayload.data?.result?.mode, 'multi_source_parallel');
+    const openedSources = firstPayload.data?.result?.sources ?? [];
+    assert.equal(openedSources.length, 2, 'Trailing-slash duplicate URL must be deduplicated');
+    assert.equal(openedSources[0]?.url, 'https://arxiv.org/list/cs.AI/recent');
+    assert.equal(openedSources[1]?.url, 'https://huggingface.co/papers');
+    assert.match(openedSources[0]?.pageTitle ?? '', /Summary Title: https:\/\/arxiv\.org/);
+    assert.match(
+      (openedSources[1]?.topHeadlinesOrTextPreview ?? []).join(' '),
+      /Top story on https:\/\/huggingface\.co\/papers/,
+    );
+
+    // First column stays active (`tab-1`) while 2nd column opened in background (`tab-2`)
+    const tabsState = await mock.browser.listTabs();
+    assert.equal(tabsState.tabs.length, 2);
+    assert.equal(tabsState.activeTabId, tabsState.tabs[0]?.id);
+
+    // Confirm activeSurface switched from 'wayland' back to 'host-browser' (screenshot comes from mock host browser!)
+    const imageBlock = firstExec.result.content.find((c) => c.type === 'image');
+    assert.ok(imageBlock?.data, 'Expected post-execution screenshot content block');
+
+    // 3. Re-opening an already-open URL via hi0.app.open_sources reuses & activates tab-2 without spawning tab-3
+    const reuseExec = await callExecute(`
+reused = hi0.app.open_sources(["https://huggingface.co/papers/"])
+hi0.result(reused)
+`);
+    const reusePayload = JSON.parse(reuseExec.result.content[0]?.text ?? '{}') as {
+      ok: boolean;
+      data?: {
+        result?: {
+          mode: string;
+          sources: Array<{ mode: string; targetId: string }>;
+        };
+      };
+    };
+    assert.equal(reusePayload.ok, true);
+    assert.equal(reusePayload.data?.result?.mode, 'reuse_tab');
+    assert.equal(reusePayload.data?.result?.sources[0]?.mode, 'reuse_tab');
+    const tabsAfterReuse = await mock.browser.listTabs();
+    assert.equal(tabsAfterReuse.tabs.length, 2, 'Must reuse existing tab without spawning duplicate');
+    assert.equal(tabsAfterReuse.activeTabId, tabsAfterReuse.tabs[1]?.id, 'Must activate reused tab-2');
+
+    // 4. Search discovery via hi0.app.open_sources(queries=[...]) opens parallel search columns cleanly
+    const searchExec = await callExecute(`
+searched = hi0.app.open_sources(queries=["Wayland HDR protocol", "Niri scrollable tiling"])
+hi0.result(searched)
+`);
+    const searchPayload = JSON.parse(searchExec.result.content[0]?.text ?? '{}') as {
+      ok: boolean;
+      data?: {
+        result?: {
+          mode: string;
+          queries?: string[];
+          sources: Array<{ url: string }>;
+        };
+      };
+    };
+    assert.equal(searchPayload.ok, true);
+    assert.equal(searchPayload.data?.result?.mode, 'multi_source_parallel');
+    assert.deepEqual(searchPayload.data?.result?.queries, [
+      'Wayland HDR protocol',
+      'Niri scrollable tiling',
+    ]);
+    assert.equal(
+      searchPayload.data?.result?.sources[0]?.url,
+      'https://duckduckgo.com/?q=Wayland%20HDR%20protocol',
+    );
+    assert.equal(
+      searchPayload.data?.result?.sources[1]?.url,
+      'https://duckduckgo.com/?q=Niri%20scrollable%20tiling',
+    );
+
+    // 5. Disallowed scheme fails closed with ACTION_BLOCKED
+    const blockedExec = await callExecute(`
+hi0.app.open_sources(["javascript:alert(1)"])
+`);
+    const blockedPayload = JSON.parse(blockedExec.result.content[0]?.text ?? '{}') as {
+      ok: boolean;
+      data?: { stderrTail?: string };
+    };
+    assert.equal(blockedPayload.ok, false);
+    assert.match(
+      blockedPayload.data?.stderrTail ?? '',
+      /Disallowed URL scheme|ACTION_BLOCKED|Unsupported|Blocked/i,
+    );
+  } finally {
+    await hub.close();
+    rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

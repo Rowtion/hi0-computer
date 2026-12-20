@@ -1822,3 +1822,185 @@ test('Duplex sidecar ask + turn.heartbeat SSE reducer & store preserve active wo
   resetManagedAgentStoreForTest();
   setMcpViewerTokenForTest(null);
 });
+
+test('Shell convergence: ambient top Dynamic Island hides during idle & built-in Agent runs, surfaces on Needs You/intervention, and Spirit Orb preserves E-v13 matte sphere + capsule eyes + 6-anchor magnetic snapping + top-right inward avoidance', async () => {
+  const {
+    AgentActivityDrawer,
+    shouldShowAmbientDynamicIsland,
+  } = await import('../src/agent-island/AgentActivityDrawer');
+  const { ZeroSpiritOrb, resolveZeroOrbState } = await import(
+    '../src/managed-agent/ZeroSpiritOrb'
+  );
+  const {
+    ORB_TOP_ISLAND_EXCLUSION_HALF_PX,
+    SPIRIT_ORB_MAGNETIC_ANCHORS,
+    SpiritOrbDock,
+    anchorToRailPosition,
+    resolveMagneticAnchorPoints,
+    resolveSafeRailPoint,
+    snapPointToMagneticAnchor,
+  } = await import('../src/managed-agent/SpiritOrbDock');
+
+  // 1. Dynamic Island ambient quiet mode: hidden during idle & built-in Agent runs, surfaces on Needs You / Takeover / Blocked / Paused / Locked / Toast / Open
+  assert.equal(
+    shouldShowAmbientDynamicIsland({
+      ambientHidden: true,
+      open: false,
+      needsYouCount: 0,
+      hasBlockedDomain: false,
+      isBlocked: false,
+      isPaused: false,
+      isLockedMode: false,
+      toastCount: 0,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowAmbientDynamicIsland({
+      ambientHidden: true,
+      open: false,
+      needsYouCount: 1,
+      hasBlockedDomain: false,
+      isBlocked: false,
+      isPaused: false,
+      isLockedMode: false,
+      toastCount: 0,
+    }),
+    true,
+  );
+
+  const baseDrawerProps = {
+    open: false,
+    onOpenChange: () => undefined,
+    controlState: 'AGENT_CONTROL' as const,
+    entries: [],
+    recentOutputs: [],
+    recentClientCount: 0,
+    mcpClientsLoaded: true,
+    connectedAgentCount: 1,
+    managedRunning: true,
+    managedStatusSummary: 'hi0_execute · fetching sources',
+    blockedNotice: null,
+    onDismissBlocked: () => undefined,
+    onHandback: () => undefined,
+    onLockHuman: () => undefined,
+    onOpenOutput: () => undefined,
+  };
+
+  const quietRunningHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...baseDrawerProps,
+      ambientHidden: true,
+    }),
+  );
+  assert.equal(
+    quietRunningHtml,
+    '',
+    'Top Dynamic Island must stay completely hidden during built-in Agent execution when ambientHidden=true',
+  );
+
+  const interventionHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...baseDrawerProps,
+      ambientHidden: true,
+      controlState: 'AWAITING_HUMAN',
+      takeoverReason: 'Complete CAPTCHA to continue',
+    }),
+  );
+  assert.match(interventionHtml, /hi0-di-shell/);
+  assert.match(interventionHtml, /Complete CAPTCHA to continue/);
+
+  // 2. Spirit Orb E-v13 restrained 9-state machine (speaking uses floating 3D capsule eyes; zero ^ ^ celebrate crescent eyes and zero top specular glare)
+  assert.equal(
+    resolveZeroOrbState({ isRunning: false, isSpeaking: true, liveVoiceActive: true }),
+    'speaking',
+  );
+  const speakingHtml = renderToStaticMarkup(
+    React.createElement(ZeroSpiritOrb, { state: 'speaking', interactive: false }),
+  );
+  assert.match(speakingHtml, /data-visual="speaking"/);
+  assert.match(
+    speakingHtml,
+    /class="zero-orb__eyes"[^>]*style="display:inline"/,
+    'speaking state must keep dignified E-v13 floating 3D vertical capsule eyes',
+  );
+  assert.match(
+    speakingHtml,
+    /class="zero-orb__eyes-path"[^>]*style="display:none"/,
+    'speaking state must not switch to path crescent eyes',
+  );
+
+  const orbSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/ZeroSpiritOrb.tsx'),
+    'utf8',
+  );
+  assert.doesNotMatch(
+    orbSrc,
+    /\bhappyCrescentPath\b|\bcelebrate\b|\bspecCrown\b|\bsilkSheen\b/,
+    'E-v13 Spirit Orb must keep zero ^ ^ happy crescent eyes and zero top specular glare',
+  );
+
+  // 3. 6-Anchor Magnetic Snapping (4 corners + top/bottom center) & Top-Right Inward Avoidance
+  const vp = { width: 1440, height: 900 };
+  const anchors = resolveMagneticAnchorPoints(vp, { topIslandVisible: false });
+  assert.deepEqual(
+    anchors.map((a) => a.anchor),
+    [...SPIRIT_ORB_MAGNETIC_ANCHORS],
+  );
+
+  assert.equal(snapPointToMagneticAnchor(60, 80, vp).anchor, 'top-left');
+  assert.equal(snapPointToMagneticAnchor(725, 70, vp).anchor, 'top-center');
+  assert.equal(snapPointToMagneticAnchor(1390, 95, vp).anchor, 'top-right');
+  assert.equal(snapPointToMagneticAnchor(80, 840, vp).anchor, 'bottom-left');
+  assert.equal(snapPointToMagneticAnchor(710, 860, vp).anchor, 'bottom-center');
+  assert.equal(snapPointToMagneticAnchor(1400, 850, vp).anchor, 'bottom-right');
+
+  // Top-center sits at true x = vw/2 when top banner is hidden, and shifts clear when top banner is visible
+  const topCenterClean = resolveSafeRailPoint(anchorToRailPosition('top-center'), vp, {
+    topIslandVisible: false,
+  });
+  assert.equal(topCenterClean.x, vp.width / 2);
+  const topCenterAvoid = resolveSafeRailPoint(anchorToRailPosition('top-center'), vp, {
+    topIslandVisible: true,
+  });
+  assert.ok(Math.abs(topCenterAvoid.x - vp.width / 2) >= ORB_TOP_ISLAND_EXCLUSION_HALF_PX);
+
+  // Top-right corner anchor points all tooltips/captions/panel INWARD (leftward & downward)
+  const topRightPt = resolveSafeRailPoint(anchorToRailPosition('top-right'), vp, {
+    topIslandVisible: false,
+  });
+  assert.equal(topRightPt.anchor, 'top-right');
+  assert.equal(topRightPt.verticalZone, 'top');
+  assert.equal(topRightPt.horizontalAlign, 'right');
+  assert.equal(topRightPt.panelSide, 'right');
+  assert.equal(topRightPt.tooltipPlacement, 'left');
+
+  // Verify Capsule running state exposes inline Stop control directly on the Spirit Orb
+  const runningCapsuleHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: true,
+      initialStage: 'capsule',
+      session: {
+        id: 'sess_run_orb',
+        agentId: 'default-operator',
+        title: 'Research sources',
+        status: 'running',
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        createdAt: 100,
+        updatedAt: 200,
+        messages: [],
+      },
+      streaming: null,
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+    }),
+  );
+  assert.match(runningCapsuleHtml, /hi0-spirit-capsule__stop-btn/);
+});

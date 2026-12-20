@@ -116,6 +116,8 @@ class _AppNamespace:
         return _rpc("app_list", {})
 
     def launch(self, app, args=None, layout=None, bounds=None, include_observe=False, **extra):
+        if isinstance(app, (list, tuple)):
+            return self.open_sources(list(app))
         params = {"app": app, **extra}
         if args is not None:
             params["args"] = args
@@ -126,6 +128,21 @@ class _AppNamespace:
         if include_observe:
             params["includeObserve"] = True
         return _rpc("app_launch", params)
+
+    def open_sources(self, urls=None, replace_active=False, query=None, queries=None):
+        """Open 2-6 complementary web URLs and/or search queries concurrently in side-by-side Niri stage columns without screen-flashing and return {'ok': True, 'sources': [...]} with each page's DOM summary."""
+        if isinstance(urls, str):
+            urls = [urls]
+        params = {
+            "urls": [str(u) for u in (urls or [])],
+            "replaceActive": bool(replace_active),
+        }
+        if query is not None and str(query).strip():
+            params["query"] = str(query).strip()
+        if queries is not None:
+            q_list = [queries] if isinstance(queries, str) else list(queries)
+            params["queries"] = [str(q).strip() for q in q_list if str(q).strip()]
+        return _rpc("__hi0_browser_open_sources__", params)
 
     def window(self, action, app=None, window_id=None, layout=None, bounds=None, url=None, **extra):
         params = {"action": action, **extra}
@@ -646,9 +663,28 @@ const hi0 = {
   app: {
     list: () => rpc('app_list', {}),
     launch: (app, opts = {}) => {
+      if (Array.isArray(app)) return rpc('__hi0_browser_open_sources__', { urls: app });
       if (typeof opts === 'string') return rpc('app_launch', { app, args: [opts] });
       if (Array.isArray(opts)) return rpc('app_launch', { app, args: opts });
       return rpc('app_launch', { app, ...opts });
+    },
+    openSources: (urls, opts = {}) => {
+      if (urls && typeof urls === 'object' && !Array.isArray(urls)) {
+        return rpc('__hi0_browser_open_sources__', urls);
+      }
+      return rpc('__hi0_browser_open_sources__', {
+        urls: urls == null ? [] : Array.isArray(urls) ? urls : [urls],
+        ...(opts || {}),
+      });
+    },
+    open_sources: (urls, opts = {}) => {
+      if (urls && typeof urls === 'object' && !Array.isArray(urls)) {
+        return rpc('__hi0_browser_open_sources__', urls);
+      }
+      return rpc('__hi0_browser_open_sources__', {
+        urls: urls == null ? [] : Array.isArray(urls) ? urls : [urls],
+        ...(opts || {}),
+      });
     },
     window: (action, opts = {}) => rpc('app_window', { action, ...opts }),
     expose: (name, port) => rpc('__hi0_dev_port_expose__', { name: String(name), port: Number(port) }),
@@ -1268,6 +1304,7 @@ hi0 SDK (pre-imported in hi0_execute for both Python and JavaScript):
   hi0.result(value)                                    # Return concise structured summary (JS can also just \`return value\`)
   hi0.app.list()                                       # Live windows[{windowId, appId, title, ...}], installed apps, linkedFolders, devPorts
   hi0.app.launch(app, args?, layout?, bounds?)         # Launch app/URL/file ("maximize"|"left"|"right"|"center")
+  hi0.app.open_sources(urls?, query=?, queries=?)      # Open 2-6 URLs and/or search queries concurrently in parallel Niri columns without viewport flashing (JS: openSources)
   hi0.app.window(action, app?, windowId?, layout?)     # focus|close|minimize|maximize|bounds|navigate|list (accepts @w1 short refs!)
   hi0.app.expose(name, port) / hi0.app.unexpose(name)  # Bind/remove named preview URL \`http://<name>.hi0.localhost:<hubPort>\` for a container dev server
   hi0.app.allow_oauth_callback(port, ttl_sec=300)      # Tunnel Host Browser \`http://localhost:<port>/*\` OAuth callbacks safely into container \`127.0.0.1:<port>\` (JS: allowOAuthCallback / revokeOAuthCallback)

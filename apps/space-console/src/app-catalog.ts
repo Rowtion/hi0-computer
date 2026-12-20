@@ -120,6 +120,10 @@ export type LauncherTab = 'all' | 'installed';
 const HIDDEN_DESKTOP_IDS = new Set([
   'footclient',
   'foot-server',
+  'org.codeberg.dnkl.footclient',
+  'org-codeberg-dnkl-footclient',
+  'org.codeberg.dnkl.foot-server',
+  'org-codeberg-dnkl-foot-server',
 ]);
 
 export const DEFAULT_GUEST_APPS: GuestAppInfo[] = [
@@ -147,7 +151,16 @@ export const DEFAULT_GUEST_APPS: GuestAppInfo[] = [
 
 export function isDesktopGuiApp(app: Pick<GuestAppInfo, 'id' | 'kind'>): boolean {
   if (app.kind === 'cli' || (app.kind as string | undefined) === 'webapp') return false;
-  if (HIDDEN_DESKTOP_IDS.has(app.id.toLowerCase())) return false;
+  const cleanId = app.id.trim().toLowerCase().replace(/\.desktop$/, '');
+  if (
+    HIDDEN_DESKTOP_IDS.has(cleanId) ||
+    cleanId.endsWith('.footclient') ||
+    cleanId.endsWith('-footclient') ||
+    cleanId.endsWith('.foot-server') ||
+    cleanId.endsWith('-foot-server')
+  ) {
+    return false;
+  }
   return true;
 }
 

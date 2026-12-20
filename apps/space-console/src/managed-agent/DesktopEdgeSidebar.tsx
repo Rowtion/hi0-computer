@@ -1,6 +1,8 @@
 import {
   AppWindow,
+  ArrowLeft,
   Check,
+  ChevronRight,
   ExternalLink,
   FolderOutput,
   MessageSquare,
@@ -39,6 +41,7 @@ import { deleteManagedSession, renameManagedSession } from './useManagedAgent';
 import './desktop-sidebar.css';
 
 export type DesktopSidebarTab = 'outputs' | 'sessions' | 'apps';
+export type DesktopSidebarView = 'home' | DesktopSidebarTab;
 
 export interface DesktopEdgeSidebarProps {
   visible: boolean;
@@ -76,7 +79,62 @@ export interface DesktopEdgeSidebarProps {
   onOpenWallpapers?: () => void;
 }
 
-const EXCLUDED_SIDEBAR_APP_IDS = new Set(['wallpapers', 'launchpad']);
+const EXCLUDED_SIDEBAR_APP_IDS = new Set([
+  'wallpapers',
+  'launchpad',
+  '__hi0_launcher__',
+  'launcher',
+  '__hi0_settings__',
+  'settings',
+  'system-settings',
+  'footclient',
+  'foot-server',
+  'org.codeberg.dnkl.footclient',
+  'org-codeberg-dnkl-footclient',
+  'org.codeberg.dnkl.foot-server',
+  'org-codeberg-dnkl-foot-server',
+]);
+
+function stripDesktopSuffix(rawId: string): string {
+  return rawId.trim().toLowerCase().replace(/\.desktop$/, '');
+}
+
+function isExcludedSidebarAppId(rawId: string): boolean {
+  const cleanId = stripDesktopSuffix(rawId);
+  if (!cleanId || EXCLUDED_SIDEBAR_APP_IDS.has(cleanId)) return true;
+  return (
+    cleanId.endsWith('.footclient') ||
+    cleanId.endsWith('-footclient') ||
+    cleanId.endsWith('.foot-server') ||
+    cleanId.endsWith('-foot-server')
+  );
+}
+
+function resolveCanonicalSidebarAppId(app: GuestAppInfo, rawId: string): string {
+  const cleanId = stripDesktopSuffix(rawId);
+  if (
+    cleanId === 'foot' ||
+    cleanId === 'terminal' ||
+    cleanId === 'x-terminal-emulator' ||
+    cleanId === 'org.codeberg.dnkl.foot' ||
+    cleanId === 'org-codeberg-dnkl-foot' ||
+    cleanId.endsWith('.foot') ||
+    cleanId.endsWith('-foot') ||
+    (app.wmAppIds ?? []).some((w) => w.trim().toLowerCase() === 'foot') ||
+    (app.title ?? '').trim().toLowerCase() === 'foot'
+  ) {
+    return 'foot';
+  }
+  if (
+    cleanId === 'chromium' ||
+    cleanId === 'chromium-browser' ||
+    cleanId === 'org.chromium.chromium' ||
+    cleanId === 'org-chromium-chromium'
+  ) {
+    return 'chromium';
+  }
+  return cleanId;
+}
 
 export function isActiveManagedSessionStatus(status: ManagedSessionStatus): boolean {
   return status === 'running' || status === 'waiting_question' || status === 'waiting_human';
@@ -87,13 +145,28 @@ export function deduplicateSidebarApps(apps: readonly GuestAppInfo[]): GuestAppI
   for (const app of apps) {
     if (!isDesktopGuiApp(app) || app.installed === false) continue;
     const rawId = app.id.trim().toLowerCase();
-    if (!rawId || EXCLUDED_SIDEBAR_APP_IDS.has(rawId)) continue;
-    const canonicalId = rawId === 'terminal' ? 'foot' : rawId;
+    if (isExcludedSidebarAppId(rawId)) continue;
+    const canonicalId = resolveCanonicalSidebarAppId(app, rawId);
+    const normalizedApp =
+      canonicalId === 'foot' || canonicalId === 'chromium' ? { ...app, id: canonicalId } : app;
     const existing = byCanonicalId.get(canonicalId);
     if (!existing) {
-      byCanonicalId.set(canonicalId, app);
-    } else if (!existing.running && app.running) {
-      byCanonicalId.set(canonicalId, { ...existing, running: true, pid: app.pid ?? existing.pid });
+      byCanonicalId.set(canonicalId, normalizedApp);
+    } else {
+      const preferIncomingBase =
+        existing.kind !== 'builtin' && normalizedApp.kind === 'builtin';
+      const base = preferIncomingBase ? normalizedApp : existing;
+      const running = existing.running || normalizedApp.running;
+      const pid =
+        (existing.running ? existing.pid : null) ??
+        (normalizedApp.running ? normalizedApp.pid : null) ??
+        existing.pid ??
+        normalizedApp.pid;
+      byCanonicalId.set(canonicalId, {
+        ...base,
+        running,
+        pid,
+      });
     }
   }
 
@@ -277,7 +350,7 @@ export function DesktopEdgeSidebar({
   activeSessionId,
   widgetCount,
   hasUpdateAvailable = false,
-  defaultTab = 'outputs',
+  defaultTab,
   tab: controlledTab,
   onTabChange,
   defaultSessionQuery = '',
@@ -298,8 +371,13 @@ export function DesktopEdgeSidebar({
 }: DesktopEdgeSidebarProps) {
   const { t, locale } = useI18n();
   const baseId = useId();
-  const [uncontrolledTab, setUncontrolledTab] = useState<DesktopSidebarTab>(defaultTab);
-  const currentTab = controlledTab ?? uncontrolledTab;
+  const hasExplicitTabMode = controlledTab !== undefined || defaultTab !== undefined;
+  const [uncontrolledView, setUncontrolledView] = useState<DesktopSidebarView>(
+    () => controlledTab ?? defaultTab ?? 'home',
+  );
+  const currentView: DesktopSidebarView = controlledTab ?? uncontrolledView;
+  const currentTab: DesktopSidebarTab =
+    currentView === 'home' ? 'outputs' : currentView;
 
   const [appQuery, setAppQuery] = useState(defaultAppQuery);
   const [sessionQuery, setSessionQuery] = useState(defaultSessionQuery);
@@ -321,18 +399,27 @@ export function DesktopEdgeSidebar({
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const skipNextBlurCommitRef = useRef(false);
 
-  const handleSetTab = useCallback(
-    (next: DesktopSidebarTab) => {
+  const handleSetView = useCallback(
+    (next: DesktopSidebarView) => {
       if (controlledTab === undefined) {
-        setUncontrolledTab(next);
+        setUncontrolledView(next);
       }
-      onTabChange?.(next);
+      if (next !== 'home') {
+        onTabChange?.(next);
+      }
       setInteraction((prev) => reduceSidebarSessionInteraction(prev, { type: 'reset' }));
     },
     [controlledTab, onTabChange],
   );
 
-  // Clear ephemeral inline edit/delete states when drawer closes
+  const handleSetTab = useCallback(
+    (next: DesktopSidebarTab) => {
+      handleSetView(next);
+    },
+    [handleSetView],
+  );
+
+  // Clear ephemeral inline edit/delete states (and return drill-down to 3-section home) when drawer closes
   useEffect(() => {
     if (!open) {
       setInteraction((prev) =>
@@ -340,8 +427,11 @@ export function DesktopEdgeSidebar({
           ? reduceSidebarSessionInteraction(prev, { type: 'reset' })
           : prev,
       );
+      if (!hasExplicitTabMode && controlledTab === undefined) {
+        setUncontrolledView('home');
+      }
     }
-  }, [open]);
+  }, [controlledTab, hasExplicitTabMode, open]);
 
   // Focus inline rename input when entering rename mode
   useEffect(() => {
@@ -360,9 +450,9 @@ export function DesktopEdgeSidebar({
     [outputs],
   );
 
-  // Lazily load concise text/CSV snippets for visible doc & data cards when Outputs drawer is open
+  // Lazily load concise text/CSV snippets for visible doc & data cards when Outputs section/tab is open
   useEffect(() => {
-    if (!visible || !open || currentTab !== 'outputs') return;
+    if (!visible || !open || (currentView !== 'outputs' && currentView !== 'home')) return;
     const signal = { cancelled: false };
     const candidates = sortedFileOutputs
       .filter((item) => canFetchTextSnippet(item.name))
@@ -396,7 +486,7 @@ export function DesktopEdgeSidebar({
     return () => {
       signal.cancelled = true;
     };
-  }, [visible, open, currentTab, sortedFileOutputs]);
+  }, [visible, open, currentView, sortedFileOutputs]);
 
   const dedupedApps = useMemo(() => deduplicateSidebarApps(apps), [apps]);
 
@@ -502,13 +592,165 @@ export function DesktopEdgeSidebar({
     [onDeleteSession],
   );
 
+  const orderedHomeSessions = useMemo(
+    () => [...groupedSessions.active, ...groupedSessions.recent],
+    [groupedSessions.active, groupedSessions.recent],
+  );
+
   if (!visible) {
     return null;
   }
 
   const badgeCount = unseenOutputsCount + (hasUpdateAvailable ? 1 : 0);
 
-  const renderSessionCard = (sess: ManagedSessionSummary) => {
+  const renderOutputCardItem = (item: LiveWorkspaceOutput, compact = false) => {
+    const rel = normalizeWorkspaceRel(item.path);
+    const kind = deliverableBoardKind(item.name);
+    const kindMeta = deliverableKindMeta(kind, t);
+    const displayTitle = formatOutputCardTitle(item);
+    const ext = extractFileExtension(item.name).replace(/^\./, '').toUpperCase();
+    const isImg = isImageOutputItem(item) && !failedThumbs[rel];
+    const cacheKey = buildSnippetCacheKey(rel, item.mtimeMs);
+    const snippet =
+      snippets[cacheKey] ??
+      (canFetchTextSnippet(item.name) ? getCachedSnippet(rel, item.mtimeMs) : undefined);
+    const miniSheet =
+      kind === 'data' && snippet
+        ? parseDelimitedRows(
+            snippet,
+            extractFileExtension(item.name) === '.tsv' ? '\t' : ',',
+            3,
+          ).map((row) => row.slice(0, 3))
+        : null;
+    const ts = item.mtimeMs || item.createdAtMs || 0;
+    const relTime = formatSidebarRelativeTime(ts, locale, t);
+    const sizeLabel = item.size > 0 ? formatByteSize(item.size) : '';
+    const statsParts = compact ? [relTime || sizeLabel].filter(Boolean) : [sizeLabel, relTime].filter(Boolean);
+
+    return (
+      <li key={item.path}>
+        <button
+          type="button"
+          className="hi0-dsidebar__out-card"
+          data-output-kind={kind}
+          data-compact={compact ? 'true' : undefined}
+          data-action="open-output-card"
+          title={`${displayTitle} (${item.name})`}
+          onClick={() => {
+            onOpenChange(false);
+            onOpenOutputItem(item.path, sortedFileOutputs);
+          }}
+        >
+          <div className="hi0-dsidebar__out-stage">
+            {isImg ? (
+              <img
+                src={buildOutputThumbUrl(item.previewPath || item.path, item.mtimeMs, 520)}
+                alt={displayTitle}
+                loading="lazy"
+                decoding="async"
+                draggable={false}
+                className="hi0-dsidebar__out-img"
+                onError={() => setFailedThumbs((prev) => ({ ...prev, [rel]: true }))}
+              />
+            ) : kind === 'web' ? (
+              <div className="hi0-dsidebar__out-web" aria-hidden="true">
+                <div className="hi0-dsidebar__out-web-bar">
+                  <span className="hi0-dsidebar__out-web-dot" />
+                  <span className="hi0-dsidebar__out-web-dot" />
+                  <span className="hi0-dsidebar__out-web-dot" />
+                  <span className="hi0-dsidebar__out-web-file">{item.name}</span>
+                </div>
+                <div className="hi0-dsidebar__out-web-canvas">
+                  <OutputFileIcon name={item.name} size={18} />
+                  <div className="hi0-dsidebar__out-web-blocks">
+                    <span className="hi0-dsidebar__out-web-block hi0-dsidebar__out-web-block--wide" />
+                    <span className="hi0-dsidebar__out-web-block" />
+                    <span className="hi0-dsidebar__out-web-block" />
+                  </div>
+                </div>
+              </div>
+            ) : kind === 'data' ? (
+              <div className="hi0-dsidebar__out-paper" aria-hidden="true">
+                <div className="hi0-dsidebar__out-paper-head">
+                  <span className="hi0-dsidebar__out-paper-file">{item.name}</span>
+                  <span className="hi0-dsidebar__out-paper-ext">{ext || 'DATA'}</span>
+                </div>
+                <div className="hi0-dsidebar__out-grid">
+                  {(miniSheet && miniSheet.length > 0
+                    ? miniSheet
+                    : [
+                        ['', '', ''],
+                        ['', '', ''],
+                        ['', '', ''],
+                      ]
+                  ).map((row, ri) => (
+                    <div key={ri} className="hi0-dsidebar__out-grid-row">
+                      {[0, 1, 2].map((ci) => (
+                        <span key={ci} className="hi0-dsidebar__out-grid-cell">
+                          {miniSheet && miniSheet.length > 0 ? (
+                            row[ci] || '—'
+                          ) : (
+                            <span className="hi0-dsidebar__out-grid-bar" />
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="hi0-dsidebar__out-paper" aria-hidden="true">
+                <div className="hi0-dsidebar__out-paper-head">
+                  <span className="hi0-dsidebar__out-paper-file">{item.name}</span>
+                  <span className="hi0-dsidebar__out-paper-ext">{ext || 'DOC'}</span>
+                </div>
+                {snippet ? (
+                  <div className="hi0-dsidebar__out-lines">
+                    {snippet
+                      .split(/\r?\n/)
+                      .map((l) => l.replace(/^#+\s*/, '').trim())
+                      .filter(Boolean)
+                      .slice(0, compact ? 2 : 3)
+                      .map((line, li) => (
+                        <span key={li} className="hi0-dsidebar__out-line-text">
+                          {line}
+                        </span>
+                      ))}
+                  </div>
+                ) : (
+                  <div className="hi0-dsidebar__out-rules">
+                    <span className="hi0-dsidebar__out-rule hi0-dsidebar__out-rule--title" />
+                    <span className="hi0-dsidebar__out-rule" />
+                    <span className="hi0-dsidebar__out-rule hi0-dsidebar__out-rule--mid" />
+                    {!compact ? (
+                      <span className="hi0-dsidebar__out-rule hi0-dsidebar__out-rule--short" />
+                    ) : null}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="hi0-dsidebar__out-body">
+            <span className="hi0-dsidebar__out-title">{displayTitle}</span>
+            <div className="hi0-dsidebar__out-meta">
+              <span className="hi0-dsidebar__kind-pill" data-kind={kind}>
+                <OutputFileIcon name={item.name} size={11} />
+                <span>{kindMeta.label}</span>
+              </span>
+              {statsParts.length > 0 ? (
+                <span className="hi0-dsidebar__out-stats tabular-nums">
+                  {statsParts.join(' · ')}
+                </span>
+              ) : null}
+            </div>
+          </div>
+        </button>
+      </li>
+    );
+  };
+
+  const renderSessionCard = (sess: ManagedSessionSummary, compactRow = false) => {
     const isSelected = sess.id === activeSessionId;
     const isEditing = interaction.editingSessionId === sess.id;
     const isConfirmingDelete = interaction.confirmDeleteSessionId === sess.id;
@@ -531,6 +773,7 @@ export function DesktopEdgeSidebar({
           className="hi0-dsidebar__session-card"
           data-session-id={sess.id}
           data-status={sess.status}
+          data-compact={compactRow ? 'true' : undefined}
           data-selected={isSelected || undefined}
           data-editing={isEditing || undefined}
           data-confirming-delete={isConfirmingDelete || undefined}
@@ -603,30 +846,46 @@ export function DesktopEdgeSidebar({
                     aria-hidden="true"
                   />
                   <span className="hi0-dsidebar__session-title">{resolvedTitle}</span>
-                </span>
-
-                {preview ? (
-                  <span className="hi0-dsidebar__session-preview">{preview}</span>
-                ) : null}
-
-                <span className="hi0-dsidebar__session-meta">
-                  <span className="hi0-dsidebar__session-tags">
-                    {statusText ? (
+                  {compactRow ? (
+                    statusText ? (
                       <span
                         className="hi0-dsidebar__session-status-tag"
                         data-status={sess.status}
                       >
                         {statusText}
                       </span>
-                    ) : null}
-                    {sess.model ? (
-                      <span className="hi0-dsidebar__session-model">{sess.model}</span>
-                    ) : null}
-                  </span>
-                  {relTime ? (
-                    <span className="hi0-dsidebar__session-time tabular-nums">{relTime}</span>
+                    ) : relTime ? (
+                      <span className="hi0-dsidebar__session-time hi0-dsidebar__session-time--inline tabular-nums">
+                        {relTime}
+                      </span>
+                    ) : null
                   ) : null}
                 </span>
+
+                {!compactRow && preview ? (
+                  <span className="hi0-dsidebar__session-preview">{preview}</span>
+                ) : null}
+
+                {!compactRow ? (
+                  <span className="hi0-dsidebar__session-meta">
+                    <span className="hi0-dsidebar__session-tags">
+                      {statusText ? (
+                        <span
+                          className="hi0-dsidebar__session-status-tag"
+                          data-status={sess.status}
+                        >
+                          {statusText}
+                        </span>
+                      ) : null}
+                      {sess.model ? (
+                        <span className="hi0-dsidebar__session-model">{sess.model}</span>
+                      ) : null}
+                    </span>
+                    {relTime ? (
+                      <span className="hi0-dsidebar__session-time tabular-nums">{relTime}</span>
+                    ) : null}
+                  </span>
+                ) : null}
               </button>
 
               <div className="hi0-dsidebar__session-actions">
@@ -746,43 +1005,67 @@ export function DesktopEdgeSidebar({
       <aside
         className="hi0-edge-sidebar hi0-dsidebar"
         data-open={open}
+        data-view={currentView}
         aria-label={t('managed.sidebar.aria')}
         aria-hidden={!open || undefined}
         inert={!open ? true : undefined}
       >
         <header className="hi0-dsidebar__header">
-          <div className="hi0-dsidebar__seg-wrap">
-            <SegmentedControl
-              className="hi0-dsidebar__seg"
-              label={t('managed.sidebar.tabsAria')}
-              value={currentTab}
-              onValueChange={(val) => handleSetTab(val as DesktopSidebarTab)}
-              options={[
-                {
-                  value: 'outputs',
-                  label: t('managed.sidebar.tabOutputs'),
-                  accessory:
-                    unseenOutputsCount > 0 ? (
-                      <span className="hi0-dsidebar__tab-pill tabular-nums">
-                        {unseenOutputsCount}
-                      </span>
-                    ) : undefined,
-                },
-                {
-                  value: 'sessions',
-                  label: t('managed.sidebar.tabSessions'),
-                  accessory:
-                    activeTotalCount > 0 ? (
-                      <span className="hi0-dsidebar__tab-dot" aria-hidden="true" />
-                    ) : undefined,
-                },
-                {
-                  value: 'apps',
-                  label: t('managed.sidebar.tabApps'),
-                },
-              ]}
-            />
-          </div>
+          {hasExplicitTabMode ? (
+            <div className="hi0-dsidebar__seg-wrap">
+              <SegmentedControl
+                className="hi0-dsidebar__seg"
+                label={t('managed.sidebar.tabsAria')}
+                value={currentTab}
+                onValueChange={(val) => handleSetTab(val as DesktopSidebarTab)}
+                options={[
+                  {
+                    value: 'outputs',
+                    label: t('managed.sidebar.tabOutputs'),
+                    accessory:
+                      unseenOutputsCount > 0 ? (
+                        <span className="hi0-dsidebar__tab-pill tabular-nums">
+                          {unseenOutputsCount}
+                        </span>
+                      ) : undefined,
+                  },
+                  {
+                    value: 'sessions',
+                    label: t('managed.sidebar.tabSessions'),
+                    accessory:
+                      activeTotalCount > 0 ? (
+                        <span className="hi0-dsidebar__tab-dot" aria-hidden="true" />
+                      ) : undefined,
+                  },
+                  {
+                    value: 'apps',
+                    label: t('managed.sidebar.tabApps'),
+                  },
+                ]}
+              />
+            </div>
+          ) : currentView !== 'home' ? (
+            <button
+              type="button"
+              className="hi0-dsidebar__back-btn"
+              data-action="back-to-home"
+              onClick={() => handleSetView('home')}
+            >
+              <ArrowLeft size={14} aria-hidden="true" />
+              <span>
+                {currentView === 'apps'
+                  ? t('managed.sidebar.tabApps')
+                  : currentView === 'sessions'
+                    ? t('managed.sidebar.tabSessions')
+                    : t('managed.sidebar.tabOutputs')}
+              </span>
+            </button>
+          ) : (
+            <div className="hi0-dsidebar__brand">
+              <span className="hi0-dsidebar__brand-mark" aria-hidden="true" />
+              <span className="hi0-dsidebar__brand-name">Hi0</span>
+            </div>
+          )}
 
           <Tooltip content={`${t('common.close')} (Esc)`}>
             <button
@@ -797,7 +1080,144 @@ export function DesktopEdgeSidebar({
         </header>
 
         <div className="hi0-dsidebar__body">
-          {currentTab === 'outputs' ? (
+          {currentView === 'home' ? (
+            <div className="hi0-dsidebar__home" data-sidebar-layout="unified-three-section">
+              {/* Section 1: Lightweight Linear/Arc Single-Row Sessions */}
+              <section
+                className="hi0-dsidebar__section"
+                data-sidebar-section="sessions"
+                aria-label={t('managed.sidebar.tabSessions')}
+              >
+                <div className="hi0-dsidebar__section-head">
+                  <span className="hi0-dsidebar__section-title">
+                    {t('managed.sidebar.tabSessions')}
+                    {activeTotalCount > 0 ? (
+                      <span className="hi0-dsidebar__tab-dot" aria-hidden="true" />
+                    ) : null}
+                  </span>
+                  <div className="hi0-dsidebar__section-tools">
+                    {orderedHomeSessions.length > 6 ? (
+                      <button
+                        type="button"
+                        className="hi0-dsidebar__section-link"
+                        data-action="drill-sessions"
+                        onClick={() => handleSetView('sessions')}
+                      >
+                        {t('managed.sidebar.viewAllCount', { count: orderedHomeSessions.length })}
+                      </button>
+                    ) : null}
+                    <Tooltip content={t('managed.orb.newSession')}>
+                      <button
+                        type="button"
+                        className="hi0-dsidebar__section-icon-btn"
+                        data-action="new-session"
+                        aria-label={t('managed.orb.newSession')}
+                        onClick={() => {
+                          onOpenChange(false);
+                          onCreateNewSession();
+                        }}
+                      >
+                        <Plus size={13.5} aria-hidden="true" />
+                      </button>
+                    </Tooltip>
+                  </div>
+                </div>
+
+                {orderedHomeSessions.length === 0 ? (
+                  <button
+                    type="button"
+                    className="hi0-dsidebar__quiet-new-row"
+                    data-action="new-session-empty"
+                    onClick={() => {
+                      onOpenChange(false);
+                      onCreateNewSession();
+                    }}
+                  >
+                    <Plus size={13} aria-hidden="true" />
+                    <span>{t('managed.orb.newSession')}</span>
+                  </button>
+                ) : (
+                  <ul className="hi0-dsidebar__session-list hi0-dsidebar__session-list--compact">
+                    {orderedHomeSessions.slice(0, 6).map((sess) => renderSessionCard(sess, true))}
+                  </ul>
+                )}
+              </section>
+
+              <div className="hi0-dsidebar__divider" role="separator" />
+
+              {/* Section 2: Outputs Visual Thumbnail Cards matching SpaceOutputsBoard */}
+              <section
+                className="hi0-dsidebar__section hi0-dsidebar__section--grow"
+                data-sidebar-section="outputs"
+                aria-label={t('managed.sidebar.tabOutputs')}
+              >
+                <div className="hi0-dsidebar__section-head">
+                  <button
+                    type="button"
+                    className="hi0-dsidebar__section-title-btn"
+                    data-action="open-outputs-board"
+                    onClick={() => {
+                      onOpenChange(false);
+                      onOpenOutputsBoard();
+                    }}
+                  >
+                    <span>{t('managed.sidebar.tabOutputs')}</span>
+                    {unseenOutputsCount > 0 ? (
+                      <span className="hi0-dsidebar__tab-pill tabular-nums">
+                        {unseenOutputsCount}
+                      </span>
+                    ) : sortedFileOutputs.length > 0 ? (
+                      <span className="hi0-dsidebar__group-count tabular-nums">
+                        {sortedFileOutputs.length}
+                      </span>
+                    ) : null}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="hi0-dsidebar__section-link"
+                    onClick={() => {
+                      onOpenChange(false);
+                      onOpenOutputsBoard();
+                    }}
+                  >
+                    <span>{t('managed.sidebar.openBoardShort')}</span>
+                    <ExternalLink size={11.5} aria-hidden="true" />
+                  </button>
+                </div>
+
+                {sortedFileOutputs.length === 0 ? (
+                  <button
+                    type="button"
+                    className="hi0-dsidebar__outputs-empty-card"
+                    onClick={() => {
+                      onOpenChange(false);
+                      onOpenOutputsBoard();
+                    }}
+                  >
+                    <FolderOutput size={17} strokeWidth={1.65} aria-hidden="true" />
+                    <span>{t('managed.sidebar.noOutputs')}</span>
+                  </button>
+                ) : (
+                  <ul className="hi0-dsidebar__gallery hi0-dsidebar__gallery--grid">
+                    {sortedFileOutputs.slice(0, 8).map((item) => renderOutputCardItem(item, true))}
+                  </ul>
+                )}
+              </section>
+
+              {widgetCount > 0 ? (
+                <div className="hi0-dsidebar__widget-bar" data-action="widget-reset-bar">
+                  <span className="hi0-dsidebar__widget-count tabular-nums">
+                    {t('managed.sidebar.activeWidgets', { count: widgetCount })}
+                  </span>
+                  <Button variant="secondary" size="sm" onClick={() => onClearWidgets()}>
+                    <RotateCcw size={12} aria-hidden="true" />
+                    <span>{t('managed.sidebar.resetCleanDesktop')}</span>
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          ) : currentView === 'outputs' ? (
             <div className="hi0-dsidebar__panel" data-tab-panel="outputs">
               <button
                 type="button"
@@ -836,183 +1256,12 @@ export function DesktopEdgeSidebar({
                   />
                 </div>
               ) : (
-                <ul className="hi0-dsidebar__gallery">
-                  {sortedFileOutputs.slice(0, 24).map((item) => {
-                    const rel = normalizeWorkspaceRel(item.path);
-                    const kind = deliverableBoardKind(item.name);
-                    const kindMeta = deliverableKindMeta(kind, t);
-                    const displayTitle = formatOutputCardTitle(item);
-                    const ext = extractFileExtension(item.name)
-                      .replace(/^\./, '')
-                      .toUpperCase();
-                    const isImg = isImageOutputItem(item) && !failedThumbs[rel];
-                    const cacheKey = buildSnippetCacheKey(rel, item.mtimeMs);
-                    const snippet =
-                      snippets[cacheKey] ??
-                      (canFetchTextSnippet(item.name)
-                        ? getCachedSnippet(rel, item.mtimeMs)
-                        : undefined);
-                    const miniSheet =
-                      kind === 'data' && snippet
-                        ? parseDelimitedRows(
-                            snippet,
-                            extractFileExtension(item.name) === '.tsv' ? '\t' : ',',
-                            3,
-                          ).map((row) => row.slice(0, 3))
-                        : null;
-                    const ts = item.mtimeMs || item.createdAtMs || 0;
-                    const relTime = formatSidebarRelativeTime(ts, locale, t);
-                    const sizeLabel = item.size > 0 ? formatByteSize(item.size) : '';
-                    const statsParts = [sizeLabel, relTime].filter(Boolean);
-
-                    return (
-                      <li key={item.path}>
-                        <button
-                          type="button"
-                          className="hi0-dsidebar__out-card"
-                          data-output-kind={kind}
-                          data-action="open-output-card"
-                          title={`${displayTitle} (${item.name})`}
-                          onClick={() => {
-                            onOpenChange(false);
-                            onOpenOutputItem(item.path, sortedFileOutputs);
-                          }}
-                        >
-                          <div className="hi0-dsidebar__out-stage">
-                            {isImg ? (
-                              <img
-                                src={buildOutputThumbUrl(
-                                  item.previewPath || item.path,
-                                  item.mtimeMs,
-                                  520,
-                                )}
-                                alt={displayTitle}
-                                loading="lazy"
-                                decoding="async"
-                                draggable={false}
-                                className="hi0-dsidebar__out-img"
-                                onError={() =>
-                                  setFailedThumbs((prev) => ({ ...prev, [rel]: true }))
-                                }
-                              />
-                            ) : kind === 'web' ? (
-                              <div className="hi0-dsidebar__out-web" aria-hidden="true">
-                                <div className="hi0-dsidebar__out-web-bar">
-                                  <span className="hi0-dsidebar__out-web-dot" />
-                                  <span className="hi0-dsidebar__out-web-dot" />
-                                  <span className="hi0-dsidebar__out-web-dot" />
-                                  <span className="hi0-dsidebar__out-web-file">
-                                    {item.name}
-                                  </span>
-                                </div>
-                                <div className="hi0-dsidebar__out-web-canvas">
-                                  <OutputFileIcon name={item.name} size={20} />
-                                  <div className="hi0-dsidebar__out-web-blocks">
-                                    <span className="hi0-dsidebar__out-web-block hi0-dsidebar__out-web-block--wide" />
-                                    <span className="hi0-dsidebar__out-web-block" />
-                                    <span className="hi0-dsidebar__out-web-block" />
-                                  </div>
-                                </div>
-                              </div>
-                            ) : kind === 'data' ? (
-                              <div className="hi0-dsidebar__out-paper" aria-hidden="true">
-                                <div className="hi0-dsidebar__out-paper-head">
-                                  <span className="hi0-dsidebar__out-paper-file">
-                                    {item.name}
-                                  </span>
-                                  <span className="hi0-dsidebar__out-paper-ext">
-                                    {ext || 'DATA'}
-                                  </span>
-                                </div>
-                                <div className="hi0-dsidebar__out-grid">
-                                  {(miniSheet && miniSheet.length > 0
-                                    ? miniSheet
-                                    : [
-                                        ['', '', ''],
-                                        ['', '', ''],
-                                        ['', '', ''],
-                                      ]
-                                  ).map((row, ri) => (
-                                    <div key={ri} className="hi0-dsidebar__out-grid-row">
-                                      {[0, 1, 2].map((ci) => (
-                                        <span
-                                          key={ci}
-                                          className="hi0-dsidebar__out-grid-cell"
-                                        >
-                                          {miniSheet && miniSheet.length > 0 ? (
-                                            row[ci] || '—'
-                                          ) : (
-                                            <span className="hi0-dsidebar__out-grid-bar" />
-                                          )}
-                                        </span>
-                                      ))}
-                                    </div>
-                                  ))}
-                                </div>
-                              </div>
-                            ) : (
-                              <div className="hi0-dsidebar__out-paper" aria-hidden="true">
-                                <div className="hi0-dsidebar__out-paper-head">
-                                  <span className="hi0-dsidebar__out-paper-file">
-                                    {item.name}
-                                  </span>
-                                  <span className="hi0-dsidebar__out-paper-ext">
-                                    {ext || 'DOC'}
-                                  </span>
-                                </div>
-                                {snippet ? (
-                                  <div className="hi0-dsidebar__out-lines">
-                                    {snippet
-                                      .split(/\r?\n/)
-                                      .map((l) => l.replace(/^#+\s*/, '').trim())
-                                      .filter(Boolean)
-                                      .slice(0, 3)
-                                      .map((line, li) => (
-                                        <span
-                                          key={li}
-                                          className="hi0-dsidebar__out-line-text"
-                                        >
-                                          {line}
-                                        </span>
-                                      ))}
-                                  </div>
-                                ) : (
-                                  <div className="hi0-dsidebar__out-rules">
-                                    <span className="hi0-dsidebar__out-rule hi0-dsidebar__out-rule--title" />
-                                    <span className="hi0-dsidebar__out-rule" />
-                                    <span className="hi0-dsidebar__out-rule hi0-dsidebar__out-rule--mid" />
-                                    <span className="hi0-dsidebar__out-rule hi0-dsidebar__out-rule--short" />
-                                  </div>
-                                )}
-                              </div>
-                            )}
-                          </div>
-
-                          <div className="hi0-dsidebar__out-body">
-                            <span className="hi0-dsidebar__out-title">{displayTitle}</span>
-                            <div className="hi0-dsidebar__out-meta">
-                              <span
-                                className="hi0-dsidebar__kind-pill"
-                                data-kind={kind}
-                              >
-                                <OutputFileIcon name={item.name} size={11.5} />
-                                <span>{kindMeta.label}</span>
-                              </span>
-                              {statsParts.length > 0 ? (
-                                <span className="hi0-dsidebar__out-stats tabular-nums">
-                                  {statsParts.join(' · ')}
-                                </span>
-                              ) : null}
-                            </div>
-                          </div>
-                        </button>
-                      </li>
-                    );
-                  })}
+                <ul className="hi0-dsidebar__gallery hi0-dsidebar__gallery--grid">
+                  {sortedFileOutputs.slice(0, 24).map((item) => renderOutputCardItem(item, false))}
                 </ul>
               )}
             </div>
-          ) : currentTab === 'apps' ? (
+          ) : currentView === 'apps' ? (
             <div className="hi0-dsidebar__panel" data-tab-panel="apps">
               {dedupedApps.length > 6 ? (
                 <div className="hi0-dsidebar__search-box">
@@ -1194,7 +1443,7 @@ export function DesktopEdgeSidebar({
                         </span>
                       </div>
                       <ul className="hi0-dsidebar__session-list">
-                        {groupedSessions.active.map(renderSessionCard)}
+                        {groupedSessions.active.map((s) => renderSessionCard(s, false))}
                       </ul>
                     </section>
                   ) : null}
@@ -1214,7 +1463,7 @@ export function DesktopEdgeSidebar({
                         </span>
                       </div>
                       <ul className="hi0-dsidebar__session-list">
-                        {groupedSessions.recent.map(renderSessionCard)}
+                        {groupedSessions.recent.map((s) => renderSessionCard(s, false))}
                       </ul>
                     </section>
                   ) : null}
@@ -1224,19 +1473,37 @@ export function DesktopEdgeSidebar({
           )}
         </div>
 
-        <footer className="hi0-dsidebar__footer">
-          <button
-            type="button"
-            className="hi0-dsidebar__foot-btn"
-            data-action="open-agent-settings"
-            onClick={() => {
-              onOpenChange(false);
-              onOpenAgentSettings();
-            }}
-          >
-            <Sliders size={14} aria-hidden="true" />
-            <span>{t('managed.sidebar.agentSettings')}</span>
-          </button>
+        {/* Section 3: Clean Bottom Bar — strictly 2 entries in unified 3-section mode: Apps Launcher + Settings */}
+        <footer className="hi0-dsidebar__footer" data-sidebar-section="bottom-bar">
+          {!hasExplicitTabMode ? (
+            <button
+              type="button"
+              className="hi0-dsidebar__foot-btn hi0-dsidebar__foot-btn--apps"
+              data-action="open-apps-launcher"
+              data-active={currentView === 'apps' ? 'true' : undefined}
+              onClick={() => handleSetView(currentView === 'apps' ? 'home' : 'apps')}
+            >
+              <AppWindow size={14} aria-hidden="true" />
+              <span>{t('managed.sidebar.tabApps')}</span>
+              {dedupedApps.some((a) => a.running) ? (
+                <span className="hi0-dsidebar__app-dot" aria-hidden="true" />
+              ) : null}
+              <ChevronRight size={12.5} className="hi0-dsidebar__foot-chevron" aria-hidden="true" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="hi0-dsidebar__foot-btn"
+              data-action="open-agent-settings"
+              onClick={() => {
+                onOpenChange(false);
+                onOpenAgentSettings();
+              }}
+            >
+              <Sliders size={14} aria-hidden="true" />
+              <span>{t('managed.sidebar.agentSettings')}</span>
+            </button>
+          )}
           <button
             type="button"
             className="hi0-dsidebar__foot-btn"

@@ -338,5 +338,19 @@
   "managed.voice.modelLive1": "Live 1",
   "managed.voice.switchModelAria": "Switch live voice model (Duplex 1 / Live 1)",
   "managed.voice.modelDuplexHint": "gemini-live-duplex-1 · click to switch to gemini-live-1 (multilingual)",
-  "managed.voice.modelLiveHint": "gemini-live-1 (multilingual) · click to switch to gemini-live-duplex-1"
+  "managed.voice.modelLiveHint": "gemini-live-1 (multilingual) · click to switch to gemini-live-duplex-1",
+  "browser.layout.aria": "Stage layout",
+  "browser.layout.strip": "Strip",
+  "browser.layout.stripHint": "Niri scrollable side-by-side strip",
+  "browser.layout.overview": "Overview",
+  "browser.layout.overviewHint": "View all open pages simultaneously",
+  "browser.layout.single": "Focus",
+  "browser.layout.singleHint": "Focus active page full width",
+  "browser.layout.liveBadge": "Live",
+  "browser.layout.activateHint": "Click to interact with {{title}}",
+  "browser.layout.loadingPreview": "Loading page preview…",
+  "managed.sidebar.openBoardShort": "Board",
+  "managed.sidebar.viewAllCount": "All ({{count}})",
+  "managed.sidebar.backToOverview": "Back",
+  "managed.sidebar.settingsAction": "Settings"
 }

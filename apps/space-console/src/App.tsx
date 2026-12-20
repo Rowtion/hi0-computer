@@ -2494,39 +2494,44 @@ export function App() {
     (blockedNotice && controlState === 'HUMAN_TAKEOVER' ? 1 : 0);
   const stageNeedsYouCount = islandNeedsYouCount ?? fallbackNeedsYouCount;
 
-  // On a brand-new desktop with zero connected agents, gently bloom the Dynamic Island
-  // Connect view once after onboarding dissolves so the user immediately sees how to connect.
-  useEffect(() => {
-    if (
-      embedMode ||
-      setupModalOpen ||
-      onboardingChecking ||
-      !agentStatusLoaded ||
-      connectedAgentCount > 0 ||
-      managedAgent.configured ||
-      managedAgent.sessions.length > 0 ||
-      activityEntries.length > 0 ||
-      recentOutputs.length > 0 ||
-      autoConnectPromptedRef.current
-    ) {
-      return;
+  const [, setMcpPresenceExpiryTick] = useState(0);
+  const latestExternalMcpSeenAt = useMemo(() => {
+    let latest = 0;
+    for (const c of recentMcpClients) {
+      if (c.name !== 'hi0-builtin' && c.lastSeenAt > latest) {
+        latest = c.lastSeenAt;
+      }
     }
+    return latest;
+  }, [recentMcpClients]);
+
+  useEffect(() => {
+    if (latestExternalMcpSeenAt <= 0 || typeof window === 'undefined') return;
+    const remainingMs = 60_000 - (Date.now() - latestExternalMcpSeenAt);
+    if (remainingMs <= 0) return;
     const timer = window.setTimeout(() => {
-      autoConnectPromptedRef.current = true;
-      setActivityDrawerOpen(true);
-    }, 440);
+      setMcpPresenceExpiryTick((n) => n + 1);
+    }, remainingMs + 40);
     return () => window.clearTimeout(timer);
-  }, [
-    embedMode,
-    setupModalOpen,
-    onboardingChecking,
-    agentStatusLoaded,
-    connectedAgentCount,
-    managedAgent.configured,
-    managedAgent.sessions.length,
-    activityEntries.length,
-    recentOutputs.length,
-  ]);
+  }, [latestExternalMcpSeenAt]);
+
+  const hasActiveExternalMcpClient =
+    Boolean(
+      runningActivityEntry &&
+        runningActivityEntry.client &&
+        runningActivityEntry.client !== 'hi0-builtin',
+    ) ||
+    (latestExternalMcpSeenAt > 0 && Date.now() - latestExternalMcpSeenAt < 60_000);
+  const ambientDynamicIslandHidden = !embedMode && !hasActiveExternalMcpClient;
+  const topBannerVisible =
+    handoffVisible ||
+    folderApprovalVisible ||
+    !ambientDynamicIslandHidden ||
+    activityDrawerOpen ||
+    stageNeedsYouCount > 0 ||
+    controlState === 'PAUSED' ||
+    (controlState === 'HUMAN_TAKEOVER' && controlLocked) ||
+    toasts.length > 0;
 
   const activeAgentIdentity = useMemo(() => {
     if (!agentActive) return null;
@@ -2822,6 +2827,7 @@ export function App() {
         <>
           <AgentActivityDrawer
             embedMode={embedMode}
+            ambientHidden={ambientDynamicIslandHidden}
             handoffActive={handoffVisible}
             open={activityDrawerOpen}
             onOpenChange={setActivityDrawerOpen}
@@ -2874,7 +2880,7 @@ export function App() {
           />
         </>
       ) : null}
-      {!handoffVisible && !folderApprovalVisible && !liveStreamVisible && agentActivity && activityEntries.length === 0 ? (
+      {!ambientDynamicIslandHidden && !handoffVisible && !folderApprovalVisible && !liveStreamVisible && agentActivity && activityEntries.length === 0 ? (
         <div className="hi0-stage-pill" role="status">
           <span className="hi0-pill-dot hi0-pill-dot--agent" />
           <span>{formatActivitySummary(agentActivity, locale)}</span>
@@ -2977,6 +2983,7 @@ export function App() {
       <SpiritOrbDock
         visible={managedStageBarVisible}
         configured={managedAgent.configured}
+        topBannerVisible={topBannerVisible}
         orbStyle={desktopCustom.orbStyle}
         session={managedAgent.stageSession}
         streaming={managedAgent.stageStreaming}

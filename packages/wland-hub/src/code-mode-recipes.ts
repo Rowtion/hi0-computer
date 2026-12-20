@@ -209,7 +209,7 @@ hi0.result({
   {
     id: 'gui_loop_automation',
     title: 'Multi-Step GUI & Browser Automation with Verified Observation Loops',
-    keywords: ['browser', 'chromium', 'gui', 'click', 'form', 'scrape', 'loop', 'filter', 'observe', 'dom', 'canvas', 'eval', '2048', 'game', '点击', '抓取', '表单', '批量'],
+    keywords: ['browser', 'chromium', 'gui', 'click', 'form', 'scrape', 'loop', 'filter', 'observe', 'dom', 'canvas', 'eval', 'multi-source', 'parallel', '点击', '抓取', '表单', '批量'],
     summary:
       'Use Python (`language="python"`, always preinstalled) to run continuous observe -> act -> verify loops inside ONE hi0_execute script. For browser/<canvas> pages, read live DOM, `localStorage`, JS state, or `<canvas>` pixels in 1ms via `hi0.ui.eval(js_expr)` (never write custom Python PNG/JPEG decoders!). Check `hi0.ui.observe(...)` for modals, save helper solvers >60 lines to `/workspace/*.py` via `write_file` + `edit_file` rather than regenerating giant inline `code` strings, and pass `includeScreenshot=True` on completion.',
     language: 'python',

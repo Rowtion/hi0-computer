@@ -1348,3 +1348,160 @@ test('MCP sidebar viewerToken hot-update, focus wakeup, and reconnectWakeKey syn
   assert.match(appSrc, /updateMcpViewerToken\(msg\.viewerToken\.trim\(\)\)/);
   assert.match(appSrc, /window\.addEventListener\('focus',\s*onWake\)/);
 });
+
+test('Niri horizontal scrollable tiling strip + Overview tiled grid + preserveDesktopLayout Retina scaling', async () => {
+  const {
+    Hi0BrowserWindow,
+    buildBrowserTabSnapshotUrl,
+    resolveEffectiveBrowserLayoutMode,
+  } = await import('../src/components/Hi0BrowserWindow');
+  const { resolveHostBrowserTargetViewport } = await import(
+    '../src/components/HostBrowserViewport'
+  );
+
+  // 1. Pure layout mode resolver: 0..1 tabs -> single, 2+ tabs -> preferred ?? strip
+  assert.equal(resolveEffectiveBrowserLayoutMode(0, null), 'single');
+  assert.equal(resolveEffectiveBrowserLayoutMode(1, 'strip'), 'single');
+  assert.equal(resolveEffectiveBrowserLayoutMode(1, 'overview'), 'single');
+  assert.equal(resolveEffectiveBrowserLayoutMode(2, null), 'strip');
+  assert.equal(resolveEffectiveBrowserLayoutMode(3, 'overview'), 'overview');
+  assert.equal(resolveEffectiveBrowserLayoutMode(3, 'single'), 'single');
+
+  // 2. preserveDesktopLayout upgrades narrow ~640px interactive Niri columns to 1024px desktop width with aspect-matched height
+  assert.deepEqual(
+    resolveHostBrowserTargetViewport({
+      width: 640,
+      height: 620,
+      interactive: true,
+      clientId: 'local-console',
+      preserveDesktopLayout: true,
+    }),
+    { width: 1024, height: 992 },
+  );
+  assert.deepEqual(
+    resolveHostBrowserTargetViewport({
+      width: 640,
+      height: 620,
+      interactive: true,
+      clientId: 'local-console',
+      preserveDesktopLayout: false,
+    }),
+    { width: 640, height: 620 },
+  );
+
+  // 3. Snapshot URL builder attaches targetId and monotonic snapshotSeq
+  assert.equal(
+    buildBrowserTabSnapshotUrl({ id: 'tab-2', targetId: 'target-hf', snapshotSeq: 7 }),
+    '/api/browser/tabs/snapshot?id=target-hf&v=7',
+  );
+
+  const baseProps = {
+    rect: { x: 24, y: 60, width: 1280, height: 720 },
+    maximized: false,
+    focused: true,
+    zIndex: 120,
+    viewportRef: { current: null },
+    viewportSlot: React.createElement('div', { 'data-test-live-slot': '1' }),
+    onFocus: () => undefined,
+    onRectChange: () => undefined,
+    onToggleMaximize: () => undefined,
+    onMinimize: () => undefined,
+    onCloseAll: () => undefined,
+    onSelectTab: () => undefined,
+    onNewTab: () => undefined,
+    onCloseTab: () => undefined,
+    onNavigate: () => undefined,
+    onHistory: () => undefined,
+  };
+
+  // 4. Single tab renders edge-to-edge single mode without layout switcher clutter
+  const singleTabHtml = renderToStaticMarkup(
+    React.createElement(Hi0BrowserWindow, {
+      ...baseProps,
+      tabs: [{ id: 't1', appId: 'chromium', title: 'ArXiv AI', url: 'https://arxiv.org/list/cs.AI/recent' }],
+      activeTabId: 't1',
+    }),
+  );
+  assert.match(singleTabHtml, /data-layout="single"/);
+  assert.doesNotMatch(singleTabHtml, /hi0-browser-layout-bar/);
+  assert.doesNotMatch(singleTabHtml, /hi0-browser-niri-col/);
+  assert.match(singleTabHtml, /data-test-live-slot="1"/);
+
+  // 5. 2+ tabs default to Niri horizontal scrollable strip with side-by-side columns & live sibling snapshots
+  const multiTabs = [
+    {
+      id: 't1',
+      targetId: 'cdp-t1',
+      appId: 'chromium',
+      title: 'ArXiv AI Papers',
+      url: 'https://arxiv.org/list/cs.AI/recent',
+      snapshotSeq: 4,
+    },
+    {
+      id: 't2',
+      targetId: 'cdp-t2',
+      appId: 'chromium',
+      title: 'Hugging Face Daily Papers',
+      url: 'https://huggingface.co/papers',
+      snapshotSeq: 2,
+    },
+    {
+      id: 't3',
+      targetId: 'cdp-t3',
+      appId: 'chromium',
+      title: 'TechCrunch AI',
+      url: 'https://techcrunch.com/category/artificial-intelligence/',
+      snapshotSeq: 1,
+    },
+  ];
+  const stripHtml = renderToStaticMarkup(
+    React.createElement(Hi0BrowserWindow, {
+      ...baseProps,
+      tabs: multiTabs,
+      activeTabId: 't1',
+    }),
+  );
+  assert.match(stripHtml, /hi0-browser-stage-track" data-layout="strip"/);
+  assert.match(stripHtml, /hi0-browser-layout-bar/);
+  assert.match(stripHtml, /data-layout-mode="strip"/);
+  assert.match(stripHtml, /data-layout-mode="overview"/);
+  assert.match(stripHtml, /data-layout-mode="single"/);
+  assert.match(stripHtml, /data-tab-id="t1" data-col-index="0"/);
+  assert.match(stripHtml, /data-tab-id="t2" data-col-index="1"/);
+  assert.match(stripHtml, /data-tab-id="t3" data-col-index="2"/);
+  assert.match(stripHtml, /\/api\/browser\/tabs\/snapshot\?id=cdp-t2&amp;v=2/);
+  assert.match(stripHtml, /\/api\/browser\/tabs\/snapshot\?id=cdp-t3&amp;v=1/);
+
+  // 6. Overview mode tiles all open columns simultaneously
+  const overviewHtml = renderToStaticMarkup(
+    React.createElement(Hi0BrowserWindow, {
+      ...baseProps,
+      tabs: multiTabs,
+      activeTabId: 't2',
+      preferredLayoutMode: 'overview',
+    }),
+  );
+  assert.match(overviewHtml, /hi0-browser-stage-track" data-layout="overview"/);
+  assert.match(overviewHtml, /\/api\/browser\/tabs\/snapshot\?id=cdp-t1&amp;v=4/);
+
+  // 7. CSS matte compliance (zero backdrop-filter blur, zero hardcoded hex colors) + live-slot pre-measurement guard & overscroll containment
+  const browserCss = readFileSync(resolve(consoleRoot, 'src/components/hi0-browser.css'), 'utf8');
+  const forbiddenBlurRe = new RegExp(
+    ['backdrop', 'filter'].join('-') + '\\s*:\\s*[^;]*' + 'blur\\s*\\(',
+    'i',
+  );
+  assert.doesNotMatch(browserCss, forbiddenBlurRe);
+  assert.doesNotMatch(browserCss, /#[0-9a-fA-F]{3,8}\b/);
+  assert.match(
+    browserCss,
+    /\.hi0-browser-live-slot\[data-layout='strip'\]\[data-ready='false'\][^{]*\{[^}]*opacity:\s*0[^}]*pointer-events:\s*none/s,
+    'Unmeasured .hi0-browser-live-slot in strip/overview mode must collapse and disable pointer events until layout measurement completes',
+  );
+  assert.match(
+    browserCss,
+    /\.hi0-browser-stage-track\[data-layout='strip'\]\s*\{[^}]*overscroll-behavior-x:\s*contain/s,
+    'Niri strip track must contain horizontal overscroll to prevent macOS back/forward navigation swipe triggers',
+  );
+  assert.match(stripHtml, /hi0-browser-live-slot" data-layout="strip" data-ready="false"/);
+  assert.match(singleTabHtml, /hi0-browser-live-slot" data-layout="single" data-ready="true"/);
+});

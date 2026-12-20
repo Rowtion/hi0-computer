@@ -30,9 +30,11 @@ import {
 import {
   Hi0BrowserWindow,
   isNewTabBrowserUrl,
+  resolveEffectiveBrowserLayoutMode,
   type BrowserContextMenuState,
   type BrowserHistoryAction,
   type BrowserRect,
+  type BrowserStageLayoutMode,
   type BrowserTabItem,
 } from './components/Hi0BrowserWindow';
 import {
@@ -1091,6 +1093,8 @@ export function WlandStage({
   const [browserMaximized, setBrowserMaximized] = useState(false);
   const [browserFocused, setBrowserFocused] = useState(true);
   const [browserZIndex, setBrowserZIndex] = useState(100);
+  const [browserPreferredLayout, setBrowserPreferredLayout] =
+    useState<BrowserStageLayoutMode | null>(null);
   const userPositionedBrowserRef = useRef(false);
   const computeDefaultBrowserRect = (vw: number, vh: number, isMcpPane: boolean): BrowserRect => {
     const safeW = vw >= 200 ? vw : 1280;
@@ -1100,7 +1104,9 @@ export function WlandStage({
     const bottomReserve = isMcpPane ? 86 : DOCK_CLEARANCE;
     const availW = Math.max(320, safeW - pad * 2);
     const availH = Math.max(320, safeH - top - bottomReserve);
-    const w = isMcpPane ? Math.min(1280, availW) : Math.min(1160, Math.max(680, Math.min(availW, Math.round(safeW * 0.88))));
+    const w = isMcpPane
+      ? Math.min(1280, availW)
+      : Math.min(1320, Math.max(680, Math.min(availW, Math.round(safeW * 0.91))));
     const h = isMcpPane ? availH : Math.min(740, availH);
     return {
       x: Math.max(pad, Math.round((safeW - w) / 2)),
@@ -2599,12 +2605,18 @@ export function WlandStage({
       </div>
     ) : null;
 
+  const effectiveBrowserLayout = resolveEffectiveBrowserLayoutMode(
+    apiBrowserTabs.length,
+    browserPreferredLayout,
+  );
+
   const hostBrowserViewportSlot = hostBrowser.isHostBrowserMode ? (
     <HostBrowserViewport
       interactive={!isAgentControl}
       clientId={clientId}
       remoteViewport={hostBrowser.viewport}
       reconnectWakeKey={controlState}
+      preserveDesktopLayout={effectiveBrowserLayout !== 'single'}
       onStateChange={hostBrowser.handleStateChange}
       onAgentCursor={hostBrowser.handleAgentCursor}
       onConnectionChange={(state) => setHostBrowserConnected(state === 'connected')}
@@ -2700,6 +2712,8 @@ export function WlandStage({
               onReopenClosedTab={handleBrowserReopenClosedTab}
               onNavigate={handleBrowserNavigate}
               onHistory={handleBrowserHistory}
+              preferredLayoutMode={browserPreferredLayout}
+              onPreferredLayoutModeChange={setBrowserPreferredLayout}
             />,
             containerRef.current,
           )

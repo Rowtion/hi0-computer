@@ -1,20 +1,23 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Columns2,
   Copy,
   ExternalLink,
   Folder,
   Globe,
+  LayoutGrid,
   Link2,
   Lock,
   Plus,
   RefreshCw,
   RotateCw,
   Search,
+  Square,
   Terminal,
   X,
 } from 'lucide-react';
@@ -36,6 +39,35 @@ export interface BrowserTabItem {
   canGoBack?: boolean;
   canGoForward?: boolean;
   loading?: boolean;
+  snapshotSeq?: number;
+}
+
+export type BrowserStageLayoutMode = 'strip' | 'overview' | 'single';
+
+export function resolveEffectiveBrowserLayoutMode(
+  tabCount: number,
+  preferred?: BrowserStageLayoutMode | null,
+): BrowserStageLayoutMode {
+  if (!Number.isFinite(tabCount) || tabCount <= 1) {
+    return 'single';
+  }
+  if (preferred === 'strip' || preferred === 'overview' || preferred === 'single') {
+    return preferred;
+  }
+  return 'strip';
+}
+
+export function buildBrowserTabSnapshotUrl(
+  tab: Pick<BrowserTabItem, 'id' | 'targetId' | 'snapshotSeq'>,
+): string {
+  const target = (tab.targetId || tab.id || '').trim();
+  const seq =
+    typeof tab.snapshotSeq === 'number' && Number.isFinite(tab.snapshotSeq) && tab.snapshotSeq >= 0
+      ? Math.floor(tab.snapshotSeq)
+      : 0;
+  return appendViewerTokenToUrl(
+    `/api/browser/tabs/snapshot?id=${encodeURIComponent(target)}&v=${seq}`,
+  );
 }
 
 export interface BrowserRect {
@@ -85,6 +117,8 @@ export interface Hi0BrowserWindowProps {
   onReopenClosedTab?: () => void;
   onNavigate: (tabId: string, url: string) => void;
   onHistory: (tabId: string, action: BrowserHistoryAction) => void;
+  preferredLayoutMode?: BrowserStageLayoutMode | null;
+  onPreferredLayoutModeChange?: (mode: BrowserStageLayoutMode) => void;
 }
 
 const DEDICATED_PREVIEW_PATH_RE = /^\/preview\/[^/]+\/(.+)$/;
@@ -333,6 +367,55 @@ function isImeConfirmKey(ev: React.KeyboardEvent): boolean {
   return ev.nativeEvent.isComposing || ev.keyCode === 229;
 }
 
+function NiriColumnPreview({
+  tab,
+  tabLabel,
+  hostLabel,
+  isNewTabUrl,
+}: {
+  tab: BrowserTabItem;
+  tabLabel: string;
+  hostLabel: string;
+  isNewTabUrl: boolean;
+}) {
+  const { t } = useI18n();
+  const seq = tab.snapshotSeq ?? 0;
+  const snapshotKey = `${tab.targetId || tab.id}:${seq}`;
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const [failedKey, setFailedKey] = useState<string | null>(null);
+
+  const canAttemptSnapshot = !isNewTabUrl && failedKey !== snapshotKey && (seq > 0 || !tab.loading);
+  const snapshotSrc = canAttemptSnapshot ? buildBrowserTabSnapshotUrl(tab) : null;
+  const showImage = Boolean(snapshotSrc) && loadedKey === snapshotKey;
+
+  return (
+    <div className="hi0-browser-niri-preview">
+      {snapshotSrc ? (
+        <img
+          src={snapshotSrc}
+          alt={tabLabel}
+          className="hi0-browser-niri-snapshot"
+          data-loaded={String(showImage)}
+          draggable={false}
+          onLoad={() => setLoadedKey(snapshotKey)}
+          onError={() => setFailedKey(snapshotKey)}
+        />
+      ) : null}
+      {!showImage ? (
+        <div className="hi0-browser-niri-placeholder">
+          <span className="hi0-browser-niri-placeholder__icon">
+            <TabFavicon url={tab.url} loading={Boolean(tab.loading)} size={18} />
+          </span>
+          <span className="hi0-browser-niri-placeholder__host">{hostLabel}</span>
+          <span className="hi0-browser-niri-placeholder__title">
+            {tab.loading ? t('browser.layout.loadingPreview') : tabLabel}
+          </span>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function Hi0BrowserWindow({
   tabs,
   activeTabId,
@@ -363,6 +446,8 @@ export function Hi0BrowserWindow({
   onReopenClosedTab,
   onNavigate,
   onHistory,
+  preferredLayoutMode,
+  onPreferredLayoutModeChange,
 }: Hi0BrowserWindowProps) {
   const { t } = useI18n();
   const winRef = useRef<HTMLDivElement>(null);
@@ -372,6 +457,21 @@ export function Hi0BrowserWindow({
   const [draftUrl, setDraftUrl] = useState('');
   const [newTabQuery, setNewTabQuery] = useState('');
   const [rechecking, setRechecking] = useState(false);
+  const [internalPreferredLayout, setInternalPreferredLayout] =
+    useState<BrowserStageLayoutMode | null>(null);
+
+  const resolvedPreferredLayout =
+    preferredLayoutMode !== undefined ? preferredLayoutMode : internalPreferredLayout;
+  const effectiveLayout = resolveEffectiveBrowserLayoutMode(tabs.length, resolvedPreferredLayout);
+  const setPreferredLayout = useCallback(
+    (next: BrowserStageLayoutMode) => {
+      if (preferredLayoutMode === undefined) {
+        setInternalPreferredLayout(next);
+      }
+      onPreferredLayoutModeChange?.(next);
+    },
+    [preferredLayoutMode, onPreferredLayoutModeChange],
+  );
 
   // Track only downloads that complete after this window mounted
   const initialDownloadIdRef = useRef<string | null>(lastDownload?.id ?? null);
@@ -382,6 +482,15 @@ export function Hi0BrowserWindow({
   const contextMenuRef = useRef<HTMLDivElement>(null);
   const tabstripRef = useRef<HTMLDivElement>(null);
   const tabButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const stageTrackRef = useRef<HTMLDivElement>(null);
+  const niriColRefs = useRef<Map<string, HTMLElement>>(new Map());
+  const niriColBodyRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const [liveSlotBox, setLiveSlotBox] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
 
   const activeTab = tabs.find((item) => item.id === activeTabId) ?? tabs[0] ?? null;
   const display = splitDisplayUrl(activeTab?.url ?? '');
@@ -437,6 +546,105 @@ export function Hi0BrowserWindow({
     const activeEl = strip.querySelector<HTMLElement>('[data-active="true"]');
     activeEl?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
   }, [activeTab?.id, tabs.length]);
+
+  // Measure active Niri column body so the persistent live HostBrowserViewport slot docks
+  // over the active column without ever unmounting/reconnecting /ws/host-browser across tab switches.
+  const syncLiveSlotBox = useCallback(() => {
+    if (effectiveLayout === 'single') {
+      setLiveSlotBox((prev) => (prev === null ? prev : null));
+      return;
+    }
+    const track = stageTrackRef.current;
+    const bodyEl = activeTab ? niriColBodyRefs.current.get(activeTab.id) : null;
+    if (!track || !bodyEl) {
+      setLiveSlotBox((prev) => (prev === null ? prev : null));
+      return;
+    }
+    const trackRect = track.getBoundingClientRect();
+    const bodyRect = bodyEl.getBoundingClientRect();
+    if (trackRect.width <= 0 || bodyRect.width <= 0 || bodyRect.height <= 0) {
+      setLiveSlotBox((prev) => (prev === null ? prev : null));
+      return;
+    }
+    const next = {
+      left: Math.round(bodyRect.left - trackRect.left + track.scrollLeft),
+      top: Math.round(bodyRect.top - trackRect.top + track.scrollTop),
+      width: Math.round(bodyEl.clientWidth || bodyRect.width),
+      height: Math.round(bodyEl.clientHeight || bodyRect.height),
+    };
+    setLiveSlotBox((prev) =>
+      prev &&
+      prev.left === next.left &&
+      prev.top === next.top &&
+      prev.width === next.width &&
+      prev.height === next.height
+        ? prev
+        : next,
+    );
+  }, [effectiveLayout, activeTab?.id]);
+
+  const tabsOrderKey = tabs.map((item) => item.id).join('\0');
+
+  useLayoutEffect(() => {
+    syncLiveSlotBox();
+    if (effectiveLayout === 'single') return;
+    const track = stageTrackRef.current;
+    const bodyEl = activeTab ? niriColBodyRefs.current.get(activeTab.id) : null;
+    if (!track || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      syncLiveSlotBox();
+    });
+    ro.observe(track);
+    if (bodyEl) ro.observe(bodyEl);
+    return () => ro.disconnect();
+  }, [
+    syncLiveSlotBox,
+    effectiveLayout,
+    activeTab?.id,
+    tabsOrderKey,
+    rect.width,
+    rect.height,
+    maximized,
+  ]);
+
+  // Smoothly pan Niri horizontal strip when the active column changes or when switching into Strip mode,
+  // while keeping viewport rock-steady when background parallel tabs open without changing activeTab.
+  const prevStripFocusKeyRef = useRef<string | null>(
+    effectiveLayout === 'strip' && activeTab ? activeTab.id : null,
+  );
+  useEffect(() => {
+    const curId = activeTab?.id ?? null;
+    const nextFocusKey = effectiveLayout === 'strip' && curId ? curId : null;
+    const prevFocusKey = prevStripFocusKeyRef.current;
+    prevStripFocusKeyRef.current = nextFocusKey;
+    if (!nextFocusKey || !curId || prevFocusKey === nextFocusKey) return;
+    const track = stageTrackRef.current;
+    const colEl = niriColRefs.current.get(curId);
+    if (!track || !colEl) return;
+    const trackRect = track.getBoundingClientRect();
+    const colRect = colEl.getBoundingClientRect();
+    if (trackRect.width <= 0 || colRect.width <= 0) return;
+    const pad = 10;
+    const colStart = colRect.left - trackRect.left + track.scrollLeft;
+    const colEnd = colStart + colRect.width;
+    const viewStart = track.scrollLeft;
+    const viewEnd = viewStart + track.clientWidth;
+    let targetLeft: number | null = null;
+    if (colStart < viewStart + pad) {
+      targetLeft = Math.max(0, Math.round(colStart - pad));
+    } else if (colEnd > viewEnd - pad) {
+      targetLeft = Math.max(0, Math.round(colEnd - track.clientWidth + pad));
+    }
+    if (targetLeft === null) return;
+    const reduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    track.scrollTo({
+      left: targetLeft,
+      behavior: reduced ? 'auto' : 'smooth',
+    });
+  }, [effectiveLayout, activeTab?.id, tabsOrderKey]);
 
   // Close web context menu on outside pointerdown, blur, or Escape
   useEffect(() => {
@@ -1007,6 +1215,70 @@ export function Hi0BrowserWindow({
             )}
           </div>
 
+          <div className="hi0-browser-layout-slot">
+            {tabs.length >= 2 ? (
+              <div
+                className="hi0-browser-layout-bar"
+                role="group"
+                aria-label={t('browser.layout.aria')}
+                onPointerDown={(ev) => ev.stopPropagation()}
+              >
+                <span className="hi0-browser-layout-count" aria-hidden="true">
+                  {tabs.length}
+                </span>
+                <button
+                  type="button"
+                  className="hi0-browser-layout-btn"
+                  data-active={String(effectiveLayout === 'strip')}
+                  data-layout-mode="strip"
+                  aria-pressed={effectiveLayout === 'strip'}
+                  title={t('browser.layout.stripHint')}
+                  aria-label={t('browser.layout.strip')}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    setPreferredLayout('strip');
+                  }}
+                >
+                  <Columns2 size={13} strokeWidth={1.9} aria-hidden="true" />
+                  <span className="hi0-browser-layout-btn__label">{t('browser.layout.strip')}</span>
+                </button>
+                <button
+                  type="button"
+                  className="hi0-browser-layout-btn"
+                  data-active={String(effectiveLayout === 'overview')}
+                  data-layout-mode="overview"
+                  aria-pressed={effectiveLayout === 'overview'}
+                  title={t('browser.layout.overviewHint')}
+                  aria-label={t('browser.layout.overview')}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    setPreferredLayout('overview');
+                  }}
+                >
+                  <LayoutGrid size={12.5} strokeWidth={1.9} aria-hidden="true" />
+                  <span className="hi0-browser-layout-btn__label">
+                    {t('browser.layout.overview')}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="hi0-browser-layout-btn"
+                  data-active={String(effectiveLayout === 'single')}
+                  data-layout-mode="single"
+                  aria-pressed={effectiveLayout === 'single'}
+                  title={t('browser.layout.singleHint')}
+                  aria-label={t('browser.layout.single')}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    setPreferredLayout('single');
+                  }}
+                >
+                  <Square size={12} strokeWidth={1.9} aria-hidden="true" />
+                </button>
+              </div>
+            ) : null}
+          </div>
+
           <div
             className="hi0-browser-progress"
             data-loading={String(isLoading)}
@@ -1146,8 +1418,8 @@ export function Hi0BrowserWindow({
         </div>
       ) : null}
 
-      {/* Direct edge-to-edge live browser surface or Install Host Browser guide card */}
-      <div ref={viewportRef} className="hi0-browser-viewport">
+      {/* Direct edge-to-edge live browser surface or Niri scrollable horizontal strip / overview */}
+      <div className="hi0-browser-viewport" data-layout={effectiveLayout}>
         {showInstallGuide ? (
           <div className="hi0-browser-guide" role="region" aria-label={t('browser.installGuide.title')}>
             <div className="hi0-browser-guide__card">
@@ -1191,58 +1463,185 @@ export function Hi0BrowserWindow({
           </div>
         ) : (
           <>
-            {viewportSlot}
+            <div
+              ref={stageTrackRef}
+              className="hi0-browser-stage-track"
+              data-layout={effectiveLayout}
+              onWheel={(ev) => {
+                if (effectiveLayout !== 'strip') return;
+                const overLiveSlot = Boolean(
+                  (ev.target as HTMLElement | null)?.closest('.hi0-browser-live-slot'),
+                );
+                if (overLiveSlot && !ev.shiftKey) return;
+                if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
+                  ev.currentTarget.scrollLeft += ev.deltaY;
+                }
+              }}
+            >
+              {effectiveLayout !== 'single'
+                ? tabs.map((tab, idx) => {
+                    const isActive = tab.id === activeTab?.id;
+                    const tabDisplay = splitDisplayUrl(tab.url);
+                    const tabIsNew = tabDisplay.kind === 'new-tab';
+                    const hostLabel = tabIsNew ? t('browser.newTab') : tabDisplay.host;
+                    const tabLabel = tabIsNew
+                      ? t('browser.newTab')
+                      : tab.title || tabDisplay.host || t('browser.newTab');
+                    return (
+                      <article
+                        key={tab.id}
+                        ref={(node) => {
+                          if (node) niriColRefs.current.set(tab.id, node);
+                          else niriColRefs.current.delete(tab.id);
+                        }}
+                        className="hi0-browser-niri-col"
+                        data-active={String(isActive)}
+                        data-tab-id={tab.id}
+                        data-col-index={idx}
+                      >
+                        <header
+                          className="hi0-browser-niri-col__head"
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            if (!isActive) onSelectTab(tab.id);
+                            else onFocus();
+                          }}
+                        >
+                          <span className="hi0-browser-niri-col__index" aria-hidden="true">
+                            {idx + 1}
+                          </span>
+                          <TabFavicon url={tab.url} loading={Boolean(tab.loading)} size={12.5} />
+                          <span className="hi0-browser-niri-col__host">{hostLabel}</span>
+                          {!tabIsNew && tab.title && tab.title !== hostLabel ? (
+                            <span className="hi0-browser-niri-col__title">{tab.title}</span>
+                          ) : null}
+                          <span className="hi0-browser-niri-col__spacer" />
+                          {isActive ? (
+                            <span className="hi0-browser-niri-col__live">
+                              {t('browser.layout.liveBadge')}
+                            </span>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="hi0-browser-niri-col__close"
+                            aria-label={t('browser.closeTabAria', { title: tabLabel })}
+                            title={t('common.close')}
+                            onPointerDown={(ev) => ev.stopPropagation()}
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              onCloseTab(tab.id);
+                            }}
+                          >
+                            <X size={11.5} strokeWidth={2} />
+                          </button>
+                        </header>
+                        <div
+                          ref={(node) => {
+                            if (node) niriColBodyRefs.current.set(tab.id, node);
+                            else niriColBodyRefs.current.delete(tab.id);
+                          }}
+                          className="hi0-browser-niri-col__body"
+                        >
+                          {!isActive ? (
+                            <button
+                              type="button"
+                              className="hi0-browser-niri-col__activate"
+                              aria-label={t('browser.layout.activateHint', { title: tabLabel })}
+                              title={t('browser.layout.activateHint', { title: tabLabel })}
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                onSelectTab(tab.id);
+                                if (effectiveLayout === 'overview') {
+                                  setPreferredLayout('strip');
+                                }
+                              }}
+                            >
+                              <NiriColumnPreview
+                                tab={tab}
+                                tabLabel={tabLabel}
+                                hostLabel={hostLabel}
+                                isNewTabUrl={tabIsNew}
+                              />
+                            </button>
+                          ) : null}
+                        </div>
+                      </article>
+                    );
+                  })
+                : null}
 
-            {/* Minimalist New Tab Start Surface: ONLY the large centered search/URL box */}
-            {showNewTabOverlay ? (
               <div
-                className="hi0-browser-newtab"
-                onPointerDown={() => onFocus()}
-              >
-                <form
-                  className="hi0-browser-newtab__form"
-                  onSubmit={handleSubmitNewTabSearch}
-                  onPointerDown={(ev) => ev.stopPropagation()}
-                >
-                  <label htmlFor={newTabInputId} className="hi0-sr-only">
-                    {t('browser.urlPlaceholder')}
-                  </label>
-                  <span className="hi0-browser-newtab__icon" aria-hidden="true">
-                    <Search size={17} strokeWidth={1.9} />
-                  </span>
-                  <input
-                    id={newTabInputId}
-                    ref={newTabInputRef}
-                    type="text"
-                    className="hi0-browser-newtab__input"
-                    value={newTabQuery}
-                    placeholder={t('browser.urlPlaceholder')}
-                    autoComplete="off"
-                    spellCheck={false}
-                    onChange={(ev) => {
-                      setNewTabQuery(ev.target.value);
-                      if (navigationError) onDismissNavigationError?.();
-                    }}
-                    onKeyDown={(ev) => {
-                      ev.stopPropagation();
-                      if (ev.key === 'Enter' && isImeConfirmKey(ev)) {
-                        ev.preventDefault();
+                ref={viewportRef}
+                className="hi0-browser-live-slot"
+                data-layout={effectiveLayout}
+                data-ready={String(effectiveLayout === 'single' || liveSlotBox !== null)}
+                style={
+                  effectiveLayout !== 'single' && liveSlotBox
+                    ? {
+                        left: `${liveSlotBox.left}px`,
+                        top: `${liveSlotBox.top}px`,
+                        width: `${liveSlotBox.width}px`,
+                        height: `${liveSlotBox.height}px`,
                       }
-                    }}
-                    onKeyUp={(ev) => ev.stopPropagation()}
-                  />
-                  <button
-                    type="submit"
-                    className="hi0-browser-newtab__submit"
-                    data-ready={String(newTabQuery.trim().length > 0)}
-                    aria-label={t('browser.go')}
-                    title={t('browser.go')}
+                    : undefined
+                }
+              >
+                {viewportSlot}
+
+                {/* Minimalist New Tab Start Surface: ONLY the large centered search/URL box */}
+                {showNewTabOverlay ? (
+                  <div
+                    className="hi0-browser-newtab"
+                    onPointerDown={() => onFocus()}
                   >
-                    <ArrowRight size={15} strokeWidth={2.1} aria-hidden="true" />
-                  </button>
-                </form>
+                    <form
+                      className="hi0-browser-newtab__form"
+                      onSubmit={handleSubmitNewTabSearch}
+                      onPointerDown={(ev) => ev.stopPropagation()}
+                    >
+                      <label htmlFor={newTabInputId} className="hi0-sr-only">
+                        {t('browser.urlPlaceholder')}
+                      </label>
+                      <span className="hi0-browser-newtab__icon" aria-hidden="true">
+                        <Search size={17} strokeWidth={1.9} />
+                      </span>
+                      <input
+                        id={newTabInputId}
+                        ref={newTabInputRef}
+                        type="text"
+                        className="hi0-browser-newtab__input"
+                        value={newTabQuery}
+                        placeholder={t('browser.urlPlaceholder')}
+                        autoComplete="off"
+                        spellCheck={false}
+                        onChange={(ev) => {
+                          setNewTabQuery(ev.target.value);
+                          if (navigationError) onDismissNavigationError?.();
+                        }}
+                        onKeyDown={(ev) => {
+                          ev.stopPropagation();
+                          if (ev.key === 'Enter' && isImeConfirmKey(ev)) {
+                            ev.preventDefault();
+                          }
+                        }}
+                        onKeyUp={(ev) => ev.stopPropagation()}
+                      />
+                      <button
+                        type="submit"
+                        className="hi0-browser-newtab__submit"
+                        data-ready={String(newTabQuery.trim().length > 0)}
+                        aria-label={t('browser.go')}
+                        title={t('browser.go')}
+                      >
+                        <ArrowRight size={15} strokeWidth={2.1} aria-hidden="true" />
+                      </button>
+                    </form>
+                  </div>
+                ) : null}
+
+                {viewportOverlay}
               </div>
-            ) : null}
+            </div>
 
             {/* Ephemeral Download Complete Pill */}
             {visibleDownload ? (
@@ -1271,8 +1670,6 @@ export function Hi0BrowserWindow({
                 </button>
               </div>
             ) : null}
-
-            {viewportOverlay}
           </>
         )}
       </div>

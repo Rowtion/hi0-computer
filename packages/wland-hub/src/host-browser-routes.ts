@@ -107,7 +107,7 @@ export interface HostBrowserLike {
   clearBrowserData?(): Promise<{ ok: boolean; error?: string }>;
   setColorScheme?(theme: 'light' | 'dark'): Promise<void>;
   listTabs(): Promise<HostBrowserTabsResponse>;
-  newTab(url?: string): Promise<HostBrowserTabsResponse>;
+  newTab(url?: string, options?: { background?: boolean }): Promise<HostBrowserTabsResponse>;
   activateTab(targetId: string): Promise<HostBrowserTabsResponse>;
   closeTab(targetId: string): Promise<HostBrowserTabsResponse>;
   navigate(targetId: string, url: string): Promise<HostBrowserNavigateResult>;
@@ -119,6 +119,10 @@ export interface HostBrowserLike {
     targetId?: string,
     options?: { format?: 'png' | 'jpeg'; quality?: number },
   ): Promise<HostBrowserScreenshotResult>;
+  getTabSnapshot?(
+    targetId: string,
+    options?: { forceRefresh?: boolean; maxAgeMs?: number },
+  ): Promise<{ buffer: Buffer; seq: number } | null>;
   subscribeFrames(
     cb: (frame: HostBrowserFrameEvent) => void,
     options?: HostBrowserFrameSubscribeOptions,
@@ -146,7 +150,12 @@ export interface HostBrowserRuntimeBridge {
   isEnabled(): boolean;
   isRunning(): boolean;
   getActiveSurface(): HostBrowserActiveSurface;
+  getActiveTabId?(): string | null;
+  listTabs?(): Promise<HostBrowserTabsResponse | null>;
   launchApp(app: string, args?: string[]): Promise<LaunchAppResult | null>;
+  openTab?(url: string, options?: { background?: boolean }): Promise<HostBrowserTabsResponse | null>;
+  activateTab?(targetId: string): Promise<HostBrowserTabsResponse | null>;
+  navigateTab?(targetId: string, url: string): Promise<HostBrowserNavigateResult | null>;
   markWaylandActive(): void;
   resolveSpacePreviewUrl?: (rawTarget: string) => string | null;
   shouldPreferForDesktopScreenshot(visibleWaylandWindowCount: number): boolean;
@@ -1139,7 +1148,48 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
 
     let tabRes: HostBrowserTabsResponse;
     if (route.url) {
-      tabRes = await hostBrowser.newTab(route.url);
+      // Reuse an existing blank/new-tab page on first launch so we don't leave a dead blank tab,
+      // then open any subsequent URLs as new Niri columns to the right (background for 2nd+ args).
+      const before = hostBrowser.isRunning() ? await hostBrowser.listTabs().catch(() => null) : null;
+      const blankFirst =
+        before && before.tabs.length === 1
+          ? before.tabs.find(
+              (t) => !t.url || t.url === 'about:blank' || /\/new-tab\/?$/.test(t.url),
+            )
+          : undefined;
+      if (blankFirst) {
+        const navRes = await hostBrowser.navigate(blankFirst.targetId || blankFirst.id, route.url);
+        tabRes = navRes.ok
+          ? await hostBrowser.listTabs()
+          : {
+              ok: false,
+              backend: 'host-cdp',
+              activeTabId: before?.activeTabId ?? null,
+              tabs: before?.tabs ?? [],
+              error: navRes.error,
+            };
+      } else {
+        tabRes = await hostBrowser.newTab(route.url);
+      }
+      if (tabRes.ok && Array.isArray(args) && args.length > 1) {
+        const extraArgs = args
+          .map((a) => a.trim())
+          .filter((a) => a.length > 0 && !a.startsWith('-'))
+          .slice(1, 6);
+        for (const extraRaw of extraArgs) {
+          const extraRoute = shouldRouteAppLaunchToHostBrowser(app, [extraRaw], {
+            resolveSpacePreviewUrl: deps.resolveSpacePreviewUrl,
+            resolveDevPortUrl: deps.resolveDevPortUrl,
+            isAllowedLoopbackUrl: deps.isAllowedLoopbackUrl,
+          });
+          if (extraRoute.route && extraRoute.url) {
+            const bgRes = await hostBrowser.newTab(extraRoute.url, { background: true });
+            if (bgRes.ok) {
+              tabRes = bgRes;
+            }
+          }
+        }
+      }
     } else {
       const status = hostBrowser.getStatus();
       if (status.running && status.tabCount > 0 && status.activeTabId) {
@@ -1367,6 +1417,44 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       return true;
     }
 
+    if (req.method === 'GET' && normalizedPath === '/api/browser/tabs/snapshot') {
+      const targetId = (url.searchParams.get('id') ?? url.searchParams.get('targetId') ?? '').trim();
+      if (!targetId) {
+        sendJson(res, 400, { ok: false, error: 'id query parameter is required' });
+        return true;
+      }
+      if (!isEnabled() || !hostBrowser) {
+        sendJson(res, 503, { ok: false, error: 'Host browser is unavailable' });
+        return true;
+      }
+      const force =
+        url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true';
+      let jpegBuf: Buffer | null = null;
+      if (typeof hostBrowser.getTabSnapshot === 'function') {
+        const snap = await hostBrowser
+          .getTabSnapshot(targetId, { forceRefresh: force })
+          .catch(() => null);
+        jpegBuf = snap?.buffer ?? null;
+      } else {
+        const shot = await hostBrowser
+          .captureScreenshot(targetId, { format: 'jpeg', quality: 74 })
+          .catch(() => null);
+        jpegBuf = shot?.ok && shot.buffer ? shot.buffer : null;
+      }
+      if (!jpegBuf || jpegBuf.length === 0) {
+        res.statusCode = 404;
+        res.setHeader('Cache-Control', 'no-store');
+        res.end();
+        return true;
+      }
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Content-Length', String(jpegBuf.length));
+      res.setHeader('Cache-Control', 'private, max-age=2');
+      res.end(jpegBuf);
+      return true;
+    }
+
     const isTabsRoute =
       (req.method === 'GET' && normalizedPath === '/api/browser/tabs') ||
       (req.method === 'POST' &&
@@ -1415,7 +1503,11 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
             }
             targetUrl = checked.url;
           }
-          const result = await hostBrowser.newTab(targetUrl);
+          const background = body.background === true;
+          const result = await hostBrowser.newTab(
+            targetUrl,
+            background ? { background: true } : undefined,
+          );
           if (result.ok) {
             setActiveSurface('host-browser', {
               forceBroadcast: true,
@@ -1597,7 +1689,75 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     isEnabled,
     isRunning: () => isEnabled() && Boolean(hostBrowser?.isRunning()),
     getActiveSurface: () => lastActiveSurface,
+    getActiveTabId: () => {
+      if (!isEnabled() || !hostBrowser || !hostBrowser.isRunning()) return null;
+      return hostBrowser.getStatus().activeTabId;
+    },
+    listTabs: async () => {
+      if (!isEnabled() || !hostBrowser) return null;
+      return hostBrowser.listTabs();
+    },
     launchApp: (app, args) => tryLaunchApp(app, args),
+    openTab: async (rawUrl: string, options?: { background?: boolean }) => {
+      if (!isEnabled() || !hostBrowser) return null;
+      const checked = normalizeHostBrowserUserUrl(rawUrl, userUrlOptions);
+      if (!checked.ok) {
+        return {
+          ok: false,
+          backend: 'host-cdp',
+          activeTabId: null,
+          tabs: [],
+          error: checked.error,
+        };
+      }
+      const tabRes = await hostBrowser.newTab(checked.url, options);
+      if (tabRes.ok) {
+        setActiveSurface('host-browser', {
+          forceBroadcast: true,
+          running: true,
+          tabs: tabRes.tabs,
+          activeTabId: tabRes.activeTabId,
+        });
+      }
+      return tabRes;
+    },
+    activateTab: async (targetId: string) => {
+      if (!isEnabled() || !hostBrowser) return null;
+      const cleanId = targetId.trim();
+      if (!cleanId) return null;
+      const tabRes = await hostBrowser.activateTab(cleanId);
+      if (tabRes.ok) {
+        setActiveSurface('host-browser', {
+          forceBroadcast: true,
+          running: true,
+          tabs: tabRes.tabs,
+          activeTabId: tabRes.activeTabId,
+        });
+      }
+      return tabRes;
+    },
+    navigateTab: async (targetId: string, rawUrl: string) => {
+      if (!isEnabled() || !hostBrowser) return null;
+      const checked = normalizeHostBrowserUserUrl(rawUrl, userUrlOptions);
+      if (!checked.ok) {
+        return {
+          ok: false,
+          backend: 'host-cdp',
+          tabId: targetId,
+          error: checked.error,
+        };
+      }
+      const navRes = await hostBrowser.navigate(targetId, checked.url);
+      if (navRes.ok) {
+        const list = await hostBrowser.listTabs().catch(() => null);
+        setActiveSurface('host-browser', {
+          forceBroadcast: true,
+          running: true,
+          ...(list ? { tabs: list.tabs, activeTabId: list.activeTabId } : {}),
+        });
+      }
+      return navRes;
+    },
     markWaylandActive: () => {
       setActiveSurface('wayland', { forceBroadcast: true });
     },
