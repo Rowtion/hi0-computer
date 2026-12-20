@@ -1,3 +1,4 @@
+import AVFoundation
 import Cocoa
 import Darwin
 import WebKit
@@ -805,6 +806,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         setupStatusItem()
 
         let config = WKWebViewConfiguration()
+        config.mediaTypesRequiringUserActionForPlayback = []
         #if DEBUG
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
         #else
@@ -1508,6 +1510,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             NSWorkspace.shared.open(url)
         }
         return nil
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        guard isTrustedHubFrame(frame), type == .microphone else {
+            logShell("blocked media capture type=\(type.rawValue) for untrusted or non-microphone request")
+            decisionHandler(.deny)
+            return
+        }
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            decisionHandler(.grant)
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                DispatchQueue.main.async {
+                    self?.logShell("microphone TCC authorization granted=\(granted)")
+                    decisionHandler(granted ? .grant : .deny)
+                }
+            }
+        case .denied, .restricted:
+            logShell("microphone TCC authorization denied or restricted")
+            decisionHandler(.deny)
+        @unknown default:
+            decisionHandler(.prompt)
+        }
     }
 
     func webView(

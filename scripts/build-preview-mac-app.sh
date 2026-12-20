@@ -106,6 +106,7 @@ assert pl.get("CFBundleName") == exp_name, f"CFBundleName mismatch: {pl.get('CFB
 assert pl.get("LSUIElement") is exp_lsui, f"LSUIElement mismatch: {pl.get('LSUIElement')} != {exp_lsui}"
 assert pl.get("HI0DataDir") == exp_data, f"HI0DataDir mismatch: {pl.get('HI0DataDir')} != {exp_data}"
 assert pl.get("HI0ExternalHubURL") == exp_hub, f"HI0ExternalHubURL mismatch: {pl.get('HI0ExternalHubURL')} != {exp_hub}"
+assert bool(pl.get("NSMicrophoneUsageDescription")), "Missing NSMicrophoneUsageDescription in Info.plist"
 PY
 
 echo "Verifying strict deep code signature..."

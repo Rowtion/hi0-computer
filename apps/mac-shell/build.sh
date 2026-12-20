@@ -71,6 +71,7 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 swiftc -O -target arm64-apple-macosx15.0 \
   -framework Cocoa \
   -framework WebKit \
+  -framework AVFoundation \
   "$ROOT_DIR/apps/mac-shell/Sources/main.swift" \
   -o "$MACOS_DIR/Hi0"
 
@@ -264,6 +265,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   ${LS_UI_ELEMENT_TAG}
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Hi0 uses your microphone only when you turn on Live Duplex Voice.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>
@@ -278,11 +281,22 @@ PLIST
 STRINGS_DISPLAY_NAME="$(strings_escape "$APP_DISPLAY_NAME")"
 for loc in en zh-Hans; do
   mkdir -p "$RESOURCES_DIR/${loc}.lproj"
+  if [[ "$loc" == "zh-Hans" ]]; then
+    MIC_USAGE_DESC="仅在你主动开启实时全双工语音时使用麦克风。"
+  else
+    MIC_USAGE_DESC="Hi0 uses your microphone only when you turn on Live Duplex Voice."
+  fi
   cat > "$RESOURCES_DIR/${loc}.lproj/InfoPlist.strings" <<STRINGS
 "CFBundleDisplayName" = "${STRINGS_DISPLAY_NAME}";
 "CFBundleName" = "${STRINGS_DISPLAY_NAME}";
+"NSMicrophoneUsageDescription" = "${MIC_USAGE_DESC}";
 STRINGS
 done
+
+APP_ENTITLEMENTS_ARGS=()
+if [[ -f "$ROOT_DIR/apps/mac-shell/app-entitlements.plist" ]]; then
+  APP_ENTITLEMENTS_ARGS=(--entitlements "$ROOT_DIR/apps/mac-shell/app-entitlements.plist")
+fi
 
 if [[ -n "${HI0_CODESIGN_IDENTITY:-}" ]]; then
   ENTITLEMENTS_ARGS=()
@@ -302,7 +316,7 @@ if [[ -n "${HI0_CODESIGN_IDENTITY:-}" ]]; then
     done < <(find "$RESOURCES_DIR/runtime" -type f \( -name "*.node" -o -name "*.dylib" -o -name "*.so" -o -path "$RESOURCES_DIR/runtime/node" \) -print0)
   fi
   # Outer Swift shell uses strict Apple Hardened Runtime WITHOUT Node JIT/disable-library-validation entitlements
-  codesign --force --options runtime --timestamp --sign "$HI0_CODESIGN_IDENTITY" "$APP_DIR"
+  codesign --force --options runtime --timestamp "${APP_ENTITLEMENTS_ARGS[@]}" --sign "$HI0_CODESIGN_IDENTITY" "$APP_DIR"
   if [[ -n "${HI0_NOTARY_PROFILE:-}" ]]; then
     NOTARY_ZIP="$(dirname "$APP_DIR")/$(basename "$APP_DIR" .app)-notary.zip"
     rm -f "$NOTARY_ZIP"
@@ -319,6 +333,6 @@ else
       fi
     done < <(find "$RESOURCES_DIR/runtime" -type f \( -name "*.node" -o -name "*.dylib" -o -name "*.so" -o -path "$RESOURCES_DIR/runtime/node" \) -print0)
   fi
-  codesign --force --sign - "$APP_DIR"
+  codesign --force "${APP_ENTITLEMENTS_ARGS[@]}" --sign - "$APP_DIR"
 fi
 echo "Built $APP_DIR"
