@@ -1,4 +1,4 @@
-import { Check, Pin, Search } from 'lucide-react';
+import { ArrowUpRight, Check, Pin, Search } from 'lucide-react';
 import React, {
   createContext,
   useCallback,
@@ -95,9 +95,10 @@ export function useIntelligentUiActions(): Hi0UiHostActionHandlers | null {
 export interface IntelligentUiRendererProps {
   document: Hi0UiDocument;
   scopeKey: string;
-  surface?: 'inline' | 'desktop';
+  surface?: 'inline' | 'desktop' | 'canvas';
   streaming?: boolean;
   hidePinAction?: boolean;
+  hideDocumentHeader?: boolean;
   titleOverride?: string;
   subtitleOverride?: string;
   badgeOverride?: string;
@@ -358,6 +359,7 @@ export function IntelligentUiRenderer({
   surface = 'inline',
   streaming = false,
   hidePinAction = false,
+  hideDocumentHeader = false,
   titleOverride,
   subtitleOverride,
   badgeOverride,
@@ -750,31 +752,58 @@ export function IntelligentUiRenderer({
                   </td>
                 </tr>
               ) : (
-                filteredRows.map((row, rIdx) => (
-                  <tr key={rIdx}>
-                    {node.columns.map((col) => {
-                      const rawCell = row[col.key];
-                      const isNumeric = col.numeric || typeof rawCell === 'number';
-                      const text =
-                        typeof rawCell === 'number'
-                          ? formatHi0UiNumber(rawCell)
-                          : typeof rawCell === 'boolean'
-                            ? rawCell
-                              ? 'Yes'
-                              : 'No'
-                            : String(rawCell ?? '—');
-                      return (
-                        <td
-                          key={col.key}
-                          className={isNumeric ? 'tabular-nums' : undefined}
-                          style={{ textAlign: col.align ?? (isNumeric ? 'right' : 'left') }}
-                        >
-                          {text}
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))
+                filteredRows.map((row, rIdx) => {
+                  const rowSourceUrl =
+                    typeof row.__sourceUrl === 'string' && isValidHi0UiActionUrl(row.__sourceUrl)
+                      ? row.__sourceUrl
+                      : null;
+                  return (
+                    <tr
+                      key={rIdx}
+                      data-has-source={rowSourceUrl ? 'true' : undefined}
+                      onPointerEnter={
+                        rowSourceUrl ? () => handlers.onHoverUrl?.(rowSourceUrl) : undefined
+                      }
+                      onPointerLeave={
+                        rowSourceUrl ? () => handlers.onHoverUrl?.(null) : undefined
+                      }
+                      onClick={
+                        rowSourceUrl
+                          ? () => {
+                              handlers.onHoverUrl?.(null);
+                              if (handlers.onOpenUrl) {
+                                handlers.onOpenUrl(rowSourceUrl);
+                              } else if (typeof window !== 'undefined') {
+                                window.open(rowSourceUrl, '_blank', 'noopener,noreferrer');
+                              }
+                            }
+                          : undefined
+                      }
+                    >
+                      {node.columns.map((col) => {
+                        const rawCell = row[col.key];
+                        const isNumeric = col.numeric || typeof rawCell === 'number';
+                        const text =
+                          typeof rawCell === 'number'
+                            ? formatHi0UiNumber(rawCell)
+                            : typeof rawCell === 'boolean'
+                              ? rawCell
+                                ? 'Yes'
+                                : 'No'
+                              : String(rawCell ?? '—');
+                        return (
+                          <td
+                            key={col.key}
+                            className={isNumeric ? 'tabular-nums' : undefined}
+                            style={{ textAlign: col.align ?? (isNumeric ? 'right' : 'left') }}
+                          >
+                            {text}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -785,10 +814,28 @@ export function IntelligentUiRenderer({
 
   const renderNode = (node: Hi0UiNode, pathKey: string): ReactNode => {
     switch (node.type) {
-      case 'card':
+      case 'card': {
+        const cardSourceUrl =
+          node.sourceUrl && isValidHi0UiActionUrl(node.sourceUrl) ? node.sourceUrl : null;
+        let cardSourceHost = '';
+        if (cardSourceUrl) {
+          try {
+            cardSourceHost = new URL(cardSourceUrl).hostname.replace(/^www\./, '');
+          } catch {
+            cardSourceHost = '';
+          }
+        }
         return (
-          <div key={pathKey} className="hi0-iui__subcard">
-            {node.title || node.subtitle || node.badge ? (
+          <div
+            key={pathKey}
+            className="hi0-iui__subcard"
+            data-has-source={cardSourceUrl ? 'true' : undefined}
+            onPointerEnter={
+              cardSourceUrl ? () => handlers.onHoverUrl?.(cardSourceUrl) : undefined
+            }
+            onPointerLeave={cardSourceUrl ? () => handlers.onHoverUrl?.(null) : undefined}
+          >
+            {node.title || node.subtitle || node.badge || cardSourceUrl ? (
               <div className="hi0-iui__subcard-head">
                 <div className="hi0-iui__subcard-titles">
                   {node.title ? <div className="hi0-iui__subcard-title">{node.title}</div> : null}
@@ -796,11 +843,34 @@ export function IntelligentUiRenderer({
                     <div className="hi0-iui__subcard-sub">{node.subtitle}</div>
                   ) : null}
                 </div>
-                {node.badge ? (
-                  <Badge size="sm" tone={mapBadgeTone(node.badgeTone)}>
-                    {node.badge}
-                  </Badge>
-                ) : null}
+                <div className="hi0-iui__subcard-badges">
+                  {cardSourceUrl && cardSourceHost ? (
+                    <button
+                      type="button"
+                      className="hi0-iui__source-chip"
+                      title={cardSourceUrl}
+                      onFocus={() => handlers.onHoverUrl?.(cardSourceUrl)}
+                      onBlur={() => handlers.onHoverUrl?.(null)}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        handlers.onHoverUrl?.(null);
+                        if (handlers.onOpenUrl) {
+                          handlers.onOpenUrl(cardSourceUrl);
+                        } else if (typeof window !== 'undefined') {
+                          window.open(cardSourceUrl, '_blank', 'noopener,noreferrer');
+                        }
+                      }}
+                    >
+                      <span>{cardSourceHost}</span>
+                      <ArrowUpRight size={11} strokeWidth={1.9} aria-hidden="true" />
+                    </button>
+                  ) : null}
+                  {node.badge ? (
+                    <Badge size="sm" tone={mapBadgeTone(node.badgeTone)}>
+                      {node.badge}
+                    </Badge>
+                  ) : null}
+                </div>
               </div>
             ) : null}
             <div className="hi0-iui__stack" style={{ gap: '10px' }}>
@@ -808,6 +878,7 @@ export function IntelligentUiRenderer({
             </div>
           </div>
         );
+      }
 
       case 'stack':
         return (
@@ -1036,7 +1107,9 @@ export function IntelligentUiRenderer({
   const resolvedSubtitle = subtitleOverride ?? document.subtitle;
   const resolvedBadge = badgeOverride ?? document.badge;
   const showPinButton = surface === 'inline' && !hidePinAction;
-  const hasHeader = Boolean(resolvedTitle || resolvedSubtitle || resolvedBadge || showPinButton || streaming);
+  const hasHeader =
+    !hideDocumentHeader &&
+    Boolean(resolvedTitle || resolvedSubtitle || resolvedBadge || showPinButton || streaming);
 
   return (
     <section

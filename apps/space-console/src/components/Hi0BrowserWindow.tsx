@@ -30,6 +30,11 @@ import type {
   HostBrowserUnavailableReason,
 } from './HostBrowserViewport';
 import {
+  SPATIAL_DELIVERABLE_CARD_ID,
+  type SpatialDeliverableItem,
+} from '../managed-agent/spatial-deliverable-store';
+import { SpatialDeliverableCard } from './SpatialDeliverableCard';
+import {
   computeSpatialCanvasLayout,
   computeSpatialWorkArea,
   isCameraAtFitAll,
@@ -89,8 +94,14 @@ export type BrowserStageLayoutMode = 'overview' | 'single' | 'strip';
 export function resolveEffectiveBrowserLayoutMode(
   tabCount: number,
   preferred?: BrowserStageLayoutMode | null,
+  hasDeliverableCard = false,
 ): 'overview' | 'single' {
-  if (!Number.isFinite(tabCount) || tabCount <= 1) {
+  const safeTabCount = Number.isFinite(tabCount) && tabCount > 0 ? Math.floor(tabCount) : 0;
+  const totalCanvasCards = safeTabCount + (hasDeliverableCard ? 1 : 0);
+  if (hasDeliverableCard && safeTabCount === 0) {
+    return 'overview';
+  }
+  if (totalCanvasCards <= 1) {
     return 'single';
   }
   if (preferred === 'single') {
@@ -165,6 +176,10 @@ export interface Hi0BrowserWindowProps {
   canvasSafeInsets?: Partial<SpatialSafeInsets> | null;
   /** Optional hovered URL from the voice/output surface to highlight the matching real window card. */
   highlightedSourceUrl?: string | null;
+  /** Optional co-equal Intelligent UI (`hi0-ui`) deliverable card tiled directly on the Spatial Canvas. */
+  spatialDeliverable?: SpatialDeliverableItem | null;
+  onDismissSpatialDeliverable?: (outputId?: string) => void;
+  onOpenDeliverableSourceUrl?: (url: string) => void;
 }
 
 const DEDICATED_PREVIEW_PATH_RE = /^\/preview\/[^/]+\/(.+)$/;
@@ -512,6 +527,9 @@ export function Hi0BrowserWindow({
   onPreferredLayoutModeChange,
   canvasSafeInsets = null,
   highlightedSourceUrl = null,
+  spatialDeliverable = null,
+  onDismissSpatialDeliverable,
+  onOpenDeliverableSourceUrl,
 }: Hi0BrowserWindowProps) {
   const { t } = useI18n();
   const winRef = useRef<HTMLDivElement>(null);
@@ -525,14 +543,22 @@ export function Hi0BrowserWindow({
     useState<BrowserStageLayoutMode | null>(null);
   const [manualCamera, setManualCamera] = useState<SpatialCanvasCamera | null>(null);
   const [isCanvasPanning, setIsCanvasPanning] = useState(false);
+  const [focusedDeliverable, setFocusedDeliverable] = useState(false);
+  const [localHoveredSourceUrl, setLocalHoveredSourceUrl] = useState<string | null>(null);
   const [measuredStageSize, setMeasuredStageSize] = useState<{
     width: number;
     height: number;
   } | null>(null);
 
+  const hasDeliverableCard = Boolean(spatialDeliverable);
+  const totalCanvasCards = tabs.length + (hasDeliverableCard ? 1 : 0);
   const resolvedPreferredLayout =
     preferredLayoutMode !== undefined ? preferredLayoutMode : internalPreferredLayout;
-  const effectiveLayout = resolveEffectiveBrowserLayoutMode(tabs.length, resolvedPreferredLayout);
+  const effectiveLayout = resolveEffectiveBrowserLayoutMode(
+    tabs.length,
+    resolvedPreferredLayout,
+    hasDeliverableCard,
+  );
   const setPreferredLayout = useCallback(
     (next: BrowserStageLayoutMode) => {
       if (preferredLayoutMode === undefined) {
@@ -554,15 +580,33 @@ export function Hi0BrowserWindow({
   const tabButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const stageTrackRef = useRef<HTMLDivElement>(null);
   const prevTabCountRef = useRef<number>(tabs.length);
+  const lastRevealedDeliverableIdRef = useRef<string | null>(
+    spatialDeliverable?.outputId ?? null,
+  );
 
   const activeTab = tabs.find((item) => item.id === activeTabId) ?? tabs[0] ?? null;
   const display = splitDisplayUrl(activeTab?.url ?? '');
-  const showInstallGuide = Boolean(unavailableReason) && tabs.length === 0;
+  const showInstallGuide = Boolean(unavailableReason) && tabs.length === 0 && !hasDeliverableCard;
+  const isFullscreenOverview = effectiveLayout === 'overview' && !showInstallGuide;
   const isNewTab = !showInstallGuide && Boolean(activeTab) && isNewTabBrowserUrl(activeTab?.url);
   const showNewTabOverlay = isNewTab && !agentControlActive;
   const isLoading = Boolean(activeTab?.loading);
 
   const fallbackStageSize = useMemo(() => {
+    if (isFullscreenOverview) {
+      const vw =
+        typeof window !== 'undefined' && window.innerWidth > 0
+          ? window.innerWidth
+          : Math.max(320, rect.width);
+      const vh =
+        typeof window !== 'undefined' && window.innerHeight > 0
+          ? window.innerHeight
+          : Math.max(220, rect.height);
+      return {
+        width: Math.max(320, vw),
+        height: Math.max(220, vh),
+      };
+    }
     const chromeH = 76;
     if (maximized) {
       const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1440;
@@ -576,24 +620,38 @@ export function Hi0BrowserWindow({
       width: Math.max(320, rect.width),
       height: Math.max(220, rect.height - chromeH),
     };
-  }, [maximized, rect.height, rect.width]);
+  }, [isFullscreenOverview, maximized, rect.height, rect.width]);
 
   const effectiveStageSize = measuredStageSize ?? fallbackStageSize;
-  const tabIds = useMemo(() => tabs.map((item) => item.id), [tabs]);
+  const canvasCardIds = useMemo(
+    () =>
+      hasDeliverableCard
+        ? [...tabs.map((item) => item.id), SPATIAL_DELIVERABLE_CARD_ID]
+        : tabs.map((item) => item.id),
+    [hasDeliverableCard, tabs],
+  );
   const spatialLayout = useMemo(
-    () => computeSpatialCanvasLayout(tabIds, effectiveStageSize, canvasSafeInsets),
-    [canvasSafeInsets, effectiveStageSize, tabIds],
+    () => computeSpatialCanvasLayout(canvasCardIds, effectiveStageSize, canvasSafeInsets),
+    [canvasCardIds, canvasSafeInsets, effectiveStageSize],
+  );
+  const deliverableSpatialCard = useMemo(
+    () =>
+      hasDeliverableCard
+        ? (spatialLayout.cards.find((card) => card.tabId === SPATIAL_DELIVERABLE_CARD_ID) ?? null)
+        : null,
+    [hasDeliverableCard, spatialLayout.cards],
   );
   const activeSpatialCard = useMemo(
     () =>
       (activeTab
         ? spatialLayout.cards.find((card) => card.tabId === activeTab.id)
-        : undefined) ?? spatialLayout.cards[0] ?? null,
+        : undefined) ?? null,
     [activeTab, spatialLayout.cards],
   );
+  const effectiveHighlightedSourceUrl = localHoveredSourceUrl ?? highlightedSourceUrl;
   const highlightedTabId = useMemo(
-    () => matchBrowserTabBySourceUrl(tabs, highlightedSourceUrl),
-    [highlightedSourceUrl, tabs],
+    () => matchBrowserTabBySourceUrl(tabs, effectiveHighlightedSourceUrl),
+    [effectiveHighlightedSourceUrl, tabs],
   );
 
   const activeCamera = manualCamera ?? spatialLayout.fitCamera;
@@ -611,11 +669,12 @@ export function Hi0BrowserWindow({
   }, []);
 
   const handleResetFitAll = useCallback(() => {
+    setFocusedDeliverable(false);
     commitManualCamera(null);
-    if (tabs.length >= 2 && effectiveLayout !== 'overview') {
+    if (totalCanvasCards >= 2 && effectiveLayout !== 'overview') {
       setPreferredLayout('overview');
     }
-  }, [commitManualCamera, effectiveLayout, setPreferredLayout, tabs.length]);
+  }, [commitManualCamera, effectiveLayout, setPreferredLayout, totalCanvasCards]);
 
   const handleStepZoom = useCallback(
     (factor: number) => {
@@ -694,19 +753,52 @@ export function Hi0BrowserWindow({
     const ro = new ResizeObserver(syncSize);
     ro.observe(track);
     return () => ro.disconnect();
-  }, [maximized, rect.height, rect.width, showInstallGuide]);
+  }, [focusedDeliverable, isFullscreenOverview, maximized, rect.height, rect.width, showInstallGuide]);
 
-  // Automatically re-frame `Fit All` when tabs open/close, and reveal Spatial Overview Canvas when new multi-source tabs arrive
+  // Never leave `editingUrl` stuck true when entering full-screen `overview` where the omnibar is unmounted
+  useEffect(() => {
+    if (isFullscreenOverview && editingUrl) {
+      setEditingUrl(false);
+    }
+  }, [editingUrl, isFullscreenOverview]);
+
+  // Automatically re-frame `Fit All` when tabs open/close, and reveal Spatial Overview Canvas
+  // when multi-source tabs arrive simultaneously or during active Agent execution
   useEffect(() => {
     const prevCount = prevTabCountRef.current;
     prevTabCountRef.current = tabs.length;
     if (tabs.length !== prevCount) {
       setManualCamera(null);
-      if (tabs.length > prevCount && tabs.length >= 2 && resolvedPreferredLayout === 'single') {
+      const addedCount = tabs.length - prevCount;
+      if (
+        addedCount > 0 &&
+        totalCanvasCards >= 2 &&
+        resolvedPreferredLayout === 'single' &&
+        (addedCount >= 2 || agentControlActive)
+      ) {
+        setFocusedDeliverable(false);
         setPreferredLayout('overview');
       }
     }
-  }, [resolvedPreferredLayout, setPreferredLayout, tabs.length]);
+  }, [agentControlActive, resolvedPreferredLayout, setPreferredLayout, tabs.length, totalCanvasCards]);
+
+  // Automatically reveal Spatial Overview Canvas when a newly synthesized Intelligent UI Deliverable Card arrives
+  useEffect(() => {
+    if (!spatialDeliverable) {
+      lastRevealedDeliverableIdRef.current = null;
+      setFocusedDeliverable(false);
+      setLocalHoveredSourceUrl(null);
+      return;
+    }
+    if (lastRevealedDeliverableIdRef.current !== spatialDeliverable.outputId) {
+      lastRevealedDeliverableIdRef.current = spatialDeliverable.outputId;
+      setFocusedDeliverable(false);
+      setManualCamera(null);
+      if (resolvedPreferredLayout === 'single') {
+        setPreferredLayout('overview');
+      }
+    }
+  }, [resolvedPreferredLayout, setPreferredLayout, spatialDeliverable]);
 
   // Non-passive wheel + macOS WKWebView GestureEvent (`gesturestart`/`gesturechange`/`gestureend`)
   // handler on Spatial Overview Canvas for smooth cursor-focal trackpad pinch zoom & 2D pan
@@ -748,6 +840,26 @@ export function Hi0BrowserWindow({
     };
 
     const onWheel = (ev: WheelEvent) => {
+      if (!ev.ctrlKey && !ev.metaKey && ev.target instanceof Element) {
+        const deliverableScroll = ev.target.closest<HTMLElement>(
+          '.hi0-spatial-deliverable__scroll',
+        );
+        if (
+          deliverableScroll &&
+          deliverableScroll.scrollHeight > deliverableScroll.clientHeight + 2
+        ) {
+          const dy = ev.deltaY;
+          const canScrollUp = dy < 0 && deliverableScroll.scrollTop > 0;
+          const canScrollDown =
+            dy > 0 &&
+            deliverableScroll.scrollTop + deliverableScroll.clientHeight <
+              deliverableScroll.scrollHeight - 1;
+          if (canScrollUp || canScrollDown) {
+            ev.stopPropagation();
+            return;
+          }
+        }
+      }
       ev.preventDefault();
       ev.stopPropagation();
       markActiveGesture();
@@ -815,7 +927,7 @@ export function Hi0BrowserWindow({
       track.removeEventListener('gesturechange', onGestureChange);
       track.removeEventListener('gestureend', onGestureEnd);
     };
-  }, [commitManualCamera, effectiveLayout, showInstallGuide]);
+  }, [commitManualCamera, effectiveLayout, focusedDeliverable, showInstallGuide]);
 
   // Close web context menu on outside pointerdown, blur, or Escape
   useEffect(() => {
@@ -869,13 +981,32 @@ export function Hi0BrowserWindow({
           document.activeElement.closest('.hi0-spirit-dock')
         )
       ) {
-        if (activeTab?.loading) {
+        if (
+          document.activeElement instanceof HTMLElement &&
+          document.activeElement.closest('.hi0-spatial-deliverable') &&
+          document.activeElement.matches(
+            'input, textarea, select, [role="combobox"], [role="listbox"]',
+          )
+        ) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          document.activeElement.blur();
+          return;
+        }
+        if (focusedDeliverable) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          ev.stopImmediatePropagation();
+          setFocusedDeliverable(false);
+          return;
+        }
+        if (activeTab?.loading && effectiveLayout === 'single') {
           ev.preventDefault();
           ev.stopPropagation();
           onHistory(activeTab.id, 'stop');
           return;
         }
-        if (tabs.length >= 2 && effectiveLayout === 'single') {
+        if (totalCanvasCards >= 2 && effectiveLayout === 'single') {
           ev.preventDefault();
           ev.stopPropagation();
           ev.stopImmediatePropagation();
@@ -906,17 +1037,26 @@ export function Hi0BrowserWindow({
       if (!(ev.metaKey || ev.ctrlKey)) return;
       const k = ev.key.toLowerCase();
       if (k === 'l') {
+        if (!activeTab) return;
         ev.preventDefault();
         ev.stopPropagation();
         onDismissNavigationError?.();
+        if (isFullscreenOverview) {
+          setPreferredLayout('single');
+        }
         setEditingUrl(true);
       } else if (k === 't' && ev.shiftKey && onReopenClosedTab) {
         ev.preventDefault();
         ev.stopPropagation();
+        onFocus();
         onReopenClosedTab();
       } else if (k === 't') {
         ev.preventDefault();
         ev.stopPropagation();
+        onFocus();
+        if (isFullscreenOverview) {
+          setPreferredLayout('single');
+        }
         onNewTab();
       } else if (k === 'w' && activeTab) {
         ev.preventDefault();
@@ -951,8 +1091,12 @@ export function Hi0BrowserWindow({
     onHistory,
     onDismissNavigationError,
     effectiveLayout,
+    isFullscreenOverview,
     atFitAll,
+    focusedDeliverable,
+    totalCanvasCards,
     setPreferredLayout,
+    onFocus,
   ]);
 
   const handleCanvasPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
@@ -1138,21 +1282,29 @@ export function Hi0BrowserWindow({
     }
   };
 
-  const boxStyle: React.CSSProperties = maximized
+  const boxStyle: React.CSSProperties = isFullscreenOverview
     ? {
-        left: 12,
-        top: 60,
-        width: 'calc(100vw - 24px)',
-        height: 'calc(100vh - 156px)',
+        left: 0,
+        top: 0,
+        width: '100vw',
+        height: '100vh',
         zIndex,
       }
-    : {
-        left: rect.x,
-        top: rect.y,
-        width: rect.width,
-        height: rect.height,
-        zIndex,
-      };
+    : maximized
+      ? {
+          left: 12,
+          top: 60,
+          width: 'calc(100vw - 24px)',
+          height: 'calc(100vh - 156px)',
+          zIndex,
+        }
+      : {
+          left: rect.x,
+          top: rect.y,
+          width: rect.width,
+          height: rect.height,
+          zIndex,
+        };
 
   const openExternal = (url: string) => {
     if (onOpenExternalUrl) {
@@ -1183,6 +1335,7 @@ export function Hi0BrowserWindow({
       className="hi0-browser-win"
       data-focused={String(focused)}
       data-maximized={String(maximized)}
+      data-canvas-fullscreen={isFullscreenOverview ? 'true' : undefined}
       style={boxStyle}
       onPointerDownCapture={(ev) => {
         const target = ev.target as HTMLElement | null;
@@ -1192,7 +1345,8 @@ export function Hi0BrowserWindow({
         onFocus();
       }}
     >
-      {/* Row 1: Unified seamless horizontal tab strip + window controls */}
+      {/* Row 1: Unified seamless horizontal tab strip + window controls (hidden in 100vw×100vh edge-to-edge Spatial Canvas) */}
+      {!isFullscreenOverview ? (
       <div
         className="hi0-browser-tabbar"
         onPointerDown={startDrag}
@@ -1361,9 +1515,10 @@ export function Hi0BrowserWindow({
           </button>
         </div>
       </div>
+      ) : null}
 
-      {/* Row 2: Unified navigation + centered pill omnibar */}
-      {!showInstallGuide ? (
+      {/* Row 2: Unified navigation + centered pill omnibar (hidden in 100vw×100vh edge-to-edge Spatial Canvas) */}
+      {!showInstallGuide && !isFullscreenOverview ? (
         <div className="hi0-browser-navbar">
           <div className="hi0-browser-nav-group">
             <button
@@ -1474,7 +1629,7 @@ export function Hi0BrowserWindow({
           </div>
 
           <div className="hi0-browser-layout-slot">
-            {tabs.length >= 2 ? (
+            {totalCanvasCards >= 2 ? (
               <div
                 className="hi0-browser-layout-bar"
                 role="group"
@@ -1482,7 +1637,7 @@ export function Hi0BrowserWindow({
                 onPointerDown={(ev) => ev.stopPropagation()}
               >
                 <span className="hi0-browser-layout-count" aria-hidden="true">
-                  {tabs.length}
+                  {totalCanvasCards}
                 </span>
                 <button
                   type="button"
@@ -1707,6 +1862,39 @@ export function Hi0BrowserWindow({
               ) : null}
             </div>
           </div>
+        ) : focusedDeliverable && spatialDeliverable ? (
+          <div className="hi0-spatial-deliverable-focus-stage">
+            <SpatialDeliverableCard
+              deliverable={spatialDeliverable}
+              mode="focused"
+              onToggleFocus={() => {
+                onFocus();
+                setFocusedDeliverable(false);
+              }}
+              onDismiss={() => {
+                setFocusedDeliverable(false);
+                onDismissSpatialDeliverable?.(spatialDeliverable.outputId);
+              }}
+              onHoverSourceUrl={setLocalHoveredSourceUrl}
+              onOpenSourceUrl={(url) => {
+                const matchedId = matchBrowserTabBySourceUrl(tabs, url, {
+                  allowHostFallback: false,
+                });
+                if (matchedId) {
+                  setFocusedDeliverable(false);
+                  onSelectTab(matchedId);
+                  setPreferredLayout('single');
+                  return;
+                }
+                if (onOpenDeliverableSourceUrl) {
+                  setFocusedDeliverable(false);
+                  onOpenDeliverableSourceUrl(url);
+                  return;
+                }
+                onNewTab(url);
+              }}
+            />
+          </div>
         ) : (
           <>
             <div
@@ -1732,7 +1920,7 @@ export function Hi0BrowserWindow({
               >
                 {effectiveLayout === 'overview'
                   ? tabs.map((tab, idx) => {
-                      const card = spatialLayout.cards[idx];
+                      const card = spatialLayout.cards.find((item) => item.tabId === tab.id);
                       if (!card) return null;
                       const isActive = tab.id === activeTab?.id;
                       const isHighlighted = tab.id === highlightedTabId;
@@ -1771,6 +1959,7 @@ export function Hi0BrowserWindow({
                               }}
                               onClick={(ev) => {
                                 ev.stopPropagation();
+                                onFocus();
                                 if (!isActive) {
                                   onSelectTab(tab.id);
                                 }
@@ -1778,7 +1967,7 @@ export function Hi0BrowserWindow({
                               }}
                             >
                               <span className="hi0-browser-niri-col__index" aria-hidden="true">
-                                {idx + 1}
+                                {card.index + 1}
                               </span>
                               <TabFavicon url={tab.url} loading={Boolean(tab.loading)} size={13} />
                               <span className="hi0-browser-niri-col__host">{hostLabel}</span>
@@ -1843,11 +2032,46 @@ export function Hi0BrowserWindow({
                     })
                   : null}
 
+                {effectiveLayout === 'overview' && spatialDeliverable && deliverableSpatialCard ? (
+                  <SpatialDeliverableCard
+                    deliverable={spatialDeliverable}
+                    mode="tile"
+                    placement={deliverableSpatialCard}
+                    headerCounterScale={spatialLayout.headerCounterScale}
+                    onToggleFocus={() => {
+                      onFocus();
+                      setFocusedDeliverable(true);
+                    }}
+                    onDismiss={() => {
+                      onDismissSpatialDeliverable?.(spatialDeliverable.outputId);
+                    }}
+                    onHoverSourceUrl={setLocalHoveredSourceUrl}
+                    onOpenSourceUrl={(url) => {
+                      const matchedId = matchBrowserTabBySourceUrl(tabs, url, {
+                        allowHostFallback: false,
+                      });
+                      if (matchedId) {
+                        onSelectTab(matchedId);
+                        setPreferredLayout('single');
+                        return;
+                      }
+                      if (onOpenDeliverableSourceUrl) {
+                        onOpenDeliverableSourceUrl(url);
+                        return;
+                      }
+                      onNewTab(url);
+                    }}
+                  />
+                ) : null}
+
                 <div
                   ref={viewportRef}
                   className="hi0-browser-live-slot"
                   data-layout={effectiveLayout}
-                  data-ready={String(effectiveLayout === 'single' || activeSpatialCard !== null)}
+                  data-ready={String(
+                    (effectiveLayout === 'single' && Boolean(activeTab)) ||
+                      activeSpatialCard !== null,
+                  )}
                   style={
                     effectiveLayout === 'overview' && activeSpatialCard
                       ? {
@@ -1873,6 +2097,7 @@ export function Hi0BrowserWindow({
                       })}
                       onClick={(ev) => {
                         ev.stopPropagation();
+                        onFocus();
                         setPreferredLayout('single');
                       }}
                     />
@@ -1933,7 +2158,7 @@ export function Hi0BrowserWindow({
               </div>
               </div>
 
-              {effectiveLayout === 'overview' && tabs.length >= 2 ? (
+              {effectiveLayout === 'overview' && totalCanvasCards >= 1 ? (
                 <div
                   className="hi0-browser-canvas-hud"
                   role="toolbar"
@@ -1954,6 +2179,21 @@ export function Hi0BrowserWindow({
                   }}
                   onPointerDown={(ev) => ev.stopPropagation()}
                 >
+                  <button
+                    type="button"
+                    className="hi0-browser-canvas-hud__newtab"
+                    aria-label={t('browser.newTab')}
+                    title={t('browser.newTab')}
+                    onClick={() => {
+                      onFocus();
+                      setPreferredLayout('single');
+                      onNewTab();
+                    }}
+                  >
+                    <Plus size={12} strokeWidth={2.1} aria-hidden="true" />
+                    <span>{t('browser.newTab')}</span>
+                  </button>
+                  <span className="hi0-browser-canvas-hud__sep" aria-hidden="true" />
                   <button
                     type="button"
                     className="hi0-browser-canvas-hud__btn"
@@ -2021,7 +2261,7 @@ export function Hi0BrowserWindow({
         )}
       </div>
 
-      {!maximized && (
+      {!maximized && !isFullscreenOverview && (
         <>
           <div className="hi0-browser-resize hi0-browser-resize--e" onPointerDown={startResize('e')} />
           <div className="hi0-browser-resize hi0-browser-resize--w" onPointerDown={startResize('w')} />

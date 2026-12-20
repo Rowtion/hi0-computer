@@ -23,6 +23,7 @@ import {
   formatFullTimestamp,
   parseDelimitedRows,
 } from '../native-apps/activity-helpers';
+import { ManagedMarkdown } from '../managed-agent/ManagedMarkdown';
 import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/editor-render';
 import { Button } from '../ui';
 import './space-quick-look.css';
@@ -242,6 +243,21 @@ function SpreadsheetTableView({
       ) : null}
     </div>
   );
+}
+
+function hasInlineHi0UiDeliverableFence(source: string): boolean {
+  return /```(?:hi0-ui|hi0_ui|hi0ui)[ \t]*\r?\n/i.test(source);
+}
+
+function stripDuplicateDeliverableTitleHeading(source: string, metaTitle: string): string {
+  const cleanTitle = metaTitle.trim();
+  if (!cleanTitle) return source;
+  const match = /^\s*#\s+([^\r\n]+)\r?\n+([\s\S]*)$/.exec(source);
+  if (!match) return source;
+  if ((match[1] ?? '').trim() === cleanTitle && /^\s*```(?:hi0-ui|hi0_ui|hi0ui)\b/i.test(match[2] ?? '')) {
+    return match[2] ?? source;
+  }
+  return source;
 }
 
 export function SpaceQuickLookOverlay({
@@ -946,7 +962,16 @@ export function SpaceQuickLookOverlay({
                   ) : (
                     <div className="hi0-ql-card__body">
                       {activeMeta.kind === 'markdown' && docState.text ? (
-                        <div className="hi0-md-view">{renderMarkdownDocument(docState.text)}</div>
+                        hasInlineHi0UiDeliverableFence(docState.text) ? (
+                          <ManagedMarkdown
+                            text={stripDuplicateDeliverableTitleHeading(
+                              docState.text,
+                              activeMeta.title,
+                            )}
+                          />
+                        ) : (
+                          <div className="hi0-md-view">{renderMarkdownDocument(docState.text)}</div>
+                        )
                       ) : activeMeta.kind === 'code' && docState.text ? (
                         <pre className="hi0-ql-code">
                           {renderHighlightedCode(

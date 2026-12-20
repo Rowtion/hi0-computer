@@ -338,7 +338,11 @@ export function renderManagedMarkdownBlocks(source: string): ReactNode[] {
       if (fenceClosed) i += 1;
       const rawCode = codeLines.join('\n');
       const normalizedLang = langTag.toLowerCase();
-      if (normalizedLang === 'hi0-ui' || normalizedLang === 'hi0_ui') {
+      if (
+        normalizedLang === 'hi0-ui' ||
+        normalizedLang === 'hi0_ui' ||
+        normalizedLang === 'hi0ui'
+      ) {
         const uiIdx = hi0UiBlockIdx++;
         blocks.push(
           <IntelligentUiMarkdownBlock

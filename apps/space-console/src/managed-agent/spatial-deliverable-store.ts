@@ -1,0 +1,253 @@
+import { useSyncExternalStore } from 'react';
+import {
+  compileStreamingHi0Ui,
+  resolveInlineHi0UiScopeKey,
+  type Hi0UiDocument,
+} from './intelligent-ui-compiler';
+import type { LiveVoiceStageSource } from './useLiveDuplexVoice';
+
+export const SPATIAL_DELIVERABLE_CARD_ID = '__hi0_deliverable__';
+
+export interface SpatialDeliverableItem {
+  outputId: string;
+  scopeKey: string;
+  title?: string;
+  rawText: string;
+  rawHi0UiCode: string;
+  document: Hi0UiDocument | null;
+  synthesizing: boolean;
+  streaming: boolean;
+  final: boolean;
+  sessionId: string | null;
+  savedOutputPath?: string;
+  sources: readonly LiveVoiceStageSource[];
+  updatedAt: number;
+}
+
+const HI0_UI_FENCE_RE = /```(?:hi0-ui|hi0ui)[ \t]*\r?\n([\s\S]*?)(?:```|$)/i;
+
+export function extractHi0UiCodeFromDeliverableText(rawText: string): {
+  foundFence: boolean;
+  rawCode: string;
+  fenceClosed: boolean;
+} {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { foundFence: false, rawCode: '', fenceClosed: false };
+  }
+
+  const fenceMatch = HI0_UI_FENCE_RE.exec(trimmed);
+  if (fenceMatch) {
+    const fullMatch = fenceMatch[0] ?? '';
+    const inner = (fenceMatch[1] ?? '').trim();
+    const fenceClosed = /```\s*$/.test(fullMatch) && fullMatch.length > 12;
+    return {
+      foundFence: true,
+      rawCode: inner,
+      fenceClosed,
+    };
+  }
+
+  if (trimmed.startsWith('{')) {
+    return {
+      foundFence: true,
+      rawCode: trimmed,
+      fenceClosed: trimmed.endsWith('}'),
+    };
+  }
+
+  return { foundFence: false, rawCode: '', fenceClosed: false };
+}
+
+let activeDeliverable: SpatialDeliverableItem | null = null;
+let cachedStageSources: readonly LiveVoiceStageSource[] = [];
+const dismissedOutputIds = new Set<string>();
+const listeners = new Set<() => void>();
+
+function emitChange(): void {
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+export function getSpatialDeliverable(): SpatialDeliverableItem | null {
+  return activeDeliverable;
+}
+
+export function updateSpatialDeliverableSources(
+  sources: readonly LiveVoiceStageSource[],
+): void {
+  cachedStageSources = sources;
+  if (!activeDeliverable) return;
+  activeDeliverable = {
+    ...activeDeliverable,
+    sources,
+  };
+  emitChange();
+}
+
+export interface UpsertLiveDeliverableInput {
+  outputId: string;
+  title?: string;
+  text?: string;
+  delta?: string;
+  status?: string;
+  final: boolean;
+  sessionId?: string | null;
+  savedOutputPath?: string;
+  sources?: readonly LiveVoiceStageSource[];
+  updatedAt?: number;
+}
+
+export function upsertSpatialDeliverableFromLiveOutput(
+  input: UpsertLiveDeliverableInput,
+): SpatialDeliverableItem | null {
+  const outputId = input.outputId.trim();
+  if (!outputId) return activeDeliverable;
+
+  // Fresh synthesis with a new outputId un-dismisses; updates to an explicitly dismissed id stay dismissed
+  if (dismissedOutputIds.has(outputId)) {
+    return activeDeliverable;
+  }
+
+  const prevForId =
+    activeDeliverable && activeDeliverable.outputId === outputId ? activeDeliverable : null;
+
+  const combinedText =
+    typeof input.text === 'string' && input.text.length > 0
+      ? input.text
+      : prevForId
+        ? `${prevForId.rawText}${input.delta ?? ''}`
+        : (input.delta ?? '');
+
+  const isSynthesizingStatus =
+    input.status === 'synthesizing' ||
+    (!input.final && !combinedText.trim() && Boolean(input.title || prevForId?.synthesizing));
+
+  const extracted = extractHi0UiCodeFromDeliverableText(combinedText);
+
+  // Guardrail: reject plain-markdown chat snippets that contain neither `synthesizing` status nor `hi0-ui` spec
+  if (!isSynthesizingStatus && !extracted.foundFence && !prevForId?.document) {
+    return activeDeliverable;
+  }
+
+  let compiledDoc: Hi0UiDocument | null = prevForId?.document ?? null;
+  let isStreaming = !input.final;
+
+  if (extracted.rawCode) {
+    const compiled = compileStreamingHi0Ui(extracted.rawCode, {
+      fenceClosed: input.final || extracted.fenceClosed,
+    });
+    if (compiled.ok && compiled.document) {
+      compiledDoc = compiled.document;
+      isStreaming = !input.final || compiled.streaming;
+    }
+  }
+
+  const resolvedTitle =
+    input.title?.trim() ||
+    compiledDoc?.title?.trim() ||
+    prevForId?.title;
+
+  const scopeKey = compiledDoc
+    ? resolveInlineHi0UiScopeKey(compiledDoc, `spatial:${outputId}`)
+    : (prevForId?.scopeKey ?? `spatial:${outputId}`);
+
+  const resolvedSources =
+    input.sources && input.sources.length > 0
+      ? input.sources
+      : prevForId && prevForId.sources.length > 0
+        ? prevForId.sources
+        : cachedStageSources;
+
+  const resolvedSavedPath =
+    input.savedOutputPath?.trim() || prevForId?.savedOutputPath;
+
+  activeDeliverable = {
+    outputId,
+    scopeKey,
+    ...(resolvedTitle ? { title: resolvedTitle } : {}),
+    rawText: combinedText,
+    rawHi0UiCode: extracted.rawCode || prevForId?.rawHi0UiCode || '',
+    document: compiledDoc,
+    synthesizing: Boolean(!compiledDoc && !input.final),
+    streaming: isStreaming,
+    final: input.final,
+    sessionId: input.sessionId ?? prevForId?.sessionId ?? null,
+    ...(resolvedSavedPath ? { savedOutputPath: resolvedSavedPath } : {}),
+    sources: resolvedSources,
+    updatedAt: input.updatedAt ?? Date.now(),
+  };
+
+  emitChange();
+  return activeDeliverable;
+}
+
+/**
+ * Surfaces any structured ```hi0-ui deliverable emitted by a text prompt turn (`⌘K`) onto the Spatial Canvas,
+ * while ignoring plain conversational markdown messages.
+ */
+export function upsertSpatialDeliverableFromTurnText(input: {
+  turnKey: string;
+  sessionId: string | null;
+  markdown: string;
+  final: boolean;
+}): SpatialDeliverableItem | null {
+  const extracted = extractHi0UiCodeFromDeliverableText(input.markdown);
+  if (!extracted.foundFence) {
+    return activeDeliverable;
+  }
+  const outputId = `turn_iui_${input.turnKey}`;
+  if (dismissedOutputIds.has(outputId)) {
+    return activeDeliverable;
+  }
+  return upsertSpatialDeliverableFromLiveOutput({
+    outputId,
+    text: input.markdown,
+    final: input.final,
+    sessionId: input.sessionId,
+  });
+}
+
+export function markSpatialDeliverableSaved(outputId: string, savedOutputPath: string): void {
+  if (!activeDeliverable || activeDeliverable.outputId !== outputId) return;
+  activeDeliverable = {
+    ...activeDeliverable,
+    savedOutputPath,
+  };
+  emitChange();
+}
+
+export function dismissSpatialDeliverable(outputId?: string): void {
+  const targetId = outputId ?? activeDeliverable?.outputId;
+  if (targetId) {
+    dismissedOutputIds.add(targetId);
+  }
+  if (!activeDeliverable) return;
+  if (!outputId || activeDeliverable.outputId === outputId) {
+    activeDeliverable = null;
+    emitChange();
+  }
+}
+
+export function resetSpatialDeliverableForTest(): void {
+  activeDeliverable = null;
+  cachedStageSources = [];
+  dismissedOutputIds.clear();
+  emitChange();
+}
+
+export function subscribeSpatialDeliverable(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function useSpatialDeliverable(): SpatialDeliverableItem | null {
+  return useSyncExternalStore(
+    subscribeSpatialDeliverable,
+    getSpatialDeliverable,
+    getSpatialDeliverable,
+  );
+}

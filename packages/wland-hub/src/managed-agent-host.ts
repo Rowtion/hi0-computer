@@ -27,8 +27,10 @@ import {
   type FxAgentHostTool,
   type FxToolContext,
   type FxToolResult,
+  type IntelligentUiSynthesisRequest,
   type ManagedLiveExecutionSnapshot,
   type ManagedLiveToolActivitySnapshot,
+  type ManagedSidecarUiSynthesisResult,
   type ManagedStageFrame,
   type SandboxExecutionBackend,
   type SandboxImageAttachment,
@@ -258,6 +260,12 @@ export interface ManagedAnswerInput {
  * via `createManagedAgentHost({ backend })`, while tests or unconfigured startups run
  * cleanly against the built-in in-memory implementation.
  */
+export interface ManagedSynthesizeUiOptions extends IntelligentUiSynthesisRequest {
+  outputId?: string;
+  onDelta?: (delta: string, accumulated: string) => void | Promise<void>;
+  signal?: AbortSignal;
+}
+
 export interface ManagedAgentBackend {
   getPresets(): readonly ManagedProviderPreset[];
   getPublicConfig(): ManagedProviderPublicConfig;
@@ -319,6 +327,10 @@ export interface ManagedAgentBackend {
     sessionId: string,
     options?: { includeStageFrame?: boolean },
   ): Promise<ManagedLiveExecutionSnapshot>;
+  synthesizeIntelligentUi?(
+    sessionId: string,
+    options: ManagedSynthesizeUiOptions,
+  ): Promise<ManagedSidecarUiSynthesisResult>;
   close(): Promise<void> | void;
 }
 
@@ -540,6 +552,10 @@ export interface ManagedAgentHost {
     sessionId: string,
     options?: { includeStageFrame?: boolean },
   ): Promise<ManagedLiveExecutionSnapshot>;
+  synthesizeIntelligentUi(
+    sessionId: string,
+    options: ManagedSynthesizeUiOptions,
+  ): Promise<ManagedSidecarUiSynthesisResult>;
   close(): Promise<void>;
 }
 
@@ -3121,6 +3137,23 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         recentMessages: sess?.messages?.slice(-6) ?? [],
         activeTurn: null,
         stageFrame,
+      };
+    },
+    async synthesizeIntelligentUi(sessionId, options) {
+      if (backend.synthesizeIntelligentUi) {
+        return await backend.synthesizeIntelligentUi(sessionId, options);
+      }
+      const { buildGroundedFallbackHi0UiDocument } = await import('@hi0/managed-agent');
+      const doc = buildGroundedFallbackHi0UiDocument(options);
+      const serialized = JSON.stringify(doc, null, 2);
+      await options.onDelta?.(serialized, serialized);
+      return {
+        ok: true,
+        outputId: options.outputId ?? `iui_${randomBytes(4).toString('hex')}`,
+        sessionId,
+        rawText: serialized,
+        durationMs: 1,
+        model: 'hi0-grounded-fallback',
       };
     },
     async close() {

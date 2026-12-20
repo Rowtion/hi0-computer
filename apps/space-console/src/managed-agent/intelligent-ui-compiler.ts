@@ -64,6 +64,7 @@ export interface Hi0UiCardNode {
   subtitle?: string;
   badge?: string;
   badgeTone?: Hi0UiTone;
+  sourceUrl?: string;
   children: Hi0UiNode[];
 }
 
@@ -913,6 +914,8 @@ export function normalizeHi0UiNode(raw: unknown, depth = 0): Hi0UiNode | null {
       const subtitle = cleanStr(obj.subtitle, 200);
       const badge = cleanStr(obj.badge, 40);
       const badgeTone = cleanTone(obj.badgeTone ?? obj.tone);
+      const rawCardUrl = obj.sourceUrl ?? obj.url;
+      const sourceUrl = isValidHi0UiActionUrl(rawCardUrl) ? rawCardUrl.trim() : undefined;
       const children = parseChildren(obj.children);
       return {
         type: 'card',
@@ -921,6 +924,7 @@ export function normalizeHi0UiNode(raw: unknown, depth = 0): Hi0UiNode | null {
         ...(subtitle ? { subtitle } : {}),
         ...(badge ? { badge } : {}),
         ...(badgeTone ? { badgeTone } : {}),
+        ...(sourceUrl ? { sourceUrl } : {}),
         children,
       };
     }
@@ -1225,6 +1229,10 @@ export function normalizeHi0UiNode(raw: unknown, depth = 0): Hi0UiNode | null {
             if (typeof cell === 'number' && Number.isFinite(cell)) mapped[col.key] = cell;
             else if (typeof cell === 'boolean') mapped[col.key] = cell;
             else if (typeof cell === 'string') mapped[col.key] = cell.slice(0, 240);
+          }
+          const rawRowUrl = rRec.sourceUrl ?? rRec.__sourceUrl ?? rRec.url;
+          if (isValidHi0UiActionUrl(rawRowUrl)) {
+            mapped.__sourceUrl = rawRowUrl.trim();
           }
           rows.push(mapped);
         }

@@ -1298,7 +1298,7 @@ export function App() {
       ) {
         return;
       }
-      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
+      if (embedMode && (ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
         if (settingsOpen) return;
         ev.preventDefault();
         setLauncherOpen((prev) => !prev);

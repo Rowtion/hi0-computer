@@ -1,6 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import {
+  patchLiveSubtitleStyle,
+  useLiveSubtitleStyle,
+  type LiveSubtitleStyle,
+} from './live-subtitle-style';
+import {
+  dismissSpatialDeliverable,
+  updateSpatialDeliverableSources,
+  upsertSpatialDeliverableFromLiveOutput,
+} from './spatial-deliverable-store';
+import {
   BARGE_IN_FADE_OUT_SEC,
   BARGE_IN_SUSTAINED_SPEECH_MS,
   countSpeechUnits,
@@ -85,6 +95,7 @@ export interface LiveVoiceVisualOutput {
   outputId: string;
   title?: string;
   text: string;
+  status?: string;
   final: boolean;
   savedOutputPath?: string;
   updatedAt: number;
@@ -118,6 +129,7 @@ export interface UseLiveDuplexVoiceResult {
   turnTranscript: LiveVoiceTurnTranscript | null;
   liveOutput: LiveVoiceVisualOutput | null;
   liveSources: readonly LiveVoiceStageSource[];
+  subtitleStyle: LiveSubtitleStyle;
   clearLiveOutput: () => void;
   recentToolCall: LiveVoiceRecentToolCall | null;
   error: string | null;
@@ -373,6 +385,7 @@ export function useLiveDuplexVoice(
   const [preferredModel, setPreferredModelState] = useState<PreferredLiveVoiceModel>(() =>
     readPersistedLiveVoiceModel(),
   );
+  const subtitleStyle = useLiveSubtitleStyle();
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -423,6 +436,11 @@ export function useLiveDuplexVoice(
     assistantCaptionFadeTimerRef.current = setTimeout(() => {
       assistantCaptionFadeTimerRef.current = null;
       if (!mountedRef.current) return;
+      // Never auto-fade spoken subtitles while queued WebAudio PCM is still actively playing
+      if (schedulerRef.current?.isOutputActive()) {
+        scheduleAssistantFadeTimer(targetUpdatedAt, isFinal);
+        return;
+      }
       setAssistantCaption((prev) => (prev && prev.updatedAt === targetUpdatedAt ? null : prev));
       setCaption((prev) =>
         prev &&
@@ -502,6 +520,12 @@ export function useLiveDuplexVoice(
           );
         } else if (wsRef.current) {
           setStatus((prev) => (prev === 'speaking' ? 'listening' : prev));
+          setAssistantCaption((prev) => {
+            if (prev && prev.final) {
+              scheduleAssistantFadeTimer(prev.updatedAt, true);
+            }
+            return prev;
+          });
         }
       },
       onBargeIn: (reason) => {
@@ -656,6 +680,7 @@ export function useLiveDuplexVoice(
 
   const clearLiveOutput = useCallback(() => {
     setLiveOutput(null);
+    dismissSpatialDeliverable();
   }, []);
 
   const stop = useCallback(() => {
@@ -663,6 +688,9 @@ export function useLiveDuplexVoice(
     if (!mountedRef.current) return;
     setStatus('idle');
     setVoiceLevel(0);
+    setCaption(null);
+    setUserCaption(null);
+    setAssistantCaption(null);
     setRecentToolCall(null);
     setActiveModel(null);
   }, [releaseAllResources]);
@@ -1016,6 +1044,12 @@ export function useLiveDuplexVoice(
             }
             return;
           }
+          case 'live.subtitles.style': {
+            if (msg.patch && typeof msg.patch === 'object' && !Array.isArray(msg.patch)) {
+              patchLiveSubtitleStyle(msg.patch as Record<string, unknown>);
+            }
+            return;
+          }
           case 'live.output': {
             const outputId =
               typeof msg.outputId === 'string' && msg.outputId.trim()
@@ -1023,6 +1057,10 @@ export function useLiveDuplexVoice(
                 : `out_${Date.now()}`;
             const fullText = typeof msg.text === 'string' ? msg.text : '';
             const deltaText = typeof msg.delta === 'string' ? msg.delta : '';
+            const outputStatus =
+              typeof msg.status === 'string' && msg.status.trim()
+                ? msg.status.trim()
+                : undefined;
             const title =
               typeof msg.title === 'string' && msg.title.trim() ? msg.title.trim() : undefined;
             const savedOutputPath =
@@ -1031,15 +1069,27 @@ export function useLiveDuplexVoice(
                 : undefined;
             const isFinal = Boolean(msg.final);
             const now = Date.now();
+            upsertSpatialDeliverableFromLiveOutput({
+              outputId,
+              ...(title ? { title } : {}),
+              ...(fullText ? { text: fullText } : {}),
+              ...(deltaText ? { delta: deltaText } : {}),
+              ...(outputStatus ? { status: outputStatus } : {}),
+              final: isFinal,
+              sessionId,
+              ...(savedOutputPath ? { savedOutputPath } : {}),
+              updatedAt: now,
+            });
             setLiveOutput((prev) => {
               const nextText =
                 fullText ||
                 (prev && prev.outputId === outputId ? `${prev.text}${deltaText}` : deltaText);
-              if (!nextText.trim()) return prev;
+              if (!nextText.trim() && outputStatus !== 'synthesizing') return prev;
               return {
                 outputId,
                 ...(title ? { title } : prev?.outputId === outputId && prev.title ? { title: prev.title } : {}),
                 text: nextText,
+                ...(outputStatus ? { status: outputStatus } : {}),
                 final: isFinal,
                 ...(savedOutputPath
                   ? { savedOutputPath }
@@ -1067,6 +1117,7 @@ export function useLiveDuplexVoice(
             }
             if (nextSources.length > 0) {
               setLiveSources(nextSources);
+              updateSpatialDeliverableSources(nextSources);
             }
             return;
           }
@@ -1224,6 +1275,7 @@ export function useLiveDuplexVoice(
     turnTranscript,
     liveOutput,
     liveSources,
+    subtitleStyle,
     clearLiveOutput,
     recentToolCall,
     error,

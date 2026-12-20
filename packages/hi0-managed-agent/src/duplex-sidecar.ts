@@ -34,6 +34,11 @@ import type {
   ManagedSessionEvent,
   ManagedSessionEventPayload,
 } from './types.js';
+import {
+  buildIntelligentUiSynthesisPrompt,
+  composeIntelligentUiSynthesisInstructions,
+  type IntelligentUiSynthesisRequest,
+} from './ui-synthesizer.js';
 import { redactSecrets } from './untrusted.js';
 
 export interface ManagedStageFrame {
@@ -148,6 +153,23 @@ export interface ManagedSidecarAskResult {
   answer: string;
   durationMs: number;
   activeTurnId?: string;
+}
+
+export interface ManagedSidecarUiSynthesisInput extends IntelligentUiSynthesisRequest {
+  sessionId: string;
+  outputId?: string;
+  providerConfigOverride?: ManagedResolvedProviderConfig | null;
+  onDelta?: (delta: string, accumulated: string) => void | Promise<void>;
+  signal?: AbortSignal;
+}
+
+export interface ManagedSidecarUiSynthesisResult {
+  ok: true;
+  outputId: string;
+  sessionId: string;
+  rawText: string;
+  durationMs: number;
+  model: string;
 }
 
 export interface ManagedDuplexSidecarOptions {
@@ -844,6 +866,131 @@ export class ManagedDuplexSidecar {
       throw err;
     } finally {
       this.activeQueries.delete(queryId);
+      if (input.signal) {
+        input.signal.removeEventListener('abort', onParentAbort);
+      }
+    }
+  }
+
+  /**
+   * Dual-Engine Strong-Model Intelligent UI (`hi0-ui`) Synthesizer:
+   * Streams a rich declarative `Hi0UiDocument` JSON tree from the user's configured frontier model
+   * grounded on live stage webpage summaries without blocking voice audio or mutating any active worker turn.
+   */
+  async synthesizeIntelligentUi(
+    input: ManagedSidecarUiSynthesisInput,
+  ): Promise<ManagedSidecarUiSynthesisResult> {
+    const goal = input.goal.trim();
+    if (!goal) {
+      throw new Error('Intelligent UI synthesis goal must not be empty.');
+    }
+
+    const startedAt = Date.now();
+    const outputId = input.outputId?.trim() || `iui_${randomUUID().slice(0, 8)}`;
+    const abortController = new AbortController();
+    const onParentAbort = () => abortController.abort();
+    if (input.signal) {
+      if (input.signal.aborted) {
+        abortController.abort();
+      } else {
+        input.signal.addEventListener('abort', onParentAbort, { once: true });
+      }
+    }
+    this.activeQueries.set(outputId, abortController);
+
+    try {
+      const config =
+        input.providerConfigOverride ??
+        (await this.options.resolveProviderConfig(input.sessionId));
+      const preset = getManagedProviderPreset(config.providerId);
+      const activeModel = config.model.trim() || preset.defaultModel;
+      const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
+      const isNativeGoogle =
+        config.providerId === 'gemini' && isNativeGoogleGeminiUrl(rawBaseUrl);
+
+      const sidecarAgent = await this.ensureSidecarAgent(config);
+      const synthesisInstructions = composeIntelligentUiSynthesisInstructions();
+      const promptPayload = buildIntelligentUiSynthesisPrompt(input);
+
+      const capKey = this.capabilityKey(config.providerId, activeModel);
+      const baseModelId = isNativeGoogle ? resolveLibfxGoogleModelId(activeModel) : activeModel;
+      let useLowEffort = !this.unsupportedLowEffort.has(capKey);
+
+      let rawText = '';
+      let lastError: string | null = null;
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        rawText = '';
+        let emittedDelta = false;
+        const ephemeralSessionId = await sidecarAgent.newSessionId();
+        const modelOpts: FxModelOptions = useLowEffort
+          ? { id: baseModelId, effort: 'low' }
+          : { id: baseModelId };
+
+        try {
+          const fxSession = sidecarAgent.session(ephemeralSessionId, {
+            model: modelOpts,
+            instructions: synthesisInstructions,
+            context: { hi0SessionId: input.sessionId, uiSynthesisId: outputId },
+          });
+          const turn = fxSession.prompt(promptPayload, {
+            messageId: `uimsg_${randomUUID().replace(/-/g, '')}`,
+            signal: abortController.signal,
+          });
+
+          for await (const ev of turn) {
+            if (ev.type === 'text_delta' && typeof ev.delta === 'string' && ev.delta.length > 0) {
+              emittedDelta = true;
+              rawText += ev.delta;
+              await input.onDelta?.(ev.delta, rawText);
+            }
+          }
+
+          const result = await turn.result;
+          if (result.stopReason === 'error') {
+            const errCode = result.error?.code;
+            const errMsg = result.error?.message || 'Intelligent UI synthesis failed.';
+            if (!emittedDelta && useLowEffort && isUnsupportedModelCapabilityCode(errCode)) {
+              this.unsupportedLowEffort.add(capKey);
+              useLowEffort = false;
+              continue;
+            }
+            lastError = errMsg;
+            break;
+          }
+
+          lastError = null;
+          break;
+        } catch (err) {
+          const errCode =
+            err && typeof err === 'object' && 'code' in err
+              ? (err as { code?: unknown }).code
+              : undefined;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (!emittedDelta && useLowEffort && isUnsupportedModelCapabilityCode(errCode)) {
+            this.unsupportedLowEffort.add(capKey);
+            useLowEffort = false;
+            continue;
+          }
+          lastError = errMsg;
+          break;
+        }
+      }
+
+      if (lastError !== null) {
+        throw new Error(lastError);
+      }
+
+      return {
+        ok: true,
+        outputId,
+        sessionId: input.sessionId,
+        rawText,
+        durationMs: Math.max(1, Date.now() - startedAt),
+        model: activeModel,
+      };
+    } finally {
+      this.activeQueries.delete(outputId);
       if (input.signal) {
         input.signal.removeEventListener('abort', onParentAbort);
       }

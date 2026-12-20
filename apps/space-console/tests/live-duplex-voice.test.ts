@@ -435,6 +435,7 @@ test('ZeroSpiritOrb & SpiritOrbDock render single-track and concurrent 2-track o
     liveVoiceActive: true,
     voiceLevel: 0.68,
     liveVoiceStatus: 'speaking' as const,
+    useSubtitlePortal: false,
     liveCaption: {
       speaker: 'assistant' as const,
       text: 'Rendering the interactive Q4 revenue chart on your desktop right now.',
@@ -449,168 +450,161 @@ test('ZeroSpiritOrb & SpiritOrbDock render single-track and concurrent 2-track o
     onOpenAgentSettings: noop,
   };
 
-  for (const stage of ['orb', 'capsule', 'panel'] as const) {
-    const html = renderToStaticMarkup(
-      React.createElement(
-        I18nProvider,
-        null,
-        React.createElement(SpiritOrbDock, {
-          ...singleTrackProps,
-          initialStage: stage,
-        }),
-      ),
-    );
-    assert.match(html, /hi0-spirit-live-caption/);
-    assert.match(html, /hi0-spirit-live-caption__model/);
-    assert.match(html, /Duplex 1/);
-    assert.match(html, /Rendering the interactive Q4 revenue chart/);
-    assert.match(html, /Stop Live Duplex Voice/);
-  }
+  // Pure Spirit Orb during active Live Voice: zero modal dashboard, zero `Duplex 1` pill,
+  // zero `Speaking...` status dot/equalizer, micro-keyboard trigger hidden (`data-visible="false"`) when unhovered,
+  // and independent frameless Skydive-style large subtitles rendered separately
+  const pureOrbVoiceHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...singleTrackProps,
+        initialStage: 'orb',
+      }),
+    ),
+  );
+  assert.match(pureOrbVoiceHtml, /hi0-spirit-shell--orb/);
+  assert.match(pureOrbVoiceHtml, /hi0-spirit-orb-btn"[^>]*aria-pressed="true"/);
+  assert.match(pureOrbVoiceHtml, /hi0-spirit-orb-kbd-trigger"[^>]*data-visible="false"/);
+  assert.match(pureOrbVoiceHtml, /hi0-live-subtitles" data-placement="top"/);
+  assert.match(pureOrbVoiceHtml, /font-size:28px/);
+  assert.match(pureOrbVoiceHtml, /Rendering the interactive Q4 revenue chart/);
+  assert.doesNotMatch(pureOrbVoiceHtml, /Duplex 1/);
+  assert.doesNotMatch(pureOrbVoiceHtml, /hi0-spirit-voice-surface/);
+  assert.doesNotMatch(pureOrbVoiceHtml, /hi0-spirit-live-caption/);
 
-  // 3. Verify concurrent 2-track overlapping live strip renders BOTH `Hi0` and `You` tracks simultaneously
-  for (const stage of ['orb', 'capsule', 'panel'] as const) {
-    const dualHtml = renderToStaticMarkup(
-      React.createElement(
-        I18nProvider,
-        null,
-        React.createElement(SpiritOrbDock, {
-          ...singleTrackProps,
-          liveUserCaption: {
-            speaker: 'user',
-            text: 'Wait, stop and scroll up instead',
-            final: false,
-            updatedAt: now,
-          },
-          liveAssistantCaption: {
-            speaker: 'assistant',
-            text: 'Reading the top Hacker News stories for you…',
-            final: false,
-            updatedAt: now - 400,
-          },
-          initialStage: stage,
-        }),
-      ),
-    );
-    assert.match(dualHtml, /data-dual-track="true"/);
-    assert.match(dualHtml, /hi0-spirit-live-caption--dual/);
-    assert.match(dualHtml, /data-track="assistant"/);
-    assert.match(dualHtml, /data-track="user"/);
-    assert.match(dualHtml, /Reading the top Hacker News stories for you/);
-    assert.match(dualHtml, /Wait, stop and scroll up instead/);
-  }
+  // 3. Verify concurrent 2-track overlapping Skydive subtitles render BOTH assistant & user lines without SaaS badges/pills
+  const dualHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...singleTrackProps,
+        liveUserCaption: {
+          speaker: 'user',
+          text: 'Wait, stop and scroll up instead',
+          final: false,
+          updatedAt: now,
+        },
+        liveAssistantCaption: {
+          speaker: 'assistant',
+          text: 'Reading the top Hacker News stories for you…',
+          final: false,
+          updatedAt: now - 400,
+        },
+        initialStage: 'orb',
+      }),
+    ),
+  );
+  assert.match(dualHtml, /hi0-live-subtitles__stack/);
+  assert.match(dualHtml, /Reading the top Hacker News stories for you/);
+  assert.match(dualHtml, /Wait, stop and scroll up instead/);
+  assert.doesNotMatch(dualHtml, /hi0-spirit-live-caption__badge/);
 });
 
-test('Voice-First SpiritOrbDock (stage="voice") & LiveVoiceOutputSurface render untruncated multi-line transcripts, general Markdown + hi0-ui Intelligent UI streaming output, stage source pills, Type switch, and 6-anchor inward avoidance', async () => {
+test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal capsule composer, CJK ASR normalizer, and Spatial Deliverable Store guardrails', async () => {
   const { I18nProvider } = await import('../src/i18n');
   const {
+    ORB_RADIUS_PX,
     SPIRIT_ORB_MAGNETIC_ANCHORS,
     SpiritOrbDock,
     anchorToRailPosition,
     resolveSafeRailPoint,
   } = await import('../src/managed-agent/SpiritOrbDock');
+  const {
+    DEFAULT_LIVE_SUBTITLE_STYLE,
+    patchLiveSubtitleStyle,
+    resetLiveSubtitleStyle,
+  } = await import('../src/managed-agent/live-subtitle-style');
+  const { LiveSubtitleOverlay } = await import('../src/managed-agent/LiveSubtitleOverlay');
+  const {
+    dismissSpatialDeliverable,
+    getSpatialDeliverable,
+    resetSpatialDeliverableForTest,
+    upsertSpatialDeliverableFromLiveOutput,
+    upsertSpatialDeliverableFromTurnText,
+  } = await import('../src/managed-agent/spatial-deliverable-store');
 
   const noop = () => {};
   const now = Date.now();
-  const longUserSpeech =
-    'Please compare the three open technical docs on our stage canvas and build an interactive latency vs throughput comparison table with a checklist.';
-  const longAssistantSpeech =
-    'I opened all three specifications on the spatial canvas and streamed a general comparison matrix with interactive controls right below.';
-  const generalDeliverableMarkdown = [
-    '### Architecture Comparison',
-    '',
-    '- [Wayland KMS Spec](https://wayland.freedesktop.org/docs/html/) — zero-copy direct scanout.',
-    '- [ArXiv Benchmarks](https://arxiv.org/list/cs.AI/recent) — sub-20ms frame pacing.',
-    '',
-    '```hi0-ui',
-    JSON.stringify({
-      type: 'card',
-      title: 'Frame Pacing Matrix',
-      children: [
-        {
-          type: 'row',
-          children: [
-            { type: 'metric', label: 'Target FPS', value: '120', delta: '+60', trend: 'up' },
-            { type: 'metric', label: 'Frame Budget', value: '8.33 ms' },
-          ],
-        },
-        {
-          type: 'table',
-          columns: ['Pipeline', 'P99 Latency', 'Copy Count'],
-          rows: [
-            ['Wayland Direct', '8.1 ms', '0'],
-            ['Host CDP Canvas', '16.2 ms', '1'],
-          ],
-        },
-        {
-          type: 'checklist',
-          id: 'audit-items',
-          items: [
-            { id: 'c1', label: 'Verify zero XWayland dependency', checked: true },
-            { id: 'c2', label: 'Verify Fit-All spatial canvas', checked: true },
-          ],
-        },
-        {
-          type: 'action-button',
-          label: 'Focus Wayland Spec Window',
-          action: { type: 'open_url', url: 'https://wayland.freedesktop.org/docs/html/' },
-        },
-      ],
-    }),
-    '```',
-  ].join('\n');
 
-  const voiceHtml = renderToStaticMarkup(
+    // 1. LiveSubtitleOverlay voice-controlled styling (`configure_subtitles` client store):
+  //    size increase/decrease, consecutive relative `scale`, custom colors, stroke contrast, bottom placement, and hide toggle
+  resetLiveSubtitleStyle();
+  assert.equal(patchLiveSubtitleStyle({ scale: 1.25 }).fontSizePx, 35);
+  assert.equal(patchLiveSubtitleStyle({ scale: 1.25 }).fontSizePx, 44);
+  resetLiveSubtitleStyle();
+  const enlargedRedBottom = patchLiveSubtitleStyle({
+    sizeAction: '放大',
+    color: '红色',
+    placement: '下面',
+  });
+  assert.equal(enlargedRedBottom.fontSizePx, 34);
+  assert.equal(enlargedRedBottom.color, '#EF4444');
+  assert.equal(enlargedRedBottom.placement, 'bottom');
+  assert.equal(enlargedRedBottom.visible, true);
+
+  const styledSubtitleHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(LiveSubtitleOverlay, {
+        active: true,
+        style: enlargedRedBottom,
+        docTheme: 'dark',
+        usePortal: false,
+        userCaption: null,
+        assistantCaption: {
+          speaker: 'assistant',
+          text: '已将字幕放大并切换为红色。',
+          final: false,
+          updatedAt: now,
+        },
+      }),
+    ),
+  );
+  assert.match(styledSubtitleHtml, /data-placement="bottom"/);
+  assert.match(styledSubtitleHtml, /data-custom-color="true"/);
+  assert.match(styledSubtitleHtml, /font-size:34px/);
+  assert.match(styledSubtitleHtml, /color:#EF4444/);
+  assert.match(styledSubtitleHtml, /-webkit-text-stroke:/);
+  assert.match(styledSubtitleHtml, /已将字幕放大并切换为红色/);
+
+  const hiddenStyle = patchLiveSubtitleStyle({ visible: false });
+  const hiddenSubtitleHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(LiveSubtitleOverlay, {
+        active: true,
+        style: hiddenStyle,
+        docTheme: 'dark',
+        usePortal: false,
+        userCaption: null,
+        assistantCaption: {
+          speaker: 'assistant',
+          text: 'Hidden speech',
+          final: false,
+          updatedAt: now,
+        },
+      }),
+    ),
+  );
+  assert.equal(hiddenSubtitleHtml, '');
+  assert.deepEqual(resetLiveSubtitleStyle(), DEFAULT_LIVE_SUBTITLE_STYLE);
+
+  // 2. Q2 = Option A: Minimal `capsule` text composer (`⌘K` / hover micro-keyboard entry)
+  const capsuleHtml = renderToStaticMarkup(
     React.createElement(
       I18nProvider,
       null,
       React.createElement(SpiritOrbDock, {
         visible: true,
         configured: true,
-        initialStage: 'voice',
-        session: {
-          id: 'msess_voice_rich',
-          agentId: 'default-operator',
-          title: 'Architecture Review',
-          status: 'idle',
-          provider: 'gemini',
-          model: 'gemini-live-duplex-1',
-          createdAt: now,
-          updatedAt: now,
-        },
+        initialStage: 'capsule',
+        session: null,
         streaming: null,
         lastError: null,
-        liveVoiceActive: true,
-        voiceLevel: 0.64,
-        liveVoiceStatus: 'speaking',
-        liveTurnTranscript: {
-          userText: longUserSpeech,
-          assistantText: longAssistantSpeech,
-          updatedAt: now,
-        },
-        liveStageSources: [
-          {
-            url: 'https://wayland.freedesktop.org/docs/html/',
-            domain: 'wayland.freedesktop.org',
-            label: 'Wayland Protocol Docs',
-          },
-          {
-            url: 'https://arxiv.org/list/cs.AI/recent',
-            domain: 'arxiv.org',
-            label: 'ArXiv CS.AI',
-          },
-          {
-            url: 'https://lwn.net/Kernel/',
-            domain: 'lwn.net',
-            label: 'LWN Kernel Index',
-          },
-        ],
-        liveVisualOutput: {
-          outputId: 'lout_general_01',
-          title: 'Wayland vs CDP Pipeline Analysis',
-          text: generalDeliverableMarkdown,
-          final: false,
-          updatedAt: now,
-        },
         onSendPrompt: noop,
         onCancel: noop,
         onAnswerQuestion: noop,
@@ -620,39 +614,18 @@ test('Voice-First SpiritOrbDock (stage="voice") & LiveVoiceOutputSurface render 
       }),
     ),
   );
+  assert.match(capsuleHtml, /hi0-spirit-shell--capsule/);
+  assert.match(capsuleHtml, /hi0-spirit-capsule__input/);
+  assert.doesNotMatch(capsuleHtml, /hi0-spirit-voice-surface/);
 
-  // 1. Generous Voice & Streaming Output Surface renders full untruncated utterances (no 15-char truncation)
-  assert.match(voiceHtml, /hi0-spirit-shell--voice/);
-  assert.match(voiceHtml, /hi0-spirit-voice-surface" data-expanded="true"/);
-  assert.ok(voiceHtml.includes(longUserSpeech));
-  assert.ok(voiceHtml.includes(longAssistantSpeech));
-
-  // 2. General-purpose Markdown + hi0-ui Intelligent UI components render progressively inside the voice output canvas
-  assert.match(voiceHtml, /Wayland vs CDP Pipeline Analysis/);
-  assert.match(voiceHtml, /Frame Pacing Matrix/);
-  assert.match(voiceHtml, /8\.33 ms/);
-  assert.match(voiceHtml, /Wayland Direct/);
-  assert.match(voiceHtml, /Verify Fit-All spatial canvas/);
-  assert.match(voiceHtml, /Focus Wayland Spec Window/);
-  assert.match(voiceHtml, /Save to Outputs/);
-  assert.match(voiceHtml, /Pin to Desktop/);
-  assert.doesNotMatch(voiceHtml, /Daily Briefing|日报/);
-
-  // 3. Stage source pills + secondary `Type` text-input switch button are both present
-  assert.match(voiceHtml, /hi0-spirit-voice-surface__source-pill/);
-  assert.match(voiceHtml, /wayland\.freedesktop\.org/);
-  assert.match(voiceHtml, /arxiv\.org/);
-  assert.match(voiceHtml, /hi0-spirit-voice-surface__text-btn/);
-  assert.match(voiceHtml, /Switch to text input/);
-
-  // 4. Unconfigured Voice-First click guides cleanly to model setup without crashing
-  const unconfiguredVoiceHtml = renderToStaticMarkup(
+  // Legacy `initialStage: 'voice'` normalizes safely to pure `'orb'` without crashing
+  const normalizedOrbHtml = renderToStaticMarkup(
     React.createElement(
       I18nProvider,
       null,
       React.createElement(SpiritOrbDock, {
         visible: true,
-        configured: false,
+        configured: true,
         initialStage: 'voice',
         session: null,
         streaming: null,
@@ -666,30 +639,20 @@ test('Voice-First SpiritOrbDock (stage="voice") & LiveVoiceOutputSurface render 
       }),
     ),
   );
-  assert.match(unconfiguredVoiceHtml, /hi0-spirit-voice-surface__setup-cta/);
-  assert.match(unconfiguredVoiceHtml, /Configure Model/);
+  assert.match(normalizedOrbHtml, /hi0-spirit-shell--orb/);
 
-  // 5. 6-anchor inward viewport avoidance math keeps expanded 660px/560px voice deck inside [16, vw - 16]
+  // 3. 6-anchor inward placement & resting 62×62 Orb obstacle box bounds
   const vp = { width: 1440, height: 900 };
   for (const anchor of SPIRIT_ORB_MAGNETIC_ANCHORS) {
     const rail = anchorToRailPosition(anchor);
     const pt = resolveSafeRailPoint(rail, vp, { topIslandVisible: true });
-    const targetW = pt.horizontalAlign === 'center' ? 660 : 560;
-    const width = Math.min(targetW, Math.max(300, vp.width - 32));
-    const left =
-      pt.horizontalAlign === 'left'
-        ? 18
-        : pt.horizontalAlign === 'right'
-          ? Math.max(16, vp.width - width - 18)
-          : Math.max(16, Math.min(vp.width - width - 16, pt.x - width / 2));
-    assert.ok(left >= 16, `Anchor ${anchor} left (${left}) must stay >= 16px inside viewport`);
-    assert.ok(
-      left + width <= vp.width - 16,
-      `Anchor ${anchor} right (${left + width}) must stay <= ${vp.width - 16}px inside viewport`,
-    );
+    assert.ok(pt.x - ORB_RADIUS_PX >= 16);
+    assert.ok(pt.x + ORB_RADIUS_PX <= vp.width - 16);
+    assert.ok(pt.y - ORB_RADIUS_PX >= 16);
+    assert.ok(pt.y + ORB_RADIUS_PX <= vp.height - 16);
   }
 
-  // 6. CJK ASR space normalizer collapses 3+ consecutive single-char tokens while preserving Latin spacing
+  // 4. CJK ASR space normalizer collapses 3+ consecutive single-char tokens while preserving Latin spacing
   const { normalizeLiveSpeechTranscript } = await import('../src/managed-agent/useLiveDuplexVoice');
   assert.equal(
     normalizeLiveSpeechTranscript('今 天 科 技 圈 有 什 么 事'),
@@ -700,119 +663,130 @@ test('Voice-First SpiritOrbDock (stage="voice") & LiveVoiceOutputSurface render 
     '今天 AI 圈和 Apple 有什么新闻',
   );
 
-  // 7. Completed Managed Session / background worker turn deliverable stays visible on LiveVoiceOutputSurface
-  //    when `isRunning` transitions to false (`status: 'idle'`), while historical messages before entering `voice` stay hidden
-  const completedTurnVoiceHtml = renderToStaticMarkup(
-    React.createElement(
-      I18nProvider,
-      null,
-      React.createElement(SpiritOrbDock, {
-        visible: true,
-        configured: true,
-        initialStage: 'voice',
-        session: {
-          id: 'msess_worker_done',
-          agentId: 'default-operator',
-          title: 'Compound Calculator',
-          status: 'running',
-          provider: 'gemini',
-          model: 'gemini-live-duplex-1',
-          createdAt: now - 5_000,
-          updatedAt: now,
-          messages: [
+  // 5. Spatial Deliverable Store: rejects plain-markdown shortcuts, streams real `hi0-ui` specs progressively
+  resetSpatialDeliverableForTest();
+  assert.equal(
+    upsertSpatialDeliverableFromLiveOutput({
+      outputId: 'plain_md_rejected',
+      title: 'Lazy Plain Markdown Snippet',
+      text: '### Bullet Dump\n- item 1\n- item 2',
+      final: true,
+    }),
+    null,
+    'Plain markdown without hi0-ui spec must never masquerade as an Intelligent UI Deliverable Card',
+  );
+  assert.equal(
+    upsertSpatialDeliverableFromTurnText({
+      turnKey: 'turn_plain_1',
+      sessionId: 's1',
+      markdown: 'Just a normal conversational reply.',
+      final: true,
+    }),
+    null,
+  );
+
+  const partialJson =
+    '```hi0-ui\n{"version":1,"id":"comp-board","title":"Latency Board","root":{"type":"stack","children":[{"type":"metric","label":"P99","value":8.3,"unit":"ms"}';
+  const streamingItem = upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'ui_stream_1',
+    title: 'Latency Board',
+    text: partialJson,
+    final: false,
+  });
+  assert.ok(streamingItem);
+  assert.equal(streamingItem.streaming, true);
+  assert.ok(streamingItem.document, 'Auto-closing streaming compiler must produce live document mid-stream');
+  assert.equal(streamingItem.document?.title, 'Latency Board');
+
+  dismissSpatialDeliverable('ui_stream_1');
+  assert.equal(getSpatialDeliverable(), null);
+  // Late frame for an already-dismissed outputId stays dismissed
+  assert.equal(
+    upsertSpatialDeliverableFromLiveOutput({
+      outputId: 'ui_stream_1',
+      text: `${partialJson}]}}`,
+      final: true,
+    }),
+    null,
+  );
+  resetSpatialDeliverableForTest();
+
+  // 6. Saved `hi0-ui` deliverables in Outputs (`SpaceOutputsBoard` snippet + `SpaceQuickLookOverlay` interactive compilation)
+  const { formatOutputPreviewSnippet } = await import('../src/lib/outputs-model');
+  const { SpaceQuickLookOverlay } = await import('../src/components/SpaceQuickLookOverlay');
+  const { ManagedMarkdown } = await import('../src/managed-agent/ManagedMarkdown');
+
+  const archivedHi0UiMarkdown = [
+    '# Frame Budget Explorer',
+    '',
+    '```hi0-ui',
+    JSON.stringify(
+      {
+        version: 1,
+        id: 'archived-frame-budget',
+        title: 'Frame Budget Explorer',
+        subtitle: 'Interactive display latency model',
+        root: {
+          type: 'tabs',
+          tabs: [
             {
-              id: 'mmsg_u_1',
-              sessionId: 'msess_worker_done',
-              role: 'user',
-              text: 'Build a quick ROI table',
-              createdAt: now - 3_000,
+              id: 'calc',
+              label: 'Calculator',
+              children: [
+                {
+                  type: 'slider',
+                  stateKey: 'hz',
+                  label: 'Refresh Rate',
+                  min: 60,
+                  max: 240,
+                  defaultValue: 120,
+                  unit: 'Hz',
+                },
+                {
+                  type: 'metric',
+                  label: 'Frame Window',
+                  expression: '1000 / hz',
+                  unit: 'ms',
+                  decimals: 2,
+                },
+              ],
             },
             {
-              id: 'mmsg_a_1',
-              sessionId: 'msess_worker_done',
-              role: 'assistant',
-              text: '### Completed ROI Deliverable\n\n| Scenario | Return |\n| --- | --- |\n| Base | 14.2% |',
-              createdAt: now,
+              id: 'sources',
+              label: 'Specs',
+              children: [
+                {
+                  type: 'checklist',
+                  stateKey: 'checks',
+                  items: [{ id: 'c1', label: 'Verify KMS atomic commit' }],
+                },
+              ],
             },
           ],
         },
-        streaming: {
-          sessionId: 'msess_worker_done',
-          text: '### Streaming ROI Deliverable',
-          thought: '',
-          tools: [],
-          startedAt: now - 2_000,
-        },
-        lastError: null,
-        onSendPrompt: noop,
-        onCancel: noop,
-        onAnswerQuestion: noop,
-        onCreateNewSession: noop,
-        onOpenFullActivitySession: noop,
-        onOpenAgentSettings: noop,
-      }),
+      },
+      null,
+      2,
     ),
-  );
-  assert.match(completedTurnVoiceHtml, /Streaming ROI Deliverable/);
+    '```',
+    '',
+  ].join('\n');
 
-  // Direct unit check of LiveVoiceOutputSurface with `isRunning: false` + `completedTurnOutput`
-  const { LiveVoiceOutputSurface } = await import('../src/managed-agent/LiveVoiceOutputSurface');
-  const { DEFAULT_ORB_STYLE } = await import('../src/managed-agent/orb-style');
-  const postCompletionSurfaceHtml = renderToStaticMarkup(
+  const previewSnippet = formatOutputPreviewSnippet(archivedHi0UiMarkdown);
+  assert.doesNotMatch(previewSnippet, /```hi0-ui|"version"\s*:/);
+  assert.match(previewSnippet, /Interactive display latency model/);
+  assert.match(previewSnippet, /Calculator · Specs/);
+  assert.match(previewSnippet, /Refresh Rate/);
+
+  const archivedMdHtml = renderToStaticMarkup(
     React.createElement(
       I18nProvider,
       null,
-      React.createElement(LiveVoiceOutputSurface, {
-        configured: true,
-        orbVisualState: 'idle',
-        orbStyle: DEFAULT_ORB_STYLE,
-        liveVoiceActive: true,
-        liveVoiceStatus: 'listening',
-        voiceLevel: 0,
-        liveVoiceModel: 'gemini-live-duplex-1',
-        voiceError: null,
-        voiceErrorCode: null,
-        userCaption: null,
-        assistantCaption: null,
-        turnTranscript: null,
-        liveOutput: null,
-        liveSources: [],
-        isRunning: false,
-        sessionId: 'msess_worker_done',
-        completedTurnOutput: {
-          key: 'turn:msess_worker_done:1',
-          messageId: 'mmsg_a_1',
-          markdown: '### Completed ROI Deliverable\n\n| Scenario | Return |\n| --- | --- |\n| Base | 14.2% |',
-          updatedAt: now,
-        },
-        activeTools: [],
-        streaming: null,
-        latestSidecar: null,
-        pendingQuestion: null,
-        lastError: null,
-        draft: '',
-        runningMode: 'ask',
-        pendingImages: [],
-        onDraftChange: noop,
-        onRunningModeChange: noop,
-        onRemovePendingImage: noop,
-        onAttachImageClick: noop,
-        onPasteImage: noop,
-        onSubmitText: noop,
-        onComposerFocusChange: noop,
-        onToggleVoice: noop,
-        onToggleVoiceModel: noop,
-        onSwitchToTextCapsule: noop,
-        onClearLiveOutput: noop,
-        onDismissVoiceError: noop,
-        onCancelTask: noop,
-        onAnswerQuestion: noop,
-        onOpenAgentSettings: noop,
-        onCollapseToOrb: noop,
-      }),
+      React.createElement(ManagedMarkdown, { text: archivedHi0UiMarkdown }),
     ),
   );
-  assert.match(postCompletionSurfaceHtml, /Completed ROI Deliverable/);
-  assert.match(postCompletionSurfaceHtml, /14\.2%/);
-  assert.match(postCompletionSurfaceHtml, /Save to Outputs/);
+  assert.match(archivedMdHtml, /hi0-iui/);
+  assert.match(archivedMdHtml, /8\.33/);
+  assert.doesNotMatch(archivedMdHtml, /hi0-md-codeblock__lang">hi0-ui/);
+  assert.ok(typeof SpaceQuickLookOverlay === 'function');
 });

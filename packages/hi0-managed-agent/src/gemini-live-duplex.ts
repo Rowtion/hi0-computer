@@ -12,6 +12,10 @@ import {
   normalizeLiveVisualOutputInput,
   type LiveVisualOutputPayload,
 } from './live-output.js';
+import {
+  normalizeSubtitleStylePatch,
+  type LiveSubtitleStylePatch,
+} from './subtitle-style.js';
 import { redactSecrets } from './untrusted.js';
 
 export const GEMINI_LIVE_DUPLEX_DEFAULT_MODEL = 'gemini-live-duplex-1';
@@ -114,6 +118,14 @@ export interface GeminiLiveDesktopInput {
   text?: string;
 }
 
+export interface GeminiLiveSynthesizeUiInput {
+  sessionId: string;
+  goal: string;
+  title?: string;
+  contextNotes?: string;
+  saveToOutputs?: boolean;
+}
+
 export interface GeminiLiveWorkerBridge {
   /**
    * Direct millisecond fast-reflex actuator (`< 80–300ms`, zero second-LLM `libfx` hop):
@@ -131,8 +143,24 @@ export interface GeminiLiveWorkerBridge {
    */
   desktopInput?: (input: GeminiLiveDesktopInput) => Promise<Record<string, unknown>>;
   /**
-   * Zero-latency general-purpose visual output emitter (`< 5ms`):
-   * streams general Markdown and/or `hi0-ui` Intelligent UI specs directly onto the voice/output surface.
+   * Zero-latency live subtitle styling actuator (`< 5ms`):
+   * immediately updates Skydive-style live subtitle font size, color, placement (top/bottom), or visibility.
+   */
+  configureSubtitles?: (input: {
+    sessionId: string;
+    patch: LiveSubtitleStylePatch;
+  }) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  /**
+   * Non-blocking Dual-Engine Intelligent UI (`hi0-ui`) synthesizer (`< 15ms` return):
+   * delegates compilation of a rich interactive `hi0-ui` card on the Spatial Canvas to the host frontier model
+   * grounded on live stage webpage summaries while the voice model continues speaking smoothly.
+   */
+  synthesizeIntelligentUi?: (
+    input: GeminiLiveSynthesizeUiInput,
+  ) => Promise<Record<string, unknown>>;
+  /**
+   * Direct visual output emitter (`< 5ms`):
+   * streams explicit `hi0-ui` Intelligent UI specs onto the Spatial Canvas deliverable card.
    */
   renderLiveOutput?: (input: {
     sessionId: string;
@@ -257,7 +285,8 @@ export const LIVE_VOICE_SYSTEM_INSTRUCTION = [
   'CO-OP FAST-REFLEX & MULTI-SOURCE DISCOVERY RULE:',
   '- Co-Op Reflex First (< 50–250ms direct actuators, screen stays unlocked): For ALL live interactive webpage or desktop app operations — opening URLs, reading pages, clicking visible controls (prefer `browser_action` `click_text` over raw coordinates), scrolling, pressing keys, or launching apps — ALWAYS use `open_url_or_app`, `browser_action`, and `desktop_input` directly.',
   '- Open-Ended Multi-Source Discovery: When the user asks an open-ended topic, news, or trend question without naming a specific website, NEVER default to a single site — search and/or open 2–4 complementary sources concurrently via `open_url_or_app({ query, queries, urls })` so all real pages appear simultaneously on the Spatial Canvas without screen-flashing, then synthesize across them.',
-  '- Live Visual Output & Intelligent UI (`render_live_output`): Whenever a reply carries structured information (multi-source synthesis, comparisons, tables, checklists, code, or interactive `hi0-ui` calculators/charts/controls), stream it onto the voice surface via `render_live_output({ title?, markdown?, ui? })` in the user’s language while keeping spoken audio to a concise 1–3 sentence overview. Leave simple conversational turns voice-only.',
+  '- Live Subtitles Control (`configure_subtitles`): Whenever the user asks to enlarge/shrink, recolor (e.g. red, amber, white, cyan), move (top/bottom), reset, or hide/show live subtitles/captions, call `configure_subtitles` immediately and confirm in 1–5 words.',
+  '- Spatial Canvas Intelligent UI Card (`synthesize_intelligent_ui`): Whenever a reply benefits from structured synthesis, multi-source comparisons, interactive calculators/sliders, metrics/charts, filterable tables, or checklists, trigger `synthesize_intelligent_ui({ goal, title?, contextNotes?, saveToOutputs? })` (non-blocking Dual-Engine `hi0-ui` card streamed onto the Spatial Canvas) while keeping spoken audio to a concise 1–2 sentence overview. Leave simple conversational turns voice-only.',
   '- Heavy Background Worker (`dispatch_or_steer_worker`): Use ONLY for background engineering deliverables — writing code/files in `/workspace`, generating spreadsheets/charts/Studio Apps, desktop widget customization, or multi-step CLI/git builds. Write `instruction` verbatim in the user’s spoken language.',
   'CRITICAL GROUND-TRUTH RULE: Verify every action against post-action ground truth (`uiChanged` & `activeDialog`) — zero hallucination:',
   '- Every `browser_action` and `desktop_input` result returns `uiChanged`, `activeDialog`, `visibleButtons`, and `liveStateSummary`.',
@@ -379,38 +408,74 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
     },
   },
   {
-    name: 'render_live_output',
+    name: 'configure_subtitles',
     description:
-      'General-purpose live visual output & Intelligent UI (`hi0-ui`) emitter (`< 5ms`, non-blocking): streams GitHub-flavored Markdown (headings, lists, tables, code, `[label](https://...)` stage links, ```hi0-ui fences) and/or a declarative `hi0-ui` component tree (`card`, `stack`, `row`, `grid`, `tabs`, `table`, `key-value`, `metric`, `sparkline`, `bar-chart`, `progress`, `slider`, `toggle`, `segmented`, `select`, `checklist`, `code`, `text`, `badge`, `action-button`) onto the voice output surface while you speak concisely.',
+      'Millisecond fast-reflex live subtitle styling actuator (`< 5ms`): immediately adjusts the dedicated Skydive-style live voice subtitles — font size (`sizeAction: "increase"|"decrease"|"reset"`, relative `scale` multiplier, or `fontSize` in px 16–64), text color (`"red"`, `"amber"`, `"white"`, `"cyan"`, `"green"`, `"blue"`, `"purple"`, `"auto"`, or `"#RRGGBB"`), screen placement (`"top"` or `"bottom"`), or visibility (`visible: true|false`).',
     parameters: {
       type: 'object',
       properties: {
+        sizeAction: {
+          type: 'string',
+          enum: ['increase', 'decrease', 'reset'],
+          description: 'Relative font size step ("increase" makes subtitles larger, "decrease" smaller).',
+        },
+        fontSize: {
+          type: 'number',
+          description: 'Optional target subtitle font size in pixels (16–64; default is 28).',
+        },
+        scale: {
+          type: 'number',
+          description: 'Optional relative scale multiplier applied to current subtitle size (e.g. 1.25 to enlarge, 0.8 to shrink).',
+        },
+        color: {
+          type: 'string',
+          description:
+            'Optional subtitle text color ("red", "amber", "yellow", "white", "cyan", "blue", "green", "purple", "pink", "auto", or hex "#RRGGBB").',
+        },
+        placement: {
+          type: 'string',
+          enum: ['top', 'bottom'],
+          description: 'Vertical placement of the frameless subtitle overlay ("top" or "bottom").',
+        },
+        visible: {
+          type: 'boolean',
+          description: 'Set false to hide live subtitles, or true to show them.',
+        },
+        reset: {
+          type: 'boolean',
+          description: 'Set true to reset subtitle size, color, placement, and visibility to defaults.',
+        },
+      },
+    },
+  },
+  {
+    name: 'synthesize_intelligent_ui',
+    description:
+      'Non-blocking Dual-Engine Intelligent UI (`hi0-ui`) card synthesizer (`< 15ms` immediate return): dispatches the host frontier model in parallel to stream a rich, stateful interactive `hi0-ui` card (`tabs`, `grid`, `card`, `metric`, filterable `table`, `bar-chart`, `sparkline`, `slider`, `toggle`, `segmented`, `checklist`, `code`, `action-button` linked to open Spatial Canvas webpages) directly onto the full-screen Spatial Canvas while you speak concisely.',
+    parameters: {
+      type: 'object',
+      properties: {
+        goal: {
+          type: 'string',
+          description:
+            'Concise specification of the interactive `hi0-ui` deliverable to synthesize onto the Spatial Canvas, written in the user’s exact spoken language.',
+        },
         title: {
           type: 'string',
-          description: 'Optional concise title in the user’s language.',
+          description: 'Concise card title in the user’s language.',
         },
-        markdown: {
+        contextNotes: {
           type: 'string',
           description:
-            'GitHub-flavored Markdown content (supports headings, itemized lists, GFM tables, code blocks, `[domain](https://...)` links that highlight/focus open stage windows, and inline ```hi0-ui JSON fences).',
-        },
-        ui: {
-          type: 'object',
-          description:
-            'Optional declarative `hi0-ui` document (`{ version: 1, title?, subtitle?, badge?, initialState?, root: { type, children } }`) for interactive controls, calculators, charts, tabs, or filterable tables.',
-        },
-        mode: {
-          type: 'string',
-          enum: ['replace', 'append'],
-          description:
-            'Optional streaming mode ("replace" starts a fresh visual output; "append" appends progressive content).',
+            'Optional factual highlights, parameters, or user constraints to incorporate into the interactive components.',
         },
         saveToOutputs: {
           type: 'boolean',
           description:
-            'Set true only when the user asks to save or export this output to `/workspace/out/`.',
+            'Set true only when the user asks to save or archive this deliverable to `/workspace/out/`.',
         },
       },
+      required: ['goal'],
     },
   },
   {
@@ -1862,6 +1927,58 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       });
     }
 
+    if (name === 'configure_subtitles') {
+      const patch = normalizeSubtitleStylePatch(args);
+      if (!patch) {
+        return {
+          ok: false,
+          error: 'invalid_subtitle_style_patch',
+        };
+      }
+      const bridgeRes = this.options.workerBridge?.configureSubtitles
+        ? await this.options.workerBridge.configureSubtitles({ sessionId, patch })
+        : {};
+      return {
+        ok: true,
+        patch,
+        ...bridgeRes,
+      };
+    }
+
+    if (name === 'synthesize_intelligent_ui') {
+      const goal =
+        typeof args.goal === 'string' && args.goal.trim()
+          ? args.goal.trim()
+          : typeof args.title === 'string' && args.title.trim()
+            ? args.title.trim()
+            : '';
+      if (!goal) {
+        return {
+          ok: false,
+          error: 'missing_synthesis_goal',
+        };
+      }
+      if (!this.options.workerBridge?.synthesizeIntelligentUi) {
+        return {
+          ok: false,
+          error: 'ui_synthesizer_unavailable',
+        };
+      }
+      const title =
+        typeof args.title === 'string' && args.title.trim() ? args.title.trim() : undefined;
+      const contextNotes =
+        typeof args.contextNotes === 'string' && args.contextNotes.trim()
+          ? args.contextNotes.trim()
+          : undefined;
+      return this.options.workerBridge.synthesizeIntelligentUi({
+        sessionId,
+        goal,
+        ...(title ? { title } : {}),
+        ...(contextNotes ? { contextNotes } : {}),
+        ...(typeof args.saveToOutputs === 'boolean' ? { saveToOutputs: args.saveToOutputs } : {}),
+      });
+    }
+
     if (name === 'render_live_output') {
       const normalized = normalizeLiveVisualOutputInput(args, this.activeVisualOutput);
       if (!normalized) {
@@ -1869,6 +1986,25 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           ok: false,
           error: 'invalid_live_output_payload',
         };
+      }
+      const hasRichHi0Ui =
+        Boolean(normalized.ui) || /```hi0[-_]ui\b/i.test(normalized.markdown);
+      // Guardrail against plain-markdown shortcut: if called without any `hi0-ui` tree and not appending
+      // onto an existing `hi0-ui` deliverable, route through the Dual-Engine `hi0-ui` synthesizer!
+      if (
+        !hasRichHi0Ui &&
+        normalized.mode === 'replace' &&
+        this.options.workerBridge?.synthesizeIntelligentUi
+      ) {
+        return this.options.workerBridge.synthesizeIntelligentUi({
+          sessionId,
+          goal: normalized.title || normalized.markdown.slice(0, 240),
+          ...(normalized.title ? { title: normalized.title } : {}),
+          contextNotes: normalized.markdown,
+          ...(typeof normalized.saveToOutputs === 'boolean'
+            ? { saveToOutputs: normalized.saveToOutputs }
+            : {}),
+        });
       }
       this.activeVisualOutput = normalized;
       const bridgeResult = this.options.workerBridge?.renderLiveOutput

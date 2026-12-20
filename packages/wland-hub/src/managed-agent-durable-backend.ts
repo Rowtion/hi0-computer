@@ -505,6 +505,64 @@ export function createDurableManagedAgentBackend(
     return toDriverProviderConfig(activeCreds);
   };
 
+  const resolveSynthesisProviderConfig = (
+    sessionId?: string,
+  ): ManagedResolvedProviderConfig | null => {
+    const sanitizeNonLiveModel = (
+      cfg: ManagedResolvedProviderConfig,
+    ): ManagedResolvedProviderConfig => {
+      if (/\blive\b/i.test(cfg.model)) {
+        const preset = getManagedProviderPreset(cfg.providerId);
+        return { ...cfg, model: preset.defaultModel };
+      }
+      return cfg;
+    };
+
+    const activeCreds = store.getProviderCredentials();
+    if (store.isProviderConfigured(activeCreds.provider)) {
+      return sanitizeNonLiveModel(toDriverProviderConfig(activeCreds));
+    }
+
+    if (sessionId) {
+      const sess = store.getSession(sessionId);
+      if (sess && store.isProviderConfigured(sess.provider)) {
+        return sanitizeNonLiveModel(
+          toDriverProviderConfig(store.getProviderCredentials(sess.provider), sess.model),
+        );
+      }
+    }
+
+    for (const preset of MANAGED_PROVIDER_PRESETS) {
+      if (store.isProviderConfigured(preset.id)) {
+        return sanitizeNonLiveModel(toDriverProviderConfig(store.getProviderCredentials(preset.id)));
+      }
+    }
+
+    const pub = store.getPublicConfig();
+    for (const profile of pub.customProfiles ?? []) {
+      const pid = (profile.id || profile.profileId) as ManagedProviderId;
+      if (pid && isValidManagedProviderId(pid) && store.isProviderConfigured(pid)) {
+        return sanitizeNonLiveModel(toDriverProviderConfig(store.getProviderCredentials(pid)));
+      }
+    }
+
+    const envGeminiKey =
+      process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || '';
+    if (envGeminiKey) {
+      const geminiPreset = getManagedProviderPreset('gemini');
+      return {
+        providerId: 'gemini',
+        model: geminiPreset.defaultModel,
+        baseUrl: geminiPreset.defaultBaseUrl,
+        effortMode: 'low',
+        apiKey: envGeminiKey,
+        oauth: null,
+      };
+    }
+
+    return null;
+  };
+
   const persistRefreshedOAuth = (
     providerId: 'codex' | 'grok',
     refreshed: {
@@ -1321,6 +1379,18 @@ export function createDurableManagedAgentBackend(
 
     async getLiveExecutionSnapshot(sessionId, snapOpts) {
       return await buildLiveSnapshot(sessionId, snapOpts);
+    },
+
+    async synthesizeIntelligentUi(sessionId, synthOpts) {
+      const providerConfigOverride = resolveSynthesisProviderConfig(sessionId);
+      if (!providerConfigOverride) {
+        throw new Error('No frontier model provider is configured for Intelligent UI synthesis.');
+      }
+      return await duplexSidecar.synthesizeIntelligentUi({
+        ...synthOpts,
+        sessionId,
+        providerConfigOverride,
+      });
     },
 
     async close() {

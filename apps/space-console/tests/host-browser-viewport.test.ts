@@ -1563,8 +1563,9 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
   assert.doesNotMatch(singleTabHtml, /hi0-browser-canvas-hud/);
   assert.match(singleTabHtml, /data-test-live-slot="1"/);
 
-  // 8. 5 open tabs render ALL 5 native 1280x800 window cards simultaneously on the Spatial Overview Canvas
-  //    with zoom/Fit-All HUD and hover source-URL highlighting
+  // 8. 5 open tabs render ALL 5 native 1280x800 window cards simultaneously on a 100% full-screen
+  //    edge-to-edge frameless Spatial Overview Canvas (zero outer browser tabbar / omnibar / resize chrome),
+  //    while clicking into focused `single` view restores individual webpage chrome + back-to-canvas control
   const spatialHtml = renderToStaticMarkup(
     React.createElement(Hi0BrowserWindow, {
       ...baseProps,
@@ -1573,12 +1574,25 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
       highlightedSourceUrl: 'https://wayland.freedesktop.org/docs/html/',
     }),
   );
+  assert.match(spatialHtml, /data-canvas-fullscreen="true"/);
+  assert.match(spatialHtml, /width:100vw;height:100vh/);
+  assert.doesNotMatch(
+    spatialHtml,
+    /hi0-browser-tabbar/,
+    'Full-screen Spatial Canvas must completely hide outer browser tab strip',
+  );
+  assert.doesNotMatch(
+    spatialHtml,
+    /hi0-browser-navbar/,
+    'Full-screen Spatial Canvas must completely hide outer address/omnibar',
+  );
+  assert.doesNotMatch(
+    spatialHtml,
+    /hi0-browser-resize/,
+    'Full-screen Spatial Canvas must hide floating window resize handles',
+  );
   assert.match(spatialHtml, /hi0-browser-stage-track" data-layout="overview"/);
   assert.match(spatialHtml, /hi0-browser-canvas-world/);
-  assert.match(spatialHtml, /hi0-browser-layout-bar/);
-  assert.match(spatialHtml, /data-layout-mode="overview"/);
-  assert.match(spatialHtml, /data-layout-mode="single"/);
-  assert.doesNotMatch(spatialHtml, /data-layout-mode="strip"/);
   for (let i = 0; i < fiveTabs.length; i += 1) {
     assert.match(
       spatialHtml,
@@ -1595,6 +1609,22 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
   assert.match(spatialHtml, /\/api\/browser\/tabs\/snapshot\?id=cdp-t5&amp;v=5/);
   assert.match(spatialHtml, /hi0-browser-live-slot" data-layout="overview" data-ready="true"/);
   assert.match(singleTabHtml, /hi0-browser-live-slot" data-layout="single" data-ready="true"/);
+
+  const focusedSingleFromMultiHtml = renderToStaticMarkup(
+    React.createElement(Hi0BrowserWindow, {
+      ...baseProps,
+      tabs: fiveTabs,
+      activeTabId: 't2',
+      preferredLayoutMode: 'single',
+    }),
+  );
+  assert.doesNotMatch(focusedSingleFromMultiHtml, /data-canvas-fullscreen="true"/);
+  assert.match(focusedSingleFromMultiHtml, /hi0-browser-tabbar/);
+  assert.match(focusedSingleFromMultiHtml, /hi0-browser-navbar/);
+  assert.match(focusedSingleFromMultiHtml, /hi0-browser-layout-bar/);
+  assert.match(focusedSingleFromMultiHtml, /data-layout-mode="overview"/);
+  assert.match(focusedSingleFromMultiHtml, /data-layout-mode="single"/);
+  assert.doesNotMatch(focusedSingleFromMultiHtml, /data-layout-mode="strip"/);
 
   // 9. CSS matte compliance (zero backdrop-filter blur, zero hardcoded hex colors, overscroll containment)
   const browserCss = readFileSync(resolve(consoleRoot, 'src/components/hi0-browser.css'), 'utf8');
@@ -1692,4 +1722,150 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
     }),
     'wl-docs',
   );
+  // Root-domain source chip (`https://36kr.com/`) focuses open tab on that host (with query or redirected path) instead of spawning duplicate homepage tabs
+  assert.equal(
+    matchBrowserTabBySourceUrl(
+      [{ id: 'kr-redirected', url: 'https://36kr.com/information/AI/?f=home' }],
+      'https://36kr.com/',
+      { allowHostFallback: false },
+    ),
+    'kr-redirected',
+  );
+  assert.equal(
+    matchBrowserTabBySourceUrl(
+      [{ id: 'kr-query', url: 'https://36kr.com/?f=home' }],
+      'https://36kr.com/',
+      { allowHostFallback: false },
+    ),
+    'kr-query',
+  );
+
+  // 12. Co-equal Intelligent UI (`hi0-ui`) Deliverable Card on the Full-Screen Spatial Canvas (`Q1 = Option A`)
+  assert.equal(resolveEffectiveBrowserLayoutMode(0, null, true), 'overview');
+  assert.equal(resolveEffectiveBrowserLayoutMode(0, 'single', true), 'overview');
+  assert.equal(resolveEffectiveBrowserLayoutMode(1, null, true), 'overview');
+  assert.equal(resolveEffectiveBrowserLayoutMode(1, 'single', true), 'single');
+  assert.equal(resolveEffectiveBrowserLayoutMode(1, null, false), 'single');
+
+  const {
+    resetSpatialDeliverableForTest,
+    upsertSpatialDeliverableFromLiveOutput,
+  } = await import('../src/managed-agent/spatial-deliverable-store');
+  resetSpatialDeliverableForTest();
+
+  // Immediate skeleton deliverable while Dual-Engine synthesizer is compiling
+  const skeletonDeliverable = upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'ui_canvas_01',
+    title: 'Pipeline Throughput Explorer',
+    status: 'synthesizing',
+    final: false,
+  });
+  assert.ok(skeletonDeliverable);
+  assert.equal(skeletonDeliverable.synthesizing, true);
+
+  const skeletonCanvasHtml = renderToStaticMarkup(
+    React.createElement(Hi0BrowserWindow, {
+      ...baseProps,
+      tabs: [fiveTabs[0]!, fiveTabs[3]!],
+      activeTabId: 't1',
+      spatialDeliverable: skeletonDeliverable,
+    }),
+  );
+  assert.match(skeletonCanvasHtml, /data-canvas-fullscreen="true"/);
+  assert.match(skeletonCanvasHtml, /data-deliverable-card="true"/);
+  assert.match(skeletonCanvasHtml, /hi0-spatial-deliverable__skeleton/);
+  assert.match(skeletonCanvasHtml, /Pipeline Throughput Explorer/);
+
+  // Compiled interactive hi0-ui deliverable tiled alongside live 1280×800 webpage cards (and standalone 0-tab canvas)
+  const richDeliverable = upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'ui_canvas_01',
+    title: 'Pipeline Throughput Explorer',
+    text: [
+      '```hi0-ui',
+      JSON.stringify({
+        version: 1,
+        id: 'pipeline-explorer',
+        title: 'Pipeline Throughput Explorer',
+        badge: 'Interactive',
+        root: {
+          type: 'stack',
+          children: [
+            {
+              type: 'slider',
+              stateKey: 'refreshHz',
+              label: 'Display Refresh',
+              unit: 'Hz',
+              min: 60,
+              max: 240,
+              step: 60,
+              defaultValue: 120,
+            },
+            {
+              type: 'metric',
+              label: 'Frame Budget',
+              expression: '1000 / refreshHz',
+              unit: 'ms',
+              decimals: 2,
+            },
+            {
+              type: 'card',
+              title: 'Wayland Direct Scanout',
+              sourceUrl: 'https://wayland.freedesktop.org/docs/html/',
+              children: [{ type: 'text', content: 'Zero-copy atomic pageflip' }],
+            },
+          ],
+        },
+      }),
+      '```',
+    ].join('\n'),
+    final: true,
+    sources: [
+      {
+        url: 'https://arxiv.org/list/cs.AI/recent',
+        domain: 'arxiv.org',
+        label: 'ArXiv AI Papers',
+      },
+      {
+        url: 'https://wayland.freedesktop.org/docs/html/',
+        domain: 'wayland.freedesktop.org',
+        label: 'Wayland Protocol Docs',
+      },
+    ],
+  });
+  assert.ok(richDeliverable?.document);
+
+  const coEqualCanvasHtml = renderToStaticMarkup(
+    React.createElement(Hi0BrowserWindow, {
+      ...baseProps,
+      tabs: [fiveTabs[0]!, fiveTabs[3]!],
+      activeTabId: 't1',
+      spatialDeliverable: richDeliverable,
+    }),
+  );
+  assert.match(coEqualCanvasHtml, /data-canvas-fullscreen="true"/);
+  assert.match(coEqualCanvasHtml, /data-tab-id="t1"/);
+  assert.match(coEqualCanvasHtml, /data-tab-id="t4"/);
+  assert.match(coEqualCanvasHtml, /data-deliverable-card="true"/);
+  assert.match(coEqualCanvasHtml, /8\.33/);
+  assert.match(coEqualCanvasHtml, /Display Refresh/);
+  assert.match(coEqualCanvasHtml, /hi0-iui__source-chip/);
+  assert.match(coEqualCanvasHtml, /Save to Outputs/);
+  assert.match(coEqualCanvasHtml, /Pin to Desktop/);
+
+  // Standalone 0-tab canvas (e.g. voice calculator request with zero browser tabs open)
+  const zeroTabDeliverableHtml = renderToStaticMarkup(
+    React.createElement(Hi0BrowserWindow, {
+      ...baseProps,
+      tabs: [],
+      activeTabId: null,
+      spatialDeliverable: richDeliverable,
+    }),
+  );
+  assert.match(zeroTabDeliverableHtml, /data-canvas-fullscreen="true"/);
+  assert.match(zeroTabDeliverableHtml, /data-deliverable-card="true"/);
+  assert.match(
+    zeroTabDeliverableHtml,
+    /hi0-browser-live-slot" data-layout="overview" data-ready="false"/,
+  );
+  resetSpatialDeliverableForTest();
 });

@@ -5,16 +5,25 @@ import type { AddressInfo, Socket } from 'node:net';
 import { after, describe, it } from 'node:test';
 import type { Duplex } from 'node:stream';
 import {
+  applySubtitleStylePatch,
   buildDeliverableMarkdownFilename,
+  buildGroundedFallbackHi0UiDocument,
+  compileStreamingHi0Ui,
+  composeIntelligentUiSynthesisInstructions,
+  DEFAULT_LIVE_SUBTITLE_STYLE,
+  extractRawHi0UiJsonFromStream,
   GEMINI_BIDI_FALLBACK_MODELS,
   GEMINI_LIVE_DUPLEX_DEFAULT_MODEL,
   GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES,
   GEMINI_LIVE_SILENCE_20MS_BASE64,
   GEMINI_LIVE_SILENCE_20MS_BYTES,
   GeminiLiveDuplexTransport,
+  ManagedDuplexSidecar,
   normalizeLiveVisualOutputInput,
+  normalizeSubtitleStylePatch,
   splitProgressiveOutputDeltas,
   type GeminiLiveToolCallTelemetry,
+  type LiveSubtitleStylePatch,
   type LiveVisualOutputPayload,
   type ManagedDuplexAudioEvent,
   type ManagedLiveExecutionSnapshot,
@@ -1294,6 +1303,294 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       { text: '今天科技圈有什么事', final: true },
       { text: '点开第二个', final: true },
     ]);
+
+    await transport.detach();
+  });
+
+  it('supports configure_subtitles fast-reflex voice styling and dual-engine synthesize_intelligent_ui (zero plain-markdown shortcut, zero single-scenario prompt anchors)', async () => {
+    // 1. Subtitle style patch normalization & reducer (English + Chinese voice commands + bounds)
+    assert.equal(normalizeSubtitleStylePatch(null), null);
+    assert.equal(normalizeSubtitleStylePatch({}), null);
+
+    let style = { ...DEFAULT_LIVE_SUBTITLE_STYLE };
+    assert.equal(style.fontSizePx, 28);
+    assert.equal(style.color, 'auto');
+    assert.equal(style.placement, 'top');
+    assert.equal(style.visible, true);
+
+    const biggerRedBottom = normalizeSubtitleStylePatch({
+      sizeAction: '放大',
+      color: '亮红色',
+      placement: '下面',
+    });
+    assert.deepEqual(biggerRedBottom, {
+      sizeAction: 'increase',
+      color: '#EF4444',
+      placement: 'bottom',
+    });
+    style = applySubtitleStylePatch(style, biggerRedBottom!);
+    assert.equal(style.fontSizePx, 34);
+    assert.equal(style.color, '#EF4444');
+    assert.equal(style.placement, 'bottom');
+
+    // Clamp extreme font sizes to [16, 64]
+    style = applySubtitleStylePatch(style, normalizeSubtitleStylePatch({ fontSize: 120 })!);
+    assert.equal(style.fontSizePx, 64);
+    style = applySubtitleStylePatch(style, normalizeSubtitleStylePatch({ fontSize: 6 })!);
+    assert.equal(style.fontSizePx, 16);
+
+    // Relative `scale` compounds across consecutive "make it bigger again" commands + `fontSizeDelta`
+    style = applySubtitleStylePatch(style, normalizeSubtitleStylePatch({ reset: true })!);
+    style = applySubtitleStylePatch(style, normalizeSubtitleStylePatch({ scale: 1.25 })!);
+    assert.equal(style.fontSizePx, 35);
+    style = applySubtitleStylePatch(style, normalizeSubtitleStylePatch({ scale: 1.25 })!);
+    assert.equal(style.fontSizePx, 44);
+    style = applySubtitleStylePatch(style, normalizeSubtitleStylePatch({ fontSizeDelta: -10 })!);
+    assert.equal(style.fontSizePx, 34);
+
+    // Hide & reset
+    style = applySubtitleStylePatch(style, normalizeSubtitleStylePatch({ visible: false })!);
+    assert.equal(style.visible, false);
+    style = applySubtitleStylePatch(style, normalizeSubtitleStylePatch({ reset: true })!);
+    assert.deepEqual(style, DEFAULT_LIVE_SUBTITLE_STYLE);
+
+    // 2. Zero single-scenario / daily-briefing prompt overfitting in synthesizer instructions
+    const synthSys = composeIntelligentUiSynthesisInstructions();
+    assert.doesNotMatch(synthSys, /日报|daily\s+briefing|hacker\s*news|2048/i);
+    assert.match(synthSys, /"version":\s*1/);
+
+    // Stream extractor handles both fenced ```hi0-ui and raw JSON streams
+    assert.deepEqual(
+      extractRawHi0UiJsonFromStream('```hi0-ui\n{"version":1,"root":{"type":"text","content":"ok"}}'),
+      {
+        closed: false,
+        jsonBody: '{"version":1,"root":{"type":"text","content":"ok"}}',
+      },
+    );
+    const fallbackDoc = buildGroundedFallbackHi0UiDocument({
+      goal: 'Compare open engineering specs',
+      title: 'Spec Synthesis',
+      stageSources: [
+        {
+          url: 'https://wayland.freedesktop.org/docs/html/',
+          domain: 'wayland.freedesktop.org',
+          title: 'Wayland Protocol Architecture',
+          headings: ['Compositor & KMS'],
+          topItems: ['Zero-copy direct scanout pipeline'],
+        },
+      ],
+    });
+    const validatedFallback = compileStreamingHi0Ui(JSON.stringify(fallbackDoc), {
+      fenceClosed: true,
+    });
+    assert.equal(validatedFallback.ok, true);
+
+    // 3. ManagedDuplexSidecar.synthesizeIntelligentUi streams frontier hi0-ui JSON tokens progressively via real libfx
+    const streamedJson = JSON.stringify({
+      version: 1,
+      id: 'latency-calc',
+      title: 'Frame Budget Explorer',
+      root: {
+        type: 'stack',
+        children: [
+          {
+            type: 'slider',
+            stateKey: 'fps',
+            label: 'Target Refresh Rate',
+            unit: 'Hz',
+            min: 30,
+            max: 240,
+            step: 30,
+            defaultValue: 120,
+          },
+          {
+            type: 'metric',
+            label: 'Frame Budget',
+            expression: '1000 / fps',
+            unit: 'ms',
+            decimals: 2,
+          },
+          {
+            type: 'card',
+            title: 'Wayland Scanout Spec',
+            sourceUrl: 'https://wayland.freedesktop.org/docs/html/',
+            children: [{ type: 'text', content: 'Atomic pageflip path' }],
+          },
+        ],
+      },
+    });
+    const sseServer = createServer((_req, res) => {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache',
+      });
+      const mid = Math.floor(streamedJson.length / 2);
+      const first = streamedJson.slice(0, mid);
+      const second = streamedJson.slice(mid);
+      const writeChunk = (delta: Record<string, unknown>, finishReason: string | null = null) => {
+        res.write(
+          `data: ${JSON.stringify({
+            id: 'resp_1',
+            object: 'chat.completion.chunk',
+            choices: [{ index: 0, delta, finish_reason: finishReason }],
+          })}\n\n`,
+        );
+      };
+      writeChunk({ role: 'assistant' });
+      writeChunk({ content: first });
+      writeChunk({ content: second });
+      writeChunk({}, 'stop');
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    await new Promise<void>((r) => sseServer.listen(0, '127.0.0.1', r));
+    cleanups.push(
+      () =>
+        new Promise<void>((r) => {
+          sseServer.close(() => r());
+        }),
+    );
+    const ssePort = (sseServer.address() as AddressInfo).port;
+
+    const sidecarDeltas: string[] = [];
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: async () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        apiKey: 'sk-test-sidecar-synth',
+        baseUrl: `http://127.0.0.1:${ssePort}/v1`,
+        effortMode: 'low',
+      }),
+    });
+    cleanups.push(() => sidecar.close());
+
+    const synthResult = await sidecar.synthesizeIntelligentUi({
+      sessionId: 'msess_synth_unit',
+      goal: 'Build an interactive frame budget calculator grounded on the open Wayland spec',
+      title: 'Frame Budget Explorer',
+      stageSources: [
+        {
+          url: 'https://wayland.freedesktop.org/docs/html/',
+          domain: 'wayland.freedesktop.org',
+          title: 'Wayland Docs',
+        },
+      ],
+      onDelta: (delta) => {
+        sidecarDeltas.push(delta);
+      },
+    });
+    assert.ok(sidecarDeltas.length >= 2);
+    assert.equal(
+      compileStreamingHi0Ui(synthResult.rawText, { fenceClosed: true }).ok,
+      true,
+    );
+
+    // 4. Wire check: LIVE_STAGE_TOOLS exposes `configure_subtitles` & `synthesize_intelligent_ui`,
+    //    omits `render_live_output` plain-markdown shortcut, and upgrades legacy plain-markdown calls
+    const receivedPatches: LiveSubtitleStylePatch[] = [];
+    const synthGoals: string[] = [];
+    const wireFrames: Record<string, unknown>[] = [];
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      hooks.onJson((msg) => {
+        wireFrames.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          peer.sendJson({ interaction_id: 'v1_sub_synth', event_type: 'interaction.created' });
+          peer.sendJson({
+            event_type: 'function_call',
+            call_id: 'fc_sub_1',
+            name: 'configure_subtitles',
+            arguments: { sizeAction: 'increase', color: 'red' },
+          });
+          peer.sendJson({
+            event_type: 'function_call',
+            call_id: 'fc_synth_1',
+            name: 'synthesize_intelligent_ui',
+            arguments: {
+              goal: 'Interactive frame budget and scanout comparison matrix',
+              title: 'Scanout Matrix',
+              saveToOutputs: true,
+            },
+          });
+          peer.sendJson({
+            event_type: 'function_call',
+            call_id: 'fc_legacy_md_1',
+            name: 'render_live_output',
+            arguments: {
+              title: 'Plain Markdown Shortcut Attempt',
+              markdown: '- bullet 1\n- bullet 2',
+            },
+          });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const transport = new GeminiLiveDuplexTransport({
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSySubSynthWireTest_01',
+        baseUrl: mockServer.baseUrl,
+      }),
+      workerBridge: {
+        configureSubtitles: async ({ patch }) => {
+          receivedPatches.push(patch);
+          return { ok: true, applied: patch };
+        },
+        synthesizeIntelligentUi: async ({ goal }) => {
+          synthGoals.push(goal);
+          return { ok: true, accepted: true, outputId: `ui_${synthGoals.length}`, status: 'synthesizing' };
+        },
+        dispatchOrSteer: async ({ sessionId }) => ({
+          accepted: true,
+          sessionId,
+          action: 'dispatched',
+          status: 'running',
+        }),
+        stopWorker: async (sessionId) => ({ stopped: true, sessionId }),
+      },
+    });
+    cleanups.push(() => transport.detach());
+
+    await transport.attach({ sessionId: 'msess_sub_synth' }, () => ({
+      sessionId: 'msess_sub_synth',
+      isRunning: false,
+      recentMessages: [],
+    }));
+
+    const createFrame = wireFrames.find((m) => m.event_type === 'interaction.create')!;
+    const toolSpecs = createFrame.tools as Array<{
+      name: string;
+      parameters?: { properties?: Record<string, unknown> };
+    }>;
+    const toolNames = toolSpecs.map((t) => t.name);
+    assert.ok(toolNames.includes('configure_subtitles'));
+    const subtitleTool = toolSpecs.find((t) => t.name === 'configure_subtitles');
+    assert.ok(
+      subtitleTool?.parameters?.properties && 'scale' in subtitleTool.parameters.properties,
+      'configure_subtitles schema must expose relative scale property',
+    );
+    assert.ok(toolNames.includes('synthesize_intelligent_ui'));
+    assert.equal(
+      toolNames.includes('render_live_output'),
+      false,
+      'LIVE_STAGE_TOOLS must not expose plain-markdown render_live_output shortcut to the audio model',
+    );
+    assert.doesNotMatch(String(createFrame.system_instruction), /日报|daily\s+briefing/i);
+
+    await waitForCondition(
+      () =>
+        wireFrames.some((m) => m.event_type === 'function_result' && m.call_id === 'fc_sub_1') &&
+        wireFrames.some((m) => m.event_type === 'function_result' && m.call_id === 'fc_synth_1') &&
+        wireFrames.some(
+          (m) => m.event_type === 'function_result' && m.call_id === 'fc_legacy_md_1',
+        ),
+      1_500,
+      'configure_subtitles + synthesize_intelligent_ui + plain-markdown upgrade function_results',
+    );
+
+    assert.deepEqual(receivedPatches, [{ sizeAction: 'increase', color: '#EF4444' }]);
+    assert.equal(synthGoals.length, 2, 'Plain-markdown render_live_output call must upgrade to synthesizeIntelligentUi');
+    assert.match(synthGoals[0]!, /Interactive frame budget/);
+    assert.match(synthGoals[1]!, /Plain Markdown Shortcut Attempt/);
 
     await transport.detach();
   });

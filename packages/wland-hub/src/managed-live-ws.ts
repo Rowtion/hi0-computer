@@ -1,15 +1,22 @@
+import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import type { Duplex } from 'node:stream';
 import {
+  buildGroundedFallbackHi0UiDocument,
+  extractRawHi0UiJsonFromStream,
   GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
   GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES,
   GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
   GeminiLiveDuplexTransport,
+  normalizeHi0UiDocument,
   splitProgressiveOutputDeltas,
+  wrapCanonicalHi0UiMarkdownFence,
   type GeminiLiveStageExtras,
+  type IntelligentUiSynthesisRequest,
   type LiveWebSocketLike,
   type ManagedDuplexAudioEvent,
   type ManagedStageFrame,
+  type SynthesizableStageSource,
 } from '@hi0/managed-agent';
 import type { ManagedSessionEvent, ManagedSessionStatus, McpToolName } from '@hi0/protocol';
 import WebSocket, { WebSocketServer } from 'ws';
@@ -18,8 +25,11 @@ import { isExplicitPrivacyTakeoverActive, type ArbiterSnapshot } from './arbiter
 import type { ManagedAgentHost } from './managed-agent-host.js';
 import {
   createLiveReflexActuators,
+  isBlankOrNewTabPageUrl,
+  READ_PAGE_SUMMARY_EXPR,
   type LiveReflexHostBrowserLike,
   type LiveReflexVmLike,
+  type RawDomPageSummary,
 } from './managed-live-reflex.js';
 import { redactSecretText } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
@@ -398,12 +408,15 @@ export function createManagedLiveWebSocketController(
     let cleanedUp = false;
     let stageVisionTimer: ReturnType<typeof setInterval> | null = null;
     let outputStreamTimer: ReturnType<typeof setInterval> | null = null;
+    let activeUiSynthesisAbort: AbortController | null = null;
     let streamedOutputState: { id: string; emittedText: string } | null = null;
+    let latestUserSpeechTranscript = '';
     let stageVisionInFlight = false;
     let unsubscribeHostEvents: (() => void) | null = null;
     let unsubscribeTransport: (() => void) | null = null;
     const rollingOutputByQuery = new Map<string, string>();
     const discoveredSourcesByUrl = new Map<string, { label: string; url: string; domain: string }>();
+    const discoveredPageSummariesByUrl = new Map<string, SynthesizableStageSource>();
     const visionIntervalMs = Math.max(
       250,
       deps.stageVisionIntervalMs ?? STAGE_VISION_INTERVAL_MS,
@@ -417,35 +430,74 @@ export function createManagedLiveWebSocketController(
       }
     };
 
+    const recordStagePageSummary = (rec: Record<string, unknown>): boolean => {
+      const rawUrl = typeof rec.url === 'string' ? rec.url.trim() : '';
+      if (!/^https?:\/\//i.test(rawUrl) || isBlankOrNewTabPageUrl(rawUrl)) return false;
+      try {
+        const parsed = new URL(rawUrl);
+        const domain = parsed.hostname.toLowerCase().replace(/^www\./, '');
+        if (!domain || domain === '127.0.0.1' || domain === 'localhost') return false;
+        const rawTitle =
+          typeof rec.pageTitle === 'string'
+            ? redactSecretText(rec.pageTitle).trim()
+            : typeof rec.title === 'string'
+              ? redactSecretText(rec.title).trim()
+              : '';
+        const label = (rawTitle || domain).slice(0, 72);
+        const isNew = !discoveredSourcesByUrl.has(rawUrl);
+        discoveredSourcesByUrl.set(rawUrl, { label, url: rawUrl, domain });
+
+        const prev = discoveredPageSummariesByUrl.get(rawUrl);
+        const rawHeadings = Array.isArray(rec.headings)
+          ? rec.headings
+              .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+              .map((x) => redactSecretText(x).trim())
+          : undefined;
+        const rawTopItems = Array.isArray(rec.topItems)
+          ? rec.topItems
+              .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+              .map((x) => redactSecretText(x).trim())
+          : Array.isArray(rec.topHeadlinesOrTextPreview)
+            ? rec.topHeadlinesOrTextPreview
+                .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+                .map((x) => redactSecretText(x).trim())
+            : undefined;
+        const rawPreview =
+          typeof rec.textPreview === 'string' && rec.textPreview.trim()
+            ? redactSecretText(rec.textPreview).trim()
+            : typeof rec.liveStateSummary === 'string' && rec.liveStateSummary.trim()
+              ? redactSecretText(rec.liveStateSummary).trim()
+              : undefined;
+
+        discoveredPageSummariesByUrl.set(rawUrl, {
+          url: rawUrl,
+          domain,
+          title: rawTitle || prev?.title || domain,
+          headings: rawHeadings && rawHeadings.length > 0 ? rawHeadings : prev?.headings,
+          topItems: rawTopItems && rawTopItems.length > 0 ? rawTopItems : prev?.topItems,
+          textPreview: rawPreview || prev?.textPreview,
+        });
+        return isNew;
+      } catch {
+        return false;
+      }
+    };
+
     const emitDiscoveredStageSources = (rawRes: Record<string, unknown>): void => {
       if (rawRes.ok !== true) return;
       const rawList = Array.isArray(rawRes.sources)
         ? rawRes.sources
         : typeof rawRes.url === 'string' && rawRes.url
-          ? [{ url: rawRes.url, pageTitle: rawRes.pageTitle }]
+          ? [rawRes]
           : [];
       let changed = false;
       for (const item of rawList) {
         if (!item || typeof item !== 'object') continue;
-        const rec = item as Record<string, unknown>;
-        const rawUrl = typeof rec.url === 'string' ? rec.url.trim() : '';
-        if (!/^https?:\/\//i.test(rawUrl)) continue;
-        try {
-          const parsed = new URL(rawUrl);
-          const domain = parsed.hostname.toLowerCase().replace(/^www\./, '');
-          if (!domain || domain === '127.0.0.1' || domain === 'localhost') continue;
-          const rawTitle =
-            typeof rec.pageTitle === 'string' ? redactSecretText(rec.pageTitle).trim() : '';
-          const label = (rawTitle || domain).slice(0, 72);
-          if (!discoveredSourcesByUrl.has(rawUrl)) {
-            changed = true;
-          }
-          discoveredSourcesByUrl.set(rawUrl, { label, url: rawUrl, domain });
-        } catch {
-          // Ignore malformed URL
+        if (recordStagePageSummary(item as Record<string, unknown>)) {
+          changed = true;
         }
       }
-      if (changed && discoveredSourcesByUrl.size >= 2) {
+      if (changed && discoveredSourcesByUrl.size >= 1) {
         sendSafeJson(clientWs, {
           type: 'live.sources',
           sessionId: activeSessionId,
@@ -453,6 +505,85 @@ export function createManagedLiveWebSocketController(
           timestamp: Date.now(),
         });
       }
+    };
+
+    const collectHydratedStageSources = async (): Promise<SynthesizableStageSource[]> => {
+      if (!isExplicitPrivacyTakeoverActive(deps.arbiter)) {
+        const cdpRunner = deps.hostBrowser?.isRunning()
+          ? {
+              targets: () => deps.hostBrowser!.cdpTargets().catch(() => []),
+              evalTarget: (targetId: string) =>
+                deps
+                  .hostBrowser!.cdpCommand<{ result?: { value?: RawDomPageSummary } }>(
+                    'Runtime.evaluate',
+                    { expression: READ_PAGE_SUMMARY_EXPR, returnByValue: true },
+                    targetId,
+                  )
+                  .catch(() => null),
+            }
+          : deps.vm?.cdpTargets && deps.vm?.cdpCommand
+            ? {
+                targets: () => deps.vm!.cdpTargets!().catch(() => []),
+                evalTarget: (targetId: string) =>
+                  deps
+                    .vm!.cdpCommand!<{ result?: { value?: RawDomPageSummary } }>(
+                      'Runtime.evaluate',
+                      { expression: READ_PAGE_SUMMARY_EXPR, returnByValue: true },
+                      targetId,
+                    )
+                    .catch(() => null),
+              }
+            : null;
+
+        if (cdpRunner) {
+          const rawTargets = await cdpRunner.targets();
+          const pageTargets = rawTargets
+            .filter(
+              (t) =>
+                t.type === 'page' &&
+                /^https?:\/\//i.test(t.url) &&
+                !isBlankOrNewTabPageUrl(t.url),
+            )
+            .slice(0, 6);
+
+          let newlyHydrated = false;
+          await Promise.all(
+            pageTargets.map(async (pt) => {
+              const existing = discoveredPageSummariesByUrl.get(pt.url);
+              if (
+                existing &&
+                ((existing.topItems && existing.topItems.length > 0) ||
+                  (existing.headings && existing.headings.length > 0) ||
+                  existing.textPreview)
+              ) {
+                return;
+              }
+              const evalRes = await cdpRunner.evalTarget(pt.targetId);
+              const val = evalRes?.ok ? evalRes.result?.result?.value : null;
+              if (
+                recordStagePageSummary({
+                  url: val?.url || pt.url,
+                  title: val?.title || pt.title,
+                  headings: val?.headings,
+                  topItems: val?.topItems,
+                  textPreview: val?.textPreview,
+                })
+              ) {
+                newlyHydrated = true;
+              }
+            }),
+          );
+          if (newlyHydrated && discoveredSourcesByUrl.size >= 1) {
+            sendSafeJson(clientWs, {
+              type: 'live.sources',
+              sessionId: activeSessionId,
+              sources: Array.from(discoveredSourcesByUrl.values()).slice(-8),
+              timestamp: Date.now(),
+            });
+          }
+        }
+      }
+      return Array.from(discoveredPageSummariesByUrl.values()).slice(-8);
     };
 
     let pushImmediateStageFrameHook: (() => Promise<boolean>) | null = null;
@@ -504,10 +635,187 @@ export function createManagedLiveWebSocketController(
           emitDiscoveredStageSources(out);
           return out;
         },
-        browserAction: (input) => reflexActuators.browserAction(input),
+        browserAction: async (input) => {
+          const out = await reflexActuators.browserAction(input);
+          emitDiscoveredStageSources(out);
+          return out;
+        },
         desktopInput: (input) => reflexActuators.desktopInput(input),
+        configureSubtitles: ({ patch }) => {
+          sendSafeJson(clientWs, {
+            type: 'live.subtitles.style',
+            sessionId: activeSessionId,
+            patch,
+            timestamp: Date.now(),
+          });
+          return { applied: true };
+        },
+        synthesizeIntelligentUi: async ({ goal, title, contextNotes, saveToOutputs }) => {
+          clearOutputStreamTimer();
+          if (activeUiSynthesisAbort) {
+            activeUiSynthesisAbort.abort();
+            activeUiSynthesisAbort = null;
+          }
+          const synthAbort = new AbortController();
+          activeUiSynthesisAbort = synthAbort;
+          const synthesisSessionId = activeSessionId;
+          const outputId = `iui_${randomUUID().slice(0, 8)}`;
+          const cleanTitle = title ? redactSecretText(title).trim() : undefined;
+          const cleanGoal = redactSecretText(goal).trim();
+
+          // Immediately announce synthesizing skeleton card on the Spatial Canvas (< 5ms)
+          sendSafeJson(clientWs, {
+            type: 'live.output',
+            sessionId: synthesisSessionId,
+            outputId,
+            ...(cleanTitle ? { title: cleanTitle } : {}),
+            status: 'synthesizing',
+            delta: '',
+            text: '',
+            final: false,
+            timestamp: Date.now(),
+          });
+
+          void (async () => {
+            const stageSources = await collectHydratedStageSources().catch(() => []);
+            const stageExtras = await buildStageExtras().catch(() => null);
+            if (cleanedUp || synthAbort.signal.aborted) return;
+
+            const synthReq: IntelligentUiSynthesisRequest = {
+              goal: cleanGoal,
+              ...(cleanTitle ? { title: cleanTitle } : {}),
+              ...(contextNotes ? { contextNotes: redactSecretText(contextNotes) } : {}),
+              ...(latestUserSpeechTranscript
+                ? { recentUserTranscript: latestUserSpeechTranscript }
+                : {}),
+              stageSources,
+              ...(stageExtras?.openWindows ? { openWindows: stageExtras.openWindows } : {}),
+              ...(typeof saveToOutputs === 'boolean' ? { saveToOutputs } : {}),
+            };
+
+            let lastFencedText = '';
+            let finalFencedText = '';
+
+            try {
+              const synthRes = await deps.host.synthesizeIntelligentUi(synthesisSessionId, {
+                ...synthReq,
+                outputId,
+                signal: synthAbort.signal,
+                onDelta: (_delta, accumulated) => {
+                  if (
+                    cleanedUp ||
+                    synthAbort.signal.aborted ||
+                    clientWs.readyState !== WebSocket.OPEN
+                  ) {
+                    return;
+                  }
+                  const fenced = redactSecretText(
+                    wrapCanonicalHi0UiMarkdownFence(accumulated, false),
+                  );
+                  if (!fenced || fenced === lastFencedText) return;
+                  const deltaChunk = fenced.startsWith(lastFencedText)
+                    ? fenced.slice(lastFencedText.length)
+                    : fenced;
+                  lastFencedText = fenced;
+                  streamedOutputState = { id: outputId, emittedText: fenced };
+                  sendSafeJson(clientWs, {
+                    type: 'live.output',
+                    sessionId: synthesisSessionId,
+                    outputId,
+                    ...(cleanTitle ? { title: cleanTitle } : {}),
+                    status: 'streaming',
+                    delta: deltaChunk,
+                    text: fenced,
+                    final: false,
+                    timestamp: Date.now(),
+                  });
+                },
+              });
+
+              if (cleanedUp || synthAbort.signal.aborted) return;
+
+              const { jsonBody } = extractRawHi0UiJsonFromStream(synthRes.rawText);
+              let parsedDoc = null;
+              if (jsonBody) {
+                try {
+                  parsedDoc = normalizeHi0UiDocument(JSON.parse(jsonBody));
+                } catch {
+                  parsedDoc = null;
+                }
+              }
+              if (parsedDoc) {
+                finalFencedText = redactSecretText(
+                  `\`\`\`hi0-ui\n${JSON.stringify(parsedDoc, null, 2)}\n\`\`\``,
+                );
+              }
+            } catch {
+              // Fallback to grounded structured hi0-ui document below if not aborted
+            }
+
+            if (
+              cleanedUp ||
+              synthAbort.signal.aborted ||
+              clientWs.readyState !== WebSocket.OPEN
+            ) {
+              return;
+            }
+
+            if (!finalFencedText) {
+              const fallbackDoc = buildGroundedFallbackHi0UiDocument(synthReq);
+              finalFencedText = redactSecretText(
+                `\`\`\`hi0-ui\n${JSON.stringify(fallbackDoc, null, 2)}\n\`\`\``,
+              );
+            }
+
+            let savedPath: string | undefined;
+            if (saveToOutputs && deps.saveLiveOutput) {
+              const saved = await deps
+                .saveLiveOutput({
+                  title: cleanTitle || cleanGoal.slice(0, 72),
+                  content: finalFencedText,
+                  sessionId: synthesisSessionId,
+                })
+                .catch(() => null);
+              if (saved?.path) {
+                savedPath = saved.path;
+              }
+            }
+
+            streamedOutputState = { id: outputId, emittedText: finalFencedText };
+            if (activeUiSynthesisAbort === synthAbort) {
+              activeUiSynthesisAbort = null;
+            }
+
+            sendSafeJson(clientWs, {
+              type: 'live.output',
+              sessionId: synthesisSessionId,
+              outputId,
+              ...(cleanTitle ? { title: cleanTitle } : {}),
+              status: 'completed',
+              delta: finalFencedText.startsWith(lastFencedText)
+                ? finalFencedText.slice(lastFencedText.length)
+                : finalFencedText,
+              text: finalFencedText,
+              final: true,
+              ...(savedPath ? { savedOutputPath: savedPath } : {}),
+              timestamp: Date.now(),
+            });
+          })();
+
+          return {
+            ok: true,
+            accepted: true,
+            outputId,
+            status: 'streaming_on_canvas',
+            ...(cleanTitle ? { title: cleanTitle } : {}),
+          };
+        },
         renderLiveOutput: async ({ output }) => {
           clearOutputStreamTimer();
+          if (activeUiSynthesisAbort) {
+            activeUiSynthesisAbort.abort();
+            activeUiSynthesisAbort = null;
+          }
           let savedPath: string | undefined;
           if (output.saveToOutputs && deps.saveLiveOutput) {
             const saved = await deps
@@ -725,8 +1033,13 @@ export function createManagedLiveWebSocketController(
         stageVisionTimer = null;
       }
       clearOutputStreamTimer();
+      if (activeUiSynthesisAbort) {
+        activeUiSynthesisAbort.abort();
+        activeUiSynthesisAbort = null;
+      }
       streamedOutputState = null;
       discoveredSourcesByUrl.clear();
+      discoveredPageSummariesByUrl.clear();
       if (unsubscribeHostEvents) {
         unsubscribeHostEvents();
         unsubscribeHostEvents = null;
@@ -809,10 +1122,14 @@ export function createManagedLiveWebSocketController(
           return;
         }
         case 'audio.transcript.input': {
+          const cleanTranscript = redactSecretText(ev.text);
+          if (cleanTranscript.trim()) {
+            latestUserSpeechTranscript = cleanTranscript.trim();
+          }
           sendSafeJson(clientWs, {
             type: 'transcript.input',
             sessionId: activeSessionId,
-            text: redactSecretText(ev.text),
+            text: cleanTranscript,
             final: ev.final,
             timestamp: ev.timestamp,
           });
@@ -976,6 +1293,10 @@ export function createManagedLiveWebSocketController(
       } else if (msgType === 'session.switch' && typeof parsed.sessionId === 'string') {
         const candidateId = parsed.sessionId.trim();
         if (candidateId && deps.host.getSession(candidateId)) {
+          if (candidateId !== activeSessionId && activeUiSynthesisAbort) {
+            activeUiSynthesisAbort.abort();
+            activeUiSynthesisAbort = null;
+          }
           activeSessionId = candidateId;
           sendSafeJson(clientWs, {
             type: 'session.switched',

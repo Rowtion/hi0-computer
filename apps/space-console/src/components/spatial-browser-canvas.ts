@@ -461,10 +461,12 @@ export function matchBrowserTabBySourceUrl(
     if (
       !samePageWithoutQueryId &&
       parsed.cleanPath === target.cleanPath &&
-      !target.search &&
-      target.cleanPath !== '/'
+      !target.search
     ) {
       samePageWithoutQueryId = tab.id;
+    }
+    if (!hostMatchId) {
+      hostMatchId = tab.id;
     }
     if (!allowHostFallback) {
       continue;
@@ -480,13 +482,16 @@ export function matchBrowserTabBySourceUrl(
     if (!pathMatchId && isSegmentPrefix) {
       pathMatchId = tab.id;
     }
-    if (!hostMatchId) {
-      hostMatchId = tab.id;
-    }
   }
 
   if (!allowHostFallback) {
-    return samePageWithoutQueryId;
+    if (samePageWithoutQueryId) {
+      return samePageWithoutQueryId;
+    }
+    if (target.cleanPath === '/' && !target.search) {
+      return hostMatchId;
+    }
+    return null;
   }
   return samePageWithoutQueryId ?? pathMatchId ?? hostMatchId;
 }

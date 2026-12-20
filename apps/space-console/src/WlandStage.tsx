@@ -60,6 +60,10 @@ import {
   hubFetch,
   requestMcpViewerTokenRefresh,
 } from './lib/hub-auth';
+import {
+  dismissSpatialDeliverable,
+  useSpatialDeliverable,
+} from './managed-agent/spatial-deliverable-store';
 
 export type RuntimeAppId = string;
 
@@ -2382,7 +2386,7 @@ export function WlandStage({
             // Ignore
           }
         }
-        if (apiBrowserTabsRef.current.length >= 2) {
+        if (apiBrowserTabsRef.current.length >= 1) {
           setBrowserPreferredLayout('single');
         }
         handleBrowserSelectTab(matchedTabId);
@@ -2647,26 +2651,42 @@ export function WlandStage({
       </div>
     ) : null;
 
+  const spatialDeliverable = useSpatialDeliverable();
+  const hasSpatialDeliverable = Boolean(spatialDeliverable);
   const effectiveBrowserLayout = resolveEffectiveBrowserLayoutMode(
     apiBrowserTabs.length,
     browserPreferredLayout,
+    hasSpatialDeliverable,
   );
+  const isFullscreenCanvasOverview =
+    effectiveBrowserLayout === 'overview' && !showBrowserInstallGuide;
 
-  const browserOuterBounds: ViewportObstacleBox = browserMaximized
+  const browserOuterBounds: ViewportObstacleBox = isFullscreenCanvasOverview
     ? {
-        left: MAXIMIZE_SIDE_INSET,
-        top: MAXIMIZE_TOP_OFFSET,
-        right: Math.max(MAXIMIZE_SIDE_INSET + 200, stageViewport.width - MAXIMIZE_SIDE_INSET),
-        bottom: Math.max(MAXIMIZE_TOP_OFFSET + 200, stageViewport.height - DOCK_CLEARANCE),
+        left: 0,
+        top: 0,
+        right: Math.max(320, stageViewport.width),
+        bottom: Math.max(240, stageViewport.height),
       }
-    : {
-        left: browserRect.x,
-        top: browserRect.y,
-        right: browserRect.x + browserRect.width,
-        bottom: browserRect.y + browserRect.height,
-      };
-  const browserChromeHeight = showBrowserInstallGuide ? 38 : 78;
-  const browserCanvasSafeInsets = resolveOptimalSafeInsetsForObstacle(
+    : browserMaximized
+      ? {
+          left: MAXIMIZE_SIDE_INSET,
+          top: MAXIMIZE_TOP_OFFSET,
+          right: Math.max(MAXIMIZE_SIDE_INSET + 200, stageViewport.width - MAXIMIZE_SIDE_INSET),
+          bottom: Math.max(MAXIMIZE_TOP_OFFSET + 200, stageViewport.height - DOCK_CLEARANCE),
+        }
+      : {
+          left: browserRect.x,
+          top: browserRect.y,
+          right: browserRect.x + browserRect.width,
+          bottom: browserRect.y + browserRect.height,
+        };
+  const browserChromeHeight = isFullscreenCanvasOverview
+    ? 0
+    : showBrowserInstallGuide
+      ? 38
+      : 78;
+  const obstacleSafeInsets = resolveOptimalSafeInsetsForObstacle(
     {
       left: browserOuterBounds.left,
       top: browserOuterBounds.top + browserChromeHeight,
@@ -2675,8 +2695,16 @@ export function WlandStage({
     },
     floatingObstacleRect,
   );
+  const browserCanvasSafeInsets = isFullscreenCanvasOverview
+    ? {
+        ...obstacleSafeInsets,
+        top: Math.max(obstacleSafeInsets.top, 56),
+        bottom: Math.max(obstacleSafeInsets.bottom, 16),
+      }
+    : obstacleSafeInsets;
 
-  const hostBrowserViewportSlot = hostBrowser.isHostBrowserMode ? (
+  const hostBrowserViewportSlot =
+    hostBrowser.isHostBrowserMode && hasBrowserWindow && !browserMinimized ? (
     <HostBrowserViewport
       interactive={!isAgentControl}
       clientId={clientId}
@@ -2729,14 +2757,16 @@ export function WlandStage({
         </div>
       ) : null}
 
-      {hasBrowserWindow && !browserMinimized && containerReady && containerRef.current
+      {((hasBrowserWindow && !browserMinimized) || hasSpatialDeliverable) &&
+      containerReady &&
+      containerRef.current
         ? createPortal(
             <Hi0BrowserWindow
-              tabs={apiBrowserTabs}
-              activeTabId={browserActiveTabId}
+              tabs={hasBrowserWindow && !browserMinimized ? apiBrowserTabs : []}
+              activeTabId={hasBrowserWindow && !browserMinimized ? browserActiveTabId : null}
               rect={browserRect}
               maximized={browserMaximized}
-              focused={browserFocused}
+              focused={browserFocused || (hasSpatialDeliverable && !nativeFocused)}
               agentControlActive={isAgentControl}
               zIndex={browserZIndex}
               lastDownload={hostBrowser.lastDownload}
@@ -2782,6 +2812,13 @@ export function WlandStage({
               onPreferredLayoutModeChange={setBrowserPreferredLayout}
               canvasSafeInsets={browserCanvasSafeInsets}
               highlightedSourceUrl={highlightedSourceUrl}
+              spatialDeliverable={spatialDeliverable}
+              onDismissSpatialDeliverable={(outputId) => {
+                dismissSpatialDeliverable(outputId);
+              }}
+              onOpenDeliverableSourceUrl={(url) => {
+                void openHostBrowserRef.current(url);
+              }}
             />,
             containerRef.current,
           )

@@ -6,6 +6,7 @@ import {
   ChevronUp,
   ExternalLink,
   ImagePlus,
+  Keyboard,
   Mic,
   MicOff,
   Minus,
@@ -20,7 +21,11 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
 import { useI18n } from '../i18n';
 import { AgentAvatar } from './AgentAvatar';
-import { LiveVoiceOutputSurface } from './LiveVoiceOutputSurface';
+import {
+  useLiveSubtitleStyle,
+  type LiveSubtitleStyle,
+} from './live-subtitle-style';
+import { LiveSubtitleOverlay } from './LiveSubtitleOverlay';
 import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
 import {
@@ -29,6 +34,10 @@ import {
   resolveThemeAwareOrbStyle,
   type AgentOrbStyle,
 } from './orb-style';
+import {
+  extractHi0UiCodeFromDeliverableText,
+  upsertSpatialDeliverableFromTurnText,
+} from './spatial-deliverable-store';
 import type {
   ManagedInputMode,
   ManagedSessionDetail,
@@ -40,7 +49,6 @@ import type {
 } from './types';
 import type { ManagedPromptImageAttachment } from './useManagedAgent';
 import {
-  resolveVisibleDualTrackCaptions,
   useLiveDuplexVoice,
   type LiveVoiceCaption,
   type LiveVoiceStageSource,
@@ -51,7 +59,7 @@ import {
 } from './useLiveDuplexVoice';
 import { resolveZeroOrbState, ZeroSpiritOrb, type ZeroOrbState } from './ZeroSpiritOrb';
 
-export type SpiritOrbStage = 'orb' | 'voice' | 'capsule' | 'panel';
+export type SpiritOrbStage = 'orb' | 'capsule' | 'panel';
 
 export type SpiritOrbEdge = 'left' | 'right' | 'top' | 'bottom';
 
@@ -112,6 +120,11 @@ const MORPH_SPRING = {
 function clampNum(val: number, min: number, max: number): number {
   if (max < min) return (min + max) / 2;
   return Math.max(min, Math.min(max, val));
+}
+
+function normalizeStageInput(raw: SpiritOrbStage | 'voice' | undefined): SpiritOrbStage {
+  if (raw === 'capsule' || raw === 'panel') return raw;
+  return 'orb';
 }
 
 function getViewportSize(): ViewportSize {
@@ -410,12 +423,14 @@ export interface SpiritOrbDockProps {
   liveTurnTranscript?: LiveVoiceTurnTranscript | null;
   liveVisualOutput?: LiveVoiceVisualOutput | null;
   liveStageSources?: readonly LiveVoiceStageSource[];
+  subtitleStyle?: LiveSubtitleStyle;
+  useSubtitlePortal?: boolean;
   onToggleLiveVoice?: () => void;
   onToggleLiveVoiceModel?: () => void;
   onClearLiveOutput?: () => void;
   onObstacleRectChange?: (rect: ViewportObstacleBox | null) => void;
-  initialStage?: SpiritOrbStage;
-  requestedStage?: { stage: SpiritOrbStage; seq: number } | null;
+  initialStage?: SpiritOrbStage | 'voice';
+  requestedStage?: { stage: SpiritOrbStage | 'voice'; seq: number } | null;
   onStageChange?: (stage: SpiritOrbStage) => void;
   onDismissSidecar?: (queryId?: string) => void;
   onSendPrompt: (
@@ -446,7 +461,6 @@ export function SpiritOrbDock({
   session,
   streaming,
   lastError,
-  liveActivityTail,
   heartbeat,
   sidecarStream,
   pendingDecisionsCount = 0,
@@ -457,13 +471,9 @@ export function SpiritOrbDock({
   liveUserCaption: controlledLiveUserCaption,
   liveAssistantCaption: controlledLiveAssistantCaption,
   liveVoiceError: controlledLiveVoiceError,
-  liveVoiceModel: controlledLiveVoiceModel,
-  liveTurnTranscript: controlledLiveTurnTranscript,
-  liveVisualOutput: controlledLiveVisualOutput,
-  liveStageSources: controlledLiveStageSources,
+  subtitleStyle: controlledSubtitleStyle,
+  useSubtitlePortal = true,
   onToggleLiveVoice,
-  onToggleLiveVoiceModel,
-  onClearLiveOutput,
   onObstacleRectChange,
   initialStage = 'orb',
   requestedStage,
@@ -479,7 +489,9 @@ export function SpiritOrbDock({
   const { t } = useI18n();
   const reducedMotion = useReducedMotion();
 
-  const [stage, setStageState] = useState<SpiritOrbStage>(initialStage);
+  const [stage, setStageState] = useState<SpiritOrbStage>(() =>
+    normalizeStageInput(initialStage),
+  );
   const setStage = useCallback(
     (next: SpiritOrbStage | ((prev: SpiritOrbStage) => SpiritOrbStage)) => {
       setStageState((prev) => {
@@ -518,8 +530,25 @@ export function SpiritOrbDock({
     originCenterY: number;
     moved: boolean;
   } | null>(null);
+  const handledOrbClickByPointerRef = useRef(false);
   const lastAutoOpenedTurnKeyRef = useRef<string | null>(null);
   const lastRequestedSeqRef = useRef<number | null>(null);
+  const lastCompositionEndAtRef = useRef<number | null>(null);
+  const hydratedBaselineMsgBySessionRef = useRef<Map<string, string>>(new Map());
+  const observedActiveTurnSessionsRef = useRef<Set<string>>(new Set());
+  const pendingSubmittedTurnRef = useRef(false);
+
+  const handleCompositionEnd = useCallback((ev: React.CompositionEvent) => {
+    lastCompositionEndAtRef.current = ev.nativeEvent.timeStamp;
+  }, []);
+
+  const isImeConfirmKeyDown = useCallback((ev: React.KeyboardEvent): boolean => {
+    if (ev.nativeEvent.isComposing || ev.nativeEvent.keyCode === 229) {
+      return true;
+    }
+    const lastEnd = lastCompositionEndAtRef.current;
+    return lastEnd !== null && Math.abs(ev.nativeEvent.timeStamp - lastEnd) < 50;
+  }, []);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -531,7 +560,7 @@ export function SpiritOrbDock({
   useEffect(() => {
     if (!requestedStage || requestedStage.seq === lastRequestedSeqRef.current) return;
     lastRequestedSeqRef.current = requestedStage.seq;
-    setStage(requestedStage.stage);
+    setStage(normalizeStageInput(requestedStage.stage));
   }, [requestedStage, setStage]);
 
   const [docTheme, setDocTheme] = useState<'light' | 'dark'>(() =>
@@ -567,6 +596,8 @@ export function SpiritOrbDock({
     configured,
     onOpenAgentSettings,
   });
+  const storedSubtitleStyle = useLiveSubtitleStyle();
+  const effectiveSubtitleStyle = controlledSubtitleStyle ?? storedSubtitleStyle;
 
   useEffect(() => {
     if (!visible && liveVoice.active) {
@@ -593,30 +624,9 @@ export function SpiritOrbDock({
     : controlledLiveCaption !== undefined
       ? null
       : liveVoice.assistantCaption;
-  const resolvedLiveTracks = resolveVisibleDualTrackCaptions({
-    userCaption: effectiveUserCaption,
-    assistantCaption: effectiveAssistantCaption,
-    fallbackCaption: effectiveLiveCaption,
-  });
   const effectiveLiveVoiceError =
     controlledLiveVoiceError !== undefined ? controlledLiveVoiceError : liveVoice.error;
-  const effectiveLiveVoiceModel: PreferredLiveVoiceModel =
-    controlledLiveVoiceModel ??
-    (liveVoice.activeModel === 'gemini-live-1'
-      ? 'gemini-live-1'
-      : liveVoice.activeModel === 'gemini-live-duplex-1'
-        ? 'gemini-live-duplex-1'
-        : liveVoice.preferredModel);
-  const effectiveTurnTranscript =
-    controlledLiveTurnTranscript !== undefined
-      ? controlledLiveTurnTranscript
-      : liveVoice.turnTranscript;
-  const effectiveLiveOutput =
-    controlledLiveVisualOutput !== undefined ? controlledLiveVisualOutput : liveVoice.liveOutput;
-  const effectiveLiveSources = controlledLiveStageSources ?? liveVoice.liveSources;
   const [dismissedVoiceError, setDismissedVoiceError] = useState<string | null>(null);
-  const voiceAutoStartedByOrbRef = useRef(false);
-  const lastAutoOpenedLiveOutputIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!effectiveLiveVoiceError) {
@@ -624,84 +634,18 @@ export function SpiritOrbDock({
     }
   }, [effectiveLiveVoiceError]);
 
-  useEffect(() => {
-    if (
-      effectiveTurnTranscript?.userText ||
-      effectiveTurnTranscript?.assistantText ||
-      effectiveLiveOutput
-    ) {
-      voiceAutoStartedByOrbRef.current = false;
-    }
-  }, [
-    effectiveLiveOutput,
-    effectiveTurnTranscript?.assistantText,
-    effectiveTurnTranscript?.userText,
-  ]);
-
-  // Automatically reveal the Voice & Streaming Output Surface when structured output streams in
-  useEffect(() => {
-    if (!visible || !effectiveLiveOutput || !effectiveLiveOutput.text.trim()) return;
-    if (lastAutoOpenedLiveOutputIdRef.current === effectiveLiveOutput.outputId) return;
-    lastAutoOpenedLiveOutputIdRef.current = effectiveLiveOutput.outputId;
-    if (stage === 'orb' || stage === 'capsule') {
-      setStage('voice');
-    }
-  }, [effectiveLiveOutput, setStage, stage, visible]);
-
-  const handleClearLiveOutput = useCallback(() => {
-    if (onClearLiveOutput) {
-      onClearLiveOutput();
+  const handleToggleVoice = useCallback(() => {
+    setDismissedVoiceError(null);
+    if (!configured) {
+      onOpenAgentSettings();
       return;
     }
-    liveVoice.clearLiveOutput();
-  }, [liveVoice, onClearLiveOutput]);
-
-  const handleToggleVoice = useCallback(() => {
-    voiceAutoStartedByOrbRef.current = false;
-    setDismissedVoiceError(null);
     if (onToggleLiveVoice) {
       onToggleLiveVoice();
       return;
     }
     liveVoice.toggle();
-  }, [liveVoice, onToggleLiveVoice]);
-
-  const stopAutoStartedIdleVoiceIfUnused = useCallback(() => {
-    if (
-      voiceAutoStartedByOrbRef.current &&
-      effectiveLiveVoiceActive &&
-      !effectiveTurnTranscript?.userText &&
-      !effectiveTurnTranscript?.assistantText &&
-      !effectiveLiveOutput
-    ) {
-      voiceAutoStartedByOrbRef.current = false;
-      if (onToggleLiveVoice) {
-        onToggleLiveVoice();
-      } else {
-        liveVoice.stop();
-      }
-    }
-  }, [
-    effectiveLiveOutput,
-    effectiveLiveVoiceActive,
-    effectiveTurnTranscript?.assistantText,
-    effectiveTurnTranscript?.userText,
-    liveVoice,
-    onToggleLiveVoice,
-  ]);
-
-  const handleSwitchToTextCapsule = useCallback(() => {
-    stopAutoStartedIdleVoiceIfUnused();
-    setStage('capsule');
-  }, [setStage, stopAutoStartedIdleVoiceIfUnused]);
-
-  const handleToggleVoiceModel = useCallback(() => {
-    if (onToggleLiveVoiceModel) {
-      onToggleLiveVoiceModel();
-      return;
-    }
-    liveVoice.togglePreferredModel();
-  }, [liveVoice, onToggleLiveVoiceModel]);
+  }, [configured, liveVoice, onOpenAgentSettings, onToggleLiveVoice]);
 
   const isRunning =
     session?.status === 'running' ||
@@ -740,7 +684,7 @@ export function SpiritOrbDock({
     hoverLeaveTimerRef.current = window.setTimeout(() => {
       hoverLeaveTimerRef.current = null;
       setOrbHovered(false);
-    }, 150);
+    }, 160);
   }, []);
 
   useEffect(() => {
@@ -790,7 +734,7 @@ export function SpiritOrbDock({
     sidecarEntries.length > 0 ? sidecarEntries[sidecarEntries.length - 1] : null;
 
   const isComposing =
-    (stage === 'voice' || stage === 'capsule' || stage === 'panel') &&
+    (stage === 'capsule' || stage === 'panel') &&
     (draft.trim().length > 0 || pendingImages.length > 0 || composerFocused);
 
   const needsYouActive =
@@ -880,110 +824,120 @@ export function SpiritOrbDock({
     return null;
   }, [messages]);
 
-  const assistantMessageCount = useMemo(
-    () => messages.filter((m) => m.role === 'assistant').length,
-    [messages],
-  );
-
-  // Preserve completed Managed Session / background worker deliverables on `LiveVoiceOutputSurface`
-  // while keeping historical messages from before opening `stage="voice"` unobtrusive.
-  const [voiceBaselineMsgId, setVoiceBaselineMsgId] = useState<string | null>(() =>
-    !isRunning ? (latestAssistantMsg?.id ?? null) : null,
-  );
-  const [dismissedVoiceTurnMsgId, setDismissedVoiceTurnMsgId] = useState<string | null>(null);
-  const [activeTurnStartedAt, setActiveTurnStartedAt] = useState<number>(() =>
-    isRunning ? Date.now() : 0,
-  );
-  const [completedTurnTimestampById, setCompletedTurnTimestampById] = useState<
-    Record<string, number>
-  >({});
-  const prevStageForVoiceRef = useRef<SpiritOrbStage>(stage);
-  const prevIsRunningRef = useRef<boolean>(isRunning);
-  const prevLatestAssistantIdRef = useRef<string | null>(latestAssistantMsg?.id ?? null);
+  const activeSessionKey = session?.id ?? '__default__';
 
   useEffect(() => {
-    const prevStage = prevStageForVoiceRef.current;
-    prevStageForVoiceRef.current = stage;
-    if (prevStage !== 'voice' && stage === 'voice' && !isRunning) {
-      setVoiceBaselineMsgId(latestAssistantMsg?.id ?? null);
+    if (isRunning) {
+      observedActiveTurnSessionsRef.current.add(activeSessionKey);
+      pendingSubmittedTurnRef.current = false;
+      if (!hydratedBaselineMsgBySessionRef.current.has(activeSessionKey)) {
+        hydratedBaselineMsgBySessionRef.current.set(
+          activeSessionKey,
+          latestAssistantMsg?.id ?? '__none__',
+        );
+      }
+      return;
     }
-  }, [isRunning, latestAssistantMsg?.id, stage]);
-
-  useEffect(() => {
-    const wasRunning = prevIsRunningRef.current;
-    prevIsRunningRef.current = isRunning;
-    if (!wasRunning && isRunning) {
-      setActiveTurnStartedAt(Date.now());
-      setDismissedVoiceTurnMsgId(null);
+    if (pendingSubmittedTurnRef.current) {
+      observedActiveTurnSessionsRef.current.add(activeSessionKey);
+      if (!hydratedBaselineMsgBySessionRef.current.has(activeSessionKey)) {
+        hydratedBaselineMsgBySessionRef.current.set(activeSessionKey, '__none__');
+      }
+      return;
     }
-  }, [isRunning]);
-
-  useEffect(() => {
-    const curId = latestAssistantMsg?.id ?? null;
-    const prevId = prevLatestAssistantIdRef.current;
-    prevLatestAssistantIdRef.current = curId;
-    if (curId && curId !== prevId) {
-      const ts = Date.now();
-      setCompletedTurnTimestampById((prev) => ({ ...prev, [curId]: ts }));
-    }
-  }, [latestAssistantMsg?.id]);
-
-  const activeVoiceTurnKey = `turn:${streaming?.sessionId ?? session?.id ?? 'active'}:${assistantMessageCount + 1}`;
-  const completedVoiceTurnOutput = useMemo(() => {
     if (
-      !latestAssistantMsg ||
-      !latestAssistantMsg.text?.trim() ||
-      latestAssistantMsg.id === voiceBaselineMsgId ||
-      latestAssistantMsg.id === dismissedVoiceTurnMsgId
+      latestAssistantMsg?.id &&
+      !observedActiveTurnSessionsRef.current.has(activeSessionKey) &&
+      !hydratedBaselineMsgBySessionRef.current.has(activeSessionKey)
     ) {
-      return null;
+      hydratedBaselineMsgBySessionRef.current.set(activeSessionKey, latestAssistantMsg.id);
     }
-    const updatedAt =
-      completedTurnTimestampById[latestAssistantMsg.id] ??
-      latestAssistantMsg.createdAt ??
-      Math.max(activeTurnStartedAt, 1);
-    return {
-      key: `turn:${session?.id ?? 'active'}:${assistantMessageCount}`,
-      messageId: latestAssistantMsg.id,
-      markdown: latestAssistantMsg.text,
-      updatedAt,
-    };
+  }, [activeSessionKey, isRunning, latestAssistantMsg?.id]);
+
+  // Forward structured ```hi0-ui deliverables produced by text turns (`⌘K`) directly onto the Spatial Canvas
+  useEffect(() => {
+    if (!visible) return;
+    const streamText = streaming?.text?.trim() ?? '';
+    if (isRunning && streamText && extractHi0UiCodeFromDeliverableText(streamText).foundFence) {
+      const turnKey = `${session?.id ?? 'active'}:${messages.length}`;
+      upsertSpatialDeliverableFromTurnText({
+        turnKey,
+        sessionId: session?.id ?? null,
+        markdown: streamText,
+        final: false,
+      });
+      return;
+    }
+    const baselineMsgId = hydratedBaselineMsgBySessionRef.current.get(activeSessionKey);
+    const isFreshCompletedMsg =
+      Boolean(latestAssistantMsg?.id) &&
+      (observedActiveTurnSessionsRef.current.has(activeSessionKey) ||
+        pendingSubmittedTurnRef.current) &&
+      latestAssistantMsg!.id !== baselineMsgId;
+
+    if (!isRunning && isFreshCompletedMsg && latestAssistantMsg?.text) {
+      if (extractHi0UiCodeFromDeliverableText(latestAssistantMsg.text).foundFence) {
+        hydratedBaselineMsgBySessionRef.current.set(activeSessionKey, latestAssistantMsg.id);
+        pendingSubmittedTurnRef.current = false;
+        const turnKey = `${session?.id ?? 'active'}:${Math.max(0, messages.length - 1)}`;
+        upsertSpatialDeliverableFromTurnText({
+          turnKey,
+          sessionId: session?.id ?? null,
+          markdown: latestAssistantMsg.text,
+          final: true,
+        });
+      }
+    }
   }, [
-    activeTurnStartedAt,
-    assistantMessageCount,
-    completedTurnTimestampById,
-    dismissedVoiceTurnMsgId,
+    activeSessionKey,
+    isRunning,
     latestAssistantMsg,
+    messages.length,
     session?.id,
-    voiceBaselineMsgId,
+    streaming?.text,
+    visible,
   ]);
 
-  // Auto-dock side panel when a substantive Markdown answer arrives (without yanking out of active Voice/Output surface!)
+  // Auto-dock side panel ONLY for plain conversational Markdown replies outside Live Voice
+  // (never during Live Voice, never for historical hydrated messages, and never when the output is an `hi0-ui` Spatial Canvas deliverable!)
   useEffect(() => {
-    if (!visible || stage === 'voice') return;
+    if (!visible || effectiveLiveVoiceActive) return;
     const streamText = streaming?.text?.trim() ?? '';
     if (isRunning && streamText.length > 120 && stage !== 'panel') {
-      const key = `${session?.id ?? 's'}:stream:${messages.length}`;
+      if (extractHi0UiCodeFromDeliverableText(streamText).foundFence) return;
+      const key = `${activeSessionKey}:stream:${messages.length}`;
       if (lastAutoOpenedTurnKeyRef.current !== key) {
         lastAutoOpenedTurnKeyRef.current = key;
         setStage('panel');
       }
       return;
     }
-    if (!isRunning && latestAssistantMsg?.text && latestAssistantMsg.text.trim().length > 80) {
-      const key = `${session?.id ?? 's'}:msg:${latestAssistantMsg.id}`;
-      if (lastAutoOpenedTurnKeyRef.current === null) {
-        lastAutoOpenedTurnKeyRef.current = key;
-      } else if (lastAutoOpenedTurnKeyRef.current !== key && stage !== 'panel') {
+    const baselineMsgId = hydratedBaselineMsgBySessionRef.current.get(activeSessionKey);
+    const isFreshCompletedMsg =
+      Boolean(latestAssistantMsg?.id) &&
+      (observedActiveTurnSessionsRef.current.has(activeSessionKey) ||
+        pendingSubmittedTurnRef.current) &&
+      latestAssistantMsg!.id !== baselineMsgId;
+
+    if (!isRunning && isFreshCompletedMsg && latestAssistantMsg?.text?.trim()) {
+      hydratedBaselineMsgBySessionRef.current.set(activeSessionKey, latestAssistantMsg.id);
+      pendingSubmittedTurnRef.current = false;
+      const key = `${activeSessionKey}:msg:${latestAssistantMsg.id}`;
+      if (
+        lastAutoOpenedTurnKeyRef.current !== key &&
+        stage !== 'panel' &&
+        !extractHi0UiCodeFromDeliverableText(latestAssistantMsg.text).foundFence
+      ) {
         lastAutoOpenedTurnKeyRef.current = key;
         setStage('panel');
       }
     }
   }, [
+    activeSessionKey,
+    effectiveLiveVoiceActive,
     isRunning,
     latestAssistantMsg,
     messages.length,
-    session?.id,
     setStage,
     stage,
     streaming?.text,
@@ -1025,11 +979,17 @@ export function SpiritOrbDock({
     sidecarEntries.length,
   ]);
 
-  // Global Cmd+J / Ctrl+J toggle anywhere on desktop
+  // Global Cmd+K / Ctrl+K (and Cmd+J / Ctrl+J) toggle for minimal text composer (`Q2 = Option A`)
   useEffect(() => {
     if (!visible) return;
     const onKeyDown = (ev: KeyboardEvent) => {
-      if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key.toLowerCase() === 'j') {
+      const keyLower = ev.key.toLowerCase();
+      if (
+        (ev.metaKey || ev.ctrlKey) &&
+        !ev.altKey &&
+        (keyLower === 'k' || keyLower === 'j')
+      ) {
+        if (document.querySelector('[role="dialog"]')) return;
         ev.preventDefault();
         if (ev.shiftKey) {
           setStage((prev) => (prev === 'panel' ? 'orb' : 'panel'));
@@ -1038,28 +998,25 @@ export function SpiritOrbDock({
         setStage((prev) => {
           if (prev === 'orb') return 'capsule';
           if (prev === 'capsule' && !draft.trim()) return 'orb';
-          return prev;
+          return 'capsule';
         });
         return;
       }
       if (
         ev.key === 'Escape' &&
         !ev.defaultPrevented &&
-        (stage === 'voice' || stage === 'capsule' || stage === 'panel')
+        (stage === 'capsule' || stage === 'panel')
       ) {
         if (document.querySelector('[role="dialog"]')) return;
         ev.preventDefault();
-        if (stage === 'voice') {
-          stopAutoStartedIdleVoiceIfUnused();
-        }
         setStage('orb');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [draft, setStage, stage, stopAutoStartedIdleVoiceIfUnused, visible]);
+  }, [draft, setStage, stage, visible]);
 
-  // Click outside on bare desktop collapses `capsule` -> `orb` cleanly
+  // Click outside on desktop collapses `capsule` -> `orb` cleanly
   useEffect(() => {
     if (stage !== 'capsule') return;
     const onPointerDown = (ev: PointerEvent) => {
@@ -1130,26 +1087,29 @@ export function SpiritOrbDock({
 
       const resolvedMode: ManagedInputMode =
         overrideMode ?? (isRunning ? runningMode : 'prompt');
-      const forceNew =
-        !isRunning && stage === 'capsule' && Boolean(session && messages.length > 0);
 
+      observedActiveTurnSessionsRef.current.add(activeSessionKey);
+      hydratedBaselineMsgBySessionRef.current.set(
+        activeSessionKey,
+        latestAssistantMsg?.id ?? '__none__',
+      );
+      pendingSubmittedTurnRef.current = true;
       setDismissedSidecarId(null);
       void onSendPrompt(trimmed || t('managed.orb.imagePromptFallback'), resolvedMode, {
-        ...(forceNew ? { forceNewSession: true } : { sessionId: session?.id ?? null }),
+        sessionId: session?.id ?? null,
         ...(imgs.length > 0 ? { images: imgs } : {}),
       });
 
-      // Keep capsule open on non-interrupting sidecar `ask` so the live reply streams right above/in-place;
-      // collapse to unobtrusive Spirit Orb for main stage tasks / steer so the desktop stays clear.
       if (stage === 'capsule' && resolvedMode !== 'ask') {
         setStage('orb');
       }
     },
     [
+      activeSessionKey,
       configured,
       draft,
       isRunning,
-      messages.length,
+      latestAssistantMsg?.id,
       onOpenAgentSettings,
       onSendPrompt,
       pendingImages,
@@ -1174,24 +1134,21 @@ export function SpiritOrbDock({
     [rail, topBannerVisible, viewport],
   );
 
-  const hasRichVoiceCanvas = Boolean(
-    (effectiveLiveOutput && effectiveLiveOutput.text.trim()) ||
-      (isRunning &&
-        ((streaming?.text?.trim()?.length ?? 0) > 0 ||
-          activeTools.length > 0 ||
-          Boolean(streaming?.thought))) ||
-      (!isRunning && completedVoiceTurnOutput) ||
-      (latestSidecar && (latestSidecar.answer || latestSidecar.status === 'streaming')) ||
-      pendingQuestion ||
-      (lastError && !isRunning),
-  );
-
-  // Report occupied floating rect to stage so Spatial Overview Canvas `Fit All` stays 100% clear
-  // across size changes, AnimatePresence child swaps, and 240ms CSS `left`/`top` anchor transitions.
+  // Report occupied floating rect (including resting `62×62` Spirit Orb!) so `100vw × 100vh`
+  // full-screen Spatial Overview Canvas `Fit All` always clears the Orb cleanly.
   useLayoutEffect(() => {
     if (!onObstacleRectChange) return;
-    if (!visible || stage === 'orb') {
+    if (!visible) {
       onObstacleRectChange(null);
+      return;
+    }
+    if (stage === 'orb' && !pendingQuestion) {
+      onObstacleRectChange({
+        left: Math.round(safePoint.x - ORB_RADIUS_PX),
+        top: Math.round(safePoint.y - ORB_RADIUS_PX),
+        right: Math.round(safePoint.x + ORB_RADIUS_PX),
+        bottom: Math.round(safePoint.y + ORB_RADIUS_PX),
+      });
       return;
     }
     const el = rootRef.current;
@@ -1202,7 +1159,12 @@ export function SpiritOrbDock({
     const syncRect = () => {
       const bounds = el.getBoundingClientRect();
       if (bounds.width <= 0 || bounds.height <= 0) {
-        onObstacleRectChange(null);
+        onObstacleRectChange({
+          left: Math.round(safePoint.x - ORB_RADIUS_PX),
+          top: Math.round(safePoint.y - ORB_RADIUS_PX),
+          right: Math.round(safePoint.x + ORB_RADIUS_PX),
+          bottom: Math.round(safePoint.y + ORB_RADIUS_PX),
+        });
         return;
       }
       onObstacleRectChange({
@@ -1232,12 +1194,12 @@ export function SpiritOrbDock({
       ro?.disconnect();
     };
   }, [
-    completedVoiceTurnOutput?.key,
-    effectiveLiveOutput?.outputId,
-    hasRichVoiceCanvas,
     onObstacleRectChange,
+    pendingQuestion,
     rail.edge,
     rail.ratio,
+    safePoint.x,
+    safePoint.y,
     stage,
     viewport.height,
     viewport.width,
@@ -1246,6 +1208,7 @@ export function SpiritOrbDock({
 
   const handleOrbPointerDown = (ev: React.PointerEvent<HTMLButtonElement>) => {
     if (ev.button !== 0) return;
+    handledOrbClickByPointerRef.current = false;
     ev.currentTarget.setPointerCapture(ev.pointerId);
     dragStateRef.current = {
       pointerId: ev.pointerId,
@@ -1275,21 +1238,12 @@ export function SpiritOrbDock({
       ev.currentTarget.releasePointerCapture(ev.pointerId);
     }
     if (!st.moved) {
+      handledOrbClickByPointerRef.current = true;
       setDragOffset(null);
-      setDismissedVoiceError(null);
-      if (configured && !effectiveLiveVoiceActive) {
-        voiceAutoStartedByOrbRef.current = true;
-        if (onToggleLiveVoice) {
-          onToggleLiveVoice();
-        } else {
-          void liveVoice.start();
-        }
-      } else {
-        voiceAutoStartedByOrbRef.current = false;
-      }
-      setStage('voice');
+      handleToggleVoice();
       return;
     }
+    handledOrbClickByPointerRef.current = true;
     const dropX = st.originCenterX + (ev.clientX - st.startX);
     const dropY = st.originCenterY + (ev.clientY - st.startY);
     const currentVp = getViewportSize();
@@ -1307,25 +1261,21 @@ export function SpiritOrbDock({
     setDragOffset(null);
   };
 
+  const handleOrbClick = () => {
+    if (handledOrbClickByPointerRef.current) {
+      handledOrbClickByPointerRef.current = false;
+      return;
+    }
+    handleToggleVoice();
+  };
+
   if (!visible) {
     return null;
   }
 
   const panelSide = safePoint.panelSide;
 
-  const hoverStatusSummary = needsYouActive
-    ? t('managed.status.waitingQuestion')
-    : runningTool
-      ? `${runningTool.toolName}${liveActivityTail?.[0] ? ` · ${liveActivityTail[0]}` : ''}`
-      : heartbeat?.activeToolName
-        ? `${heartbeat.activeToolName}${heartbeat.detail ? ` · ${heartbeat.detail}` : ''}`
-        : streaming?.thought
-          ? streaming.thought.replace(/\s+/g, ' ').trim().slice(-56)
-          : isRunning
-            ? t('managed.stage.thinking')
-            : t('managed.orb.hoverWakeHint');
-
-  const capsuleWidth = Math.min(436, Math.max(280, viewport.width - 32));
+  const capsuleWidth = Math.min(420, Math.max(280, viewport.width - 32));
   const capsuleLeft =
     safePoint.horizontalAlign === 'left'
       ? ORB_EDGE_MARGIN_PX
@@ -1345,35 +1295,6 @@ export function SpiritOrbDock({
       : {
           left: `${Math.round(capsuleLeft)}px`,
           top: `${ORB_TOP_CLEARANCE_PX}px`,
-        };
-
-  const voiceTargetWidth = hasRichVoiceCanvas
-    ? safePoint.horizontalAlign === 'center'
-      ? 660
-      : 560
-    : 520;
-  const voiceWidth = Math.min(voiceTargetWidth, Math.max(300, viewport.width - 32));
-  const voiceLeft =
-    safePoint.horizontalAlign === 'left'
-      ? ORB_EDGE_MARGIN_PX
-      : safePoint.horizontalAlign === 'right'
-        ? Math.max(16, viewport.width - voiceWidth - ORB_EDGE_MARGIN_PX)
-        : clampNum(
-            safePoint.x - voiceWidth / 2,
-            16,
-            Math.max(16, viewport.width - voiceWidth - 16),
-          );
-  const voiceStyle: React.CSSProperties =
-    safePoint.verticalZone === 'bottom'
-      ? {
-          left: `${Math.round(voiceLeft)}px`,
-          bottom: `${ORB_EDGE_MARGIN_PX}px`,
-          width: `${Math.round(voiceWidth)}px`,
-        }
-      : {
-          left: `${Math.round(voiceLeft)}px`,
-          top: `${ORB_TOP_CLEARANCE_PX}px`,
-          width: `${Math.round(voiceWidth)}px`,
         };
 
   const magneticSnapTargets =
@@ -1396,184 +1317,32 @@ export function SpiritOrbDock({
           left: `${Math.round(safePoint.x - ORB_RADIUS_PX)}px`,
           top: `${Math.round(safePoint.y - ORB_RADIUS_PX)}px`,
         }
-      : stage === 'voice'
-        ? voiceStyle
-        : stage === 'capsule'
-          ? capsuleStyle
-          : undefined;
+      : stage === 'capsule'
+        ? capsuleStyle
+        : undefined;
 
   const showCapsuleSidecarCard =
     stage === 'capsule' &&
     Boolean(latestSidecar && latestSidecar.queryId !== dismissedSidecarId);
 
-  const showLiveCaptionStrip = effectiveLiveVoiceActive || Boolean(visibleVoiceError);
-
-  const renderLiveCaptionStrip = (variant: 'orb' | 'capsule' | 'panel') => {
-    if (!showLiveCaptionStrip) return null;
-    const isError = !effectiveLiveVoiceActive && Boolean(visibleVoiceError);
-    const { userTrack, assistantTrack, primaryTrack, isDualTrack } = resolvedLiveTracks;
-    const showDual = !isError && isDualTrack && Boolean(userTrack && assistantTrack);
-
-    const activeSingleCaption = primaryTrack;
-    const speakerLabel = isError
-      ? t('managed.status.error')
-      : activeSingleCaption?.speaker === 'user'
-        ? t('managed.voice.youBadge')
-        : activeSingleCaption?.speaker === 'milestone'
-          ? t('managed.voice.workerBadge')
-          : t('managed.voice.agentBadge');
-    const captionText = isError
-      ? visibleVoiceError!
-      : activeSingleCaption?.text ||
-        (effectiveLiveVoiceStatus === 'connecting'
-          ? t('managed.voice.connecting')
-          : effectiveLiveVoiceStatus === 'speaking'
-            ? t('managed.voice.speaking')
-            : t('managed.voice.listening'));
-
-    const controlsNode = isError ? (
-      liveVoice.errorCode === 'gemini_api_key_required' ? (
-        <button
-          type="button"
-          className="hi0-spirit-live-caption__cta"
-          onClick={onOpenAgentSettings}
-        >
-          {t('managed.voice.configureKey')}
-        </button>
-      ) : (
-        <button
-          type="button"
-          className="hi0-spirit-live-caption__mute"
-          aria-label={t('common.close')}
-          onClick={() => setDismissedVoiceError(visibleVoiceError)}
-        >
-          <X size={12} aria-hidden="true" />
-        </button>
-      )
-    ) : (
-      <div className="hi0-spirit-live-caption__controls">
-        <button
-          type="button"
-          className="hi0-spirit-live-caption__model"
-          data-model={effectiveLiveVoiceModel}
-          onClick={handleToggleVoiceModel}
-          aria-label={t('managed.voice.switchModelAria')}
-          title={
-            effectiveLiveVoiceModel === 'gemini-live-1'
-              ? t('managed.voice.modelLiveHint')
-              : t('managed.voice.modelDuplexHint')
-          }
-        >
-          {effectiveLiveVoiceModel === 'gemini-live-1'
-            ? t('managed.voice.modelLive1')
-            : t('managed.voice.modelDuplex1')}
-        </button>
-        <button
-          type="button"
-          className="hi0-spirit-live-caption__mute"
-          onClick={handleToggleVoice}
-          aria-label={t('managed.voice.stopAria')}
-          title={t('managed.voice.stopAria')}
-        >
-          <MicOff size={12} aria-hidden="true" />
-        </button>
-      </div>
-    );
-
-    return (
-      <div
-        className={`hi0-spirit-live-caption hi0-spirit-live-caption--${variant}${
-          showDual ? ' hi0-spirit-live-caption--dual' : ''
-        }`}
-        data-status={isError ? 'error' : effectiveLiveVoiceStatus}
-        data-speaker={activeSingleCaption?.speaker ?? 'assistant'}
-        data-dual-track={showDual ? 'true' : undefined}
-        data-placement={variant === 'orb' ? safePoint.tooltipPlacement : undefined}
-        data-halign={variant === 'orb' ? safePoint.horizontalAlign : undefined}
-        data-vzone={variant === 'orb' ? safePoint.verticalZone : undefined}
-        role="status"
-        aria-live="polite"
-      >
-        {showDual && assistantTrack && userTrack ? (
-          <>
-            <div className="hi0-spirit-live-caption__tracks">
-              <div
-                className="hi0-spirit-live-caption__track"
-                data-track="assistant"
-                data-final={assistantTrack.final ? 'true' : undefined}
-              >
-                <span
-                  className="hi0-spirit-live-caption__dot"
-                  data-track-dot="assistant"
-                  style={
-                    effectiveLiveVoiceActive &&
-                    !reducedMotion &&
-                    effectiveLiveVoiceStatus === 'speaking'
-                      ? { transform: `scale(${(1 + effectiveVoiceLevel * 0.4).toFixed(3)})` }
-                      : undefined
-                  }
-                  aria-hidden="true"
-                />
-                <span
-                  className="hi0-spirit-live-caption__badge"
-                  data-speaker={assistantTrack.speaker}
-                >
-                  {assistantTrack.speaker === 'milestone'
-                    ? t('managed.voice.workerBadge')
-                    : t('managed.voice.agentBadge')}
-                </span>
-                <span className="hi0-spirit-live-caption__text">{assistantTrack.text}</span>
-              </div>
-              <div
-                className="hi0-spirit-live-caption__track"
-                data-track="user"
-                data-final={userTrack.final ? 'true' : undefined}
-              >
-                <span
-                  className="hi0-spirit-live-caption__dot"
-                  data-track-dot="user"
-                  style={
-                    effectiveLiveVoiceActive && !reducedMotion
-                      ? { transform: `scale(${(1 + effectiveVoiceLevel * 0.4).toFixed(3)})` }
-                      : undefined
-                  }
-                  aria-hidden="true"
-                />
-                <span className="hi0-spirit-live-caption__badge" data-speaker="user">
-                  {t('managed.voice.youBadge')}
-                </span>
-                <span className="hi0-spirit-live-caption__text">{userTrack.text}</span>
-              </div>
-            </div>
-            {controlsNode}
-          </>
-        ) : (
-          <>
-            <span
-              className="hi0-spirit-live-caption__dot"
-              style={
-                effectiveLiveVoiceActive && !reducedMotion
-                  ? { transform: `scale(${(1 + effectiveVoiceLevel * 0.45).toFixed(3)})` }
-                  : undefined
-              }
-              aria-hidden="true"
-            />
-            <span
-              className="hi0-spirit-live-caption__badge"
-              data-speaker={isError ? 'error' : (activeSingleCaption?.speaker ?? 'assistant')}
-            >
-              {speakerLabel}
-            </span>
-            <span className="hi0-spirit-live-caption__text">{captionText}</span>
-            {controlsNode}
-          </>
-        )}
-      </div>
-    );
-  };
+  const microKeyboardSide: 'left' | 'right' =
+    safePoint.horizontalAlign === 'right' ? 'left' : 'right';
 
   return (
     <>
+      {/* Independent Frameless Skydive-Style Large Live Subtitles (voice-stylable size, color & placement) */}
+      <LiveSubtitleOverlay
+        active={effectiveLiveVoiceActive}
+        style={effectiveSubtitleStyle}
+        docTheme={docTheme}
+        userCaption={effectiveUserCaption}
+        assistantCaption={effectiveAssistantCaption}
+        fallbackCaption={effectiveLiveCaption}
+        topBannerVisible={topBannerVisible}
+        orbAnchor={safePoint.anchor}
+        usePortal={useSubtitlePortal}
+      />
+
       {magneticSnapTargets ? (
         <div className="hi0-spirit-snap-guides" aria-hidden="true">
           {magneticSnapTargets.map((target) => (
@@ -1590,6 +1359,7 @@ export function SpiritOrbDock({
           ))}
         </div>
       ) : null}
+
       <div
         ref={rootRef}
         className="hi0-spirit-dock"
@@ -1603,67 +1373,70 @@ export function SpiritOrbDock({
         data-live-voice={effectiveLiveVoiceActive ? 'true' : undefined}
         style={dockPositionStyle}
       >
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="image/*"
-        multiple
-        className="hi0-spirit-dock__file-input"
-        tabIndex={-1}
-        aria-hidden="true"
-        onChange={(ev) => {
-          if (ev.target.files && ev.target.files.length > 0) {
-            appendImageFiles(ev.target.files);
-            ev.target.value = '';
-          }
-        }}
-      />
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          className="hi0-spirit-dock__file-input"
+          tabIndex={-1}
+          aria-hidden="true"
+          onChange={(ev) => {
+            if (ev.target.files && ev.target.files.length > 0) {
+              appendImageFiles(ev.target.files);
+              ev.target.value = '';
+            }
+          }}
+        />
 
-      {/* Rolling live single-line transcript caption bar on resting Spirit Orb when Live Voice is active */}
-      {stage === 'orb' && showLiveCaptionStrip && !dragOffset
-        ? renderLiveCaptionStrip('orb')
-        : null}
+        {/* Blocking human-in-the-loop question card above resting Orb when `ask_user_question` fires */}
+        {stage === 'orb' && pendingQuestion ? (
+          <div
+            className="hi0-spirit-dock__orb-question"
+            data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
+            data-halign={safePoint.horizontalAlign}
+          >
+            <ManagedQuestionCard
+              request={pendingQuestion}
+              onAnswer={(reqId, answers) => onAnswerQuestion(reqId, answers, 'answered')}
+              onDecline={(reqId) => onAnswerQuestion(reqId, {}, 'declined')}
+            />
+          </div>
+        ) : null}
 
-      {/* Hover-only single-line matte status tooltip on resting Orb (zero always-on live-pill pileup) */}
-      {stage === 'orb' && orbHovered && !dragOffset && !showLiveCaptionStrip ? (
-        <div
-          className="hi0-spirit-dock__hover-tip"
-          data-placement={safePoint.tooltipPlacement}
-          data-halign={safePoint.horizontalAlign}
-          data-vzone={safePoint.verticalZone}
-          data-interactive={isRunning ? 'true' : undefined}
-          role="tooltip"
-          onPointerEnter={scheduleHoverOpen}
-          onPointerLeave={scheduleHoverClose}
-        >
-          <span
-            className="hi0-spirit-dock__hover-dot"
-            data-state={orbVisualState}
-            aria-hidden="true"
-          />
-          <span className="hi0-spirit-dock__hover-text">{hoverStatusSummary}</span>
-          {isRunning ? (
-            <button
-              type="button"
-              className="hi0-spirit-dock__hover-stop"
-              onClick={(ev) => {
-                ev.stopPropagation();
-                void onCancel();
-              }}
-              aria-label={t('managed.stage.stop')}
-              title={t('managed.stage.stop')}
-            >
-              <Square size={9.5} fill="currentColor" aria-hidden="true" />
-            </button>
-          ) : null}
-        </div>
-      ) : null}
+        {/* Hardware mic/key error toast ONLY when voice connection failed (zero clutter during normal voice/idle) */}
+        {stage === 'orb' && !effectiveLiveVoiceActive && visibleVoiceError && !dragOffset ? (
+          <div
+            className="hi0-spirit-dock__voice-alert"
+            data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
+            data-halign={safePoint.horizontalAlign}
+            role="alert"
+          >
+            <span className="hi0-spirit-dock__voice-alert-text">{visibleVoiceError}</span>
+            {liveVoice.errorCode === 'gemini_api_key_required' ? (
+              <button
+                type="button"
+                className="hi0-spirit-live-caption__cta"
+                onClick={onOpenAgentSettings}
+              >
+                {t('managed.voice.configureKey')}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="hi0-spirit-live-caption__mute"
+                aria-label={t('common.close')}
+                onClick={() => setDismissedVoiceError(visibleVoiceError)}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        ) : null}
 
-      {/* Inline non-interrupting Sidecar Q&A reply and/or Live Voice transcript strip above Capsule */}
-      {(showCapsuleSidecarCard && latestSidecar) || (stage === 'capsule' && showLiveCaptionStrip) ? (
-        <div className="hi0-spirit-dock__overhead">
-          {stage === 'capsule' && showLiveCaptionStrip ? renderLiveCaptionStrip('capsule') : null}
-          {showCapsuleSidecarCard && latestSidecar ? (
+        {/* Inline non-interrupting Sidecar Q&A reply above Capsule */}
+        {showCapsuleSidecarCard && latestSidecar ? (
+          <div className="hi0-spirit-dock__overhead">
             <div className="hi0-spirit-sidecar" data-status={latestSidecar.status}>
               <div className="hi0-spirit-sidecar__head">
                 <span className="hi0-spirit-sidecar__badge">{t('managed.duplex.sidecarBadge')}</span>
@@ -1692,504 +1465,111 @@ export function SpiritOrbDock({
                 )}
               </div>
             </div>
-          ) : null}
-        </div>
-      ) : null}
+          </div>
+        ) : null}
 
-      {/* Single continuous morphing shell: Orb <-> Quick Capsule <-> Side-Docked Panel */}
-      <motion.section
-        layout={!reducedMotion && !dragOffset && stage !== 'orb'}
-        className={`hi0-spirit-shell hi0-spirit-shell--${stage}`}
-        data-stage={stage}
-        data-tone={isLightOrb ? 'light' : 'dark'}
-        data-busy={isRunning}
-        aria-label="Hi0 Agent"
-        style={
-          stage === 'orb' && dragOffset
-            ? { transform: `translate3d(${dragOffset.x}px, ${dragOffset.y}px, 0)` }
-            : stage === 'capsule'
-              ? { backgroundColor: resolvedOrbStyle.bodyColor }
-              : undefined
-        }
-        initial={false}
-        animate={{
-          borderRadius: stage === 'orb' ? 999 : stage === 'capsule' ? 26 : 18,
-        }}
-        transition={reducedMotion ? { duration: 0.14 } : MORPH_SPRING}
-      >
-        <AnimatePresence mode="wait" initial={false}>
-          {stage === 'orb' ? (
-            <motion.button
-              key="spirit-orb"
-              type="button"
-              className="hi0-spirit-orb-btn"
-              aria-label={t('managed.orb.wakeAria')}
-              initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.88 }}
-              animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
-              exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.88 }}
-              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
-              onPointerEnter={scheduleHoverOpen}
-              onPointerLeave={scheduleHoverClose}
-              onFocus={scheduleHoverOpen}
-              onBlur={scheduleHoverClose}
-              onPointerDown={handleOrbPointerDown}
-              onPointerMove={handleOrbPointerMove}
-              onPointerUp={handleOrbPointerUp}
-              onPointerCancel={handleOrbPointerCancel}
-            >
-              <ZeroSpiritOrb
-                state={orbVisualState}
-                orbStyle={resolvedOrbStyle}
-                hovered={orbHovered}
-                voiceLevel={effectiveVoiceLevel}
-                liveVoiceActive={effectiveLiveVoiceActive}
-              />
-            </motion.button>
-          ) : stage === 'voice' ? (
-            <motion.div
-              key="spirit-voice"
-              className="hi0-spirit-voice-wrap"
-              initial={reducedMotion ? { opacity: 0 } : { opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.16 }}
-            >
-              <LiveVoiceOutputSurface
-                configured={configured}
-                orbVisualState={orbVisualState}
-                orbStyle={resolvedOrbStyle}
-                liveVoiceActive={effectiveLiveVoiceActive}
-                liveVoiceStatus={effectiveLiveVoiceStatus}
-                voiceLevel={effectiveVoiceLevel}
-                liveVoiceModel={effectiveLiveVoiceModel}
-                voiceError={visibleVoiceError}
-                voiceErrorCode={liveVoice.errorCode}
-                userCaption={effectiveUserCaption}
-                assistantCaption={effectiveAssistantCaption}
-                turnTranscript={effectiveTurnTranscript}
-                liveOutput={effectiveLiveOutput}
-                liveSources={effectiveLiveSources}
-                isRunning={isRunning}
-                sessionId={session?.id ?? null}
-                activeTurnKey={activeVoiceTurnKey}
-                activeTurnStartedAt={activeTurnStartedAt}
-                completedTurnOutput={completedVoiceTurnOutput}
-                activeTools={activeTools}
-                streaming={streaming}
-                latestSidecar={latestSidecar}
-                pendingQuestion={pendingQuestion}
-                lastError={lastError}
-                draft={draft}
-                runningMode={runningMode}
-                pendingImages={pendingImages}
-                onDraftChange={setDraft}
-                onRunningModeChange={setRunningMode}
-                onRemovePendingImage={(idx) =>
-                  setPendingImages((prev) => prev.filter((_, i) => i !== idx))
-                }
-                onAttachImageClick={() => fileInputRef.current?.click()}
-                onPasteImage={handlePaste}
-                onSubmitText={handleSubmit}
-                onComposerFocusChange={setComposerFocused}
-                onToggleVoice={handleToggleVoice}
-                onToggleVoiceModel={handleToggleVoiceModel}
-                onSwitchToTextCapsule={handleSwitchToTextCapsule}
-                onClearLiveOutput={handleClearLiveOutput}
-                onDismissCompletedTurnOutput={(msgId) => setDismissedVoiceTurnMsgId(msgId)}
-                onDismissVoiceError={() => setDismissedVoiceError(visibleVoiceError)}
-                onCancelTask={() => void onCancel()}
-                onAnswerQuestion={onAnswerQuestion}
-                onOpenFullSession={onOpenFullActivitySession}
-                onOpenAgentSettings={onOpenAgentSettings}
-                onCollapseToOrb={() => setStage('orb')}
-              />
-            </motion.div>
-          ) : stage === 'capsule' ? (
-            <motion.form
-              key="spirit-capsule"
-              className="hi0-spirit-capsule"
-              onSubmit={handleSubmit}
-              initial={reducedMotion ? { opacity: 0 } : { opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.16 }}
-            >
-              <button
-                type="button"
-                className="hi0-spirit-capsule__orb"
-                onClick={() => setStage('orb')}
-                aria-label={t('managed.orb.collapseAria')}
-                title={t('managed.orb.collapseAria')}
+        {/* Pure Sculptural Spirit Orb <-> Minimal Text Capsule (`⌘K`) <-> Side-Docked Session Panel */}
+        <motion.section
+          layout={!reducedMotion && !dragOffset && stage !== 'orb'}
+          className={`hi0-spirit-shell hi0-spirit-shell--${stage}`}
+          data-stage={stage}
+          data-tone={isLightOrb ? 'light' : 'dark'}
+          data-busy={isRunning}
+          aria-label="Hi0 Agent"
+          style={
+            stage === 'orb' && dragOffset
+              ? { transform: `translate3d(${dragOffset.x}px, ${dragOffset.y}px, 0)` }
+              : stage === 'capsule'
+                ? { backgroundColor: resolvedOrbStyle.bodyColor }
+                : undefined
+          }
+          initial={false}
+          animate={{
+            borderRadius: stage === 'orb' ? 999 : stage === 'capsule' ? 26 : 18,
+          }}
+          transition={reducedMotion ? { duration: 0.14 } : MORPH_SPRING}
+        >
+          <AnimatePresence mode="wait" initial={false}>
+            {stage === 'orb' ? (
+              <motion.div
+                key="spirit-orb-cluster"
+                className="hi0-spirit-orb-cluster"
+                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.88 }}
+                animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
+                exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.88 }}
+                transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+                onPointerEnter={scheduleHoverOpen}
+                onPointerLeave={scheduleHoverClose}
               >
-                <AgentAvatar orbStyle={resolvedOrbStyle} />
-              </button>
-
-              {pendingImages.length > 0 ? (
-                <div className="hi0-spirit-capsule__imgs">
-                  {pendingImages.map((img, idx) => (
-                    <span key={`${img.name}-${idx}`} className="hi0-spirit-capsule__img-chip">
-                      <img src={img.previewUrl} alt="" />
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setPendingImages((prev) => prev.filter((_, i) => i !== idx))
-                        }
-                        aria-label={t('common.close')}
-                      >
-                        <X size={10} />
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              ) : null}
-
-              {configured ? (
-                <input
-                  ref={capsuleInputRef}
-                  type="text"
-                  className="hi0-spirit-capsule__input"
-                  value={draft}
-                  onFocus={() => setComposerFocused(true)}
-                  onBlur={() => setComposerFocused(false)}
-                  onChange={(ev) => setDraft(ev.target.value)}
-                  onPaste={handlePaste}
-                  placeholder={
-                    isRunning
-                      ? runningMode === 'ask'
-                        ? t('managed.duplex.askPlaceholder')
-                        : t('managed.duplex.steerPlaceholder')
-                      : t('managed.orb.askPlaceholder')
-                  }
-                  aria-label={t('managed.orb.askPlaceholder')}
-                />
-              ) : (
                 <button
                   type="button"
-                  className="hi0-spirit-capsule__unconfigured"
-                  onClick={onOpenAgentSettings}
-                >
-                  <Settings size={14} aria-hidden="true" />
-                  <span>{t('managed.stage.connectModelHint')}</span>
-                </button>
-              )}
-
-              <div className="hi0-spirit-capsule__actions">
-                {configured && isRunning ? (
-                  <div
-                    className="hi0-spirit-duplex-switch"
-                    role="group"
-                    aria-label={t('managed.duplex.modeAria')}
-                  >
-                    <button
-                      type="button"
-                      className="hi0-spirit-duplex-switch__btn"
-                      data-mode-option="ask"
-                      data-active={runningMode === 'ask'}
-                      aria-pressed={runningMode === 'ask'}
-                      title={t('managed.duplex.askHint')}
-                      onClick={() => setRunningMode('ask')}
-                    >
-                      {t('managed.duplex.ask')}
-                    </button>
-                    <button
-                      type="button"
-                      className="hi0-spirit-duplex-switch__btn"
-                      data-mode-option="steer"
-                      data-active={runningMode === 'steer'}
-                      aria-pressed={runningMode === 'steer'}
-                      title={t('managed.duplex.steerHint')}
-                      onClick={() => setRunningMode('steer')}
-                    >
-                      {t('managed.duplex.steer')}
-                    </button>
-                  </div>
-                ) : null}
-
-                {configured ? (
-                  <button
-                    type="button"
-                    className="hi0-spirit-capsule__icon-btn"
-                    onClick={() => fileInputRef.current?.click()}
-                    aria-label={t('managed.orb.attachImage')}
-                    title={t('managed.orb.attachImage')}
-                  >
-                    <ImagePlus size={15} aria-hidden="true" />
-                  </button>
-                ) : null}
-
-                <button
-                  type="button"
-                  className="hi0-spirit-capsule__icon-btn hi0-spirit-voice-btn"
-                  data-active={effectiveLiveVoiceActive}
+                  className="hi0-spirit-orb-btn"
                   aria-pressed={effectiveLiveVoiceActive}
-                  onClick={handleToggleVoice}
                   aria-label={
                     effectiveLiveVoiceActive
-                      ? t('managed.voice.stopAria')
-                      : t('managed.voice.startAria')
+                      ? t('managed.orb.voiceToggleOffAria')
+                      : t('managed.orb.wakeAria')
                   }
-                  title={
-                    effectiveLiveVoiceActive
-                      ? t('managed.voice.stopAria')
-                      : t('managed.voice.startAria')
-                  }
+                  onFocus={scheduleHoverOpen}
+                  onBlur={scheduleHoverClose}
+                  onPointerDown={handleOrbPointerDown}
+                  onPointerMove={handleOrbPointerMove}
+                  onPointerUp={handleOrbPointerUp}
+                  onPointerCancel={handleOrbPointerCancel}
+                  onClick={handleOrbClick}
                 >
-                  {effectiveLiveVoiceActive ? (
-                    <MicOff size={15} aria-hidden="true" />
-                  ) : (
-                    <Mic size={15} aria-hidden="true" />
-                  )}
+                  <ZeroSpiritOrb
+                    state={orbVisualState}
+                    orbStyle={resolvedOrbStyle}
+                    hovered={orbHovered}
+                    voiceLevel={effectiveVoiceLevel}
+                    liveVoiceActive={effectiveLiveVoiceActive}
+                  />
                 </button>
 
-                {configured && isRunning ? (
+                {/* Q2 = Option A: Restrained hover-only micro-keyboard entry (`⌘K`) */}
+                {!dragOffset ? (
                   <button
                     type="button"
-                    className="hi0-spirit-capsule__stop-btn"
-                    onClick={() => void onCancel()}
-                    aria-label={t('managed.stage.stop')}
-                    title={t('managed.stage.stop')}
+                    className="hi0-spirit-orb-kbd-trigger"
+                    data-side={microKeyboardSide}
+                    data-visible={String(orbHovered)}
+                    aria-label={t('managed.orb.typeTriggerAria')}
+                    title={t('managed.orb.typeTriggerAria')}
+                    onFocus={scheduleHoverOpen}
+                    onBlur={scheduleHoverClose}
+                    onPointerDown={(ev) => ev.stopPropagation()}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      setStage('capsule');
+                    }}
                   >
-                    <Square size={10.5} fill="currentColor" aria-hidden="true" />
+                    <Keyboard size={13} strokeWidth={1.9} aria-hidden="true" />
                   </button>
                 ) : null}
-
-                {draft.trim().length > 0 || pendingImages.length > 0 ? (
-                  <button
-                    type="submit"
-                    className="hi0-spirit-capsule__send-btn"
-                    data-send-mode={isRunning ? runningMode : 'prompt'}
-                    aria-label={
-                      isRunning
-                        ? runningMode === 'ask'
-                          ? t('managed.duplex.ask')
-                          : t('managed.duplex.steer')
-                        : t('managed.stage.run')
-                    }
-                  >
-                    <ArrowUp size={15} strokeWidth={2.2} aria-hidden="true" />
-                  </button>
-                ) : messages.length > 0 || isRunning ? (
-                  <button
-                    type="button"
-                    className="hi0-spirit-capsule__icon-btn"
-                    onClick={() => setStage('panel')}
-                    aria-label={t('managed.orb.openPanel')}
-                    title={t('managed.orb.openPanel')}
-                  >
-                    {safePoint.verticalZone === 'top' ? (
-                      <ChevronDown size={16} aria-hidden="true" />
-                    ) : (
-                      <ChevronUp size={16} aria-hidden="true" />
-                    )}
-                  </button>
-                ) : null}
-              </div>
-            </motion.form>
-          ) : (
-            <motion.div
-              key="spirit-panel"
-              className="hi0-spirit-panel"
-              initial={reducedMotion ? { opacity: 0 } : { opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.18 }}
-            >
-              <header className="hi0-spirit-panel__header">
-                <div className="hi0-spirit-panel__identity">
-                  <span className="hi0-spirit-panel__avatar">
-                    <AgentAvatar orbStyle={resolvedOrbStyle} />
-                  </span>
-                  <div className="hi0-spirit-panel__titles">
-                    <strong className="hi0-spirit-panel__name">Hi0</strong>
-                    <span className="hi0-spirit-panel__status" data-busy={isRunning}>
-                      <span className="hi0-spirit-panel__dot" aria-hidden="true" />
-                      <span>
-                        {isRunning
-                          ? runningTool?.toolName ||
-                            heartbeat?.activeToolName ||
-                            t('managed.stage.thinking')
-                          : t('managed.orb.ready')}
-                      </span>
-                    </span>
-                  </div>
-                </div>
-
-                <div className="hi0-spirit-panel__tools">
-                  <button
-                    type="button"
-                    className="hi0-spirit-panel__tool-btn hi0-spirit-voice-btn"
-                    data-active={effectiveLiveVoiceActive}
-                    aria-pressed={effectiveLiveVoiceActive}
-                    onClick={handleToggleVoice}
-                    aria-label={
-                      effectiveLiveVoiceActive
-                        ? t('managed.voice.stopAria')
-                        : t('managed.voice.startAria')
-                    }
-                    title={
-                      effectiveLiveVoiceActive
-                        ? t('managed.voice.stopAria')
-                        : t('managed.voice.startAria')
-                    }
-                  >
-                    {effectiveLiveVoiceActive ? (
-                      <MicOff size={14} aria-hidden="true" />
-                    ) : (
-                      <Mic size={14} aria-hidden="true" />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    className="hi0-spirit-panel__tool-btn"
-                    onClick={() => void onCreateNewSession()}
-                    aria-label={t('managed.orb.newSession')}
-                    title={t('managed.orb.newSession')}
-                  >
-                    <Plus size={15} aria-hidden="true" />
-                  </button>
-                  {session ? (
-                    <button
-                      type="button"
-                      className="hi0-spirit-panel__tool-btn"
-                      onClick={() => onOpenFullActivitySession(session.id)}
-                      aria-label={t('managed.stage.fullSession')}
-                      title={t('managed.stage.fullSession')}
-                    >
-                      <ExternalLink size={14} aria-hidden="true" />
-                    </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    className="hi0-spirit-panel__tool-btn"
-                    onClick={() => setStage('orb')}
-                    aria-label={t('managed.orb.collapseAria')}
-                    title={t('managed.orb.collapseAria')}
-                  >
-                    <Minus size={16} aria-hidden="true" />
-                  </button>
-                </div>
-              </header>
-
-              <div ref={bodyScrollRef} className="hi0-spirit-panel__body">
-                {messages.length === 0 && !isRunning && panelSidecarEntries.length === 0 ? (
-                  <div className="hi0-spirit-panel__empty">
-                    <p>{t('managed.orb.emptyHint')}</p>
-                  </div>
-                ) : null}
-
-                {messages.map((msg) => (
-                  <article
-                    key={msg.id}
-                    className={`hi0-spirit-msg hi0-spirit-msg--${msg.role}`}
-                  >
-                    {msg.role === 'user' ? (
-                      <div className="hi0-spirit-msg__user-bubble">{msg.text}</div>
-                    ) : (
-                      <div className="hi0-spirit-msg__assistant">
-                        {msg.toolTraces && msg.toolTraces.length > 0 ? (
-                          <div className="hi0-spirit-msg__traces">
-                            {msg.toolTraces.map((tr) => (
-                              <span
-                                key={tr.callId}
-                                className="hi0-spirit-trace-chip"
-                                data-status={tr.status}
-                              >
-                                {tr.toolName === 'shell' ? (
-                                  <Terminal size={11} aria-hidden="true" />
-                                ) : (
-                                  <Wrench size={11} aria-hidden="true" />
-                                )}
-                                <span>{tr.toolName}</span>
-                              </span>
-                            ))}
-                          </div>
-                        ) : null}
-                        {msg.text ? <ManagedMarkdown text={msg.text} /> : null}
-                      </div>
-                    )}
-                  </article>
-                ))}
-
-                {isRunning && streaming ? (
-                  <article className="hi0-spirit-msg hi0-spirit-msg--assistant">
-                    <div className="hi0-spirit-msg__assistant">
-                      {activeTools.length > 0 ? (
-                        <div className="hi0-spirit-msg__traces">
-                          {activeTools.map((tr) => (
-                            <span
-                              key={tr.callId}
-                              className="hi0-spirit-trace-chip"
-                              data-status={tr.status}
-                            >
-                              {tr.toolName === 'shell' ? (
-                                <Terminal size={11} aria-hidden="true" />
-                              ) : (
-                                <Wrench size={11} aria-hidden="true" />
-                              )}
-                              <span>{tr.toolName}</span>
-                            </span>
-                          ))}
-                        </div>
-                      ) : null}
-                      {streaming.thought && !streaming.text ? (
-                        <div className="hi0-spirit-msg__thought">
-                          {streaming.thought.slice(-220)}
-                        </div>
-                      ) : null}
-                      {streaming.text ? <ManagedMarkdown text={streaming.text} /> : null}
-                    </div>
-                  </article>
-                ) : null}
-
-                {panelSidecarEntries.map((sc) => (
-                  <article
-                    key={sc.queryId}
-                    className="hi0-spirit-sidecar hi0-spirit-sidecar--inline"
-                    data-status={sc.status}
-                  >
-                    <div className="hi0-spirit-sidecar__head">
-                      <span className="hi0-spirit-sidecar__badge">
-                        {t('managed.duplex.sidecarBadge')}
-                      </span>
-                      <span className="hi0-spirit-sidecar__q">{sc.question}</span>
-                    </div>
-                    <div className="hi0-spirit-sidecar__body">
-                      {sc.status === 'failed' ? (
-                        <span className="hi0-spirit-sidecar__err">
-                          {sc.error || t('managed.status.error')}
-                        </span>
-                      ) : sc.answer ? (
-                        <ManagedMarkdown text={sc.answer} />
-                      ) : (
-                        <span className="hi0-spirit-sidecar__pending">
-                          {t('managed.stage.thinking')}
-                        </span>
-                      )}
-                    </div>
-                  </article>
-                ))}
-
-                {lastError && !isRunning ? (
-                  <div className="hi0-spirit-panel__error" role="alert">
-                    {lastError}
-                  </div>
-                ) : null}
-              </div>
-
-              <footer className="hi0-spirit-panel__footer">
-                {pendingQuestion ? (
-                  <div className="hi0-spirit-panel__question">
-                    <ManagedQuestionCard
-                      request={pendingQuestion}
-                      inline
-                      onAnswer={(reqId, answers) => onAnswerQuestion(reqId, answers, 'answered')}
-                      onDecline={(reqId) => onAnswerQuestion(reqId, {}, 'declined')}
-                    />
-                  </div>
-                ) : null}
+              </motion.div>
+            ) : stage === 'capsule' ? (
+              <motion.form
+                key="spirit-capsule"
+                className="hi0-spirit-capsule"
+                onSubmit={handleSubmit}
+                initial={reducedMotion ? { opacity: 0 } : { opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.16 }}
+              >
+                <button
+                  type="button"
+                  className="hi0-spirit-capsule__orb"
+                  onClick={() => setStage('orb')}
+                  aria-label={t('managed.orb.collapseAria')}
+                  title={t('managed.orb.collapseAria')}
+                >
+                  <AgentAvatar orbStyle={resolvedOrbStyle} />
+                </button>
 
                 {pendingImages.length > 0 ? (
-                  <div className="hi0-spirit-panel__imgs">
+                  <div className="hi0-spirit-capsule__imgs">
                     {pendingImages.map((img, idx) => (
                       <span key={`${img.name}-${idx}`} className="hi0-spirit-capsule__img-chip">
                         <img src={img.previewUrl} alt="" />
@@ -2207,10 +1587,46 @@ export function SpiritOrbDock({
                   </div>
                 ) : null}
 
-                {configured && isRunning ? (
-                  <div className="hi0-spirit-panel__duplex-bar">
+                {configured ? (
+                  <input
+                    ref={capsuleInputRef}
+                    type="text"
+                    className="hi0-spirit-capsule__input"
+                    value={draft}
+                    onFocus={() => setComposerFocused(true)}
+                    onBlur={() => setComposerFocused(false)}
+                    onChange={(ev) => setDraft(ev.target.value)}
+                    onCompositionEnd={handleCompositionEnd}
+                    onKeyDown={(ev) => {
+                      if (ev.key === 'Enter' && isImeConfirmKeyDown(ev)) {
+                        ev.preventDefault();
+                      }
+                    }}
+                    onPaste={handlePaste}
+                    placeholder={
+                      isRunning
+                        ? runningMode === 'ask'
+                          ? t('managed.duplex.askPlaceholder')
+                          : t('managed.duplex.steerPlaceholder')
+                        : t('managed.orb.askPlaceholder')
+                    }
+                    aria-label={t('managed.orb.askPlaceholder')}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className="hi0-spirit-capsule__unconfigured"
+                    onClick={onOpenAgentSettings}
+                  >
+                    <Settings size={14} aria-hidden="true" />
+                    <span>{t('managed.stage.connectModelHint')}</span>
+                  </button>
+                )}
+
+                <div className="hi0-spirit-capsule__actions">
+                  {configured && isRunning ? (
                     <div
-                      className="hi0-spirit-duplex-switch hi0-spirit-duplex-switch--panel"
+                      className="hi0-spirit-duplex-switch"
                       role="group"
                       aria-label={t('managed.duplex.modeAria')}
                     >
@@ -2220,6 +1636,7 @@ export function SpiritOrbDock({
                         data-mode-option="ask"
                         data-active={runningMode === 'ask'}
                         aria-pressed={runningMode === 'ask'}
+                        title={t('managed.duplex.askHint')}
                         onClick={() => setRunningMode('ask')}
                       >
                         {t('managed.duplex.ask')}
@@ -2230,59 +1647,103 @@ export function SpiritOrbDock({
                         data-mode-option="steer"
                         data-active={runningMode === 'steer'}
                         aria-pressed={runningMode === 'steer'}
+                        title={t('managed.duplex.steerHint')}
                         onClick={() => setRunningMode('steer')}
                       >
                         {t('managed.duplex.steer')}
                       </button>
                     </div>
-                    <span className="hi0-spirit-panel__duplex-hint">
-                      {runningMode === 'ask'
-                        ? t('managed.duplex.askHint')
-                        : t('managed.duplex.steerHint')}
-                    </span>
-                  </div>
-                ) : null}
+                  ) : null}
 
-                {showLiveCaptionStrip ? renderLiveCaptionStrip('panel') : null}
-
-                <form className="hi0-spirit-panel__composer" onSubmit={handleSubmit}>
-                  <textarea
-                    ref={panelInputRef}
-                    rows={1}
-                    className="hi0-spirit-panel__textarea"
-                    value={draft}
-                    onFocus={() => setComposerFocused(true)}
-                    onBlur={() => setComposerFocused(false)}
-                    onChange={(ev) => setDraft(ev.target.value)}
-                    onPaste={handlePaste}
-                    onKeyDown={(ev) => {
-                      if (ev.key === 'Enter' && !ev.shiftKey && !ev.nativeEvent.isComposing) {
-                        ev.preventDefault();
-                        handleSubmit();
-                      }
-                    }}
-                    placeholder={
-                      isRunning
-                        ? runningMode === 'ask'
-                          ? t('managed.duplex.askPlaceholder')
-                          : t('managed.duplex.steerPlaceholder')
-                        : t('managed.orb.askPlaceholder')
-                    }
-                    aria-label={t('managed.orb.askPlaceholder')}
-                  />
-                  <div className="hi0-spirit-panel__composer-btns">
+                  {configured ? (
                     <button
                       type="button"
-                      className="hi0-spirit-panel__attach-btn"
+                      className="hi0-spirit-capsule__icon-btn"
                       onClick={() => fileInputRef.current?.click()}
                       aria-label={t('managed.orb.attachImage')}
                       title={t('managed.orb.attachImage')}
                     >
                       <ImagePlus size={15} aria-hidden="true" />
                     </button>
+                  ) : null}
+
+                  {configured && isRunning ? (
                     <button
                       type="button"
-                      className="hi0-spirit-panel__attach-btn hi0-spirit-voice-btn"
+                      className="hi0-spirit-capsule__stop-btn"
+                      onClick={() => void onCancel()}
+                      aria-label={t('managed.stage.stop')}
+                      title={t('managed.stage.stop')}
+                    >
+                      <Square size={10.5} fill="currentColor" aria-hidden="true" />
+                    </button>
+                  ) : null}
+
+                  {draft.trim().length > 0 || pendingImages.length > 0 ? (
+                    <button
+                      type="submit"
+                      className="hi0-spirit-capsule__send-btn"
+                      data-send-mode={isRunning ? runningMode : 'prompt'}
+                      aria-label={
+                        isRunning
+                          ? runningMode === 'ask'
+                            ? t('managed.duplex.ask')
+                            : t('managed.duplex.steer')
+                          : t('managed.stage.run')
+                      }
+                    >
+                      <ArrowUp size={15} strokeWidth={2.2} aria-hidden="true" />
+                    </button>
+                  ) : messages.length > 0 || isRunning ? (
+                    <button
+                      type="button"
+                      className="hi0-spirit-capsule__icon-btn"
+                      onClick={() => setStage('panel')}
+                      aria-label={t('managed.orb.openPanel')}
+                      title={t('managed.orb.openPanel')}
+                    >
+                      {safePoint.verticalZone === 'top' ? (
+                        <ChevronDown size={16} aria-hidden="true" />
+                      ) : (
+                        <ChevronUp size={16} aria-hidden="true" />
+                      )}
+                    </button>
+                  ) : null}
+                </div>
+              </motion.form>
+            ) : (
+              <motion.div
+                key="spirit-panel"
+                className="hi0-spirit-panel"
+                initial={reducedMotion ? { opacity: 0 } : { opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.18 }}
+              >
+                <header className="hi0-spirit-panel__header">
+                  <div className="hi0-spirit-panel__identity">
+                    <span className="hi0-spirit-panel__avatar">
+                      <AgentAvatar orbStyle={resolvedOrbStyle} />
+                    </span>
+                    <div className="hi0-spirit-panel__titles">
+                      <strong className="hi0-spirit-panel__name">Hi0</strong>
+                      <span className="hi0-spirit-panel__status" data-busy={isRunning}>
+                        <span className="hi0-spirit-panel__dot" aria-hidden="true" />
+                        <span>
+                          {isRunning
+                            ? runningTool?.toolName ||
+                              heartbeat?.activeToolName ||
+                              t('managed.stage.thinking')
+                            : t('managed.orb.ready')}
+                        </span>
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="hi0-spirit-panel__tools">
+                    <button
+                      type="button"
+                      className="hi0-spirit-panel__tool-btn hi0-spirit-voice-btn"
                       data-active={effectiveLiveVoiceActive}
                       aria-pressed={effectiveLiveVoiceActive}
                       onClick={handleToggleVoice}
@@ -2298,44 +1759,288 @@ export function SpiritOrbDock({
                       }
                     >
                       {effectiveLiveVoiceActive ? (
-                        <MicOff size={15} aria-hidden="true" />
+                        <MicOff size={14} aria-hidden="true" />
                       ) : (
-                        <Mic size={15} aria-hidden="true" />
+                        <Mic size={14} aria-hidden="true" />
                       )}
                     </button>
-                    {isRunning ? (
+                    <button
+                      type="button"
+                      className="hi0-spirit-panel__tool-btn"
+                      onClick={() => void onCreateNewSession()}
+                      aria-label={t('managed.orb.newSession')}
+                      title={t('managed.orb.newSession')}
+                    >
+                      <Plus size={15} aria-hidden="true" />
+                    </button>
+                    {session ? (
                       <button
                         type="button"
-                        className="hi0-spirit-panel__stop-btn"
-                        onClick={() => void onCancel()}
-                        aria-label={t('managed.stage.stop')}
-                        title={t('managed.stage.stop')}
+                        className="hi0-spirit-panel__tool-btn"
+                        onClick={() => onOpenFullActivitySession(session.id)}
+                        aria-label={t('managed.stage.fullSession')}
+                        title={t('managed.stage.fullSession')}
                       >
-                        <Square size={11} fill="currentColor" aria-hidden="true" />
+                        <ExternalLink size={14} aria-hidden="true" />
                       </button>
                     ) : null}
                     <button
-                      type="submit"
-                      className="hi0-spirit-panel__send-btn"
-                      data-send-mode={isRunning ? runningMode : 'prompt'}
-                      disabled={!draft.trim() && pendingImages.length === 0 && configured}
-                      aria-label={
-                        isRunning
-                          ? runningMode === 'ask'
-                            ? t('managed.duplex.ask')
-                            : t('managed.duplex.steer')
-                          : t('managed.stage.run')
-                      }
+                      type="button"
+                      className="hi0-spirit-panel__tool-btn"
+                      onClick={() => setStage('orb')}
+                      aria-label={t('managed.orb.collapseAria')}
+                      title={t('managed.orb.collapseAria')}
                     >
-                      <ArrowUp size={15} strokeWidth={2.2} aria-hidden="true" />
+                      <Minus size={16} aria-hidden="true" />
                     </button>
                   </div>
-                </form>
-              </footer>
-            </motion.div>
-          )}
-        </AnimatePresence>
-      </motion.section>
+                </header>
+
+                <div ref={bodyScrollRef} className="hi0-spirit-panel__body">
+                  {messages.length === 0 && !isRunning && panelSidecarEntries.length === 0 ? (
+                    <div className="hi0-spirit-panel__empty">
+                      <p>{t('managed.orb.emptyHint')}</p>
+                    </div>
+                  ) : null}
+
+                  {messages.map((msg) => (
+                    <article
+                      key={msg.id}
+                      className={`hi0-spirit-msg hi0-spirit-msg--${msg.role}`}
+                    >
+                      {msg.role === 'user' ? (
+                        <div className="hi0-spirit-msg__user-bubble">{msg.text}</div>
+                      ) : (
+                        <div className="hi0-spirit-msg__assistant">
+                          {msg.toolTraces && msg.toolTraces.length > 0 ? (
+                            <div className="hi0-spirit-msg__traces">
+                              {msg.toolTraces.map((tr) => (
+                                <span
+                                  key={tr.callId}
+                                  className="hi0-spirit-trace-chip"
+                                  data-status={tr.status}
+                                >
+                                  {tr.toolName === 'shell' ? (
+                                    <Terminal size={11} aria-hidden="true" />
+                                  ) : (
+                                    <Wrench size={11} aria-hidden="true" />
+                                  )}
+                                  <span>{tr.toolName}</span>
+                                </span>
+                              ))}
+                            </div>
+                          ) : null}
+                          {msg.text ? <ManagedMarkdown text={msg.text} /> : null}
+                        </div>
+                      )}
+                    </article>
+                  ))}
+
+                  {isRunning && streaming ? (
+                    <article className="hi0-spirit-msg hi0-spirit-msg--assistant">
+                      <div className="hi0-spirit-msg__assistant">
+                        {activeTools.length > 0 ? (
+                          <div className="hi0-spirit-msg__traces">
+                            {activeTools.map((tr) => (
+                              <span
+                                key={tr.callId}
+                                className="hi0-spirit-trace-chip"
+                                data-status={tr.status}
+                              >
+                                {tr.toolName === 'shell' ? (
+                                  <Terminal size={11} aria-hidden="true" />
+                                ) : (
+                                  <Wrench size={11} aria-hidden="true" />
+                                )}
+                                <span>{tr.toolName}</span>
+                              </span>
+                            ))}
+                          </div>
+                        ) : null}
+                        {streaming.thought && !streaming.text ? (
+                          <div className="hi0-spirit-msg__thought">
+                            {streaming.thought.slice(-220)}
+                          </div>
+                        ) : null}
+                        {streaming.text ? <ManagedMarkdown text={streaming.text} /> : null}
+                      </div>
+                    </article>
+                  ) : null}
+
+                  {panelSidecarEntries.map((sc) => (
+                    <article
+                      key={sc.queryId}
+                      className="hi0-spirit-sidecar hi0-spirit-sidecar--inline"
+                      data-status={sc.status}
+                    >
+                      <div className="hi0-spirit-sidecar__head">
+                        <span className="hi0-spirit-sidecar__badge">
+                          {t('managed.duplex.sidecarBadge')}
+                        </span>
+                        <span className="hi0-spirit-sidecar__q">{sc.question}</span>
+                      </div>
+                      <div className="hi0-spirit-sidecar__body">
+                        {sc.status === 'failed' ? (
+                          <span className="hi0-spirit-sidecar__err">
+                            {sc.error || t('managed.status.error')}
+                          </span>
+                        ) : sc.answer ? (
+                          <ManagedMarkdown text={sc.answer} />
+                        ) : (
+                          <span className="hi0-spirit-sidecar__pending">
+                            {t('managed.stage.thinking')}
+                          </span>
+                        )}
+                      </div>
+                    </article>
+                  ))}
+
+                  {lastError && !isRunning ? (
+                    <div className="hi0-spirit-panel__error" role="alert">
+                      {lastError}
+                    </div>
+                  ) : null}
+                </div>
+
+                <footer className="hi0-spirit-panel__footer">
+                  {pendingQuestion ? (
+                    <div className="hi0-spirit-panel__question">
+                      <ManagedQuestionCard
+                        request={pendingQuestion}
+                        inline
+                        onAnswer={(reqId, answers) => onAnswerQuestion(reqId, answers, 'answered')}
+                        onDecline={(reqId) => onAnswerQuestion(reqId, {}, 'declined')}
+                      />
+                    </div>
+                  ) : null}
+
+                  {pendingImages.length > 0 ? (
+                    <div className="hi0-spirit-panel__imgs">
+                      {pendingImages.map((img, idx) => (
+                        <span key={`${img.name}-${idx}`} className="hi0-spirit-capsule__img-chip">
+                          <img src={img.previewUrl} alt="" />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPendingImages((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            aria-label={t('common.close')}
+                          >
+                            <X size={10} />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+
+                  {configured && isRunning ? (
+                    <div className="hi0-spirit-panel__duplex-bar">
+                      <div
+                        className="hi0-spirit-duplex-switch hi0-spirit-duplex-switch--panel"
+                        role="group"
+                        aria-label={t('managed.duplex.modeAria')}
+                      >
+                        <button
+                          type="button"
+                          className="hi0-spirit-duplex-switch__btn"
+                          data-mode-option="ask"
+                          data-active={runningMode === 'ask'}
+                          aria-pressed={runningMode === 'ask'}
+                          onClick={() => setRunningMode('ask')}
+                        >
+                          {t('managed.duplex.ask')}
+                        </button>
+                        <button
+                          type="button"
+                          className="hi0-spirit-duplex-switch__btn"
+                          data-mode-option="steer"
+                          data-active={runningMode === 'steer'}
+                          aria-pressed={runningMode === 'steer'}
+                          onClick={() => setRunningMode('steer')}
+                        >
+                          {t('managed.duplex.steer')}
+                        </button>
+                      </div>
+                      <span className="hi0-spirit-panel__duplex-hint">
+                        {runningMode === 'ask'
+                          ? t('managed.duplex.askHint')
+                          : t('managed.duplex.steerHint')}
+                      </span>
+                    </div>
+                  ) : null}
+
+                  <form className="hi0-spirit-panel__composer" onSubmit={handleSubmit}>
+                    <textarea
+                      ref={panelInputRef}
+                      rows={1}
+                      className="hi0-spirit-panel__textarea"
+                      value={draft}
+                      onFocus={() => setComposerFocused(true)}
+                      onBlur={() => setComposerFocused(false)}
+                      onChange={(ev) => setDraft(ev.target.value)}
+                      onCompositionEnd={handleCompositionEnd}
+                      onPaste={handlePaste}
+                      onKeyDown={(ev) => {
+                        if (ev.key === 'Enter' && !ev.shiftKey) {
+                          ev.preventDefault();
+                          if (isImeConfirmKeyDown(ev)) {
+                            return;
+                          }
+                          handleSubmit();
+                        }
+                      }}
+                      placeholder={
+                        isRunning
+                          ? runningMode === 'ask'
+                            ? t('managed.duplex.askPlaceholder')
+                            : t('managed.duplex.steerPlaceholder')
+                          : t('managed.orb.askPlaceholder')
+                      }
+                      aria-label={t('managed.orb.askPlaceholder')}
+                    />
+                    <div className="hi0-spirit-panel__composer-btns">
+                      <button
+                        type="button"
+                        className="hi0-spirit-panel__attach-btn"
+                        onClick={() => fileInputRef.current?.click()}
+                        aria-label={t('managed.orb.attachImage')}
+                        title={t('managed.orb.attachImage')}
+                      >
+                        <ImagePlus size={15} aria-hidden="true" />
+                      </button>
+                      {isRunning ? (
+                        <button
+                          type="button"
+                          className="hi0-spirit-panel__stop-btn"
+                          onClick={() => void onCancel()}
+                          aria-label={t('managed.stage.stop')}
+                          title={t('managed.stage.stop')}
+                        >
+                          <Square size={11} fill="currentColor" aria-hidden="true" />
+                        </button>
+                      ) : null}
+                      <button
+                        type="submit"
+                        className="hi0-spirit-panel__send-btn"
+                        data-send-mode={isRunning ? runningMode : 'prompt'}
+                        disabled={!draft.trim() && pendingImages.length === 0 && configured}
+                        aria-label={
+                          isRunning
+                            ? runningMode === 'ask'
+                              ? t('managed.duplex.ask')
+                              : t('managed.duplex.steer')
+                            : t('managed.stage.run')
+                        }
+                      >
+                        <ArrowUp size={15} strokeWidth={2.2} aria-hidden="true" />
+                      </button>
+                    </div>
+                  </form>
+                </footer>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </motion.section>
       </div>
     </>
   );

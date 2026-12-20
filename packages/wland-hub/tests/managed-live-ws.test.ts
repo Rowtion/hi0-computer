@@ -1794,4 +1794,607 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
 
     clientWs.close();
   });
+
+  it('handles configure_subtitles fast-reflex styling and non-blocking Dual-Engine synthesize_intelligent_ui streaming grounded hi0-ui specs over /api/managed/live', async () => {
+    const baseDir = makeTempDir('hub-dual-iui');
+    const workspaceDir = makeTempDir('ws-dual-iui');
+
+    let upstreamClient: WebSocket | null = null;
+    const upstreamWsMessages: Record<string, unknown>[] = [];
+    const capturedSidecarBodies: string[] = [];
+
+    const synthesizedHi0UiDoc = {
+      version: 1,
+      id: 'wayland-vs-cdp-matrix',
+      title: 'Compositor & CDP Frame Budget Explorer',
+      badge: 'Interactive',
+      root: {
+        type: 'stack',
+        gap: 'md',
+        children: [
+          {
+            type: 'grid',
+            columns: 2,
+            children: [
+              {
+                type: 'slider',
+                stateKey: 'targetFps',
+                label: 'Target Refresh Rate',
+                unit: 'Hz',
+                min: 60,
+                max: 240,
+                step: 30,
+                defaultValue: 120,
+              },
+              {
+                type: 'metric',
+                label: 'Frame Budget',
+                expression: '1000 / targetFps',
+                unit: 'ms',
+                decimals: 2,
+                tone: 'info',
+              },
+            ],
+          },
+          {
+            type: 'table',
+            filterable: true,
+            columns: [
+              { key: 'pipeline', label: 'Pipeline' },
+              { key: 'copies', label: 'Buffer Copies', numeric: true },
+            ],
+            rows: [
+              {
+                pipeline: 'Wayland Direct Scanout',
+                copies: 0,
+                __sourceUrl: 'https://wayland.freedesktop.org/docs/html/',
+              },
+              {
+                pipeline: 'ArXiv Streaming Benchmark',
+                copies: 1,
+                __sourceUrl: 'https://arxiv.org/list/cs.AI/recent',
+              },
+            ],
+          },
+          {
+            type: 'action-button',
+            label: 'Focus Wayland Specification',
+            intent: 'open_url',
+            url: 'https://wayland.freedesktop.org/docs/html/',
+          },
+        ],
+      },
+    };
+    const fullHi0UiJson = JSON.stringify(synthesizedHi0UiDoc, null, 2);
+
+    const upstreamHttp = createServer((req, res) => {
+      if ((req.url ?? '').includes('/chat/completions')) {
+        let rawBody = '';
+        req.on('data', (chunk: Buffer) => {
+          rawBody += chunk.toString('utf8');
+        });
+        req.on('end', () => {
+          capturedSidecarBodies.push(rawBody);
+          res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+          const mid = Math.floor(fullHi0UiJson.length / 2);
+          const part1 = fullHi0UiJson.slice(0, mid);
+          const part2 = fullHi0UiJson.slice(mid);
+          res.write(
+            `data: ${JSON.stringify({
+              id: 'chatcmpl_synth_1',
+              object: 'chat.completion.chunk',
+              choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }],
+            })}\n\n`,
+          );
+          res.write(
+            `data: ${JSON.stringify({
+              id: 'chatcmpl_synth_1',
+              object: 'chat.completion.chunk',
+              choices: [{ index: 0, delta: { content: part1 }, finish_reason: null }],
+            })}\n\n`,
+          );
+          setTimeout(() => {
+            res.write(
+              `data: ${JSON.stringify({
+                id: 'chatcmpl_synth_1',
+                object: 'chat.completion.chunk',
+                choices: [{ index: 0, delta: { content: part2 }, finish_reason: null }],
+              })}\n\n`,
+            );
+            res.write(
+              `data: ${JSON.stringify({
+                id: 'chatcmpl_synth_1',
+                object: 'chat.completion.chunk',
+                choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+              })}\n\n`,
+            );
+            res.write('data: [DONE]\n\n');
+            res.end();
+          }, 25);
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+
+    upstreamWss.on('connection', (sock) => {
+      upstreamClient = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamWsMessages.push(parsed);
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_hub_dual_iui_01',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const mockTabs = [
+      {
+        targetId: 'tab-wl',
+        type: 'page',
+        title: 'Wayland Protocol Architecture',
+        url: 'https://wayland.freedesktop.org/docs/html/',
+      },
+      {
+        targetId: 'tab-ax',
+        type: 'page',
+        title: 'ArXiv CS.AI Recent',
+        url: 'https://arxiv.org/list/cs.AI/recent',
+      },
+    ];
+
+    const mockVm = {
+      displayPort: 28080,
+      launcherPort: 28081,
+      status: async () => ({
+        runtime: 'apple-container' as const,
+        vmName: 'mock-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: false,
+        workspaceDir,
+        apps: [],
+      }),
+      ensureRunning: async () => ({
+        runtime: 'apple-container' as const,
+        vmName: 'mock-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir,
+        apps: [],
+      }),
+      stop: async () => ({
+        runtime: 'apple-container' as const,
+        vmName: 'mock-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: false,
+        waylandReady: false,
+        workspaceDir,
+        apps: [],
+      }),
+      reset: async () => ({
+        runtime: 'apple-container' as const,
+        vmName: 'mock-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir,
+        apps: [],
+      }),
+      launchApp: async (app: string) => ({ ok: true, app, pid: 3333 }),
+      cdpTargets: async () => mockTabs,
+      cdpCommand: async (_method: string, _params?: Record<string, unknown>, targetId?: string) => {
+        const matched = mockTabs.find((t) => t.targetId === targetId) ?? mockTabs[0]!;
+        return {
+          ok: true,
+          result: {
+            result: {
+              value: {
+                readyState: 'complete',
+                url: matched.url,
+                title: matched.title,
+                headings: ['Zero-Copy KMS Scanout'],
+                topItems: ['Atomic drmModeAtomicCommit latency under 8.33ms'],
+                textPreview: 'Wayland compositor direct scanout architecture details.',
+              },
+            },
+          },
+        };
+      },
+    };
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+      vm: mockVm as unknown as Parameters<typeof createHubServer>[0]['vm'],
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyDualEngineSynthKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: false,
+    });
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'openai',
+      apiKey: 'sk-dual-engine-frontier-synth-01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1`,
+      model: 'gpt-5.4',
+      setActive: true,
+    });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (d) => {
+      browserMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready'),
+      2_500,
+      'live.ready',
+    );
+    assert.ok(upstreamClient);
+
+    // 1. Voice-controlled subtitle styling (`configure_subtitles`) emits `live.subtitles.style` in real time
+    (upstreamClient as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_sub_ws_1',
+        name: 'configure_subtitles',
+        arguments: {
+          sizeAction: '放大',
+          color: '红色',
+          placement: 'bottom',
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.subtitles.style'),
+      1_500,
+      'live.subtitles.style frame pushed to browser',
+    );
+    const subFrame = browserMsgs.find((m) => m.type === 'live.subtitles.style')!;
+    assert.deepEqual(subFrame.patch, {
+      sizeAction: 'increase',
+      color: '#EF4444',
+      placement: 'bottom',
+    });
+
+    // 2. Non-blocking Dual-Engine `synthesize_intelligent_ui` returns immediately to voice model
+    //    while streaming grounded ```hi0-ui frames from the frontier sidecar synthesizer
+    const synthStart = Date.now();
+    (upstreamClient as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_synth_ws_1',
+        name: 'synthesize_intelligent_ui',
+        arguments: {
+          goal: 'Compare the open Wayland and ArXiv pages with an interactive FPS budget slider and filterable table',
+          title: 'Compositor & CDP Frame Budget Explorer',
+          saveToOutputs: true,
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () =>
+        upstreamWsMessages.some(
+          (m) => m.event_type === 'function_result' && m.call_id === 'fc_synth_ws_1',
+        ),
+      1_000,
+      'immediate non-blocking synthesize_intelligent_ui function_result',
+    );
+    const fnAckMs = Date.now() - synthStart;
+    assert.ok(fnAckMs < 150, `Expected non-blocking synthesize_intelligent_ui ack, took ${fnAckMs}ms`);
+    const synthAck = JSON.parse(
+      String(
+        upstreamWsMessages.find(
+          (m) => m.event_type === 'function_result' && m.call_id === 'fc_synth_ws_1',
+        )!.result,
+      ),
+    ) as Record<string, unknown>;
+    assert.equal(synthAck.ok, true);
+    assert.equal(synthAck.accepted, true);
+    assert.equal(synthAck.status, 'streaming_on_canvas');
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.output' && m.final === true),
+      3_000,
+      'final Dual-Engine synthesized hi0-ui live.output frame',
+    );
+
+    const outFrames = browserMsgs.filter((m) => m.type === 'live.output');
+    assert.equal(
+      outFrames[0]?.status,
+      'synthesizing',
+      'First live.output frame must immediately announce status="synthesizing" for instant skeleton card feedback',
+    );
+    const finalSynthFrame = outFrames[outFrames.length - 1]!;
+    const finalText = String(finalSynthFrame.text ?? '');
+    assert.match(finalText, /^```hi0-ui\n/);
+    assert.match(finalText, /"stateKey": "targetFps"/);
+    assert.match(finalText, /"__sourceUrl": "https:\/\/wayland\.freedesktop\.org\/docs\/html\/"/);
+
+    // Confirm frontier sidecar synthesizer received live hydrated DOM summaries from open CDP tabs!
+    assert.equal(capturedSidecarBodies.length, 1);
+    assert.match(capturedSidecarBodies[0]!, /Zero-Copy KMS Scanout/);
+    assert.match(capturedSidecarBodies[0]!, /Atomic drmModeAtomicCommit latency/);
+
+    // Confirm saved deliverable in `/workspace/out/` contains valid `hi0-ui` spec
+    const savedPath = String(finalSynthFrame.savedOutputPath ?? '');
+    assert.ok(savedPath.startsWith('/workspace/out/'));
+    const diskText = readFileSync(join(workspaceDir, savedPath.replace(/^\/workspace\//, '')), 'utf8');
+    assert.match(diskText, /```hi0-ui/);
+    assert.match(diskText, /Compositor & CDP Frame Budget Explorer/);
+
+    clientWs.close();
+  });
+
+  it('cleanly aborts in-flight synthesize_intelligent_ui #1 on rapid consecutive voice synthesis #2 without flashing a fallback card', async () => {
+    const baseDir = makeTempDir('hub-synth-cancel');
+    const workspaceDir = makeTempDir('ws-synth-cancel');
+
+    let upstreamClient: WebSocket | null = null;
+    const upstreamWsMessages: Record<string, unknown>[] = [];
+    let sidecarReqIndex = 0;
+    let firstReqClosedByAbort = false;
+
+    const secondDoc = {
+      version: 1,
+      id: 'pricing-calculator-v2',
+      title: 'Updated Cloud Cost Estimator',
+      root: {
+        type: 'stack',
+        children: [
+          {
+            type: 'slider',
+            stateKey: 'nodes',
+            label: 'Cluster Nodes',
+            min: 1,
+            max: 32,
+            step: 1,
+            defaultValue: 4,
+          },
+          {
+            type: 'metric',
+            label: 'Monthly Spend',
+            expression: 'nodes * 180',
+            format: 'currency',
+            prefix: '$',
+          },
+        ],
+      },
+    };
+    const secondJson = JSON.stringify(secondDoc, null, 2);
+
+    const upstreamHttp = createServer((req, res) => {
+      if ((req.url ?? '').includes('/chat/completions')) {
+        sidecarReqIndex += 1;
+        const myIndex = sidecarReqIndex;
+        req.on('data', () => undefined);
+        req.on('end', () => {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+          res.write(
+            `data: ${JSON.stringify({
+              id: `chatcmpl_${myIndex}`,
+              object: 'chat.completion.chunk',
+              choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }],
+            })}\n\n`,
+          );
+          if (myIndex === 1) {
+            // Synthesis #1 emits partial chunk, then stalls until client aborts
+            res.write(
+              `data: ${JSON.stringify({
+                id: 'chatcmpl_1',
+                object: 'chat.completion.chunk',
+                choices: [
+                  {
+                    index: 0,
+                    delta: { content: '{"version":1,"id":"aborted-v1","title":"Old Draft",' },
+                    finish_reason: null,
+                  },
+                ],
+              })}\n\n`,
+            );
+            req.on('close', () => {
+              firstReqClosedByAbort = true;
+            });
+            return;
+          }
+          // Synthesis #2 streams cleanly to completion
+          res.write(
+            `data: ${JSON.stringify({
+              id: 'chatcmpl_2',
+              object: 'chat.completion.chunk',
+              choices: [{ index: 0, delta: { content: secondJson }, finish_reason: null }],
+            })}\n\n`,
+          );
+          res.write(
+            `data: ${JSON.stringify({
+              id: 'chatcmpl_2',
+              object: 'chat.completion.chunk',
+              choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            })}\n\n`,
+          );
+          res.write('data: [DONE]\n\n');
+          res.end();
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+
+    upstreamWss.on('connection', (sock) => {
+      upstreamClient = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamWsMessages.push(parsed);
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_hub_synth_cancel_01',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyRapidCancelTest_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: false,
+    });
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'openai',
+      apiKey: 'sk-rapid-cancel-frontier-01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1`,
+      model: 'gpt-5.4',
+      setActive: true,
+    });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (d) => {
+      browserMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready'),
+      2_500,
+      'live.ready for rapid cancel test',
+    );
+    assert.ok(upstreamClient);
+
+    // Fire Synthesis #1
+    (upstreamClient as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_rapid_1',
+        name: 'synthesize_intelligent_ui',
+        arguments: {
+          goal: 'Draft v1 latency board',
+          title: 'Old Draft',
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () =>
+        browserMsgs.some(
+          (m) => m.type === 'live.output' && m.status === 'streaming' && String(m.text ?? '').includes('aborted-v1'),
+        ),
+      2_000,
+      'Synthesis #1 first streaming delta',
+    );
+    const firstOutputId = String(
+      browserMsgs.find((m) => m.type === 'live.output' && m.title === 'Old Draft')!.outputId,
+    );
+
+    // Immediately fire Synthesis #2 mid-stream
+    (upstreamClient as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_rapid_2',
+        name: 'synthesize_intelligent_ui',
+        arguments: {
+          goal: 'Build interactive cluster node cost calculator instead',
+          title: 'Updated Cloud Cost Estimator',
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () =>
+        browserMsgs.some(
+          (m) =>
+            m.type === 'live.output' &&
+            m.final === true &&
+            m.title === 'Updated Cloud Cost Estimator',
+        ),
+      3_000,
+      'Synthesis #2 final live.output frame',
+    );
+    await waitForCondition(() => firstReqClosedByAbort, 1_500, 'Synthesis #1 upstream SSE aborted');
+
+    const firstFinalFrames = browserMsgs.filter(
+      (m) => m.type === 'live.output' && m.outputId === firstOutputId && m.final === true,
+    );
+    assert.equal(
+      firstFinalFrames.length,
+      0,
+      'Aborted Synthesis #1 must never emit a fallback card or final frame after Synthesis #2 begins',
+    );
+
+    const finalSecond = browserMsgs.find(
+      (m) =>
+        m.type === 'live.output' &&
+        m.final === true &&
+        m.title === 'Updated Cloud Cost Estimator',
+    )!;
+    assert.notEqual(finalSecond.outputId, firstOutputId);
+    assert.match(String(finalSecond.text ?? ''), /"stateKey": "nodes"/);
+
+    clientWs.close();
+  });
 });
