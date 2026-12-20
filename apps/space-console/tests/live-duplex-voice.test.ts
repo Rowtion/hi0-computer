@@ -30,11 +30,18 @@ test('useLiveDuplexVoice DSP helpers: 48kHz -> 16kHz PCM16 downsampling, 24kHz P
     mapAndSmoothVocalLevel,
   } = await import('../src/managed-agent/useLiveDuplexVoice');
 
-  // 1. WebSocket URL builder + embedded viewerToken plumbing
+  // 1. WebSocket URL builder + embedded viewerToken + ?model= plumbing
   setMcpViewerTokenForTest(null);
   assert.equal(
     buildManagedLiveWebSocketUrl('http://127.0.0.1:17788', { sessionId: 'msess_42' }),
     'ws://127.0.0.1:17788/api/managed/live?sessionId=msess_42',
+  );
+  assert.equal(
+    buildManagedLiveWebSocketUrl('http://127.0.0.1:17788', {
+      sessionId: 'msess_42',
+      model: 'gemini-live-1',
+    }),
+    'ws://127.0.0.1:17788/api/managed/live?sessionId=msess_42&model=gemini-live-1',
   );
   setMcpViewerTokenForTest('vtok_test_live_1');
   assert.equal(
@@ -123,6 +130,8 @@ test('ZeroSpiritOrb & SpiritOrbDock render matte Live Duplex Voice toggle, vocal
       ),
     );
     assert.match(html, /hi0-spirit-live-caption/);
+    assert.match(html, /hi0-spirit-live-caption__model/);
+    assert.match(html, /Duplex 1/);
     assert.match(html, /Rendering the interactive Q4 revenue chart/);
     assert.match(html, /Stop Live Duplex Voice/);
   }

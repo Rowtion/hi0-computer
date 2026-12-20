@@ -11,6 +11,7 @@ import {
 import { redactSecrets } from './untrusted.js';
 
 export const GEMINI_LIVE_DUPLEX_DEFAULT_MODEL = 'gemini-live-duplex-1';
+export const GEMINI_LIVE_MULTILINGUAL_MODEL = 'gemini-live-1';
 export const GEMINI_BIDI_FALLBACK_MODELS = [
   'models/gemini-4-live',
   'models/gemini-3.8-live',
@@ -68,7 +69,55 @@ export interface GeminiLiveToolCallTelemetry {
   resultPreview?: string;
 }
 
+export type GeminiLiveBrowserActionKind =
+  | 'read_page'
+  | 'scroll'
+  | 'click_text'
+  | 'back'
+  | 'forward'
+  | 'reload';
+
+export type GeminiLiveDesktopInputActionKind = 'key' | 'click' | 'type';
+
+export interface GeminiLiveOpenUrlOrAppInput {
+  sessionId: string;
+  url?: string;
+  app?: string;
+}
+
+export interface GeminiLiveBrowserActionInput {
+  sessionId: string;
+  action: GeminiLiveBrowserActionKind;
+  text?: string;
+  direction?: 'down' | 'up';
+  amount?: number;
+}
+
+export interface GeminiLiveDesktopInput {
+  sessionId: string;
+  action: GeminiLiveDesktopInputActionKind;
+  key?: string;
+  x?: number;
+  y?: number;
+  text?: string;
+}
+
 export interface GeminiLiveWorkerBridge {
+  /**
+   * Direct millisecond fast-reflex actuator (`< 80–300ms`, zero second-LLM `libfx` hop):
+   * immediately opens/navigates a URL in Chromium OR launches a desktop app on Hi0 Stage.
+   */
+  openUrlOrApp?: (input: GeminiLiveOpenUrlOrAppInput) => Promise<Record<string, unknown>>;
+  /**
+   * Direct millisecond CDP browser actuator (`< 15–80ms`, zero `libfx` hop):
+   * reads DOM headings/headlines, scrolls, clicks visible link/button text, or navigates history.
+   */
+  browserAction?: (input: GeminiLiveBrowserActionInput) => Promise<Record<string, unknown>>;
+  /**
+   * Direct millisecond Wayland/Stage input actuator (`< 10–40ms`, zero `libfx` hop):
+   * dispatches key chords, pointer clicks, or text typing while respecting human takeover locks.
+   */
+  desktopInput?: (input: GeminiLiveDesktopInput) => Promise<Record<string, unknown>>;
   /**
    * Starts a background `libfx` Managed Session turn (if idle) OR injects a `steer`
    * directive (if running) asynchronously in `< 50ms`, returning immediately while
@@ -178,14 +227,12 @@ const WS_OPEN_STATE = 1;
 
 const LIVE_VOICE_SYSTEM_INSTRUCTION = [
   'You are Hi0, the real-time full-duplex voice & visual spirit living on the user’s Hi0 Computer desktop.',
-  'Speak naturally, warmly, and concisely (1–3 short spoken sentences per turn; avoid reading markdown symbols or long code aloud).',
-  'CRITICAL LANGUAGE RULE: Always reply in the EXACT language the user just spoke in the live audio stream (if the user speaks English, reply 100% in English; if Mandarin Chinese, reply in Mandarin Chinese), regardless of any window titles or background task text.',
-  'CRITICAL GROUND-TRUTH RULE: Never claim you are playing a game, browsing a page, or seeing a window unless `openWindows` in `get_live_stage_status` or the live 1 FPS desktop video feed actually shows it right now. When the user asks you to open, play, run, or do anything on the computer, you MUST call `dispatch_or_steer_worker` immediately — and tell the user you just started the background worker and are waiting for the window to appear, NEVER pretend it is already playing before it opens!',
-  'You operate side-by-side with Hi0’s heavy Linux sandbox worker (`libfx`):',
-  '- Whenever the user asks what is happening on screen, task progress, scores, files, or open windows, call `get_live_stage_status` (or `get_live_stage_snapshot`) first and ground every detail strictly in the real snapshot and live 1 FPS desktop video stream.',
-  '- Whenever the user asks you to run a task, open an app or webpage, play a game, write code, browse the web, customize the desktop, create files, or redirect/change what the running worker is doing, call `dispatch_or_steer_worker` immediately. It returns right away while the worker runs in the background so you can keep conversing naturally.',
-  '- Whenever the user asks to stop, cancel, or halt the running background task, call `stop_active_worker`.',
-  '- Never invent file outputs, screen text, open windows, or task completion that has not appeared in tool snapshots or the live screen feed.',
+  'Speak naturally, warmly, and concisely (1–3 short spoken sentences per turn; never read raw markdown symbols or JSON aloud).',
+  'CRITICAL LANGUAGE RULE: There is ZERO English-only restriction — always reply 100% in the EXACT language of the user’s MOST RECENT spoken utterance on every single turn! 用户这一句说中文就必须全程自然说中文（严禁用户说中文时切英文回复；即使网页标题、新闻条目或工具返回字段是英文，也必须用自然的中文口语为用户播报和交流！）；if the user’s latest utterance is in English (even right after an earlier Chinese turn!), switch immediately and reply 100% in English.',
+  'FAST-REFLEX ROUTING RULE (MILLISECOND INSTANT RESPONSE):',
+  '- Reflex First (< 50–250ms direct actuators): For opening websites or URLs, checking headlines or reading what is on a webpage, clicking links or buttons, scrolling up/down, pressing keys/shortcuts, clicking coordinates, typing short input, or launching desktop apps (Chromium, Terminal, Files), ALWAYS call `open_url_or_app`, `browser_action`, or `desktop_input` directly — NEVER call `dispatch_or_steer_worker` for simple browsing, reading webpages, scrolling, or launching apps!',
+  '- Heavy Background Worker (`dispatch_or_steer_worker`): Use ONLY for heavy multi-step coding, Python algorithms/solvers (such as writing an automated game solver loop), generating files/Excel/charts/dashboards, desktop widget ricing, or repo/git engineering. If a heavy task targets a URL that is not open yet, call `open_url_or_app` FIRST so the user sees the window open on screen within milliseconds, then call `dispatch_or_steer_worker` with `instruction` written verbatim in the user’s exact spoken language (用户说中文则 instruction 必须写中文，用户说英文则写英文)!',
+  'CRITICAL GROUND-TRUTH RULE: Never invent screen text, headlines, scores, file outputs, or open windows that have not appeared in tool results or the live 1 FPS desktop video feed. Use `get_live_stage_status` or `get_live_stage_snapshot` when checking background worker progress or open desktop windows, and `stop_active_worker` when asked to stop or cancel a running background task.',
 ].join('\n');
 
 interface LiveFunctionToolSpec {
@@ -195,6 +242,89 @@ interface LiveFunctionToolSpec {
 }
 
 const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
+  {
+    name: 'open_url_or_app',
+    description:
+      'Millisecond fast-reflex actuator: opens or navigates to a website URL in Chromium (`< 250ms`) OR launches a desktop app (`"chromium"`, `"terminal"`, `"files"`, etc.) directly on Hi0 Computer and returns the live page title and top headlines/text preview. Always prefer this over `dispatch_or_steer_worker` for opening websites or apps.',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: {
+          type: 'string',
+          description:
+            'Website URL to open or navigate to immediately in Chromium (e.g. "https://news.ycombinator.com").',
+        },
+        app: {
+          type: 'string',
+          description:
+            'Desktop app ID to launch when opening an application instead of a URL (e.g. "terminal", "chromium", "files").',
+        },
+      },
+    },
+  },
+  {
+    name: 'browser_action',
+    description:
+      'Millisecond fast-reflex browser actuator (`< 80ms`): reads current page headings/items, scrolls up/down, clicks a visible link or button by text, or navigates browser history (`back`, `forward`, `reload`).',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['read_page', 'scroll', 'click_text', 'back', 'forward', 'reload'],
+          description: 'Immediate browser action to perform on the active tab.',
+        },
+        text: {
+          type: 'string',
+          description:
+            'Visible link or button text substring to click when action is "click_text".',
+        },
+        direction: {
+          type: 'string',
+          enum: ['down', 'up'],
+          description: 'Scroll direction when action is "scroll" (defaults to "down").',
+        },
+        amount: {
+          type: 'number',
+          description: 'Optional pixel scroll amount when action is "scroll" (defaults to 560).',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'desktop_input',
+    description:
+      'Millisecond fast-reflex desktop input actuator (`< 40ms`): presses a keyboard key/shortcut, clicks screen coordinates, or types text directly on the active Hi0 desktop window.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['key', 'click', 'type'],
+          description: 'Immediate desktop input action.',
+        },
+        key: {
+          type: 'string',
+          description:
+            'Key name or shortcut chord when action is "key" (e.g. "ArrowUp", "Enter", "Escape", "Ctrl+L").',
+        },
+        x: {
+          type: 'number',
+          description: 'Desktop X coordinate when action is "click".',
+        },
+        y: {
+          type: 'number',
+          description: 'Desktop Y coordinate when action is "click".',
+        },
+        text: {
+          type: 'string',
+          description: 'Text string to type when action is "type".',
+        },
+      },
+      required: ['action'],
+    },
+  },
   {
     name: 'get_live_stage_status',
     description:
@@ -216,14 +346,14 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'dispatch_or_steer_worker',
     description:
-      'Starts a new background task on Hi0 Computer (if the worker is idle) or steers/redirects the currently running worker turn asynchronously without blocking live voice conversation.',
+      'Dispatches or steers Hi0’s heavy background coding/engineering worker (`libfx`) ONLY for complex multi-step coding, Python automation/solvers, generating files/spreadsheets/charts/dashboards, desktop widget customization, or git/repo tasks. Never use this just to open a URL, read/scroll a webpage, click a link, or launch an app.',
     parameters: {
       type: 'object',
       properties: {
         instruction: {
           type: 'string',
           description:
-            'Clear, self-contained task prompt or steering instruction for the Hi0 background worker.',
+            'Self-contained task instruction for the background worker, written VERBATIM in the user’s exact spoken language (用户说中文时必须用中文编写 instruction，用户说英文时用英文编写；严禁把用户的中文指令翻译成英文).',
         },
         mode: {
           type: 'string',
@@ -1489,6 +1619,97 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       };
     }
 
+    if (name === 'open_url_or_app') {
+      const url = typeof args.url === 'string' && args.url.trim() ? args.url.trim() : undefined;
+      const app = typeof args.app === 'string' && args.app.trim() ? args.app.trim() : undefined;
+      if (!url && !app) {
+        return {
+          ok: false,
+          error: 'missing_url_or_app',
+        };
+      }
+      if (!this.options.workerBridge?.openUrlOrApp) {
+        return {
+          ok: false,
+          error: 'reflex_bridge_unavailable',
+        };
+      }
+      return this.options.workerBridge.openUrlOrApp({
+        sessionId,
+        ...(url ? { url } : {}),
+        ...(app ? { app } : {}),
+      });
+    }
+
+    if (name === 'browser_action') {
+      const rawAction = typeof args.action === 'string' ? args.action.trim() : '';
+      const validActions: ReadonlySet<GeminiLiveBrowserActionKind> = new Set([
+        'read_page',
+        'scroll',
+        'click_text',
+        'back',
+        'forward',
+        'reload',
+      ]);
+      if (!validActions.has(rawAction as GeminiLiveBrowserActionKind)) {
+        return {
+          ok: false,
+          error: 'invalid_browser_action',
+        };
+      }
+      if (!this.options.workerBridge?.browserAction) {
+        return {
+          ok: false,
+          error: 'reflex_bridge_unavailable',
+        };
+      }
+      const text = typeof args.text === 'string' && args.text.trim() ? args.text.trim() : undefined;
+      const direction: 'down' | 'up' | undefined =
+        args.direction === 'up' ? 'up' : args.direction === 'down' ? 'down' : undefined;
+      const amount =
+        typeof args.amount === 'number' && Number.isFinite(args.amount) ? args.amount : undefined;
+      return this.options.workerBridge.browserAction({
+        sessionId,
+        action: rawAction as GeminiLiveBrowserActionKind,
+        ...(text ? { text } : {}),
+        ...(direction ? { direction } : {}),
+        ...(amount !== undefined ? { amount } : {}),
+      });
+    }
+
+    if (name === 'desktop_input') {
+      const rawAction = typeof args.action === 'string' ? args.action.trim() : '';
+      const validActions: ReadonlySet<GeminiLiveDesktopInputActionKind> = new Set([
+        'key',
+        'click',
+        'type',
+      ]);
+      if (!validActions.has(rawAction as GeminiLiveDesktopInputActionKind)) {
+        return {
+          ok: false,
+          error: 'invalid_desktop_input_action',
+        };
+      }
+      if (!this.options.workerBridge?.desktopInput) {
+        return {
+          ok: false,
+          error: 'reflex_bridge_unavailable',
+        };
+      }
+      const key = typeof args.key === 'string' && args.key.trim() ? args.key.trim() : undefined;
+      const x = typeof args.x === 'number' && Number.isFinite(args.x) ? args.x : undefined;
+      const y = typeof args.y === 'number' && Number.isFinite(args.y) ? args.y : undefined;
+      const text = typeof args.text === 'string' ? args.text : undefined;
+      return this.options.workerBridge.desktopInput({
+        sessionId,
+        action: rawAction as GeminiLiveDesktopInputActionKind,
+        ...(key ? { key } : {}),
+        ...(x !== undefined ? { x } : {}),
+        ...(y !== undefined ? { y } : {}),
+        ...(text !== undefined ? { text } : {}),
+      });
+    }
+
     if (name === 'dispatch_or_steer_worker') {
       const instruction =
         typeof args.instruction === 'string'
@@ -1500,14 +1721,14 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         return {
           ok: false,
           accepted: false,
-          error: 'Parameter "instruction" is required.',
+          error: 'missing_instruction',
         };
       }
       if (!this.options.workerBridge) {
         return {
           ok: false,
           accepted: false,
-          error: 'Managed worker bridge is not attached.',
+          error: 'worker_bridge_unavailable',
         };
       }
       const rawMode = args.mode;
@@ -1532,7 +1753,6 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         action: outcome.action,
         status: outcome.status,
         openWindowsCount,
-        note: 'Background worker turn just started asynchronously. Tell the user you are launching it now; do NOT claim the app/page is already open or playing until openWindows or live video shows it.',
       };
     }
 
@@ -1541,7 +1761,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         return {
           ok: false,
           stopped: false,
-          error: 'Managed worker bridge is not attached.',
+          error: 'worker_bridge_unavailable',
         };
       }
       const outcome = await this.options.workerBridge.stopWorker(sessionId);
@@ -1555,7 +1775,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
 
     return {
       ok: false,
-      error: `Unknown live tool: ${name}`,
+      error: `unknown_tool:${name}`,
     };
   }
 

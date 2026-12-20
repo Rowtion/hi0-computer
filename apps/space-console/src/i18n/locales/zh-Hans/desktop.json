@@ -333,5 +333,10 @@
   "managed.voice.youBadge": "你",
   "managed.voice.agentBadge": "Hi0",
   "managed.voice.workerBadge": "现场",
-  "managed.voice.configureKey": "配置 Gemini 密钥"
+  "managed.voice.configureKey": "配置 Gemini 密钥",
+  "managed.voice.modelDuplex1": "Duplex 1",
+  "managed.voice.modelLive1": "Live 1",
+  "managed.voice.switchModelAria": "切换实时语音模型（Duplex 1 / Live 1）",
+  "managed.voice.modelDuplexHint": "gemini-live-duplex-1 · 点击切换为 gemini-live-1（多语种中文增强）",
+  "managed.voice.modelLiveHint": "gemini-live-1（多语种中文增强）· 点击切换为 gemini-live-duplex-1"
 }

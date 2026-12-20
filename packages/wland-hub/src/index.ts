@@ -108,6 +108,15 @@ export {
   type ManagedLiveWebSocketDeps,
 } from './managed-live-ws.js';
 export {
+  createLiveReflexActuators,
+  normalizeReflexUrl,
+  resolveReflexAppId,
+  type LiveReflexActuatorDeps,
+  type LiveReflexActuators,
+  type LiveReflexHostBrowserLike,
+  type LiveReflexVmLike,
+} from './managed-live-reflex.js';
+export {
   buildBotGitAuthor,
   buildGitHubAppManifest,
   buildGitHubAutonomyPrompt,

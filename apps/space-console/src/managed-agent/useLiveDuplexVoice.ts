@@ -3,6 +3,35 @@ import { appendViewerTokenToUrl } from '../lib/hub-auth';
 
 export type LiveVoiceStatus = 'idle' | 'connecting' | 'listening' | 'speaking' | 'error';
 
+export type PreferredLiveVoiceModel = 'gemini-live-duplex-1' | 'gemini-live-1';
+
+export const DEFAULT_LIVE_VOICE_MODEL: PreferredLiveVoiceModel = 'gemini-live-duplex-1';
+export const LIVE_VOICE_MODEL_STORAGE_KEY = 'hi0.liveVoice.model';
+
+export function readPersistedLiveVoiceModel(): PreferredLiveVoiceModel {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const stored = localStorage.getItem(LIVE_VOICE_MODEL_STORAGE_KEY)?.trim();
+      if (stored === 'gemini-live-1' || stored === 'gemini-live-duplex-1') {
+        return stored;
+      }
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return DEFAULT_LIVE_VOICE_MODEL;
+}
+
+export function writePersistedLiveVoiceModel(model: PreferredLiveVoiceModel): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(LIVE_VOICE_MODEL_STORAGE_KEY, model);
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
 export interface LiveVoiceCaption {
   speaker: 'user' | 'assistant' | 'milestone';
   text: string;
@@ -24,7 +53,10 @@ export interface UseLiveDuplexVoiceResult {
   error: string | null;
   errorCode: string | null;
   activeModel: string | null;
-  start: () => Promise<void>;
+  preferredModel: PreferredLiveVoiceModel;
+  setPreferredModel: (model: PreferredLiveVoiceModel) => void;
+  togglePreferredModel: () => void;
+  start: (overrideModel?: PreferredLiveVoiceModel) => Promise<void>;
   stop: () => void;
   toggle: () => void;
 }
@@ -35,7 +67,7 @@ const MAX_WS_BUFFERED_BYTES = 256 * 1024;
 
 export function buildManagedLiveWebSocketUrl(
   origin: string,
-  options?: { sessionId?: string | null; voice?: string },
+  options?: { sessionId?: string | null; voice?: string; model?: string | null },
 ): string {
   let wsOrigin = 'ws://127.0.0.1:17700';
   try {
@@ -51,6 +83,9 @@ export function buildManagedLiveWebSocketUrl(
   }
   if (options?.voice?.trim()) {
     params.set('voice', options.voice.trim());
+  }
+  if (options?.model?.trim()) {
+    params.set('model', options.model.trim());
   }
   const qs = params.toString();
   const raw = `${wsOrigin}/api/managed/live${qs ? `?${qs}` : ''}`;
@@ -246,6 +281,9 @@ export function useLiveDuplexVoice(
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [activeModel, setActiveModel] = useState<string | null>(null);
+  const [preferredModel, setPreferredModelState] = useState<PreferredLiveVoiceModel>(() =>
+    readPersistedLiveVoiceModel(),
+  );
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -441,12 +479,17 @@ export function useLiveDuplexVoice(
     [],
   );
 
-  const start = useCallback(async () => {
-    if (status === 'connecting' || status === 'listening' || status === 'speaking') {
-      return;
-    }
+  const start = useCallback(
+    async (overrideModel?: PreferredLiveVoiceModel) => {
+      if (
+        !overrideModel &&
+        (status === 'connecting' || status === 'listening' || status === 'speaking')
+      ) {
+        return;
+      }
 
-    releaseAllResources();
+      const targetModel = overrideModel ?? preferredModel;
+      releaseAllResources();
     const myEpoch = startEpochRef.current;
     setError(null);
     setErrorCode(null);
@@ -530,7 +573,10 @@ export function useLiveDuplexVoice(
     playbackGainRef.current = playbackGain;
     analyserRef.current = analyser;
 
-    const wsUrl = buildManagedLiveWebSocketUrl(window.location.origin, { sessionId });
+    const wsUrl = buildManagedLiveWebSocketUrl(window.location.origin, {
+      sessionId,
+      model: targetModel,
+    });
     const ws = new WebSocket(wsUrl);
     ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
@@ -759,11 +805,29 @@ export function useLiveDuplexVoice(
     configured,
     flushPlaybackQueue,
     onOpenAgentSettings,
+    preferredModel,
     releaseAllResources,
     scheduleOutputAudioChunk,
     sessionId,
     status,
   ]);
+
+  const setPreferredModel = useCallback(
+    (nextModel: PreferredLiveVoiceModel) => {
+      setPreferredModelState(nextModel);
+      writePersistedLiveVoiceModel(nextModel);
+      if (status === 'connecting' || status === 'listening' || status === 'speaking') {
+        void start(nextModel);
+      }
+    },
+    [start, status],
+  );
+
+  const togglePreferredModel = useCallback(() => {
+    const nextModel: PreferredLiveVoiceModel =
+      preferredModel === 'gemini-live-1' ? 'gemini-live-duplex-1' : 'gemini-live-1';
+    setPreferredModel(nextModel);
+  }, [preferredModel, setPreferredModel]);
 
   const toggle = useCallback(() => {
     if (status === 'connecting' || status === 'listening' || status === 'speaking') {
@@ -803,6 +867,9 @@ export function useLiveDuplexVoice(
     error,
     errorCode,
     activeModel,
+    preferredModel,
+    setPreferredModel,
+    togglePreferredModel,
     start,
     stop,
     toggle,

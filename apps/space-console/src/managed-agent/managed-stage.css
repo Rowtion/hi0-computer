@@ -3098,7 +3098,7 @@
   position: absolute;
   border-radius: 999px;
   width: max-content;
-  max-width: min(340px, calc(100vw - 104px));
+  max-width: min(396px, calc(100vw - 104px));
   z-index: 5;
 }
 
@@ -3198,6 +3198,35 @@
 
 .hi0-spirit-live-caption[data-status='error'] .hi0-spirit-live-caption__text {
   color: var(--hi0-danger);
+}
+
+.hi0-spirit-live-caption__model {
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--hi0-border);
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink-tertiary);
+  font-family: var(--font-ui);
+  font-size: 10.5px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.hi0-spirit-live-caption--panel .hi0-spirit-live-caption__model {
+  background: var(--hi0-card);
+}
+
+.hi0-spirit-live-caption__model:hover,
+.hi0-spirit-live-caption__model:focus-visible {
+  background: var(--hi0-control-hover);
+  color: var(--hi0-ink-strong);
+  border-color: var(--hi0-border-strong);
 }
 
 .hi0-spirit-live-caption__mute {

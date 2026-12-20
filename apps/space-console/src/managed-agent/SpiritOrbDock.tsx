@@ -40,6 +40,7 @@ import {
   useLiveDuplexVoice,
   type LiveVoiceCaption,
   type LiveVoiceStatus,
+  type PreferredLiveVoiceModel,
 } from './useLiveDuplexVoice';
 import { resolveZeroOrbState, ZeroSpiritOrb, type ZeroOrbState } from './ZeroSpiritOrb';
 
@@ -293,7 +294,9 @@ export interface SpiritOrbDockProps {
   liveVoiceStatus?: LiveVoiceStatus;
   liveCaption?: LiveVoiceCaption | null;
   liveVoiceError?: string | null;
+  liveVoiceModel?: PreferredLiveVoiceModel;
   onToggleLiveVoice?: () => void;
+  onToggleLiveVoiceModel?: () => void;
   initialStage?: SpiritOrbStage;
   requestedStage?: { stage: SpiritOrbStage; seq: number } | null;
   onStageChange?: (stage: SpiritOrbStage) => void;
@@ -334,7 +337,9 @@ export function SpiritOrbDock({
   liveVoiceStatus: controlledLiveVoiceStatus,
   liveCaption: controlledLiveCaption,
   liveVoiceError: controlledLiveVoiceError,
+  liveVoiceModel: controlledLiveVoiceModel,
   onToggleLiveVoice,
+  onToggleLiveVoiceModel,
   initialStage = 'orb',
   requestedStage,
   onStageChange,
@@ -431,6 +436,13 @@ export function SpiritOrbDock({
     controlledLiveCaption !== undefined ? controlledLiveCaption : liveVoice.caption;
   const effectiveLiveVoiceError =
     controlledLiveVoiceError !== undefined ? controlledLiveVoiceError : liveVoice.error;
+  const effectiveLiveVoiceModel: PreferredLiveVoiceModel =
+    controlledLiveVoiceModel ??
+    (liveVoice.activeModel === 'gemini-live-1'
+      ? 'gemini-live-1'
+      : liveVoice.activeModel === 'gemini-live-duplex-1'
+        ? 'gemini-live-duplex-1'
+        : liveVoice.preferredModel);
   const [dismissedVoiceError, setDismissedVoiceError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -447,6 +459,14 @@ export function SpiritOrbDock({
     }
     liveVoice.toggle();
   }, [liveVoice, onToggleLiveVoice]);
+
+  const handleToggleVoiceModel = useCallback(() => {
+    if (onToggleLiveVoiceModel) {
+      onToggleLiveVoiceModel();
+      return;
+    }
+    liveVoice.togglePreferredModel();
+  }, [liveVoice, onToggleLiveVoiceModel]);
 
   const isRunning =
     session?.status === 'running' ||
@@ -910,15 +930,33 @@ export function SpiritOrbDock({
             </button>
           )
         ) : (
-          <button
-            type="button"
-            className="hi0-spirit-live-caption__mute"
-            onClick={handleToggleVoice}
-            aria-label={t('managed.voice.stopAria')}
-            title={t('managed.voice.stopAria')}
-          >
-            <MicOff size={12} aria-hidden="true" />
-          </button>
+          <>
+            <button
+              type="button"
+              className="hi0-spirit-live-caption__model"
+              data-model={effectiveLiveVoiceModel}
+              onClick={handleToggleVoiceModel}
+              aria-label={t('managed.voice.switchModelAria')}
+              title={
+                effectiveLiveVoiceModel === 'gemini-live-1'
+                  ? t('managed.voice.modelLiveHint')
+                  : t('managed.voice.modelDuplexHint')
+              }
+            >
+              {effectiveLiveVoiceModel === 'gemini-live-1'
+                ? t('managed.voice.modelLive1')
+                : t('managed.voice.modelDuplex1')}
+            </button>
+            <button
+              type="button"
+              className="hi0-spirit-live-caption__mute"
+              onClick={handleToggleVoice}
+              aria-label={t('managed.voice.stopAria')}
+              title={t('managed.voice.stopAria')}
+            >
+              <MicOff size={12} aria-hidden="true" />
+            </button>
+          </>
         )}
       </div>
     );

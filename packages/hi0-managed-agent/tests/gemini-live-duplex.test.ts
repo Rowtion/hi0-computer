@@ -264,6 +264,26 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       minVideoIntervalMs: 100,
       onToolCall: (t) => toolTelemetries.push(t),
       workerBridge: {
+        openUrlOrApp: async ({ url, app }) => ({
+          ok: true,
+          elapsedMs: 18,
+          ...(url ? { url, pageTitle: 'Hacker News', topHeadlinesOrTextPreview: ['Show HN: Hi0 Reflex'] } : {}),
+          ...(app ? { app } : {}),
+        }),
+        browserAction: async ({ action, direction }) => ({
+          ok: true,
+          action,
+          ...(direction ? { direction } : {}),
+          elapsedMs: 11,
+        }),
+        desktopInput: async ({ action, key, x, y }) => ({
+          ok: true,
+          action,
+          ...(key ? { key } : {}),
+          ...(x !== undefined ? { x } : {}),
+          ...(y !== undefined ? { y } : {}),
+          elapsedMs: 7,
+        }),
         dispatchOrSteer: async ({ sessionId, instruction }) => {
           dispatchedInstruction = instruction;
           const action = backgroundWorkerRunning ? 'steered' : 'dispatched';
@@ -356,11 +376,29 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       false,
       'system_instruction must NEVER inject stale session title or prior 2048 messages',
     );
-    const wireTools = createWire.msg.tools as Array<{ type: string; name: string }>;
+    const wireTools = createWire.msg.tools as Array<{
+      type: string;
+      name: string;
+      parameters?: { properties?: Record<string, { description?: string }> };
+    }>;
     assert.ok(Array.isArray(wireTools));
+    assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'open_url_or_app'));
+    assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'browser_action'));
+    assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'desktop_input'));
     assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'get_live_stage_status'));
     assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'dispatch_or_steer_worker'));
     assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'stop_active_worker'));
+    assert.ok(
+      sysInst.includes('全程自然说中文'),
+      'system_instruction must explicitly include bilingual Chinese fidelity rule',
+    );
+    const dispatchToolSpec = wireTools.find((t) => t.name === 'dispatch_or_steer_worker')!;
+    assert.ok(
+      String(dispatchToolSpec.parameters?.properties?.instruction?.description ?? '').includes(
+        'VERBATIM',
+      ),
+      'dispatch_or_steer_worker instruction schema must enforce verbatim spoken language preservation',
+    );
 
     // 1. Send real 16kHz PCM audio input chunk
     const sampleChunk = Buffer.alloc(640, 7);
@@ -509,9 +547,54 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(parsedFnResult.status, 'running');
     assert.equal(parsedFnResult.openWindowsCount, 1);
     assert.equal(
-      parsedFnResult.note,
-      'Background worker turn just started asynchronously. Tell the user you are launching it now; do NOT claim the app/page is already open or playing until openWindows or live video shows it.',
+      'note' in parsedFnResult,
+      false,
+      'function_result must never inject English imperative note prose that hijacks spoken language',
     );
+
+    // 4b. Verify millisecond fast-reflex tools (`open_url_or_app`, `browser_action`, `desktop_input`)
+    activePeer.sendJson({
+      event_type: 'function_call',
+      call_id: 'fc_reflex_open_01',
+      name: 'open_url_or_app',
+      arguments: { url: 'https://news.ycombinator.com' },
+    });
+    activePeer.sendJson({
+      event_type: 'function_call',
+      call_id: 'fc_reflex_scroll_01',
+      name: 'browser_action',
+      arguments: { action: 'scroll', direction: 'down' },
+    });
+    activePeer.sendJson({
+      event_type: 'function_call',
+      call_id: 'fc_reflex_key_01',
+      name: 'desktop_input',
+      arguments: { action: 'key', key: 'ArrowDown' },
+    });
+    await waitForCondition(
+      () =>
+        receivedWireMessages.some(
+          (m) => m.msg.event_type === 'function_result' && m.msg.call_id === 'fc_reflex_open_01',
+        ) &&
+        receivedWireMessages.some(
+          (m) => m.msg.event_type === 'function_result' && m.msg.call_id === 'fc_reflex_scroll_01',
+        ) &&
+        receivedWireMessages.some(
+          (m) => m.msg.event_type === 'function_result' && m.msg.call_id === 'fc_reflex_key_01',
+        ),
+      1_500,
+      'fast-reflex function_result roundtrips',
+    );
+    const openReflexRes = JSON.parse(
+      String(
+        receivedWireMessages.find(
+          (m) => m.msg.event_type === 'function_result' && m.msg.call_id === 'fc_reflex_open_01',
+        )!.msg.result,
+      ),
+    ) as Record<string, unknown>;
+    assert.equal(openReflexRes.ok, true);
+    assert.equal(openReflexRes.pageTitle, 'Hacker News');
+    assert.equal('note' in openReflexRes, false);
 
     // Push worker milestone & query `get_live_stage_status`
     transport.pushWorkerMilestone({

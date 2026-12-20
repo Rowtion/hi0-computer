@@ -3743,6 +3743,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     authenticateRequest: (req, url) => authenticateHubRequest(req, url),
     arbiter,
     getShadow: () => shadow,
+    vm: options.vm,
+    hostBrowser: hostBrowserRoutes.getRuntimeBridge(),
     getVmStatus: options.vm ? () => options.vm!.status() : undefined,
     listRecentOutputs: () =>
       listOutputsWithOwners(currentSpaceState.spaceDir || options.workspaceDir),

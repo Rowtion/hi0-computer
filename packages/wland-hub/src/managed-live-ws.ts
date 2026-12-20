@@ -15,6 +15,11 @@ import WebSocket, { WebSocketServer } from 'ws';
 import type { WorkspaceOutputItem } from './activity.js';
 import { isExplicitPrivacyTakeoverActive, type ArbiterSnapshot } from './arbiter.js';
 import type { ManagedAgentHost } from './managed-agent-host.js';
+import {
+  createLiveReflexActuators,
+  type LiveReflexHostBrowserLike,
+  type LiveReflexVmLike,
+} from './managed-live-reflex.js';
 import { redactSecretText } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import type { VmStatus } from './vm-driver.js';
@@ -34,6 +39,8 @@ export interface ManagedLiveWebSocketDeps {
   extraAllowedOrigins?: readonly string[];
   authenticateRequest: (req: IncomingMessage, url: URL) => ManagedLiveRequestAuth;
   getShadow?: () => ShadowCompositor | undefined;
+  vm?: LiveReflexVmLike;
+  hostBrowser?: LiveReflexHostBrowserLike | null;
   arbiter?: {
     getSnapshot?: () => Pick<ArbiterSnapshot, 'state' | 'locked'>;
     guardMcpTool?: (tool: McpToolName) => unknown;
@@ -178,6 +185,37 @@ export function createManagedLiveWebSocketController(
       return null;
     }
     const shadow = deps.getShadow?.();
+    const visibleWaylandWins = shadow
+      ? shadow.windows().filter((w) => !w.hidden && !w.minimized && w.width > 0 && w.height > 0)
+      : [];
+    const preferHostBrowser =
+      Boolean(deps.hostBrowser?.isRunning()) &&
+      (deps.hostBrowser?.shouldPreferForDesktopScreenshot
+        ? deps.hostBrowser.shouldPreferForDesktopScreenshot(visibleWaylandWins.length)
+        : visibleWaylandWins.length === 0);
+
+    if (preferHostBrowser && deps.hostBrowser) {
+      for (const quality of [36, 22]) {
+        const cdpShot = await deps.hostBrowser
+          .cdpCommand<{ data?: string }>('Page.captureScreenshot', {
+            format: 'jpeg',
+            quality,
+          })
+          .catch(() => null);
+        const b64 =
+          cdpShot?.ok && typeof cdpShot.result?.data === 'string' ? cdpShot.result.data : '';
+        if (b64) {
+          const byteLen = Buffer.byteLength(b64, 'base64');
+          if (byteLen > 0 && byteLen <= GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES) {
+            return {
+              mimeType: 'image/jpeg',
+              data: b64,
+            };
+          }
+        }
+      }
+    }
+
     if (shadow) {
       const vmStatus = deps.getVmStatus ? await deps.getVmStatus().catch(() => null) : null;
       const canCaptureShadow =
@@ -224,18 +262,52 @@ export function createManagedLiveWebSocketController(
     return null;
   };
 
-  const buildStageExtras = (): GeminiLiveStageExtras => {
+  const buildStageExtras = async (): Promise<GeminiLiveStageExtras> => {
     const observeBlocked = isExplicitPrivacyTakeoverActive(deps.arbiter);
     const shadow = observeBlocked ? undefined : deps.getShadow?.();
     const rawWindows = shadow ? shadow.windows() : [];
+    const visibleWaylandCount = rawWindows.filter(
+      (w) => !w.hidden && !w.minimized && w.width > 0 && w.height > 0,
+    ).length;
+    const hostBrowserForeground =
+      !observeBlocked &&
+      Boolean(deps.hostBrowser?.isRunning()) &&
+      (deps.hostBrowser?.shouldPreferForDesktopScreenshot
+        ? deps.hostBrowser.shouldPreferForDesktopScreenshot(visibleWaylandCount)
+        : visibleWaylandCount === 0);
+
     const openWindows = rawWindows
       .filter((w) => !w.hidden)
       .slice(0, 12)
       .map((w, idx) => ({
         ...(w.appId ? { appId: w.appId } : {}),
         ...(w.title ? { title: redactSecretText(w.title).slice(0, 140) } : {}),
-        active: idx === 0 && !w.minimized,
+        active: !hostBrowserForeground && idx === 0 && !w.minimized,
       }));
+
+    if (!observeBlocked && deps.hostBrowser?.isRunning()) {
+      const targets = await deps.hostBrowser.cdpTargets().catch(() => []);
+      const pageTargets = targets.filter(
+        (t) =>
+          t.type === 'page' &&
+          !t.url.startsWith('devtools://') &&
+          !t.url.startsWith('chrome-extension://'),
+      );
+      for (let i = 0; i < Math.min(4, pageTargets.length); i += 1) {
+        const pt = pageTargets[i]!;
+        const cleanTitle = redactSecretText(pt.title || pt.url).slice(0, 140);
+        const entry = {
+          appId: 'chromium',
+          ...(cleanTitle ? { title: cleanTitle } : {}),
+          active: hostBrowserForeground && i === 0,
+        };
+        if (hostBrowserForeground && i === 0) {
+          openWindows.unshift(entry);
+        } else {
+          openWindows.push(entry);
+        }
+      }
+    }
 
     const rawOutputs = deps.listRecentOutputs?.() ?? [];
     const recentOutputs = rawOutputs.slice(0, 8).map((item) => ({
@@ -244,7 +316,7 @@ export function createManagedLiveWebSocketController(
     }));
 
     return {
-      openWindows,
+      openWindows: openWindows.slice(0, 12),
       ...(recentOutputs.length > 0 ? { recentOutputs } : {}),
     };
   };
@@ -327,6 +399,17 @@ export function createManagedLiveWebSocketController(
       deps.stageVisionIntervalMs ?? STAGE_VISION_INTERVAL_MS,
     );
 
+    let pushImmediateStageFrameHook: (() => void) | null = null;
+    const reflexActuators = createLiveReflexActuators({
+      arbiter: deps.arbiter,
+      vm: deps.vm,
+      hostBrowser: deps.hostBrowser,
+      getShadow: deps.getShadow,
+      onAfterVisualMutation: () => {
+        pushImmediateStageFrameHook?.();
+      },
+    });
+
     const transport = new GeminiLiveDuplexTransport({
       ...(requestedModel ? { model: requestedModel } : {}),
       preferredMode,
@@ -358,6 +441,9 @@ export function createManagedLiveWebSocketController(
         });
       },
       workerBridge: {
+        openUrlOrApp: (input) => reflexActuators.openUrlOrApp(input),
+        browserAction: (input) => reflexActuators.browserAction(input),
+        desktopInput: (input) => reflexActuators.desktopInput(input),
         dispatchOrSteer: async ({ instruction, mode }) => {
           const cleanInstruction = instruction.trim();
           let currentSession = deps.host.getSession(activeSessionId);
@@ -777,10 +863,13 @@ export function createManagedLiveWebSocketController(
       return;
     }
 
-    // Stream 1 FPS desktop stage frames directly from host ShadowCompositor (< 44 KiB JPEG)
+    // Stream 1 FPS desktop stage frames directly from host ShadowCompositor / HostBrowser (< 44 KiB JPEG)
     const pushLiveStageVisionFrame = (force = false): void => {
-      if (cleanedUp || stageVisionInFlight || !transport.connected) return;
-      stageVisionInFlight = true;
+      if (cleanedUp || !transport.connected) return;
+      if (!force && stageVisionInFlight) return;
+      if (!force) {
+        stageVisionInFlight = true;
+      }
       void captureCompactStageJpeg(activeSessionId)
         .then((frame) => {
           if (
@@ -794,9 +883,12 @@ export function createManagedLiveWebSocketController(
         })
         .catch(() => undefined)
         .finally(() => {
-          stageVisionInFlight = false;
+          if (!force) {
+            stageVisionInFlight = false;
+          }
         });
     };
+    pushImmediateStageFrameHook = () => pushLiveStageVisionFrame(true);
 
     // Push an immediate t=0 desktop JPEG frame right after `transport.attach(...)` succeeds!
     pushLiveStageVisionFrame(true);

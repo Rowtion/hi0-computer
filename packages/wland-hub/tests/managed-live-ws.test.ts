@@ -6,7 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import WebSocket, { WebSocketServer } from 'ws';
-import { isAllowedLiveWebSocketOrigin } from '../src/managed-live-ws.js';
+import {
+  attachManagedLiveWebSocketUpgrade,
+  isAllowedLiveWebSocketOrigin,
+} from '../src/managed-live-ws.js';
 import { createHubServer } from '../src/server.js';
 
 const tempDirs: string[] = [];
@@ -467,6 +470,347 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       eventsAfter.filter((e) => e.type === 'turn.started').length >= 2,
       'Expected a real second turn.started event on the cancelled session',
     );
+    clientWs.close();
+  });
+
+  it('executes millisecond fast-reflex tools (open_url_or_app, browser_action, desktop_input), supports ?model=gemini-live-1, pushes fresh stage frames, and enforces locked takeover fence', async () => {
+    const baseDir = makeTempDir('hub-reflex');
+    const workspaceDir = makeTempDir('ws-reflex');
+    const upstreamMessages: Record<string, unknown>[] = [];
+    let upstreamClient: WebSocket | null = null;
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+
+    upstreamWss.on('connection', (sock) => {
+      upstreamClient = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamMessages.push(parsed);
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_hub_reflex_01',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    let activeUrl = 'https://example.com';
+    let scrollY = 0;
+    const launchedApps: Array<{ app: string; args?: string[] }> = [];
+    const pointerCalls: Array<Record<string, unknown>> = [];
+    const typedTexts: string[] = [];
+    const reflexJpeg = Buffer.alloc(480, 0xc9).toString('base64');
+
+    const mockShadow = {
+      ensureConnected: async () => ({}),
+      windows: () => [
+        {
+          key: 'win_1',
+          appId: 'chromium',
+          title: 'Hacker News',
+          x: 0,
+          y: 0,
+          width: 1280,
+          height: 800,
+          focused: true,
+          minimized: false,
+          maximized: true,
+          hidden: false,
+        },
+      ],
+      windowAction: async () => ({}),
+      pointerAction: async (params: Record<string, unknown>) => {
+        pointerCalls.push(params);
+      },
+      typeText: async (txt: string) => {
+        typedTexts.push(txt);
+        return { method: 'wland_type' as const };
+      },
+      screenshotEncoded: async () => ({
+        mimeType: 'image/jpeg',
+        data: Buffer.from(reflexJpeg, 'base64'),
+        width: 640,
+        height: 400,
+      }),
+    };
+
+    const mockVm = {
+      displayPort: 28080,
+      launcherPort: 28081,
+      status: async () => ({
+        runtime: 'apple-container' as const,
+        vmName: 'mock-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir,
+        apps: [],
+      }),
+      ensureRunning: async () => ({
+        runtime: 'apple-container' as const,
+        vmName: 'mock-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir,
+        apps: [],
+      }),
+      stop: async () => ({
+        runtime: 'apple-container' as const,
+        vmName: 'mock-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: false,
+        waylandReady: false,
+        workspaceDir,
+        apps: [],
+      }),
+      reset: async () => ({
+        runtime: 'apple-container' as const,
+        vmName: 'mock-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir,
+        apps: [],
+      }),
+      launchApp: async (app: string, args?: string[]) => {
+        launchedApps.push({ app, args });
+        return { ok: true, app, pid: 1234 };
+      },
+      cdpTargets: async () => [
+        {
+          targetId: 'tab_1',
+          type: 'page',
+          title: 'Hacker News',
+          url: activeUrl,
+        },
+      ],
+      cdpCommand: async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'Page.navigate') {
+          activeUrl = String(params?.url ?? activeUrl);
+          return { ok: true, targetId: 'tab_1', result: {} };
+        }
+        if (method === 'Runtime.evaluate') {
+          const expr = String(params?.expression ?? '');
+          if (expr.includes('window.scrollBy')) {
+            scrollY += 560;
+            return {
+              ok: true,
+              result: {
+                result: {
+                  value: {
+                    url: activeUrl,
+                    title: 'Hacker News',
+                    scrollY,
+                    maxScrollY: 2400,
+                  },
+                },
+              },
+            };
+          }
+          if (expr.includes('best.click()')) {
+            activeUrl = 'https://news.ycombinator.com/newest';
+            return {
+              ok: true,
+              result: {
+                result: {
+                  value: {
+                    found: true,
+                    clickedText: 'new',
+                    prevUrl: 'https://news.ycombinator.com/',
+                  },
+                },
+              },
+            };
+          }
+          return {
+            ok: true,
+            result: {
+              result: {
+                value: {
+                  readyState: 'complete',
+                  url: activeUrl,
+                  title: 'Hacker News',
+                  headings: ['Hacker News'],
+                  topItems: ['Show HN: Sub-100ms Live Duplex Reflex on Hi0'],
+                },
+              },
+            },
+          };
+        }
+        return { ok: true, result: {} };
+      },
+    };
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      hostBrowser: null,
+      vm: mockVm as unknown as Parameters<typeof createHubServer>[0]['vm'],
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyReflexTestKey_001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const liveHttp = createServer();
+    await new Promise<void>((r) => liveHttp.listen(0, '127.0.0.1', r));
+    const livePort = (liveHttp.address() as AddressInfo).port;
+    const liveCtrl = attachManagedLiveWebSocketUpgrade(liveHttp, {
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      getShadow: () => mockShadow as never,
+      vm: mockVm,
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((r) => liveHttp.close(() => r()));
+    });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${livePort}/api/managed/live?model=gemini-live-1`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${livePort}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (d) => {
+      browserMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready'),
+      2_500,
+      'live.ready with gemini-live-1',
+    );
+    const ready = browserMsgs.find((m) => m.type === 'live.ready')!;
+    assert.equal(ready.model, 'gemini-live-1');
+
+    // Unlocked casual hover (`HUMAN_TAKEOVER`, `locked: false`) allows first-party reflex tools
+    hub.arbiter.takeover('local-console', { locked: false });
+    assert.ok(upstreamClient);
+
+    const getFnResult = async (callId: string): Promise<Record<string, unknown>> => {
+      await waitForCondition(
+        () =>
+          upstreamMessages.some(
+            (m) => m.event_type === 'function_result' && m.call_id === callId,
+          ),
+        1_500,
+        `function_result for ${callId}`,
+      );
+      const msg = upstreamMessages.find(
+        (m) => m.event_type === 'function_result' && m.call_id === callId,
+      )!;
+      return JSON.parse(String(msg.result)) as Record<string, unknown>;
+    };
+
+    const videoCountBefore = upstreamMessages.filter(
+      (m) => m.event_type === 'input.video.append',
+    ).length;
+
+    (upstreamClient as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'reflex_open_url',
+        name: 'open_url_or_app',
+        arguments: { url: 'news.ycombinator.com' },
+      }),
+    );
+    const openRes = await getFnResult('reflex_open_url');
+    assert.equal(openRes.ok, true);
+    assert.equal(openRes.url, 'https://news.ycombinator.com/');
+    assert.equal(openRes.pageTitle, 'Hacker News');
+    assert.ok(Number(openRes.elapsedMs) < 250);
+    assert.deepEqual(openRes.topHeadlinesOrTextPreview, [
+      'Show HN: Sub-100ms Live Duplex Reflex on Hi0',
+    ]);
+
+    await waitForCondition(
+      () =>
+        upstreamMessages.filter((m) => m.event_type === 'input.video.append').length >
+        videoCountBefore,
+      1_000,
+      'immediate forced video frame pushed after open_url_or_app',
+    );
+
+    (upstreamClient as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'reflex_open_app',
+        name: 'open_url_or_app',
+        arguments: { app: 'terminal' },
+      }),
+    );
+    const appRes = await getFnResult('reflex_open_app');
+    assert.equal(appRes.ok, true);
+    assert.equal(launchedApps[0]?.app, 'foot');
+
+    (upstreamClient as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'reflex_scroll',
+        name: 'browser_action',
+        arguments: { action: 'scroll', direction: 'down', amount: 560 },
+      }),
+    );
+    const scrollRes = await getFnResult('reflex_scroll');
+    assert.equal(scrollRes.ok, true);
+    assert.equal(scrollRes.scrollY, 560);
+    assert.ok(Number(scrollRes.elapsedMs) < 100);
+
+    (upstreamClient as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'reflex_key',
+        name: 'desktop_input',
+        arguments: { action: 'key', key: 'ArrowUp' },
+      }),
+    );
+    const keyRes = await getFnResult('reflex_key');
+    assert.equal(keyRes.ok, true);
+    assert.equal(pointerCalls[0]?.key, 'ArrowUp');
+
+    // Locked HUMAN_TAKEOVER MUST immediately fail closed with HUMAN_IN_CONTROL!
+    hub.arbiter.takeover('local-console', { locked: true });
+    (upstreamClient as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'reflex_blocked_locked',
+        name: 'desktop_input',
+        arguments: { action: 'type', text: 'should-not-type' },
+      }),
+    );
+    const blockedRes = await getFnResult('reflex_blocked_locked');
+    assert.equal(blockedRes.ok, false);
+    assert.equal(blockedRes.code, 'HUMAN_IN_CONTROL');
+    assert.equal(typedTexts.length, 0);
+
     clientWs.close();
   });
 });
