@@ -74,6 +74,13 @@ export interface LiveVoiceCaption {
   updatedAt: number;
 }
 
+export interface LiveVoiceRecentToolCall {
+  callId: string;
+  name: string;
+  status: 'completed' | 'error';
+  updatedAt: number;
+}
+
 export interface UseLiveDuplexVoiceOptions {
   sessionId: string | null;
   configured: boolean;
@@ -87,6 +94,7 @@ export interface UseLiveDuplexVoiceResult {
   caption: LiveVoiceCaption | null;
   userCaption: LiveVoiceCaption | null;
   assistantCaption: LiveVoiceCaption | null;
+  recentToolCall: LiveVoiceRecentToolCall | null;
   error: string | null;
   errorCode: string | null;
   activeModel: string | null;
@@ -322,6 +330,7 @@ export function useLiveDuplexVoice(
   const [caption, setCaption] = useState<LiveVoiceCaption | null>(null);
   const [userCaption, setUserCaption] = useState<LiveVoiceCaption | null>(null);
   const [assistantCaption, setAssistantCaption] = useState<LiveVoiceCaption | null>(null);
+  const [recentToolCall, setRecentToolCall] = useState<LiveVoiceRecentToolCall | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [activeModel, setActiveModel] = useState<string | null>(null);
@@ -342,6 +351,7 @@ export function useLiveDuplexVoice(
   const pumpTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const userCaptionFadeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const assistantCaptionFadeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toolCallFadeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const outputSampleRateRef = useRef<number>(DEFAULT_OUTPUT_SAMPLE_RATE_HZ);
   const lastInterruptSentAtRef = useRef<number>(0);
 
@@ -360,6 +370,10 @@ export function useLiveDuplexVoice(
     if (assistantCaptionFadeTimerRef.current) {
       clearTimeout(assistantCaptionFadeTimerRef.current);
       assistantCaptionFadeTimerRef.current = null;
+    }
+    if (toolCallFadeTimerRef.current) {
+      clearTimeout(toolCallFadeTimerRef.current);
+      toolCallFadeTimerRef.current = null;
     }
   }, []);
 
@@ -608,6 +622,7 @@ export function useLiveDuplexVoice(
     if (!mountedRef.current) return;
     setStatus('idle');
     setVoiceLevel(0);
+    setRecentToolCall(null);
     setActiveModel(null);
   }, [releaseAllResources]);
 
@@ -936,6 +951,35 @@ export function useLiveDuplexVoice(
             }
             return;
           }
+          case 'tool.call': {
+            const name = typeof msg.name === 'string' ? msg.name.trim() : '';
+            if (!name) return;
+            const callId =
+              typeof msg.callId === 'string' && msg.callId.trim()
+                ? msg.callId.trim()
+                : `ltc_${Date.now()}`;
+            const toolStatus: 'completed' | 'error' =
+              msg.status === 'error' ? 'error' : 'completed';
+            const now = Date.now();
+            setRecentToolCall({
+              callId,
+              name,
+              status: toolStatus,
+              updatedAt: now,
+            });
+            if (toolCallFadeTimerRef.current) {
+              clearTimeout(toolCallFadeTimerRef.current);
+            }
+            toolCallFadeTimerRef.current = setTimeout(
+              () => {
+                toolCallFadeTimerRef.current = null;
+                if (!mountedRef.current) return;
+                setRecentToolCall((prev) => (prev && prev.updatedAt === now ? null : prev));
+              },
+              toolStatus === 'error' ? 1_600 : 1_200,
+            );
+            return;
+          }
           case 'live.error': {
             const code = typeof msg.code === 'string' ? msg.code : 'live_error';
             const errText =
@@ -1049,6 +1093,7 @@ export function useLiveDuplexVoice(
     caption,
     userCaption,
     assistantCaption,
+    recentToolCall,
     error,
     errorCode,
     activeModel,

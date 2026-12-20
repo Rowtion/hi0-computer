@@ -38,6 +38,7 @@ import { AgentModelsSettingsSection } from './AgentModelsSettingsSection';
 import { ConnectorsSettingsSection } from './ConnectorsSettingsSection';
 import { McpSettingsSection } from './McpSettingsSection';
 import { ResourcesSettingsSection } from './ResourcesSettingsSection';
+import { OrbAppearanceSettingsSection } from './OrbAppearanceSettingsSection';
 import { WallpaperSettingsSection } from './WallpaperSettingsSection';
 import { UninstallSection } from './UninstallSection';
 import thirdPartyNoticesRaw from '../../../../THIRD_PARTY_NOTICES.md?raw';
@@ -1005,6 +1006,11 @@ export function SettingsModal({
                         </div>
                       </div>
                     </div>
+
+                    <OrbAppearanceSettingsSection
+                      active={open && currentRoute === 'appearance'}
+                      theme={theme}
+                    />
 
                     <WallpaperSettingsSection
                       active={open && currentRoute === 'appearance'}

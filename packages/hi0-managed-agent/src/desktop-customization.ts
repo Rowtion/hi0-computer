@@ -7,11 +7,22 @@ import {
   type Hi0UiDocument,
 } from './intelligent-ui-spec.js';
 
-export type AgentOrbPreset = 'ink' | 'cloud' | 'slate' | 'cobalt' | 'jade' | 'amber' | 'custom';
-export type AgentOrbEyeStyle = 'dot' | 'oval' | 'happy' | 'calm' | 'spark';
+export type AgentOrbPreset =
+  | 'ink'
+  | 'cloud'
+  | 'auto'
+  | 'nebula'
+  | 'slate'
+  | 'cobalt'
+  | 'jade'
+  | 'amber'
+  | 'custom';
+export type AgentOrbEyeStyle = 'capsule' | 'dot' | 'oval' | 'happy' | 'calm' | 'spark';
+export type AgentOrbSilhouette = 'sphere' | 'nebula';
 
 export interface AgentOrbStyle {
   preset: AgentOrbPreset;
+  silhouette?: AgentOrbSilhouette;
   bodyColor: string;
   accentColor: string;
   eyeColor: string;
@@ -22,11 +33,13 @@ export interface AgentOrbStyle {
 
 export interface OrbPresetDefinition extends AgentOrbStyle {
   preset: Exclude<AgentOrbPreset, 'custom'>;
+  silhouette: AgentOrbSilhouette;
   label: string;
   description: string;
 }
 
 export const ORB_EYE_STYLES: readonly AgentOrbEyeStyle[] = [
+  'capsule',
   'dot',
   'oval',
   'happy',
@@ -34,77 +47,110 @@ export const ORB_EYE_STYLES: readonly AgentOrbEyeStyle[] = [
   'spark',
 ] as const;
 
+export const ORB_SILHOUETTES: readonly AgentOrbSilhouette[] = ['sphere', 'nebula'] as const;
+
 export const ORB_PRESET_DEFINITIONS: readonly OrbPresetDefinition[] = [
   {
     preset: 'ink',
-    label: 'Ink Black',
-    description: 'Matte sumi-ink velvet sphere with pure white eyes.',
+    silhouette: 'sphere',
+    label: 'Sumi Ink',
+    description: '1:1 crisp-top sumi-ink black sphere with 3D floating white capsule eyes.',
     bodyColor: '#07080d',
     accentColor: '#2c3244',
     eyeColor: '#ffffff',
-    eyeStyle: 'dot',
-    mistSoftness: 0.55,
+    eyeStyle: 'capsule',
+    mistSoftness: 0.58,
     auraIntensity: 0,
   },
   {
     preset: 'cloud',
+    silhouette: 'sphere',
     label: 'Cloud White',
-    description: 'Soft porcelain white sphere with deep obsidian eyes.',
+    description: '1:1 porcelain white sphere with 3D floating sumi-ink capsule eyes.',
     bodyColor: '#ffffff',
-    accentColor: '#d9e0ec',
+    accentColor: '#d6dfee',
     eyeColor: '#0d1017',
-    eyeStyle: 'dot',
-    mistSoftness: 0.55,
+    eyeStyle: 'capsule',
+    mistSoftness: 0.58,
     auraIntensity: 0,
   },
   {
+    preset: 'auto',
+    silhouette: 'sphere',
+    label: 'Match Theme',
+    description: 'Automatically switches between Cloud White (light) and Sumi Ink (dark).',
+    bodyColor: '#ffffff',
+    accentColor: '#d6dfee',
+    eyeColor: '#0d1017',
+    eyeStyle: 'capsule',
+    mistSoftness: 0.58,
+    auraIntensity: 0,
+  },
+  {
+    preset: 'nebula',
+    silhouette: 'nebula',
+    label: 'Nebula Ring',
+    description: 'Custom signature dark ink sphere encircled by a 3D banked nebula ring.',
+    bodyColor: '#07080d',
+    accentColor: '#5c9eff',
+    eyeColor: '#ffffff',
+    eyeStyle: 'capsule',
+    mistSoftness: 0.58,
+    auraIntensity: 0.24,
+  },
+  {
     preset: 'slate',
+    silhouette: 'sphere',
     label: 'Quiet Slate',
-    description: 'Understated warm charcoal-slate sphere with crisp snow eyes.',
+    description: 'Understated warm charcoal-slate sphere with crisp snow capsule eyes.',
     bodyColor: '#293140',
     accentColor: '#7a8ca8',
     eyeColor: '#f8fafc',
-    eyeStyle: 'dot',
-    mistSoftness: 0.5,
+    eyeStyle: 'capsule',
+    mistSoftness: 0.52,
     auraIntensity: 0.14,
   },
   {
     preset: 'cobalt',
+    silhouette: 'sphere',
     label: 'Deep Cobalt',
     description: 'Midnight indigo sphere with soft azure silk highlight.',
     bodyColor: '#132a52',
     accentColor: '#5c9eff',
     eyeColor: '#f4f9ff',
-    eyeStyle: 'dot',
-    mistSoftness: 0.55,
+    eyeStyle: 'capsule',
+    mistSoftness: 0.56,
     auraIntensity: 0.24,
   },
   {
     preset: 'jade',
+    silhouette: 'sphere',
     label: 'Celadon Mist',
-    description: 'Pale celadon porcelain sphere with deep pine-ink eyes.',
+    description: 'Pale celadon porcelain sphere with deep pine-ink capsule eyes.',
     bodyColor: '#e7f2ed',
     accentColor: '#72b89e',
     eyeColor: '#102620',
-    eyeStyle: 'dot',
-    mistSoftness: 0.55,
+    eyeStyle: 'capsule',
+    mistSoftness: 0.56,
     auraIntensity: 0.18,
   },
   {
     preset: 'amber',
+    silhouette: 'sphere',
     label: 'Warm Amber',
-    description: 'Creamy sunlit ivory sphere with warm espresso eyes.',
+    description: 'Creamy sunlit ivory sphere with warm espresso capsule eyes.',
     bodyColor: '#fbf1e2',
     accentColor: '#e5a454',
     eyeColor: '#24180c',
-    eyeStyle: 'dot',
-    mistSoftness: 0.5,
+    eyeStyle: 'capsule',
+    mistSoftness: 0.52,
     auraIntensity: 0.2,
   },
 ] as const;
 
 export const DEFAULT_ORB_STYLE: AgentOrbStyle = {
   preset: ORB_PRESET_DEFINITIONS[0].preset,
+  silhouette: ORB_PRESET_DEFINITIONS[0].silhouette,
   bodyColor: ORB_PRESET_DEFINITIONS[0].bodyColor,
   accentColor: ORB_PRESET_DEFINITIONS[0].accentColor,
   eyeColor: ORB_PRESET_DEFINITIONS[0].eyeColor,
@@ -222,9 +268,16 @@ export function normalizeOrbStyle(
   const presetDef = ORB_PRESET_DEFINITIONS.find((item) => item.preset === presetKey);
   const base: AgentOrbStyle = presetDef ? { ...presetDef } : { ...previous };
 
-  const bodyColor = normalizeHexColor(patch.bodyColor);
-  const accentColor = normalizeHexColor(patch.accentColor);
+  const rawBodyColor = normalizeHexColor(patch.bodyColor);
+  const rawAccentColor = normalizeHexColor(patch.accentColor);
   const eyeColor = normalizeHexColor(patch.eyeColor);
+
+  // Seamless migration for legacy v0.4 default hex values (#040509 -> #07080d, #d9e0ec -> #d6dfee)
+  const bodyColor =
+    presetKey === 'ink' && rawBodyColor === '#040509' ? base.bodyColor : rawBodyColor;
+  const accentColor =
+    presetKey === 'cloud' && rawAccentColor === '#d9e0ec' ? base.accentColor : rawAccentColor;
+
   const hasCustomColorOverride = Boolean(
     (bodyColor && bodyColor !== base.bodyColor) ||
       (accentColor && accentColor !== base.accentColor) ||
@@ -258,8 +311,21 @@ export function normalizeOrbStyle(
           ? 'custom'
           : base.preset;
 
+  const rawSilhouette = typeof patch.silhouette === 'string' ? patch.silhouette.trim().toLowerCase() : '';
+  const silhouette: AgentOrbSilhouette =
+    rawSilhouette === 'nebula'
+      ? 'nebula'
+      : rawSilhouette === 'sphere'
+        ? 'sphere'
+        : presetDef
+          ? presetDef.silhouette
+          : base.silhouette === 'nebula'
+            ? 'nebula'
+            : 'sphere';
+
   return {
     preset,
+    silhouette,
     bodyColor: bodyColor ?? base.bodyColor,
     accentColor: accentColor ?? base.accentColor,
     eyeColor: eyeColor ?? base.eyeColor,
@@ -665,25 +731,31 @@ export function createDesktopCustomizationTools(
         },
         preset: {
           type: 'string',
-          enum: ['ink', 'cloud', 'slate', 'cobalt', 'jade', 'amber', 'custom'],
-          description: 'Built-in sculptural material preset or "custom".',
+          enum: ['ink', 'cloud', 'auto', 'nebula', 'slate', 'cobalt', 'jade', 'amber', 'custom'],
+          description:
+            'Built-in Spirit Orb preset ("ink" black sphere, "cloud" white sphere, "auto" match light/dark theme, "nebula" 3D orbital nebula-ring sphere, or color variants) or "custom".',
+        },
+        silhouette: {
+          type: 'string',
+          enum: ['sphere', 'nebula'],
+          description: 'Orb geometry: "sphere" (1:1 crisp-top sumi-ink sphere) or "nebula" (with 3D orbital ring).',
         },
         bodyColor: {
           type: 'string',
-          description: 'Optional hex color (#RRGGBB) for the matte sphere body.',
+          description: 'Optional hex color (#RRGGBB) for the sphere body.',
         },
         accentColor: {
           type: 'string',
-          description: 'Optional hex color (#RRGGBB) for subtle silk rim highlight.',
+          description: 'Optional hex color (#RRGGBB) for subtle rim highlight.',
         },
         eyeColor: {
           type: 'string',
-          description: 'Optional hex color (#RRGGBB) for the vector eyes.',
+          description: 'Optional hex color (#RRGGBB) for the 3D floating capsule eyes.',
         },
         eyeStyle: {
           type: 'string',
-          enum: ['dot', 'oval', 'happy', 'calm', 'spark'],
-          description: 'Eye shape expression.',
+          enum: ['capsule', 'dot', 'oval', 'happy', 'calm', 'spark'],
+          description: 'Eye shape (default "capsule").',
         },
         mistSoftness: {
           type: 'number',
@@ -715,6 +787,9 @@ export function createDesktopCustomizationTools(
       const updated = store.updateOrbStyle({
         ...(typeof input.preset === 'string'
           ? { preset: input.preset as AgentOrbPreset }
+          : {}),
+        ...(typeof input.silhouette === 'string'
+          ? { silhouette: input.silhouette as AgentOrbSilhouette }
           : {}),
         ...(typeof input.bodyColor === 'string' ? { bodyColor: input.bodyColor } : {}),
         ...(typeof input.accentColor === 'string' ? { accentColor: input.accentColor } : {}),

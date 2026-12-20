@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   DEFAULT_ORB_STYLE,
   hexToRgb01,
-  normalizeClientOrbStyle,
   perceivedLuma,
+  resolveThemeAwareOrbStyle,
   type AgentOrbStyle,
 } from './orb-style';
 
@@ -23,8 +23,11 @@ export interface ResolveZeroOrbStateInput {
   sessionStatus?: string | null;
   isRunning?: boolean;
   hasError?: boolean;
+  /** Short-lived (~1.5s) wince reaction (`> <` + damped shake) on non-fatal step or voice errors. */
+  transientError?: boolean;
   needsYou?: boolean;
   isComposing?: boolean;
+  liveVoiceActive?: boolean;
   activeToolName?: string | null;
   activeToolInputPreview?: string | null;
   heartbeatPhase?: 'thinking' | 'generating_tool' | 'executing_tool' | null;
@@ -37,13 +40,19 @@ const SCANNING_TOOL_NAMES = new Set([
   'grep_files',
   'hi0_search',
   'connector_search_tools',
+  'get_live_stage_snapshot',
+  'get_live_stage_status',
 ]);
 
 const SCANNING_CODE_RE = /\b(observe|eval|screenshot|inspect|snapshot)\b/i;
 
 export function resolveZeroOrbState(input: ResolveZeroOrbStateInput): ZeroOrbState {
   const running = Boolean(input.isRunning) || input.sessionStatus === 'running';
-  if (input.sessionStatus === 'error' || Boolean(input.hasError && !running)) {
+  if (
+    input.sessionStatus === 'error' ||
+    Boolean(input.transientError) ||
+    Boolean(input.hasError && !running)
+  ) {
     return 'error';
   }
   if (
@@ -62,11 +71,17 @@ export function resolveZeroOrbState(input: ResolveZeroOrbStateInput): ZeroOrbSta
       if (tool === 'hi0_execute' && SCANNING_CODE_RE.test(input.activeToolInputPreview ?? '')) {
         return 'scanning';
       }
+      if (
+        tool === 'browser_action' &&
+        /\b(read_page|inspect|snapshot)\b/i.test(input.activeToolInputPreview ?? '')
+      ) {
+        return 'scanning';
+      }
       return 'acting';
     }
     return 'thinking';
   }
-  if (input.isComposing) {
+  if (input.isComposing || input.liveVoiceActive) {
     return 'composing';
   }
   return 'idle';
@@ -80,373 +95,379 @@ export interface ZeroSpiritOrbProps {
   voiceLevel?: number;
   /** Whether Live Duplex Voice mode is actively connected/listening. */
   liveVoiceActive?: boolean;
-  /** Milliseconds of inactivity in idle before gently tilting (~22°) and closing crescent eyes to nap. */
+  /** Milliseconds of inactivity in idle before gently tilting (+18 deg) and closing crescent eyes to nap. */
   sleepAfterMs?: number;
   /** Disable cursor proximity gaze & sleep timer for static settings preview swatches. */
   interactive?: boolean;
 }
 
 const DEFAULT_SLEEP_MS = 18_000;
-const SLEEP_TILT_RAD = (22 * Math.PI) / 180;
+const SLEEP_TILT_RAD = (18 * Math.PI) / 180;
+const NEEDS_YOU_TILT_RAD = (-10 * Math.PI) / 180;
+const LISTEN_TILT_RAD = (-6 * Math.PI) / 180;
+const FLOAT_DEPTH = 0.72;
 
-const VERT_QUAD = `
-attribute vec2 aPos;
-varying vec2 vUv;
-void main() {
-  vUv = aPos * 0.5 + 0.5;
-  gl_Position = vec4(aPos, 0.0, 1.0);
-}
-`;
+const EYE_THETA = 0.305;
+const EYE_PHI = -0.035;
+const LEFT_EYE_BASE = {
+  x: Math.sin(-EYE_THETA) * Math.cos(EYE_PHI),
+  y: Math.sin(EYE_PHI),
+  z: Math.cos(-EYE_THETA) * Math.cos(EYE_PHI),
+};
+const RIGHT_EYE_BASE = {
+  x: Math.sin(EYE_THETA) * Math.cos(EYE_PHI),
+  y: Math.sin(EYE_PHI),
+  z: Math.cos(EYE_THETA) * Math.cos(EYE_PHI),
+};
 
-const FRAG_SCENE = `
-precision highp float;
-varying vec2 vUv;
+const SCAN_SACCADES = [-0.35, -0.12, 0.13, 0.36] as const;
+const THINK_POSES = [
+  { yaw: -0.23, pitch: -0.26, roll: -0.08 },
+  { yaw: 0.23, pitch: -0.26, roll: 0.08 },
+  { yaw: 0.03, pitch: -0.30, roll: 0.02 },
+] as const;
 
-uniform float uTime;
-uniform vec3 uRot;
-uniform float uEnergy;
-uniform float uError;
-uniform float uDark;
-uniform vec3 uBodyColor;
-uniform vec3 uAccentColor;
-uniform float uMist;
-uniform float uAura;
-uniform float uSilhouette;
-uniform float uPrism;
-uniform float uScan;
-uniform float uAct;
-uniform float uNeedsYou;
-uniform float uCompose;
-uniform float uVoice;
-uniform float uCustomTint;
+// 100% pure ASCII GLSL shaders (Metal & WKWebView ANGLE compliant; zero negative-base pow calls)
+const VERT_QUAD = [
+  'attribute vec2 aPos;',
+  'varying vec2 vUv;',
+  'void main() {',
+  '  vUv = aPos * 0.5 + 0.5;',
+  '  gl_Position = vec4(aPos, 0.0, 1.0);',
+  '}',
+].join('\n');
 
-float hash(vec2 p) {
-  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
-}
+const FRAG_SCENE = [
+  'precision highp float;',
+  'varying vec2 vUv;',
+  'uniform float uTime;',
+  'uniform vec3 uRot;',
+  'uniform float uEnergy;',
+  'uniform float uError;',
+  'uniform float uDark;',
+  'uniform vec3 uBodyColor;',
+  'uniform vec3 uAccentColor;',
+  'uniform float uMist;',
+  'uniform float uAura;',
+  'uniform float uNebula;',
+  'uniform float uPrism;',
+  'uniform float uScan;',
+  'uniform float uAct;',
+  'uniform float uNeedsYou;',
+  'uniform float uCompose;',
+  'uniform float uSleep;',
+  'uniform float uVoice;',
+  'uniform vec3 uBands;',
+  '',
+  'float hash(vec2 p) {',
+  '  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);',
+  '}',
+  'float noise(vec2 p) {',
+  '  vec2 i = floor(p);',
+  '  vec2 f = fract(p);',
+  '  vec2 u = f * f * (3.0 - 2.0 * f);',
+  '  return mix(',
+  '    mix(hash(i + vec2(0.0, 0.0)), hash(i + vec2(1.0, 0.0)), u.x),',
+  '    mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),',
+  '    u.y',
+  '  );',
+  '}',
+  'float fbm(vec2 p) {',
+  '  float v = 0.0;',
+  '  float a = 0.5;',
+  '  mat2 m = mat2(0.80, -0.60, 0.60, 0.80);',
+  '  for (int i = 0; i < 3; i++) {',
+  '    v += a * noise(p);',
+  '    p = m * p * 2.02 + vec2(1.7, 9.2);',
+  '    a *= 0.5;',
+  '  }',
+  '  return v;',
+  '}',
+  'vec2 rotCCW(vec2 v, float a) {',
+  '  float c = cos(a), s = sin(a);',
+  '  return vec2(v.x * c - v.y * s, v.x * s + v.y * c);',
+  '}',
+  '',
+  'void main() {',
+  '  vec2 p = vUv * 2.0 - 1.0;',
+  '  p.y -= 0.025;',
+  '  vec2 pr = rotCCW(p, uRot.z);',
+  '  float t = uTime;',
+  '  float energy = uEnergy;',
+  '',
+  '  float nyCycle = fract(t * 0.72);',
+  '  float nb1 = (nyCycle - 0.13) / 0.055;',
+  '  float nb2 = (nyCycle - 0.29) / 0.065;',
+  '  float nyBeat = (exp(-nb1 * nb1) + 0.65 * exp(-nb2 * nb2)) * uNeedsYou;',
+  '',
+  '  float specialBeat = 1.0 + nyBeat * 0.016 + uVoice * 0.024;',
+  '  float pulse = (1.0 + sin(t * (1.05 + energy * 0.80)) * (0.009 + 0.006 * energy)) * specialBeat;',
+  '',
+  '  vec2 bodyPivot = vec2(sin(uRot.x) * 0.044, -sin(uRot.y) * 0.034) * pulse;',
+  '  vec2 qCenter = pr - bodyPivot;',
+  '',
+  '  float lowerMask = smoothstep(0.14, -0.56, qCenter.y);',
+  '  float turbSpeed = 1.0 + 0.60 * uPrism + 0.55 * uAct + 0.85 * uError + 0.60 * uVoice - 0.55 * uSleep;',
+  '  float mistScale = (0.26 + 0.95 * uMist + 0.30 * uVoice) * (1.0 - 0.30 * uSleep);',
+  '',
+  '  float breathX = (fbm(qCenter * 2.1 + vec2(t * 0.28 * turbSpeed, -t * 0.23 * turbSpeed)) - 0.5) * 0.042 * lowerMask * mistScale;',
+  '  float breathY = (fbm(qCenter * 2.0 + vec2(-t * 0.20 * turbSpeed, t * 0.30 * turbSpeed) + 3.7) - 0.5) * 0.038 * lowerMask * mistScale;',
+  '',
+  '  vec2 qBody = qCenter - vec2(breathX, breathY);',
+  '  float R = mix(0.456, 0.422, uNebula) * pulse;',
+  '',
+  '  float rPure = length(qCenter);',
+  '  float sdfPure = rPure - R;',
+  '',
+  '  float inkWisp = (fbm(qBody * 3.3 + vec2(t * 0.24 * turbSpeed, -t * 0.28 * turbSpeed)) - 0.5)',
+  '    * 0.028 * lowerMask * lowerMask * mistScale;',
+  '  float sdfBody = length(qBody) + inkWisp - R;',
+  '',
+  '  float edgeWidth = mix(0.015, 0.026 + 0.070 * uMist, lowerMask);',
+  '  float bodyAlpha = 1.0 - smoothstep(-edgeWidth * 0.65, edgeWidth * 0.85, sdfBody);',
+  '',
+  '  float luma = dot(uBodyColor, vec3(0.2126, 0.7152, 0.0722));',
+  '  float isLight = smoothstep(0.45, 0.62, luma);',
+  '',
+  '  vec2 normXY = clamp(qBody / max(R, 0.001), -0.99, 0.99);',
+  '  float nz = sqrt(max(0.005, 1.0 - dot(normXY, normXY)));',
+  '  vec3 worldN = normalize(vec3(normXY.x, normXY.y, nz));',
+  '  vec3 lightDir = normalize(vec3(-0.28 + sin(uRot.x) * 0.22, 0.50 - sin(uRot.y) * 0.20, 0.82));',
+  '  float diff = clamp(dot(worldN, lightDir), 0.0, 1.0);',
+  '  float fresnel = pow(max(0.0, 1.0 - nz), 2.1);',
+  '',
+  '  vec3 lightBelly = mix(mix(vec3(0.912, 0.930, 0.958), uBodyColor * 0.93, uAura), uAccentColor, 0.14 + uAura * 0.12);',
+  '  vec3 lightShaded = mix(lightBelly, uBodyColor, smoothstep(0.04, 0.85, diff));',
+  '',
+  '  vec3 darkShaded = uBodyColor',
+  '    + mix(vec3(0.09, 0.105, 0.145), uAccentColor * 0.44, 0.55) * pow(max(0.0, diff), 2.1) * (0.72 + 0.28 * energy)',
+  '    + mix(vec3(0.26, 0.30, 0.38), uAccentColor, 0.4 + uAura * 0.3) * fresnel * max(uDark, uAura) * 0.32;',
+  '',
+  '  vec3 bodyCol = mix(darkShaded, lightShaded, isLight);',
+  '',
+  '  vec3 cCyan = vec3(0.16, 0.82, 0.96);',
+  '  vec3 cBlue = vec3(0.24, 0.54, 0.98);',
+  '  vec3 cViolet = vec3(0.56, 0.38, 0.98);',
+  '  vec3 cMagenta = vec3(0.92, 0.32, 0.64);',
+  '  vec3 cMint = vec3(0.22, 0.86, 0.74);',
+  '',
+  '  float angle = atan(qCenter.y + 0.0001, qCenter.x);',
+  '  float warp1 = fbm(qCenter * 2.4 + vec2(t * 0.26, -t * 0.20));',
+  '  float warp2 = fbm(qCenter * 2.3 + vec2(-t * 0.18, t * 0.24) + 5.1);',
+  '',
+  '  // Optional custom Archetype 4: True-3D front-over-back orbital Nebula Ring',
+  '  float backRingBand = 0.0;',
+  '  float frontRingBand = 0.0;',
+  '  float ringStream = 0.5;',
+  '  if (uNebula > 0.01) {',
+  '    float bankAngle = -0.25 - uRot.x * 0.22;',
+  '    vec2 qRing = rotCCW(qBody - vec2(0.0, -0.042), bankAngle);',
+  '    float pitchSquash = clamp(2.65 - sin(uRot.y) * 0.95, 1.65, 3.8);',
+  '    vec2 eCoord = vec2(qRing.x * 0.72, qRing.y * pitchSquash);',
+  '    float rOrbit = length(eCoord);',
+  '    float orbitAng = atan(eCoord.y + 0.0001, eCoord.x);',
+  '    float ringTurb = (fbm(vec2(cos(orbitAng), sin(orbitAng)) * 2.3 + vec2(t * 0.32, -t * 0.26)) - 0.5) * 0.036;',
+  '    float ringTargetR = (0.492 - 0.014 * uScan + 0.016 * uVoice) * pulse;',
+  '    float dRing = max(0.0, abs(rOrbit - ringTargetR + ringTurb) - (0.016 + 0.007 * uVoice) * pulse);',
+  '    float ringSpread = 0.042 + 0.016 * uVoice;',
+  '    float streamVel = 1.05 + 2.0 * energy + 1.3 * uAct + 1.7 * uScan;',
+  '    ringStream = 0.5 + 0.5 * cos(orbitAng * 2.0 - t * streamVel + warp1 * 1.4);',
+  '    float dRingN = dRing / ringSpread;',
+  '    float ringGlow = exp(-dRingN * dRingN) * (0.62 + 0.58 * ringStream) * uNebula;',
+  '    backRingBand = ringGlow * smoothstep(-0.04, 0.07, qRing.y);',
+  '    frontRingBand = ringGlow * smoothstep(0.05, -0.07, qRing.y);',
+  '  }',
+  '',
+  '  float idleSuppression = (1.0 - 0.82 * uSleep) * (1.0 - uNeedsYou * 0.92) * (1.0 - uError * 0.92) * (1.0 - uCompose * 0.72) * (1.0 - uAct * 0.65);',
+  '  float lowerEnv = smoothstep(0.12, -0.44, qCenter.y);',
+  '  vec2 dispAxis = rotCCW(vec2(-0.72, 0.48), sin(t * 0.34) * 0.45);',
+  '  float dIdleCool = abs(sdfBody + dot(dispAxis, vec2(0.022, -0.018)) + (warp1 - 0.5) * 0.028) / 0.058;',
+  '  float dIdleWarm = abs(sdfBody - dot(dispAxis, vec2(0.020, -0.016)) + (warp2 - 0.5) * 0.032) / 0.064;',
+  '  float idleCoolA = (exp(-dIdleCool * dIdleCool) * lowerEnv * 0.34 + backRingBand * 0.52) * idleSuppression;',
+  '  float idleWarmA = (exp(-dIdleWarm * dIdleWarm) * lowerEnv * 0.32 + backRingBand * 0.42) * idleSuppression;',
+  '',
+  '  float dOut360 = max(0.0, sdfPure + 0.008) + (warp1 - 0.5) * 0.014;',
+  '  float spread360 = 0.084 + 0.034 * uVoice + 0.018 * nyBeat + 0.014 * uPrism;',
+  '  float dN1 = dOut360 / spread360;',
+  '  float dN2 = max(0.0, sdfPure) / (spread360 * 1.72);',
+  '  float haloField360 = exp(-dN1 * dN1) + exp(-dN2 * dN2) * 0.42 + backRingBand * 0.65;',
+  '',
+  '  // 1) Listening: Restrained 360 aura + smooth voice-reactive bottom aurora swell',
+  '  float listenFlow = 0.5 + 0.5 * sin(angle - t * 1.2);',
+  '  vec3 baseListenCol = mix(cBlue, cCyan, listenFlow);',
+  '  float baseListenA = haloField360 * (0.38 + 0.28 * uVoice) * uCompose;',
+  '',
+  '  vec2 dirLow  = vec2(cos(-2.15 + sin(t * 1.2) * 0.16), sin(-2.15 + sin(t * 1.2) * 0.16));',
+  '  vec2 dirMid  = vec2(cos(-1.57 + sin(t * 1.5) * 0.12), sin(-1.57 + sin(t * 1.5) * 0.12));',
+  '  vec2 dirHigh = vec2(cos(-0.99 + cos(t * 1.3) * 0.16), sin(-0.99 + cos(t * 1.3) * 0.16));',
+  '  vec2 qDir = normalize(qCenter + vec2(0.0, 0.0001));',
+  '  float angLow  = pow(max(0.0, dot(qDir, dirLow)),  2.6);',
+  '  float angMid  = pow(max(0.0, dot(qDir, dirMid)),  2.3);',
+  '  float angHigh = pow(max(0.0, dot(qDir, dirHigh)), 2.6);',
+  '  float spLow  = 0.066 + 0.110 * uBands.x * uVoice;',
+  '  float spMid  = 0.072 + 0.132 * uBands.y * uVoice;',
+  '  float spHigh = 0.066 + 0.110 * uBands.z * uVoice;',
+  '  float rGlow = max(0.0, sdfBody + 0.020) + (warp1 - 0.5) * 0.022;',
+  '  float rLow = rGlow / spLow;',
+  '  float rMid = rGlow / spMid;',
+  '  float rHigh = rGlow / spHigh;',
+  '  float aLow  = exp(-rLow  * rLow)  * angLow  * (0.20 + 0.82 * uBands.x * uVoice) * uCompose;',
+  '  float aMid  = exp(-rMid  * rMid)  * angMid  * (0.24 + 0.90 * uBands.y * uVoice) * uCompose;',
+  '  float aHigh = exp(-rHigh * rHigh) * angHigh * (0.20 + 0.82 * uBands.z * uVoice) * uCompose;',
+  '  vec3 colLow  = mix(cViolet, cMagenta, 0.42);',
+  '  vec3 colMid  = mix(cCyan, cMint, 0.45);',
+  '  vec3 colHigh = mix(cBlue, cViolet, 0.55);',
+  '  float innerDepth = smoothstep(-0.22 - 0.12 * uVoice, 0.02, sdfBody) * smoothstep(0.06, -0.46, qCenter.y);',
+  '  float innerScale = mix(0.62, 0.42, isLight) * innerDepth;',
+  '  bodyCol = mix(bodyCol, colLow,  clamp(aLow  * innerScale, 0.0, 0.46));',
+  '  bodyCol = mix(bodyCol, colMid,  clamp(aMid  * innerScale, 0.0, 0.52));',
+  '  bodyCol = mix(bodyCol, colHigh, clamp(aHigh * innerScale, 0.0, 0.46));',
+  '',
+  '  // 2) Thinking: Deep contemplative cyan -> indigo -> violet 360 aurora',
+  '  float thinkWave1 = 0.5 + 0.5 * cos(angle - t * 1.65 + warp1 * 1.5);',
+  '  float thinkWave2 = 0.5 + 0.5 * sin(angle * 2.0 + t * 1.25 + warp2 * 1.4);',
+  '  vec3 thinkCol = mix(mix(cBlue, cCyan, thinkWave1), mix(cViolet, cMagenta, thinkWave2), 0.52);',
+  '  float thinkA = haloField360 * (0.52 + 0.36 * thinkWave1) * uPrism;',
+  '',
+  '  // 3) Scanning: Precision 360 optical ring + orbiting spotlight',
+  '  float radarAng = t * 3.4;',
+  '  float radarBeam = pow(max(0.0, 0.5 + 0.5 * cos(angle - radarAng)), 3.2);',
+  '  vec3 scanCol = mix(cBlue, vec3(0.36, 0.90, 1.0), radarBeam);',
+  '  float scanA = haloField360 * (0.34 + 0.60 * radarBeam) * uScan;',
+  '',
+  '  // 4) Acting: Restrained, non-pulsing pearl-silk & soft jade-indigo dual-ribbon glide',
+  '  float actStream = 0.5 + 0.5 * cos(angle * 2.0 - t * 2.5 + warp1 * 0.85);',
+  '  float actShift = 0.5 + 0.5 * sin(angle - t * 1.6 + warp2 * 0.75);',
+  '  vec3 actWarm = mix(vec3(0.84, 0.74, 0.96), vec3(0.62, 0.76, 0.98), actShift);',
+  '  vec3 actFresh = mix(cMint, vec3(0.42, 0.72, 0.96), 1.0 - actShift);',
+  '  vec3 actCol = mix(actWarm, actFresh, actStream);',
+  '  float actA = haloField360 * (0.44 + 0.28 * actStream) * uAct;',
+  '',
+  '  // 5) Needs You: Warm 360 golden-amber double-beat aura',
+  '  float ambWave = 0.5 + 0.5 * sin(angle - t * 0.9 + warp2);',
+  '  vec3 amberCol = mix(vec3(0.96, 0.56, 0.08), vec3(1.0, 0.80, 0.30), ambWave);',
+  '  float amberA = haloField360 * (0.68 + 0.34 * nyBeat) * uNeedsYou;',
+  '',
+  '  // 6) Error: Crisp 360 crimson-coral alert aura',
+  '  float errPulse = 0.74 + 0.26 * sin(t * 5.2);',
+  '  vec3 errCol = mix(vec3(0.88, 0.14, 0.25), vec3(0.99, 0.38, 0.45), 0.5 + 0.5 * cos(angle + warp1));',
+  '  float errA = haloField360 * (0.78 * errPulse) * uError;',
+  '',
+  '  float rim360 = smoothstep(-0.055, 0.008, sdfBody) * (0.35 + 0.65 * fresnel);',
+  '  float rimScale = mix(0.46, 0.22, isLight) * rim360;',
+  '  bodyCol = mix(bodyCol, baseListenCol, clamp(baseListenA * rimScale, 0.0, 0.22));',
+  '  bodyCol = mix(bodyCol, thinkCol, clamp(thinkA * rimScale, 0.0, 0.36));',
+  '  bodyCol = mix(bodyCol, scanCol, clamp(scanA * rimScale, 0.0, 0.34));',
+  '  bodyCol = mix(bodyCol, actCol, clamp(actA * rimScale, 0.0, 0.32));',
+  '  bodyCol = mix(bodyCol, amberCol, clamp(amberA * rimScale * 1.35, 0.0, 0.48));',
+  '  bodyCol = mix(bodyCol, errCol, clamp(errA * rimScale * 1.40, 0.0, 0.52));',
+  '',
+  '  float lowerKiss = smoothstep(-0.08, 0.02, sdfBody) * lowerMask * mix(0.45, 0.24, isLight);',
+  '  bodyCol = mix(bodyCol, cCyan, clamp(idleCoolA * lowerKiss, 0.0, 0.26));',
+  '  bodyCol = mix(bodyCol, cViolet, clamp(idleWarmA * lowerKiss, 0.0, 0.26));',
+  '',
+  '  if (frontRingBand > 0.004) {',
+  '    vec3 ringPalette = mix(mix(cBlue, cCyan, ringStream), mix(cViolet, cMagenta, 1.0 - ringStream), 0.46);',
+  '    ringPalette = mix(ringPalette, vec3(0.86, 0.96, 1.0), pow(max(0.0, ringStream), 3.0) * 0.40);',
+  '    ringPalette = mix(ringPalette, amberCol, uNeedsYou * 0.88);',
+  '    ringPalette = mix(ringPalette, errCol, uError * 0.88);',
+  '    float frontIntensity = clamp(frontRingBand * (0.58 + 0.32 * energy) * (1.0 - 0.35 * uSleep), 0.0, 0.86);',
+  '    bodyCol = mix(bodyCol, ringPalette, frontIntensity);',
+  '  }',
+  '',
+  '  vec3 livingPremul = colLow * (aLow * 0.82) + colMid * (aMid * 0.85) + colHigh * (aHigh * 0.82);',
+  '  float livingAlpha = aLow * 0.74 + aMid * 0.76 + aHigh * 0.74;',
+  '',
+  '  vec3 haloPremul =',
+  '    mix(cBlue, cCyan, 0.55) * (idleCoolA * 0.62) +',
+  '    mix(cViolet, cMagenta, 0.45) * (idleWarmA * 0.62) +',
+  '    baseListenCol * (baseListenA * 0.72) +',
+  '    livingPremul +',
+  '    thinkCol * (thinkA * 0.76) +',
+  '    scanCol * (scanA * 0.76) +',
+  '    actCol * (actA * 0.74) +',
+  '    amberCol * (amberA * 0.86) +',
+  '    errCol * (errA * 0.86);',
+  '',
+  '  float haloAlpha = clamp(',
+  '    idleCoolA * 0.55 + idleWarmA * 0.55 +',
+  '    baseListenA * 0.66 + livingAlpha +',
+  '    thinkA * 0.70 + scanA * 0.70 + actA * 0.68 +',
+  '    amberA * 0.82 + errA * 0.82,',
+  '    0.0,',
+  '    0.94',
+  '  );',
+  '',
+  '  vec3 outPremul = bodyCol * bodyAlpha + haloPremul * (1.0 - bodyAlpha);',
+  '  float outAlpha = clamp(bodyAlpha + haloAlpha * (1.0 - bodyAlpha), 0.0, 1.0);',
+  '  gl_FragColor = vec4(outPremul, outAlpha);',
+  '}',
+].join('\n');
 
-float noise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  vec2 u = f * f * (3.0 - 2.0 * f);
-  return mix(
-    mix(hash(i + vec2(0.0, 0.0)), hash(i + vec2(1.0, 0.0)), u.x),
-    mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
-    u.y
-  );
-}
-
-float fbm(vec2 p) {
-  float v = 0.0;
-  float a = 0.5;
-  mat2 m = mat2(0.80, -0.60, 0.60, 0.80);
-  for (int i = 0; i < 3; i++) {
-    v += a * noise(p);
-    p = m * p * 2.02 + vec2(1.7, 9.2);
-    a *= 0.5;
-  }
-  return v;
-}
-
-vec2 rotCCW(vec2 v, float a) {
-  float c = cos(a), s = sin(a);
-  return vec2(v.x * c - v.y * s, v.x * s + v.y * c);
-}
-
-vec3 rot3D(vec3 v, float yaw, float pitch) {
-  float cy = cos(yaw), sy = sin(yaw);
-  vec3 v1 = vec3(v.x * cy + v.z * sy, v.y, -v.x * sy + v.z * cy);
-  float cp = cos(pitch), sp = sin(pitch);
-  return vec3(v1.x, v1.y * cp - v1.z * sp, v1.y * sp + v1.z * cp);
-}
-
-float smin(float a, float b, float k) {
-  float h = clamp(0.5 + 0.5 * (b - a) / max(k, 0.0001), 0.0, 1.0);
-  return mix(b, a, h) - k * h * (1.0 - h);
-}
-
-// Exact 2D triangle signed distance (Inigo Quilez)
-float sdTriangle(vec2 p, vec2 p0, vec2 p1, vec2 p2) {
-  vec2 e0 = p1 - p0, e1 = p2 - p1, e2 = p0 - p2;
-  vec2 v0 = p - p0,  v1 = p - p1,  v2 = p - p2;
-  vec2 pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 0.00001), 0.0, 1.0);
-  vec2 pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 0.00001), 0.0, 1.0);
-  vec2 pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 0.00001), 0.0, 1.0);
-  float s = sign(e0.x * e2.y - e0.y * e2.x);
-  vec2 d = min(
-    min(
-      vec2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),
-      vec2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x))
-    ),
-    vec2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x))
-  );
-  return -sqrt(max(d.x, 0.0)) * sign(d.y);
-}
-
-float evalSilhouetteSdf(vec2 q, float pulse, float t, float energy) {
-  float dSphere = length(q) - 0.475 * pulse;
-  if (uSilhouette < 0.005) {
-    return dSphere;
-  }
-
-  // Wide plush cat/owl spirit head pivoting slightly forward in 3D so extreme gaze yaw keeps eyes inside the velvety cheek
-  vec2 headPivot = vec2(sin(uRot.x) * 0.068, -sin(uRot.y) * 0.045) * pulse;
-  vec2 qHead = q - vec2(0.0, 0.018) - headPivot;
-  vec2 headRad = vec2(0.456, 0.368) * pulse;
-  float dHead = (length(qHead / headRad) - 1.0) * min(headRad.x, headRad.y);
-
-  // Full rounded-triangle cat/owl spirit ears placed slightly behind the front eye plane (z = -0.10)
-  // so 3D yaw naturally juts the trailing ear wide and tucks the leading ear over the brow.
-  float twitchL = sin(t * 1.28) * 0.010 * (0.3 + 0.7 * energy);
-  float twitchR = cos(t * 1.16 + 1.1) * 0.010 * (0.3 + 0.7 * energy);
-
-  vec2 lA = rot3D(vec3(-0.408, -0.015, -0.05), uRot.x, uRot.y).xy * pulse;
-  vec2 lB = rot3D(vec3(-0.452 + twitchL, 0.462, -0.11), uRot.x, uRot.y).xy * pulse;
-  vec2 lC = rot3D(vec3(-0.012, 0.248, -0.07), uRot.x, uRot.y).xy * pulse;
-
-  vec2 rA = rot3D(vec3(0.408, -0.015, -0.05), uRot.x, uRot.y).xy * pulse;
-  vec2 rB = rot3D(vec3(0.452 + twitchR, 0.462, -0.11), uRot.x, uRot.y).xy * pulse;
-  vec2 rC = rot3D(vec3(0.012, 0.248, -0.07), uRot.x, uRot.y).xy * pulse;
-
-  float cornerR = 0.046 * pulse;
-  float dEarL = sdTriangle(q, lA, lB, lC) - cornerR;
-  float dEarR = sdTriangle(q, rA, rB, rC) - cornerR;
-
-  float dHeadEars = smin(dHead, min(dEarL, dEarR), 0.055 * pulse);
-
-  // Organic asymmetric lower ink-wisp tail lobe drifting gently below the right-center cheek
-  vec2 tailDrift = vec2(
-    0.125 + sin(t * 0.62) * 0.036 - uRot.x * 0.09,
-    -0.295 + cos(t * 0.52) * 0.024
-  ) * pulse;
-  vec2 qTail = q - tailDrift;
-  vec2 tailRad = vec2(0.225, 0.235) * pulse;
-  float dTail = (length(qTail / tailRad) - 1.0) * min(tailRad.x, tailRad.y);
-
-  float dSpirit = smin(dHeadEars, dTail, 0.185 * pulse);
-  return mix(dSphere, dSpirit, uSilhouette);
-}
-
-void main() {
-  vec2 p = vUv * 2.0 - 1.0;
-  p.y -= 0.02;
-
-  vec2 pr = rotCCW(p, uRot.z);
-
-  float t = uTime;
-  float energy = uEnergy;
-
-  // Keep upper ear peaks crisp & geometric while cheeks, crown valley & lower tail breathe like ink smoke
-  float earPeakMask = smoothstep(0.14, 0.36, pr.y) * smoothstep(0.15, 0.34, abs(pr.x)) * uSilhouette;
-  float smokeMask = clamp(1.0 - earPeakMask, 0.0, 1.0);
-  float lowerMask = smoothstep(0.20, -0.56, pr.y);
-  float mistScale = 0.30 + 0.95 * uMist + 0.24 * uVoice;
-
-  float breathX = (fbm(pr * 2.10 + vec2(t * 0.28, -t * 0.22)) - 0.5) * 0.048 * lowerMask * mistScale;
-  float breathY = (fbm(pr * 2.00 + vec2(-t * 0.20, t * 0.30) + 3.7) - 0.5) * 0.042 * lowerMask * mistScale;
-  float actBeat = 1.0 + sin(t * 4.2) * 0.014 * uAct;
-  float vocalBeat = 1.0 + uVoice * 0.052 + sin(t * 9.2) * 0.014 * uVoice;
-  float pulse = (1.0 + sin(t * (1.05 + energy * 1.05)) * (0.010 + 0.008 * energy)) * actBeat * vocalBeat;
-
-  vec2 q = pr - vec2(breathX, breathY) * smokeMask;
-
-  float rawSdf = evalSilhouetteSdf(q, pulse, t, energy);
-  float inkWisp = (fbm(q * 3.4 + vec2(t * 0.24, -t * 0.29)) - 0.5)
-    * (0.004 + 0.040 * lowerMask * smokeMask) * mistScale;
-  float sdf = rawSdf + inkWisp;
-
-  float luma = dot(uBodyColor, vec3(0.2126, 0.7152, 0.0722));
-  float isLight = smoothstep(0.45, 0.62, luma);
-
-  // Chromatic dispersion palette: electric cyan -> royal blue -> vivid violet -> warm magenta
-  vec3 cCyan = mix(vec3(0.13, 0.83, 0.94), uAccentColor, uCustomTint * 0.32);
-  vec3 cBlue = mix(vec3(0.23, 0.51, 0.96), uAccentColor, uCustomTint * 0.26);
-  vec3 cViolet = mix(vec3(0.55, 0.36, 0.96), uAccentColor, uCustomTint * 0.25);
-  vec3 cMagenta = mix(vec3(0.93, 0.28, 0.60), uAccentColor, uCustomTint * 0.30);
-
-  // Outer smoky chromatic dispersion halo (straddling the ink-to-air boundary, suppressed on sharp ear tips)
-  float warp1 = fbm(q * 2.5 + vec2(t * 0.26, -t * 0.20));
-  float warp2 = fbm(q * 2.4 + vec2(-t * 0.18, t * 0.24) + 5.1);
-
-  // Optical prism offset: cyan-blue refracts along outer-left/crown mist, violet-magenta along inner-left/right/tail mist
-  vec2 dispAxis = rotCCW(vec2(-0.72, 0.48), sin(t * 0.35) * 0.45);
-  float sdfCool = sdf + dot(dispAxis, vec2(0.026, -0.022)) + (warp1 - 0.5) * 0.036;
-  float sdfWarm = sdf - dot(dispAxis, vec2(0.024, -0.020)) + (warp2 - 0.5) * 0.040;
-
-  // On dark Abyss themes, allow a subtle whisper rim around the upper ear contour so the cat-ear silhouette separates cleanly from #05070A
-  float haloMask = mix(smokeMask, max(smokeMask, 0.19), uDark);
-  float coolSpread = 0.056 + 0.024 * uVoice;
-  float warmSpread = 0.064 + 0.026 * uVoice;
-  float coolBand = exp(-pow((sdfCool - 0.004) / coolSpread, 2.0)) * haloMask;
-  float warmBand = exp(-pow((sdfWarm + 0.010) / warmSpread, 2.0)) * haloMask;
-
-  // Angular modulation so cyan-blue and violet-magenta dance organically around the smoky aura
-  float angle = atan(q.y + 0.06, q.x);
-  float coolWave = 0.5 + 0.5 * cos(angle - 2.35 + sin(t * 0.42) * 0.7 + warp1 * 1.4);
-  float warmWave = 0.5 + 0.5 * sin(angle * 1.3 + 0.6 - t * 0.38 + warp2 * 1.6);
-
-  vec3 coolCol = mix(cBlue, cCyan, smoothstep(0.25, 0.85, coolWave));
-  vec3 warmCol = mix(cViolet, cMagenta, smoothstep(0.22, 0.82, warmWave));
-
-  float activeBoost = clamp(uPrism * 0.58 + uCompose * 0.32 + uAct * 0.46 + uScan * 0.38 + uVoice * 0.56 + uAura * 0.45, 0.0, 0.92);
-  // Subtle living prism dispersion at rest (0.48 in Cloud, 0.62 in Abyss for crisp dark separation)
-  float baseDispersion = mix(0.48, 0.62, uDark) * (1.0 - uNeedsYou * 0.85) * (1.0 - uError * 0.85);
-  float chromaStrength = clamp(baseDispersion + activeBoost, 0.0, 1.15);
-
-  float coolAlpha = coolBand * (0.38 + 0.62 * coolWave) * chromaStrength;
-  float warmAlpha = warmBand * (0.42 + 0.58 * warmWave) * chromaStrength;
-
-  // Needs-You warm amber-gold smoky aura & Error restrained crimson rim aura
-  vec3 amberCol = mix(vec3(0.96, 0.60, 0.12), vec3(1.0, 0.82, 0.38), warmWave);
-  float amberHalo = exp(-pow((sdf + 0.004) / 0.066, 2.0)) * haloMask * (0.72 + 0.28 * sin(t * 2.2)) * uNeedsYou;
-
-  vec3 errCol = mix(vec3(0.82, 0.14, 0.24), vec3(0.96, 0.32, 0.40), coolWave);
-  float errHalo = exp(-pow((sdf + 0.002) / 0.062, 2.0)) * haloMask * uError;
-
-  // Solid velvety body mask + dark smoky ink skirt so Cloud chromatic halo looks like refracted dark ink mist
-  float edgeWidth = mix(0.011, 0.024 + 0.058 * uMist, lowerMask * smokeMask);
-  float inkAlpha = 1.0 - smoothstep(-edgeWidth * 0.65, edgeWidth * 0.90, sdf);
-  float smokeSkirt = exp(-pow(max(0.0, sdf) / (0.055 + 0.035 * lowerMask), 1.65)) * smokeMask * 0.42 * (1.0 - isLight);
-
-  // Dark ink body: 100% pure matte velvety void black across the entire inner head & ear seams
-  // (ZERO SDF-gradient pinch crease and ZERO grey rubber-ball specular lighting!).
-  vec3 darkCore = uBodyColor * 0.85;
-  // Light porcelain body: gentle soft dome shading without ear-seam creases
-  float softDome = clamp(1.0 - length(q * vec2(1.0, 1.05)) * 0.85, 0.0, 1.0);
-  vec3 lightCore = mix(mix(uBodyColor * 0.94, uAccentColor, 0.20), uBodyColor, smoothstep(0.05, 0.85, softDome));
-  vec3 baseBody = mix(darkCore, lightCore, isLight);
-
-  // Protect deep void-black eye & inner-face contrast: chromatic tint only kisses the outer penumbra (sdf > -0.075)
-  float innerVoidLock = smoothstep(-0.015, -0.085, sdf);
-  float penumbraMask = (1.0 - innerVoidLock) * smokeMask;
-
-  vec3 bodyCol = baseBody;
-  bodyCol = mix(bodyCol, warmCol, clamp(warmAlpha * 0.68 * penumbraMask, 0.0, 0.68));
-  bodyCol = mix(bodyCol, coolCol, clamp(coolAlpha * 0.64 * penumbraMask, 0.0, 0.66));
-
-  if (uPrism > 0.01 || uAct > 0.01 || uVoice > 0.02) {
-    float swirl = fbm(q * 2.8 + vec2(t * 0.36, -t * 0.30));
-    vec3 aurora = mix(cCyan, cViolet, smoothstep(0.2, 0.75, swirl));
-    aurora = mix(aurora, cMagenta, smoothstep(0.45, 0.92, 1.0 - swirl));
-    float actPulse = uAct > 0.01 ? (0.65 + 0.35 * sin(t * 4.2)) : 1.0;
-    float rimAurora = smoothstep(-0.14, 0.02, sdf) * smokeMask * max(max(uPrism, uAct * 0.85), uVoice * 0.90) * actPulse;
-    bodyCol = mix(bodyCol, aurora, clamp(rimAurora * mix(0.62, 0.42, isLight), 0.0, 0.64));
-  }
-
-  if (uScan > 0.004) {
-    float diag = q.x * 0.74 + q.y * 0.67;
-    float sweep = mix(-0.72, 0.72, fract(t * 0.48));
-    float delta = diag - sweep;
-    float scanCore = exp(-delta * delta * 110.0);
-    float scanTrail = exp(-max(0.0, -delta) * 7.8) * step(delta, 0.0) * 0.42;
-    vec3 scanCol = mix(cMagenta, cCyan, smoothstep(-0.12, 0.05, delta));
-    // Keep inner eye zone crisp (cap interior mix at 0.56 so pure-white eyes stay unmistakable)
-    float scanCap = mix(0.84, 0.54, innerVoidLock);
-    float scanAmt = clamp((scanCore * 0.90 + scanTrail) * uScan, 0.0, scanCap);
-    bodyCol = mix(bodyCol, scanCol, scanAmt);
-  }
-
-  if (uNeedsYou > 0.004) {
-    bodyCol = mix(bodyCol, amberCol, clamp(amberHalo * 0.82 * (1.0 - innerVoidLock * 0.82), 0.0, 0.72));
-  }
-
-  if (uError > 0.004) {
-    bodyCol = mix(bodyCol, errCol, clamp(errHalo * 0.85 * (1.0 - innerVoidLock * 0.78), 0.0, 0.74));
-  }
-
-  // Composite outer chromatic dispersion + dark ink-smoke skirt around the velvety ink silhouette
-  vec3 smokeTint = mix(darkCore, mix(cViolet, cBlue, 0.5) * 0.22, 0.55);
-  vec3 haloPremul =
-    smokeTint * smokeSkirt +
-    coolCol * (coolAlpha * 0.58) +
-    warmCol * (warmAlpha * 0.60) +
-    amberCol * (amberHalo * 0.76) +
-    errCol * (errHalo * 0.76);
-  float haloAlpha = clamp(
-    smokeSkirt + coolAlpha * 0.52 + warmAlpha * 0.54 + amberHalo * 0.70 + errHalo * 0.70,
-    0.0,
-    0.88
-  );
-
-  // Over operator: solid velvety ink body sits cleanly over the outer chromatic mist halo
-  vec3 outPremul = bodyCol * inkAlpha + haloPremul * (1.0 - inkAlpha);
-  float outAlpha = clamp(inkAlpha + haloAlpha * (1.0 - inkAlpha), 0.0, 1.0);
-
-  gl_FragColor = vec4(outPremul, outAlpha);
-}
-`;
-
-const FRAG_COMPOUND_BLUR = `
-precision highp float;
-varying vec2 vUv;
-
-uniform sampler2D uTex;
-uniform float uTime;
-uniform float uRoll;
-uniform float uEnergy;
-uniform float uMist;
-uniform float uSilhouette;
-
-float hash(vec2 p) {
-  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
-}
-
-float noise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  vec2 u = f * f * (3.0 - 2.0 * f);
-  return mix(
-    mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
-    mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
-    u.y
-  );
-}
-
-vec2 rotCCW(vec2 v, float a) {
-  float c = cos(a), s = sin(a);
-  return vec2(v.x * c - v.y * s, v.x * s + v.y * c);
-}
-
-void main() {
-  vec2 p = vUv * 2.0 - 1.0;
-  p.y -= 0.02;
-  vec2 pr = rotCCW(p, uRoll);
-
-  // Keep triangular cat-ear peaks crisp while crown valley, cheeks, and wispy lower tail billow into ink smoke
-  float earPeakSharpness = smoothstep(0.12, 0.36, pr.y) * smoothstep(0.15, 0.34, abs(pr.x)) * uSilhouette;
-  float mistMod = noise(pr * 2.6 + vec2(uTime * 0.20, -uTime * 0.25));
-  float verticalSmoke = smoothstep(0.34, -0.52, pr.y);
-  float valleyMist = smoothstep(0.26, 0.0, abs(pr.x)) * smoothstep(0.05, 0.36, pr.y) * 0.42 * uSilhouette;
-  float rawWeight = clamp(verticalSmoke + valleyMist + (mistMod - 0.5) * 0.14 * verticalSmoke, 0.0, 1.0);
-  float blurWeight = rawWeight * (1.0 - 0.88 * earPeakSharpness);
-
-  float maxRadius = mix(0.008, 0.106, uMist) + 0.012 * uEnergy * uMist;
-  float radius = mix(0.0035, maxRadius, pow(blurWeight, 1.45));
-
-  const float GOLDEN = 2.39996323;
-  vec4 acc = vec4(0.0);
-  float wSum = 0.0;
-
-  vec4 center = texture2D(uTex, vUv);
-  acc += center * 1.55;
-  wSum += 1.55;
-
-  for (int i = 1; i <= 22; i++) {
-    float fi = float(i);
-    float frac = sqrt(fi / 22.0);
-    float ang = fi * GOLDEN + uTime * 0.10;
-    vec2 off = vec2(cos(ang), sin(ang)) * (frac * radius);
-    off.y -= blurWeight * 0.0075 * uMist * frac;
-    float w = exp(-frac * frac * 2.05);
-    vec2 sampleUv = clamp(vUv + off, vec2(0.002), vec2(0.998));
-    acc += texture2D(uTex, sampleUv) * w;
-    wSum += w;
-  }
-
-  vec4 outCol = acc / wSum;
-  float edgeGuard = 1.0 - smoothstep(0.84, 0.99, length(vUv * 2.0 - 1.0));
-  gl_FragColor = outCol * edgeGuard;
-}
-`;
+const FRAG_COMPOUND_BLUR = [
+  'precision highp float;',
+  'varying vec2 vUv;',
+  'uniform sampler2D uTex;',
+  'uniform float uTime;',
+  'uniform float uRoll;',
+  'uniform float uEnergy;',
+  'uniform float uMist;',
+  '',
+  'float hash(vec2 p) {',
+  '  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);',
+  '}',
+  'float noise(vec2 p) {',
+  '  vec2 i = floor(p);',
+  '  vec2 f = fract(p);',
+  '  vec2 u = f * f * (3.0 - 2.0 * f);',
+  '  return mix(',
+  '    mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),',
+  '    mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),',
+  '    u.y',
+  '  );',
+  '}',
+  'vec2 rotCCW(vec2 v, float a) {',
+  '  float c = cos(a), s = sin(a);',
+  '  return vec2(v.x * c - v.y * s, v.x * s + v.y * c);',
+  '}',
+  '',
+  'void main() {',
+  '  vec2 p = vUv * 2.0 - 1.0;',
+  '  p.y -= 0.025;',
+  '  vec2 pr = rotCCW(p, uRoll);',
+  '  float edgeGuard = 1.0 - smoothstep(0.86, 0.995, length(vUv * 2.0 - 1.0));',
+  '',
+  '  float mistMod = noise(pr * 2.8 + vec2(uTime * 0.20, -uTime * 0.26));',
+  '  float verticalWeight = smoothstep(0.18, -0.54, pr.y);',
+  '  float blurWeight = clamp(verticalWeight + (mistMod - 0.5) * 0.13 * verticalWeight, 0.0, 1.0);',
+  '',
+  '  if (blurWeight < 0.002) {',
+  '    gl_FragColor = texture2D(uTex, vUv) * edgeGuard;',
+  '    return;',
+  '  }',
+  '',
+  '  float maxRadius = mix(0.006, 0.114, uMist) + 0.015 * uEnergy * uMist;',
+  '  float radius = maxRadius * (blurWeight * blurWeight);',
+  '',
+  '  const float GOLDEN = 2.39996323;',
+  '  vec4 acc = texture2D(uTex, vUv) * 1.55;',
+  '  float wSum = 1.55;',
+  '',
+  '  for (int i = 1; i <= 22; i++) {',
+  '    float fi = float(i);',
+  '    float frac = sqrt(fi / 22.0);',
+  '    float ang = fi * GOLDEN + uTime * 0.10;',
+  '    vec2 off = vec2(cos(ang), sin(ang)) * (frac * radius);',
+  '    off.y -= blurWeight * 0.0082 * uMist * frac;',
+  '    float w = exp(-frac * frac * 2.10);',
+  '    vec2 sampleUv = clamp(vUv + off, vec2(0.002), vec2(0.998));',
+  '    acc += texture2D(uTex, sampleUv) * w;',
+  '    wSum += w;',
+  '  }',
+  '',
+  '  gl_FragColor = (acc / wSum) * edgeGuard;',
+  '}',
+].join('\n');
 
 function compileShader(gl: WebGLRenderingContext, type: number, source: string): WebGLShader | null {
   const shader = gl.createShader(type);
@@ -508,15 +529,52 @@ function rotate3D(x: number, y: number, z: number, yaw: number, pitch: number, r
   };
 }
 
-function sparkPath(cx: number, cy: number, rx: number, ry: number): string {
-  const inner = 0.34;
-  return [
-    `M ${cx.toFixed(2)} ${(cy - ry).toFixed(2)}`,
-    `Q ${(cx + rx * inner).toFixed(2)} ${(cy - ry * inner).toFixed(2)} ${(cx + rx).toFixed(2)} ${cy.toFixed(2)}`,
-    `Q ${(cx + rx * inner).toFixed(2)} ${(cy + ry * inner).toFixed(2)} ${cx.toFixed(2)} ${(cy + ry).toFixed(2)}`,
-    `Q ${(cx - rx * inner).toFixed(2)} ${(cy + ry * inner).toFixed(2)} ${(cx - rx).toFixed(2)} ${cy.toFixed(2)}`,
-    `Q ${(cx - rx * inner).toFixed(2)} ${(cy - ry * inner).toFixed(2)} ${cx.toFixed(2)} ${(cy - ry).toFixed(2)} Z`,
-  ].join(' ');
+function setRectCapsule(
+  el: SVGRectElement | null,
+  cx: number,
+  cy: number,
+  rx: number,
+  ry: number,
+  rollDeg: number,
+): void {
+  if (!el) return;
+  if (rx <= 0.08 || ry <= 0.08) {
+    el.style.display = 'none';
+    return;
+  }
+  el.style.display = 'inline';
+  const w = rx * 2;
+  const h = ry * 2;
+  const cr = Math.min(w, h) * 0.5;
+  el.setAttribute('x', (cx - w / 2).toFixed(2));
+  el.setAttribute('y', (cy - h / 2).toFixed(2));
+  el.setAttribute('width', w.toFixed(2));
+  el.setAttribute('height', h.toFixed(2));
+  el.setAttribute('rx', cr.toFixed(2));
+  el.setAttribute('ry', cr.toFixed(2));
+  el.setAttribute('transform', `rotate(${rollDeg.toFixed(2)} ${cx.toFixed(2)} ${cy.toFixed(2)})`);
+}
+
+function chevronPath(cx: number, cy: number, w: number, h: number, dir: 1 | -1): string {
+  const xOuter = cx - dir * w * 0.52;
+  const xTip = cx + dir * w * 0.52;
+  return `M ${xOuter.toFixed(2)} ${(cy - h).toFixed(2)} L ${xTip.toFixed(2)} ${cy.toFixed(2)} L ${xOuter.toFixed(2)} ${(cy + h).toFixed(2)}`;
+}
+
+function sleepCrescentPath(cx: number, cy: number, halfW: number): string {
+  const cRy = 2.75;
+  const yOff = -0.4;
+  return `M ${(cx - halfW).toFixed(2)} ${(cy + yOff).toFixed(2)} A ${halfW.toFixed(2)} ${cRy} 0 0 0 ${(cx + halfW).toFixed(2)} ${(cy + yOff).toFixed(2)}`;
+}
+
+function readDocumentTheme(): 'light' | 'dark' {
+  if (
+    typeof document !== 'undefined' &&
+    document.documentElement.getAttribute('data-theme') === 'dark'
+  ) {
+    return 'dark';
+  }
+  return 'light';
 }
 
 export function ZeroSpiritOrb({
@@ -528,14 +586,37 @@ export function ZeroSpiritOrb({
   sleepAfterMs = DEFAULT_SLEEP_MS,
   interactive = true,
 }: ZeroSpiritOrbProps) {
-  const style = normalizeClientOrbStyle(orbStyle ?? DEFAULT_ORB_STYLE);
+  const rawUid = useId();
+  const filterId = `hi0-orb-fblur-${rawUid.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+
+  const [docTheme, setDocTheme] = useState<'light' | 'dark'>(() => readDocumentTheme());
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
+    const sync = () => setDocTheme(readDocumentTheme());
+    sync();
+    const obs = new MutationObserver(sync);
+    obs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    });
+    return () => obs.disconnect();
+  }, []);
+
+  const style = resolveThemeAwareOrbStyle(orbStyle ?? DEFAULT_ORB_STYLE, docTheme);
+
   const rootRef = useRef<HTMLSpanElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const leftEllipseRef = useRef<SVGEllipseElement>(null);
-  const rightEllipseRef = useRef<SVGEllipseElement>(null);
-  const leftPathRef = useRef<SVGPathElement>(null);
-  const rightPathRef = useRef<SVGPathElement>(null);
-  const spinnerRef = useRef<SVGGElement>(null);
+  const shadowGroupRef = useRef<SVGGElement>(null);
+  const shRectLRef = useRef<SVGRectElement>(null);
+  const shRectRRef = useRef<SVGRectElement>(null);
+  const shPathLRef = useRef<SVGPathElement>(null);
+  const shPathRRef = useRef<SVGPathElement>(null);
+  const eyesOpenGRef = useRef<SVGGElement>(null);
+  const eyesPathGRef = useRef<SVGGElement>(null);
+  const eyeLRef = useRef<SVGRectElement>(null);
+  const eyeRRef = useRef<SVGRectElement>(null);
+  const pathLRef = useRef<SVGPathElement>(null);
+  const pathRRef = useRef<SVGPathElement>(null);
 
   const [idleSleeping, setIdleSleeping] = useState(false);
   const [webglReady, setWebglReady] = useState(true);
@@ -600,7 +681,7 @@ export function ZeroSpiritOrb({
         pointerRef.current = { x: 0, y: 0, active: false };
         return;
       }
-      const strength = Math.min(1, dist / 115) * (1 - Math.max(0, (dist - 190) / 190));
+      const strength = Math.min(1, dist / 110) * (1 - Math.max(0, (dist - 190) / 190));
       pointerRef.current = {
         x: (dx / dist) * strength,
         y: (dy / dist) * strength,
@@ -639,11 +720,21 @@ export function ZeroSpiritOrb({
       return;
     }
 
-    const FBO_SIZE = 256;
+    const FBO_SIZE = 248;
     const fboTex = gl.createTexture();
     const fbo = gl.createFramebuffer();
     gl.bindTexture(gl.TEXTURE_2D, fboTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, FBO_SIZE, FBO_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA,
+      FBO_SIZE,
+      FBO_SIZE,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      null,
+    );
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -682,14 +773,15 @@ export function ZeroSpiritOrb({
       accentColor: gl.getUniformLocation(sceneProg, 'uAccentColor'),
       mist: gl.getUniformLocation(sceneProg, 'uMist'),
       aura: gl.getUniformLocation(sceneProg, 'uAura'),
-      silhouette: gl.getUniformLocation(sceneProg, 'uSilhouette'),
+      nebula: gl.getUniformLocation(sceneProg, 'uNebula'),
       prism: gl.getUniformLocation(sceneProg, 'uPrism'),
       scan: gl.getUniformLocation(sceneProg, 'uScan'),
       act: gl.getUniformLocation(sceneProg, 'uAct'),
       needsYou: gl.getUniformLocation(sceneProg, 'uNeedsYou'),
       compose: gl.getUniformLocation(sceneProg, 'uCompose'),
+      sleep: gl.getUniformLocation(sceneProg, 'uSleep'),
       voice: gl.getUniformLocation(sceneProg, 'uVoice'),
-      customTint: gl.getUniformLocation(sceneProg, 'uCustomTint'),
+      bands: gl.getUniformLocation(sceneProg, 'uBands'),
     };
     const bU = {
       tex: gl.getUniformLocation(blurProg, 'uTex'),
@@ -697,13 +789,12 @@ export function ZeroSpiritOrb({
       roll: gl.getUniformLocation(blurProg, 'uRoll'),
       energy: gl.getUniformLocation(blurProg, 'uEnergy'),
       mist: gl.getUniformLocation(blurProg, 'uMist'),
-      silhouette: gl.getUniformLocation(blurProg, 'uSilhouette'),
     };
 
     const syncCanvasBackingSize = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const hostSize = rootRef.current?.clientWidth || 62;
-      const targetPx = Math.max(84, Math.min(256, Math.round(hostSize * 1.74 * dpr)));
+      const targetPx = Math.max(92, Math.min(256, Math.round(hostSize * 1.86 * dpr)));
       if (canvas.width !== targetPx || canvas.height !== targetPx) {
         canvas.width = targetPx;
         canvas.height = targetPx;
@@ -722,7 +813,7 @@ export function ZeroSpiritOrb({
       resizeObs.observe(rootRef.current);
     }
 
-    let simTime = Math.random() * 10;
+    let simTime = Math.random() * 6;
     let lastTs = performance.now();
     let yaw = 0;
     let yawV = 0;
@@ -730,15 +821,19 @@ export function ZeroSpiritOrb({
     let pitchV = 0;
     let roll = 0;
     let rollV = 0;
-    let energy = 0.22;
+    let energy = 0.24;
     let errorMix = 0;
     let prismMix = 0;
     let scanMix = 0;
     let actMix = 0;
     let needsYouMix = 0;
     let composeMix = 0;
+    let sleepMix = 0;
     let voiceMix = 0;
-    let silhouetteMix = styleRef.current.silhouette === 'sphere' ? 0 : 1;
+    let bandLow = 0.16;
+    let bandMid = 0.18;
+    let bandHigh = 0.16;
+    let nebulaMix = styleRef.current.silhouette === 'nebula' ? 1 : 0;
 
     const initBody = hexToRgb01(styleRef.current.bodyColor);
     const initAccent = hexToRgb01(styleRef.current.accentColor);
@@ -747,108 +842,135 @@ export function ZeroSpiritOrb({
     let curMist = styleRef.current.mistSoftness;
     let curAura = styleRef.current.auraIntensity;
 
-    let nextBlinkAt = lastTs + 2400 + Math.random() * 2600;
-    let blinkEndAt = 0;
-    let nextPoseAt = lastTs + 3800 + Math.random() * 3600;
+    let nextBlinkAt = lastTs + 2600 + Math.random() * 2000;
+    let blinkStartAt = -1000;
+    let nextPoseAt = lastTs + 2400 + Math.random() * 2400;
     let poseUntil = 0;
     let idlePose = { yaw: 0, pitch: 0, roll: 0 };
-
-    // Wide-set expressive Inkling eyes matching ref_contact_sheet.png while staying cleanly inside the cheek at full 3D yaw
-    const EYE_THETA = 0.43;
-    const EYE_PHI = -0.05;
-    const leftBase = {
-      x: Math.sin(-EYE_THETA) * Math.cos(EYE_PHI),
-      y: Math.sin(EYE_PHI),
-      z: Math.cos(-EYE_THETA) * Math.cos(EYE_PHI),
-    };
-    const rightBase = {
-      x: Math.sin(EYE_THETA) * Math.cos(EYE_PHI),
-      y: Math.sin(EYE_PHI),
-      z: Math.cos(EYE_THETA) * Math.cos(EYE_PHI),
-    };
+    let ponderStep = 0;
+    let nextPonderAt = 0;
+    let actTarget = { yaw: 0.16, pitch: -0.04, roll: 0.03 };
+    let nextActAt = 0;
 
     let rafId = 0;
 
     const stepFrame = (now: number, snapImmediate = false) => {
       const dt = snapImmediate ? 0.16 : Math.min((now - lastTs) / 1000, 0.05);
       lastTs = now;
+      const tSec = now / 1000;
 
       const curState = visualStateRef.current;
       const curStyle = styleRef.current;
       const isHovered = hoveredRef.current;
-      const isSleeping = curState === 'sleep';
+      const isSleep = curState === 'sleep';
+      const isError = curState === 'error';
+      const isCompose = curState === 'composing';
 
       if (interactive && curState === 'idle' && !reducedMotion && now >= nextPoseAt) {
         const dir = Math.random() < 0.5 ? -1 : 1;
         idlePose = {
-          yaw: dir * (0.32 + Math.random() * 0.22),
-          pitch: (Math.random() - 0.55) * 0.18,
-          roll: dir * (0.10 + Math.random() * 0.10),
+          yaw: dir * (0.28 + Math.random() * 0.18),
+          pitch: (Math.random() - 0.55) * 0.14,
+          roll: dir * (0.10 + Math.random() * 0.06),
         };
         poseUntil = now + 1500 + Math.random() * 1400;
-        nextPoseAt = now + 5000 + Math.random() * 4600;
+        nextPoseAt = now + 4800 + Math.random() * 4000;
+      }
+
+      if (curState === 'thinking' && !reducedMotion && now >= nextPonderAt) {
+        ponderStep = (ponderStep + 1) % THINK_POSES.length;
+        nextPonderAt = now + 1650 + Math.random() * 450;
+        if (Math.random() < 0.65) {
+          blinkStartAt = now;
+        }
+      }
+
+      if (curState === 'acting' && !reducedMotion && now >= nextActAt) {
+        actTarget = {
+          yaw: (Math.random() - 0.5) * 0.56,
+          pitch: (Math.random() - 0.45) * 0.22,
+          roll: (Math.random() - 0.5) * 0.10,
+        };
+        nextActAt = now + 980 + Math.random() * 620;
       }
 
       if (
         !reducedMotion &&
-        curState !== 'acting' &&
-        curState !== 'scanning' &&
-        !isSleeping &&
+        !isSleep &&
+        !isError &&
+        curState !== 'thinking' &&
         now >= nextBlinkAt
       ) {
-        blinkEndAt = now + 130;
-        const doubleBlink = Math.random() < 0.28;
-        nextBlinkAt = doubleBlink ? now + 230 : now + 3100 + Math.random() * 3200;
+        blinkStartAt = now;
+        nextBlinkAt = Math.random() < 0.22 ? now + 240 : now + 3500 + Math.random() * 3200;
+      }
+
+      let blinkClose = 0;
+      const blinkElapsed = now - blinkStartAt;
+      if (!reducedMotion && blinkElapsed >= 0 && blinkElapsed <= 150 && !isSleep && !isError) {
+        blinkClose = Math.pow(Math.sin((blinkElapsed / 150) * Math.PI), 2);
       }
 
       let wantYaw = 0;
       let wantPitch = 0;
       let wantRoll = 0;
 
-      if (curState === 'error') {
+      if (isError) {
         const errElapsed = Math.max(0, (now - errorShakeStartRef.current) / 1000);
+        const errLoop = errElapsed > 3.2 ? (errElapsed - 3.2) % 3.4 : errElapsed;
         const shake = reducedMotion
           ? 0
-          : Math.sin(errElapsed * 22) * Math.exp(-errElapsed * 5.2) * 0.44;
+          : Math.sin(errLoop * 24) * Math.exp(-errLoop * 5.0) * 0.44;
         wantYaw = shake;
-        wantPitch = 0.05;
-        wantRoll = shake * 0.26;
+        wantPitch = 0.04;
+        wantRoll = shake * 0.24;
       } else if (curState === 'scanning') {
-        wantYaw = reducedMotion ? 0 : Math.sin(simTime * 2.15) * 0.34;
-        wantPitch = 0.22 + (reducedMotion ? 0 : Math.cos(simTime * 1.4) * 0.05);
-        wantRoll = wantYaw * 0.20;
+        if (reducedMotion) {
+          wantYaw = 0.12;
+          wantPitch = 0.06;
+          wantRoll = 0.01;
+        } else {
+          const readStep = Math.floor((tSec * 2.3) % 4);
+          const lineToggle = Math.floor((tSec * 0.58) % 2);
+          wantYaw = SCAN_SACCADES[readStep] ?? 0;
+          wantPitch = lineToggle === 0 ? 0.03 : 0.12;
+          wantRoll = wantYaw * 0.08;
+        }
       } else if (curState === 'acting') {
-        wantYaw = reducedMotion ? 0 : Math.sin(simTime * 1.85) * 0.44;
-        wantPitch = reducedMotion ? 0 : Math.cos(simTime * 1.35) * 0.13;
-        wantRoll = reducedMotion ? 0 : Math.sin(simTime * 1.15) * 0.14;
+        wantYaw = reducedMotion ? 0.14 : actTarget.yaw;
+        wantPitch = reducedMotion ? -0.04 : actTarget.pitch;
+        wantRoll = reducedMotion ? 0.02 : actTarget.roll;
       } else if (curState === 'thinking') {
-        wantYaw = reducedMotion ? 0.14 : Math.sin(simTime * 1.1) * 0.32 + 0.14;
-        wantPitch = -0.20 + (reducedMotion ? 0 : Math.cos(simTime * 0.82) * 0.08);
-        wantRoll = 0.11 + (reducedMotion ? 0 : Math.sin(simTime * 0.78) * 0.08);
-      } else if (curState === 'composing') {
+        const tp = THINK_POSES[ponderStep] ?? THINK_POSES[0];
+        wantYaw = tp.yaw;
+        wantPitch = tp.pitch;
+        wantRoll = tp.roll;
+      } else if (isCompose) {
         wantYaw = pointerRef.current.active ? pointerRef.current.x * 0.32 : 0;
-        wantPitch = 0.07;
-        wantRoll = wantYaw * 0.16;
+        wantPitch = pointerRef.current.active ? pointerRef.current.y * 0.16 : -0.06;
+        wantRoll = LISTEN_TILT_RAD;
       } else if (curState === 'needs_you') {
+        const nyCycle = (tSec * 0.72) % 1;
+        const hop = reducedMotion ? 0 : Math.exp(-Math.pow((nyCycle - 0.15) / 0.08, 2)) * 0.05;
         wantYaw = pointerRef.current.active ? pointerRef.current.x * 0.24 : 0;
-        wantPitch = -0.03;
-        wantRoll = 0;
-      } else if (isSleeping) {
+        wantPitch = -0.05 - hop;
+        wantRoll = NEEDS_YOU_TILT_RAD;
+      } else if (isSleep) {
         wantYaw = 0.12;
-        wantPitch = 0.08;
+        wantPitch = 0.08 + (reducedMotion ? 0 : Math.sin(tSec * 0.95) * 0.025);
         wantRoll = SLEEP_TILT_RAD;
       } else if (pointerRef.current.active) {
-        wantYaw = pointerRef.current.x * 0.58;
-        wantPitch = pointerRef.current.y * 0.28;
-        wantRoll = pointerRef.current.x * 0.18;
+        wantYaw = pointerRef.current.x * 0.56;
+        wantPitch = pointerRef.current.y * 0.26;
+        wantRoll = pointerRef.current.x * 0.16;
       } else if (now < poseUntil) {
         wantYaw = idlePose.yaw;
         wantPitch = idlePose.pitch;
         wantRoll = idlePose.roll;
       } else if (!reducedMotion) {
-        wantYaw = Math.sin(simTime * 0.48) * 0.10;
-        wantPitch = Math.cos(simTime * 0.38) * 0.05;
-        wantRoll = Math.sin(simTime * 0.42) * 0.05;
+        wantYaw = Math.sin(simTime * 0.45) * 0.09;
+        wantPitch = Math.cos(simTime * 0.36) * 0.04;
+        wantRoll = Math.sin(simTime * 0.40) * 0.05;
       }
 
       if (snapImmediate || reducedMotion) {
@@ -859,11 +981,11 @@ export function ZeroSpiritOrb({
         pitchV = 0;
         rollV = 0;
       } else {
-        const k = 74;
-        const d = 11.8;
+        const k = curState === 'scanning' || curState === 'acting' ? 86 : 72;
+        const d = curState === 'scanning' || curState === 'acting' ? 13.5 : 11.8;
         yawV += ((wantYaw - yaw) * k - yawV * d) * dt;
         pitchV += ((wantPitch - pitch) * k - pitchV * d) * dt;
-        rollV += ((wantRoll - roll) * 62 - rollV * 10.8) * dt;
+        rollV += ((wantRoll - roll) * 58 - rollV * 10.8) * dt;
         yaw += yawV * dt;
         pitch += pitchV * dt;
         roll += rollV * dt;
@@ -871,81 +993,99 @@ export function ZeroSpiritOrb({
 
       const voiceActive = liveVoiceActiveRef.current;
       const rawVoiceLevel = voiceLevelRef.current;
-      const targetVoice = voiceActive ? Math.max(0.14, rawVoiceLevel) : rawVoiceLevel;
+      const targetVoice =
+        voiceActive || isCompose
+          ? Math.max(voiceActive ? 0.14 : 0.06, rawVoiceLevel)
+          : rawVoiceLevel;
       const voiceRate = snapImmediate
         ? 1
-        : Math.min(1, dt * (targetVoice > voiceMix ? 18.0 : 8.5));
+        : Math.min(1, dt * (targetVoice > voiceMix ? 16.0 : 8.0));
       voiceMix += (targetVoice - voiceMix) * voiceRate;
 
-      const baseTargetEnergy =
-        curState === 'acting' || curState === 'scanning'
-          ? 0.94
-          : curState === 'thinking'
-            ? 0.80
-            : curState === 'needs_you' || curState === 'composing'
-              ? 0.62
-              : curState === 'error'
-                ? 0.58
-                : isHovered
-                  ? 0.68
-                  : isSleeping
-                    ? 0.10
-                    : 0.24;
-      const targetEnergy = voiceActive
-        ? Math.max(baseTargetEnergy, 0.54 + voiceMix * 0.44)
-        : Math.max(baseTargetEnergy, voiceMix * 0.85);
+      // Smooth 3-band organic dispersion modulated by real-time vocal energy
+      const vAmp = Math.max(0.14, voiceMix);
+      const rawLow = Math.min(
+        1,
+        vAmp * (0.68 + 0.32 * Math.max(0, Math.sin(tSec * 5.1) * 0.65 + Math.cos(tSec * 3.3) * 0.35)),
+      );
+      const rawMid = Math.min(
+        1,
+        vAmp * (0.72 + 0.34 * Math.max(0, Math.sin(tSec * 7.8 + 0.6) * 0.65 + Math.cos(tSec * 5.2) * 0.35)),
+      );
+      const rawHigh = Math.min(
+        1,
+        vAmp * (0.66 + 0.32 * Math.max(0, Math.sin(tSec * 11.4 + 1.4) * 0.65 + Math.cos(tSec * 8.6) * 0.35)),
+      );
+      bandLow += (rawLow - bandLow) * (snapImmediate ? 1 : Math.min(1, dt * 13.0));
+      bandMid += (rawMid - bandMid) * (snapImmediate ? 1 : Math.min(1, dt * 15.0));
+      bandHigh += (rawHigh - bandHigh) * (snapImmediate ? 1 : Math.min(1, dt * 16.0));
 
-      const baseTargetPrism =
-        curState === 'thinking'
-          ? 0.95
+      const baseE =
+        curState === 'scanning'
+          ? 0.86
           : curState === 'acting'
-            ? 0.72
-            : curState === 'scanning'
-              ? 0.64
-              : curState === 'composing'
-                ? 0.44
-                : isHovered && curState === 'idle'
-                  ? 0.42
-                  : 0.0;
-      const targetPrism = voiceActive
-        ? Math.max(baseTargetPrism, 0.34 + voiceMix * 0.62)
-        : Math.max(baseTargetPrism, voiceMix * 0.75);
-      const targetScan = curState === 'scanning' ? 1.0 : 0.0;
-      const targetAct = curState === 'acting' ? 1.0 : 0.0;
-      const targetNeedsYou = curState === 'needs_you' ? 1.0 : 0.0;
-      const targetCompose = curState === 'composing' ? 1.0 : 0.0;
-      const targetError = curState === 'error' ? 1.0 : 0.0;
-      const targetSilhouette = curStyle.silhouette === 'sphere' ? 0.0 : 1.0;
+            ? 0.68
+            : curState === 'thinking'
+              ? 0.74
+              : curState === 'needs_you' || isCompose
+                ? 0.56
+                : isError
+                  ? 0.66
+                  : isHovered
+                    ? 0.64
+                    : isSleep
+                      ? 0.10
+                      : 0.24;
+      const targetEnergy =
+        voiceMix > 0.02 ? Math.max(baseE, 0.52 + voiceMix * 0.40) : baseE;
 
-      const lerpRate = snapImmediate ? 1 : Math.min(1, dt * 6.2);
+      const stateMistFactor =
+        curState === 'thinking'
+          ? 0.74 / 0.58
+          : curState === 'acting'
+            ? 0.66 / 0.58
+            : isCompose
+              ? (0.58 + 0.18 * voiceMix) / 0.58
+              : isError
+                ? 0.66 / 0.58
+                : curState === 'needs_you'
+                  ? 0.60 / 0.58
+                  : curState === 'scanning'
+                    ? 0.45 / 0.58
+                    : isSleep
+                      ? 0.42 / 0.58
+                      : 1.0;
+      const targetMist = Math.max(0, Math.min(1, curStyle.mistSoftness * stateMistFactor));
+      const targetNebula = curStyle.silhouette === 'nebula' ? 1.0 : 0.0;
+
+      const lr = snapImmediate ? 1 : Math.min(1, dt * 5.8);
       const targetBody = hexToRgb01(curStyle.bodyColor);
       const targetAccent = hexToRgb01(curStyle.accentColor);
-      curBody[0] += (targetBody[0] - curBody[0]) * lerpRate;
-      curBody[1] += (targetBody[1] - curBody[1]) * lerpRate;
-      curBody[2] += (targetBody[2] - curBody[2]) * lerpRate;
-      curAccent[0] += (targetAccent[0] - curAccent[0]) * lerpRate;
-      curAccent[1] += (targetAccent[1] - curAccent[1]) * lerpRate;
-      curAccent[2] += (targetAccent[2] - curAccent[2]) * lerpRate;
-      curMist += (curStyle.mistSoftness - curMist) * lerpRate;
-      curAura += (curStyle.auraIntensity - curAura) * lerpRate;
+      curBody[0] += (targetBody[0] - curBody[0]) * lr;
+      curBody[1] += (targetBody[1] - curBody[1]) * lr;
+      curBody[2] += (targetBody[2] - curBody[2]) * lr;
+      curAccent[0] += (targetAccent[0] - curAccent[0]) * lr;
+      curAccent[1] += (targetAccent[1] - curAccent[1]) * lr;
+      curAccent[2] += (targetAccent[2] - curAccent[2]) * lr;
+      curMist += (targetMist - curMist) * lr;
+      curAura += (curStyle.auraIntensity - curAura) * lr;
 
-      energy += (targetEnergy - energy) * lerpRate;
-      errorMix += (targetError - errorMix) * lerpRate;
-      prismMix += (targetPrism - prismMix) * lerpRate;
-      scanMix += (targetScan - scanMix) * lerpRate;
-      actMix += (targetAct - actMix) * lerpRate;
-      needsYouMix += (targetNeedsYou - needsYouMix) * lerpRate;
-      composeMix += (targetCompose - composeMix) * lerpRate;
-      silhouetteMix += (targetSilhouette - silhouetteMix) * lerpRate;
+      energy += (targetEnergy - energy) * lr;
+      errorMix += ((isError ? 1 : 0) - errorMix) * lr;
+      prismMix += ((curState === 'thinking' ? 1 : 0) - prismMix) * lr;
+      scanMix += ((curState === 'scanning' ? 1 : 0) - scanMix) * lr;
+      actMix += ((curState === 'acting' ? 1 : 0) - actMix) * lr;
+      needsYouMix += ((curState === 'needs_you' ? 1 : 0) - needsYouMix) * lr;
+      composeMix += ((isCompose ? 1 : 0) - composeMix) * lr;
+      sleepMix += ((isSleep ? 1 : 0) - sleepMix) * lr;
+      nebulaMix += (targetNebula - nebulaMix) * lr;
 
       if (!reducedMotion) {
-        simTime += dt * (0.72 + energy * 0.70);
+        simTime += dt * (0.72 + energy * 0.66);
       }
 
       const isDark =
         document.documentElement.getAttribute('data-theme') === 'dark' ? 1.0 : 0.0;
-      const customTint =
-        curStyle.preset === 'ink' || curStyle.preset === 'cloud' ? 0.0 : 1.0;
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.viewport(0, 0, FBO_SIZE, FBO_SIZE);
@@ -965,14 +1105,15 @@ export function ZeroSpiritOrb({
       gl.uniform3f(sU.accentColor, curAccent[0], curAccent[1], curAccent[2]);
       gl.uniform1f(sU.mist, curMist);
       gl.uniform1f(sU.aura, curAura);
-      gl.uniform1f(sU.silhouette, silhouetteMix);
+      gl.uniform1f(sU.nebula, nebulaMix);
       gl.uniform1f(sU.prism, prismMix);
       gl.uniform1f(sU.scan, scanMix);
       gl.uniform1f(sU.act, actMix);
       gl.uniform1f(sU.needsYou, needsYouMix);
       gl.uniform1f(sU.compose, composeMix);
+      gl.uniform1f(sU.sleep, sleepMix);
       gl.uniform1f(sU.voice, voiceMix);
-      gl.uniform1f(sU.customTint, customTint);
+      gl.uniform3f(sU.bands, bandLow, bandMid, bandHigh);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -991,144 +1132,84 @@ export function ZeroSpiritOrb({
       gl.uniform1f(bU.roll, roll);
       gl.uniform1f(bU.energy, energy);
       gl.uniform1f(bU.mist, curMist);
-      gl.uniform1f(bU.silhouette, silhouetteMix);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
 
+      // Update 3D floating vector eyes + gaze-opposite cushion drop-shadow
       const cx = 50;
-      const cy = 49.5;
-      const rSvg = curState === 'composing' ? 24.4 : 23.6;
+      const cy = 49.0;
+      const rSvg = 23.2 + (curState === 'needs_you' || isCompose ? 0.4 : 0);
       const rollDeg = (roll * 180) / Math.PI;
-      const blinking = !reducedMotion && now < blinkEndAt;
 
-      const lp = rotate3D(leftBase.x, leftBase.y, leftBase.z, yaw, pitch, roll);
-      const rp = rotate3D(rightBase.x, rightBase.y, rightBase.z, yaw, pitch, roll);
-
+      const lp = rotate3D(LEFT_EYE_BASE.x, LEFT_EYE_BASE.y, LEFT_EYE_BASE.z, yaw, pitch, roll);
+      const rp = rotate3D(RIGHT_EYE_BASE.x, RIGHT_EYE_BASE.y, RIGHT_EYE_BASE.z, yaw, pitch, roll);
       const lx = cx + lp.x * rSvg;
       const ly = cy - lp.y * rSvg;
       const rx = cx + rp.x * rSvg;
       const ry = cy - rp.y * rSvg;
+      const lScaleX = Math.max(0.46, Math.sqrt(Math.max(0, lp.z)));
+      const rScaleX = Math.max(0.46, Math.sqrt(Math.max(0, rp.z)));
 
-      const lScaleX = Math.max(0.45, Math.sqrt(Math.max(0, lp.z)));
-      const rScaleX = Math.max(0.45, Math.sqrt(Math.max(0, rp.z)));
-
-      const pupilBoost =
-        (curState === 'composing'
-          ? 1.15
-          : curState === 'needs_you'
-            ? 1.08
-            : isHovered
-              ? 1.07
-              : 1.0) *
-        (1.0 + voiceMix * 0.08);
-      const baseR = 4.05 * pupilBoost;
-
-      const eyeMode = isSleeping ? 'sleep' : curStyle.eyeStyle;
-
-      if (leftEllipseRef.current && rightEllipseRef.current) {
-        const rxScale =
-          eyeMode === 'oval'
-            ? 0.82
-            : eyeMode === 'calm'
-              ? 1.18
-              : curState === 'scanning'
-                ? 1.10
-                : 1.0;
-        const ryScale =
-          eyeMode === 'oval'
-            ? 1.30
-            : eyeMode === 'calm'
-              ? 0.48
-              : curState === 'scanning'
-                ? 0.76
-                : 1.0;
-        const ryFinal = blinking ? 0.42 : baseR * ryScale;
-
-        leftEllipseRef.current.setAttribute('cx', lx.toFixed(2));
-        leftEllipseRef.current.setAttribute('cy', ly.toFixed(2));
-        leftEllipseRef.current.setAttribute('rx', (baseR * rxScale * lScaleX).toFixed(2));
-        leftEllipseRef.current.setAttribute('ry', ryFinal.toFixed(2));
-        leftEllipseRef.current.setAttribute(
-          'transform',
-          `rotate(${rollDeg.toFixed(2)} ${lx.toFixed(2)} ${ly.toFixed(2)})`,
-        );
-
-        rightEllipseRef.current.setAttribute('cx', rx.toFixed(2));
-        rightEllipseRef.current.setAttribute('cy', ry.toFixed(2));
-        rightEllipseRef.current.setAttribute('rx', (baseR * rxScale * rScaleX).toFixed(2));
-        rightEllipseRef.current.setAttribute('ry', ryFinal.toFixed(2));
-        rightEllipseRef.current.setAttribute(
-          'transform',
-          `rotate(${rollDeg.toFixed(2)} ${rx.toFixed(2)} ${ry.toFixed(2)})`,
-        );
+      const shDx = (-yaw * 2.3 + 0.45) * FLOAT_DEPTH;
+      const shDy = (-pitch * 1.8 + 1.65) * FLOAT_DEPTH;
+      if (shadowGroupRef.current) {
+        shadowGroupRef.current.style.opacity = String(FLOAT_DEPTH);
       }
 
-      if (leftPathRef.current && rightPathRef.current) {
-        if (eyeMode === 'spark') {
-          const sRx = (baseR + 0.85) * lScaleX;
-          const sRy = blinking ? 0.45 : baseR + 1.05;
-          const rRx = (baseR + 0.85) * rScaleX;
-          leftPathRef.current.setAttribute('d', sparkPath(lx, ly, sRx, sRy));
-          leftPathRef.current.setAttribute(
-            'transform',
-            `rotate(${rollDeg.toFixed(2)} ${lx.toFixed(2)} ${ly.toFixed(2)})`,
-          );
-          rightPathRef.current.setAttribute('d', sparkPath(rx, ry, rRx, sRy));
-          rightPathRef.current.setAttribute(
-            'transform',
-            `rotate(${rollDeg.toFixed(2)} ${rx.toFixed(2)} ${ry.toFixed(2)})`,
-          );
-        } else if (eyeMode === 'sleep') {
-          const lw = 3.45 * lScaleX;
-          const rw = 3.45 * rScaleX;
-          const lRy = 2.95;
-          const rRy = 2.95;
-          const yOff = -0.6;
-          // True semicircular downward crescent arcs (◡ ◡) aligned parallel with the tilted head
-          leftPathRef.current.setAttribute(
-            'd',
-            `M ${(lx - lw).toFixed(2)} ${(ly + yOff).toFixed(2)} A ${lw.toFixed(2)} ${lRy.toFixed(2)} 0 0 0 ${(lx + lw).toFixed(2)} ${(ly + yOff).toFixed(2)}`,
-          );
-          leftPathRef.current.setAttribute(
-            'transform',
-            `rotate(${rollDeg.toFixed(2)} ${lx.toFixed(2)} ${ly.toFixed(2)})`,
-          );
+      if (isSleep || isError) {
+        if (eyesOpenGRef.current) eyesOpenGRef.current.style.display = 'none';
+        if (shRectLRef.current) shRectLRef.current.style.display = 'none';
+        if (shRectRRef.current) shRectRRef.current.style.display = 'none';
+        if (eyesPathGRef.current) eyesPathGRef.current.style.display = 'inline';
+        if (shPathLRef.current) shPathLRef.current.style.display = 'inline';
+        if (shPathRRef.current) shPathRRef.current.style.display = 'inline';
 
-          rightPathRef.current.setAttribute(
-            'd',
-            `M ${(rx - rw).toFixed(2)} ${(ry + yOff).toFixed(2)} A ${rw.toFixed(2)} ${rRy.toFixed(2)} 0 0 0 ${(rx + rw).toFixed(2)} ${(ry + yOff).toFixed(2)}`,
-          );
-          rightPathRef.current.setAttribute(
-            'transform',
-            `rotate(${rollDeg.toFixed(2)} ${rx.toFixed(2)} ${ry.toFixed(2)})`,
-          );
-        } else {
-          const lw = 3.55 * lScaleX;
-          const rw = 3.55 * rScaleX;
-          const curveDy = blinking ? -1.3 : -3.8;
-          const yOff = 1.2;
-          leftPathRef.current.setAttribute(
-            'd',
-            `M ${(lx - lw).toFixed(2)} ${(ly + yOff).toFixed(2)} Q ${lx.toFixed(2)} ${(ly + yOff + curveDy).toFixed(2)} ${(lx + lw).toFixed(2)} ${(ly + yOff).toFixed(2)}`,
-          );
-          leftPathRef.current.setAttribute(
-            'transform',
-            `rotate(${rollDeg.toFixed(2)} ${lx.toFixed(2)} ${ly.toFixed(2)})`,
-          );
+        const dL = isSleep
+          ? sleepCrescentPath(lx, ly, 3.35 * lScaleX)
+          : chevronPath(lx, ly, 4.3 * lScaleX, 3.1, 1);
+        const dR = isSleep
+          ? sleepCrescentPath(rx, ry, 3.35 * rScaleX)
+          : chevronPath(rx, ry, 4.3 * rScaleX, 3.1, -1);
+        const tL = `rotate(${rollDeg.toFixed(2)} ${lx.toFixed(2)} ${ly.toFixed(2)})`;
+        const tR = `rotate(${rollDeg.toFixed(2)} ${rx.toFixed(2)} ${ry.toFixed(2)})`;
+        const shTranslate = `translate(${shDx.toFixed(2)} ${shDy.toFixed(2)})`;
 
-          rightPathRef.current.setAttribute(
-            'd',
-            `M ${(rx - rw).toFixed(2)} ${(ry + yOff).toFixed(2)} Q ${rx.toFixed(2)} ${(ry + yOff + curveDy).toFixed(2)} ${(rx + rw).toFixed(2)} ${(ry + yOff).toFixed(2)}`,
-          );
-          rightPathRef.current.setAttribute(
-            'transform',
-            `rotate(${rollDeg.toFixed(2)} ${rx.toFixed(2)} ${ry.toFixed(2)})`,
-          );
-        }
-      }
+        pathLRef.current?.setAttribute('d', dL);
+        pathLRef.current?.setAttribute('transform', tL);
+        pathRRef.current?.setAttribute('d', dR);
+        pathRRef.current?.setAttribute('transform', tR);
+        shPathLRef.current?.setAttribute('d', dL);
+        shPathLRef.current?.setAttribute('transform', `${shTranslate} ${tL}`);
+        shPathRRef.current?.setAttribute('d', dR);
+        shPathRRef.current?.setAttribute('transform', `${shTranslate} ${tR}`);
+      } else {
+        // All awake states keep pure, dignified vertical capsule eyes (|  |)
+        if (eyesPathGRef.current) eyesPathGRef.current.style.display = 'none';
+        if (shPathLRef.current) shPathLRef.current.style.display = 'none';
+        if (shPathRRef.current) shPathRRef.current.style.display = 'none';
+        if (eyesOpenGRef.current) eyesOpenGRef.current.style.display = 'inline';
 
-      const spinEl = spinnerRef.current;
-      if (spinEl) {
-        spinEl.setAttribute('transform', 'translate(0 0)');
+        const boost =
+          curState === 'needs_you'
+            ? 1.10
+            : isCompose
+              ? 1.07 + voiceMix * 0.03
+              : curState === 'acting'
+                ? 1.04
+                : isHovered
+                  ? 1.05
+                  : 1.0;
+        const baseR = 3.60 * boost;
+        const rxMul = curState === 'scanning' ? 0.78 : 0.85;
+        const ryMul = curState === 'scanning' ? 1.24 : 1.22;
+
+        const eRxL = baseR * rxMul * lScaleX;
+        const eRxR = baseR * rxMul * rScaleX;
+        const eRy = Math.max(0.38, baseR * ryMul * (1 - 0.90 * blinkClose));
+
+        setRectCapsule(eyeLRef.current, lx, ly, eRxL, eRy, rollDeg);
+        setRectCapsule(eyeRRef.current, rx, ry, eRxR, eRy, rollDeg);
+        setRectCapsule(shRectLRef.current, lx + shDx, ly + shDy, eRxL * 1.06, eRy * 1.05, rollDeg);
+        setRectCapsule(shRectRRef.current, rx + shDx, ry + shDy, eRxR * 1.06, eRy * 1.05, rollDeg);
       }
     };
 
@@ -1172,17 +1253,24 @@ export function ZeroSpiritOrb({
     style.silhouette,
     style.bodyColor,
     style.accentColor,
-    style.eyeStyle,
+    style.eyeColor,
     style.mistSoftness,
     style.auraIntensity,
   ]);
 
   const isLightOrb = perceivedLuma(style.bodyColor) > 0.55;
-  const effectiveEyeMode = visualState === 'sleep' ? 'sleep' : style.eyeStyle;
-  const usesPathEyes =
-    effectiveEyeMode === 'sleep' || effectiveEyeMode === 'happy' || effectiveEyeMode === 'spark';
-  const isFilledPath = effectiveEyeMode === 'spark';
-  const showHoverActRing = visualState === 'acting' && hovered;
+  const shadowColor = isLightOrb
+    ? 'rgba(13, 18, 30, 0.22)'
+    : 'rgba(140, 210, 255, 0.30)';
+  const isPathInitial = visualState === 'sleep' || visualState === 'error';
+  const initPathL =
+    visualState === 'error'
+      ? chevronPath(43.05, 49.81, 4.2, 3.1, 1)
+      : sleepCrescentPath(43.05, 49.81, 3.27);
+  const initPathR =
+    visualState === 'error'
+      ? chevronPath(56.95, 49.81, 4.2, 3.1, -1)
+      : sleepCrescentPath(56.95, 49.81, 3.27);
 
   return (
     <span
@@ -1214,68 +1302,113 @@ export function ZeroSpiritOrb({
         focusable="false"
         overflow="visible"
       >
-        {usesPathEyes ? (
-          <g className="zero-orb__eyes">
-            <path
-              ref={leftPathRef}
-              d="M 36.6 50.1 A 3.45 2.95 0 0 0 43.5 50.1"
-              fill={isFilledPath ? style.eyeColor : 'none'}
-              stroke={isFilledPath ? 'none' : style.eyeColor}
-              strokeWidth="1.75"
-              strokeLinecap="round"
-            />
-            <path
-              ref={rightPathRef}
-              d="M 56.5 50.1 A 3.45 2.95 0 0 0 63.4 50.1"
-              fill={isFilledPath ? style.eyeColor : 'none'}
-              stroke={isFilledPath ? 'none' : style.eyeColor}
-              strokeWidth="1.75"
-              strokeLinecap="round"
-            />
-          </g>
-        ) : (
-          <g className="zero-orb__eyes">
-            <ellipse
-              ref={leftEllipseRef}
-              cx="40.05"
-              cy="50.68"
-              rx="4.05"
-              ry="4.05"
-              fill={style.eyeColor}
-            />
-            <ellipse
-              ref={rightEllipseRef}
-              cx="59.95"
-              cy="50.68"
-              rx="4.05"
-              ry="4.05"
-              fill={style.eyeColor}
-            />
-          </g>
-        )}
+        <defs>
+          <filter id={filterId} x="-60%" y="-60%" width="220%" height="220%">
+            <feGaussianBlur stdDeviation="1.35" />
+          </filter>
+        </defs>
 
-        {showHoverActRing ? (
-          <g ref={spinnerRef} aria-hidden="true">
-            <g className="zero-orb__spinner">
-              <path
-                d="M 24.5 34.5 A 30 30 0 0 1 75.5 34.5"
-                fill="none"
-                stroke={style.eyeColor}
-                strokeOpacity="0.52"
-                strokeWidth="1.45"
-                strokeLinecap="round"
-              />
-              <path
-                d="M 75.5 65.5 A 30 30 0 0 1 24.5 65.5"
-                fill="none"
-                stroke={style.eyeColor}
-                strokeOpacity="0.34"
-                strokeWidth="1.45"
-                strokeLinecap="round"
-              />
-            </g>
-          </g>
-        ) : null}
+        <g
+          ref={shadowGroupRef}
+          className="zero-orb__eyes-shadow"
+          filter={`url(#${filterId})`}
+          style={{ opacity: FLOAT_DEPTH }}
+        >
+          <rect
+            ref={shRectLRef}
+            x="40.12"
+            y="46.40"
+            width="6.48"
+            height="9.22"
+            rx="3.24"
+            ry="3.24"
+            fill={shadowColor}
+            style={{ display: isPathInitial ? 'none' : 'inline' }}
+          />
+          <rect
+            ref={shRectRRef}
+            x="54.02"
+            y="46.40"
+            width="6.48"
+            height="9.22"
+            rx="3.24"
+            ry="3.24"
+            fill={shadowColor}
+            style={{ display: isPathInitial ? 'none' : 'inline' }}
+          />
+          <path
+            ref={shPathLRef}
+            d={initPathL}
+            fill="none"
+            stroke={shadowColor}
+            strokeWidth="2.1"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            style={{ display: isPathInitial ? 'inline' : 'none' }}
+          />
+          <path
+            ref={shPathRRef}
+            d={initPathR}
+            fill="none"
+            stroke={shadowColor}
+            strokeWidth="2.1"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            style={{ display: isPathInitial ? 'inline' : 'none' }}
+          />
+        </g>
+
+        <g
+          ref={eyesOpenGRef}
+          className="zero-orb__eyes"
+          style={{ display: isPathInitial ? 'none' : 'inline' }}
+        >
+          <rect
+            ref={eyeLRef}
+            x="39.99"
+            y="45.42"
+            width="6.12"
+            height="8.78"
+            rx="3.06"
+            ry="3.06"
+            fill={style.eyeColor}
+          />
+          <rect
+            ref={eyeRRef}
+            x="53.89"
+            y="45.42"
+            width="6.12"
+            height="8.78"
+            rx="3.06"
+            ry="3.06"
+            fill={style.eyeColor}
+          />
+        </g>
+
+        <g
+          ref={eyesPathGRef}
+          className="zero-orb__eyes-path"
+          style={{ display: isPathInitial ? 'inline' : 'none' }}
+        >
+          <path
+            ref={pathLRef}
+            d={initPathL}
+            fill="none"
+            stroke={style.eyeColor}
+            strokeWidth="1.95"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+          <path
+            ref={pathRRef}
+            d={initPathR}
+            fill="none"
+            stroke={style.eyeColor}
+            strokeWidth="1.95"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </g>
       </svg>
     </span>
   );

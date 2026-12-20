@@ -69,16 +69,7 @@
   border-top: 1px solid var(--hi0-border-subtle);
 }
 
-/* ── Zero Spirit Orb (2-Pass WebGL Sculptural Sphere + 2.5D Vector Eyes) ── */
-
-@keyframes zeroOrbSpin {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
-}
+/* ── Zero Spirit Orb (2-Pass WebGL Sculptural Sphere + 3D Floating Capsule Eyes) ── */
 
 .agent-avatar,
 .agent-avatar svg {
@@ -102,8 +93,8 @@
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 174%;
-  height: 174%;
+  width: 186%;
+  height: 186%;
   transform: translate(-50%, -50%);
   pointer-events: none;
   display: block;
@@ -127,17 +118,12 @@
   left: 50%;
   top: 50%;
   z-index: 2;
-  width: 174%;
-  height: 174%;
+  width: 186%;
+  height: 186%;
   transform: translate(-50%, -50%);
   display: block;
   pointer-events: none;
   overflow: visible;
-}
-
-.zero-orb__spinner {
-  transform-origin: 50px 50px;
-  animation: zeroOrbSpin 1.25s linear infinite;
 }
 
 /* ── Spirit Orb Dock (4-Rail Magnetic Edge Docking + Safe Exclusion Zones + Auto-Side Panel) ── */
@@ -1891,7 +1877,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .zero-orb__spinner,
   .hi0-spirit-orb-btn,
   .hi0-edge-sidebar {
     animation: none;

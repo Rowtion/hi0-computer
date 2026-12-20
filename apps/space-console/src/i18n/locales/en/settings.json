@@ -309,5 +309,10 @@
   "settings.connectors.approvals.status.approved": "Approved",
   "settings.connectors.approvals.status.consumed": "Executed",
   "settings.connectors.approvals.status.denied": "Denied",
-  "settings.connectors.approvals.status.invalidated": "Invalidated"
+  "settings.connectors.approvals.status.invalidated": "Invalidated",
+  "settings.appearance.orbTitle": "Spirit Orb",
+  "settings.appearance.orbAuto": "Match Theme",
+  "settings.appearance.orbCloud": "Cloud White",
+  "settings.appearance.orbInk": "Sumi Ink",
+  "settings.appearance.orbNebula": "Nebula Ring"
 }

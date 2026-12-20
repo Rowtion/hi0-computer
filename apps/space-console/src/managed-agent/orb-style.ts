@@ -1,10 +1,19 @@
-export type AgentOrbPreset = 'ink' | 'cloud' | 'slate' | 'cobalt' | 'jade' | 'amber' | 'custom';
-export type AgentOrbEyeStyle = 'dot' | 'oval' | 'happy' | 'calm' | 'spark';
-export type AgentOrbSilhouette = 'spirit' | 'sphere';
+export type AgentOrbPreset =
+  | 'ink'
+  | 'cloud'
+  | 'auto'
+  | 'nebula'
+  | 'slate'
+  | 'cobalt'
+  | 'jade'
+  | 'amber'
+  | 'custom';
+export type AgentOrbEyeStyle = 'capsule' | 'dot' | 'oval' | 'happy' | 'calm' | 'spark';
+export type AgentOrbSilhouette = 'sphere' | 'nebula';
 
 export interface AgentOrbStyle {
   preset: AgentOrbPreset;
-  silhouette?: AgentOrbSilhouette;
+  silhouette?: AgentOrbSilhouette | 'spirit';
   bodyColor: string;
   accentColor: string;
   eyeColor: string;
@@ -22,6 +31,7 @@ export interface OrbPresetItem extends NormalizedAgentOrbStyle {
 }
 
 export const ORB_EYE_STYLES: readonly AgentOrbEyeStyle[] = [
+  'capsule',
   'dot',
   'oval',
   'happy',
@@ -29,76 +39,100 @@ export const ORB_EYE_STYLES: readonly AgentOrbEyeStyle[] = [
   'spark',
 ] as const;
 
-export const ORB_SILHOUETTES: readonly AgentOrbSilhouette[] = ['spirit', 'sphere'] as const;
+export const ORB_SILHOUETTES: readonly AgentOrbSilhouette[] = ['sphere', 'nebula'] as const;
+
+export const ORB_PRESET_INK: OrbPresetItem = {
+  preset: 'ink',
+  silhouette: 'sphere',
+  bodyColor: '#07080d',
+  accentColor: '#2c3244',
+  eyeColor: '#ffffff',
+  eyeStyle: 'capsule',
+  mistSoftness: 0.58,
+  auraIntensity: 0,
+};
+
+export const ORB_PRESET_CLOUD: OrbPresetItem = {
+  preset: 'cloud',
+  silhouette: 'sphere',
+  bodyColor: '#ffffff',
+  accentColor: '#d6dfee',
+  eyeColor: '#0d1017',
+  eyeStyle: 'capsule',
+  mistSoftness: 0.58,
+  auraIntensity: 0,
+};
 
 export const ORB_PRESETS: readonly OrbPresetItem[] = [
+  ORB_PRESET_INK,
+  ORB_PRESET_CLOUD,
   {
-    preset: 'ink',
-    silhouette: 'spirit',
-    bodyColor: '#040509',
-    accentColor: '#2c3244',
-    eyeColor: '#ffffff',
-    eyeStyle: 'dot',
-    mistSoftness: 0.62,
+    preset: 'auto',
+    silhouette: 'sphere',
+    bodyColor: '#ffffff',
+    accentColor: '#d6dfee',
+    eyeColor: '#0d1017',
+    eyeStyle: 'capsule',
+    mistSoftness: 0.58,
     auraIntensity: 0,
   },
   {
-    preset: 'cloud',
-    silhouette: 'spirit',
-    bodyColor: '#ffffff',
-    accentColor: '#d9e0ec',
-    eyeColor: '#0d1017',
-    eyeStyle: 'dot',
-    mistSoftness: 0.55,
-    auraIntensity: 0,
+    preset: 'nebula',
+    silhouette: 'nebula',
+    bodyColor: '#07080d',
+    accentColor: '#5c9eff',
+    eyeColor: '#ffffff',
+    eyeStyle: 'capsule',
+    mistSoftness: 0.58,
+    auraIntensity: 0.24,
   },
   {
     preset: 'slate',
-    silhouette: 'spirit',
+    silhouette: 'sphere',
     bodyColor: '#293140',
     accentColor: '#7a8ca8',
     eyeColor: '#f8fafc',
-    eyeStyle: 'dot',
+    eyeStyle: 'capsule',
     mistSoftness: 0.52,
     auraIntensity: 0.14,
   },
   {
     preset: 'cobalt',
-    silhouette: 'spirit',
+    silhouette: 'sphere',
     bodyColor: '#132a52',
     accentColor: '#5c9eff',
     eyeColor: '#f4f9ff',
-    eyeStyle: 'dot',
+    eyeStyle: 'capsule',
     mistSoftness: 0.56,
     auraIntensity: 0.24,
   },
   {
     preset: 'jade',
-    silhouette: 'spirit',
+    silhouette: 'sphere',
     bodyColor: '#e7f2ed',
     accentColor: '#72b89e',
     eyeColor: '#102620',
-    eyeStyle: 'dot',
-    mistSoftness: 0.55,
+    eyeStyle: 'capsule',
+    mistSoftness: 0.56,
     auraIntensity: 0.18,
   },
   {
     preset: 'amber',
-    silhouette: 'spirit',
+    silhouette: 'sphere',
     bodyColor: '#fbf1e2',
     accentColor: '#e5a454',
     eyeColor: '#24180c',
-    eyeStyle: 'dot',
+    eyeStyle: 'capsule',
     mistSoftness: 0.52,
     auraIntensity: 0.2,
   },
 ] as const;
 
-export const DEFAULT_ORB_STYLE: NormalizedAgentOrbStyle = { ...ORB_PRESETS[0] };
+export const DEFAULT_ORB_STYLE: NormalizedAgentOrbStyle = { ...ORB_PRESET_INK };
 
 export function hexToRgb01(
   hex: string,
-  fallback: [number, number, number] = [0.03, 0.03, 0.05],
+  fallback: [number, number, number] = [0.027, 0.031, 0.051],
 ): [number, number, number] {
   const clean = hex.trim().replace(/^#/, '');
   const full =
@@ -131,12 +165,14 @@ export function normalizeClientOrbStyle(
     typeof raw.eyeStyle === 'string' && (ORB_EYE_STYLES as readonly string[]).includes(raw.eyeStyle)
       ? (raw.eyeStyle as AgentOrbEyeStyle)
       : base.eyeStyle;
+  // Normalize any legacy persisted `'spirit'` cat-ear silhouette cleanly to `'sphere'`
   const silhouette: AgentOrbSilhouette =
-    raw.silhouette === 'sphere'
-      ? 'sphere'
-      : raw.silhouette === 'spirit'
-        ? 'spirit'
-        : (base.silhouette ?? 'spirit');
+    raw.silhouette === 'nebula'
+      ? 'nebula'
+      : raw.silhouette === 'sphere' || raw.silhouette === 'spirit'
+        ? 'sphere'
+        : base.silhouette;
+  const isThemeAuto = (matched?.preset ?? base.preset) === 'auto' && raw.preset !== 'custom';
   return {
     preset:
       raw.preset === 'custom'
@@ -146,15 +182,17 @@ export function normalizeClientOrbStyle(
           : base.preset,
     silhouette,
     bodyColor:
-      typeof raw.bodyColor === 'string' && /^#[0-9a-fA-F]{3,6}$/.test(raw.bodyColor)
+      !isThemeAuto && typeof raw.bodyColor === 'string' && /^#[0-9a-fA-F]{3,6}$/.test(raw.bodyColor)
         ? raw.bodyColor
         : base.bodyColor,
     accentColor:
-      typeof raw.accentColor === 'string' && /^#[0-9a-fA-F]{3,6}$/.test(raw.accentColor)
+      !isThemeAuto &&
+      typeof raw.accentColor === 'string' &&
+      /^#[0-9a-fA-F]{3,6}$/.test(raw.accentColor)
         ? raw.accentColor
         : base.accentColor,
     eyeColor:
-      typeof raw.eyeColor === 'string' && /^#[0-9a-fA-F]{3,6}$/.test(raw.eyeColor)
+      !isThemeAuto && typeof raw.eyeColor === 'string' && /^#[0-9a-fA-F]{3,6}$/.test(raw.eyeColor)
         ? raw.eyeColor
         : base.eyeColor,
     eyeStyle,
@@ -166,5 +204,27 @@ export function normalizeClientOrbStyle(
       typeof raw.auraIntensity === 'number' && Number.isFinite(raw.auraIntensity)
         ? Math.max(0, Math.min(1, raw.auraIntensity))
         : base.auraIntensity,
+  };
+}
+
+export function resolveThemeAwareOrbStyle(
+  raw?: Partial<AgentOrbStyle> | null,
+  theme?: 'light' | 'dark' | null,
+): NormalizedAgentOrbStyle {
+  const norm = normalizeClientOrbStyle(raw);
+  if (norm.preset !== 'auto') {
+    return norm;
+  }
+  const isDark =
+    theme === 'dark' ||
+    (theme === undefined &&
+      typeof document !== 'undefined' &&
+      document.documentElement.getAttribute('data-theme') === 'dark');
+  const target = isDark ? ORB_PRESET_INK : ORB_PRESET_CLOUD;
+  return {
+    ...norm,
+    bodyColor: target.bodyColor,
+    accentColor: target.accentColor,
+    eyeColor: target.eyeColor,
   };
 }

@@ -21,17 +21,24 @@ test('DesktopCustomizationStore starts clean on Day 0, persists orb_appearance &
     const store = new DesktopCustomizationStore({ resolveRootDir: () => dir });
     assert.equal(store.getState().widgets.length, 0);
     assert.equal(store.getState().orbStyle.preset, 'ink');
+    assert.equal(store.getState().orbStyle.silhouette, 'sphere');
+    assert.equal(store.getState().orbStyle.eyeStyle, 'capsule');
 
     const tools = createDesktopCustomizationTools(store);
     const orbTool = tools.find((t) => t.name === 'orb_appearance')!;
     const deskTool = tools.find((t) => t.name === 'desktop_customize')!;
 
+    await orbTool.execute({ action: 'set', preset: 'nebula' }, DUMMY_CTX);
+    assert.equal(store.getState().orbStyle.preset, 'nebula');
+    assert.equal(store.getState().orbStyle.silhouette, 'nebula');
+
     await orbTool.execute(
-      { action: 'set', preset: 'cobalt', eyeStyle: 'happy', mistSoftness: 0.7 },
+      { action: 'set', preset: 'cobalt', eyeStyle: 'capsule', mistSoftness: 0.7 },
       DUMMY_CTX,
     );
     assert.equal(store.getState().orbStyle.preset, 'cobalt');
-    assert.equal(store.getState().orbStyle.eyeStyle, 'happy');
+    assert.equal(store.getState().orbStyle.silhouette, 'sphere');
+    assert.equal(store.getState().orbStyle.eyeStyle, 'capsule');
     assert.equal(store.getState().orbStyle.mistSoftness, 0.7);
 
     await deskTool.execute(

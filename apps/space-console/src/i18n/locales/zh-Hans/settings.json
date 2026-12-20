@@ -309,5 +309,10 @@
   "settings.connectors.approvals.status.approved": "已批准",
   "settings.connectors.approvals.status.consumed": "已执行",
   "settings.connectors.approvals.status.denied": "已拒绝",
-  "settings.connectors.approvals.status.invalidated": "参数变更已失效"
+  "settings.connectors.approvals.status.invalidated": "参数变更已失效",
+  "settings.appearance.orbTitle": "灵球款式",
+  "settings.appearance.orbAuto": "跟随外观",
+  "settings.appearance.orbCloud": "球白底",
+  "settings.appearance.orbInk": "球黑底",
+  "settings.appearance.orbNebula": "星环墨球"
 }

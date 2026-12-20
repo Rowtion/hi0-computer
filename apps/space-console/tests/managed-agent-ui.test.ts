@@ -840,7 +840,7 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   assert.match(restingOrbHtml, /data-edge="bottom"/);
   assert.match(restingOrbHtml, /data-panel-side="right"/);
   assert.match(restingOrbHtml, /class="zero-orb"/);
-  assert.match(restingOrbHtml, /data-silhouette="spirit"/);
+  assert.match(restingOrbHtml, /data-silhouette="sphere"/);
 
   const runningOrbHtml = renderToStaticMarkup(
     React.createElement(SpiritOrbDock, {
@@ -1401,12 +1401,17 @@ test('Day-0 clean desktop: DesktopWidgetLayer renders zero nodes when empty, gro
   assert.match(openSidebarHtml, /report\.md/);
 });
 
-test('v0.4 Spirit Orb 8-state machine, shadow-spirit silhouette, Edge-Rail exclusion zones, Duplex Ask/Steer sidecar UI, and physical-click Needs-You Dynamic Island tray', async () => {
-  const { DEFAULT_ORB_STYLE, normalizeClientOrbStyle } = await import(
-    '../src/managed-agent/orb-style'
-  );
+test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D floating capsule eyes, Edge-Rail exclusion zones, Duplex Ask/Steer sidecar UI, and physical-click Needs-You Dynamic Island tray', async () => {
+  const {
+    DEFAULT_ORB_STYLE,
+    normalizeClientOrbStyle,
+    resolveThemeAwareOrbStyle,
+  } = await import('../src/managed-agent/orb-style');
   const { ZeroSpiritOrb, resolveZeroOrbState } = await import(
     '../src/managed-agent/ZeroSpiritOrb'
+  );
+  const { OrbAppearanceSettingsSection } = await import(
+    '../src/settings/OrbAppearanceSettingsSection'
   );
   const {
     ORB_RADIUS_PX,
@@ -1421,17 +1426,32 @@ test('v0.4 Spirit Orb 8-state machine, shadow-spirit silhouette, Edge-Rail exclu
     isTrustedPhysicalEvent,
   } = await import('../src/agent-island');
 
-  // 1. Default silhouette is 'spirit' (Decision 1A) and switchable back to 'sphere'
-  assert.equal(DEFAULT_ORB_STYLE.silhouette, 'spirit');
-  assert.equal(normalizeClientOrbStyle({ silhouette: 'sphere' }).silhouette, 'sphere');
-  assert.equal(normalizeClientOrbStyle({}).silhouette, 'spirit');
+  // 1. Default silhouette is 1:1 'sphere' (E-v13), legacy 'spirit' normalizes to 'sphere', and 'nebula' (Archetype 4) is supported
+  assert.equal(DEFAULT_ORB_STYLE.silhouette, 'sphere');
+  assert.equal(DEFAULT_ORB_STYLE.eyeStyle, 'capsule');
+  assert.equal(normalizeClientOrbStyle({ silhouette: 'spirit' }).silhouette, 'sphere');
+  assert.equal(normalizeClientOrbStyle({ preset: 'nebula' }).silhouette, 'nebula');
+  assert.equal(resolveThemeAwareOrbStyle({ preset: 'auto' }, 'light').bodyColor, '#ffffff');
+  assert.equal(resolveThemeAwareOrbStyle({ preset: 'auto' }, 'dark').bodyColor, '#07080d');
 
-  // 2. All 8 data-driven states resolve deterministically and render distinct data-visual attributes
+  // 2. All 8 data-driven states (including Live Voice listening & transient step error wince) resolve deterministically
   assert.equal(resolveZeroOrbState({}), 'idle');
   assert.equal(resolveZeroOrbState({ isComposing: true }), 'composing');
+  assert.equal(resolveZeroOrbState({ liveVoiceActive: true }), 'composing');
   assert.equal(resolveZeroOrbState({ isRunning: true }), 'thinking');
   assert.equal(
+    resolveZeroOrbState({ isRunning: true, transientError: true }),
+    'error',
+  );
+  assert.equal(
     resolveZeroOrbState({ isRunning: true, activeToolName: 'hi0_screenshot' }),
+    'scanning',
+  );
+  assert.equal(
+    resolveZeroOrbState({
+      isRunning: true,
+      activeToolName: 'get_live_stage_snapshot',
+    }),
     'scanning',
   );
   assert.equal(
@@ -1464,20 +1484,28 @@ test('v0.4 Spirit Orb 8-state machine, shadow-spirit silhouette, Edge-Rail exclu
     'error',
   ] as const) {
     const orbHtml = renderToStaticMarkup(
-      React.createElement(ZeroSpiritOrb, { state: st, hovered: st === 'idle' || st === 'acting', interactive: false }),
+      React.createElement(ZeroSpiritOrb, {
+        state: st,
+        hovered: st === 'idle' || st === 'acting',
+        interactive: false,
+      }),
     );
     assert.match(orbHtml, new RegExp(`data-visual="${st}"`));
-    if (st === 'idle') {
-      assert.doesNotMatch(
-        orbHtml,
-        /zero-orb__wake-glyph/,
-        'Hovered idle Spirit Orb never draws a frown-mouth chevron on the face',
-      );
-    }
-    if (st === 'acting') {
-      assert.match(orbHtml, /zero-orb__spinner/, 'Hovered acting Spirit Orb renders arc ring');
-    }
+    assert.match(orbHtml, /feGaussianBlur stdDeviation="1\.35"/, '3D floating eye blur cushion');
+    assert.doesNotMatch(
+      orbHtml,
+      /zero-orb__spinner|zero-orb__wake-glyph/,
+      'E-v13 Spirit Orb never renders wireframe arc spinners or mouth chevrons',
+    );
   }
+
+  const orbSettingsHtml = renderToStaticMarkup(
+    React.createElement(OrbAppearanceSettingsSection, { active: false, theme: 'light' }),
+  );
+  assert.match(orbSettingsHtml, /data-orb-preset="ink"/);
+  assert.match(orbSettingsHtml, /data-orb-preset="cloud"/);
+  assert.match(orbSettingsHtml, /data-orb-preset="auto"/);
+  assert.match(orbSettingsHtml, /data-orb-preset="nebula"/);
 
   // 3. Edge-Rail magnetic snapping strictly respects Dynamic Island & top-right — □ × window control exclusion zones
   const vp = { width: 1440, height: 900 };

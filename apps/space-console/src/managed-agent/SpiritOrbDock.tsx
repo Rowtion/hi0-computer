@@ -22,8 +22,8 @@ import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
 import {
   DEFAULT_ORB_STYLE,
-  normalizeClientOrbStyle,
   perceivedLuma,
+  resolveThemeAwareOrbStyle,
   type AgentOrbStyle,
 } from './orb-style';
 import type {
@@ -414,9 +414,31 @@ export function SpiritOrbDock({
     setStage(requestedStage.stage);
   }, [requestedStage, setStage]);
 
+  const [docTheme, setDocTheme] = useState<'light' | 'dark'>(() =>
+    typeof document !== 'undefined' &&
+    document.documentElement.getAttribute('data-theme') === 'dark'
+      ? 'dark'
+      : 'light',
+  );
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
+    const sync = () =>
+      setDocTheme(
+        document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light',
+      );
+    sync();
+    const obs = new MutationObserver(sync);
+    obs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    });
+    return () => obs.disconnect();
+  }, []);
+
   const resolvedOrbStyle = useMemo(
-    () => normalizeClientOrbStyle(orbStyle ?? DEFAULT_ORB_STYLE),
-    [orbStyle],
+    () => resolveThemeAwareOrbStyle(orbStyle ?? DEFAULT_ORB_STYLE, docTheme),
+    [docTheme, orbStyle],
   );
   const isLightOrb = perceivedLuma(resolvedOrbStyle.bodyColor) > 0.55;
 
@@ -502,6 +524,40 @@ export function SpiritOrbDock({
     [activeTools],
   );
 
+  // Brief (~1.5s) `> <` wince reaction when a tool step errors mid-turn so the orb visibly reacts before self-healing
+  const [transientStepError, setTransientStepError] = useState(false);
+  const seenErroredToolIdsRef = useRef<Set<string>>(new Set());
+  const transientErrTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const seen = seenErroredToolIdsRef.current;
+    let newlyFailed = false;
+    for (const tr of activeTools) {
+      if ((tr.status === 'failed' || tr.isError) && !seen.has(tr.callId)) {
+        seen.add(tr.callId);
+        newlyFailed = true;
+      }
+    }
+    if (!newlyFailed || typeof window === 'undefined') return;
+    setTransientStepError(true);
+    if (transientErrTimerRef.current !== null) {
+      window.clearTimeout(transientErrTimerRef.current);
+    }
+    transientErrTimerRef.current = window.setTimeout(() => {
+      transientErrTimerRef.current = null;
+      setTransientStepError(false);
+    }, 1_550);
+  }, [activeTools]);
+
+  useEffect(
+    () => () => {
+      if (transientErrTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(transientErrTimerRef.current);
+      }
+    },
+    [],
+  );
+
   const sidecarEntries = useMemo<readonly ManagedSidecarStreamEntry[]>(() => {
     if (!sidecarStream) return [];
     const list = Array.isArray(sidecarStream) ? sidecarStream : [sidecarStream];
@@ -524,25 +580,49 @@ export function SpiritOrbDock({
     session?.status === 'waiting_human' ||
     pendingDecisionsCount > 0;
 
+  const visibleVoiceError =
+    effectiveLiveVoiceError && effectiveLiveVoiceError !== dismissedVoiceError
+      ? effectiveLiveVoiceError
+      : null;
+
+  const liveReflexTool = liveVoice.recentToolCall;
+  const liveReflexRunning =
+    Boolean(liveReflexTool && liveReflexTool.status === 'completed') &&
+    session?.status !== 'running';
+  const effectiveTransientError =
+    transientStepError ||
+    Boolean(liveReflexTool && liveReflexTool.status === 'error') ||
+    Boolean(!effectiveLiveVoiceActive && visibleVoiceError);
+
   const orbVisualState: ZeroOrbState = useMemo(
     () =>
       resolveZeroOrbState({
         sessionStatus: session?.status ?? null,
-        isRunning: session?.status === 'running',
+        isRunning: session?.status === 'running' || liveReflexRunning,
         hasError: Boolean(lastError && !isRunning),
+        transientError: effectiveTransientError,
         needsYou: needsYouActive,
         isComposing,
-        activeToolName: runningTool?.toolName ?? heartbeat?.activeToolName ?? null,
+        liveVoiceActive: effectiveLiveVoiceActive,
+        activeToolName:
+          runningTool?.toolName ??
+          heartbeat?.activeToolName ??
+          (liveReflexRunning ? liveReflexTool?.name : null) ??
+          null,
         activeToolInputPreview: runningTool?.inputPreview ?? heartbeat?.detail ?? null,
         heartbeatPhase: heartbeat?.phase ?? null,
       }),
     [
+      effectiveLiveVoiceActive,
+      effectiveTransientError,
       heartbeat?.activeToolName,
       heartbeat?.detail,
       heartbeat?.phase,
       isComposing,
       isRunning,
       lastError,
+      liveReflexRunning,
+      liveReflexTool?.name,
       needsYouActive,
       runningTool?.inputPreview,
       runningTool?.toolName,
@@ -887,10 +967,6 @@ export function SpiritOrbDock({
     stage === 'capsule' &&
     Boolean(latestSidecar && latestSidecar.queryId !== dismissedSidecarId);
 
-  const visibleVoiceError =
-    effectiveLiveVoiceError && effectiveLiveVoiceError !== dismissedVoiceError
-      ? effectiveLiveVoiceError
-      : null;
   const showLiveCaptionStrip = effectiveLiveVoiceActive || Boolean(visibleVoiceError);
 
   const renderLiveCaptionStrip = (variant: 'orb' | 'capsule' | 'panel') => {

@@ -1180,6 +1180,54 @@
   box-shadow: 0 0 0 2px var(--hi0-accent-soft);
 }
 
+.hi0-macset__theme-grid.hi0-macset__orb-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.hi0-macset__orb-preview {
+  background: linear-gradient(145deg, rgb(70 84 80) 0%, rgb(43 54 57) 100%);
+}
+
+.hi0-macset__orb-preview--cloud {
+  background: linear-gradient(145deg, rgb(86 102 95) 0%, rgb(52 65 66) 100%);
+}
+
+.hi0-macset__orb-preview--ink,
+.hi0-macset__orb-preview--nebula {
+  background: linear-gradient(145deg, rgb(228 236 246) 0%, rgb(206 218 232) 100%);
+}
+
+:root[data-theme='dark'] .hi0-macset__orb-preview--ink,
+:root[data-theme='dark'] .hi0-macset__orb-preview--nebula {
+  background: linear-gradient(145deg, rgb(32 42 58) 0%, rgb(15 21 31) 100%);
+}
+
+.hi0-macset__orb-swatch {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  box-shadow: 0 6px 14px rgb(0 0 0 / 26%);
+  flex-shrink: 0;
+}
+
+.hi0-macset__orb-swatch--single {
+  width: 40px;
+  height: 40px;
+}
+
+.hi0-macset__orb-auto-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+@media (max-width: 620px) {
+  .hi0-macset__theme-grid.hi0-macset__orb-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 .hi0-macset__theme-preview--light {
   background: linear-gradient(155deg, #f7f9fc 0%, #e4ecf6 100%);
   color: #1868c4;
