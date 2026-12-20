@@ -37,6 +37,7 @@ import type {
 } from './types';
 import type { ManagedPromptImageAttachment } from './useManagedAgent';
 import {
+  resolveVisibleDualTrackCaptions,
   useLiveDuplexVoice,
   type LiveVoiceCaption,
   type LiveVoiceStatus,
@@ -293,6 +294,8 @@ export interface SpiritOrbDockProps {
   voiceLevel?: number;
   liveVoiceStatus?: LiveVoiceStatus;
   liveCaption?: LiveVoiceCaption | null;
+  liveUserCaption?: LiveVoiceCaption | null;
+  liveAssistantCaption?: LiveVoiceCaption | null;
   liveVoiceError?: string | null;
   liveVoiceModel?: PreferredLiveVoiceModel;
   onToggleLiveVoice?: () => void;
@@ -336,6 +339,8 @@ export function SpiritOrbDock({
   voiceLevel: controlledVoiceLevel,
   liveVoiceStatus: controlledLiveVoiceStatus,
   liveCaption: controlledLiveCaption,
+  liveUserCaption: controlledLiveUserCaption,
+  liveAssistantCaption: controlledLiveAssistantCaption,
   liveVoiceError: controlledLiveVoiceError,
   liveVoiceModel: controlledLiveVoiceModel,
   onToggleLiveVoice,
@@ -434,6 +439,23 @@ export function SpiritOrbDock({
     (effectiveLiveVoiceActive && liveVoice.status === 'idle' ? 'listening' : liveVoice.status);
   const effectiveLiveCaption =
     controlledLiveCaption !== undefined ? controlledLiveCaption : liveVoice.caption;
+  const hasExplicitDualProps =
+    controlledLiveUserCaption !== undefined || controlledLiveAssistantCaption !== undefined;
+  const effectiveUserCaption = hasExplicitDualProps
+    ? (controlledLiveUserCaption ?? null)
+    : controlledLiveCaption !== undefined
+      ? null
+      : liveVoice.userCaption;
+  const effectiveAssistantCaption = hasExplicitDualProps
+    ? (controlledLiveAssistantCaption ?? null)
+    : controlledLiveCaption !== undefined
+      ? null
+      : liveVoice.assistantCaption;
+  const resolvedLiveTracks = resolveVisibleDualTrackCaptions({
+    userCaption: effectiveUserCaption,
+    assistantCaption: effectiveAssistantCaption,
+    fallbackCaption: effectiveLiveCaption,
+  });
   const effectiveLiveVoiceError =
     controlledLiveVoiceError !== undefined ? controlledLiveVoiceError : liveVoice.error;
   const effectiveLiveVoiceModel: PreferredLiveVoiceModel =
@@ -874,88 +896,159 @@ export function SpiritOrbDock({
   const renderLiveCaptionStrip = (variant: 'orb' | 'capsule' | 'panel') => {
     if (!showLiveCaptionStrip) return null;
     const isError = !effectiveLiveVoiceActive && Boolean(visibleVoiceError);
+    const { userTrack, assistantTrack, primaryTrack, isDualTrack } = resolvedLiveTracks;
+    const showDual = !isError && isDualTrack && Boolean(userTrack && assistantTrack);
+
+    const activeSingleCaption = primaryTrack;
     const speakerLabel = isError
       ? t('managed.status.error')
-      : effectiveLiveCaption?.speaker === 'user'
+      : activeSingleCaption?.speaker === 'user'
         ? t('managed.voice.youBadge')
-        : effectiveLiveCaption?.speaker === 'milestone'
+        : activeSingleCaption?.speaker === 'milestone'
           ? t('managed.voice.workerBadge')
           : t('managed.voice.agentBadge');
     const captionText = isError
       ? visibleVoiceError!
-      : effectiveLiveCaption?.text ||
+      : activeSingleCaption?.text ||
         (effectiveLiveVoiceStatus === 'connecting'
           ? t('managed.voice.connecting')
           : effectiveLiveVoiceStatus === 'speaking'
             ? t('managed.voice.speaking')
             : t('managed.voice.listening'));
 
+    const controlsNode = isError ? (
+      liveVoice.errorCode === 'gemini_api_key_required' ? (
+        <button
+          type="button"
+          className="hi0-spirit-live-caption__cta"
+          onClick={onOpenAgentSettings}
+        >
+          {t('managed.voice.configureKey')}
+        </button>
+      ) : (
+        <button
+          type="button"
+          className="hi0-spirit-live-caption__mute"
+          aria-label={t('common.close')}
+          onClick={() => setDismissedVoiceError(visibleVoiceError)}
+        >
+          <X size={12} aria-hidden="true" />
+        </button>
+      )
+    ) : (
+      <div className="hi0-spirit-live-caption__controls">
+        <button
+          type="button"
+          className="hi0-spirit-live-caption__model"
+          data-model={effectiveLiveVoiceModel}
+          onClick={handleToggleVoiceModel}
+          aria-label={t('managed.voice.switchModelAria')}
+          title={
+            effectiveLiveVoiceModel === 'gemini-live-1'
+              ? t('managed.voice.modelLiveHint')
+              : t('managed.voice.modelDuplexHint')
+          }
+        >
+          {effectiveLiveVoiceModel === 'gemini-live-1'
+            ? t('managed.voice.modelLive1')
+            : t('managed.voice.modelDuplex1')}
+        </button>
+        <button
+          type="button"
+          className="hi0-spirit-live-caption__mute"
+          onClick={handleToggleVoice}
+          aria-label={t('managed.voice.stopAria')}
+          title={t('managed.voice.stopAria')}
+        >
+          <MicOff size={12} aria-hidden="true" />
+        </button>
+      </div>
+    );
+
     return (
       <div
-        className={`hi0-spirit-live-caption hi0-spirit-live-caption--${variant}`}
+        className={`hi0-spirit-live-caption hi0-spirit-live-caption--${variant}${
+          showDual ? ' hi0-spirit-live-caption--dual' : ''
+        }`}
         data-status={isError ? 'error' : effectiveLiveVoiceStatus}
-        data-speaker={effectiveLiveCaption?.speaker ?? 'assistant'}
+        data-speaker={activeSingleCaption?.speaker ?? 'assistant'}
+        data-dual-track={showDual ? 'true' : undefined}
         data-placement={variant === 'orb' ? safePoint.tooltipPlacement : undefined}
         role="status"
         aria-live="polite"
       >
-        <span
-          className="hi0-spirit-live-caption__dot"
-          style={
-            effectiveLiveVoiceActive && !reducedMotion
-              ? { transform: `scale(${(1 + effectiveVoiceLevel * 0.45).toFixed(3)})` }
-              : undefined
-          }
-          aria-hidden="true"
-        />
-        <span className="hi0-spirit-live-caption__badge">{speakerLabel}</span>
-        <span className="hi0-spirit-live-caption__text">{captionText}</span>
-        {isError ? (
-          liveVoice.errorCode === 'gemini_api_key_required' ? (
-            <button
-              type="button"
-              className="hi0-spirit-live-caption__cta"
-              onClick={onOpenAgentSettings}
-            >
-              {t('managed.voice.configureKey')}
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="hi0-spirit-live-caption__mute"
-              aria-label={t('common.close')}
-              onClick={() => setDismissedVoiceError(visibleVoiceError)}
-            >
-              <X size={12} aria-hidden="true" />
-            </button>
-          )
+        {showDual && assistantTrack && userTrack ? (
+          <>
+            <div className="hi0-spirit-live-caption__tracks">
+              <div
+                className="hi0-spirit-live-caption__track"
+                data-track="assistant"
+                data-final={assistantTrack.final ? 'true' : undefined}
+              >
+                <span
+                  className="hi0-spirit-live-caption__dot"
+                  data-track-dot="assistant"
+                  style={
+                    effectiveLiveVoiceActive &&
+                    !reducedMotion &&
+                    effectiveLiveVoiceStatus === 'speaking'
+                      ? { transform: `scale(${(1 + effectiveVoiceLevel * 0.4).toFixed(3)})` }
+                      : undefined
+                  }
+                  aria-hidden="true"
+                />
+                <span
+                  className="hi0-spirit-live-caption__badge"
+                  data-speaker={assistantTrack.speaker}
+                >
+                  {assistantTrack.speaker === 'milestone'
+                    ? t('managed.voice.workerBadge')
+                    : t('managed.voice.agentBadge')}
+                </span>
+                <span className="hi0-spirit-live-caption__text">{assistantTrack.text}</span>
+              </div>
+              <div
+                className="hi0-spirit-live-caption__track"
+                data-track="user"
+                data-final={userTrack.final ? 'true' : undefined}
+              >
+                <span
+                  className="hi0-spirit-live-caption__dot"
+                  data-track-dot="user"
+                  style={
+                    effectiveLiveVoiceActive && !reducedMotion
+                      ? { transform: `scale(${(1 + effectiveVoiceLevel * 0.4).toFixed(3)})` }
+                      : undefined
+                  }
+                  aria-hidden="true"
+                />
+                <span className="hi0-spirit-live-caption__badge" data-speaker="user">
+                  {t('managed.voice.youBadge')}
+                </span>
+                <span className="hi0-spirit-live-caption__text">{userTrack.text}</span>
+              </div>
+            </div>
+            {controlsNode}
+          </>
         ) : (
           <>
-            <button
-              type="button"
-              className="hi0-spirit-live-caption__model"
-              data-model={effectiveLiveVoiceModel}
-              onClick={handleToggleVoiceModel}
-              aria-label={t('managed.voice.switchModelAria')}
-              title={
-                effectiveLiveVoiceModel === 'gemini-live-1'
-                  ? t('managed.voice.modelLiveHint')
-                  : t('managed.voice.modelDuplexHint')
+            <span
+              className="hi0-spirit-live-caption__dot"
+              style={
+                effectiveLiveVoiceActive && !reducedMotion
+                  ? { transform: `scale(${(1 + effectiveVoiceLevel * 0.45).toFixed(3)})` }
+                  : undefined
               }
+              aria-hidden="true"
+            />
+            <span
+              className="hi0-spirit-live-caption__badge"
+              data-speaker={isError ? 'error' : (activeSingleCaption?.speaker ?? 'assistant')}
             >
-              {effectiveLiveVoiceModel === 'gemini-live-1'
-                ? t('managed.voice.modelLive1')
-                : t('managed.voice.modelDuplex1')}
-            </button>
-            <button
-              type="button"
-              className="hi0-spirit-live-caption__mute"
-              onClick={handleToggleVoice}
-              aria-label={t('managed.voice.stopAria')}
-              title={t('managed.voice.stopAria')}
-            >
-              <MicOff size={12} aria-hidden="true" />
-            </button>
+              {speakerLabel}
+            </span>
+            <span className="hi0-spirit-live-caption__text">{captionText}</span>
+            {controlsNode}
           </>
         )}
       </div>

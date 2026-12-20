@@ -3077,7 +3077,7 @@
 
 .hi0-spirit-live-caption {
   pointer-events: auto;
-  height: 32px;
+  min-height: 32px;
   padding: 0 6px 0 11px;
   border-radius: 10px;
   background: var(--hi0-card);
@@ -3087,11 +3087,46 @@
   font-family: var(--font-ui);
   font-size: 12px;
   font-weight: 510;
-  line-height: 1;
+  line-height: 1.2;
   display: flex;
   align-items: center;
   gap: 7px;
   min-width: 0;
+}
+
+.hi0-spirit-live-caption--dual {
+  min-height: 52px;
+  padding: 6px 6px 6px 10px;
+  border-radius: 12px;
+  align-items: center;
+  gap: 8px;
+}
+
+.hi0-spirit-live-caption__tracks {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hi0-spirit-live-caption__track {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 19px;
+}
+
+.hi0-spirit-live-caption__track[data-final='true'] .hi0-spirit-live-caption__text {
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-spirit-live-caption__controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .hi0-spirit-live-caption--orb {
@@ -3100,6 +3135,12 @@
   width: max-content;
   max-width: min(396px, calc(100vw - 104px));
   z-index: 5;
+}
+
+.hi0-spirit-live-caption--orb.hi0-spirit-live-caption--dual {
+  border-radius: 14px;
+  min-width: min(268px, calc(100vw - 104px));
+  max-width: min(416px, calc(100vw - 104px));
 }
 
 .hi0-spirit-live-caption--orb[data-placement='top'] {
@@ -3131,11 +3172,16 @@
 }
 
 .hi0-spirit-live-caption--panel {
-  height: 30px;
+  min-height: 30px;
   border-radius: 8px;
   background: var(--hi0-sunken);
   border-color: var(--hi0-border);
   box-shadow: none;
+}
+
+.hi0-spirit-live-caption--panel.hi0-spirit-live-caption--dual {
+  min-height: 50px;
+  border-radius: 10px;
 }
 
 .hi0-spirit-live-caption__dot {
@@ -3147,8 +3193,13 @@
   transition: transform 90ms linear;
 }
 
-.hi0-spirit-live-caption[data-status='speaking'] .hi0-spirit-live-caption__dot {
+.hi0-spirit-live-caption[data-status='speaking'] .hi0-spirit-live-caption__dot:not([data-track-dot='user']),
+.hi0-spirit-live-caption__dot[data-track-dot='assistant'] {
   background: var(--hi0-success);
+}
+
+.hi0-spirit-live-caption__dot[data-track-dot='user'] {
+  background: var(--hi0-accent);
 }
 
 .hi0-spirit-live-caption[data-status='connecting'] .hi0-spirit-live-caption__dot {
@@ -3177,7 +3228,8 @@
   background: var(--hi0-card);
 }
 
-.hi0-spirit-live-caption[data-speaker='user'] .hi0-spirit-live-caption__badge {
+.hi0-spirit-live-caption[data-speaker='user'] > .hi0-spirit-live-caption__badge,
+.hi0-spirit-live-caption__badge[data-speaker='user'] {
   color: var(--hi0-accent-text);
   background: var(--hi0-accent-soft);
   border-color: transparent;

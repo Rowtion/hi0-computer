@@ -356,6 +356,23 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(createWire.msg.model, 'gemini-live-duplex-1');
     assert.equal(createWire.msg.store, false);
     const sysInst = String(createWire.msg.system_instruction ?? '');
+    assert.equal(
+      /per turn/i.test(sysInst),
+      false,
+      'system_instruction must never use walkie-talkie "per turn" phrasing on full-duplex timeline',
+    );
+    assert.ok(
+      sysInst.includes('CONTINUOUS FULL-DUPLEX TIMELINE RULE:'),
+      'system_instruction must explicitly instruct continuous full-duplex co-working on one shared real-time timeline',
+    );
+    assert.ok(
+      sysInst.includes('1 short spoken sentence first'),
+      'system_instruction must instruct ultra-punchy 1 short spoken sentence lead-in',
+    );
+    assert.ok(
+      sysInst.includes('Yield and pivot mid-thought smoothly'),
+      'system_instruction must instruct mid-thought yield and pivot on overlapping user speech',
+    );
     assert.ok(
       sysInst.includes('CRITICAL LANGUAGE RULE:'),
       'system_instruction must enforce exact spoken language match',
