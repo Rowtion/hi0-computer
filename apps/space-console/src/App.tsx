@@ -42,6 +42,7 @@ import {
   SpaceQuickLookOverlay,
   type QuickLookOriginRect,
 } from './components/SpaceQuickLookOverlay';
+import type { ViewportObstacleBox } from './components/spatial-browser-canvas';
 import { extOfName, normalizeWorkspaceRel } from './native-apps/activity-helpers';
 import { formatActivitySummary, type LocalizableActivitySummary } from './lib/activity-summary';
 import { isWindowsDesktopShell } from './lib/host-platform';
@@ -488,6 +489,24 @@ export function App() {
   });
 
   const [outputsBoardOpen, setOutputsBoardOpen] = useState(false);
+  const [orbObstacleRect, setOrbObstacleRect] = useState<ViewportObstacleBox | null>(null);
+  const [hoveredStageUrl, setHoveredStageUrl] = useState<string | null>(null);
+  const handleOrbObstacleRectChange = useCallback((next: ViewportObstacleBox | null) => {
+    setOrbObstacleRect((prev) => {
+      if (!prev && !next) return prev;
+      if (
+        prev &&
+        next &&
+        prev.left === next.left &&
+        prev.top === next.top &&
+        prev.right === next.right &&
+        prev.bottom === next.bottom
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
   const [quickLookPath, setQuickLookPath] = useState<string | null>(null);
   const [quickLookSiblings, setQuickLookSiblings] = useState<LiveWorkspaceOutput[] | null>(null);
   const [quickLookOriginRect, setQuickLookOriginRect] = useState<QuickLookOriginRect | null>(null);
@@ -2278,6 +2297,9 @@ export function App() {
           void handleOpenExternalUrl(url);
         }
       },
+      onHoverUrl: (url) => {
+        setHoveredStageUrl(url);
+      },
     }),
     [apps, handleDockAppClick, handleOpenExternalUrl, launchApp, managedAgent, openSettingsAt, requestOrbStage],
   );
@@ -2705,6 +2727,8 @@ export function App() {
         onHostBrowserOpenReady={(openHostBrowser) => {
           hostBrowserOpenRef.current = openHostBrowser;
         }}
+        floatingObstacleRect={orbObstacleRect}
+        highlightedSourceUrl={hoveredStageUrl}
         onWindowsChange={(list) => {
           setWindows((prev) => (shallowEqualWindows(prev, list) ? prev : list));
           if (list.length < prevWindowCountRef.current) {
@@ -2990,6 +3014,7 @@ export function App() {
         heartbeat={managedAgent.stageHeartbeat}
         sidecarStream={managedAgent.stageSidecar}
         requestedStage={orbRequestedStage}
+        onObstacleRectChange={handleOrbObstacleRectChange}
         onDismissSidecar={(queryId) => managedAgent.dismissSidecar(queryId)}
         lastError={managedAgent.lastError}
         liveActivityTail={managedLiveTail}

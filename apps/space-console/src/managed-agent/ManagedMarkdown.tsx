@@ -3,7 +3,10 @@ import { Check, Copy } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { EditorLanguage } from '../lib/file-types';
 import { renderHighlightedCode } from '../native-apps/editor-render';
-import { IntelligentUiMarkdownBlock } from './IntelligentUiRenderer';
+import {
+  IntelligentUiMarkdownBlock,
+  useIntelligentUiActions,
+} from './IntelligentUiRenderer';
 
 export interface ManagedMarkdownProps {
   text: string;
@@ -36,6 +39,49 @@ function isSafeHref(raw: string): boolean {
     trimmed.startsWith('http://') ||
     trimmed.startsWith('mailto:') ||
     trimmed.startsWith('#')
+  );
+}
+
+function isHttpUrl(raw: string): boolean {
+  const trimmed = raw.trim().toLowerCase();
+  return trimmed.startsWith('https://') || trimmed.startsWith('http://');
+}
+
+function ManagedMarkdownLink({
+  href,
+  children,
+}: {
+  href: string;
+  children: ReactNode;
+}) {
+  const actions = useIntelligentUiActions();
+  const isWebLink = isHttpUrl(href);
+
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer noopener"
+      className="hi0-mmd__link"
+      onPointerEnter={isWebLink ? () => actions?.onHoverUrl?.(href) : undefined}
+      onPointerLeave={isWebLink ? () => actions?.onHoverUrl?.(null) : undefined}
+      onFocus={isWebLink ? () => actions?.onHoverUrl?.(href) : undefined}
+      onBlur={isWebLink ? () => actions?.onHoverUrl?.(null) : undefined}
+      onClick={
+        isWebLink && actions?.onOpenUrl
+          ? (ev) => {
+              if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) {
+                return;
+              }
+              ev.preventDefault();
+              actions.onHoverUrl?.(null);
+              actions.onOpenUrl?.(href);
+            }
+          : undefined
+      }
+    >
+      {children}
+    </a>
   );
 }
 
@@ -75,15 +121,9 @@ export function renderRichInlineMarkdown(text: string, depth = 0): ReactNode[] {
       const href = m[12];
       if (isSafeHref(href)) {
         nodes.push(
-          <a
-            key={key++}
-            href={href}
-            target="_blank"
-            rel="noreferrer noopener"
-            className="hi0-mmd__link"
-          >
+          <ManagedMarkdownLink key={key++} href={href}>
             {renderRichInlineMarkdown(label, depth + 1)}
-          </a>,
+          </ManagedMarkdownLink>,
         );
       } else {
         nodes.push(label);

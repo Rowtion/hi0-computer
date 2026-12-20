@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -560,7 +560,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
         vmName: 'mock-vm',
         image: 'hi0-runtime:v1',
         vmRunning: true,
-        waylandReady: true,
+        waylandReady: false,
         workspaceDir,
         apps: [],
       }),
@@ -664,6 +664,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       port: 0,
       baseDataDir: baseDir,
       workspaceDir,
+      initialControlLocked: false,
       hostBrowser: null,
       vm: mockVm as unknown as Parameters<typeof createHubServer>[0]['vm'],
     });
@@ -1437,5 +1438,360 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'https://github.com/niri-wm/niri',
       'https://itsfoss.com/niri-window-manager/',
     ]);
+  });
+
+  it('streams progressive general-purpose live.output deltas + live.sources over /api/managed/live and persists deliverables safely via saveToOutputs and POST /api/outputs', async () => {
+    const baseDir = makeTempDir('hub-live-out');
+    const workspaceDir = makeTempDir('ws-live-out');
+
+    let upstreamClient: WebSocket | null = null;
+    const upstreamMessages: Record<string, unknown>[] = [];
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+
+    upstreamWss.on('connection', (sock) => {
+      upstreamClient = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamMessages.push(parsed);
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_hub_live_out_01',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const mockTabs = [
+      {
+        targetId: 't-1',
+        type: 'page',
+        title: 'ArXiv CS.AI',
+        url: 'https://arxiv.org/list/cs.AI/recent',
+      },
+      {
+        targetId: 't-2',
+        type: 'page',
+        title: 'Wayland Docs',
+        url: 'https://wayland.freedesktop.org/docs/html/',
+      },
+      {
+        targetId: 't-3',
+        type: 'page',
+        title: 'LWN Kernel',
+        url: 'https://lwn.net/Kernel/',
+      },
+    ];
+
+    const mockVm = {
+      displayPort: 28080,
+      launcherPort: 28081,
+      status: async () => ({
+        runtime: 'apple-container' as const,
+        vmName: 'mock-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: false,
+        workspaceDir,
+        apps: [],
+      }),
+      ensureRunning: async () => ({
+        runtime: 'apple-container' as const,
+        vmName: 'mock-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir,
+        apps: [],
+      }),
+      stop: async () => ({
+        runtime: 'apple-container' as const,
+        vmName: 'mock-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: false,
+        waylandReady: false,
+        workspaceDir,
+        apps: [],
+      }),
+      reset: async () => ({
+        runtime: 'apple-container' as const,
+        vmName: 'mock-vm',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir,
+        apps: [],
+      }),
+      launchApp: async (app: string) => ({ ok: true, app, pid: 2222 }),
+      cdpTargets: async () => mockTabs,
+      cdpCommand: async (
+        method: string,
+        params?: Record<string, unknown>,
+        targetId?: string,
+      ) => {
+        if (method === 'Target.createTarget') {
+          const nextUrl = String(params?.url ?? 'about:blank');
+          const id = `t-${mockTabs.length + 1}`;
+          mockTabs.push({
+            targetId: id,
+            type: 'page',
+            title: `Title for ${nextUrl}`,
+            url: nextUrl,
+          });
+          return { ok: true, result: { targetId: id } };
+        }
+        const matchedTab =
+          mockTabs.find((t) => t.targetId === targetId) ?? mockTabs[0]!;
+        return {
+          ok: true,
+          result: {
+            result: {
+              value: {
+                readyState: 'complete',
+                url: matchedTab.url,
+                title: matchedTab.title,
+                headings: ['Recent Submissions'],
+                topItems: ['Paper A', 'Paper B'],
+              },
+            },
+          },
+        };
+      },
+    };
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+      vm: mockVm as unknown as Parameters<typeof createHubServer>[0]['vm'],
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyLiveOutputStreamTest_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (d) => {
+      browserMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready'),
+      2_500,
+      'live.ready',
+    );
+    assert.ok(upstreamClient);
+
+    // 1. Multi-URL open_url_or_app emits `live.sources` for stage source pills & canvas highlighting
+    (upstreamClient as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_sources_1',
+        name: 'open_url_or_app',
+        arguments: {
+          urls: [
+            'https://arxiv.org/list/cs.AI/recent',
+            'https://wayland.freedesktop.org/docs/html/',
+            'https://lwn.net/Kernel/',
+          ],
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.sources'),
+      2_000,
+      'live.sources frame pushed to browser',
+    );
+    const sourcesFrame = browserMsgs.find((m) => m.type === 'live.sources')!;
+    const sourcesList = sourcesFrame.sources as Array<{ url: string; domain: string; label: string }>;
+    assert.ok(sourcesList.length >= 2);
+    assert.ok(sourcesList.some((s) => s.domain === 'arxiv.org'));
+
+    // 2. render_live_output streams progressive `live.output` chunks AND writes deliverable to `/workspace/out/`
+    (upstreamClient as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_render_1',
+        name: 'render_live_output',
+        arguments: {
+          title: 'Multi-Source Architecture Synthesis',
+          markdown:
+            '### Comparative Notes\n- [ArXiv CS.AI](https://arxiv.org/list/cs.AI/recent): Latency bounds improved.\n- [Wayland Protocol](https://wayland.freedesktop.org/docs/html/): Direct scanout path verified.',
+          ui: {
+            type: 'card',
+            title: 'Protocol Comparison',
+            children: [
+              {
+                type: 'table',
+                columns: ['Layer', 'Latency', 'Status'],
+                rows: [
+                  ['Wayland KMS', '8.3 ms', 'Verified'],
+                  ['CDP Screencast', '16.6 ms', 'Active'],
+                ],
+              },
+              {
+                type: 'action-button',
+                label: 'Open Wayland Docs',
+                action: { type: 'open_url', url: 'https://wayland.freedesktop.org/docs/html/' },
+              },
+            ],
+          },
+          saveToOutputs: true,
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.output' && m.final === true),
+      2_500,
+      'final live.output frame',
+    );
+
+    const outputFrames = browserMsgs.filter((m) => m.type === 'live.output');
+    assert.ok(
+      outputFrames.length >= 3,
+      `Expected progressive multi-chunk streaming, received ${outputFrames.length} frames`,
+    );
+    const nonFinalDeltas = outputFrames
+      .filter((f) => f.final !== true)
+      .map((f) => String(f.delta ?? ''))
+      .join('');
+    assert.match(nonFinalDeltas, /Comparative Notes/);
+    assert.match(nonFinalDeltas, /```hi0-ui/);
+
+    const finalFrame = outputFrames[outputFrames.length - 1]!;
+    assert.equal(finalFrame.title, 'Multi-Source Architecture Synthesis');
+    assert.equal(typeof finalFrame.savedOutputPath, 'string');
+    const savedCanonical = String(finalFrame.savedOutputPath);
+    assert.ok(savedCanonical.startsWith('/workspace/out/'));
+    const savedRel = savedCanonical.replace(/^\/workspace\//, '');
+    const savedDiskPath = join(workspaceDir, savedRel);
+    assert.equal(existsSync(savedDiskPath), true);
+    const diskContent = readFileSync(savedDiskPath, 'utf8');
+    assert.match(diskContent, /# Multi-Source Architecture Synthesis/);
+    assert.match(diskContent, /"type": "table"/);
+
+    // 3. Direct HTTP `POST /api/outputs`: auth check, empty-content validation, path-traversal safety, and persistence
+    const baseHttpUrl = `http://127.0.0.1:${hub.port}/api/outputs`;
+    const unauthRes = await fetch(baseHttpUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'hello' }),
+    });
+    assert.equal(unauthRes.status, 401);
+
+    const emptyRes = await fetch(baseHttpUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+      body: JSON.stringify({ title: 'Empty', content: '   ' }),
+    });
+    assert.equal(emptyRes.status, 400);
+
+    const saveRes = await fetch(baseHttpUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+      body: JSON.stringify({
+        title: 'Saved From Voice Canvas',
+        filename: '../../attempt-escape.md',
+        content: '## General Deliverable\n\n- Saved cleanly inside /workspace/out/.',
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+    const saveJson = (await saveRes.json()) as {
+      ok: boolean;
+      output: { path: string; relPath: string; name: string };
+    };
+    assert.equal(saveJson.ok, true);
+    assert.equal(saveJson.output.path, '/workspace/out/attempt-escape.md');
+    assert.equal(saveJson.output.relPath, 'out/attempt-escape.md');
+    assert.equal(existsSync(join(workspaceDir, 'out/attempt-escape.md')), true);
+    assert.equal(existsSync(join(workspaceDir, '../attempt-escape.md')), false);
+
+    // 4. Incremental `render_live_output({ mode: "append" })` streams ONLY the newly appended suffix
+    //    without rolling `text` back to character 0 or re-streaming Section 1
+    const baselineLen = String(finalFrame.text ?? '').length;
+    const countBeforeAppend = browserMsgs.filter((m) => m.type === 'live.output').length;
+
+    (upstreamClient as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_render_append_2',
+        name: 'render_live_output',
+        arguments: {
+          mode: 'append',
+          markdown:
+            '### Appended Verification Checklist\n- Zero horizontal scrollbar clipping on Spatial Canvas.\n- Incremental suffix streaming preserves previously mounted hi0-ui controls without rollback.\n- Hovering links highlights matching stage cards.',
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () =>
+        browserMsgs.filter((m) => m.type === 'live.output').length > countBeforeAppend &&
+        browserMsgs
+          .filter((m) => m.type === 'live.output')
+          .slice(countBeforeAppend)
+          .some((m) => m.final === true),
+      2_500,
+      'appended final live.output frame',
+    );
+
+    const appendFrames = browserMsgs
+      .filter((m) => m.type === 'live.output')
+      .slice(countBeforeAppend);
+    assert.ok(appendFrames.length >= 2, 'Expected multi-chunk progressive streaming on append');
+    let prevLen = baselineLen;
+    for (const frame of appendFrames) {
+      assert.equal(frame.outputId, finalFrame.outputId);
+      const textStr = String(frame.text ?? '');
+      assert.ok(
+        textStr.length >= prevLen,
+        `Append frame text length (${textStr.length}) must never roll back below previous length (${prevLen})`,
+      );
+      prevLen = textStr.length;
+    }
+    const appendedDeltas = appendFrames.map((f) => String(f.delta ?? '')).join('');
+    assert.doesNotMatch(
+      appendedDeltas,
+      /Comparative Notes/,
+      'Append deltas must only carry newly appended suffix, never re-emit Section 1',
+    );
+    assert.match(appendedDeltas, /^\n\n### Appended Verification Checklist/);
+
+    clientWs.close();
   });
 });

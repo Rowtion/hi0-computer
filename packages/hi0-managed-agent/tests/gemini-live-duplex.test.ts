@@ -5,13 +5,17 @@ import type { AddressInfo, Socket } from 'node:net';
 import { after, describe, it } from 'node:test';
 import type { Duplex } from 'node:stream';
 import {
+  buildDeliverableMarkdownFilename,
   GEMINI_BIDI_FALLBACK_MODELS,
   GEMINI_LIVE_DUPLEX_DEFAULT_MODEL,
   GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES,
   GEMINI_LIVE_SILENCE_20MS_BASE64,
   GEMINI_LIVE_SILENCE_20MS_BYTES,
   GeminiLiveDuplexTransport,
+  normalizeLiveVisualOutputInput,
+  splitProgressiveOutputDeltas,
   type GeminiLiveToolCallTelemetry,
+  type LiveVisualOutputPayload,
   type ManagedDuplexAudioEvent,
   type ManagedLiveExecutionSnapshot,
 } from '../src/index.js';
@@ -976,6 +980,9 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       /这边滑不动/,
       /Start New Game,\s*Cancel/i,
       /tile-sliding puzzle/i,
+      /daily[-\s]?briefing/i,
+      /news[-\s]?digest/i,
+      /日报/,
     ];
     for (const anchor of forbiddenAnchors) {
       assert.doesNotMatch(
@@ -996,6 +1003,296 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.deepEqual(capturedOpenInputs[1]?.queries, [
       'Wayland color management HDR protocol',
       'Niri scrollable tiling release',
+    ]);
+
+    await transport.detach();
+  });
+
+  it('supports general-purpose render_live_output (Markdown + any hi0-ui Intelligent UI spec + progressive chunking + empty-input validation)', async () => {
+    // 1. Rejects empty / malformed inputs cleanly
+    assert.equal(normalizeLiveVisualOutputInput(null), null);
+    assert.equal(normalizeLiveVisualOutputInput({}), null);
+    assert.equal(normalizeLiveVisualOutputInput({ title: 'Title Only Without Body' }), null);
+    assert.equal(normalizeLiveVisualOutputInput({ markdown: '   ' }), null);
+
+    // 2. General Markdown + general hi0-ui object document combines into clean single deliverable
+    const combined = normalizeLiveVisualOutputInput({
+      title: 'GPU Cluster Sizing & Cost Matrix',
+      markdown: '### Key Findings\n- Compare **FP8** throughput vs memory bandwidth across [Benchmarks](https://example.org/benchmarks).',
+      ui: {
+        type: 'card',
+        title: 'Cluster Estimator',
+        children: [
+          {
+            type: 'row',
+            children: [
+              { type: 'metric', label: 'Nodes', value: '8', delta: '+2', trend: 'up' },
+              { type: 'metric', label: 'VRAM', value: '640 GB' },
+            ],
+          },
+          {
+            type: 'table',
+            columns: ['Config', 'Throughput', 'Cost/hr'],
+            rows: [
+              ['8x H200', '31.6 PFLOPS', '$26.40'],
+              ['8x B200', '72.0 PFLOPS', '$38.00'],
+            ],
+          },
+          {
+            type: 'action-button',
+            label: 'Inspect Benchmark Source',
+            action: { type: 'open_url', url: 'https://example.org/benchmarks' },
+          },
+        ],
+      },
+      mode: 'append',
+      saveToOutputs: true,
+    });
+    assert.ok(combined);
+    assert.equal(combined.mode, 'replace');
+    assert.equal(combined.saveToOutputs, true);
+    assert.equal(combined.title, 'GPU Cluster Sizing & Cost Matrix');
+    assert.match(combined.markdown, /```hi0-ui\n/);
+    assert.match(combined.markdown, /"type": "table"/);
+
+    // Follow-up with `mode: 'append'` merges cleanly onto previous output while keeping its id & title
+    const appended = normalizeLiveVisualOutputInput(
+      {
+        markdown: '### Addendum\n- FP4 quantization halves memory footprint.',
+        mode: 'append',
+      },
+      combined,
+    );
+    assert.ok(appended);
+    assert.equal(appended.mode, 'append');
+    assert.equal(appended.id, combined.id);
+    assert.equal(appended.title, 'GPU Cluster Sizing & Cost Matrix');
+    assert.match(appended.markdown, /Key Findings/);
+    assert.match(appended.markdown, /FP4 quantization/);
+
+    // Does not double-wrap if markdown already contains ```hi0-ui
+    const preFenced = normalizeLiveVisualOutputInput({
+      markdown: 'Intro\n\n```hi0-ui\n{"type":"metric","label":"Latency","value":"18ms"}\n```',
+      ui: { type: 'metric', label: 'Latency', value: '18ms' },
+    });
+    assert.ok(preFenced);
+    assert.equal((preFenced.markdown.match(/```hi0-ui/g) ?? []).length, 1);
+
+    // Progressive chunk splitter preserves exact original string on concatenation
+    const deltas = splitProgressiveOutputDeltas(combined.markdown, 64);
+    assert.ok(deltas.length >= 4);
+    assert.equal(deltas.join(''), combined.markdown);
+
+    // Filename generator produces safe `.md` filenames across Latin & CJK titles
+    const fname = buildDeliverableMarkdownFilename('架构对比 / Wayland vs X11!', 1_766_200_000_000);
+    assert.match(fname, /^\d{4}-\d{2}-\d{2}-架构对比-wayland-vs-x11\.md$/);
+    assert.equal(fname.includes('/'), false);
+
+    // 3. Verify live wire `render_live_output` tool call dispatches through `workerBridge.renderLiveOutput`
+    const renderedPayloads: LiveVisualOutputPayload[] = [];
+    const wireFrames: Record<string, unknown>[] = [];
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      hooks.onJson((msg) => {
+        wireFrames.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          peer.sendJson({ interaction_id: 'v1_render_out', event_type: 'interaction.created' });
+          peer.sendJson({
+            event_type: 'function_call',
+            call_id: 'fc_render_out_1',
+            name: 'render_live_output',
+            arguments: {
+              title: 'Interactive Amortization Explorer',
+              markdown: '- Monthly schedule ready.',
+              ui: {
+                type: 'card',
+                title: 'Loan Parameters',
+                children: [
+                  { type: 'slider', id: 'rate', label: 'APR (%)', min: 1, max: 12, step: 0.25, defaultValue: 4.5 },
+                  { type: 'checklist', id: 'steps', items: [{ id: 's1', label: 'Verify escrow', checked: true }] },
+                ],
+              },
+              saveToOutputs: true,
+            },
+          });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const transport = new GeminiLiveDuplexTransport({
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyRenderLiveOutTest_01',
+        baseUrl: mockServer.baseUrl,
+      }),
+      workerBridge: {
+        renderLiveOutput: async ({ output }) => {
+          renderedPayloads.push(output);
+          return {
+            ok: true,
+            rendered: true,
+            outputId: 'lout_test_1',
+            savedOutputPath: 'out/interactive-amortization-explorer.md',
+          };
+        },
+        dispatchOrSteer: async ({ sessionId }) => ({
+          accepted: true,
+          sessionId,
+          action: 'dispatched',
+          status: 'running',
+        }),
+        stopWorker: async (sessionId) => ({ stopped: true, sessionId }),
+      },
+    });
+    cleanups.push(() => transport.detach());
+
+    await transport.attach({ sessionId: 'msess_render_out' }, () => ({
+      sessionId: 'msess_render_out',
+      isRunning: false,
+      recentMessages: [],
+    }));
+
+    await waitForCondition(
+      () =>
+        wireFrames.some(
+          (m) => m.event_type === 'function_result' && m.call_id === 'fc_render_out_1',
+        ),
+      1_500,
+      'render_live_output function_result',
+    );
+
+    assert.equal(renderedPayloads.length, 1);
+    assert.equal(renderedPayloads[0]?.title, 'Interactive Amortization Explorer');
+    assert.equal(renderedPayloads[0]?.saveToOutputs, true);
+    assert.match(renderedPayloads[0]!.markdown, /"type": "slider"/);
+
+    const fnRes = JSON.parse(
+      String(
+        wireFrames.find(
+          (m) => m.event_type === 'function_result' && m.call_id === 'fc_render_out_1',
+        )!.result,
+      ),
+    ) as Record<string, unknown>;
+    assert.equal(fnRes.ok, true);
+    assert.equal(fnRes.rendered, true);
+    assert.equal(fnRes.savedOutputPath, 'out/interactive-amortization-explorer.md');
+
+    await transport.detach();
+  });
+
+  it('detaches cleanly while WebSocket is still CONNECTING (readyState === 0) without throwing an unhandled ws error event', async () => {
+    const { EventEmitter } = await import('node:events');
+    let createdSocketCount = 0;
+
+    class ConnectingNodeWsStub extends EventEmitter {
+      readyState = 0; // CONNECTING
+      addEventListener(event: string, fn: (...args: unknown[]) => void) {
+        this.on(event, fn);
+      }
+      removeEventListener(event: string, fn: (...args: unknown[]) => void) {
+        this.off(event, fn);
+      }
+      send() {}
+      close() {
+        if (this.readyState === 0) {
+          this.readyState = 2;
+          process.nextTick(() => {
+            this.emit('error', new Error('WebSocket was closed before the connection was established'));
+            this.readyState = 3;
+            this.emit('close', 1006, '');
+          });
+        }
+      }
+    }
+
+    const transport = new GeminiLiveDuplexTransport({
+      createWebSocket: () => {
+        createdSocketCount += 1;
+        return new ConnectingNodeWsStub() as never;
+      },
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyConnectingDetachTest_01',
+        baseUrl: 'http://127.0.0.1:9/v1beta',
+      }),
+    });
+
+    const attachPromise = transport
+      .attach({ sessionId: 'msess_connecting_detach' }, () => ({
+        sessionId: 'msess_connecting_detach',
+        isRunning: false,
+        recentMessages: [],
+      }))
+      .catch(() => undefined);
+
+    await waitForCondition(() => createdSocketCount >= 1, 500, 'ConnectingNodeWsStub created');
+    await transport.detach();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(transport.connected, false);
+    void attachPromise;
+  });
+
+  it('accumulates BidiGenerateContent multi-chunk inputTranscription deltas across turns without overwriting earlier words', async () => {
+    let serverPeer: MockWsPeer | null = null;
+    const server = await startMockWsServer((peer, hooks) => {
+      serverPeer = peer;
+      hooks.onJson((msg) => {
+        if ('setup' in msg) {
+          peer.sendJson({ setupComplete: {} });
+        }
+      });
+    });
+    cleanups.push(() => server.close());
+
+    const inputEvents: Array<{ text: string; final: boolean }> = [];
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'bidi',
+      model: 'models/gemini-4-live',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyBidiInputAccumTest_01',
+        baseUrl: `${server.baseUrl}/v1beta`,
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    transport.subscribe((ev) => {
+      if (ev.type === 'audio.transcript.input') {
+        inputEvents.push({ text: ev.text, final: ev.final });
+      }
+    });
+
+    await transport.attach({ sessionId: 'msess_bidi_input' }, () => ({
+      sessionId: 'msess_bidi_input',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    assert.ok(serverPeer);
+
+    // Turn 1: incremental ASR delta chunks
+    (serverPeer as MockWsPeer).sendJson({
+      serverContent: { inputTranscription: { text: '今天', finished: false } },
+    });
+    (serverPeer as MockWsPeer).sendJson({
+      serverContent: { inputTranscription: { text: '科技圈', finished: false } },
+    });
+    (serverPeer as MockWsPeer).sendJson({
+      serverContent: { inputTranscription: { text: '有什么事', finished: true } },
+    });
+    (serverPeer as MockWsPeer).sendJson({
+      serverContent: {
+        outputTranscription: { text: '我来帮你看看。', finished: true },
+        turnComplete: true,
+      },
+    });
+    // Turn 2: fresh user utterance starts cleanly without Turn 1 prefix
+    (serverPeer as MockWsPeer).sendJson({
+      serverContent: { inputTranscription: { text: '点开第二个', finished: true } },
+    });
+
+    await waitForCondition(() => inputEvents.length >= 4, 1_500, '4 Bidi input transcript events');
+    assert.deepEqual(inputEvents, [
+      { text: '今天', final: false },
+      { text: '今天科技圈', final: false },
+      { text: '今天科技圈有什么事', final: true },
+      { text: '点开第二个', final: true },
     ]);
 
     await transport.detach();

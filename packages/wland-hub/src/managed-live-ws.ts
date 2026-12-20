@@ -5,6 +5,7 @@ import {
   GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES,
   GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
   GeminiLiveDuplexTransport,
+  splitProgressiveOutputDeltas,
   type GeminiLiveStageExtras,
   type LiveWebSocketLike,
   type ManagedDuplexAudioEvent,
@@ -47,6 +48,12 @@ export interface ManagedLiveWebSocketDeps {
   };
   getVmStatus?: () => Promise<VmStatus | null>;
   listRecentOutputs?: () => readonly WorkspaceOutputItem[];
+  saveLiveOutput?: (input: {
+    title?: string;
+    content: string;
+    sessionId: string;
+  }) => Promise<{ path: string; relPath: string; title: string } | null>;
+  outputStreamIntervalMs?: number;
   stageVisionIntervalMs?: number;
   createUpstreamWebSocket?: (url: string) => LiveWebSocketLike;
 }
@@ -390,14 +397,63 @@ export function createManagedLiveWebSocketController(
 
     let cleanedUp = false;
     let stageVisionTimer: ReturnType<typeof setInterval> | null = null;
+    let outputStreamTimer: ReturnType<typeof setInterval> | null = null;
+    let streamedOutputState: { id: string; emittedText: string } | null = null;
     let stageVisionInFlight = false;
     let unsubscribeHostEvents: (() => void) | null = null;
     let unsubscribeTransport: (() => void) | null = null;
     const rollingOutputByQuery = new Map<string, string>();
+    const discoveredSourcesByUrl = new Map<string, { label: string; url: string; domain: string }>();
     const visionIntervalMs = Math.max(
       250,
       deps.stageVisionIntervalMs ?? STAGE_VISION_INTERVAL_MS,
     );
+    const outputIntervalMs = Math.max(0, deps.outputStreamIntervalMs ?? 36);
+
+    const clearOutputStreamTimer = (): void => {
+      if (outputStreamTimer) {
+        clearInterval(outputStreamTimer);
+        outputStreamTimer = null;
+      }
+    };
+
+    const emitDiscoveredStageSources = (rawRes: Record<string, unknown>): void => {
+      if (rawRes.ok !== true) return;
+      const rawList = Array.isArray(rawRes.sources)
+        ? rawRes.sources
+        : typeof rawRes.url === 'string' && rawRes.url
+          ? [{ url: rawRes.url, pageTitle: rawRes.pageTitle }]
+          : [];
+      let changed = false;
+      for (const item of rawList) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const rawUrl = typeof rec.url === 'string' ? rec.url.trim() : '';
+        if (!/^https?:\/\//i.test(rawUrl)) continue;
+        try {
+          const parsed = new URL(rawUrl);
+          const domain = parsed.hostname.toLowerCase().replace(/^www\./, '');
+          if (!domain || domain === '127.0.0.1' || domain === 'localhost') continue;
+          const rawTitle =
+            typeof rec.pageTitle === 'string' ? redactSecretText(rec.pageTitle).trim() : '';
+          const label = (rawTitle || domain).slice(0, 72);
+          if (!discoveredSourcesByUrl.has(rawUrl)) {
+            changed = true;
+          }
+          discoveredSourcesByUrl.set(rawUrl, { label, url: rawUrl, domain });
+        } catch {
+          // Ignore malformed URL
+        }
+      }
+      if (changed && discoveredSourcesByUrl.size >= 2) {
+        sendSafeJson(clientWs, {
+          type: 'live.sources',
+          sessionId: activeSessionId,
+          sources: Array.from(discoveredSourcesByUrl.values()).slice(-8),
+          timestamp: Date.now(),
+        });
+      }
+    };
 
     let pushImmediateStageFrameHook: (() => Promise<boolean>) | null = null;
     const reflexActuators = createLiveReflexActuators({
@@ -443,9 +499,117 @@ export function createManagedLiveWebSocketController(
         });
       },
       workerBridge: {
-        openUrlOrApp: (input) => reflexActuators.openUrlOrApp(input),
+        openUrlOrApp: async (input) => {
+          const out = await reflexActuators.openUrlOrApp(input);
+          emitDiscoveredStageSources(out);
+          return out;
+        },
         browserAction: (input) => reflexActuators.browserAction(input),
         desktopInput: (input) => reflexActuators.desktopInput(input),
+        renderLiveOutput: async ({ output }) => {
+          clearOutputStreamTimer();
+          let savedPath: string | undefined;
+          if (output.saveToOutputs && deps.saveLiveOutput) {
+            const saved = await deps
+              .saveLiveOutput({
+                title: output.title,
+                content: output.markdown,
+                sessionId: activeSessionId,
+              })
+              .catch(() => null);
+            if (saved?.path) {
+              savedPath = saved.path;
+            }
+          }
+
+          const cleanMarkdown = redactSecretText(output.markdown);
+          const cleanTitle = output.title ? redactSecretText(output.title) : undefined;
+          if (!cleanMarkdown.trim()) {
+            return {};
+          }
+
+          const canAppendIncremental =
+            output.mode === 'append' &&
+            streamedOutputState !== null &&
+            streamedOutputState.id === output.id &&
+            streamedOutputState.emittedText.length > 0 &&
+            cleanMarkdown.startsWith(streamedOutputState.emittedText);
+
+          let accumulated = canAppendIncremental ? streamedOutputState!.emittedText : '';
+          const suffixToStream = canAppendIncremental
+            ? cleanMarkdown.slice(accumulated.length)
+            : cleanMarkdown;
+          const chunks = splitProgressiveOutputDeltas(suffixToStream, 96, {
+            preserveLeadingWhitespace: canAppendIncremental,
+          });
+
+          if (chunks.length === 0) {
+            streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
+            sendSafeJson(clientWs, {
+              type: 'live.output',
+              sessionId: activeSessionId,
+              outputId: output.id,
+              ...(cleanTitle ? { title: cleanTitle } : {}),
+              delta: '',
+              text: cleanMarkdown,
+              final: true,
+              ...(savedPath ? { savedOutputPath: savedPath } : {}),
+              timestamp: Date.now(),
+            });
+            return savedPath ? { savedOutputPath: savedPath } : {};
+          }
+
+          if (chunks.length === 1 || outputIntervalMs <= 0) {
+            streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
+            sendSafeJson(clientWs, {
+              type: 'live.output',
+              sessionId: activeSessionId,
+              outputId: output.id,
+              ...(cleanTitle ? { title: cleanTitle } : {}),
+              delta: suffixToStream,
+              text: cleanMarkdown,
+              final: true,
+              ...(savedPath ? { savedOutputPath: savedPath } : {}),
+              timestamp: Date.now(),
+            });
+            return savedPath ? { savedOutputPath: savedPath } : {};
+          }
+
+          let idx = 0;
+          const emitNextChunk = () => {
+            if (cleanedUp || clientWs.readyState !== WebSocket.OPEN || idx >= chunks.length) {
+              clearOutputStreamTimer();
+              return;
+            }
+            const delta = chunks[idx]!;
+            accumulated += delta;
+            streamedOutputState = { id: output.id, emittedText: accumulated };
+            idx += 1;
+            const isFinal = idx >= chunks.length;
+            if (isFinal) {
+              clearOutputStreamTimer();
+            }
+            sendSafeJson(clientWs, {
+              type: 'live.output',
+              sessionId: activeSessionId,
+              outputId: output.id,
+              ...(cleanTitle ? { title: cleanTitle } : {}),
+              delta,
+              text: accumulated,
+              final: isFinal,
+              ...(isFinal && savedPath ? { savedOutputPath: savedPath } : {}),
+              timestamp: Date.now(),
+            });
+          };
+
+          emitNextChunk();
+          if (idx < chunks.length) {
+            outputStreamTimer = setInterval(emitNextChunk, outputIntervalMs);
+            outputStreamTimer.unref?.();
+          }
+
+          return savedPath ? { savedOutputPath: savedPath } : {};
+        },
         dispatchOrSteer: async ({ instruction, mode }) => {
           const cleanInstruction = instruction.trim();
           let currentSession = deps.host.getSession(activeSessionId);
@@ -560,6 +724,9 @@ export function createManagedLiveWebSocketController(
         clearInterval(stageVisionTimer);
         stageVisionTimer = null;
       }
+      clearOutputStreamTimer();
+      streamedOutputState = null;
+      discoveredSourcesByUrl.clear();
       if (unsubscribeHostEvents) {
         unsubscribeHostEvents();
         unsubscribeHostEvents = null;

@@ -17,8 +17,10 @@ import {
   X,
 } from 'lucide-react';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
 import { useI18n } from '../i18n';
 import { AgentAvatar } from './AgentAvatar';
+import { LiveVoiceOutputSurface } from './LiveVoiceOutputSurface';
 import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
 import {
@@ -41,12 +43,15 @@ import {
   resolveVisibleDualTrackCaptions,
   useLiveDuplexVoice,
   type LiveVoiceCaption,
+  type LiveVoiceStageSource,
   type LiveVoiceStatus,
+  type LiveVoiceTurnTranscript,
+  type LiveVoiceVisualOutput,
   type PreferredLiveVoiceModel,
 } from './useLiveDuplexVoice';
 import { resolveZeroOrbState, ZeroSpiritOrb, type ZeroOrbState } from './ZeroSpiritOrb';
 
-export type SpiritOrbStage = 'orb' | 'capsule' | 'panel';
+export type SpiritOrbStage = 'orb' | 'voice' | 'capsule' | 'panel';
 
 export type SpiritOrbEdge = 'left' | 'right' | 'top' | 'bottom';
 
@@ -402,8 +407,13 @@ export interface SpiritOrbDockProps {
   liveAssistantCaption?: LiveVoiceCaption | null;
   liveVoiceError?: string | null;
   liveVoiceModel?: PreferredLiveVoiceModel;
+  liveTurnTranscript?: LiveVoiceTurnTranscript | null;
+  liveVisualOutput?: LiveVoiceVisualOutput | null;
+  liveStageSources?: readonly LiveVoiceStageSource[];
   onToggleLiveVoice?: () => void;
   onToggleLiveVoiceModel?: () => void;
+  onClearLiveOutput?: () => void;
+  onObstacleRectChange?: (rect: ViewportObstacleBox | null) => void;
   initialStage?: SpiritOrbStage;
   requestedStage?: { stage: SpiritOrbStage; seq: number } | null;
   onStageChange?: (stage: SpiritOrbStage) => void;
@@ -448,8 +458,13 @@ export function SpiritOrbDock({
   liveAssistantCaption: controlledLiveAssistantCaption,
   liveVoiceError: controlledLiveVoiceError,
   liveVoiceModel: controlledLiveVoiceModel,
+  liveTurnTranscript: controlledLiveTurnTranscript,
+  liveVisualOutput: controlledLiveVisualOutput,
+  liveStageSources: controlledLiveStageSources,
   onToggleLiveVoice,
   onToggleLiveVoiceModel,
+  onClearLiveOutput,
+  onObstacleRectChange,
   initialStage = 'orb',
   requestedStage,
   onStageChange,
@@ -592,7 +607,16 @@ export function SpiritOrbDock({
       : liveVoice.activeModel === 'gemini-live-duplex-1'
         ? 'gemini-live-duplex-1'
         : liveVoice.preferredModel);
+  const effectiveTurnTranscript =
+    controlledLiveTurnTranscript !== undefined
+      ? controlledLiveTurnTranscript
+      : liveVoice.turnTranscript;
+  const effectiveLiveOutput =
+    controlledLiveVisualOutput !== undefined ? controlledLiveVisualOutput : liveVoice.liveOutput;
+  const effectiveLiveSources = controlledLiveStageSources ?? liveVoice.liveSources;
   const [dismissedVoiceError, setDismissedVoiceError] = useState<string | null>(null);
+  const voiceAutoStartedByOrbRef = useRef(false);
+  const lastAutoOpenedLiveOutputIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!effectiveLiveVoiceError) {
@@ -600,7 +624,40 @@ export function SpiritOrbDock({
     }
   }, [effectiveLiveVoiceError]);
 
+  useEffect(() => {
+    if (
+      effectiveTurnTranscript?.userText ||
+      effectiveTurnTranscript?.assistantText ||
+      effectiveLiveOutput
+    ) {
+      voiceAutoStartedByOrbRef.current = false;
+    }
+  }, [
+    effectiveLiveOutput,
+    effectiveTurnTranscript?.assistantText,
+    effectiveTurnTranscript?.userText,
+  ]);
+
+  // Automatically reveal the Voice & Streaming Output Surface when structured output streams in
+  useEffect(() => {
+    if (!visible || !effectiveLiveOutput || !effectiveLiveOutput.text.trim()) return;
+    if (lastAutoOpenedLiveOutputIdRef.current === effectiveLiveOutput.outputId) return;
+    lastAutoOpenedLiveOutputIdRef.current = effectiveLiveOutput.outputId;
+    if (stage === 'orb' || stage === 'capsule') {
+      setStage('voice');
+    }
+  }, [effectiveLiveOutput, setStage, stage, visible]);
+
+  const handleClearLiveOutput = useCallback(() => {
+    if (onClearLiveOutput) {
+      onClearLiveOutput();
+      return;
+    }
+    liveVoice.clearLiveOutput();
+  }, [liveVoice, onClearLiveOutput]);
+
   const handleToggleVoice = useCallback(() => {
+    voiceAutoStartedByOrbRef.current = false;
     setDismissedVoiceError(null);
     if (onToggleLiveVoice) {
       onToggleLiveVoice();
@@ -608,6 +665,35 @@ export function SpiritOrbDock({
     }
     liveVoice.toggle();
   }, [liveVoice, onToggleLiveVoice]);
+
+  const stopAutoStartedIdleVoiceIfUnused = useCallback(() => {
+    if (
+      voiceAutoStartedByOrbRef.current &&
+      effectiveLiveVoiceActive &&
+      !effectiveTurnTranscript?.userText &&
+      !effectiveTurnTranscript?.assistantText &&
+      !effectiveLiveOutput
+    ) {
+      voiceAutoStartedByOrbRef.current = false;
+      if (onToggleLiveVoice) {
+        onToggleLiveVoice();
+      } else {
+        liveVoice.stop();
+      }
+    }
+  }, [
+    effectiveLiveOutput,
+    effectiveLiveVoiceActive,
+    effectiveTurnTranscript?.assistantText,
+    effectiveTurnTranscript?.userText,
+    liveVoice,
+    onToggleLiveVoice,
+  ]);
+
+  const handleSwitchToTextCapsule = useCallback(() => {
+    stopAutoStartedIdleVoiceIfUnused();
+    setStage('capsule');
+  }, [setStage, stopAutoStartedIdleVoiceIfUnused]);
 
   const handleToggleVoiceModel = useCallback(() => {
     if (onToggleLiveVoiceModel) {
@@ -704,7 +790,7 @@ export function SpiritOrbDock({
     sidecarEntries.length > 0 ? sidecarEntries[sidecarEntries.length - 1] : null;
 
   const isComposing =
-    (stage === 'capsule' || stage === 'panel') &&
+    (stage === 'voice' || stage === 'capsule' || stage === 'panel') &&
     (draft.trim().length > 0 || pendingImages.length > 0 || composerFocused);
 
   const needsYouActive =
@@ -794,9 +880,87 @@ export function SpiritOrbDock({
     return null;
   }, [messages]);
 
-  // Auto-dock side panel when a substantive Markdown answer arrives (without blocking center window!)
+  const assistantMessageCount = useMemo(
+    () => messages.filter((m) => m.role === 'assistant').length,
+    [messages],
+  );
+
+  // Preserve completed Managed Session / background worker deliverables on `LiveVoiceOutputSurface`
+  // while keeping historical messages from before opening `stage="voice"` unobtrusive.
+  const [voiceBaselineMsgId, setVoiceBaselineMsgId] = useState<string | null>(() =>
+    !isRunning ? (latestAssistantMsg?.id ?? null) : null,
+  );
+  const [dismissedVoiceTurnMsgId, setDismissedVoiceTurnMsgId] = useState<string | null>(null);
+  const [activeTurnStartedAt, setActiveTurnStartedAt] = useState<number>(() =>
+    isRunning ? Date.now() : 0,
+  );
+  const [completedTurnTimestampById, setCompletedTurnTimestampById] = useState<
+    Record<string, number>
+  >({});
+  const prevStageForVoiceRef = useRef<SpiritOrbStage>(stage);
+  const prevIsRunningRef = useRef<boolean>(isRunning);
+  const prevLatestAssistantIdRef = useRef<string | null>(latestAssistantMsg?.id ?? null);
+
   useEffect(() => {
-    if (!visible) return;
+    const prevStage = prevStageForVoiceRef.current;
+    prevStageForVoiceRef.current = stage;
+    if (prevStage !== 'voice' && stage === 'voice' && !isRunning) {
+      setVoiceBaselineMsgId(latestAssistantMsg?.id ?? null);
+    }
+  }, [isRunning, latestAssistantMsg?.id, stage]);
+
+  useEffect(() => {
+    const wasRunning = prevIsRunningRef.current;
+    prevIsRunningRef.current = isRunning;
+    if (!wasRunning && isRunning) {
+      setActiveTurnStartedAt(Date.now());
+      setDismissedVoiceTurnMsgId(null);
+    }
+  }, [isRunning]);
+
+  useEffect(() => {
+    const curId = latestAssistantMsg?.id ?? null;
+    const prevId = prevLatestAssistantIdRef.current;
+    prevLatestAssistantIdRef.current = curId;
+    if (curId && curId !== prevId) {
+      const ts = Date.now();
+      setCompletedTurnTimestampById((prev) => ({ ...prev, [curId]: ts }));
+    }
+  }, [latestAssistantMsg?.id]);
+
+  const activeVoiceTurnKey = `turn:${streaming?.sessionId ?? session?.id ?? 'active'}:${assistantMessageCount + 1}`;
+  const completedVoiceTurnOutput = useMemo(() => {
+    if (
+      !latestAssistantMsg ||
+      !latestAssistantMsg.text?.trim() ||
+      latestAssistantMsg.id === voiceBaselineMsgId ||
+      latestAssistantMsg.id === dismissedVoiceTurnMsgId
+    ) {
+      return null;
+    }
+    const updatedAt =
+      completedTurnTimestampById[latestAssistantMsg.id] ??
+      latestAssistantMsg.createdAt ??
+      Math.max(activeTurnStartedAt, 1);
+    return {
+      key: `turn:${session?.id ?? 'active'}:${assistantMessageCount}`,
+      messageId: latestAssistantMsg.id,
+      markdown: latestAssistantMsg.text,
+      updatedAt,
+    };
+  }, [
+    activeTurnStartedAt,
+    assistantMessageCount,
+    completedTurnTimestampById,
+    dismissedVoiceTurnMsgId,
+    latestAssistantMsg,
+    session?.id,
+    voiceBaselineMsgId,
+  ]);
+
+  // Auto-dock side panel when a substantive Markdown answer arrives (without yanking out of active Voice/Output surface!)
+  useEffect(() => {
+    if (!visible || stage === 'voice') return;
     const streamText = streaming?.text?.trim() ?? '';
     if (isRunning && streamText.length > 120 && stage !== 'panel') {
       const key = `${session?.id ?? 's'}:stream:${messages.length}`;
@@ -878,15 +1042,22 @@ export function SpiritOrbDock({
         });
         return;
       }
-      if (ev.key === 'Escape' && (stage === 'capsule' || stage === 'panel')) {
+      if (
+        ev.key === 'Escape' &&
+        !ev.defaultPrevented &&
+        (stage === 'voice' || stage === 'capsule' || stage === 'panel')
+      ) {
         if (document.querySelector('[role="dialog"]')) return;
         ev.preventDefault();
+        if (stage === 'voice') {
+          stopAutoStartedIdleVoiceIfUnused();
+        }
         setStage('orb');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [draft, setStage, stage, visible]);
+  }, [draft, setStage, stage, stopAutoStartedIdleVoiceIfUnused, visible]);
 
   // Click outside on bare desktop collapses `capsule` -> `orb` cleanly
   useEffect(() => {
@@ -1003,6 +1174,76 @@ export function SpiritOrbDock({
     [rail, topBannerVisible, viewport],
   );
 
+  const hasRichVoiceCanvas = Boolean(
+    (effectiveLiveOutput && effectiveLiveOutput.text.trim()) ||
+      (isRunning &&
+        ((streaming?.text?.trim()?.length ?? 0) > 0 ||
+          activeTools.length > 0 ||
+          Boolean(streaming?.thought))) ||
+      (!isRunning && completedVoiceTurnOutput) ||
+      (latestSidecar && (latestSidecar.answer || latestSidecar.status === 'streaming')) ||
+      pendingQuestion ||
+      (lastError && !isRunning),
+  );
+
+  // Report occupied floating rect to stage so Spatial Overview Canvas `Fit All` stays 100% clear
+  // across size changes, AnimatePresence child swaps, and 240ms CSS `left`/`top` anchor transitions.
+  useLayoutEffect(() => {
+    if (!onObstacleRectChange) return;
+    if (!visible || stage === 'orb') {
+      onObstacleRectChange(null);
+      return;
+    }
+    const el = rootRef.current;
+    if (!el) {
+      onObstacleRectChange(null);
+      return;
+    }
+    const syncRect = () => {
+      const bounds = el.getBoundingClientRect();
+      if (bounds.width <= 0 || bounds.height <= 0) {
+        onObstacleRectChange(null);
+        return;
+      }
+      onObstacleRectChange({
+        left: Math.round(bounds.left),
+        top: Math.round(bounds.top),
+        right: Math.round(bounds.right),
+        bottom: Math.round(bounds.bottom),
+      });
+    };
+    syncRect();
+    const onTransitionEnd = () => syncRect();
+    el.addEventListener('transitionend', onTransitionEnd);
+    const settleTimer =
+      typeof window !== 'undefined' ? window.setTimeout(syncRect, 260) : null;
+    const ro =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncRect) : null;
+    if (ro) {
+      ro.observe(el);
+      const shellEl = el.querySelector('.hi0-spirit-shell');
+      if (shellEl) ro.observe(shellEl);
+    }
+    return () => {
+      el.removeEventListener('transitionend', onTransitionEnd);
+      if (settleTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(settleTimer);
+      }
+      ro?.disconnect();
+    };
+  }, [
+    completedVoiceTurnOutput?.key,
+    effectiveLiveOutput?.outputId,
+    hasRichVoiceCanvas,
+    onObstacleRectChange,
+    rail.edge,
+    rail.ratio,
+    stage,
+    viewport.height,
+    viewport.width,
+    visible,
+  ]);
+
   const handleOrbPointerDown = (ev: React.PointerEvent<HTMLButtonElement>) => {
     if (ev.button !== 0) return;
     ev.currentTarget.setPointerCapture(ev.pointerId);
@@ -1035,7 +1276,18 @@ export function SpiritOrbDock({
     }
     if (!st.moved) {
       setDragOffset(null);
-      setStage('capsule');
+      setDismissedVoiceError(null);
+      if (configured && !effectiveLiveVoiceActive) {
+        voiceAutoStartedByOrbRef.current = true;
+        if (onToggleLiveVoice) {
+          onToggleLiveVoice();
+        } else {
+          void liveVoice.start();
+        }
+      } else {
+        voiceAutoStartedByOrbRef.current = false;
+      }
+      setStage('voice');
       return;
     }
     const dropX = st.originCenterX + (ev.clientX - st.startX);
@@ -1095,6 +1347,35 @@ export function SpiritOrbDock({
           top: `${ORB_TOP_CLEARANCE_PX}px`,
         };
 
+  const voiceTargetWidth = hasRichVoiceCanvas
+    ? safePoint.horizontalAlign === 'center'
+      ? 660
+      : 560
+    : 520;
+  const voiceWidth = Math.min(voiceTargetWidth, Math.max(300, viewport.width - 32));
+  const voiceLeft =
+    safePoint.horizontalAlign === 'left'
+      ? ORB_EDGE_MARGIN_PX
+      : safePoint.horizontalAlign === 'right'
+        ? Math.max(16, viewport.width - voiceWidth - ORB_EDGE_MARGIN_PX)
+        : clampNum(
+            safePoint.x - voiceWidth / 2,
+            16,
+            Math.max(16, viewport.width - voiceWidth - 16),
+          );
+  const voiceStyle: React.CSSProperties =
+    safePoint.verticalZone === 'bottom'
+      ? {
+          left: `${Math.round(voiceLeft)}px`,
+          bottom: `${ORB_EDGE_MARGIN_PX}px`,
+          width: `${Math.round(voiceWidth)}px`,
+        }
+      : {
+          left: `${Math.round(voiceLeft)}px`,
+          top: `${ORB_TOP_CLEARANCE_PX}px`,
+          width: `${Math.round(voiceWidth)}px`,
+        };
+
   const magneticSnapTargets =
     stage === 'orb' && dragOffset
       ? resolveMagneticAnchorPoints(viewport, { topIslandVisible: topBannerVisible })
@@ -1115,9 +1396,11 @@ export function SpiritOrbDock({
           left: `${Math.round(safePoint.x - ORB_RADIUS_PX)}px`,
           top: `${Math.round(safePoint.y - ORB_RADIUS_PX)}px`,
         }
-      : stage === 'capsule'
-        ? capsuleStyle
-        : undefined;
+      : stage === 'voice'
+        ? voiceStyle
+        : stage === 'capsule'
+          ? capsuleStyle
+          : undefined;
 
   const showCapsuleSidecarCard =
     stage === 'capsule' &&
@@ -1462,6 +1745,65 @@ export function SpiritOrbDock({
                 liveVoiceActive={effectiveLiveVoiceActive}
               />
             </motion.button>
+          ) : stage === 'voice' ? (
+            <motion.div
+              key="spirit-voice"
+              className="hi0-spirit-voice-wrap"
+              initial={reducedMotion ? { opacity: 0 } : { opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
+            >
+              <LiveVoiceOutputSurface
+                configured={configured}
+                orbVisualState={orbVisualState}
+                orbStyle={resolvedOrbStyle}
+                liveVoiceActive={effectiveLiveVoiceActive}
+                liveVoiceStatus={effectiveLiveVoiceStatus}
+                voiceLevel={effectiveVoiceLevel}
+                liveVoiceModel={effectiveLiveVoiceModel}
+                voiceError={visibleVoiceError}
+                voiceErrorCode={liveVoice.errorCode}
+                userCaption={effectiveUserCaption}
+                assistantCaption={effectiveAssistantCaption}
+                turnTranscript={effectiveTurnTranscript}
+                liveOutput={effectiveLiveOutput}
+                liveSources={effectiveLiveSources}
+                isRunning={isRunning}
+                sessionId={session?.id ?? null}
+                activeTurnKey={activeVoiceTurnKey}
+                activeTurnStartedAt={activeTurnStartedAt}
+                completedTurnOutput={completedVoiceTurnOutput}
+                activeTools={activeTools}
+                streaming={streaming}
+                latestSidecar={latestSidecar}
+                pendingQuestion={pendingQuestion}
+                lastError={lastError}
+                draft={draft}
+                runningMode={runningMode}
+                pendingImages={pendingImages}
+                onDraftChange={setDraft}
+                onRunningModeChange={setRunningMode}
+                onRemovePendingImage={(idx) =>
+                  setPendingImages((prev) => prev.filter((_, i) => i !== idx))
+                }
+                onAttachImageClick={() => fileInputRef.current?.click()}
+                onPasteImage={handlePaste}
+                onSubmitText={handleSubmit}
+                onComposerFocusChange={setComposerFocused}
+                onToggleVoice={handleToggleVoice}
+                onToggleVoiceModel={handleToggleVoiceModel}
+                onSwitchToTextCapsule={handleSwitchToTextCapsule}
+                onClearLiveOutput={handleClearLiveOutput}
+                onDismissCompletedTurnOutput={(msgId) => setDismissedVoiceTurnMsgId(msgId)}
+                onDismissVoiceError={() => setDismissedVoiceError(visibleVoiceError)}
+                onCancelTask={() => void onCancel()}
+                onAnswerQuestion={onAnswerQuestion}
+                onOpenFullSession={onOpenFullActivitySession}
+                onOpenAgentSettings={onOpenAgentSettings}
+                onCollapseToOrb={() => setStage('orb')}
+              />
+            </motion.div>
           ) : stage === 'capsule' ? (
             <motion.form
               key="spirit-capsule"

@@ -81,6 +81,27 @@ export interface LiveVoiceRecentToolCall {
   updatedAt: number;
 }
 
+export interface LiveVoiceVisualOutput {
+  outputId: string;
+  title?: string;
+  text: string;
+  final: boolean;
+  savedOutputPath?: string;
+  updatedAt: number;
+}
+
+export interface LiveVoiceStageSource {
+  label: string;
+  url: string;
+  domain: string;
+}
+
+export interface LiveVoiceTurnTranscript {
+  userText: string;
+  assistantText: string;
+  updatedAt: number;
+}
+
 export interface UseLiveDuplexVoiceOptions {
   sessionId: string | null;
   configured: boolean;
@@ -94,6 +115,10 @@ export interface UseLiveDuplexVoiceResult {
   caption: LiveVoiceCaption | null;
   userCaption: LiveVoiceCaption | null;
   assistantCaption: LiveVoiceCaption | null;
+  turnTranscript: LiveVoiceTurnTranscript | null;
+  liveOutput: LiveVoiceVisualOutput | null;
+  liveSources: readonly LiveVoiceStageSource[];
+  clearLiveOutput: () => void;
   recentToolCall: LiveVoiceRecentToolCall | null;
   error: string | null;
   errorCode: string | null;
@@ -269,6 +294,14 @@ export function mapAndSmoothVocalLevel(prevLevel: number, rawRms: number): numbe
   return next < 0.008 ? 0 : Math.min(1, next);
 }
 
+/**
+ * Collapses spurious ASR spaces between adjacent CJK characters (including 3+ consecutive
+ * single-character tokens like `"今 天 科 技 圈"` -> `"今天科技圈"`) while preserving spacing around Latin words.
+ */
+export function normalizeLiveSpeechTranscript(raw: string): string {
+  return raw.replace(/([\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])/g, '$1').trim();
+}
+
 const LIVE_MIC_WORKLET_SOURCE = `
 class Hi0LiveMicCaptureProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -330,6 +363,9 @@ export function useLiveDuplexVoice(
   const [caption, setCaption] = useState<LiveVoiceCaption | null>(null);
   const [userCaption, setUserCaption] = useState<LiveVoiceCaption | null>(null);
   const [assistantCaption, setAssistantCaption] = useState<LiveVoiceCaption | null>(null);
+  const [turnTranscript, setTurnTranscript] = useState<LiveVoiceTurnTranscript | null>(null);
+  const [liveOutput, setLiveOutput] = useState<LiveVoiceVisualOutput | null>(null);
+  const [liveSources, setLiveSources] = useState<readonly LiveVoiceStageSource[]>([]);
   const [recentToolCall, setRecentToolCall] = useState<LiveVoiceRecentToolCall | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
@@ -361,6 +397,7 @@ export function useLiveDuplexVoice(
   const meterRafRef = useRef<number>(0);
   const startEpochRef = useRef<number>(0);
   const mountedRef = useRef<boolean>(true);
+  const assistantTurnFinalRef = useRef<boolean>(false);
 
   const clearCaptionFadeTimers = useCallback(() => {
     if (userCaptionFadeTimerRef.current) {
@@ -617,6 +654,10 @@ export function useLiveDuplexVoice(
     lastReportedLevelRef.current = 0;
   }, [clearCaptionFadeTimers]);
 
+  const clearLiveOutput = useCallback(() => {
+    setLiveOutput(null);
+  }, []);
+
   const stop = useCallback(() => {
     releaseAllResources();
     if (!mountedRef.current) return;
@@ -652,6 +693,8 @@ export function useLiveDuplexVoice(
       setCaption(null);
       setUserCaption(null);
       setAssistantCaption(null);
+      setLiveSources([]);
+      assistantTurnFinalRef.current = false;
       setStatus('connecting');
 
       if (
@@ -912,6 +955,7 @@ export function useLiveDuplexVoice(
           }
           case 'audio.barge_in': {
             schedulerRef.current?.handleServerBargeIn();
+            assistantTurnFinalRef.current = true;
             finalizeAssistantCaption();
             setStatus('listening');
             return;
@@ -920,6 +964,19 @@ export function useLiveDuplexVoice(
             const rawInput = typeof msg.text === 'string' ? msg.text : '';
             const isFinal = Boolean(msg.final);
             schedulerRef.current?.observeInputTranscript(rawInput, isFinal);
+            const cleanFull = normalizeLiveSpeechTranscript(rawInput);
+            if (cleanFull) {
+              const clearCompletedPrevAssistant = assistantTurnFinalRef.current;
+              if (clearCompletedPrevAssistant) {
+                assistantTurnFinalRef.current = false;
+              }
+              const now = Date.now();
+              setTurnTranscript((prev) => ({
+                userText: cleanFull,
+                assistantText: clearCompletedPrevAssistant ? '' : (prev?.assistantText ?? ''),
+                updatedAt: now,
+              }));
+            }
             const text = formatRollingLiveCaption(rawInput);
             if (text) {
               updateUserCaption(text, isFinal);
@@ -927,18 +984,89 @@ export function useLiveDuplexVoice(
             return;
           }
           case 'transcript.output': {
+            const fullServerText = typeof msg.text === 'string' ? msg.text.trim() : '';
             const rawText =
-              typeof msg.text === 'string' && msg.text
-                ? msg.text
+              fullServerText
+                ? fullServerText
                 : typeof msg.delta === 'string'
                   ? msg.delta
                   : '';
             const isFinal = Boolean(msg.final);
+            const startFreshAssistantTurn = assistantTurnFinalRef.current;
+            if (rawText) {
+              const cleanFull = normalizeLiveSpeechTranscript(rawText);
+              if (cleanFull) {
+                const now = Date.now();
+                setTurnTranscript((prev) => ({
+                  userText: prev?.userText ?? '',
+                  assistantText:
+                    fullServerText || startFreshAssistantTurn
+                      ? cleanFull
+                      : `${prev?.assistantText ?? ''}${cleanFull}`,
+                  updatedAt: now,
+                }));
+              }
+            }
+            assistantTurnFinalRef.current = isFinal;
             const text = formatRollingLiveCaption(rawText);
             if (text) {
               updateAssistantCaption('assistant', text, isFinal);
             } else if (isFinal) {
               finalizeAssistantCaption();
+            }
+            return;
+          }
+          case 'live.output': {
+            const outputId =
+              typeof msg.outputId === 'string' && msg.outputId.trim()
+                ? msg.outputId.trim()
+                : `out_${Date.now()}`;
+            const fullText = typeof msg.text === 'string' ? msg.text : '';
+            const deltaText = typeof msg.delta === 'string' ? msg.delta : '';
+            const title =
+              typeof msg.title === 'string' && msg.title.trim() ? msg.title.trim() : undefined;
+            const savedOutputPath =
+              typeof msg.savedOutputPath === 'string' && msg.savedOutputPath.trim()
+                ? msg.savedOutputPath.trim()
+                : undefined;
+            const isFinal = Boolean(msg.final);
+            const now = Date.now();
+            setLiveOutput((prev) => {
+              const nextText =
+                fullText ||
+                (prev && prev.outputId === outputId ? `${prev.text}${deltaText}` : deltaText);
+              if (!nextText.trim()) return prev;
+              return {
+                outputId,
+                ...(title ? { title } : prev?.outputId === outputId && prev.title ? { title: prev.title } : {}),
+                text: nextText,
+                final: isFinal,
+                ...(savedOutputPath
+                  ? { savedOutputPath }
+                  : prev?.outputId === outputId && prev.savedOutputPath
+                    ? { savedOutputPath: prev.savedOutputPath }
+                    : {}),
+                updatedAt: now,
+              };
+            });
+            return;
+          }
+          case 'live.sources': {
+            if (!Array.isArray(msg.sources)) return;
+            const nextSources: LiveVoiceStageSource[] = [];
+            const seen = new Set<string>();
+            for (const item of msg.sources) {
+              if (!item || typeof item !== 'object') continue;
+              const rec = item as Record<string, unknown>;
+              const url = typeof rec.url === 'string' ? rec.url.trim() : '';
+              const domain = typeof rec.domain === 'string' ? rec.domain.trim() : '';
+              const label = typeof rec.label === 'string' ? rec.label.trim() : domain;
+              if (!url || !domain || seen.has(url)) continue;
+              seen.add(url);
+              nextSources.push({ label: label || domain, url, domain });
+            }
+            if (nextSources.length > 0) {
+              setLiveSources(nextSources);
             }
             return;
           }
@@ -1093,6 +1221,10 @@ export function useLiveDuplexVoice(
     caption,
     userCaption,
     assistantCaption,
+    turnTranscript,
+    liveOutput,
+    liveSources,
+    clearLiveOutput,
     recentToolCall,
     error,
     errorCode,

@@ -1287,7 +1287,7 @@ export function normalizeHi0UiNode(raw: unknown, depth = 0): Hi0UiNode | null {
     }
 
     case 'slider': {
-      const stateKey = cleanStateKey(obj.stateKey);
+      const stateKey = cleanStateKey(obj.stateKey ?? obj.id);
       const label = cleanStr(obj.label, 100);
       const min = cleanFiniteNum(obj.min);
       const max = cleanFiniteNum(obj.max);
@@ -1313,7 +1313,7 @@ export function normalizeHi0UiNode(raw: unknown, depth = 0): Hi0UiNode | null {
     }
 
     case 'toggle': {
-      const stateKey = cleanStateKey(obj.stateKey);
+      const stateKey = cleanStateKey(obj.stateKey ?? obj.id);
       const label = cleanStr(obj.label, 100);
       if (!stateKey || !label) return null;
       const description = cleanStr(obj.description, 160);
@@ -1334,7 +1334,7 @@ export function normalizeHi0UiNode(raw: unknown, depth = 0): Hi0UiNode | null {
     }
 
     case 'segmented': {
-      const stateKey = cleanStateKey(obj.stateKey);
+      const stateKey = cleanStateKey(obj.stateKey ?? obj.id);
       if (!stateKey || !Array.isArray(obj.options)) return null;
       const options: Hi0UiOptionItem[] = [];
       for (const opt of obj.options.slice(0, 8)) {
@@ -1363,7 +1363,7 @@ export function normalizeHi0UiNode(raw: unknown, depth = 0): Hi0UiNode | null {
     }
 
     case 'select': {
-      const stateKey = cleanStateKey(obj.stateKey);
+      const stateKey = cleanStateKey(obj.stateKey ?? obj.id);
       const label = cleanStr(obj.label, 100);
       if (!stateKey || !label || !Array.isArray(obj.options)) return null;
       const options: Hi0UiOptionItem[] = [];
@@ -1430,7 +1430,36 @@ export function normalizeHi0UiNode(raw: unknown, depth = 0): Hi0UiNode | null {
 
     case 'action-button': {
       const label = cleanStr(obj.label ?? obj.title, 64);
-      const rawIntent = typeof obj.intent === 'string' ? obj.intent.trim() : '';
+      const nestedAction =
+        obj.action && typeof obj.action === 'object' && !Array.isArray(obj.action)
+          ? (obj.action as Record<string, unknown>)
+          : null;
+      const rawUrlCandidate = obj.url ?? nestedAction?.url;
+      const rawPromptCandidate = obj.prompt ?? nestedAction?.prompt;
+      const rawAppCandidate = obj.appId ?? obj.app ?? nestedAction?.appId ?? nestedAction?.app;
+      const rawIncludeState =
+        typeof obj.includeState === 'boolean'
+          ? obj.includeState
+          : typeof nestedAction?.includeState === 'boolean'
+            ? nestedAction.includeState
+            : undefined;
+      const explicitIntent =
+        typeof obj.intent === 'string'
+          ? obj.intent.trim()
+          : typeof nestedAction?.intent === 'string'
+            ? nestedAction.intent.trim()
+            : typeof nestedAction?.type === 'string'
+              ? nestedAction.type.trim()
+              : '';
+      const rawIntent =
+        explicitIntent ||
+        (isValidHi0UiActionUrl(rawUrlCandidate)
+          ? 'open_url'
+          : typeof rawPromptCandidate === 'string' && rawPromptCandidate.trim()
+            ? 'send_prompt'
+            : typeof rawAppCandidate === 'string' && rawAppCandidate.trim()
+              ? 'launch_app'
+              : '');
       if (!label || !ALLOWED_INTENT_SET.has(rawIntent)) {
         return null;
       }
@@ -1445,19 +1474,19 @@ export function normalizeHi0UiNode(raw: unknown, depth = 0): Hi0UiNode | null {
           : undefined;
 
       if (intent === 'open_url') {
-        if (!isValidHi0UiActionUrl(obj.url)) return null;
+        if (!isValidHi0UiActionUrl(rawUrlCandidate)) return null;
         return {
           type: 'action-button',
           ...(id ? { id } : {}),
           label,
           ...(variant ? { variant } : {}),
           intent,
-          url: obj.url.trim(),
+          url: rawUrlCandidate.trim(),
         };
       }
 
       if (intent === 'send_prompt') {
-        const prompt = cleanStr(obj.prompt, 1200) ?? label;
+        const prompt = cleanStr(rawPromptCandidate, 1200) ?? label;
         return {
           type: 'action-button',
           ...(id ? { id } : {}),
@@ -1465,12 +1494,12 @@ export function normalizeHi0UiNode(raw: unknown, depth = 0): Hi0UiNode | null {
           ...(variant ? { variant } : {}),
           intent,
           prompt,
-          ...(typeof obj.includeState === 'boolean' ? { includeState: obj.includeState } : {}),
+          ...(typeof rawIncludeState === 'boolean' ? { includeState: rawIncludeState } : {}),
         };
       }
 
       if (intent === 'launch_app') {
-        const appId = cleanStr(obj.appId ?? obj.app, 64);
+        const appId = cleanStr(rawAppCandidate, 64);
         if (!appId) return null;
         return {
           type: 'action-button',

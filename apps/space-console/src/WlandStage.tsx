@@ -30,12 +30,15 @@ import {
 import {
   Hi0BrowserWindow,
   isNewTabBrowserUrl,
+  matchBrowserTabBySourceUrl,
   resolveEffectiveBrowserLayoutMode,
+  resolveOptimalSafeInsetsForObstacle,
   type BrowserContextMenuState,
   type BrowserHistoryAction,
   type BrowserRect,
   type BrowserStageLayoutMode,
   type BrowserTabItem,
+  type ViewportObstacleBox,
 } from './components/Hi0BrowserWindow';
 import {
   computeContainedRect,
@@ -100,6 +103,8 @@ export interface WlandStageProps {
   onWlandReady?: (wl: Wland | null) => void;
   onWindowsChange?: (windows: WindowEntry[], stats: RendererStats) => void;
   onHostBrowserOpenReady?: (openHostBrowser: ((url?: string) => Promise<boolean>) | null) => void;
+  floatingObstacleRect?: ViewportObstacleBox | null;
+  highlightedSourceUrl?: string | null;
 }
 
 type DragSnapZone = 'left' | 'right' | 'maximize' | null;
@@ -904,6 +909,8 @@ export function WlandStage({
   onWlandReady,
   onWindowsChange,
   onHostBrowserOpenReady,
+  floatingObstacleRect = null,
+  highlightedSourceUrl = null,
 }: WlandStageProps) {
   const { t, locale } = useI18n();
   const [stageAppleInst, setStageAppleInst] = useState<{
@@ -1096,18 +1103,29 @@ export function WlandStage({
   const [browserPreferredLayout, setBrowserPreferredLayout] =
     useState<BrowserStageLayoutMode | null>(null);
   const userPositionedBrowserRef = useRef(false);
-  const computeDefaultBrowserRect = (vw: number, vh: number, isMcpPane: boolean): BrowserRect => {
+  const computeDefaultBrowserRect = (
+    vw: number,
+    vh: number,
+    isMcpPane: boolean,
+    multiTabOverview = false,
+  ): BrowserRect => {
     const safeW = vw >= 200 ? vw : 1280;
     const safeH = vh >= 200 ? vh : 800;
-    const pad = isMcpPane || safeW < 960 ? 14 : 24;
+    const pad = isMcpPane || safeW < 960 ? 14 : multiTabOverview ? 18 : 24;
     const top = MAXIMIZE_TOP_OFFSET;
-    const bottomReserve = isMcpPane ? 86 : DOCK_CLEARANCE;
+    const bottomReserve = isMcpPane ? 86 : multiTabOverview ? 24 : DOCK_CLEARANCE;
     const availW = Math.max(320, safeW - pad * 2);
     const availH = Math.max(320, safeH - top - bottomReserve);
     const w = isMcpPane
       ? Math.min(1280, availW)
-      : Math.min(1320, Math.max(680, Math.min(availW, Math.round(safeW * 0.91))));
-    const h = isMcpPane ? availH : Math.min(740, availH);
+      : multiTabOverview
+        ? Math.min(1760, Math.max(680, Math.min(availW, Math.round(safeW * 0.96))))
+        : Math.min(1320, Math.max(680, Math.min(availW, Math.round(safeW * 0.91))));
+    const h = isMcpPane
+      ? availH
+      : multiTabOverview
+        ? Math.min(960, availH)
+        : Math.min(740, availH);
     return {
       x: Math.max(pad, Math.round((safeW - w) / 2)),
       y: top,
@@ -1630,7 +1648,12 @@ export function WlandStage({
     const vh = stageViewport.height;
     if (vw < 320 || vh < 260) return;
     if (!userPositionedBrowserRef.current) {
-      const next = computeDefaultBrowserRect(vw, vh, clientId === 'mcp-console');
+      const next = computeDefaultBrowserRect(
+        vw,
+        vh,
+        clientId === 'mcp-console',
+        apiBrowserTabs.length >= 2,
+      );
       setBrowserRect((prev) =>
         prev.x === next.x && prev.y === next.y && prev.width === next.width && prev.height === next.height
           ? prev
@@ -1656,7 +1679,7 @@ export function WlandStage({
       }
       return { x: nextX, y: nextY, width: nextW, height: nextH };
     });
-  }, [stageViewport.width, stageViewport.height, browserMaximized, clientId]);
+  }, [stageViewport.width, stageViewport.height, browserMaximized, clientId, apiBrowserTabs.length]);
 
   // Continuous 120 FPS /ws/display across AGENT_CONTROL <-> AWAITING_HUMAN <-> HUMAN_TAKEOVER
   // Keep the Agent Stage layout undisturbed during in-place AWAITING_HUMAN takeover; only run
@@ -2346,6 +2369,25 @@ export function WlandStage({
       }
     }
     if (url) {
+      const matchedTabId = matchBrowserTabBySourceUrl(apiBrowserTabsRef.current, url, {
+        allowHostFallback: false,
+      });
+      if (matchedTabId) {
+        if (browserMinimizedRef.current) {
+          setBrowserMinimized(false);
+          browserMinimizedRef.current = false;
+          try {
+            sessionStorage.removeItem('hi0.browser.minimized');
+          } catch {
+            // Ignore
+          }
+        }
+        if (apiBrowserTabsRef.current.length >= 2) {
+          setBrowserPreferredLayout('single');
+        }
+        handleBrowserSelectTab(matchedTabId);
+        return true;
+      }
       return handleBrowserNewTab(url);
     }
     if (apiBrowserTabsRef.current.length > 0) {
@@ -2610,6 +2652,30 @@ export function WlandStage({
     browserPreferredLayout,
   );
 
+  const browserOuterBounds: ViewportObstacleBox = browserMaximized
+    ? {
+        left: MAXIMIZE_SIDE_INSET,
+        top: MAXIMIZE_TOP_OFFSET,
+        right: Math.max(MAXIMIZE_SIDE_INSET + 200, stageViewport.width - MAXIMIZE_SIDE_INSET),
+        bottom: Math.max(MAXIMIZE_TOP_OFFSET + 200, stageViewport.height - DOCK_CLEARANCE),
+      }
+    : {
+        left: browserRect.x,
+        top: browserRect.y,
+        right: browserRect.x + browserRect.width,
+        bottom: browserRect.y + browserRect.height,
+      };
+  const browserChromeHeight = showBrowserInstallGuide ? 38 : 78;
+  const browserCanvasSafeInsets = resolveOptimalSafeInsetsForObstacle(
+    {
+      left: browserOuterBounds.left,
+      top: browserOuterBounds.top + browserChromeHeight,
+      right: browserOuterBounds.right,
+      bottom: browserOuterBounds.bottom,
+    },
+    floatingObstacleRect,
+  );
+
   const hostBrowserViewportSlot = hostBrowser.isHostBrowserMode ? (
     <HostBrowserViewport
       interactive={!isAgentControl}
@@ -2714,6 +2780,8 @@ export function WlandStage({
               onHistory={handleBrowserHistory}
               preferredLayoutMode={browserPreferredLayout}
               onPreferredLayoutModeChange={setBrowserPreferredLayout}
+              canvasSafeInsets={browserCanvasSafeInsets}
+              highlightedSourceUrl={highlightedSourceUrl}
             />,
             containerRef.current,
           )

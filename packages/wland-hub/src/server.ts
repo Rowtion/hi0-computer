@@ -120,6 +120,7 @@ import {
 import { createConnectorRouteController } from './routes/connector-routes.js';
 import { createManagedAgentRouteController } from './routes/managed-agent-routes.js';
 import { createManagedLiveWebSocketController } from './managed-live-ws.js';
+import { saveTextDeliverableToOutputs } from './workspace-output-writer.js';
 import { createMcpHttpRouteHandler } from './routes/mcp-http-routes.js';
 import { createSpaceRouteHandler, type PendingFolderLinkItem } from './routes/space-routes.js';
 import {
@@ -224,8 +225,8 @@ export function isAllowedViewerApiRoute(
   if (isRead && /^\/api\/managed\/(?:status|providers|events|sessions(?:\/[^/]+)?)$/.test(pathname)) {
     return true;
   }
-  if (isRead && (pathname === '/api/outputs' || pathname.startsWith('/api/outputs/'))) {
-    return true;
+  if (pathname === '/api/outputs' || pathname.startsWith('/api/outputs/')) {
+    return isRead || (m === 'POST' && pathname === '/api/outputs' && canControl);
   }
   if (isRead && (pathname === '/api/wallpaper' || pathname.startsWith('/api/wallpaper/'))) {
     return true;
@@ -3369,6 +3370,52 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/outputs') {
+      try {
+        const body = await readJsonBody(req);
+        const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
+        const content =
+          typeof body.content === 'string'
+            ? body.content
+            : typeof body.markdown === 'string'
+              ? body.markdown
+              : '';
+        const saved = saveTextDeliverableToOutputs({
+          wsRoot,
+          extraRoots: getEffectiveSpaceRoots(),
+          declaredOutputs,
+          title: typeof body.title === 'string' ? body.title : undefined,
+          content,
+          filename: typeof body.filename === 'string' ? body.filename : undefined,
+          sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+        });
+        if (!saved.ok) {
+          sendJson(res, 400, { ok: false, error: saved.error });
+          return;
+        }
+        const updatedOutputs = listOutputsWithOwners(wsRoot);
+        broadcastActivityEvent({
+          type: 'activity.snapshot',
+          entries: activityLog,
+          recentOutputs: updatedOutputs,
+          recentClients: listRecentClients(),
+          liveHierarchies: sessionTracker.getLiveHierarchies(),
+          shellRuns: shellRuns.listRuns(),
+        });
+        sendJson(res, 200, {
+          ok: true,
+          output: saved,
+          recentOutputs: updatedOutputs,
+        });
+      } catch (err) {
+        sendJson(res, 400, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Invalid JSON body',
+        });
+      }
+      return;
+    }
+
     // Remove a single declared deliverable from Hi0 Outputs Library (never deletes the disk file)
     if (req.method === 'DELETE' && url.pathname === '/api/outputs') {
       const targetPath = (url.searchParams.get('path') ?? '').trim();
@@ -3749,6 +3796,32 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getVmStatus: options.vm ? () => options.vm!.status() : undefined,
     listRecentOutputs: () =>
       listOutputsWithOwners(currentSpaceState.spaceDir || options.workspaceDir),
+    saveLiveOutput: async ({ title, content, sessionId }) => {
+      const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
+      const saved = saveTextDeliverableToOutputs({
+        wsRoot,
+        extraRoots: getEffectiveSpaceRoots(),
+        declaredOutputs,
+        title,
+        content,
+        sessionId,
+      });
+      if (!saved.ok) return null;
+      const updatedOutputs = listOutputsWithOwners(wsRoot);
+      broadcastActivityEvent({
+        type: 'activity.snapshot',
+        entries: activityLog,
+        recentOutputs: updatedOutputs,
+        recentClients: listRecentClients(),
+        liveHierarchies: sessionTracker.getLiveHierarchies(),
+        shellRuns: shellRuns.listRuns(),
+      });
+      return {
+        path: saved.path,
+        relPath: saved.relPath,
+        title: saved.title,
+      };
+    },
   });
 
   httpServer.on('upgrade', (req, socket, head) => {

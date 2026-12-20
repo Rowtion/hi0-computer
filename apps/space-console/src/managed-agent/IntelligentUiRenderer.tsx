@@ -64,6 +64,7 @@ export interface Hi0UiHostActionHandlers {
   onOpenWallpapers?: () => void;
   onOpenSettings?: () => void;
   onOpenUrl?: (url: string) => void;
+  onHoverUrl?: (url: string | null) => void;
   onPinToDesktop?: (
     document: Hi0UiDocument,
     widgetId: string,
@@ -1006,18 +1007,28 @@ export function IntelligentUiRenderer({
       case 'checklist':
         return renderChecklist(node, pathKey);
 
-      case 'action-button':
+      case 'action-button': {
+        const hoverUrl =
+          node.intent === 'open_url' && isValidHi0UiActionUrl(node.url) ? node.url : null;
         return (
           <Button
             key={pathKey}
             size="sm"
             variant={node.variant ?? 'secondary'}
             data-intent={node.intent}
-            onClick={() => handleActionButton(node)}
+            onPointerEnter={hoverUrl ? () => handlers.onHoverUrl?.(hoverUrl) : undefined}
+            onPointerLeave={hoverUrl ? () => handlers.onHoverUrl?.(null) : undefined}
+            onFocus={hoverUrl ? () => handlers.onHoverUrl?.(hoverUrl) : undefined}
+            onBlur={hoverUrl ? () => handlers.onHoverUrl?.(null) : undefined}
+            onClick={() => {
+              if (hoverUrl) handlers.onHoverUrl?.(null);
+              handleActionButton(node);
+            }}
           >
             {node.label}
           </Button>
         );
+      }
     }
   };
 

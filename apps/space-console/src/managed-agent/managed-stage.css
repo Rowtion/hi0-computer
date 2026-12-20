@@ -3454,3 +3454,530 @@
 .hi0-spirit-live-caption__cta:hover {
   background: var(--hi0-control-hover);
 }
+
+/* ── Voice-First Spirit Surface & General-Purpose Streaming Output Canvas ── */
+
+.hi0-spirit-shell--voice {
+  width: 100%;
+  max-height: min(560px, calc(100vh - 96px));
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-border-strong);
+  box-shadow: var(--hi0-shadow-float);
+  color: var(--hi0-ink);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.hi0-spirit-dock[data-stage='voice'][data-vzone='top'] .hi0-spirit-shell--voice {
+  max-height: min(560px, calc(100vh - 84px));
+}
+
+.hi0-spirit-voice-wrap {
+  width: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.hi0-spirit-voice-surface {
+  width: 100%;
+  min-height: 0;
+  max-height: min(558px, calc(100vh - 98px));
+  display: flex;
+  flex-direction: column;
+}
+
+.hi0-spirit-voice-surface__head {
+  min-height: 48px;
+  padding: 7px 10px 7px 12px;
+  background: var(--hi0-chrome);
+  border-bottom: 1px solid var(--hi0-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.hi0-spirit-voice-surface__presence {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.hi0-spirit-voice-surface__orb {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  overflow: visible;
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.hi0-spirit-voice-surface__orb:hover,
+.hi0-spirit-voice-surface__orb:focus-visible {
+  transform: scale(1.06);
+  outline: none;
+}
+
+.hi0-spirit-voice-surface__orb:focus-visible::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 2px solid var(--hi0-accent);
+  pointer-events: none;
+}
+
+.hi0-spirit-voice-surface__status-group {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.hi0-spirit-voice-surface__status-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--hi0-ink-strong);
+  white-space: nowrap;
+}
+
+.hi0-spirit-voice-surface__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--hi0-accent);
+  flex-shrink: 0;
+}
+
+.hi0-spirit-voice-surface__dot[data-status='speaking'] {
+  background: var(--hi0-success);
+}
+
+.hi0-spirit-voice-surface__dot[data-status='connecting'] {
+  background: var(--hi0-warning);
+}
+
+.hi0-spirit-voice-surface__dot[data-status='error'] {
+  background: var(--hi0-danger);
+}
+
+.hi0-spirit-voice-surface__dot[data-status='paused'] {
+  background: var(--hi0-ink-tertiary);
+}
+
+.hi0-spirit-voice-surface__meter {
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  padding: 0 2px;
+}
+
+.hi0-spirit-voice-surface__meter-bar {
+  width: 2.5px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--hi0-accent);
+  transform-origin: center;
+  transition: transform 75ms linear;
+}
+
+.hi0-spirit-voice-surface[data-voice-status='speaking'] .hi0-spirit-voice-surface__meter-bar {
+  background: var(--hi0-success);
+}
+
+.hi0-spirit-voice-surface__controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.hi0-spirit-voice-surface__text-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hi0-border);
+  background: var(--hi0-control);
+  color: var(--hi0-ink-secondary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 540;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.hi0-spirit-voice-surface__text-btn:hover,
+.hi0-spirit-voice-surface__text-btn:focus-visible {
+  background: var(--hi0-control-hover);
+  border-color: var(--hi0-border-strong);
+  color: var(--hi0-ink-strong);
+  outline: none;
+}
+
+.hi0-spirit-voice-surface__text-btn[data-active='true'] {
+  background: var(--hi0-accent-soft);
+  border-color: color-mix(in srgb, var(--hi0-accent) 42%, var(--hi0-border));
+  color: var(--hi0-accent-text);
+}
+
+.hi0-spirit-voice-surface__icon-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--hi0-ink-secondary);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.hi0-spirit-voice-surface__icon-btn:hover,
+.hi0-spirit-voice-surface__icon-btn:focus-visible {
+  background: var(--hi0-control-hover);
+  color: var(--hi0-ink-strong);
+  outline: none;
+}
+
+.hi0-spirit-voice-surface__transcript {
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+  max-height: 148px;
+  overflow-y: auto;
+}
+
+.hi0-spirit-voice-surface[data-expanded='true'] .hi0-spirit-voice-surface__transcript {
+  padding: 8px 14px 9px;
+  max-height: 98px;
+  background: var(--hi0-sunken);
+  border-bottom: 1px solid var(--hi0-border);
+}
+
+.hi0-spirit-voice-surface__utterances {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hi0-spirit-voice-surface__line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.hi0-spirit-voice-surface__line > .hi0-spirit-live-caption__badge {
+  margin-top: 2px;
+}
+
+.hi0-spirit-voice-surface__speech {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--hi0-ink-strong);
+  word-break: break-word;
+}
+
+.hi0-spirit-voice-surface__line[data-speaker='user'] .hi0-spirit-voice-surface__speech {
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-spirit-voice-surface__idle-hint {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.48;
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-spirit-voice-surface__setup {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.hi0-spirit-voice-surface__setup-text {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--hi0-ink-secondary);
+  flex: 1;
+  min-width: 180px;
+}
+
+.hi0-spirit-voice-surface__setup-cta {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--hi0-border-strong);
+  background: var(--hi0-accent);
+  color: var(--hi0-accent-on);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 560;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.hi0-spirit-voice-surface__setup-cta:hover {
+  opacity: 0.92;
+}
+
+.hi0-spirit-voice-surface__error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--hi0-danger) 38%, transparent);
+  background: color-mix(in srgb, var(--hi0-danger) 10%, transparent);
+  color: var(--hi0-danger);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.hi0-spirit-voice-surface__sources {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.hi0-spirit-voice-surface__source-pill {
+  height: 24px;
+  padding: 0 8px 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--hi0-border);
+  background: var(--hi0-card);
+  color: var(--hi0-ink-secondary);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  font-weight: 520;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  max-width: 196px;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease,
+    transform 120ms ease;
+}
+
+.hi0-spirit-voice-surface__source-pill:hover,
+.hi0-spirit-voice-surface__source-pill:focus-visible {
+  background: var(--hi0-accent-soft);
+  border-color: var(--hi0-accent);
+  color: var(--hi0-accent-text);
+  transform: translateY(-1px);
+  outline: none;
+}
+
+.hi0-spirit-voice-surface__source-idx {
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink-tertiary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.hi0-spirit-voice-surface__source-pill:hover .hi0-spirit-voice-surface__source-idx,
+.hi0-spirit-voice-surface__source-pill:focus-visible .hi0-spirit-voice-surface__source-idx {
+  background: var(--hi0-accent);
+  color: var(--hi0-accent-on);
+}
+
+.hi0-spirit-voice-surface__source-host {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-spirit-voice-surface__canvas {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--hi0-card);
+}
+
+.hi0-spirit-voice-surface__canvas-bar {
+  min-height: 36px;
+  padding: 5px 10px 5px 14px;
+  border-bottom: 1px solid var(--hi0-border-subtle, var(--hi0-border));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.hi0-spirit-voice-surface__canvas-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.hi0-spirit-voice-surface__stream-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--hi0-accent);
+  flex-shrink: 0;
+  animation: hi0-voice-stream-pulse 1.3s ease-in-out infinite;
+}
+
+@keyframes hi0-voice-stream-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.84);
+  }
+}
+
+.hi0-spirit-voice-surface__canvas-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--hi0-ink-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-spirit-voice-surface__canvas-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.hi0-spirit-voice-surface__save-btn {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--hi0-border);
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink-secondary);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.hi0-spirit-voice-surface__save-btn:hover:not(:disabled),
+.hi0-spirit-voice-surface__save-btn:focus-visible {
+  background: var(--hi0-control-hover);
+  border-color: var(--hi0-border-strong);
+  color: var(--hi0-ink-strong);
+  outline: none;
+}
+
+.hi0-spirit-voice-surface__save-btn[data-saved='true'] {
+  background: var(--hi0-accent-soft);
+  border-color: color-mix(in srgb, var(--hi0-accent) 36%, var(--hi0-border));
+  color: var(--hi0-accent-text);
+}
+
+.hi0-spirit-voice-surface__body {
+  flex: 1;
+  min-height: 0;
+  max-height: min(368px, calc(100vh - 240px));
+  overflow-y: auto;
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-size: 13.5px;
+  line-height: 1.56;
+}
+
+/* At center anchors (bottom-center / top-center), balance rich output height so the multi-window
+   Spatial Overview Canvas retains generous full-width unobstructed stage headroom above/below. */
+.hi0-spirit-dock[data-stage='voice'][data-halign='center'] .hi0-spirit-voice-surface {
+  max-height: min(404px, 46vh);
+}
+
+.hi0-spirit-dock[data-stage='voice'][data-halign='center'] .hi0-spirit-voice-surface__body {
+  max-height: min(256px, calc(46vh - 142px));
+}
+
+.hi0-spirit-voice-surface__composer-wrap {
+  padding: 9px 12px 11px;
+  border-top: 1px solid var(--hi0-border);
+  background: var(--hi0-chrome);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hi0-spirit-voice-surface__orb,
+  .hi0-spirit-voice-surface__meter-bar,
+  .hi0-spirit-voice-surface__stream-dot,
+  .hi0-spirit-voice-surface__source-pill {
+    animation: none !important;
+    transition: none !important;
+  }
+}

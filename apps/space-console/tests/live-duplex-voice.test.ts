@@ -499,3 +499,320 @@ test('ZeroSpiritOrb & SpiritOrbDock render single-track and concurrent 2-track o
     assert.match(dualHtml, /Wait, stop and scroll up instead/);
   }
 });
+
+test('Voice-First SpiritOrbDock (stage="voice") & LiveVoiceOutputSurface render untruncated multi-line transcripts, general Markdown + hi0-ui Intelligent UI streaming output, stage source pills, Type switch, and 6-anchor inward avoidance', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const {
+    SPIRIT_ORB_MAGNETIC_ANCHORS,
+    SpiritOrbDock,
+    anchorToRailPosition,
+    resolveSafeRailPoint,
+  } = await import('../src/managed-agent/SpiritOrbDock');
+
+  const noop = () => {};
+  const now = Date.now();
+  const longUserSpeech =
+    'Please compare the three open technical docs on our stage canvas and build an interactive latency vs throughput comparison table with a checklist.';
+  const longAssistantSpeech =
+    'I opened all three specifications on the spatial canvas and streamed a general comparison matrix with interactive controls right below.';
+  const generalDeliverableMarkdown = [
+    '### Architecture Comparison',
+    '',
+    '- [Wayland KMS Spec](https://wayland.freedesktop.org/docs/html/) — zero-copy direct scanout.',
+    '- [ArXiv Benchmarks](https://arxiv.org/list/cs.AI/recent) — sub-20ms frame pacing.',
+    '',
+    '```hi0-ui',
+    JSON.stringify({
+      type: 'card',
+      title: 'Frame Pacing Matrix',
+      children: [
+        {
+          type: 'row',
+          children: [
+            { type: 'metric', label: 'Target FPS', value: '120', delta: '+60', trend: 'up' },
+            { type: 'metric', label: 'Frame Budget', value: '8.33 ms' },
+          ],
+        },
+        {
+          type: 'table',
+          columns: ['Pipeline', 'P99 Latency', 'Copy Count'],
+          rows: [
+            ['Wayland Direct', '8.1 ms', '0'],
+            ['Host CDP Canvas', '16.2 ms', '1'],
+          ],
+        },
+        {
+          type: 'checklist',
+          id: 'audit-items',
+          items: [
+            { id: 'c1', label: 'Verify zero XWayland dependency', checked: true },
+            { id: 'c2', label: 'Verify Fit-All spatial canvas', checked: true },
+          ],
+        },
+        {
+          type: 'action-button',
+          label: 'Focus Wayland Spec Window',
+          action: { type: 'open_url', url: 'https://wayland.freedesktop.org/docs/html/' },
+        },
+      ],
+    }),
+    '```',
+  ].join('\n');
+
+  const voiceHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        visible: true,
+        configured: true,
+        initialStage: 'voice',
+        session: {
+          id: 'msess_voice_rich',
+          agentId: 'default-operator',
+          title: 'Architecture Review',
+          status: 'idle',
+          provider: 'gemini',
+          model: 'gemini-live-duplex-1',
+          createdAt: now,
+          updatedAt: now,
+        },
+        streaming: null,
+        lastError: null,
+        liveVoiceActive: true,
+        voiceLevel: 0.64,
+        liveVoiceStatus: 'speaking',
+        liveTurnTranscript: {
+          userText: longUserSpeech,
+          assistantText: longAssistantSpeech,
+          updatedAt: now,
+        },
+        liveStageSources: [
+          {
+            url: 'https://wayland.freedesktop.org/docs/html/',
+            domain: 'wayland.freedesktop.org',
+            label: 'Wayland Protocol Docs',
+          },
+          {
+            url: 'https://arxiv.org/list/cs.AI/recent',
+            domain: 'arxiv.org',
+            label: 'ArXiv CS.AI',
+          },
+          {
+            url: 'https://lwn.net/Kernel/',
+            domain: 'lwn.net',
+            label: 'LWN Kernel Index',
+          },
+        ],
+        liveVisualOutput: {
+          outputId: 'lout_general_01',
+          title: 'Wayland vs CDP Pipeline Analysis',
+          text: generalDeliverableMarkdown,
+          final: false,
+          updatedAt: now,
+        },
+        onSendPrompt: noop,
+        onCancel: noop,
+        onAnswerQuestion: noop,
+        onCreateNewSession: noop,
+        onOpenFullActivitySession: noop,
+        onOpenAgentSettings: noop,
+      }),
+    ),
+  );
+
+  // 1. Generous Voice & Streaming Output Surface renders full untruncated utterances (no 15-char truncation)
+  assert.match(voiceHtml, /hi0-spirit-shell--voice/);
+  assert.match(voiceHtml, /hi0-spirit-voice-surface" data-expanded="true"/);
+  assert.ok(voiceHtml.includes(longUserSpeech));
+  assert.ok(voiceHtml.includes(longAssistantSpeech));
+
+  // 2. General-purpose Markdown + hi0-ui Intelligent UI components render progressively inside the voice output canvas
+  assert.match(voiceHtml, /Wayland vs CDP Pipeline Analysis/);
+  assert.match(voiceHtml, /Frame Pacing Matrix/);
+  assert.match(voiceHtml, /8\.33 ms/);
+  assert.match(voiceHtml, /Wayland Direct/);
+  assert.match(voiceHtml, /Verify Fit-All spatial canvas/);
+  assert.match(voiceHtml, /Focus Wayland Spec Window/);
+  assert.match(voiceHtml, /Save to Outputs/);
+  assert.match(voiceHtml, /Pin to Desktop/);
+  assert.doesNotMatch(voiceHtml, /Daily Briefing|日报/);
+
+  // 3. Stage source pills + secondary `Type` text-input switch button are both present
+  assert.match(voiceHtml, /hi0-spirit-voice-surface__source-pill/);
+  assert.match(voiceHtml, /wayland\.freedesktop\.org/);
+  assert.match(voiceHtml, /arxiv\.org/);
+  assert.match(voiceHtml, /hi0-spirit-voice-surface__text-btn/);
+  assert.match(voiceHtml, /Switch to text input/);
+
+  // 4. Unconfigured Voice-First click guides cleanly to model setup without crashing
+  const unconfiguredVoiceHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        visible: true,
+        configured: false,
+        initialStage: 'voice',
+        session: null,
+        streaming: null,
+        lastError: null,
+        onSendPrompt: noop,
+        onCancel: noop,
+        onAnswerQuestion: noop,
+        onCreateNewSession: noop,
+        onOpenFullActivitySession: noop,
+        onOpenAgentSettings: noop,
+      }),
+    ),
+  );
+  assert.match(unconfiguredVoiceHtml, /hi0-spirit-voice-surface__setup-cta/);
+  assert.match(unconfiguredVoiceHtml, /Configure Model/);
+
+  // 5. 6-anchor inward viewport avoidance math keeps expanded 660px/560px voice deck inside [16, vw - 16]
+  const vp = { width: 1440, height: 900 };
+  for (const anchor of SPIRIT_ORB_MAGNETIC_ANCHORS) {
+    const rail = anchorToRailPosition(anchor);
+    const pt = resolveSafeRailPoint(rail, vp, { topIslandVisible: true });
+    const targetW = pt.horizontalAlign === 'center' ? 660 : 560;
+    const width = Math.min(targetW, Math.max(300, vp.width - 32));
+    const left =
+      pt.horizontalAlign === 'left'
+        ? 18
+        : pt.horizontalAlign === 'right'
+          ? Math.max(16, vp.width - width - 18)
+          : Math.max(16, Math.min(vp.width - width - 16, pt.x - width / 2));
+    assert.ok(left >= 16, `Anchor ${anchor} left (${left}) must stay >= 16px inside viewport`);
+    assert.ok(
+      left + width <= vp.width - 16,
+      `Anchor ${anchor} right (${left + width}) must stay <= ${vp.width - 16}px inside viewport`,
+    );
+  }
+
+  // 6. CJK ASR space normalizer collapses 3+ consecutive single-char tokens while preserving Latin spacing
+  const { normalizeLiveSpeechTranscript } = await import('../src/managed-agent/useLiveDuplexVoice');
+  assert.equal(
+    normalizeLiveSpeechTranscript('今 天 科 技 圈 有 什 么 事'),
+    '今天科技圈有什么事',
+  );
+  assert.equal(
+    normalizeLiveSpeechTranscript('今天 AI 圈 和 Apple 有 什 么 新 闻'),
+    '今天 AI 圈和 Apple 有什么新闻',
+  );
+
+  // 7. Completed Managed Session / background worker turn deliverable stays visible on LiveVoiceOutputSurface
+  //    when `isRunning` transitions to false (`status: 'idle'`), while historical messages before entering `voice` stay hidden
+  const completedTurnVoiceHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        visible: true,
+        configured: true,
+        initialStage: 'voice',
+        session: {
+          id: 'msess_worker_done',
+          agentId: 'default-operator',
+          title: 'Compound Calculator',
+          status: 'running',
+          provider: 'gemini',
+          model: 'gemini-live-duplex-1',
+          createdAt: now - 5_000,
+          updatedAt: now,
+          messages: [
+            {
+              id: 'mmsg_u_1',
+              sessionId: 'msess_worker_done',
+              role: 'user',
+              text: 'Build a quick ROI table',
+              createdAt: now - 3_000,
+            },
+            {
+              id: 'mmsg_a_1',
+              sessionId: 'msess_worker_done',
+              role: 'assistant',
+              text: '### Completed ROI Deliverable\n\n| Scenario | Return |\n| --- | --- |\n| Base | 14.2% |',
+              createdAt: now,
+            },
+          ],
+        },
+        streaming: {
+          sessionId: 'msess_worker_done',
+          text: '### Streaming ROI Deliverable',
+          thought: '',
+          tools: [],
+          startedAt: now - 2_000,
+        },
+        lastError: null,
+        onSendPrompt: noop,
+        onCancel: noop,
+        onAnswerQuestion: noop,
+        onCreateNewSession: noop,
+        onOpenFullActivitySession: noop,
+        onOpenAgentSettings: noop,
+      }),
+    ),
+  );
+  assert.match(completedTurnVoiceHtml, /Streaming ROI Deliverable/);
+
+  // Direct unit check of LiveVoiceOutputSurface with `isRunning: false` + `completedTurnOutput`
+  const { LiveVoiceOutputSurface } = await import('../src/managed-agent/LiveVoiceOutputSurface');
+  const { DEFAULT_ORB_STYLE } = await import('../src/managed-agent/orb-style');
+  const postCompletionSurfaceHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(LiveVoiceOutputSurface, {
+        configured: true,
+        orbVisualState: 'idle',
+        orbStyle: DEFAULT_ORB_STYLE,
+        liveVoiceActive: true,
+        liveVoiceStatus: 'listening',
+        voiceLevel: 0,
+        liveVoiceModel: 'gemini-live-duplex-1',
+        voiceError: null,
+        voiceErrorCode: null,
+        userCaption: null,
+        assistantCaption: null,
+        turnTranscript: null,
+        liveOutput: null,
+        liveSources: [],
+        isRunning: false,
+        sessionId: 'msess_worker_done',
+        completedTurnOutput: {
+          key: 'turn:msess_worker_done:1',
+          messageId: 'mmsg_a_1',
+          markdown: '### Completed ROI Deliverable\n\n| Scenario | Return |\n| --- | --- |\n| Base | 14.2% |',
+          updatedAt: now,
+        },
+        activeTools: [],
+        streaming: null,
+        latestSidecar: null,
+        pendingQuestion: null,
+        lastError: null,
+        draft: '',
+        runningMode: 'ask',
+        pendingImages: [],
+        onDraftChange: noop,
+        onRunningModeChange: noop,
+        onRemovePendingImage: noop,
+        onAttachImageClick: noop,
+        onPasteImage: noop,
+        onSubmitText: noop,
+        onComposerFocusChange: noop,
+        onToggleVoice: noop,
+        onToggleVoiceModel: noop,
+        onSwitchToTextCapsule: noop,
+        onClearLiveOutput: noop,
+        onDismissVoiceError: noop,
+        onCancelTask: noop,
+        onAnswerQuestion: noop,
+        onOpenAgentSettings: noop,
+        onCollapseToOrb: noop,
+      }),
+    ),
+  );
+  assert.match(postCompletionSurfaceHtml, /Completed ROI Deliverable/);
+  assert.match(postCompletionSurfaceHtml, /14\.2%/);
+  assert.match(postCompletionSurfaceHtml, /Save to Outputs/);
+});

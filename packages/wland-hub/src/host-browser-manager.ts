@@ -1429,6 +1429,18 @@ export class HostBrowserManager {
       const cur = this.tabs.get(targetId);
       if (!cur || !cur.url || cur.url === 'about:blank') return;
       void this.getTabSnapshot(targetId, { forceRefresh: true }).catch(() => undefined);
+      // Second late-hydration settle pass (~2.2s post-load) so slower SPAs render full cards on Spatial Canvas
+      const lateTimer = setTimeout(() => {
+        if (this.tabSnapshotSettleTimers.get(targetId) === lateTimer) {
+          this.tabSnapshotSettleTimers.delete(targetId);
+        }
+        if (!this.isRunning() || targetId === this.screencastTargetId) return;
+        const latest = this.tabs.get(targetId);
+        if (!latest || !latest.url || latest.url === 'about:blank') return;
+        void this.getTabSnapshot(targetId, { forceRefresh: true }).catch(() => undefined);
+      }, 1_450);
+      lateTimer.unref?.();
+      this.tabSnapshotSettleTimers.set(targetId, lateTimer);
     }, 750);
     timer.unref?.();
     this.tabSnapshotSettleTimers.set(targetId, timer);

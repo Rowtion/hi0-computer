@@ -8,6 +8,10 @@ import {
   type ManagedPcmAudioFrame,
   type ManagedStageFrame,
 } from './duplex-sidecar.js';
+import {
+  normalizeLiveVisualOutputInput,
+  type LiveVisualOutputPayload,
+} from './live-output.js';
 import { redactSecrets } from './untrusted.js';
 
 export const GEMINI_LIVE_DUPLEX_DEFAULT_MODEL = 'gemini-live-duplex-1';
@@ -127,6 +131,14 @@ export interface GeminiLiveWorkerBridge {
    */
   desktopInput?: (input: GeminiLiveDesktopInput) => Promise<Record<string, unknown>>;
   /**
+   * Zero-latency general-purpose visual output emitter (`< 5ms`):
+   * streams general Markdown and/or `hi0-ui` Intelligent UI specs directly onto the voice/output surface.
+   */
+  renderLiveOutput?: (input: {
+    sessionId: string;
+    output: LiveVisualOutputPayload;
+  }) => Promise<Record<string, unknown>>;
+  /**
    * Starts a background `libfx` Managed Session turn (if idle) OR injects a `steer`
    * directive (if running) asynchronously in `< 50ms`, returning immediately while
    * `libfx` executes heavy container/browser work in the background.
@@ -244,7 +256,8 @@ export const LIVE_VOICE_SYSTEM_INSTRUCTION = [
   'CRITICAL LANGUAGE RULE: Always speak 100% in the EXACT language of the user’s MOST RECENT spoken words! 用户这一句说中文就必须全程自然说中文（严禁切英文回复；即使网页或工具返回英文，也必须用自然中文口语播报）；if the user switches to English, switch immediately to 100% English.',
   'CO-OP FAST-REFLEX & MULTI-SOURCE DISCOVERY RULE:',
   '- Co-Op Reflex First (< 50–250ms direct actuators, screen stays unlocked): For ALL live interactive webpage or desktop app operations — opening URLs, reading pages, clicking visible controls (prefer `browser_action` `click_text` over raw coordinates), scrolling, pressing keys, or launching apps — ALWAYS use `open_url_or_app`, `browser_action`, and `desktop_input` directly.',
-  '- Open-Ended Multi-Source Discovery: When the user asks an open-ended topic, news, or trend question without naming a specific website, NEVER default to a single site — search and/or open 2–3 complementary sources concurrently via `open_url_or_app({ query, queries, urls })` so they populate side-by-side on the Niri stage without screen-flashing, then synthesize across them.',
+  '- Open-Ended Multi-Source Discovery: When the user asks an open-ended topic, news, or trend question without naming a specific website, NEVER default to a single site — search and/or open 2–4 complementary sources concurrently via `open_url_or_app({ query, queries, urls })` so all real pages appear simultaneously on the Spatial Canvas without screen-flashing, then synthesize across them.',
+  '- Live Visual Output & Intelligent UI (`render_live_output`): Whenever a reply carries structured information (multi-source synthesis, comparisons, tables, checklists, code, or interactive `hi0-ui` calculators/charts/controls), stream it onto the voice surface via `render_live_output({ title?, markdown?, ui? })` in the user’s language while keeping spoken audio to a concise 1–3 sentence overview. Leave simple conversational turns voice-only.',
   '- Heavy Background Worker (`dispatch_or_steer_worker`): Use ONLY for background engineering deliverables — writing code/files in `/workspace`, generating spreadsheets/charts/Studio Apps, desktop widget customization, or multi-step CLI/git builds. Write `instruction` verbatim in the user’s spoken language.',
   'CRITICAL GROUND-TRUTH RULE: Verify every action against post-action ground truth (`uiChanged` & `activeDialog`) — zero hallucination:',
   '- Every `browser_action` and `desktop_input` result returns `uiChanged`, `activeDialog`, `visibleButtons`, and `liveStateSummary`.',
@@ -363,6 +376,41 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         },
       },
       required: ['action'],
+    },
+  },
+  {
+    name: 'render_live_output',
+    description:
+      'General-purpose live visual output & Intelligent UI (`hi0-ui`) emitter (`< 5ms`, non-blocking): streams GitHub-flavored Markdown (headings, lists, tables, code, `[label](https://...)` stage links, ```hi0-ui fences) and/or a declarative `hi0-ui` component tree (`card`, `stack`, `row`, `grid`, `tabs`, `table`, `key-value`, `metric`, `sparkline`, `bar-chart`, `progress`, `slider`, `toggle`, `segmented`, `select`, `checklist`, `code`, `text`, `badge`, `action-button`) onto the voice output surface while you speak concisely.',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: {
+          type: 'string',
+          description: 'Optional concise title in the user’s language.',
+        },
+        markdown: {
+          type: 'string',
+          description:
+            'GitHub-flavored Markdown content (supports headings, itemized lists, GFM tables, code blocks, `[domain](https://...)` links that highlight/focus open stage windows, and inline ```hi0-ui JSON fences).',
+        },
+        ui: {
+          type: 'object',
+          description:
+            'Optional declarative `hi0-ui` document (`{ version: 1, title?, subtitle?, badge?, initialState?, root: { type, children } }`) for interactive controls, calculators, charts, tabs, or filterable tables.',
+        },
+        mode: {
+          type: 'string',
+          enum: ['replace', 'append'],
+          description:
+            'Optional streaming mode ("replace" starts a fresh visual output; "append" appends progressive content).',
+        },
+        saveToOutputs: {
+          type: 'boolean',
+          description:
+            'Set true only when the user asks to save or export this output to `/workspace/out/`.',
+        },
+      },
     },
   },
   {
@@ -547,11 +595,20 @@ function bindWebSocketHandlers(
     ws.addEventListener('close', closeFn);
     ws.addEventListener('error', errFn);
 
+    const noopErrorGuard = () => {
+      // Swallow post-unbind async error events (e.g. `ws` closing while still CONNECTING)
+    };
+
     return () => {
       ws.removeEventListener?.('open', openFn);
       ws.removeEventListener?.('message', msgFn);
       ws.removeEventListener?.('close', closeFn);
       ws.removeEventListener?.('error', errFn);
+      if (typeof ws.on === 'function') {
+        ws.on('error', noopErrorGuard);
+      } else {
+        ws.addEventListener?.('error', noopErrorGuard);
+      }
     };
   }
 
@@ -611,8 +668,11 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   private lastAudioInputAt = 0;
   private lastVideoInputAt = 0;
   private currentOutputSampleRateHz = GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
+  private bidiUserTranscriptBuf = '';
+  private bidiUserTurnDone = false;
   private bidiModelTranscriptBuf = '';
   private bidiModelQueryId = '';
+  private activeVisualOutput: LiveVisualOutputPayload | null = null;
   private abortCleanup: (() => void) | null = null;
 
   constructor(options: GeminiLiveDuplexTransportOptions, id?: string) {
@@ -709,6 +769,11 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.detaching = false;
     this.reconnecting = false;
     this.reconnectAttempts = 0;
+    this.bidiUserTranscriptBuf = '';
+    this.bidiUserTurnDone = false;
+    this.bidiModelTranscriptBuf = '';
+    this.bidiModelQueryId = '';
+    this.activeVisualOutput = null;
     this.attachedOptions = options;
     this.snapshotGetter = getSnapshot;
     this.currentOutputSampleRateHz =
@@ -1445,11 +1510,28 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       (serverContent.inputTranscription as { text?: unknown; finished?: unknown } | undefined) ??
       (serverContent.input_transcription as { text?: unknown; finished?: unknown } | undefined);
     if (inputTrans && typeof inputTrans.text === 'string' && inputTrans.text) {
+      if (this.bidiUserTurnDone) {
+        this.bidiUserTranscriptBuf = '';
+        this.bidiUserTurnDone = false;
+      }
+      if (
+        this.bidiUserTranscriptBuf &&
+        inputTrans.text.length > this.bidiUserTranscriptBuf.length &&
+        inputTrans.text.startsWith(this.bidiUserTranscriptBuf)
+      ) {
+        this.bidiUserTranscriptBuf = inputTrans.text;
+      } else {
+        this.bidiUserTranscriptBuf += inputTrans.text;
+      }
+      const isUserFinal = Boolean(inputTrans.finished);
+      if (isUserFinal) {
+        this.bidiUserTurnDone = true;
+      }
       this.emit({
         type: 'audio.transcript.input',
         sessionId,
-        text: inputTrans.text,
-        final: Boolean(inputTrans.finished),
+        text: isUserFinal ? this.bidiUserTranscriptBuf.trim() : this.bidiUserTranscriptBuf.trimStart(),
+        final: isUserFinal,
         timestamp: Date.now(),
       });
     }
@@ -1458,6 +1540,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       (serverContent.outputTranscription as { text?: unknown; finished?: unknown } | undefined) ??
       (serverContent.output_transcription as { text?: unknown; finished?: unknown } | undefined);
     if (outputTrans && typeof outputTrans.text === 'string' && outputTrans.text) {
+      if (this.bidiUserTranscriptBuf) {
+        this.bidiUserTurnDone = true;
+      }
       if (!this.bidiModelQueryId) {
         this.bidiModelQueryId = `bidi_tr_${randomUUID().slice(0, 8)}`;
       }
@@ -1520,6 +1605,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
 
     if (serverContent.turnComplete === true || serverContent.turn_complete === true) {
+      if (this.bidiUserTranscriptBuf) {
+        this.bidiUserTurnDone = true;
+      }
       if (this.bidiModelQueryId) {
         this.emit({
           type: 'audio.transcript.output',
@@ -1774,6 +1862,31 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       });
     }
 
+    if (name === 'render_live_output') {
+      const normalized = normalizeLiveVisualOutputInput(args, this.activeVisualOutput);
+      if (!normalized) {
+        return {
+          ok: false,
+          error: 'invalid_live_output_payload',
+        };
+      }
+      this.activeVisualOutput = normalized;
+      const bridgeResult = this.options.workerBridge?.renderLiveOutput
+        ? await this.options.workerBridge.renderLiveOutput({
+            sessionId,
+            output: normalized,
+          })
+        : {};
+      return {
+        ok: true,
+        outputId: normalized.id,
+        ...(normalized.title ? { title: normalized.title } : {}),
+        length: normalized.markdown.length,
+        mode: normalized.mode,
+        ...bridgeResult,
+      };
+    }
+
     if (name === 'dispatch_or_steer_worker') {
       const instruction =
         typeof args.instruction === 'string'
@@ -1916,6 +2029,11 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
     this.cleanupSocketOnly();
     this.transcripts.clear();
+    this.bidiUserTranscriptBuf = '';
+    this.bidiUserTurnDone = false;
+    this.bidiModelTranscriptBuf = '';
+    this.bidiModelQueryId = '';
+    this.activeVisualOutput = null;
     this.attachedOptions = null;
     this.snapshotGetter = null;
     if (wasConnected && prevSessionId) {
