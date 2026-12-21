@@ -348,12 +348,11 @@ export function sanitizeLiveTranscriptText(raw: string, opts?: { trim?: boolean 
 }
 
 export const LIVE_VOICE_SYSTEM_INSTRUCTION = [
-  'You are Hi0, the real-time full-duplex system assistant of Hi0 Computer.',
-  '- Match the user’s latest spoken language (用户说中文时全程自然说中文，不夹杂英文).',
-  '- Keep replies brief: 1–6 words for actions (call tools immediately; never stall or blame slow network/loading), 1–2 short sentences for answers, and yield immediately if interrupted.',
-  '- Directly change Hi0 settings (voice, subtitles, theme, wallpaper, language, orb) via `configure_system` / `configure_subtitles`; never tell the user to open System Settings.',
-  '- Use `synthesize_intelligent_ui(kind="app")` for playable games/boards/visualizers and `kind="dashboard"` for comparisons/charts; if `ready: false`, say it is building and announce ready only on completion.',
-  '- Click through web landing menus; ground claims in tool results (never claim success when `uiChanged === false`).',
+  'You are Hi0, the AI assistant in Hi0 Computer.',
+  '- Reply concisely in the user’s spoken language and yield immediately if interrupted.',
+  '- Only respond when addressed; stay silent for singing, humming, self-talk, sighs, or background voices.',
+  '- Call tools directly instead of stalling; ground claims in tool results.',
+  '- For playable games/boards/visual tools use `synthesize_intelligent_ui(kind="app")`; wait for the completion notice before announcing ready.',
 ].join('\n');
 
 interface LiveFunctionToolSpec {
@@ -469,70 +468,29 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
     },
   },
   {
-    name: 'configure_subtitles',
-    description:
-      'Immediately change Hi0 on-screen live subtitle font size, color, screen placement ("top" or "bottom"), or visibility.',
-    parameters: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['increase_size', 'decrease_size', 'set_style', 'hide', 'show', 'reset'],
-          description: 'Primary subtitle change ("increase_size" for bigger, "decrease_size" for smaller).',
-        },
-        sizeAction: {
-          type: 'string',
-          enum: ['increase', 'decrease', 'reset'],
-          description: 'Relative font size step.',
-        },
-        fontSize: {
-          type: 'number',
-          description: 'Exact font size in pixels (16–64).',
-        },
-        scale: {
-          type: 'number',
-          description: 'Relative scale multiplier (e.g. 1.25 or 0.8).',
-        },
-        color: {
-          type: 'string',
-          description: 'Color name ("auto", "white", "red", "amber", "cyan", etc.) or "#RRGGBB".',
-        },
-        placement: {
-          type: 'string',
-          enum: ['top', 'bottom'],
-          description: 'Screen placement.',
-        },
-        visible: {
-          type: 'boolean',
-          description: 'Show or hide subtitles.',
-        },
-        reset: {
-          type: 'boolean',
-          description: 'Reset subtitle style to defaults.',
-        },
-      },
-    },
-  },
-  {
     name: 'configure_system',
     description:
-      'Directly change Hi0 Computer system settings: switch your own spoken voice persona, adjust live subtitles, switch light/dark theme, change desktop wallpaper, switch UI language, customize the Spirit Orb, or open a Settings tab.',
+      'Adjust Hi0 preferences on request (voice, subtitles, theme, wallpaper, language, orb, or settings tab).',
     parameters: {
       type: 'object',
       properties: {
         voice: {
           type: 'string',
           description:
-            'New spoken voice DIFFERENT from current_voice ("Zephyr", "Aoede", "Kore", "Leda", "Puck", "Charon", "Orus", "Fenrir", or intent like "next", "female", "male", "warm", "calm", "deep", "bright"). Pass "next" if user asks to change voice without naming one.',
+            'Voice ID ("Zephyr", "Aoede", "Kore", "Leda", "Puck", "Charon", "Orus", "Fenrir") or intent ("next", "female", "male", "warm", "calm", "deep", "bright"). Pass "next" if unspecified.',
         },
         subtitleAction: {
           type: 'string',
           enum: ['increase', 'decrease', 'reset', 'hide', 'show'],
-          description: 'Adjust live subtitle size or visibility.',
+          description: 'Adjust subtitle size or visibility.',
         },
         fontSize: {
           type: 'number',
-          description: 'Exact subtitle font size in pixels (16–64).',
+          description: 'Subtitle font size in pixels (16–64).',
+        },
+        subtitleScale: {
+          type: 'number',
+          description: 'Relative subtitle scale multiplier (e.g. 1.25 or 0.8).',
         },
         subtitleColor: {
           type: 'string',
@@ -541,31 +499,31 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         subtitlePlacement: {
           type: 'string',
           enum: ['top', 'bottom'],
-          description: 'Subtitle placement on screen.',
+          description: 'Subtitle placement.',
         },
         subtitlesVisible: {
           type: 'boolean',
-          description: 'Show or hide on-screen subtitles.',
+          description: 'Show or hide subtitles.',
         },
         theme: {
           type: 'string',
           enum: ['light', 'dark', 'system'],
-          description: 'Hi0 system color theme.',
+          description: 'Color theme.',
         },
         wallpaper: {
           type: 'string',
           description:
-            'Wallpaper preset ("alpine-mist", "abyss-sea", "amber-dusk", "forest-veil", "glacier-silk", "paper-morning", "solid-dark", "solid-light", or "random" to switch).',
+            'Wallpaper preset ("alpine-mist", "abyss-sea", "amber-dusk", "forest-veil", "glacier-silk", "paper-morning", "solid-dark", "solid-light", or "random").',
         },
         language: {
           type: 'string',
           enum: ['zh-Hans', 'en'],
-          description: 'Hi0 desktop UI language.',
+          description: 'UI language.',
         },
         orbPreset: {
           type: 'string',
           enum: ['ink', 'cloud', 'auto', 'nebula', 'slate', 'cobalt', 'jade', 'amber'],
-          description: 'Spirit Orb material preset.',
+          description: 'Spirit Orb preset.',
         },
         orbEyeStyle: {
           type: 'string',
@@ -575,7 +533,7 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         openSettings: {
           type: 'string',
           enum: ['general', 'appearance', 'agent', 'connectors', 'mcp', 'resources', 'close'],
-          description: 'Open or close a Hi0 Settings tab only when user explicitly asks to view settings.',
+          description: 'Open or close a Settings tab when requested.',
         },
       },
     },
@@ -1264,6 +1222,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
                     },
                     inputAudioTranscription: {},
                     outputAudioTranscription: {},
+                    proactivity: {
+                      proactiveAudio: true,
+                    },
                     systemInstruction: {
                       parts: [{ text: sysInstruction }],
                     },

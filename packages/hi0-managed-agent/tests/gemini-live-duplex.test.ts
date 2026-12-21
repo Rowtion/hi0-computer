@@ -425,10 +425,9 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       `Expected concise system_instruction (<950 chars), got ${sysInst.length} chars`,
     );
     assert.ok(
-      sysInst.includes('full-duplex') &&
-        sysInst.includes('yield immediately') &&
-        sysInst.includes('uiChanged === false'),
-      'system_instruction must preserve full-duplex yielding and uiChanged honesty concisely',
+      sysInst.includes('yield immediately') &&
+        sysInst.includes('ground claims in tool results'),
+      'system_instruction must preserve concise yielding and grounded tool honesty',
     );
     assert.ok(sysInst.includes('worker_running: false'));
     assert.ok(sysInst.includes('open_windows_count: 1'));
@@ -455,8 +454,8 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'dispatch_or_steer_worker'));
     assert.ok(wireTools.some((t) => t.type === 'function' && t.name === 'stop_active_worker'));
     assert.ok(
-      sysInst.includes('全程自然说中文'),
-      'system_instruction must explicitly include bilingual Chinese fidelity rule',
+      sysInst.includes('spoken language'),
+      'system_instruction must match the user spoken language concisely without rule bloat',
     );
     const dispatchToolSpec = wireTools.find((t) => t.name === 'dispatch_or_steer_worker')!;
     assert.ok(
@@ -1592,11 +1591,15 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       parameters?: { properties?: Record<string, unknown> };
     }>;
     const toolNames = toolSpecs.map((t) => t.name);
-    assert.ok(toolNames.includes('configure_subtitles'));
-    const subtitleTool = toolSpecs.find((t) => t.name === 'configure_subtitles');
+    assert.equal(
+      toolNames.includes('configure_subtitles'),
+      false,
+      'subtitle controls should be consolidated into configure_system without duplicate tool bloat',
+    );
+    const systemTool = toolSpecs.find((t) => t.name === 'configure_system');
     assert.ok(
-      subtitleTool?.parameters?.properties && 'scale' in subtitleTool.parameters.properties,
-      'configure_subtitles schema must expose relative scale property',
+      systemTool?.parameters?.properties && 'subtitleScale' in systemTool.parameters.properties,
+      'configure_system schema must expose relative subtitleScale property',
     );
     assert.ok(toolNames.includes('synthesize_intelligent_ui'));
     assert.equal(
@@ -1835,10 +1838,9 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       orbPreset: 'nebula',
     });
 
-    // Concise system instruction: under 880 chars, zero RULE: bloat, explicit no-slow-network-excuse & system control
-    assert.ok(LIVE_VOICE_SYSTEM_INSTRUCTION.length < 880);
-    assert.doesNotMatch(LIVE_VOICE_SYSTEM_INSTRUCTION, /RULE:/i);
-    assert.match(LIVE_VOICE_SYSTEM_INSTRUCTION, /configure_system/);
+    // Concise system instruction: under 500 chars, zero RULE: bloat, no awkward "system settings" self-advertisement
+    assert.ok(LIVE_VOICE_SYSTEM_INSTRUCTION.length < 500);
+    assert.doesNotMatch(LIVE_VOICE_SYSTEM_INSTRUCTION, /RULE:|System Settings|configure_system/i);
 
     const createPayloads: Array<Record<string, unknown>> = [];
     const inputPayloads: Array<Record<string, unknown>> = [];

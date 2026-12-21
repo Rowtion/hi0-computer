@@ -24,37 +24,29 @@ export interface ChimeToneStep {
 }
 
 export const LIVE_VOICE_CHIME_PRESETS: Readonly<Record<LiveVoiceChimeKind, readonly ChimeToneStep[]>> = {
-  // Warm blooming open-fifth / sus2 glass swell (D4 + A4 -> E5): refined, tactile, never shrill (~250ms)
+  // Ultra-brief tactile felt-glass micro-tap (A4 -> E5, finishes in ~60ms at whisper gain <= 0.030)
+  // so macOS CoreAudio VoiceProcessingIO AEC NEVER enters sustained ducking over the user's opening words!
   start: [
     {
-      frequencyHz: 293.66, // D4 warm body
-      glideFromRatio: 0.978,
-      overtoneHz: 587.33, // D5 soft octave
-      delaySec: 0,
-      attackSec: 0.018,
-      durationSec: 0.195,
-      peakGain: 0.088,
-    },
-    {
-      frequencyHz: 440.0, // A4 fifth bloom
+      frequencyHz: 440.0, // A4 soft tap
       glideFromRatio: 0.985,
-      overtoneHz: 880.0, // A5 gentle shimmer
-      delaySec: 0.028,
-      attackSec: 0.016,
-      durationSec: 0.205,
-      peakGain: 0.095,
+      overtoneHz: 880.0,
+      delaySec: 0,
+      attackSec: 0.008,
+      durationSec: 0.036,
+      peakGain: 0.026,
     },
     {
-      frequencyHz: 659.25, // E5 airy glass fifth-above-fifth sparkle
-      glideFromRatio: 0.988,
-      overtoneHz: 1318.5, // E6 delicate air
-      delaySec: 0.064,
-      attackSec: 0.015,
-      durationSec: 0.185,
-      peakGain: 0.072,
+      frequencyHz: 659.25, // E5 crisp glass lift
+      glideFromRatio: 0.99,
+      overtoneHz: 1318.5,
+      delaySec: 0.02,
+      attackSec: 0.008,
+      durationSec: 0.04,
+      peakGain: 0.03,
     },
   ],
-  // Velvet settling cadence (E5 -> A4) with soft muted decay (~175ms)
+  // Velvet settling cadence (E5 -> A4) with soft muted decay (~175ms; mic is closing so AEC is inactive)
   stop: [
     {
       frequencyHz: 659.25,

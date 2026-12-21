@@ -1349,7 +1349,7 @@ export function createManagedLiveWebSocketController(
             mode: synthMode,
             outputId,
             status: 'generating_in_background',
-            note: 'Still generating on screen (loading skeleton only). Briefly say you are building it now and do NOT claim it is ready yet; wait for the completion system event.',
+            note: 'Still generating on screen (loading skeleton only). Briefly say you are building it now and do NOT claim it is ready yet; wait for the completion system event, and stay silent if the user sings or talks to themselves while waiting.',
             ...(cleanTitle ? { title: cleanTitle } : {}),
           };
         },
@@ -2127,6 +2127,14 @@ export function createManagedLiveWebSocketController(
             );
           }
         }
+      } else if (msgType === 'ui.cancel') {
+        clearOutputStreamTimer();
+        if (activeUiSynthesisAbort) {
+          activeUiSynthesisAbort.abort();
+          activeUiSynthesisAbort = null;
+        }
+        streamedOutputState = null;
+        emitLiveActivity('idle');
       } else if (msgType === 'client.audio_diag') {
         const stage = typeof parsed.stage === 'string' ? parsed.stage.slice(0, 32) : 'unknown';
         const ctxState = typeof parsed.ctxState === 'string' ? parsed.ctxState.slice(0, 24) : 'none';

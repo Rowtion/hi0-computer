@@ -12,11 +12,13 @@ import {
 } from './live-subtitle-style';
 import { playLiveVoiceChime } from './live-voice-chime';
 import {
+  abortUnfinishedSpatialDeliverable,
   dismissSpatialDeliverable,
   getSpatialDeliverable,
   setLiveCanvasActivity,
   subscribeSpatialAppEvents,
   subscribeSpatialDeliverable,
+  subscribeSpatialDeliverableCancel,
   updateSpatialDeliverableSources,
   upsertSpatialDeliverableFromLiveOutput,
 } from './spatial-deliverable-store';
@@ -988,6 +990,7 @@ export function useLiveDuplexVoice(
 
   const stop = useCallback(() => {
     releaseAllResources({ playStopChime: true });
+    abortUnfinishedSpatialDeliverable();
     setLiveCanvasActivity({ phase: 'idle' });
     if (!mountedRef.current) return;
     setStatus('idle');
@@ -1482,6 +1485,7 @@ export function useLiveDuplexVoice(
                 ? msg.error
                 : 'Live Duplex Voice encountered an error.';
             releaseAllResources();
+            abortUnfinishedSpatialDeliverable();
             setLiveCanvasActivity({ phase: 'idle' });
             setStatus('error');
             setVoiceLevel(0);
@@ -1494,6 +1498,7 @@ export function useLiveDuplexVoice(
           }
           case 'live.closed': {
             releaseAllResources();
+            abortUnfinishedSpatialDeliverable();
             setLiveCanvasActivity({ phase: 'idle' });
             setStatus('idle');
             setVoiceLevel(0);
@@ -1510,6 +1515,8 @@ export function useLiveDuplexVoice(
       ws.onclose = (ev: CloseEvent) => {
         if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
         releaseAllResources();
+        abortUnfinishedSpatialDeliverable();
+        setLiveCanvasActivity({ phase: 'idle' });
         setVoiceLevel(0);
         setStatus((prev) => {
           if (prev === 'error') return 'error';
@@ -1563,9 +1570,10 @@ export function useLiveDuplexVoice(
       try {
         // Always create a fresh AudioContext STRICTLY AFTER getUserMedia() so macOS WKWebView
         // CoreAudio VoiceProcessingIO duplex mode never mutes ctx.destination speaker playback.
+        // Kick off resume() without blocking mic capture wiring so opening syllables enter frame 0!
         ctx = new AudioCtxCtor();
         if (ctx.state !== 'running') {
-          await ctx.resume().catch(() => undefined);
+          void ctx.resume().catch(() => undefined);
         }
       } catch (err) {
         releaseAllResources({ closeAudioContext: true });
@@ -1843,9 +1851,19 @@ export function useLiveDuplexVoice(
         // Ignore send race
       }
     });
+    const unsubCancel = subscribeSpatialDeliverableCancel((outputId) => {
+      const sock = wsRef.current;
+      if (!sock || sock.readyState !== WebSocket.OPEN) return;
+      try {
+        sock.send(JSON.stringify({ type: 'ui.cancel', outputId }));
+      } catch {
+        // Ignore send race
+      }
+    });
     return () => {
       unsubDeliverable();
       unsubAppEvents();
+      unsubCancel();
     };
   }, []);
 

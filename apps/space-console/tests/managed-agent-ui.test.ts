@@ -2217,21 +2217,24 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
   );
   const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock.js');
 
-  // 1. Acoustic envelope invariants: warm felt-glass rising start swell, falling stop cadence, short non-AEC-clipping duration & gentle gain
-  assert.equal(LIVE_VOICE_CHIME_PRESETS.start.length, 3);
+  // 1. Acoustic envelope invariants: ultra-brief tactile micro-tap on start (<= 65ms, <= 0.036 gain
+  // so macOS CoreAudio VoiceProcessingIO AEC never suppresses opening speech), gentle resolving stop cadence
+  assert.equal(LIVE_VOICE_CHIME_PRESETS.start.length, 2);
   assert.ok(
-    LIVE_VOICE_CHIME_PRESETS.start[2]!.frequencyHz > LIVE_VOICE_CHIME_PRESETS.start[0]!.frequencyHz,
+    LIVE_VOICE_CHIME_PRESETS.start[1]!.frequencyHz > LIVE_VOICE_CHIME_PRESETS.start[0]!.frequencyHz,
     'start chime must ascend in pitch',
   );
   assert.ok(
     LIVE_VOICE_CHIME_PRESETS.stop[1]!.frequencyHz < LIVE_VOICE_CHIME_PRESETS.stop[0]!.frequencyHz,
     'stop chime must descend in pitch',
   );
-  for (const kind of ['start', 'stop'] as const) {
-    for (const step of LIVE_VOICE_CHIME_PRESETS[kind]) {
-      assert.ok(step.peakGain > 0 && step.peakGain <= 0.12, 'gentle gain prevents CoreAudio AEC suppression');
-      assert.ok(step.delaySec + step.durationSec <= 0.27, 'short chime finishes cleanly before opening speech');
-    }
+  for (const step of LIVE_VOICE_CHIME_PRESETS.start) {
+    assert.ok(step.peakGain > 0 && step.peakGain <= 0.04, 'whisper-light start tap avoids CoreAudio AEC suppression');
+    assert.ok(step.delaySec + step.durationSec <= 0.07, 'ultra-brief start tap finishes before opening speech');
+  }
+  for (const step of LIVE_VOICE_CHIME_PRESETS.stop) {
+    assert.ok(step.peakGain > 0 && step.peakGain <= 0.12, 'gentle gain prevents audio harshness');
+    assert.ok(step.delaySec + step.durationSec <= 0.27, 'short stop chime finishes cleanly');
   }
 
   // 2. Mock AudioContext scheduling test (twin detuned sines + soft shimmer per step, graceful null/closed fallback)
@@ -2279,8 +2282,8 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
     },
   };
   assert.equal(playLiveVoiceChime('start', { audioCtx: mockCtx }), true);
-  assert.equal(startedFreqs.length, 9, '3 warm chord steps x (2 detuned sines + 1 soft shimmer)');
-  assert.ok(startedFreqs[0]! < startedFreqs[6]!, 'ascending felt-glass harmonic swell');
+  assert.equal(startedFreqs.length, 6, '2 crisp micro-tap steps x (2 detuned sines + 1 soft shimmer)');
+  assert.ok(startedFreqs[0]! < startedFreqs[3]!, 'ascending tactile micro-tap');
 
   // 3. Full-viewport WebGL LiveVoiceAmbientOverlay renders zero DOM when inactive, and mounts WebGL canvas when active
   const inactiveHtml = renderToStaticMarkup(
@@ -2365,4 +2368,36 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
     /playLiveVoiceChime/,
     'SpiritOrbDock must not play chimes prior to getUserMedia inside click handlers',
   );
+
+  // 6. Unfinished synthesizing deliverables must clear cleanly on voice stop/cancel while completed apps remain intact
+  const {
+    abortUnfinishedSpatialDeliverable,
+    getSpatialDeliverable,
+    getStashedDeliverableSnapshot,
+    resetSpatialDeliverableForTest,
+    upsertSpatialDeliverableFromLiveOutput,
+  } = await import('../src/managed-agent/spatial-deliverable-store.js');
+  resetSpatialDeliverableForTest();
+  upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_chess_wip',
+    kind: 'html',
+    title: '中国象棋',
+    status: 'synthesizing',
+    final: false,
+  });
+  assert.equal(getSpatialDeliverable()?.synthesizing, true);
+  assert.equal(abortUnfinishedSpatialDeliverable(), true);
+  assert.equal(getSpatialDeliverable(), null, 'unfinished skeleton must vanish when voice/synthesis cancels');
+  assert.equal(getStashedDeliverableSnapshot().item, null, 'unfinished skeleton must not be stashed as garbage');
+
+  upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_chess_done',
+    kind: 'html',
+    title: '中国象棋',
+    html: '<!doctype html><html><body>ready</body></html>',
+    final: true,
+  });
+  assert.equal(abortUnfinishedSpatialDeliverable(), false, 'completed playable app must remain untouched on voice stop');
+  assert.equal(getSpatialDeliverable()?.outputId, 'iui_chess_done');
+  resetSpatialDeliverableForTest();
 });

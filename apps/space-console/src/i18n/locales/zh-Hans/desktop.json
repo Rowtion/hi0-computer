@@ -317,6 +317,8 @@
   "managed.orb.voiceToggleOffAria": "关闭实时语音",
   "managed.subtitles.regionAria": "实时语音字幕",
   "managed.deliverable.synthesizing": "正在生成交互界面…",
+  "managed.deliverable.synthesizingHint": "正在后台构建中（{{seconds}}s）· 随时可切去做别的事，或点击右上角取消",
+  "managed.deliverable.cancelSynthesis": "取消生成",
   "managed.deliverable.focusCard": "聚焦展开交互卡片",
   "managed.deliverable.backToCanvas": "返回平铺画布",
   "managed.deliverable.cardBadge": "交互产出",

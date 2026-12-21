@@ -317,6 +317,8 @@
   "managed.orb.voiceToggleOffAria": "Turn off Live Voice",
   "managed.subtitles.regionAria": "Live voice subtitles",
   "managed.deliverable.synthesizing": "Synthesizing interactive UI…",
+  "managed.deliverable.synthesizingHint": "Building in background ({{seconds}}s) · feel free to multitask, or click × to cancel",
+  "managed.deliverable.cancelSynthesis": "Cancel generation",
   "managed.deliverable.focusCard": "Focus interactive card",
   "managed.deliverable.backToCanvas": "Back to Canvas",
   "managed.deliverable.cardBadge": "Interactive UI",

@@ -28,8 +28,10 @@ import {
   useIntelligentUiActions,
 } from '../managed-agent/IntelligentUiRenderer';
 import {
+  abortUnfinishedSpatialDeliverable,
   markSpatialDeliverableSaved,
   publishSpatialAppEvent,
+  requestCancelSpatialDeliverable,
   type SpatialDeliverableItem,
 } from '../managed-agent/spatial-deliverable-store';
 import {
@@ -352,16 +354,45 @@ export function SpatialDeliverableCard({
     [deliverable.savedOutputPath, persistDeliverableToOutputs, saving, t],
   );
 
+  const isSynthesizingUnfinished = Boolean(deliverable.synthesizing && !hasReadyContent);
+  const [synthElapsedSec, setSynthElapsedSec] = useState<number>(0);
+
+  useEffect(() => {
+    if (!isSynthesizingUnfinished) {
+      setSynthElapsedSec(0);
+      return;
+    }
+    const startedAt = deliverable.updatedAt || Date.now();
+    const updateElapsed = () => {
+      setSynthElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    };
+    updateElapsed();
+    const timer = window.setInterval(updateElapsed, 1000);
+    return () => window.clearInterval(timer);
+  }, [deliverable.outputId, deliverable.updatedAt, isSynthesizingUnfinished]);
+
   const handleStashToOutputs = useCallback(
     (ev: React.MouseEvent) => {
       ev.stopPropagation();
+      if (isSynthesizingUnfinished) {
+        requestCancelSpatialDeliverable(deliverable.outputId);
+        abortUnfinishedSpatialDeliverable(deliverable.outputId);
+        return;
+      }
       // Zero-loss safeguard: if user stashes before auto-save completed, persist cleanly in background
       if (!deliverable.savedOutputPath && hasExportableContent) {
         void persistDeliverableToOutputs().catch(() => undefined);
       }
       onDismiss();
     },
-    [deliverable.savedOutputPath, hasExportableContent, onDismiss, persistDeliverableToOutputs],
+    [
+      deliverable.outputId,
+      deliverable.savedOutputPath,
+      hasExportableContent,
+      isSynthesizingUnfinished,
+      onDismiss,
+      persistDeliverableToOutputs,
+    ],
   );
 
   const handlePinToDesktop = useCallback(
@@ -458,9 +489,9 @@ export function SpatialDeliverableCard({
       {deliverable.synthesizing || deliverable.streaming ? (
         <span className="hi0-spatial-deliverable__live-pill" data-streaming="true">
           <span className="hi0-spatial-deliverable__live-dot" aria-hidden="true" />
-          <span>
-            {deliverable.synthesizing && !hasReadyContent
-              ? t('managed.deliverable.synthesizing')
+          <span className="tabular-nums">
+            {isSynthesizingUnfinished
+              ? `${t('managed.deliverable.synthesizing')}${synthElapsedSec > 0 ? ` ${synthElapsedSec}s` : ''}`
               : t('managed.iui.streaming')}
           </span>
         </span>
@@ -570,8 +601,16 @@ export function SpatialDeliverableCard({
       <button
         type="button"
         className="hi0-browser-niri-col__close"
-        aria-label={t('managed.deliverable.stashToOutputs')}
-        title={t('managed.deliverable.stashToOutputs')}
+        aria-label={
+          isSynthesizingUnfinished
+            ? t('managed.deliverable.cancelSynthesis')
+            : t('managed.deliverable.stashToOutputs')
+        }
+        title={
+          isSynthesizingUnfinished
+            ? t('managed.deliverable.cancelSynthesis')
+            : t('managed.deliverable.stashToOutputs')
+        }
         onPointerDown={(ev) => ev.stopPropagation()}
         onClick={handleStashToOutputs}
       >
@@ -687,6 +726,14 @@ export function SpatialDeliverableCard({
               />
             ) : (
               <div className="hi0-spatial-deliverable__skeleton" aria-busy="true">
+                <div className="hi0-spatial-deliverable__skeleton-status">
+                  <span className="hi0-spatial-deliverable__live-dot" aria-hidden="true" />
+                  <span className="tabular-nums">
+                    {t('managed.deliverable.synthesizingHint', {
+                      seconds: synthElapsedSec,
+                    })}
+                  </span>
+                </div>
                 <div className="hi0-spatial-deliverable__skeleton-grid">
                   <div className="hi0-spatial-deliverable__skeleton-card" />
                   <div className="hi0-spatial-deliverable__skeleton-card" />

@@ -95,6 +95,24 @@ export interface SpatialAppEvent {
 }
 
 const appEventListeners = new Set<(ev: SpatialAppEvent) => void>();
+const cancelListeners = new Set<(outputId: string) => void>();
+
+export function requestCancelSpatialDeliverable(outputId: string): void {
+  const cleanId = outputId.trim();
+  if (!cleanId) return;
+  for (const listener of cancelListeners) {
+    listener(cleanId);
+  }
+}
+
+export function subscribeSpatialDeliverableCancel(
+  listener: (outputId: string) => void,
+): () => void {
+  cancelListeners.add(listener);
+  return () => {
+    cancelListeners.delete(listener);
+  };
+}
 
 export function publishSpatialAppEvent(event: Omit<SpatialAppEvent, 'timestamp'>): void {
   const cleanSummary = event.summary.replace(/\s+/g, ' ').trim().slice(0, 220);
@@ -440,6 +458,45 @@ export function markSpatialDeliverableSaved(outputId: string, savedOutputPath: s
     savedOutputPath,
   };
   emitChange();
+}
+
+function isUnfinishedSynthesizingDeliverable(item: SpatialDeliverableItem | null): boolean {
+  if (!item) return false;
+  return Boolean(
+    item.synthesizing && !item.final && !item.document && !item.html && !item.previewUrl,
+  );
+}
+
+/**
+ * Cleanly removes an unfinished synthesizing skeleton (e.g. when Live Voice is turned off or the user
+ * cancels generation mid-build) so a half-baked loading card never stays stuck on screen,
+ * while preserving any completed/playable deliverable untouched.
+ */
+export function abortUnfinishedSpatialDeliverable(outputId?: string): boolean {
+  let changed = false;
+  if (
+    activeDeliverable &&
+    (!outputId || activeDeliverable.outputId === outputId) &&
+    isUnfinishedSynthesizingDeliverable(activeDeliverable)
+  ) {
+    dismissedOutputIds.add(activeDeliverable.outputId);
+    activeDeliverable = null;
+    changed = true;
+    emitChange();
+  }
+  if (
+    lastStashedDeliverable &&
+    (!outputId || lastStashedDeliverable.outputId === outputId) &&
+    isUnfinishedSynthesizingDeliverable(lastStashedDeliverable)
+  ) {
+    dismissedOutputIds.add(lastStashedDeliverable.outputId);
+    updateStashedSnapshot(null, false);
+    changed = true;
+  }
+  if (changed && liveCanvasActivity.phase === 'synthesizing') {
+    setLiveCanvasActivity({ phase: 'idle' });
+  }
+  return changed;
 }
 
 export function dismissSpatialDeliverable(outputId?: string): void {
