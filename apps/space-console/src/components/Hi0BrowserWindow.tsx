@@ -17,7 +17,6 @@ import {
   RefreshCw,
   RotateCw,
   Search,
-  Square,
   Terminal,
   X,
 } from 'lucide-react';
@@ -580,8 +579,6 @@ export function Hi0BrowserWindow({
   const inputRef = useRef<HTMLInputElement>(null);
   const newTabInputRef = useRef<HTMLInputElement>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
-  const tabstripRef = useRef<HTMLDivElement>(null);
-  const tabButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const stageTrackRef = useRef<HTMLDivElement>(null);
   const prevTabCountRef = useRef<number>(tabs.length);
   const lastRevealedDeliverableIdRef = useRef<string | null>(
@@ -611,7 +608,7 @@ export function Hi0BrowserWindow({
         height: Math.max(220, vh),
       };
     }
-    const chromeH = 76;
+    const chromeH = 44;
     if (maximized) {
       const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1440;
       const vh = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 900;
@@ -745,14 +742,6 @@ export function Hi0BrowserWindow({
     }, 6000);
     return () => window.clearTimeout(timer);
   }, [lastDownload?.id]);
-
-  // Keep active tab scrolled cleanly into view inside horizontal strip
-  useEffect(() => {
-    const strip = tabstripRef.current;
-    if (!strip || !activeTab) return;
-    const activeEl = strip.querySelector<HTMLElement>('[data-active="true"]');
-    activeEl?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
-  }, [activeTab?.id, tabs.length]);
 
   // Measure stage track size so Spatial Overview Canvas `Fit All` camera adapts seamlessly to window resizes
   useLayoutEffect(() => {
@@ -1279,35 +1268,6 @@ export function Hi0BrowserWindow({
     onNavigate(activeTab.id, trimmed);
   };
 
-  const handleTabKeyDown = (ev: React.KeyboardEvent<HTMLButtonElement>, idx: number, tabId: string) => {
-    if (tabs.length === 0) return;
-    let targetIdx: number | null = null;
-    if (ev.key === 'ArrowRight') {
-      targetIdx = (idx + 1) % tabs.length;
-    } else if (ev.key === 'ArrowLeft') {
-      targetIdx = (idx - 1 + tabs.length) % tabs.length;
-    } else if (ev.key === 'Home') {
-      targetIdx = 0;
-    } else if (ev.key === 'End') {
-      targetIdx = tabs.length - 1;
-    } else if (ev.key === 'Delete' || ev.key === 'Backspace') {
-      ev.preventDefault();
-      onCloseTab(tabId);
-      return;
-    }
-    if (targetIdx !== null) {
-      ev.preventDefault();
-      ev.stopPropagation();
-      const targetTab = tabs[targetIdx];
-      if (targetTab) {
-        onSelectTab(targetTab.id);
-        requestAnimationFrame(() => {
-          tabButtonRefs.current.get(targetTab.id)?.focus();
-        });
-      }
-    }
-  };
-
   const boxStyle: React.CSSProperties = isFullscreenOverview
     ? {
         left: 0,
@@ -1371,348 +1331,274 @@ export function Hi0BrowserWindow({
         onFocus();
       }}
     >
-      {/* Row 1: Unified seamless horizontal tab strip + window controls (hidden in 100vw×100vh edge-to-edge Spatial Canvas) */}
+      {/* Unified single-row window bar in Single Focus mode (zero redundant horizontal tab strip — all multi-page switching happens directly in Tiled Overview) */}
       {!isFullscreenOverview ? (
-      <div
-        className="hi0-browser-tabbar"
-        onPointerDown={startDrag}
-        onDoubleClick={(ev) => {
-          if ((ev.target as HTMLElement).closest('button, input, form, [role="tab"]')) return;
-          onToggleMaximize();
-        }}
-      >
-        <span className="hi0-browser-brand" aria-hidden="true">
-          <AppIcon
-            app={{ id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true }}
-            size={16}
-          />
-        </span>
-
         <div
-          ref={tabstripRef}
-          className="hi0-browser-tabstrip"
-          role="tablist"
-          aria-label={t('browser.sidebarAria')}
-          onWheel={(ev) => {
-            if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
-              ev.currentTarget.scrollLeft += ev.deltaY;
-            }
+          className="hi0-browser-navbar"
+          onPointerDown={startDrag}
+          onDoubleClick={(ev) => {
+            if ((ev.target as HTMLElement).closest('button, input, form')) return;
+            onToggleMaximize();
           }}
         >
-          {tabs.map((tab, idx) => {
-            const isActive = tab.id === activeTab?.id;
-            const tabDisplay = splitDisplayUrl(tab.url);
-            const tabLabel =
-              tabDisplay.kind === 'new-tab'
-                ? t('browser.newTab')
-                : tab.title || tabDisplay.host || t('browser.newTab');
-            return (
-              <div
-                key={tab.id}
-                className="hi0-browser-tab"
-                data-active={String(isActive)}
-              >
-                <button
-                  ref={(node) => {
-                    if (node) tabButtonRefs.current.set(tab.id, node);
-                    else tabButtonRefs.current.delete(tab.id);
-                  }}
-                  type="button"
-                  role="tab"
-                  tabIndex={isActive ? 0 : -1}
-                  aria-selected={isActive}
-                  className="hi0-browser-tab-trigger"
-                  title={tabDisplay.editable ? `${tabLabel} — ${tabDisplay.editable}` : tabLabel}
-                  onPointerDown={(ev) => {
-                    ev.stopPropagation();
-                    if (ev.button === 1) {
-                      ev.preventDefault();
-                      onCloseTab(tab.id);
-                    }
-                  }}
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    if (!isActive) {
-                      onSelectTab(tab.id);
-                    } else {
-                      onFocus();
-                    }
-                  }}
-                  onKeyDown={(ev) => handleTabKeyDown(ev, idx, tab.id)}
-                >
-                  <TabFavicon url={tab.url} loading={Boolean(tab.loading)} size={13} />
-                  <span className="hi0-browser-tab-title">{tabLabel}</span>
-                </button>
-                <button
-                  type="button"
-                  className="hi0-browser-tab-close"
-                  aria-label={t('browser.closeTabAria', { title: tabLabel })}
-                  title={t('common.close')}
-                  onPointerDown={(ev) => ev.stopPropagation()}
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    onCloseTab(tab.id);
-                  }}
-                >
-                  <X size={11.5} strokeWidth={2} />
-                </button>
-              </div>
-            );
-          })}
-
-          {!showInstallGuide ? (
-            <button
-              type="button"
-              className="hi0-browser-newtab-btn"
-              title={t('browser.newTab')}
-              aria-label={t('browser.newTab')}
-              onPointerDown={(ev) => ev.stopPropagation()}
-              onClick={(ev) => {
-                ev.stopPropagation();
-                onNewTab();
-              }}
-            >
-              <Plus size={13.5} strokeWidth={2} aria-hidden="true" />
-            </button>
+          {showInstallGuide ? (
+            <div className="hi0-browser-nav-group">
+              <span className="hi0-browser-brand" aria-hidden="true">
+                <AppIcon
+                  app={{ id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true }}
+                  size={16}
+                />
+              </span>
+              <span className="hi0-browser-guide-bar-title">Chromium</span>
+            </div>
           ) : (
-            <span className="hi0-browser-guide-bar-title">Chromium</span>
-          )}
-        </div>
-
-        {/* Standard Hi0 window controls */}
-        <div className="hi0-win-controls">
-          <button
-            type="button"
-            className="hi0-win-ghost hi0-win-ghost--minimize"
-            aria-label={t('stage.window.minimize')}
-            title={t('stage.window.minimize')}
-            onPointerDown={(ev) => ev.stopPropagation()}
-            onClick={(ev) => {
-              ev.stopPropagation();
-              onMinimize();
-            }}
-          >
-            <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
-              <path d="M2.25 7h9.5" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            className="hi0-win-ghost hi0-win-ghost--maximize"
-            aria-label={maximized ? t('stage.window.restore') : t('stage.window.maximize')}
-            title={maximized ? t('stage.window.restore') : t('stage.window.maximize')}
-            onPointerDown={(ev) => ev.stopPropagation()}
-            onClick={(ev) => {
-              ev.stopPropagation();
-              onToggleMaximize();
-            }}
-          >
-            {maximized ? (
-              <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
-                <path
-                  d="M4.6 4.25V3.1c0-.72.58-1.3 1.3-1.3h4.55c.72 0 1.3.58 1.3 1.3v4.55c0 .72-.58 1.3-1.3 1.3H9.25"
-                  stroke="currentColor"
-                  strokeWidth="1.3"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-                <rect x="2" y="4.25" width="7.25" height="7.25" rx="1.45" stroke="currentColor" strokeWidth="1.3" />
-              </svg>
-            ) : (
-              <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
-                <rect x="2.25" y="2.25" width="9.5" height="9.5" rx="1.75" stroke="currentColor" strokeWidth="1.35" />
-              </svg>
-            )}
-          </button>
-          <button
-            type="button"
-            className="hi0-win-ghost hi0-win-ghost--close"
-            aria-label={t('common.close')}
-            title={t('common.close')}
-            onPointerDown={(ev) => ev.stopPropagation()}
-            onClick={(ev) => {
-              ev.stopPropagation();
-              onCloseAll();
-            }}
-          >
-            <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
-              <path d="M3.25 3.25l7.5 7.5M10.75 3.25l-7.5 7.5" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
-            </svg>
-          </button>
-        </div>
-      </div>
-      ) : null}
-
-      {/* Row 2: Unified navigation + centered pill omnibar (hidden in 100vw×100vh edge-to-edge Spatial Canvas) */}
-      {!showInstallGuide && !isFullscreenOverview ? (
-        <div className="hi0-browser-navbar">
-          <div className="hi0-browser-nav-group">
-            <button
-              type="button"
-              className="hi0-browser-nav-btn"
-              disabled={!activeTab?.canGoBack}
-              title={t('browser.back')}
-              aria-label={t('browser.back')}
-              onPointerDown={(ev) => ev.stopPropagation()}
-              onClick={(ev) => {
-                ev.stopPropagation();
-                if (activeTab) onHistory(activeTab.id, 'back');
-              }}
-            >
-              <ChevronLeft size={15} strokeWidth={1.85} />
-            </button>
-
-            <button
-              type="button"
-              className="hi0-browser-nav-btn"
-              disabled={!activeTab?.canGoForward}
-              title={t('browser.forward')}
-              aria-label={t('browser.forward')}
-              onPointerDown={(ev) => ev.stopPropagation()}
-              onClick={(ev) => {
-                ev.stopPropagation();
-                if (activeTab) onHistory(activeTab.id, 'forward');
-              }}
-            >
-              <ChevronRight size={15} strokeWidth={1.85} />
-            </button>
-
-            <button
-              type="button"
-              className="hi0-browser-nav-btn"
-              disabled={!activeTab}
-              title={isLoading ? t('browser.stopLoading') : t('common.refresh')}
-              aria-label={isLoading ? t('browser.stopLoading') : t('common.refresh')}
-              onPointerDown={(ev) => ev.stopPropagation()}
-              onClick={(ev) => {
-                ev.stopPropagation();
-                if (activeTab) onHistory(activeTab.id, isLoading ? 'stop' : 'reload');
-              }}
-            >
-              {isLoading ? (
-                <X size={13.5} strokeWidth={2} />
-              ) : (
-                <RotateCw size={13} strokeWidth={1.9} />
-              )}
-            </button>
-          </div>
-
-          <div className="hi0-browser-url-wrap">
-            {editingUrl ? (
-              <form
-                className="hi0-browser-url-form"
-                onSubmit={handleSubmitUrl}
-                onPointerDown={(ev) => ev.stopPropagation()}
-              >
-                <input
-                  ref={inputRef}
-                  type="text"
-                  className="hi0-browser-url-input"
-                  value={draftUrl}
-                  placeholder={t('browser.urlPlaceholder')}
-                  aria-label={t('browser.enterUrl')}
-                  onChange={(ev) => {
-                    setDraftUrl(ev.target.value);
-                    if (navigationError) onDismissNavigationError?.();
-                  }}
-                  onKeyDown={(ev) => {
-                    ev.stopPropagation();
-                    if (ev.key === 'Enter' && isImeConfirmKey(ev)) {
-                      ev.preventDefault();
-                      return;
-                    }
-                    if (ev.key === 'Escape') {
-                      ev.preventDefault();
-                      setEditingUrl(false);
-                    }
-                  }}
-                  onKeyUp={(ev) => ev.stopPropagation()}
-                  onBlur={() => setEditingUrl(false)}
-                />
-              </form>
-            ) : (
-              <button
-                type="button"
-                className="hi0-browser-omnibar"
-                data-placeholder={String(display.kind === 'new-tab')}
-                title={display.editable || t('browser.enterUrl')}
-                onPointerDown={(ev) => ev.stopPropagation()}
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  onDismissNavigationError?.();
-                  setEditingUrl(true);
-                }}
-              >
-                <span className="hi0-browser-omnibar__lead" aria-hidden="true">
-                  <OmnibarLeadIcon kind={display.kind} />
-                </span>
-                <span className="hi0-browser-url-host">
-                  {display.kind === 'new-tab' ? t('browser.urlPlaceholder') : display.host}
-                </span>
-                {display.path ? <span className="hi0-browser-url-path">{display.path}</span> : null}
-              </button>
-            )}
-          </div>
-
-          <div className="hi0-browser-layout-slot">
-            {totalCanvasCards >= 2 ? (
-              <div
-                className="hi0-browser-layout-bar"
-                role="group"
-                aria-label={t('browser.layout.aria')}
-                onPointerDown={(ev) => ev.stopPropagation()}
-              >
-                <span className="hi0-browser-layout-count" aria-hidden="true">
-                  {totalCanvasCards}
-                </span>
+            <div className="hi0-browser-nav-group">
+              {totalCanvasCards >= 2 ? (
                 <button
                   type="button"
-                  className="hi0-browser-layout-btn"
-                  data-active={String(effectiveLayout === 'overview')}
+                  className="hi0-browser-overview-return"
                   data-layout-mode="overview"
-                  aria-pressed={effectiveLayout === 'overview'}
                   title={t('browser.layout.overviewHint')}
                   aria-label={t('browser.layout.overview')}
+                  onPointerDown={(ev) => ev.stopPropagation()}
                   onClick={(ev) => {
                     ev.stopPropagation();
                     setManualCamera(null);
                     setPreferredLayout('overview');
                   }}
                 >
-                  <LayoutGrid size={12.5} strokeWidth={1.9} aria-hidden="true" />
-                  <span className="hi0-browser-layout-btn__label">
+                  <LayoutGrid size={13} strokeWidth={1.95} aria-hidden="true" />
+                  <span className="hi0-browser-overview-return__label">
                     {t('browser.layout.overview')}
                   </span>
-                </button>
-                <button
-                  type="button"
-                  className="hi0-browser-layout-btn"
-                  data-active={String(effectiveLayout === 'single')}
-                  data-layout-mode="single"
-                  aria-pressed={effectiveLayout === 'single'}
-                  title={t('browser.layout.singleHint')}
-                  aria-label={t('browser.layout.single')}
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    setPreferredLayout('single');
-                  }}
-                >
-                  <Square size={12} strokeWidth={1.9} aria-hidden="true" />
-                  <span className="hi0-browser-layout-btn__label">
-                    {t('browser.layout.single')}
+                  <span className="hi0-browser-overview-return__count" aria-hidden="true">
+                    {totalCanvasCards}
                   </span>
                 </button>
-              </div>
+              ) : null}
+
+              <button
+                type="button"
+                className="hi0-browser-nav-btn"
+                disabled={!activeTab?.canGoBack}
+                title={t('browser.back')}
+                aria-label={t('browser.back')}
+                onPointerDown={(ev) => ev.stopPropagation()}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  if (activeTab) onHistory(activeTab.id, 'back');
+                }}
+              >
+                <ChevronLeft size={15} strokeWidth={1.85} />
+              </button>
+
+              <button
+                type="button"
+                className="hi0-browser-nav-btn"
+                disabled={!activeTab?.canGoForward}
+                title={t('browser.forward')}
+                aria-label={t('browser.forward')}
+                onPointerDown={(ev) => ev.stopPropagation()}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  if (activeTab) onHistory(activeTab.id, 'forward');
+                }}
+              >
+                <ChevronRight size={15} strokeWidth={1.85} />
+              </button>
+
+              <button
+                type="button"
+                className="hi0-browser-nav-btn"
+                disabled={!activeTab}
+                title={isLoading ? t('browser.stopLoading') : t('common.refresh')}
+                aria-label={isLoading ? t('browser.stopLoading') : t('common.refresh')}
+                onPointerDown={(ev) => ev.stopPropagation()}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  if (activeTab) onHistory(activeTab.id, isLoading ? 'stop' : 'reload');
+                }}
+              >
+                {isLoading ? (
+                  <X size={13.5} strokeWidth={2} />
+                ) : (
+                  <RotateCw size={13} strokeWidth={1.9} />
+                )}
+              </button>
+            </div>
+          )}
+
+          {!showInstallGuide ? (
+            <div className="hi0-browser-url-wrap">
+              {editingUrl ? (
+                <form
+                  className="hi0-browser-url-form"
+                  onSubmit={handleSubmitUrl}
+                  onPointerDown={(ev) => ev.stopPropagation()}
+                >
+                  <input
+                    ref={inputRef}
+                    type="text"
+                    className="hi0-browser-url-input"
+                    value={draftUrl}
+                    placeholder={t('browser.urlPlaceholder')}
+                    aria-label={t('browser.enterUrl')}
+                    onChange={(ev) => {
+                      setDraftUrl(ev.target.value);
+                      if (navigationError) onDismissNavigationError?.();
+                    }}
+                    onKeyDown={(ev) => {
+                      ev.stopPropagation();
+                      if (ev.key === 'Enter' && isImeConfirmKey(ev)) {
+                        ev.preventDefault();
+                        return;
+                      }
+                      if (ev.key === 'Escape') {
+                        ev.preventDefault();
+                        setEditingUrl(false);
+                      }
+                    }}
+                    onKeyUp={(ev) => ev.stopPropagation()}
+                    onBlur={() => setEditingUrl(false)}
+                  />
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  className="hi0-browser-omnibar"
+                  data-placeholder={String(display.kind === 'new-tab')}
+                  title={display.editable || t('browser.enterUrl')}
+                  onPointerDown={(ev) => ev.stopPropagation()}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    onDismissNavigationError?.();
+                    setEditingUrl(true);
+                  }}
+                >
+                  <span className="hi0-browser-omnibar__lead" aria-hidden="true">
+                    {display.kind === 'new-tab' ? (
+                      <OmnibarLeadIcon kind={display.kind} />
+                    ) : (
+                      <TabFavicon url={activeTab?.url ?? ''} loading={isLoading} size={13} />
+                    )}
+                  </span>
+                  <span className="hi0-browser-url-host">
+                    {display.kind === 'new-tab' ? t('browser.urlPlaceholder') : display.host}
+                  </span>
+                  {display.path ? <span className="hi0-browser-url-path">{display.path}</span> : null}
+                </button>
+              )}
+            </div>
+          ) : (
+            <div />
+          )}
+
+          <div className="hi0-browser-window-actions">
+            {!showInstallGuide ? (
+              <button
+                type="button"
+                className="hi0-browser-newtab-btn"
+                title={t('browser.newTab')}
+                aria-label={t('browser.newTab')}
+                onPointerDown={(ev) => ev.stopPropagation()}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onNewTab();
+                }}
+              >
+                <Plus size={14} strokeWidth={2} aria-hidden="true" />
+              </button>
             ) : null}
+
+            <div className="hi0-win-controls">
+              <button
+                type="button"
+                className="hi0-win-ghost hi0-win-ghost--minimize"
+                aria-label={t('stage.window.minimize')}
+                title={t('stage.window.minimize')}
+                onPointerDown={(ev) => ev.stopPropagation()}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onMinimize();
+                }}
+              >
+                <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
+                  <path d="M2.25 7h9.5" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                className="hi0-win-ghost hi0-win-ghost--maximize"
+                aria-label={maximized ? t('stage.window.restore') : t('stage.window.maximize')}
+                title={maximized ? t('stage.window.restore') : t('stage.window.maximize')}
+                onPointerDown={(ev) => ev.stopPropagation()}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onToggleMaximize();
+                }}
+              >
+                {maximized ? (
+                  <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
+                    <path
+                      d="M4.6 4.25V3.1c0-.72.58-1.3 1.3-1.3h4.55c.72 0 1.3.58 1.3 1.3v4.55c0 .72-.58 1.3-1.3 1.3H9.25"
+                      stroke="currentColor"
+                      strokeWidth="1.3"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                    <rect x="2" y="4.25" width="7.25" height="7.25" rx="1.45" stroke="currentColor" strokeWidth="1.3" />
+                  </svg>
+                ) : (
+                  <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
+                    <rect x="2.25" y="2.25" width="9.5" height="9.5" rx="1.75" stroke="currentColor" strokeWidth="1.35" />
+                  </svg>
+                )}
+              </button>
+              <button
+                type="button"
+                className="hi0-win-ghost hi0-win-ghost--close"
+                aria-label={
+                  activeTab && totalCanvasCards >= 2
+                    ? t('browser.closeTabAria', {
+                        title: activeTab.title || display.host || t('browser.newTab'),
+                      })
+                    : t('common.close')
+                }
+                title={
+                  activeTab && totalCanvasCards >= 2
+                    ? t('browser.closeTabAria', {
+                        title: activeTab.title || display.host || t('browser.newTab'),
+                      })
+                    : t('common.close')
+                }
+                onPointerDown={(ev) => ev.stopPropagation()}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  if (activeTab && totalCanvasCards >= 2) {
+                    onCloseTab(activeTab.id);
+                    setManualCamera(null);
+                    setPreferredLayout('overview');
+                    return;
+                  }
+                  onCloseAll();
+                }}
+              >
+                <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
+                  <path d="M3.25 3.25l7.5 7.5M10.75 3.25l-7.5 7.5" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+                </svg>
+              </button>
+            </div>
           </div>
 
-          <div
-            className="hi0-browser-progress"
-            data-loading={String(isLoading)}
-            aria-hidden="true"
-          >
-            <div className="hi0-browser-progress__bar" />
-          </div>
+          {!showInstallGuide ? (
+            <div
+              className="hi0-browser-progress"
+              data-loading={String(isLoading)}
+              aria-hidden="true"
+            >
+              <div className="hi0-browser-progress__bar" />
+            </div>
+          ) : null}
         </div>
       ) : null}
 

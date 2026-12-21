@@ -229,7 +229,7 @@ export function getLocalizedWallpaperName(
 }
 
 export function defaultOfflinePreset(theme: 'light' | 'dark'): WallpaperPreset {
-  return findWallpaperPreset(theme === 'light' ? 'paper-morning' : 'abyss-sea');
+  return findWallpaperPreset(theme === 'light' ? 'paper-morning' : 'alpine-mist');
 }
 
 export function parsePhoto(v: unknown): WallpaperPhoto | null {

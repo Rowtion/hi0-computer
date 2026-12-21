@@ -77,8 +77,13 @@ export interface DesktopEdgeSidebarProps {
   /** Live active browser canvas recovery state (prevents minimized/collapsed pages from vanishing). */
   activeBrowserTabCount?: number;
   browserCanvasMinimized?: boolean;
+  browserOverviewActive?: boolean;
   activeBrowserTitles?: readonly string[];
   onResumeBrowserCanvas?: () => void;
+  /** Open Wayland desktop application windows underneath Fullscreen Web Overview for 1-click bidirectional switching. */
+  activeWaylandWindowCount?: number;
+  activeWaylandTitles?: readonly string[];
+  onSwitchToWaylandDesktop?: () => void;
   /** Recently stashed deliverable info + monotonic pulse sequence for left-edge stash feedback. */
   stashedDeliverableTitle?: string | null;
   stashPulseSeq?: number;
@@ -381,8 +386,12 @@ export function DesktopEdgeSidebar({
   onOpenSystemSettings,
   activeBrowserTabCount = 0,
   browserCanvasMinimized = false,
+  browserOverviewActive = false,
   activeBrowserTitles = [],
   onResumeBrowserCanvas,
+  activeWaylandWindowCount = 0,
+  activeWaylandTitles = [],
+  onSwitchToWaylandDesktop,
   stashedDeliverableTitle = null,
   stashPulseSeq = 0,
   onRestoreStashedDeliverable,
@@ -635,14 +644,22 @@ export function DesktopEdgeSidebar({
   const badgeCount = unseenOutputsCount + (hasUpdateAvailable ? 1 : 0);
   const showMinimizedCanvasPill =
     !open && browserCanvasMinimized && activeBrowserTabCount > 0 && Boolean(onResumeBrowserCanvas);
+  const showWaylandSwitchPill =
+    !open &&
+    !showMinimizedCanvasPill &&
+    browserOverviewActive &&
+    activeWaylandWindowCount > 0 &&
+    Boolean(onSwitchToWaylandDesktop);
   const showStashedDeliverablePill =
     !open &&
     !showMinimizedCanvasPill &&
+    !showWaylandSwitchPill &&
     activeBrowserTabCount === 0 &&
     Boolean(stashedDeliverableTitle) &&
     Boolean(onRestoreStashedDeliverable);
   const showSidebarActiveCanvasCard =
     (activeBrowserTabCount > 0 && Boolean(onResumeBrowserCanvas)) ||
+    (activeWaylandWindowCount > 0 && Boolean(onSwitchToWaylandDesktop)) ||
     (Boolean(stashedDeliverableTitle) && Boolean(onRestoreStashedDeliverable));
 
   const renderOutputCardItem = (item: LiveWorkspaceOutput, compact = false) => {
@@ -1054,6 +1071,26 @@ export function DesktopEdgeSidebar({
                 {t('managed.sidebar.activeCanvasPages', { count: activeBrowserTabCount })}
               </span>
             </button>
+          ) : showWaylandSwitchPill ? (
+            <button
+              type="button"
+              className="hi0-edge-canvas-pill"
+              data-action="switch-to-wayland-desktop"
+              aria-label={t('managed.sidebar.activeDesktopAppsTitle')}
+              title={
+                activeWaylandTitles.length > 0
+                  ? activeWaylandTitles.join(' · ')
+                  : t('managed.sidebar.activeDesktopAppsTitle')
+              }
+              onClick={() => onSwitchToWaylandDesktop?.()}
+            >
+              <AppWindow size={13} strokeWidth={1.9} aria-hidden="true" />
+              <span className="hi0-edge-canvas-pill__text tabular-nums">
+                {activeWaylandWindowCount === 1 && activeWaylandTitles[0]
+                  ? t('managed.sidebar.switchToDesktopApp', { title: activeWaylandTitles[0] })
+                  : t('managed.sidebar.switchToDesktopCount', { count: activeWaylandWindowCount })}
+              </span>
+            </button>
           ) : showStashedDeliverablePill ? (
             <button
               type="button"
@@ -1191,6 +1228,37 @@ export function DesktopEdgeSidebar({
                       </span>
                       <span className="hi0-dsidebar__active-canvas-cta">
                         {t('managed.sidebar.resumeCanvas')}
+                      </span>
+                    </button>
+                  ) : null}
+
+                  {activeWaylandWindowCount > 0 && onSwitchToWaylandDesktop ? (
+                    <button
+                      type="button"
+                      className="hi0-dsidebar__active-canvas-card"
+                      data-action="switch-wayland-desktop-sidebar"
+                      onClick={() => {
+                        onOpenChange(false);
+                        onSwitchToWaylandDesktop();
+                      }}
+                    >
+                      <span className="hi0-dsidebar__active-canvas-icon" aria-hidden="true">
+                        <AppWindow size={14} strokeWidth={1.9} />
+                      </span>
+                      <span className="hi0-dsidebar__active-canvas-copy">
+                        <span className="hi0-dsidebar__active-canvas-title">
+                          {t('managed.sidebar.activeDesktopAppsTitle')}
+                        </span>
+                        <span className="hi0-dsidebar__active-canvas-sub tabular-nums">
+                          {activeWaylandTitles.length > 0
+                            ? activeWaylandTitles.join(' · ')
+                            : t('managed.sidebar.switchToDesktopCount', {
+                                count: activeWaylandWindowCount,
+                              })}
+                        </span>
+                      </span>
+                      <span className="hi0-dsidebar__active-canvas-cta">
+                        {t('menu.app.switchToWindow')}
                       </span>
                     </button>
                   ) : null}

@@ -90,8 +90,12 @@ export interface StageBootstrapIssue {
 export interface ActiveBrowserCanvasSummary {
   tabCount: number;
   minimized: boolean;
+  overviewActive: boolean;
   titles: readonly string[];
   restoreCanvas: (preferOverview?: boolean) => void;
+  waylandWindowCount: number;
+  waylandTitles: readonly string[];
+  switchToWaylandDesktop: () => void;
 }
 
 export interface WlandStageProps {
@@ -1117,6 +1121,19 @@ export function WlandStage({
   const [browserZIndex, setBrowserZIndex] = useState(100);
   const [browserPreferredLayout, setBrowserPreferredLayout] =
     useState<BrowserStageLayoutMode | null>(null);
+  const spatialDeliverable = useSpatialDeliverable();
+  const hasSpatialDeliverable = Boolean(spatialDeliverable);
+  const browserPreferredLayoutRef = useRef<BrowserStageLayoutMode | null>(browserPreferredLayout);
+  browserPreferredLayoutRef.current = browserPreferredLayout;
+  const hasSpatialDeliverableRef = useRef(hasSpatialDeliverable);
+  hasSpatialDeliverableRef.current = hasSpatialDeliverable;
+  const lastDeliverableIdForRevealRef = useRef<string | null>(
+    spatialDeliverable?.outputId ?? null,
+  );
+  const [waylandWindowSummary, setWaylandWindowSummary] = useState<{
+    count: number;
+    titles: string[];
+  }>({ count: 0, titles: [] });
   const userPositionedBrowserRef = useRef(false);
   const computeDefaultBrowserRect = (
     vw: number,
@@ -1265,11 +1282,6 @@ export function WlandStage({
       return;
     }
     const isAgent = isAgentControlRef.current;
-    // Outside AGENT_CONTROL, only apply explicit activeSurface transitions so we never fight manual Dock clicks.
-    if (!isAgent && !opts?.changed && !opts?.waylandActivatedInAgentControl) {
-      return;
-    }
-
     let visibleWaylandCount = opts?.visibleWaylandCount;
     let waylandWindowZIndices = opts?.waylandWindowZIndices;
     if (visibleWaylandCount === undefined || waylandWindowZIndices === undefined) {
@@ -1281,6 +1293,21 @@ export function WlandStage({
       waylandWindowZIndices = visibleStandalone.map((w) =>
         windowZMapRef.current.get(w.key) ?? 100,
       );
+    }
+
+    // Allow delayed cold-launch Wayland handoff once the first Wayland window finishes mapping
+    // while `activeSurface === 'wayland'` and the browser still holds foreground focus.
+    const coldWaylandMappedWhileActive =
+      surface === 'wayland' &&
+      visibleWaylandCount > 0 &&
+      (browserFocusedRef.current || !browserMinimizedRef.current);
+    if (
+      !isAgent &&
+      !opts?.changed &&
+      !opts?.waylandActivatedInAgentControl &&
+      !coldWaylandMappedWhileActive
+    ) {
+      return;
     }
 
     const decision = resolveHostBrowserSurfaceHandoff({
@@ -1301,6 +1328,26 @@ export function WlandStage({
 
     let changedAny = false;
     if (decision.action === 'lower' || decision.action === 'yield') {
+      const inFullscreenOverview =
+        !showBrowserInstallGuideRef.current &&
+        resolveEffectiveBrowserLayoutMode(
+          apiBrowserTabsRef.current.length,
+          browserPreferredLayoutRef.current,
+          hasSpatialDeliverableRef.current,
+        ) === 'overview';
+      // Fullscreen 100vw×100vh Spatial Overview acts like Mission Control / Niri Overview:
+      // when a Wayland desktop app takes focus, stash the fullscreen tiled overlay cleanly so
+      // Wayland windows float over the real desktop wallpaper instead of a 4-card Chrome wall.
+      if (inFullscreenOverview && !browserMinimizedRef.current) {
+        browserMinimizedRef.current = true;
+        setBrowserMinimized(true);
+        try {
+          sessionStorage.setItem('hi0.browser.minimized', '1');
+        } catch {
+          // Ignore
+        }
+        changedAny = true;
+      }
       if (browserFocusedRef.current !== decision.nextFocused) {
         browserFocusedRef.current = decision.nextFocused;
         setBrowserFocused(decision.nextFocused);
@@ -1430,6 +1477,44 @@ export function WlandStage({
     }
     setBrowserFocused(false);
     browserFocusedRef.current = false;
+    requestAnimationFrame(() => publishCurrent());
+  };
+
+  const switchToWaylandDesktop = () => {
+    const inFullscreenOverview =
+      !showBrowserInstallGuideRef.current &&
+      resolveEffectiveBrowserLayoutMode(
+        apiBrowserTabsRef.current.length,
+        browserPreferredLayoutRef.current,
+        hasSpatialDeliverableRef.current,
+      ) === 'overview';
+    if (inFullscreenOverview && !browserMinimizedRef.current) {
+      setBrowserMinimized(true);
+      browserMinimizedRef.current = true;
+      try {
+        sessionStorage.setItem('hi0.browser.minimized', '1');
+      } catch {
+        // Ignore
+      }
+    }
+    setBrowserFocused(false);
+    browserFocusedRef.current = false;
+    const wl = wlandRef.current;
+    if (wl) {
+      const candidates = wl.windows();
+      const target =
+        candidates.find((w) => !w.minimized && !hiddenKeysRef.current.has(w.key) && w.focused) ??
+        candidates.find((w) => !w.minimized && !hiddenKeysRef.current.has(w.key)) ??
+        candidates[0];
+      if (target) {
+        hiddenKeysRef.current.delete(target.key);
+        target.setVisible(true);
+        if (target.minimized) target.restore();
+        target.raise();
+        const vw = wl.view.windows().find((v) => v.key === target.key);
+        raiseWindowKey(target.key, vw?.element ?? null, true);
+      }
+    }
     requestAnimationFrame(() => publishCurrent());
   };
 
@@ -1579,10 +1664,47 @@ export function WlandStage({
     ];
   };
 
+  const syncWaylandSummaryFromList = (list: readonly WindowEntry[]) => {
+    const waylandWins = list.filter((w) => w.key !== HOST_BROWSER_WINDOW_KEY);
+    // If a Wayland window explicitly holds focus while Fullscreen Web Overview is open, stash the overview
+    if (
+      !browserMinimizedRef.current &&
+      !showBrowserInstallGuideRef.current &&
+      waylandWins.some((w) => !w.minimized && w.focused) &&
+      !browserFocusedRef.current &&
+      resolveEffectiveBrowserLayoutMode(
+        apiBrowserTabsRef.current.length,
+        browserPreferredLayoutRef.current,
+        hasSpatialDeliverableRef.current,
+      ) === 'overview'
+    ) {
+      browserMinimizedRef.current = true;
+      setBrowserMinimized(true);
+    }
+    const nextTitles = waylandWins
+      .map((w) => {
+        const badge = resolveWindowAppBadge(w.appId, appsRef.current, w.title);
+        return (badge.label || w.title || w.appId || '').trim();
+      })
+      .filter(Boolean)
+      .slice(0, 4);
+    setWaylandWindowSummary((prev) => {
+      if (
+        prev.count === waylandWins.length &&
+        prev.titles.length === nextTitles.length &&
+        prev.titles.every((item, idx) => item === nextTitles[idx])
+      ) {
+        return prev;
+      }
+      return { count: waylandWins.length, titles: nextTitles };
+    });
+  };
+
   const publishCurrent = () => {
     const wl = wlandRef.current;
     if (!wl) {
       const list = withHostBrowserWindowEntry([]);
+      syncWaylandSummaryFromList(list);
       setLiveSurfaceCount(list.length);
       onWindowsChangeRef.current?.(list, { webgl: 0, canvas2d: 0 });
       reportWindowsToHub(list);
@@ -1605,6 +1727,7 @@ export function WlandStage({
         handleWaylandStageSync,
       ),
     );
+    syncWaylandSummaryFromList(list);
     setLiveSurfaceCount(list.length);
     onWindowsChangeRef.current?.(list, wl.view.stats);
     reportWindowsToHub(list);
@@ -2084,6 +2207,7 @@ export function WlandStage({
           handleWaylandStageSync,
         ),
       );
+      syncWaylandSummaryFromList(list);
       setLiveSurfaceCount(list.length);
       onWindowsChangeRef.current?.(list, wl.view.stats);
       reportWindowsToHub(list);
@@ -2282,6 +2406,29 @@ export function WlandStage({
   ]);
 
   useEffect(() => {
+    const nextDelivId = spatialDeliverable?.outputId ?? null;
+    if (nextDelivId && nextDelivId !== lastDeliverableIdForRevealRef.current) {
+      lastDeliverableIdForRevealRef.current = nextDelivId;
+      if (browserMinimizedRef.current) {
+        setBrowserMinimized(false);
+        browserMinimizedRef.current = false;
+      }
+    } else if (!nextDelivId) {
+      lastDeliverableIdForRevealRef.current = null;
+    }
+  }, [spatialDeliverable?.outputId]);
+
+  const effectiveBrowserLayout = resolveEffectiveBrowserLayoutMode(
+    apiBrowserTabs.length,
+    browserPreferredLayout,
+    hasSpatialDeliverable,
+  );
+  const isFullscreenCanvasOverview =
+    effectiveBrowserLayout === 'overview' && !showBrowserInstallGuide;
+  const shouldRenderBrowserWindow =
+    !browserMinimized && (hasBrowserWindow || hasSpatialDeliverable);
+
+  useEffect(() => {
     const tabCount = hostBrowser.isHostBrowserMode ? apiBrowserTabs.length : 0;
     const titles = apiBrowserTabs
       .map((tab) => (tab.title || tab.url || '').trim())
@@ -2290,11 +2437,22 @@ export function WlandStage({
     onBrowserCanvasSummaryChangeRef.current?.({
       tabCount,
       minimized: browserMinimized,
+      overviewActive: shouldRenderBrowserWindow && isFullscreenCanvasOverview,
       titles,
       restoreCanvas: (preferOverview = true) => restoreHostBrowser(preferOverview),
+      waylandWindowCount: waylandWindowSummary.count,
+      waylandTitles: waylandWindowSummary.titles,
+      switchToWaylandDesktop: () => switchToWaylandDesktop(),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hostBrowser.isHostBrowserMode, apiBrowserTabs, browserMinimized]);
+  }, [
+    hostBrowser.isHostBrowserMode,
+    apiBrowserTabs,
+    browserMinimized,
+    shouldRenderBrowserWindow,
+    isFullscreenCanvasOverview,
+    waylandWindowSummary,
+  ]);
 
   const handleBrowserSelectTab = (tabId: string) => {
     userPickedBrowserTabRef.current = true;
@@ -2680,16 +2838,6 @@ export function WlandStage({
       </div>
     ) : null;
 
-  const spatialDeliverable = useSpatialDeliverable();
-  const hasSpatialDeliverable = Boolean(spatialDeliverable);
-  const effectiveBrowserLayout = resolveEffectiveBrowserLayoutMode(
-    apiBrowserTabs.length,
-    browserPreferredLayout,
-    hasSpatialDeliverable,
-  );
-  const isFullscreenCanvasOverview =
-    effectiveBrowserLayout === 'overview' && !showBrowserInstallGuide;
-
   const browserOuterBounds: ViewportObstacleBox = isFullscreenCanvasOverview
     ? {
         left: 0,
@@ -2710,11 +2858,7 @@ export function WlandStage({
           right: browserRect.x + browserRect.width,
           bottom: browserRect.y + browserRect.height,
         };
-  const browserChromeHeight = isFullscreenCanvasOverview
-    ? 0
-    : showBrowserInstallGuide
-      ? 38
-      : 78;
+  const browserChromeHeight = isFullscreenCanvasOverview ? 0 : 44;
   const obstacleSafeInsets = resolveOptimalSafeInsetsForObstacle(
     {
       left: browserOuterBounds.left,
@@ -2786,7 +2930,7 @@ export function WlandStage({
         </div>
       ) : null}
 
-      {((hasBrowserWindow && !browserMinimized) || hasSpatialDeliverable) &&
+      {shouldRenderBrowserWindow &&
       containerReady &&
       containerRef.current
         ? createPortal(

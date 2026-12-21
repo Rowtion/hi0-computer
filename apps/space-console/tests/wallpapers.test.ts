@@ -168,7 +168,7 @@ test('selectCacheEvictions evicts oldest entries while protecting pinned & activ
 
 test('offline presets cover both dark and light themes with zero network assets', () => {
   assert.equal(defaultOfflinePreset('light').id, 'paper-morning');
-  assert.equal(defaultOfflinePreset('dark').id, 'abyss-sea');
+  assert.equal(defaultOfflinePreset('dark').id, 'alpine-mist');
   assert.ok(WALLPAPER_PRESETS.some((p) => p.tone === 'light'));
   assert.ok(WALLPAPER_PRESETS.some((p) => p.tone === 'dark'));
 });

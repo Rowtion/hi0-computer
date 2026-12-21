@@ -1558,7 +1558,9 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
     }),
   );
   assert.match(singleTabHtml, /data-layout="single"/);
-  assert.doesNotMatch(singleTabHtml, /hi0-browser-layout-bar/);
+  assert.doesNotMatch(singleTabHtml, /hi0-browser-tabbar/);
+  assert.doesNotMatch(singleTabHtml, /role="tablist"/);
+  assert.doesNotMatch(singleTabHtml, /hi0-browser-overview-return/);
   assert.doesNotMatch(singleTabHtml, /hi0-browser-spatial-card/);
   assert.doesNotMatch(singleTabHtml, /hi0-browser-canvas-hud/);
   assert.match(singleTabHtml, /data-test-live-slot="1"/);
@@ -1628,12 +1630,25 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
     }),
   );
   assert.doesNotMatch(focusedSingleFromMultiHtml, /data-canvas-fullscreen="true"/);
-  assert.match(focusedSingleFromMultiHtml, /hi0-browser-tabbar/);
+  assert.doesNotMatch(
+    focusedSingleFromMultiHtml,
+    /hi0-browser-tabbar/,
+    'Single Focus view must unify tab switching via Tiled Overview rather than rendering a second horizontal tab bar',
+  );
+  assert.doesNotMatch(focusedSingleFromMultiHtml, /role="tablist"/);
   assert.match(focusedSingleFromMultiHtml, /hi0-browser-navbar/);
-  assert.match(focusedSingleFromMultiHtml, /hi0-browser-layout-bar/);
+  assert.match(focusedSingleFromMultiHtml, /hi0-browser-overview-return/);
   assert.match(focusedSingleFromMultiHtml, /data-layout-mode="overview"/);
-  assert.match(focusedSingleFromMultiHtml, /data-layout-mode="single"/);
+  assert.doesNotMatch(focusedSingleFromMultiHtml, /data-layout-mode="single"/);
   assert.doesNotMatch(focusedSingleFromMultiHtml, /data-layout-mode="strip"/);
+
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  assert.match(
+    consoleCss,
+    /\.hi0-desktop-root\[data-spatial-overview='true'\]\s+\.hi0-wallpaper\s*\{[^}]*blur\(/s,
+    'Wallpaper backdrop must apply Niri-style scenic optical depth-of-field blur during Spatial Overview',
+  );
+  assert.doesNotMatch(consoleCss, /(?:-webkit-)?backdrop-filter\s*:\s*[^;]*blur\s*\(/i);
 
   // 9. CSS matte compliance (zero backdrop-filter blur, zero hardcoded hex colors, overscroll containment)
   const browserCss = readFileSync(resolve(consoleRoot, 'src/components/hi0-browser.css'), 'utf8');

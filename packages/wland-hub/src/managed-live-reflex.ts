@@ -44,6 +44,13 @@ export interface LiveReflexHostBrowserLike {
     activeTabId?: string | null;
     error?: string;
   } | null>;
+  closeTab?(
+    targetId: string,
+  ): Promise<{
+    ok: boolean;
+    activeTabId?: string | null;
+    error?: string;
+  } | null>;
   navigateTab?(
     targetId: string,
     url: string,
@@ -144,6 +151,7 @@ export const READ_PAGE_SUMMARY_EXPR = `(() => {
   const organicCandidates = [];
   const seenHosts = new Set();
   const skipHostRe = /(?:^|\\.)(?:duckduckgo\\.com|google\\.[a-z.]+|bing\\.com|yahoo\\.com|yandex\\.[a-z.]+|baidu\\.com|apps\\.apple\\.com|play\\.google\\.com)$/i;
+  const loginWallHostRe = /(?:^|\\.)(?:x\\.com|twitter\\.com|instagram\\.com|facebook\\.com|threads\\.net)$/i;
   const lowValuePathRe = /^\\/(?:download|app|apps|login|signin|signup|register|privacy|terms|about|help|contact)(?:\\/|$)/i;
   const pushOrganicHref = (rawHref, titleHint = '') => {
     if (!rawHref || organicCandidates.length >= 12) return;
@@ -175,15 +183,16 @@ export const READ_PAGE_SUMMARY_EXPR = `(() => {
       if (pathClean !== '/') score += 6;
       if (pathClean.split('/').filter(Boolean).length >= 2) score += 3;
       if (lowValuePathRe.test(pathClean)) score -= 12;
+      if (loginWallHostRe.test(h)) score -= 9;
       if (/下载|App\\s*Store|官方下载|客户端/i.test(titleHint)) score -= 8;
       organicCandidates.push({ url: u.toString(), score, idx: organicCandidates.length });
     } catch (_) {}
   };
-  for (const resEl of document.querySelectorAll('article[data-testid="result"], .result, li.b_algo, #search .g')) {
+  for (const resEl of document.querySelectorAll('article[data-testid="result"], li[data-layout="organic"], [data-nrn="result"], .result, .web-result, li.b_algo, #search .g')) {
     if (!isVisible(resEl)) continue;
     const h3El = resEl.querySelector('h3');
     const linkEl =
-      resEl.querySelector('a[data-testid="result-title-a"][href], a.result__a[href], h2 a[href], h3 a[href]') ||
+      resEl.querySelector('a[data-testid="result-title-a"][href], a.result__a[href], h2 a[href], h3 a[href], a[href^="http"]') ||
       (h3El && typeof h3El.closest === 'function' ? h3El.closest('a[href]') : null);
     if (linkEl) {
       const titleTxt = clean(linkEl.innerText || linkEl.textContent, 110);
@@ -528,7 +537,7 @@ export function isDomPageSummaryReady(
     return false;
   }
   if (isSearchEnginePageUrl(expectedUrl) || isSearchEnginePageUrl(candidate.url)) {
-    return (candidate.organicLinks?.length ?? 0) > 0 || (candidate.topItems?.length ?? 0) > 0;
+    return (candidate.organicLinks?.length ?? 0) > 0;
   }
   const hasStructuredBody =
     (candidate.topItems?.length ?? 0) > 0 ||
@@ -604,11 +613,20 @@ const SPOKEN_APP_ALIASES: Record<string, string> = {
   console: 'foot',
   bash: 'foot',
   zsh: 'foot',
+  '终端': 'foot',
+  '命令行': 'foot',
   browser: 'chromium',
   chrome: 'chromium',
   'google-chrome': 'chromium',
+  '浏览器': 'chromium',
   files: 'thunar',
   'file-manager': 'thunar',
+  '文件': 'thunar',
+  '文件管理器': 'thunar',
+  vscode: 'code',
+  'vs code': 'code',
+  '代码编辑器': 'code',
+  '编辑器': 'code',
 };
 
 export function resolveReflexAppId(rawApp: string): string {
@@ -1319,6 +1337,18 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           return true;
         };
 
+        const closeTargetInPlace = async (targetId: string | undefined): Promise<void> => {
+          if (!targetId) return;
+          if (deps.hostBrowser?.isEnabled() && typeof deps.hostBrowser.closeTab === 'function') {
+            await deps.hostBrowser.closeTab(targetId).catch(() => null);
+            return;
+          }
+          const cdpBackend = resolveCdpBackend();
+          if (cdpBackend) {
+            await cdpBackend.cdpCommand('Target.closeTarget', { targetId }).catch(() => null);
+          }
+        };
+
         const rootHostKey = (rawUrl: string): string => {
           try {
             return new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, '');
@@ -1342,7 +1372,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             };
           }
 
-          const singlePollBudgetMs = isSearchEnginePageUrl(singleUrl) ? 2_400 : 860;
+          const singlePollBudgetMs = isSearchEnginePageUrl(singleUrl) ? 3_000 : 860;
           const summary = await pollPageSummary(
             opened.targetId,
             singleUrl,
@@ -1475,7 +1505,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         }
 
         const hasSearchTarget = openedSlots.some((s) => isSearchEnginePageUrl(s.url));
-        const sharedDeadline = Date.now() + (hasSearchTarget ? 2_400 : 1_050);
+        const sharedDeadline = Date.now() + (hasSearchTarget ? 3_000 : 1_050);
         const initialSources = await Promise.all(
           openedSlots.map((slot) =>
             pollPageSummary(slot.targetId, slot.url, slot.previousUrl, sharedDeadline),
@@ -1592,6 +1622,25 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
               };
             }
             finalSources.push(...extraSummaries);
+          }
+
+          // Guarantee zero leftover raw DuckDuckGo/search-engine cards lingering alongside real destination pages
+          const hasAnyRealDestination = finalSources.some((s) => !isSearchEnginePageUrl(s.url));
+          if (hasAnyRealDestination) {
+            const cleanedSources: typeof finalSources = [];
+            for (let i = 0; i < finalSources.length; i += 1) {
+              const item = finalSources[i]!;
+              if (isSearchEnginePageUrl(item.url)) {
+                const leftoverTid = item.targetId ?? openedSlots[i]?.targetId;
+                await closeTargetInPlace(leftoverTid);
+                continue;
+              }
+              cleanedSources.push(item);
+            }
+            if (cleanedSources.length > 0) {
+              finalSources.length = 0;
+              finalSources.push(...cleanedSources);
+            }
           }
         }
 

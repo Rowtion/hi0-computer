@@ -2333,15 +2333,42 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const hbUnavailableReason = hbEnabled
         ? hbStatus?.unavailableReason
         : hostBrowserRoutes.getUnavailableReason();
-      const syncedVm =
-        hbRunning && Array.isArray(vm.apps)
-          ? {
-              ...vm,
-              apps: vm.apps.map((app) =>
-                app.id === 'chromium' ? { ...app, running: true } : app,
-              ),
-            }
-          : vm;
+      const hbTabActive = hbRunning && (hbStatus?.tabCount ?? 0) > 0;
+      const syncedVm = (() => {
+        if (!Array.isArray(vm.apps)) return vm;
+        const hasChromiumEntry = vm.apps.some((app) => app.id === 'chromium');
+        if (hasChromiumEntry) {
+          return hbTabActive
+            ? {
+                ...vm,
+                apps: vm.apps.map((app) =>
+                  app.id === 'chromium' ? { ...app, running: true } : app,
+                ),
+              }
+            : vm;
+        }
+        if (hbEnabled && vm.apps.length > 0) {
+          return {
+            ...vm,
+            apps: [
+              {
+                id: 'chromium',
+                title: 'Chromium',
+                kind: 'builtin' as const,
+                category: 'utility',
+                installed: true,
+                preinstalled: true,
+                running: hbTabActive,
+                pid: null,
+                pinnedInDock: true,
+                wmAppIds: ['chromium'],
+              },
+              ...vm.apps,
+            ],
+          };
+        }
+        return vm;
+      })();
       sendJson(res, 200, {
         ok: true,
         authRequired: true,

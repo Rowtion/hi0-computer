@@ -10,7 +10,9 @@ import { InputArbiter } from '../src/arbiter.js';
 import {
   buildReflexSearchUrl,
   createLiveReflexActuators,
+  isDomPageSummaryReady,
   isSafeExternalOrganicUrl,
+  resolveReflexAppId,
 } from '../src/managed-live-reflex.js';
 import {
   attachManagedLiveWebSocketUpgrade,
@@ -2503,5 +2505,40 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     );
 
     clientWs.close();
+  });
+
+  it('waits for real SERP organicLinks before penetrating (never breaking out on shell topItems alone) and resolves Chinese Wayland app aliases', () => {
+    const ddgUrl = 'https://duckduckgo.com/?q=Twitter+X+trending+topics+today';
+    assert.equal(
+      isDomPageSummaryReady(
+        {
+          readyState: 'complete',
+          url: ddgUrl,
+          title: 'Twitter X trending topics today at DuckDuckGo',
+          topItems: ['DuckDuckGo Search Assist', 'Privacy Policy and Settings'],
+          organicLinks: [],
+        },
+        ddgUrl,
+      ),
+      false,
+      'SERP polling must wait until organicLinks hydrate rather than breaking out early on shell topItems',
+    );
+    assert.equal(
+      isDomPageSummaryReady(
+        {
+          readyState: 'complete',
+          url: ddgUrl,
+          title: 'Twitter X trending topics today at DuckDuckGo',
+          topItems: ['Worldwide — X trending topics'],
+          organicLinks: ['https://trends24.in/'],
+        },
+        ddgUrl,
+      ),
+      true,
+    );
+    assert.equal(resolveReflexAppId('终端'), 'foot');
+    assert.equal(resolveReflexAppId('命令行'), 'foot');
+    assert.equal(resolveReflexAppId('文件管理器'), 'thunar');
+    assert.equal(resolveReflexAppId('VS Code'), 'code');
   });
 });

@@ -155,6 +155,7 @@ export interface HostBrowserRuntimeBridge {
   launchApp(app: string, args?: string[]): Promise<LaunchAppResult | null>;
   openTab?(url: string, options?: { background?: boolean }): Promise<HostBrowserTabsResponse | null>;
   activateTab?(targetId: string): Promise<HostBrowserTabsResponse | null>;
+  closeTab?(targetId: string): Promise<HostBrowserTabsResponse | null>;
   navigateTab?(targetId: string, url: string): Promise<HostBrowserNavigateResult | null>;
   markWaylandActive(): void;
   resolveSpacePreviewUrl?: (rawTarget: string) => string | null;
@@ -1730,6 +1731,21 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         setActiveSurface('host-browser', {
           forceBroadcast: true,
           running: true,
+          tabs: tabRes.tabs,
+          activeTabId: tabRes.activeTabId,
+        });
+      }
+      return tabRes;
+    },
+    closeTab: async (targetId: string) => {
+      if (!isEnabled() || !hostBrowser) return null;
+      const cleanId = targetId.trim();
+      if (!cleanId) return null;
+      const tabRes = await hostBrowser.closeTab(cleanId);
+      if (tabRes.ok) {
+        setActiveSurface('host-browser', {
+          forceBroadcast: true,
+          running: tabRes.tabs.length > 0,
           tabs: tabRes.tabs,
           activeTabId: tabRes.activeTabId,
         });

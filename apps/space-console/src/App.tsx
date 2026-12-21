@@ -744,8 +744,12 @@ export function App() {
   const [browserCanvasSummary, setBrowserCanvasSummary] = useState<ActiveBrowserCanvasSummary>({
     tabCount: 0,
     minimized: false,
+    overviewActive: false,
     titles: [],
     restoreCanvas: () => {},
+    waylandWindowCount: 0,
+    waylandTitles: [],
+    switchToWaylandDesktop: () => {},
   });
   const [orbRequestedStage, setOrbRequestedStage] = useState<{
     stage: SpiritOrbStage;
@@ -2642,6 +2646,7 @@ export function App() {
       data-agent-stage={agentStageMode}
       data-agent-working={agentWorking}
       data-fullscreen={Boolean(fullscreenWindow)}
+      data-spatial-overview={browserCanvasSummary.overviewActive ? 'true' : undefined}
       data-revealing={desktopRevealing ? 'true' : undefined}
       style={
         activeAgentIdentity?.color
@@ -2986,10 +2991,17 @@ export function App() {
         hasUpdateAvailable={hasUpdateAvailable}
         activeBrowserTabCount={browserCanvasSummary.tabCount}
         browserCanvasMinimized={browserCanvasSummary.minimized}
+        browserOverviewActive={browserCanvasSummary.overviewActive}
         activeBrowserTitles={browserCanvasSummary.titles}
         onResumeBrowserCanvas={() => {
           setFocusedNativeApp(null);
           browserCanvasSummary.restoreCanvas(true);
+        }}
+        activeWaylandWindowCount={browserCanvasSummary.waylandWindowCount}
+        activeWaylandTitles={browserCanvasSummary.waylandTitles}
+        onSwitchToWaylandDesktop={() => {
+          setFocusedNativeApp(null);
+          browserCanvasSummary.switchToWaylandDesktop();
         }}
         stashedDeliverableTitle={
           stashedDeliverable.item?.document?.title || stashedDeliverable.item?.title || null

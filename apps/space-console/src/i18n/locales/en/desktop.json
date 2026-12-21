@@ -378,5 +378,8 @@
   "managed.sidebar.activeCanvasPages": "{{count}} pages",
   "managed.sidebar.resumeCanvas": "Resume",
   "managed.sidebar.restoreDeliverable": "Reopen Deliverable",
-  "managed.sidebar.stashedPillAria": "Restore stashed canvas or webpage group"
+  "managed.sidebar.stashedPillAria": "Restore stashed canvas or webpage group",
+  "managed.sidebar.activeDesktopAppsTitle": "Active Desktop Windows",
+  "managed.sidebar.switchToDesktopApp": "Switch to {{title}}",
+  "managed.sidebar.switchToDesktopCount": "Desktop ({{count}})"
 }
