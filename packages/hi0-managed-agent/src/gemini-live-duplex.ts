@@ -17,6 +17,7 @@ import {
   type LiveSubtitleStylePatch,
 } from './subtitle-style.js';
 import {
+  HI0_LIVE_VOICE_CATALOG,
   normalizeHi0SystemControlPatch,
   type Hi0SystemControlPatch,
 } from './system-voice.js';
@@ -500,7 +501,7 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         voice: {
           type: 'string',
           description:
-            'New spoken voice ("Zephyr", "Aoede", "Kore", "Leda", "Puck", "Charon", "Orus", "Fenrir", or intent like "next", "female", "male", "warm", "calm", "bright").',
+            'New spoken voice DIFFERENT from current_voice ("Zephyr", "Aoede", "Kore", "Leda", "Puck", "Charon", "Orus", "Fenrir", or intent like "next", "female", "male", "warm", "calm", "deep", "bright"). Pass "next" if user asks to change voice without naming one.',
         },
         subtitleAction: {
           type: 'string',
@@ -870,6 +871,11 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   private isConnected = false;
   private detaching = false;
   private reconnecting = false;
+  private pendingVoiceSwitch: {
+    voiceName: string;
+    announce: boolean;
+    userTranscript?: string;
+  } | null = null;
   private reconnectAttempts = 0;
   private lastAudioInputAt = 0;
   private lastVideoInputAt = 0;
@@ -939,15 +945,22 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     if (this.options.extraSystemInstruction?.trim()) {
       parts.push(this.options.extraSystemInstruction.trim());
     }
-    if (initialSnapshot || initialExtras?.openWindows !== undefined) {
-      const workerRunning = Boolean(initialSnapshot?.isRunning);
-      const runtimeLines: string[] = [`worker_running: ${workerRunning ? 'true' : 'false'}`];
-      const activeTool = workerRunning ? initialSnapshot?.activeTurn?.activeTool?.toolName : undefined;
-      if (activeTool) {
-        runtimeLines.push(`active_tool: ${activeTool}`);
+    const voiceName = this.attachedOptions?.voiceName?.trim();
+    if (initialSnapshot || initialExtras?.openWindows !== undefined || voiceName) {
+      const runtimeLines: string[] = [];
+      if (initialSnapshot || initialExtras?.openWindows !== undefined) {
+        const workerRunning = Boolean(initialSnapshot?.isRunning);
+        runtimeLines.push(`worker_running: ${workerRunning ? 'true' : 'false'}`);
+        const activeTool = workerRunning ? initialSnapshot?.activeTurn?.activeTool?.toolName : undefined;
+        if (activeTool) {
+          runtimeLines.push(`active_tool: ${activeTool}`);
+        }
+        if (initialExtras?.openWindows !== undefined) {
+          runtimeLines.push(`open_windows_count: ${initialExtras.openWindows.length}`);
+        }
       }
-      if (initialExtras?.openWindows !== undefined) {
-        runtimeLines.push(`open_windows_count: ${initialExtras.openWindows.length}`);
+      if (voiceName) {
+        runtimeLines.push(`current_voice: ${voiceName}`);
       }
       parts.push(`Initial live runtime state:\n${runtimeLines.join('\n')}`);
     }
@@ -2003,6 +2016,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     args: Record<string, unknown>,
   ): Promise<void> {
     const sessionId = this.attachedOptions?.sessionId ?? '';
+    const callSocket = this.ws;
     const startedAt = Date.now();
     this.options.onToolCall?.({
       sessionId,
@@ -2040,7 +2054,14 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       resultPreview: serialized.slice(0, 280),
     });
 
-    if (!this.isConnected || !this.ws || this.ws.readyState !== WS_OPEN_STATE) {
+    // If the tool hot-swapped the upstream WebSocket (e.g. `configure_system` voice switch),
+    // never send the old interaction's `call_id` onto the brand-new socket or speak with the old voice.
+    if (
+      !this.isConnected ||
+      !this.ws ||
+      this.ws !== callSocket ||
+      this.ws.readyState !== WS_OPEN_STATE
+    ) {
       return;
     }
 
@@ -2459,10 +2480,15 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   }
 
   /**
-   * Hot-swaps the active upstream Gemini Live voice persona mid-call (`< 300ms`)
+   * Hot-swaps the active upstream Gemini Live voice persona mid-call (`< 350ms`)
    * without tearing down the client microphone or browser `/api/managed/live` socket.
+   * Flushes any queued old-voice audio via `audio.barge_in` and prompts the NEW voice
+   * to confirm immediately on both `/v1beta/interactions/live` and `BidiGenerateContent`.
    */
-  async switchVoice(nextVoiceName: string): Promise<boolean> {
+  async switchVoice(
+    nextVoiceName: string,
+    options?: { announce?: boolean; userTranscript?: string },
+  ): Promise<boolean> {
     const cleanVoice = nextVoiceName.trim();
     if (
       !cleanVoice ||
@@ -2473,56 +2499,146 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     ) {
       return false;
     }
-    if (this.attachedOptions.voiceName?.trim() === cleanVoice && this.connected) {
+    const announce = options?.announce !== false;
+    if (
+      this.attachedOptions.voiceName?.trim() === cleanVoice &&
+      (this.connected || this.reconnecting) &&
+      (!this.pendingVoiceSwitch || this.pendingVoiceSwitch.voiceName === cleanVoice)
+    ) {
       return true;
     }
-    this.attachedOptions = {
-      ...this.attachedOptions,
-      voiceName: cleanVoice,
-    };
+
     if (this.reconnecting) {
+      this.pendingVoiceSwitch = {
+        voiceName: cleanVoice,
+        announce,
+        ...(options?.userTranscript ? { userTranscript: options.userTranscript } : {}),
+      };
       return true;
     }
+
     this.reconnecting = true;
+    let target: { voiceName: string; announce: boolean; userTranscript?: string } | null = {
+      voiceName: cleanVoice,
+      announce,
+      ...(options?.userTranscript ? { userTranscript: options.userTranscript } : {}),
+    };
+    let lastOk = false;
+
     try {
-      const latestSnap = await Promise.resolve(this.snapshotGetter()).catch(() => null);
-      const latestExtras = await Promise.resolve(
-        this.options.workerBridge?.getStageExtras?.(this.attachedOptions.sessionId),
-      ).catch(() => null);
-      await this.connectCandidate(
-        this.activeMode,
-        this.activeModel,
-        this.activeCreds,
-        latestSnap,
-        latestExtras ?? null,
-      );
-      if (this.activeMode === 'bidi' && this.ws && this.ws.readyState === WS_OPEN_STATE) {
-        try {
-          this.ws.send(
-            JSON.stringify({
-              clientContent: {
-                turns: [
-                  {
-                    role: 'user',
-                    parts: [
+      while (target && !this.detaching && this.attachedOptions && this.activeCreds) {
+        this.pendingVoiceSwitch = null;
+        this.attachedOptions = {
+          ...this.attachedOptions,
+          voiceName: target.voiceName,
+        };
+
+        // Immediately silence any buffered old-voice audio on the browser before switching
+        const activeSessionId = this.attachedOptions.sessionId;
+        if (activeSessionId) {
+          this.emit({
+            type: 'audio.barge_in',
+            sessionId: activeSessionId,
+            timestamp: Date.now(),
+          });
+        }
+
+        const latestSnap = await Promise.resolve(this.snapshotGetter()).catch(() => null);
+        const latestExtras = await Promise.resolve(
+          this.options.workerBridge?.getStageExtras?.(this.attachedOptions.sessionId),
+        ).catch(() => null);
+
+        let connectedOk = false;
+        let lastConnectErr: unknown = null;
+        for (let attempt = 0; attempt < 2 && !this.detaching; attempt += 1) {
+          try {
+            await this.connectCandidate(
+              this.activeMode,
+              this.activeModel,
+              this.activeCreds,
+              latestSnap,
+              latestExtras ?? null,
+            );
+            connectedOk = true;
+            break;
+          } catch (err) {
+            lastConnectErr = err;
+          }
+        }
+
+        if (!connectedOk) {
+          lastOk = false;
+          if (!this.detaching && activeSessionId) {
+            this.emit({
+              type: 'audio.error',
+              sessionId: activeSessionId,
+              error: scrubSecretText(
+                lastConnectErr instanceof Error
+                  ? lastConnectErr.message
+                  : 'Failed to switch Live voice upstream',
+                this.activeCreds.apiKey,
+              ),
+              timestamp: Date.now(),
+            });
+          }
+          break;
+        }
+
+        lastOk = true;
+
+        // If a newer voice request arrived mid-handshake, skip speaking for the superseded voice
+        const queued = this.pendingVoiceSwitch as {
+          voiceName: string;
+          announce: boolean;
+          userTranscript?: string;
+        } | null;
+        if (queued && queued.voiceName !== target.voiceName) {
+          target = queued;
+          continue;
+        }
+
+        if (target.announce && this.ws && this.ws.readyState === WS_OPEN_STATE) {
+          const meta = HI0_LIVE_VOICE_CATALOG.find((v) => v.id === target!.voiceName);
+          const prefersEnglish =
+            Boolean(target.userTranscript) &&
+            !/[\u4e00-\u9fff]/.test(target.userTranscript ?? '') &&
+            /[a-zA-Z]{2,}/.test(target.userTranscript ?? '');
+          const confirmPrompt = prefersEnglish
+            ? `[System: Your spoken voice has just switched to ${target.voiceName}${meta ? ` (${meta.labelEn})` : ''}. Immediately say one brief natural sentence (under 10 words) in English so the user hears your new voice.]`
+            : `[系统提示：你的语音音色刚刚已切换为 ${target.voiceName}${meta ? `（${meta.labelZh}）` : ''}。请立刻用自然简短的一句中文（10字左右）打个招呼并让用户听听新音色。]`;
+          try {
+            if (this.activeMode === 'interactions_live') {
+              this.ws.send(
+                JSON.stringify({
+                  event_type: 'input',
+                  content: [{ type: 'text', text: confirmPrompt }],
+                }),
+              );
+            } else {
+              this.ws.send(
+                JSON.stringify({
+                  clientContent: {
+                    turns: [
                       {
-                        text: `[System: Voice switched to ${cleanVoice}. Briefly confirm in 1 short sentence using the user's spoken language.]`,
+                        role: 'user',
+                        parts: [{ text: confirmPrompt }],
                       },
                     ],
+                    turnComplete: true,
                   },
-                ],
-                turnComplete: true,
-              },
-            }),
-          );
-        } catch {
-          // Non-fatal
+                }),
+              );
+            }
+          } catch {
+            // Non-fatal
+          }
         }
+
+        target = null;
       }
-      return true;
-    } catch {
-      return false;
+      return lastOk;
     } finally {
+      this.pendingVoiceSwitch = null;
       this.reconnecting = false;
     }
   }

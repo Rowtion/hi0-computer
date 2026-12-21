@@ -10,7 +10,9 @@ import {
   GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
   GeminiLiveDuplexTransport,
   matchInstantLiveSystemReflex,
+  normalizeExactHi0VoiceId,
   normalizeHi0UiDocument,
+  resolveHi0VoiceSelection,
   splitProgressiveOutputDeltas,
   wrapCanonicalHi0UiMarkdownFence,
   type GeminiLiveStageExtras,
@@ -99,6 +101,7 @@ export interface ManagedLiveWebSocketDeps {
 export interface ManagedLiveWebSocketController {
   readonly path: string;
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, url: URL): boolean;
+  switchActiveVoice(nextVoice: string, options?: { announce?: boolean }): Promise<number>;
   close(): Promise<void>;
 }
 
@@ -218,6 +221,9 @@ export function createManagedLiveWebSocketController(
   });
 
   const activeClientCleanups = new Set<() => Promise<void>>();
+  const activeVoiceSwitchers = new Set<
+    (nextVoice: string, options?: { announce?: boolean }) => Promise<boolean>
+  >();
   let closed = false;
 
   const captureCompactStageJpeg = async (
@@ -907,6 +913,19 @@ export function createManagedLiveWebSocketController(
             if (cachedVoice) {
               delete filteredPatch.voice;
               Object.assign(alreadyApplied, cachedVoice.result);
+            } else if (filteredPatch.voice === prevVoice) {
+              // If the model blindly guessed its already-active voice (e.g. "Aoede" while on "Aoede")
+              // and the user did NOT explicitly ask for that voice by name, auto-rotate to a genuinely
+              // distinct voice so "change your voice / 改你的音色" never silently no-ops!
+              const explicitlyNamedCurrent = new RegExp(`\\b${prevVoice}\\b`, 'i').test(
+                latestUserSpeechTranscript,
+              );
+              if (!explicitlyNamedCurrent) {
+                const rotated = resolveHi0VoiceSelection('next', prevVoice);
+                if (rotated && rotated !== prevVoice) {
+                  filteredPatch.voice = rotated;
+                }
+              }
             }
           }
 
@@ -951,6 +970,7 @@ export function createManagedLiveWebSocketController(
             typeof sysRes.voice === 'string' && sysRes.voice.trim()
               ? sysRes.voice.trim()
               : filteredPatch.voice;
+          let voiceSwitched = false;
           if (nextVoice) {
             sendSafeJson(clientWs, {
               type: 'live.voice.changed',
@@ -958,16 +978,18 @@ export function createManagedLiveWebSocketController(
               voice: nextVoice,
               timestamp: Date.now(),
             });
-            if (nextVoice !== prevVoice) {
-              setTimeout(() => {
-                if (!cleanedUp) {
-                  void transport.switchVoice(nextVoice);
-                }
-              }, 35).unref?.();
+            if (nextVoice !== prevVoice && !cleanedUp) {
+              voiceSwitched = await transport.switchVoice(nextVoice, {
+                announce: true,
+                ...(latestUserSpeechTranscript
+                  ? { userTranscript: latestUserSpeechTranscript }
+                  : {}),
+              });
             }
           }
           return {
             applied: true,
+            ...(nextVoice ? { voiceSwitched } : {}),
             ...alreadyApplied,
             ...sysRes,
           };
@@ -1395,11 +1417,37 @@ export function createManagedLiveWebSocketController(
       rollingOutputByQuery.clear();
     };
 
+    const applyExternalVoiceSwitch = async (
+      requestedVoice: string,
+      options?: { announce?: boolean },
+    ): Promise<boolean> => {
+      if (cleanedUp) return false;
+      const prev = transport.currentVoiceName ?? voiceName;
+      const resolved =
+        normalizeExactHi0VoiceId(requestedVoice) ?? resolveHi0VoiceSelection(requestedVoice, prev);
+      if (!resolved) return false;
+      sendSafeJson(clientWs, {
+        type: 'live.voice.changed',
+        sessionId: activeSessionId,
+        voice: resolved,
+        timestamp: Date.now(),
+      });
+      if (resolved === prev && transport.connected) {
+        return true;
+      }
+      return transport.switchVoice(resolved, {
+        announce: options?.announce !== false,
+        ...(latestUserSpeechTranscript ? { userTranscript: latestUserSpeechTranscript } : {}),
+      });
+    };
+    activeVoiceSwitchers.add(applyExternalVoiceSwitch);
+
     const teardownClient = async (): Promise<void> => {
       if (cleanedUp) return;
       cleanedUp = true;
       flushPendingAssistantTranscripts();
       activeClientCleanups.delete(teardownClient);
+      activeVoiceSwitchers.delete(applyExternalVoiceSwitch);
       if (stageVisionTimer) {
         clearInterval(stageVisionTimer);
         stageVisionTimer = null;
@@ -1554,11 +1602,10 @@ export function createManagedLiveWebSocketController(
                       timestamp: Date.now(),
                     });
                     if (nextVoice !== prevVoiceBeforeReflex) {
-                      setTimeout(() => {
-                        if (!cleanedUp) {
-                          void transport.switchVoice(nextVoice);
-                        }
-                      }, 120).unref?.();
+                      void transport.switchVoice(nextVoice, {
+                        announce: true,
+                        userTranscript: trimmedTranscript,
+                      });
                     }
                   }
                 })
@@ -1763,6 +1810,18 @@ export function createManagedLiveWebSocketController(
         });
       } else if (msgType === 'audio.interrupt') {
         transport.interruptOutput();
+      } else if (msgType === 'voice.switch' && typeof parsed.voice === 'string') {
+        const prevVoice = transport.currentVoiceName ?? voiceName;
+        const resolved =
+          normalizeExactHi0VoiceId(parsed.voice) ?? resolveHi0VoiceSelection(parsed.voice, prevVoice);
+        if (resolved) {
+          if (deps.executeSystemControl && resolved !== prevVoice) {
+            void deps.executeSystemControl({ voice: resolved }, prevVoice).catch(() => undefined);
+          }
+          void applyExternalVoiceSwitch(resolved, {
+            announce: parsed.announce !== false,
+          });
+        }
       } else if (msgType === 'session.switch' && typeof parsed.sessionId === 'string') {
         const candidateId = parsed.sessionId.trim();
         if (candidateId && deps.host.getSession(candidateId)) {
@@ -1911,6 +1970,16 @@ export function createManagedLiveWebSocketController(
         void handleClientConnection(ws, url);
       });
       return true;
+    },
+    async switchActiveVoice(
+      nextVoice: string,
+      options?: { announce?: boolean },
+    ): Promise<number> {
+      if (closed || activeVoiceSwitchers.size === 0) return 0;
+      const results = await Promise.allSettled(
+        Array.from(activeVoiceSwitchers).map((fn) => fn(nextVoice, options)),
+      );
+      return results.filter((r) => r.status === 'fulfilled' && r.value).length;
     },
     async close(): Promise<void> {
       if (closed) return;

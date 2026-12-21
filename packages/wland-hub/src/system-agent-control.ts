@@ -155,10 +155,15 @@ export async function executeHi0SystemControl(
   if (patch.voice) {
     const effectiveCurrent = options?.currentVoice ?? prevLive.voice;
     nextVoice = resolveHi0VoiceSelection(patch.voice, effectiveCurrent) ?? patch.voice;
+    const voiceChanged = nextVoice !== effectiveCurrent;
     liveVoiceDirty = true;
-    changed.push('voice');
+    if (voiceChanged) {
+      changed.push('voice');
+    }
     const meta = HI0_LIVE_VOICE_CATALOG.find((v) => v.id === nextVoice);
     applied.voice = nextVoice;
+    applied.previousVoice = effectiveCurrent;
+    applied.voiceChanged = voiceChanged;
     if (meta) {
       applied.voiceLabel = meta.labelZh;
       applied.voiceGender = meta.gender;

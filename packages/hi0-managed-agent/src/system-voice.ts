@@ -83,6 +83,22 @@ export const HI0_LIVE_VOICE_CATALOG: readonly Hi0LiveVoiceDescriptor[] = [
   },
 ] as const;
 
+/**
+ * High-contrast generic rotation order: alternates female & male personas from default `Aoede`
+ * (`Aoede` -> `Charon` -> `Kore` -> `Puck` -> `Leda` -> `Fenrir` -> `Orus` -> `Zephyr`)
+ * so generic "change your voice / 换个音色" commands produce an unmistakable audible change.
+ */
+const GENERIC_VOICE_ROTATION: readonly Hi0LiveVoiceId[] = [
+  'Zephyr',
+  'Aoede',
+  'Charon',
+  'Kore',
+  'Puck',
+  'Leda',
+  'Fenrir',
+  'Orus',
+];
+
 const VOICE_BY_LOWER = new Map<string, Hi0LiveVoiceId>(
   HI0_LIVE_VOICE_CATALOG.map((v) => [v.id.toLowerCase(), v.id]),
 );
@@ -159,17 +175,14 @@ export function resolveHi0VoiceSelection(
     return pickRotatingVoice(['Aoede', 'Kore', 'Leda', 'Zephyr'], currentVoice);
   }
   if (
-    /next|different|another|switch|change|rotate|random|default|reset|换|切换|别的|其他|另一个|正常|自然|标准|默认/.test(
+    /next|different|another|switch|change|rotate|random|default|reset|换|切换|改|变|别的|其他|另一个|正常|自然|标准|默认/.test(
       lower,
     )
   ) {
     if (/default|reset|默认/.test(lower) && normalizeExactHi0VoiceId(currentVoice) !== DEFAULT_HI0_LIVE_VOICE) {
       return DEFAULT_HI0_LIVE_VOICE;
     }
-    return pickRotatingVoice(
-      HI0_LIVE_VOICE_CATALOG.map((v) => v.id),
-      currentVoice,
-    );
+    return pickRotatingVoice(GENERIC_VOICE_ROTATION, currentVoice);
   }
 
   return null;
@@ -394,6 +407,11 @@ const INSTANT_NEGATION_RE =
 
 const INSTANT_SUBTITLE_SUBJECT_RE = /(?:字幕|subtitle|subtitles|caption|captions)/i;
 
+const INSTANT_VOLUME_GUARD_RE =
+  /(?:音量|调大|调小|大声|小声|静音|太大声|太小声|volume|louder|quieter|softer|mute|unmute)/i;
+
+const INSTANT_HOWTO_GUARD_RE = /(?:怎么|如何|为什么|how\s+to|why\s+(?:is|are|do|does|can))/i;
+
 /**
  * Ultra-fast (`< 0.1ms`) high-precision detector for unambiguous direct Hi0 system commands
  * spoken over live audio (`audio.transcript.input`).
@@ -526,10 +544,12 @@ export function matchInstantLiveSystemReflex(
   // 4. Voice persona switch (fires ONLY on finalized utterance so upstream reconnect never cuts mid-sentence)
   if (
     options?.final &&
-    (/(?:换个|换一个|切换|换一种|换种|改一下|换成|switch|change).{0,10}(?:声音|语音|音色|口音|男声|女声|voice)/i.test(
+    !INSTANT_HOWTO_GUARD_RE.test(clean) &&
+    !INSTANT_VOLUME_GUARD_RE.test(compactZh) &&
+    (/(?:换|切换|改|变|调成|换成|switch|change).{0,10}(?:声音|语音|音色|嗓音|口音|男声|女声|voice)/i.test(
       compactZh,
     ) ||
-      /(?:换成|切换成|改用|switchto|usethat).{0,4}(?:zephyr|aoede|kore|leda|puck|charon|orus|fenrir)/i.test(
+      /(?:换成|切换成|改用|改回|用|switchto|use).{0,6}(?:zephyr|aoede|kore|leda|puck|charon|orus|fenrir)/i.test(
         compactZh,
       ))
   ) {

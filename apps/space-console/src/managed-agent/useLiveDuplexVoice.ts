@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import {
+  getPreferredLiveVoice,
+  normalizeClientLiveVoiceId,
   patchLiveSubtitleStyle,
   setPreferredLiveVoice,
   useLiveSubtitleStyle,
@@ -489,6 +491,7 @@ export function useLiveDuplexVoice(
   const startEpochRef = useRef<number>(0);
   const mountedRef = useRef<boolean>(true);
   const assistantTurnFinalRef = useRef<boolean>(false);
+  const serverConfirmedVoiceRef = useRef<Hi0ClientVoiceId>(getPreferredLiveVoice());
 
   const clearCaptionFadeTimers = useCallback(() => {
     if (userCaptionFadeTimerRef.current) {
@@ -847,9 +850,11 @@ export function useLiveDuplexVoice(
 
       // Open Hub Live WebSocket immediately at t=0 in parallel with microphone hardware acquisition
       // so TLS + Gemini Live handshake overlaps mic wake with zero cold-start penalty!
+      const initialVoice = getPreferredLiveVoice();
+      serverConfirmedVoiceRef.current = initialVoice;
       const wsUrl = buildManagedLiveWebSocketUrl(window.location.origin, {
         sessionId,
-        voice: preferredVoice,
+        voice: initialVoice,
         model: targetModel,
         binary: true,
       });
@@ -946,6 +951,10 @@ export function useLiveDuplexVoice(
               setActiveModel(msg.model);
             }
             if (typeof msg.voice === 'string' && msg.voice.trim()) {
+              const normVoice = normalizeClientLiveVoiceId(msg.voice.trim());
+              if (normVoice) {
+                serverConfirmedVoiceRef.current = normVoice;
+              }
               setPreferredLiveVoice(msg.voice.trim());
             }
             return;
@@ -1033,6 +1042,10 @@ export function useLiveDuplexVoice(
           }
           case 'live.voice.changed': {
             if (typeof msg.voice === 'string' && msg.voice.trim()) {
+              const normVoice = normalizeClientLiveVoiceId(msg.voice.trim());
+              if (normVoice) {
+                serverConfirmedVoiceRef.current = normVoice;
+              }
               setPreferredLiveVoice(msg.voice.trim());
             }
             return;
@@ -1461,7 +1474,6 @@ export function useLiveDuplexVoice(
       finalizeAssistantCaption,
       onOpenAgentSettings,
       preferredModel,
-      preferredVoice,
       releaseAllResources,
       sampleCurrentSpeakerRms,
       sessionId,
@@ -1495,6 +1507,25 @@ export function useLiveDuplexVoice(
     }
     void start();
   }, [start, status, stop]);
+
+  // Keep active Live Voice persona hot-synced whenever changed from Settings UI mid-call
+  useEffect(() => {
+    const sock = wsRef.current;
+    if (!sock || sock.readyState !== WebSocket.OPEN) return;
+    if (preferredVoice === serverConfirmedVoiceRef.current) return;
+    serverConfirmedVoiceRef.current = preferredVoice;
+    try {
+      sock.send(
+        JSON.stringify({
+          type: 'voice.switch',
+          voice: preferredVoice,
+          announce: true,
+        }),
+      );
+    } catch {
+      // Ignore send race
+    }
+  }, [preferredVoice]);
 
   // Keep active Live Voice target session synchronized if user creates/switches sessions
   useEffect(() => {

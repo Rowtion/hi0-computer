@@ -3071,4 +3071,170 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     const directExec = await executeHi0SystemControl({ openSettings: 'appearance' }, sysDeps);
     assert.equal(directExec.ok, true);
   });
+
+  it('auto-rotates blind same-voice configure_system calls, triggers new-voice confirmation without stale function_result, and hot-swaps active calls from Settings PUT & WS voice.switch', async () => {
+    const baseDir = makeTempDir('hub-voice-fix');
+    const workspaceDir = makeTempDir('ws-voice-fix');
+    const secretGeminiKey = 'AIzaSyVoiceSwitchRegression_777';
+
+    const upstreamCreates: Record<string, unknown>[] = [];
+    const upstreamInputs: Record<string, unknown>[] = [];
+    const upstreamFnResults: Array<{ connIdx: number; msg: Record<string, unknown> }> = [];
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+
+    upstreamWss.on('connection', (sock) => {
+      const connIdx = upstreamCreates.length;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          upstreamCreates.push(parsed);
+          sock.send(
+            JSON.stringify({
+              interaction_id: `v1_vfix_${upstreamCreates.length}`,
+              event_type: 'interaction.created',
+            }),
+          );
+          if (upstreamCreates.length === 1) {
+            setTimeout(() => {
+              // Reproduce the exact bug: active voice is Aoede, user asks generally to change tone,
+              // and the model blindly passes `voice: 'Aoede'`!
+              sock.send(
+                JSON.stringify({
+                  event_type: 'output.transcript.start',
+                  transcript_id: 'tr_u_same_voice',
+                  source: 'user',
+                }),
+              );
+              sock.send(
+                JSON.stringify({
+                  event_type: 'output.transcript.delta',
+                  transcript_id: 'tr_u_same_voice',
+                  text: '听起来太尖了，换个别的吧',
+                }),
+              );
+              sock.send(
+                JSON.stringify({
+                  event_type: 'output.transcript.stop',
+                  transcript_id: 'tr_u_same_voice',
+                }),
+              );
+              sock.send(
+                JSON.stringify({
+                  event_type: 'function_call',
+                  call_id: 'fc_blind_aoede',
+                  name: 'configure_system',
+                  arguments: { voice: 'Aoede' },
+                }),
+              );
+            }, 20);
+          }
+        } else if (parsed.event_type === 'input') {
+          upstreamInputs.push(parsed);
+        } else if (parsed.event_type === 'function_result') {
+          upstreamFnResults.push({ connIdx, msg: parsed });
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: secretGeminiKey,
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const liveEvents: Record<string, unknown>[] = [];
+    const liveWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live?binary=1`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (liveWs.readyState === WebSocket.OPEN) liveWs.close();
+    });
+    liveWs.on('message', (data, isBinary) => {
+      if (!isBinary) {
+        liveEvents.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+      }
+    });
+
+    // 1. Blind `configure_system({ voice: 'Aoede' })` while on Aoede must auto-rotate to Charon,
+    //    reconnect upstream with Charon, flush old audio via audio.barge_in, prompt Charon via `input`,
+    //    and NEVER send stale `fc_blind_aoede` function_result to the new socket!
+    await waitForCondition(
+      () =>
+        upstreamCreates.length >= 2 &&
+        upstreamInputs.length >= 1 &&
+        liveEvents.some((e) => e.type === 'live.voice.changed' && e.voice === 'Charon'),
+      3_000,
+      'blind same-voice tool call auto-rotated Aoede -> Charon and prompted new voice',
+    );
+    assert.deepEqual(upstreamCreates[0]?.generation_config, {
+      speech_config: [{ voice: 'Aoede' }],
+    });
+    assert.deepEqual(upstreamCreates[1]?.generation_config, {
+      speech_config: [{ voice: 'Charon' }],
+    });
+    assert.match(String(upstreamCreates[1]?.system_instruction), /current_voice: Charon/);
+    assert.ok(liveEvents.some((e) => e.type === 'audio.barge_in'));
+    assert.equal(
+      upstreamFnResults.filter((r) => r.connIdx >= 1).length,
+      0,
+      'Must never leak stale call_id function_result onto the brand-new voice socket',
+    );
+
+    // 2. Settings UI `PUT /api/system/preferences` mid-call hot-swaps active Live Voice to Fenrir!
+    const putRes = await fetch(`http://127.0.0.1:${hub.port}/api/system/preferences`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+      body: JSON.stringify({
+        liveVoice: { voice: 'Fenrir' },
+      }),
+    });
+    assert.equal(putRes.status, 200);
+    await waitForCondition(
+      () =>
+        upstreamCreates.length >= 3 &&
+        liveEvents.some((e) => e.type === 'live.voice.changed' && e.voice === 'Fenrir'),
+      3_000,
+      'PUT /api/system/preferences hot-swapped active Live Voice to Fenrir',
+    );
+    assert.deepEqual(upstreamCreates[2]?.generation_config, {
+      speech_config: [{ voice: 'Fenrir' }],
+    });
+
+    // 3. Direct browser WS `{ type: 'voice.switch', voice: 'Kore' }` hot-swaps immediately to Kore!
+    liveWs.send(JSON.stringify({ type: 'voice.switch', voice: 'Kore', announce: true }));
+    await waitForCondition(
+      () =>
+        upstreamCreates.length >= 4 &&
+        liveEvents.some((e) => e.type === 'live.voice.changed' && e.voice === 'Kore'),
+      3_000,
+      'WS voice.switch hot-swapped active Live Voice to Kore',
+    );
+    assert.deepEqual(upstreamCreates[3]?.generation_config, {
+      speech_config: [{ voice: 'Kore' }],
+    });
+  });
 });

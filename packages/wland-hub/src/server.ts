@@ -119,7 +119,10 @@ import {
 } from './connectors/index.js';
 import { createConnectorRouteController } from './routes/connector-routes.js';
 import { createManagedAgentRouteController } from './routes/managed-agent-routes.js';
-import { createManagedLiveWebSocketController } from './managed-live-ws.js';
+import {
+  createManagedLiveWebSocketController,
+  type ManagedLiveWebSocketController,
+} from './managed-live-ws.js';
 import {
   createHi0SystemSettingsTool,
   executeHi0SystemControl,
@@ -2062,6 +2065,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     sendJson,
   });
 
+  let managedLiveWsRef: ManagedLiveWebSocketController | null = null;
+
   const handleSystemRoutes = createSystemRouteHandler({
     wallpaperDir,
     preferencesStorePath,
@@ -2141,6 +2146,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
         ...(subtitles ? { subtitles } : {}),
         source,
       });
+      if (voice && source !== 'live-voice') {
+        void managedLiveWsRef?.switchActiveVoice(voice, { announce: true });
+      }
     },
     readJsonBody: (req) => readJsonBody(req),
     sendJson,
@@ -2212,6 +2220,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
         subtitles,
         source,
       });
+      if (voice && source !== 'live-voice') {
+        void managedLiveWsRef?.switchActiveVoice(voice, { announce: true });
+      }
     },
     getOrbStyle: () => desktopBridgeRef?.getDesktopCustomization().orbStyle ?? null,
     updateOrbStyle: (patch) =>
@@ -4038,6 +4049,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       });
     },
   });
+  managedLiveWsRef = managedLiveWs;
 
   httpServer.on('upgrade', (req, socket, head) => {
     socket.on('error', () => {

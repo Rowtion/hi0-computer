@@ -1752,8 +1752,11 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(resolveHi0VoiceSelection('换个温柔点的声音', 'Aoede'), 'Leda');
     assert.equal(resolveHi0VoiceSelection('换个男声', 'Puck'), 'Charon');
     assert.equal(resolveHi0VoiceSelection('换一个声音', 'Zephyr'), 'Aoede');
+    // High-contrast generic rotation from default female Aoede -> deep male Charon
+    assert.equal(resolveHi0VoiceSelection('可以改你的音色吗？音色。', 'Aoede'), 'Charon');
+    assert.equal(resolveHi0VoiceSelection('换个音色', 'Charon'), 'Kore');
 
-    // Sub-5ms local system reflex matcher (partial subtitles/theme/wallpaper + final-only voice + negation safety)
+    // Sub-5ms local system reflex matcher (partial subtitles/theme/wallpaper + final-only voice + negation/volume safety)
     const fastSub = matchInstantLiveSystemReflex('你可以把字幕调大一点', 'Aoede', { final: false });
     assert.equal(fastSub?.category, 'subtitles');
     assert.deepEqual(fastSub?.patch, { subtitles: { sizeAction: 'increase' } });
@@ -1776,6 +1779,20 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.deepEqual(matchInstantLiveSystemReflex('换个男声', 'Aoede', { final: true })?.patch, {
       voice: 'Puck',
     });
+    assert.deepEqual(
+      matchInstantLiveSystemReflex('可以改你的音色吗？音色。', 'Aoede', { final: true })?.patch,
+      { voice: 'Charon' },
+    );
+    assert.equal(
+      matchInstantLiveSystemReflex('把声音调大一点', 'Aoede', { final: true }),
+      null,
+      'Volume adjustment must never be mistaken for voice persona switch',
+    );
+    assert.equal(
+      matchInstantLiveSystemReflex('怎么改音色', 'Aoede', { final: true }),
+      null,
+      'How-to question must not auto-switch voice persona',
+    );
 
     // Natural Chinese/English subtitle patches (action / size / fontSize)
     assert.deepEqual(normalizeSubtitleStylePatch({ action: 'increase_size' }), {
@@ -1814,9 +1831,14 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.match(LIVE_VOICE_SYSTEM_INSTRUCTION, /configure_system/);
 
     const createPayloads: Array<Record<string, unknown>> = [];
+    const inputPayloads: Array<Record<string, unknown>> = [];
+    const fnResultsByConn: Array<Array<Record<string, unknown>>> = [];
     const appliedSystemPatches: Hi0SystemControlPatch[] = [];
+    const emittedEvents: ManagedDuplexAudioEvent[] = [];
 
     const mockServer = await startMockWsServer((peer, hooks) => {
+      const connIdx = fnResultsByConn.length;
+      fnResultsByConn.push([]);
       hooks.onJson((msg) => {
         if (msg.event_type === 'interaction.create') {
           createPayloads.push(msg);
@@ -1834,6 +1856,10 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
               });
             }, 15);
           }
+        } else if (msg.event_type === 'input') {
+          inputPayloads.push(msg);
+        } else if (msg.event_type === 'function_result') {
+          fnResultsByConn[connIdx]?.push(msg);
         }
       });
     });
@@ -1859,6 +1885,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       },
     });
     cleanups.push(() => transport.detach());
+    transport.subscribe((ev) => emittedEvents.push(ev));
 
     await transport.attach({ sessionId: 'msess_sys_voice', voiceName: 'Aoede' }, () => ({
       sessionId: 'msess_sys_voice',
@@ -1869,6 +1896,8 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.deepEqual(createPayloads[0]?.generation_config, {
       speech_config: [{ voice: 'Aoede' }],
     });
+    assert.match(String(createPayloads[0]?.system_instruction), /current_voice: Aoede/);
+    assert.ok(String(createPayloads[0]?.system_instruction).length < 950);
 
     await waitForCondition(
       () => appliedSystemPatches.length === 1,
@@ -1878,13 +1907,31 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(appliedSystemPatches[0]?.voice, 'Puck');
     assert.equal(appliedSystemPatches[0]?.theme, 'dark');
 
-    const switched = await transport.switchVoice('Puck');
+    const switched = await transport.switchVoice('Puck', {
+      announce: true,
+      userTranscript: '换个男声',
+    });
     assert.equal(switched, true);
     assert.equal(transport.currentVoiceName, 'Puck');
     assert.equal(createPayloads.length, 2);
     assert.deepEqual(createPayloads[1]?.generation_config, {
       speech_config: [{ voice: 'Puck' }],
     });
+    assert.match(String(createPayloads[1]?.system_instruction), /current_voice: Puck/);
+    assert.ok(
+      emittedEvents.some((ev) => ev.type === 'audio.barge_in'),
+      'switchVoice must emit audio.barge_in to clear stale old-voice playback',
+    );
+    await waitForCondition(
+      () => inputPayloads.length === 1,
+      1_000,
+      'interactions_live input confirmation prompt sent on new voice socket',
+    );
+    assert.ok(
+      Array.isArray(inputPayloads[0]?.content) &&
+        String((inputPayloads[0]?.content as Array<{ text?: string }>)[0]?.text ?? '').includes('Puck'),
+      'New interactions_live socket must receive confirmation prompt naming the new voice',
+    );
     await transport.detach();
   });
 });
