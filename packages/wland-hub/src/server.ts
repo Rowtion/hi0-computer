@@ -3992,6 +3992,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getVmStatus: options.vm ? () => options.vm!.status() : undefined,
     getDefaultVoice: () =>
       normalizePersistedLiveVoicePreferences(systemPreferences.liveVoice).voice,
+    getDefaultVoiceModel: () =>
+      normalizePersistedLiveVoicePreferences(systemPreferences.liveVoice).model,
     executeSystemControl: (patch, currentVoice) =>
       executeHi0SystemControl(patch, systemControlDeps, {
         currentVoice,

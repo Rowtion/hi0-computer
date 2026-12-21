@@ -22,7 +22,7 @@ export interface Hi0LiveVoiceDescriptor {
   labelZh: string;
 }
 
-export const DEFAULT_HI0_LIVE_VOICE: Hi0LiveVoiceId = 'Zephyr';
+export const DEFAULT_HI0_LIVE_VOICE: Hi0LiveVoiceId = 'Aoede';
 
 export const HI0_LIVE_VOICE_CATALOG: readonly Hi0LiveVoiceDescriptor[] = [
   {
@@ -381,4 +381,167 @@ export function normalizeHi0SystemControlPatch(
   }
 
   return hasField ? patch : null;
+}
+
+export interface InstantLiveSystemReflexMatch {
+  category: 'subtitles' | 'theme' | 'wallpaper' | 'voice';
+  signature: string;
+  patch: Hi0SystemControlPatch;
+}
+
+const INSTANT_NEGATION_RE =
+  /(?:不要|别|不用|不必|不想|没必要|别帮我|don't|do not|dont|never).{0,12}(?:放大|调大|变大|缩小|调小|变小|隐藏|关闭|关掉|切换|换|改|bigger|larger|smaller|hide|switch|change)/i;
+
+const INSTANT_SUBTITLE_SUBJECT_RE = /(?:字幕|subtitle|subtitles|caption|captions)/i;
+
+/**
+ * Ultra-fast (`< 0.1ms`) high-precision detector for unambiguous direct Hi0 system commands
+ * spoken over live audio (`audio.transcript.input`).
+ *
+ * Enables Skydive-speed visual response (subtitles/theme/wallpaper react *before* the user
+ * even finishes speaking or waits for cloud VAD silence timeout), while returning a stable
+ * `category` + `signature` so the subsequent model `function_call` deduplicates cleanly
+ * without double-applying relative steps like `increase` / `decrease`.
+ */
+export function matchInstantLiveSystemReflex(
+  rawTranscript: string,
+  currentVoice?: string | null,
+  options?: { final?: boolean },
+): InstantLiveSystemReflexMatch | null {
+  const clean = rawTranscript.replace(/\s+/g, ' ').trim();
+  if (clean.length < 3 || INSTANT_NEGATION_RE.test(clean)) {
+    return null;
+  }
+  const compactZh = clean.replace(/\s+/g, '');
+
+  // 1. Live Subtitles (fires on both partial & final transcripts for sub-100ms Skydive feel!)
+  if (INSTANT_SUBTITLE_SUBJECT_RE.test(clean) || INSTANT_SUBTITLE_SUBJECT_RE.test(compactZh)) {
+    const subPatch: LiveSubtitleStylePatch = {};
+    const sigParts: string[] = [];
+
+    const pxMatch = /(?:字幕|subtitle|caption)[^\d]{0,12}(\d{2})\s*(?:px|像素|号)?/i.exec(compactZh);
+    if (pxMatch) {
+      const parsed = Number(pxMatch[1]);
+      if (Number.isFinite(parsed) && parsed >= 16 && parsed <= 64) {
+        subPatch.fontSizePx = parsed;
+        sigParts.push(`px:${parsed}`);
+      }
+    }
+
+    if (subPatch.fontSizePx === undefined) {
+      if (
+        /(?:放大|调大|变大|加大|大一点|大些|更大|再大|调高|bigger|larger|increase|enlarge)/i.test(
+          compactZh,
+        )
+      ) {
+        subPatch.sizeAction = 'increase';
+        sigParts.push('size:inc');
+      } else if (
+        /(?:缩小|调小|变小|减小|小一点|小些|更小|再小|调低|smaller|decrease|shrink)/i.test(
+          compactZh,
+        )
+      ) {
+        subPatch.sizeAction = 'decrease';
+        sigParts.push('size:dec');
+      } else if (/(?:恢复默认|默认大小|重置|还原|reset)/i.test(compactZh)) {
+        subPatch.reset = true;
+        sigParts.push('reset');
+      }
+    }
+
+    if (/(?:隐藏|关掉|关闭|取消|不显示|hide|turnoff|disable)/i.test(compactZh)) {
+      subPatch.visible = false;
+      sigParts.push('vis:0');
+    } else if (/(?:显示|打开|开启|show|turnon|enable)/i.test(compactZh)) {
+      subPatch.visible = true;
+      sigParts.push('vis:1');
+    }
+
+    if (/(?:放|移|改|调|到|在|move|put).{0,6}(?:底部|下面|下方|bottom)/i.test(compactZh)) {
+      subPatch.placement = 'bottom';
+      sigParts.push('pos:bottom');
+    } else if (/(?:放|移|改|调|到|在|move|put).{0,6}(?:顶部|上面|上方|top)/i.test(compactZh)) {
+      subPatch.placement = 'top';
+      sigParts.push('pos:top');
+    }
+
+    const colorMatch =
+      /(?:改成|换成|调成|变成|设为|颜色|color|set).{0,6}(红色|黄色|金色|橙色|白色|黑色|蓝色|青色|绿色|紫色|粉色|默认|auto|red|yellow|amber|gold|orange|white|black|blue|cyan|green|purple|pink)/i.exec(
+        compactZh,
+      );
+    if (colorMatch && colorMatch[1]) {
+      const normColor = normalizeSubtitleStylePatch({ color: colorMatch[1] })?.color;
+      if (normColor) {
+        subPatch.color = normColor;
+        sigParts.push(`color:${normColor}`);
+      }
+    }
+
+    if (sigParts.length > 0) {
+      return {
+        category: 'subtitles',
+        signature: `subtitles:${sigParts.join('|')}`,
+        patch: { subtitles: subPatch },
+      };
+    }
+  }
+
+  // 2. Theme (instant light/dark switch)
+  if (
+    /(?:切换|改成|换成|调成|变成|打开|开启|switch|change|set).{0,8}(?:深色|暗色|暗黑|夜间|dark)(?:模式|主题|mode|theme)?/i.test(
+      compactZh,
+    )
+  ) {
+    return {
+      category: 'theme',
+      signature: 'theme:dark',
+      patch: { theme: 'dark' },
+    };
+  }
+  if (
+    /(?:切换|改成|换成|调成|变成|打开|开启|switch|change|set).{0,8}(?:浅色|亮色|日间|白天|light)(?:模式|主题|mode|theme)?/i.test(
+      compactZh,
+    )
+  ) {
+    return {
+      category: 'theme',
+      signature: 'theme:light',
+      patch: { theme: 'light' },
+    };
+  }
+
+  // 3. Wallpaper (instant switch)
+  if (
+    /(?:换一张|换个|换一下|切换|随机换|换张|change|switch|next).{0,6}(?:壁纸|桌面背景|wallpaper)/i.test(
+      compactZh,
+    )
+  ) {
+    return {
+      category: 'wallpaper',
+      signature: 'wallpaper:random',
+      patch: { wallpaper: 'random' },
+    };
+  }
+
+  // 4. Voice persona switch (fires ONLY on finalized utterance so upstream reconnect never cuts mid-sentence)
+  if (
+    options?.final &&
+    (/(?:换个|换一个|切换|换一种|换种|改一下|换成|switch|change).{0,10}(?:声音|语音|音色|口音|男声|女声|voice)/i.test(
+      compactZh,
+    ) ||
+      /(?:换成|切换成|改用|switchto|usethat).{0,4}(?:zephyr|aoede|kore|leda|puck|charon|orus|fenrir)/i.test(
+        compactZh,
+      ))
+  ) {
+    const resolved = resolveHi0VoiceSelection(clean, currentVoice);
+    if (resolved) {
+      return {
+        category: 'voice',
+        signature: `voice:${resolved}`,
+        patch: { voice: resolved },
+      };
+    }
+  }
+
+  return null;
 }

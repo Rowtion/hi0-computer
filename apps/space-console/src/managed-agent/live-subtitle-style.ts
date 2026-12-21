@@ -491,8 +491,8 @@ export type Hi0ClientVoiceId =
   | 'Orus'
   | 'Fenrir';
 
-export const DEFAULT_CLIENT_LIVE_VOICE: Hi0ClientVoiceId = 'Zephyr';
-export const LIVE_VOICE_PERSONA_STORAGE_KEY = 'hi0.liveVoice.voice';
+export const DEFAULT_CLIENT_LIVE_VOICE: Hi0ClientVoiceId = 'Aoede';
+export const LIVE_VOICE_PERSONA_STORAGE_KEY = 'hi0.liveVoice.voice.v2';
 
 export const CLIENT_LIVE_VOICE_IDS: readonly Hi0ClientVoiceId[] = [
   'Zephyr',

@@ -43,7 +43,7 @@ export function normalizePersistedLiveVoicePreferences(
 ): PersistedLiveVoicePreferences {
   const baseVoice = normalizeExactHi0VoiceId(fallback?.voice) ?? DEFAULT_HI0_LIVE_VOICE;
   const baseModel: 'gemini-live-duplex-1' | 'gemini-live-1' =
-    fallback?.model === 'gemini-live-1' ? 'gemini-live-1' : 'gemini-live-duplex-1';
+    fallback?.model === 'gemini-live-duplex-1' ? 'gemini-live-duplex-1' : 'gemini-live-1';
   const baseSubtitles: LiveSubtitleStyle = fallback?.subtitles
     ? applySubtitleStylePatch(
         { ...DEFAULT_LIVE_SUBTITLE_STYLE },

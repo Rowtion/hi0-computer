@@ -9,6 +9,7 @@ import {
   GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES,
   GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
   GeminiLiveDuplexTransport,
+  matchInstantLiveSystemReflex,
   normalizeHi0UiDocument,
   splitProgressiveOutputDeltas,
   wrapCanonicalHi0UiMarkdownFence,
@@ -88,6 +89,7 @@ export interface ManagedLiveWebSocketDeps {
   stageVisionIntervalMs?: number;
   createUpstreamWebSocket?: (url: string) => LiveWebSocketLike;
   getDefaultVoice?: () => string | undefined;
+  getDefaultVoiceModel?: () => 'gemini-live-duplex-1' | 'gemini-live-1' | undefined;
   executeSystemControl?: (
     patch: Hi0SystemControlPatch,
     currentVoice?: string | null,
@@ -370,7 +372,10 @@ export function createManagedLiveWebSocketController(
       url.searchParams.get('voice')?.trim() ||
       deps.getDefaultVoice?.()?.trim() ||
       DEFAULT_HI0_LIVE_VOICE;
-    const requestedModel = url.searchParams.get('model')?.trim() || undefined;
+    const requestedModel =
+      url.searchParams.get('model')?.trim() ||
+      deps.getDefaultVoiceModel?.()?.trim() ||
+      undefined;
     const preferredModeParam = url.searchParams.get('mode')?.trim();
     const preferredMode =
       preferredModeParam === 'interactions_live' || preferredModeParam === 'bidi'
@@ -450,6 +455,24 @@ export function createManagedLiveWebSocketController(
     const discoveredPageSummariesByUrl = new Map<string, SynthesizableStageSource>();
     const rollingMicChunks: Buffer[] = [];
     let rollingMicBytes = 0;
+    const utteranceFastReflexCategories = new Set<string>();
+    const recentFastReflexByCategory = new Map<
+      string,
+      { at: number; signature: string; result: Record<string, unknown> }
+    >();
+    const FAST_REFLEX_DEDUPE_WINDOW_MS = 5_000;
+
+    const getRecentFastReflex = (
+      category: string,
+    ): { at: number; signature: string; result: Record<string, unknown> } | null => {
+      const entry = recentFastReflexByCategory.get(category);
+      if (!entry) return null;
+      if (Date.now() - entry.at > FAST_REFLEX_DEDUPE_WINDOW_MS) {
+        recentFastReflexByCategory.delete(category);
+        return null;
+      }
+      return entry;
+    };
 
     const recordRollingMicChunk = (rawPcm: Uint8Array | string): void => {
       const buf =
@@ -830,6 +853,14 @@ export function createManagedLiveWebSocketController(
         },
         desktopInput: (input) => reflexActuators.desktopInput(input),
         configureSubtitles: async ({ patch }) => {
+          const cached = getRecentFastReflex('subtitles');
+          if (cached) {
+            return {
+              applied: true,
+              alreadyAppliedImmediately: true,
+              ...cached.result,
+            };
+          }
           const sysRes = deps.executeSystemControl
             ? await deps.executeSystemControl({ subtitles: patch }, transport.currentVoiceName)
             : null;
@@ -847,18 +878,71 @@ export function createManagedLiveWebSocketController(
         },
         configureSystem: async ({ patch }) => {
           const prevVoice = transport.currentVoiceName ?? voiceName;
+          const filteredPatch: Hi0SystemControlPatch = { ...patch };
+          const alreadyApplied: Record<string, unknown> = {};
+
+          if (filteredPatch.subtitles) {
+            const cachedSub = getRecentFastReflex('subtitles');
+            if (cachedSub) {
+              delete filteredPatch.subtitles;
+              Object.assign(alreadyApplied, cachedSub.result);
+            }
+          }
+          if (filteredPatch.theme) {
+            const cachedTheme = getRecentFastReflex('theme');
+            if (cachedTheme) {
+              delete filteredPatch.theme;
+              Object.assign(alreadyApplied, cachedTheme.result);
+            }
+          }
+          if (filteredPatch.wallpaper) {
+            const cachedWp = getRecentFastReflex('wallpaper');
+            if (cachedWp) {
+              delete filteredPatch.wallpaper;
+              Object.assign(alreadyApplied, cachedWp.result);
+            }
+          }
+          if (filteredPatch.voice) {
+            const cachedVoice = getRecentFastReflex('voice');
+            if (cachedVoice) {
+              delete filteredPatch.voice;
+              Object.assign(alreadyApplied, cachedVoice.result);
+            }
+          }
+
+          const hasRemainingMutation = Boolean(
+            filteredPatch.inspect ||
+              filteredPatch.voice ||
+              filteredPatch.voiceModel ||
+              filteredPatch.subtitles ||
+              filteredPatch.theme ||
+              filteredPatch.wallpaper ||
+              filteredPatch.language ||
+              filteredPatch.orbPreset ||
+              filteredPatch.orbEyeStyle ||
+              filteredPatch.openSettings,
+          );
+
+          if (!hasRemainingMutation && Object.keys(alreadyApplied).length > 0) {
+            return {
+              applied: true,
+              alreadyAppliedImmediately: true,
+              ...alreadyApplied,
+            };
+          }
+
           const sysRes = deps.executeSystemControl
-            ? await deps.executeSystemControl(patch, prevVoice)
+            ? await deps.executeSystemControl(filteredPatch, prevVoice)
             : {
                 ok: true,
-                ...(patch.voice ? { voice: patch.voice } : {}),
-                ...(patch.subtitles ? { subtitles: patch.subtitles } : {}),
+                ...(filteredPatch.voice ? { voice: filteredPatch.voice } : {}),
+                ...(filteredPatch.subtitles ? { subtitles: filteredPatch.subtitles } : {}),
               };
-          if (patch.subtitles) {
+          if (filteredPatch.subtitles) {
             sendSafeJson(clientWs, {
               type: 'live.subtitles.style',
               sessionId: activeSessionId,
-              patch: patch.subtitles,
+              patch: filteredPatch.subtitles,
               ...(sysRes.subtitles ? { style: sysRes.subtitles } : {}),
               timestamp: Date.now(),
             });
@@ -866,7 +950,7 @@ export function createManagedLiveWebSocketController(
           const nextVoice =
             typeof sysRes.voice === 'string' && sysRes.voice.trim()
               ? sysRes.voice.trim()
-              : patch.voice;
+              : filteredPatch.voice;
           if (nextVoice) {
             sendSafeJson(clientWs, {
               type: 'live.voice.changed',
@@ -884,6 +968,7 @@ export function createManagedLiveWebSocketController(
           }
           return {
             applied: true,
+            ...alreadyApplied,
             ...sysRes,
           };
         },
@@ -1416,6 +1501,74 @@ export function createManagedLiveWebSocketController(
           const trimmedTranscript = cleanTranscript.trim();
           if (trimmedTranscript) {
             latestUserSpeechTranscript = trimmedTranscript;
+
+            // Skydive-speed (< 5ms) local system reflex on direct subtitle/theme/wallpaper/voice commands
+            // so visual UI changes react immediately before cloud VAD silence timeout finishes!
+            const instantMatch = matchInstantLiveSystemReflex(
+              trimmedTranscript,
+              transport.currentVoiceName ?? voiceName,
+              { final: ev.final },
+            );
+            if (instantMatch && !utteranceFastReflexCategories.has(instantMatch.category)) {
+              utteranceFastReflexCategories.add(instantMatch.category);
+              const prevVoiceBeforeReflex = transport.currentVoiceName ?? voiceName;
+              const reflexPromise = deps.executeSystemControl
+                ? deps.executeSystemControl(instantMatch.patch, prevVoiceBeforeReflex)
+                : Promise.resolve<Record<string, unknown>>({
+                    ok: true,
+                    ...(instantMatch.patch.subtitles ? { subtitles: instantMatch.patch.subtitles } : {}),
+                    ...(instantMatch.patch.voice ? { voice: instantMatch.patch.voice } : {}),
+                  });
+              // Record provisional dedupe slot immediately so a tool call arriving mid-flight never double-applies
+              recentFastReflexByCategory.set(instantMatch.category, {
+                at: Date.now(),
+                signature: instantMatch.signature,
+                result: { ok: true, applied: true },
+              });
+              void reflexPromise
+                .then((sysRes) => {
+                  if (cleanedUp) return;
+                  recentFastReflexByCategory.set(instantMatch.category, {
+                    at: Date.now(),
+                    signature: instantMatch.signature,
+                    result: sysRes,
+                  });
+                  if (instantMatch.patch.subtitles) {
+                    sendSafeJson(clientWs, {
+                      type: 'live.subtitles.style',
+                      sessionId: activeSessionId,
+                      patch: instantMatch.patch.subtitles,
+                      ...(sysRes.subtitles ? { style: sysRes.subtitles } : {}),
+                      timestamp: Date.now(),
+                    });
+                  }
+                  const nextVoice =
+                    typeof sysRes.voice === 'string' && sysRes.voice.trim()
+                      ? sysRes.voice.trim()
+                      : instantMatch.patch.voice;
+                  if (nextVoice) {
+                    sendSafeJson(clientWs, {
+                      type: 'live.voice.changed',
+                      sessionId: activeSessionId,
+                      voice: nextVoice,
+                      timestamp: Date.now(),
+                    });
+                    if (nextVoice !== prevVoiceBeforeReflex) {
+                      setTimeout(() => {
+                        if (!cleanedUp) {
+                          void transport.switchVoice(nextVoice);
+                        }
+                      }, 120).unref?.();
+                    }
+                  }
+                })
+                .catch(() => undefined);
+            }
+
+            if (ev.final) {
+              utteranceFastReflexCategories.clear();
+            }
+
             if (ev.final && trimmedTranscript !== lastPersistedUserTranscript) {
               flushPendingAssistantTranscripts();
               lastPersistedUserTranscript = trimmedTranscript;
@@ -1631,9 +1784,8 @@ export function createManagedLiveWebSocketController(
       }
     });
 
-    // Warm ShadowCompositor before attach when not under explicit privacy takeover so
-    // `open_windows_count` at t=0 reflects real Wayland surfaces even if shadow was idle-disconnected,
-    // skipping the expensive VM status subprocess completely whenever shadow is already connected.
+    // Warm ShadowCompositor asynchronously in the background so `transport.attach(...)`
+    // dials Google Live immediately at t=0ms with ZERO 450–950ms VM/shadow cold-start block!
     if (!isExplicitPrivacyTakeoverActive(deps.arbiter)) {
       const shadow = deps.getShadow?.();
       const shadowAlreadyConnected =
@@ -1641,10 +1793,12 @@ export function createManagedLiveWebSocketController(
         typeof shadow?.isConnected === 'function' &&
         shadow.isConnected();
       if (shadow && !shadowAlreadyConnected && typeof shadow.ensureConnected === 'function') {
-        const vmStatus = deps.getVmStatus ? await deps.getVmStatus().catch(() => null) : null;
-        if (vmStatus === null || Boolean(vmStatus.vmRunning && vmStatus.waylandReady)) {
-          await shadow.ensureConnected(450).catch(() => null);
-        }
+        void (async () => {
+          const vmStatus = deps.getVmStatus ? await deps.getVmStatus().catch(() => null) : null;
+          if (!cleanedUp && (vmStatus === null || Boolean(vmStatus.vmRunning && vmStatus.waylandReady))) {
+            await shadow.ensureConnected(450).catch(() => null);
+          }
+        })();
       }
     }
 

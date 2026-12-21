@@ -54,8 +54,8 @@ export type LiveVoiceStatus = 'idle' | 'connecting' | 'listening' | 'speaking' |
 
 export type PreferredLiveVoiceModel = 'gemini-live-duplex-1' | 'gemini-live-1';
 
-export const DEFAULT_LIVE_VOICE_MODEL: PreferredLiveVoiceModel = 'gemini-live-duplex-1';
-export const LIVE_VOICE_MODEL_STORAGE_KEY = 'hi0.liveVoice.model';
+export const DEFAULT_LIVE_VOICE_MODEL: PreferredLiveVoiceModel = 'gemini-live-1';
+export const LIVE_VOICE_MODEL_STORAGE_KEY = 'hi0.liveVoice.model.v2';
 
 export function readPersistedLiveVoiceModel(): PreferredLiveVoiceModel {
   try {
@@ -1316,7 +1316,62 @@ export function useLiveDuplexVoice(
       muteMonitor.connect(ctx.destination);
       muteMonitorGainRef.current = muteMonitor;
 
-      let workletAttached = false;
+      // Attach synchronous ScriptProcessorNode tap IMMEDIATELY (0ms async delay) so syllable #1
+      // enters PreOpenMicAudioBuffer the instant CoreAudio opens the mic, while AudioWorklet
+      // compiles in the background and hot-swaps seamlessly on its first PCM frame!
+      let workletActive = false;
+      const attachFallbackProcessor = () => {
+        if (legacyProcessorRef.current || workletActive || typeof ctx.createScriptProcessor !== 'function') {
+          return;
+        }
+        try {
+          const processor = ctx.createScriptProcessor(1024, 1, 1);
+          processor.onaudioprocess = (ev: AudioProcessingEvent) => {
+            if (workletActive) return;
+            const channel = ev.inputBuffer.getChannelData(0);
+            const rms = computeRmsEnergy(channel);
+            const frameDurationMs = Math.max(
+              10,
+              Math.round((channel.length / Math.max(8_000, ev.inputBuffer.sampleRate)) * 1_000),
+            );
+            const pcm16 = downsampleFloat32ToInt16Pcm(
+              channel,
+              ev.inputBuffer.sampleRate,
+              TARGET_INPUT_SAMPLE_RATE_HZ,
+            );
+            if (pcm16.byteLength > 0) {
+              handleCapturedMicFrame(pcm16.buffer as ArrayBuffer, rms, frameDurationMs);
+            }
+          };
+          micSource.connect(processor);
+          processor.connect(muteMonitor);
+          legacyProcessorRef.current = processor;
+        } catch {
+          // Ignore if ScriptProcessorNode is unavailable
+        }
+      };
+
+      attachFallbackProcessor();
+
+      // Subtle tactile 45ms mic-ready ping on playbackGain so the user hears the exact instant hardware capture is open
+      try {
+        const osc = ctx.createOscillator();
+        const pingGain = ctx.createGain();
+        const nowT = ctx.currentTime;
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(587.33, nowT);
+        osc.frequency.exponentialRampToValueAtTime(880, nowT + 0.045);
+        pingGain.gain.setValueAtTime(0.0001, nowT);
+        pingGain.gain.exponentialRampToValueAtTime(0.038, nowT + 0.01);
+        pingGain.gain.exponentialRampToValueAtTime(0.0001, nowT + 0.055);
+        osc.connect(pingGain);
+        pingGain.connect(playbackGain);
+        osc.start(nowT);
+        osc.stop(nowT + 0.06);
+      } catch {
+        // Non-fatal in mock/headless audio contexts
+      }
+
       if (
         ctx.audioWorklet &&
         typeof Blob !== 'undefined' &&
@@ -1324,55 +1379,48 @@ export function useLiveDuplexVoice(
       ) {
         const blob = new Blob([LIVE_MIC_WORKLET_SOURCE], { type: 'application/javascript' });
         const blobUrl = URL.createObjectURL(blob);
-        try {
-          await ctx.audioWorklet.addModule(blobUrl);
-          if (startEpochRef.current !== myEpoch || !mountedRef.current) {
-            releaseAllResources();
-            return;
-          }
-          const workletNode = new AudioWorkletNode(ctx, 'hi0-live-mic-capture');
-          workletNode.port.onmessage = (
-            ev: MessageEvent<{ pcmBuffer?: ArrayBuffer; rms?: number }>,
-          ) => {
-            const rms = typeof ev.data?.rms === 'number' ? ev.data.rms : 0;
-            if (ev.data?.pcmBuffer) {
-              handleCapturedMicFrame(ev.data.pcmBuffer, rms, 20);
-            } else if (rms > 0) {
-              micRmsRef.current = Math.max(micRmsRef.current, rms);
+        void (async () => {
+          try {
+            await ctx.audioWorklet.addModule(blobUrl);
+            if (
+              startEpochRef.current !== myEpoch ||
+              !mountedRef.current ||
+              audioCtxRef.current !== ctx
+            ) {
+              return;
             }
-          };
-          micSource.connect(workletNode);
-          workletNode.connect(muteMonitor);
-          workletNodeRef.current = workletNode;
-          workletAttached = true;
-        } catch {
-          workletAttached = false;
-        } finally {
-          URL.revokeObjectURL(blobUrl);
-        }
-      }
-
-      if (!workletAttached) {
-        const processor = ctx.createScriptProcessor(2048, 1, 1);
-        processor.onaudioprocess = (ev: AudioProcessingEvent) => {
-          const channel = ev.inputBuffer.getChannelData(0);
-          const rms = computeRmsEnergy(channel);
-          const frameDurationMs = Math.max(
-            10,
-            Math.round((channel.length / Math.max(8_000, ev.inputBuffer.sampleRate)) * 1_000),
-          );
-          const pcm16 = downsampleFloat32ToInt16Pcm(
-            channel,
-            ev.inputBuffer.sampleRate,
-            TARGET_INPUT_SAMPLE_RATE_HZ,
-          );
-          if (pcm16.byteLength > 0) {
-            handleCapturedMicFrame(pcm16.buffer as ArrayBuffer, rms, frameDurationMs);
+            const workletNode = new AudioWorkletNode(ctx, 'hi0-live-mic-capture');
+            workletNode.port.onmessage = (
+              ev: MessageEvent<{ pcmBuffer?: ArrayBuffer; rms?: number }>,
+            ) => {
+              if (!workletActive) {
+                workletActive = true;
+                if (legacyProcessorRef.current) {
+                  try {
+                    legacyProcessorRef.current.onaudioprocess = null;
+                    legacyProcessorRef.current.disconnect();
+                  } catch {
+                    // Ignore
+                  }
+                  legacyProcessorRef.current = null;
+                }
+              }
+              const rms = typeof ev.data?.rms === 'number' ? ev.data.rms : 0;
+              if (ev.data?.pcmBuffer) {
+                handleCapturedMicFrame(ev.data.pcmBuffer, rms, 20);
+              } else if (rms > 0) {
+                micRmsRef.current = Math.max(micRmsRef.current, rms);
+              }
+            };
+            micSource.connect(workletNode);
+            workletNode.connect(muteMonitor);
+            workletNodeRef.current = workletNode;
+          } catch {
+            // Keep ScriptProcessorNode running seamlessly
+          } finally {
+            URL.revokeObjectURL(blobUrl);
           }
-        };
-        micSource.connect(processor);
-        processor.connect(muteMonitor);
-        legacyProcessorRef.current = processor;
+        })();
       }
 
       // Microphone + lossless pre-roll buffer are now open and recording every spoken syllable!

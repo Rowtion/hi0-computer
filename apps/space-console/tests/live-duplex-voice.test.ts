@@ -903,8 +903,8 @@ test('Live voice persona store and bilingual subtitle style patch normalization 
   } = await import('../src/managed-agent/live-subtitle-style');
   const { buildManagedLiveWebSocketUrl } = await import('../src/managed-agent/useLiveDuplexVoice');
 
-  assert.equal(DEFAULT_CLIENT_LIVE_VOICE, 'Zephyr');
-  assert.equal(LIVE_VOICE_PERSONA_STORAGE_KEY, 'hi0.liveVoice.voice');
+  assert.equal(DEFAULT_CLIENT_LIVE_VOICE, 'Aoede');
+  assert.equal(LIVE_VOICE_PERSONA_STORAGE_KEY, 'hi0.liveVoice.voice.v2');
   assert.equal(CLIENT_LIVE_VOICE_IDS.length, 8);
   assert.equal(normalizeClientLiveVoiceId('aoede'), 'Aoede');
   assert.equal(normalizeClientLiveVoiceId('unknown-voice'), null);
@@ -914,7 +914,7 @@ test('Live voice persona store and bilingual subtitle style patch normalization 
   const wsUrl = buildManagedLiveWebSocketUrl('http://127.0.0.1:17788', {
     sessionId: 'sess_v1',
     voice: getPreferredLiveVoice(),
-    model: 'gemini-live-duplex-1',
+    model: 'gemini-live-1',
     binary: true,
   });
   assert.match(wsUrl, /voice=Puck/);

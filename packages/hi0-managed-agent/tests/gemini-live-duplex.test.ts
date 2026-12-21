@@ -20,6 +20,7 @@ import {
   GEMINI_LIVE_SILENCE_20MS_BYTES,
   GeminiLiveDuplexTransport,
   ManagedDuplexSidecar,
+  matchInstantLiveSystemReflex,
   normalizeLiveVisualOutputInput,
   normalizeExactHi0VoiceId,
   normalizeHi0SystemControlPatch,
@@ -1745,12 +1746,36 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
 
   it('passes Interactions Live speech_config voice, hot-switches voice mid-call, and normalizes bilingual system & subtitle patches', async () => {
     const catalog: readonly Hi0LiveVoiceDescriptor[] = HI0_LIVE_VOICE_CATALOG;
-    assert.equal(DEFAULT_HI0_LIVE_VOICE, 'Zephyr');
+    assert.equal(DEFAULT_HI0_LIVE_VOICE, 'Aoede');
     assert.equal(catalog.length, 8);
     assert.equal(normalizeExactHi0VoiceId('aoede'), 'Aoede');
     assert.equal(resolveHi0VoiceSelection('换个温柔点的声音', 'Aoede'), 'Leda');
     assert.equal(resolveHi0VoiceSelection('换个男声', 'Puck'), 'Charon');
     assert.equal(resolveHi0VoiceSelection('换一个声音', 'Zephyr'), 'Aoede');
+
+    // Sub-5ms local system reflex matcher (partial subtitles/theme/wallpaper + final-only voice + negation safety)
+    const fastSub = matchInstantLiveSystemReflex('你可以把字幕调大一点', 'Aoede', { final: false });
+    assert.equal(fastSub?.category, 'subtitles');
+    assert.deepEqual(fastSub?.patch, { subtitles: { sizeAction: 'increase' } });
+    assert.equal(
+      matchInstantLiveSystemReflex('不要把字幕调大', 'Aoede', { final: true }),
+      null,
+      'Negated subtitle command must never trigger instant reflex',
+    );
+    assert.deepEqual(matchInstantLiveSystemReflex('切换深色模式', 'Aoede')?.patch, {
+      theme: 'dark',
+    });
+    assert.deepEqual(matchInstantLiveSystemReflex('换一张壁纸', 'Aoede')?.patch, {
+      wallpaper: 'random',
+    });
+    assert.equal(
+      matchInstantLiveSystemReflex('换个男声', 'Aoede', { final: false }),
+      null,
+      'Voice switch must wait for final transcript so reconnect never cuts mid-sentence',
+    );
+    assert.deepEqual(matchInstantLiveSystemReflex('换个男声', 'Aoede', { final: true })?.patch, {
+      voice: 'Puck',
+    });
 
     // Natural Chinese/English subtitle patches (action / size / fontSize)
     assert.deepEqual(normalizeSubtitleStylePatch({ action: 'increase_size' }), {

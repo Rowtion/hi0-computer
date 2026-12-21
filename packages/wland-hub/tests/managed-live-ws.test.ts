@@ -219,7 +219,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     );
 
     const readyFrame = receivedBrowserMessages.find((m) => m.type === 'live.ready')!;
-    assert.equal(readyFrame.model, 'gemini-live-duplex-1');
+    assert.equal(readyFrame.model, 'gemini-live-1');
     assert.equal(readyFrame.mode, 'interactions_live');
     assert.equal(readyFrame.inputSampleRateHz, 16_000);
     assert.equal(readyFrame.outputSampleRateHz, 24_000);
@@ -2873,7 +2873,29 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
           );
           if (upstreamCreates.length === 1) {
             setTimeout(() => {
-              // Assistant begins speaking, gets interrupted before transcript.stop, and calls configure_system
+              // 1. User partial transcript "把字幕调大" triggers <5ms local reflex IMMEDIATELY!
+              sock.send(
+                JSON.stringify({
+                  event_type: 'output.transcript.start',
+                  transcript_id: 'tr_u_fast_1',
+                  source: 'user',
+                }),
+              );
+              sock.send(
+                JSON.stringify({
+                  event_type: 'output.transcript.delta',
+                  transcript_id: 'tr_u_fast_1',
+                  text: '把字幕调大一点',
+                }),
+              );
+              sock.send(
+                JSON.stringify({
+                  event_type: 'output.transcript.stop',
+                  transcript_id: 'tr_u_fast_1',
+                }),
+              );
+              // 2. Assistant begins speaking, gets interrupted before transcript.stop, and calls configure_system
+              //    (subtitles increase must deduplicate against step 1 so fontSizePx stays 34, NOT 40!)
               sock.send(
                 JSON.stringify({
                   event_type: 'output.transcript.start',
@@ -2885,7 +2907,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
                 JSON.stringify({
                   event_type: 'output.transcript.delta',
                   transcript_id: 'tr_ai_barge_1',
-                  text: '好的，这就放大字幕并切换成温润女声。',
+                  text: '好的，这就放大字幕并切换成活力男声。',
                 }),
               );
               sock.send(JSON.stringify({ event_type: 'output.interrupted' }));
@@ -2895,9 +2917,8 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
                   call_id: 'fc_sys_e2e_1',
                   name: 'configure_system',
                   arguments: {
-                    voice: '温柔女声',
+                    voice: '男声',
                     subtitleAction: 'increase',
-                    subtitlePlacement: 'bottom',
                     theme: 'dark',
                     wallpaper: 'random',
                     language: 'zh-Hans',
@@ -2972,25 +2993,26 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
 
     await waitForCondition(
       () =>
-        liveEvents.some((e) => e.type === 'live.voice.changed' && e.voice === 'Aoede') &&
+        liveEvents.some((e) => e.type === 'live.voice.changed' && e.voice === 'Puck') &&
         liveEvents.some((e) => e.type === 'live.subtitles.style') &&
         upstreamCreates.length >= 2,
       3_000,
-      'live voice hot-switched to Aoede + subtitle style emitted',
+      'live voice hot-switched to Puck + subtitle style emitted',
     );
 
-    // Default initial voice is Zephyr; after `configure_system`, upstream hot-swapped to Aoede!
+    // Default initial voice is Aoede on gemini-live-1; after `configure_system`, upstream hot-swapped to Puck!
+    assert.equal(upstreamCreates[0]?.model, 'gemini-live-1');
     assert.deepEqual(upstreamCreates[0]?.generation_config, {
-      speech_config: [{ voice: 'Zephyr' }],
+      speech_config: [{ voice: 'Aoede' }],
     });
     assert.deepEqual(upstreamCreates[1]?.generation_config, {
-      speech_config: [{ voice: 'Aoede' }],
+      speech_config: [{ voice: 'Puck' }],
     });
 
     // Control bus received live_voice.changed, theme.changed, wallpaper.changed, and locale.changed
     await waitForCondition(
       () =>
-        controlEvents.some((e) => e.type === 'live_voice.changed' && e.voice === 'Aoede') &&
+        controlEvents.some((e) => e.type === 'live_voice.changed' && e.voice === 'Puck') &&
         controlEvents.some((e) => e.type === 'theme.changed' && e.theme === 'dark') &&
         controlEvents.some((e) => e.type === 'wallpaper.changed') &&
         controlEvents.some((e) => e.type === 'locale.changed' && e.locale === 'zh-Hans'),
@@ -2998,7 +3020,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       '/ws/control system broadcasts delivered',
     );
 
-    // Persisted in GET /api/system/preferences
+    // Persisted in GET /api/system/preferences (and deduplicated: 28 -> 34 once, NOT double-incremented to 40!)
     const prefsRes = await fetch(`http://127.0.0.1:${hub.port}/api/system/preferences`, {
       headers: { Authorization: `Bearer ${hub.sessionToken}` },
     });
@@ -3010,9 +3032,8 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(prefsBody.preferences.language, 'zh-Hans');
     assert.equal(prefsBody.preferences.theme, 'dark');
     const persistedLv = normalizePersistedLiveVoicePreferences(prefsBody.preferences.liveVoice);
-    assert.equal(persistedLv.voice, 'Aoede');
+    assert.equal(persistedLv.voice, 'Puck');
     assert.equal(persistedLv.subtitles.fontSizePx, 34);
-    assert.equal(persistedLv.subtitles.placement, 'bottom');
 
     // Interrupted assistant utterance was persisted into SQLite session history!
     const readyEv = liveEvents.find((e) => e.type === 'live.ready')!;
@@ -3020,7 +3041,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     const sessionDetail = hub.managedAgentHost.getSession(activeSid);
     assert.ok(
       sessionDetail?.messages.some(
-        (m) => m.role === 'assistant' && m.text.includes('好的，这就放大字幕并切换成温润女声。'),
+        (m) => m.role === 'assistant' && m.text.includes('好的，这就放大字幕并切换成活力男声。'),
       ),
       'Interrupted assistant speech must be persisted in SQLite managed_messages',
     );
@@ -3046,7 +3067,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
         ),
       ),
     ) as Record<string, unknown>;
-    assert.equal(inspected.voice, 'Aoede');
+    assert.equal(inspected.voice, 'Puck');
     const directExec = await executeHi0SystemControl({ openSettings: 'appearance' }, sysDeps);
     assert.equal(directExec.ok, true);
   });

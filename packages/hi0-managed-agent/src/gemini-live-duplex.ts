@@ -47,8 +47,11 @@ const DEFAULT_MIN_VIDEO_INTERVAL_MS = 900;
 const MAX_RECENT_MILESTONES = 12;
 /** Pre-roll ring buffer cap (15s @ 16 kHz mono Int16LE = 480,000 bytes) so opening speech spoken during cold start or reconnect is never dropped. */
 export const GEMINI_LIVE_MAX_PRECONNECT_AUDIO_BYTES = 15 * GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ * 2;
-/** Coalesced 60 ms @ 16 kHz mono Int16LE flush chunk size (1,920 bytes -> ~2.6 KiB JSON, always a single unfragmented <4 KiB WebSocket frame) when draining buffered pre-roll speech on `interaction.created` / `setupComplete`. */
-const PRECONNECT_AUDIO_FLUSH_CHUNK_BYTES = 1_920;
+/** Coalesced 40 ms @ 16 kHz mono Int16LE flush chunk size (1,280 bytes -> ~1.7 KiB JSON, optimal real-time frame cadence on `/v1beta/interactions/live`). */
+const PRECONNECT_AUDIO_FLUSH_CHUNK_BYTES = 1_280;
+/** Pacing interval (ms) when draining large (> 200 ms) pre-roll buffers on `interactions_live` (~2.5x real-time so server VAD ingests syllable #1 losslessly without burst overflow). */
+const PRECONNECT_PACED_FLUSH_INTERVAL_MS = 16;
+const PRECONNECT_PACED_THRESHOLD_BYTES = 6_400;
 const VERIFIED_CANDIDATE_CACHE_TTL_MS = 10 * 60 * 1_000;
 
 interface VerifiedLiveCandidateEntry {
@@ -855,6 +858,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   private ws: LiveWebSocketLike | null = null;
   private unbindWs: (() => void) | null = null;
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  private preConnectFlushTimer: ReturnType<typeof setInterval> | null = null;
   private attachedOptions: ManagedDuplexAudioAttachOptions | null = null;
   private snapshotGetter:
     | (() => ManagedLiveExecutionSnapshot | Promise<ManagedLiveExecutionSnapshot>)
@@ -1373,7 +1377,15 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
   }
 
+  private stopPreConnectFlushTimer(): void {
+    if (this.preConnectFlushTimer) {
+      clearInterval(this.preConnectFlushTimer);
+      this.preConnectFlushTimer = null;
+    }
+  }
+
   private clearPreConnectAudioQueue(): void {
+    this.stopPreConnectFlushTimer();
     this.preConnectAudioQueue.length = 0;
     this.preConnectAudioBytes = 0;
   }
@@ -1425,6 +1437,53 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     );
   }
 
+  private drainOnePreConnectChunk(): boolean {
+    if (
+      this.preConnectAudioQueue.length === 0 ||
+      !this.isConnected ||
+      !this.ws ||
+      this.ws.readyState !== WS_OPEN_STATE
+    ) {
+      return false;
+    }
+
+    const targetRate = this.preConnectAudioQueue[0]!.sampleRateHz;
+    const parts: Buffer[] = [];
+    let gathered = 0;
+
+    while (
+      this.preConnectAudioQueue.length > 0 &&
+      this.preConnectAudioQueue[0]!.sampleRateHz === targetRate &&
+      gathered < PRECONNECT_AUDIO_FLUSH_CHUNK_BYTES
+    ) {
+      const head = this.preConnectAudioQueue[0]!;
+      const remaining = PRECONNECT_AUDIO_FLUSH_CHUNK_BYTES - gathered;
+      if (head.pcmBytes.byteLength <= remaining) {
+        this.preConnectAudioQueue.shift();
+        this.preConnectAudioBytes -= head.pcmBytes.byteLength;
+        parts.push(head.pcmBytes);
+        gathered += head.pcmBytes.byteLength;
+      } else {
+        const takeBytes = remaining & ~1;
+        if (takeBytes <= 0) break;
+        parts.push(head.pcmBytes.subarray(0, takeBytes));
+        head.pcmBytes = head.pcmBytes.subarray(takeBytes);
+        this.preConnectAudioBytes -= takeBytes;
+        gathered += takeBytes;
+        break;
+      }
+    }
+
+    if (gathered <= 0) return false;
+    const merged = parts.length === 1 ? parts[0]! : Buffer.concat(parts, gathered);
+    try {
+      this.sendEncodedPcmBase64(merged.toString('base64'), targetRate);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private flushPreConnectAudioQueue(): void {
     if (
       this.preConnectAudioQueue.length === 0 ||
@@ -1432,49 +1491,42 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       !this.ws ||
       this.ws.readyState !== WS_OPEN_STATE
     ) {
+      this.stopPreConnectFlushTimer();
       return;
     }
 
-    while (
-      this.preConnectAudioQueue.length > 0 &&
-      this.isConnected &&
-      this.ws &&
-      this.ws.readyState === WS_OPEN_STATE
+    // For large pre-roll speech buffers (> 200ms) on `interactions_live`, pace draining at ~2.5x
+    // real-time (40ms PCM every 16ms) so Google's real-time audio ingestion queue never drops
+    // the opening syllables, while preserving strict FIFO order for incoming live mic frames.
+    if (
+      this.activeMode === 'interactions_live' &&
+      this.preConnectAudioBytes > PRECONNECT_PACED_THRESHOLD_BYTES
     ) {
-      const targetRate = this.preConnectAudioQueue[0]!.sampleRateHz;
-      const parts: Buffer[] = [];
-      let gathered = 0;
-
-      while (
-        this.preConnectAudioQueue.length > 0 &&
-        this.preConnectAudioQueue[0]!.sampleRateHz === targetRate &&
-        gathered < PRECONNECT_AUDIO_FLUSH_CHUNK_BYTES
-      ) {
-        const head = this.preConnectAudioQueue[0]!;
-        const remaining = PRECONNECT_AUDIO_FLUSH_CHUNK_BYTES - gathered;
-        if (head.pcmBytes.byteLength <= remaining) {
-          this.preConnectAudioQueue.shift();
-          this.preConnectAudioBytes -= head.pcmBytes.byteLength;
-          parts.push(head.pcmBytes);
-          gathered += head.pcmBytes.byteLength;
-        } else {
-          const takeBytes = remaining & ~1;
-          if (takeBytes <= 0) break;
-          parts.push(head.pcmBytes.subarray(0, takeBytes));
-          head.pcmBytes = head.pcmBytes.subarray(takeBytes);
-          this.preConnectAudioBytes -= takeBytes;
-          gathered += takeBytes;
-          break;
+      if (this.preConnectFlushTimer) return;
+      this.drainOnePreConnectChunk();
+      if (this.preConnectAudioQueue.length === 0) return;
+      this.preConnectFlushTimer = setInterval(() => {
+        if (
+          this.detaching ||
+          !this.isConnected ||
+          !this.ws ||
+          this.ws.readyState !== WS_OPEN_STATE ||
+          this.preConnectAudioQueue.length === 0
+        ) {
+          this.stopPreConnectFlushTimer();
+          return;
         }
-      }
+        if (!this.drainOnePreConnectChunk() || this.preConnectAudioQueue.length === 0) {
+          this.stopPreConnectFlushTimer();
+        }
+      }, PRECONNECT_PACED_FLUSH_INTERVAL_MS);
+      this.preConnectFlushTimer.unref?.();
+      return;
+    }
 
-      if (gathered <= 0) break;
-      const merged = parts.length === 1 ? parts[0]! : Buffer.concat(parts, gathered);
-      try {
-        this.sendEncodedPcmBase64(merged.toString('base64'), targetRate);
-      } catch {
-        break;
-      }
+    this.stopPreConnectFlushTimer();
+    while (this.preConnectAudioQueue.length > 0) {
+      if (!this.drainOnePreConnectChunk()) break;
     }
   }
 
@@ -1484,9 +1536,11 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       this.enqueuePreConnectAudioFrame(frame);
       return;
     }
-    if (this.preConnectAudioQueue.length > 0) {
+    if (this.preConnectAudioQueue.length > 0 || this.preConnectFlushTimer) {
       this.enqueuePreConnectAudioFrame(frame);
-      this.flushPreConnectAudioQueue();
+      if (!this.preConnectFlushTimer) {
+        this.flushPreConnectAudioQueue();
+      }
       return;
     }
     const base64 = encodePcmFrameToBase64(frame.pcm16);
@@ -2517,6 +2571,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
 
   private cleanupSocketOnly(): void {
     this.stopSilenceKeepaliveLoop();
+    this.stopPreConnectFlushTimer();
     const unbind = this.unbindWs;
     this.unbindWs = null;
     try {
