@@ -37,6 +37,11 @@ import {
 } from './managed-agent/IntelligentUiRenderer';
 import { SpiritOrbDock, type SpiritOrbStage } from './managed-agent/SpiritOrbDock';
 import {
+  patchLiveSubtitleStyle,
+  setPreferredLiveVoice,
+} from './managed-agent/live-subtitle-style';
+import { writePersistedLiveVoiceModel } from './managed-agent/useLiveDuplexVoice';
+import {
   restoreStashedDeliverable,
   useStashedDeliverable,
 } from './managed-agent/spatial-deliverable-store';
@@ -832,6 +837,42 @@ export function App() {
 
   useEffect(() => {
     let cancelled = false;
+    void (async () => {
+      try {
+        const res = await hubFetch('/api/system/preferences');
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          preferences?: {
+            liveVoice?: {
+              voice?: string;
+              model?: string;
+              subtitles?: Record<string, unknown>;
+            };
+          };
+        };
+        if (cancelled || !data.ok || !data.preferences?.liveVoice) return;
+        const lv = data.preferences.liveVoice;
+        if (typeof lv.voice === 'string' && lv.voice.trim()) {
+          setPreferredLiveVoice(lv.voice.trim());
+        }
+        if (lv.model === 'gemini-live-duplex-1' || lv.model === 'gemini-live-1') {
+          writePersistedLiveVoiceModel(lv.model);
+        }
+        if (lv.subtitles && typeof lv.subtitles === 'object' && !Array.isArray(lv.subtitles)) {
+          patchLiveSubtitleStyle(lv.subtitles);
+        }
+      } catch {
+        // Ignore offline hydration errors
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
     let retryTimer: number | null = null;
 
     const checkSpace = async () => {
@@ -997,6 +1038,10 @@ export function App() {
               theme?: unknown;
               preference?: unknown;
               locale?: unknown;
+              voice?: unknown;
+              model?: unknown;
+              subtitles?: unknown;
+              route?: unknown;
             };
             if (ext.type === 'theme.changed') {
               const nextPref: ThemePreference | null = mcpEmbedMode
@@ -1015,6 +1060,29 @@ export function App() {
             } else if (ext.type === 'locale.changed') {
               if (ext.locale === 'zh-Hans' || ext.locale === 'en') {
                 void setLocale(ext.locale, { persist: false, syncStorage: !mcpEmbedMode });
+              }
+            } else if (ext.type === 'live_voice.changed') {
+              if (typeof ext.voice === 'string' && ext.voice.trim()) {
+                setPreferredLiveVoice(ext.voice.trim());
+              }
+              if (ext.model === 'gemini-live-duplex-1' || ext.model === 'gemini-live-1') {
+                writePersistedLiveVoiceModel(ext.model);
+              }
+              if (ext.subtitles && typeof ext.subtitles === 'object' && !Array.isArray(ext.subtitles)) {
+                patchLiveSubtitleStyle(ext.subtitles as Record<string, unknown>);
+              }
+            } else if (ext.type === 'ui.open_settings' && !mcpEmbedMode) {
+              if (ext.route === 'close') {
+                setSettingsOpen(false);
+              } else if (
+                ext.route === 'general' ||
+                ext.route === 'appearance' ||
+                ext.route === 'agent' ||
+                ext.route === 'connectors' ||
+                ext.route === 'mcp' ||
+                ext.route === 'resources'
+              ) {
+                openSettingsAt(ext.route);
               }
             }
           }

@@ -888,3 +888,45 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
   assert.doesNotMatch(archivedMdHtml, /hi0-md-codeblock__lang">hi0-ui/);
   assert.ok(typeof SpaceQuickLookOverlay === 'function');
 });
+
+test('Live voice persona store and bilingual subtitle style patch normalization sync cleanly', async () => {
+  const {
+    CLIENT_LIVE_VOICE_IDS,
+    DEFAULT_CLIENT_LIVE_VOICE,
+    LIVE_VOICE_PERSONA_STORAGE_KEY,
+    getLiveSubtitleStyle,
+    getPreferredLiveVoice,
+    normalizeClientLiveVoiceId,
+    patchLiveSubtitleStyle,
+    resetLiveSubtitleStyle,
+    setPreferredLiveVoice,
+  } = await import('../src/managed-agent/live-subtitle-style');
+  const { buildManagedLiveWebSocketUrl } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  assert.equal(DEFAULT_CLIENT_LIVE_VOICE, 'Zephyr');
+  assert.equal(LIVE_VOICE_PERSONA_STORAGE_KEY, 'hi0.liveVoice.voice');
+  assert.equal(CLIENT_LIVE_VOICE_IDS.length, 8);
+  assert.equal(normalizeClientLiveVoiceId('aoede'), 'Aoede');
+  assert.equal(normalizeClientLiveVoiceId('unknown-voice'), null);
+
+  setPreferredLiveVoice('Puck');
+  assert.equal(getPreferredLiveVoice(), 'Puck');
+  const wsUrl = buildManagedLiveWebSocketUrl('http://127.0.0.1:17788', {
+    sessionId: 'sess_v1',
+    voice: getPreferredLiveVoice(),
+    model: 'gemini-live-duplex-1',
+    binary: true,
+  });
+  assert.match(wsUrl, /voice=Puck/);
+  setPreferredLiveVoice(DEFAULT_CLIENT_LIVE_VOICE);
+
+  resetLiveSubtitleStyle();
+  assert.equal(getLiveSubtitleStyle().fontSizePx, 28);
+  patchLiveSubtitleStyle({ action: '调大' });
+  assert.equal(getLiveSubtitleStyle().fontSizePx, 34);
+  patchLiveSubtitleStyle({ size: '放大一点' });
+  assert.equal(getLiveSubtitleStyle().fontSizePx, 40);
+  patchLiveSubtitleStyle({ action: '隐藏' });
+  assert.equal(getLiveSubtitleStyle().visible, false);
+  resetLiveSubtitleStyle();
+});

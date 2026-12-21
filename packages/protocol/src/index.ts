@@ -161,6 +161,25 @@ export type HubServerEvent =
       epoch: number;
       locale: 'zh-Hans' | 'en';
       source?: string;
+    }
+  | {
+      type: 'live_voice.changed';
+      seq: number;
+      voice?: string;
+      model?: 'gemini-live-duplex-1' | 'gemini-live-1';
+      subtitles?: {
+        visible: boolean;
+        fontSizePx: number;
+        color: string;
+        placement: 'top' | 'bottom';
+      };
+      source?: string;
+    }
+  | {
+      type: 'ui.open_settings';
+      seq: number;
+      route: 'general' | 'appearance' | 'agent' | 'connectors' | 'mcp' | 'resources' | 'close';
+      source?: string;
     };
 
 export const HubClientCommandSchema = z.discriminatedUnion('type', [

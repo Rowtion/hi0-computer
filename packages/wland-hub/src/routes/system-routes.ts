@@ -267,6 +267,16 @@ export interface SystemPreferences {
   wallpaper?: SharedWallpaperState | null;
   theme?: 'light' | 'dark';
   themePreference?: 'light' | 'dark' | 'system';
+  liveVoice?: {
+    voice?: string;
+    model?: 'gemini-live-duplex-1' | 'gemini-live-1';
+    subtitles?: {
+      visible: boolean;
+      fontSizePx: number;
+      color: string;
+      placement: 'top' | 'bottom';
+    };
+  } | null;
 }
 
 export function createSystemRouteHandler(deps: {
@@ -318,6 +328,21 @@ export function createSystemRouteHandler(deps: {
     source: string;
   }) => Promise<void> | void;
   onLocaleChanged?: (payload: { locale: string; source: string }) => void;
+  normalizeLiveVoicePrefs?: (
+    raw: unknown,
+    fallback: SystemPreferences['liveVoice'],
+  ) => NonNullable<SystemPreferences['liveVoice']>;
+  onLiveVoiceChanged?: (payload: {
+    voice?: string;
+    model?: 'gemini-live-duplex-1' | 'gemini-live-1';
+    subtitles?: {
+      visible: boolean;
+      fontSizePx: number;
+      color: string;
+      placement: 'top' | 'bottom';
+    };
+    source: string;
+  }) => void;
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
 }) {
@@ -852,6 +877,15 @@ export function createSystemRouteHandler(deps: {
 
       const nextScenes = deps.normalizeScenes(body.scenes, currentPrefs.scenes);
       const localeChanged = nextLang !== currentPrefs.language;
+      const hasLiveVoiceBody =
+        body.liveVoice !== undefined &&
+        body.liveVoice !== null &&
+        typeof body.liveVoice === 'object' &&
+        !Array.isArray(body.liveVoice);
+      const nextLiveVoice =
+        hasLiveVoiceBody && deps.normalizeLiveVoicePrefs
+          ? deps.normalizeLiveVoicePrefs(body.liveVoice, currentPrefs.liveVoice)
+          : currentPrefs.liveVoice;
 
       deps.saveSystemPreferences({
         ...currentPrefs,
@@ -859,10 +893,17 @@ export function createSystemRouteHandler(deps: {
         resourceQuota: { cpuCores: nextCpu, memoryGb: nextMem },
         network: nextNetwork,
         scenes: nextScenes,
+        ...(nextLiveVoice ? { liveVoice: nextLiveVoice } : {}),
       });
 
       if (localeChanged) {
         deps.onLocaleChanged?.({ locale: nextLang, source: 'preferences' });
+      }
+      if (hasLiveVoiceBody && nextLiveVoice) {
+        deps.onLiveVoiceChanged?.({
+          ...nextLiveVoice,
+          source: 'preferences',
+        });
       }
 
       const egressStatus = networkChanged

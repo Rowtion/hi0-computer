@@ -1455,11 +1455,16 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
               }
             }
 
-            for (const compUrl of remainingOrganic.slice(0, 2)) {
-              const compOpened = await openSingleUrlTarget(compUrl, {
-                replaceActive: false,
-                background: true,
-              });
+            const compOpenedList = await Promise.all(
+              remainingOrganic.slice(0, 2).map(async (compUrl) => ({
+                compUrl,
+                compOpened: await openSingleUrlTarget(compUrl, {
+                  replaceActive: false,
+                  background: true,
+                }),
+              })),
+            );
+            for (const { compUrl, compOpened } of compOpenedList) {
               if (compOpened.ok) {
                 penetratedSlots.push({
                   url: compUrl,
@@ -1469,7 +1474,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
               }
             }
             if (penetratedSlots.length > 0) {
-              const compDeadline = Date.now() + 1_250;
+              const compDeadline = Date.now() + 720;
               const resolvedSources = await Promise.all(
                 penetratedSlots.map((slot) =>
                   pollPageSummary(slot.targetId, slot.url, slot.previousUrl, compDeadline),
@@ -1521,20 +1526,42 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         }> = [];
         let firstError: string | null = null;
 
-        for (let idx = 0; idx < normalizedUrls.length; idx += 1) {
-          const u = normalizedUrls[idx]!;
-          const opened = await openSingleUrlTarget(u, {
-            replaceActive: idx === 0 && input.replaceActive === true,
-            background: idx > 0,
+        // Open lead source (`idx === 0`) first so cold browser launch never races, then open 2nd+ sources concurrently!
+        const firstUrl = normalizedUrls[0]!;
+        const firstOpened = await openSingleUrlTarget(firstUrl, {
+          replaceActive: input.replaceActive === true,
+          background: false,
+        });
+        if (firstOpened.ok) {
+          openedSlots.push({
+            url: firstUrl,
+            targetId: firstOpened.targetId,
+            previousUrl: firstOpened.previousUrl,
           });
-          if (opened.ok) {
-            openedSlots.push({
-              url: u,
-              targetId: opened.targetId,
-              previousUrl: opened.previousUrl,
-            });
-          } else if (!firstError) {
-            firstError = opened.error;
+        } else {
+          firstError = firstOpened.error;
+        }
+
+        if (normalizedUrls.length > 1) {
+          const restResults = await Promise.all(
+            normalizedUrls.slice(1).map(async (u) => ({
+              u,
+              opened: await openSingleUrlTarget(u, {
+                replaceActive: false,
+                background: true,
+              }),
+            })),
+          );
+          for (const { u, opened } of restResults) {
+            if (opened.ok) {
+              openedSlots.push({
+                url: u,
+                targetId: opened.targetId,
+                previousUrl: opened.previousUrl,
+              });
+            } else if (!firstError) {
+              firstError = opened.error;
+            }
           }
         }
 
@@ -1597,6 +1624,12 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             previousUrl?: string;
           }> = [];
 
+          const plannedNavs: Array<{
+            sourceIndex: number;
+            nextRealUrl: string;
+            tid: string;
+            prevUrl: string;
+          }> = [];
           for (let i = 0; i < initialSources.length; i += 1) {
             const src = initialSources[i]!;
             const slot = openedSlots[i]!;
@@ -1606,40 +1639,55 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             const nextRealUrl = takeNextFreshOrganic(src.organicLinks);
             const tid = src.targetId ?? slot.targetId;
             if (!nextRealUrl || !tid) continue;
-            const navOk = await navigateTargetInPlace(tid, nextRealUrl);
+            plannedNavs.push({
+              sourceIndex: i,
+              nextRealUrl,
+              tid,
+              prevUrl: src.url,
+            });
+          }
+
+          const plannedBonusUrl =
+            finalSources.length < 3 ? takeNextFreshOrganic(undefined) : null;
+
+          const [navOutcomes, bonusOpened] = await Promise.all([
+            Promise.all(
+              plannedNavs.map(async (plan) => ({
+                plan,
+                navOk: await navigateTargetInPlace(plan.tid, plan.nextRealUrl),
+              })),
+            ),
+            plannedBonusUrl
+              ? openSingleUrlTarget(plannedBonusUrl, {
+                  replaceActive: false,
+                  background: true,
+                })
+              : Promise.resolve(null),
+          ]);
+
+          for (const { plan, navOk } of navOutcomes) {
             if (navOk) {
-              discoveredUrls.push(nextRealUrl);
+              discoveredUrls.push(plan.nextRealUrl);
               replacedSlots.push({
-                sourceIndex: i,
-                url: nextRealUrl,
-                targetId: tid,
-                previousUrl: src.url,
+                sourceIndex: plan.sourceIndex,
+                url: plan.nextRealUrl,
+                targetId: plan.tid,
+                previousUrl: plan.prevUrl,
               });
             }
           }
 
-          // If all inputs were search queries (e.g. 2 queries -> 2 tabs) and a 3rd distinct real source
-          // is available, open 1 extra complementary real page in background for richer cross-checking.
-          if (finalSources.length < 3) {
-            const bonusUrl = takeNextFreshOrganic(undefined);
-            if (bonusUrl) {
-              const bonusOpened = await openSingleUrlTarget(bonusUrl, {
-                replaceActive: false,
-                background: true,
-              });
-              if (bonusOpened.ok) {
-                discoveredUrls.push(bonusUrl);
-                extraSlots.push({
-                  url: bonusUrl,
-                  targetId: bonusOpened.targetId,
-                  previousUrl: bonusOpened.previousUrl,
-                });
-              }
-            }
+          if (plannedBonusUrl && bonusOpened?.ok) {
+            discoveredUrls.push(plannedBonusUrl);
+            extraSlots.push({
+              url: plannedBonusUrl,
+              targetId: bonusOpened.targetId,
+              previousUrl: bonusOpened.previousUrl,
+            });
           }
 
           if (replacedSlots.length > 0 || extraSlots.length > 0) {
-            const realDeadline = Date.now() + 1_300;
+            const realDeadline = Date.now() + 760;
             const [replacedSummaries, extraSummaries] = await Promise.all([
               Promise.all(
                 replacedSlots.map((r) =>
@@ -1671,14 +1719,18 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           const hasAnyRealDestination = finalSources.some((s) => !isSearchEnginePageUrl(s.url));
           if (hasAnyRealDestination) {
             const cleanedSources: typeof finalSources = [];
+            const closeTasks: Promise<void>[] = [];
             for (let i = 0; i < finalSources.length; i += 1) {
               const item = finalSources[i]!;
               if (isSearchEnginePageUrl(item.url)) {
                 const leftoverTid = item.targetId ?? openedSlots[i]?.targetId;
-                await closeTargetInPlace(leftoverTid);
+                closeTasks.push(closeTargetInPlace(leftoverTid));
                 continue;
               }
               cleanedSources.push(item);
+            }
+            if (closeTasks.length > 0) {
+              await Promise.all(closeTasks);
             }
             if (cleanedSources.length > 0) {
               finalSources.length = 0;

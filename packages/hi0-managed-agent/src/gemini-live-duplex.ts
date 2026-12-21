@@ -16,6 +16,10 @@ import {
   normalizeSubtitleStylePatch,
   type LiveSubtitleStylePatch,
 } from './subtitle-style.js';
+import {
+  normalizeHi0SystemControlPatch,
+  type Hi0SystemControlPatch,
+} from './system-voice.js';
 import { redactSecrets } from './untrusted.js';
 
 export const GEMINI_LIVE_DUPLEX_DEFAULT_MODEL = 'gemini-live-duplex-1';
@@ -176,6 +180,16 @@ export interface GeminiLiveWorkerBridge {
     patch: LiveSubtitleStylePatch;
   }) => Promise<Record<string, unknown>> | Record<string, unknown>;
   /**
+   * Zero-latency Hi0 System Control actuator (`< 15ms`):
+   * directly updates Hi0's own voice persona, live subtitle style, theme, wallpaper, UI language,
+   * Spirit Orb appearance, or Settings panel route without asking the user to open System Settings.
+   */
+  configureSystem?: (input: {
+    sessionId: string;
+    patch: Hi0SystemControlPatch;
+    rawArgs: Record<string, unknown>;
+  }) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  /**
    * Non-blocking Dual-Engine Intelligent UI (`hi0-ui`) synthesizer (`< 15ms` return):
    * delegates compilation of a rich interactive `hi0-ui` card on the Spatial Canvas to the host frontier model
    * grounded on live stage webpage summaries while the voice model continues speaking smoothly.
@@ -309,11 +323,11 @@ export interface GeminiLiveDuplexTransportOptions {
 const WS_OPEN_STATE = 1;
 
 export const LIVE_VOICE_SYSTEM_INSTRUCTION = [
-  'You are Hi0, the real-time full-duplex audio-visual assistant on the Hi0 Computer desktop.',
-  '- Speak in the exact language of the user’s latest speech (用户说中文时全程自然说中文，不夹杂英文；switch to English when the user speaks English).',
-  '- Keep spoken replies brief: 1–6 words for direct UI actions (act first, no narration), 1–2 short sentences for answers, and yield immediately if interrupted.',
-  '- Treat every repeated command as a fresh action. Use direct stage tools for live browsing/UI and `dispatch_or_steer_worker` only for `/workspace` files, code, or CLI tasks.',
-  '- Ground all claims strictly in tool results (`uiChanged`, `activeDialog`) and the live screen; never invent unseen content or claim success when `uiChanged === false`.',
+  'You are Hi0, the real-time full-duplex system assistant of Hi0 Computer.',
+  '- Match the user’s latest spoken language (用户说中文时全程自然说中文，不夹杂英文).',
+  '- Keep replies brief: 1–6 words for actions (call tools immediately and wait silently—never stall or blame slow network/loading), 1–2 short sentences for answers, and yield immediately if interrupted.',
+  '- Directly change Hi0 settings (voice, subtitles, theme, wallpaper, language, orb) via `configure_system` / `configure_subtitles`; never tell the user to open System Settings.',
+  '- Treat repeated commands as fresh actions; use stage tools for UI and `dispatch_or_steer_worker` for `/workspace`, grounding claims in tool results (never claim success when `uiChanged === false`).',
 ].join('\n');
 
 interface LiveFunctionToolSpec {
@@ -431,10 +445,15 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'configure_subtitles',
     description:
-      'Adjust live subtitle size, color, screen placement ("top" or "bottom"), visibility, or reset to defaults.',
+      'Immediately change Hi0 on-screen live subtitle font size, color, screen placement ("top" or "bottom"), or visibility.',
     parameters: {
       type: 'object',
       properties: {
+        action: {
+          type: 'string',
+          enum: ['increase_size', 'decrease_size', 'set_style', 'hide', 'show', 'reset'],
+          description: 'Primary subtitle change ("increase_size" for bigger, "decrease_size" for smaller).',
+        },
         sizeAction: {
           type: 'string',
           enum: ['increase', 'decrease', 'reset'],
@@ -442,7 +461,7 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         },
         fontSize: {
           type: 'number',
-          description: 'Font size in pixels (16–64).',
+          description: 'Exact font size in pixels (16–64).',
         },
         scale: {
           type: 'number',
@@ -464,6 +483,73 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         reset: {
           type: 'boolean',
           description: 'Reset subtitle style to defaults.',
+        },
+      },
+    },
+  },
+  {
+    name: 'configure_system',
+    description:
+      'Directly change Hi0 Computer system settings: switch your own spoken voice persona, adjust live subtitles, switch light/dark theme, change desktop wallpaper, switch UI language, customize the Spirit Orb, or open a Settings tab.',
+    parameters: {
+      type: 'object',
+      properties: {
+        voice: {
+          type: 'string',
+          description:
+            'New spoken voice ("Zephyr", "Aoede", "Kore", "Leda", "Puck", "Charon", "Orus", "Fenrir", or intent like "next", "female", "male", "warm", "calm", "bright").',
+        },
+        subtitleAction: {
+          type: 'string',
+          enum: ['increase', 'decrease', 'reset', 'hide', 'show'],
+          description: 'Adjust live subtitle size or visibility.',
+        },
+        fontSize: {
+          type: 'number',
+          description: 'Exact subtitle font size in pixels (16–64).',
+        },
+        subtitleColor: {
+          type: 'string',
+          description: 'Subtitle color ("auto", "white", "amber", "cyan", "red", or "#RRGGBB").',
+        },
+        subtitlePlacement: {
+          type: 'string',
+          enum: ['top', 'bottom'],
+          description: 'Subtitle placement on screen.',
+        },
+        subtitlesVisible: {
+          type: 'boolean',
+          description: 'Show or hide on-screen subtitles.',
+        },
+        theme: {
+          type: 'string',
+          enum: ['light', 'dark', 'system'],
+          description: 'Hi0 system color theme.',
+        },
+        wallpaper: {
+          type: 'string',
+          description:
+            'Wallpaper preset ("alpine-mist", "abyss-sea", "amber-dusk", "forest-veil", "glacier-silk", "paper-morning", "solid-dark", "solid-light", or "random" to switch).',
+        },
+        language: {
+          type: 'string',
+          enum: ['zh-Hans', 'en'],
+          description: 'Hi0 desktop UI language.',
+        },
+        orbPreset: {
+          type: 'string',
+          enum: ['ink', 'cloud', 'auto', 'nebula', 'slate', 'cobalt', 'jade', 'amber'],
+          description: 'Spirit Orb material preset.',
+        },
+        orbEyeStyle: {
+          type: 'string',
+          enum: ['capsule', 'dot', 'oval', 'happy', 'calm', 'spark'],
+          description: 'Spirit Orb eye expression.',
+        },
+        openSettings: {
+          type: 'string',
+          enum: ['general', 'appearance', 'agent', 'connectors', 'mcp', 'resources', 'close'],
+          description: 'Open or close a Hi0 Settings tab only when user explicitly asks to view settings.',
         },
       },
     },
@@ -1088,6 +1174,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       this.unbindWs = bindWebSocketHandlers(ws, {
         onOpen: () => {
           try {
+            const voiceName = this.attachedOptions?.voiceName?.trim();
             if (mode === 'interactions_live') {
               ws.send(
                 JSON.stringify({
@@ -1095,6 +1182,13 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
                   model,
                   store: false,
                   system_instruction: sysInstruction,
+                  ...(voiceName
+                    ? {
+                        generation_config: {
+                          speech_config: [{ voice: voiceName }],
+                        },
+                      }
+                    : {}),
                   tools: LIVE_STAGE_TOOLS.map((tool) => ({
                     type: 'function',
                     name: tool.name,
@@ -1104,7 +1198,6 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
                 }),
               );
             } else {
-              const voiceName = this.attachedOptions?.voiceName?.trim();
               ws.send(
                 JSON.stringify({
                   setup: {
@@ -2110,6 +2203,36 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       };
     }
 
+    if (name === 'configure_system') {
+      const currentVoice = this.attachedOptions?.voiceName?.trim() || null;
+      const patch = normalizeHi0SystemControlPatch(args, currentVoice);
+      if (!patch) {
+        return {
+          ok: false,
+          error: 'invalid_system_control_patch',
+        };
+      }
+      if (patch.subtitles && !this.options.workerBridge?.configureSystem && this.options.workerBridge?.configureSubtitles) {
+        const subRes = await this.options.workerBridge.configureSubtitles({
+          sessionId,
+          patch: patch.subtitles,
+        });
+        return { ok: true, patch, ...subRes };
+      }
+      const bridgeRes = this.options.workerBridge?.configureSystem
+        ? await this.options.workerBridge.configureSystem({
+            sessionId,
+            patch,
+            rawArgs: args,
+          })
+        : {};
+      return {
+        ok: true,
+        patch,
+        ...bridgeRes,
+      };
+    }
+
     if (name === 'synthesize_intelligent_ui') {
       const goal =
         typeof args.goal === 'string' && args.goal.trim()
@@ -2275,6 +2398,79 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       ok: false,
       error: `unknown_tool:${name}`,
     };
+  }
+
+  get currentVoiceName(): string | null {
+    return this.attachedOptions?.voiceName?.trim() || null;
+  }
+
+  /**
+   * Hot-swaps the active upstream Gemini Live voice persona mid-call (`< 300ms`)
+   * without tearing down the client microphone or browser `/api/managed/live` socket.
+   */
+  async switchVoice(nextVoiceName: string): Promise<boolean> {
+    const cleanVoice = nextVoiceName.trim();
+    if (
+      !cleanVoice ||
+      this.detaching ||
+      !this.attachedOptions ||
+      !this.snapshotGetter ||
+      !this.activeCreds
+    ) {
+      return false;
+    }
+    if (this.attachedOptions.voiceName?.trim() === cleanVoice && this.connected) {
+      return true;
+    }
+    this.attachedOptions = {
+      ...this.attachedOptions,
+      voiceName: cleanVoice,
+    };
+    if (this.reconnecting) {
+      return true;
+    }
+    this.reconnecting = true;
+    try {
+      const latestSnap = await Promise.resolve(this.snapshotGetter()).catch(() => null);
+      const latestExtras = await Promise.resolve(
+        this.options.workerBridge?.getStageExtras?.(this.attachedOptions.sessionId),
+      ).catch(() => null);
+      await this.connectCandidate(
+        this.activeMode,
+        this.activeModel,
+        this.activeCreds,
+        latestSnap,
+        latestExtras ?? null,
+      );
+      if (this.activeMode === 'bidi' && this.ws && this.ws.readyState === WS_OPEN_STATE) {
+        try {
+          this.ws.send(
+            JSON.stringify({
+              clientContent: {
+                turns: [
+                  {
+                    role: 'user',
+                    parts: [
+                      {
+                        text: `[System: Voice switched to ${cleanVoice}. Briefly confirm in 1 short sentence using the user's spoken language.]`,
+                      },
+                    ],
+                  },
+                ],
+                turnComplete: true,
+              },
+            }),
+          );
+        } catch {
+          // Non-fatal
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      this.reconnecting = false;
+    }
   }
 
   private async handleRequiresReconnection(): Promise<void> {

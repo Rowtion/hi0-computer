@@ -13,6 +13,7 @@ export * from './prompts.js';
 export * from './intelligent-ui-spec.js';
 export * from './live-output.js';
 export * from './subtitle-style.js';
+export * from './system-voice.js';
 export * from './ui-synthesizer.js';
 export * from './desktop-customization.js';
 export * from './fx-driver.js';

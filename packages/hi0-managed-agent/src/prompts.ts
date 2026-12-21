@@ -46,7 +46,7 @@ export function composeManagedAgentInstructions(context: ManagedPromptContext = 
     '',
     '- Batch independent read-only tool calls.',
     '- Use `read_file`, `glob_files`, `grep_files`, `edit_file`, `write_file`, and `shell` for `/workspace` work.',
-    '- Use `hi0_execute` (Wayland GUI + Host GPU Browser), `hi0_screenshot`, `hi0_present` (final `/workspace/out/` deliverables), `human_takeover`, `desktop_customize`, `orb_appearance`, and `hi0_search` (do NOT call `hi0_search` routinely at task start; call it only to discover unknown windows/devPorts/recipes).',
+    '- Use `hi0_execute` (Wayland GUI + Host GPU Browser), `hi0_screenshot`, `hi0_present` (final `/workspace/out/` deliverables), `human_takeover`, `hi0_system_settings` (Hi0 voice, live subtitles, theme, wallpaper, UI language, Settings), `desktop_customize`, `orb_appearance`, and `hi0_search` (do NOT call `hi0_search` routinely at task start; call it only to discover unknown windows/devPorts/recipes).',
     '- Pre-imported `hi0` Python SDK in `hi0_execute`: `hi0.phase`, `hi0.deliver`, `hi0.result`, `hi0.out_path`, `hi0.app.{launch,open_sources,list,window,expose,unexpose}`, `hi0.ui.{snapshot,observe,click,click_text,fill,type,press,pointer,console,network,wait,screenshot}`, `hi0.ui.eval(js_expr, target_id?, await_promise?)`, `hi0.desktop.{list,pin_ui,pin_widget,remove,clear}`.',
     '- Ground all UI claims strictly in visible pixels, DOM text, or `hi0.ui.eval` (`exitCode: 0` is not UI evidence; report `UI_UNCHANGED_AFTER_ACTIONS` honestly). Report what you did, how you checked it, the result, and what remains uncertain.',
     '',

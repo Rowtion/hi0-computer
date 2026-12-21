@@ -19,6 +19,12 @@ import {
   isAllowedLiveWebSocketOrigin,
 } from '../src/managed-live-ws.js';
 import { createHubServer } from '../src/server.js';
+import {
+  createHi0SystemSettingsTool,
+  executeHi0SystemControl,
+  normalizePersistedLiveVoicePreferences,
+  type Hi0SystemControlDeps,
+} from '../src/system-agent-control.js';
 
 const tempDirs: string[] = [];
 const closers: Array<() => Promise<void>> = [];
@@ -2840,5 +2846,208 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     } finally {
       rmSync(tmpWs, { recursive: true, force: true });
     }
+  });
+
+  it('executes Hi0 System Agent control end-to-end (voice hot-switch, subtitle resize, theme/wallpaper/locale sync) and persists interrupted assistant speech', async () => {
+    const baseDir = makeTempDir('hub-sys');
+    const workspaceDir = makeTempDir('ws-sys');
+    const secretGeminiKey = 'AIzaSySystemAgentLiveE2E_888';
+
+    const upstreamCreates: Record<string, unknown>[] = [];
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+
+    upstreamWss.on('connection', (sock) => {
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          upstreamCreates.push(parsed);
+          sock.send(
+            Buffer.from(
+              JSON.stringify({
+                interaction_id: `v1_sys_live_${upstreamCreates.length}`,
+                event_type: 'interaction.created',
+              }),
+              'utf8',
+            ),
+          );
+          if (upstreamCreates.length === 1) {
+            setTimeout(() => {
+              // Assistant begins speaking, gets interrupted before transcript.stop, and calls configure_system
+              sock.send(
+                JSON.stringify({
+                  event_type: 'output.transcript.start',
+                  transcript_id: 'tr_ai_barge_1',
+                  source: 'model',
+                }),
+              );
+              sock.send(
+                JSON.stringify({
+                  event_type: 'output.transcript.delta',
+                  transcript_id: 'tr_ai_barge_1',
+                  text: '好的，这就放大字幕并切换成温润女声。',
+                }),
+              );
+              sock.send(JSON.stringify({ event_type: 'output.interrupted' }));
+              sock.send(
+                JSON.stringify({
+                  event_type: 'function_call',
+                  call_id: 'fc_sys_e2e_1',
+                  name: 'configure_system',
+                  arguments: {
+                    voice: '温柔女声',
+                    subtitleAction: 'increase',
+                    subtitlePlacement: 'bottom',
+                    theme: 'dark',
+                    wallpaper: 'random',
+                    language: 'zh-Hans',
+                  },
+                }),
+              );
+            }, 25);
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: secretGeminiKey,
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    // Connect `/ws/control` observer to verify real-time system broadcasts
+    const controlEvents: Record<string, unknown>[] = [];
+    const controlWs = new WebSocket(`ws://127.0.0.1:${hub.port}/ws/control`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (controlWs.readyState === WebSocket.OPEN) controlWs.close();
+    });
+    controlWs.on('message', (data) => {
+      controlEvents.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+    });
+    await waitForCondition(
+      () => controlEvents.some((e) => e.type === 'session.state'),
+      2_000,
+      '/ws/control ready',
+    );
+
+    // Connect `/api/managed/live` client
+    const liveEvents: Record<string, unknown>[] = [];
+    const liveWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live?binary=1`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (liveWs.readyState === WebSocket.OPEN) liveWs.close();
+    });
+    liveWs.on('message', (data, isBinary) => {
+      if (!isBinary) {
+        liveEvents.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+      }
+    });
+
+    await waitForCondition(
+      () =>
+        liveEvents.some((e) => e.type === 'live.voice.changed' && e.voice === 'Aoede') &&
+        liveEvents.some((e) => e.type === 'live.subtitles.style') &&
+        upstreamCreates.length >= 2,
+      3_000,
+      'live voice hot-switched to Aoede + subtitle style emitted',
+    );
+
+    // Default initial voice is Zephyr; after `configure_system`, upstream hot-swapped to Aoede!
+    assert.deepEqual(upstreamCreates[0]?.generation_config, {
+      speech_config: [{ voice: 'Zephyr' }],
+    });
+    assert.deepEqual(upstreamCreates[1]?.generation_config, {
+      speech_config: [{ voice: 'Aoede' }],
+    });
+
+    // Control bus received live_voice.changed, theme.changed, wallpaper.changed, and locale.changed
+    await waitForCondition(
+      () =>
+        controlEvents.some((e) => e.type === 'live_voice.changed' && e.voice === 'Aoede') &&
+        controlEvents.some((e) => e.type === 'theme.changed' && e.theme === 'dark') &&
+        controlEvents.some((e) => e.type === 'wallpaper.changed') &&
+        controlEvents.some((e) => e.type === 'locale.changed' && e.locale === 'zh-Hans'),
+      2_000,
+      '/ws/control system broadcasts delivered',
+    );
+
+    // Persisted in GET /api/system/preferences
+    const prefsRes = await fetch(`http://127.0.0.1:${hub.port}/api/system/preferences`, {
+      headers: { Authorization: `Bearer ${hub.sessionToken}` },
+    });
+    assert.equal(prefsRes.status, 200);
+    const prefsBody = (await prefsRes.json()) as {
+      ok: boolean;
+      preferences: { language: string; theme: string; liveVoice?: unknown };
+    };
+    assert.equal(prefsBody.preferences.language, 'zh-Hans');
+    assert.equal(prefsBody.preferences.theme, 'dark');
+    const persistedLv = normalizePersistedLiveVoicePreferences(prefsBody.preferences.liveVoice);
+    assert.equal(persistedLv.voice, 'Aoede');
+    assert.equal(persistedLv.subtitles.fontSizePx, 34);
+    assert.equal(persistedLv.subtitles.placement, 'bottom');
+
+    // Interrupted assistant utterance was persisted into SQLite session history!
+    const readyEv = liveEvents.find((e) => e.type === 'live.ready')!;
+    const activeSid = String(readyEv.sessionId);
+    const sessionDetail = hub.managedAgentHost.getSession(activeSid);
+    assert.ok(
+      sessionDetail?.messages.some(
+        (m) => m.role === 'assistant' && m.text.includes('好的，这就放大字幕并切换成温润女声。'),
+      ),
+      'Interrupted assistant speech must be persisted in SQLite managed_messages',
+    );
+
+    // Also verify standalone `createHi0SystemSettingsTool` inspect mode
+    const sysDeps: Hi0SystemControlDeps = {
+      getSystemPreferences: () => ({
+        language: 'zh-Hans',
+        resourceQuota: { cpuCores: 4, memoryGb: 4 },
+        network: { mode: 'all', allowedDomains: [], followHostProxy: false, cnMirror: false },
+        scenes: [],
+        liveVoice: persistedLv,
+      }),
+      saveSystemPreferences: () => {},
+      getCurrentTheme: () => 'dark',
+    };
+    const inspectTool = createHi0SystemSettingsTool(sysDeps);
+    const inspected = JSON.parse(
+      String(
+        await inspectTool.execute(
+          { action: 'get' },
+          { executionId: 'exec_inspect', abortSignal: new AbortController().signal } as never,
+        ),
+      ),
+    ) as Record<string, unknown>;
+    assert.equal(inspected.voice, 'Aoede');
+    const directExec = await executeHi0SystemControl({ openSettings: 'appearance' }, sysDeps);
+    assert.equal(directExec.ok, true);
   });
 });

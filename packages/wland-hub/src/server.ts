@@ -121,6 +121,12 @@ import { createConnectorRouteController } from './routes/connector-routes.js';
 import { createManagedAgentRouteController } from './routes/managed-agent-routes.js';
 import { createManagedLiveWebSocketController } from './managed-live-ws.js';
 import {
+  createHi0SystemSettingsTool,
+  executeHi0SystemControl,
+  normalizePersistedLiveVoicePreferences,
+  type Hi0SystemControlDeps,
+} from './system-agent-control.js';
+import {
   MAX_WORKSPACE_INPUT_UPLOAD_BYTES,
   saveLiveAudioClipToWorkspaceInput,
   saveTextDeliverableToOutputs,
@@ -957,6 +963,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
         raw.themePreference === 'system'
           ? raw.themePreference
           : undefined;
+      const savedLiveVoice = raw.liveVoice
+        ? normalizePersistedLiveVoicePreferences(raw.liveVoice)
+        : undefined;
       return {
         language: lang,
         resourceQuota: { cpuCores: cpu, memoryGb: mem },
@@ -965,6 +974,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         ...(wallpaper ? { wallpaper } : {}),
         ...(savedTheme ? { theme: savedTheme } : {}),
         ...(savedThemePref ? { themePreference: savedThemePref } : {}),
+        ...(savedLiveVoice ? { liveVoice: savedLiveVoice } : {}),
       };
     } catch {
       return fallback;
@@ -2119,6 +2129,19 @@ export async function createHubServer(options: HubServerOptions = {}) {
         source,
       });
     },
+    normalizeLiveVoicePrefs: (raw, fallback) =>
+      normalizePersistedLiveVoicePreferences(raw, fallback ?? undefined),
+    onLiveVoiceChanged: ({ voice, model, subtitles, source }) => {
+      seq += 1;
+      broadcastControlEvent({
+        type: 'live_voice.changed',
+        seq,
+        ...(voice ? { voice } : {}),
+        ...(model ? { model } : {}),
+        ...(subtitles ? { subtitles } : {}),
+        source,
+      });
+    },
     readJsonBody: (req) => readJsonBody(req),
     sendJson,
   });
@@ -2136,6 +2159,74 @@ export async function createHubServer(options: HubServerOptions = {}) {
     autoConnectTelegramOnBoot: Boolean(options.baseDataDir),
     ...options.connectorOptions,
   });
+
+  const systemControlDeps: Hi0SystemControlDeps = {
+    getSystemPreferences: () => systemPreferences,
+    saveSystemPreferences: (next) => saveSystemPreferences(next),
+    getCurrentTheme: () => currentTheme ?? 'dark',
+    applyTheme: async ({ theme, preference, source }) => {
+      currentTheme = theme;
+      currentThemePreference = preference;
+      await hostBrowserRoutes.setColorScheme(theme).catch(() => undefined);
+      if (options.vm?.setTheme) {
+        await options.vm.setTheme(theme).catch(() => undefined);
+      }
+      seq += 1;
+      broadcastControlEvent({
+        type: 'theme.changed',
+        seq,
+        epoch: arbiter.getSnapshot().epoch,
+        theme,
+        preference,
+        source,
+      });
+    },
+    applyWallpaperState: (wpState) => {
+      seq += 1;
+      broadcastControlEvent({
+        type: 'wallpaper.changed',
+        seq,
+        hasCustom: false,
+        url: null,
+        updatedAt: wpState.updatedAt,
+        state: wpState,
+      });
+    },
+    applyLocale: (locale, source) => {
+      seq += 1;
+      broadcastControlEvent({
+        type: 'locale.changed',
+        seq,
+        epoch: arbiter.getSnapshot().epoch,
+        locale,
+        source,
+      });
+    },
+    applyLiveVoiceBroadcast: ({ voice, model, subtitles, source }) => {
+      seq += 1;
+      broadcastControlEvent({
+        type: 'live_voice.changed',
+        seq,
+        voice,
+        model,
+        subtitles,
+        source,
+      });
+    },
+    getOrbStyle: () => desktopBridgeRef?.getDesktopCustomization().orbStyle ?? null,
+    updateOrbStyle: (patch) =>
+      desktopBridgeRef?.updateDesktopCustomization({ orbStyle: patch }).orbStyle ?? null,
+    openSettingsRoute: (route, source) => {
+      seq += 1;
+      broadcastControlEvent({
+        type: 'ui.open_settings',
+        seq,
+        route,
+        source,
+      });
+    },
+  };
+  const hi0SystemSettingsTool = createHi0SystemSettingsTool(systemControlDeps);
 
   const managedAgentHost = createManagedAgentHost({
     baseDataDir: options.baseDataDir, workspaceDir: options.workspaceDir, autoYieldOnAgentTask,
@@ -2163,7 +2254,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     recordMcpClient, getLastHumanClientId, setLastHumanClientId, settleExternalAgentIdle, runMcpTool,
     nextSeq: () => { seq += 1; return seq; }, makeStateEvent, broadcastControlEvent, broadcastActivityEvent,
     backend: options.managedAgentBackend, defaultBackendHooks: options.managedAgentHooks,
-    extraTools: connectorSubsystem.agentTools,
+    extraTools: [...connectorSubsystem.agentTools, hi0SystemSettingsTool],
   });
   desktopBridgeRef = managedAgentHost;
   connectorSubsystem.bindManagedAgentHost(managedAgentHost);
@@ -3899,6 +3990,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
     vm: options.vm,
     hostBrowser: hostBrowserRoutes.getRuntimeBridge(),
     getVmStatus: options.vm ? () => options.vm!.status() : undefined,
+    getDefaultVoice: () =>
+      normalizePersistedLiveVoicePreferences(systemPreferences.liveVoice).voice,
+    executeSystemControl: (patch, currentVoice) =>
+      executeHi0SystemControl(patch, systemControlDeps, {
+        currentVoice,
+        source: 'live-voice',
+      }),
     listRecentOutputs: () =>
       listOutputsWithOwners(currentSpaceState.spaceDir || options.workspaceDir),
     saveLiveOutput: async ({ title, content, sessionId }) => {

@@ -21,9 +21,17 @@ import {
   GeminiLiveDuplexTransport,
   ManagedDuplexSidecar,
   normalizeLiveVisualOutputInput,
+  normalizeExactHi0VoiceId,
+  normalizeHi0SystemControlPatch,
   normalizeSubtitleStylePatch,
+  resolveHi0VoiceSelection,
   splitProgressiveOutputDeltas,
+  DEFAULT_HI0_LIVE_VOICE,
+  HI0_LIVE_VOICE_CATALOG,
+  LIVE_VOICE_SYSTEM_INSTRUCTION,
   type GeminiLiveToolCallTelemetry,
+  type Hi0LiveVoiceDescriptor,
+  type Hi0SystemControlPatch,
   type LiveSubtitleStylePatch,
   type LiveVisualOutputPayload,
   type ManagedDuplexAudioEvent,
@@ -1733,5 +1741,125 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     );
     assert.equal(bidiSetupCount, 2);
     await transport2.detach();
+  });
+
+  it('passes Interactions Live speech_config voice, hot-switches voice mid-call, and normalizes bilingual system & subtitle patches', async () => {
+    const catalog: readonly Hi0LiveVoiceDescriptor[] = HI0_LIVE_VOICE_CATALOG;
+    assert.equal(DEFAULT_HI0_LIVE_VOICE, 'Zephyr');
+    assert.equal(catalog.length, 8);
+    assert.equal(normalizeExactHi0VoiceId('aoede'), 'Aoede');
+    assert.equal(resolveHi0VoiceSelection('换个温柔点的声音', 'Aoede'), 'Leda');
+    assert.equal(resolveHi0VoiceSelection('换个男声', 'Puck'), 'Charon');
+    assert.equal(resolveHi0VoiceSelection('换一个声音', 'Zephyr'), 'Aoede');
+
+    // Natural Chinese/English subtitle patches (action / size / fontSize)
+    assert.deepEqual(normalizeSubtitleStylePatch({ action: 'increase_size' }), {
+      sizeAction: 'increase',
+    });
+    assert.deepEqual(normalizeSubtitleStylePatch({ size: '放大一点' }), {
+      sizeAction: 'increase',
+    });
+    assert.deepEqual(normalizeSubtitleStylePatch({ action: '关闭' }), {
+      visible: false,
+    });
+
+    const sysPatch: Hi0SystemControlPatch | null = normalizeHi0SystemControlPatch(
+      {
+        voice: '男声',
+        subtitleAction: '调大',
+        theme: '深色',
+        wallpaper: '云海',
+        language: '中文',
+        orbPreset: '星环',
+      },
+      'Zephyr',
+    );
+    assert.deepEqual(sysPatch, {
+      voice: 'Puck',
+      subtitles: { sizeAction: 'increase' },
+      theme: 'dark',
+      wallpaper: 'alpine-mist',
+      language: 'zh-Hans',
+      orbPreset: 'nebula',
+    });
+
+    // Concise system instruction: under 880 chars, zero RULE: bloat, explicit no-slow-network-excuse & system control
+    assert.ok(LIVE_VOICE_SYSTEM_INSTRUCTION.length < 880);
+    assert.doesNotMatch(LIVE_VOICE_SYSTEM_INSTRUCTION, /RULE:/i);
+    assert.match(LIVE_VOICE_SYSTEM_INSTRUCTION, /configure_system/);
+
+    const createPayloads: Array<Record<string, unknown>> = [];
+    const appliedSystemPatches: Hi0SystemControlPatch[] = [];
+
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          createPayloads.push(msg);
+          peer.sendJson({
+            event_type: 'interaction.created',
+            interaction_id: `int_voice_${createPayloads.length}`,
+          });
+          if (createPayloads.length === 1) {
+            setTimeout(() => {
+              peer.sendJson({
+                event_type: 'function_call',
+                call_id: 'fc_sys_1',
+                name: 'configure_system',
+                arguments: { voice: 'Puck', subtitleAction: 'increase', theme: 'dark' },
+              });
+            }, 15);
+          }
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const transport = new GeminiLiveDuplexTransport({
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSySystemVoiceTest_01',
+        baseUrl: `${mockServer.baseUrl}/v1beta`,
+      }),
+      workerBridge: {
+        configureSystem: ({ patch }) => {
+          appliedSystemPatches.push(patch);
+          return { applied: true, voice: patch.voice };
+        },
+        dispatchOrSteer: async ({ sessionId }) => ({
+          accepted: true,
+          sessionId,
+          action: 'dispatched',
+          status: 'running',
+        }),
+        stopWorker: async (sessionId) => ({ stopped: true, sessionId, status: 'cancelled' }),
+      },
+    });
+    cleanups.push(() => transport.detach());
+
+    await transport.attach({ sessionId: 'msess_sys_voice', voiceName: 'Aoede' }, () => ({
+      sessionId: 'msess_sys_voice',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    assert.equal(transport.currentVoiceName, 'Aoede');
+    assert.deepEqual(createPayloads[0]?.generation_config, {
+      speech_config: [{ voice: 'Aoede' }],
+    });
+
+    await waitForCondition(
+      () => appliedSystemPatches.length === 1,
+      1_500,
+      'configure_system tool invoked',
+    );
+    assert.equal(appliedSystemPatches[0]?.voice, 'Puck');
+    assert.equal(appliedSystemPatches[0]?.theme, 'dark');
+
+    const switched = await transport.switchVoice('Puck');
+    assert.equal(switched, true);
+    assert.equal(transport.currentVoiceName, 'Puck');
+    assert.equal(createPayloads.length, 2);
+    assert.deepEqual(createPayloads[1]?.generation_config, {
+      speech_config: [{ voice: 'Puck' }],
+    });
+    await transport.detach();
   });
 });

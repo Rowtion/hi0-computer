@@ -207,23 +207,33 @@ export function normalizeSubtitleStylePatch(rawInput: unknown): LiveSubtitleStyl
         : '';
   if (
     rawAction === 'increase' ||
+    rawAction === 'increase_size' ||
     rawAction === 'larger' ||
     rawAction === 'bigger' ||
+    rawAction === 'grow' ||
     rawAction === 'up' ||
-    rawAction === '放大'
+    /放大|调大|变大|加大|大一点|大些/.test(rawAction)
   ) {
     patch.sizeAction = 'increase';
     hasField = true;
   } else if (
     rawAction === 'decrease' ||
+    rawAction === 'decrease_size' ||
     rawAction === 'smaller' ||
+    rawAction === 'shrink' ||
     rawAction === 'down' ||
-    rawAction === '缩小'
+    /缩小|调小|变小|减小|小一点|小些/.test(rawAction)
   ) {
     patch.sizeAction = 'decrease';
     hasField = true;
-  } else if (rawAction === 'reset') {
+  } else if (rawAction === 'reset' || rawAction === 'default' || /重置|恢复默认|默认/.test(rawAction)) {
     patch.sizeAction = 'reset';
+    hasField = true;
+  } else if (rawAction === 'hide' || rawAction === 'off' || /隐藏|关闭|关掉/.test(rawAction)) {
+    patch.visible = false;
+    hasField = true;
+  } else if (rawAction === 'show' || rawAction === 'on' || /显示|开启|打开/.test(rawAction)) {
+    patch.visible = true;
     hasField = true;
   }
 
@@ -235,6 +245,15 @@ export function normalizeSubtitleStylePatch(rawInput: unknown): LiveSubtitleStyl
     const cleanSize = rawSize.trim().toLowerCase();
     if (Object.prototype.hasOwnProperty.call(SIZE_PRESET_MAP, cleanSize)) {
       patch.fontSizePx = SIZE_PRESET_MAP[cleanSize];
+      hasField = true;
+    } else if (/larger|bigger|increase|up|放大|调大|变大|加大|大一点|更大/.test(cleanSize)) {
+      patch.sizeAction = 'increase';
+      hasField = true;
+    } else if (/smaller|decrease|shrink|down|缩小|调小|变小|减小|小一点|更小/.test(cleanSize)) {
+      patch.sizeAction = 'decrease';
+      hasField = true;
+    } else if (/reset|default|重置|恢复默认/.test(cleanSize)) {
+      patch.sizeAction = 'reset';
       hasField = true;
     } else {
       const parsedNum = Number(cleanSize.replace(/px$/i, '').trim());

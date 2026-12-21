@@ -2,7 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import {
   patchLiveSubtitleStyle,
+  setPreferredLiveVoice,
   useLiveSubtitleStyle,
+  usePreferredLiveVoice,
+  type Hi0ClientVoiceId,
   type LiveSubtitleStyle,
 } from './live-subtitle-style';
 import {
@@ -136,6 +139,8 @@ export interface UseLiveDuplexVoiceResult {
   error: string | null;
   errorCode: string | null;
   activeModel: string | null;
+  preferredVoice: Hi0ClientVoiceId;
+  setPreferredVoice: (voice: Hi0ClientVoiceId) => void;
   preferredModel: PreferredLiveVoiceModel;
   setPreferredModel: (model: PreferredLiveVoiceModel) => void;
   togglePreferredModel: () => void;
@@ -453,6 +458,7 @@ export function useLiveDuplexVoice(
   const [preferredModel, setPreferredModelState] = useState<PreferredLiveVoiceModel>(() =>
     readPersistedLiveVoiceModel(),
   );
+  const preferredVoice = usePreferredLiveVoice();
   const subtitleStyle = useLiveSubtitleStyle();
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -843,6 +849,7 @@ export function useLiveDuplexVoice(
       // so TLS + Gemini Live handshake overlaps mic wake with zero cold-start penalty!
       const wsUrl = buildManagedLiveWebSocketUrl(window.location.origin, {
         sessionId,
+        voice: preferredVoice,
         model: targetModel,
         binary: true,
       });
@@ -938,6 +945,9 @@ export function useLiveDuplexVoice(
             if (typeof msg.model === 'string') {
               setActiveModel(msg.model);
             }
+            if (typeof msg.voice === 'string' && msg.voice.trim()) {
+              setPreferredLiveVoice(msg.voice.trim());
+            }
             return;
           }
           case 'audio.output': {
@@ -1014,8 +1024,16 @@ export function useLiveDuplexVoice(
             return;
           }
           case 'live.subtitles.style': {
-            if (msg.patch && typeof msg.patch === 'object' && !Array.isArray(msg.patch)) {
+            if (msg.style && typeof msg.style === 'object' && !Array.isArray(msg.style)) {
+              patchLiveSubtitleStyle(msg.style as Record<string, unknown>);
+            } else if (msg.patch && typeof msg.patch === 'object' && !Array.isArray(msg.patch)) {
               patchLiveSubtitleStyle(msg.patch as Record<string, unknown>);
+            }
+            return;
+          }
+          case 'live.voice.changed': {
+            if (typeof msg.voice === 'string' && msg.voice.trim()) {
+              setPreferredLiveVoice(msg.voice.trim());
             }
             return;
           }
@@ -1395,6 +1413,7 @@ export function useLiveDuplexVoice(
       finalizeAssistantCaption,
       onOpenAgentSettings,
       preferredModel,
+      preferredVoice,
       releaseAllResources,
       sampleCurrentSpeakerRms,
       sessionId,
@@ -1467,6 +1486,8 @@ export function useLiveDuplexVoice(
     error,
     errorCode,
     activeModel,
+    preferredVoice,
+    setPreferredVoice: setPreferredLiveVoice,
     preferredModel,
     setPreferredModel,
     togglePreferredModel,

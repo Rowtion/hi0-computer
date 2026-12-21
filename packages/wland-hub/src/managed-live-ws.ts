@@ -3,6 +3,7 @@ import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import type { Duplex } from 'node:stream';
 import {
   buildGroundedFallbackHi0UiDocument,
+  DEFAULT_HI0_LIVE_VOICE,
   extractRawHi0UiJsonFromStream,
   GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
   GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES,
@@ -12,6 +13,7 @@ import {
   splitProgressiveOutputDeltas,
   wrapCanonicalHi0UiMarkdownFence,
   type GeminiLiveStageExtras,
+  type Hi0SystemControlPatch,
   type IntelligentUiSynthesisRequest,
   type LiveWebSocketLike,
   type ManagedDuplexAudioEvent,
@@ -85,6 +87,11 @@ export interface ManagedLiveWebSocketDeps {
   outputStreamIntervalMs?: number;
   stageVisionIntervalMs?: number;
   createUpstreamWebSocket?: (url: string) => LiveWebSocketLike;
+  getDefaultVoice?: () => string | undefined;
+  executeSystemControl?: (
+    patch: Hi0SystemControlPatch,
+    currentVoice?: string | null,
+  ) => Promise<Record<string, unknown>>;
 }
 
 export interface ManagedLiveWebSocketController {
@@ -359,7 +366,10 @@ export function createManagedLiveWebSocketController(
 
   const handleClientConnection = async (clientWs: WebSocket, url: URL): Promise<void> => {
     const binaryAudioOut = url.searchParams.get('binary') === '1';
-    const voiceName = url.searchParams.get('voice')?.trim() || undefined;
+    const voiceName =
+      url.searchParams.get('voice')?.trim() ||
+      deps.getDefaultVoice?.()?.trim() ||
+      DEFAULT_HI0_LIVE_VOICE;
     const requestedModel = url.searchParams.get('model')?.trim() || undefined;
     const preferredModeParam = url.searchParams.get('mode')?.trim();
     const preferredMode =
@@ -737,7 +747,7 @@ export function createManagedLiveWebSocketController(
       },
     });
 
-    const transport = new GeminiLiveDuplexTransport({
+    const transport: GeminiLiveDuplexTransport = new GeminiLiveDuplexTransport({
       ...(requestedModel ? { model: requestedModel } : {}),
       preferredMode,
       minVideoIntervalMs: Math.max(100, Math.floor(visionIntervalMs * 0.85)),
@@ -819,14 +829,63 @@ export function createManagedLiveWebSocketController(
           }
         },
         desktopInput: (input) => reflexActuators.desktopInput(input),
-        configureSubtitles: ({ patch }) => {
+        configureSubtitles: async ({ patch }) => {
+          const sysRes = deps.executeSystemControl
+            ? await deps.executeSystemControl({ subtitles: patch }, transport.currentVoiceName)
+            : null;
           sendSafeJson(clientWs, {
             type: 'live.subtitles.style',
             sessionId: activeSessionId,
             patch,
+            ...(sysRes?.subtitles ? { style: sysRes.subtitles } : {}),
             timestamp: Date.now(),
           });
-          return { applied: true };
+          return {
+            applied: true,
+            ...(sysRes?.subtitles ? { subtitles: sysRes.subtitles } : {}),
+          };
+        },
+        configureSystem: async ({ patch }) => {
+          const prevVoice = transport.currentVoiceName ?? voiceName;
+          const sysRes = deps.executeSystemControl
+            ? await deps.executeSystemControl(patch, prevVoice)
+            : {
+                ok: true,
+                ...(patch.voice ? { voice: patch.voice } : {}),
+                ...(patch.subtitles ? { subtitles: patch.subtitles } : {}),
+              };
+          if (patch.subtitles) {
+            sendSafeJson(clientWs, {
+              type: 'live.subtitles.style',
+              sessionId: activeSessionId,
+              patch: patch.subtitles,
+              ...(sysRes.subtitles ? { style: sysRes.subtitles } : {}),
+              timestamp: Date.now(),
+            });
+          }
+          const nextVoice =
+            typeof sysRes.voice === 'string' && sysRes.voice.trim()
+              ? sysRes.voice.trim()
+              : patch.voice;
+          if (nextVoice) {
+            sendSafeJson(clientWs, {
+              type: 'live.voice.changed',
+              sessionId: activeSessionId,
+              voice: nextVoice,
+              timestamp: Date.now(),
+            });
+            if (nextVoice !== prevVoice) {
+              setTimeout(() => {
+                if (!cleanedUp) {
+                  void transport.switchVoice(nextVoice);
+                }
+              }, 35).unref?.();
+            }
+          }
+          return {
+            applied: true,
+            ...sysRes,
+          };
         },
         synthesizeIntelligentUi: async ({ goal, title, contextNotes, saveToOutputs }) => {
           clearOutputStreamTimer();
@@ -1232,9 +1291,29 @@ export function createManagedLiveWebSocketController(
       },
     });
 
+    const flushPendingAssistantTranscripts = (): void => {
+      if (rollingOutputByQuery.size === 0) return;
+      for (const [, pendingText] of Array.from(rollingOutputByQuery.entries())) {
+        const finalSpoken = redactSecretText(pendingText.trim());
+        if (finalSpoken && finalSpoken !== lastPersistedAssistantTranscript) {
+          lastPersistedAssistantTranscript = finalSpoken;
+          try {
+            deps.host.appendLiveMessage?.(activeSessionId, {
+              role: 'assistant',
+              text: finalSpoken,
+            });
+          } catch {
+            // Non-fatal
+          }
+        }
+      }
+      rollingOutputByQuery.clear();
+    };
+
     const teardownClient = async (): Promise<void> => {
       if (cleanedUp) return;
       cleanedUp = true;
+      flushPendingAssistantTranscripts();
       activeClientCleanups.delete(teardownClient);
       if (stageVisionTimer) {
         clearInterval(stageVisionTimer);
@@ -1291,6 +1370,7 @@ export function createManagedLiveWebSocketController(
             transportId: ev.transportId,
             model: transport.modelId,
             mode: transport.protocolMode,
+            voice: transport.currentVoiceName ?? voiceName,
             inputSampleRateHz: GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
             outputSampleRateHz: ev.sampleRateHz || GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
             timestamp: ev.timestamp,
@@ -1337,6 +1417,7 @@ export function createManagedLiveWebSocketController(
           if (trimmedTranscript) {
             latestUserSpeechTranscript = trimmedTranscript;
             if (ev.final && trimmedTranscript !== lastPersistedUserTranscript) {
+              flushPendingAssistantTranscripts();
               lastPersistedUserTranscript = trimmedTranscript;
               try {
                 deps.host.appendLiveMessage?.(activeSessionId, {
@@ -1391,7 +1472,7 @@ export function createManagedLiveWebSocketController(
           return;
         }
         case 'audio.barge_in': {
-          rollingOutputByQuery.clear();
+          flushPendingAssistantTranscripts();
           sendSafeJson(clientWs, {
             type: 'audio.barge_in',
             sessionId: activeSessionId,

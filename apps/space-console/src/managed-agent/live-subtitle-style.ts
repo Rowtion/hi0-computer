@@ -210,23 +210,33 @@ export function normalizeSubtitleStylePatch(rawInput: unknown): LiveSubtitleStyl
         : '';
   if (
     rawAction === 'increase' ||
+    rawAction === 'increase_size' ||
     rawAction === 'larger' ||
     rawAction === 'bigger' ||
+    rawAction === 'grow' ||
     rawAction === 'up' ||
-    rawAction === '放大'
+    /放大|调大|变大|加大|大一点|大些/.test(rawAction)
   ) {
     patch.sizeAction = 'increase';
     hasField = true;
   } else if (
     rawAction === 'decrease' ||
+    rawAction === 'decrease_size' ||
     rawAction === 'smaller' ||
+    rawAction === 'shrink' ||
     rawAction === 'down' ||
-    rawAction === '缩小'
+    /缩小|调小|变小|减小|小一点|小些/.test(rawAction)
   ) {
     patch.sizeAction = 'decrease';
     hasField = true;
-  } else if (rawAction === 'reset') {
+  } else if (rawAction === 'reset' || rawAction === 'default' || /重置|恢复默认|默认/.test(rawAction)) {
     patch.sizeAction = 'reset';
+    hasField = true;
+  } else if (rawAction === 'hide' || rawAction === 'off' || /隐藏|关闭|关掉/.test(rawAction)) {
+    patch.visible = false;
+    hasField = true;
+  } else if (rawAction === 'show' || rawAction === 'on' || /显示|开启|打开/.test(rawAction)) {
+    patch.visible = true;
     hasField = true;
   }
 
@@ -238,6 +248,15 @@ export function normalizeSubtitleStylePatch(rawInput: unknown): LiveSubtitleStyl
     const cleanSize = rawSize.trim().toLowerCase();
     if (Object.prototype.hasOwnProperty.call(SIZE_PRESET_MAP, cleanSize)) {
       patch.fontSizePx = SIZE_PRESET_MAP[cleanSize];
+      hasField = true;
+    } else if (/larger|bigger|increase|up|放大|调大|变大|加大|大一点|更大/.test(cleanSize)) {
+      patch.sizeAction = 'increase';
+      hasField = true;
+    } else if (/smaller|decrease|shrink|down|缩小|调小|变小|减小|小一点|更小/.test(cleanSize)) {
+      patch.sizeAction = 'decrease';
+      hasField = true;
+    } else if (/reset|default|重置|恢复默认/.test(cleanSize)) {
+      patch.sizeAction = 'reset';
       hasField = true;
     } else {
       const parsedNum = Number(cleanSize.replace(/px$/i, '').trim());
@@ -459,5 +478,85 @@ export function useLiveSubtitleStyle(): LiveSubtitleStyle {
     subscribeLiveSubtitleStyle,
     getLiveSubtitleStyle,
     getLiveSubtitleStyle,
+  );
+}
+
+export type Hi0ClientVoiceId =
+  | 'Zephyr'
+  | 'Aoede'
+  | 'Kore'
+  | 'Leda'
+  | 'Puck'
+  | 'Charon'
+  | 'Orus'
+  | 'Fenrir';
+
+export const DEFAULT_CLIENT_LIVE_VOICE: Hi0ClientVoiceId = 'Zephyr';
+export const LIVE_VOICE_PERSONA_STORAGE_KEY = 'hi0.liveVoice.voice';
+
+export const CLIENT_LIVE_VOICE_IDS: readonly Hi0ClientVoiceId[] = [
+  'Zephyr',
+  'Aoede',
+  'Kore',
+  'Leda',
+  'Puck',
+  'Charon',
+  'Orus',
+  'Fenrir',
+] as const;
+
+export function normalizeClientLiveVoiceId(raw: unknown): Hi0ClientVoiceId | null {
+  if (typeof raw !== 'string') return null;
+  const low = raw.trim().toLowerCase();
+  return CLIENT_LIVE_VOICE_IDS.find((id) => id.toLowerCase() === low) ?? null;
+}
+
+function readStoredLiveVoiceId(): Hi0ClientVoiceId {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(LIVE_VOICE_PERSONA_STORAGE_KEY);
+      const norm = normalizeClientLiveVoiceId(raw);
+      if (norm) return norm;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return DEFAULT_CLIENT_LIVE_VOICE;
+}
+
+let currentVoiceId: Hi0ClientVoiceId = readStoredLiveVoiceId();
+const voiceListeners = new Set<() => void>();
+
+export function getPreferredLiveVoice(): Hi0ClientVoiceId {
+  return currentVoiceId;
+}
+
+export function setPreferredLiveVoice(raw: unknown): Hi0ClientVoiceId {
+  const norm = normalizeClientLiveVoiceId(raw);
+  if (!norm || norm === currentVoiceId) return currentVoiceId;
+  currentVoiceId = norm;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(LIVE_VOICE_PERSONA_STORAGE_KEY, norm);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  for (const fn of voiceListeners) fn();
+  return currentVoiceId;
+}
+
+function subscribePreferredLiveVoice(listener: () => void): () => void {
+  voiceListeners.add(listener);
+  return () => {
+    voiceListeners.delete(listener);
+  };
+}
+
+export function usePreferredLiveVoice(): Hi0ClientVoiceId {
+  return useSyncExternalStore(
+    subscribePreferredLiveVoice,
+    getPreferredLiveVoice,
+    getPreferredLiveVoice,
   );
 }
