@@ -1479,13 +1479,18 @@ export function createManagedLiveWebSocketController(
     });
 
     // Warm ShadowCompositor before attach when not under explicit privacy takeover so
-    // `open_windows_count` at t=0 reflects real Wayland surfaces even if shadow was idle-disconnected.
+    // `open_windows_count` at t=0 reflects real Wayland surfaces even if shadow was idle-disconnected,
+    // skipping the expensive VM status subprocess completely whenever shadow is already connected.
     if (!isExplicitPrivacyTakeoverActive(deps.arbiter)) {
       const shadow = deps.getShadow?.();
-      if (shadow && typeof shadow.ensureConnected === 'function') {
+      const shadowAlreadyConnected =
+        Boolean(shadow) &&
+        typeof shadow?.isConnected === 'function' &&
+        shadow.isConnected();
+      if (shadow && !shadowAlreadyConnected && typeof shadow.ensureConnected === 'function') {
         const vmStatus = deps.getVmStatus ? await deps.getVmStatus().catch(() => null) : null;
         if (vmStatus === null || Boolean(vmStatus.vmRunning && vmStatus.waylandReady)) {
-          await shadow.ensureConnected(1_200).catch(() => null);
+          await shadow.ensureConnected(450).catch(() => null);
         }
       }
     }

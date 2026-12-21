@@ -14,6 +14,7 @@ import {
   extractRawHi0UiJsonFromStream,
   GEMINI_BIDI_FALLBACK_MODELS,
   GEMINI_LIVE_DUPLEX_DEFAULT_MODEL,
+  GEMINI_LIVE_MAX_PRECONNECT_AUDIO_BYTES,
   GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES,
   GEMINI_LIVE_SILENCE_20MS_BASE64,
   GEMINI_LIVE_SILENCE_20MS_BYTES,
@@ -106,6 +107,8 @@ async function startMockWsServer(
     const jsonListeners: Array<(msg: Record<string, unknown>) => void> = [];
     const closeListeners: Array<() => void> = [];
     let rxBuf = Buffer.alloc(0);
+    let fragParts: Buffer[] = [];
+    let fragOpcode = 0;
 
     const peer: MockWsPeer = {
       url: req.url ?? '/',
@@ -135,6 +138,7 @@ async function startMockWsServer(
       while (rxBuf.length >= 2) {
         const first = rxBuf[0]!;
         const second = rxBuf[1]!;
+        const fin = (first & 0x80) !== 0;
         const opcode = first & 0x0f;
         const masked = (second & 0x80) !== 0;
         let payloadLen = second & 0x7f;
@@ -177,11 +181,29 @@ async function startMockWsServer(
           continue;
         }
         if (opcode === 0x01 || opcode === 0x02) {
+          if (!fin) {
+            fragOpcode = opcode;
+            fragParts = [Buffer.from(payload)];
+            continue;
+          }
           try {
             const parsed = JSON.parse(payload.toString('utf8')) as Record<string, unknown>;
             for (const fn of jsonListeners) fn(parsed);
           } catch {
             // Ignore non-JSON test frames
+          }
+        } else if (opcode === 0x00 && fragOpcode !== 0) {
+          fragParts.push(Buffer.from(payload));
+          if (fin) {
+            const fullPayload = Buffer.concat(fragParts);
+            fragParts = [];
+            fragOpcode = 0;
+            try {
+              const parsed = JSON.parse(fullPayload.toString('utf8')) as Record<string, unknown>;
+              for (const fn of jsonListeners) fn(parsed);
+            } catch {
+              // Ignore non-JSON test frames
+            }
           }
         }
       }
@@ -1593,5 +1615,134 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.match(synthGoals[1]!, /Plain Markdown Shortcut Attempt/);
 
     await transport.detach();
+  });
+
+  it('buffers pre-handshake user speech (even across candidate fallback) and flushes FIFO on setupComplete + caches verified fallback candidate across clicks', async () => {
+    let interactionsCreateCount = 0;
+    let bidiSetupCount = 0;
+    const receivedPcmChunks: Buffer[] = [];
+
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          interactionsCreateCount += 1;
+          // Simulate unavailable primary interactions_live endpoint on first click
+          peer.sendJson({
+            event_type: 'error',
+            error: { message: 'Model gemini-live-duplex-1 unavailable in region' },
+          });
+          return;
+        }
+        if ('setup' in msg) {
+          bidiSetupCount += 1;
+          // Delay setupComplete by 120ms while user speech frames are actively arriving!
+          setTimeout(() => {
+            peer.sendJson({ setupComplete: {} });
+          }, 120);
+          return;
+        }
+        const rt = msg.realtimeInput as
+          | { mediaChunks?: Array<{ mimeType?: string; data?: string }> }
+          | undefined;
+        if (rt?.mediaChunks) {
+          for (const ch of rt.mediaChunks) {
+            if (typeof ch.data === 'string' && ch.data) {
+              receivedPcmChunks.push(Buffer.from(ch.data, 'base64'));
+            }
+          }
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const transport1 = new GeminiLiveDuplexTransport({
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyPreRollAndCacheTest_01',
+        baseUrl: `${mockServer.baseUrl}/v1beta`,
+      }),
+    });
+    cleanups.push(() => transport1.detach());
+
+    assert.equal(GEMINI_LIVE_MAX_PRECONNECT_AUDIO_BYTES, 480_000);
+
+    // User starts speaking immediately at t=0 BEFORE attach() even begins (and continues while handshake runs)
+    const sentFrames: Buffer[] = [];
+    for (let idx = 0; idx < 7; idx += 1) {
+      const frame = Buffer.alloc(640, idx + 1); // 7 * 640B = 4,480B (140ms @ 16kHz)
+      sentFrames.push(frame);
+      transport1.sendAudioFrame({
+        pcm16: new Uint8Array(frame),
+        sampleRateHz: 16_000,
+        channels: 1,
+        timestamp: Date.now() + idx * 20,
+      });
+    }
+
+    const attachPromise = transport1.attach({ sessionId: 'msess_preroll_1' }, () => ({
+      sessionId: 'msess_preroll_1',
+      isRunning: false,
+      recentMessages: [],
+    }));
+
+    // 2 more speech frames arrive mid-handshake while waiting for delayed setupComplete
+    await new Promise((r) => setTimeout(r, 40));
+    for (let idx = 7; idx < 9; idx += 1) {
+      const frame = Buffer.alloc(640, idx + 1);
+      sentFrames.push(frame);
+      transport1.sendAudioFrame({
+        pcm16: new Uint8Array(frame),
+        sampleRateHz: 16_000,
+        channels: 1,
+        timestamp: Date.now() + idx * 20,
+      });
+    }
+
+    await attachPromise;
+    assert.equal(interactionsCreateCount, 1);
+    assert.equal(bidiSetupCount, 1);
+
+    // 1 live post-handshake frame arrives after setupComplete
+    const postFrame = Buffer.alloc(640, 0x7f);
+    sentFrames.push(postFrame);
+    transport1.sendAudioFrame({
+      pcm16: new Uint8Array(postFrame),
+      sampleRateHz: 16_000,
+      channels: 1,
+      timestamp: Date.now() + 200,
+    });
+
+    const expectedConcat = Buffer.concat(sentFrames);
+    await waitForCondition(
+      () => Buffer.concat(receivedPcmChunks).byteLength >= expectedConcat.byteLength,
+      1_500,
+      'all 10 pre-roll + live PCM16 frames flushed losslessly in exact FIFO order',
+    );
+    assert.equal(
+      Buffer.compare(Buffer.concat(receivedPcmChunks), expectedConcat),
+      0,
+      'Flushed PCM bytes must match original user speech bit-for-bit from syllable #1',
+    );
+    await transport1.detach();
+
+    // Click #2 on a brand-new transport instance skips the failing primary candidate immediately via verified candidate cache!
+    const transport2 = new GeminiLiveDuplexTransport({
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyPreRollAndCacheTest_01',
+        baseUrl: `${mockServer.baseUrl}/v1beta`,
+      }),
+    });
+    cleanups.push(() => transport2.detach());
+    await transport2.attach({ sessionId: 'msess_preroll_2' }, () => ({
+      sessionId: 'msess_preroll_2',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    assert.equal(
+      interactionsCreateCount,
+      1,
+      'Second voice click must promote verified Bidi candidate without re-failing on dead primary endpoint',
+    );
+    assert.equal(bidiSetupCount, 2);
+    await transport2.detach();
   });
 });

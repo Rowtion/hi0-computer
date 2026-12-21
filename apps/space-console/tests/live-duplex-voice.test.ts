@@ -175,6 +175,44 @@ test('useLiveDuplexVoice DSP helpers: 48kHz -> 16kHz PCM16 downsampling, 24kHz P
   assert.ok(attacked > 0.25 && attacked <= 1);
   const released = mapAndSmoothVocalLevel(attacked, 0);
   assert.ok(released < attacked && released >= 0);
+
+  // 5. PreOpenMicAudioBuffer preserves every 20ms Int16LE speech frame captured before ws.onopen
+  //    in strict FIFO order, aligns to 2-byte PCM sample boundaries, and ring-evicts oldest beyond cap
+  const { MAX_PREOPEN_MIC_BUFFER_BYTES, PreOpenMicAudioBuffer } = await import(
+    '../src/managed-agent/useLiveDuplexVoice'
+  );
+  assert.equal(MAX_PREOPEN_MIC_BUFFER_BYTES, 384_000);
+  const preOpen = new PreOpenMicAudioBuffer(1_920); // 3 * 640B cap for ring-eviction test
+  for (let i = 1; i <= 4; i += 1) {
+    const chunk = new Uint8Array(641).fill(i); // odd 641B -> aligned to 640B Int16LE
+    preOpen.push(chunk.buffer);
+  }
+  assert.equal(preOpen.chunkCount, 3);
+  assert.equal(preOpen.bufferedBytes, 1_920);
+  const drained: Uint8Array[] = [];
+  let acceptLimit = 2;
+  const firstDrainBytes = preOpen.drainTo((ab) => {
+    if (drained.length >= acceptLimit) return false;
+    drained.push(new Uint8Array(ab));
+    return true;
+  });
+  assert.equal(firstDrainBytes, 1_280);
+  assert.equal(preOpen.chunkCount, 1);
+  acceptLimit = 10;
+  preOpen.drainTo((ab) => {
+    drained.push(new Uint8Array(ab));
+    return true;
+  });
+  assert.equal(preOpen.chunkCount, 0);
+  assert.equal(preOpen.bufferedBytes, 0);
+  assert.deepEqual(
+    drained.map((u) => [u.byteLength, u[0]]),
+    [
+      [640, 2],
+      [640, 3],
+      [640, 4],
+    ],
+  );
 });
 
 test('LiveDuplexAudioScheduler enforces Google-spec <= 240ms WebAudio scheduling horizon on 500-chunk faster-than-realtime burst', async () => {

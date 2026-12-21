@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   formatLiveExecutionSnapshot,
   type ManagedDuplexAudioAttachOptions,
@@ -41,6 +41,29 @@ const DEFAULT_KEEPALIVE_CHECK_MS = 50;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 8_000;
 const DEFAULT_MIN_VIDEO_INTERVAL_MS = 900;
 const MAX_RECENT_MILESTONES = 12;
+/** Pre-roll ring buffer cap (15s @ 16 kHz mono Int16LE = 480,000 bytes) so opening speech spoken during cold start or reconnect is never dropped. */
+export const GEMINI_LIVE_MAX_PRECONNECT_AUDIO_BYTES = 15 * GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ * 2;
+/** Coalesced 60 ms @ 16 kHz mono Int16LE flush chunk size (1,920 bytes -> ~2.6 KiB JSON, always a single unfragmented <4 KiB WebSocket frame) when draining buffered pre-roll speech on `interaction.created` / `setupComplete`. */
+const PRECONNECT_AUDIO_FLUSH_CHUNK_BYTES = 1_920;
+const VERIFIED_CANDIDATE_CACHE_TTL_MS = 10 * 60 * 1_000;
+
+interface VerifiedLiveCandidateEntry {
+  mode: GeminiLiveWireProtocolMode;
+  model: string;
+  verifiedAt: number;
+}
+
+const verifiedCandidateCache = new Map<string, VerifiedLiveCandidateEntry>();
+
+function buildCandidateCacheKey(
+  baseUrl: string | undefined,
+  apiKey: string,
+  requestedModel: string,
+): string {
+  const normBase = (baseUrl || DEFAULT_GEMINI_BASE_URL).trim().replace(/\/+$/, '');
+  const keyDigest = createHash('sha256').update(apiKey.trim()).digest('hex').slice(0, 16);
+  return `${normBase}|${keyDigest}|${requestedModel.trim().toLowerCase()}`;
+}
 
 export type GeminiLiveWireProtocolMode = 'interactions_live' | 'bidi';
 
@@ -593,6 +616,22 @@ function encodePcmFrameToBase64(pcm16: Uint8Array | string): string {
   return Buffer.from(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength).toString('base64');
 }
 
+function decodePcmFrameToAlignedBytes(pcm16: Uint8Array | string): Buffer | null {
+  let raw: Buffer;
+  if (typeof pcm16 === 'string') {
+    const clean = pcm16.replace(/^data:[^;,]+;base64,/i, '').replace(/\s+/g, '');
+    if (!clean) return null;
+    raw = Buffer.from(clean, 'base64');
+  } else {
+    raw = Buffer.from(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
+  }
+  const alignedLen = raw.byteLength & ~1;
+  if (alignedLen <= 0) return null;
+  return alignedLen === raw.byteLength
+    ? Buffer.from(raw)
+    : Buffer.from(raw.subarray(0, alignedLen));
+}
+
 function parseSampleRateFromMimeType(mimeType: unknown, fallbackHz: number): number {
   if (typeof mimeType !== 'string') return fallbackHz;
   const match = /rate\s*=\s*(\d{4,6})/i.exec(mimeType);
@@ -714,6 +753,8 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   private readonly listeners = new Set<(event: ManagedDuplexAudioEvent) => void>();
   private readonly transcripts = new Map<string, ActiveTranscriptTrack>();
   private readonly recentMilestones: GeminiLiveWorkerMilestone[] = [];
+  private readonly preConnectAudioQueue: Array<{ pcmBytes: Buffer; sampleRateHz: number }> = [];
+  private preConnectAudioBytes = 0;
 
   private ws: LiveWebSocketLike | null = null;
   private unbindWs: (() => void) | null = null;
@@ -859,20 +900,14 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
     this.activeCreds = { ...creds, apiKey };
 
-    let initialSnapshot: ManagedLiveExecutionSnapshot | null = null;
-    try {
-      initialSnapshot = await getSnapshot();
-    } catch {
-      initialSnapshot = null;
-    }
-
-    let initialExtras: GeminiLiveStageExtras | null = null;
-    try {
-      initialExtras =
-        (await this.options.workerBridge?.getStageExtras?.(options.sessionId)) ?? null;
-    } catch {
-      initialExtras = null;
-    }
+    const [initialSnapshot, initialExtras] = await Promise.all([
+      Promise.resolve()
+        .then(() => getSnapshot())
+        .catch(() => null),
+      Promise.resolve()
+        .then(() => this.options.workerBridge?.getStageExtras?.(options.sessionId) ?? null)
+        .catch(() => null),
+    ]);
 
     const requestedModel = (this.options.model ?? creds.model ?? '').trim();
     const preferredMode = this.options.preferredMode ?? 'auto';
@@ -909,9 +944,28 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       }
     }
 
+    const cacheKey = buildCandidateCacheKey(creds.baseUrl, apiKey, requestedModel);
+    if (preferredMode === 'auto' && candidates.length > 1) {
+      const cached = verifiedCandidateCache.get(cacheKey);
+      if (cached && Date.now() - cached.verifiedAt <= VERIFIED_CANDIDATE_CACHE_TTL_MS) {
+        const matchIdx = candidates.findIndex(
+          (c) => c.mode === cached.mode && c.model === cached.model,
+        );
+        if (matchIdx > 0) {
+          const [promoted] = candidates.splice(matchIdx, 1);
+          if (promoted) {
+            candidates.unshift(promoted);
+          }
+        }
+      } else if (cached) {
+        verifiedCandidateCache.delete(cacheKey);
+      }
+    }
+
     const errors: string[] = [];
     for (const candidate of candidates) {
       if (this.detaching || options.signal?.aborted) {
+        this.clearPreConnectAudioQueue();
         throw new Error('Live Duplex Voice attach cancelled.');
       }
       try {
@@ -922,6 +976,13 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           initialSnapshot,
           initialExtras,
         );
+        if (preferredMode === 'auto') {
+          verifiedCandidateCache.set(cacheKey, {
+            mode: candidate.mode,
+            model: candidate.model,
+            verifiedAt: Date.now(),
+          });
+        }
         this.emit({
           type: 'audio.ready',
           sessionId: options.sessionId,
@@ -939,6 +1000,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       }
     }
 
+    this.clearPreConnectAudioQueue();
     const combinedError = errors.join(' | ') || 'Failed to connect Gemini Live Duplex transport.';
     this.emit({
       type: 'audio.error',
@@ -998,6 +1060,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         clearTimeout(timer);
         this.isConnected = true;
         this.lastAudioInputAt = Date.now();
+        this.flushPreConnectAudioQueue();
         if (mode === 'interactions_live') {
           this.startSilenceKeepaliveLoop();
         }
@@ -1207,13 +1270,33 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
   }
 
-  sendAudioFrame(frame: ManagedPcmAudioFrame): void {
-    if (!this.isConnected || !this.ws || this.ws.readyState !== WS_OPEN_STATE) {
+  private clearPreConnectAudioQueue(): void {
+    this.preConnectAudioQueue.length = 0;
+    this.preConnectAudioBytes = 0;
+  }
+
+  private enqueuePreConnectAudioFrame(frame: ManagedPcmAudioFrame): void {
+    if (this.detaching) return;
+    const pcmBytes = decodePcmFrameToAlignedBytes(frame.pcm16);
+    if (!pcmBytes) return;
+    const sampleRateHz = frame.sampleRateHz || GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ;
+    this.preConnectAudioQueue.push({ pcmBytes, sampleRateHz });
+    this.preConnectAudioBytes += pcmBytes.byteLength;
+    while (
+      this.preConnectAudioBytes > GEMINI_LIVE_MAX_PRECONNECT_AUDIO_BYTES &&
+      this.preConnectAudioQueue.length > 1
+    ) {
+      const evicted = this.preConnectAudioQueue.shift();
+      if (evicted) {
+        this.preConnectAudioBytes -= evicted.pcmBytes.byteLength;
+      }
+    }
+  }
+
+  private sendEncodedPcmBase64(base64: string, sampleRateHz: number): void {
+    if (!this.isConnected || !this.ws || this.ws.readyState !== WS_OPEN_STATE || !base64) {
       return;
     }
-    const base64 = encodePcmFrameToBase64(frame.pcm16);
-    if (!base64) return;
-
     this.lastAudioInputAt = Date.now();
     if (this.activeMode === 'interactions_live') {
       this.ws.send(
@@ -1224,8 +1307,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       );
       return;
     }
-
-    const rate = frame.sampleRateHz || GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ;
+    const rate = sampleRateHz || GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ;
     this.ws.send(
       JSON.stringify({
         realtimeInput: {
@@ -1238,6 +1320,75 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         },
       }),
     );
+  }
+
+  private flushPreConnectAudioQueue(): void {
+    if (
+      this.preConnectAudioQueue.length === 0 ||
+      !this.isConnected ||
+      !this.ws ||
+      this.ws.readyState !== WS_OPEN_STATE
+    ) {
+      return;
+    }
+
+    while (
+      this.preConnectAudioQueue.length > 0 &&
+      this.isConnected &&
+      this.ws &&
+      this.ws.readyState === WS_OPEN_STATE
+    ) {
+      const targetRate = this.preConnectAudioQueue[0]!.sampleRateHz;
+      const parts: Buffer[] = [];
+      let gathered = 0;
+
+      while (
+        this.preConnectAudioQueue.length > 0 &&
+        this.preConnectAudioQueue[0]!.sampleRateHz === targetRate &&
+        gathered < PRECONNECT_AUDIO_FLUSH_CHUNK_BYTES
+      ) {
+        const head = this.preConnectAudioQueue[0]!;
+        const remaining = PRECONNECT_AUDIO_FLUSH_CHUNK_BYTES - gathered;
+        if (head.pcmBytes.byteLength <= remaining) {
+          this.preConnectAudioQueue.shift();
+          this.preConnectAudioBytes -= head.pcmBytes.byteLength;
+          parts.push(head.pcmBytes);
+          gathered += head.pcmBytes.byteLength;
+        } else {
+          const takeBytes = remaining & ~1;
+          if (takeBytes <= 0) break;
+          parts.push(head.pcmBytes.subarray(0, takeBytes));
+          head.pcmBytes = head.pcmBytes.subarray(takeBytes);
+          this.preConnectAudioBytes -= takeBytes;
+          gathered += takeBytes;
+          break;
+        }
+      }
+
+      if (gathered <= 0) break;
+      const merged = parts.length === 1 ? parts[0]! : Buffer.concat(parts, gathered);
+      try {
+        this.sendEncodedPcmBase64(merged.toString('base64'), targetRate);
+      } catch {
+        break;
+      }
+    }
+  }
+
+  sendAudioFrame(frame: ManagedPcmAudioFrame): void {
+    if (this.detaching) return;
+    if (!this.isConnected || !this.ws || this.ws.readyState !== WS_OPEN_STATE) {
+      this.enqueuePreConnectAudioFrame(frame);
+      return;
+    }
+    if (this.preConnectAudioQueue.length > 0) {
+      this.enqueuePreConnectAudioFrame(frame);
+      this.flushPreConnectAudioQueue();
+      return;
+    }
+    const base64 = encodePcmFrameToBase64(frame.pcm16);
+    if (!base64) return;
+    this.sendEncodedPcmBase64(base64, frame.sampleRateHz || GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ);
   }
 
   /**
@@ -2164,6 +2315,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       this.abortCleanup = null;
     }
     this.cleanupSocketOnly();
+    this.clearPreConnectAudioQueue();
     this.transcripts.clear();
     this.bidiUserTranscriptBuf = '';
     this.bidiUserTurnDone = false;

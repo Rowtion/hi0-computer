@@ -139,6 +139,7 @@ export interface UseLiveDuplexVoiceResult {
   preferredModel: PreferredLiveVoiceModel;
   setPreferredModel: (model: PreferredLiveVoiceModel) => void;
   togglePreferredModel: () => void;
+  warmAudioEngine: () => void;
   start: (overrideModel?: PreferredLiveVoiceModel) => Promise<void>;
   stop: () => void;
   toggle: () => void;
@@ -147,6 +148,59 @@ export interface UseLiveDuplexVoiceResult {
 const TARGET_INPUT_SAMPLE_RATE_HZ = 16_000;
 const DEFAULT_OUTPUT_SAMPLE_RATE_HZ = 24_000;
 const MAX_WS_BUFFERED_BYTES = 256 * 1024;
+/** 12s @ 16 kHz mono Int16LE (384,000 bytes) pre-open ring buffer so speech captured before `ws.onopen` is never dropped. */
+export const MAX_PREOPEN_MIC_BUFFER_BYTES = 12 * TARGET_INPUT_SAMPLE_RATE_HZ * 2;
+
+export class PreOpenMicAudioBuffer {
+  private readonly chunks: ArrayBuffer[] = [];
+  private totalBytes = 0;
+  private readonly maxBytes: number;
+
+  constructor(maxBytes = MAX_PREOPEN_MIC_BUFFER_BYTES) {
+    this.maxBytes = Math.max(640, maxBytes);
+  }
+
+  get bufferedBytes(): number {
+    return this.totalBytes;
+  }
+
+  get chunkCount(): number {
+    return this.chunks.length;
+  }
+
+  push(pcmBuffer: ArrayBuffer): void {
+    const alignedLen = pcmBuffer.byteLength & ~1;
+    if (alignedLen <= 0) return;
+    const copy = pcmBuffer.slice(0, alignedLen);
+    this.chunks.push(copy);
+    this.totalBytes += copy.byteLength;
+    while (this.totalBytes > this.maxBytes && this.chunks.length > 1) {
+      const evicted = this.chunks.shift();
+      if (evicted) {
+        this.totalBytes -= evicted.byteLength;
+      }
+    }
+  }
+
+  drainTo(sendFn: (chunk: ArrayBuffer) => boolean): number {
+    let sentBytes = 0;
+    while (this.chunks.length > 0) {
+      const next = this.chunks[0]!;
+      if (!sendFn(next)) {
+        break;
+      }
+      this.chunks.shift();
+      this.totalBytes -= next.byteLength;
+      sentBytes += next.byteLength;
+    }
+    return sentBytes;
+  }
+
+  clear(): void {
+    this.chunks.length = 0;
+    this.totalBytes = 0;
+  }
+}
 
 export function buildManagedLiveWebSocketUrl(
   origin: string,
@@ -390,6 +444,11 @@ export function useLiveDuplexVoice(
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const workletReadyCtxRef = useRef<WeakSet<AudioContext>>(new WeakSet());
+  const workletLoadPromiseRef = useRef<{ ctx: AudioContext; promise: Promise<boolean> } | null>(
+    null,
+  );
+  const preOpenMicBufferRef = useRef<PreOpenMicAudioBuffer>(new PreOpenMicAudioBuffer());
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const workletNodeRef = useRef<AudioWorkletNode | null>(null);
@@ -568,116 +627,189 @@ export function useLiveDuplexVoice(
     return computeRmsEnergy(buf);
   }, []);
 
-  const releaseAllResources = useCallback(() => {
-    startEpochRef.current += 1;
-    if (meterRafRef.current) {
-      cancelAnimationFrame(meterRafRef.current);
-      meterRafRef.current = 0;
+  const ensureWorkletModuleLoaded = useCallback((ctx: AudioContext): Promise<boolean> => {
+    if (workletReadyCtxRef.current.has(ctx)) {
+      return Promise.resolve(true);
     }
-    if (pumpTimerRef.current) {
-      clearInterval(pumpTimerRef.current);
-      pumpTimerRef.current = null;
+    if (workletLoadPromiseRef.current?.ctx === ctx) {
+      return workletLoadPromiseRef.current.promise;
     }
-    clearCaptionFadeTimers();
+    if (
+      !ctx.audioWorklet ||
+      typeof Blob === 'undefined' ||
+      typeof URL.createObjectURL !== 'function'
+    ) {
+      return Promise.resolve(false);
+    }
+    const blob = new Blob([LIVE_MIC_WORKLET_SOURCE], { type: 'application/javascript' });
+    const blobUrl = URL.createObjectURL(blob);
+    const loadPromise = ctx.audioWorklet
+      .addModule(blobUrl)
+      .then(() => {
+        workletReadyCtxRef.current.add(ctx);
+        return true;
+      })
+      .catch(() => false)
+      .finally(() => {
+        URL.revokeObjectURL(blobUrl);
+        if (workletLoadPromiseRef.current?.ctx === ctx) {
+          workletLoadPromiseRef.current = null;
+        }
+      });
+    workletLoadPromiseRef.current = { ctx, promise: loadPromise };
+    return loadPromise;
+  }, []);
 
-    schedulerRef.current?.reset();
+  const getOrCreateAudioContext = useCallback((forceFresh = false): AudioContext | null => {
+    if (typeof window === 'undefined') return null;
+    const AudioCtxCtor =
+      window.AudioContext ??
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtxCtor) return null;
 
-    if (workletNodeRef.current) {
-      try {
-        workletNodeRef.current.port.onmessage = null;
-        workletNodeRef.current.disconnect();
-      } catch {
-        // Ignore
+    if (forceFresh && audioCtxRef.current) {
+      const stale = audioCtxRef.current;
+      audioCtxRef.current = null;
+      void stale.close().catch(() => undefined);
+    }
+
+    const existing = audioCtxRef.current;
+    if (existing && existing.state !== 'closed') {
+      return existing;
+    }
+    try {
+      const created = new AudioCtxCtor();
+      audioCtxRef.current = created;
+      return created;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const warmAudioEngine = useCallback(() => {
+    const ctx = getOrCreateAudioContext(false);
+    if (!ctx) return;
+    void ensureWorkletModuleLoaded(ctx);
+  }, [ensureWorkletModuleLoaded, getOrCreateAudioContext]);
+
+  const releaseAllResources = useCallback(
+    (closeAudioContext = false) => {
+      startEpochRef.current += 1;
+      if (meterRafRef.current) {
+        cancelAnimationFrame(meterRafRef.current);
+        meterRafRef.current = 0;
       }
-      workletNodeRef.current = null;
-    }
-
-    if (legacyProcessorRef.current) {
-      try {
-        legacyProcessorRef.current.onaudioprocess = null;
-        legacyProcessorRef.current.disconnect();
-      } catch {
-        // Ignore
+      if (pumpTimerRef.current) {
+        clearInterval(pumpTimerRef.current);
+        pumpTimerRef.current = null;
       }
-      legacyProcessorRef.current = null;
-    }
+      clearCaptionFadeTimers();
+      preOpenMicBufferRef.current.clear();
 
-    if (muteMonitorGainRef.current) {
-      try {
-        muteMonitorGainRef.current.disconnect();
-      } catch {
-        // Ignore
-      }
-      muteMonitorGainRef.current = null;
-    }
+      schedulerRef.current?.reset();
 
-    if (micSourceRef.current) {
-      try {
-        micSourceRef.current.disconnect();
-      } catch {
-        // Ignore
-      }
-      micSourceRef.current = null;
-    }
-
-    if (playbackGainRef.current) {
-      try {
-        playbackGainRef.current.disconnect();
-      } catch {
-        // Ignore
-      }
-      playbackGainRef.current = null;
-    }
-
-    if (analyserRef.current) {
-      try {
-        analyserRef.current.disconnect();
-      } catch {
-        // Ignore
-      }
-      analyserRef.current = null;
-    }
-    analyserBufRef.current = null;
-
-    if (mediaStreamRef.current) {
-      for (const track of mediaStreamRef.current.getTracks()) {
+      if (workletNodeRef.current) {
         try {
-          track.stop();
+          workletNodeRef.current.port.onmessage = null;
+          workletNodeRef.current.disconnect();
+        } catch {
+          // Ignore
+        }
+        workletNodeRef.current = null;
+      }
+
+      if (legacyProcessorRef.current) {
+        try {
+          legacyProcessorRef.current.onaudioprocess = null;
+          legacyProcessorRef.current.disconnect();
+        } catch {
+          // Ignore
+        }
+        legacyProcessorRef.current = null;
+      }
+
+      if (muteMonitorGainRef.current) {
+        try {
+          muteMonitorGainRef.current.disconnect();
+        } catch {
+          // Ignore
+        }
+        muteMonitorGainRef.current = null;
+      }
+
+      if (micSourceRef.current) {
+        try {
+          micSourceRef.current.disconnect();
+        } catch {
+          // Ignore
+        }
+        micSourceRef.current = null;
+      }
+
+      if (playbackGainRef.current) {
+        try {
+          playbackGainRef.current.disconnect();
+        } catch {
+          // Ignore
+        }
+        playbackGainRef.current = null;
+      }
+
+      if (analyserRef.current) {
+        try {
+          analyserRef.current.disconnect();
+        } catch {
+          // Ignore
+        }
+        analyserRef.current = null;
+      }
+      analyserBufRef.current = null;
+
+      if (mediaStreamRef.current) {
+        for (const track of mediaStreamRef.current.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // Ignore
+          }
+        }
+        mediaStreamRef.current = null;
+      }
+
+      if (wsRef.current) {
+        const sock = wsRef.current;
+        wsRef.current = null;
+        try {
+          sock.onopen = null;
+          sock.onmessage = null;
+          sock.onerror = null;
+          sock.onclose = null;
+          if (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING) {
+            sock.close(1000, 'Client stopped Live Voice');
+          }
         } catch {
           // Ignore
         }
       }
-      mediaStreamRef.current = null;
-    }
 
-    if (wsRef.current) {
-      const sock = wsRef.current;
-      wsRef.current = null;
-      try {
-        sock.onopen = null;
-        sock.onmessage = null;
-        sock.onerror = null;
-        sock.onclose = null;
-        if (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING) {
-          sock.close(1000, 'Client stopped Live Voice');
+      if (audioCtxRef.current) {
+        const ctx = audioCtxRef.current;
+        if (closeAudioContext || ctx.state === 'closed') {
+          audioCtxRef.current = null;
+          void ctx.close().catch(() => undefined);
+        } else if (ctx.state === 'running') {
+          void ctx.suspend().catch(() => undefined);
         }
-      } catch {
-        // Ignore
       }
-    }
 
-    if (audioCtxRef.current) {
-      const ctx = audioCtxRef.current;
-      audioCtxRef.current = null;
-      void ctx.close().catch(() => undefined);
-    }
-
-    outputSampleRateRef.current = DEFAULT_OUTPUT_SAMPLE_RATE_HZ;
-    lastInterruptSentAtRef.current = 0;
-    micRmsRef.current = 0;
-    smoothedLevelRef.current = 0;
-    lastReportedLevelRef.current = 0;
-  }, [clearCaptionFadeTimers]);
+      outputSampleRateRef.current = DEFAULT_OUTPUT_SAMPLE_RATE_HZ;
+      lastInterruptSentAtRef.current = 0;
+      micRmsRef.current = 0;
+      smoothedLevelRef.current = 0;
+      lastReportedLevelRef.current = 0;
+    },
+    [clearCaptionFadeTimers],
+  );
 
   const clearLiveOutput = useCallback(() => {
     setLiveOutput(null);
@@ -738,72 +870,46 @@ export function useLiveDuplexVoice(
         return;
       }
 
-      const AudioCtxCtor =
-        window.AudioContext ??
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtxCtor) {
+      let ctx = getOrCreateAudioContext(false);
+      if (!ctx) {
         setStatus('error');
         setErrorCode('webaudio_unavailable');
         setError('WebAudio is not supported in this browser.');
         return;
       }
 
-      let stream: MediaStream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            channelCount: 1,
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
-      } catch (err) {
-        if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
-        setStatus('error');
-        setErrorCode('mic_permission_denied');
-        setError(err instanceof Error ? err.message : 'Microphone permission was denied.');
-        return;
-      }
+      // Resume WebAudio synchronously inside the active click gesture BEFORE any async await,
+      // and open the Hub Live WebSocket immediately at t=0 in parallel with microphone acquisition!
+      const resumePromise =
+        ctx.state === 'suspended' ? ctx.resume().catch(() => undefined) : Promise.resolve();
 
-      if (startEpochRef.current !== myEpoch || !mountedRef.current) {
-        for (const track of stream.getTracks()) track.stop();
-        return;
-      }
-      mediaStreamRef.current = stream;
-
-      let ctx: AudioContext;
-      try {
-        ctx = new AudioCtxCtor();
-        if (ctx.state === 'suspended') {
-          await ctx.resume();
+      const setupPlaybackGraph = (targetCtx: AudioContext) => {
+        if (playbackGainRef.current) {
+          try {
+            playbackGainRef.current.disconnect();
+          } catch {
+            // Ignore
+          }
         }
-      } catch (err) {
-        releaseAllResources();
-        if (!mountedRef.current) return;
-        setStatus('error');
-        setErrorCode('audiocontext_failed');
-        setError(err instanceof Error ? err.message : 'Failed to initialize AudioContext.');
-        return;
-      }
-
-      if (startEpochRef.current !== myEpoch || !mountedRef.current) {
-        void ctx.close().catch(() => undefined);
-        releaseAllResources();
-        return;
-      }
-      audioCtxRef.current = ctx;
-
-      const playbackGain = ctx.createGain();
-      playbackGain.gain.value = 1.0;
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      analyser.smoothingTimeConstant = 0.5;
-      playbackGain.connect(analyser);
-      analyser.connect(ctx.destination);
-      playbackGainRef.current = playbackGain;
-      analyserRef.current = analyser;
-      analyserBufRef.current = new Float32Array(analyser.fftSize);
+        if (analyserRef.current) {
+          try {
+            analyserRef.current.disconnect();
+          } catch {
+            // Ignore
+          }
+        }
+        const playbackGain = targetCtx.createGain();
+        playbackGain.gain.value = 1.0;
+        const analyser = targetCtx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.5;
+        playbackGain.connect(analyser);
+        analyser.connect(targetCtx.destination);
+        playbackGainRef.current = playbackGain;
+        analyserRef.current = analyser;
+        analyserBufRef.current = new Float32Array(analyser.fftSize);
+      };
+      setupPlaybackGraph(ctx);
 
       // 20ms user-space paced jitter pump (keeps WebAudio scheduled horizon <= 240ms)
       pumpTimerRef.current = setInterval(() => {
@@ -820,14 +926,40 @@ export function useLiveDuplexVoice(
       ws.binaryType = 'arraybuffer';
       wsRef.current = ws;
 
+      const trySendSocketChunk = (chunk: ArrayBuffer): boolean => {
+        const sock = wsRef.current;
+        if (!sock || sock.readyState !== WebSocket.OPEN) return false;
+        if (sock.bufferedAmount > MAX_WS_BUFFERED_BYTES) return false;
+        try {
+          sock.send(chunk);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
+      const flushPreOpenMicBuffer = () => {
+        preOpenMicBufferRef.current.drainTo(trySendSocketChunk);
+      };
+
+      ws.onopen = () => {
+        if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+        flushPreOpenMicBuffer();
+      };
+
       const sendMicPcmBuffer = (pcmBuffer: ArrayBuffer) => {
         const sock = wsRef.current;
-        if (!sock || sock.readyState !== WebSocket.OPEN) return;
-        if (sock.bufferedAmount > MAX_WS_BUFFERED_BYTES) return;
-        try {
-          sock.send(pcmBuffer);
-        } catch {
-          // Handled by ws.onclose
+        if (!sock) return;
+        if (sock.readyState === WebSocket.CONNECTING || preOpenMicBufferRef.current.chunkCount > 0) {
+          preOpenMicBufferRef.current.push(pcmBuffer);
+          if (sock.readyState === WebSocket.OPEN) {
+            flushPreOpenMicBuffer();
+          }
+          return;
+        }
+        if (sock.readyState !== WebSocket.OPEN) return;
+        if (!trySendSocketChunk(pcmBuffer)) {
+          preOpenMicBufferRef.current.push(pcmBuffer);
         }
       };
 
@@ -845,95 +977,6 @@ export function useLiveDuplexVoice(
         });
         sendMicPcmBuffer(pcmBuffer);
       };
-
-      const micSource = ctx.createMediaStreamSource(stream);
-      micSourceRef.current = micSource;
-
-      // Silent sink keeps AudioWorklet / ScriptProcessor graph scheduled across Safari/WKWebView & Chromium
-      const muteMonitor = ctx.createGain();
-      muteMonitor.gain.value = 0;
-      muteMonitor.connect(ctx.destination);
-      muteMonitorGainRef.current = muteMonitor;
-
-      let workletAttached = false;
-      if (
-        ctx.audioWorklet &&
-        typeof Blob !== 'undefined' &&
-        typeof URL.createObjectURL === 'function'
-      ) {
-        const blob = new Blob([LIVE_MIC_WORKLET_SOURCE], { type: 'application/javascript' });
-        const blobUrl = URL.createObjectURL(blob);
-        try {
-          await ctx.audioWorklet.addModule(blobUrl);
-          if (startEpochRef.current !== myEpoch || !mountedRef.current) {
-            releaseAllResources();
-            return;
-          }
-          const workletNode = new AudioWorkletNode(ctx, 'hi0-live-mic-capture');
-          workletNode.port.onmessage = (
-            ev: MessageEvent<{ pcmBuffer?: ArrayBuffer; rms?: number }>,
-          ) => {
-            const rms = typeof ev.data?.rms === 'number' ? ev.data.rms : 0;
-            if (ev.data?.pcmBuffer) {
-              handleCapturedMicFrame(ev.data.pcmBuffer, rms, 20);
-            } else if (rms > 0) {
-              micRmsRef.current = Math.max(micRmsRef.current, rms);
-            }
-          };
-          micSource.connect(workletNode);
-          workletNode.connect(muteMonitor);
-          workletNodeRef.current = workletNode;
-          workletAttached = true;
-        } catch {
-          workletAttached = false;
-        } finally {
-          URL.revokeObjectURL(blobUrl);
-        }
-      }
-
-      if (!workletAttached) {
-        const processor = ctx.createScriptProcessor(2048, 1, 1);
-        processor.onaudioprocess = (ev: AudioProcessingEvent) => {
-          const channel = ev.inputBuffer.getChannelData(0);
-          const rms = computeRmsEnergy(channel);
-          const frameDurationMs = Math.max(
-            10,
-            Math.round((channel.length / Math.max(8_000, ev.inputBuffer.sampleRate)) * 1_000),
-          );
-          const pcm16 = downsampleFloat32ToInt16Pcm(
-            channel,
-            ev.inputBuffer.sampleRate,
-            TARGET_INPUT_SAMPLE_RATE_HZ,
-          );
-          if (pcm16.byteLength > 0) {
-            handleCapturedMicFrame(pcm16.buffer as ArrayBuffer, rms, frameDurationMs);
-          }
-        };
-        micSource.connect(processor);
-        processor.connect(muteMonitor);
-        legacyProcessorRef.current = processor;
-      }
-
-      // Real-time smoothed vocal RMS meter combining live mic & actual speaker playback waveform
-      const tickMeter = () => {
-        if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
-        const speakerRms = sampleCurrentSpeakerRms();
-        const combinedRms = Math.max(micRmsRef.current, speakerRms);
-        micRmsRef.current *= 0.84;
-
-        const smoothed = mapAndSmoothVocalLevel(smoothedLevelRef.current, combinedRms);
-        smoothedLevelRef.current = smoothed;
-        const quantized = Math.round(smoothed * 100) / 100;
-        if (
-          Math.abs(quantized - lastReportedLevelRef.current) >= 0.015 ||
-          (quantized === 0 && lastReportedLevelRef.current !== 0)
-        ) {
-          lastReportedLevelRef.current = quantized;
-          setVoiceLevel(quantized);
-        }
-        meterRafRef.current = window.requestAnimationFrame(tickMeter);
-      };
-      meterRafRef.current = window.requestAnimationFrame(tickMeter);
 
       ws.onmessage = (ev: MessageEvent) => {
         if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
@@ -1089,7 +1132,11 @@ export function useLiveDuplexVoice(
               if (!nextText.trim() && outputStatus !== 'synthesizing') return prev;
               return {
                 outputId,
-                ...(title ? { title } : prev?.outputId === outputId && prev.title ? { title: prev.title } : {}),
+                ...(title
+                  ? { title }
+                  : prev?.outputId === outputId && prev.title
+                    ? { title: prev.title }
+                    : {}),
                 text: nextText,
                 ...(outputStatus ? { status: outputStatus } : {}),
                 final: isFinal,
@@ -1108,10 +1155,14 @@ export function useLiveDuplexVoice(
             const phase: 'idle' | 'browsing' | 'synthesizing' =
               rawPhase === 'browsing' || rawPhase === 'synthesizing' ? rawPhase : 'idle';
             const activeUrls = Array.isArray(msg.activeUrls)
-              ? msg.activeUrls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+              ? msg.activeUrls.filter(
+                  (u): u is string => typeof u === 'string' && u.trim().length > 0,
+                )
               : [];
             const activeTabIds = Array.isArray(msg.activeTabIds)
-              ? msg.activeTabIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+              ? msg.activeTabIds.filter(
+                  (id): id is string => typeof id === 'string' && id.trim().length > 0,
+                )
               : [];
             setLiveCanvasActivity({
               phase,
@@ -1222,11 +1273,173 @@ export function useLiveDuplexVoice(
           return 'idle';
         });
       };
+
+      // Acquire microphone stream & pre-compile AudioWorklet concurrently while the Hub + Gemini Live
+      // WebSocket handshake is already in flight!
+      let stream: MediaStream;
+      let workletModuleLoaded: boolean;
+      try {
+        const [acquiredStream, moduleOk] = await Promise.all([
+          navigator.mediaDevices.getUserMedia({
+            audio: {
+              channelCount: 1,
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          }),
+          ensureWorkletModuleLoaded(ctx),
+          resumePromise,
+        ]);
+        stream = acquiredStream;
+        workletModuleLoaded = moduleOk;
+      } catch (err) {
+        if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+        releaseAllResources();
+        setStatus('error');
+        setErrorCode('mic_permission_denied');
+        setError(err instanceof Error ? err.message : 'Microphone permission was denied.');
+        return;
+      }
+
+      if (startEpochRef.current !== myEpoch || !mountedRef.current) {
+        for (const track of stream.getTracks()) track.stop();
+        return;
+      }
+      mediaStreamRef.current = stream;
+
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => undefined);
+      }
+
+      let micSource: MediaStreamAudioSourceNode;
+      try {
+        micSource = ctx.createMediaStreamSource(stream);
+      } catch (err) {
+        // Handle hot-swapped audio output/input hardware sampleRate mismatch on cached AudioContext
+        const freshCtx = getOrCreateAudioContext(true);
+        if (!freshCtx) {
+          releaseAllResources();
+          if (!mountedRef.current) return;
+          setStatus('error');
+          setErrorCode('audiocontext_failed');
+          setError(err instanceof Error ? err.message : 'Failed to initialize AudioContext.');
+          return;
+        }
+        ctx = freshCtx;
+        if (ctx.state === 'suspended') {
+          await ctx.resume().catch(() => undefined);
+        }
+        setupPlaybackGraph(ctx);
+        workletModuleLoaded = await ensureWorkletModuleLoaded(ctx);
+        try {
+          micSource = ctx.createMediaStreamSource(stream);
+        } catch (retryErr) {
+          releaseAllResources();
+          if (!mountedRef.current) return;
+          setStatus('error');
+          setErrorCode('audiocontext_failed');
+          setError(
+            retryErr instanceof Error ? retryErr.message : 'Failed to initialize AudioContext.',
+          );
+          return;
+        }
+      }
+
+      if (startEpochRef.current !== myEpoch || !mountedRef.current) {
+        releaseAllResources();
+        return;
+      }
+      micSourceRef.current = micSource;
+
+      // Silent sink keeps AudioWorklet / ScriptProcessor graph scheduled across Safari/WKWebView & Chromium
+      const muteMonitor = ctx.createGain();
+      muteMonitor.gain.value = 0;
+      muteMonitor.connect(ctx.destination);
+      muteMonitorGainRef.current = muteMonitor;
+
+      let workletAttached = false;
+      if (workletModuleLoaded) {
+        try {
+          const workletNode = new AudioWorkletNode(ctx, 'hi0-live-mic-capture');
+          workletNode.port.onmessage = (
+            ev: MessageEvent<{ pcmBuffer?: ArrayBuffer; rms?: number }>,
+          ) => {
+            const rms = typeof ev.data?.rms === 'number' ? ev.data.rms : 0;
+            if (ev.data?.pcmBuffer) {
+              handleCapturedMicFrame(ev.data.pcmBuffer, rms, 20);
+            } else if (rms > 0) {
+              micRmsRef.current = Math.max(micRmsRef.current, rms);
+            }
+          };
+          micSource.connect(workletNode);
+          workletNode.connect(muteMonitor);
+          workletNodeRef.current = workletNode;
+          workletAttached = true;
+        } catch {
+          workletAttached = false;
+        }
+      }
+
+      if (!workletAttached) {
+        const processor = ctx.createScriptProcessor(2048, 1, 1);
+        processor.onaudioprocess = (ev: AudioProcessingEvent) => {
+          const channel = ev.inputBuffer.getChannelData(0);
+          const rms = computeRmsEnergy(channel);
+          const frameDurationMs = Math.max(
+            10,
+            Math.round((channel.length / Math.max(8_000, ev.inputBuffer.sampleRate)) * 1_000),
+          );
+          const pcm16 = downsampleFloat32ToInt16Pcm(
+            channel,
+            ev.inputBuffer.sampleRate,
+            TARGET_INPUT_SAMPLE_RATE_HZ,
+          );
+          if (pcm16.byteLength > 0) {
+            handleCapturedMicFrame(pcm16.buffer as ArrayBuffer, rms, frameDurationMs);
+          }
+        };
+        micSource.connect(processor);
+        processor.connect(muteMonitor);
+        legacyProcessorRef.current = processor;
+      }
+
+      // Microphone + lossless pre-roll buffer are now open and recording every spoken syllable!
+      setStatus((prev) =>
+        schedulerRef.current?.isOutputActive()
+          ? 'speaking'
+          : prev === 'error' || prev === 'idle'
+            ? prev
+            : 'listening',
+      );
+
+      // Real-time smoothed vocal RMS meter combining live mic & actual speaker playback waveform
+      const tickMeter = () => {
+        if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+        const speakerRms = sampleCurrentSpeakerRms();
+        const combinedRms = Math.max(micRmsRef.current, speakerRms);
+        micRmsRef.current *= 0.84;
+
+        const smoothed = mapAndSmoothVocalLevel(smoothedLevelRef.current, combinedRms);
+        smoothedLevelRef.current = smoothed;
+        const quantized = Math.round(smoothed * 100) / 100;
+        if (
+          Math.abs(quantized - lastReportedLevelRef.current) >= 0.015 ||
+          (quantized === 0 && lastReportedLevelRef.current !== 0)
+        ) {
+          lastReportedLevelRef.current = quantized;
+          setVoiceLevel(quantized);
+        }
+        meterRafRef.current = window.requestAnimationFrame(tickMeter);
+      };
+      meterRafRef.current = window.requestAnimationFrame(tickMeter);
     },
     [
       configured,
       enqueueOutputAudioChunk,
+      ensureWorkletModuleLoaded,
       finalizeAssistantCaption,
+      getOrCreateAudioContext,
       onOpenAgentSettings,
       preferredModel,
       releaseAllResources,
@@ -1278,7 +1491,7 @@ export function useLiveDuplexVoice(
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      releaseAllResources();
+      releaseAllResources(true);
     };
   }, [releaseAllResources]);
 
@@ -1304,6 +1517,7 @@ export function useLiveDuplexVoice(
     preferredModel,
     setPreferredModel,
     togglePreferredModel,
+    warmAudioEngine,
     start,
     stop,
     toggle,
