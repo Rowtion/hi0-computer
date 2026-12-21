@@ -2207,3 +2207,140 @@ test('SpiritOrbDock guards against accidental voice click-through and background
   assert.equal(getManagedAgentSnapshot().sessionDetails.sess_poll_1?.messages.length, 2);
   assert.equal(getManagedAgentSnapshot().streamingBySession.sess_poll_1, undefined);
 });
+
+test('Live Voice activation chime synthesizer and full-viewport ambient wake overlay render and schedule cleanly', async () => {
+  const { LIVE_VOICE_CHIME_PRESETS, playLiveVoiceChime } = await import(
+    '../src/managed-agent/live-voice-chime.js'
+  );
+  const { LiveVoiceAmbientOverlay } = await import(
+    '../src/managed-agent/LiveVoiceAmbientOverlay.js'
+  );
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock.js');
+
+  // 1. Acoustic envelope invariants: rising start chime, falling stop chime, short non-AEC-clipping duration & moderate gain
+  assert.equal(LIVE_VOICE_CHIME_PRESETS.start.length, 2);
+  assert.ok(
+    LIVE_VOICE_CHIME_PRESETS.start[1]!.frequencyHz > LIVE_VOICE_CHIME_PRESETS.start[0]!.frequencyHz,
+    'start chime must ascend in pitch',
+  );
+  assert.ok(
+    LIVE_VOICE_CHIME_PRESETS.stop[1]!.frequencyHz < LIVE_VOICE_CHIME_PRESETS.stop[0]!.frequencyHz,
+    'stop chime must descend in pitch',
+  );
+  for (const kind of ['start', 'stop'] as const) {
+    for (const step of LIVE_VOICE_CHIME_PRESETS[kind]) {
+      assert.ok(step.peakGain > 0 && step.peakGain <= 0.16, 'moderate gain prevents CoreAudio AEC suppression');
+      assert.ok(step.delaySec + step.durationSec <= 0.25, 'short chime finishes before opening speech');
+    }
+  }
+
+  // 2. Mock AudioContext scheduling test (fundamental + harmonic overtone per step, graceful null/closed fallback)
+  assert.equal(playLiveVoiceChime('start', { audioCtx: null }), false);
+
+  const startedFreqs: number[] = [];
+  const createParam = () => ({
+    value: 0,
+    setValueAtTime(v: number) {
+      this.value = v;
+    },
+    linearRampToValueAtTime() {},
+    exponentialRampToValueAtTime() {},
+  });
+  const mockCtx = {
+    currentTime: 1.0,
+    state: 'running' as AudioContextState,
+    destination: {},
+    createOscillator() {
+      const freq = createParam();
+      return {
+        type: 'sine' as OscillatorType,
+        frequency: freq,
+        connect() {},
+        start() {
+          startedFreqs.push(freq.value);
+        },
+        stop() {},
+        disconnect() {},
+        onended: null,
+      };
+    },
+    createGain() {
+      return { gain: createParam(), connect() {}, disconnect() {} };
+    },
+    createBiquadFilter() {
+      return {
+        type: 'lowpass' as BiquadFilterType,
+        frequency: createParam(),
+        Q: createParam(),
+        connect() {},
+        disconnect() {},
+      };
+    },
+  };
+  assert.equal(playLiveVoiceChime('start', { audioCtx: mockCtx }), true);
+  assert.equal(startedFreqs.length, 4, '2 steps x (fundamental + harmonic overtone)');
+  assert.ok(startedFreqs[0]! < startedFreqs[2]!, 'ascending harmonic sequence');
+
+  // 3. Full-viewport LiveVoiceAmbientOverlay renders zero DOM when inactive, and full wake wave + edge aura when active
+  const inactiveHtml = renderToStaticMarkup(
+    React.createElement(LiveVoiceAmbientOverlay, {
+      active: false,
+      status: 'idle',
+      voiceLevel: 0,
+      originX: 720,
+      originY: 851,
+      anchor: 'bottom-center',
+      wakePulseSeq: 0,
+      docTheme: 'dark',
+      usePortal: false,
+    }),
+  );
+  assert.equal(inactiveHtml, '');
+
+  const activeHtml = renderToStaticMarkup(
+    React.createElement(LiveVoiceAmbientOverlay, {
+      active: true,
+      status: 'listening',
+      voiceLevel: 0.42,
+      originX: 720,
+      originY: 851,
+      anchor: 'bottom-center',
+      wakePulseSeq: 1,
+      docTheme: 'dark',
+      usePortal: false,
+    }),
+  );
+  assert.match(activeHtml, /hi0-voice-ambient/);
+  assert.match(activeHtml, /aria-hidden="true"/);
+  assert.match(activeHtml, /data-status="listening"/);
+  assert.match(activeHtml, /hi0-voice-ambient__edge-frame/);
+  assert.match(activeHtml, /hi0-voice-ambient__edge-wash/);
+  assert.match(activeHtml, /hi0-voice-ambient__bloom/);
+  assert.match(activeHtml, /hi0-voice-ambient__ring--primary/);
+  assert.match(activeHtml, /hi0-voice-ambient__ring--secondary/);
+  assert.match(activeHtml, /--hi0-voice-origin-x:720px/);
+
+  // 4. SpiritOrbDock wires both full-viewport ambient overlay and local voice halo when Live Voice is active
+  const liveDockHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: true,
+      liveVoiceActive: true,
+      liveVoiceStatus: 'speaking',
+      voiceLevel: 0.55,
+      useSubtitlePortal: false,
+      session: null,
+      streaming: null,
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+    }),
+  );
+  assert.match(liveDockHtml, /hi0-voice-ambient/);
+  assert.match(liveDockHtml, /data-status="speaking"/);
+  assert.match(liveDockHtml, /hi0-spirit-orb-voice-halo/);
+});

@@ -103,6 +103,8 @@ export interface ZeroSpiritOrbProps {
   voiceLevel?: number;
   /** Whether Live Duplex Voice mode is actively connected/listening. */
   liveVoiceActive?: boolean;
+  /** Monotonic counter bumped on each voice wake to drive an immediate 3D shader aurora surge. */
+  voiceWakePulse?: number;
   /** Milliseconds of inactivity in idle before gently tilting (+18 deg) and closing crescent eyes to nap. */
   sleepAfterMs?: number;
   /** Disable cursor proximity gaze & sleep timer for static settings preview swatches. */
@@ -600,6 +602,7 @@ export function ZeroSpiritOrb({
   hovered = false,
   voiceLevel = 0,
   liveVoiceActive = false,
+  voiceWakePulse = 0,
   sleepAfterMs = DEFAULT_SLEEP_MS,
   interactive = true,
 }: ZeroSpiritOrbProps) {
@@ -659,6 +662,19 @@ export function ZeroSpiritOrb({
   voiceLevelRef.current = Number.isFinite(voiceLevel) ? Math.max(0, Math.min(1, voiceLevel)) : 0;
   const liveVoiceActiveRef = useRef(liveVoiceActive);
   liveVoiceActiveRef.current = Boolean(liveVoiceActive);
+  const voiceWakeAtRef = useRef<number>(-10_000);
+  const prevVoiceWakePulseRef = useRef<number>(voiceWakePulse);
+  const prevLiveVoiceForWakeRef = useRef<boolean>(Boolean(liveVoiceActive));
+  if (
+    voiceWakePulse !== prevVoiceWakePulseRef.current ||
+    (liveVoiceActive && !prevLiveVoiceForWakeRef.current)
+  ) {
+    if (liveVoiceActive || voiceWakePulse > prevVoiceWakePulseRef.current) {
+      voiceWakeAtRef.current = typeof performance !== 'undefined' ? performance.now() : 0;
+    }
+    prevVoiceWakePulseRef.current = voiceWakePulse;
+  }
+  prevLiveVoiceForWakeRef.current = Boolean(liveVoiceActive);
 
   const errorShakeStartRef = useRef<number>(0);
   const prevStateForShakeRef = useRef<ZeroOrbVisualState>(visualState);
@@ -1019,13 +1035,18 @@ export function ZeroSpiritOrb({
 
       const voiceActive = liveVoiceActiveRef.current;
       const rawVoiceLevel = voiceLevelRef.current;
+      const wakeElapsedSec = Math.max(0, (now - voiceWakeAtRef.current) / 1000);
+      const wakeSurge =
+        voiceActive && !reducedMotion && wakeElapsedSec < 0.9
+          ? Math.exp(-wakeElapsedSec * 3.8) * 0.72
+          : 0;
       const targetVoice =
         voiceActive || isCompose || isSpeak
-          ? Math.max(isSpeak ? 0.34 : voiceActive ? 0.14 : 0.06, rawVoiceLevel)
+          ? Math.min(1, Math.max(isSpeak ? 0.36 : voiceActive ? 0.24 : 0.06, rawVoiceLevel) + wakeSurge)
           : rawVoiceLevel;
       const voiceRate = snapImmediate
         ? 1
-        : Math.min(1, dt * (targetVoice > voiceMix ? 16.0 : 8.0));
+        : Math.min(1, dt * (targetVoice > voiceMix ? 20.0 : 7.5));
       voiceMix += (targetVoice - voiceMix) * voiceRate;
 
       // Smooth 3-band organic dispersion modulated by real-time vocal energy

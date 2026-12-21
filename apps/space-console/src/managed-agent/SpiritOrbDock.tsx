@@ -25,7 +25,9 @@ import {
   useLiveSubtitleStyle,
   type LiveSubtitleStyle,
 } from './live-subtitle-style';
+import { playLiveVoiceChime } from './live-voice-chime';
 import { LiveSubtitleOverlay } from './LiveSubtitleOverlay';
+import { LiveVoiceAmbientOverlay } from './LiveVoiceAmbientOverlay';
 import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
 import {
@@ -700,6 +702,17 @@ export function SpiritOrbDock({
   const effectiveLiveVoiceError =
     controlledLiveVoiceError !== undefined ? controlledLiveVoiceError : liveVoice.error;
   const [dismissedVoiceError, setDismissedVoiceError] = useState<string | null>(null);
+  const [voiceWakePulseSeq, setVoiceWakePulseSeq] = useState<number>(() =>
+    effectiveLiveVoiceActive ? 1 : 0,
+  );
+  const prevEffectiveVoiceActiveRef = useRef<boolean>(effectiveLiveVoiceActive);
+
+  useEffect(() => {
+    if (effectiveLiveVoiceActive && !prevEffectiveVoiceActiveRef.current) {
+      setVoiceWakePulseSeq((prev) => prev + 1);
+    }
+    prevEffectiveVoiceActiveRef.current = effectiveLiveVoiceActive;
+  }, [effectiveLiveVoiceActive]);
 
   useEffect(() => {
     if (!effectiveLiveVoiceError) {
@@ -716,6 +729,8 @@ export function SpiritOrbDock({
       onOpenAgentSettings();
       return;
     }
+    // Immediate t=0ms tactile harmonic chime inside user gesture (separate AudioContext; zero AEC interference)
+    playLiveVoiceChime(effectiveLiveVoiceActive ? 'stop' : 'start');
     if (onToggleLiveVoice) {
       onToggleLiveVoice();
       return;
@@ -1762,6 +1777,19 @@ export function SpiritOrbDock({
 
   return (
     <>
+      {/* Full-Viewport Live Voice Wake Shockwaves & Living Screen-Edge Presence Aura */}
+      <LiveVoiceAmbientOverlay
+        active={effectiveLiveVoiceActive}
+        status={effectiveLiveVoiceStatus}
+        voiceLevel={effectiveVoiceLevel}
+        originX={safePoint.x + (dragOffset?.x ?? 0)}
+        originY={safePoint.y + (dragOffset?.y ?? 0)}
+        anchor={safePoint.anchor}
+        wakePulseSeq={voiceWakePulseSeq}
+        docTheme={docTheme}
+        usePortal={useSubtitlePortal}
+      />
+
       {/* Independent Frameless Skydive-Style Large Live Subtitles (voice-stylable size, color & placement) */}
       <LiveSubtitleOverlay
         active={effectiveLiveVoiceActive}
@@ -2127,6 +2155,13 @@ export function SpiritOrbDock({
               <motion.div
                 key="spirit-orb-cluster"
                 className="hi0-spirit-orb-cluster"
+                data-live-voice={effectiveLiveVoiceActive ? 'true' : undefined}
+                data-voice-status={effectiveLiveVoiceActive ? effectiveLiveVoiceStatus : undefined}
+                style={
+                  effectiveLiveVoiceActive
+                    ? ({ '--hi0-voice-level': effectiveVoiceLevel.toFixed(3) } as React.CSSProperties)
+                    : undefined
+                }
                 initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.88 }}
                 animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
                 exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.88 }}
@@ -2134,6 +2169,13 @@ export function SpiritOrbDock({
                 onPointerEnter={scheduleHoverOpen}
                 onPointerLeave={scheduleHoverClose}
               >
+                {effectiveLiveVoiceActive ? (
+                  <span
+                    className="hi0-spirit-orb-voice-halo"
+                    data-status={effectiveLiveVoiceStatus}
+                    aria-hidden="true"
+                  />
+                ) : null}
                 <button
                   type="button"
                   className="hi0-spirit-orb-btn"
@@ -2157,6 +2199,7 @@ export function SpiritOrbDock({
                     hovered={orbHovered}
                     voiceLevel={effectiveVoiceLevel}
                     liveVoiceActive={effectiveLiveVoiceActive}
+                    voiceWakePulse={voiceWakePulseSeq}
                   />
                 </button>
 
