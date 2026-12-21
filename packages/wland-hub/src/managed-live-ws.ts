@@ -446,6 +446,11 @@ export function createManagedLiveWebSocketController(
     }
 
     let cleanedUp = false;
+    const connectedAtMs = Date.now();
+    let firstMicFrameMs = -1;
+    let firstNonZeroMicMs = -1;
+    let preReadyMicBytes = 0;
+    let upstreamReadyLogged = false;
     let stageVisionTimer: ReturnType<typeof setInterval> | null = null;
     let outputStreamTimer: ReturnType<typeof setInterval> | null = null;
     let activeUiSynthesisAbort: AbortController | null = null;
@@ -1497,6 +1502,12 @@ export function createManagedLiveWebSocketController(
 
       switch (ev.type) {
         case 'audio.ready': {
+          if (!upstreamReadyLogged) {
+            upstreamReadyLogged = true;
+            console.log(
+              `[hi0-live] ready session=${activeSessionId} model=${transport.modelId} mode=${transport.protocolMode} voice=${transport.currentVoiceName ?? voiceName} readyMs=${Date.now() - connectedAtMs} preReadyMicBytes=${preReadyMicBytes} firstMicMs=${firstMicFrameMs} firstVoiceMs=${firstNonZeroMicMs}`,
+            );
+          }
           sendSafeJson(clientWs, {
             type: 'live.ready',
             sessionId: activeSessionId,
@@ -1766,6 +1777,26 @@ export function createManagedLiveWebSocketController(
               ? new Uint8Array(Buffer.concat(data))
               : new Uint8Array(0);
         if (bytes.byteLength > 0) {
+          if (firstMicFrameMs < 0) {
+            firstMicFrameMs = Date.now() - connectedAtMs;
+          }
+          if (!upstreamReadyLogged) {
+            preReadyMicBytes += bytes.byteLength;
+          }
+          if (firstNonZeroMicMs < 0) {
+            const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength & ~1);
+            let peak = 0;
+            for (let i = 0; i < view.byteLength; i += 2) {
+              const abs = Math.abs(view.getInt16(i, true));
+              if (abs > peak) peak = abs;
+            }
+            if (peak >= 220) {
+              firstNonZeroMicMs = Date.now() - connectedAtMs;
+              console.log(
+                `[hi0-live] first_voice session=${activeSessionId} atMs=${firstNonZeroMicMs} firstMicMs=${firstMicFrameMs} upstreamReady=${upstreamReadyLogged} peak=${peak}`,
+              );
+            }
+          }
           recordRollingMicChunk(bytes);
           transport.sendAudioFrame({
             pcm16: bytes,

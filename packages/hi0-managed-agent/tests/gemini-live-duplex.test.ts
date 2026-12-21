@@ -16,8 +16,11 @@ import {
   GEMINI_LIVE_DUPLEX_DEFAULT_MODEL,
   GEMINI_LIVE_MAX_PRECONNECT_AUDIO_BYTES,
   GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES,
+  GEMINI_LIVE_MULTILINGUAL_MODEL,
   GEMINI_LIVE_SILENCE_20MS_BASE64,
   GEMINI_LIVE_SILENCE_20MS_BYTES,
+  GEMINI_LIVE_VAD_PRIME_40MS_BASE64,
+  GEMINI_LIVE_VAD_PRIME_MS,
   GeminiLiveDuplexTransport,
   ManagedDuplexSidecar,
   matchInstantLiveSystemReflex,
@@ -1931,6 +1934,80 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       Array.isArray(inputPayloads[0]?.content) &&
         String((inputPayloads[0]?.content as Array<{ text?: string }>)[0]?.text ?? '').includes('Puck'),
       'New interactions_live socket must receive confirmation prompt naming the new voice',
+    );
+    await transport.detach();
+  });
+
+  it('primes gemini-live-1 Interactions Live with 320ms VAD silence before 0ms-burst flushing multi-second pre-roll speech', async () => {
+    assert.equal(GEMINI_LIVE_VAD_PRIME_MS, 320);
+    const audioAppends: string[] = [];
+
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          setTimeout(() => {
+            peer.sendJson({
+              interaction_id: 'int_vad_prime_1',
+              event_type: 'interaction.created',
+            });
+          }, 40);
+        } else if (msg.event_type === 'input.audio.append' && typeof msg.data === 'string') {
+          audioAppends.push(msg.data);
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: GEMINI_LIVE_MULTILINGUAL_MODEL,
+      preferredMode: 'interactions_live',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyVadPrimeBurstTest_01',
+        baseUrl: `${mockServer.baseUrl}/v1beta`,
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    // Queue 400ms (12,800 bytes > 6,400 paced threshold) of opening speech BEFORE attach resolves
+    const preSpeechFrames: Buffer[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      const f = Buffer.alloc(640, (i % 100) + 10);
+      preSpeechFrames.push(f);
+      transport.sendAudioFrame({
+        pcm16: new Uint8Array(f),
+        sampleRateHz: 16_000,
+        channels: 1,
+        timestamp: Date.now() + i * 20,
+      });
+    }
+    const expectedSpeech = Buffer.concat(preSpeechFrames);
+
+    await transport.attach({ sessionId: 'msess_vad_prime', voiceName: 'Aoede' }, () => ({
+      sessionId: 'msess_vad_prime',
+      isRunning: false,
+      recentMessages: [],
+    }));
+
+    // All 8 VAD prime frames (320ms) + 10 burst-flushed 1280B speech frames arrive immediately!
+    await waitForCondition(
+      () => audioAppends.length >= 18,
+      500,
+      '8 VAD prime frames + 10 burst-flushed pre-roll frames on gemini-live-1',
+    );
+    for (let i = 0; i < 8; i += 1) {
+      assert.equal(
+        audioAppends[i],
+        GEMINI_LIVE_VAD_PRIME_40MS_BASE64,
+        `Frame ${i} must be 40ms VAD priming silence before opening speech`,
+      );
+    }
+    const flushedSpeech = Buffer.concat(
+      audioAppends.slice(8, 18).map((b64) => Buffer.from(b64, 'base64')),
+    );
+    assert.equal(
+      Buffer.compare(flushedSpeech, expectedSpeech),
+      0,
+      'Pre-roll speech must burst-flush bit-for-bit immediately after 320ms VAD prime',
     );
     await transport.detach();
   });

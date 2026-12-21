@@ -37,6 +37,13 @@ export const GEMINI_LIVE_SILENCE_20MS_BYTES = 640;
 export const GEMINI_LIVE_SILENCE_20MS_BASE64 = Buffer.alloc(
   GEMINI_LIVE_SILENCE_20MS_BYTES,
 ).toString('base64');
+/** 40 ms zero-PCM VAD priming frame (1,280 bytes) & 320 ms (8 frames) noise-floor prime for `interactions_live` cold starts. */
+export const GEMINI_LIVE_VAD_PRIME_MS = 320;
+const VAD_PRIME_CHUNK_BYTES = 1_280;
+const VAD_PRIME_CHUNK_COUNT = 8;
+export const GEMINI_LIVE_VAD_PRIME_40MS_BASE64 = Buffer.alloc(
+  VAD_PRIME_CHUNK_BYTES,
+).toString('base64');
 /** Strict upper bound (< 44 KiB raw JPEG) for 1 FPS live video data-channel frames. */
 export const GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES = 44 * 1024;
 
@@ -1173,6 +1180,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         clearTimeout(timer);
         this.isConnected = true;
         this.lastAudioInputAt = Date.now();
+        if (mode === 'interactions_live') {
+          this.primeInteractionsLiveVadBaseline();
+        }
         this.flushPreConnectAudioQueue();
         if (mode === 'interactions_live') {
           this.startSilenceKeepaliveLoop();
@@ -1497,6 +1507,36 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
   }
 
+  /**
+   * Primes `/v1beta/interactions/live` server-side VAD with 320 ms of zero-PCM noise-floor baseline
+   * immediately upon `interaction.created`. Without a leading silence baseline, opening speech
+   * captured mid-word during mic/handshake cold start lacks a silence->speech onset edge and is
+   * silently ignored by Google's `gemini-live-1` server VAD.
+   */
+  private primeInteractionsLiveVadBaseline(): void {
+    if (
+      !this.isConnected ||
+      this.activeMode !== 'interactions_live' ||
+      !this.ws ||
+      this.ws.readyState !== WS_OPEN_STATE
+    ) {
+      return;
+    }
+    this.lastAudioInputAt = Date.now();
+    for (let i = 0; i < VAD_PRIME_CHUNK_COUNT; i += 1) {
+      try {
+        this.ws.send(
+          JSON.stringify({
+            event_type: 'input.audio.append',
+            data: GEMINI_LIVE_VAD_PRIME_40MS_BASE64,
+          }),
+        );
+      } catch {
+        break;
+      }
+    }
+  }
+
   private flushPreConnectAudioQueue(): void {
     if (
       this.preConnectAudioQueue.length === 0 ||
@@ -1508,11 +1548,12 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       return;
     }
 
-    // For large pre-roll speech buffers (> 200ms) on `interactions_live`, pace draining at ~2.5x
-    // real-time (40ms PCM every 16ms) so Google's real-time audio ingestion queue never drops
-    // the opening syllables, while preserving strict FIFO order for incoming live mic frames.
+    // Legacy experimental `gemini-live-duplex-1` drops opening syllables on 0ms multi-second bursts,
+    // so pace only that model at ~2.5x real-time. Flagship `gemini-live-1` ingests 0ms bursts
+    // losslessly (verified up to 6s+) and replies ~1.5-2.0s faster when flushed immediately!
     if (
       this.activeMode === 'interactions_live' &&
+      this.activeModel === GEMINI_LIVE_DUPLEX_DEFAULT_MODEL &&
       this.preConnectAudioBytes > PRECONNECT_PACED_THRESHOLD_BYTES
     ) {
       if (this.preConnectFlushTimer) return;

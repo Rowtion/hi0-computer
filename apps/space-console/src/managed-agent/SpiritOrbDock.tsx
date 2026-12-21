@@ -1337,6 +1337,11 @@ export function SpiritOrbDock({
     if (ev.button !== 0) return;
     handledOrbClickByPointerRef.current = false;
     ev.currentTarget.setPointerCapture(ev.pointerId);
+    // Pre-acquire macOS CoreAudio mic stream on pointerdown (~150-250ms before click release)
+    // so opening syllables spoken right after clicking are never clipped; cancelled immediately on drag.
+    if (!effectiveLiveVoiceActive && configured && !onToggleLiveVoice) {
+      liveVoice.prewarmMic();
+    }
     dragStateRef.current = {
       pointerId: ev.pointerId,
       startX: ev.clientX,
@@ -1353,6 +1358,9 @@ export function SpiritOrbDock({
     const dx = ev.clientX - st.startX;
     const dy = ev.clientY - st.startY;
     if (!st.moved && Math.hypot(dx, dy) < 6) return;
+    if (!st.moved) {
+      liveVoice.cancelPrewarmMic();
+    }
     st.moved = true;
     setDragOffset({ x: dx, y: dy });
   };
@@ -1384,6 +1392,7 @@ export function SpiritOrbDock({
   };
 
   const handleOrbPointerCancel = () => {
+    liveVoice.cancelPrewarmMic();
     dragStateRef.current = null;
     setDragOffset(null);
   };
