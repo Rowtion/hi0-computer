@@ -1945,7 +1945,7 @@ export function SpiritOrbDock({
             <AnimatePresence>
               {ephemeralReply ? (
                 <motion.div
-                  key={ephemeralReply.key}
+                  key="spirit-ephemeral-reply"
                   className="hi0-spirit-ephemeral-reply"
                   data-streaming={ephemeralReply.streaming ? 'true' : undefined}
                   data-error={ephemeralReply.error ? 'true' : undefined}
