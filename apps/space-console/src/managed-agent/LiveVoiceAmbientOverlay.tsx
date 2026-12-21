@@ -16,10 +16,14 @@ export interface LiveVoiceAmbientOverlayProps {
   usePortal?: boolean;
 }
 
-const EXIT_DISSOLVE_MS = 380;
+/** Exit collapses ~20% faster than the 340ms entrance per Kites Motion Foundations. */
+const EXIT_COLLAPSE_MS = 280;
+const SPARK_COUNT = 26;
 
-// Pure ASCII GLSL shaders (Metal & WKWebView ANGLE compliant; zero negative-base pow; filmic dithered)
-const VERT_AURORA = [
+// Program 1: Restrained single-edge horizon light beam + living aurora mist (inspired by Kites Motion
+// `voice-dictation-glow-along-the-screen-edge` & `ai-voice-input-with-a-living-glow`).
+// Pure ASCII GLSL (Metal & WKWebView ANGLE compliant; zero negative-base pow; filmic dithered).
+const VERT_HORIZON = [
   'attribute vec2 aPos;',
   'varying vec2 vUv;',
   'void main() {',
@@ -28,17 +32,19 @@ const VERT_AURORA = [
   '}',
 ].join('\n');
 
-const FRAG_AURORA = [
+const FRAG_HORIZON = [
   'precision highp float;',
   'varying vec2 vUv;',
   'uniform vec2 uRes;',
-  'uniform vec2 uOrigin;',
+  'uniform float uDpr;',
+  'uniform float uOriginX;',
+  'uniform float uTopEdge;',
   'uniform float uTime;',
+  'uniform float uSpread;',
   'uniform float uPresence;',
-  'uniform float uWakeAge;',
+  'uniform float uWakePulse;',
   'uniform float uVoice;',
   'uniform float uSpeaking;',
-  'uniform float uConnecting;',
   'uniform float uDark;',
   'uniform float uReducedMotion;',
   '',
@@ -61,131 +67,171 @@ const FRAG_AURORA = [
   '  mat2 m = mat2(0.80, -0.60, 0.60, 0.80);',
   '  for (int i = 0; i < 3; i++) {',
   '    v += a * noise(p);',
-  '    p = m * p * 2.02 + vec2(3.1, 7.4);',
+  '    p = m * p * 2.03 + vec2(2.7, 6.1);',
   '    a *= 0.5;',
   '  }',
   '  return v;',
   '}',
-  'float sdRoundedBox(vec2 p, vec2 b, float r) {',
-  '  vec2 q = abs(p) - b + vec2(r);',
-  '  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;',
-  '}',
-  'float lobe(float ang, float center, float sharp) {',
-  '  return pow(max(0.0, 0.5 + 0.5 * cos(ang - center)), sharp);',
+  '',
+  'vec3 sampleHorizonSpectrum(float u, float t, float speaking, float dark) {',
+  '  // Silky horizontal chromatic spectrum (cyan -> azure -> iris-violet -> rose -> hint of warm peach)',
+  '  float p = u * 1.45 - t * 0.24;',
+  '  float wCyan   = 0.5 + 0.5 * cos((p + 0.15) * 6.28318);',
+  '  float wBlue   = 0.5 + 0.5 * cos((p - 0.12) * 6.28318);',
+  '  float wViolet = 0.5 + 0.5 * cos((p - 0.38) * 6.28318);',
+  '  float wRose   = 0.5 + 0.5 * cos((p - 0.62) * 6.28318);',
+  '  float wPeach  = pow(max(0.0, 0.5 + 0.5 * cos((p - 0.82) * 6.28318)), 2.2);',
+  '  float wSum    = max(0.001, wCyan + wBlue + wViolet + wRose + wPeach * 0.7);',
+  '',
+  '  vec3 cCyan   = mix(vec3(0.04, 0.64, 0.90), vec3(0.18, 0.88, 1.00), dark);',
+  '  vec3 cBlue   = mix(vec3(0.15, 0.44, 0.95), vec3(0.26, 0.56, 1.00), dark);',
+  '  vec3 cViolet = mix(vec3(0.46, 0.28, 0.92), vec3(0.60, 0.38, 1.00), dark);',
+  '  vec3 cRose   = mix(vec3(0.84, 0.28, 0.60), vec3(0.98, 0.40, 0.72), dark);',
+  '  vec3 cPeach  = mix(vec3(0.92, 0.50, 0.30), vec3(1.00, 0.64, 0.40), dark);',
+  '  vec3 listenCol = (cCyan * wCyan + cBlue * wBlue + cViolet * wViolet + cRose * wRose + cPeach * wPeach * 0.7) / wSum;',
+  '',
+  '  vec3 sMint = mix(vec3(0.04, 0.68, 0.56), vec3(0.20, 0.92, 0.76), dark);',
+  '  vec3 sSky  = mix(vec3(0.08, 0.62, 0.92), vec3(0.26, 0.84, 1.00), dark);',
+  '  vec3 sIris = mix(vec3(0.36, 0.44, 0.92), vec3(0.54, 0.62, 1.00), dark);',
+  '  float sSum = max(0.001, wCyan + wBlue + wViolet * 0.75);',
+  '  vec3 speakCol = (sMint * wCyan + sSky * wBlue + sIris * wViolet * 0.75) / sSum;',
+  '  return mix(listenCol, speakCol, speaking);',
   '}',
   '',
   'void main() {',
-  '  if (uPresence <= 0.002) {',
+  '  if (uPresence <= 0.002 || uSpread <= 0.002) {',
   '    gl_FragColor = vec4(0.0);',
   '    return;',
   '  }',
-  '  vec2 px = vUv * uRes;',
-  '  vec2 halfRes = uRes * 0.5;',
-  '  float minDim = max(1.0, min(uRes.x, uRes.y));',
-  '  float maxDim = max(1.0, max(uRes.x, uRes.y));',
-  '  float diag = length(uRes);',
-  '  float t = uTime * (1.0 - 0.85 * uReducedMotion);',
+  '  vec2 cssRes = uRes / max(uDpr, 1.0);',
+  '  vec2 px = vUv * cssRes;',
+  '  float t = uTime * (1.0 - 0.88 * uReducedMotion);',
+  '  // Distance in CSS pixels inward from the Orb screen edge (0 at edge, 180px at inner fade boundary)',
+  '  float yEdge = mix(px.y, cssRes.y - px.y, uTopEdge);',
+  '  float dx = px.x - (uOriginX / max(uDpr, 1.0));',
   '',
-  '  // Tight macOS window corner radius so corners stay crisp with zero filled triangles',
-  '  float cornerR = min(11.0, minDim * 0.018);',
-  '  float edgeDistPx = max(0.0, -sdRoundedBox(px - halfRes, halfRes, cornerR));',
-  '  float edgeNorm = edgeDistPx / minDim;',
+  '  // Restrained horizontal span centered on the Spirit Orb (unfolds out on wake, collapses in on stop)',
+  '  float voiceLift = uVoice + uWakePulse * 0.65;',
+  '  float halfSpan = min(cssRes.x * 0.44, 560.0) * (0.94 + 0.14 * voiceLift) * uSpread;',
+  '  float xRatio = abs(dx) / max(halfSpan, 1.0);',
+  '  float horizBell = pow(clamp(1.0 - xRatio, 0.0, 1.0), 1.45);',
+  '  float horizCore = pow(clamp(1.0 - xRatio * 0.90, 0.0, 1.0), 1.15);',
+  '  if (horizCore <= 0.001) {',
+  '    gl_FragColor = vec4(0.0);',
+  '    return;',
+  '  }',
   '',
-  '  // Distance from Spirit Orb center (where wake silk wave originates)',
-  '  vec2 fromOrb = px - uOrigin;',
-  '  float orbDistPx = length(fromOrb);',
-  '  float orbDistNorm = orbDistPx / diag;',
-  '  float orbProx = exp(-orbDistPx / (minDim * 0.44));',
+  '  // Organic living aurora hills rising gently from the edge (like Jakub Antalik living glow)',
+  '  float nx = dx / max(halfSpan, 1.0);',
+  '  float flow1 = fbm(vec2(nx * 2.4 + t * 0.28, yEdge * 0.011 - t * 0.22));',
+  '  float flow2 = fbm(vec2(nx * 3.8 - t * 0.22 + 4.1, yEdge * 0.015 - t * 0.18));',
+  '  float waveRidge = 0.72 + 0.42 * flow1 + 0.22 * sin(nx * 5.2 - t * 2.1 + flow2 * 2.4);',
   '',
-  '  // Flowing angular coordinate + smooth organic FBM distortion along bezel',
-  '  float ang = atan(px.y - halfRes.y, px.x - halfRes.x);',
-  '  vec2 nCoord = (px / maxDim) * 2.4;',
-  '  float flowA = fbm(nCoord + vec2(t * 0.24, -t * 0.17));',
-  '  float flowB = fbm(nCoord * 1.55 + vec2(-t * 0.19, t * 0.23) + vec2(5.1, 2.3));',
-  '  float warpedAng = ang + (flowA - 0.5) * 0.72 + (flowB - 0.5) * 0.36;',
+  '  // 1) Razor-crisp luminous bottom horizon line hugging the screen edge (3-5px core)',
+  '  float lineThick = 3.0 + 2.0 * voiceLift + 1.4 * horizBell;',
+  '  float horizonLine = exp(-pow(yEdge / max(lineThick, 0.5), 1.52)) * horizCore;',
   '',
-  '  // Distinct traveling iridescent color lobes (never averaged into flat lavender!)',
-  '  float wCyan   = lobe(warpedAng, -1.57 + t * 0.58, 2.2) + 0.55 * lobe(warpedAng, 1.40 - t * 0.42, 3.0);',
-  '  float wBlue   = lobe(warpedAng, -0.35 + t * 0.46, 2.0) + 0.50 * lobe(warpedAng, 2.55 + t * 0.35, 2.6);',
-  '  float wViolet = lobe(warpedAng,  0.95 - t * 0.52, 2.3) + 0.45 * lobe(warpedAng, -2.55 + t * 0.40, 2.8);',
-  '  float wRose   = lobe(warpedAng,  2.20 + t * 0.64, 3.4) + 0.45 * lobe(warpedAng, -0.95 - t * 0.48, 3.8);',
-  '  float wPeach  = lobe(warpedAng, -2.05 - t * 0.54, 4.6);',
-  '  float wSum    = max(0.001, wCyan + wBlue + wViolet + wRose + wPeach);',
+  '  // 2) Soft rising inner bloom cradling the Spirit Orb from below (28-56px)',
+  '  float innerH = (28.0 + 34.0 * voiceLift) * (0.50 + 0.60 * horizBell) * waveRidge;',
+  '  float innerBloom = exp(-pow(yEdge / max(innerH, 1.0), 1.42)) * horizBell;',
   '',
-  '  // Vivid, jewel-clean chromatic stops (adapted for Cloud light & Abyss dark)',
-  '  vec3 cCyan   = mix(vec3(0.04, 0.62, 0.90), vec3(0.18, 0.86, 1.00), uDark);',
-  '  vec3 cBlue   = mix(vec3(0.14, 0.42, 0.94), vec3(0.24, 0.54, 1.00), uDark);',
-  '  vec3 cViolet = mix(vec3(0.46, 0.28, 0.92), vec3(0.58, 0.36, 1.00), uDark);',
-  '  vec3 cRose   = mix(vec3(0.86, 0.26, 0.62), vec3(0.98, 0.38, 0.72), uDark);',
-  '  vec3 cPeach  = mix(vec3(0.94, 0.48, 0.34), vec3(1.00, 0.62, 0.44), uDark);',
-  '  vec3 listenCol = (cCyan * wCyan + cBlue * wBlue + cViolet * wViolet + cRose * wRose + cPeach * wPeach) / wSum;',
+  '  // 3) Feathered living aurora mist rising softly behind the Orb (74-135px, vanishes cleanly before strip top)',
+  '  float mistH = (74.0 + 68.0 * voiceLift) * (0.36 + 0.76 * horizBell) * (0.74 + 0.46 * flow1);',
+  '  float auroraMist = exp(-pow(yEdge / max(mistH, 1.0), 1.34)) * horizBell;',
   '',
-  '  // Speaking palette: opalescent emerald-mint, electric sky, soft iris-cyan',
-  '  vec3 sMint   = mix(vec3(0.04, 0.68, 0.54), vec3(0.18, 0.92, 0.74), uDark);',
-  '  vec3 sSky    = mix(vec3(0.08, 0.60, 0.94), vec3(0.24, 0.82, 1.00), uDark);',
-  '  vec3 sIris   = mix(vec3(0.36, 0.44, 0.92), vec3(0.54, 0.58, 1.00), uDark);',
-  '  float swSum  = max(0.001, wCyan + wBlue + wViolet);',
-  '  vec3 speakCol = (sMint * wCyan + sSky * wBlue + sIris * wViolet) / swSum;',
+  '  // Guarantee zero hard seam at the upper edge of the 180px strip',
+  '  float topGuard = smoothstep(cssRes.y, cssRes.y * 0.48, yEdge);',
+  '  float themeAlpha = mix(0.84, 1.0, uDark);',
+  '  float breathe = 0.90 + 0.10 * sin(t * 2.1 + nx * 1.4);',
   '',
-  '  vec3 auraCol = mix(listenCol, speakCol, uSpeaking);',
-  '',
-  '  // Progressive radial wake sweep pouring out of the Orb and racing up both screen edges',
-  '  float wakeNorm = clamp(uWakeAge / 0.95, 0.0, 1.0);',
-  '  float wakeEase = 1.0 - pow(1.0 - wakeNorm, 2.8);',
-  '  float perimeterIgnite = mix(smoothstep(orbDistNorm - 0.16, orbDistNorm + 0.05, wakeEase * 1.22), 1.0, uReducedMotion);',
-  '',
-  '  // Silky chromatic light-curtain sweeping smoothly outward across the viewport on click',
-  '  float frontOffset = (flowA - 0.5) * 0.075 + (flowB - 0.5) * 0.045;',
-  '  float wavePos = wakeEase * 0.98;',
-  '  float dLead = (orbDistNorm - wavePos) + frontOffset;',
-  '  float dTrail = (orbDistNorm - (wavePos - 0.055)) + frontOffset;',
-  '  float bandW = 0.078 + 0.052 * wakeEase;',
-  '  float wakeEnv = sin(wakeNorm * 3.14159265) * (1.0 - wakeNorm * 0.35);',
-  '  float leadWave = exp(-(dLead * dLead) / (bandW * bandW)) * wakeEnv * (1.0 - uReducedMotion);',
-  '  float trailWave = exp(-(dTrail * dTrail) / ((bandW * 1.35) * (bandW * 1.35))) * wakeEnv * (1.0 - uReducedMotion);',
-  '  vec3 wakeCol = mix(cCyan, cRose, clamp(trailWave / max(0.01, leadWave + trailWave), 0.0, 1.0));',
-  '  wakeCol = mix(wakeCol, sMint, uSpeaking * 0.7);',
-  '  float orbBurst = exp(-orbDistPx / (minDim * (0.20 + 0.24 * wakeEase))) * exp(-uWakeAge * 3.2) * (1.0 - uReducedMotion);',
-  '',
-  '  // Asymmetric, breathing perimeter ribbon thickness (never a flat uniform bezel!)',
-  '  float voiceGain = 0.18 + 0.82 * uVoice + 0.22 * uConnecting;',
-  '  float waveThick = 0.58 + 0.62 * flowA + 0.34 * lobe(warpedAng, -1.57 + t * 0.95, 2.4);',
-  '  // Slightly gentler around top corners so sidebar/controls stay crystal clean',
-  '  float edgeBalance = 0.68 + 0.42 * orbProx + 0.20 * smoothstep(-0.3, 0.9, -sin(ang));',
-  '  float thinRim = (0.0028 + 0.0018 * voiceGain + 0.0022 * orbProx) * (0.85 + 0.30 * flowB);',
-  '  float midRibbon = (0.014 + 0.014 * voiceGain + 0.036 * orbProx) * waveThick * edgeBalance;',
-  '  float airFeather = (0.052 + 0.036 * voiceGain + 0.095 * orbProx) * edgeBalance;',
-  '',
-  '  float gRim = exp(-pow(edgeNorm / max(thinRim, 0.0008), 1.55));',
-  '  float gMid = exp(-pow(edgeNorm / max(midRibbon, 0.001), 1.45));',
-  '  float gAir = exp(-pow(edgeNorm / max(airFeather, 0.001), 1.35)) * (0.30 + 0.70 * orbProx);',
-  '',
-  '  float breathe = 0.90 + 0.10 * sin(t * 1.75 + warpedAng * 0.65);',
-  '  float themeAlpha = mix(0.72, 1.0, uDark);',
-  '  float perimeterAlpha =',
-  '    (gRim * 0.72 + gMid * 0.36 + gAir * 0.16) *',
-  '    perimeterIgnite *',
+  '  float alpha =',
+  '    (horizonLine * 0.95 + innerBloom * 0.56 + auroraMist * 0.34) *',
+  '    topGuard *',
   '    breathe *',
-  '    (0.76 + 0.34 * voiceGain) *',
-  '    themeAlpha;',
+  '    (0.86 + 0.26 * voiceLift) *',
+  '    themeAlpha *',
+  '    uPresence;',
+  '  alpha = clamp(alpha, 0.0, 0.94);',
   '',
-  '  // Soft radial light pool directly behind the Spirit Orb',
-  '  float orbPool = exp(-pow(orbDistPx / (minDim * (0.14 + 0.07 * voiceGain)), 1.85)) *',
-  '    (0.22 + 0.24 * voiceGain) * perimeterIgnite * themeAlpha;',
+  '  vec3 specCol = sampleHorizonSpectrum(nx * 0.55 + 0.5 + (flow2 - 0.5) * 0.14, t, uSpeaking, uDark);',
+  '  // Crisp luminous opal-white hot filament strictly in the razor-thin center of the horizon line',
+  '  float filament = horizonLine * exp(-xRatio * xRatio * 2.6) * (0.42 + 0.24 * voiceLift);',
+  '  vec3 finalCol = mix(specCol, vec3(0.96, 0.99, 1.0), clamp(filament, 0.0, 0.58));',
   '',
-  '  // Silk wake curtain alpha (visible, airy, zero harsh lines)',
-  '  float sweepAlpha = (leadWave * 0.28 + trailWave * 0.18 + orbBurst * 0.42) * themeAlpha;',
-  '  float totalAlpha = clamp((perimeterAlpha + orbPool + sweepAlpha) * uPresence, 0.0, 0.86);',
+  '  float dither = (hash(gl_FragCoord.xy + fract(t) * 23.0) - 0.5) / 255.0;',
+  '  vec3 premul = clamp(finalCol * alpha + dither * alpha, 0.0, 1.0);',
+  '  gl_FragColor = vec4(premul, alpha);',
+  '}',
+].join('\n');
+
+// Program 2: Ultra-fine rising starlight micro-sparks drifting up from the active bottom edge
+// (inspired by @tornikegomareli `voice-dictation-glow-along-the-screen-edge`).
+const VERT_SPARKS = [
+  'attribute vec4 aSeed;',
+  'uniform vec2 uRes;',
+  'uniform float uDpr;',
+  'uniform float uOriginX;',
+  'uniform float uTopEdge;',
+  'uniform float uTime;',
+  'uniform float uSpread;',
+  'uniform float uPresence;',
+  'uniform float uWakePulse;',
+  'uniform float uVoice;',
+  'uniform float uSpeaking;',
+  'uniform float uDark;',
+  'uniform float uDpr;',
+  'varying vec3 vColor;',
+  'varying float vAlpha;',
   '',
-  '  // Blend perimeter chromatic aurora with chromatic wake curtain (no chalky milky edge)',
-  '  float sweepShare = sweepAlpha / max(0.001, perimeterAlpha + orbPool + sweepAlpha);',
-  '  vec3 baseCol = mix(auraCol, wakeCol, sweepShare * 0.72);',
-  '  // Delicate chromatic specular sheen only on traveling wave crests (never flat white)',
-  '  float glint = pow(max(0.0, gRim * flowB), 1.8) * 0.22;',
-  '  vec3 finalCol = mix(baseCol, baseCol * 1.18 + vec3(0.10, 0.12, 0.16), glint);',
-  '  float dither = (hash(gl_FragCoord.xy + fract(t) * 19.0) - 0.5) / 255.0;',
-  '  vec3 premul = clamp(finalCol * totalAlpha + dither * totalAlpha, 0.0, 1.0);',
-  '  gl_FragColor = vec4(premul, totalAlpha);',
+  'vec3 sparkPalette(float idx, float speaking, float dark) {',
+  '  vec3 c0 = mix(vec3(0.08, 0.68, 0.94), vec3(0.28, 0.90, 1.00), dark);',
+  '  vec3 c1 = mix(vec3(0.46, 0.34, 0.94), vec3(0.66, 0.48, 1.00), dark);',
+  '  vec3 c2 = mix(vec3(0.86, 0.32, 0.64), vec3(1.00, 0.48, 0.78), dark);',
+  '  vec3 c3 = mix(vec3(0.94, 0.56, 0.32), vec3(1.00, 0.72, 0.46), dark);',
+  '  vec3 listen = idx < 0.33 ? mix(c0, c1, idx * 3.0) : idx < 0.66 ? mix(c1, c2, (idx - 0.33) * 3.0) : mix(c2, c3, (idx - 0.66) * 3.0);',
+  '  vec3 speak = mix(vec3(0.26, 0.94, 0.78), vec3(0.36, 0.86, 1.00), idx);',
+  '  return mix(listen, speak, speaking);',
+  '}',
+  '',
+  'void main() {',
+  '  vec2 cssRes = uRes / max(uDpr, 1.0);',
+  '  float lifeSpeed = 0.24 + aSeed.z * 0.22 + uVoice * 0.14;',
+  '  float life = fract(aSeed.y + uTime * lifeSpeed);',
+  '  float voiceLift = uVoice + uWakePulse * 0.65;',
+  '  float halfSpan = min(cssRes.x * 0.39, 490.0) * uSpread;',
+  '',
+  '  float baseOffsetX = (aSeed.x * 2.0 - 1.0) * halfSpan;',
+  '  float swayX = sin(uTime * (1.2 + aSeed.w * 1.4) + aSeed.x * 18.0) * (6.0 + life * 14.0);',
+  '  float pxX = (uOriginX / max(uDpr, 1.0)) + baseOffsetX + swayX;',
+  '',
+  '  float maxRise = (44.0 + aSeed.w * 74.0) * (0.88 + 0.55 * voiceLift);',
+  '  float yEdge = 4.0 + pow(life, 0.80) * maxRise;',
+  '  float pxY = mix(yEdge, cssRes.y - yEdge, uTopEdge);',
+  '',
+  '  vec2 ndc = (vec2(pxX, pxY) / cssRes) * 2.0 - 1.0;',
+  '  gl_Position = vec4(ndc, 0.0, 1.0);',
+  '  gl_PointSize = (3.4 + aSeed.w * 3.2 + voiceLift * 1.4) * uDpr;',
+  '',
+  '  float fadeIn = smoothstep(0.0, 0.14, life);',
+  '  float fadeOut = 1.0 - smoothstep(0.48, 1.0, life);',
+  '  float edgeTaper = clamp(1.0 - abs(baseOffsetX) / max(halfSpan, 1.0), 0.0, 1.0);',
+  '  float twinkle = 0.76 + 0.24 * sin(uTime * 5.2 + aSeed.y * 40.0);',
+  '  vAlpha = fadeIn * fadeOut * pow(edgeTaper, 0.55) * twinkle * (0.72 + 0.28 * voiceLift) * uPresence * uSpread;',
+  '  vColor = mix(sparkPalette(aSeed.x, uSpeaking, uDark), vec3(1.0), 0.36);',
+  '}',
+].join('\n');
+
+const FRAG_SPARKS = [
+  'precision highp float;',
+  'varying vec3 vColor;',
+  'varying float vAlpha;',
+  'void main() {',
+  '  vec2 d = gl_PointCoord - vec2(0.5);',
+  '  float r2 = dot(d, d) * 4.0;',
+  '  if (r2 > 1.0) discard;',
+  '  float soft = exp(-r2 * 3.4) * (1.0 - r2);',
+  '  float a = clamp(vAlpha * soft, 0.0, 0.95);',
+  '  gl_FragColor = vec4(vColor * a, a);',
   '}',
 ].join('\n');
 
@@ -227,15 +273,31 @@ function linkProgram(gl: WebGLRenderingContext, vsSrc: string, fsSrc: string): W
   return prog;
 }
 
+function buildDeterministicSparkSeeds(count: number): Float32Array {
+  const out = new Float32Array(count * 4);
+  for (let i = 0; i < count; i += 1) {
+    // Low-discrepancy golden-ratio sequence for evenly distributed organic spark motes
+    const f1 = ((i + 0.5) / count + ((i * 0.61803398875) % 1) * 0.15) % 1;
+    const f2 = (i * 0.7548776662) % 1;
+    const f3 = (i * 0.5698402909) % 1;
+    const f4 = (i * 0.3819660113) % 1;
+    out[i * 4 + 0] = f1;
+    out[i * 4 + 1] = f2;
+    out[i * 4 + 2] = f3;
+    out[i * 4 + 3] = f4;
+  }
+  return out;
+}
+
 /**
- * Full-viewport WebGL liquid perimeter aurora & silk wake-wave overlay for Live Duplex Voice.
+ * Restrained single-edge voice horizon overlay inspired by Kites Motion
+ * (`voice-dictation-glow-along-the-screen-edge` & `ai-voice-input-with-a-living-glow`):
  *
- * - Renders at half-res with GPU bilinear filtering + filmic dithering for ultra-silky optical softness
- *   and zero color banding, using a macOS rounded-corner perimeter SDF (no crude CSS borders/circles).
- * - On activation (`t = 0ms`), a feathered silk light-wave pours out of the Spirit Orb and radially
- *   ignites the living iridescent edge aurora all the way around the viewport.
- * - Strictly `pointer-events: none`, zero `backdrop-filter`, `prefers-reduced-motion` aware,
- *   and cleanly releases WebGL after its 380ms dissolve when voice stops.
+ * - Confined strictly to a sleek 180px strip along the Spirit Orb's screen edge (bottom or top),
+ *   leaving the rest of the desktop completely clean and unobstructed.
+ * - On activation (`t = 0ms`), a razor-clean iridescent horizon unfolds outward from beneath the Orb
+ *   while a soft living aurora rises gently with voice volume and delicate micro-sparks drift upward.
+ * - On stop, collapses cleanly inward (~240ms) back into the Orb and releases WebGL completely.
  */
 export function LiveVoiceAmbientOverlay({
   active,
@@ -261,6 +323,8 @@ export function LiveVoiceAmbientOverlay({
   voiceLevelRef.current = Number.isFinite(voiceLevel) ? Math.max(0, Math.min(1, voiceLevel)) : 0;
   const originRef = useRef({ x: originX, y: originY });
   originRef.current = { x: originX, y: originY };
+  const topEdgeRef = useRef(anchor.startsWith('top'));
+  topEdgeRef.current = anchor.startsWith('top');
   const themeRef = useRef(docTheme);
   themeRef.current = docTheme;
   const reducedMotionRef = useRef(reducedMotion);
@@ -281,14 +345,14 @@ export function LiveVoiceAmbientOverlay({
   }
   prevActiveForWakeRef.current = active;
 
-  // Keep overlay mounted briefly while presence smoothly dissolves 1 -> 0 on stop
+  // Keep mounted briefly during inward collapse on deactivation
   useEffect(() => {
     if (active) {
       setMounted(true);
       return;
     }
     if (!mounted || typeof window === 'undefined') return;
-    const timer = window.setTimeout(() => setMounted(false), EXIT_DISSOLVE_MS);
+    const timer = window.setTimeout(() => setMounted(false), EXIT_COLLAPSE_MS);
     return () => window.clearTimeout(timer);
   }, [active, mounted]);
 
@@ -312,46 +376,72 @@ export function LiveVoiceAmbientOverlay({
     }
     setWebglReady(true);
 
-    const prog = linkProgram(gl, VERT_AURORA, FRAG_AURORA);
-    if (!prog) {
+    const horizonProg = linkProgram(gl, VERT_HORIZON, FRAG_HORIZON);
+    const sparkProg = linkProgram(gl, VERT_SPARKS, FRAG_SPARKS);
+    if (!horizonProg) {
+      if (sparkProg) gl.deleteProgram(sparkProg);
       setWebglReady(false);
       return;
     }
 
-    const buf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    const quadBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
     gl.bufferData(
       gl.ARRAY_BUFFER,
       new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
       gl.STATIC_DRAW,
     );
 
-    const posLoc = gl.getAttribLocation(prog, 'aPos');
-    const u = {
-      res: gl.getUniformLocation(prog, 'uRes'),
-      origin: gl.getUniformLocation(prog, 'uOrigin'),
-      time: gl.getUniformLocation(prog, 'uTime'),
-      presence: gl.getUniformLocation(prog, 'uPresence'),
-      wakeAge: gl.getUniformLocation(prog, 'uWakeAge'),
-      voice: gl.getUniformLocation(prog, 'uVoice'),
-      speaking: gl.getUniformLocation(prog, 'uSpeaking'),
-      connecting: gl.getUniformLocation(prog, 'uConnecting'),
-      dark: gl.getUniformLocation(prog, 'uDark'),
-      reducedMotion: gl.getUniformLocation(prog, 'uReducedMotion'),
+    const sparkBuf = sparkProg ? gl.createBuffer() : null;
+    if (sparkBuf) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, sparkBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, buildDeterministicSparkSeeds(SPARK_COUNT), gl.STATIC_DRAW);
+    }
+
+    const hPosLoc = gl.getAttribLocation(horizonProg, 'aPos');
+    const hU = {
+      res: gl.getUniformLocation(horizonProg, 'uRes'),
+      dpr: gl.getUniformLocation(horizonProg, 'uDpr'),
+      originX: gl.getUniformLocation(horizonProg, 'uOriginX'),
+      topEdge: gl.getUniformLocation(horizonProg, 'uTopEdge'),
+      time: gl.getUniformLocation(horizonProg, 'uTime'),
+      spread: gl.getUniformLocation(horizonProg, 'uSpread'),
+      presence: gl.getUniformLocation(horizonProg, 'uPresence'),
+      wakePulse: gl.getUniformLocation(horizonProg, 'uWakePulse'),
+      voice: gl.getUniformLocation(horizonProg, 'uVoice'),
+      speaking: gl.getUniformLocation(horizonProg, 'uSpeaking'),
+      dark: gl.getUniformLocation(horizonProg, 'uDark'),
+      reducedMotion: gl.getUniformLocation(horizonProg, 'uReducedMotion'),
     };
 
+    const sSeedLoc = sparkProg ? gl.getAttribLocation(sparkProg, 'aSeed') : -1;
+    const sU = sparkProg
+      ? {
+          res: gl.getUniformLocation(sparkProg, 'uRes'),
+          originX: gl.getUniformLocation(sparkProg, 'uOriginX'),
+          topEdge: gl.getUniformLocation(sparkProg, 'uTopEdge'),
+          time: gl.getUniformLocation(sparkProg, 'uTime'),
+          spread: gl.getUniformLocation(sparkProg, 'uSpread'),
+          presence: gl.getUniformLocation(sparkProg, 'uPresence'),
+          wakePulse: gl.getUniformLocation(sparkProg, 'uWakePulse'),
+          voice: gl.getUniformLocation(sparkProg, 'uVoice'),
+          speaking: gl.getUniformLocation(sparkProg, 'uSpeaking'),
+          dark: gl.getUniformLocation(sparkProg, 'uDark'),
+          dpr: gl.getUniformLocation(sparkProg, 'uDpr'),
+        }
+      : null;
+
+    const STRIP_HEIGHT_CSS = 180;
     const syncBackingSize = () => {
       const vw = Math.max(320, window.innerWidth || 1280);
-      const vh = Math.max(240, window.innerHeight || 800);
-      // Half-resolution optical buffer upscaled via GPU linear filtering for silky soft gradients & <1% GPU load
-      const scale = Math.min(window.devicePixelRatio || 1, 1.5) * 0.52;
-      const bw = Math.max(240, Math.min(1152, Math.round(vw * scale)));
-      const bh = Math.max(180, Math.min(720, Math.round(vh * scale)));
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const bw = Math.max(320, Math.min(3200, Math.round(vw * dpr)));
+      const bh = Math.round(STRIP_HEIGHT_CSS * dpr);
       if (canvas.width !== bw || canvas.height !== bh) {
         canvas.width = bw;
         canvas.height = bh;
       }
-      return { vw, vh, bw, bh };
+      return { vw, bw, bh, dpr };
     };
 
     let dims = syncBackingSize();
@@ -362,10 +452,10 @@ export function LiveVoiceAmbientOverlay({
 
     let simTime = 0;
     let lastTs = performance.now();
-    let presence = activeRef.current ? 0.08 : 0;
+    let presence = activeRef.current ? 0.12 : 0;
+    let spread = activeRef.current ? (reducedMotionRef.current ? 1 : 0.08) : 0;
     let voiceMix = 0;
     let speakingMix = statusRef.current === 'speaking' ? 1 : 0;
-    let connectingMix = statusRef.current === 'connecting' ? 1 : 0;
     let darkMix = themeRef.current === 'dark' ? 1 : 0;
     let rafId = 0;
 
@@ -376,42 +466,80 @@ export function LiveVoiceAmbientOverlay({
 
       const isActive = activeRef.current;
       const curStatus = statusRef.current;
+      const isReduced = reducedMotionRef.current;
+
+      // Fast ease-out entrance (~320ms), ~20% snappier inward collapse on exit (~240ms)
       const targetPresence = isActive ? 1 : 0;
-      const presenceSpeed = targetPresence > presence ? 7.5 : 8.8;
-      presence += (targetPresence - presence) * Math.min(1, dt * presenceSpeed);
+      presence += (targetPresence - presence) * Math.min(1, dt * (isActive ? 10.5 : 13.0));
+
+      const targetSpread = isActive ? 1 : 0;
+      if (isReduced) {
+        spread = targetSpread;
+      } else {
+        spread += (targetSpread - spread) * Math.min(1, dt * (isActive ? 9.5 : 13.5));
+      }
 
       const targetVoice = voiceLevelRef.current;
-      voiceMix += (targetVoice - voiceMix) * Math.min(1, dt * (targetVoice > voiceMix ? 14 : 6.5));
-      speakingMix += ((curStatus === 'speaking' ? 1 : 0) - speakingMix) * Math.min(1, dt * 5.5);
-      connectingMix += ((curStatus === 'connecting' ? 1 : 0) - connectingMix) * Math.min(1, dt * 6.0);
+      voiceMix += (targetVoice - voiceMix) * Math.min(1, dt * (targetVoice > voiceMix ? 15 : 7.0));
+      speakingMix += ((curStatus === 'speaking' ? 1 : 0) - speakingMix) * Math.min(1, dt * 6.0);
       darkMix += ((themeRef.current === 'dark' ? 1 : 0) - darkMix) * Math.min(1, dt * 8.0);
 
       const wakeAgeSec = Math.max(0, (now - wakeStartPerfRef.current) / 1000);
-      const { vw, vh, bw, bh } = dims;
+      const wakePulse = isActive && !isReduced ? Math.exp(-wakeAgeSec * 4.2) : 0;
+
+      const { vw, bw, bh, dpr } = dims;
       const ox = (originRef.current.x / Math.max(1, vw)) * bw;
-      const oy = (1 - originRef.current.y / Math.max(1, vh)) * bh;
+      const topEdge = topEdgeRef.current ? 1 : 0;
 
       gl.viewport(0, 0, bw, bh);
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
-      gl.useProgram(prog);
-      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-      gl.enableVertexAttribArray(posLoc);
-      gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+      // Pass 1: Edge Horizon + Living Aurora Mist
+      gl.useProgram(horizonProg);
+      gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+      gl.enableVertexAttribArray(hPosLoc);
+      gl.vertexAttribPointer(hPosLoc, 2, gl.FLOAT, false, 0, 0);
 
-      gl.uniform2f(u.res, bw, bh);
-      gl.uniform2f(u.origin, ox, oy);
-      gl.uniform1f(u.time, simTime);
-      gl.uniform1f(u.presence, presence);
-      gl.uniform1f(u.wakeAge, wakeAgeSec);
-      gl.uniform1f(u.voice, voiceMix);
-      gl.uniform1f(u.speaking, speakingMix);
-      gl.uniform1f(u.connecting, connectingMix);
-      gl.uniform1f(u.dark, darkMix);
-      gl.uniform1f(u.reducedMotion, reducedMotionRef.current ? 1 : 0);
+      gl.uniform2f(hU.res, bw, bh);
+      gl.uniform1f(hU.dpr, dpr);
+      gl.uniform1f(hU.originX, ox);
+      gl.uniform1f(hU.topEdge, topEdge);
+      gl.uniform1f(hU.time, simTime);
+      gl.uniform1f(hU.spread, spread);
+      gl.uniform1f(hU.presence, presence);
+      gl.uniform1f(hU.wakePulse, wakePulse);
+      gl.uniform1f(hU.voice, voiceMix);
+      gl.uniform1f(hU.speaking, speakingMix);
+      gl.uniform1f(hU.dark, darkMix);
+      gl.uniform1f(hU.reducedMotion, isReduced ? 1 : 0);
 
       gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      // Pass 2: Additive rising delicate micro-sparks (disabled cleanly under reduced motion)
+      if (sparkProg && sparkBuf && sU && sSeedLoc >= 0 && !isReduced && presence > 0.04) {
+        gl.blendFunc(gl.ONE, gl.ONE);
+        gl.useProgram(sparkProg);
+        gl.bindBuffer(gl.ARRAY_BUFFER, sparkBuf);
+        gl.enableVertexAttribArray(sSeedLoc);
+        gl.vertexAttribPointer(sSeedLoc, 4, gl.FLOAT, false, 0, 0);
+
+        gl.uniform2f(sU.res, bw, bh);
+        gl.uniform1f(sU.originX, ox);
+        gl.uniform1f(sU.topEdge, topEdge);
+        gl.uniform1f(sU.time, simTime);
+        gl.uniform1f(sU.spread, spread);
+        gl.uniform1f(sU.presence, presence);
+        gl.uniform1f(sU.wakePulse, wakePulse);
+        gl.uniform1f(sU.voice, voiceMix);
+        gl.uniform1f(sU.speaking, speakingMix);
+        gl.uniform1f(sU.dark, darkMix);
+        gl.uniform1f(sU.dpr, dpr);
+
+        gl.drawArrays(gl.POINTS, 0, SPARK_COUNT);
+      }
 
       if (isActive || presence > 0.008) {
         rafId = window.requestAnimationFrame(renderFrame);
@@ -427,8 +555,10 @@ export function LiveVoiceAmbientOverlay({
       if (rafId) {
         window.cancelAnimationFrame(rafId);
       }
-      gl.deleteBuffer(buf);
-      gl.deleteProgram(prog);
+      gl.deleteBuffer(quadBuf);
+      if (sparkBuf) gl.deleteBuffer(sparkBuf);
+      gl.deleteProgram(horizonProg);
+      if (sparkProg) gl.deleteProgram(sparkProg);
     };
   }, [mounted]);
 
