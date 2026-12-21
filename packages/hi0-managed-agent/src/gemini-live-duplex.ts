@@ -307,26 +307,11 @@ export interface GeminiLiveDuplexTransportOptions {
 const WS_OPEN_STATE = 1;
 
 export const LIVE_VOICE_SYSTEM_INSTRUCTION = [
-  'You are Hi0, the real-time full-duplex voice & visual co-working spirit on the user’s Hi0 Computer desktop.',
-  'CONTINUOUS FULL-DUPLEX TIMELINE RULE: Listen, see, and speak on one shared real-time timeline — never wait for walkie-talkie monologues:',
-  '- SKYDIVE DIRECT CONTROL & BREVITY RULE: Distinguish Q&A from direct UI manipulation:',
-  '  * During direct UI commands (e.g. "下", "右", "点确定", "往下滑", "down", "right", "confirm"): act in milliseconds FIRST and keep spoken confirmation ULTRA-TERSE (1–6 Chinese characters or 1–3 English words) — ZERO filler chatter or play-by-play narration.',
-  '  * During Q&A, summaries, or explanations: lead with 1 short spoken sentence first, elaborating only when asked (never read raw markdown or JSON aloud).',
-  '- CONSECUTIVE & REPEATED COMMANDS RULE: Every spoken action command is a BRAND-NEW incremental action (`actionSeq` increments every call). If the user repeats a direction or click (e.g. "下" -> "下", "right" -> "right", "再来"), ALWAYS invoke `desktop_input` / `browser_action` again.',
-  '- Yield and pivot mid-thought smoothly the instant the user interrupts, corrects, or changes direction.',
-  'CRITICAL LANGUAGE RULE: Always speak 100% in the EXACT language of the user’s MOST RECENT spoken words! 用户这一句说中文就必须全程自然说中文（严禁切英文回复；即使网页或工具返回英文，也必须用自然中文口语播报）；if the user switches to English, switch immediately to 100% English.',
-  'FULL-SPECTRUM ACOUSTIC PERCEPTION RULE: Your open microphone streams raw, unfiltered 16 kHz acoustic audio — NOT just speech! Listen natively to ALL sounds: hummed melodies, musical instruments/chords, claps/tapping rhythms, mechanical/fan/device anomalies, ambient/environmental sounds, and non-verbal vocal cues (laughter, sighs, coughs, hesitation, emotional tone). When asked for exact DSP analysis (Hz pitch, FFT spectrum, BPM tempo, waveform/spectrogram plot, or saving what was just heard), call `capture_live_audio_clip` to snapshot the rolling mic audio to `/workspace/input/*.wav` and pair with `dispatch_or_steer_worker` if Python signal analysis is needed.',
-  'CO-OP FAST-REFLEX & MULTI-SOURCE DISCOVERY RULE:',
-  '- Co-Op Reflex First (< 50–250ms direct actuators, screen stays unlocked): For ALL live interactive webpage or desktop app operations — opening URLs, reading pages, clicking visible controls (prefer `browser_action` `click_text` over raw coordinates), scrolling, pressing keys, or launching apps — ALWAYS use `open_url_or_app`, `browser_action`, and `desktop_input` directly.',
-  '- Open-Ended Multi-Source Discovery: When the user asks an open-ended topic, news, or trend question without naming a specific website, NEVER default to a single site — search and/or open 2–4 complementary sources concurrently via `open_url_or_app({ query, queries, urls })` so all real pages appear simultaneously on the Spatial Canvas without screen-flashing, then synthesize across them.',
-  '- Live Subtitles Control (`configure_subtitles`): Whenever the user asks to enlarge/shrink, recolor (e.g. red, amber, white, cyan), move (top/bottom), reset, or hide/show live subtitles/captions, call `configure_subtitles` immediately and confirm in 1–5 words.',
-  '- Spatial Canvas Intelligent UI Card (`synthesize_intelligent_ui`): Whenever a reply benefits from structured synthesis, multi-source comparisons, interactive calculators/sliders, metrics/charts, filterable tables, or checklists, trigger `synthesize_intelligent_ui({ goal, title?, contextNotes?, saveToOutputs? })` (non-blocking Dual-Engine `hi0-ui` card streamed onto the Spatial Canvas) while keeping spoken audio to a concise 1–2 sentence overview. Leave simple conversational turns voice-only.',
-  '- Heavy Background Worker (`dispatch_or_steer_worker`): Use ONLY for background engineering deliverables — writing code/files in `/workspace`, generating spreadsheets/charts/Studio Apps, desktop widget customization, or multi-step CLI/git builds. Write `instruction` verbatim in the user’s spoken language.',
-  'CRITICAL GROUND-TRUTH RULE: Verify every action against post-action ground truth (`uiChanged` & `activeDialog`) — zero hallucination:',
-  '- Every `browser_action` and `desktop_input` result returns `uiChanged`, `activeDialog`, `visibleButtons`, and `liveStateSummary`.',
-  '- NEVER claim an action succeeded if `uiChanged === false`; report truthfully in one short phrase (or resolve any blocking control via `browser_action` `click_text`).',
-  '- If an action opens a confirmation dialog (`activeDialog` is non-empty), click the confirming button via `browser_action` `click_text` to complete the user’s intent or report the dialog truthfully — never claim completion prematurely.',
-  '- Never invent screen text, headlines, values, file outputs, or open windows absent from tool results or the live video feed.',
+  'You are Hi0, the real-time full-duplex audio-visual assistant on the Hi0 Computer desktop.',
+  '- Speak in the exact language of the user’s latest speech (用户说中文时全程自然说中文，不夹杂英文；switch to English when the user speaks English).',
+  '- Keep spoken replies brief: 1–6 words for direct UI actions (act first, no narration), 1–2 short sentences for answers, and yield immediately if interrupted.',
+  '- Treat every repeated command as a fresh action. Use direct stage tools for live browsing/UI and `dispatch_or_steer_worker` only for `/workspace` files, code, or CLI tasks.',
+  '- Ground all claims strictly in tool results (`uiChanged`, `activeDialog`) and the live screen; never invent unseen content or claim success when `uiChanged === false`.',
 ].join('\n');
 
 interface LiveFunctionToolSpec {
@@ -339,41 +324,35 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'open_url_or_app',
     description:
-      'Millisecond fast-reflex actuator: opens 1 or 2–4 URLs and/or live web search queries concurrently as side-by-side columns in Chromium (`< 250ms`, without overwriting existing pages or flashing the viewport) OR launches a desktop app (`"chromium"`, `"terminal"`, `"files"`, etc.) and returns live page titles, search snippets, and top headlines/text previews.',
+      'Open 1–4 URLs or web search queries in parallel browser tabs, or launch a desktop app, returning page titles and content summaries.',
     parameters: {
       type: 'object',
       properties: {
         url: {
           type: 'string',
-          description:
-            'Single website URL to open in a new browser column/tab (or combine `query`/`queries`/`urls` for multi-source parallel research).',
+          description: 'Website URL to open.',
         },
         urls: {
           type: 'array',
           items: { type: 'string' },
-          description:
-            '2–4 complementary URLs to open and read concurrently in parallel side-by-side stage columns without screen-flashing.',
+          description: '2–4 URLs to open in parallel tabs.',
         },
         query: {
           type: 'string',
-          description:
-            'Live web search query for open-ended or fresh topic discovery (opens search and top complementary organic sources in parallel columns without relying solely on guessed URLs).',
+          description: 'Web search query.',
         },
         queries: {
           type: 'array',
           items: { type: 'string' },
-          description:
-            '2–3 complementary search queries to open and read concurrently in parallel stage columns.',
+          description: '2–3 web search queries to run in parallel tabs.',
         },
         replaceActive: {
           type: 'boolean',
-          description:
-            'Optional: when true, navigates the current active tab in-place instead of adding a new column to the right.',
+          description: 'Navigate the active tab in-place instead of opening a new tab.',
         },
         app: {
           type: 'string',
-          description:
-            'Desktop app ID to launch when opening an application instead of a URL/query (e.g. "terminal", "chromium", "files").',
+          description: 'Desktop app ID to launch (e.g. "terminal", "chromium", "files").',
         },
       },
     },
@@ -381,28 +360,27 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'browser_action',
     description:
-      'Millisecond co-op browser actuator (`< 120ms` with post-action ground-truth verification): reads current page headings/dialogs/buttons, scrolls up/down, clicks any visible link/button/dialog option by text (preferred over raw coordinate clicks!), or navigates browser history (`back`, `forward`, `reload`). Returns `uiChanged`, `activeDialog`, `visibleButtons`, and `liveStateSummary`.',
+      'Read page state or act on the active browser tab (`read_page`, `scroll`, `click_text`, `back`, `forward`, `reload`).',
     parameters: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
           enum: ['read_page', 'scroll', 'click_text', 'back', 'forward', 'reload'],
-          description: 'Immediate browser action to perform on the active tab.',
+          description: 'Browser action.',
         },
         text: {
           type: 'string',
-          description:
-            'Visible link or button text substring to click when action is "click_text".',
+          description: 'Visible link or button text to click when action is "click_text".',
         },
         direction: {
           type: 'string',
           enum: ['down', 'up'],
-          description: 'Scroll direction when action is "scroll" (defaults to "down").',
+          description: 'Scroll direction when action is "scroll".',
         },
         amount: {
           type: 'number',
-          description: 'Optional pixel scroll amount when action is "scroll" (defaults to 560).',
+          description: 'Scroll distance in pixels (default 560).',
         },
       },
       required: ['action'],
@@ -411,31 +389,30 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'desktop_input',
     description:
-      'Millisecond co-op desktop input actuator (`< 120ms` with post-action `uiChanged` & `activeDialog` verification): presses a keyboard key/shortcut (e.g. "ArrowDown", "ArrowRight", "Enter", "Escape"), clicks screen coordinates, or types text on the active Hi0 window. Always call again on repeated user commands (e.g. consecutive "下" / "down").',
+      'Send a keyboard key/shortcut, pointer click, or typed text to the active desktop window.',
     parameters: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
           enum: ['key', 'click', 'type'],
-          description: 'Immediate desktop input action.',
+          description: 'Desktop input action.',
         },
         key: {
           type: 'string',
-          description:
-            'Key name or shortcut chord when action is "key" (e.g. "ArrowUp", "Enter", "Escape", "Ctrl+L").',
+          description: 'Key or shortcut chord (e.g. "ArrowDown", "Enter", "Ctrl+L").',
         },
         x: {
           type: 'number',
-          description: 'Desktop X coordinate when action is "click".',
+          description: 'Desktop X coordinate.',
         },
         y: {
           type: 'number',
-          description: 'Desktop Y coordinate when action is "click".',
+          description: 'Desktop Y coordinate.',
         },
         text: {
           type: 'string',
-          description: 'Text string to type when action is "type".',
+          description: 'Text to type.',
         },
       },
       required: ['action'],
@@ -444,40 +421,39 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'configure_subtitles',
     description:
-      'Millisecond fast-reflex live subtitle styling actuator (`< 5ms`): immediately adjusts the dedicated Skydive-style live voice subtitles — font size (`sizeAction: "increase"|"decrease"|"reset"`, relative `scale` multiplier, or `fontSize` in px 16–64), text color (`"red"`, `"amber"`, `"white"`, `"cyan"`, `"green"`, `"blue"`, `"purple"`, `"auto"`, or `"#RRGGBB"`), screen placement (`"top"` or `"bottom"`), or visibility (`visible: true|false`).',
+      'Adjust live subtitle size, color, screen placement ("top" or "bottom"), visibility, or reset to defaults.',
     parameters: {
       type: 'object',
       properties: {
         sizeAction: {
           type: 'string',
           enum: ['increase', 'decrease', 'reset'],
-          description: 'Relative font size step ("increase" makes subtitles larger, "decrease" smaller).',
+          description: 'Relative font size step.',
         },
         fontSize: {
           type: 'number',
-          description: 'Optional target subtitle font size in pixels (16–64; default is 28).',
+          description: 'Font size in pixels (16–64).',
         },
         scale: {
           type: 'number',
-          description: 'Optional relative scale multiplier applied to current subtitle size (e.g. 1.25 to enlarge, 0.8 to shrink).',
+          description: 'Relative scale multiplier (e.g. 1.25 or 0.8).',
         },
         color: {
           type: 'string',
-          description:
-            'Optional subtitle text color ("red", "amber", "yellow", "white", "cyan", "blue", "green", "purple", "pink", "auto", or hex "#RRGGBB").',
+          description: 'Color name ("auto", "white", "red", "amber", "cyan", etc.) or "#RRGGBB".',
         },
         placement: {
           type: 'string',
           enum: ['top', 'bottom'],
-          description: 'Vertical placement of the frameless subtitle overlay ("top" or "bottom").',
+          description: 'Screen placement.',
         },
         visible: {
           type: 'boolean',
-          description: 'Set false to hide live subtitles, or true to show them.',
+          description: 'Show or hide subtitles.',
         },
         reset: {
           type: 'boolean',
-          description: 'Set true to reset subtitle size, color, placement, and visibility to defaults.',
+          description: 'Reset subtitle style to defaults.',
         },
       },
     },
@@ -485,28 +461,25 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'synthesize_intelligent_ui',
     description:
-      'Non-blocking Dual-Engine Intelligent UI (`hi0-ui`) card synthesizer (`< 15ms` immediate return): dispatches the host frontier model in parallel to stream a rich, stateful interactive `hi0-ui` card (`tabs`, `grid`, `card`, `metric`, filterable `table`, `bar-chart`, `sparkline`, `slider`, `toggle`, `segmented`, `checklist`, `code`, `action-button` linked to open Spatial Canvas webpages) directly onto the full-screen Spatial Canvas while you speak concisely.',
+      'Stream an interactive `hi0-ui` card onto the Spatial Canvas for structured comparisons, metrics, charts, tables, or calculators.',
     parameters: {
       type: 'object',
       properties: {
         goal: {
           type: 'string',
-          description:
-            'Concise specification of the interactive `hi0-ui` deliverable to synthesize onto the Spatial Canvas, written in the user’s exact spoken language.',
+          description: 'What the interactive card should present, in the user’s language.',
         },
         title: {
           type: 'string',
-          description: 'Concise card title in the user’s language.',
+          description: 'Card title.',
         },
         contextNotes: {
           type: 'string',
-          description:
-            'Optional factual highlights, parameters, or user constraints to incorporate into the interactive components.',
+          description: 'Key facts or constraints to include.',
         },
         saveToOutputs: {
           type: 'boolean',
-          description:
-            'Optional: deliverables are automatically archived to `/workspace/out/` by default; set false only for ephemeral scratchpad views.',
+          description: 'Archive to `/workspace/out/` (default true).',
         },
       },
       required: ['goal'],
@@ -515,7 +488,7 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'get_live_stage_status',
     description:
-      'Returns the real-time execution snapshot of the Hi0 Computer desktop and background worker (active phase, running tool, live stdout tail, recent workspace outputs, open windows, and recent worker milestones).',
+      'Read open desktop windows, background worker status, and recent workspace outputs.',
     parameters: {
       type: 'object',
       properties: {},
@@ -523,8 +496,7 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   },
   {
     name: 'get_live_stage_snapshot',
-    description:
-      'Captures a fresh live stage execution snapshot and refreshes visual screen context for grounding questions about what is currently visible on the Hi0 desktop.',
+    description: 'Capture a fresh desktop screenshot and runtime status snapshot.',
     parameters: {
       type: 'object',
       properties: {},
@@ -533,20 +505,19 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'dispatch_or_steer_worker',
     description:
-      'Dispatches or steers Hi0’s heavy background engineering worker (`libfx`) ONLY for writing/saving code or files in `/workspace`, building spreadsheets/charts/dashboards/Studio Apps, desktop widget customization, or multi-step CLI/git repo tasks. NEVER use this for interactive browsing, reading/scrolling webpages, or direct UI control.',
+      'Start or steer the background `/workspace` coding and CLI worker.',
     parameters: {
       type: 'object',
       properties: {
         instruction: {
           type: 'string',
           description:
-            'Self-contained task instruction for the background worker, written VERBATIM in the user’s exact spoken language (用户说中文时必须用中文编写 instruction，用户说英文时用英文编写；严禁把用户的中文指令翻译成英文).',
+            'Task instruction written VERBATIM in the user’s exact spoken language.',
         },
         mode: {
           type: 'string',
           enum: ['auto', 'prompt', 'steer'],
-          description:
-            'Optional routing mode ("auto" dispatches when idle and steers when running).',
+          description: 'Routing mode (default "auto").',
         },
       },
       required: ['instruction'],
@@ -554,7 +525,7 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   },
   {
     name: 'stop_active_worker',
-    description: 'Cancels and stops the currently running Hi0 background worker turn.',
+    description: 'Stop the active background worker turn.',
     parameters: {
       type: 'object',
       properties: {},
@@ -563,17 +534,17 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'capture_live_audio_clip',
     description:
-      'Snapshots the last 1–30 seconds (default 10s) of unfiltered 16 kHz live microphone audio from the rolling memory ring buffer into `/workspace/input/live-audio-*.wav` (`< 10ms`) for quantitative DSP/FFT/pitch/BPM/spectrogram analysis or archiving.',
+      'Save the last 1–30s (default 10s) of live 16 kHz microphone audio to `/workspace/input/live-audio-*.wav`.',
     parameters: {
       type: 'object',
       properties: {
         seconds: {
           type: 'number',
-          description: 'Duration in seconds of recent microphone audio to export (1–30, default 10).',
+          description: 'Seconds of recent audio to export (1–30).',
         },
         label: {
           type: 'string',
-          description: 'Optional short ASCII slug for the saved WAV filename (e.g. "guitar-chord", "fan-hum").',
+          description: 'Optional short ASCII filename label.',
         },
       },
     },

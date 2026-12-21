@@ -396,31 +396,20 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       false,
       'system_instruction must never use walkie-talkie "per turn" phrasing on full-duplex timeline',
     );
-    assert.ok(
-      sysInst.includes('CONTINUOUS FULL-DUPLEX TIMELINE RULE:'),
-      'system_instruction must explicitly instruct continuous full-duplex co-working on one shared real-time timeline',
+    assert.equal(
+      /\bRULE:/i.test(sysInst),
+      false,
+      'system_instruction must stay lean with zero bloated uppercase RULE: prompt banners',
     );
     assert.ok(
-      sysInst.includes('1 short spoken sentence first'),
-      'system_instruction must instruct ultra-punchy 1 short spoken sentence lead-in',
+      sysInst.length < 950,
+      `Expected concise system_instruction (<950 chars), got ${sysInst.length} chars`,
     );
     assert.ok(
-      sysInst.includes('Yield and pivot mid-thought smoothly'),
-      'system_instruction must instruct mid-thought yield and pivot on overlapping user speech',
-    );
-    assert.ok(
-      sysInst.includes('CRITICAL LANGUAGE RULE:'),
-      'system_instruction must enforce exact spoken language match',
-    );
-    assert.ok(
-      sysInst.includes('CRITICAL GROUND-TRUTH RULE:'),
-      'system_instruction must enforce ground-truth anti-hallucination & dispatch_or_steer_worker',
-    );
-    assert.ok(
-      sysInst.includes('SKYDIVE DIRECT CONTROL & BREVITY RULE:') &&
-        sysInst.includes('CONSECUTIVE & REPEATED COMMANDS RULE:') &&
+      sysInst.includes('full-duplex') &&
+        sysInst.includes('yield immediately') &&
         sysInst.includes('uiChanged === false'),
-      'system_instruction must enforce Skydive ultra-terse manipulation, consecutive repeated commands, and uiChanged honesty',
+      'system_instruction must preserve full-duplex yielding and uiChanged honesty concisely',
     );
     assert.ok(sysInst.includes('worker_running: false'));
     assert.ok(sysInst.includes('open_windows_count: 1'));
