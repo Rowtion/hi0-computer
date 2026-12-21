@@ -3472,9 +3472,21 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     const savedOnDisk = readFileSync(join(workspaceDir, savedPath.replace(/^\/workspace\//, '')), 'utf8');
     assert.match(savedOnDisk, /id="chess-board"/);
 
+    // Must return an isolated separate-origin previewUrl so inline <script> executes cleanly
+    // without inheriting the console index.html strict `script-src 'self'` CSP!
+    const previewUrl = String(finalFrame.previewUrl ?? '');
+    assert.match(previewUrl, /^http:\/\/127\.0\.0\.1:\d+\/preview\/[a-f0-9]+\/out\/.*\.html$/);
+    assert.notEqual(new URL(previewUrl).port, String(hub.port));
+    const previewRes = await fetch(previewUrl);
+    assert.equal(previewRes.status, 200);
+    assert.doesNotMatch(previewRes.headers.get('content-security-policy') ?? '', /script-src\s+'self'/i);
+    assert.match(await previewRes.text(), /id="chess-board"/);
+
     const completionInput = upstreamWsMessages.find((m) => m.event_type === 'input');
     assert.ok(completionInput);
-    assert.match(JSON.stringify(completionInput), /国际象棋对弈/);
+    const completionJson = JSON.stringify(completionInput);
+    assert.match(completionJson, /国际象棋对弈/);
+    assert.match(completionJson, /\[系统事件\]/, 'Chinese requests must trigger Chinese completion notices so Live Voice stays in Chinese');
     assert.equal(capturedSidecarBodies.length, 1);
 
     clientWs.close();

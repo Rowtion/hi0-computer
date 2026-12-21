@@ -39,6 +39,7 @@ import {
   SPATIAL_WINDOW_BASE_HEADER_HEIGHT,
   type SpatialWindowPlacement,
 } from './spatial-browser-canvas';
+import { isIsolatedPreviewOriginUrl } from './SpaceQuickLookOverlay';
 
 export interface SpatialDeliverableCardProps {
   deliverable: SpatialDeliverableItem;
@@ -104,6 +105,7 @@ export function SpatialDeliverableCard({
   const [pinnedFeedback, setPinnedFeedback] = useState(false);
   const [copiedFeedback, setCopiedFeedback] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [fetchedPreviewUrl, setFetchedPreviewUrl] = useState<string | null>(null);
   const pinTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
@@ -121,8 +123,51 @@ export function SpatialDeliverableCard({
   }, []);
 
   const isHtmlApp = deliverable.kind === 'html';
-  const hasReadyContent = isHtmlApp ? Boolean(deliverable.html) : Boolean(deliverable.document);
+  const directIsolatedPreviewUrl =
+    isHtmlApp && deliverable.previewUrl && isIsolatedPreviewOriginUrl(deliverable.previewUrl)
+      ? deliverable.previewUrl
+      : null;
+  const resolvedIsolatedPreviewUrl = directIsolatedPreviewUrl ?? fetchedPreviewUrl;
+  const hasReadyContent = isHtmlApp
+    ? Boolean(resolvedIsolatedPreviewUrl || deliverable.html)
+    : Boolean(deliverable.document);
   const hasExportableContent = hasReadyContent || Boolean(deliverable.rawText.trim());
+
+  // Always load interactive HTML apps from Hub's dedicated isolated preview origin (`http://127.0.0.1:<previewPort>`)
+  // instead of `about:srcdoc`, because `srcDoc` inherits the console's strict `script-src 'self'` CSP and blocks inline `<script>`.
+  useEffect(() => {
+    setFetchedPreviewUrl(null);
+    if (!isHtmlApp || directIsolatedPreviewUrl || !deliverable.savedOutputPath) {
+      return;
+    }
+    let cancelled = false;
+    const rel = normalizeWorkspaceRel(deliverable.savedOutputPath);
+    if (!rel) return;
+    void (async () => {
+      try {
+        const res = await hubFetch('/api/space/preview-url', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: rel }),
+        });
+        const body = (await res.json().catch(() => null)) as { ok?: boolean; url?: string } | null;
+        if (
+          !cancelled &&
+          res.ok &&
+          body?.ok &&
+          typeof body.url === 'string' &&
+          isIsolatedPreviewOriginUrl(body.url)
+        ) {
+          setFetchedPreviewUrl(body.url);
+        }
+      } catch {
+        // Keep graceful fallback
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [deliverable.outputId, deliverable.savedOutputPath, directIsolatedPreviewUrl, isHtmlApp]);
 
   const resolvedTitle =
     deliverable.document?.title ||
@@ -576,7 +621,15 @@ export function SpatialDeliverableCard({
           </div>
         ) : null}
 
-        {isHtmlApp && deliverable.html ? (
+        {isHtmlApp && resolvedIsolatedPreviewUrl ? (
+          <iframe
+            className="hi0-spatial-deliverable__app-frame"
+            title={resolvedTitle}
+            sandbox="allow-scripts"
+            referrerPolicy="no-referrer"
+            src={resolvedIsolatedPreviewUrl}
+          />
+        ) : isHtmlApp && deliverable.html && !deliverable.savedOutputPath ? (
           <iframe
             className="hi0-spatial-deliverable__app-frame"
             title={resolvedTitle}

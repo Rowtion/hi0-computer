@@ -937,7 +937,11 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
     '../src/managed-agent/useLiveDuplexVoice'
   );
   const {
+    dismissSpatialDeliverable,
+    getSpatialDeliverable,
+    getStashedDeliverableSnapshot,
     resetSpatialDeliverableForTest,
+    restoreStashedDeliverable,
     updateSpatialDeliverableSources,
     upsertSpatialDeliverableFromLiveOutput,
   } = await import('../src/managed-agent/spatial-deliverable-store');
@@ -971,11 +975,13 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
 
   const safeHtml =
     '<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\';"></head><body><div id="board"></div></body></html>';
+  const isolatedUrl = 'http://127.0.0.1:50641/preview/deadbeef/out/chess.html';
   const ready = upsertSpatialDeliverableFromLiveOutput({
     outputId: 'iui_chess_app_1',
     kind: 'html',
     title: '国际象棋对弈',
     html: safeHtml,
+    previewUrl: isolatedUrl,
     status: 'completed',
     final: true,
     savedOutputPath: '/workspace/out/chess.html',
@@ -985,6 +991,7 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
   assert.equal(ready.synthesizing, false);
   assert.equal(ready.streaming, false);
   assert.equal(ready.html, safeHtml);
+  assert.equal(ready.previewUrl, isolatedUrl);
   assert.equal(ready.sources.length, 0);
 
   const markup = renderToStaticMarkup(
@@ -1000,6 +1007,8 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
     ),
   );
   assert.match(markup, /<iframe[^>]*class="hi0-spatial-deliverable__app-frame"/);
+  assert.match(markup, /src="http:\/\/127\.0\.0\.1:50641\/preview\/deadbeef\/out\/chess\.html"/);
+  assert.doesNotMatch(markup, /\bsrcDoc=|\bsrcdoc=/i, 'Must load via isolated preview origin src (not srcDoc) to bypass parent script-src CSP');
   assert.match(markup, /sandbox="allow-scripts"/);
   assert.match(markup, /referrerPolicy="no-referrer"|referrerpolicy="no-referrer"/i);
   assert.doesNotMatch(markup, /lichess\.org/, 'Standalone HTML app must not show unrelated source pills');
@@ -1007,6 +1016,39 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
   // Verify no duplicate Copy buttons exist in focused mode (exactly 1 copy button in header)
   const copyMatches = markup.match(/aria-label="Copy to Clipboard"|aria-label="复制到剪贴板"/g) ?? [];
   assert.equal(copyMatches.length, 1, 'Focused SpatialDeliverableCard must render exactly one Copy button');
+
+  // Verify stashing a synthesizing card lets background generation update the stashed item silently
+  upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_bg_xiangqi',
+    kind: 'html',
+    title: '中国象棋',
+    status: 'synthesizing',
+    final: false,
+  });
+  dismissSpatialDeliverable('iui_bg_xiangqi');
+  assert.equal(getSpatialDeliverable(), null);
+  const pulseBeforeDone = getStashedDeliverableSnapshot().pulseSeq;
+  upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_bg_xiangqi',
+    kind: 'html',
+    title: '中国象棋',
+    html: safeHtml,
+    previewUrl: 'http://127.0.0.1:50641/preview/cafe1234/out/xiangqi.html',
+    status: 'completed',
+    final: true,
+    savedOutputPath: '/workspace/out/xiangqi.html',
+  });
+  assert.equal(getSpatialDeliverable(), null, 'Completed background update must not pop over user workspace');
+  const stashedAfterDone = getStashedDeliverableSnapshot();
+  assert.ok(stashedAfterDone.pulseSeq > pulseBeforeDone, 'Completion must pulse stashed pill');
+  assert.equal(stashedAfterDone.item?.synthesizing, false);
+  assert.equal(
+    stashedAfterDone.item?.previewUrl,
+    'http://127.0.0.1:50641/preview/cafe1234/out/xiangqi.html',
+  );
+  const restored = restoreStashedDeliverable();
+  assert.equal(restored?.final, true);
+  assert.equal(restored?.previewUrl, 'http://127.0.0.1:50641/preview/cafe1234/out/xiangqi.html');
 
   resetSpatialDeliverableForTest();
 });

@@ -4034,10 +4034,15 @@ export async function createHubServer(options: HubServerOptions = {}) {
         liveHierarchies: sessionTracker.getLiveHierarchies(),
         shellRuns: shellRuns.listRuns(),
       });
+      const previewUrl =
+        wsRoot && saved.relPath.toLowerCase().endsWith('.html')
+          ? (workspacePreview.issueFilePreviewUrl(wsRoot, saved.relPath) ?? undefined)
+          : undefined;
       return {
         path: saved.path,
         relPath: saved.relPath,
         title: saved.title,
+        ...(previewUrl ? { previewUrl } : {}),
       };
     },
     saveLiveAudioClip: async ({ pcmBytes, sampleRateHz, label }) => {

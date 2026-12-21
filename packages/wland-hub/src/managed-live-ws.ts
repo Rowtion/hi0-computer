@@ -76,7 +76,7 @@ export interface ManagedLiveWebSocketDeps {
     content: string;
     filename?: string;
     sessionId: string;
-  }) => Promise<{ path: string; relPath: string; title: string } | null>;
+  }) => Promise<{ path: string; relPath: string; title: string; previewUrl?: string } | null>;
   saveLiveAudioClip?: (input: {
     pcmBytes: Buffer;
     sampleRateHz: number;
@@ -1079,6 +1079,9 @@ export function createManagedLiveWebSocketController(
             };
 
             const displayLabel = cleanTitle || cleanGoal.slice(0, 48) || 'Interactive UI';
+            const preferZhNotice = /[\u4e00-\u9fff]/.test(
+              `${displayLabel} ${cleanGoal} ${latestUserSpeechTranscript}`,
+            );
 
             if (synthMode === 'app') {
               let safeHtml = '';
@@ -1110,8 +1113,8 @@ export function createManagedLiveWebSocketController(
 
               if (safeHtml) {
                 let savedPath: string | undefined;
-                const shouldAutoSave = saveToOutputs !== false;
-                if (shouldAutoSave && deps.saveLiveOutput) {
+                let previewUrl: string | undefined;
+                if (deps.saveLiveOutput) {
                   const saved = await deps
                     .saveLiveOutput({
                       title: cleanTitle || cleanGoal.slice(0, 72),
@@ -1122,6 +1125,9 @@ export function createManagedLiveWebSocketController(
                     .catch(() => null);
                   if (saved?.path) {
                     savedPath = saved.path;
+                  }
+                  if (saved?.previewUrl) {
+                    previewUrl = saved.previewUrl;
                   }
                 }
 
@@ -1154,13 +1160,16 @@ export function createManagedLiveWebSocketController(
                   delta: '',
                   text: '',
                   html: safeHtml,
+                  ...(previewUrl ? { previewUrl } : {}),
                   final: true,
                   ...(savedPath ? { savedOutputPath: savedPath } : {}),
                   timestamp: Date.now(),
                 });
 
                 transport.notifySystemEvent(
-                  `[System event] Interactive app "${displayLabel}" is now rendered and ready to interact with on screen. Briefly tell the user in one short sentence in their language that it is ready.`,
+                  preferZhNotice
+                    ? `[系统事件] 交互应用「${displayLabel}」已在画布上渲染完成并可直接操作。请用一句简短自然的中文告诉用户已经准备好了。`
+                    : `[System event] Interactive app "${displayLabel}" is now rendered and ready to interact with on screen. Briefly tell the user in one short sentence that it is ready.`,
                 );
                 return;
               }
@@ -1291,7 +1300,9 @@ export function createManagedLiveWebSocketController(
             });
 
             transport.notifySystemEvent(
-              `[System event] Interactive view "${displayLabel}" is now rendered on screen. Briefly tell the user in one short sentence in their language that it is ready.`,
+              preferZhNotice
+                ? `[系统事件] 交互视图「${displayLabel}」已在画布上渲染完成。请用一句简短自然的中文告诉用户已经准备好了。`
+                : `[System event] Interactive view "${displayLabel}" is now rendered on screen. Briefly tell the user in one short sentence that it is ready.`,
             );
           })();
 

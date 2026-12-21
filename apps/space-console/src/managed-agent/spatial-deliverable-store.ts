@@ -17,6 +17,7 @@ export interface SpatialDeliverableItem {
   rawHi0UiCode: string;
   document: Hi0UiDocument | null;
   html?: string;
+  previewUrl?: string;
   synthesizing: boolean;
   streaming: boolean;
   final: boolean;
@@ -218,6 +219,7 @@ export interface UpsertLiveDeliverableInput {
   text?: string;
   delta?: string;
   html?: string;
+  previewUrl?: string;
   status?: string;
   final: boolean;
   sessionId?: string | null;
@@ -226,23 +228,16 @@ export interface UpsertLiveDeliverableInput {
   updatedAt?: number;
 }
 
-export function upsertSpatialDeliverableFromLiveOutput(
+function buildUpdatedDeliverable(
   input: UpsertLiveDeliverableInput,
+  outputId: string,
+  prevForId: SpatialDeliverableItem | null,
 ): SpatialDeliverableItem | null {
-  const outputId = input.outputId.trim();
-  if (!outputId) return activeDeliverable;
-
-  // Fresh synthesis with a new outputId un-dismisses; updates to an explicitly dismissed id stay dismissed
-  if (dismissedOutputIds.has(outputId)) {
-    return activeDeliverable;
-  }
-
-  const prevForId =
-    activeDeliverable && activeDeliverable.outputId === outputId ? activeDeliverable : null;
-
   const trimmedHtml = typeof input.html === 'string' && input.html.trim() ? input.html : '';
+  const trimmedPreviewUrl =
+    typeof input.previewUrl === 'string' && input.previewUrl.trim() ? input.previewUrl.trim() : '';
   const resolvedKind: 'hi0-ui' | 'html' =
-    input.kind === 'html' || trimmedHtml.length > 0
+    input.kind === 'html' || trimmedHtml.length > 0 || trimmedPreviewUrl.length > 0
       ? 'html'
       : input.kind === 'hi0-ui'
         ? 'hi0-ui'
@@ -250,14 +245,16 @@ export function upsertSpatialDeliverableFromLiveOutput(
 
   if (resolvedKind === 'html') {
     const resolvedHtml = trimmedHtml || prevForId?.html || '';
+    const resolvedPreviewUrl = trimmedPreviewUrl || prevForId?.previewUrl || '';
+    const hasReadyHtml = Boolean(resolvedHtml || resolvedPreviewUrl);
     const isSynthesizingHtml =
-      input.status === 'synthesizing' || (!input.final && !resolvedHtml);
-    if (!isSynthesizingHtml && !resolvedHtml) {
-      return activeDeliverable;
+      input.status === 'synthesizing' || (!input.final && !hasReadyHtml);
+    if (!isSynthesizingHtml && !hasReadyHtml) {
+      return null;
     }
     const resolvedTitle = input.title?.trim() || prevForId?.title;
     const resolvedSavedPath = input.savedOutputPath?.trim() || prevForId?.savedOutputPath;
-    activeDeliverable = {
+    return {
       outputId,
       scopeKey: prevForId?.scopeKey ?? `spatial:${outputId}`,
       kind: 'html',
@@ -266,7 +263,8 @@ export function upsertSpatialDeliverableFromLiveOutput(
       rawHi0UiCode: '',
       document: null,
       ...(resolvedHtml ? { html: resolvedHtml } : {}),
-      synthesizing: Boolean(!resolvedHtml && !input.final),
+      ...(resolvedPreviewUrl ? { previewUrl: resolvedPreviewUrl } : {}),
+      synthesizing: Boolean(!hasReadyHtml && !input.final),
       streaming: !input.final,
       final: input.final,
       sessionId: input.sessionId ?? prevForId?.sessionId ?? null,
@@ -274,8 +272,6 @@ export function upsertSpatialDeliverableFromLiveOutput(
       sources: [],
       updatedAt: input.updatedAt ?? Date.now(),
     };
-    emitChange();
-    return activeDeliverable;
   }
 
   const combinedText =
@@ -293,7 +289,7 @@ export function upsertSpatialDeliverableFromLiveOutput(
 
   // Guardrail: reject plain-markdown chat snippets that contain neither `synthesizing` status nor `hi0-ui` spec
   if (!isSynthesizingStatus && !extracted.foundFence && !prevForId?.document) {
-    return activeDeliverable;
+    return null;
   }
 
   let compiledDoc: Hi0UiDocument | null = prevForId?.document ?? null;
@@ -328,7 +324,7 @@ export function upsertSpatialDeliverableFromLiveOutput(
   const resolvedSavedPath =
     input.savedOutputPath?.trim() || prevForId?.savedOutputPath;
 
-  activeDeliverable = {
+  return {
     outputId,
     scopeKey,
     kind: 'hi0-ui',
@@ -344,7 +340,35 @@ export function upsertSpatialDeliverableFromLiveOutput(
     sources: resolvedSources,
     updatedAt: input.updatedAt ?? Date.now(),
   };
+}
 
+export function upsertSpatialDeliverableFromLiveOutput(
+  input: UpsertLiveDeliverableInput,
+): SpatialDeliverableItem | null {
+  const outputId = input.outputId.trim();
+  if (!outputId) return activeDeliverable;
+
+  // If the user stashed a synthesizing card to work on something else, keep updating the
+  // stashed snapshot silently in the background (without popping it over their current window)
+  // so restoring it from the sidebar opens the completed deliverable!
+  if (dismissedOutputIds.has(outputId)) {
+    if (lastStashedDeliverable && lastStashedDeliverable.outputId === outputId) {
+      const updatedStashed = buildUpdatedDeliverable(input, outputId, lastStashedDeliverable);
+      if (updatedStashed) {
+        updateStashedSnapshot(updatedStashed, input.final && !lastStashedDeliverable.final);
+      }
+    }
+    return activeDeliverable;
+  }
+
+  const prevForId =
+    activeDeliverable && activeDeliverable.outputId === outputId ? activeDeliverable : null;
+  const nextDeliverable = buildUpdatedDeliverable(input, outputId, prevForId);
+  if (!nextDeliverable) {
+    return activeDeliverable;
+  }
+
+  activeDeliverable = nextDeliverable;
   emitChange();
   return activeDeliverable;
 }

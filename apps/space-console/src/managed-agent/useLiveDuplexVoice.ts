@@ -103,6 +103,7 @@ export interface LiveVoiceVisualOutput {
   title?: string;
   text: string;
   html?: string;
+  previewUrl?: string;
   status?: string;
   final: boolean;
   savedOutputPath?: string;
@@ -1172,6 +1173,10 @@ export function useLiveDuplexVoice(
             const deltaText = typeof msg.delta === 'string' ? msg.delta : '';
             const htmlDoc =
               typeof msg.html === 'string' && msg.html.trim() ? msg.html : undefined;
+            const previewUrl =
+              typeof msg.previewUrl === 'string' && msg.previewUrl.trim()
+                ? msg.previewUrl.trim()
+                : undefined;
             const outputStatus =
               typeof msg.status === 'string' && msg.status.trim()
                 ? msg.status.trim()
@@ -1191,6 +1196,7 @@ export function useLiveDuplexVoice(
               ...(fullText ? { text: fullText } : {}),
               ...(deltaText ? { delta: deltaText } : {}),
               ...(htmlDoc ? { html: htmlDoc } : {}),
+              ...(previewUrl ? { previewUrl } : {}),
               ...(outputStatus ? { status: outputStatus } : {}),
               final: isFinal,
               sessionId,
@@ -1203,7 +1209,10 @@ export function useLiveDuplexVoice(
                 (prev && prev.outputId === outputId ? `${prev.text}${deltaText}` : deltaText);
               const nextHtml =
                 htmlDoc ?? (prev && prev.outputId === outputId ? prev.html : undefined);
-              if (!nextText.trim() && !nextHtml && outputStatus !== 'synthesizing') return prev;
+              const nextPreviewUrl =
+                previewUrl ?? (prev && prev.outputId === outputId ? prev.previewUrl : undefined);
+              if (!nextText.trim() && !nextHtml && !nextPreviewUrl && outputStatus !== 'synthesizing')
+                return prev;
               const nextKind =
                 kind ?? (prev && prev.outputId === outputId ? prev.kind : undefined);
               return {
@@ -1216,6 +1225,7 @@ export function useLiveDuplexVoice(
                     : {}),
                 text: nextText,
                 ...(nextHtml ? { html: nextHtml } : {}),
+                ...(nextPreviewUrl ? { previewUrl: nextPreviewUrl } : {}),
                 ...(outputStatus ? { status: outputStatus } : {}),
                 final: isFinal,
                 ...(savedOutputPath
