@@ -106,6 +106,41 @@ export const ORB_TOP_RIGHT_CONTROLS_INSET_PX = 168;
 export const ORB_TOP_LEFT_TRIGGER_INSET_PX = 76;
 /** Top-center Dynamic Island exclusion half-width (`|x - vw/2| >= 220px` on top rail). */
 export const ORB_TOP_ISLAND_EXCLUSION_HALF_PX = 220;
+/** Cooldown after collapsing `capsule`/`panel` -> `orb` so stray click/pointer release cannot accidentally start Live Voice. */
+export const ORB_COLLAPSE_VOICE_GUARD_MS = 400;
+
+/**
+ * Pure guard for `.hi0-spirit-orb-btn` `onClick`:
+ * Mouse/touch pointer clicks are handled exclusively by `handleOrbPointerDown` + `handleOrbPointerUp`
+ * (which verify `pointerdown` started on the orb and did not drag). Any stray mouse `click` (`detail > 0`)
+ * arriving without a matching `pointerdown` (e.g., height-jump click-through when `capsule` collapses to `orb`)
+ * is rejected. Only authentic keyboard activation (`detail === 0`) outside the collapse cooldown in a visible tab passes.
+ */
+export function shouldOrbClickToggleVoice(opts: {
+  detail: number;
+  handledByPointer: boolean;
+  nowMs: number;
+  guardUntilMs: number;
+  documentHidden: boolean;
+  liveVoiceActive: boolean;
+}): boolean {
+  if (opts.handledByPointer) return false;
+  if (opts.detail > 0) return false;
+  if (opts.nowMs < opts.guardUntilMs) return false;
+  if (opts.documentHidden && !opts.liveVoiceActive) return false;
+  return true;
+}
+
+/**
+ * Only capture remote (submitted-in-another-window) turns for ephemeral overhead display
+ * when this window is actively visible and focused — never in idle background/side-pane tabs.
+ */
+export function shouldObserveRemoteTurnInWindow(opts: {
+  visibilityState?: string;
+  hasFocus?: boolean;
+}): boolean {
+  return opts.visibilityState === 'visible' && opts.hasFocus === true;
+}
 
 const RAIL_STORAGE_KEY = 'hi0.spiritOrb.rail';
 const LEGACY_ANCHOR_STORAGE_KEY = 'hi0.spiritOrb.anchor';
@@ -500,6 +535,9 @@ export function SpiritOrbDock({
       setStageState((prev) => {
         const resolved = typeof next === 'function' ? next(prev) : next;
         if (resolved !== prev) {
+          if (resolved === 'orb' && (prev === 'capsule' || prev === 'panel')) {
+            orbVoiceGuardUntilRef.current = Date.now() + ORB_COLLAPSE_VOICE_GUARD_MS;
+          }
           onStageChange?.(resolved);
         }
         return resolved;
@@ -531,6 +569,17 @@ export function SpiritOrbDock({
   } | null>(null);
   const [dismissedReplyKey, setDismissedReplyKey] = useState<string | null>(null);
   const [replyHovered, setReplyHovered] = useState(false);
+  const [docVisible, setDocVisible] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : document.visibilityState === 'visible',
+  );
+  const [pendingLocalSubmit, setPendingLocalSubmit] = useState<{
+    baselineMsgId: string;
+    submittedAt: number;
+    sessionId: string | null;
+  } | null>(null);
+  const [trackedTurnBySession, setTrackedTurnBySession] = useState<
+    Record<string, { baselineMsgId: string; origin: 'local' | 'remote'; startedAt: number }>
+  >({});
 
   const rootRef = useRef<HTMLDivElement>(null);
   const capsuleInputRef = useRef<HTMLInputElement>(null);
@@ -549,11 +598,10 @@ export function SpiritOrbDock({
     moved: boolean;
   } | null>(null);
   const handledOrbClickByPointerRef = useRef(false);
+  const orbVoiceGuardUntilRef = useRef<number>(0);
   const lastRequestedSeqRef = useRef<number | null>(null);
   const lastCompositionEndAtRef = useRef<number | null>(null);
-  const hydratedBaselineMsgBySessionRef = useRef<Map<string, string>>(new Map());
-  const observedActiveTurnSessionsRef = useRef<Set<string>>(new Set());
-  const pendingSubmittedTurnRef = useRef(false);
+  const deliveredHi0UiMsgIdsRef = useRef<Set<string>>(new Set());
 
   const handleCompositionEnd = useCallback((ev: React.CompositionEvent) => {
     lastCompositionEndAtRef.current = ev.nativeEvent.timeStamp;
@@ -572,6 +620,14 @@ export function SpiritOrbDock({
     const onResize = () => setViewport(getViewportSize());
     window.addEventListener('resize', onResize, { passive: true });
     return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const syncVisibility = () => setDocVisible(document.visibilityState === 'visible');
+    syncVisibility();
+    document.addEventListener('visibilitychange', syncVisibility);
+    return () => document.removeEventListener('visibilitychange', syncVisibility);
   }, []);
 
   useEffect(() => {
@@ -652,6 +708,9 @@ export function SpiritOrbDock({
   }, [effectiveLiveVoiceError]);
 
   const handleToggleVoice = useCallback(() => {
+    if (typeof document !== 'undefined' && document.hidden && !effectiveLiveVoiceActive) {
+      return;
+    }
     setDismissedVoiceError(null);
     if (!configured) {
       onOpenAgentSettings();
@@ -662,7 +721,7 @@ export function SpiritOrbDock({
       return;
     }
     liveVoice.toggle();
-  }, [configured, liveVoice, onOpenAgentSettings, onToggleLiveVoice]);
+  }, [configured, effectiveLiveVoiceActive, liveVoice, onOpenAgentSettings, onToggleLiveVoice]);
 
   const isRunning =
     session?.status === 'running' ||
@@ -852,37 +911,137 @@ export function SpiritOrbDock({
 
   const activeSessionKey = session?.id ?? '__default__';
 
+  // Bind pending local submissions to the resolved session ID, and observe remote active turns
+  // ONLY when this window is actively visible & focused (never in idle background/side-pane tabs).
   useEffect(() => {
-    if (isRunning) {
-      observedActiveTurnSessionsRef.current.add(activeSessionKey);
-      pendingSubmittedTurnRef.current = false;
-      if (!hydratedBaselineMsgBySessionRef.current.has(activeSessionKey)) {
-        hydratedBaselineMsgBySessionRef.current.set(
-          activeSessionKey,
-          latestAssistantMsg?.id ?? '__none__',
-        );
+    if (pendingLocalSubmit && session?.id) {
+      const targetSid = session.id;
+      const preTurnAssistantId =
+        pendingLocalSubmit.baselineMsgId !== '__none__'
+          ? pendingLocalSubmit.baselineMsgId
+          : latestAssistantMsg && (latestAssistantMsg.createdAt ?? 0) < pendingLocalSubmit.submittedAt - 2_000
+            ? latestAssistantMsg.id
+            : '__none__';
+
+      setTrackedTurnBySession((prev) => {
+        const existing = prev[targetSid];
+        if (
+          existing &&
+          existing.origin === 'local' &&
+          existing.startedAt === pendingLocalSubmit.submittedAt
+        ) {
+          if (existing.baselineMsgId === '__none__' && preTurnAssistantId !== '__none__') {
+            return {
+              ...prev,
+              [targetSid]: {
+                ...existing,
+                baselineMsgId: preTurnAssistantId,
+              },
+            };
+          }
+          return prev;
+        }
+        return {
+          ...prev,
+          [targetSid]: {
+            baselineMsgId: preTurnAssistantId,
+            origin: 'local',
+            startedAt: pendingLocalSubmit.submittedAt,
+          },
+        };
+      });
+
+      const completedFresh =
+        !isRunning &&
+        Boolean(latestAssistantMsg?.id) &&
+        latestAssistantMsg!.id !== preTurnAssistantId &&
+        (preTurnAssistantId !== '__none__' ||
+          (latestAssistantMsg!.createdAt ?? 0) >= pendingLocalSubmit.submittedAt - 2_000);
+      if (completedFresh || (!isRunning && Boolean(lastError))) {
+        setPendingLocalSubmit(null);
       }
       return;
     }
-    if (pendingSubmittedTurnRef.current) {
-      observedActiveTurnSessionsRef.current.add(activeSessionKey);
-      if (!hydratedBaselineMsgBySessionRef.current.has(activeSessionKey)) {
-        hydratedBaselineMsgBySessionRef.current.set(activeSessionKey, '__none__');
+
+    if (isRunning && session?.id) {
+      const targetSid = session.id;
+      const canObserveRemote =
+        typeof document === 'undefined'
+          ? true
+          : shouldObserveRemoteTurnInWindow({
+              visibilityState: document.visibilityState,
+              hasFocus: typeof document.hasFocus === 'function' ? document.hasFocus() : true,
+            });
+      if (!canObserveRemote) return;
+      setTrackedTurnBySession((prev) => {
+        if (prev[targetSid]) return prev;
+        return {
+          ...prev,
+          [targetSid]: {
+            baselineMsgId: latestAssistantMsg?.id ?? '__none__',
+            origin: 'remote',
+            startedAt: Date.now(),
+          },
+        };
+      });
+    }
+  }, [isRunning, lastError, latestAssistantMsg, pendingLocalSubmit, session?.id]);
+
+  // Safety timeout: clear orphaned `pendingLocalSubmit` if a submit failed silently before switching to running
+  useEffect(() => {
+    if (!pendingLocalSubmit || typeof window === 'undefined') return;
+    if (isRunning) return;
+    const timer = window.setTimeout(() => {
+      setPendingLocalSubmit((prev) =>
+        prev && prev.submittedAt === pendingLocalSubmit.submittedAt ? null : prev,
+      );
+    }, 15_000);
+    return () => window.clearTimeout(timer);
+  }, [isRunning, pendingLocalSubmit]);
+
+  const activeTurnTrack = session?.id ? trackedTurnBySession[session.id] ?? null : null;
+
+  const isFreshCompletedMsg = useMemo(() => {
+    if (!latestAssistantMsg?.id) return false;
+    if (activeTurnTrack) {
+      if (latestAssistantMsg.id === activeTurnTrack.baselineMsgId) return false;
+      if (
+        activeTurnTrack.baselineMsgId === '__none__' &&
+        typeof latestAssistantMsg.createdAt === 'number' &&
+        latestAssistantMsg.createdAt > 0 &&
+        latestAssistantMsg.createdAt < activeTurnTrack.startedAt - 2_000
+      ) {
+        return false;
       }
-      return;
+      return true;
     }
-    if (
-      latestAssistantMsg?.id &&
-      !observedActiveTurnSessionsRef.current.has(activeSessionKey) &&
-      !hydratedBaselineMsgBySessionRef.current.has(activeSessionKey)
-    ) {
-      hydratedBaselineMsgBySessionRef.current.set(activeSessionKey, latestAssistantMsg.id);
+    if (pendingLocalSubmit) {
+      if (latestAssistantMsg.id === pendingLocalSubmit.baselineMsgId) return false;
+      if (
+        pendingLocalSubmit.baselineMsgId === '__none__' &&
+        typeof latestAssistantMsg.createdAt === 'number' &&
+        latestAssistantMsg.createdAt > 0 &&
+        latestAssistantMsg.createdAt < pendingLocalSubmit.submittedAt - 2_000
+      ) {
+        return false;
+      }
+      return true;
     }
-  }, [activeSessionKey, isRunning, latestAssistantMsg?.id]);
+    return false;
+  }, [activeTurnTrack, latestAssistantMsg, pendingLocalSubmit]);
+
+  const canDisplayLiveTurnInWindow = useMemo(() => {
+    if (activeTurnTrack || pendingLocalSubmit) return true;
+    if (typeof document === 'undefined') return true;
+    return shouldObserveRemoteTurnInWindow({
+      visibilityState: document.visibilityState,
+      hasFocus: typeof document.hasFocus === 'function' ? document.hasFocus() : true,
+    });
+  }, [activeTurnTrack, pendingLocalSubmit]);
 
   // Forward structured ```hi0-ui deliverables produced by text turns (`⌘K`) directly onto the Spatial Canvas
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || !canDisplayLiveTurnInWindow) return;
     const streamText = streaming?.text?.trim() ?? '';
     if (isRunning && streamText && extractHi0UiCodeFromDeliverableText(streamText).foundFence) {
       const turnKey = `${session?.id ?? 'active'}:${messages.length}`;
@@ -894,17 +1053,16 @@ export function SpiritOrbDock({
       });
       return;
     }
-    const baselineMsgId = hydratedBaselineMsgBySessionRef.current.get(activeSessionKey);
-    const isFreshCompletedMsg =
-      Boolean(latestAssistantMsg?.id) &&
-      (observedActiveTurnSessionsRef.current.has(activeSessionKey) ||
-        pendingSubmittedTurnRef.current) &&
-      latestAssistantMsg!.id !== baselineMsgId;
 
-    if (!isRunning && isFreshCompletedMsg && latestAssistantMsg?.text) {
+    if (
+      !isRunning &&
+      isFreshCompletedMsg &&
+      latestAssistantMsg?.id &&
+      latestAssistantMsg.text &&
+      !deliveredHi0UiMsgIdsRef.current.has(latestAssistantMsg.id)
+    ) {
       if (extractHi0UiCodeFromDeliverableText(latestAssistantMsg.text).foundFence) {
-        hydratedBaselineMsgBySessionRef.current.set(activeSessionKey, latestAssistantMsg.id);
-        pendingSubmittedTurnRef.current = false;
+        deliveredHi0UiMsgIdsRef.current.add(latestAssistantMsg.id);
         const turnKey = `${session?.id ?? 'active'}:${Math.max(0, messages.length - 1)}`;
         upsertSpatialDeliverableFromTurnText({
           turnKey,
@@ -915,7 +1073,8 @@ export function SpiritOrbDock({
       }
     }
   }, [
-    activeSessionKey,
+    canDisplayLiveTurnInWindow,
+    isFreshCompletedMsg,
     isRunning,
     latestAssistantMsg,
     messages.length,
@@ -926,27 +1085,21 @@ export function SpiritOrbDock({
 
   // De-emphasized chat history: never auto-pop the heavy side chatbox panel on text turns.
   // Instead, present only the current turn's fresh answer as a weightless ephemeral reply above the Orb/Capsule
-  // (never during Live Voice, never for hydrated historical messages, and never for Spatial Canvas `hi0-ui` cards).
+  // (never during Live Voice, never for hydrated historical messages, never in unfocused background tabs, and never for `hi0-ui` cards).
   const ephemeralReply = useMemo(() => {
     if (!visible || effectiveLiveVoiceActive || stage === 'panel') return null;
     const streamText = streaming?.text?.trim() ?? '';
-    if (isRunning && streamText) {
+    if (isRunning && streamText && canDisplayLiveTurnInWindow) {
       if (extractHi0UiCodeFromDeliverableText(streamText).foundFence) return null;
       const key = `${activeSessionKey}:stream:${messages.length}`;
       if (dismissedReplyKey === key) return null;
       return { key, text: streamText, streaming: true, error: false };
     }
-    if (!isRunning && lastError) {
+    if (!isRunning && lastError && (activeTurnTrack || pendingLocalSubmit)) {
       const key = `${activeSessionKey}:err:${lastError}`;
       if (dismissedReplyKey === key) return null;
       return { key, text: lastError, streaming: false, error: true };
     }
-    const baselineMsgId = hydratedBaselineMsgBySessionRef.current.get(activeSessionKey);
-    const isFreshCompletedMsg =
-      Boolean(latestAssistantMsg?.id) &&
-      (observedActiveTurnSessionsRef.current.has(activeSessionKey) ||
-        pendingSubmittedTurnRef.current) &&
-      latestAssistantMsg!.id !== baselineMsgId;
 
     if (!isRunning && isFreshCompletedMsg && latestAssistantMsg?.text?.trim()) {
       if (extractHi0UiCodeFromDeliverableText(latestAssistantMsg.text).foundFence) return null;
@@ -962,18 +1115,23 @@ export function SpiritOrbDock({
     return null;
   }, [
     activeSessionKey,
+    activeTurnTrack,
+    canDisplayLiveTurnInWindow,
     dismissedReplyKey,
     effectiveLiveVoiceActive,
+    isFreshCompletedMsg,
     isRunning,
     lastError,
     latestAssistantMsg,
     messages.length,
+    pendingLocalSubmit,
     stage,
     streaming?.text,
     visible,
   ]);
 
-  // Gently auto-fade brief completed acknowledgments when idle (paused on hover or while typing)
+  // Gently auto-fade brief completed replies only while the window is visible & idle
+  // (paused when hidden, hovered, or focused so switching back never reveals an expired blank screen).
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (replyAutoFadeTimerRef.current !== null) {
@@ -981,12 +1139,13 @@ export function SpiritOrbDock({
       replyAutoFadeTimerRef.current = null;
     }
     if (
+      !docVisible ||
       !ephemeralReply ||
       ephemeralReply.streaming ||
       ephemeralReply.error ||
       replyHovered ||
       composerFocused ||
-      ephemeralReply.text.length > 160
+      ephemeralReply.text.length > 200
     ) {
       return;
     }
@@ -994,14 +1153,14 @@ export function SpiritOrbDock({
     replyAutoFadeTimerRef.current = window.setTimeout(() => {
       replyAutoFadeTimerRef.current = null;
       setDismissedReplyKey(targetKey);
-    }, 12_000);
+    }, 35_000);
     return () => {
       if (replyAutoFadeTimerRef.current !== null) {
         window.clearTimeout(replyAutoFadeTimerRef.current);
         replyAutoFadeTimerRef.current = null;
       }
     };
-  }, [composerFocused, ephemeralReply, replyHovered]);
+  }, [composerFocused, docVisible, ephemeralReply, replyHovered]);
 
   // Focus input when morphing to capsule or panel
   useEffect(() => {
@@ -1080,13 +1239,14 @@ export function SpiritOrbDock({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [draft, ephemeralReply, setStage, stage, visible]);
 
-  // Click outside on desktop collapses `capsule` -> `orb` cleanly
+  // Click outside on desktop collapses `capsule` -> `orb` cleanly (blurs input & arms voice cooldown guard)
   useEffect(() => {
     if (stage !== 'capsule') return;
     const onPointerDown = (ev: PointerEvent) => {
       const target = ev.target as Node | null;
       if (!target || !rootRef.current) return;
       if (rootRef.current.contains(target)) return;
+      capsuleInputRef.current?.blur();
       setStage('orb');
     };
     window.addEventListener('pointerdown', onPointerDown, true);
@@ -1270,12 +1430,24 @@ export function SpiritOrbDock({
             : runningMode
           : 'prompt');
 
-      observedActiveTurnSessionsRef.current.add(activeSessionKey);
-      hydratedBaselineMsgBySessionRef.current.set(
-        activeSessionKey,
-        latestAssistantMsg?.id ?? '__none__',
-      );
-      pendingSubmittedTurnRef.current = true;
+      const submittedAt = Date.now();
+      const baselineMsgId = latestAssistantMsg?.id ?? '__none__';
+      setPendingLocalSubmit({
+        baselineMsgId,
+        submittedAt,
+        sessionId: session?.id ?? null,
+      });
+      if (session?.id) {
+        const sid = session.id;
+        setTrackedTurnBySession((prev) => ({
+          ...prev,
+          [sid]: {
+            baselineMsgId,
+            origin: 'local',
+            startedAt: submittedAt,
+          },
+        }));
+      }
       setDismissedSidecarId(null);
       setDismissedReplyKey(null);
       const baseText =
@@ -1328,7 +1500,6 @@ export function SpiritOrbDock({
       });
     },
     [
-      activeSessionKey,
       configured,
       draft,
       isRunning,
@@ -1431,6 +1602,9 @@ export function SpiritOrbDock({
 
   const handleOrbPointerDown = (ev: React.PointerEvent<HTMLButtonElement>) => {
     if (ev.button !== 0) return;
+    if (Date.now() < orbVoiceGuardUntilRef.current) {
+      return;
+    }
     handledOrbClickByPointerRef.current = false;
     ev.currentTarget.setPointerCapture(ev.pointerId);
     // Pre-acquire macOS CoreAudio mic stream on pointerdown (~150-250ms before click release)
@@ -1471,7 +1645,9 @@ export function SpiritOrbDock({
     if (!st.moved) {
       handledOrbClickByPointerRef.current = true;
       setDragOffset(null);
-      handleToggleVoice();
+      if (Date.now() >= orbVoiceGuardUntilRef.current) {
+        handleToggleVoice();
+      }
       return;
     }
     handledOrbClickByPointerRef.current = true;
@@ -1493,9 +1669,19 @@ export function SpiritOrbDock({
     setDragOffset(null);
   };
 
-  const handleOrbClick = () => {
-    if (handledOrbClickByPointerRef.current) {
-      handledOrbClickByPointerRef.current = false;
+  const handleOrbClick = (ev: React.MouseEvent<HTMLButtonElement>) => {
+    const handledByPointer = handledOrbClickByPointerRef.current;
+    handledOrbClickByPointerRef.current = false;
+    if (
+      !shouldOrbClickToggleVoice({
+        detail: ev.detail,
+        handledByPointer,
+        nowMs: Date.now(),
+        guardUntilMs: orbVoiceGuardUntilRef.current,
+        documentHidden: typeof document !== 'undefined' ? document.hidden : false,
+        liveVoiceActive: effectiveLiveVoiceActive,
+      })
+    ) {
       return;
     }
     handleToggleVoice();
@@ -1559,6 +1745,15 @@ export function SpiritOrbDock({
 
   const showCapsuleAttachments =
     stage === 'capsule' && (pendingImages.length > 0 || pendingFiles.length > 0);
+
+  const showOverheadThinkingPill =
+    stage !== 'panel' &&
+    !effectiveLiveVoiceActive &&
+    !ephemeralReply &&
+    !sentBubble &&
+    !showOverheadSidecarCard &&
+    Boolean(activeTurnTrack || pendingLocalSubmit) &&
+    (isRunning || Boolean(pendingLocalSubmit));
 
   const bubbleLiftDir = safePoint.verticalZone === 'top' ? -1 : 1;
 
@@ -1705,9 +1900,10 @@ export function SpiritOrbDock({
           </div>
         ) : null}
 
-        {/* Weightless Overhead Stack: Ephemeral Single-Turn Reply, Sidecar Q&A, Staged Attachments & Sent Bubble */}
+        {/* Weightless Overhead Stack: Ephemeral Single-Turn Reply, Thinking Pill, Sidecar Q&A, Staged Attachments & Sent Bubble */}
         {showOverheadSidecarCard ||
         ephemeralReply ||
+        showOverheadThinkingPill ||
         showCapsuleAttachments ||
         (sentBubble && stage !== 'panel') ? (
           <div
@@ -1784,6 +1980,32 @@ export function SpiritOrbDock({
                       <ManagedMarkdown text={ephemeralReply.text} />
                     )}
                   </div>
+                </motion.div>
+              ) : null}
+            </AnimatePresence>
+
+            <AnimatePresence>
+              {showOverheadThinkingPill ? (
+                <motion.div
+                  key="spirit-thinking-pill"
+                  className="hi0-spirit-thinking-pill"
+                  role="status"
+                  aria-live="polite"
+                  initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: bubbleLiftDir * 6 }}
+                  animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
+                  exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: bubbleLiftDir * -4 }}
+                  transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                >
+                  <span className="hi0-spirit-thinking-pill__dots" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
+                  </span>
+                  <span className="hi0-spirit-thinking-pill__label">
+                    {runningTool?.toolName ||
+                      heartbeat?.activeToolName ||
+                      t('managed.stage.thinking')}
+                  </span>
                 </motion.div>
               ) : null}
             </AnimatePresence>

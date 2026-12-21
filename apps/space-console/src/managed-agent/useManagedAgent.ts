@@ -467,7 +467,17 @@ export function applyManagedEventToSnapshot(
 
   const appendMessageToDetail = (msg: ManagedMessage) => {
     const existingDetail = sessionDetails[sid];
-    if (!existingDetail) return;
+    if (!existingDetail) {
+      sessionDetails = {
+        ...sessionDetails,
+        [sid]: {
+          ...baseSummary,
+          updatedAt: Math.max(baseSummary.updatedAt, msg.createdAt || ts),
+          messages: [msg],
+        },
+      };
+      return;
+    }
     if (existingDetail.messages.some((m) => m.id === msg.id)) return;
     const optimisticIdx =
       msg.role === 'user' && !msg.id.startsWith('local_')
@@ -860,9 +870,58 @@ const listeners = new Set<() => void>();
 let activeLeases = 0;
 let sseAbortController: AbortController | null = null;
 let sseReconnectTimer: number | null = null;
+let sseWatchdogTimer: number | null = null;
 let sseReconnectAttempt = 0;
+let lastSseByteAt = 0;
+const lastSseEventAtBySession = new Map<string, number>();
+const runningTurnPollTimers = new Map<string, number>();
 let viewerTokenUnsub: (() => void) | null = null;
 let wakeListenersAttached = false;
+
+const SSE_STALL_TIMEOUT_MS = 35_000;
+const SSE_WAKE_STALE_MS = 20_000;
+const RUNNING_TURN_POLL_INTERVAL_MS = 1_500;
+const RUNNING_TURN_POLL_SSE_GRACE_MS = 1_800;
+const RUNNING_TURN_POLL_MAX_DURATION_MS = 180_000;
+
+function stopRunningTurnPoll(sessionId: string): void {
+  const timer = runningTurnPollTimers.get(sessionId);
+  if (timer !== undefined && typeof window !== 'undefined') {
+    window.clearInterval(timer);
+  }
+  runningTurnPollTimers.delete(sessionId);
+}
+
+function stopAllRunningTurnPolls(): void {
+  for (const sid of Array.from(runningTurnPollTimers.keys())) {
+    stopRunningTurnPoll(sid);
+  }
+}
+
+function ensureRunningTurnPoll(sessionId: string, fetchImpl?: typeof fetch): void {
+  if (!sessionId || typeof window === 'undefined' || fetchImpl) return;
+  if (runningTurnPollTimers.has(sessionId)) return;
+  const startedAt = Date.now();
+  const timer = window.setInterval(() => {
+    if (Date.now() - startedAt > RUNNING_TURN_POLL_MAX_DURATION_MS) {
+      stopRunningTurnPoll(sessionId);
+      return;
+    }
+    const detail = snapshot.sessionDetails[sessionId];
+    const summary = snapshot.sessions.find((s) => s.id === sessionId);
+    const curStatus = detail?.status ?? summary?.status ?? null;
+    if (curStatus !== 'running') {
+      stopRunningTurnPoll(sessionId);
+      return;
+    }
+    const lastEvAt = lastSseEventAtBySession.get(sessionId) ?? 0;
+    if (Date.now() - lastEvAt < RUNNING_TURN_POLL_SSE_GRACE_MS) {
+      return;
+    }
+    void fetchManagedSessionDetail(sessionId);
+  }, RUNNING_TURN_POLL_INTERVAL_MS);
+  runningTurnPollTimers.set(sessionId, timer);
+}
 
 function emitChange(): void {
   for (const listener of Array.from(listeners)) {
@@ -883,6 +942,9 @@ export function getManagedAgentSnapshot(): ManagedAgentSnapshot {
 
 export function resetManagedAgentStoreForTest(): void {
   stopManagedSseStream();
+  stopAllRunningTurnPolls();
+  lastSseByteAt = 0;
+  lastSseEventAtBySession.clear();
   snapshot = INITIAL_SNAPSHOT;
   emitChange();
 }
@@ -1164,15 +1226,40 @@ export async function fetchManagedSessionDetail(
           ? (data as ManagedSessionDetail)
           : null;
     if (!detail) return null;
-    setSnapshot((prev) => ({
-      ...prev,
-      sessions: upsertSessionSummary(prev.sessions, detail),
-      sessionDetails: {
-        ...prev.sessionDetails,
-        [detail.id]: detail,
-      },
-      activeSession: prev.activeSession?.id === detail.id ? detail : prev.activeSession,
-    }));
+    const isStillActive =
+      detail.status === 'running' ||
+      detail.status === 'waiting_question' ||
+      detail.status === 'waiting_human';
+    if (!isStillActive) {
+      stopRunningTurnPoll(detail.id);
+    }
+    setSnapshot((prev) => {
+      let nextStreaming = prev.streamingBySession;
+      let nextHeartbeats = prev.heartbeatsBySession;
+      if (!isStillActive) {
+        if (detail.id in nextStreaming) {
+          const copy = { ...nextStreaming };
+          delete copy[detail.id];
+          nextStreaming = copy;
+        }
+        if (detail.id in nextHeartbeats) {
+          const copy = { ...nextHeartbeats };
+          delete copy[detail.id];
+          nextHeartbeats = copy;
+        }
+      }
+      return {
+        ...prev,
+        sessions: upsertSessionSummary(prev.sessions, detail),
+        sessionDetails: {
+          ...prev.sessionDetails,
+          [detail.id]: detail,
+        },
+        streamingBySession: nextStreaming,
+        heartbeatsBySession: nextHeartbeats,
+        activeSession: prev.activeSession?.id === detail.id ? detail : prev.activeSession,
+      };
+    });
     return detail;
   } catch {
     return null;
@@ -1247,8 +1334,20 @@ export async function refreshManagedStatus(fetchImpl?: typeof fetch): Promise<vo
     }));
 
     const targetDetailId = runningOrWaiting?.id ?? restoredStageId ?? active?.id;
-    if (targetDetailId && !snapshot.sessionDetails[targetDetailId]) {
-      void fetchManagedSessionDetail(targetDetailId, fetchImpl);
+    if (targetDetailId) {
+      const cachedDetail = snapshot.sessionDetails[targetDetailId];
+      const serverSummary = mergedSessions.find((s) => s.id === targetDetailId) ?? null;
+      const isStale =
+        !cachedDetail ||
+        (serverSummary !== null &&
+          (serverSummary.updatedAt > cachedDetail.updatedAt ||
+            serverSummary.status !== cachedDetail.status));
+      if (isStale) {
+        void fetchManagedSessionDetail(targetDetailId, fetchImpl);
+      }
+      if (serverSummary?.status === 'running') {
+        ensureRunningTurnPoll(targetDetailId, fetchImpl);
+      }
     }
   } catch {
     setSnapshot((prev) => ({ ...prev, loaded: true }));
@@ -1782,6 +1881,17 @@ export async function sendManagedPrompt(
       };
     });
 
+    if (
+      activeLeases > 0 &&
+      !fetchImpl &&
+      typeof window !== 'undefined' &&
+      (!sseAbortController || (lastSseByteAt > 0 && Date.now() - lastSseByteAt > SSE_WAKE_STALE_MS))
+    ) {
+      stopManagedSseStream();
+      sseReconnectAttempt = 0;
+      startManagedSseStream();
+    }
+
     const res = await hubFetch(
       `/api/managed/sessions/${encodeURIComponent(targetId)}/prompt`,
       {
@@ -1833,11 +1943,18 @@ export async function sendManagedPrompt(
           [detail.id]: detail,
         },
       }));
+      if (detail.status === 'running') {
+        ensureRunningTurnPoll(detail.id, fetchImpl);
+      }
       return detail;
     }
 
     setSnapshot((prev) => ({ ...prev, sending: false }));
-    return fetchManagedSessionDetail(targetId, fetchImpl);
+    const fetched = await fetchManagedSessionDetail(targetId, fetchImpl);
+    if (!fetched || fetched.status === 'running') {
+      ensureRunningTurnPoll(targetId, fetchImpl);
+    }
+    return fetched;
   } catch (err) {
     const errText = err instanceof Error ? err.message : String(err);
     setSnapshot((prev) => ({
@@ -2053,6 +2170,21 @@ function startManagedSseStream(): void {
 
   const controller = new AbortController();
   sseAbortController = controller;
+  lastSseByteAt = Date.now();
+
+  if (sseWatchdogTimer !== null) {
+    window.clearInterval(sseWatchdogTimer);
+  }
+  sseWatchdogTimer = window.setInterval(() => {
+    if (sseAbortController !== controller || controller.signal.aborted) return;
+    if (Date.now() - lastSseByteAt > SSE_STALL_TIMEOUT_MS) {
+      stopManagedSseStream();
+      if (activeLeases > 0) {
+        sseReconnectAttempt = 0;
+        startManagedSseStream();
+      }
+    }
+  }, 5_000);
 
   const run = async () => {
     const query = snapshot.lastSeq > 0 ? `?afterSeq=${snapshot.lastSeq}` : '';
@@ -2080,6 +2212,7 @@ function startManagedSseStream(): void {
       }
 
       sseReconnectAttempt = 0;
+      lastSseByteAt = Date.now();
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
@@ -2087,10 +2220,15 @@ function startManagedSseStream(): void {
       while (!controller.signal.aborted) {
         const { value, done } = await reader.read();
         if (done) break;
+        lastSseByteAt = Date.now();
         buffer += decoder.decode(value, { stream: true });
         const batch = parseManagedSseChunk(buffer);
         buffer = batch.remainder;
         if (batch.events.length > 0) {
+          const evNow = Date.now();
+          for (const ev of batch.events) {
+            lastSseEventAtBySession.set(ev.sessionId, evNow);
+          }
           setSnapshot((prev) => {
             let cur = prev;
             for (const ev of batch.events) {
@@ -2101,7 +2239,10 @@ function startManagedSseStream(): void {
           // If a turn completed and we haven't hydrated full server detail for that session yet, refresh it quietly
           for (const ev of batch.events) {
             if (ev.type === 'turn.completed' || ev.type === 'turn.failed') {
+              stopRunningTurnPoll(ev.sessionId);
               void fetchManagedSessionDetail(ev.sessionId);
+            } else if (ev.type === 'turn.started') {
+              ensureRunningTurnPoll(ev.sessionId);
             }
           }
         }
@@ -2111,6 +2252,10 @@ function startManagedSseStream(): void {
     } finally {
       if (sseAbortController === controller) {
         sseAbortController = null;
+        if (sseWatchdogTimer !== null) {
+          window.clearInterval(sseWatchdogTimer);
+          sseWatchdogTimer = null;
+        }
         if (!controller.signal.aborted && activeLeases > 0) {
           scheduleSseReconnect();
         }
@@ -2126,6 +2271,10 @@ function stopManagedSseStream(): void {
     window.clearTimeout(sseReconnectTimer);
     sseReconnectTimer = null;
   }
+  if (sseWatchdogTimer !== null && typeof window !== 'undefined') {
+    window.clearInterval(sseWatchdogTimer);
+    sseWatchdogTimer = null;
+  }
   if (sseAbortController) {
     sseAbortController.abort();
     sseAbortController = null;
@@ -2136,7 +2285,8 @@ function handleClientWake(): void {
   if (activeLeases <= 0) return;
   if (typeof document !== 'undefined' && document.hidden) return;
   void refreshManagedStatus();
-  if (!sseAbortController) {
+  if (!sseAbortController || (lastSseByteAt > 0 && Date.now() - lastSseByteAt > SSE_WAKE_STALE_MS)) {
+    stopManagedSseStream();
     sseReconnectAttempt = 0;
     startManagedSseStream();
   }
@@ -2168,6 +2318,7 @@ function acquireLease(): () => void {
     activeLeases = Math.max(0, activeLeases - 1);
     if (activeLeases === 0) {
       stopManagedSseStream();
+      stopAllRunningTurnPolls();
       viewerTokenUnsub?.();
       viewerTokenUnsub = null;
       if (wakeListenersAttached && typeof window !== 'undefined') {

@@ -670,7 +670,8 @@ export function createManagedAgentRouteController(
         'X-Accel-Buffering': 'no',
       });
       res.flushHeaders?.();
-      res.write(': connected\n\n');
+      // 2 KB comment prelude forces WebKit / WKWebView / HTTP proxies out of initial response buffering
+      res.write(`: connected ${' '.repeat(2048)}\n\n`);
 
       let closed = false;
       let replaying = afterSeq !== null;

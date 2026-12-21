@@ -2077,3 +2077,133 @@ test('Shell convergence: ambient top Dynamic Island hides during idle & built-in
   assert.match(streamingReplyHtml, /Earth is an oblate spheroid\./);
   assert.doesNotMatch(streamingReplyHtml, /hi0-spirit-shell--panel/);
 });
+
+test('SpiritOrbDock guards against accidental voice click-through and background-tab ephemeral reply leaks', async () => {
+  const {
+    ORB_COLLAPSE_VOICE_GUARD_MS,
+    shouldObserveRemoteTurnInWindow,
+    shouldOrbClickToggleVoice,
+  } = await import('../src/managed-agent/SpiritOrbDock.js');
+  const {
+    applyManagedEventToSnapshot,
+    fetchManagedSessionDetail,
+    getManagedAgentSnapshot,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent.js');
+
+  assert.ok(ORB_COLLAPSE_VOICE_GUARD_MS >= 300);
+
+  // 1. Stray mouse click (`detail > 0`) without a matching orb `pointerdown` (e.g. `capsule -> orb` collapse click-through) NEVER activates voice
+  assert.equal(
+    shouldOrbClickToggleVoice({
+      detail: 1,
+      handledByPointer: false,
+      nowMs: 5_000,
+      guardUntilMs: 0,
+      documentHidden: false,
+      liveVoiceActive: false,
+    }),
+    false,
+  );
+  // 2. Click already handled by `pointerup` NEVER double-toggles
+  assert.equal(
+    shouldOrbClickToggleVoice({
+      detail: 0,
+      handledByPointer: true,
+      nowMs: 5_000,
+      guardUntilMs: 0,
+      documentHidden: false,
+      liveVoiceActive: false,
+    }),
+    false,
+  );
+  // 3. Keyboard activation inside post-collapse cooldown NEVER activates voice
+  assert.equal(
+    shouldOrbClickToggleVoice({
+      detail: 0,
+      handledByPointer: false,
+      nowMs: 1_200,
+      guardUntilMs: 1_500,
+      documentHidden: false,
+      liveVoiceActive: false,
+    }),
+    false,
+  );
+  // 4. Hidden background tab NEVER starts Live Voice
+  assert.equal(
+    shouldOrbClickToggleVoice({
+      detail: 0,
+      handledByPointer: false,
+      nowMs: 5_000,
+      guardUntilMs: 0,
+      documentHidden: true,
+      liveVoiceActive: false,
+    }),
+    false,
+  );
+  // 5. Intentional keyboard activation (`detail === 0`) on focused visible orb button outside cooldown succeeds
+  assert.equal(
+    shouldOrbClickToggleVoice({
+      detail: 0,
+      handledByPointer: false,
+      nowMs: 5_000,
+      guardUntilMs: 1_500,
+      documentHidden: false,
+      liveVoiceActive: false,
+    }),
+    true,
+  );
+
+  // 6. Remote turns are ONLY observed for ephemeral replies in visible + focused windows (never idle side-pane tabs)
+  assert.equal(shouldObserveRemoteTurnInWindow({ visibilityState: 'hidden', hasFocus: false }), false);
+  assert.equal(shouldObserveRemoteTurnInWindow({ visibilityState: 'visible', hasFocus: false }), false);
+  assert.equal(shouldObserveRemoteTurnInWindow({ visibilityState: 'visible', hasFocus: true }), true);
+
+  // 7. `turn.completed` synthesizes sessionDetail immediately even if detail was not pre-hydrated,
+  //    and `fetchManagedSessionDetail` clears stale streaming state when a completed turn syncs via polling fallback.
+  resetManagedAgentStoreForTest();
+  let snap = getManagedAgentSnapshot();
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 10,
+    sessionId: 'sess_unhydrated',
+    timestamp: 2000,
+    type: 'turn.completed',
+    message: {
+      id: 'asst_fresh_10',
+      sessionId: 'sess_unhydrated',
+      role: 'assistant',
+      text: '我在的！',
+      createdAt: 2000,
+    },
+  });
+  assert.equal(snap.sessionDetails.sess_unhydrated?.messages.length, 1);
+  assert.equal(snap.sessionDetails.sess_unhydrated?.messages[0]?.text, '我在的！');
+
+  // Verify polling fallback (`fetchManagedSessionDetail`) clears `streamingBySession` once server returns `status: 'idle'`
+  resetManagedAgentStoreForTest();
+  const mockDetailFetch: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({
+        ok: true,
+        session: {
+          id: 'sess_poll_1',
+          agentId: 'default-operator',
+          title: '你好',
+          status: 'idle',
+          provider: 'gemini',
+          model: 'gemini-4-neon',
+          createdAt: 1000,
+          updatedAt: 2500,
+          messages: [
+            { id: 'u1', sessionId: 'sess_poll_1', role: 'user', text: '你好', createdAt: 1000 },
+            { id: 'a1', sessionId: 'sess_poll_1', role: 'assistant', text: '我在的！', createdAt: 2500 },
+          ],
+        },
+      }),
+      { status: 200 },
+    );
+  const fetched = await fetchManagedSessionDetail('sess_poll_1', mockDetailFetch);
+  assert.equal(fetched?.status, 'idle');
+  assert.equal(getManagedAgentSnapshot().sessionDetails.sess_poll_1?.messages.length, 2);
+  assert.equal(getManagedAgentSnapshot().streamingBySession.sess_poll_1, undefined);
+});
