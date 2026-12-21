@@ -2169,13 +2169,6 @@ export function SpiritOrbDock({
                 onPointerEnter={scheduleHoverOpen}
                 onPointerLeave={scheduleHoverClose}
               >
-                {effectiveLiveVoiceActive ? (
-                  <span
-                    className="hi0-spirit-orb-voice-halo"
-                    data-status={effectiveLiveVoiceStatus}
-                    aria-hidden="true"
-                  />
-                ) : null}
                 <button
                   type="button"
                   className="hi0-spirit-orb-btn"

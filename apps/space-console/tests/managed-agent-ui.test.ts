@@ -2217,10 +2217,10 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
   );
   const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock.js');
 
-  // 1. Acoustic envelope invariants: rising start chime, falling stop chime, short non-AEC-clipping duration & moderate gain
-  assert.equal(LIVE_VOICE_CHIME_PRESETS.start.length, 2);
+  // 1. Acoustic envelope invariants: warm felt-glass rising start swell, falling stop cadence, short non-AEC-clipping duration & gentle gain
+  assert.equal(LIVE_VOICE_CHIME_PRESETS.start.length, 3);
   assert.ok(
-    LIVE_VOICE_CHIME_PRESETS.start[1]!.frequencyHz > LIVE_VOICE_CHIME_PRESETS.start[0]!.frequencyHz,
+    LIVE_VOICE_CHIME_PRESETS.start[2]!.frequencyHz > LIVE_VOICE_CHIME_PRESETS.start[0]!.frequencyHz,
     'start chime must ascend in pitch',
   );
   assert.ok(
@@ -2229,12 +2229,12 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
   );
   for (const kind of ['start', 'stop'] as const) {
     for (const step of LIVE_VOICE_CHIME_PRESETS[kind]) {
-      assert.ok(step.peakGain > 0 && step.peakGain <= 0.16, 'moderate gain prevents CoreAudio AEC suppression');
-      assert.ok(step.delaySec + step.durationSec <= 0.25, 'short chime finishes before opening speech');
+      assert.ok(step.peakGain > 0 && step.peakGain <= 0.12, 'gentle gain prevents CoreAudio AEC suppression');
+      assert.ok(step.delaySec + step.durationSec <= 0.27, 'short chime finishes cleanly before opening speech');
     }
   }
 
-  // 2. Mock AudioContext scheduling test (fundamental + harmonic overtone per step, graceful null/closed fallback)
+  // 2. Mock AudioContext scheduling test (twin detuned sines + soft shimmer per step, graceful null/closed fallback)
   assert.equal(playLiveVoiceChime('start', { audioCtx: null }), false);
 
   const startedFreqs: number[] = [];
@@ -2255,6 +2255,7 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
       return {
         type: 'sine' as OscillatorType,
         frequency: freq,
+        detune: createParam(),
         connect() {},
         start() {
           startedFreqs.push(freq.value);
@@ -2278,10 +2279,10 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
     },
   };
   assert.equal(playLiveVoiceChime('start', { audioCtx: mockCtx }), true);
-  assert.equal(startedFreqs.length, 4, '2 steps x (fundamental + harmonic overtone)');
-  assert.ok(startedFreqs[0]! < startedFreqs[2]!, 'ascending harmonic sequence');
+  assert.equal(startedFreqs.length, 9, '3 warm chord steps x (2 detuned sines + 1 soft shimmer)');
+  assert.ok(startedFreqs[0]! < startedFreqs[6]!, 'ascending felt-glass harmonic swell');
 
-  // 3. Full-viewport LiveVoiceAmbientOverlay renders zero DOM when inactive, and full wake wave + edge aura when active
+  // 3. Full-viewport WebGL LiveVoiceAmbientOverlay renders zero DOM when inactive, and mounts WebGL canvas when active
   const inactiveHtml = renderToStaticMarkup(
     React.createElement(LiveVoiceAmbientOverlay, {
       active: false,
@@ -2313,14 +2314,11 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
   assert.match(activeHtml, /hi0-voice-ambient/);
   assert.match(activeHtml, /aria-hidden="true"/);
   assert.match(activeHtml, /data-status="listening"/);
-  assert.match(activeHtml, /hi0-voice-ambient__edge-frame/);
-  assert.match(activeHtml, /hi0-voice-ambient__edge-wash/);
-  assert.match(activeHtml, /hi0-voice-ambient__bloom/);
-  assert.match(activeHtml, /hi0-voice-ambient__ring--primary/);
-  assert.match(activeHtml, /hi0-voice-ambient__ring--secondary/);
+  assert.match(activeHtml, /hi0-voice-ambient__canvas/);
   assert.match(activeHtml, /--hi0-voice-origin-x:720px/);
+  assert.doesNotMatch(activeHtml, /hi0-voice-ambient__ring/, 'no crude wireframe CSS rings');
 
-  // 4. SpiritOrbDock wires both full-viewport ambient overlay and local voice halo when Live Voice is active
+  // 4. SpiritOrbDock wires full-viewport WebGL ambient overlay cleanly with zero crude CSS circle halo on the orb
   const liveDockHtml = renderToStaticMarkup(
     React.createElement(SpiritOrbDock, {
       visible: true,
@@ -2341,6 +2339,7 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
     }),
   );
   assert.match(liveDockHtml, /hi0-voice-ambient/);
+  assert.match(liveDockHtml, /hi0-voice-ambient__canvas/);
   assert.match(liveDockHtml, /data-status="speaking"/);
-  assert.match(liveDockHtml, /hi0-spirit-orb-voice-halo/);
+  assert.doesNotMatch(liveDockHtml, /hi0-spirit-orb-voice-halo/);
 });

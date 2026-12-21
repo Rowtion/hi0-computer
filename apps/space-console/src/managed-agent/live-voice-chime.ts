@@ -1,19 +1,20 @@
 /**
- * Tactile Web Audio chime synthesizer for Live Duplex Voice activation & deactivation.
+ * Tactile felt-glass harmonic chime synthesizer for Live Duplex Voice activation & deactivation.
  *
- * Uses a dedicated lightweight UI AudioContext (isolated from the duplex mic/playback
- * AudioContext and speaker RMS analyser) and fires synchronously inside the user's
- * click/keyboard gesture (~160-210ms warm harmonic envelope at moderate gain) so:
- * 1. Feedback is instantaneous at t = 0ms (before WebSocket / Gemini handshake finishes).
- * 2. The short non-speech chime finishes cleanly without tripping macOS CoreAudio AEC
- *    or clipping the user's opening spoken syllables.
- * 3. Zero external audio assets or network fetches are required.
+ * Acoustic design:
+ * - Warm mid-register harmonic voicing (D4 / A4 / E5) instead of harsh high-pitched notification beeps.
+ * - Subtle 16ms organic pitch micro-glide + twin gently detuned voices (±3 cents) + dynamic
+ *   low-pass warmth sweep (2100 Hz -> 850 Hz) so it sounds like a soft felt mallet on frosted glass.
+ * - Runs on its own isolated UI AudioContext (never touching the duplex mic/playback AudioContext
+ *   or speaker RMS analyser) and finishes cleanly in <= 260ms at gentle gain (<= 0.11) so macOS
+ *   CoreAudio VoiceProcessingIO AEC never clips the user's opening syllables.
  */
 
 export type LiveVoiceChimeKind = 'start' | 'stop';
 
 export interface ChimeToneStep {
   readonly frequencyHz: number;
+  readonly glideFromRatio: number;
   readonly overtoneHz: number;
   readonly delaySec: number;
   readonly attackSec: number;
@@ -22,42 +23,55 @@ export interface ChimeToneStep {
 }
 
 export const LIVE_VOICE_CHIME_PRESETS: Readonly<Record<LiveVoiceChimeKind, readonly ChimeToneStep[]>> = {
-  // Crisp warm ascending perfect fifth (F5 -> C6): unmistakable "awake & listening" cue (~210ms)
+  // Warm blooming open-fifth / sus2 glass swell (D4 + A4 -> E5): refined, tactile, never shrill (~250ms)
   start: [
     {
-      frequencyHz: 698.46,
-      overtoneHz: 1396.91,
+      frequencyHz: 293.66, // D4 warm body
+      glideFromRatio: 0.978,
+      overtoneHz: 587.33, // D5 soft octave
       delaySec: 0,
-      attackSec: 0.011,
-      durationSec: 0.145,
-      peakGain: 0.135,
-    },
-    {
-      frequencyHz: 1046.5,
-      overtoneHz: 2093.0,
-      delaySec: 0.052,
-      attackSec: 0.012,
-      durationSec: 0.165,
-      peakGain: 0.145,
-    },
-  ],
-  // Soft descending fourth (C6 -> G5): calm "voice off" confirmation (~155ms)
-  stop: [
-    {
-      frequencyHz: 1046.5,
-      overtoneHz: 2093.0,
-      delaySec: 0,
-      attackSec: 0.01,
-      durationSec: 0.095,
+      attackSec: 0.018,
+      durationSec: 0.195,
       peakGain: 0.088,
     },
     {
-      frequencyHz: 783.99,
-      overtoneHz: 1567.98,
-      delaySec: 0.044,
-      attackSec: 0.012,
-      durationSec: 0.125,
-      peakGain: 0.082,
+      frequencyHz: 440.0, // A4 fifth bloom
+      glideFromRatio: 0.985,
+      overtoneHz: 880.0, // A5 gentle shimmer
+      delaySec: 0.028,
+      attackSec: 0.016,
+      durationSec: 0.205,
+      peakGain: 0.095,
+    },
+    {
+      frequencyHz: 659.25, // E5 airy glass fifth-above-fifth sparkle
+      glideFromRatio: 0.988,
+      overtoneHz: 1318.5, // E6 delicate air
+      delaySec: 0.064,
+      attackSec: 0.015,
+      durationSec: 0.185,
+      peakGain: 0.072,
+    },
+  ],
+  // Velvet settling cadence (E5 -> A4) with soft muted decay (~175ms)
+  stop: [
+    {
+      frequencyHz: 659.25,
+      glideFromRatio: 1.006,
+      overtoneHz: 1318.5,
+      delaySec: 0,
+      attackSec: 0.014,
+      durationSec: 0.11,
+      peakGain: 0.056,
+    },
+    {
+      frequencyHz: 440.0,
+      glideFromRatio: 1.012,
+      overtoneHz: 880.0,
+      delaySec: 0.042,
+      attackSec: 0.016,
+      durationSec: 0.135,
+      peakGain: 0.064,
     },
   ],
 };
@@ -72,6 +86,7 @@ interface ChimeAudioParamLike {
 interface ChimeOscillatorLike {
   type: OscillatorType;
   frequency: ChimeAudioParamLike;
+  detune?: ChimeAudioParamLike;
   connect(dest: unknown): unknown;
   start(when?: number): void;
   stop(when?: number): void;
@@ -122,7 +137,11 @@ function getOrCreateSharedChimeContext(): AudioContext | null {
   }
 }
 
-function scheduleChimeSteps(ctx: ChimeAudioContextLike, steps: readonly ChimeToneStep[]): void {
+function scheduleChimeSteps(
+  ctx: ChimeAudioContextLike,
+  kind: LiveVoiceChimeKind,
+  steps: readonly ChimeToneStep[],
+): void {
   const baseTime = ctx.currentTime + 0.004;
   const master = ctx.createGain();
   master.gain.setValueAtTime(1.0, baseTime);
@@ -130,9 +149,12 @@ function scheduleChimeSteps(ctx: ChimeAudioContextLike, steps: readonly ChimeTon
   const filter = ctx.createBiquadFilter ? ctx.createBiquadFilter() : null;
   if (filter) {
     filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(3600, baseTime);
+    const startCut = kind === 'start' ? 2350 : 1450;
+    const endCut = kind === 'start' ? 920 : 580;
+    filter.frequency.setValueAtTime(startCut, baseTime);
+    filter.frequency.exponentialRampToValueAtTime(endCut, baseTime + 0.24);
     if (filter.Q) {
-      filter.Q.setValueAtTime(0.7, baseTime);
+      filter.Q.setValueAtTime(0.65, baseTime);
     }
     master.connect(filter);
     filter.connect(ctx.destination);
@@ -147,51 +169,58 @@ function scheduleChimeSteps(ctx: ChimeAudioContextLike, steps: readonly ChimeTon
     const tEnd = t0 + step.durationSec;
     if (tEnd > latestEnd) latestEnd = tEnd;
 
-    // Warm fundamental sine
-    const fundOsc = ctx.createOscillator();
-    const fundGain = ctx.createGain();
-    fundOsc.type = 'sine';
-    fundOsc.frequency.setValueAtTime(step.frequencyHz, t0);
-    fundGain.gain.setValueAtTime(0.0001, t0);
-    fundGain.gain.linearRampToValueAtTime(step.peakGain, tAttack);
-    fundGain.gain.exponentialRampToValueAtTime(0.0001, tEnd);
-    fundOsc.connect(fundGain);
-    fundGain.connect(master);
-    fundOsc.start(t0);
-    fundOsc.stop(tEnd + 0.015);
-    fundOsc.onended = () => {
-      try {
-        fundOsc.disconnect?.();
-        fundGain.disconnect?.();
-      } catch {
-        // Ignore teardown race
+    // Twin subtly detuned warm sine voices (±3 cents) for lush felt-glass resonance
+    for (const detuneCents of [-3, 3]) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(step.frequencyHz * step.glideFromRatio, t0);
+      osc.frequency.exponentialRampToValueAtTime(step.frequencyHz, t0 + 0.022);
+      if (osc.detune) {
+        osc.detune.setValueAtTime(detuneCents, t0);
       }
-    };
+      const voicePeak = step.peakGain * 0.52;
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.linearRampToValueAtTime(voicePeak, tAttack);
+      gain.gain.exponentialRampToValueAtTime(0.0001, tEnd);
+      osc.connect(gain);
+      gain.connect(master);
+      osc.start(t0);
+      osc.stop(tEnd + 0.018);
+      osc.onended = () => {
+        try {
+          osc.disconnect?.();
+          gain.disconnect?.();
+        } catch {
+          // Ignore teardown race
+        }
+      };
+    }
 
-    // Subtle crystalline octave shimmer (18% amplitude, faster decay)
-    const overOsc = ctx.createOscillator();
-    const overGain = ctx.createGain();
-    const overEnd = t0 + step.durationSec * 0.72;
-    overOsc.type = 'sine';
-    overOsc.frequency.setValueAtTime(step.overtoneHz, t0);
-    overGain.gain.setValueAtTime(0.0001, t0);
-    overGain.gain.linearRampToValueAtTime(step.peakGain * 0.18, tAttack);
-    overGain.gain.exponentialRampToValueAtTime(0.0001, overEnd);
-    overOsc.connect(overGain);
-    overGain.connect(master);
-    overOsc.start(t0);
-    overOsc.stop(overEnd + 0.015);
-    overOsc.onended = () => {
+    // Soft glass harmonic shimmer (14% amplitude, faster velvet decay)
+    const shimmerOsc = ctx.createOscillator();
+    const shimmerGain = ctx.createGain();
+    const shimmerEnd = t0 + step.durationSec * 0.64;
+    shimmerOsc.type = 'triangle';
+    shimmerOsc.frequency.setValueAtTime(step.overtoneHz, t0);
+    shimmerGain.gain.setValueAtTime(0.0001, t0);
+    shimmerGain.gain.linearRampToValueAtTime(step.peakGain * 0.11, tAttack);
+    shimmerGain.gain.exponentialRampToValueAtTime(0.0001, shimmerEnd);
+    shimmerOsc.connect(shimmerGain);
+    shimmerGain.connect(master);
+    shimmerOsc.start(t0);
+    shimmerOsc.stop(shimmerEnd + 0.015);
+    shimmerOsc.onended = () => {
       try {
-        overOsc.disconnect?.();
-        overGain.disconnect?.();
+        shimmerOsc.disconnect?.();
+        shimmerGain.disconnect?.();
       } catch {
         // Ignore teardown race
       }
     };
   }
 
-  const cleanupDelayMs = Math.max(80, Math.ceil((latestEnd - baseTime) * 1000) + 60);
+  const cleanupDelayMs = Math.max(90, Math.ceil((latestEnd - baseTime) * 1000) + 70);
   if (typeof window !== 'undefined') {
     window.setTimeout(() => {
       try {
@@ -221,13 +250,13 @@ export function playLiveVoiceChime(
         .resume()
         .then(() => {
           if (ctx.state !== 'closed') {
-            scheduleChimeSteps(ctx, steps);
+            scheduleChimeSteps(ctx, kind, steps);
           }
         })
         .catch(() => undefined);
       return true;
     }
-    scheduleChimeSteps(ctx, steps);
+    scheduleChimeSteps(ctx, kind, steps);
     return true;
   } catch {
     return false;
