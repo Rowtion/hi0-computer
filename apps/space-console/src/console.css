@@ -1,7 +1,14 @@
 /* Hi0 v2 Live Desktop: Wallpaper Backdrop + Rootless wland Canvas + Floating Dock + App Launcher */
 
+@property --hi0-wallpaper-accent {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: #3888f0;
+}
+
 .hi0-desktop-root {
-  --hi0-agent-accent: var(--hi0-accent);
+  --hi0-wallpaper-accent: var(--hi0-accent);
+  --hi0-agent-accent: var(--hi0-wallpaper-accent);
   position: fixed;
   inset: 0;
   width: 100%;
@@ -10,6 +17,7 @@
   overscroll-behavior: none;
   user-select: none;
   background: var(--hi0-canvas);
+  transition: --hi0-wallpaper-accent 280ms ease;
 }
 
 .hi0-hub-offline {

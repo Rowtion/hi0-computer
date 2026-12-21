@@ -5,11 +5,12 @@ import {
   ChevronDown,
   ChevronUp,
   ExternalLink,
-  ImagePlus,
+  FileText,
   Keyboard,
   Mic,
   MicOff,
   Minus,
+  Paperclip,
   Plus,
   Settings,
   Square,
@@ -20,6 +21,7 @@ import {
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
 import { useI18n } from '../i18n';
+import { hubFetch } from '../lib/hub-auth';
 import { AgentAvatar } from './AgentAvatar';
 import {
   useLiveSubtitleStyle,
@@ -513,8 +515,12 @@ export function SpiritOrbDock({
   const [runningMode, setRunningMode] = useState<'ask' | 'steer'>('ask');
   const [dismissedSidecarId, setDismissedSidecarId] = useState<string | null>(null);
   const [pendingImages, setPendingImages] = useState<
-    Array<ManagedPromptImageAttachment & { previewUrl: string; name: string }>
+    Array<ManagedPromptImageAttachment & { previewUrl: string; name: string; workspacePath?: string }>
   >([]);
+  const [pendingFiles, setPendingFiles] = useState<
+    Array<{ id: string; name: string; path: string; uploading?: boolean }>
+  >([]);
+  const [fileDropActive, setFileDropActive] = useState(false);
   const [dragOffset, setDragOffset] = useState<{ x: number; y: number } | null>(null);
 
   const rootRef = useRef<HTMLDivElement>(null);
@@ -1029,47 +1035,153 @@ export function SpiritOrbDock({
     return () => window.removeEventListener('pointerdown', onPointerDown, true);
   }, [setStage, stage]);
 
-  const appendImageFiles = useCallback((files: FileList | File[]) => {
-    const list = Array.from(files).filter((f) => f.type.startsWith('image/')).slice(0, 4);
-    for (const file of list) {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const result = typeof reader.result === 'string' ? reader.result : '';
-        const commaIdx = result.indexOf(',');
-        const base64 = commaIdx >= 0 ? result.slice(commaIdx + 1) : result;
-        if (!base64) return;
-        setPendingImages((prev) => [
-          ...prev.slice(-3),
-          {
-            mimeType: file.type || 'image/png',
-            data: base64,
-            previewUrl: result,
-            name: file.name || 'image.png',
-          },
-        ]);
-      };
-      reader.readAsDataURL(file);
+  const uploadSingleWorkspaceInputFile = useCallback(async (file: File): Promise<string | null> => {
+    try {
+      const buf = await file.arrayBuffer();
+      const res = await hubFetch(
+        `/api/workspace/input?name=${encodeURIComponent(file.name || 'file')}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: buf,
+        },
+      );
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        file?: { path?: string };
+      } | null;
+      return res.ok && data?.ok && typeof data.file?.path === 'string' ? data.file.path : null;
+    } catch {
+      return null;
     }
   }, []);
+
+  const ingestIncomingFiles = useCallback(
+    (files: FileList | File[], opts?: { expandIfRestingOrb?: boolean }) => {
+      const all = Array.from(files).slice(0, 6);
+      if (all.length === 0) return;
+
+      const imageFiles = all.filter((f) => f.type.startsWith('image/')).slice(0, 4);
+      const otherFiles = all.filter((f) => !f.type.startsWith('image/')).slice(0, 6);
+
+      for (const file of imageFiles) {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = typeof reader.result === 'string' ? reader.result : '';
+          const commaIdx = result.indexOf(',');
+          const base64 = commaIdx >= 0 ? result.slice(commaIdx + 1) : result;
+          if (!base64) return;
+          void uploadSingleWorkspaceInputFile(file).then((wsPath) => {
+            setPendingImages((prev) => [
+              ...prev.slice(-3),
+              {
+                mimeType: file.type || 'image/png',
+                data: base64,
+                previewUrl: result,
+                name: file.name || 'image.png',
+                ...(wsPath ? { workspacePath: wsPath } : {}),
+              },
+            ]);
+          });
+        };
+        reader.readAsDataURL(file);
+      }
+
+      for (const file of otherFiles) {
+        const tempId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+        const displayName = file.name || 'file';
+        setPendingFiles((prev) => [
+          ...prev.slice(-5),
+          { id: tempId, name: displayName, path: `/workspace/input/${displayName}`, uploading: true },
+        ]);
+        void uploadSingleWorkspaceInputFile(file).then((wsPath) => {
+          if (!wsPath) {
+            setPendingFiles((prev) => prev.filter((item) => item.id !== tempId));
+            return;
+          }
+          setPendingFiles((prev) =>
+            prev.map((item) =>
+              item.id === tempId ? { ...item, path: wsPath, uploading: false } : item,
+            ),
+          );
+        });
+      }
+
+      if (opts?.expandIfRestingOrb && stage === 'orb' && !effectiveLiveVoiceActive) {
+        setStage('capsule');
+      }
+    },
+    [effectiveLiveVoiceActive, setStage, stage, uploadSingleWorkspaceInputFile],
+  );
+
+  useEffect(() => {
+    if (!visible || typeof window === 'undefined') return;
+    let dragDepth = 0;
+    const hasDraggedFiles = (ev: DragEvent): boolean =>
+      Boolean(ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes('Files'));
+
+    const onDragEnter = (ev: DragEvent) => {
+      if (!hasDraggedFiles(ev)) return;
+      ev.preventDefault();
+      dragDepth += 1;
+      setFileDropActive(true);
+    };
+    const onDragOver = (ev: DragEvent) => {
+      if (!hasDraggedFiles(ev)) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) {
+        ev.dataTransfer.dropEffect = 'copy';
+      }
+      setFileDropActive(true);
+    };
+    const onDragLeave = (ev: DragEvent) => {
+      if (!hasDraggedFiles(ev)) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0 || ev.relatedTarget === null) {
+        dragDepth = 0;
+        setFileDropActive(false);
+      }
+    };
+    const onDrop = (ev: DragEvent) => {
+      if (!hasDraggedFiles(ev)) return;
+      ev.preventDefault();
+      dragDepth = 0;
+      setFileDropActive(false);
+      if (ev.dataTransfer?.files && ev.dataTransfer.files.length > 0) {
+        ingestIncomingFiles(ev.dataTransfer.files, { expandIfRestingOrb: true });
+      }
+    };
+
+    window.addEventListener('dragenter', onDragEnter);
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('dragleave', onDragLeave);
+    window.addEventListener('drop', onDrop);
+    return () => {
+      window.removeEventListener('dragenter', onDragEnter);
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('dragleave', onDragLeave);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, [ingestIncomingFiles, visible]);
 
   const handlePaste = useCallback(
     (ev: React.ClipboardEvent) => {
       const items = ev.clipboardData?.items;
       if (!items) return;
-      const imgFiles: File[] = [];
+      const pastedFiles: File[] = [];
       for (let i = 0; i < items.length; i += 1) {
         const item = items[i];
-        if (item && item.type.startsWith('image/')) {
+        if (item && item.kind === 'file') {
           const f = item.getAsFile();
-          if (f) imgFiles.push(f);
+          if (f) pastedFiles.push(f);
         }
       }
-      if (imgFiles.length > 0) {
+      if (pastedFiles.length > 0) {
         ev.preventDefault();
-        appendImageFiles(imgFiles);
+        ingestIncomingFiles(pastedFiles);
       }
     },
-    [appendImageFiles],
+    [ingestIncomingFiles],
   );
 
   const submitWithMode = useCallback(
@@ -1078,12 +1190,19 @@ export function SpiritOrbDock({
         onOpenAgentSettings();
         return;
       }
+      const readyFiles = pendingFiles.filter((f) => !f.uploading);
+      if (pendingFiles.some((f) => f.uploading)) return;
       const trimmed = draft.trim();
-      if (!trimmed && pendingImages.length === 0) return;
+      if (!trimmed && pendingImages.length === 0 && readyFiles.length === 0) return;
 
       const imgs = pendingImages.map(({ mimeType, data }) => ({ mimeType, data }));
+      const attachedPaths = [
+        ...readyFiles.map((f) => f.path),
+        ...pendingImages.map((img) => img.workspacePath).filter((p): p is string => Boolean(p)),
+      ];
       setDraft('');
       setPendingImages([]);
+      setPendingFiles([]);
 
       const resolvedMode: ManagedInputMode =
         overrideMode ?? (isRunning ? runningMode : 'prompt');
@@ -1095,7 +1214,14 @@ export function SpiritOrbDock({
       );
       pendingSubmittedTurnRef.current = true;
       setDismissedSidecarId(null);
-      void onSendPrompt(trimmed || t('managed.orb.imagePromptFallback'), resolvedMode, {
+      const baseText =
+        trimmed ||
+        (imgs.length > 0 ? t('managed.orb.imagePromptFallback') : t('managed.orb.filePromptFallback'));
+      const finalPromptText =
+        attachedPaths.length > 0
+          ? `${baseText}\n\n[Workspace input files: ${attachedPaths.join(', ')}]`
+          : baseText;
+      void onSendPrompt(finalPromptText, resolvedMode, {
         sessionId: session?.id ?? null,
         ...(imgs.length > 0 ? { images: imgs } : {}),
       });
@@ -1112,6 +1238,7 @@ export function SpiritOrbDock({
       latestAssistantMsg?.id,
       onOpenAgentSettings,
       onSendPrompt,
+      pendingFiles,
       pendingImages,
       runningMode,
       session,
@@ -1376,18 +1503,52 @@ export function SpiritOrbDock({
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/*"
           multiple
           className="hi0-spirit-dock__file-input"
           tabIndex={-1}
           aria-hidden="true"
           onChange={(ev) => {
             if (ev.target.files && ev.target.files.length > 0) {
-              appendImageFiles(ev.target.files);
+              ingestIncomingFiles(ev.target.files);
               ev.target.value = '';
             }
           }}
         />
+
+        {fileDropActive ? (
+          <div
+            className="hi0-spirit-drop-banner"
+            data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
+            role="status"
+          >
+            <Paperclip size={13} aria-hidden="true" />
+            <span>{t('managed.orb.dropHint')}</span>
+          </div>
+        ) : stage === 'orb' && (pendingFiles.length > 0 || pendingImages.length > 0) ? (
+          <div
+            className="hi0-spirit-drop-banner hi0-spirit-drop-banner--staged"
+            data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
+            role="status"
+          >
+            <FileText size={12.5} aria-hidden="true" />
+            <span>
+              {t('managed.orb.stagedInWorkspace', {
+                count: pendingFiles.length + pendingImages.length,
+              })}
+            </span>
+            <button
+              type="button"
+              className="hi0-spirit-drop-banner__clear"
+              aria-label={t('common.close')}
+              onClick={() => {
+                setPendingFiles([]);
+                setPendingImages([]);
+              }}
+            >
+              <X size={11} aria-hidden="true" />
+            </button>
+          </div>
+        ) : null}
 
         {/* Blocking human-in-the-loop question card above resting Orb when `ask_user_question` fires */}
         {stage === 'orb' && pendingQuestion ? (
@@ -1568,7 +1729,7 @@ export function SpiritOrbDock({
                   <AgentAvatar orbStyle={resolvedOrbStyle} />
                 </button>
 
-                {pendingImages.length > 0 ? (
+                {pendingImages.length > 0 || pendingFiles.length > 0 ? (
                   <div className="hi0-spirit-capsule__imgs">
                     {pendingImages.map((img, idx) => (
                       <span key={`${img.name}-${idx}`} className="hi0-spirit-capsule__img-chip">
@@ -1577,6 +1738,26 @@ export function SpiritOrbDock({
                           type="button"
                           onClick={() =>
                             setPendingImages((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          aria-label={t('common.close')}
+                        >
+                          <X size={10} />
+                        </button>
+                      </span>
+                    ))}
+                    {pendingFiles.map((file) => (
+                      <span
+                        key={file.id}
+                        className="hi0-spirit-file-chip"
+                        data-uploading={file.uploading ? 'true' : undefined}
+                        title={file.path}
+                      >
+                        <FileText size={11.5} aria-hidden="true" />
+                        <span className="hi0-spirit-file-chip__name">{file.name}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPendingFiles((prev) => prev.filter((item) => item.id !== file.id))
                           }
                           aria-label={t('common.close')}
                         >
@@ -1660,10 +1841,10 @@ export function SpiritOrbDock({
                       type="button"
                       className="hi0-spirit-capsule__icon-btn"
                       onClick={() => fileInputRef.current?.click()}
-                      aria-label={t('managed.orb.attachImage')}
-                      title={t('managed.orb.attachImage')}
+                      aria-label={t('managed.orb.attachFile')}
+                      title={t('managed.orb.attachFile')}
                     >
-                      <ImagePlus size={15} aria-hidden="true" />
+                      <Paperclip size={14.5} aria-hidden="true" />
                     </button>
                   ) : null}
 
@@ -1679,7 +1860,9 @@ export function SpiritOrbDock({
                     </button>
                   ) : null}
 
-                  {draft.trim().length > 0 || pendingImages.length > 0 ? (
+                  {draft.trim().length > 0 ||
+                  pendingImages.length > 0 ||
+                  pendingFiles.some((f) => !f.uploading) ? (
                     <button
                       type="submit"
                       className="hi0-spirit-capsule__send-btn"
@@ -1914,7 +2097,7 @@ export function SpiritOrbDock({
                     </div>
                   ) : null}
 
-                  {pendingImages.length > 0 ? (
+                  {pendingImages.length > 0 || pendingFiles.length > 0 ? (
                     <div className="hi0-spirit-panel__imgs">
                       {pendingImages.map((img, idx) => (
                         <span key={`${img.name}-${idx}`} className="hi0-spirit-capsule__img-chip">
@@ -1923,6 +2106,26 @@ export function SpiritOrbDock({
                             type="button"
                             onClick={() =>
                               setPendingImages((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            aria-label={t('common.close')}
+                          >
+                            <X size={10} />
+                          </button>
+                        </span>
+                      ))}
+                      {pendingFiles.map((file) => (
+                        <span
+                          key={file.id}
+                          className="hi0-spirit-file-chip"
+                          data-uploading={file.uploading ? 'true' : undefined}
+                          title={file.path}
+                        >
+                          <FileText size={11.5} aria-hidden="true" />
+                          <span className="hi0-spirit-file-chip__name">{file.name}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPendingFiles((prev) => prev.filter((item) => item.id !== file.id))
                             }
                             aria-label={t('common.close')}
                           >
@@ -2003,10 +2206,10 @@ export function SpiritOrbDock({
                         type="button"
                         className="hi0-spirit-panel__attach-btn"
                         onClick={() => fileInputRef.current?.click()}
-                        aria-label={t('managed.orb.attachImage')}
-                        title={t('managed.orb.attachImage')}
+                        aria-label={t('managed.orb.attachFile')}
+                        title={t('managed.orb.attachFile')}
                       >
-                        <ImagePlus size={15} aria-hidden="true" />
+                        <Paperclip size={14.5} aria-hidden="true" />
                       </button>
                       {isRunning ? (
                         <button
@@ -2023,7 +2226,13 @@ export function SpiritOrbDock({
                         type="submit"
                         className="hi0-spirit-panel__send-btn"
                         data-send-mode={isRunning ? runningMode : 'prompt'}
-                        disabled={!draft.trim() && pendingImages.length === 0 && configured}
+                        disabled={
+                          (!draft.trim() &&
+                            pendingImages.length === 0 &&
+                            !pendingFiles.some((f) => !f.uploading) &&
+                            configured) ||
+                          pendingFiles.some((f) => f.uploading)
+                        }
                         aria-label={
                           isRunning
                             ? runningMode === 'ask'

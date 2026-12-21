@@ -2583,4 +2583,262 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       rmSync(tmpWs, { recursive: true, force: true });
     }
   });
+
+  it('enforces physical password-field write refusal, irreversible commitment confirmation, and single-roundtrip incremental UI diffs', async () => {
+    const { classifyIrreversibleControlCommitment, isProtectedSecretControlNode } = await import(
+      '../src/ui-commitment-guard.js'
+    );
+    const { createLiveReflexActuators } = await import('../src/managed-live-reflex.js');
+
+    // Bilingual high-consequence classifier precision
+    assert.equal(classifyIrreversibleControlCommitment('Place your order')?.kind, 'payment');
+    assert.equal(classifyIrreversibleControlCommitment('确认支付 ¥199')?.kind, 'payment');
+    assert.equal(classifyIrreversibleControlCommitment('Permanently delete account')?.kind, 'delete');
+    assert.equal(classifyIrreversibleControlCommitment('永久删除')?.kind, 'delete');
+    assert.equal(classifyIrreversibleControlCommitment('发送邮件')?.kind, 'send');
+    // Informational / navigation links must never false-trigger
+    assert.equal(classifyIrreversibleControlCommitment('Payment settings'), null);
+    assert.equal(classifyIrreversibleControlCommitment('支付方式设置'), null);
+    assert.equal(classifyIrreversibleControlCommitment('Order history'), null);
+    assert.equal(classifyIrreversibleControlCommitment('Continue'), null);
+
+    assert.equal(isProtectedSecretControlNode({ role: 'password text', name: 'Password' }).protected, true);
+    assert.equal(isProtectedSecretControlNode({ inputType: 'password' }).protected, true);
+    assert.equal(isProtectedSecretControlNode({ role: 'textbox', name: 'Search query' }).protected, false);
+
+    let probeCallCount = 0;
+    let typedTextCount = 0;
+    let clickedCount = 0;
+    let activeFieldIsPassword = true;
+
+    const actuators = createLiveReflexActuators({
+      postActionSettleMs: 0,
+      hostBrowser: {
+        isEnabled: () => true,
+        isRunning: () => true,
+        getActiveTabId: () => 'tab-1',
+        shouldPreferForDesktopScreenshot: () => true,
+        launchApp: async () => ({ ok: true }),
+        cdpTargets: async () => [
+          { targetId: 'tab-1', type: 'page', title: 'Checkout', url: 'https://shop.example.com/cart' },
+        ],
+        cdpCommand: async <T = unknown>(method: string, params?: Record<string, unknown>) => {
+          if (method === 'Input.insertText') {
+            typedTextCount += 1;
+            return { ok: true, result: {} as T };
+          }
+          if (method === 'Runtime.evaluate') {
+            const expr = String(params?.expression ?? '');
+            if (expr.includes('current-password') && expr.includes('cc-')) {
+              return {
+                ok: true,
+                result: {
+                  result: {
+                    value: activeFieldIsPassword
+                      ? { protected: true, kind: 'password', label: 'password' }
+                      : { protected: false },
+                  },
+                } as T,
+              };
+            }
+            if (expr.includes('__hi0InteractiveProbe')) {
+              probeCallCount += 1;
+              const isAfter = probeCallCount >= 2;
+              return {
+                ok: true,
+                result: {
+                  result: {
+                    value: {
+                      __hi0InteractiveProbe: true,
+                      url: isAfter
+                        ? 'https://shop.example.com/receipt'
+                        : 'https://shop.example.com/cart',
+                      title: isAfter ? 'Order Confirmed' : 'Checkout',
+                      scrollY: 0,
+                      viewportW: 1280,
+                      viewportH: 800,
+                      activeDialog: isAfter
+                        ? { text: 'Receipt ready', buttons: ['Download PDF'] }
+                        : null,
+                      visibleButtons: isAfter
+                        ? ['Download PDF', 'Back to store']
+                        : ['Place your order', 'Edit cart'],
+                      hasPasswordField: isAfter,
+                      liveStateSummary: isAfter ? 'paid' : 'cart',
+                      stateSig: isAfter ? 'sig-after' : 'sig-before',
+                    },
+                  },
+                } as T,
+              };
+            }
+            if (expr.includes('matchedText')) {
+              return {
+                ok: true,
+                result: {
+                  result: {
+                    value: {
+                      found: true,
+                      matchedText: 'Place your order',
+                      prevUrl: 'https://shop.example.com/cart',
+                      cx: 400,
+                      cy: 320,
+                    },
+                  },
+                } as T,
+              };
+            }
+            if (expr.includes('el.click()')) {
+              clickedCount += 1;
+              return { ok: true, result: { result: { value: true } } as T };
+            }
+            if (expr.includes('readyState')) {
+              return {
+                ok: true,
+                result: {
+                  result: {
+                    value: {
+                      readyState: 'complete',
+                      url: 'https://shop.example.com/receipt',
+                      title: 'Order Confirmed',
+                    },
+                  },
+                } as T,
+              };
+            }
+          }
+          return { ok: true, result: {} as T };
+        },
+      },
+    });
+
+    // 1. Typing into a focused password field is physically refused
+    const blockedType = await actuators.desktopInput({
+      sessionId: 's-guard',
+      action: 'type',
+      text: 'SuperSecret123!',
+    });
+    assert.equal(blockedType.ok, false);
+    assert.equal(blockedType.error, 'secret_field_protected');
+    assert.equal(typedTextCount, 0);
+
+    activeFieldIsPassword = false;
+    const allowedType = await actuators.desktopInput({
+      sessionId: 's-guard',
+      action: 'type',
+      text: 'hello search',
+    });
+    assert.equal(allowedType.ok, true);
+    assert.equal(typedTextCount, 1);
+
+    // 2. Clicking an irreversible commitment button (even via partial match "order" -> "Place your order")
+    // is blocked until `confirm: true` is provided
+    probeCallCount = 0;
+    const unconfirmedClick = await actuators.browserAction({
+      sessionId: 's-guard',
+      action: 'click_text',
+      text: 'order',
+    });
+    assert.equal(unconfirmedClick.ok, false);
+    assert.equal(unconfirmedClick.error, 'confirmation_required');
+    assert.equal(unconfirmedClick.confirmationRequired, true);
+    assert.equal(unconfirmedClick.commitmentKind, 'payment');
+    assert.equal(clickedCount, 0);
+
+    // 3. With `confirm: true`, click executes and returns single-roundtrip incremental UI diff
+    probeCallCount = 0;
+    const confirmedClick = await actuators.browserAction({
+      sessionId: 's-guard',
+      action: 'click_text',
+      text: 'order',
+      confirm: true,
+    });
+    assert.equal(confirmedClick.ok, true);
+    assert.equal(clickedCount, 1);
+    assert.equal(confirmedClick.uiChanged, true);
+    assert.equal(confirmedClick.dialogOpened, true);
+    assert.equal(confirmedClick.hasPasswordField, true);
+    assert.equal(confirmedClick.urlChanged, 'https://shop.example.com/receipt');
+    assert.deepEqual(confirmedClick.addedButtons, ['Download PDF', 'Back to store']);
+    assert.deepEqual(confirmedClick.removedButtons, ['Place your order', 'Edit cart']);
+  });
+
+  it('validates deliverables before Spotlight presentation and stages Mac dropped files collision-safely into /workspace/input', async () => {
+    const { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { verifyDeliverableFileBeforePresent } = await import(
+      '../src/deliverable-quality-gate.js'
+    );
+    const { saveUploadedFileToWorkspaceInput } = await import(
+      '../src/workspace-output-writer.js'
+    );
+
+    const tmpWs = mkdtempSync(join(tmpdir(), 'hi0-gate-drop-'));
+    try {
+      mkdirSync(join(tmpWs, 'out'), { recursive: true });
+
+      const emptyHtml = join(tmpWs, 'out', 'empty.html');
+      writeFileSync(emptyHtml, '');
+      assert.equal((await verifyDeliverableFileBeforePresent(emptyHtml)).ok, false);
+
+      const fencedHtml = join(tmpWs, 'out', 'fenced.html');
+      writeFileSync(fencedHtml, '```html\n<h1>Hello</h1>\n```');
+      const fencedRes = await verifyDeliverableFileBeforePresent(fencedHtml);
+      assert.equal(fencedRes.ok, false);
+      assert.match(fencedRes.reason ?? '', /Markdown code fence/);
+
+      const brokenScriptHtml = join(tmpWs, 'out', 'broken-script.html');
+      writeFileSync(brokenScriptHtml, '<!doctype html><body><script>const x = 1;</body>');
+      assert.equal((await verifyDeliverableFileBeforePresent(brokenScriptHtml)).ok, false);
+
+      const blankShellHtml = join(tmpWs, 'out', 'blank-shell.html');
+      writeFileSync(blankShellHtml, '<!doctype html><html><head><title>Blank</title></head><body>   </body></html>');
+      assert.equal((await verifyDeliverableFileBeforePresent(blankShellHtml)).ok, false);
+
+      const validHtml = join(tmpWs, 'out', 'dashboard.html');
+      writeFileSync(
+        validHtml,
+        '<!doctype html><html><body><h1>Q4 Revenue</h1><canvas id="chart"></canvas><script>console.log("ok")</script></body></html>',
+      );
+      assert.equal((await verifyDeliverableFileBeforePresent(validHtml)).ok, true);
+
+      // Offscreen runtime exception rejection
+      const runtimeCrashRes = await verifyDeliverableFileBeforePresent(validHtml, {
+        verifyHtmlOffscreen: async () => ({
+          ok: false,
+          exceptions: ['ReferenceError: Chart is not defined'],
+          visibleTextLength: 0,
+          visualElementCount: 1,
+          bodyHeight: 20,
+        }),
+      });
+      assert.equal(runtimeCrashRes.ok, false);
+      assert.match(runtimeCrashRes.reason ?? '', /ReferenceError: Chart is not defined/);
+
+      // Mac -> Hi0 `/workspace/input/` collision-safe & traversal-safe file drop staging
+      const firstDrop = saveUploadedFileToWorkspaceInput({
+        wsRoot: tmpWs,
+        filename: '../../季度财报 Q4.pdf',
+        bytes: Buffer.from('pdf-bytes-1'),
+      });
+      assert.equal(firstDrop.ok, true);
+      if (firstDrop.ok) {
+        assert.equal(firstDrop.path, '/workspace/input/季度财报 Q4.pdf');
+        assert.equal(readFileSync(join(tmpWs, firstDrop.relPath), 'utf8'), 'pdf-bytes-1');
+      }
+
+      const secondDrop = saveUploadedFileToWorkspaceInput({
+        wsRoot: tmpWs,
+        filename: '季度财报 Q4.pdf',
+        bytes: Buffer.from('pdf-bytes-2'),
+      });
+      assert.equal(secondDrop.ok, true);
+      if (secondDrop.ok) {
+        assert.equal(secondDrop.path, '/workspace/input/季度财报 Q4-2.pdf');
+        assert.equal(readFileSync(join(tmpWs, secondDrop.relPath), 'utf8'), 'pdf-bytes-2');
+      }
+    } finally {
+      rmSync(tmpWs, { recursive: true, force: true });
+    }
+  });
 });

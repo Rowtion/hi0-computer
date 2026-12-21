@@ -606,15 +606,38 @@ export function SpaceQuickLookOverlay({
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
+    const onMessage = (ev: MessageEvent) => {
+      if (
+        ev.data &&
+        typeof ev.data === 'object' &&
+        (ev.data as { type?: unknown }).type === 'hi0-quicklook-escape'
+      ) {
+        onClose();
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('message', onMessage);
+    };
   }, [activeMeta, canStepPrev, canStepNext, currentIdx, browsableList, onClose, onSelectPath]);
 
   const fileUrl = activeMeta ? buildQuickLookFileUrl(activeMeta.rel, activeMeta.mtimeMs) : '';
   const downloadUrl = activeMeta
     ? buildQuickLookFileUrl(activeMeta.rel, activeMeta.mtimeMs, true)
     : '';
-  const isolatedHtmlUrl =
-    activeMeta?.kind === 'html' && htmlPreview.path === activeMeta.rel ? htmlPreview.url : null;
+  const isolatedHtmlUrl = useMemo(() => {
+    if (activeMeta?.kind !== 'html' || htmlPreview.path !== activeMeta.rel || !htmlPreview.url) {
+      return null;
+    }
+    try {
+      const u = new URL(htmlPreview.url);
+      u.searchParams.set('hi0_ql', '1');
+      return u.toString();
+    } catch {
+      return htmlPreview.url;
+    }
+  }, [activeMeta, htmlPreview.path, htmlPreview.url]);
 
   const resolvedSize =
     activeMeta?.size ||

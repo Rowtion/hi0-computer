@@ -8,6 +8,10 @@ import type { McpToolName } from '@hi0/protocol';
 import { isExplicitPrivacyTakeoverActive, type ArbiterSnapshot } from './arbiter.js';
 import { redactSecretText } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
+import {
+  buildDetectDomSecretFieldExpr,
+  classifyIrreversibleControlCommitment,
+} from './ui-commitment-guard.js';
 import type { CdpCommandResult, CdpTarget, LaunchAppResult } from './vm-driver.js';
 
 export interface LiveReflexVmLike {
@@ -106,6 +110,7 @@ interface RawInteractiveProbe {
   viewportH?: number;
   activeDialog?: { text: string; buttons: string[] } | null;
   visibleButtons?: string[];
+  hasPasswordField?: boolean;
   liveStateSummary?: string;
   stateSig?: string;
 }
@@ -319,6 +324,9 @@ const PROBE_INTERACTIVE_STATE_EXPR = `(() => {
   }
 
   const visibleButtons = extractButtonsIn(document, 10);
+  const hasPasswordField = Array.from(
+    document.querySelectorAll('input[type="password"], input[autocomplete="current-password"], input[autocomplete="new-password"]'),
+  ).some(isVisible);
 
   // Extract compact live game/board/score state when present (DOM or same-origin localStorage)
   const stateParts = [];
@@ -419,6 +427,7 @@ const PROBE_INTERACTIVE_STATE_EXPR = `(() => {
     viewportH: Math.max(1, Math.round(window.innerHeight || 800)),
     activeDialog,
     visibleButtons,
+    hasPasswordField,
     liveStateSummary: stateParts.join(' | ').slice(0, 320),
     stateSig: fnv1a(sigInput),
   };
@@ -707,7 +716,8 @@ function formatGroundedProbeFields(
   if (!after || !after.__hi0InteractiveProbe) {
     return {};
   }
-  const uiChanged = before && before.__hi0InteractiveProbe ? before.stateSig !== after.stateSig : true;
+  const hasBefore = Boolean(before && before.__hi0InteractiveProbe);
+  const uiChanged = hasBefore ? before!.stateSig !== after.stateSig : true;
   const activeDialog = after.activeDialog
     ? {
         text: redactSecretText(after.activeDialog.text).slice(0, 200),
@@ -723,9 +733,43 @@ function formatGroundedProbeFields(
     ? redactSecretText(after.liveStateSummary).slice(0, 320)
     : undefined;
 
+  let urlChanged: string | undefined;
+  let titleChanged: string | undefined;
+  let dialogOpened: boolean | undefined;
+  let addedButtons: string[] | undefined;
+  let removedButtons: string[] | undefined;
+
+  if (hasBefore) {
+    if (after.url && before!.url && after.url !== before!.url) {
+      urlChanged = redactSecretText(after.url).slice(0, 320);
+    }
+    if (after.title && after.title !== (before!.title ?? '')) {
+      titleChanged = redactSecretText(after.title).slice(0, 180);
+    }
+    if (!before!.activeDialog && activeDialog) {
+      dialogOpened = true;
+    }
+    const prevSet = new Set(
+      (before!.visibleButtons ?? []).map((b) => redactSecretText(b).slice(0, 44)),
+    );
+    const nextSet = new Set(visibleButtons);
+    const added = visibleButtons.filter((b) => !prevSet.has(b)).slice(0, 6);
+    const removed = Array.from(prevSet)
+      .filter((b) => !nextSet.has(b))
+      .slice(0, 6);
+    if (added.length > 0) addedButtons = added;
+    if (removed.length > 0) removedButtons = removed;
+  }
+
   return {
     uiChanged,
     ...(activeDialog ? { activeDialog } : {}),
+    ...(dialogOpened ? { dialogOpened: true } : {}),
+    ...(after.hasPasswordField ? { hasPasswordField: true } : {}),
+    ...(urlChanged ? { urlChanged } : {}),
+    ...(titleChanged ? { titleChanged } : {}),
+    ...(addedButtons ? { addedButtons } : {}),
+    ...(removedButtons ? { removedButtons } : {}),
     ...(visibleButtons.length > 0 ? { visibleButtons } : {}),
     ...(liveStateSummary ? { liveStateSummary } : {}),
     ...(!uiChanged ? { warning: NO_UI_CHANGE_WARNING } : {}),
@@ -1849,7 +1893,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         const beforeProbe = await probeInteractivePage(cdpBackend.cdpCommand, targetId);
         void cdpBackend.cdpCommand('Page.bringToFront', {}, targetId).catch(() => undefined);
 
-        const clickExpr = `((needleRaw) => {
+        const resolveExpr = `((needleRaw) => {
           const needle = String(needleRaw || '').replace(/\\s+/g, ' ').trim().toLowerCase();
           if (!needle) return { found: false };
           const isVisible = (el) => {
@@ -1896,30 +1940,28 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             }
           }
           if (!best) return { found: false };
-          const prevUrl = location.href || '';
           best.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
           const rect = best.getBoundingClientRect();
           const cx = Math.round(rect.left + rect.width / 2);
           const cy = Math.round(rect.top + rect.height / 2);
-          best.click();
           return {
             found: true,
-            clickedText: bestLabel.slice(0, 160),
-            prevUrl,
+            matchedText: bestLabel.slice(0, 160),
+            prevUrl: location.href || '',
             cx,
             cy,
           };
         })(${JSON.stringify(query)})`;
 
-        const clicked = await evalCdpJson<{
+        const resolvedTarget = await evalCdpJson<{
           found: boolean;
-          clickedText?: string;
+          matchedText?: string;
           prevUrl?: string;
           cx?: number;
           cy?: number;
-        }>(cdpBackend.cdpCommand, clickExpr, targetId);
+        }>(cdpBackend.cdpCommand, resolveExpr, targetId);
 
-        if (!clicked?.found) {
+        if (!resolvedTarget?.found) {
           const grounded = formatGroundedProbeFields(null, beforeProbe);
           delete grounded.uiChanged;
           return {
@@ -1931,6 +1973,40 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             ...grounded,
           };
         }
+
+        const matchedLabel = resolvedTarget.matchedText ?? query;
+        const commitment =
+          input.confirm === true ? null : classifyIrreversibleControlCommitment(matchedLabel);
+        if (commitment) {
+          return {
+            ok: false,
+            actionSeq,
+            action: 'click_text',
+            error: 'confirmation_required',
+            confirmationRequired: true,
+            commitmentKind: commitment.kind,
+            targetControl: redactSecretText(matchedLabel).slice(0, 140),
+            consequence: commitment.consequence,
+            elapsedMs: Date.now() - startedAt,
+          };
+        }
+
+        await evalCdpJson(
+          cdpBackend.cdpCommand,
+          `((pt) => {
+            const el = document.elementFromPoint(pt.x, pt.y);
+            if (el && typeof el.click === 'function') el.click();
+            return true;
+          })(${JSON.stringify({ x: resolvedTarget.cx ?? 0, y: resolvedTarget.cy ?? 0 })})`,
+          targetId,
+        );
+        const clicked = {
+          found: true,
+          clickedText: matchedLabel,
+          prevUrl: resolvedTarget.prevUrl,
+          cx: resolvedTarget.cx,
+          cy: resolvedTarget.cy,
+        };
 
         if (beforeProbe && settleDelayMs > 0) {
           await sleep(settleDelayMs);
@@ -2135,18 +2211,49 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           x = Math.max(0, Math.min(vw - 1, Math.round(x)));
           y = Math.max(0, Math.min(vh - 1, Math.round(y)));
 
-          const hitLabel = beforeProbe
-            ? await evalCdpJson<string>(
+          const hitInfo = beforeProbe
+            ? await evalCdpJson<{ tag: string; text: string } | null>(
                 deps.hostBrowser.cdpCommand,
                 `(() => {
                   const el = document.elementFromPoint(${x}, ${y});
-                  if (!el) return '';
-                  const txt = String(el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
-                  return el.tagName.toLowerCase() + (txt ? ':' + txt : '');
+                  if (!el) return null;
+                  const interactive = typeof el.closest === 'function'
+                    ? (el.closest('button, a, [role="button"], input[type="submit"], input[type="button"]') || el)
+                    : el;
+                  const txt = String(
+                    interactive.innerText ||
+                    interactive.textContent ||
+                    interactive.getAttribute('aria-label') ||
+                    interactive.getAttribute('value') ||
+                    ''
+                  ).replace(/\\s+/g, ' ').trim().slice(0, 120);
+                  return { tag: interactive.tagName.toLowerCase(), text: txt };
                 })()`,
                 targetId,
               )
             : null;
+          const hitLabel = hitInfo
+            ? `${hitInfo.tag}${hitInfo.text ? `:${hitInfo.text.slice(0, 60)}` : ''}`
+            : null;
+          const clickCommitment =
+            input.confirm === true || !hitInfo?.text
+              ? null
+              : classifyIrreversibleControlCommitment(hitInfo.text);
+          if (clickCommitment) {
+            return {
+              ok: false,
+              actionSeq,
+              action: 'click',
+              x,
+              y,
+              error: 'confirmation_required',
+              confirmationRequired: true,
+              commitmentKind: clickCommitment.kind,
+              targetControl: redactSecretText(hitInfo!.text).slice(0, 140),
+              consequence: clickCommitment.consequence,
+              elapsedMs: Date.now() - startedAt,
+            };
+          }
 
           await deps.hostBrowser
             .cdpCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, targetId)
@@ -2189,6 +2296,22 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
               actionSeq,
               action: 'type',
               error: 'missing_text',
+              elapsedMs: Date.now() - startedAt,
+            };
+          }
+          const secretField = await evalCdpJson<{
+            protected?: boolean;
+            kind?: 'password' | 'payment_card';
+          }>(deps.hostBrowser.cdpCommand, buildDetectDomSecretFieldExpr(), targetId);
+          if (secretField?.protected) {
+            return {
+              ok: false,
+              actionSeq,
+              action: 'type',
+              error: 'secret_field_protected',
+              fieldKind: secretField.kind ?? 'password',
+              message:
+                'Password and payment card fields cannot be filled by AI. Ask the user to type their credentials directly.',
               elapsedMs: Date.now() - startedAt,
             };
           }

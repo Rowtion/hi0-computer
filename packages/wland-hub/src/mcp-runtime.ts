@@ -34,6 +34,11 @@ import {
   type RedactRect,
 } from './redaction.js';
 import {
+  buildDetectDomSecretFieldExpr,
+  classifyIrreversibleControlCommitment,
+  isProtectedSecretControlNode,
+} from './ui-commitment-guard.js';
+import {
   buildSensitiveRectsProbeExpression,
   CDP_NAVIGATE_SETTLE_EXPRESSION,
   CDP_POST_ACTION_SETTLE_EXPRESSION,
@@ -2998,6 +3003,29 @@ export function createMcpRuntime(options: {
           }
 
           if (
+            (action === 'fill' || action === 'type') &&
+            isProtectedSecretControlNode(resolvedNode).protected
+          ) {
+            return makeFail(
+              'ACTION_BLOCKED',
+              'Password and payment card fields are physically protected from AI input. Call human_takeover so the user can enter credentials directly.',
+            );
+          }
+          if (
+            (action === 'click' || action === 'dblclick') &&
+            input.confirm !== true &&
+            resolvedNode.name
+          ) {
+            const commitment = classifyIrreversibleControlCommitment(resolvedNode.name);
+            if (commitment) {
+              return makeFail(
+                'ACTION_BLOCKED',
+                `Control "${redactSecretText(resolvedNode.name).slice(0, 120)}" is an irreversible commitment (${commitment.consequence}). Ask the user for explicit confirmation first, then retry ui_act with confirm: true.`,
+              );
+            }
+          }
+
+          if (
             resolvedNode.channel === 'cdp' &&
             (action === 'click' || action === 'dblclick' || action === 'hover' || action === 'fill')
           ) {
@@ -3286,7 +3314,29 @@ export function createMcpRuntime(options: {
         } else if (action === 'fill') {
           const text = typeof input.text === 'string' ? input.text : '';
           if (cx !== undefined && cy !== undefined) {
+            const ptSecret = await evalPage<{ protected?: boolean }>(
+              buildDetectDomSecretFieldExpr({ x: cx, y: cy }),
+              targetId,
+              cdpPort,
+            ).catch(() => null);
+            if (ptSecret?.value?.protected) {
+              return makeFail(
+                'ACTION_BLOCKED',
+                'Password and payment card fields are physically protected from AI input. Call human_takeover so the user can enter credentials directly.',
+              );
+            }
             await dispatchCdpClick(cx, cy, 'left', 1, targetId, cdpPort);
+          }
+          const activeSecret = await evalPage<{ protected?: boolean }>(
+            buildDetectDomSecretFieldExpr(),
+            targetId,
+            cdpPort,
+          ).catch(() => null);
+          if (activeSecret?.value?.protected) {
+            return makeFail(
+              'ACTION_BLOCKED',
+              'Password and payment card fields are physically protected from AI input. Call human_takeover so the user can enter credentials directly.',
+            );
           }
           await evalPage(
             `(() => { const el = document.activeElement; if (el && 'value' in el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); } })()`,
@@ -3301,6 +3351,17 @@ export function createMcpRuntime(options: {
             await dispatchCdpKey('Enter', targetId, cdpPort);
           }
         } else if (action === 'type') {
+          const activeSecret = await evalPage<{ protected?: boolean }>(
+            buildDetectDomSecretFieldExpr(),
+            targetId,
+            cdpPort,
+          ).catch(() => null);
+          if (activeSecret?.value?.protected) {
+            return makeFail(
+              'ACTION_BLOCKED',
+              'Password and payment card fields are physically protected from AI input. Call human_takeover so the user can enter credentials directly.',
+            );
+          }
           const text = typeof input.text === 'string' ? input.text : '';
           const cdp = await requireCdp();
           await cdp('Input.insertText', { text }, targetId, cdpPort);
@@ -3949,6 +4010,17 @@ export function createMcpRuntime(options: {
           win: activeWin,
         });
         const cdp = await requireCdp();
+        const typeSecret = await evalPage<{ protected?: boolean }>(
+          buildDetectDomSecretFieldExpr(),
+          targetId,
+          typeCdpPort,
+        ).catch(() => null);
+        if (typeSecret?.value?.protected) {
+          return makeFail(
+            'ACTION_BLOCKED',
+            'Password and payment card fields are physically protected from AI input. Call human_takeover so the user can enter credentials directly.',
+          );
+        }
         if (input.clear === true) {
           await evalPage(
             `(() => { const el = document.activeElement; if (el && 'value' in el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); } })()`,

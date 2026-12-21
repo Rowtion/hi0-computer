@@ -274,3 +274,119 @@ export function saveLiveAudioClipToWorkspaceInput(
     byteLength: wavBuffer.byteLength,
   };
 }
+
+export const MAX_WORKSPACE_INPUT_UPLOAD_BYTES = 24 * 1024 * 1024;
+
+export interface SaveUploadedFileToWorkspaceInputOptions {
+  wsRoot: string | undefined;
+  extraRoots?: readonly LinkedHostFolder[];
+  filename: string;
+  bytes: Buffer;
+}
+
+export interface SaveUploadedFileToWorkspaceInputResult {
+  ok: true;
+  name: string;
+  relPath: string;
+  path: string;
+  byteLength: number;
+}
+
+function sanitizeUploadedInputFilename(rawName: string): string {
+  const leaf = rawName.replace(/\\/g, '/').split('/').pop() ?? '';
+  const cleaned = leaf
+    .replace(/[\x00-\x1f\x7f]+/g, '')
+    .replace(/[<>:"/\\|?*]+/g, '-')
+    .replace(/^\.+/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return `file-${Date.now().toString(36)}`;
+  const dotIdx = cleaned.lastIndexOf('.');
+  if (dotIdx > 0 && dotIdx < cleaned.length - 1) {
+    const stem = cleaned.slice(0, dotIdx).trim().slice(0, 72) || 'file';
+    const ext = cleaned
+      .slice(dotIdx + 1)
+      .replace(/[^a-zA-Z0-9_-]+/g, '')
+      .slice(0, 16);
+    return ext ? `${stem}.${ext}` : stem;
+  }
+  return cleaned.slice(0, 80);
+}
+
+/**
+ * Atomically stages a host-dropped or attached file into `<wsRoot>/input/<filename>`
+ * (`resolveSafeSpacePath` guarded, symlink-safe, collision-safe without clobbering existing files).
+ */
+export function saveUploadedFileToWorkspaceInput(
+  input: SaveUploadedFileToWorkspaceInputOptions,
+): SaveUploadedFileToWorkspaceInputResult | { ok: false; error: string } {
+  const wsRoot = input.wsRoot?.trim();
+  if (!wsRoot) {
+    return { ok: false, error: 'Active workspace directory is not initialized.' };
+  }
+  if (input.bytes.byteLength > MAX_WORKSPACE_INPUT_UPLOAD_BYTES) {
+    return { ok: false, error: 'Uploaded file exceeds 24 MiB limit.' };
+  }
+
+  const baseName = sanitizeUploadedInputFilename(input.filename || 'file');
+  const dotIdx = baseName.lastIndexOf('.');
+  const stem = dotIdx > 0 ? baseName.slice(0, dotIdx) : baseName;
+  const ext = dotIdx > 0 ? baseName.slice(dotIdx) : '';
+
+  let finalName = baseName;
+  let relPath = `input/${finalName}`;
+  let absTarget: string;
+
+  try {
+    const inputDirAbs = resolveSafeSpacePath(wsRoot, 'input', input.extraRoots ?? []);
+    mkdirSync(inputDirAbs, { recursive: true });
+    if (lstatSync(inputDirAbs).isSymbolicLink()) {
+      return { ok: false, error: 'Workspace input/ directory must not be a symbolic link.' };
+    }
+    absTarget = resolveSafeSpacePath(wsRoot, relPath, input.extraRoots ?? []);
+    let suffix = 2;
+    while (existsSync(absTarget) && suffix <= 999) {
+      finalName = `${stem}-${suffix}${ext}`;
+      relPath = `input/${finalName}`;
+      absTarget = resolveSafeSpacePath(wsRoot, relPath, input.extraRoots ?? []);
+      suffix += 1;
+    }
+    if (existsSync(absTarget) && lstatSync(absTarget).isSymbolicLink()) {
+      return { ok: false, error: 'Target workspace input path must not be a symbolic link.' };
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Invalid workspace input path.',
+    };
+  }
+
+  let tmpPath: string | null = null;
+  try {
+    mkdirSync(dirname(absTarget), { recursive: true });
+    tmpPath = `${absTarget}.${randomBytes(5).toString('hex')}.tmp`;
+    writeFileSync(tmpPath, input.bytes, { flag: 'wx' });
+    renameSync(tmpPath, absTarget);
+    tmpPath = null;
+  } catch (err) {
+    if (tmpPath) {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        // Ignore cleanup error
+      }
+    }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to write file into /workspace/input.',
+    };
+  }
+
+  return {
+    ok: true,
+    name: finalName,
+    relPath,
+    path: `/workspace/${relPath}`,
+    byteLength: input.bytes.byteLength,
+  };
+}

@@ -695,6 +695,10 @@
     0 38px 76px -18px rgb(15 23 42 / 24%),
     0 78px 144px -28px rgb(15 23 42 / 22%);
   transition:
+    left 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    top 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 280ms cubic-bezier(0.22, 1, 0.36, 1),
     border-color 180ms ease,
     box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
     opacity 220ms ease,
@@ -702,11 +706,21 @@
   cursor: pointer;
 }
 
+.hi0-browser-canvas-world[data-panning='true'] .hi0-browser-spatial-card {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hi0-browser-spatial-card {
+    transition: none;
+  }
+}
+
 .hi0-browser-spatial-card:hover {
-  border-color: color-mix(in oklab, var(--hi0-accent) 46%, var(--hi0-border-strong));
+  border-color: color-mix(in oklab, var(--hi0-wallpaper-accent, var(--hi0-accent)) 48%, var(--hi0-border-strong));
   box-shadow:
     inset 0 1px 0 0 rgb(255 255 255 / 85%),
-    0 0 0 3px color-mix(in oklab, var(--hi0-accent) 18%, transparent),
+    0 0 0 3px color-mix(in oklab, var(--hi0-wallpaper-accent, var(--hi0-accent)) 18%, transparent),
     0 18px 36px -8px rgb(15 23 42 / 22%),
     0 52px 98px -18px rgb(15 23 42 / 30%),
     0 96px 172px -28px rgb(15 23 42 / 28%);
@@ -723,10 +737,10 @@
       0 96px 176px -28px rgb(0 0 0 / 76%);
   }
   :root:not([data-theme='light']) .hi0-browser-spatial-card:hover {
-    border-color: color-mix(in oklab, var(--hi0-accent) 52%, rgb(224 238 255 / 38%));
+    border-color: color-mix(in oklab, var(--hi0-wallpaper-accent, var(--hi0-accent)) 54%, rgb(224 238 255 / 38%));
     box-shadow:
       inset 0 1px 0 0 rgb(255 255 255 / 26%),
-      0 0 0 3px color-mix(in oklab, var(--hi0-accent) 24%, transparent),
+      0 0 0 3px color-mix(in oklab, var(--hi0-wallpaper-accent, var(--hi0-accent)) 24%, transparent),
       0 22px 44px -8px rgb(0 0 0 / 64%),
       0 60px 116px -18px rgb(0 0 0 / 76%),
       0 112px 196px -28px rgb(0 0 0 / 82%);
@@ -744,10 +758,10 @@
 }
 
 :root[data-theme='dark'] .hi0-browser-spatial-card:hover {
-  border-color: color-mix(in oklab, var(--hi0-accent) 52%, rgb(224 238 255 / 38%));
+  border-color: color-mix(in oklab, var(--hi0-wallpaper-accent, var(--hi0-accent)) 54%, rgb(224 238 255 / 38%));
   box-shadow:
     inset 0 1px 0 0 rgb(255 255 255 / 26%),
-    0 0 0 3px color-mix(in oklab, var(--hi0-accent) 24%, transparent),
+    0 0 0 3px color-mix(in oklab, var(--hi0-wallpaper-accent, var(--hi0-accent)) 24%, transparent),
     0 22px 44px -8px rgb(0 0 0 / 64%),
     0 60px 116px -18px rgb(0 0 0 / 76%),
     0 112px 196px -28px rgb(0 0 0 / 82%);
@@ -756,10 +770,10 @@
 /* Flowing luminous edge breathing halo ONLY while AI is actively reading or operating this card */
 .hi0-browser-spatial-card[data-ai-active='true'] {
   z-index: 5;
-  border-color: var(--hi0-accent);
+  border-color: var(--hi0-wallpaper-accent, var(--hi0-accent));
   box-shadow:
-    0 0 0 4px color-mix(in oklab, var(--hi0-accent) 52%, transparent),
-    0 0 36px 8px color-mix(in oklab, var(--hi0-accent) 34%, transparent),
+    0 0 0 4px color-mix(in oklab, var(--hi0-wallpaper-accent, var(--hi0-accent)) 52%, transparent),
+    0 0 36px 8px color-mix(in oklab, var(--hi0-wallpaper-accent, var(--hi0-accent)) 34%, transparent),
     var(--hi0-shadow-float);
 }
 

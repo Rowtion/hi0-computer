@@ -980,9 +980,25 @@ export function createWorkspacePreviewController(
         ? `frame-ancestors ${["'self'", 'http://127.0.0.1:*', 'http://localhost:*', ...extraAncestors].join(' ')}`
         : null;
 
+    const injectQuickLookEscapeBridge =
+      method === 'GET' &&
+      url.searchParams.get('hi0_ql') === '1' &&
+      resolved.mimeType.startsWith('text/html') &&
+      file.body !== undefined;
+    const responseBody = injectQuickLookEscapeBridge
+      ? Buffer.concat([
+          file.body!,
+          Buffer.from(
+            '\n<script>(function(){window.addEventListener("keydown",function(e){if(e.key==="Escape"&&!e.defaultPrevented&&window.parent&&window.parent!==window){try{window.parent.postMessage({type:"hi0-quicklook-escape"},"*")}catch(_){}}},false);})();</script>',
+            'utf8',
+          ),
+        ])
+      : file.body;
+    const responseLength = responseBody ? responseBody.byteLength : file.size;
+
     res.writeHead(200, {
       'Content-Type': resolved.mimeType,
-      'Content-Length': String(file.size),
+      'Content-Length': String(responseLength),
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'no-store',
       'Referrer-Policy': 'no-referrer',
@@ -995,7 +1011,7 @@ export function createWorkspacePreviewController(
     if (method === 'HEAD') {
       res.end();
     } else {
-      res.end(file.body);
+      res.end(responseBody);
     }
     return true;
   };

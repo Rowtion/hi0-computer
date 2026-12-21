@@ -30,6 +30,7 @@ import {
   type HostBrowserUnavailableReason,
   type HostBrowserViewport,
 } from './host-browser-manager.js';
+import type { OffscreenPageVerificationResult } from './deliverable-quality-gate.js';
 import type {
   CdpBatchCommand,
   CdpBatchResult,
@@ -144,6 +145,10 @@ export interface HostBrowserLike {
   getNetworkLogs?(options?: HostBrowserNetworkQuery): HostBrowserNetworkResult;
   getDialogLogs?(options?: HostBrowserDialogQuery): HostBrowserDialogResult;
   setDialogPolicy?(policy: HostBrowserDialogPolicy): HostBrowserDialogPolicy;
+  verifyOffscreenPageUrl?(
+    url: string,
+    options?: { timeoutMs?: number },
+  ): Promise<OffscreenPageVerificationResult>;
 }
 
 export interface HostBrowserRuntimeBridge {
@@ -172,6 +177,10 @@ export interface HostBrowserRuntimeBridge {
   getNetworkLogs?(options?: HostBrowserNetworkQuery): HostBrowserNetworkResult;
   getDialogLogs?(options?: HostBrowserDialogQuery): HostBrowserDialogResult;
   setDialogPolicy?(policy: HostBrowserDialogPolicy): HostBrowserDialogPolicy;
+  verifyOffscreenPageUrl?(
+    url: string,
+    options?: { timeoutMs?: number },
+  ): Promise<OffscreenPageVerificationResult>;
 }
 
 export interface HostBrowserRouteControllerDeps {

@@ -83,6 +83,10 @@ import type { DeclaredOutputsStore } from './declared-outputs.js';
 import type { McpToolCallMeta } from './mcp-action-runner.js';
 import { formatToolCallJsonRpcResult } from './mcp-protocol-core.js';
 import type { McpToolSchemaDescriptor } from './mcp-runtime.js';
+import {
+  verifyDeliverableFileBeforePresent,
+  type OffscreenPageVerificationResult,
+} from './deliverable-quality-gate.js';
 import { redactSecretText } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import type { ShellRunRegistry } from './shell-stream.js';
@@ -446,6 +450,10 @@ export interface ManagedAgentHostDeps {
     app: string,
     args?: string[],
   ) => Promise<{ ok: boolean } | null | undefined>;
+  verifyHtmlDeliverableOffscreen?: (
+    wsRoot: string,
+    relPath: string,
+  ) => Promise<OffscreenPageVerificationResult | null>;
   getSessionTracker: () => ActivitySessionTracker | null;
   getCurrentSpaceState: () => SpaceState;
   getEffectiveSpaceRoots: () => LinkedHostFolder[];
@@ -2698,6 +2706,22 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
                 images: [],
                 isError: true,
               };
+            }
+            if (input.skipVerify !== true) {
+              const gateRes = await verifyDeliverableFileBeforePresent(abs, {
+                relOrDisplayPath: item.path,
+                verifyHtmlOffscreen: deps.verifyHtmlDeliverableOffscreen
+                  ? () => deps.verifyHtmlDeliverableOffscreen!(wsRoot, rel)
+                  : undefined,
+              });
+              if (!gateRes.ok) {
+                return {
+                  type: 'libfx.tool-result',
+                  text: `[DELIVERABLE_RENDER_ERROR] ${gateRes.reason} Fix the deliverable file before calling hi0_present so the user never sees a broken or blank Spotlight screen.`,
+                  images: [],
+                  isError: true,
+                };
+              }
             }
           } catch (err) {
             return {

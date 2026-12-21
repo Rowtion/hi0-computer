@@ -3735,6 +3735,104 @@
   opacity: 0.84;
 }
 
+.hi0-spirit-drop-banner {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 12px);
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  background: var(--surface-card);
+  color: var(--ink-primary);
+  border: 1.5px solid var(--hi0-wallpaper-accent, var(--accent-base));
+  box-shadow:
+    0 10px 26px rgba(0, 0, 0, 0.24),
+    0 0 0 4px color-mix(in srgb, var(--hi0-wallpaper-accent, var(--accent-base)) 18%, transparent);
+  font-size: 12px;
+  font-weight: 560;
+  white-space: nowrap;
+  pointer-events: auto;
+  z-index: 6;
+}
+
+.hi0-spirit-drop-banner[data-placement='bottom'] {
+  bottom: auto;
+  top: calc(100% + 12px);
+}
+
+.hi0-spirit-drop-banner--staged {
+  border-width: 1px;
+  border-color: var(--border-subtle);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.2);
+}
+
+.hi0-spirit-drop-banner__clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.hi0-spirit-drop-banner__clear:hover {
+  background: var(--surface-sunken);
+  color: var(--ink-primary);
+}
+
+.hi0-spirit-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  max-width: 168px;
+  padding: 0 6px 0 8px;
+  border-radius: 8px;
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-primary);
+  font-size: 11.5px;
+  font-weight: 520;
+}
+
+.hi0-spirit-file-chip[data-uploading='true'] {
+  opacity: 0.62;
+}
+
+.hi0-spirit-file-chip__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-spirit-file-chip button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.hi0-spirit-file-chip button:hover {
+  color: var(--ink-primary);
+  background: var(--surface-card);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .hi0-live-subtitles__line,
   .hi0-spirit-orb-kbd-trigger {

@@ -121,8 +121,10 @@ import { createConnectorRouteController } from './routes/connector-routes.js';
 import { createManagedAgentRouteController } from './routes/managed-agent-routes.js';
 import { createManagedLiveWebSocketController } from './managed-live-ws.js';
 import {
+  MAX_WORKSPACE_INPUT_UPLOAD_BYTES,
   saveLiveAudioClipToWorkspaceInput,
   saveTextDeliverableToOutputs,
+  saveUploadedFileToWorkspaceInput,
 } from './workspace-output-writer.js';
 import { createMcpHttpRouteHandler } from './routes/mcp-http-routes.js';
 import { createSpaceRouteHandler, type PendingFolderLinkItem } from './routes/space-routes.js';
@@ -230,6 +232,9 @@ export function isAllowedViewerApiRoute(
   }
   if (pathname === '/api/outputs' || pathname.startsWith('/api/outputs/')) {
     return isRead || (m === 'POST' && pathname === '/api/outputs' && canControl);
+  }
+  if (m === 'POST' && pathname === '/api/workspace/input') {
+    return canControl;
   }
   if (isRead && (pathname === '/api/wallpaper' || pathname.startsWith('/api/wallpaper/'))) {
     return true;
@@ -2140,6 +2145,19 @@ export async function createHubServer(options: HubServerOptions = {}) {
       hostBrowserRoutes.isEnabled()
         ? hostBrowserRoutes.tryLaunchApp(app, args)
         : Promise.resolve(null),
+    verifyHtmlDeliverableOffscreen: async (wsRoot, relPath) => {
+      if (
+        !hostBrowserRoutes.isEnabled() ||
+        !hostBrowserInstance ||
+        typeof hostBrowserInstance.verifyOffscreenPageUrl !== 'function' ||
+        !hostBrowserInstance.isAvailable()
+      ) {
+        return null;
+      }
+      const previewUrl = workspacePreview.issueFilePreviewUrl(wsRoot, relPath);
+      if (!previewUrl) return null;
+      return hostBrowserInstance.verifyOffscreenPageUrl(previewUrl, { timeoutMs: 950 });
+    },
     getSessionTracker: () => sessionTracker,
     getCurrentSpaceState: () => currentSpaceState, getEffectiveSpaceRoots, listOutputsWithOwners,
     recordMcpClient, getLastHumanClientId, setLastHumanClientId, settleExternalAgentIdle, runMcpTool,
@@ -3398,6 +3416,53 @@ export async function createHubServer(options: HubServerOptions = {}) {
         shellRuns: shellRuns.listRuns(),
       });
       sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/workspace/input') {
+      const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
+      const rawName =
+        url.searchParams.get('name') ||
+        (typeof req.headers['x-hi0-filename'] === 'string' ? req.headers['x-hi0-filename'] : '') ||
+        'file';
+      try {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        await new Promise<void>((resolveBody, rejectBody) => {
+          req.on('data', (chunk: Buffer) => {
+            total += chunk.byteLength;
+            if (total > MAX_WORKSPACE_INPUT_UPLOAD_BYTES) {
+              rejectBody(new Error('PAYLOAD_TOO_LARGE'));
+              req.destroy();
+              return;
+            }
+            chunks.push(chunk);
+          });
+          req.on('end', () => resolveBody());
+          req.on('error', rejectBody);
+        });
+        const saved = saveUploadedFileToWorkspaceInput({
+          wsRoot,
+          extraRoots: getEffectiveSpaceRoots(),
+          filename: rawName,
+          bytes: Buffer.concat(chunks, total),
+        });
+        if (!saved.ok) {
+          sendJson(res, 400, { ok: false, error: saved.error });
+          return;
+        }
+        sendJson(res, 200, { ok: true, file: saved });
+      } catch (err) {
+        const isTooLarge = err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE';
+        sendJson(res, isTooLarge ? 413 : 400, {
+          ok: false,
+          error: isTooLarge
+            ? 'Uploaded file exceeds 24 MiB limit.'
+            : err instanceof Error
+              ? err.message
+              : 'Upload failed',
+        });
+      }
       return;
     }
 

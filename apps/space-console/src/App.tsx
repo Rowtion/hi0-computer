@@ -147,10 +147,12 @@ import {
 } from './WlandStage';
 import {
   nextRandomWallpaper,
+  resolveWallpaperAmbientAccent,
   selectWallpaper,
   syncCustomWallpaper,
   syncServerWallpaperState,
   syncWallpaperTheme,
+  useWallpaper,
 } from './wallpapers';
 import { WallpaperCredit, WallpaperLayer } from './components/WallpaperLayer';
 
@@ -2571,6 +2573,12 @@ export function App() {
     (controlState === 'HUMAN_TAKEOVER' && controlLocked) ||
     toasts.length > 0;
 
+  const shownWallpaper = useWallpaper((s) => s.shown);
+  const wallpaperAmbientAccent = useMemo(
+    () => resolveWallpaperAmbientAccent(shownWallpaper, theme),
+    [shownWallpaper, theme],
+  );
+
   const activeAgentIdentity = useMemo(() => {
     if (!agentActive) return null;
     const label =
@@ -2582,9 +2590,7 @@ export function App() {
     const color =
       rawColor && !isMutedGrey
         ? rawColor
-        : theme === 'light'
-          ? '#1868c4'
-          : '#3888f0';
+        : wallpaperAmbientAccent;
     const actionSummary =
       (runningActivityEntry ? formatActivitySummary(runningActivityEntry, locale) : '') ||
       formatActivitySummary(agentActivity, locale) ||
@@ -2595,7 +2601,7 @@ export function App() {
       actionSummary,
       working: agentWorking,
     };
-  }, [agentActive, latestActivityEntry, runningActivityEntry, actionHighlight?.userColor, agentActivity, agentWorking, theme, locale]);
+  }, [agentActive, latestActivityEntry, runningActivityEntry, actionHighlight?.userColor, agentActivity, agentWorking, wallpaperAmbientAccent, locale]);
 
   const handleRetryOffline = useCallback(async () => {
     if (retryingOffline) return;
@@ -2649,9 +2655,10 @@ export function App() {
       data-spatial-overview={browserCanvasSummary.overviewActive ? 'true' : undefined}
       data-revealing={desktopRevealing ? 'true' : undefined}
       style={
-        activeAgentIdentity?.color
-          ? ({ '--hi0-agent-accent': activeAgentIdentity.color } as React.CSSProperties)
-          : undefined
+        {
+          '--hi0-wallpaper-accent': wallpaperAmbientAccent,
+          '--hi0-agent-accent': activeAgentIdentity?.color ?? wallpaperAmbientAccent,
+        } as React.CSSProperties
       }
       onContextMenu={handleDesktopContextMenu}
     >

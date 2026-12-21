@@ -1,7 +1,9 @@
 import {
   ArrowUpRight,
   Check,
+  Copy,
   FolderDown,
+  FolderOpen,
   Globe,
   Layers,
   LayoutGrid,
@@ -12,6 +14,8 @@ import {
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
+import { normalizeWorkspaceRel } from '../lib/outputs-model';
+import { openInFinder } from '../settings/space-types';
 import {
   collectDefaultHi0UiState,
   getHi0UiScopeState,
@@ -98,14 +102,20 @@ export function SpatialDeliverableCard({
   const actions = useIntelligentUiActions();
   const [saving, setSaving] = useState(false);
   const [pinnedFeedback, setPinnedFeedback] = useState(false);
+  const [copiedFeedback, setCopiedFeedback] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const pinTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
       if (pinTimerRef.current !== null && typeof window !== 'undefined') {
         window.clearTimeout(pinTimerRef.current);
         pinTimerRef.current = null;
+      }
+      if (copyTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
       }
     };
   }, []);
@@ -196,6 +206,58 @@ export function SpatialDeliverableCard({
       }
     },
     [actions, deliverable.savedOutputPath, persistDeliverableToOutputs, saving, t],
+  );
+
+  const handleCopyToMacClipboard = useCallback(
+    async (ev: React.MouseEvent) => {
+      ev.stopPropagation();
+      const doc = deliverable.document;
+      const text = doc
+        ? serializeHi0UiDocumentAsMarkdown(
+            snapshotHi0UiDocumentWithState(doc, deliverable.scopeKey),
+            resolvedTitle,
+          )
+        : deliverable.rawText.trim();
+      if (!text || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        setCopiedFeedback(true);
+        if (copyTimerRef.current !== null && typeof window !== 'undefined') {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        if (typeof window !== 'undefined') {
+          copyTimerRef.current = window.setTimeout(() => {
+            setCopiedFeedback(false);
+            copyTimerRef.current = null;
+          }, 1600);
+        }
+      } catch {
+        // Clipboard permission unavailable
+      }
+    },
+    [deliverable.document, deliverable.rawText, deliverable.scopeKey, resolvedTitle],
+  );
+
+  const handleRevealInFinder = useCallback(
+    async (ev: React.MouseEvent) => {
+      ev.stopPropagation();
+      if (saving) return;
+      try {
+        let targetPath = deliverable.savedOutputPath ?? null;
+        if (!targetPath) {
+          setSaving(true);
+          targetPath = await persistDeliverableToOutputs();
+        }
+        if (targetPath) {
+          await openInFinder(normalizeWorkspaceRel(targetPath), 'reveal');
+        }
+      } catch (err) {
+        setSaveError(err instanceof Error ? err.message : t('managed.status.error'));
+      } finally {
+        setSaving(false);
+      }
+    },
+    [deliverable.savedOutputPath, persistDeliverableToOutputs, saving, t],
   );
 
   const handleStashToOutputs = useCallback(
@@ -309,6 +371,46 @@ export function SpatialDeliverableCard({
               : t('managed.iui.streaming')}
           </span>
         </span>
+      ) : null}
+
+      {!isTile && (deliverable.document || deliverable.rawText.trim()) ? (
+        <>
+          <button
+            type="button"
+            className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
+            data-saved={copiedFeedback ? 'true' : undefined}
+            onPointerDown={(ev) => ev.stopPropagation()}
+            onClick={(ev) => void handleCopyToMacClipboard(ev)}
+            title={
+              copiedFeedback
+                ? t('managed.deliverable.copied')
+                : t('managed.deliverable.copyContent')
+            }
+            aria-label={
+              copiedFeedback
+                ? t('managed.deliverable.copied')
+                : t('managed.deliverable.copyContent')
+            }
+          >
+            {copiedFeedback ? (
+              <Check size={12.5} strokeWidth={2.2} aria-hidden="true" />
+            ) : (
+              <Copy size={12.5} strokeWidth={1.9} aria-hidden="true" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
+            disabled={saving}
+            onPointerDown={(ev) => ev.stopPropagation()}
+            onClick={(ev) => void handleRevealInFinder(ev)}
+            title={t('managed.deliverable.revealInFinder')}
+            aria-label={t('managed.deliverable.revealInFinder')}
+          >
+            <FolderOpen size={12.5} strokeWidth={1.9} aria-hidden="true" />
+          </button>
+        </>
       ) : null}
 
       {deliverable.document ? (
@@ -463,7 +565,47 @@ export function SpatialDeliverableCard({
         ) : null}
 
         <div className="hi0-spatial-deliverable__scroll">
-          {deliverable.document ? (
+          {!isTile && (deliverable.document || deliverable.rawText.trim()) ? (
+        <>
+          <button
+            type="button"
+            className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
+            data-saved={copiedFeedback ? 'true' : undefined}
+            onPointerDown={(ev) => ev.stopPropagation()}
+            onClick={(ev) => void handleCopyToMacClipboard(ev)}
+            title={
+              copiedFeedback
+                ? t('managed.deliverable.copied')
+                : t('managed.deliverable.copyContent')
+            }
+            aria-label={
+              copiedFeedback
+                ? t('managed.deliverable.copied')
+                : t('managed.deliverable.copyContent')
+            }
+          >
+            {copiedFeedback ? (
+              <Check size={12.5} strokeWidth={2.2} aria-hidden="true" />
+            ) : (
+              <Copy size={12.5} strokeWidth={1.9} aria-hidden="true" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
+            disabled={saving}
+            onPointerDown={(ev) => ev.stopPropagation()}
+            onClick={(ev) => void handleRevealInFinder(ev)}
+            title={t('managed.deliverable.revealInFinder')}
+            aria-label={t('managed.deliverable.revealInFinder')}
+          >
+            <FolderOpen size={12.5} strokeWidth={1.9} aria-hidden="true" />
+          </button>
+        </>
+      ) : null}
+
+      {deliverable.document ? (
             <IntelligentUiRenderer
               document={deliverable.document}
               scopeKey={deliverable.scopeKey}

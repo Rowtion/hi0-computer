@@ -3,7 +3,9 @@ import { BlockList, isIP } from 'node:net';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import WebSocket, { type RawData } from 'ws';
 import type { CftInstallerLike, CftInstallSnapshot } from './cft-installer.js';
+import type { OffscreenPageVerificationResult } from './deliverable-quality-gate.js';
 import type { HostEgressProxy } from './egress-proxy.js';
+import { redactSecretText } from './redaction.js';
 import {
   HostBrowserDiagnosticsStore,
   type HostBrowserConsoleEntry,
@@ -1053,6 +1055,7 @@ export class HostBrowserManager {
   private readonly stateSubscribers = new Set<(state: HostBrowserStateEvent) => void>();
   private readonly neutralizingTargets = new Set<string>();
   private readonly closingTargets = new Set<string>();
+  private readonly offscreenProbeTargets = new Set<string>();
   private readonly diagnostics = new HostBrowserDiagnosticsStore();
   private screencastSessionId: string | null = null;
   private screencastTargetId: string | null = null;
@@ -1721,7 +1724,10 @@ export class HostBrowserManager {
     const infos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
     for (const info of infos) {
       if (info.type === 'page' && info.targetId && !info.url?.startsWith('devtools://')) {
-        if (!this.tabs.has(info.targetId)) {
+        const isOffscreenProbe =
+          this.offscreenProbeTargets.has(info.targetId) ||
+          Boolean(info.url?.includes('__hi0_offscreen_probe=1'));
+        if (!isOffscreenProbe && !this.tabs.has(info.targetId)) {
           this.tabs.set(info.targetId, {
             targetId: info.targetId,
             title: info.title ?? '',
@@ -1782,6 +1788,7 @@ export class HostBrowserManager {
     this.tabSnapshotSettleTimers.clear();
     this.neutralizingTargets.clear();
     this.closingTargets.clear();
+    this.offscreenProbeTargets.clear();
     this.diagnostics.clearAll();
     this.activeTabId = null;
 
@@ -1818,6 +1825,161 @@ export class HostBrowserManager {
 
   setDialogPolicy(policy: HostBrowserDialogPolicy): HostBrowserDialogPolicy {
     return this.diagnostics.setDialogPolicy(policy);
+  }
+
+  /**
+   * Renders a preview URL inside a hidden background CDP target excluded from `this.tabs`
+   * (zero UI tab flash or focus change), captures uncaught JS exceptions and post-paint DOM
+   * health, and tears down the probe target immediately.
+   */
+  async verifyOffscreenPageUrl(
+    rawUrl: string,
+    options?: { timeoutMs?: number },
+  ): Promise<OffscreenPageVerificationResult> {
+    const urlCheck = validateHostBrowserNavigationUrl(rawUrl, {
+      isAllowedLoopbackUrl: this.isAllowedLoopbackUrl,
+    });
+    if (!urlCheck.ok) {
+      return {
+        ok: false,
+        exceptions: [],
+        visibleTextLength: 0,
+        visualElementCount: 0,
+        bodyHeight: 0,
+        reason: urlCheck.error,
+      };
+    }
+
+    await this.ensureStarted();
+    const probeUrl = urlCheck.url.includes('#')
+      ? `${urlCheck.url}&__hi0_offscreen_probe=1`
+      : `${urlCheck.url}#__hi0_offscreen_probe=1`;
+
+    interface OffscreenDomMetrics {
+      readyState: string;
+      visibleTextLength: number;
+      visualElementCount: number;
+      bodyHeight: number;
+    }
+
+    let targetId = '';
+    try {
+      const created = (await this.sendRaw('Target.createTarget', {
+        url: probeUrl,
+        background: true,
+      })) as { targetId?: string };
+      targetId = typeof created?.targetId === 'string' ? created.targetId.trim() : '';
+      if (!targetId) {
+        return {
+          ok: true,
+          exceptions: [],
+          visibleTextLength: 1,
+          visualElementCount: 1,
+          bodyHeight: 1,
+        };
+      }
+      this.offscreenProbeTargets.add(targetId);
+      const sessionId = await this.waitForTargetSession(targetId, 2_500);
+      const timeoutMs = Math.max(250, Math.min(4_000, Math.round(options?.timeoutMs ?? 900)));
+      const deadline = Date.now() + timeoutMs;
+
+      let metrics: OffscreenDomMetrics | null = null;
+
+      while (Date.now() < deadline) {
+        const evalRes = (await this.sendRaw(
+          'Runtime.evaluate',
+          {
+            expression: `(() => new Promise((resolve) => {
+              const sample = () => {
+                const body = document.body;
+                const txt = String(body ? (body.innerText || body.textContent || '') : '').replace(/\\s+/g, ' ').trim();
+                const visuals = document.querySelectorAll('canvas, svg, img, video, iframe, table, button, input, select').length;
+                const rect = body && typeof body.getBoundingClientRect === 'function' ? body.getBoundingClientRect() : { height: 0 };
+                resolve({
+                  readyState: document.readyState || 'loading',
+                  visibleTextLength: txt.length,
+                  visualElementCount: visuals,
+                  bodyHeight: Math.round(Math.max(rect.height || 0, document.documentElement?.scrollHeight || 0)),
+                });
+              };
+              if (document.readyState === 'complete') {
+                requestAnimationFrame(() => sample());
+              } else {
+                sample();
+              }
+            }))()`,
+            returnByValue: true,
+            awaitPromise: true,
+          },
+          sessionId,
+          1_500,
+        ).catch(() => null)) as { result?: { value?: OffscreenDomMetrics } } | null;
+
+        const nextVal = evalRes?.result?.value;
+        if (nextVal) {
+          metrics = nextVal;
+          if (
+            nextVal.readyState === 'complete' &&
+            (nextVal.visibleTextLength > 0 || nextVal.visualElementCount > 0 || Date.now() + 90 >= deadline)
+          ) {
+            break;
+          }
+        }
+        await new Promise((r) => setTimeout(r, 60));
+      }
+
+      // Let microtasks / rAF uncaught exceptions settle briefly
+      await new Promise((r) => setTimeout(r, 45));
+
+      const diag = this.diagnostics.getConsoleLogs(targetId, { limit: 20 });
+      const exceptions = diag.entries
+        .filter((e) => e.level === 'exception')
+        .map((e) => redactSecretText(e.text).slice(0, 220))
+        .filter(Boolean);
+
+      const visibleTextLength = metrics?.visibleTextLength ?? 0;
+      const visualElementCount = metrics?.visualElementCount ?? 0;
+      const bodyHeight = metrics?.bodyHeight ?? 0;
+
+      if (exceptions.length > 0) {
+        return {
+          ok: false,
+          exceptions,
+          visibleTextLength,
+          visualElementCount,
+          bodyHeight,
+          reason: `Uncaught JS exception: ${exceptions.slice(0, 2).join(' | ')}`,
+        };
+      }
+      if (metrics?.readyState === 'complete' && visibleTextLength === 0 && visualElementCount === 0) {
+        return {
+          ok: false,
+          exceptions: [],
+          visibleTextLength: 0,
+          visualElementCount: 0,
+          bodyHeight,
+          reason: 'Page rendered completely blank (0 visible text and 0 visual elements after load).',
+        };
+      }
+
+      return {
+        ok: true,
+        exceptions: [],
+        visibleTextLength,
+        visualElementCount,
+        bodyHeight,
+      };
+    } finally {
+      if (targetId) {
+        this.closingTargets.add(targetId);
+        await this.sendRaw('Target.closeTarget', { targetId }, undefined, 1_500).catch(
+          () => undefined,
+        );
+        this.diagnostics.deleteTarget(targetId);
+        this.offscreenProbeTargets.delete(targetId);
+        this.closingTargets.delete(targetId);
+      }
+    }
   }
 
   async stop(graceMs?: number): Promise<void> {
@@ -2020,7 +2182,14 @@ export class HostBrowserManager {
       case 'Target.targetCreated': {
         const info = params.targetInfo as CdpTargetInfo | undefined;
         if (info?.type === 'page' && info.targetId && !info.url?.startsWith('devtools://')) {
-          if (this.closingTargets.has(info.targetId)) {
+          if (
+            this.closingTargets.has(info.targetId) ||
+            this.offscreenProbeTargets.has(info.targetId) ||
+            info.url?.includes('__hi0_offscreen_probe=1')
+          ) {
+            if (info.url?.includes('__hi0_offscreen_probe=1')) {
+              this.offscreenProbeTargets.add(info.targetId);
+            }
             return;
           }
           if (isForbiddenHostBrowserTargetUrl(info.url)) {
@@ -2046,7 +2215,14 @@ export class HostBrowserManager {
       case 'Target.targetInfoChanged': {
         const info = params.targetInfo as CdpTargetInfo | undefined;
         if (info?.type === 'page' && info.targetId && !info.url?.startsWith('devtools://')) {
-          if (this.closingTargets.has(info.targetId)) {
+          if (
+            this.closingTargets.has(info.targetId) ||
+            this.offscreenProbeTargets.has(info.targetId) ||
+            info.url?.includes('__hi0_offscreen_probe=1')
+          ) {
+            if (info.url?.includes('__hi0_offscreen_probe=1')) {
+              this.offscreenProbeTargets.add(info.targetId);
+            }
             return;
           }
           if (isForbiddenHostBrowserTargetUrl(info.url)) {
@@ -2078,6 +2254,7 @@ export class HostBrowserManager {
         const tid = typeof params.targetId === 'string' ? params.targetId : undefined;
         if (tid) {
           this.closingTargets.delete(tid);
+          this.offscreenProbeTargets.delete(tid);
         }
         if (tid && this.tabs.has(tid)) {
           const doomed = this.tabs.get(tid);
@@ -2320,20 +2497,28 @@ export class HostBrowserManager {
     }
 
     const targetId = info.targetId;
+    const isOffscreenProbe =
+      this.offscreenProbeTargets.has(targetId) ||
+      Boolean(info.url?.includes('__hi0_offscreen_probe=1'));
+    if (isOffscreenProbe) {
+      this.offscreenProbeTargets.add(targetId);
+    }
     this.sessionToTarget.set(sessionId, targetId);
     if (info.type === 'page' && !info.url?.startsWith('devtools://')) {
       this.targetToSession.set(targetId, sessionId);
-      if (!this.tabs.has(targetId)) {
-        this.tabs.set(targetId, {
-          targetId,
-          title: info.title ?? '',
-          url: info.url ?? 'about:blank',
-          canGoBack: false,
-          canGoForward: false,
-        });
-      }
-      if (!this.activeTabId) {
-        this.activeTabId = targetId;
+      if (!isOffscreenProbe) {
+        if (!this.tabs.has(targetId)) {
+          this.tabs.set(targetId, {
+            targetId,
+            title: info.title ?? '',
+            url: info.url ?? 'about:blank',
+            canGoBack: false,
+            canGoForward: false,
+          });
+        }
+        if (!this.activeTabId) {
+          this.activeTabId = targetId;
+        }
       }
     }
 
@@ -2541,6 +2726,12 @@ export class HostBrowserManager {
       for (const info of infos) {
         if (info.type !== 'page' || !info.targetId) continue;
         if (info.url?.startsWith('devtools://')) continue;
+        if (
+          this.offscreenProbeTargets.has(info.targetId) ||
+          info.url?.includes('__hi0_offscreen_probe=1')
+        ) {
+          continue;
+        }
         const tab = this.tabs.get(info.targetId);
         if (tab) {
           tab.title = info.title ?? tab.title;

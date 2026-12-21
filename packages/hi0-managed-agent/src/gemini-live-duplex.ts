@@ -130,6 +130,7 @@ export interface GeminiLiveBrowserActionInput {
   text?: string;
   direction?: 'down' | 'up';
   amount?: number;
+  confirm?: boolean;
 }
 
 export interface GeminiLiveDesktopInput {
@@ -139,6 +140,7 @@ export interface GeminiLiveDesktopInput {
   x?: number;
   y?: number;
   text?: string;
+  confirm?: boolean;
 }
 
 export interface GeminiLiveSynthesizeUiInput {
@@ -382,6 +384,10 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
           type: 'number',
           description: 'Scroll distance in pixels (default 560).',
         },
+        confirm: {
+          type: 'boolean',
+          description: 'Set true only after user explicitly confirms an irreversible delete, payment, or send action.',
+        },
       },
       required: ['action'],
     },
@@ -413,6 +419,10 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         text: {
           type: 'string',
           description: 'Text to type.',
+        },
+        confirm: {
+          type: 'boolean',
+          description: 'Set true only after user explicitly confirms an irreversible delete, payment, or send action.',
         },
       },
       required: ['action'],
@@ -2036,12 +2046,14 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         args.direction === 'up' ? 'up' : args.direction === 'down' ? 'down' : undefined;
       const amount =
         typeof args.amount === 'number' && Number.isFinite(args.amount) ? args.amount : undefined;
+      const confirm = args.confirm === true ? true : undefined;
       return this.options.workerBridge.browserAction({
         sessionId,
         action: rawAction as GeminiLiveBrowserActionKind,
         ...(text ? { text } : {}),
         ...(direction ? { direction } : {}),
         ...(amount !== undefined ? { amount } : {}),
+        ...(confirm ? { confirm } : {}),
       });
     }
 
@@ -2068,6 +2080,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       const x = typeof args.x === 'number' && Number.isFinite(args.x) ? args.x : undefined;
       const y = typeof args.y === 'number' && Number.isFinite(args.y) ? args.y : undefined;
       const text = typeof args.text === 'string' ? args.text : undefined;
+      const confirm = args.confirm === true ? true : undefined;
       return this.options.workerBridge.desktopInput({
         sessionId,
         action: rawAction as GeminiLiveDesktopInputActionKind,
@@ -2075,6 +2088,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         ...(x !== undefined ? { x } : {}),
         ...(y !== undefined ? { y } : {}),
         ...(text !== undefined ? { text } : {}),
+        ...(confirm ? { confirm } : {}),
       });
     }
 
