@@ -483,6 +483,7 @@ export function createManagedLiveWebSocketController(
     const connectedAtMs = Date.now();
     let firstMicFrameMs = -1;
     let firstNonZeroMicMs = -1;
+    let firstAudioOutLogged = false;
     let preReadyMicBytes = 0;
     let upstreamReadyLogged = false;
     let stageVisionTimer: ReturnType<typeof setInterval> | null = null;
@@ -1710,6 +1711,12 @@ export function createManagedLiveWebSocketController(
                     ev.frame.pcm16.byteOffset,
                     ev.frame.pcm16.byteLength,
                   );
+            if (!firstAudioOutLogged) {
+              firstAudioOutLogged = true;
+              console.log(
+                `[hi0-live] first_audio_out session=${activeSessionId} bytes=${bytes.byteLength} rate=${ev.frame.sampleRateHz} binary=true`,
+              );
+            }
             try {
               clientWs.send(bytes, { binary: true });
             } catch {
@@ -1724,6 +1731,12 @@ export function createManagedLiveWebSocketController(
                     ev.frame.pcm16.byteOffset,
                     ev.frame.pcm16.byteLength,
                   ).toString('base64');
+            if (!firstAudioOutLogged) {
+              firstAudioOutLogged = true;
+              console.log(
+                `[hi0-live] first_audio_out session=${activeSessionId} b64Len=${b64.length} rate=${ev.frame.sampleRateHz} binary=false`,
+              );
+            }
             sendSafeJson(clientWs, {
               type: 'audio.output',
               sessionId: activeSessionId,
@@ -2114,6 +2127,22 @@ export function createManagedLiveWebSocketController(
             );
           }
         }
+      } else if (msgType === 'client.audio_diag') {
+        const stage = typeof parsed.stage === 'string' ? parsed.stage.slice(0, 32) : 'unknown';
+        const ctxState = typeof parsed.ctxState === 'string' ? parsed.ctxState.slice(0, 24) : 'none';
+        const sampleRate = typeof parsed.sampleRate === 'number' ? Math.round(parsed.sampleRate) : 0;
+        const t = typeof parsed.currentTime === 'number' ? parsed.currentTime.toFixed(3) : '-1';
+        const enq = typeof parsed.enqueuedChunks === 'number' ? parsed.enqueuedChunks : 0;
+        const sched = typeof parsed.scheduledSources === 'number' ? parsed.scheduledSources : 0;
+        const gain = typeof parsed.playbackGain === 'number' ? parsed.playbackGain.toFixed(2) : '-1';
+        const spkRms = typeof parsed.speakerRms === 'number' ? parsed.speakerRms.toFixed(4) : '0';
+        const micRms = typeof parsed.micRms === 'number' ? parsed.micRms.toFixed(4) : '0';
+        const amb = typeof parsed.ambientFloor === 'number' ? parsed.ambientFloor.toFixed(4) : '0';
+        const bargeIn = typeof parsed.bargeInCount === 'number' ? parsed.bargeInCount : 0;
+        const extra = typeof parsed.detail === 'string' ? ` ${parsed.detail.slice(0, 80)}` : '';
+        console.log(
+          `[hi0-live] client_audio session=${activeSessionId} stage=${stage} ctx=${ctxState} rate=${sampleRate} t=${t} enq=${enq} sched=${sched} gain=${gain} spkRms=${spkRms} micRms=${micRms} amb=${amb} bargeIn=${bargeIn}${extra}`,
+        );
       } else if (msgType === 'ping') {
         sendSafeJson(clientWs, {
           type: 'pong',

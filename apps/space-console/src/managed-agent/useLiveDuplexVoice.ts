@@ -487,6 +487,17 @@ export function useLiveDuplexVoice(
     timer: ReturnType<typeof setTimeout>;
   } | null>(null);
   const closingAudioCtxPromiseRef = useRef<Promise<void> | null>(null);
+  const audioDiagRef = useRef<{
+    enqueuedChunks: number;
+    bargeInCount: number;
+    firstAudioOutCtxTime: number | null;
+    tickTimer: ReturnType<typeof setTimeout> | null;
+  }>({
+    enqueuedChunks: 0,
+    bargeInCount: 0,
+    firstAudioOutCtxTime: null,
+    tickTimer: null,
+  });
   const workletLoadedCtxRef = useRef<AudioContext | null>(null);
   const prewarmedMicRef = useRef<{
     promise: Promise<MediaStream>;
@@ -640,8 +651,34 @@ export function useLiveDuplexVoice(
       },
       onBargeIn: (reason) => {
         if (!mountedRef.current) return;
+        audioDiagRef.current.bargeInCount += 1;
         setStatus((prev) => (prev === 'speaking' ? 'listening' : prev));
         finalizeAssistantCaption();
+        const diagSock = wsRef.current;
+        if (diagSock && diagSock.readyState === WebSocket.OPEN) {
+          const ctx = audioCtxRef.current;
+          try {
+            diagSock.send(
+              JSON.stringify({
+                type: 'client.audio_diag',
+                stage: 'barge_in',
+                ctxState: ctx?.state ?? 'none',
+                sampleRate: ctx?.sampleRate ?? 0,
+                currentTime: ctx?.currentTime ?? -1,
+                enqueuedChunks: audioDiagRef.current.enqueuedChunks,
+                scheduledSources: schedulerRef.current?.scheduledSourceCount ?? 0,
+                playbackGain: playbackGainRef.current?.gain.value ?? -1,
+                speakerRms: 0,
+                micRms: micRmsRef.current,
+                ambientFloor: schedulerRef.current?.ambientNoiseFloorRms ?? 0,
+                bargeInCount: audioDiagRef.current.bargeInCount,
+                detail: `reason=${reason}`,
+              }),
+            );
+          } catch {
+            // Ignore send race
+          }
+        }
         if (reason === 'sustained_speech' || reason === 'asr_transcript') {
           const sock = wsRef.current;
           const now = Date.now();
@@ -676,6 +713,36 @@ export function useLiveDuplexVoice(
     analyser.getFloatTimeDomainData(buf as Float32Array<ArrayBuffer>);
     return computeRmsEnergy(buf);
   }, []);
+
+  const sendClientAudioDiag = useCallback(
+    (stage: string, detail?: string) => {
+      const sock = wsRef.current;
+      if (!sock || sock.readyState !== WebSocket.OPEN) return;
+      const ctx = audioCtxRef.current;
+      try {
+        sock.send(
+          JSON.stringify({
+            type: 'client.audio_diag',
+            stage,
+            ctxState: ctx?.state ?? 'none',
+            sampleRate: ctx?.sampleRate ?? 0,
+            currentTime: ctx?.currentTime ?? -1,
+            enqueuedChunks: audioDiagRef.current.enqueuedChunks,
+            scheduledSources: schedulerRef.current?.scheduledSourceCount ?? 0,
+            playbackGain: playbackGainRef.current?.gain.value ?? -1,
+            speakerRms: sampleCurrentSpeakerRms(),
+            micRms: micRmsRef.current,
+            ambientFloor: schedulerRef.current?.ambientNoiseFloorRms ?? 0,
+            bargeInCount: audioDiagRef.current.bargeInCount,
+            ...(detail ? { detail } : {}),
+          }),
+        );
+      } catch {
+        // Ignore send race
+      }
+    },
+    [sampleCurrentSpeakerRms],
+  );
 
   const cancelPrewarmMic = useCallback(() => {
     const entry = prewarmedMicRef.current;
@@ -781,6 +848,13 @@ export function useLiveDuplexVoice(
         clearInterval(pumpTimerRef.current);
         pumpTimerRef.current = null;
       }
+      if (audioDiagRef.current.tickTimer) {
+        clearTimeout(audioDiagRef.current.tickTimer);
+        audioDiagRef.current.tickTimer = null;
+      }
+      audioDiagRef.current.enqueuedChunks = 0;
+      audioDiagRef.current.bargeInCount = 0;
+      audioDiagRef.current.firstAudioOutCtxTime = null;
       clearCaptionFadeTimers();
       preOpenMicBufferRef.current.clear();
       preAudioCtxOutputQueueRef.current.length = 0;
@@ -942,9 +1016,29 @@ export function useLiveDuplexVoice(
       }
       const samples = decodePcm16ToFloat32(rawPcm);
       if (samples.length === 0) return;
+      audioDiagRef.current.enqueuedChunks += 1;
       schedulerRef.current?.enqueuePcm(samples, sampleRateHz);
+      if (audioDiagRef.current.enqueuedChunks === 1) {
+        const t0 = ctx.currentTime;
+        audioDiagRef.current.firstAudioOutCtxTime = t0;
+        sendClientAudioDiag('first_audio_out', `samples=${samples.length} inRate=${sampleRateHz}`);
+        if (audioDiagRef.current.tickTimer) {
+          clearTimeout(audioDiagRef.current.tickTimer);
+        }
+        audioDiagRef.current.tickTimer = setTimeout(() => {
+          audioDiagRef.current.tickTimer = null;
+          const liveCtx = audioCtxRef.current;
+          if (!liveCtx || liveCtx !== ctx || !mountedRef.current) return;
+          const dt = liveCtx.currentTime - t0;
+          const stalled = liveCtx.state !== 'running' || dt <= 0.002;
+          if (stalled && liveCtx.state !== 'closed') {
+            void liveCtx.resume().catch(() => undefined);
+          }
+          sendClientAudioDiag('tick_after_audio', `dt=${dt.toFixed(3)} stalled=${stalled}`);
+        }, 700);
+      }
     },
-    [],
+    [sendClientAudioDiag],
   );
 
   const start = useCallback(
@@ -1055,6 +1149,9 @@ export function useLiveDuplexVoice(
         if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
         flushPreOpenMicBuffer();
         sendActiveDeliverableContext();
+        if (audioCtxRef.current) {
+          sendClientAudioDiag('init_on_ws_open', `prewarm=${Boolean(claimedPrewarm)}`);
+        }
       };
 
       const sendMicPcmBuffer = (pcmBuffer: ArrayBuffer) => {
@@ -1488,20 +1585,17 @@ export function useLiveDuplexVoice(
       }
       audioCtxRef.current = ctx;
 
-      // Play the warm felt-glass wake chime directly on this single post-getUserMedia AudioContext
-      // (bypasses analyserRef so it never trips speakerRms or barge-in detection).
-      playLiveVoiceChime('start', { audioCtx: ctx });
-
       // Auto-recover from any macOS WebKit `'interrupted'` / `'suspended'` CoreAudio route change
       ctx.onstatechange = () => {
         if (
           startEpochRef.current === myEpoch &&
           mountedRef.current &&
-          audioCtxRef.current === ctx &&
-          ctx.state !== 'running' &&
-          ctx.state !== 'closed'
+          audioCtxRef.current === ctx
         ) {
-          void ctx.resume().catch(() => undefined);
+          sendClientAudioDiag('ctx_state');
+          if (ctx.state !== 'running' && ctx.state !== 'closed') {
+            void ctx.resume().catch(() => undefined);
+          }
         }
       };
 
@@ -1650,6 +1744,15 @@ export function useLiveDuplexVoice(
         }
       }
 
+      // Play the warm felt-glass wake chime strictly AFTER the full duplex AudioContext graph
+      // (playbackGain + analyser + micSource + muteMonitor + capture tap) is wired so macOS WebKit
+      // CoreAudio VoiceProcessingIO never reconfigures the render graph mid-oscillator.
+      const chimePlayed = playLiveVoiceChime('start', { audioCtx: ctx });
+      sendClientAudioDiag(
+        'init',
+        `chime=${chimePlayed} prewarm=${Boolean(claimedPrewarm)}`,
+      );
+
       // Microphone + lossless pre-roll buffer are now open and recording every spoken syllable!
       setStatus((prev) =>
         schedulerRef.current?.isOutputActive()
@@ -1690,6 +1793,7 @@ export function useLiveDuplexVoice(
       preferredModel,
       releaseAllResources,
       sampleCurrentSpeakerRms,
+      sendClientAudioDiag,
       sessionId,
       status,
       updateAssistantCaption,
