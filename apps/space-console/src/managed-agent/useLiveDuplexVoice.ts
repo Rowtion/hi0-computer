@@ -10,6 +10,7 @@ import {
   type Hi0ClientVoiceId,
   type LiveSubtitleStyle,
 } from './live-subtitle-style';
+import { playLiveVoiceChime } from './live-voice-chime';
 import {
   dismissSpatialDeliverable,
   getSpatialDeliverable,
@@ -481,6 +482,11 @@ export function useLiveDuplexVoice(
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const closingAudioCtxRef = useRef<{
+    ctx: AudioContext;
+    timer: ReturnType<typeof setTimeout>;
+  } | null>(null);
+  const closingAudioCtxPromiseRef = useRef<Promise<void> | null>(null);
   const workletLoadedCtxRef = useRef<AudioContext | null>(null);
   const prewarmedMicRef = useRef<{
     promise: Promise<MediaStream>;
@@ -692,6 +698,19 @@ export function useLiveDuplexVoice(
     }
   }, []);
 
+  const closeAudioContextTracked = useCallback((ctx: AudioContext) => {
+    if (ctx.state === 'closed') return;
+    const p = ctx
+      .close()
+      .catch(() => undefined)
+      .finally(() => {
+        if (closingAudioCtxPromiseRef.current === p) {
+          closingAudioCtxPromiseRef.current = null;
+        }
+      });
+    closingAudioCtxPromiseRef.current = p;
+  }, []);
+
   const prewarmMic = useCallback(() => {
     if (
       !configured ||
@@ -699,6 +718,8 @@ export function useLiveDuplexVoice(
       status === 'listening' ||
       status === 'speaking' ||
       prewarmedMicRef.current ||
+      closingAudioCtxRef.current ||
+      closingAudioCtxPromiseRef.current ||
       typeof navigator === 'undefined' ||
       !navigator.mediaDevices?.getUserMedia
     ) {
@@ -743,9 +764,15 @@ export function useLiveDuplexVoice(
   }, [cancelPrewarmMic, configured, status]);
 
   const releaseAllResources = useCallback(
-    (opts?: { closeAudioContext?: boolean }) => {
+    (opts?: { closeAudioContext?: boolean; playStopChime?: boolean }) => {
       startEpochRef.current += 1;
       cancelPrewarmMic();
+      if (closingAudioCtxRef.current) {
+        clearTimeout(closingAudioCtxRef.current.timer);
+        const staleClosing = closingAudioCtxRef.current.ctx;
+        closingAudioCtxRef.current = null;
+        closeAudioContextTracked(staleClosing);
+      }
       if (meterRafRef.current) {
         cancelAnimationFrame(meterRafRef.current);
         meterRafRef.current = 0;
@@ -846,20 +873,28 @@ export function useLiveDuplexVoice(
 
       if (audioCtxRef.current) {
         const ctx = audioCtxRef.current;
+        audioCtxRef.current = null;
+        if (workletLoadedCtxRef.current === ctx) {
+          workletLoadedCtxRef.current = null;
+        }
         try {
           ctx.onstatechange = null;
         } catch {
           // Ignore
         }
-        if (opts?.closeAudioContext || ctx.state === 'closed') {
-          audioCtxRef.current = null;
-          if (workletLoadedCtxRef.current === ctx) {
-            workletLoadedCtxRef.current = null;
-          }
-          void ctx.close().catch(() => undefined);
+        // Always close the AudioContext when stopping so macOS WKWebView CoreAudio cleanly exits
+        // VoiceProcessingIO and never mutes ctx.destination on the next getUserMedia() session.
+        if (opts?.playStopChime && !opts.closeAudioContext && ctx.state === 'running') {
+          playLiveVoiceChime('stop', { audioCtx: ctx });
+          const timer = setTimeout(() => {
+            if (closingAudioCtxRef.current?.ctx === ctx) {
+              closingAudioCtxRef.current = null;
+            }
+            closeAudioContextTracked(ctx);
+          }, 240);
+          closingAudioCtxRef.current = { ctx, timer };
         } else {
-          // Keep AudioContext + compiled AudioWorklet warm (suspended) for <5ms reuse on next click!
-          void ctx.suspend().catch(() => undefined);
+          closeAudioContextTracked(ctx);
         }
       }
 
@@ -869,7 +904,7 @@ export function useLiveDuplexVoice(
       smoothedLevelRef.current = 0;
       lastReportedLevelRef.current = 0;
     },
-    [cancelPrewarmMic, clearCaptionFadeTimers],
+    [cancelPrewarmMic, clearCaptionFadeTimers, closeAudioContextTracked],
   );
 
   const clearLiveOutput = useCallback(() => {
@@ -878,7 +913,7 @@ export function useLiveDuplexVoice(
   }, []);
 
   const stop = useCallback(() => {
-    releaseAllResources();
+    releaseAllResources({ playStopChime: true });
     setLiveCanvasActivity({ phase: 'idle' });
     if (!mountedRef.current) return;
     setStatus('idle');
@@ -1389,6 +1424,17 @@ export function useLiveDuplexVoice(
         });
       };
 
+      // Wait for any previous AudioContext.close() (e.g. rapid stop->start or live voice hot-switch)
+      // to settle BEFORE calling getUserMedia(), so macOS WKWebView CoreAudio VoiceProcessingIO
+      // cleanly binds speaker output on the fresh AudioContext created right after getUserMedia().
+      if (!claimedPrewarm && closingAudioCtxPromiseRef.current) {
+        await Promise.race([
+          closingAudioCtxPromiseRef.current,
+          new Promise<void>((resolve) => setTimeout(resolve, 180)),
+        ]);
+        if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+      }
+
       // Acquire microphone stream FIRST before constructing/resuming AudioContext so macOS CoreAudio
       // activates VoiceProcessingIO duplex mode without interrupting or muting ctx.destination!
       // Reuses pointerdown-prewarmed stream when available to shave 150-250ms off hardware wake.
@@ -1418,11 +1464,9 @@ export function useLiveDuplexVoice(
 
       let ctx: AudioContext;
       try {
-        const existingCtx = audioCtxRef.current;
-        ctx =
-          existingCtx && existingCtx.state !== 'closed'
-            ? existingCtx
-            : new AudioCtxCtor();
+        // Always create a fresh AudioContext STRICTLY AFTER getUserMedia() so macOS WKWebView
+        // CoreAudio VoiceProcessingIO duplex mode never mutes ctx.destination speaker playback.
+        ctx = new AudioCtxCtor();
         if (ctx.state !== 'running') {
           await ctx.resume().catch(() => undefined);
         }
@@ -1436,10 +1480,17 @@ export function useLiveDuplexVoice(
       }
 
       if (startEpochRef.current !== myEpoch || !mountedRef.current) {
-        releaseAllResources();
+        if (ctx.state !== 'closed') {
+          void ctx.close().catch(() => undefined);
+        }
+        releaseAllResources({ closeAudioContext: true });
         return;
       }
       audioCtxRef.current = ctx;
+
+      // Play the warm felt-glass wake chime directly on this single post-getUserMedia AudioContext
+      // (bypasses analyserRef so it never trips speakerRms or barge-in detection).
+      playLiveVoiceChime('start', { audioCtx: ctx });
 
       // Auto-recover from any macOS WebKit `'interrupted'` / `'suspended'` CoreAudio route change
       ctx.onstatechange = () => {
@@ -1498,11 +1549,8 @@ export function useLiveDuplexVoice(
       muteMonitorGainRef.current = muteMonitor;
 
       // Attach microphone capture IMMEDIATELY (0ms async delay):
-      // - If AudioWorklet is already compiled on the reused warm AudioContext, attach AudioWorkletNode synchronously!
-      // - Otherwise attach a low-latency 512-sample (~11ms) ScriptProcessorNode tap immediately so syllable #1
-      //   enters PreOpenMicAudioBuffer on frame 0 while AudioWorklet compiles once in the background.
-      // NOTE: Intentionally do NOT play a startup speaker beep into ctx.destination, which would trigger
-      // macOS CoreAudio VoiceProcessingIO AEC suppression right as the user says their opening words.
+      // Attach a low-latency 512-sample (~11ms) ScriptProcessorNode tap immediately so syllable #1
+      // enters PreOpenMicAudioBuffer on frame 0 while AudioWorklet compiles in the background.
       let workletActive = false;
       const attachWorkletNode = () => {
         const workletNode = new AudioWorkletNode(ctx, 'hi0-live-mic-capture');

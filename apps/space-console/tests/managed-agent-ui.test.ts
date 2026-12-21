@@ -2342,4 +2342,27 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
   assert.match(liveDockHtml, /hi0-voice-ambient__canvas/);
   assert.match(liveDockHtml, /data-status="speaking"/);
   assert.doesNotMatch(liveDockHtml, /hi0-spirit-orb-voice-halo/);
+
+  // 5. macOS WKWebView CoreAudio VoiceProcessingIO guardrail:
+  // Neither live-voice-chime.ts nor SpiritOrbDock.tsx may allocate or trigger an AudioContext
+  // before getUserMedia() — chimes must run strictly on the single post-getUserMedia AudioContext.
+  const { readFileSync } = await import('node:fs');
+  const chimeSource = readFileSync(
+    new URL('../src/managed-agent/live-voice-chime.ts', import.meta.url),
+    'utf8',
+  );
+  const dockSource = readFileSync(
+    new URL('../src/managed-agent/SpiritOrbDock.tsx', import.meta.url),
+    'utf8',
+  );
+  assert.doesNotMatch(
+    chimeSource,
+    /new\s+(?:AudioContext|webkitAudioContext|Ctor)\s*\(/,
+    'live-voice-chime must never instantiate its own AudioContext before getUserMedia',
+  );
+  assert.doesNotMatch(
+    dockSource,
+    /playLiveVoiceChime/,
+    'SpiritOrbDock must not play chimes prior to getUserMedia inside click handlers',
+  );
 });

@@ -25,7 +25,6 @@ import {
   useLiveSubtitleStyle,
   type LiveSubtitleStyle,
 } from './live-subtitle-style';
-import { playLiveVoiceChime } from './live-voice-chime';
 import { LiveSubtitleOverlay } from './LiveSubtitleOverlay';
 import { LiveVoiceAmbientOverlay } from './LiveVoiceAmbientOverlay';
 import { ManagedMarkdown } from './ManagedMarkdown';
@@ -729,8 +728,6 @@ export function SpiritOrbDock({
       onOpenAgentSettings();
       return;
     }
-    // Immediate t=0ms tactile harmonic chime inside user gesture (separate AudioContext; zero AEC interference)
-    playLiveVoiceChime(effectiveLiveVoiceActive ? 'stop' : 'start');
     if (onToggleLiveVoice) {
       onToggleLiveVoice();
       return;

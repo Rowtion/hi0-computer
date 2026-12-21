@@ -1,13 +1,14 @@
 /**
  * Tactile felt-glass harmonic chime synthesizer for Live Duplex Voice activation & deactivation.
  *
- * Acoustic design:
- * - Warm mid-register harmonic voicing (D4 / A4 / E5) instead of harsh high-pitched notification beeps.
- * - Subtle 16ms organic pitch micro-glide + twin gently detuned voices (±3 cents) + dynamic
- *   low-pass warmth sweep (2100 Hz -> 850 Hz) so it sounds like a soft felt mallet on frosted glass.
- * - Runs on its own isolated UI AudioContext (never touching the duplex mic/playback AudioContext
- *   or speaker RMS analyser) and finishes cleanly in <= 260ms at gentle gain (<= 0.11) so macOS
- *   CoreAudio VoiceProcessingIO AEC never clips the user's opening syllables.
+ * Acoustic & macOS WKWebView CoreAudio design:
+ * - Warm mid-register harmonic voicing (D4 / A4 / E5) with subtle 16ms organic pitch micro-glide,
+ *   twin gently detuned voices (±3 cents), and dynamic low-pass warmth sweep (2350 Hz -> 920 Hz).
+ * - NEVER allocates its own standalone `AudioContext` before `getUserMedia()`: on macOS WKWebView,
+ *   having an active `AudioContext` before `getUserMedia({ echoCancellation: true })` engages CoreAudio
+ *   `VoiceProcessingIO` duplex mode silently mutes `ctx.destination` speaker playback!
+ * - Always schedules strictly on the single duplex `AudioContext` AFTER `getUserMedia()` succeeds
+ *   (wired directly to `ctx.destination`, bypassing the speaker RMS analyser) so playback is 100% audible.
  */
 
 export type LiveVoiceChimeKind = 'start' | 'stop';
@@ -118,25 +119,6 @@ export interface ChimeAudioContextLike {
   createBiquadFilter?(): ChimeBiquadFilterLike;
 }
 
-let sharedChimeCtx: AudioContext | null = null;
-
-function getOrCreateSharedChimeContext(): AudioContext | null {
-  if (typeof window === 'undefined') return null;
-  if (sharedChimeCtx && sharedChimeCtx.state !== 'closed') {
-    return sharedChimeCtx;
-  }
-  const Ctor =
-    window.AudioContext ??
-    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!Ctor) return null;
-  try {
-    sharedChimeCtx = new Ctor();
-    return sharedChimeCtx;
-  } catch {
-    return null;
-  }
-}
-
 function scheduleChimeSteps(
   ctx: ChimeAudioContextLike,
   kind: LiveVoiceChimeKind,
@@ -197,7 +179,7 @@ function scheduleChimeSteps(
       };
     }
 
-    // Soft glass harmonic shimmer (14% amplitude, faster velvet decay)
+    // Soft glass harmonic shimmer (11% amplitude, faster velvet decay)
     const shimmerOsc = ctx.createOscillator();
     const shimmerGain = ctx.createGain();
     const shimmerEnd = t0 + step.durationSec * 0.64;
@@ -235,10 +217,9 @@ function scheduleChimeSteps(
 
 export function playLiveVoiceChime(
   kind: LiveVoiceChimeKind,
-  opts?: { audioCtx?: ChimeAudioContextLike | null },
+  opts: { audioCtx: ChimeAudioContextLike | null | undefined },
 ): boolean {
-  const ctx: ChimeAudioContextLike | null =
-    opts?.audioCtx !== undefined ? opts.audioCtx : getOrCreateSharedChimeContext();
+  const ctx = opts.audioCtx ?? null;
   if (!ctx || ctx.state === 'closed') return false;
 
   const steps = LIVE_VOICE_CHIME_PRESETS[kind];
