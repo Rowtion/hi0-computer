@@ -329,6 +329,7 @@
   "managed.orb.attachFile": "添加图片或文件到工作区",
   "managed.orb.dropHint": "松开即可放入 Hi0 工作区",
   "managed.orb.stagedInWorkspace": "已放入 {{count}} 个文件到工作区",
+  "managed.orb.deliveredAria": "已传达给 Hi0",
   "managed.duplex.modeAria": "运行中发送模式",
   "managed.duplex.ask": "旁路问",
   "managed.duplex.steer": "改向",

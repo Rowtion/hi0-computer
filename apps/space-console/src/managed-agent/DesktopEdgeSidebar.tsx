@@ -1292,70 +1292,7 @@ export function DesktopEdgeSidebar({
                 </section>
               ) : null}
 
-              {/* Section 1: Lightweight Linear/Arc Single-Row Sessions */}
-              <section
-                className="hi0-dsidebar__section"
-                data-sidebar-section="sessions"
-                aria-label={t('managed.sidebar.tabSessions')}
-              >
-                <div className="hi0-dsidebar__section-head">
-                  <span className="hi0-dsidebar__section-title">
-                    {t('managed.sidebar.tabSessions')}
-                    {activeTotalCount > 0 ? (
-                      <span className="hi0-dsidebar__tab-dot" aria-hidden="true" />
-                    ) : null}
-                  </span>
-                  <div className="hi0-dsidebar__section-tools">
-                    {orderedHomeSessions.length > 6 ? (
-                      <button
-                        type="button"
-                        className="hi0-dsidebar__section-link"
-                        data-action="drill-sessions"
-                        onClick={() => handleSetView('sessions')}
-                      >
-                        {t('managed.sidebar.viewAllCount', { count: orderedHomeSessions.length })}
-                      </button>
-                    ) : null}
-                    <Tooltip content={t('managed.orb.newSession')}>
-                      <button
-                        type="button"
-                        className="hi0-dsidebar__section-icon-btn"
-                        data-action="new-session"
-                        aria-label={t('managed.orb.newSession')}
-                        onClick={() => {
-                          onOpenChange(false);
-                          onCreateNewSession();
-                        }}
-                      >
-                        <Plus size={13.5} aria-hidden="true" />
-                      </button>
-                    </Tooltip>
-                  </div>
-                </div>
-
-                {orderedHomeSessions.length === 0 ? (
-                  <button
-                    type="button"
-                    className="hi0-dsidebar__quiet-new-row"
-                    data-action="new-session-empty"
-                    onClick={() => {
-                      onOpenChange(false);
-                      onCreateNewSession();
-                    }}
-                  >
-                    <Plus size={13} aria-hidden="true" />
-                    <span>{t('managed.orb.newSession')}</span>
-                  </button>
-                ) : (
-                  <ul className="hi0-dsidebar__session-list hi0-dsidebar__session-list--compact">
-                    {orderedHomeSessions.slice(0, 6).map((sess) => renderSessionCard(sess, true))}
-                  </ul>
-                )}
-              </section>
-
-              <div className="hi0-dsidebar__divider" role="separator" />
-
-              {/* Section 2: Outputs Visual Thumbnail Cards matching SpaceOutputsBoard */}
+              {/* Section 1 (Primary): Outputs Visual Thumbnail Cards matching SpaceOutputsBoard */}
               <section
                 className="hi0-dsidebar__section hi0-dsidebar__section--grow"
                 data-sidebar-section="outputs"
@@ -1412,6 +1349,69 @@ export function DesktopEdgeSidebar({
                 ) : (
                   <ul className="hi0-dsidebar__gallery hi0-dsidebar__gallery--grid">
                     {sortedFileOutputs.slice(0, 8).map((item) => renderOutputCardItem(item, true))}
+                  </ul>
+                )}
+              </section>
+
+              <div className="hi0-dsidebar__divider" role="separator" />
+
+              {/* Section 2 (De-emphasized): Quiet Recent Sessions (ask the Agent directly or drill in if needed) */}
+              <section
+                className="hi0-dsidebar__section hi0-dsidebar__section--quiet"
+                data-sidebar-section="sessions"
+                aria-label={t('managed.sidebar.tabSessions')}
+              >
+                <div className="hi0-dsidebar__section-head">
+                  <span className="hi0-dsidebar__section-title">
+                    {t('managed.sidebar.tabSessions')}
+                    {activeTotalCount > 0 ? (
+                      <span className="hi0-dsidebar__tab-dot" aria-hidden="true" />
+                    ) : null}
+                  </span>
+                  <div className="hi0-dsidebar__section-tools">
+                    {orderedHomeSessions.length > 3 ? (
+                      <button
+                        type="button"
+                        className="hi0-dsidebar__section-link"
+                        data-action="drill-sessions"
+                        onClick={() => handleSetView('sessions')}
+                      >
+                        {t('managed.sidebar.viewAllCount', { count: orderedHomeSessions.length })}
+                      </button>
+                    ) : null}
+                    <Tooltip content={t('managed.orb.newSession')}>
+                      <button
+                        type="button"
+                        className="hi0-dsidebar__section-icon-btn"
+                        data-action="new-session"
+                        aria-label={t('managed.orb.newSession')}
+                        onClick={() => {
+                          onOpenChange(false);
+                          onCreateNewSession();
+                        }}
+                      >
+                        <Plus size={13.5} aria-hidden="true" />
+                      </button>
+                    </Tooltip>
+                  </div>
+                </div>
+
+                {orderedHomeSessions.length === 0 ? (
+                  <button
+                    type="button"
+                    className="hi0-dsidebar__quiet-new-row"
+                    data-action="new-session-empty"
+                    onClick={() => {
+                      onOpenChange(false);
+                      onCreateNewSession();
+                    }}
+                  >
+                    <Plus size={13} aria-hidden="true" />
+                    <span>{t('managed.orb.newSession')}</span>
+                  </button>
+                ) : (
+                  <ul className="hi0-dsidebar__session-list hi0-dsidebar__session-list--compact">
+                    {orderedHomeSessions.slice(0, 3).map((sess) => renderSessionCard(sess, true))}
                   </ul>
                 )}
               </section>

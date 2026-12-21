@@ -2359,7 +2359,6 @@ export function App() {
   const intelligentUiActions = useMemo<Hi0UiHostActionHandlers>(
     () => ({
       onSendPrompt: (prompt) => {
-        requestOrbStage('panel');
         void managedAgent.sendPrompt(prompt);
       },
       onLaunchApp: (rawAppId) => {
@@ -2746,7 +2745,6 @@ export function App() {
           onMoveWidgetSlot={(id, slot) => void desktopCustom.moveWidgetSlot(id, slot)}
           onClearWidgets={() => void desktopCustom.clearWidgets()}
           onSendPrompt={(prompt) => {
-            requestOrbStage('panel');
             void managedAgent.sendPrompt(prompt);
           }}
           onLaunchBrowser={() => {
@@ -3119,7 +3117,7 @@ export function App() {
         onDeleteSession={(sessionId) => managedAgent.deleteSession(sessionId)}
         onCreateNewSession={() => {
           void managedAgent.createNewSession();
-          requestOrbStage('panel');
+          requestOrbStage('capsule');
         }}
         onOpenAgentSettings={() => openSettingsAt('agent')}
         onOpenSystemSettings={() => setSettingsOpen(true)}

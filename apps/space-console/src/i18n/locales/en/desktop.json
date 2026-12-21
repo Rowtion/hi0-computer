@@ -329,6 +329,7 @@
   "managed.orb.attachFile": "Attach image or file to workspace",
   "managed.orb.dropHint": "Drop files into Hi0 workspace",
   "managed.orb.stagedInWorkspace": "{{count}} file(s) staged in workspace",
+  "managed.orb.deliveredAria": "Delivered to Hi0",
   "managed.duplex.modeAria": "Mid-run input mode",
   "managed.duplex.ask": "Ask",
   "managed.duplex.steer": "Steer",

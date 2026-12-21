@@ -2003,4 +2003,77 @@ test('Shell convergence: ambient top Dynamic Island hides during idle & built-in
     }),
   );
   assert.match(runningCapsuleHtml, /hi0-spirit-capsule__stop-btn/);
+
+  // Verify pure minimal typing capsule: only '+' attach button + unobstructed input (zero send button, orb avatar, or chat-history chevron)
+  const idleCapsuleHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: true,
+      initialStage: 'capsule',
+      session: {
+        id: 'sess_min_cap',
+        agentId: 'default-operator',
+        title: 'Quick check',
+        status: 'idle',
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        createdAt: 100,
+        updatedAt: 200,
+        messages: [
+          { id: 'm1', sessionId: 'sess_min_cap', role: 'user', text: 'Old question', createdAt: 110 },
+          { id: 'm2', sessionId: 'sess_min_cap', role: 'assistant', text: 'Old answer', createdAt: 120 },
+        ],
+      },
+      streaming: null,
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+    }),
+  );
+  assert.match(idleCapsuleHtml, /hi0-spirit-capsule__add-btn/);
+  assert.match(idleCapsuleHtml, /hi0-spirit-capsule__input/);
+  assert.doesNotMatch(idleCapsuleHtml, /hi0-spirit-capsule__send-btn/);
+  assert.doesNotMatch(idleCapsuleHtml, /hi0-spirit-capsule__orb/);
+  assert.doesNotMatch(idleCapsuleHtml, /Old question/);
+
+  // Verify active text streaming renders as an ephemeral single-turn reply above the capsule (never auto-popping a heavy chatbox)
+  const streamingReplyHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      visible: true,
+      configured: true,
+      initialStage: 'capsule',
+      session: {
+        id: 'sess_ephem',
+        agentId: 'default-operator',
+        title: 'Quick check',
+        status: 'running',
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        createdAt: 100,
+        updatedAt: 200,
+        messages: [],
+      },
+      streaming: {
+        sessionId: 'sess_ephem',
+        text: 'Earth is an oblate spheroid.',
+        thought: '',
+        tools: [],
+        startedAt: 150,
+      },
+      lastError: null,
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onCreateNewSession: () => undefined,
+      onOpenFullActivitySession: () => undefined,
+      onOpenAgentSettings: () => undefined,
+    }),
+  );
+  assert.match(streamingReplyHtml, /hi0-spirit-ephemeral-reply/);
+  assert.match(streamingReplyHtml, /Earth is an oblate spheroid\./);
+  assert.doesNotMatch(streamingReplyHtml, /hi0-spirit-shell--panel/);
 });

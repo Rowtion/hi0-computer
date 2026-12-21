@@ -448,6 +448,17 @@
 .hi0-dsidebar__section--grow {
   flex: 1;
   min-height: 0;
+  overflow: hidden;
+}
+
+.hi0-dsidebar__section--quiet {
+  opacity: 0.84;
+  transition: opacity var(--duration-fast, 120ms) var(--ease-standard);
+}
+
+.hi0-dsidebar__section--quiet:hover,
+.hi0-dsidebar__section--quiet:focus-within {
+  opacity: 1;
 }
 
 .hi0-dsidebar__divider {
@@ -754,6 +765,14 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
+}
+
+.hi0-dsidebar__section--grow .hi0-dsidebar__gallery--grid {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  align-content: start;
+  padding-bottom: 4px;
 }
 
 .hi0-dsidebar__out-card[data-compact='true'] .hi0-dsidebar__out-stage {
