@@ -40,6 +40,8 @@ import type { VmStatus } from './vm-driver.js';
 export const MANAGED_LIVE_WS_PATH = '/api/managed/live';
 const STAGE_VISION_INTERVAL_MS = 1_000;
 const MAX_WS_PAYLOAD_BYTES = 1 * 1024 * 1024;
+/** Rolling 30s @ 16 kHz mono Int16LE in-memory ring buffer (`960,000 bytes`) for on-demand `capture_live_audio_clip` DSP inspection. */
+const MAX_ROLLING_MIC_CLIP_BYTES = 30 * GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ * 2;
 
 export type ManagedLiveRequestAuth =
   | { kind: 'session'; canControl: true }
@@ -65,6 +67,21 @@ export interface ManagedLiveWebSocketDeps {
     content: string;
     sessionId: string;
   }) => Promise<{ path: string; relPath: string; title: string } | null>;
+  saveLiveAudioClip?: (input: {
+    pcmBytes: Buffer;
+    sampleRateHz: number;
+    label?: string;
+  }) => Promise<
+    | {
+        ok: true;
+        path: string;
+        relPath: string;
+        durationSec: number;
+        sampleRateHz: number;
+        byteLength: number;
+      }
+    | { ok: false; error: string }
+  >;
   outputStreamIntervalMs?: number;
   stageVisionIntervalMs?: number;
   createUpstreamWebSocket?: (url: string) => LiveWebSocketLike;
@@ -421,6 +438,41 @@ export function createManagedLiveWebSocketController(
     const rollingOutputByQuery = new Map<string, string>();
     const discoveredSourcesByUrl = new Map<string, { label: string; url: string; domain: string }>();
     const discoveredPageSummariesByUrl = new Map<string, SynthesizableStageSource>();
+    const rollingMicChunks: Buffer[] = [];
+    let rollingMicBytes = 0;
+
+    const recordRollingMicChunk = (rawPcm: Uint8Array | string): void => {
+      const buf =
+        typeof rawPcm === 'string'
+          ? Buffer.from(rawPcm.replace(/^data:[^;,]+;base64,/i, '').replace(/\s+/g, ''), 'base64')
+          : Buffer.from(rawPcm.buffer, rawPcm.byteOffset, rawPcm.byteLength);
+      const aligned = buf.byteLength & ~1;
+      if (aligned <= 0) return;
+      const copy = Buffer.from(buf.subarray(0, aligned));
+      rollingMicChunks.push(copy);
+      rollingMicBytes += copy.byteLength;
+      while (rollingMicBytes > MAX_ROLLING_MIC_CLIP_BYTES && rollingMicChunks.length > 1) {
+        const evicted = rollingMicChunks.shift();
+        if (evicted) rollingMicBytes -= evicted.byteLength;
+      }
+    };
+
+    const sliceRecentRollingMicBytes = (seconds: number): Buffer => {
+      if (rollingMicBytes <= 0 || rollingMicChunks.length === 0) {
+        return Buffer.alloc(0);
+      }
+      const clampedSec = Math.max(1, Math.min(30, seconds));
+      const wantedBytes = Math.min(
+        rollingMicBytes,
+        (Math.round(clampedSec * GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ) * 2) & ~1,
+      );
+      const full =
+        rollingMicChunks.length === 1
+          ? rollingMicChunks[0]!
+          : Buffer.concat(rollingMicChunks, rollingMicBytes);
+      const startOffset = Math.max(0, full.byteLength - wantedBytes) & ~1;
+      return full.subarray(startOffset);
+    };
     const visionIntervalMs = Math.max(
       250,
       deps.stageVisionIntervalMs ?? STAGE_VISION_INTERVAL_MS,
@@ -1163,6 +1215,20 @@ export function createManagedLiveWebSocketController(
           const frame = await captureCompactStageJpeg(activeSessionId);
           return frame ? { ...snap, stageFrame: frame } : snap;
         },
+        captureLiveAudioClip: async ({ seconds, label }) => {
+          if (!deps.saveLiveAudioClip) {
+            return { ok: false, error: 'audio_clip_writer_unavailable' };
+          }
+          const clipPcm = sliceRecentRollingMicBytes(seconds ?? 10);
+          if (clipPcm.byteLength <= 0) {
+            return { ok: false, error: 'no_recent_microphone_audio' };
+          }
+          return deps.saveLiveAudioClip({
+            pcmBytes: clipPcm,
+            sampleRateHz: GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
+            ...(label ? { label } : {}),
+          });
+        },
       },
     });
 
@@ -1191,6 +1257,8 @@ export function createManagedLiveWebSocketController(
         unsubscribeTransport = null;
       }
       rollingOutputByQuery.clear();
+      rollingMicChunks.length = 0;
+      rollingMicBytes = 0;
       await transport.detach().catch(() => undefined);
       if (
         clientWs.readyState === WebSocket.OPEN ||
@@ -1417,6 +1485,7 @@ export function createManagedLiveWebSocketController(
               ? new Uint8Array(Buffer.concat(data))
               : new Uint8Array(0);
         if (bytes.byteLength > 0) {
+          recordRollingMicChunk(bytes);
           transport.sendAudioFrame({
             pcm16: bytes,
             sampleRateHz: GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
@@ -1449,6 +1518,9 @@ export function createManagedLiveWebSocketController(
           typeof parsed.sampleRateHz === 'number' && Number.isFinite(parsed.sampleRateHz)
             ? parsed.sampleRateHz
             : GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ;
+        if (rate === GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ) {
+          recordRollingMicChunk(parsed.data);
+        }
         transport.sendAudioFrame({
           pcm16: parsed.data,
           sampleRateHz: rate,

@@ -148,6 +148,19 @@ export interface UseLiveDuplexVoiceResult {
 const TARGET_INPUT_SAMPLE_RATE_HZ = 16_000;
 const DEFAULT_OUTPUT_SAMPLE_RATE_HZ = 24_000;
 const MAX_WS_BUFFERED_BYTES = 256 * 1024;
+/**
+ * Full-spectrum multimodal microphone constraints:
+ * - `echoCancellation: true` prevents Hi0's own speaker playback from self-triggering barge-in.
+ * - `noiseSuppression: false` & `autoGainControl: false` preserve non-speech acoustic signals
+ *   (music, humming, instruments, tapping rhythms, mechanical/device sounds, ambient room cues, sighs/laughter)
+ *   that WebRTC voice-only RNNoise filters would otherwise strip out.
+ */
+export const LIVE_MIC_AUDIO_CONSTRAINTS = {
+  channelCount: 1,
+  echoCancellation: true,
+  noiseSuppression: false,
+  autoGainControl: false,
+} as const;
 /** 12s @ 16 kHz mono Int16LE (384,000 bytes) pre-open ring buffer so speech captured before `ws.onopen` is never dropped. */
 export const MAX_PREOPEN_MIC_BUFFER_BYTES = 12 * TARGET_INPUT_SAMPLE_RATE_HZ * 2;
 
@@ -1281,12 +1294,7 @@ export function useLiveDuplexVoice(
       try {
         const [acquiredStream, moduleOk] = await Promise.all([
           navigator.mediaDevices.getUserMedia({
-            audio: {
-              channelCount: 1,
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-            },
+            audio: { ...LIVE_MIC_AUDIO_CONSTRAINTS },
           }),
           ensureWorkletModuleLoaded(ctx),
           resumePromise,

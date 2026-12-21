@@ -51,14 +51,14 @@ export function LiveSubtitleOverlay({
     fallbackCaption,
   });
 
-  if (!tracks.primaryTrack || !tracks.primaryTrack.text.trim()) {
+  // Pure Skydive AI-only screen subtitles: never echo the user's own spoken ASR text on screen
+  // (vocal waveform on the Spirit Orb handles user mic feedback; `transcript.input` stays internal for barge-in & archiving).
+  const aiTrack = tracks.assistantTrack;
+  if (!aiTrack || !aiTrack.text.trim()) {
     return null;
   }
 
   const palette = resolveSubtitleDisplayPalette(style, docTheme);
-  const showDual =
-    tracks.isDualTrack &&
-    Boolean(tracks.assistantTrack?.text.trim() && tracks.userTrack?.text.trim());
 
   const topOffsetPx =
     style.placement === 'top'
@@ -76,8 +76,6 @@ export function LiveSubtitleOverlay({
         : 34
       : undefined;
 
-  const secondaryFontSizePx = Math.max(15, Math.round(style.fontSizePx * 0.68));
-
   const overlayNode = (
     <div
       className="hi0-live-subtitles"
@@ -91,50 +89,19 @@ export function LiveSubtitleOverlay({
         ...(bottomOffsetPx !== undefined ? { bottom: `${bottomOffsetPx}px` } : {}),
       }}
     >
-      {showDual && tracks.userTrack && tracks.assistantTrack ? (
-        <div className="hi0-live-subtitles__stack">
-          <p
-            className="hi0-live-subtitles__line hi0-live-subtitles__line--secondary"
-            data-speaker="user"
-            style={{
-              fontSize: `${secondaryFontSizePx}px`,
-              color: style.color !== 'auto' ? palette.primaryColor : palette.secondaryColor,
-              textShadow: palette.textShadow,
-              WebkitTextStroke: palette.textStroke,
-            }}
-          >
-            {tracks.userTrack.text}
-          </p>
-          <p
-            className="hi0-live-subtitles__line hi0-live-subtitles__line--primary"
-            data-speaker={tracks.assistantTrack.speaker}
-            style={{
-              fontSize: `${style.fontSizePx}px`,
-              color: palette.primaryColor,
-              textShadow: palette.textShadow,
-              WebkitTextStroke: palette.textStroke,
-            }}
-          >
-            {tracks.assistantTrack.text}
-          </p>
-        </div>
-      ) : (
-        <p
-          className="hi0-live-subtitles__line hi0-live-subtitles__line--primary"
-          data-speaker={tracks.primaryTrack.speaker}
-          data-final={tracks.primaryTrack.final ? 'true' : undefined}
-          style={{
-            fontSize: `${style.fontSizePx}px`,
-            color: palette.primaryColor,
-            textShadow: palette.textShadow,
-            WebkitTextStroke: palette.textStroke,
-            opacity:
-              tracks.primaryTrack.speaker === 'user' && style.color === 'auto' ? 0.88 : 1,
-          }}
-        >
-          {tracks.primaryTrack.text}
-        </p>
-      )}
+      <p
+        className="hi0-live-subtitles__line hi0-live-subtitles__line--primary"
+        data-speaker={aiTrack.speaker}
+        data-final={aiTrack.final ? 'true' : undefined}
+        style={{
+          fontSize: `${style.fontSizePx}px`,
+          color: palette.primaryColor,
+          textShadow: palette.textShadow,
+          WebkitTextStroke: palette.textStroke,
+        }}
+      >
+        {aiTrack.text}
+      </p>
     </div>
   );
 

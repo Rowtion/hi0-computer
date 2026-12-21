@@ -142,3 +142,135 @@ export function saveTextDeliverableToOutputs(
     record: declared[0] ?? null,
   };
 }
+
+/**
+ * Encodes mono signed 16-bit little-endian PCM samples into a standard 44-byte RIFF/WAVE buffer.
+ */
+export function encodeMonoPcm16Wav(pcmBytes: Buffer, sampleRateHz = 16_000): Buffer {
+  const alignedLen = pcmBytes.byteLength & ~1;
+  const rate = Math.max(8_000, Math.min(96_000, Math.round(sampleRateHz)));
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = (rate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+
+  const out = Buffer.allocUnsafe(44 + alignedLen);
+  out.write('RIFF', 0, 'ascii');
+  out.writeUInt32LE(36 + alignedLen, 4);
+  out.write('WAVE', 8, 'ascii');
+  out.write('fmt ', 12, 'ascii');
+  out.writeUInt32LE(16, 16); // PCM fmt chunk size
+  out.writeUInt16LE(1, 20); // AudioFormat = 1 (PCM)
+  out.writeUInt16LE(numChannels, 22);
+  out.writeUInt32LE(rate, 24);
+  out.writeUInt32LE(byteRate, 28);
+  out.writeUInt16LE(blockAlign, 32);
+  out.writeUInt16LE(bitsPerSample, 34);
+  out.write('data', 36, 'ascii');
+  out.writeUInt32LE(alignedLen, 40);
+  if (alignedLen > 0) {
+    pcmBytes.copy(out, 44, 0, alignedLen);
+  }
+  return out;
+}
+
+export interface SaveLiveAudioClipInput {
+  wsRoot: string | undefined;
+  extraRoots?: readonly LinkedHostFolder[];
+  pcmBytes: Buffer;
+  sampleRateHz?: number;
+  label?: string;
+  now?: Date;
+}
+
+export interface SaveLiveAudioClipResult {
+  ok: true;
+  relPath: string;
+  path: string;
+  durationSec: number;
+  sampleRateHz: number;
+  byteLength: number;
+}
+
+/**
+ * Atomically writes a recent live microphone PCM16 snapshot as `/workspace/input/live-audio-*.wav`
+ * (strictly enforcing `resolveSafeSpacePath` symlink/traversal guards and `< 2 MiB` size cap).
+ */
+export function saveLiveAudioClipToWorkspaceInput(
+  input: SaveLiveAudioClipInput,
+): SaveLiveAudioClipResult | { ok: false; error: string } {
+  const wsRoot = input.wsRoot?.trim();
+  if (!wsRoot) {
+    return { ok: false, error: 'Active workspace directory is not initialized.' };
+  }
+  const sampleRateHz = Math.max(8_000, Math.min(96_000, Math.round(input.sampleRateHz || 16_000)));
+  const alignedLen = input.pcmBytes.byteLength & ~1;
+  if (alignedLen <= 0) {
+    return { ok: false, error: 'No recent microphone audio has been captured yet.' };
+  }
+  if (alignedLen > 2 * 1024 * 1024) {
+    return { ok: false, error: 'Audio clip exceeds 2 MiB limit.' };
+  }
+
+  const slug = (input.label ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  const stamp = (input.now ?? new Date())
+    .toISOString()
+    .replace(/[-:]/g, '')
+    .replace(/\.\d+Z$/, 'Z');
+  const fileName = `live-audio-${slug ? `${slug}-` : ''}${stamp}.wav`;
+  const relPath = `input/${fileName}`;
+
+  let absTarget: string;
+  try {
+    const inputDirAbs = resolveSafeSpacePath(wsRoot, 'input', input.extraRoots ?? []);
+    mkdirSync(inputDirAbs, { recursive: true });
+    if (lstatSync(inputDirAbs).isSymbolicLink()) {
+      return { ok: false, error: 'Workspace input/ directory must not be a symbolic link.' };
+    }
+    absTarget = resolveSafeSpacePath(wsRoot, relPath, input.extraRoots ?? []);
+    if (existsSync(absTarget) && lstatSync(absTarget).isSymbolicLink()) {
+      return { ok: false, error: 'Target audio clip path must not be a symbolic link.' };
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Invalid workspace input path.',
+    };
+  }
+
+  const wavBuffer = encodeMonoPcm16Wav(input.pcmBytes.subarray(0, alignedLen), sampleRateHz);
+  let tmpPath: string | null = null;
+  try {
+    mkdirSync(dirname(absTarget), { recursive: true });
+    tmpPath = `${absTarget}.${randomBytes(5).toString('hex')}.tmp`;
+    writeFileSync(tmpPath, wavBuffer, { flag: 'wx' });
+    renameSync(tmpPath, absTarget);
+    tmpPath = null;
+  } catch (err) {
+    if (tmpPath) {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to write workspace audio clip.',
+    };
+  }
+
+  const durationSec = Number((alignedLen / 2 / sampleRateHz).toFixed(2));
+  return {
+    ok: true,
+    relPath,
+    path: `/workspace/${relPath}`,
+    durationSec,
+    sampleRateHz,
+    byteLength: wavBuffer.byteLength,
+  };
+}

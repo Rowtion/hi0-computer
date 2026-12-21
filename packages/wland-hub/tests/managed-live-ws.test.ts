@@ -2541,4 +2541,46 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(resolveReflexAppId('文件管理器'), 'thunar');
     assert.equal(resolveReflexAppId('VS Code'), 'code');
   });
+
+  it('encodes valid 16 kHz RIFF/WAVE headers and snapshots live rolling microphone audio to /workspace/input/*.wav for Agent DSP inspection', async () => {
+    const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { encodeMonoPcm16Wav, saveLiveAudioClipToWorkspaceInput } = await import(
+      '../src/workspace-output-writer.js'
+    );
+
+    const tmpWs = mkdtempSync(join(tmpdir(), 'hi0-live-wav-'));
+    try {
+      // 0.5s @ 16kHz mono 16-bit = 8,000 samples = 16,000 bytes (440 Hz A4 sine wave)
+      const pcm = Buffer.alloc(16_000);
+      for (let i = 0; i < 8_000; i += 1) {
+        const sample = Math.round(Math.sin((2 * Math.PI * 440 * i) / 16_000) * 18_000);
+        pcm.writeInt16LE(sample, i * 2);
+      }
+      const wav = encodeMonoPcm16Wav(pcm, 16_000);
+      assert.equal(wav.byteLength, 16_044);
+      assert.equal(wav.subarray(0, 4).toString('ascii'), 'RIFF');
+      assert.equal(wav.subarray(8, 12).toString('ascii'), 'WAVE');
+      assert.equal(wav.readUInt32LE(24), 16_000);
+      assert.equal(wav.readUInt32LE(40), 16_000);
+
+      const saved = saveLiveAudioClipToWorkspaceInput({
+        wsRoot: tmpWs,
+        pcmBytes: pcm,
+        sampleRateHz: 16_000,
+        label: 'A4 Guitar Note!',
+      });
+      assert.equal(saved.ok, true);
+      if (saved.ok) {
+        assert.match(saved.path, /^\/workspace\/input\/live-audio-a4-guitar-note-.*\.wav$/);
+        assert.equal(saved.durationSec, 0.5);
+        assert.equal(saved.sampleRateHz, 16_000);
+        const diskBytes = readFileSync(join(tmpWs, saved.relPath));
+        assert.equal(Buffer.compare(diskBytes, wav), 0);
+      }
+    } finally {
+      rmSync(tmpWs, { recursive: true, force: true });
+    }
+  });
 });

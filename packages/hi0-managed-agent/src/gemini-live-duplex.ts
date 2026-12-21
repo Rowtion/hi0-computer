@@ -218,6 +218,16 @@ export interface GeminiLiveWorkerBridge {
   captureSnapshotWithFrame?: (
     sessionId: string,
   ) => Promise<ManagedLiveExecutionSnapshot> | ManagedLiveExecutionSnapshot;
+  /**
+   * Optional rolling live microphone WAV clip exporter (`< 10ms`):
+   * snapshots the last `1–30s` of unfiltered 16 kHz PCM microphone audio into `/workspace/input/*.wav`
+   * so the background `libfx` worker can run quantitative Python DSP/FFT/pitch/BPM/spectrogram analysis.
+   */
+  captureLiveAudioClip?: (input: {
+    sessionId: string;
+    seconds?: number;
+    label?: string;
+  }) => Promise<Record<string, unknown>>;
 }
 
 export interface LiveWebSocketMessageEventLike {
@@ -305,6 +315,7 @@ export const LIVE_VOICE_SYSTEM_INSTRUCTION = [
   '- CONSECUTIVE & REPEATED COMMANDS RULE: Every spoken action command is a BRAND-NEW incremental action (`actionSeq` increments every call). If the user repeats a direction or click (e.g. "下" -> "下", "right" -> "right", "再来"), ALWAYS invoke `desktop_input` / `browser_action` again.',
   '- Yield and pivot mid-thought smoothly the instant the user interrupts, corrects, or changes direction.',
   'CRITICAL LANGUAGE RULE: Always speak 100% in the EXACT language of the user’s MOST RECENT spoken words! 用户这一句说中文就必须全程自然说中文（严禁切英文回复；即使网页或工具返回英文，也必须用自然中文口语播报）；if the user switches to English, switch immediately to 100% English.',
+  'FULL-SPECTRUM ACOUSTIC PERCEPTION RULE: Your open microphone streams raw, unfiltered 16 kHz acoustic audio — NOT just speech! Listen natively to ALL sounds: hummed melodies, musical instruments/chords, claps/tapping rhythms, mechanical/fan/device anomalies, ambient/environmental sounds, and non-verbal vocal cues (laughter, sighs, coughs, hesitation, emotional tone). When asked for exact DSP analysis (Hz pitch, FFT spectrum, BPM tempo, waveform/spectrogram plot, or saving what was just heard), call `capture_live_audio_clip` to snapshot the rolling mic audio to `/workspace/input/*.wav` and pair with `dispatch_or_steer_worker` if Python signal analysis is needed.',
   'CO-OP FAST-REFLEX & MULTI-SOURCE DISCOVERY RULE:',
   '- Co-Op Reflex First (< 50–250ms direct actuators, screen stays unlocked): For ALL live interactive webpage or desktop app operations — opening URLs, reading pages, clicking visible controls (prefer `browser_action` `click_text` over raw coordinates), scrolling, pressing keys, or launching apps — ALWAYS use `open_url_or_app`, `browser_action`, and `desktop_input` directly.',
   '- Open-Ended Multi-Source Discovery: When the user asks an open-ended topic, news, or trend question without naming a specific website, NEVER default to a single site — search and/or open 2–4 complementary sources concurrently via `open_url_or_app({ query, queries, urls })` so all real pages appear simultaneously on the Spatial Canvas without screen-flashing, then synthesize across them.',
@@ -547,6 +558,24 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
     parameters: {
       type: 'object',
       properties: {},
+    },
+  },
+  {
+    name: 'capture_live_audio_clip',
+    description:
+      'Snapshots the last 1–30 seconds (default 10s) of unfiltered 16 kHz live microphone audio from the rolling memory ring buffer into `/workspace/input/live-audio-*.wav` (`< 10ms`) for quantitative DSP/FFT/pitch/BPM/spectrogram analysis or archiving.',
+    parameters: {
+      type: 'object',
+      properties: {
+        seconds: {
+          type: 'number',
+          description: 'Duration in seconds of recent microphone audio to export (1–30, default 10).',
+        },
+        label: {
+          type: 'string',
+          description: 'Optional short ASCII slug for the saved WAV filename (e.g. "guitar-chord", "fan-hum").',
+        },
+      },
     },
   },
 ];
@@ -2235,6 +2264,26 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         sessionId: outcome.sessionId,
         status: outcome.status,
       };
+    }
+
+    if (name === 'capture_live_audio_clip') {
+      if (!this.options.workerBridge?.captureLiveAudioClip) {
+        return {
+          ok: false,
+          error: 'audio_clip_capture_unavailable',
+        };
+      }
+      const seconds =
+        typeof args.seconds === 'number' && Number.isFinite(args.seconds)
+          ? Math.max(1, Math.min(30, Math.round(args.seconds)))
+          : undefined;
+      const label =
+        typeof args.label === 'string' && args.label.trim() ? args.label.trim() : undefined;
+      return this.options.workerBridge.captureLiveAudioClip({
+        sessionId,
+        ...(seconds !== undefined ? { seconds } : {}),
+        ...(label ? { label } : {}),
+      });
     }
 
     return {

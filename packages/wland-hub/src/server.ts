@@ -120,7 +120,10 @@ import {
 import { createConnectorRouteController } from './routes/connector-routes.js';
 import { createManagedAgentRouteController } from './routes/managed-agent-routes.js';
 import { createManagedLiveWebSocketController } from './managed-live-ws.js';
-import { saveTextDeliverableToOutputs } from './workspace-output-writer.js';
+import {
+  saveLiveAudioClipToWorkspaceInput,
+  saveTextDeliverableToOutputs,
+} from './workspace-output-writer.js';
 import { createMcpHttpRouteHandler } from './routes/mcp-http-routes.js';
 import { createSpaceRouteHandler, type PendingFolderLinkItem } from './routes/space-routes.js';
 import {
@@ -3858,6 +3861,16 @@ export async function createHubServer(options: HubServerOptions = {}) {
         relPath: saved.relPath,
         title: saved.title,
       };
+    },
+    saveLiveAudioClip: async ({ pcmBytes, sampleRateHz, label }) => {
+      const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
+      return saveLiveAudioClipToWorkspaceInput({
+        wsRoot,
+        extraRoots: getEffectiveSpaceRoots(),
+        pcmBytes,
+        sampleRateHz,
+        label,
+      });
     },
   });
 

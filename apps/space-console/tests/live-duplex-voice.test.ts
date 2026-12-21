@@ -178,9 +178,17 @@ test('useLiveDuplexVoice DSP helpers: 48kHz -> 16kHz PCM16 downsampling, 24kHz P
 
   // 5. PreOpenMicAudioBuffer preserves every 20ms Int16LE speech frame captured before ws.onopen
   //    in strict FIFO order, aligns to 2-byte PCM sample boundaries, and ring-evicts oldest beyond cap
-  const { MAX_PREOPEN_MIC_BUFFER_BYTES, PreOpenMicAudioBuffer } = await import(
-    '../src/managed-agent/useLiveDuplexVoice'
-  );
+  const {
+    LIVE_MIC_AUDIO_CONSTRAINTS,
+    MAX_PREOPEN_MIC_BUFFER_BYTES,
+    PreOpenMicAudioBuffer,
+  } = await import('../src/managed-agent/useLiveDuplexVoice');
+  assert.deepEqual(LIVE_MIC_AUDIO_CONSTRAINTS, {
+    channelCount: 1,
+    echoCancellation: true,
+    noiseSuppression: false,
+    autoGainControl: false,
+  });
   assert.equal(MAX_PREOPEN_MIC_BUFFER_BYTES, 384_000);
   const preOpen = new PreOpenMicAudioBuffer(1_920); // 3 * 640B cap for ring-eviction test
   for (let i = 1; i <= 4; i += 1) {
@@ -511,7 +519,7 @@ test('ZeroSpiritOrb & SpiritOrbDock render single-track and concurrent 2-track o
   assert.doesNotMatch(pureOrbVoiceHtml, /hi0-spirit-voice-surface/);
   assert.doesNotMatch(pureOrbVoiceHtml, /hi0-spirit-live-caption/);
 
-  // 3. Verify concurrent 2-track overlapping Skydive subtitles render BOTH assistant & user lines without SaaS badges/pills
+  // 3. Pure Skydive AI-only subtitles: concurrent user speech is NEVER echoed on screen (only AI speech renders!)
   const dualHtml = renderToStaticMarkup(
     React.createElement(
       I18nProvider,
@@ -534,10 +542,31 @@ test('ZeroSpiritOrb & SpiritOrbDock render single-track and concurrent 2-track o
       }),
     ),
   );
-  assert.match(dualHtml, /hi0-live-subtitles__stack/);
   assert.match(dualHtml, /Reading the top Hacker News stories for you/);
-  assert.match(dualHtml, /Wait, stop and scroll up instead/);
+  assert.doesNotMatch(dualHtml, /Wait, stop and scroll up instead/);
+  assert.doesNotMatch(dualHtml, /data-speaker="user"/);
   assert.doesNotMatch(dualHtml, /hi0-spirit-live-caption__badge/);
+
+  const userOnlyHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...singleTrackProps,
+        liveCaption: null,
+        liveUserCaption: {
+          speaker: 'user',
+          text: 'User speaking without assistant speech',
+          final: false,
+          updatedAt: now,
+        },
+        liveAssistantCaption: null,
+        initialStage: 'orb',
+      }),
+    ),
+  );
+  assert.doesNotMatch(userOnlyHtml, /User speaking without assistant speech/);
+  assert.doesNotMatch(userOnlyHtml, /hi0-live-subtitles"/);
 });
 
 test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal capsule composer, CJK ASR normalizer, and Spatial Deliverable Store guardrails', async () => {
