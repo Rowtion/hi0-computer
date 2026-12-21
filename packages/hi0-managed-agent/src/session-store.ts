@@ -48,6 +48,11 @@ import {
   openManagedSqliteDb,
 } from './sqlite-world.js';
 import { redactSecrets } from './untrusted.js';
+import {
+  buildCjkFtsQueryTerms,
+  tokenizeForCjkFts,
+  type ManagedHistoryRecallItem,
+} from './user-memory.js';
 
 export const DEFAULT_AGENT_BLUEPRINT_ID = 'default-operator';
 
@@ -247,6 +252,7 @@ export class ManagedSessionStore {
 
     this.emitter.setMaxListeners(0);
     this.initSchema();
+    this.backfillMessageSearchIndex();
     this.seedDefaultAgentBlueprint();
     this.hydrateCachedExternalCatalog();
 
@@ -339,6 +345,15 @@ export class ManagedSessionStore {
 
       CREATE INDEX IF NOT EXISTS idx_managed_events_session_seq
         ON managed_events (session_id, seq ASC);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS managed_messages_fts USING fts5(
+        indexed_text,
+        message_seq UNINDEXED,
+        session_id UNINDEXED,
+        role UNINDEXED,
+        created_at UNINDEXED,
+        tokenize='unicode61'
+      );
     `);
 
     // Forward-compatible column migration for existing SQLite databases on disk
@@ -383,6 +398,40 @@ export class ManagedSessionStore {
         this.db.exec(`ALTER TABLE managed_messages ADD COLUMN ${colName} ${colType}`);
       }
     }
+  }
+
+  private backfillMessageSearchIndex(): void {
+    const maxRow = this.db
+      .prepare('SELECT COALESCE(MAX(CAST(message_seq AS INTEGER)), 0) AS max_seq FROM managed_messages_fts')
+      .get() as { max_seq?: number } | undefined;
+    const maxIndexedSeq = typeof maxRow?.max_seq === 'number' ? maxRow.max_seq : 0;
+    const pending = this.db
+      .prepare(
+        `SELECT seq, session_id, role, text, created_at
+         FROM managed_messages
+         WHERE seq > ? AND is_sidecar = 0
+         ORDER BY seq ASC`,
+      )
+      .all(maxIndexedSeq) as Array<{
+      seq: number;
+      session_id: string;
+      role: string;
+      text: string;
+      created_at: number;
+    }>;
+    if (pending.length === 0) return;
+
+    this.runInSavepoint(() => {
+      const insertFts = this.db.prepare(
+        `INSERT INTO managed_messages_fts (indexed_text, message_seq, session_id, role, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      );
+      for (const row of pending) {
+        const indexed = tokenizeForCjkFts(row.text);
+        if (!indexed) continue;
+        insertFts.run(indexed, row.seq, row.session_id, row.role, row.created_at);
+      }
+    });
   }
 
   private runInSavepoint<T>(fn: () => T): T {
@@ -1589,6 +1638,7 @@ export class ManagedSessionStore {
   deleteSession(sessionId: string): boolean {
     return this.runInSavepoint(() => {
       this.db.prepare('DELETE FROM managed_events WHERE session_id = ?').run(sessionId);
+      this.db.prepare('DELETE FROM managed_messages_fts WHERE session_id = ?').run(sessionId);
       const res = this.db.prepare('DELETE FROM managed_sessions WHERE id = ?').run(sessionId);
       if (this.getSetting('active_session_id') === sessionId) {
         this.setSetting('active_session_id', null);
@@ -1644,7 +1694,7 @@ export class ManagedSessionStore {
         throw new Error(`Managed session "${input.sessionId}" not found`);
       }
 
-      this.db
+      const insertRes = this.db
         .prepare(
           `INSERT INTO managed_messages (
             id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json, stop_reason, created_at
@@ -1663,6 +1713,18 @@ export class ManagedSessionStore {
           input.stopReason ?? null,
           now,
         );
+
+      if (!isSidecar) {
+        const indexed = tokenizeForCjkFts(safeText);
+        if (indexed) {
+          this.db
+            .prepare(
+              `INSERT INTO managed_messages_fts (indexed_text, message_seq, session_id, role, created_at)
+               VALUES (?, ?, ?, ?, ?)`,
+            )
+            .run(indexed, Number(insertRes.lastInsertRowid), input.sessionId, input.role, now);
+        }
+      }
 
       if (input.updateSessionPreview !== false) {
         const preview = summarizePreview(safeText);
@@ -1891,6 +1953,151 @@ export class ManagedSessionStore {
     return () => {
       this.emitter.off(channel, listener);
     };
+  }
+
+  listRecentUserTexts(limit = 25): string[] {
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT text
+         FROM managed_messages
+         WHERE role = 'user' AND is_sidecar = 0 AND length(trim(text)) > 0
+         ORDER BY seq DESC
+         LIMIT ?`,
+      )
+      .all(safeLimit) as Array<{ text?: string }>;
+    return rows
+      .map((r) => (typeof r.text === 'string' ? this.scrubString(r.text).trim() : ''))
+      .filter(Boolean);
+  }
+
+  searchMessageHistory(options?: {
+    query?: string;
+    days?: number;
+    limit?: number;
+    excludeSessionId?: string;
+  }): ManagedHistoryRecallItem[] {
+    const safeLimit = Math.max(1, Math.min(20, Math.floor(options?.limit ?? 8)));
+    const safeDays =
+      typeof options?.days === 'number' && Number.isFinite(options.days) && options.days > 0
+        ? Math.min(365, options.days)
+        : null;
+    const minCreatedAt = safeDays !== null ? Date.now() - Math.round(safeDays * 86_400_000) : 0;
+    const excludeSid = options?.excludeSessionId?.trim() || null;
+    const rawQuery = typeof options?.query === 'string' ? options.query.trim() : '';
+
+    type RawRecallRow = {
+      seq: number;
+      id: string;
+      session_id: string;
+      session_title: string | null;
+      role: string;
+      text: string;
+      created_at: number;
+    };
+
+    const hydrate = (rows: RawRecallRow[]): ManagedHistoryRecallItem[] =>
+      rows.map((row) => ({
+        seq: row.seq,
+        messageId: row.id,
+        sessionId: row.session_id,
+        sessionTitle: this.scrubString(row.session_title || 'Session'),
+        role:
+          row.role === 'user' || row.role === 'assistant' || row.role === 'system'
+            ? row.role
+            : 'assistant',
+        snippet: summarizePreview(row.text, 260),
+        createdAt: row.created_at,
+        createdAtIso: new Date(row.created_at).toISOString(),
+      }));
+
+    if (!rawQuery) {
+      const clauses = ['m.is_sidecar = 0', 'length(trim(m.text)) > 0'];
+      const params: Array<string | number> = [];
+      if (minCreatedAt > 0) {
+        clauses.push('m.created_at >= ?');
+        params.push(minCreatedAt);
+      }
+      if (excludeSid) {
+        clauses.push('m.session_id != ?');
+        params.push(excludeSid);
+      }
+      params.push(safeLimit);
+      const rows = this.db
+        .prepare(
+          `SELECT m.seq, m.id, m.session_id, s.title AS session_title, m.role, m.text, m.created_at
+           FROM managed_messages m
+           LEFT JOIN managed_sessions s ON s.id = m.session_id
+           WHERE ${clauses.join(' AND ')}
+           ORDER BY m.seq DESC
+           LIMIT ?`,
+        )
+        .all(...params) as RawRecallRow[];
+      return hydrate(rows);
+    }
+
+    const terms = buildCjkFtsQueryTerms(rawQuery, 12);
+    const runFts = (joiner: ' AND ' | ' OR '): RawRecallRow[] => {
+      if (terms.length === 0) return [];
+      const matchExpr = terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(joiner);
+      const clauses = ['managed_messages_fts MATCH ?', 'm.is_sidecar = 0'];
+      const params: Array<string | number> = [matchExpr];
+      if (minCreatedAt > 0) {
+        clauses.push('m.created_at >= ?');
+        params.push(minCreatedAt);
+      }
+      if (excludeSid) {
+        clauses.push('m.session_id != ?');
+        params.push(excludeSid);
+      }
+      params.push(safeLimit);
+      try {
+        return this.db
+          .prepare(
+            `SELECT m.seq, m.id, m.session_id, s.title AS session_title, m.role, m.text, m.created_at
+             FROM managed_messages_fts f
+             JOIN managed_messages m ON m.seq = CAST(f.message_seq AS INTEGER)
+             LEFT JOIN managed_sessions s ON s.id = m.session_id
+             WHERE ${clauses.join(' AND ')}
+             ORDER BY bm25(managed_messages_fts) ASC, m.seq DESC
+             LIMIT ?`,
+          )
+          .all(...params) as RawRecallRow[];
+      } catch {
+        return [];
+      }
+    };
+
+    let rows = runFts(' AND ');
+    if (rows.length === 0 && terms.length > 1) {
+      rows = runFts(' OR ');
+    }
+    if (rows.length === 0) {
+      // Fallback for single-character CJK or punctuation/substring lookups
+      const likeTerm = `%${rawQuery.replace(/[%_\\]/g, '\\$&')}%`;
+      const clauses = ['m.is_sidecar = 0', "m.text LIKE ? ESCAPE '\\'"];
+      const params: Array<string | number> = [likeTerm];
+      if (minCreatedAt > 0) {
+        clauses.push('m.created_at >= ?');
+        params.push(minCreatedAt);
+      }
+      if (excludeSid) {
+        clauses.push('m.session_id != ?');
+        params.push(excludeSid);
+      }
+      params.push(safeLimit);
+      rows = this.db
+        .prepare(
+          `SELECT m.seq, m.id, m.session_id, s.title AS session_title, m.role, m.text, m.created_at
+           FROM managed_messages m
+           LEFT JOIN managed_sessions s ON s.id = m.session_id
+           WHERE ${clauses.join(' AND ')}
+           ORDER BY m.seq DESC
+           LIMIT ?`,
+        )
+        .all(...params) as RawRecallRow[];
+    }
+    return hydrate(rows);
   }
 
   getStatusResponse(recentLimit = 20): ManagedAgentStatusResponse {

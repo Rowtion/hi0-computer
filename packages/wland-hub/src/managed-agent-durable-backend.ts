@@ -8,9 +8,12 @@ import {
   createSqliteDurability,
   EXTERNAL_CATALOG_CACHE_TTL_MS,
   fetchProviderModels as fetchUpstreamProviderModels,
+  forgetUserProfileFact,
+  formatUserMemoryContextBlock,
   getExternalCatalogSnapshot,
   getManagedProviderPreset,
   inferModelCapabilities,
+  inferPrimarySpokenLanguage,
   isNativeGoogleGeminiUrl,
   isValidManagedProviderId,
   MANAGED_PROVIDER_PRESETS,
@@ -22,12 +25,17 @@ import {
   normalizeRelayProtocol,
   openManagedSqliteDb,
   probeProviderConnection,
+  readUserProfileEntries,
+  rememberUserProfileFact,
   SqliteDurableWorld,
   syncExternalModelCatalog,
+  type ForgetUserProfileResult,
+  type ManagedHistoryRecallItem,
   type ManagedInputImage,
   type ManagedLiveExecutionSnapshot,
   type ManagedResolvedProviderConfig,
   type ManagedSessionEventPayload,
+  type RememberUserProfileResult,
   type ResolvedProviderCredentials,
 } from '@hi0/managed-agent';
 import {
@@ -585,6 +593,23 @@ export function createDurableManagedAgentBackend(
     });
   };
 
+  // Session-pinned user context snapshots so multi-turn libfx sessions never invalidate Prompt Prefix Caching
+  const pinnedUserContextBySession = new Map<string, string>();
+
+  const buildCurrentUserContextBlock = (fallbackLocale?: string | null): string => {
+    const recentUserTexts = store.listRecentUserTexts(25);
+    const primaryLanguage = inferPrimarySpokenLanguage(
+      recentUserTexts,
+      fallbackLocale ?? factoryCtx.getUiLanguage?.() ?? null,
+    );
+    const spaceDir = factoryCtx.getSpaceDir();
+    const profileEntries = readUserProfileEntries(spaceDir);
+    return formatUserMemoryContextBlock({
+      primaryLanguage,
+      profileEntries,
+    });
+  };
+
   fxDriver = new ManagedFxDriver({
     durability,
     agentName: 'hi0-managed',
@@ -602,9 +627,15 @@ export function createDurableManagedAgentBackend(
       const sess = store.getSession(sessionId);
       const blueprint = sess ? store.getAgent(sess.agentId) : store.getAgent();
       const linked = factoryCtx.getLinkedProjectPaths?.() ?? [];
+      let pinnedUserContext = pinnedUserContextBySession.get(sessionId);
+      if (pinnedUserContext === undefined) {
+        pinnedUserContext = buildCurrentUserContextBlock();
+        pinnedUserContextBySession.set(sessionId, pinnedUserContext);
+      }
       return composeManagedAgentInstructions({
         workspaceRoot: '/workspace',
         linkedProjectPaths: linked,
+        ...(pinnedUserContext ? { userContextBlock: pinnedUserContext } : {}),
         ...(blueprint && !blueprint.isBuiltin && blueprint.systemPrompt.trim()
           ? { extraInstructions: blueprint.systemPrompt }
           : {}),
@@ -1102,6 +1133,7 @@ export function createDurableManagedAgentBackend(
       if (!store.getSession(sessionId)) {
         return false;
       }
+      pinnedUserContextBySession.delete(sessionId);
       await fxDriver.cancelSession(sessionId);
       return store.deleteSession(sessionId);
     },
@@ -1424,6 +1456,37 @@ export function createDurableManagedAgentBackend(
           emitEvent: true,
         });
       }
+    },
+
+    getUserContextBlock(fallbackLocale?: string | null): string {
+      return buildCurrentUserContextBlock(fallbackLocale);
+    },
+
+    searchHistory(searchOpts?: {
+      query?: string;
+      days?: number;
+      limit?: number;
+      excludeSessionId?: string;
+    }): ManagedHistoryRecallItem[] {
+      return store.searchMessageHistory(searchOpts);
+    },
+
+    updateUserProfile(input: {
+      action: 'remember' | 'forget';
+      fact: string;
+    }): RememberUserProfileResult | ForgetUserProfileResult {
+      const spaceDir = factoryCtx.getSpaceDir();
+      if (!spaceDir) {
+        return {
+          ok: false,
+          ...(input.action === 'forget' ? { removed: [] } : { added: false }),
+          entries: [],
+          path: '',
+        };
+      }
+      return input.action === 'forget'
+        ? forgetUserProfileFact(spaceDir, input.fact)
+        : rememberUserProfileFact(spaceDir, input.fact);
     },
 
     async close() {

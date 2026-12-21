@@ -2243,6 +2243,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     baseDataDir: options.baseDataDir, workspaceDir: options.workspaceDir, autoYieldOnAgentTask,
     arbiter, osUsers, shellRuns, declaredOutputs, activityLog, vm: options.vm,
     getShadow: () => shadow,
+    getUiLanguage: () => systemPreferences.language,
     tryLaunchHostBrowser: (app, args) =>
       hostBrowserRoutes.isEnabled()
         ? hostBrowserRoutes.tryLaunchApp(app, args)
@@ -4006,6 +4007,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getDefaultVoiceModel: () =>
       normalizePersistedLiveVoicePreferences(systemPreferences.liveVoice).model,
     getCurrentTheme: () => currentTheme ?? 'dark',
+    getUiLanguage: () => systemPreferences.language,
     executeSystemControl: (patch, currentVoice) =>
       executeHi0SystemControl(patch, systemControlDeps, {
         currentVoice,

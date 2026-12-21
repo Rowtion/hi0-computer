@@ -96,6 +96,8 @@ export interface GeminiLiveStageOutputSummary {
 export interface GeminiLiveStageExtras {
   openWindows?: readonly GeminiLiveStageWindowSummary[];
   recentOutputs?: readonly GeminiLiveStageOutputSummary[];
+  /** Compact silent user background block (deterministic language + USER_PROFILE.md). */
+  userContextBlock?: string;
 }
 
 export interface GeminiLiveWorkerMilestone {
@@ -256,6 +258,19 @@ export interface GeminiLiveWorkerBridge {
     seconds?: number;
     label?: string;
   }) => Promise<Record<string, unknown>>;
+  /** Read-only cross-session CJK-indexed history lookup (`managed_messages_fts`). */
+  recallHistory?: (input: {
+    sessionId: string;
+    query?: string;
+    days?: number;
+    limit?: number;
+  }) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  /** Explicit user-requested preference save/forget in `.hi0/USER_PROFILE.md`. */
+  rememberPreference?: (input: {
+    sessionId: string;
+    action: 'remember' | 'forget';
+    fact: string;
+  }) => Promise<Record<string, unknown>> | Record<string, unknown>;
 }
 
 export interface LiveWebSocketMessageEventLike {
@@ -635,6 +650,48 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
       },
     },
   },
+  {
+    name: 'recall_history',
+    description:
+      'Search past voice and text conversations by keyword or recent timeline when the user asks about something discussed earlier.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Optional search keywords (omit to list recent turns).',
+        },
+        days: {
+          type: 'number',
+          description: 'Optional lookback window in days (e.g. 1, 7, 30).',
+        },
+        limit: {
+          type: 'number',
+          description: 'Max results to return (1–15, default 6).',
+        },
+      },
+    },
+  },
+  {
+    name: 'remember_preference',
+    description:
+      'Save or forget a lasting user preference in `.hi0/USER_PROFILE.md`. Call ONLY when the user explicitly asks to remember or forget something.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['remember', 'forget'],
+          description: '"remember" to save a lasting preference, or "forget" to remove matching entries.',
+        },
+        fact: {
+          type: 'string',
+          description: 'Concise preference/fact to save or keyword to forget.',
+        },
+      },
+      required: ['action', 'fact'],
+    },
+  },
 ];
 
 function toWsOriginAndBasePath(rawBaseUrl?: string): { wsOrigin: string; basePath: string } {
@@ -930,6 +987,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     const parts = [LIVE_VOICE_SYSTEM_INSTRUCTION];
     if (this.options.extraSystemInstruction?.trim()) {
       parts.push(this.options.extraSystemInstruction.trim());
+    }
+    if (initialExtras?.userContextBlock?.trim()) {
+      parts.push(initialExtras.userContextBlock.trim());
     }
     const voiceName = this.attachedOptions?.voiceName?.trim();
     if (initialSnapshot || initialExtras?.openWindows !== undefined || voiceName) {
@@ -2540,6 +2600,43 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         sessionId,
         ...(seconds !== undefined ? { seconds } : {}),
         ...(label ? { label } : {}),
+      });
+    }
+
+    if (name === 'recall_history') {
+      if (!this.options.workerBridge?.recallHistory) {
+        return { ok: false, error: 'history_recall_unavailable' };
+      }
+      const query = typeof args.query === 'string' ? args.query.trim() : undefined;
+      const days =
+        typeof args.days === 'number' && Number.isFinite(args.days) && args.days > 0
+          ? args.days
+          : undefined;
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(15, Math.round(args.limit)))
+          : 6;
+      return this.options.workerBridge.recallHistory({
+        sessionId,
+        ...(query ? { query } : {}),
+        ...(days !== undefined ? { days } : {}),
+        limit,
+      });
+    }
+
+    if (name === 'remember_preference') {
+      if (!this.options.workerBridge?.rememberPreference) {
+        return { ok: false, error: 'user_memory_unavailable' };
+      }
+      const action: 'remember' | 'forget' = args.action === 'forget' ? 'forget' : 'remember';
+      const fact = typeof args.fact === 'string' ? args.fact.trim() : '';
+      if (!fact) {
+        return { ok: false, error: 'missing_preference_fact' };
+      }
+      return this.options.workerBridge.rememberPreference({
+        sessionId,
+        action,
+        fact,
       });
     }
 

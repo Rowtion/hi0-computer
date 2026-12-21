@@ -16,6 +16,7 @@ export * from './subtitle-style.js';
 export * from './system-voice.js';
 export * from './ui-synthesizer.js';
 export * from './desktop-customization.js';
+export * from './user-memory.js';
 export * from './fx-driver.js';
 export * from './duplex-sidecar.js';
 export * from './gemini-live-duplex.js';

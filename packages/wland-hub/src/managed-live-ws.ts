@@ -98,6 +98,7 @@ export interface ManagedLiveWebSocketDeps {
   getDefaultVoice?: () => string | undefined;
   getDefaultVoiceModel?: () => 'gemini-live-duplex-1' | 'gemini-live-1' | undefined;
   getCurrentTheme?: () => 'light' | 'dark' | undefined;
+  getUiLanguage?: () => string | null | undefined;
   executeSystemControl?: (
     patch: Hi0SystemControlPatch,
     currentVoice?: string | null,
@@ -399,10 +400,12 @@ export function createManagedLiveWebSocketController(
       path: item.path,
       name: item.name,
     }));
+    const userContextBlock = deps.host.getUserContextBlock?.(deps.getUiLanguage?.()) || '';
 
     return {
       openWindows: openWindows.slice(0, 12),
       ...(recentOutputs.length > 0 ? { recentOutputs } : {}),
+      ...(userContextBlock ? { userContextBlock } : {}),
     };
   };
 
@@ -1577,6 +1580,25 @@ export function createManagedLiveWebSocketController(
             sampleRateHz: GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
             ...(label ? { label } : {}),
           });
+        },
+        recallHistory: ({ query, days, limit }) => {
+          const items =
+            deps.host.searchHistory?.({
+              ...(query ? { query } : {}),
+              ...(days !== undefined ? { days } : {}),
+              ...(limit !== undefined ? { limit } : {}),
+            }) ?? [];
+          return {
+            ok: true,
+            count: items.length,
+            items,
+          };
+        },
+        rememberPreference: ({ action, fact }) => {
+          if (!deps.host.updateUserProfile) {
+            return { ok: false, error: 'user_memory_unavailable' };
+          }
+          return { ...deps.host.updateUserProfile({ action, fact }) } as Record<string, unknown>;
         },
       },
     });

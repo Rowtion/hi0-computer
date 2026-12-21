@@ -9,8 +9,10 @@ import {
   createSandboxKernelTools,
   DesktopCustomizationStore,
   fetchProviderModels as fetchUpstreamProviderModels,
+  forgetUserProfileFact,
   type DesktopCustomizationPatch,
   type DesktopCustomizationState,
+  type ForgetUserProfileResult,
   getExternalCatalogSnapshot,
   getManagedProviderPreset,
   inferModelCapabilities,
@@ -23,15 +25,18 @@ import {
   mintCustomProfileId,
   normalizeRelayProtocol,
   probeProviderConnection,
+  rememberUserProfileFact,
   syncExternalModelCatalog,
   type FxAgentHostTool,
   type FxToolContext,
   type FxToolResult,
   type IntelligentUiSynthesisRequest,
+  type ManagedHistoryRecallItem,
   type ManagedLiveExecutionSnapshot,
   type ManagedLiveToolActivitySnapshot,
   type ManagedSidecarUiSynthesisResult,
   type ManagedStageFrame,
+  type RememberUserProfileResult,
   type SandboxExecutionBackend,
   type SandboxImageAttachment,
   type SandboxToolActivityEvent,
@@ -343,6 +348,17 @@ export interface ManagedAgentBackend {
       titleHint?: string;
     },
   ): void;
+  getUserContextBlock?(fallbackLocale?: string | null): string;
+  searchHistory?(options?: {
+    query?: string;
+    days?: number;
+    limit?: number;
+    excludeSessionId?: string;
+  }): ManagedHistoryRecallItem[];
+  updateUserProfile?(input: {
+    action: 'remember' | 'forget';
+    fact: string;
+  }): RememberUserProfileResult | ForgetUserProfileResult;
   close(): Promise<void> | void;
 }
 
@@ -350,6 +366,7 @@ export interface ManagedAgentBackendFactoryContext {
   tools: FxAgentHostTool[];
   baseDataDir?: string;
   getSpaceDir: () => string | undefined;
+  getUiLanguage?: () => string | null | undefined;
   getLinkedProjectPaths?: () => string[];
   getLiveToolActivity?: (
     sessionId: string,
@@ -476,6 +493,7 @@ export interface ManagedAgentHostDeps {
     | ((ctx: ManagedAgentBackendFactoryContext) => ManagedAgentBackend);
   defaultBackendHooks?: DefaultManagedBackendHooks;
   extraTools?: readonly FxAgentHostTool[];
+  getUiLanguage?: () => string | null | undefined;
 }
 
 export interface ManagedAgentHost {
@@ -580,6 +598,17 @@ export interface ManagedAgentHost {
       titleHint?: string;
     },
   ): void;
+  getUserContextBlock?(fallbackLocale?: string | null): string;
+  searchHistory?(options?: {
+    query?: string;
+    days?: number;
+    limit?: number;
+    excludeSessionId?: string;
+  }): ManagedHistoryRecallItem[];
+  updateUserProfile?(input: {
+    action: 'remember' | 'forget';
+    fact: string;
+  }): RememberUserProfileResult | ForgetUserProfileResult;
   close(): Promise<void>;
 }
 
@@ -2822,6 +2851,88 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
   });
   const desktopCustomizationTools = createDesktopCustomizationTools(desktopStore);
 
+  const recallHistoryTool: FxAgentHostTool = {
+    name: 'recall_history',
+    description:
+      'Search past voice and text conversations by keyword or recent timeline when the user asks about something discussed earlier.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Optional search keywords (omit to list recent turns).' },
+        days: { type: 'number', description: 'Optional lookback window in days.' },
+        limit: { type: 'number', description: 'Max results (1–15, default 8).' },
+      },
+    },
+    idempotent: true,
+    writes: false,
+    async execute(rawInput) {
+      const input =
+        rawInput && typeof rawInput === 'object' ? (rawInput as Record<string, unknown>) : {};
+      const query = typeof input.query === 'string' ? input.query.trim() : undefined;
+      const days =
+        typeof input.days === 'number' && Number.isFinite(input.days) && input.days > 0
+          ? input.days
+          : undefined;
+      const limit =
+        typeof input.limit === 'number' && Number.isFinite(input.limit)
+          ? Math.max(1, Math.min(15, Math.round(input.limit)))
+          : 8;
+      const items =
+        backendRef?.searchHistory?.({
+          ...(query ? { query } : {}),
+          ...(days !== undefined ? { days } : {}),
+          limit,
+        }) ?? [];
+      return {
+        ok: true,
+        count: items.length,
+        items,
+      };
+    },
+  };
+
+  const rememberPreferenceTool: FxAgentHostTool = {
+    name: 'remember_preference',
+    description:
+      'Save or forget a lasting user preference in `.hi0/USER_PROFILE.md`. Call ONLY when the user explicitly asks to remember or forget something.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['remember', 'forget'],
+          description: '"remember" to save a lasting preference, or "forget" to remove matching entries.',
+        },
+        fact: {
+          type: 'string',
+          description: 'Concise preference/fact to save or keyword to forget.',
+        },
+      },
+      required: ['action', 'fact'],
+    },
+    idempotent: false,
+    writes: true,
+    async execute(rawInput) {
+      const input =
+        rawInput && typeof rawInput === 'object' ? (rawInput as Record<string, unknown>) : {};
+      const action: 'remember' | 'forget' = input.action === 'forget' ? 'forget' : 'remember';
+      const fact = typeof input.fact === 'string' ? input.fact.trim() : '';
+      if (!fact) {
+        return { ok: false, error: 'missing_preference_fact' };
+      }
+      if (backendRef?.updateUserProfile) {
+        return backendRef.updateUserProfile({ action, fact });
+      }
+      const spaceDir = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
+      if (!spaceDir) {
+        return { ok: false, error: 'workspace_unavailable' };
+      }
+      return action === 'forget'
+        ? forgetUserProfileFact(spaceDir, fact)
+        : rememberUserProfileFact(spaceDir, fact);
+    },
+  };
+
   const hybridTools: FxAgentHostTool[] = [
     ...sandboxKernelTools,
     makeWholeComputerTool('hi0_search', { idempotent: true, writes: false }),
@@ -2829,6 +2940,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     makeWholeComputerTool('hi0_screenshot', { idempotent: true, writes: false }),
     makeWholeComputerTool('human_takeover', { idempotent: false, writes: true }),
     hi0PresentTool,
+    recallHistoryTool,
+    rememberPreferenceTool,
     ...desktopCustomizationTools,
     ...(deps.extraTools ?? []),
   ];
@@ -3037,6 +3150,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     tools: hybridTools,
     baseDataDir: deps.baseDataDir,
     getSpaceDir: () => deps.getCurrentSpaceState().spaceDir || deps.workspaceDir,
+    getUiLanguage: deps.getUiLanguage,
     getLinkedProjectPaths: () =>
       deps.getEffectiveSpaceRoots().map((folder) => `/projects/${folder.mountName}`),
     getLiveToolActivity,
@@ -3226,6 +3340,29 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     },
     appendLiveMessage(sessionId, input) {
       backend.appendLiveMessage?.(sessionId, input);
+    },
+    getUserContextBlock(fallbackLocale) {
+      return backend.getUserContextBlock?.(fallbackLocale ?? deps.getUiLanguage?.() ?? null) ?? '';
+    },
+    searchHistory(searchOpts) {
+      return backend.searchHistory?.(searchOpts) ?? [];
+    },
+    updateUserProfile(input) {
+      if (backend.updateUserProfile) {
+        return backend.updateUserProfile(input);
+      }
+      const spaceDir = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
+      if (!spaceDir) {
+        return {
+          ok: false,
+          ...(input.action === 'forget' ? { removed: [] } : { added: false }),
+          entries: [],
+          path: '',
+        };
+      }
+      return input.action === 'forget'
+        ? forgetUserProfileFact(spaceDir, input.fact)
+        : rememberUserProfileFact(spaceDir, input.fact);
     },
     async close() {
       await backend.close();
