@@ -41,10 +41,27 @@ export interface SpatialDeliverableCardProps {
   mode: 'tile' | 'focused';
   placement?: SpatialWindowPlacement | null;
   headerCounterScale?: number;
+  /** Optional list of currently open browser tab URLs to keep source citations strictly synced with alive pages. */
+  liveTabUrls?: readonly string[];
   onToggleFocus: () => void;
   onDismiss: () => void;
   onHoverSourceUrl?: (url: string | null) => void;
   onOpenSourceUrl?: (url: string) => void;
+}
+
+const SEARCH_ENGINE_HOST_RE =
+  /(?:^|\.)(?:duckduckgo\.com|google\.[a-z.]+|bing\.com|yahoo\.com|yandex\.[a-z.]+|baidu\.com)$/i;
+
+function normalizeSourceKey(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.hash = '';
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    const cleanPath = parsed.pathname.replace(/\/+$/, '') || '/';
+    return `${host}${cleanPath}${parsed.search}`.toLowerCase();
+  } catch {
+    return rawUrl.trim().toLowerCase();
+  }
 }
 
 function slugifyDeliverableWidgetId(raw: string | undefined): string {
@@ -71,6 +88,7 @@ export function SpatialDeliverableCard({
   mode,
   placement = null,
   headerCounterScale = 1,
+  liveTabUrls,
   onToggleFocus,
   onDismiss,
   onHoverSourceUrl,
@@ -125,6 +143,40 @@ export function SpatialDeliverableCard({
     [actions, handleHoverUrl, onOpenSourceUrl],
   );
 
+  const persistDeliverableToOutputs = useCallback(async (): Promise<string | null> => {
+    if (deliverable.savedOutputPath) {
+      return deliverable.savedOutputPath;
+    }
+    const doc = deliverable.document;
+    if (!doc && !deliverable.rawText.trim()) return null;
+    const content = doc
+      ? serializeHi0UiDocumentAsMarkdown(
+          snapshotHi0UiDocumentWithState(doc, deliverable.scopeKey),
+          resolvedTitle,
+        )
+      : deliverable.rawText;
+    const res = await hubFetch('/api/outputs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: resolvedTitle,
+        content,
+        ...(deliverable.sessionId ? { sessionId: deliverable.sessionId } : {}),
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      output?: { path?: string };
+    };
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.error || t('managed.status.error'));
+    }
+    const savedPath = data.output?.path || '/workspace/out';
+    markSpatialDeliverableSaved(deliverable.outputId, savedPath);
+    return savedPath;
+  }, [deliverable, resolvedTitle, t]);
+
   const handleSaveToOutputs = useCallback(
     async (ev: React.MouseEvent) => {
       ev.stopPropagation();
@@ -133,45 +185,29 @@ export function SpatialDeliverableCard({
         actions?.onOpenOutputs?.();
         return;
       }
-      const doc = deliverable.document;
-      if (!doc && !deliverable.rawText.trim()) return;
-
       setSaving(true);
       setSaveError(null);
       try {
-        const content = doc
-          ? serializeHi0UiDocumentAsMarkdown(
-              snapshotHi0UiDocumentWithState(doc, deliverable.scopeKey),
-              resolvedTitle,
-            )
-          : deliverable.rawText;
-        const res = await hubFetch('/api/outputs', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            title: resolvedTitle,
-            content,
-            ...(deliverable.sessionId ? { sessionId: deliverable.sessionId } : {}),
-          }),
-        });
-        const data = (await res.json().catch(() => ({}))) as {
-          ok?: boolean;
-          error?: string;
-          output?: { path?: string };
-        };
-        if (!res.ok || data.ok === false) {
-          setSaveError(data.error || t('managed.status.error'));
-          return;
-        }
-        const savedPath = data.output?.path || '/workspace/out';
-        markSpatialDeliverableSaved(deliverable.outputId, savedPath);
+        await persistDeliverableToOutputs();
       } catch (err) {
         setSaveError(err instanceof Error ? err.message : t('managed.status.error'));
       } finally {
         setSaving(false);
       }
     },
-    [actions, deliverable, resolvedTitle, saving, t],
+    [actions, deliverable.savedOutputPath, persistDeliverableToOutputs, saving, t],
+  );
+
+  const handleStashToOutputs = useCallback(
+    (ev: React.MouseEvent) => {
+      ev.stopPropagation();
+      // Zero-loss safeguard: if user stashes before auto-save completed, persist cleanly in background
+      if (!deliverable.savedOutputPath && (deliverable.document || deliverable.rawText.trim())) {
+        void persistDeliverableToOutputs().catch(() => undefined);
+      }
+      onDismiss();
+    },
+    [deliverable.document, deliverable.rawText, deliverable.savedOutputPath, onDismiss, persistDeliverableToOutputs],
   );
 
   const handlePinToDesktop = useCallback(
@@ -225,16 +261,36 @@ export function SpatialDeliverableCard({
   );
 
   const isTile = mode === 'tile';
+  const isSpotlightHero = isTile && placement?.spotlightRole === 'hero';
   const counterScale = isTile ? headerCounterScale : 1;
   const cardWidth = isTile && placement ? placement.width : undefined;
 
+  const visibleSources = (() => {
+    const raw = deliverable.sources ?? [];
+    if (raw.length === 0) return [];
+    const liveKeySet =
+      liveTabUrls && liveTabUrls.length > 0
+        ? new Set(liveTabUrls.map((u) => normalizeSourceKey(u)).filter(Boolean))
+        : null;
+    const deduped: typeof raw[number][] = [];
+    const seenKeys = new Set<string>();
+    for (const src of raw) {
+      const key = normalizeSourceKey(src.url);
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      deduped.push(src);
+    }
+    const nonSearch = deduped.filter((s) => !SEARCH_ENGINE_HOST_RE.test(s.domain));
+    const filtered = nonSearch.length > 0 ? nonSearch : deduped;
+    if (liveKeySet && liveKeySet.size > 0) {
+      const aliveOnly = filtered.filter((s) => liveKeySet.has(normalizeSourceKey(s.url)));
+      if (aliveOnly.length > 0) return aliveOnly;
+    }
+    return filtered;
+  })();
+
   const headerContent = (
     <>
-      {isTile && placement ? (
-        <span className="hi0-browser-niri-col__index" aria-hidden="true">
-          {placement.index + 1}
-        </span>
-      ) : null}
       <span className="hi0-spatial-deliverable__icon" aria-hidden="true">
         <Layers size={13.5} strokeWidth={2} />
       </span>
@@ -253,17 +309,13 @@ export function SpatialDeliverableCard({
               : t('managed.iui.streaming')}
           </span>
         </span>
-      ) : (
-        <span className="hi0-spatial-deliverable__live-pill">
-          {deliverable.document?.badge || t('managed.deliverable.cardBadge')}
-        </span>
-      )}
+      ) : null}
 
       {deliverable.document ? (
         <>
           <button
             type="button"
-            className="hi0-spatial-deliverable__head-btn"
+            className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
             data-saved={deliverable.savedOutputPath ? 'true' : undefined}
             disabled={saving}
             onPointerDown={(ev) => ev.stopPropagation()}
@@ -280,21 +332,15 @@ export function SpatialDeliverableCard({
             }
           >
             {deliverable.savedOutputPath ? (
-              <>
-                <Check size={12} strokeWidth={2.2} aria-hidden="true" />
-                <span>{t('managed.voice.savedToOutputs')}</span>
-              </>
+              <Check size={12.5} strokeWidth={2.2} aria-hidden="true" />
             ) : (
-              <>
-                <FolderDown size={12} strokeWidth={1.9} aria-hidden="true" />
-                <span>{t('managed.voice.saveToOutputs')}</span>
-              </>
+              <FolderDown size={12.5} strokeWidth={1.9} aria-hidden="true" />
             )}
           </button>
 
           <button
             type="button"
-            className="hi0-spatial-deliverable__head-btn"
+            className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
             data-pinned={pinnedFeedback ? 'true' : undefined}
             onPointerDown={(ev) => ev.stopPropagation()}
             onClick={handlePinToDesktop}
@@ -302,18 +348,17 @@ export function SpatialDeliverableCard({
             aria-label={pinnedFeedback ? t('managed.iui.pinned') : t('managed.iui.pinToDesktop')}
           >
             {pinnedFeedback ? (
-              <Check size={12} strokeWidth={2.2} aria-hidden="true" />
+              <Check size={12.5} strokeWidth={2.2} aria-hidden="true" />
             ) : (
-              <Pin size={12} strokeWidth={1.9} aria-hidden="true" />
+              <Pin size={12.5} strokeWidth={1.9} aria-hidden="true" />
             )}
-            <span>{pinnedFeedback ? t('managed.iui.pinned') : t('managed.iui.pinToDesktop')}</span>
           </button>
         </>
       ) : null}
 
       <button
         type="button"
-        className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--focus"
+        className={`hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--focus${isTile ? ' hi0-spatial-deliverable__head-btn--icon' : ''}`}
         onPointerDown={(ev) => ev.stopPropagation()}
         onClick={(ev) => {
           ev.stopPropagation();
@@ -343,13 +388,10 @@ export function SpatialDeliverableCard({
       <button
         type="button"
         className="hi0-browser-niri-col__close"
-        aria-label={t('common.close')}
-        title={t('common.close')}
+        aria-label={t('managed.deliverable.stashToOutputs')}
+        title={t('managed.deliverable.stashToOutputs')}
         onPointerDown={(ev) => ev.stopPropagation()}
-        onClick={(ev) => {
-          ev.stopPropagation();
-          onDismiss();
-        }}
+        onClick={handleStashToOutputs}
       >
         <X size={12} strokeWidth={2} />
       </button>
@@ -360,6 +402,7 @@ export function SpatialDeliverableCard({
     <article
       className={`hi0-browser-spatial-card hi0-spatial-deliverable hi0-spatial-deliverable--${mode}`}
       data-deliverable-card="true"
+      data-spotlight-hero={isSpotlightHero ? 'true' : undefined}
       data-output-id={deliverable.outputId}
       data-streaming={String(deliverable.streaming || deliverable.synthesizing)}
       style={
@@ -450,13 +493,13 @@ export function SpatialDeliverableCard({
           )}
         </div>
 
-        {deliverable.sources.length > 0 ? (
+        {visibleSources.length > 0 ? (
           <footer
             className="hi0-spatial-deliverable__sources"
             role="group"
             aria-label={t('managed.voice.stagePagesAria')}
           >
-            {deliverable.sources.map((src, idx) => (
+            {visibleSources.map((src, idx) => (
               <button
                 key={src.url}
                 type="button"

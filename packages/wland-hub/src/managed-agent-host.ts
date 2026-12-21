@@ -331,6 +331,14 @@ export interface ManagedAgentBackend {
     sessionId: string,
     options: ManagedSynthesizeUiOptions,
   ): Promise<ManagedSidecarUiSynthesisResult>;
+  appendLiveMessage?(
+    sessionId: string,
+    input: {
+      role: 'user' | 'assistant';
+      text: string;
+      titleHint?: string;
+    },
+  ): void;
   close(): Promise<void> | void;
 }
 
@@ -556,6 +564,14 @@ export interface ManagedAgentHost {
     sessionId: string,
     options: ManagedSynthesizeUiOptions,
   ): Promise<ManagedSidecarUiSynthesisResult>;
+  appendLiveMessage?(
+    sessionId: string,
+    input: {
+      role: 'user' | 'assistant';
+      text: string;
+      titleHint?: string;
+    },
+  ): void;
   close(): Promise<void>;
 }
 
@@ -1745,6 +1761,33 @@ function createDefaultInMemoryBackend(
         session: summary,
       });
       return summary;
+    },
+    appendLiveMessage(sessionId, input) {
+      const rec = sessions.get(sessionId);
+      if (!rec) return;
+      const cleanText = scrubInMemoryText(input.text).trim();
+      if (!cleanText) return;
+      const now = Date.now();
+      rec.messages.push({
+        id: `mmsg_live_${randomBytes(6).toString('hex')}`,
+        sessionId,
+        role: input.role,
+        text: cleanText,
+        createdAt: now,
+      });
+      const candidateTitle = scrubInMemoryText((input.titleHint || (input.role === 'user' ? cleanText : '')).replace(/\s+/g, ' ').trim()).slice(0, 64);
+      if (
+        candidateTitle &&
+        (rec.title === 'Live Voice' || rec.title === 'New Session' || !rec.title.trim())
+      ) {
+        rec.title = candidateTitle;
+      }
+      rec.updatedAt = now;
+      emitEvent({
+        sessionId,
+        type: 'session.updated',
+        session: toSummary(rec),
+      });
     },
     async deleteSession(sessionId) {
       const rec = sessions.get(sessionId);
@@ -3155,6 +3198,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         durationMs: 1,
         model: 'hi0-grounded-fallback',
       };
+    },
+    appendLiveMessage(sessionId, input) {
+      backend.appendLiveMessage?.(sessionId, input);
     },
     async close() {
       await backend.close();

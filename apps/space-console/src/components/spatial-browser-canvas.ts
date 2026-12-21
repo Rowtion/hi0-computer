@@ -116,6 +116,10 @@ export interface SpatialWindowPlacement {
   bodyY: number;
   bodyWidth: number;
   bodyHeight: number;
+  /** Optional per-card scale factor (< 1 for receded reference cards in Output Spotlight mode). */
+  cardScale?: number;
+  /** Semantic spotlight role when Output Spotlight composition is active. */
+  spotlightRole?: 'hero' | 'reference';
 }
 
 export interface SpatialCanvasCamera {
@@ -134,6 +138,7 @@ export interface SpatialCanvasLayout {
   fitCamera: SpatialCanvasCamera;
   cards: SpatialWindowPlacement[];
   workArea: SpatialWorkArea;
+  layoutStyle?: 'grid' | 'spotlight';
 }
 
 function clampNum(value: number, min: number, max: number): number {
@@ -321,6 +326,192 @@ export function computeSpatialCanvasLayout(
     },
     cards,
     workArea,
+    layoutStyle: 'grid',
+  };
+}
+
+/**
+ * Computes the **Output Spotlight** spatial layout:
+ * - Elevates the completed Intelligent UI deliverable card as a prominent hero centerpiece (~70% stage visual area)
+ * - Gracefully recedes sibling source webpages into a clean dimmed reference stack on the right
+ *   (or centered-only when no source webpages are open), preserving true `1280×800` desktop proportion.
+ */
+export function computeSpotlightCanvasLayout(
+  sourceTabIds: readonly string[],
+  deliverableCardId: string,
+  stageSize: { width: number; height: number },
+  safeInsets?: Partial<SpatialSafeInsets> | null,
+): SpatialCanvasLayout {
+  const workArea = computeSpatialWorkArea(stageSize, safeInsets);
+  const availW = Math.max(180, workArea.width - SPATIAL_CANVAS_PADDING * 2);
+  const availH = Math.max(140, workArea.height - SPATIAL_CANVAS_PADDING * 2);
+
+  const refCount = sourceTabIds.length;
+  const heroHeaderHeight = SPATIAL_WINDOW_BASE_HEADER_HEIGHT + 8;
+  const heroTotalH = SPATIAL_WINDOW_BODY_HEIGHT + heroHeaderHeight;
+
+  if (refCount === 0) {
+    const fitScale = clampNum(
+      Math.min(1, availW / SPATIAL_WINDOW_BODY_WIDTH, availH / heroTotalH),
+      SPATIAL_MIN_ZOOM,
+      1,
+    );
+    const headerCounterScale = clampNum(fitScale, 0.4, 1);
+    const hdrWorld = Math.round((SPATIAL_WINDOW_BASE_HEADER_HEIGHT + 6) / headerCounterScale);
+    const totalH = SPATIAL_WINDOW_BODY_HEIGHT + hdrWorld;
+    const finalScale = clampNum(
+      Math.min(1, availW / SPATIAL_WINDOW_BODY_WIDTH, availH / totalH),
+      SPATIAL_MIN_ZOOM,
+      1,
+    );
+    const scaledW = SPATIAL_WINDOW_BODY_WIDTH * finalScale;
+    const scaledH = totalH * finalScale;
+    return {
+      cols: 1,
+      rows: 1,
+      worldWidth: SPATIAL_WINDOW_BODY_WIDTH,
+      worldHeight: totalH,
+      headerWorldHeight: hdrWorld,
+      headerCounterScale: Number(headerCounterScale.toFixed(4)),
+      fitCamera: {
+        scale: Number(finalScale.toFixed(4)),
+        translateX: Math.round((workArea.left + (workArea.width - scaledW) / 2) * 10) / 10,
+        translateY: Math.round((workArea.top + (workArea.height - scaledH) / 2) * 10) / 10,
+      },
+      cards: [
+        {
+          tabId: deliverableCardId,
+          index: 0,
+          row: 0,
+          col: 0,
+          x: 0,
+          y: 0,
+          width: SPATIAL_WINDOW_BODY_WIDTH,
+          height: totalH,
+          headerHeight: hdrWorld,
+          bodyY: hdrWorld,
+          bodyWidth: SPATIAL_WINDOW_BODY_WIDTH,
+          bodyHeight: SPATIAL_WINDOW_BODY_HEIGHT,
+          cardScale: 1,
+          spotlightRole: 'hero',
+        },
+      ],
+      workArea,
+      layoutStyle: 'spotlight',
+    };
+  }
+
+  const railCols = refCount <= 4 ? 1 : 2;
+  const railRows = Math.ceil(refCount / railCols);
+  const heroGap = 44;
+  const railGap = 24;
+
+  // Estimate hero fit scale first so header counter-scaling stays crisp
+  const roughRefScale = clampNum(
+    (heroTotalH - (railRows - 1) * railGap) / (railRows * (SPATIAL_WINDOW_BODY_HEIGHT + 84)),
+    0.22,
+    0.44,
+  );
+  const roughRailW =
+    railCols * (SPATIAL_WINDOW_BODY_WIDTH * roughRefScale) + (railCols - 1) * railGap;
+  const roughWorldW = SPATIAL_WINDOW_BODY_WIDTH + heroGap + roughRailW;
+  const roughScale = clampNum(
+    Math.min(1, availW / roughWorldW, availH / heroTotalH),
+    SPATIAL_MIN_ZOOM,
+    1,
+  );
+  const headerCounterScale = clampNum(roughScale, 0.34, 1);
+  const headerWorldHeight = Math.round(
+    (SPATIAL_WINDOW_BASE_HEADER_HEIGHT + 4) / headerCounterScale,
+  );
+  const cardWorldTotalH = SPATIAL_WINDOW_BODY_HEIGHT + headerWorldHeight;
+
+  const refScale = Number(
+    clampNum(
+      (cardWorldTotalH - (railRows - 1) * railGap) / (railRows * cardWorldTotalH),
+      0.22,
+      0.42,
+    ).toFixed(4),
+  );
+  const refVisualW = Math.round(SPATIAL_WINDOW_BODY_WIDTH * refScale);
+  const refVisualH = Math.round(cardWorldTotalH * refScale);
+  const railWidth = railCols * refVisualW + (railCols - 1) * railGap;
+  const railStackH = railRows * refVisualH + (railRows - 1) * railGap;
+  const railStartY = Math.max(0, Math.round((cardWorldTotalH - railStackH) / 2));
+
+  const worldWidth = SPATIAL_WINDOW_BODY_WIDTH + heroGap + railWidth;
+  const worldHeight = Math.max(cardWorldTotalH, railStackH);
+  const fitScale = clampNum(
+    Math.min(1, availW / worldWidth, availH / worldHeight),
+    SPATIAL_MIN_ZOOM,
+    1,
+  );
+
+  const cards: SpatialWindowPlacement[] = [];
+  const railStartX = SPATIAL_WINDOW_BODY_WIDTH + heroGap;
+
+  // Place receded reference source webpages neatly in the right rail
+  for (let idx = 0; idx < refCount; idx += 1) {
+    const row = Math.floor(idx / railCols);
+    const col = idx % railCols;
+    const x = railStartX + col * (refVisualW + railGap);
+    const y = railStartY + row * (refVisualH + railGap);
+    cards.push({
+      tabId: sourceTabIds[idx]!,
+      index: idx,
+      row,
+      col: col + 1,
+      x,
+      y,
+      width: SPATIAL_WINDOW_BODY_WIDTH,
+      height: cardWorldTotalH,
+      headerHeight: headerWorldHeight,
+      bodyY: y + Math.round(headerWorldHeight * refScale),
+      bodyWidth: SPATIAL_WINDOW_BODY_WIDTH,
+      bodyHeight: SPATIAL_WINDOW_BODY_HEIGHT,
+      cardScale: refScale,
+      spotlightRole: 'reference',
+    });
+  }
+
+  // Place the Hero Deliverable Card prominently on center-left main stage
+  cards.push({
+    tabId: deliverableCardId,
+    index: refCount,
+    row: 0,
+    col: 0,
+    x: 0,
+    y: 0,
+    width: SPATIAL_WINDOW_BODY_WIDTH,
+    height: cardWorldTotalH,
+    headerHeight: headerWorldHeight,
+    bodyY: headerWorldHeight,
+    bodyWidth: SPATIAL_WINDOW_BODY_WIDTH,
+    bodyHeight: SPATIAL_WINDOW_BODY_HEIGHT,
+    cardScale: 1,
+    spotlightRole: 'hero',
+  });
+
+  const scaledW = worldWidth * fitScale;
+  const scaledH = worldHeight * fitScale;
+  const translateX = Math.round((workArea.left + (workArea.width - scaledW) / 2) * 10) / 10;
+  const translateY = Math.round((workArea.top + (workArea.height - scaledH) / 2) * 10) / 10;
+
+  return {
+    cols: 1 + railCols,
+    rows: railRows,
+    worldWidth,
+    worldHeight,
+    headerWorldHeight,
+    headerCounterScale: Number(headerCounterScale.toFixed(4)),
+    fitCamera: {
+      scale: Number(fitScale.toFixed(4)),
+      translateX,
+      translateY,
+    },
+    cards,
+    workArea,
+    layoutStyle: 'spotlight',
   };
 }
 

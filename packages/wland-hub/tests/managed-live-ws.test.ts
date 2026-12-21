@@ -1299,22 +1299,103 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(
       searchActiveTabId,
       'stab-1',
-      'Search SERP stays active while discovered organic sources populate in background Niri columns',
+      'Lead tab stays active while SERP is replaced in-place with top organic destination and 2nd source opens in background',
     );
     assert.deepEqual(discovered.discoveredUrls, [
       'https://wayland.freedesktop.org/color-management',
       'https://lwn.net/Articles/wayland-hdr/',
     ]);
-    assert.equal(searchTabs.length, 3);
+    assert.equal(
+      searchTabs.length,
+      2,
+      'SERP tab is replaced in-place with real organic destination so zero DuckDuckGo SERP cards stay stuck on canvas',
+    );
+    assert.ok(
+      searchTabs.every((t) => !t.url.startsWith('https://duckduckgo.com/')),
+      'No DuckDuckGo SERP tabs should remain after single-query penetration',
+    );
     assert.ok(
       searchOpenCalls.every((c) => c.background === true),
       'Auto-discovered complementary organic tabs must open with background: true to prevent screen-flashing',
     );
     const discoveredSources = discovered.sources as Array<Record<string, unknown>>;
-    assert.equal(discoveredSources.length, 3);
+    assert.equal(discoveredSources.length, 2);
+    assert.equal(discoveredSources[0]?.url, 'https://wayland.freedesktop.org/color-management');
 
-    // Multi-query + explicit URL batch (`queries` + `urls`) opens concurrently side-by-side
-    const multiQueryRes = await searchReflex.openUrlOrApp({
+    // Multi-query batch (`queries`) penetrates BOTH SERP tabs in-place into real destination pages (zero stuck DuckDuckGo tabs!)
+    const multiQueryTabs: Array<{ id: string; targetId: string; title: string; url: string }> = [];
+    let multiQueryActiveId = '';
+    const multiQueryReflex = createLiveReflexActuators({
+      arbiter,
+      postActionSettleMs: 5,
+      hostBrowser: {
+        isEnabled: () => true,
+        isRunning: () => true,
+        getActiveTabId: () => multiQueryActiveId || null,
+        launchApp: async () => ({ ok: true }),
+        openTab: async (url, options) => {
+          const id = `mqtab-${multiQueryTabs.length + 1}`;
+          const item = { id, targetId: id, title: `Tab ${id}`, url };
+          multiQueryTabs.push(item);
+          if (!options?.background) multiQueryActiveId = id;
+          return { ok: true, activeTabId: multiQueryActiveId, tab: item };
+        },
+        activateTab: async (targetId: string) => {
+          multiQueryActiveId = targetId;
+          return { ok: true, activeTabId: multiQueryActiveId };
+        },
+        navigateTab: async (targetId: string, url: string) => {
+          const found = multiQueryTabs.find((t) => t.targetId === targetId);
+          if (found) {
+            found.url = url;
+            found.title = `Real: ${url}`;
+          }
+          return { ok: true };
+        },
+        cdpTargets: async () =>
+          multiQueryTabs.map((t) => ({
+            targetId: t.targetId,
+            type: 'page',
+            title: t.title,
+            url: t.url,
+          })),
+        cdpCommand: async <T = unknown>(
+          method: string,
+          _params?: Record<string, unknown>,
+          targetId?: string,
+        ) => {
+          if (method === 'Runtime.evaluate') {
+            const found =
+              multiQueryTabs.find((t) => t.targetId === (targetId ?? multiQueryActiveId)) ??
+              multiQueryTabs[0]!;
+            const isFirstSerp = found.url.includes('small%20language');
+            const isSecondSerp = found.url.includes('WebGPU');
+            const isSerp = found.url.startsWith('https://duckduckgo.com/');
+            return {
+              ok: true,
+              result: {
+                result: {
+                  value: {
+                    readyState: 'complete',
+                    url: found.url,
+                    title: found.title,
+                    headings: [isSerp ? 'Search Results' : `Article ${found.url}`],
+                    topItems: [isSerp ? 'Search snippet' : `Headline from ${found.url}`],
+                    organicLinks: isFirstSerp
+                      ? ['https://huggingface.co/blog/smollm', 'https://arxiv.org/abs/2601.00001']
+                      : isSecondSerp
+                        ? ['https://web.dev/articles/webgpu-inference', 'https://blog.chromium.org/webgpu']
+                        : [],
+                  },
+                },
+              } as T,
+            };
+          }
+          return { ok: true, result: {} as T };
+        },
+      },
+    });
+    const multiQueryRes = await multiQueryReflex.openUrlOrApp({
       sessionId: 's_search',
       queries: ['on-device small language models', 'WebGPU inference benchmarks'],
     });
@@ -1324,6 +1405,16 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'on-device small language models',
       'WebGPU inference benchmarks',
     ]);
+    assert.ok(
+      multiQueryTabs.every((t) => !t.url.startsWith('https://duckduckgo.com/')),
+      'Multi-query search must replace ALL SERP tabs in-place with real organic destination pages',
+    );
+    const mqSources = multiQueryRes.sources as Array<Record<string, unknown>>;
+    assert.ok(mqSources.length >= 2);
+    assert.ok(
+      mqSources.every((s) => !String(s.url ?? '').includes('duckduckgo.com')),
+      'Multi-query sources must contain real articles rather than DuckDuckGo SERPs',
+    );
 
     // Delayed SPA SERP hydration + cold-launch latency (> 900ms): must NOT exit prematurely on
     // unhydrated `<title>... at DuckDuckGo</title>` shell or starve post-open polling!
@@ -2394,6 +2485,22 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     )!;
     assert.notEqual(finalSecond.outputId, firstOutputId);
     assert.match(String(finalSecond.text ?? ''), /"stateKey": "nodes"/);
+    assert.ok(
+      typeof finalSecond.savedOutputPath === 'string' && finalSecond.savedOutputPath.startsWith('/workspace/out/'),
+      'Synthesized deliverables must auto-persist to /workspace/out/ by default so dismissing never loses work',
+    );
+    const readyMsg = browserMsgs.find((m) => m.type === 'live.ready')!;
+    const persistedSession = hub.managedAgentHost.getSession(String(readyMsg.sessionId));
+    assert.ok(
+      persistedSession &&
+        persistedSession.messages.some((m) => m.role === 'assistant' && m.text.includes('```hi0-ui')),
+      'Synthesized live deliverable must auto-persist into the Managed Session history',
+    );
+    assert.ok(
+      browserMsgs.some((m) => m.type === 'live.activity' && m.phase === 'synthesizing') &&
+        browserMsgs.some((m) => m.type === 'live.activity' && m.phase === 'idle'),
+      'Live WS must emit live.activity synthesizing -> idle lifecycle frames for card edge halo',
+    );
 
     clientWs.close();
   });

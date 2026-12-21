@@ -472,7 +472,7 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         saveToOutputs: {
           type: 'boolean',
           description:
-            'Set true only when the user asks to save or archive this deliverable to `/workspace/out/`.',
+            'Optional: deliverables are automatically archived to `/workspace/out/` by default; set false only for ephemeral scratchpad views.',
         },
       },
       required: ['goal'],

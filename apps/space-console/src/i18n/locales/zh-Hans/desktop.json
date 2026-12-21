@@ -320,6 +320,7 @@
   "managed.deliverable.focusCard": "聚焦展开交互卡片",
   "managed.deliverable.backToCanvas": "返回平铺画布",
   "managed.deliverable.cardBadge": "交互产出",
+  "managed.deliverable.stashToOutputs": "收起到产出",
   "managed.orb.imagePromptFallback": "请参考附图执行。",
   "managed.duplex.modeAria": "运行中发送模式",
   "managed.duplex.ask": "旁路问",
@@ -372,5 +373,10 @@
   "managed.sidebar.openBoardShort": "产出白板",
   "managed.sidebar.viewAllCount": "全部 ({{count}})",
   "managed.sidebar.backToOverview": "返回",
-  "managed.sidebar.settingsAction": "设置"
+  "managed.sidebar.settingsAction": "设置",
+  "managed.sidebar.activeCanvasTitle": "当前活跃网页组",
+  "managed.sidebar.activeCanvasPages": "{{count}} 页",
+  "managed.sidebar.resumeCanvas": "回到画布",
+  "managed.sidebar.restoreDeliverable": "恢复交互产出",
+  "managed.sidebar.stashedPillAria": "恢复已收起的画布或网页组"
 }

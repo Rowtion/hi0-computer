@@ -1604,7 +1604,16 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
     /data-source-highlighted="true"[^>]*data-tab-id="t4"/,
     'Hovered source URL must highlight the matching real webpage window card on the Spatial Canvas',
   );
-  assert.match(spatialHtml, /hi0-browser-canvas-hud/);
+  assert.doesNotMatch(
+    spatialHtml,
+    /hi0-browser-canvas-hud/,
+    'Cluttered bottom-right zoom/New Tab/Fit All HUD must remain removed',
+  );
+  assert.doesNotMatch(
+    spatialHtml,
+    /hi0-browser-niri-col__live/,
+    'Static Live text badge must be replaced by active edge breathing halo',
+  );
   assert.match(spatialHtml, /\/api\/browser\/tabs\/snapshot\?id=cdp-t2&amp;v=2/);
   assert.match(spatialHtml, /\/api\/browser\/tabs\/snapshot\?id=cdp-t5&amp;v=5/);
   assert.match(spatialHtml, /hi0-browser-live-slot" data-layout="overview" data-ready="true"/);
@@ -1748,10 +1757,32 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
   assert.equal(resolveEffectiveBrowserLayoutMode(1, null, false), 'single');
 
   const {
+    dismissSpatialDeliverable,
+    getStashedDeliverableSnapshot,
     resetSpatialDeliverableForTest,
+    restoreStashedDeliverable,
+    setLiveCanvasActivity,
     upsertSpatialDeliverableFromLiveOutput,
   } = await import('../src/managed-agent/spatial-deliverable-store');
+  const { computeSpotlightCanvasLayout } = await import('../src/components/Hi0BrowserWindow');
   resetSpatialDeliverableForTest();
+
+  // Active AI browsing lights up flowing edge halo (`data-ai-active="true"`) ONLY on active cards
+  setLiveCanvasActivity({
+    phase: 'browsing',
+    activeTabIds: ['t4'],
+    activeUrls: ['https://wayland.freedesktop.org/docs/html/'],
+  });
+  const activeAuraHtml = renderToStaticMarkup(
+    React.createElement(Hi0BrowserWindow, {
+      ...baseProps,
+      tabs: [fiveTabs[0]!, fiveTabs[3]!],
+      activeTabId: 't1',
+    }),
+  );
+  assert.match(activeAuraHtml, /data-ai-active="true"[^>]*data-tab-id="t4"/);
+  assert.doesNotMatch(activeAuraHtml, /data-ai-active="true"[^>]*data-tab-id="t1"/);
+  setLiveCanvasActivity({ phase: 'idle' });
 
   // Immediate skeleton deliverable while Dual-Engine synthesizer is compiling
   const skeletonDeliverable = upsertSpatialDeliverableFromLiveOutput({
@@ -1776,7 +1807,8 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
   assert.match(skeletonCanvasHtml, /hi0-spatial-deliverable__skeleton/);
   assert.match(skeletonCanvasHtml, /Pipeline Throughput Explorer/);
 
-  // Compiled interactive hi0-ui deliverable tiled alongside live 1280×800 webpage cards (and standalone 0-tab canvas)
+  // Compiled interactive hi0-ui deliverable automatically enters Output Spotlight:
+  // hero centerpiece prominently scaled up, sibling webpages receded to the right reference rail
   const richDeliverable = upsertSpatialDeliverableFromLiveOutput({
     outputId: 'ui_canvas_01',
     title: 'Pipeline Throughput Explorer',
@@ -1834,6 +1866,25 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
   });
   assert.ok(richDeliverable?.document);
 
+  const spotlightLayout = computeSpotlightCanvasLayout(
+    ['t1', 't2', 't3', 't4'],
+    '__hi0_deliverable__',
+    { width: 1440, height: 860 },
+  );
+  assert.equal(spotlightLayout.layoutStyle, 'spotlight');
+  const heroPlacement = spotlightLayout.cards.find((c) => c.spotlightRole === 'hero');
+  const refPlacements = spotlightLayout.cards.filter((c) => c.spotlightRole === 'reference');
+  assert.ok(heroPlacement, 'Spotlight layout must designate deliverable as hero');
+  assert.equal(refPlacements.length, 4);
+  assert.ok(
+    spotlightLayout.fitCamera.scale > 0.65,
+    `Spotlight hero scale (${spotlightLayout.fitCamera.scale}) must be prominently larger than equal 5-tile grid`,
+  );
+  assert.ok(
+    refPlacements.every((r) => (r.cardScale ?? 1) < 0.5 && r.x > heroPlacement.x + heroPlacement.width),
+    'Reference webpages must recede neatly into the right-hand rail beside the Spotlight hero',
+  );
+
   const coEqualCanvasHtml = renderToStaticMarkup(
     React.createElement(Hi0BrowserWindow, {
       ...baseProps,
@@ -1843,14 +1894,25 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
     }),
   );
   assert.match(coEqualCanvasHtml, /data-canvas-fullscreen="true"/);
-  assert.match(coEqualCanvasHtml, /data-tab-id="t1"/);
-  assert.match(coEqualCanvasHtml, /data-tab-id="t4"/);
+  assert.match(coEqualCanvasHtml, /data-spotlight-hero="true"/);
+  assert.match(coEqualCanvasHtml, /data-spotlight-receded="true"[^>]*data-tab-id="t1"/);
+  assert.match(coEqualCanvasHtml, /data-spotlight-receded="true"[^>]*data-tab-id="t4"/);
   assert.match(coEqualCanvasHtml, /data-deliverable-card="true"/);
   assert.match(coEqualCanvasHtml, /8\.33/);
   assert.match(coEqualCanvasHtml, /Display Refresh/);
   assert.match(coEqualCanvasHtml, /hi0-iui__source-chip/);
-  assert.match(coEqualCanvasHtml, /Save to Outputs/);
-  assert.match(coEqualCanvasHtml, /Pin to Desktop/);
+  assert.match(coEqualCanvasHtml, /aria-label="Save to Outputs"/);
+  assert.match(coEqualCanvasHtml, /aria-label="Pin to Desktop"/);
+  assert.match(coEqualCanvasHtml, /aria-label="Stash to Outputs"/);
+
+  // Stashing deliverable (`×`) preserves it in stashed snapshot and bumps left-edge stash pulse
+  dismissSpatialDeliverable('ui_canvas_01');
+  const stashedSnap = getStashedDeliverableSnapshot();
+  assert.equal(stashedSnap.item?.outputId, 'ui_canvas_01');
+  assert.ok(stashedSnap.pulseSeq >= 1);
+  const restored = restoreStashedDeliverable();
+  assert.equal(restored?.outputId, 'ui_canvas_01');
+  assert.equal(getStashedDeliverableSnapshot().item, null);
 
   // Standalone 0-tab canvas (e.g. voice calculator request with zero browser tabs open)
   const zeroTabDeliverableHtml = renderToStaticMarkup(
@@ -1863,6 +1925,7 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
   );
   assert.match(zeroTabDeliverableHtml, /data-canvas-fullscreen="true"/);
   assert.match(zeroTabDeliverableHtml, /data-deliverable-card="true"/);
+  assert.match(zeroTabDeliverableHtml, /data-spotlight-hero="true"/);
   assert.match(
     zeroTabDeliverableHtml,
     /hi0-browser-live-slot" data-layout="overview" data-ready="false"/,

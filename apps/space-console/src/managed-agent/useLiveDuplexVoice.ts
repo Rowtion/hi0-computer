@@ -7,6 +7,7 @@ import {
 } from './live-subtitle-style';
 import {
   dismissSpatialDeliverable,
+  setLiveCanvasActivity,
   updateSpatialDeliverableSources,
   upsertSpatialDeliverableFromLiveOutput,
 } from './spatial-deliverable-store';
@@ -685,6 +686,7 @@ export function useLiveDuplexVoice(
 
   const stop = useCallback(() => {
     releaseAllResources();
+    setLiveCanvasActivity({ phase: 'idle' });
     if (!mountedRef.current) return;
     setStatus('idle');
     setVoiceLevel(0);
@@ -1101,6 +1103,24 @@ export function useLiveDuplexVoice(
             });
             return;
           }
+          case 'live.activity': {
+            const rawPhase = typeof msg.phase === 'string' ? msg.phase : 'idle';
+            const phase: 'idle' | 'browsing' | 'synthesizing' =
+              rawPhase === 'browsing' || rawPhase === 'synthesizing' ? rawPhase : 'idle';
+            const activeUrls = Array.isArray(msg.activeUrls)
+              ? msg.activeUrls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+              : [];
+            const activeTabIds = Array.isArray(msg.activeTabIds)
+              ? msg.activeTabIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+              : [];
+            setLiveCanvasActivity({
+              phase,
+              activeUrls,
+              activeTabIds,
+              updatedAt: typeof msg.timestamp === 'number' ? msg.timestamp : Date.now(),
+            });
+            return;
+          }
           case 'live.sources': {
             if (!Array.isArray(msg.sources)) return;
             const nextSources: LiveVoiceStageSource[] = [];
@@ -1115,10 +1135,8 @@ export function useLiveDuplexVoice(
               seen.add(url);
               nextSources.push({ label: label || domain, url, domain });
             }
-            if (nextSources.length > 0) {
-              setLiveSources(nextSources);
-              updateSpatialDeliverableSources(nextSources);
-            }
+            setLiveSources(nextSources);
+            updateSpatialDeliverableSources(nextSources);
             return;
           }
           case 'live.milestone': {
@@ -1166,6 +1184,7 @@ export function useLiveDuplexVoice(
                 ? msg.error
                 : 'Live Duplex Voice encountered an error.';
             releaseAllResources();
+            setLiveCanvasActivity({ phase: 'idle' });
             setStatus('error');
             setVoiceLevel(0);
             setErrorCode(code);
@@ -1177,6 +1196,7 @@ export function useLiveDuplexVoice(
           }
           case 'live.closed': {
             releaseAllResources();
+            setLiveCanvasActivity({ phase: 'idle' });
             setStatus('idle');
             setVoiceLevel(0);
             return;

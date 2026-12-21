@@ -87,6 +87,13 @@ export interface StageBootstrapIssue {
   containerDownloadUrl?: string;
 }
 
+export interface ActiveBrowserCanvasSummary {
+  tabCount: number;
+  minimized: boolean;
+  titles: readonly string[];
+  restoreCanvas: (preferOverview?: boolean) => void;
+}
+
 export interface WlandStageProps {
   waylandReady: boolean;
   systemWaking?: boolean;
@@ -107,6 +114,7 @@ export interface WlandStageProps {
   onWlandReady?: (wl: Wland | null) => void;
   onWindowsChange?: (windows: WindowEntry[], stats: RendererStats) => void;
   onHostBrowserOpenReady?: (openHostBrowser: ((url?: string) => Promise<boolean>) | null) => void;
+  onBrowserCanvasSummaryChange?: (summary: ActiveBrowserCanvasSummary) => void;
   floatingObstacleRect?: ViewportObstacleBox | null;
   highlightedSourceUrl?: string | null;
 }
@@ -913,6 +921,7 @@ export function WlandStage({
   onWlandReady,
   onWindowsChange,
   onHostBrowserOpenReady,
+  onBrowserCanvasSummaryChange,
   floatingObstacleRect = null,
   highlightedSourceUrl = null,
 }: WlandStageProps) {
@@ -943,6 +952,8 @@ export function WlandStage({
   const lastReportedWindowsJsonRef = useRef<string>('');
   const onHostBrowserOpenReadyRef = useRef(onHostBrowserOpenReady);
   onHostBrowserOpenReadyRef.current = onHostBrowserOpenReady;
+  const onBrowserCanvasSummaryChangeRef = useRef(onBrowserCanvasSummaryChange);
+  onBrowserCanvasSummaryChangeRef.current = onBrowserCanvasSummaryChange;
   const [containerReady, setContainerReady] = useState(false);
   const [hostBrowserConnected, setHostBrowserConnected] = useState(false);
 
@@ -1394,13 +1405,16 @@ export function WlandStage({
     wlandRef.current?.input.blur();
   };
 
-  const restoreHostBrowser = () => {
+  const restoreHostBrowser = (preferOverview = false) => {
     setBrowserMinimized(false);
     browserMinimizedRef.current = false;
     try {
       sessionStorage.removeItem('hi0.browser.minimized');
     } catch {
       // Ignore
+    }
+    if (preferOverview && apiBrowserTabsRef.current.length >= 2) {
+      setBrowserPreferredLayout('overview');
     }
     focusActiveBrowserSurface();
     requestAnimationFrame(() => publishCurrent());
@@ -2266,6 +2280,21 @@ export function WlandStage({
     browserFocused,
     showBrowserInstallGuide,
   ]);
+
+  useEffect(() => {
+    const tabCount = hostBrowser.isHostBrowserMode ? apiBrowserTabs.length : 0;
+    const titles = apiBrowserTabs
+      .map((tab) => (tab.title || tab.url || '').trim())
+      .filter(Boolean)
+      .slice(0, 4);
+    onBrowserCanvasSummaryChangeRef.current?.({
+      tabCount,
+      minimized: browserMinimized,
+      titles,
+      restoreCanvas: (preferOverview = true) => restoreHostBrowser(preferOverview),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hostBrowser.isHostBrowserMode, apiBrowserTabs, browserMinimized]);
 
   const handleBrowserSelectTab = (tabId: string) => {
     userPickedBrowserTabRef.current = true;

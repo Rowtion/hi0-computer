@@ -5,6 +5,8 @@ import {
   ChevronRight,
   ExternalLink,
   FolderOutput,
+  Layers,
+  LayoutGrid,
   MessageSquare,
   PanelLeft,
   Pencil,
@@ -72,6 +74,15 @@ export interface DesktopEdgeSidebarProps {
   onDeleteSession?: (sessionId: string) => Promise<unknown> | void;
   onOpenAgentSettings: () => void;
   onOpenSystemSettings: () => void;
+  /** Live active browser canvas recovery state (prevents minimized/collapsed pages from vanishing). */
+  activeBrowserTabCount?: number;
+  browserCanvasMinimized?: boolean;
+  activeBrowserTitles?: readonly string[];
+  onResumeBrowserCanvas?: () => void;
+  /** Recently stashed deliverable info + monotonic pulse sequence for left-edge stash feedback. */
+  stashedDeliverableTitle?: string | null;
+  stashPulseSeq?: number;
+  onRestoreStashedDeliverable?: () => void;
   /** Optional legacy compatibility callbacks kept so existing callers typecheck cleanly */
   onLaunchBrowser?: () => void;
   onLaunchTerminal?: () => void;
@@ -368,6 +379,13 @@ export function DesktopEdgeSidebar({
   onDeleteSession,
   onOpenAgentSettings,
   onOpenSystemSettings,
+  activeBrowserTabCount = 0,
+  browserCanvasMinimized = false,
+  activeBrowserTitles = [],
+  onResumeBrowserCanvas,
+  stashedDeliverableTitle = null,
+  stashPulseSeq = 0,
+  onRestoreStashedDeliverable,
 }: DesktopEdgeSidebarProps) {
   const { t, locale } = useI18n();
   const baseId = useId();
@@ -384,6 +402,19 @@ export function DesktopEdgeSidebar({
   const [snippets, setSnippets] = useState<Record<string, string>>({});
   const [failedThumbs, setFailedThumbs] = useState<Record<string, boolean>>({});
   const [optimisticTitles, setOptimisticTitles] = useState<Record<string, string>>({});
+  const [stashPulsing, setStashPulsing] = useState(false);
+  const lastStashPulseSeqRef = useRef(stashPulseSeq);
+
+  useEffect(() => {
+    if (stashPulseSeq <= 0 || stashPulseSeq === lastStashPulseSeqRef.current) return;
+    lastStashPulseSeqRef.current = stashPulseSeq;
+    setStashPulsing(true);
+    if (typeof window === 'undefined') return;
+    const timer = window.setTimeout(() => {
+      setStashPulsing(false);
+    }, 1_450);
+    return () => window.clearTimeout(timer);
+  }, [stashPulseSeq]);
 
   const [interaction, setInteraction] = useState<SidebarSessionInteractionState>(() => {
     const targetSess = defaultEditingSessionId
@@ -602,6 +633,17 @@ export function DesktopEdgeSidebar({
   }
 
   const badgeCount = unseenOutputsCount + (hasUpdateAvailable ? 1 : 0);
+  const showMinimizedCanvasPill =
+    !open && browserCanvasMinimized && activeBrowserTabCount > 0 && Boolean(onResumeBrowserCanvas);
+  const showStashedDeliverablePill =
+    !open &&
+    !showMinimizedCanvasPill &&
+    activeBrowserTabCount === 0 &&
+    Boolean(stashedDeliverableTitle) &&
+    Boolean(onRestoreStashedDeliverable);
+  const showSidebarActiveCanvasCard =
+    (activeBrowserTabCount > 0 && Boolean(onResumeBrowserCanvas)) ||
+    (Boolean(stashedDeliverableTitle) && Boolean(onRestoreStashedDeliverable));
 
   const renderOutputCardItem = (item: LiveWorkspaceOutput, compact = false) => {
     const rel = normalizeWorkspaceRel(item.path);
@@ -974,23 +1016,60 @@ export function DesktopEdgeSidebar({
 
   return (
     <>
-      {/* Quiet Edge Handle when collapsed — keeps Day-0 desktop clean */}
+      {/* Quiet Edge Handle when collapsed — keeps Day-0 desktop clean; pulses softly when an output stashes into Outputs */}
       {!open ? (
-        <Tooltip content={`${t('managed.sidebar.openAria')} (⌘B)`}>
-          <button
-            type="button"
-            className="hi0-edge-trigger"
-            onClick={() => onOpenChange(true)}
-            aria-label={t('managed.sidebar.openAria')}
-          >
-            <PanelLeft size={15} aria-hidden="true" />
-            {badgeCount > 0 ? (
-              <span className="hi0-edge-trigger__badge tabular-nums" aria-hidden="true">
-                {badgeCount > 9 ? '9+' : badgeCount}
+        <div className="hi0-edge-dock-cluster">
+          <Tooltip content={`${t('managed.sidebar.openAria')} (⌘B)`}>
+            <button
+              type="button"
+              className="hi0-edge-trigger"
+              data-stash-pulse={stashPulsing ? 'true' : undefined}
+              onClick={() => onOpenChange(true)}
+              aria-label={t('managed.sidebar.openAria')}
+            >
+              <PanelLeft size={15} aria-hidden="true" />
+              {badgeCount > 0 ? (
+                <span className="hi0-edge-trigger__badge tabular-nums" aria-hidden="true">
+                  {badgeCount > 9 ? '9+' : badgeCount}
+                </span>
+              ) : null}
+            </button>
+          </Tooltip>
+
+          {showMinimizedCanvasPill ? (
+            <button
+              type="button"
+              className="hi0-edge-canvas-pill"
+              data-action="resume-minimized-canvas"
+              aria-label={t('managed.sidebar.stashedPillAria')}
+              title={
+                activeBrowserTitles.length > 0
+                  ? activeBrowserTitles.join(' · ')
+                  : t('managed.sidebar.activeCanvasTitle')
+              }
+              onClick={() => onResumeBrowserCanvas?.()}
+            >
+              <LayoutGrid size={13} strokeWidth={1.9} aria-hidden="true" />
+              <span className="hi0-edge-canvas-pill__text tabular-nums">
+                {t('managed.sidebar.activeCanvasPages', { count: activeBrowserTabCount })}
               </span>
-            ) : null}
-          </button>
-        </Tooltip>
+            </button>
+          ) : showStashedDeliverablePill ? (
+            <button
+              type="button"
+              className="hi0-edge-canvas-pill"
+              data-action="restore-stashed-deliverable"
+              aria-label={t('managed.sidebar.restoreDeliverable')}
+              title={stashedDeliverableTitle ?? t('managed.sidebar.restoreDeliverable')}
+              onClick={() => onRestoreStashedDeliverable?.()}
+            >
+              <Layers size={13} strokeWidth={1.9} aria-hidden="true" />
+              <span className="hi0-edge-canvas-pill__text">
+                {stashedDeliverableTitle}
+              </span>
+            </button>
+          ) : null}
+        </div>
       ) : null}
 
       {/* Backdrop click catcher when drawer is open */}
@@ -1082,6 +1161,69 @@ export function DesktopEdgeSidebar({
         <div className="hi0-dsidebar__body">
           {currentView === 'home' ? (
             <div className="hi0-dsidebar__home" data-sidebar-layout="unified-three-section">
+              {showSidebarActiveCanvasCard ? (
+                <section
+                  className="hi0-dsidebar__active-canvas-wrap"
+                  data-sidebar-section="active-canvas"
+                  aria-label={t('managed.sidebar.activeCanvasTitle')}
+                >
+                  {activeBrowserTabCount > 0 && onResumeBrowserCanvas ? (
+                    <button
+                      type="button"
+                      className="hi0-dsidebar__active-canvas-card"
+                      data-action="resume-active-canvas"
+                      onClick={() => {
+                        onOpenChange(false);
+                        onResumeBrowserCanvas();
+                      }}
+                    >
+                      <span className="hi0-dsidebar__active-canvas-icon" aria-hidden="true">
+                        <LayoutGrid size={14} strokeWidth={1.9} />
+                      </span>
+                      <span className="hi0-dsidebar__active-canvas-copy">
+                        <span className="hi0-dsidebar__active-canvas-title">
+                          {t('managed.sidebar.activeCanvasTitle')}
+                        </span>
+                        <span className="hi0-dsidebar__active-canvas-sub tabular-nums">
+                          {t('managed.sidebar.activeCanvasPages', { count: activeBrowserTabCount })}
+                          {activeBrowserTitles[0] ? ` · ${activeBrowserTitles[0]}` : ''}
+                        </span>
+                      </span>
+                      <span className="hi0-dsidebar__active-canvas-cta">
+                        {t('managed.sidebar.resumeCanvas')}
+                      </span>
+                    </button>
+                  ) : null}
+
+                  {stashedDeliverableTitle && onRestoreStashedDeliverable ? (
+                    <button
+                      type="button"
+                      className="hi0-dsidebar__active-canvas-card hi0-dsidebar__active-canvas-card--deliverable"
+                      data-action="restore-deliverable-sidebar"
+                      onClick={() => {
+                        onOpenChange(false);
+                        onRestoreStashedDeliverable();
+                      }}
+                    >
+                      <span className="hi0-dsidebar__active-canvas-icon" aria-hidden="true">
+                        <Layers size={14} strokeWidth={1.9} />
+                      </span>
+                      <span className="hi0-dsidebar__active-canvas-copy">
+                        <span className="hi0-dsidebar__active-canvas-title">
+                          {stashedDeliverableTitle}
+                        </span>
+                        <span className="hi0-dsidebar__active-canvas-sub">
+                          {t('managed.sidebar.restoreDeliverable')}
+                        </span>
+                      </span>
+                      <span className="hi0-dsidebar__active-canvas-cta">
+                        {t('managed.sidebar.resumeCanvas')}
+                      </span>
+                    </button>
+                  ) : null}
+                </section>
+              ) : null}
+
               {/* Section 1: Lightweight Linear/Arc Single-Row Sessions */}
               <section
                 className="hi0-dsidebar__section"

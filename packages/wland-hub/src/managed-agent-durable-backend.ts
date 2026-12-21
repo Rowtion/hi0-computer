@@ -41,6 +41,7 @@ import {
   type ManagedSessionStatus,
   type ManagedToolTrace,
 } from '@hi0/protocol';
+import { redactSecretText } from './redaction.js';
 import type {
   DefaultManagedBackendHooks,
   ManagedAgentBackend,
@@ -1391,6 +1392,38 @@ export function createDurableManagedAgentBackend(
         sessionId,
         providerConfigOverride,
       });
+    },
+
+    appendLiveMessage(sessionId, input) {
+      const existing = store.getSession(sessionId);
+      if (!existing) return;
+      const cleanText = redactSecretText(input.text).trim();
+      if (!cleanText) return;
+      const workerBusy = fxDriver.isSessionRunning(sessionId);
+      store.appendMessage({
+        id: `mmsg_live_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+        sessionId,
+        role: input.role,
+        text: cleanText,
+        updateSessionPreview: !workerBusy,
+      });
+      const rawTitleHint =
+        (input.titleHint || (input.role === 'user' ? cleanText : ''))
+          .replace(/```[\s\S]*?```/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+      const candidateTitle = redactSecretText(rawTitleHint).trim().slice(0, 64);
+      if (
+        candidateTitle &&
+        (existing.title === 'Live Voice' || existing.title === 'New Session' || !existing.title.trim())
+      ) {
+        store.renameSession(sessionId, candidateTitle);
+      } else {
+        store.updateSession(sessionId, {
+          status: existing.status,
+          emitEvent: true,
+        });
+      }
     },
 
     async close() {

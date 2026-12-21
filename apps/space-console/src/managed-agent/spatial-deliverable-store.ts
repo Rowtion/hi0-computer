@@ -59,15 +59,138 @@ export function extractHi0UiCodeFromDeliverableText(rawText: string): {
   return { foundFence: false, rawCode: '', fenceClosed: false };
 }
 
+export interface LiveCanvasActivityState {
+  phase: 'idle' | 'browsing' | 'synthesizing';
+  activeUrls: readonly string[];
+  activeTabIds: readonly string[];
+  updatedAt: number;
+}
+
+const IDLE_LIVE_ACTIVITY: LiveCanvasActivityState = {
+  phase: 'idle',
+  activeUrls: [],
+  activeTabIds: [],
+  updatedAt: 0,
+};
+
 let activeDeliverable: SpatialDeliverableItem | null = null;
+let lastStashedDeliverable: SpatialDeliverableItem | null = null;
+let stashPulseSeq = 0;
 let cachedStageSources: readonly LiveVoiceStageSource[] = [];
+let liveCanvasActivity: LiveCanvasActivityState = IDLE_LIVE_ACTIVITY;
 const dismissedOutputIds = new Set<string>();
 const listeners = new Set<() => void>();
+const activityListeners = new Set<() => void>();
+const stashListeners = new Set<() => void>();
 
 function emitChange(): void {
   for (const listener of listeners) {
     listener();
   }
+}
+
+function emitActivityChange(): void {
+  for (const listener of activityListeners) {
+    listener();
+  }
+}
+
+function emitStashChange(): void {
+  for (const listener of stashListeners) {
+    listener();
+  }
+}
+
+export function getLiveCanvasActivity(): LiveCanvasActivityState {
+  return liveCanvasActivity;
+}
+
+export function setLiveCanvasActivity(next: {
+  phase: 'idle' | 'browsing' | 'synthesizing';
+  activeUrls?: readonly string[];
+  activeTabIds?: readonly string[];
+  updatedAt?: number;
+}): void {
+  const urls = next.activeUrls ? Array.from(new Set(next.activeUrls)) : [];
+  const tabIds = next.activeTabIds ? Array.from(new Set(next.activeTabIds)) : [];
+  if (
+    next.phase === 'idle' &&
+    liveCanvasActivity.phase === 'idle' &&
+    liveCanvasActivity.activeUrls.length === 0 &&
+    liveCanvasActivity.activeTabIds.length === 0
+  ) {
+    return;
+  }
+  liveCanvasActivity = {
+    phase: next.phase,
+    activeUrls: next.phase === 'idle' ? [] : urls,
+    activeTabIds: next.phase === 'idle' ? [] : tabIds,
+    updatedAt: next.updatedAt ?? Date.now(),
+  };
+  emitActivityChange();
+}
+
+export function subscribeLiveCanvasActivity(listener: () => void): () => void {
+  activityListeners.add(listener);
+  return () => {
+    activityListeners.delete(listener);
+  };
+}
+
+export function useLiveCanvasActivity(): LiveCanvasActivityState {
+  return useSyncExternalStore(
+    subscribeLiveCanvasActivity,
+    getLiveCanvasActivity,
+    getLiveCanvasActivity,
+  );
+}
+
+export interface StashedDeliverableSnapshot {
+  item: SpatialDeliverableItem | null;
+  pulseSeq: number;
+}
+
+let stashedSnapshot: StashedDeliverableSnapshot = { item: null, pulseSeq: 0 };
+
+function updateStashedSnapshot(nextItem: SpatialDeliverableItem | null, bumpPulse = false): void {
+  lastStashedDeliverable = nextItem;
+  if (bumpPulse) {
+    stashPulseSeq += 1;
+  }
+  stashedSnapshot = {
+    item: lastStashedDeliverable,
+    pulseSeq: stashPulseSeq,
+  };
+  emitStashChange();
+}
+
+export function getStashedDeliverableSnapshot(): StashedDeliverableSnapshot {
+  return stashedSnapshot;
+}
+
+export function subscribeStashedDeliverable(listener: () => void): () => void {
+  stashListeners.add(listener);
+  return () => {
+    stashListeners.delete(listener);
+  };
+}
+
+export function useStashedDeliverable(): StashedDeliverableSnapshot {
+  return useSyncExternalStore(
+    subscribeStashedDeliverable,
+    getStashedDeliverableSnapshot,
+    getStashedDeliverableSnapshot,
+  );
+}
+
+export function restoreStashedDeliverable(): SpatialDeliverableItem | null {
+  if (!lastStashedDeliverable) return null;
+  const restored = lastStashedDeliverable;
+  dismissedOutputIds.delete(restored.outputId);
+  activeDeliverable = restored;
+  updateStashedSnapshot(null, false);
+  emitChange();
+  return restored;
 }
 
 export function getSpatialDeliverable(): SpatialDeliverableItem | null {
@@ -225,7 +348,9 @@ export function dismissSpatialDeliverable(outputId?: string): void {
   }
   if (!activeDeliverable) return;
   if (!outputId || activeDeliverable.outputId === outputId) {
+    const stashed = activeDeliverable;
     activeDeliverable = null;
+    updateStashedSnapshot(stashed, true);
     emitChange();
   }
 }
@@ -233,7 +358,11 @@ export function dismissSpatialDeliverable(outputId?: string): void {
 export function resetSpatialDeliverableForTest(): void {
   activeDeliverable = null;
   cachedStageSources = [];
+  liveCanvasActivity = IDLE_LIVE_ACTIVITY;
   dismissedOutputIds.clear();
+  stashPulseSeq = 0;
+  updateStashedSnapshot(null, false);
+  emitActivityChange();
   emitChange();
 }
 

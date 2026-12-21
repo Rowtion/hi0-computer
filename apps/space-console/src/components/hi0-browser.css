@@ -79,7 +79,7 @@
     0 34px 82px rgb(0 0 0 / 88%);
 }
 
-/* 100vw × 100vh Edge-to-Edge Frameless Spatial Canvas (`overview`) */
+/* 100vw × 100vh Desktop-as-Canvas: transparent container so live atmospheric desktop wallpaper breathes natively */
 .hi0-browser-win[data-canvas-fullscreen='true'],
 .hi0-browser-win[data-canvas-fullscreen='true'][data-focused='true'],
 :root[data-theme='dark'] .hi0-browser-win[data-canvas-fullscreen='true'],
@@ -87,7 +87,7 @@
   border-radius: 0;
   border: 0;
   box-shadow: none;
-  background: var(--hi0-sunken);
+  background: transparent;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -96,7 +96,7 @@
     border-radius: 0;
     border: 0;
     box-shadow: none;
-    background: var(--hi0-sunken);
+    background: transparent;
   }
 }
 
@@ -773,7 +773,45 @@
 }
 
 .hi0-browser-viewport[data-layout='overview'] {
-  background: var(--hi0-sunken);
+  background: radial-gradient(
+    ellipse 86% 78% at 50% 48%,
+    transparent 24%,
+    rgb(15 23 42 / 14%) 100%
+  );
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .hi0-browser-viewport[data-layout='overview'] {
+    background: radial-gradient(
+      ellipse 86% 78% at 50% 48%,
+      transparent 20%,
+      rgb(4 8 15 / 38%) 100%
+    );
+  }
+}
+
+:root[data-theme='dark'] .hi0-browser-viewport[data-layout='overview'] {
+  background: radial-gradient(
+    ellipse 86% 78% at 50% 48%,
+    transparent 20%,
+    rgb(4 8 15 / 38%) 100%
+  );
+}
+
+@keyframes hi0CardAuraPulse {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 3px color-mix(in oklab, var(--hi0-accent) 44%, transparent),
+      0 0 28px 6px color-mix(in oklab, var(--hi0-accent) 30%, transparent),
+      var(--hi0-shadow-float);
+  }
+  50% {
+    box-shadow:
+      0 0 0 5px color-mix(in oklab, var(--hi0-accent) 68%, transparent),
+      0 0 44px 12px color-mix(in oklab, var(--hi0-accent) 44%, transparent),
+      var(--hi0-shadow-float);
+  }
 }
 
 .hi0-browser-stage-track {
@@ -823,31 +861,55 @@
   border: 2px solid var(--hi0-border-strong);
   box-shadow: var(--hi0-shadow-raised);
   transition:
-    border-color 150ms ease,
-    box-shadow 170ms ease,
-    transform 170ms cubic-bezier(0.22, 1, 0.36, 1);
+    border-color 180ms ease,
+    box-shadow 220ms ease,
+    opacity 220ms ease,
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
   cursor: pointer;
 }
 
-.hi0-browser-spatial-card:hover:not([data-active='true']) {
+.hi0-browser-spatial-card:hover {
   border-color: color-mix(in oklab, var(--hi0-accent) 42%, var(--hi0-border-strong));
   box-shadow: var(--hi0-shadow-float);
 }
 
-.hi0-browser-spatial-card[data-active='true'] {
-  border-color: color-mix(in oklab, var(--hi0-accent) 68%, var(--hi0-border-strong));
+/* Flowing luminous edge breathing halo ONLY while AI is actively reading or operating this card */
+.hi0-browser-spatial-card[data-ai-active='true'] {
+  z-index: 5;
+  border-color: var(--hi0-accent);
   box-shadow:
-    0 0 0 3px color-mix(in oklab, var(--hi0-accent) 22%, transparent),
+    0 0 0 4px color-mix(in oklab, var(--hi0-accent) 52%, transparent),
+    0 0 36px 8px color-mix(in oklab, var(--hi0-accent) 34%, transparent),
     var(--hi0-shadow-float);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hi0-browser-spatial-card[data-ai-active='true'] {
+    animation: hi0CardAuraPulse 2.4s ease-in-out infinite;
+  }
+}
+
+/* Output Spotlight: background source webpages gracefully recede until hovered or cited */
+.hi0-browser-spatial-card[data-spotlight-receded='true'] {
+  opacity: 0.62;
+  border-color: var(--hi0-border);
+}
+
+.hi0-browser-spatial-card[data-spotlight-receded='true']:hover,
+.hi0-browser-spatial-card[data-spotlight-receded='true'][data-spotlight-hovered='true'],
+.hi0-browser-spatial-card[data-spotlight-receded='true'][data-source-highlighted='true'],
+.hi0-browser-spatial-card[data-spotlight-receded='true'][data-ai-active='true'] {
+  opacity: 1;
+  z-index: 6;
 }
 
 .hi0-browser-spatial-card[data-source-highlighted='true'] {
   z-index: 6;
   border-color: var(--hi0-accent);
   box-shadow:
-    0 0 0 5px color-mix(in oklab, var(--hi0-accent) 34%, transparent),
+    0 0 0 5px color-mix(in oklab, var(--hi0-accent) 42%, transparent),
+    0 0 32px 6px color-mix(in oklab, var(--hi0-accent) 26%, transparent),
     var(--hi0-shadow-float);
-  transform: translateY(-6px);
 }
 
 .hi0-browser-spatial-card__head-slot {
@@ -859,7 +921,7 @@
   border-bottom: 1px solid var(--hi0-border);
 }
 
-.hi0-browser-spatial-card[data-active='true'] .hi0-browser-spatial-card__head-slot,
+.hi0-browser-spatial-card[data-ai-active='true'] .hi0-browser-spatial-card__head-slot,
 .hi0-browser-spatial-card[data-source-highlighted='true'] .hi0-browser-spatial-card__head-slot {
   background: color-mix(in oklab, var(--hi0-accent-soft) 40%, var(--hi0-card));
 }
@@ -930,7 +992,7 @@
   flex-shrink: 0;
 }
 
-.hi0-browser-spatial-card[data-active='true'] .hi0-browser-niri-col__index,
+.hi0-browser-spatial-card[data-ai-active='true'] .hi0-browser-niri-col__index,
 .hi0-browser-spatial-card[data-source-highlighted='true'] .hi0-browser-niri-col__index {
   background: var(--hi0-accent);
   color: var(--hi0-accent-on);
@@ -957,19 +1019,6 @@
 .hi0-browser-niri-col__spacer {
   flex: 1;
   min-width: 4px;
-}
-
-.hi0-browser-niri-col__live {
-  height: 19px;
-  padding: 0 7px;
-  border-radius: 999px;
-  background: var(--hi0-accent-soft);
-  color: var(--hi0-accent);
-  font-size: 10.5px;
-  font-weight: 580;
-  display: inline-flex;
-  align-items: center;
-  flex-shrink: 0;
 }
 
 .hi0-browser-niri-col__close {
@@ -1080,6 +1129,16 @@
   inset: auto;
   z-index: 3;
   border-radius: 0 0 16px 16px;
+  transition: opacity 220ms ease;
+}
+
+.hi0-browser-live-slot[data-layout='overview'][data-spotlight-receded='true'] {
+  opacity: 0.62;
+}
+
+.hi0-browser-live-slot[data-layout='overview'][data-spotlight-receded='true'][data-spotlight-hovered='true'] {
+  opacity: 1;
+  z-index: 6;
 }
 
 .hi0-browser-live-slot[data-layout='overview'][data-ready='false'] {
@@ -1087,114 +1146,6 @@
   height: 0;
   opacity: 0;
   pointer-events: none;
-}
-
-/* Spatial Canvas Floating Zoom & Fit All HUD */
-.hi0-browser-canvas-hud {
-  position: absolute;
-  z-index: 12;
-  height: 30px;
-  padding: 0 4px;
-  border-radius: var(--radius-sm, 8px);
-  background: var(--hi0-card);
-  border: 1px solid var(--hi0-border-strong);
-  box-shadow: var(--hi0-shadow-raised);
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.hi0-browser-canvas-hud__btn {
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--radius-xs, 6px);
-  background: transparent;
-  color: var(--hi0-ink-secondary);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  transition: background 110ms ease, color 110ms ease;
-}
-
-.hi0-browser-canvas-hud__btn:hover:not(:disabled) {
-  background: var(--hi0-control-hover);
-  color: var(--hi0-ink-strong);
-}
-
-.hi0-browser-canvas-hud__btn:disabled {
-  opacity: 0.36;
-  cursor: default;
-}
-
-.hi0-browser-canvas-hud__newtab {
-  height: 22px;
-  padding: 0 7px 0 6px;
-  border: 0;
-  border-radius: var(--radius-xs, 6px);
-  background: transparent;
-  color: var(--hi0-ink-secondary);
-  font: inherit;
-  font-size: 11.5px;
-  font-weight: 550;
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background 110ms ease, color 110ms ease;
-}
-
-.hi0-browser-canvas-hud__newtab:hover {
-  background: var(--hi0-control-hover);
-  color: var(--hi0-ink-strong);
-}
-
-.hi0-browser-canvas-hud__sep {
-  width: 1px;
-  height: 14px;
-  margin: 0 2px;
-  background: var(--hi0-border);
-  flex-shrink: 0;
-}
-
-.hi0-browser-canvas-hud__zoom {
-  min-width: 38px;
-  text-align: center;
-  font-size: 11.5px;
-  font-weight: 560;
-  color: var(--hi0-ink-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
-.hi0-browser-canvas-hud__fit {
-  height: 22px;
-  padding: 0 8px;
-  margin-left: 2px;
-  border: 0;
-  border-radius: var(--radius-xs, 6px);
-  background: var(--hi0-sunken);
-  color: var(--hi0-ink-strong);
-  font: inherit;
-  font-size: 11.5px;
-  font-weight: 560;
-  cursor: pointer;
-  transition: background 110ms ease, color 110ms ease;
-}
-
-.hi0-browser-canvas-hud__fit:hover {
-  background: var(--hi0-control-hover);
-}
-
-.hi0-browser-canvas-hud__fit[data-at-fit='false'] {
-  background: var(--hi0-accent);
-  color: var(--hi0-accent-on);
-}
-
-.hi0-browser-canvas-hud__fit[data-at-fit='false']:hover {
-  background: var(--hi0-accent-hover);
 }
 
 /* Ultra-clean New Tab Start Surface — ONLY a centered large search/URL box */
@@ -1511,15 +1462,35 @@
   flex-shrink: 0;
 }
 
-/* ── Co-Equal Intelligent UI (`hi0-ui`) Deliverable Card on Full-Screen Spatial Canvas ── */
+/* ── Co-Equal & Output Spotlight Intelligent UI (`hi0-ui`) Deliverable Card on Desktop Spatial Canvas ── */
 
 .hi0-spatial-deliverable {
   cursor: default;
-  border-color: color-mix(in oklab, var(--hi0-accent) 42%, var(--hi0-border-strong));
+  z-index: 7;
+  border-color: color-mix(in oklab, var(--hi0-accent) 52%, var(--hi0-border-strong));
+  box-shadow:
+    0 0 0 3px color-mix(in oklab, var(--hi0-accent) 22%, transparent),
+    0 18px 48px rgb(0 0 0 / 26%),
+    var(--hi0-shadow-float);
+}
+
+.hi0-spatial-deliverable[data-spotlight-hero='true'] {
+  border-color: color-mix(in oklab, var(--hi0-accent) 72%, var(--hi0-border-strong));
+  box-shadow:
+    0 0 0 4px color-mix(in oklab, var(--hi0-accent) 28%, transparent),
+    0 0 42px 6px color-mix(in oklab, var(--hi0-accent) 22%, transparent),
+    0 24px 64px rgb(0 0 0 / 34%),
+    var(--hi0-shadow-float);
 }
 
 .hi0-spatial-deliverable[data-streaming='true'] {
   border-color: var(--hi0-accent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hi0-spatial-deliverable[data-streaming='true'] {
+    animation: hi0CardAuraPulse 2.4s ease-in-out infinite;
+  }
 }
 
 .hi0-spatial-deliverable--focused {
@@ -1528,8 +1499,10 @@
   height: 100%;
   margin: 0 auto;
   border-radius: 18px;
-  border: 1.5px solid var(--hi0-border-strong);
-  box-shadow: var(--hi0-shadow-float);
+  border: 1.5px solid color-mix(in oklab, var(--hi0-accent) 55%, var(--hi0-border-strong));
+  box-shadow:
+    0 0 0 3px color-mix(in oklab, var(--hi0-accent) 20%, transparent),
+    var(--hi0-shadow-float);
   background: var(--hi0-card);
   display: flex;
   flex-direction: column;
@@ -1542,10 +1515,32 @@
   height: 100%;
   box-sizing: border-box;
   padding: 58px 24px 96px;
-  background: var(--hi0-sunken);
+  background: radial-gradient(
+    ellipse 86% 78% at 50% 48%,
+    transparent 18%,
+    rgb(15 23 42 / 18%) 100%
+  );
   display: flex;
   align-items: stretch;
   justify-content: center;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .hi0-spatial-deliverable-focus-stage {
+    background: radial-gradient(
+      ellipse 86% 78% at 50% 48%,
+      transparent 16%,
+      rgb(4 8 15 / 44%) 100%
+    );
+  }
+}
+
+:root[data-theme='dark'] .hi0-spatial-deliverable-focus-stage {
+  background: radial-gradient(
+    ellipse 86% 78% at 50% 48%,
+    transparent 16%,
+    rgb(4 8 15 / 44%) 100%
+  );
 }
 
 .hi0-spatial-deliverable__head-slot {
@@ -1620,6 +1615,13 @@
   flex-shrink: 0;
   white-space: nowrap;
   transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.hi0-spatial-deliverable__head-btn--icon {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  justify-content: center;
 }
 
 .hi0-spatial-deliverable__head-btn:hover:not(:disabled),

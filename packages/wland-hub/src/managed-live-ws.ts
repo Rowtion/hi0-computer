@@ -26,6 +26,8 @@ import type { ManagedAgentHost } from './managed-agent-host.js';
 import {
   createLiveReflexActuators,
   isBlankOrNewTabPageUrl,
+  isSearchEnginePageUrl,
+  normalizeComparableUrl,
   READ_PAGE_SUMMARY_EXPR,
   type LiveReflexHostBrowserLike,
   type LiveReflexVmLike,
@@ -411,6 +413,8 @@ export function createManagedLiveWebSocketController(
     let activeUiSynthesisAbort: AbortController | null = null;
     let streamedOutputState: { id: string; emittedText: string } | null = null;
     let latestUserSpeechTranscript = '';
+    let lastPersistedUserTranscript = '';
+    let lastPersistedAssistantTranscript = '';
     let stageVisionInFlight = false;
     let unsubscribeHostEvents: (() => void) | null = null;
     let unsubscribeTransport: (() => void) | null = null;
@@ -422,6 +426,62 @@ export function createManagedLiveWebSocketController(
       deps.stageVisionIntervalMs ?? STAGE_VISION_INTERVAL_MS,
     );
     const outputIntervalMs = Math.max(0, deps.outputStreamIntervalMs ?? 36);
+
+    const emitLiveActivity = (
+      phase: 'browsing' | 'synthesizing' | 'idle',
+      extra?: { activeUrls?: readonly string[]; activeTabIds?: readonly string[] },
+    ): void => {
+      if (cleanedUp || clientWs.readyState !== WebSocket.OPEN) return;
+      sendSafeJson(clientWs, {
+        type: 'live.activity',
+        sessionId: activeSessionId,
+        phase,
+        activeUrls: extra?.activeUrls ? Array.from(new Set(extra.activeUrls)).slice(0, 8) : [],
+        activeTabIds: extra?.activeTabIds ? Array.from(new Set(extra.activeTabIds)).slice(0, 8) : [],
+        timestamp: Date.now(),
+      });
+    };
+
+    const listEffectiveVisibleSources = (): Array<{ label: string; url: string; domain: string }> => {
+      const all = Array.from(discoveredSourcesByUrl.values());
+      const nonSearch = all.filter((s) => !isSearchEnginePageUrl(s.url));
+      return (nonSearch.length > 0 ? nonSearch : all).slice(-8);
+    };
+
+    const pruneSourcesAgainstLiveTabs = async (): Promise<boolean> => {
+      if (isExplicitPrivacyTakeoverActive(deps.arbiter)) return false;
+      const targets = deps.hostBrowser?.isRunning()
+        ? await deps.hostBrowser.cdpTargets().catch(() => null)
+        : deps.vm?.cdpTargets
+          ? await deps.vm.cdpTargets().catch(() => null)
+          : null;
+      if (!targets) return false;
+      const alivePageTargets = targets.filter(
+        (t) =>
+          t.type === 'page' &&
+          /^https?:\/\//i.test(t.url) &&
+          !isBlankOrNewTabPageUrl(t.url),
+      );
+      if (alivePageTargets.length === 0) return false;
+      const aliveKeys = new Set(
+        alivePageTargets.map((t) => normalizeComparableUrl(t.url)).filter(Boolean),
+      );
+      if (aliveKeys.size === 0) return false;
+      let removed = false;
+      for (const key of Array.from(discoveredSourcesByUrl.keys())) {
+        if (!aliveKeys.has(key)) {
+          discoveredSourcesByUrl.delete(key);
+          removed = true;
+        }
+      }
+      for (const key of Array.from(discoveredPageSummariesByUrl.keys())) {
+        if (!aliveKeys.has(key)) {
+          discoveredPageSummariesByUrl.delete(key);
+          removed = true;
+        }
+      }
+      return removed;
+    };
 
     const clearOutputStreamTimer = (): void => {
       if (outputStreamTimer) {
@@ -437,6 +497,7 @@ export function createManagedLiveWebSocketController(
         const parsed = new URL(rawUrl);
         const domain = parsed.hostname.toLowerCase().replace(/^www\./, '');
         if (!domain || domain === '127.0.0.1' || domain === 'localhost') return false;
+        const normKey = normalizeComparableUrl(rawUrl) || rawUrl;
         const rawTitle =
           typeof rec.pageTitle === 'string'
             ? redactSecretText(rec.pageTitle).trim()
@@ -444,10 +505,10 @@ export function createManagedLiveWebSocketController(
               ? redactSecretText(rec.title).trim()
               : '';
         const label = (rawTitle || domain).slice(0, 72);
-        const isNew = !discoveredSourcesByUrl.has(rawUrl);
-        discoveredSourcesByUrl.set(rawUrl, { label, url: rawUrl, domain });
+        const isNew = !discoveredSourcesByUrl.has(normKey);
+        discoveredSourcesByUrl.set(normKey, { label, url: rawUrl, domain });
 
-        const prev = discoveredPageSummariesByUrl.get(rawUrl);
+        const prev = discoveredPageSummariesByUrl.get(normKey);
         const rawHeadings = Array.isArray(rec.headings)
           ? rec.headings
               .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
@@ -469,7 +530,7 @@ export function createManagedLiveWebSocketController(
               ? redactSecretText(rec.liveStateSummary).trim()
               : undefined;
 
-        discoveredPageSummariesByUrl.set(rawUrl, {
+        discoveredPageSummariesByUrl.set(normKey, {
           url: rawUrl,
           domain,
           title: rawTitle || prev?.title || domain,
@@ -483,7 +544,7 @@ export function createManagedLiveWebSocketController(
       }
     };
 
-    const emitDiscoveredStageSources = (rawRes: Record<string, unknown>): void => {
+    const emitDiscoveredStageSources = async (rawRes: Record<string, unknown>): Promise<void> => {
       if (rawRes.ok !== true) return;
       const rawList = Array.isArray(rawRes.sources)
         ? rawRes.sources
@@ -497,11 +558,13 @@ export function createManagedLiveWebSocketController(
           changed = true;
         }
       }
-      if (changed && discoveredSourcesByUrl.size >= 1) {
+      const pruned = await pruneSourcesAgainstLiveTabs();
+      const visibleSources = listEffectiveVisibleSources();
+      if ((changed || pruned) && visibleSources.length >= 1) {
         sendSafeJson(clientWs, {
           type: 'live.sources',
           sessionId: activeSessionId,
-          sources: Array.from(discoveredSourcesByUrl.values()).slice(-8),
+          sources: visibleSources,
           timestamp: Date.now(),
         });
       }
@@ -546,10 +609,30 @@ export function createManagedLiveWebSocketController(
             )
             .slice(0, 6);
 
+          const aliveKeys = new Set(
+            pageTargets.map((pt) => normalizeComparableUrl(pt.url)).filter(Boolean),
+          );
+          let pruned = false;
+          if (aliveKeys.size > 0) {
+            for (const key of Array.from(discoveredSourcesByUrl.keys())) {
+              if (!aliveKeys.has(key)) {
+                discoveredSourcesByUrl.delete(key);
+                pruned = true;
+              }
+            }
+            for (const key of Array.from(discoveredPageSummariesByUrl.keys())) {
+              if (!aliveKeys.has(key)) {
+                discoveredPageSummariesByUrl.delete(key);
+                pruned = true;
+              }
+            }
+          }
+
           let newlyHydrated = false;
           await Promise.all(
             pageTargets.map(async (pt) => {
-              const existing = discoveredPageSummariesByUrl.get(pt.url);
+              const normKey = normalizeComparableUrl(pt.url) || pt.url;
+              const existing = discoveredPageSummariesByUrl.get(normKey);
               if (
                 existing &&
                 ((existing.topItems && existing.topItems.length > 0) ||
@@ -573,17 +656,20 @@ export function createManagedLiveWebSocketController(
               }
             }),
           );
-          if (newlyHydrated && discoveredSourcesByUrl.size >= 1) {
+          const visibleSources = listEffectiveVisibleSources();
+          if ((newlyHydrated || pruned) && visibleSources.length >= 1) {
             sendSafeJson(clientWs, {
               type: 'live.sources',
               sessionId: activeSessionId,
-              sources: Array.from(discoveredSourcesByUrl.values()).slice(-8),
+              sources: visibleSources,
               timestamp: Date.now(),
             });
           }
         }
       }
-      return Array.from(discoveredPageSummariesByUrl.values()).slice(-8);
+      const allSummaries = Array.from(discoveredPageSummariesByUrl.values());
+      const nonSearchSummaries = allSummaries.filter((s) => !isSearchEnginePageUrl(s.url));
+      return (nonSearchSummaries.length > 0 ? nonSearchSummaries : allSummaries).slice(-8);
     };
 
     let pushImmediateStageFrameHook: (() => Promise<boolean>) | null = null;
@@ -631,14 +717,54 @@ export function createManagedLiveWebSocketController(
       },
       workerBridge: {
         openUrlOrApp: async (input) => {
-          const out = await reflexActuators.openUrlOrApp(input);
-          emitDiscoveredStageSources(out);
-          return out;
+          const requestedUrls = [
+            ...(typeof input.url === 'string' && input.url.trim() ? [input.url.trim()] : []),
+            ...(Array.isArray(input.urls) ? input.urls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0) : []),
+          ];
+          emitLiveActivity('browsing', { activeUrls: requestedUrls });
+          try {
+            const out = await reflexActuators.openUrlOrApp(input);
+            await emitDiscoveredStageSources(out);
+            const activeUrls: string[] = [];
+            const activeTabIds: string[] = [];
+            if (Array.isArray(out.sources)) {
+              for (const s of out.sources) {
+                if (s && typeof s === 'object') {
+                  const rec = s as Record<string, unknown>;
+                  if (typeof rec.url === 'string' && rec.url) activeUrls.push(rec.url);
+                  if (typeof rec.targetId === 'string' && rec.targetId) activeTabIds.push(rec.targetId);
+                }
+              }
+            } else {
+              if (typeof out.url === 'string' && out.url) activeUrls.push(out.url);
+              if (typeof out.targetId === 'string' && out.targetId) activeTabIds.push(out.targetId);
+            }
+            if (activeUrls.length > 0 || activeTabIds.length > 0) {
+              emitLiveActivity('browsing', { activeUrls, activeTabIds });
+            }
+            return out;
+          } finally {
+            setTimeout(() => {
+              if (!activeUiSynthesisAbort) {
+                emitLiveActivity('idle');
+              }
+            }, 950).unref?.();
+          }
         },
         browserAction: async (input) => {
-          const out = await reflexActuators.browserAction(input);
-          emitDiscoveredStageSources(out);
-          return out;
+          const activeTid = deps.hostBrowser?.getActiveTabId?.() ?? undefined;
+          emitLiveActivity('browsing', activeTid ? { activeTabIds: [activeTid] } : undefined);
+          try {
+            const out = await reflexActuators.browserAction(input);
+            await emitDiscoveredStageSources(out);
+            return out;
+          } finally {
+            setTimeout(() => {
+              if (!activeUiSynthesisAbort) {
+                emitLiveActivity('idle');
+              }
+            }, 650).unref?.();
+          }
         },
         desktopInput: (input) => reflexActuators.desktopInput(input),
         configureSubtitles: ({ patch }) => {
@@ -662,6 +788,10 @@ export function createManagedLiveWebSocketController(
           const outputId = `iui_${randomUUID().slice(0, 8)}`;
           const cleanTitle = title ? redactSecretText(title).trim() : undefined;
           const cleanGoal = redactSecretText(goal).trim();
+
+          emitLiveActivity('synthesizing', {
+            activeUrls: listEffectiveVisibleSources().map((s) => s.url),
+          });
 
           // Immediately announce synthesizing skeleton card on the Spatial Canvas (< 5ms)
           sendSafeJson(clientWs, {
@@ -768,7 +898,8 @@ export function createManagedLiveWebSocketController(
             }
 
             let savedPath: string | undefined;
-            if (saveToOutputs && deps.saveLiveOutput) {
+            const shouldAutoSave = saveToOutputs !== false;
+            if (shouldAutoSave && deps.saveLiveOutput) {
               const saved = await deps
                 .saveLiveOutput({
                   title: cleanTitle || cleanGoal.slice(0, 72),
@@ -781,10 +912,21 @@ export function createManagedLiveWebSocketController(
               }
             }
 
+            try {
+              deps.host.appendLiveMessage?.(synthesisSessionId, {
+                role: 'assistant',
+                text: finalFencedText,
+                titleHint: cleanTitle || cleanGoal.slice(0, 64),
+              });
+            } catch {
+              // Non-fatal persistence safeguard
+            }
+
             streamedOutputState = { id: outputId, emittedText: finalFencedText };
             if (activeUiSynthesisAbort === synthAbort) {
               activeUiSynthesisAbort = null;
             }
+            emitLiveActivity('idle');
 
             sendSafeJson(clientWs, {
               type: 'live.output',
@@ -1123,8 +1265,21 @@ export function createManagedLiveWebSocketController(
         }
         case 'audio.transcript.input': {
           const cleanTranscript = redactSecretText(ev.text);
-          if (cleanTranscript.trim()) {
-            latestUserSpeechTranscript = cleanTranscript.trim();
+          const trimmedTranscript = cleanTranscript.trim();
+          if (trimmedTranscript) {
+            latestUserSpeechTranscript = trimmedTranscript;
+            if (ev.final && trimmedTranscript !== lastPersistedUserTranscript) {
+              lastPersistedUserTranscript = trimmedTranscript;
+              try {
+                deps.host.appendLiveMessage?.(activeSessionId, {
+                  role: 'user',
+                  text: trimmedTranscript,
+                  titleHint: trimmedTranscript.slice(0, 48),
+                });
+              } catch {
+                // Non-fatal
+              }
+            }
           }
           sendSafeJson(clientWs, {
             type: 'transcript.input',
@@ -1141,6 +1296,18 @@ export function createManagedLiveWebSocketController(
           const nextText = prev + ev.delta;
           if (ev.final) {
             rollingOutputByQuery.delete(qid);
+            const finalSpoken = redactSecretText(nextText.trim());
+            if (finalSpoken && finalSpoken !== lastPersistedAssistantTranscript) {
+              lastPersistedAssistantTranscript = finalSpoken;
+              try {
+                deps.host.appendLiveMessage?.(activeSessionId, {
+                  role: 'assistant',
+                  text: finalSpoken,
+                });
+              } catch {
+                // Non-fatal
+              }
+            }
           } else {
             rollingOutputByQuery.set(qid, nextText);
           }

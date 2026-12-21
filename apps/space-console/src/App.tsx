@@ -36,6 +36,10 @@ import {
   type Hi0UiHostActionHandlers,
 } from './managed-agent/IntelligentUiRenderer';
 import { SpiritOrbDock, type SpiritOrbStage } from './managed-agent/SpiritOrbDock';
+import {
+  restoreStashedDeliverable,
+  useStashedDeliverable,
+} from './managed-agent/spatial-deliverable-store';
 import { useDesktopCustomization } from './managed-agent/useDesktopCustomization';
 import { useManagedAgent } from './managed-agent/useManagedAgent';
 import {
@@ -138,6 +142,7 @@ import {
 import { refreshMcpClients, useMcpClientsLease } from './stores/mcp-clients-store';
 import {
   WlandStage,
+  type ActiveBrowserCanvasSummary,
   type RuntimeAppId,
 } from './WlandStage';
 import {
@@ -735,6 +740,13 @@ export function App() {
   const managedAgent = useManagedAgent(!embedMode);
   const desktopCustom = useDesktopCustomization(!embedMode);
   const [edgeSidebarOpen, setEdgeSidebarOpen] = useState(false);
+  const stashedDeliverable = useStashedDeliverable();
+  const [browserCanvasSummary, setBrowserCanvasSummary] = useState<ActiveBrowserCanvasSummary>({
+    tabCount: 0,
+    minimized: false,
+    titles: [],
+    restoreCanvas: () => {},
+  });
   const [orbRequestedStage, setOrbRequestedStage] = useState<{
     stage: SpiritOrbStage;
     seq: number;
@@ -2727,6 +2739,7 @@ export function App() {
         onHostBrowserOpenReady={(openHostBrowser) => {
           hostBrowserOpenRef.current = openHostBrowser;
         }}
+        onBrowserCanvasSummaryChange={setBrowserCanvasSummary}
         floatingObstacleRect={orbObstacleRect}
         highlightedSourceUrl={hoveredStageUrl}
         onWindowsChange={(list) => {
@@ -2962,11 +2975,33 @@ export function App() {
         onOpenChange={setEdgeSidebarOpen}
         outputs={recentOutputs}
         unseenOutputsCount={unseenOutputsCount}
-        apps={apps}
+        apps={
+          browserCanvasSummary.tabCount > 0
+            ? apps.map((a) => (a.id === 'chromium' ? { ...a, running: true } : a))
+            : apps
+        }
         sessions={managedAgent.sessions}
         activeSessionId={managedAgent.stageSession?.id ?? managedAgent.selectedSession?.id ?? null}
         widgetCount={desktopCustom.widgets.length}
         hasUpdateAvailable={hasUpdateAvailable}
+        activeBrowserTabCount={browserCanvasSummary.tabCount}
+        browserCanvasMinimized={browserCanvasSummary.minimized}
+        activeBrowserTitles={browserCanvasSummary.titles}
+        onResumeBrowserCanvas={() => {
+          setFocusedNativeApp(null);
+          browserCanvasSummary.restoreCanvas(true);
+        }}
+        stashedDeliverableTitle={
+          stashedDeliverable.item?.document?.title || stashedDeliverable.item?.title || null
+        }
+        stashPulseSeq={stashedDeliverable.pulseSeq}
+        onRestoreStashedDeliverable={() => {
+          setFocusedNativeApp(null);
+          restoreStashedDeliverable();
+          if (browserCanvasSummary.minimized && browserCanvasSummary.tabCount > 0) {
+            browserCanvasSummary.restoreCanvas(true);
+          }
+        }}
         onOpenOutputsBoard={() => {
           setActivityDrawerOpen(false);
           setLauncherOpen(false);

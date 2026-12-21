@@ -714,9 +714,11 @@ export function IntelligentUiRenderer({
         )
       : node.rows;
 
+    const showFilter = Boolean(node.filterable) && (node.rows.length >= 7 || query.length > 0);
+
     return (
       <div key={pathKey} className="hi0-iui__table-block">
-        {node.filterable ? (
+        {showFilter ? (
           <div className="hi0-iui__table-filter">
             <Search size={13} className="hi0-iui__table-filter-icon" aria-hidden="true" />
             <Input

@@ -320,6 +320,7 @@
   "managed.deliverable.focusCard": "Focus interactive card",
   "managed.deliverable.backToCanvas": "Back to Canvas",
   "managed.deliverable.cardBadge": "Interactive UI",
+  "managed.deliverable.stashToOutputs": "Stash to Outputs",
   "managed.orb.imagePromptFallback": "Please follow the attached image.",
   "managed.duplex.modeAria": "Mid-run input mode",
   "managed.duplex.ask": "Ask",
@@ -372,5 +373,10 @@
   "managed.sidebar.openBoardShort": "Board",
   "managed.sidebar.viewAllCount": "All ({{count}})",
   "managed.sidebar.backToOverview": "Back",
-  "managed.sidebar.settingsAction": "Settings"
+  "managed.sidebar.settingsAction": "Settings",
+  "managed.sidebar.activeCanvasTitle": "Active Web Canvas",
+  "managed.sidebar.activeCanvasPages": "{{count}} pages",
+  "managed.sidebar.resumeCanvas": "Resume",
+  "managed.sidebar.restoreDeliverable": "Reopen Deliverable",
+  "managed.sidebar.stashedPillAria": "Restore stashed canvas or webpage group"
 }

@@ -44,6 +44,13 @@ export interface LiveReflexHostBrowserLike {
     activeTabId?: string | null;
     error?: string;
   } | null>;
+  navigateTab?(
+    targetId: string,
+    url: string,
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+  } | null>;
   cdpTargets(): Promise<CdpTarget[]>;
   cdpCommand<T = unknown>(
     method: string,
@@ -103,13 +110,21 @@ const NO_UI_CHANGE_WARNING =
   'NO_UI_CHANGE: The screen and page state did NOT change after this action (possibly blocked by a confirmation dialog, unfocused canvas, invalid move direction, or missed target). Do NOT claim the action succeeded — check activeDialog / visibleButtons / liveStateSummary and respond honestly.';
 
 export const READ_PAGE_SUMMARY_EXPR = `(() => {
-  const clean = (s, max = 160) => String(s || '').replace(/\\s+/g, ' ').trim().slice(0, max);
+  const clean = (s, max = 180) => String(s || '').replace(/\\s+/g, ' ').trim().slice(0, max);
   const isVisible = (el) => {
     if (!el || typeof el.getBoundingClientRect !== 'function') return false;
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return false;
     const st = window.getComputedStyle(el);
-    return st.visibility !== 'hidden' && st.display !== 'none';
+    return st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity || '1') > 0.04;
+  };
+  const isChromeNoise = (el) => {
+    if (!el || typeof el.closest !== 'function') return false;
+    return Boolean(
+      el.closest(
+        'header, nav, footer, aside, [role="navigation"], [role="banner"], [role="contentinfo"], [aria-hidden="true"]',
+      ),
+    );
   };
   const readyState = document.readyState || 'loading';
   const url = location.href || '';
@@ -117,8 +132,8 @@ export const READ_PAGE_SUMMARY_EXPR = `(() => {
   const seen = new Set();
   const headings = [];
   for (const el of document.querySelectorAll('h1, h2, h3, [role="heading"]')) {
-    if (headings.length >= 10) break;
-    if (!isVisible(el)) continue;
+    if (headings.length >= 12) break;
+    if (!isVisible(el) || isChromeNoise(el)) continue;
     const t = clean(el.innerText || el.textContent, 140);
     if (t.length >= 2 && !seen.has(t)) {
       seen.add(t);
@@ -126,11 +141,12 @@ export const READ_PAGE_SUMMARY_EXPR = `(() => {
     }
   }
   const topItems = [];
-  const organicLinks = [];
+  const organicCandidates = [];
   const seenHosts = new Set();
-  const skipHostRe = /(?:^|\\.)(?:duckduckgo\\.com|google\\.[a-z.]+|bing\\.com|yahoo\\.com|yandex\\.[a-z.]+|baidu\\.com)$/i;
-  const pushOrganicHref = (rawHref) => {
-    if (!rawHref || organicLinks.length >= 6) return;
+  const skipHostRe = /(?:^|\\.)(?:duckduckgo\\.com|google\\.[a-z.]+|bing\\.com|yahoo\\.com|yandex\\.[a-z.]+|baidu\\.com|apps\\.apple\\.com|play\\.google\\.com)$/i;
+  const lowValuePathRe = /^\\/(?:download|app|apps|login|signin|signup|register|privacy|terms|about|help|contact)(?:\\/|$)/i;
+  const pushOrganicHref = (rawHref, titleHint = '') => {
+    if (!rawHref || organicCandidates.length >= 12) return;
     try {
       let u = new URL(rawHref, location.href);
       if (skipHostRe.test(u.hostname.toLowerCase())) {
@@ -154,7 +170,13 @@ export const READ_PAGE_SUMMARY_EXPR = `(() => {
       const rootKey = h.replace(/^www\\./, '');
       if (seenHosts.has(rootKey)) return;
       seenHosts.add(rootKey);
-      organicLinks.push(u.toString());
+      const pathClean = u.pathname.replace(/\\/+$/, '') || '/';
+      let score = 10;
+      if (pathClean !== '/') score += 6;
+      if (pathClean.split('/').filter(Boolean).length >= 2) score += 3;
+      if (lowValuePathRe.test(pathClean)) score -= 12;
+      if (/下载|App\\s*Store|官方下载|客户端/i.test(titleHint)) score -= 8;
+      organicCandidates.push({ url: u.toString(), score, idx: organicCandidates.length });
     } catch (_) {}
   };
   for (const resEl of document.querySelectorAll('article[data-testid="result"], .result, li.b_algo, #search .g')) {
@@ -164,12 +186,12 @@ export const READ_PAGE_SUMMARY_EXPR = `(() => {
       resEl.querySelector('a[data-testid="result-title-a"][href], a.result__a[href], h2 a[href], h3 a[href]') ||
       (h3El && typeof h3El.closest === 'function' ? h3El.closest('a[href]') : null);
     if (linkEl) {
-      pushOrganicHref(linkEl.getAttribute('href') || linkEl.href);
-      if (topItems.length < 12) {
-        const titleTxt = clean(linkEl.innerText || linkEl.textContent, 110);
+      const titleTxt = clean(linkEl.innerText || linkEl.textContent, 110);
+      pushOrganicHref(linkEl.getAttribute('href') || linkEl.href, titleTxt);
+      if (topItems.length < 16) {
         const snipEl = resEl.querySelector('[data-result="snippet"], .result__snippet, .b_caption p, [data-sncf]');
-        const snipTxt = snipEl ? clean(snipEl.innerText || snipEl.textContent, 120) : '';
-        const combined = snipTxt && titleTxt ? clean(titleTxt + ' — ' + snipTxt, 180) : titleTxt;
+        const snipTxt = snipEl ? clean(snipEl.innerText || snipEl.textContent, 140) : '';
+        const combined = snipTxt && titleTxt ? clean(titleTxt + ' — ' + snipTxt, 200) : titleTxt;
         if (combined.length >= 8 && !seen.has(combined)) {
           seen.add(combined);
           if (titleTxt) seen.add(titleTxt);
@@ -178,32 +200,43 @@ export const READ_PAGE_SUMMARY_EXPR = `(() => {
       }
     }
   }
-  const collectItems = (selector) => {
+  const organicLinks = organicCandidates
+    .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx))
+    .slice(0, 6)
+    .map((c) => c.url);
+  const boilerplateRe = /^(?:登录|注册|下载|首页|更多|关注|收藏|分享|返回|展开|收起|Sign in|Log in|Sign up|Home|More|Menu|Download|Privacy|Terms)$/i;
+  const collectItems = (selector, minLen = 8) => {
     for (const el of document.querySelectorAll(selector)) {
-      if (topItems.length >= 12) break;
-      if (!isVisible(el)) continue;
-      const t = clean(el.innerText || el.textContent, 150);
-      if (t.length >= 8 && !seen.has(t)) {
+      if (topItems.length >= 16) break;
+      if (!isVisible(el) || isChromeNoise(el)) continue;
+      const t = clean(el.innerText || el.textContent, 160);
+      if (t.length >= minLen && !boilerplateRe.test(t) && !seen.has(t)) {
         seen.add(t);
         topItems.push(t);
       }
     }
   };
-  collectItems('.titleline > a, article h2, article h3, main h2, main h3, [data-testid*="headline"]');
+  collectItems('.titleline > a, article h2, article h3, main h2, main h3, [data-testid*="headline"], .cc-cd-cb-l a, .cc-cd a', 6);
+  if (topItems.length < 5) {
+    collectItems('main li a, [role="main"] a, article a, [class*="hot"] a, [class*="rank"] a, [class*="news"] a, [class*="feed"] a, [class*="list"] a, [class*="card"] a, table a', 8);
+  }
   if (topItems.length < 3) {
-    collectItems('main a, article a, table a');
+    collectItems('a[href]', 12);
   }
   let textPreview = '';
-  if (headings.length === 0 && topItems.length === 0 && document.body) {
-    const rendered = clean(document.body.innerText, 600);
-    if (rendered && !/<meta\\b|function\\s+\\w+\\s*\\(/i.test(rendered)) {
-      textPreview = rendered;
+  if (headings.length === 0 && topItems.length < 3 && document.body) {
+    const clone = document.body.cloneNode(true);
+    for (const bad of clone.querySelectorAll('script, style, noscript, template, svg, header, nav, footer, aside, [role="navigation"], [role="banner"], [role="contentinfo"]')) {
+      bad.remove();
+    }
+    const stripped = clean(clone.innerText || clone.textContent, 1100);
+    if (stripped && !/<meta\\b|function\\s+\\w+\\s*\\(/i.test(stripped)) {
+      textPreview = stripped;
     } else {
-      const clone = document.body.cloneNode(true);
-      for (const bad of clone.querySelectorAll('script, style, noscript, template, svg')) {
-        bad.remove();
+      const rendered = clean(document.body.innerText, 1100);
+      if (rendered && !/<meta\\b|function\\s+\\w+\\s*\\(/i.test(rendered)) {
+        textPreview = rendered;
       }
-      textPreview = clean(clone.textContent, 600);
     }
   }
   return { readyState, url, title, headings, topItems, organicLinks, textPreview };
@@ -591,9 +624,9 @@ export function sanitizeCompactPageSummary(raw: RawDomPageSummary | null | undef
   organicLinks: string[];
   textPreview?: string;
 } {
-  const maxChars = 2_400;
+  const maxChars = 4_200;
   let usedChars = 0;
-  const takeClean = (val: unknown, itemCap = 180): string | null => {
+  const takeClean = (val: unknown, itemCap = 200): string | null => {
     if (typeof val !== 'string') return null;
     const scrubbed = redactSecretText(val).replace(/\s+/g, ' ').trim().slice(0, itemCap);
     if (!scrubbed) return null;
@@ -609,15 +642,15 @@ export function sanitizeCompactPageSummary(raw: RawDomPageSummary | null | undef
     for (const h of raw.headings) {
       const c = takeClean(h, 140);
       if (c) headings.push(c);
-      if (headings.length >= 10) break;
+      if (headings.length >= 12) break;
     }
   }
   const topItems: string[] = [];
   if (Array.isArray(raw?.topItems)) {
     for (const item of raw.topItems) {
-      const c = takeClean(item, 180);
+      const c = takeClean(item, 200);
       if (c) topItems.push(c);
-      if (topItems.length >= 12) break;
+      if (topItems.length >= 16) break;
     }
   }
   const organicLinks: string[] = [];
@@ -631,12 +664,12 @@ export function sanitizeCompactPageSummary(raw: RawDomPageSummary | null | undef
       if (seenOrganicHosts.has(hostKey)) continue;
       seenOrganicHosts.add(hostKey);
       organicLinks.push(safeUrl);
-      if (organicLinks.length >= 4) break;
+      if (organicLinks.length >= 6) break;
     }
   }
   const textPreview =
-    headings.length === 0 && topItems.length === 0
-      ? (takeClean(raw?.textPreview, 520) ?? undefined)
+    headings.length === 0 && topItems.length < 3
+      ? (takeClean(raw?.textPreview, 960) ?? undefined)
       : undefined;
 
   return {
@@ -1263,6 +1296,37 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           };
         };
 
+        const navigateTargetInPlace = async (
+          targetId: string | undefined,
+          nextUrl: string,
+        ): Promise<boolean> => {
+          if (!targetId) return false;
+          if (deps.hostBrowser?.isEnabled() && typeof deps.hostBrowser.navigateTab === 'function') {
+            const navRes = await deps.hostBrowser.navigateTab(targetId, nextUrl).catch(() => null);
+            return Boolean(navRes?.ok);
+          }
+          const cdpBackend = resolveCdpBackend();
+          if (!cdpBackend) return false;
+          const navOutcome = await Promise.race([
+            cdpBackend
+              .cdpCommand<{ errorText?: string }>('Page.navigate', { url: nextUrl }, targetId)
+              .then((res) => ({ kind: 'done' as const, res })),
+            sleep(750).then(() => ({ kind: 'timeout' as const })),
+          ]);
+          if (navOutcome.kind === 'done') {
+            return Boolean(navOutcome.res.ok && !navOutcome.res.result?.errorText);
+          }
+          return true;
+        };
+
+        const rootHostKey = (rawUrl: string): string => {
+          try {
+            return new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, '');
+          } catch {
+            return '';
+          }
+        };
+
         if (normalizedUrls.length === 1) {
           const singleUrl = normalizedUrls[0]!;
           const opened = await openSingleUrlTarget(singleUrl, {
@@ -1286,9 +1350,9 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             Date.now() + singlePollBudgetMs,
           );
 
-          // Single-query search auto-discovery: when open_url_or_app({ query }) finds safe distinct-domain
-          // organic results on the SERP, automatically open up to 2 complementary sources in background Niri columns
-          // without stealing focus or flashing the viewport!
+          // Single-query search auto-penetration: replace the raw SERP tab in-place with the top real
+          // organic destination URL and open 1–2 complementary distinct-host real pages in background tabs
+          // so zero search-engine SERP cards stay stuck on the Spatial Canvas!
           if (
             searchQueries.length === 1 &&
             explicitRawUrls.length === 0 &&
@@ -1296,32 +1360,49 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             summary.organicLinks &&
             summary.organicLinks.length > 0
           ) {
-            const complementaryUrls = summary.organicLinks.slice(0, 2);
-            const expandedSlots: Array<{
+            const candidateOrganic = summary.organicLinks.slice(0, 3);
+            const penetratedSlots: Array<{
               url: string;
               targetId?: string;
               previousUrl?: string;
             }> = [];
-            for (const compUrl of complementaryUrls) {
+            const serpTargetId = summary.targetId ?? opened.targetId;
+            let remainingOrganic = candidateOrganic;
+
+            if (serpTargetId && candidateOrganic[0]) {
+              const firstUrl = candidateOrganic[0];
+              const replaced = await navigateTargetInPlace(serpTargetId, firstUrl);
+              if (replaced) {
+                penetratedSlots.push({
+                  url: firstUrl,
+                  targetId: serpTargetId,
+                  previousUrl: summary.url,
+                });
+                remainingOrganic = candidateOrganic.slice(1);
+              }
+            }
+
+            for (const compUrl of remainingOrganic.slice(0, 2)) {
               const compOpened = await openSingleUrlTarget(compUrl, {
                 replaceActive: false,
                 background: true,
               });
               if (compOpened.ok) {
-                expandedSlots.push({
+                penetratedSlots.push({
                   url: compUrl,
                   targetId: compOpened.targetId,
                   previousUrl: compOpened.previousUrl,
                 });
               }
             }
-            if (expandedSlots.length > 0) {
-              const compDeadline = Date.now() + 900;
-              const expandedSources = await Promise.all(
-                expandedSlots.map((slot) =>
+            if (penetratedSlots.length > 0) {
+              const compDeadline = Date.now() + 1_250;
+              const resolvedSources = await Promise.all(
+                penetratedSlots.map((slot) =>
                   pollPageSummary(slot.targetId, slot.url, slot.previousUrl, compDeadline),
                 ),
               );
+              const leadReal = resolvedSources[0]!;
               await notifyVisualMutation();
               return {
                 ok: true,
@@ -1329,12 +1410,15 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
                 mode: 'search_multi_source',
                 query: searchQueries[0],
                 elapsedMs: Date.now() - startedAt,
-                ...(summary.targetId ? { targetId: summary.targetId } : {}),
-                url: summary.url,
-                pageTitle: summary.pageTitle,
-                topHeadlinesOrTextPreview: summary.topHeadlinesOrTextPreview,
-                discoveredUrls: expandedSlots.map((s) => s.url),
-                sources: [summary, ...expandedSources],
+                ...(leadReal.targetId ? { targetId: leadReal.targetId } : {}),
+                url: leadReal.url,
+                pageTitle: leadReal.pageTitle,
+                topHeadlinesOrTextPreview:
+                  leadReal.topHeadlinesOrTextPreview.length > 0
+                    ? leadReal.topHeadlinesOrTextPreview
+                    : summary.topHeadlinesOrTextPreview,
+                discoveredUrls: penetratedSlots.map((s) => s.url),
+                sources: resolvedSources,
               };
             }
           }
@@ -1356,7 +1440,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
 
         // Concurrent Multi-Source Opening (`urls.length >= 2`):
         // Activate only the primary first source (`idx === 0`) and open 2nd+ sources in background (`background: true`)
-        // so Columns 1 & 2 populate side-by-side on the Niri strip with zero focus thrashing or strobe-flashing!
+        // so sibling cards populate side-by-side on the Spatial Canvas with zero focus thrashing or strobe-flashing!
         const openedSlots: Array<{
           url: string;
           targetId?: string;
@@ -1392,24 +1476,138 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
 
         const hasSearchTarget = openedSlots.some((s) => isSearchEnginePageUrl(s.url));
         const sharedDeadline = Date.now() + (hasSearchTarget ? 2_400 : 1_050);
-        const sources = await Promise.all(
+        const initialSources = await Promise.all(
           openedSlots.map((slot) =>
             pollPageSummary(slot.targetId, slot.url, slot.previousUrl, sharedDeadline),
           ),
         );
 
+        // Multi-query SERP auto-penetration: never leave raw DuckDuckGo/search-engine pages sitting
+        // on the Spatial Canvas — navigate each SERP slot in-place into its highest-ranked real article!
+        const finalSources = [...initialSources];
+        const discoveredUrls: string[] = [];
+        if (hasSearchTarget) {
+          const usedHosts = new Set<string>();
+          for (const src of initialSources) {
+            if (!isSearchEnginePageUrl(src.url)) {
+              const hk = rootHostKey(src.url);
+              if (hk) usedHosts.add(hk);
+            }
+          }
+
+          const pooledOrganicLinks: string[] = [];
+          for (const src of initialSources) {
+            for (const link of src.organicLinks ?? []) {
+              pooledOrganicLinks.push(link);
+            }
+          }
+
+          const takeNextFreshOrganic = (preferred: readonly string[] | undefined): string | null => {
+            for (const candidate of [...(preferred ?? []), ...pooledOrganicLinks]) {
+              const hk = rootHostKey(candidate);
+              if (!hk || usedHosts.has(hk)) continue;
+              usedHosts.add(hk);
+              return candidate;
+            }
+            return null;
+          };
+
+          const replacedSlots: Array<{
+            sourceIndex: number;
+            url: string;
+            targetId?: string;
+            previousUrl?: string;
+          }> = [];
+          const extraSlots: Array<{
+            url: string;
+            targetId?: string;
+            previousUrl?: string;
+          }> = [];
+
+          for (let i = 0; i < initialSources.length; i += 1) {
+            const src = initialSources[i]!;
+            const slot = openedSlots[i]!;
+            if (!isSearchEnginePageUrl(slot.url) && !isSearchEnginePageUrl(src.url)) {
+              continue;
+            }
+            const nextRealUrl = takeNextFreshOrganic(src.organicLinks);
+            const tid = src.targetId ?? slot.targetId;
+            if (!nextRealUrl || !tid) continue;
+            const navOk = await navigateTargetInPlace(tid, nextRealUrl);
+            if (navOk) {
+              discoveredUrls.push(nextRealUrl);
+              replacedSlots.push({
+                sourceIndex: i,
+                url: nextRealUrl,
+                targetId: tid,
+                previousUrl: src.url,
+              });
+            }
+          }
+
+          // If all inputs were search queries (e.g. 2 queries -> 2 tabs) and a 3rd distinct real source
+          // is available, open 1 extra complementary real page in background for richer cross-checking.
+          if (finalSources.length < 3) {
+            const bonusUrl = takeNextFreshOrganic(undefined);
+            if (bonusUrl) {
+              const bonusOpened = await openSingleUrlTarget(bonusUrl, {
+                replaceActive: false,
+                background: true,
+              });
+              if (bonusOpened.ok) {
+                discoveredUrls.push(bonusUrl);
+                extraSlots.push({
+                  url: bonusUrl,
+                  targetId: bonusOpened.targetId,
+                  previousUrl: bonusOpened.previousUrl,
+                });
+              }
+            }
+          }
+
+          if (replacedSlots.length > 0 || extraSlots.length > 0) {
+            const realDeadline = Date.now() + 1_300;
+            const [replacedSummaries, extraSummaries] = await Promise.all([
+              Promise.all(
+                replacedSlots.map((r) =>
+                  pollPageSummary(r.targetId, r.url, r.previousUrl, realDeadline),
+                ),
+              ),
+              Promise.all(
+                extraSlots.map((e) =>
+                  pollPageSummary(e.targetId, e.url, e.previousUrl, realDeadline),
+                ),
+              ),
+            ]);
+            for (let ri = 0; ri < replacedSlots.length; ri += 1) {
+              const rSlot = replacedSlots[ri]!;
+              const nextSum = replacedSummaries[ri]!;
+              const prevSerp = initialSources[rSlot.sourceIndex]!;
+              finalSources[rSlot.sourceIndex] = {
+                ...nextSum,
+                topHeadlinesOrTextPreview:
+                  nextSum.topHeadlinesOrTextPreview.length > 0
+                    ? nextSum.topHeadlinesOrTextPreview
+                    : prevSerp.topHeadlinesOrTextPreview,
+              };
+            }
+            finalSources.push(...extraSummaries);
+          }
+        }
+
         await notifyVisualMutation();
-        const lead = sources[0]!;
+        const lead = finalSources[0]!;
         return {
           ok: true,
           actionSeq,
           mode: 'multi_source_parallel',
           ...(searchQueries.length > 0 ? { queries: searchQueries } : {}),
+          ...(discoveredUrls.length > 0 ? { discoveredUrls } : {}),
           elapsedMs: Date.now() - startedAt,
           url: lead.url,
           pageTitle: lead.pageTitle,
           topHeadlinesOrTextPreview: lead.topHeadlinesOrTextPreview,
-          sources,
+          sources: finalSources,
         };
       }
 

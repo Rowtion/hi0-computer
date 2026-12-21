@@ -2329,9 +2329,19 @@ export async function createHubServer(options: HubServerOptions = {}) {
       }
       const hbEnabled = hostBrowserRoutes.isEnabled();
       const hbStatus = hostBrowserInstance?.getStatus() ?? null;
+      const hbRunning = hbEnabled && Boolean(hbStatus?.running);
       const hbUnavailableReason = hbEnabled
         ? hbStatus?.unavailableReason
         : hostBrowserRoutes.getUnavailableReason();
+      const syncedVm =
+        hbRunning && Array.isArray(vm.apps)
+          ? {
+              ...vm,
+              apps: vm.apps.map((app) =>
+                app.id === 'chromium' ? { ...app, running: true } : app,
+              ),
+            }
+          : vm;
       sendJson(res, 200, {
         ok: true,
         authRequired: true,
@@ -2343,12 +2353,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
         browserNewTabUrl: workspacePreview.getNewTabUrl(),
         hostBrowser: {
           available: hbEnabled,
-          running: hbEnabled && Boolean(hbStatus?.running),
+          running: hbRunning,
           ...(hbUnavailableReason ? { unavailableReason: hbUnavailableReason } : {}),
         },
         control: arbiter.getSnapshot(),
         waitingExternalTakeover: hasWaitingExternalTakeover(),
-        vm,
+        vm: syncedVm,
         ...(options.bootstrap ? { bootstrap: options.bootstrap.getSnapshot() } : {}),
       });
       return;
