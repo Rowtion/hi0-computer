@@ -2225,12 +2225,17 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     ) as Record<string, unknown>;
     assert.equal(synthAck.ok, true);
     assert.equal(synthAck.accepted, true);
-    assert.equal(synthAck.status, 'streaming_on_canvas');
+    assert.equal(synthAck.ready, false);
+    assert.equal(synthAck.uiChanged, false);
+    assert.equal(synthAck.mode, 'dashboard');
+    assert.equal(synthAck.status, 'generating_in_background');
 
     await waitForCondition(
-      () => browserMsgs.some((m) => m.type === 'live.output' && m.final === true),
+      () =>
+        browserMsgs.some((m) => m.type === 'live.output' && m.final === true) &&
+        upstreamWsMessages.some((m) => m.event_type === 'input'),
       3_000,
-      'final Dual-Engine synthesized hi0-ui live.output frame',
+      'final Dual-Engine synthesized hi0-ui live.output frame + completion notice',
     );
 
     const outFrames = browserMsgs.filter((m) => m.type === 'live.output');
@@ -3236,5 +3241,242 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.deepEqual(upstreamCreates[3]?.generation_config, {
       speech_config: [{ voice: 'Kore' }],
     });
+  });
+
+  it('synthesizes standalone playable HTML5 apps (kind="html") with strict offline CSP, strips <hidden> from transcripts, and sends completion notice ONLY after rendering', async () => {
+    const baseDir = makeTempDir('hub-html-app');
+    const workspaceDir = makeTempDir('ws-html-app');
+
+    let upstreamClient: WebSocket | null = null;
+    const upstreamWsMessages: Record<string, unknown>[] = [];
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (ws) => {
+      upstreamClient = ws;
+      ws.on('message', (data) => {
+        const msg = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
+        upstreamWsMessages.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          ws.send(
+            JSON.stringify({
+              interaction_id: 'int_html_app_1',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamHttp.listen(0, '127.0.0.1', () => resolve()));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((resolve) => {
+          upstreamWss.close(() => upstreamHttp.close(() => resolve()));
+        }),
+    );
+
+    const mockHtmlApp = [
+      '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Chess Board</title>',
+      '<script src="https://evil.invalid/ext.js"></script>',
+      '<style>body{margin:0;background:#0d1117;color:#eaf0f7;}</style></head>',
+      '<body><div id="chess-board" data-squares="64"></div>',
+      '<script>window.__chessReady = true;</script></body></html>',
+    ].join('\n');
+
+    const capturedSidecarBodies: string[] = [];
+    const sidecarServer = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        capturedSidecarBodies.push(Buffer.concat(chunks).toString('utf8'));
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        });
+        setTimeout(() => {
+          res.write(
+            `event: interaction.start\ndata: ${JSON.stringify({ event_type: 'interaction.start', interaction: { id: 'i_app_1' } })}\n\n`,
+          );
+          res.write(
+            `event: content.delta\ndata: ${JSON.stringify({ event_type: 'content.delta', delta: { type: 'text', text: mockHtmlApp } })}\n\n`,
+          );
+          res.write(
+            `event: interaction.complete\ndata: ${JSON.stringify({ event_type: 'interaction.complete', interaction: { id: 'i_app_1', status: 'completed', outputs: [{ type: 'text', text: mockHtmlApp }] } })}\n\n`,
+          );
+          res.end();
+        }, 60);
+      });
+    });
+    await new Promise<void>((resolve) => sidecarServer.listen(0, '127.0.0.1', () => resolve()));
+    const sidecarPort = (sidecarServer.address() as AddressInfo).port;
+    closers.push(
+      () => new Promise<void>((resolve) => sidecarServer.close(() => resolve())),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyMockHtmlAppKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      model: 'gemini-3.1-pro',
+      setActive: true,
+    });
+    // Override sidecar synthesis to point to our local mock SSE server while Live WS hits upstreamServer
+    const origSynth = hub.managedAgentHost.synthesizeIntelligentUi.bind(hub.managedAgentHost);
+    hub.managedAgentHost.synthesizeIntelligentUi = async (sid, opts) => {
+      assert.equal(opts.kind, 'app');
+      assert.equal(opts.theme, 'dark');
+      const res = await fetch(`http://127.0.0.1:${sidecarPort}/v1beta/interactions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ goal: opts.goal, kind: opts.kind, theme: opts.theme }),
+        signal: opts.signal,
+      });
+      await res.text();
+      return {
+        ok: true,
+        outputId: opts.outputId ?? 'iui_app_test',
+        sessionId: sid,
+        mode: 'app',
+        rawText: mockHtmlApp,
+        durationMs: 65,
+        model: 'gemini-3.1-pro',
+      };
+    };
+    assert.ok(typeof origSynth === 'function');
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live?binary=1`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (data, isBinary) => {
+      if (!isBinary) {
+        browserMsgs.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+      }
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamClient),
+      2_000,
+      'live.ready for HTML app synthesis test',
+    );
+
+    // 1. `<hidden>` control tags emitted by upstream Live must be stripped from browser WS & SQLite!
+    (upstreamClient as WebSocket).send(
+      JSON.stringify({
+        event_type: 'output.transcript.start',
+        transcript_id: 'tr_hidden_1',
+        source: 'model',
+      }),
+    );
+    (upstreamClient as WebSocket).send(
+      JSON.stringify({
+        event_type: 'output.transcript.delta',
+        transcript_id: 'tr_hidden_1',
+        text: '好，我给你画一个棋盘。 <hidden>',
+      }),
+    );
+    (upstreamClient as WebSocket).send(
+      JSON.stringify({
+        event_type: 'output.transcript.stop',
+        transcript_id: 'tr_hidden_1',
+      }),
+    );
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'transcript.output' && m.final === true),
+      1_000,
+      'sanitized final transcript.output',
+    );
+    const transcriptMsgs = browserMsgs.filter((m) => m.type === 'transcript.output');
+    for (const tm of transcriptMsgs) {
+      assert.doesNotMatch(String(tm.text ?? ''), /<hidden>/i);
+      assert.doesNotMatch(String(tm.delta ?? ''), /<hidden>/i);
+    }
+
+    // 2. Request a playable chess board via `synthesize_intelligent_ui`
+    (upstreamClient as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_chess_app_1',
+        name: 'synthesize_intelligent_ui',
+        arguments: {
+          goal: '现场画一个国际象棋棋盘，可以直接点击落子和AI对弈',
+          title: '国际象棋对弈',
+          saveToOutputs: true,
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () =>
+        upstreamWsMessages.some(
+          (m) => m.event_type === 'function_result' && m.call_id === 'fc_chess_app_1',
+        ),
+      1_000,
+      'immediate truthful function_result for HTML app synthesis',
+    );
+
+    const appAck = JSON.parse(
+      String(
+        upstreamWsMessages.find(
+          (m) => m.event_type === 'function_result' && m.call_id === 'fc_chess_app_1',
+        )!.result,
+      ),
+    ) as Record<string, unknown>;
+    assert.equal(appAck.ok, true);
+    assert.equal(appAck.ready, false);
+    assert.equal(appAck.uiChanged, false);
+    assert.equal(appAck.mode, 'app');
+    assert.equal(appAck.status, 'generating_in_background');
+    // Completion system event must NOT have fired before synthesis finished!
+    assert.equal(
+      upstreamWsMessages.some((m) => m.event_type === 'input'),
+      false,
+      'Completion notice must never fire while card is still a loading skeleton',
+    );
+
+    await waitForCondition(
+      () =>
+        browserMsgs.some((m) => m.type === 'live.output' && m.final === true) &&
+        upstreamWsMessages.some((m) => m.event_type === 'input'),
+      3_000,
+      'final kind="html" live.output + completion system event',
+    );
+
+    const outFrames = browserMsgs.filter((m) => m.type === 'live.output');
+    assert.equal(outFrames[0]?.kind, 'html');
+    assert.equal(outFrames[0]?.status, 'synthesizing');
+    const finalFrame = outFrames[outFrames.length - 1]!;
+    assert.equal(finalFrame.kind, 'html');
+    assert.equal(finalFrame.status, 'completed');
+    const renderedHtml = String(finalFrame.html ?? '');
+    assert.match(renderedHtml, /Content-Security-Policy/);
+    assert.match(renderedHtml, /connect-src 'none'/);
+    assert.doesNotMatch(renderedHtml, /evil\.invalid/);
+    assert.match(renderedHtml, /id="chess-board"/);
+
+    const savedPath = String(finalFrame.savedOutputPath ?? '');
+    assert.match(savedPath, /^\/workspace\/out\/.*\.html$/);
+    const savedOnDisk = readFileSync(join(workspaceDir, savedPath.replace(/^\/workspace\//, '')), 'utf8');
+    assert.match(savedOnDisk, /id="chess-board"/);
+
+    const completionInput = upstreamWsMessages.find((m) => m.event_type === 'input');
+    assert.ok(completionInput);
+    assert.match(JSON.stringify(completionInput), /国际象棋对弈/);
+    assert.equal(capturedSidecarBodies.length, 1);
+
+    clientWs.close();
   });
 });

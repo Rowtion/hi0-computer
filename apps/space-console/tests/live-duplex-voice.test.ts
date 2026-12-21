@@ -930,3 +930,83 @@ test('Live voice persona store and bilingual subtitle style patch normalization 
   assert.equal(getLiveSubtitleStyle().visible, false);
   resetLiveSubtitleStyle();
 });
+
+test('Live captions strip <hidden> control tags and SpatialDeliverableCard renders sandboxed interactive HTML apps cleanly without duplicate buttons', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { formatRollingLiveCaption, normalizeLiveSpeechTranscript } = await import(
+    '../src/managed-agent/useLiveDuplexVoice'
+  );
+  const {
+    resetSpatialDeliverableForTest,
+    updateSpatialDeliverableSources,
+    upsertSpatialDeliverableFromLiveOutput,
+  } = await import('../src/managed-agent/spatial-deliverable-store');
+  const { SpatialDeliverableCard } = await import('../src/components/SpatialDeliverableCard');
+
+  assert.equal(
+    formatRollingLiveCaption('我为您调出棋盘，我们开始吧。 <hidden>'),
+    '我为您调出棋盘，我们开始吧。',
+  );
+  assert.equal(
+    normalizeLiveSpeechTranscript('我 为 您 调 出 棋 盘 <hidden> <noise>'),
+    '我为您调出棋盘',
+  );
+
+  resetSpatialDeliverableForTest();
+  updateSpatialDeliverableSources([
+    { label: 'Lichess', url: 'https://lichess.org/', domain: 'lichess.org' },
+  ]);
+
+  const skeleton = upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_chess_app_1',
+    kind: 'html',
+    title: '国际象棋对弈',
+    status: 'synthesizing',
+    final: false,
+  });
+  assert.ok(skeleton);
+  assert.equal(skeleton.kind, 'html');
+  assert.equal(skeleton.synthesizing, true);
+  assert.equal(skeleton.sources.length, 0, 'Standalone HTML apps must not inherit unrelated browser sources');
+
+  const safeHtml =
+    '<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\';"></head><body><div id="board"></div></body></html>';
+  const ready = upsertSpatialDeliverableFromLiveOutput({
+    outputId: 'iui_chess_app_1',
+    kind: 'html',
+    title: '国际象棋对弈',
+    html: safeHtml,
+    status: 'completed',
+    final: true,
+    savedOutputPath: '/workspace/out/chess.html',
+  });
+  assert.ok(ready);
+  assert.equal(ready.kind, 'html');
+  assert.equal(ready.synthesizing, false);
+  assert.equal(ready.streaming, false);
+  assert.equal(ready.html, safeHtml);
+  assert.equal(ready.sources.length, 0);
+
+  const markup = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpatialDeliverableCard, {
+        deliverable: ready,
+        mode: 'focused',
+        onToggleFocus: () => undefined,
+        onDismiss: () => undefined,
+      }),
+    ),
+  );
+  assert.match(markup, /<iframe[^>]*class="hi0-spatial-deliverable__app-frame"/);
+  assert.match(markup, /sandbox="allow-scripts"/);
+  assert.match(markup, /referrerPolicy="no-referrer"|referrerpolicy="no-referrer"/i);
+  assert.doesNotMatch(markup, /lichess\.org/, 'Standalone HTML app must not show unrelated source pills');
+  assert.doesNotMatch(markup, /hi0-spatial-deliverable__scroll/, 'HTML app iframe must render full-bleed without scroll wrapper');
+  // Verify no duplicate Copy buttons exist in focused mode (exactly 1 copy button in header)
+  const copyMatches = markup.match(/aria-label="Copy to Clipboard"|aria-label="复制到剪贴板"/g) ?? [];
+  assert.equal(copyMatches.length, 1, 'Focused SpatialDeliverableCard must render exactly one Copy button');
+
+  resetSpatialDeliverableForTest();
+});

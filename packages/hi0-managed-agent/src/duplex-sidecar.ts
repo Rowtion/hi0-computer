@@ -36,7 +36,11 @@ import type {
 } from './types.js';
 import {
   buildIntelligentUiSynthesisPrompt,
+  buildInteractiveHtmlAppPrompt,
   composeIntelligentUiSynthesisInstructions,
+  composeInteractiveHtmlAppInstructions,
+  inferIntelligentUiSynthesisMode,
+  type IntelligentUiSynthesisMode,
   type IntelligentUiSynthesisRequest,
 } from './ui-synthesizer.js';
 import { redactSecrets } from './untrusted.js';
@@ -167,6 +171,7 @@ export interface ManagedSidecarUiSynthesisResult {
   ok: true;
   outputId: string;
   sessionId: string;
+  mode: IntelligentUiSynthesisMode;
   rawText: string;
   durationMs: number;
   model: string;
@@ -909,8 +914,15 @@ export class ManagedDuplexSidecar {
         config.providerId === 'gemini' && isNativeGoogleGeminiUrl(rawBaseUrl);
 
       const sidecarAgent = await this.ensureSidecarAgent(config);
-      const synthesisInstructions = composeIntelligentUiSynthesisInstructions();
-      const promptPayload = buildIntelligentUiSynthesisPrompt(input);
+      const synthesisMode = inferIntelligentUiSynthesisMode(input);
+      const synthesisInstructions =
+        synthesisMode === 'app'
+          ? composeInteractiveHtmlAppInstructions(input.theme ?? 'dark')
+          : composeIntelligentUiSynthesisInstructions();
+      const promptPayload =
+        synthesisMode === 'app'
+          ? buildInteractiveHtmlAppPrompt(input)
+          : buildIntelligentUiSynthesisPrompt(input);
 
       const capKey = this.capabilityKey(config.providerId, activeModel);
       const baseModelId = isNativeGoogle ? resolveLibfxGoogleModelId(activeModel) : activeModel;
@@ -985,6 +997,7 @@ export class ManagedDuplexSidecar {
         ok: true,
         outputId,
         sessionId: input.sessionId,
+        mode: synthesisMode,
         rawText,
         durationMs: Math.max(1, Date.now() - startedAt),
         model: activeModel,

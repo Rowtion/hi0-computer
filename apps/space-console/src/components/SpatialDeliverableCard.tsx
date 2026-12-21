@@ -120,6 +120,10 @@ export function SpatialDeliverableCard({
     };
   }, []);
 
+  const isHtmlApp = deliverable.kind === 'html';
+  const hasReadyContent = isHtmlApp ? Boolean(deliverable.html) : Boolean(deliverable.document);
+  const hasExportableContent = hasReadyContent || Boolean(deliverable.rawText.trim());
+
   const resolvedTitle =
     deliverable.document?.title ||
     deliverable.title ||
@@ -157,20 +161,24 @@ export function SpatialDeliverableCard({
     if (deliverable.savedOutputPath) {
       return deliverable.savedOutputPath;
     }
+    const isHtml = deliverable.kind === 'html' && Boolean(deliverable.html);
     const doc = deliverable.document;
-    if (!doc && !deliverable.rawText.trim()) return null;
-    const content = doc
-      ? serializeHi0UiDocumentAsMarkdown(
-          snapshotHi0UiDocumentWithState(doc, deliverable.scopeKey),
-          resolvedTitle,
-        )
-      : deliverable.rawText;
+    if (!isHtml && !doc && !deliverable.rawText.trim()) return null;
+    const content = isHtml
+      ? deliverable.html!
+      : doc
+        ? serializeHi0UiDocumentAsMarkdown(
+            snapshotHi0UiDocumentWithState(doc, deliverable.scopeKey),
+            resolvedTitle,
+          )
+        : deliverable.rawText;
     const res = await hubFetch('/api/outputs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         title: resolvedTitle,
         content,
+        ...(isHtml ? { filename: `${slugifyDeliverableWidgetId(resolvedTitle)}.html` } : {}),
         ...(deliverable.sessionId ? { sessionId: deliverable.sessionId } : {}),
       }),
     });
@@ -212,12 +220,15 @@ export function SpatialDeliverableCard({
     async (ev: React.MouseEvent) => {
       ev.stopPropagation();
       const doc = deliverable.document;
-      const text = doc
-        ? serializeHi0UiDocumentAsMarkdown(
-            snapshotHi0UiDocumentWithState(doc, deliverable.scopeKey),
-            resolvedTitle,
-          )
-        : deliverable.rawText.trim();
+      const text =
+        deliverable.kind === 'html' && deliverable.html
+          ? deliverable.html
+          : doc
+            ? serializeHi0UiDocumentAsMarkdown(
+                snapshotHi0UiDocumentWithState(doc, deliverable.scopeKey),
+                resolvedTitle,
+              )
+            : deliverable.rawText.trim();
       if (!text || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
       try {
         await navigator.clipboard.writeText(text);
@@ -235,7 +246,7 @@ export function SpatialDeliverableCard({
         // Clipboard permission unavailable
       }
     },
-    [deliverable.document, deliverable.rawText, deliverable.scopeKey, resolvedTitle],
+    [deliverable.document, deliverable.html, deliverable.kind, deliverable.rawText, deliverable.scopeKey, resolvedTitle],
   );
 
   const handleRevealInFinder = useCallback(
@@ -264,12 +275,12 @@ export function SpatialDeliverableCard({
     (ev: React.MouseEvent) => {
       ev.stopPropagation();
       // Zero-loss safeguard: if user stashes before auto-save completed, persist cleanly in background
-      if (!deliverable.savedOutputPath && (deliverable.document || deliverable.rawText.trim())) {
+      if (!deliverable.savedOutputPath && hasExportableContent) {
         void persistDeliverableToOutputs().catch(() => undefined);
       }
       onDismiss();
     },
-    [deliverable.document, deliverable.rawText, deliverable.savedOutputPath, onDismiss, persistDeliverableToOutputs],
+    [deliverable.savedOutputPath, hasExportableContent, onDismiss, persistDeliverableToOutputs],
   );
 
   const handlePinToDesktop = useCallback(
@@ -328,6 +339,7 @@ export function SpatialDeliverableCard({
   const cardWidth = isTile && placement ? placement.width : undefined;
 
   const visibleSources = (() => {
+    if (isHtmlApp) return [];
     const raw = deliverable.sources ?? [];
     if (raw.length === 0) return [];
     const liveKeySet =
@@ -366,14 +378,14 @@ export function SpatialDeliverableCard({
         <span className="hi0-spatial-deliverable__live-pill" data-streaming="true">
           <span className="hi0-spatial-deliverable__live-dot" aria-hidden="true" />
           <span>
-            {deliverable.synthesizing && !deliverable.document
+            {deliverable.synthesizing && !hasReadyContent
               ? t('managed.deliverable.synthesizing')
               : t('managed.iui.streaming')}
           </span>
         </span>
       ) : null}
 
-      {!isTile && (deliverable.document || deliverable.rawText.trim()) ? (
+      {!isTile && hasExportableContent ? (
         <>
           <button
             type="button"
@@ -413,49 +425,49 @@ export function SpatialDeliverableCard({
         </>
       ) : null}
 
-      {deliverable.document ? (
-        <>
-          <button
-            type="button"
-            className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
-            data-saved={deliverable.savedOutputPath ? 'true' : undefined}
-            disabled={saving}
-            onPointerDown={(ev) => ev.stopPropagation()}
-            onClick={(ev) => void handleSaveToOutputs(ev)}
-            title={
-              deliverable.savedOutputPath
-                ? t('managed.openOutputs')
-                : t('managed.voice.saveToOutputsHint')
-            }
-            aria-label={
-              deliverable.savedOutputPath
-                ? t('managed.voice.savedToOutputs')
-                : t('managed.voice.saveToOutputs')
-            }
-          >
-            {deliverable.savedOutputPath ? (
-              <Check size={12.5} strokeWidth={2.2} aria-hidden="true" />
-            ) : (
-              <FolderDown size={12.5} strokeWidth={1.9} aria-hidden="true" />
-            )}
-          </button>
+      {hasReadyContent ? (
+        <button
+          type="button"
+          className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
+          data-saved={deliverable.savedOutputPath ? 'true' : undefined}
+          disabled={saving}
+          onPointerDown={(ev) => ev.stopPropagation()}
+          onClick={(ev) => void handleSaveToOutputs(ev)}
+          title={
+            deliverable.savedOutputPath
+              ? t('managed.openOutputs')
+              : t('managed.voice.saveToOutputsHint')
+          }
+          aria-label={
+            deliverable.savedOutputPath
+              ? t('managed.voice.savedToOutputs')
+              : t('managed.voice.saveToOutputs')
+          }
+        >
+          {deliverable.savedOutputPath ? (
+            <Check size={12.5} strokeWidth={2.2} aria-hidden="true" />
+          ) : (
+            <FolderDown size={12.5} strokeWidth={1.9} aria-hidden="true" />
+          )}
+        </button>
+      ) : null}
 
-          <button
-            type="button"
-            className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
-            data-pinned={pinnedFeedback ? 'true' : undefined}
-            onPointerDown={(ev) => ev.stopPropagation()}
-            onClick={handlePinToDesktop}
-            title={pinnedFeedback ? t('managed.iui.pinned') : t('managed.iui.pinToDesktop')}
-            aria-label={pinnedFeedback ? t('managed.iui.pinned') : t('managed.iui.pinToDesktop')}
-          >
-            {pinnedFeedback ? (
-              <Check size={12.5} strokeWidth={2.2} aria-hidden="true" />
-            ) : (
-              <Pin size={12.5} strokeWidth={1.9} aria-hidden="true" />
-            )}
-          </button>
-        </>
+      {deliverable.document ? (
+        <button
+          type="button"
+          className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
+          data-pinned={pinnedFeedback ? 'true' : undefined}
+          onPointerDown={(ev) => ev.stopPropagation()}
+          onClick={handlePinToDesktop}
+          title={pinnedFeedback ? t('managed.iui.pinned') : t('managed.iui.pinToDesktop')}
+          aria-label={pinnedFeedback ? t('managed.iui.pinned') : t('managed.iui.pinToDesktop')}
+        >
+          {pinnedFeedback ? (
+            <Check size={12.5} strokeWidth={2.2} aria-hidden="true" />
+          ) : (
+            <Pin size={12.5} strokeWidth={1.9} aria-hidden="true" />
+          )}
+        </button>
       ) : null}
 
       <button
@@ -564,76 +576,46 @@ export function SpatialDeliverableCard({
           </div>
         ) : null}
 
-        <div className="hi0-spatial-deliverable__scroll">
-          {!isTile && (deliverable.document || deliverable.rawText.trim()) ? (
-        <>
-          <button
-            type="button"
-            className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
-            data-saved={copiedFeedback ? 'true' : undefined}
-            onPointerDown={(ev) => ev.stopPropagation()}
-            onClick={(ev) => void handleCopyToMacClipboard(ev)}
-            title={
-              copiedFeedback
-                ? t('managed.deliverable.copied')
-                : t('managed.deliverable.copyContent')
-            }
-            aria-label={
-              copiedFeedback
-                ? t('managed.deliverable.copied')
-                : t('managed.deliverable.copyContent')
-            }
-          >
-            {copiedFeedback ? (
-              <Check size={12.5} strokeWidth={2.2} aria-hidden="true" />
+        {isHtmlApp && deliverable.html ? (
+          <iframe
+            className="hi0-spatial-deliverable__app-frame"
+            title={resolvedTitle}
+            sandbox="allow-scripts"
+            referrerPolicy="no-referrer"
+            srcDoc={deliverable.html}
+          />
+        ) : (
+          <div className="hi0-spatial-deliverable__scroll">
+            {deliverable.document ? (
+              <IntelligentUiRenderer
+                document={deliverable.document}
+                scopeKey={deliverable.scopeKey}
+                surface="canvas"
+                streaming={deliverable.streaming}
+                hidePinAction
+                hideDocumentHeader
+                onAction={{
+                  onHoverUrl: handleHoverUrl,
+                  onOpenUrl: handleOpenUrl,
+                }}
+              />
             ) : (
-              <Copy size={12.5} strokeWidth={1.9} aria-hidden="true" />
+              <div className="hi0-spatial-deliverable__skeleton" aria-busy="true">
+                <div className="hi0-spatial-deliverable__skeleton-grid">
+                  <div className="hi0-spatial-deliverable__skeleton-card" />
+                  <div className="hi0-spatial-deliverable__skeleton-card" />
+                  <div className="hi0-spatial-deliverable__skeleton-card" />
+                </div>
+                <div className="hi0-spatial-deliverable__skeleton-panel" />
+                <div className="hi0-spatial-deliverable__skeleton-rows">
+                  <span className="hi0-spatial-deliverable__skeleton-line hi0-spatial-deliverable__skeleton-line--wide" />
+                  <span className="hi0-spatial-deliverable__skeleton-line" />
+                  <span className="hi0-spatial-deliverable__skeleton-line hi0-spatial-deliverable__skeleton-line--mid" />
+                </div>
+              </div>
             )}
-          </button>
-
-          <button
-            type="button"
-            className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
-            disabled={saving}
-            onPointerDown={(ev) => ev.stopPropagation()}
-            onClick={(ev) => void handleRevealInFinder(ev)}
-            title={t('managed.deliverable.revealInFinder')}
-            aria-label={t('managed.deliverable.revealInFinder')}
-          >
-            <FolderOpen size={12.5} strokeWidth={1.9} aria-hidden="true" />
-          </button>
-        </>
-      ) : null}
-
-      {deliverable.document ? (
-            <IntelligentUiRenderer
-              document={deliverable.document}
-              scopeKey={deliverable.scopeKey}
-              surface="canvas"
-              streaming={deliverable.streaming}
-              hidePinAction
-              hideDocumentHeader
-              onAction={{
-                onHoverUrl: handleHoverUrl,
-                onOpenUrl: handleOpenUrl,
-              }}
-            />
-          ) : (
-            <div className="hi0-spatial-deliverable__skeleton" aria-busy="true">
-              <div className="hi0-spatial-deliverable__skeleton-grid">
-                <div className="hi0-spatial-deliverable__skeleton-card" />
-                <div className="hi0-spatial-deliverable__skeleton-card" />
-                <div className="hi0-spatial-deliverable__skeleton-card" />
-              </div>
-              <div className="hi0-spatial-deliverable__skeleton-panel" />
-              <div className="hi0-spatial-deliverable__skeleton-rows">
-                <span className="hi0-spatial-deliverable__skeleton-line hi0-spatial-deliverable__skeleton-line--wide" />
-                <span className="hi0-spatial-deliverable__skeleton-line" />
-                <span className="hi0-spatial-deliverable__skeleton-line hi0-spatial-deliverable__skeleton-line--mid" />
-              </div>
-            </div>
-          )}
-        </div>
+          </div>
+        )}
 
         {visibleSources.length > 0 ? (
           <footer

@@ -3218,6 +3218,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         ok: true,
         outputId: options.outputId ?? `iui_${randomBytes(4).toString('hex')}`,
         sessionId,
+        mode: 'dashboard',
         rawText: serialized,
         durationMs: 1,
         model: 'hi0-grounded-fallback',

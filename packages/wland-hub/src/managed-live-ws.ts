@@ -4,15 +4,19 @@ import type { Duplex } from 'node:stream';
 import {
   buildGroundedFallbackHi0UiDocument,
   DEFAULT_HI0_LIVE_VOICE,
+  extractInteractiveHtmlFromStream,
   extractRawHi0UiJsonFromStream,
   GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
   GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES,
   GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
   GeminiLiveDuplexTransport,
+  inferIntelligentUiSynthesisMode,
   matchInstantLiveSystemReflex,
   normalizeExactHi0VoiceId,
   normalizeHi0UiDocument,
   resolveHi0VoiceSelection,
+  sanitizeInteractiveHtmlApp,
+  sanitizeLiveTranscriptText,
   splitProgressiveOutputDeltas,
   wrapCanonicalHi0UiMarkdownFence,
   type GeminiLiveStageExtras,
@@ -70,6 +74,7 @@ export interface ManagedLiveWebSocketDeps {
   saveLiveOutput?: (input: {
     title?: string;
     content: string;
+    filename?: string;
     sessionId: string;
   }) => Promise<{ path: string; relPath: string; title: string } | null>;
   saveLiveAudioClip?: (input: {
@@ -92,6 +97,7 @@ export interface ManagedLiveWebSocketDeps {
   createUpstreamWebSocket?: (url: string) => LiveWebSocketLike;
   getDefaultVoice?: () => string | undefined;
   getDefaultVoiceModel?: () => 'gemini-live-duplex-1' | 'gemini-live-1' | undefined;
+  getCurrentTheme?: () => 'light' | 'dark' | undefined;
   executeSystemControl?: (
     patch: Hi0SystemControlPatch,
     currentVoice?: string | null,
@@ -210,6 +216,16 @@ function sendSafeJson(ws: WebSocket, payload: Record<string, unknown>): void {
   } catch {
     // Ignore transient send errors on closing sockets
   }
+}
+
+function buildHtmlAppFilename(titleOrGoal: string, outputId: string): string {
+  const slug = titleOrGoal
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  const fallback = outputId.toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'interactive-app';
+  return `${slug || fallback}.html`;
 }
 
 export function createManagedLiveWebSocketController(
@@ -999,7 +1015,7 @@ export function createManagedLiveWebSocketController(
             ...sysRes,
           };
         },
-        synthesizeIntelligentUi: async ({ goal, title, contextNotes, saveToOutputs }) => {
+        synthesizeIntelligentUi: async ({ goal, kind, title, contextNotes, saveToOutputs }) => {
           clearOutputStreamTimer();
           if (activeUiSynthesisAbort) {
             activeUiSynthesisAbort.abort();
@@ -1011,9 +1027,20 @@ export function createManagedLiveWebSocketController(
           const outputId = `iui_${randomUUID().slice(0, 8)}`;
           const cleanTitle = title ? redactSecretText(title).trim() : undefined;
           const cleanGoal = redactSecretText(goal).trim();
+          const theme = deps.getCurrentTheme?.() === 'light' ? 'light' : 'dark';
+          const synthMode = inferIntelligentUiSynthesisMode({
+            goal: cleanGoal,
+            ...(kind ? { kind } : {}),
+            ...(cleanTitle ? { title: cleanTitle } : {}),
+            ...(contextNotes ? { contextNotes: redactSecretText(contextNotes) } : {}),
+            ...(latestUserSpeechTranscript
+              ? { recentUserTranscript: latestUserSpeechTranscript }
+              : {}),
+          });
+          const deliverableKind: 'html' | 'hi0-ui' = synthMode === 'app' ? 'html' : 'hi0-ui';
 
           emitLiveActivity('synthesizing', {
-            activeUrls: listEffectiveVisibleSources().map((s) => s.url),
+            activeUrls: synthMode === 'app' ? [] : listEffectiveVisibleSources().map((s) => s.url),
           });
 
           // Immediately announce synthesizing skeleton card on the Spatial Canvas (< 5ms)
@@ -1021,6 +1048,7 @@ export function createManagedLiveWebSocketController(
             type: 'live.output',
             sessionId: synthesisSessionId,
             outputId,
+            kind: deliverableKind,
             ...(cleanTitle ? { title: cleanTitle } : {}),
             status: 'synthesizing',
             delta: '',
@@ -1030,12 +1058,16 @@ export function createManagedLiveWebSocketController(
           });
 
           void (async () => {
-            const stageSources = await collectHydratedStageSources().catch(() => []);
-            const stageExtras = await buildStageExtras().catch(() => null);
+            const stageSources =
+              synthMode === 'app' ? [] : await collectHydratedStageSources().catch(() => []);
+            const stageExtras =
+              synthMode === 'app' ? null : await buildStageExtras().catch(() => null);
             if (cleanedUp || synthAbort.signal.aborted) return;
 
             const synthReq: IntelligentUiSynthesisRequest = {
               goal: cleanGoal,
+              kind: synthMode,
+              theme,
               ...(cleanTitle ? { title: cleanTitle } : {}),
               ...(contextNotes ? { contextNotes: redactSecretText(contextNotes) } : {}),
               ...(latestUserSpeechTranscript
@@ -1046,63 +1078,154 @@ export function createManagedLiveWebSocketController(
               ...(typeof saveToOutputs === 'boolean' ? { saveToOutputs } : {}),
             };
 
+            const displayLabel = cleanTitle || cleanGoal.slice(0, 48) || 'Interactive UI';
+
+            if (synthMode === 'app') {
+              let safeHtml = '';
+              try {
+                const synthRes = await deps.host.synthesizeIntelligentUi(synthesisSessionId, {
+                  ...synthReq,
+                  outputId,
+                  signal: synthAbort.signal,
+                });
+                if (cleanedUp || synthAbort.signal.aborted) return;
+                const extractedHtml = extractInteractiveHtmlFromStream(synthRes.rawText).html;
+                if (extractedHtml) {
+                  const hardened = sanitizeInteractiveHtmlApp(extractedHtml, theme);
+                  if (/<(?:div|canvas|svg|main|section|body|script|table)\b/i.test(hardened)) {
+                    safeHtml = hardened;
+                  }
+                }
+              } catch {
+                safeHtml = '';
+              }
+
+              if (
+                cleanedUp ||
+                synthAbort.signal.aborted ||
+                clientWs.readyState !== WebSocket.OPEN
+              ) {
+                return;
+              }
+
+              if (safeHtml) {
+                let savedPath: string | undefined;
+                const shouldAutoSave = saveToOutputs !== false;
+                if (shouldAutoSave && deps.saveLiveOutput) {
+                  const saved = await deps
+                    .saveLiveOutput({
+                      title: cleanTitle || cleanGoal.slice(0, 72),
+                      content: safeHtml,
+                      filename: buildHtmlAppFilename(cleanTitle || cleanGoal, outputId),
+                      sessionId: synthesisSessionId,
+                    })
+                    .catch(() => null);
+                  if (saved?.path) {
+                    savedPath = saved.path;
+                  }
+                }
+
+                try {
+                  const historyLabel = cleanTitle || cleanGoal.slice(0, 64);
+                  deps.host.appendLiveMessage?.(synthesisSessionId, {
+                    role: 'assistant',
+                    text: savedPath
+                      ? `Interactive app ready on canvas: ${historyLabel} (${savedPath})`
+                      : `Interactive app ready on canvas: ${historyLabel}`,
+                    titleHint: historyLabel,
+                  });
+                } catch {
+                  // Non-fatal persistence safeguard
+                }
+
+                streamedOutputState = { id: outputId, emittedText: safeHtml };
+                if (activeUiSynthesisAbort === synthAbort) {
+                  activeUiSynthesisAbort = null;
+                }
+                emitLiveActivity('idle');
+
+                sendSafeJson(clientWs, {
+                  type: 'live.output',
+                  sessionId: synthesisSessionId,
+                  outputId,
+                  kind: 'html',
+                  ...(cleanTitle ? { title: cleanTitle } : {}),
+                  status: 'completed',
+                  delta: '',
+                  text: '',
+                  html: safeHtml,
+                  final: true,
+                  ...(savedPath ? { savedOutputPath: savedPath } : {}),
+                  timestamp: Date.now(),
+                });
+
+                transport.notifySystemEvent(
+                  `[System event] Interactive app "${displayLabel}" is now rendered and ready to interact with on screen. Briefly tell the user in one short sentence in their language that it is ready.`,
+                );
+                return;
+              }
+            }
+
             let lastFencedText = '';
             let finalFencedText = '';
 
-            try {
-              const synthRes = await deps.host.synthesizeIntelligentUi(synthesisSessionId, {
-                ...synthReq,
-                outputId,
-                signal: synthAbort.signal,
-                onDelta: (_delta, accumulated) => {
-                  if (
-                    cleanedUp ||
-                    synthAbort.signal.aborted ||
-                    clientWs.readyState !== WebSocket.OPEN
-                  ) {
-                    return;
+            if (synthMode === 'dashboard') {
+              try {
+                const synthRes = await deps.host.synthesizeIntelligentUi(synthesisSessionId, {
+                  ...synthReq,
+                  outputId,
+                  signal: synthAbort.signal,
+                  onDelta: (_delta, accumulated) => {
+                    if (
+                      cleanedUp ||
+                      synthAbort.signal.aborted ||
+                      clientWs.readyState !== WebSocket.OPEN
+                    ) {
+                      return;
+                    }
+                    const fenced = redactSecretText(
+                      wrapCanonicalHi0UiMarkdownFence(accumulated, false),
+                    );
+                    if (!fenced || fenced === lastFencedText) return;
+                    const deltaChunk = fenced.startsWith(lastFencedText)
+                      ? fenced.slice(lastFencedText.length)
+                      : fenced;
+                    lastFencedText = fenced;
+                    streamedOutputState = { id: outputId, emittedText: fenced };
+                    sendSafeJson(clientWs, {
+                      type: 'live.output',
+                      sessionId: synthesisSessionId,
+                      outputId,
+                      kind: 'hi0-ui',
+                      ...(cleanTitle ? { title: cleanTitle } : {}),
+                      status: 'streaming',
+                      delta: deltaChunk,
+                      text: fenced,
+                      final: false,
+                      timestamp: Date.now(),
+                    });
+                  },
+                });
+
+                if (cleanedUp || synthAbort.signal.aborted) return;
+
+                const { jsonBody } = extractRawHi0UiJsonFromStream(synthRes.rawText);
+                let parsedDoc = null;
+                if (jsonBody) {
+                  try {
+                    parsedDoc = normalizeHi0UiDocument(JSON.parse(jsonBody));
+                  } catch {
+                    parsedDoc = null;
                   }
-                  const fenced = redactSecretText(
-                    wrapCanonicalHi0UiMarkdownFence(accumulated, false),
-                  );
-                  if (!fenced || fenced === lastFencedText) return;
-                  const deltaChunk = fenced.startsWith(lastFencedText)
-                    ? fenced.slice(lastFencedText.length)
-                    : fenced;
-                  lastFencedText = fenced;
-                  streamedOutputState = { id: outputId, emittedText: fenced };
-                  sendSafeJson(clientWs, {
-                    type: 'live.output',
-                    sessionId: synthesisSessionId,
-                    outputId,
-                    ...(cleanTitle ? { title: cleanTitle } : {}),
-                    status: 'streaming',
-                    delta: deltaChunk,
-                    text: fenced,
-                    final: false,
-                    timestamp: Date.now(),
-                  });
-                },
-              });
-
-              if (cleanedUp || synthAbort.signal.aborted) return;
-
-              const { jsonBody } = extractRawHi0UiJsonFromStream(synthRes.rawText);
-              let parsedDoc = null;
-              if (jsonBody) {
-                try {
-                  parsedDoc = normalizeHi0UiDocument(JSON.parse(jsonBody));
-                } catch {
-                  parsedDoc = null;
                 }
+                if (parsedDoc) {
+                  finalFencedText = redactSecretText(
+                    `\`\`\`hi0-ui\n${JSON.stringify(parsedDoc, null, 2)}\n\`\`\``,
+                  );
+                }
+              } catch {
+                // Fallback to grounded structured hi0-ui document below if not aborted
               }
-              if (parsedDoc) {
-                finalFencedText = redactSecretText(
-                  `\`\`\`hi0-ui\n${JSON.stringify(parsedDoc, null, 2)}\n\`\`\``,
-                );
-              }
-            } catch {
-              // Fallback to grounded structured hi0-ui document below if not aborted
             }
 
             if (
@@ -1155,6 +1278,7 @@ export function createManagedLiveWebSocketController(
               type: 'live.output',
               sessionId: synthesisSessionId,
               outputId,
+              kind: 'hi0-ui',
               ...(cleanTitle ? { title: cleanTitle } : {}),
               status: 'completed',
               delta: finalFencedText.startsWith(lastFencedText)
@@ -1165,13 +1289,21 @@ export function createManagedLiveWebSocketController(
               ...(savedPath ? { savedOutputPath: savedPath } : {}),
               timestamp: Date.now(),
             });
+
+            transport.notifySystemEvent(
+              `[System event] Interactive view "${displayLabel}" is now rendered on screen. Briefly tell the user in one short sentence in their language that it is ready.`,
+            );
           })();
 
           return {
             ok: true,
             accepted: true,
+            ready: false,
+            uiChanged: false,
+            mode: synthMode,
             outputId,
-            status: 'streaming_on_canvas',
+            status: 'generating_in_background',
+            note: 'Still generating on screen (loading skeleton only). Briefly say you are building it now and do NOT claim it is ready yet; wait for the completion system event.',
             ...(cleanTitle ? { title: cleanTitle } : {}),
           };
         },
@@ -1406,7 +1538,9 @@ export function createManagedLiveWebSocketController(
     const flushPendingAssistantTranscripts = (): void => {
       if (rollingOutputByQuery.size === 0) return;
       for (const [, pendingText] of Array.from(rollingOutputByQuery.entries())) {
-        const finalSpoken = redactSecretText(pendingText.trim());
+        const finalSpoken = sanitizeLiveTranscriptText(redactSecretText(pendingText), {
+          trim: true,
+        });
         if (finalSpoken && finalSpoken !== lastPersistedAssistantTranscript) {
           lastPersistedAssistantTranscript = finalSpoken;
           try {
@@ -1556,8 +1690,10 @@ export function createManagedLiveWebSocketController(
           return;
         }
         case 'audio.transcript.input': {
-          const cleanTranscript = redactSecretText(ev.text);
-          const trimmedTranscript = cleanTranscript.trim();
+          const cleanTranscript = sanitizeLiveTranscriptText(redactSecretText(ev.text), {
+            trim: true,
+          });
+          const trimmedTranscript = cleanTranscript;
           if (trimmedTranscript) {
             latestUserSpeechTranscript = trimmedTranscript;
 
@@ -1641,6 +1777,9 @@ export function createManagedLiveWebSocketController(
               }
             }
           }
+          if (!trimmedTranscript && !ev.final) {
+            return;
+          }
           sendSafeJson(clientWs, {
             type: 'transcript.input',
             sessionId: activeSessionId,
@@ -1652,17 +1791,18 @@ export function createManagedLiveWebSocketController(
         }
         case 'audio.transcript.output': {
           const qid = ev.queryId ?? 'default';
+          const cleanDelta = sanitizeLiveTranscriptText(redactSecretText(ev.delta));
           const prev = rollingOutputByQuery.get(qid) ?? '';
-          const nextText = prev + ev.delta;
+          const nextText = prev + cleanDelta;
+          const cleanFull = sanitizeLiveTranscriptText(nextText, { trim: true });
           if (ev.final) {
             rollingOutputByQuery.delete(qid);
-            const finalSpoken = redactSecretText(nextText.trim());
-            if (finalSpoken && finalSpoken !== lastPersistedAssistantTranscript) {
-              lastPersistedAssistantTranscript = finalSpoken;
+            if (cleanFull && cleanFull !== lastPersistedAssistantTranscript) {
+              lastPersistedAssistantTranscript = cleanFull;
               try {
                 deps.host.appendLiveMessage?.(activeSessionId, {
                   role: 'assistant',
-                  text: finalSpoken,
+                  text: cleanFull,
                 });
               } catch {
                 // Non-fatal
@@ -1671,12 +1811,15 @@ export function createManagedLiveWebSocketController(
           } else {
             rollingOutputByQuery.set(qid, nextText);
           }
+          if (!cleanDelta && !cleanFull && !ev.final) {
+            return;
+          }
           sendSafeJson(clientWs, {
             type: 'transcript.output',
             sessionId: activeSessionId,
             queryId: qid,
-            delta: redactSecretText(ev.delta),
-            text: redactSecretText(nextText.trim()),
+            delta: cleanDelta,
+            text: cleanFull,
             final: ev.final,
             timestamp: ev.timestamp,
           });

@@ -4005,6 +4005,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       normalizePersistedLiveVoicePreferences(systemPreferences.liveVoice).voice,
     getDefaultVoiceModel: () =>
       normalizePersistedLiveVoicePreferences(systemPreferences.liveVoice).model,
+    getCurrentTheme: () => currentTheme ?? 'dark',
     executeSystemControl: (patch, currentVoice) =>
       executeHi0SystemControl(patch, systemControlDeps, {
         currentVoice,
@@ -4012,7 +4013,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       }),
     listRecentOutputs: () =>
       listOutputsWithOwners(currentSpaceState.spaceDir || options.workspaceDir),
-    saveLiveOutput: async ({ title, content, sessionId }) => {
+    saveLiveOutput: async ({ title, content, filename, sessionId }) => {
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
       const saved = saveTextDeliverableToOutputs({
         wsRoot,
@@ -4020,6 +4021,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         declaredOutputs,
         title,
         content,
+        filename,
         sessionId,
       });
       if (!saved.ok) return null;

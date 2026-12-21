@@ -99,8 +99,10 @@ export interface LiveVoiceRecentToolCall {
 
 export interface LiveVoiceVisualOutput {
   outputId: string;
+  kind?: 'hi0-ui' | 'html';
   title?: string;
   text: string;
+  html?: string;
   status?: string;
   final: boolean;
   savedOutputPath?: string;
@@ -383,12 +385,20 @@ export function mapAndSmoothVocalLevel(prevLevel: number, rawRms: number): numbe
   return next < 0.008 ? 0 : Math.min(1, next);
 }
 
+const LIVE_TRANSCRIPT_CONTROL_TAG_RE =
+  /<\/?(?:hidden|noise|silence|inaudible|music|laughter|cough|applause|breathing|sigh|ctrl\d+)>/gi;
+
 /**
- * Collapses spurious ASR spaces between adjacent CJK characters (including 3+ consecutive
+ * Strips Gemini Live internal control markers (`<hidden>`, `<noise>`, `<ctrl46>`, etc.)
+ * and collapses spurious ASR spaces between adjacent CJK characters (including 3+ consecutive
  * single-character tokens like `"今 天 科 技 圈"` -> `"今天科技圈"`) while preserving spacing around Latin words.
  */
 export function normalizeLiveSpeechTranscript(raw: string): string {
-  return raw.replace(/([\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])/g, '$1').trim();
+  return raw
+    .replace(LIVE_TRANSCRIPT_CONTROL_TAG_RE, '')
+    .replace(/([\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])/g, '$1')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
 }
 
 const LIVE_MIC_WORKLET_SOURCE = `
@@ -1156,8 +1166,12 @@ export function useLiveDuplexVoice(
               typeof msg.outputId === 'string' && msg.outputId.trim()
                 ? msg.outputId.trim()
                 : `out_${Date.now()}`;
+            const kind: 'hi0-ui' | 'html' | undefined =
+              msg.kind === 'html' || msg.kind === 'hi0-ui' ? msg.kind : undefined;
             const fullText = typeof msg.text === 'string' ? msg.text : '';
             const deltaText = typeof msg.delta === 'string' ? msg.delta : '';
+            const htmlDoc =
+              typeof msg.html === 'string' && msg.html.trim() ? msg.html : undefined;
             const outputStatus =
               typeof msg.status === 'string' && msg.status.trim()
                 ? msg.status.trim()
@@ -1172,9 +1186,11 @@ export function useLiveDuplexVoice(
             const now = Date.now();
             upsertSpatialDeliverableFromLiveOutput({
               outputId,
+              ...(kind ? { kind } : {}),
               ...(title ? { title } : {}),
               ...(fullText ? { text: fullText } : {}),
               ...(deltaText ? { delta: deltaText } : {}),
+              ...(htmlDoc ? { html: htmlDoc } : {}),
               ...(outputStatus ? { status: outputStatus } : {}),
               final: isFinal,
               sessionId,
@@ -1185,15 +1201,21 @@ export function useLiveDuplexVoice(
               const nextText =
                 fullText ||
                 (prev && prev.outputId === outputId ? `${prev.text}${deltaText}` : deltaText);
-              if (!nextText.trim() && outputStatus !== 'synthesizing') return prev;
+              const nextHtml =
+                htmlDoc ?? (prev && prev.outputId === outputId ? prev.html : undefined);
+              if (!nextText.trim() && !nextHtml && outputStatus !== 'synthesizing') return prev;
+              const nextKind =
+                kind ?? (prev && prev.outputId === outputId ? prev.kind : undefined);
               return {
                 outputId,
+                ...(nextKind ? { kind: nextKind } : {}),
                 ...(title
                   ? { title }
                   : prev?.outputId === outputId && prev.title
                     ? { title: prev.title }
                     : {}),
                 text: nextText,
+                ...(nextHtml ? { html: nextHtml } : {}),
                 ...(outputStatus ? { status: outputStatus } : {}),
                 final: isFinal,
                 ...(savedOutputPath

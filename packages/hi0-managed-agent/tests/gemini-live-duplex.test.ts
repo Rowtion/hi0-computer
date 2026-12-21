@@ -10,7 +10,9 @@ import {
   buildGroundedFallbackHi0UiDocument,
   compileStreamingHi0Ui,
   composeIntelligentUiSynthesisInstructions,
+  composeInteractiveHtmlAppInstructions,
   DEFAULT_LIVE_SUBTITLE_STYLE,
+  extractInteractiveHtmlFromStream,
   extractRawHi0UiJsonFromStream,
   GEMINI_BIDI_FALLBACK_MODELS,
   GEMINI_LIVE_DUPLEX_DEFAULT_MODEL,
@@ -22,6 +24,8 @@ import {
   GEMINI_LIVE_VAD_PRIME_40MS_BASE64,
   GEMINI_LIVE_VAD_PRIME_MS,
   GeminiLiveDuplexTransport,
+  inferIntelligentUiSynthesisMode,
+  INTERACTIVE_HTML_APP_CSP,
   ManagedDuplexSidecar,
   matchInstantLiveSystemReflex,
   normalizeLiveVisualOutputInput,
@@ -29,6 +33,8 @@ import {
   normalizeHi0SystemControlPatch,
   normalizeSubtitleStylePatch,
   resolveHi0VoiceSelection,
+  sanitizeInteractiveHtmlApp,
+  sanitizeLiveTranscriptText,
   splitProgressiveOutputDeltas,
   DEFAULT_HI0_LIVE_VOICE,
   HI0_LIVE_VOICE_CATALOG,
@@ -2009,6 +2015,143 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       0,
       'Pre-roll speech must burst-flush bit-for-bit immediately after 320ms VAD prime',
     );
+    await transport.detach();
+  });
+
+  it('strips Live control tags (<hidden>/<noise>/<ctrl>), routes playable apps vs dashboards, hardens interactive HTML CSP, and delivers notifySystemEvent', async () => {
+    // 1. Transcript control-tag stripping (including tags split across chunks or trailing whitespace)
+    assert.equal(
+      sanitizeLiveTranscriptText('我为您调出棋盘，我们开始吧。 <hidden>', { trim: true }),
+      '我为您调出棋盘，我们开始吧。',
+    );
+    assert.equal(
+      sanitizeLiveTranscriptText('<noise> Hello <ctrl46> world </hidden>', { trim: true }),
+      'Hello world',
+    );
+    assert.equal(sanitizeLiveTranscriptText('<hidden>', { trim: true }), '');
+
+    // 2. General-purpose synthesis mode router (`app` vs `dashboard`)
+    assert.equal(
+      inferIntelligentUiSynthesisMode({ goal: '我要下国际象棋，现场画一个棋盘跟我对弈' }),
+      'app',
+    );
+    assert.equal(
+      inferIntelligentUiSynthesisMode({ goal: 'Build a playable five-in-a-row board game' }),
+      'app',
+    );
+    assert.equal(
+      inferIntelligentUiSynthesisMode({ goal: '打开一个可以手绘涂鸦的交互画板' }),
+      'app',
+    );
+    assert.equal(
+      inferIntelligentUiSynthesisMode({ goal: '对比今年旗舰手机的价格与续航排行榜' }),
+      'dashboard',
+    );
+    assert.equal(
+      inferIntelligentUiSynthesisMode({
+        goal: 'Build a chess Elo rating comparison dashboard',
+        kind: 'dashboard',
+      }),
+      'dashboard',
+    );
+    assert.equal(
+      inferIntelligentUiSynthesisMode({
+        goal: 'Custom visual rhythm sequencer',
+        kind: 'app',
+      }),
+      'app',
+    );
+
+    // 3. Interactive HTML app extractor + strict offline CSP hardening
+    const appInstructions = composeInteractiveHtmlAppInstructions('dark');
+    assert.doesNotMatch(appInstructions, /\b2048\b|hacker\s*news/i);
+    assert.match(appInstructions, /ZERO external dependencies/i);
+
+    const fencedRaw = [
+      '```html',
+      '<!DOCTYPE html><html><head><title>Board</title>',
+      '<script src="https://evil.example/tracker.js"></script>',
+      '<link rel="stylesheet" href="https://cdn.example/style.css">',
+      '<style>body{margin:0;}</style></head>',
+      '<body><div id="board"></div><iframe src="https://phish.example"></iframe>',
+      '<script>document.getElementById("board").dataset.ready="1";</script></body></html>',
+      '```',
+    ].join('\n');
+    const extracted = extractInteractiveHtmlFromStream(fencedRaw);
+    assert.equal(extracted.complete, true);
+    const hardened = sanitizeInteractiveHtmlApp(extracted.html, 'dark');
+    assert.ok(hardened.includes(INTERACTIVE_HTML_APP_CSP));
+    assert.doesNotMatch(hardened, /evil\.example|cdn\.example|phish\.example|<iframe\b/i);
+    assert.match(hardened, /dataset\.ready="1"/);
+
+    // 4. End-to-end wire check: stripped output transcript + notifySystemEvent over interactions_live
+    const sentInputs: Record<string, unknown>[] = [];
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          peer.sendJson({
+            interaction_id: 'int_sanitize_1',
+            event_type: 'interaction.created',
+          });
+          setTimeout(() => {
+            peer.sendJson({
+              event_type: 'output.transcript.delta',
+              query_id: 'q_s1',
+              delta: '我为您调出棋盘，我们开始吧。 <hidden>',
+            });
+            peer.sendJson({
+              event_type: 'output.transcript.stop',
+              query_id: 'q_s1',
+            });
+          }, 15);
+        } else if (msg.event_type === 'input') {
+          sentInputs.push(msg);
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: GEMINI_LIVE_MULTILINGUAL_MODEL,
+      preferredMode: 'interactions_live',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSySanitizeLiveTest_01',
+        baseUrl: `${mockServer.baseUrl}/v1beta`,
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    const receivedOutputTranscripts: string[] = [];
+    transport.subscribe((ev) => {
+      if (ev.type === 'audio.transcript.output' && ev.delta) {
+        receivedOutputTranscripts.push(ev.delta);
+      }
+    });
+
+    await transport.attach({ sessionId: 'msess_sanitize', voiceName: 'Aoede' }, () => ({
+      sessionId: 'msess_sanitize',
+      isRunning: false,
+      recentMessages: [],
+    }));
+
+    await waitForCondition(
+      () => receivedOutputTranscripts.length >= 1,
+      1_000,
+      'sanitized output transcript',
+    );
+    assert.equal(receivedOutputTranscripts.join('').trim(), '我为您调出棋盘，我们开始吧。');
+    assert.doesNotMatch(receivedOutputTranscripts.join(''), /<hidden>/i);
+
+    assert.equal(
+      transport.notifySystemEvent('[System event] Interactive app is now rendered on screen.'),
+      true,
+    );
+    await waitForCondition(
+      () => sentInputs.length >= 1,
+      500,
+      'notifySystemEvent input frame on interactions_live',
+    );
+    assert.match(JSON.stringify(sentInputs[0]), /Interactive app is now rendered on screen/);
     await transport.detach();
   });
 });

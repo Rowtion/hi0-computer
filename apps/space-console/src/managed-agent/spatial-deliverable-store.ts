@@ -11,10 +11,12 @@ export const SPATIAL_DELIVERABLE_CARD_ID = '__hi0_deliverable__';
 export interface SpatialDeliverableItem {
   outputId: string;
   scopeKey: string;
+  kind: 'hi0-ui' | 'html';
   title?: string;
   rawText: string;
   rawHi0UiCode: string;
   document: Hi0UiDocument | null;
+  html?: string;
   synthesizing: boolean;
   streaming: boolean;
   final: boolean;
@@ -201,7 +203,7 @@ export function updateSpatialDeliverableSources(
   sources: readonly LiveVoiceStageSource[],
 ): void {
   cachedStageSources = sources;
-  if (!activeDeliverable) return;
+  if (!activeDeliverable || activeDeliverable.kind === 'html') return;
   activeDeliverable = {
     ...activeDeliverable,
     sources,
@@ -211,9 +213,11 @@ export function updateSpatialDeliverableSources(
 
 export interface UpsertLiveDeliverableInput {
   outputId: string;
+  kind?: 'hi0-ui' | 'html';
   title?: string;
   text?: string;
   delta?: string;
+  html?: string;
   status?: string;
   final: boolean;
   sessionId?: string | null;
@@ -235,6 +239,44 @@ export function upsertSpatialDeliverableFromLiveOutput(
 
   const prevForId =
     activeDeliverable && activeDeliverable.outputId === outputId ? activeDeliverable : null;
+
+  const trimmedHtml = typeof input.html === 'string' && input.html.trim() ? input.html : '';
+  const resolvedKind: 'hi0-ui' | 'html' =
+    input.kind === 'html' || trimmedHtml.length > 0
+      ? 'html'
+      : input.kind === 'hi0-ui'
+        ? 'hi0-ui'
+        : (prevForId?.kind ?? 'hi0-ui');
+
+  if (resolvedKind === 'html') {
+    const resolvedHtml = trimmedHtml || prevForId?.html || '';
+    const isSynthesizingHtml =
+      input.status === 'synthesizing' || (!input.final && !resolvedHtml);
+    if (!isSynthesizingHtml && !resolvedHtml) {
+      return activeDeliverable;
+    }
+    const resolvedTitle = input.title?.trim() || prevForId?.title;
+    const resolvedSavedPath = input.savedOutputPath?.trim() || prevForId?.savedOutputPath;
+    activeDeliverable = {
+      outputId,
+      scopeKey: prevForId?.scopeKey ?? `spatial:${outputId}`,
+      kind: 'html',
+      ...(resolvedTitle ? { title: resolvedTitle } : {}),
+      rawText: resolvedHtml,
+      rawHi0UiCode: '',
+      document: null,
+      ...(resolvedHtml ? { html: resolvedHtml } : {}),
+      synthesizing: Boolean(!resolvedHtml && !input.final),
+      streaming: !input.final,
+      final: input.final,
+      sessionId: input.sessionId ?? prevForId?.sessionId ?? null,
+      ...(resolvedSavedPath ? { savedOutputPath: resolvedSavedPath } : {}),
+      sources: [],
+      updatedAt: input.updatedAt ?? Date.now(),
+    };
+    emitChange();
+    return activeDeliverable;
+  }
 
   const combinedText =
     typeof input.text === 'string' && input.text.length > 0
@@ -289,6 +331,7 @@ export function upsertSpatialDeliverableFromLiveOutput(
   activeDeliverable = {
     outputId,
     scopeKey,
+    kind: 'hi0-ui',
     ...(resolvedTitle ? { title: resolvedTitle } : {}),
     rawText: combinedText,
     rawHi0UiCode: extracted.rawCode || prevForId?.rawHi0UiCode || '',

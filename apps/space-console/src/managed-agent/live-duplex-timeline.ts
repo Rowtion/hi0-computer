@@ -162,6 +162,8 @@ const CJK_CAPTION_CHAR_TEST =
   /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
 const INTRA_CJK_WHITESPACE_REGEX =
   /([\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])\s+(?=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])/g;
+const LIVE_CAPTION_CONTROL_TAG_RE =
+  /<\/?(?:hidden|noise|silence|inaudible|music|laughter|cough|applause|breathing|sigh|ctrl\d+)[^>]*>/gi;
 
 function measureCaptionDisplayUnits(str: string): number {
   let units = 0;
@@ -173,13 +175,18 @@ function measureCaptionDisplayUnits(str: string): number {
 
 /**
  * Formats live streaming ASR / model speech transcripts for compact single-line rolling display:
+ * - Strips Google Live internal control tags (`<hidden>`, `<noise>`, `<ctrl\d+>`, etc.).
  * - Removes spurious spaces inserted between adjacent CJK characters by Google Live WordPiece ASR
  *   (e.g. `"请 问 量子 计算"` -> `"请问量子计算"`) while keeping Latin & number spacing intact.
  * - Rolls forward to the newest clause/tail (`<= maxUnits`) so continuous multi-sentence
  *   `gemini-live-duplex-1` transcripts never freeze visually on old opening words.
  */
 export function formatRollingLiveCaption(raw: string, maxUnits = 54): string {
-  const clean = raw.replace(/\s+/g, ' ').replace(INTRA_CJK_WHITESPACE_REGEX, '$1').trim();
+  const clean = raw
+    .replace(LIVE_CAPTION_CONTROL_TAG_RE, '')
+    .replace(/\s+/g, ' ')
+    .replace(INTRA_CJK_WHITESPACE_REGEX, '$1')
+    .trim();
   if (!clean) return '';
   if (measureCaptionDisplayUnits(clean) <= maxUnits) {
     return clean;

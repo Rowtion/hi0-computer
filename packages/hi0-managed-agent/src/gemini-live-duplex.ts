@@ -161,6 +161,7 @@ export interface GeminiLiveDesktopInput {
 export interface GeminiLiveSynthesizeUiInput {
   sessionId: string;
   goal: string;
+  kind?: 'auto' | 'app' | 'dashboard';
   title?: string;
   contextNotes?: string;
   saveToOutputs?: boolean;
@@ -333,12 +334,26 @@ export interface GeminiLiveDuplexTransportOptions {
 
 const WS_OPEN_STATE = 1;
 
+const LIVE_TRANSCRIPT_CONTROL_TAG_RE =
+  /<\/?(?:hidden|noise|silence|inaudible|music|laughter|cough|applause|breathing|sigh|ctrl\d+)[^>]*>/gi;
+
+/**
+ * Strips Google Live internal ASR/TTS control tokens (e.g. `<hidden>`, `<noise>`, `<ctrl46>`)
+ * so raw model markers never leak into live subtitles or persisted session transcripts.
+ */
+export function sanitizeLiveTranscriptText(raw: string, opts?: { trim?: boolean }): string {
+  if (!raw) return '';
+  const stripped = raw.replace(LIVE_TRANSCRIPT_CONTROL_TAG_RE, '').replace(/[ \t]{2,}/g, ' ');
+  return opts?.trim ? stripped.trim() : stripped;
+}
+
 export const LIVE_VOICE_SYSTEM_INSTRUCTION = [
   'You are Hi0, the real-time full-duplex system assistant of Hi0 Computer.',
   '- Match the user’s latest spoken language (用户说中文时全程自然说中文，不夹杂英文).',
-  '- Keep replies brief: 1–6 words for actions (call tools immediately and wait silently—never stall or blame slow network/loading), 1–2 short sentences for answers, and yield immediately if interrupted.',
+  '- Keep replies brief: 1–6 words for actions (call tools immediately; never stall or blame slow network/loading), 1–2 short sentences for answers, and yield immediately if interrupted.',
   '- Directly change Hi0 settings (voice, subtitles, theme, wallpaper, language, orb) via `configure_system` / `configure_subtitles`; never tell the user to open System Settings.',
-  '- Treat repeated commands as fresh actions; use stage tools for UI and `dispatch_or_steer_worker` for `/workspace`, grounding claims in tool results (never claim success when `uiChanged === false`).',
+  '- Use `synthesize_intelligent_ui(kind="app")` for playable games/boards/visualizers and `kind="dashboard"` for comparisons/charts; if `ready: false`, say it is building and announce ready only on completion.',
+  '- Click through web landing menus; ground claims in tool results (never claim success when `uiChanged === false`).',
 ].join('\n');
 
 interface LiveFunctionToolSpec {
@@ -387,7 +402,7 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'browser_action',
     description:
-      'Read page state or act on the active browser tab (`read_page`, `scroll`, `click_text`, `back`, `forward`, `reload`).',
+      'Read page state or act on the active browser tab (`read_page`, `scroll`, `click_text`, `back`, `forward`, `reload`). Use `click_text` to enter a game/tool/article instead of stopping on a landing menu.',
     parameters: {
       type: 'object',
       properties: {
@@ -568,21 +583,27 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'synthesize_intelligent_ui',
     description:
-      'Stream an interactive `hi0-ui` card onto the Spatial Canvas for structured comparisons, metrics, charts, tables, or calculators.',
+      'Generate and display an interactive UI on the Spatial Canvas. Use kind="app" for playable board/strategy games, drawing canvases, visualizers, instruments, or custom visual tools; use kind="dashboard" for structured comparisons, metrics, charts, tables, or calculators. Returns ready:false while generating—do NOT claim it is ready until the completion notice arrives.',
     parameters: {
       type: 'object',
       properties: {
         goal: {
           type: 'string',
-          description: 'What the interactive card should present, in the user’s language.',
+          description: 'What the interactive app or card should build and present, in the user’s language.',
+        },
+        kind: {
+          type: 'string',
+          enum: ['auto', 'app', 'dashboard'],
+          description:
+            '"app" for playable boards, games, canvases, or custom visual tools; "dashboard" for structured metrics, tables, charts, or calculators; "auto" (default) picks automatically.',
         },
         title: {
           type: 'string',
-          description: 'Card title.',
+          description: 'Card or app title.',
         },
         contextNotes: {
           type: 'string',
-          description: 'Key facts or constraints to include.',
+          description: 'Key rules, features, facts, or constraints to include.',
         },
         saveToOutputs: {
           type: 'boolean',
@@ -1704,6 +1725,40 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
   }
 
+  /**
+   * Sends a concise system completion notice to the active Gemini Live session
+   * (on both `/v1beta/interactions/live` and `BidiGenerateContent`) so the voice model
+   * announces async results only after they are genuinely rendered on screen.
+   */
+  notifySystemEvent(text: string): boolean {
+    const clean = redactSecrets(text).replace(/\s+/g, ' ').trim();
+    if (!clean || this.detaching || !this.isConnected || !this.ws || this.ws.readyState !== WS_OPEN_STATE) {
+      return false;
+    }
+    try {
+      if (this.activeMode === 'interactions_live') {
+        this.ws.send(
+          JSON.stringify({
+            event_type: 'input',
+            content: [{ type: 'text', text: clean }],
+          }),
+        );
+      } else {
+        this.ws.send(
+          JSON.stringify({
+            clientContent: {
+              turns: [{ role: 'user', parts: [{ text: clean }] }],
+              turnComplete: true,
+            },
+          }),
+        );
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   interruptOutput(): void {
     const sessionId = this.attachedOptions?.sessionId;
     if (!sessionId) return;
@@ -1764,12 +1819,13 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     if (eventType === 'output.transcript.delta') {
       const transcriptId =
         typeof msg.transcript_id === 'string' ? msg.transcript_id : 'tr_default';
-      const delta =
+      const rawDelta =
         typeof msg.text === 'string'
           ? msg.text
           : typeof msg.delta === 'string'
             ? msg.delta
             : '';
+      const delta = sanitizeLiveTranscriptText(rawDelta);
       if (!delta) return;
 
       let track = this.transcripts.get(transcriptId);
@@ -1782,10 +1838,12 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       track.text += delta;
 
       if (track.source === 'user') {
+        const cleanUser = sanitizeLiveTranscriptText(track.text).trimStart();
+        if (!cleanUser) return;
         this.emit({
           type: 'audio.transcript.input',
           sessionId,
-          text: track.text.trimStart(),
+          text: cleanUser,
           final: false,
           timestamp: Date.now(),
         });
@@ -1808,10 +1866,12 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       if (track) {
         this.transcripts.delete(transcriptId);
         if (track.source === 'user') {
+          const cleanFinal = sanitizeLiveTranscriptText(track.text, { trim: true });
+          if (!cleanFinal) return;
           this.emit({
             type: 'audio.transcript.input',
             sessionId,
-            text: track.text.trim(),
+            text: cleanFinal,
             final: true,
             timestamp: Date.now(),
           });
@@ -1936,21 +1996,25 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     const inputTrans =
       (serverContent.inputTranscription as { text?: unknown; finished?: unknown } | undefined) ??
       (serverContent.input_transcription as { text?: unknown; finished?: unknown } | undefined);
-    if (inputTrans && typeof inputTrans.text === 'string' && inputTrans.text) {
+    const cleanInputTransText =
+      inputTrans && typeof inputTrans.text === 'string'
+        ? sanitizeLiveTranscriptText(inputTrans.text)
+        : '';
+    if (cleanInputTransText) {
       if (this.bidiUserTurnDone) {
         this.bidiUserTranscriptBuf = '';
         this.bidiUserTurnDone = false;
       }
       if (
         this.bidiUserTranscriptBuf &&
-        inputTrans.text.length > this.bidiUserTranscriptBuf.length &&
-        inputTrans.text.startsWith(this.bidiUserTranscriptBuf)
+        cleanInputTransText.length > this.bidiUserTranscriptBuf.length &&
+        cleanInputTransText.startsWith(this.bidiUserTranscriptBuf)
       ) {
-        this.bidiUserTranscriptBuf = inputTrans.text;
+        this.bidiUserTranscriptBuf = cleanInputTransText;
       } else {
-        this.bidiUserTranscriptBuf += inputTrans.text;
+        this.bidiUserTranscriptBuf += cleanInputTransText;
       }
-      const isUserFinal = Boolean(inputTrans.finished);
+      const isUserFinal = Boolean(inputTrans?.finished);
       if (isUserFinal) {
         this.bidiUserTurnDone = true;
       }
@@ -1966,20 +2030,24 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     const outputTrans =
       (serverContent.outputTranscription as { text?: unknown; finished?: unknown } | undefined) ??
       (serverContent.output_transcription as { text?: unknown; finished?: unknown } | undefined);
-    if (outputTrans && typeof outputTrans.text === 'string' && outputTrans.text) {
+    const cleanOutputTransText =
+      outputTrans && typeof outputTrans.text === 'string'
+        ? sanitizeLiveTranscriptText(outputTrans.text)
+        : '';
+    if (cleanOutputTransText) {
       if (this.bidiUserTranscriptBuf) {
         this.bidiUserTurnDone = true;
       }
       if (!this.bidiModelQueryId) {
         this.bidiModelQueryId = `bidi_tr_${randomUUID().slice(0, 8)}`;
       }
-      this.bidiModelTranscriptBuf += outputTrans.text;
+      this.bidiModelTranscriptBuf += cleanOutputTransText;
       this.emit({
         type: 'audio.transcript.output',
         sessionId,
         queryId: this.bidiModelQueryId,
-        delta: outputTrans.text,
-        final: Boolean(outputTrans.finished),
+        delta: cleanOutputTransText,
+        final: Boolean(outputTrans?.finished),
         timestamp: Date.now(),
       });
     }
@@ -2368,6 +2436,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           error: 'ui_synthesizer_unavailable',
         };
       }
+      const rawKind = typeof args.kind === 'string' ? args.kind.trim().toLowerCase() : '';
+      const kind: 'auto' | 'app' | 'dashboard' | undefined =
+        rawKind === 'app' || rawKind === 'dashboard' || rawKind === 'auto' ? rawKind : undefined;
       const title =
         typeof args.title === 'string' && args.title.trim() ? args.title.trim() : undefined;
       const contextNotes =
@@ -2377,6 +2448,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       return this.options.workerBridge.synthesizeIntelligentUi({
         sessionId,
         goal,
+        ...(kind ? { kind } : {}),
         ...(title ? { title } : {}),
         ...(contextNotes ? { contextNotes } : {}),
         ...(typeof args.saveToOutputs === 'boolean' ? { saveToOutputs: args.saveToOutputs } : {}),
