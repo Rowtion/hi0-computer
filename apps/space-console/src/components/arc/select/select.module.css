@@ -2,6 +2,7 @@
 .field {
   display: grid;
   min-width: 0;
+  max-width: 100%;
 }
 
 .label {
@@ -17,15 +18,22 @@
   display: flex;
   align-items: center;
   min-width: 0;
+  max-width: 100%;
+  width: 100%;
 }
 
 .select {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   box-sizing: border-box;
   -webkit-appearance: none;
   -moz-appearance: none;
   appearance: none;
   background-image: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 0 30px 0 11px;
   border: 1px solid var(--hi0-border, var(--border));
   border-radius: var(--radius-control, 8px);
@@ -41,6 +49,14 @@
     border-color var(--duration-fast, 120ms) var(--ease-standard),
     background-color var(--duration-fast, 120ms) var(--ease-standard),
     box-shadow var(--duration-fast, 120ms) var(--ease-standard);
+}
+
+.select::picker-icon {
+  display: none;
+}
+
+.select::-ms-expand {
+  display: none;
 }
 
 .sm {

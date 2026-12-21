@@ -1,3 +1,4 @@
+import { createContext, runInContext } from 'node:vm';
 import {
   normalizeHi0UiDocument,
   type Hi0UiCardNode,
@@ -86,7 +87,7 @@ export function composeInteractiveHtmlAppInstructions(theme: 'dark' | 'light' = 
     '- For playable board/strategy/puzzle games: render the REAL full visual board and crisp Unicode or minimal geometric SVG pieces, support direct click-to-select & click-to-move with legal move highlights, enforce real rules (captures, check/win detection, turn indicator), and include a responsive built-in JS opponent labeled "Hi0" that replies with natural human-like pacing (~700–1000ms with a thinking indicator, never jarring instant snapping) plus New Game / Undo / Flip controls.',
     '- Live voice co-presence: whenever a meaningful state change happens (e.g. a completed player/Hi0 exchange, check/win/game-over, or new round), notify the host silently via `try { window.parent.postMessage({ type: "hi0-app-event", app: document.title, summary: "<1 concise sentence of latest move/state>", important: <true ONLY on check/win/game-over> }, "*"); } catch {}`.',
     '- Keep code compact and fast to generate (~220–380 lines total, concise CSS and lean JS without verbose lookup tables or comments) so the app appears on screen quickly.',
-    '- Write clean, bug-free vanilla ES6 JavaScript inside one `<script>` block; double-check all braces, event listeners, and edge cases so it executes with zero runtime errors on first render.',
+    '- Write clean, bug-free vanilla ES6 JavaScript inside one `<script>` block; always initialize all state variables and data structures BEFORE registering ResizeObserver/event listeners or calling the initial `resize()`/`render()`/`draw()`, so the app boots with zero uncaught errors on first load.',
   ].join('\n');
 }
 
@@ -182,6 +183,789 @@ export function sanitizeInteractiveHtmlApp(
   }
 
   return safe;
+}
+
+export interface InteractiveHtmlSmokeTestResult {
+  ok: boolean;
+  error?: string;
+}
+
+interface StubElementRecord {
+  tagName: string;
+  id: string;
+  classes: Set<string>;
+  attrs: Map<string, string>;
+  node: Record<string, unknown>;
+}
+
+function createCanvas2dStub(): Record<string, unknown> {
+  const noop = () => {};
+  const gradStub = { addColorStop: noop };
+  const target: Record<string, unknown> = {
+    canvas: { width: 640, height: 640 },
+    fillStyle: '#000',
+    strokeStyle: '#000',
+    lineWidth: 1,
+    lineCap: 'butt',
+    lineJoin: 'miter',
+    globalAlpha: 1,
+    globalCompositeOperation: 'source-over',
+    font: '14px sans-serif',
+    textAlign: 'start',
+    textBaseline: 'alphabetic',
+    shadowColor: 'transparent',
+    shadowBlur: 0,
+    shadowOffsetX: 0,
+    shadowOffsetY: 0,
+    measureText: (text?: string) => ({
+      width: String(text ?? '').length * 8,
+      actualBoundingBoxAscent: 10,
+      actualBoundingBoxDescent: 3,
+    }),
+    createLinearGradient: () => gradStub,
+    createRadialGradient: () => gradStub,
+    createConicGradient: () => gradStub,
+    createPattern: () => ({}),
+    createImageData: (w = 2, h = 2) => ({
+      width: w,
+      height: h,
+      data: new Uint8ClampedArray(Math.max(4, Math.min(4096, Number(w) * Number(h) * 4))),
+    }),
+    getImageData: (_x = 0, _y = 0, w = 2, h = 2) => ({
+      width: w,
+      height: h,
+      data: new Uint8ClampedArray(Math.max(4, Math.min(4096, Number(w) * Number(h) * 4))),
+    }),
+    getTransform: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }),
+    getLineDash: () => [],
+    isPointInPath: () => false,
+    isPointInStroke: () => false,
+  };
+  return new Proxy(target, {
+    get(obj, prop) {
+      if (prop in obj) return obj[prop as string];
+      return noop;
+    },
+    set(obj, prop, value) {
+      obj[prop as string] = value;
+      return true;
+    },
+  });
+}
+
+function matchesSimpleSelector(rec: StubElementRecord, rawSel: string): boolean {
+  const parts = rawSel
+    .trim()
+    .split(/[\s>+~]+/)
+    .filter(Boolean);
+  const leaf = parts[parts.length - 1];
+  if (!leaf) return false;
+  if (leaf === '*') return true;
+
+  const clean = leaf.replace(/:[a-z-]+(?:\([^)]*\))?/gi, '');
+  if (!clean) return true;
+
+  const idMatch = /#([a-zA-Z0-9_-]+)/.exec(clean);
+  if (idMatch && rec.id !== idMatch[1]) return false;
+
+  const classMatches = [...clean.matchAll(/\.([a-zA-Z0-9_-]+)/g)];
+  for (const cm of classMatches) {
+    if (!rec.classes.has(cm[1]!)) return false;
+  }
+
+  const attrMatches = [...clean.matchAll(/\[([a-zA-Z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]+)))?\]/g)];
+  for (const am of attrMatches) {
+    const key = am[1]!.toLowerCase();
+    const expected = am[2] ?? am[3] ?? am[4];
+    if (!rec.attrs.has(key)) return false;
+    if (expected !== undefined && rec.attrs.get(key) !== expected) return false;
+  }
+
+  const tagMatch = /^([a-zA-Z][a-zA-Z0-9-]*)/.exec(clean);
+  if (tagMatch && rec.tagName.toLowerCase() !== tagMatch[1]!.toLowerCase()) {
+    return false;
+  }
+
+  return true;
+}
+
+function parseMarkupTags(markup: string): Array<{
+  tag: string;
+  id: string;
+  classes: string[];
+  attrs: Array<[string, string]>;
+}> {
+  const cleaned = markup
+    .replace(/<script\b[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[\s\S]*?<\/style>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '');
+  const out: Array<{
+    tag: string;
+    id: string;
+    classes: string[];
+    attrs: Array<[string, string]>;
+  }> = [];
+  const tagRe = /<([a-zA-Z][a-zA-Z0-9-]*)(\s[^>]*?)?\/?>/g;
+  for (const m of cleaned.matchAll(tagRe)) {
+    const tag = m[1]!.toLowerCase();
+    const attrSrc = m[2] ?? '';
+    let id = '';
+    let classes: string[] = [];
+    const attrs: Array<[string, string]> = [];
+    const attrRe = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+    for (const am of attrSrc.matchAll(attrRe)) {
+      const k = am[1]!.toLowerCase();
+      const v = am[2] ?? am[3] ?? am[4] ?? '';
+      attrs.push([k, v]);
+      if (k === 'id' && !id) id = v;
+      if (k === 'class') classes = v.split(/\s+/).filter(Boolean);
+    }
+    out.push({ tag, id, classes, attrs });
+  }
+  return out;
+}
+
+/**
+ * Fast, sandboxed Node `vm` startup smoke test for synthesized single-file HTML5 apps.
+ * Executes inline `<script>` blocks against a lightweight DOM/Canvas/ResizeObserver stub
+ * to catch syntax errors and synchronous first-render boot crashes (e.g., calling `resize()`/`draw()`
+ * before state initialization) BEFORE shipping the HTML to the user.
+ */
+export function smokeTestInteractiveHtmlApp(html: string): InteractiveHtmlSmokeTestResult {
+  const scriptBlocks: string[] = [];
+  const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+  for (const m of html.matchAll(scriptRe)) {
+    const attrStr = m[1] ?? '';
+    if (/\bsrc\s*=/i.test(attrStr)) continue;
+    const typeMatch = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrStr);
+    const mime = (typeMatch?.[1] ?? typeMatch?.[2] ?? typeMatch?.[3] ?? '').trim().toLowerCase();
+    if (mime && mime !== 'text/javascript' && mime !== 'application/javascript' && mime !== 'module') {
+      continue;
+    }
+    const body = (m[2] ?? '').trim();
+    if (body) scriptBlocks.push(body);
+  }
+
+  if (scriptBlocks.length === 0) {
+    return { ok: false, error: 'Missing inline <script> block in HTML app.' };
+  }
+
+  const combinedScript = scriptBlocks.join('\n;\n');
+  const allRecords: StubElementRecord[] = [];
+  const byId = new Map<string, StubElementRecord>();
+  const domReadyListeners: Array<() => void> = [];
+  const loadListeners: Array<() => void> = [];
+  const resizeCallbacks: Array<{ cb: (entries: unknown[], obs: unknown) => void; targets: unknown[]; obs: unknown }> = [];
+  const rafQueue: Array<(ts: number) => void> = [];
+
+  const queryRecords = (selector: string, pool: readonly StubElementRecord[]): StubElementRecord[] => {
+    const selectors = selector
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (selectors.length === 0) return [];
+    const matched: StubElementRecord[] = [];
+    for (const rec of pool) {
+      if (selectors.some((sel) => matchesSimpleSelector(rec, sel))) {
+        matched.push(rec);
+      }
+    }
+    return matched;
+  };
+
+  const makeStubElement = (
+    tag: string,
+    id = '',
+    classes: string[] = [],
+    attrs: Array<[string, string]> = [],
+    registerGlobal = true,
+  ): StubElementRecord => {
+    const classSet = new Set(classes);
+    const attrMap = new Map<string, string>(attrs);
+    if (id) attrMap.set('id', id);
+    const dataset: Record<string, string> = {};
+    for (const [k, v] of attrs) {
+      if (k.startsWith('data-')) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_m, c: string) => c.toUpperCase());
+        dataset[camel] = v;
+      }
+    }
+
+    const children: Record<string, unknown>[] = [];
+    const childRecords: StubElementRecord[] = [];
+    const styleStore: Record<string, string> = {};
+    const styleProxy = new Proxy(styleStore, {
+      get(obj, prop) {
+        if (prop === 'setProperty') {
+          return (k: string, v: string) => {
+            obj[k] = String(v ?? '');
+          };
+        }
+        if (prop === 'getPropertyValue') {
+          return (k: string) => obj[k] ?? '';
+        }
+        if (prop === 'removeProperty') {
+          return (k: string) => {
+            delete obj[k];
+          };
+        }
+        return obj[prop as string] ?? '';
+      },
+      set(obj, prop, value) {
+        obj[prop as string] = String(value ?? '');
+        return true;
+      },
+    });
+
+    let innerHtmlValue = '';
+    const canvasCtx = createCanvas2dStub();
+    const rec: StubElementRecord = {
+      tagName: tag.toUpperCase(),
+      id,
+      classes: classSet,
+      attrs: attrMap,
+      node: {},
+    };
+
+    const classList = {
+      add: (...names: string[]) => {
+        for (const n of names) {
+          if (n) classSet.add(n);
+        }
+      },
+      remove: (...names: string[]) => {
+        for (const n of names) classSet.delete(n);
+      },
+      toggle: (name: string, force?: boolean) => {
+        if (force === true) {
+          classSet.add(name);
+          return true;
+        }
+        if (force === false) {
+          classSet.delete(name);
+          return false;
+        }
+        if (classSet.has(name)) {
+          classSet.delete(name);
+          return false;
+        }
+        classSet.add(name);
+        return true;
+      },
+      contains: (name: string) => classSet.has(name),
+      replace: (oldName: string, newName: string) => {
+        classSet.delete(oldName);
+        classSet.add(newName);
+      },
+    };
+
+    const appendChildNode = (child: unknown) => {
+      if (child && typeof child === 'object') {
+        const obj = child as Record<string, unknown>;
+        obj.parentElement = node;
+        obj.parentNode = node;
+        children.push(obj);
+        const found = allRecords.find((r) => r.node === obj);
+        if (found) childRecords.push(found);
+      }
+      return child;
+    };
+
+    const node: Record<string, unknown> = {
+      tagName: rec.tagName,
+      nodeName: rec.tagName,
+      nodeType: 1,
+      get id() {
+        return rec.id;
+      },
+      set id(val: string) {
+        if (rec.id && byId.get(rec.id) === rec) byId.delete(rec.id);
+        rec.id = String(val ?? '');
+        if (rec.id) {
+          rec.attrs.set('id', rec.id);
+          byId.set(rec.id, rec);
+        }
+      },
+      get className() {
+        return [...classSet].join(' ');
+      },
+      set className(val: string) {
+        classSet.clear();
+        for (const token of String(val ?? '').split(/\s+/).filter(Boolean)) {
+          classSet.add(token);
+        }
+      },
+      classList,
+      style: styleProxy,
+      dataset,
+      children,
+      childNodes: children,
+      get firstChild() {
+        return children[0] ?? null;
+      },
+      get lastChild() {
+        return children[children.length - 1] ?? null;
+      },
+      parentElement: null,
+      parentNode: null,
+      nextSibling: null,
+      previousSibling: null,
+      textContent: '',
+      innerText: '',
+      get innerHTML() {
+        return innerHtmlValue;
+      },
+      set innerHTML(val: string) {
+        innerHtmlValue = String(val ?? '');
+        children.length = 0;
+        childRecords.length = 0;
+        if (innerHtmlValue.includes('<')) {
+          for (const parsed of parseMarkupTags(innerHtmlValue)) {
+            const sub = makeStubElement(parsed.tag, parsed.id, parsed.classes, parsed.attrs, true);
+            appendChildNode(sub.node);
+          }
+        }
+      },
+      value: '',
+      checked: false,
+      disabled: false,
+      width: 640,
+      height: 640,
+      clientWidth: 640,
+      clientHeight: 640,
+      offsetWidth: 640,
+      offsetHeight: 640,
+      scrollWidth: 640,
+      scrollHeight: 640,
+      scrollTop: 0,
+      scrollLeft: 0,
+      getBoundingClientRect: () => ({
+        x: 0,
+        y: 0,
+        left: 0,
+        top: 0,
+        right: 640,
+        bottom: 640,
+        width: 640,
+        height: 640,
+        toJSON() {
+          return this;
+        },
+      }),
+      getBBox: () => ({ x: 0, y: 0, width: 640, height: 640 }),
+      getTotalLength: () => 100,
+      getPointAtLength: () => ({ x: 0, y: 0 }),
+      getContext: () => canvasCtx,
+      setAttribute: (k: string, v: string) => {
+        const key = String(k).toLowerCase();
+        const val = String(v ?? '');
+        attrMap.set(key, val);
+        if (key === 'id') node.id = val;
+        if (key === 'class') node.className = val;
+        if (key.startsWith('data-')) {
+          const camel = key.slice(5).replace(/-([a-z])/g, (_m, c: string) => c.toUpperCase());
+          dataset[camel] = val;
+        }
+      },
+      getAttribute: (k: string) => attrMap.get(String(k).toLowerCase()) ?? null,
+      removeAttribute: (k: string) => {
+        attrMap.delete(String(k).toLowerCase());
+      },
+      hasAttribute: (k: string) => attrMap.has(String(k).toLowerCase()),
+      appendChild: appendChildNode,
+      insertBefore: (child: unknown) => appendChildNode(child),
+      removeChild: (child: unknown) => {
+        const idx = children.indexOf(child as Record<string, unknown>);
+        if (idx >= 0) children.splice(idx, 1);
+        return child;
+      },
+      remove: () => {},
+      append: (...items: unknown[]) => {
+        for (const it of items) appendChildNode(it);
+      },
+      prepend: (...items: unknown[]) => {
+        for (const it of items) appendChildNode(it);
+      },
+      replaceChildren: (...items: unknown[]) => {
+        children.length = 0;
+        childRecords.length = 0;
+        for (const it of items) appendChildNode(it);
+      },
+      cloneNode: () => makeStubElement(tag, '', [...classSet], [...attrMap.entries()], false).node,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => true,
+      focus: () => {},
+      blur: () => {},
+      click: () => {},
+      scrollIntoView: () => {},
+      setPointerCapture: () => {},
+      releasePointerCapture: () => {},
+      querySelector: (sel: string) => {
+        const pool = childRecords.length > 0 ? childRecords : allRecords;
+        return queryRecords(sel, pool)[0]?.node ?? null;
+      },
+      querySelectorAll: (sel: string) => {
+        const pool = childRecords.length > 0 ? childRecords : allRecords;
+        return queryRecords(sel, pool).map((r) => r.node);
+      },
+      closest: (sel: string) => (matchesSimpleSelector(rec, sel) ? node : null),
+      matches: (sel: string) => matchesSimpleSelector(rec, sel),
+      contains: () => false,
+    };
+
+    rec.node = node;
+    if (registerGlobal) {
+      allRecords.push(rec);
+      if (id) byId.set(id, rec);
+    }
+    return rec;
+  };
+
+  const docElRec = makeStubElement('html', '', [], [], false);
+  const headRec = makeStubElement('head', '', [], [], false);
+  const bodyRec = makeStubElement('body', '', [], [], false);
+
+  for (const parsed of parseMarkupTags(html)) {
+    if (parsed.tag === 'html' || parsed.tag === 'head' || parsed.tag === 'body') continue;
+    const sub = makeStubElement(parsed.tag, parsed.id, parsed.classes, parsed.attrs, true);
+    sub.node.parentElement = bodyRec.node;
+    sub.node.parentNode = bodyRec.node;
+    (bodyRec.node.children as Record<string, unknown>[]).push(sub.node);
+  }
+
+  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+  const docTitle = titleMatch ? titleMatch[1]!.trim() : '';
+
+  const storageFactory = () => {
+    const map = new Map<string, string>();
+    return {
+      getItem: (k: string) => map.get(String(k)) ?? null,
+      setItem: (k: string, v: string) => {
+        map.set(String(k), String(v));
+      },
+      removeItem: (k: string) => {
+        map.delete(String(k));
+      },
+      clear: () => map.clear(),
+      get length() {
+        return map.size;
+      },
+      key: (idx: number) => [...map.keys()][idx] ?? null,
+    };
+  };
+
+  class StubResizeObserver {
+    private readonly cb: (entries: unknown[], obs: unknown) => void;
+    private readonly targets: unknown[] = [];
+    constructor(cb: (entries: unknown[], obs: unknown) => void) {
+      this.cb = cb;
+      resizeCallbacks.push({ cb, targets: this.targets, obs: this });
+    }
+    observe(target: unknown) {
+      this.targets.push(target);
+    }
+    unobserve() {}
+    disconnect() {
+      this.targets.length = 0;
+    }
+  }
+
+  class StubObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+    takeRecords() {
+      return [];
+    }
+  }
+
+  class StubAudioContext {
+    currentTime = 0;
+    state = 'running';
+    destination = {};
+    resume() {
+      return Promise.resolve();
+    }
+    close() {
+      return Promise.resolve();
+    }
+    createOscillator() {
+      return {
+        type: 'sine',
+        frequency: { value: 440, setValueAtTime() {}, exponentialRampToValueAtTime() {}, linearRampToValueAtTime() {} },
+        connect() {
+          return this;
+        },
+        start() {},
+        stop() {},
+      };
+    }
+    createGain() {
+      return {
+        gain: { value: 1, setValueAtTime() {}, exponentialRampToValueAtTime() {}, linearRampToValueAtTime() {} },
+        connect() {
+          return this;
+        },
+      };
+    }
+    createBiquadFilter() {
+      return {
+        type: 'lowpass',
+        frequency: { value: 1000, setValueAtTime() {} },
+        connect() {
+          return this;
+        },
+      };
+    }
+    createBuffer(_ch = 1, len = 128, rate = 44100) {
+      return {
+        length: len,
+        sampleRate: rate,
+        getChannelData: () => new Float32Array(Math.min(4096, Math.max(1, len))),
+      };
+    }
+    createBufferSource() {
+      return {
+        buffer: null,
+        connect() {
+          return this;
+        },
+        start() {},
+        stop() {},
+      };
+    }
+  }
+
+  class StubEvent {
+    type: string;
+    detail?: unknown;
+    constructor(type: string, init?: { detail?: unknown }) {
+      this.type = type;
+      this.detail = init?.detail;
+    }
+    preventDefault() {}
+    stopPropagation() {}
+  }
+
+  class StubPath2D {
+    addPath() {}
+    closePath() {}
+    moveTo() {}
+    lineTo() {}
+    bezierCurveTo() {}
+    quadraticCurveTo() {}
+    arc() {}
+    arcTo() {}
+    ellipse() {}
+    rect() {}
+    roundRect() {}
+  }
+
+  const documentStub: Record<string, unknown> = {
+    title: docTitle,
+    readyState: 'complete',
+    documentElement: docElRec.node,
+    head: headRec.node,
+    body: bodyRec.node,
+    activeElement: bodyRec.node,
+    getElementById: (id: string) => byId.get(String(id))?.node ?? null,
+    querySelector: (sel: string) => queryRecords(sel, allRecords)[0]?.node ?? null,
+    querySelectorAll: (sel: string) => queryRecords(sel, allRecords).map((r) => r.node),
+    getElementsByClassName: (cls: string) =>
+      allRecords.filter((r) => r.classes.has(cls)).map((r) => r.node),
+    getElementsByTagName: (tag: string) => {
+      const lower = tag.toLowerCase();
+      return (lower === '*' ? allRecords : allRecords.filter((r) => r.tagName.toLowerCase() === lower)).map(
+        (r) => r.node,
+      );
+    },
+    createElement: (tag: string) => makeStubElement(String(tag || 'div'), '', [], [], true).node,
+    createElementNS: (_ns: string, tag: string) =>
+      makeStubElement(String(tag || 'svg'), '', [], [], true).node,
+    createTextNode: (text: string) => ({ nodeType: 3, textContent: String(text ?? '') }),
+    createDocumentFragment: () => makeStubElement('fragment', '', [], [], false).node,
+    addEventListener: (type: string, fn: unknown) => {
+      if (type === 'DOMContentLoaded' && typeof fn === 'function') {
+        domReadyListeners.push(fn as () => void);
+      }
+    },
+    removeEventListener: () => {},
+    dispatchEvent: () => true,
+  };
+
+  let timerSeq = 1;
+  const sandbox: Record<string, unknown> = {
+    document: documentStub,
+    navigator: {
+      userAgent: 'Hi0SmokeTest',
+      language: 'zh-CN',
+      clipboard: { writeText: () => Promise.resolve() },
+    },
+    location: {
+      href: 'about:blank',
+      origin: 'null',
+      protocol: 'http:',
+      pathname: '/',
+      search: '',
+      hash: '',
+    },
+    innerWidth: 1024,
+    innerHeight: 768,
+    devicePixelRatio: 2,
+    parent: { postMessage: () => {} },
+    addEventListener: (type: string, fn: unknown) => {
+      if (type === 'DOMContentLoaded' && typeof fn === 'function') {
+        domReadyListeners.push(fn as () => void);
+      } else if (type === 'load' && typeof fn === 'function') {
+        loadListeners.push(fn as () => void);
+      }
+    },
+    removeEventListener: () => {},
+    dispatchEvent: () => true,
+    matchMedia: () => ({
+      matches: false,
+      media: '',
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+    }),
+    getComputedStyle: () =>
+      new Proxy(
+        {},
+        {
+          get: (_t, prop) => (prop === 'getPropertyValue' ? () => '' : ''),
+        },
+      ),
+    requestAnimationFrame: (cb: unknown) => {
+      if (typeof cb === 'function' && rafQueue.length < 8) {
+        rafQueue.push(cb as (ts: number) => void);
+      }
+      return timerSeq++;
+    },
+    cancelAnimationFrame: () => {},
+    setTimeout: () => timerSeq++,
+    clearTimeout: () => {},
+    setInterval: () => timerSeq++,
+    clearInterval: () => {},
+    performance: { now: () => 16 },
+    localStorage: storageFactory(),
+    sessionStorage: storageFactory(),
+    ResizeObserver: StubResizeObserver,
+    MutationObserver: StubObserver,
+    IntersectionObserver: StubObserver,
+    AudioContext: StubAudioContext,
+    webkitAudioContext: StubAudioContext,
+    Event: StubEvent,
+    CustomEvent: StubEvent,
+    MouseEvent: StubEvent,
+    PointerEvent: StubEvent,
+    KeyboardEvent: StubEvent,
+    Path2D: StubPath2D,
+    DOMRect: class {
+      x = 0;
+      y = 0;
+      width = 640;
+      height = 640;
+      left = 0;
+      top = 0;
+      right = 640;
+      bottom = 640;
+    },
+    Image: class {
+      width = 0;
+      height = 0;
+      src = '';
+    },
+    HTMLElement: class {},
+    HTMLCanvasElement: class {},
+    SVGElement: class {},
+    Element: class {},
+    Node: class {},
+    console: {
+      log: () => {},
+      warn: () => {},
+      error: () => {},
+      info: () => {},
+      debug: () => {},
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+  sandbox.top = sandbox;
+
+  const ctx = createContext(sandbox, {
+    codeGeneration: { strings: false, wasm: false },
+  });
+
+  const formatVmError = (err: unknown): string => {
+    const errObj = err && typeof err === 'object' ? (err as { name?: unknown; message?: unknown; stack?: unknown }) : null;
+    const rawMsg =
+      errObj && (typeof errObj.name === 'string' || typeof errObj.message === 'string')
+        ? `${typeof errObj.name === 'string' ? errObj.name : 'Error'}: ${typeof errObj.message === 'string' ? errObj.message : String(err)}`
+        : String(err ?? 'Unknown script error');
+    const stack = errObj && typeof errObj.stack === 'string' ? errObj.stack : '';
+    const lineMatch = /synthesized-app\.js:(\d+)(?::(\d+))?/.exec(stack);
+    if (!lineMatch) return rawMsg;
+    const lineNum = Number(lineMatch[1]);
+    const scriptLines = combinedScript.split(/\r?\n/);
+    const excerpt = scriptLines[lineNum - 1]?.trim().slice(0, 140);
+    return excerpt
+      ? `${rawMsg} (script line ${lineNum}: \`${excerpt}\`)`
+      : `${rawMsg} (script line ${lineNum})`;
+  };
+
+  try {
+    runInContext(combinedScript, ctx, {
+      timeout: 250,
+      filename: 'synthesized-app.js',
+    });
+
+    for (const fn of domReadyListeners.splice(0, 8)) {
+      fn();
+    }
+    for (const fn of loadListeners.splice(0, 8)) {
+      fn();
+    }
+    for (const entry of resizeCallbacks) {
+      if (entry.targets.length === 0) continue;
+      entry.cb(
+        entry.targets.map((target) => ({
+          target,
+          contentRect: { x: 0, y: 0, width: 640, height: 640, top: 0, left: 0, right: 640, bottom: 640 },
+        })),
+        entry.obs,
+      );
+    }
+    const initialRafs = rafQueue.splice(0, 4);
+    for (const cb of initialRafs) {
+      cb(16.67);
+    }
+
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatVmError(err),
+    };
+  }
+}
+
+export function buildInteractiveHtmlAppRepairPrompt(
+  brokenHtml: string,
+  runtimeError: string,
+): string {
+  return [
+    'The HTML5 app you generated failed its startup smoke test with this exact error:',
+    `<startup_error>${clipClean(runtimeError, 400)}</startup_error>`,
+    'Fix the bug cleanly (for example, make sure all state variables and data structures are initialized BEFORE calling resize()/render()/draw() or attaching ResizeObserver, and ensure every referenced DOM id exists).',
+    'Output ONLY the complete fixed `<!DOCTYPE html>…</html>` document with zero markdown prose.',
+    '<broken_html>',
+    brokenHtml.slice(0, 60_000),
+    '</broken_html>',
+  ].join('\n');
 }
 
 /**

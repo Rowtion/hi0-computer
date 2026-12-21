@@ -1372,13 +1372,14 @@ export function DesktopEdgeSidebar({
                     }}
                   >
                     <span>{t('managed.sidebar.tabOutputs')}</span>
-                    {unseenOutputsCount > 0 ? (
-                      <span className="hi0-dsidebar__tab-pill tabular-nums">
-                        {unseenOutputsCount}
-                      </span>
-                    ) : sortedFileOutputs.length > 0 ? (
+                    {sortedFileOutputs.length > 0 ? (
                       <span className="hi0-dsidebar__group-count tabular-nums">
                         {sortedFileOutputs.length}
+                      </span>
+                    ) : null}
+                    {unseenOutputsCount > 0 ? (
+                      <span className="hi0-dsidebar__tab-pill tabular-nums">
+                        +{unseenOutputsCount}
                       </span>
                     ) : null}
                   </button>

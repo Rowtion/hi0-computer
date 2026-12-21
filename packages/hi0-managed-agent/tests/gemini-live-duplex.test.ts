@@ -35,6 +35,7 @@ import {
   resolveHi0VoiceSelection,
   sanitizeInteractiveHtmlApp,
   sanitizeLiveTranscriptText,
+  smokeTestInteractiveHtmlApp,
   splitProgressiveOutputDeltas,
   DEFAULT_HI0_LIVE_VOICE,
   HI0_LIVE_VOICE_CATALOG,
@@ -2153,5 +2154,88 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     );
     assert.match(JSON.stringify(sentInputs[0]), /Interactive app is now rendered on screen/);
     await transport.detach();
+  });
+
+  it('smokeTestInteractiveHtmlApp catches startup boot crashes and ManagedDuplexSidecar auto-repairs in one shot', async () => {
+    const brokenHtml = [
+      '<!DOCTYPE html><html><head><title>Board</title></head><body>',
+      '<canvas id="board"></canvas>',
+      '<script>',
+      'const grid = [];',
+      'function draw() { const ctx = document.getElementById("board").getContext("2d"); if (grid[0][0]) ctx.fillRect(0,0,1,1); }',
+      'function init() { grid.push([0]); draw(); }',
+      'draw();',
+      'init();',
+      '</script></body></html>',
+    ].join('\n');
+
+    const fixedHtml = [
+      '<!DOCTYPE html><html><head><title>Board</title></head><body>',
+      '<canvas id="board"></canvas>',
+      '<script>',
+      'const grid = [];',
+      'function draw() { const ctx = document.getElementById("board").getContext("2d"); if (grid[0][0]) ctx.fillRect(0,0,1,1); }',
+      'function init() { grid.push([0]); draw(); }',
+      'init();',
+      '</script></body></html>',
+    ].join('\n');
+
+    const failedCheck = smokeTestInteractiveHtmlApp(brokenHtml);
+    assert.equal(failedCheck.ok, false);
+    assert.match(failedCheck.error ?? '', /TypeError:.*reading '0'/);
+    assert.match(failedCheck.error ?? '', /script line \d+/);
+
+    const passedCheck = smokeTestInteractiveHtmlApp(fixedHtml);
+    assert.equal(passedCheck.ok, true);
+
+    // Verify ManagedDuplexSidecar automatically triggers a 1-shot repair pass when initial HTML fails smoke test
+    const promptsSeen: string[] = [];
+    let callCount = 0;
+    const fakeAgent = {
+      newSessionId: async () => `ephem_${++callCount}`,
+      close: async () => {},
+      session: () => ({
+        prompt: (payload: string) => {
+          promptsSeen.push(String(payload));
+          const reply = promptsSeen.length === 1 ? brokenHtml : fixedHtml;
+          const iter = (async function* () {
+            yield { type: 'text_delta', delta: reply };
+          })();
+          return Object.assign(iter, {
+            result: Promise.resolve({ stopReason: 'end_turn' as const }),
+          });
+        },
+      }),
+    };
+
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'gemini',
+        model: 'gemini-4-neon',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        apiKey: 'AIzaSyFakeRepairKey_01',
+        protocol: 'google-interactions',
+        effortMode: 'auto_fast',
+      }),
+      buildSnapshot: () => ({
+        sessionId: 'msess_repair',
+        isRunning: false,
+        recentMessages: [],
+      }),
+      createAgent: () => fakeAgent as unknown as ReturnType<typeof import('libfx/node').createFxAgent>,
+    });
+
+    const synth = await sidecar.synthesizeIntelligentUi({
+      sessionId: 'msess_repair',
+      goal: 'Interactive playable board',
+      kind: 'app',
+      theme: 'dark',
+    });
+
+    assert.equal(promptsSeen.length, 2, 'Should trigger 1 repair turn after boot crash');
+    assert.match(promptsSeen[1] ?? '', /<startup_error>/);
+    assert.match(promptsSeen[1] ?? '', /TypeError/);
+    assert.equal(smokeTestInteractiveHtmlApp(sanitizeInteractiveHtmlApp(synth.rawText, 'dark')).ok, true);
+    await sidecar.close();
   });
 });

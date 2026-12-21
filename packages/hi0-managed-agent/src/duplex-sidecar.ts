@@ -37,9 +37,12 @@ import type {
 import {
   buildIntelligentUiSynthesisPrompt,
   buildInteractiveHtmlAppPrompt,
+  buildInteractiveHtmlAppRepairPrompt,
   composeIntelligentUiSynthesisInstructions,
   composeInteractiveHtmlAppInstructions,
   inferIntelligentUiSynthesisMode,
+  sanitizeInteractiveHtmlApp,
+  smokeTestInteractiveHtmlApp,
   type IntelligentUiSynthesisMode,
   type IntelligentUiSynthesisRequest,
 } from './ui-synthesizer.js';
@@ -991,6 +994,57 @@ export class ManagedDuplexSidecar {
 
       if (lastError !== null) {
         throw new Error(lastError);
+      }
+
+      // Startup boot smoke test + 1-shot targeted self-repair for synthesized HTML5 apps:
+      // catches syntax errors and synchronous first-render crashes (e.g. calling resize()/draw()
+      // before state initialization) before delivering the HTML to the user.
+      if (synthesisMode === 'app' && !abortController.signal.aborted) {
+        const candidateHtml = sanitizeInteractiveHtmlApp(rawText, input.theme ?? 'dark');
+        const smoke = candidateHtml
+          ? smokeTestInteractiveHtmlApp(candidateHtml)
+          : { ok: false, error: 'Empty HTML output.' };
+        if (!smoke.ok && smoke.error) {
+          try {
+            const repairSessionId = await sidecarAgent.newSessionId();
+            const repairModelOpts: FxModelOptions = useLowEffort
+              ? { id: baseModelId, effort: 'low' }
+              : { id: baseModelId };
+            const repairSession = sidecarAgent.session(repairSessionId, {
+              model: repairModelOpts,
+              instructions: synthesisInstructions,
+              context: {
+                hi0SessionId: input.sessionId,
+                uiSynthesisId: `${outputId}_repair`,
+              },
+            });
+            let repairedRawText = '';
+            const repairTurn = repairSession.prompt(
+              buildInteractiveHtmlAppRepairPrompt(candidateHtml || rawText, smoke.error),
+              {
+                messageId: `uirepair_${randomUUID().replace(/-/g, '')}`,
+                signal: abortController.signal,
+              },
+            );
+            for await (const ev of repairTurn) {
+              if (ev.type === 'text_delta' && typeof ev.delta === 'string' && ev.delta.length > 0) {
+                repairedRawText += ev.delta;
+              }
+            }
+            const repairResult = await repairTurn.result;
+            if (repairResult.stopReason !== 'error' && repairedRawText.trim()) {
+              const repairedSanitized = sanitizeInteractiveHtmlApp(
+                repairedRawText,
+                input.theme ?? 'dark',
+              );
+              if (repairedSanitized && smokeTestInteractiveHtmlApp(repairedSanitized).ok) {
+                rawText = repairedRawText;
+              }
+            }
+          } catch {
+            // Keep original rawText if repair attempt fails or aborts
+          }
+        }
       }
 
       return {

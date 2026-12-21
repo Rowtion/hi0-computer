@@ -1582,7 +1582,10 @@
 }
 
 .hi0-dwidget[data-kind='intelligent-ui'] {
-  width: 300px;
+  width: min(360px, calc(100vw - 44px));
+  max-height: calc(100vh - 112px);
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .hi0-dwidget__actions {
@@ -2484,11 +2487,15 @@
 /* ── OpenAI-Style Intelligent UI Streaming Component Engine (.hi0-iui) ──── */
 
 .hi0-iui {
+  container-type: inline-size;
+  container-name: hi0-iui;
   font-family: var(--font-ui);
   color: var(--hi0-ink);
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .hi0-iui--inline {
@@ -2643,6 +2650,8 @@
   font-size: 12px;
   line-height: 1.45;
   color: var(--hi0-ink-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .hi0-iui__header-actions {
@@ -2706,16 +2715,27 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .hi0-iui__stack {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .hi0-iui__row {
   display: flex;
   align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.hi0-iui__row > * {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .hi0-iui__row[data-wrap='true'] {
@@ -2741,6 +2761,13 @@
 .hi0-iui__grid {
   display: grid;
   grid-template-columns: repeat(var(--hi0-iui-cols, 2), minmax(0, 1fr));
+  min-width: 0;
+  max-width: 100%;
+}
+
+.hi0-iui__grid > * {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .hi0-iui__subcard {
@@ -2751,13 +2778,17 @@
   display: flex;
   flex-direction: column;
   gap: 9px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .hi0-iui__subcard-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
 }
 
 .hi0-iui__subcard-titles {
@@ -2765,29 +2796,44 @@
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  flex: 1 1 140px;
 }
 
 .hi0-iui__subcard-title {
   font-size: 12.5px;
   font-weight: 580;
   color: var(--hi0-ink-strong);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .hi0-iui__subcard-sub {
   font-size: 11.5px;
   color: var(--hi0-ink-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .hi0-iui__tabs {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.hi0-iui__tabs > .arc-ui,
+.hi0-iui__control > .arc-ui {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .hi0-iui__tab-panel {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .hi0-iui__divider {
@@ -3160,6 +3206,8 @@
   font-size: 13px;
   line-height: 1.52;
   color: var(--hi0-ink);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .hi0-iui__text--caption,
@@ -3198,6 +3246,50 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.hi0-iui button.arc-ui {
+  max-width: 100%;
+  height: auto;
+  min-height: var(--control-height-sm, 28px);
+  white-space: normal;
+  text-align: center;
+  line-height: 1.3;
+  padding-block: 5px;
+}
+
+/* Container-query responsive reflow so pinned desktop widgets & compact inline cards
+   stay crisp without horizontal overflow or crushed multi-column grids. */
+@container hi0-iui (max-width: 520px) {
+  .hi0-iui__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .hi0-iui__grid:has(> .hi0-iui__metric) {
+    grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
+  }
+
+  .hi0-iui__metric {
+    padding: 8px 10px;
+  }
+
+  .hi0-iui__metric-label {
+    white-space: normal;
+    line-height: 1.3;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+
+  .hi0-iui__metric-value {
+    font-size: 16.5px;
+  }
+
+  .hi0-iui__subcard {
+    padding: 10px 11px;
+  }
 }
 
 .hi0-iui__control-label {

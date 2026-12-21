@@ -1319,109 +1319,118 @@ export function AgentModelsSettingsSection({
                   data-editing={isCardEditing ? 'true' : 'false'}
                 >
                   <div className="hi0-agcard__bar">
-                    <div className="hi0-agcard__info">
-                      <span
-                        className="hi0-agcard__mono"
-                        data-active={card.isActive ? 'true' : 'false'}
-                        aria-hidden="true"
-                      >
-                        <ProviderBrandIcon
-                          providerId={card.id}
-                          protocol={card.protocol}
-                          size={17}
-                        />
-                      </span>
+                    <div className="hi0-agcard__top">
+                      <div className="hi0-agcard__info">
+                        <span
+                          className="hi0-agcard__mono"
+                          data-active={card.isActive ? 'true' : 'false'}
+                          aria-hidden="true"
+                        >
+                          <ProviderBrandIcon
+                            providerId={card.id}
+                            protocol={card.protocol}
+                            size={17}
+                          />
+                        </span>
 
-                      <div className="hi0-agcard__meta">
-                        <div className="hi0-agcard__title-row">
-                          <span className="hi0-agcard__name">{displayName}</span>
-                          {card.model ? (
-                            <Badge size="sm" tone="neutral" className="hi0-agcard__model-pill">
-                              {card.model}
-                            </Badge>
-                          ) : null}
+                        <div className="hi0-agcard__meta">
+                          <div className="hi0-agcard__title-row">
+                            <span className="hi0-agcard__name">{displayName}</span>
+                            {card.model ? (
+                              <Badge size="sm" tone="neutral" className="hi0-agcard__model-pill">
+                                {card.model}
+                              </Badge>
+                            ) : null}
+                            {card.isCustomRelay ? (
+                              <Badge size="sm" tone="info">
+                                {card.protocol === 'anthropic-messages'
+                                  ? 'anthropic-messages'
+                                  : 'openai'}
+                              </Badge>
+                            ) : null}
+                            {typeof card.lastLatencyMs === 'number' ? (
+                              <Badge
+                                size="sm"
+                                tone={classifyLatencyTone(card.lastLatencyMs)}
+                                className="hi0-agset__tabular"
+                              >
+                                {t('settings.agent.latencyPill', { ms: card.lastLatencyMs })}
+                              </Badge>
+                            ) : null}
+                          </div>
                         </div>
+                      </div>
 
-                        <div className="hi0-agcard__sub-row">
-                          <span className="hi0-agcard__host">
-                            {card.authKind === 'oauth'
-                              ? card.oauthAccountLabel || t('settings.agent.oauthConnected')
-                              : card.endpointHost}
-                          </span>
-
-                          {card.isCustomRelay ? (
-                            <Badge size="sm" tone="info">
-                              {card.protocol === 'anthropic-messages'
-                                ? 'anthropic-messages'
-                                : 'openai'}
-                            </Badge>
-                          ) : null}
-
-                          {typeof card.lastLatencyMs === 'number' ? (
-                            <Badge
-                              size="sm"
-                              tone={classifyLatencyTone(card.lastLatencyMs)}
-                              className="hi0-agset__tabular"
-                            >
-                              {t('settings.agent.latencyPill', { ms: card.lastLatencyMs })}
-                            </Badge>
-                          ) : null}
-                        </div>
+                      <div className="hi0-agcard__status">
+                        {card.isActive ? (
+                          <Badge
+                            size="sm"
+                            tone="success"
+                            icon={<Check size={11.5} strokeWidth={2.4} />}
+                          >
+                            {t('settings.agent.activeBadge')}
+                          </Badge>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            data-action="use-provider"
+                            loading={switchingId === card.id}
+                            onClick={() => void handleQuickUseCard(card)}
+                          >
+                            <span>{t('settings.agent.useAction')}</span>
+                          </Button>
+                        )}
                       </div>
                     </div>
 
-                    <div className="hi0-agcard__actions">
-                      {card.isActive ? (
-                        <Badge
-                          size="sm"
-                          tone="success"
-                          icon={<Check size={11.5} strokeWidth={2.4} />}
-                        >
-                          {t('settings.agent.activeBadge')}
-                        </Badge>
-                      ) : (
+                    <div className="hi0-agcard__bottom">
+                      <span
+                        className="hi0-agcard__host"
+                        title={
+                          card.authKind === 'oauth'
+                            ? card.oauthAccountLabel || t('settings.agent.oauthConnected')
+                            : card.endpointHost
+                        }
+                      >
+                        {card.authKind === 'oauth'
+                          ? card.oauthAccountLabel || t('settings.agent.oauthConnected')
+                          : card.endpointHost}
+                      </span>
+
+                      <div className="hi0-agcard__actions">
                         <Button
                           size="sm"
-                          variant="primary"
-                          data-action="use-provider"
-                          loading={switchingId === card.id}
-                          onClick={() => void handleQuickUseCard(card)}
+                          variant="secondary"
+                          data-action="test-provider"
+                          loading={testingId === card.id}
+                          onClick={() => void handleTestCard(card)}
                         >
-                          <span>{t('settings.agent.useAction')}</span>
+                          <span>{t('settings.agent.cardTestAction')}</span>
                         </Button>
-                      )}
 
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        data-action="test-provider"
-                        loading={testingId === card.id}
-                        onClick={() => void handleTestCard(card)}
-                      >
-                        <span>{t('settings.agent.cardTestAction')}</span>
-                      </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          data-action="configure-provider"
+                          aria-expanded={isCardEditing}
+                          onClick={() => toggleCardDrawer(card)}
+                        >
+                          <SlidersHorizontal size={12.5} aria-hidden="true" />
+                          <span>{t('settings.agent.configureAction')}</span>
+                        </Button>
 
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        data-action="configure-provider"
-                        aria-expanded={isCardEditing}
-                        onClick={() => toggleCardDrawer(card)}
-                      >
-                        <SlidersHorizontal size={12.5} aria-hidden="true" />
-                        <span>{t('settings.agent.configureAction')}</span>
-                      </Button>
-
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        data-action="remove-provider"
-                        loading={removingId === card.id}
-                        onClick={() => void handleRemoveCard(card)}
-                      >
-                        <Trash2 size={12.5} aria-hidden="true" />
-                        <span>{t('settings.agent.removeAction')}</span>
-                      </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          data-action="remove-provider"
+                          loading={removingId === card.id}
+                          onClick={() => void handleRemoveCard(card)}
+                        >
+                          <Trash2 size={12.5} aria-hidden="true" />
+                          <span>{t('settings.agent.removeAction')}</span>
+                        </Button>
+                      </div>
                     </div>
                   </div>
 

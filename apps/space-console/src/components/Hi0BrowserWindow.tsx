@@ -518,9 +518,12 @@ function NiriColumnPreview({
           <span className="hi0-browser-niri-placeholder__host">
             {maskedSerpQuery || hostLabel}
           </span>
-          <span className="hi0-browser-niri-placeholder__title">
-            {maskedSerpQuery || tab.loading ? t('browser.layout.loadingPreview') : tabLabel}
-          </span>
+          {(maskedSerpQuery || tab.loading ? t('browser.layout.loadingPreview') : tabLabel) !==
+          (maskedSerpQuery || hostLabel) ? (
+            <span className="hi0-browser-niri-placeholder__title">
+              {maskedSerpQuery || tab.loading ? t('browser.layout.loadingPreview') : tabLabel}
+            </span>
+          ) : null}
         </div>
       ) : null}
     </div>
