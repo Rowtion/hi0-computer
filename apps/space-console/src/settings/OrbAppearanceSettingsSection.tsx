@@ -213,18 +213,34 @@ export function OrbAppearanceSettingsSection({
                     aria-checked={selected}
                     className="hi0-macset__theme-card"
                     data-selected={selected}
-                    style={{ padding: '7px 10px' }}
+                    style={{ padding: '6px 8px' }}
                     onClick={() => handleSelectVoice(voiceId)}
                   >
                     <span
                       className="hi0-macset__theme-label"
-                      style={{ width: '100%', justifyContent: 'space-between' }}
+                      style={{
+                        width: '100%',
+                        justifyContent: 'space-between',
+                        gap: 4,
+                        fontSize: 12,
+                      }}
                     >
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      <span
+                        style={{
+                          minWidth: 0,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
                         {t(VOICE_LABEL_KEYS[voiceId])}
                       </span>
                       {selected ? (
-                        <span className="hi0-macset__theme-check" aria-hidden="true">
+                        <span
+                          className="hi0-macset__theme-check"
+                          style={{ flexShrink: 0 }}
+                          aria-hidden="true"
+                        >
                           <Check size={10} strokeWidth={2.6} />
                         </span>
                       ) : null}

@@ -2327,6 +2327,50 @@ export function WlandStage({
     };
     el.addEventListener('paste', onExplicitPaste, true);
 
+    // Guard wland's hidden contentEditable IME sink against duplicate `keydown` + `beforeinput(insertText)`
+    // character insertion (e.g. CDP/WebView synthetic char dispatch or non-composing text events firing
+    // right after a printable `keydown` that wland already forwarded via wl_keyboard.key).
+    // Preserves IME composition (`isComposing` / `keyCode === 229`), multi-char dictation, and paste.
+    let lastSinkKey: { key: string; at: number } | null = null;
+    const isWlandSinkTarget = (target: EventTarget | null): boolean =>
+      target instanceof HTMLElement && target.isContentEditable && el.contains(target);
+    const onSinkKeyDownCapture = (ev: KeyboardEvent) => {
+      if (
+        !isWlandSinkTarget(ev.target) ||
+        ev.isComposing ||
+        ev.keyCode === 229 ||
+        ev.ctrlKey ||
+        ev.metaKey ||
+        ev.altKey
+      ) {
+        return;
+      }
+      if (typeof ev.key === 'string' && ev.key.length === 1) {
+        lastSinkKey = { key: ev.key, at: performance.now() };
+      } else {
+        lastSinkKey = null;
+      }
+    };
+    const onSinkBeforeInputCapture = (ev: InputEvent) => {
+      if (
+        !isWlandSinkTarget(ev.target) ||
+        ev.isComposing ||
+        ev.inputType !== 'insertText' ||
+        typeof ev.data !== 'string' ||
+        ev.data.length !== 1 ||
+        !lastSinkKey
+      ) {
+        return;
+      }
+      if (ev.data === lastSinkKey.key && performance.now() - lastSinkKey.at <= 45) {
+        lastSinkKey = null;
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+      }
+    };
+    el.addEventListener('keydown', onSinkKeyDownCapture, true);
+    el.addEventListener('beforeinput', onSinkBeforeInputCapture, true);
+
     const onWakeOrVisible = () => {
       if (cancelled || document.visibilityState === 'hidden') return;
       if (retryTimer !== undefined) {
@@ -2342,6 +2386,8 @@ export function WlandStage({
     return () => {
       cancelled = true;
       el.removeEventListener('paste', onExplicitPaste, true);
+      el.removeEventListener('keydown', onSinkKeyDownCapture, true);
+      el.removeEventListener('beforeinput', onSinkBeforeInputCapture, true);
       window.removeEventListener('online', onWakeOrVisible);
       document.removeEventListener('visibilitychange', onWakeOrVisible);
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);

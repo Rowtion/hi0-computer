@@ -22,8 +22,10 @@
 .select {
   width: 100%;
   box-sizing: border-box;
-  appearance: none;
   -webkit-appearance: none;
+  -moz-appearance: none;
+  appearance: none;
+  background-image: none;
   padding: 0 30px 0 11px;
   border: 1px solid var(--hi0-border, var(--border));
   border-radius: var(--radius-control, 8px);

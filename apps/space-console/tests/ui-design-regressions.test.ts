@@ -608,6 +608,30 @@ test('Quick Look Studio iframe CSP allows loopback/hi0.localhost origins and MCP
     /frame-src\s+'self'\s+http:\/\/127\.0\.0\.1:\*\s+http:\/\/localhost:\*\s+http:\/\/hi0\.localhost:\*\s+http:\/\/\*\.hi0\.localhost:\*;/,
     'index.html CSP must allow local loopback and hi0.localhost Studio iframes',
   );
+  assert.match(
+    indexHtml,
+    /img-src[^;]*https:\/\/picsum\.photos\s+https:\/\/fastly\.picsum\.photos/,
+    'index.html CSP img-src must allow curated wallpapers from picsum.photos / fastly.picsum.photos',
+  );
+  assert.match(
+    indexHtml,
+    /connect-src[^;]*https:\/\/picsum\.photos\s+https:\/\/fastly\.picsum\.photos/,
+    'index.html CSP connect-src must allow curated wallpaper fetches from picsum.photos / fastly.picsum.photos',
+  );
+
+  const browserCss = readFileSync(resolve(consoleRoot, 'src/components/hi0-browser.css'), 'utf8');
+  assert.match(
+    browserCss,
+    /\.hi0-browser-newtab__input:focus-visible\s*\{[^}]*outline:\s*none/,
+    'New Tab search input must suppress rectangular :focus-visible outline inside rounded pill',
+  );
+
+  const wlandStageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
+  assert.match(
+    wlandStageSrc,
+    /onSinkBeforeInputCapture/,
+    'WlandStage must deduplicate synthetic keydown + beforeinput insertText on wland IME sink',
+  );
 
   const qlSrc = readFileSync(
     resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'),

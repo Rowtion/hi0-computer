@@ -1110,6 +1110,10 @@
   outline: none;
 }
 
+.hi0-browser-newtab__input:focus-visible {
+  outline: none;
+}
+
 .hi0-browser-newtab__input::placeholder {
   color: var(--hi0-ink-tertiary);
 }

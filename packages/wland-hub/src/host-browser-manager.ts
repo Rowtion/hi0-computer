@@ -2699,9 +2699,19 @@ export class HostBrowserManager {
       };
       const idx = typeof hist.currentIndex === 'number' ? hist.currentIndex : 0;
       const entries = Array.isArray(hist.entries) ? hist.entries : [];
-      tab.canGoBack = idx > 0;
-      tab.canGoForward = idx >= 0 && idx < entries.length - 1;
       const current = entries[idx];
+      const currentUrl = (current?.url ?? tab.url ?? '').trim().toLowerCase();
+      const isCurrentBlankOrNewTab =
+        !currentUrl || currentUrl === 'about:blank' || currentUrl.includes('/new-tab');
+      tab.canGoBack =
+        idx > 0 &&
+        entries.slice(0, idx).some((entry) => {
+          const u = (entry?.url ?? '').trim().toLowerCase();
+          if (!u || u === 'about:blank') return false;
+          if (isCurrentBlankOrNewTab && u.includes('/new-tab')) return false;
+          return true;
+        });
+      tab.canGoForward = idx >= 0 && idx < entries.length - 1;
       if (current?.url && !tab.url) tab.url = current.url;
       if (current?.title && !tab.title) tab.title = current.title;
     } catch {
