@@ -329,7 +329,14 @@ export function createManagedLiveWebSocketController(
     return null;
   };
 
-  const buildStageExtras = async (): Promise<GeminiLiveStageExtras> => {
+  const buildStageExtras = async (
+    canvasApp?: {
+      outputId: string;
+      title: string;
+      kind: 'html' | 'hi0-ui';
+      lastEvent?: string;
+    } | null,
+  ): Promise<GeminiLiveStageExtras> => {
     const observeBlocked = isExplicitPrivacyTakeoverActive(deps.arbiter);
     const shadow = observeBlocked ? undefined : deps.getShadow?.();
     const rawWindows = shadow ? shadow.windows() : [];
@@ -349,7 +356,7 @@ export function createManagedLiveWebSocketController(
       .map((w, idx) => ({
         ...(w.appId ? { appId: w.appId } : {}),
         ...(w.title ? { title: redactSecretText(w.title).slice(0, 140) } : {}),
-        active: !hostBrowserForeground && idx === 0 && !w.minimized,
+        active: !hostBrowserForeground && !canvasApp && idx === 0 && !w.minimized,
       }));
 
     if (!observeBlocked && deps.hostBrowser?.isRunning()) {
@@ -366,7 +373,7 @@ export function createManagedLiveWebSocketController(
         const entry = {
           appId: 'chromium',
           ...(cleanTitle ? { title: cleanTitle } : {}),
-          active: hostBrowserForeground && i === 0,
+          active: !canvasApp && hostBrowserForeground && i === 0,
         };
         if (hostBrowserForeground && i === 0) {
           openWindows.unshift(entry);
@@ -374,6 +381,17 @@ export function createManagedLiveWebSocketController(
           openWindows.push(entry);
         }
       }
+    }
+
+    if (canvasApp) {
+      const appSummary = canvasApp.lastEvent
+        ? `${canvasApp.title} — ${canvasApp.lastEvent}`
+        : canvasApp.title;
+      openWindows.unshift({
+        appId: 'hi0-interactive-app',
+        title: redactSecretText(appSummary).slice(0, 180),
+        active: true,
+      });
     }
 
     const rawOutputs = deps.listRecentOutputs?.() ?? [];
@@ -471,6 +489,15 @@ export function createManagedLiveWebSocketController(
     let outputStreamTimer: ReturnType<typeof setInterval> | null = null;
     let activeUiSynthesisAbort: AbortController | null = null;
     let streamedOutputState: { id: string; emittedText: string } | null = null;
+    let activeCanvasApp: {
+      outputId: string;
+      title: string;
+      kind: 'html' | 'hi0-ui';
+      lastEvent?: string;
+      recentEvents: string[];
+      updatedAt: number;
+    } | null = null;
+    let lastAppVoiceNoticeAt = 0;
     let latestUserSpeechTranscript = '';
     let lastPersistedUserTranscript = '';
     let lastPersistedAssistantTranscript = '';
@@ -1061,7 +1088,7 @@ export function createManagedLiveWebSocketController(
             const stageSources =
               synthMode === 'app' ? [] : await collectHydratedStageSources().catch(() => []);
             const stageExtras =
-              synthMode === 'app' ? null : await buildStageExtras().catch(() => null);
+              synthMode === 'app' ? null : await buildStageExtras(activeCanvasApp).catch(() => null);
             if (cleanedUp || synthAbort.signal.aborted) return;
 
             const synthReq: IntelligentUiSynthesisRequest = {
@@ -1145,6 +1172,13 @@ export function createManagedLiveWebSocketController(
                 }
 
                 streamedOutputState = { id: outputId, emittedText: safeHtml };
+                activeCanvasApp = {
+                  outputId,
+                  title: displayLabel,
+                  kind: 'html',
+                  recentEvents: [],
+                  updatedAt: Date.now(),
+                };
                 if (activeUiSynthesisAbort === synthAbort) {
                   activeUiSynthesisAbort = null;
                 }
@@ -1168,8 +1202,8 @@ export function createManagedLiveWebSocketController(
 
                 transport.notifySystemEvent(
                   preferZhNotice
-                    ? `[系统事件] 交互应用「${displayLabel}」已在画布上渲染完成并可直接操作。请用一句简短自然的中文告诉用户已经准备好了。`
-                    : `[System event] Interactive app "${displayLabel}" is now rendered and ready to interact with on screen. Briefly tell the user in one short sentence that it is ready.`,
+                    ? `[系统事件] 交互应用「${displayLabel}」已在画布上渲染完成并可直接操作（内置的即时引擎会代表你和用户实时配合，应用状态也会持续同步给你）。请用一句简短自然的中文告诉用户已经准备好了。`
+                    : `[System event] Interactive app "${displayLabel}" is now rendered and ready to interact with on screen (its built-in engine acts on your behalf in real time and syncs updates back to you). Briefly tell the user in one short sentence that it is ready.`,
                 );
                 return;
               }
@@ -1521,7 +1555,7 @@ export function createManagedLiveWebSocketController(
             status: cancelled?.status ?? 'cancelled',
           };
         },
-        getStageExtras: () => buildStageExtras(),
+        getStageExtras: () => buildStageExtras(activeCanvasApp),
         captureSnapshotWithFrame: async () => {
           const snap = await deps.host.getLiveExecutionSnapshot(activeSessionId, {
             includeStageFrame: false,
@@ -2019,6 +2053,66 @@ export function createManagedLiveWebSocketController(
             type: 'session.switched',
             sessionId: activeSessionId,
           });
+        }
+      } else if (msgType === 'app.context') {
+        const active = Boolean(parsed.active);
+        if (!active) {
+          activeCanvasApp = null;
+        } else {
+          const outId = typeof parsed.outputId === 'string' ? parsed.outputId.trim() : '';
+          const titleText = typeof parsed.title === 'string' ? redactSecretText(parsed.title).trim() : '';
+          const appKind: 'html' | 'hi0-ui' = parsed.kind === 'html' ? 'html' : 'hi0-ui';
+          if (outId && titleText) {
+            const prevSame = activeCanvasApp && activeCanvasApp.outputId === outId ? activeCanvasApp : null;
+            activeCanvasApp = {
+              outputId: outId,
+              title: titleText.slice(0, 80),
+              kind: appKind,
+              ...(prevSame?.lastEvent ? { lastEvent: prevSame.lastEvent } : {}),
+              recentEvents: prevSame?.recentEvents ?? [],
+              updatedAt: Date.now(),
+            };
+          }
+        }
+      } else if (msgType === 'app.event') {
+        const summary =
+          typeof parsed.summary === 'string'
+            ? redactSecretText(parsed.summary).replace(/\s+/g, ' ').trim().slice(0, 220)
+            : '';
+        if (summary) {
+          const outId =
+            typeof parsed.outputId === 'string' && parsed.outputId.trim()
+              ? parsed.outputId.trim()
+              : activeCanvasApp?.outputId || 'canvas_app';
+          const titleText =
+            typeof parsed.title === 'string' && parsed.title.trim()
+              ? redactSecretText(parsed.title).trim().slice(0, 80)
+              : activeCanvasApp?.title || 'Interactive App';
+          const prevEvents =
+            activeCanvasApp && activeCanvasApp.outputId === outId
+              ? activeCanvasApp.recentEvents
+              : [];
+          activeCanvasApp = {
+            outputId: outId,
+            title: titleText,
+            kind: 'html',
+            lastEvent: summary,
+            recentEvents: [...prevEvents.slice(-5), summary],
+            updatedAt: Date.now(),
+          };
+          const isImportant = Boolean(parsed.important);
+          const now = Date.now();
+          if (isImportant && now - lastAppVoiceNoticeAt >= 4_000) {
+            lastAppVoiceNoticeAt = now;
+            const preferZh = /[\u4e00-\u9fff]/.test(
+              `${titleText} ${summary} ${latestUserSpeechTranscript}`,
+            );
+            transport.notifySystemEvent(
+              preferZh
+                ? `[应用动态] 「${titleText}」：${summary}。你可以用一句极简短自然的话回应用户，无需复述规则。`
+                : `[App update] "${titleText}": ${summary}. Reply with one brief natural reaction if appropriate.`,
+            );
+          }
         }
       } else if (msgType === 'ping') {
         sendSafeJson(clientWs, {

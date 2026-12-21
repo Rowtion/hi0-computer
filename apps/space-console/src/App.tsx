@@ -3128,6 +3128,7 @@ export function App() {
       {/* Sculptural WebGL Spirit Orb (Default bottom-center, draggable to corners, side-docked panel) */}
       <SpiritOrbDock
         visible={managedStageBarVisible}
+        suspendVoice={embedMode || setupModalOpen || onboardingChecking || hubOffline}
         configured={managedAgent.configured}
         topBannerVisible={topBannerVisible}
         orbStyle={desktopCustom.orbStyle}

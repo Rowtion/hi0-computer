@@ -940,8 +940,10 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
     dismissSpatialDeliverable,
     getSpatialDeliverable,
     getStashedDeliverableSnapshot,
+    publishSpatialAppEvent,
     resetSpatialDeliverableForTest,
     restoreStashedDeliverable,
+    subscribeSpatialAppEvents,
     updateSpatialDeliverableSources,
     upsertSpatialDeliverableFromLiveOutput,
   } = await import('../src/managed-agent/spatial-deliverable-store');
@@ -1016,6 +1018,54 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
   // Verify no duplicate Copy buttons exist in focused mode (exactly 1 copy button in header)
   const copyMatches = markup.match(/aria-label="Copy to Clipboard"|aria-label="复制到剪贴板"/g) ?? [];
   assert.equal(copyMatches.length, 1, 'Focused SpatialDeliverableCard must render exactly one Copy button');
+  assert.doesNotMatch(markup, /hi0-spatial-deliverable__tile-focus-cover/, 'Focused HTML app must have zero overlay blocking clicks');
+  assert.doesNotMatch(markup, /data-saved="true"[^>]*aria-label="Saved to Outputs|已存入产出"/, 'Auto-saved card must not render confusing checkmark button that navigates away to Outputs');
+
+  // In tile mode, clicking anywhere on an interactive HTML app card must focus/enlarge it cleanly
+  const tileMarkup = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpatialDeliverableCard, {
+        deliverable: ready,
+        mode: 'tile',
+        placement: {
+          tabId: '__hi0_deliverable__',
+          index: 0,
+          row: 0,
+          col: 0,
+          x: 0,
+          y: 0,
+          width: 1280,
+          height: 800,
+          headerHeight: 36,
+          bodyY: 36,
+          bodyWidth: 1280,
+          bodyHeight: 764,
+        },
+        onToggleFocus: () => undefined,
+        onDismiss: () => undefined,
+      }),
+    ),
+  );
+  assert.match(tileMarkup, /hi0-spatial-deliverable__tile-focus-cover/);
+  assert.match(tileMarkup, /hi0-spatial-deliverable__app-frame--tile/);
+
+  // Verify live app event bus relays sanitized app updates to Live Voice
+  const capturedAppEvents: Array<{ title: string; summary: string; important?: boolean }> = [];
+  const unsubAppEv = subscribeSpatialAppEvents((ev) => {
+    capturedAppEvents.push({ title: ev.title, summary: ev.summary, important: ev.important });
+  });
+  publishSpatialAppEvent({
+    outputId: 'iui_chess_app_1',
+    title: '国际象棋对弈',
+    summary: '红方炮二平五，Hi0 应马8进7',
+    important: true,
+  });
+  unsubAppEv();
+  assert.equal(capturedAppEvents.length, 1);
+  assert.equal(capturedAppEvents[0]?.summary, '红方炮二平五，Hi0 应马8进7');
+  assert.equal(capturedAppEvents[0]?.important, true);
 
   // Verify stashing a synthesizing card lets background generation update the stashed item silently
   upsertSpatialDeliverableFromLiveOutput({

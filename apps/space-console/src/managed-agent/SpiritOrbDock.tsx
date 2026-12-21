@@ -403,6 +403,8 @@ function writePersistedRail(rail: SpiritOrbRailPosition, anchor?: SpiritOrbAncho
 
 export interface SpiritOrbDockProps {
   visible: boolean;
+  /** Disconnect active live voice only when the host/shell itself is offline or blocked (NOT when browsing Outputs/Settings/QuickLook). */
+  suspendVoice?: boolean;
   configured: boolean;
   /** Whether a top banner (Needs You / Handoff / External MCP Dynamic Island) is currently occupying top-center. */
   topBannerVisible?: boolean;
@@ -457,6 +459,7 @@ export interface SpiritOrbDockProps {
 
 export function SpiritOrbDock({
   visible,
+  suspendVoice = false,
   configured,
   topBannerVisible = false,
   orbStyle,
@@ -606,10 +609,10 @@ export function SpiritOrbDock({
   const effectiveSubtitleStyle = controlledSubtitleStyle ?? storedSubtitleStyle;
 
   useEffect(() => {
-    if (!visible && liveVoice.active) {
+    if (suspendVoice && liveVoice.active) {
       liveVoice.stop();
     }
-  }, [liveVoice, visible]);
+  }, [liveVoice, suspendVoice]);
 
   const effectiveLiveVoiceActive = controlledLiveVoiceActive ?? liveVoice.active;
   const effectiveVoiceLevel = controlledVoiceLevel ?? liveVoice.voiceLevel;

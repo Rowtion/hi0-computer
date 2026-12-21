@@ -12,7 +12,10 @@ import {
 } from './live-subtitle-style';
 import {
   dismissSpatialDeliverable,
+  getSpatialDeliverable,
   setLiveCanvasActivity,
+  subscribeSpatialAppEvents,
+  subscribeSpatialDeliverable,
   updateSpatialDeliverableSources,
   upsertSpatialDeliverableFromLiveOutput,
 } from './spatial-deliverable-store';
@@ -990,9 +993,33 @@ export function useLiveDuplexVoice(
         preOpenMicBufferRef.current.drainTo(trySendSocketChunk);
       };
 
+      const sendActiveDeliverableContext = () => {
+        const sock = wsRef.current;
+        if (!sock || sock.readyState !== WebSocket.OPEN) return;
+        const cur = getSpatialDeliverable();
+        try {
+          if (cur && (cur.previewUrl || cur.html || cur.document)) {
+            sock.send(
+              JSON.stringify({
+                type: 'app.context',
+                active: true,
+                outputId: cur.outputId,
+                kind: cur.kind,
+                title: cur.title || cur.document?.title || 'Interactive App',
+              }),
+            );
+          } else {
+            sock.send(JSON.stringify({ type: 'app.context', active: false }));
+          }
+        } catch {
+          // Ignore send race
+        }
+      };
+
       ws.onopen = () => {
         if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
         flushPreOpenMicBuffer();
+        sendActiveDeliverableContext();
       };
 
       const sendMicPcmBuffer = (pcmBuffer: ArrayBuffer) => {
@@ -1621,6 +1648,54 @@ export function useLiveDuplexVoice(
       updateUserCaption,
     ],
   );
+
+  // Keep active Live Voice socket synced with open Spatial Canvas interactive apps & live app events
+  useEffect(() => {
+    const syncContext = () => {
+      const sock = wsRef.current;
+      if (!sock || sock.readyState !== WebSocket.OPEN) return;
+      const cur = getSpatialDeliverable();
+      try {
+        if (cur && (cur.previewUrl || cur.html || cur.document)) {
+          sock.send(
+            JSON.stringify({
+              type: 'app.context',
+              active: true,
+              outputId: cur.outputId,
+              kind: cur.kind,
+              title: cur.title || cur.document?.title || 'Interactive App',
+            }),
+          );
+        } else {
+          sock.send(JSON.stringify({ type: 'app.context', active: false }));
+        }
+      } catch {
+        // Ignore send race
+      }
+    };
+    const unsubDeliverable = subscribeSpatialDeliverable(syncContext);
+    const unsubAppEvents = subscribeSpatialAppEvents((ev) => {
+      const sock = wsRef.current;
+      if (!sock || sock.readyState !== WebSocket.OPEN) return;
+      try {
+        sock.send(
+          JSON.stringify({
+            type: 'app.event',
+            outputId: ev.outputId,
+            title: ev.title,
+            summary: ev.summary,
+            ...(ev.important ? { important: true } : {}),
+          }),
+        );
+      } catch {
+        // Ignore send race
+      }
+    });
+    return () => {
+      unsubDeliverable();
+      unsubAppEvents();
+    };
+  }, []);
 
   const setPreferredModel = useCallback(
     (nextModel: PreferredLiveVoiceModel) => {

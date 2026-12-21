@@ -3489,6 +3489,54 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.match(completionJson, /\[系统事件\]/, 'Chinese requests must trigger Chinese completion notices so Live Voice stays in Chinese');
     assert.equal(capturedSidecarBodies.length, 1);
 
+    // 3. Live app co-presence bridge: client posts `app.event` from sandboxed iframe -> Hub tracks active canvas app
+    //    in `get_live_stage_status` openWindows AND pushes important milestones to Live Voice!
+    clientWs.send(
+      JSON.stringify({
+        type: 'app.event',
+        outputId: String(finalFrame.outputId),
+        title: '国际象棋对弈',
+        summary: '白方走 e2-e4，Hi0 应 e7-e5；将军！',
+        important: true,
+      }),
+    );
+    await waitForCondition(
+      () =>
+        upstreamWsMessages.filter((m) => m.event_type === 'input').length >= 2,
+      1_500,
+      'important app.event forwarded as Live Voice update',
+    );
+    const appEventInput = upstreamWsMessages.filter((m) => m.event_type === 'input')[1];
+    assert.match(JSON.stringify(appEventInput), /\[应用动态\]/);
+    assert.match(JSON.stringify(appEventInput), /e2-e4/);
+
+    (upstreamClient as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_stage_with_app',
+        name: 'get_live_stage_status',
+        arguments: {},
+      }),
+    );
+    await waitForCondition(
+      () =>
+        upstreamWsMessages.some(
+          (m) => m.event_type === 'function_result' && m.call_id === 'fc_stage_with_app',
+        ),
+      1_000,
+      'get_live_stage_status including active hi0-interactive-app',
+    );
+    const stageStatusResult = JSON.parse(
+      String(
+        upstreamWsMessages.find(
+          (m) => m.event_type === 'function_result' && m.call_id === 'fc_stage_with_app',
+        )!.result,
+      ),
+    ) as { openWindows?: Array<{ appId?: string; title?: string; active?: boolean }> };
+    assert.equal(stageStatusResult.openWindows?.[0]?.appId, 'hi0-interactive-app');
+    assert.equal(stageStatusResult.openWindows?.[0]?.active, true);
+    assert.match(String(stageStatusResult.openWindows?.[0]?.title ?? ''), /e2-e4/);
+
     clientWs.close();
   });
 });

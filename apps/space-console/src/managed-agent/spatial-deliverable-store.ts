@@ -86,6 +86,40 @@ const listeners = new Set<() => void>();
 const activityListeners = new Set<() => void>();
 const stashListeners = new Set<() => void>();
 
+export interface SpatialAppEvent {
+  outputId: string;
+  title: string;
+  summary: string;
+  important?: boolean;
+  timestamp: number;
+}
+
+const appEventListeners = new Set<(ev: SpatialAppEvent) => void>();
+
+export function publishSpatialAppEvent(event: Omit<SpatialAppEvent, 'timestamp'>): void {
+  const cleanSummary = event.summary.replace(/\s+/g, ' ').trim().slice(0, 220);
+  if (!cleanSummary) return;
+  const payload: SpatialAppEvent = {
+    outputId: event.outputId,
+    title: event.title.trim().slice(0, 80) || 'Interactive App',
+    summary: cleanSummary,
+    ...(event.important ? { important: true } : {}),
+    timestamp: Date.now(),
+  };
+  for (const listener of appEventListeners) {
+    listener(payload);
+  }
+}
+
+export function subscribeSpatialAppEvents(
+  listener: (ev: SpatialAppEvent) => void,
+): () => void {
+  appEventListeners.add(listener);
+  return () => {
+    appEventListeners.delete(listener);
+  };
+}
+
 function emitChange(): void {
   for (const listener of listeners) {
     listener();

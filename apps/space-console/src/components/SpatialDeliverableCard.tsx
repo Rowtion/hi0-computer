@@ -29,6 +29,7 @@ import {
 } from '../managed-agent/IntelligentUiRenderer';
 import {
   markSpatialDeliverableSaved,
+  publishSpatialAppEvent,
   type SpatialDeliverableItem,
 } from '../managed-agent/spatial-deliverable-store';
 import {
@@ -106,6 +107,7 @@ export function SpatialDeliverableCard({
   const [copiedFeedback, setCopiedFeedback] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [fetchedPreviewUrl, setFetchedPreviewUrl] = useState<string | null>(null);
+  const appFrameRef = useRef<HTMLIFrameElement | null>(null);
   const pinTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
@@ -173,6 +175,40 @@ export function SpatialDeliverableCard({
     deliverable.document?.title ||
     deliverable.title ||
     t('managed.deliverable.cardBadge');
+
+  // Bridge concise state events posted by sandboxed interactive HTML apps (`hi0-app-event`)
+  // back to the active Live Voice session so Hi0 stays aware of moves/state on screen.
+  useEffect(() => {
+    if (!isHtmlApp || typeof window === 'undefined') return;
+    const onMessage = (ev: MessageEvent) => {
+      const frameWin = appFrameRef.current?.contentWindow;
+      if (!frameWin || ev.source !== frameWin) return;
+      const data = ev.data;
+      if (!data || typeof data !== 'object' || (data as Record<string, unknown>).type !== 'hi0-app-event') {
+        return;
+      }
+      const rec = data as Record<string, unknown>;
+      const summary =
+        typeof rec.summary === 'string'
+          ? rec.summary
+          : typeof rec.event === 'string'
+            ? rec.event
+            : '';
+      if (!summary.trim()) return;
+      const appTitle =
+        typeof rec.app === 'string' && rec.app.trim() ? rec.app.trim() : resolvedTitle;
+      publishSpatialAppEvent({
+        outputId: deliverable.outputId,
+        title: appTitle,
+        summary,
+        important: Boolean(rec.important),
+      });
+    };
+    window.addEventListener('message', onMessage);
+    return () => {
+      window.removeEventListener('message', onMessage);
+    };
+  }, [deliverable.outputId, isHtmlApp, resolvedTitle]);
 
   const handleHoverUrl = useCallback(
     (url: string | null) => {
@@ -470,30 +506,17 @@ export function SpatialDeliverableCard({
         </>
       ) : null}
 
-      {hasReadyContent ? (
+      {hasReadyContent && !deliverable.savedOutputPath ? (
         <button
           type="button"
           className="hi0-spatial-deliverable__head-btn hi0-spatial-deliverable__head-btn--icon"
-          data-saved={deliverable.savedOutputPath ? 'true' : undefined}
           disabled={saving}
           onPointerDown={(ev) => ev.stopPropagation()}
           onClick={(ev) => void handleSaveToOutputs(ev)}
-          title={
-            deliverable.savedOutputPath
-              ? t('managed.openOutputs')
-              : t('managed.voice.saveToOutputsHint')
-          }
-          aria-label={
-            deliverable.savedOutputPath
-              ? t('managed.voice.savedToOutputs')
-              : t('managed.voice.saveToOutputs')
-          }
+          title={t('managed.voice.saveToOutputsHint')}
+          aria-label={t('managed.voice.saveToOutputs')}
         >
-          {deliverable.savedOutputPath ? (
-            <Check size={12.5} strokeWidth={2.2} aria-hidden="true" />
-          ) : (
-            <FolderDown size={12.5} strokeWidth={1.9} aria-hidden="true" />
-          )}
+          <FolderDown size={12.5} strokeWidth={1.9} aria-hidden="true" />
         </button>
       ) : null}
 
@@ -621,22 +644,32 @@ export function SpatialDeliverableCard({
           </div>
         ) : null}
 
-        {isHtmlApp && resolvedIsolatedPreviewUrl ? (
-          <iframe
-            className="hi0-spatial-deliverable__app-frame"
-            title={resolvedTitle}
-            sandbox="allow-scripts"
-            referrerPolicy="no-referrer"
-            src={resolvedIsolatedPreviewUrl}
-          />
-        ) : isHtmlApp && deliverable.html && !deliverable.savedOutputPath ? (
-          <iframe
-            className="hi0-spatial-deliverable__app-frame"
-            title={resolvedTitle}
-            sandbox="allow-scripts"
-            referrerPolicy="no-referrer"
-            srcDoc={deliverable.html}
-          />
+        {isHtmlApp && (resolvedIsolatedPreviewUrl || (deliverable.html && !deliverable.savedOutputPath)) ? (
+          <div className="hi0-spatial-deliverable__app-stage">
+            <iframe
+              ref={appFrameRef}
+              className={`hi0-spatial-deliverable__app-frame${isTile ? ' hi0-spatial-deliverable__app-frame--tile' : ''}`}
+              title={resolvedTitle}
+              sandbox="allow-scripts"
+              referrerPolicy="no-referrer"
+              {...(resolvedIsolatedPreviewUrl
+                ? { src: resolvedIsolatedPreviewUrl }
+                : { srcDoc: deliverable.html })}
+            />
+            {isTile ? (
+              <button
+                type="button"
+                className="hi0-spatial-deliverable__tile-focus-cover"
+                aria-label={t('managed.deliverable.focusCard')}
+                title={t('managed.deliverable.focusCard')}
+                onPointerDown={(ev) => ev.stopPropagation()}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onToggleFocus();
+                }}
+              />
+            ) : null}
+          </div>
         ) : (
           <div className="hi0-spatial-deliverable__scroll">
             {deliverable.document ? (
