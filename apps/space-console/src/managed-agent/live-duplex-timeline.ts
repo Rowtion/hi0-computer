@@ -87,15 +87,20 @@ interface PendingPcmSlice {
   offset: number;
 }
 
-/**
- * Dynamic echo-aware vocal speech gate:
- * requires real user vocal energy above both room floor (`0.022`) and `55%` of speaker output RMS
- * so laptop speaker bleed never self-interrupts model playback.
+/** Dynamic echo-aware vocal speech gate:
+ * requires real user vocal energy above both room/ambient floor (`max(0.022, ambientFloorRms * 2.5 + 0.012)`)
+ * and `55%` of speaker output RMS so laptop speaker bleed and steady ambient room noise never self-interrupt model playback.
  */
-export function isEffectiveUserSpeechAboveEcho(micRms: number, speakerRms: number): boolean {
+export function isEffectiveUserSpeechAboveEcho(
+  micRms: number,
+  speakerRms: number,
+  ambientFloorRms = 0,
+): boolean {
   if (!Number.isFinite(micRms) || micRms <= 0) return false;
   const safeSpeaker = Number.isFinite(speakerRms) && speakerRms > 0 ? speakerRms : 0;
-  const threshold = Math.max(ECHO_FLOOR_MIN_MIC_RMS, safeSpeaker * ECHO_FLOOR_SPEAKER_RATIO);
+  const safeAmbient = Number.isFinite(ambientFloorRms) && ambientFloorRms > 0 ? ambientFloorRms : 0;
+  const minFloor = Math.max(ECHO_FLOOR_MIN_MIC_RMS, safeAmbient * 2.5 + 0.012);
+  const threshold = Math.max(minFloor, safeSpeaker * ECHO_FLOOR_SPEAKER_RATIO);
   return micRms > threshold;
 }
 
@@ -276,6 +281,8 @@ export class LiveDuplexAudioScheduler {
   private lastBargeInAtAccumMs = 0;
   private silenceGapMs = 0;
   private speakerEchoEnvelope = 0;
+  private ambientFloorRms = 0;
+  private ambientInitialized = false;
 
   private inputTranscriptAnchor = '';
   private lastInputTranscriptWasFinal = true;
@@ -294,6 +301,10 @@ export class LiveDuplexAudioScheduler {
 
   get scheduledSourceCount(): number {
     return this.scheduledSources.size;
+  }
+
+  get ambientNoiseFloorRms(): number {
+    return this.ambientFloorRms;
   }
 
   isOutputActive(): boolean {
@@ -330,6 +341,13 @@ export class LiveDuplexAudioScheduler {
         : DEFAULT_OUTPUT_SAMPLE_RATE_HZ;
 
     const previouslyActive = this.isOutputActive();
+    if (!previouslyActive) {
+      // Starting a brand-new AI spoken response: never carry over pre-reply mic speech accumulation
+      // from the user's own preceding question or ambient room sound into an instant self-barge-in!
+      this.activeSpeechAccumMs = 0;
+      this.lastBargeInAtAccumMs = 0;
+      this.silenceGapMs = 0;
+    }
     this.pendingQueue.push({
       samples,
       sampleRateHz: safeRate,
@@ -482,18 +500,37 @@ export class LiveDuplexAudioScheduler {
     effectiveUserSpeech: boolean;
     stage: 'none' | 'ducking' | 'barge_in';
   } {
+    const safeMic = Number.isFinite(input.micRms) && input.micRms >= 0 ? input.micRms : 0;
     const safeSpeaker =
       Number.isFinite(input.speakerRms) && input.speakerRms > 0 ? input.speakerRms : 0;
-    if (this.isOutputActive() || this.dyingSources.size > 0) {
+    const outputActiveOrDying = this.isOutputActive() || this.dyingSources.size > 0;
+    if (outputActiveOrDying) {
       this.speakerEchoEnvelope = Math.max(safeSpeaker, this.speakerEchoEnvelope * 0.82);
     } else {
       this.speakerEchoEnvelope = Math.max(safeSpeaker, this.speakerEchoEnvelope * 0.45);
     }
 
     const effectiveUserSpeech = isEffectiveUserSpeechAboveEcho(
-      input.micRms,
+      safeMic,
       this.speakerEchoEnvelope,
+      this.ambientFloorRms,
     );
+
+    // Update adaptive ambient room noise floor AFTER evaluating current frame:
+    // fast downward tracking to quiet valleys, slow upward drift (~1.5s) on steady fan/AC hum when AI is silent.
+    if (!this.ambientInitialized) {
+      if (!outputActiveOrDying && safeMic > 0) {
+        this.ambientFloorRms = Math.min(0.06, safeMic);
+        this.ambientInitialized = true;
+      }
+    } else if (safeMic < this.ambientFloorRms) {
+      this.ambientFloorRms = this.ambientFloorRms * 0.72 + safeMic * 0.28;
+    } else if (!outputActiveOrDying && safeMic <= 0.085) {
+      this.ambientFloorRms = Math.min(
+        0.085,
+        this.ambientFloorRms + (safeMic - this.ambientFloorRms) * 0.025,
+      );
+    }
     const safeDtMs = Math.max(1, Math.min(120, Number.isFinite(input.dtMs) ? input.dtMs : 20));
 
     if (effectiveUserSpeech) {
@@ -728,6 +765,8 @@ export class LiveDuplexAudioScheduler {
     this.lastBargeInAtAccumMs = 0;
     this.silenceGapMs = 0;
     this.speakerEchoEnvelope = 0;
+    this.ambientFloorRms = 0;
+    this.ambientInitialized = false;
     this.inputTranscriptAnchor = '';
     this.lastInputTranscriptWasFinal = true;
   }

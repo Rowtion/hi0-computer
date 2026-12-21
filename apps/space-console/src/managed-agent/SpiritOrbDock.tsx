@@ -671,10 +671,7 @@ export function SpiritOrbDock({
       hoverLeaveTimerRef.current = null;
     }
     setOrbHovered(true);
-    if (configured && !liveVoice.active) {
-      liveVoice.warmAudioEngine();
-    }
-  }, [configured, liveVoice]);
+  }, []);
 
   const scheduleHoverClose = useCallback(() => {
     if (hoverLeaveTimerRef.current !== null && typeof window !== 'undefined') {

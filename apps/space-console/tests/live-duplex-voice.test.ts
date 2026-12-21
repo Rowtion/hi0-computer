@@ -187,7 +187,7 @@ test('useLiveDuplexVoice DSP helpers: 48kHz -> 16kHz PCM16 downsampling, 24kHz P
     channelCount: 1,
     echoCancellation: true,
     noiseSuppression: false,
-    autoGainControl: false,
+    autoGainControl: true,
   });
   assert.equal(MAX_PREOPEN_MIC_BUFFER_BYTES, 384_000);
   const preOpen = new PreOpenMicAudioBuffer(1_920); // 3 * 640B cap for ring-eviction test
@@ -404,6 +404,37 @@ test('LiveDuplexAudioScheduler Two-Stage Barge-In: rejects speaker echo bleed, d
   assert.equal(scheduler.observeInputTranscript('Wait', false), false);
   assert.equal(scheduler.observeInputTranscript('Wait, scroll', false), true);
   assert.equal(scheduler.getPendingQueuedSec(), 0);
+
+  // 5. Adaptive ambient noise floor (`noiseSuppression: false` steady fan/AC hum at 0.035 RMS)
+  //    AND pre-reply `activeSpeechAccumMs` reset on new AI utterance start must NEVER self-barge-in or mute playback!
+  scheduler.reset();
+  for (let i = 0; i < 40; i += 1) {
+    // 800ms of steady 0.035 room/fan hum while waiting for AI reply
+    scheduler.observeAudioFrame({ micRms: 0.035, speakerRms: 0, dtMs: 20 });
+  }
+  assert.ok(
+    scheduler.ambientNoiseFloorRms >= 0.03,
+    `Expected ambient floor to learn 0.035 room hum, got ${scheduler.ambientNoiseFloorRms}`,
+  );
+  // AI begins speaking 2.0s of audio
+  for (let i = 0; i < 20; i += 1) {
+    scheduler.enqueuePcm(hundredMsChunk, 24_000);
+  }
+  const bargeCountBeforeAmbient = bargeInReasons.length;
+  // 1.0s of continued 0.035 room/fan hum during AI playback must NOT duck or flush AI audio!
+  for (let i = 0; i < 50; i += 1) {
+    const obs = scheduler.observeAudioFrame({ micRms: 0.035, speakerRms: 0.14, dtMs: 20 });
+    assert.equal(obs.effectiveUserSpeech, false);
+    assert.equal(obs.stage, 'none');
+  }
+  assert.equal(bargeInReasons.length, bargeCountBeforeAmbient);
+  assert.equal(scheduler.isDucked, false);
+  assert.ok(scheduler.isOutputActive(), 'AI speech playback must remain active over steady room hum');
+  // Genuine loud human barge-in (0.22 RMS >> 2.5 * 0.035 + 0.012) still cuts AI in <40ms!
+  for (let i = 0; i < 15; i += 1) {
+    scheduler.observeAudioFrame({ micRms: 0.22, speakerRms: 0.14, dtMs: 20 });
+  }
+  assert.equal(scheduler.getPendingQueuedSec(), 0, 'Genuine loud speech above room hum still barges in');
 });
 
 test('ZeroSpiritOrb & SpiritOrbDock render single-track and concurrent 2-track overlapping rolling captions with 4.5s completed TTL auto-fade', async () => {
