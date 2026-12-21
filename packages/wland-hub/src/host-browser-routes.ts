@@ -199,7 +199,7 @@ export interface HostBrowserRouteControllerDeps {
   cleanupProfileDir?: string | null;
 }
 
-const DEFAULT_OMNIBAR_SEARCH_BASE = 'https://duckduckgo.com/?q=';
+const DEFAULT_OMNIBAR_SEARCH_BASE = 'https://www.google.com/search?q=';
 
 /**
  * Parse a `localhost:<port>` or `127.0.0.1:<port>` (with or without `http://`) target

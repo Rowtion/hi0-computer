@@ -1482,7 +1482,7 @@ export function createMcpActionRunner(deps: {
                       const hasSearchTarget = openedTargets.some((s) =>
                         isSearchEnginePageUrl(s.url),
                       );
-                      const pollDeadline = Date.now() + (hasSearchTarget ? 2_500 : 1_100);
+                      const pollDeadline = Date.now() + (hasSearchTarget ? 3_000 : 1_100);
                       let sources = await Promise.all(
                         openedTargets.map((slot) => pollSlotSummary(slot, pollDeadline)),
                       );
@@ -1490,36 +1490,147 @@ export function createMcpActionRunner(deps: {
                         deduped.length > 1
                           ? 'multi_source_parallel'
                           : (openedTargets[0]?.mode ?? 'new_tab');
+                      const discoveredUrls: string[] = [];
 
-                      if (
-                        deduped.length === 1 &&
-                        searchQueries.length === 1 &&
-                        !replaceActive &&
-                        sources[0]?.organicLinks &&
-                        sources[0].organicLinks.length > 0
-                      ) {
-                        const expandedSlots: Array<{
+                      if (hasSearchTarget && !replaceActive) {
+                        const rootHostKey = (rawUrl: string): string => {
+                          try {
+                            return new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, '');
+                          } catch {
+                            return '';
+                          }
+                        };
+                        const closeSlotTarget = async (tid: string | null | undefined) => {
+                          if (!tid) return;
+                          if (bridge?.closeTab) {
+                            await bridge.closeTab(tid).catch(() => null);
+                          } else if (browser?.closeTab) {
+                            await browser.closeTab(tid).catch(() => null);
+                          }
+                        };
+
+                        const usedHosts = new Set<string>();
+                        for (const src of sources) {
+                          if (!isSearchEnginePageUrl(src.url)) {
+                            const hk = rootHostKey(src.url);
+                            if (hk) usedHosts.add(hk);
+                          }
+                        }
+
+                        const validateOrganicCandidate = (rawHref: string): string | null => {
+                          const checkedLink = validateHostBrowserNavigationUrl(rawHref, {
+                            isAllowedLoopbackUrl,
+                          });
+                          if (!checkedLink.ok || isSearchEnginePageUrl(checkedLink.url)) {
+                            return null;
+                          }
+                          return checkedLink.url;
+                        };
+
+                        const pooledOrganicLinks: string[] = [];
+                        for (const src of sources) {
+                          for (const link of src.organicLinks ?? []) {
+                            const validUrl = validateOrganicCandidate(link);
+                            if (validUrl) pooledOrganicLinks.push(validUrl);
+                          }
+                        }
+
+                        const takeNextFreshOrganic = (
+                          preferred: readonly string[] | undefined,
+                        ): string | null => {
+                          const ordered: string[] = [];
+                          for (const link of preferred ?? []) {
+                            const validUrl = validateOrganicCandidate(link);
+                            if (validUrl) ordered.push(validUrl);
+                          }
+                          ordered.push(...pooledOrganicLinks);
+                          for (const candidate of ordered) {
+                            const hk = rootHostKey(candidate);
+                            if (!hk || usedHosts.has(hk)) continue;
+                            usedHosts.add(hk);
+                            return candidate;
+                          }
+                          return null;
+                        };
+
+                        const replacedSlots: Array<{
+                          sourceIndex: number;
                           targetId: string | null;
                           url: string;
                           mode: 'reuse_tab' | 'fast_navigate' | 'new_tab';
                           previousUrl?: string;
                         }> = [];
-                        for (const compUrl of sources[0].organicLinks.slice(0, 2)) {
-                          const compChecked = validateHostBrowserNavigationUrl(compUrl, {
-                            isAllowedLoopbackUrl,
-                          });
-                          if (!compChecked.ok) continue;
+                        const extraSlots: Array<{
+                          targetId: string | null;
+                          url: string;
+                          mode: 'reuse_tab' | 'fast_navigate' | 'new_tab';
+                          previousUrl?: string;
+                        }> = [];
+
+                        for (let i = 0; i < sources.length; i += 1) {
+                          const src = sources[i]!;
+                          const slot = openedTargets[i]!;
+                          if (!isSearchEnginePageUrl(slot.url) && !isSearchEnginePageUrl(src.url)) {
+                            continue;
+                          }
+                          const nextRealUrl = takeNextFreshOrganic(src.organicLinks);
+                          const tid = src.targetId ?? slot.targetId;
+                          if (!nextRealUrl || !tid) continue;
+
+                          const curState = await listTabsNow();
+                          const existingComp = curState.tabs.find(
+                            (item) =>
+                              (item.targetId || item.id) !== tid &&
+                              !isBlankOrNewTabPageUrl(item.url) &&
+                              normalizeComparableUrl(item.url) ===
+                                normalizeComparableUrl(nextRealUrl),
+                          );
+                          if (existingComp) {
+                            await closeSlotTarget(tid);
+                            discoveredUrls.push(nextRealUrl);
+                            replacedSlots.push({
+                              sourceIndex: i,
+                              targetId: existingComp.targetId || existingComp.id,
+                              url: nextRealUrl,
+                              mode: 'reuse_tab',
+                              previousUrl: existingComp.url,
+                            });
+                            continue;
+                          }
+
+                          const navRes = bridge?.navigateTab
+                            ? await bridge.navigateTab(tid, nextRealUrl)
+                            : browser
+                              ? await browser.navigate(tid, nextRealUrl)
+                              : null;
+                          if (navRes?.ok) {
+                            discoveredUrls.push(nextRealUrl);
+                            replacedSlots.push({
+                              sourceIndex: i,
+                              targetId: tid,
+                              url: nextRealUrl,
+                              mode: 'fast_navigate',
+                              previousUrl: src.url,
+                            });
+                          }
+                        }
+
+                        const maxBonusTabs =
+                          deduped.length === 1 ? 2 : Math.max(0, 3 - sources.length);
+                        for (let b = 0; b < maxBonusTabs; b += 1) {
+                          const bonusUrl = takeNextFreshOrganic(undefined);
+                          if (!bonusUrl) break;
                           const curState = await listTabsNow();
                           const existingComp = curState.tabs.find(
                             (item) =>
                               !isBlankOrNewTabPageUrl(item.url) &&
-                              normalizeComparableUrl(item.url) ===
-                                normalizeComparableUrl(compChecked.url),
+                              normalizeComparableUrl(item.url) === normalizeComparableUrl(bonusUrl),
                           );
                           if (existingComp) {
-                            expandedSlots.push({
+                            discoveredUrls.push(bonusUrl);
+                            extraSlots.push({
                               targetId: existingComp.targetId || existingComp.id,
-                              url: compChecked.url,
+                              url: bonusUrl,
                               mode: 'reuse_tab',
                               previousUrl: existingComp.url,
                             });
@@ -1529,9 +1640,9 @@ export function createMcpActionRunner(deps: {
                             curState.tabs.map((item) => item.targetId || item.id),
                           );
                           const created = bridge?.openTab
-                            ? await bridge.openTab(compChecked.url, { background: true })
+                            ? await bridge.openTab(bonusUrl, { background: true })
                             : browser
-                              ? await browser.newTab(compChecked.url, { background: true })
+                              ? await browser.newTab(bonusUrl, { background: true })
                               : null;
                           if (created?.ok) {
                             const added =
@@ -1540,20 +1651,60 @@ export function createMcpActionRunner(deps: {
                                 (item) => !prevIds.has(item.targetId || item.id),
                               ) ??
                               created.tabs[created.tabs.length - 1];
-                            expandedSlots.push({
+                            discoveredUrls.push(bonusUrl);
+                            extraSlots.push({
                               targetId: added ? added.targetId || added.id : created.activeTabId,
-                              url: compChecked.url,
+                              url: bonusUrl,
                               mode: 'new_tab',
                             });
                           }
                         }
-                        if (expandedSlots.length > 0) {
-                          const compDeadline = Date.now() + 950;
-                          const expandedSummaries = await Promise.all(
-                            expandedSlots.map((slot) => pollSlotSummary(slot, compDeadline)),
-                          );
-                          sources = [...sources, ...expandedSummaries];
-                          resolvedMode = 'search_multi_source';
+
+                        if (replacedSlots.length > 0 || extraSlots.length > 0) {
+                          const compDeadline = Date.now() + 1_200;
+                          const [replacedSummaries, extraSummaries] = await Promise.all([
+                            Promise.all(
+                              replacedSlots.map((slot) => pollSlotSummary(slot, compDeadline)),
+                            ),
+                            Promise.all(
+                              extraSlots.map((slot) => pollSlotSummary(slot, compDeadline)),
+                            ),
+                          ]);
+                          for (let ri = 0; ri < replacedSlots.length; ri += 1) {
+                            const rSlot = replacedSlots[ri]!;
+                            const nextSum = replacedSummaries[ri]!;
+                            const prevSerp = sources[rSlot.sourceIndex]!;
+                            sources[rSlot.sourceIndex] = {
+                              ...nextSum,
+                              topHeadlinesOrTextPreview:
+                                nextSum.topHeadlinesOrTextPreview.length > 0
+                                  ? nextSum.topHeadlinesOrTextPreview
+                                  : prevSerp.topHeadlinesOrTextPreview,
+                            };
+                          }
+                          sources = [...sources, ...extraSummaries];
+                          if (deduped.length === 1) {
+                            resolvedMode = 'search_multi_source';
+                          }
+                        }
+
+                        // Guarantee zero leftover raw DuckDuckGo/search-engine cards lingering alongside real destination pages
+                        const hasAnyRealDestination = sources.some(
+                          (s) => !isSearchEnginePageUrl(s.url),
+                        );
+                        if (hasAnyRealDestination) {
+                          const cleanedSources: typeof sources = [];
+                          for (let i = 0; i < sources.length; i += 1) {
+                            const item = sources[i]!;
+                            if (isSearchEnginePageUrl(item.url)) {
+                              await closeSlotTarget(item.targetId ?? openedTargets[i]?.targetId);
+                              continue;
+                            }
+                            cleanedSources.push(item);
+                          }
+                          if (cleanedSources.length > 0) {
+                            sources = cleanedSources;
+                          }
                         }
                       }
 
@@ -1565,6 +1716,7 @@ export function createMcpActionRunner(deps: {
                           ok: true,
                           mode: resolvedMode,
                           ...(searchQueries.length > 0 ? { queries: searchQueries } : {}),
+                          ...(discoveredUrls.length > 0 ? { discoveredUrls } : {}),
                           activeTabId: finalState.activeTabId,
                           tabCount: finalState.tabs.length,
                           sources,

@@ -40,10 +40,12 @@ interface MockHostBrowserHarness {
   cdpCommands: Array<{ method: string; params?: Record<string, unknown>; targetId?: string }>;
   cdpBatches: Array<{ commands: readonly CdpBatchCommand[]; targetId?: string }>;
   emitFrame: (jpegBytes?: Buffer, width?: number, height?: number) => HostBrowserFrameEvent;
+  serpOrganicLinks: Map<string, string[]>;
 }
 
 function createMockHostBrowser(options?: { available?: boolean }): MockHostBrowserHarness {
   const available = options?.available ?? true;
+  const serpOrganicLinks = new Map<string, string[]>();
   let running = false;
   let startCount = 0;
   let stopCount = 0;
@@ -403,6 +405,7 @@ function createMockHostBrowser(options?: { available?: boolean }): MockHostBrows
         if (expr.includes('topItems')) {
           const tab = tabs.get(resolvedTid);
           const tabUrl = tab?.url ?? 'https://example.com/';
+          const organicLinks = serpOrganicLinks.get(tabUrl);
           return {
             ok: true,
             targetId: resolvedTid,
@@ -415,6 +418,7 @@ function createMockHostBrowser(options?: { available?: boolean }): MockHostBrows
                   headings: [`Heading for ${tabUrl}`],
                   topItems: [`Top story on ${tabUrl}`],
                   textPreview: `Body digest for ${tabUrl}`,
+                  ...(organicLinks ? { organicLinks } : {}),
                 },
               },
             } as T,
@@ -479,6 +483,7 @@ function createMockHostBrowser(options?: { available?: boolean }): MockHostBrows
     cdpCommands,
     cdpBatches,
     emitFrame,
+    serpOrganicLinks,
   };
 }
 
@@ -2073,6 +2078,49 @@ hi0.result(searched)
     assert.equal(
       searchPayload.data?.result?.sources[1]?.url,
       'https://duckduckgo.com/?q=Niri%20scrollable%20tiling',
+    );
+
+    // 4b. Multi-query + mixed-URL search penetration replaces SERP tabs in-place into real destination sites
+    // and closes any unpenetrated leftover SERP tab so zero raw DuckDuckGo cards linger on the canvas
+    mock.serpOrganicLinks.set('https://duckduckgo.com/?q=Twitter%20X%20trending%20today', [
+      'https://peakoai.com/reports/x-trending-topics',
+      'https://trends24.in/',
+    ]);
+    mock.serpOrganicLinks.set('https://duckduckgo.com/?q=unmatched%20serp%20fallback', []);
+    const penetratedExec = await callExecute(`
+penetrated = hi0.app.open_sources(
+    urls=["https://trends24.in/"],
+    queries=["Twitter X trending today", "unmatched serp fallback"],
+)
+hi0.result(penetrated)
+`);
+    const penetratedPayload = JSON.parse(penetratedExec.result.content[0]?.text ?? '{}') as {
+      ok: boolean;
+      data?: {
+        result?: {
+          mode: string;
+          discoveredUrls?: string[];
+          sources: Array<{ url: string; targetId: string }>;
+        };
+      };
+    };
+    assert.equal(penetratedPayload.ok, true);
+    assert.deepEqual(penetratedPayload.data?.result?.discoveredUrls, [
+      'https://peakoai.com/reports/x-trending-topics',
+    ]);
+    const penUrls = (penetratedPayload.data?.result?.sources ?? []).map((s) => s.url);
+    assert.deepEqual(penUrls, [
+      'https://peakoai.com/reports/x-trending-topics',
+      'https://trends24.in/',
+    ]);
+    const openTabsAfterPen = (await mock.browser.listTabs()).tabs.map((t) => t.url);
+    assert.ok(
+      !openTabsAfterPen.includes('https://duckduckgo.com/?q=Twitter%20X%20trending%20today'),
+      'Penetrated SERP tab must navigate in-place to peakoai.com',
+    );
+    assert.ok(
+      !openTabsAfterPen.includes('https://duckduckgo.com/?q=unmatched%20serp%20fallback'),
+      'Unpenetrated leftover SERP tab must be closed when real destination tabs exist',
     );
 
     // 5. Disallowed scheme fails closed with ACTION_BLOCKED

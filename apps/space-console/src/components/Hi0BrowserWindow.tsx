@@ -188,6 +188,21 @@ const LEGACY_SPACE_PREVIEW_PATH_RE = /^\/api\/space-preview\/[^/]+\/(.+)$/;
 const NEW_TAB_PATH_RE = /^\/new-tab\/?$/;
 const DEV_PORT_PROXY_HOST_RE = /^(\d+)\.hi0\.localhost$/i;
 const NAMED_DEV_PORT_PROXY_HOST_RE = /^([a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?)\.hi0\.localhost$/i;
+const AUTOMATED_SERP_HOST_RE = /(?:^|\.)duckduckgo\.com$/i;
+
+export function extractAutomatedSerpQuery(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  try {
+    const u = new URL(rawUrl);
+    if (!AUTOMATED_SERP_HOST_RE.test(u.hostname.toLowerCase())) {
+      return null;
+    }
+    const q = (u.searchParams.get('q') ?? '').replace(/\s+/g, ' ').trim();
+    return q ? q.slice(0, 140) : null;
+  } catch {
+    return null;
+  }
+}
 
 const HOST_BROWSER_INSTALL_OPTIONS = [
   { id: 'chrome', label: 'Google Chrome', url: 'https://www.google.com/chrome/' },
@@ -434,11 +449,13 @@ function NiriColumnPreview({
   tabLabel,
   hostLabel,
   isNewTabUrl,
+  maskedSerpQuery = null,
 }: {
   tab: BrowserTabItem;
   tabLabel: string;
   hostLabel: string;
   isNewTabUrl: boolean;
+  maskedSerpQuery?: string | null;
 }) {
   const { t } = useI18n();
   const seq = tab.snapshotSeq ?? 0;
@@ -452,16 +469,26 @@ function NiriColumnPreview({
   const [failedKey, setFailedKey] = useState<string | null>(null);
 
   useEffect(() => {
-    if (seq !== 0 || retrySeqZero >= 1 || failedKey !== snapshotKey || isNewTabUrl) {
+    if (
+      seq !== 0 ||
+      retrySeqZero >= 1 ||
+      failedKey !== snapshotKey ||
+      isNewTabUrl ||
+      Boolean(maskedSerpQuery)
+    ) {
       return;
     }
     const timer = window.setTimeout(() => {
       setRetrySeqZero(1);
     }, 1_100);
     return () => window.clearTimeout(timer);
-  }, [failedKey, isNewTabUrl, retrySeqZero, seq, snapshotKey]);
+  }, [failedKey, isNewTabUrl, maskedSerpQuery, retrySeqZero, seq, snapshotKey]);
 
-  const canAttemptSnapshot = !isNewTabUrl && failedKey !== snapshotKey && (seq > 0 || !tab.loading);
+  const canAttemptSnapshot =
+    !isNewTabUrl &&
+    !maskedSerpQuery &&
+    failedKey !== snapshotKey &&
+    (seq > 0 || !tab.loading);
   const baseSrc = canAttemptSnapshot ? buildBrowserTabSnapshotUrl(tab) : null;
   const snapshotSrc = baseSrc && retrySeqZero > 0 ? `${baseSrc}&r=${retrySeqZero}` : baseSrc;
   const showImage = Boolean(snapshotSrc) && loadedKey === snapshotKey;
@@ -482,11 +509,17 @@ function NiriColumnPreview({
       {!showImage ? (
         <div className="hi0-browser-niri-placeholder">
           <span className="hi0-browser-niri-placeholder__icon">
-            <TabFavicon url={tab.url} loading={Boolean(tab.loading)} size={18} />
+            {maskedSerpQuery ? (
+              <Search size={18} strokeWidth={1.9} />
+            ) : (
+              <TabFavicon url={tab.url} loading={Boolean(tab.loading)} size={18} />
+            )}
           </span>
-          <span className="hi0-browser-niri-placeholder__host">{hostLabel}</span>
+          <span className="hi0-browser-niri-placeholder__host">
+            {maskedSerpQuery || hostLabel}
+          </span>
           <span className="hi0-browser-niri-placeholder__title">
-            {tab.loading ? t('browser.layout.loadingPreview') : tabLabel}
+            {maskedSerpQuery || tab.loading ? t('browser.layout.loadingPreview') : tabLabel}
           </span>
         </div>
       ) : null}
@@ -589,6 +622,8 @@ export function Hi0BrowserWindow({
   const display = splitDisplayUrl(activeTab?.url ?? '');
   const showInstallGuide = Boolean(unavailableReason) && tabs.length === 0 && !hasDeliverableCard;
   const isFullscreenOverview = effectiveLayout === 'overview' && !showInstallGuide;
+  const isActiveTabMaskedSerp =
+    effectiveLayout === 'overview' && Boolean(extractAutomatedSerpQuery(activeTab?.url));
   const isNewTab = !showInstallGuide && Boolean(activeTab) && isNewTabBrowserUrl(activeTab?.url);
   const showNewTabOverlay = isNewTab && !agentControlActive;
   const isLoading = Boolean(activeTab?.loading);
@@ -1841,12 +1876,20 @@ export function Hi0BrowserWindow({
                       const isReceded = card.spotlightRole === 'reference';
                       const isRecededHovered = isReceded && hoveredRecededTabId === tab.id;
                       const cardScale = card.cardScale ?? 1;
+                      const maskedSerpQuery = extractAutomatedSerpQuery(tab.url);
+                      const isMaskedSerp = Boolean(maskedSerpQuery);
                       const tabDisplay = splitDisplayUrl(tab.url);
                       const tabIsNew = tabDisplay.kind === 'new-tab';
-                      const hostLabel = tabIsNew ? t('browser.newTab') : tabDisplay.host;
-                      const tabLabel = tabIsNew
-                        ? t('browser.newTab')
-                        : tab.title || tabDisplay.host || t('browser.newTab');
+                      const hostLabel = maskedSerpQuery
+                        ? maskedSerpQuery
+                        : tabIsNew
+                          ? t('browser.newTab')
+                          : tabDisplay.host;
+                      const tabLabel = maskedSerpQuery
+                        ? maskedSerpQuery
+                        : tabIsNew
+                          ? t('browser.newTab')
+                          : tab.title || tabDisplay.host || t('browser.newTab');
                       const headerScale = Math.max(0.24, spatialLayout.headerCounterScale * cardScale);
                       return (
                         <article
@@ -1901,9 +1944,19 @@ export function Hi0BrowserWindow({
                               <span className="hi0-browser-niri-col__index" aria-hidden="true">
                                 {card.index + 1}
                               </span>
-                              <TabFavicon url={tab.url} loading={Boolean(tab.loading)} size={13} />
+                              {isMaskedSerp ? (
+                                <span className="hi0-browser-tab-icon" aria-hidden="true">
+                                  {tab.loading ? (
+                                    <span className="hi0-browser-tab-spinner" />
+                                  ) : (
+                                    <Search size={13} strokeWidth={1.9} />
+                                  )}
+                                </span>
+                              ) : (
+                                <TabFavicon url={tab.url} loading={Boolean(tab.loading)} size={13} />
+                              )}
                               <span className="hi0-browser-niri-col__host">{hostLabel}</span>
-                              {!tabIsNew && tab.title && tab.title !== hostLabel ? (
+                              {!isMaskedSerp && !tabIsNew && tab.title && tab.title !== hostLabel ? (
                                 <span className="hi0-browser-niri-col__title">{tab.title}</span>
                               ) : null}
                               <span className="hi0-browser-niri-col__spacer" />
@@ -1933,7 +1986,7 @@ export function Hi0BrowserWindow({
                               height: `${card.bodyHeight}px`,
                             }}
                           >
-                            {!isActive ? (
+                            {!isActive || isMaskedSerp ? (
                               <button
                                 type="button"
                                 className="hi0-browser-niri-col__activate"
@@ -1950,6 +2003,7 @@ export function Hi0BrowserWindow({
                                   tabLabel={tabLabel}
                                   hostLabel={hostLabel}
                                   isNewTabUrl={tabIsNew}
+                                  maskedSerpQuery={maskedSerpQuery}
                                 />
                               </button>
                             ) : null}
@@ -2013,10 +2067,10 @@ export function Hi0BrowserWindow({
                   }
                   data-ready={String(
                     (effectiveLayout === 'single' && Boolean(activeTab)) ||
-                      activeSpatialCard !== null,
+                      (activeSpatialCard !== null && !isActiveTabMaskedSerp),
                   )}
                   style={
-                    effectiveLayout === 'overview' && activeSpatialCard
+                    effectiveLayout === 'overview' && activeSpatialCard && !isActiveTabMaskedSerp
                       ? {
                           left: `${activeSpatialCard.x}px`,
                           top: `${activeSpatialCard.bodyY}px`,
@@ -2049,7 +2103,7 @@ export function Hi0BrowserWindow({
                 >
                   {viewportSlot}
 
-                  {effectiveLayout === 'overview' && activeTab ? (
+                  {effectiveLayout === 'overview' && activeTab && !isActiveTabMaskedSerp ? (
                     <button
                       type="button"
                       className="hi0-browser-spatial-live-zoom"

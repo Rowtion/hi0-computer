@@ -1945,5 +1945,41 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
     zeroTabDeliverableHtml,
     /hi0-browser-live-slot" data-layout="overview" data-ready="false"/,
   );
+
+  // Transient automated DuckDuckGo SERP discovery tabs are masked on Spatial Overview Canvas
+  // (never exposing raw `duckduckgo.com` host or SERP snapshot/live stream during penetration)
+  const { extractAutomatedSerpQuery } = await import('../src/components/Hi0BrowserWindow');
+  assert.equal(
+    extractAutomatedSerpQuery('https://duckduckgo.com/?q=Twitter+X+trending+topics+today'),
+    'Twitter X trending topics today',
+  );
+  assert.equal(extractAutomatedSerpQuery('https://www.google.com/search?q=tokyo+weather'), null);
+  const maskedSerpOverviewHtml = renderToStaticMarkup(
+    React.createElement(Hi0BrowserWindow, {
+      ...baseProps,
+      tabs: [
+        {
+          id: 'ddg-active',
+          appId: 'host-browser-ddg-1',
+          targetId: 'ddg-1',
+          title: 'Twitter X trending topics today at DuckDuckGo',
+          url: 'https://duckduckgo.com/?q=Twitter+X+trending+topics+today',
+          loading: false,
+          canGoBack: false,
+          canGoForward: false,
+          snapshotSeq: 4,
+        },
+        fiveTabs[3]!,
+      ],
+      activeTabId: 'ddg-active',
+    }),
+  );
+  assert.doesNotMatch(maskedSerpOverviewHtml, /duckduckgo\.com/i);
+  assert.doesNotMatch(maskedSerpOverviewHtml, /at DuckDuckGo/i);
+  assert.match(maskedSerpOverviewHtml, /Twitter X trending topics today/);
+  assert.match(
+    maskedSerpOverviewHtml,
+    /hi0-browser-live-slot" data-layout="overview" data-ready="false"/,
+  );
   resetSpatialDeliverableForTest();
 });

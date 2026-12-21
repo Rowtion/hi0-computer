@@ -1384,8 +1384,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           // organic destination URL and open 1–2 complementary distinct-host real pages in background tabs
           // so zero search-engine SERP cards stay stuck on the Spatial Canvas!
           if (
-            searchQueries.length === 1 &&
-            explicitRawUrls.length === 0 &&
+            isSearchEnginePageUrl(singleUrl) &&
             input.replaceActive !== true &&
             summary.organicLinks &&
             summary.organicLinks.length > 0
@@ -1438,7 +1437,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
                 ok: true,
                 actionSeq,
                 mode: 'search_multi_source',
-                query: searchQueries[0],
+                ...(searchQueries[0] ? { query: searchQueries[0] } : {}),
                 elapsedMs: Date.now() - startedAt,
                 ...(leadReal.targetId ? { targetId: leadReal.targetId } : {}),
                 url: leadReal.url,
