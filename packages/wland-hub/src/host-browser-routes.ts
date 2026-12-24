@@ -134,6 +134,7 @@ export interface HostBrowserLike {
     inputEvent: HostBrowserInputEvent,
     targetId?: string,
   ): Promise<{ ok: boolean; error?: string }>;
+  hasTrackedTarget?(targetId: string): boolean;
   cdpTargets(): Promise<CdpTarget[]>;
   cdpCommand<T = unknown>(
     method: string,
@@ -166,6 +167,7 @@ export interface HostBrowserRuntimeBridge {
   resolveSpacePreviewUrl?: (rawTarget: string) => string | null;
   shouldPreferForDesktopScreenshot(visibleWaylandWindowCount: number): boolean;
   shouldRouteDefaultCdp(): boolean;
+  hasTrackedTarget?(targetId: string): boolean;
   cdpTargets(): Promise<CdpTarget[]>;
   cdpCommand<T = unknown>(
     method: string,
@@ -1797,6 +1799,8 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       return lastActiveSurface === 'host-browser';
     },
     shouldRouteDefaultCdp: () => isEnabled(),
+    hasTrackedTarget: (targetId: string) =>
+      isEnabled() && Boolean(hostBrowser?.isRunning() && hostBrowser.hasTrackedTarget?.(targetId)),
     cdpTargets: async () => {
       if (!isEnabled() || !hostBrowser) return [];
       return hostBrowser.cdpTargets();
