@@ -65,6 +65,7 @@ import {
   hubFetch,
   requestMcpViewerTokenRefresh,
 } from './lib/hub-auth';
+import { useWslInstaller } from './lib/use-wsl-installer';
 import {
   dismissSpatialDeliverable,
   useSpatialDeliverables,
@@ -87,6 +88,7 @@ export interface AgentStageIdentity {
 export interface StageBootstrapIssue {
   phase: 'error' | 'need_container_cli';
   runtimeEngine?: 'apple-container' | 'wsl2' | 'docker' | 'podman';
+  needsReboot?: boolean;
   error: string | null;
   errorCode: string | null;
   containerDownloadUrl?: string;
@@ -949,6 +951,19 @@ export function WlandStage({
     phase: 'idle' | 'downloading' | 'verifying' | 'opened' | 'error';
     percent: number;
   } | null>(null);
+  const isStageWslMissingCli =
+    bootstrapIssue?.phase === 'need_container_cli' &&
+    bootstrapIssue.runtimeEngine === 'wsl2';
+  const stageWsl = useWslInstaller({
+    enabled: isStageWslMissingCli,
+    bootstrap: bootstrapIssue,
+    onInstallDone: onRetryBootstrap,
+    onInstallFailed: () => {
+      if (bootstrapIssue?.containerDownloadUrl && onOpenExternalUrl) {
+        onOpenExternalUrl(bootstrapIssue.containerDownloadUrl);
+      }
+    },
+  });
   const stageRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const wlandRef = useRef<Wland | null>(null);
@@ -3512,15 +3527,19 @@ export function WlandStage({
 
       {bootstrapIssue && (!hasEverBeenReady || !isAgentControl) ? (() => {
           const isMissingCli = bootstrapIssue.phase === 'need_container_cli';
+          const isWslMissingCli = isMissingCli && bootstrapIssue.runtimeEngine === 'wsl2';
           const isSpaceConflict = Boolean(
             bootstrapIssue.error?.includes('SPACE_DIR_NOT_EMPTY') ||
               bootstrapIssue.error?.includes('SPACE_DIR_FORBIDDEN'),
           );
-          const message = isMissingCli
-            ? t('stage.status.needContainerCli')
-            : isSpaceConflict
-              ? t('stage.status.spaceConflict')
-              : t('stage.status.wakeFailed');
+          const message = isWslMissingCli
+            ? stageWsl.diagnosticText ||
+              (stageWsl.needsReboot ? t('onboarding.os.wslReboot') : t('onboarding.os.wslDesc'))
+            : isMissingCli
+              ? t('stage.status.needContainerCli')
+              : isSpaceConflict
+                ? t('stage.status.spaceConflict')
+                : t('stage.status.wakeFailed');
           return (
             <div className="hi0-stage-pill hi0-stage-pill--action" role="alert">
               <span
@@ -3577,7 +3596,28 @@ export function WlandStage({
                     {label}
                   </button>
                 );
-              })() : isMissingCli && bootstrapIssue.containerDownloadUrl && onOpenExternalUrl ? (
+              })() : isWslMissingCli ? (
+                stageWsl.needsReboot ? null : (() => {
+                  const label =
+                    stageWsl.phase === 'downloading'
+                      ? t('stage.status.downloadingEngine', { percent: stageWsl.percent })
+                      : stageWsl.phase === 'verifying'
+                        ? t('stage.status.verifyingEngine')
+                        : stageWsl.phase === 'installing' || stageWsl.busy
+                          ? t('onboarding.os.wslInstalling')
+                          : t('onboarding.os.wslBtn');
+                  return (
+                    <button
+                      type="button"
+                      className="hi0-pill-retry hi0-pill-retry--primary"
+                      disabled={stageWsl.busy}
+                      onClick={() => void stageWsl.startInstall()}
+                    >
+                      {label}
+                    </button>
+                  );
+                })()
+              ) : isMissingCli && bootstrapIssue.containerDownloadUrl && onOpenExternalUrl ? (
                 <button
                   type="button"
                   className="hi0-pill-retry hi0-pill-retry--primary"
@@ -3589,11 +3629,20 @@ export function WlandStage({
               {onRetryBootstrap ? (
                 <button
                   type="button"
-                  className="hi0-pill-retry"
+                  className={
+                    isWslMissingCli && stageWsl.needsReboot
+                      ? 'hi0-pill-retry hi0-pill-retry--primary'
+                      : 'hi0-pill-retry'
+                  }
                   disabled={retryingBootstrap}
-                  onClick={onRetryBootstrap}
+                  onClick={() => {
+                    if (isWslMissingCli) stageWsl.clearError();
+                    onRetryBootstrap();
+                  }}
                 >
-                  {t('stage.status.retry')}
+                  {isWslMissingCli && stageWsl.needsReboot
+                    ? t('onboarding.os.engineRecheck')
+                    : t('stage.status.retry')}
                 </button>
               ) : null}
             </div>

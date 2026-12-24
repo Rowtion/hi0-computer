@@ -18,6 +18,7 @@ import { selectSpaceDir } from '../settings/space-types';
 import { Hi0Wordmark } from '../components/Hi0BootLogo';
 import { SUPPORTED_LOCALES, useI18n, type MessageKey } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
+import { formatWslRowSub, useWslInstaller } from '../lib/use-wsl-installer';
 import { refreshManagedStatus } from '../managed-agent/useManagedAgent';
 import { applyMcpClientsPayload } from '../stores/mcp-clients-store';
 import { Badge } from '../ui';
@@ -55,14 +56,6 @@ interface AppleContainerInstallSnapshot {
   phase: 'idle' | 'downloading' | 'verifying' | 'opened' | 'error';
   percent: number;
   speedBps: number;
-  error: string | null;
-}
-
-interface WslInstallSnapshot {
-  phase: 'idle' | 'downloading' | 'verifying' | 'installing' | 'done' | 'needs_reboot' | 'error';
-  percent: number;
-  speedBps: number;
-  needsReboot: boolean;
   error: string | null;
 }
 
@@ -798,10 +791,7 @@ export function Hi0Onboarding({
   );
   const [bootstrapStartError, setBootstrapStartError] = useState<string | null>(null);
   const [appleInstaller, setAppleInstaller] = useState<AppleContainerInstallSnapshot | null>(null);
-  const [wslInstaller, setWslInstaller] = useState<WslInstallSnapshot | null>(null);
-  const wslDoneHandledRef = useRef(false);
   const [engineBusy, setEngineBusy] = useState(false);
-  const [wslNeedsReboot, setWslNeedsReboot] = useState(false);
   const [engineError, setEngineError] = useState<string | null>(null);
   const [hostClients, setHostClients] = useState<HostMcpClientStatus[]>([]);
   const [selectedClientIds, setSelectedClientIds] = useState<BuiltinClientId[]>([]);
@@ -1177,41 +1167,13 @@ export function Hi0Onboarding({
     [t],
   );
 
-  // Poll Windows WSL 2 streaming/parallel MSI installer status
-  useEffect(() => {
-    if (!open || !isNeedEngine || !isWslEngine) return;
-    let cancelled = false;
-    const pollWsl = async () => {
-      try {
-        const res = await hubFetch('/api/system/bootstrap/wsl');
-        if (!res.ok || cancelled) return;
-        const data = (await res.json()) as { ok?: boolean; installer?: WslInstallSnapshot };
-        if (cancelled || !data.ok || !data.installer) return;
-        setWslInstaller(data.installer);
-        if (data.installer.phase === 'error') {
-          setEngineError(data.installer.error || t('onboarding.os.sError'));
-          setEngineBusy(false);
-        } else if (data.installer.phase === 'needs_reboot') {
-          setWslNeedsReboot(true);
-          setEngineBusy(false);
-        } else if (data.installer.phase === 'done') {
-          setEngineBusy(false);
-          if (!wslDoneHandledRef.current) {
-            wslDoneHandledRef.current = true;
-            void triggerBootstrapStart();
-          }
-        }
-      } catch {
-        // Ignore transient errors
-      }
-    };
-    void pollWsl();
-    const timer = window.setInterval(() => void pollWsl(), 450);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [open, isNeedEngine, isWslEngine, t, triggerBootstrapStart]);
+  const wsl = useWslInstaller({
+    enabled: open && isNeedEngine && isWslEngine,
+    bootstrap,
+    onInstallDone: async () => {
+      await triggerBootstrapStart();
+    },
+  });
 
   const handleStartConfirm = useCallback(async () => {
     if (startingAction) return;
@@ -1266,46 +1228,14 @@ export function Hi0Onboarding({
   }, [startingAction, triggerBootstrapStart]);
 
   const handleInstallEngine = useCallback(async () => {
-    setEngineBusy(true);
-    setEngineError(null);
+    if (!isWslEngine) {
+      setEngineBusy(true);
+      setEngineError(null);
+    }
     try {
       if (isWslEngine) {
-        wslDoneHandledRef.current = false;
-        const res = await hubFetch('/api/system/bootstrap/install-wsl', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ async: true }),
-        });
-        const data = (await res.json().catch(() => ({ ok: false }))) as {
-          ok?: boolean;
-          installer?: WslInstallSnapshot;
-          needsReboot?: boolean;
-          error?: string;
-          output?: string;
-        };
-        if (data.ok && data.installer) {
-          setWslInstaller(data.installer);
-          if (data.installer.phase === 'needs_reboot') {
-            setWslNeedsReboot(true);
-            setEngineBusy(false);
-          } else if (data.installer.phase === 'done') {
-            wslDoneHandledRef.current = true;
-            setEngineBusy(false);
-            await triggerBootstrapStart();
-          } else if (data.installer.phase === 'error') {
-            setEngineError(data.installer.error || t('onboarding.os.sError'));
-            setEngineBusy(false);
-          }
-        } else if (data.needsReboot) {
-          setWslNeedsReboot(true);
-          setEngineBusy(false);
-        } else if (data.ok) {
-          setEngineBusy(false);
-          await triggerBootstrapStart();
-        } else {
-          setEngineError(data.error || data.output || t('onboarding.os.sError'));
-          setEngineBusy(false);
-        }
+        await wsl.startInstall();
+        return;
       } else if (isAppleEngine) {
         const res = await hubFetch('/api/system/bootstrap/install-apple-container', { method: 'POST' });
         const data = (await res.json().catch(() => ({ ok: false }))) as {
@@ -1327,10 +1257,12 @@ export function Hi0Onboarding({
         await triggerBootstrapStart();
       }
     } catch {
-      setEngineError(t('onboarding.os.sError'));
-      setEngineBusy(false);
+      if (!isWslEngine) {
+        setEngineError(t('onboarding.os.sError'));
+        setEngineBusy(false);
+      }
     }
-  }, [isAppleEngine, isWslEngine, t, triggerBootstrapStart]);
+  }, [isAppleEngine, isWslEngine, t, triggerBootstrapStart, wsl.startInstall]);
 
   const downloadPct = useMemo(
     () => resolveDownloadPercent(bootstrap, confirmed),
@@ -1393,17 +1325,24 @@ export function Hi0Onboarding({
       ? 'error'
       : 'active';
 
+  const wslInstaller = wsl.installer;
   const activeEngineSnap = isWslEngine ? wslInstaller : isAppleEngine ? appleInstaller : null;
   const activeEngineSpeed = formatSpeed(activeEngineSnap?.speedBps ?? 0);
   const row0Sub =
     row0State === 'warn'
-      ? activeEngineSnap?.phase === 'downloading'
-        ? activeEngineSpeed
-          ? `${Math.round(activeEngineSnap.percent)}% · ${activeEngineSpeed}`
-          : `${Math.round(activeEngineSnap.percent)}%`
-        : activeEngineSnap?.phase === 'verifying'
-          ? t('onboarding.os.subVerifying')
-          : t('onboarding.os.subNeedInstall')
+      ? isWslEngine
+        ? formatWslRowSub({
+            phase: wsl.phase,
+            percent: wsl.percent,
+            speedLabel: activeEngineSpeed,
+          })
+        : appleInstaller?.phase === 'downloading'
+          ? activeEngineSpeed
+            ? `${Math.round(appleInstaller.percent)}% · ${activeEngineSpeed}`
+            : `${Math.round(appleInstaller.percent)}%`
+          : appleInstaller?.phase === 'verifying'
+            ? t('onboarding.os.subVerifying')
+            : t('onboarding.os.subNeedInstall')
       : row0State === 'active'
         ? t('onboarding.os.subChecking')
         : '';
@@ -1494,20 +1433,23 @@ export function Hi0Onboarding({
           : t('onboarding.os.appleBtn');
 
   const wslBtnText =
-    wslInstaller?.phase === 'downloading'
-      ? `${t('onboarding.os.wslInstalling')} ${Math.round(wslInstaller.percent)}%`
-      : wslInstaller?.phase === 'verifying'
+    wsl.phase === 'downloading'
+      ? `${t('onboarding.os.wslInstalling')} ${wsl.percent}%`
+      : wsl.phase === 'verifying'
         ? t('onboarding.os.subVerifying')
-        : wslInstaller?.phase === 'installing' || engineBusy
+        : wsl.phase === 'installing' || wsl.busy
           ? t('onboarding.os.wslInstalling')
           : t('onboarding.os.wslBtn');
 
   const engineDescText = t(
     resolveEngineDescKey(engineState, {
-      wslNeedsReboot,
       appleInstallerPhase: appleInstaller?.phase,
+      wslNeedsReboot: wsl.needsReboot,
     }),
   );
+  const inlineEngineDescText = isWslEngine
+    ? wsl.diagnosticText || engineDescText
+    : engineError || engineDescText;
 
   useEffect(() => {
     if (!open) {
@@ -1858,17 +1800,20 @@ export function Hi0Onboarding({
                           <div className="hi0-os-ob__inline-inner">
                             <div className="hi0-os-ob__inline-box">
                               <p className="hi0-os-ob__inline-desc">
-                                {engineError ? engineError : engineDescText}
+                                {inlineEngineDescText}
                               </p>
                               <div className="hi0-os-ob__inline-actions">
                                 {shouldShowEngineRecheckAction(engineState, {
                                   appleInstallerPhase: appleInstaller?.phase,
-                                  wslNeedsReboot,
+                                  wslNeedsReboot: wsl.needsReboot,
                                 }) ? (
                                   <button
                                     type="button"
                                     className="hi0-os-ob__sm-btn"
-                                    onClick={() => void triggerBootstrapStart()}
+                                    onClick={() => {
+                                      if (isWslEngine) wsl.clearError();
+                                      void triggerBootstrapStart();
+                                    }}
                                   >
                                     {t('onboarding.os.engineRecheck')}
                                   </button>
@@ -1877,12 +1822,11 @@ export function Hi0Onboarding({
                                     type="button"
                                     className="hi0-os-ob__sm-btn"
                                     disabled={
-                                      engineBusy ||
-                                      appleInstaller?.phase === 'downloading' ||
-                                      appleInstaller?.phase === 'verifying' ||
-                                      wslInstaller?.phase === 'downloading' ||
-                                      wslInstaller?.phase === 'verifying' ||
-                                      wslInstaller?.phase === 'installing'
+                                      isWslEngine
+                                        ? wsl.busy
+                                        : engineBusy ||
+                                          appleInstaller?.phase === 'downloading' ||
+                                          appleInstaller?.phase === 'verifying'
                                     }
                                     onClick={() => void handleInstallEngine()}
                                   >
