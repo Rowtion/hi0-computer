@@ -102,6 +102,7 @@ test('Wave 2 P0: viewerToken enforces STRICT allowlist (403 on host-admin routes
     ['POST', '/api/users'],
     ['POST', '/api/space/select'],
     ['POST', '/api/space/switch'],
+    ['GET', '/api/activity'],
     ['GET', '/api/space/linked-folders'],
     ['DELETE', '/api/outputs'],
     ['POST', '/api/wallpaper'],
@@ -277,6 +278,11 @@ test('Wave 2 P0: viewerToken enforces STRICT allowlist (403 on host-admin routes
         `${label} GET /api/users`,
       );
       assert.equal(
+        (await fetch(`${hub.url}/api/activity`, { headers: hdr })).status,
+        403,
+        `${label} GET /api/activity`,
+      );
+      assert.equal(
         (
           await fetch(`${hub.url}/api/space/select`, {
             method: 'POST',
@@ -287,6 +293,34 @@ test('Wave 2 P0: viewerToken enforces STRICT allowlist (403 on host-admin routes
         403,
         `${label} POST /api/space/select`,
       );
+
+      // /ws/activity MUST reject scoped viewerToken grants with HTTP 403 (no upgrade / snapshot)
+      const wsStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
+        const ws = new WebSocket(
+          `${hub.url.replace(/^http/, 'ws')}/ws/activity?viewerToken=${encodeURIComponent(tok)}`,
+        );
+        const timer = setTimeout(() => {
+          ws.terminate();
+          rejectStatus(new Error(`${label} /ws/activity upgrade check timed out`));
+        }, 4000);
+        ws.once('open', () => {
+          clearTimeout(timer);
+          ws.terminate();
+          rejectStatus(new Error(`${label} viewerToken unexpectedly upgraded /ws/activity`));
+        });
+        ws.once('unexpected-response', (_req, res) => {
+          clearTimeout(timer);
+          const code = res.statusCode ?? 0;
+          res.resume();
+          ws.terminate();
+          resolveStatus(code);
+        });
+        ws.once('error', (err) => {
+          clearTimeout(timer);
+          rejectStatus(err);
+        });
+      });
+      assert.equal(wsStatus, 403, `${label} WS /ws/activity must reject with 403`);
 
       // Whitelisted read-only + POST /api/space/preview-url succeed for both
       assert.equal((await fetch(`${hub.url}/api/status`, { headers: hdr })).status, 200);
@@ -325,6 +359,19 @@ test('Wave 2 P0: viewerToken enforces STRICT allowlist (403 on host-admin routes
       body: JSON.stringify({ url: 'https://example.com' }),
     });
     assert.equal(roNav.status, 403);
+
+    // Full Hub sessionToken MUST still upgrade /ws/activity and receive activity.snapshot
+    const sessionActivityWs = await connectControlWs(
+      `${hub.url.replace(/^http/, 'ws')}/ws/activity?sessionToken=${encodeURIComponent(hub.sessionToken)}`,
+      hub.url,
+    );
+    try {
+      const snapshot = await sessionActivityWs.nextJson((m) => m.type === 'activity.snapshot');
+      assert.equal(snapshot.type, 'activity.snapshot');
+      assert.ok(Array.isArray(snapshot.entries));
+    } finally {
+      sessionActivityWs.close();
+    }
   } finally {
     await hub.close();
     rmSync(tmpDir, { recursive: true, force: true });

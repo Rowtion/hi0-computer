@@ -1,14 +1,20 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
+  chmodSync,
   closeSync,
+  constants,
   createReadStream,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
+  read,
   readdirSync,
+  renameSync,
   unlinkSync,
   utimesSync,
+  write,
   type Stats,
 } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -36,9 +42,62 @@ import { readSafeSpaceSpreadsheet } from '../spreadsheet-preview.js';
 import type { VmStatus } from '../vm-driver.js';
 
 const execFileAsync = promisify(execFile);
+const readAsync = promisify(read);
+const writeAsync = promisify(write);
 
 export const THUMB_CACHE_MAX_FILES = 200;
 export const THUMB_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const MAX_THUMB_SOURCE_BYTES = 64 * 1024 * 1024;
+const THUMB_STAGING_DIR_NAME = '.staging';
+const THUMB_COPY_CHUNK_BYTES = 64 * 1024;
+
+function ensurePrivateThumbDir(dirPath: string): void {
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  const st = lstatSync(dirPath);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error('Thumbnail directory is not a regular directory');
+  }
+  if (process.platform !== 'win32') {
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      throw new Error('Thumbnail directory is not owned by current user');
+    }
+    chmodSync(dirPath, 0o700);
+  }
+}
+
+async function copyFdToPrivateTempFile(
+  sourceFd: number,
+  destPath: string,
+  maxBytes: number,
+): Promise<void> {
+  const openFlags =
+    constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0);
+  const destFd = openSync(destPath, openFlags, 0o600);
+  try {
+    const chunk = Buffer.allocUnsafe(Math.min(THUMB_COPY_CHUNK_BYTES, Math.max(1, maxBytes)));
+    let bytesCopied = 0;
+    while (bytesCopied < maxBytes) {
+      const toRead = Math.min(chunk.length, maxBytes - bytesCopied);
+      const { bytesRead } = await readAsync(sourceFd, chunk, 0, toRead, bytesCopied);
+      if (bytesRead <= 0) break;
+      let offset = 0;
+      while (offset < bytesRead) {
+        const { bytesWritten } = await writeAsync(destFd, chunk, offset, bytesRead - offset);
+        if (bytesWritten <= 0) {
+          throw new Error('Short write while staging thumbnail source');
+        }
+        offset += bytesWritten;
+      }
+      bytesCopied += bytesRead;
+    }
+  } finally {
+    try {
+      closeSync(destFd);
+    } catch {
+      // Ignore close error
+    }
+  }
+}
 
 /**
  * Enforce an LRU cap (max file count & total byte budget) on `thumb-cache/`
@@ -58,6 +117,9 @@ export function pruneThumbCacheDir(
   const items: Array<{ fullPath: string; mtimeMs: number; size: number }> = [];
   let totalBytes = 0;
   for (const name of names) {
+    if (name === THUMB_STAGING_DIR_NAME || name.startsWith('.') || name.endsWith('.tmp')) {
+      continue;
+    }
     const fullPath = join(thumbDir, name);
     try {
       const st = lstatSync(fullPath);
@@ -218,7 +280,7 @@ export function streamFileWithPipeline(
     ...baseHeaders,
     'Content-Length': effectiveSize,
   });
-  pipeline(createReadStream('', { fd: openFd, autoClose: true }), res, () => {});
+  pipeline(createReadStream('', { fd: openFd, autoClose: true, start: 0 }), res, () => {});
 }
 
 export interface PendingFolderLinkItem {
@@ -279,6 +341,7 @@ export function createSpaceRouteHandler(deps: {
   getLastHumanClientId: () => string;
   onSpaceSelected: (spaceDir: string) => Promise<void> | void;
   openInFinder: (args: string[]) => Promise<void>;
+  runSips?: (args: string[], options: { timeout: number }) => Promise<void>;
   makeStateEvent: () => HubServerEvent;
   broadcastControlEvent: (ev: HubServerEvent) => void;
   broadcastActivityEvent: (ev: ActivityStreamEvent) => void;
@@ -703,8 +766,9 @@ export function createSpaceRouteHandler(deps: {
             return true;
           }
           const thumbCapable =
-            process.platform === 'darwin' &&
+            (process.platform === 'darwin' || Boolean(deps.runSips)) &&
             st.size > 48 * 1024 &&
+            st.size <= MAX_THUMB_SOURCE_BYTES &&
             ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tiff', '.tif'].includes(ext);
 
           let servePath = target;
@@ -712,44 +776,89 @@ export function createSpaceRouteHandler(deps: {
           let serveStats = st;
           let serveFd = targetFd;
           if (thumbCapable) {
-            const thumbDir = deps.baseDataDir
-              ? join(resolve(deps.baseDataDir), 'thumb-cache')
-              : join(osTmpdir(), 'hi0-thumb-cache');
-            mkdirSync(thumbDir, { recursive: true });
-            const hash = createHash('sha1')
-              .update(`${target}:${Math.round(st.mtimeMs)}:${st.size}:${maxDim}`)
-              .digest('hex');
-            const outExt = ext === '.jpg' || ext === '.jpeg' ? 'jpg' : 'png';
-            const cachedPath = join(thumbDir, `${hash}.${outExt}`);
-            if (!existsSync(cachedPath)) {
-              try {
-                await execFileAsync('sips', ['-Z', String(maxDim), target, '--out', cachedPath], {
-                  timeout: 4_000,
-                });
-                pruneThumbCacheDir(thumbDir);
-              } catch {
-                // Fall back to original file
+            try {
+              const thumbDir = deps.baseDataDir
+                ? join(resolve(deps.baseDataDir), 'thumb-cache')
+                : join(osTmpdir(), 'hi0-thumb-cache');
+              ensurePrivateThumbDir(thumbDir);
+              const hash = createHash('sha1')
+                .update(`${target}:${Math.round(st.mtimeMs)}:${st.size}:${maxDim}`)
+                .digest('hex');
+              const outExt = ext === '.jpg' || ext === '.jpeg' ? 'jpg' : 'png';
+              const cachedPath = join(thumbDir, `${hash}.${outExt}`);
+              if (!existsSync(cachedPath)) {
+                const stagingDir = join(thumbDir, THUMB_STAGING_DIR_NAME);
+                ensurePrivateThumbDir(stagingDir);
+                const nonce = randomBytes(12).toString('hex');
+                const stagingInputPath = join(stagingDir, `in-${nonce}${ext}`);
+                const stagingOutputPath = join(stagingDir, `out-${nonce}.${outExt}`);
+                try {
+                  await copyFdToPrivateTempFile(
+                    targetFd,
+                    stagingInputPath,
+                    Math.min(st.size, MAX_THUMB_SOURCE_BYTES),
+                  );
+                  const sipsArgs = [
+                    '-Z',
+                    String(maxDim),
+                    stagingInputPath,
+                    '--out',
+                    stagingOutputPath,
+                  ];
+                  if (deps.runSips) {
+                    await deps.runSips(sipsArgs, { timeout: 4_000 });
+                  } else {
+                    await execFileAsync('sips', sipsArgs, { timeout: 4_000 });
+                  }
+                  const outStat = lstatSync(stagingOutputPath);
+                  if (!outStat.isSymbolicLink() && outStat.isFile() && outStat.size > 0) {
+                    if (process.platform !== 'win32') {
+                      try {
+                        chmodSync(stagingOutputPath, 0o600);
+                      } catch {
+                        // Non-fatal
+                      }
+                    }
+                    renameSync(stagingOutputPath, cachedPath);
+                    pruneThumbCacheDir(thumbDir);
+                  }
+                } catch {
+                  // Fall back to original safely opened fd
+                } finally {
+                  try {
+                    unlinkSync(stagingInputPath);
+                  } catch {
+                    // Ignore cleanup race
+                  }
+                  try {
+                    unlinkSync(stagingOutputPath);
+                  } catch {
+                    // Already renamed or never created
+                  }
+                }
+              } else {
+                try {
+                  const now = new Date();
+                  utimesSync(cachedPath, now, now);
+                } catch {
+                  // Non-fatal LRU mtime touch
+                }
               }
-            } else {
-              try {
-                const now = new Date();
-                utimesSync(cachedPath, now, now);
-              } catch {
-                // Non-fatal LRU mtime touch
+              if (existsSync(cachedPath)) {
+                try {
+                  const cachedOpen = safeOpenRegularFileNoFollow(cachedPath);
+                  closeSync(targetFd);
+                  targetFd = cachedOpen.fd;
+                  serveFd = cachedOpen.fd;
+                  serveStats = cachedOpen.stats;
+                  servePath = cachedPath;
+                  serveMime = outExt === 'jpg' ? 'image/jpeg' : 'image/png';
+                } catch {
+                  // Keep original safely opened fd
+                }
               }
-            }
-            if (existsSync(cachedPath)) {
-              try {
-                const cachedOpen = safeOpenRegularFileNoFollow(cachedPath);
-                closeSync(targetFd);
-                targetFd = cachedOpen.fd;
-                serveFd = cachedOpen.fd;
-                serveStats = cachedOpen.stats;
-                servePath = cachedPath;
-                serveMime = outExt === 'jpg' ? 'image/jpeg' : 'image/png';
-              } catch {
-                // Keep original safely opened fd
-              }
+            } catch {
+              // Fall back to original safely opened fd if thumbDir setup fails
             }
           }
           targetFd = null; // Ownership transferred to streamFileWithPipeline

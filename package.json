@@ -31,6 +31,7 @@
     "hi0:init": "node packages/wland-hub/dist/hi0-cli.js init",
     "hi0:uninstall": "node packages/wland-hub/dist/hi0-cli.js uninstall",
     "verify:release": "node scripts/verify-release.mjs",
+    "release:manifest": "node scripts/generate-release-manifest.mjs",
     "verify:fx": "node scripts/verify-fx.mjs",
     "verify:managed": "node scripts/verify-fx.mjs --mode managed",
     "mac:build": "bash apps/mac-shell/build.sh",

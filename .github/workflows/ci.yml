@@ -51,9 +51,25 @@ jobs:
       - name: Typecheck workspace
         run: pnpm typecheck
 
-      - name: Typecheck macOS native shell (Swift)
+      - name: Verify offline release contract
+        run: pnpm verify:release --offline
+
+      - name: Build macOS native shell (Hi0.app)
         if: runner.os == 'macOS'
-        run: swiftc -typecheck -target arm64-apple-macosx15.0 -framework Cocoa -framework WebKit -framework AVFoundation apps/mac-shell/Sources/main.swift
+        env:
+          HI0_BUNDLE_RUNTIME: '0'
+        run: pnpm mac:build
+
+      - name: Verify macOS app bundle signature & version
+        if: runner.os == 'macOS'
+        run: |
+          codesign --verify --deep --strict dist/Hi0.app
+          expected_version="$(node -p "require('./package.json').version")"
+          plist_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/Hi0.app/Contents/Info.plist)"
+          if [[ "$plist_version" != "$expected_version" ]]; then
+            echo "Info.plist CFBundleShortVersionString ($plist_version) does not match package.json version ($expected_version)" >&2
+            exit 1
+          fi
 
       - name: Allow Chromium user-namespace sandbox on Ubuntu 24.04 runners
         if: runner.os == 'Linux'

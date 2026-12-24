@@ -50,7 +50,7 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             apps/win-shell/target
-          key: win-smoke-cargo-${{ hashFiles('apps/win-shell/Cargo.toml') }}
+          key: win-smoke-cargo-${{ hashFiles('apps/win-shell/Cargo.toml', 'apps/win-shell/Cargo.lock') }}
           restore-keys: |
             win-smoke-cargo-
 

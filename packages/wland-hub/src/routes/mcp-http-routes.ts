@@ -465,14 +465,57 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
     }
 
     if (req.method === 'DELETE') {
+      const queryUser = (url.searchParams.get('user') ?? '').trim();
+      const headerUser =
+        typeof req.headers['x-hi0-user'] === 'string' ? req.headers['x-hi0-user'].trim() : '';
+      const explicitClient =
+        typeof req.headers['x-hi0-client'] === 'string' ? req.headers['x-hi0-client'].trim() : '';
+      const callerIdentity = queryUser || headerUser || explicitClient || '';
+      const auth = authenticateCaller(req, url, callerIdentity, true);
+      if (!auth.ok) {
+        deps.sendJson(res, auth.status, {
+          ok: false,
+          error: { code: 'ACTION_BLOCKED', message: auth.message },
+        });
+        return true;
+      }
+
       const sessionHeader = req.headers['mcp-session-id'];
       const sid = typeof sessionHeader === 'string' ? sessionHeader.trim() : '';
       if (sid) {
+        const isAdmin = Boolean(auth.trustedInternalAdmin || auth.user.role === 'admin');
         const meta = httpMcpSessions.get(sid);
-        httpMcpSessions.delete(sid);
-        deps.mcpApp?.revokeSession(sid);
-        if (!meta?.logicalSessionId) {
+        if (meta) {
+          if (meta.userId !== auth.user.id && !isAdmin) {
+            deps.sendJson(res, 403, {
+              ok: false,
+              error: {
+                code: 'ACTION_BLOCKED',
+                message: 'Cannot revoke an MCP session owned by another user.',
+              },
+            });
+            return true;
+          }
+          httpMcpSessions.delete(sid);
+          deps.mcpApp?.revokeSession(sid);
+          if (!meta.logicalSessionId) {
+            deps.sessionTracker.endSessionBucket(sid);
+          }
+        } else if (isAdmin || sid === auth.user.id) {
+          deps.mcpApp?.revokeSession(sid);
           deps.sessionTracker.endSessionBucket(sid);
+        } else {
+          const targetUser = deps.osUsers.get(sid);
+          if (targetUser && targetUser.id !== auth.user.id) {
+            deps.sendJson(res, 403, {
+              ok: false,
+              error: {
+                code: 'ACTION_BLOCKED',
+                message: 'Cannot revoke an MCP session owned by another user.',
+              },
+            });
+            return true;
+          }
         }
       }
       res.writeHead(204);
@@ -507,25 +550,10 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
       const explicitClient =
         typeof req.headers['x-hi0-client'] === 'string' ? req.headers['x-hi0-client'].trim() : '';
 
-      if (method === 'notifications/cancelled') {
-        const reqId = params.requestId;
-        if (reqId !== undefined && reqId !== null) {
-          const candidates = sessionId
-            ? [`${sessionId}:${String(reqId)}`, `:${String(reqId)}`]
-            : [`:${String(reqId)}`];
-          for (const key of candidates) {
-            const ctrl = inFlightHttpCalls.get(key);
-            if (ctrl && !ctrl.signal.aborted) {
-              ctrl.abort(new Error('MCP request cancelled by client'));
-            }
-          }
-        }
-        res.writeHead(202);
-        res.end();
-        return true;
-      }
-
-      if (method === 'notifications/initialized' || method.startsWith('notifications/')) {
+      if (
+        method === 'notifications/initialized' ||
+        (method.startsWith('notifications/') && method !== 'notifications/cancelled')
+      ) {
         res.writeHead(202);
         res.end();
         return true;
@@ -646,7 +674,12 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
       }
 
       const sessionMeta = sessionId ? httpMcpSessions.get(sessionId) : undefined;
-      const callerIdentity = queryUser || headerUser || sessionMeta?.userId || explicitClient || '';
+      const callerIdentity =
+        queryUser ||
+        headerUser ||
+        (method === 'notifications/cancelled' ? '' : sessionMeta?.userId) ||
+        explicitClient ||
+        '';
       const auth = authenticateCaller(req, url, callerIdentity, false);
       if (!auth.ok) {
         deps.sendJson(res, auth.status, {
@@ -664,6 +697,35 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
           ? deps.osUsers.claimAutoName?.(auth.user.id, explicitClient)
           : null) ?? auth.user;
       deps.osUsers.touch(authenticatedUser.id, false);
+
+      if (method === 'notifications/cancelled') {
+        const isAdmin = Boolean(auth.trustedInternalAdmin || authenticatedUser.role === 'admin');
+        if (sessionMeta && sessionMeta.userId !== authenticatedUser.id && !isAdmin) {
+          deps.sendJson(res, 403, {
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: -32001,
+              message: 'Cannot cancel requests belonging to another user session.',
+            },
+          });
+          return true;
+        }
+        const reqId = params.requestId;
+        if (reqId !== undefined && reqId !== null) {
+          const targetUserId = sessionMeta && isAdmin ? sessionMeta.userId : authenticatedUser.id;
+          const key = sessionId
+            ? `${targetUserId}:${sessionId}:${String(reqId)}`
+            : `${authenticatedUser.id}::${String(reqId)}`;
+          const ctrl = inFlightHttpCalls.get(key);
+          if (ctrl && !ctrl.signal.aborted) {
+            ctrl.abort(new Error('MCP request cancelled by client'));
+          }
+        }
+        res.writeHead(202);
+        res.end();
+        return true;
+      }
 
       if (method === 'tools/list') {
         deps.touchExternalAgentIdleTimer();
@@ -800,7 +862,8 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         const clientName = sessionMeta?.clientName || explicitClient || resolvedUserId;
         const hostProfile = sessionMeta?.mcpAppHostProfile ?? 'none';
 
-        const trackingKeys = hasId && id !== null ? [`${sessionId}:${String(id)}`] : [];
+        const trackingKeys =
+          hasId && id !== null ? [`${resolvedUserId}:${sessionId}:${String(id)}`] : [];
         const abortScope = createRequestAbortScope(req, res, trackingKeys);
         let dispatched: Awaited<ReturnType<typeof dispatchMcpTool>>;
         try {

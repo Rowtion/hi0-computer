@@ -3,7 +3,6 @@ name: Build & Test Windows Release
 on:
   push:
     branches: [main, feat/windows]
-    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -11,7 +10,7 @@ on:
       build_runtime_image:
         description: 'Build & export linux/amd64 runtime image (WSL2 rootfs + OCI tar)'
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
@@ -49,6 +48,9 @@ jobs:
       - name: Build & Typecheck workspace
         run: pnpm build && pnpm typecheck
 
+      - name: Verify offline release contract
+        run: pnpm verify:release --offline
+
       - name: Run unit tests on Windows
         shell: pwsh
         env:
@@ -66,6 +68,10 @@ jobs:
     name: Build Hi0 Windows x64 Installer
     runs-on: windows-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
 
@@ -82,6 +88,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/win-shell
+          key: x86_64-pc-windows-msvc
 
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
@@ -117,6 +129,16 @@ jobs:
         shell: pwsh
         run: pwsh -File scripts/e2e-win-smoke.ps1
 
+      - name: Attest Windows x64 installer and portable ZIP provenance
+        if: >-
+          github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/Hi0-*-win-x64-setup.exe
+            dist/Hi0-*-win-x64-portable.zip
+
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -124,6 +146,7 @@ jobs:
           path: |
             dist/Hi0-*-win-x64-setup.exe
             dist/Hi0-*-win-x64-portable.zip
+            dist/SHA256SUMS.txt
           retention-days: 3
           if-no-files-found: error
 
@@ -144,28 +167,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     needs: [test-container]
-    if: github.event_name != 'pull_request' || github.event.inputs.build_runtime_image == 'true'
-    permissions:
-      contents: write
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.build_runtime_image)
     steps:
       - uses: actions/checkout@v4
-
-      - name: Run container Python unit tests
-        env:
-          PYTHONDONTWRITEBYTECODE: '1'
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s container/tests -v
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
       - name: Build hi0-runtime:v1 (linux/amd64)
-        run: |
-          docker buildx build \
-            --platform linux/amd64 \
-            --load \
-            -f container/Containerfile \
-            -t hi0-runtime:v1 \
-            container
+        uses: docker/build-push-action@v6
+        with:
+          context: container
+          file: container/Containerfile
+          platforms: linux/amd64
+          tags: hi0-runtime:v1
+          load: true
+          cache-from: type=gha,scope=runtime-amd64
+          cache-to: type=gha,mode=max,scope=runtime-amd64
 
       - name: Smoke-test amd64 binaries, Mesa D3D12 GPU driver & WSL2 hardening inside image
         run: |
@@ -229,16 +247,54 @@ jobs:
           PY
           cat dist/release/runtime/v1/manifest.json
 
-      - name: Publish amd64 runtime mirror on manual dispatch
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify runtime checksums and manifest digests
         run: |
-          gh release upload runtime-v1-amd64 \
-            dist/release/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz \
-            dist/release/runtime/v1/hi0-runtime-v1-amd64.tar \
-            dist/release/runtime/v1/manifest.json \
-            --clobber
+          (
+            cd dist/release/runtime/v1
+            sha256sum -c hi0-runtime-v1-amd64.tar.sha256 hi0-runtime-v1-amd64-rootfs.tar.gz.sha256
+          )
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          out_dir = Path("dist/release/runtime/v1")
+          manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+          platforms = manifest.get("platforms") or {}
+
+          expected = [
+              ("linux/amd64:oci", "hi0-runtime-v1-amd64.tar"),
+              ("linux/amd64:wsl-rootfs", "hi0-runtime-v1-amd64-rootfs.tar.gz"),
+          ]
+
+          for platform_key, filename in expected:
+              sidecar_path = out_dir / f"{filename}.sha256"
+              sidecar_line = sidecar_path.read_text(encoding="utf-8").strip()
+              parts = sidecar_line.split()
+              assert len(parts) == 2, f"Unexpected sidecar format in {sidecar_path}: {sidecar_line!r}"
+              sidecar_sha, sidecar_name = parts
+              assert sidecar_name == filename, f"Sidecar filename mismatch in {sidecar_path}: {sidecar_name!r} != {filename!r}"
+              manifest_sha = (platforms.get(platform_key) or {}).get("sha256")
+              assert manifest_sha, f"Missing sha256 for {platform_key} in manifest.json"
+              assert sidecar_sha == manifest_sha, (
+                  f"Digest mismatch for {filename} ({platform_key}): "
+                  f"sidecar={sidecar_sha} != manifest={manifest_sha}"
+              )
+              print(f"Verified {filename} ({platform_key}): {sidecar_sha}")
+          PY
+
+      - name: Upload linux/amd64 runtime release assets artifact
+        if: github.event_name == 'workflow_dispatch' && inputs.build_runtime_image
+        uses: actions/upload-artifact@v4
+        with:
+          name: hi0-runtime-linux-amd64-release-assets
+          path: |
+            dist/release/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz
+            dist/release/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz.sha256
+            dist/release/runtime/v1/hi0-runtime-v1-amd64.tar
+            dist/release/runtime/v1/hi0-runtime-v1-amd64.tar.sha256
+            dist/release/runtime/v1/manifest.json
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Upload linux/amd64 runtime manifest artifact
         uses: actions/upload-artifact@v4
@@ -247,3 +303,81 @@ jobs:
           path: dist/release/runtime/v1/manifest.json
           retention-days: 3
           if-no-files-found: error
+
+  publish-runtime-amd64:
+    name: Publish Linux amd64 Runtime Release Assets
+    runs-on: ubuntu-latest
+    needs: [build-runtime-amd64]
+    if: github.event_name == 'workflow_dispatch' && inputs.build_runtime_image
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download linux/amd64 runtime release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: hi0-runtime-linux-amd64-release-assets
+          path: release-assets
+
+      - name: Verify SHA-256 checksums against manifest.json
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+
+          asset_dir = "release-assets"
+          manifest_path = os.path.join(asset_dir, "manifest.json")
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              manifest = json.load(f)
+
+          platforms = manifest.get("platforms") or {}
+          expected_assets = {
+              "linux/amd64:oci": "hi0-runtime-v1-amd64.tar",
+              "linux/amd64:wsl-rootfs": "hi0-runtime-v1-amd64-rootfs.tar.gz",
+          }
+
+          for platform_key, filename in expected_assets.items():
+              entry = platforms.get(platform_key)
+              assert isinstance(entry, dict), f"missing {platform_key} in manifest.json"
+              expected_sha = entry.get("sha256")
+              assert isinstance(expected_sha, str) and len(expected_sha) == 64, (
+                  f"invalid sha256 for {platform_key}"
+              )
+              file_path = os.path.join(asset_dir, filename)
+              assert os.path.isfile(file_path), f"missing asset file {file_path}"
+              h = hashlib.sha256()
+              with open(file_path, "rb") as af:
+                  for chunk in iter(lambda: af.read(1024 * 1024), b""):
+                      h.update(chunk)
+              actual_sha = h.hexdigest()
+              assert actual_sha == expected_sha, (
+                  f"SHA-256 mismatch for {filename}: expected {expected_sha}, got {actual_sha}"
+              )
+              expected_size = entry.get("sizeBytes")
+              if expected_size is not None:
+                  actual_size = os.path.getsize(file_path)
+                  assert actual_size == expected_size, (
+                      f"Size mismatch for {filename}: expected {expected_size}, got {actual_size}"
+                  )
+              print(f"Verified {filename} ({platform_key}): sha256={actual_sha}")
+          PY
+
+      - name: Attest Linux amd64 runtime build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/hi0-runtime-v1-amd64.tar
+            release-assets/hi0-runtime-v1-amd64-rootfs.tar.gz
+
+      - name: Publish amd64 runtime mirror to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload runtime-v1-amd64 \
+            --repo "${GITHUB_REPOSITORY}" \
+            release-assets/hi0-runtime-v1-amd64-rootfs.tar.gz \
+            release-assets/hi0-runtime-v1-amd64-rootfs.tar.gz.sha256 \
+            release-assets/hi0-runtime-v1-amd64.tar \
+            release-assets/hi0-runtime-v1-amd64.tar.sha256 \
+            release-assets/manifest.json \
+            --clobber

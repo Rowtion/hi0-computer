@@ -410,6 +410,8 @@ export interface HubServerOptions {
   /** Optional sink for native desktop shell control commands (`__HI0_SHELL_CMD__ ...`). */
   onShellCommand?: (line: string) => void;
   openInFinder?: (args: string[]) => Promise<void>;
+  /** Optional override for macOS `sips` thumbnail generation (used in isolated tests). */
+  runSips?: (args: string[], options: { timeout: number }) => Promise<void>;
   /** Additional allowed HTTP Host patterns (exact host, `.suffix`, or `*`). */
   allowedHosts?: string[];
   /** Additional allowed Origin hostname patterns (exact host, `.suffix`, or `*`). */
@@ -2222,6 +2224,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       );
     },
     openInFinder,
+    runSips: options.runSips,
     makeStateEvent,
     broadcastControlEvent,
     broadcastActivityEvent,

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   existsSync,
+  lstatSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -10,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { WebSocket } from 'ws';
 import { ActivitySessionTracker } from '../src/activity.js';
@@ -18,6 +19,7 @@ import { MacAppUpdater } from '../src/app-updater.js';
 import { InputArbiter } from '../src/arbiter.js';
 import { applyTargetedFileEdits } from '../src/file-edit.js';
 import { createMcpRuntime, type McpVmController } from '../src/mcp-runtime.js';
+import { pruneThumbCacheDir } from '../src/routes/space-routes.js';
 import { createHubServer } from '../src/server.js';
 import { type RuntimeBootstrapDriver, RuntimeBootstrapManager } from '../src/runtime-bootstrap.js';
 import type { ShadowCompositor } from '../src/shadow-compositor.js';
@@ -795,5 +797,169 @@ test('Hub runMcpTool ui_screenshot rejects symlinked workspace/out directory', a
     await hub.close();
     rmSync(dir, { recursive: true, force: true });
     rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('/api/space/thumb stages pinned fd bytes into private temp file before sips, cleans up, and falls back on sips error', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sec-thumb-sips-'));
+  const spaceDir = join(dir, 'space');
+  const spaceConfig = new SpaceConfigManager(dir);
+  spaceConfig.selectSpace(spaceDir);
+  mkdirSync(join(spaceDir, 'out'), { recursive: true });
+
+  // > 48 KiB so thumbCapable triggers
+  const okPayload = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(60 * 1024, 0x41),
+  ]);
+  const okTargetPath = join(spaceDir, 'out', 'large.png');
+  writeFileSync(okTargetPath, okPayload);
+
+  const failPayload = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(60 * 1024, 0x42),
+  ]);
+  const failTargetPath = join(spaceDir, 'out', 'fail.png');
+  writeFileSync(failTargetPath, failPayload);
+
+  const fakeThumbBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xde, 0xad, 0xbe, 0xef]);
+  const sipsInvocations: Array<{
+    args: string[];
+    inputPath: string;
+    outputPath: string;
+    stagedBytes: Buffer;
+    inputMode: number;
+    stagingDirMode: number;
+    thumbDirMode: number;
+  }> = [];
+
+  const mockBootstrap = new RuntimeBootstrapManager({
+    driver: {
+      image: 'hi0-runtime:v1',
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return true;
+      },
+      async loadImageArchive() {},
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
+    },
+    cacheDir: join(dir, 'cache'),
+  });
+
+  let shouldFailSips = false;
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    baseDataDir: dir,
+    spaceConfig,
+    workspaceDir: spaceDir,
+    bootstrap: mockBootstrap,
+    runSips: async (args) => {
+      const inputPath = args[2];
+      const outputPath = args[4];
+      const inputStat = lstatSync(inputPath);
+      const stagingDirStat = lstatSync(dirname(inputPath));
+      const thumbDirStat = lstatSync(dirname(dirname(inputPath)));
+      sipsInvocations.push({
+        args,
+        inputPath,
+        outputPath,
+        stagedBytes: readFileSync(inputPath),
+        inputMode: inputStat.mode & 0o777,
+        stagingDirMode: stagingDirStat.mode & 0o777,
+        thumbDirMode: thumbDirStat.mode & 0o777,
+      });
+      if (shouldFailSips) {
+        // Simulate partial output left behind before sips crashes
+        writeFileSync(outputPath, Buffer.from('partial'));
+        throw new Error('simulated sips failure');
+      }
+      writeFileSync(outputPath, fakeThumbBytes);
+    },
+  });
+
+  try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const resolvedSpaceDir = resolve(spaceDir);
+    const resolvedThumbDir = join(resolve(dir), 'thumb-cache');
+
+    // 1. Happy path: sips receives private staging input outside spaceDir and temp files are cleaned up
+    const res1 = await fetch(`${hub.url}/api/space/thumb?path=out/large.png&w=240`, {
+      headers: authHeaders,
+    });
+    assert.equal(res1.status, 200);
+    const body1 = Buffer.from(await res1.arrayBuffer());
+    assert.deepEqual(body1, fakeThumbBytes);
+    assert.equal(sipsInvocations.length, 1);
+
+    const inv1 = sipsInvocations[0];
+    assert.equal(inv1.args[0], '-Z');
+    assert.equal(inv1.args[1], '240');
+    assert.equal(inv1.args[3], '--out');
+    assert.notEqual(resolve(inv1.inputPath), resolve(okTargetPath));
+    assert.equal(resolve(inv1.inputPath).startsWith(resolvedSpaceDir), false);
+    assert.equal(resolve(inv1.inputPath).startsWith(join(resolvedThumbDir, '.staging')), true);
+    assert.equal(inv1.inputPath.endsWith('.png'), true);
+    assert.equal(resolve(inv1.outputPath).startsWith(join(resolvedThumbDir, '.staging')), true);
+    assert.deepEqual(inv1.stagedBytes, okPayload);
+    if (process.platform !== 'win32') {
+      assert.equal(inv1.inputMode, 0o600);
+      assert.equal(inv1.stagingDirMode, 0o700);
+      assert.equal(inv1.thumbDirMode, 0o700);
+    }
+    assert.equal(
+      existsSync(inv1.inputPath),
+      false,
+      'staging input temp file must be deleted after sips',
+    );
+    assert.equal(
+      existsSync(inv1.outputPath),
+      false,
+      'staging output temp file must be moved/deleted',
+    );
+
+    // 2. Error fallback path: sips failure still deletes staging files and streams full original targetFd
+    shouldFailSips = true;
+    const res2 = await fetch(`${hub.url}/api/space/thumb?path=out/fail.png&w=240`, {
+      headers: authHeaders,
+    });
+    assert.equal(res2.status, 200);
+    const body2 = Buffer.from(await res2.arrayBuffer());
+    assert.deepEqual(body2, failPayload);
+    assert.equal(sipsInvocations.length, 2);
+
+    const inv2 = sipsInvocations[1];
+    assert.notEqual(resolve(inv2.inputPath), resolve(failTargetPath));
+    assert.equal(
+      existsSync(inv2.inputPath),
+      false,
+      'staging input temp file must be deleted on sips error',
+    );
+    assert.equal(
+      existsSync(inv2.outputPath),
+      false,
+      'partial staging output must be deleted on sips error',
+    );
+
+    // 3. pruneThumbCacheDir ignores .staging directory and .tmp files
+    const stagingFile = join(resolvedThumbDir, '.staging', 'active-in.png');
+    const tmpFile = join(resolvedThumbDir, 'inflight.png.tmp');
+    writeFileSync(stagingFile, Buffer.alloc(512, 1));
+    writeFileSync(tmpFile, Buffer.alloc(512, 2));
+    pruneThumbCacheDir(resolvedThumbDir, 0, 0);
+    assert.equal(
+      existsSync(stagingFile),
+      true,
+      'pruneThumbCacheDir must not delete files inside .staging',
+    );
+    assert.equal(existsSync(tmpFile), true, 'pruneThumbCacheDir must not delete .tmp files');
+  } finally {
+    await hub.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
