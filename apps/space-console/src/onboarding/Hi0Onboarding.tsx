@@ -32,7 +32,7 @@ import {
   useMcpClientsLease,
   type McpOsUser,
 } from '../stores/mcp-clients-store';
-import { Badge, Dialog, DialogContent, Input, OverlayDialog, Select, useLiveAnnouncer } from '../ui';
+import { Badge, Input, OverlayDialog, Select, useLiveAnnouncer } from '../ui';
 import {
   BUILTIN_AGENT_META,
   isBuiltinClientConfigured,
