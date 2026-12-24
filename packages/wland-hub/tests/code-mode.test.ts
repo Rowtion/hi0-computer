@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { InputArbiter } from '../src/arbiter.js';
 import { CodeModeDispatcher } from '../src/code-mode-bridge.js';
 import { searchCodeModeRecipes } from '../src/code-mode-recipes.js';
+import { HI0_PYTHON_SDK_SOURCE } from '../src/code-mode-sdk.js';
 import { DeclaredOutputsStore } from '../src/declared-outputs.js';
 import { createMcpActionRunner } from '../src/mcp-action-runner.js';
 import { createMcpRuntime } from '../src/mcp-runtime.js';
@@ -879,6 +882,280 @@ hi0.result({"c1": c1, "c2": c2, "p1": p1})
     runtime.close();
   } finally {
     dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher multiplexes concurrent Python ThreadPoolExecutor RPCs with out-of-order replies', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-py-mux-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
+  const delaysByWindow: Record<string, number> = {
+    w0: 210,
+    w1: 150,
+    w2: 190,
+    w3: 160,
+  };
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  const replyOrder: string[] = [];
+  try {
+    const res = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+def call_one(idx):
+    return hi0.app.window("inspect", window_id=f"w{idx}")
+
+t0 = time.monotonic()
+with ThreadPoolExecutor(max_workers=4) as pool:
+    results = list(pool.map(call_one, range(4)))
+elapsed_ms = (time.monotonic() - t0) * 1000.0
+hi0.result({"results": results, "elapsedMs": elapsed_ms})
+`,
+      onRpcCall: async (req) => {
+        const windowId = String(req.params.windowId ?? '');
+        const delayMs = delaysByWindow[windowId] ?? 150;
+        inFlight += 1;
+        if (inFlight > maxConcurrent) {
+          maxConcurrent = inFlight;
+        }
+        try {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          replyOrder.push(windowId);
+          return { id: req.id, ok: true, data: { windowId, delayMs } };
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+
+    assert.equal(res.ok, true, `Expected ok, got stderr: ${res.stderrTail}`);
+    const out = res.result as {
+      results: Array<{ windowId: string; delayMs: number }>;
+      elapsedMs: number;
+    };
+    assert.equal(maxConcurrent, 4, `Expected 4 concurrent RPCs, saw ${maxConcurrent}`);
+    assert.deepEqual(out.results, [
+      { windowId: 'w0', delayMs: 210 },
+      { windowId: 'w1', delayMs: 150 },
+      { windowId: 'w2', delayMs: 190 },
+      { windowId: 'w3', delayMs: 160 },
+    ]);
+    assert.notDeepEqual(
+      replyOrder,
+      ['w0', 'w1', 'w2', 'w3'],
+      `Expected out-of-order replies, got ${JSON.stringify(replyOrder)}`,
+    );
+    assert.ok(
+      out.elapsedMs < 450,
+      `Expected 4 concurrent >=150ms RPCs to overlap (~210ms), took ${out.elapsedMs.toFixed(1)}ms`,
+    );
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher Python SDK enforces PAYLOAD_TOO_LARGE, propagates Hi0RpcError, and hits RATE_LIMITED above 8 concurrent RPCs', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-py-errs-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
+  let sawBigCall = false;
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  try {
+    const res = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `
+from concurrent.futures import ThreadPoolExecutor
+
+# 1. PAYLOAD_TOO_LARGE pre-check
+payload_err = None
+try:
+    hi0.app.window("big", blob="x" * (4 * 1024 * 1024))
+except hi0.Hi0RpcError as exc:
+    payload_err = {"code": exc.code, "message": str(exc)}
+
+# 2. Hi0RpcError propagation with code and data
+rpc_err = None
+try:
+    hi0.app.window("fail_test")
+except hi0.Hi0RpcError as exc:
+    rpc_err = {"code": exc.code, "message": str(exc), "data": exc.data}
+
+# 3. RATE_LIMITED above MAX_CONCURRENT_RPCS = 8
+def hold_call(idx):
+    try:
+        data = hi0.app.window("hold", window_id=f"r{idx}")
+        return {"ok": True, "data": data}
+    except hi0.Hi0RpcError as exc:
+        return {"ok": False, "code": exc.code, "message": str(exc)}
+
+with ThreadPoolExecutor(max_workers=10) as pool:
+    hold_results = list(pool.map(hold_call, range(10)))
+
+hi0.result({
+    "payloadErr": payload_err,
+    "rpcErr": rpc_err,
+    "holdResults": hold_results,
+})
+`,
+      onRpcCall: async (req) => {
+        if (req.params.action === 'big') {
+          sawBigCall = true;
+          return { id: req.id, ok: true, data: {} };
+        }
+        if (req.params.action === 'fail_test') {
+          return {
+            id: req.id,
+            ok: false,
+            error: { code: 'CUSTOM_ERR', message: 'boom detail' },
+            data: { hint: 'retry' },
+          };
+        }
+        inFlight += 1;
+        if (inFlight > maxConcurrent) {
+          maxConcurrent = inFlight;
+        }
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          return { id: req.id, ok: true, data: { windowId: req.params.windowId } };
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+
+    assert.equal(res.ok, true, `Expected ok, got stderr: ${res.stderrTail}`);
+    const out = res.result as {
+      payloadErr: { code: string; message: string };
+      rpcErr: { code: string; message: string; data: Record<string, unknown> };
+      holdResults: Array<{ ok: boolean; code?: string; message?: string; data?: Record<string, unknown> }>;
+    };
+    assert.equal(sawBigCall, false, 'Oversized payload should be rejected client-side before sending');
+    assert.equal(out.payloadErr.code, 'PAYLOAD_TOO_LARGE');
+    assert.match(out.payloadErr.message, /3\.8 MiB/);
+    assert.deepEqual(out.rpcErr, {
+      code: 'CUSTOM_ERR',
+      message: 'boom detail',
+      data: { hint: 'retry' },
+    });
+    const succeeded = out.holdResults.filter((r) => r.ok);
+    const rateLimited = out.holdResults.filter((r) => !r.ok && r.code === 'RATE_LIMITED');
+    assert.equal(maxConcurrent, 8, `Expected maxConcurrent === 8, got ${maxConcurrent}`);
+    assert.equal(succeeded.length, 8, `Expected 8 succeeded calls, got ${succeeded.length}`);
+    assert.equal(rateLimited.length, 2, `Expected 2 RATE_LIMITED calls, got ${rateLimited.length}`);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('HI0_PYTHON_SDK_SOURCE fails in-flight callers with ConnectionError on mid-flight socket drop and reconnects cleanly', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-py-drop-'));
+  writeFileSync(join(tmp, 'hi0.py'), HI0_PYTHON_SDK_SOURCE, 'utf8');
+
+  let connCount = 0;
+  let firstConnFrames = 0;
+  const server = createServer((sock) => {
+    connCount += 1;
+    const connId = connCount;
+    let buf = '';
+    sock.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      let nl = buf.indexOf('\n');
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line) {
+          const req = JSON.parse(line) as { id: string; method: string };
+          if (connId === 1) {
+            firstConnFrames += 1;
+            if (firstConnFrames === 2) {
+              // Drop connection mid-flight with 2 requests pending
+              sock.destroy();
+              return;
+            }
+          } else {
+            sock.write(`${JSON.stringify({ id: req.id, ok: true, data: { reconnected: true, connId } })}\n`);
+          }
+        }
+        nl = buf.indexOf('\n');
+      }
+    });
+  });
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    const script = `
+import json
+from concurrent.futures import ThreadPoolExecutor
+import hi0
+
+def call_drop(_):
+    try:
+        hi0.app.list()
+        return "ok"
+    except ConnectionError as exc:
+        return f"ConnectionError:{exc}"
+
+with ThreadPoolExecutor(max_workers=2) as pool:
+    drop_results = list(pool.map(call_drop, range(2)))
+
+after = hi0.app.list()
+print(json.dumps({"dropResults": drop_results, "after": after}))
+`;
+
+    const runResult = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn('python3', ['-u', '-c', script], {
+        env: {
+          ...process.env,
+          PYTHONPATH: tmp,
+          HI0_RPC_SOCK: `tcp://127.0.0.1:${port}`,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error(`Python script timed out (stdout=${stdout}, stderr=${stderr})`));
+      }, 10_000);
+      child.stdout.on('data', (d) => {
+        stdout += d.toString('utf8');
+      });
+      child.stderr.on('data', (d) => {
+        stderr += d.toString('utf8');
+      });
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        resolve({ code, stdout, stderr });
+      });
+    });
+
+    assert.equal(runResult.code, 0, `Expected clean exit 0, got ${runResult.code}: ${runResult.stderr}`);
+    const parsed = JSON.parse(runResult.stdout.trim()) as {
+      dropResults: string[];
+      after: { reconnected: boolean; connId: number };
+    };
+    assert.equal(firstConnFrames, 2, 'Should not retry already-sent requests after mid-flight disconnect');
+    assert.equal(parsed.dropResults.length, 2);
+    for (const item of parsed.dropResults) {
+      assert.match(item, /^ConnectionError:/, `Expected ConnectionError, got ${item}`);
+    }
+    assert.deepEqual(parsed.after, { reconnected: true, connId: 2 });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
