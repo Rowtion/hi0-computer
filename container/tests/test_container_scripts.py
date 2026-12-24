@@ -12,6 +12,8 @@ ENTRYPOINT_SH = os.path.join(CONTAINER_DIR, "entrypoint.sh")
 PROFILE_SH = os.path.join(CONTAINER_DIR, "configs", "hi0-profile.sh")
 GTK3_INI = os.path.join(CONTAINER_DIR, "configs", "gtk-settings.ini")
 GTK4_INI = os.path.join(CONTAINER_DIR, "configs", "gtk-4.0-settings.ini")
+GTK4_DARK_CSS = os.path.join(CONTAINER_DIR, "configs", "gtk-4.0-dark.css")
+GTK4_LIGHT_CSS = os.path.join(CONTAINER_DIR, "configs", "gtk-4.0-light.css")
 
 
 class TestContainerScriptsHardening(unittest.TestCase):
@@ -189,12 +191,33 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 f"Removed file should be deleted: {deleted_rel}",
             )
 
-        # GTK settings must not reference removed Adwaita icon theme
+        # GTK settings must not reference removed Adwaita icon theme and must disable animations & cursor blink
         for ini_path in (GTK3_INI, GTK4_INI):
             with open(ini_path, "r", encoding="utf-8") as f:
                 ini_text = f.read()
             self.assertIn("gtk-icon-theme-name=hicolor", ini_text)
             self.assertNotIn("gtk-icon-theme-name=Adwaita", ini_text)
+            self.assertIn("gtk-enable-animations=0", ini_text)
+            self.assertIn("gtk-cursor-blink=0", ini_text)
+            self.assertNotIn("gtk-cursor-blink-time", ini_text)
+
+        # GTK4 CSS themes must omit button transitions and CPU-blurred popover box-shadows
+        for css_path in (GTK4_DARK_CSS, GTK4_LIGHT_CSS):
+            with open(css_path, "r", encoding="utf-8") as f:
+                css_text = f.read()
+            button_match = re.search(r"(?m)^button\s*\{([^}]*)\}", css_text)
+            self.assertIsNotNone(button_match, f"Missing button rule in {css_path}")
+            assert button_match is not None
+            self.assertNotIn("transition:", button_match.group(1))
+            popover_match = re.search(
+                r"(?m)^popover\s*>\s*contents\s*\{([^}]*)\}", css_text
+            )
+            self.assertIsNotNone(
+                popover_match, f"Missing popover > contents rule in {css_path}"
+            )
+            assert popover_match is not None
+            self.assertIn("box-shadow: none;", popover_match.group(1))
+            self.assertIn("border: 1px solid", popover_match.group(1))
 
     def test_profile_sh_syntax_unified_python_no_docker_and_proxy_propagation(
         self,

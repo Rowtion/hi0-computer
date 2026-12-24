@@ -560,7 +560,12 @@ Categories=TextEditor;
         os.makedirs(os.path.dirname(gtk3_ini), exist_ok=True)
         with open(gtk3_ini, "w", encoding="utf-8") as f:
             f.write(
-                "[Settings]\ngtk-icon-theme-name=Adwaita\ngtk-application-prefer-dark-theme=1\n"
+                "[Settings]\n"
+                "gtk-icon-theme-name=Adwaita\n"
+                "gtk-application-prefer-dark-theme=1\n"
+                "gtk-enable-animations=1\n"
+                "gtk-cursor-blink=1\n"
+                "gtk-cursor-blink-time=1200\n"
             )
 
         real_isdir = os.path.isdir
@@ -582,17 +587,28 @@ Categories=TextEditor;
             self.assertNotIn("gsettingsSynced", res_light)
             gtk4 = os.path.join(self.tmp.name, ".config", "gtk-4.0", "settings.ini")
             with open(gtk4, "r", encoding="utf-8") as f:
-                self.assertIn("gtk-application-prefer-dark-theme=0", f.read())
+                gtk4_text = f.read()
+            self.assertIn("gtk-application-prefer-dark-theme=0", gtk4_text)
+            self.assertIn("gtk-enable-animations=0", gtk4_text)
+            self.assertIn("gtk-cursor-blink=0", gtk4_text)
             with open(gtk3_ini, "r", encoding="utf-8") as f:
                 gtk3_text = f.read()
             self.assertIn("gtk-application-prefer-dark-theme=0", gtk3_text)
             self.assertIn("gtk-icon-theme-name=hicolor", gtk3_text)
             self.assertNotIn("gtk-icon-theme-name=Adwaita", gtk3_text)
+            self.assertIn("gtk-enable-animations=0", gtk3_text)
+            self.assertIn("gtk-cursor-blink=0", gtk3_text)
+            self.assertNotIn("gtk-enable-animations=1", gtk3_text)
+            self.assertNotIn("gtk-cursor-blink=1", gtk3_text)
+            self.assertNotIn("gtk-cursor-blink-time", gtk3_text)
 
             res_dark = guest_launcher.apply_theme("dark")
             self.assertEqual(res_dark["theme"], "dark")
             with open(gtk4, "r", encoding="utf-8") as f:
-                self.assertIn("gtk-application-prefer-dark-theme=1", f.read())
+                gtk4_dark_text = f.read()
+            self.assertIn("gtk-application-prefer-dark-theme=1", gtk4_dark_text)
+            self.assertIn("gtk-enable-animations=0", gtk4_dark_text)
+            self.assertIn("gtk-cursor-blink=0", gtk4_dark_text)
 
             for forbidden in (
                 os.path.join(self.tmp.name, ".config", "Code", "User", "settings.json"),
