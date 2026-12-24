@@ -37,8 +37,8 @@ use crate::runtime::{
     pick_free_local_port, prepare_staged_updater_runner, probe_hub_status,
     probe_hub_status_detailed, probe_hub_status_with_timeout, resolve_hub_session_token,
     resolve_runtime_paths, save_theme_preference, spawn_detached_updater_runner, spawn_hub_process,
-    terminate_stale_hub_on_port, webview_data_dir, HubProbeResult, ShellWakeCommand,
-    ThemePreference,
+    terminate_stale_hub_on_port, webview_data_dir, HubListeningSignal, HubProbeResult,
+    HubStatusProbe, ShellWakeCommand, ThemePreference,
 };
 #[cfg(windows)]
 use crate::win32::{
@@ -1132,6 +1132,7 @@ struct HubState {
     shell_owns_hub: bool,
     restart_attempts: u32,
     hub_generation: u64,
+    listening_signal: Arc<HubListeningSignal>,
 }
 
 struct HubMonitorContext {
@@ -1439,7 +1440,7 @@ fn stop_hub_for_restart_if_generation(
     hub_state: &Arc<Mutex<HubState>>,
     expected_gen: Option<u64>,
 ) -> Option<u64> {
-    let (child, next_gen) = {
+    let (child, prev_signal, next_gen) = {
         let mut guard = hub_state.lock().unwrap();
         if let Some(expected) = expected_gen {
             if guard.hub_generation != expected {
@@ -1449,9 +1450,14 @@ fn stop_hub_for_restart_if_generation(
         guard.hub_generation = guard.hub_generation.wrapping_add(1);
         guard.loaded = false;
         guard.shell_owns_hub = false;
+        let prev_signal = std::mem::replace(
+            &mut guard.listening_signal,
+            Arc::new(HubListeningSignal::new()),
+        );
         // Preserve `guard.job` during in-session restarts so replacement hub processes stay bound.
-        (guard.child.take(), guard.hub_generation)
+        (guard.child.take(), prev_signal, guard.hub_generation)
     };
+    prev_signal.notify();
     if let Some(child) = child {
         stop_child_process(child);
     }
@@ -1518,6 +1524,107 @@ where
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreSpawnHubAction {
+    FastSpawn,
+    ReuseReady(HubStatusProbe),
+    ReclaimForeignAuth,
+    ReclaimStaleVersion { found_version: Option<String> },
+    OccupiedByOther,
+}
+
+fn decide_pre_spawn_hub_action<A, P>(
+    port: u16,
+    has_external_token: bool,
+    shell_owns_hub: bool,
+    is_port_available: A,
+    probe_detailed: P,
+) -> PreSpawnHubAction
+where
+    A: FnOnce(u16) -> bool,
+    P: FnOnce(u16) -> HubProbeResult,
+{
+    if is_port_available(port) {
+        return PreSpawnHubAction::FastSpawn;
+    }
+    match probe_detailed(port) {
+        HubProbeResult::Ready(probe) => {
+            if should_reclaim_existing_hub(probe.auth_required, has_external_token, shell_owns_hub)
+            {
+                PreSpawnHubAction::ReclaimForeignAuth
+            } else {
+                PreSpawnHubAction::ReuseReady(probe)
+            }
+        }
+        HubProbeResult::StaleVersion { found_version } => {
+            PreSpawnHubAction::ReclaimStaleVersion { found_version }
+        }
+        HubProbeResult::NotHi0 => PreSpawnHubAction::OccupiedByOther,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HubReadinessOutcome {
+    Ready(HubStatusProbe),
+    Cancelled,
+    TimedOut,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wait_for_hub_readiness<P>(
+    port: u16,
+    tracked_gen: Option<u64>,
+    hub_state: &Arc<Mutex<HubState>>,
+    terminating: &AtomicBool,
+    listening_signal: &HubListeningSignal,
+    max_attempts: usize,
+    poll_interval: Duration,
+    wait_for_signal_first: bool,
+    mut probe_status: P,
+) -> HubReadinessOutcome
+where
+    P: FnMut(u16) -> Option<HubStatusProbe>,
+{
+    for attempt in 0..max_attempts {
+        if terminating.load(Ordering::SeqCst) {
+            return HubReadinessOutcome::Cancelled;
+        }
+        if let Some(gen) = tracked_gen {
+            let still_running = {
+                let g = hub_state.lock().unwrap();
+                g.hub_generation == gen && g.child.is_some()
+            };
+            if !still_running {
+                // Crash monitor, manual retry, or shutdown took over this Hub lifecycle
+                return HubReadinessOutcome::Cancelled;
+            }
+        }
+        if wait_for_signal_first || attempt > 0 {
+            listening_signal.wait_timeout(poll_interval);
+            if terminating.load(Ordering::SeqCst) {
+                return HubReadinessOutcome::Cancelled;
+            }
+            if let Some(gen) = tracked_gen {
+                let still_running = {
+                    let g = hub_state.lock().unwrap();
+                    g.hub_generation == gen && g.child.is_some()
+                };
+                if !still_running {
+                    return HubReadinessOutcome::Cancelled;
+                }
+            }
+        }
+        if let Some(probe) = probe_status(port) {
+            return HubReadinessOutcome::Ready(probe);
+        }
+    }
+    if terminating.load(Ordering::SeqCst) {
+        HubReadinessOutcome::Cancelled
+    } else {
+        HubReadinessOutcome::TimedOut
+    }
+}
+
 fn run_hub_bootstrap(
     proxy: EventLoopProxy<UserEvent>,
     hub_state: Arc<Mutex<HubState>>,
@@ -1526,7 +1633,7 @@ fn run_hub_bootstrap(
     terminating: Arc<AtomicBool>,
     force_restart_gen: Option<u64>,
 ) {
-    let (tracked_gen, port, session_token) = {
+    let (tracked_gen, port, session_token, listening_signal, wait_for_signal_first) = {
         let _bootstrap_guard = bootstrap_lock.lock().unwrap();
 
         if terminating.load(Ordering::SeqCst) {
@@ -1549,7 +1656,7 @@ fn run_hub_bootstrap(
             None
         };
 
-        let (mut port, session_token, has_external_token, shell_owns_hub) = {
+        let (mut port, session_token, has_external_token, shell_owns_hub, listening_signal) = {
             let guard = hub_state.lock().unwrap();
             if let Some(expected) = expected_gen {
                 if guard.hub_generation != expected {
@@ -1561,43 +1668,46 @@ fn run_hub_bootstrap(
                 guard.session_token.clone(),
                 guard.has_external_token,
                 guard.shell_owns_hub,
+                Arc::clone(&guard.listening_signal),
             )
         };
 
-        match probe_hub_status_detailed(port) {
-            HubProbeResult::Ready(probe) => {
-                if should_reclaim_existing_hub(
-                    probe.auth_required,
-                    has_external_token,
-                    shell_owns_hub,
-                ) {
-                    log_shell(&format!(
-                        "pre-existing Hi0 Hub on port {port} requires session auth not owned by this shell; reclaiming port"
-                    ));
-                    terminate_stale_hub_on_port(port);
-                } else {
-                    {
-                        let mut guard = hub_state.lock().unwrap();
-                        if let Some(expected) = expected_gen {
-                            if guard.hub_generation != expected {
-                                return;
-                            }
-                        }
-                        guard.loaded = true;
-                    }
-                    let url = build_hub_auth_url("127.0.0.1", port, &session_token);
-                    log_shell(&format!(
-                        "hub ready port={port} needs_onboarding={}",
-                        probe.needs_onboarding
-                    ));
-                    let _ = proxy.send_event(UserEvent::HubReady {
-                        url,
-                        needs_onboarding: probe.needs_onboarding,
-                    });
-                    return;
-                }
+        match decide_pre_spawn_hub_action(
+            port,
+            has_external_token,
+            shell_owns_hub,
+            is_local_port_available,
+            probe_hub_status_detailed,
+        ) {
+            PreSpawnHubAction::FastSpawn | PreSpawnHubAction::OccupiedByOther => {}
+            PreSpawnHubAction::ReclaimForeignAuth => {
+                log_shell(&format!(
+                    "pre-existing Hi0 Hub on port {port} requires session auth not owned by this shell; reclaiming port"
+                ));
+                terminate_stale_hub_on_port(port);
             }
-            HubProbeResult::StaleVersion { found_version } => {
+            PreSpawnHubAction::ReuseReady(probe) => {
+                {
+                    let mut guard = hub_state.lock().unwrap();
+                    if let Some(expected) = expected_gen {
+                        if guard.hub_generation != expected {
+                            return;
+                        }
+                    }
+                    guard.loaded = true;
+                }
+                let url = build_hub_auth_url("127.0.0.1", port, &session_token);
+                log_shell(&format!(
+                    "hub ready port={port} needs_onboarding={}",
+                    probe.needs_onboarding
+                ));
+                let _ = proxy.send_event(UserEvent::HubReady {
+                    url,
+                    needs_onboarding: probe.needs_onboarding,
+                });
+                return;
+            }
+            PreSpawnHubAction::ReclaimStaleVersion { found_version } => {
                 log_shell(&format!(
                     "stale Hi0 Hub (version={}, expected={}) holds port {port}; terminating stale Hub to reclaim port",
                     found_version.as_deref().unwrap_or("unknown"),
@@ -1605,7 +1715,6 @@ fn run_hub_bootstrap(
                 ));
                 terminate_stale_hub_on_port(port);
             }
-            HubProbeResult::NotHi0 => {}
         }
 
         let next_port = select_available_hub_port(port);
@@ -1621,6 +1730,7 @@ fn run_hub_bootstrap(
         }
 
         let wake_proxy = proxy.clone();
+        let stdout_signal = Arc::clone(&listening_signal);
         let transition = ensure_hub_child_started(
             &hub_state,
             &terminating,
@@ -1632,7 +1742,7 @@ fn run_hub_bootstrap(
                 spawn_hub_process(&rt, spawn_port, token, job).map_err(HubSpawnError::Io)
             },
             move |stdout| {
-                attach_hub_stdout_bridge(stdout, move |cmd| {
+                attach_hub_stdout_bridge(stdout, stdout_signal, move |cmd| {
                     let _ = wake_proxy.send_event(UserEvent::WakeWindow(cmd));
                 });
             },
@@ -1652,13 +1762,25 @@ fn run_hub_bootstrap(
                     Arc::clone(&locale_ref),
                     Arc::clone(&terminating),
                 );
-                (Some(generation), port, session_token)
+                (
+                    Some(generation),
+                    port,
+                    session_token,
+                    listening_signal,
+                    true,
+                )
             }
             Ok(HubSpawnTransition::ReusedRunning {
                 generation,
                 port,
                 session_token,
-            }) => (Some(generation), port, session_token),
+            }) => (
+                Some(generation),
+                port,
+                session_token,
+                listening_signal,
+                false,
+            ),
             Ok(HubSpawnTransition::Aborted) => return,
             Err(HubSpawnError::RuntimeMissing) => {
                 log_shell("runtime or node.exe missing");
@@ -1694,21 +1816,18 @@ fn run_hub_bootstrap(
         }
     };
 
-    for _ in 0..90 {
-        if terminating.load(Ordering::SeqCst) {
-            return;
-        }
-        if let Some(gen) = tracked_gen {
-            let still_running = {
-                let g = hub_state.lock().unwrap();
-                g.hub_generation == gen && g.child.is_some()
-            };
-            if !still_running {
-                // Crash monitor, manual retry, or shutdown took over this Hub lifecycle
-                return;
-            }
-        }
-        if let Some(probe) = probe_hub_status(port) {
+    match wait_for_hub_readiness(
+        port,
+        tracked_gen,
+        &hub_state,
+        &terminating,
+        &listening_signal,
+        90,
+        Duration::from_millis(150),
+        wait_for_signal_first,
+        probe_hub_status,
+    ) {
+        HubReadinessOutcome::Ready(probe) => {
             {
                 let mut guard = hub_state.lock().unwrap();
                 if let Some(gen) = tracked_gen {
@@ -1729,7 +1848,8 @@ fn run_hub_bootstrap(
             });
             return;
         }
-        thread::sleep(Duration::from_millis(150));
+        HubReadinessOutcome::Cancelled => return,
+        HubReadinessOutcome::TimedOut => {}
     }
 
     if terminating.load(Ordering::SeqCst) {
@@ -1797,13 +1917,18 @@ fn kick_hub_restart(
 }
 
 fn shutdown_hub(hub_state: &Arc<Mutex<HubState>>) {
-    let child = {
+    let (child, prev_signal) = {
         let mut guard = hub_state.lock().unwrap();
         guard.hub_generation = guard.hub_generation.wrapping_add(1);
         guard.loaded = false;
         guard.shell_owns_hub = false;
-        guard.child.take()
+        let prev_signal = std::mem::replace(
+            &mut guard.listening_signal,
+            Arc::new(HubListeningSignal::new()),
+        );
+        (guard.child.take(), prev_signal)
     };
+    prev_signal.notify();
     if let Some(child) = child {
         stop_child_process(child);
     }
@@ -2078,6 +2203,7 @@ fn main() {
         shell_owns_hub: false,
         restart_attempts: 0,
         hub_generation: 0,
+        listening_signal: Arc::new(HubListeningSignal::new()),
     }));
     let bootstrap_lock = Arc::new(Mutex::new(()));
 
@@ -2090,6 +2216,16 @@ fn main() {
     single_instance.start_wake_listener(Arc::clone(&terminating), move || {
         let _ = wake_proxy.send_event(UserEvent::SingleInstanceWake);
     });
+
+    // Overlap local Hub bootstrap with native window, WebView2, and system tray initialization.
+    // EventLoopProxy safely queues early HubReady/ShowStartupError events until event_loop.run.
+    kick_hub_bootstrap(
+        proxy.clone(),
+        Arc::clone(&hub_state),
+        Arc::clone(&bootstrap_lock),
+        Arc::clone(&locale_ref),
+        Arc::clone(&terminating),
+    );
 
     // Forward tray menu & click events into tao's main event loop
     let menu_proxy = proxy.clone();
@@ -2188,6 +2324,8 @@ fn main() {
             Ok(wv) => Some(wv),
             Err(err) => {
                 log_shell(&format!("failed to initialize WebView2: {err}"));
+                terminating.store(true, Ordering::SeqCst);
+                shutdown_hub(&hub_state);
                 show_webview2_error_dialog(initial_locale, &err.to_string());
                 return;
             }
@@ -2228,14 +2366,6 @@ fn main() {
         .with_menu(Box::new(tray_menu))
         .build()
         .ok();
-
-    kick_hub_bootstrap(
-        proxy.clone(),
-        Arc::clone(&hub_state),
-        Arc::clone(&bootstrap_lock),
-        Arc::clone(&locale_ref),
-        Arc::clone(&terminating),
-    );
 
     let mut single_instance = Some(single_instance);
     let mut is_window_visible = show_window_on_launch;
@@ -3146,13 +3276,15 @@ mod tests {
 
     use super::{
         boot_html, classify_main_frame_navigation, classify_new_window_request,
-        compute_initial_window_bounds, ensure_hub_child_started, is_trusted_ipc_sender_uri,
-        is_trusted_media_permission_uri, plan_hub_crash_recovery, plan_webview_failure_action,
-        should_apply_shell_wake, should_label_hide, should_reclaim_existing_hub,
-        should_show_window_on_launch, shutdown_hub, startup_error_html, stop_hub_for_restart,
-        stop_hub_for_restart_if_generation, HideUnloadScheduler, HubCrashAction,
+        compute_initial_window_bounds, decide_pre_spawn_hub_action, ensure_hub_child_started,
+        is_trusted_ipc_sender_uri, is_trusted_media_permission_uri, plan_hub_crash_recovery,
+        plan_webview_failure_action, should_apply_shell_wake, should_label_hide,
+        should_reclaim_existing_hub, should_show_window_on_launch, shutdown_hub,
+        startup_error_html, stop_hub_for_restart, stop_hub_for_restart_if_generation,
+        wait_for_hub_readiness, HideUnloadScheduler, HubCrashAction, HubReadinessOutcome,
         HubSpawnTransition, HubState, InitialWindowBounds, MainFrameNavPolicy, NewWindowPolicy,
-        WebViewCrashTracker, WebViewFailureAction, HIDE_UNLOAD_GRACE, NATIVE_BRIDGE_INIT_SCRIPT,
+        PreSpawnHubAction, WebViewCrashTracker, WebViewFailureAction, HIDE_UNLOAD_GRACE,
+        NATIVE_BRIDGE_INIT_SCRIPT,
     };
     use crate::runtime::{
         build_hub_auth_url, build_hub_process_command, build_terminate_stale_hub_ps_script,
@@ -3160,8 +3292,9 @@ mod tests {
         load_persisted_theme_preference_from, load_theme_preference_from, parse_hub_status_probe,
         parse_shell_wake_command, prepare_staged_updater_runner_from, resolve_hub_session_token,
         resolve_space_config_path, resolve_updates_root_dir, save_theme_preference_to,
-        system32_exe, system_powershell_exe, validate_pending_update_handoff, HubProbeResult,
-        HubStatusProbe, ResolvedRuntime, ShellWakeCommand, ThemePreference, HI0_SHELL_CMD_PREFIX,
+        system32_exe, system_powershell_exe, validate_pending_update_handoff, HubListeningSignal,
+        HubProbeResult, HubStatusProbe, ResolvedRuntime, ShellWakeCommand, ThemePreference,
+        HI0_SHELL_CMD_PREFIX,
     };
     use crate::win32::JobObjectGuard;
     use crate::win32::{build_single_instance_pipe_name, is_valid_wake_payload, MonitorWorkArea};
@@ -4130,6 +4263,7 @@ mod tests {
             shell_owns_hub: false,
             restart_attempts: 0,
             hub_generation: 0,
+            listening_signal: Arc::new(HubListeningSignal::new()),
         }))
     }
 
@@ -4378,6 +4512,238 @@ mod tests {
             plan_webview_failure_action(true, false, false),
             WebViewFailureAction::ShowErrorPage
         );
+    }
+
+    #[test]
+    fn pre_spawn_check_fast_spawns_on_free_port_and_probes_occupied_port() {
+        // Free port must skip the HTTP /api/status probe completely
+        let probe_called = AtomicBool::new(false);
+        let action = decide_pre_spawn_hub_action(
+            1108,
+            false,
+            false,
+            |_port| true,
+            |_port| {
+                probe_called.store(true, Ordering::SeqCst);
+                HubProbeResult::NotHi0
+            },
+        );
+        assert_eq!(action, PreSpawnHubAction::FastSpawn);
+        assert!(!probe_called.load(Ordering::SeqCst));
+
+        // Occupied port with compatible Hub and no foreign auth -> reuse
+        let ready_probe = HubStatusProbe {
+            needs_onboarding: false,
+            auth_required: false,
+        };
+        assert_eq!(
+            decide_pre_spawn_hub_action(
+                1108,
+                false,
+                false,
+                |_port| false,
+                |_port| HubProbeResult::Ready(ready_probe),
+            ),
+            PreSpawnHubAction::ReuseReady(ready_probe)
+        );
+
+        // Occupied port with foreign auth not owned by this shell -> reclaim
+        let authed_probe = HubStatusProbe {
+            needs_onboarding: false,
+            auth_required: true,
+        };
+        assert_eq!(
+            decide_pre_spawn_hub_action(
+                1108,
+                false,
+                false,
+                |_port| false,
+                |_port| HubProbeResult::Ready(authed_probe),
+            ),
+            PreSpawnHubAction::ReclaimForeignAuth
+        );
+
+        // Occupied port with stale Hub version -> reclaim
+        assert_eq!(
+            decide_pre_spawn_hub_action(
+                1108,
+                false,
+                false,
+                |_port| false,
+                |_port| HubProbeResult::StaleVersion {
+                    found_version: Some("0.3.0".to_string()),
+                },
+            ),
+            PreSpawnHubAction::ReclaimStaleVersion {
+                found_version: Some("0.3.0".to_string()),
+            }
+        );
+
+        // Occupied port with unrelated non-Hi0 process -> OccupiedByOther
+        assert_eq!(
+            decide_pre_spawn_hub_action(
+                1108,
+                false,
+                false,
+                |_port| false,
+                |_port| HubProbeResult::NotHi0,
+            ),
+            PreSpawnHubAction::OccupiedByOther
+        );
+    }
+
+    #[test]
+    fn readiness_wait_wakes_on_listening_signal_and_falls_back_to_polling() {
+        let hub_state = make_test_hub_state(18125);
+        let terminating = AtomicBool::new(false);
+        let transition = ensure_hub_child_started(
+            &hub_state,
+            &terminating,
+            None,
+            |_port, _token, _job| Ok(spawn_dummy_long_lived_child()),
+            |_stdout| {},
+        )
+        .expect("spawn should succeed");
+        let gen = match transition {
+            HubSpawnTransition::Spawned { generation, .. } => generation,
+            other => panic!("expected Spawned, got {other:?}"),
+        };
+
+        let expected_probe = HubStatusProbe {
+            needs_onboarding: false,
+            auth_required: true,
+        };
+
+        // 1. Listening signal wakes readiness wait immediately without waiting for the poll interval
+        let signal = Arc::clone(&hub_state.lock().unwrap().listening_signal);
+        let notify_signal = Arc::clone(&signal);
+        let notifier = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            notify_signal.notify();
+        });
+        let probe_calls = AtomicUsize::new(0);
+        let started = Instant::now();
+        let outcome = wait_for_hub_readiness(
+            18125,
+            Some(gen),
+            &hub_state,
+            &terminating,
+            &signal,
+            10,
+            Duration::from_millis(500),
+            true,
+            |_port| {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                Some(expected_probe)
+            },
+        );
+        notifier.join().unwrap();
+        assert_eq!(outcome, HubReadinessOutcome::Ready(expected_probe));
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_millis(250));
+
+        // 2. Fallback timeout polling completes readiness even when no listening signal fires
+        let fallback_calls = AtomicUsize::new(0);
+        let fallback_outcome = wait_for_hub_readiness(
+            18125,
+            Some(gen),
+            &hub_state,
+            &terminating,
+            &signal,
+            5,
+            Duration::from_millis(15),
+            true,
+            |_port| {
+                let n = fallback_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if n >= 3 {
+                    Some(expected_probe)
+                } else {
+                    None
+                }
+            },
+        );
+        assert_eq!(fallback_outcome, HubReadinessOutcome::Ready(expected_probe));
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 3);
+
+        shutdown_hub(&hub_state);
+    }
+
+    #[test]
+    fn readiness_wait_cancels_immediately_on_shutdown_or_generation_change() {
+        let hub_state = make_test_hub_state(18126);
+        let terminating = Arc::new(AtomicBool::new(false));
+        let transition = ensure_hub_child_started(
+            &hub_state,
+            &terminating,
+            None,
+            |_port, _token, _job| Ok(spawn_dummy_long_lived_child()),
+            |_stdout| {},
+        )
+        .expect("spawn should succeed");
+        let gen1 = match transition {
+            HubSpawnTransition::Spawned { generation, .. } => generation,
+            other => panic!("expected Spawned, got {other:?}"),
+        };
+
+        // Restarting hub increments generation and notifies the previous signal immediately
+        let signal1 = Arc::clone(&hub_state.lock().unwrap().listening_signal);
+        let state_for_restart = Arc::clone(&hub_state);
+        let restart_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            stop_hub_for_restart(&state_for_restart);
+        });
+        let start_restart = Instant::now();
+        let restart_outcome = wait_for_hub_readiness(
+            18126,
+            Some(gen1),
+            &hub_state,
+            &terminating,
+            &signal1,
+            10,
+            Duration::from_millis(500),
+            true,
+            |_port| None,
+        );
+        restart_thread.join().unwrap();
+        assert_eq!(restart_outcome, HubReadinessOutcome::Cancelled);
+        assert!(start_restart.elapsed() < Duration::from_millis(250));
+
+        // Shutdown cancels an active waiter immediately via terminating + signal notify
+        let transition2 = ensure_hub_child_started(
+            &hub_state,
+            &terminating,
+            None,
+            |_port, _token, _job| Ok(spawn_dummy_long_lived_child()),
+            |_stdout| {},
+        )
+        .expect("second spawn should succeed");
+        let gen2 = match transition2 {
+            HubSpawnTransition::Spawned { generation, .. } => generation,
+            other => panic!("expected Spawned, got {other:?}"),
+        };
+        let signal2 = Arc::clone(&hub_state.lock().unwrap().listening_signal);
+        let term_bg = Arc::clone(&terminating);
+        let state_for_shutdown = Arc::clone(&hub_state);
+        let shutdown_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            term_bg.store(true, Ordering::SeqCst);
+            shutdown_hub(&state_for_shutdown);
+        });
+        let start_shutdown = Instant::now();
+        let shutdown_outcome = wait_for_hub_readiness(
+            18126,
+            Some(gen2),
+            &hub_state,
+            &terminating,
+            &signal2,
+            10,
+            Duration::from_millis(500),
+            true,
+            |_port| None,
+        );
+        shutdown_thread.join().unwrap();
+        assert_eq!(shutdown_outcome, HubReadinessOutcome::Cancelled);
+        assert!(start_shutdown.elapsed() < Duration::from_millis(250));
     }
 
     #[test]

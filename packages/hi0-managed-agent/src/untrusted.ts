@@ -1,3 +1,5 @@
+import { redactSecretText } from './secret-redaction.js';
+
 export interface LiveDesktopContextSnapshot {
   capturedAt: string;
   controlState: string;
@@ -21,35 +23,18 @@ export interface LiveDesktopContextSnapshot {
   installedAppsCount?: number;
 }
 
-const SECRET_ASSIGNMENT_REGEX =
-  /\b([A-Z0-9_]*(?:API[_-]?KEY|ACCESS[_-]?KEY|SECRET(?:_?KEY)?|TOKEN|PASSWORD|PASSWD|PRIVATE[_-]?KEY)[A-Z0-9_]*)\s*([:=])\s*(["']?)([^\s"'`,;]{6,})\3/gi;
-
-const CLI_SECRET_FLAG_REGEX =
-  /(--(?:password|passwd|token|api-key|secret|access-token)(?:=|\s+))(["']?)([^\s"']{4,})\2/gi;
-
-const BEARER_AUTH_REGEX =
-  /(\b(?:Authorization|Bearer)\s*[: ]\s*Bearer\s+)([A-Za-z0-9._~+/-]{12,}=*)/gi;
-
-const URL_CREDENTIALS_REGEX = /\b(https?:\/\/)([^/\s:@]{1,80}):([^/\s@]{1,120})@/gi;
-
-const KNOWN_TOKEN_REGEX =
-  /\b(?:sk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{30,}|vck_[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/g;
-
 const UNTRUSTED_TAG_REGEX = /<(\s*\/?\s*untrusted\b[^>]*>)/gi;
 
 /**
- * Redacts common secret shapes (env assignments, CLI flags, URL credentials,
- * Bearer headers, and well-known API/JWT token formats) before text enters
+ * Redacts common secret shapes (PEM keys, env assignments, CLI flags, URL credentials,
+ * Bearer headers, and well-known API/JWT/cloud/chat token formats) before text enters
  * live context snapshots, previews, or untrusted tool outputs.
  */
 export function redactSecrets(text: string): string {
-  if (!text) return text;
-  return text
-    .replace(URL_CREDENTIALS_REGEX, '$1[REDACTED]@')
-    .replace(BEARER_AUTH_REGEX, '$1[REDACTED]')
-    .replace(CLI_SECRET_FLAG_REGEX, '$1[REDACTED]')
-    .replace(SECRET_ASSIGNMENT_REGEX, '$1$2[REDACTED]')
-    .replace(KNOWN_TOKEN_REGEX, '[REDACTED]');
+  return redactSecretText(text, {
+    placeholder: '[REDACTED]',
+    privateKeyPlaceholder: '[REDACTED]',
+  });
 }
 
 function sanitizeSourceLabel(source: string): string {

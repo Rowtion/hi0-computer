@@ -24,6 +24,10 @@ import {
   GoogleToolImageRegistry,
   resolveLibfxGoogleModelId,
 } from './google-interactions-fetch.js';
+import {
+  ensureResilientFetch,
+  type ResilientFetchOptions,
+} from './resilient-fetch.js';
 import { inferModelCapabilities } from './model-catalog.js';
 import {
   buildCustomProviderModelsMap,
@@ -228,6 +232,8 @@ export interface ManagedDuplexSidecarOptions {
   onCompleted?: (result: ManagedSidecarAskResult) => void | Promise<void>;
   /** Optional custom `fetch` (for local tests or relays). */
   fetchImpl?: typeof fetch | FxFetch;
+  /** Optional resilient fetch overrides (timeouts, retry limits, deterministic clock/sleep, diagnostics). */
+  resilientFetch?: ResilientFetchOptions;
   /** Optional factory override for unit testing. */
   createAgent?: (options: FxNodeAgentOptions) => FxAgent;
   /** Optional attached bidirectional PCM audio transport. */
@@ -498,9 +504,10 @@ export class ManagedDuplexSidecar {
     const preset = getManagedProviderPreset(config.providerId);
     const model = config.model.trim() || preset.defaultModel;
     const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
-    const upstreamFetch: FxFetch = this.options.fetchImpl
-      ? (input, init) => (this.options.fetchImpl as FxFetch)(input, init)
-      : (input, init) => globalThis.fetch(input, init);
+    const upstreamFetch: FxFetch = ensureResilientFetch(
+      this.options.fetchImpl,
+      this.options.resilientFetch,
+    );
 
     const agentName = 'hi0-duplex-sidecar';
 

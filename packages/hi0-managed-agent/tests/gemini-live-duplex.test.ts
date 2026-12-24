@@ -803,7 +803,11 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     activePeer.sendJson({
       event_type: 'interaction.requires_reconnection',
     });
-    await waitForCondition(() => peers.length >= 2, 1_500, 'seamless reconnection');
+    await waitForCondition(
+      () => peers.length >= 2 && transport.connected,
+      1_500,
+      'seamless reconnection',
+    );
     assert.equal(transport.connected, true);
 
     await transport.detach();

@@ -1091,6 +1091,88 @@ export function wrapCanonicalHi0UiMarkdownFence(
   return isFinal ? `\`\`\`hi0-ui\n${jsonBody}\n\`\`\`` : `\`\`\`hi0-ui\n${jsonBody}`;
 }
 
+const STREAMING_OPEN_FENCE_RE = /^```(?:hi0[-_]ui|json)?[ \t]*\r?\n/i;
+
+/**
+ * Stateful O(N) incremental extractor that emits the canonical ```` ```hi0-ui\n ```` opening
+ * fence once per synthesis stream and forwards only incremental JSON body deltas thereafter,
+ * suppressing any trailing closing ```` ``` ```` fence until the authoritative final frame.
+ */
+export class StreamingHi0UiFenceExtractor {
+  private state: 'seeking_start' | 'streaming_body' | 'closed' = 'seeking_start';
+  private preamble = '';
+  private trailingBackticks = '';
+
+  push(delta: string): string {
+    if (!delta || this.state === 'closed') return '';
+
+    if (this.state === 'seeking_start') {
+      this.preamble += delta;
+      const trimmedStart = this.preamble.trimStart();
+      if (!trimmedStart) return '';
+
+      const fenceMatch = STREAMING_OPEN_FENCE_RE.exec(trimmedStart);
+      if (fenceMatch) {
+        this.state = 'streaming_body';
+        const afterFence = trimmedStart.slice(fenceMatch[0].length);
+        this.preamble = '';
+        return `\`\`\`hi0-ui\n${this.consumeBody(afterFence)}`;
+      }
+
+      // If preamble starts with backticks (e.g. partial ```` ```hi0-ui\n ````), wait for newline or `{`
+      if (trimmedStart.startsWith('`')) {
+        const firstBrace = trimmedStart.indexOf('{');
+        if (firstBrace >= 0) {
+          this.state = 'streaming_body';
+          const fromBrace = trimmedStart.slice(firstBrace);
+          this.preamble = '';
+          return `\`\`\`hi0-ui\n${this.consumeBody(fromBrace)}`;
+        }
+        return '';
+      }
+
+      const firstBrace = trimmedStart.indexOf('{');
+      if (firstBrace >= 0) {
+        this.state = 'streaming_body';
+        const fromBrace = trimmedStart.slice(firstBrace);
+        this.preamble = '';
+        return `\`\`\`hi0-ui\n${this.consumeBody(fromBrace)}`;
+      }
+
+      return '';
+    }
+
+    return this.consumeBody(delta);
+  }
+
+  private consumeBody(chunk: string): string {
+    if (!chunk) return '';
+    const combined = this.trailingBackticks + chunk;
+    this.trailingBackticks = '';
+
+    const closingIdx = combined.indexOf('```');
+    if (closingIdx >= 0) {
+      this.state = 'closed';
+      return combined.slice(0, closingIdx);
+    }
+
+    // Hold at most 2 trailing backticks in case a closing ```` ``` ```` is split across chunks
+    let holdLen = 0;
+    if (combined.endsWith('``')) {
+      holdLen = 2;
+    } else if (combined.endsWith('`')) {
+      holdLen = 1;
+    }
+
+    if (holdLen > 0) {
+      this.trailingBackticks = combined.slice(combined.length - holdLen);
+      return combined.slice(0, combined.length - holdLen);
+    }
+
+    return combined;
+  }
+}
+
 /**
  * Deterministic structured `Hi0UiDocument` safety fallback used ONLY when an upstream LLM
  * synthesis request fails due to network/quota errors, guaranteeing a real interactive `hi0-ui`
