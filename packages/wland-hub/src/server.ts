@@ -241,7 +241,12 @@ export function isAllowedViewerApiRoute(
   if (pathname.startsWith('/api/control/')) {
     return canControl;
   }
-  if (m === 'POST' && (pathname === '/api/stage/viewport' || pathname === '/api/agent/handoff/resume')) {
+  if (
+    m === 'POST' &&
+    (pathname === '/api/stage/viewport' ||
+      pathname === '/api/agent/handoff/resume' ||
+      pathname === '/api/agent/handoff/cancel')
+  ) {
     return canControl;
   }
   if (isRead && pathname === '/api/agent/stage') {
@@ -765,8 +770,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
   }
 
+  let getExternalTakeoverDeadlineAtRef: (() => number | null) | null = null;
+
   function makeStateEvent(): HubServerEvent {
     const snap = arbiter.getSnapshot();
+    const deadlineAt = getExternalTakeoverDeadlineAtRef?.() ?? null;
     seq += 1;
     return {
       type: 'session.state',
@@ -775,7 +783,14 @@ export async function createHubServer(options: HubServerOptions = {}) {
       state: snap.state,
       controllerClientId: snap.controllerClientId,
       locked: snap.locked,
-      ...(snap.takeover ? { takeover: snap.takeover } : {}),
+      ...(snap.takeover
+        ? {
+            takeover: {
+              ...snap.takeover,
+              deadlineAt,
+            },
+          }
+        : {}),
     };
   }
 
@@ -822,6 +837,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     scheduleExternalAgentIdleYield,
     touchExternalAgentIdleTimer,
     hasWaitingExternalTakeover,
+    getExternalTakeoverDeadlineAt,
     wipeGuestClipboard,
     resolveHandbackWaiters,
     waitForExternalHandback,
@@ -831,6 +847,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     performResume,
     requestHumanHandoff,
   } = controlCoordinator;
+  getExternalTakeoverDeadlineAtRef = getExternalTakeoverDeadlineAt;
 
   const usersStorePath =
     options.usersStorePath ??
@@ -2835,6 +2852,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         },
         control: arbiter.getSnapshot(),
         waitingExternalTakeover: hasWaitingExternalTakeover(),
+        externalTakeoverDeadlineAt: getExternalTakeoverDeadlineAt(),
         vm: syncedVm,
         ...(options.bootstrap ? { bootstrap: options.bootstrap.getSnapshot() } : {}),
       });
@@ -4070,6 +4088,22 @@ export async function createHubServer(options: HubServerOptions = {}) {
             control: arbiter.getSnapshot(),
           });
         }
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: (err as Error).message });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/agent/handoff/cancel') {
+      try {
+        const snap = arbiter.getSnapshot();
+        const clientId = snap.controllerClientId ?? getLastHumanClientId();
+        await performHumanTakeover(clientId, true);
+        sendJson(res, 200, {
+          ok: true,
+          cancelled: true,
+          control: arbiter.getSnapshot(),
+        });
       } catch (err) {
         sendJson(res, 400, { ok: false, error: (err as Error).message });
       }
