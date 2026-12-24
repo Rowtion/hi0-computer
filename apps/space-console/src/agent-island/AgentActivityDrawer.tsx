@@ -12,7 +12,6 @@ import {
   Lock,
   LockOpen,
   Maximize2,
-  Play,
   Square,
   X,
 } from 'lucide-react';
@@ -880,21 +879,69 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                       aria-label={t('drawer.action.resume')}
                       onClick={onResumeAgent}
                     >
-                      <Play size={9.5} fill="currentColor" aria-hidden="true" />
+                      <LockOpen size={10.5} strokeWidth={2.2} aria-hidden="true" />
                       <span>{t('drawer.action.resume')}</span>
                     </button>
                   ) : null}
                 </m.div>
-              ) : morphMode === 'idle' || morphMode === 'locked' || morphMode === 'unconnected' ? (
+              ) : morphMode === 'locked' ? (
+                <m.div
+                  key="mode-locked"
+                  layout={reducedMotion ? false : 'position'}
+                  className="hi0-di-pill-row"
+                  initial={{ opacity: 0 }}
+                  animate={{
+                    opacity: 1,
+                    transition: { delay: reducedMotion ? 0 : 0.04, duration: 0.16, ease: [0.16, 1, 0.3, 1] },
+                  }}
+                  exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
+                >
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="hi0-di-pill-main"
+                    aria-expanded={false}
+                    onClick={() => onOpenChange(true)}
+                  >
+                    <span className="hi0-di-pill-left">
+                      <span className="hi0-di-status-dot" data-tone="amber" aria-hidden="true" />
+                      <MorphingLabel
+                        text={
+                          controlState === 'AWAITING_HUMAN'
+                            ? t('desktop.control.awaitingHuman')
+                            : t('drawer.state.locked')
+                        }
+                        className="hi0-di-lock-pill__label"
+                      />
+                      {compactBadge ? (
+                        <span className="hi0-di-lock-pill__badge">
+                          <RollingNumber value={compactBadge} />
+                        </span>
+                      ) : null}
+                    </span>
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="hi0-di-pill-cta hi0-di-pill-cta--handback"
+                    data-action={isAwaitingHuman ? 'hand-back' : 'unlock-human'}
+                    aria-label={isAwaitingHuman ? t('drawer.action.handBack') : t('drawer.action.unlock')}
+                    onClick={isAwaitingHuman ? onHandback : (onUnlockHuman ?? onHandback)}
+                  >
+                    {isAwaitingHuman ? (
+                      <Hand size={10.5} strokeWidth={2.2} aria-hidden="true" />
+                    ) : (
+                      <LockOpen size={10.5} strokeWidth={2.2} aria-hidden="true" />
+                    )}
+                    <span>{isAwaitingHuman ? t('drawer.action.handBack') : t('drawer.action.unlock')}</span>
+                  </Button>
+                </m.div>
+              ) : morphMode === 'idle' || morphMode === 'unconnected' ? (
                 <m.button
                   key="mode-status-pill"
                   layout={reducedMotion ? false : 'position'}
                   type="button"
-                  className={
-                    morphMode === 'locked'
-                      ? 'hi0-di-pill-btn hi0-di-pill-btn--locked'
-                      : 'hi0-di-pill-btn hi0-di-pill-btn--idle'
-                  }
+                  className="hi0-di-pill-btn hi0-di-pill-btn--idle"
                   aria-expanded={false}
                   initial={{ opacity: 0 }}
                   animate={{
@@ -906,40 +953,22 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                 >
                   <span
                     className="hi0-di-status-dot"
-                    data-tone={
-                      morphMode === 'locked'
-                        ? 'amber'
-                        : morphMode === 'unconnected'
-                          ? 'red'
-                          : 'ready'
-                    }
+                    data-tone={morphMode === 'unconnected' ? 'red' : 'ready'}
                     aria-hidden="true"
                   />
                   <MorphingLabel
                     text={
-                      morphMode === 'locked'
-                        ? controlState === 'AWAITING_HUMAN'
-                          ? t('desktop.control.awaitingHuman')
-                          : t('drawer.state.locked')
-                        : morphMode === 'unconnected'
-                          ? t('drawer.state.unconnected')
-                          : t('drawer.state.hi0Ready')
+                      morphMode === 'unconnected'
+                        ? t('drawer.state.unconnected')
+                        : t('drawer.state.hi0Ready')
                     }
                     className={
-                      morphMode === 'locked'
-                        ? 'hi0-di-lock-pill__label'
-                        : morphMode === 'unconnected'
-                          ? 'hi0-di-pill-unconnected-text'
-                          : 'hi0-di-pill-idle-text'
+                      morphMode === 'unconnected'
+                        ? 'hi0-di-pill-unconnected-text'
+                        : 'hi0-di-pill-idle-text'
                     }
                   />
-                  {morphMode === 'locked' && compactBadge ? (
-                    <span className="hi0-di-lock-pill__badge">
-                      <RollingNumber value={compactBadge} />
-                    </span>
-                  ) : (
-                    <ChevronDown size={12} style={{ opacity: 0.55, flexShrink: 0 }} aria-hidden="true" />
-                  )}
+                  <ChevronDown size={12} style={{ opacity: 0.55, flexShrink: 0 }} aria-hidden="true" />
                 </m.button>
               ) : morphMode === 'compact' ? (
                 <m.div
@@ -1083,78 +1112,74 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
 
                     <div className="hi0-di-expanded__tools">
                       {expandedView === 'activity' && isPaused && onResumeAgent ? (
-                        <Tooltip content={t('drawer.action.resume')}>
-                          <button
-                            type="button"
-                            className="hi0-di-pill-cta hi0-di-pill-cta--handback"
-                            data-action="resume-agent"
-                            aria-label={t('drawer.action.resume')}
-                            onClick={onResumeAgent}
-                          >
-                            <Play size={9.5} fill="currentColor" aria-hidden="true" />
-                            <span>{t('drawer.action.resume')}</span>
-                          </button>
-                        </Tooltip>
+                        <button
+                          type="button"
+                          className="hi0-di-pill-cta hi0-di-pill-cta--handback"
+                          data-action="resume-agent"
+                          aria-label={t('drawer.action.resume')}
+                          onClick={onResumeAgent}
+                        >
+                          <LockOpen size={10.5} strokeWidth={2.2} aria-hidden="true" />
+                          <span>{t('drawer.action.resume')}</span>
+                        </button>
                       ) : null}
                       {expandedView === 'activity' && isVisuallyWorking && !isPaused && stopActionHandler ? (
-                        <Tooltip content={t('drawer.action.stop')}>
-                          <button
-                            type="button"
-                            className="hi0-di-micro-btn"
-                            data-action="stop-agent"
-                            aria-label={t('drawer.action.stop')}
-                            onClick={stopActionHandler}
-                          >
-                            <Square size={10} fill="currentColor" aria-hidden="true" />
-                          </button>
-                        </Tooltip>
+                        <button
+                          type="button"
+                          className="hi0-di-pill-cta hi0-di-pill-cta--stop"
+                          data-action="stop-agent"
+                          aria-label={t('drawer.action.stop')}
+                          onClick={stopActionHandler}
+                        >
+                          <Square size={9} fill="currentColor" aria-hidden="true" />
+                          <span>{t('drawer.action.stop')}</span>
+                        </button>
                       ) : null}
                       {expandedView === 'activity' && isAwaitingHuman ? (
-                        <Tooltip content={t('drawer.action.handBack')}>
-                          <button
-                            type="button"
-                            className="hi0-di-pill-cta hi0-di-pill-cta--handback"
-                            data-action="hand-back"
-                            aria-label={t('drawer.action.handBack')}
-                            onClick={onHandback}
-                          >
-                            <Hand size={10.5} aria-hidden="true" />
-                            <span>{t('drawer.action.handBack')}</span>
-                          </button>
-                        </Tooltip>
+                        <button
+                          type="button"
+                          className="hi0-di-pill-cta hi0-di-pill-cta--handback"
+                          data-action="hand-back"
+                          aria-label={t('drawer.action.handBack')}
+                          onClick={onHandback}
+                        >
+                          <Hand size={10.5} aria-hidden="true" />
+                          <span>{t('drawer.action.handBack')}</span>
+                        </button>
                       ) : expandedView === 'activity' && isHumanLocked ? (
-                        <Tooltip content={t('drawer.action.unlock')}>
-                          <m.button
-                            key="lock-active"
-                            type="button"
-                            className="hi0-di-lock-toggle"
-                            data-locked="true"
-                            data-action="unlock-human"
-                            aria-pressed={true}
-                            aria-label={t('drawer.action.unlock')}
-                            onClick={onUnlockHuman ?? onHandback}
-                            initial={reducedMotion ? false : { scale: 0.84 }}
-                            animate={{ scale: 1 }}
-                            transition={
-                              reducedMotion
-                                ? { duration: 0 }
-                                : { type: 'spring', stiffness: 540, damping: 24 }
-                            }
-                          >
-                            <Lock size={11.5} strokeWidth={2.35} aria-hidden="true" />
-                          </m.button>
-                        </Tooltip>
+                        <m.button
+                          key="lock-active"
+                          type="button"
+                          className="hi0-di-lock-toggle"
+                          data-locked="true"
+                          data-action="unlock-human"
+                          aria-pressed={true}
+                          aria-label={t('drawer.action.unlock')}
+                          onClick={onUnlockHuman ?? onHandback}
+                          initial={reducedMotion ? false : { scale: 0.92 }}
+                          animate={{ scale: 1 }}
+                          transition={
+                            reducedMotion
+                              ? { duration: 0 }
+                              : { type: 'spring', stiffness: 540, damping: 24 }
+                          }
+                        >
+                          <LockOpen size={10.5} strokeWidth={2.2} aria-hidden="true" />
+                          <span>{t('drawer.action.unlock')}</span>
+                        </m.button>
                       ) : expandedView === 'activity' && !isVisuallyWorking && !isPaused && onLockHuman ? (
                         <Tooltip content={t('drawer.action.lockTitle')}>
                           <button
                             type="button"
                             className="hi0-di-lock-toggle"
                             data-locked="false"
+                            data-action="lock-human"
                             aria-pressed={false}
-                            aria-label={t('drawer.action.lock')}
+                            aria-label={t('drawer.action.lockTitle')}
                             onClick={onLockHuman}
                           >
-                            <Lock size={11.5} aria-hidden="true" />
+                            <Lock size={10.5} aria-hidden="true" />
+                            <span>{t('drawer.action.lock')}</span>
                           </button>
                         </Tooltip>
                       ) : null}
@@ -1293,39 +1318,6 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
               )}
             </AnimatePresence>
           </m.div>
-
-          <AnimatePresence initial={false}>
-            {morphMode === 'locked' ? (
-              <m.button
-                key="unlock-orb"
-                type="button"
-                className="hi0-di-lock-orb"
-                data-action={isAwaitingHuman ? 'hand-back' : 'unlock-human'}
-                aria-label={isAwaitingHuman ? t('drawer.action.handBack') : t('drawer.action.unlock')}
-                title={isAwaitingHuman ? t('drawer.action.handBack') : t('drawer.action.unlock')}
-                onClick={isAwaitingHuman ? onHandback : (onUnlockHuman ?? onHandback)}
-                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.45, x: -20 }}
-                animate={{
-                  opacity: 1,
-                  scale: 1,
-                  x: 0,
-                  transition: reducedMotion ? { duration: 0.1 } : diSpring,
-                }}
-                exit={{
-                  opacity: 0,
-                  scale: reducedMotion ? 1 : 0.45,
-                  x: reducedMotion ? 0 : -20,
-                  transition: { duration: 0.14, ease: [0.7, 0, 0.84, 0] },
-                }}
-              >
-                {isAwaitingHuman ? (
-                  <Hand size={14} strokeWidth={2.1} aria-hidden="true" />
-                ) : (
-                  <LockOpen size={14} strokeWidth={2.1} aria-hidden="true" />
-                )}
-              </m.button>
-            ) : null}
-          </AnimatePresence>
         </div>
       </div>
     </div>

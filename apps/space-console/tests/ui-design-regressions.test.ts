@@ -1657,6 +1657,177 @@ test('Unified Dynamic Island quick connect: persistent Agents tab, Skip for now,
   assert.match(appSrc, /onOpenMcpSettings=\{openDynamicIslandConnect\}/);
 });
 
+test('HostFolderApprovalBanner, HandoffBanner, and AgentActivityDrawer render labeled action pills and truthful stop/unlock copy', async () => {
+  const { setLocale } = await import('../src/i18n');
+  await setLocale('en', { persist: false });
+
+  const { HostFolderApprovalBanner } = await import('../src/security/HostFolderApprovalBanner');
+  const { HandoffBanner } = await import('../src/security/HandoffBanner');
+  const { AgentActivityDrawer } = await import('../src/agent-island');
+
+  const pendingRequest = [
+    {
+      id: 'req-1',
+      hostPath: '/Users/dev/projects/acme-api',
+      name: 'acme-api',
+      client: 'Claude',
+      requestedAt: Date.now(),
+    },
+  ];
+
+  // 1. HostFolderApprovalBanner: labeled Deny + Allow Access when externalWaiting or no externalClient
+  const folderAllowHtml = renderToStaticMarkup(
+    React.createElement(HostFolderApprovalBanner, {
+      pending: pendingRequest,
+      externalClient: null,
+      onResolved: () => undefined,
+    }),
+  );
+  assert.match(folderAllowHtml, />Deny</);
+  assert.match(folderAllowHtml, />Allow Access</);
+  assert.doesNotMatch(folderAllowHtml, /hi0-handoff-orb/);
+
+  // 2. HostFolderApprovalBanner: labeled Allow & Open <Client> in external_ready mode
+  const folderOpenHtml = renderToStaticMarkup(
+    React.createElement(HostFolderApprovalBanner, {
+      pending: pendingRequest,
+      externalClient: { id: 'claude-desktop', name: 'Claude' },
+      externalWaiting: false,
+      onResolved: () => undefined,
+    }),
+  );
+  assert.match(folderOpenHtml, />Deny</);
+  assert.match(folderOpenHtml, />Allow &amp; Open Claude</);
+  assert.match(folderOpenHtml, /aria-label="Allow &amp; Open Claude"/);
+
+  // 3. HandoffBanner: labeled Hand Back variants + inline clipboard-clear note
+  const handoffOpenHtml = renderToStaticMarkup(
+    React.createElement(HandoffBanner, {
+      controlState: 'AWAITING_HUMAN',
+      takeoverReason: 'Complete sign-in in browser',
+      externalClient: { id: 'claude-desktop', name: 'Claude' },
+      externalWaiting: false,
+      onResumed: () => undefined,
+    }),
+  );
+  assert.match(handoffOpenHtml, />Hand Back &amp; Open Claude</);
+  assert.match(handoffOpenHtml, /Clears clipboard on handback/);
+  assert.doesNotMatch(handoffOpenHtml, /hi0-handoff-orb/);
+
+  const handoffExternalHtml = renderToStaticMarkup(
+    React.createElement(HandoffBanner, {
+      controlState: 'AWAITING_HUMAN',
+      takeoverReason: 'Complete sign-in in browser',
+      externalClient: null,
+      externalWaiting: false,
+      onResumed: () => undefined,
+    }),
+  );
+  assert.match(handoffExternalHtml, />Hand Back · Ready for AI</);
+
+  const handoffWaitingHtml = renderToStaticMarkup(
+    React.createElement(HandoffBanner, {
+      controlState: 'AWAITING_HUMAN',
+      takeoverReason: 'Complete sign-in in browser',
+      externalClient: { id: 'claude-desktop', name: 'Claude' },
+      externalWaiting: true,
+      onResumed: () => undefined,
+    }),
+  );
+  assert.match(handoffWaitingHtml, />Hand Back</);
+
+  // 4. AgentActivityDrawer: labeled Stop, Unlock Agent, Lock, Unlock, Hand Back + truthful Stopped copy
+  const drawerBase = {
+    onOpenChange: () => undefined,
+    entries: [],
+    recentOutputs: [],
+    recentClientCount: 1,
+    mcpClientsLoaded: true,
+    connectedAgentCount: 1,
+    blockedNotice: null,
+    onDismissBlocked: () => undefined,
+    onHandback: () => undefined,
+    onLockHuman: () => undefined,
+    onUnlockHuman: () => undefined,
+    onPauseAgent: () => undefined,
+    onResumeAgent: () => undefined,
+    onOpenOutput: () => undefined,
+  };
+
+  const pausedCollapsedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...drawerBase,
+      open: false,
+      controlState: 'PAUSED',
+    }),
+  );
+  assert.match(pausedCollapsedHtml, /Stopped/);
+  assert.match(pausedCollapsedHtml, />Unlock Agent</);
+  assert.doesNotMatch(pausedCollapsedHtml, />Paused</);
+  assert.doesNotMatch(pausedCollapsedHtml, />Resume</);
+
+  const pausedExpandedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...drawerBase,
+      open: true,
+      controlState: 'PAUSED',
+    }),
+  );
+  assert.match(pausedExpandedHtml, /Stopped · Unlock to allow new agent runs/);
+  assert.match(pausedExpandedHtml, />Unlock Agent</);
+
+  const workingExpandedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...drawerBase,
+      open: true,
+      controlState: 'AGENT_CONTROL',
+    }),
+  );
+  assert.match(workingExpandedHtml, /data-action="stop-agent"[^>]*>.*>Stop</s);
+
+  const idleExpandedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...drawerBase,
+      open: true,
+      controlState: 'HUMAN_TAKEOVER',
+      controlLocked: false,
+    }),
+  );
+  assert.match(idleExpandedHtml, /data-action="lock-human"[^>]*>.*>Lock</s);
+
+  const lockedExpandedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...drawerBase,
+      open: true,
+      controlState: 'HUMAN_TAKEOVER',
+      controlLocked: true,
+    }),
+  );
+  assert.match(lockedExpandedHtml, /data-action="unlock-human"[^>]*>.*>Unlock</s);
+
+  const lockedCollapsedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...drawerBase,
+      open: false,
+      controlState: 'HUMAN_TAKEOVER',
+      controlLocked: true,
+    }),
+  );
+  assert.match(lockedCollapsedHtml, /data-action="unlock-human"[^>]*>.*>Unlock</s);
+  assert.doesNotMatch(lockedCollapsedHtml, /hi0-di-lock-orb/);
+
+  const awaitingCollapsedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...drawerBase,
+      open: false,
+      controlState: 'AWAITING_HUMAN',
+      controlLocked: false,
+    }),
+  );
+  assert.match(awaitingCollapsedHtml, /data-action="hand-back"[^>]*>.*>Hand Back</s);
+  assert.doesNotMatch(awaitingCollapsedHtml, /hi0-di-lock-orb/);
+});
+
 test('Hi0Onboarding selects Linux Docker/Podman copy and recheck action without Apple Container fallback', async () => {
   const {
     resolveOnboardingEngineState,
