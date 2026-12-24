@@ -88,21 +88,20 @@ export function isProtectedSecretControlNode(node: {
 }
 
 /**
- * Zero-side-effect DOM expression checking whether `document.activeElement` (or an element at `(x, y)`)
+ * Shared in-page helper classifying whether a DOM element (descending into open shadow roots)
  * is a password or payment-card secret input field that AI must never populate directly.
  */
-export function buildDetectDomSecretFieldExpr(coords?: { x: number; y: number }): string {
-  const coordArg =
-    coords && Number.isFinite(coords.x) && Number.isFinite(coords.y)
-      ? `{ x: ${Math.round(coords.x)}, y: ${Math.round(coords.y)} }`
-      : 'null';
-  return `((pt) => {
-    let el = pt ? document.elementFromPoint(pt.x, pt.y) : document.activeElement;
-    if (el && el.shadowRoot && el.shadowRoot.activeElement) {
+export const DOM_SECRET_FIELD_CHECK_HELPER = `
+  const classifyDomSecretElement = (rawEl) => {
+    let el = rawEl;
+    for (let d = 0; d < 16 && el && el.shadowRoot && el.shadowRoot.activeElement; d += 1) {
       el = el.shadowRoot.activeElement;
     }
     if (!el || typeof el.tagName !== 'string') return { protected: false };
-    const input = el.tagName === 'INPUT' ? el : (typeof el.closest === 'function' ? el.closest('input') : null);
+    const input =
+      el.tagName.toUpperCase() === 'INPUT'
+        ? el
+        : (typeof el.closest === 'function' ? el.closest('input') : null);
     if (!input) return { protected: false };
     const type = String(input.getAttribute('type') || input.type || '').trim().toLowerCase();
     const ac = String(input.getAttribute('autocomplete') || '').trim().toLowerCase();
@@ -115,9 +114,63 @@ export function buildDetectDomSecretFieldExpr(coords?: { x: number; y: number })
     if (type === 'password' || /(?:^|\\s)(?:current-password|new-password)(?:$|\\s)/.test(ac)) {
       return { protected: true, kind: 'password', label: String(hint || 'password').slice(0, 80) };
     }
-    if (/(?:^|\\s)cc-(?:number|csc|exp|exp-month|exp-year)(?:$|\\s)/.test(ac) || /\\b(?:cvv|cvc|card[_\\s-]*number)\\b/i.test(hint)) {
+    if (
+      /(?:^|\\s)cc-(?:number|csc|exp|exp-month|exp-year)(?:$|\\s)/.test(ac) ||
+      /\\b(?:cvv|cvc|card[_\\s-]*number)\\b/i.test(hint)
+    ) {
       return { protected: true, kind: 'payment_card', label: String(hint || 'payment_card').slice(0, 80) };
     }
     return { protected: false };
+  };
+`;
+
+/**
+ * Zero-side-effect DOM expression checking whether `document.activeElement` (or an element at `(x, y)`)
+ * is a password or payment-card secret input field that AI must never populate directly.
+ */
+export function buildDetectDomSecretFieldExpr(coords?: { x: number; y: number }): string {
+  const coordArg =
+    coords && Number.isFinite(coords.x) && Number.isFinite(coords.y)
+      ? `{ x: ${Math.round(coords.x)}, y: ${Math.round(coords.y)} }`
+      : 'null';
+  return `((pt) => {
+    ${DOM_SECRET_FIELD_CHECK_HELPER}
+    const el = pt ? document.elementFromPoint(pt.x, pt.y) : document.activeElement;
+    return classifyDomSecretElement(el);
   })(${coordArg})`;
+}
+
+/**
+ * Atomic in-page expression checking whether the currently focused element (including open shadow
+ * roots and same-origin iframes) is a protected password or payment-card field, and clearing its
+ * value plus dispatching an `input` event only when unprotected.
+ */
+export function buildCheckSecretAndClearActiveFieldExpr(): string {
+  return `(() => {
+    ${DOM_SECRET_FIELD_CHECK_HELPER}
+    let el = document.activeElement;
+    for (let d = 0; d < 16 && el; d += 1) {
+      if (el.shadowRoot && el.shadowRoot.activeElement) {
+        el = el.shadowRoot.activeElement;
+        continue;
+      }
+      const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+      if (tag === 'IFRAME' || tag === 'FRAME') {
+        try {
+          if (el.contentDocument && el.contentDocument.activeElement) {
+            el = el.contentDocument.activeElement;
+            continue;
+          }
+        } catch {}
+      }
+      break;
+    }
+    const check = classifyDomSecretElement(el);
+    if (check.protected) return check;
+    if (el && 'value' in el) {
+      el.value = '';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    return { protected: false };
+  })()`;
 }

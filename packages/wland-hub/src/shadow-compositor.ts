@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   createHeadless,
   encodePNG,
@@ -376,6 +377,7 @@ export class ShadowCompositor {
   private commitListeners = new Set<(seq: number) => void>();
   private windowChangeWaiters = new Set<() => void>();
   private windowPreviewCache = new Map<string, { seq: number; at: number; png: Buffer }>();
+  private desktopFrameDigestCache: { commitSeq: number; hash: string } | null = null;
   private encodedShotCache = new Map<
     string,
     {
@@ -487,6 +489,7 @@ export class ShadowCompositor {
     }
     this.viewport = { width: w, height: h };
     this.windowPreviewCache.clear();
+    this.desktopFrameDigestCache = null;
     this.encodedShotCache.clear();
     if (this.headless && this.synced) {
       try {
@@ -505,6 +508,28 @@ export class ShadowCompositor {
 
   getCommitSeq(): number {
     return this.commitSeq;
+  }
+
+  /**
+   * Lightweight compositor frame digest for stuck-UI detection without PNG/JPEG
+   * encoding or base64 conversion. Caches the last { commitSeq, hash } pair and
+   * returns it immediately when commitSeq has not advanced.
+   */
+  getDesktopFrameDigest(): { commitSeq: number; hash: string } | null {
+    if (!this.headless || !this.synced) return null;
+    this.headless.tick();
+    const cached = this.desktopFrameDigestCache;
+    if (cached && cached.commitSeq === this.commitSeq) {
+      return { commitSeq: cached.commitSeq, hash: cached.hash };
+    }
+    const seqAtCapture = this.commitSeq;
+    const raw = this.headless.screenshot({ scale: 0.25 });
+    const hash = createHash('sha256').update(raw.data).digest('hex');
+    const digest = { commitSeq: seqAtCapture, hash };
+    if (seqAtCapture === this.commitSeq) {
+      this.desktopFrameDigestCache = digest;
+    }
+    return { commitSeq: digest.commitSeq, hash: digest.hash };
   }
 
   /**
@@ -839,6 +864,7 @@ export class ShadowCompositor {
               }
             } else if (ev.type === 'close') {
               this.synced = false;
+              this.desktopFrameDigestCache = null;
               if (hl && this.headless === hl) {
                 this.headless = null;
               }
@@ -920,6 +946,7 @@ export class ShadowCompositor {
     this.connecting = null;
     this.synced = false;
     this.windowPreviewCache.clear();
+    this.desktopFrameDigestCache = null;
     this.encodedShotCache.clear();
     if (this.headless) {
       try {

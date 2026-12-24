@@ -78,7 +78,7 @@ interface HostBrowserResizeMessage {
   dpr?: number;
 }
 
-export interface HostBrowserMouseMessage {
+interface HostBrowserMouseMessage {
   type: 'mouse';
   eventType: 'mouseMoved' | 'mousePressed' | 'mouseReleased';
   x: number;
@@ -724,6 +724,182 @@ function normalizeWheelDelta(
   return delta;
 }
 
+export interface QueuedHostBrowserMove {
+  clientX: number;
+  clientY: number;
+  buttons: number;
+  modifiers: number;
+}
+
+export interface HostBrowserWheelInput {
+  clientX: number;
+  clientY: number;
+  deltaX: number;
+  deltaY: number;
+  deltaMode: number;
+  modifiers: number;
+}
+
+interface QueuedHostBrowserWheel {
+  clientX: number;
+  clientY: number;
+  deltaX: number;
+  deltaY: number;
+  modifiers: number;
+}
+
+/**
+ * Pure animation-frame coalescer for pointer moves and wheel ticks.
+ * Defers DOM layout reads (`getCanvasRect`) until frame flush or discrete
+ * pointer boundaries, coalesces `mouseMoved` to the latest coordinates, and
+ * accumulates `wheel` deltas per modifier group without dropping scroll distance.
+ */
+export function createHostBrowserInputCoalescer(opts: {
+  isInteractive: () => boolean;
+  getCanvasRect: () => RectLike | null;
+  getLogicalViewport: () => ViewportSizeLike;
+  sendMessage: (msg: HostBrowserClientMessage) => boolean;
+  requestFrame?: (cb: () => void) => number;
+  cancelFrame?: (id: number) => void;
+}) {
+  const requestFrame = opts.requestFrame ?? ((cb: () => void) => window.requestAnimationFrame(cb));
+  const cancelFrame = opts.cancelFrame ?? ((id: number) => window.cancelAnimationFrame(id));
+
+  let moveRafId: number | null = null;
+  let queuedMove: QueuedHostBrowserMove | null = null;
+
+  let wheelRafId: number | null = null;
+  let queuedWheel: QueuedHostBrowserWheel | null = null;
+
+  const flushMove = (
+    premeasuredRect?: RectLike | null,
+    premeasuredViewport?: ViewportSizeLike,
+  ): void => {
+    if (moveRafId !== null) {
+      cancelFrame(moveRafId);
+      moveRafId = null;
+    }
+    const pending = queuedMove;
+    queuedMove = null;
+    if (!pending || !opts.isInteractive()) return;
+    const rect = premeasuredRect !== undefined ? premeasuredRect : opts.getCanvasRect();
+    if (!rect) return;
+    const vp = premeasuredViewport ?? opts.getLogicalViewport();
+    const pt = mapClientPointToViewport(pending.clientX, pending.clientY, rect, vp);
+    const heldButton = mapMouseButtonsMask(pending.buttons);
+    opts.sendMessage({
+      type: 'mouse',
+      eventType: 'mouseMoved',
+      x: pt.x,
+      y: pt.y,
+      ...(heldButton ? { button: heldButton } : {}),
+      modifiers: pending.modifiers,
+    });
+  };
+
+  const flushWheel = (
+    premeasuredRect?: RectLike | null,
+    premeasuredViewport?: ViewportSizeLike,
+  ): void => {
+    if (wheelRafId !== null) {
+      cancelFrame(wheelRafId);
+      wheelRafId = null;
+    }
+    const pending = queuedWheel;
+    queuedWheel = null;
+    if (!pending || !opts.isInteractive()) return;
+    const rect = premeasuredRect !== undefined ? premeasuredRect : opts.getCanvasRect();
+    if (!rect) return;
+    const vp = premeasuredViewport ?? opts.getLogicalViewport();
+    const pt = mapClientPointToViewport(pending.clientX, pending.clientY, rect, vp);
+    opts.sendMessage({
+      type: 'wheel',
+      x: pt.x,
+      y: pt.y,
+      deltaX: pending.deltaX,
+      deltaY: pending.deltaY,
+      modifiers: pending.modifiers,
+    });
+  };
+
+  const queueMove = (move: QueuedHostBrowserMove): void => {
+    if (!opts.isInteractive()) return;
+    queuedMove = {
+      clientX: move.clientX,
+      clientY: move.clientY,
+      buttons: move.buttons,
+      modifiers: move.modifiers,
+    };
+    if (moveRafId === null) {
+      moveRafId = requestFrame(() => {
+        moveRafId = null;
+        flushMove();
+      });
+    }
+  };
+
+  const queueWheel = (ev: HostBrowserWheelInput): void => {
+    if (!opts.isInteractive()) return;
+    let deltaX: number;
+    let deltaY: number;
+    if (ev.deltaMode === 2) {
+      const vp = opts.getLogicalViewport();
+      deltaX = normalizeWheelDelta(ev.deltaX, ev.deltaMode, vp.width);
+      deltaY = normalizeWheelDelta(ev.deltaY, ev.deltaMode, vp.height);
+    } else {
+      deltaX = normalizeWheelDelta(ev.deltaX, ev.deltaMode, 0);
+      deltaY = normalizeWheelDelta(ev.deltaY, ev.deltaMode, 0);
+    }
+
+    if (queuedWheel && queuedWheel.modifiers !== ev.modifiers) {
+      flushWheel();
+    }
+
+    if (queuedWheel) {
+      queuedWheel.clientX = ev.clientX;
+      queuedWheel.clientY = ev.clientY;
+      queuedWheel.deltaX += deltaX;
+      queuedWheel.deltaY += deltaY;
+    } else {
+      queuedWheel = {
+        clientX: ev.clientX,
+        clientY: ev.clientY,
+        deltaX,
+        deltaY,
+        modifiers: ev.modifiers,
+      };
+    }
+
+    if (wheelRafId === null) {
+      wheelRafId = requestFrame(() => {
+        wheelRafId = null;
+        flushWheel();
+      });
+    }
+  };
+
+  const cancel = (): void => {
+    if (moveRafId !== null) {
+      cancelFrame(moveRafId);
+      moveRafId = null;
+    }
+    queuedMove = null;
+    if (wheelRafId !== null) {
+      cancelFrame(wheelRafId);
+      wheelRafId = null;
+    }
+    queuedWheel = null;
+  };
+
+  return {
+    queueMove,
+    flushMove,
+    queueWheel,
+    flushWheel,
+    cancel,
+  };
+}
+
 const HOST_BROWSER_IME_SINK_STYLE: React.CSSProperties = {
   position: 'absolute',
   left: 8,
@@ -909,6 +1085,16 @@ export function HostBrowserViewport({
     return { width: 1280, height: 800 };
   };
 
+  const inputCoalescerRef = useRef<ReturnType<typeof createHostBrowserInputCoalescer> | null>(null);
+  if (!inputCoalescerRef.current) {
+    inputCoalescerRef.current = createHostBrowserInputCoalescer({
+      isInteractive: () => interactiveRef.current,
+      getCanvasRect: () => canvasRef.current?.getBoundingClientRect() ?? null,
+      getLogicalViewport: () => getLogicalViewport(),
+      sendMessage: (msg) => sendMessageRef.current(msg),
+    });
+  }
+
   const sendCurrentViewportResize = (force = false) => {
     if (typeof document !== 'undefined' && shouldSleepHostBrowserStream(document.visibilityState)) {
       return;
@@ -991,12 +1177,13 @@ export function HostBrowserViewport({
   }, []);
 
   // When transitioning between read-only AGENT_CONTROL <-> interactive HUMAN_TAKEOVER, sync viewport size;
-  // when returning to read-only, cleanly abort any active IME sink focus/composition state.
+  // when returning to read-only, cleanly abort any active IME sink focus/composition state and pending input frames.
   useEffect(() => {
     if (interactive) {
       sendCurrentViewportResizeRef.current(true);
       return;
     }
+    inputCoalescerRef.current?.cancel();
     keyboardCapturedRef.current = false;
     setKeyboardCaptured(false);
     suppressedActivationKeyRef.current = null;
@@ -1275,16 +1462,12 @@ export function HostBrowserViewport({
       if (!interactiveRef.current) return;
       ev.preventDefault();
       ev.stopPropagation();
-      const vp = getLogicalViewport();
-      const pt = mapClientPointToViewport(ev.clientX, ev.clientY, canvas.getBoundingClientRect(), vp);
-      const deltaX = normalizeWheelDelta(ev.deltaX, ev.deltaMode, vp.width);
-      const deltaY = normalizeWheelDelta(ev.deltaY, ev.deltaMode, vp.height);
-      sendMessage({
-        type: 'wheel',
-        x: pt.x,
-        y: pt.y,
-        deltaX,
-        deltaY,
+      inputCoalescerRef.current?.queueWheel({
+        clientX: ev.clientX,
+        clientY: ev.clientY,
+        deltaX: ev.deltaX,
+        deltaY: ev.deltaY,
+        deltaMode: ev.deltaMode,
         modifiers: computeCdpModifiers(ev),
       });
     };
@@ -1295,30 +1478,12 @@ export function HostBrowserViewport({
     };
   }, []);
 
-  // Throttled mouseMoved + window drag tracking cleanup
-  const moveRafRef = useRef<number | null>(null);
-  const queuedMoveRef = useRef<HostBrowserMouseMessage | null>(null);
+  // Window drag tracking cleanup + cancel pending RAF input callbacks on unmount
   const dragCleanupRef = useRef<(() => void) | null>(null);
-
-  const flushQueuedMove = () => {
-    if (moveRafRef.current !== null) {
-      window.cancelAnimationFrame(moveRafRef.current);
-      moveRafRef.current = null;
-    }
-    const pending = queuedMoveRef.current;
-    queuedMoveRef.current = null;
-    if (pending && interactiveRef.current) {
-      sendMessage(pending);
-    }
-  };
 
   useEffect(() => {
     return () => {
-      if (moveRafRef.current !== null) {
-        window.cancelAnimationFrame(moveRafRef.current);
-        moveRafRef.current = null;
-      }
-      queuedMoveRef.current = null;
+      inputCoalescerRef.current?.cancel();
       dragCleanupRef.current?.();
       dragCleanupRef.current = null;
     };
@@ -1330,42 +1495,27 @@ export function HostBrowserViewport({
     buttons: number,
     modifiers: number,
   ) => {
-    if (!interactiveRef.current) return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const pt = mapClientPointToViewport(
+    if (!interactiveRef.current || !canvasRef.current) return;
+    inputCoalescerRef.current?.queueMove({
       clientX,
       clientY,
-      canvas.getBoundingClientRect(),
-      getLogicalViewport(),
-    );
-    const heldButton = mapMouseButtonsMask(buttons);
-    queuedMoveRef.current = {
-      type: 'mouse',
-      eventType: 'mouseMoved',
-      x: pt.x,
-      y: pt.y,
-      ...(heldButton ? { button: heldButton } : {}),
+      buttons,
       modifiers,
-    };
-    if (moveRafRef.current === null) {
-      moveRafRef.current = window.requestAnimationFrame(() => {
-        moveRafRef.current = null;
-        const msg = queuedMoveRef.current;
-        queuedMoveRef.current = null;
-        if (msg && interactiveRef.current) {
-          sendMessage(msg);
-        }
-      });
-    }
+    });
   };
 
-  const positionImeAnchor = (clientX: number, clientY: number) => {
+  const positionImeAnchor = (
+    clientX: number,
+    clientY: number,
+    premeasuredWrapperRect?: RectLike | null,
+  ) => {
     const imeInput = imeInputRef.current;
-    const wrapper = wrapperRef.current;
-    if (!imeInput || !wrapper) return;
-    const rect = wrapper.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
+    if (!imeInput) return;
+    const rect =
+      premeasuredWrapperRect !== undefined
+        ? premeasuredWrapperRect
+        : (wrapperRef.current?.getBoundingClientRect() ?? null);
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
     const x = Math.max(0, Math.min(rect.width - 2, Math.round(clientX - rect.left)));
     const y = Math.max(0, Math.min(rect.height - 2, Math.round(clientY - rect.top)));
     imeInput.style.left = `${x}px`;
@@ -1414,16 +1564,17 @@ export function HostBrowserViewport({
     if (ev.button === 2 && !ev.shiftKey && onContextMenuRequestRef.current) {
       return;
     }
-    positionImeAnchor(ev.clientX, ev.clientY);
+    // Read layout before writing IME anchor styles or focusing to avoid a synchronous reflow.
+    const canvasRect = canvas.getBoundingClientRect();
+    const wrapperRect = wrapperRef.current?.getBoundingClientRect() ?? null;
+    const vp = getLogicalViewport();
+
+    positionImeAnchor(ev.clientX, ev.clientY, wrapperRect);
     enterKeyboardCapture();
 
-    flushQueuedMove();
-    const pt = mapClientPointToViewport(
-      ev.clientX,
-      ev.clientY,
-      canvas.getBoundingClientRect(),
-      getLogicalViewport(),
-    );
+    inputCoalescerRef.current?.flushMove(canvasRect, vp);
+    inputCoalescerRef.current?.flushWheel(canvasRect, vp);
+    const pt = mapClientPointToViewport(ev.clientX, ev.clientY, canvasRect, vp);
     const button = mapMouseButton(ev.button);
     const clickCount = Math.max(1, ev.detail || 1);
     const modifiers = computeCdpModifiers(ev);
@@ -1448,13 +1599,11 @@ export function HostBrowserViewport({
       if (up.button !== pressedButton) return;
       cleanup();
       if (!interactiveRef.current || !canvasRef.current) return;
-      flushQueuedMove();
-      const upPt = mapClientPointToViewport(
-        up.clientX,
-        up.clientY,
-        canvasRef.current.getBoundingClientRect(),
-        getLogicalViewport(),
-      );
+      const upCanvasRect = canvasRef.current.getBoundingClientRect();
+      const upVp = getLogicalViewport();
+      inputCoalescerRef.current?.flushMove(upCanvasRect, upVp);
+      inputCoalescerRef.current?.flushWheel(upCanvasRect, upVp);
+      const upPt = mapClientPointToViewport(up.clientX, up.clientY, upCanvasRect, upVp);
       const upBtn = mapMouseButton(up.button);
       sendMessage({
         type: 'mouse',
@@ -1469,7 +1618,8 @@ export function HostBrowserViewport({
     const onWinBlur = () => {
       cleanup();
       if (!interactiveRef.current) return;
-      flushQueuedMove();
+      inputCoalescerRef.current?.flushMove();
+      inputCoalescerRef.current?.flushWheel();
       const upBtn = mapMouseButton(pressedButton);
       sendMessage({
         type: 'mouse',
@@ -1614,12 +1764,10 @@ export function HostBrowserViewport({
     const canvas = canvasRef.current;
     if (!cb || !canvas) return;
     onInteractRef.current?.();
-    const pt = mapClientPointToViewport(
-      ev.clientX,
-      ev.clientY,
-      canvas.getBoundingClientRect(),
-      getLogicalViewport(),
-    );
+    const canvasRect = canvas.getBoundingClientRect();
+    const vp = getLogicalViewport();
+    inputCoalescerRef.current?.flushWheel(canvasRect, vp);
+    const pt = mapClientPointToViewport(ev.clientX, ev.clientY, canvasRect, vp);
     cb({
       clientX: ev.clientX,
       clientY: ev.clientY,

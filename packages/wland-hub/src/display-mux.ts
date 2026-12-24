@@ -7,7 +7,7 @@ export const FRAME_CONN_CLOSE = 4;
 export const FRAME_BUFFER_LZ = 7;
 const FRAME_HANDLE_OPEN = 8;
 const FRAME_HANDLE_CLOSE = 9;
-const FRAME_COMMIT = 10;
+export const FRAME_COMMIT = 10;
 export const FRAME_ACK = 11;
 export const FRAME_FEATURE = 12;
 export const FRAME_CALL = 15;
@@ -218,7 +218,7 @@ export class DisplayProtocolLedger {
         const nRects = frame.readUInt32LE(17);
         const key = `${conn}:${surface}`;
         const retained =
-          immutable && frame.byteOffset === 0 && frame.byteLength === frame.buffer.byteLength
+          immutable && frame.byteLength * 5 >= frame.buffer.byteLength * 4
             ? frame
             : Buffer.from(frame);
 
@@ -381,7 +381,8 @@ export class DisplayMux {
   constructor(options: DisplayMuxOptions) {
     this.upstreamWsUrl = options.upstreamWsUrl;
     this.canForwardInput = options.canForwardInput;
-    this.createUpstream = options.createUpstream ?? ((url) => new WebSocket(url));
+    this.createUpstream =
+      options.createUpstream ?? ((url) => new WebSocket(url, { perMessageDeflate: false }));
     this.log = options.log ?? (() => {});
     this.deferredShadowAckDeadlineMs =
       typeof options.deferredShadowAckDeadlineMs === 'number' &&
@@ -614,8 +615,10 @@ export class DisplayMux {
     if (viewer.ws.readyState !== WebSocket.OPEN) return;
     if (!this.checkViewerBufferLimit(viewer)) return;
     const frames = this.ledger.buildSnapshotFrames();
-    if (frames.length > 0) {
-      viewer.ws.send(Buffer.concat(frames), { binary: true });
+    for (const frame of frames) {
+      if (viewer.ws.readyState !== WebSocket.OPEN) return;
+      if (!this.checkViewerBufferLimit(viewer)) return;
+      viewer.ws.send(frame, { binary: true });
     }
     viewer.syncedSent = true;
   }

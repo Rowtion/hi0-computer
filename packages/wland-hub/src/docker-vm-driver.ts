@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { execHostCommand, getDefaultGuestArch } from './platform.js';
 import {
   BaseOciContainerVmDriver,
+  type OciContainerProbeResult,
   type VmDriverOptions,
 } from './vm-driver.js';
 
@@ -55,6 +56,27 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
     return this.execCliFn(args, timeoutMs);
   }
 
+  protected getContainerEnvArgs(): string[] {
+    return this.buildSharedContainerEnvArgs({ defaultChromiumLodpi: 'auto' });
+  }
+
+  protected getEffectiveLinkedFolders(): Array<{
+    mountName: string;
+    hostPath: string;
+    readOnly: boolean;
+  }> {
+    const result: Array<{ mountName: string; hostPath: string; readOnly: boolean }> = [];
+    for (const folder of this.linkedFolders) {
+      if (!folder.hostPath || !folder.mountName || !existsSync(folder.hostPath)) continue;
+      result.push({
+        mountName: folder.mountName,
+        hostPath: folder.hostPath,
+        readOnly: Boolean(folder.readOnly),
+      });
+    }
+    return result;
+  }
+
   buildContainerRunArgs(): string[] {
     const args = [
       'run',
@@ -79,14 +101,13 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
       `${this.appsDir}:/opt/hi0-apps`,
       '-v',
       `${this.userStateDir}:/var/lib/hi0-state`,
-      ...this.buildSharedContainerEnvArgs({ defaultChromiumLodpi: 'auto' }),
+      ...this.getContainerEnvArgs(),
     ];
     if (this.launcherToken) {
       args.push('-v', `${this.getLauncherSecretDirPath()}:/run/hi0-launcher-secrets:ro`);
     }
 
-    for (const folder of this.linkedFolders) {
-      if (!folder.hostPath || !folder.mountName || !existsSync(folder.hostPath)) continue;
+    for (const folder of this.getEffectiveLinkedFolders()) {
       args.push(
         '-v',
         `${folder.hostPath}:/projects/${folder.mountName}${folder.readOnly ? ':ro' : ''}`,
@@ -97,7 +118,7 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
     return args;
   }
 
-  async ensureSystemStarted(): Promise<void> {
+  protected async ensureSystemStartedUncached(): Promise<void> {
     if (this.localMode) return;
     try {
       await this.execCliFn(['info', '--format', '{{.ServerVersion}}'], 12_000);
@@ -113,44 +134,64 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
     await this.execCliFn(['load', '-i', tarPath], 300_000);
   }
 
-  async isVmRunning(): Promise<boolean> {
-    if (this.localMode) {
-      return (await this.fetchGuestHealth()) !== null;
-    }
-    try {
-      const out = await this.execCliFn(
-        ['inspect', '--format', '{{.State.Running}}', this.vmName],
-        10_000,
-      );
-      return out.trim().toLowerCase() === 'true';
-    } catch {
-      return false;
-    }
-  }
-
-  async inspectRunningMappedPorts(): Promise<{ displayPort: number; launcherPort: number } | null> {
-    if (this.localMode) {
-      return { displayPort: this.displayPort, launcherPort: this.launcherPort };
-    }
+  protected async inspectContainerStateUncached(): Promise<OciContainerProbeResult> {
     try {
       const out = await this.execCliFn(['inspect', this.vmName], 10_000);
-      const parsed = JSON.parse(out) as Array<{
+      const trimmed = out.trim().toLowerCase();
+      if (trimmed === 'true') {
+        return {
+          state: { exists: true, running: true, mappedPorts: null },
+          cacheable: false,
+        };
+      }
+      if (trimmed === 'false') {
+        return {
+          state: { exists: false, running: false, mappedPorts: null },
+          cacheable: false,
+        };
+      }
+      const parsed = JSON.parse(out) as unknown;
+      if (!Array.isArray(parsed) || parsed.length === 0) {
+        return {
+          state: { exists: false, running: false, mappedPorts: null },
+          cacheable: false,
+        };
+      }
+      const entry = parsed[0] as {
         State?: { Running?: boolean };
         NetworkSettings?: {
           Ports?: Record<string, Array<{ HostPort?: string }> | null>;
         };
-      }>;
-      const entry = parsed[0];
-      if (!entry?.State?.Running) return null;
-      const ports = entry.NetworkSettings?.Ports;
-      const displayPort = Number(ports?.['48080/tcp']?.[0]?.HostPort ?? 0);
-      const launcherPort = Number(ports?.['48081/tcp']?.[0]?.HostPort ?? 0);
-      if (displayPort > 0 && launcherPort > 0) {
-        return { displayPort, launcherPort };
+      };
+      const running = Boolean(entry?.State?.Running);
+      let mappedPorts: { displayPort: number; launcherPort: number } | null = null;
+      if (running) {
+        const ports = entry?.NetworkSettings?.Ports;
+        const displayPort = Number(ports?.['48080/tcp']?.[0]?.HostPort ?? 0);
+        const launcherPort = Number(ports?.['48081/tcp']?.[0]?.HostPort ?? 0);
+        if (displayPort > 0 && launcherPort > 0) {
+          mappedPorts = { displayPort, launcherPort };
+        }
       }
-      return null;
-    } catch {
-      return null;
+      return {
+        state: { exists: true, running, mappedPorts },
+        cacheable: true,
+        engineActive: true,
+      };
+    } catch (err) {
+      const e = err as { stderr?: string; message?: string };
+      const combined = `${e?.stderr ?? ''}\n${e?.message ?? ''}`;
+      if (/no such (?:object|container)/i.test(combined)) {
+        return {
+          state: { exists: false, running: false, mappedPorts: null },
+          cacheable: true,
+          engineActive: true,
+        };
+      }
+      return {
+        state: { exists: false, running: false, mappedPorts: null },
+        cacheable: false,
+      };
     }
   }
 }
