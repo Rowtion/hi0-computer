@@ -1,0 +1,61 @@
+.hi0-output-thumb {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-output-thumb__placeholder {
+  position: absolute;
+  inset: 0;
+  background: var(--hi0-sunken);
+  animation: hi0-output-thumb-pulse 1.35s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.hi0-output-thumb__img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  opacity: 0;
+  transition: opacity 160ms ease-out;
+}
+
+.hi0-output-thumb[data-state='loaded'] .hi0-output-thumb__img {
+  opacity: 1;
+}
+
+.hi0-output-thumb__fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  color: var(--hi0-ink-secondary);
+}
+
+@keyframes hi0-output-thumb-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hi0-output-thumb__placeholder {
+    animation: none;
+    opacity: 0.7;
+  }
+
+  .hi0-output-thumb__img {
+    transition: none;
+  }
+}

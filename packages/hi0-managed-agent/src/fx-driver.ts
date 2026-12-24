@@ -32,6 +32,10 @@ import {
   GoogleToolImageRegistry,
   resolveLibfxGoogleModelId,
 } from './google-interactions-fetch.js';
+import {
+  ensureResilientFetch,
+  type ResilientFetchOptions,
+} from './resilient-fetch.js';
 import { composeManagedAgentInstructions } from './prompts.js';
 import {
   buildCustomProviderModelsMap,
@@ -41,6 +45,7 @@ import {
   isNativeGoogleGeminiUrl,
 } from './providers.js';
 import type {
+  ManagedDriverEvent,
   ManagedInputImage,
   ManagedInputMode,
   ManagedOAuthCredentials,
@@ -51,7 +56,6 @@ import type {
   ManagedQuestionOption,
   ManagedQuestionRequest,
   ManagedResolvedProviderConfig,
-  ManagedSessionEvent,
   ManagedSessionEventPayload,
   ManagedTurnHeartbeatPhase,
   ManagedTurnUsage,
@@ -198,8 +202,10 @@ export interface ManagedFxDriverOptions {
         providerId: ManagedProviderId;
         model: string;
       }) => string | Promise<string>);
-  /** Optional custom `fetch` (for tests or proxies); wrapped automatically with `createAnthropicMessagesFetch` for Anthropic. */
+  /** Optional custom `fetch` (for tests or proxies); wrapped automatically with resilient timeouts/retries and `createAnthropicMessagesFetch` for Anthropic. */
   fetchImpl?: typeof fetch | FxFetch;
+  /** Optional resilient fetch overrides (timeouts, retry limits, deterministic clock/sleep, diagnostics). */
+  resilientFetch?: ResilientFetchOptions;
   /** Optional shared `AdaptiveEffortPolicy` instance. */
   effortPolicy?: AdaptiveEffortPolicy;
   /** Optional shared `GeminiDecisionRouter` instance for Official Google auto-routing. */
@@ -208,9 +214,9 @@ export interface ManagedFxDriverOptions {
   emitEvent?: (
     sessionId: string,
     payload: ManagedSessionEventPayload,
-  ) => ManagedSessionEvent | void | Promise<ManagedSessionEvent | void>;
+  ) => ManagedDriverEvent | void | Promise<ManagedDriverEvent | void>;
   /** Direct synchronous event observer. */
-  onEvent?: (event: ManagedSessionEvent) => void;
+  onEvent?: (event: ManagedDriverEvent) => void;
   /** Optional persisted `sessionId -> fxSessionId` lookup (for `wrun_...` durable world IDs across restarts). */
   resolveFxSessionId?: (
     sessionId: string,
@@ -380,7 +386,7 @@ export class ManagedFxDriver {
     string,
     { model: string; startedAt: number }
   >();
-  private readonly listeners = new Set<(event: ManagedSessionEvent) => void>();
+  private readonly listeners = new Set<(event: ManagedDriverEvent) => void>();
   private localSeq = 0;
 
   constructor(options: ManagedFxDriverOptions) {
@@ -424,7 +430,7 @@ export class ManagedFxDriver {
     return this.effortPolicy;
   }
 
-  subscribe(listener: (event: ManagedSessionEvent) => void): () => void {
+  subscribe(listener: (event: ManagedDriverEvent) => void): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
@@ -502,8 +508,8 @@ export class ManagedFxDriver {
   private async emit(
     sessionId: string,
     payload: ManagedSessionEventPayload,
-  ): Promise<ManagedSessionEvent> {
-    let fullEvent: ManagedSessionEvent | undefined;
+  ): Promise<ManagedDriverEvent> {
+    let fullEvent: ManagedDriverEvent | undefined;
     if (this.options.emitEvent) {
       const maybe = await this.options.emitEvent(sessionId, payload);
       if (maybe && typeof maybe === 'object' && typeof maybe.seq === 'number') {
@@ -781,9 +787,10 @@ export class ManagedFxDriver {
     const preset = getManagedProviderPreset(config.providerId);
     const model = config.model.trim() || preset.defaultModel;
     const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
-    const upstreamFetch: FxFetch = this.options.fetchImpl
-      ? (input, init) => (this.options.fetchImpl as FxFetch)(input, init)
-      : (input, init) => globalThis.fetch(input, init);
+    const upstreamFetch: FxFetch = ensureResilientFetch(
+      this.options.fetchImpl,
+      this.options.resilientFetch,
+    );
 
     const toolKey = tools.map((t) => `${t.name}:${t.idempotent ? '1' : '0'}`).join(',');
 
@@ -1280,19 +1287,74 @@ export class ManagedFxDriver {
     let currentMessageId = params.messageId;
 
     let config: ManagedResolvedProviderConfig;
-    let tools: FxAgentHostTool[];
     let fxAgent: FxAgent;
     let fxSessionId: string;
     let instructions: string;
+    let preset: ReturnType<typeof getManagedProviderPreset>;
+    let isNativeGoogle: boolean;
+    let useGoogleRouter: boolean;
+    let activeModel: string;
+    let routingDecision: GeminiRoutingDecision | null = null;
+
+    const setupAbortController = new AbortController();
+    const onRunAbort = () => setupAbortController.abort();
+    if (runRecord.abortController.signal.aborted) {
+      setupAbortController.abort();
+    } else {
+      runRecord.abortController.signal.addEventListener('abort', onRunAbort, { once: true });
+    }
 
     try {
+      const toolsPromise = this.resolveTools();
+      // Prevent unhandled rejection if `resolveProviderConfig` rejects before `toolsPromise` is awaited.
+      void toolsPromise.catch(() => {});
+
       config = await this.options.resolveProviderConfig(sessionId);
-      tools = await this.resolveTools();
-      fxAgent = await this.ensureFxAgent(config, tools, sessionId);
-      fxSessionId = await this.ensureFxSessionId(sessionId, fxAgent);
+
+      preset = getManagedProviderPreset(config.providerId);
+      const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
+      isNativeGoogle = config.providerId === 'gemini' && isNativeGoogleGeminiUrl(rawBaseUrl);
+      useGoogleRouter = isGoogleIntelligentRoutingEnabled(config, isNativeGoogle);
+
+      activeModel = isNativeGoogle
+        ? resolveEffectiveGoogleFallbackModel(config.model, GOOGLE_ROUTED_FAST_MODEL)
+        : config.model.trim() || preset.defaultModel;
+
+      const agentAndSessionPromise = (async () => {
+        const resolvedTools = await toolsPromise;
+        const resolvedAgent = await this.ensureFxAgent(config, resolvedTools, sessionId);
+        const resolvedSessionId = await this.ensureFxSessionId(sessionId, resolvedAgent);
+        return { resolvedAgent, resolvedSessionId };
+      })();
+
+      const instructionsPromise = this.resolveInstructions(sessionId, config);
+
+      const routingPromise: Promise<GeminiRoutingDecision | null> = useGoogleRouter
+        ? this.decisionRouter.routeTurn({
+            sessionId,
+            apiKey: config.apiKey ?? '',
+            baseUrl: rawBaseUrl,
+            promptText: params.text,
+            imageCount: params.images?.length ?? 0,
+            background: params.background,
+            consecutiveToolErrors: this.effortPolicy.getSessionState(sessionId).consecutiveToolErrors,
+            signal: setupAbortController.signal,
+          })
+        : Promise.resolve(null);
+
+      const [{ resolvedAgent, resolvedSessionId }, resolvedInstructions, resolvedRouting] =
+        await Promise.all([agentAndSessionPromise, instructionsPromise, routingPromise]);
+
+      fxAgent = resolvedAgent;
+      fxSessionId = resolvedSessionId;
       runRecord.fxSessionId = fxSessionId;
-      instructions = await this.resolveInstructions(sessionId, config);
+      instructions = resolvedInstructions;
+      routingDecision = resolvedRouting;
+      if (routingDecision) {
+        activeModel = routingDecision.targetModel;
+      }
     } catch (err) {
+      setupAbortController.abort();
       const errorMsg = err instanceof Error ? err.message : String(err);
       await this.emit(sessionId, {
         type: 'turn.failed',
@@ -1313,32 +1375,8 @@ export class ManagedFxDriver {
         stopReason: 'error',
         error: errorMsg,
       };
-    }
-
-    const preset = getManagedProviderPreset(config.providerId);
-    const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
-    const isNativeGoogle =
-      config.providerId === 'gemini' && isNativeGoogleGeminiUrl(rawBaseUrl);
-    const useGoogleRouter = isGoogleIntelligentRoutingEnabled(config, isNativeGoogle);
-
-    let activeModel = isNativeGoogle
-      ? resolveEffectiveGoogleFallbackModel(config.model, GOOGLE_ROUTED_FAST_MODEL)
-      : config.model.trim() || preset.defaultModel;
-    let routingDecision: GeminiRoutingDecision | null = null;
-
-    if (useGoogleRouter) {
-      const sessionEffortState = this.effortPolicy.getSessionState(sessionId);
-      routingDecision = await this.decisionRouter.routeTurn({
-        sessionId,
-        apiKey: config.apiKey ?? '',
-        baseUrl: rawBaseUrl,
-        promptText: params.text,
-        imageCount: params.images?.length ?? 0,
-        background: params.background,
-        consecutiveToolErrors: sessionEffortState.consecutiveToolErrors,
-        signal: runRecord.abortController.signal,
-      });
-      activeModel = routingDecision.targetModel;
+    } finally {
+      runRecord.abortController.signal.removeEventListener('abort', onRunAbort);
     }
 
     const effectiveEffortMode =

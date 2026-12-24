@@ -221,7 +221,17 @@ test('SqliteDurableWorld events, in-band writer fence, UTF-8 & binary streams, a
     const q2 = await world.queue('__test_q_jobs', { hello: 'world' }, { idempotencyKey: 'idem_1' });
     assert.equal(q1.messageId, q2.messageId);
 
-    await queueDone;
+    let queueTimeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        queueDone,
+        new Promise<never>((_, reject) => {
+          queueTimeout = setTimeout(() => reject(new Error('Timed out waiting for queue redelivery')), 3000);
+        }),
+      ]);
+    } finally {
+      if (queueTimeout) clearTimeout(queueTimeout);
+    }
     await world.flush();
     assert.deepEqual(receivedAttempts, [1, 2]);
   } finally {
@@ -555,5 +565,362 @@ test('SqliteDurableWorld batches stream writes and flushes buffered chunks befor
     await world.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function makeSqliteError(message: string, errcode?: number, code = 'ERR_SQLITE_ERROR'): Error {
+  const err = new Error(message) as Error & { code?: string; errcode?: number; errstr?: string };
+  err.code = code;
+  if (errcode !== undefined) {
+    err.errcode = errcode;
+  }
+  err.errstr = message;
+  return err;
+}
+
+function withProcessErrorGuard(fn: () => Promise<void>): Promise<void> {
+  const uncaught: unknown[] = [];
+  const unhandled: unknown[] = [];
+  const onUncaught = (err: unknown) => {
+    uncaught.push(err);
+  };
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on('uncaughtException', onUncaught);
+  process.on('unhandledRejection', onUnhandled);
+  return fn().finally(() => {
+    process.off('uncaughtException', onUncaught);
+    process.off('unhandledRejection', onUnhandled);
+    assert.deepEqual(uncaught, [], 'Expected no uncaughtException events');
+    assert.deepEqual(unhandled, [], 'Expected no unhandledRejection events');
+  });
+}
+
+test('drainReadyQueue recovers from transient SQLITE_BUSY and SQLITE_IOERR and swallows non-transient errors', async () => {
+  await withProcessErrorGuard(async () => {
+    const world = new SqliteDurableWorld({ bootId: 'boot_drain_errors' });
+    const warnings: unknown[][] = [];
+    const errors: unknown[][] = [];
+    const origWarn = console.warn;
+    const origError = console.error;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args);
+    };
+    console.error = (...args: unknown[]) => {
+      errors.push(args);
+    };
+
+    try {
+      const origExec = world.db.exec.bind(world.db);
+      const origPrepare = world.db.prepare.bind(world.db);
+
+      let busyClaimFailuresLeft = 1;
+      let ioerrPeekFailuresLeft = 1;
+      let nonTransientClaimFailuresLeft = 0;
+
+      world.db.exec = ((sql: string) => {
+        if (sql.startsWith('SAVEPOINT') && busyClaimFailuresLeft > 0) {
+          busyClaimFailuresLeft -= 1;
+          throw makeSqliteError('database is locked', 5);
+        }
+        if (sql.startsWith('SAVEPOINT') && nonTransientClaimFailuresLeft > 0) {
+          nonTransientClaimFailuresLeft -= 1;
+          throw makeSqliteError('database disk image is malformed', 11);
+        }
+        return origExec(sql);
+      }) as typeof world.db.exec;
+
+      world.db.prepare = ((sql: string) => {
+        if (sql.includes('SELECT MIN(available_at)') && ioerrPeekFailuresLeft > 0) {
+          ioerrPeekFailuresLeft -= 1;
+          throw makeSqliteError('disk I/O error', 10);
+        }
+        return origPrepare(sql);
+      }) as typeof world.db.prepare;
+
+      const delivered: string[] = [];
+      let resolveAll!: () => void;
+      const allDone = new Promise<void>((res) => {
+        resolveAll = res;
+      });
+
+      const handler = world.createQueueHandler('__err_q_', async (msg) => {
+        delivered.push((msg as { id: string }).id);
+        if (delivered.length === 2) {
+          resolveAll();
+        }
+        return { ok: true };
+      });
+      world.registerHandler('__err_q_', handler);
+
+      // Enqueue one immediate and one delayed message
+      // Temporarily bypass SAVEPOINT fault for the synchronous queue() enqueue calls
+      const savedBusy = busyClaimFailuresLeft;
+      busyClaimFailuresLeft = 0;
+      await world.queue('__err_q_jobs', { id: 'immediate' });
+      await world.queue('__err_q_jobs', { id: 'delayed' }, { delaySeconds: 0.03 });
+      busyClaimFailuresLeft = savedBusy;
+
+      // Wait for backoff retries to deliver both messages
+      let drainTimeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          allDone,
+          new Promise<never>((_, reject) => {
+            drainTimeout = setTimeout(
+              () =>
+                reject(
+                  new Error(
+                    `Timed out waiting for queue recovery; delivered=${JSON.stringify(delivered)}`,
+                  ),
+                ),
+              3000,
+            );
+          }),
+        ]);
+      } finally {
+        if (drainTimeout) clearTimeout(drainTimeout);
+      }
+      await world.flush();
+
+      assert.deepEqual(delivered.sort(), ['delayed', 'immediate']);
+      assert.equal(busyClaimFailuresLeft, 0);
+      assert.equal(ioerrPeekFailuresLeft, 0);
+      assert.ok(warnings.length >= 2, `Expected transient warnings to be logged, got ${warnings.length}`);
+
+      // Trigger a non-transient error during drainReadyQueue and ensure it does not throw uncaught
+      await world.queue('__err_q_jobs', { id: 'after_perm' });
+      nonTransientClaimFailuresLeft = 1;
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(nonTransientClaimFailuresLeft, 0);
+      assert.ok(errors.length >= 1, 'Expected non-transient drain error to be logged');
+    } finally {
+      console.warn = origWarn;
+      console.error = origError;
+      await world.close();
+    }
+  });
+});
+
+test('deliverQueueItem and requeueOrFail retry transient SQLITE_BUSY/SQLITE_IOERR writes and handle permanent write errors', async () => {
+  await withProcessErrorGuard(async () => {
+    const world = new SqliteDurableWorld({ bootId: 'boot_write_errors', maxQueueAttempts: 2 });
+    const warnings: unknown[][] = [];
+    const errors: unknown[][] = [];
+    const origWarn = console.warn;
+    const origError = console.error;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args);
+    };
+    console.error = (...args: unknown[]) => {
+      errors.push(args);
+    };
+
+    try {
+      const origPrepare = world.db.prepare.bind(world.db);
+
+      let completeBusyLeft = 1;
+      let timeoutIoerrLeft = 1;
+      let retryBackoffBusyLeft = 1;
+      let failIoerrLeft = 1;
+      let failPermanentComplete = false;
+
+      world.db.prepare = ((sql: string) => {
+        if (sql.includes("SET status = 'completed'")) {
+          if (completeBusyLeft > 0) {
+            completeBusyLeft -= 1;
+            throw makeSqliteError('SQLITE_BUSY: database is locked', 5);
+          }
+          if (failPermanentComplete) {
+            failPermanentComplete = false;
+            throw makeSqliteError('SQLITE_CORRUPT: database disk image is malformed', 11);
+          }
+        }
+        if (sql.includes("SET status = 'pending', available_at = ?")) {
+          if (timeoutIoerrLeft > 0) {
+            timeoutIoerrLeft -= 1;
+            throw makeSqliteError('SQLITE_IOERR: disk I/O error', 10);
+          }
+          if (retryBackoffBusyLeft > 0) {
+            retryBackoffBusyLeft -= 1;
+            throw makeSqliteError('SQLITE_BUSY: database is locked', 5);
+          }
+        }
+        if (sql.includes("SET status = 'failed'")) {
+          if (failIoerrLeft > 0) {
+            failIoerrLeft -= 1;
+            throw makeSqliteError('SQLITE_IOERR: disk I/O error', 10);
+          }
+        }
+        return origPrepare(sql);
+      }) as typeof world.db.prepare;
+
+      let timeoutDoneResolve!: () => void;
+      const timeoutDone = new Promise<void>((res) => {
+        timeoutDoneResolve = res;
+      });
+      let failDoneResolve!: () => void;
+      const failDone = new Promise<void>((res) => {
+        failDoneResolve = res;
+      });
+      let permDoneResolve!: () => void;
+      const permDone = new Promise<void>((res) => {
+        permDoneResolve = res;
+      });
+
+      const handler = world.createQueueHandler('__write_q_', async (msg, meta) => {
+        const kind = (msg as { kind: string }).kind;
+        if (kind === 'timeout_then_ok') {
+          if (meta.attempt === 1) {
+            return { timeoutSeconds: 0.02 };
+          }
+          timeoutDoneResolve();
+          return { ok: true };
+        }
+        if (kind === 'always_fail') {
+          if (meta.attempt >= 2) {
+            setTimeout(() => failDoneResolve(), 120);
+          }
+          throw new Error('simulated handler error');
+        }
+        if (kind === 'permanent_write_error') {
+          failPermanentComplete = true;
+          setTimeout(() => permDoneResolve(), 40);
+          return { ok: true };
+        }
+        return { ok: true };
+      });
+      world.registerHandler('__write_q_', handler);
+
+      const m1 = await world.queue('__write_q_jobs', { kind: 'timeout_then_ok' });
+      const m2 = await world.queue('__write_q_jobs', { kind: 'always_fail' });
+
+      let writeTimeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.all([timeoutDone, failDone]),
+          new Promise<never>((_, reject) => {
+            writeTimeout = setTimeout(
+              () => reject(new Error('Timed out waiting for transient write retries')),
+              4000,
+            );
+          }),
+        ]);
+      } finally {
+        if (writeTimeout) clearTimeout(writeTimeout);
+      }
+      await world.flush();
+
+      const row1 = origPrepare('SELECT status, attempt FROM fx_world_queue WHERE message_id = ?').get(
+        m1.messageId,
+      ) as { status: string; attempt: number };
+      const row2 = origPrepare('SELECT status, attempt FROM fx_world_queue WHERE message_id = ?').get(
+        m2.messageId,
+      ) as { status: string; attempt: number };
+
+      assert.equal(row1.status, 'completed');
+      assert.equal(row1.attempt, 2);
+      assert.equal(row2.status, 'failed');
+      assert.equal(row2.attempt, 2);
+      assert.equal(completeBusyLeft, 0);
+      assert.equal(timeoutIoerrLeft, 0);
+      assert.equal(retryBackoffBusyLeft, 0);
+      assert.equal(failIoerrLeft, 0);
+      assert.ok(warnings.length >= 4, `Expected >= 4 transient write warnings, got ${warnings.length}`);
+
+      // Permanent SQLite write error during deliverQueueItem should log without rejecting
+      const m3 = await world.queue('__write_q_jobs', { kind: 'permanent_write_error' });
+      await permDone;
+      await world.flush();
+
+      const row3 = origPrepare('SELECT status FROM fx_world_queue WHERE message_id = ?').get(
+        m3.messageId,
+      ) as { status: string };
+      // Row remains in delivering for next-boot orphan recovery
+      assert.equal(row3.status, 'delivering');
+      assert.ok(errors.length >= 1, 'Expected permanent write failure to be logged');
+    } finally {
+      console.warn = origWarn;
+      console.error = origError;
+      await world.close();
+    }
+  });
+});
+
+test('deliverQueueItem checks closed after response.json() and close() aborts in-flight retry backoff promptly', async () => {
+  await withProcessErrorGuard(async () => {
+    const world = new SqliteDurableWorld({ bootId: 'boot_close_race' });
+    const origWarn = console.warn;
+    console.warn = () => {};
+
+    try {
+      let jsonStartedResolve!: () => void;
+      const jsonStarted = new Promise<void>((res) => {
+        jsonStartedResolve = res;
+      });
+      let releaseJson!: () => void;
+      const jsonGate = new Promise<void>((res) => {
+        releaseJson = res;
+      });
+
+      // Custom raw handler whose Response.json() pauses until after world.close() starts
+      world.registerHandler('__close_q_', async () => {
+        const fakeResponse = {
+          ok: true,
+          json: async () => {
+            jsonStartedResolve();
+            await jsonGate;
+            return { ok: true };
+          },
+        } as unknown as Response;
+        return fakeResponse;
+      });
+
+      await world.queue('__close_q_jobs', { step: 'mid_json_close' });
+      await jsonStarted;
+
+      // Initiate close() while response.json() is still pending, then release json()
+      const closePromise = world.close();
+      releaseJson();
+      await closePromise;
+    } finally {
+      console.warn = origWarn;
+    }
+
+    // Second scenario: close() while deliverQueueItem is sleeping in transient write retry backoff
+    const world2 = new SqliteDurableWorld({ bootId: 'boot_close_backoff' });
+    const origWarn2 = console.warn;
+    console.warn = () => {};
+    try {
+      const origPrepare = world2.db.prepare.bind(world2.db);
+      let hitBusyResolve!: () => void;
+      const hitBusy = new Promise<void>((res) => {
+        hitBusyResolve = res;
+      });
+
+      world2.db.prepare = ((sql: string) => {
+        if (sql.includes("SET status = 'completed'")) {
+          hitBusyResolve();
+          throw makeSqliteError('SQLITE_BUSY: database is locked', 5);
+        }
+        return origPrepare(sql);
+      }) as typeof world2.db.prepare;
+
+      world2.registerHandler(
+        '__backoff_close_',
+        world2.createQueueHandler('__backoff_close_', async () => ({ ok: true })),
+      );
+      await world2.queue('__backoff_close_jobs', { step: 'retry_backoff' });
+      await hitBusy;
+
+      const closeStarted = Date.now();
+      await world2.close();
+      const closeElapsedMs = Date.now() - closeStarted;
+      assert.ok(closeElapsedMs < 500, `Expected close() to abort retry backoff immediately, took ${closeElapsedMs}ms`);
+    } finally {
+      console.warn = origWarn2;
+      await world2.close();
+    }
+  });
 });
 

@@ -18,14 +18,53 @@ fi
 unset HI0_LAUNCHER_TOKEN_STDIN
 
 # Symlink-safe helpers for root boot operations over guiuser-writable volumes
+# Sets _parent_dir to the parent directory of $1 using pure POSIX expansion (no dirname fork).
+_resolve_parent_dir() {
+  _d="${1:-}"
+  if [ -z "$_d" ]; then
+    _parent_dir="."
+    return 0
+  fi
+  while [ "${_d%/}" != "$_d" ]; do
+    _d="${_d%/}"
+  done
+  case "$_d" in
+    "")
+      _parent_dir="/"
+      ;;
+    */*)
+      _parent_dir="${_d%/*}"
+      while [ "${_parent_dir%/}" != "$_parent_dir" ]; do
+        _parent_dir="${_parent_dir%/}"
+      done
+      if [ -z "$_parent_dir" ]; then
+        _parent_dir="/"
+      fi
+      ;;
+    *)
+      _parent_dir="."
+      ;;
+  esac
+}
+
 # Returns 0 only if $1 and all of its existing parent components are non-symlinks.
 path_has_no_symlinks() {
-  _cur="$1"
-  while [ "$_cur" != "/" ] && [ "$_cur" != "." ] && [ -n "$_cur" ]; do
+  _cur="${1:-}"
+  while [ -n "$_cur" ] && [ "$_cur" != "/" ] && [ "$_cur" != "." ]; do
+    while [ "${_cur%/}" != "$_cur" ]; do
+      _cur="${_cur%/}"
+    done
+    if [ -z "$_cur" ] || [ "$_cur" = "." ]; then
+      break
+    fi
     if [ -L "$_cur" ]; then
       return 1
     fi
-    _cur="$(dirname "$_cur")"
+    _next="${_cur%/*}"
+    if [ "$_next" = "$_cur" ]; then
+      break
+    fi
+    _cur="$_next"
   done
   return 0
 }
@@ -78,7 +117,7 @@ try:
 finally:
     os.close(fd)
 PY
-    elif [ -f "$_p" ] && [ ! -L "$_p" ] && path_has_no_symlinks "$_p"; then
+    elif [ -f "$_p" ] && [ ! -L "$_p" ]; then
       chown -h guiuser:guiuser "$_p" 2>/dev/null || true
       chmod "$_mode" "$_p" 2>/dev/null || true
     fi
@@ -270,10 +309,12 @@ safe_chown guiuser:guiuser \
   /opt/hi0-apps/user/agents/codex \
   /opt/hi0-apps/user/agents/openclaw \
   /opt/hi0-apps/user/agents/opencode \
-  /opt/hi0-apps/user/agents/antigravity
-if [ -d /opt/hi0-apps/user/dotfiles ] && [ ! -L /opt/hi0-apps/user/dotfiles ] && path_has_no_symlinks /opt/hi0-apps/user/dotfiles; then
-  chown -hRP guiuser:guiuser /opt/hi0-apps/user/dotfiles || true
-fi
+  /opt/hi0-apps/user/agents/antigravity \
+  /opt/hi0-apps/user/dotfiles \
+  /opt/hi0-apps/user/dotfiles/gh \
+  /opt/hi0-apps/user/dotfiles/ssh \
+  /opt/hi0-apps/user/dotfiles/kube \
+  /opt/hi0-apps/user/dotfiles/aws
 
 if [ ! -f "$HI0_USER_PERMS_STAMP" ]; then
   for _udir in \
@@ -357,7 +398,8 @@ safe_chmod 0755 \
 link_persist_dir() {
   src="$1"
   dst="$2"
-  parent="$(dirname "$dst")"
+  _resolve_parent_dir "$dst"
+  parent="$_parent_dir"
   if ! path_has_no_symlinks "$parent"; then
     return 0
   fi
@@ -377,7 +419,8 @@ link_persist_dir() {
 link_persist_file() {
   src="$1"
   dst="$2"
-  parent="$(dirname "$dst")"
+  _resolve_parent_dir "$dst"
+  parent="$_parent_dir"
   if ! path_has_no_symlinks "$parent"; then
     return 0
   fi
@@ -393,7 +436,8 @@ link_persist_file() {
 seed_and_link_persist_dir() {
   src="$1"
   dst="$2"
-  parent="$(dirname "$dst")"
+  _resolve_parent_dir "$dst"
+  parent="$_parent_dir"
   if ! path_has_no_symlinks "$src" || ! path_has_no_symlinks "$parent"; then
     return 0
   fi
@@ -431,19 +475,28 @@ link_persist_file /opt/hi0-apps/user/dotfiles/npmrc /home/guiuser/.npmrc
 
 safe_mkdir /home/guiuser/.local/bin
 if [ -d /home/guiuser/.local ] && [ ! -L /home/guiuser/.local ] && path_has_no_symlinks /home/guiuser/.local; then
-  chown -hRP guiuser:guiuser /home/guiuser/.local || true
+  if [ "$(stat -c '%u:%g' /home/guiuser/.local 2>/dev/null || true)" != "1000:1000" ]; then
+    chown -hRP guiuser:guiuser /home/guiuser/.local || true
+  else
+    safe_chown guiuser:guiuser /home/guiuser/.local /home/guiuser/.local/bin /home/guiuser/.local/share
+  fi
 fi
 safe_chmod 0755 /home/guiuser/.local /home/guiuser/.local/bin
 
 if [ -d /home/guiuser/.config ] && [ ! -L /home/guiuser/.config ] && path_has_no_symlinks /home/guiuser/.config; then
   safe_mkdir /home/guiuser/.config/gtk-3.0
+  safe_chown guiuser:guiuser /home/guiuser/.config/gtk-3.0
   _bookmarks="/home/guiuser/.config/gtk-3.0/bookmarks"
   if [ -d /home/guiuser/.config/gtk-3.0 ] && [ ! -L "$_bookmarks" ] && path_has_no_symlinks "$_bookmarks"; then
     if [ ! -f "$_bookmarks" ] || ! grep -qx 'file:///host Host Workspace' "$_bookmarks" 2>/dev/null; then
       su -s /bin/sh guiuser -c 'printf "file:///host Host Workspace\n" >> /home/guiuser/.config/gtk-3.0/bookmarks' 2>/dev/null || true
     fi
   fi
-  chown -hRP guiuser:guiuser /home/guiuser/.config || true
+  if [ "$(stat -c '%u:%g' /home/guiuser/.config 2>/dev/null || true)" != "1000:1000" ]; then
+    chown -hRP guiuser:guiuser /home/guiuser/.config || true
+  else
+    safe_chown guiuser:guiuser /home/guiuser/.config /home/guiuser/.config/gtk-3.0
+  fi
 fi
 
 # Persistent host-backed user state (browser profiles & desktop configs) across soft restarts and quota changes
@@ -506,12 +559,22 @@ ensure_host_group() {
   fi
 }
 
+run_as_user_check() {
+  _user="$1"
+  shift
+  if [ "$_user" = "guiuser" ] && command -v setpriv >/dev/null 2>&1; then
+    setpriv --reuid=1000 --regid=1000 --init-groups -- "$@"
+  else
+    runuser -u "$_user" -- "$@"
+  fi
+}
+
 can_rw_dir() {
-  su -s /bin/sh "$1" -c "test -r '$2' && test -w '$2' && test -x '$2'" >/dev/null 2>&1
+  run_as_user_check "$1" /bin/sh -c 'test -r "$1" && test -w "$1" && test -x "$1"' -- "$2" >/dev/null 2>&1
 }
 
 can_rx_dir() {
-  su -s /bin/sh "$1" -c "test -r '$2' && test -x '$2'" >/dev/null 2>&1
+  run_as_user_check "$1" /bin/sh -c 'test -r "$1" && test -x "$1"' -- "$2" >/dev/null 2>&1
 }
 
 ensure_host_group "${HI0_HOST_GID:-}"
@@ -524,28 +587,55 @@ done
 
 # Non-invasive /workspace permissions alignment for unified guiuser:
 # On VirtioFS (apple/container), guiuser already passes r/w checks without touching host modes.
-# Only adjust the two writable output directories (non-recursively, refusing symlinks) if access is actually blocked.
-for ws_dir in /workspace/downloads /workspace/out; do
-  if [ -d "$ws_dir" ] && [ ! -L "$ws_dir" ] && path_has_no_symlinks "$ws_dir" && ! can_rw_dir guiuser "$ws_dir"; then
-    chmod g+rwx "$ws_dir" >/dev/null 2>&1 || true
-    if ! can_rw_dir guiuser "$ws_dir"; then
-      chgrp -h guiuser "$ws_dir" >/dev/null 2>&1 || true
-      chmod 0775 "$ws_dir" >/dev/null 2>&1 || true
-    fi
-    if ! can_rw_dir guiuser "$ws_dir" && command -v setfacl >/dev/null 2>&1; then
-      setfacl -m u:guiuser:rwx "$ws_dir" >/dev/null 2>&1 || true
-    fi
-    if ! can_rw_dir guiuser "$ws_dir"; then
-      chmod 0777 "$ws_dir" >/dev/null 2>&1 || true
-    fi
-  fi
-done
+# Batch the fast-path check across all present workspace dirs into a single setpriv call,
+# and only adjust directories (non-recursively, refusing symlinks) if access is actually blocked.
+_ws_dl_ok=0
+_ws_out_ok=0
+_ws_in_ok=0
+if [ -d /workspace/downloads ] && [ ! -L /workspace/downloads ] && path_has_no_symlinks /workspace/downloads; then
+  _ws_dl_ok=1
+fi
+if [ -d /workspace/out ] && [ ! -L /workspace/out ] && path_has_no_symlinks /workspace/out; then
+  _ws_out_ok=1
+fi
+if [ -d /workspace/input ] && [ ! -L /workspace/input ] && path_has_no_symlinks /workspace/input; then
+  _ws_in_ok=1
+fi
 
-if [ -d /workspace/input ] && [ ! -L /workspace/input ] && path_has_no_symlinks /workspace/input && ! can_rx_dir guiuser /workspace/input; then
-  chmod g+rx /workspace/input >/dev/null 2>&1 || true
-  if ! can_rx_dir guiuser /workspace/input; then
-    chgrp -h guiuser /workspace/input >/dev/null 2>&1 || true
-    chmod 0755 /workspace/input >/dev/null 2>&1 || true
+_ws_fast_ok=0
+if [ "$_ws_dl_ok" = "0" ] && [ "$_ws_out_ok" = "0" ] && [ "$_ws_in_ok" = "0" ]; then
+  _ws_fast_ok=1
+elif run_as_user_check guiuser /bin/sh -c '
+  if [ "$1" = "1" ]; then test -r /workspace/downloads && test -w /workspace/downloads && test -x /workspace/downloads || exit 1; fi
+  if [ "$2" = "1" ]; then test -r /workspace/out && test -w /workspace/out && test -x /workspace/out || exit 1; fi
+  if [ "$3" = "1" ]; then test -r /workspace/input && test -x /workspace/input || exit 1; fi
+' -- "$_ws_dl_ok" "$_ws_out_ok" "$_ws_in_ok" >/dev/null 2>&1; then
+  _ws_fast_ok=1
+fi
+
+if [ "$_ws_fast_ok" = "0" ]; then
+  for ws_dir in /workspace/downloads /workspace/out; do
+    if [ -d "$ws_dir" ] && [ ! -L "$ws_dir" ] && path_has_no_symlinks "$ws_dir" && ! can_rw_dir guiuser "$ws_dir"; then
+      chmod g+rwx "$ws_dir" >/dev/null 2>&1 || true
+      if ! can_rw_dir guiuser "$ws_dir"; then
+        chgrp -h guiuser "$ws_dir" >/dev/null 2>&1 || true
+        chmod 0775 "$ws_dir" >/dev/null 2>&1 || true
+      fi
+      if ! can_rw_dir guiuser "$ws_dir" && command -v setfacl >/dev/null 2>&1; then
+        setfacl -m u:guiuser:rwx "$ws_dir" >/dev/null 2>&1 || true
+      fi
+      if ! can_rw_dir guiuser "$ws_dir"; then
+        chmod 0777 "$ws_dir" >/dev/null 2>&1 || true
+      fi
+    fi
+  done
+
+  if [ "$_ws_in_ok" = "1" ] && ! can_rx_dir guiuser /workspace/input; then
+    chmod g+rx /workspace/input >/dev/null 2>&1 || true
+    if ! can_rx_dir guiuser /workspace/input; then
+      chgrp -h guiuser /workspace/input >/dev/null 2>&1 || true
+      chmod 0755 /workspace/input >/dev/null 2>&1 || true
+    fi
   fi
 fi
 
@@ -558,17 +648,25 @@ fi
 HI0_GPU_MODE="${HI0_GPU:-auto}"
 export HI0_GPU="$HI0_GPU_MODE"
 if [ -d /usr/lib/wsl/lib ]; then
+  _wsl_ldconf_changed=0
   if [ ! -f /etc/ld.so.conf.d/hi0-wsl-gpu.conf ] || ! grep -qx '/usr/lib/wsl/lib' /etc/ld.so.conf.d/hi0-wsl-gpu.conf 2>/dev/null; then
     printf '/usr/lib/wsl/lib\n' > /etc/ld.so.conf.d/hi0-wsl-gpu.conf
+    _wsl_ldconf_changed=1
   fi
-  ldconfig >/dev/null 2>&1 || true
+  if [ "$_wsl_ldconf_changed" = "1" ] \
+    || [ ! -s /etc/ld.so.cache ] \
+    || [ /etc/ld.so.conf.d/hi0-wsl-gpu.conf -nt /etc/ld.so.cache ] \
+    || [ /usr/lib/wsl/lib -nt /etc/ld.so.cache ]; then
+    ldconfig >/dev/null 2>&1 || true
+  fi
 fi
 if [ -c /dev/dxg ]; then
   dxg_gid="$(stat -c '%g' /dev/dxg 2>/dev/null || true)"
   ensure_host_group "$dxg_gid"
 fi
+# Detect WSL2 vGPU/CUDA and persist /run/hi0-gui/gpu.json.
 python3 - "$HI0_GPU_MODE" <<'PY' || true
-import glob, json, os, subprocess, sys
+import glob, json, os, shutil, subprocess, sys
 
 mode = (sys.argv[1] or "auto").strip().lower()
 has_dxg = os.path.exists("/dev/dxg")
@@ -588,30 +686,36 @@ has_mesa_dri = bool(
 )
 gui_can_access = False
 if has_dxg:
+    dxg_cmd = (
+        [
+            "setpriv",
+            "--reuid=1000",
+            "--regid=1000",
+            "--init-groups",
+            "--",
+            "/bin/sh",
+            "-c",
+            "test -r /dev/dxg && test -w /dev/dxg",
+        ]
+        if shutil.which("setpriv")
+        else [
+            "runuser",
+            "-u",
+            "guiuser",
+            "--",
+            "/bin/sh",
+            "-c",
+            "test -r /dev/dxg && test -w /dev/dxg",
+        ]
+    )
     res = subprocess.run(
-        ["su", "-s", "/bin/sh", "guiuser", "-c", "test -r /dev/dxg && test -w /dev/dxg"],
+        dxg_cmd,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     gui_can_access = res.returncode == 0
 
 adapter = None
-nvidia_smi = os.path.join(wsl_lib, "nvidia-smi") if wsl_lib else None
-if has_dxg and nvidia_smi and os.path.isfile(nvidia_smi) and os.access(nvidia_smi, os.X_OK):
-    try:
-        smi = subprocess.run(
-            [nvidia_smi, "--query-gpu=name", "--format=csv,noheader"],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-        )
-        if smi.returncode == 0:
-            first_line = next((ln.strip() for ln in smi.stdout.splitlines() if ln.strip()), "")
-            if first_line:
-                adapter = first_line[:120]
-    except Exception:
-        pass
-
 available = has_dxg and has_d3d12_lib and has_mesa_dri and gui_can_access
 reason = None
 if mode in ("software", "off", "0", "false"):
@@ -667,6 +771,58 @@ if os.path.isdir(gpu_dir) and not os.path.islink(gpu_dir):
             pass
         raise
 PY
+
+# Enrich /run/hi0-gui/gpu.json with the cosmetic nvidia-smi adapter name asynchronously
+# off the boot critical path, under a capability-dropped guiuser process.
+if [ -e /dev/dxg ] && [ -f /usr/lib/wsl/lib/nvidia-smi ] && [ -x /usr/lib/wsl/lib/nvidia-smi ] && [ -d /run/hi0-gui ] && [ ! -L /run/hi0-gui ]; then
+  setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-all --bounding-set=-all -- \
+    env -u HI0_LAUNCHER_TOKEN -u _HI0_STDIN_LAUNCHER_TOKEN \
+    python3 -c '
+import json, os, subprocess, sys
+
+nvidia_smi, gpu_json = sys.argv[1], sys.argv[2]
+gpu_dir = os.path.dirname(gpu_json)
+try:
+    smi = subprocess.run(
+        [nvidia_smi, "--query-gpu=name", "--format=csv,noheader"],
+        capture_output=True,
+        text=True,
+        timeout=2.0,
+    )
+    if smi.returncode != 0:
+        sys.exit(0)
+    first_line = next((ln.strip() for ln in smi.stdout.splitlines() if ln.strip()), "")
+    if not first_line:
+        sys.exit(0)
+    adapter = first_line[:120]
+    if not (os.path.isdir(gpu_dir) and not os.path.islink(gpu_dir)):
+        sys.exit(0)
+    rfd = os.open(gpu_json, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(rfd, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        sys.exit(0)
+    data["adapter"] = adapter
+    tmp_path = os.path.join(gpu_dir, f".gpu.json.{os.getpid()}.tmp")
+    try:
+        os.unlink(tmp_path)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        os.replace(tmp_path, gpu_json)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+except Exception:
+    pass
+' /usr/lib/wsl/lib/nvidia-smi /run/hi0-gui/gpu.json </dev/null >/dev/null 2>&1 &
+fi
 
 # Propagate Host Egress Proxy env (HI0_EGRESS_PROXY_URL / HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY)
 # into /etc/environment and /run/hi0-proxy.env so shells, sudo apt-get, and GUI apps traverse HostEgressProxy.
@@ -871,25 +1027,7 @@ if [ -z "$(ls -A /usr/lib/*/dri 2>/dev/null || true)" ]; then
   export GSK_RENDERER=cairo
 fi
 
-exec dbus-run-session -- sh -c '
-  set -eu
-  if [ -x /usr/libexec/at-spi-bus-launcher ]; then
-    /usr/libexec/at-spi-bus-launcher --launch-immediately >/tmp/hi0-atspi.log 2>&1 &
-    sleep 0.2
-    dbus-send --session --dest=org.a11y.Bus --print-reply /org/a11y/bus org.freedesktop.DBus.Properties.Set string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
-    dbus-send --session --dest=org.a11y.Bus --print-reply /org/a11y/bus org.freedesktop.DBus.Properties.Set string:org.a11y.Status string:ScreenReaderEnabled variant:boolean:true >/dev/null 2>&1 || true
-  fi
-
-  wlandr --profile session --lodpi --host 0.0.0.0 --port "${HI0_DISPLAY_PORT:-48080}" --display wayland-0 --xwayland off >/tmp/hi0-wlandr.log 2>&1 &
-
-  i=0
-  while [ ! -S /run/hi0-gui/wayland-0 ] && [ "$i" -lt 100 ]; do
-    sleep 0.1
-    i=$((i + 1))
-  done
-
-  exec env HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_URL="http://127.0.0.1:${HI0_LAUNCHER_PORT:-48081}" HI0_GPU="${HI0_GPU:-auto}" python3 /usr/local/lib/hi0/guest_launcher.py --unix-socket /run/hi0-launcher/backend.sock --allowed-peer-uid 1001
-'
+exec dbus-run-session -- env HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_URL="http://127.0.0.1:${HI0_LAUNCHER_PORT:-48081}" HI0_GPU="${HI0_GPU:-auto}" python3 /usr/local/lib/hi0/hi0_guest/session_supervisor.py --wayland-socket /run/hi0-gui/wayland-0 --display-port "${HI0_DISPLAY_PORT:-48080}" --unix-socket /run/hi0-launcher/backend.sock --allowed-peer-uid 1001
 HI0_GUI_SESSION_EOF
 chmod 0755 /run/hi0-gui-session.sh
 
@@ -899,28 +1037,52 @@ if [ -n "$_WSL_CGROUP_DIR" ] && [ -w "${_WSL_CGROUP_DIR}/cgroup.procs" ]; then
   printf '%s\n' "$$" > "${_WSL_CGROUP_DIR}/cgroup.procs" 2>/dev/null || true
 fi
 
+# Create an anonymous shutdown pipe coupling PID 1 / session_supervisor (FD 4 write-end)
+# and UID 1001 --auth-proxy (FD 5 read-end). The FIFO is unlinked immediately so no path
+# remains on disk: PID 1 exit closes FD 4 (EOF on FD 5 -> --auth-proxy exits), and
+# --auth-proxy death closes FD 5 (POLLERR on FD 4 -> session_supervisor fails fast).
+_AUTH_PROXY_PIPE="/run/hi0-auth-proxy-shutdown.$$.fifo"
+rm -f "$_AUTH_PROXY_PIPE"
+mkfifo -m 0600 "$_AUTH_PROXY_PIPE"
+exec 3<>"$_AUTH_PROXY_PIPE"
+exec 4>"$_AUTH_PROXY_PIPE"
+exec 5<"$_AUTH_PROXY_PIPE"
+exec 3>&-
+rm -f "$_AUTH_PROXY_PIPE"
+
 # Start the capability-dropped hi0launcher (UID 1001) auth gatekeeper before dropping
 # PID 1 to UID 1000 (guiuser). The gatekeeper reads /run/hi0-launcher.token once, unlinks
 # it, validates X-Hi0-Launcher-Token, and forwards authenticated requests to the guiuser
 # Unix socket backend (which verifies SO_PEERCRED UID 1001).
-setpriv --reuid=1001 --regid=1001 --clear-groups --inh-caps=-all --bounding-set=-all -- env HI0_LAUNCHER_TOKEN_FILE=/run/hi0-launcher.token HI0_LAUNCHER_TOKEN_UNLINK=1 HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_BACKEND_SOCKET=/run/hi0-launcher/backend.sock python3 /usr/local/lib/hi0/guest_launcher.py --auth-proxy >/run/hi0-launcher-auth.log 2>&1 &
+setpriv --reuid=1001 --regid=1001 --clear-groups --inh-caps=-all --bounding-set=-all -- env HI0_LAUNCHER_TOKEN_FILE=/run/hi0-launcher.token HI0_LAUNCHER_TOKEN_UNLINK=1 HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_BACKEND_SOCKET=/run/hi0-launcher/backend.sock HI0_AUTH_PROXY_SHUTDOWN_FD=5 python3 /usr/local/lib/hi0/guest_launcher.py --auth-proxy 4>&- >/run/hi0-launcher-auth.log 2>&1 &
+exec 5<&-
+export HI0_AUTH_PROXY_WATCH_FD=4
 
 # Plan A: Permanently drop CAP_NET_ADMIN, CAP_NET_RAW & CAP_SYS_ADMIN ON PID 1 ITSELF (uid/gid 1000)
 # WITHOUT setting no_new_privs so `sudo` works for apt/package installs while NO process
 # in the container (not even PID 1 or sudo root) retains CAP_NET_ADMIN / CAP_NET_RAW / CAP_SYS_ADMIN.
-# Reap all reparented orphan/zombie processes cleanly as PID 1 via tini.
+# Reap all reparented orphan/zombie processes cleanly as PID 1 via tini -s -g (process group signaling).
 if command -v tini >/dev/null 2>&1; then
-  exec setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-net_admin,-net_raw,-sys_admin --bounding-set=-net_admin,-net_raw,-sys_admin -- tini -s -- /bin/sh /run/hi0-gui-session.sh
+  exec setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-net_admin,-net_raw,-sys_admin --bounding-set=-net_admin,-net_raw,-sys_admin -- tini -s -g -- /bin/sh /run/hi0-gui-session.sh
 fi
 
 exec setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-net_admin,-net_raw,-sys_admin --bounding-set=-net_admin,-net_raw,-sys_admin -- python3 -c '
 import os, signal, subprocess, sys
-child = subprocess.Popen(["/bin/sh", "/run/hi0-gui-session.sh"])
+watch_raw = (os.environ.get("HI0_AUTH_PROXY_WATCH_FD") or "").strip()
+pass_fds = (int(watch_raw),) if watch_raw.isdigit() else ()
+child = subprocess.Popen(
+    ["/bin/sh", "/run/hi0-gui-session.sh"],
+    start_new_session=True,
+    pass_fds=pass_fds,
+)
 def _forward(sig, _frame):
     try:
-        child.send_signal(sig)
+        os.killpg(child.pid, sig)
     except OSError:
-        pass
+        try:
+            child.send_signal(sig)
+        except OSError:
+            pass
 for _s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(_s, _forward)
 exit_code = 0
