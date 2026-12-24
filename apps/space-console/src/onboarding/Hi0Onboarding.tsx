@@ -28,6 +28,14 @@ import {
   type BuiltinClientId,
   type HostMcpClientStatus,
 } from './ai-agents';
+import {
+  computeOnboardingErrorVisibility,
+  requestBootstrapStart,
+  shouldClearBootstrapStartError,
+  type BootstrapStartResult,
+  type RuntimeBootstrapPhase,
+  type RuntimeBootstrapSnapshot,
+} from './bootstrap-start';
 import { OnboardingByokBrainForm, type SavedBrainSummary } from './OnboardingByokBrainForm';
 import { OnboardingModelSystemStep } from './OnboardingModelSystemStep';
 import '../settings/agent-models.css';
@@ -42,35 +50,6 @@ export type OnboardingSetupStep =
   | 'byok-brain'
   | 'byok-models'
   | 'byok-voice';
-
-type RuntimeBootstrapPhase =
-  | 'idle'
-  | 'checking'
-  | 'need_container_cli'
-  | 'starting_engine'
-  | 'downloading'
-  | 'verifying'
-  | 'importing'
-  | 'starting_vm'
-  | 'ready'
-  | 'error';
-
-interface RuntimeBootstrapSnapshot {
-  phase: RuntimeBootstrapPhase;
-  ready: boolean;
-  hostPlatform?: string;
-  runtimeEngine?: 'apple-container' | 'wsl2' | 'docker' | 'podman';
-  needsReboot?: boolean;
-  containerCliInstalled?: boolean | null;
-  imagePresent?: boolean | null;
-  downloadedBytes: number;
-  totalBytes: number;
-  percent: number;
-  speedBps: number;
-  containerDownloadUrl?: string;
-  error: string | null;
-  errorCode?: string | null;
-}
 
 interface AppleContainerInstallSnapshot {
   phase: 'idle' | 'downloading' | 'verifying' | 'opened' | 'error';
@@ -817,6 +796,7 @@ export function Hi0Onboarding({
         }
       : null,
   );
+  const [bootstrapStartError, setBootstrapStartError] = useState<string | null>(null);
   const [appleInstaller, setAppleInstaller] = useState<AppleContainerInstallSnapshot | null>(null);
   const [wslInstaller, setWslInstaller] = useState<WslInstallSnapshot | null>(null);
   const wslDoneHandledRef = useRef(false);
@@ -867,9 +847,15 @@ export function Hi0Onboarding({
   const isNeedEngine = !reconfigureMode && confirmed && bootstrap?.phase === 'need_container_cli';
   const engineState = resolveOnboardingEngineState(bootstrap);
   const { isAppleEngine, isWslEngine } = engineState;
-  const isReady =
-    reconfigureMode || (confirmed && Boolean(bootstrap?.ready || bootstrap?.phase === 'ready'));
-  const isError = !reconfigureMode && confirmed && bootstrap?.phase === 'error';
+  const { isReady, isError, errorBarMessage, hidePrimaryFooterCta } =
+    computeOnboardingErrorVisibility({
+      reconfigureMode,
+      confirmed,
+      bootstrap,
+      bootstrapStartError,
+      wsError,
+      setupStep,
+    });
 
   const handleCloseToDesktop = useCallback(() => {
     if (exiting) return;
@@ -919,11 +905,17 @@ export function Hi0Onboarding({
           if (bootData?.ok && bootData.bootstrap) {
             if (vmAlreadyLive && bootData.bootstrap.phase === 'idle' && !bootData.bootstrap.ready) {
               setBootstrap({ ...bootData.bootstrap, phase: 'ready', ready: true });
+              setWsError(null);
+              setBootstrapStartError(null);
               setConfirmed(true);
               return;
             }
             setBootstrap(bootData.bootstrap);
             if (bootData.bootstrap.phase !== 'idle') {
+              setWsError(null);
+              if (shouldClearBootstrapStartError(bootData.bootstrap)) {
+                setBootstrapStartError(null);
+              }
               setConfirmed(true);
             }
           } else if (vmAlreadyLive) {
@@ -936,6 +928,8 @@ export function Hi0Onboarding({
               speedBps: 0,
               error: null,
             });
+            setWsError(null);
+            setBootstrapStartError(null);
             setConfirmed(true);
           }
         },
@@ -964,6 +958,12 @@ export function Hi0Onboarding({
         const data = (await res.json()) as { ok?: boolean; bootstrap?: RuntimeBootstrapSnapshot };
         if (!cancelled && data.ok && data.bootstrap) {
           setBootstrap(data.bootstrap);
+          if (data.bootstrap.phase !== 'idle') {
+            setWsError(null);
+          }
+          if (shouldClearBootstrapStartError(data.bootstrap)) {
+            setBootstrapStartError(null);
+          }
           if (data.bootstrap.ready || data.bootstrap.phase === 'ready') {
             stopTimer();
           }
@@ -1157,21 +1157,25 @@ export function Hi0Onboarding({
     setEditingDir(true);
   }, [chosenDir]);
 
-  const triggerBootstrapStart = useCallback(async () => {
-    setEngineError(null);
-    const res = await hubFetch('/api/system/bootstrap/start', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ forceRetry: true }),
-    });
-    const data = (await res.json().catch(() => ({ ok: false }))) as {
-      ok?: boolean;
-      bootstrap?: RuntimeBootstrapSnapshot;
-    };
-    if (data.ok && data.bootstrap) {
-      setBootstrap(data.bootstrap);
-    }
-  }, []);
+  const triggerBootstrapStart = useCallback(
+    async (options?: { recordStartError?: boolean }): Promise<BootstrapStartResult> => {
+      setEngineError(null);
+      setWsError(null);
+      setBootstrapStartError(null);
+      const result = await requestBootstrapStart(hubFetch, t('onboarding.os.sError'));
+      if (result.ok) {
+        if (result.bootstrap) {
+          setBootstrap(result.bootstrap);
+        }
+        return result;
+      }
+      if (options?.recordStartError !== false) {
+        setBootstrapStartError(result.error);
+      }
+      return result;
+    },
+    [t],
+  );
 
   // Poll Windows WSL 2 streaming/parallel MSI installer status
   useEffect(() => {
@@ -1213,13 +1217,13 @@ export function Hi0Onboarding({
     if (startingAction) return;
     setStartingAction(true);
     setWsError(null);
+    setBootstrapStartError(null);
     try {
       const targetDir = (editingDir ? draftDir : chosenDir).trim();
       if (!spaceInitialized || (targetDir && targetDir !== workspaceDir)) {
         const res = await selectSpaceDir(targetDir);
         if (!res.ok) {
           setWsError(res.error || t('onboarding.os.sError'));
-          setStartingAction(false);
           return;
         }
         const resolvedDir = res.spaceDir || targetDir;
@@ -1228,8 +1232,12 @@ export function Hi0Onboarding({
         setEditingDir(false);
         onSpaceInitialized(resolvedDir);
       }
+      const startResult = await triggerBootstrapStart({ recordStartError: false });
+      if (!startResult.ok) {
+        setWsError(startResult.error || t('onboarding.os.sError'));
+        return;
+      }
       setConfirmed(true);
-      await triggerBootstrapStart();
     } catch {
       setWsError(t('onboarding.os.sError'));
     } finally {
@@ -1246,6 +1254,16 @@ export function Hi0Onboarding({
     triggerBootstrapStart,
     workspaceDir,
   ]);
+
+  const handleRetryBootstrap = useCallback(async () => {
+    if (startingAction) return;
+    setStartingAction(true);
+    try {
+      await triggerBootstrapStart();
+    } finally {
+      setStartingAction(false);
+    }
+  }, [startingAction, triggerBootstrapStart]);
 
   const handleInstallEngine = useCallback(async () => {
     setEngineBusy(true);
@@ -1494,6 +1512,7 @@ export function Hi0Onboarding({
   useEffect(() => {
     if (!open) {
       setExiting(false);
+      setBootstrapStartError(null);
       setConnectingClients(false);
       setConnectError(null);
       setShowAllConnectClients(false);
@@ -1672,9 +1691,6 @@ export function Hi0Onboarding({
 
   const geminiVoiceAlreadyReady = Boolean(managedProbe?.geminiConfigured) && !editingVoiceKey;
   const hasVoiceDraft = voiceKeyDraft.trim().length > 0;
-  const hidePrimaryFooterCta =
-    (confirmed && !isReady && !isError) ||
-    (isReady && setupStep !== 'byo-agent');
 
   const primaryCtaLabel = isReady
     ? connectingClients
@@ -1935,9 +1951,9 @@ export function Hi0Onboarding({
                     </div>
                   </div>
 
-                  {isError && bootstrap?.error ? (
+                  {isError && errorBarMessage ? (
                     <div className="hi0-os-ob__error-bar" role="alert">
-                      {bootstrap.error}
+                      {errorBarMessage}
                     </div>
                   ) : null}
                 </div>
@@ -2416,7 +2432,7 @@ export function Hi0Onboarding({
                 void handleConnectAgentsContinue();
               }
             } else if (isError) {
-              void triggerBootstrapStart();
+              void handleRetryBootstrap();
             } else {
               void handleStartConfirm();
             }
