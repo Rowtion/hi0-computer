@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { sanitizeCustomWidgetHtml } from '@hi0/protocol';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n, type MessageKey } from '../i18n';
 import {
@@ -77,27 +78,7 @@ const SLOT_LABEL_KEY: Record<DesktopWidgetSlot, MessageKey> = {
 export const CUSTOM_WIDGET_IFRAME_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; media-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none';";
 
-export function sanitizeCustomWidgetHtmlClient(raw: string): string {
-  return raw
-    .slice(0, 24_000)
-    .replace(/<script\b[\s\S]*?<\/script>/gi, '')
-    .replace(/<script\b[^>]*\/?>/gi, '')
-    .replace(/<iframe\b[\s\S]*?<\/iframe>/gi, '')
-    .replace(/<iframe\b[^>]*\/?>/gi, '')
-    .replace(/<object\b[\s\S]*?<\/object>/gi, '')
-    .replace(/<object\b[^>]*\/?>/gi, '')
-    .replace(/<(?:meta|link|base|embed|applet)\b[^>]*\/?>/gi, '')
-    .replace(/<\/?(?:head|html|body)\b[^>]*>/gi, '')
-    .replace(/<\/style/gi, '')
-    .replace(/@import\b[^;{}]*(?:;|$)/gi, '')
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/(?:javascript|vbscript)\s*:/gi, 'blocked:')
-    .replace(
-      /\b(src|href|xlink:href|srcset|poster|action|formaction|background)\s*=\s*(?:"\s*(?:https?:|\/\/)[^"]*"|'\s*(?:https?:|\/\/)[^']*'|(?:\s*(?:https?:|\/\/)[^\s>]+))/gi,
-      '$1=""',
-    )
-    .replace(/url\(\s*(['"]?)\s*(?:https?:|\/\/)[^)]*\)/gi, 'url($1about:blank$1)');
-}
+export const sanitizeCustomWidgetHtmlClient = sanitizeCustomWidgetHtml;
 
 export function buildSandboxedHtmlDoc(rawHtml: string, isDarkTone: boolean): string {
   const fg = isDarkTone ? '#eaf0f7' : '#111318';
