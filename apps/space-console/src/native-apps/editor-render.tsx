@@ -1,5 +1,7 @@
 import type { ReactNode } from 'react';
+import { t } from '../i18n';
 import type { EditorLanguage } from '../lib/file-types';
+import { StatusBadge } from '../ui/a11y-primitives';
 
 export type SyntaxTokenKind = 'plain' | 'kw' | 'str' | 'num' | 'cmt' | 'key' | 'tag' | 'op';
 
@@ -425,9 +427,13 @@ export function renderMarkdownDocument(source: string): ReactNode[] {
           const checked = taskMatch[1].toLowerCase() === 'x';
           items.push(
             <li key={items.length} className="hi0-md-task">
-              <span className="hi0-md-checkbox" data-checked={checked} aria-hidden="true">
+              <StatusBadge
+                className="hi0-md-checkbox"
+                data-checked={checked}
+                label={checked ? t('editor.task.completed') : t('editor.task.incomplete')}
+              >
                 {checked ? '✓' : ''}
-              </span>
+              </StatusBadge>
               <span>{renderInlineMarkdown(taskMatch[2])}</span>
             </li>,
           );

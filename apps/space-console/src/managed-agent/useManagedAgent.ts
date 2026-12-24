@@ -133,10 +133,9 @@ export function isManagedProviderConfigured(
 ): boolean {
   const preset = presets.find((p) => p.id === providerId);
   const entry = config.configuredProviders?.[providerId];
-  const customList = config.customProfiles ?? config.profiles ?? [];
+  const customList = config.customProfiles ?? [];
   const customProfile = customList.find((p) => (p.id || p.profileId) === providerId);
-  const isActive =
-    config.activeProvider === providerId || config.activeProfileId === providerId;
+  const isActive = config.activeProvider === providerId;
   const authKind =
     preset?.authKind ??
     (providerId === 'codex' || providerId === 'grok'
@@ -190,7 +189,7 @@ export function listConnectedManagedProviders(
   }
 
   const cardsById = new Map<string, ConnectedManagedProviderCard>();
-  const activeKey = config.activeProfileId || config.activeProvider;
+  const activeKey = config.activeProvider;
 
   const addCard = (
     id: ManagedProviderId,
@@ -198,7 +197,7 @@ export function listConnectedManagedProviders(
     profile?: ManagedCustomRelayProfile,
   ) => {
     const preset = presetMap.get(id);
-    const isActive = activeKey === id || (config.activeProvider === id && !config.activeProfileId);
+    const isActive = activeKey === id;
     if (!isManagedProviderConfigured(config, mergedPresets, id)) return;
 
     const isRelay = Boolean(profile) || isCustomRelayProviderId(id);
@@ -269,7 +268,7 @@ export function listConnectedManagedProviders(
     cardsById.set(id, {
       id,
       label,
-      monogram: preset?.monogram ?? getProviderMonogram(id, label),
+      monogram: getProviderMonogram(id, label),
       authKind,
       isCustomRelay: isRelay,
       isActive,
@@ -288,7 +287,7 @@ export function listConnectedManagedProviders(
   };
 
   // 1. Custom Relay Profiles from explicit array
-  for (const profile of config.customProfiles ?? config.profiles ?? []) {
+  for (const profile of config.customProfiles ?? []) {
     const pid = (profile.id || profile.profileId) as ManagedProviderId | undefined;
     if (!pid) continue;
     addCard(pid, config.configuredProviders?.[pid], profile);
@@ -518,24 +517,17 @@ export function applyManagedEventToSnapshot(
 
   switch (ev.type) {
     case 'session.updated': {
-      const nextStatus = ev.session?.status ?? ev.status;
+      const nextStatus = ev.session.status;
       if (nextStatus === 'idle' || nextStatus === 'error' || nextStatus === 'cancelled') {
         clearSessionHeartbeat();
       }
-      if (ev.session) {
-        patchSummary(ev.session);
-      } else {
-        patchSummary({
-          ...(ev.status ? { status: ev.status } : {}),
-          ...(ev.title ? { title: ev.title } : {}),
-        });
-      }
+      patchSummary(ev.session);
       break;
     }
 
     case 'turn.started': {
       clearSessionHeartbeat();
-      const promptText = ev.userMessage?.text || ev.prompt || '';
+      const promptText = ev.userMessage?.text || '';
       patchSummary({
         status: 'running',
         pendingQuestion: null,
@@ -565,7 +557,7 @@ export function applyManagedEventToSnapshot(
     }
 
     case 'text.delta': {
-      const chunk = ev.delta ?? ev.text ?? '';
+      const chunk = ev.delta;
       if (chunk) {
         const cur = ensureStreamingState(streamingBySession[sid], sid, ts);
         const nextText = cur.text + chunk;
@@ -585,7 +577,7 @@ export function applyManagedEventToSnapshot(
     }
 
     case 'thought.delta': {
-      const chunk = ev.delta ?? ev.thought ?? '';
+      const chunk = ev.delta;
       if (chunk) {
         const cur = ensureStreamingState(streamingBySession[sid], sid, ts);
         streamingBySession = {
@@ -598,14 +590,7 @@ export function applyManagedEventToSnapshot(
 
     case 'tool.started': {
       const cur = ensureStreamingState(streamingBySession[sid], sid, ts);
-      const incoming = ev.tool ?? ev.trace;
-      const trace: ManagedToolTrace = incoming ?? {
-        callId: ev.callId || `tool_${ts}_${cur.tools.length}`,
-        toolName: ev.toolName || 'tool',
-        status: 'running',
-        startedAt: ts,
-        inputPreview: ev.inputPreview,
-      };
+      const trace: ManagedToolTrace = ev.tool;
       const filteredTools = cur.tools.filter((t) => t.callId !== trace.callId);
       streamingBySession = {
         ...streamingBySession,
@@ -617,24 +602,21 @@ export function applyManagedEventToSnapshot(
 
     case 'tool.completed': {
       const cur = ensureStreamingState(streamingBySession[sid], sid, ts);
-      const incoming = ev.tool ?? ev.trace;
-      const targetCallId = incoming?.callId ?? ev.callId;
+      const incoming = ev.tool;
+      const targetCallId = incoming.callId;
       const nextTools = cur.tools.some((t) => t.callId === targetCallId)
         ? cur.tools.map((t) =>
             t.callId === targetCallId
               ? {
                   ...t,
-                  ...(incoming ?? {}),
-                  status: incoming?.status ?? ev.status ?? (ev.isError ? 'failed' : 'completed'),
-                  endedAt: incoming?.endedAt ?? ts,
-                  outputPreview: incoming?.outputPreview ?? ev.outputPreview ?? t.outputPreview,
-                  isError: incoming?.isError ?? ev.isError ?? t.isError,
+                  ...incoming,
+                  endedAt: incoming.endedAt ?? ts,
+                  outputPreview: incoming.outputPreview ?? t.outputPreview,
+                  isError: incoming.isError ?? t.isError,
                 }
               : t,
           )
-        : incoming
-          ? [...cur.tools, incoming]
-          : cur.tools;
+        : [...cur.tools, incoming];
       streamingBySession = {
         ...streamingBySession,
         [sid]: { ...cur, tools: nextTools },
@@ -646,10 +628,9 @@ export function applyManagedEventToSnapshot(
     }
 
     case 'question.asked': {
-      const q = ev.question ?? ev.request ?? null;
       patchSummary({
         status: 'waiting_question',
-        pendingQuestion: q,
+        pendingQuestion: ev.question,
       });
       stageSessionId = sid;
       stageDismissedUpdatedAt = null;
@@ -665,15 +646,13 @@ export function applyManagedEventToSnapshot(
     }
 
     case 'steer.accepted': {
-      if (ev.message) {
-        appendMessageToDetail(ev.message);
-      } else if (ev.text) {
+      if (ev.text) {
         appendMessageToDetail({
-          id: `steer_${nextSeq || ts}`,
+          id: ev.messageId ?? `steer_${nextSeq || ts}`,
           sessionId: sid,
           role: 'user',
           text: ev.text,
-          mode: 'steer',
+          mode: ev.queuedAs ?? 'steer',
           createdAt: ts,
         });
       }
@@ -682,7 +661,7 @@ export function applyManagedEventToSnapshot(
 
     case 'turn.completed': {
       const curStream = streamingBySession[sid];
-      const finalText = ev.message?.text ?? ev.text ?? curStream?.text ?? '';
+      const finalText = ev.message?.text ?? curStream?.text ?? '';
       const assistantMsg: ManagedMessage | null =
         ev.message ??
         (finalText || (curStream && curStream.tools.length > 0)
@@ -706,7 +685,7 @@ export function applyManagedEventToSnapshot(
       clearSessionHeartbeat();
 
       patchSummary({
-        status: 'idle',
+        status: ev.status ?? 'idle',
         pendingQuestion: null,
         ...(finalText ? { lastMessagePreview: finalText.slice(0, 180) } : {}),
       });
@@ -715,7 +694,7 @@ export function applyManagedEventToSnapshot(
     }
 
     case 'turn.failed': {
-      const errMsg = ev.error || ev.message || 'Turn failed';
+      const errMsg = ev.error || 'Turn failed';
       const isCancelled = Boolean(ev.cancelled) || /cancel|abort/i.test(errMsg);
       const nextStatus: ManagedSessionStatus = isCancelled ? 'cancelled' : 'error';
 
@@ -1066,7 +1045,7 @@ export async function fetchManagedProviderModels(
     );
     const data = (await res
       .json()
-      .catch(() => ({ ok: false }))) as ManagedProviderModelsResponse;
+      .catch(() => ({ ok: false }))) as Partial<ManagedProviderModelsResponse>;
     if (!res.ok || data.ok === false) {
       return {
         ok: false,
@@ -2389,6 +2368,7 @@ function startManagedSseStream(): void {
         headers: { Accept: 'text/event-stream' },
         cache: 'no-store',
         signal: controller.signal,
+        timeoutMs: null,
       });
 
       if (controller.signal.aborted) return;

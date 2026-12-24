@@ -3,12 +3,8 @@
 .hi0-macset-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 4450;
-  display: grid;
-  place-items: center;
-  padding: 58px 18px 88px;
+  z-index: 5000;
   background: rgb(15 26 38 / 0.24);
-  animation: hi0-macset-fade 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -22,20 +18,18 @@
 }
 
 .hi0-macset-shell {
-  position: relative;
   width: min(588px, calc(100vw - 28px));
   height: auto;
   max-height: min(740px, calc(100vh - 64px));
   padding: 0;
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  background: var(--hi0-canvas, #f9f9fa);
+  background: var(--hi0-canvas);
   border: 1px solid var(--hi0-border-strong);
   box-shadow: var(--hi0-shadow-float);
   color: var(--hi0-ink);
-  animation: hi0-macset-rise 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
   /* Bridge shared onboarding flow-step tokens (--ob-*) inside Settings (Cloud & Abyss) */
   --ob-surface: var(--hi0-sunken);
   --ob-card-bg: var(--hi0-card);
@@ -117,7 +111,8 @@
 .hi0-macset__close:focus-visible,
 .hi0-macset__back-crumb:focus-visible,
 .hi0-macset__row--drill:focus-visible,
-.hi0-macset__wp-custom-act:focus-visible {
+.hi0-macset__wp-custom-act:focus-visible,
+.hi0-mcp-caps__chip-remove:focus-visible {
   outline: 2px solid var(--hi0-accent, #1868c4);
   outline-offset: 2px;
 }
@@ -1363,7 +1358,7 @@
 .hi0-mcp-caps__chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 6px;
 }
 
 .hi0-mcp-caps__chip {
@@ -1374,6 +1369,44 @@
   background: var(--hi0-card);
   color: var(--hi0-ink);
   border: 1px solid var(--hi0-border);
+}
+
+.hi0-mcp-caps__chip--removable {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 2px 0 8px;
+  min-height: var(--hi0-target-min, 24px);
+}
+
+.hi0-mcp-caps__chip-remove {
+  min-width: var(--hi0-target-min, 24px);
+  min-height: var(--hi0-target-min, 24px);
+  width: var(--hi0-target-min, 24px);
+  height: var(--hi0-target-min, 24px);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: inherit;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.72;
+  flex-shrink: 0;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.hi0-mcp-caps__chip-remove:hover:not(:disabled) {
+  opacity: 1;
+  background: var(--hi0-control-hover);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-mcp-caps__chip-remove:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 .hi0-spin {
@@ -1635,7 +1668,7 @@
 .hi0-update-progress-btn[data-busy='true'] {
   background: color-mix(in srgb, var(--hi0-accent, #1868c4) 16%, var(--hi0-card, #ffffff));
   border-color: color-mix(in srgb, var(--hi0-accent, #1868c4) 32%, transparent);
-  color: var(--hi0-accent, #1868c4);
+  color: var(--hi0-accent-text, #1868c4);
   cursor: default;
 }
 
@@ -1704,33 +1737,6 @@
 .hi0-macset__theme-card[data-selected='true'] .hi0-macset__theme-preview {
   border-color: var(--hi0-accent);
   box-shadow: 0 0 0 2px var(--hi0-accent-soft);
-}
-
-.hi0-macset__theme-grid.hi0-macset__orb-grid {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.hi0-macset__orb-preview {
-  background: linear-gradient(155deg, #273244 0%, #141a24 100%);
-}
-
-.hi0-macset__orb-preview--auto {
-  background: linear-gradient(90deg, #e8eef6 0%, #e8eef6 50%, #161d29 50%, #161d29 100%);
-}
-
-.hi0-macset__orb-preview--cloud {
-  background: linear-gradient(155deg, #243043 0%, #121822 100%);
-}
-
-.hi0-macset__orb-preview--ink,
-.hi0-macset__orb-preview--nebula {
-  background: linear-gradient(155deg, #eef3f9 0%, #dce5f1 100%);
-}
-
-:root[data-theme='dark'] .hi0-macset__orb-preview--ink,
-:root[data-theme='dark'] .hi0-macset__orb-preview--nebula {
-  background: linear-gradient(155deg, #1b2433 0%, #0d121b 100%);
 }
 
 /* ── Voice Persona 2x4 Card Studio & Live Subtitle Preview ── */
@@ -1865,31 +1871,6 @@
 .hi0-macset__subtitle-muted {
   font-size: 12px;
   color: rgba(234, 240, 247, 0.56);
-}
-
-.hi0-macset__orb-swatch {
-  width: 34px;
-  height: 34px;
-  border-radius: 50%;
-  box-shadow: 0 6px 14px rgb(0 0 0 / 26%);
-  flex-shrink: 0;
-}
-
-.hi0-macset__orb-swatch--single {
-  width: 40px;
-  height: 40px;
-}
-
-.hi0-macset__orb-auto-pair {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-@media (max-width: 620px) {
-  .hi0-macset__theme-grid.hi0-macset__orb-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
 }
 
 .hi0-macset__theme-preview--light {
@@ -2072,8 +2053,11 @@
 }
 
 .hi0-macset__wp-custom-act {
-  width: 22px;
-  height: 22px;
+  min-width: var(--hi0-target-min, 24px);
+  min-height: var(--hi0-target-min, 24px);
+  width: var(--hi0-target-min, 24px);
+  height: var(--hi0-target-min, 24px);
+  padding: 0;
   border-radius: 6px;
   border: 0;
   background: rgb(11 14 19 / 0.78);
@@ -2157,9 +2141,17 @@
   );
   background-clip: content-box;
   border-radius: 999px;
-  outline: none;
   cursor: pointer;
   touch-action: pan-y;
+}
+
+.hi0-macset__range:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.hi0-macset__range:focus-visible {
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring);
+  outline-offset: var(--hi0-focus-ring-offset, 2px);
 }
 
 .hi0-macset__range::-webkit-slider-thumb {

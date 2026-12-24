@@ -325,3 +325,127 @@ export function computeAgentStageWindowFits(
 
   return result;
 }
+
+export type DragSnapZone = 'left' | 'right' | 'maximize' | null;
+
+export interface WaylandDragSnapshot {
+  startX: number;
+  startY: number;
+  startLeft: number;
+  startTop: number;
+  elWidth: number;
+  hostWidth: number | null;
+  hostHeight: number | null;
+  viewportWidth: number;
+  minContentTop: number;
+}
+
+export interface WaylandDragFrame {
+  left: number;
+  top: number;
+  translateX: number;
+  translateY: number;
+  snapZone: DragSnapZone;
+}
+
+/**
+ * Compute clamped Wayland window position, GPU drag translation delta, and edge snap zone
+ * from a pointerdown layout snapshot without reading DOM layout properties during pointermove.
+ */
+export function computeWaylandDragFrame(
+  snapshot: WaylandDragSnapshot,
+  clientX: number,
+  clientY: number,
+): WaylandDragFrame {
+  const rawLeft = snapshot.startLeft + (clientX - snapshot.startX);
+  const rawTop = snapshot.startTop + (clientY - snapshot.startY);
+  const maxLeft =
+    snapshot.hostWidth !== null ? Math.max(0, snapshot.hostWidth - 80) : rawLeft;
+  const maxTop =
+    snapshot.hostHeight !== null
+      ? Math.max(snapshot.minContentTop, snapshot.hostHeight - 40)
+      : rawTop;
+  const left = Math.min(Math.max(rawLeft, 80 - snapshot.elWidth), maxLeft);
+  const top = Math.min(Math.max(rawTop, snapshot.minContentTop), maxTop);
+  const snapZone: DragSnapZone =
+    clientX <= 18
+      ? 'left'
+      : clientX >= snapshot.viewportWidth - 18
+        ? 'right'
+        : clientY <= 12
+          ? 'maximize'
+          : null;
+  return {
+    left,
+    top,
+    translateX: left - snapshot.startLeft,
+    translateY: top - snapshot.startTop,
+    snapZone,
+  };
+}
+
+export interface RafScheduler {
+  requestAnimationFrame: (callback: FrameRequestCallback) => number;
+  cancelAnimationFrame: (handle: number) => void;
+}
+
+export interface RafCoalescer<T> {
+  schedule: (value: T) => void;
+  flush: () => boolean;
+  cancel: () => void;
+}
+
+/**
+ * Coalesce high-frequency pointer bursts to at most one callback per animation frame,
+ * with synchronous flush on pointerup and clean cancellation on pointercancel or unmount.
+ */
+export function createRafCoalescer<T>(
+  onFrame: (value: T) => void,
+  scheduler?: RafScheduler,
+): RafCoalescer<T> {
+  const raf = scheduler?.requestAnimationFrame ?? ((cb: FrameRequestCallback) => globalThis.requestAnimationFrame(cb));
+  const caf = scheduler?.cancelAnimationFrame ?? ((id: number) => globalThis.cancelAnimationFrame(id));
+
+  let frameId: number | null = null;
+  let hasPending = false;
+  let pendingValue: T | undefined;
+
+  const schedule = (value: T) => {
+    pendingValue = value;
+    hasPending = true;
+    if (frameId === null) {
+      frameId = raf(() => {
+        frameId = null;
+        if (!hasPending) return;
+        const next = pendingValue as T;
+        hasPending = false;
+        pendingValue = undefined;
+        onFrame(next);
+      });
+    }
+  };
+
+  const flush = (): boolean => {
+    if (frameId !== null) {
+      caf(frameId);
+      frameId = null;
+    }
+    if (!hasPending) return false;
+    const next = pendingValue as T;
+    hasPending = false;
+    pendingValue = undefined;
+    onFrame(next);
+    return true;
+  };
+
+  const cancel = () => {
+    if (frameId !== null) {
+      caf(frameId);
+      frameId = null;
+    }
+    hasPending = false;
+    pendingValue = undefined;
+  };
+
+  return { schedule, flush, cancel };
+}

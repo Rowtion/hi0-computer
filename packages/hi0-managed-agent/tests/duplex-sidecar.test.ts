@@ -17,6 +17,7 @@ import {
   type ManagedLiveToolActivitySnapshot,
   type ManagedPcmAudioFrame,
   type ManagedResolvedProviderConfig,
+  type ManagedDriverEvent,
   type ManagedSessionEvent,
 } from '../src/index.js';
 
@@ -301,7 +302,10 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
       mode: 'prompt',
     });
 
-    const emitToStore = (sessionId: string, payload: Parameters<ManagedSessionStore['appendEvent']>[0] | Record<string, unknown>) => {
+    const emitToStore = (
+      sessionId: string,
+      payload: Parameters<ManagedSessionStore['appendEvent']>[0] | Record<string, unknown>,
+    ): void => {
       const p = payload as Record<string, unknown> & { type: string };
       if (p.type === 'session.updated' && !('session' in p)) {
         const cur = store.getSession(sessionId);
@@ -312,7 +316,7 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
           session: cur,
         });
         events.push(ev);
-        return ev;
+        return;
       }
       if (p.type === 'tool.started' && 'toolName' in p) {
         const ev = store.appendEvent({
@@ -328,7 +332,7 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
           },
         });
         events.push(ev);
-        return ev;
+        return;
       }
       if (p.type === 'tool.completed' && 'toolName' in p) {
         const ev = store.appendEvent({
@@ -345,14 +349,13 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
           },
         });
         events.push(ev);
-        return ev;
+        return;
       }
       const ev = store.appendEvent({
         ...(p as object),
         sessionId,
       } as Parameters<ManagedSessionStore['appendEvent']>[0]);
       events.push(ev);
-      return ev;
     };
 
     const driver = new ManagedFxDriver({
@@ -552,7 +555,7 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
     );
     const port = (mockServer.address() as AddressInfo).port;
 
-    const heartbeats: Array<Extract<ManagedSessionEvent, { type: 'turn.heartbeat' }>> = [];
+    const heartbeats: Array<Extract<ManagedDriverEvent, { type: 'turn.heartbeat' }>> = [];
     const driver = new ManagedFxDriver({
       heartbeatIntervalMs: 65,
       resolveProviderConfig: () => ({
@@ -695,5 +698,54 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
     await sidecar.close();
     assert.equal(detached, true);
     assert.equal(sidecar.getAudioTransport(), null);
+  });
+
+  it('uses the resilient fetch wrapper in ManagedDuplexSidecar to recover from transient HTTP 503', async () => {
+    let attempts = 0;
+    const server = createServer(async (req, res) => {
+      await readJsonBody(req);
+      attempts += 1;
+      if (attempts === 1) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'temporary_unavailable' }));
+        return;
+      }
+      sendOpenAiSse(res, { content: 'Sidecar recovered cleanly after 503.' });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        effortMode: 'low',
+        apiKey: 'sk-sidecar-resilient',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      resilientFetch: {
+        maxRetries: 2,
+        sleep: async () => {},
+      },
+    });
+
+    try {
+      const result = await sidecar.askWhileRunning({
+        sessionId: 'sess_sidecar_resilient',
+        question: 'What is the worker doing?',
+      });
+      assert.equal(result.ok, true);
+      assert.equal(result.answer, 'Sidecar recovered cleanly after 503.');
+      assert.equal(attempts, 2);
+    } finally {
+      await sidecar.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

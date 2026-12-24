@@ -10,7 +10,6 @@ import {
   describeMcpToolCall,
   formatToolInputPreview,
   formatToolResultPreview,
-  summarizeMcpToolCall,
 } from '../src/activity.ts';
 
 test('hub /api/status and /ws/control enforce state transitions and epoch bump', async () => {
@@ -490,7 +489,6 @@ test('describeMcpToolCall emits structured i18n keys and English fallbacks with 
   for (const c of cases) {
     const desc = describeMcpToolCall(c.tool, c.input);
     assert.equal(desc.summary, c.summary);
-    assert.equal(summarizeMcpToolCall(c.tool, c.input), c.summary);
     assert.equal(desc.summaryI18n?.key, c.key);
     assert.doesNotMatch(desc.summary, /[\u4e00-\u9fff]/);
   }

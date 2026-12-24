@@ -23,6 +23,7 @@ import {
   Textarea,
 } from '../ui';
 import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
+import { OutputThumbnail } from '../components/OutputThumbnail';
 import { useI18n } from '../i18n';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { buildOutputThumbUrl, isImageOutputItem, normalizeWorkspaceRel } from '../lib/outputs-model';
@@ -131,11 +132,11 @@ function DeliverablePreviewChip({
     >
       {isImg ? (
         <span className="hi0-msess__out-thumb" aria-hidden="true">
-          <img
+          <OutputThumbnail
             src={buildOutputThumbUrl(item.previewPath || rel, item.mtimeMs, 160)}
-            alt=""
-            loading="lazy"
-            draggable={false}
+            name={item.name}
+            isDirectory={item.isDirectory}
+            iconSize={compact ? 13 : 16}
           />
         </span>
       ) : (
