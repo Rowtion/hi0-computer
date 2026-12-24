@@ -2,7 +2,6 @@ export * from './sqlite-world.js';
 export * from './session-store.js';
 export * from './secret-redaction.js';
 export * from './untrusted.js';
-export * from './approvals.js';
 export * from './sandbox-kernel-tools.js';
 export * from './anthropic-messages-fetch.js';
 export * from './google-interactions-fetch.js';

@@ -101,8 +101,6 @@ export const TRUST_LEVEL_PERMISSIONS: Record<OsUserTrustLevel, Readonly<OsUserPe
   },
 };
 
-export const DEFAULT_AGENT_PERMISSIONS: Readonly<OsUserPermissions> = TRUST_LEVEL_PERMISSIONS.collaborator;
-
 export const ADMIN_PERMISSIONS: Readonly<OsUserPermissions> = {
   desktopControl: true,
   shellExec: true,
