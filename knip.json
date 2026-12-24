@@ -20,7 +20,8 @@
         "src/hi0-cli.ts",
         "src/jpeg-worker.ts",
         "src/png-worker.ts",
-        "mcp-app-ui/*.ts"
+        "mcp-app-ui/*.ts",
+        "tests/*.test.ts"
       ]
     }
   }
