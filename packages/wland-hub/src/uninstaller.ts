@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
   existsSync,
@@ -10,22 +10,21 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { promisify } from 'node:util';
 import { DEFAULT_HI0_HUB_URL } from '@hi0/protocol';
 import { EXPECTED_BUNDLE_IDENTIFIER } from './app-updater.js';
 import { HostMcpRegistry, type HostMcpClientId } from './host-mcp.js';
 import {
   buildHostToolEnv,
   decodeWslOutput,
+  execHostCommand,
   getDefaultBaseDataDir,
   isPathEqualOrInside,
   isWindowsDriveRoot,
   normalizeComparablePath,
+  type HostCommandOptions,
   type VmRuntimeKind,
 } from './platform.js';
 import { resolveVmRuntimeKind } from './vm-driver-factory.js';
-
-const execFileAsync = promisify(execFile);
 
 export interface UninstallExecResult {
   ok: boolean;
@@ -150,7 +149,11 @@ function resolveWslExecutableForWin(env: NodeJS.ProcessEnv): string {
 export function makeDefaultExecFn(
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
-  execFileFn: typeof execFileAsync = execFileAsync,
+  execFileFn: (
+    file: string,
+    args: readonly string[],
+    options?: HostCommandOptions,
+  ) => Promise<{ stdout: string | Buffer; stderr: string | Buffer }> = execHostCommand,
 ): (file: string, args: string[], timeoutMs?: number) => Promise<UninstallExecResult> {
   const toolEnv =
     platform === 'win32' ? { ...buildHostToolEnv(env, platform), WSL_UTF8: '1' } : buildHostToolEnv(env, platform);

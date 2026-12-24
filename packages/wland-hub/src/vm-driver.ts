@@ -1,12 +1,12 @@
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { cpus as osCpus, totalmem as osTotalmem } from 'node:os';
 import { join, posix, resolve } from 'node:path';
-import { promisify } from 'node:util';
 import {
   buildHostToolEnv,
+  execHostCommand,
   getDefaultBaseDataDir,
   getDefaultGuestArch,
   killProcessTree,
@@ -135,84 +135,6 @@ const ENSURE_CLEAN_SHELL_PROMPT_PY = [
 ].join('\n');
 
 const APP_ID_SAFE_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-
-const execFileAsync = promisify(execFile);
-
-/**
- * Spawn a child process and pipe a UTF-8 script/payload via stdin so large
- * scripts (such as `HI0_EGRESS_FIREWALL_APPLY_PY`) never approach Windows
- * `CreateProcessW`'s 32,767-character command-line limit when invoking `wsl.exe`.
- */
-function runProcessWithStdin(
-  command: string,
-  args: readonly string[],
-  options: { env?: NodeJS.ProcessEnv; stdin: string; timeoutMs: number; maxBufferBytes: number },
-): Promise<{ stdout: string; stderr: string }> {
-  return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(command, args, {
-      env: options.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    let settled = false;
-    let timedOut = false;
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-
-    const finish = (err?: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (err) {
-        rejectPromise(err);
-      } else {
-        resolvePromise({
-          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-          stderr: Buffer.concat(stderrChunks).toString('utf8'),
-        });
-      }
-    };
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killProcessTree(child);
-      finish(new Error(`Command timed out after ${options.timeoutMs}ms`));
-    }, options.timeoutMs);
-    timer.unref?.();
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (stdoutBytes < options.maxBufferBytes) {
-        const remaining = options.maxBufferBytes - stdoutBytes;
-        stdoutChunks.push(chunk.length > remaining ? chunk.subarray(0, remaining) : chunk);
-      }
-      stdoutBytes += chunk.length;
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (stderrBytes < options.maxBufferBytes) {
-        const remaining = options.maxBufferBytes - stderrBytes;
-        stderrChunks.push(chunk.length > remaining ? chunk.subarray(0, remaining) : chunk);
-      }
-      stderrBytes += chunk.length;
-    });
-    child.on('error', (err) => finish(err));
-    child.on('close', (code) => {
-      if (timedOut) return;
-      const stderrText = Buffer.concat(stderrChunks).toString('utf8').trim();
-      if (code !== 0) {
-        finish(new Error(stderrText || `Command exited with code ${code ?? 'null'}`));
-        return;
-      }
-      finish();
-    });
-
-    child.stdin?.on('error', () => {
-      // Ignore async EPIPE if the child exits before draining all stdin
-    });
-    child.stdin?.end(options.stdin, 'utf8');
-  });
-}
 
 export interface GuestAppInfo {
   id: string;
@@ -998,21 +920,13 @@ export abstract class BaseHttpGuestVmDriver {
     const hasStdin = opts.stdin !== undefined;
     try {
       if (this.localMode) {
-        if (hasStdin) {
-          const { stdout, stderr } = await runProcessWithStdin(argv[0]!, argv.slice(1), {
-            env: this.env(),
-            stdin: opts.stdin!,
-            timeoutMs,
-            maxBufferBytes,
-          });
-          return { ok: true, exitCode: 0, stdout, stderr };
-        }
-        const { stdout, stderr } = await execFileAsync(argv[0]!, argv.slice(1), {
+        const { stdout, stderr } = await execHostCommand(argv[0]!, argv.slice(1), {
           env: this.env(),
           timeout: timeoutMs,
           maxBuffer: maxBufferBytes,
+          ...(hasStdin ? { stdin: opts.stdin } : {}),
         });
-        return { ok: true, exitCode: 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+        return { ok: true, exitCode: 0, stdout, stderr };
       }
       const pythonArgs =
         argv[0] === 'python3'
@@ -1023,22 +937,14 @@ export abstract class BaseHttpGuestVmDriver {
         user: 'root',
         interactive: hasStdin,
       });
-      if (hasStdin) {
-        const { stdout, stderr } = await runProcessWithStdin(spec.command, spec.args, {
-          env: spec.env ?? this.env(),
-          stdin: opts.stdin!,
-          timeoutMs,
-          maxBufferBytes,
-        });
-        return { ok: true, exitCode: 0, stdout, stderr };
-      }
-      const { stdout, stderr } = await execFileAsync(spec.command, spec.args, {
+      const { stdout, stderr } = await execHostCommand(spec.command, spec.args, {
         env: spec.env ?? this.env(),
         timeout: timeoutMs,
         maxBuffer: maxBufferBytes,
         windowsHide: true,
+        ...(hasStdin ? { stdin: opts.stdin } : {}),
       });
-      return { ok: true, exitCode: 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+      return { ok: true, exitCode: 0, stdout, stderr };
     } catch (err) {
       const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
       return {
@@ -1408,7 +1314,7 @@ export abstract class BaseHttpGuestVmDriver {
         user: 'root',
         interactive: false,
       });
-      await execFileAsync(spec.command, spec.args, { env: spec.env, timeout: 4_000 }).catch(() => undefined);
+      await execHostCommand(spec.command, spec.args, { env: spec.env, timeout: 4_000 }).catch(() => undefined);
     } catch {
       // Non-fatal
     }
@@ -1422,7 +1328,7 @@ export abstract class BaseHttpGuestVmDriver {
         user: 'root',
         interactive: false,
       });
-      await execFileAsync(spec.command, spec.args, { env: spec.env, timeout: 4_000 });
+      await execHostCommand(spec.command, spec.args, { env: spec.env, timeout: 4_000 });
       this.shellPromptApplied = true;
     } catch {
       // Non-fatal; retry on next terminal launch
@@ -1902,14 +1808,14 @@ export abstract class BaseHttpGuestVmDriver {
 
     try {
       const { stdout } = this.localMode
-        ? await execFileAsync('python3', ['-c', APP_ICON_PY_SCRIPT, cleanId], {
+        ? await execHostCommand('python3', ['-c', APP_ICON_PY_SCRIPT, cleanId], {
             env: this.env(),
             timeout: 8_000,
             maxBuffer: 2 * 1024 * 1024,
           })
         : await (async () => {
             const spec = this.buildGuestPythonExecSpec(APP_ICON_PY_SCRIPT, cleanId);
-            return execFileAsync(spec.command, spec.args, {
+            return execHostCommand(spec.command, spec.args, {
               env: spec.env ?? this.env(),
               timeout: 8_000,
               maxBuffer: 2 * 1024 * 1024,
@@ -2430,7 +2336,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     this.execContainerFn =
       options.execContainer ??
       (async (args, timeoutMs = 60_000, signal) => {
-        const { stdout } = await execFileAsync('container', args, {
+        const { stdout } = await execHostCommand('container', args, {
           env: this.env(),
           timeout: timeoutMs,
           maxBuffer: 4 * 1024 * 1024,
