@@ -1,7 +1,7 @@
 "use client";
 
-import { forwardRef, useId } from "react";
-import type { SelectHTMLAttributes } from "react";
+import { useId } from "react";
+import type { Ref, SelectHTMLAttributes } from "react";
 import { ChevronDown } from "lucide-react";
 import styles from "./select.module.css";
 
@@ -21,24 +21,23 @@ export interface SelectProps
   size?: "sm" | "md" | "lg";
   description?: string;
   error?: string;
+  ref?: Ref<HTMLSelectElement>;
 }
 
-export const Select = forwardRef<HTMLSelectElement, SelectProps>(function Select(
-  {
-    label,
-    hideLabel = false,
-    options,
-    value,
-    onValueChange,
-    size = "md",
-    description,
-    error,
-    id,
-    className,
-    ...props
-  },
+export function Select({
+  label,
+  hideLabel = false,
+  options,
+  value,
+  onValueChange,
+  size = "md",
+  description,
+  error,
+  id,
+  className,
   ref,
-) {
+  ...props
+}: SelectProps) {
   const generatedId = useId();
   const controlId = id ?? generatedId;
 
@@ -85,6 +84,4 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(function Select
       ) : null}
     </div>
   );
-});
-
-Select.displayName = "Select";
+}
