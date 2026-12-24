@@ -1183,8 +1183,12 @@ test('Windows Inno Setup script coordinates Restart Manager shutdown, scoped run
   assert.ok(installDeleteMatch, 'expected [InstallDelete] section');
   assert.match(installDeleteMatch[1], /Type:\s*filesandordirs;\s*Name:\s*"\{app\}\\runtime"/);
 
-  // [UninstallRun] must still run hi0-cli.js uninstall --yes before [UninstallDelete]
-  assert.match(iss, /\[UninstallRun\][\s\S]*hi0-cli\.js""\s+uninstall\s+--yes[\s\S]*\[UninstallDelete\]/);
+  // [UninstallRun] is replaced by RunUnifiedUninstallCleanup delegating hi0-cli.js uninstall --yes --external-uninstall
+  assert.doesNotMatch(iss, /^\[UninstallRun\]/m);
+  assert.match(
+    iss,
+    /procedure\s+RunUnifiedUninstallCleanup[\s\S]*hi0-cli\.js[\s\S]*uninstall\s+--yes\s+--external-uninstall/,
+  );
 
   // Bilingual wizard messages and silent /RELAUNCH de-elevated launch remain intact
   assert.match(iss, /english\.LaunchHi0=/);
@@ -1201,7 +1205,10 @@ test('Windows Inno Setup script coordinates Restart Manager shutdown, scoped run
   assert.match(iss, /if\s+WizardSilent\s+then[\s\S]*StopRunningHi0Processes/);
   assert.match(iss, /if\s+UninstallSilent\s+then[\s\S]*StopRunningHi0Processes/);
   assert.match(iss, /procedure\s+CurStepChanged\(CurStep:\s*TSetupStep\)[\s\S]*WaitForHi0MutexRelease[\s\S]*StopBundledRuntimeNodeProcesses/);
-  assert.match(iss, /procedure\s+CurUninstallStepChanged\(CurUninstallStep:\s*TUninstallStep\)[\s\S]*WaitForHi0MutexRelease[\s\S]*StopBundledRuntimeNodeProcesses/);
+  assert.match(
+    iss,
+    /procedure\s+CurUninstallStepChanged\(CurUninstallStep:\s*TUninstallStep\)[\s\S]*WaitForHi0MutexRelease[\s\S]*StopBundledRuntimeNodeProcesses[\s\S]*RunUnifiedUninstallCleanup/,
+  );
 
   // README documents Restart Manager shutdown, scoped runtime\node.exe teardown, and {app}\runtime cleanup
   assert.match(readme, /Restart Manager/i);
