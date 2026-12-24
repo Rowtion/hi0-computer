@@ -4,6 +4,7 @@ import {
   Activity,
   ArrowUpRight,
   ChevronRight,
+  FolderOutput,
   PlugZap,
   Plus,
   Search,
@@ -14,6 +15,7 @@ import { Tooltip } from '../ui';
 import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
 import { ManagedSessionDetailView } from '../managed-agent/ManagedSessionDetailView';
 import { useManagedAgent } from '../managed-agent/useManagedAgent';
+import { OutputsGalleryView } from './OutputsGalleryView';
 import type {
   LiveActivityEntry,
   LiveActivityHierarchy,
@@ -204,6 +206,7 @@ export function Hi0ActivityApp({
 
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
   const [managedViewId, setManagedViewId] = useState<string | null>(() => initialManagedSessionId);
+  const [galleryViewActive, setGalleryViewActive] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [taskFilter, setTaskFilter] = useState<'tasks' | 'all'>('tasks');
   const [manualCollapsed, setManualCollapsed] = useState<boolean | null>(null);
@@ -218,6 +221,7 @@ export function Hi0ActivityApp({
   useEffect(() => {
     if (!initialManagedSessionId) return;
     autoSelectedOnceRef.current = true;
+    setGalleryViewActive(false);
     setManagedViewId(initialManagedSessionId);
     if (initialManagedSessionId !== '__empty__') {
       void managed.selectSession(initialManagedSessionId);
@@ -958,6 +962,18 @@ export function Hi0ActivityApp({
 
         <LayoutGroup id="hi0-act-rail-nav">
           <nav className="hi0-act-rail__group">
+            {renderRailButton({
+              key: 'outputs-gallery',
+              active: galleryViewActive,
+              icon: <FolderOutput size={15} strokeWidth={1.9} aria-hidden="true" />,
+              label: `${t('apps.files')}${outputByRel.size > 0 ? ` (${outputByRel.size})` : ''}`,
+              onClick: () => {
+                setGalleryViewActive(true);
+              },
+            })}
+
+            <div className="hi0-act-rail__divider" aria-hidden="true" />
+
             {/* Grouped Historical Tasks (Built-in Agent Sessions) */}
             {groupedSessions.length > 0 ? (
               groupedSessions.map((group) => (
@@ -970,7 +986,7 @@ export function Hi0ActivityApp({
                       sess.status === 'running' ||
                       sess.status === 'waiting_question' ||
                       sess.status === 'waiting_human';
-                    const isActive = managedViewId === sess.id;
+                    const isActive = !galleryViewActive && managedViewId === sess.id;
                     const clock = formatClockTime(sess.updatedAt || sess.createdAt, false);
                     const statusKey = isLive
                       ? 'running'
@@ -989,6 +1005,7 @@ export function Hi0ActivityApp({
                         title={railCollapsed ? displayTitle : undefined}
                         aria-current={isActive ? 'page' : undefined}
                         onClick={() => {
+                          setGalleryViewActive(false);
                           setManagedViewId(sess.id);
                           void managed.selectSession(sess.id);
                         }}
@@ -1044,11 +1061,12 @@ export function Hi0ActivityApp({
 
                 {renderRailButton({
                   key: 'all-activity',
-                  active: managedViewId === null && selectedUserId === null,
+                  active: !galleryViewActive && managedViewId === null && selectedUserId === null,
                   icon: <Activity size={15} strokeWidth={1.9} aria-hidden="true" />,
                   label: t('activity.stream.allActivity'),
-                  live: anyRunning && (managedViewId !== null || selectedUserId !== null),
+                  live: anyRunning && (galleryViewActive || managedViewId !== null || selectedUserId !== null),
                   onClick: () => {
+                    setGalleryViewActive(false);
                     setManagedViewId(null);
                     setSelectedUserId(null);
                   },
@@ -1057,11 +1075,12 @@ export function Hi0ActivityApp({
                 {agents.map((agent) =>
                   renderRailButton({
                     key: `agent-${agent.id}`,
-                    active: managedViewId === null && selectedUserId === agent.id,
+                    active: !galleryViewActive && managedViewId === null && selectedUserId === agent.id,
                     icon: <AgentBrandMark id={agent.id} color={agent.color} size={15} colored />,
                     label: agent.name,
                     live: agent.working,
                     onClick: () => {
+                      setGalleryViewActive(false);
                       setManagedViewId(null);
                       setSelectedUserId((cur) =>
                         managedViewId === null && cur === agent.id ? null : agent.id,
@@ -1079,6 +1098,13 @@ export function Hi0ActivityApp({
         className="hi0-act-sheet"
         style={{ '--hi0-sheet-pad': railCollapsed ? '28px' : '34px' } as CSSProperties}
       >
+        {galleryViewActive ? (
+          <OutputsGalleryView
+            outputs={recentOutputs}
+            searchFocusSignal={searchFocusSignal}
+            onOpenOutput={onOpenOutput}
+          />
+        ) : (
         <div className="hi0-act-sheet__scroll">
           <AnimatePresence mode="wait" initial={false}>
             <motion.div
@@ -1170,6 +1196,7 @@ export function Hi0ActivityApp({
             </motion.div>
           </AnimatePresence>
         </div>
+        )}
       </main>
     </div>
   );
