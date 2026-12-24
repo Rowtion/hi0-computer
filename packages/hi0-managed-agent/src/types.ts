@@ -232,7 +232,6 @@ export type ManagedSessionEventPayload =
     };
 
 export type ManagedDriverEvent = ManagedEventEnvelope & ManagedSessionEventPayload;
-export type ManagedSessionEvent = ManagedDriverEvent;
 
 export interface ManagedInputImage {
   mimeType: string;

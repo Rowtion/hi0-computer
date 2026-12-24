@@ -13,7 +13,7 @@
  *   7. Dark-capable CSS foreground declarations (`color`, `--badge-foreground`, `--badge-color`) use `--hi0-accent-text` (or `--hi0-accent-on`), never fill-only `--hi0-accent`.
  */
 
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileTokensTargets } from './build-tokens.mjs';
@@ -119,6 +119,73 @@ function walkFiles(dir, exts, out = []) {
 
 const PLURAL_SUFFIX_RE = /_(zero|one|two|few|many|other)$/;
 const LOCALE_NAMESPACES = ['core', 'desktop', 'settings', 'apps'];
+const RATCHET_BASELINE_REL = 'packages/design-system/ratchet-baseline.json';
+const RATCHET_METRICS = ['rawButtons', 'rawInputs', 'rawDialogs', 'hardcodedColors', 'pixelRadii'];
+
+const RAW_BUTTON_RE = /<button\b/g;
+const RAW_INPUT_RE = /<input\b/g;
+const RAW_DIALOG_RE = /(?<!\[)\brole\s*=\s*(?:["']dialog["']|\{\s*["']dialog["']\s*\})/g;
+const CSS_COMMENT_RE = /\/\*[\s\S]*?\*\//g;
+const CSS_HEX_COLOR_RE = /#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b/g;
+const CSS_FUNC_COLOR_RE = /\b(?:rgba?|hsla?)\s*\(/gi;
+const CSS_PIXEL_RADIUS_RE =
+  /\bborder-(?:(?:top|bottom)-(?:left|right)-)?radius\s*:[^;{}]*\b[1-9]\d*(?:\.\d+)?px\b/gi;
+
+function isRatchetExemptPath(relPath) {
+  return (
+    relPath === 'apps/space-console/src/styles/generated-tokens.css' ||
+    relPath.startsWith('apps/space-console/src/ui/') ||
+    relPath.startsWith('apps/space-console/src/components/arc/') ||
+    relPath.startsWith('apps/space-console/src/vendor/arc/') ||
+    relPath.startsWith('apps/space-console/src/components/liquid-glass/')
+  );
+}
+
+export function auditConsoleRatchet(repoRoot = defaultRepoRoot) {
+  const consoleSrcRoot = resolve(repoRoot, 'apps/space-console/src');
+  const files = {};
+  if (!existsSync(consoleSrcRoot)) return files;
+
+  const tsxFiles = walkFiles(consoleSrcRoot, ['.tsx']).sort();
+  for (const full of tsxFiles) {
+    const relPath = relative(repoRoot, full).replace(/\\/g, '/');
+    if (isRatchetExemptPath(relPath)) continue;
+    const src = readFileSync(full, 'utf8');
+    const rawButtons = (src.match(RAW_BUTTON_RE) || []).length;
+    const rawInputs = (src.match(RAW_INPUT_RE) || []).length;
+    const rawDialogs = (src.match(RAW_DIALOG_RE) || []).length;
+    const entry = {};
+    if (rawButtons > 0) entry.rawButtons = rawButtons;
+    if (rawInputs > 0) entry.rawInputs = rawInputs;
+    if (rawDialogs > 0) entry.rawDialogs = rawDialogs;
+    if (Object.keys(entry).length > 0) {
+      files[relPath] = entry;
+    }
+  }
+
+  const cssFiles = walkFiles(consoleSrcRoot, ['.css']).sort();
+  for (const full of cssFiles) {
+    const relPath = relative(repoRoot, full).replace(/\\/g, '/');
+    if (isRatchetExemptPath(relPath)) continue;
+    const stripped = readFileSync(full, 'utf8').replace(CSS_COMMENT_RE, '');
+    const hexCount = (stripped.match(CSS_HEX_COLOR_RE) || []).length;
+    const funcCount = (stripped.match(CSS_FUNC_COLOR_RE) || []).length;
+    const hardcodedColors = hexCount + funcCount;
+    const pixelRadii = (stripped.match(CSS_PIXEL_RADIUS_RE) || []).length;
+    const entry = {};
+    if (hardcodedColors > 0) entry.hardcodedColors = hardcodedColors;
+    if (pixelRadii > 0) entry.pixelRadii = pixelRadii;
+    if (Object.keys(entry).length > 0) {
+      files[relPath] = entry;
+    }
+  }
+
+  const sorted = {};
+  for (const key of Object.keys(files).sort()) {
+    sorted[key] = files[key];
+  }
+  return sorted;
+}
 
 const FOREGROUND_ACCENT_PROPS = new Set(['color', '--badge-foreground', '--badge-color']);
 const PRIMARY_ALLOWED_ACCENT_RE = /^var\(\s*--hi0-accent-(?:text|on)(?![-a-zA-Z0-9_])/;
@@ -302,6 +369,13 @@ export function runDesignSystemChecks(opts = {}) {
       ['signal.success on signal.successSoft over surface.canvas', t.signal.success, t.signal.successSoft, 4.5, t.surface.canvas],
       ['terminal.foreground on terminal.background', t.terminal.foreground, t.terminal.background, 7.0],
       // WCAG 2.2 SC 1.4.11 (Level AA >= 3.0:1) — Non-text UI contrast (Techniques G195, G207, G209)
+      ['focus.ring on surface.canvas', t.focus.ring, t.surface.canvas, 3.0],
+      ['focus.ring on surface.chrome', t.focus.ring, t.surface.chrome, 3.0],
+      ['focus.ring on surface.sidebar', t.focus.ring, t.surface.sidebar, 3.0],
+      ['focus.ring on surface.sunken', t.focus.ring, t.surface.sunken, 3.0],
+      ['focus.ring on surface.card', t.focus.ring, t.surface.card, 3.0],
+      ['focus.ring on surface.control', t.focus.ring, t.surface.control, 3.0],
+      ['focus.ring on surface.overlay', t.focus.ring, t.surface.overlay, 3.0],
       ['border.default on surface.card', t.border.default, t.surface.card, 3.0],
       ['border.default on surface.canvas', t.border.default, t.surface.canvas, 3.0],
       ['border.strong on surface.card', t.border.strong, t.surface.card, 3.0],
@@ -316,6 +390,15 @@ export function runDesignSystemChecks(opts = {}) {
       ['control.thumb on accent.hover', t.control.thumb, t.accent.hover, 3.0],
       ['signal.calm on surface.card', t.signal.calm, t.surface.card, 3.0],
       ['signal.calm on surface.canvas', t.signal.calm, t.surface.canvas, 3.0],
+      ...(t.handoff
+        ? [
+            ['handoff.barInk on handoff.barSurface', t.handoff.barInk, t.handoff.barSurface, 4.5],
+            ['handoff.icon on handoff.barSurface', t.handoff.icon, t.handoff.barSurface, 4.5],
+            ['handoff.targetInk on handoff.barSurface', t.handoff.targetInk, t.handoff.barSurface, 4.5],
+            ['handoff.orbInk on handoff.barSurface', t.handoff.orbInk, t.handoff.barSurface, 4.5],
+            ['handoff.secondaryInk on surface.card', t.handoff.secondaryInk, t.surface.card, 4.5],
+          ]
+        : []),
     ];
 
     for (const [label, fg, bg, min, backdrop] of checks) {
@@ -323,6 +406,23 @@ export function runDesignSystemChecks(opts = {}) {
       if (ratio < min) {
         const pairDesc = backdrop ? `${fg} on ${bg} over ${backdrop}` : `${fg} on ${bg}`;
         failures.push(`[WCAG ${mode}] ${label} (${pairDesc}) = ${ratio.toFixed(2)}:1 < ${min}:1`);
+      }
+    }
+  }
+
+  if (tokens.scopes?.darkObsidian) {
+    const ob = tokens.scopes.darkObsidian;
+    const dark = tokens.themes.dark;
+    const obChecks = [
+      ['scopes.darkObsidian.shellInk on shellSurface', ob.shellInk, ob.shellSurface, 4.5],
+      ['dark.ink.primary on darkObsidian.overlay', dark.ink.primary, ob.overlay, 4.5],
+      ['dark.ink.secondary on darkObsidian.overlay', dark.ink.secondary, ob.overlay, 4.5],
+      ['dark.ink.tertiary on darkObsidian.overlay', dark.ink.tertiary, ob.overlay, 4.5],
+    ];
+    for (const [label, fg, bg, min] of obChecks) {
+      const ratio = contrastRatio(fg, bg);
+      if (ratio < min) {
+        failures.push(`[WCAG dark-obsidian] ${label} (${fg} on ${bg}) = ${ratio.toFixed(2)}:1 < ${min}:1`);
       }
     }
   }
@@ -356,8 +456,29 @@ export function runDesignSystemChecks(opts = {}) {
   const consoleTokensPath = resolve(repoRoot, 'apps/space-console/src/styles/generated-tokens.css');
   if (existsSync(consoleTokensPath)) {
     const consoleCss = readFileSync(consoleTokensPath, 'utf8');
+    if (tokens.control?.targetMin) {
+      const targetDecl = `--hi0-target-min: ${tokens.control.targetMin};`;
+      if (!consoleCss.includes(targetDecl)) {
+        failures.push(
+          `[TOKENS DRIFT] apps/space-console/src/styles/generated-tokens.css missing "${targetDecl}" (run pnpm design:build)`,
+        );
+      }
+    }
     for (const [k, v] of Object.entries(tokens.control?.height || {})) {
       const decl = `--control-height-${k}: ${v};`;
+      if (!consoleCss.includes(decl)) {
+        failures.push(
+          `[TOKENS DRIFT] apps/space-console/src/styles/generated-tokens.css missing "${decl}" (run pnpm design:build)`,
+        );
+      }
+    }
+    const focusDecls = [
+      `--hi0-focus-ring-width: ${tokens.focus.ringWidth};`,
+      `--hi0-focus-ring-offset: ${tokens.focus.ringOffset};`,
+      `--hi0-focus-ring: ${tokens.themes.light.focus.ring};`,
+      `--hi0-focus-ring: ${tokens.themes.dark.focus.ring};`,
+    ];
+    for (const decl of focusDecls) {
       if (!consoleCss.includes(decl)) {
         failures.push(
           `[TOKENS DRIFT] apps/space-console/src/styles/generated-tokens.css missing "${decl}" (run pnpm design:build)`,
@@ -391,6 +512,7 @@ export function runDesignSystemChecks(opts = {}) {
     'Alert',
     'Input',
     'Switch',
+    'Checkbox',
     'SegmentedControl',
     'Tooltip',
     'Dialog',
@@ -546,6 +668,42 @@ export function runDesignSystemChecks(opts = {}) {
     }
   }
 
+  // 9. Per-file baseline-ratchet audit for raw HTML controls and hardcoded CSS colors / pixel radii
+  const baselinePath = resolve(repoRoot, RATCHET_BASELINE_REL);
+  let baselineFiles = opts.ratchetBaseline ?? null;
+  if (baselineFiles === null) {
+    if (existsSync(baselinePath)) {
+      const parsed = JSON.parse(readFileSync(baselinePath, 'utf8'));
+      baselineFiles = parsed.files ?? {};
+    } else if (repoRoot === defaultRepoRoot) {
+      failures.push(
+        `[RATCHET MISSING] ${RATCHET_BASELINE_REL} is missing (run \`node packages/design-system/scripts/check-design-system.mjs --update-baseline\`)`,
+      );
+    }
+  }
+
+  if (baselineFiles !== null) {
+    const actualFiles = auditConsoleRatchet(repoRoot);
+    const allFiles = new Set([...Object.keys(baselineFiles), ...Object.keys(actualFiles)]);
+    for (const file of [...allFiles].sort()) {
+      const actual = actualFiles[file] ?? {};
+      const allowed = baselineFiles[file] ?? {};
+      for (const metric of RATCHET_METRICS) {
+        const a = actual[metric] ?? 0;
+        const b = allowed[metric] ?? 0;
+        if (a > b) {
+          failures.push(
+            `[RATCHET EXCEEDED] ${file} (${metric}): found ${a}, baseline allows <= ${b}. Use official src/ui primitives and generated tokens.`,
+          );
+        } else if (a < b) {
+          failures.push(
+            `[RATCHET STALE] ${file} (${metric}): improved from ${b} to ${a}. Burn down ${RATCHET_BASELINE_REL} via \`node packages/design-system/scripts/check-design-system.mjs --update-baseline\`.`,
+          );
+        }
+      }
+    }
+  }
+
   return { failures, warnings, expectedOutputsCount: expectedOutputs.length, version: tokens.meta.version };
 }
 
@@ -553,6 +711,22 @@ const isCliEntry =
   Boolean(process.argv[1]) && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
 
 if (isCliEntry) {
+  if (process.argv.includes('--update-baseline')) {
+    const files = auditConsoleRatchet(defaultRepoRoot);
+    const outPath = resolve(defaultRepoRoot, RATCHET_BASELINE_REL);
+    const payload = {
+      version: 1,
+      description:
+        'Per-file design-system bypass ratchet baseline for apps/space-console/src. Never increase counts; burn down as legacy files adopt src/ui primitives and generated tokens.',
+      files,
+    };
+    writeFileSync(outPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    console.log(
+      `✓ Updated ${RATCHET_BASELINE_REL} (${Object.keys(files).length} files with recorded legacy bypass counts).`,
+    );
+    process.exit(0);
+  }
+
   const { failures, warnings, expectedOutputsCount, version } = runDesignSystemChecks();
   if (warnings.length > 0) {
     for (const w of warnings) console.warn(`  ! ${w}`);
@@ -563,6 +737,6 @@ if (isCliEntry) {
     process.exit(1);
   }
   console.log(
-    `✓ Hi0 Design System v${version}: WCAG AA contrast + ${expectedOutputsCount} zero-drift targets + matte glassBlur:0px + zh-Hans/en parity + UI boundary verified.`,
+    `✓ Hi0 Design System v${version}: WCAG AA contrast + ${expectedOutputsCount} zero-drift targets + matte glassBlur:0px + zh-Hans/en parity + UI boundary + ratchet baseline verified.`,
   );
 }

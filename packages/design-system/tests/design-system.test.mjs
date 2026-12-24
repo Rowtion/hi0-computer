@@ -46,6 +46,13 @@ test('tokens.json strictly converges typography locales to zh-Hans/en and meets 
       ['signal.warning on surface.card', t.signal.warning, t.surface.card, 4.5],
       ['signal.danger on surface.card', t.signal.danger, t.surface.card, 4.5],
       ['signal.success on surface.card', t.signal.success, t.surface.card, 4.5],
+      ['focus.ring on surface.canvas', t.focus.ring, t.surface.canvas, 3.0],
+      ['focus.ring on surface.chrome', t.focus.ring, t.surface.chrome, 3.0],
+      ['focus.ring on surface.sidebar', t.focus.ring, t.surface.sidebar, 3.0],
+      ['focus.ring on surface.sunken', t.focus.ring, t.surface.sunken, 3.0],
+      ['focus.ring on surface.card', t.focus.ring, t.surface.card, 3.0],
+      ['focus.ring on surface.control', t.focus.ring, t.surface.control, 3.0],
+      ['focus.ring on surface.overlay', t.focus.ring, t.surface.overlay, 3.0],
     ];
     for (const [label, fg, bg, min] of pairs) {
       const ratio = contrastRatio(fg, bg);
@@ -94,6 +101,12 @@ test('check-design-system.mjs enforces byte-drift, backdrop-filter ban, literal 
     'container/configs/foot-dark.ini',
     'container/configs/foot-light.ini',
   ]);
+  const tokens = JSON.parse(readFileSync(resolve(pkgRoot, 'tokens.json'), 'utf8'));
+  assert.equal(tokens.control?.targetMin, '24px');
+  assert.match(
+    compiled['apps/space-console/src/styles/generated-tokens.css'],
+    /--hi0-target-min:\s*24px;/,
+  );
 
   const tmpRepo = mkdtempSync(join(tmpdir(), 'hi0-design-gate-'));
   try {
@@ -107,7 +120,7 @@ test('check-design-system.mjs enforces byte-drift, backdrop-filter ban, literal 
     mkdirSync(join(cssDir, 'vendor/arc'), { recursive: true });
     writeFileSync(
       join(cssDir, 'ui/index.tsx'),
-      'export { Button, Badge, Alert, Input, Switch, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
+      'export { Button, Badge, Alert, Input, Switch, Checkbox, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
       'utf8',
     );
     writeFileSync(join(cssDir, 'vendor/arc/LICENSE'), 'MIT', 'utf8');
@@ -222,7 +235,7 @@ test('check-design-system.mjs flags dark-capable foreground --hi0-accent misuse 
     mkdirSync(join(srcDir, 'vendor/arc'), { recursive: true });
     writeFileSync(
       join(srcDir, 'ui/index.tsx'),
-      'export { Button, Badge, Alert, Input, Switch, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
+      'export { Button, Badge, Alert, Input, Switch, Checkbox, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
       'utf8',
     );
     writeFileSync(join(srcDir, 'vendor/arc/LICENSE'), 'MIT', 'utf8');
@@ -275,6 +288,82 @@ test('check-design-system.mjs flags dark-capable foreground --hi0-accent misuse 
     assert.ok(accentFailures.some((f) => f.includes('invalid.css:3') && f.includes('--badge-color')));
     assert.ok(accentFailures.some((f) => f.includes('invalid.css:3') && f.includes('--badge-foreground')));
     assert.ok(accentFailures.some((f) => f.includes('invalid.css:4') && f.includes('.also-dark')));
+  } finally {
+    rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('check-design-system.mjs enforces Checkbox export, handoff/darkObsidian contrast, and per-file ratchet baseline', async () => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { compileTokensTargets } = await import('../scripts/build-tokens.mjs');
+  const { auditConsoleRatchet, runDesignSystemChecks } = await import(
+    '../scripts/check-design-system.mjs'
+  );
+
+  const compiled = compileTokensTargets();
+  const tmpRepo = mkdtempSync(join(tmpdir(), 'hi0-design-ratchet-'));
+  try {
+    for (const [rel, content] of Object.entries(compiled)) {
+      const full = join(tmpRepo, rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, content, 'utf8');
+    }
+    const cssDir = join(tmpRepo, 'apps/space-console/src');
+    mkdirSync(join(cssDir, 'ui'), { recursive: true });
+    mkdirSync(join(cssDir, 'vendor/arc'), { recursive: true });
+    mkdirSync(join(cssDir, 'feature'), { recursive: true });
+    writeFileSync(
+      join(cssDir, 'ui/index.tsx'),
+      'export { Button, Badge, Alert, Input, Switch, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
+      'utf8',
+    );
+    writeFileSync(join(cssDir, 'vendor/arc/LICENSE'), 'MIT', 'utf8');
+    for (const ns of ['core', 'desktop', 'settings', 'apps']) {
+      mkdirSync(join(cssDir, 'i18n/locales/zh-Hans'), { recursive: true });
+      mkdirSync(join(cssDir, 'i18n/locales/en'), { recursive: true });
+      writeFileSync(join(cssDir, `i18n/locales/zh-Hans/${ns}.json`), JSON.stringify({ a: '一' }), 'utf8');
+      writeFileSync(join(cssDir, `i18n/locales/en/${ns}.json`), JSON.stringify({ a: 'One' }), 'utf8');
+    }
+
+    writeFileSync(
+      join(cssDir, 'feature/Widget.tsx'),
+      'export function Widget() { return <div role="dialog"><button>Ok</button><input type="text" /></div>; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(cssDir, 'feature/widget.css'),
+      '.widget { color: #ff0000; background: rgba(1, 2, 3, 0.5); border-radius: 12px; }\n',
+      'utf8',
+    );
+
+    const audited = auditConsoleRatchet(tmpRepo);
+    assert.deepEqual(audited['apps/space-console/src/feature/Widget.tsx'], {
+      rawButtons: 1,
+      rawInputs: 1,
+      rawDialogs: 1,
+    });
+    assert.deepEqual(audited['apps/space-console/src/feature/widget.css'], {
+      hardcodedColors: 2,
+      pixelRadii: 1,
+    });
+
+    // Missing Checkbox + exceedances on all 5 ratchet metrics + stale baseline entry
+    const { failures } = runDesignSystemChecks({
+      repoRoot: tmpRepo,
+      pkgRoot,
+      ratchetBaseline: {
+        'apps/space-console/src/feature/Legacy.tsx': { rawButtons: 2 },
+      },
+    });
+    assert.ok(failures.some((f) => f.includes('[UI ENTRY]') && f.includes('Checkbox')));
+    assert.ok(failures.some((f) => f.includes('[RATCHET EXCEEDED]') && f.includes('(rawButtons)')));
+    assert.ok(failures.some((f) => f.includes('[RATCHET EXCEEDED]') && f.includes('(rawInputs)')));
+    assert.ok(failures.some((f) => f.includes('[RATCHET EXCEEDED]') && f.includes('(rawDialogs)')));
+    assert.ok(failures.some((f) => f.includes('[RATCHET EXCEEDED]') && f.includes('(hardcodedColors)')));
+    assert.ok(failures.some((f) => f.includes('[RATCHET EXCEEDED]') && f.includes('(pixelRadii)')));
+    assert.ok(failures.some((f) => f.includes('[RATCHET STALE]') && f.includes('Legacy.tsx')));
   } finally {
     rmSync(tmpRepo, { recursive: true, force: true });
   }

@@ -30,6 +30,13 @@
   transition: --hi0-wallpaper-accent 280ms ease;
 }
 
+.hi0-desktop-main {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  outline: none;
+}
+
 .hi0-hub-offline {
   position: fixed;
   inset: 0;
@@ -40,6 +47,7 @@
   background: var(--hi0-canvas);
   color: var(--hi0-ink);
   user-select: none;
+  outline: none;
 }
 
 .hi0-hub-offline__card {
@@ -57,6 +65,7 @@
 }
 
 .hi0-hub-offline__label {
+  margin: 0;
   font-size: 15px;
   font-weight: 580;
   color: var(--hi0-ink-strong);
@@ -567,7 +576,7 @@
 }
 
 .hi0-win-ghost:focus-visible {
-  outline: 1.5px solid var(--focus-accent, var(--hi0-accent));
+  outline: 1.5px solid var(--hi0-accent);
   outline-offset: 1px;
 }
 
@@ -721,7 +730,7 @@
   transform: translateX(-50%);
   width: min(460px, 80vw);
   height: 12px;
-  z-index: 4650;
+  z-index: var(--z-fullscreen-exit, 4270);
   display: flex;
   justify-content: center;
   align-items: flex-start;
@@ -732,7 +741,8 @@
   top: var(--hi0-win-caption-height);
 }
 
-.hi0-fs-exit-zone[data-visible='true'] {
+.hi0-fs-exit-zone[data-visible='true'],
+.hi0-fs-exit-zone:focus-within {
   height: 54px;
 }
 
@@ -762,7 +772,8 @@
   transition: transform 180ms cubic-bezier(0.2, 0.9, 0.25, 1), opacity 160ms ease;
 }
 
-.hi0-fs-exit-zone[data-visible='true'] .hi0-fs-exit-pill {
+.hi0-fs-exit-zone[data-visible='true'] .hi0-fs-exit-pill,
+.hi0-fs-exit-zone:focus-within .hi0-fs-exit-pill {
   transform: translateY(0);
   opacity: 1;
   pointer-events: auto;
@@ -825,6 +836,80 @@
   color: #fff;
 }
 
+.hi0-fs-exit-pill__btn:focus-visible,
+.hi0-fs-exit-pill__close:focus-visible {
+  outline: var(--hi0-focus-ring-width) solid var(--hi0-focus-ring);
+  outline-offset: var(--hi0-focus-ring-offset);
+}
+
+.hi0-desktop-menu-btn {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 4210;
+  width: 32px;
+  min-width: 32px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hi0-border);
+  background: var(--hi0-card);
+  color: var(--hi0-ink);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0.72;
+  transition: opacity 140ms ease, background-color 140ms ease, border-color 140ms ease;
+}
+
+.hi0-desktop-menu-btn:hover,
+.hi0-desktop-menu-btn:focus-visible {
+  opacity: 1;
+  background: var(--hi0-control-hover);
+}
+
+.hi0-desktop-menu-btn:focus-visible {
+  outline: var(--hi0-focus-ring-width) solid var(--hi0-focus-ring);
+  outline-offset: var(--hi0-focus-ring-offset);
+}
+
+.hi0-dock__item-menu {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  z-index: 2;
+  width: 18px;
+  min-width: 18px;
+  height: 18px;
+  min-height: 18px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hi0-border);
+  background: var(--hi0-card);
+  color: var(--hi0-ink);
+  box-shadow: var(--hi0-shadow-resting);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+.hi0-dock__slot:hover .hi0-dock__item-menu,
+.hi0-dock__slot:focus-within .hi0-dock__item-menu {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.hi0-dock__item-menu:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+  outline: var(--hi0-focus-ring-width) solid var(--hi0-focus-ring);
+  outline-offset: 1px;
+}
+
 .hi0-dock-reveal-zone {
   position: fixed;
   left: 0;
@@ -840,7 +925,7 @@
   left: 50%;
   bottom: 12px;
   transform: translateX(-50%);
-  z-index: 4000;
+  z-index: var(--hi0-z-dock, 4000);
   display: flex;
   align-items: center;
   gap: 5px;
@@ -1199,13 +1284,22 @@
   min-width: 0;
   height: 32px;
   border: 0;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: inherit;
   font-size: 20px;
   font-weight: 500;
   line-height: 1.35;
   letter-spacing: -0.01em;
+}
+
+.hi0-launcher__spotlight-input:focus:not(:focus-visible) {
   outline: none;
+}
+
+.hi0-launcher__spotlight-input:focus-visible {
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring);
+  outline-offset: var(--hi0-focus-ring-offset, 2px);
 }
 
 .hi0-launcher__spotlight-input::placeholder {
@@ -1215,14 +1309,23 @@
 
 .hi0-launcher__spotlight-clear {
   flex: none;
-  width: 22px;
-  height: 22px;
+  min-width: var(--hi0-target-min, 24px);
+  min-height: var(--hi0-target-min, 24px);
+  width: var(--hi0-target-min, 24px);
+  height: var(--hi0-target-min, 24px);
+  padding: 0;
+  border: 0;
   border-radius: 50%;
   display: grid;
   place-items: center;
   background: rgb(255 255 255 / 0.14);
   color: inherit;
   cursor: pointer;
+}
+
+.hi0-launcher__spotlight-clear:focus-visible {
+  outline: 2px solid var(--hi0-accent);
+  outline-offset: 2px;
 }
 
 :root[data-theme='light'] .hi0-launcher__spotlight-clear {
@@ -1235,8 +1338,10 @@
   top: 4px;
   right: 6px;
   z-index: 3;
-  width: 22px;
-  height: 22px;
+  min-width: var(--hi0-target-min, 24px);
+  min-height: var(--hi0-target-min, 24px);
+  width: var(--hi0-target-min, 24px);
+  height: var(--hi0-target-min, 24px);
   padding: 0;
   border: 0;
   border-radius: 50%;
@@ -1403,7 +1508,7 @@
 
 /* System OS Right-Click Context Menu (Solid Matte Abyss / Cloud) */
 .hi0-ctx-menu {
-  position: fixed;
+  position: relative;
   z-index: 5400;
   min-width: 204px;
   padding: 5px;
@@ -1463,13 +1568,19 @@
   transition: background-color 110ms var(--ease-standard), color 110ms var(--ease-standard);
 }
 
-.hi0-ctx-menu__item:hover:not(:disabled),
-.hi0-ctx-menu__item:focus-visible:not(:disabled) {
+.hi0-ctx-menu__item:hover:not(:disabled):not([data-disabled]),
+.hi0-ctx-menu__item:focus-visible:not(:disabled):not([data-disabled]),
+.hi0-ctx-menu__item[data-highlighted]:not([data-disabled]) {
   background: var(--hi0-control-hover);
   color: var(--hi0-ink-strong);
+  outline: none;
 }
 
-.hi0-ctx-menu__item:active:not(:disabled) {
+.hi0-ctx-menu__item:focus-visible:not(:disabled):not([data-disabled]) {
+  box-shadow: inset 0 0 0 1.5px var(--hi0-focus-ring);
+}
+
+.hi0-ctx-menu__item:active:not(:disabled):not([data-disabled]) {
   background: var(--hi0-control-active);
 }
 
@@ -1477,13 +1588,15 @@
   color: var(--hi0-danger);
 }
 
-.hi0-ctx-menu__item[data-tone='danger']:hover:not(:disabled),
-.hi0-ctx-menu__item[data-tone='danger']:focus-visible:not(:disabled) {
+.hi0-ctx-menu__item[data-tone='danger']:hover:not(:disabled):not([data-disabled]),
+.hi0-ctx-menu__item[data-tone='danger']:focus-visible:not(:disabled):not([data-disabled]),
+.hi0-ctx-menu__item[data-tone='danger'][data-highlighted]:not([data-disabled]) {
   background: var(--hi0-danger-soft);
   color: var(--hi0-danger);
 }
 
-.hi0-ctx-menu__item:disabled {
+.hi0-ctx-menu__item:disabled,
+.hi0-ctx-menu__item[data-disabled] {
   opacity: 0.42;
   cursor: not-allowed;
 }
@@ -2073,6 +2186,9 @@
     transition: none;
     animation: none;
   }
+  .hi0-spin {
+    animation: none;
+  }
 }
 
 /* Right-Side Live Agent Activity & Terminal Output Drawer (Solid Abyss / Cloud) */
@@ -2244,6 +2360,68 @@
   height: var(--hi0-win-caption-height);
 }
 
+/* Shared per-overlay native desktop shell top drag strip */
+.hi0-overlay-drag-strip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 36px;
+  pointer-events: none;
+  user-select: none;
+}
+
+:root[data-hi0-shell='macos'] .hi0-overlay-drag-strip {
+  left: 78px;
+  pointer-events: auto;
+}
+
+:root[data-hi0-shell='windows'] .hi0-overlay-drag-strip {
+  right: 138px;
+  pointer-events: auto;
+}
+
+:root[data-hi0-fullscreen='true'] .hi0-overlay-drag-strip {
+  display: none;
+  height: 0;
+  pointer-events: none;
+}
+
+.hi0-shell-zoom-btn {
+  position: fixed;
+  top: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6200;
+  width: 1px;
+  min-width: 0;
+  height: 1px;
+  min-height: 0;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 1px solid var(--hi0-border);
+  border-radius: var(--radius-pill);
+  background: var(--hi0-card);
+  color: var(--hi0-ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.hi0-shell-zoom-btn:focus-visible {
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: 4px 12px;
+  overflow: visible;
+  clip-path: none;
+  outline: var(--hi0-focus-ring-width) solid var(--hi0-focus-ring);
+  outline-offset: var(--hi0-focus-ring-offset);
+}
+
 .hi0-shell-win-controls {
   position: fixed;
   top: 0;
@@ -2325,13 +2503,11 @@
 }
 
 .hi0-dock-stack-peek {
-  position: absolute;
-  left: 50%;
-  bottom: calc(100% - 4px);
+  position: fixed;
   width: 0;
   height: 0;
   pointer-events: none;
-  z-index: 4280;
+  z-index: var(--hi0-z-dock-peek, 4280);
 }
 
 .hi0-dock-stack-peek__card {

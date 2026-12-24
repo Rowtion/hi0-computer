@@ -262,6 +262,10 @@ test('IntelligentUiRenderer & managed-stage.css obey Cloud & Abyss Matte craft (
     resolve(consoleRoot, 'src/managed-agent/intelligent-ui-compiler.ts'),
     'utf8',
   );
+  const protocolCompilerSrc = readFileSync(
+    resolve(consoleRoot, '../../packages/protocol/src/intelligent-ui.ts'),
+    'utf8',
+  );
   const stageCss = readFileSync(
     resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
     'utf8',
@@ -271,6 +275,7 @@ test('IntelligentUiRenderer & managed-stage.css obey Cloud & Abyss Matte craft (
   assert.doesNotMatch(rendererSrc, /components\/arc|vendor\/arc/);
   assert.doesNotMatch(rendererSrc, /Sparkles|\u2728/);
   assert.doesNotMatch(compilerSrc, /\beval\s*\(|new\s+Function\b/);
+  assert.doesNotMatch(protocolCompilerSrc, /\beval\s*\(|new\s+Function\b/);
 
   const iuiCssIdx = stageCss.indexOf('/* ── OpenAI-Style Intelligent UI');
   assert.ok(iuiCssIdx > 0, 'Expected .hi0-iui section in managed-stage.css');
