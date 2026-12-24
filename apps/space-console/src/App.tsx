@@ -426,6 +426,7 @@ export function App() {
   const controlState = hubStatus.controlState;
   const controlLocked = hubStatus.controlLocked;
   const waitingExternalTakeover = hubStatus.waitingExternalTakeover;
+  const externalTakeoverDeadlineAt = hubStatus.externalTakeoverDeadlineAt;
   const waylandReady = hubStatus.waylandReady;
   const vmRunning = hubStatus.vmRunning;
   const bootstrapIssue = hubStatus.bootstrapIssue;
@@ -969,10 +970,24 @@ export function App() {
                 triggerBuildReloadIfVisible();
               }
             }
+            const incomingDeadline =
+              msg.state === 'AWAITING_HUMAN' && msg.takeover && 'deadlineAt' in msg.takeover
+                ? typeof msg.takeover.deadlineAt === 'number' &&
+                  Number.isFinite(msg.takeover.deadlineAt)
+                  ? msg.takeover.deadlineAt
+                  : null
+                : undefined;
             setHubControlPatch({
               controlState: msg.state,
               controlLocked: Boolean(msg.locked),
-              ...(msg.state !== 'AWAITING_HUMAN' ? { waitingExternalTakeover: false } : {}),
+              ...(msg.state !== 'AWAITING_HUMAN'
+                ? { waitingExternalTakeover: false, externalTakeoverDeadlineAt: null }
+                : incomingDeadline !== undefined
+                  ? {
+                      waitingExternalTakeover: incomingDeadline !== null,
+                      externalTakeoverDeadlineAt: incomingDeadline,
+                    }
+                  : {}),
             });
             if (msg.state !== 'AWAITING_HUMAN') {
               setTakeoverReason(null);
@@ -3180,6 +3195,7 @@ export function App() {
                 takeoverReason={takeoverReason}
                 externalClient={recentExternalClient}
                 externalWaiting={waitingExternalTakeover}
+                deadlineAt={externalTakeoverDeadlineAt}
                 onResumed={(mode) => {
                   setTakeoverReason(null);
                   if (mode === 'external_ready') {
@@ -3195,6 +3211,10 @@ export function App() {
                       createdAt: new Date().toISOString(),
                     });
                   }
+                  void refreshStatus();
+                }}
+                onCancelled={() => {
+                  setTakeoverReason(null);
                   void refreshStatus();
                 }}
               />

@@ -1061,10 +1061,19 @@ test('Unified Task History panel, Quick Look metadata card, XLSX preview, and La
   // 4) HostBrowserViewport cleans up window drag listeners on blur (iframe focus loss safety)
   const vpSrc = readFileSync(resolve(consoleRoot, 'src/components/HostBrowserViewport.tsx'), 'utf8');
   assert.match(vpSrc, /window\.addEventListener\('blur', onWinBlur\)/);
-  // 5) HandoffBanner clamps reason to 2 lines and sits cleanly at top: 12px above browser chrome
+  // 5) HandoffBanner clamps reason to 2 lines, sits cleanly at top: 12px above browser chrome,
+  //    and renders countdown timer, visible Done CTA label, and Cancel control
   const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
   assert.match(handoffCss, /\.hi0-handoff-cluster\s*\{[^}]*top:\s*12px;/s);
   assert.match(handoffCss, /-webkit-line-clamp:\s*2;/);
+  const handoffBannerSrc = readFileSync(
+    resolve(consoleRoot, 'src/security/HandoffBanner.tsx'),
+    'utf8',
+  );
+  assert.match(handoffBannerSrc, /hi0-handoff-bar__timer/);
+  assert.match(handoffBannerSrc, /hi0-handoff-action--primary[\s\S]*?<span>\{ctaLabel\}<\/span>/);
+  assert.match(handoffBannerSrc, /\/api\/agent\/handoff\/cancel/);
+  assert.match(handoffBannerSrc, /hi0-handoff-action--secondary[\s\S]*?<span>\{cancelLabel\}<\/span>/);
   // 6) Quick Look auto-preview requires activity.snapshot hydration + mtime >= agentRunStartedAt - 2000
   assert.match(appSrc, /activitySnapshotReadyRef\.current/);
   assert.match(appSrc, /if \(o\.mtimeMs < runStartFloor\) return false;/);

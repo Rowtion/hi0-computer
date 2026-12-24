@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { WebSocket } from 'ws';
-import { createHubServer } from '../src/server.ts';
+import { createHubServer, isAllowedViewerApiRoute } from '../src/server.ts';
 import { computeCenteredStripLayout, ShadowCompositor } from '../src/shadow-compositor.ts';
 import {
   describeMcpToolCall,
@@ -622,6 +622,30 @@ test('blocking human_takeover waits for human handback, wipes guest clipboard, a
 
   try {
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    assert.equal(isAllowedViewerApiRoute('POST', '/api/agent/handoff/cancel', true), true);
+    assert.equal(isAllowedViewerApiRoute('POST', '/api/agent/handoff/cancel', false), false);
+
+    // Subscribe to /ws/control to verify real-time session.state takeover.deadlineAt broadcasts
+    const controlWs = new WebSocket(
+      `${hub.url.replace('http', 'ws')}/ws/control?sessionToken=${encodeURIComponent(hub.sessionToken)}`,
+    );
+    const stateEvents: Array<{
+      type: string;
+      state?: string;
+      locked?: boolean;
+      takeover?: { reason?: string; deadlineAt?: number | null };
+    }> = [];
+    await new Promise<void>((resolve, reject) => {
+      controlWs.on('message', (data) => {
+        const ev = JSON.parse(data.toString('utf8')) as (typeof stateEvents)[number];
+        if (ev.type === 'session.state') {
+          stateEvents.push(ev);
+          if (stateEvents.length === 1) resolve();
+        }
+      });
+      controlWs.on('error', reject);
+    });
+
     // 1. Start blocking human_takeover in background
     const takeoverPromise = fetch(`${hub.url}/api/mcp/call`, {
       method: 'POST',
@@ -633,7 +657,11 @@ test('blocking human_takeover waits for human handback, wipes guest clipboard, a
     }).then((r) => r.json() as Promise<{ ok: boolean; data?: Record<string, unknown> }>);
 
     // Wait briefly until hub transitions to AWAITING_HUMAN with waitingExternalTakeover = true
-    let statusBody: { control?: { state: string; epoch: number }; waitingExternalTakeover?: boolean } = {};
+    let statusBody: {
+      control?: { state: string; epoch: number; locked?: boolean };
+      waitingExternalTakeover?: boolean;
+      externalTakeoverDeadlineAt?: number | null;
+    } = {};
     for (let i = 0; i < 30; i += 1) {
       const stRes = await fetch(`${hub.url}/api/status`);
       statusBody = (await stRes.json()) as typeof statusBody;
@@ -644,6 +672,20 @@ test('blocking human_takeover waits for human handback, wipes guest clipboard, a
     }
     assert.equal(statusBody.control?.state, 'AWAITING_HUMAN');
     assert.equal(statusBody.waitingExternalTakeover, true);
+    assert.equal(typeof statusBody.externalTakeoverDeadlineAt, 'number');
+    assert.ok(
+      (statusBody.externalTakeoverDeadlineAt ?? 0) > Date.now(),
+      'externalTakeoverDeadlineAt should be in the future while waiting',
+    );
+    assert.ok(
+      stateEvents.some(
+        (ev) =>
+          ev.state === 'AWAITING_HUMAN' &&
+          typeof ev.takeover?.deadlineAt === 'number' &&
+          ev.takeover.deadlineAt > Date.now(),
+      ),
+      'session.state broadcast should include takeover.deadlineAt when waiter registers',
+    );
     const epochBefore = statusBody.control?.epoch ?? 0;
 
     // 2. Human clicks "Done, Hand Back" in HandoffBanner -> POST /api/agent/handoff/resume
@@ -671,7 +713,8 @@ test('blocking human_takeover waits for human handback, wipes guest clipboard, a
     assert.equal(takeoverBody.data?.epoch, epochBefore + 1);
     assert.deepEqual(clipboardWrites, ['']);
 
-    // 4. Short timeout returns still_waiting cleanly, then action="wait" blocks until /api/control/handback
+    // 4. Short timeout returns still_waiting cleanly and clears externalTakeoverDeadlineAt,
+    //    then action="wait" blocks until /api/control/handback
     const timeoutRes = await fetch(`${hub.url}/api/mcp/call`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -684,6 +727,16 @@ test('blocking human_takeover waits for human handback, wipes guest clipboard, a
     assert.equal(timeoutBody.ok, true);
     assert.equal(timeoutBody.data?.status, 'still_waiting');
     assert.equal(timeoutBody.data?.state, 'AWAITING_HUMAN');
+
+    const afterExpiryStatus = (await (await fetch(`${hub.url}/api/status`)).json()) as typeof statusBody;
+    assert.equal(afterExpiryStatus.waitingExternalTakeover, false);
+    assert.equal(afterExpiryStatus.externalTakeoverDeadlineAt, null);
+    assert.ok(
+      stateEvents.some(
+        (ev) => ev.state === 'AWAITING_HUMAN' && ev.takeover?.deadlineAt === null,
+      ),
+      'session.state broadcast should clear takeover.deadlineAt to null on timeout expiry',
+    );
 
     const waitPromise = fetch(`${hub.url}/api/mcp/call`, {
       method: 'POST',
@@ -709,6 +762,58 @@ test('blocking human_takeover waits for human handback, wipes guest clipboard, a
     assert.equal(waitBody.data?.state, 'AGENT_CONTROL');
     assert.equal(waitBody.data?.clipboardCleared, true);
     assert.deepEqual(clipboardWrites, ['', '']);
+
+    // 5. POST /api/agent/handoff/cancel cancels active waiter with HUMAN_IN_CONTROL and locks human control
+    const cancelTakeoverPromise = fetch(`${hub.url}/api/mcp/call`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({
+        tool: 'human_takeover',
+        input: { kind: 'login', reason: 'Sign in manually', timeoutSeconds: 5 },
+      }),
+    }).then(
+      (r) =>
+        r.json() as Promise<{
+          ok: boolean;
+          error?: { code?: string; message?: string };
+        }>,
+    );
+
+    for (let i = 0; i < 30; i += 1) {
+      const stRes = await fetch(`${hub.url}/api/status`);
+      statusBody = (await stRes.json()) as typeof statusBody;
+      if (statusBody.control?.state === 'AWAITING_HUMAN' && statusBody.waitingExternalTakeover) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(statusBody.control?.state, 'AWAITING_HUMAN');
+    assert.equal(typeof statusBody.externalTakeoverDeadlineAt, 'number');
+
+    const cancelRes = await fetch(`${hub.url}/api/agent/handoff/cancel`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    const cancelBody = (await cancelRes.json()) as {
+      ok: boolean;
+      cancelled?: boolean;
+      control?: { state: string; locked?: boolean };
+    };
+    assert.equal(cancelBody.ok, true);
+    assert.equal(cancelBody.cancelled, true);
+    assert.equal(cancelBody.control?.state, 'HUMAN_TAKEOVER');
+    assert.equal(cancelBody.control?.locked, true);
+
+    const cancelledMcpRes = await cancelTakeoverPromise;
+    assert.equal(cancelledMcpRes.ok, false);
+    assert.equal(cancelledMcpRes.error?.code, 'HUMAN_IN_CONTROL');
+
+    const afterCancelStatus = (await (await fetch(`${hub.url}/api/status`)).json()) as typeof statusBody;
+    assert.equal(afterCancelStatus.waitingExternalTakeover, false);
+    assert.equal(afterCancelStatus.externalTakeoverDeadlineAt, null);
+    assert.equal(afterCancelStatus.control?.state, 'HUMAN_TAKEOVER');
+    assert.equal(afterCancelStatus.control?.locked, true);
+    controlWs.close();
   } finally {
     await hub.close();
     rmSync(wsDir, { recursive: true, force: true });
