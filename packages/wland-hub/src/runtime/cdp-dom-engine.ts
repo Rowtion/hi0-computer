@@ -238,7 +238,7 @@ const DOM_IDENTITY_HELPERS_SNIPPET = `
   };
 `;
 
-export const OBSERVE_EXPRESSION = `(snapId, maxNodes, rawQuery) => {
+export const OBSERVE_EXPRESSION = `(snapId, maxNodes, rawQuery, includeTextSample = true) => {
   const limit = Math.max(1, Math.min(Number(maxNodes) || 60, 120));
   const queryNeedle = typeof rawQuery === 'string' ? rawQuery.trim().toLowerCase() : '';
   const selector = 'a[href],button,input,textarea,select,option,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="option"],[role="tab"],[role="menuitem"],[role="menubar"],[role="treeitem"],[role="row"],[role="listitem"],[role="combobox"],[role="switch"],[role="gridcell"],[role="status"],[role="alert"],[role="heading"],[role="dialog"],[aria-live],h1,h2,h3,canvas,svg';
@@ -488,9 +488,13 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
       return '';
     }
   };
-  const rawBodyText = collectRedactedBodyText(document.body || document.documentElement);
-  const textSample = rawBodyText.trim().slice(0, 4000);
-  if (nodes.length === 0 && textSample) {
+  const wantTextSample = includeTextSample !== false;
+  const rawBodyText =
+    wantTextSample || nodes.length === 0
+      ? collectRedactedBodyText(document.body || document.documentElement)
+      : '';
+  const bodyTextSample = rawBodyText.trim().slice(0, 4000);
+  if (nodes.length === 0 && bodyTextSample) {
     const contentEl = document.querySelector('pre, main, article') || document.body || document.documentElement;
     if (contentEl) {
       const r = contentEl.getBoundingClientRect();
@@ -499,7 +503,7 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
         tag: contentEl.tagName ? contentEl.tagName.toLowerCase() : 'body',
         role: 'document',
         name: document.title || location.pathname || 'document',
-        text: textSample.slice(0, 400),
+        text: bodyTextSample.slice(0, 400),
         inViewport: true,
         x: Math.max(0, Math.round(r.left + Math.min(r.width, vw) / 2)),
         y: Math.max(0, Math.round(r.top + Math.min(r.height, vh) / 2)),
@@ -512,7 +516,7 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
   return {
     url: location.href,
     title: document.title || '',
-    textSample,
+    ...(wantTextSample ? { textSample: bodyTextSample } : {}),
     viewport: { width: vw, height: vh },
     nodes,
   };

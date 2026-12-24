@@ -2614,7 +2614,7 @@ export function createMcpRuntime(options: {
               win: matchedWin,
             });
             evaluated = await evalPage(
-              `(${OBSERVE_EXPRESSION})(${JSON.stringify(snapId)}, ${Math.round(maxNodes)}, ${JSON.stringify(reqQuery ?? '')})`,
+              `(${OBSERVE_EXPRESSION})(${JSON.stringify(snapId)}, ${Math.round(maxNodes)}, ${JSON.stringify(reqQuery ?? '')}, ${reqFormat !== 'compact'})`,
               effectiveTargetId,
               effectiveCdpPort,
             );
@@ -2699,9 +2699,6 @@ export function createMcpRuntime(options: {
           evaluated.value.title || matchedWin?.title || evaluated.value.url || '';
 
         const filteredCdpRaw = filterObservedNodes(nodes, reqQuery, reqIncludeOffscreen);
-        const safeTextSample = evaluated.value.textSample
-          ? redactSecretText(evaluated.value.textSample)
-          : undefined;
         if (reqFormat === 'compact') {
           const snapshotText = formatCompactObserveSnapshot(
             {
@@ -2733,6 +2730,9 @@ export function createMcpRuntime(options: {
           });
         }
 
+        const safeTextSample = evaluated.value.textSample
+          ? redactSecretText(evaluated.value.textSample)
+          : undefined;
         const filteredCdpNodes = filteredCdpRaw.map(compactObservedNode);
 
         return makeOk({
