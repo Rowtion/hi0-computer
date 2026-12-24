@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { maskSecretToken } from '@hi0/managed-agent';
 
 export type OsUserRole = 'admin' | 'agent';
 export type OsUserTrustLevel = 'collaborator' | 'readonly';
@@ -111,8 +112,17 @@ export function generateUserToken(): string {
 }
 
 export function maskUserToken(token: string): string {
-  if (!token || token.length < 12) return 'hi0_u_••••';
-  return `${token.slice(0, 10)}…${token.slice(-4)}`;
+  return (
+    maskSecretToken(token, {
+      prefixLength: 10,
+      suffixLength: 4,
+      minRevealLength: 12,
+      mask: '…',
+      trim: false,
+      emptyValue: 'hi0_u_••••',
+      shortFallback: 'hi0_u_••••',
+    }) ?? 'hi0_u_••••'
+  );
 }
 
 export function resolveUserColor(id: string): string {
