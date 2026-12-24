@@ -159,7 +159,13 @@ HI0_BUNDLE_RUNTIME=1 pnpm mac:build   # dist/Hi0.app
 pnpm mac:dmg                          # dist/Hi0-0.4.0.dmg
 ```
 
-运行类型检查、单元测试、设计系统、死代码及发版契约校验：
+一键运行与远程 CI 对齐的本地校验（包含构建、类型检查、单元测试、设计系统、死代码检查、Python 容器测试，以及匹配当前系统的 macOS Swift / Windows Rust 检查）：
+
+```bash
+pnpm verify:local
+```
+
+或按需运行单项校验及发版契约校验（包含 Python 容器测试、macOS Swift 类型检查及 Windows Rust 测试在内的完整多语言 CI 校验清单见 [AGENTS.md](AGENTS.md)）：
 
 ```bash
 pnpm typecheck && pnpm test && pnpm design:check && pnpm deadcode:check && pnpm verify:release -- --offline

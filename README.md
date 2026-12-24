@@ -160,7 +160,13 @@ HI0_BUNDLE_RUNTIME=1 pnpm mac:build   # dist/Hi0.app
 pnpm mac:dmg                          # dist/Hi0-0.4.0.dmg
 ```
 
-Run typecheck, unit tests, design checks, dead-code checks, and Layer-1 release verification:
+Run all local CI-parity verification checks (build, typecheck, unit tests, design-system, dead-code, Python container tests, plus host-matching macOS Swift / Windows Rust checks):
+
+```bash
+pnpm verify:local
+```
+
+Or run the individual checks and Layer-1 release verification (see [AGENTS.md](AGENTS.md) for the complete per-language CI verification matrix, including Python container tests, macOS Swift typecheck, and Windows Rust tests):
 
 ```bash
 pnpm typecheck && pnpm test && pnpm design:check && pnpm deadcode:check && pnpm verify:release -- --offline

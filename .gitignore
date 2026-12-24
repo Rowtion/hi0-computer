@@ -75,5 +75,8 @@ __pycache__/
 !/scripts/export-runtime-image.sh
 !/scripts/verify-release.mjs
 !/scripts/verify-fx.mjs
+!/scripts/pre-commit.mjs
+!/scripts/setup-git-hooks.mjs
+!/scripts/verify-local.mjs
 /docs/review/
 /docs/design/prototypes/

@@ -1,3 +1,4 @@
-# Preserve LF line endings for Linux container runtime scripts and shell helpers across Windows checkouts
+# Preserve LF line endings for Linux container runtime scripts, shell helpers, and Git hooks across Windows checkouts
 container/** text eol=lf
 *.sh text eol=lf
+.githooks/* text eol=lf
