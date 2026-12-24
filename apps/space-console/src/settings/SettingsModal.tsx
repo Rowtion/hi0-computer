@@ -21,6 +21,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { Badge, Button, SegmentedControl } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { RollingNumber } from '../agent-island';
+import { useActionFeedback } from '../lib/action-feedback';
 import { hubFetch } from '../lib/hub-auth';
 import {
   formatUpdateSpeed,
@@ -240,6 +241,7 @@ export function SettingsModal({
   onUninstalled,
 }: SettingsModalProps) {
   const { t, locale, setLocale, locales } = useI18n();
+  const { notifyWarning } = useActionFeedback();
   const [route, setRoute] = useState<Exclude<SettingsRouteId, 'resources'>>(() =>
     resolveVisibleRoute(requestedRoute?.route),
   );
@@ -288,14 +290,18 @@ export function SettingsModal({
           const data = (await res.json()) as Hi0UpdateInfo;
           setUpdateInfo(data);
           onUpdateInfoChange?.(data);
+        } else if (force) {
+          notifyWarning(t('feedback.updateCheckFailed'), t('desktop.error.serviceUnavailable'));
         }
       } catch {
-        // Ignore offline errors
+        if (force) {
+          notifyWarning(t('feedback.updateCheckFailed'), t('desktop.error.serviceUnavailable'));
+        }
       } finally {
         setCheckingUpdate(false);
       }
     },
-    [onUpdateInfoChange],
+    [notifyWarning, onUpdateInfoChange, t],
   );
 
   useEffect(() => {
@@ -376,14 +382,26 @@ export function SettingsModal({
   };
 
   const handleSelectLanguage = async (nextLocale: LocaleId) => {
+    const prevLocale = locale;
     setSavingLang(true);
     try {
       await setLocale(nextLocale, { persist: false });
-      await hubFetch('/api/system/preferences', {
+      const res = await hubFetch('/api/system/preferences', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ language: nextLocale }),
-      }).catch(() => undefined);
+      });
+      const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+      if (!res.ok || data?.ok === false) {
+        await setLocale(prevLocale, { persist: false });
+        notifyWarning(
+          t('feedback.languageSaveFailed'),
+          data?.error ?? t('desktop.error.serviceUnavailable'),
+        );
+      }
+    } catch {
+      await setLocale(prevLocale, { persist: false });
+      notifyWarning(t('feedback.languageSaveFailed'), t('desktop.error.serviceUnavailable'));
     } finally {
       setSavingLang(false);
     }

@@ -15,6 +15,7 @@ import type {
 } from '../types/activity';
 import { useI18n } from '../i18n';
 import { formatActivitySummary, formatMcpToolName } from '../lib/activity-summary';
+import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { BUILTIN_AGENT_META, type BuiltinClientId } from '../onboarding/ai-agents';
 import { MorphingLabel, RollingNumber } from './MotionPrimitives';
 import { PhaseKindIcon, PhaseStatusCircle, RunCompletionRing } from './PhaseGlyphs';
@@ -316,16 +317,9 @@ function CompactActivityTimeline({
 }: CompactActivityTimelineProps) {
   const { t, tp, locale } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
-  const copyTimerRef = useRef<number | null>(null);
   const [expandedPhaseId, setExpandedPhaseId] = useState<string | null>(null);
-  const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
+  const { copiedKeys: copiedCmds, copyKey: copyCmd } = useKeyedCopyFeedback(1400);
   const [nowTick, setNowTick] = useState(() => Date.now());
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    };
-  }, []);
 
   const active = hierarchies[0] ?? null;
   const isRunning = active?.turnStatus === 'running';
@@ -385,13 +379,7 @@ function CompactActivityTimeline({
   );
 
   const handleCopy = (cmd: string) => {
-    void navigator.clipboard?.writeText(cmd).catch(() => null);
-    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    setCopiedCmd(cmd);
-    copyTimerRef.current = window.setTimeout(() => {
-      setCopiedCmd((cur) => (cur === cmd ? null : cur));
-      copyTimerRef.current = null;
-    }, 1400);
+    void copyCmd(cmd, cmd);
   };
 
   return (
@@ -579,7 +567,7 @@ function CompactActivityTimeline({
                                       handleCopy(step.command!);
                                     }}
                                   >
-                                    {copiedCmd === step.command ? (
+                                    {copiedCmds[step.command] ? (
                                       <Check size={11} aria-hidden="true" />
                                     ) : (
                                       <Copy size={11} aria-hidden="true" />

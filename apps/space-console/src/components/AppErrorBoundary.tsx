@@ -1,9 +1,10 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { getLocale } from '../i18n';
 import { formatCrashDetails } from '../lib/crash-report';
+import { copyTextToClipboard } from '../lib/clipboard';
 import { isStaleChunkError, requestAppReload } from '../lib/lazy-with-reload';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
-import { copyTextSafely, HI0_ISSUES_URL } from '../settings/diagnostics-helpers';
+import { HI0_ISSUES_URL } from '../settings/diagnostics-helpers';
 import { ShellWindowChrome } from './ShellWindowChrome';
 
 const HI0_APP_VERSION = '0.4.0';
@@ -91,7 +92,7 @@ export class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorB
         stack: this.state.errorStack,
         componentStack: this.state.componentStack,
       });
-      const ok = await copyTextSafely(report);
+      const ok = await copyTextToClipboard(report);
       if (ok) {
         this.setState({ copied: true });
         if (this.copyTimer !== null) {

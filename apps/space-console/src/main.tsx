@@ -6,6 +6,7 @@ import './security/handoff.css';
 import { App } from './App';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { getLocale, I18nProvider } from './i18n';
+import { ActionFeedbackProvider } from './lib/action-feedback';
 import { initHubAuth } from './lib/hub-auth';
 import { requestAppReload } from './lib/lazy-with-reload';
 
@@ -47,7 +48,9 @@ createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <AppErrorBoundary>
       <I18nProvider>
-        <App />
+        <ActionFeedbackProvider>
+          <App />
+        </ActionFeedbackProvider>
       </I18nProvider>
     </AppErrorBoundary>
   </StrictMode>,
