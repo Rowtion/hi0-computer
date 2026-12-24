@@ -32,6 +32,7 @@ import {
 } from '../src/platform.js';
 import {
   compareRuntimeVersions,
+  computeRuntimeDiskPreflightBytes,
   isRuntimeImageOutdated,
   RUNTIME_IMAGE_STATE_FILENAME,
   RuntimeBootstrapManager,
@@ -46,6 +47,7 @@ import {
   evaluateWslInstallOutcome,
   parseWslInstallScriptResult,
   toWslDistroName,
+  WSL_ACTIVE_DISTRO_FILENAME,
   WSL2_KERNEL_UPDATE_MSI_URL,
   WSL2_MODERN_MSI_GITHUB_URL,
   WSL2_MODERN_MSI_MIRROR_URL,
@@ -255,11 +257,13 @@ test('WslVmDriver inspects distros, handles reboot diagnostics, imports rootfs, 
       wslCalls.some(
         (call) =>
           call[0] === '--import' &&
-          call[1] === 'Hi0Computer' &&
+          call[1] === driver.distroName &&
+          call[1]!.startsWith('Hi0Computer-') &&
           call[call.length - 2] === '--version' &&
           call[call.length - 1] === '2',
       ),
     );
+    assert.equal(driver.supportsGzipArchive, true);
 
     const rebootDriver = new WslVmDriver({
       baseDataDir: dir,
@@ -942,14 +946,14 @@ test('Hub exposes GET /api/system/bootstrap/wsl and async POST /api/system/boots
   }
 });
 
-test('WslVmDriver.loadImageArchive clears orphaned ext4.vhdx before --import and falls back on ERROR_FILE_EXISTS', async () => {
+test('WslVmDriver.loadImageArchive stages into a fresh slot, cleans orphaned ext4.vhdx after swap, and falls back on ERROR_FILE_EXISTS', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-import-'));
   try {
     // Case 1: wsl --list --quiet does NOT include Hi0Computer, yet ext4.vhdx remains on disk
     const installDir1 = join(dir, 'wsl1', 'Hi0Computer');
     mkdirSync(installDir1, { recursive: true });
     writeFileSync(join(installDir1, 'ext4.vhdx'), 'stale-vhdx', 'utf8');
-    let vhdxExistedAtImport = true;
+    let importedIntoDir1 = '';
 
     const driver1 = new WslVmDriver({
       baseDataDir: dir,
@@ -959,16 +963,18 @@ test('WslVmDriver.loadImageArchive clears orphaned ext4.vhdx before --import and
           return { stdout: 'Ubuntu\n', stderr: '' };
         }
         if (args[0] === '--import') {
-          vhdxExistedAtImport = existsSync(join(installDir1, 'ext4.vhdx'));
+          importedIntoDir1 = args[2]!;
           return { stdout: '', stderr: '' };
         }
         return { stdout: '', stderr: '' };
       },
     });
     await driver1.loadImageArchive(join(dir, 'rootfs.tar'));
-    assert.equal(vhdxExistedAtImport, false);
+    assert.notEqual(importedIntoDir1, installDir1);
+    assert.ok(existsSync(importedIntoDir1));
+    assert.equal(existsSync(join(installDir1, 'ext4.vhdx')), false);
 
-    // Case 2: First --import fails with ERROR_FILE_EXISTS -> retries into a clean timestamped subdirectory
+    // Case 2: First --import fails with ERROR_FILE_EXISTS -> cleans failed staged slot and retries into a fresh staged slot
     const installDir2 = join(dir, 'wsl2', 'Hi0Computer');
     const importDirs: string[] = [];
     const driver2 = new WslVmDriver({
@@ -992,12 +998,177 @@ test('WslVmDriver.loadImageArchive clears orphaned ext4.vhdx before --import and
     });
     await driver2.loadImageArchive(join(dir, 'rootfs.tar'));
     assert.equal(importDirs.length, 2);
-    assert.equal(importDirs[0], installDir2);
-    assert.notEqual(importDirs[1], installDir2);
+    assert.notEqual(importDirs[0], importDirs[1]);
+    assert.equal(existsSync(importDirs[0]!), false);
     assert.ok(existsSync(importDirs[1]!));
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
+});
+
+test('WslVmDriver stages upgrades side-by-side, preserves active distro on import failure/timeout, and cleans stale directories after swap', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-staged-'));
+  try {
+    const wslParent = join(dir, 'wsl');
+    const activeDir = join(wslParent, 'Hi0Computer');
+    const staleDir1 = join(wslParent, 'Hi0Computer-1700000000001');
+    const staleDir2 = join(wslParent, 'Hi0Computer-1700000000002');
+    const unrelatedDir = join(wslParent, 'Ubuntu');
+    mkdirSync(activeDir, { recursive: true });
+    mkdirSync(staleDir1, { recursive: true });
+    mkdirSync(staleDir2, { recursive: true });
+    mkdirSync(unrelatedDir, { recursive: true });
+    writeFileSync(join(activeDir, 'ext4.vhdx'), 'active-user-data', 'utf8');
+    writeFileSync(join(staleDir1, 'ext4.vhdx'), 'orphan-1', 'utf8');
+    writeFileSync(join(staleDir2, 'ext4.vhdx'), 'orphan-2', 'utf8');
+    writeFileSync(join(unrelatedDir, 'ext4.vhdx'), 'ubuntu-user-data', 'utf8');
+
+    // Scenario 1: Failed `wsl --import` during upgrade leaves active Hi0Computer registered, intact, and selected
+    const failCalls: string[][] = [];
+    let failedStagedDistro = '';
+    let failedStagedDir = '';
+    const failDriver = new WslVmDriver({
+      baseDataDir: dir,
+      execWsl: async (args) => {
+        failCalls.push(args);
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: 'Ubuntu\nHi0Computer\n', stderr: '' };
+        }
+        if (args[0] === '--import') {
+          failedStagedDistro = args[1]!;
+          failedStagedDir = args[2]!;
+          throw new Error('Wsl/Service/RegisterDistro/E_FAIL');
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    assert.equal(failDriver.distroName, 'Hi0Computer');
+    await assert.rejects(() => failDriver.loadImageArchive(join(dir, 'upgrade.tar.gz')), /E_FAIL/);
+    assert.equal(failDriver.distroName, 'Hi0Computer', 'active distro must remain selected after failed import');
+    assert.equal(existsSync(join(activeDir, 'ext4.vhdx')), true, 'active VHDX must remain untouched');
+    assert.equal(existsSync(join(dir, WSL_ACTIVE_DISTRO_FILENAME)), false, 'pointer must not be updated on failure');
+    assert.equal(
+      failCalls.some((c) => (c[0] === '--unregister' || c[0] === '--terminate') && c[1] === 'Hi0Computer'),
+      false,
+      'active Hi0Computer distro must never be terminated or unregistered on failed upgrade',
+    );
+    assert.ok(failCalls.some((c) => c[0] === '--terminate' && c[1] === failedStagedDistro));
+    assert.ok(failCalls.some((c) => c[0] === '--unregister' && c[1] === failedStagedDistro));
+    assert.equal(existsSync(failedStagedDir), false, 'failed staged directory must be deleted');
+
+    // Scenario 2: Timed-out `wsl --import` terminates + unregisters staged distro and deletes staged directory
+    const timeoutCalls: string[][] = [];
+    let timedOutStagedDistro = '';
+    let timedOutStagedDir = '';
+    const timeoutDriver = new WslVmDriver({
+      baseDataDir: dir,
+      execWsl: async (args) => {
+        timeoutCalls.push(args);
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: 'Ubuntu\nHi0Computer\n', stderr: '' };
+        }
+        if (args[0] === '--import') {
+          timedOutStagedDistro = args[1]!;
+          timedOutStagedDir = args[2]!;
+          throw new Error('wsl.exe timed out after 300000ms (--import ...)');
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    await assert.rejects(() => timeoutDriver.loadImageArchive(join(dir, 'upgrade.tar.gz')), /timed out/);
+    assert.equal(timeoutDriver.distroName, 'Hi0Computer');
+    assert.ok(timeoutCalls.some((c) => c[0] === '--terminate' && c[1] === timedOutStagedDistro));
+    assert.ok(timeoutCalls.some((c) => c[0] === '--unregister' && c[1] === timedOutStagedDistro));
+    assert.equal(existsSync(timedOutStagedDir), false, 'timed-out staged directory must be deleted');
+    assert.equal(
+      timeoutCalls.some((c) => (c[0] === '--unregister' || c[0] === '--terminate') && c[1] === 'Hi0Computer'),
+      false,
+    );
+
+    // Scenario 3: Successful staged swap updates active pointer, retires old distro, and deletes stale Hi0Computer-<timestamp> dirs
+    const swapCalls: string[][] = [];
+    const swapDriver = new WslVmDriver({
+      baseDataDir: dir,
+      execWsl: async (args) => {
+        swapCalls.push(args);
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: 'Ubuntu\nHi0Computer\nHi0Computer-1700000000001\n', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    await swapDriver.loadImageArchive(join(dir, 'upgrade.tar.gz'));
+    const newActiveDistro = swapDriver.distroName;
+    const newActiveDir = swapDriver.wslInstallDir;
+    assert.ok(newActiveDistro.startsWith('Hi0Computer-'));
+    assert.ok(existsSync(newActiveDir));
+    assert.equal(existsSync(join(dir, WSL_ACTIVE_DISTRO_FILENAME)), true);
+
+    // Active pointer persists across restarts
+    const reloadedDriver = new WslVmDriver({ baseDataDir: dir });
+    assert.equal(reloadedDriver.distroName, newActiveDistro);
+    assert.equal(reloadedDriver.wslInstallDir, newActiveDir);
+
+    // Old managed distros were retired, while unrelated Ubuntu was never touched
+    assert.ok(swapCalls.some((c) => c[0] === '--unregister' && c[1] === 'Hi0Computer'));
+    assert.ok(swapCalls.some((c) => c[0] === '--unregister' && c[1] === 'Hi0Computer-1700000000001'));
+    assert.equal(swapCalls.some((c) => c[1] === 'Ubuntu'), false);
+
+    // Stale Hi0Computer-* dirs and retired Hi0Computer dir are removed; active dir and unrelated Ubuntu dir remain
+    assert.equal(existsSync(activeDir), false);
+    assert.equal(existsSync(staleDir1), false);
+    assert.equal(existsSync(staleDir2), false);
+    assert.equal(existsSync(unrelatedDir), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('computeRuntimeDiskPreflightBytes accounts for direct .tar.gz fresh installs and side-by-side WSL2 upgrades', () => {
+  const archiveSize = 520 * 1024 * 1024;
+  const gunzipFresh = computeRuntimeDiskPreflightBytes({
+    sizeBytes: archiveSize,
+    isGzip: true,
+    supportsGzipArchive: false,
+    upgradingExistingImage: false,
+    runtimeEngine: 'docker',
+    existingPartBytes: 0,
+  });
+  const wslDirectFresh = computeRuntimeDiskPreflightBytes({
+    sizeBytes: archiveSize,
+    isGzip: true,
+    supportsGzipArchive: true,
+    upgradingExistingImage: false,
+    runtimeEngine: 'wsl2',
+    existingPartBytes: 0,
+  });
+  const wslSideBySideUpgrade = computeRuntimeDiskPreflightBytes({
+    sizeBytes: archiveSize,
+    isGzip: true,
+    supportsGzipArchive: true,
+    upgradingExistingImage: true,
+    runtimeEngine: 'wsl2',
+    existingPartBytes: 0,
+  });
+  const wslSideBySideUpgradeCached = computeRuntimeDiskPreflightBytes({
+    sizeBytes: archiveSize,
+    isGzip: true,
+    supportsGzipArchive: true,
+    upgradingExistingImage: true,
+    runtimeEngine: 'wsl2',
+    existingPartBytes: archiveSize,
+  });
+
+  assert.equal(gunzipFresh, Math.round(archiveSize * 2.5));
+  assert.ok(wslDirectFresh < gunzipFresh, 'direct .tar.gz fresh import should require less space than gunzip');
+  assert.ok(
+    wslSideBySideUpgrade > wslDirectFresh,
+    'side-by-side WSL2 upgrade must reserve headroom for two concurrent VHDX files',
+  );
+  assert.ok(
+    wslSideBySideUpgradeCached < wslSideBySideUpgrade && wslSideBySideUpgradeCached > archiveSize,
+    'cached archive reduces download bytes needed while still reserving VHDX space',
+  );
 });
 
 test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image on 1.1.0 manifest, and stays offline-safe', async () => {
