@@ -35,6 +35,8 @@
   "browser.urlPlaceholder": "Search or enter URL…",
   "browser.enterUrl": "Enter URL",
   "browser.viewportAria": "Browser viewport",
+  "browser.viewportHintIdle": "Press Enter to control · Shift+Escape to exit",
+  "browser.viewportHintCaptured": "Keyboard active · Press Shift+Escape to exit",
   "browser.error.invalidUrl": "Enter a valid http:// or https:// URL",
   "browser.error.blockedUrl": "This URL scheme is blocked for security",
   "browser.error.previewNotFound": "Preview target was not found",

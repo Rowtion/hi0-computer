@@ -35,6 +35,8 @@
   "browser.urlPlaceholder": "输入网址或搜索…",
   "browser.enterUrl": "输入网址",
   "browser.viewportAria": "浏览器视口",
+  "browser.viewportHintIdle": "按 Enter 控制浏览器 · Shift+Escape 退出",
+  "browser.viewportHintCaptured": "键盘已接管 · 按 Shift+Escape 退出",
   "browser.error.invalidUrl": "请输入有效的 http:// 或 https:// 网址",
   "browser.error.blockedUrl": "出于安全原因，已阻止打开此协议链接",
   "browser.error.previewNotFound": "未找到对应的预览目标",
