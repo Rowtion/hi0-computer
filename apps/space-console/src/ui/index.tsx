@@ -23,6 +23,8 @@ import BaseSegmentedControl from "../components/arc/segmented-control/segmented-
 import {
   Dialog as BaseDialog,
   DialogContent as BaseDialogContent,
+  OverlayDialog as BaseOverlayDialog,
+  type OverlayDialogProps,
 } from "../components/arc/dialog/dialog";
 import { Tooltip as BaseTooltip } from "../components/arc/tooltip/tooltip";
 import {
@@ -44,6 +46,7 @@ export {
 export type {
   ExpandingSearchItem,
   ExpandingSearchProps,
+  OverlayDialogProps,
   PasswordFieldProps,
   SelectOption,
   SelectProps,
@@ -142,6 +145,10 @@ export function Dialog(props: ComponentProps<typeof BaseDialog>) {
 
 export function DialogContent({ className, ...props }: ComponentProps<typeof BaseDialogContent>) {
   return <BaseDialogContent {...props} className={["arc-ui", className].filter(Boolean).join(" ")} />;
+}
+
+export function OverlayDialog(props: OverlayDialogProps) {
+  return <BaseOverlayDialog {...props} />;
 }
 
 export function EmptyState(props: ComponentProps<typeof BaseEmptyState>) {

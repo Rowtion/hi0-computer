@@ -19,6 +19,7 @@ import {
   Dialog,
   DialogContent,
   EmptyState,
+  OverlayDialog,
   StatusBadge,
   Tooltip,
   VisuallyHidden,
@@ -58,7 +59,7 @@ import type { QuickLookOriginRect } from './components/quick-look-helpers';
 import type { ViewportObstacleBox } from './components/spatial-browser-canvas';
 import { extOfName, normalizeWorkspaceRel } from './native-apps/activity-helpers';
 import { formatActivitySummary, type LocalizableActivitySummary } from './lib/activity-summary';
-import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from './lib/escape-stack';
+import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from './lib/escape-stack';
 import { isWindowsDesktopShell } from './lib/host-platform';
 import { useDocumentTitle } from './lib/use-document-title';
 import type { SpaceUploadBatchResult } from './lib/space-upload';
@@ -1664,7 +1665,6 @@ export function App() {
   useEffect(() => {
     if (launcherOpen) {
       setSearchQuery('');
-      requestAnimationFrame(() => searchInputRef.current?.focus());
     }
   }, [launcherOpen]);
 
@@ -4124,12 +4124,26 @@ export function App() {
       })() : null}
 
       {/* Layer 4: Frosted Glass Applications Launchpad */}
-      {launcherOpen ? (
+      <OverlayDialog
+        open={launcherOpen}
+        onOpenChange={setLauncherOpen}
+        aria-label={t('dock.launchpad')}
+        onEscapeKeyDown={(ev) => {
+          if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.LAUNCHER)) {
+            ev.preventDefault();
+          }
+        }}
+        onOpenAutoFocus={(ev) => {
+          ev.preventDefault();
+          searchInputRef.current?.focus({ preventScroll: true });
+        }}
+        onPointerDownOutside={(ev) => {
+          if (contextMenu) ev.preventDefault();
+        }}
+        asChild
+      >
         <div
           className="hi0-launcher"
-          role="dialog"
-          aria-modal="true"
-          aria-label={t('dock.launchpad')}
           onClick={(ev) => {
             if (ev.target === ev.currentTarget) {
               setLauncherOpen(false);
@@ -4264,7 +4278,7 @@ export function App() {
             </MacScrollArea>
           </div>
         </div>
-      ) : null}
+      </OverlayDialog>
 
       {/* First-Party Native Full-Screen Historical Tasks Surface */}
       <SurfaceErrorBoundary

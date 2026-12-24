@@ -32,7 +32,7 @@ import {
   useMcpClientsLease,
   type McpOsUser,
 } from '../stores/mcp-clients-store';
-import { Badge, Dialog, DialogContent, Input, useLiveAnnouncer } from '../ui';
+import { Badge, Dialog, DialogContent, Input, OverlayDialog, useLiveAnnouncer } from '../ui';
 import {
   BUILTIN_AGENT_META,
   isBuiltinClientConfigured,
@@ -1900,8 +1900,6 @@ export function Hi0Onboarding({
     }
   }, [connectingClients, exiting, handleEnterDesktop, hostClients, onAgentChanged, pendingSelectedClients, t]);
 
-  if (!open) return null;
-
   const geminiVoiceAlreadyReady =
     Boolean(geminiVaultStatus?.configured || managedProbe?.geminiConfigured) && !editingVoiceKey;
   const hasVoiceDraft = voiceKeyDraft.trim().length > 0;
@@ -1944,31 +1942,38 @@ export function Hi0Onboarding({
       : t('onboarding.os.ctaStart');
 
   return (
-    <Dialog
+    <OverlayDialog
       open={open}
-      onOpenChange={(next) => {
-        if (!next && reconfigureMode && onClose) {
-          onClose();
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && (reconfigureMode || (spaceInitialized && isReady))) {
+          onClose?.();
         }
       }}
+      aria-label={headingText}
+      onEscapeKeyDown={(ev) => {
+        if (langMenuOpen) {
+          ev.preventDefault();
+          setLangMenuOpen(false);
+          return;
+        }
+        if (editingDir) {
+          ev.preventDefault();
+          setEditingDir(false);
+          return;
+        }
+        if ((!reconfigureMode && (!spaceInitialized || !isReady)) || !onClose) {
+          ev.preventDefault();
+        }
+      }}
+      onPointerDownOutside={(ev) => ev.preventDefault()}
+      onInteractOutside={(ev) => ev.preventDefault()}
+      asChild
     >
-      <DialogContent
-        layout="fullscreen"
-        hideHeader
-        showOverlay={false}
-        title={headingText}
-        aria-label={headingText}
+      <div
         className="hi0-os-ob"
         data-exiting={exiting ? 'true' : undefined}
         data-ready={isReady ? 'true' : undefined}
         data-step={isReady ? setupStep : undefined}
-        onEscapeKeyDown={(ev) => {
-          if (!reconfigureMode || !onClose) {
-            ev.preventDefault();
-          }
-        }}
-        onPointerDownOutside={(ev) => ev.preventDefault()}
-        onInteractOutside={(ev) => ev.preventDefault()}
       >
       {/* Skip link for keyboard navigation */}
       <a
@@ -1978,7 +1983,7 @@ export function Hi0Onboarding({
       >
         {t('shell.skipToMain')}
       </a>
-      {/* Top native shell drag strip */}
+      {/* Top native shell drag strip (clears macOS traffic lights / Windows caption controls) */}
       <div
         className="hi0-os-ob__drag-strip"
         aria-hidden="true"
@@ -3041,7 +3046,7 @@ export function Hi0Onboarding({
           </div>
         ) : null}
       </footer>
-      </DialogContent>
-    </Dialog>
+      </div>
+    </OverlayDialog>
   );
 }
