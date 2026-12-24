@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { cpus as osCpus, totalmem as osTotalmem } from 'node:os';
 import { join, posix, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -425,6 +425,12 @@ export interface GuestExecSpec {
   env?: NodeJS.ProcessEnv;
 }
 
+export interface GuestPythonSpawnOptions {
+  cwd?: string;
+  user?: 'root' | 'guiuser';
+  interactive?: boolean;
+}
+
 export interface VmStatus {
   runtime: VmRuntimeKind;
   vmName: string;
@@ -680,6 +686,48 @@ export abstract class BaseHttpGuestVmDriver {
     return join(this.baseDataDir, '.launcher-token');
   }
 
+  protected getLauncherSecretDirPath(): string {
+    return join(this.baseDataDir, '.launcher-secrets');
+  }
+
+  protected getLauncherSecretFilePath(): string {
+    return join(this.getLauncherSecretDirPath(), 'token');
+  }
+
+  protected writeLauncherSecretFile(): string {
+    const secretDir = this.getLauncherSecretDirPath();
+    mkdirSync(secretDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') {
+      try {
+        chmodSync(secretDir, 0o700);
+      } catch {
+        // Non-fatal on filesystems that disallow chmod
+      }
+    }
+    const secretFile = this.getLauncherSecretFilePath();
+    if (this.launcherToken) {
+      writeFileSync(secretFile, `${this.launcherToken}\n`, { encoding: 'utf8', mode: 0o600 });
+      if (process.platform !== 'win32') {
+        try {
+          chmodSync(secretFile, 0o600);
+        } catch {
+          // Non-fatal on filesystems that disallow chmod
+        }
+      }
+    } else {
+      this.cleanupLauncherSecretFile();
+    }
+    return secretDir;
+  }
+
+  protected cleanupLauncherSecretFile(): void {
+    try {
+      rmSync(this.getLauncherSecretFilePath(), { force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
   protected readPersistedLauncherToken(): string | null {
     try {
       const tokPath = this.getLauncherTokenFilePath();
@@ -776,7 +824,7 @@ export abstract class BaseHttpGuestVmDriver {
   protected abstract buildGuestPythonExecSpec(pyScript: string, arg: string): GuestExecSpec;
   abstract buildGuestPythonSpawnSpec(
     pythonArgs: readonly string[],
-    options?: { cwd?: string; user?: 'root' | 'shelluser' | 'guiuser'; interactive?: boolean },
+    options?: GuestPythonSpawnOptions,
   ): GuestExecSpec;
 
   setEgressProxyEndpoint(endpoint: ContainerEgressProxyEndpoint | null): void {
@@ -1063,6 +1111,9 @@ export abstract class BaseHttpGuestVmDriver {
     while (Date.now() < deadline) {
       const health = await this.fetchGuestHealth();
       if (health?.waylandReady) {
+        if (!this.localMode) {
+          this.cleanupLauncherSecretFile();
+        }
         let firewallActive = health.firewallActive;
         let blockedCidrs = health.blockedCidrs;
         if (!this.localMode) {
@@ -1856,8 +1907,213 @@ export abstract class BaseHttpGuestVmDriver {
   }
 }
 
-export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
+/**
+ * Shared intermediate base class for OCI container CLI drivers
+ * (`AppleContainerVmDriver` and `DockerVmDriver`).
+ */
+export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
+  protected abstract readonly stopCommandArgs: readonly string[];
+  protected abstract readonly removeCommandArgs: readonly string[];
+
+  protected abstract getContainerCliBin(): string;
+  protected abstract execContainerCli(args: string[], timeoutMs?: number): Promise<string>;
+  abstract buildContainerRunArgs(): string[];
+
+  protected buildSharedContainerEnvArgs(options: {
+    fallbackUid?: number;
+    fallbackGid?: number;
+    defaultChromiumLodpi: string;
+  }): string[] {
+    const args: string[] = [];
+    const hostUid =
+      typeof process.getuid === 'function' ? process.getuid() : options.fallbackUid;
+    const hostGid =
+      typeof process.getgid === 'function' ? process.getgid() : options.fallbackGid;
+    if (hostUid !== undefined) {
+      args.push('-e', `HI0_HOST_UID=${hostUid}`);
+    }
+    if (hostGid !== undefined) {
+      args.push('-e', `HI0_HOST_GID=${hostGid}`);
+    }
+    const lodpi =
+      (process.env.HI0_CHROMIUM_LODPI || options.defaultChromiumLodpi).trim() ||
+      options.defaultChromiumLodpi;
+    args.push('-e', `HI0_CHROMIUM_LODPI=${lodpi}`);
+    if (this.egressPolicy) {
+      args.push(
+        '-e',
+        `HI0_EGRESS_MODE=${this.egressPolicy.mode}`,
+        '-e',
+        `HI0_EGRESS_ALLOWED_DOMAINS=${this.egressPolicy.allowedDomains.join(',')}`,
+      );
+    }
+    for (const entry of this.buildEgressProxyEnvEntries()) {
+      args.push('-e', entry);
+    }
+    return args;
+  }
+
+  async checkContainerCli(): Promise<boolean> {
+    if (this.localMode) return true;
+    try {
+      await this.execContainerCli(['--version'], 8_000);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async hasImage(imageRef = this.image): Promise<boolean> {
+    if (this.localMode) return true;
+    try {
+      const out = await this.execContainerCli(['image', 'inspect', imageRef], 10_000);
+      const parsed = JSON.parse(out) as unknown[];
+      return Array.isArray(parsed) && parsed.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  protected async ensureGuestStartedUnlocked(): Promise<void> {
+    const wasRunning = await this.isVmRunning();
+    let already = wasRunning;
+    if (already) {
+      const mapped = await this.inspectRunningMappedPorts();
+      if (
+        !mapped ||
+        mapped.displayPort !== this.displayPort ||
+        mapped.launcherPort !== this.launcherPort
+      ) {
+        already = false;
+      }
+    }
+    if (already) {
+      const hostMountIdPath = join(this.appsDir, '.hi0-mount-id');
+      if (existsSync(hostMountIdPath)) {
+        try {
+          const expectedId = readFileSync(hostMountIdPath, 'utf8').trim();
+          const guestId = (
+            await this.execContainerCli(['exec', this.vmName, 'cat', '/opt/hi0-apps/.hi0-mount-id'], 8_000)
+          ).trim();
+          if (expectedId && guestId !== expectedId) {
+            already = false;
+          }
+        } catch {
+          already = false;
+        }
+      }
+    }
+    if (already && !this.hasPersistedLauncherToken) {
+      const existingHealth = await this.fetchGuestHealth();
+      if (existingHealth === null) {
+        already = false;
+      }
+    }
+    if (wasRunning && !already) {
+      try {
+        await this.execContainerCli([...this.stopCommandArgs, this.vmName], 15_000);
+      } catch {
+        // Ignore stop errors before forced remove
+      }
+    }
+    if (!already) {
+      try {
+        await this.execContainerCli([...this.removeCommandArgs, this.vmName], 15_000);
+      } catch {
+        // Ignore if not found
+      }
+      this.rotateLauncherToken();
+      this.writeLauncherSecretFile();
+      await this.refreshEgressProxyEndpoint();
+      try {
+        await this.execContainerCli(this.buildContainerRunArgs(), 60_000);
+      } catch (err) {
+        this.cleanupLauncherSecretFile();
+        throw err;
+      }
+    }
+  }
+
+  protected async stopAndRemoveGuestUnlocked(): Promise<void> {
+    this.cleanupLauncherSecretFile();
+    try {
+      await this.execContainerCli([...this.stopCommandArgs, this.vmName], 20_000);
+    } catch {
+      // Ignore if already stopped
+    }
+    try {
+      await this.execContainerCli([...this.removeCommandArgs, this.vmName], 15_000);
+    } catch {
+      // Ignore if already removed
+    }
+  }
+
+  protected async removeStoppedGuestUnlocked(): Promise<void> {
+    try {
+      await this.execContainerCli([...this.removeCommandArgs, this.vmName], 15_000);
+    } catch {
+      // Ignore if container does not exist yet
+    }
+  }
+
+  protected buildShellExecSpec(command: string, resolvedCwd: string): GuestExecSpec {
+    return {
+      command: this.getContainerCliBin(),
+      args: [
+        'exec',
+        '-u',
+        'root',
+        '-w',
+        resolvedCwd,
+        this.vmName,
+        ...buildGuestCapLockedUserExecArgs(['/bin/bash', '-lc', command]),
+      ],
+      env: this.env(),
+    };
+  }
+
+  protected buildGuestPythonExecSpec(pyScript: string, arg: string): GuestExecSpec {
+    return {
+      command: this.getContainerCliBin(),
+      args: [
+        'exec',
+        '-u',
+        'root',
+        this.vmName,
+        ...buildGuestCapLockedUserExecArgs(['python3', '-c', pyScript, arg]),
+      ],
+      env: this.env(),
+    };
+  }
+
+  buildGuestPythonSpawnSpec(
+    pythonArgs: readonly string[],
+    options?: GuestPythonSpawnOptions,
+  ): GuestExecSpec {
+    const args = ['exec'];
+    if (options?.interactive !== false) {
+      args.push('-i');
+    }
+    const targetUser = options?.user ?? 'root';
+    const defaultCwd = targetUser === 'root' ? '/' : '/workspace';
+    args.push('-u', 'root', '-w', options?.cwd || defaultCwd, this.vmName);
+    if (targetUser === 'root') {
+      args.push('python3', '-I', ...pythonArgs);
+    } else {
+      args.push(...buildGuestCapLockedUserExecArgs(['python3', ...pythonArgs]));
+    }
+    return {
+      command: this.getContainerCliBin(),
+      args,
+      env: this.env(),
+    };
+  }
+}
+
+export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
   readonly runtime = 'apple-container' as const;
+  protected readonly stopCommandArgs = ['stop'] as const;
+  protected readonly removeCommandArgs = ['delete'] as const;
 
   constructor(options: VmDriverOptions = {}) {
     super({
@@ -1866,9 +2122,20 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
     });
   }
 
+  protected getContainerCliBin(): string {
+    return 'container';
+  }
+
+  protected async execContainerCli(args: string[], timeoutMs = 60_000): Promise<string> {
+    const { stdout } = await execFileAsync('container', args, {
+      env: this.env(),
+      timeout: timeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    return stdout;
+  }
+
   buildContainerRunArgs(): string[] {
-    const hostUid = typeof process.getuid === 'function' ? process.getuid() : 501;
-    const hostGid = typeof process.getgid === 'function' ? process.getgid() : 20;
     const args = [
       'run',
       '-d',
@@ -1886,26 +2153,21 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
       `127.0.0.1:${this.displayPort}:48080`,
       '-p',
       `127.0.0.1:${this.launcherPort}:48081`,
-      '-e',
-      `HI0_HOST_UID=${hostUid}`,
-      '-e',
-      `HI0_HOST_GID=${hostGid}`,
-      '-e',
-      `HI0_CHROMIUM_LODPI=${(process.env.HI0_CHROMIUM_LODPI || '1').trim() || '1'}`,
-      ...(this.launcherToken ? ['-e', `HI0_LAUNCHER_TOKEN=${this.launcherToken}`] : []),
-      ...(this.egressPolicy
-        ? [
-            '-e',
-            `HI0_EGRESS_MODE=${this.egressPolicy.mode}`,
-            '-e',
-            `HI0_EGRESS_ALLOWED_DOMAINS=${this.egressPolicy.allowedDomains.join(',')}`,
-          ]
-        : []),
-      ...this.buildEgressProxyEnvEntries().flatMap((entry) => ['-e', entry]),
+      ...this.buildSharedContainerEnvArgs({
+        fallbackUid: 501,
+        fallbackGid: 20,
+        defaultChromiumLodpi: '1',
+      }),
       '--mount',
       `type=virtiofs,source=${this.workspaceDir},target=/workspace`,
       '--mount',
       `type=virtiofs,source=${this.appsDir},target=/opt/hi0-apps`,
+      ...(this.launcherToken
+        ? [
+            '--mount',
+            `type=virtiofs,source=${this.getLauncherSecretDirPath()},target=/run/hi0-launcher-secrets,readonly`,
+          ]
+        : []),
     ];
     for (const folder of this.linkedFolders) {
       if (!folder.hostPath || !folder.mountName || !existsSync(folder.hostPath)) continue;
@@ -1922,29 +2184,10 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
     return args;
   }
 
-  private async runContainer(args: string[], timeoutMs = 60_000): Promise<string> {
-    const { stdout } = await execFileAsync('container', args, {
-      env: this.env(),
-      timeout: timeoutMs,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    return stdout;
-  }
-
-  async checkContainerCli(): Promise<boolean> {
-    if (this.localMode) return true;
-    try {
-      await this.runContainer(['--version'], 8_000);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   async ensureSystemStarted(): Promise<void> {
     if (this.localMode) return;
     try {
-      await this.runContainer(['system', 'status'], 10_000);
+      await this.execContainerCli(['system', 'status'], 10_000);
       return;
     } catch {
       // System service is not running yet
@@ -1952,30 +2195,19 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
     let kernelPreinstalled = false;
     try {
       await ensureAppleContainerKernelFromMirror({
-        runContainer: (args, timeoutMs) => this.runContainer(args, timeoutMs),
+        runContainer: (args, timeoutMs) => this.execContainerCli(args, timeoutMs),
       });
       kernelPreinstalled = true;
     } catch {
       // Fall back to Apple container's built-in upstream kernel download below
     }
     const startFlag = kernelPreinstalled ? '--disable-kernel-install' : '--enable-kernel-install';
-    await this.runContainer(['system', 'start', startFlag], 180_000);
-  }
-
-  async hasImage(imageRef = this.image): Promise<boolean> {
-    if (this.localMode) return true;
-    try {
-      const out = await this.runContainer(['image', 'inspect', imageRef], 10_000);
-      const parsed = JSON.parse(out) as unknown[];
-      return Array.isArray(parsed) && parsed.length > 0;
-    } catch {
-      return false;
-    }
+    await this.execContainerCli(['system', 'start', startFlag], 180_000);
   }
 
   async loadImageArchive(tarPath: string): Promise<void> {
     if (this.localMode) return;
-    await this.runContainer(['image', 'load', '-i', tarPath], 300_000);
+    await this.execContainerCli(['image', 'load', '-i', tarPath], 300_000);
   }
 
   async isVmRunning(): Promise<boolean> {
@@ -1983,7 +2215,7 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
       return (await this.fetchGuestHealth()) !== null;
     }
     try {
-      const out = await this.runContainer(['list', '--format', 'json'], 10_000);
+      const out = await this.execContainerCli(['list', '--format', 'json'], 10_000);
       const parsed = JSON.parse(out) as Array<{
         id?: string;
         status?: string | { state?: string };
@@ -2004,7 +2236,7 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
       return { displayPort: this.displayPort, launcherPort: this.launcherPort };
     }
     try {
-      const out = await this.runContainer(['list', '--format', 'json'], 10_000);
+      const out = await this.execContainerCli(['list', '--format', 'json'], 10_000);
       const parsed = JSON.parse(out) as Array<{
         id?: string;
         status?: string | { state?: string };
@@ -2031,134 +2263,5 @@ export class AppleContainerVmDriver extends BaseHttpGuestVmDriver {
     } catch {
       return null;
     }
-  }
-
-  protected async ensureGuestStartedUnlocked(): Promise<void> {
-    const wasRunning = await this.isVmRunning();
-    let already = wasRunning;
-    if (already) {
-      const mapped = await this.inspectRunningMappedPorts();
-      if (
-        !mapped ||
-        mapped.displayPort !== this.displayPort ||
-        mapped.launcherPort !== this.launcherPort
-      ) {
-        already = false;
-      }
-    }
-    if (already) {
-      const hostMountIdPath = join(this.appsDir, '.hi0-mount-id');
-      if (existsSync(hostMountIdPath)) {
-        try {
-          const expectedId = readFileSync(hostMountIdPath, 'utf8').trim();
-          const guestId = (
-            await this.runContainer(['exec', this.vmName, 'cat', '/opt/hi0-apps/.hi0-mount-id'], 8_000)
-          ).trim();
-          if (expectedId && guestId !== expectedId) {
-            already = false;
-          }
-        } catch {
-          already = false;
-        }
-      }
-    }
-    if (already && !this.hasPersistedLauncherToken) {
-      const existingHealth = await this.fetchGuestHealth();
-      if (existingHealth === null) {
-        already = false;
-      }
-    }
-    if (wasRunning && !already) {
-      try {
-        await this.runContainer(['stop', this.vmName], 15_000);
-      } catch {
-        // Ignore stop errors before forced delete
-      }
-    }
-    if (!already) {
-      try {
-        await this.runContainer(['delete', this.vmName], 15_000);
-      } catch {
-        // Ignore if not found
-      }
-      this.rotateLauncherToken();
-      await this.refreshEgressProxyEndpoint();
-      await this.runContainer(this.buildContainerRunArgs(), 60_000);
-    }
-  }
-
-  protected async stopAndRemoveGuestUnlocked(): Promise<void> {
-    try {
-      await this.runContainer(['stop', this.vmName], 20_000);
-    } catch {
-      // Ignore if already stopped
-    }
-    try {
-      await this.runContainer(['delete', this.vmName], 15_000);
-    } catch {
-      // Ignore if already deleted
-    }
-  }
-
-  protected async removeStoppedGuestUnlocked(): Promise<void> {
-    try {
-      await this.runContainer(['delete', this.vmName], 15_000);
-    } catch {
-      // Ignore if container does not exist yet
-    }
-  }
-
-  protected buildShellExecSpec(command: string, resolvedCwd: string): GuestExecSpec {
-    return {
-      command: 'container',
-      args: [
-        'exec',
-        '-u',
-        'root',
-        '-w',
-        resolvedCwd,
-        this.vmName,
-        ...buildGuestCapLockedUserExecArgs(['/bin/bash', '-lc', command]),
-      ],
-      env: this.env(),
-    };
-  }
-
-  protected buildGuestPythonExecSpec(pyScript: string, arg: string): GuestExecSpec {
-    return {
-      command: 'container',
-      args: [
-        'exec',
-        '-u',
-        'root',
-        this.vmName,
-        ...buildGuestCapLockedUserExecArgs(['python3', '-c', pyScript, arg]),
-      ],
-      env: this.env(),
-    };
-  }
-
-  buildGuestPythonSpawnSpec(
-    pythonArgs: readonly string[],
-    options?: { cwd?: string; user?: 'root' | 'shelluser' | 'guiuser'; interactive?: boolean },
-  ): GuestExecSpec {
-    const args = ['exec'];
-    if (options?.interactive !== false) {
-      args.push('-i');
-    }
-    const requestedUser = options?.user ?? 'root';
-    const targetUser = requestedUser === 'shelluser' ? 'guiuser' : requestedUser;
-    const defaultCwd = targetUser === 'root' ? '/' : '/workspace';
-    args.push('-u', 'root', '-w', options?.cwd || defaultCwd, this.vmName);
-    if (targetUser === 'root') {
-      args.push('python3', '-I', ...pythonArgs);
-    } else {
-      args.push(...buildGuestCapLockedUserExecArgs(['python3', ...pythonArgs]));
-    }
-    return {
-      command: 'container',
-      args,
-      env: this.env(),
-    };
   }
 }

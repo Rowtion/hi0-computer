@@ -2204,6 +2204,428 @@ Exec={plain_bin} --foo %U
             self.assertEqual(env_missing["services"], [])
             self.assertEqual(env_missing["systemPackageCount"], 0)
 
+    def test_token_file_and_fd_loading_refuses_symlinks_and_scrubs_environ(self) -> None:
+        token_val = "file-loaded-secret-token-123456"
+        token_path = os.path.join(self.tmp.name, "launcher.token")
+        with open(token_path, "w", encoding="utf-8") as f:
+            f.write(token_val + "\n")
+        os.chmod(token_path, 0o600)
+
+        # Symlink target must be refused
+        symlink_path = os.path.join(self.tmp.name, "launcher-link.token")
+        os.symlink(token_path, symlink_path)
+        self.assertEqual(guest_launcher._read_token_file_no_symlink(symlink_path), "")
+
+        try:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HI0_LAUNCHER_TOKEN_FILE": token_path,
+                    "HI0_LAUNCHER_TOKEN_UNLINK": "1",
+                    "HI0_LAUNCHER_TOKEN": "should-be-scrubbed",
+                },
+            ):
+                loaded = guest_launcher.init_launcher_token()
+                self.assertEqual(loaded, token_val)
+                self.assertNotIn("HI0_LAUNCHER_TOKEN", os.environ)
+                self.assertNotIn("HI0_LAUNCHER_TOKEN_FILE", os.environ)
+                self.assertNotIn("HI0_LAUNCHER_TOKEN_UNLINK", os.environ)
+                self.assertFalse(os.path.exists(token_path), "Token file must be unlinked when unlink=1")
+
+            # FD loading reads token from pipe and closes FD
+            r_fd, w_fd = os.pipe()
+            os.write(w_fd, b"fd-secret-token-789\n")
+            os.close(w_fd)
+            with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN_FD": str(r_fd)}):
+                loaded_fd = guest_launcher.init_launcher_token()
+                self.assertEqual(loaded_fd, "fd-secret-token-789")
+                self.assertNotIn("HI0_LAUNCHER_TOKEN_FD", os.environ)
+        finally:
+            guest_launcher.reset_launcher_token_cache()
+
+    def test_auth_proxy_unix_backend_so_peercred_and_proc_environ_isolation(self) -> None:
+        import socket
+        import subprocess
+        import time
+
+        token_val = "proxy-secret-token-abcdef0123456789"
+        sock_path = os.path.join(self.tmp.name, "backend.sock")
+        seen_headers: list[dict[str, str]] = []
+
+        class RecordingBackendHandler(guest_launcher.Handler):
+            def do_GET(self) -> None:
+                if not self._authorize_request():
+                    return
+                seen_headers.append({k.lower(): v for k, v in self.headers.items()})
+                self._send_json(200, {"ok": True, "waylandReady": True})
+
+        backend_srv = guest_launcher.ThreadingUnixStreamHTTPServer(sock_path, RecordingBackendHandler)
+        backend_srv.allowed_peer_uid = os.geteuid()
+        backend_thread = threading.Thread(target=backend_srv.serve_forever, daemon=True)
+        backend_thread.start()
+
+        proxy_srv = ThreadingHTTPServer(("127.0.0.1", 0), guest_launcher.AuthProxyHandler)
+        proxy_srv.daemon_threads = True
+        setattr(proxy_srv, "backend_socket", sock_path)
+        proxy_port = proxy_srv.server_address[1]
+        proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+        proxy_thread.start()
+
+        token_path = os.path.join(self.tmp.name, "proxy.token")
+        with open(token_path, "w", encoding="utf-8") as f:
+            f.write(token_val + "\n")
+        os.chmod(token_path, 0o600)
+
+        try:
+            guest_launcher.init_launcher_token(token_file=token_path, unlink=True)
+            self.assertFalse(os.path.exists(token_path))
+
+            # Unauthenticated request -> 403
+            with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
+                urllib.request.urlopen(f"http://127.0.0.1:{proxy_port}/health", timeout=5)
+            self.assertEqual(ctx_unauth.exception.code, 403)
+
+            # Authenticated request -> 200 and X-Hi0-Launcher-Token stripped before reaching backend
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{proxy_port}/health",
+                headers={"X-Hi0-Launcher-Token": token_val},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                payload = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(payload["ok"])
+            self.assertEqual(len(seen_headers), 1)
+            self.assertNotIn("x-hi0-launcher-token", seen_headers[0])
+
+            # Backend Unix socket rejects mismatched SO_PEERCRED UID with 403
+            if hasattr(socket, "SO_PEERCRED"):
+                backend_srv.allowed_peer_uid = os.geteuid() + 1
+                conn = guest_launcher._UnixHTTPConnection(sock_path, timeout=5)
+                try:
+                    conn.request("GET", "/health")
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 403)
+                finally:
+                    conn.close()
+        finally:
+            guest_launcher.reset_launcher_token_cache()
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+            backend_srv.shutdown()
+            backend_srv.server_close()
+
+        # Live subprocess check: spawned guest_launcher.py with HI0_LAUNCHER_TOKEN_FILE has NO
+        # HI0_LAUNCHER_TOKEN in /proc/<pid>/environ and enforces token auth over HTTP
+        live_token = "live-procfs-canary-token-9876543210"
+        live_tok_file = os.path.join(self.tmp.name, "live.token")
+        with open(live_tok_file, "w", encoding="utf-8") as f:
+            f.write(live_token + "\n")
+        os.chmod(live_tok_file, 0o600)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            live_port = s.getsockname()[1]
+
+        child_env = {k: v for k, v in os.environ.items() if k != "HI0_LAUNCHER_TOKEN"}
+        child_env["HI0_GUEST_LAUNCHER_PORT"] = str(live_port)
+        child_env["HI0_LAUNCHER_TOKEN_FILE"] = live_tok_file
+        child_env["HI0_LAUNCHER_TOKEN_UNLINK"] = "1"
+        launcher_script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "guest_launcher.py")
+        proc = subprocess.Popen(
+            [sys.executable, launcher_script],
+            env=child_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            # Wait for server to bind
+            deadline = time.monotonic() + 5.0
+            ready = False
+            while time.monotonic() < deadline:
+                try:
+                    urllib.request.urlopen(f"http://127.0.0.1:{live_port}/health", timeout=1)
+                except urllib.error.HTTPError as err:
+                    if err.code == 403:
+                        ready = True
+                        break
+                except OSError:
+                    time.sleep(0.05)
+            self.assertTrue(ready, "Standalone guest_launcher.py did not start and return 403 unauthenticated")
+
+            # Verify /proc/<pid>/environ does NOT contain HI0_LAUNCHER_TOKEN or the token value
+            proc_env_path = f"/proc/{proc.pid}/environ"
+            if os.path.exists(proc_env_path):
+                with open(proc_env_path, "rb") as f:
+                    raw_env = f.read().decode("utf-8", errors="ignore")
+                self.assertNotIn("HI0_LAUNCHER_TOKEN=", raw_env)
+                self.assertNotIn(live_token, raw_env)
+
+            # Verify authenticated request succeeds
+            ok_req = urllib.request.Request(
+                f"http://127.0.0.1:{live_port}/health",
+                headers={"X-Hi0-Launcher-Token": live_token},
+            )
+            with urllib.request.urlopen(ok_req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    def test_atspi_observe_budgets_modal_scans_and_caches_dbus_queries(self) -> None:
+        import time as _time
+
+        FakeAcc, make_atspi = self._make_atspi_stubs()
+
+        class InstrumentedAcc(FakeAcc):
+            def __init__(self, counter: dict[str, int], *args, delay_sec: float = 0.0, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._counter = counter
+                self._delay_sec = delay_sec
+                self.method_calls: dict[str, int] = {}
+
+            def _bump(self, method: str) -> None:
+                self._counter[method] = self._counter.get(method, 0) + 1
+                self._counter["__total__"] = self._counter.get("__total__", 0) + 1
+                self.method_calls[method] = self.method_calls.get(method, 0) + 1
+                if self._delay_sec > 0:
+                    _time.sleep(self._delay_sec)
+
+            def get_role_name(self) -> str:
+                self._bump("get_role_name")
+                return super().get_role_name()
+
+            def get_name(self) -> str:
+                self._bump("get_name")
+                return super().get_name()
+
+            def get_description(self) -> str:
+                self._bump("get_description")
+                return super().get_description()
+
+            def get_state_set(self):
+                self._bump("get_state_set")
+                return super().get_state_set()
+
+            def get_child_count(self) -> int:
+                self._bump("get_child_count")
+                return super().get_child_count()
+
+            def get_child_at_index(self, i: int):
+                self._bump("get_child_at_index")
+                return super().get_child_at_index(i)
+
+            def get_component_iface(self):
+                self._bump("get_component_iface")
+                return super().get_component_iface()
+
+            def get_text_iface(self):
+                self._bump("get_text_iface")
+                return super().get_text_iface()
+
+            def get_action_iface(self):
+                self._bump("get_action_iface")
+                return super().get_action_iface()
+
+            def get_process_id(self) -> int:
+                self._bump("get_process_id")
+                return super().get_process_id()
+
+        def build_tree(counter: dict[str, int], fanout: int, depth: int, delay_sec: float = 0.0, prefix: str = "L"):
+            if depth == 1:
+                return [
+                    InstrumentedAcc(
+                        counter,
+                        "push button",
+                        f"{prefix}-Btn-{i}",
+                        bounds=(10, 10 + i * 24, 80, 22),
+                        actions=["click"],
+                        delay_sec=delay_sec,
+                    )
+                    for i in range(fanout)
+                ]
+            return [
+                InstrumentedAcc(
+                    counter,
+                    "panel",
+                    "",
+                    bounds=(0, 0, 800, 600),
+                    children=build_tree(counter, fanout, depth - 1, delay_sec=delay_sec, prefix=f"{prefix}{i}"),
+                    delay_sec=delay_sec,
+                )
+                for i in range(fanout)
+            ]
+
+        bridge = guest_launcher.AtspiBridge()
+
+        # 1. Wide 12x12x12 tree with slow D-Bus calls MUST respect timeout_sec inside _find_in_window_modal_dialogs
+        wide_counts: dict[str, int] = {}
+        wide_win = InstrumentedAcc(
+            wide_counts,
+            "frame",
+            "Wide App",
+            bounds=(0, 0, 800, 600),
+            children=build_tree(wide_counts, 12, 3, delay_sec=0.0005),
+            delay_sec=0.0005,
+        )
+        wide_app = InstrumentedAcc(wide_counts, "application", "wide-app", children=[wide_win], delay_sec=0.0005)
+        wide_desktop = InstrumentedAcc(wide_counts, "desktop frame", "main", children=[wide_app], delay_sec=0.0005)
+        bridge._atspi = make_atspi(wide_desktop)
+
+        t0 = _time.monotonic()
+        obs_wide_timeout = bridge.observe(app_filter="wide-app", timeout_sec=0.05)
+        elapsed_wide = _time.monotonic() - t0
+        self.assertTrue(obs_wide_timeout["truncated"])
+        self.assertIn("timeout", obs_wide_timeout["truncatedReasons"])
+        self.assertLess(elapsed_wide, 0.25, f"observe overran timeout_sec=0.05 (took {elapsed_wide:.3f}s)")
+        self.assertLess(wide_counts["__total__"], 500)
+
+        # 2. Wide 12x12x12 tree without timeout MUST cap modal probes and still walk_bfs to return controls
+        fast_wide_counts: dict[str, int] = {}
+        fast_wide_win = InstrumentedAcc(
+            fast_wide_counts,
+            "frame",
+            "Wide Fast",
+            bounds=(0, 0, 800, 600),
+            children=build_tree(fast_wide_counts, 12, 3),
+        )
+        fast_wide_app = InstrumentedAcc(fast_wide_counts, "application", "wide-fast", children=[fast_wide_win])
+        fast_wide_desktop = InstrumentedAcc(fast_wide_counts, "desktop frame", "main", children=[fast_wide_app])
+        bridge._atspi = make_atspi(fast_wide_desktop)
+        obs_wide_fast = bridge.observe(app_filter="wide-fast", max_nodes=40, timeout_sec=2.0)
+        self.assertEqual(len(obs_wide_fast["nodes"]), 40)
+        self.assertNotIn("timeout", obs_wide_fast["truncatedReasons"])
+
+        # 3. 2-window 6x6x6 layout tree: verify call-local caching & pure layout query deferral
+        layout_counts: dict[str, int] = {}
+        deep_panel_child = InstrumentedAcc(
+            layout_counts,
+            "push button",
+            "Deep Action",
+            bounds=(20, 20, 90, 24),
+            actions=["click"],
+        )
+        deep_pure_panel = InstrumentedAcc(
+            layout_counts,
+            "panel",
+            "Hidden Layout Label",
+            bounds=(0, 0, 800, 600),
+            children=[deep_panel_child],
+        )
+        focusable_panel = InstrumentedAcc(
+            layout_counts,
+            "panel",
+            "Focusable Custom Widget",
+            states=["showing", "visible", "enabled", "focusable"],
+            bounds=(20, 60, 120, 30),
+        )
+        non_showing_btn = InstrumentedAcc(
+            layout_counts,
+            "push button",
+            "Unmapped Button",
+            states=["visible", "enabled"],
+            bounds=(0, 0, 0, 0),
+            actions=["click"],
+        )
+        clickable_deep_panel = InstrumentedAcc(
+            layout_counts,
+            "panel",
+            "Clickable Layout",
+            bounds=(20, 96, 120, 30),
+            actions=["click"],
+        )
+        depth2_panel = InstrumentedAcc(
+            layout_counts,
+            "panel",
+            "Top Section",
+            bounds=(0, 0, 800, 600),
+            children=[deep_pure_panel, focusable_panel, non_showing_btn, clickable_deep_panel],
+        )
+        layout_children = [depth2_panel, *build_tree(layout_counts, 6, 3)]
+        win_main = InstrumentedAcc(
+            layout_counts,
+            "frame",
+            "Primary Workspace",
+            states=["showing", "visible", "active", "enabled"],
+            bounds=(0, 0, 800, 600),
+            children=layout_children,
+        )
+        win_secondary = InstrumentedAcc(
+            layout_counts,
+            "frame",
+            "Secondary Workspace",
+            bounds=(0, 0, 800, 600),
+            children=build_tree(layout_counts, 6, 2),
+        )
+        other_app = InstrumentedAcc(layout_counts, "application", "other-app", pid=999, children=[])
+        target_app = InstrumentedAcc(layout_counts, "application", "layout-app", pid=4321, children=[win_main, win_secondary])
+        layout_desktop = InstrumentedAcc(layout_counts, "desktop frame", "main", children=[other_app, target_app])
+        bridge._atspi = make_atspi(layout_desktop)
+
+        # Trigger PID miss -> name miss -> window_title fallback pass to verify single desktop enumeration
+        obs_layout = bridge.observe(app_filter="unmatched-name", window_title="Primary Workspace", pid=1111, max_nodes=80)
+        layout_names = [n["name"] for n in obs_layout["nodes"]]
+        self.assertEqual(len(obs_layout["nodes"]), 80)
+        self.assertIn("Deep Action", layout_names)
+        self.assertIn("Focusable Custom Widget", layout_names)
+        self.assertIn("Top Section", layout_names)
+        self.assertNotIn("Hidden Layout Label", layout_names)
+        self.assertNotIn("Unmapped Button", layout_names)
+
+        # Desktop enumerated once across PID, name, and window-title passes
+        self.assertEqual(layout_desktop.method_calls.get("get_child_at_index", 0), 2)
+        # Window metadata queried at most once per proxy across _win_priority, modal filter, and walk_bfs
+        self.assertEqual(win_main.method_calls.get("get_state_set", 0), 1)
+        self.assertEqual(win_main.method_calls.get("get_role_name", 0), 1)
+        self.assertEqual(win_main.method_calls.get("get_component_iface", 0), 1)
+        self.assertEqual(win_main.method_calls.get("get_child_count", 0), 1)
+        # Pure layout container at depth > 2 skipped expensive interface queries
+        self.assertEqual(deep_pure_panel.method_calls.get("get_name", 0), 0)
+        self.assertEqual(deep_pure_panel.method_calls.get("get_action_iface", 0), 0)
+        self.assertEqual(deep_pure_panel.method_calls.get("get_text_iface", 0), 0)
+        # Non-showing node without query skipped expensive interface queries
+        self.assertEqual(non_showing_btn.method_calls.get("get_name", 0), 0)
+        self.assertEqual(non_showing_btn.method_calls.get("get_action_iface", 0), 0)
+        self.assertEqual(non_showing_btn.method_calls.get("get_text_iface", 0), 0)
+        # Overall D-Bus call count stays well below uncached/undeferred baseline
+        self.assertLess(layout_counts["__total__"], 1500)
+
+        # 4. Query search MUST bypass both pure-layout and non-showing skips
+        obs_query_panel = bridge.observe(app_filter="layout-app", query="Clickable Layout")
+        self.assertEqual([n["name"] for n in obs_query_panel["nodes"]], ["Clickable Layout"])
+        self.assertGreater(deep_pure_panel.method_calls.get("get_name", 0), 0)
+        obs_query_hidden = bridge.observe(app_filter="layout-app", query="Unmapped Button")
+        self.assertEqual([n["name"] for n in obs_query_hidden["nodes"]], ["Unmapped Button"])
+
+        # 5. Nested modal dialog detection remains intact with caching + probe cap
+        modal_ok = InstrumentedAcc(layout_counts, "push button", "Confirm Modal", bounds=(100, 100, 80, 28), actions=["click"])
+        nested_modal = InstrumentedAcc(
+            layout_counts,
+            "dialog",
+            "Nested Confirm",
+            states=["showing", "visible", "modal"],
+            bounds=(50, 50, 300, 200),
+            children=[modal_ok],
+        )
+        modal_host = InstrumentedAcc(
+            layout_counts,
+            "frame",
+            "Editor",
+            bounds=(0, 0, 800, 600),
+            children=[deep_panel_child, nested_modal],
+        )
+        modal_app = InstrumentedAcc(layout_counts, "application", "modal-app", children=[modal_host])
+        modal_desktop = InstrumentedAcc(layout_counts, "desktop frame", "main", children=[modal_app])
+        bridge._atspi = make_atspi(modal_desktop)
+        obs_modal = bridge.observe(app_filter="modal-app")
+        self.assertTrue(obs_modal["modalBlocking"])
+        self.assertEqual(obs_modal.get("modalTitle"), "Nested Confirm")
+        self.assertIn("Confirm Modal", [n["name"] for n in obs_modal["nodes"]])
+        self.assertNotIn("Deep Action", [n["name"] for n in obs_modal["nodes"]])
+
 
 if __name__ == "__main__":
     unittest.main()

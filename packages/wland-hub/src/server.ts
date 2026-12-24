@@ -179,7 +179,11 @@ import {
   toPublicOsUser,
   type OsUserTrustLevel,
 } from './users.js';
-import { computeDynamicResourceQuota, type GuestAppInfo } from './vm-driver.js';
+import {
+  computeDynamicResourceQuota,
+  type GuestAppInfo,
+  type GuestPythonSpawnOptions,
+} from './vm-driver.js';
 import { WslRuntimeInstaller } from './wsl-runtime-installer.js';
 
 export { computeExternalAgentIdleYieldMs, type ExternalAgentIdleYieldContext };
@@ -342,7 +346,7 @@ export type VmController = McpVmController & {
   isVmRunning?: () => Promise<boolean>;
   buildGuestPythonSpawnSpec?: (
     pythonArgs: readonly string[],
-    options?: { cwd?: string; user?: 'root' | 'guiuser'; interactive?: boolean },
+    options?: GuestPythonSpawnOptions,
   ) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   buildCodeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   installWslEngine?: (opts?: { preDownloadedMsiPath?: string }) => Promise<{ ok: boolean; needsReboot: boolean; output: string }>;
