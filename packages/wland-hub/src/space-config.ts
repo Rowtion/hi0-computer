@@ -14,6 +14,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
   writeSync,
   type Stats,
@@ -382,64 +383,6 @@ function resolveSharedTargetPath(rootDir: string, targetPath: string): { rootRea
     ? resolve(rootReal, relative(rootResolved, candidateAbs))
     : resolve(rootReal, targetPath);
   return { rootReal, full };
-}
-
-/**
- * Safely read a regular file inside a guest-shared host directory (`O_NOFOLLOW` + `lstatSync` +
- * ancestor `realpathSync` confinement), rejecting symlinks (including intermediate symlink dirs).
- */
-export function safeReadSharedFile(
-  rootDir: string,
-  targetPath: string,
-  options?: { maxBytes?: number },
-): Buffer {
-  const { rootReal, full } = resolveSharedTargetPath(rootDir, targetPath);
-  if (
-    !isPathEqualOrInside(full, rootReal) ||
-    normalizeComparablePath(full) === normalizeComparablePath(rootReal)
-  ) {
-    throw Object.assign(new Error('Target path escapes shared root directory'), { code: 'EACCES' });
-  }
-  assertSafeSharedAncestors(rootReal, dirname(full), false);
-  const lst = lstatSync(full, { bigint: true });
-  if (lst.isSymbolicLink()) {
-    throw Object.assign(new Error('Refusing to read symbolic link in shared directory'), { code: 'ELOOP' });
-  }
-  if (!lst.isFile()) {
-    throw Object.assign(new Error('Shared read target is not a regular file'), { code: 'EISDIR' });
-  }
-  const lstSize = Number(lst.size);
-  if (options?.maxBytes !== undefined && lstSize > options.maxBytes) {
-    throw Object.assign(new Error(`Shared file exceeds maxBytes (${options.maxBytes})`), { code: 'EFBIG' });
-  }
-  const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
-  const fd = openSync(full, openFlags);
-  try {
-    const fst = fstatSync(fd, { bigint: true });
-    // On Windows NTFS, libuv path-based lstatSync and handle-based fstatSync can report
-    // different `dev` values; compare 64-bit NTFS FileId (`ino`) and re-verify !isSymbolicLink().
-    const sameIdentity =
-      process.platform === 'win32'
-        ? (lst.ino === 0n || fst.ino === 0n || fst.ino === lst.ino) && !lstatSync(full).isSymbolicLink()
-        : fst.ino === lst.ino && fst.dev === lst.dev;
-    if (!fst.isFile() || !sameIdentity) {
-      throw Object.assign(new Error('Shared file changed type/inode during open'), { code: 'EACCES' });
-    }
-    const fileSize = Number(fst.size);
-    if (options?.maxBytes !== undefined && fileSize > options.maxBytes) {
-      throw Object.assign(new Error(`Shared file exceeds maxBytes (${options.maxBytes})`), { code: 'EFBIG' });
-    }
-    const buf = Buffer.allocUnsafe(fileSize);
-    let offset = 0;
-    while (offset < fileSize) {
-      const n = readSync(fd, buf, offset, fileSize - offset, offset);
-      if (n <= 0) break;
-      offset += n;
-    }
-    return offset === fileSize ? buf : buf.subarray(0, offset);
-  } finally {
-    closeSync(fd);
-  }
 }
 
 /**
@@ -1122,6 +1065,65 @@ export function writeWorkspaceSubpathNoSymlink(
     return opened.filePath;
   } finally {
     closeSync(opened.fd);
+  }
+}
+
+/**
+ * Safely unlink a regular file at `rootDir/<relSegments>` without following any symlink
+ * ancestor or leaf, and without creating missing directories. Returns `true` if a file was
+ * removed, or `false` if any path component did not exist.
+ */
+export function unlinkWorkspaceSubpathNoSymlink(
+  rootDir: string,
+  relSegments: readonly string[],
+): boolean {
+  if (relSegments.length === 0) {
+    throw new Error('relSegments must not be empty');
+  }
+  const root = resolve(rootDir);
+  const rootStat = lstatOrNull(root);
+  if (!rootStat) {
+    return false;
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error(`ELOOP: Workspace root is a symlink or non-directory: ${root}`);
+  }
+
+  let cur = root;
+  for (const seg of relSegments.slice(0, -1)) {
+    if (!seg || seg === '.' || seg === '..' || seg.includes('/') || seg.includes('\\')) {
+      throw new Error(`Invalid workspace subpath segment: ${seg}`);
+    }
+    cur = join(cur, seg);
+    const st = lstatOrNull(cur);
+    if (!st) {
+      return false;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`ELOOP: Refusing symlink or non-directory in workspace subpath: ${cur}`);
+    }
+  }
+
+  const leaf = relSegments[relSegments.length - 1];
+  if (!leaf || leaf === '.' || leaf === '..' || leaf.includes('/') || leaf.includes('\\')) {
+    throw new Error(`Invalid workspace filename: ${leaf}`);
+  }
+  const filePath = join(cur, leaf);
+  const leafStat = lstatOrNull(filePath);
+  if (!leafStat) {
+    return false;
+  }
+  if (leafStat.isSymbolicLink() || leafStat.isDirectory()) {
+    throw new Error(`ELOOP: Refusing to unlink symlink or directory: ${filePath}`);
+  }
+  try {
+    unlinkSync(filePath);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return false;
+    }
+    throw err;
   }
 }
 

@@ -223,8 +223,8 @@ test('inspectUninstallPlan and executeUninstall cleanly remove macOS runtime, MC
 
     assert.equal(realRes.ok, true);
     assert.equal(realRes.willQuit, true);
-    assert.ok(calls.some((c) => c.file === 'container' && c.args.join(' ') === 'stop hi0-computer'));
-    assert.ok(calls.some((c) => c.file === 'container' && c.args.join(' ') === 'delete hi0-computer'));
+    assert.ok(calls.some((c) => c.file === 'container' && c.args.join(' ') === 'stop -t 5 hi0-computer'));
+    assert.ok(calls.some((c) => c.file === 'container' && c.args.join(' ') === 'delete --force hi0-computer'));
     assert.ok(calls.some((c) => c.file === 'container' && c.args.join(' ') === 'image delete hi0-runtime:v1'));
     assert.ok(calls.some((c) => c.file === 'container' && c.args.join(' ') === 'system stop'));
 

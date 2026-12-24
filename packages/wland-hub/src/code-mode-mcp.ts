@@ -46,7 +46,13 @@ export const CODE_MODE_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] 
         },
         includeSdk: {
           type: 'boolean',
-          description: 'Include compact hi0 Python/JS SDK reference (default true on first call).',
+          description:
+            'Include compact hi0 Python/JS SDK reference (defaults to true for external MCP clients, false for built-in Managed Agent calls).',
+        },
+        includeWindows: {
+          type: 'boolean',
+          description:
+            'Include raw windows objects alongside compact windowsText (defaults to false).',
         },
         workspacePath: {
           type: 'string',
@@ -207,8 +213,4 @@ export function buildMcpServerInstructions(ctx: McpInstructionsContext = {}): st
   );
 
   return parts.join(' ');
-}
-
-export function getCodeModeInstructions(): string {
-  return buildMcpServerInstructions();
 }

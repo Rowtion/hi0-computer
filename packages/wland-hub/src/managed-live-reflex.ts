@@ -6,6 +6,7 @@ import type {
 } from '@hi0/managed-agent';
 import type { McpToolName } from '@hi0/protocol';
 import { isExplicitPrivacyTakeoverActive, type ArbiterSnapshot } from './arbiter.js';
+import { raceWithTimeout, withTimeoutOrNull } from './async-timeout.js';
 import { redactSecretText } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import {
@@ -83,6 +84,8 @@ export interface LiveReflexActuatorDeps {
   postActionSettleMs?: number;
   /** Optional search engine query URL prefix override (defaults to `https://duckduckgo.com/?q=`). */
   searchBaseUrl?: string;
+  /** Maximum milliseconds to wait for `Runtime.evaluate` probes in `evalCdpJson` (default 1500ms). */
+  cdpEvalTimeoutMs?: number;
 }
 
 export interface LiveReflexActuators {
@@ -433,10 +436,96 @@ const PROBE_INTERACTIVE_STATE_EXPR = `(() => {
   };
 })()`;
 
+export const DEFAULT_CDP_EVAL_TIMEOUT_MS = 1_500;
+
+async function evalCdpJsonWithTimeout<T = unknown>(
+  cdpCommand: <R = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+    targetId?: string,
+  ) => Promise<CdpCommandResult<R>>,
+  expression: string,
+  targetId?: string,
+  timeoutMs = DEFAULT_CDP_EVAL_TIMEOUT_MS,
+): Promise<T | null> {
+  try {
+    const res = await withTimeoutOrNull(
+      cdpCommand<{
+        result?: { value?: T };
+        exceptionDetails?: { text?: string };
+      }>(
+        'Runtime.evaluate',
+        {
+          expression,
+          returnByValue: true,
+          awaitPromise: true,
+        },
+        targetId,
+      ),
+      timeoutMs,
+    );
+    if (!res || !res.ok || res.result?.exceptionDetails) {
+      return null;
+    }
+    return (res.result?.result?.value as T | undefined) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export { evalCdpJsonWithTimeout as evalCdpJson };
+
+async function racePageNavigate(
+  cdpCommand: <R = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+    targetId?: string,
+  ) => Promise<CdpCommandResult<R>>,
+  url: string,
+  targetId: string,
+  timeoutMs: number,
+): Promise<
+  | { kind: 'done'; res: CdpCommandResult<{ errorText?: string }> }
+  | { kind: 'timeout' }
+> {
+  let navPromise: Promise<CdpCommandResult<{ errorText?: string }>>;
+  try {
+    navPromise = cdpCommand<{ errorText?: string }>('Page.navigate', { url }, targetId);
+  } catch (err) {
+    return {
+      kind: 'done',
+      res: {
+        ok: false,
+        error: redactSecretText(err instanceof Error ? err.message : String(err)),
+      },
+    };
+  }
+
+  const outcome = await raceWithTimeout(navPromise, timeoutMs, {
+    onLateRejection: (err) => {
+      const msg = redactSecretText(err instanceof Error ? err.message : String(err));
+      console.warn(`[hi0-reflex] late Page.navigate rejection targetId=${targetId} error=${msg}`);
+    },
+  });
+
+  if (outcome.status === 'resolved') {
+    return { kind: 'done', res: outcome.value };
+  }
+  if (outcome.status === 'rejected') {
+    const msg = redactSecretText(
+      outcome.error instanceof Error ? outcome.error.message : String(outcome.error),
+    );
+    return {
+      kind: 'done',
+      res: { ok: false, error: msg },
+    };
+  }
+  return { kind: 'timeout' };
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolveSleep) => {
-    const timer = setTimeout(resolveSleep, ms);
-    timer.unref?.();
+    setTimeout(resolveSleep, ms);
   });
 }
 
@@ -884,7 +973,12 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
     return null;
   };
 
-  const evalCdpJson = async <T = unknown>(
+  const cdpEvalTimeoutMs = Math.max(
+    10,
+    Math.floor(deps.cdpEvalTimeoutMs ?? DEFAULT_CDP_EVAL_TIMEOUT_MS),
+  );
+
+  const evalCdpJson = <T = unknown>(
     cdpCommand: <R = unknown>(
       method: string,
       params?: Record<string, unknown>,
@@ -892,28 +986,8 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
     ) => Promise<CdpCommandResult<R>>,
     expression: string,
     targetId?: string,
-  ): Promise<T | null> => {
-    try {
-      const res = await cdpCommand<{
-        result?: { value?: T };
-        exceptionDetails?: { text?: string };
-      }>(
-        'Runtime.evaluate',
-        {
-          expression,
-          returnByValue: true,
-          awaitPromise: true,
-        },
-        targetId,
-      );
-      if (!res.ok || res.result?.exceptionDetails) {
-        return null;
-      }
-      return (res.result?.result?.value as T | undefined) ?? null;
-    } catch {
-      return null;
-    }
-  };
+  ): Promise<T | null> =>
+    evalCdpJsonWithTimeout<T>(cdpCommand, expression, targetId, cdpEvalTimeoutMs);
 
   const probeInteractivePage = async (
     cdpCommand: <R = unknown>(
@@ -1095,16 +1169,12 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
               if (!opts.background) {
                 await cdpBackend.activateTab(reusableTarget.targetId);
               }
-              const navOutcome = await Promise.race([
-                cdpBackend
-                  .cdpCommand<{ errorText?: string }>(
-                    'Page.navigate',
-                    { url: normalizedUrl },
-                    reusableTarget.targetId,
-                  )
-                  .then((res) => ({ kind: 'done' as const, res })),
-                sleep(650).then(() => ({ kind: 'timeout' as const })),
-              ]);
+              const navOutcome = await racePageNavigate(
+                cdpBackend.cdpCommand,
+                normalizedUrl,
+                reusableTarget.targetId,
+                650,
+              );
               if (navOutcome.kind === 'done') {
                 if (!navOutcome.res.ok) {
                   return {
@@ -1199,16 +1269,12 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
               }
 
               // Fallback when a minimal CDP mock does not implement Target.createTarget
-              const navOutcome = await Promise.race([
-                cdpBackend
-                  .cdpCommand<{ errorText?: string }>(
-                    'Page.navigate',
-                    { url: normalizedUrl },
-                    primary.targetId,
-                  )
-                  .then((res) => ({ kind: 'done' as const, res })),
-                sleep(650).then(() => ({ kind: 'timeout' as const })),
-              ]);
+              const navOutcome = await racePageNavigate(
+                cdpBackend.cdpCommand,
+                normalizedUrl,
+                primary.targetId,
+                650,
+              );
               if (navOutcome.kind === 'done') {
                 if (!navOutcome.res.ok) {
                   return {
@@ -1369,12 +1435,12 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           }
           const cdpBackend = resolveCdpBackend();
           if (!cdpBackend) return false;
-          const navOutcome = await Promise.race([
-            cdpBackend
-              .cdpCommand<{ errorText?: string }>('Page.navigate', { url: nextUrl }, targetId)
-              .then((res) => ({ kind: 'done' as const, res })),
-            sleep(750).then(() => ({ kind: 'timeout' as const })),
-          ]);
+          const navOutcome = await racePageNavigate(
+            cdpBackend.cdpCommand,
+            nextUrl,
+            targetId,
+            750,
+          );
           if (navOutcome.kind === 'done') {
             return Boolean(navOutcome.res.ok && !navOutcome.res.result?.errorText);
           }
