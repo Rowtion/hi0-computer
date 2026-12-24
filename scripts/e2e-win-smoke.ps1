@@ -63,6 +63,14 @@ foreach ($required in @($Hi0Exe, $UpdaterExe, $UninstallExe, $BundledNode, $Bund
     throw "Expected installed file missing: $required"
   }
 }
+foreach ($forbidden in @(
+  (Join-Path $InstallDir 'runtime\packages\wland-hub\dist\dist'),
+  (Join-Path $InstallDir 'runtime\packages\mcp-server\dist\dist')
+)) {
+  if (Test-Path $forbidden) {
+    throw "Unexpected nested dist directory found after install: $forbidden"
+  }
+}
 $reg = Get-ItemProperty -Path $RegKey -ErrorAction Stop
 if ($reg.DisplayName -ne 'Hi0 Computer') {
   throw "Unexpected Uninstall DisplayName: $($reg.DisplayName)"
