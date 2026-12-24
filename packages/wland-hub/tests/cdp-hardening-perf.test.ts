@@ -1140,3 +1140,412 @@ test('ui_observe passes includeTextSample=false in compact mode and preserves re
   assert.ok(fullData.textSample);
   assert.equal(fullData.textSample?.includes('sk-1234567890abcdef1234567890abcdef'), false);
 });
+
+type FakeDomEl = {
+  tagName: string;
+  id: string;
+  textContent: string;
+  children: unknown[];
+  ownerDocument: FakeDomRoot;
+  shadowRoot?: FakeDomRoot;
+  contentDocument?: FakeDomRoot;
+  getAttribute: (attr: string) => string | null;
+  hasAttribute: (attr: string) => boolean;
+  getBoundingClientRect: () => { left: number; top: number; right: number; bottom: number; width: number; height: number };
+  getRootNode: () => FakeDomRoot;
+  readonly innerText: string;
+};
+
+type FakeDomRoot = {
+  defaultView?: {
+    getComputedStyle: (el: FakeDomEl) => Record<string, string | undefined>;
+  };
+  title?: string;
+  body?: null;
+  documentElement?: null;
+  starQueryCount: number;
+  querySelector: (sel: string) => FakeDomEl | null;
+  querySelectorAll: (sel: string) => FakeDomEl[];
+  getElementById: () => null;
+};
+
+function makeFakeEl(opts: {
+  tagName: string;
+  id?: string;
+  textContent: string;
+  innerText?: string;
+  onInnerTextRead?: () => void;
+  childrenCount?: number;
+  rect?: { left: number; top: number; width: number; height: number };
+  ownerDocument: FakeDomRoot;
+  rootNode?: FakeDomRoot;
+  shadowRoot?: FakeDomRoot;
+  contentDocument?: FakeDomRoot;
+}): FakeDomEl {
+  const rect = opts.rect ?? { left: 10, top: 20, width: 100, height: 30 };
+  const innerTextVal = opts.innerText ?? opts.textContent;
+  const el: FakeDomEl = {
+    tagName: opts.tagName.toUpperCase(),
+    id: opts.id ?? '',
+    textContent: opts.textContent,
+    children: Array.from({ length: opts.childrenCount ?? 0 }),
+    ownerDocument: opts.ownerDocument,
+    ...(opts.shadowRoot ? { shadowRoot: opts.shadowRoot } : {}),
+    ...(opts.contentDocument ? { contentDocument: opts.contentDocument } : {}),
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    getBoundingClientRect: () => ({
+      left: rect.left,
+      top: rect.top,
+      right: rect.left + rect.width,
+      bottom: rect.top + rect.height,
+      width: rect.width,
+      height: rect.height,
+    }),
+    getRootNode: () => opts.rootNode ?? opts.ownerDocument,
+    get innerText() {
+      opts.onInnerTextRead?.();
+      return innerTextVal;
+    },
+  };
+  return el;
+}
+
+function makeFakeRoot(opts: {
+  interactive?: FakeDomEl[];
+  extraCandidates?: FakeDomEl[];
+  allElements?: FakeDomEl[];
+  styleFor?: (el: FakeDomEl) => Record<string, string | undefined>;
+}): FakeDomRoot {
+  const root: FakeDomRoot = {
+    title: 'Test Page',
+    body: null,
+    documentElement: null,
+    starQueryCount: 0,
+    defaultView: {
+      getComputedStyle: (el: FakeDomEl) =>
+        opts.styleFor?.(el) ?? { display: 'block', visibility: 'visible', opacity: '1' },
+    },
+    querySelector: () => null,
+    getElementById: () => null,
+    querySelectorAll: (sel: string) => {
+      if (sel === '*') {
+        root.starQueryCount += 1;
+        return opts.allElements ?? [];
+      }
+      if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+        return opts.extraCandidates ?? [];
+      }
+      return opts.interactive ?? [];
+    },
+  };
+  return root;
+}
+
+function runObserveInProcess(
+  fakeDoc: FakeDomRoot,
+  fakeWindow: Record<string, unknown>,
+  snapId: string,
+  maxNodes: number,
+  rawQuery?: string,
+): { nodes: Array<{ tag: string; role: string; text: string; x: number; y: number }>; [k: string]: unknown } {
+  const fn = new Function(
+    'window',
+    'document',
+    'location',
+    'CSS',
+    'NodeFilter',
+    'Node',
+    `return (${OBSERVE_EXPRESSION});`,
+  )(
+    fakeWindow,
+    fakeDoc,
+    { href: 'https://example.test/shop', pathname: '/shop' },
+    { escape: (s: string) => s },
+    { SHOW_TEXT: 4, SHOW_ELEMENT: 1, FILTER_REJECT: 2, FILTER_ACCEPT: 1 },
+    { ELEMENT_NODE: 1 },
+  ) as (
+    snapId: string,
+    maxNodes: number,
+    rawQuery?: string,
+  ) => { nodes: Array<{ tag: string; role: string; text: string; x: number; y: number }> };
+  return fn(snapId, maxNodes, rawQuery);
+}
+
+test('OBSERVE_EXPRESSION reuses pass-one traversal roots and skips innerText on non-matching candidates', () => {
+  let nonMatchingInnerTextReads = 0;
+  let deepChildrenInnerTextReads = 0;
+  let matchingInnerTextReads = 0;
+
+  const iframeDoc = makeFakeRoot({});
+  const shadowRoot = makeFakeRoot({});
+  const topDoc = makeFakeRoot({
+    styleFor: (el) =>
+      el.tagName === 'IFRAME'
+        ? {
+            display: 'block',
+            visibility: 'visible',
+            borderLeftWidth: '2px',
+            paddingLeft: '4px',
+            borderTopWidth: '3px',
+            paddingTop: '5px',
+          }
+        : { display: 'block', visibility: 'visible', opacity: '1' },
+  });
+
+  // Top document elements
+  const checkoutBtn = makeFakeEl({
+    tagName: 'button',
+    textContent: 'Proceed to Checkout',
+    rect: { left: 10, top: 10, width: 120, height: 30 },
+    ownerDocument: topDoc,
+  });
+  const nonMatchLight1 = makeFakeEl({
+    tagName: 'p',
+    textContent: 'Standard catalog description',
+    onInnerTextRead: () => {
+      nonMatchingInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+  const nonMatchLight2 = makeFakeEl({
+    tagName: 'span',
+    textContent: 'In Stock',
+    onInnerTextRead: () => {
+      nonMatchingInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+  const tooManyChildren = makeFakeEl({
+    tagName: 'div',
+    textContent: 'Checkout wrapper with 3 children',
+    childrenCount: 3,
+    onInnerTextRead: () => {
+      deepChildrenInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+  const tooLongMatch = makeFakeEl({
+    tagName: 'p',
+    textContent: 'Checkout '.repeat(30),
+    ownerDocument: topDoc,
+  });
+  const lightMatch = makeFakeEl({
+    tagName: 'p',
+    textContent: 'Express Checkout available',
+    onInnerTextRead: () => {
+      matchingInnerTextReads += 1;
+    },
+    rect: { left: 20, top: 60, width: 200, height: 24 },
+    ownerDocument: topDoc,
+  });
+
+  // Shadow DOM elements
+  const shadowNonMatch = makeFakeEl({
+    tagName: 'span',
+    textContent: 'Shadow unrelated text',
+    onInnerTextRead: () => {
+      nonMatchingInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+    rootNode: shadowRoot,
+  });
+  const shadowMatch = makeFakeEl({
+    tagName: 'p',
+    textContent: 'Shadow Checkout Banner',
+    onInnerTextRead: () => {
+      matchingInnerTextReads += 1;
+    },
+    rect: { left: 30, top: 100, width: 180, height: 24 },
+    ownerDocument: topDoc,
+    rootNode: shadowRoot,
+  });
+
+  // Same-origin iframe elements
+  const iframeNonMatch = makeFakeEl({
+    tagName: 'p',
+    textContent: 'Iframe unrelated footer',
+    onInnerTextRead: () => {
+      nonMatchingInnerTextReads += 1;
+    },
+    ownerDocument: iframeDoc,
+  });
+  const iframeMatch = makeFakeEl({
+    tagName: 'p',
+    textContent: 'Iframe Checkout Notice',
+    onInnerTextRead: () => {
+      matchingInnerTextReads += 1;
+    },
+    rect: { left: 10, top: 20, width: 100, height: 20 },
+    ownerDocument: iframeDoc,
+  });
+
+  const shadowHost = makeFakeEl({
+    tagName: 'div',
+    textContent: '',
+    ownerDocument: topDoc,
+    shadowRoot,
+  });
+  const iframeEl = makeFakeEl({
+    tagName: 'iframe',
+    textContent: '',
+    rect: { left: 100, top: 200, width: 300, height: 150 },
+    ownerDocument: topDoc,
+    contentDocument: iframeDoc,
+  });
+
+  // Wire query responses
+  topDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      topDoc.starQueryCount += 1;
+      return [checkoutBtn, nonMatchLight1, nonMatchLight2, tooManyChildren, tooLongMatch, lightMatch, shadowHost, iframeEl];
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      return [nonMatchLight1, nonMatchLight2, tooManyChildren, tooLongMatch, lightMatch];
+    }
+    return [checkoutBtn];
+  };
+  shadowRoot.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      shadowRoot.starQueryCount += 1;
+      return [shadowNonMatch, shadowMatch];
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      return [shadowNonMatch, shadowMatch];
+    }
+    return [];
+  };
+  iframeDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      iframeDoc.starQueryCount += 1;
+      return [iframeNonMatch, iframeMatch];
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      return [iframeNonMatch, iframeMatch];
+    }
+    return [];
+  };
+
+  const fakeWindow: Record<string, unknown> = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: topDoc.defaultView!.getComputedStyle,
+  };
+
+  const result = runObserveInProcess(topDoc, fakeWindow, 'snap-q1', 60, 'Checkout');
+
+  // querySelectorAll('*') must run at most once per visited root
+  assert.equal(topDoc.starQueryCount, 1);
+  assert.equal(shadowRoot.starQueryCount, 1);
+  assert.equal(iframeDoc.starQueryCount, 1);
+
+  // innerText must NEVER be read on non-matching candidates or >2 children candidates
+  assert.equal(nonMatchingInnerTextReads, 0);
+  assert.equal(deepChildrenInnerTextReads, 0);
+  assert.ok(matchingInnerTextReads > 0);
+
+  // Verify exact node results across light DOM, shadow DOM, and iframe with frame offset
+  assert.deepEqual(
+    result.nodes.map((n) => ({ tag: n.tag, text: n.text, x: n.x, y: n.y })),
+    [
+      { tag: 'button', text: 'Proceed to Checkout', x: 70, y: 25 },
+      { tag: 'p', text: 'Express Checkout available', x: 120, y: 72 },
+      { tag: 'p', text: 'Shadow Checkout Banner', x: 120, y: 112 },
+      // iframe offset: left(100)+border(2)+pad(4)=106, top(200)+border(3)+pad(5)=208
+      // element center: x = 106 + 10 + 100/2 = 166, y = 208 + 20 + 20/2 = 238
+      { tag: 'p', text: 'Iframe Checkout Notice', x: 166, y: 238 },
+    ],
+  );
+
+  // Verify window.__hi0Refs registration
+  const refs = (fakeWindow.__hi0Refs as Record<string, Record<string, unknown>>)['snap-q1'];
+  assert.equal(Object.keys(refs).length, 4);
+  assert.equal(refs.n4, iframeMatch);
+});
+
+test('OBSERVE_EXPRESSION matches multi-word queries across <br>/inline children and enforces 12-match cap', () => {
+  let partialTokenInnerTextReads = 0;
+  let beyondCapInnerTextReads = 0;
+
+  const topDoc = makeFakeRoot({});
+  const brSplitParagraph = makeFakeEl({
+    tagName: 'p',
+    // <p>Checkout<br>Summary</p>: textContent has no whitespace between tokens, innerText has newline
+    textContent: 'CheckoutSummary',
+    innerText: 'Checkout\nSummary',
+    childrenCount: 1,
+    ownerDocument: topDoc,
+  });
+  const inlineChildrenDiv = makeFakeEl({
+    tagName: 'div',
+    // <div><span>Checkout</span><span>Summary</span></div>
+    textContent: 'CheckoutSummary',
+    innerText: 'Checkout Summary',
+    childrenCount: 2,
+    ownerDocument: topDoc,
+  });
+  const partialTokenOnly = makeFakeEl({
+    tagName: 'p',
+    textContent: 'Checkout details only',
+    onInnerTextRead: () => {
+      partialTokenInnerTextReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+
+  topDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      topDoc.starQueryCount += 1;
+      return [brSplitParagraph, inlineChildrenDiv, partialTokenOnly];
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      return [brSplitParagraph, inlineChildrenDiv, partialTokenOnly];
+    }
+    return [];
+  };
+
+  const fakeWindow: Record<string, unknown> = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: topDoc.defaultView!.getComputedStyle,
+  };
+
+  const multiWordRes = runObserveInProcess(topDoc, fakeWindow, 'snap-mw', 60, 'Checkout Summary');
+  assert.equal(topDoc.starQueryCount, 1);
+  assert.equal(partialTokenInnerTextReads, 0);
+  assert.deepEqual(
+    multiWordRes.nodes.map((n) => ({ tag: n.tag, text: n.text })),
+    [
+      { tag: 'p', text: 'Checkout Summary' },
+      { tag: 'div', text: 'Checkout Summary' },
+    ],
+  );
+
+  // Verify 12-match cap stops extra candidate scanning and innerText reads after 12 matches
+  const capDoc = makeFakeRoot({});
+  const manyMatches = Array.from({ length: 15 }, (_, idx) =>
+    makeFakeEl({
+      tagName: 'p',
+      textContent: `Checkout item ${idx + 1}`,
+      onInnerTextRead: () => {
+        if (idx >= 12) beyondCapInnerTextReads += 1;
+      },
+      ownerDocument: capDoc,
+    }),
+  );
+  capDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      capDoc.starQueryCount += 1;
+      return manyMatches;
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      return manyMatches;
+    }
+    return [];
+  };
+
+  const capRes = runObserveInProcess(capDoc, fakeWindow, 'snap-cap', 60, 'Checkout');
+  assert.equal(capDoc.starQueryCount, 1);
+  assert.equal(capRes.nodes.length, 12);
+  assert.equal(beyondCapInnerTextReads, 0);
+});
