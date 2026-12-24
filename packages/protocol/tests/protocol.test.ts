@@ -16,8 +16,18 @@ import {
   ManagedSessionEventSchema,
   formatNodeRef,
   parseNodeRef,
+  type ActivityEntry,
+  type ActivityHighlight,
+  type ActivityLiveHierarchy,
   type ErrorCode,
   type ManagedSessionEvent,
+  type PendingHostFolderLinkRequest,
+  type StudioOutputAppSpec,
+  type VisualTracePhase,
+  type VisualTracePhaseKind,
+  type VisualTracePlan,
+  type VisualTracePlanStep,
+  type WorkspaceOutputItem,
 } from '../src/index.ts';
 
 test('MCP_TOOL_NAMES, CODE_MODE_TOOL_NAMES, and ALL_MCP_TOOL_NAMES satisfy set and ordering invariants', () => {
@@ -328,4 +338,91 @@ test('Managed Agent protocol enums and event discriminated union cover all canon
     assert.equal(parsed.type, ev.type);
     assert.equal(parsed.seq, ev.seq);
   }
+});
+
+test('consolidated activity wire types include windowKey and Studio output metadata', () => {
+  const highlight: ActivityHighlight = {
+    x: 10,
+    y: 20,
+    width: 100,
+    height: 40,
+    space: 'viewport_logical',
+    windowKey: 'win:1',
+    kind: 'click',
+  };
+  const step: VisualTracePlanStep = { index: 0, title: 'Inspect', status: 'done' };
+  const plan: VisualTracePlan = { steps: [step], currentStepIndex: 0, totalSteps: 1 };
+  const phaseKind: VisualTracePhaseKind = 'inspect';
+  const phase: VisualTracePhase = {
+    id: 'ph_1',
+    index: 0,
+    kind: phaseKind,
+    title: 'Inspect workspace',
+    groupKey: 'inspect',
+    source: 'coalesced',
+    status: 'ok',
+    startedAt: 1000,
+    finishedAt: 1050,
+    elapsedMs: 50,
+    stepCount: 1,
+    stepSeqs: [1],
+    targets: [],
+    outputs: [],
+  };
+  const hierarchy: ActivityLiveHierarchy = {
+    client: 'test-client',
+    traceId: 'tr_1',
+    traceTitle: 'Trace',
+    traceSource: 'explicit',
+    turnId: 'turn_1',
+    turnIndex: 0,
+    turnTitle: 'Turn',
+    turnStartedAt: 1000,
+    turnElapsedMs: 50,
+    turnStatus: 'ok',
+    plan,
+    phases: [phase],
+    stepCount: 1,
+  };
+  const entry: ActivityEntry = {
+    actionId: 'act_1',
+    client: 'test-client',
+    tier: 'T0',
+    tool: 'hi0_search',
+    summary: 'Search',
+    status: 'ok',
+    startedAt: 1000,
+    outputTail: '',
+    highlight,
+  };
+  const studio: StudioOutputAppSpec = {
+    studioId: 'studio_1',
+    port: 4173,
+    entryPath: 'out/app/index.html',
+    healthPath: '/health',
+  };
+  const output: WorkspaceOutputItem = {
+    path: 'out/app',
+    name: 'app',
+    kind: 'studio',
+    studio,
+    area: 'out',
+    size: 0,
+    mtimeMs: 1000,
+    isDirectory: true,
+  };
+  const folderReq: PendingHostFolderLinkRequest = {
+    id: 'req_1',
+    hostPath: '/tmp/project',
+    name: 'project',
+    client: 'test-client',
+    requestedAt: 1000,
+  };
+
+  assert.equal(highlight.windowKey, 'win:1');
+  assert.equal(hierarchy.phases[0]?.kind, 'inspect');
+  assert.equal(entry.tool, 'hi0_search');
+  assert.equal(output.kind, 'studio');
+  assert.equal(output.studio?.port, 4173);
+  assert.equal(folderReq.id, 'req_1');
 });
