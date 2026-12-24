@@ -569,15 +569,10 @@ const SpiritHistoryMessageItem = memo(function SpiritHistoryMessageItem({
 export interface SpiritOrbDockHandle {
   /** Synchronously unlocks audio, prewarms mic (unless silent), and starts bootstrap live voice in the single SpiritOrbDock. */
   startBootstrapVoice: (opts?: { silent?: boolean }) => void;
-  /** Sends a text turn over the active Live Voice session. */
-  sendLiveTextTurn: (text: string, opts?: { muteReplyAudio?: boolean }) => boolean;
-  /** Sends a bootstrap stage cue over the active Live Voice session. */
-  sendBootstrapStageCue: (
-    cue: 'ready' | 'quiet_pause' | 'mission_running',
-    mission?: string,
-  ) => boolean;
-  /** Reports whether the single Live Voice session is currently active. */
-  isLiveVoiceActive: () => boolean;
+  /** Deterministically launches a try-me mission via the Live WS server (dispatches worker FIRST, then notifies voice). */
+  launchBootstrapMission: (instruction: string, label?: string) => boolean;
+  /** Marks first-boot awakening complete on the active Live Voice hook & WS so reconnects never re-enter bootstrap. */
+  completeBootstrap: () => void;
 }
 
 export interface SpiritOrbDockProps {
@@ -901,20 +896,22 @@ export function SpiritOrbDock({
           silent,
         });
       },
-      sendLiveTextTurn: (text: string, opts?: { muteReplyAudio?: boolean }) =>
-        liveVoice.sendTextTurn(text, opts),
-      sendBootstrapStageCue: (
-        cue: 'ready' | 'quiet_pause' | 'mission_running',
-        mission?: string,
-      ) => liveVoice.sendBootstrapStageCue(cue, mission),
-      isLiveVoiceActive: () => liveVoice.active,
+      launchBootstrapMission: (instruction: string, label?: string) =>
+        liveVoice.launchBootstrapMission(instruction, label),
+      completeBootstrap: () => liveVoice.completeBootstrap(),
     }),
     [liveVoice, locale, setStage],
   );
 
-  // Reset per-run bootstrap refs whenever leaving bootstrap mode
+  // Reset per-run bootstrap refs whenever leaving bootstrap mode and notify Live WS so reconnects never replay greeting
+  const prevBootstrapPhaseRef = useRef<VoiceBootstrapPhase>(bootstrapPhase);
   useEffect(() => {
+    const prevPhase = prevBootstrapPhaseRef.current;
+    prevBootstrapPhaseRef.current = bootstrapPhase;
     if (bootstrapPhase === 'inactive') {
+      if (prevPhase !== 'inactive') {
+        liveVoice.completeBootstrap();
+      }
       bootstrapHasSpokenRef.current = false;
       bootstrapDawnTriggeredRef.current = false;
       bootstrapQuietPauseSentRef.current = false;
@@ -926,7 +923,7 @@ export function SpiritOrbDock({
       bootstrapQuietPauseSentRef.current = false;
       setStage('orb');
     }
-  }, [bootstrapPhase, setStage]);
+  }, [bootstrapPhase, liveVoice, setStage]);
 
   // Report real runtime readiness to the Live Voice backend during abyss awakening
   useEffect(() => {
@@ -1545,15 +1542,15 @@ export function SpiritOrbDock({
 
   // De-emphasized chat history: never auto-pop the heavy side chatbox panel on text turns.
   // Instead, present only the current turn's fresh answer as a weightless ephemeral reply above the Orb/Capsule
-  // (never during Live Voice, never while a spatial deliverable window is visible or just opened for this turn,
-  // never for hydrated historical messages, never in unfocused background tabs, and never for `hi0-ui` cards).
+  // (never during Live Voice, never while any stage browser/deliverable window occludes the backdrop or just opened
+  // for this turn, never for hydrated historical messages, never in unfocused background tabs, and never for `hi0-ui` cards).
   const ephemeralReply = useMemo(() => {
     if (
       !visible ||
       effectiveLiveVoiceActive ||
       stage === 'panel' ||
       isBootstrapActive ||
-      spatialDeliverables.length > 0 ||
+      effectiveBackdropOccluded ||
       deliverableOpenedTurnKeyRef.current === currentTurnDeliverableKey
     ) {
       return null;
@@ -1590,6 +1587,7 @@ export function SpiritOrbDock({
     canDisplayLiveTurnInWindow,
     currentTurnDeliverableKey,
     dismissedReplyKey,
+    effectiveBackdropOccluded,
     effectiveLiveVoiceActive,
     isBootstrapActive,
     isFreshCompletedMsg,
@@ -1598,7 +1596,6 @@ export function SpiritOrbDock({
     latestAssistantMsg,
     messages.length,
     pendingLocalSubmit,
-    spatialDeliverables.length,
     stage,
     streaming?.text,
     visible,
@@ -2219,7 +2216,8 @@ export function SpiritOrbDock({
 
   const showOverheadSidecarCard =
     stage !== 'panel' &&
-    Boolean(latestSidecar && latestSidecar.queryId !== dismissedSidecarId);
+    Boolean(latestSidecar && latestSidecar.queryId !== dismissedSidecarId) &&
+    !(effectiveBackdropOccluded && latestSidecar?.status === 'completed');
 
   const showCapsuleAttachments =
     stage === 'capsule' &&
@@ -3008,6 +3006,7 @@ export function SpiritOrbDock({
                     liveVoiceActive={effectiveLiveVoiceActive}
                     voiceWakePulse={voiceWakePulseSeq}
                     backdropOccluded={effectiveBackdropOccluded}
+                    renderScale={isAbyssOrRevealing ? 2.5 : 1}
                   />
                 </button>
 

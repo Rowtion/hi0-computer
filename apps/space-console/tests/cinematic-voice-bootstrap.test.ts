@@ -145,6 +145,8 @@ test('stripOnboardingQueryParam cleanly strips ?onboarding=1 while preserving ot
 test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, SpiritOrbDock, Hi0Onboarding, and CSS', () => {
   const appSrc = readFileSync(resolve(SRC, 'App.tsx'), 'utf8');
   const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
+  const orbSrc = readFileSync(resolve(SRC, 'managed-agent/ZeroSpiritOrb.tsx'), 'utf8');
+  const voiceSrc = readFileSync(resolve(SRC, 'managed-agent/useLiveDuplexVoice.ts'), 'utf8');
   const onboardingSrc = readFileSync(resolve(SRC, 'onboarding/Hi0Onboarding.tsx'), 'utf8');
   const stageCss = readFileSync(resolve(SRC, 'managed-agent/managed-stage.css'), 'utf8');
 
@@ -154,6 +156,12 @@ test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, Sp
   assert.equal((appSrc.match(/CinematicVoiceBootstrap/g) ?? []).length, 0);
   assert.equal((dockSrc.match(/<ZeroSpiritOrb\b/g) ?? []).length, 1);
   assert.equal((dockSrc.match(/useLiveDuplexVoice\(/g) ?? []).length, 1);
+
+  // Fix 1: Retina renderScale support on ZeroSpiritOrb (2.5x in abyss/revealing, capped at 640px)
+  assert.ok(orbSrc.includes('renderScale?: number'));
+  assert.ok(orbSrc.includes('Math.round(hostSize * scale * 1.86 * dpr)'));
+  assert.ok(orbSrc.includes('syncBackingSizeRef.current?.()'));
+  assert.ok(dockSrc.includes('renderScale={isAbyssOrRevealing ? 2.5 : 1}'));
 
   // Pure #05070B abyss veil with opacity transition and ZERO backdrop-filter
   assert.ok(appSrc.includes('className="hi0-abyss-veil"'));
@@ -166,15 +174,47 @@ test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, Sp
   assert.equal(abyssSection.includes('backdrop-filter'), false);
   assert.ok(stageCss.includes('translate3d(0, calc(-44vh + 50%), 0) scale(2.5)'));
 
-  // Hi0Onboarding Act 0 never redirects to gemini-models pricing table
+  // Hi0Onboarding Act 0 never redirects to gemini-models pricing table, and exempts error/needsReboot states
   assert.equal(onboardingSrc.includes("setSetupStep('gemini-models')"), false);
   assert.ok(onboardingSrc.includes('handleVerifyGeminiKeyAndWake'));
   assert.ok(onboardingSrc.includes('data-action="wake-with-voice"'));
   assert.ok(onboardingSrc.includes('data-action="wake-silent"'));
+  const act0GateIdx = onboardingSrc.indexOf('const showAct0KeyGate');
+  assert.ok(act0GateIdx >= 0);
+  const act0GateSlice = onboardingSrc.slice(act0GateIdx, act0GateIdx + 240);
+  assert.ok(act0GateSlice.includes('!isError'));
+  assert.ok(act0GateSlice.includes('!bootstrap?.needsReboot'));
 
-  // Ephemeral text reply bubble is strictly suppressed when spatial deliverables are open
-  assert.ok(dockSrc.includes('spatialDeliverables.length > 0'));
+  // Fix 2: Deterministic single-command mission launch (no dual text.input + mission_running race)
+  assert.ok(appSrc.includes('launchBootstrapMission(prompt, label)'));
+  assert.equal(appSrc.includes("sendBootstrapStageCue('mission_running'"), false);
+  assert.ok(dockSrc.includes('launchBootstrapMission:'));
+  assert.ok(voiceSrc.includes("type: 'bootstrap.launch_mission'"));
+
+  // Fix 3: Stage occlusion (including Hi0BrowserWindow & spatial deliverables) suppresses text reply & completed sidecar
+  assert.ok(dockSrc.includes('const effectiveBackdropOccluded = backdropOccluded || spatialDeliverables.length > 0;'));
   assert.ok(dockSrc.includes('deliverableOpenedTurnKeyRef'));
+  const ephemeralIdx = dockSrc.indexOf('const ephemeralReply = useMemo(');
+  assert.ok(ephemeralIdx >= 0);
+  assert.ok(dockSrc.slice(ephemeralIdx, ephemeralIdx + 360).includes('effectiveBackdropOccluded'));
+  const sidecarIdx = dockSrc.indexOf('const showOverheadSidecarCard =');
+  assert.ok(sidecarIdx >= 0);
+  assert.ok(
+    dockSrc
+      .slice(sidecarIdx, sidecarIdx + 240)
+      .includes("!(effectiveBackdropOccluded && latestSidecar?.status === 'completed')"),
+  );
+
+  // Fix 4: Mic denial during bootstrap degrades smoothly to output-only WS playback + subtitles
+  assert.ok(voiceSrc.includes("sendClientAudioDiag('mic_denied_bootstrap_fallback')"));
+  assert.ok(voiceSrc.includes("activateWebSocketFallback('bootstrap_mic_denied', useWebRtcPrimary)"));
+  assert.ok(voiceSrc.includes('(!stream && !bootstrapActiveRef.current)'));
+
+  // Fix 5: Bootstrap completion clears bootstrapActiveRef & notifies WS so reconnects never replay greeting
+  assert.ok(appSrc.includes('spiritOrbDockRef.current?.completeBootstrap()'));
+  assert.ok(dockSrc.includes('liveVoice.completeBootstrap()'));
+  assert.ok(voiceSrc.includes("type: 'bootstrap.complete'"));
+  assert.ok(voiceSrc.includes('const stillInBootstrap = bootstrapActiveRef.current;'));
 
   // Completion strips ?onboarding=1 via stripOnboardingQueryParam & history.replaceState
   assert.ok(appSrc.includes('stripOnboardingQueryParam'));

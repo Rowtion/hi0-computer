@@ -786,7 +786,7 @@ export function createManagedLiveWebSocketController(
 
   const handleClientConnection = async (clientWs: WebSocket, url: URL): Promise<void> => {
     const binaryAudioOut = url.searchParams.get('binary') === '1';
-    const bootstrapMode = url.searchParams.get('bootstrap') === '1';
+    let bootstrapMode = url.searchParams.get('bootstrap') === '1';
     const bootstrapLocale: 'zh-Hans' | 'en' =
       url.searchParams.get('locale')?.trim().toLowerCase().startsWith('zh') ? 'zh-Hans' : 'en';
     let clientSupportsDeltaTranscript = url.searchParams.get('transcriptDelta') === '1';
@@ -1404,6 +1404,14 @@ export function createManagedLiveWebSocketController(
 
     let pushImmediateStageFrameHook: (() => Promise<boolean>) | null = null;
     let resetStageVisionRunner: (() => void) | null = null;
+    let dispatchOrSteerImpl:
+      | ((input: { instruction: string; mode?: 'auto' | 'prompt' | 'steer' }) => Promise<{
+          accepted: true;
+          sessionId: string;
+          action: 'dispatched' | 'steered';
+          status: string;
+        }>)
+      | null = null;
     const reflexActuators = createLiveReflexActuators({
       arbiter: deps.arbiter,
       vm: deps.vm,
@@ -2353,104 +2361,8 @@ export function createManagedLiveWebSocketController(
 
           return savedPath ? { savedOutputPath: savedPath } : {};
         },
-        dispatchOrSteer: async ({ instruction, mode }) => {
-          bootstrapMissionStarted = true;
-          const cleanInstruction = instruction.trim();
-          let currentSession = deps.host.getSession(activeSessionId);
-          if (!currentSession) {
-            currentSession = deps.host.createSession({
-              title: cleanInstruction.slice(0, 48) || 'Live Voice',
-            });
-            activeSessionId = currentSession.id;
-            void bindBridgeToSession(clientBridge, activeSessionId);
-            sendClientJson({
-              type: 'session.switched',
-              sessionId: activeSessionId,
-            });
-          }
-          const sessionBusy = isSessionBusyStatus(currentSession.status);
-          // Only steer when a turn is genuinely running/waiting; if the session is `idle`,
-          // `cancelled`, or `error`, ALWAYS dispatch a real prompt turn via `submitInput`.
-          const shouldSteer = sessionBusy && mode !== 'prompt';
-
-          // Fire `libfx` Managed Session execution asynchronously without awaiting full turn completion
-          // so the voice model receives immediate confirmation (< 50ms) and keeps speaking naturally!
-          if (shouldSteer) {
-            const targetSessionId = activeSessionId;
-            void deps.host.steerSession(targetSessionId, cleanInstruction).catch((err) => {
-              const safeErr = redactSecretText(
-                err instanceof Error ? err.message : String(err),
-              );
-              transport.pushWorkerMilestone({
-                kind: 'turn.failed',
-                sessionId: targetSessionId,
-                summary: safeErr,
-                timestamp: Date.now(),
-              });
-            });
-            return {
-              accepted: true as const,
-              sessionId: targetSessionId,
-              action: 'steered' as const,
-              status: 'running',
-            };
-          }
-
-          const dispatchSessionId = activeSessionId;
-          const recoverOnCancelledOrError =
-            currentSession.status === 'cancelled' || currentSession.status === 'error';
-
-          void deps.host
-            .submitInput(dispatchSessionId, cleanInstruction, { mode: 'prompt' })
-            .catch(async (err) => {
-              if (
-                recoverOnCancelledOrError &&
-                !cleanedUp &&
-                activeSessionId === dispatchSessionId
-              ) {
-                try {
-                  const fresh = deps.host.createSession({ title: 'Live Voice' });
-                  if (cleanedUp || activeSessionId !== dispatchSessionId) {
-                    return;
-                  }
-                  activeSessionId = fresh.id;
-                  void bindBridgeToSession(clientBridge, activeSessionId);
-                  sendClientJson({
-                    type: 'session.switched',
-                    sessionId: activeSessionId,
-                  });
-                  await deps.host.submitInput(fresh.id, cleanInstruction, { mode: 'prompt' });
-                  return;
-                } catch (retryErr) {
-                  const safeRetryErr = redactSecretText(
-                    retryErr instanceof Error ? retryErr.message : String(retryErr),
-                  );
-                  transport.pushWorkerMilestone({
-                    kind: 'turn.failed',
-                    sessionId: activeSessionId,
-                    summary: safeRetryErr,
-                    timestamp: Date.now(),
-                  });
-                  return;
-                }
-              }
-              const safeErr = redactSecretText(
-                err instanceof Error ? err.message : String(err),
-              );
-              transport.pushWorkerMilestone({
-                kind: 'turn.failed',
-                sessionId: dispatchSessionId,
-                summary: safeErr,
-                timestamp: Date.now(),
-              });
-            });
-
-          return {
-            accepted: true as const,
-            sessionId: dispatchSessionId,
-            action: 'dispatched' as const,
-            status: 'running',
-          };
+        dispatchOrSteer: async (input) => {
+          return await dispatchOrSteerImpl!(input);
         },
         stopWorker: async () => {
           const cancelled = await deps.host.cancelSession(activeSessionId);
@@ -2533,6 +2445,106 @@ export function createManagedLiveWebSocketController(
         },
       },
     });
+
+    dispatchOrSteerImpl = async ({ instruction, mode }) => {
+      bootstrapMissionStarted = true;
+      const cleanInstruction = instruction.trim();
+      let currentSession = deps.host.getSession(activeSessionId);
+      if (!currentSession) {
+        currentSession = deps.host.createSession({
+          title: cleanInstruction.slice(0, 48) || 'Live Voice',
+        });
+        activeSessionId = currentSession.id;
+        void bindBridgeToSession(clientBridge, activeSessionId);
+        sendClientJson({
+          type: 'session.switched',
+          sessionId: activeSessionId,
+        });
+      }
+      const sessionBusy = isSessionBusyStatus(currentSession.status);
+      // Only steer when a turn is genuinely running/waiting; if the session is `idle`,
+      // `cancelled`, or `error`, ALWAYS dispatch a real prompt turn via `submitInput`.
+      const shouldSteer = sessionBusy && mode !== 'prompt';
+
+      // Fire `libfx` Managed Session execution asynchronously without awaiting full turn completion
+      // so the voice model receives immediate confirmation (< 50ms) and keeps speaking naturally!
+      if (shouldSteer) {
+        const targetSessionId = activeSessionId;
+        void deps.host.steerSession(targetSessionId, cleanInstruction).catch((err) => {
+          const safeErr = redactSecretText(
+            err instanceof Error ? err.message : String(err),
+          );
+          transport.pushWorkerMilestone({
+            kind: 'turn.failed',
+            sessionId: targetSessionId,
+            summary: safeErr,
+            timestamp: Date.now(),
+          });
+        });
+        return {
+          accepted: true as const,
+          sessionId: targetSessionId,
+          action: 'steered' as const,
+          status: 'running',
+        };
+      }
+
+      const dispatchSessionId = activeSessionId;
+      const recoverOnCancelledOrError =
+        currentSession.status === 'cancelled' || currentSession.status === 'error';
+
+      void deps.host
+        .submitInput(dispatchSessionId, cleanInstruction, { mode: 'prompt' })
+        .catch(async (err) => {
+          if (
+            recoverOnCancelledOrError &&
+            !cleanedUp &&
+            activeSessionId === dispatchSessionId
+          ) {
+            try {
+              const fresh = deps.host.createSession({ title: 'Live Voice' });
+              if (cleanedUp || activeSessionId !== dispatchSessionId) {
+                return;
+              }
+              activeSessionId = fresh.id;
+              void bindBridgeToSession(clientBridge, activeSessionId);
+              sendClientJson({
+                type: 'session.switched',
+                sessionId: activeSessionId,
+              });
+              await deps.host.submitInput(fresh.id, cleanInstruction, { mode: 'prompt' });
+              return;
+            } catch (retryErr) {
+              const safeRetryErr = redactSecretText(
+                retryErr instanceof Error ? retryErr.message : String(retryErr),
+              );
+              transport.pushWorkerMilestone({
+                kind: 'turn.failed',
+                sessionId: activeSessionId,
+                summary: safeRetryErr,
+                timestamp: Date.now(),
+              });
+              return;
+            }
+          }
+          const safeErr = redactSecretText(
+            err instanceof Error ? err.message : String(err),
+          );
+          transport.pushWorkerMilestone({
+            kind: 'turn.failed',
+            sessionId: dispatchSessionId,
+            summary: safeErr,
+            timestamp: Date.now(),
+          });
+        });
+
+      return {
+        accepted: true as const,
+        sessionId: dispatchSessionId,
+        action: 'dispatched' as const,
+        status: 'running',
+      };
+    };
 
     const fireBootstrapAwakeningOnce = (): void => {
       if (!bootstrapMode || bootstrapAwakeningSent || cleanedUp) return;
@@ -3700,6 +3712,32 @@ export function createManagedLiveWebSocketController(
         }
       } else if (msgType === 'bootstrap.progress' && bootstrapMode) {
         // Silently record runtime progress without interrupting ongoing chat
+      } else if (msgType === 'bootstrap.launch_mission' && typeof parsed.instruction === 'string') {
+        const cleanInstruction = sanitizeLiveTranscriptText(redactSecretText(parsed.instruction), {
+          trim: true,
+        });
+        if (!cleanInstruction || !dispatchOrSteerImpl) return;
+        const missionLabel =
+          typeof parsed.label === 'string'
+            ? redactSecretText(parsed.label).replace(/\s+/g, ' ').trim().slice(0, 120)
+            : '';
+        void dispatchOrSteerImpl({ instruction: cleanInstruction, mode: 'prompt' })
+          .then(() => {
+            if (cleanedUp) return;
+            transport.notifySystemEvent(
+              bootstrapLocale === 'zh-Hans'
+                ? `[BOOTSTRAP_MISSION_RUNNING] 用户刚启动了首张桌面任务${missionLabel ? `（${missionLabel}）` : ''}，任务已真正在后台开跑。请用一句自然轻松的话告诉用户已经在后台开跑了，不用干等，随时可以继续聊或插嘴调整。`
+                : `[BOOTSTRAP_MISSION_RUNNING] The user just started their first desktop task${missionLabel ? ` ("${missionLabel}")` : ''} and it is now genuinely running in the background. Let them know in one relaxed sentence—no need to wait, they can keep chatting or chime in anytime.`,
+            );
+          })
+          .catch(() => undefined);
+      } else if (msgType === 'bootstrap.complete') {
+        bootstrapMode = false;
+        bootstrapMissionStarted = true;
+        if (bootstrapFallbackTimer) {
+          clearTimeout(bootstrapFallbackTimer);
+          bootstrapFallbackTimer = null;
+        }
       } else if (msgType === 'bootstrap.stage_cue' && bootstrapMode) {
         const cue = typeof parsed.cue === 'string' ? parsed.cue.trim() : '';
         const missionLabel =

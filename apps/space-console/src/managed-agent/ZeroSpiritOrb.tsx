@@ -118,6 +118,8 @@ export interface ZeroSpiritOrbProps {
   interactive?: boolean;
   /** Whether the desktop backdrop behind the orb is occluded by windows, tabs, or overlays. */
   backdropOccluded?: boolean;
+  /** External CSS transform scale multiplier (e.g. 2.5 in abyss awakening) so backing canvas stays Retina-sharp. */
+  renderScale?: number;
 }
 
 const DEFAULT_SLEEP_MS = 18_000;
@@ -776,6 +778,7 @@ export function ZeroSpiritOrb({
   sleepAfterMs = DEFAULT_SLEEP_MS,
   interactive = true,
   backdropOccluded = false,
+  renderScale = 1,
 }: ZeroSpiritOrbProps) {
   const rawUid = useId();
   const filterId = `hi0-orb-fblur-${rawUid.replace(/[^a-zA-Z0-9_-]/g, '')}`;
@@ -837,6 +840,11 @@ export function ZeroSpiritOrb({
   hoveredRef.current = hovered;
   const backdropOccludedRef = useRef(Boolean(backdropOccluded));
   backdropOccludedRef.current = Boolean(backdropOccluded);
+  const normalizedRenderScale =
+    Number.isFinite(renderScale) && renderScale > 0 ? Math.max(0.5, Math.min(4, renderScale)) : 1;
+  const renderScaleRef = useRef<number>(normalizedRenderScale);
+  renderScaleRef.current = normalizedRenderScale;
+  const syncBackingSizeRef = useRef<(() => void) | null>(null);
   const voiceLevelRef = useRef(voiceLevel);
   voiceLevelRef.current = Number.isFinite(voiceLevel) ? Math.max(0, Math.min(1, voiceLevel)) : 0;
   const liveVoiceActiveRef = useRef(liveVoiceActive);
@@ -1016,7 +1024,8 @@ export function ZeroSpiritOrb({
     const syncCanvasBackingSize = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const hostSize = rootRef.current?.clientWidth || 62;
-      const targetPx = Math.max(92, Math.min(640, Math.round(hostSize * 1.86 * dpr)));
+      const scale = renderScaleRef.current;
+      const targetPx = Math.max(92, Math.min(640, Math.round(hostSize * scale * 1.86 * dpr)));
       if (canvas.width !== targetPx || canvas.height !== targetPx) {
         canvas.width = targetPx;
         canvas.height = targetPx;
@@ -1639,6 +1648,14 @@ export function ZeroSpiritOrb({
         }
       : null;
     wakeLoopRef.current = reducedMotion ? null : wakeLoop;
+    syncBackingSizeRef.current = () => {
+      canvasPx = syncCanvasBackingSize();
+      if (reducedMotion) {
+        stepFrame(performance.now(), true);
+      } else {
+        wakeLoop();
+      }
+    };
 
     if (reducedMotion) {
       stepFrame(performance.now(), true);
@@ -1651,6 +1668,7 @@ export function ZeroSpiritOrb({
       document.removeEventListener('visibilitychange', onVisibilityChange);
       renderOnceRef.current = null;
       wakeLoopRef.current = null;
+      syncBackingSizeRef.current = null;
       resizeObs?.disconnect();
       cancelScheduled();
       if (gl && !gl.isContextLost()) {
@@ -1664,6 +1682,10 @@ export function ZeroSpiritOrb({
   }, [interactive]);
 
   // Keep reduced-motion static renders up-to-date and wake paused/throttled loops on prop/theme changes
+  useEffect(() => {
+    syncBackingSizeRef.current?.();
+  }, [normalizedRenderScale]);
+
   useEffect(() => {
     if (renderOnceRef.current) {
       renderOnceRef.current();

@@ -1527,7 +1527,11 @@ export function Hi0Onboarding({
   const currentLocaleObj = SUPPORTED_LOCALES.find((l) => l.id === locale) ?? SUPPORTED_LOCALES[0]!;
 
   const showAct0KeyGate =
-    !reconfigureMode && !isNeedEngine && (setupStep === 'login' || setupStep === 'gemini-guide');
+    !reconfigureMode &&
+    !isNeedEngine &&
+    !isError &&
+    !bootstrap?.needsReboot &&
+    (setupStep === 'login' || setupStep === 'gemini-guide');
 
   const headingText = showAct0KeyGate
     ? setupStep === 'gemini-guide'

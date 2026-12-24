@@ -2924,6 +2924,7 @@ export function App() {
 
   const handleCompleteVoiceBootstrap = useCallback(() => {
     setVoiceBootstrapPhase('inactive');
+    spiritOrbDockRef.current?.completeBootstrap();
     try {
       localStorage.setItem('hi0.onboarding.v1.done', 'true');
     } catch {
@@ -2979,19 +2980,13 @@ export function App() {
 
   const handleLaunchBootstrapMission = useCallback(
     (prompt: string, label: string) => {
-      // Run the first try-me mission silently in the background without popping a raw terminal card
+      // Run the first try-me mission silently in the background without popping a raw terminal card.
+      // Prefer deterministic server-side `bootstrap.launch_mission` over the active Live WS (which
+      // dispatches the worker FIRST and then notifies voice), falling back to sendPrompt only if WS is closed.
       silentBackgroundMissionRef.current = true;
-      const liveActive = spiritOrbDockRef.current?.isLiveVoiceActive() ?? false;
-      if (liveActive) {
-        const sent = spiritOrbDockRef.current?.sendLiveTextTurn(prompt, {
-          muteReplyAudio: false,
-        });
-        if (!sent) {
-          void managedAgent.sendPrompt(prompt, 'prompt');
-        } else {
-          spiritOrbDockRef.current?.sendBootstrapStageCue('mission_running', label);
-        }
-      } else {
+      const launchedViaLiveWs =
+        spiritOrbDockRef.current?.launchBootstrapMission(prompt, label) ?? false;
+      if (!launchedViaLiveWs) {
         void managedAgent.sendPrompt(prompt, 'prompt');
       }
       handleCompleteVoiceBootstrap();

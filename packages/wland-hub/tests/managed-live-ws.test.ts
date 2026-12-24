@@ -6602,6 +6602,40 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'bootstrap icebreaker & naming must create ZERO ghost sessions in Task History',
     );
 
+    // Deterministic try-me launch (`bootstrap.launch_mission`): dispatches real background worker FIRST,
+    // then sends `[BOOTSTRAP_MISSION_RUNNING]` system event to Live Voice (eliminating dual-command race).
+    const inputsBeforeLaunch = upstreamInputs.length;
+    clientWs.send(
+      JSON.stringify({
+        type: 'bootstrap.launch_mission',
+        instruction: '总结今日 Hacker News 热门项目',
+        label: '今日 Hacker News 精选',
+      }),
+    );
+
+    await waitForCondition(
+      () => hub.managedAgentHost.listSessions(20).sessions.length === 1,
+      3_000,
+      'bootstrap.launch_mission deterministically creates and dispatches a real session',
+    );
+    await waitForCondition(
+      () =>
+        upstreamInputs.slice(inputsBeforeLaunch).some((inp) => {
+          const content = Array.isArray(inp.content) ? inp.content : [];
+          return content.some(
+            (part) =>
+              typeof (part as { text?: unknown }).text === 'string' &&
+              ((part as { text: string }).text).includes('[BOOTSTRAP_MISSION_RUNNING]'),
+          );
+        }),
+      3_000,
+      '[BOOTSTRAP_MISSION_RUNNING] system event sent AFTER worker dispatch',
+    );
+
+    // Explicit `bootstrap.complete` exits bootstrap mode cleanly
+    clientWs.send(JSON.stringify({ type: 'bootstrap.complete' }));
+    await new Promise((r) => setTimeout(r, 40));
+
     clientWs.close();
   });
 });
