@@ -494,3 +494,5 @@ export function parseNodeRef(ref: string): ParsedNodeRef | null {
 }
 
 export * from './managed-agent.js';
+export * from './desktop-customization.js';
+export * from './subtitle-style.js';
