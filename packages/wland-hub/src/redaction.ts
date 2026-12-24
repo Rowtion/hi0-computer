@@ -1,6 +1,3 @@
-import { existsSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { Worker } from 'node:worker_threads';
 import { deflateSync, inflateSync } from 'node:zlib';
 import {
   cropRgbaImage,
@@ -8,6 +5,7 @@ import {
   type CropRegion,
   type RgbaBufferImage,
 } from './image-codec.js';
+import { copyToTransferableBuffer, createSingletonWorkerPool } from './singleton-worker-pool.js';
 
 export const REDACTED_VALUE = '[redacted]';
 
@@ -195,6 +193,250 @@ export function redactSecretText(text: string, options?: RedactSecretTextOptions
     out = out.replace(pattern, replace);
   }
   return out;
+}
+
+const PEM_BEGIN_LITERAL = '-----BEGIN';
+const COMPLETE_PEM_PREFIX_RE =
+  /^-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/;
+const OPEN_PEM_HEADER_RE = /^-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+const PARTIAL_PEM_HEADER_RE = /^-----BEGIN(?: [A-Z0-9 ]*(?:-{0,5})?)?$/;
+
+const ACTIVE_MULTIPART_SECRET_TAIL_PATTERNS: readonly RegExp[] = [
+  /\bAuthorization(?:\s*:\s*(?:(?:Bearer|Basic|Token)(?:\s+[^\s'"`\r\n]*)?|[A-Za-z]{0,6})?)?$/i,
+  /\bBearer(?:\s+[A-Za-z0-9._~+/=-]*)?$/i,
+  /\b(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GITHUB_TOKEN|GH_TOKEN|SLACK_BOT_TOKEN|SLACK_APP_TOKEN|TELEGRAM_BOT_TOKEN|HI0_VAULT_MASTER_KEY|AWS_SECRET_ACCESS_KEY|STRIPE_SECRET_KEY|PGPASSWORD|MYSQL_PWD|REDIS_PASSWORD|SECRET_KEY|API_SECRET|ACCESS_TOKEN|PRIVATE_KEY|DB_PASSWORD)\s*(?:=\s*['"]?[^\s'"`\r\n]*)?$/,
+  /\b(?:api[_-]?key|secret|password|passwd|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret)\s*(?:[=:]\s*['"]?[^\s'"`&;\r\n]*)?$/i,
+];
+
+const SECRET_KEYWORD_PREFIXES_LOWER: readonly string[] = [
+  'authorization',
+  'bearer',
+  'openai_api_key',
+  'anthropic_api_key',
+  'gemini_api_key',
+  'google_api_key',
+  'github_token',
+  'gh_token',
+  'slack_bot_token',
+  'slack_app_token',
+  'telegram_bot_token',
+  'hi0_vault_master_key',
+  'aws_secret_access_key',
+  'stripe_secret_key',
+  'pgpassword',
+  'mysql_pwd',
+  'redis_password',
+  'secret_key',
+  'api_secret',
+  'access_token',
+  'private_key',
+  'db_password',
+  'api_key',
+  'api-key',
+  'apikey',
+  'secret',
+  'password',
+  'passwd',
+  'access-token',
+  'accesstoken',
+  'refresh_token',
+  'refresh-token',
+  'refreshtoken',
+  'auth_token',
+  'auth-token',
+  'authtoken',
+  'client_secret',
+  'client-secret',
+  'clientsecret',
+  'http://',
+  'https://',
+  'api.telegram.org/',
+];
+
+const CASE_SENSITIVE_TOKEN_PREFIXES: readonly string[] = [
+  'eyJ',
+  'sk-',
+  'ghp_',
+  'gho_',
+  'ghu_',
+  'ghs_',
+  'ghr_',
+  'github_pat_',
+  'AIza',
+  'xoxb-',
+  'xoxa-',
+  'xoxp-',
+  'xoxr-',
+  'xoxs-',
+  'xapp-',
+  'AKIA',
+  'ASIA',
+];
+
+const MAX_PEM_HOLDBACK_CHARS = 32_768;
+const MAX_TOKEN_HOLDBACK_CHARS = 4_096;
+
+function isPotentialSecretToken(token: string): boolean {
+  if (!token) return false;
+  const lower = token.toLowerCase();
+
+  // Basic-auth URL in progress (no `@` yet and no `/` after `://`)
+  if (lower.startsWith('http://') || lower.startsWith('https://')) {
+    const schemeEnd = lower.indexOf('://') + 3;
+    const rest = lower.slice(schemeEnd);
+    if (rest.includes('api.telegram.org')) return true;
+    if (!rest.includes('@') && !rest.includes('/')) return true;
+    return false;
+  }
+
+  if (lower.includes('api.telegram.org')) {
+    return true;
+  }
+
+  // Telegram numeric bot token (`123456:AA...` or `1234567:...`)
+  if (/^\d+(?::[A-Za-z0-9_-]*)?$/.test(token)) {
+    return true;
+  }
+
+  // Case-sensitive token prefixes (both partial prefix & full prefix match)
+  for (const prefix of CASE_SENSITIVE_TOKEN_PREFIXES) {
+    if (token.length < prefix.length ? prefix.startsWith(token) : token.startsWith(prefix)) {
+      return true;
+    }
+  }
+
+  // Case-insensitive keyword / scheme / Telegram domain prefixes
+  for (const kw of SECRET_KEYWORD_PREFIXES_LOWER) {
+    if (lower.length <= kw.length && kw.startsWith(lower)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function findSafeSecretEmitEnd(raw: string): number {
+  let safeEnd = raw.length;
+
+  // 1. Check for unclosed PEM private key blocks (`-----BEGIN ... PRIVATE KEY-----`)
+  let searchPos = 0;
+  while (searchPos < raw.length) {
+    const beginIdx = raw.indexOf(PEM_BEGIN_LITERAL, searchPos);
+    if (beginIdx === -1) break;
+    const sliceFromBegin = raw.slice(beginIdx);
+    const completeMatch = COMPLETE_PEM_PREFIX_RE.exec(sliceFromBegin);
+    if (completeMatch) {
+      searchPos = beginIdx + completeMatch[0].length;
+      continue;
+    }
+    if (
+      raw.length - beginIdx < MAX_PEM_HOLDBACK_CHARS &&
+      (OPEN_PEM_HEADER_RE.test(sliceFromBegin) ||
+        (!sliceFromBegin.includes('\n') && PARTIAL_PEM_HEADER_RE.test(sliceFromBegin)))
+    ) {
+      safeEnd = Math.min(safeEnd, beginIdx);
+      break;
+    }
+    searchPos = beginIdx + PEM_BEGIN_LITERAL.length;
+  }
+
+  // Also hold any trailing partial prefix of `-----BEGIN` (e.g. `-`, `-----`, `-----BEG`)
+  const maxPartialLen = Math.min(PEM_BEGIN_LITERAL.length - 1, safeEnd);
+  for (let len = maxPartialLen; len >= 1; len -= 1) {
+    const tail = raw.slice(safeEnd - len, safeEnd);
+    if (PEM_BEGIN_LITERAL.startsWith(tail)) {
+      safeEnd -= len;
+      break;
+    }
+  }
+
+  // 2. Check for active multi-part secret patterns at the tail of `raw.slice(0, safeEnd)`
+  const tailWindowStart = Math.max(0, safeEnd - MAX_TOKEN_HOLDBACK_CHARS);
+  const tailWindow = raw.slice(tailWindowStart, safeEnd);
+  for (const re of ACTIVE_MULTIPART_SECRET_TAIL_PATTERNS) {
+    const match = re.exec(tailWindow);
+    if (match && match[0].length < MAX_TOKEN_HOLDBACK_CHARS) {
+      safeEnd = Math.min(safeEnd, tailWindowStart + match.index);
+    }
+  }
+
+  // 3. Check the trailing non-delimiter token (and sub-token after punctuation like `(`, `=`, `:`, `/`)
+  let tokenStart = safeEnd;
+  while (tokenStart > 0 && safeEnd - tokenStart < MAX_TOKEN_HOLDBACK_CHARS) {
+    const ch = raw[tokenStart - 1]!;
+    if (
+      ch === ' ' ||
+      ch === '\t' ||
+      ch === '\r' ||
+      ch === '\n' ||
+      ch === '"' ||
+      ch === "'" ||
+      ch === '`' ||
+      ch === '{' ||
+      ch === '}' ||
+      ch === '[' ||
+      ch === ']' ||
+      ch === ',' ||
+      ch === ';'
+    ) {
+      break;
+    }
+    tokenStart -= 1;
+  }
+
+  if (tokenStart < safeEnd && safeEnd - tokenStart < MAX_TOKEN_HOLDBACK_CHARS) {
+    const tailToken = raw.slice(tokenStart, safeEnd);
+    if (isPotentialSecretToken(tailToken)) {
+      safeEnd = Math.min(safeEnd, tokenStart);
+    } else {
+      // Also check after an inline punctuation boundary (`(`, `=`, `:`, `/`) so e.g. `(sk-proj-...`
+      // or `key=sk-proj-...` is held back from its secret prefix.
+      for (let i = tailToken.length - 1; i >= 0; i -= 1) {
+        const ch = tailToken[i]!;
+        if (ch === '(' || ch === '=' || ch === ':' || ch === '/') {
+          const sub = tailToken.slice(i + 1);
+          if (sub && isPotentialSecretToken(sub)) {
+            safeEnd = Math.min(safeEnd, tokenStart + i + 1);
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  return safeEnd;
+}
+
+/**
+ * Stateful O(N) bounded-window secret redactor for streaming deltas.
+ * Holds back only the minimal trailing suffix that could still complete a secret pattern
+ * (including multi-line PEM private key blocks and cross-chunk tokens), guaranteeing zero
+ * unredacted secret bytes leave the redactor while keeping per-delta work O(1).
+ */
+export class StreamingSecretRedactor {
+  private pending = '';
+  private readonly options?: RedactSecretTextOptions;
+
+  constructor(options?: RedactSecretTextOptions) {
+    this.options = options;
+  }
+
+  push(chunk: string): string {
+    if (!chunk) return '';
+    this.pending += chunk;
+    const safeEnd = findSafeSecretEmitEnd(this.pending);
+    if (safeEnd <= 0) return '';
+    const ready = this.pending.slice(0, safeEnd);
+    this.pending = this.pending.slice(safeEnd);
+    return redactSecretText(ready, this.options);
+  }
+
+  flush(): string {
+    if (!this.pending) return '';
+    const remaining = this.pending;
+    this.pending = '';
+    return redactSecretText(remaining, this.options);
+  }
 }
 
 const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -745,106 +987,24 @@ interface PngWorkerReply {
   error?: string;
 }
 
-let pngWorker: Worker | null = null;
-let pngWorkerSeq = 0;
-let pngWorkerIdleTimer: ReturnType<typeof setTimeout> | null = null;
-const pngWorkerPending = new Map<
-  number,
-  {
-    resolve: (reply: { buffer: ArrayBuffer; format?: 'png' | 'jpeg'; redactedCount: number }) => void;
-    reject: (err: Error) => void;
-  }
->();
-
-function resolvePngWorkerUrl(): URL | null {
-  try {
-    const sibling = new URL('./png-worker.js', import.meta.url);
-    if (existsSync(fileURLToPath(sibling))) {
-      return sibling;
-    }
-    const compiled = new URL('../dist/png-worker.js', import.meta.url);
-    if (existsSync(fileURLToPath(compiled))) {
-      return compiled;
-    }
-  } catch {
-    // Ignore non-file URLs
-  }
-  return null;
-}
-
-function teardownPngWorker(err?: Error): void {
-  if (pngWorkerIdleTimer) {
-    clearTimeout(pngWorkerIdleTimer);
-    pngWorkerIdleTimer = null;
-  }
-  const w = pngWorker;
-  pngWorker = null;
-  if (w) {
-    void w.terminate().catch(() => null);
-  }
-  if (err) {
-    for (const entry of pngWorkerPending.values()) {
-      entry.reject(err);
-    }
-    pngWorkerPending.clear();
-  }
-}
-
-function schedulePngWorkerIdle(): void {
-  if (pngWorkerIdleTimer) {
-    clearTimeout(pngWorkerIdleTimer);
-    pngWorkerIdleTimer = null;
-  }
-  if (!pngWorker || pngWorkerPending.size > 0) return;
-  pngWorker.unref();
-  pngWorkerIdleTimer = setTimeout(() => {
-    if (pngWorkerPending.size === 0) {
-      teardownPngWorker();
-    }
-  }, 30_000);
-  pngWorkerIdleTimer.unref();
-}
-
-export function shutdownPngWorker(): void {
-  teardownPngWorker(new Error('PNG worker shut down'));
-}
-
-function getOrSpawnPngWorker(workerUrl: URL): Worker {
-  if (!pngWorker) {
-    const w = new Worker(workerUrl);
-    w.on('message', (msg: PngWorkerReply) => {
-      const entry = pngWorkerPending.get(msg.id);
-      if (!entry) return;
-      pngWorkerPending.delete(msg.id);
-      schedulePngWorkerIdle();
-      if (msg.ok && msg.buffer) {
-        entry.resolve({
+const pngWorkerPool = createSingletonWorkerPool<
+  PngWorkerReply,
+  { buffer: ArrayBuffer; format?: 'png' | 'jpeg'; redactedCount: number }
+>({
+  label: 'PNG',
+  scriptName: 'png-worker.js',
+  parseReply: (msg) =>
+    msg.buffer
+      ? {
           buffer: msg.buffer,
           format: msg.format,
           redactedCount: msg.redactedCount ?? 0,
-        });
-      } else {
-        entry.reject(new Error(msg.error || 'PNG worker failed'));
-      }
-    });
-    w.on('error', (err) => {
-      if (pngWorker === w) {
-        teardownPngWorker(err instanceof Error ? err : new Error(String(err)));
-      }
-    });
-    w.on('exit', (code) => {
-      if (pngWorker === w) {
-        teardownPngWorker(new Error(`PNG worker exited (code ${code})`));
-      }
-    });
-    pngWorker = w;
-  }
-  if (pngWorkerIdleTimer) {
-    clearTimeout(pngWorkerIdleTimer);
-    pngWorkerIdleTimer = null;
-  }
-  pngWorker.ref();
-  return pngWorker;
+        }
+      : null,
+});
+
+export function shutdownPngWorker(): void {
+  pngWorkerPool.shutdown();
 }
 
 function clonePlainRegions(regions: readonly RedactRect[]): RedactRect[] {
@@ -869,37 +1029,19 @@ export async function redactPngRegionsAsync(
   if (regions.length === 0 || png.length < 33 || !png.subarray(0, 8).equals(PNG_SIG)) {
     return { png, redactedCount: 0 };
   }
-  const workerUrl = resolvePngWorkerUrl();
-  if (!workerUrl) {
-    return redactPngRegions(png, regions, options);
-  }
   try {
-    const w = getOrSpawnPngWorker(workerUrl);
-    const id = ++pngWorkerSeq;
-    const copy = new Uint8Array(png.byteLength);
-    copy.set(png);
-    const reply = await new Promise<{
-      buffer: ArrayBuffer;
-      format?: 'png' | 'jpeg';
-      redactedCount: number;
-    }>((resolve, reject) => {
-      pngWorkerPending.set(id, { resolve, reject });
-      try {
-        w.postMessage(
-          {
-            id,
-            op: 'redact',
-            buffer: copy.buffer,
-            regions: clonePlainRegions(regions),
-            pad: options.pad,
-          },
-          [copy.buffer],
-        );
-      } catch (err) {
-        pngWorkerPending.delete(id);
-        schedulePngWorkerIdle();
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
+    const reply = await pngWorkerPool.run((id) => {
+      const buffer = copyToTransferableBuffer(png);
+      return {
+        message: {
+          id,
+          op: 'redact',
+          buffer,
+          regions: clonePlainRegions(regions),
+          pad: options.pad,
+        },
+        transferList: [buffer],
+      };
     });
     return {
       png: Buffer.from(reply.buffer),
@@ -922,49 +1064,31 @@ export async function redactAndCropPngAsync(
   if (png.length < 33 || !png.subarray(0, 8).equals(PNG_SIG)) {
     return { data: png, format: 'png', redactedCount: 0 };
   }
-  const workerUrl = resolvePngWorkerUrl();
-  if (!workerUrl) {
-    return redactAndCropPngSync(png, options);
-  }
   try {
-    const w = getOrSpawnPngWorker(workerUrl);
-    const id = ++pngWorkerSeq;
-    const copy = new Uint8Array(png.byteLength);
-    copy.set(png);
     const regions = options.regions ?? [];
-    const reply = await new Promise<{
-      buffer: ArrayBuffer;
-      format?: 'png' | 'jpeg';
-      redactedCount: number;
-    }>((resolve, reject) => {
-      pngWorkerPending.set(id, { resolve, reject });
-      try {
-        w.postMessage(
-          {
-            id,
-            op: 'redactAndCrop',
-            buffer: copy.buffer,
-            regions: clonePlainRegions(regions),
-            pad: options.pad,
-            cropRegion: {
-              x: options.cropRegion.x,
-              y: options.cropRegion.y,
-              width: options.cropRegion.width,
-              height: options.cropRegion.height,
-            },
-            viewport: options.viewport
-              ? { width: options.viewport.width, height: options.viewport.height }
-              : undefined,
-            outputFormat: options.outputFormat,
-            quality: options.quality,
+    const reply = await pngWorkerPool.run((id) => {
+      const buffer = copyToTransferableBuffer(png);
+      return {
+        message: {
+          id,
+          op: 'redactAndCrop',
+          buffer,
+          regions: clonePlainRegions(regions),
+          pad: options.pad,
+          cropRegion: {
+            x: options.cropRegion.x,
+            y: options.cropRegion.y,
+            width: options.cropRegion.width,
+            height: options.cropRegion.height,
           },
-          [copy.buffer],
-        );
-      } catch (err) {
-        pngWorkerPending.delete(id);
-        schedulePngWorkerIdle();
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
+          viewport: options.viewport
+            ? { width: options.viewport.width, height: options.viewport.height }
+            : undefined,
+          outputFormat: options.outputFormat,
+          quality: options.quality,
+        },
+        transferList: [buffer],
+      };
     });
     return {
       data: Buffer.from(reply.buffer),

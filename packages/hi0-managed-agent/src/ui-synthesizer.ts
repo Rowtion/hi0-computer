@@ -1,10 +1,10 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import {
   normalizeHi0UiDocument,
   type Hi0UiCardNode,
   type Hi0UiDocument,
   type Hi0UiNode,
-} from './intelligent-ui-spec.js';
+} from '@hi0/protocol/intelligent-ui';
 import { redactSecrets } from './untrusted.js';
 
 export interface SynthesizableStageSource {
@@ -718,7 +718,10 @@ process.stdin.on('end', () => {
  * lifecycle callbacks strictly under V8 execution timeouts. Never executes untrusted JS in
  * the privileged host `wland-hub` process.
  */
-export function smokeTestInteractiveHtmlApp(html: string): InteractiveHtmlSmokeTestResult {
+export async function smokeTestInteractiveHtmlApp(
+  html: string,
+  options?: { signal?: AbortSignal },
+): Promise<InteractiveHtmlSmokeTestResult> {
   const scriptBlocks: string[] = [];
   const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
   for (const m of html.matchAll(scriptRe)) {
@@ -737,6 +740,10 @@ export function smokeTestInteractiveHtmlApp(html: string): InteractiveHtmlSmokeT
     return { ok: false, error: 'Missing inline <script> block in HTML app.' };
   }
 
+  if (options?.signal?.aborted) {
+    return { ok: false, error: 'AbortError: Startup smoke test was aborted.' };
+  }
+
   const combinedScript = scriptBlocks.join('\n;\n');
   const nodeArgs = [
     ...(NODE_PERMISSION_FLAG ? [NODE_PERMISSION_FLAG] : []),
@@ -744,20 +751,39 @@ export function smokeTestInteractiveHtmlApp(html: string): InteractiveHtmlSmokeT
     '-e',
     ISOLATED_SMOKE_CHILD_SCRIPT,
   ];
+  const payload = JSON.stringify({
+    bootstrapSource: ISOLATED_SMOKE_BOOTSTRAP_SOURCE,
+    html,
+    combinedScript,
+  });
 
   try {
-    const stdout = execFileSync(process.execPath, nodeArgs, {
-      env: {},
-      input: JSON.stringify({
-        bootstrapSource: ISOLATED_SMOKE_BOOTSTRAP_SOURCE,
-        html,
-        combinedScript,
-      }),
-      timeout: 800,
-      killSignal: 'SIGKILL',
-      maxBuffer: 64 * 1024,
-      encoding: 'utf8',
-      stdio: ['pipe', 'pipe', 'pipe'],
+    const stdout = await new Promise<string>((resolve, reject) => {
+      const child = execFile(
+        process.execPath,
+        nodeArgs,
+        {
+          env: {},
+          timeout: 800,
+          killSignal: 'SIGKILL',
+          maxBuffer: 64 * 1024,
+          encoding: 'utf8',
+          signal: options?.signal,
+        },
+        (err, out) => {
+          if (err) {
+            reject(err);
+            return;
+          }
+          resolve(typeof out === 'string' ? out : String(out ?? ''));
+        },
+      );
+      if (child.stdin) {
+        child.stdin.on('error', () => {
+          // Ignore EPIPE / broken pipe if child exits before stdin finishes writing
+        });
+        child.stdin.end(payload, 'utf8');
+      }
     });
     const parsed = JSON.parse(stdout.trim()) as {
       ok?: unknown;
@@ -783,9 +809,18 @@ export function smokeTestInteractiveHtmlApp(html: string): InteractiveHtmlSmokeT
     }
     return { ok: false, error: rawMsg };
   } catch (err) {
-    const code = err && typeof err === 'object' ? (err as { code?: unknown; signal?: unknown }).code : undefined;
-    const signal = err && typeof err === 'object' ? (err as { signal?: unknown }).signal : undefined;
-    if (code === 'ETIMEDOUT' || signal === 'SIGKILL') {
+    const errObj =
+      err && typeof err === 'object'
+        ? (err as { code?: unknown; signal?: unknown; killed?: unknown; name?: unknown })
+        : undefined;
+    const code = errObj?.code;
+    const signal = errObj?.signal;
+    const killed = errObj?.killed;
+    const name = errObj?.name;
+    if (code === 'ABORT_ERR' || name === 'AbortError' || options?.signal?.aborted) {
+      return { ok: false, error: 'AbortError: Startup smoke test was aborted.' };
+    }
+    if (code === 'ETIMEDOUT' || signal === 'SIGKILL' || killed === true) {
       return { ok: false, error: 'TimeoutError: App startup script exceeded execution budget.' };
     }
     return {
@@ -1054,6 +1089,88 @@ export function wrapCanonicalHi0UiMarkdownFence(
     }
   }
   return isFinal ? `\`\`\`hi0-ui\n${jsonBody}\n\`\`\`` : `\`\`\`hi0-ui\n${jsonBody}`;
+}
+
+const STREAMING_OPEN_FENCE_RE = /^```(?:hi0[-_]ui|json)?[ \t]*\r?\n/i;
+
+/**
+ * Stateful O(N) incremental extractor that emits the canonical ```` ```hi0-ui\n ```` opening
+ * fence once per synthesis stream and forwards only incremental JSON body deltas thereafter,
+ * suppressing any trailing closing ```` ``` ```` fence until the authoritative final frame.
+ */
+export class StreamingHi0UiFenceExtractor {
+  private state: 'seeking_start' | 'streaming_body' | 'closed' = 'seeking_start';
+  private preamble = '';
+  private trailingBackticks = '';
+
+  push(delta: string): string {
+    if (!delta || this.state === 'closed') return '';
+
+    if (this.state === 'seeking_start') {
+      this.preamble += delta;
+      const trimmedStart = this.preamble.trimStart();
+      if (!trimmedStart) return '';
+
+      const fenceMatch = STREAMING_OPEN_FENCE_RE.exec(trimmedStart);
+      if (fenceMatch) {
+        this.state = 'streaming_body';
+        const afterFence = trimmedStart.slice(fenceMatch[0].length);
+        this.preamble = '';
+        return `\`\`\`hi0-ui\n${this.consumeBody(afterFence)}`;
+      }
+
+      // If preamble starts with backticks (e.g. partial ```` ```hi0-ui\n ````), wait for newline or `{`
+      if (trimmedStart.startsWith('`')) {
+        const firstBrace = trimmedStart.indexOf('{');
+        if (firstBrace >= 0) {
+          this.state = 'streaming_body';
+          const fromBrace = trimmedStart.slice(firstBrace);
+          this.preamble = '';
+          return `\`\`\`hi0-ui\n${this.consumeBody(fromBrace)}`;
+        }
+        return '';
+      }
+
+      const firstBrace = trimmedStart.indexOf('{');
+      if (firstBrace >= 0) {
+        this.state = 'streaming_body';
+        const fromBrace = trimmedStart.slice(firstBrace);
+        this.preamble = '';
+        return `\`\`\`hi0-ui\n${this.consumeBody(fromBrace)}`;
+      }
+
+      return '';
+    }
+
+    return this.consumeBody(delta);
+  }
+
+  private consumeBody(chunk: string): string {
+    if (!chunk) return '';
+    const combined = this.trailingBackticks + chunk;
+    this.trailingBackticks = '';
+
+    const closingIdx = combined.indexOf('```');
+    if (closingIdx >= 0) {
+      this.state = 'closed';
+      return combined.slice(0, closingIdx);
+    }
+
+    // Hold at most 2 trailing backticks in case a closing ```` ``` ```` is split across chunks
+    let holdLen = 0;
+    if (combined.endsWith('``')) {
+      holdLen = 2;
+    } else if (combined.endsWith('`')) {
+      holdLen = 1;
+    }
+
+    if (holdLen > 0) {
+      this.trailingBackticks = combined.slice(combined.length - holdLen);
+      return combined.slice(0, combined.length - holdLen);
+    }
+
+    return combined;
+  }
 }
 
 /**

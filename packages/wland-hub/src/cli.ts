@@ -4,6 +4,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_HI0_HUB_PORT } from '@hi0/protocol';
 import { CftInstaller, isCftAutoInstallDisabled } from './cft-installer.js';
+import { registerProcessFaultHandlers } from './emitter-lifecycle.js';
+import { createCliShutdownHandler } from './lifecycle.js';
 import { createHubServer } from './server.js';
 import { findAvailableLocalPort } from './port-utils.js';
 import { RuntimeBootstrapManager } from './runtime-bootstrap.js';
@@ -44,28 +46,30 @@ async function main() {
   const preferredDisplayPort = Number(process.env.HI0_VM_DISPLAY_PORT ?? (cloudLocal ? 48080 : 18080));
   const preferredLauncherPort = Number(process.env.HI0_VM_LAUNCHER_PORT ?? (cloudLocal ? 48081 : 18081));
 
-  let displayPort: number;
-  let launcherPort: number;
-  if (cloudLocal) {
-    displayPort = preferredDisplayPort;
-    launcherPort = preferredLauncherPort;
-  } else {
-    const probeVm = createVmDriver({
-      vmName,
-      image: process.env.HI0_VM_IMAGE ?? 'hi0-runtime:v1',
-      baseDataDir,
-      workspaceDir: initialSpace.spaceDir,
-    });
-    const livePorts = await probeVm.inspectRunningMappedPorts().catch(() => null);
+  const vm = createVmDriver({
+    vmName,
+    image: process.env.HI0_VM_IMAGE ?? 'hi0-runtime:v1',
+    displayPort: preferredDisplayPort,
+    launcherPort: preferredLauncherPort,
+    baseDataDir,
+    workspaceDir: initialSpace.spaceDir,
+    linkedFolders: initialSpace.linkedFolders,
+    localMode: cloudLocal,
+  });
 
+  let initialVmRunning: boolean | undefined;
+  if (!cloudLocal) {
+    const livePorts = await vm.inspectRunningMappedPorts().catch(() => null);
     if (livePorts) {
-      displayPort = livePorts.displayPort;
-      launcherPort = livePorts.launcherPort;
+      vm.setMappedPorts(livePorts.displayPort, livePorts.launcherPort);
+      initialVmRunning = true;
     } else {
+      initialVmRunning = vm.getCachedVmRunning() ?? false;
       const reserved = new Set<number>([port]);
-      displayPort = await findAvailableLocalPort(preferredDisplayPort, { exclude: reserved });
+      const displayPort = await findAvailableLocalPort(preferredDisplayPort, { exclude: reserved });
       reserved.add(displayPort);
-      launcherPort = await findAvailableLocalPort(preferredLauncherPort, { exclude: reserved });
+      const launcherPort = await findAvailableLocalPort(preferredLauncherPort, { exclude: reserved });
+      vm.setMappedPorts(displayPort, launcherPort);
       if (displayPort !== preferredDisplayPort || launcherPort !== preferredLauncherPort) {
         console.log(
           `[hi0-hub] host VM ports auto-assigned display=${displayPort} launcher=${launcherPort}`,
@@ -73,17 +77,6 @@ async function main() {
       }
     }
   }
-
-  const vm = createVmDriver({
-    vmName,
-    image: process.env.HI0_VM_IMAGE ?? 'hi0-runtime:v1',
-    displayPort,
-    launcherPort,
-    baseDataDir,
-    workspaceDir: initialSpace.spaceDir,
-    linkedFolders: initialSpace.linkedFolders,
-    localMode: cloudLocal,
-  });
 
   const bootstrap = cloudLocal
     ? undefined
@@ -115,6 +108,7 @@ async function main() {
     initialControllerClientId: 'local-console',
     autoYieldOnAgentTask: true,
     vm,
+    initialVmRunning,
     bootstrap,
     cftInstaller,
   });
@@ -165,26 +159,22 @@ async function main() {
     }
   }
 
-  let shuttingDown = false;
-  const shutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    const forceExitTimer = setTimeout(() => process.exit(1), 5_000);
-    forceExitTimer.unref();
-    try {
-      await hub.close();
-    } finally {
-      process.exit(0);
-    }
-  };
-  process.on('SIGINT', () => void shutdown());
-  process.on('SIGTERM', () => void shutdown());
+  const shutdown = createCliShutdownHandler({
+    close: () => hub.close(),
+  });
+  process.on('SIGINT', () => void shutdown(0));
+  process.on('SIGTERM', () => void shutdown(0));
+  registerProcessFaultHandlers(process, {
+    onFatalException: () => {
+      void shutdown(1);
+    },
+  });
 
   // When launched by Hi0.app with a stdin watchdog pipe, exit automatically if the parent dies (e.g. SIGKILL)
   if (process.env.HI0_PARENT_STDIN_WATCH === '1') {
     process.stdin.resume();
-    process.stdin.on('end', () => void shutdown());
-    process.stdin.on('close', () => void shutdown());
+    process.stdin.on('end', () => void shutdown(0));
+    process.stdin.on('close', () => void shutdown(0));
   }
 }
 

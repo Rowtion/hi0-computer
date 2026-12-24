@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import test from 'node:test';
+import type { ActivityEntry, HubServerEvent } from '@hi0/protocol';
+import {
+  type ActivityStreamEvent,
+  diffWorkspaceTree,
+  snapshotWorkspaceTree,
+} from '../src/activity.js';
 import { CodeModeDispatcher } from '../src/code-mode-bridge.js';
+import { DeclaredOutputsStore } from '../src/declared-outputs.js';
 import {
   cropRgbaImage,
   encodeJPEG,
@@ -12,6 +19,8 @@ import {
   shutdownJpegWorker,
 } from '../src/image-codec.js';
 import { InputArbiter } from '../src/index.js';
+import { createManagedAgentHost } from '../src/managed-agent-host.js';
+import { createMcpActionRunner } from '../src/mcp-action-runner.js';
 import { createMcpRuntime, type McpVmController } from '../src/mcp-runtime.js';
 import {
   decodePngToRgba,
@@ -22,6 +31,8 @@ import {
   shutdownPngWorker,
 } from '../src/redaction.js';
 import type { ShadowCompositor } from '../src/shadow-compositor.js';
+import { ShellRunRegistry } from '../src/shell-stream.js';
+import { OsUserManager } from '../src/users.js';
 
 function localPythonSpawnSpec(runnerPyCode: string, _cwd: string) {
   return {
@@ -397,5 +408,477 @@ test('PNG redaction worker keeps main-thread stalls below 8.3ms 120 FPS budget a
     }
   } finally {
     shutdownPngWorker();
+  }
+});
+
+test('snapshotWorkspaceTree detects created and modified files asynchronously without blocking event-loop timers', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-ws-scan-async-'));
+  try {
+    // Missing out/ and downloads/ directories must resolve cleanly to an empty map
+    const emptySnap = await snapshotWorkspaceTree(tmp);
+    assert.equal(emptySnap.size, 0);
+
+    const outDir = join(tmp, 'out');
+    const downloadsDir = join(tmp, 'downloads');
+    const nestedDir = join(outDir, 'reports', 'q4');
+    const ignoredDir = join(outDir, 'node_modules', 'pkg');
+    mkdirSync(nestedDir, { recursive: true });
+    mkdirSync(downloadsDir, { recursive: true });
+    mkdirSync(ignoredDir, { recursive: true });
+
+    // Populate ~400 files across out/ and downloads/ plus hidden and ignored entries
+    for (let i = 0; i < 200; i += 1) {
+      writeFileSync(join(nestedDir, `item-${i}.txt`), `out-${i}`);
+      writeFileSync(join(downloadsDir, `dl-${i}.txt`), `dl-${i}`);
+    }
+    writeFileSync(join(outDir, '.hidden.txt'), 'secret');
+    writeFileSync(join(ignoredDir, 'index.js'), 'module.exports = {}');
+
+    // Run async snapshot while monitoring event-loop delay and firing timers
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const loopDelay = monitorEventLoopDelay({ resolution: 1 });
+    loopDelay.enable();
+    const before = await snapshotWorkspaceTree(tmp);
+    loopDelay.disable();
+
+    const maxDelayMs = loopDelay.max / 1e6;
+    assert.ok(
+      maxDelayMs < 50,
+      `snapshotWorkspaceTree max event-loop delay ${maxDelayMs.toFixed(2)}ms exceeded 50ms ceiling`,
+    );
+
+    // Hidden and ignored entries must be excluded while normal files are tracked
+    assert.equal(before.has('/workspace/out/.hidden.txt'), false);
+    assert.equal(before.has('/workspace/out/node_modules/pkg/index.js'), false);
+    assert.equal(before.has('/workspace/out/reports/q4/item-0.txt'), true);
+    assert.equal(before.has('/workspace/downloads/dl-0.txt'), true);
+
+    // Create a new file in out/ and modify an existing file in downloads/
+    const createdPath = join(outDir, 'summary.md');
+    writeFileSync(createdPath, '# Created Report\n');
+    const modifiedPath = join(downloadsDir, 'dl-0.txt');
+    writeFileSync(modifiedPath, 'dl-0-updated-with-more-bytes');
+    const bumped = new Date(Date.now() + 2_000);
+    utimesSync(modifiedPath, bumped, bumped);
+
+    const after = await snapshotWorkspaceTree(tmp);
+    const diff = diffWorkspaceTree(before, after);
+    assert.ok(diff.includes('/workspace/out/summary.md'), `expected created file in diff: ${JSON.stringify(diff)}`);
+    assert.ok(diff.includes('/workspace/downloads/dl-0.txt'), `expected modified file in diff: ${JSON.stringify(diff)}`);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('hi0_execute with N mutating nested RPCs runs only 2 workspace scans and reports changed files in outer workspaceDiff', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-nested-scan-'));
+  mkdirSync(join(tmp, 'out'), { recursive: true });
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+
+  try {
+    let scanCount = 0;
+    const countingSnapshot: typeof snapshotWorkspaceTree = async (dir) => {
+      scanCount += 1;
+      return snapshotWorkspaceTree(dir);
+    };
+
+    const N = 5;
+    const activityLog: ActivityEntry[] = [];
+    const outputOwners = new Map<string, { userId: string; displayName: string; color: string }>();
+    const controlEvents: HubServerEvent[] = [];
+
+    const fakeMcpRuntime = {
+      executeTool: async (tool: string, input: Record<string, unknown>) => {
+        if (tool === 'workspace_files' && input.action === 'write') {
+          const relPath = String(input.path ?? '').replace(/^\/?workspace\//, '');
+          const absPath = join(tmp, relPath);
+          mkdirSync(join(absPath, '..'), { recursive: true });
+          writeFileSync(absPath, String(input.content ?? ''));
+          return {
+            ok: true,
+            data: { path: `/workspace/${relPath}`, bytes: String(input.content ?? '').length },
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+          };
+        }
+        return {
+          ok: true,
+          data: { ok: true },
+          epoch: 0,
+          controlState: 'AGENT_CONTROL' as const,
+          disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+        };
+      },
+    };
+
+    const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+    const osUsers = new OsUserManager();
+    const { runMcpTool } = createMcpActionRunner({
+      autoYieldOnAgentTask: false,
+      workspaceDir: tmp,
+      arbiter,
+      osUsers,
+      shellRuns: new ShellRunRegistry(),
+      declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => tmp }),
+      outputOwners,
+      activityLog,
+      activeCodeModeAborts: new Set(),
+      getMcpRuntime: () =>
+        fakeMcpRuntime as unknown as ReturnType<typeof createMcpRuntime>,
+      getShadow: () => undefined,
+      getSessionTracker: () => null,
+      getCurrentSpaceState: () => ({
+        initialized: true,
+        spaceDir: tmp,
+        defaultSpaceDir: tmp,
+        linkedFolders: [],
+      }),
+      getEffectiveSpaceRoots: () => [],
+      getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+      getOrCreateCodeModeDispatcher: () => dispatcher,
+      recordMcpClient: () => 'test-client',
+      listOutputsWithOwners: async () => [],
+      findLinkedFolderForHostPath: () => ({ approved: false }),
+      requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+      isFolderApprovalTakeoverActive: () => false,
+      setFolderApprovalTakeoverActive: () => {},
+      hasPendingFolderLinkRequests: () => false,
+      cancelAllPendingFolderLinkRequests: () => {},
+      getLastHumanClientId: () => 'human',
+      setLastHumanClientId: () => {},
+      clearExternalAgentIdleTimer: () => {},
+      incrementActiveExternalAgentTools: () => {},
+      decrementActiveExternalAgentTools: () => 0,
+      scheduleExternalAgentIdleYield: () => {},
+      nextSeq: () => controlEvents.length + 1,
+      makeStateEvent: () => ({
+        type: 'session.state',
+        seq: 1,
+        state: 'AGENT_CONTROL',
+        epoch: 0,
+        controllerClientId: null,
+        locked: false,
+      }),
+      broadcastControlEvent: (ev) => {
+        controlEvents.push(ev);
+      },
+      broadcastActivityEvent: () => {},
+      snapshotWorkspaceTree: countingSnapshot,
+    });
+
+    const res = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'python',
+        code: `
+for i in range(${N}):
+    hi0.files.write(f"out/nested-{i}.txt", f"payload-{i}")
+hi0.result({"written": ${N}})
+`,
+      },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+
+    assert.equal(res.ok, true, JSON.stringify(res));
+    // Must only scan before + after outer hi0_execute (2 total, not 2 + 2*N)
+    assert.equal(scanCount, 2, `Expected exactly 2 workspace scans for ${N} nested writes, got ${scanCount}`);
+
+    const outerEntry = activityLog.find((e) => e.tool === 'hi0_execute');
+    assert.ok(outerEntry, 'Expected outer hi0_execute activity entry');
+    assert.ok(Array.isArray(outerEntry.workspaceDiff), 'Expected outer workspaceDiff');
+    for (let i = 0; i < N; i += 1) {
+      const expected = `/workspace/out/nested-${i}.txt`;
+      assert.ok(
+        outerEntry.workspaceDiff.includes(expected),
+        `Expected ${expected} in outer workspaceDiff: ${JSON.stringify(outerEntry.workspaceDiff)}`,
+      );
+      assert.ok(outputOwners.has(expected), `Expected ${expected} in outputOwners`);
+    }
+
+    // Nested mutating RPC entries should have skipped redundant workspace diffing
+    const nestedEntries = activityLog.filter((e) => e.tool === 'workspace_files');
+    assert.equal(nestedEntries.length, N);
+    for (const nested of nestedEntries) {
+      assert.equal(nested.workspaceDiff, undefined);
+    }
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher pre-warmed Python zygote and Node standby isolate PIDs, env, globals, FDs, and handle concurrent fallback', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-zygote-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  try {
+    // 1. Eager warmup pre-boots dispatcher before first execute()
+    await dispatcher.warmup();
+    assert.deepEqual(dispatcher.stats(), { spawns: 1, executions: 0, alive: true });
+
+    // 2. Sequential Python runs via zygote: distinct PIDs, zero env/global leakage, no leaked FDs > 2
+    const py1 = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      extraEnv: { HI0_RUN_TAG: 'py-run-1' },
+      code: `
+import os, sys
+os.environ["HI0_PY_LEAK"] = "secret-1"
+hi0._test_leaked_attr = "leaked-global"
+open_fds = []
+for d in ("/proc/self/fd", "/dev/fd"):
+    if os.path.isdir(d):
+        open_fds = sorted(int(n) for n in os.listdir(d) if n.isdigit())
+        break
+hi0.result({
+    "pid": os.getpid(),
+    "pgrp": os.getpgrp(),
+    "tag": os.environ.get("HI0_RUN_TAG"),
+    "extraFds": [fd for fd in open_fds if fd > 2],
+})
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(py1.ok, true, `py1 failed: ${py1.stderrTail} ${py1.error?.message}`);
+    const py1Data = py1.result as { pid: number; pgrp: number; tag: string; extraFds: number[] };
+    assert.equal(py1Data.tag, 'py-run-1');
+    assert.equal(py1Data.pgrp, py1Data.pid, 'Forked Python child must run in its own session/process group');
+    // Only std FDs (0,1,2) should be open before RPC connects (listdir closes its own dir fd; allow at most 1 transient fd on macOS/Linux)
+    assert.ok(py1Data.extraFds.length <= 1, `Unexpected inherited FDs in zygote child: ${JSON.stringify(py1Data.extraFds)}`);
+
+    const py2 = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `
+import os
+hi0.result({
+    "pid": os.getpid(),
+    "pgrp": os.getpgrp(),
+    "leakEnv": os.environ.get("HI0_PY_LEAK"),
+    "tag": os.environ.get("HI0_RUN_TAG"),
+    "leakAttr": getattr(hi0, "_test_leaked_attr", None),
+})
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(py2.ok, true, `py2 failed: ${py2.stderrTail} ${py2.error?.message}`);
+    const py2Data = py2.result as { pid: number; pgrp: number; leakEnv: string | null; tag: string | null; leakAttr: string | null };
+    assert.notEqual(py2Data.pid, py1Data.pid);
+    assert.equal(py2Data.pgrp, py2Data.pid);
+    assert.equal(py2Data.leakEnv, null);
+    assert.equal(py2Data.tag, null);
+    assert.equal(py2Data.leakAttr, null);
+
+    // 3. Sequential JavaScript runs via single-use Node standby: distinct PIDs, zero env/globalThis leakage
+    // Give background standby a moment to finish booting if needed
+    await new Promise((r) => setTimeout(r, 150));
+    const js1 = await dispatcher.execute({
+      language: 'javascript',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      extraEnv: { HI0_JS_TAG: 'js-run-1' },
+      code: `
+process.env.HI0_JS_LEAK = 'secret-js';
+globalThis.__HI0_LEAKED_GLOBAL__ = 'leaked-js';
+return { pid: process.pid, tag: process.env.HI0_JS_TAG, rpc: await hi0.app.list() };
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: { ok: true } }),
+    });
+    assert.equal(js1.ok, true, `js1 failed: ${js1.stderrTail} ${js1.error?.message}`);
+    const js1Data = js1.result as { pid: number; tag: string; rpc: { ok: boolean } };
+    assert.equal(js1Data.tag, 'js-run-1');
+    assert.equal(js1Data.rpc.ok, true);
+
+    await new Promise((r) => setTimeout(r, 150));
+    const js2 = await dispatcher.execute({
+      language: 'javascript',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `
+return {
+  pid: process.pid,
+  leakEnv: process.env.HI0_JS_LEAK ?? null,
+  tag: process.env.HI0_JS_TAG ?? null,
+  leakGlobal: globalThis.__HI0_LEAKED_GLOBAL__ ?? null,
+};
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(js2.ok, true, `js2 failed: ${js2.stderrTail} ${js2.error?.message}`);
+    const js2Data = js2.result as { pid: number; leakEnv: string | null; tag: string | null; leakGlobal: string | null };
+    assert.notEqual(js2Data.pid, js1Data.pid);
+    assert.equal(js2Data.leakEnv, null);
+    assert.equal(js2Data.tag, null);
+    assert.equal(js2Data.leakGlobal, null);
+
+    // 4. Concurrent fallback: 3 simultaneous Python runs + 2 simultaneous JS runs all succeed with distinct PIDs
+    const concurrent = await Promise.all([
+      ...([1, 2, 3] as const).map((n) =>
+        dispatcher.execute({
+          language: 'python',
+          cwd: tmp,
+          timeoutMs: 15_000,
+          extraEnv: { CONC_ID: `py-${n}` },
+          code: `
+import os, time
+time.sleep(0.08)
+hi0.result({"pid": os.getpid(), "id": os.environ.get("CONC_ID")})
+`,
+          onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+        }),
+      ),
+      ...([1, 2] as const).map((n) =>
+        dispatcher.execute({
+          language: 'javascript',
+          cwd: tmp,
+          timeoutMs: 15_000,
+          extraEnv: { CONC_ID: `js-${n}` },
+          code: `
+await new Promise((r) => setTimeout(r, 80));
+return { pid: process.pid, id: process.env.CONC_ID };
+`,
+          onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+        }),
+      ),
+    ]);
+    const pids = new Set<number>();
+    const ids: string[] = [];
+    for (const res of concurrent) {
+      assert.equal(res.ok, true, `Concurrent run failed: ${res.stderrTail} ${res.error?.message}`);
+      const d = res.result as { pid: number; id: string };
+      pids.add(d.pid);
+      ids.push(d.id);
+    }
+    assert.equal(pids.size, 5, 'Every concurrent run must have a distinct OS PID');
+    assert.deepEqual(ids, ['py-1', 'py-2', 'py-3', 'js-1', 'js-2']);
+    assert.equal(dispatcher.stats().spawns, 1);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('recordKernelToolActivity computes async workspaceDiff and emits it on action.result and activity.done', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-kernel-diff-'));
+  mkdirSync(join(tmp, 'out'), { recursive: true });
+
+  const controlEvents: HubServerEvent[] = [];
+  const activityEvents: ActivityStreamEvent[] = [];
+  let seq = 0;
+
+  const host = createManagedAgentHost({
+    baseDataDir: tmp,
+    workspaceDir: tmp,
+    arbiter: new InputArbiter({ initialState: 'AGENT_CONTROL' }),
+    osUsers: new OsUserManager(),
+    shellRuns: new ShellRunRegistry(),
+    declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => tmp }),
+    activityLog: [],
+    vm: {
+      status: async () => ({
+        runtime: 'apple-container',
+        vmName: 'hi0-test-vm',
+        image: 'hi0-runtime:v1',
+        guestArch: 'arm64',
+        vmRunning: true,
+        waylandReady: false,
+        firewallActive: true,
+        blockedCidrs: [],
+        workspaceDir: tmp,
+        apps: [],
+      }),
+      execShell: async () => {
+        // Give the unawaited start-phase snapshotWorkspaceTree a moment to complete on the empty out/ dir
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        writeFileSync(join(tmp, 'out', 'kernel-artifact.txt'), 'generated-by-kernel-shell');
+        return {
+          exitCode: 0,
+          stdout: 'created kernel-artifact.txt',
+          stderr: '',
+          cwd: '/workspace',
+          user: 'guiuser' as const,
+        };
+      },
+    },
+    getSessionTracker: () => null,
+    getCurrentSpaceState: () => ({
+      initialized: true,
+      spaceDir: tmp,
+      defaultSpaceDir: tmp,
+      linkedFolders: [],
+    }),
+    getEffectiveSpaceRoots: () => [],
+    listOutputsWithOwners: async () => [],
+    recordMcpClient: () => 'hi0-builtin',
+    getLastHumanClientId: () => 'human',
+    setLastHumanClientId: () => {},
+    settleExternalAgentIdle: () => false,
+    runMcpTool: async () => ({
+      ok: true,
+      data: {},
+      epoch: 0,
+      controlState: 'AGENT_CONTROL',
+      disposition: { delivery: 'confirmed', retry: 'safe' },
+    }),
+    nextSeq: () => {
+      seq += 1;
+      return seq;
+    },
+    makeStateEvent: () => ({
+      type: 'session.state',
+      seq: 1,
+      state: 'AGENT_CONTROL',
+      epoch: 0,
+      controllerClientId: null,
+      locked: false,
+    }),
+    broadcastControlEvent: (ev) => {
+      controlEvents.push(ev);
+    },
+    broadcastActivityEvent: (ev) => {
+      activityEvents.push(ev);
+    },
+  });
+
+  try {
+    const shellTool = host.tools.find((t) => t.name === 'shell');
+    assert.ok(shellTool, 'Expected shell kernel tool on managed agent host');
+
+    const toolRes = (await shellTool.execute(
+      { command: 'echo hi > /workspace/out/kernel-artifact.txt' },
+      {
+        sessionId: 'sess_kernel_diff',
+        executionId: 'exec_kernel_diff_1',
+        signal: new AbortController().signal,
+      },
+    )) as { isError?: boolean };
+    assert.notEqual(toolRes.isError, true);
+
+    // Wait for async done-phase snapshot + event broadcast
+    const deadline = Date.now() + 3_000;
+    while (
+      Date.now() < deadline &&
+      (!controlEvents.some((e) => e.type === 'action.result') ||
+        !activityEvents.some((e) => e.type === 'activity.done'))
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    const actionResult = controlEvents.find(
+      (e): e is Extract<HubServerEvent, { type: 'action.result' }> => e.type === 'action.result',
+    );
+    assert.ok(actionResult, 'Expected action.result control event');
+    assert.deepEqual(actionResult.workspaceDiff, ['/workspace/out/kernel-artifact.txt']);
+
+    const activityDone = activityEvents.find(
+      (e): e is Extract<ActivityStreamEvent, { type: 'activity.done' }> => e.type === 'activity.done',
+    );
+    assert.ok(activityDone, 'Expected activity.done event');
+    assert.deepEqual(activityDone.entry.workspaceDiff, ['/workspace/out/kernel-artifact.txt']);
+  } finally {
+    await host.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
