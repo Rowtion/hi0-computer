@@ -3,165 +3,42 @@ import { existsSync, readdirSync, statSync } from 'node:fs';
 import { extname, join, posix } from 'node:path';
 import type {
   ActionTier,
-  ActivityHighlightKind,
-  ActivityHighlightPoint,
+  ActivityEntry,
+  ActivityHighlight,
+  ActivityLiveHierarchy,
   ActivitySummaryI18n,
   ErrorCode,
   McpToolName,
+  PendingHostFolderLinkRequest,
+  StudioOutputAppSpec,
+  VisualTracePhase,
+  VisualTracePhaseKind,
+  WorkspaceOutputItem,
 } from '@hi0/protocol';
 import {
   classifyStepForPhase,
   formatCoalescedPhaseTitle,
   inferPhaseKindFromTitle,
   isNoisePhaseArtifact,
-  resolveDeclaredPhaseKind,
-  type VisualTracePhase,
-  type VisualTracePhaseKind,
-  type VisualTracePlan,
 } from './trace-phases.js';
 import type { ShellRunRecord, ShellRunStatus } from './shell-stream.js';
 
-export type { ShellRunRecord, ShellRunStatus };
-
-export interface ActivityLiveHierarchy {
-  /** Top-level User / Agent identity perspective */
-  userId?: string;
-  userDisplayName?: string;
-  userColor?: string;
-  client: string;
-  /** L1 Session layer */
-  sessionId?: string;
-  traceId: string;
-  traceTitle: string;
-  traceSource: 'explicit' | 'declared' | 'inferred';
-  /** L2 Turn / Subtask layer */
-  turnId: string;
-  turnIndex: number;
-  turnTitle: string;
-  turnStartedAt: number;
-  turnElapsedMs: number;
-  turnStatus: 'running' | 'ok' | 'error' | 'blocked';
-  plan?: VisualTracePlan;
-  /** L3 Aggregated Semantic Phases (default Dynamic Island milestone rows) */
-  phases: VisualTracePhase[];
-  activePhaseId?: string;
-  /** L4 Raw Step count (drill-down via GET /api/traces/:id or entry.phaseId) */
-  stepCount: number;
-}
-
-export interface ActivityHighlight {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  space: 'viewport_logical';
-  windowKey?: string;
-  kind?: ActivityHighlightKind;
-  from?: ActivityHighlightPoint;
-  to?: ActivityHighlightPoint;
-  points?: ActivityHighlightPoint[];
-  durationMs?: number;
-}
+export type {
+  ActivityEntry,
+  ActivityHighlight,
+  ActivityLiveHierarchy,
+  PendingHostFolderLinkRequest,
+  ShellRunRecord,
+  ShellRunStatus,
+  StudioOutputAppSpec,
+  WorkspaceOutputItem,
+};
 
 export type ActivityToolName = McpToolName;
-
-export interface ActivityEntry {
-  actionId: string;
-  client: string;
-  userId?: string;
-  userDisplayName?: string;
-  userColor?: string;
-  /** 4-tier execution hierarchy metadata for Dynamic Island (Session -> Turn -> Phase -> Step). */
-  sessionId?: string;
-  traceId?: string;
-  traceTitle?: string;
-  turnId?: string;
-  turnTitle?: string;
-  traceSource?: 'explicit' | 'declared' | 'inferred';
-  phaseId?: string;
-  phaseKind?: VisualTracePhaseKind;
-  phaseTitle?: string;
-  phaseStepCount?: number;
-  phaseElapsedMs?: number;
-  planStepIndex?: number;
-  planTotalSteps?: number;
-  tier: ActionTier;
-  tool: ActivityToolName;
-  summary: string;
-  summaryI18n?: ActivitySummaryI18n;
-  command?: string;
-  cwd?: string;
-  /** Source script executed by `hi0_execute` (redacted & bounded for TUI inspection). */
-  code?: string;
-  /** Script language for `hi0_execute` (`python` | `javascript`). */
-  language?: 'python' | 'javascript';
-  /** Compact TUI-formatted tool parameters (for non-shell/non-code tools). */
-  inputPreview?: string;
-  /** Compact TUI-formatted return result (e.g. `hi0.result(...)`, window info, observe summary). */
-  resultPreview?: string;
-  /** Nested `hi0.*` RPC count executed inside `hi0_execute`. */
-  rpcCount?: number;
-  /** User-facing deliverables published via `hi0.deliver(...)` during this action. */
-  deliveredOutputs?: Array<{ path: string; title: string }>;
-  savedPath?: string;
-  strokeCount?: number;
-  status: 'running' | 'ok' | 'error' | 'blocked';
-  startedAt: number;
-  finishedAt?: number;
-  elapsedMs?: number;
-  exitCode?: number;
-  errorCode?: ErrorCode;
-  errorMessage?: string;
-  outputTail: string;
-  workspaceDiff?: string[];
-  highlight?: ActivityHighlight;
-}
-
 export interface OutputOwnerInfo {
   userId: string;
   displayName: string;
   color: string;
-}
-
-export interface StudioOutputAppSpec {
-  studioId: string;
-  port: number;
-  entryPath: string;
-  healthPath: string;
-  scriptPath?: string;
-}
-
-export interface WorkspaceOutputItem {
-  path: string;
-  name: string;
-  /** Human-readable deliverable title declared by the Agent (e.g. "太阳系交互网页") */
-  title?: string;
-  subtitle?: string;
-  kind?: 'file' | 'studio';
-  studio?: StudioOutputAppSpec;
-  /** Optional workspace-relative preview cover image path for Studio thumbnails */
-  previewPath?: string;
-  /** Optional workspace-relative primary file or script path for host Finder reveal */
-  revealPath?: string;
-  area: 'out' | 'downloads' | 'user';
-  size: number;
-  /** First time this deliverable was declared (ms epoch) */
-  createdAtMs?: number;
-  mtimeMs: number;
-  isDirectory: boolean;
-  ownerUserId?: string;
-  ownerDisplayName?: string;
-  ownerColor?: string;
-  sessionId?: string;
-}
-
-export interface PendingHostFolderLinkRequest {
-  id: string;
-  hostPath: string;
-  name: string;
-  client: string;
-  reason?: string;
-  requestedAt: number;
 }
 
 export type ActivityStreamEvent =

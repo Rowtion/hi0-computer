@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { X } from 'lucide-react';
+import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { Alert, Badge, Button, Input, SegmentedControl } from '../ui';
 import { useI18n, type LocaleId } from '../i18n';
+import { useActionFeedback } from '../lib/action-feedback';
+import { formatUserError, type FormattedUserError } from '../lib/error-format';
 import { hubFetch } from '../lib/hub-auth';
 import { setHubEgressMode, type NetworkEgressMode } from '../stores/hub-status-store';
 import './settings-macos.css';
@@ -48,10 +51,11 @@ export function NetworkSettingsSection({
   onRestartVm,
 }: NetworkSettingsSectionProps) {
   const { t, locale } = useI18n();
+  const { notifyWarning } = useActionFeedback();
   const [egressMode, setEgressMode] = useState<NetworkEgressMode>('all');
   const [allowedDomains, setAllowedDomains] = useState<string[]>([]);
   const [domainDraft, setDomainDraft] = useState('');
-  const [egressError, setEgressError] = useState<string | null>(null);
+  const [egressError, setEgressError] = useState<FormattedUserError | null>(null);
   const [savingNetwork, setSavingNetwork] = useState(false);
   const [restartRequired, setRestartRequired] = useState(false);
 
@@ -69,23 +73,48 @@ export function NetworkSettingsSection({
             ? data.preferences.network.allowedDomains
             : [],
         );
-        setEgressError(data.egressStatus?.error ?? null);
+        setEgressError(
+          data.egressStatus?.error
+            ? formatUserError(data.egressStatus.error, {
+                fallbackMessage: t('settings.network.applyError'),
+                locale,
+                context: 'networkPolicy',
+              })
+            : null,
+        );
         setRestartRequired(Boolean(data.restartRequired));
       }
     } catch {
       // Ignore while booting
     }
-  }, []);
+  }, [locale, t]);
 
   useEffect(() => {
     if (!active) return;
     void loadPreferences();
   }, [active, loadPreferences]);
 
-  const saveNetworkPolicy = async (next: { mode?: NetworkEgressMode; allowedDomains?: string[] }) => {
-    if (savingNetwork) return;
+  const saveNetworkPolicy = async (next: {
+    mode?: NetworkEgressMode;
+    allowedDomains?: string[];
+  }): Promise<boolean> => {
+    if (savingNetwork) return false;
+    const prevMode = egressMode;
+    const prevDomains = allowedDomains;
     const targetMode = next.mode ?? egressMode;
     const targetDomains = next.allowedDomains ?? allowedDomains;
+    const rollback = (rawError: unknown) => {
+      const formatted = formatUserError(rawError, {
+        fallbackMessage: t('settings.network.applyError'),
+        locale,
+        context: 'networkPolicy',
+      });
+      setEgressMode(prevMode);
+      setHubEgressMode(prevMode);
+      setAllowedDomains(prevDomains);
+      setEgressError(formatted);
+      notifyWarning(formatted.summary, formatted.hint || undefined);
+    };
     setEgressMode(targetMode);
     setHubEgressMode(targetMode);
     setAllowedDomains(targetDomains);
@@ -103,10 +132,13 @@ export function NetworkSettingsSection({
           },
         }),
       });
-      if (res.status === 401 || res.status === 403) {
-        return;
+      if (!res.ok) {
+        rollback(`HTTP ${res.status}`);
+        return false;
       }
-      const data = (await res.json().catch(() => ({}))) as PreferencesResponse;
+      const data = (await res.json().catch(() => ({}))) as PreferencesResponse & {
+        error?: string;
+      };
       if (data.ok && data.preferences?.network) {
         const applied = normalizeClientEgressMode(data.preferences.network.mode);
         setEgressMode(applied);
@@ -116,19 +148,31 @@ export function NetworkSettingsSection({
             ? data.preferences.network.allowedDomains
             : [],
         );
-        setEgressError(data.egressStatus?.error ?? null);
+        const statusErr = data.egressStatus?.error
+          ? formatUserError(data.egressStatus.error, {
+              fallbackMessage: t('settings.network.applyError'),
+              locale,
+              context: 'networkPolicy',
+            })
+          : null;
+        setEgressError(statusErr);
         setRestartRequired(Boolean(data.restartRequired));
-      } else {
-        setEgressError(t('settings.network.applyError'));
+        if (statusErr) {
+          notifyWarning(statusErr.summary, statusErr.hint || undefined);
+        }
+        return true;
       }
-    } catch {
-      setEgressError(t('settings.network.applyError'));
+      rollback(data.egressStatus?.error ?? data.error ?? `HTTP ${res.status}`);
+      return false;
+    } catch (err) {
+      rollback(err);
+      return false;
     } finally {
       setSavingNetwork(false);
     }
   };
 
-  const handleAddDomains = () => {
+  const handleAddDomains = async () => {
     if (savingNetwork) return;
     const rawTokens = domainDraft
       .split(/[\s,;]+/)
@@ -136,8 +180,10 @@ export function NetworkSettingsSection({
       .filter(Boolean);
     if (rawTokens.length === 0) return;
     const merged = Array.from(new Set([...allowedDomains, ...rawTokens]));
-    setDomainDraft('');
-    void saveNetworkPolicy({ mode: 'allowlist', allowedDomains: merged });
+    const ok = await saveNetworkPolicy({ mode: 'allowlist', allowedDomains: merged });
+    if (ok) {
+      setDomainDraft('');
+    }
   };
 
   const handleRemoveDomain = (domain: string) => {
@@ -273,8 +319,11 @@ export function NetworkSettingsSection({
         ) : null}
 
         {egressError ? (
-          <div className="hi0-macset__row">
-            <Alert tone="danger" title={egressError} />
+          <div className="hi0-macset__row hi0-macset__row--col">
+            <Alert tone="danger" title={egressError.summary}>
+              {egressError.hint}
+            </Alert>
+            <TechnicalDetailsDisclosure compact details={egressError.technicalDetail} />
           </div>
         ) : null}
       </div>

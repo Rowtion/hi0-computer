@@ -804,10 +804,11 @@ test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verific
     // Apply emits JSON handoff manifest (no PowerShell script)
     const applyingSnap = updater.applyUpdateAndRestart();
     assert.equal(applyingSnap.phase, 'applying');
-    assert.ok(spawnedManifestPath);
-    assert.ok(spawnedManifestPath!.endsWith('update-handoff.json'));
+    const capturedManifestPath = spawnedManifestPath as string | null;
+    assert.ok(capturedManifestPath);
+    assert.ok(capturedManifestPath.endsWith('update-handoff.json'));
     const manifest = JSON.parse(
-      readFileSync(spawnedManifestPath!, 'utf8'),
+      readFileSync(capturedManifestPath, 'utf8'),
     ) as WindowsUpdateHandoffManifest;
     assert.equal(manifest.stagedExePath, readySnap.stagedAppPath);
     assert.ok(manifest.stagingRootDir.startsWith(join(cacheDir, 'updates')));

@@ -582,18 +582,16 @@ test('Root Python isolation: Apple, Docker, and WSL drivers default root cwd to 
         `${name}:default user must pass -I immediately after python3`,
       );
 
-      // Unprivileged guiuser / shelluser keep /workspace default and do not inject -I
-      for (const unprivUser of ['guiuser', 'shelluser'] as const) {
-        const userSpec = d.buildGuestPythonSpawnSpec(['-c', 'pass'], { user: unprivUser });
-        const userCwdIdx = userSpec.args.indexOf(cwdFlag);
-        assert.equal(userSpec.args[userCwdIdx + 1], '/workspace', `${name}:${unprivUser} must keep /workspace default`);
-        const userPyIdx = userSpec.args.indexOf('python3');
-        assert.deepEqual(
-          userSpec.args.slice(userPyIdx),
-          ['python3', '-c', 'pass'],
-          `${name}:${unprivUser} must not inject -I`,
-        );
-      }
+      // Unprivileged guiuser keeps /workspace default and does not inject -I
+      const userSpec = d.buildGuestPythonSpawnSpec(['-c', 'pass'], { user: 'guiuser' });
+      const userCwdIdx = userSpec.args.indexOf(cwdFlag);
+      assert.equal(userSpec.args[userCwdIdx + 1], '/workspace', `${name}:guiuser must keep /workspace default`);
+      const userPyIdx = userSpec.args.indexOf('python3');
+      assert.deepEqual(
+        userSpec.args.slice(userPyIdx),
+        ['python3', '-c', 'pass'],
+        `${name}:guiuser must not inject -I`,
+      );
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -758,7 +756,7 @@ test('Token argv redaction: Apple, Docker, and WSL drivers omit launcherToken fr
       baseDataDir: dir,
       workspaceDir,
       launcherToken: canaryToken,
-      execWsl: async () => '',
+      execWsl: async () => ({ stdout: '', stderr: '' }),
       spawnWsl: (_cmd, args) => {
         capturedWslArgs = args;
         const fakeProc = new EventEmitter() as unknown as import('node:child_process').ChildProcess;

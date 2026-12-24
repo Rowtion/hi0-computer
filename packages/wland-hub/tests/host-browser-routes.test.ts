@@ -453,7 +453,7 @@ function createMockHostBrowser(options?: { available?: boolean }): MockHostBrows
   };
 
   const emitFrame = (
-    jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xdb, 0x01, 0x02, 0xff, 0xd9]),
+    jpegBytes: Buffer = Buffer.from([0xff, 0xd8, 0xff, 0xdb, 0x01, 0x02, 0xff, 0xd9]),
     width = viewport.width,
     height = viewport.height,
   ): HostBrowserFrameEvent => {
@@ -497,8 +497,8 @@ function makeStubVm(overrides?: Partial<VmController> & Record<string, unknown>)
       waylandReady: true,
       workspaceDir: '/tmp/hi0-test',
       apps: [
-        { id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true, running: false },
-        { id: 'libreoffice', title: 'LibreOffice', kind: 'builtin', installed: true, running: false },
+        { id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true, preinstalled: true, running: false, pid: null },
+        { id: 'libreoffice', title: 'LibreOffice', kind: 'builtin', installed: true, preinstalled: true, running: false, pid: null },
       ],
     }),
     ensureRunning: async () => ({
@@ -1083,8 +1083,8 @@ test('mcp-runtime routes default CDP to HostBrowser, keeps explicit cdpPort on c
       waylandReady: true,
       workspaceDir: '/tmp/hi0-test',
       apps: [
-        { id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true, running: false },
-        { id: 'libreoffice', title: 'LibreOffice', kind: 'builtin', installed: true, running: false },
+        { id: 'chromium', title: 'Chromium', kind: 'builtin', installed: true, preinstalled: true, running: false, pid: null },
+        { id: 'libreoffice', title: 'LibreOffice', kind: 'builtin', installed: true, preinstalled: true, running: false, pid: null },
       ],
     }),
     ensureRunning: async () => {
@@ -1157,7 +1157,6 @@ test('mcp-runtime routes default CDP to HostBrowser, keeps explicit cdpPort on c
   } as unknown as ShadowCompositor;
 
   const routes = createHostBrowserRouteController({
-    demoMode: false,
     hostBrowser: mock.browser,
     canForwardInput: () => false,
     shadowClientId: '__hi0_shadow__',
@@ -1648,7 +1647,6 @@ test('Wave 1 routes hardening: read-only CDP does not steal activeSurface, ?stat
 
     // 4. Read-only CDP surface isolation via direct controller bridge
     const routes = createHostBrowserRouteController({
-      demoMode: false,
       hostBrowser: mock.browser,
       canForwardInput: () => false,
       shadowClientId: '__hi0_shadow__',

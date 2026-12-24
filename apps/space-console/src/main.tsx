@@ -6,6 +6,7 @@ import './security/handoff.css';
 import { App } from './App';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { getLocale, I18nProvider } from './i18n';
+import { ActionFeedbackProvider } from './lib/action-feedback';
 import { initHubAuth } from './lib/hub-auth';
 import { requestAppReload } from './lib/lazy-with-reload';
 
@@ -33,7 +34,7 @@ function applyInitialTheme(): void {
   document.documentElement.dataset.theme = resolved;
   document.documentElement.dataset.hi0Theme = resolved;
   document.documentElement.style.colorScheme = resolved;
-  window.hi0Native?.setTheme?.(resolved);
+  window.hi0Native?.setTheme?.(pref);
 }
 
 if (typeof document !== 'undefined' && typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)) {
@@ -47,7 +48,9 @@ createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <AppErrorBoundary>
       <I18nProvider>
-        <App />
+        <ActionFeedbackProvider>
+          <App />
+        </ActionFeedbackProvider>
       </I18nProvider>
     </AppErrorBoundary>
   </StrictMode>,

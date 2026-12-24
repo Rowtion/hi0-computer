@@ -49,14 +49,17 @@ test('Hub streams redacted shell_exec over /ws/activity, cancels on human lock, 
     host: '127.0.0.1',
     port: 0,
     workspaceDir: workDir,
-    usersDir: join(workDir, 'users'),
+    usersStorePath: join(workDir, 'users.json'),
     hostHomeDir: join(workDir, 'home'),
     autoYieldOnAgentTask: false,
     vm: {
       async status() {
         return { running: true, state: 'running', apps: [] };
       },
-      async execShell(command, opts) {
+      async execShell(
+        command: string,
+        opts?: { onChunk?: (stream: 'stdout' | 'stderr', chunk: string) => void; signal?: AbortSignal },
+      ) {
         opts?.onChunk?.('stdout', `running: ${command}\n`);
         opts?.onChunk?.('stdout', 'secret: ghp_1234567890abcdefghij1234567890abcd\n');
         if (command.includes('sleep')) {

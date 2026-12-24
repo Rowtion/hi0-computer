@@ -20,7 +20,7 @@ import { InputArbiter } from '../src/arbiter.js';
 import { applyTargetedFileEdits } from '../src/file-edit.js';
 import { createMcpRuntime, type McpVmController } from '../src/mcp-runtime.js';
 import { pruneThumbCacheDir } from '../src/routes/space-routes.js';
-import { createHubServer } from '../src/server.js';
+import { createHubServer, type VmController } from '../src/server.js';
 import type { ShadowCompositor } from '../src/shadow-compositor.js';
 import { isSensitiveHostRoot, resolveSafeSpacePath, SpaceConfigManager } from '../src/space-config.js';
 import { OsUserManager } from '../src/users.js';
@@ -28,7 +28,6 @@ import {
   RuntimeBootstrapManager,
   type RuntimeBootstrapDriver,
 } from '../src/runtime-bootstrap.js';
-import type { VmController } from '../src/vm-driver.js';
 
 test('resolveSafeSpacePath rejects symlink parent escape even when target file does not exist yet', () => {
   const root = mkdtempSync(join(tmpdir(), 'hi0-sec-space-'));
@@ -434,7 +433,6 @@ test('P0-5/P0-8/P1-4/P2: APFS case blacklist, codesign anchor, readonly RBAC, ed
     const tracker = new ActivitySessionTracker();
     tracker.recordCompletedActivity(
       {
-        id: 'a1',
         actionId: 'a1',
         client: 'claude-code',
         userId: 'claude-code',
@@ -469,7 +467,7 @@ test('ui_screenshot saveAs rejects symlink escapes, dangling symlinks, directory
   const vm: McpVmController = {
     async status() {
       return {
-        runtime: 'container',
+        runtime: 'apple-container',
         vmName: 'hi0-test',
         image: 'hi0-runtime:v1',
         vmRunning: true,
@@ -701,10 +699,10 @@ test('Hub runMcpTool ui_screenshot rejects symlinked workspace/out directory', a
     cacheDir: join(dir, 'cache'),
   });
 
-  const vm = {
+  const vm: McpVmController = {
     async status() {
       return {
-        runtime: 'container' as const,
+        runtime: 'apple-container',
         vmName: 'hi0-test',
         image: 'hi0-runtime:v1',
         vmRunning: true,
@@ -738,7 +736,7 @@ test('Hub runMcpTool ui_screenshot rejects symlinked workspace/out directory', a
       }
       return { ok: true, targetId: 'T1', result: {} as T };
     },
-  } as unknown as VmController;
+  };
 
   const hub = await createHubServer({
     port: 0,
@@ -747,7 +745,7 @@ test('Hub runMcpTool ui_screenshot rejects symlinked workspace/out directory', a
     spaceConfig,
     workspaceDir: wsRoot,
     bootstrap: mockBootstrap,
-    vm,
+    vm: vm as unknown as VmController,
   });
 
   try {

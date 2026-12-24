@@ -612,10 +612,10 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
           url: activeUrl,
         },
       ],
-      cdpCommand: async (method: string, params?: Record<string, unknown>) => {
+      cdpCommand: async <T = unknown>(method: string, params?: Record<string, unknown>) => {
         if (method === 'Page.navigate') {
           activeUrl = String(params?.url ?? activeUrl);
-          return { ok: true, targetId: 'tab_1', result: {} };
+          return { ok: true, targetId: 'tab_1', result: {} as T };
         }
         if (method === 'Runtime.evaluate') {
           const expr = String(params?.expression ?? '');
@@ -632,7 +632,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
                     maxScrollY: 2400,
                   },
                 },
-              },
+              } as T,
             };
           }
           if (expr.includes('best.click()')) {
@@ -647,7 +647,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
                     prevUrl: 'https://news.ycombinator.com/',
                   },
                 },
-              },
+              } as T,
             };
           }
           return {
@@ -662,10 +662,10 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
                   topItems: ['Show HN: Sub-100ms Live Duplex Reflex on Hi0'],
                 },
               },
-            },
+            } as T,
           };
         }
-        return { ok: true, result: {} };
+        return { ok: true, result: {} as T };
       },
     };
 
@@ -675,7 +675,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       workspaceDir,
       initialControlLocked: false,
       hostBrowser: null,
-      vm: mockVm as unknown as Parameters<typeof createHubServer>[0]['vm'],
+      vm: mockVm as unknown as NonNullable<Parameters<typeof createHubServer>[0]>['vm'],
     });
     closers.push(() => hub.close());
 
@@ -939,7 +939,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     });
 
     // 1) Clicking "New Game" opens confirmation modal -> uiChanged: true + activeDialog exposed + frame awaited!
-    const clickNew = await reflex.browserAction({ action: 'click_text', text: 'New Game' });
+    const clickNew = await reflex.browserAction({ sessionId: 'test-session', action: 'click_text', text: 'New Game' });
     assert.equal(clickNew.ok, true);
     assert.equal(clickNew.actionSeq, 1);
     assert.equal(clickNew.uiChanged, true);
@@ -950,7 +950,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     ]);
 
     // 2) Pressing ArrowDown while modal blocks board -> uiChanged: false + NO_UI_CHANGE warning!
-    const blockedDown = await reflex.desktopInput({ action: 'key', key: 'ArrowDown' });
+    const blockedDown = await reflex.desktopInput({ sessionId: 'test-session', action: 'key', key: 'ArrowDown' });
     assert.equal(blockedDown.ok, true);
     assert.equal(blockedDown.actionSeq, 2);
     assert.equal(blockedDown.uiChanged, false);
@@ -958,15 +958,15 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
 
     // 3) Consecutive ArrowDown moves once modal is closed -> distinct actionSeq 3 and 4, both uiChanged: true
     modalOpen = false;
-    const down1 = await reflex.desktopInput({ action: 'key', key: 'ArrowDown' });
-    const down2 = await reflex.desktopInput({ action: 'key', key: 'ArrowDown' });
+    const down1 = await reflex.desktopInput({ sessionId: 'test-session', action: 'key', key: 'ArrowDown' });
+    const down2 = await reflex.desktopInput({ sessionId: 'test-session', action: 'key', key: 'ArrowDown' });
     assert.equal(down1.actionSeq, 3);
     assert.equal(down1.uiChanged, true);
     assert.equal(down2.actionSeq, 4);
     assert.equal(down2.uiChanged, true);
 
     // 4) Out-of-viewport [0..1000] normalized coordinates scale cleanly to 1200x800 CSS viewport
-    const normClick = await reflex.desktopInput({ action: 'click', x: 500, y: 850 });
+    const normClick = await reflex.desktopInput({ sessionId: 'test-session', action: 'click', x: 500, y: 850 });
     assert.equal(normClick.x, 600);
     assert.equal(normClick.y, 680);
   });
@@ -982,117 +982,112 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     const cdpNavigates: Array<{ targetId?: string; url: string }> = [];
     const cdpBatches: Array<{ targetId?: string; methods: string[] }> = [];
 
-    const reflex = createLiveReflexActuators({
-      arbiter,
-      postActionSettleMs: 5,
-      vm: {
-        status: async () => ({
+    const niriHostBrowser = {
+      isEnabled: () => true,
+      isRunning: () => true,
+      shouldPreferForDesktopScreenshot: () => true,
+      getActiveTabId: () => activeTabId,
+      launchApp: async () => ({ ok: true }),
+      openTab: async (url: string, options?: { background?: boolean }) => {
+        openTabCalls.push({ url, background: options?.background });
+        const id = `tab-${tabs.length + 1}`;
+        const item = { id, targetId: id, title: `Title ${id}: ${url}`, url };
+        tabs.push(item);
+        if (!options?.background) {
+          activeTabId = id;
+        }
+        return {
           ok: true,
-          waylandSocket: 'wayland-0',
-          displayWidth: 1280,
-          displayHeight: 800,
-          apps: [],
-        }),
-        launchApp: async () => ({ ok: true }),
+          backend: 'host-cdp' as const,
+          activeTabId,
+          tab: item,
+          tabs: [...tabs],
+        };
       },
-      hostBrowser: {
-        isEnabled: () => true,
-        isRunning: () => true,
-        shouldPreferForDesktopScreenshot: () => true,
-        getActiveTabId: () => activeTabId,
-        launchApp: async () => ({ ok: true }),
-        openTab: async (url, options) => {
-          openTabCalls.push({ url, background: options?.background });
-          const id = `tab-${tabs.length + 1}`;
-          const item = { id, targetId: id, title: `Title ${id}: ${url}`, url };
-          tabs.push(item);
-          if (!options?.background) {
-            activeTabId = id;
+      activateTab: async (targetId: string) => {
+        activateTabCalls.push(targetId);
+        if (!tabs.some((t) => t.targetId === targetId)) {
+          return { ok: false, activeTabId, error: 'not_found' };
+        }
+        activeTabId = targetId;
+        return { ok: true, activeTabId };
+      },
+      cdpTargets: async () =>
+        tabs.map((t) => ({
+          targetId: t.targetId,
+          type: 'page',
+          title: t.title,
+          url: t.url,
+        })),
+      cdpBatch: async (commands: Array<{ method: string }>, targetId?: string) => {
+        cdpBatches.push({
+          targetId,
+          methods: commands.map((c) => c.method),
+        });
+        return { ok: true, results: commands.map(() => ({})) };
+      },
+      cdpCommand: async <T = unknown>(
+        method: string,
+        params?: Record<string, unknown>,
+        targetId?: string,
+      ) => {
+        if (method === 'Page.navigate') {
+          const url = String(params?.url ?? '');
+          cdpNavigates.push({ targetId, url });
+          const found = tabs.find((t) => t.targetId === (targetId ?? activeTabId));
+          if (found) {
+            found.url = url;
+            found.title = `Loaded ${url}`;
           }
-          return {
-            ok: true,
-            backend: 'host-cdp' as const,
-            activeTabId,
-            tab: item,
-            tabs: [...tabs],
-          };
-        },
-        activateTab: async (targetId: string) => {
-          activateTabCalls.push(targetId);
-          if (!tabs.some((t) => t.targetId === targetId)) {
-            return { ok: false, activeTabId, error: 'not_found' };
-          }
-          activeTabId = targetId;
-          return { ok: true, activeTabId };
-        },
-        cdpTargets: async () =>
-          tabs.map((t) => ({
-            targetId: t.targetId,
-            type: 'page',
-            title: t.title,
-            url: t.url,
-          })),
-        cdpBatch: async (commands, targetId) => {
-          cdpBatches.push({
-            targetId,
-            methods: commands.map((c) => c.method),
-          });
-          return { ok: true, results: commands.map(() => ({})) };
-        },
-        cdpCommand: async <T = unknown>(
-          method: string,
-          params?: Record<string, unknown>,
-          targetId?: string,
-        ) => {
-          if (method === 'Page.navigate') {
-            const url = String(params?.url ?? '');
-            cdpNavigates.push({ targetId, url });
-            const found = tabs.find((t) => t.targetId === (targetId ?? activeTabId));
-            if (found) {
-              found.url = url;
-              found.title = `Loaded ${url}`;
-            }
-            return { ok: true, result: {} as T };
-          }
-          if (method === 'Runtime.evaluate') {
-            const expr = String(params?.expression ?? '');
-            const found = tabs.find((t) => t.targetId === (targetId ?? activeTabId)) ?? tabs[0]!;
-            if (expr.includes('__hi0InteractiveProbe')) {
-              return {
-                ok: true,
-                result: {
-                  result: {
-                    value: {
-                      url: found.url,
-                      title: found.title,
-                      scrollY: 160,
-                      scrollX: 0,
-                      activeText: '',
-                      textDigest: `Digest for ${found.targetId}:${found.url}`,
-                    },
-                  },
-                } as T,
-              };
-            }
+          return { ok: true, result: {} as T };
+        }
+        if (method === 'Runtime.evaluate') {
+          const expr = String(params?.expression ?? '');
+          const found = tabs.find((t) => t.targetId === (targetId ?? activeTabId)) ?? tabs[0]!;
+          if (expr.includes('__hi0InteractiveProbe')) {
             return {
               ok: true,
               result: {
                 result: {
                   value: {
-                    readyState: 'complete',
                     url: found.url,
                     title: found.title,
-                    headings: [`Heading on ${found.targetId}`],
-                    topItems: [`Headline for ${found.url}`],
-                    textPreview: `Body preview on ${found.targetId}`,
+                    scrollY: 160,
+                    scrollX: 0,
+                    activeText: '',
+                    textDigest: `Digest for ${found.targetId}:${found.url}`,
                   },
                 },
               } as T,
             };
           }
-          return { ok: true, result: {} as T };
-        },
+          return {
+            ok: true,
+            result: {
+              result: {
+                value: {
+                  readyState: 'complete',
+                  url: found.url,
+                  title: found.title,
+                  headings: [`Heading on ${found.targetId}`],
+                  topItems: [`Headline for ${found.url}`],
+                  textPreview: `Body preview on ${found.targetId}`,
+                },
+              },
+            } as T,
+          };
+        }
+        return { ok: true, result: {} as T };
       },
+    };
+
+    const reflex = createLiveReflexActuators({
+      arbiter,
+      postActionSettleMs: 5,
+      vm: {
+        launchApp: async () => ({ ok: true }),
+      },
+      hostBrowser: niriHostBrowser,
     });
 
     // 1. First URL replaces the initial blank tab cleanly (`fast_navigate`)
@@ -1677,7 +1672,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       workspaceDir,
       initialControlLocked: false,
       hostBrowser: null,
-      vm: mockVm as unknown as Parameters<typeof createHubServer>[0]['vm'],
+      vm: mockVm as unknown as NonNullable<Parameters<typeof createHubServer>[0]>['vm'],
     });
     closers.push(() => hub.close());
 
@@ -2126,7 +2121,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       workspaceDir,
       initialControlLocked: false,
       hostBrowser: null,
-      vm: mockVm as unknown as Parameters<typeof createHubServer>[0]['vm'],
+      vm: mockVm as unknown as NonNullable<Parameters<typeof createHubServer>[0]>['vm'],
     });
     closers.push(() => hub.close());
 
@@ -3397,21 +3392,22 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     );
 
     // 1. `<hidden>` control tags emitted by upstream Live must be stripped from browser WS & SQLite!
-    (upstreamClient as WebSocket).send(
+    const liveUpstream = upstreamClient as unknown as WebSocket;
+    liveUpstream.send(
       JSON.stringify({
         event_type: 'output.transcript.start',
         transcript_id: 'tr_hidden_1',
         source: 'model',
       }),
     );
-    (upstreamClient as WebSocket).send(
+    liveUpstream.send(
       JSON.stringify({
         event_type: 'output.transcript.delta',
         transcript_id: 'tr_hidden_1',
         text: '好，我给你画一个棋盘。 <hidden>',
       }),
     );
-    (upstreamClient as WebSocket).send(
+    liveUpstream.send(
       JSON.stringify({
         event_type: 'output.transcript.stop',
         transcript_id: 'tr_hidden_1',
@@ -3429,7 +3425,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     }
 
     // 2. Request a playable chess board via `synthesize_intelligent_ui`
-    (upstreamClient as WebSocket).send(
+    liveUpstream.send(
       JSON.stringify({
         event_type: 'function_call',
         call_id: 'fc_chess_app_1',
@@ -3535,7 +3531,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.match(JSON.stringify(appEventInput), /\[应用动态\]/);
     assert.match(JSON.stringify(appEventInput), /e2-e4/);
 
-    (upstreamClient as WebSocket).send(
+    liveUpstream.send(
       JSON.stringify({
         event_type: 'function_call',
         call_id: 'fc_stage_with_app',
@@ -3569,7 +3565,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
 
     // 4. A2UI-style in-place card refinement via `targetOutputId`: reuses same outputId and passes previous HTML
     const refineTargetId = String(finalFrame.outputId);
-    (upstreamClient as WebSocket).send(
+    liveUpstream.send(
       JSON.stringify({
         event_type: 'function_call',
         call_id: 'fc_refine_chess_app',
@@ -3689,7 +3685,6 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       workspaceDir,
       initialControlLocked: false,
       hostBrowser: null,
-      vm: null,
     });
     closers.push(() => hub.close());
 
