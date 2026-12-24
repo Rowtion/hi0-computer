@@ -157,5 +157,10 @@
   "onboarding.os.voiceAlreadyActive": "Gemini Live 实时语音已开启",
   "onboarding.os.voiceSkipFinish": "跳过，仅使用文字",
   "onboarding.os.ctaFinishDone": "完成",
-  "onboarding.os.moreProviders": "更多…"
+  "onboarding.os.moreProviders": "更多…",
+  "onboarding.os.handoffTitle": "完成客户端连接",
+  "onboarding.os.handoffSubtitle": "重载已配置的客户端以建立实时连接，也可随时直接进入桌面。",
+  "onboarding.os.handoffOpenClient": "打开客户端",
+  "onboarding.os.handoffOpeningClient": "正在打开…",
+  "onboarding.os.handoffContinueDesktop": "进入桌面"
 }

@@ -30,7 +30,14 @@ export interface HostMcpClientStatus {
   userId: string;
   transport: 'http' | 'stdio';
   detected: boolean;
+  /** True when the local client config file has a valid hi0 MCP entry matching this Hub. */
+  configured: boolean;
+  /** Backward-compatible alias for `configured` (local config file installed). */
   connected: boolean;
+  /** True when the Hub has recorded a live MCP handshake (`lastSeenAt` present) for this client user. */
+  liveHandshake?: boolean;
+  /** Epoch ms timestamp of the last live MCP request from this client user, or null if none yet. */
+  lastSeenAt?: number | null;
   /** True when an existing config entry points to a legacy transport or mismatched Hub port/URL and needs update. */
   needsUpgrade?: boolean;
   /** Existing Hub URL recorded in the client config when it differs from the running Hub. */
@@ -49,6 +56,8 @@ export interface HostMcpManagerOptions {
   pathExists?: (p: string) => boolean;
   /** Optional provider returning the per-client Bearer token for a given client/user id. */
   getClientToken?: (userId: HostMcpClientId) => string | undefined;
+  /** Optional provider returning the last live MCP handshake timestamp for a given client/user id. */
+  getClientLastSeenAt?: (userId: HostMcpClientId) => number | null | undefined;
 }
 
 const SERVER_KEY = 'hi0';
@@ -862,6 +871,7 @@ export class HostMcpRegistry {
   private readonly stdioScriptPath: string;
   private readonly checkExists: (p: string) => boolean;
   private readonly getClientToken?: (userId: HostMcpClientId) => string | undefined;
+  private readonly getClientLastSeenAt?: (userId: HostMcpClientId) => number | null | undefined;
 
   constructor(options: HostMcpManagerOptions) {
     this.home = options.homeDir ?? homedir();
@@ -870,6 +880,7 @@ export class HostMcpRegistry {
     this.stdioScriptPath = options.stdioScriptPath;
     this.checkExists = options.pathExists ?? ((p) => existsSync(p));
     this.getClientToken = options.getClientToken;
+    this.getClientLastSeenAt = options.getClientLastSeenAt;
   }
 
   private endpointFor(userId: string): string {
@@ -1072,13 +1083,18 @@ export class HostMcpRegistry {
   private buildClientStatus(d: HostMcpClientDef, tokenOverride?: string): HostMcpClientStatus {
     const ctx = this.buildCtx(d.id, tokenOverride);
     const entry = this.inspectClientEntry(d.id, tokenOverride);
+    const configured = entry.connected;
+    const hasLiveLookup = typeof this.getClientLastSeenAt === 'function';
+    const lastSeenAt = hasLiveLookup ? (this.getClientLastSeenAt?.(d.id) ?? null) : undefined;
     return {
       id: d.id,
       name: d.name,
       userId: d.id,
       transport: d.transport,
       detected: this.isDetected(d.id),
-      connected: entry.connected,
+      configured,
+      connected: configured,
+      ...(hasLiveLookup ? { liveHandshake: Boolean(lastSeenAt), lastSeenAt } : {}),
       ...(entry.needsUpgrade ? { needsUpgrade: true } : {}),
       ...(entry.needsUpgrade && entry.configuredHubUrl
         ? { configuredHubUrl: entry.configuredHubUrl }

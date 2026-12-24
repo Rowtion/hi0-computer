@@ -143,7 +143,8 @@ export function computeOnboardingErrorVisibility(input: {
     (bootstrap?.phase === 'error' || Boolean(bootstrapStartError));
   const errorBarMessage = isError ? (bootstrapStartError ?? bootstrap?.error ?? null) : null;
   const hidePrimaryFooterCta =
-    (confirmed && !isReady && !isError) || (isReady && setupStep !== 'byo-agent');
+    (confirmed && !isReady && !isError) ||
+    (isReady && setupStep !== 'byo-agent' && setupStep !== 'byo-agent-handoff');
   const hideWorkspaceFooter = confirmed;
   const showWorkspaceError = !isReady && !hideWorkspaceFooter && Boolean(wsError);
 

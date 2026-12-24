@@ -188,6 +188,8 @@
   "drawer.connect.customBack": "返回客户端列表",
   "drawer.connect.customTitle": "连接自定义 Agent",
   "drawer.connect.customRegenerate": "轮换令牌并复制指令",
+  "drawer.connect.customRegenerateWarning": "当前会话内存中已无此令牌。轮换将生成新令牌并使此前复制的令牌失效。",
+  "drawer.connect.customDiscard": "移除槽位",
   "drawer.connect.customCopyJson": "复制指令",
   "drawer.connect.done": "完成",
   "drawer.connect.historyBanner": "当前无已连接的 Agent（历史记录与产出物仍保留）",

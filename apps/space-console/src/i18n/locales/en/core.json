@@ -157,5 +157,10 @@
   "onboarding.os.voiceAlreadyActive": "Gemini Live voice is active",
   "onboarding.os.voiceSkipFinish": "Skip, text only",
   "onboarding.os.ctaFinishDone": "Done",
-  "onboarding.os.moreProviders": "More…"
+  "onboarding.os.moreProviders": "More…",
+  "onboarding.os.handoffTitle": "Finish Connecting Your Clients",
+  "onboarding.os.handoffSubtitle": "Reload each configured client to start a live session, or continue to the desktop anytime.",
+  "onboarding.os.handoffOpenClient": "Open Client",
+  "onboarding.os.handoffOpeningClient": "Opening…",
+  "onboarding.os.handoffContinueDesktop": "Continue to Desktop"
 }
