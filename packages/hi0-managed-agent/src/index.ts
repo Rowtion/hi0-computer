@@ -11,7 +11,7 @@ export * from './oauth.js';
 export * from './adaptive-effort.js';
 export * from './gemini-decision-router.js';
 export * from './prompts.js';
-export * from './intelligent-ui-spec.js';
+export * from '@hi0/protocol/intelligent-ui';
 export * from './live-output.js';
 export * from './subtitle-style.js';
 export * from './system-voice.js';

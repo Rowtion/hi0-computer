@@ -435,6 +435,12 @@ const PROBE_INTERACTIVE_STATE_EXPR = `(() => {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolveSleep) => {
+    setTimeout(resolveSleep, ms);
+  });
+}
+
+function sleepUnref(ms: number): Promise<void> {
+  return new Promise((resolveSleep) => {
     const timer = setTimeout(resolveSleep, ms);
     timer.unref?.();
   });
@@ -1103,7 +1109,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
                     reusableTarget.targetId,
                   )
                   .then((res) => ({ kind: 'done' as const, res })),
-                sleep(650).then(() => ({ kind: 'timeout' as const })),
+                sleepUnref(650).then(() => ({ kind: 'timeout' as const })),
               ]);
               if (navOutcome.kind === 'done') {
                 if (!navOutcome.res.ok) {
@@ -1207,7 +1213,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
                     primary.targetId,
                   )
                   .then((res) => ({ kind: 'done' as const, res })),
-                sleep(650).then(() => ({ kind: 'timeout' as const })),
+                sleepUnref(650).then(() => ({ kind: 'timeout' as const })),
               ]);
               if (navOutcome.kind === 'done') {
                 if (!navOutcome.res.ok) {
@@ -1373,7 +1379,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             cdpBackend
               .cdpCommand<{ errorText?: string }>('Page.navigate', { url: nextUrl }, targetId)
               .then((res) => ({ kind: 'done' as const, res })),
-            sleep(750).then(() => ({ kind: 'timeout' as const })),
+            sleepUnref(750).then(() => ({ kind: 'timeout' as const })),
           ]);
           if (navOutcome.kind === 'done') {
             return Boolean(navOutcome.res.ok && !navOutcome.res.result?.errorText);

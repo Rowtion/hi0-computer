@@ -172,7 +172,7 @@ function Panel({
       initial={{ opacity: 0 }}
       animate={{
         opacity: 1,
-        transition: { duration: reduced ? 0.12 : 0.12, ease: enter },
+        transition: { duration: reduced ? 0 : 0.12, ease: enter },
       }}
       exit={{
         opacity: 0,
@@ -401,7 +401,7 @@ export function ExpandingSearch({
       size.current = { collapsed, expanded: full };
       root.style.setProperty('--es-width', `${full}px`);
       const goal = open.current ? full : collapsed;
-      if (width.isAnimating()) animate(width, goal, ES_OPEN_SPRING);
+      if (!reduced && width.isAnimating()) animate(width, goal, ES_OPEN_SPRING);
       else width.jump(goal);
       syncShape(width.get());
     };
@@ -410,7 +410,7 @@ export function ExpandingSearch({
     const observer = new ResizeObserver(measure);
     observer.observe(root);
     return () => observer.disconnect();
-  }, [expandedWidth, width, syncShape]);
+  }, [expandedWidth, width, syncShape, reduced]);
 
   // Opening grows on a snappy spring; folding back settles cleanly without overshoot.
   const morphTo = useCallback(
@@ -548,6 +548,7 @@ export function ExpandingSearch({
           type="button"
           className={styles.trigger}
           aria-label={label}
+          aria-expanded={expanded}
           hidden={expanded}
           onClick={expand}
         />
@@ -584,9 +585,10 @@ export function ExpandingSearch({
             keyboard.current = false;
           }}
           onFocus={() => setFocused(true)}
-          onBlur={() => {
+          onBlur={(event) => {
             // Switching windows keeps the search as it was; the field refocuses on return.
             if (typeof document !== 'undefined' && !document.hasFocus()) return;
+            if (event.relatedTarget && shellRef.current?.contains(event.relatedTarget as Node)) return;
             setFocused(false);
             if (open.current && !inputRef.current?.value.trim()) collapse(false);
           }}
@@ -597,7 +599,6 @@ export function ExpandingSearch({
             <m.button
               key="clear"
               type="button"
-              tabIndex={-1}
               className={styles.clear}
               aria-label={clearLabel}
               onMouseDown={(event) => event.preventDefault()}
