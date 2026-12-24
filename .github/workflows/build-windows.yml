@@ -43,6 +43,9 @@ jobs:
       - name: Build & Typecheck workspace
         run: pnpm build && pnpm typecheck
 
+      - name: Verify offline release contract
+        run: pnpm verify:release --offline
+
       - name: Run unit tests on Windows
         shell: pwsh
         env:
