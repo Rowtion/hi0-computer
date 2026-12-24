@@ -130,6 +130,10 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Test Swift mac-shell unit tests
+        shell: bash
+        run: swift test --package-path apps/mac-shell
+
       - name: Configure optional macOS Developer ID signing & notarization
         shell: bash
         env:
@@ -182,6 +186,10 @@ jobs:
       - name: Verify macOS app bundle & DMG freshness
         shell: bash
         run: node scripts/verify-release.mjs --require-dmg --offline
+
+      - name: E2E smoke-test macOS Hi0.app, Hub, SingleInstanceLock & MCP stdio
+        shell: bash
+        run: bash scripts/e2e-mac-smoke.sh
 
       - name: Clean up temporary macOS signing keychain
         if: always()

@@ -572,3 +572,199 @@ test('Apple Editorial built-in primitives (hero-stat, range-list, donut, callout
   assert.match(stageCss, /\.hi0-iui__rangelist-row\s*\{[\s\S]*?grid-template-columns:\s*subgrid/);
   assert.match(stageCss, /\.hi0-iui__rangelist-bound\s*\{[\s\S]*?white-space:\s*nowrap/);
 });
+
+test('repairPartialHi0UiJson handles escapes, control chars, trailing commas, and partial primitives identically', async () => {
+  const { repairPartialHi0UiJson } = await import(
+    '../src/managed-agent/intelligent-ui-compiler'
+  );
+
+  // Truncated escape sequence at EOF
+  assert.equal(repairPartialHi0UiJson('{"a":"hello\\'), '{"a":"hello"}');
+
+  // Incomplete \uXXXX with even preceding backslashes is stripped; odd backslashes means literal \ followed by u12
+  assert.equal(repairPartialHi0UiJson('{"a":"hi\\u12'), '{"a":"hi"}');
+  assert.equal(repairPartialHi0UiJson('{"a":"hi\\\\u12'), '{"a":"hi\\\\u12"}');
+  assert.equal(repairPartialHi0UiJson('{"a":"hi\\\\\\u1'), '{"a":"hi\\\\"}');
+
+  // Unescaped control characters inside strings are escaped properly
+  assert.equal(
+    repairPartialHi0UiJson('{"a":"line1\nline2\r\t\x01end"'),
+    '{"a":"line1\\nline2\\r\\t\\u0001end"}',
+  );
+
+  // Trailing commas in objects, arrays, and at EOF
+  assert.equal(repairPartialHi0UiJson('{"a":1,}'), '{"a":1}');
+  assert.equal(repairPartialHi0UiJson('{"a":[1,2,]}'), '{"a":[1,2]}');
+  assert.equal(repairPartialHi0UiJson('{"a":1,'), '{"a":1}');
+  assert.equal(repairPartialHi0UiJson('{"a":[1,2,'), '{"a":[1,2]}');
+
+  // Mid-key and after-colon truncation roll back cleanly
+  assert.equal(repairPartialHi0UiJson('{"a":1,"incomp'), '{"a":1}');
+  assert.equal(repairPartialHi0UiJson('{"a":1,"b":'), '{"a":1}');
+
+  // Partial primitives: true, false, null, numbers, and invalid primitives
+  assert.equal(repairPartialHi0UiJson('{"a":tr'), '{"a":true}');
+  assert.equal(repairPartialHi0UiJson('{"a":fal'), '{"a":false}');
+  assert.equal(repairPartialHi0UiJson('{"a":nu'), '{"a":null}');
+  assert.equal(repairPartialHi0UiJson('{"a":42.'), '{"a":42}');
+  assert.equal(repairPartialHi0UiJson('{"a":12.5e+'), '{"a":12.5}');
+  assert.equal(repairPartialHi0UiJson('{"a":1,"b":xyz'), '{"a":1}');
+
+  // Complete object ignores trailing non-JSON content
+  assert.equal(repairPartialHi0UiJson('{"a":1,"b":[true,false,null]} trailing'), '{"a":1,"b":[true,false,null]}');
+
+  // Empty or non-object input returns null
+  assert.equal(repairPartialHi0UiJson(''), null);
+  assert.equal(repairPartialHi0UiJson('no braces here'), null);
+});
+
+test('compileStreamingHi0Ui deduplicates identical calls via bounded cache and separates fenceClosed states', async () => {
+  const { compileStreamingHi0Ui } = await import(
+    '../src/managed-agent/intelligent-ui-compiler'
+  );
+
+  const partial =
+    '{"version":1,"id":"cache-demo","title":"Cache Demo","root":{"type":"stack","children":[{"type":"metric","label":"QPS","value":120';
+  const fencedPartial = `\`\`\`hi0-ui\n${partial}`;
+
+  const first = compileStreamingHi0Ui(partial, { fenceClosed: false });
+  const second = compileStreamingHi0Ui(fencedPartial, { fenceClosed: false });
+  assert.equal(first.ok, true);
+  assert.equal(first.streaming, true);
+  assert.strictEqual(second, first, 'Duplicate compile with identical cleaned payload must hit cache');
+
+  const completeJson =
+    '{"version":1,"id":"cache-demo","title":"Cache Demo","root":{"type":"stack","children":[{"type":"metric","label":"QPS","value":120}]}}';
+  const openComplete = compileStreamingHi0Ui(completeJson, { fenceClosed: false });
+  const closedComplete = compileStreamingHi0Ui(completeJson, { fenceClosed: true });
+  assert.equal(openComplete.ok, true);
+  assert.equal(openComplete.streaming, true);
+  assert.equal(closedComplete.ok, true);
+  assert.equal(closedComplete.streaming, false);
+  assert.notStrictEqual(openComplete, closedComplete);
+
+  // Exceeding bounded cache limit evicts older entries cleanly without error
+  for (let i = 0; i < 32; i += 1) {
+    const res = compileStreamingHi0Ui(
+      `{"version":1,"id":"evict-${i}","title":"Card ${i}","root":{"type":"text","content":"v${i}"`,
+      { fenceClosed: false },
+    );
+    assert.equal(res.ok, true);
+  }
+});
+
+test('spatial-deliverable-store coalesces streaming compiles, flushes on timer & final, cancels timers on dismiss/abort, and preserves interactive state', async () => {
+  const {
+    getHi0UiScopeState,
+    resetHi0UiStateStoreForTest,
+    setHi0UiScopeValue,
+  } = await import('../src/managed-agent/intelligent-ui-compiler');
+  const {
+    abortUnfinishedSpatialDeliverable,
+    dismissSpatialDeliverable,
+    getSpatialDeliverable,
+    resetSpatialDeliverableForTest,
+    subscribeSpatialDeliverable,
+    upsertSpatialDeliverableFromLiveOutput,
+  } = await import('../src/managed-agent/spatial-deliverable-store');
+
+  resetHi0UiStateStoreForTest();
+  resetSpatialDeliverableForTest();
+
+  let emitCount = 0;
+  const unsub = subscribeSpatialDeliverable(() => {
+    emitCount += 1;
+  });
+
+  try {
+    // 1. First streaming chunk compiles immediately (prevForId?.document is null)
+    const chunk1 =
+      '```hi0-ui\n{"version":1,"id":"throttled-sim","title":"Throttled Sim","root":{"type":"stack","children":[{"type":"slider","stateKey":"rate","label":"Rate","min":1,"max":100,"defaultValue":25}';
+    const item1 = upsertSpatialDeliverableFromLiveOutput({
+      outputId: 'out_throttle_1',
+      text: chunk1,
+      final: false,
+    });
+    assert.ok(item1?.document);
+    assert.equal(emitCount, 1);
+    const scopeKey = item1.scopeKey;
+
+    // User interacts mid-stream
+    setHi0UiScopeValue(scopeKey, 'rate', 80);
+
+    // 2. Immediate follow-up delta within throttle window appends rawText/rawHi0UiCode without recompiling or spamming emitChange
+    const chunk2 = `${chunk1},{"type":"metric","label":"Scaled","expression":"rate * 2"}`;
+    const item2 = upsertSpatialDeliverableFromLiveOutput({
+      outputId: 'out_throttle_1',
+      text: chunk2,
+      final: false,
+    });
+    assert.ok(item2);
+    assert.equal(item2.rawText, chunk2);
+    assert.match(item2.rawHi0UiCode, /Scaled/);
+    assert.strictEqual(item2.document, item1.document, 'Throttled delta should keep previous document until trailing tick');
+    assert.equal(emitCount, 1, 'Throttled delta should not emit redundant store updates');
+
+    // 3. Wait for trailing throttle tick to flush compilation
+    await new Promise((resolve) => setTimeout(resolve, 95));
+    const afterTick = getSpatialDeliverable();
+    assert.ok(afterTick?.document);
+    assert.notStrictEqual(afterTick.document, item1.document, 'Trailing throttle tick must flush latest document');
+    assert.equal(emitCount, 2);
+    assert.equal(getHi0UiScopeState(scopeKey).rate, 80, 'Interactive state must survive throttled tick');
+
+    // 4. Another rapid delta followed immediately by final: true flushes synchronously and cancels pending timer
+    const chunk3 = `${chunk2},{"type":"text","content":"Intermediate"}`;
+    upsertSpatialDeliverableFromLiveOutput({
+      outputId: 'out_throttle_1',
+      text: chunk3,
+      final: false,
+    });
+    const finalText = `${chunk2},{"type":"text","content":"Completed"}]}}\n\`\`\``;
+    const finalItem = upsertSpatialDeliverableFromLiveOutput({
+      outputId: 'out_throttle_1',
+      text: finalText,
+      final: true,
+    });
+    assert.ok(finalItem?.document);
+    assert.equal(finalItem.final, true);
+    assert.equal(finalItem.streaming, false);
+    const emitCountAtFinal = emitCount;
+    assert.equal(getHi0UiScopeState(scopeKey).rate, 80, 'Interactive state must survive final flush');
+
+    // Ensure no late timer fires after finalize
+    await new Promise((resolve) => setTimeout(resolve, 95));
+    assert.equal(emitCount, emitCountAtFinal, 'Pending throttle timer must be cleared on final flush');
+
+    // 5. Dismissing while a throttle timer is pending must cancel the timer and emit no stale updates
+    upsertSpatialDeliverableFromLiveOutput({
+      outputId: 'out_dismiss_cancel',
+      text: chunk1,
+      final: false,
+    });
+    upsertSpatialDeliverableFromLiveOutput({
+      outputId: 'out_dismiss_cancel',
+      text: chunk2,
+      final: false,
+    });
+    dismissSpatialDeliverable('out_dismiss_cancel');
+    const emitCountAfterDismiss = emitCount;
+    await new Promise((resolve) => setTimeout(resolve, 95));
+    assert.equal(emitCount, emitCountAfterDismiss, 'Dismiss must cancel pending throttle timer');
+
+    // 6. Aborting an unfinished deliverable must cancel any pending throttle timer
+    upsertSpatialDeliverableFromLiveOutput({
+      outputId: 'out_abort_cancel',
+      status: 'synthesizing',
+      title: 'Pending Card',
+      final: false,
+    });
+    assert.equal(abortUnfinishedSpatialDeliverable('out_abort_cancel'), true);
+    const emitCountAfterAbort = emitCount;
+    await new Promise((resolve) => setTimeout(resolve, 95));
+    assert.equal(emitCount, emitCountAfterAbort, 'Abort must cancel pending throttle timer');
+  } finally {
+    unsub();
+    resetSpatialDeliverableForTest();
+  }
+});

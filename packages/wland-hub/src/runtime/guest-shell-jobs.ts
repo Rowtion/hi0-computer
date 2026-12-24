@@ -27,7 +27,7 @@ export interface BackgroundShellJob {
 const MAX_FINISHED_JOBS = 50;
 const MAX_SPILL_LOG_FILES = 50;
 const MAX_JOB_RING_BYTES = 262_144;
-const MAX_BG_LOG_FILE_BYTES = 8 * 1024 * 1024;
+export const MAX_BG_LOG_FILE_BYTES = 8 * 1024 * 1024;
 const SPILL_THRESHOLD = 65_536;
 
 export class BoundedAsyncLogWriter {
@@ -41,6 +41,10 @@ export class BoundedAsyncLogWriter {
   constructor(fd: number, maxBytes = MAX_BG_LOG_FILE_BYTES) {
     this.fd = fd;
     this.maxBytes = maxBytes;
+  }
+
+  flush(): Promise<void> {
+    return this.queue;
   }
 
   append(text: string): void {

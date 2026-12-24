@@ -100,6 +100,7 @@ async function decodeIncomingDataChannelData(data: unknown): Promise<string> {
 
 export class GeminiLiveWebRtcClient {
   private readonly opts: GeminiLiveWebRtcClientOptions;
+  private localMediaStream: MediaStream;
   private pc: RTCPeerConnection | null = null;
   private audioSender: RTCRtpSender | null = null;
   private dc: RTCDataChannel | null = null;
@@ -123,6 +124,7 @@ export class GeminiLiveWebRtcClient {
 
   constructor(options: GeminiLiveWebRtcClientOptions) {
     this.opts = options;
+    this.localMediaStream = options.mediaStream;
   }
 
   get interactionId(): string {
@@ -143,6 +145,18 @@ export class GeminiLiveWebRtcClient {
 
   getAudioSender(): RTCRtpSender | null {
     return this.audioSender;
+  }
+
+  /** Swaps the active outbound microphone track after hardware disconnect/devicechange recovery. */
+  async replaceLocalMediaStream(stream: MediaStream): Promise<boolean> {
+    this.localMediaStream = stream;
+    if (this.closed) return false;
+    const newTrack = stream.getAudioTracks()[0] ?? null;
+    if (!this.audioSender || !newTrack || typeof this.audioSender.replaceTrack !== 'function') {
+      return false;
+    }
+    await this.audioSender.replaceTrack(newTrack);
+    return true;
   }
 
   /** Starts initial WebRTC offer/answer negotiation against Google Live Interactions. */
@@ -638,7 +652,7 @@ export class GeminiLiveWebRtcClient {
     const outboundSource =
       !params.renegotiated && this.opts.initialOutboundStream
         ? this.opts.initialOutboundStream
-        : this.opts.mediaStream;
+        : this.localMediaStream;
     let hasLocalAudio = false;
     let hasLocalVideo = false;
     for (const track of outboundSource.getTracks()) {

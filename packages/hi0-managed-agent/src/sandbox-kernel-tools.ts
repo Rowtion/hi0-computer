@@ -3,20 +3,18 @@ import {
   closeSync,
   constants as fsConstants,
   existsSync,
-  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
-  readdirSync,
-  readSync,
   realpathSync,
   renameSync,
   rmSync,
-  statSync,
   writeSync,
   type Dirent,
   type Stats,
 } from 'node:fs';
+import * as fsPromises from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import type { ControlState, ErrorCode } from '@hi0/protocol';
 import type { FxAgentHostTool, FxToolContext, FxToolImage, FxToolResult } from 'libfx';
@@ -35,6 +33,8 @@ export const MAX_WRITE_FILE_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_SHELL_TIMEOUT_MS = 60_000;
 export const MAX_SHELL_TIMEOUT_MS = 180_000;
 export const MAX_TOOL_RESULT_BYTES = 48 * 1024;
+const WALK_DIR_CONCURRENCY = 8;
+const GREP_FILE_CONCURRENCY = 8;
 
 export const SANDBOX_KERNEL_TOOL_NAMES = [
   'read_file',
@@ -201,7 +201,7 @@ function isHostPathEqualOrInside(candidatePath: string, rootRealPath: string): b
   return Boolean(rel) && !rel.startsWith('..') && !rel.startsWith(sep) && !/^[A-Za-z]:/.test(rel);
 }
 
-function lstatOrNull(targetPath: string): Stats | null {
+function lstatOrNullSync(targetPath: string): Stats | null {
   try {
     return lstatSync(targetPath);
   } catch (err) {
@@ -209,6 +209,26 @@ function lstatOrNull(targetPath: string): Stats | null {
       return null;
     }
     throw err;
+  }
+}
+
+async function lstatOrNull(targetPath: string): Promise<Stats | null> {
+  try {
+    return await fsPromises.lstat(targetPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return null;
+    }
+    throw err;
+  }
+}
+
+async function pathExists(targetPath: string): Promise<boolean> {
+  try {
+    await fsPromises.access(targetPath);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -246,17 +266,17 @@ async function loadAllowedSandboxRoots(
     );
   }
   const resolvedWs = resolve(trimmedWs);
-  if (!existsSync(resolvedWs)) {
-    mkdirSync(resolvedWs, { recursive: true });
+  if (!(await pathExists(resolvedWs))) {
+    await fsPromises.mkdir(resolvedWs, { recursive: true });
   }
-  const wsStat = statSync(resolvedWs);
+  const wsStat = await fsPromises.stat(resolvedWs);
   if (!wsStat.isDirectory()) {
     throw new SandboxJailError(
       'SANDBOX_UNINITIALIZED',
       'Configured Hi0 Space /workspace path is not a directory.',
     );
   }
-  const wsReal = realpathSync(resolvedWs);
+  const wsReal = await fsPromises.realpath(resolvedWs);
   const workspace: AllowedSandboxRoot = {
     kind: 'workspace',
     virtualPrefix: '/workspace',
@@ -274,11 +294,10 @@ async function loadAllowedSandboxRoots(
       continue;
     }
     const hostAbs = resolve(item.hostPath);
-    if (!existsSync(hostAbs)) continue;
     try {
-      const st = statSync(hostAbs);
+      const st = await fsPromises.stat(hostAbs);
       if (!st.isDirectory()) continue;
-      const real = realpathSync(hostAbs);
+      const real = await fsPromises.realpath(hostAbs);
       const root: AllowedSandboxRoot = {
         kind: 'project',
         virtualPrefix: `/projects/${mountName}`,
@@ -428,7 +447,7 @@ async function resolveSandboxedPath(
     const seg = cleanSegments[i]!;
     const isLeaf = i === cleanSegments.length - 1;
     const candidate = join(curHost, seg);
-    const lst = lstatOrNull(candidate);
+    const lst = await lstatOrNull(candidate);
 
     if (!lst) {
       if (isLeaf && options.allowMissingLeaf) {
@@ -451,7 +470,7 @@ async function resolveSandboxedPath(
       }
       let realTarget: string;
       try {
-        realTarget = realpathSync(candidate);
+        realTarget = await fsPromises.realpath(candidate);
       } catch {
         throw new SandboxJailError(
           'SANDBOX_SYMLINK_ESCAPED',
@@ -465,7 +484,7 @@ async function resolveSandboxedPath(
         );
       }
       if (!isLeaf) {
-        const targetStat = statSync(realTarget);
+        const targetStat = await fsPromises.stat(realTarget);
         if (!targetStat.isDirectory()) {
           throw new SandboxJailError(
             'NOT_DIRECTORY',
@@ -488,12 +507,12 @@ async function resolveSandboxedPath(
 
   // Final realpath check on the deepest existing path
   let checkPath = curHost;
-  while (!existsSync(checkPath)) {
+  while (!(await pathExists(checkPath))) {
     const parent = dirname(checkPath);
     if (parent === checkPath) break;
     checkPath = parent;
   }
-  const checkReal = realpathSync(checkPath);
+  const checkReal = await fsPromises.realpath(checkPath);
   if (!isInsideAllowedRoots(checkReal, all, options.requireWritable)) {
     throw new SandboxJailError(
       'SANDBOX_PATH_ESCAPED',
@@ -633,29 +652,65 @@ function isProbablyBinary(buf: Buffer): boolean {
   return suspicious / sampleLen > 0.25;
 }
 
-function readRegularFileBytes(
+async function openConfinedReadHandle(
+  filePath: string,
+  directoryMessage = 'Target path is a directory, not a file.',
+): Promise<{ handle: FileHandle; stat: Stats }> {
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let handle: FileHandle;
+  try {
+    handle = await fsPromises.open(filePath, openFlags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EISDIR') {
+      throw new SandboxJailError('IS_DIRECTORY', directoryMessage);
+    }
+    if (code === 'ELOOP') {
+      throw new SandboxJailError(
+        'SANDBOX_SYMLINK_ESCAPED',
+        `Refusing to open symbolic link directly: ${filePath}`,
+      );
+    }
+    throw err;
+  }
+  try {
+    const fst = await handle.stat();
+    if (fst.isDirectory()) {
+      throw new SandboxJailError('IS_DIRECTORY', directoryMessage);
+    }
+    if (!fst.isFile()) {
+      throw new SandboxJailError('INVALID_INPUT', 'Target path is not a regular file.');
+    }
+    return { handle, stat: fst };
+  } catch (err) {
+    await handle.close().catch(() => {});
+    throw err;
+  }
+}
+
+async function readBytesFromHandle(
+  handle: FileHandle,
+  startOffset: number,
+  length: number,
+): Promise<Buffer> {
+  const toRead = Math.max(0, length);
+  if (toRead === 0) return Buffer.alloc(0);
+  const buf = Buffer.allocUnsafe(toRead);
+  let offset = 0;
+  while (offset < toRead) {
+    const { bytesRead } = await handle.read(buf, offset, toRead - offset, startOffset + offset);
+    if (bytesRead <= 0) break;
+    offset += bytesRead;
+  }
+  return offset === toRead ? buf : buf.subarray(0, offset);
+}
+
+async function readRegularFileBytes(
   filePath: string,
   options?: { maxBytes?: number; failIfLargerThan?: number },
-): { data: Buffer; size: number } {
-  const st = statSync(filePath);
-  if (st.isDirectory()) {
-    throw new SandboxJailError('IS_DIRECTORY', 'Target path is a directory, not a file.');
-  }
-  if (!st.isFile()) {
-    throw new SandboxJailError('INVALID_INPUT', 'Target path is not a regular file.');
-  }
-  if (options?.failIfLargerThan !== undefined && st.size > options.failIfLargerThan) {
-    throw new SandboxJailError(
-      'FILE_TOO_LARGE',
-      `File size (${st.size} bytes) exceeds limit (${options.failIfLargerThan} bytes).`,
-    );
-  }
-  const fd = openSync(filePath, fsConstants.O_RDONLY);
+): Promise<{ data: Buffer; size: number }> {
+  const { handle, stat: fst } = await openConfinedReadHandle(filePath);
   try {
-    const fst = fstatSync(fd);
-    if (!fst.isFile()) {
-      throw new SandboxJailError('INVALID_INPUT', 'Target changed during open and is not a regular file.');
-    }
     if (options?.failIfLargerThan !== undefined && fst.size > options.failIfLargerThan) {
       throw new SandboxJailError(
         'FILE_TOO_LARGE',
@@ -664,19 +719,13 @@ function readRegularFileBytes(
     }
     const toRead =
       options?.maxBytes !== undefined ? Math.min(fst.size, Math.max(0, options.maxBytes)) : fst.size;
-    const buf = Buffer.allocUnsafe(toRead);
-    let offset = 0;
-    while (offset < toRead) {
-      const n = readSync(fd, buf, offset, toRead - offset, offset);
-      if (n <= 0) break;
-      offset += n;
-    }
+    const data = await readBytesFromHandle(handle, 0, toRead);
     return {
-      data: offset === toRead ? buf : buf.subarray(0, offset),
+      data,
       size: fst.size,
     };
   } finally {
-    closeSync(fd);
+    await handle.close();
   }
 }
 
@@ -752,7 +801,7 @@ function atomicWriteSandboxFile(
   const finalTarget = join(parentReal, leafName);
 
   let mode = 0o644;
-  const existing = lstatOrNull(finalTarget);
+  const existing = lstatOrNullSync(finalTarget);
   if (existing) {
     if (existing.isSymbolicLink()) {
       throw new SandboxJailError(
@@ -789,7 +838,7 @@ function atomicWriteSandboxFile(
     closeSync(fd);
     closed = true;
 
-    const recheck = lstatOrNull(finalTarget);
+    const recheck = lstatOrNullSync(finalTarget);
     if (recheck) {
       if (recheck.isSymbolicLink()) {
         throw new SandboxJailError(
@@ -1109,7 +1158,7 @@ interface WalkedSandboxFile {
   hostRealPath: string;
 }
 
-function walkConfinedFiles(params: {
+async function walkConfinedFiles(params: {
   baseHostPath: string;
   baseVirtualPath: string;
   allowedRoots: readonly AllowedSandboxRoot[];
@@ -1117,7 +1166,7 @@ function walkConfinedFiles(params: {
   includeNodeModules: boolean;
   signal?: AbortSignal;
   maxFiles?: number;
-}): WalkedSandboxFile[] {
+}): Promise<WalkedSandboxFile[]> {
   const {
     baseHostPath,
     baseVirtualPath,
@@ -1128,18 +1177,42 @@ function walkConfinedFiles(params: {
     maxFiles = 25_000,
   } = params;
 
-  const baseReal = realpathSync(baseHostPath);
+  if (signal?.aborted) return [];
+  const baseReal = await fsPromises.realpath(baseHostPath);
+  if (signal?.aborted) return [];
+
   const visitedDirs = new Set<string>([normalizeComparableHostPath(baseReal)]);
   const files: WalkedSandboxFile[] = [];
+  const queue: Array<{ hostDir: string; relPrefix: string }> = [
+    { hostDir: baseReal, relPrefix: '' },
+  ];
+  let activeWorkers = 0;
+  const waiters: Array<() => void> = [];
 
-  const visit = (hostDir: string, relPrefix: string) => {
+  const wakeAll = () => {
+    while (waiters.length > 0) {
+      waiters.shift()?.();
+    }
+  };
+
+  const wakeOne = () => {
+    waiters.shift()?.();
+  };
+
+  const onAbort = () => {
+    wakeAll();
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  const processDir = async (hostDir: string, relPrefix: string): Promise<void> => {
     if (signal?.aborted || files.length >= maxFiles) return;
     let entries: Dirent[];
     try {
-      entries = readdirSync(hostDir, { withFileTypes: true });
+      entries = await fsPromises.readdir(hostDir, { withFileTypes: true });
     } catch {
       return;
     }
+    if (signal?.aborted || files.length >= maxFiles) return;
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
     for (const entry of entries) {
@@ -1154,27 +1227,31 @@ function walkConfinedFiles(params: {
       if (entry.isSymbolicLink()) {
         let targetReal: string;
         try {
-          targetReal = realpathSync(childPath);
+          targetReal = await fsPromises.realpath(childPath);
         } catch {
           // Skip dangling/cyclic symlinks
           continue;
         }
+        if (signal?.aborted || files.length >= maxFiles) return;
         if (!isInsideAllowedRoots(targetReal, allowedRoots, false)) {
           // Never expose or traverse symlinks escaping sandbox roots
           continue;
         }
         let targetStat: Stats;
         try {
-          targetStat = statSync(targetReal);
+          targetStat = await fsPromises.stat(targetReal);
         } catch {
           continue;
         }
+        if (signal?.aborted || files.length >= maxFiles) return;
         if (targetStat.isDirectory()) {
           const normKey = normalizeComparableHostPath(targetReal);
           if (visitedDirs.has(normKey)) continue;
           visitedDirs.add(normKey);
-          visit(targetReal, relPosix);
+          queue.push({ hostDir: targetReal, relPrefix: relPosix });
+          wakeOne();
         } else if (targetStat.isFile()) {
+          if (files.length >= maxFiles) return;
           files.push({
             relPosixPath: relPosix,
             virtualPath: posix.join(baseVirtualPath, relPosix),
@@ -1187,16 +1264,19 @@ function walkConfinedFiles(params: {
       if (entry.isDirectory()) {
         let dirReal: string;
         try {
-          dirReal = realpathSync(childPath);
+          dirReal = await fsPromises.realpath(childPath);
         } catch {
           continue;
         }
+        if (signal?.aborted || files.length >= maxFiles) return;
         if (!isInsideAllowedRoots(dirReal, allowedRoots, false)) continue;
         const normKey = normalizeComparableHostPath(dirReal);
         if (visitedDirs.has(normKey)) continue;
         visitedDirs.add(normKey);
-        visit(dirReal, relPosix);
+        queue.push({ hostDir: dirReal, relPrefix: relPosix });
+        wakeOne();
       } else if (entry.isFile()) {
+        if (files.length >= maxFiles) return;
         files.push({
           relPosixPath: relPosix,
           virtualPath: posix.join(baseVirtualPath, relPosix),
@@ -1206,7 +1286,44 @@ function walkConfinedFiles(params: {
     }
   };
 
-  visit(baseReal, '');
+  const worker = async (): Promise<void> => {
+    while (true) {
+      if (signal?.aborted || files.length >= maxFiles) {
+        wakeAll();
+        return;
+      }
+      const next = queue.shift();
+      if (!next) {
+        if (activeWorkers === 0) {
+          wakeAll();
+          return;
+        }
+        await new Promise<void>((resolveWait) => {
+          waiters.push(resolveWait);
+        });
+        continue;
+      }
+      activeWorkers += 1;
+      try {
+        await processDir(next.hostDir, next.relPrefix);
+      } finally {
+        activeWorkers -= 1;
+        if (activeWorkers === 0 && queue.length === 0) {
+          wakeAll();
+        }
+      }
+    }
+  };
+
+  try {
+    await Promise.all(Array.from({ length: WALK_DIR_CONCURRENCY }, () => worker()));
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+  }
+
+  files.sort((a, b) =>
+    a.relPosixPath < b.relPosixPath ? -1 : a.relPosixPath > b.relPosixPath ? 1 : 0,
+  );
   return files;
 }
 
@@ -1433,45 +1550,62 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           rejectLeafSymlink: false,
         });
 
-        const st = statSync(resolved.hostPath);
-        if (st.isDirectory()) {
-          throw new SandboxJailError(
-            'IS_DIRECTORY',
-            `"${resolved.virtualPath}" is a directory. Use glob_files to list files inside a directory.`,
-          );
-        }
+        const { handle, stat: fst } = await openConfinedReadHandle(
+          resolved.hostPath,
+          `"${resolved.virtualPath}" is a directory. Use glob_files to list files inside a directory.`,
+        );
 
-        const headerSample = readRegularFileBytes(resolved.hostPath, { maxBytes: 32 });
-        const imageMime = detectImageMimeType(resolved.hostPath, headerSample.data);
-        if (imageMime) {
-          if (headerSample.size > MAX_IMAGE_FILE_BYTES) {
-            throw new SandboxJailError(
-              'IMAGE_TOO_LARGE',
-              `Image "${resolved.virtualPath}" is ${headerSample.size} bytes, exceeding the 3.75 MiB (${MAX_IMAGE_FILE_BYTES} bytes) multimodal attachment limit.`,
-            );
+        let rawBuf: Buffer;
+        let totalFileBytes: number;
+        try {
+          const headerBuf = await readBytesFromHandle(handle, 0, Math.min(fst.size, 32));
+          const imageMime = detectImageMimeType(resolved.hostPath, headerBuf);
+          if (imageMime) {
+            if (fst.size > MAX_IMAGE_FILE_BYTES) {
+              throw new SandboxJailError(
+                'IMAGE_TOO_LARGE',
+                `Image "${resolved.virtualPath}" is ${fst.size} bytes, exceeding the 3.75 MiB (${MAX_IMAGE_FILE_BYTES} bytes) multimodal attachment limit.`,
+              );
+            }
+            const remainingLen = Math.max(0, fst.size - headerBuf.length);
+            const restBuf =
+              remainingLen > 0
+                ? await readBytesFromHandle(handle, headerBuf.length, remainingLen)
+                : Buffer.alloc(0);
+            const data =
+              restBuf.length > 0
+                ? Buffer.concat([headerBuf, restBuf], headerBuf.length + restBuf.length)
+                : headerBuf;
+            const base64 = data.toString('base64');
+            const img: SandboxImageAttachment = {
+              type: 'image',
+              mimeType: imageMime,
+              mediaType: imageMime,
+              data: base64,
+            };
+            return {
+              type: 'libfx.tool-result',
+              text: `Read image ${resolved.virtualPath} (${imageMime}, ${data.length} bytes)`,
+              images: [img],
+            };
           }
-          const { data } = readRegularFileBytes(resolved.hostPath, {
-            failIfLargerThan: MAX_IMAGE_FILE_BYTES,
-          });
-          const base64 = data.toString('base64');
-          const img: SandboxImageAttachment = {
-            type: 'image',
-            mimeType: imageMime,
-            mediaType: imageMime,
-            data: base64,
-          };
-          return {
-            type: 'libfx.tool-result',
-            text: `Read image ${resolved.virtualPath} (${imageMime}, ${data.length} bytes)`,
-            images: [img],
-          };
-        }
 
-        // Read text file (cap raw disk read so multi-GB files never exhaust memory)
-        const MAX_RAW_TEXT_SCAN_BYTES = 16 * 1024 * 1024;
-        const { data: rawBuf, size: totalFileBytes } = readRegularFileBytes(resolved.hostPath, {
-          maxBytes: MAX_RAW_TEXT_SCAN_BYTES,
-        });
+          // Read text file (cap raw disk read so multi-GB files never exhaust memory)
+          const MAX_RAW_TEXT_SCAN_BYTES = 16 * 1024 * 1024;
+          const targetReadBytes = Math.min(fst.size, MAX_RAW_TEXT_SCAN_BYTES);
+          const remainingLen = Math.max(0, targetReadBytes - headerBuf.length);
+          const restBuf =
+            remainingLen > 0
+              ? await readBytesFromHandle(handle, headerBuf.length, remainingLen)
+              : Buffer.alloc(0);
+          rawBuf =
+            restBuf.length > 0
+              ? Buffer.concat([headerBuf, restBuf], headerBuf.length + restBuf.length)
+              : headerBuf;
+          totalFileBytes = fst.size;
+        } finally {
+          await handle.close();
+        }
         if (isProbablyBinary(rawBuf)) {
           throw new SandboxJailError(
             'BINARY_FILE',
@@ -1603,7 +1737,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           rejectLeafSymlink: false,
         });
 
-        const st = statSync(resolved.hostPath);
+        const st = await fsPromises.stat(resolved.hostPath);
         if (!st.isDirectory()) {
           throw new SandboxJailError(
             'NOT_DIRECTORY',
@@ -1619,7 +1753,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           patternExplicitlyNamesDir(resolved.virtualPath, 'node_modules');
 
         const matcher = compileGlobMatcher(input.pattern);
-        const candidates = walkConfinedFiles({
+        const candidates = await walkConfinedFiles({
           baseHostPath: resolved.hostPath,
           baseVirtualPath: resolved.virtualPath,
           allowedRoots: resolved.allRoots,
@@ -1742,14 +1876,14 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
         const includeHasSlash = includeRaw.replace(/\\/g, '/').includes('/');
         const includeMatcher = includeRaw ? compileGlobMatcher(includeRaw) : null;
 
-        const st = statSync(resolved.hostPath);
+        const st = await fsPromises.stat(resolved.hostPath);
         let filesToScan: WalkedSandboxFile[];
         if (st.isFile()) {
           filesToScan = [
             {
               relPosixPath: basename(resolved.virtualPath),
               virtualPath: resolved.virtualPath,
-              hostRealPath: realpathSync(resolved.hostPath),
+              hostRealPath: await fsPromises.realpath(resolved.hostPath),
             },
           ];
         } else if (st.isDirectory()) {
@@ -1759,7 +1893,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           const includeNodeModules =
             patternExplicitlyNamesDir(includeRaw, 'node_modules') ||
             patternExplicitlyNamesDir(resolved.virtualPath, 'node_modules');
-          filesToScan = walkConfinedFiles({
+          filesToScan = await walkConfinedFiles({
             baseHostPath: resolved.hostPath,
             baseVirtualPath: resolved.virtualPath,
             allowedRoots: resolved.allRoots,
@@ -1782,76 +1916,115 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
         const offset = clampInt(input.offset, 0, 0, 1_000_000);
         const contextLines = clampInt(input.context_lines, 0, 0, MAX_GREP_CONTEXT_LINES);
 
+        const filteredCandidates = includeMatcher
+          ? filesToScan.filter((candidate) => {
+              const matchTarget = includeHasSlash
+                ? candidate.relPosixPath
+                : basename(candidate.relPosixPath);
+              return includeMatcher(matchTarget);
+            })
+          : filesToScan;
+
+        const perFileResults: Array<{
+          virtualPath: string;
+          count: number;
+          blocks: string[];
+        } | null> = new Array(filteredCandidates.length).fill(null);
+        let nextCandidateIdx = 0;
+
+        const scanWorker = async (): Promise<void> => {
+          while (true) {
+            if (context.signal?.aborted) return;
+            const currentIdx = nextCandidateIdx;
+            nextCandidateIdx += 1;
+            if (currentIdx >= filteredCandidates.length) return;
+            const candidate = filteredCandidates[currentIdx]!;
+
+            let rawBuf: Buffer;
+            try {
+              const res = await readRegularFileBytes(candidate.hostRealPath, {
+                failIfLargerThan: MAX_GREP_SCAN_FILE_BYTES,
+              });
+              rawBuf = res.data;
+            } catch {
+              continue;
+            }
+            if (context.signal?.aborted) return;
+            if (isProbablyBinary(rawBuf)) continue;
+
+            const content = rawBuf.toString('utf8');
+            const haystackWhole = caseInsensitive ? content.toLowerCase() : content;
+            if (!haystackWhole.includes(needle)) continue;
+
+            const lines = content.split(/\r?\n/);
+            const matchedLineIndices: number[] = [];
+            let fileMatchCount = 0;
+
+            for (let idx = 0; idx < lines.length; idx += 1) {
+              const line = lines[idx]!;
+              const hayLine = caseInsensitive ? line.toLowerCase() : line;
+              let searchPos = 0;
+              let foundOnLine = false;
+              while (searchPos <= hayLine.length) {
+                const hit = hayLine.indexOf(needle, searchPos);
+                if (hit === -1) break;
+                foundOnLine = true;
+                fileMatchCount += 1;
+                searchPos = hit + Math.max(1, needle.length);
+              }
+              if (foundOnLine) {
+                matchedLineIndices.push(idx);
+              }
+            }
+
+            if (fileMatchCount === 0) continue;
+
+            const blocks: string[] = [];
+            if (mode === 'matches') {
+              const hitSet = new Set(matchedLineIndices);
+              for (const lineIdx of matchedLineIndices) {
+                if (contextLines === 0) {
+                  const textLine = (lines[lineIdx] ?? '').slice(0, 500);
+                  blocks.push(`${candidate.virtualPath}:${lineIdx + 1}: ${textLine}`);
+                } else {
+                  const startCtx = Math.max(0, lineIdx - contextLines);
+                  const endCtx = Math.min(lines.length - 1, lineIdx + contextLines);
+                  const blockLines: string[] = [];
+                  for (let c = startCtx; c <= endCtx; c += 1) {
+                    const sepChar = hitSet.has(c) ? ':' : '-';
+                    const textLine = (lines[c] ?? '').slice(0, 500);
+                    blockLines.push(
+                      `${candidate.virtualPath}${sepChar}${c + 1}${sepChar} ${textLine}`,
+                    );
+                  }
+                  blocks.push(blockLines.join('\n'));
+                }
+              }
+            }
+
+            perFileResults[currentIdx] = {
+              virtualPath: candidate.virtualPath,
+              count: fileMatchCount,
+              blocks,
+            };
+          }
+        };
+
+        const workerCount = Math.min(GREP_FILE_CONCURRENCY, filteredCandidates.length);
+        if (workerCount > 0) {
+          await Promise.all(Array.from({ length: workerCount }, () => scanWorker()));
+        }
+
         const matchedFiles: Array<{ virtualPath: string; count: number }> = [];
         const matchBlocks: string[] = [];
         let totalOccurrences = 0;
-
-        for (const candidate of filesToScan) {
-          if (context.signal?.aborted) break;
-          if (includeMatcher) {
-            const matchTarget = includeHasSlash
-              ? candidate.relPosixPath
-              : basename(candidate.relPosixPath);
-            if (!includeMatcher(matchTarget)) continue;
-          }
-
-          let rawBuf: Buffer;
-          try {
-            const res = readRegularFileBytes(candidate.hostRealPath, {
-              failIfLargerThan: MAX_GREP_SCAN_FILE_BYTES,
-            });
-            rawBuf = res.data;
-          } catch {
-            continue;
-          }
-          if (isProbablyBinary(rawBuf)) continue;
-
-          const content = rawBuf.toString('utf8');
-          const haystackWhole = caseInsensitive ? content.toLowerCase() : content;
-          if (!haystackWhole.includes(needle)) continue;
-
-          const lines = content.split(/\r?\n/);
-          const matchedLineIndices: number[] = [];
-          let fileMatchCount = 0;
-
-          for (let idx = 0; idx < lines.length; idx += 1) {
-            const line = lines[idx]!;
-            const hayLine = caseInsensitive ? line.toLowerCase() : line;
-            let searchPos = 0;
-            let foundOnLine = false;
-            while (searchPos <= hayLine.length) {
-              const hit = hayLine.indexOf(needle, searchPos);
-              if (hit === -1) break;
-              foundOnLine = true;
-              fileMatchCount += 1;
-              searchPos = hit + Math.max(1, needle.length);
-            }
-            if (foundOnLine) {
-              matchedLineIndices.push(idx);
-            }
-          }
-
-          if (fileMatchCount === 0) continue;
-          totalOccurrences += fileMatchCount;
-          matchedFiles.push({ virtualPath: candidate.virtualPath, count: fileMatchCount });
-
+        for (const item of perFileResults) {
+          if (!item) continue;
+          totalOccurrences += item.count;
+          matchedFiles.push({ virtualPath: item.virtualPath, count: item.count });
           if (mode === 'matches') {
-            const hitSet = new Set(matchedLineIndices);
-            for (const lineIdx of matchedLineIndices) {
-              if (contextLines === 0) {
-                const textLine = (lines[lineIdx] ?? '').slice(0, 500);
-                matchBlocks.push(`${candidate.virtualPath}:${lineIdx + 1}: ${textLine}`);
-              } else {
-                const startCtx = Math.max(0, lineIdx - contextLines);
-                const endCtx = Math.min(lines.length - 1, lineIdx + contextLines);
-                const blockLines: string[] = [];
-                for (let c = startCtx; c <= endCtx; c += 1) {
-                  const sepChar = hitSet.has(c) ? ':' : '-';
-                  const textLine = (lines[c] ?? '').slice(0, 500);
-                  blockLines.push(`${candidate.virtualPath}${sepChar}${c + 1}${sepChar} ${textLine}`);
-                }
-                matchBlocks.push(blockLines.join('\n'));
-              }
+            for (const block of item.blocks) {
+              matchBlocks.push(block);
             }
           }
         }
@@ -1947,7 +2120,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           rejectLeafSymlink: true,
         });
 
-        const { data: rawBuf } = readRegularFileBytes(resolved.hostPath, {
+        const { data: rawBuf } = await readRegularFileBytes(resolved.hostPath, {
           failIfLargerThan: MAX_WRITE_FILE_BYTES,
         });
         if (isProbablyBinary(rawBuf)) {
