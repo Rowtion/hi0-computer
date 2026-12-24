@@ -1,50 +1,12 @@
 import { basename } from 'node:path';
-import type { ActivityEntry, ActivityToolName } from './activity.js';
+import type {
+  ActivityEntry,
+  McpToolName,
+  VisualTracePhase,
+  VisualTracePhaseKind,
+} from '@hi0/protocol';
 
-export type VisualTracePhaseKind =
-  | 'read'
-  | 'search'
-  | 'edit'
-  | 'run'
-  | 'test'
-  | 'gui'
-  | 'browse'
-  | 'inspect'
-  | 'wait'
-  | 'takeover'
-  | 'custom';
-
-export interface VisualTracePlanStep {
-  index: number;
-  title: string;
-  status: 'pending' | 'active' | 'done' | 'error';
-}
-
-export interface VisualTracePlan {
-  steps: VisualTracePlanStep[];
-  currentStepIndex: number;
-  totalSteps: number;
-}
-
-export interface VisualTracePhase {
-  id: string;
-  index: number;
-  kind: VisualTracePhaseKind;
-  title: string;
-  groupKey: string;
-  source: 'declared' | 'coalesced';
-  status: 'running' | 'ok' | 'error' | 'blocked';
-  startedAt: number;
-  finishedAt: number;
-  elapsedMs: number;
-  stepCount: number;
-  stepSeqs: number[];
-  targets: string[];
-  outputs: string[];
-  coverFrameFile?: string;
-  userId?: string;
-  client?: string;
-}
+export type { VisualTracePhase, VisualTracePhaseKind };
 
 export interface StepPhaseClassification {
   kind: VisualTracePhaseKind;
@@ -159,7 +121,7 @@ export function classifyStepForPhase(
   input?: Record<string, unknown>,
   extra?: { activeApp?: string; resultTitle?: string; resultUrl?: string },
 ): StepPhaseClassification {
-  const tool: ActivityToolName = entry.tool;
+  const tool: McpToolName = entry.tool;
   const action = typeof input?.action === 'string' ? input.action.trim().toLowerCase() : '';
   const pathArg = typeof input?.path === 'string' ? input.path.trim() : '';
   const appArg = typeof input?.app === 'string' ? input.app.trim() : '';
@@ -558,93 +520,6 @@ export function formatCoalescedPhaseTitle(
 }
 
 /**
- * Initialize or update an L2 Turn's structured Plan checklist from `declare` JSON.
- */
-export function applyPlanUpdate(
-  existing: VisualTracePlan | undefined,
-  opts: {
-    plan?: readonly string[];
-    stepIndex?: number;
-    totalSteps?: number;
-    phaseTitle?: string;
-  },
-): VisualTracePlan | undefined {
-  let steps: VisualTracePlanStep[];
-  let currentStepIndex: number;
-
-  if (opts.plan && opts.plan.length > 0) {
-    const requestedIdx =
-      typeof opts.stepIndex === 'number' && Number.isFinite(opts.stepIndex)
-        ? Math.max(1, Math.min(Math.round(opts.stepIndex), opts.plan.length))
-        : 1;
-    steps = opts.plan.map((title, idx) => ({
-      index: idx + 1,
-      title,
-      status: idx + 1 < requestedIdx ? 'done' : idx + 1 === requestedIdx ? 'active' : 'pending',
-    }));
-    currentStepIndex = requestedIdx;
-  } else if (existing && existing.steps.length > 0) {
-    steps = existing.steps.map((s) => ({ ...s }));
-    const total = Math.max(
-      steps.length,
-      typeof opts.totalSteps === 'number' && Number.isFinite(opts.totalSteps)
-        ? Math.min(12, Math.max(1, Math.round(opts.totalSteps)))
-        : steps.length,
-    );
-    while (steps.length < total) {
-      steps.push({ index: steps.length + 1, title: `Step ${steps.length + 1}`, status: 'pending' });
-    }
-    currentStepIndex =
-      typeof opts.stepIndex === 'number' && Number.isFinite(opts.stepIndex)
-        ? Math.max(1, Math.min(Math.round(opts.stepIndex), steps.length))
-        : existing.currentStepIndex;
-    for (const s of steps) {
-      if (s.index < currentStepIndex) {
-        if (s.status !== 'error') s.status = 'done';
-      } else if (s.index === currentStepIndex) {
-        s.status = 'active';
-        if (opts.phaseTitle) s.title = opts.phaseTitle;
-      } else {
-        s.status = 'pending';
-      }
-    }
-  } else if (
-    typeof opts.totalSteps === 'number' &&
-    Number.isFinite(opts.totalSteps) &&
-    opts.totalSteps >= 1
-  ) {
-    const total = Math.min(12, Math.max(1, Math.round(opts.totalSteps)));
-    const idx =
-      typeof opts.stepIndex === 'number' && Number.isFinite(opts.stepIndex)
-        ? Math.max(1, Math.min(Math.round(opts.stepIndex), total))
-        : 1;
-    steps = Array.from({ length: total }, (_, i) => ({
-      index: i + 1,
-      title: i + 1 === idx && opts.phaseTitle ? opts.phaseTitle : `Step ${i + 1}`,
-      status: i + 1 < idx ? 'done' : i + 1 === idx ? 'active' : 'pending',
-    }));
-    currentStepIndex = idx;
-  } else {
-    return existing;
-  }
-
-  return {
-    steps,
-    currentStepIndex,
-    totalSteps: steps.length,
-  };
-}
-
-export function finalizePlanOnTurnEnd(plan: VisualTracePlan | undefined, turnStatus: 'ok' | 'error' | 'blocked'): void {
-  if (!plan) return;
-  for (const s of plan.steps) {
-    if (s.status === 'active') {
-      s.status = turnStatus === 'error' ? 'error' : 'done';
-    }
-  }
-}
-
-/**
  * Infer an initial semantic phase kind from a declared Code Mode `hi0.phase(title)` label
  * so phases do not all collapse to the generic terminal (`run`) icon before or without nested RPCs.
  */
@@ -679,33 +554,4 @@ export function inferPhaseKindFromTitle(rawTitle: string): VisualTracePhaseKind 
     return 'wait';
   }
   return 'run';
-}
-
-const STRONG_ACTION_PHASE_KINDS = new Set<VisualTracePhaseKind>([
-  'browse',
-  'gui',
-  'edit',
-  'test',
-  'takeover',
-]);
-
-/**
- * Promote a declared phase's `kind` using real executed nested RPCs (ground truth) while
- * preserving title-inferred semantic kinds when only a generic `hi0_execute` (`run`) wrapper closes.
- */
-export function resolveDeclaredPhaseKind(
-  currentKind: VisualTracePhaseKind,
-  stepKind: VisualTracePhaseKind,
-  existingSteps: number,
-): VisualTracePhaseKind {
-  if (stepKind === 'run' || stepKind === 'wait' || stepKind === 'custom') {
-    return currentKind;
-  }
-  if (existingSteps === 0 || currentKind === 'run' || currentKind === 'custom') {
-    return stepKind;
-  }
-  if ((currentKind === 'inspect' || currentKind === 'read') && STRONG_ACTION_PHASE_KINDS.has(stepKind)) {
-    return stepKind;
-  }
-  return currentKind;
 }

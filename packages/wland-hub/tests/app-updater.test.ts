@@ -91,7 +91,7 @@ test('isValidSelfUpdateTargetApp rejects DMG mounts, AppTranslocation, and non-m
 
 test('checkForHi0Update reads R2 latest.json manifest with sha256 and falls back to GitHub API on failure', async () => {
   clearUpdateCheckCache();
-  const manifestFetch = (async (input: RequestInfo | URL) => {
+  const manifestFetch = (async (input: string | URL | Request) => {
     const url = String(input);
     if (url.includes('latest.json')) {
       return new Response(
@@ -130,7 +130,7 @@ test('checkForHi0Update reads R2 latest.json manifest with sha256 and falls back
   assert.equal(res.sizeBytes, 60000000);
 
   // Fallback test when manifest returns 503
-  const fallbackFetch = (async (input: RequestInfo | URL) => {
+  const fallbackFetch = (async (input: string | URL | Request) => {
     const url = String(input);
     if (url.includes('latest.json')) {
       return new Response('unavailable', { status: 503 });
@@ -328,6 +328,7 @@ test('Hub HTTP endpoints expose update-status, update-download, and update-apply
       currentVersion: '0.1.2',
       latestVersion: '0.1.3',
       updateAvailable: true,
+      prerelease: false,
       releaseName: 'Hi0 v0.1.3',
       releaseUrl: 'https://github.com/Rowtion/hi0/releases/tag/v0.1.3',
       downloadUrl: 'https://dl.hi0.app/Hi0-0.1.3.dmg',
@@ -335,6 +336,7 @@ test('Hub HTTP endpoints expose update-status, update-download, and update-apply
       sizeBytes: dmgBytes.byteLength,
       publishedAt: null,
       notes: '',
+      checkedAt: Date.now(),
     }),
   });
   try {

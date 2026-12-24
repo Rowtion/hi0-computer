@@ -546,6 +546,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var shellOwnsHub = false
     private var hubReady = false
     private var webViewLoadedHub = false
+    private var webViewLoadInFlight = false
+    private var webViewLoadRetryAttempts = 0
+    private var webViewRetryWorkItem: DispatchWorkItem?
+    private let maxWebViewLoadRetryAttempts = 3
     private var loadingStarted = false
     private var hubRestartAttempts = 0
     private var isTerminating = false
@@ -1135,6 +1139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         logShell("applicationWillTerminate")
         isTerminating = true
         cancelPendingHideUnload()
+        cancelPendingWebViewRetry(resetAttempts: true)
         if let observer = activateObserver {
             DistributedNotificationCenter.default().removeObserver(observer)
             activateObserver = nil
@@ -1238,6 +1243,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return true
     }
 
+    private func isTrustedHubURL(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        let scheme = url.scheme?.lowercased() ?? ""
+        let host = url.host?.lowercased() ?? ""
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        guard scheme == "http" && isLocalHubHost(host) && port == hubPort else {
+            return false
+        }
+        return !isUntrustedHubApiPath(rawPercentEncodedPath(for: url))
+    }
+
     private func isTrustedHubFrame(_ frameInfo: WKFrameInfo) -> Bool {
         guard frameInfo.isMainFrame else { return false }
         return isTrustedHubOrigin(frameInfo.securityOrigin, url: frameInfo.request.url)
@@ -1259,9 +1275,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.cancelPendingHideUnload()
+                self.cancelPendingWebViewRetry(resetAttempts: true)
                 self.hubRestartAttempts = 0
                 self.hubReady = false
                 self.webViewLoadedHub = false
+                self.webViewLoadInFlight = false
                 self.loadingStarted = false
                 self.showBootPage()
                 self.ensureHubAndLoad()
@@ -1379,7 +1397,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.resolvePickFolder(requestId: requestId, path: nil)
                 return
             }
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
             let panel = NSOpenPanel()
             panel.canChooseDirectories = true
             panel.canChooseFiles = false
@@ -1474,25 +1492,107 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         decisionHandler(.cancel)
     }
 
+    private static func isBenignNavigationCancellation(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return true
+        }
+        if (nsError.domain == WKErrorDomain || nsError.domain == "WebKitErrorDomain") && nsError.code == 102 {
+            return true
+        }
+        return false
+    }
+
+    private func cancelPendingWebViewRetry(resetAttempts: Bool = false) {
+        webViewRetryWorkItem?.cancel()
+        webViewRetryWorkItem = nil
+        if resetAttempts {
+            webViewLoadRetryAttempts = 0
+        }
+    }
+
+    private func handleWebViewNavigationFailure(stage: String, error: Error) {
+        let nsError = error as NSError
+        if AppDelegate.isBenignNavigationCancellation(error) {
+            logShell("\(stage) ignored benign cancellation domain=\(nsError.domain) code=\(nsError.code)")
+            return
+        }
+
+        logShell("\(stage) error=\(error.localizedDescription) domain=\(nsError.domain) code=\(nsError.code)")
+        cancelPendingWebViewRetry(resetAttempts: false)
+        webViewLoadInFlight = false
+        webViewLoadedHub = false
+
+        guard !isTerminating, window.isVisible, !window.isMiniaturized else {
+            webViewLoadRetryAttempts = 0
+            return
+        }
+        guard hubReady else {
+            webViewLoadRetryAttempts = 0
+            return
+        }
+
+        if webViewLoadRetryAttempts < maxWebViewLoadRetryAttempts {
+            webViewLoadRetryAttempts += 1
+            let attempt = webViewLoadRetryAttempts
+            let delay = Double(attempt) * 0.6
+            logShell("scheduling webView reload retry attempt=\(attempt)/\(maxWebViewLoadRetryAttempts) in \(delay)s")
+            let work = DispatchWorkItem { [weak self] in
+                guard let self,
+                      !self.isTerminating,
+                      self.window.isVisible,
+                      !self.window.isMiniaturized,
+                      self.hubReady,
+                      !self.webViewLoadedHub,
+                      !self.webViewLoadInFlight else {
+                    return
+                }
+                self.webViewRetryWorkItem = nil
+                self.reloadActiveHubEntry()
+            }
+            webViewRetryWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            return
+        }
+
+        webViewLoadRetryAttempts = 0
+        let title = currentLocale.hasPrefix("en")
+            ? "Unable to Load \(appDisplayName)"
+            : "无法加载 \(appDisplayName) 界面"
+        let detail = currentLocale.hasPrefix("en")
+            ? "The workspace view failed to load (\(error.localizedDescription)). Click Retry to reconnect."
+            : "工作区界面加载失败（\(error.localizedDescription)）。请点击重试重新连接。"
+        showStartupErrorPage(title: title, detail: detail)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         logShell("didFinish url=\(redactedURLForLog(webView.url))")
+        if isTrustedHubURL(webView.url) {
+            cancelPendingWebViewRetry(resetAttempts: true)
+            webViewLoadInFlight = false
+            webViewLoadedHub = true
+        }
         syncFullScreenStateToDOM(window.isTransitioningOrInFullScreen || window.styleMask.contains(.fullScreen))
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        logShell("didFail error=\(error.localizedDescription)")
+        handleWebViewNavigationFailure(stage: "didFail", error: error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        logShell("didFailProvisional error=\(error.localizedDescription)")
+        handleWebViewNavigationFailure(stage: "didFailProvisional", error: error)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         logShell("webContentProcessDidTerminate — reloading if visible")
+        cancelPendingWebViewRetry(resetAttempts: true)
+        webViewLoadInFlight = false
+        webViewLoadedHub = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             guard let self, !self.isTerminating else { return }
             guard self.window.isVisible else {
                 self.webViewLoadedHub = false
+                self.webViewLoadInFlight = false
                 return
             }
             if self.hubReady {
@@ -1773,8 +1873,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func loadHubIntoWindowIfNeeded() {
         if hubReady {
-            if !webViewLoadedHub {
-                webViewLoadedHub = true
+            if !webViewLoadedHub && !webViewLoadInFlight {
+                cancelPendingWebViewRetry(resetAttempts: false)
+                webViewLoadInFlight = true
                 logShell("loading hubURL=\(hubURL.absoluteString)")
                 webView.load(URLRequest(url: hubAuthURL))
             }
@@ -1796,12 +1897,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             window.deminiaturize(nil)
         }
         window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         if wasAccessory {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.window.isVisible else { return }
                 self.window.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
+                NSApp.activate()
             }
         }
         refreshStatusMenuTitles()
@@ -1988,6 +2089,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         userHidWindow = true
         dismissedWakeSessionKey = lastWakeSessionKey
         cancelPendingHideUnload()
+        cancelPendingWebViewRetry(resetAttempts: true)
         window.orderOut(nil)
         // D13: Keep hidden WebView warm for a 60s grace window so quick menu-bar toggles never flash
         // or drop UI state, then unload to about:blank to release idle RAM/GPU once hidden past 60s.
@@ -2001,6 +2103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     return
                 }
                 self.webViewLoadedHub = false
+                self.webViewLoadInFlight = false
                 self.hideUnloadWorkItem = nil
                 self.webView.load(URLRequest(url: URL(string: "about:blank")!))
                 self.logShell("unloaded hidden WebView after 60s grace window")
@@ -2030,7 +2133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let cancelBtn = alert.addButton(withTitle: s.cancel)
         cancelBtn.keyEquivalent = "\u{1b}"
 
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         if alert.runModal() == .alertFirstButtonReturn {
             quitApplication()
         }
@@ -2039,10 +2142,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func quitApplication() {
         isTerminating = true
         cancelPendingHideUnload()
+        cancelPendingWebViewRetry(resetAttempts: true)
         NSApp.terminate(nil)
     }
 
     private func reloadActiveHubEntry() {
+        cancelPendingWebViewRetry(resetAttempts: false)
+        webViewLoadedHub = false
+        webViewLoadInFlight = true
         if isExternalHubMode, case .mintedViewerToken = externalHubAuth {
             // Re-mint a fresh viewer token in case the prior 10-minute viewer grant expired
             resolveExternalHubAuthAsync { [weak self] resolved in
@@ -2050,12 +2157,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 if let resolved {
                     self.externalHubAuth = resolved
                 }
-                self.webViewLoadedHub = true
+                guard self.window.isVisible, !self.window.isMiniaturized else {
+                    self.webViewLoadInFlight = false
+                    self.webViewLoadedHub = false
+                    return
+                }
+                self.webViewLoadInFlight = true
                 self.webView.load(URLRequest(url: self.hubAuthURL))
             }
             return
         }
-        webViewLoadedHub = true
         webView.load(URLRequest(url: hubAuthURL))
     }
 
@@ -2081,14 +2192,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc private func reloadPage() {
         cancelPendingHideUnload()
+        cancelPendingWebViewRetry(resetAttempts: true)
         if hubReady {
             if !window.isVisible || window.isMiniaturized {
                 webViewLoadedHub = false
+                webViewLoadInFlight = false
                 showMainWindow()
             } else {
                 reloadActiveHubEntry()
             }
         } else {
+            webViewLoadedHub = false
+            webViewLoadInFlight = false
             loadingStarted = false
             ensureHubAndLoad()
         }
@@ -2103,6 +2218,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func showBootPage() {
+        webViewLoadInFlight = false
+        webViewLoadedHub = false
         let s = shellStrings
         let starting = escapeHTML(s.bootStarting)
         let titleText = escapeHTML(appDisplayName)
@@ -2220,13 +2337,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func showStartupErrorPage(title: String, detail: String) {
         cancelPendingHideUnload()
+        cancelPendingWebViewRetry(resetAttempts: true)
+        webViewLoadInFlight = false
         webViewLoadedHub = false
         if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
         }
         if !window.isVisible {
             window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
         }
         let safeTitle = escapeHTML(title)
         let safeDetail = escapeHTML(detail)
@@ -2975,15 +3094,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     self.hubRestartAttempts += 1
                     let delay = Double(self.hubRestartAttempts) * 0.8
                     self.logShell("restarting hi0-hub attempt=\(self.hubRestartAttempts) in \(delay)s")
+                    self.cancelPendingWebViewRetry(resetAttempts: true)
                     self.hubReady = false
                     self.webViewLoadedHub = false
+                    self.webViewLoadInFlight = false
                     self.loadingStarted = false
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                         self?.ensureHubAndLoad()
                     }
                 } else {
+                    self.cancelPendingWebViewRetry(resetAttempts: true)
                     self.hubReady = false
                     self.webViewLoadedHub = false
+                    self.webViewLoadInFlight = false
                     self.loadingStarted = false
                     self.showStartupErrorPage(
                         title: self.currentLocale.hasPrefix("en") ? "\(self.appDisplayName) Service Stopped" : "\(self.appDisplayName) 本地服务意外停止",

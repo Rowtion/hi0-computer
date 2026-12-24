@@ -14,7 +14,9 @@ import hi0_app
 
 
 class Hi0AppSlimRegistrarTests(unittest.TestCase):
-    def test_install_electron_tar_gz_generates_wayland_wrapper_desktop_and_icon(self) -> None:
+    def test_install_electron_tar_gz_generates_wayland_wrapper_desktop_and_icon(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src_root = os.path.join(tmp, "src", "DemoIDE-arm64")
             os.makedirs(os.path.join(src_root, "resources", "linux"), exist_ok=True)
@@ -52,6 +54,7 @@ class Hi0AppSlimRegistrarTests(unittest.TestCase):
 
             parsed = guest_launcher.parse_desktop_file(res["desktopPath"])
             self.assertIsNotNone(parsed)
+            assert parsed is not None
             self.assertEqual(parsed["id"], "demoide")
             self.assertEqual(parsed["cwd"], res["installDir"])
 
@@ -99,10 +102,13 @@ class Hi0AppSlimRegistrarTests(unittest.TestCase):
 
             parsed = guest_launcher.parse_desktop_file(res["desktopPath"])
             self.assertIsNotNone(parsed)
+            assert parsed is not None
             self.assertEqual(parsed["title"], "My Board")
             self.assertEqual(parsed["cwd"], os.path.abspath(proj))
 
-    def test_slim_cli_supports_register_install_remove_and_drops_dead_subcommands(self) -> None:
+    def test_slim_cli_supports_register_install_remove_and_drops_dead_subcommands(
+        self,
+    ) -> None:
         # Removed subcommands / flags (open, list, --url, --launch) and apt/deb wrappers are gone
         self.assertFalse(hasattr(hi0_app, "install_apt_packages"))
         self.assertFalse(hasattr(hi0_app, "install_deb"))
@@ -116,7 +122,10 @@ class Hi0AppSlimRegistrarTests(unittest.TestCase):
             ["register", "--name", "Web", "--url", "https://example.com"],
             ["register", "--name", "App", "--exec", "/bin/true", "--launch"],
         ):
-            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            with (
+                self.assertRaises(SystemExit),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
                 parser.parse_args(bad_argv)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -133,7 +142,9 @@ class Hi0AppSlimRegistrarTests(unittest.TestCase):
                 # Local script install + JSON output
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
-                    rc = hi0_app.main(["install", script, "--name", "Hello Tool", "--json"])
+                    rc = hi0_app.main(
+                        ["install", script, "--name", "Hello Tool", "--json"]
+                    )
                 self.assertEqual(rc, 0)
                 parsed = json.loads(buf.getvalue())
                 self.assertTrue(parsed["ok"])

@@ -38,6 +38,9 @@ export function discoverTestFiles(pkgRoot) {
   return testFiles;
 }
 
+/**
+ * @param {{ pkgRoot: string; env?: NodeJS.ProcessEnv; extraArgs?: string[] }} options
+ */
 export function buildNodeTestArgs({ pkgRoot, env = process.env, extraArgs = [] }) {
   const concurrency = parseTestConcurrency(env[CONCURRENCY_ENV]);
   const normalizedExtraArgs = extraArgs[0] === '--' ? extraArgs.slice(1) : extraArgs;

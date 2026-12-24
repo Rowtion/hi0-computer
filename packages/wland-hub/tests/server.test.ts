@@ -221,7 +221,7 @@ test('hub /mcp Streamable HTTP, /api/mcp/connect-info, and /ws/activity stream c
         stdout: `step 1 running\ndone: ${command}\n`,
         stderr: '',
         cwd: opts?.cwd ?? '/workspace',
-        user: 'shelluser' as const,
+        user: 'guiuser' as const,
       };
     },
   };

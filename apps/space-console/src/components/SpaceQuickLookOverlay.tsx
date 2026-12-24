@@ -16,6 +16,8 @@ import {
 import type { LiveWorkspaceOutput } from '../types/activity';
 import { openInFinder } from '../settings/space-types';
 import { useI18n } from '../i18n';
+import { useActionFeedback } from '../lib/action-feedback';
+import { useCopyFeedback } from '../lib/clipboard';
 import {
   BINARY_OFFICE_EXTS,
   classifyWorkspaceFile,
@@ -308,6 +310,7 @@ export function SpaceQuickLookOverlay({
   onOutputDeleted,
 }: SpaceQuickLookOverlayProps) {
   const { t } = useI18n();
+  const { notifyWarning } = useActionFeedback();
   const hostOs = detectClientHostOs();
   const revealLabel =
     hostOs === 'windows'
@@ -317,8 +320,16 @@ export function SpaceQuickLookOverlay({
         : t('outputs.host.revealFinder');
   const reducedMotion = useReducedMotion() ?? false;
 
-  const [copiedPath, setCopiedPath] = useState(false);
-  const [copiedContent, setCopiedContent] = useState(false);
+  const {
+    copied: copiedPath,
+    copy: copyPath,
+    reset: resetCopiedPath,
+  } = useCopyFeedback(1200);
+  const {
+    copied: copiedContent,
+    copy: copyContent,
+    reset: resetCopiedContent,
+  } = useCopyFeedback(1400);
   const [copyingContent, setCopyingContent] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deletingMode, setDeletingMode] = useState<'gallery' | 'disk' | null>(null);
@@ -399,13 +410,13 @@ export function SpaceQuickLookOverlay({
   // Reset ephemeral toolbar/dialog states whenever target file changes
   useEffect(() => {
     setActiveSheetIdx(0);
-    setCopiedPath(false);
-    setCopiedContent(false);
+    resetCopiedPath();
+    resetCopiedContent();
     setCopyingContent(false);
     setDeleteConfirmOpen(false);
     setDeletingMode(null);
     setDeleteError(null);
-  }, [normRel]);
+  }, [normRel, resetCopiedContent, resetCopiedPath]);
 
   // Request an isolated separate-origin URL from Hub's workspace-preview server for HTML files.
   // Never renders untrusted HTML on Hub's console origin; falls back cleanly to plain source/download.
@@ -1177,9 +1188,7 @@ export function SpaceQuickLookOverlay({
                         }
                       }
                       if (rawText !== null) {
-                        await navigator.clipboard?.writeText(rawText);
-                        setCopiedContent(true);
-                        window.setTimeout(() => setCopiedContent(false), 1400);
+                        await copyContent(rawText);
                       }
                     } catch {
                       // Non-fatal clipboard failure
@@ -1200,7 +1209,13 @@ export function SpaceQuickLookOverlay({
             <button
               type="button"
               className="hi0-ql-tool-btn"
-              onClick={() => void openInFinder(activeMeta.rel)}
+              onClick={() => {
+                void openInFinder(activeMeta.rel).then((ok) => {
+                  if (!ok) {
+                    notifyWarning(t('feedback.finderOpenFailed'), activeMeta.displayPath);
+                  }
+                });
+              }}
             >
               <FolderOpen size={13} aria-hidden="true" />
               <span>{revealLabel}</span>
@@ -1208,12 +1223,7 @@ export function SpaceQuickLookOverlay({
             <button
               type="button"
               className="hi0-ql-tool-btn"
-              onClick={() => {
-                void navigator.clipboard?.writeText(activeMeta.displayPath).then(() => {
-                  setCopiedPath(true);
-                  window.setTimeout(() => setCopiedPath(false), 1200);
-                });
-              }}
+              onClick={() => void copyPath(activeMeta.displayPath)}
             >
               {copiedPath ? (
                 <Check size={13} aria-hidden="true" />
@@ -1226,11 +1236,17 @@ export function SpaceQuickLookOverlay({
               <button
                 type="button"
                 className="hi0-ql-tool-btn"
-                onClick={() =>
-                  isolatedHtmlUrl
-                    ? openQuickLookExternalUrl(isolatedHtmlUrl)
-                    : void openInFinder(activeMeta.rel, 'open')
-                }
+                onClick={() => {
+                  if (isolatedHtmlUrl) {
+                    openQuickLookExternalUrl(isolatedHtmlUrl);
+                  } else {
+                    void openInFinder(activeMeta.rel, 'open').then((ok) => {
+                      if (!ok) {
+                        notifyWarning(t('feedback.finderOpenFailed'), activeMeta.displayPath);
+                      }
+                    });
+                  }
+                }}
               >
                 <ExternalLink size={13} aria-hidden="true" />
                 <span>{t('quickLook.openBrowser')}</span>
