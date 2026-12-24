@@ -67,12 +67,15 @@ __pycache__/
 /deploy/
 /legacy/
 /opensource/
+/apps/mac-shell/.build/
+/apps/mac-shell/.swiftpm/
 /apps/win-shell/target/
 /apps/win-installer/target/
 /scripts/*
 !/scripts/build-dmg.sh
 !/scripts/build-preview-mac-app.sh
 !/scripts/build-win.ps1
+!/scripts/e2e-mac-smoke.sh
 !/scripts/e2e-win-smoke.ps1
 !/scripts/export-runtime-image.sh
 !/scripts/generate-release-manifest.mjs

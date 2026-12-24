@@ -48,6 +48,10 @@ jobs:
       - name: Verify offline release contract
         run: pnpm verify:release --offline
 
+      - name: Run macOS native shell Swift unit tests
+        if: runner.os == 'macOS'
+        run: swift test --package-path apps/mac-shell
+
       - name: Build macOS native shell (Hi0.app)
         if: runner.os == 'macOS'
         env:

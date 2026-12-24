@@ -175,9 +175,6 @@
     "apps/space-console/src/settings/NetworkSettingsSection.tsx": {
       "rawButtons": 1
     },
-    "apps/space-console/src/settings/OrbAppearanceSettingsSection.tsx": {
-      "rawButtons": 2
-    },
     "apps/space-console/src/settings/SettingsModal.tsx": {
       "rawButtons": 10
     },
@@ -189,7 +186,7 @@
       "pixelRadii": 28
     },
     "apps/space-console/src/settings/settings-macos.css": {
-      "hardcodedColors": 123,
+      "hardcodedColors": 110,
       "pixelRadii": 45
     },
     "apps/space-console/src/styles/global.css": {

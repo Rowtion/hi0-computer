@@ -22,6 +22,7 @@ import {
   type EngineDiagnostics,
   type GuestExecSpec,
   type GuestPythonSpawnOptions,
+  type GuestRootSpawnOptions,
   type VmDriverOptions,
   type VmStatus,
 } from './vm-driver.js';
@@ -856,7 +857,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     };
   }
 
-  async getEngineDiagnostics(): Promise<EngineDiagnostics> {
+  protected override async probeEngineDiagnostics(): Promise<EngineDiagnostics> {
     if (this.localMode) return { available: true };
 
     // Zero-popup pre-check on real Windows (or when a precheck mock is injected):
@@ -952,7 +953,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     return diag.available;
   }
 
-  async ensureSystemStarted(): Promise<void> {
+  protected override async ensureSystemStartedUncached(): Promise<void> {
     if (this.localMode) return;
     const diag = await this.getEngineDiagnostics();
     if (!diag.available) {
@@ -1064,6 +1065,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
           if (report.output) {
             console.log(`[hi0-wsl] setup (${report.method ?? 'auto'}, ok=${report.ok}, reboot=${report.needsReboot}):\n${report.output}`);
           }
+          this.invalidateProbeCache();
           const postDiag = await this.getEngineDiagnostics().catch(
             (): EngineDiagnostics => ({ available: false, needsReboot: report.needsReboot }),
           );
@@ -1109,6 +1111,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
     try {
       const { stdout, stderr } = await this.execWslFn(wslArgs, 180_000);
+      this.invalidateProbeCache();
       const output = `${stdout}\n${stderr}`.trim();
       const needsReboot = /restart|reboot|重新启动|重启/i.test(output);
       return { ok: true, needsReboot, output };
@@ -1263,6 +1266,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     this.writeActiveDistroPointer(staged.distroName, staged.installDir);
     this._activeDistroName = staged.distroName;
     this._activeInstallDir = staged.installDir;
+    this.invalidateProbeCache({ keepEngine: true });
 
     // Best-effort retire old managed distros and orphaned timestamped directories
     const toRetireMap = new Map<string, string>();
@@ -1299,7 +1303,9 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     try {
       const { stdout } = await this.execWslFn(['--list', '--running', '--quiet'], 10_000);
       const running = parseWslDistroList(stdout);
-      return running.some((name) => name.toLowerCase() === this.distroName.toLowerCase());
+      const isRunning = running.some((name) => name.toLowerCase() === this.distroName.toLowerCase());
+      this.setCachedVmRunning(isRunning);
+      return isRunning;
     } catch {
       return false;
     }
@@ -1374,12 +1380,12 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     ];
   }
 
-  protected async ensureGuestStartedUnlocked(): Promise<void> {
+  protected async ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }> {
     const health = await this.fetchGuestHealth();
     if (health?.waylandReady) {
       this.activeMappedPorts = { displayPort: this.displayPort, launcherPort: this.launcherPort };
       this.writePersistedPorts(this.displayPort, this.launcherPort);
-      return;
+      return { recreated: false };
     }
 
     // Ensure any stale instance of our distro is terminated cleanly before starting fresh mounts
@@ -1430,6 +1436,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         );
       }
     });
+    return { recreated: true };
   }
 
   protected async restartGuestUnlocked(): Promise<void> {
@@ -1443,6 +1450,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     }
     this.invalidateStatusCache();
     this.resetShellDispatcher();
+    this.invalidateProbeCache({ keepEngine: true });
     await this.unregisterDistro();
     this.appliedCpus = this.cpus;
     this.appliedMemory = this.memory;
@@ -1456,6 +1464,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   protected async stopAndRemoveGuestUnlocked(): Promise<void> {
     this.invalidateStatusCache();
     this.resetShellDispatcher();
+    this.invalidateProbeCache({ keepEngine: true });
     if (this.guestEntryProc && this.guestEntryProc.exitCode === null) {
       killProcessTree(this.guestEntryProc);
       this.guestEntryProc = null;
@@ -1478,6 +1487,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
    * Hard factory reset: unregister all Hi0-managed WSL2 distros and remove their VHDX directories so bootstrap can re-import cleanly.
    */
   async unregisterDistro(): Promise<void> {
+    this.invalidateProbeCache();
     await this.stopAndRemoveGuestUnlocked();
 
     const toRemoveMap = new Map<string, string>();
@@ -1514,6 +1524,10 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     }
     this._activeDistroName = this.baseDistroName;
     this._activeInstallDir = this.baseWslInstallDir;
+  }
+
+  protected override canUsePersistentShellDispatcher(): boolean {
+    return this.buildShellExecSpec === WslVmDriver.prototype.buildShellExecSpec;
   }
 
   protected buildShellExecSpec(command: string, resolvedCwd: string): GuestExecSpec {
@@ -1571,6 +1585,26 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     return {
       command: this.activeWslBin(),
       args,
+      env: this.wslEnv(),
+    };
+  }
+
+  buildGuestRootSpawnSpec(
+    argv: readonly string[],
+    options?: GuestRootSpawnOptions,
+  ): GuestExecSpec {
+    return {
+      command: this.activeWslBin(),
+      args: [
+        '-d',
+        this.distroName,
+        '-u',
+        'root',
+        '--cd',
+        options?.cwd || '/',
+        '--',
+        ...argv,
+      ],
       env: this.wslEnv(),
     };
   }
