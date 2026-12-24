@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Minimal guest app launcher & AT-SPI2 / dev-port bridge for Hi0 App Runtime."""
 
+import concurrent.futures
 from email.parser import HeaderParser
 import glob
 import hashlib
@@ -794,17 +795,13 @@ def _parse_dpkg_status_installed(status_path: str) -> frozenset[str]:
     return frozenset(installed)
 
 
-def _is_dpkg_installed(pkg: str) -> bool:
+def _get_dpkg_installed_set() -> frozenset[str]:
     global _DPKG_CACHE_KEY, _DPKG_INSTALLED_SET
-    if not pkg or not PKG_NAME_RE.match(pkg):
-        return False
-    if os.path.isfile(f"/opt/hi0-apps/.installed-{pkg}"):
-        return True
     status_path = DPKG_STATUS_PATH
     try:
         st = os.stat(status_path)
     except OSError:
-        return False
+        return frozenset()
     cache_key = (status_path, st.st_mtime_ns, st.st_size)
     with _DPKG_CACHE_LOCK:
         if _DPKG_CACHE_KEY != cache_key:
@@ -812,8 +809,16 @@ def _is_dpkg_installed(pkg: str) -> bool:
                 _DPKG_INSTALLED_SET = _parse_dpkg_status_installed(status_path)
                 _DPKG_CACHE_KEY = cache_key
             except OSError:
-                return False
-        return pkg in _DPKG_INSTALLED_SET
+                return frozenset()
+        return _DPKG_INSTALLED_SET
+
+
+def _is_dpkg_installed(pkg: str) -> bool:
+    if not pkg or not PKG_NAME_RE.match(pkg):
+        return False
+    if os.path.isfile(f"/opt/hi0-apps/.installed-{pkg}"):
+        return True
+    return pkg in _get_dpkg_installed_set()
 
 
 def is_entry_installed(meta: dict) -> bool:
@@ -1595,15 +1600,7 @@ CURATED_CLI_TOOLS = [
 ]
 
 
-from hi0_guest.theme_sync import (
-    _copy_theme_asset,
-    _discover_foot_ptys,
-    _parse_foot_osc_palette,
-    _resolve_theme_asset,
-    _sync_foot_ptys_osc,
-    _update_gtk_ini_dark,
-    apply_theme,
-)
+from hi0_guest.theme_sync import apply_theme
 
 MAX_VENV_METADATA_BYTES = 64 * 1024
 MAX_VENV_PACKAGES = 2000
@@ -1736,6 +1733,67 @@ def _collect_venv_packages(venv_path: str, source_label: str) -> list[dict]:
     return list(by_name.values())
 
 
+CLI_TOOLS_CACHE_TTL_SEC = 30.0
+_CLI_TOOLS_CACHE_LOCK = threading.Lock()
+_CLI_TOOLS_CACHE_KEY: tuple[str, tuple[tuple[str, tuple[str, ...]], ...]] | None = None
+_CLI_TOOLS_CACHE_TS: float = 0.0
+_CLI_TOOLS_CACHE_VALUE: list[dict] = []
+
+
+def _probe_cli_tool(tool_name: str, version_args: list[str]) -> dict:
+    resolved = shutil.which(tool_name)
+    ver = ""
+    if resolved:
+        try:
+            proc = subprocess.run(
+                [resolved, *version_args],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            first_line = (proc.stdout or proc.stderr or "").strip().splitlines()
+            if first_line:
+                ver = first_line[0].strip()[:80]
+        except Exception:
+            ver = ""
+    return {
+        "name": tool_name,
+        "installed": bool(resolved),
+        "path": resolved or "",
+        "version": ver,
+    }
+
+
+def _collect_cli_tools() -> list[dict]:
+    global _CLI_TOOLS_CACHE_KEY, _CLI_TOOLS_CACHE_TS, _CLI_TOOLS_CACHE_VALUE
+    tools = list(CURATED_CLI_TOOLS)
+    cache_key = (
+        os.environ.get("PATH", ""),
+        tuple((name, tuple(args)) for name, args in tools),
+    )
+    now = time.monotonic()
+    with _CLI_TOOLS_CACHE_LOCK:
+        if (
+            _CLI_TOOLS_CACHE_KEY == cache_key
+            and _CLI_TOOLS_CACHE_VALUE
+            and (now - _CLI_TOOLS_CACHE_TS) < CLI_TOOLS_CACHE_TTL_SEC
+        ):
+            return [dict(item) for item in _CLI_TOOLS_CACHE_VALUE]
+
+    if not tools:
+        cli_tools: list[dict] = []
+    else:
+        max_workers = min(8, len(tools))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            cli_tools = list(executor.map(lambda entry: _probe_cli_tool(entry[0], entry[1]), tools))
+
+    with _CLI_TOOLS_CACHE_LOCK:
+        _CLI_TOOLS_CACHE_KEY = cache_key
+        _CLI_TOOLS_CACHE_TS = time.monotonic()
+        _CLI_TOOLS_CACHE_VALUE = [dict(item) for item in cli_tools]
+    return cli_tools
+
+
 def inspect_environment() -> dict:
     """Return a rich live inventory of Python libraries, CLI tools, listening services, and system packages."""
     by_pkg: dict[str, dict] = {}
@@ -1763,67 +1821,35 @@ def inspect_environment() -> dict:
 
     python_packages = sorted(by_pkg.values(), key=lambda x: str(x.get("name", "")).lower())
 
-    cli_tools: list[dict] = []
-    for tool_name, version_args in CURATED_CLI_TOOLS:
-        resolved = shutil.which(tool_name)
-        ver = ""
-        if resolved:
-            try:
-                proc = subprocess.run(
-                    [resolved, *version_args],
-                    capture_output=True,
-                    text=True,
-                    timeout=1.5,
-                )
-                first_line = (proc.stdout or proc.stderr or "").strip().splitlines()
-                if first_line:
-                    ver = first_line[0].strip()[:80]
-            except Exception:
-                ver = ""
-        cli_tools.append(
-            {
-                "name": tool_name,
-                "installed": bool(resolved),
-                "path": resolved or "",
-                "version": ver,
-            }
-        )
+    cli_tools = _collect_cli_tools()
 
     services: list[dict] = []
-    if shutil.which("ss"):
-        try:
-            proc = subprocess.run(["ss", "-tlnp"], capture_output=True, text=True, timeout=2.0)
-            if proc.returncode == 0:
-                for line in proc.stdout.splitlines()[1:25]:
-                    parts = line.split(None, 5)
-                    if len(parts) >= 4:
-                        local_addr = parts[3]
-                        port = local_addr.rsplit(":", 1)[-1] if ":" in local_addr else ""
-                        proc_info = parts[5] if len(parts) >= 6 else ""
-                        m = re.search(r'"([^"]+)"', proc_info)
-                        services.append(
-                            {
-                                "address": local_addr,
-                                "port": port,
-                                "process": m.group(1) if m else proc_info[:40],
-                            }
-                        )
-        except Exception:
-            pass
-
-    apt_count = 0
-    if shutil.which("dpkg-query"):
-        try:
-            proc = subprocess.run(
-                ["dpkg-query", "-f", ".\n", "-W"],
-                capture_output=True,
-                text=True,
-                timeout=3.0,
+    try:
+        entries = _parse_proc_net_listen_inodes(include_all=True)[:24]
+        all_inodes: set[int] = set()
+        for entry in entries:
+            all_inodes.update(entry.get("inodes") or ())
+        proc_map = _map_inodes_to_processes(all_inodes) if all_inodes else {}
+        for entry in entries:
+            proc_info = None
+            for ino in entry.get("inodes") or ():
+                if ino in proc_map:
+                    proc_info = proc_map[ino]
+                    break
+            bind = str(entry.get("bind") or "")
+            port_str = str(entry["port"])
+            local_addr = f"[{bind}]:{port_str}" if ":" in bind else f"{bind}:{port_str}"
+            services.append(
+                {
+                    "address": local_addr,
+                    "port": port_str,
+                    "process": str((proc_info or {}).get("process") or "")[:40],
+                }
             )
-            if proc.returncode == 0:
-                apt_count = proc.stdout.count("\n")
-        except Exception:
-            pass
+    except Exception:
+        pass
+
+    apt_count = len(_get_dpkg_installed_set())
 
     return {
         "ok": True,
@@ -1912,27 +1938,12 @@ def set_clipboard(text: str) -> dict:
         return {"ok": False, "error": str(err)}
 
 
-from hi0_guest.atspi_bridge import (
-    AtspiBridge,
-    _ATSPI_ALIAS_GROUPS,
-    _ATSPI_REVERSE_DNS_TLDS,
-    _atspi_app_matches,
-    _atspi_candidate_tokens,
-    _atspi_title_matches,
-    _normalize_atspi_title,
-    _normalize_atspi_token,
-    _strip_atspi_suffixes,
-)
+from hi0_guest.atspi_bridge import AtspiBridge
 from hi0_guest.dev_ports import (
-    DEV_TUNNEL_IDLE_TIMEOUT_SEC,
-    PROC_NET_TCP_PATHS,
-    _DEV_PORT_RESERVED,
     _is_allowed_dev_port,
     _map_inodes_to_processes,
-    _parse_proc_net_bind_ip,
     _parse_proc_net_listen_inodes,
     _relay_bidirectional_sockets,
-    _slugify_dev_alias,
     discover_dev_ports,
 )
 
