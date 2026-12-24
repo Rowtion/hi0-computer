@@ -36,10 +36,12 @@ use crate::runtime::{
 };
 #[cfg(windows)]
 use crate::win32::{
-    apply_window_chrome, request_window_attention, set_window_dark_mode, show_window_no_activate,
+    apply_window_chrome, install_end_session_handler, request_window_attention,
+    set_window_dark_mode, show_window_no_activate,
 };
 use crate::win32::{
-    detect_system_locale, show_error_yes_no_dialog, JobObjectGuard, SingleInstanceGuard,
+    detect_system_locale, show_error_yes_no_dialog, EndSessionReason, JobObjectGuard,
+    SingleInstanceGuard,
 };
 
 const WINDOW_TITLE: &str = "Hi0 Computer";
@@ -65,6 +67,8 @@ enum UserEvent {
     Ipc(IpcMessage),
     TrayMenu(String),
     TrayClick,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    EndSession(EndSessionReason),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1261,8 +1265,8 @@ fn shutdown_hub(hub_state: &Arc<Mutex<HubState>>) {
 fn main() {
     let cli_args: Vec<String> = env::args().collect();
 
-    let _single_instance = match SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX, WINDOW_TITLE) {
-        Some(guard) => guard,
+    let mut single_instance = match SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX, WINDOW_TITLE) {
+        Some(guard) => Some(guard),
         None => return,
     };
 
@@ -1343,6 +1347,12 @@ fn main() {
     #[cfg(windows)]
     {
         apply_window_chrome(window.hwnd(), false);
+        let end_session_proxy = proxy.clone();
+        if !install_end_session_handler(window.hwnd(), move |reason| {
+            let _ = end_session_proxy.send_event(UserEvent::EndSession(reason));
+        }) {
+            log_shell("warning: failed to install Win32 WM_ENDSESSION subclass handler");
+        }
     }
 
     let ipc_proxy = proxy.clone();
@@ -1826,6 +1836,7 @@ fn main() {
                         hide_unload.cancel();
                         let pending_script = consume_pending_update_script();
                         shutdown_hub(&hub_state);
+                        drop(single_instance.take());
                         if let Some(script_path) = pending_script {
                             match spawn_detached_update_script(&script_path) {
                                 Ok(()) => log_shell(&format!(
@@ -1951,15 +1962,32 @@ fn main() {
                         terminating.store(true, Ordering::SeqCst);
                         hide_unload.cancel();
                         shutdown_hub(&hub_state);
+                        drop(single_instance.take());
                         *control_flow = ControlFlow::Exit;
                     }
                     _ => {}
                 },
+                UserEvent::EndSession(reason) => {
+                    if terminating.swap(true, Ordering::SeqCst) {
+                        drop(single_instance.take());
+                        *control_flow = ControlFlow::Exit;
+                        return;
+                    }
+                    log_shell(&format!(
+                        "graceful shutdown via WM_ENDSESSION (close_app={}, logoff={}, critical={}, flags=0x{:x})",
+                        reason.close_app, reason.logoff, reason.critical, reason.raw_flags
+                    ));
+                    hide_unload.cancel();
+                    shutdown_hub(&hub_state);
+                    drop(single_instance.take());
+                    *control_flow = ControlFlow::Exit;
+                }
             },
             Event::LoopDestroyed => {
                 terminating.store(true, Ordering::SeqCst);
                 hide_unload.cancel();
                 shutdown_hub(&hub_state);
+                drop(single_instance.take());
             }
             _ => {}
         }
@@ -2496,5 +2524,54 @@ mod tests {
             Some("sess-1")
         ));
         assert!(should_apply_shell_wake(&forced, true, false, false, None));
+    }
+
+    #[test]
+    fn classifies_win32_end_session_restart_manager_messages() {
+        use crate::win32::{
+            classify_end_session, EndSessionAction, EndSessionReason, ENDSESSION_CLOSEAPP_FLAG,
+            ENDSESSION_CRITICAL_FLAG, ENDSESSION_LOGOFF_FLAG,
+        };
+
+        // Cancelled end-session (wParam == 0) must be ignored so app stays running
+        assert_eq!(
+            classify_end_session(false, ENDSESSION_CLOSEAPP_FLAG),
+            EndSessionAction::Ignore
+        );
+        assert_eq!(classify_end_session(false, 0), EndSessionAction::Ignore);
+
+        // Windows Restart Manager close-app request triggers graceful shutdown
+        assert_eq!(
+            classify_end_session(true, ENDSESSION_CLOSEAPP_FLAG),
+            EndSessionAction::GracefulShutdown(EndSessionReason {
+                close_app: true,
+                critical: false,
+                logoff: false,
+                raw_flags: ENDSESSION_CLOSEAPP_FLAG,
+            })
+        );
+
+        // Critical Restart Manager / OS logoff flags are preserved accurately
+        let combined = ENDSESSION_CLOSEAPP_FLAG | ENDSESSION_CRITICAL_FLAG | ENDSESSION_LOGOFF_FLAG;
+        assert_eq!(
+            classify_end_session(true, combined),
+            EndSessionAction::GracefulShutdown(EndSessionReason {
+                close_app: true,
+                critical: true,
+                logoff: true,
+                raw_flags: combined,
+            })
+        );
+
+        // Standard OS shutdown (lParam == 0, wParam != 0) also triggers graceful shutdown
+        assert_eq!(
+            classify_end_session(true, 0),
+            EndSessionAction::GracefulShutdown(EndSessionReason {
+                close_app: false,
+                critical: false,
+                logoff: false,
+                raw_flags: 0,
+            })
+        );
     }
 }

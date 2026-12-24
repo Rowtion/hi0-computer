@@ -1,5 +1,6 @@
 //! Windows-specific native integrations:
 //! - Single-instance Named Mutex + foreground activation of existing window
+//! - Win32 Restart Manager (`WM_QUERYENDSESSION` / `WM_ENDSESSION`) graceful shutdown subclass
 //! - Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK`) so embedded `node.exe` never leaks while allowing detached updaters to break away
 //! - Windows 11 DWM rounded corners & dark-mode titlebar hint
 //! - Taskbar attention flash (`FlashWindowEx`)
@@ -8,14 +9,47 @@
 
 use std::process::Child;
 
+pub const ENDSESSION_CLOSEAPP_FLAG: usize = 0x0000_0001;
+pub const ENDSESSION_CRITICAL_FLAG: usize = 0x4000_0000;
+pub const ENDSESSION_LOGOFF_FLAG: usize = 0x8000_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndSessionReason {
+    pub close_app: bool,
+    pub critical: bool,
+    pub logoff: bool,
+    pub raw_flags: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndSessionAction {
+    Ignore,
+    GracefulShutdown(EndSessionReason),
+}
+
+/// Classify a Win32 `WM_ENDSESSION` message (`ending` corresponds to `wParam != 0`).
+pub fn classify_end_session(ending: bool, lparam_flags: usize) -> EndSessionAction {
+    if !ending {
+        return EndSessionAction::Ignore;
+    }
+    EndSessionAction::GracefulShutdown(EndSessionReason {
+        close_app: (lparam_flags & ENDSESSION_CLOSEAPP_FLAG) != 0,
+        critical: (lparam_flags & ENDSESSION_CRITICAL_FLAG) != 0,
+        logoff: (lparam_flags & ENDSESSION_LOGOFF_FLAG) != 0,
+        raw_flags: lparam_flags,
+    })
+}
+
 #[cfg(windows)]
 mod imp {
+    use super::{classify_end_session, EndSessionAction, EndSessionReason};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
     use std::process::Child;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, INVALID_HANDLE_VALUE,
+        LPARAM, LRESULT, WPARAM,
     };
     use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
     use windows_sys::Win32::Graphics::Dwm::{
@@ -31,11 +65,77 @@ mod imp {
         JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::Shell::{
+        DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, FlashWindowEx, GetForegroundWindow, MessageBoxW, SetForegroundWindow,
         ShowWindow, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY, IDYES, MB_ICONERROR, MB_YESNO,
-        SW_RESTORE, SW_SHOWNOACTIVATE,
+        SW_RESTORE, SW_SHOWNOACTIVATE, WM_ENDSESSION, WM_NCDESTROY, WM_QUERYENDSESSION,
     };
+
+    const END_SESSION_SUBCLASS_ID: usize = 0x4869_3001;
+    type EndSessionCallback = Box<dyn Fn(EndSessionReason) + Send + 'static>;
+
+    unsafe extern "system" fn end_session_subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        subclass_id: usize,
+        ref_data: usize,
+    ) -> LRESULT {
+        match msg {
+            WM_QUERYENDSESSION => {
+                // Return TRUE (1) so Windows Restart Manager / OS shutdown proceeds to WM_ENDSESSION.
+                1
+            }
+            WM_ENDSESSION => {
+                if let EndSessionAction::GracefulShutdown(reason) =
+                    classify_end_session(wparam != 0, lparam as usize)
+                {
+                    if ref_data != 0 {
+                        let cb = &*(ref_data as *const EndSessionCallback);
+                        cb(reason);
+                    }
+                }
+                0
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(end_session_subclass_proc), subclass_id);
+                if ref_data != 0 {
+                    drop(Box::from_raw(ref_data as *mut EndSessionCallback));
+                }
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    pub fn install_end_session_handler<F>(hwnd: isize, on_end_session: F) -> bool
+    where
+        F: Fn(EndSessionReason) + Send + 'static,
+    {
+        let hwnd_ptr = hwnd as HWND;
+        if hwnd_ptr.is_null() {
+            return false;
+        }
+        let boxed: Box<EndSessionCallback> = Box::new(Box::new(on_end_session));
+        let raw_ptr = Box::into_raw(boxed) as usize;
+        unsafe {
+            let ok = SetWindowSubclass(
+                hwnd_ptr,
+                Some(end_session_subclass_proc),
+                END_SESSION_SUBCLASS_ID,
+                raw_ptr,
+            );
+            if ok == 0 {
+                drop(Box::from_raw(raw_ptr as *mut EndSessionCallback));
+                return false;
+            }
+            true
+        }
+    }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -266,13 +366,21 @@ mod imp {
     pub fn show_error_yes_no_dialog(_title: &str, _message: &str) -> bool {
         false
     }
+
+    #[allow(dead_code)]
+    pub fn install_end_session_handler<F>(_hwnd: isize, _on_end_session: F) -> bool
+    where
+        F: Fn(super::EndSessionReason) + Send + 'static,
+    {
+        false
+    }
 }
 
 #[allow(unused_imports)]
 pub use imp::{
-    apply_window_chrome, detect_system_locale, fill_random_bytes, request_window_attention,
-    set_window_dark_mode, show_error_yes_no_dialog, show_window_no_activate, JobObjectGuard,
-    SingleInstanceGuard,
+    apply_window_chrome, detect_system_locale, fill_random_bytes, install_end_session_handler,
+    request_window_attention, set_window_dark_mode, show_error_yes_no_dialog,
+    show_window_no_activate, JobObjectGuard, SingleInstanceGuard,
 };
 
 pub fn assign_child_to_job(job: &Option<JobObjectGuard>, child: &Child) {
