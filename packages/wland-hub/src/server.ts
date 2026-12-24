@@ -381,6 +381,8 @@ export interface HubServerOptions {
   autoYieldOnAgentTask?: boolean;
   /** Idle grace period (ms) before external MCP AGENT_CONTROL auto-yields back to unlocked Idle state. */
   externalAgentIdleYieldMs?: number;
+  /** Idle timeout (ms) before ShadowCompositor auto-disconnects when no tools or MCP viewers are active (default 45_000). */
+  shadowIdleDisconnectMs?: number;
   vm?: VmController;
   bootstrap?: RuntimeBootstrapManager;
   appleContainerInstaller?: AppleContainerInstaller;
@@ -755,7 +757,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
     activeCodeModeAborts.clear();
   };
-  let mcpAppLiveRef: ReturnType<typeof createMcpAppLiveController> | null = null;
   let shadowRef: ShadowCompositor | undefined;
   const autoYieldOnAgentTask = options.autoYieldOnAgentTask ?? false;
   let seq = 0;
@@ -812,6 +813,20 @@ export async function createHubServer(options: HubServerOptions = {}) {
   });
   const recentMcpClients = new Map<string, number>();
   const activeMcpConsoleSockets = new Set<WebSocket>();
+  const activeMcpViewerDisplaySockets = new Set<WebSocket>();
+  const countOpenSockets = (sockets: Set<WebSocket>): number => {
+    let count = 0;
+    for (const ws of sockets) {
+      if (ws.readyState === WebSocket.OPEN) {
+        count += 1;
+      } else if (ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED) {
+        sockets.delete(ws);
+      }
+    }
+    return count;
+  };
+  const getActiveMcpViewerCount = (): number =>
+    countOpenSockets(activeMcpConsoleSockets) + countOpenSockets(activeMcpViewerDisplaySockets);
   const sessionTracker = new ActivitySessionTracker();
 
   const controlCoordinator = createControlCoordinator({
@@ -821,7 +836,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     initialControlLocked: options.initialControlLocked,
     autoYieldOnAgentTask,
     getShadow: () => shadowRef,
-    getActiveMcpAppViewerCount: () => activeMcpConsoleSockets.size + (mcpAppLiveRef?.activeViewerCount() ?? 0),
+    getActiveMcpAppViewerCount: () => getActiveMcpViewerCount(),
     getSessionTracker: () => sessionTracker,
     setGuestClipboard: options.vm?.setGuestClipboard
       ? (text) => options.vm!.setGuestClipboard!(text)
@@ -1412,8 +1427,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const shadow = options.vm
     ? new ShadowCompositor({
         upstreamWsUrl: upstreamDisplayWsUrl,
-        isBusy: () =>
-          getActiveExternalAgentTools() > 0 || (mcpAppLiveRef?.activeViewerCount() ?? 0) > 0,
+        idleDisconnectMs: options.shadowIdleDisconnectMs,
+        isBusy: () => getActiveExternalAgentTools() > 0 || getActiveMcpViewerCount() > 0,
       })
     : undefined;
   shadowRef = shadow;
@@ -1837,7 +1852,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         kind: 'review',
         reason: takeoverReason,
       });
-      if ((mcpAppLiveRef?.activeViewerCount() ?? 0) === 0) {
+      if (getActiveMcpViewerCount() === 0) {
         shadow?.disconnect();
       }
       seq += 1;
@@ -1959,7 +1974,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         }));
       },
       onTakeoverRequested: (takeoverReq) => {
-        if ((mcpAppLiveRef?.activeViewerCount() ?? 0) === 0) {
+        if (getActiveMcpViewerCount() === 0) {
           shadow?.disconnect();
         }
         const snap = arbiter.getSnapshot();
@@ -2053,7 +2068,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         });
       }
     },
-    getLiveViewerCount: () => activeMcpConsoleSockets.size + (mcpAppLiveRef?.activeViewerCount() ?? 0),
+    getLiveViewerCount: () => getActiveMcpViewerCount(),
     onRequestShellWindowWake: notifyShellWindowWake,
   });
 
@@ -2122,7 +2137,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     grantStore: mcpViewerGrants,
     getHttpOrigin: getMcpAppHttpOrigin,
   });
-  mcpAppLiveRef = mcpAppLive;
 
   const getMcpAppExtraFrameOrigins = (): string[] => {
     const previewOrigin = workspacePreview.getOrigin();
@@ -4578,6 +4592,14 @@ export async function createHubServer(options: HubServerOptions = {}) {
       displayWss.handleUpgrade(req, socket, head, (ws) => {
         if (isReadOnlyViewer) {
           displaySocketReadOnly.set(ws, true);
+        }
+        if (wsAuth.kind === 'viewer') {
+          activeMcpViewerDisplaySockets.add(ws);
+          const detachViewerDisplay = () => {
+            activeMcpViewerDisplaySockets.delete(ws);
+          };
+          ws.on('close', detachViewerDisplay);
+          ws.on('error', detachViewerDisplay);
         }
         displayWss.emit('connection', ws, req);
       });
