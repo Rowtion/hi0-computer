@@ -17,6 +17,7 @@ import { EXPECTED_BUNDLE_IDENTIFIER } from './app-updater.js';
 import { HostMcpRegistry, type HostMcpClientId } from './host-mcp.js';
 import {
   buildHostToolEnv,
+  decodeWslOutput,
   getDefaultBaseDataDir,
   isPathEqualOrInside,
   isWindowsDriveRoot,
@@ -77,6 +78,11 @@ export interface UninstallOptions {
   stopContainerEngine?: boolean;
   /** Move verified macOS Hi0.app bundle to Trash and quit shell (default: false). */
   removeAppBundle?: boolean;
+  /**
+   * Running from an external uninstaller (e.g. Windows Inno Setup) after Hi0.exe has already stopped.
+   * On Windows, removes `webview2` and `%LOCALAPPDATA%\Hi0` completely instead of preserving live WebView2 handles (default: false).
+   */
+  externalUninstall?: boolean;
   /** Report planned operations without modifying anything (default: false). */
   dryRun?: boolean;
 }
@@ -148,33 +154,49 @@ function resolveWslExecutableForWin(env: NodeJS.ProcessEnv): string {
   return 'wsl.exe';
 }
 
-function makeDefaultExecFn(
+export function makeDefaultExecFn(
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
+  execFileFn: typeof execFileAsync = execFileAsync,
 ): (file: string, args: string[], timeoutMs?: number) => Promise<UninstallExecResult> {
   const toolEnv =
     platform === 'win32'
       ? { ...buildHostToolEnv(env, platform), WSL_UTF8: '1' }
       : buildHostToolEnv(env, platform);
   return (file, args, timeoutMs = 15_000) => {
-    const resolvedFile =
-      platform === 'win32' && file === 'wsl.exe' ? resolveWslExecutableForWin(env) : file;
-    return execFileAsync(resolvedFile, args, {
-      timeout: timeoutMs,
-      env: toolEnv,
-      windowsHide: true,
-    })
+    const isWsl = platform === 'win32' && file === 'wsl.exe';
+    const resolvedFile = isWsl ? resolveWslExecutableForWin(env) : file;
+    const decode = (val: Buffer | string | undefined): string =>
+      (isWsl ? decodeWslOutput(val ?? '') : String(val ?? '')).trim();
+    const execPromise = isWsl
+      ? execFileFn(resolvedFile, args, {
+          timeout: timeoutMs,
+          env: toolEnv,
+          windowsHide: true,
+          encoding: 'buffer',
+        })
+      : execFileFn(resolvedFile, args, {
+          timeout: timeoutMs,
+          env: toolEnv,
+          windowsHide: true,
+        });
+    return execPromise
       .then(({ stdout, stderr }) => ({
         ok: true,
-        stdout: String(stdout ?? '').trim(),
-        stderr: String(stderr ?? '').trim(),
+        stdout: decode(stdout),
+        stderr: decode(stderr),
       }))
       .catch((err: unknown) => {
-        const e = err as { stdout?: string; stderr?: string; message?: string; code?: string };
+        const e = err as {
+          stdout?: Buffer | string;
+          stderr?: Buffer | string;
+          message?: string;
+          code?: string;
+        };
         return {
           ok: false,
-          stdout: String(e?.stdout ?? '').trim(),
-          stderr: String(e?.stderr ?? '').trim(),
+          stdout: decode(e?.stdout),
+          stderr: decode(e?.stderr),
           error: e?.code === 'ENOENT' ? `${resolvedFile} not found` : (e?.message ?? String(err)),
         };
       });
@@ -231,17 +253,27 @@ function isWindowsLockError(err: unknown, platform: NodeJS.Platform): boolean {
 /**
  * Inspect an app data entry for uninstall accounting. On Windows, ignores the
  * live WebView2 profile folder (`webview2/`) inside primary `%LOCALAPPDATA%\Hi0`
- * because Chromium holds exclusive handles (`CrashpadMetrics-active.pma`) while open.
+ * while Hi0.exe is running (unless `externalUninstall` is active, where Inno Setup
+ * has already stopped `Hi0.exe`).
  */
 function inspectAppDataEntry(
   targetPath: string,
-  options: { platform: NodeJS.Platform; isPrimaryBaseDataDir: boolean },
+  options: {
+    platform: NodeJS.Platform;
+    isPrimaryBaseDataDir: boolean;
+    externalUninstall?: boolean;
+  },
 ): UninstallPathEntry {
   const st = lstatSafe(targetPath);
   if (!st || st.isSymbolicLink()) {
     return { path: targetPath, exists: false, bytes: 0 };
   }
-  if (options.platform === 'win32' && options.isPrimaryBaseDataDir && st.isDirectory()) {
+  if (
+    options.platform === 'win32' &&
+    options.isPrimaryBaseDataDir &&
+    !options.externalUninstall &&
+    st.isDirectory()
+  ) {
     let entries: Dirent[];
     try {
       entries = readdirSync(targetPath, { withFileTypes: true });
@@ -606,7 +638,11 @@ function defaultSpawnDetachedMacCleanup(args: {
   child.unref();
 }
 
-export async function inspectUninstallPlan(deps: UninstallerDeps = {}): Promise<UninstallPlan> {
+export async function inspectUninstallPlan(
+  deps: UninstallerDeps = {},
+  options: Pick<UninstallOptions, 'externalUninstall'> = {},
+): Promise<UninstallPlan> {
+  const externalUninstall = Boolean(options.externalUninstall);
   const platform = deps.platform ?? process.platform;
   const homeDir = deps.homeDir ?? homedir();
   const env = deps.env ?? process.env;
@@ -640,10 +676,9 @@ export async function inspectUninstallPlan(deps: UninstallerDeps = {}): Promise<
   } else if (runtimeKind === 'wsl2') {
     const list = await execFn('wsl.exe', ['-l', '-q'], 6_000);
     if (list.ok) {
-      const distros = list.stdout
-        .replace(/\0/g, '')
+      const distros = decodeWslOutput(list.stdout)
         .split(/\r?\n/)
-        .map((s) => s.trim())
+        .map((s) => s.replace(/^\uFEFF/, '').trim())
         .filter(Boolean);
       containers = distros.filter(
         (d) =>
@@ -676,7 +711,12 @@ export async function inspectUninstallPlan(deps: UninstallerDeps = {}): Promise<
 
   const installedSkillDirs = resolveInstalledSkillDirs(homeDir);
   const appDataPaths = resolveHostAppDataPaths({ platform, homeDir, baseDataDir, env }).map(
-    (p, idx) => inspectAppDataEntry(p, { platform, isPrimaryBaseDataDir: idx === 0 }),
+    (p, idx) =>
+      inspectAppDataEntry(p, {
+        platform,
+        isPrimaryBaseDataDir: idx === 0,
+        externalUninstall,
+      }),
   );
   const estimatedAppDataBytes = appDataPaths.reduce((sum, item) => sum + item.bytes, 0);
 
@@ -739,6 +779,7 @@ export async function executeUninstall(
   const removeWorkspace = options.removeWorkspace ?? false;
   const stopContainerEngine = options.stopContainerEngine ?? false;
   const removeAppBundle = options.removeAppBundle ?? false;
+  const externalUninstall = Boolean(options.externalUninstall);
   const dryRun = Boolean(options.dryRun);
 
   const platform = deps.platform ?? process.platform;
@@ -746,7 +787,7 @@ export async function executeUninstall(
   const env = deps.env ?? process.env;
   const hubUrl = (deps.hubUrl ?? env.HI0_HUB_URL ?? DEFAULT_HI0_HUB_URL).replace(/\/+$/, '');
   const execFn = deps.execFn ?? makeDefaultExecFn(platform, env);
-  const plan = await inspectUninstallPlan(deps);
+  const plan = await inspectUninstallPlan(deps, { externalUninstall });
 
   const steps: UninstallStepResult[] = [];
   const errors: string[] = [];
@@ -1046,7 +1087,35 @@ export async function executeUninstall(
   const primaryDataDir = plan.appDataPaths[0]?.path ?? null;
 
   if (removeAppData) {
+    const cleanupStaleUpdateTempDirs = (): void => {
+      // Clean up stale `$TMPDIR/hi0-apply-*` and `$TMPDIR/hi0-win-update-stage-*` self-update staging directories
+      try {
+        const tmpRoot = tmpdir();
+        for (const entry of readdirSync(tmpRoot, { withFileTypes: true })) {
+          if (
+            !entry.name.startsWith('hi0-apply-') &&
+            !entry.name.startsWith('hi0-win-update-stage-')
+          ) {
+            continue;
+          }
+          const full = join(tmpRoot, entry.name);
+          const est = lstatSafe(full);
+          if (!est || est.isSymbolicLink() || !est.isDirectory()) continue;
+          try {
+            rmSync(full, { recursive: true, force: true });
+          } catch {
+            // Best-effort cleanup of temp update dirs
+          }
+        }
+      } catch {
+        // Ignore inaccessible tmpdir
+      }
+    };
+
     if (existingDataPaths.length === 0) {
+      if (!dryRun) {
+        cleanupStaleUpdateTempDirs();
+      }
       steps.push({
         id: 'app-data',
         status: 'skipped',
@@ -1067,7 +1136,7 @@ export async function executeUninstall(
         const st = lstatSafe(p);
         if (!st || st.isSymbolicLink()) continue;
         const preserveTopLevelNames =
-          platform === 'win32' && primaryDataDir && p === primaryDataDir
+          platform === 'win32' && !externalUninstall && primaryDataDir && p === primaryDataDir
             ? new Set(['webview2'])
             : undefined;
         try {
@@ -1080,23 +1149,7 @@ export async function executeUninstall(
           dataErrors.push(`${p}: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
-      // Clean up stale `$TMPDIR/hi0-apply-*` self-update staging directories
-      try {
-        const tmpRoot = tmpdir();
-        for (const entry of readdirSync(tmpRoot, { withFileTypes: true })) {
-          if (!entry.name.startsWith('hi0-apply-')) continue;
-          const full = join(tmpRoot, entry.name);
-          const est = lstatSafe(full);
-          if (!est || est.isSymbolicLink() || !est.isDirectory()) continue;
-          try {
-            rmSync(full, { recursive: true, force: true });
-          } catch {
-            // Best-effort cleanup of temp update dirs
-          }
-        }
-      } catch {
-        // Ignore inaccessible tmpdir
-      }
+      cleanupStaleUpdateTempDirs();
       if (dataErrors.length > 0) errors.push(...dataErrors);
       steps.push({
         id: 'app-data',

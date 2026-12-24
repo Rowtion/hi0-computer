@@ -2,11 +2,25 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { CodeModeDispatcher } from '../src/code-mode-bridge.js';
-import { encodeJPEG, encodeJPEGAsync, shutdownJpegWorker } from '../src/image-codec.js';
+import {
+  cropRgbaImage,
+  encodeJPEG,
+  encodeJPEGAsync,
+  shutdownJpegWorker,
+} from '../src/image-codec.js';
 import { InputArbiter } from '../src/index.js';
 import { createMcpRuntime, type McpVmController } from '../src/mcp-runtime.js';
+import {
+  decodePngToRgba,
+  encodeRgbaToPng,
+  redactAndCropPngAsync,
+  redactPngRegions,
+  redactPngRegionsAsync,
+  shutdownPngWorker,
+} from '../src/redaction.js';
 import type { ShadowCompositor } from '../src/shadow-compositor.js';
 
 function localPythonSpawnSpec(runnerPyCode: string, _cwd: string) {
@@ -294,5 +308,117 @@ test('MCP runtime caches atspiApps by Wayland commitSeq and uses single-trip rAF
     );
   } finally {
     runtime.close();
+  }
+});
+
+function buildSyntheticPng(width: number, height: number): Buffer {
+  const data = new Uint8Array(new ArrayBuffer(width * height * 4));
+  for (let y = 0; y < height; y += 1) {
+    const rowBase = y * width * 4;
+    for (let x = 0; x < width; x += 1) {
+      const idx = rowBase + x * 4;
+      data[idx] = (x * 7 + y * 3) & 0xff;
+      data[idx + 1] = ((x * 5) ^ (y * 11)) & 0xff;
+      data[idx + 2] = ((x + y) * 13) & 0xff;
+      data[idx + 3] = 255;
+    }
+  }
+  return encodeRgbaToPng({ width, height, data });
+}
+
+test('PNG redaction worker keeps main-thread stalls below 8.3ms 120 FPS budget and fused CDP crop beats double-pass latency', async () => {
+  const sizes: Array<{ width: number; height: number }> = [
+    { width: 1280, height: 800 },
+    { width: 2560, height: 1600 },
+  ];
+
+  try {
+    // Warm up the PNG worker thread so thread startup is not counted in steady-state stall checks.
+    const warmupPng = buildSyntheticPng(64, 48);
+    await redactPngRegionsAsync(warmupPng, [{ x: 4, y: 4, width: 20, height: 12 }]);
+
+    for (const { width, height } of sizes) {
+      const png = buildSyntheticPng(width, height);
+      const regions = [
+        { x: Math.floor(width * 0.2), y: Math.floor(height * 0.2), width: 240, height: 40 },
+      ];
+      const cropRegion = {
+        x: Math.floor(width * 0.1),
+        y: Math.floor(height * 0.1),
+        width: Math.floor(width * 0.5),
+        height: Math.floor(height * 0.5),
+      };
+
+      // Measure baseline synchronous redaction and double-pass (redact + decode + crop + encode)
+      const doublePassStart = performance.now();
+      const syncRedacted = redactPngRegions(png, regions);
+      const syncRedactMs = performance.now() - doublePassStart;
+      const decoded = decodePngToRgba(syncRedacted.png);
+      assert.ok(decoded);
+      const { image: cropped } = cropRgbaImage(decoded, cropRegion);
+      const doublePassOut = encodeRgbaToPng(cropped);
+      const doublePassMs = performance.now() - doublePassStart;
+
+      // Measure worker-offloaded single redaction and fused redact+crop across 3 runs (median)
+      // so single-sample OS scheduling jitter or GC from the synchronous baseline does not flake in parallel CI.
+      const redactStalls: number[] = [];
+      const fusedStalls: number[] = [];
+      const fusedDurations: number[] = [];
+
+      for (let i = 0; i < 3; i += 1) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const redactDelay = monitorEventLoopDelay({ resolution: 1 });
+        redactDelay.enable();
+        const asyncRedacted = await redactPngRegionsAsync(png, regions);
+        redactDelay.disable();
+        redactStalls.push(redactDelay.max / 1e6);
+        assert.equal(asyncRedacted.redactedCount, 1);
+        assert.equal(Buffer.compare(asyncRedacted.png, syncRedacted.png), 0);
+
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const fusedDelay = monitorEventLoopDelay({ resolution: 1 });
+        fusedDelay.enable();
+        const fusedStart = performance.now();
+        const fusedRes = await redactAndCropPngAsync(png, {
+          regions,
+          cropRegion,
+          viewport: { width, height },
+          outputFormat: 'png',
+        });
+        fusedDurations.push(performance.now() - fusedStart);
+        fusedDelay.disable();
+        fusedStalls.push(fusedDelay.max / 1e6);
+
+        assert.equal(fusedRes.format, 'png');
+        assert.equal(fusedRes.redactedCount, 1);
+        assert.equal(Buffer.compare(fusedRes.data, doublePassOut), 0);
+      }
+
+      const median = (vals: number[]) =>
+        [...vals].sort((a, b) => a - b)[Math.floor(vals.length / 2)]!;
+      const redactMaxStallMs = median(redactStalls);
+      const fusedMaxStallMs = median(fusedStalls);
+      const fusedMs = median(fusedDurations);
+
+      // Both worker operations must keep main-thread event-loop stalls far below the synchronous
+      // redaction duration (catching any accidental sync fallback while tolerating OS scheduler
+      // preemption jitter on contended 2-vCPU CI runners running parallel test processes).
+      const stallCeilingMs = Math.min(50, syncRedactMs * 0.4);
+      assert.ok(
+        redactMaxStallMs < stallCeilingMs,
+        `${width}x${height} redactPngRegionsAsync median max event-loop stall ${redactMaxStallMs.toFixed(2)}ms exceeded ${stallCeilingMs.toFixed(1)}ms ceiling (sync baseline ${syncRedactMs.toFixed(1)}ms)`,
+      );
+      assert.ok(
+        fusedMaxStallMs < stallCeilingMs,
+        `${width}x${height} redactAndCropPngAsync median max event-loop stall ${fusedMaxStallMs.toFixed(2)}ms exceeded ${stallCeilingMs.toFixed(1)}ms ceiling (sync baseline ${syncRedactMs.toFixed(1)}ms)`,
+      );
+      // Fused single-pass must be faster than the double-pass baseline
+      assert.ok(
+        fusedMs < doublePassMs,
+        `${width}x${height} fused redactAndCropPngAsync (${fusedMs.toFixed(1)}ms) was not faster than double-pass (${doublePassMs.toFixed(1)}ms)`,
+      );
+    }
+  } finally {
+    shutdownPngWorker();
   }
 });

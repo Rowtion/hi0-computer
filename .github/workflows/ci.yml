@@ -60,17 +60,9 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
       - name: Run unit tests
-        if: runner.os != 'Linux'
-        run: pnpm test
-
-      - name: Run unit tests (Linux headless Chrome concurrency-capped)
-        if: runner.os == 'Linux'
-        run: |
-          pnpm --filter @hi0/protocol build
-          pnpm --filter @hi0/managed-agent build
-          pnpm --filter @hi0/wland-hub build
-          pnpm -r --filter '!@hi0/wland-hub' test
-          pnpm --filter @hi0/wland-hub exec node --import tsx --test --test-concurrency=2 tests/*.test.ts
+        env:
+          HI0_WLAND_TEST_CONCURRENCY: ${{ runner.os == 'Linux' && '2' || '' }}
+        run: pnpm -r test
 
       - name: Verify design system tokens
         run: pnpm design:check

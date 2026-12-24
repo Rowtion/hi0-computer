@@ -91,6 +91,7 @@ import {
   type HostMcpClientId,
 } from './host-mcp.js';
 import { shutdownJpegWorker } from './image-codec.js';
+import { shutdownPngWorker } from './redaction.js';
 import { createMcpActionRunner } from './mcp-action-runner.js';
 import {
   buildMcpAppResourceDescriptors,
@@ -4685,6 +4686,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       await devPortProxy.close();
       shadow?.disconnect();
       shutdownJpegWorker();
+      shutdownPngWorker();
       displayMux.close();
       for (const client of controlClients) client.close();
       for (const client of activityClients) client.close();

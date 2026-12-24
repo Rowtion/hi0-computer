@@ -18,6 +18,7 @@ import {
   executeUninstall,
   getWorkspaceProtectionReason,
   inspectUninstallPlan,
+  makeDefaultExecFn,
   removeAppDataTree,
   resolveRemovableMacAppBundle,
   type UninstallExecResult,
@@ -517,6 +518,156 @@ test('Windows clean uninstall preserves live WebView2 profile and skips locked E
     });
     assert.equal(existsSync(unlockedLogFile), false);
     assert.equal(existsSync(lockedLogFile), true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('Windows externalUninstall mode includes and deletes webview2 and removes %LOCALAPPDATA%\\Hi0 completely', async () => {
+  const home = makeTempDir();
+  try {
+    const baseDataDir = join(home, 'AppData', 'Local', 'Hi0');
+    const crashpadFile = join(baseDataDir, 'webview2', 'EBWebView', 'CrashpadMetrics-active.pma');
+    const configFile = join(baseDataDir, 'space.json');
+    mkdirSync(join(baseDataDir, 'webview2', 'EBWebView'), { recursive: true });
+    writeFileSync(crashpadFile, 'active-crashpad-pma', 'utf8');
+    writeFileSync(configFile, '{"initialized":true}\n', 'utf8');
+
+    const defaultPlan = await inspectUninstallPlan({
+      platform: 'win32',
+      homeDir: home,
+      env: {},
+      baseDataDir,
+      execFn: async () => ({ ok: true, stdout: '', stderr: '' }),
+    });
+    assert.equal(defaultPlan.estimatedAppDataBytes, Buffer.byteLength('{"initialized":true}\n'));
+
+    const externalPlan = await inspectUninstallPlan(
+      {
+        platform: 'win32',
+        homeDir: home,
+        env: {},
+        baseDataDir,
+        execFn: async () => ({ ok: true, stdout: '', stderr: '' }),
+      },
+      { externalUninstall: true },
+    );
+    assert.equal(externalPlan.appDataPaths[0]?.exists, true);
+    assert.equal(
+      externalPlan.estimatedAppDataBytes,
+      Buffer.byteLength('active-crashpad-pma') + Buffer.byteLength('{"initialized":true}\n'),
+    );
+
+    const res = await executeUninstall(
+      {
+        removeRuntime: false,
+        removeMcpAndSkills: false,
+        removeAppData: true,
+        removeWorkspace: false,
+        removeAppBundle: false,
+        externalUninstall: true,
+      },
+      {
+        platform: 'win32',
+        homeDir: home,
+        env: {},
+        baseDataDir,
+        execFn: async () => ({ ok: true, stdout: '', stderr: '' }),
+      },
+    );
+
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.errors, []);
+    assert.equal(existsSync(crashpadFile), false);
+    assert.equal(existsSync(join(baseDataDir, 'webview2')), false);
+    assert.equal(existsSync(baseDataDir), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('executeUninstall deletes both hi0-apply-* and hi0-win-update-stage-* staging directories in tmpdir', async () => {
+  const home = makeTempDir();
+  const applyDir = makeTempDir('hi0-apply-');
+  const winStageDir = makeTempDir('hi0-win-update-stage-');
+  try {
+    const baseDataDir = join(home, 'AppData', 'Local', 'Hi0');
+    mkdirSync(baseDataDir, { recursive: true });
+    writeFileSync(join(applyDir, 'payload.txt'), 'apply', 'utf8');
+    writeFileSync(join(winStageDir, 'Hi0-0.4.0-setup.exe'), 'setup', 'utf8');
+
+    const dryRes = await executeUninstall(
+      {
+        removeRuntime: false,
+        removeMcpAndSkills: false,
+        removeAppData: true,
+        dryRun: true,
+      },
+      {
+        platform: 'win32',
+        homeDir: home,
+        env: {},
+        baseDataDir,
+        execFn: async () => ({ ok: true, stdout: '', stderr: '' }),
+      },
+    );
+    assert.equal(dryRes.ok, true);
+    assert.equal(existsSync(applyDir), true);
+    assert.equal(existsSync(winStageDir), true);
+
+    const res = await executeUninstall(
+      {
+        removeRuntime: false,
+        removeMcpAndSkills: false,
+        removeAppData: true,
+        externalUninstall: true,
+      },
+      {
+        platform: 'win32',
+        homeDir: home,
+        env: {},
+        baseDataDir,
+        execFn: async () => ({ ok: true, stdout: '', stderr: '' }),
+      },
+    );
+    assert.equal(res.ok, true);
+    assert.equal(existsSync(applyDir), false);
+    assert.equal(existsSync(winStageDir), false);
+  } finally {
+    rmSync(applyDir, { recursive: true, force: true });
+    rmSync(winStageDir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('inspectUninstallPlan matches Hi0Computer from raw UTF-16LE BOM buffers emitted by wsl.exe', async () => {
+  const home = makeTempDir();
+  try {
+    let seenEncoding: unknown;
+    const utf16BomOutput = Buffer.concat([
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from('Hi0Computer\r\nUbuntu\r\n', 'utf16le'),
+    ]);
+    const fakeExecFile = (async (
+      _file: string,
+      _args: readonly string[],
+      options?: { encoding?: unknown },
+    ) => {
+      seenEncoding = options?.encoding;
+      return { stdout: utf16BomOutput, stderr: Buffer.alloc(0) };
+    }) as unknown as Parameters<typeof makeDefaultExecFn>[2];
+
+    const execFn = makeDefaultExecFn('win32', {}, fakeExecFile);
+    const plan = await inspectUninstallPlan({
+      platform: 'win32',
+      homeDir: home,
+      env: {},
+      baseDataDir: join(home, 'AppData', 'Local', 'Hi0'),
+      execFn,
+    });
+
+    assert.equal(seenEncoding, 'buffer');
+    assert.deepEqual(plan.containers, ['Hi0Computer']);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

@@ -366,6 +366,49 @@ test('hi0 uninstall previews without --yes and executes cleanup when --yes is pa
   }
 });
 
+test('hi0 uninstall --external-uninstall removes webview2 and %LOCALAPPDATA%\\Hi0 on Windows while default preserves webview2', async () => {
+  const home = makeTempHome();
+  try {
+    const parsedExternal = parseCliArgs(['uninstall', '--yes', '--external-uninstall']);
+    assert.equal(parsedExternal.command, 'uninstall');
+    assert.equal(parsedExternal.yes, true);
+    assert.equal(parsedExternal.externalUninstall, true);
+
+    const parsedDefault = parseCliArgs(['uninstall', '--yes']);
+    assert.equal(parsedDefault.externalUninstall, false);
+
+    const baseDataDir = join(home, 'AppData', 'Local', 'Hi0');
+    const webviewDir = join(baseDataDir, 'webview2', 'EBWebView');
+    mkdirSync(webviewDir, { recursive: true });
+
+    const mockExec = async (): Promise<ExecResult> => ({ ok: true, stdout: '', stderr: '' });
+
+    const defaultRes = await runCli(['uninstall', '--yes', '--json'], {
+      platform: 'win32',
+      homeDir: home,
+      env: {},
+      baseDataDir,
+      execFn: mockExec,
+    });
+    assert.equal(defaultRes.exitCode, 0);
+    assert.equal(existsSync(webviewDir), true);
+    assert.equal(existsSync(baseDataDir), true);
+
+    const externalRes = await runCli(['uninstall', '--yes', '--external-uninstall', '--json'], {
+      platform: 'win32',
+      homeDir: home,
+      env: {},
+      baseDataDir,
+      execFn: mockExec,
+    });
+    assert.equal(externalRes.exitCode, 0);
+    assert.equal(existsSync(webviewDir), false);
+    assert.equal(existsSync(baseDataDir), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('Hub 1-click MCP install registers OsUser + installs skill, and GET /api/mcp/clients syncs CLI-configured clients', async () => {
   const home = makeTempHome();
   const baseDataDir = join(home, 'data');

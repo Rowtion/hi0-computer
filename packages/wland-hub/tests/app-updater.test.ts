@@ -6,11 +6,12 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   buildMacAtomicSwapScript,
-  buildWindowsApplyUpdateScript,
   HI0_GITHUB_RELEASES_URL,
   isAllowedUpdateDownloadUrl,
   isValidSelfUpdateTargetApp,
   MacAppUpdater,
+  moveFileSyncWithCrossDeviceFallback,
+  type WindowsUpdateHandoffManifest,
 } from '../src/app-updater.js';
 import { createHubServer } from '../src/server.js';
 import { checkForHi0Update, clearUpdateCheckCache } from '../src/update-checker.js';
@@ -495,7 +496,7 @@ test('buildMacAtomicSwapScript rejects invalid expectedTeamId and expectedBundle
   );
 });
 
-test('Windows self-update uses Inno Setup flags, reports canSelfUpdate=false when unsigned, enforces Authenticode, and writes win-shell handoff file', async () => {
+test('Windows self-update stages in cacheDir/updates with EXDEV fallback, enforces Authenticode, and writes JSON handoff manifest without fallback timer', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hi0-win-p09-'));
   const installDir = join(root, 'Program Files', 'Hi0');
   mkdirSync(join(installDir, 'runtime'), { recursive: true });
@@ -505,20 +506,21 @@ test('Windows self-update uses Inno Setup flags, reports canSelfUpdate=false whe
   const installerSha = sha256Hex(installerBytes);
 
   try {
-    // 1. Inno Setup silent arguments keep C:\Program Files\Hi0 intact and pass /VERYSILENT ... /RELAUNCH
-    const psScript = buildWindowsApplyUpdateScript({
-      stagedExePath: 'C:\\Temp\\Hi0-0.3.0-setup.exe',
-      targetInstallDir: 'C:\\Program Files\\Hi0\\',
-      stagingRootDir: 'C:\\Temp\\stage',
-      shellPid: 7777,
+    // 1. Cross-device EXDEV fallback copies and unlinks source file cleanly
+    const exdevSrc = join(root, 'exdev-src.exe');
+    const exdevDest = join(root, 'exdev-dest.exe');
+    writeFileSync(exdevSrc, installerBytes);
+    moveFileSyncWithCrossDeviceFallback(exdevSrc, exdevDest, {
+      rename: () => {
+        const err = Object.assign(new Error('EXDEV: cross-device link not permitted'), {
+          code: 'EXDEV',
+        });
+        throw err;
+      },
     });
-    assert.ok(psScript.includes("$cleanTargetDir = $targetDir.TrimEnd('\\', '/')"));
-    assert.ok(psScript.includes("'/VERYSILENT'"));
-    assert.ok(psScript.includes("'/SUPPRESSMSGBOXES'"));
-    assert.ok(psScript.includes("'/NORESTART'"));
-    assert.ok(psScript.includes("'/SP-'"));
-    assert.ok(psScript.includes("'/DIR=\"' + $cleanTargetDir + '\"'"));
-    assert.ok(psScript.includes("'/RELAUNCH'"));
+    assert.equal(existsSync(exdevSrc), false);
+    assert.equal(existsSync(exdevDest), true);
+    assert.deepEqual(readFileSync(exdevDest), installerBytes);
 
     // 2. Unsigned Windows build (no signer subject/thumbprint) fails fast with canSelfUpdate()=false without downloading
     let unsignedDownloadAttempted = false;
@@ -568,21 +570,23 @@ test('Windows self-update uses Inno Setup flags, reports canSelfUpdate=false whe
     assert.match(unsignedSnap.error ?? '', /NotSigned/i);
     assert.ok((unsignedSnap.error ?? '').includes(HI0_GITHUB_RELEASES_URL));
 
-    // 3. Configured signer enables canSelfUpdate()=true, stages PE installer, and writes win-shell handoff file
+    // 3. Configured signer stages PE installer inside cacheDir/updates and writes JSON handoff manifest
+    const cacheSignedDir = join(root, 'cache-signed');
+    const expectedUpdatesDir = join(cacheSignedDir, 'updates');
     const handoffFile = join(root, 'handoff', 'pending-update.json');
     const spawnedDirect: string[] = [];
     const signedUpdater = new MacAppUpdater({
-      cacheDir: join(root, 'cache-signed'),
+      cacheDir: cacheSignedDir,
       targetAppPath: installDir,
       shellPid: 7777,
       platform: 'win32',
       expectedWindowsSignerSubject: 'CN=Hi0 Computer',
       windowsUpdateHandoffFile: handoffFile,
-      windowsUpdateHandoffFallbackMs: 60,
+      windowsUpdateHandoffFallbackMs: 30,
       fetchFn: async () => makeByteResponse(installerBytes),
       execFileFn: async () => ({ stdout: 'VALID:CN=Hi0 Computer\r\n', stderr: '' }),
-      spawnDetachedFn: (scriptPath) => {
-        spawnedDirect.push(scriptPath);
+      spawnDetachedFn: (manifestPath) => {
+        spawnedDirect.push(manifestPath);
       },
     });
     assert.equal(signedUpdater.canSelfUpdate(), true);
@@ -593,31 +597,34 @@ test('Windows self-update uses Inno Setup flags, reports canSelfUpdate=false whe
       sizeBytes: installerBytes.byteLength,
     });
     assert.equal(signedSnap.phase, 'ready_to_restart');
+    assert.ok(signedSnap.stagedAppPath);
+    assert.ok(
+      signedSnap.stagedAppPath!.startsWith(expectedUpdatesDir),
+      `staged installer should live under ${expectedUpdatesDir}, got ${signedSnap.stagedAppPath}`,
+    );
 
     const applySnap = signedUpdater.applyUpdateAndRestart();
     assert.equal(applySnap.phase, 'applying');
     assert.equal(spawnedDirect.length, 0, 'should defer spawn to win-shell handoff');
     assert.equal(existsSync(handoffFile), true);
-    const handoff = JSON.parse(readFileSync(handoffFile, 'utf8')) as {
-      scriptPath: string;
-      shellPid: number;
-      stagedExePath: string;
-      targetInstallDir: string;
-      createdAt: number;
+    const handoff = JSON.parse(
+      readFileSync(handoffFile, 'utf8'),
+    ) as WindowsUpdateHandoffManifest & {
+      scriptPath?: unknown;
     };
+    assert.equal(handoff.scriptPath, undefined, 'must not emit PowerShell scriptPath');
     assert.equal(handoff.shellPid, 7777);
     assert.equal(handoff.targetInstallDir, installDir);
-    assert.ok(existsSync(handoff.scriptPath));
+    assert.equal(handoff.stagedExePath, signedSnap.stagedAppPath);
+    assert.ok(handoff.stagingRootDir.startsWith(expectedUpdatesDir));
+    assert.equal(typeof handoff.createdAt, 'number');
+    assert.ok(existsSync(handoff.stagedExePath));
 
-    // Simulate win-shell consuming handoff file on QuitForUpdate -> fallback must NOT double-spawn
-    rmSync(handoffFile, { force: true });
-    await new Promise((r) => setTimeout(r, 110));
+    // Even if win-shell takes longer than the legacy fallback delay to shut down Hub,
+    // Hub MUST NOT delete pending-update.json or spawn a duplicate fallback updater.
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(existsSync(handoffFile), true);
     assert.equal(spawnedDirect.length, 0);
-
-    rmSync(join(handoff.scriptPath, '..'), { recursive: true, force: true });
-    if (signedSnap.stagedAppPath) {
-      rmSync(join(signedSnap.stagedAppPath, '..'), { recursive: true, force: true });
-    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

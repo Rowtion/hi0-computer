@@ -6,10 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
-  buildWindowsApplyUpdateScript,
   isValidSelfUpdateTargetApp,
   MacAppUpdater,
   verifyWindowsInstallerPe,
+  type WindowsUpdateHandoffManifest,
 } from '../src/app-updater.js';
 import { DockerVmDriver } from '../src/docker-vm-driver.js';
 import { findWinStorePackageFamilyName, HostMcpRegistry } from '../src/host-mcp.js';
@@ -40,6 +40,7 @@ import { createHubServer } from '../src/server.js';
 import { WslRuntimeInstaller } from '../src/wsl-runtime-installer.js';
 import {
   buildWslInstallPowerShellScript,
+  evaluateWslInstallOutcome,
   parseWslInstallScriptResult,
   toWslDistroName,
   WSL2_KERNEL_UPDATE_MSI_URL,
@@ -620,7 +621,142 @@ test('buildWslInstallPowerShellScript builds offline DISM + official WSL 2 MSI C
   }
 });
 
-test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verification, unsigned gating, and Inno Setup apply script', async () => {
+test('buildWslInstallPowerShellScript quotes spaced/apostrophe MSI paths, allows modern MSI fallback, and gates legacy kernel on OS build < 22000', () => {
+  const spacedPath =
+    "C:\\Users\\O'Brien Jane\\AppData\\Local\\Hi0\\downloads\\wsl-2.7.14.0-x64.msi";
+  const script = buildWslInstallPowerShellScript({
+    resultPath: "C:\\Users\\O'Brien Jane\\AppData\\Local\\Temp\\hi0-wsl-result.json",
+    msiTempPath: 'C:\\Windows\\Temp\\hi0-wsl-update.msi',
+    needsKernelUpdate: false,
+    preDownloadedMsiPath: spacedPath,
+  });
+
+  // Single-quote PowerShell escaping preserved for paths with both spaces and apostrophes
+  assert.ok(
+    script.includes(
+      "$preDownloadedMsi = 'C:\\Users\\O''Brien Jane\\AppData\\Local\\Hi0\\downloads\\wsl-2.7.14.0-x64.msi'",
+    ),
+  );
+
+  // Pre-downloaded MSI is staged into $msiPath under SystemRoot\Temp before hashing/installing
+  assert.ok(
+    script.includes(
+      'Copy-Item -LiteralPath $preDownloadedMsi -Destination $msiPath -Force -ErrorAction Stop',
+    ),
+  );
+
+  // All three msiexec invocations use absolute $msiExecBin with a single double-quoted $msiPath argument string
+  assert.doesNotMatch(script, /-ArgumentList\s+@\(\s*"\/i"/);
+  assert.doesNotMatch(script, /-FilePath\s+"msiexec\.exe"/);
+  const quotedMsiExecCalls = script.match(
+    /Start-Process -FilePath \$msiExecBin -ArgumentList \('\/i "' \+ \$msiPath \+ '" \/qn \/norestart'\) -Wait -PassThru -WindowStyle Hidden/g,
+  );
+  assert.equal(quotedMsiExecCalls?.length, 3);
+
+  // No premature $preMsiHandled gate blocking fallback to modern MSI download on pre-downloaded MSI failure
+  assert.ok(!script.includes('$preMsiHandled'));
+  assert.match(script, /if \(-not \$kernelOk\) \{\r?\n\s+foreach \(\$url in \$modernMsiUrls\)/);
+
+  // Legacy Windows 10 kernel fallback is gated on OS build < 22000
+  assert.ok(script.includes('[int][System.Environment]::OSVersion.Version.Build'));
+  assert.match(script, /if \(-not \$kernelOk -and \$osBuild -gt 0 -and \$osBuild -lt 22000\)/);
+});
+
+test('evaluateWslInstallOutcome separates ready, reboot, BIOS virtualization error, and unavailable runtime outcomes', () => {
+  // 1. Ready: postDiag.available === true
+  const ready = evaluateWslInstallOutcome(
+    { ok: true, needsReboot: false, method: 'pre-downloaded-wsl-msi', exitCode: 0 },
+    { available: true },
+  );
+  assert.deepEqual(ready, {
+    ok: true,
+    needsReboot: false,
+    output: 'Windows 隔离沙盒已就绪。',
+  });
+
+  // 2. Reboot required via report.needsReboot (e.g. DISM or msiexec exit code 3010)
+  const reportReboot = evaluateWslInstallOutcome(
+    {
+      ok: true,
+      needsReboot: true,
+      method: 'pre-downloaded-wsl-msi',
+      exitCode: 0,
+      output: 'pre-downloaded WSL msiexec exit code: 3010',
+    },
+    { available: false, message: '未检测到 WSL2 运行组件' },
+  );
+  assert.equal(reportReboot.ok, true);
+  assert.equal(reportReboot.needsReboot, true);
+  assert.match(reportReboot.output, /重启/);
+
+  // 3. Reboot required via postDiag.needsReboot
+  const diagReboot = evaluateWslInstallOutcome(
+    { ok: false, needsReboot: false, exitCode: 1 },
+    {
+      available: false,
+      needsReboot: true,
+      message: 'WSL2 已安装，请重启 Windows 后重新打开 Hi0。',
+    },
+  );
+  assert.equal(diagReboot.ok, true);
+  assert.equal(diagReboot.needsReboot, true);
+
+  // 4. Reboot required via 3010 / reboot text in output
+  const textReboot = evaluateWslInstallOutcome(
+    { ok: false, needsReboot: false, exitCode: 3010, output: 'DISM returned 3010' },
+    { available: false },
+  );
+  assert.equal(textReboot.ok, true);
+  assert.equal(textReboot.needsReboot, true);
+
+  // 5. BIOS virtualization error (0x80370102) takes precedence over reboot text in postDiag.message
+  const bios0x8037 = evaluateWslInstallOutcome(
+    { ok: true, needsReboot: false, method: 'microsoft-modern-wsl-msi', exitCode: 0 },
+    {
+      available: false,
+      needsReboot: true,
+      message:
+        'WSL2 虚拟化未启用（0x80370102）：请在 BIOS/UEFI 中开启虚拟化（Intel VT-x / AMD-V），并在 Windows 功能中启用“虚拟机平台”后重启电脑。',
+    },
+  );
+  assert.equal(bios0x8037.ok, false);
+  assert.equal(bios0x8037.needsReboot, false);
+  assert.match(bios0x8037.output, /BIOS/);
+
+  // 6. BIOS virtualization error (HCS_E_HYPERV_NOT_INSTALLED) in report.output
+  const biosHcs = evaluateWslInstallOutcome(
+    { ok: false, needsReboot: false, output: 'Error: HCS_E_HYPERV_NOT_INSTALLED' },
+    { available: false },
+  );
+  assert.equal(biosHcs.ok, false);
+  assert.equal(biosHcs.needsReboot, false);
+  assert.match(biosHcs.output, /BIOS/);
+
+  // 7. Unavailable runtime when report.ok is true and no reboot is needed -> ok: false with diagnostic message
+  const unavailable = evaluateWslInstallOutcome(
+    { ok: true, needsReboot: false, method: 'microsoft-cdn-msi', exitCode: 0, output: 'done' },
+    {
+      available: false,
+      message: '未检测到 WSL2 运行组件，点击“一键启用 WSL2”将在后台静默安装，无需手动操作黑框。',
+    },
+  );
+  assert.deepEqual(unavailable, {
+    ok: false,
+    needsReboot: false,
+    output: '未检测到 WSL2 运行组件，点击“一键启用 WSL2”将在后台静默安装，无需手动操作黑框。',
+  });
+
+  // 8. Generic failure without diagnostic message or reboot signal
+  const genericFail = evaluateWslInstallOutcome(
+    { ok: false, needsReboot: false, exitCode: 1, output: 'msiexec failed with /norestart' },
+    { available: false },
+  );
+  assert.equal(genericFail.ok, false);
+  assert.equal(genericFail.needsReboot, false);
+  assert.match(genericFail.output, /自动配置未完成/);
+});
+
+test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verification, unsigned gating, and JSON handoff manifest', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-win-updater-'));
   const installDir = join(dir, 'Hi0');
   const cacheDir = join(dir, 'cache');
@@ -647,7 +783,7 @@ test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verific
     const peBytes = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(1024, 0x90)]);
     const sha256 = createHash('sha256').update(peBytes).digest('hex');
 
-    let spawnedScriptPath: string | null = null;
+    let spawnedManifestPath: string | null = null;
     const updater = new MacAppUpdater({
       cacheDir,
       targetAppPath: installDir,
@@ -659,8 +795,8 @@ test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verific
           status: 200,
           headers: { 'content-length': String(peBytes.length) },
         }),
-      spawnDetachedFn: (scriptPath) => {
-        spawnedScriptPath = scriptPath;
+      spawnDetachedFn: (manifestPath) => {
+        spawnedManifestPath = manifestPath;
       },
     });
 
@@ -675,7 +811,7 @@ test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verific
     assert.equal(missingShaSnap.phase, 'error');
     assert.match(missingShaSnap.error ?? '', /SHA-256/i);
 
-    // Valid Cloudflare R2 download + SHA-256 + PE MZ verification succeeds
+    // Valid Cloudflare R2 download + SHA-256 + PE MZ verification succeeds and stages in cacheDir/updates
     const readySnap = await updater.downloadAndStage({
       version: '0.1.8',
       url: 'https://dl.hi0.app/releases/v0.1.8/Hi0-0.1.8-win-x64-setup.exe',
@@ -684,46 +820,22 @@ test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verific
     });
     assert.equal(readySnap.phase, 'ready_to_restart');
     assert.ok(readySnap.stagedAppPath);
+    assert.ok(readySnap.stagedAppPath!.startsWith(join(cacheDir, 'updates')));
     verifyWindowsInstallerPe(readySnap.stagedAppPath!);
 
-    // Apply emits UTF-8 PowerShell script invoking Inno Setup silent args
+    // Apply emits JSON handoff manifest (no PowerShell script)
     const applyingSnap = updater.applyUpdateAndRestart();
     assert.equal(applyingSnap.phase, 'applying');
-    assert.ok(spawnedScriptPath);
-    const psBody = readFileSync(spawnedScriptPath!, 'utf8');
-    assert.match(psBody, /\/VERYSILENT/);
-    assert.match(psBody, /\/SUPPRESSMSGBOXES/);
-    assert.match(psBody, /\/NORESTART/);
-    assert.match(psBody, /\/SP-/);
-    assert.ok(psBody.includes("'/DIR=\"' + $cleanTargetDir + '\"'"));
-    assert.match(psBody, /\/RELAUNCH/);
-    assert.match(psBody, /-Verb RunAs -Wait/);
-
-    const customPs = buildWindowsApplyUpdateScript({
-      stagedExePath: "C:\\Temp\\O'Brien\\setup.exe",
-      targetInstallDir: 'C:\\Program Files\\Hi0',
-      stagingRootDir: 'C:\\Temp\\stage',
-      shellPid: 9999,
-    });
-    assert.ok(customPs.includes("O''Brien"));
-
-    if (process.platform === 'win32') {
-      const checkOut = execFileSync(
-        'powershell.exe',
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          `$t = $null; $e = $null; [System.Management.Automation.Language.Parser]::ParseFile('${spawnedScriptPath!.replace(/'/g, "''")}', [ref]$t, [ref]$e) | Out-Null; if ($e.Count -gt 0) { $e | ForEach-Object { $_.Message }; exit 1 }`,
-        ],
-        { encoding: 'utf8' },
-      );
-      assert.equal(checkOut.trim(), '');
-    }
-    rmSync(join(spawnedScriptPath!, '..'), { recursive: true, force: true });
-    if (readySnap.stagedAppPath) {
-      rmSync(join(readySnap.stagedAppPath, '..'), { recursive: true, force: true });
-    }
+    assert.ok(spawnedManifestPath);
+    assert.ok(spawnedManifestPath!.endsWith('update-handoff.json'));
+    const manifest = JSON.parse(
+      readFileSync(spawnedManifestPath!, 'utf8'),
+    ) as WindowsUpdateHandoffManifest;
+    assert.equal(manifest.stagedExePath, readySnap.stagedAppPath);
+    assert.ok(manifest.stagingRootDir.startsWith(join(cacheDir, 'updates')));
+    assert.equal(manifest.targetInstallDir, installDir);
+    assert.equal(manifest.shellPid, 4321);
+    assert.equal(typeof manifest.createdAt, 'number');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1080,6 +1192,61 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Windows Inno Setup script coordinates Restart Manager shutdown, scoped runtime node teardown, and runtime upgrade cleanup', () => {
+  const repoRoot = join(import.meta.dirname, '..', '..', '..');
+  const iss = readFileSync(join(repoRoot, 'apps', 'win-installer', 'hi0-setup.iss'), 'utf8');
+  const readme = readFileSync(join(repoRoot, 'apps', 'win-installer', 'README.md'), 'utf8');
+
+  // Startup AppMutex dead-end must be removed so CloseApplications / Restart Manager can run interactively
+  assert.doesNotMatch(iss, /^\s*AppMutex\s*=/m);
+  assert.match(iss, /^\s*CloseApplications=yes\s*$/m);
+  assert.match(iss, /^\s*CloseApplicationsFilter=\*\.exe,\*\.dll,\*\.node\s*$/m);
+
+  // [InstallDelete] must clear {app}\runtime on in-place upgrades
+  const installDeleteMatch = iss.match(/\[InstallDelete\]([\s\S]*?)\n\[/);
+  assert.ok(installDeleteMatch, 'expected [InstallDelete] section');
+  assert.match(installDeleteMatch[1], /Type:\s*filesandordirs;\s*Name:\s*"\{app\}\\runtime"/);
+
+  // [UninstallRun] is replaced by RunUnifiedUninstallCleanup delegating hi0-cli.js uninstall --yes --external-uninstall
+  assert.doesNotMatch(iss, /^\[UninstallRun\]/m);
+  assert.match(
+    iss,
+    /procedure\s+RunUnifiedUninstallCleanup[\s\S]*hi0-cli\.js[\s\S]*uninstall\s+--yes\s+--external-uninstall/,
+  );
+
+  // Bilingual wizard messages and silent /RELAUNCH de-elevated launch remain intact
+  assert.match(iss, /english\.LaunchHi0=/);
+  assert.match(iss, /chinesesimplified\.LaunchHi0=/);
+  assert.match(
+    iss,
+    /Flags:\s*nowait\s+runasoriginaluser\s+skipifnotsilent;\s*Check:\s*ShouldRelaunchAfterSilentInstall/,
+  );
+  assert.match(iss, /\/RELAUNCH/);
+
+  // Silent teardown + mutex release wait + scoped {app}\runtime node.exe teardown in both setup & uninstall
+  assert.match(iss, /Hi0SingleInstanceMutex\s*=\s*'Local\\Hi0ComputerSingleInstanceMutex'/);
+  assert.match(iss, /CheckForMutexes\(Hi0SingleInstanceMutex\)/);
+  assert.match(iss, /procedure\s+StopBundledRuntimeNodeProcesses/);
+  assert.match(iss, /ExpandConstant\('\{app\}\\runtime'\)/);
+  assert.match(iss, /StartsWith\(\$prefix,\s*\[System\.StringComparison\]::OrdinalIgnoreCase\)/);
+  assert.match(iss, /if\s+WizardSilent\s+then[\s\S]*StopRunningHi0Processes/);
+  assert.match(iss, /if\s+UninstallSilent\s+then[\s\S]*StopRunningHi0Processes/);
+  assert.match(
+    iss,
+    /procedure\s+CurStepChanged\(CurStep:\s*TSetupStep\)[\s\S]*WaitForHi0MutexRelease[\s\S]*StopBundledRuntimeNodeProcesses/,
+  );
+  assert.match(
+    iss,
+    /procedure\s+CurUninstallStepChanged\(CurUninstallStep:\s*TUninstallStep\)[\s\S]*WaitForHi0MutexRelease[\s\S]*StopBundledRuntimeNodeProcesses[\s\S]*RunUnifiedUninstallCleanup/,
+  );
+
+  // README documents Restart Manager shutdown, scoped runtime\node.exe teardown, and {app}\runtime cleanup
+  assert.match(readme, /Restart Manager/i);
+  assert.match(readme, /WM_QUERYENDSESSION/);
+  assert.match(readme, /WM_ENDSESSION/);
+  assert.match(readme, /\{app\}\\runtime/);
 });
 
 function dirOr(p: string): string {
