@@ -32,6 +32,10 @@ import {
   GoogleToolImageRegistry,
   resolveLibfxGoogleModelId,
 } from './google-interactions-fetch.js';
+import {
+  ensureResilientFetch,
+  type ResilientFetchOptions,
+} from './resilient-fetch.js';
 import { composeManagedAgentInstructions } from './prompts.js';
 import {
   buildCustomProviderModelsMap,
@@ -198,8 +202,10 @@ export interface ManagedFxDriverOptions {
         providerId: ManagedProviderId;
         model: string;
       }) => string | Promise<string>);
-  /** Optional custom `fetch` (for tests or proxies); wrapped automatically with `createAnthropicMessagesFetch` for Anthropic. */
+  /** Optional custom `fetch` (for tests or proxies); wrapped automatically with resilient timeouts/retries and `createAnthropicMessagesFetch` for Anthropic. */
   fetchImpl?: typeof fetch | FxFetch;
+  /** Optional resilient fetch overrides (timeouts, retry limits, deterministic clock/sleep, diagnostics). */
+  resilientFetch?: ResilientFetchOptions;
   /** Optional shared `AdaptiveEffortPolicy` instance. */
   effortPolicy?: AdaptiveEffortPolicy;
   /** Optional shared `GeminiDecisionRouter` instance for Official Google auto-routing. */
@@ -781,9 +787,10 @@ export class ManagedFxDriver {
     const preset = getManagedProviderPreset(config.providerId);
     const model = config.model.trim() || preset.defaultModel;
     const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
-    const upstreamFetch: FxFetch = this.options.fetchImpl
-      ? (input, init) => (this.options.fetchImpl as FxFetch)(input, init)
-      : (input, init) => globalThis.fetch(input, init);
+    const upstreamFetch: FxFetch = ensureResilientFetch(
+      this.options.fetchImpl,
+      this.options.resilientFetch,
+    );
 
     const toolKey = tools.map((t) => `${t.name}:${t.idempotent ? '1' : '0'}`).join(',');
 
