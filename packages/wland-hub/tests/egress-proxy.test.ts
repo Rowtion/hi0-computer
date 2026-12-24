@@ -2,8 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { connect as netConnect } from 'node:net';
-import { performance } from 'node:perf_hooks';
-import { tmpdir, type NetworkInterfaceInfo } from 'node:os';
+import { networkInterfaces, tmpdir, type NetworkInterfaceInfo } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
@@ -727,43 +726,53 @@ test('compileAllowedDomains and HostEgressProxy cached allowlist preserve wildca
   assert.equal(allowedHousekeeping.ok, true);
 });
 
-test('HostEgressProxy.evaluateDestination 1000-call benchmark with 64 allowlist domains stays well below 178.79 ms baseline', async () => {
+test('HostEgressProxy.evaluateDestination 1000-call burst with 64 allowlist domains reuses cached snapshot and compiled allowlist', async () => {
   const domains = Array.from({ length: 63 }, (_, i) => `*.domain${i}.example.com`).concat([
     'api.target.example.com',
   ]);
-  const proxy = new HostEgressProxy({
-    getPolicy: () => ({ mode: 'allowlist', allowedDomains: domains }),
-    lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+  let ifacesCallCount = 0;
+  resetNetworkInterfaceSnapshotCacheForTest({
+    networkInterfacesImpl: () => {
+      ifacesCallCount += 1;
+      return networkInterfaces();
+    },
+    nowImpl: () => 1_000,
   });
-  const evaluateDestination = (
-    proxy as unknown as {
+
+  try {
+    const proxy = new HostEgressProxy({
+      getPolicy: () => ({ mode: 'allowlist', allowedDomains: domains }),
+      lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+    });
+    const proxyInternals = proxy as unknown as {
       evaluateDestination: (
         method: 'CONNECT' | 'HTTP',
         rawHost: string,
         port: number,
         source?: 'container' | 'browser',
       ) => Promise<{ ok: boolean }>;
+      cachedCompiledAllowlist: unknown;
+    };
+    const evaluateDestination = proxyInternals.evaluateDestination.bind(proxy);
+
+    // Warmup populates the interface snapshot and compiled allowlist caches
+    const warmupRes = await evaluateDestination('CONNECT', 'api.target.example.com', 443, 'browser');
+    assert.equal(warmupRes.ok, true);
+    hasActiveFakeIpTunInterface();
+    const compiledAfterWarmup = proxyInternals.cachedCompiledAllowlist;
+    assert.ok(compiledAfterWarmup !== null);
+    assert.equal(ifacesCallCount, 1);
+
+    for (let i = 0; i < 1000; i += 1) {
+      const res = await evaluateDestination('CONNECT', 'api.target.example.com', 443, 'browser');
+      assert.equal(res.ok, true);
+      hasActiveFakeIpTunInterface();
     }
-  ).evaluateDestination.bind(proxy);
 
-  // Warmup
-  for (let i = 0; i < 20; i += 1) {
-    const res = await evaluateDestination('CONNECT', 'api.target.example.com', 443, 'browser');
-    assert.equal(res.ok, true);
-    hasActiveFakeIpTunInterface();
+    // 1000 burst checks must reuse the single cached networkInterfaces() snapshot and compiled allowlist.
+    assert.equal(ifacesCallCount, 1);
+    assert.strictEqual(proxyInternals.cachedCompiledAllowlist, compiledAfterWarmup);
+  } finally {
+    resetNetworkInterfaceSnapshotCacheForTest();
   }
-
-  const start = performance.now();
-  for (let i = 0; i < 1000; i += 1) {
-    const res = await evaluateDestination('CONNECT', 'api.target.example.com', 443, 'browser');
-    assert.equal(res.ok, true);
-    hasActiveFakeIpTunInterface();
-  }
-  const elapsedMs = performance.now() - start;
-
-  // Baseline without caching was 178.79 ms; cached checks should complete well under 100 ms.
-  assert.ok(
-    elapsedMs < 100,
-    `Expected 1000 cached evaluateDestination checks to complete in < 100 ms, got ${elapsedMs.toFixed(2)} ms`,
-  );
 });
