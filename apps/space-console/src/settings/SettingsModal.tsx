@@ -22,6 +22,7 @@ import { Badge, Button, Dialog, DialogContent, SegmentedControl } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { RollingNumber } from '../agent-island';
 import { useActionFeedback } from '../lib/action-feedback';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
 import {
   formatUpdateSpeed,
@@ -307,6 +308,18 @@ export function SettingsModal({
     void handleCheckUpdate(false);
   }, [open, updateInfo, handleCheckUpdate]);
 
+  useEscapeLayer(
+    open && clearBrowserConfirmOpen,
+    ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM,
+    () => setClearBrowserConfirmOpen(false),
+  );
+  useEscapeLayer(
+    open && resetConfirmOpen,
+    ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM,
+    () => setResetConfirmOpen(false),
+  );
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => onOpenChange(false));
+
   useEffect(() => {
     if (!open) {
       setResetConfirmOpen(false);
@@ -389,6 +402,7 @@ export function SettingsModal({
         aria-label={t('settings.dialogAria')}
         overlayClassName="hi0-macset-backdrop"
         className="hi0-macset-shell"
+        onEscapeKeyDown={(ev) => ev.preventDefault()}
       >
         <div className="hi0-macset">
           {ENABLE_LEGACY_GUI_PREFS ? (

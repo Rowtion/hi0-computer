@@ -5,6 +5,7 @@ import { ModalSuspenseFallback } from '../components/ModalSuspenseFallback';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n } from '../i18n';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { detectClientHostOs } from '../lib/host-platform';
 import { lazyWithReload } from '../lib/lazy-with-reload';
 import {
@@ -48,8 +49,6 @@ export interface NativeAppManagerProps {
   activityEntries?: readonly LiveActivityEntry[];
   liveHierarchies?: readonly LiveActivityHierarchy[];
   agentControlActive?: boolean;
-  /** True when Quick Look or Settings modal sits above the panel (prevents Esc stealing). */
-  overlayAboveActive?: boolean;
   onFocus: (id: NativeAppId) => void;
   onMinimize: (id: NativeAppId) => void;
   onClose: (id: NativeAppId) => void;
@@ -69,7 +68,6 @@ export const NativeAppManager = memo(function NativeAppManager({
   recentOutputs,
   activityEntries,
   liveHierarchies,
-  overlayAboveActive = false,
   onClose,
   onOpenQuickLook,
   onOpenHostFileManager,
@@ -123,23 +121,19 @@ export const NativeAppManager = memo(function NativeAppManager({
       ? st.targetPath.slice('managed:'.length)
       : null;
 
+  useEscapeLayer(isOpen, ESCAPE_LAYER_PRIORITY.ACTIVITY, () => onClose('activity'));
+
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (overlayAboveActive) return;
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'f') {
         ev.preventDefault();
         setSearchSignal((s) => s + 1);
-        return;
-      }
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        onClose('activity');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, overlayAboveActive, onClose]);
+  }, [isOpen]);
 
   return (
     <AnimatePresence>

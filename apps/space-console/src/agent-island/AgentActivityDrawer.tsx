@@ -25,6 +25,7 @@ import { OutputFileIcon } from '../components/OutputFileIcon';
 import { t as i18nT, useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { formatActivitySummary } from '../lib/activity-summary';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
 import { formatByteSize } from '../native-apps/activity-helpers';
@@ -546,6 +547,8 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                 ? 'unconnected'
                 : 'ready';
 
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER, () => onOpenChange(false));
+
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (ev: PointerEvent) => {
@@ -553,14 +556,9 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
       if (islandRef.current && target && islandRef.current.contains(target)) return;
       onOpenChange(false);
     };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') onOpenChange(false);
-    };
     window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
     };
   }, [open, onOpenChange]);
 

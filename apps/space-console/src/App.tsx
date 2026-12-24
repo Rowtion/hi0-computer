@@ -54,6 +54,7 @@ import type { QuickLookOriginRect } from './components/quick-look-helpers';
 import type { ViewportObstacleBox } from './components/spatial-browser-canvas';
 import { extOfName, normalizeWorkspaceRel } from './native-apps/activity-helpers';
 import { formatActivitySummary, type LocalizableActivitySummary } from './lib/activity-summary';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from './lib/escape-stack';
 import { isWindowsDesktopShell } from './lib/host-platform';
 import type { SpaceUploadBatchResult } from './lib/space-upload';
 import {
@@ -1596,26 +1597,31 @@ export function App() {
     };
   }, [mcpEmbedMode]);
 
+  const launcherInteractionBlocked =
+    controlState === 'AGENT_CONTROL' ||
+    controlState === 'AWAITING_HUMAN' ||
+    (!embedMode && (onboardingDefaultDir !== null || osOnboardingOpen));
+
+  useEscapeLayer(
+    launcherOpen && !launcherInteractionBlocked,
+    ESCAPE_LAYER_PRIORITY.LAUNCHER,
+    () => setLauncherOpen(false),
+  );
+
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (
-        controlState === 'AGENT_CONTROL' ||
-        controlState === 'AWAITING_HUMAN' ||
-        (!embedMode && (onboardingDefaultDir !== null || osOnboardingOpen))
-      ) {
+      if (launcherInteractionBlocked) {
         return;
       }
       if (embedMode && (ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
         if (settingsOpen) return;
         ev.preventDefault();
         setLauncherOpen((prev) => !prev);
-      } else if (ev.key === 'Escape' && launcherOpen) {
-        setLauncherOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [controlState, embedMode, launcherOpen, settingsOpen, osOnboardingOpen, onboardingDefaultDir]);
+  }, [launcherInteractionBlocked, embedMode, settingsOpen]);
 
   useEffect(() => {
     if (controlState !== 'AGENT_CONTROL') return;
@@ -4165,7 +4171,6 @@ export function App() {
           focusedId={focusedNativeApp}
           recentOutputs={recentOutputs}
           agentControlActive={agentActive}
-          overlayAboveActive={Boolean(quickLookPath) || settingsOpen}
           onFocus={focusNativeApp}
           onMinimize={minimizeNativeApp}
           onClose={closeNativeApp}
