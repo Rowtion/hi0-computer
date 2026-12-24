@@ -13,7 +13,7 @@
 .title { position: relative; display: block; color: var(--hi0-ink-strong, var(--foreground)); font-size: var(--text-control, 13px); font-weight: 600; line-height: 1.4; }
 .line { display: block; }
 .description { position: relative; margin: 3px 0 0; color: var(--hi0-ink-secondary, var(--text-secondary)); font-size: var(--text-xs, 12px); line-height: 1.45; }
-.info .icon { color: var(--hi0-accent, var(--accent)); }
+.info .icon { color: var(--hi0-accent-text, var(--accent)); }
 .success .icon { color: var(--hi0-success, var(--success)); }
 .warning .icon { color: var(--hi0-warning, var(--warning)); }
 .danger .icon { color: var(--hi0-danger, var(--danger)); }

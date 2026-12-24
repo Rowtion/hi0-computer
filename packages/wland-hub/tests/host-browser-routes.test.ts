@@ -2139,3 +2139,304 @@ hi0.app.open_sources(["javascript:alert(1)"])
     rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test('Host Browser WebSocket input queue serializes dispatchInput, coalesces wheel/mouseMoved bursts, preserves click/key order, and clears on close', async () => {
+  const mock = createMockHostBrowser();
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let releaseCurrent: (() => void) | null = null;
+  let gateDispatch = false;
+  const originalDispatchInput = mock.browser.dispatchInput.bind(mock.browser);
+
+  mock.browser.dispatchInput = async (ev, targetId) => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    try {
+      if (gateDispatch) {
+        await new Promise<void>((resolve) => {
+          releaseCurrent = resolve;
+        });
+      } else {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return await originalDispatchInput(ev, targetId);
+    } finally {
+      inFlight -= 1;
+    }
+  };
+
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    initialControlState: 'AGENT_CONTROL',
+    hostBrowser: mock.browser,
+  });
+
+  try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const sessionQs = `sessionToken=${encodeURIComponent(hub.sessionToken)}`;
+    const wsBase = `ws://127.0.0.1:${hub.port}/ws/host-browser`;
+
+    // Start browser so dispatchInput records events
+    await fetch(`${hub.url}/api/browser/tabs/new`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ url: 'https://example.com' }),
+    });
+    hub.arbiter.takeover('console-1', { locked: true });
+
+    const ws = new WebSocket(`${wsBase}?clientId=console-1&${sessionQs}`, {
+      headers: { Origin: `http://127.0.0.1:${hub.port}` },
+    });
+    const initState = waitForWsMessage(ws, (m) => !m.isBinary && m.json?.type === 'state');
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', resolve);
+      ws.once('error', reject);
+    });
+    await initState;
+
+    // 1. Rapid wheel burst + modifier change + mouseMoved burst + discrete click/key sequence
+    //    Send 6 rapid wheel ticks (mod=0), 2 zoom wheel ticks (mod=2), 3 mouseMoved, mousePressed, mouseReleased, keyDown
+    const expectedMod0DeltaX = 12;
+    const expectedMod0DeltaY = 180;
+    for (let i = 0; i < 6; i++) {
+      ws.send(
+        JSON.stringify({
+          type: 'wheel',
+          x: 200 + i,
+          y: 300 + i,
+          deltaX: 2,
+          deltaY: 30,
+          modifiers: 0,
+        }),
+      );
+    }
+    ws.send(JSON.stringify({ type: 'wheel', x: 220, y: 320, deltaX: 0, deltaY: -25, modifiers: 2 }));
+    ws.send(JSON.stringify({ type: 'wheel', x: 225, y: 325, deltaX: 0, deltaY: -35, modifiers: 2 }));
+    ws.send(JSON.stringify({ type: 'mouse', eventType: 'mouseMoved', x: 10, y: 10, modifiers: 0 }));
+    ws.send(JSON.stringify({ type: 'mouse', eventType: 'mouseMoved', x: 50, y: 60, modifiers: 0 }));
+    ws.send(JSON.stringify({ type: 'mouse', eventType: 'mouseMoved', x: 120, y: 140, modifiers: 0 }));
+    ws.send(
+      JSON.stringify({
+        type: 'mouse',
+        eventType: 'mousePressed',
+        x: 120,
+        y: 140,
+        button: 'left',
+        clickCount: 1,
+        modifiers: 0,
+      }),
+    );
+    ws.send(
+      JSON.stringify({
+        type: 'mouse',
+        eventType: 'mouseReleased',
+        x: 120,
+        y: 140,
+        button: 'left',
+        clickCount: 1,
+        modifiers: 0,
+      }),
+    );
+    ws.send(
+      JSON.stringify({
+        type: 'key',
+        eventType: 'keyDown',
+        key: 'Enter',
+        code: 'Enter',
+        windowsVirtualKeyCode: 13,
+      }),
+    );
+
+    // Wait until the final keyDown has been dispatched
+    const deadline = Date.now() + 3000;
+    while (
+      Date.now() < deadline &&
+      !mock.dispatchedInputs.some((ev) => ev.type === 'key' && ev.eventType === 'keyDown')
+    ) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    assert.equal(maxInFlight, 1, 'At most one dispatchInput call may run in flight per client');
+
+    const mod0Wheels = mock.dispatchedInputs.filter(
+      (ev) => ev.type === 'wheel' && (ev.modifiers ?? 0) === 0,
+    );
+    const mod2Wheels = mock.dispatchedInputs.filter(
+      (ev) => ev.type === 'wheel' && ev.modifiers === 2,
+    );
+    assert.ok(mod0Wheels.length >= 1 && mod0Wheels.length < 6, `Expected coalesced mod=0 wheel bursts, got ${mod0Wheels.length}`);
+    assert.equal(
+      mod0Wheels.reduce((sum, ev) => sum + (ev.type === 'wheel' ? ev.deltaX : 0), 0),
+      expectedMod0DeltaX,
+      'Total deltaX must be preserved across coalesced wheel frames',
+    );
+    assert.equal(
+      mod0Wheels.reduce((sum, ev) => sum + (ev.type === 'wheel' ? ev.deltaY : 0), 0),
+      expectedMod0DeltaY,
+      'Total deltaY must be preserved across coalesced wheel frames',
+    );
+    assert.equal(mod2Wheels.length, 1, 'Consecutive same-modifier queued wheel ticks must merge');
+    assert.equal(mod2Wheels[0]?.type === 'wheel' ? mod2Wheels[0].deltaY : 0, -60);
+
+    // Coalesced mouseMoved must deliver the latest coordinates (120, 140) before mousePressed -> mouseReleased -> keyDown
+    const tail = mock.dispatchedInputs.slice(-4);
+    assert.equal(tail[0]?.type, 'mouse');
+    assert.equal(tail[0]?.type === 'mouse' ? tail[0].eventType : '', 'mouseMoved');
+    assert.equal(tail[0]?.type === 'mouse' ? tail[0].x : -1, 120);
+    assert.equal(tail[0]?.type === 'mouse' ? tail[0].y : -1, 140);
+    assert.equal(tail[1]?.type === 'mouse' ? tail[1].eventType : '', 'mousePressed');
+    assert.equal(tail[2]?.type === 'mouse' ? tail[2].eventType : '', 'mouseReleased');
+    assert.equal(tail[3]?.type === 'key' ? tail[3].eventType : '', 'keyDown');
+
+    // 2. Closing the WebSocket clears queued entries so they are never dispatched
+    const countBeforeCloseTest = mock.dispatchedInputs.length;
+    gateDispatch = true;
+    ws.send(JSON.stringify({ type: 'wheel', x: 100, y: 100, deltaX: 0, deltaY: 10, modifiers: 0 }));
+    ws.send(JSON.stringify({ type: 'mouse', eventType: 'mousePressed', x: 100, y: 100, button: 'left' }));
+    ws.send(JSON.stringify({ type: 'key', eventType: 'keyDown', key: 'x', code: 'KeyX' }));
+
+    // Wait for first gated dispatchInput to enter flight
+    const gateDeadline = Date.now() + 1000;
+    while (Date.now() < gateDeadline && !releaseCurrent) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(releaseCurrent, 'First input should be in flight');
+    // Give remaining messages a tick to enqueue behind the in-flight item, then close socket
+    await new Promise((r) => setTimeout(r, 30));
+    ws.close();
+    await new Promise<void>((resolve) => ws.once('close', () => resolve()));
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Release the in-flight item; queued mousePressed & keyDown must have been cleared on close
+    const release = releaseCurrent as (() => void) | null;
+    releaseCurrent = null;
+    release?.();
+    await new Promise((r) => setTimeout(r, 50));
+
+    const dispatchedAfter = mock.dispatchedInputs.slice(countBeforeCloseTest);
+    assert.equal(
+      dispatchedAfter.length,
+      1,
+      'Queued inputs behind the in-flight dispatch must be cleared on socket close',
+    );
+    assert.equal(dispatchedAfter[0]?.type, 'wheel');
+  } finally {
+    await hub.close();
+  }
+});
+
+test('host-browser-routes: signals notifyFrameSubscriberReady on send completion, send error, and frame client attach/detach', async () => {
+  const mock = createMockHostBrowser();
+  await mock.browser.ensureStarted();
+
+  let readyNotifications = 0;
+  let lastBackpressuredProbe: (() => boolean) | undefined;
+  const origSubscribeFrames = mock.browser.subscribeFrames.bind(mock.browser);
+  mock.browser.subscribeFrames = (cb, opts) => {
+    lastBackpressuredProbe = opts?.isBackpressured;
+    return origSubscribeFrames(cb, opts);
+  };
+  mock.browser.notifyFrameSubscriberReady = () => {
+    readyNotifications += 1;
+  };
+
+  const controller = createHostBrowserRouteController({
+    hostBrowser: mock.browser,
+    canForwardInput: () => true,
+    shadowClientId: '__hi0_shadow__',
+    isValidShadowAuthToken: () => false,
+    readJsonBody: async () => ({}),
+    sendJson: () => undefined,
+  });
+
+  const { WebSocketServer } = await import('ws');
+  const httpServer = createHttpServer();
+  const wss = new WebSocketServer({ server: httpServer });
+  wss.on('connection', (ws, req) => {
+    const reqUrl = new URL(req.url ?? '/ws/host-browser', 'http://127.0.0.1');
+    controller.attachWebSocket(ws, reqUrl, { readOnly: false });
+  });
+  await new Promise<void>((r) => httpServer.listen(0, '127.0.0.1', () => r()));
+  const port = (httpServer.address() as { port: number }).port;
+
+  try {
+    // 1. stateOnly client attach/detach must NOT trigger notifyFrameSubscriberReady
+    const stateWs = new WebSocket(`ws://127.0.0.1:${port}/ws/host-browser?stateOnly=1`);
+    await new Promise<void>((r) => stateWs.once('open', () => r()));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(readyNotifications, 0, 'stateOnly client attach must not wake frame backpressure');
+    stateWs.close();
+    await new Promise<void>((r) => stateWs.once('close', () => r()));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(readyNotifications, 0, 'stateOnly client detach must not wake frame backpressure');
+
+    // 2. Real frame client attach triggers notifyFrameSubscriberReady
+    const frameWs = new WebSocket(`ws://127.0.0.1:${port}/ws/host-browser`);
+    const binaryFrames: Buffer[] = [];
+    frameWs.on('message', (data, isBinary) => {
+      if (isBinary) {
+        binaryFrames.push(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer));
+      }
+    });
+    await new Promise<void>((r) => frameWs.once('open', () => r()));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(readyNotifications, 1, 'Frame client attach must signal notifyFrameSubscriberReady');
+    assert.equal(typeof lastBackpressuredProbe, 'function');
+    assert.equal(lastBackpressuredProbe!(), false);
+
+    // 3. Sending a frame via real WebSocket triggers notifyFrameSubscriberReady in client.send callback
+    const beforeSend = readyNotifications;
+    const sampleJpeg = Buffer.from([0xff, 0xd8, 0x01, 0x02, 0x03, 0xff, 0xd9]);
+    mock.emitFrame(sampleJpeg, 800, 600);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(binaryFrames.length, 1, 'Frame client should receive binary packet');
+    assert.ok(
+      readyNotifications > beforeSend,
+      `Expected notifyFrameSubscriberReady after client.send completion (before=${beforeSend}, after=${readyNotifications})`,
+    );
+    assert.equal(lastBackpressuredProbe!(), false, 'framesInFlight must decrement back to 0');
+
+    // 4. Synchronous client.send throw also triggers notifyFrameSubscriberReady
+    const throwingSocketHandlers = new Map<string, (...args: unknown[]) => void>();
+    const throwingSocket = {
+      readyState: WebSocket.OPEN,
+      bufferedAmount: 0,
+      send: (payload: unknown) => {
+        if (Buffer.isBuffer(payload)) {
+          throw new Error('simulated send failure');
+        }
+      },
+      on: (ev: string, fn: (...args: unknown[]) => void) => {
+        throwingSocketHandlers.set(ev, fn);
+      },
+      close: () => undefined,
+    } as unknown as WebSocket;
+    controller.attachWebSocket(throwingSocket, new URL('http://127.0.0.1/ws/host-browser'), {
+      readOnly: false,
+    });
+    const beforeThrow = readyNotifications;
+    mock.emitFrame(sampleJpeg, 800, 600);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      readyNotifications >= beforeThrow + 2,
+      'Both real WS send callback and throwing socket catch block must signal notifyFrameSubscriberReady',
+    );
+    throwingSocketHandlers.get('close')?.();
+
+    // 5. Frame client detach triggers notifyFrameSubscriberReady
+    const beforeDetach = readyNotifications;
+    frameWs.close();
+    await new Promise<void>((r) => frameWs.once('close', () => r()));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      readyNotifications > beforeDetach,
+      'Frame client detach must signal notifyFrameSubscriberReady',
+    );
+  } finally {
+    controller.close();
+    await new Promise<void>((r) => wss.close(() => r()));
+    await new Promise<void>((r) => httpServer.close(() => r()));
+  }
+});

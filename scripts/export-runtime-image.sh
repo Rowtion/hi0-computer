@@ -7,9 +7,19 @@ ARCH="${HI0_RUNTIME_ARCH:-arm64}"
 # Format: oci | wsl-rootfs | both (default: oci on macOS Apple container, both on Docker)
 ENGINE="${HI0_EXPORT_ENGINE:-auto}"
 FORMAT="${HI0_EXPORT_FORMAT:-oci}"
+# OCI archive compression: gzip (default) | zstd | none
+OCI_COMPRESSION="${HI0_OCI_COMPRESSION:-gzip}"
 VERSION="${HI0_RUNTIME_VERSION:-1.1.0}"
 BASE_URL="${HI0_RELEASE_BASE_URL:-https://dl.hi0.app/runtime/v1}"
 OUT_DIR="${HI0_RELEASE_OUT_DIR:-$ROOT_DIR/dist/release/runtime/v1}"
+
+case "$OCI_COMPRESSION" in
+  gzip|zstd|none) ;;
+  *)
+    echo "Error: unknown HI0_OCI_COMPRESSION '$OCI_COMPRESSION' (expected gzip | zstd | none)" >&2
+    exit 1
+    ;;
+esac
 
 if [[ "$ENGINE" == "auto" ]]; then
   if command -v container >/dev/null 2>&1 && container image inspect "$IMAGE_REF" >/dev/null 2>&1; then
@@ -28,6 +38,17 @@ for req_cmd in python3; do
     exit 1
   fi
 done
+
+if [[ "$FORMAT" == "oci" || "$FORMAT" == "both" ]]; then
+  if [[ "$OCI_COMPRESSION" == "gzip" ]] && ! command -v gzip >/dev/null 2>&1; then
+    echo "Error: required command 'gzip' not found in PATH." >&2
+    exit 1
+  fi
+  if [[ "$OCI_COMPRESSION" == "zstd" ]] && ! command -v zstd >/dev/null 2>&1; then
+    echo "Error: required command 'zstd' not found in PATH." >&2
+    exit 1
+  fi
+fi
 
 compute_sha256() {
   local f="$1"
@@ -48,16 +69,42 @@ MANIFEST_PATH="$OUT_DIR/manifest.json"
 mkdir -p "$OUT_DIR"
 
 export_oci() {
-  local tar_name="${SAFE_STEM}-${ARCH}.tar"
+  local ext="tar.gz"
+  if [[ "$OCI_COMPRESSION" == "zstd" ]]; then
+    ext="tar.zst"
+  elif [[ "$OCI_COMPRESSION" == "none" ]]; then
+    ext="tar"
+  fi
+
+  local tar_name="${SAFE_STEM}-${ARCH}.${ext}"
   local tar_path="$OUT_DIR/$tar_name"
   local sha_path="$OUT_DIR/${tar_name}.sha256"
   local tmp_tar="$OUT_DIR/.${tar_name}.tmp.$$"
+  local raw_tmp_tar="$OUT_DIR/.${SAFE_STEM}-${ARCH}.raw.tmp.$$"
 
-  echo "==> Exporting OCI archive ($ENGINE): $IMAGE_REF (linux/$ARCH)"
+  trap 'rm -f "$tmp_tar" "$raw_tmp_tar"' EXIT
+
+  echo "==> Exporting OCI archive ($ENGINE, compression=$OCI_COMPRESSION): $IMAGE_REF (linux/$ARCH)"
   if [[ "$ENGINE" == "apple-container" ]]; then
-    container image save --platform "linux/$ARCH" -o "$tmp_tar" "$IMAGE_REF"
+    if [[ "$OCI_COMPRESSION" == "none" ]]; then
+      container image save --platform "linux/$ARCH" -o "$tmp_tar" "$IMAGE_REF"
+    else
+      container image save --platform "linux/$ARCH" -o "$raw_tmp_tar" "$IMAGE_REF"
+      if [[ "$OCI_COMPRESSION" == "gzip" ]]; then
+        gzip -6 -c "$raw_tmp_tar" > "$tmp_tar"
+      else
+        zstd -T0 -6 -c "$raw_tmp_tar" > "$tmp_tar"
+      fi
+      rm -f "$raw_tmp_tar"
+    fi
   else
-    docker save -o "$tmp_tar" "$IMAGE_REF"
+    if [[ "$OCI_COMPRESSION" == "gzip" ]]; then
+      docker save "$IMAGE_REF" | gzip -6 > "$tmp_tar"
+    elif [[ "$OCI_COMPRESSION" == "zstd" ]]; then
+      docker save "$IMAGE_REF" | zstd -T0 -6 -c > "$tmp_tar"
+    else
+      docker save -o "$tmp_tar" "$IMAGE_REF"
+    fi
   fi
 
   local size_bytes sha256 created_at
@@ -66,8 +113,9 @@ export_oci() {
   created_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
   printf '%s  %s\n' "$sha256" "$tar_name" > "$sha_path"
   mv -f "$tmp_tar" "$tar_path"
+  trap - EXIT
 
-  update_manifest "linux/${ARCH}:oci" "$ARCH" "oci" "none" "${BASE_URL%/}/${tar_name}" "$size_bytes" "$sha256" "$created_at"
+  update_manifest "linux/${ARCH}:oci" "$ARCH" "oci" "$OCI_COMPRESSION" "${BASE_URL%/}/${tar_name}" "$size_bytes" "$sha256" "$created_at"
   echo "  OCI Archive : $tar_path ($(awk "BEGIN { printf \"%.1f MB\", $size_bytes / 1048576 }"))"
   echo "  OCI SHA-256 : $sha256"
 }

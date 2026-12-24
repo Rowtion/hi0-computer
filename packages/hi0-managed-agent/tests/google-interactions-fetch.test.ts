@@ -6,6 +6,7 @@ import {
   GoogleToolImageRegistry,
   resolveLibfxGoogleModelId,
 } from '../src/google-interactions-fetch.js';
+import { createResilientFetch } from '../src/resilient-fetch.js';
 
 const TINY_PNG =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPj/HwADBwIAMCbHYQAAAABJRU5ErkJggg==';
@@ -173,5 +174,61 @@ describe('GoogleToolImageRegistry + createGoogleInteractionsFetch bridge', () =>
 
     assert.ok(capturedBody);
     assert.equal((capturedBody.input as unknown[]).length, 2);
+  });
+
+  it('uses the resilient wrapper to retry transient 429/503 responses and avoids double-wrapping pre-wrapped upstreamFetch', async () => {
+    const registry = new GoogleToolImageRegistry();
+    let attempts = 0;
+
+    const googleFetch = createGoogleInteractionsFetch({
+      registry,
+      resilientFetch: {
+        maxRetries: 2,
+        sleep: async () => {},
+      },
+      upstreamFetch: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return new Response('rate limited', {
+            status: 429,
+            headers: { 'retry-after': '1' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+
+    const res = await googleFetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'gemini-4-neon', input: [] }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(attempts, 2);
+
+    // Pre-wrapped resilient fetch with maxRetries=1 must NOT be double-wrapped into more retries.
+    let preWrappedAttempts = 0;
+    const preWrapped = createResilientFetch(
+      async () => {
+        preWrappedAttempts += 1;
+        return new Response('unavailable', { status: 503 });
+      },
+      { maxRetries: 1, sleep: async () => {} },
+    );
+    const googleFetchPreWrapped = createGoogleInteractionsFetch({
+      registry,
+      upstreamFetch: preWrapped,
+    });
+    const failedRes = await googleFetchPreWrapped(
+      'https://generativelanguage.googleapis.com/v1beta/interactions',
+      {
+        method: 'POST',
+        body: JSON.stringify({ model: 'gemini-4-neon', input: [] }),
+      },
+    );
+    assert.equal(failedRes.status, 503);
+    assert.equal(preWrappedAttempts, 2);
   });
 });

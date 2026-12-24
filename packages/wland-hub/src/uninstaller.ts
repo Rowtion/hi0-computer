@@ -1,4 +1,3 @@
-import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
   existsSync,
@@ -10,22 +9,22 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { promisify } from 'node:util';
 import { DEFAULT_HI0_HUB_URL } from '@hi0/protocol';
 import { EXPECTED_BUNDLE_IDENTIFIER } from './app-updater.js';
+import { spawnDetachedSafely } from './emitter-lifecycle.js';
 import { HostMcpRegistry, type HostMcpClientId } from './host-mcp.js';
 import {
   buildHostToolEnv,
   decodeWslOutput,
+  execHostCommand,
   getDefaultBaseDataDir,
   isPathEqualOrInside,
   isWindowsDriveRoot,
   normalizeComparablePath,
+  type HostCommandOptions,
   type VmRuntimeKind,
 } from './platform.js';
 import { resolveVmRuntimeKind } from './vm-driver-factory.js';
-
-const execFileAsync = promisify(execFile);
 
 export interface UninstallExecResult {
   ok: boolean;
@@ -150,7 +149,11 @@ function resolveWslExecutableForWin(env: NodeJS.ProcessEnv): string {
 export function makeDefaultExecFn(
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
-  execFileFn: typeof execFileAsync = execFileAsync,
+  execFileFn: (
+    file: string,
+    args: readonly string[],
+    options?: HostCommandOptions,
+  ) => Promise<{ stdout: string | Buffer; stderr: string | Buffer }> = execHostCommand,
 ): (file: string, args: string[], timeoutMs?: number) => Promise<UninstallExecResult> {
   const toolEnv =
     platform === 'win32' ? { ...buildHostToolEnv(env, platform), WSL_UTF8: '1' } : buildHostToolEnv(env, platform);
@@ -605,7 +608,7 @@ function defaultSpawnDetachedMacCleanup(args: {
     '',
   ].join('\n');
   writeFileSync(scriptPath, script, { flag: 'wx', mode: 0o700 });
-  const child = spawn(
+  spawnDetachedSafely(
     '/bin/sh',
     [
       scriptPath,
@@ -618,8 +621,11 @@ function defaultSpawnDetachedMacCleanup(args: {
       detached: true,
       stdio: 'ignore',
     },
+    {
+      subsystem: 'uninstaller',
+      operation: 'spawn-mac-uninstall-script',
+    },
   );
-  child.unref();
 }
 
 export async function inspectUninstallPlan(
@@ -800,8 +806,8 @@ export async function executeUninstall(
       } else {
         const containerErrors: string[] = [];
         for (const id of plan.containers) {
-          await execFn('container', ['stop', id], 15_000);
-          const del = await execFn('container', ['delete', id], 15_000);
+          await execFn('container', ['stop', '-t', '5', id], 15_000);
+          const del = await execFn('container', ['delete', '--force', id], 15_000);
           if (!del.ok) {
             containerErrors.push(`Failed to delete container ${id}: ${del.error || del.stderr}`);
           }
