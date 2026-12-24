@@ -19,7 +19,7 @@ import {
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
-import { Badge, Button, Dialog, DialogContent, SegmentedControl, useLiveAnnouncer } from '../ui';
+import { Badge, Button, Dialog, DialogContent, RadioGroup, SegmentedControl, useLiveAnnouncer } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { RollingNumber } from '../agent-island';
@@ -1207,10 +1207,12 @@ export function SettingsModal({
                         {t('settings.appearance.mode')}
                       </div>
                       <div className="hi0-macset__group">
-                        <div
+                        <RadioGroup.Root
                           className="hi0-macset__theme-grid"
-                          role="radiogroup"
                           aria-label={t('settings.appearance.mode')}
+                          value={effectiveThemePref}
+                          onValueChange={(next) => applyThemePref(next as ThemePreference)}
+                          orientation="horizontal"
                         >
                           {(
                             [
@@ -1233,14 +1235,11 @@ export function SettingsModal({
                           ).map((opt) => {
                             const selected = effectiveThemePref === opt.value;
                             return (
-                              <button
+                              <RadioGroup.Item
                                 key={opt.value}
-                                type="button"
-                                role="radio"
-                                aria-checked={selected}
+                                value={opt.value}
                                 className="hi0-macset__theme-card"
                                 data-selected={selected}
-                                onClick={() => applyThemePref(opt.value)}
                               >
                                 <span
                                   className={`hi0-macset__theme-preview hi0-macset__theme-preview--${opt.value}`}
@@ -1278,10 +1277,10 @@ export function SettingsModal({
                                     </span>
                                   ) : null}
                                 </span>
-                              </button>
+                              </RadioGroup.Item>
                             );
                           })}
-                        </div>
+                        </RadioGroup.Root>
                       </div>
                     </div>
 

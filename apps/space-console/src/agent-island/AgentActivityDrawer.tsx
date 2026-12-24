@@ -34,7 +34,7 @@ import type {
   LiveActivityHierarchy,
   LiveWorkspaceOutput,
 } from '../types/activity';
-import { Button, OverlayDialog, ToggleButton, Tooltip, useLiveAnnouncer } from '../ui';
+import { Button, OverlayDialog, Tabs, ToggleButton, Tooltip, useLiveAnnouncer } from '../ui';
 import { ActivityTimeline } from './ActivityTimeline';
 import {
   DynamicIslandConnectView,
@@ -1122,34 +1122,35 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
         onWheel={(ev) => ev.stopPropagation()}
       >
         <span className="hi0-island__rim" aria-hidden="true" />
-        <m.div
-          key="mode-expanded"
-          layout={reducedMotion ? false : 'position'}
-          className="hi0-di-expanded"
-          style={{ width: targetWidth, maxWidth: 'calc(100vw - 28px)' }}
-          initial={{ opacity: 0, scale: reducedMotion ? 1 : 0.96 }}
-          animate={{
-            opacity: 1,
-            scale: 1,
-            transition: { delay: reducedMotion ? 0 : 0.055, duration: 0.2, ease: [0.16, 1, 0.3, 1] },
-          }}
-          exit={{
-            opacity: 0,
-            scale: reducedMotion ? 1 : 0.97,
-            transition: { duration: 0.095, ease: [0.7, 0, 0.84, 0] },
-          }}
+        <Tabs.Root
+          value={expandedView}
+          onValueChange={(next) => setExpandedView(next as 'activity' | 'connect')}
+          asChild
         >
+          <m.div
+            key="mode-expanded"
+            layout={reducedMotion ? false : 'position'}
+            className="hi0-di-expanded"
+            style={{ width: targetWidth, maxWidth: 'calc(100vw - 28px)' }}
+            initial={{ opacity: 0, scale: reducedMotion ? 1 : 0.96 }}
+            animate={{
+              opacity: 1,
+              scale: 1,
+              transition: { delay: reducedMotion ? 0 : 0.055, duration: 0.2, ease: [0.16, 1, 0.3, 1] },
+            }}
+            exit={{
+              opacity: 0,
+              scale: reducedMotion ? 1 : 0.97,
+              transition: { duration: 0.095, ease: [0.7, 0, 0.84, 0] },
+            }}
+          >
                   <div className="hi0-di-expanded__bar">
                     <LayoutGroup id="hi0-di-tabs">
-                      <div className="hi0-di-tabs" role="tablist" aria-label={t('drawer.viewSwitchAria')}>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          role="tab"
-                          aria-selected={expandedView === 'activity'}
+                      <Tabs.List className="hi0-di-tabs" aria-label={t('drawer.viewSwitchAria')}>
+                        <Tabs.Trigger
+                          value="activity"
                           className="hi0-di-tab"
                           data-active={expandedView === 'activity'}
-                          onClick={() => setExpandedView('activity')}
                         >
                           {expandedView === 'activity' ? (
                             <m.span
@@ -1168,16 +1169,12 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                               ? t('drawer.tab.streamCount', { count: visibleEntries.length })
                               : t('drawer.tab.stream')}
                           </span>
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          role="tab"
-                          aria-selected={expandedView === 'connect'}
+                        </Tabs.Trigger>
+                        <Tabs.Trigger
+                          value="connect"
                           className="hi0-di-tab"
                           data-active={expandedView === 'connect'}
                           data-action="open-connect"
-                          onClick={() => setExpandedView('connect')}
                         >
                           {expandedView === 'connect' ? (
                             <m.span
@@ -1202,8 +1199,8 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                               </>
                             ) : null}
                           </span>
-                        </Button>
-                      </div>
+                        </Tabs.Trigger>
+                      </Tabs.List>
                     </LayoutGroup>
 
                     <div className="hi0-di-expanded__tools">
@@ -1305,7 +1302,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                     </div>
                   </div>
 
-                  {expandedView === 'connect' ? (
+                  <Tabs.Content value="connect">
                     <DynamicIslandConnectView
                       clients={hostMcpClients}
                       customUsers={customAgentUsers}
@@ -1314,8 +1311,9 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                       onAgentChanged={onAgentChanged}
                       hideHeaderBar
                     />
-                  ) : (
-                    <>
+                  </Tabs.Content>
+
+                  <Tabs.Content value="activity">
 
                   <AnimatePresence mode="popLayout" initial={false}>
                     {isLockedMode || isPaused ? (
@@ -1408,9 +1406,9 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                       </button>
                     </div>
                   ) : null}
-                    </>
-                  )}
+                  </Tabs.Content>
                 </m.div>
+        </Tabs.Root>
       </m.div>
     </OverlayDialog>
     </>

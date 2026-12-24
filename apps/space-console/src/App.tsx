@@ -4186,17 +4186,19 @@ export function App() {
             </div>
 
             <MacScrollArea className="hi0-launcher__scroll">
-              {filteredLauncherApps.length === 0 && searchQuery.trim() ? (
-                <div className="hi0-launcher__empty">
-                  <EmptyState
-                    title={t('desktop.launcher.noMatchTitle')}
-                    icon={<Search size={20} />}
-                  />
-                </div>
-              ) : filteredLauncherApps.length === 0 ? (
-                <div className="hi0-launcher__empty-text">{t('desktop.launcher.emptyCategory')}</div>
-              ) : (
-                <div className="hi0-launcher__grid-wrap">
+              {(() => {
+                const panelBody =
+                  filteredLauncherApps.length === 0 && searchQuery.trim() ? (
+                    <div className="hi0-launcher__empty">
+                      <EmptyState
+                        title={t('desktop.launcher.noMatchTitle')}
+                        icon={<Search size={20} />}
+                      />
+                    </div>
+                  ) : filteredLauncherApps.length === 0 ? (
+                    <div className="hi0-launcher__empty-text">{t('desktop.launcher.emptyCategory')}</div>
+                  ) : (
+                    <div className="hi0-launcher__grid-wrap">
                   {(() => {
                     const renderTile = (item: GuestAppInfo) => {
                       const isBuiltinModal =
@@ -4274,7 +4276,9 @@ export function App() {
                     );
                   })()}
                 </div>
-              )}
+                  );
+                return panelBody;
+              })()}
             </MacScrollArea>
           </div>
         </div>

@@ -21,7 +21,7 @@ import {
 import { selectSpaceDir } from '../settings/space-types';
 import { Hi0Wordmark } from '../components/Hi0BootLogo';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
-import { SUPPORTED_LOCALES, useI18n, type MessageKey } from '../i18n';
+import { SUPPORTED_LOCALES, useI18n, type LocaleId, type MessageKey } from '../i18n';
 import { formatUserError } from '../lib/error-format';
 import { hubFetch } from '../lib/hub-auth';
 import { formatWslRowSub, useWslInstaller } from '../lib/use-wsl-installer';
@@ -32,7 +32,7 @@ import {
   useMcpClientsLease,
   type McpOsUser,
 } from '../stores/mcp-clients-store';
-import { Badge, Dialog, DialogContent, Input, OverlayDialog, useLiveAnnouncer } from '../ui';
+import { Badge, Dialog, DialogContent, Input, OverlayDialog, Select, useLiveAnnouncer } from '../ui';
 import {
   BUILTIN_AGENT_META,
   isBuiltinClientConfigured,
@@ -744,27 +744,8 @@ export function Hi0Onboarding({
     return () => obs.disconnect();
   }, []);
 
+  const [langPortalContainer, setLangPortalContainer] = useState<HTMLDivElement | null>(null);
   const [langMenuOpen, setLangMenuOpen] = useState(false);
-  const langWrapRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!langMenuOpen) return;
-    const onPointerDown = (ev: PointerEvent) => {
-      if (langWrapRef.current && ev.target instanceof Node && langWrapRef.current.contains(ev.target)) {
-        return;
-      }
-      setLangMenuOpen(false);
-    };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') setLangMenuOpen(false);
-    };
-    window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
-    };
-  }, [langMenuOpen]);
 
   const initialDir = workspaceDir || defaultSpaceDir || '';
   const [chosenDir, setChosenDir] = useState<string>(initialDir);
@@ -2002,12 +1983,12 @@ export function Hi0Onboarding({
         onMouseDown={(ev) => {
           if (ev.button !== 0) return;
           const target = ev.target as HTMLElement | null;
-          if (target?.closest('button, a, input, [role="listbox"], .hi0-os-ob__top-actions')) return;
+          if (target?.closest('button, a, input, [role="listbox"], [role="combobox"], .hi0-os-ob__lang-wrap, .hi0-os-ob__top-actions')) return;
           window.hi0Native?.startWindowDrag?.();
         }}
         onDoubleClick={(ev) => {
           const target = ev.target as HTMLElement | null;
-          if (target?.closest('button, a, input, [role="listbox"], .hi0-os-ob__top-actions')) return;
+          if (target?.closest('button, a, input, [role="listbox"], [role="combobox"], .hi0-os-ob__lang-wrap, .hi0-os-ob__top-actions')) return;
           window.hi0Native?.toggleWindowZoom?.();
         }}
       >
@@ -2016,44 +1997,51 @@ export function Hi0Onboarding({
         </div>
 
         <div className="hi0-os-ob__top-actions">
-          <div className="hi0-os-ob__lang-wrap" ref={langWrapRef}>
-            <button
-              type="button"
-              className="hi0-os-ob__lang-btn"
-              aria-label={t('onboarding.os.langAria')}
-              aria-haspopup="listbox"
-              aria-expanded={langMenuOpen}
-              onClick={() => setLangMenuOpen((v) => !v)}
+          <div className="hi0-os-ob__lang-wrap" ref={setLangPortalContainer}>
+            <Select.Root
+              open={langMenuOpen}
+              onOpenChange={setLangMenuOpen}
+              value={locale}
+              onValueChange={(next) => {
+                void setLocale(next as LocaleId, { persist: true });
+              }}
             >
-              <Globe size={15} strokeWidth={1.8} aria-hidden="true" />
-              <span>{currentLocaleObj.autonym}</span>
-              <ChevronDown size={13} strokeWidth={1.8} style={{ opacity: 0.6 }} aria-hidden="true" />
-            </button>
+              <Select.Trigger
+                className="hi0-os-ob__lang-btn"
+                aria-label={`${t('onboarding.os.langAria')}: ${currentLocaleObj.autonym}`}
+              >
+                <Globe size={15} strokeWidth={1.8} aria-hidden="true" />
+                <Select.Value>{currentLocaleObj.autonym}</Select.Value>
+                <Select.Icon asChild>
+                  <ChevronDown size={13} strokeWidth={1.8} style={{ opacity: 0.6 }} aria-hidden="true" />
+                </Select.Icon>
+              </Select.Trigger>
 
-            {langMenuOpen ? (
-              <div className="hi0-os-ob__lang-menu" role="listbox" aria-label={t('onboarding.os.langAria')}>
-                {SUPPORTED_LOCALES.map((opt) => {
-                  const selected = opt.id === locale;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      role="option"
-                      aria-selected={selected}
-                      className="hi0-os-ob__lang-opt"
-                      data-selected={selected}
-                      onClick={() => {
-                        void setLocale(opt.id, { persist: true });
-                        setLangMenuOpen(false);
-                      }}
-                    >
-                      <span>{opt.autonym}</span>
-                      {selected ? <Check size={13} strokeWidth={2.2} style={{ opacity: 0.78 }} /> : null}
-                    </button>
-                  );
-                })}
-              </div>
-            ) : null}
+              <Select.Portal container={langPortalContainer ?? undefined}>
+                <Select.Content
+                  className="hi0-os-ob__lang-menu"
+                  position="popper"
+                  align="end"
+                  sideOffset={8}
+                  aria-label={t('onboarding.os.langAria')}
+                >
+                  <Select.Viewport>
+                    {SUPPORTED_LOCALES.map((opt) => (
+                      <Select.Item
+                        key={opt.id}
+                        value={opt.id}
+                        className="hi0-os-ob__lang-opt"
+                      >
+                        <Select.ItemText>{opt.autonym}</Select.ItemText>
+                        <Select.ItemIndicator asChild>
+                          <Check size={13} strokeWidth={2.2} style={{ opacity: 0.78 }} aria-hidden="true" />
+                        </Select.ItemIndicator>
+                      </Select.Item>
+                    ))}
+                  </Select.Viewport>
+                </Select.Content>
+              </Select.Portal>
+            </Select.Root>
           </div>
 
           {reconfigureMode && onClose ? (

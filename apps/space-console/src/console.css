@@ -1432,7 +1432,7 @@
 
 /* System OS Right-Click Context Menu (Solid Matte Abyss / Cloud) */
 .hi0-ctx-menu {
-  position: fixed;
+  position: relative;
   z-index: 5400;
   min-width: 204px;
   padding: 5px;
@@ -1492,13 +1492,14 @@
   transition: background-color 110ms var(--ease-standard), color 110ms var(--ease-standard);
 }
 
-.hi0-ctx-menu__item:hover:not(:disabled),
-.hi0-ctx-menu__item:focus-visible:not(:disabled) {
+.hi0-ctx-menu__item:hover:not(:disabled):not([data-disabled]),
+.hi0-ctx-menu__item:focus-visible:not(:disabled):not([data-disabled]),
+.hi0-ctx-menu__item[data-highlighted]:not([data-disabled]) {
   background: var(--hi0-control-hover);
   color: var(--hi0-ink-strong);
 }
 
-.hi0-ctx-menu__item:active:not(:disabled) {
+.hi0-ctx-menu__item:active:not(:disabled):not([data-disabled]) {
   background: var(--hi0-control-active);
 }
 
@@ -1506,13 +1507,15 @@
   color: var(--hi0-danger);
 }
 
-.hi0-ctx-menu__item[data-tone='danger']:hover:not(:disabled),
-.hi0-ctx-menu__item[data-tone='danger']:focus-visible:not(:disabled) {
+.hi0-ctx-menu__item[data-tone='danger']:hover:not(:disabled):not([data-disabled]),
+.hi0-ctx-menu__item[data-tone='danger']:focus-visible:not(:disabled):not([data-disabled]),
+.hi0-ctx-menu__item[data-tone='danger'][data-highlighted]:not([data-disabled]) {
   background: var(--hi0-danger-soft);
   color: var(--hi0-danger);
 }
 
-.hi0-ctx-menu__item:disabled {
+.hi0-ctx-menu__item:disabled,
+.hi0-ctx-menu__item[data-disabled] {
   opacity: 0.42;
   cursor: not-allowed;
 }

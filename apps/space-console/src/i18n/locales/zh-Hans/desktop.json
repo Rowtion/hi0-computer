@@ -127,6 +127,7 @@
   "desktop.uninstall.title": "卸载「{{name}}」",
   "desktop.uninstall.description": "移除后将从启动台和程序坞清除该快捷入口。",
   "desktop.uninstall.confirm": "确认卸载",
+  "menu.context.aria": "上下文菜单",
   "menu.app.switchToWindow": "切换到窗口",
   "menu.app.unpinDock": "从程序坞取消固定",
   "menu.app.pinDock": "固定到程序坞",
