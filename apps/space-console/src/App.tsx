@@ -646,6 +646,15 @@ export function App() {
   const [recentMcpClients, setRecentMcpClients] = useState<Array<{ name: string; lastSeenAt: number }>>([]);
   const [blockedNotice, setBlockedNotice] = useState<BlockedAgentNotice | null>(null);
   const [activityDrawerOpen, setActivityDrawerOpen] = useState(false);
+  const [drawerRequestedTab, setDrawerRequestedTab] = useState<{
+    tab: 'stream' | 'connect';
+    seq: number;
+  } | null>(null);
+  const openDynamicIslandConnect = useCallback(() => {
+    setLauncherOpen(false);
+    setDrawerRequestedTab((prev) => ({ tab: 'connect', seq: (prev?.seq ?? 0) + 1 }));
+    setActivityDrawerOpen(true);
+  }, []);
   const [actionHighlight, setActionHighlight] = useState<LiveActivityHighlight | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const [takeoverReason, setTakeoverReason] = useState<string | null>(null);
@@ -3334,10 +3343,6 @@ export function App() {
     void asyncHandlersRef.current.handleOpenSpaceFinder();
   }, []);
 
-  const handleNativeOpenMcpSettings = useCallback(() => {
-    openSettingsAt('mcp');
-  }, [openSettingsAt]);
-
   const handleNativeOpenAgentSettings = useCallback(() => {
     openSettingsAt('agent');
   }, [openSettingsAt]);
@@ -3650,6 +3655,8 @@ export function App() {
             fullscreenOverlayActive={activityFullscreenOpen || Boolean(quickLookPath)}
             open={activityDrawerOpen}
             onOpenChange={setActivityDrawerOpen}
+            requestedTab={drawerRequestedTab}
+            onOpenMcpSettings={() => openSettingsAt('mcp')}
             controlState={controlState}
             controlLocked={controlLocked}
             agentStageActive={agentStageMode}
@@ -3755,7 +3762,7 @@ export function App() {
           setLauncherOpen(false);
           openNativeApp('activity', null);
         }}
-        onOpenMcpSettings={() => openSettingsAt('mcp')}
+        onOpenMcpSettings={openDynamicIslandConnect}
         onOpenServiceUrl={(url) => {
           if (hostBrowserOpenRef.current) {
             void hostBrowserOpenRef.current(url);
@@ -4194,7 +4201,7 @@ export function App() {
           onOpenQuickLook={handleNativeOpenQuickLook}
           onOpenHostFileManager={handleNativeOpenHostFileManager}
           onFilesUploaded={handleSpaceFilesUploaded}
-          onOpenMcpSettings={handleNativeOpenMcpSettings}
+          onOpenMcpSettings={openDynamicIslandConnect}
           onOpenAgentSettings={handleNativeOpenAgentSettings}
         />
       </SurfaceErrorBoundary>
