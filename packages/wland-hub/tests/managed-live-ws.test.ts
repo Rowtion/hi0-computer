@@ -1872,12 +1872,21 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     let prevLen = baselineLen;
     for (const frame of appendFrames) {
       assert.equal(frame.outputId, finalFrame.outputId);
-      const textStr = String(frame.text ?? '');
-      assert.ok(
-        textStr.length >= prevLen,
-        `Append frame text length (${textStr.length}) must never roll back below previous length (${prevLen})`,
-      );
-      prevLen = textStr.length;
+      if (frame.final === true) {
+        const textStr = String(frame.text ?? '');
+        assert.ok(
+          textStr.length >= prevLen,
+          `Final append frame text length (${textStr.length}) must never roll back below previous length (${prevLen})`,
+        );
+        prevLen = textStr.length;
+      } else {
+        assert.equal(
+          frame.text,
+          undefined,
+          'Intermediate append live.output frames must omit accumulated text and stream delta only',
+        );
+        prevLen += String(frame.delta ?? '').length;
+      }
     }
     const appendedDeltas = appendFrames.map((f) => String(f.delta ?? '')).join('');
     assert.doesNotMatch(
@@ -2444,7 +2453,11 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     await waitForCondition(
       () =>
         browserMsgs.some(
-          (m) => m.type === 'live.output' && m.status === 'streaming' && String(m.text ?? '').includes('aborted-v1'),
+          (m) =>
+            m.type === 'live.output' &&
+            m.status === 'streaming' &&
+            m.text === undefined &&
+            String(m.delta ?? '').includes('aborted-v1'),
         ),
       2_000,
       'Synthesis #1 first streaming delta',
@@ -3950,5 +3963,582 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'idle desktop must send zero pitch-black video frames to Gemini Live',
     );
     clientWs.close();
+  });
+
+  it('terminates unresponsive half-open sockets via WS ping/pong heartbeat, stops stageVisionTimer, and detaches upstream', async () => {
+    const tmpDir = makeTempDir('ws-heartbeat');
+    let upstreamClosedCount = 0;
+    let upstreamOpenCount = 0;
+    const upstreamWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((resolve) => upstreamWss.once('listening', resolve));
+    const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+    });
+
+    upstreamWss.on('connection', (ws) => {
+      upstreamOpenCount += 1;
+      ws.on('close', () => {
+        upstreamClosedCount += 1;
+      });
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: `int_hb_${upstreamOpenCount}` }));
+        }
+      });
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      baseDataDir: join(tmpDir, 'data'),
+      workspaceDir: join(tmpDir, 'workspace'),
+      initialControlState: 'AGENT_CONTROL',
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyHeartbeatTestKey0000000000001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    let stageVisionTicks = 0;
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      stageVisionIntervalMs: 30,
+      heartbeatIntervalMs: 45,
+      heartbeatMaxMissedPongs: 2,
+      getShadow: () =>
+        ({
+          screenshotEncoded: async () => {
+            stageVisionTicks += 1;
+            return { data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]), mimeType: 'image/jpeg', width: 640, height: 400 };
+          },
+          windows: () => [{ id: 1, hidden: false, minimized: false, width: 800, height: 600 }],
+        }) as never,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    // 1. Half-open client with autoPong: false stops answering protocol pings
+    let halfOpenClosed = false;
+    let receivedProtocolPings = 0;
+    const deadWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+      autoPong: false,
+    });
+    closers.push(async () => {
+      if (deadWs.readyState === WebSocket.OPEN) deadWs.terminate();
+    });
+    deadWs.on('ping', () => {
+      receivedProtocolPings += 1;
+    });
+    deadWs.on('close', () => {
+      halfOpenClosed = true;
+    });
+
+    await new Promise<void>((resolveReady, rejectReady) => {
+      deadWs.on('message', (raw) => {
+        const m = JSON.parse(String(raw)) as { type?: string; error?: string };
+        if (m.type === 'live.ready') resolveReady();
+        if (m.type === 'live.error') rejectReady(new Error(m.error));
+      });
+      deadWs.once('error', rejectReady);
+    });
+
+    await waitForCondition(
+      () => halfOpenClosed && upstreamClosedCount >= 1,
+      1_500,
+      'half-open socket terminated and upstream detached',
+    );
+    assert.ok(receivedProtocolPings >= 2, `Expected >= 2 protocol pings before terminate, got ${receivedProtocolPings}`);
+
+    // Verify stageVisionTimer stopped after teardown
+    const ticksAfterTeardown = stageVisionTicks;
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(
+      stageVisionTicks,
+      ticksAfterTeardown,
+      'stageVisionTimer must stop firing after heartbeat teardown',
+    );
+
+    // 2. Healthy client (autoPong: true) stays connected across multiple heartbeat intervals and supports JSON ping/pong
+    let healthyClosed = false;
+    let jsonPongReceived = false;
+    const healthyWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (healthyWs.readyState === WebSocket.OPEN) healthyWs.close();
+    });
+    healthyWs.on('close', () => {
+      healthyClosed = true;
+    });
+
+    await new Promise<void>((resolveReady, rejectReady) => {
+      healthyWs.on('message', (raw) => {
+        const m = JSON.parse(String(raw)) as { type?: string; error?: string };
+        if (m.type === 'live.ready') resolveReady();
+        if (m.type === 'pong') jsonPongReceived = true;
+        if (m.type === 'live.error') rejectReady(new Error(m.error));
+      });
+      healthyWs.once('error', rejectReady);
+    });
+
+    healthyWs.send(JSON.stringify({ type: 'ping' }));
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(healthyClosed, false, 'Healthy client answering pongs must stay open');
+    assert.equal(jsonPongReceived, true, 'Passive JSON ping/pong handler must remain intact');
+
+    healthyWs.close();
+  });
+
+  it('drops droppable audio.output and non-final live.output above soft bufferedAmount watermark while delivering critical frames, and closes stalled sockets with 1008 above hard limit', async () => {
+    const tmpDir = makeTempDir('ws-backpressure');
+    let upstreamClient: WebSocket | null = null;
+    let upstreamClosed = false;
+    const upstreamWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((resolve) => upstreamWss.once('listening', resolve));
+    const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+    });
+
+    upstreamWss.on('connection', (ws) => {
+      upstreamClient = ws;
+      ws.on('close', () => {
+        upstreamClosed = true;
+      });
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_bp_1' }));
+        }
+      });
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      baseDataDir: join(tmpDir, 'data'),
+      workspaceDir: join(tmpDir, 'workspace'),
+      initialControlState: 'AGENT_CONTROL',
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyBackpressureTestKey0000000001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      outputStreamIntervalMs: 10,
+      heartbeatIntervalMs: 0,
+      wsBackpressureSoftBytes: 1_024,
+      wsBackpressureHardBytes: 4_096,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    // Simulate server-side socket bufferedAmount deterministically without modifying production hooks
+    let simulatedServerBufferedBytes = 0;
+    const originalBufferedDescriptor = Object.getOwnPropertyDescriptor(
+      WebSocket.prototype,
+      'bufferedAmount',
+    )!;
+    Object.defineProperty(WebSocket.prototype, 'bufferedAmount', {
+      configurable: true,
+      get(this: WebSocket & { _isServer?: boolean }) {
+        if (this._isServer) {
+          return simulatedServerBufferedBytes;
+        }
+        return originalBufferedDescriptor.get?.call(this) ?? 0;
+      },
+    });
+    closers.push(async () => {
+      Object.defineProperty(WebSocket.prototype, 'bufferedAmount', originalBufferedDescriptor);
+    });
+
+    const receivedMsgs: Record<string, unknown>[] = [];
+    const receivedBinaryFrames: Buffer[] = [];
+    let closeCode = -1;
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live?binary=1`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw, isBinary) => {
+      if (isBinary) {
+        receivedBinaryFrames.push(Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer));
+        return;
+      }
+      receivedMsgs.push(JSON.parse(String(raw)) as Record<string, unknown>);
+    });
+    clientWs.on('close', (code) => {
+      closeCode = code;
+    });
+
+    // Above soft watermark (2048 > 1024), below hard limit (2048 <= 4096):
+    // live.ready (critical) must still be delivered!
+    simulatedServerBufferedBytes = 2_048;
+    await waitForCondition(
+      () => receivedMsgs.some((m) => m.type === 'live.ready'),
+      2_000,
+      'critical live.ready delivered above soft watermark',
+    );
+
+    // Emit binary audio.output (droppable) from upstream while above soft watermark -> must be dropped
+    (upstreamClient as unknown as WebSocket).send(
+      JSON.stringify({
+        event_type: 'content.delta',
+        delta: {
+          type: 'audio',
+          data: Buffer.alloc(640, 0x11).toString('base64'),
+          mime_type: 'audio/pcm;rate=24000',
+        },
+      }),
+    );
+
+    // Trigger multi-chunk render_live_output while above soft watermark:
+    // non-final live.output frames must be dropped, while final: true live.output must still be delivered!
+    const longMarkdown = `# Backpressure Test\n\n${'Chunk content for soft watermark test. '.repeat(20)}\n\n\`\`\`hi0-ui\n{"version":1,"id":"bp-card","title":"Backpressure Card","root":{"type":"text","content":"ok"}}\n\`\`\``;
+    (upstreamClient as unknown as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_bp_output',
+        name: 'render_live_output',
+        arguments: {
+          title: 'Backpressure Card',
+          markdown: longMarkdown,
+          saveToOutputs: false,
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () => receivedMsgs.some((m) => m.type === 'live.output' && m.final === true),
+      2_500,
+      'final live.output delivered above soft watermark',
+    );
+
+    assert.equal(
+      receivedBinaryFrames.length,
+      0,
+      'binary audio.output frames must be dropped when bufferedAmount exceeds soft watermark',
+    );
+    assert.equal(
+      receivedMsgs.filter((m) => m.type === 'audio.output').length,
+      0,
+      'JSON audio.output frames must be dropped when bufferedAmount exceeds soft watermark',
+    );
+    assert.equal(
+      receivedMsgs.filter((m) => m.type === 'live.output' && m.final !== true).length,
+      0,
+      'non-final live.output frames must be dropped when bufferedAmount exceeds soft watermark',
+    );
+    const finalCard = receivedMsgs.find((m) => m.type === 'live.output' && m.final === true)!;
+    assert.equal(finalCard.text, longMarkdown.trim());
+
+    // Now exceed hard watermark (8192 > 4096) and send a frame -> socket must close with code 1008 and detach upstream
+    simulatedServerBufferedBytes = 8_192;
+    clientWs.send(JSON.stringify({ type: 'ping' }));
+
+    await waitForCondition(
+      () => closeCode === 1008 && upstreamClosed,
+      2_000,
+      'stalled socket closed with 1008 and upstream detached',
+    );
+    assert.equal(closeCode, 1008);
+  });
+
+  it('omits accumulated text on intermediate live.output chunks and includes full text on final: true', async () => {
+    const tmpDir = makeTempDir('ws-delta-only');
+    let upstreamClient: WebSocket | null = null;
+    const upstreamWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((resolve) => upstreamWss.once('listening', resolve));
+    const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+    });
+
+    upstreamWss.on('connection', (ws) => {
+      upstreamClient = ws;
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_delta_1' }));
+        }
+      });
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      baseDataDir: join(tmpDir, 'data'),
+      workspaceDir: join(tmpDir, 'workspace'),
+      initialControlState: 'AGENT_CONTROL',
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyDeltaOnlyTestKey0000000000001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      outputStreamIntervalMs: 10,
+      heartbeatIntervalMs: 0,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const receivedMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw, isBinary) => {
+      if (isBinary) return;
+      receivedMsgs.push(JSON.parse(String(raw)) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => receivedMsgs.some((m) => m.type === 'live.ready'),
+      2_000,
+      'live.ready received',
+    );
+
+    const expectedMarkdown = `# Linear Delta Streaming\n\n${'Alpha Beta Gamma Delta Epsilon. '.repeat(18)}\n\n\`\`\`hi0-ui\n{"version":1,"id":"delta-card","title":"Linear Delta Card","root":{"type":"text","content":"done"}}\n\`\`\``.trim();
+    (upstreamClient as unknown as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_delta_only',
+        name: 'render_live_output',
+        arguments: {
+          title: 'Linear Delta Card',
+          markdown: expectedMarkdown,
+          saveToOutputs: false,
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () => receivedMsgs.some((m) => m.type === 'live.output' && m.final === true),
+      2_500,
+      'final live.output received',
+    );
+
+    const outputFrames = receivedMsgs.filter((m) => m.type === 'live.output');
+    assert.ok(outputFrames.length >= 3, `Expected >= 3 chunks, got ${outputFrames.length}`);
+    const intermediateFrames = outputFrames.filter((f) => f.final !== true);
+    assert.ok(intermediateFrames.length >= 2);
+    for (const frame of intermediateFrames) {
+      assert.equal('text' in frame, false, 'Intermediate live.output frame must omit text');
+      assert.equal(typeof frame.delta, 'string');
+      assert.ok((frame.delta as string).length > 0);
+    }
+
+    const assembled = outputFrames.map((f) => String(f.delta ?? '')).join('');
+    assert.equal(assembled, expectedMarkdown);
+    const finalFrame = outputFrames[outputFrames.length - 1]!;
+    assert.equal(finalFrame.final, true);
+    assert.equal(finalFrame.text, expectedMarkdown);
+    clientWs.close();
+  });
+
+  it('deduplicates active bridges per sessionId on connect and session.switch by closing superseded bridge with code 4409', async () => {
+    const tmpDir = makeTempDir('ws-session-dedup');
+    const activeUpstreamSockets = new Set<WebSocket>();
+    let upstreamTotalConnections = 0;
+    const upstreamWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((resolve) => upstreamWss.once('listening', resolve));
+    const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+    });
+
+    upstreamWss.on('connection', (ws) => {
+      upstreamTotalConnections += 1;
+      activeUpstreamSockets.add(ws);
+      ws.on('close', () => {
+        activeUpstreamSockets.delete(ws);
+      });
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          ws.send(
+            JSON.stringify({
+              event_type: 'interaction.created',
+              interaction_id: `int_dedup_${upstreamTotalConnections}`,
+            }),
+          );
+        }
+      });
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      baseDataDir: join(tmpDir, 'data'),
+      workspaceDir: join(tmpDir, 'workspace'),
+      initialControlState: 'AGENT_CONTROL',
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyDedupTestKey0000000000000001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const sessionA = hub.managedAgentHost.createSession({ title: 'Session A' });
+    const sessionB = hub.managedAgentHost.createSession({ title: 'Session B' });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      heartbeatIntervalMs: 0,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    // 1. Connect ws1 to sessionA
+    let ws1CloseCode = -1;
+    let ws1Ready = false;
+    const ws1 = new WebSocket(
+      `ws://127.0.0.1:${livePort}/api/managed/live?sessionId=${encodeURIComponent(sessionA.id)}`,
+      { headers: { Origin: `http://127.0.0.1:${livePort}` } },
+    );
+    closers.push(async () => {
+      if (ws1.readyState === WebSocket.OPEN) ws1.close();
+    });
+    ws1.on('message', (raw) => {
+      const m = JSON.parse(String(raw)) as { type?: string };
+      if (m.type === 'live.ready') ws1Ready = true;
+    });
+    ws1.on('close', (code) => {
+      ws1CloseCode = code;
+    });
+    await waitForCondition(() => ws1Ready, 2_000, 'ws1 live.ready');
+    assert.equal(activeUpstreamSockets.size, 1);
+
+    // 2. Connect ws2 to the same sessionA -> ws1 must close with code 4409 and only 1 upstream remains
+    let ws2CloseCode = -1;
+    let ws2Ready = false;
+    const ws2 = new WebSocket(
+      `ws://127.0.0.1:${livePort}/api/managed/live?sessionId=${encodeURIComponent(sessionA.id)}`,
+      { headers: { Origin: `http://127.0.0.1:${livePort}` } },
+    );
+    closers.push(async () => {
+      if (ws2.readyState === WebSocket.OPEN) ws2.close();
+    });
+    ws2.on('message', (raw) => {
+      const m = JSON.parse(String(raw)) as { type?: string };
+      if (m.type === 'live.ready') ws2Ready = true;
+    });
+    ws2.on('close', (code) => {
+      ws2CloseCode = code;
+    });
+
+    await waitForCondition(
+      () => ws1CloseCode === 4409 && ws2Ready && activeUpstreamSockets.size === 1,
+      2_500,
+      'ws1 superseded with 4409 and ws2 active with single upstream',
+    );
+    assert.equal(ws1CloseCode, 4409);
+    assert.equal(ws2CloseCode, -1);
+
+    // 3. Connect ws3 to sessionB, then switch ws3 into sessionA -> ws2 must close with code 4409
+    let ws3Ready = false;
+    let ws3Switched = false;
+    const ws3 = new WebSocket(
+      `ws://127.0.0.1:${livePort}/api/managed/live?sessionId=${encodeURIComponent(sessionB.id)}`,
+      { headers: { Origin: `http://127.0.0.1:${livePort}` } },
+    );
+    closers.push(async () => {
+      if (ws3.readyState === WebSocket.OPEN) ws3.close();
+    });
+    ws3.on('message', (raw) => {
+      const m = JSON.parse(String(raw)) as { type?: string; sessionId?: string };
+      if (m.type === 'live.ready') ws3Ready = true;
+      if (m.type === 'session.switched' && m.sessionId === sessionA.id) ws3Switched = true;
+    });
+    await waitForCondition(() => ws3Ready, 2_000, 'ws3 live.ready on sessionB');
+    assert.equal(activeUpstreamSockets.size, 2);
+
+    ws3.send(JSON.stringify({ type: 'session.switch', sessionId: sessionA.id }));
+    await waitForCondition(
+      () => ws2CloseCode === 4409 && ws3Switched && activeUpstreamSockets.size === 1,
+      2_500,
+      'ws2 superseded with 4409 on session.switch and only ws3 upstream remains',
+    );
+    assert.equal(ws2CloseCode, 4409);
+    assert.equal(activeUpstreamSockets.size, 1);
+
+    ws3.close();
   });
 });
