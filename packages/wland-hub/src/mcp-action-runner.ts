@@ -489,14 +489,9 @@ export function createMcpActionRunner(deps: {
       effectiveInput.command.trim().length > 0 &&
       effectiveInput.background !== true &&
       !effectiveInput.jobAction;
-    const fgShellController = isForegroundShellCommand ? new AbortController() : null;
-    const fgShellRunId = isForegroundShellCommand ? actionId : null;
-    const onCallerAbortShell =
-      fgShellController && meta?.signal ? () => fgShellController.abort() : null;
-    if (fgShellController && meta?.signal && onCallerAbortShell) {
-      if (meta.signal.aborted) fgShellController.abort();
-      else meta.signal.addEventListener('abort', onCallerAbortShell, { once: true });
-    }
+    let fgShellController: AbortController | null = null;
+    let fgShellRunId: string | null = null;
+    let onCallerAbortShell: (() => void) | null = null;
 
     const appendOutput = (stream: 'stdout' | 'stderr', rawChunk: string) => {
       if (!rawChunk) return;
@@ -511,26 +506,6 @@ export function createMcpActionRunner(deps: {
         flushTimer = setTimeout(flushChunks, 100);
       }
     };
-
-    if (fgShellRunId && typeof effectiveInput.command === 'string') {
-      deps.shellRuns.startRun(
-        {
-          runId: fgShellRunId,
-          actionId,
-          client,
-          userId: osUser.id,
-          userDisplayName: osUser.displayName,
-          userColor: osUser.color,
-          command: effectiveInput.command,
-          cwd:
-            typeof effectiveInput.cwd === 'string' && effectiveInput.cwd.trim()
-              ? effectiveInput.cwd.trim()
-              : '/workspace',
-          background: false,
-        },
-        fgShellController,
-      );
-    }
 
     const isBuiltinToolCall = meta?.client === 'hi0-builtin';
 
@@ -646,6 +621,35 @@ export function createMcpActionRunner(deps: {
     const egressPolicy = deps.getNetworkEgressPolicy();
 
     try {
+      if (isForegroundShellCommand && typeof effectiveInput.command === 'string') {
+        fgShellController = new AbortController();
+        fgShellRunId = actionId;
+        const controller = fgShellController;
+        onCallerAbortShell = meta?.signal ? () => controller.abort() : null;
+        if (meta?.signal && onCallerAbortShell) {
+          if (meta.signal.aborted) controller.abort();
+          else meta.signal.addEventListener('abort', onCallerAbortShell, { once: true });
+        }
+        deps.shellRuns.startRun(
+          {
+            runId: fgShellRunId,
+            actionId,
+            client,
+            userId: osUser.id,
+            userDisplayName: osUser.displayName,
+            userColor: osUser.color,
+            command: effectiveInput.command,
+            cwd:
+              typeof effectiveInput.cwd === 'string' && effectiveInput.cwd.trim()
+                ? effectiveInput.cwd.trim()
+                : '/workspace',
+            background: false,
+          },
+          controller,
+        );
+      }
+
+      try {
       if (
         (tool === 'hi0_search' || tool === 'hi0_execute') &&
         typeof effectiveInput.workspacePath === 'string' &&
@@ -2376,9 +2380,6 @@ export function createMcpActionRunner(deps: {
         });
       }
     } finally {
-      if (meta?.signal && onCallerAbortShell) {
-        meta.signal.removeEventListener('abort', onCallerAbortShell);
-      }
       if (deps.autoYieldOnAgentTask && !isBuiltinToolCall && !isNestedCodeMode) {
         const remainingTools = deps.decrementActiveExternalAgentTools();
         if (remainingTools === 0 && deps.arbiter.getSnapshot().state === 'AGENT_CONTROL') {
@@ -2679,6 +2680,17 @@ export function createMcpActionRunner(deps: {
     });
 
     return result!;
+    } finally {
+      if (meta?.signal && onCallerAbortShell) {
+        meta.signal.removeEventListener('abort', onCallerAbortShell);
+      }
+      if (fgShellRunId && deps.shellRuns.getRun(fgShellRunId)?.status === 'running') {
+        deps.shellRuns.finishRun(fgShellRunId, {
+          status: fgShellController?.signal.aborted ? 'cancelled' : 'failed',
+          exitCode: fgShellController?.signal.aborted ? 130 : 1,
+        });
+      }
+    }
   }
 
   return {
