@@ -120,9 +120,26 @@ test('runInit supports --clients, --no-skill, --skill-only, and rejects unknown 
     assert.equal(noSkill.clients[0]?.id, 'cursor');
     assert.equal(noSkill.clients[0]?.status, 'configured');
 
+    // --clients gemini-cli succeeds and provisions the gemini-cli OS user and ~/.gemini/settings.json
+    const geminiCliRes = await runCli(
+      ['init', '--clients', 'gemini-cli', '--no-skill', '--url', 'http://127.0.0.1:1108'],
+      { homeDir: home, baseDataDir: join(home, '.hi0-data') },
+    );
+    assert.equal(geminiCliRes.exitCode, 0);
+    const geminiSettings = JSON.parse(readFileSync(join(home, '.gemini', 'settings.json'), 'utf8'));
+    assert.equal(geminiSettings.mcpServers.hi0.env.HI0_USER, 'gemini-cli');
+    assert.match(geminiSettings.mcpServers.hi0.env.HI0_TOKEN, /^hi0_u_/);
+    const usersJson = JSON.parse(readFileSync(join(home, '.hi0-data', 'users.json'), 'utf8')) as {
+      users: Array<{ id: string; displayName: string }>;
+    };
+    assert.ok(
+      usersJson.users.some((u) => u.id === 'gemini-cli' && u.displayName === 'Gemini CLI'),
+    );
+
     const bad = await runCli(['init', '--clients', 'nonexistent-client'], { homeDir: home });
     assert.equal(bad.exitCode, 1);
     assert.match(bad.stderr, /Unknown client id\(s\): nonexistent-client/);
+    assert.match(bad.stderr, /gemini-cli/);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
