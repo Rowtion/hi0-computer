@@ -1013,8 +1013,6 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   private reconnectAttempts = 0;
   private lastAudioInputAt = 0;
   private lastVideoInputAt = 0;
-  private modelAudioActive = false;
-  private lastModelOutputAt = 0;
   private lastBargeInEmitAt = 0;
   private webrtcInteractionConnected = false;
   private pendingWebRtcAnnouncePrompt: string | null = null;
@@ -1146,8 +1144,6 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   }
 
   private emitDedupedBargeIn(sessionId: string): void {
-    this.modelAudioActive = false;
-    this.lastModelOutputAt = 0;
     const now = Date.now();
     if (now - this.lastBargeInEmitAt < 250) return;
     this.lastBargeInEmitAt = now;
@@ -1372,8 +1368,6 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.cleanupSocketOnly();
     this.clearPreConnectAudioQueue();
     this.transcripts.clear();
-    this.modelAudioActive = false;
-    this.lastModelOutputAt = 0;
     this.lastBargeInEmitAt = 0;
     this.webrtcInteractionConnected = false;
     this.clearPendingWebRtcAnnounce();
@@ -1401,8 +1395,6 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.externalEventSender = null;
     this.activeTransportKind = 'websocket';
     this.isConnected = false;
-    this.modelAudioActive = false;
-    this.lastModelOutputAt = 0;
     this.lastBargeInEmitAt = 0;
     this.webrtcInteractionConnected = false;
     this.clearPendingWebRtcAnnounce();
@@ -2255,8 +2247,6 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
 
     if (eventType === 'output.audio.start') {
-      this.modelAudioActive = true;
-      this.lastModelOutputAt = Date.now();
       this.currentOutputSampleRateHz = parseSampleRateFromMimeType(
         msg.mime_type,
         GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
@@ -2265,16 +2255,12 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
 
     if (eventType === 'output.audio.stop') {
-      this.modelAudioActive = false;
-      this.lastModelOutputAt = Date.now();
       return;
     }
 
     if (eventType === 'output.audio.append') {
       const data = typeof msg.data === 'string' ? msg.data : '';
       if (data) {
-        this.modelAudioActive = true;
-        this.lastModelOutputAt = Date.now();
         const rate =
           typeof msg.mime_type === 'string'
             ? parseSampleRateFromMimeType(msg.mime_type, this.currentOutputSampleRateHz)
@@ -2304,9 +2290,6 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
             : 'model';
       const source: 'user' | 'model' = rawSource === 'user' ? 'user' : 'model';
       this.transcripts.set(transcriptId, { source, text: '' });
-      if (source !== 'user') {
-        this.lastModelOutputAt = Date.now();
-      }
       return;
     }
 

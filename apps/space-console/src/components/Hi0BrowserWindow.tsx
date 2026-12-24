@@ -23,7 +23,6 @@ import {
   X,
 } from 'lucide-react';
 import { AppIcon } from '../AppIcon';
-import type { GuestAppInfo } from '../app-catalog';
 import { t, useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { copyTextToClipboard } from '../lib/clipboard';

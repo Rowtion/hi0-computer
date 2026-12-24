@@ -15,7 +15,6 @@ import {
   LockOpen,
   Maximize2,
   Play,
-  ShieldAlert,
   Square,
   X,
 } from 'lucide-react';

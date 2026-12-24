@@ -24,7 +24,6 @@ import {
 import {
   computeAgentStageWindowFits,
   computeSnapRect,
-  LAYOUT_INSETS,
   type AgentStageWindowInput,
   type SnapSide,
   type ViewportSize,

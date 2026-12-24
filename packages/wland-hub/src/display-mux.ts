@@ -663,7 +663,6 @@ export class DisplayMux {
       if (this.upstream !== up || !isBinary) return;
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
       this.upstreamFramesReceived = true;
-      const wasSynced = this.ledger.isSynced();
       this.ledger.ingest(buf, { immutable: true });
       const nowSynced = this.ledger.isSynced();
 

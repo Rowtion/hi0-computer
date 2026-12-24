@@ -536,7 +536,7 @@ test('allowBlockedEgressDomainViaApi preserves saved allowlist on failed GET and
   const { allowBlockedEgressDomainViaApi } = await import('../src/agent-island');
 
   let putCalled = false;
-  const failedGetOk = await allowBlockedEgressDomainViaApi('api.stripe.com', 'en', (async (url, init) => {
+  const failedGetOk = await allowBlockedEgressDomainViaApi('api.stripe.com', 'en', (async (_url, init) => {
     if (init?.method === 'PUT') putCalled = true;
     return new Response('server error', { status: 500 });
   }) as typeof fetch);
