@@ -557,6 +557,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var loadingStarted = false
     private var readinessPollGeneration: UInt64 = 0
     private var hubRestartAttempts = 0
+    private var webViewCrashTracker = WebViewCrashTracker()
+    private var hubLivenessTimer: DispatchSourceTimer?
+    private var hubLivenessTracker = HubLivenessTracker()
+    private var hubLivenessProbeInFlight = false
     private var isTerminating = false
     private var userHidWindow = false
     private var hideUnloadWorkItem: DispatchWorkItem?
@@ -1143,6 +1147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationWillTerminate(_ notification: Notification) {
         logShell("applicationWillTerminate")
         isTerminating = true
+        stopHubLivenessMonitor()
         readinessPollGeneration &+= 1
         cancelPendingHideUnload()
         cancelPendingWebViewRetry(resetAttempts: true)
@@ -1336,6 +1341,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.readinessPollGeneration &+= 1
                 self.cancelPendingHideUnload()
                 self.cancelPendingWebViewRetry(resetAttempts: true)
+                self.stopHubLivenessMonitor()
+                self.webViewCrashTracker.reset()
                 self.hubRestartAttempts = 0
                 self.hubReady = false
                 self.webViewLoadedHub = false
@@ -1657,10 +1664,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        logShell("webContentProcessDidTerminate — reloading if visible")
+        logShell("webContentProcessDidTerminate — evaluating crash budget")
         cancelPendingWebViewRetry(resetAttempts: true)
         webViewLoadInFlight = false
         webViewLoadedHub = false
+        guard !isTerminating else { return }
+        guard window.isVisible else {
+            logShell("webContentProcessDidTerminate while hidden — deferring reload until window shown")
+            return
+        }
+        guard webViewCrashTracker.recordAndShouldReload() else {
+            logShell("webContentProcessDidTerminate exceeded crash budget (3 reloads in 30s); showing startup error page")
+            let title = currentLocale.hasPrefix("en")
+                ? "\(appDisplayName) Renderer Crashed"
+                : "\(appDisplayName) 界面渲染异常"
+            let detail = currentLocale.hasPrefix("en")
+                ? "WebView content process exited repeatedly. Click Retry to reload the interface."
+                : "界面渲染进程多次意外退出。请点击重试恢复界面。"
+            showStartupErrorPage(title: title, detail: detail)
+            return
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             guard let self, !self.isTerminating else { return }
             guard self.window.isVisible else {
@@ -2373,6 +2396,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func reloadPage() {
         cancelPendingHideUnload()
         cancelPendingWebViewRetry(resetAttempts: true)
+        webViewCrashTracker.reset()
         if hubReady {
             if !window.isVisible || window.isMiniaturized {
                 webViewLoadedHub = false
@@ -3336,6 +3360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     return
                 }
                 self.logShell("hi0-hub exited unexpectedly status=\(terminated.terminationStatus)")
+                self.stopHubLivenessMonitor()
                 self.hubProcess = nil
                 self.shellOwnsHub = false
                 self.readinessPollGeneration &+= 1
@@ -3370,6 +3395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
 
         do {
+            stopHubLivenessMonitor()
             try proc.run()
             let readHandle = stdoutPipe.fileHandleForReading
             let readFD = readHandle.fileDescriptor
@@ -3437,11 +3463,123 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
-    private func checkStatus(_ completion: @escaping (HubStatusProbeResult) -> Void) {
+    private func stopHubLivenessMonitor() {
+        hubLivenessTimer?.cancel()
+        hubLivenessTimer = nil
+        hubLivenessProbeInFlight = false
+        hubLivenessTracker = HubLivenessTracker()
+    }
+
+    private func startHubLivenessMonitor(for process: Process) {
+        guard !isExternalHubMode,
+              !isTerminating,
+              shellOwnsHub,
+              let activeProcess = hubProcess,
+              activeProcess === process,
+              process.isRunning else {
+            return
+        }
+        stopHubLivenessMonitor()
+        hubLivenessTracker.markReady()
+
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(
+            deadline: .now() + HubLivenessTracker.probeIntervalSeconds,
+            repeating: HubLivenessTracker.probeIntervalSeconds
+        )
+        timer.setEventHandler { [weak self, weak process] in
+            guard let self, let process else { return }
+            self.runHubLivenessProbe(for: process)
+        }
+        hubLivenessTimer = timer
+        timer.resume()
+    }
+
+    private func runHubLivenessProbe(for process: Process) {
+        guard !isExternalHubMode,
+              !isTerminating,
+              shellOwnsHub,
+              hubReady,
+              let activeProcess = hubProcess,
+              activeProcess === process,
+              process.isRunning else {
+            stopHubLivenessMonitor()
+            return
+        }
+        if hubLivenessProbeInFlight {
+            return
+        }
+        hubLivenessProbeInFlight = true
+        checkStatus(timeout: HubLivenessTracker.probeTimeoutSeconds) { [weak self, weak process] probe in
+            guard let self else { return }
+            self.hubLivenessProbeInFlight = false
+            guard !self.isExternalHubMode,
+                  !self.isTerminating,
+                  self.shellOwnsHub,
+                  self.hubReady,
+                  let process,
+                  let activeProcess = self.hubProcess,
+                  activeProcess === process,
+                  process.isRunning else {
+                return
+            }
+
+            let healthy: Bool
+            if case .ready = probe {
+                healthy = true
+            } else {
+                healthy = false
+            }
+
+            switch self.hubLivenessTracker.recordProbe(healthy: healthy) {
+            case .healthy(let shouldReset):
+                if shouldReset && self.hubRestartAttempts > 0 {
+                    self.hubRestartAttempts = 0
+                    self.logShell("hi0-hub healthy for 60s; reset hubRestartAttempts to 0")
+                }
+            case .probeFailed(let consecutiveFailures):
+                self.logShell("hi0-hub liveness probe failed (\(consecutiveFailures)/\(HubLivenessTracker.failureThreshold)) on port \(self.hubPort)")
+            case .hung:
+                self.logShell("hi0-hub unresponsive after \(HubLivenessTracker.failureThreshold) consecutive liveness probe failures; terminating hung process pid=\(process.processIdentifier)")
+                self.stopHubLivenessMonitor()
+                self.terminateHungHubProcess(process)
+            }
+        }
+    }
+
+    private func terminateHungHubProcess(_ process: Process) {
+        guard !isExternalHubMode,
+              !isTerminating,
+              shellOwnsHub,
+              let activeProcess = hubProcess,
+              activeProcess === process,
+              process.isRunning else {
+            return
+        }
+        if let pipe = hubStdinPipe {
+            try? pipe.fileHandleForWriting.close()
+            hubStdinPipe = nil
+        }
+        let pid = process.processIdentifier
+        process.terminate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self, weak process] in
+            guard let self,
+                  !self.isTerminating,
+                  let process,
+                  self.hubProcess === process,
+                  process.isRunning else {
+                return
+            }
+            self.logShell("force-killing hung hi0-hub pid=\(pid)")
+            kill(pid, SIGKILL)
+        }
+    }
+
+    private func checkStatus(timeout: TimeInterval = 1.0, _ completion: @escaping (HubStatusProbeResult) -> Void) {
         let statusURL = hubURL.appendingPathComponent("api/status")
         let expectedVersion = isExternalHubMode ? nil : expectedAppVersion
         var req = URLRequest(url: statusURL)
-        req.timeoutInterval = 1.0
+        req.timeoutInterval = timeout
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
             var result: HubStatusProbeResult = .unavailable
@@ -3507,7 +3645,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                         self.externalHubAuth = .noAuth
                         self.loadingStarted = true
                         self.hubReady = true
-                        self.hubRestartAttempts = 0
                         self.logShell("external hub ready url=\(self.hubURL.absoluteString) authRequired=false")
                         self.refreshStatusMenuTitles()
                         if self.window.isVisible || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch)) {
@@ -3536,7 +3673,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                         self.externalHubAuth = resolvedAuth
                         self.loadingStarted = true
                         self.hubReady = true
-                        self.hubRestartAttempts = 0
                         self.logShell("external hub attached url=\(self.hubURL.absoluteString) needsOnboarding=\(needsOnboarding)")
                         self.refreshStatusMenuTitles()
                         if self.window.isVisible || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch)) {
@@ -3548,8 +3684,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 if !self.hubReady && !self.loadingStarted {
                     self.loadingStarted = true
                     self.hubReady = true
-                    self.hubRestartAttempts = 0
                     self.logShell("hub ready port=\(self.hubPort) needsOnboarding=\(needsOnboarding)")
+                    if self.shellOwnsHub, !self.isExternalHubMode, let proc = self.hubProcess, proc.isRunning {
+                        self.startHubLivenessMonitor(for: proc)
+                    }
                     self.refreshStatusMenuTitles()
                     if self.window.isVisible || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch)) {
                         self.showMainWindow()

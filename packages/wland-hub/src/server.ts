@@ -359,6 +359,9 @@ export type VmController = McpVmController & {
     options?: GuestPythonSpawnOptions,
   ) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   buildCodeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
+  invalidateStatusCache?: () => void;
+  resetShellDispatcher?: () => void;
+  closeShellDispatcher?: () => void;
   installWslEngine?: (opts?: { preDownloadedMsiPath?: string }) => Promise<{ ok: boolean; needsReboot: boolean; output: string }>;
 };
 
@@ -2076,7 +2079,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
   devPortProxyRef = devPortProxy;
 
   const healGuestRelaysAfterVmRestart = () => {
+    shellRuns.cancelAllRunning();
+    mcpRuntime.close();
+    mcpRuntime = buildMcpRuntime(currentSpaceState.spaceDir);
     codeModeDispatcher?.reset();
+    void getOrCreateCodeModeDispatcher()?.warmup();
+    options.vm?.invalidateStatusCache?.();
+    options.vm?.resetShellDispatcher?.();
     void applyAndRecordEgressPolicy({
       mode: systemPreferences.network.mode,
       allowedDomains: systemPreferences.network.allowedDomains,
@@ -4405,6 +4414,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
           options.bootstrap?.setVmReconfiguring?.(true);
           try {
             await options.vm.reset();
+            cachedAppsSnapshot = null;
+            iconStore.clear();
+            appliedQuota = { ...systemPreferences.resourceQuota };
+            healGuestRelaysAfterVmRestart();
           } finally {
             options.bootstrap?.setVmReconfiguring?.(false);
           }
@@ -4647,6 +4660,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
   }
 
+  void getOrCreateCodeModeDispatcher()?.warmup();
+
   return {
     host,
     port: actualPort,
@@ -4673,6 +4688,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       await egressProxy.stop();
       abortActiveCodeModeRuns();
       codeModeDispatcher?.close();
+      options.vm?.closeShellDispatcher?.();
       controlCoordinator.dispose();
       cancelAllPendingFolderLinkRequests('Hub server closing', false);
       shellRuns.dispose();

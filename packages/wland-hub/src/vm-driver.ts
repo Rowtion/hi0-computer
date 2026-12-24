@@ -1,12 +1,12 @@
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { cpus as osCpus, totalmem as osTotalmem } from 'node:os';
 import { join, posix, resolve } from 'node:path';
-import { promisify } from 'node:util';
 import {
   buildHostToolEnv,
+  execHostCommand,
   getDefaultBaseDataDir,
   getDefaultGuestArch,
   killProcessTree,
@@ -32,12 +32,21 @@ import {
 } from './network-egress.js';
 import {
   buildGuestCapLockedUserExecArgs,
+  buildGuestShellKillArgv,
+  buildGuestTrackedShellArgv,
   DEFAULT_WSL_CGROUP_PATH,
   GUEST_SETPRIV_ARGS,
   GUEST_USER_HOME,
   GUEST_USER_NAME,
   resolveLocalSetprivBin,
 } from './vm-exec-security.js';
+import {
+  SHELL_DISPATCHER_PY,
+  ShellDispatcher,
+  ShellDispatcherBootError,
+  type ShellDispatcherStats,
+} from './shell-dispatcher.js';
+export { SHELL_DISPATCHER_PY, ShellDispatcher, ShellDispatcherBootError, type ShellDispatcherStats };
 
 const LIBREOFFICE_DEFAULTS_XCD = [
   '<?xml version="1.0" encoding="UTF-8"?>',
@@ -128,84 +137,6 @@ const ENSURE_CLEAN_SHELL_PROMPT_PY = [
 ].join('\n');
 
 const APP_ID_SAFE_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-
-const execFileAsync = promisify(execFile);
-
-/**
- * Spawn a child process and pipe a UTF-8 script/payload via stdin so large
- * scripts (such as `HI0_EGRESS_FIREWALL_APPLY_PY`) never approach Windows
- * `CreateProcessW`'s 32,767-character command-line limit when invoking `wsl.exe`.
- */
-function runProcessWithStdin(
-  command: string,
-  args: readonly string[],
-  options: { env?: NodeJS.ProcessEnv; stdin: string; timeoutMs: number; maxBufferBytes: number },
-): Promise<{ stdout: string; stderr: string }> {
-  return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(command, args, {
-      env: options.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    let settled = false;
-    let timedOut = false;
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-
-    const finish = (err?: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (err) {
-        rejectPromise(err);
-      } else {
-        resolvePromise({
-          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-          stderr: Buffer.concat(stderrChunks).toString('utf8'),
-        });
-      }
-    };
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killProcessTree(child);
-      finish(new Error(`Command timed out after ${options.timeoutMs}ms`));
-    }, options.timeoutMs);
-    timer.unref?.();
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (stdoutBytes < options.maxBufferBytes) {
-        const remaining = options.maxBufferBytes - stdoutBytes;
-        stdoutChunks.push(chunk.length > remaining ? chunk.subarray(0, remaining) : chunk);
-      }
-      stdoutBytes += chunk.length;
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (stderrBytes < options.maxBufferBytes) {
-        const remaining = options.maxBufferBytes - stderrBytes;
-        stderrChunks.push(chunk.length > remaining ? chunk.subarray(0, remaining) : chunk);
-      }
-      stderrBytes += chunk.length;
-    });
-    child.on('error', (err) => finish(err));
-    child.on('close', (code) => {
-      if (timedOut) return;
-      const stderrText = Buffer.concat(stderrChunks).toString('utf8').trim();
-      if (code !== 0) {
-        finish(new Error(stderrText || `Command exited with code ${code ?? 'null'}`));
-        return;
-      }
-      finish();
-    });
-
-    child.stdin?.on('error', () => {
-      // Ignore async EPIPE if the child exits before draining all stdin
-    });
-    child.stdin?.end(options.stdin, 'utf8');
-  });
-}
 
 export interface GuestAppInfo {
   id: string;
@@ -476,6 +407,19 @@ export interface VmDriverOptions {
    * `wlandr` (:48080) and `guest_launcher.py` (:48081), skipping container CLI.
    */
   localMode?: boolean;
+  /**
+   * Short-TTL cache duration in ms for healthy `vmRunning` status responses (default: 3000ms).
+   * Set to `0` to disable caching.
+   */
+  statusCacheTtlMs?: number;
+  /**
+   * Idle timeout in ms before reaping the persistent guest shell dispatcher (default: 5 minutes).
+   */
+  shellDispatcherIdleTimeoutMs?: number;
+  /**
+   * Optional override for `/run/hi0-proxy.env` path read by the guest shell dispatcher (for tests).
+   */
+  shellDispatcherProxyEnvPath?: string;
 }
 
 export const DEFAULT_APPS: GuestAppInfo[] = [
@@ -641,10 +585,15 @@ export abstract class BaseHttpGuestVmDriver {
   protected appliedMemory: string;
   protected launcherToken: string;
   protected hasPersistedLauncherToken = false;
+  private readonly statusCacheTtlMs: number;
+  private readonly shellDispatcherIdleTimeoutMs: number;
+  private readonly shellDispatcherProxyEnvPath?: string;
+  private cachedHealthyStatus: { status: VmStatus; expiresAt: number } | null = null;
+  private statusCacheGeneration = 0;
   private pendingStatus: Promise<VmStatus> | null = null;
   private cachedStatus: VmStatus | null = null;
   private cachedStatusAt = 0;
-  private statusCacheEpoch = 0;
+  private shellDispatcher: ShellDispatcher | null = null;
   private lifecycleTail: Promise<unknown> = Promise.resolve();
 
   constructor(options: VmDriverOptions = {}) {
@@ -673,6 +622,16 @@ export abstract class BaseHttpGuestVmDriver {
     this.appsDir = join(this.baseDataDir, 'apps');
     this.userStateDir = join(this.baseDataDir, 'user-state');
     this.localMode = Boolean(options.localMode);
+    this.statusCacheTtlMs =
+      typeof options.statusCacheTtlMs === 'number' && Number.isFinite(options.statusCacheTtlMs)
+        ? Math.max(0, options.statusCacheTtlMs)
+        : 3_000;
+    this.shellDispatcherIdleTimeoutMs =
+      typeof options.shellDispatcherIdleTimeoutMs === 'number' &&
+      Number.isFinite(options.shellDispatcherIdleTimeoutMs)
+        ? Math.max(0, options.shellDispatcherIdleTimeoutMs)
+        : 5 * 60_000;
+    this.shellDispatcherProxyEnvPath = options.shellDispatcherProxyEnvPath;
     this.appliedCpus = this.cpus;
     this.appliedMemory = this.memory;
     if (options.launcherToken !== undefined) {
@@ -831,16 +790,27 @@ export abstract class BaseHttpGuestVmDriver {
   }
 
   abstract checkContainerCli(): Promise<boolean>;
-  abstract ensureSystemStarted(): Promise<void>;
+  abstract ensureSystemStarted(signal?: AbortSignal): Promise<void>;
   abstract hasImage(imageRef?: string): Promise<boolean>;
-  abstract loadImageArchive(tarPath: string): Promise<void>;
+  abstract loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void>;
   abstract isVmRunning(): Promise<boolean>;
   abstract inspectRunningMappedPorts(): Promise<{ displayPort: number; launcherPort: number } | null>;
-  protected abstract ensureGuestStartedUnlocked(): Promise<void>;
+  protected abstract ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }>;
   protected abstract restartGuestUnlocked(): Promise<void>;
   protected abstract stopAndRemoveGuestUnlocked(): Promise<void>;
   protected abstract removeStoppedGuestUnlocked(): Promise<void>;
-  protected abstract buildShellExecSpec(command: string, resolvedCwd: string): GuestExecSpec;
+  protected abstract buildShellExecSpec(
+    command: string,
+    resolvedCwd: string,
+    execToken?: string,
+  ): GuestExecSpec;
+  protected buildShellKillExecSpec(_execToken: string): GuestExecSpec | null {
+    return null;
+  }
+  protected canUsePersistentShellDispatcher(): boolean {
+    return false;
+  }
+  protected shellPostKillGraceMs = 2_000;
   protected abstract buildGuestPythonExecSpec(pyScript: string, arg: string): GuestExecSpec;
   abstract buildGuestPythonSpawnSpec(
     pythonArgs: readonly string[],
@@ -963,21 +933,13 @@ export abstract class BaseHttpGuestVmDriver {
     const hasStdin = opts.stdin !== undefined;
     try {
       if (this.localMode) {
-        if (hasStdin) {
-          const { stdout, stderr } = await runProcessWithStdin(argv[0]!, argv.slice(1), {
-            env: this.env(),
-            stdin: opts.stdin!,
-            timeoutMs,
-            maxBufferBytes,
-          });
-          return { ok: true, exitCode: 0, stdout, stderr };
-        }
-        const { stdout, stderr } = await execFileAsync(argv[0]!, argv.slice(1), {
+        const { stdout, stderr } = await execHostCommand(argv[0]!, argv.slice(1), {
           env: this.env(),
           timeout: timeoutMs,
           maxBuffer: maxBufferBytes,
+          ...(hasStdin ? { stdin: opts.stdin } : {}),
         });
-        return { ok: true, exitCode: 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+        return { ok: true, exitCode: 0, stdout, stderr };
       }
       const pythonArgs =
         argv[0] === 'python3'
@@ -988,22 +950,14 @@ export abstract class BaseHttpGuestVmDriver {
         user: 'root',
         interactive: hasStdin,
       });
-      if (hasStdin) {
-        const { stdout, stderr } = await runProcessWithStdin(spec.command, spec.args, {
-          env: spec.env ?? this.env(),
-          stdin: opts.stdin!,
-          timeoutMs,
-          maxBufferBytes,
-        });
-        return { ok: true, exitCode: 0, stdout, stderr };
-      }
-      const { stdout, stderr } = await execFileAsync(spec.command, spec.args, {
+      const { stdout, stderr } = await execHostCommand(spec.command, spec.args, {
         env: spec.env ?? this.env(),
         timeout: timeoutMs,
         maxBuffer: maxBufferBytes,
         windowsHide: true,
+        ...(hasStdin ? { stdin: opts.stdin } : {}),
       });
-      return { ok: true, exitCode: 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+      return { ok: true, exitCode: 0, stdout, stderr };
     } catch (err) {
       const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
       return {
@@ -1043,10 +997,16 @@ export abstract class BaseHttpGuestVmDriver {
 
   async setWorkspaceDir(dir: string): Promise<{ changed: boolean; recreated: boolean }> {
     return this.runSerializedLifecycle(async () => {
+      const prevDir = this.workspaceDir;
       const nextDir = resolve(dir);
-      const changed = nextDir !== this.workspaceDir;
+      const changed = nextDir !== prevDir;
       this.workspaceDir = nextDir;
-      this.ensureHostDirs();
+      try {
+        this.ensureHostDirs();
+      } catch (err) {
+        this.workspaceDir = prevDir;
+        throw err;
+      }
       if (!changed) {
         return { changed: false, recreated: false };
       }
@@ -1115,18 +1075,68 @@ export abstract class BaseHttpGuestVmDriver {
     }
   }
 
+  invalidateStatusCache(): void {
+    this.cachedHealthyStatus = null;
+    this.statusCacheGeneration += 1;
+    this.pendingStatus = null;
+    this.cachedStatus = null;
+    this.cachedStatusAt = 0;
+  }
+
+  getShellDispatcherStats(): ShellDispatcherStats {
+    if (!this.shellDispatcher) {
+      return { spawns: 0, executions: 0, alive: false };
+    }
+    return this.shellDispatcher.stats();
+  }
+
+  resetShellDispatcher(): void {
+    this.shellDispatcher?.reset();
+  }
+
+  closeShellDispatcher(): void {
+    this.shellDispatcher?.close();
+    this.shellDispatcher = null;
+  }
+
+  private getOrCreateShellDispatcher(): ShellDispatcher {
+    if (!this.shellDispatcher) {
+      this.shellDispatcher = new ShellDispatcher(
+        (runnerPyCode) =>
+          this.buildGuestPythonSpawnSpec(['-u', '-c', runnerPyCode], {
+            cwd: '/workspace',
+            user: 'guiuser',
+            interactive: true,
+          }),
+        {
+          idleTimeoutMs: this.shellDispatcherIdleTimeoutMs,
+          ...(this.shellDispatcherProxyEnvPath
+            ? { proxyEnvPath: this.shellDispatcherProxyEnvPath }
+            : {}),
+          onFailure: () => {
+            this.invalidateStatusCache();
+          },
+        },
+      );
+    }
+    return this.shellDispatcher;
+  }
+
   async ensureRunning(): Promise<VmStatus> {
     return this.runSerializedLifecycle(() => this.ensureRunningUnlocked());
   }
 
   protected async ensureRunningUnlocked(): Promise<VmStatus> {
+    this.invalidateStatusCache();
     if (!this.localMode) {
       this.shellPromptApplied = false;
       this.ensureHostDirs();
       await this.ensureSystemStarted();
-      await this.ensureGuestStartedUnlocked();
-      this.appliedCpus = this.cpus;
-      this.appliedMemory = this.memory;
+      const { recreated } = await this.ensureGuestStartedUnlocked();
+      if (recreated) {
+        this.appliedCpus = this.cpus;
+        this.appliedMemory = this.memory;
+      }
     }
 
     return this.waitForGuestReadyUnlocked();
@@ -1134,49 +1144,55 @@ export abstract class BaseHttpGuestVmDriver {
 
   protected async waitForGuestReadyUnlocked(): Promise<VmStatus> {
     const deadline = Date.now() + 30_000;
-    while (Date.now() < deadline) {
-      const health = await this.fetchGuestHealth();
-      if (health?.waylandReady) {
-        if (!this.localMode) {
-          this.cleanupLauncherSecretFile();
-        }
-        let firewallActive = health.firewallActive;
-        let blockedCidrs = health.blockedCidrs;
-        if (!this.localMode) {
-          // Host-authoritative firewall push: always stream Hub's trusted HI0_EGRESS_FIREWALL_APPLY_PY
-          // via root stdin on boot/reconnect instead of relying solely on container-disk firewall.sh.
-          const fwStatus = await this.applyNetworkEgressPolicy(
-            this.egressPolicy ?? DEFAULT_NETWORK_EGRESS_POLICY,
-          );
-          if (fwStatus.ok) {
-            firewallActive = fwStatus.firewallActive;
-            if (fwStatus.blockedCidrs && fwStatus.blockedCidrs.length > 0) {
-              blockedCidrs = fwStatus.blockedCidrs;
-            }
-          } else {
-            firewallActive = false;
-            if (fwStatus.error) {
-              console.warn(`[hi0-vm] host-authoritative firewall push failed: ${fwStatus.error}`);
+    try {
+      while (Date.now() < deadline) {
+        const health = await this.fetchGuestHealth();
+        if (health?.waylandReady) {
+          if (!this.localMode) {
+            this.cleanupLauncherSecretFile();
+          }
+          let firewallActive = health.firewallActive;
+          let blockedCidrs = health.blockedCidrs;
+          if (!this.localMode) {
+            // Host-authoritative firewall push: always stream Hub's trusted HI0_EGRESS_FIREWALL_APPLY_PY
+            // via root stdin on boot/reconnect instead of relying solely on container-disk firewall.sh.
+            const fwStatus = await this.applyNetworkEgressPolicy(
+              this.egressPolicy ?? DEFAULT_NETWORK_EGRESS_POLICY,
+            );
+            if (fwStatus.ok) {
+              firewallActive = fwStatus.firewallActive;
+              if (fwStatus.blockedCidrs && fwStatus.blockedCidrs.length > 0) {
+                blockedCidrs = fwStatus.blockedCidrs;
+              }
+            } else {
+              firewallActive = false;
+              if (fwStatus.error) {
+                console.warn(`[hi0-vm] host-authoritative firewall push failed: ${fwStatus.error}`);
+              }
             }
           }
+          return this.recordCachedStatus({
+            runtime: this.runtime,
+            vmName: this.vmName,
+            image: this.image,
+            guestArch: this.guestArch,
+            vmRunning: true,
+            waylandReady: true,
+            firewallActive,
+            blockedCidrs,
+            ...(health.resources ? { resources: health.resources } : {}),
+            ...(health.gpu ? { gpu: health.gpu } : {}),
+            workspaceDir: this.workspaceDir,
+            linkedFolders: this.linkedFolders,
+            apps: health.apps,
+          });
         }
-        return this.recordCachedStatus({
-          runtime: this.runtime,
-          vmName: this.vmName,
-          image: this.image,
-          guestArch: this.guestArch,
-          vmRunning: true,
-          waylandReady: true,
-          firewallActive,
-          blockedCidrs,
-          ...(health.resources ? { resources: health.resources } : {}),
-          ...(health.gpu ? { gpu: health.gpu } : {}),
-          workspaceDir: this.workspaceDir,
-          linkedFolders: this.linkedFolders,
-          apps: health.apps,
-        });
+        await new Promise((r) => setTimeout(r, 250));
       }
-      await new Promise((r) => setTimeout(r, 250));
+    } finally {
+      if (!this.localMode) {
+        this.cleanupLauncherSecretFile();
+      }
     }
 
     return this.status();
@@ -1190,7 +1206,8 @@ export abstract class BaseHttpGuestVmDriver {
     if (this.localMode) {
       throw new Error('Container restart is disabled in cloud local mode');
     }
-    this.clearCachedStatus();
+    this.invalidateStatusCache();
+    this.resetShellDispatcher();
     await this.stopAndRemoveGuestUnlocked();
     return this.ensureRunningUnlocked();
   }
@@ -1202,9 +1219,7 @@ export abstract class BaseHttpGuestVmDriver {
   }
 
   protected clearCachedStatus(): void {
-    this.statusCacheEpoch += 1;
-    this.cachedStatus = null;
-    this.cachedStatusAt = 0;
+    this.invalidateStatusCache();
   }
 
   getCachedStatus(maxAgeMs = DEFAULT_STATUS_CACHE_TTL_MS): VmStatus | null {
@@ -1216,21 +1231,28 @@ export abstract class BaseHttpGuestVmDriver {
       return this.cachedStatus;
     }
     if (!this.pendingStatus) {
-      void this.status().catch(() => undefined);
+      void this.refreshStatus().catch(() => undefined);
     }
     return null;
   }
 
   async status(): Promise<VmStatus> {
+    if (this.cachedHealthyStatus && Date.now() < this.cachedHealthyStatus.expiresAt) {
+      return { ...this.cachedHealthyStatus.status };
+    }
+    return this.refreshStatus();
+  }
+
+  private async refreshStatus(): Promise<VmStatus> {
     if (this.pendingStatus) {
       return this.pendingStatus;
     }
 
-    const epoch = this.statusCacheEpoch;
+    const cacheGen = this.statusCacheGeneration;
     const job = (async (): Promise<VmStatus> => {
       const health = await this.fetchGuestHealth();
       if (health !== null) {
-        const result: VmStatus = {
+        const healthyStatus: VmStatus = {
           runtime: this.runtime,
           vmName: this.vmName,
           image: this.image,
@@ -1246,12 +1268,23 @@ export abstract class BaseHttpGuestVmDriver {
           apps: health.apps,
           ...(health.recentLaunchIssues?.length ? { recentLaunchIssues: health.recentLaunchIssues } : {}),
         };
-        if (this.statusCacheEpoch === epoch) {
-          this.recordCachedStatus(result);
+        if (this.statusCacheGeneration === cacheGen) {
+          this.recordCachedStatus(healthyStatus);
+          if (this.statusCacheTtlMs > 0 && healthyStatus.waylandReady) {
+            this.cachedHealthyStatus = {
+              status: healthyStatus,
+              expiresAt: Date.now() + this.statusCacheTtlMs,
+            };
+          } else {
+            this.cachedHealthyStatus = null;
+          }
         }
-        return result;
+        return { ...healthyStatus };
       }
 
+      if (this.statusCacheGeneration === cacheGen) {
+        this.cachedHealthyStatus = null;
+      }
       const running = await this.isVmRunning();
       const result: VmStatus = {
         runtime: this.runtime,
@@ -1266,7 +1299,7 @@ export abstract class BaseHttpGuestVmDriver {
         linkedFolders: this.linkedFolders,
         apps: DEFAULT_APPS,
       };
-      if (this.statusCacheEpoch === epoch) {
+      if (this.statusCacheGeneration === cacheGen) {
         this.recordCachedStatus(result);
       }
       return result;
@@ -1294,7 +1327,7 @@ export abstract class BaseHttpGuestVmDriver {
         user: 'root',
         interactive: false,
       });
-      await execFileAsync(spec.command, spec.args, { env: spec.env, timeout: 4_000 }).catch(() => undefined);
+      await execHostCommand(spec.command, spec.args, { env: spec.env, timeout: 4_000 }).catch(() => undefined);
     } catch {
       // Non-fatal
     }
@@ -1308,7 +1341,7 @@ export abstract class BaseHttpGuestVmDriver {
         user: 'root',
         interactive: false,
       });
-      await execFileAsync(spec.command, spec.args, { env: spec.env, timeout: 4_000 });
+      await execHostCommand(spec.command, spec.args, { env: spec.env, timeout: 4_000 });
       this.shellPromptApplied = true;
     } catch {
       // Non-fatal; retry on next terminal launch
@@ -1452,6 +1485,26 @@ export abstract class BaseHttpGuestVmDriver {
       typeof options.maxBytes === 'number' && Number.isFinite(options.maxBytes) && options.maxBytes > 0
         ? Math.min(64 * 1024 * 1024, Math.floor(options.maxBytes))
         : 4 * 1024 * 1024;
+
+    if (!this.localMode && this.canUsePersistentShellDispatcher()) {
+      try {
+        return await this.getOrCreateShellDispatcher().execute(command, {
+          cwd: resolvedCwd,
+          timeoutMs,
+          maxBytes,
+          stdin: options.stdin,
+          signal: options.signal,
+          onChunk: options.onChunk,
+        });
+      } catch (err) {
+        if (!(err instanceof ShellDispatcherBootError)) {
+          throw err;
+        }
+        this.invalidateStatusCache();
+        // Fall back cleanly to direct guest shell exec (still strictly inside container/WSL, never host).
+      }
+    }
+
     const hasStdin = options.stdin !== undefined;
     const stdioMode: ['pipe' | 'ignore', 'pipe', 'pipe'] = [
       hasStdin ? 'pipe' : 'ignore',
@@ -1459,6 +1512,7 @@ export abstract class BaseHttpGuestVmDriver {
       'pipe',
     ];
     const usePosixProcessGroup = this.localMode && process.platform !== 'win32';
+    const execToken = this.localMode ? null : randomBytes(12).toString('hex');
 
     return new Promise<ShellExecResult>((resolveResult) => {
       const child = this.localMode
@@ -1505,7 +1559,7 @@ export abstract class BaseHttpGuestVmDriver {
             });
           })()
         : (() => {
-            const spec = this.buildShellExecSpec(command, resolvedCwd);
+            const spec = this.buildShellExecSpec(command, resolvedCwd, execToken ?? undefined);
             return spawn(spec.command, spec.args, {
               env: spec.env ?? this.env(),
               stdio: stdioMode,
@@ -1524,8 +1578,101 @@ export abstract class BaseHttpGuestVmDriver {
       let timedOut = false;
       let cancelled = false;
       let settled = false;
+      let killStarted = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let postKillTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const decodeCollected = () => {
+        if (outDecoder) {
+          const rem = outDecoder.end();
+          if (rem) options.onChunk?.('stdout', rem);
+        }
+        if (errDecoder) {
+          const rem = errDecoder.end();
+          if (rem) options.onChunk?.('stderr', rem);
+        }
+        const rawOut = Buffer.concat(outChunks);
+        const rawErr = Buffer.concat(errChunks);
+        const safeOut = stdoutTruncated ? trimIncompleteUtf8Tail(rawOut) : rawOut;
+        const safeErr = stderrTruncated ? trimIncompleteUtf8Tail(rawErr) : rawErr;
+        return {
+          stdout: safeOut.toString('utf8'),
+          stderr: safeErr.toString('utf8'),
+        };
+      };
+
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (postKillTimer) {
+          clearTimeout(postKillTimer);
+          postKillTimer = null;
+        }
+        if (options.signal) {
+          options.signal.removeEventListener('abort', onAbort);
+        }
+      };
+
+      const settleClosed = (code: number | null) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const { stdout, stderr } = decodeCollected();
+        resolveResult({
+          exitCode: cancelled ? 130 : timedOut ? 124 : typeof code === 'number' ? code : 1,
+          stdout,
+          stderr: cancelled
+            ? `${stderr}${stderr ? '\n' : ''}Job cancelled`
+            : timedOut
+              ? `${stderr}${stderr ? '\n' : ''}Command timed out after ${timeoutMs}ms`
+              : stderr,
+          ...(stdoutTruncated ? { stdoutTruncated: true } : {}),
+          ...(stderrTruncated ? { stderrTruncated: true } : {}),
+          cwd: resolvedCwd,
+          user: 'guiuser',
+        });
+      };
+
+      const spawnGuestGroupKill = () => {
+        if (this.localMode || !execToken) return;
+        let killSpec: GuestExecSpec | null = null;
+        try {
+          killSpec = this.buildShellKillExecSpec(execToken);
+        } catch {
+          return;
+        }
+        if (!killSpec) return;
+        try {
+          const killer = spawn(killSpec.command, killSpec.args, {
+            env: killSpec.env ?? this.env(),
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+          killer.on('error', () => {
+            // Ignore missing binary or transient container exec errors during best-effort cleanup
+          });
+          const killerTimeout = setTimeout(() => {
+            try {
+              killer.kill('SIGKILL');
+            } catch {
+              // Ignore
+            }
+          }, 5_000);
+          killerTimeout.unref();
+          killer.on('exit', () => {
+            clearTimeout(killerTimeout);
+          });
+          killer.unref();
+        } catch {
+          // Best-effort guest PGID cleanup
+        }
+      };
 
       const killChild = () => {
+        if (killStarted) return;
+        killStarted = true;
         if (usePosixProcessGroup && child.pid) {
           const pgid = -child.pid;
           try {
@@ -1542,8 +1689,36 @@ export abstract class BaseHttpGuestVmDriver {
               }
             }
           }, 400).unref();
+        } else {
+          spawnGuestGroupKill();
         }
         killProcessTree(child);
+
+        const graceMs = Math.max(50, this.shellPostKillGraceMs);
+        postKillTimer = setTimeout(() => {
+          if (settled) return;
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // Ignore already exited child
+          }
+          try {
+            child.stdin?.destroy();
+          } catch {
+            // Ignore
+          }
+          try {
+            child.stdout?.destroy();
+          } catch {
+            // Ignore
+          }
+          try {
+            child.stderr?.destroy();
+          } catch {
+            // Ignore
+          }
+          settleClosed(null);
+        }, graceMs);
       };
 
       const onAbort = () => {
@@ -1558,17 +1733,10 @@ export abstract class BaseHttpGuestVmDriver {
         }
       }
 
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         timedOut = true;
         killChild();
       }, timeoutMs);
-
-      const cleanup = () => {
-        clearTimeout(timer);
-        if (options.signal) {
-          options.signal.removeEventListener('abort', onAbort);
-        }
-      };
 
       if (hasStdin && child.stdin) {
         child.stdin.on('error', () => {
@@ -1623,25 +1791,6 @@ export abstract class BaseHttpGuestVmDriver {
         }
       });
 
-      const decodeCollected = () => {
-        if (outDecoder) {
-          const rem = outDecoder.end();
-          if (rem) options.onChunk?.('stdout', rem);
-        }
-        if (errDecoder) {
-          const rem = errDecoder.end();
-          if (rem) options.onChunk?.('stderr', rem);
-        }
-        const rawOut = Buffer.concat(outChunks);
-        const rawErr = Buffer.concat(errChunks);
-        const safeOut = stdoutTruncated ? trimIncompleteUtf8Tail(rawOut) : rawOut;
-        const safeErr = stderrTruncated ? trimIncompleteUtf8Tail(rawErr) : rawErr;
-        return {
-          stdout: safeOut.toString('utf8'),
-          stderr: safeErr.toString('utf8'),
-        };
-      };
-
       child.on('error', (err) => {
         if (settled) return;
         settled = true;
@@ -1659,23 +1808,7 @@ export abstract class BaseHttpGuestVmDriver {
       });
 
       child.on('close', (code) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        const { stdout, stderr } = decodeCollected();
-        resolveResult({
-          exitCode: cancelled ? 130 : timedOut ? 124 : typeof code === 'number' ? code : 1,
-          stdout,
-          stderr: cancelled
-            ? `${stderr}${stderr ? '\n' : ''}Job cancelled`
-            : timedOut
-              ? `${stderr}${stderr ? '\n' : ''}Command timed out after ${timeoutMs}ms`
-              : stderr,
-          ...(stdoutTruncated ? { stdoutTruncated: true } : {}),
-          ...(stderrTruncated ? { stderrTruncated: true } : {}),
-          cwd: resolvedCwd,
-          user: 'guiuser',
-        });
+        settleClosed(code);
       });
     });
   }
@@ -1768,14 +1901,14 @@ export abstract class BaseHttpGuestVmDriver {
 
     try {
       const { stdout } = this.localMode
-        ? await execFileAsync('python3', ['-c', APP_ICON_PY_SCRIPT, cleanId], {
+        ? await execHostCommand('python3', ['-c', APP_ICON_PY_SCRIPT, cleanId], {
             env: this.env(),
             timeout: 8_000,
             maxBuffer: 2 * 1024 * 1024,
           })
         : await (async () => {
             const spec = this.buildGuestPythonExecSpec(APP_ICON_PY_SCRIPT, cleanId);
-            return execFileAsync(spec.command, spec.args, {
+            return execHostCommand(spec.command, spec.args, {
               env: spec.env ?? this.env(),
               timeout: 8_000,
               maxBuffer: 2 * 1024 * 1024,
@@ -1976,7 +2109,8 @@ export abstract class BaseHttpGuestVmDriver {
     if (this.localMode) {
       throw new Error('Container restart is disabled in cloud local mode');
     }
-    this.clearCachedStatus();
+    this.invalidateStatusCache();
+    this.resetShellDispatcher();
     this.shellPromptApplied = false;
     this.ensureHostDirs();
     await this.ensureSystemStarted();
@@ -1994,10 +2128,46 @@ export abstract class BaseHttpGuestVmDriver {
     if (this.localMode) {
       throw new Error('Container reset is disabled in cloud local mode');
     }
-    this.clearCachedStatus();
+    this.invalidateStatusCache();
+    this.resetShellDispatcher();
     await this.stopAndRemoveGuestUnlocked();
     return this.ensureRunningUnlocked();
   }
+}
+
+function extractContainerCliErrorText(err: unknown): string {
+  if (!err || typeof err !== 'object') {
+    return String(err ?? '');
+  }
+  const record = err as { message?: unknown; stderr?: unknown; stdout?: unknown };
+  const parts: string[] = [];
+  if (typeof record.message === 'string' && record.message.trim()) {
+    parts.push(record.message.trim());
+  }
+  if (typeof record.stderr === 'string' && record.stderr.trim()) {
+    parts.push(record.stderr.trim());
+  } else if (Buffer.isBuffer(record.stderr) && record.stderr.length > 0) {
+    parts.push(record.stderr.toString('utf8').trim());
+  }
+  if (typeof record.stdout === 'string' && record.stdout.trim()) {
+    parts.push(record.stdout.trim());
+  } else if (Buffer.isBuffer(record.stdout) && record.stdout.length > 0) {
+    parts.push(record.stdout.toString('utf8').trim());
+  }
+  return parts.join('\n') || String(err);
+}
+
+function isContainerNotFoundError(err: unknown): boolean {
+  if (err && typeof err === 'object' && (err as { code?: unknown }).code === 'ENOENT') {
+    return false;
+  }
+  const text = extractContainerCliErrorText(err);
+  if (/\b(?:command not found|executable file not found|no such file or directory)\b/i.test(text)) {
+    return false;
+  }
+  return /\b(?:no such container|not\s*found|does not exist|no container with name or id|cannot find|could(?:n't| not) find)\b/i.test(
+    text,
+  );
 }
 
 /**
@@ -2067,7 +2237,22 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     }
   }
 
-  protected async ensureGuestStartedUnlocked(): Promise<void> {
+  protected async removeContainerUnlocked(): Promise<void> {
+    try {
+      await this.execContainerCli([...this.removeCommandArgs, this.vmName], 15_000);
+    } catch (err) {
+      if (isContainerNotFoundError(err)) {
+        return;
+      }
+      const detail = extractContainerCliErrorText(err);
+      throw new Error(
+        `Failed to remove ${this.runtime} container "${this.vmName}" (${this.getContainerCliBin()} ${this.removeCommandArgs.join(' ')}): ${detail}`,
+        { cause: err },
+      );
+    }
+  }
+
+  protected async ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }> {
     const wasRunning = await this.isVmRunning();
     let already = wasRunning;
     if (already) {
@@ -2096,7 +2281,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
         }
       }
     }
-    if (already && !this.hasPersistedLauncherToken) {
+    if (already) {
       const existingHealth = await this.fetchGuestHealth();
       if (existingHealth === null) {
         already = false;
@@ -2106,15 +2291,11 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       try {
         await this.execContainerCli([...this.stopCommandArgs, this.vmName], 15_000);
       } catch {
-        // Ignore stop errors before forced remove
+        // Proceed to forced remove even if stop fails on a wedged or already-stopped container
       }
     }
     if (!already) {
-      try {
-        await this.execContainerCli([...this.removeCommandArgs, this.vmName], 15_000);
-      } catch {
-        // Ignore if not found
-      }
+      await this.removeContainerUnlocked();
       this.rotateLauncherToken();
       this.writeLauncherSecretFile();
       await this.refreshEgressProxyEndpoint();
@@ -2124,7 +2305,9 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
         this.cleanupLauncherSecretFile();
         throw err;
       }
+      return { recreated: true };
     }
+    return { recreated: false };
   }
 
   protected async restartGuestUnlocked(): Promise<void> {
@@ -2150,30 +2333,35 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
   }
 
   protected async stopAndRemoveGuestUnlocked(): Promise<void> {
-    this.clearCachedStatus();
+    this.invalidateStatusCache();
+    this.resetShellDispatcher();
     this.cleanupLauncherSecretFile();
     try {
       await this.execContainerCli([...this.stopCommandArgs, this.vmName], 20_000);
     } catch {
-      // Ignore if already stopped
+      // Proceed to forced remove even if stop fails on a wedged or already-stopped container
     }
-    try {
-      await this.execContainerCli([...this.removeCommandArgs, this.vmName], 15_000);
-    } catch {
-      // Ignore if already removed
-    }
+    await this.removeContainerUnlocked();
   }
 
   protected async removeStoppedGuestUnlocked(): Promise<void> {
-    this.clearCachedStatus();
-    try {
-      await this.execContainerCli([...this.removeCommandArgs, this.vmName], 15_000);
-    } catch {
-      // Ignore if container does not exist yet
-    }
+    this.invalidateStatusCache();
+    this.resetShellDispatcher();
+    await this.removeContainerUnlocked();
   }
 
-  protected buildShellExecSpec(command: string, resolvedCwd: string): GuestExecSpec {
+  protected override canUsePersistentShellDispatcher(): boolean {
+    return this.buildShellExecSpec === BaseOciContainerVmDriver.prototype.buildShellExecSpec;
+  }
+
+  protected buildShellExecSpec(
+    command: string,
+    resolvedCwd: string,
+    execToken?: string,
+  ): GuestExecSpec {
+    const shellArgv = execToken
+      ? buildGuestTrackedShellArgv(command, execToken)
+      : ['/bin/bash', '-lc', command];
     return {
       command: this.getContainerCliBin(),
       args: [
@@ -2183,7 +2371,21 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
         '-w',
         resolvedCwd,
         this.vmName,
-        ...buildGuestCapLockedUserExecArgs(['/bin/bash', '-lc', command]),
+        ...buildGuestCapLockedUserExecArgs(shellArgv),
+      ],
+      env: this.env(),
+    };
+  }
+
+  protected override buildShellKillExecSpec(execToken: string): GuestExecSpec {
+    return {
+      command: this.getContainerCliBin(),
+      args: [
+        'exec',
+        '-u',
+        'root',
+        this.vmName,
+        ...buildGuestCapLockedUserExecArgs(buildGuestShellKillArgv(execToken)),
       ],
       env: this.env(),
     };
@@ -2227,7 +2429,11 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
   }
 }
 
-export type AppleContainerExecFn = (args: string[], timeoutMs?: number) => Promise<string>;
+export type AppleContainerExecFn = (
+  args: string[],
+  timeoutMs?: number,
+  signal?: AbortSignal,
+) => Promise<string>;
 
 export interface AppleContainerVmDriverOptions extends VmDriverOptions {
   /** Optional runner override for unit testing. */
@@ -2236,8 +2442,8 @@ export interface AppleContainerVmDriverOptions extends VmDriverOptions {
 
 export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
   readonly runtime = 'apple-container' as const;
-  protected readonly stopCommandArgs = ['stop'] as const;
-  protected readonly removeCommandArgs = ['delete'] as const;
+  protected readonly stopCommandArgs = ['stop', '-t', '5'] as const;
+  protected readonly removeCommandArgs = ['delete', '--force'] as const;
   private readonly execContainerFn: AppleContainerExecFn;
 
   constructor(options: AppleContainerVmDriverOptions = {}) {
@@ -2247,11 +2453,12 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     });
     this.execContainerFn =
       options.execContainer ??
-      (async (args, timeoutMs = 60_000) => {
-        const { stdout } = await execFileAsync('container', args, {
+      (async (args, timeoutMs = 60_000, signal) => {
+        const { stdout } = await execHostCommand('container', args, {
           env: this.env(),
           timeout: timeoutMs,
           maxBuffer: 4 * 1024 * 1024,
+          signal,
         });
         return stdout;
       });
@@ -2261,11 +2468,32 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     return 'container';
   }
 
-  protected execContainerCli(args: string[], timeoutMs = 60_000): Promise<string> {
-    return this.execContainerFn(args, timeoutMs);
+  protected execContainerCli(
+    args: string[],
+    timeoutMs = 60_000,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    return this.execContainerFn(args, timeoutMs, signal);
   }
 
   buildContainerRunArgs(): string[] {
+    const launcherSecretDir = this.launcherToken ? this.getLauncherSecretDirPath() : null;
+    const coreMountPaths: Array<[string, string]> = [
+      ['workspaceDir', this.workspaceDir],
+      ['appsDir', this.appsDir],
+      ['userStateDir', this.userStateDir],
+    ];
+    if (launcherSecretDir) {
+      coreMountPaths.push(['launcherSecretDir', launcherSecretDir]);
+    }
+    for (const [label, hostPath] of coreMountPaths) {
+      if (/[,;\r\n\0]/.test(hostPath)) {
+        throw new Error(
+          `Invalid Apple Container mount path for ${label}: contains unsupported delimiter or control characters`,
+        );
+      }
+    }
+
     const args = [
       'run',
       '-d',
@@ -2294,17 +2522,29 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
       `type=virtiofs,source=${this.appsDir},target=/opt/hi0-apps`,
       '--mount',
       `type=virtiofs,source=${this.userStateDir},target=/var/lib/hi0-state`,
-      ...(this.launcherToken
+      ...(launcherSecretDir
         ? [
             '--mount',
-            `type=virtiofs,source=${this.getLauncherSecretDirPath()},target=/run/hi0-launcher-secrets,readonly`,
+            `type=virtiofs,source=${launcherSecretDir},target=/run/hi0-launcher-secrets,readonly`,
           ]
         : []),
     ];
     for (const folder of this.linkedFolders) {
       if (!folder.hostPath || !folder.mountName || !existsSync(folder.hostPath)) continue;
       // Reject characters that could inject options into Apple Container `--mount` CSV syntax
-      if (/[,;\r\n\0]/.test(folder.hostPath) || !/^[a-zA-Z0-9._-]+$/.test(folder.mountName)) {
+      if (
+        /[,;\r\n\0]/.test(folder.hostPath) ||
+        folder.mountName === '.' ||
+        folder.mountName === '..' ||
+        !/^[a-zA-Z0-9._-]+$/.test(folder.mountName)
+      ) {
+        continue;
+      }
+      try {
+        if (!statSync(folder.hostPath).isDirectory()) {
+          continue;
+        }
+      } catch {
         continue;
       }
       args.push(
@@ -2316,30 +2556,37 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     return args;
   }
 
-  async ensureSystemStarted(): Promise<void> {
+  async ensureSystemStarted(signal?: AbortSignal): Promise<void> {
     if (this.localMode) return;
+    signal?.throwIfAborted();
     try {
-      await this.execContainerCli(['system', 'status'], 10_000);
+      await this.execContainerCli(['system', 'status'], 10_000, signal);
       return;
-    } catch {
+    } catch (err) {
+      if (signal?.aborted) throw err;
       // System service is not running yet
     }
     let kernelPreinstalled = false;
     try {
       await ensureAppleContainerKernelFromMirror({
-        runContainer: (args, timeoutMs) => this.execContainerCli(args, timeoutMs),
+        signal,
+        runContainer: (args, timeoutMs, runSignal) =>
+          this.execContainerCli(args, timeoutMs, runSignal ?? signal),
       });
       kernelPreinstalled = true;
-    } catch {
+    } catch (err) {
+      if (signal?.aborted) throw err;
       // Fall back to Apple container's built-in upstream kernel download below
     }
+    signal?.throwIfAborted();
     const startFlag = kernelPreinstalled ? '--disable-kernel-install' : '--enable-kernel-install';
-    await this.execContainerCli(['system', 'start', startFlag], 180_000);
+    await this.execContainerCli(['system', 'start', startFlag], 180_000, signal);
   }
 
-  async loadImageArchive(tarPath: string): Promise<void> {
+  async loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void> {
     if (this.localMode) return;
-    await this.execContainerCli(['image', 'load', '-i', tarPath], 300_000);
+    signal?.throwIfAborted();
+    await this.execContainerCli(['image', 'load', '-i', tarPath], 300_000, signal);
   }
 
   async isVmRunning(): Promise<boolean> {
