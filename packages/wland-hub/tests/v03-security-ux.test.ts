@@ -809,7 +809,7 @@ test('P1-5: Update checker enforces pinned signature & blocks unsigned GitHub fa
     assert.ok(script.toLowerCase().includes(hash.toLowerCase()));
   }
   const preSectionMatch = script.match(
-    /\$preMsiHandled\s*=\s*\$false[\s\S]*?(?=if\s*\(-not\s+\$kernelOk\s+-and\s+-not\s+\$preMsiHandled\))/,
+    /if\s*\(-not\s+\$kernelOk\s+-and\s+\$preDownloadedMsi\.Length\s+-gt\s+0[\s\S]*?(?=if\s*\(-not\s+\$kernelOk\)\s*\{\r?\n\s+foreach\s*\(\$url\s+in\s+\$modernMsiUrls\))/,
   );
   assert.ok(preSectionMatch, 'Expected pre-downloaded MSI section in WSL install script');
   const preSection = preSectionMatch[0];
