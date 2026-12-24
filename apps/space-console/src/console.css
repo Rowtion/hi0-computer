@@ -721,7 +721,7 @@
   transform: translateX(-50%);
   width: min(460px, 80vw);
   height: 12px;
-  z-index: 4650;
+  z-index: var(--z-fullscreen-exit, 4270);
   display: flex;
   justify-content: center;
   align-items: flex-start;

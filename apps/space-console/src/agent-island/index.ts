@@ -7,6 +7,14 @@ export {
   type AgentActivityDrawerProps,
 } from './AgentActivityDrawer';
 export {
+  DesktopToastLayer,
+  shouldShowFullscreenExitZone,
+  type DesktopToastItem,
+  type DesktopToastLayerProps,
+  type DesktopToastOffset,
+  type FullscreenExitZoneGuardInput,
+} from './DesktopToastLayer';
+export {
   NeedsYouTray,
   countNeedsYouDecisions,
   isTrustedPhysicalEvent,

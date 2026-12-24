@@ -17,7 +17,7 @@
       "rawButtons": 9
     },
     "apps/space-console/src/agent-island/AgentActivityDrawer.tsx": {
-      "rawButtons": 19
+      "rawButtons": 18
     },
     "apps/space-console/src/agent-island/DynamicIslandConnectView.tsx": {
       "rawButtons": 11
