@@ -18,6 +18,7 @@ import { openInFinder } from '../settings/space-types';
 import { useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { useCopyFeedback } from '../lib/clipboard';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import {
   BINARY_OFFICE_EXTS,
   classifyWorkspaceFile,
@@ -630,17 +631,13 @@ function SpaceQuickLookOverlayBody({
     };
   }, [isOpen]);
 
-  // Keyboard shortcuts: Esc to dismiss, Tab focus containment, Left/Right arrows to flip through deliverables
+  useEscapeLayer(Boolean(activeMeta) && !deleteConfirmOpen, ESCAPE_LAYER_PRIORITY.QUICK_LOOK, onClose);
+
+  // Keyboard shortcuts: Tab focus containment, Left/Right arrows to flip through deliverables
   useEffect(() => {
     if (!activeMeta) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (deleteConfirmOpen) return;
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        ev.stopPropagation();
-        onClose();
-        return;
-      }
       if (ev.key === 'Tab') {
         const container = dialogRef.current;
         if (container) {
