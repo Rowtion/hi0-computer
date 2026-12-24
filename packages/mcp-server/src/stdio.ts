@@ -623,11 +623,8 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
         }
       });
 
-    if (isOutOfBandStdioRequest(msg)) {
+    if (isOutOfBandStdioRequest(msg) || isConcurrentReadOnlyMcpRequest(msg)) {
       void safeDispatch();
-    } else if (isConcurrentReadOnlyMcpRequest(msg)) {
-      const barrier = writeChain;
-      void barrier.then(safeDispatch).catch(() => {});
     } else {
       writeChain = writeChain.then(safeDispatch).catch(() => {});
     }
