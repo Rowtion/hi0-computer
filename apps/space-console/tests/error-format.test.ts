@@ -168,8 +168,8 @@ test('Settings and Onboarding views route raw errors and technical identifiers t
     resolve(consoleRoot, 'src/settings/UninstallSection.tsx'),
     'utf8',
   );
-  const resourcesSrc = readFileSync(
-    resolve(consoleRoot, 'src/settings/ResourcesSettingsSection.tsx'),
+  const networkSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/NetworkSettingsSection.tsx'),
     'utf8',
   );
   const externalRowSrc = readFileSync(
@@ -183,7 +183,7 @@ test('Settings and Onboarding views route raw errors and technical identifiers t
 
   for (const [name, src] of [
     ['UninstallSection.tsx', uninstallSrc],
-    ['ResourcesSettingsSection.tsx', resourcesSrc],
+    ['NetworkSettingsSection.tsx', networkSrc],
     ['ExternalAgentAccessRow.tsx', externalRowSrc],
     ['Hi0Onboarding.tsx', onboardingSrc],
   ] as const) {

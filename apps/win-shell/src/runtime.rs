@@ -808,7 +808,10 @@ pub fn spawn_hub_process(
         .stdout(Stdio::piped());
 
     // Expose installed app directory (containing Hi0.exe + runtime/) to enable Windows in-app self-update
+    // and wire the current executable as the Windows DPAPI secret vault helper for wland-hub.
     if let Ok(exe_path) = env::current_exe() {
+        cmd.env("HI0_SECRET_VAULT_HELPER", &exe_path)
+            .env("HI0_SECRET_VAULT_BACKEND", "windows-dpapi");
         if let Some(install_dir) = exe_path.parent() {
             if install_dir.join("runtime").is_dir() {
                 cmd.env("HI0_APP_BUNDLE_PATH", install_dir);

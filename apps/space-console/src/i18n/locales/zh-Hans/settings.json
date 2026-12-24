@@ -433,5 +433,12 @@
   "settings.support.documentation": "使用文档",
   "settings.support.documentationDesc": "在 hi0.app 查看指南与故障排查",
   "settings.support.reportIssue": "反馈问题",
-  "settings.support.reportIssueDesc": "在 GitHub Issues 提交问题反馈"
+  "settings.support.reportIssueDesc": "在 GitHub Issues 提交问题反馈",
+  "settings.cat.network": "网络与防火墙",
+  "settings.route.network": "网络与防火墙",
+  "settings.sidebar.networkSub": "出站防火墙与白名单",
+  "settings.network.desc": "管理出站联网策略与允许访问的域名白名单",
+  "settings.route.generalMaintenance": "维护与重置",
+  "settings.general.maintenanceTitle": "维护与重置",
+  "settings.general.maintenanceDesc": "清除浏览器登录态、重置容器环境或卸载 Hi0"
 }
