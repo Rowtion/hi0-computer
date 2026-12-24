@@ -15,6 +15,7 @@ import {
   Link2,
   Lock,
   Maximize2,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   RotateCw,
@@ -23,11 +24,19 @@ import {
   X,
 } from 'lucide-react';
 import { AppIcon } from '../AppIcon';
+import { ChromeButton } from '../ui';
 import type { GuestAppInfo } from '../app-catalog';
 import { t, useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
+import {
+  buildWindowActionMenuItems,
+  computeNudgedWindowRect,
+  computeResizedWindowRect,
+} from '../lib/window-actions';
+import type { ContextMenuState } from '../SystemContextMenu';
+import { computeSnapRect, type SnapSide } from '../window-layout';
 import {
   buildBrowserTabSnapshotUrl,
   isNewTabBrowserUrl,
@@ -135,10 +144,12 @@ export interface Hi0BrowserWindowProps {
   maximized: boolean;
   focused: boolean;
   agentControlActive?: boolean;
+  awaitingHuman?: boolean;
   zIndex: number;
   lastDownload?: HostBrowserDownloadNotice | null;
   contextMenu?: BrowserContextMenuState | null;
   onDismissContextMenu?: () => void;
+  onOpenContextMenu?: (menu: ContextMenuState) => void;
   viewportRef: React.RefObject<HTMLDivElement | null>;
   viewportSlot?: React.ReactNode;
   viewportOverlay?: React.ReactNode;
@@ -536,10 +547,12 @@ export function Hi0BrowserWindow({
   maximized,
   focused,
   agentControlActive = false,
+  awaitingHuman = false,
   zIndex,
   lastDownload = null,
   contextMenu = null,
   onDismissContextMenu,
+  onOpenContextMenu,
   viewportRef,
   viewportSlot,
   viewportOverlay,
@@ -2110,6 +2123,70 @@ export function Hi0BrowserWindow({
     return { left, top };
   })();
 
+  const windowActionsDisabled = agentControlActive || awaitingHuman;
+  const windowMenuBtnRef = useRef<HTMLButtonElement>(null);
+
+  const openWindowActionMenu = (anchor: { x: number; y: number }, triggerEl: HTMLElement | null) => {
+    if (windowActionsDisabled || !onOpenContextMenu) return;
+    const viewport = { width: window.innerWidth, height: window.innerHeight };
+    const snapBrowser = (side: SnapSide) => {
+      onFocus();
+      if (maximized) {
+        onToggleMaximize();
+      }
+      const snap = computeSnapRect(side, viewport);
+      const topShift = Math.min(34, Math.max(0, snap.y - 60));
+      onRectChange({
+        x: snap.x,
+        y: snap.y - topShift,
+        width: snap.width,
+        height: snap.height + topShift,
+      });
+    };
+    const nudgeBrowser = (dx: number, dy: number) => {
+      if (maximized) return;
+      onFocus();
+      onRectChange(
+        computeNudgedWindowRect(rect, dx, dy, viewport, {
+          minTop: 60,
+          minWidth: 320,
+          minHeight: 300,
+          bottomInset: 120,
+        }),
+      );
+    };
+    const resizeBrowser = (dw: number, dh: number) => {
+      if (maximized) return;
+      onFocus();
+      onRectChange(
+        computeResizedWindowRect(rect, dw, dh, viewport, {
+          minTop: 60,
+          minWidth: 320,
+          minHeight: 300,
+          bottomInset: 96,
+          sideInset: 8,
+        }),
+      );
+    };
+
+    onOpenContextMenu({
+      x: anchor.x,
+      y: anchor.y,
+      triggerEl,
+      ariaLabel: t('stage.window.actionsMenuAria'),
+      items: buildWindowActionMenuItems({
+        maximized,
+        t: (key) => t(key as Parameters<typeof t>[0]),
+        onSnap: snapBrowser,
+        onNudge: nudgeBrowser,
+        onResize: resizeBrowser,
+        onToggleMaximize,
+        onMinimize,
+        onClose: onCloseAll,
+      }),
+    });
+  };
+
   return (
     <div
       ref={winRef}
@@ -2136,6 +2213,20 @@ export function Hi0BrowserWindow({
           onDoubleClick={(ev) => {
             if ((ev.target as HTMLElement).closest('button, input, form')) return;
             onToggleMaximize();
+          }}
+          onKeyDown={(ev) => {
+            if (windowActionsDisabled || !onOpenContextMenu) return;
+            if (!((ev.shiftKey && ev.key === 'F10') || ev.key === 'ContextMenu')) return;
+            const target = ev.target as HTMLElement | null;
+            if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            const anchorEl = target ?? windowMenuBtnRef.current ?? ev.currentTarget;
+            const bounds = anchorEl.getBoundingClientRect();
+            openWindowActionMenu(
+              { x: Math.round(bounds.left), y: Math.round(bounds.bottom + 4) },
+              target ?? windowMenuBtnRef.current,
+            );
           }}
         >
           {showInstallGuide ? (
@@ -2350,6 +2441,27 @@ export function Hi0BrowserWindow({
             ) : null}
 
             <div className="hi0-win-controls">
+              {onOpenContextMenu ? (
+                <ChromeButton
+                  ref={windowMenuBtnRef}
+                  className="hi0-win-ghost hi0-win-ghost--menu"
+                  aria-label={t('stage.window.actionsMenuAria')}
+                  aria-haspopup="menu"
+                  title={t('stage.window.actionsMenuAria')}
+                  disabled={windowActionsDisabled}
+                  onPointerDown={(ev) => ev.stopPropagation()}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    const bounds = ev.currentTarget.getBoundingClientRect();
+                    openWindowActionMenu(
+                      { x: Math.round(bounds.left), y: Math.round(bounds.bottom + 4) },
+                      ev.currentTarget,
+                    );
+                  }}
+                >
+                  <MoreHorizontal size={13} strokeWidth={2} aria-hidden="true" />
+                </ChromeButton>
+              ) : null}
               {!spatialStageMode ? (
                 <button
                   type="button"

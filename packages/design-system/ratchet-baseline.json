@@ -43,7 +43,7 @@
       "rawInputs": 3
     },
     "apps/space-console/src/components/ShellWindowChrome.tsx": {
-      "rawButtons": 3
+      "rawButtons": 1
     },
     "apps/space-console/src/components/SpaceIdleHome.tsx": {
       "rawButtons": 4
