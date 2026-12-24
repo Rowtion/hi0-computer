@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import test from 'node:test';
 import type { ErrorCode, ToolResponse } from '@hi0/protocol';
 import { WebSocket } from 'ws';
@@ -336,7 +336,8 @@ test('guest-shell-jobs defers cancel completion until execShell settles, preserv
     assert.match(logData.stderr, /flushing-before-exit/);
     assert.match(logData.stderr, /Job cancelled/);
 
-    const logFile = readFileSync(join(workDir, 'out', 'logs', `${jobId}.log`), 'utf8');
+    const logFileName = basename((startRes as { ok: true; data: { logPath: string } }).data.logPath);
+    const logFile = readFileSync(join(workDir, 'out', 'logs', logFileName), 'utf8');
     assert.match(logFile, /flushing-before-exit/);
     assert.match(logFile, /Job cancelled/);
 
@@ -440,7 +441,8 @@ test('guest-shell-jobs preserves timeout stderr suffixes and clamps non-finite t
     });
     assert.equal((minLogRes as { ok: true; data: { stdout: string } }).data.stdout.length, 256);
 
-    const logFile = readFileSync(join(workDir, 'out', 'logs', `${jobId}.log`), 'utf8');
+    const logFileName = basename((startRes as { ok: true; data: { logPath: string } }).data.logPath);
+    const logFile = readFileSync(join(workDir, 'out', 'logs', logFileName), 'utf8');
     assert.match(logFile, /partial-err/);
     assert.match(logFile, /Command timed out after 5000ms/);
 

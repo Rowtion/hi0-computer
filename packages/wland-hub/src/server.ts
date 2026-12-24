@@ -2079,6 +2079,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
   devPortProxyRef = devPortProxy;
 
   const healGuestRelaysAfterVmRestart = () => {
+    shellRuns.cancelAllRunning();
+    mcpRuntime.close();
+    mcpRuntime = buildMcpRuntime(currentSpaceState.spaceDir);
     codeModeDispatcher?.reset();
     void getOrCreateCodeModeDispatcher()?.warmup();
     options.vm?.invalidateStatusCache?.();
@@ -4411,6 +4414,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
           options.bootstrap?.setVmReconfiguring?.(true);
           try {
             await options.vm.reset();
+            cachedAppsSnapshot = null;
+            iconStore.clear();
+            appliedQuota = { ...systemPreferences.resourceQuota };
+            healGuestRelaysAfterVmRestart();
           } finally {
             options.bootstrap?.setVmReconfiguring?.(false);
           }
