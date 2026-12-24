@@ -16,6 +16,7 @@ export const ESCAPE_LAYER_PRIORITY = {
 
 export interface EscapeStack {
   register: (priority: number, onDismiss: () => void) => () => void;
+  hasHigherLayer: (priority: number) => boolean;
   size: () => number;
 }
 
@@ -87,6 +88,12 @@ export function createEscapeStack(
         }
       };
     },
+    hasHigherLayer(priority: number) {
+      for (const entry of layers.values()) {
+        if (entry.priority > priority) return true;
+      }
+      return false;
+    },
     size() {
       return layers.size;
     },
@@ -94,6 +101,15 @@ export function createEscapeStack(
 }
 
 const defaultEscapeStack = createEscapeStack();
+
+/**
+ * Returns true if any currently active Escape layer has a strictly higher
+ * priority than `priority`, allowing Radix Dialogs to yield Escape to the
+ * top-most non-Radix or higher-priority overlay managed by `escape-stack`.
+ */
+export function hasHigherEscapeLayer(priority: number): boolean {
+  return defaultEscapeStack.hasHigherLayer(priority);
+}
 
 /**
  * Registers an active desktop overlay layer with the shared Escape coordinator.

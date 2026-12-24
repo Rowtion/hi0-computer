@@ -16,12 +16,16 @@ import {
 } from 'lucide-react';
 import {
   Button,
+  ChromeButton,
   Dialog,
   DialogContent,
   EmptyState,
+  OverlayDialog,
   StatusBadge,
+  ToggleButton,
   Tooltip,
   VisuallyHidden,
+  useLiveAnnouncer,
 } from './ui';
 import { MacScrollArea } from './components/MacScrollArea';
 import { ModalSuspenseFallback } from './components/ModalSuspenseFallback';
@@ -57,7 +61,7 @@ import type { QuickLookOriginRect } from './components/quick-look-helpers';
 import type { ViewportObstacleBox } from './components/spatial-browser-canvas';
 import { extOfName, normalizeWorkspaceRel } from './native-apps/activity-helpers';
 import { formatActivitySummary, type LocalizableActivitySummary } from './lib/activity-summary';
-import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from './lib/escape-stack';
+import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from './lib/escape-stack';
 import { isWindowsDesktopShell } from './lib/host-platform';
 import { useDocumentTitle } from './lib/use-document-title';
 import type { SpaceUploadBatchResult } from './lib/space-upload';
@@ -678,6 +682,7 @@ export function App() {
   });
   const [dockPeek, setDockPeek] = useState(false);
   const [fsBarPeek, setFsBarPeek] = useState(false);
+  const dockNavRef = useRef<HTMLElement>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsRequestedRoute, setSettingsRequestedRoute] = useState<{
     route: SettingsRouteId;
@@ -1663,7 +1668,6 @@ export function App() {
   useEffect(() => {
     if (launcherOpen) {
       setSearchQuery('');
-      requestAnimationFrame(() => searchInputRef.current?.focus());
     }
   }, [launcherOpen]);
 
@@ -2554,13 +2558,18 @@ export function App() {
 
   const openAppContextMenu = useCallback(
     (
-      ev: React.MouseEvent,
+      ev: React.MouseEvent | React.KeyboardEvent | null,
       item: GuestAppInfo,
       source: 'launcher' | 'dock',
       anchor?: { x: number; y: number },
+      triggerEl?: HTMLElement | null,
     ) => {
-      ev.preventDefault();
-      ev.stopPropagation();
+      if (controlState === 'AGENT_CONTROL' || controlState === 'AWAITING_HUMAN') {
+        ev?.preventDefault();
+        return;
+      }
+      ev?.preventDefault();
+      ev?.stopPropagation();
       const matched = findMatchingWindows(windows, item);
       const nativeId = mapRuntimeIdToNativeApp(item.id);
       const nativeState = nativeId ? nativeApps[nativeId] : null;
@@ -2657,16 +2666,23 @@ export function App() {
         );
       }
 
+      const mouseEv = ev && 'clientX' in ev ? ev : null;
+      const fallbackEl = triggerEl ?? (ev?.currentTarget instanceof HTMLElement ? ev.currentTarget : null);
+      const fallbackRect = fallbackEl?.getBoundingClientRect();
       setContextMenu({
-        x: anchor?.x ?? ev.clientX,
-        y: anchor?.y ?? ev.clientY,
+        x: anchor?.x ?? mouseEv?.clientX ?? Math.round(fallbackRect?.left ?? window.innerWidth / 2),
+        y: anchor?.y ?? mouseEv?.clientY ?? Math.round(fallbackRect?.top ?? window.innerHeight / 2),
         items,
+        triggerEl: fallbackEl,
+        ariaLabel: t('dock.itemMenuAria', { title: formatAppTitle(item, locale) }),
       });
     },
     [
       closeNativeApp,
+      controlState,
       uninstallingAppId,
       focusNativeApp,
+      locale,
       minimizeNativeApp,
       nativeApps,
       openNativeApp,
@@ -2677,24 +2693,16 @@ export function App() {
     ],
   );
 
-  const handleDesktopContextMenu = useCallback(
-    (ev: React.MouseEvent) => {
-      if (controlState === 'AGENT_CONTROL') {
-        ev.preventDefault();
+  const openDesktopContextMenu = useCallback(
+    (anchor: { x: number; y: number }, triggerEl?: HTMLElement | null) => {
+      if (controlState === 'AGENT_CONTROL' || controlState === 'AWAITING_HUMAN') {
         return;
       }
-      const target = ev.target instanceof HTMLElement ? ev.target : null;
-      if (
-        target?.closest(
-          '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-idle-home__panel, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
-        )
-      ) {
-        return;
-      }
-      ev.preventDefault();
       setContextMenu({
-        x: ev.clientX,
-        y: ev.clientY,
+        x: anchor.x,
+        y: anchor.y,
+        triggerEl: triggerEl ?? null,
+        ariaLabel: t('desktop.menu.openAria'),
         items: [
           {
             type: 'item',
@@ -2734,13 +2742,102 @@ export function App() {
     [
       controlState,
       desktopCustom,
-      openSettingsAt,
+      nextRandomWallpaper,
       refreshStatus,
       refreshWallpaper,
       t,
-      theme,
     ],
   );
+
+  const handleDesktopContextMenu = useCallback(
+    (ev: React.MouseEvent) => {
+      if (controlState === 'AGENT_CONTROL' || controlState === 'AWAITING_HUMAN') {
+        ev.preventDefault();
+        return;
+      }
+      const target = ev.target instanceof HTMLElement ? ev.target : null;
+      if (
+        target?.closest(
+          '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-idle-home__panel, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
+        )
+      ) {
+        return;
+      }
+      ev.preventDefault();
+      openDesktopContextMenu({ x: ev.clientX, y: ev.clientY }, target);
+    },
+    [controlState, openDesktopContextMenu],
+  );
+
+  // Guarded global keyboard shortcuts:
+  // - Shift+F10 / ContextMenu on desktop surface opens the desktop context menu anchored to focus.
+  // - Alt+Shift+D toggles dock visibility in fullscreen mode; Alt+Shift+F exits fullscreen.
+  useEffect(() => {
+    if (controlState === 'AGENT_CONTROL' || controlState === 'AWAITING_HUMAN') return;
+    const isEditable = (node: EventTarget | null): boolean => {
+      if (!(node instanceof HTMLElement)) return false;
+      const tag = node.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+      if (node.isContentEditable && !node.closest('.hi0-stage')) return true;
+      if (node.closest('input, textarea, select')) return true;
+      return false;
+    };
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (isEditable(ev.target) || isEditable(document.activeElement)) return;
+      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (active?.closest('[role="dialog"], .hi0-launcher, .hi0-ctx-menu')) return;
+
+      if (fullscreenWindow && ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
+        if (ev.code === 'KeyD') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          setDockPeek((prev) => {
+            const next = !prev;
+            if (next) {
+              requestAnimationFrame(() => {
+                dockNavRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+              });
+            }
+            return next;
+          });
+          return;
+        }
+        if (ev.code === 'KeyF') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          fullscreenWindow.setFullscreen(false);
+          return;
+        }
+      }
+
+      if ((ev.shiftKey && ev.key === 'F10') || ev.key === 'ContextMenu') {
+        const targetEl = active ?? (ev.target instanceof HTMLElement ? ev.target : null);
+        if (
+          targetEl?.closest(
+            '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-idle-home__panel, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
+          )
+        ) {
+          return;
+        }
+        ev.preventDefault();
+        ev.stopPropagation();
+        const bounds =
+          targetEl && targetEl !== document.body && targetEl !== document.documentElement
+            ? targetEl.getBoundingClientRect()
+            : null;
+        openDesktopContextMenu(
+          bounds
+            ? { x: Math.round(bounds.left), y: Math.round(bounds.bottom + 4) }
+            : { x: Math.round(window.innerWidth / 2 - 96), y: Math.round(window.innerHeight / 2 - 80) },
+          targetEl,
+        );
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [controlState, fullscreenWindow, openDesktopContextMenu]);
 
   const intelligentUiActions = useMemo<Hi0UiHostActionHandlers>(
     () => ({
@@ -3139,6 +3236,33 @@ export function App() {
     ) ||
     (latestExternalMcpSeenAt > 0 && Date.now() - latestExternalMcpSeenAt < 60_000);
   const ambientDynamicIslandHidden = !embedMode && !hasActiveExternalMcpClient;
+
+  const { announce } = useLiveAnnouncer();
+  const fallbackActivityPillVisible =
+    !ambientDynamicIslandHidden &&
+    !handoffVisible &&
+    !folderApprovalVisible &&
+    !liveStreamVisible &&
+    Boolean(agentActivity) &&
+    !hasActivityEntries;
+  const fallbackActivitySummary =
+    fallbackActivityPillVisible && agentActivity
+      ? formatActivitySummary(agentActivity, locale)
+      : null;
+  const lastFallbackActivityRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!fallbackActivitySummary) {
+      lastFallbackActivityRef.current = null;
+      return;
+    }
+    if (lastFallbackActivityRef.current === fallbackActivitySummary) return;
+    lastFallbackActivityRef.current = fallbackActivitySummary;
+    announce(fallbackActivitySummary, {
+      politeness: 'polite',
+      dedupeKey: 'stage-fallback-activity',
+      throttleMs: 1200,
+    });
+  }, [announce, fallbackActivitySummary]);
   const topBannerVisible =
     handoffVisible ||
     folderApprovalVisible ||
@@ -3574,6 +3698,7 @@ export function App() {
         onWaylandWindowFocus={handleStageWaylandWindowFocus}
         onWlandReady={handleStageWlandReady}
         onHostBrowserOpenReady={handleStageHostBrowserOpenReady}
+        onOpenContextMenu={setContextMenu}
         onBrowserCanvasSummaryChange={setBrowserCanvasSummary}
         floatingObstacleRect={orbObstacleRect}
         highlightedSourceUrl={hoveredStageUrl}
@@ -3741,7 +3866,6 @@ export function App() {
           />
         </>
       ) : null}
-
       {!setupModalOpen ? (
         <DesktopToastLayer
           toasts={toasts}
@@ -3749,10 +3873,11 @@ export function App() {
           onDismissToast={dismissToast}
         />
       ) : null}
-      {!ambientDynamicIslandHidden && !handoffVisible && !folderApprovalVisible && !liveStreamVisible && agentActivity && !hasActivityEntries ? (
-        <div className="hi0-stage-pill" role="status">
+      {/* Fallback quiet activity pill only when activity drawer has no entries yet */}
+      {fallbackActivityPillVisible && fallbackActivitySummary ? (
+        <div className="hi0-stage-pill">
           <span className="hi0-pill-dot hi0-pill-dot--agent" />
-          <span>{formatActivitySummary(agentActivity, locale)}</span>
+          <span>{fallbackActivitySummary}</span>
         </div>
       ) : null}
 
@@ -3883,11 +4008,34 @@ export function App() {
               data-visible={fsBarPeek}
               onMouseEnter={() => setFsBarPeek(true)}
               onMouseLeave={() => setFsBarPeek(false)}
+              onFocus={() => setFsBarPeek(true)}
+              onBlur={(ev) => {
+                if (!ev.currentTarget.contains(ev.relatedTarget as Node | null)) {
+                  setFsBarPeek(false);
+                }
+              }}
             >
               <div className="hi0-fs-exit-pill">
                 <span className="hi0-fs-exit-pill__title">
                   {fullscreenWindow.title || fullscreenWindow.appId || t('desktop.fullscreen.fallbackTitle')}
                 </span>
+                <ToggleButton
+                  pressed={dockPeek}
+                  className="hi0-fs-exit-pill__btn"
+                  onClick={() => {
+                    setDockPeek((prev) => {
+                      const next = !prev;
+                      if (next) {
+                        requestAnimationFrame(() => {
+                          dockNavRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+                        });
+                      }
+                      return next;
+                    });
+                  }}
+                >
+                  {dockPeek ? t('desktop.fullscreen.hideDock') : t('desktop.fullscreen.showDock')}
+                </ToggleButton>
                 <button
                   type="button"
                   className="hi0-fs-exit-pill__btn"
@@ -3915,6 +4063,24 @@ export function App() {
       ) : null}
       </DesktopWorkspaceTag>
 
+      {!agentStageMode && !fullscreenWindow && !setupModalOpen ? (
+        <ChromeButton
+          className="hi0-desktop-menu-btn"
+          aria-label={t('desktop.menu.openAria')}
+          aria-haspopup="menu"
+          title={t('desktop.menu.openAria')}
+          onClick={(ev) => {
+            const bounds = ev.currentTarget.getBoundingClientRect();
+            openDesktopContextMenu(
+              { x: Math.round(bounds.left), y: Math.round(bounds.top - 8) },
+              ev.currentTarget,
+            );
+          }}
+        >
+          <MoreHorizontal size={15} strokeWidth={2} aria-hidden="true" />
+        </ChromeButton>
+      ) : null}
+
       {/* Layer 3: Legacy Bottom Dock (Retired on desktop in favor of Form 1 Spotlight Command Capsule; kept only for MCP embed fallback) */}
       {!setupModalOpen ? (() => {
         const dockHidden =
@@ -3924,6 +4090,7 @@ export function App() {
           (Boolean(fullscreenWindow) && !dockPeek);
         return (
       <nav
+        ref={dockNavRef}
         className="hi0-dock"
         aria-label={t('dock.navAria')}
         data-hidden={dockHidden}
@@ -3934,6 +4101,14 @@ export function App() {
         }}
         onMouseLeave={() => {
           if (fullscreenWindow) setDockPeek(false);
+        }}
+        onFocus={() => {
+          if (fullscreenWindow) setDockPeek(true);
+        }}
+        onBlur={(ev) => {
+          if (fullscreenWindow && !ev.currentTarget.contains(ev.relatedTarget as Node | null)) {
+            setDockPeek(false);
+          }
         }}
       >
         {/* Section 1 (Left): Pinned Apps — Launchpad, Core & User-Pinned Apps, Settings */}
@@ -3964,24 +4139,56 @@ export function App() {
           const title = formatAppTitle(item, locale);
 
           return (
-            <Tooltip key={item.id} content={title}>
-              <button
-                type="button"
-                className="hi0-dock__item"
-                data-app={item.id}
-                data-kind={item.kind ?? 'desktop'}
-                data-open={isOpen}
-                data-focused={isFocused}
-                data-launching={isLaunching}
-                aria-label={title}
-                onMouseDown={(ev) => ev.preventDefault()}
-                onClick={() => handleDockAppClick(item)}
-                onContextMenu={(ev) => openAppContextMenu(ev, item, 'dock')}
+            <span key={item.id} className="hi0-dock__slot">
+              <Tooltip content={title}>
+                <button
+                  type="button"
+                  className="hi0-dock__item"
+                  data-app={item.id}
+                  data-kind={item.kind ?? 'desktop'}
+                  data-open={isOpen}
+                  data-focused={isFocused}
+                  data-launching={isLaunching}
+                  aria-label={title}
+                  onMouseDown={(ev) => ev.preventDefault()}
+                  onClick={() => handleDockAppClick(item)}
+                  onContextMenu={(ev) => openAppContextMenu(ev, item, 'dock', undefined, ev.currentTarget)}
+                  onKeyDown={(ev) => {
+                    if ((ev.shiftKey && ev.key === 'F10') || ev.key === 'ContextMenu') {
+                      const bounds = ev.currentTarget.getBoundingClientRect();
+                      openAppContextMenu(
+                        ev,
+                        item,
+                        'dock',
+                        { x: Math.round(bounds.left), y: Math.round(bounds.top - 8) },
+                        ev.currentTarget,
+                      );
+                    }
+                  }}
+                >
+                  <AppIcon app={item} size={26} />
+                  <span className="hi0-dock__dot" data-open={isOpen} aria-hidden="true" />
+                </button>
+              </Tooltip>
+              <ChromeButton
+                className="hi0-dock__item-menu"
+                aria-label={t('dock.itemMenuAria', { title })}
+                aria-haspopup="menu"
+                title={t('dock.itemMenuAria', { title })}
+                onClick={(ev) => {
+                  const bounds = ev.currentTarget.getBoundingClientRect();
+                  openAppContextMenu(
+                    ev,
+                    item,
+                    'dock',
+                    { x: Math.round(bounds.left), y: Math.round(bounds.top - 8) },
+                    ev.currentTarget,
+                  );
+                }}
               >
-                <AppIcon app={item} size={26} />
-                <span className="hi0-dock__dot" data-open={isOpen} aria-hidden="true" />
-              </button>
-            </Tooltip>
+                <MoreHorizontal size={11} strokeWidth={2.2} aria-hidden="true" />
+              </ChromeButton>
+            </span>
           );
         })}
 
@@ -4063,12 +4270,44 @@ export function App() {
                   aria-label={title}
                   onMouseDown={(ev) => ev.preventDefault()}
                   onClick={() => handleDockAppClick(item)}
-                  onContextMenu={(ev) => openAppContextMenu(ev, item, 'dock')}
+                  onContextMenu={(ev) => openAppContextMenu(ev, item, 'dock', undefined, ev.currentTarget)}
+                  onKeyDown={(ev) => {
+                    if ((ev.shiftKey && ev.key === 'F10') || ev.key === 'ContextMenu') {
+                      const bounds = ev.currentTarget.getBoundingClientRect();
+                      openAppContextMenu(
+                        ev,
+                        item,
+                        'dock',
+                        { x: Math.round(bounds.left), y: Math.round(bounds.top - 8) },
+                        ev.currentTarget,
+                      );
+                    }
+                  }}
                 >
                   <AppIcon app={item} size={26} />
                   <span className="hi0-dock__dot" data-open={isOpen} aria-hidden="true" />
                 </button>
               </Tooltip>
+              {!exiting ? (
+                <ChromeButton
+                  className="hi0-dock__item-menu"
+                  aria-label={t('dock.itemMenuAria', { title })}
+                  aria-haspopup="menu"
+                  title={t('dock.itemMenuAria', { title })}
+                  onClick={(ev) => {
+                    const bounds = ev.currentTarget.getBoundingClientRect();
+                    openAppContextMenu(
+                      ev,
+                      item,
+                      'dock',
+                      { x: Math.round(bounds.left), y: Math.round(bounds.top - 8) },
+                      ev.currentTarget,
+                    );
+                  }}
+                >
+                  <MoreHorizontal size={11} strokeWidth={2.2} aria-hidden="true" />
+                </ChromeButton>
+              ) : null}
             </span>
           );
         })}
@@ -4096,12 +4335,26 @@ export function App() {
       })() : null}
 
       {/* Layer 4: Frosted Glass Applications Launchpad */}
-      {launcherOpen ? (
+      <OverlayDialog
+        open={launcherOpen}
+        onOpenChange={setLauncherOpen}
+        aria-label={t('dock.launchpad')}
+        onEscapeKeyDown={(ev) => {
+          if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.LAUNCHER)) {
+            ev.preventDefault();
+          }
+        }}
+        onOpenAutoFocus={(ev) => {
+          ev.preventDefault();
+          searchInputRef.current?.focus({ preventScroll: true });
+        }}
+        onPointerDownOutside={(ev) => {
+          if (contextMenu) ev.preventDefault();
+        }}
+        asChild
+      >
         <div
           className="hi0-launcher"
-          role="dialog"
-          aria-modal="true"
-          aria-label={t('dock.launchpad')}
           onClick={(ev) => {
             if (ev.target === ev.currentTarget) {
               setLauncherOpen(false);
@@ -4144,17 +4397,19 @@ export function App() {
             </div>
 
             <MacScrollArea className="hi0-launcher__scroll">
-              {filteredLauncherApps.length === 0 && searchQuery.trim() ? (
-                <div className="hi0-launcher__empty">
-                  <EmptyState
-                    title={t('desktop.launcher.noMatchTitle')}
-                    icon={<Search size={20} />}
-                  />
-                </div>
-              ) : filteredLauncherApps.length === 0 ? (
-                <div className="hi0-launcher__empty-text">{t('desktop.launcher.emptyCategory')}</div>
-              ) : (
-                <div className="hi0-launcher__grid-wrap">
+              {(() => {
+                const panelBody =
+                  filteredLauncherApps.length === 0 && searchQuery.trim() ? (
+                    <div className="hi0-launcher__empty">
+                      <EmptyState
+                        title={t('desktop.launcher.noMatchTitle')}
+                        icon={<Search size={20} />}
+                      />
+                    </div>
+                  ) : filteredLauncherApps.length === 0 ? (
+                    <div className="hi0-launcher__empty-text">{t('desktop.launcher.emptyCategory')}</div>
+                  ) : (
+                    <div className="hi0-launcher__grid-wrap">
                   {(() => {
                     const renderTile = (item: GuestAppInfo) => {
                       const isBuiltinModal =
@@ -4232,11 +4487,13 @@ export function App() {
                     );
                   })()}
                 </div>
-              )}
+                  );
+                return panelBody;
+              })()}
             </MacScrollArea>
           </div>
         </div>
-      ) : null}
+      </OverlayDialog>
 
       {/* First-Party Native Full-Screen Historical Tasks Surface */}
       <SurfaceErrorBoundary

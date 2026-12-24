@@ -14,7 +14,7 @@ import {
   resolveHubErrorMessage,
   type HubApiError,
 } from '../lib/hub-response';
-import { Button, Checkbox } from '../ui';
+import { Button, Checkbox, useLiveAnnouncer } from '../ui';
 
 interface UninstallPlanResponse {
   ok: boolean;
@@ -65,6 +65,7 @@ export interface UninstallSectionProps {
 
 export function UninstallSection({ disabled = false, onUninstalled }: UninstallSectionProps) {
   const { t, tp, locale } = useI18n();
+  const { announce } = useLiveAnnouncer();
   const reducedMotion = useReducedMotion();
 
   const [open, setOpen] = useState(false);
@@ -118,6 +119,37 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
     setDoneMessage(null);
     void fetchPlan();
   }, [open, fetchPlan]);
+
+  useEffect(() => {
+    if (open && loadingPlan && !plan) {
+      announce(t('settings.general.uninstallLoading'), {
+        politeness: 'polite',
+        dedupeKey: 'uninstall-loading',
+      });
+    }
+  }, [announce, loadingPlan, open, plan, t]);
+
+  useEffect(() => {
+    if (planError) {
+      announce(resolveHubErrorMessage(planError, 'errors.api.uninstallPlanFailed'), {
+        politeness: 'assertive',
+      });
+    }
+  }, [announce, planError]);
+
+  useEffect(() => {
+    if (execError) {
+      announce(resolveHubErrorMessage(execError, 'errors.api.uninstallFailed'), {
+        politeness: 'assertive',
+      });
+    }
+  }, [announce, execError]);
+
+  useEffect(() => {
+    if (doneMessage) {
+      announce(doneMessage, { politeness: 'polite' });
+    }
+  }, [announce, doneMessage]);
 
   const anySelected =
     removeRuntime ||
@@ -299,7 +331,7 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
                   <span>{t('settings.general.uninstallLoading')}</span>
                 </div>
               ) : planError ? (
-                <div className="hi0-macset__uninstall-error-block" role="alert">
+                <div className="hi0-macset__uninstall-error-block">
                   <div className="hi0-macset__uninstall-error-row">
                     <span className="hi0-macset__uninstall-error">
                       {resolveHubErrorMessage(planError, 'errors.api.uninstallPlanFailed')}
@@ -439,7 +471,7 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
               ) : null}
 
               {execError ? (
-                <div className="hi0-macset__uninstall-error-block" role="alert">
+                <div className="hi0-macset__uninstall-error-block">
                   <div className="hi0-macset__uninstall-error">
                     {resolveHubErrorMessage(execError, 'errors.api.uninstallFailed')}
                   </div>
@@ -450,7 +482,7 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
                 </div>
               ) : null}
               {doneMessage ? (
-                <div className="hi0-macset__uninstall-done" role="status">
+                <div className="hi0-macset__uninstall-done">
                   {doneMessage}
                 </div>
               ) : null}

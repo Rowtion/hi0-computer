@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode } from 'react';
+import { forwardRef, type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode } from 'react';
 
 type VisuallyHiddenElement = 'span' | 'div' | 'h1' | 'h2' | 'p';
 
@@ -60,6 +60,18 @@ export function ToggleButton({
 }: ToggleButtonProps) {
   return <button type={type} aria-pressed={pressed} {...props} />;
 }
+
+type ChromeButtonProps = ButtonHTMLAttributes<HTMLButtonElement>;
+
+/**
+ * Minimal unstyled native button primitive for custom shell chrome controls
+ * (window action menus, dock item menus, host zoom trigger) with forwarded ref.
+ */
+export const ChromeButton = forwardRef<HTMLButtonElement, ChromeButtonProps>(
+  function ChromeButton({ type = 'button', ...props }, ref) {
+    return <button type={type} ref={ref} {...props} />;
+  },
+);
 
 interface ResourceMeterProps {
   /** Accessible name for the resource meter (e.g., "Memory Usage"). */
