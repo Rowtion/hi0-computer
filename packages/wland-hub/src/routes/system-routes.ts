@@ -15,6 +15,7 @@ import { promisify } from 'node:util';
 import type { MacAppUpdater } from '../app-updater.js';
 import type { DevPortProxyManager } from '../dev-port-proxy.js';
 import type { HostEgressProxy } from '../egress-proxy.js';
+import { runDoctor, type Hi0CliDeps } from '../hi0-cli.js';
 import type {
   NetworkEgressApplyStatus,
   NetworkEgressMode,
@@ -352,6 +353,8 @@ export function createSystemRouteHandler(deps: {
   hostMemoryGb: number;
   appUpdater: MacAppUpdater;
   checkForUpdate?: typeof checkForHi0Update;
+  runDoctor?: typeof runDoctor;
+  getDoctorDeps?: () => Hi0CliDeps;
   egressProxy: HostEgressProxy | null;
   spaceConfig: SpaceConfigManager | null;
   bootstrap?: RuntimeBootstrapManager;
@@ -629,6 +632,31 @@ export function createSystemRouteHandler(deps: {
         deps.sendJson(res, 200, { ok: true });
       } catch (err) {
         deps.sendJson(res, 400, { ok: false, error: (err as Error).message });
+      }
+      return true;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/system/doctor') {
+      const DOCTOR_TIMEOUT_MS = 12_000;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const doctorFn = deps.runDoctor ?? runDoctor;
+        const doctorDeps = deps.getDoctorDeps?.() ?? {};
+        const report = await Promise.race([
+          doctorFn(doctorDeps),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              reject(new Error('Doctor diagnostics timed out'));
+            }, DOCTOR_TIMEOUT_MS);
+          }),
+        ]);
+        deps.sendJson(res, 200, report);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const status = msg.includes('timed out') ? 504 : 500;
+        deps.sendJson(res, status, { ok: false, error: msg });
+      } finally {
+        if (timer) clearTimeout(timer);
       }
       return true;
     }
