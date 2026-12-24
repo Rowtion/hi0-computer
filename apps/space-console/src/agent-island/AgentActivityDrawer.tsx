@@ -34,7 +34,7 @@ import type {
   LiveActivityHierarchy,
   LiveWorkspaceOutput,
 } from '../types/activity';
-import { Button, ToggleButton, Tooltip } from '../ui';
+import { Button, ToggleButton, Tooltip, useLiveAnnouncer } from '../ui';
 import { ActivityTimeline } from './ActivityTimeline';
 import {
   DynamicIslandConnectView,
@@ -631,6 +631,36 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
             : isUnconnectedSystem
               ? 'unconnected'
               : 'idle';
+
+  const { announce } = useLiveAnnouncer();
+  const lastAlertAnnouncementRef = useRef<string | null>(null);
+  useEffect(() => {
+    const isNeedsYouMode = morphMode === 'needs-you' || morphMode === 'needs-you-pill';
+    if (isNeedsYouMode && activeBlockedDomain) {
+      const key = `egress-blocked:${activeBlockedDomain}`;
+      if (lastAlertAnnouncementRef.current !== key) {
+        lastAlertAnnouncementRef.current = key;
+        announce(t('drawer.state.blockedDomain', { domain: activeBlockedDomain }), {
+          politeness: 'assertive',
+          dedupeKey: key,
+        });
+      }
+      return;
+    }
+    if (isNeedsYouMode && isBlocked && blockedNotice) {
+      const summary = formatActivitySummary(blockedNotice, locale);
+      const key = `alert:${summary}`;
+      if (lastAlertAnnouncementRef.current !== key) {
+        lastAlertAnnouncementRef.current = key;
+        announce(t('drawer.requestSummary', { summary }), {
+          politeness: 'assertive',
+          dedupeKey: key,
+        });
+      }
+      return;
+    }
+    lastAlertAnnouncementRef.current = null;
+  }, [activeBlockedDomain, announce, blockedNotice, isBlocked, locale, morphMode, t]);
 
   const targetWidth: number | 'auto' =
     morphMode === 'expanded'

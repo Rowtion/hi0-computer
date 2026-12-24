@@ -22,6 +22,7 @@ import {
   StatusBadge,
   Tooltip,
   VisuallyHidden,
+  useLiveAnnouncer,
 } from './ui';
 import { MacScrollArea } from './components/MacScrollArea';
 import { ModalSuspenseFallback } from './components/ModalSuspenseFallback';
@@ -3139,6 +3140,33 @@ export function App() {
     ) ||
     (latestExternalMcpSeenAt > 0 && Date.now() - latestExternalMcpSeenAt < 60_000);
   const ambientDynamicIslandHidden = !embedMode && !hasActiveExternalMcpClient;
+
+  const { announce } = useLiveAnnouncer();
+  const fallbackActivityPillVisible =
+    !ambientDynamicIslandHidden &&
+    !handoffVisible &&
+    !folderApprovalVisible &&
+    !liveStreamVisible &&
+    Boolean(agentActivity) &&
+    !hasActivityEntries;
+  const fallbackActivitySummary =
+    fallbackActivityPillVisible && agentActivity
+      ? formatActivitySummary(agentActivity, locale)
+      : null;
+  const lastFallbackActivityRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!fallbackActivitySummary) {
+      lastFallbackActivityRef.current = null;
+      return;
+    }
+    if (lastFallbackActivityRef.current === fallbackActivitySummary) return;
+    lastFallbackActivityRef.current = fallbackActivitySummary;
+    announce(fallbackActivitySummary, {
+      politeness: 'polite',
+      dedupeKey: 'stage-fallback-activity',
+      throttleMs: 1200,
+    });
+  }, [announce, fallbackActivitySummary]);
   const topBannerVisible =
     handoffVisible ||
     folderApprovalVisible ||
@@ -3741,7 +3769,6 @@ export function App() {
           />
         </>
       ) : null}
-
       {!setupModalOpen ? (
         <DesktopToastLayer
           toasts={toasts}
@@ -3749,10 +3776,11 @@ export function App() {
           onDismissToast={dismissToast}
         />
       ) : null}
-      {!ambientDynamicIslandHidden && !handoffVisible && !folderApprovalVisible && !liveStreamVisible && agentActivity && !hasActivityEntries ? (
-        <div className="hi0-stage-pill" role="status">
+      {/* Fallback quiet activity pill only when activity drawer has no entries yet */}
+      {fallbackActivityPillVisible && fallbackActivitySummary ? (
+        <div className="hi0-stage-pill">
           <span className="hi0-pill-dot hi0-pill-dot--agent" />
-          <span>{formatActivitySummary(agentActivity, locale)}</span>
+          <span>{fallbackActivitySummary}</span>
         </div>
       ) : null}
 

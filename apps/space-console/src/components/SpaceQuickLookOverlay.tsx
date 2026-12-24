@@ -40,7 +40,7 @@ import {
 } from '../managed-agent/intelligent-ui-compiler';
 import { extractHi0UiCodeFromDeliverableText } from '../managed-agent/spatial-deliverable-store';
 import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/editor-render';
-import { Button, Dialog, DialogContent } from '../ui';
+import { Button, Dialog, DialogContent, useLiveAnnouncer } from '../ui';
 import { OverlayDragStrip } from './OverlayDragStrip';
 import {
   isIsolatedPreviewOriginUrl,
@@ -831,6 +831,79 @@ function SpaceQuickLookOverlayBody({
       ? activeXlsxSheets[Math.min(activeSheetIdx, activeXlsxSheets.length - 1)]
       : null;
 
+  const { announce } = useLiveAnnouncer();
+  const isDocKind = Boolean(
+    activeMeta &&
+      activeMeta.kind !== 'image' &&
+      activeMeta.kind !== 'pdf' &&
+      activeMeta.kind !== 'html' &&
+      activeMeta.kind !== 'spreadsheet',
+  );
+  const isPreviewLoading = Boolean(
+    activeMeta &&
+      ((activeMeta.kind === 'html' && htmlPreview.loading && htmlPreview.path === activeMeta.rel) ||
+        (activeMeta.kind === 'spreadsheet' && sheetState.loading && sheetState.path === activeMeta.rel) ||
+        (isDocKind && docState.loading && docState.path === activeMeta.rel)),
+  );
+  const previewErrorMessage = !activeMeta
+    ? null
+    : activeMeta.kind === 'html' &&
+        htmlPreview.path === activeMeta.rel &&
+        !htmlPreview.loading &&
+        !isolatedHtmlUrl &&
+        htmlPreview.fallbackText === null
+      ? htmlPreview.error || t('quickLook.loadFailed')
+      : activeMeta.kind === 'spreadsheet' &&
+          sheetState.path === activeMeta.rel &&
+          !sheetState.loading &&
+          sheetState.error
+        ? sheetState.error
+        : isDocKind && docState.path === activeMeta.rel && !docState.loading && docState.error
+          ? docState.error
+          : null;
+  const isPreviewEmpty = Boolean(
+    activeMeta &&
+      !isPreviewLoading &&
+      !previewErrorMessage &&
+      ((activeMeta.kind === 'spreadsheet' &&
+        sheetState.path === activeMeta.rel &&
+        (!activeSheet || activeSheet.rows.length === 0)) ||
+        (isDocKind && docState.path === activeMeta.rel && docState.text === '')),
+  );
+
+  const lastQuickLookAnnouncementRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!activeMeta) {
+      lastQuickLookAnnouncementRef.current = null;
+      return;
+    }
+    if (previewErrorMessage) {
+      const key = `error:${activeMeta.rel}:${previewErrorMessage}`;
+      if (lastQuickLookAnnouncementRef.current !== key) {
+        lastQuickLookAnnouncementRef.current = key;
+        announce(previewErrorMessage, { politeness: 'assertive', dedupeKey: key });
+      }
+      return;
+    }
+    if (isPreviewLoading) {
+      const key = `loading:${activeMeta.rel}`;
+      if (lastQuickLookAnnouncementRef.current !== key) {
+        lastQuickLookAnnouncementRef.current = key;
+        announce(t('quickLook.loading'), { politeness: 'polite', dedupeKey: key });
+      }
+      return;
+    }
+    if (isPreviewEmpty) {
+      const key = `empty:${activeMeta.rel}`;
+      if (lastQuickLookAnnouncementRef.current !== key) {
+        lastQuickLookAnnouncementRef.current = key;
+        announce(t('quickLook.emptyFile'), { politeness: 'polite', dedupeKey: key });
+      }
+      return;
+    }
+    lastQuickLookAnnouncementRef.current = null;
+  }, [activeMeta, announce, isPreviewEmpty, isPreviewLoading, previewErrorMessage, t]);
+
   if (!activeMeta) return null;
 
   return (
@@ -1363,7 +1436,13 @@ function SpaceQuickLookOverlayBody({
             <button
               type="button"
               className="hi0-ql-tool-btn"
-              onClick={() => void copyPath(activeMeta.displayPath)}
+              onClick={() => {
+                void copyPath(activeMeta.displayPath).then((ok) => {
+                  if (ok) {
+                    announce(t('common.copied'), { politeness: 'polite' });
+                  }
+                });
+              }}
             >
               {copiedPath ? (
                 <Check size={13} aria-hidden="true" />
