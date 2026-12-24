@@ -2534,3 +2534,232 @@ test('resolveCdpEditCommands maps primary-modifier shortcuts and HostBrowserMana
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('HostBrowserManager.installTargetSecurityFence pipelines setup CDP commands before resuming', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-fence-pipeline-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'space', 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  const cdpPort = (wss.address() as { port: number }).port;
+
+  let activeSocket: import('ws').WebSocket | null = null;
+  const heldSessions = new Set(['S_FENCE', 'S_WORKER']);
+  const heldBySession = new Map<
+    string,
+    Array<{ id: number; method: string; respond: (payload: Record<string, unknown>) => void }>
+  >();
+
+  const waitForCondition = async (predicate: () => boolean, label: string, timeoutMs = 2_000): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out waiting for: ${label}`);
+      }
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
+
+  wss.on('connection', (ws) => {
+    activeSocket = ws;
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(String(raw)) as {
+        id: number;
+        method: string;
+        params?: Record<string, unknown>;
+        sessionId?: string;
+      };
+
+      if (msg.sessionId && heldSessions.has(msg.sessionId)) {
+        const list = heldBySession.get(msg.sessionId) ?? [];
+        list.push({
+          id: msg.id,
+          method: msg.method,
+          respond: (payload) => ws.send(JSON.stringify({ id: msg.id, ...payload })),
+        });
+        heldBySession.set(msg.sessionId, list);
+        return;
+      }
+
+      if (msg.method === 'Browser.getVersion') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: {
+              product: 'HeadlessChrome/136.0.0.0',
+              userAgent:
+                'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/136.0.0.0 Safari/537.36',
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.getTargets') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: {
+              targetInfos: [{ targetId: 'T1', type: 'page', title: 'Initial', url: 'about:blank' }],
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: 'S1' } }));
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    viewport: { width: 800, height: 600, dpr: 2 },
+    initialColorScheme: 'dark',
+    launchImpl: async (opts) => ({
+      binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+      pid: 22348,
+      wsUrl: `ws://127.0.0.1:${cdpPort}`,
+      debugPort: cdpPort,
+      profileDir: opts.profileDir,
+      process: {} as unknown as import('node:child_process').ChildProcess,
+      isAlive: () => true,
+      stop: async () => undefined,
+      onExit: () => () => undefined,
+    }),
+  });
+
+  try {
+    await mgr.ensureStarted();
+    const cdpSocket = activeSocket as import('ws').WebSocket | null;
+    assert.ok(cdpSocket, 'Expected active mock CDP WebSocket');
+
+    // 1. Page target with UA override + color scheme: all 9 setup commands must dispatch concurrently
+    cdpSocket.send(
+      JSON.stringify({
+        method: 'Target.attachedToTarget',
+        params: {
+          sessionId: 'S_FENCE',
+          targetInfo: { targetId: 'T_FENCE', type: 'page', title: 'Fence Test', url: 'https://example.com/' },
+          waitingForDebugger: true,
+        },
+      }),
+    );
+
+    const expectedPageSetupOrder = [
+      'Fetch.enable',
+      'Emulation.setUserAgentOverride',
+      'Target.setAutoAttach',
+      'Page.enable',
+      'Runtime.enable',
+      'Network.enable',
+      'Page.setInterceptFileChooserDialog',
+      'Emulation.setDeviceMetricsOverride',
+      'Emulation.setEmulatedMedia',
+    ];
+
+    await waitForCondition(
+      () => (heldBySession.get('S_FENCE')?.length ?? 0) === expectedPageSetupOrder.length,
+      'all 9 page setup commands dispatched concurrently without awaiting prior responses',
+    );
+
+    const pageCmds = heldBySession.get('S_FENCE')!;
+    assert.deepEqual(
+      pageCmds.map((c) => c.method),
+      expectedPageSetupOrder,
+      'Setup commands must be written in exact wire order',
+    );
+    assert.equal(
+      pageCmds.some((c) => c.method === 'Runtime.runIfWaitingForDebugger'),
+      false,
+      'Runtime.runIfWaitingForDebugger must not run while setup commands are still pending',
+    );
+
+    // Reject Network.enable and resolve everything except Fetch.enable; resume must still wait for Fetch.enable
+    for (const cmd of pageCmds) {
+      if (cmd.method === 'Fetch.enable') continue;
+      if (cmd.method === 'Network.enable') {
+        cmd.respond({ error: { code: -32000, message: 'simulated failure' } });
+      } else {
+        cmd.respond({ result: {} });
+      }
+    }
+
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(
+      pageCmds.some((c) => c.method === 'Runtime.runIfWaitingForDebugger'),
+      false,
+      'A single setup command rejection must not resume target while Fetch.enable is still in flight',
+    );
+
+    // Resolve Fetch.enable; Runtime.runIfWaitingForDebugger must now fire
+    pageCmds.find((c) => c.method === 'Fetch.enable')!.respond({ result: {} });
+
+    await waitForCondition(
+      () => pageCmds.some((c) => c.method === 'Runtime.runIfWaitingForDebugger'),
+      'Runtime.runIfWaitingForDebugger after all page setup commands settle',
+    );
+    pageCmds.find((c) => c.method === 'Runtime.runIfWaitingForDebugger')!.respond({ result: {} });
+
+    const internals = mgr as unknown as {
+      sessionReady: Map<string, Promise<void>>;
+      tabViewportSig: Map<string, string>;
+    };
+    await internals.sessionReady.get('S_FENCE');
+    assert.equal(
+      internals.tabViewportSig.get('T_FENCE'),
+      '800x600@2',
+      'tabViewportSig must update when Emulation.setDeviceMetricsOverride succeeds',
+    );
+
+    // 2. Non-page target (worker): only Fetch.enable + Emulation.setUserAgentOverride dispatch concurrently
+    cdpSocket.send(
+      JSON.stringify({
+        method: 'Target.attachedToTarget',
+        params: {
+          sessionId: 'S_WORKER',
+          targetInfo: { targetId: 'T_WORKER', type: 'worker', title: '', url: 'https://example.com/worker.js' },
+          waitingForDebugger: true,
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () => (heldBySession.get('S_WORKER')?.length ?? 0) === 2,
+      'worker setup commands dispatched concurrently',
+    );
+
+    const workerCmds = heldBySession.get('S_WORKER')!;
+    assert.deepEqual(
+      workerCmds.map((c) => c.method),
+      ['Fetch.enable', 'Emulation.setUserAgentOverride'],
+    );
+    assert.equal(
+      workerCmds.some((c) => c.method === 'Runtime.runIfWaitingForDebugger'),
+      false,
+    );
+
+    for (const cmd of workerCmds) {
+      cmd.respond({ result: {} });
+    }
+    await waitForCondition(
+      () => workerCmds.some((c) => c.method === 'Runtime.runIfWaitingForDebugger'),
+      'Runtime.runIfWaitingForDebugger for worker after setup settles',
+    );
+    workerCmds.find((c) => c.method === 'Runtime.runIfWaitingForDebugger')!.respond({ result: {} });
+    await internals.sessionReady.get('S_WORKER');
+    assert.equal(internals.tabViewportSig.has('T_WORKER'), false);
+  } finally {
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
