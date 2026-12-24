@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { fstatSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import test from 'node:test';
 import type { ErrorCode, ToolResponse } from '@hi0/protocol';
 import {
@@ -125,7 +125,7 @@ test('createGuestShellJobManager: background job writes log file and closes writ
     });
 
     assert.equal(startRes.ok, true);
-    const jobId = (startRes.data as { jobId: string }).jobId;
+    const { jobId, logPath } = startRes.data as { jobId: string; logPath: string };
     assert.equal(jobId, 'job-1');
 
     const cancelRes = await manager.executeShellTool({
@@ -140,7 +140,7 @@ test('createGuestShellJobManager: background job writes log file and closes writ
     resolveExec({ exitCode: 130, stdout: 'hello from bg job\n', stderr: 'Job cancelled', cwd: '/workspace', user: 'guiuser' });
     await new Promise((r) => setTimeout(r, 50));
 
-    const logContent = readFileSync(join(dir, 'out', 'logs', 'job-1.log'), 'utf8');
+    const logContent = readFileSync(join(dir, 'out', 'logs', basename(logPath)), 'utf8');
     assert.match(logContent, /\$ echo hi/);
     assert.match(logContent, /hello from bg job/);
   } finally {

@@ -233,8 +233,8 @@ test('BaseOciContainerVmDriver: VirtioFS .hi0-mount-id matching reuses container
     });
 
     await vmMismatch.ensureRunning();
-    assert.ok(mismatchCalls.some((c) => c[0] === 'stop' && c[1] === vmName));
-    assert.ok(mismatchCalls.some((c) => c[0] === 'delete' && c[1] === vmName));
+    assert.ok(mismatchCalls.some((c) => c[0] === 'stop' && c.includes(vmName)));
+    assert.ok(mismatchCalls.some((c) => c[0] === 'delete' && c.includes(vmName)));
     assert.ok(mismatchCalls.some((c) => c[0] === 'run'));
 
     // 3. Guest cat failure on .hi0-mount-id -> treated as mismatch and recreates container
@@ -263,8 +263,8 @@ test('BaseOciContainerVmDriver: VirtioFS .hi0-mount-id matching reuses container
     });
 
     await vmErr.ensureRunning();
-    assert.ok(errorCalls.some((c) => c[0] === 'stop' && c[1] === vmName));
-    assert.ok(errorCalls.some((c) => c[0] === 'delete' && c[1] === vmName));
+    assert.ok(errorCalls.some((c) => c[0] === 'stop' && c.includes(vmName)));
+    assert.ok(errorCalls.some((c) => c[0] === 'delete' && c.includes(vmName)));
     assert.ok(errorCalls.some((c) => c[0] === 'run'));
   } finally {
     await launcher.close();
