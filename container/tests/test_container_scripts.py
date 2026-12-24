@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import stat
@@ -480,6 +481,209 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 os.path.isfile(normal_file) and not os.path.islink(normal_file)
             )
             self.assertEqual(stat.S_IMODE(os.lstat(normal_file).st_mode), 0o600)
+
+    def test_entrypoint_wsl2_ldconfig_guarded_async_nvidia_smi_and_setpriv_checks(
+        self,
+    ) -> None:
+        res = subprocess.run(
+            ["sh", "-n", ENTRYPOINT_SH],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            res.returncode, 0, f"entrypoint.sh syntax check failed: {res.stderr}"
+        )
+
+        with open(ENTRYPOINT_SH, "r", encoding="utf-8") as f:
+            text = f.read()
+
+        # 1. Workspace permission checks & /dev/dxg probe use setpriv instead of PAM su
+        ws_start = text.index("run_as_user_check()")
+        ws_end = text.index("# Keep /dev/shm generous")
+        ws_block = text[ws_start:ws_end]
+        self.assertIn("setpriv --reuid=1000 --regid=1000 --init-groups --", ws_block)
+        self.assertIn("runuser -u", ws_block)
+        self.assertIn("can_rw_dir()", ws_block)
+        self.assertIn("can_rx_dir()", ws_block)
+        self.assertIn("_ws_fast_ok=", ws_block)
+        self.assertNotIn("su -s /bin/sh", ws_block)
+
+        gpu_start = text.index("# WSL2 DirectX 12 vGPU")
+        gpu_end = text.index("# Propagate Host Egress Proxy env")
+        gpu_block = text[gpu_start:gpu_end]
+        self.assertNotIn('"su"', gpu_block)
+        self.assertNotIn("su -s /bin/sh", gpu_block)
+        self.assertIn('"setpriv"', gpu_block)
+        self.assertIn('"--reuid=1000"', gpu_block)
+        self.assertIn('"--regid=1000"', gpu_block)
+        self.assertIn('"--init-groups"', gpu_block)
+
+        # 2. ldconfig is guarded by config change, cache presence/non-emptiness, and mtime checks
+        self.assertIn("_wsl_ldconf_changed=0", gpu_block)
+        self.assertIn("_wsl_ldconf_changed=1", gpu_block)
+        self.assertIn("[ ! -s /etc/ld.so.cache ]", gpu_block)
+        self.assertIn(
+            "[ /etc/ld.so.conf.d/hi0-wsl-gpu.conf -nt /etc/ld.so.cache ]", gpu_block
+        )
+        self.assertIn("[ /usr/lib/wsl/lib -nt /etc/ld.so.cache ]", gpu_block)
+
+        # Live behavioral test of the guarded ldconfig snippet
+        ld_start = gpu_block.index("if [ -d /usr/lib/wsl/lib ]; then")
+        ld_end = gpu_block.index("if [ -c /dev/dxg ]; then")
+        ld_snippet = gpu_block[ld_start:ld_end]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wsl_lib = os.path.join(tmp, "wsl-lib")
+            conf_file = os.path.join(tmp, "hi0-wsl-gpu.conf")
+            cache_file = os.path.join(tmp, "ld.so.cache")
+            marker_file = os.path.join(tmp, "ldconfig.calls")
+            os.makedirs(wsl_lib, exist_ok=True)
+
+            rewritten = (
+                ld_snippet.replace("/usr/lib/wsl/lib", wsl_lib)
+                .replace("/etc/ld.so.conf.d/hi0-wsl-gpu.conf", conf_file)
+                .replace("/etc/ld.so.cache", cache_file)
+            )
+            stub_ldconfig = (
+                f'ldconfig() {{ printf "1\\n" >> "{marker_file}"; '
+                f'printf "cache" > "{cache_file}"; }}\n'
+            )
+
+            def _run_ld_guard() -> int:
+                if os.path.exists(marker_file):
+                    os.unlink(marker_file)
+                proc = subprocess.run(
+                    ["sh", "-eu", "-c", stub_ldconfig + rewritten],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                if not os.path.exists(marker_file):
+                    return 0
+                with open(marker_file, "r", encoding="utf-8") as mf:
+                    return len(mf.readlines())
+
+            # First run: conf and cache missing -> ldconfig must run
+            self.assertEqual(_run_ld_guard(), 1)
+
+            # Set cache mtime newer than both conf and wsl_lib -> ldconfig must be skipped
+            os.utime(wsl_lib, (1_700_000_000, 1_700_000_000))
+            os.utime(conf_file, (1_700_000_000, 1_700_000_000))
+            os.utime(cache_file, (1_700_000_100, 1_700_000_100))
+            self.assertEqual(_run_ld_guard(), 0)
+
+            # Update wsl_lib mtime newer than cache (driver update) -> ldconfig must run
+            os.utime(wsl_lib, (1_700_000_200, 1_700_000_200))
+            self.assertEqual(_run_ld_guard(), 1)
+
+            # Empty cache file -> ldconfig must run
+            with open(cache_file, "w", encoding="utf-8") as cf:
+                cf.write("")
+            os.utime(cache_file, (1_700_000_300, 1_700_000_300))
+            self.assertEqual(_run_ld_guard(), 1)
+
+        # 3. nvidia-smi runs asynchronously in a detached capability-dropped helper with atomic replace
+        probe_py_end = gpu_block.index("\nPY\n")
+        probe_py = gpu_block[:probe_py_end]
+        async_block = gpu_block[probe_py_end:]
+
+        self.assertNotIn("nvidia-smi", probe_py)
+        self.assertIn("adapter = None", probe_py)
+        self.assertIn("os.replace(tmp_path, gpu_json)", probe_py)
+
+        self.assertIn(
+            "setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-all --bounding-set=-all --",
+            async_block,
+        )
+        self.assertIn(
+            "env -u HI0_LAUNCHER_TOKEN -u _HI0_STDIN_LAUNCHER_TOKEN", async_block
+        )
+        self.assertIn('"--query-gpu=name"', async_block)
+        self.assertIn('"--format=csv,noheader"', async_block)
+        self.assertIn("timeout=2.0", async_block)
+        self.assertIn("os.replace(tmp_path, gpu_json)", async_block)
+        self.assertIn("</dev/null >/dev/null 2>&1 &", async_block)
+
+        # Live behavioral test of the async nvidia-smi helper Python body
+        helper_match = re.search(
+            r"python3 -c '\n(.*?)\n' /usr/lib/wsl/lib/nvidia-smi",
+            async_block,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(helper_match)
+        assert helper_match is not None
+        helper_code = helper_match.group(1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gpu_json = os.path.join(tmp, "gpu.json")
+            base_payload = {
+                "mode": "auto",
+                "available": True,
+                "active": True,
+                "backend": "d3d12",
+                "device": "/dev/dxg",
+                "wslLibDir": "/usr/lib/wsl/lib",
+                "cudaAvailable": True,
+                "adapter": None,
+                "reason": None,
+            }
+            with open(gpu_json, "w", encoding="utf-8") as gf:
+                json.dump(base_payload, gf, indent=2)
+
+            # Case A: mock nvidia-smi returns a >120 char adapter name -> truncated and atomically replaced
+            long_name = "NVIDIA GeForce RTX 4090 " + ("X" * 130)
+            mock_smi = os.path.join(tmp, "nvidia-smi")
+            with open(mock_smi, "w", encoding="utf-8") as mf:
+                mf.write(f"#!/bin/sh\nprintf '%s\\n' '{long_name}'\n")
+            os.chmod(mock_smi, 0o755)
+
+            run_ok = subprocess.run(
+                ["python3", "-c", helper_code, mock_smi, gpu_json],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(run_ok.returncode, 0, run_ok.stderr)
+            with open(gpu_json, "r", encoding="utf-8") as gf:
+                updated = json.load(gf)
+            self.assertEqual(updated["adapter"], long_name[:120])
+            self.assertEqual(len(updated["adapter"]), 120)
+            for key in (
+                "mode",
+                "available",
+                "active",
+                "backend",
+                "device",
+                "wslLibDir",
+                "cudaAvailable",
+                "reason",
+            ):
+                self.assertEqual(updated[key], base_payload[key])
+
+            # Case B: failing nvidia-smi leaves gpu.json intact with adapter=None
+            with open(gpu_json, "w", encoding="utf-8") as gf:
+                json.dump(base_payload, gf, indent=2)
+            with open(mock_smi, "w", encoding="utf-8") as mf:
+                mf.write("#!/bin/sh\nexit 1\n")
+            os.chmod(mock_smi, 0o755)
+
+            run_fail = subprocess.run(
+                ["python3", "-c", helper_code, mock_smi, gpu_json],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(run_fail.returncode, 0, run_fail.stderr)
+            with open(gpu_json, "r", encoding="utf-8") as gf:
+                unchanged = json.load(gf)
+            self.assertIsNone(unchanged["adapter"])
+            self.assertEqual(unchanged, base_payload)
 
 
 if __name__ == "__main__":
