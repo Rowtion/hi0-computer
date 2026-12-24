@@ -204,7 +204,7 @@ PY
       ]);
       if (typeof srv.createHubServer !== "function") throw new Error("missing createHubServer");
       if (typeof mcp !== "object" || !mcp) throw new Error("missing mcp-server export");
-      const ok = managed.smokeTestInteractiveHtmlApp("<!doctype html><html><body><canvas></canvas><script>1+1</script></body></html>");
+      const ok = await managed.smokeTestInteractiveHtmlApp("<!doctype html><html><body><canvas></canvas><script>1+1</script></body></html>");
       if (!ok || !ok.ok) throw new Error("bundled smokeTestInteractiveHtmlApp failed: " + JSON.stringify(ok));
       // Boot a real ephemeral Hub on port:0 using the bundled Node binary to catch runtime incompatibilities (e.g. SQLite modules) at build time
       const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hi0-bundle-boot-"));
