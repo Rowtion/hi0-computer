@@ -506,9 +506,18 @@ test('P0-4, P1-4 & P2-3: workspace_files readOnly enforcement, .hi0 & out/logs s
         apps: [],
       }),
       launchApp: async () => ({ ok: true }),
+      reset: async () => ({
+        runtime: 'apple-container',
+        vmName: 'hi0-test',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        workspaceDir: wsDir,
+        apps: [],
+      }),
       execShell: async (_cmd, opts) => {
         opts?.onChunk?.('stdout', 'bg log line\n');
-        return { exitCode: 0, stdout: 'bg log line\n', stderr: '', cwd: '/workspace', user: 'shelluser' };
+        return { exitCode: 0, stdout: 'bg log line\n', stderr: '', cwd: '/workspace', user: 'guiuser' };
       },
       cdpTargets: async () => [
         { targetId: 't-login', type: 'page', title: 'Sign In', url: 'https://example.com/login' },
@@ -850,7 +859,7 @@ test('P0-6, P0-8 & P1-1: casual takeover privacy fence under autoYieldOnAgentTas
         });
       },
       cdpTargets: async () => [{ targetId: 'T1', type: 'page', title: 'Test', url: 'https://example.org' }],
-      cdpCommand: async () => ({ ok: true, targetId: 'T1', result: {} }),
+      cdpCommand: async <T = unknown>() => ({ ok: true, targetId: 'T1', result: {} as T }),
     },
   });
 
@@ -989,7 +998,7 @@ test('P0-6, P0-8 & P1-1: casual takeover privacy fence under autoYieldOnAgentTas
     assert.equal(resolvedTakeover.ok, false);
     assert.equal(resolvedTakeover.error?.code, 'HUMAN_IN_CONTROL');
   } finally {
-    releaseClipboardWipe?.();
+    (releaseClipboardWipe as (() => void) | null)?.();
     await hub.close();
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -1094,7 +1103,7 @@ test('Takeover cancellation (REST disconnect + /mcp notifications/cancelled) and
     initialControlLocked: false,
     initialControllerClientId: 'local-console',
     autoYieldOnAgentTask: true,
-    requireBearerTokenOnMcp: false,
+    requireMcpBearerToken: false,
     vm: {
       runtime: 'apple-container',
       vmName: 'test-vm',
