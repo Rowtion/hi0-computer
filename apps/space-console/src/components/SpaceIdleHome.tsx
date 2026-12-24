@@ -1,7 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   ArrowUpRight,
+  Camera,
+  Check,
+  Copy,
+  FileText,
   Globe,
   KeyRound,
   Layers,
@@ -9,11 +13,23 @@ import {
   PlugZap,
   Send,
   Terminal,
+  X,
 } from 'lucide-react';
 import { Button, Textarea } from '../ui';
 import { StageModelPopover } from '../managed-agent/StageModelPopover';
 import type { ManagedSessionSummary } from '../managed-agent/types';
 import type { LiveWorkspaceOutput } from '../types/activity';
+import type { McpOsUser } from '../stores/mcp-clients-store';
+import { BUILTIN_AGENT_META, type BuiltinClientId } from '../onboarding/ai-agents';
+import {
+  copyTextToClipboard,
+  FIRST_RUN_STARTER_PROMPTS,
+  FIRST_RUN_VERIFICATION_PROMPT_KEY,
+  readFirstRunDismissed,
+  resolveFirstRunVerificationState,
+  writeFirstRunDismissed,
+  type StarterPromptCategoryId,
+} from '../onboarding/first-run-guidance';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
@@ -32,6 +48,9 @@ export interface SpaceIdleHomeProps {
   embedMode: boolean;
   connectedAgents: ReadonlyArray<{ id: string; name: string }>;
   mcpClientsLoaded: boolean;
+  mcpUsers?: readonly McpOsUser[];
+  activityEntriesCount?: number;
+  recentlyConnectedClientIds?: readonly BuiltinClientId[];
   recentOutputs: readonly LiveWorkspaceOutput[];
   onLaunchBrowser: () => void;
   onLaunchTerminal: () => void;
@@ -49,11 +68,27 @@ export interface SpaceIdleHomeProps {
   onReopenManagedSession?: (sessionId: string) => void;
 }
 
+function renderStarterCategoryIcon(categoryId: StarterPromptCategoryId) {
+  switch (categoryId) {
+    case 'browser':
+      return <Globe size={12.5} strokeWidth={1.9} aria-hidden="true" />;
+    case 'terminal':
+      return <Terminal size={12.5} strokeWidth={1.9} aria-hidden="true" />;
+    case 'file-output':
+      return <FileText size={12.5} strokeWidth={1.9} aria-hidden="true" />;
+    case 'visual-check':
+      return <Camera size={12.5} strokeWidth={1.9} aria-hidden="true" />;
+  }
+}
+
 export function SpaceIdleHome({
   visible,
   embedMode,
   connectedAgents,
   mcpClientsLoaded,
+  mcpUsers = [],
+  activityEntriesCount = 0,
+  recentlyConnectedClientIds = [],
   recentOutputs,
   onLaunchBrowser,
   onLaunchTerminal,
@@ -73,6 +108,18 @@ export function SpaceIdleHome({
   const { t } = useI18n();
   const [devPorts, setDevPorts] = useState<DevPortSummary[]>([]);
   const [commandDraft, setCommandDraft] = useState('');
+  const [firstRunDismissed, setFirstRunDismissed] = useState<boolean>(() => readFirstRunDismissed());
+  const [initialHasActivity] = useState<boolean>(() => activityEntriesCount > 0);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!visible) return;
@@ -123,6 +170,33 @@ export function SpaceIdleHome({
   if (!visible) return null;
 
   const fileOutputs = recentOutputs.filter((item) => !item.isDirectory).slice(0, 4);
+  const firstRunState = resolveFirstRunVerificationState({
+    embedMode,
+    dismissed: firstRunDismissed,
+    mcpUsers,
+    connectedAgents,
+    recentlyConnectedClientIds,
+    recentOutputs,
+    initialHasActivity,
+  });
+  const verificationPromptText = t(FIRST_RUN_VERIFICATION_PROMPT_KEY);
+
+  const handleCopyPrompt = (id: string, text: string) => {
+    void copyTextToClipboard(text);
+    setCopiedId(id);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopiedId((prev) => (prev === id ? null : prev));
+    }, 1800);
+  };
+
+  const handleDismissFirstRun = () => {
+    setFirstRunDismissed(true);
+    writeFirstRunDismissed(true);
+  };
 
   const handleComposerSubmit = () => {
     const clean = commandDraft.trim();
@@ -259,6 +333,142 @@ export function SpaceIdleHome({
             <span>{t('catalog.app.activity')}</span>
           </button>
         </div>
+
+        {firstRunState.shouldShowCard ? (
+          <div
+            className="hi0-idle-home__first-run"
+            data-first-run-card="true"
+            data-verified={firstRunState.verified ? 'true' : 'false'}
+          >
+            <div className="hi0-idle-home__first-run-head">
+              <div className="hi0-idle-home__first-run-title-row">
+                <span className="hi0-idle-home__first-run-title">
+                  {t('idle.firstRun.title')}
+                </span>
+                <span
+                  className="hi0-idle-home__verify-pill"
+                  data-verification-status={firstRunState.verified ? 'verified' : 'waiting'}
+                  role="status"
+                >
+                  {firstRunState.verified ? (
+                    <Check size={11.5} strokeWidth={2.6} aria-hidden="true" />
+                  ) : (
+                    <span className="hi0-idle-home__verify-dot" aria-hidden="true" />
+                  )}
+                  <span>
+                    {firstRunState.verified
+                      ? firstRunState.verifiedAgentName
+                        ? t('idle.firstRun.statusVerifiedNamed', {
+                            name: firstRunState.verifiedAgentName,
+                          })
+                        : t('idle.firstRun.statusVerified')
+                      : t('idle.firstRun.statusWaiting')}
+                  </span>
+                </span>
+              </div>
+              <button
+                type="button"
+                className="hi0-idle-home__first-run-dismiss"
+                data-action="dismiss-first-run"
+                aria-label={t('idle.firstRun.dismissAria')}
+                onClick={handleDismissFirstRun}
+              >
+                <X size={13.5} strokeWidth={2} aria-hidden="true" />
+              </button>
+            </div>
+
+            {firstRunState.activeHintClientIds.length > 0 ? (
+              <ul className="hi0-idle-home__first-run-hints" data-active-restart-hints="true">
+                {firstRunState.activeHintClientIds.map((clientId) => {
+                  const meta = BUILTIN_AGENT_META[clientId];
+                  return (
+                    <li key={clientId} className="hi0-idle-home__first-run-hint">
+                      <span className="hi0-idle-home__first-run-hint-name">{meta.name}</span>
+                      <span className="hi0-idle-home__first-run-hint-sep" aria-hidden="true">
+                        ·
+                      </span>
+                      <span>{t(meta.connectHintKey, { name: meta.name })}</span>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : !firstRunState.verified ? (
+              <p className="hi0-idle-home__first-run-desc">{t('idle.firstRun.defaultHint')}</p>
+            ) : null}
+
+            <div className="hi0-idle-home__verify-box" data-verify-prompt-box="true">
+              <div className="hi0-idle-home__verify-box-head">
+                <span className="hi0-idle-home__label">{t('idle.firstRun.verifyLabel')}</span>
+                <button
+                  type="button"
+                  className="hi0-idle-home__copy-btn"
+                  data-action="copy-verify-prompt"
+                  data-copied={copiedId === 'verify' ? 'true' : undefined}
+                  onClick={() => handleCopyPrompt('verify', verificationPromptText)}
+                >
+                  {copiedId === 'verify' ? (
+                    <Check size={12} strokeWidth={2.4} aria-hidden="true" />
+                  ) : (
+                    <Copy size={12} strokeWidth={1.9} aria-hidden="true" />
+                  )}
+                  <span>{copiedId === 'verify' ? t('common.copied') : t('common.copy')}</span>
+                </button>
+              </div>
+              <p className="hi0-idle-home__verify-text">{verificationPromptText}</p>
+            </div>
+
+            <div
+              className="hi0-idle-home__starters"
+              data-starter-prompts="true"
+              data-highlighted={firstRunState.verified ? 'true' : 'false'}
+            >
+              <div className="hi0-idle-home__starters-head">
+                <span className="hi0-idle-home__label">{t('idle.firstRun.startersLabel')}</span>
+                {firstRunState.verified ? (
+                  <span className="hi0-idle-home__starters-ready">
+                    {t('idle.firstRun.startersReadyHint')}
+                  </span>
+                ) : null}
+              </div>
+              <div className="hi0-idle-home__starters-grid">
+                {FIRST_RUN_STARTER_PROMPTS.map((item) => {
+                  const promptText = t(item.promptKey);
+                  const isCopied = copiedId === item.id;
+                  return (
+                    <div
+                      key={item.id}
+                      className="hi0-idle-home__starter-card"
+                      data-starter-category={item.id}
+                    >
+                      <div className="hi0-idle-home__starter-top">
+                        <span className="hi0-idle-home__starter-cat">
+                          {renderStarterCategoryIcon(item.id)}
+                          <span>{t(item.categoryKey)}</span>
+                        </span>
+                        <button
+                          type="button"
+                          className="hi0-idle-home__copy-btn"
+                          data-action={`copy-starter-${item.id}`}
+                          data-copied={isCopied ? 'true' : undefined}
+                          onClick={() => handleCopyPrompt(item.id, promptText)}
+                        >
+                          {isCopied ? (
+                            <Check size={11.5} strokeWidth={2.4} aria-hidden="true" />
+                          ) : (
+                            <Copy size={11.5} strokeWidth={1.9} aria-hidden="true" />
+                          )}
+                          <span>{isCopied ? t('common.copied') : t('common.copy')}</span>
+                        </button>
+                      </div>
+                      <span className="hi0-idle-home__starter-title">{t(item.titleKey)}</span>
+                      <p className="hi0-idle-home__starter-prompt">{promptText}</p>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        ) : null}
 
         {!embedMode && mcpClientsLoaded ? (
           <div className="hi0-idle-home__row">

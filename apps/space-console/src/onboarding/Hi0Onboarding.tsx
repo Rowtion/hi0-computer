@@ -6,12 +6,14 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   ExternalLink,
   Eye,
   EyeOff,
   Globe,
   KeyRound,
   PlugZap,
+  Settings,
   X,
 } from 'lucide-react';
 import { selectSpaceDir } from '../settings/space-types';
@@ -28,6 +30,8 @@ import {
   type BuiltinClientId,
   type HostMcpClientStatus,
 } from './ai-agents';
+import { buildCustomAgentConnectPrompt, resolveMcpEndpoint } from './custom-agent-prompt';
+import { copyTextToClipboard, FIRST_RUN_VERIFICATION_PROMPT_KEY } from './first-run-guidance';
 import { OnboardingByokBrainForm, type SavedBrainSummary } from './OnboardingByokBrainForm';
 import { OnboardingModelSystemStep } from './OnboardingModelSystemStep';
 import '../settings/agent-models.css';
@@ -96,6 +100,8 @@ export interface Hi0OnboardingProps {
   stepSeq?: number;
   onSpaceInitialized: (spaceDir: string) => void;
   onAgentChanged?: () => void;
+  onClientsConnected?: (clientIds: BuiltinClientId[]) => void;
+  onOpenMcpSettings?: () => void;
   onComplete: () => void;
   onClose?: () => void;
 }
@@ -678,6 +684,8 @@ export function Hi0Onboarding({
   stepSeq = 0,
   onSpaceInitialized,
   onAgentChanged,
+  onClientsConnected,
+  onOpenMcpSettings,
   onComplete,
   onClose,
 }: Hi0OnboardingProps) {
@@ -761,6 +769,10 @@ export function Hi0Onboarding({
   const [selectedClientIds, setSelectedClientIds] = useState<BuiltinClientId[]>([]);
   const selectionInitializedRef = useRef(false);
   const [showAllConnectClients, setShowAllConnectClients] = useState(false);
+  const [showManualFallback, setShowManualFallback] = useState(false);
+  const [connectedSuccessIds, setConnectedSuccessIds] = useState<BuiltinClientId[]>([]);
+  const [copiedTarget, setCopiedTarget] = useState<'manual' | 'verify' | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const [connectingClients, setConnectingClients] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
 
@@ -1018,6 +1030,14 @@ export function Hi0Onboarding({
       .map((c) => BUILTIN_AGENT_META[c.id]?.name ?? c.name)
       .join(sep);
   }, [alreadyConnectedClients, locale]);
+
+  const manualMcpEndpoint = useMemo(() => resolveMcpEndpoint(), []);
+  const manualMcpSnippet = useMemo(
+    () => buildCustomAgentConnectPrompt({ locale, includeToken: false }),
+    [locale],
+  );
+  const verificationPromptText = t(FIRST_RUN_VERIFICATION_PROMPT_KEY);
+  const showManualMcpPanel = connectableClients.length === 0 || showManualFallback;
 
   // Poll Apple Container .pkg installer status & auto-recheck when user returns from macOS Installer
   useEffect(() => {
@@ -1428,6 +1448,9 @@ export function Hi0Onboarding({
       setConnectingClients(false);
       setConnectError(null);
       setShowAllConnectClients(false);
+      setShowManualFallback(false);
+      setConnectedSuccessIds([]);
+      setCopiedTarget(null);
       setVoiceKeyDraft('');
       setShowVoiceKey(false);
       setEditingVoiceKey(false);
@@ -1439,14 +1462,37 @@ export function Hi0Onboarding({
         window.clearTimeout(exitTimerRef.current);
         exitTimerRef.current = null;
       }
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     }
     return () => {
       if (exitTimerRef.current !== null) {
         window.clearTimeout(exitTimerRef.current);
         exitTimerRef.current = null;
       }
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
   }, [open]);
+
+  const handleCopyOnboardingText = useCallback(
+    (target: 'manual' | 'verify', text: string) => {
+      void copyTextToClipboard(text);
+      setCopiedTarget(target);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedTarget((prev) => (prev === target ? null : prev));
+      }, 1800);
+    },
+    [],
+  );
 
   const handleEnterDesktop = useCallback(() => {
     if (exiting) return;
@@ -1539,12 +1585,13 @@ export function Hi0Onboarding({
     } finally {
       setConnectingClients(false);
     }
-    handleEnterDesktop();
-  }, [connectingClients, exiting, handleEnterDesktop, onAgentChanged]);
+    setConnectedSuccessIds([]);
+    setSetupStep('byo-agent');
+  }, [connectingClients, exiting, onAgentChanged]);
 
   const handleConnectAgentsContinue = useCallback(async () => {
     if (exiting || connectingClients) return;
-    if (pendingSelectedClients.length === 0) {
+    if (connectedSuccessIds.length > 0 || pendingSelectedClients.length === 0) {
       handleEnterDesktop();
       return;
     }
@@ -1586,8 +1633,14 @@ export function Hi0Onboarding({
         );
       }
       if (succeededIds.size > 0) {
+        const connectedList = Array.from(succeededIds);
         setSelectedClientIds((prev) => prev.filter((id) => !succeededIds.has(id)));
+        onClientsConnected?.(connectedList);
         onAgentChanged?.();
+        if (failedNames.length === 0) {
+          setConnectedSuccessIds(connectedList);
+          return;
+        }
       }
       if (failedNames.length > 0) {
         setConnectError(t('onboarding.os.connectError', { names: failedNames.join(', ') }));
@@ -1597,7 +1650,16 @@ export function Hi0Onboarding({
     } finally {
       setConnectingClients(false);
     }
-  }, [connectingClients, exiting, handleEnterDesktop, onAgentChanged, pendingSelectedClients, t]);
+  }, [
+    connectedSuccessIds.length,
+    connectingClients,
+    exiting,
+    handleEnterDesktop,
+    onAgentChanged,
+    onClientsConnected,
+    pendingSelectedClients,
+    t,
+  ]);
 
   if (!open) return null;
 
@@ -1610,11 +1672,15 @@ export function Hi0Onboarding({
   const primaryCtaLabel = isReady
     ? connectingClients
       ? t('onboarding.os.ctaConnecting')
-      : pendingSelectedClients.length > 0
-        ? t('onboarding.os.ctaConnectEnter')
-        : reconfigureMode
+      : connectedSuccessIds.length > 0
+        ? reconfigureMode
           ? t('onboarding.os.ctaFinishDone')
           : t('onboarding.os.ctaEnter')
+        : pendingSelectedClients.length > 0
+          ? t('onboarding.os.ctaConnectEnter')
+          : reconfigureMode
+            ? t('onboarding.os.ctaFinishDone')
+            : t('onboarding.os.ctaEnter')
     : isError
       ? t('onboarding.os.ctaRetry')
       : t('onboarding.os.ctaStart');
@@ -1995,113 +2061,296 @@ export function Hi0Onboarding({
                 </div>
               </section>
             ) : setupStep === 'byo-agent' ? (
-              /* Step 2A: Connect Local External Agents */
+              /* Step 2A: Connect Local External Agents + Manual MCP Fallback + Post-Connect Restart Hints */
               <section
                 className="hi0-os-ob__connect-card"
-                aria-label={t('onboarding.os.connectTitle')}
+                aria-label={
+                  connectedSuccessIds.length > 0
+                    ? t('onboarding.os.connectedNextTitle')
+                    : t('onboarding.os.connectTitle')
+                }
               >
                 <div className="hi0-os-ob__connect-head">
                   <div className="hi0-os-ob__connect-head-left">
                     <button
                       type="button"
                       className="hi0-os-ob__back-chip"
-                      onClick={() => setSetupStep('choose')}
+                      onClick={() => {
+                        if (connectedSuccessIds.length > 0) {
+                          setConnectedSuccessIds([]);
+                        } else {
+                          setSetupStep('choose');
+                        }
+                      }}
                     >
                       <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
                       <span>{t('onboarding.os.backPrev')}</span>
                     </button>
-                    <span className="hi0-os-ob__card-title">{t('onboarding.os.connectTitle')}</span>
+                    <span className="hi0-os-ob__card-title">
+                      {connectedSuccessIds.length > 0
+                        ? t('onboarding.os.connectedNextTitle')
+                        : t('onboarding.os.connectTitle')}
+                    </span>
                   </div>
-                  <Badge size="sm" tone={pendingSelectedClients.length > 0 ? 'info' : 'neutral'}>
-                    {pendingSelectedClients.length > 0
-                      ? t('onboarding.os.connectSelectedCount', {
-                          count: pendingSelectedClients.length,
-                        })
-                      : t('onboarding.os.stepBadge2of2')}
+                  <Badge
+                    size="sm"
+                    tone={
+                      connectedSuccessIds.length > 0
+                        ? 'success'
+                        : pendingSelectedClients.length > 0
+                          ? 'info'
+                          : 'neutral'
+                    }
+                  >
+                    {connectedSuccessIds.length > 0
+                      ? t('onboarding.os.doneBadge')
+                      : pendingSelectedClients.length > 0
+                        ? t('onboarding.os.connectSelectedCount', {
+                            count: pendingSelectedClients.length,
+                          })
+                        : t('onboarding.os.stepBadge2of2')}
                   </Badge>
                 </div>
 
-                <div className="hi0-os-ob__connect-body">
-                  {visibleConnectClients.length > 0 ? (
-                    <div
-                      className="hi0-os-ob__orb-grid"
-                      data-dense={visibleConnectClients.length > 5 || undefined}
-                    >
-                      {visibleConnectClients.map((client) => {
-                        const meta = BUILTIN_AGENT_META[client.id];
-                        const displayName = meta?.name ?? client.name;
-                        const isChecked = selectedClientIds.includes(client.id);
-                        const statusTone = client.needsUpgrade
-                          ? 'warn'
-                          : isChecked
-                            ? 'selected'
-                            : 'idle';
-                        const statusLabel = client.needsUpgrade
-                          ? t('onboarding.os.connectStatusUpgrade')
-                          : isChecked
-                            ? t('onboarding.os.connectStatusSelected')
-                            : t('onboarding.os.connectStatusAvailable');
+                {connectedSuccessIds.length > 0 ? (
+                  <div className="hi0-os-ob__connect-body hi0-os-ob__connect-body--hints">
+                    <p className="hi0-os-ob__hints-intro">
+                      {t('onboarding.os.connectedNextSubtitle')}
+                    </p>
+                    <ul className="hi0-os-ob__hints-list" data-connect-hints="true">
+                      {connectedSuccessIds.map((clientId) => {
+                        const meta = BUILTIN_AGENT_META[clientId];
                         return (
-                          <button
-                            key={client.id}
-                            type="button"
-                            role="checkbox"
-                            aria-checked={isChecked}
-                            disabled={connectingClients}
-                            className="hi0-os-ob__orb-tile"
-                            data-selected={isChecked || undefined}
-                            data-upgrade={client.needsUpgrade ? 'true' : undefined}
-                            onClick={() => toggleClientSelection(client.id)}
-                          >
+                          <li key={clientId} className="hi0-os-ob__hint-item">
                             <span
-                              className={`hi0-os-ob__orb ${meta?.avClass ?? 'hi0-ob-av-light'}`}
+                              className={`hi0-os-ob__hint-avatar ${meta.avClass}`}
                               aria-hidden="true"
                             >
-                              {meta ? (
-                                <img
-                                  src={meta.iconUrl}
-                                  alt=""
-                                  className={
-                                    meta.invertIcon
-                                      ? 'hi0-os-ob__orb-icon hi0-os-ob__orb-icon--invert'
-                                      : 'hi0-os-ob__orb-icon'
-                                  }
-                                />
-                              ) : null}
-                              <span className="hi0-os-ob__orb-check">
-                                <Check size={12} strokeWidth={3} />
+                              <img
+                                src={meta.iconUrl}
+                                alt=""
+                                className={
+                                  meta.invertIcon
+                                    ? 'hi0-os-ob__orb-icon hi0-os-ob__orb-icon--invert'
+                                    : 'hi0-os-ob__orb-icon'
+                                }
+                              />
+                            </span>
+                            <div className="hi0-os-ob__hint-copy">
+                              <span className="hi0-os-ob__hint-name">{meta.name}</span>
+                              <span className="hi0-os-ob__hint-text">
+                                {t(meta.connectHintKey, { name: meta.name })}
                               </span>
-                            </span>
-                            <span className="hi0-os-ob__orb-name">{displayName}</span>
-                            <span className="hi0-os-ob__orb-status" data-tone={statusTone}>
-                              {statusLabel}
-                            </span>
-                          </button>
+                            </div>
+                          </li>
                         );
                       })}
+                    </ul>
+
+                    <div className="hi0-os-ob__verify-box" data-onboarding-verify-prompt="true">
+                      <div className="hi0-os-ob__verify-head">
+                        <span className="hi0-os-ob__verify-label">
+                          {t('onboarding.os.connectedVerifyLabel')}
+                        </span>
+                        <button
+                          type="button"
+                          className="hi0-os-ob__copy-btn"
+                          data-action="copy-onboarding-verify"
+                          data-copied={copiedTarget === 'verify' ? 'true' : undefined}
+                          onClick={() =>
+                            handleCopyOnboardingText('verify', verificationPromptText)
+                          }
+                        >
+                          {copiedTarget === 'verify' ? (
+                            <Check size={12.5} strokeWidth={2.4} aria-hidden="true" />
+                          ) : (
+                            <Copy size={12.5} strokeWidth={2} aria-hidden="true" />
+                          )}
+                          <span>
+                            {copiedTarget === 'verify'
+                              ? t('common.copied')
+                              : t('onboarding.os.connectedCopyPrompt')}
+                          </span>
+                        </button>
+                      </div>
+                      <p className="hi0-os-ob__verify-prompt">{verificationPromptText}</p>
                     </div>
-                  ) : !alreadyConnectedSummary ? (
-                    <p className="hi0-os-ob__agent-empty">{t('onboarding.os.agentEmptyHint')}</p>
-                  ) : null}
+                  </div>
+                ) : (
+                  <div className="hi0-os-ob__connect-body">
+                    {visibleConnectClients.length > 0 ? (
+                      <>
+                        <div
+                          className="hi0-os-ob__orb-grid"
+                          data-dense={visibleConnectClients.length > 5 || undefined}
+                        >
+                          {visibleConnectClients.map((client) => {
+                            const meta = BUILTIN_AGENT_META[client.id];
+                            const displayName = meta?.name ?? client.name;
+                            const isChecked = selectedClientIds.includes(client.id);
+                            const statusTone = client.needsUpgrade
+                              ? 'warn'
+                              : isChecked
+                                ? 'selected'
+                                : 'idle';
+                            const statusLabel = client.needsUpgrade
+                              ? t('onboarding.os.connectStatusUpgrade')
+                              : isChecked
+                                ? t('onboarding.os.connectStatusSelected')
+                                : t('onboarding.os.connectStatusAvailable');
+                            return (
+                              <button
+                                key={client.id}
+                                type="button"
+                                role="checkbox"
+                                aria-checked={isChecked}
+                                disabled={connectingClients}
+                                className="hi0-os-ob__orb-tile"
+                                data-selected={isChecked || undefined}
+                                data-upgrade={client.needsUpgrade ? 'true' : undefined}
+                                onClick={() => toggleClientSelection(client.id)}
+                              >
+                                <span
+                                  className={`hi0-os-ob__orb ${meta?.avClass ?? 'hi0-ob-av-light'}`}
+                                  aria-hidden="true"
+                                >
+                                  {meta ? (
+                                    <img
+                                      src={meta.iconUrl}
+                                      alt=""
+                                      className={
+                                        meta.invertIcon
+                                          ? 'hi0-os-ob__orb-icon hi0-os-ob__orb-icon--invert'
+                                          : 'hi0-os-ob__orb-icon'
+                                      }
+                                    />
+                                  ) : null}
+                                  <span className="hi0-os-ob__orb-check">
+                                    <Check size={12} strokeWidth={3} />
+                                  </span>
+                                </span>
+                                <span className="hi0-os-ob__orb-name">{displayName}</span>
+                                <span className="hi0-os-ob__orb-status" data-tone={statusTone}>
+                                  {statusLabel}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
 
-                  {hiddenConnectCount > 0 ? (
-                    <button
-                      type="button"
-                      className="hi0-os-ob__orb-more"
-                      onClick={() => setShowAllConnectClients(true)}
-                    >
-                      {t('onboarding.os.connectMore', { count: hiddenConnectCount })}
-                    </button>
-                  ) : null}
+                        {hiddenConnectCount > 0 ? (
+                          <button
+                            type="button"
+                            className="hi0-os-ob__orb-more"
+                            onClick={() => setShowAllConnectClients(true)}
+                          >
+                            {t('onboarding.os.connectMore', { count: hiddenConnectCount })}
+                          </button>
+                        ) : null}
 
-                  {connectError ? (
-                    <div className="hi0-os-ob__connect-err" role="alert">
-                      {connectError}
-                    </div>
-                  ) : null}
-                </div>
+                        <div className="hi0-os-ob__manual-toggle-row">
+                          <button
+                            type="button"
+                            className="hi0-os-ob__manual-toggle"
+                            data-action="toggle-manual-mcp"
+                            aria-expanded={showManualFallback}
+                            onClick={() => setShowManualFallback((prev) => !prev)}
+                          >
+                            <PlugZap size={13} strokeWidth={1.9} aria-hidden="true" />
+                            <span>
+                              {showManualFallback
+                                ? t('onboarding.os.manualMcpHide')
+                                : t('onboarding.os.manualMcpToggle')}
+                            </span>
+                            <ChevronDown
+                              size={13}
+                              strokeWidth={2}
+                              className={
+                                showManualFallback
+                                  ? 'hi0-os-ob__manual-chevron hi0-os-ob__manual-chevron--open'
+                                  : 'hi0-os-ob__manual-chevron'
+                              }
+                              aria-hidden="true"
+                            />
+                          </button>
+                        </div>
+                      </>
+                    ) : null}
 
-                {alreadyConnectedSummary ? (
+                    {showManualMcpPanel ? (
+                      <div className="hi0-os-ob__manual-mcp" data-manual-mcp-fallback="true">
+                        <div className="hi0-os-ob__manual-head">
+                          <div className="hi0-os-ob__manual-copy">
+                            <span className="hi0-os-ob__manual-title">
+                              {t('onboarding.os.manualMcpTitle')}
+                            </span>
+                            <p className="hi0-os-ob__manual-desc">
+                              {t('onboarding.os.manualMcpDesc')}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="hi0-os-ob__manual-endpoint">
+                          <span className="hi0-os-ob__manual-endpoint-label">
+                            {t('onboarding.os.manualMcpEndpointLabel')}
+                          </span>
+                          <code className="hi0-os-ob__manual-endpoint-code">
+                            {manualMcpEndpoint}
+                          </code>
+                        </div>
+
+                        <pre className="hi0-os-ob__manual-snippet">{manualMcpSnippet}</pre>
+
+                        <div className="hi0-os-ob__manual-actions">
+                          <button
+                            type="button"
+                            className="hi0-os-ob__copy-btn"
+                            data-action="copy-manual-mcp"
+                            data-copied={copiedTarget === 'manual' ? 'true' : undefined}
+                            onClick={() =>
+                              handleCopyOnboardingText('manual', manualMcpSnippet)
+                            }
+                          >
+                            {copiedTarget === 'manual' ? (
+                              <Check size={12.5} strokeWidth={2.4} aria-hidden="true" />
+                            ) : (
+                              <Copy size={12.5} strokeWidth={2} aria-hidden="true" />
+                            )}
+                            <span>
+                              {copiedTarget === 'manual'
+                                ? t('common.copied')
+                                : t('onboarding.os.manualMcpCopySnippet')}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            className="hi0-os-ob__settings-link"
+                            data-action="open-mcp-settings"
+                            onClick={() => {
+                              if (onOpenMcpSettings) {
+                                onOpenMcpSettings();
+                              } else {
+                                handleEnterDesktop();
+                              }
+                            }}
+                          >
+                            <Settings size={12.5} strokeWidth={1.9} aria-hidden="true" />
+                            <span>{t('onboarding.os.manualMcpOpenSettings')}</span>
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {connectError ? (
+                      <div className="hi0-os-ob__connect-err" role="alert">
+                        {connectError}
+                      </div>
+                    ) : null}
+                  </div>
+                )}
+
+                {alreadyConnectedSummary && connectedSuccessIds.length === 0 ? (
                   <div className="hi0-os-ob__connect-footer">
                     <div className="hi0-os-ob__connected-note">
                       <Check size={13} strokeWidth={2.4} aria-hidden="true" />

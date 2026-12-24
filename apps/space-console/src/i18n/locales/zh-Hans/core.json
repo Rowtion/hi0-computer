@@ -155,5 +155,16 @@
   "onboarding.os.voiceAlreadyActive": "Gemini Live 实时语音已开启",
   "onboarding.os.voiceSkipFinish": "跳过，仅使用文字",
   "onboarding.os.ctaFinishDone": "完成",
-  "onboarding.os.moreProviders": "更多…"
+  "onboarding.os.moreProviders": "更多…",
+  "onboarding.os.manualMcpToggle": "其他 MCP 客户端",
+  "onboarding.os.manualMcpHide": "收起手动配置",
+  "onboarding.os.manualMcpTitle": "手动接入任意 MCP 客户端",
+  "onboarding.os.manualMcpDesc": "将以下配置提示词粘贴到你的 MCP 客户端即可接入。此处默认隐藏真实令牌，请前往 MCP 设置生成专用令牌。",
+  "onboarding.os.manualMcpEndpointLabel": "MCP 地址",
+  "onboarding.os.manualMcpCopySnippet": "复制配置片段",
+  "onboarding.os.manualMcpOpenSettings": "打开 MCP 设置",
+  "onboarding.os.connectedNextTitle": "下一步：验证客户端连接",
+  "onboarding.os.connectedNextSubtitle": "按下方提示重启或刷新客户端，然后发送测试口令确认连接。",
+  "onboarding.os.connectedVerifyLabel": "验证测试口令",
+  "onboarding.os.connectedCopyPrompt": "复制测试口令"
 }

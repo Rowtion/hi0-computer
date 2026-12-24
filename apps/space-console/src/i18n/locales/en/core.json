@@ -155,5 +155,16 @@
   "onboarding.os.voiceAlreadyActive": "Gemini Live voice is active",
   "onboarding.os.voiceSkipFinish": "Skip, text only",
   "onboarding.os.ctaFinishDone": "Done",
-  "onboarding.os.moreProviders": "More…"
+  "onboarding.os.moreProviders": "More…",
+  "onboarding.os.manualMcpToggle": "Other MCP client",
+  "onboarding.os.manualMcpHide": "Hide manual setup",
+  "onboarding.os.manualMcpTitle": "Connect any MCP client manually",
+  "onboarding.os.manualMcpDesc": "Paste this setup snippet into your MCP client. Token stays redacted here — generate a scoped token in MCP Settings.",
+  "onboarding.os.manualMcpEndpointLabel": "MCP endpoint",
+  "onboarding.os.manualMcpCopySnippet": "Copy setup snippet",
+  "onboarding.os.manualMcpOpenSettings": "Open MCP Settings",
+  "onboarding.os.connectedNextTitle": "Next: verify your connection",
+  "onboarding.os.connectedNextSubtitle": "Follow the restart step below, then paste the test prompt into your AI client.",
+  "onboarding.os.connectedVerifyLabel": "Verification prompt",
+  "onboarding.os.connectedCopyPrompt": "Copy test prompt"
 }

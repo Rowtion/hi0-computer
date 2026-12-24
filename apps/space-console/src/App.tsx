@@ -93,6 +93,7 @@ import {
 } from './native-apps/NativeAppManager';
 import { classifyWorkspaceFile, isImageFile } from './lib/file-types';
 import type { OnboardingSetupStep, ThemePreference } from './onboarding/Hi0Onboarding';
+import type { BuiltinClientId } from './onboarding/ai-agents';
 import {
   resolveInitialOnboardingGate,
   resolveOnboardingFromServer,
@@ -751,11 +752,12 @@ export function App() {
   );
   const [resetting, setResetting] = useState(false);
   const [onboardingDefaultDir, setOnboardingDefaultDir] = useState<string | null>(null);
+  const [recentlyConnectedClientIds, setRecentlyConnectedClientIds] = useState<BuiltinClientId[]>([]);
   const [desktopRevealing, setDesktopRevealing] = useState(false);
   const autoConnectPromptedRef = useRef(false);
 
   // Unified shared /api/mcp/clients poller (paused when hidden or embedded)
-  const mcpClientsSnap = useMcpClientsLease(!embedMode);
+  const mcpClientsSnap = useMcpClientsLease(!embedMode, recentlyConnectedClientIds.length > 0);
   const hostMcpClients = mcpClientsSnap.clients;
   const customAgentUsers = mcpClientsSnap.customUsers;
   const mcpClientsLoaded = mcpClientsSnap.loaded;
@@ -2646,8 +2648,6 @@ export function App() {
     !folderApprovalVisible &&
     (!Boolean(fullscreenWindow) || dockPeek);
 
-  const idleHomeVisible = false;
-
   const liveStreamVisible =
     agentActive &&
     !managedStageBarVisible &&
@@ -2853,6 +2853,24 @@ export function App() {
     takeoverReason,
     taskWindowState,
   ]);
+  const hasVisibleStageWindow =
+    windows.some((w) => !w.minimized) ||
+    (browserCanvasSummary.tabCount > 0 && !browserCanvasSummary.minimized) ||
+    Boolean(spatialTaskWindowData);
+  const idleHomeVisible =
+    !embedMode &&
+    !agentStageMode &&
+    !setupModalOpen &&
+    !onboardingChecking &&
+    !hubOffline &&
+    !activityFullscreenOpen &&
+    !settingsOpen &&
+    !launcherOpen &&
+    !Boolean(quickLookPath) &&
+    !handoffVisible &&
+    !folderApprovalVisible &&
+    !hasVisibleStageWindow &&
+    (!managedAgent.configured || recentlyConnectedClientIds.length > 0);
   const fallbackNeedsYouCount =
     (managedPendingQuestion ? 1 : 0) +
     (controlState === 'AWAITING_HUMAN' ? 1 : 0) +
@@ -3314,6 +3332,9 @@ export function App() {
         embedMode={embedMode}
         connectedAgents={idleConnectedAgents}
         mcpClientsLoaded={agentStatusLoaded}
+        mcpUsers={mcpClientsSnap.users}
+        activityEntriesCount={activityEntries.length}
+        recentlyConnectedClientIds={recentlyConnectedClientIds}
         recentOutputs={recentOutputs}
         managedConfigured={managedAgent.configured}
         managedModelLabel={managedAgent.config.model || managedAgent.config.activeProvider}
@@ -3895,6 +3916,19 @@ export function App() {
             onAgentChanged={() => {
               void refreshMcpClients();
               void managedAgent.refreshStatus();
+            }}
+            onClientsConnected={(clientIds) => {
+              setRecentlyConnectedClientIds(clientIds);
+            }}
+            onOpenMcpSettings={() => {
+              try {
+                localStorage.setItem('hi0.onboarding.v1.done', 'true');
+              } catch {
+                // Ignore
+              }
+              setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
+              setOsOnboardingOpen(false);
+              openSettingsAt('mcp');
             }}
             onComplete={() => {
               try {
