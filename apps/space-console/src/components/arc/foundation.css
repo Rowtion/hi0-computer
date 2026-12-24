@@ -28,8 +28,8 @@
   --control-thumb-shadow: 0 0 0 0.5px rgba(17, 19, 24, 0.08), 0 1px 2px rgba(17, 19, 24, 0.16), 0 2px 4px rgba(17, 19, 24, 0.06);
   --control-on-subtle: color-mix(in oklab, var(--control-on) 12%, transparent);
   --control-fill: var(--control-on);
-  --focus-ring: var(--hi0-accent, #1868C4);
-  --focus-outline: var(--focus-accent, var(--hi0-accent, #1868C4));
+  --focus-ring: var(--hi0-focus-ring, #1868C4);
+  --focus-outline: var(--hi0-focus-ring, #1868C4);
   --success: var(--hi0-success, #16803F);
   --warning: var(--hi0-warning, #A65D08);
   --danger: var(--hi0-danger, #C93838);
@@ -89,5 +89,6 @@
 [data-hi0-theme="dark"] .arc-ui {
   color-scheme: dark;
   --control-thumb-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.35), 0 1px 2px rgba(0, 0, 0, 0.42), 0 2px 4px rgba(0, 0, 0, 0.24);
-  --focus-outline: var(--focus-accent, var(--hi0-accent, #2474DB));
+  --focus-ring: var(--hi0-focus-ring, #2474DB);
+  --focus-outline: var(--hi0-focus-ring, #2474DB);
 }

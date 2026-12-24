@@ -22,6 +22,8 @@ export const GEMINI_LIVE_WEBRTC_SCTP_MAX_BYTES = 65_536;
 export const GEMINI_LIVE_WEBRTC_SIGNALING_TIMEOUT_MS = 8_000;
 /** Phase 2 timeout: ICE + DTLS + `"events"` SCTP DataChannel open AFTER `setRemoteDescription`. */
 export const GEMINI_LIVE_WEBRTC_CONNECT_TIMEOUT_MS = 4_500;
+/** Grace window for transient ICE `disconnected` before triggering failure recovery. */
+export const GEMINI_LIVE_WEBRTC_ICE_DISCONNECTED_GRACE_MS = 2_500;
 
 export const DEFAULT_GEMINI_WEBRTC_ICE_SERVERS: readonly RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -47,6 +49,7 @@ export interface GeminiLiveWebRtcClientOptions {
   onFallbackNeeded?: (reason: string) => void;
   onRuntimeError?: (reason: string) => void;
   connectTimeoutMs?: number;
+  iceDisconnectedGraceMs?: number;
   rtcConfiguration?: RTCConfiguration;
   peerConnectionFactory?: (config?: RTCConfiguration) => RTCPeerConnection;
 }
@@ -97,6 +100,7 @@ async function decodeIncomingDataChannelData(data: unknown): Promise<string> {
 
 export class GeminiLiveWebRtcClient {
   private readonly opts: GeminiLiveWebRtcClientOptions;
+  private localMediaStream: MediaStream;
   private pc: RTCPeerConnection | null = null;
   private audioSender: RTCRtpSender | null = null;
   private dc: RTCDataChannel | null = null;
@@ -104,12 +108,12 @@ export class GeminiLiveWebRtcClient {
   private remoteStream: MediaStream | null = null;
   private remoteTracks: MediaStreamTrack[] = [];
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
+  private iceDisconnectedTimer: ReturnType<typeof setTimeout> | null = null;
   private readyToListenTimer: ReturnType<typeof setTimeout> | null = null;
   private readyToListenNotified = false;
   private currentAttemptRenegotiated = false;
   private currentInteractionId = '';
   private pendingAnnouncePrompt: string | undefined;
-  private hasEverOpened = false;
   private currentAttemptOpened = false;
   private fallbackSignalled = false;
   private closed = false;
@@ -120,6 +124,7 @@ export class GeminiLiveWebRtcClient {
 
   constructor(options: GeminiLiveWebRtcClientOptions) {
     this.opts = options;
+    this.localMediaStream = options.mediaStream;
   }
 
   get interactionId(): string {
@@ -140,6 +145,18 @@ export class GeminiLiveWebRtcClient {
 
   getAudioSender(): RTCRtpSender | null {
     return this.audioSender;
+  }
+
+  /** Swaps the active outbound microphone track after hardware disconnect/devicechange recovery. */
+  async replaceLocalMediaStream(stream: MediaStream): Promise<boolean> {
+    this.localMediaStream = stream;
+    if (this.closed) return false;
+    const newTrack = stream.getAudioTracks()[0] ?? null;
+    if (!this.audioSender || !newTrack || typeof this.audioSender.replaceTrack !== 'function') {
+      return false;
+    }
+    await this.audioSender.replaceTrack(newTrack);
+    return true;
   }
 
   /** Starts initial WebRTC offer/answer negotiation against Google Live Interactions. */
@@ -172,7 +189,9 @@ export class GeminiLiveWebRtcClient {
         type: 'answer',
         sdp: params.answerSdp,
       });
-      if (this.closed || this.generation !== myGen || this.currentAttemptOpened) return;
+      if (this.closed || this.generation !== myGen || this.pc !== pc || this.currentAttemptOpened) {
+        return;
+      }
       // Phase 2: start fresh ICE + DTLS + DataChannel open timer strictly AFTER answer SDP arrives
       this.startAttemptTimer(
         myGen,
@@ -181,6 +200,7 @@ export class GeminiLiveWebRtcClient {
         'ice_dc_timeout',
       );
     } catch (err) {
+      if (this.closed || this.generation !== myGen || this.pc !== pc) return;
       this.handleAttemptFailure(
         `setRemoteDescription_failed:${err instanceof Error ? err.message : String(err)}`,
       );
@@ -221,6 +241,13 @@ export class GeminiLiveWebRtcClient {
     }
   }
 
+  private clearIceDisconnectedTimer(): void {
+    if (this.iceDisconnectedTimer) {
+      clearTimeout(this.iceDisconnectedTimer);
+      this.iceDisconnectedTimer = null;
+    }
+  }
+
   private clearReadyToListenTimer(): void {
     if (this.readyToListenTimer) {
       clearTimeout(this.readyToListenTimer);
@@ -248,7 +275,9 @@ export class GeminiLiveWebRtcClient {
     this.clearConnectTimer();
     this.connectTimer = setTimeout(() => {
       this.connectTimer = null;
-      if (this.closed || this.generation !== myGen || this.currentAttemptOpened) return;
+      if (this.closed || this.generation !== myGen || this.pc !== pc || this.currentAttemptOpened) {
+        return;
+      }
       const dcState = this.dc?.readyState ?? 'none';
       this.handleAttemptFailure(
         `${phaseLabel}_${timeoutMs}ms(conn=${pc.connectionState},ice=${pc.iceConnectionState},dc=${dcState})`,
@@ -268,6 +297,7 @@ export class GeminiLiveWebRtcClient {
 
   private teardownPeerConnectionOnly(sendCompleteEvent: boolean): void {
     this.clearConnectTimer();
+    this.clearIceDisconnectedTimer();
     this.clearReadyToListenTimer();
     this.readyToListenNotified = false;
     const openCh = this.getOpenChannel() ?? this.dc;
@@ -400,11 +430,9 @@ export class GeminiLiveWebRtcClient {
   private handleAttemptFailure(reason: string): void {
     if (this.closed) return;
     this.teardownPeerConnectionOnly(false);
-    if (!this.hasEverOpened) {
-      if (!this.fallbackSignalled) {
-        this.fallbackSignalled = true;
-        this.opts.onFallbackNeeded?.(reason);
-      }
+    if (!this.fallbackSignalled && this.opts.onFallbackNeeded) {
+      this.fallbackSignalled = true;
+      this.opts.onFallbackNeeded(reason);
       return;
     }
     this.opts.onRuntimeError?.(reason);
@@ -414,9 +442,9 @@ export class GeminiLiveWebRtcClient {
     interactionId?: string;
     renegotiated: boolean;
   }): Promise<void> {
+    const myGen = ++this.generation;
     this.teardownPeerConnectionOnly(params.renegotiated);
     this.currentAttemptRenegotiated = params.renegotiated;
-    const myGen = ++this.generation;
 
     const factory =
       this.opts.peerConnectionFactory ??
@@ -466,7 +494,6 @@ export class GeminiLiveWebRtcClient {
         this.dc = channel;
         if (this.currentAttemptOpened) return;
         this.currentAttemptOpened = true;
-        this.hasEverOpened = true;
         this.clearConnectTimer();
         const announcePrompt = this.pendingAnnouncePrompt;
         this.pendingAnnouncePrompt = undefined;
@@ -507,22 +534,31 @@ export class GeminiLiveWebRtcClient {
         });
       };
       channel.onerror = () => {
-        if (this.closed || this.generation !== myGen) return;
-        if (!this.currentAttemptOpened) {
-          this.handleAttemptFailure('datachannel_error_before_open');
+        if (this.closed || this.generation !== myGen || this.pc !== pc) return;
+        const otherOpen = this.getOpenChannel();
+        if (otherOpen && otherOpen !== channel) {
+          this.dc = otherOpen;
+          return;
         }
+        this.handleAttemptFailure(
+          this.currentAttemptOpened
+            ? 'datachannel_error_after_open'
+            : 'datachannel_error_before_open',
+        );
       };
       channel.onclose = () => {
         this.channels.delete(channel);
-        if (this.closed || this.generation !== myGen) return;
+        if (this.closed || this.generation !== myGen || this.pc !== pc) return;
         const otherOpen = this.getOpenChannel();
         if (otherOpen) {
           this.dc = otherOpen;
           return;
         }
-        if (!this.currentAttemptOpened) {
-          this.handleAttemptFailure('datachannel_closed_before_open');
-        }
+        this.handleAttemptFailure(
+          this.currentAttemptOpened
+            ? 'datachannel_closed_after_open'
+            : 'datachannel_closed_before_open',
+        );
       };
 
       if (channel.readyState === 'open') {
@@ -569,7 +605,44 @@ export class GeminiLiveWebRtcClient {
       const state = pc.connectionState;
       const iceState = pc.iceConnectionState;
       if (state === 'failed' || iceState === 'failed') {
+        this.clearIceDisconnectedTimer();
         this.handleAttemptFailure(`ice_or_connection_failed:${state}/${iceState}`);
+        return;
+      }
+      if (state === 'closed' || iceState === 'closed') {
+        this.clearIceDisconnectedTimer();
+        this.handleAttemptFailure(`ice_or_connection_closed:${state}/${iceState}`);
+        return;
+      }
+      if (state === 'disconnected' || iceState === 'disconnected') {
+        if (!this.iceDisconnectedTimer) {
+          const graceMs = Math.max(
+            50,
+            this.opts.iceDisconnectedGraceMs ?? GEMINI_LIVE_WEBRTC_ICE_DISCONNECTED_GRACE_MS,
+          );
+          this.iceDisconnectedTimer = setTimeout(() => {
+            this.iceDisconnectedTimer = null;
+            if (this.closed || this.generation !== myGen || this.pc !== pc) return;
+            const curState = pc.connectionState;
+            const curIce = pc.iceConnectionState;
+            if (
+              curState === 'disconnected' ||
+              curIce === 'disconnected' ||
+              curState === 'failed' ||
+              curIce === 'failed' ||
+              curState === 'closed' ||
+              curIce === 'closed'
+            ) {
+              this.handleAttemptFailure(
+                `ice_disconnected_grace_expired_${graceMs}ms:${curState}/${curIce}`,
+              );
+            }
+          }, graceMs);
+        }
+        return;
+      }
+      if (state === 'connected' || iceState === 'connected' || iceState === 'completed') {
+        this.clearIceDisconnectedTimer();
       }
     };
     pc.onconnectionstatechange = handleStateChange;
@@ -579,7 +652,7 @@ export class GeminiLiveWebRtcClient {
     const outboundSource =
       !params.renegotiated && this.opts.initialOutboundStream
         ? this.opts.initialOutboundStream
-        : this.opts.mediaStream;
+        : this.localMediaStream;
     let hasLocalAudio = false;
     let hasLocalVideo = false;
     for (const track of outboundSource.getTracks()) {
@@ -617,9 +690,9 @@ export class GeminiLiveWebRtcClient {
 
     try {
       const offer = await pc.createOffer();
-      if (this.closed || this.generation !== myGen) return;
+      if (this.closed || this.generation !== myGen || this.pc !== pc) return;
       await pc.setLocalDescription(offer);
-      if (this.closed || this.generation !== myGen) return;
+      if (this.closed || this.generation !== myGen || this.pc !== pc) return;
       const offerSdp = pc.localDescription?.sdp ?? offer.sdp;
       if (!offerSdp) {
         this.handleAttemptFailure('empty_sdp_offer');
@@ -634,6 +707,7 @@ export class GeminiLiveWebRtcClient {
         this.handleAttemptFailure('signaling_socket_not_open');
       }
     } catch (err) {
+      if (this.closed || this.generation !== myGen || this.pc !== pc) return;
       this.handleAttemptFailure(
         `create_offer_failed:${err instanceof Error ? err.message : String(err)}`,
       );

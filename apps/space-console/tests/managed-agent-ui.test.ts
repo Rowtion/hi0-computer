@@ -104,7 +104,7 @@ test('December 2026 frontier presets, capability inference, latency tone, and re
   assert.equal(gpt63.vision, true);
 
   const glm54 = inferModelCapabilities('glm-5.4');
-  assert.equal(formatContextWindowTag(glm54.contextWindow), '200K');
+  assert.equal(formatContextWindowTag(glm54.contextWindow), '1M');
   assert.equal(glm54.reasoning, true);
 
   assert.equal(classifyLatencyTone(138), 'success');
@@ -205,7 +205,14 @@ test('applyManagedEventToSnapshot handles full turn lifecycle, tool traces, ques
     sessionId: 's1',
     timestamp: 1010,
     type: 'turn.started',
-    prompt: 'Audit workspace',
+    userMessage: {
+      id: 'u1',
+      sessionId: 's1',
+      role: 'user',
+      text: 'Audit workspace',
+      mode: 'prompt',
+      createdAt: 1010,
+    },
   });
   assert.equal(snap.activeSession?.status, 'running');
   assert.equal(snap.stageSessionId, 's1');
@@ -232,9 +239,13 @@ test('applyManagedEventToSnapshot handles full turn lifecycle, tool traces, ques
     sessionId: 's1',
     timestamp: 1030,
     type: 'tool.started',
-    callId: 'c1',
-    toolName: 'glob_files',
-    inputPreview: '{"pattern":"**/*.ts"}',
+    tool: {
+      callId: 'c1',
+      toolName: 'glob_files',
+      status: 'running',
+      startedAt: 1030,
+      inputPreview: '{"pattern":"**/*.ts"}',
+    },
   });
   assert.equal(snap.streamingBySession.s1?.tools.length, 1);
   assert.equal(snap.streamingBySession.s1?.tools[0].status, 'running');
@@ -244,8 +255,14 @@ test('applyManagedEventToSnapshot handles full turn lifecycle, tool traces, ques
     sessionId: 's1',
     timestamp: 1065,
     type: 'tool.completed',
-    callId: 'c1',
-    outputPreview: '12 files matched',
+    tool: {
+      callId: 'c1',
+      toolName: 'glob_files',
+      status: 'completed',
+      startedAt: 1030,
+      endedAt: 1065,
+      outputPreview: '12 files matched',
+    },
   });
   assert.equal(snap.streamingBySession.s1?.tools[0].status, 'completed');
   assert.equal(snap.streamingBySession.s1?.tools[0].endedAt, 1065);
@@ -679,16 +696,11 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
       embedMode: false,
       connectedAgents: [],
       mcpClientsLoaded: true,
-      recentOutputs: [],
       managedConfigured: false,
       onOpenAgentSettings: () => undefined,
       onSubmitManagedPrompt: () => undefined,
-      onLaunchBrowser: () => undefined,
-      onLaunchTerminal: () => undefined,
-      onOpenOutputs: () => undefined,
       onOpenActivity: () => undefined,
       onOpenMcpSettings: () => undefined,
-      onOpenOutputItem: () => undefined,
       onOpenServiceUrl: () => undefined,
     }),
   );
@@ -706,7 +718,6 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
       embedMode: false,
       connectedAgents: [],
       mcpClientsLoaded: true,
-      recentOutputs: [],
       managedConfigured: true,
       managedModelLabel: 'claude-sonnet-5-5',
       managedLatestSession: {
@@ -722,12 +733,8 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
       onOpenAgentSettings: () => undefined,
       onSubmitManagedPrompt: () => undefined,
       onReopenManagedSession: () => undefined,
-      onLaunchBrowser: () => undefined,
-      onLaunchTerminal: () => undefined,
-      onOpenOutputs: () => undefined,
       onOpenActivity: () => undefined,
       onOpenMcpSettings: () => undefined,
-      onOpenOutputItem: () => undefined,
       onOpenServiceUrl: () => undefined,
     }),
   );
@@ -1303,7 +1310,6 @@ test('SpaceIdleHome shows built-in Hi0 Managed Agent pill alongside external MCP
       embedMode: false,
       connectedAgents: [{ id: 'hi0-managed', name: 'Hi0 (claude-sonnet-5-5)' }],
       mcpClientsLoaded: true,
-      recentOutputs: [],
       managedConfigured: true,
       managedModelLabel: 'claude-sonnet-5-5',
       managedLatestSession: null,
@@ -1311,12 +1317,8 @@ test('SpaceIdleHome shows built-in Hi0 Managed Agent pill alongside external MCP
       onSubmitManagedPrompt: () => undefined,
       onOpenAgentSettings: () => undefined,
       onReopenManagedSession: () => undefined,
-      onLaunchBrowser: () => undefined,
-      onLaunchTerminal: () => undefined,
-      onOpenOutputs: () => undefined,
       onOpenActivity: () => undefined,
       onOpenMcpSettings: () => undefined,
-      onOpenOutputItem: () => undefined,
       onOpenServiceUrl: () => undefined,
     }),
   );
@@ -1385,9 +1387,8 @@ test('ManagedMarkdown renders full nested GFM without raw ** or 3-line clamp and
   assert.match(appSrc, /const dockHidden\s*=\s*[\s\S]*?!embedMode/);
 });
 
-test('Day-0 clean desktop: DesktopWidgetLayer renders zero nodes when empty, grows Linux-ricing widgets when populated, and DesktopEdgeSidebar tucks Outputs cleanly', async () => {
+test('Day-0 clean desktop: DesktopWidgetLayer renders zero nodes when empty and grows Linux-ricing widgets when populated', async () => {
   const { DesktopWidgetLayer } = await import('../src/managed-agent/DesktopWidgetLayer');
-  const { DesktopEdgeSidebar } = await import('../src/managed-agent/DesktopEdgeSidebar');
 
   // 1. Day-0 clean desktop renders empty string (0 DOM nodes)
   const emptyLayerHtml = renderToStaticMarkup(
@@ -1458,129 +1459,6 @@ test('Day-0 clean desktop: DesktopWidgetLayer renders zero nodes when empty, gro
   assert.match(grownLayerHtml, /data-tone="dark"/);
   assert.match(grownLayerHtml, /Hacker News Top/);
   assert.match(grownLayerHtml, /Expanding our safeguards/);
-
-  // 3. DesktopEdgeSidebar collapses to quiet edge trigger at rest and houses Outputs when opened
-  const closedSidebarHtml = renderToStaticMarkup(
-    React.createElement(DesktopEdgeSidebar, {
-      visible: true,
-      open: false,
-      onOpenChange: () => undefined,
-      outputs: [{ path: 'out/report.md', name: 'report.md', area: 'out', size: 128, mtimeMs: 1000, isDirectory: false }],
-      unseenOutputsCount: 2,
-      apps: [],
-      sessions: [],
-      activeSessionId: null,
-      widgetCount: 0,
-      onOpenOutputsBoard: () => undefined,
-      onOpenOutputItem: () => undefined,
-      onLaunchBrowser: () => undefined,
-      onLaunchTerminal: () => undefined,
-      onOpenLaunchpad: () => undefined,
-      onLaunchApp: () => undefined,
-      onOpenWallpapers: () => undefined,
-      onClearWidgets: () => undefined,
-      onSelectSession: () => undefined,
-      onCreateNewSession: () => undefined,
-      onOpenAgentSettings: () => undefined,
-      onOpenSystemSettings: () => undefined,
-    }),
-  );
-  assert.match(closedSidebarHtml, /hi0-edge-trigger/);
-  assert.match(closedSidebarHtml, /data-open="false"/);
-
-  const openSidebarHtml = renderToStaticMarkup(
-    React.createElement(DesktopEdgeSidebar, {
-      visible: true,
-      open: true,
-      onOpenChange: () => undefined,
-      outputs: [{ path: 'out/report.md', name: 'report.md', area: 'out', size: 128, mtimeMs: 1000, isDirectory: false }],
-      unseenOutputsCount: 1,
-      apps: [],
-      sessions: [],
-      activeSessionId: null,
-      widgetCount: 3,
-      onOpenOutputsBoard: () => undefined,
-      onOpenOutputItem: () => undefined,
-      onLaunchBrowser: () => undefined,
-      onLaunchTerminal: () => undefined,
-      onOpenLaunchpad: () => undefined,
-      onLaunchApp: () => undefined,
-      onOpenWallpapers: () => undefined,
-      onClearWidgets: () => undefined,
-      onSelectSession: () => undefined,
-      onCreateNewSession: () => undefined,
-      onOpenAgentSettings: () => undefined,
-      onOpenSystemSettings: () => undefined,
-    }),
-  );
-  assert.match(openSidebarHtml, /data-open="true"/);
-  assert.match(openSidebarHtml, /report\.md/);
-  assert.doesNotMatch(openSidebarHtml, /hi0-dsidebar__out-web/, 'Sidebar must never render fake wireframe web placeholders');
-
-  // 4. Floating matte rail deduplicates repeated deliverables, classifies HTML apps properly, and keeps greeting Sessions off Home
-  const { collapseSidebarOutputs } = await import('../src/managed-agent/DesktopEdgeSidebar');
-  const repeatedOutputs = [
-    { path: 'out/iui_1.html', name: 'iui_1.html', title: '中国象棋', area: 'out' as const, size: 800, mtimeMs: 3000, isDirectory: false },
-    { path: 'out/iui_2.html', name: 'iui_2.html', title: '中国象棋', area: 'out' as const, size: 790, mtimeMs: 2000, isDirectory: false },
-    { path: 'out/iui_3.html', name: 'iui_3.html', title: '中国象棋', area: 'out' as const, size: 780, mtimeMs: 1000, isDirectory: false },
-    { path: 'out/2026-12-22-nvda.md', name: '2026-12-22-nvda.md', title: '英伟达财报', area: 'out' as const, size: 512, mtimeMs: 4000, isDirectory: false },
-  ];
-  const collapsed = collapseSidebarOutputs(repeatedOutputs);
-  assert.equal(collapsed.length, 2, 'Identical title + kind deliverables should fold into a single clean row');
-  assert.equal(collapsed[0]?.kind, 'app');
-  assert.equal(collapsed[0]?.duplicateCount, 3);
-  assert.equal(collapsed[1]?.kind, 'doc');
-
-  const homeRailHtml = renderToStaticMarkup(
-    React.createElement(DesktopEdgeSidebar, {
-      visible: true,
-      open: true,
-      onOpenChange: () => undefined,
-      outputs: repeatedOutputs,
-      unseenOutputsCount: 0,
-      apps: [
-        {
-          id: 'foot',
-          title: 'Terminal',
-          kind: 'builtin',
-          category: 'system',
-          installed: true,
-          preinstalled: true,
-          running: true,
-          pid: 101,
-        },
-      ],
-      sessions: [
-        {
-          id: 's_hi',
-          agentId: 'default',
-          title: '哈喽哈喽。',
-          status: 'idle',
-          provider: 'gemini',
-          model: 'gemini-live-1',
-          createdAt: 1000,
-          updatedAt: 2000,
-        },
-      ],
-      activeSessionId: 's_hi',
-      widgetCount: 0,
-      onOpenOutputsBoard: () => undefined,
-      onOpenOutputItem: () => undefined,
-      onLaunchApp: () => undefined,
-      onClearWidgets: () => undefined,
-      onSelectSession: () => undefined,
-      onCreateNewSession: () => undefined,
-      onOpenAgentSettings: () => undefined,
-      onOpenSystemSettings: () => undefined,
-    }),
-  );
-  assert.match(homeRailHtml, /×3/, 'Folded duplicate outputs must show compact ×3 badge');
-  assert.match(homeRailHtml, /data-output-kind="app"/, 'HTML apps must be classified as app, not Web Pages');
-  assert.match(homeRailHtml, /data-app-id="foot"/, 'Apps micro-pills must be directly accessible on Home');
-  assert.doesNotMatch(homeRailHtml, /哈喽哈喽。/, 'Home rail must not dump noisy greeting Sessions on the main surface');
-  assert.doesNotMatch(homeRailHtml, /data-action="drill-sessions"/, 'Home rail omits unnecessary History entry');
-  assert.doesNotMatch(homeRailHtml, /data-action="new-session"/, 'Home rail omits unnecessary New Chat button');
-  assert.doesNotMatch(homeRailHtml, />Board</, 'Home rail omits redundant Board button next to clickable Outputs header');
 });
 
 test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D floating capsule eyes, Edge-Rail exclusion zones, Duplex Ask/Steer sidecar UI, and physical-click Needs-You Dynamic Island tray', async () => {
@@ -1591,9 +1469,6 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
   } = await import('../src/managed-agent/orb-style');
   const { ZeroSpiritOrb, resolveZeroOrbState } = await import(
     '../src/managed-agent/ZeroSpiritOrb'
-  );
-  const { OrbAppearanceSettingsSection } = await import(
-    '../src/settings/OrbAppearanceSettingsSection'
   );
   const {
     ORB_RADIUS_PX,
@@ -1683,14 +1558,6 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
       'E-v13 Spirit Orb never renders wireframe arc spinners or mouth chevrons',
     );
   }
-
-  const orbSettingsHtml = renderToStaticMarkup(
-    React.createElement(OrbAppearanceSettingsSection, { active: false, theme: 'light' }),
-  );
-  assert.match(orbSettingsHtml, /data-orb-preset="ink"/);
-  assert.match(orbSettingsHtml, /data-orb-preset="cloud"/);
-  assert.match(orbSettingsHtml, /data-orb-preset="auto"/);
-  assert.match(orbSettingsHtml, /data-orb-preset="nebula"/);
 
   // 3. Edge-Rail magnetic snapping strictly respects Dynamic Island & top-right — □ × window control exclusion zones
   const vp = { width: 1440, height: 900 };
@@ -1891,7 +1758,14 @@ test('Duplex sidecar ask + turn.heartbeat SSE reducer & store preserve active wo
     timestamp: 1000,
     type: 'turn.started',
     turnId: 'turn_1',
-    prompt: 'Run multi-phase task',
+    userMessage: {
+      id: 'u_dup_1',
+      sessionId: 'sess_dup_1',
+      role: 'user',
+      text: 'Run multi-phase task',
+      mode: 'prompt',
+      createdAt: 1000,
+    },
   });
   snap = applyManagedEventToSnapshot(snap, {
     seq: 2,
@@ -1944,7 +1818,13 @@ test('Duplex sidecar ask + turn.heartbeat SSE reducer & store preserve active wo
     sessionId: 'sess_dup_1',
     timestamp: 6000,
     type: 'turn.completed',
-    text: 'All phases done.',
+    message: {
+      id: 'asst_dup_1',
+      sessionId: 'sess_dup_1',
+      role: 'assistant',
+      text: 'All phases done.',
+      createdAt: 6000,
+    },
   });
   assert.equal(snap.heartbeatsBySession.sess_dup_1, undefined);
   assert.equal(snap.sessions[0]?.status, 'idle');
@@ -2692,4 +2572,439 @@ test('2-stage BYOK auth -> model system flow filters non-chat models, fixes pass
   );
   assert.match(consoleCss, /input\[type=['"]password['"]\]:not\(:placeholder-shown\)/);
   assert.match(onboardingCss, /input\[type=['"]password['"]\]:not\(:placeholder-shown\)/);
+});
+
+test('ZeroSpiritOrb pauses settled dormant loops, throttles sleep/calm idle, wakes immediately on hover/voice/gaze/state, and coalesces pointermove reads', async () => {
+  const {
+    ZeroSpiritOrb,
+    isDormantOrbSettled,
+    isOrbGazeIgnoredState,
+    resolveOrbScheduleDecision,
+  } = await import('../src/managed-agent/ZeroSpiritOrb');
+
+  const settledDormantState = {
+    yaw: 0,
+    pitch: 0,
+    roll: 0,
+    yawV: 0,
+    pitchV: 0,
+    rollV: 0,
+    energy: 0,
+    dormantMix: 1,
+    errorMix: 0,
+    prismMix: 0,
+    scanMix: 0,
+    actMix: 0,
+    needsYouMix: 0,
+    composeMix: 0,
+    speakMix: 0,
+    sleepMix: 0,
+    nebulaMix: 0,
+    voiceMix: 0,
+    curBody: [0.1, 0.2, 0.3] as const,
+    targetBody: [0.1, 0.2, 0.3] as const,
+    curAccent: [0.4, 0.5, 0.6] as const,
+    targetAccent: [0.4, 0.5, 0.6] as const,
+    curMist: 0.06,
+    targetMist: 0.06,
+    curAura: 0.5,
+    targetAura: 0.5,
+  };
+
+  assert.equal(isDormantOrbSettled(settledDormantState), true);
+  assert.equal(isDormantOrbSettled({ ...settledDormantState, yaw: 0.05 }), false);
+  assert.equal(isDormantOrbSettled({ ...settledDormantState, dormantMix: 0.8 }), false);
+  assert.equal(isDormantOrbSettled({ ...settledDormantState, energy: 0.1 }), false);
+
+  const baseSchedule = {
+    visualState: 'idle' as const,
+    reducedMotion: false,
+    documentHidden: false,
+    hovered: false,
+    liveVoiceActive: false,
+    voiceLevel: 0,
+    voiceMix: 0,
+    blinking: false,
+    pointerGazeActive: false,
+    backdropOccluded: false,
+    dormantSettled: false,
+  };
+
+  // 1. Dormant runs rAF until springs settle, then pauses completely
+  assert.deepEqual(
+    resolveOrbScheduleDecision({
+      ...baseSchedule,
+      visualState: 'dormant',
+      dormantSettled: false,
+    }),
+    { mode: 'raf', intervalMs: 0 },
+  );
+  assert.deepEqual(
+    resolveOrbScheduleDecision({
+      ...baseSchedule,
+      visualState: 'dormant',
+      dormantSettled: true,
+    }),
+    { mode: 'paused', intervalMs: 0 },
+  );
+
+  // 2. Calm idle and sleep throttle via cancellable timer intervals
+  const calmIdle = resolveOrbScheduleDecision({
+    ...baseSchedule,
+    visualState: 'idle',
+    backdropOccluded: false,
+  });
+  assert.equal(calmIdle.mode, 'throttled');
+  assert.ok(
+    calmIdle.intervalMs >= 50 && calmIdle.intervalMs <= 67,
+    `Expected unoccluded calm idle interval in 15-20 fps range (50-67ms), got ${calmIdle.intervalMs}ms`,
+  );
+
+  const occludedIdle = resolveOrbScheduleDecision({
+    ...baseSchedule,
+    visualState: 'idle',
+    backdropOccluded: true,
+  });
+  assert.equal(occludedIdle.mode, 'throttled');
+  assert.ok(
+    occludedIdle.intervalMs >= 67 && occludedIdle.intervalMs <= 85,
+    `Expected occluded idle interval in 12-15 fps range (67-85ms), got ${occludedIdle.intervalMs}ms`,
+  );
+  assert.ok(occludedIdle.intervalMs > calmIdle.intervalMs);
+
+  const sleepDecision = resolveOrbScheduleDecision({
+    ...baseSchedule,
+    visualState: 'sleep',
+    backdropOccluded: false,
+  });
+  assert.equal(sleepDecision.mode, 'throttled');
+  assert.ok(
+    sleepDecision.intervalMs >= 67 && sleepDecision.intervalMs <= 85,
+    `Expected sleep interval in 12-15 fps range (67-85ms), got ${sleepDecision.intervalMs}ms`,
+  );
+
+  // 3. Immediate native rAF wake on hover, voice, blink, pointer gaze, or active states
+  assert.equal(
+    resolveOrbScheduleDecision({ ...baseSchedule, visualState: 'idle', hovered: true }).mode,
+    'raf',
+  );
+  assert.equal(
+    resolveOrbScheduleDecision({ ...baseSchedule, visualState: 'sleep', hovered: true }).mode,
+    'raf',
+  );
+  assert.equal(
+    resolveOrbScheduleDecision({ ...baseSchedule, visualState: 'idle', liveVoiceActive: true }).mode,
+    'raf',
+  );
+  assert.equal(
+    resolveOrbScheduleDecision({ ...baseSchedule, visualState: 'idle', voiceLevel: 0.25 }).mode,
+    'raf',
+  );
+  assert.equal(
+    resolveOrbScheduleDecision({ ...baseSchedule, visualState: 'idle', blinking: true }).mode,
+    'raf',
+  );
+  assert.equal(
+    resolveOrbScheduleDecision({ ...baseSchedule, visualState: 'idle', pointerGazeActive: true }).mode,
+    'raf',
+  );
+  assert.equal(
+    resolveOrbScheduleDecision({ ...baseSchedule, visualState: 'sleep', pointerGazeActive: true }).mode,
+    'throttled',
+  );
+  for (const activeState of [
+    'composing',
+    'speaking',
+    'thinking',
+    'scanning',
+    'acting',
+    'needs_you',
+    'error',
+  ] as const) {
+    assert.equal(
+      resolveOrbScheduleDecision({ ...baseSchedule, visualState: activeState }).mode,
+      'raf',
+      `Active state ${activeState} must use native rAF`,
+    );
+  }
+  assert.equal(
+    resolveOrbScheduleDecision({ ...baseSchedule, visualState: 'thinking', reducedMotion: true }).mode,
+    'paused',
+  );
+  assert.equal(
+    resolveOrbScheduleDecision({ ...baseSchedule, visualState: 'thinking', documentHidden: true }).mode,
+    'paused',
+  );
+
+  // 4. Gaze-ignored states skip pointermove work
+  for (const ignored of ['dormant', 'sleep', 'error', 'scanning', 'acting', 'thinking'] as const) {
+    assert.equal(isOrbGazeIgnoredState(ignored), true);
+  }
+  for (const gazeActive of ['idle', 'composing', 'speaking', 'needs_you'] as const) {
+    assert.equal(isOrbGazeIgnoredState(gazeActive), false);
+  }
+
+  // 5. SSR render supports backdropOccluded prop cleanly
+  const occludedHtml = renderToStaticMarkup(
+    React.createElement(ZeroSpiritOrb, {
+      state: 'idle',
+      backdropOccluded: true,
+      interactive: false,
+    }),
+  );
+  assert.match(occludedHtml, /data-visual="idle"/);
+
+  // 6. Structural invariants: pointermove coalescing, theme ref caching, timer+rAF cleanup, and occlusion forwarding
+  const orbSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/ZeroSpiritOrb.tsx'),
+    'utf8',
+  );
+  const pointerEffectStart = orbSrc.indexOf("window.addEventListener('pointermove'");
+  const pointerBlock = orbSrc.slice(Math.max(0, pointerEffectStart - 450), pointerEffectStart + 120);
+  assert.doesNotMatch(
+    pointerBlock,
+    /getBoundingClientRect/,
+    'pointermove handler must coalesce coordinates without synchronous getBoundingClientRect calls',
+  );
+  assert.match(pointerBlock, /isOrbGazeIgnoredState/);
+  assert.match(pointerBlock, /rawPointerRef\.current\.dirty\s*=\s*true/);
+
+  const stepFrameStart = orbSrc.indexOf('const stepFrame =');
+  const stepFrameEnd = orbSrc.indexOf('const scheduleNext =', stepFrameStart);
+  const stepFrameBody = orbSrc.slice(stepFrameStart, stepFrameEnd);
+  assert.doesNotMatch(
+    stepFrameBody,
+    /getAttribute\(['"]data-theme['"]\)/,
+    'stepFrame must use docThemeRef instead of reading data-theme from documentElement every frame',
+  );
+  assert.match(stepFrameBody, /docThemeRef\.current === 'dark'/);
+  assert.match(orbSrc, /window\.clearTimeout\(timerId\)/);
+  assert.match(orbSrc, /window\.cancelAnimationFrame\(rafId\)/);
+
+  const dockSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'),
+    'utf8',
+  );
+  assert.match(
+    dockSrc,
+    /<ZeroSpiritOrb[\s\S]*?backdropOccluded=\{effectiveBackdropOccluded\}/,
+    'SpiritOrbDock must forward effectiveBackdropOccluded to ZeroSpiritOrb',
+  );
+});
+
+test('renameManagedSession (PATCH) and deleteManagedSession (DELETE) attach viewer auth header and update store snapshot cleanly', async () => {
+  const { setMcpViewerTokenForTest } = await import('../src/lib/hub-auth');
+  const {
+    createManagedSession,
+    deleteManagedSession,
+    getManagedAgentSnapshot,
+    renameManagedSession,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+
+  resetManagedAgentStoreForTest();
+  setMcpViewerTokenForTest('tok_sidebar_verify');
+
+  const requests: Array<{ method: string; url: string; token: string | null; body: unknown }> = [];
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = init?.method ?? 'GET';
+    const token = new Headers(init?.headers).get('X-Hi0-Viewer-Token');
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+    requests.push({ method, url, token, body });
+
+    if (url === '/api/managed/sessions' && method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          session: {
+            id: 'sess_edit_1',
+            agentId: 'default-operator',
+            title: 'Draft title',
+            status: 'idle',
+            provider: 'anthropic',
+            model: 'claude-sonnet-5-5',
+            createdAt: 1000,
+            updatedAt: 1000,
+            messages: [],
+          },
+        }),
+        { status: 201 },
+      );
+    }
+
+    if (url === '/api/managed/sessions/sess_edit_1' && method === 'PATCH') {
+      const patchBody = body as { title: string };
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          session: {
+            id: 'sess_edit_1',
+            agentId: 'default-operator',
+            title: patchBody.title,
+            status: 'idle',
+            provider: 'anthropic',
+            model: 'claude-sonnet-5-5',
+            createdAt: 1000,
+            updatedAt: 1500,
+          },
+        }),
+        { status: 200 },
+      );
+    }
+
+    if (url === '/api/managed/sessions/sess_edit_1' && method === 'DELETE') {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    const created = await createManagedSession('Draft title', mockFetch);
+    assert.equal(created?.id, 'sess_edit_1');
+
+    const renamed = await renameManagedSession('sess_edit_1', '  Polished Session Title  ', mockFetch);
+    assert.equal(renamed?.title, 'Polished Session Title');
+    assert.equal(
+      getManagedAgentSnapshot().sessions.find((s) => s.id === 'sess_edit_1')?.title,
+      'Polished Session Title',
+    );
+    assert.equal(
+      getManagedAgentSnapshot().sessionDetails.sess_edit_1?.title,
+      'Polished Session Title',
+    );
+    assert.equal(getManagedAgentSnapshot().activeSession?.title, 'Polished Session Title');
+
+    const deleted = await deleteManagedSession('sess_edit_1', mockFetch);
+    assert.equal(deleted, true);
+    assert.equal(getManagedAgentSnapshot().sessions.length, 0);
+
+    assert.equal(requests.length, 3);
+    assert.deepEqual(requests[1], {
+      method: 'PATCH',
+      url: '/api/managed/sessions/sess_edit_1',
+      token: 'tok_sidebar_verify',
+      body: { title: 'Polished Session Title' },
+    });
+    assert.equal(requests[2]?.method, 'DELETE');
+    assert.equal(requests[2]?.token, 'tok_sidebar_verify');
+  } finally {
+    setMcpViewerTokenForTest(null);
+    resetManagedAgentStoreForTest();
+  }
+});
+
+test('DesktopWidgetLayer marks data-receded="true" when foreground tasks take the stage', async () => {
+  const { DesktopWidgetLayer } = await import('../src/managed-agent/DesktopWidgetLayer');
+  const now = Date.now();
+
+  const recededWidgetsHtml = renderToStaticMarkup(
+    React.createElement(DesktopWidgetLayer, {
+      widgets: [
+        {
+          id: 'ambient-clock',
+          kind: 'clock-card',
+          slot: 'top-left',
+          tone: 'dark',
+          updatedAt: now,
+        },
+      ],
+      receded: true,
+      waylandReady: true,
+      openWindowCount: 0,
+      outputsCount: 1,
+      onRemoveWidget: () => undefined,
+      onLaunchBrowser: () => undefined,
+      onLaunchTerminal: () => undefined,
+      onOpenOutputs: () => undefined,
+      onOpenWallpapers: () => undefined,
+      onOpenSettings: () => undefined,
+      onOpenAllApps: () => undefined,
+      onLaunchAppById: () => undefined,
+      onOpenUrl: () => undefined,
+    }),
+  );
+  assert.match(recededWidgetsHtml, /hi0-dwidget-layer" data-receded="true"/);
+});
+
+test('Hi0BrowserWindow and SpiritOrbDock obey React Rules of Hooks with zero hooks after early returns', async () => {
+  const ts = (await import('typescript')).default;
+
+  const componentFiles = [
+    { file: 'src/managed-agent/SpiritOrbDock.tsx', fnName: 'SpiritOrbDock' },
+    { file: 'src/components/Hi0BrowserWindow.tsx', fnName: 'Hi0BrowserWindow' },
+  ];
+
+  const isHookCall = (node: import('typescript').Node): string | null => {
+    if (!ts.isCallExpression(node)) return null;
+    const expr = node.expression;
+    if (ts.isIdentifier(expr) && /^use[A-Z]/.test(expr.text)) {
+      return expr.text;
+    }
+    if (
+      ts.isPropertyAccessExpression(expr) &&
+      ts.isIdentifier(expr.name) &&
+      /^use[A-Z]/.test(expr.name.text)
+    ) {
+      return expr.name.text;
+    }
+    return null;
+  };
+
+  const statementContainsReturn = (stmt: import('typescript').Statement): boolean => {
+    let found = false;
+    const walk = (n: import('typescript').Node) => {
+      if (found) return;
+      if (ts.isFunctionLike(n)) {
+        return;
+      }
+      if (ts.isReturnStatement(n)) {
+        found = true;
+        return;
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(stmt);
+    return found;
+  };
+
+  const collectHooksInStatement = (stmt: import('typescript').Statement): string[] => {
+    const hooks: string[] = [];
+    const walk = (n: import('typescript').Node) => {
+      if (ts.isFunctionLike(n)) return;
+      const hook = isHookCall(n);
+      if (hook) hooks.push(hook);
+      ts.forEachChild(n, walk);
+    };
+    walk(stmt);
+    return hooks;
+  };
+
+  for (const { file, fnName } of componentFiles) {
+    const absPath = resolve(consoleRoot, file);
+    const sourceText = readFileSync(absPath, 'utf8');
+    const sf = ts.createSourceFile(absPath, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    let targetBody: import('typescript').Block | null = null;
+    for (const stmt of sf.statements) {
+      if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === fnName && stmt.body) {
+        targetBody = stmt.body;
+        break;
+      }
+    }
+    assert.ok(targetBody, `Expected function declaration ${fnName} in ${file}`);
+    let seenEarlyReturn = false;
+    for (const stmt of targetBody.statements) {
+      const hooks = collectHooksInStatement(stmt);
+      if (seenEarlyReturn && hooks.length > 0) {
+        assert.fail(
+          `${file} (${fnName}) calls React hook(s) [${hooks.join(', ')}] after an early return statement`,
+        );
+      }
+      if (statementContainsReturn(stmt)) {
+        seenEarlyReturn = true;
+      }
+    }
+  }
 });

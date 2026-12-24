@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { deflateSync, inflateSync } from 'node:zlib';
-import { InputArbiter } from '../src/index.js';
+import { InputArbiter, maskSecretKey } from '../src/index.js';
 import { createMcpRuntime } from '../src/mcp-runtime.js';
 import {
   decodePngToRgba,
@@ -12,8 +12,10 @@ import {
   redactPngRegions,
   redactPngRegionsAsync,
   redactSecretText,
+  redactStructuredValue,
   shutdownPngWorker,
 } from '../src/redaction.js';
+import { maskUserToken } from '../src/users.js';
 
 const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
@@ -107,7 +109,8 @@ test('redactSecretText scrubs high-confidence tokens and private keys without ma
     'Raw JWT: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyXzQifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
     'Git URL: https://deploy:s3cr3tP4ss!@git.example.com/org/repo.git',
     'AWS temp: ASIA1234567890ABCDEF and permanent AKIA1234567890ABCDEF',
-    'CLI args: --api_key=my_api_key_value_12345 password="MyPassword98765" client_secret: topSecretClientVal',
+    'OpenRouter: sk-or-v1-abcdefghijklmnopqrstuvwxyz123456 and Vercel: vck_abcdefghijklmnopqrstuvwxyz123456',
+    'CLI args: --api_key=my_api_key_value_12345 --token myCliTokenValue9876 password="MyPassword98765" client_secret: topSecretClientVal',
     '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----',
   ].join('\n');
 
@@ -116,6 +119,8 @@ test('redactSecretText scrubs high-confidence tokens and private keys without ma
   assert.doesNotMatch(out, /sk-proj-abcdef/);
   assert.doesNotMatch(out, /sk-svcacct-abcdef/);
   assert.doesNotMatch(out, /sk-ant-api03-abcdef/);
+  assert.doesNotMatch(out, /sk-or-v1-abcdef/);
+  assert.doesNotMatch(out, /vck_abcdef/);
   assert.doesNotMatch(out, /ghp_1234567890/);
   assert.doesNotMatch(out, /eyJhbGciOiJIUzI1Ni/);
   assert.doesNotMatch(out, /dXNlcjpzdXBlcnNlY3JldHBhc3M=/);
@@ -125,6 +130,7 @@ test('redactSecretText scrubs high-confidence tokens and private keys without ma
   assert.doesNotMatch(out, /ASIA1234567890ABCDEF/);
   assert.doesNotMatch(out, /AKIA1234567890ABCDEF/);
   assert.doesNotMatch(out, /my_api_key_value_12345/);
+  assert.doesNotMatch(out, /myCliTokenValue9876/);
   assert.doesNotMatch(out, /MyPassword98765/);
   assert.doesNotMatch(out, /topSecretClientVal/);
   assert.doesNotMatch(out, /MIIEowIBAAKCAQEAtest/);
@@ -135,6 +141,27 @@ test('redactSecretText scrubs high-confidence tokens and private keys without ma
   assert.match(out, /https:\/\/deploy:\[redacted\]@git\.example\.com/);
   assert.match(out, /\[redacted-private-key\]/);
   assert.equal(redactSecretText(out), out, 'redactSecretText must be idempotent');
+});
+
+test('wland-hub re-exports redactStructuredValue and routes maskSecretKey and maskUserToken through shared helper', () => {
+  const scrubbed = redactStructuredValue(
+    {
+      token: 'vck_abcdefghijklmnopqrstuvwxyz123456',
+      nested: { deep: { key: 'sk-or-v1-abcdefghijklmnopqrstuvwxyz123456' } },
+    },
+    { maxDepth: 2, depthExceededValue: '[truncated]' },
+  ) as { token: string; nested: { deep: { key: unknown } } };
+  assert.equal(scrubbed.token, REDACTED_VALUE);
+  assert.deepEqual(scrubbed.nested.deep, { key: '[truncated]' });
+
+  assert.equal(maskSecretKey(''), '');
+  assert.equal(maskSecretKey('   '), '');
+  assert.equal(maskSecretKey('short123'), 'sh••••');
+  assert.equal(maskSecretKey('sk-proj-1234567890abcd'), 'sk-p••••abcd');
+
+  assert.equal(maskUserToken(''), 'hi0_u_••••');
+  assert.equal(maskUserToken('hi0_u_short'), 'hi0_u_••••');
+  assert.equal(maskUserToken('hi0_u_0123456789abcdef01234567'), 'hi0_u_0123…4567');
 });
 
 test('redactPngRegions masks sensitive rectangles cleanly while preserving surrounding pixels', () => {
@@ -523,3 +550,304 @@ test('ui_screenshot with CDP sensitive fields and viewport region fuses redactio
     shutdownPngWorker();
   }
 });
+
+test('ui_screenshot default JPEG probes sensitive fields first and issues a single PNG capture on sensitive pages', async () => {
+  const whitePng = makeSolidRgbaPng(80, 60, 255, 255, 255, 255);
+  const callOrder: string[] = [];
+  const captureCalls: Array<Record<string, unknown>> = [];
+  const arbiter = new InputArbiter();
+  const runtime = createMcpRuntime({
+    arbiter,
+    vm: {
+      cdpCommand: async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'Runtime.evaluate') {
+          callOrder.push('Runtime.evaluate');
+          return {
+            ok: true,
+            targetId: 't1',
+            result: {
+              result: {
+                value: {
+                  width: 80,
+                  height: 60,
+                  dpr: 1,
+                  sensitiveRects: [{ x: 10, y: 10, width: 30, height: 14 }],
+                },
+              },
+            },
+          };
+        }
+        if (method === 'Page.captureScreenshot') {
+          callOrder.push('Page.captureScreenshot');
+          captureCalls.push({ ...(params ?? {}) });
+          return {
+            ok: true,
+            targetId: 't1',
+            result: { data: whitePng.toString('base64') },
+          };
+        }
+        return { ok: true, targetId: 't1', result: {} };
+      },
+    } as never,
+  });
+
+  try {
+    const shotRes = await runtime.executeTool('ui_screenshot', { scope: 'cdp' });
+    assert.equal(shotRes.ok, true);
+    assert.deepEqual(callOrder, ['Runtime.evaluate', 'Page.captureScreenshot']);
+    assert.equal(captureCalls.length, 1);
+    assert.equal(captureCalls[0]!.format, 'png');
+    assert.equal(captureCalls[0]!.quality, undefined);
+
+    const shotData = shotRes.data as {
+      mimeType: string;
+      dataBase64: string;
+      redactedRegions?: number;
+    };
+    assert.equal(shotData.mimeType, 'image/png');
+    assert.equal(shotData.redactedRegions, 1);
+    const maskedPng = Buffer.from(shotData.dataBase64, 'base64');
+    assert.ok(maskedPng.subarray(0, 8).equals(PNG_SIG));
+    // Inside sensitive rect -> shield fill (#111827)
+    assert.deepEqual(decodeRgbaPngPixel(maskedPng, 80, 12, 12), [17, 24, 39, 255]);
+  } finally {
+    runtime.close();
+    shutdownPngWorker();
+  }
+});
+
+test('ui_screenshot default JPEG probes sensitive fields first and issues a single JPEG capture on non-sensitive pages', async () => {
+  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+  const callOrder: string[] = [];
+  const captureCalls: Array<Record<string, unknown>> = [];
+  const arbiter = new InputArbiter();
+  const runtime = createMcpRuntime({
+    arbiter,
+    vm: {
+      cdpCommand: async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'Runtime.evaluate') {
+          callOrder.push('Runtime.evaluate');
+          return {
+            ok: true,
+            targetId: 't1',
+            result: {
+              result: {
+                value: {
+                  width: 1280,
+                  height: 800,
+                  dpr: 1,
+                  sensitiveRects: [],
+                },
+              },
+            },
+          };
+        }
+        if (method === 'Page.captureScreenshot') {
+          callOrder.push('Page.captureScreenshot');
+          captureCalls.push({ ...(params ?? {}) });
+          return {
+            ok: true,
+            targetId: 't1',
+            result: { data: fakeJpeg.toString('base64') },
+          };
+        }
+        return { ok: true, targetId: 't1', result: {} };
+      },
+    } as never,
+  });
+
+  try {
+    const shotRes = await runtime.executeTool('ui_screenshot', { scope: 'cdp', quality: 75 });
+    assert.equal(shotRes.ok, true);
+    assert.deepEqual(callOrder, ['Runtime.evaluate', 'Page.captureScreenshot']);
+    assert.equal(captureCalls.length, 1);
+    assert.equal(captureCalls[0]!.format, 'jpeg');
+    assert.equal(captureCalls[0]!.quality, 75);
+
+    const shotData = shotRes.data as {
+      mimeType: string;
+      dataBase64: string;
+      redactedRegions?: number;
+    };
+    assert.equal(shotData.mimeType, 'image/jpeg');
+    assert.equal(shotData.redactedRegions, undefined);
+    const jpegBuf = Buffer.from(shotData.dataBase64, 'base64');
+    assert.equal(jpegBuf[0], 0xff);
+    assert.equal(jpegBuf[1], 0xd8);
+    assert.equal(jpegBuf[jpegBuf.length - 2], 0xff);
+    assert.equal(jpegBuf[jpegBuf.length - 1], 0xd9);
+  } finally {
+    runtime.close();
+  }
+});
+
+test('ui_screenshot explicit PNG retains parallel probe and single PNG capture', async () => {
+  const whitePng = makeSolidRgbaPng(80, 60, 255, 255, 255, 255);
+  let probeStartedWhileCapturePending = false;
+  let releaseCapture: () => void = () => {};
+  const captureGate = new Promise<void>((resolve) => {
+    releaseCapture = resolve;
+  });
+  let captureInFlight = false;
+  const captureCalls: Array<Record<string, unknown>> = [];
+  const arbiter = new InputArbiter();
+  const runtime = createMcpRuntime({
+    arbiter,
+    vm: {
+      cdpCommand: async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'Page.captureScreenshot') {
+          captureCalls.push({ ...(params ?? {}) });
+          captureInFlight = true;
+          await captureGate;
+          captureInFlight = false;
+          return {
+            ok: true,
+            targetId: 't1',
+            result: { data: whitePng.toString('base64') },
+          };
+        }
+        if (method === 'Runtime.evaluate') {
+          if (captureInFlight) {
+            probeStartedWhileCapturePending = true;
+          }
+          releaseCapture?.();
+          return {
+            ok: true,
+            targetId: 't1',
+            result: {
+              result: {
+                value: {
+                  width: 80,
+                  height: 60,
+                  dpr: 1,
+                  sensitiveRects: [{ x: 10, y: 10, width: 30, height: 14 }],
+                },
+              },
+            },
+          };
+        }
+        return { ok: true, targetId: 't1', result: {} };
+      },
+    } as never,
+  });
+
+  try {
+    const shotRes = await runtime.executeTool('ui_screenshot', { scope: 'cdp', format: 'png' });
+    assert.equal(shotRes.ok, true);
+    assert.equal(probeStartedWhileCapturePending, true);
+    assert.equal(captureCalls.length, 1);
+    assert.equal(captureCalls[0]!.format, 'png');
+    const shotData = shotRes.data as { mimeType: string; redactedRegions?: number };
+    assert.equal(shotData.mimeType, 'image/png');
+    assert.equal(shotData.redactedRegions, 1);
+  } finally {
+    releaseCapture?.();
+    runtime.close();
+    shutdownPngWorker();
+  }
+});
+
+test('ui_screenshot default JPEG fails closed when sensitive-field probe fails or PNG capture fails on a sensitive page', async () => {
+  // Case 1: Runtime.evaluate returns CDP error -> must fail closed and never call Page.captureScreenshot
+  {
+    let captureCount = 0;
+    const runtime = createMcpRuntime({
+      arbiter: new InputArbiter(),
+      vm: {
+        cdpCommand: async (method: string) => {
+          if (method === 'Runtime.evaluate') {
+            return { ok: false, targetId: 't1', error: 'Execution context destroyed' };
+          }
+          if (method === 'Page.captureScreenshot') {
+            captureCount += 1;
+            return { ok: true, targetId: 't1', result: { data: Buffer.from('unverified').toString('base64') } };
+          }
+          return { ok: true, targetId: 't1', result: {} };
+        },
+      } as never,
+    });
+    try {
+      const res = await runtime.executeTool('ui_screenshot', { scope: 'cdp' });
+      assert.equal(res.ok, false);
+      assert.equal(res.error?.code, 'SEMANTIC_UNAVAILABLE');
+      assert.equal(captureCount, 0);
+    } finally {
+      runtime.close();
+    }
+  }
+
+  // Case 2: Runtime.evaluate throws page exception -> must fail closed and never call Page.captureScreenshot
+  {
+    let captureCount = 0;
+    const runtime = createMcpRuntime({
+      arbiter: new InputArbiter(),
+      vm: {
+        cdpCommand: async (method: string) => {
+          if (method === 'Runtime.evaluate') {
+            return {
+              ok: true,
+              targetId: 't1',
+              result: { exceptionDetails: { text: 'ReferenceError: boom' } },
+            };
+          }
+          if (method === 'Page.captureScreenshot') {
+            captureCount += 1;
+            return { ok: true, targetId: 't1', result: { data: Buffer.from('unverified').toString('base64') } };
+          }
+          return { ok: true, targetId: 't1', result: {} };
+        },
+      } as never,
+    });
+    try {
+      const res = await runtime.executeTool('ui_screenshot', { scope: 'cdp' });
+      assert.equal(res.ok, false);
+      assert.equal(res.error?.code, 'SEMANTIC_UNAVAILABLE');
+      assert.equal(captureCount, 0);
+    } finally {
+      runtime.close();
+    }
+  }
+
+  // Case 3: Sensitive fields detected, PNG Page.captureScreenshot fails -> must fail closed (no JPEG fallback)
+  {
+    const captureCalls: Array<Record<string, unknown>> = [];
+    const runtime = createMcpRuntime({
+      arbiter: new InputArbiter(),
+      vm: {
+        cdpCommand: async (method: string, params?: Record<string, unknown>) => {
+          if (method === 'Runtime.evaluate') {
+            return {
+              ok: true,
+              targetId: 't1',
+              result: {
+                result: {
+                  value: {
+                    width: 1280,
+                    height: 800,
+                    dpr: 1,
+                    sensitiveRects: [{ x: 100, y: 100, width: 200, height: 32 }],
+                  },
+                },
+              },
+            };
+          }
+          if (method === 'Page.captureScreenshot') {
+            captureCalls.push({ ...(params ?? {}) });
+            return { ok: false, targetId: 't1', error: 'PNG capture timed out' };
+          }
+          return { ok: true, targetId: 't1', result: {} };
+        },
+      } as never,
+    });
+    try {
+      const res = await runtime.executeTool('ui_screenshot', { scope: 'cdp' });
+      assert.equal(res.ok, false);
+      assert.equal(res.error?.code, 'SEMANTIC_UNAVAILABLE');
+      assert.equal(captureCalls.length, 1);
+      assert.equal(captureCalls[0]!.format, 'png');
+    } finally {
+      runtime.close();
+    }
+  }
+});
+

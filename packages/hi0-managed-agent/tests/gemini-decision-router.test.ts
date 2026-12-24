@@ -13,7 +13,7 @@ import {
   ManagedFxDriver,
   probeProviderConnection,
   type ManagedResolvedProviderConfig,
-  type ManagedSessionEvent,
+  type ManagedDriverEvent,
 } from '../src/index.js';
 
 function makeDecisionsResponse(answers: {
@@ -427,7 +427,7 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
       apiKey: 'test-official-key',
     };
 
-    const events: ManagedSessionEvent[] = [];
+    const events: ManagedDriverEvent[] = [];
     const driver = new ManagedFxDriver({
       resolveProviderConfig: () => activeConfig,
       onEvent: (ev) => events.push(ev),
@@ -511,7 +511,7 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
 
       const startedModels = events
         .filter(
-          (e): e is Extract<ManagedSessionEvent, { type: 'turn.started' }> =>
+          (e): e is Extract<ManagedDriverEvent, { type: 'turn.started' }> =>
             e.type === 'turn.started',
         )
         .map((e) => e.model);
@@ -603,5 +603,155 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
       parsedModels.map((m) => m.id),
       ['gemini-helium', 'gemini-4-neon', 'gemini-2.5-flash'],
     );
+  });
+
+  it('enforces a single shared timeoutMs budget across primary 404 and fallback retry, and skips fallback when remaining budget is too small', async () => {
+    const waitAbortable = (ms: number, signal?: AbortSignal | null) =>
+      new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new Error('Aborted'));
+          return;
+        }
+        const timer = setTimeout(resolve, ms);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(new Error('Aborted'));
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+
+    // Case 1: Slow 404 on primary (100ms) + hanging fallback within 300ms shared budget
+    const attemptedModels1: string[] = [];
+    const router1 = new GeminiDecisionRouter({
+      timeoutMs: 300,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
+        attemptedModels1.push(String(body.model));
+        if (body.model === GEMINI_DECISION_PRIMARY_MODEL) {
+          await waitAbortable(100, init?.signal);
+          return new Response(
+            JSON.stringify({ error: { message: 'Model gemini-decision-2 is not found' } }),
+            { status: 404 },
+          );
+        }
+        // Fallback stalls until aborted by the remaining shared deadline (~200ms)
+        await waitAbortable(2_000, init?.signal);
+        return makeDecisionsResponse({ needs_frontier_model: [0.1, 0.9] });
+      },
+    });
+
+    const t0 = Date.now();
+    const res1 = await router1.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: '你好',
+    });
+    const elapsed1 = Date.now() - t0;
+
+    assert.deepEqual(attemptedModels1, [
+      GEMINI_DECISION_PRIMARY_MODEL,
+      GEMINI_DECISION_FALLBACK_MODEL,
+    ]);
+    assert.equal(res1.source, 'heuristic_fallback');
+    assert.ok(
+      elapsed1 < 480,
+      `Expected shared 300ms budget to abort fallback well before 2x timeout (600ms), got ${elapsed1}ms`,
+    );
+
+    // Case 2: Slow 404 on primary (220ms) leaves < 120ms remaining -> skips fallback retry altogether
+    const attemptedModels2: string[] = [];
+    const router2 = new GeminiDecisionRouter({
+      timeoutMs: 300,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
+        attemptedModels2.push(String(body.model));
+        await waitAbortable(220, init?.signal);
+        return new Response(
+          JSON.stringify({ error: { message: 'Model gemini-decision-2 is not found' } }),
+          { status: 404 },
+        );
+      },
+    });
+
+    const res2 = await router2.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: '你好',
+    });
+    assert.deepEqual(attemptedModels2, [GEMINI_DECISION_PRIMARY_MODEL]);
+    assert.equal(res2.source, 'heuristic_fallback');
+  });
+
+  it('opens a short per-endpoint cooldown after repeated timeouts and resumes API calls after expiry without penalizing caller aborts', async () => {
+    let fakeNow = 1_700_000_000_000;
+    let shouldStall = true;
+    let fetchCalls = 0;
+
+    const router = new GeminiDecisionRouter({
+      timeoutMs: 250,
+      now: () => fakeNow,
+      fetchImpl: async (_url, init) => {
+        fetchCalls += 1;
+        if (shouldStall) {
+          await new Promise<void>((resolve, reject) => {
+            if (init?.signal?.aborted) {
+              reject(new Error('Aborted'));
+              return;
+            }
+            const timer = setTimeout(resolve, 5_000);
+            init?.signal?.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                reject(new Error('Aborted'));
+              },
+              { once: true },
+            );
+          });
+        }
+        return makeDecisionsResponse({ needs_frontier_model: [0.05, 0.95] });
+      },
+    });
+
+    // Two consecutive timeouts open the 30s cooldown
+    const fail1 = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 1' });
+    assert.equal(fail1.source, 'heuristic_fallback');
+    assert.equal(fetchCalls, 1);
+
+    const fail2 = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 2' });
+    assert.equal(fail2.source, 'heuristic_fallback');
+    assert.equal(fetchCalls, 2);
+
+    // During cooldown window -> returns heuristic_fallback immediately with 0 network calls
+    fakeNow += 10_000;
+    const cooled1 = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 3' });
+    assert.equal(cooled1.source, 'heuristic_fallback');
+    assert.equal(fetchCalls, 2);
+
+    fakeNow += 19_999;
+    const cooled2 = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 4' });
+    assert.equal(cooled2.source, 'heuristic_fallback');
+    assert.equal(fetchCalls, 2);
+
+    // After 30s cooldown expires -> resumes calling /v1beta/decisions and resets health on success
+    shouldStall = false;
+    fakeNow += 2;
+    const recovered = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 5' });
+    assert.equal(recovered.source, 'decisions_api');
+    assert.equal(recovered.targetModel, GOOGLE_ROUTED_FAST_MODEL);
+    assert.equal(fetchCalls, 3);
+
+    // Caller-initiated aborts must NOT trigger endpoint cooldown
+    for (let i = 0; i < 3; i += 1) {
+      const ac = new AbortController();
+      ac.abort();
+      const aborted = await router.routeTurn({
+        apiKey: 'test-key',
+        promptText: `aborted ${i}`,
+        signal: ac.signal,
+      });
+      assert.equal(aborted.source, 'heuristic_fallback');
+    }
+    const afterAborts = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 6' });
+    assert.equal(afterAborts.source, 'decisions_api');
+    assert.equal(fetchCalls, 4);
   });
 });

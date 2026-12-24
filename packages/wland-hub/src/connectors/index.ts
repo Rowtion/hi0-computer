@@ -17,6 +17,12 @@ import {
   type ConnectorToolSearchHit,
 } from './connector-broker.js';
 import {
+  ConnectorHttpError,
+  DEFAULT_CONNECTOR_HTTP_TIMEOUT_MS,
+  fetchWithConnectorTimeout,
+  type FetchWithConnectorTimeoutOptions,
+} from './connector-http.js';
+import {
   handlePhase2ConnectorRoutes,
   type Phase2ConnectorHttpRouteDeps,
 } from './connector-http-routes.js';
@@ -43,7 +49,6 @@ import {
 } from './connector-vault.js';
 import {
   buildGitHubAppManifest,
-  ConnectorHttpError,
   DEFAULT_GITHUB_API_BASE,
   DEFAULT_GITHUB_WEB_BASE,
   GitHubAppConnector,
@@ -68,7 +73,6 @@ import {
   containsGitHubBotMention,
   extractIssueNumberFromGitHubUrl,
   GitHubAutonomyWorkflow,
-  parseGitHubRoutingTagFromTitle,
   type GitHubAutonomyBatchResult,
   type GitHubAutonomyDispatchedTask,
   type GitHubAutonomyWorkflowOptions,
@@ -120,6 +124,7 @@ export {
   ConnectorHttpError,
   containsGitHubBotMention,
   createConnectorAgentTools,
+  DEFAULT_CONNECTOR_HTTP_TIMEOUT_MS,
   DEFAULT_GITHUB_API_BASE,
   DEFAULT_GITHUB_WEB_BASE,
   DEFAULT_SLACK_API_BASE,
@@ -128,6 +133,7 @@ export {
   DEFAULT_TELEGRAM_PAIRING_TTL_MS,
   DEFAULT_TELEGRAM_POLL_TIMEOUT_SEC,
   extractIssueNumberFromGitHubUrl,
+  fetchWithConnectorTimeout,
   GitHubAppConnector,
   GitHubAutonomyWorkflow,
   handlePhase2ConnectorRoutes,
@@ -138,7 +144,6 @@ export {
   normalizeAllowlistChatIds,
   normalizeAllowlistRepos,
   normalizeProcessedMentionIds,
-  parseGitHubRoutingTagFromTitle,
   renderGitHubManifestLaunchHtml,
   sanitizeGitHubAppName,
   signGitHubAppJwt,
@@ -162,6 +167,7 @@ export {
   type ConnectorToolExecutionContext,
   type ConnectorToolSchema,
   type ConnectorToolSearchHit,
+  type FetchWithConnectorTimeoutOptions,
   type GitHubAppConnectorOptions,
   type GitHubAppManifest,
   type GitHubAutonomyBatchResult,
@@ -205,6 +211,11 @@ export interface CreateConnectorSubsystemOptions {
   telegramApiBase?: string;
   telegramPollTimeoutSec?: number;
   telegramBackoffInitialMs?: number;
+  connectorHttpTimeoutMs?: number;
+  slackWsHandshakeTimeoutMs?: number;
+  slackReconnectDelayMs?: number;
+  slackReconnectMaxDelayMs?: number;
+  slackReconnectJitterRatio?: number;
   fetchImpl?: typeof fetch;
   gitExecImpl?: GitPushExecFn;
   getWorkspaceDir?: () => string | undefined;
@@ -276,6 +287,7 @@ export function createConnectorSubsystem(
     githubWebBase: options.githubWebBase,
     gitRemoteBase: options.gitRemoteBase,
     fetchImpl: options.fetchImpl,
+    httpTimeoutMs: options.connectorHttpTimeoutMs,
     gitExecImpl: options.gitExecImpl,
     getWorkspaceDir: options.getWorkspaceDir,
   });
@@ -290,14 +302,20 @@ export function createConnectorSubsystem(
     vault,
     slackApiBase: options.slackApiBase,
     fetchImpl: options.fetchImpl,
+    httpTimeoutMs: options.connectorHttpTimeoutMs,
+    wsHandshakeTimeoutMs: options.slackWsHandshakeTimeoutMs,
     onInboundTask: options.onSlackInboundTask,
     autoReconnect: Boolean(options.autoConnectSlackOnBoot),
+    reconnectDelayMs: options.slackReconnectDelayMs,
+    reconnectMaxDelayMs: options.slackReconnectMaxDelayMs,
+    reconnectJitterRatio: options.slackReconnectJitterRatio,
   });
 
   const telegram = new TelegramPollingConnector({
     vault,
     telegramApiBase: options.telegramApiBase,
     fetchImpl: options.fetchImpl,
+    httpTimeoutMs: options.connectorHttpTimeoutMs,
     pollTimeoutSec: options.telegramPollTimeoutSec,
     backoffInitialMs: options.telegramBackoffInitialMs,
     getWorkspaceDir: options.getWorkspaceDir,
@@ -322,7 +340,9 @@ export function createConnectorSubsystem(
   }
 
   if (options.autoConnectSlackOnBoot && initialSnap.slack.connected) {
-    void slack.connectSocketMode().catch(() => undefined);
+    void slack.connectSocketMode().catch((err) => {
+      slack.scheduleReconnect(err);
+    });
   }
 
   if (options.autoConnectTelegramOnBoot && initialSnap.telegram.connected) {

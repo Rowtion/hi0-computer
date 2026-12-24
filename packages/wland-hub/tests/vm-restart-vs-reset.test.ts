@@ -84,20 +84,20 @@ test('AppleContainerVmDriver: restart() preserves container when quota unchanged
     assert.equal(softStatus.vmRunning, true);
     assert.equal(softStatus.waylandReady, true);
     assert.ok(existsSync(vm.userStateDir), 'ensureHostDirs must create userStateDir');
-    assert.ok(calls.some((c) => c[0] === 'stop' && c[1] === vm.vmName));
+    assert.ok(calls.some((c) => c.join(' ') === `stop -t 5 ${vm.vmName}`));
     assert.ok(calls.some((c) => c[0] === 'start' && c[1] === vm.vmName));
     assert.equal(calls.some((c) => c[0] === 'delete'), false, 'Soft restart without quota change must not delete container');
     assert.equal(calls.some((c) => c[0] === 'run'), false, 'Soft restart without quota change must not recreate container');
     assert.equal(secretPresentAtStart, true, 'In-place soft restart must stage launcher secret file before container start');
     assert.equal(existsSync(secretFile), false, 'Launcher secret file must be cleaned up once guest is ready');
 
-    // 2. Soft restart after quota change -> stop + delete + run with updated -c/-m and /var/lib/hi0-state mount
+    // 2. Soft restart after quota change -> stop -t 5 + delete --force + run with updated -c/-m and /var/lib/hi0-state mount
     calls.length = 0;
     vm.setResourceQuota({ cpus: 6, memoryGb: 8 });
     const quotaStatus = await vm.restart();
     assert.equal(quotaStatus.vmRunning, true);
-    assert.ok(calls.some((c) => c[0] === 'stop' && c[1] === vm.vmName));
-    assert.ok(calls.some((c) => c[0] === 'delete' && c[1] === vm.vmName));
+    assert.ok(calls.some((c) => c.join(' ') === `stop -t 5 ${vm.vmName}`));
+    assert.ok(calls.some((c) => c.join(' ') === `delete --force ${vm.vmName}`));
     const quotaRunCall = calls.find((c) => c[0] === 'run');
     assert.ok(quotaRunCall, 'Quota change restart must recreate container with updated resource flags');
     assert.equal(quotaRunCall[quotaRunCall.indexOf('-c') + 1], '6');
@@ -110,12 +110,12 @@ test('AppleContainerVmDriver: restart() preserves container when quota unchanged
     assert.ok(calls.some((c) => c[0] === 'start' && c[1] === vm.vmName));
     assert.equal(calls.some((c) => c[0] === 'delete'), false);
 
-    // 4. Factory reset -> always stops, deletes, and runs fresh container
+    // 4. Factory reset -> always stops with -t 5, force-deletes, and runs fresh container
     calls.length = 0;
     const resetStatus = await vm.reset();
     assert.equal(resetStatus.vmRunning, true);
-    assert.ok(calls.some((c) => c[0] === 'stop' && c[1] === vm.vmName));
-    assert.ok(calls.some((c) => c[0] === 'delete' && c[1] === vm.vmName));
+    assert.ok(calls.some((c) => c.join(' ') === `stop -t 5 ${vm.vmName}`));
+    assert.ok(calls.some((c) => c.join(' ') === `delete --force ${vm.vmName}`));
     assert.ok(calls.some((c) => c[0] === 'run'));
   } finally {
     await launcher.close();
@@ -461,6 +461,269 @@ test('Hub server: POST /api/session/restart invokes vm.restart(), updates applie
     assert.equal(resetCalls, 1);
   } finally {
     await hub.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver: teardown uses stop -t 5 and delete --force during recovery and stop-and-remove, and surfaces non-not-found delete failures before container run', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-teardown-'));
+  const launcher = await startFakeGuestLauncher('');
+  const calls: string[][] = [];
+  let deleteError: Error | null = null;
+  let running = true;
+  let healthCalls = 0;
+
+  try {
+    const vm = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      displayPort: 48080,
+      launcherPort: launcher.port,
+      execContainer: async (args) => {
+        calls.push([...args]);
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') {
+          if (!running) return '[]';
+          return JSON.stringify([
+            {
+              id: 'hi0-computer',
+              status: 'running',
+              configuration: {
+                id: 'hi0-computer',
+                publishedPorts: [
+                  { hostPort: 48080, containerPort: 48080 },
+                  { hostPort: launcher.port, containerPort: 48081 },
+                ],
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'exec' && args[2] === 'cat') {
+          return 'mismatch';
+        }
+        if (args[0] === 'delete') {
+          if (deleteError) throw deleteError;
+          running = false;
+          return '';
+        }
+        if (args[0] === 'run') {
+          running = true;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    // 1. Non-not-found delete failure during recovery must abort BEFORE container run --name
+    deleteError = Object.assign(new Error('Command failed'), { stderr: 'container daemon wedged: resource busy' });
+    await assert.rejects(
+      () => vm.ensureRunning(),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /Failed to remove apple-container container "hi0-computer"/);
+        assert.match(err.message, /delete --force/);
+        assert.match(err.message, /resource busy/);
+        return true;
+      },
+    );
+    assert.ok(calls.some((c) => c.join(' ') === `stop -t 5 ${vm.vmName}`), 'Recovery must call stop -t 5');
+    assert.ok(calls.some((c) => c.join(' ') === `delete --force ${vm.vmName}`), 'Recovery must call delete --force');
+    assert.equal(
+      calls.some((c) => c[0] === 'run'),
+      false,
+      'Non-not-found delete failure must abort before container run --name',
+    );
+
+    // 2. Explicit not-found error during delete is treated as benign and proceeds to container run
+    calls.length = 0;
+    deleteError = new Error('notFound: container "hi0-computer" not found');
+    const origFetchHealth = (vm as unknown as { fetchGuestHealth: () => Promise<unknown> }).fetchGuestHealth.bind(vm);
+    (vm as unknown as { fetchGuestHealth: () => Promise<unknown> }).fetchGuestHealth = async () => {
+      healthCalls += 1;
+      if (healthCalls === 1) return null;
+      return origFetchHealth();
+    };
+    const recoveredStatus = await vm.ensureRunning();
+    assert.equal(recoveredStatus.vmRunning, true);
+    assert.ok(calls.some((c) => c.join(' ') === `stop -t 5 ${vm.vmName}`));
+    assert.ok(calls.some((c) => c.join(' ') === `delete --force ${vm.vmName}`));
+    assert.ok(calls.some((c) => c[0] === 'run' && c.includes('--name') && c.includes(vm.vmName)));
+
+    // 3. stopAndRemoveGuestUnlocked invokes stop -t 5 and delete --force, and surfaces non-not-found errors
+    calls.length = 0;
+    deleteError = null;
+    await (vm as unknown as { stopAndRemoveGuestUnlocked(): Promise<void> }).stopAndRemoveGuestUnlocked();
+    assert.ok(calls.some((c) => c.join(' ') === `stop -t 5 ${vm.vmName}`));
+    assert.ok(calls.some((c) => c.join(' ') === `delete --force ${vm.vmName}`));
+
+    calls.length = 0;
+    deleteError = new Error('permission denied while removing container');
+    await assert.rejects(
+      () => (vm as unknown as { stopAndRemoveGuestUnlocked(): Promise<void> }).stopAndRemoveGuestUnlocked(),
+      /Failed to remove apple-container container "hi0-computer".*permission denied/,
+    );
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver: ensureRunning() reconnect preserves hasPendingQuotaChange() and always probes fetchGuestHealth() even with persisted launcher token', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-reconnect-'));
+  const persistedToken = 'a'.repeat(64);
+  writeFileSync(join(dir, '.launcher-token'), `${persistedToken}\n`, 'utf8');
+  const launcher = await startFakeGuestLauncher(persistedToken);
+  const calls: string[][] = [];
+  let running = true;
+  let healthProbeCount = 0;
+  let failInitialHealthProbe = false;
+
+  try {
+    const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      displayPort: 48080,
+      launcherPort: launcher.port,
+      cpus: 4,
+      memory: '4G',
+      execContainer: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') {
+          if (!running) return '[]';
+          return JSON.stringify([
+            {
+              id: 'hi0-computer',
+              status: 'running',
+              configuration: {
+                id: 'hi0-computer',
+                publishedPorts: [
+                  { hostPort: 48080, containerPort: 48080 },
+                  { hostPort: launcher.port, containerPort: 48081 },
+                ],
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'exec' && args[2] === 'cat' && args[3] === '/opt/hi0-apps/.hi0-mount-id') {
+          const { readFileSync } = await import('node:fs');
+          return readFileSync(join(vm.appsDir, '.hi0-mount-id'), 'utf8');
+        }
+        if (args[0] === 'delete') {
+          running = false;
+          return '';
+        }
+        if (args[0] === 'run') {
+          running = true;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    const vmInternal = vm as unknown as {
+      hasPersistedLauncherToken: boolean;
+      hasPendingQuotaChange(): boolean;
+      fetchGuestHealth(): Promise<unknown>;
+      ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }>;
+    };
+    assert.equal(vmInternal.hasPersistedLauncherToken, true, 'Persisted token file must set hasPersistedLauncherToken');
+
+    const origFetchHealth = vmInternal.fetchGuestHealth.bind(vm);
+    vmInternal.fetchGuestHealth = async () => {
+      healthProbeCount += 1;
+      if (failInitialHealthProbe && healthProbeCount === 1) {
+        return null;
+      }
+      return origFetchHealth();
+    };
+
+    // 1. Update quota before reconnect -> ensureRunning() reconnects without recreating, so hasPendingQuotaChange() stays true
+    vm.setResourceQuota({ cpus: 6, memoryGb: 8 });
+    assert.equal(vmInternal.hasPendingQuotaChange(), true);
+    const reconnected = await vm.ensureRunning();
+    assert.equal(reconnected.vmRunning, true);
+    assert.equal(calls.some((c) => c[0] === 'run'), false, 'Healthy running container must be reconnected without recreation');
+    assert.ok(
+      healthProbeCount >= 2,
+      'ensureGuestStartedUnlocked() must call fetchGuestHealth() even when hasPersistedLauncherToken is true',
+    );
+    assert.equal(
+      vmInternal.hasPendingQuotaChange(),
+      true,
+      'hasPendingQuotaChange() must remain true after ensureRunning() reconnects without recreating',
+    );
+
+    // 2. When fetchGuestHealth() returns null despite hasPersistedLauncherToken === true, ensureGuestStartedUnlocked() must recreate
+    calls.length = 0;
+    healthProbeCount = 0;
+    failInitialHealthProbe = true;
+    const result = await vmInternal.ensureGuestStartedUnlocked();
+    assert.deepEqual(result, { recreated: true });
+    assert.equal(healthProbeCount, 1, 'ensureGuestStartedUnlocked() must have probed fetchGuestHealth() once');
+    assert.ok(calls.some((c) => c.join(' ') === `stop -t 5 ${vm.vmName}`));
+    assert.ok(calls.some((c) => c.join(' ') === `delete --force ${vm.vmName}`));
+    assert.ok(calls.some((c) => c[0] === 'run'));
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('BaseHttpGuestVmDriver: waitForGuestReadyUnlocked() deletes launcher secret file when 30-second readiness loop times out', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-secret-timeout-'));
+  const secretFile = join(dir, '.launcher-secrets', 'token');
+  const origDateNow = Date.now;
+  let fakeNow = 1_000_000;
+
+  try {
+    const vm = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      execContainer: async (args) => {
+        if (args[0] === 'list') return '[]';
+        return '';
+      },
+    });
+    const vmInternal = vm as unknown as {
+      writeLauncherSecretFile(): string;
+      fetchGuestHealth(): Promise<unknown>;
+      waitForGuestReadyUnlocked(): Promise<VmStatus>;
+    };
+
+    vmInternal.writeLauncherSecretFile();
+    assert.equal(existsSync(secretFile), true, 'Launcher secret file must exist before readiness wait');
+
+    let probeAttempts = 0;
+    vmInternal.fetchGuestHealth = async () => {
+      probeAttempts += 1;
+      // Advance virtual clock past the 30-second deadline on the first probe
+      fakeNow += 31_000;
+      return null;
+    };
+
+    Date.now = () => fakeNow;
+    const status = await vmInternal.waitForGuestReadyUnlocked();
+    assert.equal(status.waylandReady, false);
+    assert.ok(probeAttempts >= 1);
+    assert.equal(
+      existsSync(secretFile),
+      false,
+      '<baseDataDir>/.launcher-secrets/token must be deleted when waitForGuestReadyUnlocked() times out',
+    );
+  } finally {
+    Date.now = origDateNow;
     rmSync(dir, { recursive: true, force: true });
   }
 });

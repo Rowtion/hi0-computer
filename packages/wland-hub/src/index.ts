@@ -15,7 +15,6 @@ export {
   CODE_MODE_DEFAULT_TIMEOUT_MS,
   CODE_MODE_MAX_TIMEOUT_MS,
   CODE_MODE_MCP_TOOL_DEFINITIONS,
-  getCodeModeInstructions,
   type McpInstructionsContext,
 } from './code-mode-mcp.js';
 export {
@@ -145,7 +144,6 @@ export {
   normalizeAllowlistChatIds,
   normalizeAllowlistRepos,
   normalizeProcessedMentionIds,
-  parseGitHubRoutingTagFromTitle,
   parseSlackRoutingTagFromTitle,
   parseTelegramRoutingTagFromTitle,
   renderGitHubManifestLaunchHtml,

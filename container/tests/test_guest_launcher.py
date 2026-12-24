@@ -560,7 +560,12 @@ Categories=TextEditor;
         os.makedirs(os.path.dirname(gtk3_ini), exist_ok=True)
         with open(gtk3_ini, "w", encoding="utf-8") as f:
             f.write(
-                "[Settings]\ngtk-icon-theme-name=Adwaita\ngtk-application-prefer-dark-theme=1\n"
+                "[Settings]\n"
+                "gtk-icon-theme-name=Adwaita\n"
+                "gtk-application-prefer-dark-theme=1\n"
+                "gtk-enable-animations=1\n"
+                "gtk-cursor-blink=1\n"
+                "gtk-cursor-blink-time=1200\n"
             )
 
         real_isdir = os.path.isdir
@@ -582,17 +587,28 @@ Categories=TextEditor;
             self.assertNotIn("gsettingsSynced", res_light)
             gtk4 = os.path.join(self.tmp.name, ".config", "gtk-4.0", "settings.ini")
             with open(gtk4, "r", encoding="utf-8") as f:
-                self.assertIn("gtk-application-prefer-dark-theme=0", f.read())
+                gtk4_text = f.read()
+            self.assertIn("gtk-application-prefer-dark-theme=0", gtk4_text)
+            self.assertIn("gtk-enable-animations=0", gtk4_text)
+            self.assertIn("gtk-cursor-blink=0", gtk4_text)
             with open(gtk3_ini, "r", encoding="utf-8") as f:
                 gtk3_text = f.read()
             self.assertIn("gtk-application-prefer-dark-theme=0", gtk3_text)
             self.assertIn("gtk-icon-theme-name=hicolor", gtk3_text)
             self.assertNotIn("gtk-icon-theme-name=Adwaita", gtk3_text)
+            self.assertIn("gtk-enable-animations=0", gtk3_text)
+            self.assertIn("gtk-cursor-blink=0", gtk3_text)
+            self.assertNotIn("gtk-enable-animations=1", gtk3_text)
+            self.assertNotIn("gtk-cursor-blink=1", gtk3_text)
+            self.assertNotIn("gtk-cursor-blink-time", gtk3_text)
 
             res_dark = guest_launcher.apply_theme("dark")
             self.assertEqual(res_dark["theme"], "dark")
             with open(gtk4, "r", encoding="utf-8") as f:
-                self.assertIn("gtk-application-prefer-dark-theme=1", f.read())
+                gtk4_dark_text = f.read()
+            self.assertIn("gtk-application-prefer-dark-theme=1", gtk4_dark_text)
+            self.assertIn("gtk-enable-animations=0", gtk4_dark_text)
+            self.assertIn("gtk-cursor-blink=0", gtk4_dark_text)
 
             for forbidden in (
                 os.path.join(self.tmp.name, ".config", "Code", "User", "settings.json"),
@@ -2853,6 +2869,270 @@ Exec={plain_bin} --foo %U
                 proc.kill()
                 proc.wait(timeout=5)
 
+    def test_auth_proxy_http11_keepalive_unix_pooling_and_per_request_auth(
+        self,
+    ) -> None:
+        import http.client
+        import socket
+
+        token_val = "keepalive-secret-token-abcdef012345"
+        sock_path = os.path.join(self.tmp.name, "pool_backend.sock")
+        seen_headers: list[dict[str, str]] = []
+        counts = {"tcp": 0, "unix": 0}
+
+        class CountingUnixServer(guest_launcher.ThreadingUnixStreamHTTPServer):
+            def get_request(self):
+                req = super().get_request()
+                counts["unix"] += 1
+                return req
+
+        class CountingProxyServer(guest_launcher.AuthProxyHTTPServer):
+            def get_request(self):
+                req = super().get_request()
+                counts["tcp"] += 1
+                return req
+
+        class BackendHandler(guest_launcher.Handler):
+            def do_GET(self) -> None:
+                if not self._authorize_request():
+                    return
+                seen_headers.append({k.lower(): v for k, v in self.headers.items()})
+                if self.path == "/close-me":
+                    self.close_connection = True
+                self._send_json(200, {"ok": True, "path": self.path})
+
+            def do_HEAD(self) -> None:
+                if not self._authorize_request():
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "42")
+                self.end_headers()
+
+        backend_srv = CountingUnixServer(sock_path, BackendHandler)
+        backend_srv.allowed_peer_uid = os.geteuid()
+        backend_thread = threading.Thread(target=backend_srv.serve_forever, daemon=True)
+        backend_thread.start()
+
+        proxy_srv = CountingProxyServer(
+            ("127.0.0.1", 0), guest_launcher.AuthProxyHandler
+        )
+        proxy_srv.backend_socket = sock_path
+        proxy_port = proxy_srv.server_address[1]
+        proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+        proxy_thread.start()
+
+        auth_headers = {"X-Hi0-Launcher-Token": token_val}
+        try:
+            with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": token_val}):
+                guest_launcher.reset_launcher_token_cache()
+                conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+                try:
+                    # 100 sequential /health requests reuse 1 TCP socket and 1 Unix socket
+                    for _ in range(100):
+                        conn.request("GET", "/health", headers=auth_headers)
+                        resp = conn.getresponse()
+                        body = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.version, 11)
+                        self.assertTrue(body["ok"])
+                    self.assertEqual(counts["tcp"], 1)
+                    self.assertEqual(counts["unix"], 1)
+                    self.assertEqual(len(seen_headers), 100)
+                    self.assertNotIn("x-hi0-launcher-token", seen_headers[-1])
+
+                    # Per-request token auth on the same persistent TCP connection
+                    conn.request("GET", "/health")
+                    resp_missing = conn.getresponse()
+                    _ = resp_missing.read()
+                    self.assertEqual(resp_missing.status, 403)
+
+                    conn.request(
+                        "GET",
+                        "/health",
+                        headers={"X-Hi0-Launcher-Token": "wrong-token"},
+                    )
+                    resp_wrong = conn.getresponse()
+                    _ = resp_wrong.read()
+                    self.assertEqual(resp_wrong.status, 403)
+
+                    conn.request("GET", "/health", headers=auth_headers)
+                    resp_ok = conn.getresponse()
+                    _ = resp_ok.read()
+                    self.assertEqual(resp_ok.status, 200)
+                    self.assertEqual(counts["tcp"], 1)
+                    self.assertEqual(counts["unix"], 1)
+
+                    # HEAD preserves backend Content-Length and keeps Unix socket pooled
+                    conn.request("HEAD", "/health", headers=auth_headers)
+                    resp_head = conn.getresponse()
+                    self.assertEqual(resp_head.read(), b"")
+                    self.assertEqual(resp_head.status, 200)
+                    self.assertEqual(resp_head.getheader("Content-Length"), "42")
+                    self.assertEqual(counts["unix"], 1)
+
+                    # Backend Connection: close discards the pooled Unix socket
+                    conn.request("GET", "/close-me", headers=auth_headers)
+                    resp_close = conn.getresponse()
+                    _ = resp_close.read()
+                    self.assertEqual(resp_close.status, 200)
+
+                    conn.request("GET", "/health", headers=auth_headers)
+                    resp_reopen = conn.getresponse()
+                    _ = resp_reopen.read()
+                    self.assertEqual(resp_reopen.status, 200)
+                    self.assertEqual(counts["unix"], 2)
+
+                    # SO_PEERCRED UID mismatch still rejected per request even on pooled socket
+                    if hasattr(socket, "SO_PEERCRED"):
+                        backend_srv.allowed_peer_uid = os.geteuid() + 1
+                        conn.request("GET", "/health", headers=auth_headers)
+                        resp_uid = conn.getresponse()
+                        _ = resp_uid.read()
+                        self.assertEqual(resp_uid.status, 403)
+                finally:
+                    conn.close()
+
+                # Closing proxy server drains and closes all idle pooled Unix sockets
+                pool = proxy_srv.backend_pool
+                self.assertIsNotNone(pool)
+                assert pool is not None
+                with pool._lock:
+                    pooled_socks = [c.sock for c, _ in pool._idle if c.sock is not None]
+                self.assertGreaterEqual(len(pooled_socks), 1)
+                proxy_srv.shutdown()
+                proxy_srv.server_close()
+                with pool._lock:
+                    self.assertEqual(len(pool._idle), 0)
+                for sock in pooled_socks:
+                    self.assertEqual(sock.fileno(), -1)
+        finally:
+            guest_launcher.reset_launcher_token_cache()
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+            backend_srv.shutdown()
+            backend_srv.server_close()
+
+    def test_auth_proxy_stale_unix_socket_retry_transfer_encoding_and_connect_teardown(
+        self,
+    ) -> None:
+        import contextlib
+        import http.client
+        import socket
+
+        token_val = "retry-secret-token-0123456789abcdef"
+        sock_path = os.path.join(self.tmp.name, "retry_backend.sock")
+        counts = {"unix": 0}
+        accepted_server_socks: list[socket.socket] = []
+
+        class CountingUnixServer(guest_launcher.ThreadingUnixStreamHTTPServer):
+            def get_request(self):
+                sock, addr = super().get_request()
+                counts["unix"] += 1
+                accepted_server_socks.append(sock)
+                return sock, addr
+
+        class HealthBackendHandler(guest_launcher.Handler):
+            def do_GET(self) -> None:
+                if not self._authorize_request():
+                    return
+                self._send_json(200, {"ok": True})
+
+        backend_srv = CountingUnixServer(sock_path, HealthBackendHandler)
+        backend_srv.allowed_peer_uid = os.geteuid()
+        backend_thread = threading.Thread(target=backend_srv.serve_forever, daemon=True)
+        backend_thread.start()
+
+        proxy_srv = guest_launcher.AuthProxyHTTPServer(
+            ("127.0.0.1", 0), guest_launcher.AuthProxyHandler
+        )
+        proxy_srv.backend_socket = sock_path
+        proxy_port = proxy_srv.server_address[1]
+        proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+        proxy_thread.start()
+
+        auth_headers = {"X-Hi0-Launcher-Token": token_val}
+        try:
+            with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": token_val}):
+                guest_launcher.reset_launcher_token_cache()
+                conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+                try:
+                    # First request populates the Unix connection pool
+                    conn.request("GET", "/health", headers=auth_headers)
+                    r1 = conn.getresponse()
+                    _ = r1.read()
+                    self.assertEqual(r1.status, 200)
+                    self.assertEqual(counts["unix"], 1)
+
+                    # Forcefully close the backend side of the idle pooled Unix socket
+                    self.assertEqual(len(accepted_server_socks), 1)
+                    with contextlib.suppress(OSError):
+                        accepted_server_socks[0].shutdown(socket.SHUT_RDWR)
+                    with contextlib.suppress(OSError):
+                        accepted_server_socks[0].close()
+
+                    # Next request transparently retries once on a fresh Unix socket
+                    conn.request("GET", "/health", headers=auth_headers)
+                    r2 = conn.getresponse()
+                    body2 = json.loads(r2.read().decode("utf-8"))
+                    self.assertEqual(r2.status, 200)
+                    self.assertTrue(body2["ok"])
+                    self.assertEqual(counts["unix"], 2)
+                finally:
+                    conn.close()
+
+                # Unsupported Transfer-Encoding returns 501 and closes the connection
+                with socket.create_connection(
+                    ("127.0.0.1", proxy_port), timeout=5
+                ) as s:
+                    s.sendall(
+                        (
+                            "POST /launch HTTP/1.1\r\n"
+                            "Host: 127.0.0.1\r\n"
+                            f"X-Hi0-Launcher-Token: {token_val}\r\n"
+                            "Transfer-Encoding: chunked\r\n"
+                            "\r\n"
+                            "2\r\n{}\r\n0\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    chunks = bytearray()
+                    while True:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.extend(chunk)
+                    raw_resp = chunks.decode("iso-8859-1")
+                    self.assertTrue(raw_resp.startswith("HTTP/1.1 501 "))
+                    self.assertIn("connection: close", raw_resp.lower())
+
+                # CONNECT error paths (403 forbidden target) close the connection cleanly
+                with socket.create_connection(
+                    ("127.0.0.1", proxy_port), timeout=5
+                ) as s:
+                    s.sendall(
+                        (
+                            "CONNECT /dev/tunnel/22 HTTP/1.1\r\n"
+                            "Host: 127.0.0.1\r\n"
+                            f"X-Hi0-Launcher-Token: {token_val}\r\n"
+                            "\r\n"
+                        ).encode("ascii")
+                    )
+                    chunks = bytearray()
+                    while True:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.extend(chunk)
+                    raw_connect_err = chunks.decode("iso-8859-1")
+                    self.assertTrue(raw_connect_err.startswith("HTTP/1.1 403 "))
+                    self.assertIn("connection: close", raw_connect_err.lower())
+        finally:
+            guest_launcher.reset_launcher_token_cache()
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+            backend_srv.shutdown()
+            backend_srv.server_close()
+
     def test_atspi_observe_budgets_modal_scans_and_caches_dbus_queries(self) -> None:
         import time as _time
 
@@ -3174,6 +3454,553 @@ Exec={plain_bin} --foo %U
         self.assertEqual(obs_modal.get("modalTitle"), "Nested Confirm")
         self.assertIn("Confirm Modal", [n["name"] for n in obs_modal["nodes"]])
         self.assertNotIn("Deep Action", [n["name"] for n in obs_modal["nodes"]])
+
+    def test_lazy_imports_deferred_on_cold_start_and_auth_proxy_isolation(self) -> None:
+        """Cold importing guest_launcher or hi0_guest must defer heavy stdlib and subsystem modules."""
+        probe_launcher = f"""
+import json, sys
+sys.path.insert(0, {CONTAINER_DIR!r})
+import guest_launcher
+
+forbidden = [
+    "concurrent.futures",
+    "importlib.metadata",
+    "hi0_guest",
+    "hi0_guest.atspi_bridge",
+    "hi0_guest.dev_ports",
+    "hi0_guest.theme_sync",
+    "gi",
+]
+initial_loaded = [m for m in forbidden if m in sys.modules]
+has_header_parser_binding = "HeaderParser" in guest_launcher.__dict__
+has_bridge_initially = "ATSPI_BRIDGE" in guest_launcher.__dict__
+has_auth_proxy = hasattr(guest_launcher, "AuthProxyHandler") and hasattr(
+    guest_launcher, "_UnixHTTPConnection"
+)
+
+# Accessing dev_ports symbol loads only dev_ports and caches it
+fn1 = guest_launcher.discover_dev_ports
+fn2 = guest_launcher.discover_dev_ports
+from hi0_guest import dev_ports
+dev_port_identity = (fn1 is fn2) and (fn1 is dev_ports.discover_dev_ports)
+after_dev_ports_forbidden = [
+    m
+    for m in (
+        "concurrent.futures",
+        "importlib.metadata",
+        "hi0_guest.atspi_bridge",
+        "hi0_guest.theme_sync",
+    )
+    if m in sys.modules
+]
+
+# Accessing ATSPI_BRIDGE lazily creates and caches singleton
+b1 = guest_launcher.ATSPI_BRIDGE
+b2 = guest_launcher.ATSPI_BRIDGE
+from hi0_guest import atspi_bridge
+bridge_ok = (b1 is b2) and isinstance(b1, atspi_bridge.AtspiBridge)
+
+# Unknown attribute raises AttributeError
+try:
+    _ = guest_launcher.__NON_EXISTENT_LAZY_ATTR__
+    unknown_raised = False
+except AttributeError:
+    unknown_raised = True
+
+print(json.dumps({{
+    "initial_loaded": initial_loaded,
+    "has_header_parser_binding": has_header_parser_binding,
+    "has_bridge_initially": has_bridge_initially,
+    "has_auth_proxy": has_auth_proxy,
+    "dev_port_identity": dev_port_identity,
+    "after_dev_ports_forbidden": after_dev_ports_forbidden,
+    "bridge_ok": bridge_ok,
+    "unknown_raised": unknown_raised,
+}}))
+"""
+        proc = subprocess.run(
+            [sys.executable, "-B", "-I", "-c", probe_launcher],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["initial_loaded"], [])
+        self.assertFalse(data["has_header_parser_binding"])
+        self.assertFalse(data["has_bridge_initially"])
+        self.assertTrue(data["has_auth_proxy"])
+        self.assertTrue(data["dev_port_identity"])
+        self.assertEqual(data["after_dev_ports_forbidden"], [])
+        self.assertTrue(data["bridge_ok"])
+        self.assertTrue(data["unknown_raised"])
+
+        probe_pkg = f"""
+import json, sys
+sys.path.insert(0, {CONTAINER_DIR!r})
+import hi0_guest
+
+initial_submods = [
+    m
+    for m in ("hi0_guest.atspi_bridge", "hi0_guest.dev_ports", "hi0_guest.theme_sync")
+    if m in sys.modules
+]
+fn = hi0_guest.apply_theme
+from hi0_guest import theme_sync
+identity_ok = (fn is theme_sync.apply_theme) and ("apply_theme" in hi0_guest.__dict__)
+remaining_unloaded = [
+    m
+    for m in ("hi0_guest.atspi_bridge", "hi0_guest.dev_ports")
+    if m in sys.modules
+]
+try:
+    _ = hi0_guest.__NON_EXISTENT_PKG_ATTR__
+    unknown_raised = False
+except AttributeError:
+    unknown_raised = True
+
+print(json.dumps({{
+    "initial_submods": initial_submods,
+    "identity_ok": identity_ok,
+    "remaining_unloaded": remaining_unloaded,
+    "unknown_raised": unknown_raised,
+}}))
+"""
+        proc_pkg = subprocess.run(
+            [sys.executable, "-B", "-I", "-c", probe_pkg],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        pkg_data = json.loads(proc_pkg.stdout)
+        self.assertEqual(pkg_data["initial_submods"], [])
+        self.assertTrue(pkg_data["identity_ok"])
+        self.assertEqual(pkg_data["remaining_unloaded"], [])
+        self.assertTrue(pkg_data["unknown_raised"])
+
+    def test_lazy_endpoints_and_thread_safe_atspi_bridge_init(self) -> None:
+        """Lazy helpers must be thread-safe for ATSPI_BRIDGE and honor endpoint monkeypatches."""
+        created: list[object] = []
+        barrier = threading.Barrier(6)
+
+        class CountingBridge:
+            def __init__(self) -> None:
+                guest_launcher.time.sleep(0.02)
+                created.append(self)
+
+            def list_apps(self) -> list[dict]:
+                return [{"name": "lazy-app", "pid": 42}]
+
+            def observe(self, *args, **kwargs) -> dict:
+                return {"app": "lazy-app", "nodes": []}
+
+            def act(self, *args, **kwargs) -> dict:
+                return {"ok": True, "acted": True}
+
+        had_bridge = "ATSPI_BRIDGE" in guest_launcher.__dict__
+        prev_bridge = guest_launcher.__dict__.pop("ATSPI_BRIDGE", None)
+        try:
+            with mock.patch.object(guest_launcher, "AtspiBridge", CountingBridge):
+                results: list[object] = []
+                errors: list[Exception] = []
+
+                def worker() -> None:
+                    try:
+                        barrier.wait(timeout=5.0)
+                        results.append(guest_launcher._get_atspi_bridge())
+                    except (
+                        threading.BrokenBarrierError,
+                        RuntimeError,
+                        AttributeError,
+                    ) as exc:
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=worker) for _ in range(6)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=5.0)
+
+                self.assertEqual(errors, [])
+                self.assertEqual(len(created), 1)
+                self.assertEqual(len(results), 6)
+                for item in results:
+                    self.assertIs(item, created[0])
+                self.assertIs(guest_launcher.ATSPI_BRIDGE, created[0])
+        finally:
+            if had_bridge:
+                guest_launcher.__dict__["ATSPI_BRIDGE"] = prev_bridge
+            else:
+                guest_launcher.__dict__.pop("ATSPI_BRIDGE", None)
+
+        # Verify HTTP endpoints route through lazy helpers and honor patched symbols
+        fake_bridge = CountingBridge()
+        server = guest_launcher.ThreadingHTTPServer(
+            ("127.0.0.1", 0), guest_launcher.Handler
+        )
+        port = server.server_address[1]
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with (
+                mock.patch.object(guest_launcher, "_LAUNCHER_TOKEN", "lazy-tok"),
+                mock.patch.object(guest_launcher, "ATSPI_BRIDGE", fake_bridge),
+                mock.patch.object(
+                    guest_launcher,
+                    "apply_theme",
+                    return_value={"ok": True, "theme": "light"},
+                ) as theme_mock,
+                mock.patch.object(
+                    guest_launcher,
+                    "discover_dev_ports",
+                    return_value=[{"port": 5173, "alias": "vite"}],
+                ) as ports_mock,
+            ):
+                headers = {"X-Hi0-Launcher-Token": "lazy-tok"}
+                req_apps = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/atspi/apps", headers=headers
+                )
+                with urllib.request.urlopen(req_apps, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(
+                        json.loads(resp.read().decode("utf-8"))["apps"],
+                        [{"name": "lazy-app", "pid": 42}],
+                    )
+
+                req_obs = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/atspi/observe",
+                    data=b"{}",
+                    headers={**headers, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_obs, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(
+                        json.loads(resp.read().decode("utf-8"))["app"], "lazy-app"
+                    )
+
+                req_act = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/atspi/act",
+                    data=json.dumps({"path": [0], "action": "click"}).encode("utf-8"),
+                    headers={**headers, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_act, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertTrue(json.loads(resp.read().decode("utf-8"))["acted"])
+
+                req_theme = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/theme",
+                    data=json.dumps({"theme": "light"}).encode("utf-8"),
+                    headers={**headers, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_theme, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(
+                        json.loads(resp.read().decode("utf-8"))["theme"], "light"
+                    )
+                theme_mock.assert_called_once_with("light")
+
+                req_ports = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/dev/ports", headers=headers
+                )
+                with urllib.request.urlopen(req_ports, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(
+                        json.loads(resp.read().decode("utf-8"))["ports"],
+                        [{"port": 5173, "alias": "vite"}],
+                    )
+                ports_mock.assert_called_once_with()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_wayland_socket_live_probe_rejects_stale_socket_and_accepts_listening(
+        self,
+    ) -> None:
+        import socket
+
+        sock_path = os.path.join(self.tmp.name, "wayland-0")
+
+        # 1. Missing socket -> False
+        with mock.patch.object(guest_launcher, "WAYLAND_SOCKET", sock_path):
+            self.assertFalse(guest_launcher.is_wayland_socket_ready())
+            self.assertFalse(guest_launcher.status_payload()["waylandReady"])
+
+        # 2. Stale socket file left on disk after server crash -> False
+        stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale.bind(sock_path)
+        stale.close()
+        self.assertTrue(os.path.exists(sock_path))
+        with mock.patch.object(guest_launcher, "WAYLAND_SOCKET", sock_path):
+            self.assertFalse(guest_launcher.is_wayland_socket_ready())
+            self.assertFalse(guest_launcher.status_payload()["waylandReady"])
+        os.unlink(sock_path)
+
+        # 3. Actively listening AF_UNIX socket -> True
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(4)
+        try:
+            with mock.patch.object(guest_launcher, "WAYLAND_SOCKET", sock_path):
+                self.assertTrue(guest_launcher.is_wayland_socket_ready())
+                self.assertTrue(guest_launcher.status_payload()["waylandReady"])
+        finally:
+            srv.close()
+
+        # 4. After listener closes, stale socket file again reports False
+        with mock.patch.object(guest_launcher, "WAYLAND_SOCKET", sock_path):
+            self.assertFalse(guest_launcher.is_wayland_socket_ready())
+            self.assertFalse(guest_launcher.status_payload()["waylandReady"])
+
+    def test_reap_confirmed_orphan_zombies_is_thread_safe_under_concurrent_calls(
+        self,
+    ) -> None:
+        my_pid = os.getpid()
+        fake_pids = [900001, 900002, 900003]
+        reaped_pids: list[int] = []
+        reaped_lock = threading.Lock()
+        errors: list[BaseException] = []
+        active_entries = set(fake_pids)
+
+        def fake_listdir(path: str) -> list[str]:
+            if path == "/proc":
+                return [str(p) for p in list(active_entries)]
+            return []
+
+        real_open = open
+
+        def fake_open(path, *args, **kwargs):
+            if (
+                isinstance(path, str)
+                and path.startswith("/proc/")
+                and path.endswith("/stat")
+            ):
+                pid_str = path.split("/")[2]
+                return mock.mock_open(
+                    read_data=f"{pid_str} (zombie) Z {my_pid} 1 1 0\n"
+                )()
+            return real_open(path, *args, **kwargs)
+
+        def fake_waitpid(pid: int, _opts: int) -> tuple[int, int]:
+            with reaped_lock:
+                if pid in active_entries:
+                    active_entries.remove(pid)
+                    reaped_pids.append(pid)
+                    return pid, 0
+            raise ChildProcessError
+
+        with guest_launcher._ORPHAN_ZOMBIE_LOCK:
+            guest_launcher._ORPHAN_ZOMBIE_CANDIDATES.clear()
+
+        try:
+            with (
+                mock.patch("os.listdir", side_effect=fake_listdir),
+                mock.patch("builtins.open", side_effect=fake_open),
+                mock.patch("os.waitpid", side_effect=fake_waitpid),
+            ):
+                barrier = threading.Barrier(8)
+
+                def worker() -> None:
+                    try:
+                        barrier.wait()
+                        for _ in range(10):
+                            guest_launcher._reap_confirmed_orphan_zombies()
+                    except BaseException as exc:  # noqa: BLE001
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=worker) for _ in range(8)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=5.0)
+                    self.assertFalse(t.is_alive())
+        finally:
+            with guest_launcher._ORPHAN_ZOMBIE_LOCK:
+                guest_launcher._ORPHAN_ZOMBIE_CANDIDATES.clear()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(reaped_pids), fake_pids)
+
+    def test_http_client_timeout_returns_408_on_stalled_bodies_without_breaking_connect(
+        self,
+    ) -> None:
+        import socket
+        import time
+
+        token_val = "timeout-test-token-123456"
+
+        class FastTimeoutHandler(guest_launcher.Handler):
+            timeout = 0.25
+
+        class FastTimeoutAuthProxyHandler(guest_launcher.AuthProxyHandler):
+            timeout = 0.25
+
+        # 1. Direct Handler: stalled POST body -> 408, while healthy GET succeeds
+        direct_srv = ThreadingHTTPServer(("127.0.0.1", 0), FastTimeoutHandler)
+        direct_srv.daemon_threads = True
+        direct_port = direct_srv.server_address[1]
+        direct_thread = threading.Thread(target=direct_srv.serve_forever, daemon=True)
+        direct_thread.start()
+
+        # 2. AuthProxyHandler -> Unix backend: stalled POST body -> 408
+        backend_sock = os.path.join(self.tmp.name, "timeout-backend.sock")
+        backend_srv = guest_launcher.ThreadingUnixStreamHTTPServer(
+            backend_sock, FastTimeoutHandler
+        )
+        backend_srv.allowed_peer_uid = os.geteuid()
+        backend_thread = threading.Thread(target=backend_srv.serve_forever, daemon=True)
+        backend_thread.start()
+
+        proxy_srv = guest_launcher.AuthProxyHTTPServer(
+            ("127.0.0.1", 0), FastTimeoutAuthProxyHandler
+        )
+        proxy_srv.backend_socket = backend_sock
+        proxy_port = proxy_srv.server_address[1]
+        proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+        proxy_thread.start()
+
+        # 3. Upstream echo server for CONNECT tunnel longer than 0.25s HTTP timeout
+        up_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        up_srv.bind(("127.0.0.1", 0))
+        up_srv.listen(4)
+        up_port = up_srv.getsockname()[1]
+
+        def slow_echo_upstream() -> None:
+            conn, _ = up_srv.accept()
+            with conn:
+                data = conn.recv(1024)
+                if data:
+                    time.sleep(0.5)
+                    conn.sendall(b"ECHO:" + data)
+
+        t_up = threading.Thread(target=slow_echo_upstream, daemon=True)
+        t_up.start()
+
+        try:
+            with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": token_val}):
+                for target_port in (direct_port, proxy_port):
+                    with socket.create_connection(
+                        ("127.0.0.1", target_port), timeout=5.0
+                    ) as s:
+                        s.settimeout(3.0)
+                        # Claim Content-Length: 100 but only send 2 bytes and stall
+                        s.sendall(
+                            (
+                                "POST /theme HTTP/1.1\r\n"
+                                "Host: 127.0.0.1\r\n"
+                                f"X-Hi0-Launcher-Token: {token_val}\r\n"
+                                "Content-Type: application/json\r\n"
+                                "Content-Length: 100\r\n"
+                                "\r\n"
+                                "{}"
+                            ).encode("ascii")
+                        )
+                        resp_bytes = s.recv(4096)
+                    self.assertIn(b" 408 ", resp_bytes.splitlines()[0])
+
+                # Healthy request still succeeds immediately
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{proxy_port}/health",
+                    headers={"X-Hi0-Launcher-Token": token_val},
+                )
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    self.assertEqual(resp.status, 200)
+
+                # Long-lived CONNECT tunnel outlives the 0.25s HTTP socket timeout
+                with socket.create_connection(
+                    ("127.0.0.1", proxy_port), timeout=5.0
+                ) as tun:
+                    tun.settimeout(3.0)
+                    tun.sendall(
+                        (
+                            f"CONNECT /dev/tunnel/{up_port} HTTP/1.1\r\n"
+                            "Host: 127.0.0.1\r\n"
+                            f"X-Hi0-Launcher-Token: {token_val}\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    head = bytearray()
+                    while not head.endswith(b"\r\n\r\n"):
+                        ch = tun.recv(1)
+                        if not ch:
+                            break
+                        head.extend(ch)
+                    self.assertIn(b" 200 ", bytes(head).splitlines()[0])
+                    tun.sendall(b"keepalive-past-http-timeout")
+                    reply = tun.recv(1024)
+                    self.assertEqual(reply, b"ECHO:keepalive-past-http-timeout")
+        finally:
+            up_srv.close()
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+            backend_srv.shutdown()
+            backend_srv.server_close()
+            direct_srv.shutdown()
+            direct_srv.server_close()
+
+    def test_auth_proxy_exits_cleanly_on_shutdown_pipe_eof(self) -> None:
+        import socket
+        import subprocess
+        import time
+
+        tok_file = os.path.join(self.tmp.name, "eof.token")
+        with open(tok_file, "w", encoding="utf-8") as f:
+            f.write("eof-shutdown-token-1234\n")
+        os.chmod(tok_file, 0o600)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        r_fd, w_fd = os.pipe()
+        os.set_inheritable(r_fd, True)
+        env = {k: v for k, v in os.environ.items() if k != "HI0_LAUNCHER_TOKEN"}
+        env["HI0_GUEST_LAUNCHER_PORT"] = str(port)
+        env["HI0_LAUNCHER_TOKEN_FILE"] = tok_file
+        env["HI0_LAUNCHER_TOKEN_UNLINK"] = "1"
+        env["HI0_AUTH_PROXY_SHUTDOWN_FD"] = str(r_fd)
+
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                os.path.join(CONTAINER_DIR, "guest_launcher.py"),
+                "--auth-proxy",
+                "--backend-socket",
+                os.path.join(self.tmp.name, "unused-backend.sock"),
+            ],
+            env=env,
+            pass_fds=(r_fd,),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        os.close(r_fd)
+        try:
+            # Wait until --auth-proxy is listening on its TCP port
+            deadline = time.monotonic() + 5.0
+            listening = False
+            while time.monotonic() < deadline:
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                        listening = True
+                        break
+                except OSError:
+                    time.sleep(0.05)
+            self.assertTrue(listening, "--auth-proxy failed to start listening")
+            self.assertFalse(os.path.exists(tok_file))
+
+            # Closing write end of shutdown pipe must cause --auth-proxy to exit cleanly
+            os.close(w_fd)
+            w_fd = -1
+            rc = proc.wait(timeout=5.0)
+            self.assertEqual(rc, 0)
+        finally:
+            if w_fd >= 0:
+                os.close(w_fd)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
 
 
 if __name__ == "__main__":
