@@ -156,7 +156,7 @@ test('compileStreamingHi0Ui progressively auto-closes EVERY single character pre
 });
 
 test('evaluateHi0UiExpression computes arithmetic/ternary/math safely and rejects prototype/property/code-injection attacks', () => {
-  const specSrc = readFileSync(resolve(__dirname, '../src/intelligent-ui-spec.ts'), 'utf8');
+  const specSrc = readFileSync(resolve(__dirname, '../../protocol/src/intelligent-ui.ts'), 'utf8');
   assert.doesNotMatch(specSrc, /\beval\s*\(|new\s+Function\b/);
 
   const state = {

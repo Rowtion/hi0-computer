@@ -1,19 +1,23 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import test from 'node:test';
+import { MAX_TOOL_RESULT_BYTES, type FxToolResult } from '@hi0/managed-agent';
 import { InputArbiter } from '../src/arbiter.js';
 import { CodeModeDispatcher } from '../src/code-mode-bridge.js';
 import { searchCodeModeRecipes } from '../src/code-mode-recipes.js';
 import { HI0_PYTHON_SDK_SOURCE } from '../src/code-mode-sdk.js';
 import { DeclaredOutputsStore } from '../src/declared-outputs.js';
+import { convertMcpToolResponseToFxResult } from '../src/managed-agent-host.js';
 import { createMcpActionRunner } from '../src/mcp-action-runner.js';
 import { createMcpRuntime } from '../src/mcp-runtime.js';
 import { createHubServer } from '../src/server.js';
+import { ShadowCompositor } from '../src/shadow-compositor.js';
 import { ShellRunRegistry } from '../src/shell-stream.js';
+import { spillJsonPayloadToWorkspace, type ToolResultSpillDescriptor } from '../src/tool-result-spill.js';
 import { OsUserManager } from '../src/users.js';
 
 function localPythonSpawnSpec(runnerPyCode: string, _cwd: string) {
@@ -886,6 +890,825 @@ hi0.result({"c1": c1, "c2": c2, "p1": p1})
   }
 });
 
+test('ShadowCompositor.getDesktopFrameDigest caches by commitSeq and hashes raw downscaled RGBA bytes', () => {
+  const shadow = new ShadowCompositor({ upstreamWsUrl: 'ws://127.0.0.1:1/ws', idleDisconnectMs: 0 });
+  assert.equal(shadow.getDesktopFrameDigest(), null);
+
+  let screenshotCalls = 0;
+  let tickCalls = 0;
+  const scales: number[] = [];
+  let frameBytes = new Uint8Array([10, 20, 30, 255, 40, 50, 60, 255]);
+
+  const shadowInternal = shadow as unknown as {
+    headless: {
+      tick: () => void;
+      screenshot: (opts?: { scale?: number }) => { width: number; height: number; data: Uint8Array };
+      setOutput: (w: number, h: number) => void;
+      dispose: () => void;
+      windows: () => unknown[];
+    } | null;
+    synced: boolean;
+    commitSeq: number;
+  };
+  shadowInternal.headless = {
+    tick: () => {
+      tickCalls += 1;
+    },
+    screenshot: (opts) => {
+      screenshotCalls += 1;
+      scales.push(opts?.scale ?? 1);
+      return { width: 2, height: 1, data: new Uint8Array(frameBytes) };
+    },
+    setOutput: () => {},
+    dispose: () => {},
+    windows: () => [],
+  };
+  shadowInternal.synced = true;
+  shadowInternal.commitSeq = 1;
+
+  const first = shadow.getDesktopFrameDigest();
+  assert.ok(first);
+  assert.equal(first.commitSeq, 1);
+  assert.equal(screenshotCalls, 1);
+  assert.deepEqual(scales, [0.25]);
+  assert.equal(tickCalls, 1);
+
+  // Same commitSeq returns cached digest without re-capturing
+  const cached = shadow.getDesktopFrameDigest();
+  assert.deepEqual(cached, first);
+  assert.equal(screenshotCalls, 1);
+  assert.equal(tickCalls, 2);
+
+  // Advancing commitSeq with identical pixels (e.g. blinking cursor / repaint) recomputes same hash
+  shadowInternal.commitSeq = 2;
+  const samePixels = shadow.getDesktopFrameDigest();
+  assert.ok(samePixels);
+  assert.equal(samePixels.commitSeq, 2);
+  assert.equal(samePixels.hash, first.hash);
+  assert.equal(screenshotCalls, 2);
+
+  // Advancing commitSeq with different pixels produces a new hash
+  frameBytes = new Uint8Array([99, 88, 77, 255, 11, 22, 33, 255]);
+  shadowInternal.commitSeq = 3;
+  const changed = shadow.getDesktopFrameDigest();
+  assert.ok(changed);
+  assert.equal(changed.commitSeq, 3);
+  assert.notEqual(changed.hash, first.hash);
+  assert.equal(screenshotCalls, 3);
+
+  // Viewport change clears cache even if commitSeq did not advance
+  assert.equal(shadow.setViewport(1024, 768), true);
+  const afterResize = shadow.getDesktopFrameDigest();
+  assert.ok(afterResize);
+  assert.equal(afterResize.commitSeq, 3);
+  assert.equal(screenshotCalls, 4);
+
+  // Disconnect clears state and returns null
+  shadow.disconnect();
+  assert.equal(shadow.getDesktopFrameDigest(), null);
+});
+
+test('createMcpRuntime.getDesktopFrameSignature enforces arbiter fence and hostBrowser preference', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-sig-'));
+  try {
+    const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+    let connected = true;
+    let preferHostBrowser = false;
+    let digestCalls = 0;
+
+    const fakeShadow = {
+      isConnected: () => connected,
+      windows: () => [{ key: 'w1', minimized: false, width: 1280, height: 800 }],
+      getDesktopFrameDigest: () => {
+        digestCalls += 1;
+        return { commitSeq: 7, hash: 'deadbeef' };
+      },
+    };
+    const fakeHostBrowser = {
+      isRunning: () => true,
+      shouldPreferForDesktopScreenshot: () => preferHostBrowser,
+    };
+
+    const runtime = createMcpRuntime({
+      arbiter,
+      workspaceDir: tmp,
+      shadow: fakeShadow as unknown as ShadowCompositor,
+      hostBrowser: fakeHostBrowser as unknown as Parameters<typeof createMcpRuntime>[0]['hostBrowser'],
+    });
+    try {
+      assert.deepEqual(runtime.getDesktopFrameSignature(), {
+        status: 'ok',
+        commitSeq: 7,
+        hash: 'deadbeef',
+      });
+      assert.equal(digestCalls, 1);
+
+      // Host browser desktop preference falls back to unavailable
+      preferHostBrowser = true;
+      assert.deepEqual(runtime.getDesktopFrameSignature(), { status: 'unavailable' });
+      assert.equal(digestCalls, 1);
+      preferHostBrowser = false;
+
+      // Disconnected shadow falls back to unavailable
+      connected = false;
+      assert.deepEqual(runtime.getDesktopFrameSignature(), { status: 'unavailable' });
+      assert.equal(digestCalls, 1);
+      connected = true;
+
+      // HUMAN_TAKEOVER privacy fence blocks observation without touching shadow
+      arbiter.takeover('human');
+      assert.deepEqual(runtime.getDesktopFrameSignature(), { status: 'blocked' });
+      assert.equal(digestCalls, 1);
+    } finally {
+      runtime.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('hi0_execute uses lightweight frame signatures with zero ui_screenshot calls on changing Wayland runs, single post-run screenshot when stuck or requested, and blocks under HUMAN_TAKEOVER', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-framesig-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
+  try {
+    let commitSeq = 1;
+    let frameCounter = 0;
+    let frameHash = 'hash-initial';
+    let screenshotCalls = 0;
+    let signatureCalls = 0;
+    let mode: 'changing' | 'stuck-seq' | 'stuck-repaint' = 'changing';
+    let triggerTakeoverOnAction: number | null = null;
+    let actionCount = 0;
+
+    const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+    const osUsers = new OsUserManager();
+
+    const fakeMcpRuntime = {
+      getDesktopFrameSignature: () => {
+        signatureCalls += 1;
+        if (arbiter.guardMcpTool('ui_screenshot')) {
+          return { status: 'blocked' as const };
+        }
+        return { status: 'ok' as const, commitSeq, hash: frameHash };
+      },
+      executeTool: async (tool: string) => {
+        if (tool === 'ui_screenshot') {
+          screenshotCalls += 1;
+          return {
+            ok: true as const,
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            data: {
+              dataBase64: 'U0hPVF9EQVRB',
+              mimeType: 'image/jpeg',
+              width: 1280,
+              height: 800,
+            },
+          };
+        }
+        if (tool === 'ui_act' || tool === 'ui_pointer' || tool === 'ui_type') {
+          actionCount += 1;
+          if (mode === 'changing') {
+            commitSeq += 1;
+            frameCounter += 1;
+            frameHash = `hash-after-${frameCounter}`;
+          } else if (mode === 'stuck-repaint') {
+            // commitSeq advances (e.g. blinking cursor) while pixels/hash stay identical
+            commitSeq += 1;
+          }
+          if (triggerTakeoverOnAction === actionCount) {
+            arbiter.takeover('human');
+          }
+          return {
+            ok: true as const,
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            data: { executed: true },
+          };
+        }
+        return {
+          ok: true as const,
+          epoch: 0,
+          controlState: 'AGENT_CONTROL' as const,
+          data: {},
+        };
+      },
+    };
+
+    const { runMcpTool } = createMcpActionRunner({
+      autoYieldOnAgentTask: false,
+      workspaceDir: tmp,
+      arbiter,
+      osUsers,
+      shellRuns: new ShellRunRegistry(),
+      declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => tmp }),
+      outputOwners: new Map(),
+      activityLog: [],
+      activeCodeModeAborts: new Set(),
+      getMcpRuntime: () =>
+        fakeMcpRuntime as unknown as ReturnType<typeof createMcpRuntime>,
+      getShadow: () => undefined,
+      getSessionTracker: () => null,
+      getCurrentSpaceState: () => ({ initialized: true, spaceDir: tmp, defaultSpaceDir: tmp, linkedFolders: [] }),
+      getEffectiveSpaceRoots: () => [],
+      getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+      getOrCreateCodeModeDispatcher: () => dispatcher,
+      recordMcpClient: () => 'test-client',
+      listOutputsWithOwners: async () => [],
+      findLinkedFolderForHostPath: () => ({ approved: false }),
+      requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+      isFolderApprovalTakeoverActive: () => false,
+      setFolderApprovalTakeoverActive: () => {},
+      hasPendingFolderLinkRequests: () => false,
+      cancelAllPendingFolderLinkRequests: () => {},
+      getLastHumanClientId: () => 'human',
+      setLastHumanClientId: () => {},
+      clearExternalAgentIdleTimer: () => {},
+      incrementActiveExternalAgentTools: () => {},
+      decrementActiveExternalAgentTools: () => 0,
+      scheduleExternalAgentIdleYield: () => {},
+      nextSeq: () => 1,
+      makeStateEvent: () => ({
+        type: 'session.state',
+        seq: 1,
+        state: 'AGENT_CONTROL',
+        epoch: 0,
+        controllerClientId: null,
+        locked: false,
+      }),
+      broadcastControlEvent: () => {},
+      broadcastActivityEvent: () => {},
+    });
+
+    const sixActionsCode = `
+for _ in range(6):
+    hi0.ui.act("press", key="ArrowRight", app="chromium")
+hi0.result({"moves": 6})
+`;
+
+    // 1. Changing Wayland run with includeScreenshot: false -> ZERO ui_screenshot calls
+    mode = 'changing';
+    actionCount = 0;
+    screenshotCalls = 0;
+    signatureCalls = 0;
+    const changingRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: false, code: sixActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(changingRes.ok, true, JSON.stringify(changingRes));
+    const changingData = changingRes.data as Record<string, unknown>;
+    assert.equal(screenshotCalls, 0);
+    assert.equal(signatureCalls, 3);
+    assert.equal(changingData.uiChanged, true);
+    assert.equal(changingData.uiActionCount, 6);
+    assert.equal(changingData.warning, undefined);
+    assert.equal(changingData.screenshotBase64, undefined);
+
+    // 2. Stuck Wayland run (unchanged commitSeq) with includeScreenshot: false -> 1 post-run ui_screenshot
+    mode = 'stuck-seq';
+    actionCount = 0;
+    screenshotCalls = 0;
+    signatureCalls = 0;
+    const stuckSeqRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: false, code: sixActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(stuckSeqRes.ok, true, JSON.stringify(stuckSeqRes));
+    const stuckSeqData = stuckSeqRes.data as Record<string, unknown>;
+    assert.equal(screenshotCalls, 1);
+    assert.equal(stuckSeqData.uiChanged, false);
+    assert.equal(stuckSeqData.unchangedUiActions, 6);
+    assert.match(String(stuckSeqData.warning ?? ''), /UI_UNCHANGED_AFTER_ACTIONS/);
+    assert.equal(stuckSeqData.screenshotBase64, 'U0hPVF9EQVRB');
+
+    // 3. Stuck Wayland run (advancing commitSeq with identical raw hash) -> 1 post-run ui_screenshot
+    mode = 'stuck-repaint';
+    actionCount = 0;
+    screenshotCalls = 0;
+    signatureCalls = 0;
+    const stuckRepaintRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: false, code: sixActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(stuckRepaintRes.ok, true, JSON.stringify(stuckRepaintRes));
+    const stuckRepaintData = stuckRepaintRes.data as Record<string, unknown>;
+    assert.equal(screenshotCalls, 1);
+    assert.equal(stuckRepaintData.uiChanged, false);
+    assert.equal(stuckRepaintData.unchangedUiActions, 6);
+    assert.match(String(stuckRepaintData.warning ?? ''), /UI_UNCHANGED_AFTER_ACTIONS/);
+    assert.equal(stuckRepaintData.screenshotBase64, 'U0hPVF9EQVRB');
+
+    // 4. Changing Wayland run with includeScreenshot: true -> 1 post-run ui_screenshot
+    mode = 'changing';
+    actionCount = 0;
+    screenshotCalls = 0;
+    signatureCalls = 0;
+    const includeShotRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: true, code: sixActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(includeShotRes.ok, true, JSON.stringify(includeShotRes));
+    const includeShotData = includeShotRes.data as Record<string, unknown>;
+    assert.equal(screenshotCalls, 1);
+    assert.equal(includeShotData.uiChanged, true);
+    assert.equal(includeShotData.warning, undefined);
+    assert.equal(includeShotData.screenshotBase64, 'U0hPVF9EQVRB');
+
+    // 5. HUMAN_TAKEOVER privacy fence: when human takes over before post-run check,
+    // no post-run signature probe or ui_screenshot call is executed.
+    mode = 'stuck-seq';
+    actionCount = 0;
+    screenshotCalls = 0;
+    signatureCalls = 0;
+    triggerTakeoverOnAction = 6;
+    const fencedRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: true, code: sixActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(fencedRes.ok, true, JSON.stringify(fencedRes));
+    const fencedData = fencedRes.data as Record<string, unknown>;
+    // Only the 2 inline checkpoints (before action 1 and action 5) ran before takeover on action 6;
+    // post-run check was blocked by arbiter.guardMcpTool('ui_screenshot').
+    assert.equal(signatureCalls, 2);
+    assert.equal(screenshotCalls, 0);
+    assert.equal(fencedData.screenshotBase64, undefined);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('benchmark: 5-action hi0_execute with includeScreenshot: false eliminates ui_screenshot stalls via frame signatures', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-bench-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
+  try {
+    const fiveActionsCode = `
+for _ in range(5):
+    hi0.ui.act("press", key="ArrowDown", app="chromium")
+hi0.result({"moves": 5})
+`;
+    const runScenario = async (useSignatures: boolean) => {
+      let commitSeq = 1;
+      let frameIdx = 0;
+      let screenshotCalls = 0;
+      const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+      const fakeMcpRuntime = {
+        getDesktopFrameSignature: () =>
+          useSignatures
+            ? { status: 'ok' as const, commitSeq, hash: `sig-${frameIdx}` }
+            : { status: 'unavailable' as const },
+        executeTool: async (tool: string) => {
+          if (tool === 'ui_screenshot') {
+            screenshotCalls += 1;
+            // Simulate realistic full-desktop screenshot encode + base64 latency (35ms)
+            await new Promise((r) => setTimeout(r, 35));
+            return {
+              ok: true as const,
+              epoch: 0,
+              controlState: 'AGENT_CONTROL' as const,
+              data: {
+                dataBase64: Buffer.from(`frame-${frameIdx}`).toString('base64'),
+                mimeType: 'image/jpeg',
+                width: 1280,
+                height: 800,
+              },
+            };
+          }
+          if (tool === 'ui_act') {
+            commitSeq += 1;
+            frameIdx += 1;
+          }
+          return {
+            ok: true as const,
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            data: { executed: true },
+          };
+        },
+      };
+
+      const { runMcpTool } = createMcpActionRunner({
+        autoYieldOnAgentTask: false,
+        workspaceDir: tmp,
+        arbiter,
+        osUsers: new OsUserManager(),
+        shellRuns: new ShellRunRegistry(),
+        declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => tmp }),
+        outputOwners: new Map(),
+        activityLog: [],
+        activeCodeModeAborts: new Set(),
+        getMcpRuntime: () =>
+          fakeMcpRuntime as unknown as ReturnType<typeof createMcpRuntime>,
+        getShadow: () => undefined,
+        getSessionTracker: () => null,
+        getCurrentSpaceState: () => ({ initialized: true, spaceDir: tmp, defaultSpaceDir: tmp, linkedFolders: [] }),
+        getEffectiveSpaceRoots: () => [],
+        getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+        getOrCreateCodeModeDispatcher: () => dispatcher,
+        recordMcpClient: () => 'bench-client',
+        listOutputsWithOwners: async () => [],
+        findLinkedFolderForHostPath: () => ({ approved: false }),
+        requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+        isFolderApprovalTakeoverActive: () => false,
+        setFolderApprovalTakeoverActive: () => {},
+        hasPendingFolderLinkRequests: () => false,
+        cancelAllPendingFolderLinkRequests: () => {},
+        getLastHumanClientId: () => 'human',
+        setLastHumanClientId: () => {},
+        clearExternalAgentIdleTimer: () => {},
+        incrementActiveExternalAgentTools: () => {},
+        decrementActiveExternalAgentTools: () => 0,
+        scheduleExternalAgentIdleYield: () => {},
+        nextSeq: () => 1,
+        makeStateEvent: () => ({
+          type: 'session.state',
+          seq: 1,
+          state: 'AGENT_CONTROL',
+          epoch: 0,
+          controllerClientId: null,
+          locked: false,
+        }),
+        broadcastControlEvent: () => {},
+        broadcastActivityEvent: () => {},
+      });
+
+      const t0 = performance.now();
+      const res = await runMcpTool(
+        'hi0_execute',
+        { language: 'python', includeScreenshot: false, code: fiveActionsCode },
+        { userId: 'admin', trustedInternalAdmin: true },
+      );
+      const elapsedMs = performance.now() - t0;
+      assert.equal(res.ok, true, JSON.stringify(res));
+      return { elapsedMs, screenshotCalls, data: res.data as Record<string, unknown> };
+    };
+
+    // Warm up dispatcher before measuring
+    await runScenario(true);
+
+    const before = await runScenario(false);
+    const after = await runScenario(true);
+
+    assert.equal(before.screenshotCalls, 3);
+    assert.equal(after.screenshotCalls, 0);
+    assert.equal(before.data.uiChanged, true);
+    assert.equal(after.data.uiChanged, true);
+    assert.ok(
+      after.elapsedMs < before.elapsedMs,
+      `Expected signature path (${after.elapsedMs.toFixed(1)}ms) to be faster than fallback (${before.elapsedMs.toFixed(1)}ms)`,
+    );
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('hi0_execute spills 200 KiB hi0.result() payloads to .hi0/tool-results/<runId>.json byte-for-byte while keeping 2 KiB payloads inline and out of Outputs Library', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-cm-spill-'));
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: wsDir,
+    initialControlState: 'AGENT_CONTROL',
+    codeModeSpawnSpec: localPythonSpawnSpec,
+  });
+
+  try {
+    const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+    const reg = await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ id: 'spill-tester', displayName: 'Spill Tester' }),
+    });
+    assert.equal(reg.ok, true);
+    const regJson = (await reg.json()) as { token?: string };
+    assert.ok(regJson.token);
+
+    const mcpPost = async (method: string, params: Record<string, unknown> = {}, sessionId?: string) => {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${regJson.token}`,
+        'X-Hi0-User': 'spill-tester',
+        'X-Hi0-Client': 'Spill Tester',
+      };
+      if (sessionId) headers['Mcp-Session-Id'] = sessionId;
+      const res = await fetch(`${hub.url}/mcp`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      });
+      return {
+        status: res.status,
+        sessionId: res.headers.get('mcp-session-id') ?? sessionId ?? '',
+        body: (await res.json()) as { result?: Record<string, unknown>; error?: unknown },
+      };
+    };
+
+    const init = await mcpPost('initialize', {
+      protocolVersion: '2024-11-05',
+      clientInfo: { name: 'Spill Tester' },
+    });
+    assert.equal(init.status, 200);
+
+    // 1. Small (~2 KiB) payload stays completely inline with NO spill file created
+    const smallRes = await mcpPost(
+      'tools/call',
+      {
+        name: 'hi0_execute',
+        arguments: {
+          language: 'python',
+          code: `
+payload = {"kind": "small", "rows": [{"i": i, "text": "x" * 16} for i in range(40)]}
+hi0.result(payload)
+`,
+        },
+      },
+      init.sessionId,
+    );
+    const smallText = ((smallRes.body.result?.content as Array<{ text: string }>)[0]?.text ?? '');
+    assert.ok(Buffer.byteLength(smallText, 'utf8') <= MAX_TOOL_RESULT_BYTES);
+    const smallJson = JSON.parse(smallText) as {
+      ok: boolean;
+      data?: { result?: { kind: string; rows: Array<{ i: number; text: string }> } };
+    };
+    assert.equal(smallJson.ok, true);
+    assert.equal(smallJson.data?.result?.kind, 'small');
+    assert.equal(smallJson.data?.result?.rows.length, 40);
+    assert.equal(existsSync(join(wsDir, '.hi0', 'tool-results')), false);
+
+    // 2. Oversized (~200 KiB) Python hi0.result() spills unmodified JSON and returns valid JSON <= 48 KiB
+    const largePyRes = await mcpPost(
+      'tools/call',
+      {
+        name: 'hi0_execute',
+        arguments: {
+          language: 'python',
+          code: `
+payload = {"kind": "large_py", "rows": [{"i": i, "text": "a" * 200} for i in range(950)]}
+hi0.result(payload)
+`,
+        },
+      },
+      init.sessionId,
+    );
+    const largePyText = ((largePyRes.body.result?.content as Array<{ text: string }>)[0]?.text ?? '');
+    const largePyResponseBytes = Buffer.byteLength(largePyText, 'utf8');
+    assert.ok(
+      largePyResponseBytes <= MAX_TOOL_RESULT_BYTES,
+      `Expected <= ${MAX_TOOL_RESULT_BYTES} bytes, got ${largePyResponseBytes}`,
+    );
+    const largePyJson = JSON.parse(largePyText) as {
+      ok: boolean;
+      data?: { result?: ToolResultSpillDescriptor };
+    };
+    assert.equal(largePyJson.ok, true);
+    const desc = largePyJson.data?.result;
+    assert.ok(desc && desc.truncated === true);
+    assert.match(desc.spilledTo, /^\/workspace\/\.hi0\/tool-results\/cm_[^/]+\.json$/);
+    assert.ok(desc.totalBytes > 200_000, `Expected >200 KiB totalBytes, got ${desc.totalBytes}`);
+    assert.ok(desc.preview.length > 0 && desc.preview.length <= 2_010);
+    assert.match(desc.hint, /read_file|hi0_execute/);
+    // Before-and-after benchmark assertion: inline response is >10x smaller than raw 200 KiB payload
+    assert.ok(
+      largePyResponseBytes * 10 < desc.totalBytes,
+      `Expected >10x reduction: response=${largePyResponseBytes}, total=${desc.totalBytes}`,
+    );
+
+    const expectedObj = {
+      kind: 'large_py',
+      rows: Array.from({ length: 950 }, (_, i) => ({ i, text: 'a'.repeat(200) })),
+    };
+    const hostSpillPath = join(wsDir, '.hi0', 'tool-results', basename(desc.spilledTo));
+    assert.equal(existsSync(hostSpillPath), true);
+    const spilledRaw = readFileSync(hostSpillPath, 'utf8');
+    assert.equal(Buffer.byteLength(spilledRaw, 'utf8'), desc.totalBytes);
+    assert.deepEqual(JSON.parse(spilledRaw), expectedObj);
+
+    // 3. Oversized (~200 KiB) JS return payload also spills unmodified JSON and stays <= 48 KiB
+    const largeJsRes = await mcpPost(
+      'tools/call',
+      {
+        name: 'hi0_execute',
+        arguments: {
+          language: 'javascript',
+          code: `
+const rows = Array.from({ length: 950 }, (_, i) => ({ i, text: 'b'.repeat(200) }));
+return { kind: 'large_js', rows };
+`,
+        },
+      },
+      init.sessionId,
+    );
+    const largeJsText = ((largeJsRes.body.result?.content as Array<{ text: string }>)[0]?.text ?? '');
+    assert.ok(Buffer.byteLength(largeJsText, 'utf8') <= MAX_TOOL_RESULT_BYTES);
+    const largeJsJson = JSON.parse(largeJsText) as {
+      ok: boolean;
+      data?: { result?: ToolResultSpillDescriptor };
+    };
+    assert.equal(largeJsJson.ok, true);
+    const jsDesc = largeJsJson.data?.result;
+    assert.ok(jsDesc && jsDesc.truncated === true);
+    assert.match(jsDesc.spilledTo, /^\/workspace\/\.hi0\/tool-results\/cm_[^/]+\.json$/);
+    const jsHostSpillPath = join(wsDir, '.hi0', 'tool-results', basename(jsDesc.spilledTo));
+    assert.deepEqual(JSON.parse(readFileSync(jsHostSpillPath, 'utf8')), {
+      kind: 'large_js',
+      rows: Array.from({ length: 950 }, (_, i) => ({ i, text: 'b'.repeat(200) })),
+    });
+
+    // 4. Attempting to deliver a spill file is rejected and spill files never appear in Hi0 Outputs Library
+    const deliverSpillRes = await mcpPost(
+      'tools/call',
+      {
+        name: 'hi0_execute',
+        arguments: {
+          language: 'python',
+          code: `
+err = None
+try:
+    hi0.deliver(${JSON.stringify(desc.spilledTo)}, "Internal Spill")
+except hi0.Hi0RpcError as exc:
+    err = str(exc)
+hi0.result({"err": err})
+`,
+        },
+      },
+      init.sessionId,
+    );
+    const deliverSpillText = ((deliverSpillRes.body.result?.content as Array<{ text: string }>)[0]?.text ?? '');
+    const deliverSpillJson = JSON.parse(deliverSpillText) as { ok: boolean; data?: { result?: { err?: string } } };
+    assert.equal(deliverSpillJson.ok, true);
+    assert.ok(deliverSpillJson.data?.result?.err, 'Expected hi0.deliver to reject .hi0/tool-results spill file');
+
+    const activityRes = await fetch(`${hub.url}/api/activity`, { headers: authHeaders });
+    const activityJson = (await activityRes.json()) as {
+      ok: boolean;
+      recentOutputs: Array<{ path: string }>;
+    };
+    assert.equal(activityJson.ok, true);
+    assert.equal(
+      activityJson.recentOutputs.some((o) => o.path.includes('.hi0/tool-results')),
+      false,
+    );
+  } finally {
+    await hub.close();
+    rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('hi0_search omits duplicate raw windows, built-in sdkReference, and unrequested recipes while preserving external query contract', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-search-slim-'));
+  const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+  const osUsers = new OsUserManager();
+  const shellRuns = new ShellRunRegistry();
+  const declaredOutputs = new DeclaredOutputsStore({ getSpaceDir: () => tmp });
+
+  const mockWindows = Array.from({ length: 12 }, (_, idx) => ({
+    windowId: `win-${idx + 1}`,
+    appId: idx % 2 === 0 ? 'chromium' : 'foot',
+    title: `Window ${idx + 1} - Detailed Application Workspace View`,
+    focused: idx === 0,
+    x: idx * 40,
+    y: idx * 20,
+    width: 1280,
+    height: 800,
+  }));
+
+  const fakeRuntime = {
+    executeTool: async (tool: string) => {
+      if (tool === 'app_list') {
+        return {
+          ok: true,
+          epoch: 1,
+          controlState: 'AGENT_CONTROL' as const,
+          data: {
+            apps: [
+              { id: 'chromium', title: 'Chromium', running: true },
+              { id: 'foot', title: 'Terminal', running: true },
+            ],
+            windows: mockWindows,
+          },
+          disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+        };
+      }
+      return {
+        ok: true,
+        epoch: 1,
+        controlState: 'AGENT_CONTROL' as const,
+        data: {},
+        disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+      };
+    },
+  } as unknown as ReturnType<typeof createMcpRuntime>;
+
+  const { runMcpTool } = createMcpActionRunner({
+    workspaceDir: tmp,
+    autoYieldOnAgentTask: false,
+    arbiter,
+    osUsers,
+    shellRuns,
+    declaredOutputs,
+    outputOwners: new Map(),
+    activityLog: [],
+    activeCodeModeAborts: new Set(),
+    getMcpRuntime: () => fakeRuntime,
+    getShadow: () => undefined,
+    getSessionTracker: () => null,
+    getCurrentSpaceState: () => ({ initialized: true, spaceDir: tmp, defaultSpaceDir: tmp, linkedFolders: [] }),
+    getEffectiveSpaceRoots: () => [],
+    getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    getOrCreateCodeModeDispatcher: () => null,
+    recordMcpClient: () => 'test-client',
+    listOutputsWithOwners: async () => [],
+    findLinkedFolderForHostPath: () => ({ approved: false }),
+    requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+    isFolderApprovalTakeoverActive: () => false,
+    setFolderApprovalTakeoverActive: () => {},
+    hasPendingFolderLinkRequests: () => false,
+    cancelAllPendingFolderLinkRequests: () => {},
+    getLastHumanClientId: () => 'human',
+    setLastHumanClientId: () => {},
+    clearExternalAgentIdleTimer: () => {},
+    incrementActiveExternalAgentTools: () => {},
+    decrementActiveExternalAgentTools: () => 0,
+    scheduleExternalAgentIdleYield: () => {},
+    nextSeq: () => 1,
+    makeStateEvent: () => ({
+      type: 'session.state',
+      seq: 1,
+      state: 'AGENT_CONTROL',
+      epoch: 0,
+      controllerClientId: null,
+      locked: false,
+    }),
+    broadcastControlEvent: () => {},
+    broadcastActivityEvent: () => {},
+  });
+
+  try {
+    // 1. Built-in Managed Agent hi0_search({}) omits raw windows, sdkReference, and recipes
+    const builtinEmpty = await runMcpTool('hi0_search', {}, { client: 'hi0-builtin', userId: 'admin', trustedInternalAdmin: true });
+    assert.equal(builtinEmpty.ok, true);
+    const builtinData = builtinEmpty.data as Record<string, unknown>;
+    assert.equal(builtinData.windows, undefined);
+    assert.equal(builtinData.sdkReference, undefined);
+    assert.equal(builtinData.recipes, undefined);
+    assert.equal(typeof builtinData.windowsText, 'string');
+    assert.match(String(builtinData.windowsText), /Window 1/);
+
+    // 2. Baseline-equivalent full payload (windows + sdkReference + recipes) is much larger than built-in hi0_search({})
+    const baselineFull = await runMcpTool(
+      'hi0_search',
+      { query: 'spreadsheet calc', includeSdk: true, includeWindows: true },
+      { client: 'external-mcp', userId: 'admin', trustedInternalAdmin: true },
+    );
+    const builtinBytes = Buffer.byteLength(JSON.stringify(builtinEmpty), 'utf8');
+    const baselineBytes = Buffer.byteLength(JSON.stringify(baselineFull), 'utf8');
+    assert.ok(
+      builtinBytes < baselineBytes * 0.5,
+      `Expected built-in hi0_search({}) (${builtinBytes} B) to be <50% of full payload (${baselineBytes} B)`,
+    );
+
+    // 3. External MCP hi0_search({ query: 'spreadsheet calc' }) preserves matching recipes and sdkReference, omits duplicate raw windows
+    const externalQuery = await runMcpTool(
+      'hi0_search',
+      { query: 'spreadsheet calc' },
+      { client: 'external-mcp', userId: 'admin', trustedInternalAdmin: true },
+    );
+    const externalQueryData = externalQuery.data as {
+      windows?: unknown;
+      windowsText?: string;
+      recipes?: Array<{ id: string }>;
+      sdkReference?: string;
+    };
+    assert.equal(externalQueryData.windows, undefined);
+    assert.equal(typeof externalQueryData.windowsText, 'string');
+    assert.equal(externalQueryData.recipes?.[0]?.id, 'spreadsheet_calc');
+    assert.match(externalQueryData.sdkReference ?? '', /hi0\.deliver/);
+
+    // 4. Explicit includeWindows: true restores raw windows array, while empty query still omits recipes
+    const externalWindows = await runMcpTool(
+      'hi0_search',
+      { includeWindows: true },
+      { client: 'external-mcp', userId: 'admin', trustedInternalAdmin: true },
+    );
+    const externalWindowsData = externalWindows.data as {
+      windows?: unknown[];
+      recipes?: unknown;
+      sdkReference?: string;
+    };
+    assert.equal(Array.isArray(externalWindowsData.windows), true);
+    assert.equal(externalWindowsData.windows?.length, 12);
+    assert.equal(externalWindowsData.recipes, undefined);
+    assert.match(externalWindowsData.sdkReference ?? '', /hi0\.deliver/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test('CodeModeDispatcher multiplexes concurrent Python ThreadPoolExecutor RPCs with out-of-order replies', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-py-mux-'));
   const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
@@ -957,6 +1780,76 @@ hi0.result({"results": results, "elapsedMs": elapsed_ms})
   } finally {
     dispatcher.close();
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('convertMcpToolResponseToFxResult enforces 48 KiB ceiling with valid JSON spill descriptor, preserves images/isError, and prunes old spill files', () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-fx-spill-'));
+  try {
+    const bigRows = Array.from({ length: 600 }, (_, i) => ({ idx: i, body: 'z'.repeat(220) }));
+
+    // 1. Oversized plain text ToolResponse spills to workspace and stays <= 48 KiB valid JSON
+    const plainRes = convertMcpToolResponseToFxResult(
+      'hi0_execute',
+      {
+        ok: true,
+        epoch: 3,
+        controlState: 'AGENT_CONTROL',
+        data: { result: { rows: bigRows } },
+        disposition: { delivery: 'confirmed', retry: 'safe' },
+      },
+      { workspaceDir: wsDir, spillId: 'fx_plain_1' },
+    );
+    assert.equal(typeof plainRes, 'string');
+    const plainText = plainRes as string;
+    assert.ok(Buffer.byteLength(plainText, 'utf8') <= MAX_TOOL_RESULT_BYTES);
+    const plainParsed = JSON.parse(plainText) as { ok: boolean; data: ToolResultSpillDescriptor };
+    assert.equal(plainParsed.ok, true);
+    assert.equal(plainParsed.data.truncated, true);
+    assert.equal(plainParsed.data.spilledTo, '/workspace/.hi0/tool-results/fx_plain_1.json');
+    const recovered = JSON.parse(
+      readFileSync(join(wsDir, '.hi0', 'tool-results', 'fx_plain_1.json'), 'utf8'),
+    ) as { data: { result: { rows: Array<{ idx: number }> } } };
+    assert.equal(recovered.data.result.rows.length, 600);
+
+    // 2. Oversized multimodal image ToolResponse preserves image block while capping text <= 48 KiB
+    const tinyPngBase64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK3cAAAAASUVORK5CYII=';
+    const imgRes = convertMcpToolResponseToFxResult(
+      'hi0_execute',
+      {
+        ok: true,
+        epoch: 4,
+        controlState: 'AGENT_CONTROL',
+        data: {
+          result: { rows: bigRows },
+          screenshotBase64: tinyPngBase64,
+          screenshotMimeType: 'image/png',
+        },
+        disposition: { delivery: 'confirmed', retry: 'safe' },
+      },
+      { workspaceDir: wsDir, spillId: 'fx_img_1' },
+    ) as FxToolResult;
+    assert.equal(imgRes.type, 'libfx.tool-result');
+    assert.equal(imgRes.images.length, 1);
+    assert.equal((imgRes.images[0] as { data?: string }).data, tinyPngBase64);
+    assert.ok(Buffer.byteLength(imgRes.text, 'utf8') <= MAX_TOOL_RESULT_BYTES);
+    const imgParsed = JSON.parse(imgRes.text) as { ok: boolean; data: ToolResultSpillDescriptor };
+    assert.equal(imgParsed.data.truncated, true);
+
+    // 3. Rotation/pruning caps spill file count per space
+    for (let i = 0; i < 6; i += 1) {
+      spillJsonPayloadToWorkspace(JSON.stringify({ run: i, pad: 'k'.repeat(1024) }), {
+        workspaceDir: wsDir,
+        runId: `rot_${i}`,
+        maxFiles: 3,
+      });
+    }
+    const remaining = readdirSync(join(wsDir, '.hi0', 'tool-results')).filter((f) => f.endsWith('.json'));
+    assert.ok(remaining.length <= 3, `Expected <= 3 spill files after rotation, got ${remaining.length}`);
+    assert.ok(remaining.includes('rot_5.json'));
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 

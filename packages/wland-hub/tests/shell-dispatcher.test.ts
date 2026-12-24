@@ -43,6 +43,10 @@ class LocalSupervisorAppleDriver extends AppleContainerVmDriver {
     };
   }
 
+  protected override canUsePersistentShellDispatcher(): boolean {
+    return true;
+  }
+
   protected override buildShellExecSpec(command: string, resolvedCwd: string): GuestExecSpec {
     this.directShellCalls += 1;
     return super.buildShellExecSpec(command, resolvedCwd);

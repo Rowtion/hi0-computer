@@ -39,6 +39,12 @@ export interface SnapshotRecord {
   nodes: Map<string, ObservedNodeRecord>;
 }
 
+export interface IsolatedWorldEntry {
+  contextId: number;
+  epoch: number;
+  installedHelpers: Set<string>;
+}
+
 export function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
   if (map.has(key)) {
     map.delete(key);
@@ -63,7 +69,7 @@ export function createGuiSnapshotStore(deps: {
 }) {
   const snapshots = new Map<string, SnapshotRecord>();
   const sensitiveDesktopRectsByWindow = new Map<string, { epoch: number; rects: RedactRect[] }>();
-  const isolatedWorlds = new Map<string, { contextId: number; epoch: number }>();
+  const isolatedWorlds = new Map<string, IsolatedWorldEntry>();
   const latestSnapByScope = new Map<string, string>();
   const lastClickAtByRef = new Map<string, number>();
   let snapSeq = 0;
@@ -82,8 +88,20 @@ export function createGuiSnapshotStore(deps: {
     setBoundedMap(lastClickAtByRef, ref, atMs, MAX_LAST_CLICK_REFS);
   }
 
-  function recordIsolatedWorld(key: string, value: { contextId: number; epoch: number }): void {
-    setBoundedMap(isolatedWorlds, key, value, MAX_ISOLATED_WORLDS);
+  function recordIsolatedWorld(
+    key: string,
+    value: { contextId: number; epoch: number; installedHelpers?: Set<string> },
+  ): void {
+    setBoundedMap(
+      isolatedWorlds,
+      key,
+      {
+        contextId: value.contextId,
+        epoch: value.epoch,
+        installedHelpers: value.installedHelpers ?? new Set<string>(),
+      },
+      MAX_ISOLATED_WORLDS,
+    );
   }
 
   function recordWindowSensitiveRects(windowKey: string, epoch: number, rects: RedactRect[]): void {
