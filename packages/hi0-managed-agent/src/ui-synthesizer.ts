@@ -4,7 +4,7 @@ import {
   type Hi0UiCardNode,
   type Hi0UiDocument,
   type Hi0UiNode,
-} from './intelligent-ui-spec.js';
+} from '@hi0/protocol/intelligent-ui';
 import { redactSecrets } from './untrusted.js';
 
 export interface SynthesizableStageSource {
