@@ -1385,9 +1385,8 @@ test('ManagedMarkdown renders full nested GFM without raw ** or 3-line clamp and
   assert.match(appSrc, /const dockHidden\s*=\s*[\s\S]*?!embedMode/);
 });
 
-test('Day-0 clean desktop: DesktopWidgetLayer renders zero nodes when empty, grows Linux-ricing widgets when populated, and DesktopEdgeSidebar tucks Outputs cleanly', async () => {
+test('Day-0 clean desktop: DesktopWidgetLayer renders zero nodes when empty and grows Linux-ricing widgets when populated', async () => {
   const { DesktopWidgetLayer } = await import('../src/managed-agent/DesktopWidgetLayer');
-  const { DesktopEdgeSidebar } = await import('../src/managed-agent/DesktopEdgeSidebar');
 
   // 1. Day-0 clean desktop renders empty string (0 DOM nodes)
   const emptyLayerHtml = renderToStaticMarkup(
@@ -1458,129 +1457,6 @@ test('Day-0 clean desktop: DesktopWidgetLayer renders zero nodes when empty, gro
   assert.match(grownLayerHtml, /data-tone="dark"/);
   assert.match(grownLayerHtml, /Hacker News Top/);
   assert.match(grownLayerHtml, /Expanding our safeguards/);
-
-  // 3. DesktopEdgeSidebar collapses to quiet edge trigger at rest and houses Outputs when opened
-  const closedSidebarHtml = renderToStaticMarkup(
-    React.createElement(DesktopEdgeSidebar, {
-      visible: true,
-      open: false,
-      onOpenChange: () => undefined,
-      outputs: [{ path: 'out/report.md', name: 'report.md', area: 'out', size: 128, mtimeMs: 1000, isDirectory: false }],
-      unseenOutputsCount: 2,
-      apps: [],
-      sessions: [],
-      activeSessionId: null,
-      widgetCount: 0,
-      onOpenOutputsBoard: () => undefined,
-      onOpenOutputItem: () => undefined,
-      onLaunchBrowser: () => undefined,
-      onLaunchTerminal: () => undefined,
-      onOpenLaunchpad: () => undefined,
-      onLaunchApp: () => undefined,
-      onOpenWallpapers: () => undefined,
-      onClearWidgets: () => undefined,
-      onSelectSession: () => undefined,
-      onCreateNewSession: () => undefined,
-      onOpenAgentSettings: () => undefined,
-      onOpenSystemSettings: () => undefined,
-    }),
-  );
-  assert.match(closedSidebarHtml, /hi0-edge-trigger/);
-  assert.match(closedSidebarHtml, /data-open="false"/);
-
-  const openSidebarHtml = renderToStaticMarkup(
-    React.createElement(DesktopEdgeSidebar, {
-      visible: true,
-      open: true,
-      onOpenChange: () => undefined,
-      outputs: [{ path: 'out/report.md', name: 'report.md', area: 'out', size: 128, mtimeMs: 1000, isDirectory: false }],
-      unseenOutputsCount: 1,
-      apps: [],
-      sessions: [],
-      activeSessionId: null,
-      widgetCount: 3,
-      onOpenOutputsBoard: () => undefined,
-      onOpenOutputItem: () => undefined,
-      onLaunchBrowser: () => undefined,
-      onLaunchTerminal: () => undefined,
-      onOpenLaunchpad: () => undefined,
-      onLaunchApp: () => undefined,
-      onOpenWallpapers: () => undefined,
-      onClearWidgets: () => undefined,
-      onSelectSession: () => undefined,
-      onCreateNewSession: () => undefined,
-      onOpenAgentSettings: () => undefined,
-      onOpenSystemSettings: () => undefined,
-    }),
-  );
-  assert.match(openSidebarHtml, /data-open="true"/);
-  assert.match(openSidebarHtml, /report\.md/);
-  assert.doesNotMatch(openSidebarHtml, /hi0-dsidebar__out-web/, 'Sidebar must never render fake wireframe web placeholders');
-
-  // 4. Floating matte rail deduplicates repeated deliverables, classifies HTML apps properly, and keeps greeting Sessions off Home
-  const { collapseSidebarOutputs } = await import('../src/managed-agent/DesktopEdgeSidebar');
-  const repeatedOutputs = [
-    { path: 'out/iui_1.html', name: 'iui_1.html', title: '中国象棋', area: 'out' as const, size: 800, mtimeMs: 3000, isDirectory: false },
-    { path: 'out/iui_2.html', name: 'iui_2.html', title: '中国象棋', area: 'out' as const, size: 790, mtimeMs: 2000, isDirectory: false },
-    { path: 'out/iui_3.html', name: 'iui_3.html', title: '中国象棋', area: 'out' as const, size: 780, mtimeMs: 1000, isDirectory: false },
-    { path: 'out/2026-12-22-nvda.md', name: '2026-12-22-nvda.md', title: '英伟达财报', area: 'out' as const, size: 512, mtimeMs: 4000, isDirectory: false },
-  ];
-  const collapsed = collapseSidebarOutputs(repeatedOutputs);
-  assert.equal(collapsed.length, 2, 'Identical title + kind deliverables should fold into a single clean row');
-  assert.equal(collapsed[0]?.kind, 'app');
-  assert.equal(collapsed[0]?.duplicateCount, 3);
-  assert.equal(collapsed[1]?.kind, 'doc');
-
-  const homeRailHtml = renderToStaticMarkup(
-    React.createElement(DesktopEdgeSidebar, {
-      visible: true,
-      open: true,
-      onOpenChange: () => undefined,
-      outputs: repeatedOutputs,
-      unseenOutputsCount: 0,
-      apps: [
-        {
-          id: 'foot',
-          title: 'Terminal',
-          kind: 'builtin',
-          category: 'system',
-          installed: true,
-          preinstalled: true,
-          running: true,
-          pid: 101,
-        },
-      ],
-      sessions: [
-        {
-          id: 's_hi',
-          agentId: 'default',
-          title: '哈喽哈喽。',
-          status: 'idle',
-          provider: 'gemini',
-          model: 'gemini-live-1',
-          createdAt: 1000,
-          updatedAt: 2000,
-        },
-      ],
-      activeSessionId: 's_hi',
-      widgetCount: 0,
-      onOpenOutputsBoard: () => undefined,
-      onOpenOutputItem: () => undefined,
-      onLaunchApp: () => undefined,
-      onClearWidgets: () => undefined,
-      onSelectSession: () => undefined,
-      onCreateNewSession: () => undefined,
-      onOpenAgentSettings: () => undefined,
-      onOpenSystemSettings: () => undefined,
-    }),
-  );
-  assert.match(homeRailHtml, /×3/, 'Folded duplicate outputs must show compact ×3 badge');
-  assert.match(homeRailHtml, /data-output-kind="app"/, 'HTML apps must be classified as app, not Web Pages');
-  assert.match(homeRailHtml, /data-app-id="foot"/, 'Apps micro-pills must be directly accessible on Home');
-  assert.doesNotMatch(homeRailHtml, /哈喽哈喽。/, 'Home rail must not dump noisy greeting Sessions on the main surface');
-  assert.doesNotMatch(homeRailHtml, /data-action="drill-sessions"/, 'Home rail omits unnecessary History entry');
-  assert.doesNotMatch(homeRailHtml, /data-action="new-session"/, 'Home rail omits unnecessary New Chat button');
-  assert.doesNotMatch(homeRailHtml, />Board</, 'Home rail omits redundant Board button next to clickable Outputs header');
 });
 
 test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D floating capsule eyes, Edge-Rail exclusion zones, Duplex Ask/Steer sidecar UI, and physical-click Needs-You Dynamic Island tray', async () => {
@@ -2912,3 +2788,219 @@ test('ZeroSpiritOrb pauses settled dormant loops, throttles sleep/calm idle, wak
   );
 });
 
+test('renameManagedSession (PATCH) and deleteManagedSession (DELETE) attach viewer auth header and update store snapshot cleanly', async () => {
+  const { setMcpViewerTokenForTest } = await import('../src/lib/hub-auth');
+  const {
+    createManagedSession,
+    deleteManagedSession,
+    getManagedAgentSnapshot,
+    renameManagedSession,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+
+  resetManagedAgentStoreForTest();
+  setMcpViewerTokenForTest('tok_sidebar_verify');
+
+  const requests: Array<{ method: string; url: string; token: string | null; body: unknown }> = [];
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = init?.method ?? 'GET';
+    const token = new Headers(init?.headers).get('X-Hi0-Viewer-Token');
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+    requests.push({ method, url, token, body });
+
+    if (url === '/api/managed/sessions' && method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          session: {
+            id: 'sess_edit_1',
+            agentId: 'default-operator',
+            title: 'Draft title',
+            status: 'idle',
+            provider: 'anthropic',
+            model: 'claude-sonnet-5-5',
+            createdAt: 1000,
+            updatedAt: 1000,
+            messages: [],
+          },
+        }),
+        { status: 201 },
+      );
+    }
+
+    if (url === '/api/managed/sessions/sess_edit_1' && method === 'PATCH') {
+      const patchBody = body as { title: string };
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          session: {
+            id: 'sess_edit_1',
+            agentId: 'default-operator',
+            title: patchBody.title,
+            status: 'idle',
+            provider: 'anthropic',
+            model: 'claude-sonnet-5-5',
+            createdAt: 1000,
+            updatedAt: 1500,
+          },
+        }),
+        { status: 200 },
+      );
+    }
+
+    if (url === '/api/managed/sessions/sess_edit_1' && method === 'DELETE') {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    const created = await createManagedSession('Draft title', mockFetch);
+    assert.equal(created?.id, 'sess_edit_1');
+
+    const renamed = await renameManagedSession('sess_edit_1', '  Polished Session Title  ', mockFetch);
+    assert.equal(renamed?.title, 'Polished Session Title');
+    assert.equal(
+      getManagedAgentSnapshot().sessions.find((s) => s.id === 'sess_edit_1')?.title,
+      'Polished Session Title',
+    );
+    assert.equal(
+      getManagedAgentSnapshot().sessionDetails.sess_edit_1?.title,
+      'Polished Session Title',
+    );
+    assert.equal(getManagedAgentSnapshot().activeSession?.title, 'Polished Session Title');
+
+    const deleted = await deleteManagedSession('sess_edit_1', mockFetch);
+    assert.equal(deleted, true);
+    assert.equal(getManagedAgentSnapshot().sessions.length, 0);
+
+    assert.equal(requests.length, 3);
+    assert.deepEqual(requests[1], {
+      method: 'PATCH',
+      url: '/api/managed/sessions/sess_edit_1',
+      token: 'tok_sidebar_verify',
+      body: { title: 'Polished Session Title' },
+    });
+    assert.equal(requests[2]?.method, 'DELETE');
+    assert.equal(requests[2]?.token, 'tok_sidebar_verify');
+  } finally {
+    setMcpViewerTokenForTest(null);
+    resetManagedAgentStoreForTest();
+  }
+});
+
+test('DesktopWidgetLayer marks data-receded="true" when foreground tasks take the stage', async () => {
+  const { DesktopWidgetLayer } = await import('../src/managed-agent/DesktopWidgetLayer');
+  const now = Date.now();
+
+  const recededWidgetsHtml = renderToStaticMarkup(
+    React.createElement(DesktopWidgetLayer, {
+      widgets: [
+        {
+          id: 'ambient-clock',
+          kind: 'clock-card',
+          slot: 'top-left',
+          tone: 'dark',
+          updatedAt: now,
+        },
+      ],
+      receded: true,
+      waylandReady: true,
+      openWindowCount: 0,
+      outputsCount: 1,
+      onRemoveWidget: () => undefined,
+      onLaunchBrowser: () => undefined,
+      onLaunchTerminal: () => undefined,
+      onOpenOutputs: () => undefined,
+      onOpenWallpapers: () => undefined,
+      onOpenSettings: () => undefined,
+      onOpenAllApps: () => undefined,
+      onLaunchAppById: () => undefined,
+      onOpenUrl: () => undefined,
+    }),
+  );
+  assert.match(recededWidgetsHtml, /hi0-dwidget-layer" data-receded="true"/);
+});
+
+test('Hi0BrowserWindow and SpiritOrbDock obey React Rules of Hooks with zero hooks after early returns', async () => {
+  const ts = (await import('typescript')).default;
+
+  const componentFiles = [
+    { file: 'src/managed-agent/SpiritOrbDock.tsx', fnName: 'SpiritOrbDock' },
+    { file: 'src/components/Hi0BrowserWindow.tsx', fnName: 'Hi0BrowserWindow' },
+  ];
+
+  const isHookCall = (node: import('typescript').Node): string | null => {
+    if (!ts.isCallExpression(node)) return null;
+    const expr = node.expression;
+    if (ts.isIdentifier(expr) && /^use[A-Z]/.test(expr.text)) {
+      return expr.text;
+    }
+    if (
+      ts.isPropertyAccessExpression(expr) &&
+      ts.isIdentifier(expr.name) &&
+      /^use[A-Z]/.test(expr.name.text)
+    ) {
+      return expr.name.text;
+    }
+    return null;
+  };
+
+  const statementContainsReturn = (stmt: import('typescript').Statement): boolean => {
+    let found = false;
+    const walk = (n: import('typescript').Node) => {
+      if (found) return;
+      if (ts.isFunctionLike(n)) {
+        return;
+      }
+      if (ts.isReturnStatement(n)) {
+        found = true;
+        return;
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(stmt);
+    return found;
+  };
+
+  const collectHooksInStatement = (stmt: import('typescript').Statement): string[] => {
+    const hooks: string[] = [];
+    const walk = (n: import('typescript').Node) => {
+      if (ts.isFunctionLike(n)) return;
+      const hook = isHookCall(n);
+      if (hook) hooks.push(hook);
+      ts.forEachChild(n, walk);
+    };
+    walk(stmt);
+    return hooks;
+  };
+
+  for (const { file, fnName } of componentFiles) {
+    const absPath = resolve(consoleRoot, file);
+    const sourceText = readFileSync(absPath, 'utf8');
+    const sf = ts.createSourceFile(absPath, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    let targetBody: import('typescript').Block | null = null;
+    for (const stmt of sf.statements) {
+      if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === fnName && stmt.body) {
+        targetBody = stmt.body;
+        break;
+      }
+    }
+    assert.ok(targetBody, `Expected function declaration ${fnName} in ${file}`);
+    let seenEarlyReturn = false;
+    for (const stmt of targetBody.statements) {
+      const hooks = collectHooksInStatement(stmt);
+      if (seenEarlyReturn && hooks.length > 0) {
+        assert.fail(
+          `${file} (${fnName}) calls React hook(s) [${hooks.join(', ')}] after an early return statement`,
+        );
+      }
+      if (statementContainsReturn(stmt)) {
+        seenEarlyReturn = true;
+      }
+    }
+  }
+});

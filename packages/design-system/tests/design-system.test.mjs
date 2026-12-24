@@ -3,30 +3,11 @@ import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { contrastRatio, runDesignSystemChecks } from '../scripts/check-design-system.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const pkgRoot = resolve(__dirname, '..');
 const repoRoot = resolve(pkgRoot, '..', '..');
-
-function parseHex(hex) {
-  const clean = hex.replace('#', '');
-  const n = parseInt(clean, 16);
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-}
-
-function relativeLuminance(hex) {
-  const [r, g, b] = parseHex(hex).map((v) => {
-    const s = v / 255;
-    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-  });
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-}
-
-function contrastRatio(hexA, hexB) {
-  const l1 = relativeLuminance(hexA);
-  const l2 = relativeLuminance(hexB);
-  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-}
 
 function walkFiles(dir, exts, out = []) {
   if (!existsSync(dir)) return out;
@@ -59,6 +40,9 @@ test('tokens.json strictly converges typography locales to zh-Hans/en and meets 
       ['ink.tertiary on surface.card', t.ink.tertiary, t.surface.card, 4.5],
       ['ink.tertiary on surface.sunken', t.ink.tertiary, t.surface.sunken, 4.5],
       ['accent.on on accent.base', t.accent.on, t.accent.base, 4.5],
+      ['accent.text on surface.card', t.accent.text || t.accent.base, t.surface.card, 4.5],
+      ['accent.text on surface.sunken', t.accent.text || t.accent.base, t.surface.sunken, 4.5],
+      ['accent.text on surface.control', t.accent.text || t.accent.base, t.surface.control, 4.5],
       ['signal.warning on surface.card', t.signal.warning, t.surface.card, 4.5],
       ['signal.danger on surface.card', t.signal.danger, t.surface.card, 4.5],
       ['signal.success on surface.card', t.signal.success, t.surface.card, 4.5],
@@ -146,6 +130,151 @@ test('check-design-system.mjs enforces byte-drift, backdrop-filter ban, literal 
     assert.ok(failures.some((f) => f.includes('[MATTE SURFACE]') && f.includes('bad.css')));
     assert.ok(failures.some((f) => f.includes('[ANTI-SLOP]') && f.includes('slop.tsx')));
     assert.ok(failures.some((f) => f.includes('[I18N PARITY]') && f.includes('onlyZh')));
+  } finally {
+    rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('contrastRatio supports WCAG 2.2 0.04045 sRGB threshold and rgba alpha compositing', () => {
+  // Translucent border composited over opaque surface
+  const lightBorderOnCard = contrastRatio('rgba(17, 19, 24, 0.46)', '#FFFFFF');
+  assert.ok(lightBorderOnCard >= 3.0 && lightBorderOnCard < 3.2, `expected ~3.10:1, got ${lightBorderOnCard}`);
+
+  const darkBorderOnCard = contrastRatio('rgba(196, 226, 248, 0.42)', '#0B0E13');
+  assert.ok(darkBorderOnCard >= 3.2 && darkBorderOnCard < 3.4, `expected ~3.32:1, got ${darkBorderOnCard}`);
+
+  // Semantic text over translucent *Soft surface composited over card/canvas backdrop
+  const lightSuccessSoft = contrastRatio('#126E35', 'rgba(22, 128, 63, 0.11)', '#FFFFFF');
+  assert.ok(lightSuccessSoft >= 5.4 && lightSuccessSoft < 5.6, `expected ~5.48:1, got ${lightSuccessSoft}`);
+
+  const darkAccentSoft = contrastRatio('#58A0F8', 'rgba(120, 186, 248, 0.14)', '#0B0E13');
+  assert.ok(darkAccentSoft >= 5.6 && darkAccentSoft < 5.8, `expected ~5.69:1, got ${darkAccentSoft}`);
+
+  // Translucent background without backdrop throws
+  assert.throws(() => contrastRatio('#126E35', 'rgba(22, 128, 63, 0.11)'), /requires a backdrop/);
+});
+
+test('runDesignSystemChecks fails CI with exact pair and ratio on synthetic failing hex and alpha tokens', () => {
+  const baseTokens = JSON.parse(readFileSync(resolve(pkgRoot, 'tokens.json'), 'utf8'));
+
+  // 1. Synthetic failing hex token (dark accent.hover = #3888F0 -> 3.53:1 < 4.5:1)
+  const failingHexTokens = structuredClone(baseTokens);
+  failingHexTokens.themes.dark.accent.hover = '#3888F0';
+  const hexResult = runDesignSystemChecks({ tokens: failingHexTokens });
+  assert.ok(
+    hexResult.failures.some(
+      (f) =>
+        f.includes('[WCAG dark]') &&
+        f.includes('accent.on on accent.hover') &&
+        f.includes('#FFFFFF on #3888F0') &&
+        f.includes('< 4.5:1'),
+    ),
+    `Expected dark accent.hover failure, got: ${hexResult.failures.join('; ')}`,
+  );
+
+  // 2. Synthetic failing alpha token (light border.default = rgba(17, 19, 24, 0.085) -> < 3.0:1)
+  const failingAlphaTokens = structuredClone(baseTokens);
+  failingAlphaTokens.themes.light.border.default = 'rgba(17, 19, 24, 0.085)';
+  const alphaResult = runDesignSystemChecks({ tokens: failingAlphaTokens });
+  assert.ok(
+    alphaResult.failures.some(
+      (f) =>
+        f.includes('[WCAG light]') &&
+        f.includes('border.default on surface.card') &&
+        f.includes('rgba(17, 19, 24, 0.085) on #FFFFFF') &&
+        f.includes('< 3:1'),
+    ),
+    `Expected light border.default alpha failure, got: ${alphaResult.failures.join('; ')}`,
+  );
+
+  // 3. Synthetic failing composited *Soft surface (light signal.danger = #C93838 on dangerSoft over card -> < 4.5:1)
+  const failingSoftTokens = structuredClone(baseTokens);
+  failingSoftTokens.themes.light.signal.danger = '#C93838';
+  const softResult = runDesignSystemChecks({ tokens: failingSoftTokens });
+  assert.ok(
+    softResult.failures.some(
+      (f) =>
+        f.includes('[WCAG light]') &&
+        f.includes('signal.danger on signal.dangerSoft over surface.card') &&
+        f.includes('< 4.5:1'),
+    ),
+    `Expected light signal.dangerSoft failure, got: ${softResult.failures.join('; ')}`,
+  );
+});
+
+test('check-design-system.mjs flags dark-capable foreground --hi0-accent misuse and allows fills and light-only selectors', async () => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { compileTokensTargets } = await import('../scripts/build-tokens.mjs');
+  const { runDesignSystemChecks } = await import('../scripts/check-design-system.mjs');
+
+  const compiled = compileTokensTargets();
+  const tmpRepo = mkdtempSync(join(tmpdir(), 'hi0-accent-lint-'));
+  try {
+    for (const [rel, content] of Object.entries(compiled)) {
+      const full = join(tmpRepo, rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, content, 'utf8');
+    }
+    const srcDir = join(tmpRepo, 'apps/space-console/src');
+    mkdirSync(join(srcDir, 'ui'), { recursive: true });
+    mkdirSync(join(srcDir, 'vendor/arc'), { recursive: true });
+    writeFileSync(
+      join(srcDir, 'ui/index.tsx'),
+      'export { Button, Badge, Alert, Input, Switch, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
+      'utf8',
+    );
+    writeFileSync(join(srcDir, 'vendor/arc/LICENSE'), 'MIT', 'utf8');
+    for (const ns of ['core', 'desktop', 'settings', 'apps']) {
+      mkdirSync(join(srcDir, 'i18n/locales/zh-Hans'), { recursive: true });
+      mkdirSync(join(srcDir, 'i18n/locales/en'), { recursive: true });
+      writeFileSync(join(srcDir, `i18n/locales/zh-Hans/${ns}.json`), JSON.stringify({ a: '一' }), 'utf8');
+      writeFileSync(join(srcDir, `i18n/locales/en/${ns}.json`), JSON.stringify({ a: 'One' }), 'utf8');
+    }
+
+    // Valid usages: fills, borders, focus rings, --hi0-accent-text, --hi0-accent-on, and light-only selectors
+    writeFileSync(
+      join(srcDir, 'valid.css'),
+      [
+        '.btn-primary { background: var(--hi0-accent); border: 1px solid var(--hi0-accent); color: var(--hi0-accent-on); }',
+        '.btn-primary:focus-visible { outline: 2px solid var(--hi0-accent); }',
+        '.label { color: var(--hi0-accent-text, #1868c4); }',
+        '.label-fallback { color: var(--hi0-accent-text, var(--hi0-accent, #1868c4)); }',
+        ":root[data-theme='light'] .light-only { color: var(--hi0-accent); }",
+        '[data-hi0-theme="light"] .light-only-alt { --badge-foreground: var(--hi0-accent); }',
+        '/* .commented { color: var(--hi0-accent); } */',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const validResult = runDesignSystemChecks({ repoRoot: tmpRepo, pkgRoot });
+    assert.deepEqual(validResult.failures, [], `Expected valid fixture CSS to pass, got: ${validResult.failures.join('; ')}`);
+
+    // Invalid usages: dark-capable color, --badge-foreground, --badge-color, and mixed light+dark selector list
+    writeFileSync(
+      join(srcDir, 'invalid.css'),
+      [
+        '.bad-text { color: var(--hi0-accent); }',
+        '.bad-fallback { color: var(--hi0-accent, #3888f0); }',
+        '.bad-badge { --badge-color: var(--hi0-accent, var(--accent)); --badge-foreground: var(--hi0-accent); }',
+        ":root[data-theme='light'] .ok, .also-dark { color: var(--hi0-accent); }",
+      ].join('\n'),
+      'utf8',
+    );
+
+    const invalidResult = runDesignSystemChecks({ repoRoot: tmpRepo, pkgRoot });
+    const accentFailures = invalidResult.failures.filter((f) => f.includes('[ACCENT CONTRAST]'));
+    assert.equal(
+      accentFailures.length,
+      5,
+      `Expected 5 [ACCENT CONTRAST] failures, got ${accentFailures.length}: ${accentFailures.join('\n')}`,
+    );
+    assert.ok(accentFailures.some((f) => f.includes('invalid.css:1') && f.includes('.bad-text')));
+    assert.ok(accentFailures.some((f) => f.includes('invalid.css:2') && f.includes('.bad-fallback')));
+    assert.ok(accentFailures.some((f) => f.includes('invalid.css:3') && f.includes('--badge-color')));
+    assert.ok(accentFailures.some((f) => f.includes('invalid.css:3') && f.includes('--badge-foreground')));
+    assert.ok(accentFailures.some((f) => f.includes('invalid.css:4') && f.includes('.also-dark')));
   } finally {
     rmSync(tmpRepo, { recursive: true, force: true });
   }
