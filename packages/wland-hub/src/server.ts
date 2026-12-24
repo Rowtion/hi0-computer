@@ -11,6 +11,7 @@ import {
   DEFAULT_HI0_HUB_PORT,
   HubClientCommandSchema,
   type ControlState,
+  type HubClientCommand,
   type HubServerEvent,
 } from '@hi0/protocol';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -77,6 +78,7 @@ import {
   type HostMcpClientId,
 } from './host-mcp.js';
 import { shutdownJpegWorker } from './image-codec.js';
+import { shutdownPngWorker } from './redaction.js';
 import { createMcpActionRunner } from './mcp-action-runner.js';
 import {
   buildMcpAppResourceDescriptors,
@@ -177,7 +179,11 @@ import {
   toPublicOsUser,
   type OsUserTrustLevel,
 } from './users.js';
-import { computeDynamicResourceQuota, type GuestAppInfo } from './vm-driver.js';
+import {
+  computeDynamicResourceQuota,
+  type GuestAppInfo,
+  type GuestPythonSpawnOptions,
+} from './vm-driver.js';
 import { WslRuntimeInstaller } from './wsl-runtime-installer.js';
 
 export { computeExternalAgentIdleYieldMs, type ExternalAgentIdleYieldContext };
@@ -340,7 +346,7 @@ export type VmController = McpVmController & {
   isVmRunning?: () => Promise<boolean>;
   buildGuestPythonSpawnSpec?: (
     pythonArgs: readonly string[],
-    options?: { cwd?: string; user?: 'root' | 'guiuser'; interactive?: boolean },
+    options?: GuestPythonSpawnOptions,
   ) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   buildCodeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   installWslEngine?: (opts?: { preDownloadedMsiPath?: string }) => Promise<{ ok: boolean; needsReboot: boolean; output: string }>;
@@ -383,6 +389,8 @@ export interface HubServerOptions {
   /** Optional sink for native desktop shell control commands (`__HI0_SHELL_CMD__ ...`). */
   onShellCommand?: (line: string) => void;
   openInFinder?: (args: string[]) => Promise<void>;
+  /** Optional override for macOS `sips` thumbnail generation (used in isolated tests). */
+  runSips?: (args: string[], options: { timeout: number }) => Promise<void>;
   /** Additional allowed HTTP Host patterns (exact host, `.suffix`, or `*`). */
   allowedHosts?: string[];
   /** Additional allowed Origin hostname patterns (exact host, `.suffix`, or `*`). */
@@ -835,13 +843,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getSpaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
   });
 
-  function listOutputsWithOwners(wsRoot: string | undefined) {
+  function listOutputsWithOwners(wsRoot: string | undefined, limit = 120) {
     const extraRoots = getEffectiveSpaceRoots();
     const resolveOwner = (uid: string) => {
       const u = osUsers.get(uid);
       return u ? { userId: u.id, displayName: u.displayName, color: u.color } : null;
     };
-    return declaredOutputs.list(wsRoot, extraRoots, resolveOwner, 120);
+    return declaredOutputs.listAsync(wsRoot, extraRoots, resolveOwner, limit);
   }
 
   function extractBearerToken(req: IncomingMessage, _url: URL): string | undefined {
@@ -2169,6 +2177,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       );
     },
     openInFinder,
+    runSips: options.runSips,
     makeStateEvent,
     broadcastControlEvent,
     broadcastActivityEvent,
@@ -2463,7 +2472,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       sessionId,
     });
     if (!saved.ok) return null;
-    const updatedOutputs = listOutputsWithOwners(wsRoot);
+    const updatedOutputs = await listOutputsWithOwners(wsRoot);
     broadcastActivityEvent({
       type: 'activity.snapshot',
       entries: activityLog,
@@ -3815,7 +3824,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         idle: snap.state === 'HUMAN_TAKEOVER' && !snap.locked,
         control: describeControlContext(snap),
         entries,
-        recentOutputs: listOutputsWithOwners(wsRoot),
+        recentOutputs: await listOutputsWithOwners(wsRoot),
         recentClients: listRecentClients(),
       });
       return;
@@ -3830,7 +3839,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       broadcastActivityEvent({
         type: 'activity.snapshot',
         entries: [],
-        recentOutputs: listOutputsWithOwners(wsRoot),
+        recentOutputs: await listOutputsWithOwners(wsRoot),
         recentClients: listRecentClients(),
         liveHierarchies: sessionTracker.getLiveHierarchies(),
         shellRuns: shellRuns.listRuns(),
@@ -3890,7 +3899,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
       sendJson(res, 200, {
         ok: true,
-        outputs: listOutputsWithOwners(wsRoot),
+        outputs: await listOutputsWithOwners(wsRoot),
       });
       return;
     }
@@ -3918,7 +3927,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
           sendJson(res, 400, { ok: false, error: saved.error });
           return;
         }
-        const updatedOutputs = listOutputsWithOwners(wsRoot);
+        const updatedOutputs = await listOutputsWithOwners(wsRoot);
         broadcastActivityEvent({
           type: 'activity.snapshot',
           entries: activityLog,
@@ -3950,7 +3959,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       }
       const removed = declaredOutputs.remove(targetPath);
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
-      const updatedOutputs = listOutputsWithOwners(wsRoot);
+      const updatedOutputs = await listOutputsWithOwners(wsRoot);
       if (removed) {
         broadcastActivityEvent({
           type: 'activity.snapshot',
@@ -4205,26 +4214,43 @@ export async function createHubServer(options: HubServerOptions = {}) {
     ws.on('error', () => {
       activityClients.delete(ws);
     });
-    activityClients.add(ws);
-    const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
-    ws.send(
-      JSON.stringify({
-        type: 'activity.snapshot',
-        entries: activityLog,
-        recentOutputs: listOutputsWithOwners(wsRoot),
-        recentClients: listRecentClients(),
-        pendingFolderLinkRequests: listPendingFolderLinkRequests(),
-        liveHierarchies: sessionTracker.getLiveHierarchies(),
-        shellRuns: shellRuns.listRuns(),
-      } satisfies ActivityStreamEvent),
-    );
     ws.on('close', () => {
       activityClients.delete(ws);
     });
+    activityClients.add(ws);
+    const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
+    void listOutputsWithOwners(wsRoot)
+      .then((recentOutputs) => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        ws.send(
+          JSON.stringify({
+            type: 'activity.snapshot',
+            entries: activityLog,
+            recentOutputs,
+            recentClients: listRecentClients(),
+            pendingFolderLinkRequests: listPendingFolderLinkRequests(),
+            liveHierarchies: sessionTracker.getLiveHierarchies(),
+            shellRuns: shellRuns.listRuns(),
+          } satisfies ActivityStreamEvent),
+        );
+      })
+      .catch(() => {
+        // Ignore snapshot errors if the client disconnected or listing failed
+      });
   });
 
-  const controlSocketReadOnly = new WeakMap<WebSocket, boolean>();
-  const controlSocketSessionAuth = new WeakMap<WebSocket, boolean>();
+  const VIEWER_ALLOWED_CONTROL_COMMANDS: ReadonlySet<HubClientCommand['type']> = new Set([
+    'control.takeover',
+    'control.handback',
+    'control.pause',
+    'control.resume',
+    'window.geometry_update',
+  ]);
+
+  const controlSocketAuth = new WeakMap<
+    WebSocket,
+    { kind: 'session' | 'viewer'; canControl: boolean }
+  >();
   const displaySocketReadOnly = new WeakMap<WebSocket, boolean>();
 
   controlWss.on('connection', (ws) => {
@@ -4238,7 +4264,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     ws.send(JSON.stringify(initialControlState));
 
     ws.on('message', async (raw) => {
-      if (controlSocketReadOnly.get(ws)) {
+      const socketAuth = controlSocketAuth.get(ws);
+      if (socketAuth?.kind === 'viewer' && !socketAuth.canControl) {
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(
             JSON.stringify({
@@ -4251,6 +4278,21 @@ export async function createHubServer(options: HubServerOptions = {}) {
       }
       try {
         const parsed = HubClientCommandSchema.parse(JSON.parse(raw.toString('utf8')));
+        if (socketAuth?.kind !== 'session' && !VIEWER_ALLOWED_CONTROL_COMMANDS.has(parsed.type)) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'error',
+                code: 'SESSION_AUTH_REQUIRED',
+                message:
+                  parsed.type === 'session.reset'
+                    ? 'Full Hub session authentication is required to reset the session.'
+                    : 'Full Hub session authentication is required for this control command.',
+              }),
+            );
+          }
+          return;
+        }
         if (parsed.type === 'control.takeover') {
           await performHumanTakeover(parsed.clientId, parsed.locked);
         } else if (parsed.type === 'control.handback') {
@@ -4260,30 +4302,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
         } else if (parsed.type === 'control.resume') {
           performResume();
         } else if (parsed.type === 'ui.cancel_deliverable') {
-          if (!controlSocketSessionAuth.get(ws)) {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(
-                JSON.stringify({
-                  type: 'error',
-                  message: 'Full Hub session auth required for ui.cancel_deliverable.',
-                }),
-              );
-            }
-            return;
-          }
           hubSharedCapabilities.cancelCanvasSynthesis(parsed.outputId);
         } else if (parsed.type === 'session.reset' && options.vm) {
-          if (!controlSocketSessionAuth.get(ws)) {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(
-                JSON.stringify({
-                  type: 'error',
-                  message: 'Full Hub session auth required for session.reset.',
-                }),
-              );
-            }
-            return;
-          }
           options.bootstrap?.setVmReconfiguring?.(true);
           try {
             await options.vm.reset();
@@ -4363,7 +4383,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     runWebSearch: (query, sid, maxResults) =>
       hubSharedCapabilities.runWebSearch(query, sid, maxResults),
     listRecentOutputs: () =>
-      listOutputsWithOwners(currentSpaceState.spaceDir || options.workspaceDir),
+      listOutputsWithOwners(currentSpaceState.spaceDir || options.workspaceDir, 8),
     saveLiveOutput: saveCanvasOutput,
     saveLiveAudioClip: async ({ pcmBytes, sampleRateHz, label }) => {
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
@@ -4439,12 +4459,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const isMcpConsole =
         url.searchParams.get('clientId') === 'mcp-console' || wsAuth.kind === 'viewer';
       controlWss.handleUpgrade(req, socket, head, (ws) => {
-        if (isReadOnlyViewer) {
-          controlSocketReadOnly.set(ws, true);
-        }
-        if (wsAuth.kind === 'session') {
-          controlSocketSessionAuth.set(ws, true);
-        }
+        controlSocketAuth.set(ws, { kind: wsAuth.kind, canControl: wsAuth.canControl });
         if (isMcpConsole) {
           activeMcpConsoleSockets.add(ws);
           const detachMcpConsole = () => {
@@ -4567,6 +4582,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       await devPortProxy.close();
       shadow?.disconnect();
       shutdownJpegWorker();
+      shutdownPngWorker();
       displayMux.close();
       for (const client of controlClients) client.close();
       for (const client of activityClients) client.close();

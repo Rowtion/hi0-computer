@@ -120,9 +120,26 @@ test('runInit supports --clients, --no-skill, --skill-only, and rejects unknown 
     assert.equal(noSkill.clients[0]?.id, 'cursor');
     assert.equal(noSkill.clients[0]?.status, 'configured');
 
+    // --clients gemini-cli succeeds and provisions the gemini-cli OS user and ~/.gemini/settings.json
+    const geminiCliRes = await runCli(
+      ['init', '--clients', 'gemini-cli', '--no-skill', '--url', 'http://127.0.0.1:1108'],
+      { homeDir: home, baseDataDir: join(home, '.hi0-data') },
+    );
+    assert.equal(geminiCliRes.exitCode, 0);
+    const geminiSettings = JSON.parse(readFileSync(join(home, '.gemini', 'settings.json'), 'utf8'));
+    assert.equal(geminiSettings.mcpServers.hi0.env.HI0_USER, 'gemini-cli');
+    assert.match(geminiSettings.mcpServers.hi0.env.HI0_TOKEN, /^hi0_u_/);
+    const usersJson = JSON.parse(readFileSync(join(home, '.hi0-data', 'users.json'), 'utf8')) as {
+      users: Array<{ id: string; displayName: string }>;
+    };
+    assert.ok(
+      usersJson.users.some((u) => u.id === 'gemini-cli' && u.displayName === 'Gemini CLI'),
+    );
+
     const bad = await runCli(['init', '--clients', 'nonexistent-client'], { homeDir: home });
     assert.equal(bad.exitCode, 1);
     assert.match(bad.stderr, /Unknown client id\(s\): nonexistent-client/);
+    assert.match(bad.stderr, /gemini-cli/);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -350,6 +367,49 @@ test('hi0 uninstall previews without --yes and executes cleanup when --yes is pa
     assert.equal(existsSync(join(home, '.agents', 'skills', 'hi0-computer')), false);
     assert.equal(existsSync(baseDataDir), false);
     assert.equal(readFileSync(join(home, '.codex', 'config.toml'), 'utf8').includes('[mcp_servers.hi0]'), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('hi0 uninstall --external-uninstall removes webview2 and %LOCALAPPDATA%\\Hi0 on Windows while default preserves webview2', async () => {
+  const home = makeTempHome();
+  try {
+    const parsedExternal = parseCliArgs(['uninstall', '--yes', '--external-uninstall']);
+    assert.equal(parsedExternal.command, 'uninstall');
+    assert.equal(parsedExternal.yes, true);
+    assert.equal(parsedExternal.externalUninstall, true);
+
+    const parsedDefault = parseCliArgs(['uninstall', '--yes']);
+    assert.equal(parsedDefault.externalUninstall, false);
+
+    const baseDataDir = join(home, 'AppData', 'Local', 'Hi0');
+    const webviewDir = join(baseDataDir, 'webview2', 'EBWebView');
+    mkdirSync(webviewDir, { recursive: true });
+
+    const mockExec = async (): Promise<ExecResult> => ({ ok: true, stdout: '', stderr: '' });
+
+    const defaultRes = await runCli(['uninstall', '--yes', '--json'], {
+      platform: 'win32',
+      homeDir: home,
+      env: {},
+      baseDataDir,
+      execFn: mockExec,
+    });
+    assert.equal(defaultRes.exitCode, 0);
+    assert.equal(existsSync(webviewDir), true);
+    assert.equal(existsSync(baseDataDir), true);
+
+    const externalRes = await runCli(['uninstall', '--yes', '--external-uninstall', '--json'], {
+      platform: 'win32',
+      homeDir: home,
+      env: {},
+      baseDataDir,
+      execFn: mockExec,
+    });
+    assert.equal(externalRes.exitCode, 0);
+    assert.equal(existsSync(webviewDir), false);
+    assert.equal(existsSync(baseDataDir), false);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

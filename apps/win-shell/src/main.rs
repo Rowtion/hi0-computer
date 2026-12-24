@@ -28,18 +28,21 @@ use tao::platform::windows::WindowExtWindows;
 use crate::i18n::ShellStrings;
 use crate::runtime::{
     attach_hub_stdout_bridge, build_hub_auth_url, clear_pending_update_handoff,
-    consume_pending_update_script, consume_show_window_once_marker, is_local_port_available,
-    log_shell, open_logs_folder, open_url_in_browser, pick_free_local_port, probe_hub_status,
-    probe_hub_status_detailed, resolve_hub_session_token, resolve_runtime_paths,
-    spawn_detached_update_script, spawn_hub_process, terminate_stale_hub_on_port, webview_data_dir,
-    HubProbeResult, ShellWakeCommand,
+    consume_pending_update_handoff, consume_show_window_once_marker, is_local_port_available,
+    log_shell, open_logs_folder, open_url_in_browser, pick_free_local_port,
+    prepare_staged_updater_runner, probe_hub_status, probe_hub_status_detailed,
+    resolve_hub_session_token, resolve_runtime_paths, spawn_detached_updater_runner,
+    spawn_hub_process, terminate_stale_hub_on_port, webview_data_dir, HubProbeResult,
+    ShellWakeCommand,
 };
 #[cfg(windows)]
 use crate::win32::{
-    apply_window_chrome, request_window_attention, set_window_dark_mode, show_window_no_activate,
+    apply_window_chrome, install_end_session_handler, request_window_attention,
+    set_window_dark_mode, show_window_no_activate,
 };
 use crate::win32::{
-    detect_system_locale, show_error_yes_no_dialog, JobObjectGuard, SingleInstanceGuard,
+    detect_system_locale, show_error_yes_no_dialog, EndSessionReason, JobObjectGuard,
+    SingleInstanceGuard,
 };
 
 const WINDOW_TITLE: &str = "Hi0 Computer";
@@ -65,6 +68,8 @@ enum UserEvent {
     Ipc(IpcMessage),
     TrayMenu(String),
     TrayClick,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    EndSession(EndSessionReason),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1264,8 +1269,8 @@ fn shutdown_hub(hub_state: &Arc<Mutex<HubState>>) {
 fn main() {
     let cli_args: Vec<String> = env::args().collect();
 
-    let _single_instance = match SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX, WINDOW_TITLE) {
-        Some(guard) => guard,
+    let mut single_instance = match SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX, WINDOW_TITLE) {
+        Some(guard) => Some(guard),
         None => return,
     };
 
@@ -1346,6 +1351,12 @@ fn main() {
     #[cfg(windows)]
     {
         apply_window_chrome(window.hwnd(), false);
+        let end_session_proxy = proxy.clone();
+        if !install_end_session_handler(window.hwnd(), move |reason| {
+            let _ = end_session_proxy.send_event(UserEvent::EndSession(reason));
+        }) {
+            log_shell("warning: failed to install Win32 WM_ENDSESSION subclass handler");
+        }
     }
 
     let ipc_proxy = proxy.clone();
@@ -1830,17 +1841,29 @@ fn main() {
                         log_shell("quitting for in-app update");
                         terminating.store(true, Ordering::SeqCst);
                         hide_unload.cancel();
-                        let pending_script = consume_pending_update_script();
+                        let pending_handoff = consume_pending_update_handoff();
+                        let prepared_runner = pending_handoff.and_then(|handoff| {
+                            match prepare_staged_updater_runner(&handoff) {
+                                Ok(prepared) => Some(prepared),
+                                Err(err) => {
+                                    log_shell(&format!(
+                                        "failed to prepare staged updater runner: {err}"
+                                    ));
+                                    None
+                                }
+                            }
+                        });
                         shutdown_hub(&hub_state);
-                        if let Some(script_path) = pending_script {
-                            match spawn_detached_update_script(&script_path) {
+                        drop(single_instance.take());
+                        if let Some(prepared) = prepared_runner {
+                            match spawn_detached_updater_runner(&prepared) {
                                 Ok(()) => log_shell(&format!(
-                                    "spawned detached update script {}",
-                                    script_path.display()
+                                    "spawned detached updater runner {}",
+                                    prepared.runner_exe_path.display()
                                 )),
                                 Err(err) => log_shell(&format!(
-                                    "failed to spawn detached update script {}: {err}",
-                                    script_path.display()
+                                    "failed to spawn detached updater runner {}: {err}",
+                                    prepared.runner_exe_path.display()
                                 )),
                             }
                         }
@@ -1957,15 +1980,32 @@ fn main() {
                         terminating.store(true, Ordering::SeqCst);
                         hide_unload.cancel();
                         shutdown_hub(&hub_state);
+                        drop(single_instance.take());
                         *control_flow = ControlFlow::Exit;
                     }
                     _ => {}
                 },
+                UserEvent::EndSession(reason) => {
+                    if terminating.swap(true, Ordering::SeqCst) {
+                        drop(single_instance.take());
+                        *control_flow = ControlFlow::Exit;
+                        return;
+                    }
+                    log_shell(&format!(
+                        "graceful shutdown via WM_ENDSESSION (close_app={}, logoff={}, critical={}, flags=0x{:x})",
+                        reason.close_app, reason.logoff, reason.critical, reason.raw_flags
+                    ));
+                    hide_unload.cancel();
+                    shutdown_hub(&hub_state);
+                    drop(single_instance.take());
+                    *control_flow = ControlFlow::Exit;
+                }
             },
             Event::LoopDestroyed => {
                 terminating.store(true, Ordering::SeqCst);
                 hide_unload.cancel();
                 shutdown_hub(&hub_state);
+                drop(single_instance.take());
             }
             _ => {}
         }
@@ -1988,7 +2028,8 @@ mod tests {
     use crate::runtime::{
         build_hub_auth_url, build_terminate_stale_hub_ps_script, classify_hub_status_probe,
         generate_hub_session_token, parse_hub_status_probe, parse_shell_wake_command,
-        resolve_hub_session_token, resolve_space_config_path, system32_exe, system_powershell_exe,
+        prepare_staged_updater_runner_from, resolve_hub_session_token, resolve_space_config_path,
+        resolve_updates_root_dir, system32_exe, system_powershell_exe,
         validate_pending_update_handoff, HubProbeResult, HubStatusProbe, ShellWakeCommand,
         HI0_SHELL_CMD_PREFIX,
     };
@@ -2174,40 +2215,112 @@ mod tests {
             "hi0-handoff-test-{}",
             std::process::id()
         ));
-        let apply_dir = base.join("hi0-apply-abc123");
+        let updates_root = base.join("downloads").join("updates");
+        let stage_dir = updates_root.join("hi0-win-update-stage-abc123");
+        let outside_dir = base.join("outside").join("hi0-win-update-stage-evil");
+        let install_dir = base.join("ProgramFiles").join("Hi0");
         let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&apply_dir).unwrap();
-        let script_path = apply_dir.join("apply-update.ps1");
-        std::fs::write(&script_path, "Write-Output 'ok'").unwrap();
-        let other_path = apply_dir.join("evil.ps1");
-        std::fs::write(&other_path, "Write-Output 'bad'").unwrap();
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::create_dir_all(&install_dir).unwrap();
+
+        let staged_exe = stage_dir.join("Hi0-0.4.1-setup.exe");
+        std::fs::write(&staged_exe, b"MZ_SETUP").unwrap();
+        let bad_exe = stage_dir.join("evil.exe");
+        std::fs::write(&bad_exe, b"MZ_EVIL").unwrap();
+        let outside_exe = outside_dir.join("Hi0-0.4.1-setup.exe");
+        std::fs::write(&outside_exe, b"MZ_OUTSIDE").unwrap();
+        std::fs::write(install_dir.join("Hi0.exe"), b"MZ_SHELL").unwrap();
+        let source_updater = install_dir.join("hi0-updater.exe");
+        std::fs::write(&source_updater, b"MZ_UPDATER").unwrap();
 
         let now_ms = 1_700_000_000_000u64;
         let valid_json = serde_json::json!({
-            "scriptPath": script_path.to_string_lossy(),
+            "stagedExePath": staged_exe.to_string_lossy(),
+            "stagingRootDir": stage_dir.to_string_lossy(),
+            "targetInstallDir": install_dir.to_string_lossy(),
             "shellPid": 4242u32,
             "createdAt": now_ms - 5_000
         })
         .to_string();
-        assert!(validate_pending_update_handoff(&valid_json, 4242, &base, now_ms).is_some());
+        let validated =
+            validate_pending_update_handoff(&valid_json, 4242, &updates_root, now_ms)
+                .expect("valid manifest should pass");
+        assert_eq!(validated.shell_pid, 4242);
+
+        // Preparing runner copies hi0-updater.exe (not Hi0.exe) and manifest into staging folder
+        let prepared = prepare_staged_updater_runner_from(&validated, &source_updater)
+            .expect("should stage hi0-updater.exe");
+        assert_eq!(
+            prepared.runner_exe_path.file_name().and_then(|n| n.to_str()),
+            Some("hi0-updater.exe")
+        );
+        assert!(prepared.runner_exe_path.is_file());
+        assert!(prepared.manifest_path.is_file());
+
         // Wrong PID rejected
-        assert!(validate_pending_update_handoff(&valid_json, 9999, &base, now_ms).is_none());
+        assert!(validate_pending_update_handoff(&valid_json, 9999, &updates_root, now_ms).is_none());
+
         // Stale timestamp rejected
         let stale_json = serde_json::json!({
-            "scriptPath": script_path.to_string_lossy(),
+            "stagedExePath": staged_exe.to_string_lossy(),
+            "stagingRootDir": stage_dir.to_string_lossy(),
+            "targetInstallDir": install_dir.to_string_lossy(),
             "shellPid": 4242u32,
             "createdAt": now_ms - 600_000
         })
         .to_string();
-        assert!(validate_pending_update_handoff(&stale_json, 4242, &base, now_ms).is_none());
-        // Unexpected filename rejected
+        assert!(validate_pending_update_handoff(&stale_json, 4242, &updates_root, now_ms).is_none());
+
+        // Unexpected installer filename rejected
         let bad_name_json = serde_json::json!({
-            "scriptPath": other_path.to_string_lossy(),
+            "stagedExePath": bad_exe.to_string_lossy(),
+            "stagingRootDir": stage_dir.to_string_lossy(),
+            "targetInstallDir": install_dir.to_string_lossy(),
             "shellPid": 4242u32,
             "createdAt": now_ms - 1_000
         })
         .to_string();
-        assert!(validate_pending_update_handoff(&bad_name_json, 4242, &base, now_ms).is_none());
+        assert!(
+            validate_pending_update_handoff(&bad_name_json, 4242, &updates_root, now_ms).is_none()
+        );
+
+        // Staging dir outside expected updates_root rejected
+        let outside_json = serde_json::json!({
+            "stagedExePath": outside_exe.to_string_lossy(),
+            "stagingRootDir": outside_dir.to_string_lossy(),
+            "targetInstallDir": install_dir.to_string_lossy(),
+            "shellPid": 4242u32,
+            "createdAt": now_ms - 1_000
+        })
+        .to_string();
+        assert!(
+            validate_pending_update_handoff(&outside_json, 4242, &updates_root, now_ms).is_none()
+        );
+
+        // Missing Hi0.exe in targetInstallDir rejected
+        let bad_target_json = serde_json::json!({
+            "stagedExePath": staged_exe.to_string_lossy(),
+            "stagingRootDir": stage_dir.to_string_lossy(),
+            "targetInstallDir": base.to_string_lossy(),
+            "shellPid": 4242u32,
+            "createdAt": now_ms - 1_000
+        })
+        .to_string();
+        assert!(
+            validate_pending_update_handoff(&bad_target_json, 4242, &updates_root, now_ms)
+                .is_none()
+        );
+
+        // Updates root resolution respects HI0_DATA_DIR override
+        assert_eq!(
+            resolve_updates_root_dir(Some(r"D:\Hi0Data"), Path::new(r"C:\Fallback")),
+            Path::new(r"D:\Hi0Data").join("downloads").join("updates")
+        );
+        assert_eq!(
+            resolve_updates_root_dir(None, Path::new(r"C:\Fallback")),
+            Path::new(r"C:\Fallback").join("downloads").join("updates")
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2502,5 +2615,54 @@ mod tests {
             Some("sess-1")
         ));
         assert!(should_apply_shell_wake(&forced, true, false, false, None));
+    }
+
+    #[test]
+    fn classifies_win32_end_session_restart_manager_messages() {
+        use crate::win32::{
+            classify_end_session, EndSessionAction, EndSessionReason, ENDSESSION_CLOSEAPP_FLAG,
+            ENDSESSION_CRITICAL_FLAG, ENDSESSION_LOGOFF_FLAG,
+        };
+
+        // Cancelled end-session (wParam == 0) must be ignored so app stays running
+        assert_eq!(
+            classify_end_session(false, ENDSESSION_CLOSEAPP_FLAG),
+            EndSessionAction::Ignore
+        );
+        assert_eq!(classify_end_session(false, 0), EndSessionAction::Ignore);
+
+        // Windows Restart Manager close-app request triggers graceful shutdown
+        assert_eq!(
+            classify_end_session(true, ENDSESSION_CLOSEAPP_FLAG),
+            EndSessionAction::GracefulShutdown(EndSessionReason {
+                close_app: true,
+                critical: false,
+                logoff: false,
+                raw_flags: ENDSESSION_CLOSEAPP_FLAG,
+            })
+        );
+
+        // Critical Restart Manager / OS logoff flags are preserved accurately
+        let combined = ENDSESSION_CLOSEAPP_FLAG | ENDSESSION_CRITICAL_FLAG | ENDSESSION_LOGOFF_FLAG;
+        assert_eq!(
+            classify_end_session(true, combined),
+            EndSessionAction::GracefulShutdown(EndSessionReason {
+                close_app: true,
+                critical: true,
+                logoff: true,
+                raw_flags: combined,
+            })
+        );
+
+        // Standard OS shutdown (lParam == 0, wParam != 0) also triggers graceful shutdown
+        assert_eq!(
+            classify_end_session(true, 0),
+            EndSessionAction::GracefulShutdown(EndSessionReason {
+                close_app: false,
+                critical: false,
+                logoff: false,
+                raw_flags: 0,
+            })
+        );
     }
 }
