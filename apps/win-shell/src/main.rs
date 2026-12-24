@@ -66,13 +66,29 @@ const MAX_WEBVIEW_CRASH_RELOADS: usize = 3;
 
 #[derive(Debug)]
 enum UserEvent {
-    HubReady { url: String, needs_onboarding: bool },
-    HubRestarting { attempt: u32 },
+    HubReady {
+        url: String,
+        needs_onboarding: bool,
+    },
+    HubRestarting {
+        attempt: u32,
+    },
     #[cfg_attr(not(windows), allow(dead_code))]
-    WebViewProcessFailed { kind_code: i32, is_fatal_browser: bool },
-    ShowStartupError { title: String, detail: String },
-    ResolvePickFolder { id: String, path: Option<String> },
-    UnloadHiddenWebView { generation: u64 },
+    WebViewProcessFailed {
+        kind_code: i32,
+        is_fatal_browser: bool,
+    },
+    ShowStartupError {
+        title: String,
+        detail: String,
+    },
+    ResolvePickFolder {
+        id: String,
+        path: Option<String>,
+    },
+    UnloadHiddenWebView {
+        generation: u64,
+    },
     SingleInstanceWake,
     WakeWindow(ShellWakeCommand),
     Ipc(IpcMessage),
@@ -114,9 +130,7 @@ fn compute_initial_window_bounds(
     let min_width = desired_min_width.min(width);
     let min_height = desired_min_height.min(height);
 
-    let x = work_area
-        .x
-        .saturating_add(((max_width - width) / 2) as i32);
+    let x = work_area.x.saturating_add(((max_width - width) / 2) as i32);
     let y = work_area
         .y
         .saturating_add(((max_height - height) / 2) as i32);
@@ -230,10 +244,18 @@ impl HideUnloadScheduler {
     }
 
     fn cancel(&self) -> u64 {
-        self.generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+        self.generation
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1)
     }
 
-    fn should_execute(&self, expected_gen: u64, is_window_visible: bool, user_hid: bool, webview_loaded: bool) -> bool {
+    fn should_execute(
+        &self,
+        expected_gen: u64,
+        is_window_visible: bool,
+        user_hid: bool,
+        webview_loaded: bool,
+    ) -> bool {
         self.current() == expected_gen && !is_window_visible && user_hid && webview_loaded
     }
 
@@ -249,7 +271,9 @@ impl HideUnloadScheduler {
             let step = Duration::from_millis(250);
             let mut elapsed = Duration::ZERO;
             while elapsed < grace {
-                if terminating.load(Ordering::SeqCst) || gen_ref.load(Ordering::SeqCst) != target_gen {
+                if terminating.load(Ordering::SeqCst)
+                    || gen_ref.load(Ordering::SeqCst) != target_gen
+                {
                     return;
                 }
                 let wait = (grace - elapsed).min(step);
@@ -308,7 +332,10 @@ fn should_show_window_on_launch(
     if cli_args.iter().any(|a| a == "--show-window") {
         return true;
     }
-    if cli_args.iter().any(|a| a == "--background" || a == "--hidden") {
+    if cli_args
+        .iter()
+        .any(|a| a == "--background" || a == "--hidden")
+    {
         return false;
     }
     if let Some(raw) = env_show.map(|v| v.trim().to_ascii_lowercase()) {
@@ -319,13 +346,12 @@ fn should_show_window_on_launch(
             return true;
         }
     }
-    if matches!(
-        env_start_hidden.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+    !matches!(
+        env_start_hidden
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
         Some("1" | "true")
-    ) {
-        return false;
-    }
-    true
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -477,7 +503,7 @@ enum NewWindowPolicy {
     Block,
 }
 
-fn match_local_hub_path<'a>(uri: &'a str, hub_port: u16) -> Option<&'a str> {
+fn match_local_hub_path(uri: &str, hub_port: u16) -> Option<&str> {
     let trimmed = uri.trim();
     for host in ["127.0.0.1", "localhost", "hi0.localhost"] {
         let prefix = format!("http://{host}:{hub_port}");
@@ -559,7 +585,11 @@ fn is_trusted_ipc_sender_uri(uri: &str, hub_port: u16, hub_loaded: bool) -> bool
     false
 }
 
-fn classify_main_frame_navigation(uri: &str, hub_port: u16, hub_loaded: bool) -> MainFrameNavPolicy {
+fn classify_main_frame_navigation(
+    uri: &str,
+    hub_port: u16,
+    hub_loaded: bool,
+) -> MainFrameNavPolicy {
     let trimmed = uri.trim();
     if let Some(path) = match_local_hub_path(trimmed, hub_port) {
         if !is_untrusted_subframe_hub_path(path) {
@@ -597,6 +627,7 @@ fn classify_new_window_request(uri: &str, hub_port: u16) -> NewWindowPolicy {
     NewWindowPolicy::OpenExternal
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn is_trusted_media_permission_uri(uri: &str, hub_port: u16, hub_loaded: bool) -> bool {
     if !hub_loaded {
         return false;
@@ -609,25 +640,17 @@ fn is_trusted_media_permission_uri(uri: &str, hub_port: u16, hub_loaded: bool) -
 }
 
 #[cfg(windows)]
-fn attach_webview2_permission_handler(
-    webview: &wry::WebView,
-    hub_state: Arc<Mutex<HubState>>,
-) {
+fn attach_webview2_permission_handler(webview: &wry::WebView, hub_state: Arc<Mutex<HubState>>) {
     use webview2_com::{
         take_pwstr,
         Microsoft::Web::WebView2::Win32::{
-            COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
-            COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
-            COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION,
-            COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+            COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+            COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
             COREWEBVIEW2_PERMISSION_STATE_DENY,
         },
         PermissionRequestedEventHandler,
     };
-    use windows::{
-        core::PWSTR,
-        Win32::System::WinRT::EventRegistrationToken,
-    };
+    use windows::{core::PWSTR, Win32::System::WinRT::EventRegistrationToken};
     use wry::WebViewExtWindows;
 
     let controller = webview.controller();
@@ -688,11 +711,7 @@ fn attach_webview2_permission_handler(
 }
 
 #[cfg(not(windows))]
-fn attach_webview2_permission_handler(
-    _webview: &wry::WebView,
-    _hub_state: Arc<Mutex<HubState>>,
-) {
-}
+fn attach_webview2_permission_handler(_webview: &wry::WebView, _hub_state: Arc<Mutex<HubState>>) {}
 
 #[cfg(windows)]
 fn attach_webview2_crash_handler(
@@ -1026,7 +1045,7 @@ fn load_tray_icon() -> TrayIconImage {
             return icon;
         }
     }
-    let fallback = vec![24u8, 104, 196, 255].repeat(16 * 16);
+    let fallback = [24u8, 104, 196, 255].repeat(16 * 16);
     TrayIconImage::from_rgba(fallback, 16, 16).expect("fallback tray icon")
 }
 
@@ -1050,119 +1069,117 @@ fn spawn_hub_crash_monitor(
     locale_ref: Arc<Mutex<&'static str>>,
     terminating: Arc<AtomicBool>,
 ) {
-    thread::spawn(move || {
-        loop {
-            thread::sleep(HUB_MONITOR_POLL_INTERVAL);
-            if terminating.load(Ordering::SeqCst) {
+    thread::spawn(move || loop {
+        thread::sleep(HUB_MONITOR_POLL_INTERVAL);
+        if terminating.load(Ordering::SeqCst) {
+            return;
+        }
+
+        let exit_outcome: Option<(Option<i32>, HubCrashAction)> = {
+            let mut guard = hub_state.lock().unwrap();
+            if guard.hub_generation != expected_gen {
                 return;
             }
-
-            let exit_outcome: Option<(Option<i32>, HubCrashAction)> = {
-                let mut guard = hub_state.lock().unwrap();
-                if guard.hub_generation != expected_gen {
-                    return;
-                }
-                let Some(ref mut ch) = guard.child else {
-                    return;
-                };
-                match ch.try_wait() {
-                    Ok(None) => None,
-                    Ok(Some(status)) => {
-                        guard.child = None;
-                        guard.shell_owns_hub = false;
-                        guard.loaded = false;
-                        if terminating.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        let action = plan_hub_crash_recovery(guard.restart_attempts);
-                        if let HubCrashAction::Restart { attempt, .. } = action {
-                            guard.restart_attempts = attempt;
-                        }
-                        Some((status.code(), action))
-                    }
-                    Err(err) => {
-                        log_shell(&format!("hi0-hub monitor try_wait error: {err}"));
-                        guard.child = None;
-                        guard.shell_owns_hub = false;
-                        guard.loaded = false;
-                        if terminating.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        let action = plan_hub_crash_recovery(guard.restart_attempts);
-                        if let HubCrashAction::Restart { attempt, .. } = action {
-                            guard.restart_attempts = attempt;
-                        }
-                        Some((None, action))
-                    }
-                }
+            let Some(ref mut ch) = guard.child else {
+                return;
             };
+            match ch.try_wait() {
+                Ok(None) => None,
+                Ok(Some(status)) => {
+                    guard.child = None;
+                    guard.shell_owns_hub = false;
+                    guard.loaded = false;
+                    if terminating.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let action = plan_hub_crash_recovery(guard.restart_attempts);
+                    if let HubCrashAction::Restart { attempt, .. } = action {
+                        guard.restart_attempts = attempt;
+                    }
+                    Some((status.code(), action))
+                }
+                Err(err) => {
+                    log_shell(&format!("hi0-hub monitor try_wait error: {err}"));
+                    guard.child = None;
+                    guard.shell_owns_hub = false;
+                    guard.loaded = false;
+                    if terminating.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let action = plan_hub_crash_recovery(guard.restart_attempts);
+                    if let HubCrashAction::Restart { attempt, .. } = action {
+                        guard.restart_attempts = attempt;
+                    }
+                    Some((None, action))
+                }
+            }
+        };
 
-            if let Some((exit_code, action)) = exit_outcome {
-                let code_display = exit_code
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "unknown".to_string());
-                log_shell(&format!(
-                    "hi0-hub exited unexpectedly status={code_display}"
-                ));
+        if let Some((exit_code, action)) = exit_outcome {
+            let code_display = exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            log_shell(&format!(
+                "hi0-hub exited unexpectedly status={code_display}"
+            ));
 
-                match action {
-                    HubCrashAction::Restart { attempt, delay } => {
-                        log_shell(&format!(
-                            "restarting hi0-hub attempt={attempt} in {:.1}s",
-                            delay.as_secs_f64()
-                        ));
-                        let _ = proxy.send_event(UserEvent::HubRestarting { attempt });
+            match action {
+                HubCrashAction::Restart { attempt, delay } => {
+                    log_shell(&format!(
+                        "restarting hi0-hub attempt={attempt} in {:.1}s",
+                        delay.as_secs_f64()
+                    ));
+                    let _ = proxy.send_event(UserEvent::HubRestarting { attempt });
 
-                        let step = Duration::from_millis(100);
-                        let mut elapsed = Duration::ZERO;
-                        while elapsed < delay {
-                            if terminating.load(Ordering::SeqCst) {
-                                return;
-                            }
-                            if hub_state.lock().unwrap().hub_generation != expected_gen {
-                                return;
-                            }
-                            let wait = (delay - elapsed).min(step);
-                            thread::sleep(wait);
-                            elapsed += wait;
-                        }
-
-                        if terminating.load(Ordering::SeqCst)
-                            || hub_state.lock().unwrap().hub_generation != expected_gen
-                        {
+                    let step = Duration::from_millis(100);
+                    let mut elapsed = Duration::ZERO;
+                    while elapsed < delay {
+                        if terminating.load(Ordering::SeqCst) {
                             return;
                         }
-
-                        kick_hub_bootstrap(
-                            proxy.clone(),
-                            Arc::clone(&hub_state),
-                            Arc::clone(&bootstrap_lock),
-                            Arc::clone(&locale_ref),
-                            Arc::clone(&terminating),
-                        );
+                        if hub_state.lock().unwrap().hub_generation != expected_gen {
+                            return;
+                        }
+                        let wait = (delay - elapsed).min(step);
+                        thread::sleep(wait);
+                        elapsed += wait;
                     }
-                    HubCrashAction::ShowError => {
-                        let loc = *locale_ref.lock().unwrap();
-                        let (title, detail) = if loc.starts_with("en") {
-                            (
+
+                    if terminating.load(Ordering::SeqCst)
+                        || hub_state.lock().unwrap().hub_generation != expected_gen
+                    {
+                        return;
+                    }
+
+                    kick_hub_bootstrap(
+                        proxy.clone(),
+                        Arc::clone(&hub_state),
+                        Arc::clone(&bootstrap_lock),
+                        Arc::clone(&locale_ref),
+                        Arc::clone(&terminating),
+                    );
+                }
+                HubCrashAction::ShowError => {
+                    let loc = *locale_ref.lock().unwrap();
+                    let (title, detail) = if loc.starts_with("en") {
+                        (
                                 "Hi0 Computer Service Stopped".to_string(),
                                 format!(
                                     "Local runtime exited (code {code_display}). Check %LOCALAPPDATA%\\Hi0\\logs\\hi0-hub.log and click Retry."
                                 ),
                             )
-                        } else {
-                            (
+                    } else {
+                        (
                                 "Hi0 Computer 本地服务意外停止".to_string(),
                                 format!(
                                     "本地服务异常退出（退出码 {code_display}）。可查看 %LOCALAPPDATA%\\Hi0\\logs\\hi0-hub.log 并点击重试。"
                                 ),
                             )
-                        };
-                        let _ = proxy.send_event(UserEvent::ShowStartupError { title, detail });
-                    }
+                    };
+                    let _ = proxy.send_event(UserEvent::ShowStartupError { title, detail });
                 }
-                return;
             }
+            return;
         }
     });
 }
@@ -1920,7 +1937,9 @@ fn main() {
         .expect("failed to create Hi0 main window");
 
     // Clamp window bounds and center within the active monitor's usable work area before showing
-    let monitor = window.current_monitor().or_else(|| window.primary_monitor());
+    let monitor = window
+        .current_monitor()
+        .or_else(|| window.primary_monitor());
     let scale_factor = monitor
         .as_ref()
         .map(|m| m.scale_factor())
@@ -2708,7 +2727,7 @@ fn main() {
                             }
                         });
                         shutdown_hub(&hub_state);
-                        drop(single_instance.take());
+                        single_instance.take();
                         if let Some(prepared) = prepared_runner {
                             match spawn_detached_updater_runner(&prepared) {
                                 Ok(()) => log_shell(&format!(
@@ -2877,7 +2896,7 @@ fn main() {
                         drop(tray.take());
                         drop(webview.take());
                         shutdown_hub(&hub_state);
-                        drop(single_instance.take());
+                        single_instance.take();
                         *control_flow = ControlFlow::Exit;
                     }
                     _ => {}
@@ -2886,7 +2905,7 @@ fn main() {
                     if terminating.swap(true, Ordering::SeqCst) {
                         drop(tray.take());
                         drop(webview.take());
-                        drop(single_instance.take());
+                        single_instance.take();
                         *control_flow = ControlFlow::Exit;
                         return;
                     }
@@ -2898,7 +2917,7 @@ fn main() {
                     drop(tray.take());
                     drop(webview.take());
                     shutdown_hub(&hub_state);
-                    drop(single_instance.take());
+                    single_instance.take();
                     *control_flow = ControlFlow::Exit;
                 }
             },
@@ -2908,7 +2927,7 @@ fn main() {
                 drop(tray.take());
                 drop(webview.take());
                 shutdown_hub(&hub_state);
-                drop(single_instance.take());
+                single_instance.take();
             }
             _ => {}
         }
@@ -2939,9 +2958,6 @@ mod tests {
         HubSpawnTransition, HubState, InitialWindowBounds, MainFrameNavPolicy, NewWindowPolicy,
         WebViewCrashTracker, WebViewFailureAction, HIDE_UNLOAD_GRACE, NATIVE_BRIDGE_INIT_SCRIPT,
     };
-    use crate::win32::{
-        build_single_instance_pipe_name, is_valid_wake_payload, MonitorWorkArea,
-    };
     use crate::runtime::{
         build_hub_auth_url, build_hub_process_command, build_terminate_stale_hub_ps_script,
         classify_hub_status_probe, generate_hub_session_token,
@@ -2952,11 +2968,16 @@ mod tests {
         HubStatusProbe, ResolvedRuntime, ShellWakeCommand, ThemePreference, HI0_SHELL_CMD_PREFIX,
     };
     use crate::win32::JobObjectGuard;
+    use crate::win32::{build_single_instance_pipe_name, is_valid_wake_payload, MonitorWorkArea};
 
     #[test]
     fn default_launch_shows_window_and_supports_explicit_background_flags() {
         // Default launch opens the main window so users get immediate visual feedback
-        assert!(should_show_window_on_launch(&["Hi0.exe".into()], None, None));
+        assert!(should_show_window_on_launch(
+            &["Hi0.exe".into()],
+            None,
+            None
+        ));
         assert!(should_show_window_on_launch(
             &["Hi0.exe".into(), "--show-window".into()],
             Some("0"),
@@ -3068,7 +3089,9 @@ mod tests {
         assert_eq!(tok1.len(), 64);
         assert_eq!(tok2.len(), 64);
         assert_ne!(tok1, tok2);
-        assert!(tok1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(tok1
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
 
         let (ext, from_env) = resolve_hub_session_token(Some("  deadbeef  "));
         assert_eq!(ext, "deadbeef");
@@ -3130,10 +3153,7 @@ mod tests {
 
     #[test]
     fn validates_pending_windows_update_handoff_strictly() {
-        let base = std::env::temp_dir().join(format!(
-            "hi0-handoff-test-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("hi0-handoff-test-{}", std::process::id()));
         let updates_root = base.join("downloads").join("updates");
         let stage_dir = updates_root.join("hi0-win-update-stage-abc123");
         let outside_dir = base.join("outside").join("hi0-win-update-stage-evil");
@@ -3162,23 +3182,27 @@ mod tests {
             "createdAt": now_ms - 5_000
         })
         .to_string();
-        let validated =
-            validate_pending_update_handoff(&valid_json, 4242, &updates_root, now_ms)
-                .expect("valid manifest should pass");
+        let validated = validate_pending_update_handoff(&valid_json, 4242, &updates_root, now_ms)
+            .expect("valid manifest should pass");
         assert_eq!(validated.shell_pid, 4242);
 
         // Preparing runner copies hi0-updater.exe (not Hi0.exe) and manifest into staging folder
         let prepared = prepare_staged_updater_runner_from(&validated, &source_updater)
             .expect("should stage hi0-updater.exe");
         assert_eq!(
-            prepared.runner_exe_path.file_name().and_then(|n| n.to_str()),
+            prepared
+                .runner_exe_path
+                .file_name()
+                .and_then(|n| n.to_str()),
             Some("hi0-updater.exe")
         );
         assert!(prepared.runner_exe_path.is_file());
         assert!(prepared.manifest_path.is_file());
 
         // Wrong PID rejected
-        assert!(validate_pending_update_handoff(&valid_json, 9999, &updates_root, now_ms).is_none());
+        assert!(
+            validate_pending_update_handoff(&valid_json, 9999, &updates_root, now_ms).is_none()
+        );
 
         // Stale timestamp rejected
         let stale_json = serde_json::json!({
@@ -3189,7 +3213,9 @@ mod tests {
             "createdAt": now_ms - 600_000
         })
         .to_string();
-        assert!(validate_pending_update_handoff(&stale_json, 4242, &updates_root, now_ms).is_none());
+        assert!(
+            validate_pending_update_handoff(&stale_json, 4242, &updates_root, now_ms).is_none()
+        );
 
         // Unexpected installer filename rejected
         let bad_name_json = serde_json::json!({
@@ -3247,15 +3273,43 @@ mod tests {
     #[test]
     fn enforces_webview2_ipc_origin_and_subframe_path_isolation() {
         assert!(is_trusted_ipc_sender_uri("about:blank", 1108, false));
-        assert!(is_trusted_ipc_sender_uri("data:text/html;charset=utf-8,<html>", 1108, false));
+        assert!(is_trusted_ipc_sender_uri(
+            "data:text/html;charset=utf-8,<html>",
+            1108,
+            false
+        ));
         assert!(!is_trusted_ipc_sender_uri("about:blank", 1108, true));
 
-        assert!(is_trusted_ipc_sender_uri("http://127.0.0.1:1108/", 1108, true));
-        assert!(is_trusted_ipc_sender_uri("http://localhost:1108/design-system?x=1", 1108, true));
-        assert!(is_trusted_ipc_sender_uri("http://hi0.localhost:1108/", 1108, true));
-        assert!(!is_trusted_ipc_sender_uri("http://hi0.localhost:1108/api/status", 1108, true));
-        assert!(!is_trusted_ipc_sender_uri("http://127.0.0.1:19999/", 1108, true));
-        assert!(!is_trusted_ipc_sender_uri("https://evil.example/", 1108, true));
+        assert!(is_trusted_ipc_sender_uri(
+            "http://127.0.0.1:1108/",
+            1108,
+            true
+        ));
+        assert!(is_trusted_ipc_sender_uri(
+            "http://localhost:1108/design-system?x=1",
+            1108,
+            true
+        ));
+        assert!(is_trusted_ipc_sender_uri(
+            "http://hi0.localhost:1108/",
+            1108,
+            true
+        ));
+        assert!(!is_trusted_ipc_sender_uri(
+            "http://hi0.localhost:1108/api/status",
+            1108,
+            true
+        ));
+        assert!(!is_trusted_ipc_sender_uri(
+            "http://127.0.0.1:19999/",
+            1108,
+            true
+        ));
+        assert!(!is_trusted_ipc_sender_uri(
+            "https://evil.example/",
+            1108,
+            true
+        ));
         assert!(!is_trusted_ipc_sender_uri(
             "http://127.0.0.1:1108/api/mcp-app-proxy/frame/tok/index.html",
             1108,
@@ -3303,11 +3357,7 @@ mod tests {
             MainFrameNavPolicy::Allow
         );
         assert_eq!(
-            classify_main_frame_navigation(
-                "http://hi0.localhost:18123/api/status",
-                18123,
-                true
-            ),
+            classify_main_frame_navigation("http://hi0.localhost:18123/api/status", 18123, true),
             MainFrameNavPolicy::Block
         );
         assert_eq!(
@@ -3327,11 +3377,7 @@ mod tests {
             MainFrameNavPolicy::Block
         );
         assert_eq!(
-            classify_main_frame_navigation(
-                "http://127.0.0.1:18123/%61pi/status",
-                18123,
-                true
-            ),
+            classify_main_frame_navigation("http://127.0.0.1:18123/%61pi/status", 18123, true),
             MainFrameNavPolicy::Block
         );
         assert_eq!(
@@ -3386,9 +3432,18 @@ mod tests {
 
     #[test]
     fn persists_and_resolves_theme_preference_and_webview_canvas_colors() {
-        assert_eq!(ThemePreference::parse("light"), Some(ThemePreference::Light));
-        assert_eq!(ThemePreference::parse(" DARK \n"), Some(ThemePreference::Dark));
-        assert_eq!(ThemePreference::parse("System"), Some(ThemePreference::System));
+        assert_eq!(
+            ThemePreference::parse("light"),
+            Some(ThemePreference::Light)
+        );
+        assert_eq!(
+            ThemePreference::parse(" DARK \n"),
+            Some(ThemePreference::Dark)
+        );
+        assert_eq!(
+            ThemePreference::parse("System"),
+            Some(ThemePreference::System)
+        );
         assert_eq!(ThemePreference::parse("invalid"), None);
         assert_eq!(ThemePreference::parse(""), None);
 
@@ -3399,8 +3454,14 @@ mod tests {
         assert!(ThemePreference::System.resolve_is_dark(true));
         assert!(!ThemePreference::System.resolve_is_dark(false));
 
-        assert_eq!(ThemePreference::webview_background_rgba(true), (0x05, 0x07, 0x0A, 0xFF));
-        assert_eq!(ThemePreference::webview_background_rgba(false), (0xF9, 0xF9, 0xFA, 0xFF));
+        assert_eq!(
+            ThemePreference::webview_background_rgba(true),
+            (0x05, 0x07, 0x0A, 0xFF)
+        );
+        assert_eq!(
+            ThemePreference::webview_background_rgba(false),
+            (0xF9, 0xF9, 0xFA, 0xFF)
+        );
 
         let base = std::env::temp_dir().join(format!("hi0-theme-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -3408,10 +3469,17 @@ mod tests {
 
         // Missing file safely falls back to System
         assert_eq!(load_persisted_theme_preference_from(&pref_path), None);
-        assert_eq!(load_theme_preference_from(&pref_path), ThemePreference::System);
+        assert_eq!(
+            load_theme_preference_from(&pref_path),
+            ThemePreference::System
+        );
 
         // Save and reload each preference
-        for pref in [ThemePreference::Dark, ThemePreference::Light, ThemePreference::System] {
+        for pref in [
+            ThemePreference::Dark,
+            ThemePreference::Light,
+            ThemePreference::System,
+        ] {
             save_theme_preference_to(&pref_path, pref).unwrap();
             assert_eq!(load_persisted_theme_preference_from(&pref_path), Some(pref));
             assert_eq!(load_theme_preference_from(&pref_path), pref);
@@ -3420,7 +3488,10 @@ mod tests {
         // Corrupt file safely falls back to System
         std::fs::write(&pref_path, "corrupt-value").unwrap();
         assert_eq!(load_persisted_theme_preference_from(&pref_path), None);
-        assert_eq!(load_theme_preference_from(&pref_path), ThemePreference::System);
+        assert_eq!(
+            load_theme_preference_from(&pref_path),
+            ThemePreference::System
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -3479,12 +3550,36 @@ mod tests {
             NewWindowPolicy::Block
         );
 
-        assert!(is_trusted_media_permission_uri("http://127.0.0.1:1108/", 1108, true));
-        assert!(is_trusted_media_permission_uri("http://localhost:1108/?sessionToken=abc", 1108, true));
-        assert!(!is_trusted_media_permission_uri("http://127.0.0.1:1108/", 1108, false));
-        assert!(!is_trusted_media_permission_uri("http://127.0.0.1:1108/api/space/file", 1108, true));
-        assert!(!is_trusted_media_permission_uri("http://127.0.0.1:51234/", 1108, true));
-        assert!(!is_trusted_media_permission_uri("https://evil.example.com/", 1108, true));
+        assert!(is_trusted_media_permission_uri(
+            "http://127.0.0.1:1108/",
+            1108,
+            true
+        ));
+        assert!(is_trusted_media_permission_uri(
+            "http://localhost:1108/?sessionToken=abc",
+            1108,
+            true
+        ));
+        assert!(!is_trusted_media_permission_uri(
+            "http://127.0.0.1:1108/",
+            1108,
+            false
+        ));
+        assert!(!is_trusted_media_permission_uri(
+            "http://127.0.0.1:1108/api/space/file",
+            1108,
+            true
+        ));
+        assert!(!is_trusted_media_permission_uri(
+            "http://127.0.0.1:51234/",
+            1108,
+            true
+        ));
+        assert!(!is_trusted_media_permission_uri(
+            "https://evil.example.com/",
+            1108,
+            true
+        ));
 
         let mut tracker = WebViewCrashTracker::new();
         let t0 = Instant::now();
@@ -3522,8 +3617,11 @@ mod tests {
                 || rundll.to_string_lossy().ends_with(r"System32\rundll32.exe")
         );
         assert!(
-            ps.to_string_lossy().ends_with("WindowsPowerShell/v1.0/powershell.exe")
-                || ps.to_string_lossy().ends_with(r"WindowsPowerShell\v1.0\powershell.exe")
+            ps.to_string_lossy()
+                .ends_with("WindowsPowerShell/v1.0/powershell.exe")
+                || ps
+                    .to_string_lossy()
+                    .ends_with(r"WindowsPowerShell\v1.0\powershell.exe")
         );
     }
 

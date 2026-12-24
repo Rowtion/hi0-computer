@@ -82,6 +82,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -92,12 +93,20 @@ jobs:
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Check Rust win-shell formatting
+        shell: pwsh
+        working-directory: apps/win-shell
+        run: cargo fmt --all -- --check
+
+      - name: Lint Rust win-shell with clippy
+        shell: pwsh
+        working-directory: apps/win-shell
+        run: cargo clippy --all-targets --target x86_64-pc-windows-msvc --locked -- -D warnings
+
       - name: Test Rust win-shell unit tests
         shell: pwsh
-        run: |
-          Push-Location apps/win-shell
-          cargo test --target x86_64-pc-windows-msvc
-          Pop-Location
+        working-directory: apps/win-shell
+        run: cargo test --locked --target x86_64-pc-windows-msvc
 
       - name: Ensure Inno Setup 6 compiler (ISCC) is available
         shell: pwsh
