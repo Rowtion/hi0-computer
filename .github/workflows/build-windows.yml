@@ -3,7 +3,6 @@ name: Build & Test Windows Release
 on:
   push:
     branches: [main, feat/windows]
-    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
