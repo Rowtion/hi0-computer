@@ -1,5 +1,4 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, join, posix } from 'node:path';
+import { posix } from 'node:path';
 import {
   formatNodeRef,
   parseNodeRef,
@@ -56,7 +55,7 @@ import {
   resolveSafeWorkspacePath,
 } from './runtime/workspace-files-engine.js';
 import { expandWindowAppNeedles, type ShadowCompositor } from './shadow-compositor.js';
-import type { LinkedHostFolder } from './space-config.js';
+import { writeWorkspaceSubpathNoSymlink, type LinkedHostFolder } from './space-config.js';
 import type {
   AtspiActResult,
   AtspiAppInfo,
@@ -1351,15 +1350,22 @@ export function createMcpRuntime(options: {
     const wsRoot = await resolveWorkspaceRoot();
     const raw = saveAs.trim();
     const isAbsoluteWorkspace = raw === '/workspace' || raw.startsWith('/workspace/');
-    const baseDir = isAbsoluteWorkspace ? wsRoot : join(wsRoot, 'out');
     const rel = isAbsoluteWorkspace ? raw.replace(/^\/workspace\/?/, '') : raw.replace(/^\/+/, '');
     if (!rel) {
       throw new Error('saveAs must include a filename');
     }
-    const targetPath = resolveSafeWorkspacePath(baseDir, rel);
-    mkdirSync(dirname(targetPath), { recursive: true });
-    writeFileSync(targetPath, png);
-    return isAbsoluteWorkspace ? `/workspace/${rel}` : `/workspace/out/${rel}`;
+    const normalizedRel = rel.replace(/\\/g, '/');
+    const workspaceRel = isAbsoluteWorkspace ? normalizedRel : `out/${normalizedRel}`;
+    const segments = workspaceRel.split('/');
+    if (
+      segments.length === 0 ||
+      segments.some((seg) => !seg || seg === '.' || seg === '..' || seg.includes('\0'))
+    ) {
+      throw new Error(`Invalid saveAs path: ${saveAs}`);
+    }
+    resolveSafeWorkspacePath(wsRoot, workspaceRel);
+    writeWorkspaceSubpathNoSymlink(wsRoot, segments, png);
+    return `/workspace/${segments.join('/')}`;
   }
 
   async function dispatchCdpKey(
