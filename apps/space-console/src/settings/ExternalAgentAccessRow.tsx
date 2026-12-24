@@ -6,7 +6,7 @@ import { useCopyFeedback } from '../lib/clipboard';
 import { formatUserError, type FormattedUserError } from '../lib/error-format';
 import { hubFetch } from '../lib/hub-auth';
 import { useMcpClientsLease } from '../stores/mcp-clients-store';
-import { Badge, Switch } from '../ui';
+import { Badge, Button, Switch } from '../ui';
 
 export interface ExternalAgentAccessRowProps {
   active: boolean;
@@ -143,8 +143,11 @@ export function ExternalAgentAccessRow({
           </Badge>
         ) : null}
         {enabled ? (
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="sm"
+            iconOnly
             className="hi0-macset__icon-act"
             data-action="copy-mcp-endpoint"
             data-copied={copied || undefined}
@@ -165,7 +168,7 @@ export function ExternalAgentAccessRow({
             ) : (
               <Copy size={13.5} strokeWidth={1.8} aria-hidden="true" />
             )}
-          </button>
+          </Button>
         ) : null}
         <Switch
           data-control="external-agent-access-switch"

@@ -11,7 +11,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { Tooltip } from '../ui';
+import { Button, Tooltip } from '../ui';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { ManagedSessionDetailView } from '../managed-agent/ManagedSessionDetailView';
 import { useManagedAgent } from '../managed-agent/useManagedAgent';
@@ -33,6 +33,7 @@ import {
   formatDurationMs,
 } from '../agent-island';
 import { OutputFileIcon } from '../components/OutputFileIcon';
+import { OutputThumbnail } from '../components/OutputThumbnail';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
@@ -69,6 +70,7 @@ export interface Hi0ActivityAppProps {
     siblings?: LiveWorkspaceOutput[],
     originRect?: QuickLookOriginRect | null,
   ) => void;
+  onOpenOutputs?: () => void;
   onUploadFiles?: () => void;
   uploadingFiles?: boolean;
   onOpenMcpSettings?: () => void;
@@ -104,6 +106,7 @@ interface RunStory {
   deliverables: RunDeliverable[];
 }
 
+const RUN_DELIVERABLES_PREVIEW_LIMIT = 8;
 const RAIL_SPRING = { type: 'spring' as const, stiffness: 420, damping: 36, mass: 0.8 };
 const PILL_SPRING = { type: 'spring' as const, stiffness: 480, damping: 35, mass: 0.72 };
 const EXPAND_SPRING = { type: 'spring' as const, stiffness: 380, damping: 34, mass: 0.78 };
@@ -195,6 +198,7 @@ export function Hi0ActivityApp({
   initialManagedSessionId = null,
   searchFocusSignal = 0,
   onOpenOutput,
+  onOpenOutputs,
   onUploadFiles,
   uploadingFiles = false,
   onOpenMcpSettings,
@@ -223,6 +227,7 @@ export function Hi0ActivityApp({
   const [autoNarrow, setAutoNarrow] = useState(false);
 
   const [expandedHistoryRuns, setExpandedHistoryRuns] = useState<Record<string, boolean>>({});
+  const [expandedDeliverableRuns, setExpandedDeliverableRuns] = useState<Record<string, boolean>>({});
   const { copiedKeys, copyKey } = useKeyedCopyFeedback(1500);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
@@ -582,9 +587,18 @@ export function Hi0ActivityApp({
       };
     });
 
+    const isDeliverablesExpanded = Boolean(expandedDeliverableRuns[story.traceId]);
+    const visibleDeliverables = isDeliverablesExpanded
+      ? story.deliverables
+      : story.deliverables.slice(0, RUN_DELIVERABLES_PREVIEW_LIMIT);
+    const hiddenDeliverablesCount = Math.max(
+      0,
+      story.deliverables.length - visibleDeliverables.length,
+    );
+
     return (
       <div className="hi0-act-deliverables">
-        {story.deliverables.slice(0, 8).map((item) => (
+        {visibleDeliverables.map((item) => (
           <button
             key={item.relPath}
             type="button"
@@ -602,10 +616,10 @@ export function Hi0ActivityApp({
           >
             {item.isImage ? (
               <span className="hi0-act-deliverable__thumb">
-                <img
+                <OutputThumbnail
                   src={buildOutputThumbUrl(item.relPath, item.mtimeMs, 160)}
-                  alt=""
-                  loading="lazy"
+                  name={item.name}
+                  iconSize={14.5}
                 />
               </span>
             ) : (
@@ -622,6 +636,26 @@ export function Hi0ActivityApp({
             <ArrowUpRight size={13} className="hi0-act-deliverable__arrow" aria-hidden="true" />
           </button>
         ))}
+        {hiddenDeliverablesCount > 0 ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="hi0-act-deliverable hi0-act-deliverable--overflow"
+            data-action="deliverables-overflow"
+            onClick={() => {
+              if (onOpenOutputs) {
+                onOpenOutputs();
+              } else {
+                setExpandedDeliverableRuns((prev) => ({ ...prev, [story.traceId]: true }));
+              }
+            }}
+          >
+            <span className="hi0-act-deliverable__overflow-label">
+              {tp('activity.run.moreDeliverables', hiddenDeliverablesCount)}
+            </span>
+            <ArrowUpRight size={13} className="hi0-act-deliverable__arrow" aria-hidden="true" />
+          </Button>
+        ) : null}
       </div>
     );
   }

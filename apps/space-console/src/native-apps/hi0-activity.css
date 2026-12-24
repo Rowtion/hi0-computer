@@ -9,7 +9,7 @@
 .hi0-act-fullscreen {
   position: fixed;
   inset: 0;
-  z-index: 4285;
+  z-index: var(--hi0-z-fullscreen-activity, 4285);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -37,7 +37,6 @@
   align-items: center;
   justify-content: center;
   user-select: none;
-  -webkit-app-region: drag;
 }
 
 :root[data-hi0-shell='windows'] .hi0-act-fullscreen__header {
@@ -56,7 +55,6 @@
   box-shadow:
     0 4px 16px rgba(17, 19, 24, 0.07),
     0 1px 2px rgba(17, 19, 24, 0.04);
-  -webkit-app-region: no-drag;
 }
 
 :root[data-theme='dark'] .hi0-act-fullscreen__switcher {
@@ -133,7 +131,6 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  -webkit-app-region: no-drag;
 }
 
 :root[data-hi0-shell='windows'] .hi0-act-fullscreen__actions {
@@ -563,7 +560,7 @@
 }
 
 .hi0-act-primary__elapsed[data-running='true'] {
-  color: var(--hi0-accent, #1868c4);
+  color: var(--hi0-accent-text, #1868c4);
 }
 
 /* Spam-Safe Copy Button (`copy-button-that-survives-spam-clicks-973242`) */
@@ -693,7 +690,7 @@
   place-items: center;
   flex-shrink: 0;
   background: rgba(24, 104, 196, 0.1);
-  color: var(--hi0-accent, #1868c4);
+  color: var(--hi0-accent-text, #1868c4);
 }
 
 .hi0-act-deliverable__icon[data-tone='data'] {
@@ -745,6 +742,32 @@
 .hi0-act-deliverable:hover .hi0-act-deliverable__arrow {
   opacity: 1;
   transform: translate(1px, -1px);
+}
+
+.hi0-act-deliverable--overflow {
+  padding: 6px 12px;
+  gap: 6px;
+  color: var(--hi0-accent-text);
+  background: var(--hi0-accent-soft);
+}
+
+.hi0-act-deliverable--overflow:hover {
+  background: color-mix(in srgb, var(--hi0-accent) 18%, transparent);
+}
+
+:root[data-theme='dark'] .hi0-act-deliverable--overflow {
+  color: var(--hi0-accent-text);
+  background: var(--hi0-accent-soft);
+}
+
+:root[data-theme='dark'] .hi0-act-deliverable--overflow:hover {
+  background: color-mix(in srgb, var(--hi0-accent-text) 20%, transparent);
+}
+
+.hi0-act-deliverable__overflow-label {
+  font-size: 12.5px;
+  font-weight: 560;
+  white-space: nowrap;
 }
 
 /* Interactive Horizontal Segmented Phase Progress Bar (synced with Dynamic Island) */
@@ -891,7 +914,7 @@
 }
 
 .hi0-act-phase__kind[data-status='running'] {
-  color: var(--hi0-accent, #1868c4);
+  color: var(--hi0-accent-text, #1868c4);
   opacity: 1;
 }
 
@@ -1930,7 +1953,7 @@
   display: inline-flex;
   align-items: center;
   background: rgba(24, 104, 196, 0.1);
-  color: var(--hi0-accent, #1868c4);
+  color: var(--hi0-accent-text, #1868c4);
 }
 
 :root[data-theme='dark'] .hi0-act-task-row__outs {

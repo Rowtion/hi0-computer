@@ -1117,20 +1117,15 @@ test('v0.3.5 UI polish: SpaceIdleHome, StageLiveStreamStrip, full-screen Activit
     '../src/components/StageLiveStreamStrip'
   );
 
-  // SpaceIdleHome hides completely when visible=false and renders actions + agents + outputs when visible=true
+  // SpaceIdleHome hides completely when visible=false and renders workspace status + latest run without duplicate quick-action buttons or recent output cards
   const hiddenHome = renderToStaticMarkup(
     React.createElement(SpaceIdleHome, {
       visible: false,
       embedMode: false,
       connectedAgents: [],
       mcpClientsLoaded: true,
-      recentOutputs: [],
-      onLaunchBrowser: () => undefined,
-      onLaunchTerminal: () => undefined,
-      onOpenOutputs: () => undefined,
       onOpenActivity: () => undefined,
       onOpenMcpSettings: () => undefined,
-      onOpenOutputItem: () => undefined,
       onOpenServiceUrl: () => undefined,
     }),
   );
@@ -1142,29 +1137,126 @@ test('v0.3.5 UI polish: SpaceIdleHome, StageLiveStreamStrip, full-screen Activit
       embedMode: false,
       connectedAgents: [{ id: 'antigravity', name: 'Antigravity' }],
       mcpClientsLoaded: true,
-      recentOutputs: [
-        {
-          path: '/workspace/out/report.html',
-          name: 'report.html',
-          title: 'Daily Report',
-          area: 'out',
-          isDirectory: false,
-          size: 2048,
-          mtimeMs: Date.now(),
-        },
-      ],
-      onLaunchBrowser: () => undefined,
-      onLaunchTerminal: () => undefined,
-      onOpenOutputs: () => undefined,
+      latestRun: {
+        title: 'Refactored shell navigation',
+        stepCount: 4,
+        status: 'ok',
+      },
       onOpenActivity: () => undefined,
       onOpenMcpSettings: () => undefined,
-      onOpenOutputItem: () => undefined,
       onOpenServiceUrl: () => undefined,
     }),
   );
   assert.match(visibleHome, /hi0-idle-home__panel/);
   assert.match(visibleHome, /Antigravity/);
-  assert.match(visibleHome, /Daily Report/);
+  assert.match(visibleHome, /Refactored shell navigation/);
+  assert.match(visibleHome, /Open Activity/);
+  assert.doesNotMatch(visibleHome, /hi0-idle-home__actions/);
+  assert.doesNotMatch(visibleHome, /hi0-idle-home__outputs/);
+
+  // Embed mode hides host MCP agent controls inside SpaceIdleHome
+  const embedHome = renderToStaticMarkup(
+    React.createElement(SpaceIdleHome, {
+      visible: true,
+      embedMode: true,
+      connectedAgents: [{ id: 'claude-code', name: 'Claude Code' }],
+      mcpClientsLoaded: true,
+      latestRun: { title: 'Embedded run', stepCount: 2, status: 'ok' },
+      onOpenActivity: () => undefined,
+      onOpenMcpSettings: () => undefined,
+      onOpenServiceUrl: () => undefined,
+    }),
+  );
+  assert.doesNotMatch(embedHome, /Claude Code/);
+  assert.doesNotMatch(embedHome, /Connect Agent/);
+  assert.match(embedHome, /Embedded run/);
+
+  // Expanded Dynamic Island is stream-only (no tablist, no Outputs tab, no 12-item outputs list) with expand action
+  const { AgentActivityDrawer } = await import('../src/agent-island');
+  const expandedDrawerHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: true,
+      onOpenChange: () => undefined,
+      controlState: 'AGENT_CONTROL',
+      entries: [
+        {
+          actionId: 'e1',
+          client: 'claude-code',
+          userDisplayName: 'Claude Code',
+          tier: 'T1',
+          tool: 'hi0_execute',
+          summary: 'Running test suite',
+          phaseTitle: 'Running test suite',
+          status: 'running',
+          startedAt: Date.now(),
+          outputTail: '',
+        },
+      ],
+      recentOutputs: Array.from({ length: 14 }, (_, i) => ({
+        path: `/workspace/out/file-${i + 1}.txt`,
+        name: `file-${i + 1}.txt`,
+        area: 'out' as const,
+        isDirectory: false,
+        size: 128,
+        mtimeMs: Date.now(),
+      })),
+      recentClientCount: 1,
+      mcpClientsLoaded: true,
+      connectedAgentCount: 1,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onPauseAgent: () => undefined,
+      onOpenOutput: () => undefined,
+      onExpandWindow: () => undefined,
+    }),
+  );
+  assert.match(expandedDrawerHtml, /role="tablist"/);
+  assert.match(expandedDrawerHtml, /data-action="open-connect"/);
+  assert.match(expandedDrawerHtml, /data-action="expand-activity"/);
+  assert.doesNotMatch(expandedDrawerHtml, />Outputs</);
+  assert.doesNotMatch(expandedDrawerHtml, /hi0-island__outputs-wrap/);
+  assert.doesNotMatch(expandedDrawerHtml, /file-1\.txt/);
+
+  // Hi0ActivityApp renders a clear overflow action when a run has more than 8 deliverables
+  const { Hi0ActivityApp } = await import('../src/native-apps/Hi0ActivityApp');
+  const tenDeliverables = Array.from({ length: 10 }, (_, idx) => ({
+    path: `/workspace/out/deliverable-${idx + 1}.md`,
+    title: `Deliverable ${idx + 1}`,
+  }));
+  const activityOverflowHtml = renderToStaticMarkup(
+    React.createElement(Hi0ActivityApp, {
+      entries: [
+        {
+          actionId: 'act-overflow-1',
+          traceId: 'trace-overflow-1',
+          client: 'claude-code',
+          userDisplayName: 'Claude Code',
+          tier: 'T1',
+          tool: 'hi0_execute',
+          summary: 'Generated 10 files',
+          status: 'ok',
+          startedAt: Date.now() - 1000,
+          finishedAt: Date.now(),
+          outputTail: '',
+          deliveredOutputs: tenDeliverables,
+        },
+      ],
+      recentOutputs: tenDeliverables.map((d) => ({
+        path: d.path,
+        name: d.path.split('/').pop()!,
+        title: d.title,
+        area: 'out' as const,
+        isDirectory: false,
+        size: 512,
+        mtimeMs: Date.now(),
+      })),
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(activityOverflowHtml, /data-action="deliverables-overflow"/);
+  assert.match(activityOverflowHtml, /\+2 more files/);
 
   // StageLiveStreamStrip strips ANSI escapes, keeps last 2 lines, and falls back to command
   assert.deepEqual(
@@ -1233,6 +1325,501 @@ test('v0.3.5 UI polish: SpaceIdleHome, StageLiveStreamStrip, full-screen Activit
   assert.match(macShellSwift, /willUseFullScreenPresentationOptions/);
   assert.match(macShellSwift, /windowWillEnterFullScreen/);
   assert.match(macShellSwift, /windowDidExitFullScreen/);
+});
+
+test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi0-fs-exit-zone stays below and gated by overlays', async () => {
+  // 1. Shared z-index tokens exist in tokens.css with strict layering order below onboarding (6000) and Windows controls (6200)
+  const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/tokens.css'), 'utf8');
+  const readTokenNum = (name: string): number => {
+    const m = tokensCss.match(new RegExp(`${name}:\\s*(\\d+)\\s*;`));
+    assert.ok(m, `tokens.css must define ${name}`);
+    return Number(m[1]);
+  };
+  const zIsland = readTokenNum('--z-island');
+  const zFsExit = readTokenNum('--z-fullscreen-exit');
+  const zActivity = readTokenNum('--z-overlay-activity');
+  const zMoodboard = readTokenNum('--z-overlay-moodboard');
+  const zQuickLook = readTokenNum('--z-overlay-quicklook');
+  const zSettings = readTokenNum('--z-overlay-settings');
+  const zLauncher = readTokenNum('--z-overlay-launcher');
+  const zHandoff = readTokenNum('--z-overlay-handoff');
+  const zDialog = readTokenNum('--z-dialog');
+  const zToast = readTokenNum('--z-toast');
+
+  assert.equal(zIsland, 4340);
+  assert.equal(zFsExit, 4270);
+  assert.equal(zDialog, 5000);
+  assert.equal(zToast, 5500);
+  assert.ok(
+    zFsExit < zActivity &&
+      zActivity < zMoodboard &&
+      zMoodboard < zQuickLook &&
+      zQuickLook < zIsland &&
+      zIsland < zSettings &&
+      zSettings < zLauncher &&
+      zLauncher < zHandoff &&
+      zHandoff < zDialog &&
+      zDialog < zToast &&
+      zToast < 6000,
+    'z-index token scale must strictly order fullscreen-exit < fullscreen overlays < island < settings/launcher/handoff < dialog < toast < onboarding (6000)',
+  );
+
+  // 2. DesktopToastLayer renders independently, and AgentActivityDrawer no longer renders .hi0-di-toast-tray
+  const { DesktopToastLayer, AgentActivityDrawer, shouldShowFullscreenExitZone } = await import(
+    '../src/agent-island'
+  );
+  const toastHtml = renderToStaticMarkup(
+    React.createElement(DesktopToastLayer, {
+      topBarOffset: 'handoff',
+      toasts: [
+        {
+          id: 'toast-1',
+          title: 'Workspace synced',
+          body: 'Updated 3 files',
+          tone: 'success',
+        },
+      ],
+      onDismissToast: () => undefined,
+    }),
+  );
+  assert.match(toastHtml, /class="hi0-di-toast-tray arc-ui"/);
+  assert.match(toastHtml, /data-offset="handoff"/);
+  assert.match(toastHtml, /aria-live="polite"/);
+  assert.match(toastHtml, /Workspace synced/);
+  assert.match(toastHtml, /Updated 3 files/);
+  assert.match(toastHtml, /class="[^"]*\bhi0-di-micro-btn\b[^"]*"/);
+
+  const drawerHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: false,
+      onOpenChange: () => undefined,
+      controlState: 'HUMAN_TAKEOVER',
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 0,
+      mcpClientsLoaded: true,
+      connectedAgentCount: 1,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.doesNotMatch(
+    drawerHtml,
+    /hi0-di-toast-tray/,
+    'AgentActivityDrawer must not embed .hi0-di-toast-tray inside .hi0-di-anchor',
+  );
+
+  // 3. CSS layering rules: toast tray uses --z-toast with pointer-events: none; toasts keep pointer-events: auto;
+  //    .hi0-fs-exit-zone uses --z-fullscreen-exit below all overlays; onboarding & win controls remain untouched
+  const diCss = readFileSync(
+    resolve(consoleRoot, 'src/agent-island/dynamic-island-morph.css'),
+    'utf8',
+  );
+  assert.match(
+    diCss,
+    /\.hi0-di-anchor\s*\{[^}]*z-index:\s*var\(--hi0-z-dynamic-island,\s*var\(--z-island,\s*4340\)\);/s,
+  );
+  assert.match(
+    diCss,
+    /\.hi0-di-toast-tray\s*\{[^}]*position:\s*fixed;[^}]*z-index:\s*var\(--z-toast,\s*5500\);[^}]*pointer-events:\s*none;/s,
+  );
+  assert.match(diCss, /\.hi0-di-toast-tray\[data-offset='island'\]\s*\{[^}]*top:\s*\d+px;/s);
+  assert.match(diCss, /\.hi0-di-toast-tray\[data-offset='handoff'\]\s*\{[^}]*top:\s*\d+px;/s);
+  assert.match(diCss, /\.hi0-di-toast\s*\{[^}]*pointer-events:\s*auto;/s);
+
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  assert.match(
+    consoleCss,
+    /\.hi0-fs-exit-zone\s*\{[^}]*z-index:\s*var\(--z-fullscreen-exit,\s*4270\);/s,
+  );
+  assert.match(consoleCss, /\.hi0-shell-win-controls\s*\{[^}]*z-index:\s*6200;/s);
+  const onboardingCss = readFileSync(resolve(consoleRoot, 'src/onboarding/onboarding.css'), 'utf8');
+  assert.match(onboardingCss, /z-index:\s*6000;/);
+
+  // 4. App.tsx mounts DesktopToastLayer outside the AgentActivityDrawer conditional guard, defers startup toasts
+  //    while setupModalOpen is true, and gates .hi0-fs-exit-zone + resets fsBarPeek via fsExitZoneVisible
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  const drawerGuardIdx = appSrc.indexOf(
+    '{!handoffVisible && !folderApprovalVisible && !fullscreenWindow && !setupModalOpen ? (',
+  );
+  const toastLayerIdx = appSrc.indexOf('<DesktopToastLayer');
+  assert.ok(drawerGuardIdx > 0 && toastLayerIdx > drawerGuardIdx);
+  const betweenDrawerAndToast = appSrc.slice(drawerGuardIdx, toastLayerIdx);
+  assert.match(
+    betweenDrawerAndToast,
+    /<AgentActivityDrawer[\s\S]*?\/>\s*<\/>\s*\)\s*:\s*null\}/,
+    'DesktopToastLayer must mount outside the AgentActivityDrawer conditional guard',
+  );
+  assert.match(appSrc, /pendingSetupToastsRef/);
+  assert.match(appSrc, /if \(!fsExitZoneVisible\) \{\s*setFsBarPeek\(false\);\s*\}/);
+  assert.match(appSrc, /\{fsExitZoneVisible \? \(\s*<div\s+className="hi0-fs-exit-zone"/);
+
+  // 5. shouldShowFullscreenExitZone respects fullscreenWindow and every overlay/dialog state
+  const baseFsGuard = {
+    hasFullscreenWindow: true,
+    settingsOpen: false,
+    launcherOpen: false,
+    moodboardOpen: false,
+    quickLookOpen: false,
+    activityOpen: false,
+    handoffVisible: false,
+    folderApprovalVisible: false,
+    setupModalOpen: false,
+    confirmUninstallOpen: false,
+  };
+  assert.equal(shouldShowFullscreenExitZone(baseFsGuard), true);
+  assert.equal(shouldShowFullscreenExitZone({ ...baseFsGuard, hasFullscreenWindow: false }), false);
+  for (const overlayKey of [
+    'settingsOpen',
+    'launcherOpen',
+    'moodboardOpen',
+    'quickLookOpen',
+    'activityOpen',
+    'handoffVisible',
+    'folderApprovalVisible',
+    'setupModalOpen',
+    'confirmUninstallOpen',
+  ] as const) {
+    assert.equal(
+      shouldShowFullscreenExitZone({ ...baseFsGuard, [overlayKey]: true }),
+      false,
+      `.hi0-fs-exit-zone must unmount when ${overlayKey} is active`,
+    );
+  }
+});
+
+test('Unified Dynamic Island quick connect: persistent Agents tab, Skip for now, Manage in Settings, workspace routing, and shared client helper/store', async () => {
+  const { setLocale } = await import('../src/i18n');
+  await setLocale('en', { persist: false, syncStorage: false });
+
+  const {
+    selectDetectedBuiltinClients,
+    resolveBuiltinClientStatus,
+    filterTier1Clients,
+  } = await import('../src/onboarding/ai-agents');
+  const { AgentActivityDrawer } = await import('../src/agent-island');
+  const { DynamicIslandConnectView } = await import(
+    '../src/agent-island/DynamicIslandConnectView'
+  );
+
+  const sampleClients = filterTier1Clients([
+    {
+      id: 'claude-code',
+      name: 'Claude Code',
+      userId: 'claude-code',
+      transport: 'stdio',
+      detected: true,
+      connected: false,
+      needsUpgrade: true,
+      serverName: 'hi0',
+      configPath: '/tmp/claude-code',
+      endpoint: 'http://127.0.0.1:1108/mcp',
+      manualCommand: '',
+    },
+    {
+      id: 'claude-desktop',
+      name: 'Claude Desktop',
+      userId: 'claude-desktop',
+      transport: 'stdio',
+      detected: true,
+      connected: true,
+      serverName: 'hi0',
+      configPath: '/tmp/claude-desktop',
+      endpoint: 'http://127.0.0.1:1108/mcp',
+      manualCommand: '',
+    },
+    {
+      id: 'antigravity',
+      name: 'Antigravity',
+      userId: 'antigravity',
+      transport: 'http',
+      detected: true,
+      connected: false,
+      serverName: 'hi0',
+      configPath: '/tmp/antigravity',
+      endpoint: 'http://127.0.0.1:1108/mcp',
+      manualCommand: '',
+    },
+  ]);
+
+  // Shared helper preserves canonical Tier-1 order and optional connectedFirst sorting
+  assert.deepEqual(
+    selectDetectedBuiltinClients(sampleClients).map((c) => c.id),
+    ['antigravity', 'claude-desktop', 'claude-code'],
+  );
+  assert.deepEqual(
+    selectDetectedBuiltinClients(sampleClients, { connectedFirst: true }).map((c) => c.id),
+    ['claude-desktop', 'antigravity', 'claude-code'],
+  );
+  assert.equal(resolveBuiltinClientStatus(sampleClients[0]), 'available');
+  assert.equal(resolveBuiltinClientStatus(sampleClients[1]), 'connected');
+  assert.equal(resolveBuiltinClientStatus(sampleClients[2]), 'upgrade');
+
+  // 1) DynamicIslandConnectView with 0 connected agents shows enabled "Skip for now", "Manage in Settings", and upgrade badge
+  const unconnectedClients = sampleClients.map((c) => ({ ...c, connected: false }));
+  const zeroConnHtml = renderToStaticMarkup(
+    React.createElement(DynamicIslandConnectView, {
+      clients: unconnectedClients,
+      customUsers: [],
+      onClose: () => undefined,
+      onManageInSettings: () => undefined,
+    }),
+  );
+  assert.match(zeroConnHtml, /data-variant="skip"[^>]*>Skip for now</);
+  assert.doesNotMatch(zeroConnHtml, /hi0-di-connect__done[^>]*disabled/);
+  assert.match(zeroConnHtml, /hi0-di-connect__manage[^>]*>.*Manage in Settings/);
+  assert.match(zeroConnHtml, /data-upgrade="true"/);
+
+  // 2) DynamicIslandConnectView with >= 1 connected agents shows enabled "Done" and "Manage in Settings"
+  const oneConnHtml = renderToStaticMarkup(
+    React.createElement(DynamicIslandConnectView, {
+      clients: sampleClients,
+      customUsers: [],
+      onClose: () => undefined,
+      onManageInSettings: () => undefined,
+    }),
+  );
+  assert.match(oneConnHtml, /data-variant="done"[^>]*>Done</);
+  assert.match(oneConnHtml, /hi0-di-connect__manage[^>]*>.*Manage in Settings/);
+
+  // 3) AgentActivityDrawer expanded toolbar ALWAYS renders persistent Agents tab with count when connected >= 1
+  const expandedActivityHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: true,
+      onOpenChange: () => undefined,
+      controlState: 'HUMAN_TAKEOVER',
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 1,
+      mcpClientsLoaded: true,
+      connectedAgentCount: 1,
+      hostMcpClients: sampleClients,
+      customAgentUsers: [],
+      onOpenMcpSettings: () => undefined,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(expandedActivityHtml, /data-action="open-connect"/);
+  assert.match(expandedActivityHtml, />Agents</);
+  assert.match(expandedActivityHtml, /hi0-di-tab__agent-count[^>]*>1</);
+
+  // 4) AgentActivityDrawer opens directly in connect view when requestedTab.tab === 'connect' even with >= 1 connected agent
+  const requestedConnectHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: true,
+      onOpenChange: () => undefined,
+      requestedTab: { tab: 'connect', seq: 1 },
+      controlState: 'HUMAN_TAKEOVER',
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 1,
+      mcpClientsLoaded: true,
+      connectedAgentCount: 1,
+      hostMcpClients: sampleClients,
+      customAgentUsers: [],
+      onOpenMcpSettings: () => undefined,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(requestedConnectHtml, /data-action="open-connect"[^>]*aria-selected="true"|aria-selected="true"[^>]*data-action="open-connect"/);
+  assert.match(requestedConnectHtml, /Connect your AI client/);
+  assert.match(requestedConnectHtml, /Manage in Settings/);
+
+  // 5) Onboarding reads from shared useMcpClientsLease store, and App routes workspace shortcuts to openDynamicIslandConnect
+  const onboardingSrc = readFileSync(
+    resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'),
+    'utf8',
+  );
+  assert.match(onboardingSrc, /useMcpClientsLease\(/);
+  assert.match(onboardingSrc, /selectDetectedBuiltinClients\(/);
+
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /const openDynamicIslandConnect = useCallback/);
+  assert.match(appSrc, /requestedTab=\{drawerRequestedTab\}/);
+  assert.match(appSrc, /onOpenMcpSettings=\{\(\) => openSettingsAt\('mcp'\)\}/);
+  assert.match(appSrc, /onOpenMcpSettings=\{openDynamicIslandConnect\}/);
+});
+
+test('HostFolderApprovalBanner, HandoffBanner, and AgentActivityDrawer render labeled action pills and truthful stop/unlock copy', async () => {
+  const { setLocale } = await import('../src/i18n');
+  await setLocale('en', { persist: false });
+
+  const { HostFolderApprovalBanner } = await import('../src/security/HostFolderApprovalBanner');
+  const { HandoffBanner } = await import('../src/security/HandoffBanner');
+  const { AgentActivityDrawer } = await import('../src/agent-island');
+
+  const pendingRequest = [
+    {
+      id: 'req-1',
+      hostPath: '/Users/dev/projects/acme-api',
+      name: 'acme-api',
+      client: 'Claude',
+      requestedAt: Date.now(),
+    },
+  ];
+
+  // 1. HostFolderApprovalBanner: labeled Deny + Allow Access when externalWaiting or no externalClient
+  const folderAllowHtml = renderToStaticMarkup(
+    React.createElement(HostFolderApprovalBanner, {
+      pending: pendingRequest,
+      externalClient: null,
+      onResolved: () => undefined,
+    }),
+  );
+  assert.match(folderAllowHtml, />Deny</);
+  assert.match(folderAllowHtml, />Allow Access</);
+  assert.doesNotMatch(folderAllowHtml, /hi0-handoff-orb/);
+
+  // 2. HostFolderApprovalBanner: labeled Allow & Open <Client> in external_ready mode
+  const folderOpenHtml = renderToStaticMarkup(
+    React.createElement(HostFolderApprovalBanner, {
+      pending: pendingRequest,
+      externalClient: { id: 'claude-desktop', name: 'Claude' },
+      externalWaiting: false,
+      onResolved: () => undefined,
+    }),
+  );
+  assert.match(folderOpenHtml, />Deny</);
+  assert.match(folderOpenHtml, />Allow &amp; Open Claude</);
+  assert.match(folderOpenHtml, /aria-label="Allow &amp; Open Claude"/);
+
+  // 3. HandoffBanner: labeled Hand Back variants + inline clipboard-clear note
+  const handoffOpenHtml = renderToStaticMarkup(
+    React.createElement(HandoffBanner, {
+      controlState: 'AWAITING_HUMAN',
+      takeoverReason: 'Complete sign-in in browser',
+      externalClient: { id: 'claude-desktop', name: 'Claude' },
+      externalWaiting: false,
+      onResumed: () => undefined,
+    }),
+  );
+  assert.match(handoffOpenHtml, />Hand Back &amp; Open Claude</);
+  assert.match(handoffOpenHtml, /Clears clipboard on handback/);
+  assert.doesNotMatch(handoffOpenHtml, /hi0-handoff-orb/);
+
+  const handoffExternalHtml = renderToStaticMarkup(
+    React.createElement(HandoffBanner, {
+      controlState: 'AWAITING_HUMAN',
+      takeoverReason: 'Complete sign-in in browser',
+      externalClient: null,
+      externalWaiting: false,
+      onResumed: () => undefined,
+    }),
+  );
+  assert.match(handoffExternalHtml, />Hand Back · Ready for AI</);
+
+  const handoffWaitingHtml = renderToStaticMarkup(
+    React.createElement(HandoffBanner, {
+      controlState: 'AWAITING_HUMAN',
+      takeoverReason: 'Complete sign-in in browser',
+      externalClient: { id: 'claude-desktop', name: 'Claude' },
+      externalWaiting: true,
+      onResumed: () => undefined,
+    }),
+  );
+  assert.match(handoffWaitingHtml, />Hand Back</);
+
+  // 4. AgentActivityDrawer: labeled Stop, Unlock Agent, Lock, Unlock, Hand Back + truthful Stopped copy
+  const drawerBase = {
+    onOpenChange: () => undefined,
+    entries: [],
+    recentOutputs: [],
+    recentClientCount: 1,
+    mcpClientsLoaded: true,
+    connectedAgentCount: 1,
+    blockedNotice: null,
+    onDismissBlocked: () => undefined,
+    onHandback: () => undefined,
+    onLockHuman: () => undefined,
+    onUnlockHuman: () => undefined,
+    onPauseAgent: () => undefined,
+    onResumeAgent: () => undefined,
+    onOpenOutput: () => undefined,
+  };
+
+  const pausedCollapsedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...drawerBase,
+      open: false,
+      controlState: 'PAUSED',
+    }),
+  );
+  assert.match(pausedCollapsedHtml, /Stopped/);
+  assert.match(pausedCollapsedHtml, />Unlock Agent</);
+  assert.doesNotMatch(pausedCollapsedHtml, />Paused</);
+  assert.doesNotMatch(pausedCollapsedHtml, />Resume</);
+
+  const pausedExpandedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...drawerBase,
+      open: true,
+      controlState: 'PAUSED',
+    }),
+  );
+  assert.match(pausedExpandedHtml, /Stopped · Unlock to allow new agent runs/);
+  assert.match(pausedExpandedHtml, />Unlock Agent</);
+
+  const workingExpandedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...drawerBase,
+      open: true,
+      controlState: 'AGENT_CONTROL',
+    }),
+  );
+  assert.match(workingExpandedHtml, /data-action="stop-agent"[^>]*>.*>Stop</s);
+
+  const idleExpandedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...drawerBase,
+      open: true,
+      controlState: 'HUMAN_TAKEOVER',
+      controlLocked: false,
+    }),
+  );
+  assert.match(idleExpandedHtml, /data-action="lock-human"[^>]*>.*>Lock</s);
+
+  const lockedExpandedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...drawerBase,
+      open: true,
+      controlState: 'HUMAN_TAKEOVER',
+      controlLocked: true,
+    }),
+  );
+  assert.match(lockedExpandedHtml, /data-action="unlock-human"[^>]*>.*>Unlock</s);
+
+  const lockedCollapsedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...drawerBase,
+      open: false,
+      controlState: 'HUMAN_TAKEOVER',
+      controlLocked: true,
+    }),
+  );
+  assert.match(lockedCollapsedHtml, /data-action="unlock-human"[^>]*>.*>Unlock</s);
+  assert.doesNotMatch(lockedCollapsedHtml, /hi0-di-lock-orb/);
+
+  const awaitingCollapsedHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      ...drawerBase,
+      open: false,
+      controlState: 'AWAITING_HUMAN',
+      controlLocked: false,
+    }),
+  );
+  assert.match(awaitingCollapsedHtml, /data-action="hand-back"[^>]*>.*>Hand Back</s);
+  assert.doesNotMatch(awaitingCollapsedHtml, /hi0-di-lock-orb/);
 });
 
 test('Hi0Onboarding selects Linux Docker/Podman copy and recheck action without Apple Container fallback', async () => {
@@ -1368,6 +1955,92 @@ test('SettingsModal exposes Network & Firewall route, inline Language switcher, 
   assert.match(blockedHtml, /data-action="allow-domain"/);
 });
 
+test('Centralized z-index tokens keep Dynamic Island above fullscreen overlays and portal DockOutputsStack peek to document.body', async () => {
+  const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/tokens.css'), 'utf8');
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  const activityCss = readFileSync(resolve(consoleRoot, 'src/native-apps/hi0-activity.css'), 'utf8');
+  const quickLookCss = readFileSync(resolve(consoleRoot, 'src/components/space-quick-look.css'), 'utf8');
+  const islandCss = readFileSync(resolve(consoleRoot, 'src/agent-island/dynamic-island-morph.css'), 'utf8');
+  const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
+  const dockSrc = readFileSync(resolve(consoleRoot, 'src/components/DockOutputsStack.tsx'), 'utf8');
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+
+  const readToken = (name: string): number => {
+    const match = tokensCss.match(new RegExp(`${name}\\s*:\\s*(\\d+)\\s*;`));
+    assert.ok(match, `tokens.css must define ${name}`);
+    return Number(match[1]);
+  };
+
+  const zDock = readToken('--hi0-z-dock');
+  const zDockPeek = readToken('--hi0-z-dock-peek');
+  const zActivity = readToken('--hi0-z-fullscreen-activity');
+  const zOutputs = readToken('--hi0-z-fullscreen-outputs');
+  const zQuickLook = readToken('--hi0-z-fullscreen-quicklook');
+  const zIsland = readToken('--hi0-z-dynamic-island');
+  const handoffMatch = handoffCss.match(/z-index\s*:\s*(\d+)\s*;/);
+  assert.ok(handoffMatch, 'handoff.css must keep its security handoff z-index');
+  const zHandoff = Number(handoffMatch[1]);
+
+  assert.ok(zDock < zDockPeek, 'dock peek must stack above dock');
+  assert.ok(zDockPeek < zActivity, 'Activity fullscreen must stack above dock peek');
+  assert.ok(zActivity < zOutputs, 'Outputs fullscreen token must sit above Activity');
+  assert.ok(zOutputs < zQuickLook, 'Quick Look must stack above Outputs');
+  assert.ok(zQuickLook < zIsland, 'Dynamic Island must stack above Quick Look and all fullscreen panels');
+  assert.ok(zIsland < zHandoff, 'Dynamic Island must stay below security handoff modal');
+
+  // CSS rules consume centralized tokens rather than hardcoded z-index literals
+  assert.match(consoleCss, /\.hi0-dock\s*\{[^}]*z-index:\s*var\(--hi0-z-dock\b/s);
+  assert.match(consoleCss, /\.hi0-dock\s*\{[^}]*transform:\s*translateX\(-50%\)/s);
+  assert.match(consoleCss, /\.hi0-dock-stack-peek\s*\{[^}]*position:\s*fixed\b[^}]*z-index:\s*var\(--hi0-z-dock-peek\b/s);
+  assert.match(activityCss, /\.hi0-act-fullscreen\s*\{[^}]*z-index:\s*var\(--hi0-z-fullscreen-activity\b/s);
+  assert.match(quickLookCss, /\.hi0-ql-backdrop\s*\{[^}]*z-index:\s*var\(--hi0-z-fullscreen-quicklook\b/s);
+  assert.match(islandCss, /\.hi0-di-anchor\s*\{[^}]*z-index:\s*var\(--hi0-z-dynamic-island\b/s);
+  assert.match(islandCss, /\.hi0-di-anchor\[data-fullscreen-overlay='true'\]\s*\{[^}]*top:\s*64px/s);
+  assert.match(islandCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*\.hi0-di-anchor\s*\{[^}]*transition:\s*none/s);
+
+  // DockOutputsStack portals .hi0-dock-stack-peek into document.body with resize/scroll/hide cleanup
+  assert.match(dockSrc, /createPortal\(/);
+  assert.match(dockSrc, /document\.body/);
+  assert.match(dockSrc, /window\.addEventListener\('resize'/);
+  assert.match(dockSrc, /window\.addEventListener\('scroll'/);
+  assert.match(dockSrc, /data-hidden/);
+
+  // App.tsx passes fullscreenOverlayActive to AgentActivityDrawer and dockHidden to DockOutputsStack
+  assert.match(appSrc, /fullscreenOverlayActive=\{activityFullscreenOpen \|\| Boolean\(quickLookPath\)\}/);
+  assert.match(appSrc, /dockHidden=\{dockHidden\}/);
+
+  // AgentActivityDrawer stamps data-fullscreen-overlay="true" while DesktopToastLayer carries hi0-di-toast-tray
+  const { AgentActivityDrawer } = await import('../src/agent-island/AgentActivityDrawer');
+  const { DesktopToastLayer } = await import('../src/agent-island/DesktopToastLayer');
+  const overlayHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: false,
+      fullscreenOverlayActive: true,
+      onOpenChange: () => undefined,
+      controlState: 'AGENT_CONTROL',
+      entries: [],
+      recentOutputs: [],
+      recentClientCount: 1,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onPauseAgent: () => undefined,
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(overlayHtml, /class="hi0-di-anchor arc-ui"[^>]*data-fullscreen-overlay="true"/);
+  const toastOverlayHtml = renderToStaticMarkup(
+    React.createElement(DesktopToastLayer, {
+      topBarOffset: 'island',
+      toasts: [{ id: 't-1', title: 'Agent alert', tone: 'warning' }],
+      onDismissToast: () => undefined,
+    }),
+  );
+  assert.match(toastOverlayHtml, /hi0-di-toast-tray/);
+  assert.match(toastOverlayHtml, /Agent alert/);
+});
+
 test('Windows caption safe-area tokens and overlay top offsets clear the 36px caption strip', () => {
   const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
   const dynamicIslandCss = readFileSync(
@@ -1422,4 +2095,161 @@ test('mac-shell hi0SetTheme resets NSWindow.appearance to nil for system theme',
     /if message\.name == "hi0SetTheme"[\s\S]*?case "dark":\s*self\.window\.appearance = NSAppearance\(named: \.darkAqua\)\s*case "light":\s*self\.window\.appearance = NSAppearance\(named: \.aqua\)\s*default:\s*self\.window\.appearance = nil/,
     'mac-shell hi0SetTheme must pin darkAqua/aqua only for explicit dark/light and reset appearance to nil otherwise',
   );
+});
+
+test('mac-shell runQuickCommand drains stdout asynchronously with a bounded timeout and pipe cleanup', () => {
+  const swiftSrc = readFileSync(resolve(consoleRoot, '../mac-shell/Sources/main.swift'), 'utf8');
+  const fnMatch = swiftSrc.match(/private func runQuickCommand\([\s\S]*?\n    \}/);
+  assert.ok(fnMatch, 'runQuickCommand must exist in mac-shell/Sources/main.swift');
+  const fnBody = fnMatch[0];
+  assert.doesNotMatch(
+    fnBody,
+    /proc\.waitUntilExit\(\)/,
+    'runQuickCommand must not call blocking proc.waitUntilExit() before draining stdout',
+  );
+  assert.match(
+    fnBody,
+    /readHandle\.readToEnd\(\)/,
+    'runQuickCommand must drain stdout asynchronously via readHandle.readToEnd()',
+  );
+  assert.match(
+    fnBody,
+    /timeout:\s*TimeInterval/,
+    'runQuickCommand must accept a bounded timeout parameter',
+  );
+  assert.match(
+    fnBody,
+    /proc\.terminate\(\)[\s\S]*?kill\(pid,\s*SIGKILL\)/,
+    'runQuickCommand must terminate and force-kill hung child processes on timeout',
+  );
+  assert.match(
+    fnBody,
+    /defer\s*\{[\s\S]*?closeWriteHandle\(\)[\s\S]*?closeReadHandle\(\)/,
+    'runQuickCommand must close both pipe handles on every exit path',
+  );
+});
+
+test('mac-shell isLocalPortAvailable does not set SO_REUSEADDR and startHubProcess enables HI0_HUB_PORT_STRICT', () => {
+  const swiftSrc = readFileSync(resolve(consoleRoot, '../mac-shell/Sources/main.swift'), 'utf8');
+  const portFnMatch = swiftSrc.match(/private func isLocalPortAvailable\([\s\S]*?\n    \}/);
+  assert.ok(portFnMatch, 'isLocalPortAvailable must exist in mac-shell/Sources/main.swift');
+  assert.doesNotMatch(
+    portFnMatch[0],
+    /SO_REUSEADDR/,
+    'isLocalPortAvailable must not set SO_REUSEADDR before Darwin.bind',
+  );
+
+  const startFnMatch = swiftSrc.match(/private func startHubProcess\(\) -> Bool \{[\s\S]*?\n    \}/);
+  assert.ok(startFnMatch, 'startHubProcess must exist in mac-shell/Sources/main.swift');
+  assert.match(
+    startFnMatch[0],
+    /env\["HI0_HUB_PORT_STRICT"\]\s*=\s*"1"/,
+    'startHubProcess must set HI0_HUB_PORT_STRICT=1',
+  );
+  assert.match(
+    startFnMatch[0],
+    /if self\.hubRestartAttempts < 3/,
+    'startHubProcess terminationHandler must preserve the hubRestartAttempts < 3 crash-loop cap',
+  );
+});
+
+test('mac-shell stops managed Hub on terminate, readiness timeout, and hi0Retry without affecting external Hub mode', () => {
+  const swiftSrc = readFileSync(resolve(consoleRoot, '../mac-shell/Sources/main.swift'), 'utf8');
+  assert.match(
+    swiftSrc,
+    /private func stopManagedHubProcess\([\s\S]*?guard !isExternalHubMode else[\s\S]*?hubProcess = nil[\s\S]*?shellOwnsHub = false[\s\S]*?proc\.terminate\(\)[\s\S]*?kill\(pid,\s*SIGKILL\)/,
+    'stopManagedHubProcess must guard !isExternalHubMode, clear hubProcess/shellOwnsHub, and send SIGTERM then SIGKILL',
+  );
+  assert.match(
+    swiftSrc,
+    /func applicationWillTerminate\([\s\S]*?stopManagedHubProcess\(reason:\s*"application terminating",\s*synchronous:\s*true\)/,
+    'applicationWillTerminate must delegate to stopManagedHubProcess synchronously',
+  );
+  assert.match(
+    swiftSrc,
+    /if attemptsRemaining <= 0[\s\S]*?if self\.isExternalHubMode[\s\S]*?\} else \{\s*self\.stopManagedHubProcess\(reason:\s*"startup readiness timed out"\)/,
+    'waitForHubAndLoad must stop managed Hub on readiness timeout while leaving external Hub mode untouched',
+  );
+  assert.match(
+    swiftSrc,
+    /if message\.name == "hi0Retry"[\s\S]*?if self\.isExternalHubMode \{\s*self\.ensureHubAndLoad\(\)\s*return\s*\}[\s\S]*?self\.stopManagedHubProcess\(reason:\s*"user retry"\)[\s\S]*?!self\.isLocalPortAvailable\(self\.hubPort\)[\s\S]*?self\.pickNonReservedFreeLocalPort\(\)[\s\S]*?self\.ensureHubAndLoad\(\)/,
+    'hi0Retry must stop managed Hub, switch to a free port when occupied, and call ensureHubAndLoad without stopping external Hubs',
+  );
+});
+
+test('Dark-mode Quick Look preserves readable preview canvases and rim-lit floating elevation parity', () => {
+  const qlCss = readFileSync(resolve(consoleRoot, 'src/components/space-quick-look.css'), 'utf8');
+
+  // Strictly matte (glassBlur: 0px)
+  assert.doesNotMatch(qlCss, /backdrop-filter\s*:\s*[^;]*blur\s*\(/i);
+
+  // HTML/PDF iframe preview uses explicit #ffffff paper canvas (not dark --hi0-card)
+  const iframeBlock = qlCss.match(/\.hi0-ql-iframe\s*\{([^}]*)\}/);
+  assert.ok(iframeBlock, 'space-quick-look.css must define .hi0-ql-iframe');
+  assert.match(iframeBlock[1], /background:\s*#ffffff\s*;/i);
+
+  // Dark-mode photo preview uses a light-neutral matte checkerboard so transparent dark-ink diagrams stay legible
+  const darkPhotoBlock = qlCss.match(/:root\[data-theme='dark'\]\s+\.hi0-ql-photo\s*\{([^}]*)\}/);
+  assert.ok(darkPhotoBlock, "space-quick-look.css must define :root[data-theme='dark'] .hi0-ql-photo");
+  assert.match(darkPhotoBlock[1], /background-color:\s*#f3f5f8\s*;/i);
+  assert.match(darkPhotoBlock[1], /background-image:\s*[\s\S]*linear-gradient\(/i);
+
+  // All floating Quick Look chrome and preview surfaces define dark rim-lit box-shadow overrides
+  for (const selector of [
+    '.hi0-ql-close',
+    '.hi0-ql-nav',
+    '.hi0-ql-meta-card',
+    '.hi0-ql-photo',
+    '.hi0-ql-card',
+    '.hi0-ql-toolbar',
+  ]) {
+    const escaped = selector.replace('.', '\\.');
+    const darkBlock = qlCss.match(
+      new RegExp(`:root\\[data-theme='dark'\\]\\s+${escaped}\\s*\\{([^}]*)\\}`),
+    );
+    assert.ok(darkBlock, `Missing :root[data-theme='dark'] ${selector} elevation override`);
+    assert.match(
+      darkBlock[1],
+      /box-shadow:[\s\S]*inset\s+0\s+1px\s+0\s+rgba\(\s*196\s*,\s*226\s*,\s*248\s*,/i,
+      `:root[data-theme='dark'] ${selector} must include Cloud & Abyss rim-light inset highlight`,
+    );
+  }
+});
+
+test('prefers-reduced-motion caps CSS animation iterations, stops infinite spinners, wraps root in MotionConfig, and guards Arc transitions', () => {
+  // 1. global.css caps animation-iteration-count while keeping 1ms duration so animationend/transitionend still fire
+  const globalCss = readFileSync(resolve(consoleRoot, 'src/styles/global.css'), 'utf8');
+  const globalReducedBlock = globalCss.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\n\}/);
+  assert.ok(globalReducedBlock, 'global.css must define @media (prefers-reduced-motion: reduce)');
+  assert.match(globalReducedBlock[0], /animation-duration:\s*1ms\s*!important;/);
+  assert.match(globalReducedBlock[0], /animation-iteration-count:\s*1\s*!important;/);
+  assert.match(globalReducedBlock[0], /transition-duration:\s*1ms\s*!important;/);
+
+  // 2. console.css disables .hi0-spin under prefers-reduced-motion: reduce
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  const consoleReducedBlocks = consoleCss.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\n\}/g) ?? [];
+  assert.ok(
+    consoleReducedBlocks.some((block) => /\.hi0-spin\s*\{[^}]*animation:\s*none;/s.test(block)),
+    'console.css must disable .hi0-spin animation under prefers-reduced-motion: reduce',
+  );
+
+  // 3. dynamic-island-morph.css gates .hi0-di-spin-icon behind prefers-reduced-motion: no-preference
+  const diCss = readFileSync(resolve(consoleRoot, 'src/agent-island/dynamic-island-morph.css'), 'utf8');
+  const diNoPrefBlocks = diCss.match(/@media\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{[\s\S]*?\n\}/g) ?? [];
+  assert.ok(
+    diNoPrefBlocks.some((block) => /\.hi0-di-spin-icon\s*\{[^}]*animation:\s*hi0-di-spin/s.test(block)),
+    'dynamic-island-morph.css must wrap .hi0-di-spin-icon in @media (prefers-reduced-motion: no-preference)',
+  );
+
+  // 4. main.tsx imports MotionConfig from motion/react and wraps <App /> with reducedMotion="user"
+  const mainSrc = readFileSync(resolve(consoleRoot, 'src/main.tsx'), 'utf8');
+  assert.match(mainSrc, /import\s*\{[^}]*\bMotionConfig\b[^}]*\}\s*from\s*['"]motion\/react['"]/);
+  assert.match(mainSrc, /<MotionConfig\s+reducedMotion="user">[\s\S]*?<App\s*\/>[\s\S]*?<\/MotionConfig>/);
+
+  // 5. Arc primitives honor reduced motion without running animations
+  const tooltipSrc = readFileSync(resolve(consoleRoot, 'src/components/arc/tooltip/tooltip.tsx'), 'utf8');
+  assert.match(tooltipSrc, /transition=\{reduced\s*\?\s*\{\s*duration:\s*0\s*\}\s*:/);
+
+  const dialogSrc = readFileSync(resolve(consoleRoot, 'src/components/arc/dialog/dialog.tsx'), 'utf8');
+  assert.match(dialogSrc, /transition=\{reduced\s*\?\s*\{\s*duration:\s*0\s*\}\s*:/);
 });
