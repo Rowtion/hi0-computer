@@ -1,6 +1,7 @@
 import { Check, Copy } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { useI18n } from '../i18n';
+import { useCopyFeedback } from '../lib/clipboard';
 import { hubFetch } from '../lib/hub-auth';
 import { useMcpClientsLease } from '../stores/mcp-clients-store';
 import { Badge, Switch } from '../ui';
@@ -27,7 +28,7 @@ export function ExternalAgentAccessRow({
   const [enabled, setEnabled] = useState(true);
   const [endpoint, setEndpoint] = useState(DEFAULT_LOCAL_MCP_ENDPOINT);
   const [saving, setSaving] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback(1600);
   const [error, setError] = useState<string | null>(null);
   const mcpStore = useMcpClientsLease(active && enabled);
   const statusTone =
@@ -102,9 +103,7 @@ export function ExternalAgentAccessRow({
   };
 
   const handleCopyEndpoint = () => {
-    void navigator.clipboard?.writeText(endpoint).catch(() => null);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
+    void copy(endpoint);
   };
 
   return (

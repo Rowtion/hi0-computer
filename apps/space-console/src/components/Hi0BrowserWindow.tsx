@@ -25,6 +25,8 @@ import {
 import { AppIcon } from '../AppIcon';
 import type { GuestAppInfo } from '../app-catalog';
 import { t, useI18n } from '../i18n';
+import { useActionFeedback } from '../lib/action-feedback';
+import { copyTextToClipboard } from '../lib/clipboard';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import type {
   HostBrowserDownloadNotice,
@@ -489,32 +491,6 @@ function OmnibarLeadIcon({ kind }: { kind: ReturnType<typeof splitDisplayUrl>['k
   }
 }
 
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (!text) return false;
-  try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fallback below
-  }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 function isImeConfirmKey(ev: React.KeyboardEvent): boolean {
   return ev.nativeEvent.isComposing || ev.keyCode === 229;
 }
@@ -695,6 +671,7 @@ export function Hi0BrowserWindow({
   spatialStageMode = false,
 }: Hi0BrowserWindowProps) {
   const { t } = useI18n();
+  const { notifyWarning } = useActionFeedback();
   const winRef = useRef<HTMLDivElement>(null);
   const newTabInputId = useId();
 
@@ -2606,7 +2583,11 @@ export function Hi0BrowserWindow({
                 onClick={() => {
                   const link = contextMenu.linkUrl!;
                   onDismissContextMenu?.();
-                  void copyTextToClipboard(link);
+                  void copyTextToClipboard(link).then((ok) => {
+                    if (!ok) {
+                      notifyWarning(t('feedback.copyFailedTitle'), t('feedback.copyFailedBody'));
+                    }
+                  });
                 }}
               >
                 <Link2 size={13.5} strokeWidth={1.85} aria-hidden="true" />
@@ -2625,7 +2606,11 @@ export function Hi0BrowserWindow({
               onClick={() => {
                 const text = contextMenu.selectionText!;
                 onDismissContextMenu?.();
-                void copyTextToClipboard(text);
+                void copyTextToClipboard(text).then((ok) => {
+                  if (!ok) {
+                    notifyWarning(t('feedback.copyFailedTitle'), t('feedback.copyFailedBody'));
+                  }
+                });
               }}
             >
               <Copy size={13.5} strokeWidth={1.85} aria-hidden="true" />

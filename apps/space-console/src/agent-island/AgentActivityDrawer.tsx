@@ -23,6 +23,7 @@ import { openInFinder } from '../settings/space-types';
 import { MacScrollArea } from '../components/MacScrollArea';
 import { OutputFileIcon } from '../components/OutputFileIcon';
 import { useI18n } from '../i18n';
+import { useActionFeedback } from '../lib/action-feedback';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { hubFetch } from '../lib/hub-auth';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
@@ -272,6 +273,7 @@ export function AgentActivityDrawer({
   onDismissToast,
 }: AgentActivityDrawerProps) {
   const { t, tp, locale } = useI18n();
+  const { notifyWarning } = useActionFeedback();
   const egressMode = useHubStatusSelector((s) => s.egressMode);
   const [activeTab, setActiveTab] = useState<'stream' | 'outputs'>('stream');
   const [expandedView, setExpandedView] = useState<'activity' | 'connect'>('activity');
@@ -379,9 +381,11 @@ export function AgentActivityDrawer({
       if (ok) {
         setDismissedBlockedDomain(domain);
         setPolledBlockedDomain(null);
+      } else {
+        notifyWarning(t('feedback.allowDomainFailed'), domain);
       }
     } catch {
-      // Keep blocked domain pill visible if allow fails
+      notifyWarning(t('feedback.allowDomainFailed'), domain);
     } finally {
       setAllowingDomain(false);
     }
@@ -1365,7 +1369,16 @@ export function AgentActivityDrawer({
                                         aria-label={t('drawer.revealInFinderAria', {
                                           name: file.title || file.name,
                                         })}
-                                        onClick={() => void openInFinder(relForFinder)}
+                                        onClick={() => {
+                                          void openInFinder(relForFinder).then((ok) => {
+                                            if (!ok) {
+                                              notifyWarning(
+                                                t('feedback.finderOpenFailed'),
+                                                file.title || file.name,
+                                              );
+                                            }
+                                          });
+                                        }}
                                       >
                                         <FolderOpen size={13} aria-hidden="true" />
                                       </button>

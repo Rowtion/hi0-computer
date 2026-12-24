@@ -130,6 +130,7 @@ import {
   type GuestAppInfo,
 } from './app-catalog';
 import { applyHostSuggestedLocale, setLocale, useI18n } from './i18n';
+import { useActionFeedback } from './lib/action-feedback';
 import {
   appendViewerTokenToUrl,
   hubFetch,
@@ -138,6 +139,7 @@ import {
   updateMcpViewerToken,
 } from './lib/hub-auth';
 import {
+  getHubStatusSnapshot,
   isWaylandSystemWaking,
   refreshHubStatus,
   setHubApps,
@@ -200,14 +202,6 @@ function detectImageMime(file: File): string {
   if (lowerName.endsWith('.png')) return 'image/png';
   if (lowerName.endsWith('.webp')) return 'image/webp';
   return 'image/jpeg';
-}
-
-interface DesktopNotificationPayload {
-  id: string;
-  title: string;
-  body?: string;
-  tone: 'info' | 'success' | 'warning';
-  createdAt?: string;
 }
 
 export function App() {
@@ -651,18 +645,13 @@ export function App() {
     setSettingsRequestedRoute((prev) => ({ route, seq: (prev?.seq ?? 0) + 1 }));
     setSettingsOpen(true);
   }, []);
-  const [toasts, setToasts] = useState<DesktopNotificationPayload[]>([]);
+  const {
+    toasts,
+    pushToast: pushDesktopToast,
+    dismissToast,
+    notifyWarning,
+  } = useActionFeedback();
   const seenLaunchIssuesRef = useRef<Set<string>>(new Set());
-
-  const pushDesktopToast = useCallback(
-    (toast: DesktopNotificationPayload, durationMs = 5500) => {
-      setToasts((prev) => [...prev.slice(-2), toast]);
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((item) => item.id !== toast.id));
-      }, durationMs);
-    },
-    [],
-  );
 
   const handleSpaceFilesUploaded = useCallback(
     (result: SpaceUploadBatchResult) => {
@@ -1642,17 +1631,38 @@ export function App() {
   const handleTakeover = useCallback(
     (locked = true) => {
       lastHumanInputAtRef.current = Date.now();
+      const prevSnap = getHubStatusSnapshot();
+      const prevControl = {
+        controlState: prevSnap.controlState,
+        controlLocked: prevSnap.controlLocked,
+        waitingExternalTakeover: prevSnap.waitingExternalTakeover,
+      };
       setHubControlPatch({ controlState: 'HUMAN_TAKEOVER', controlLocked: locked });
       const sent = sendControl({ type: 'control.takeover', clientId: consoleClientId, locked });
       if (!sent) {
-        void hubFetch('/api/control/takeover', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ clientId: consoleClientId, locked }),
-        }).catch(() => null);
+        void (async () => {
+          try {
+            const res = await hubFetch('/api/control/takeover', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ clientId: consoleClientId, locked }),
+            });
+            const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+            if (!res.ok || data?.ok === false) {
+              setHubControlPatch(prevControl);
+              notifyWarning(
+                t('feedback.agentControlFailed'),
+                data?.error ?? t('desktop.error.serviceUnavailable'),
+              );
+            }
+          } catch {
+            setHubControlPatch(prevControl);
+            notifyWarning(t('feedback.agentControlFailed'), t('desktop.error.serviceUnavailable'));
+          }
+        })();
       }
     },
-    [sendControl, consoleClientId],
+    [sendControl, consoleClientId, notifyWarning, t],
   );
 
   const handleLockHuman = useCallback(() => {
@@ -1670,13 +1680,26 @@ export function App() {
       clearClipboard: true,
     });
     if (!sent) {
-      void hubFetch('/api/control/handback', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ clientId: consoleClientId }),
-      }).catch(() => null);
+      void (async () => {
+        try {
+          const res = await hubFetch('/api/control/handback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ clientId: consoleClientId }),
+          });
+          const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+          if (!res.ok || data?.ok === false) {
+            notifyWarning(
+              t('feedback.agentControlFailed'),
+              data?.error ?? t('desktop.error.serviceUnavailable'),
+            );
+          }
+        } catch {
+          notifyWarning(t('feedback.agentControlFailed'), t('desktop.error.serviceUnavailable'));
+        }
+      })();
     }
-  }, [sendControl, consoleClientId]);
+  }, [sendControl, consoleClientId, notifyWarning, t]);
 
   const handlePauseAgent = useCallback(() => {
     const managedRunning =
@@ -1694,19 +1717,53 @@ export function App() {
       handleTakeover(false);
       return;
     }
+    const prevSnap = getHubStatusSnapshot();
+    const prevControl = {
+      controlState: prevSnap.controlState,
+      controlLocked: prevSnap.controlLocked,
+      waitingExternalTakeover: prevSnap.waitingExternalTakeover,
+    };
     setHubControlPatch({ controlState: 'PAUSED' });
     const sent = sendControl({ type: 'control.pause', clientId: consoleClientId });
     if (!sent) {
-      void hubFetch('/api/control/pause', { method: 'POST' }).catch(() => null);
+      void (async () => {
+        try {
+          const res = await hubFetch('/api/control/pause', { method: 'POST' });
+          const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+          if (!res.ok || data?.ok === false) {
+            setHubControlPatch(prevControl);
+            notifyWarning(
+              t('feedback.agentControlFailed'),
+              data?.error ?? t('desktop.error.serviceUnavailable'),
+            );
+          }
+        } catch {
+          setHubControlPatch(prevControl);
+          notifyWarning(t('feedback.agentControlFailed'), t('desktop.error.serviceUnavailable'));
+        }
+      })();
     }
-  }, [activityEntries, consoleClientId, handleTakeover, managedAgent, sendControl]);
+  }, [activityEntries, consoleClientId, handleTakeover, managedAgent, notifyWarning, sendControl, t]);
 
   const handleResumeAgent = useCallback(() => {
     const sent = sendControl({ type: 'control.resume', clientId: consoleClientId });
     if (!sent) {
-      void hubFetch('/api/control/resume', { method: 'POST' }).catch(() => null);
+      void (async () => {
+        try {
+          const res = await hubFetch('/api/control/resume', { method: 'POST' });
+          const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+          if (!res.ok || data?.ok === false) {
+            notifyWarning(
+              t('feedback.agentControlFailed'),
+              data?.error ?? t('desktop.error.serviceUnavailable'),
+            );
+          }
+        } catch {
+          notifyWarning(t('feedback.agentControlFailed'), t('desktop.error.serviceUnavailable'));
+        }
+      })();
     }
-  }, [sendControl, consoleClientId]);
+  }, [sendControl, consoleClientId, notifyWarning, t]);
 
   // Mark workspace outputs as seen whenever the user is viewing the Historical Tasks panel
   useEffect(() => {
@@ -1835,7 +1892,10 @@ export function App() {
     const cleanRel = workspacePath.replace(/^\/workspace\/?/, '').replace(/^\/+/, '');
     const cls = classifyWorkspaceFile(cleanRel);
     if (cls.kind === 'video' || cls.kind === 'archive' || cls.kind === 'installer' || cls.kind === 'binary') {
-      void openInFinder(cleanRel);
+      const ok = await openInFinder(cleanRel);
+      if (!ok) {
+        notifyWarning(t('feedback.finderOpenFailed'), workspacePath);
+      }
       return;
     }
     if (cls.kind === 'preview' || cls.kind === 'editor' || cls.kind === 'browser') {
@@ -1843,7 +1903,10 @@ export function App() {
       return;
     }
     if (!cleanRel || workspacePath.trim().endsWith('/')) {
-      void openInFinder(cleanRel.replace(/\/+$/, ''));
+      const ok = await openInFinder(cleanRel.replace(/\/+$/, ''));
+      if (!ok) {
+        notifyWarning(t('feedback.finderOpenFailed'), workspacePath);
+      }
       return;
     }
     try {
@@ -2094,23 +2157,47 @@ export function App() {
         },
         body: file,
       });
-      if (!res.ok) return;
-      const body = (await res.json()) as WallpaperResponse;
-      if (body.ok && body.url) {
-        const resolvedUrl = appendViewerTokenToUrl(body.url);
-        setCustomWallpaperUrl(resolvedUrl);
-        syncCustomWallpaper(resolvedUrl);
-        void selectWallpaper({ kind: 'custom' });
+      const body = (await res.json().catch(() => ({ ok: false }))) as WallpaperResponse & {
+        error?: string;
+      };
+      if (!res.ok || !body.ok || !body.url) {
+        notifyWarning(
+          t('feedback.wallpaperUploadFailed'),
+          body.error ?? t('desktop.error.serviceUnavailable'),
+        );
+        return;
       }
+      const resolvedUrl = appendViewerTokenToUrl(body.url);
+      setCustomWallpaperUrl(resolvedUrl);
+      syncCustomWallpaper(resolvedUrl);
+      void selectWallpaper({ kind: 'custom' });
+    } catch {
+      notifyWarning(t('feedback.wallpaperUploadFailed'), t('desktop.error.serviceUnavailable'));
     } finally {
       setUploadingWallpaper(false);
     }
   }
 
   async function handleRemoveCustomWallpaper() {
-    await hubFetch('/api/wallpaper', { method: 'DELETE' });
+    const prevWallpaperUrl = customWallpaperUrl;
     setCustomWallpaperUrl(null);
     syncCustomWallpaper(null);
+    try {
+      const res = await hubFetch('/api/wallpaper', { method: 'DELETE' });
+      const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+      if (!res.ok || data?.ok === false) {
+        setCustomWallpaperUrl(prevWallpaperUrl);
+        syncCustomWallpaper(prevWallpaperUrl);
+        notifyWarning(
+          t('feedback.wallpaperRemoveFailed'),
+          data?.error ?? t('desktop.error.serviceUnavailable'),
+        );
+      }
+    } catch {
+      setCustomWallpaperUrl(prevWallpaperUrl);
+      syncCustomWallpaper(prevWallpaperUrl);
+      notifyWarning(t('feedback.wallpaperRemoveFailed'), t('desktop.error.serviceUnavailable'));
+    }
   }
 
   async function handleRestartVm() {
@@ -2197,6 +2284,10 @@ export function App() {
     try {
       const result = await selectSpaceDir(trimmed);
       if (!result.ok || !result.spaceDir) {
+        notifyWarning(
+          t('space.switchError'),
+          result.error ?? t('desktop.error.serviceUnavailable'),
+        );
         return;
       }
       setHubWorkspaceDir(result.spaceDir);
@@ -2211,7 +2302,7 @@ export function App() {
       }
       await refreshStatus();
     } catch {
-      // Ignore transient service errors
+      notifyWarning(t('space.switchError'), t('desktop.error.serviceUnavailable'));
     }
   }
 
@@ -2279,7 +2370,10 @@ export function App() {
   }
 
   async function handleOpenSpaceFinder() {
-    await openInFinder();
+    const ok = await openInFinder();
+    if (!ok) {
+      notifyWarning(t('feedback.finderOpenFailed'), workspaceDir || undefined);
+    }
   }
 
   const pinnedDockSet = useMemo(() => new Set(pinnedDockIds), [pinnedDockIds]);
@@ -3405,7 +3499,7 @@ export function App() {
               openNativeApp('activity');
             }}
             toasts={toasts}
-            onDismissToast={(id) => setToasts((prev) => prev.filter((item) => item.id !== id))}
+            onDismissToast={dismissToast}
           />
         </>
       ) : null}

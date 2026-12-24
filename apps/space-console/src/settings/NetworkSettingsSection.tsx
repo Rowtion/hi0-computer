@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import { Alert, Badge, Button, Input, SegmentedControl } from '../ui';
 import { useI18n, type LocaleId } from '../i18n';
+import { useActionFeedback } from '../lib/action-feedback';
 import { hubFetch } from '../lib/hub-auth';
 import { setHubEgressMode, type NetworkEgressMode } from '../stores/hub-status-store';
 import './settings-macos.css';
@@ -48,6 +49,7 @@ export function NetworkSettingsSection({
   onRestartVm,
 }: NetworkSettingsSectionProps) {
   const { t, locale } = useI18n();
+  const { notifyWarning } = useActionFeedback();
   const [egressMode, setEgressMode] = useState<NetworkEgressMode>('all');
   const [allowedDomains, setAllowedDomains] = useState<string[]>([]);
   const [domainDraft, setDomainDraft] = useState('');
@@ -82,10 +84,25 @@ export function NetworkSettingsSection({
     void loadPreferences();
   }, [active, loadPreferences]);
 
-  const saveNetworkPolicy = async (next: { mode?: NetworkEgressMode; allowedDomains?: string[] }) => {
-    if (savingNetwork) return;
+  const saveNetworkPolicy = async (next: {
+    mode?: NetworkEgressMode;
+    allowedDomains?: string[];
+  }): Promise<boolean> => {
+    if (savingNetwork) return false;
+    const prevMode = egressMode;
+    const prevDomains = allowedDomains;
     const targetMode = next.mode ?? egressMode;
     const targetDomains = next.allowedDomains ?? allowedDomains;
+    const rollback = (message: string) => {
+      setEgressMode(prevMode);
+      setHubEgressMode(prevMode);
+      setAllowedDomains(prevDomains);
+      setEgressError(message);
+      notifyWarning(
+        t('settings.network.applyError'),
+        message !== t('settings.network.applyError') ? message : undefined,
+      );
+    };
     setEgressMode(targetMode);
     setHubEgressMode(targetMode);
     setAllowedDomains(targetDomains);
@@ -103,10 +120,13 @@ export function NetworkSettingsSection({
           },
         }),
       });
-      if (res.status === 401 || res.status === 403) {
-        return;
+      if (!res.ok) {
+        rollback(t('settings.network.applyError'));
+        return false;
       }
-      const data = (await res.json().catch(() => ({}))) as PreferencesResponse;
+      const data = (await res.json().catch(() => ({}))) as PreferencesResponse & {
+        error?: string;
+      };
       if (data.ok && data.preferences?.network) {
         const applied = normalizeClientEgressMode(data.preferences.network.mode);
         setEgressMode(applied);
@@ -116,19 +136,25 @@ export function NetworkSettingsSection({
             ? data.preferences.network.allowedDomains
             : [],
         );
-        setEgressError(data.egressStatus?.error ?? null);
+        const statusErr = data.egressStatus?.error ?? null;
+        setEgressError(statusErr);
         setRestartRequired(Boolean(data.restartRequired));
-      } else {
-        setEgressError(t('settings.network.applyError'));
+        if (statusErr) {
+          notifyWarning(t('settings.network.applyError'), statusErr);
+        }
+        return true;
       }
+      rollback(data.egressStatus?.error ?? data.error ?? t('settings.network.applyError'));
+      return false;
     } catch {
-      setEgressError(t('settings.network.applyError'));
+      rollback(t('settings.network.applyError'));
+      return false;
     } finally {
       setSavingNetwork(false);
     }
   };
 
-  const handleAddDomains = () => {
+  const handleAddDomains = async () => {
     if (savingNetwork) return;
     const rawTokens = domainDraft
       .split(/[\s,;]+/)
@@ -136,8 +162,10 @@ export function NetworkSettingsSection({
       .filter(Boolean);
     if (rawTokens.length === 0) return;
     const merged = Array.from(new Set([...allowedDomains, ...rawTokens]));
-    setDomainDraft('');
-    void saveNetworkPolicy({ mode: 'allowlist', allowedDomains: merged });
+    const ok = await saveNetworkPolicy({ mode: 'allowlist', allowedDomains: merged });
+    if (ok) {
+      setDomainDraft('');
+    }
   };
 
   const handleRemoveDomain = (domain: string) => {
