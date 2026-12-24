@@ -840,7 +840,7 @@
   left: 50%;
   bottom: 12px;
   transform: translateX(-50%);
-  z-index: 4000;
+  z-index: var(--hi0-z-dock, 4000);
   display: flex;
   align-items: center;
   gap: 5px;
@@ -2325,13 +2325,11 @@
 }
 
 .hi0-dock-stack-peek {
-  position: absolute;
-  left: 50%;
-  bottom: calc(100% - 4px);
+  position: fixed;
   width: 0;
   height: 0;
   pointer-events: none;
-  z-index: 4280;
+  z-index: var(--hi0-z-dock-peek, 4280);
 }
 
 .hi0-dock-stack-peek__card {
