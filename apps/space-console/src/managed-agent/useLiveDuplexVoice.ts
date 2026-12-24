@@ -537,6 +537,228 @@ export function normalizeLiveSpeechTranscript(raw: string): string {
 }
 
 const LIVE_MIC_WORKLET_URL = '/worklets/live-mic-capture.js';
+const MIC_DEVICE_CHANGE_DEBOUNCE_MS = 250;
+
+export function isResumableAudioContextState(state: string | undefined): boolean {
+  return state === 'suspended' || state === 'interrupted';
+}
+
+export function attachAudioContextResumeGuard(
+  ctx: AudioContext,
+  options: {
+    isActive: () => boolean;
+    onStateChange?: (state: string) => void;
+  },
+): () => void {
+  if (options.isActive() && isResumableAudioContextState(ctx.state)) {
+    void ctx.resume().catch(() => undefined);
+  }
+  const handleStateChange = () => {
+    if (!options.isActive()) return;
+    options.onStateChange?.(ctx.state);
+    if (isResumableAudioContextState(ctx.state)) {
+      void ctx.resume().catch(() => undefined);
+    }
+  };
+  ctx.onstatechange = handleStateChange;
+  return () => {
+    if (ctx.onstatechange === handleStateChange) {
+      try {
+        ctx.onstatechange = null;
+      } catch {
+        // Ignore
+      }
+    }
+  };
+}
+
+export interface GracefulHangupState {
+  pending: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+export function syncGracefulHangupOnPlaybackTransition(
+  state: GracefulHangupState,
+  isActive: boolean,
+  onHangup: () => void,
+  delayMs = 420,
+): void {
+  if (isActive) {
+    if (state.timer) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    return;
+  }
+  if (!state.pending) return;
+  if (state.timer) {
+    clearTimeout(state.timer);
+  }
+  state.timer = setTimeout(() => {
+    state.timer = null;
+    if (state.pending) {
+      state.pending = false;
+      onHangup();
+    }
+  }, delayMs);
+}
+
+export type MicDisconnectReason = 'track_ended' | 'devicechange';
+
+export interface MicDisconnectRecoveryOptions {
+  initialStream: MediaStream;
+  mediaDevices?: Pick<
+    MediaDevices,
+    'getUserMedia' | 'addEventListener' | 'removeEventListener'
+  > | null;
+  isActive: () => boolean;
+  onStreamReplaced: (
+    nextStream: MediaStream,
+    prevStream: MediaStream,
+    reason: MicDisconnectReason,
+  ) => Promise<void> | void;
+  onRecoveryFailed: (error: unknown, reason: MicDisconnectReason) => void;
+  deviceChangeDebounceMs?: number;
+}
+
+export function attachMicDisconnectRecovery(
+  options: MicDisconnectRecoveryOptions,
+): () => void {
+  const mediaDevices = options.mediaDevices ?? null;
+  const debounceMs = Math.max(0, options.deviceChangeDebounceMs ?? MIC_DEVICE_CHANGE_DEBOUNCE_MS);
+  let currentStream = options.initialStream;
+  let disposed = false;
+  let recovering = false;
+  let deviceChangeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearDeviceChangeTimer = () => {
+    if (deviceChangeTimer) {
+      clearTimeout(deviceChangeTimer);
+      deviceChangeTimer = null;
+    }
+  };
+
+  const detachTrackEnded = (stream: MediaStream) => {
+    for (const track of stream.getAudioTracks()) {
+      try {
+        track.onended = null;
+      } catch {
+        // Ignore
+      }
+    }
+  };
+
+  const stopStreamTracks = (stream: MediaStream) => {
+    detachTrackEnded(stream);
+    for (const track of stream.getTracks()) {
+      try {
+        track.stop();
+      } catch {
+        // Ignore
+      }
+    }
+  };
+
+  const getPrimaryAudioDeviceId = (stream: MediaStream): string | null => {
+    const track = stream.getAudioTracks()[0];
+    if (!track || typeof track.getSettings !== 'function') return null;
+    try {
+      const id = track.getSettings()?.deviceId;
+      return typeof id === 'string' && id.length > 0 ? id : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const isStreamLive = (stream: MediaStream): boolean => {
+    const tracks = stream.getAudioTracks();
+    return tracks.length > 0 && tracks.some((t) => t.readyState === 'live');
+  };
+
+  const attachTrackEnded = (stream: MediaStream) => {
+    for (const track of stream.getAudioTracks()) {
+      track.onended = () => {
+        if (disposed || !options.isActive()) return;
+        void recover('track_ended');
+      };
+    }
+  };
+
+  const cleanup = () => {
+    if (disposed) return;
+    disposed = true;
+    clearDeviceChangeTimer();
+    detachTrackEnded(currentStream);
+    if (mediaDevices && typeof mediaDevices.removeEventListener === 'function') {
+      try {
+        mediaDevices.removeEventListener('devicechange', onDeviceChange);
+      } catch {
+        // Ignore
+      }
+    }
+  };
+
+  const recover = async (reason: MicDisconnectReason) => {
+    clearDeviceChangeTimer();
+    if (disposed || !options.isActive() || recovering) return;
+    if (!mediaDevices || typeof mediaDevices.getUserMedia !== 'function') {
+      cleanup();
+      options.onRecoveryFailed(new Error('Microphone capture is unavailable.'), reason);
+      return;
+    }
+    recovering = true;
+    try {
+      const nextStream = await mediaDevices.getUserMedia({
+        audio: { ...LIVE_MIC_AUDIO_CONSTRAINTS },
+      });
+      if (disposed || !options.isActive()) {
+        stopStreamTracks(nextStream);
+        return;
+      }
+      if (reason === 'devicechange' && isStreamLive(currentStream)) {
+        const prevDeviceId = getPrimaryAudioDeviceId(currentStream);
+        const nextDeviceId = getPrimaryAudioDeviceId(nextStream);
+        if (prevDeviceId && nextDeviceId && prevDeviceId === nextDeviceId) {
+          stopStreamTracks(nextStream);
+          return;
+        }
+      }
+      const prevStream = currentStream;
+      detachTrackEnded(prevStream);
+      currentStream = nextStream;
+      attachTrackEnded(nextStream);
+      await options.onStreamReplaced(nextStream, prevStream, reason);
+      stopStreamTracks(prevStream);
+    } catch (err) {
+      if (disposed || !options.isActive()) return;
+      cleanup();
+      options.onRecoveryFailed(err, reason);
+    } finally {
+      recovering = false;
+    }
+  };
+
+  const onDeviceChange = () => {
+    if (disposed || !options.isActive()) return;
+    clearDeviceChangeTimer();
+    deviceChangeTimer = setTimeout(() => {
+      deviceChangeTimer = null;
+      if (disposed || !options.isActive()) return;
+      void recover('devicechange');
+    }, debounceMs);
+  };
+
+  attachTrackEnded(currentStream);
+  if (mediaDevices && typeof mediaDevices.addEventListener === 'function') {
+    try {
+      mediaDevices.addEventListener('devicechange', onDeviceChange);
+    } catch {
+      // Ignore
+    }
+  }
+
+  return cleanup;
+}
 
 export function useLiveDuplexVoice(
   options: UseLiveDuplexVoiceOptions,
@@ -606,6 +828,7 @@ export function useLiveDuplexVoice(
     expiryTimer: ReturnType<typeof setTimeout> | null;
   } | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
+  const micDisconnectCleanupRef = useRef<(() => void) | null>(null);
 
   const audioDiagRef = useRef<{
     enqueuedChunks: number;
@@ -754,6 +977,12 @@ export function useLiveDuplexVoice(
     (isActive: boolean) => {
       if (!mountedRef.current) return;
       if (isActive) {
+        const hangupState: GracefulHangupState = {
+          pending: pendingGracefulHangupRef.current,
+          timer: gracefulHangupTimerRef.current,
+        };
+        syncGracefulHangupOnPlaybackTransition(hangupState, true, () => undefined);
+        gracefulHangupTimerRef.current = hangupState.timer;
         setStatus((prev) => (prev === 'listening' || prev === 'connecting' ? 'speaking' : prev));
       } else if (wsRef.current) {
         setStatus((prev) => (prev === 'speaking' ? 'listening' : prev));
@@ -763,18 +992,18 @@ export function useLiveDuplexVoice(
           }
           return prev;
         });
-        if (pendingGracefulHangupRef.current) {
-          if (gracefulHangupTimerRef.current) {
-            clearTimeout(gracefulHangupTimerRef.current);
+        const hangupState: GracefulHangupState = {
+          pending: pendingGracefulHangupRef.current,
+          timer: gracefulHangupTimerRef.current,
+        };
+        syncGracefulHangupOnPlaybackTransition(hangupState, false, () => {
+          gracefulHangupTimerRef.current = null;
+          if (pendingGracefulHangupRef.current) {
+            pendingGracefulHangupRef.current = false;
+            stopVoiceRef.current?.();
           }
-          gracefulHangupTimerRef.current = setTimeout(() => {
-            gracefulHangupTimerRef.current = null;
-            if (pendingGracefulHangupRef.current) {
-              pendingGracefulHangupRef.current = false;
-              stopVoiceRef.current?.();
-            }
-          }, 420);
-        }
+        });
+        gracefulHangupTimerRef.current = hangupState.timer;
       }
     },
     [scheduleAssistantFadeTimer],
@@ -933,6 +1162,11 @@ export function useLiveDuplexVoice(
     if (passiveMicCtxRef.current) {
       const ctx = passiveMicCtxRef.current;
       passiveMicCtxRef.current = null;
+      try {
+        ctx.onstatechange = null;
+      } catch {
+        // Ignore
+      }
       closeAudioContextTracked(ctx);
     }
   }, [closeAudioContextTracked]);
@@ -1042,9 +1276,19 @@ export function useLiveDuplexVoice(
         gracefulHangupTimerRef.current = null;
       }
 
+      if (micDisconnectCleanupRef.current) {
+        try {
+          micDisconnectCleanupRef.current();
+        } catch {
+          // Ignore
+        }
+        micDisconnectCleanupRef.current = null;
+      }
+
       if (mediaStreamRef.current) {
         for (const track of mediaStreamRef.current.getTracks()) {
           try {
+            track.onended = null;
             track.stop();
           } catch {
             // Ignore
@@ -1346,9 +1590,6 @@ export function useLiveDuplexVoice(
         let ctx: AudioContext;
         try {
           ctx = new AudioCtxCtor();
-          if (ctx.state !== 'running') {
-            void ctx.resume().catch(() => undefined);
-          }
         } catch (err) {
           releaseAllResources({ closeAudioContext: true });
           if (!mountedRef.current) return;
@@ -1365,18 +1606,15 @@ export function useLiveDuplexVoice(
           return;
         }
         fallbackCtxRef.current = ctx;
-        ctx.onstatechange = () => {
-          if (
+        attachAudioContextResumeGuard(ctx, {
+          isActive: () =>
             startEpochRef.current === myEpoch &&
             mountedRef.current &&
-            fallbackCtxRef.current === ctx
-          ) {
+            fallbackCtxRef.current === ctx,
+          onStateChange: () => {
             sendClientAudioDiag('ctx_state');
-            if (ctx.state !== 'running' && ctx.state !== 'closed') {
-              void ctx.resume().catch(() => undefined);
-            }
-          }
-        };
+          },
+        });
 
         // Attach 16 kHz mic capture IMMEDIATELY at t=0ms (before localhost loopback init) so
         // opening syllables spoken right after clicking the Spirit Orb are captured losslessly.
@@ -2045,6 +2283,67 @@ export function useLiveDuplexVoice(
         return;
       }
       mediaStreamRef.current = stream;
+      micDisconnectCleanupRef.current = attachMicDisconnectRecovery({
+        initialStream: stream,
+        mediaDevices: navigator.mediaDevices,
+        isActive: () => startEpochRef.current === myEpoch && mountedRef.current,
+        onStreamReplaced: async (nextStream, _prevStream, reason) => {
+          mediaStreamRef.current = nextStream;
+          if (transportModeRef.current === 'webrtc') {
+            if (webrtcClientRef.current) {
+              await webrtcClientRef.current.replaceLocalMediaStream(nextStream);
+            }
+            const pCtx = passiveMicCtxRef.current;
+            const pAnalyser = passiveMicAnalyserRef.current;
+            if (pCtx && pCtx.state !== 'closed' && pAnalyser) {
+              if (passiveMicSourceRef.current) {
+                try {
+                  passiveMicSourceRef.current.disconnect();
+                } catch {
+                  // Ignore
+                }
+              }
+              const nextPassiveSource = pCtx.createMediaStreamSource(nextStream);
+              nextPassiveSource.connect(pAnalyser);
+              passiveMicSourceRef.current = nextPassiveSource;
+            }
+          } else {
+            const fCtx = fallbackCtxRef.current;
+            if (fCtx && fCtx.state !== 'closed') {
+              if (micSourceRef.current) {
+                try {
+                  micSourceRef.current.disconnect();
+                } catch {
+                  // Ignore
+                }
+              }
+              const nextMicSource = fCtx.createMediaStreamSource(nextStream);
+              if (workletNodeRef.current) {
+                nextMicSource.connect(workletNodeRef.current);
+              }
+              if (legacyProcessorRef.current) {
+                nextMicSource.connect(legacyProcessorRef.current);
+              }
+              micSourceRef.current = nextMicSource;
+            }
+          }
+          sendClientAudioDiag('mic_recovered', `reason=${reason}`);
+        },
+        onRecoveryFailed: (err, reason) => {
+          if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+          sendClientAudioDiag('mic_disconnected', `reason=${reason}`);
+          releaseAllResources();
+          abortUnfinishedSpatialDeliverable();
+          setLiveCanvasActivity({ phase: 'idle' });
+          setStatus('error');
+          setVoiceLevel(0);
+          setActiveTransport(null);
+          setErrorCode('mic_disconnected');
+          setError(
+            err instanceof Error && err.message ? err.message : 'Microphone was disconnected.',
+          );
+        },
+      });
 
       if (useWebRtcPrimary) {
         webrtcReadyToListenRef.current = false;
@@ -2057,10 +2356,16 @@ export function useLiveDuplexVoice(
         if (AudioCtxCtor) {
           try {
             const pCtx = new AudioCtxCtor();
-            if (pCtx.state !== 'running') {
-              void pCtx.resume().catch(() => undefined);
-            }
             passiveMicCtxRef.current = pCtx;
+            attachAudioContextResumeGuard(pCtx, {
+              isActive: () =>
+                startEpochRef.current === myEpoch &&
+                mountedRef.current &&
+                passiveMicCtxRef.current === pCtx,
+              onStateChange: () => {
+                sendClientAudioDiag('passive_ctx_state');
+              },
+            });
             preRollBridge = new WebRtcPreRollAudioBridge({
               audioCtx: pCtx,
               rawMicStream: stream,
