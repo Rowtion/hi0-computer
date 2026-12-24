@@ -2869,6 +2869,270 @@ Exec={plain_bin} --foo %U
                 proc.kill()
                 proc.wait(timeout=5)
 
+    def test_auth_proxy_http11_keepalive_unix_pooling_and_per_request_auth(
+        self,
+    ) -> None:
+        import http.client
+        import socket
+
+        token_val = "keepalive-secret-token-abcdef012345"
+        sock_path = os.path.join(self.tmp.name, "pool_backend.sock")
+        seen_headers: list[dict[str, str]] = []
+        counts = {"tcp": 0, "unix": 0}
+
+        class CountingUnixServer(guest_launcher.ThreadingUnixStreamHTTPServer):
+            def get_request(self):
+                req = super().get_request()
+                counts["unix"] += 1
+                return req
+
+        class CountingProxyServer(guest_launcher.AuthProxyHTTPServer):
+            def get_request(self):
+                req = super().get_request()
+                counts["tcp"] += 1
+                return req
+
+        class BackendHandler(guest_launcher.Handler):
+            def do_GET(self) -> None:
+                if not self._authorize_request():
+                    return
+                seen_headers.append({k.lower(): v for k, v in self.headers.items()})
+                if self.path == "/close-me":
+                    self.close_connection = True
+                self._send_json(200, {"ok": True, "path": self.path})
+
+            def do_HEAD(self) -> None:
+                if not self._authorize_request():
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "42")
+                self.end_headers()
+
+        backend_srv = CountingUnixServer(sock_path, BackendHandler)
+        backend_srv.allowed_peer_uid = os.geteuid()
+        backend_thread = threading.Thread(target=backend_srv.serve_forever, daemon=True)
+        backend_thread.start()
+
+        proxy_srv = CountingProxyServer(
+            ("127.0.0.1", 0), guest_launcher.AuthProxyHandler
+        )
+        proxy_srv.backend_socket = sock_path
+        proxy_port = proxy_srv.server_address[1]
+        proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+        proxy_thread.start()
+
+        auth_headers = {"X-Hi0-Launcher-Token": token_val}
+        try:
+            with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": token_val}):
+                guest_launcher.reset_launcher_token_cache()
+                conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+                try:
+                    # 100 sequential /health requests reuse 1 TCP socket and 1 Unix socket
+                    for _ in range(100):
+                        conn.request("GET", "/health", headers=auth_headers)
+                        resp = conn.getresponse()
+                        body = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.version, 11)
+                        self.assertTrue(body["ok"])
+                    self.assertEqual(counts["tcp"], 1)
+                    self.assertEqual(counts["unix"], 1)
+                    self.assertEqual(len(seen_headers), 100)
+                    self.assertNotIn("x-hi0-launcher-token", seen_headers[-1])
+
+                    # Per-request token auth on the same persistent TCP connection
+                    conn.request("GET", "/health")
+                    resp_missing = conn.getresponse()
+                    _ = resp_missing.read()
+                    self.assertEqual(resp_missing.status, 403)
+
+                    conn.request(
+                        "GET",
+                        "/health",
+                        headers={"X-Hi0-Launcher-Token": "wrong-token"},
+                    )
+                    resp_wrong = conn.getresponse()
+                    _ = resp_wrong.read()
+                    self.assertEqual(resp_wrong.status, 403)
+
+                    conn.request("GET", "/health", headers=auth_headers)
+                    resp_ok = conn.getresponse()
+                    _ = resp_ok.read()
+                    self.assertEqual(resp_ok.status, 200)
+                    self.assertEqual(counts["tcp"], 1)
+                    self.assertEqual(counts["unix"], 1)
+
+                    # HEAD preserves backend Content-Length and keeps Unix socket pooled
+                    conn.request("HEAD", "/health", headers=auth_headers)
+                    resp_head = conn.getresponse()
+                    self.assertEqual(resp_head.read(), b"")
+                    self.assertEqual(resp_head.status, 200)
+                    self.assertEqual(resp_head.getheader("Content-Length"), "42")
+                    self.assertEqual(counts["unix"], 1)
+
+                    # Backend Connection: close discards the pooled Unix socket
+                    conn.request("GET", "/close-me", headers=auth_headers)
+                    resp_close = conn.getresponse()
+                    _ = resp_close.read()
+                    self.assertEqual(resp_close.status, 200)
+
+                    conn.request("GET", "/health", headers=auth_headers)
+                    resp_reopen = conn.getresponse()
+                    _ = resp_reopen.read()
+                    self.assertEqual(resp_reopen.status, 200)
+                    self.assertEqual(counts["unix"], 2)
+
+                    # SO_PEERCRED UID mismatch still rejected per request even on pooled socket
+                    if hasattr(socket, "SO_PEERCRED"):
+                        backend_srv.allowed_peer_uid = os.geteuid() + 1
+                        conn.request("GET", "/health", headers=auth_headers)
+                        resp_uid = conn.getresponse()
+                        _ = resp_uid.read()
+                        self.assertEqual(resp_uid.status, 403)
+                finally:
+                    conn.close()
+
+                # Closing proxy server drains and closes all idle pooled Unix sockets
+                pool = proxy_srv.backend_pool
+                self.assertIsNotNone(pool)
+                assert pool is not None
+                with pool._lock:
+                    pooled_socks = [c.sock for c, _ in pool._idle if c.sock is not None]
+                self.assertGreaterEqual(len(pooled_socks), 1)
+                proxy_srv.shutdown()
+                proxy_srv.server_close()
+                with pool._lock:
+                    self.assertEqual(len(pool._idle), 0)
+                for sock in pooled_socks:
+                    self.assertEqual(sock.fileno(), -1)
+        finally:
+            guest_launcher.reset_launcher_token_cache()
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+            backend_srv.shutdown()
+            backend_srv.server_close()
+
+    def test_auth_proxy_stale_unix_socket_retry_transfer_encoding_and_connect_teardown(
+        self,
+    ) -> None:
+        import contextlib
+        import http.client
+        import socket
+
+        token_val = "retry-secret-token-0123456789abcdef"
+        sock_path = os.path.join(self.tmp.name, "retry_backend.sock")
+        counts = {"unix": 0}
+        accepted_server_socks: list[socket.socket] = []
+
+        class CountingUnixServer(guest_launcher.ThreadingUnixStreamHTTPServer):
+            def get_request(self):
+                sock, addr = super().get_request()
+                counts["unix"] += 1
+                accepted_server_socks.append(sock)
+                return sock, addr
+
+        class HealthBackendHandler(guest_launcher.Handler):
+            def do_GET(self) -> None:
+                if not self._authorize_request():
+                    return
+                self._send_json(200, {"ok": True})
+
+        backend_srv = CountingUnixServer(sock_path, HealthBackendHandler)
+        backend_srv.allowed_peer_uid = os.geteuid()
+        backend_thread = threading.Thread(target=backend_srv.serve_forever, daemon=True)
+        backend_thread.start()
+
+        proxy_srv = guest_launcher.AuthProxyHTTPServer(
+            ("127.0.0.1", 0), guest_launcher.AuthProxyHandler
+        )
+        proxy_srv.backend_socket = sock_path
+        proxy_port = proxy_srv.server_address[1]
+        proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+        proxy_thread.start()
+
+        auth_headers = {"X-Hi0-Launcher-Token": token_val}
+        try:
+            with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": token_val}):
+                guest_launcher.reset_launcher_token_cache()
+                conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+                try:
+                    # First request populates the Unix connection pool
+                    conn.request("GET", "/health", headers=auth_headers)
+                    r1 = conn.getresponse()
+                    _ = r1.read()
+                    self.assertEqual(r1.status, 200)
+                    self.assertEqual(counts["unix"], 1)
+
+                    # Forcefully close the backend side of the idle pooled Unix socket
+                    self.assertEqual(len(accepted_server_socks), 1)
+                    with contextlib.suppress(OSError):
+                        accepted_server_socks[0].shutdown(socket.SHUT_RDWR)
+                    with contextlib.suppress(OSError):
+                        accepted_server_socks[0].close()
+
+                    # Next request transparently retries once on a fresh Unix socket
+                    conn.request("GET", "/health", headers=auth_headers)
+                    r2 = conn.getresponse()
+                    body2 = json.loads(r2.read().decode("utf-8"))
+                    self.assertEqual(r2.status, 200)
+                    self.assertTrue(body2["ok"])
+                    self.assertEqual(counts["unix"], 2)
+                finally:
+                    conn.close()
+
+                # Unsupported Transfer-Encoding returns 501 and closes the connection
+                with socket.create_connection(
+                    ("127.0.0.1", proxy_port), timeout=5
+                ) as s:
+                    s.sendall(
+                        (
+                            "POST /launch HTTP/1.1\r\n"
+                            "Host: 127.0.0.1\r\n"
+                            f"X-Hi0-Launcher-Token: {token_val}\r\n"
+                            "Transfer-Encoding: chunked\r\n"
+                            "\r\n"
+                            "2\r\n{}\r\n0\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    chunks = bytearray()
+                    while True:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.extend(chunk)
+                    raw_resp = chunks.decode("iso-8859-1")
+                    self.assertTrue(raw_resp.startswith("HTTP/1.1 501 "))
+                    self.assertIn("connection: close", raw_resp.lower())
+
+                # CONNECT error paths (403 forbidden target) close the connection cleanly
+                with socket.create_connection(
+                    ("127.0.0.1", proxy_port), timeout=5
+                ) as s:
+                    s.sendall(
+                        (
+                            "CONNECT /dev/tunnel/22 HTTP/1.1\r\n"
+                            "Host: 127.0.0.1\r\n"
+                            f"X-Hi0-Launcher-Token: {token_val}\r\n"
+                            "\r\n"
+                        ).encode("ascii")
+                    )
+                    chunks = bytearray()
+                    while True:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.extend(chunk)
+                    raw_connect_err = chunks.decode("iso-8859-1")
+                    self.assertTrue(raw_connect_err.startswith("HTTP/1.1 403 "))
+                    self.assertIn("connection: close", raw_connect_err.lower())
+        finally:
+            guest_launcher.reset_launcher_token_cache()
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+            backend_srv.shutdown()
+            backend_srv.server_close()
+
     def test_atspi_observe_budgets_modal_scans_and_caches_dbus_queries(self) -> None:
         import time as _time
 
