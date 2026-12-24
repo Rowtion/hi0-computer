@@ -118,6 +118,8 @@
   "desktop.launcher.manageTileAria": "{{title}} · 管理",
   "desktop.window.controlsAria": "窗口控制",
   "drawer.action.allowDomain": "允许",
+  "drawer.action.manageFirewall": "管理",
+  "drawer.action.manageFirewallAria": "打开网络与防火墙设置",
   "drawer.state.blockedDomain": "已拦截 {{domain}}",
   "desktop.launcher.emptyCategory": "此分类下暂无已装应用",
   "desktop.uninstall.title": "卸载「{{name}}」",
