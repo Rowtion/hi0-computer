@@ -32,6 +32,7 @@ $InstallDir = Join-Path $env:ProgramFiles 'Hi0'
 $RegKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hi0Computer_is1'
 $InstallDirRegKey = 'HKLM:\Software\Hi0Computer'
 $Hi0Exe = Join-Path $InstallDir 'Hi0.exe'
+$UpdaterExe = Join-Path $InstallDir 'hi0-updater.exe'
 $UninstallExe = Join-Path $InstallDir 'unins000.exe'
 $BundledNode = Join-Path $InstallDir 'runtime\node.exe'
 $BundledCli = Join-Path $InstallDir 'runtime\packages\wland-hub\dist\cli.js'
@@ -57,7 +58,7 @@ if ($installProc.ExitCode -ne 0) {
   throw "Inno Setup silent install failed with exit code $($installProc.ExitCode)"
 }
 
-foreach ($required in @($Hi0Exe, $UninstallExe, $BundledNode, $BundledCli, $BundledHi0Cli, $BundledMcp, $BundledConsole)) {
+foreach ($required in @($Hi0Exe, $UpdaterExe, $UninstallExe, $BundledNode, $BundledCli, $BundledHi0Cli, $BundledMcp, $BundledConsole)) {
   if (-not (Test-Path $required)) {
     throw "Expected installed file missing: $required"
   }
@@ -250,6 +251,9 @@ for ($i = 0; $i -lt 25; $i++) {
 }
 if (Test-Path $Hi0Exe) {
   throw "Hi0.exe still exists after uninstall: $Hi0Exe"
+}
+if (Test-Path $UpdaterExe) {
+  throw "hi0-updater.exe still exists after uninstall: $UpdaterExe"
 }
 if (Test-Path (Join-Path $InstallDir 'runtime')) {
   throw "runtime directory still exists after uninstall"
