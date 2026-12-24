@@ -235,6 +235,8 @@
   "idle.agentsLabel": "Connected agents",
   "idle.connectAgent": "Connect Agent",
   "idle.servicesLabel": "Running services",
+  "idle.latestRunLabel": "Latest run",
+  "idle.openActivity": "Open Activity",
   "idle.recentOutputsLabel": "Recent outputs",
   "idle.viewAllOutputs": "View all",
   "stream.openFullActivity": "Open full stream",

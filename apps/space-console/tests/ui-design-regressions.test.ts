@@ -1123,20 +1123,15 @@ test('v0.3.5 UI polish: SpaceIdleHome, StageLiveStreamStrip, full-screen Activit
     '../src/components/StageLiveStreamStrip'
   );
 
-  // SpaceIdleHome hides completely when visible=false and renders actions + agents + outputs when visible=true
+  // SpaceIdleHome hides completely when visible=false and renders workspace status + latest run without duplicate quick-action buttons or recent output cards
   const hiddenHome = renderToStaticMarkup(
     React.createElement(SpaceIdleHome, {
       visible: false,
       embedMode: false,
       connectedAgents: [],
       mcpClientsLoaded: true,
-      recentOutputs: [],
-      onLaunchBrowser: () => undefined,
-      onLaunchTerminal: () => undefined,
-      onOpenOutputs: () => undefined,
       onOpenActivity: () => undefined,
       onOpenMcpSettings: () => undefined,
-      onOpenOutputItem: () => undefined,
       onOpenServiceUrl: () => undefined,
     }),
   );
@@ -1148,29 +1143,125 @@ test('v0.3.5 UI polish: SpaceIdleHome, StageLiveStreamStrip, full-screen Activit
       embedMode: false,
       connectedAgents: [{ id: 'antigravity', name: 'Antigravity' }],
       mcpClientsLoaded: true,
-      recentOutputs: [
-        {
-          path: '/workspace/out/report.html',
-          name: 'report.html',
-          title: 'Daily Report',
-          area: 'out',
-          isDirectory: false,
-          size: 2048,
-          mtimeMs: Date.now(),
-        },
-      ],
-      onLaunchBrowser: () => undefined,
-      onLaunchTerminal: () => undefined,
-      onOpenOutputs: () => undefined,
+      latestRun: {
+        title: 'Refactored shell navigation',
+        stepCount: 4,
+        status: 'ok',
+      },
       onOpenActivity: () => undefined,
       onOpenMcpSettings: () => undefined,
-      onOpenOutputItem: () => undefined,
       onOpenServiceUrl: () => undefined,
     }),
   );
   assert.match(visibleHome, /hi0-idle-home__panel/);
   assert.match(visibleHome, /Antigravity/);
-  assert.match(visibleHome, /Daily Report/);
+  assert.match(visibleHome, /Refactored shell navigation/);
+  assert.match(visibleHome, /Open Activity/);
+  assert.doesNotMatch(visibleHome, /hi0-idle-home__actions/);
+  assert.doesNotMatch(visibleHome, /hi0-idle-home__outputs/);
+
+  // Embed mode hides host MCP agent controls inside SpaceIdleHome
+  const embedHome = renderToStaticMarkup(
+    React.createElement(SpaceIdleHome, {
+      visible: true,
+      embedMode: true,
+      connectedAgents: [{ id: 'claude-code', name: 'Claude Code' }],
+      mcpClientsLoaded: true,
+      latestRun: { title: 'Embedded run', stepCount: 2, status: 'ok' },
+      onOpenActivity: () => undefined,
+      onOpenMcpSettings: () => undefined,
+      onOpenServiceUrl: () => undefined,
+    }),
+  );
+  assert.doesNotMatch(embedHome, /Claude Code/);
+  assert.doesNotMatch(embedHome, /Connect Agent/);
+  assert.match(embedHome, /Embedded run/);
+
+  // Expanded Dynamic Island is stream-only (no tablist, no Outputs tab, no 12-item outputs list) with expand action
+  const { AgentActivityDrawer } = await import('../src/agent-island');
+  const expandedDrawerHtml = renderToStaticMarkup(
+    React.createElement(AgentActivityDrawer, {
+      open: true,
+      onOpenChange: () => undefined,
+      controlState: 'AGENT_CONTROL',
+      entries: [
+        {
+          actionId: 'e1',
+          client: 'claude-code',
+          userDisplayName: 'Claude Code',
+          tier: 'T1',
+          tool: 'hi0_execute',
+          summary: 'Running test suite',
+          phaseTitle: 'Running test suite',
+          status: 'running',
+          startedAt: Date.now(),
+          outputTail: '',
+        },
+      ],
+      recentOutputs: Array.from({ length: 14 }, (_, i) => ({
+        path: `/workspace/out/file-${i + 1}.txt`,
+        name: `file-${i + 1}.txt`,
+        area: 'out' as const,
+        isDirectory: false,
+        size: 128,
+        mtimeMs: Date.now(),
+      })),
+      recentClientCount: 1,
+      mcpClientsLoaded: true,
+      connectedAgentCount: 1,
+      blockedNotice: null,
+      onDismissBlocked: () => undefined,
+      onHandback: () => undefined,
+      onLockHuman: () => undefined,
+      onPauseAgent: () => undefined,
+      onOpenOutput: () => undefined,
+      onExpandWindow: () => undefined,
+    }),
+  );
+  assert.match(expandedDrawerHtml, /hi0-di-expanded__heading/);
+  assert.match(expandedDrawerHtml, /data-action="expand-activity"/);
+  assert.doesNotMatch(expandedDrawerHtml, /role="tablist"/);
+  assert.doesNotMatch(expandedDrawerHtml, /hi0-island__outputs-wrap/);
+  assert.doesNotMatch(expandedDrawerHtml, /file-1\.txt/);
+
+  // Hi0ActivityApp renders a clear overflow action when a run has more than 8 deliverables
+  const { Hi0ActivityApp } = await import('../src/native-apps/Hi0ActivityApp');
+  const tenDeliverables = Array.from({ length: 10 }, (_, idx) => ({
+    path: `/workspace/out/deliverable-${idx + 1}.md`,
+    title: `Deliverable ${idx + 1}`,
+  }));
+  const activityOverflowHtml = renderToStaticMarkup(
+    React.createElement(Hi0ActivityApp, {
+      entries: [
+        {
+          actionId: 'act-overflow-1',
+          traceId: 'trace-overflow-1',
+          client: 'claude-code',
+          userDisplayName: 'Claude Code',
+          tier: 'T1',
+          tool: 'hi0_execute',
+          summary: 'Generated 10 files',
+          status: 'ok',
+          startedAt: Date.now() - 1000,
+          finishedAt: Date.now(),
+          outputTail: '',
+          deliveredOutputs: tenDeliverables,
+        },
+      ],
+      recentOutputs: tenDeliverables.map((d) => ({
+        path: d.path,
+        name: d.path.split('/').pop()!,
+        title: d.title,
+        area: 'out' as const,
+        isDirectory: false,
+        size: 512,
+        mtimeMs: Date.now(),
+      })),
+      onOpenOutput: () => undefined,
+    }),
+  );
+  assert.match(activityOverflowHtml, /data-action="deliverables-overflow"/);
+  assert.match(activityOverflowHtml, /\+2 more files/);
 
   // StageLiveStreamStrip strips ANSI escapes, keeps last 2 lines, and falls back to command
   assert.deepEqual(

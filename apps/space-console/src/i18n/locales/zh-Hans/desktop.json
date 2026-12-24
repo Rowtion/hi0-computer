@@ -235,6 +235,8 @@
   "idle.agentsLabel": "已连接 Agent",
   "idle.connectAgent": "连接 Agent",
   "idle.servicesLabel": "运行中服务",
+  "idle.latestRunLabel": "最近运行",
+  "idle.openActivity": "打开活动",
   "idle.recentOutputsLabel": "最近产出",
   "idle.viewAllOutputs": "查看全部",
   "stream.openFullActivity": "查看完整执行流",

@@ -1,34 +1,26 @@
-import { memo, startTransition, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AnimatePresence,
-  LayoutGroup,
   m,
   useReducedMotion,
 } from 'motion/react';
 import type { ControlState } from '@hi0/protocol';
 import {
   ChevronDown,
-  ExternalLink,
-  FolderOpen,
   Hand,
   Lock,
   LockOpen,
   Maximize2,
   Play,
-  ShieldAlert,
   Square,
   X,
 } from 'lucide-react';
-import { openInFinder } from '../settings/space-types';
 import { MacScrollArea } from '../components/MacScrollArea';
-import { OutputFileIcon } from '../components/OutputFileIcon';
 import { t as i18nT, useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
-import { normalizeWorkspaceRel } from '../lib/outputs-model';
-import { formatByteSize } from '../native-apps/activity-helpers';
 import { useActivityEntries, useLiveHierarchies } from '../stores/activity-store';
 import { useHubStatusSelector } from '../stores/hub-status-store';
 import {
@@ -72,14 +64,12 @@ export interface AgentActivityDrawerProps {
   fullscreenOverlayActive?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  requestedTab?: { tab: 'stream' | 'outputs'; seq: number } | null;
   controlState: ControlState;
   controlLocked?: boolean;
   agentStageActive?: boolean;
   entries?: readonly LiveActivityEntry[];
   liveHierarchies?: readonly LiveActivityHierarchy[];
   recentOutputs: LiveWorkspaceOutput[];
-  unseenOutputsCount?: number;
   recentClientCount: number;
   mcpClientsLoaded?: boolean;
   connectedAgentCount?: number;
@@ -117,11 +107,8 @@ export interface AgentActivityDrawerProps {
   onPauseAgent?: () => void;
   onResumeAgent?: () => void;
   onOpenOutput: (path: string) => void;
-  onViewOutputs?: () => void;
-  onExpandWindow?: (initialView?: 'stream' | 'gallery') => void;
+  onExpandWindow?: (initialView?: 'stream') => void;
 }
-
-const DRAWER_FILE_PREVIEW_LIMIT = 12;
 
 export interface AmbientDynamicIslandVisibilityInput {
   ambientHidden?: boolean;
@@ -230,13 +217,11 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   fullscreenOverlayActive = false,
   open,
   onOpenChange,
-  requestedTab,
   controlState,
   controlLocked = false,
   agentStageActive = false,
   entries: entriesProp,
   recentOutputs,
-  unseenOutputsCount = 0,
   recentClientCount,
   mcpClientsLoaded = false,
   connectedAgentCount = 0,
@@ -265,40 +250,19 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   onPauseAgent,
   onResumeAgent,
   onOpenOutput,
-  onViewOutputs,
   onExpandWindow,
   liveHierarchies: liveHierarchiesProp,
 }: AgentActivityDrawerProps) {
-  const { t, tp, locale } = useI18n();
+  const { t, locale } = useI18n();
   const { notifyWarning } = useActionFeedback();
   const storeEntries = useActivityEntries();
   const storeHierarchies = useLiveHierarchies();
   const entries = entriesProp ?? storeEntries;
   const liveHierarchies = liveHierarchiesProp ?? storeHierarchies;
   const egressMode = useHubStatusSelector((s) => s.egressMode);
-  const [activeTab, setActiveTab] = useState<'stream' | 'outputs'>('stream');
   const [expandedView, setExpandedView] = useState<'activity' | 'connect'>('activity');
-  const [outputsMounted, setOutputsMounted] = useState(false);
   const [userFilter, setUserFilter] = useState<string>('all');
   const prevOpenRef = useRef(open);
-
-  useEffect(() => {
-    if (requestedTab) {
-      startTransition(() => {
-        setActiveTab(requestedTab.tab);
-      });
-      if (requestedTab.tab === 'outputs') {
-        setOutputsMounted(true);
-      }
-    }
-  }, [requestedTab]);
-
-  useEffect(() => {
-    if (open && activeTab === 'outputs') {
-      setOutputsMounted(true);
-      onViewOutputs?.();
-    }
-  }, [open, activeTab, recentOutputs, onViewOutputs]);
   const islandRef = useRef<HTMLDivElement>(null);
 
   const runningEntry = useMemo(
@@ -599,30 +563,6 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
     if (userFilter === 'all') return liveHierarchies;
     return liveHierarchies.filter((h) => (h.userId || h.client || 'admin') === userFilter);
   }, [liveHierarchies, userFilter]);
-
-  const latestChangedPaths = useMemo(() => {
-    const seen = new Set<string>();
-    const list: string[] = [];
-    for (const ent of entries) {
-      for (const p of ent.workspaceDiff ?? []) {
-        if (!seen.has(p)) {
-          seen.add(p);
-          list.push(p);
-        }
-      }
-    }
-    return list;
-  }, [entries]);
-
-  const userScopedOutputs = useMemo(() => {
-    if (userFilter === 'all') return recentOutputs;
-    return recentOutputs.filter((f) => f.ownerUserId === userFilter);
-  }, [recentOutputs, userFilter]);
-
-  const okStepCount = useMemo(
-    () => visibleEntries.filter((e) => e.status === 'ok').length,
-    [visibleEntries],
-  );
 
   const pillUser = runningEntry
     ? resolveUserMeta(runningEntry, t('activity.adminName'))
@@ -1072,62 +1012,29 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                   }}
                 >
                   <div className="hi0-di-expanded__bar">
-                    <LayoutGroup id="hi0-di-tabs">
-                      <div className="hi0-di-tabs" role="tablist" aria-label={t('drawer.viewSwitchAria')}>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={activeTab === 'stream'}
-                          className="hi0-di-tab"
-                          data-active={activeTab === 'stream'}
-                          onClick={() => startTransition(() => setActiveTab('stream'))}
-                        >
-                          {activeTab === 'stream' ? (
-                            <m.span
-                              layoutId="hi0-di-tab-thumb"
-                              className="hi0-di-tab__thumb"
-                              transition={
-                                reducedMotion
-                                  ? { duration: 0 }
-                                  : { type: 'spring', stiffness: 460, damping: 34, mass: 0.72 }
-                              }
-                              aria-hidden="true"
-                            />
-                          ) : null}
-                          <span className="hi0-di-tab__label">
-                            {visibleEntries.length > 0
-                              ? t('drawer.tab.streamCount', { count: visibleEntries.length })
-                              : t('drawer.tab.stream')}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={activeTab === 'outputs'}
-                          className="hi0-di-tab"
-                          data-active={activeTab === 'outputs'}
-                          onClick={() => startTransition(() => setActiveTab('outputs'))}
-                        >
-                          {activeTab === 'outputs' ? (
-                            <m.span
-                              layoutId="hi0-di-tab-thumb"
-                              className="hi0-di-tab__thumb"
-                              transition={
-                                reducedMotion
-                                  ? { duration: 0 }
-                                  : { type: 'spring', stiffness: 460, damping: 34, mass: 0.72 }
-                              }
-                              aria-hidden="true"
-                            />
-                          ) : null}
-                          <span className="hi0-di-tab__label">
-                            {unseenOutputsCount > 0
-                              ? t('drawer.tab.outputsCount', { count: unseenOutputsCount })
-                              : t('drawer.tab.outputs')}
-                          </span>
-                        </button>
-                      </div>
-                    </LayoutGroup>
+                    <div className="hi0-di-expanded__heading">
+                      <span
+                        className="hi0-di-status-dot"
+                        data-tone={
+                          isPaused || isLockedMode
+                            ? 'amber'
+                            : isUnconnectedSystem
+                              ? 'red'
+                              : 'ready'
+                        }
+                        aria-hidden="true"
+                      />
+                      <span className="hi0-di-expanded__title">
+                        {isVisuallyWorking || entries.length > 0
+                          ? pillUser.label
+                          : t('drawer.tab.stream')}
+                      </span>
+                      {visibleEntries.length > 0 ? (
+                        <span className="hi0-di-pill-badge">
+                          <RollingNumber value={String(visibleEntries.length)} />
+                        </span>
+                      ) : null}
+                    </div>
 
                     <div className="hi0-di-expanded__tools">
                       {isPaused && onResumeAgent ? (
@@ -1211,8 +1118,9 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                           <button
                             type="button"
                             className="hi0-di-micro-btn"
+                            data-action="expand-activity"
                             aria-label={t('drawer.action.expandTitle')}
-                            onClick={() => onExpandWindow(activeTab === 'outputs' ? 'gallery' : 'stream')}
+                            onClick={() => onExpandWindow('stream')}
                           >
                             <Maximize2 size={11.5} aria-hidden="true" />
                           </button>
@@ -1285,7 +1193,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                     </div>
                   ) : null}
 
-                  <div className="hi0-island__stream-only" hidden={activeTab !== 'stream'}>
+                  <div className="hi0-island__stream-only">
                     {filteredHierarchies.length > 0 ? (
                       <MacScrollArea
                         className="hi0-island__timeline-scroll"
@@ -1309,116 +1217,6 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                       <div className="hi0-island__empty">{t('drawer.emptyStream')}</div>
                     )}
                   </div>
-
-                  {outputsMounted ? (
-                    <div className="hi0-island__outputs-wrap" hidden={activeTab !== 'outputs'}>
-                      {visibleEntries.length > 0 ? (
-                        <div className="hi0-runcard__bar">
-                          <div className="hi0-runcard__stats">
-                            <span>{tp('drawer.meta.steps', visibleEntries.length)}</span>
-                            <span className="hi0-runcard__sep">·</span>
-                            <span>{t('drawer.meta.succeeded', { count: okStepCount })}</span>
-                            <span className="hi0-runcard__sep">·</span>
-                            <span>{tp('drawer.meta.outputs', userScopedOutputs.length)}</span>
-                          </div>
-                        </div>
-                      ) : null}
-
-                      {userScopedOutputs.length > 0 ? (
-                        <MacScrollArea
-                          className="hi0-outputs-scroll"
-                          onWheel={(ev) => ev.stopPropagation()}
-                        >
-                          <div className="hi0-outputs-body">
-                            <ul className="hi0-activity-outputs hi0-island__outputs-list">
-                              {userScopedOutputs.slice(0, DRAWER_FILE_PREVIEW_LIMIT).map((file) => {
-                                const isFresh = latestChangedPaths.includes(file.path);
-                                const relForFinder = normalizeWorkspaceRel(file.path);
-                                return (
-                                  <li key={file.path} className="hi0-activity-output" data-fresh={isFresh}>
-                                    <button
-                                      type="button"
-                                      className="hi0-activity-output__open"
-                                      title={t('drawer.openInHi0Title', { path: file.path })}
-                                      onClick={() => {
-                                        onOpenChange(false);
-                                        onOpenOutput(file.path);
-                                      }}
-                                    >
-                                      <OutputFileIcon name={file.name} isDirectory={file.isDirectory} size={13} />
-                                      <span className="hi0-activity-output__name" title={file.title || file.name}>
-                                        {file.title || file.name}
-                                      </span>
-                                      {file.ownerDisplayName ? (
-                                        <span className="hi0-user-pill hi0-user-pill--micro">
-                                          <span
-                                            className="hi0-user-pill__dot"
-                                            style={{ backgroundColor: file.ownerColor || '#64748b' }}
-                                            aria-hidden="true"
-                                          />
-                                          <span>{file.ownerDisplayName}</span>
-                                        </span>
-                                      ) : null}
-                                      <span className="hi0-activity-output__size">
-                                        {formatByteSize(file.size)}
-                                      </span>
-                                      <ExternalLink size={12} className="hi0-activity-output__ext" aria-hidden="true" />
-                                    </button>
-                                    {relForFinder ? (
-                                      <button
-                                        type="button"
-                                        className="hi0-activity-output__finder"
-                                        title={t('drawer.revealInFinder')}
-                                        aria-label={t('drawer.revealInFinderAria', {
-                                          name: file.title || file.name,
-                                        })}
-                                        onClick={() => {
-                                          void openInFinder(relForFinder).then((ok) => {
-                                            if (!ok) {
-                                              notifyWarning(
-                                                t('feedback.finderOpenFailed'),
-                                                file.title || file.name,
-                                              );
-                                            }
-                                          });
-                                        }}
-                                      >
-                                        <FolderOpen size={13} aria-hidden="true" />
-                                      </button>
-                                    ) : null}
-                                  </li>
-                                );
-                              })}
-                            </ul>
-
-                            {(() => {
-                              const shownCount = Math.min(userScopedOutputs.length, DRAWER_FILE_PREVIEW_LIMIT);
-                              const hiddenCount = Math.max(0, userScopedOutputs.length - shownCount);
-                              if (!onExpandWindow || (hiddenCount === 0 && userScopedOutputs.length < 3)) {
-                                return null;
-                              }
-                              return (
-                                <button
-                                  type="button"
-                                  className="hi0-island__expand-more"
-                                  onClick={() => onExpandWindow('gallery')}
-                                >
-                                  <span>
-                                    {hiddenCount > 0
-                                      ? tp('drawer.expandMoreOutputs', hiddenCount)
-                                      : t('drawer.expandOutputs')}
-                                  </span>
-                                  <Maximize2 size={12} aria-hidden="true" />
-                                </button>
-                              );
-                            })()}
-                          </div>
-                        </MacScrollArea>
-                      ) : (
-                        <div className="hi0-island__empty">{t('drawer.emptyOutputs')}</div>
-                      )}
-                    </div>
-                  ) : null}
 
                   {isUnconnectedSystem && hasHistoryOrOutputs ? (
                     <div className="hi0-di-history-connect-banner" role="status">
