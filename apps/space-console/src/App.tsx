@@ -57,6 +57,7 @@ import type { ViewportObstacleBox } from './components/spatial-browser-canvas';
 import { extOfName, normalizeWorkspaceRel } from './native-apps/activity-helpers';
 import { formatActivitySummary, type LocalizableActivitySummary } from './lib/activity-summary';
 import { isWindowsDesktopShell } from './lib/host-platform';
+import type { SpaceUploadBatchResult } from './lib/space-upload';
 import {
   computeMaxOutputMtimeMs,
   countUnseenOutputs,
@@ -94,9 +95,11 @@ import {
 import { classifyWorkspaceFile, isImageFile } from './lib/file-types';
 import type { OnboardingSetupStep, ThemePreference } from './onboarding/Hi0Onboarding';
 import {
+  fetchSpaceWithRetry,
   resolveInitialOnboardingGate,
-  resolveOnboardingFromServer,
+  runOnboardingProbe,
   type OnboardingGateState,
+  type OnboardingStatusProbe,
 } from './onboarding/onboarding-gate';
 import {
   BUILTIN_AGENT_META,
@@ -372,73 +375,44 @@ export function App() {
     [setOsOnboardingOpen],
   );
 
-  // Resolve port-independent onboarding completion against Hub `/api/space` + `/api/status`
+  // Resolve port-independent onboarding completion against unauthenticated Hub `/api/status`
   // before ever rendering first-run onboarding, so upgrades across Hub ports (e.g. 17700 -> 1108)
-  // or fresh browser visits never flash or trap already-configured users in onboarding.
+  // or fresh browser visits never flash or trap already-configured users in onboarding, while
+  // waiting through slow cold-boot WSL2 diagnostics without prematurely falling back to `done`.
   useEffect(() => {
     if (embedMode || onboardingGate !== 'checking') return;
     let cancelled = false;
     let retryTimer: number | null = null;
-    let attempts = 0;
 
-    const probe = async () => {
-      attempts += 1;
-      try {
-        const [space, status] = await Promise.all([
-          hubFetch('/api/space').then((r) =>
-            r.ok ? (r.json() as Promise<{ ok?: boolean; initialized?: boolean }>) : null,
-          ),
-          hubFetch('/api/status').then((r) =>
-            r.ok
-              ? (r.json() as Promise<{
-                  ok?: boolean;
-                  vm?: { waylandReady?: boolean; vmRunning?: boolean };
-                  bootstrap?: { phase?: string; ready?: boolean; imagePresent?: boolean | null };
-                }>)
-              : null,
-          ),
-        ]);
-        if (cancelled) return;
-        const decision = resolveOnboardingFromServer({ space, status });
-        if (decision === 'skip') {
-          try {
-            localStorage.setItem('hi0.onboarding.v1.done', 'true');
-          } catch {
-            // Ignore storage errors
-          }
-          setOnboardingGate('done');
-          return;
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        retryTimer = window.setTimeout(() => {
+          retryTimer = null;
+          resolve();
+        }, ms);
+      });
+
+    void runOnboardingProbe({
+      fetchStatus: async () => {
+        const res = await hubFetch('/api/status');
+        return res.ok ? ((await res.json()) as OnboardingStatusProbe) : null;
+      },
+      sleep,
+      isCancelled: () => cancelled,
+    }).then((decision) => {
+      if (cancelled || decision === 'cancelled') return;
+      if (decision === 'skip') {
+        try {
+          localStorage.setItem('hi0.onboarding.v1.done', 'true');
+        } catch {
+          // Ignore storage errors
         }
-        if (decision === 'open') {
-          setOnboardingGate('open');
-          return;
-        }
-        if (attempts < 12) {
-          retryTimer = window.setTimeout(() => void probe(), 180);
-        } else {
-          // If Hub already has an initialized space and bootstrap is still checking/idle, don't trap in onboarding
-          if (space?.ok && space.initialized) {
-            try {
-              localStorage.setItem('hi0.onboarding.v1.done', 'true');
-            } catch {
-              // Ignore storage errors
-            }
-            setOnboardingGate('done');
-          } else {
-            setOnboardingGate('open');
-          }
-        }
-      } catch {
-        if (cancelled) return;
-        if (attempts < 12) {
-          retryTimer = window.setTimeout(() => void probe(), 250);
-        } else {
-          setOnboardingGate('done');
-        }
+        setOnboardingGate('done');
+      } else {
+        setOnboardingGate('open');
       }
-    };
+    });
 
-    void probe();
     return () => {
       cancelled = true;
       if (retryTimer !== null) window.clearTimeout(retryTimer);
@@ -453,6 +427,7 @@ export function App() {
   const controlState = hubStatus.controlState;
   const controlLocked = hubStatus.controlLocked;
   const waitingExternalTakeover = hubStatus.waitingExternalTakeover;
+  const externalTakeoverDeadlineAt = hubStatus.externalTakeoverDeadlineAt;
   const waylandReady = hubStatus.waylandReady;
   const vmRunning = hubStatus.vmRunning;
   const bootstrapIssue = hubStatus.bootstrapIssue;
@@ -688,6 +663,73 @@ export function App() {
     },
     [],
   );
+
+  const handleSpaceFilesUploaded = useCallback(
+    (result: SpaceUploadBatchResult) => {
+      const { uploaded, failed } = result;
+      if (uploaded.length === 0 && failed.length === 0) return;
+      const toastId = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+      if (failed.length === 0) {
+        const title =
+          uploaded.length === 1
+            ? t('outputs.upload.toastSavedTitle')
+            : t('outputs.upload.toastSavedManyTitle', { count: uploaded.length });
+        const body =
+          uploaded.length <= 3
+            ? uploaded.map((f) => f.path).join(', ')
+            : `${uploaded.slice(0, 2).map((f) => f.path).join(', ')} (+${uploaded.length - 2})`;
+        pushDesktopToast({
+          id: toastId,
+          title,
+          body,
+          tone: 'success',
+          createdAt: new Date().toISOString(),
+        });
+        return;
+      }
+
+      if (uploaded.length === 0) {
+        const first = failed[0];
+        const body =
+          failed.length === 1 && first
+            ? `${first.filename}: ${first.error}`
+            : failed
+                .slice(0, 2)
+                .map((f) => `${f.filename}: ${f.error}`)
+                .join(' · ');
+        pushDesktopToast(
+          {
+            id: toastId,
+            title: t('outputs.upload.toastFailedTitle'),
+            body,
+            tone: 'warning',
+            createdAt: new Date().toISOString(),
+          },
+          7500,
+        );
+        return;
+      }
+
+      const firstErr = failed[0];
+      pushDesktopToast(
+        {
+          id: toastId,
+          title: t('outputs.upload.toastPartialTitle', {
+            uploaded: uploaded.length,
+            total: uploaded.length + failed.length,
+          }),
+          body: firstErr
+            ? `${uploaded[0]?.path ?? ''} · ${firstErr.filename}: ${firstErr.error}`
+            : uploaded.map((f) => f.path).join(', '),
+          tone: 'warning',
+          createdAt: new Date().toISOString(),
+        },
+        7500,
+      );
+    },
+    [pushDesktopToast, t],
+  );
   const [launchingIds, setLaunchingIds] = useState<ReadonlySet<string>>(() => new Set());
   const launchTimersRef = useRef<Map<string, number>>(new Map());
   const prevWindowCountRef = useRef(0);
@@ -765,6 +807,7 @@ export function App() {
   const managedAgent = useManagedAgent(!embedMode);
   const desktopCustom = useDesktopCustomization(!embedMode);
   const [, setLiveVoiceActive] = useState(false);
+  const [autoStartVoiceSeq, setAutoStartVoiceSeq] = useState(0);
   const [browserCanvasSummary, setBrowserCanvasSummary] = useState<ActiveBrowserCanvasSummary>({
     tabCount: 0,
     minimized: false,
@@ -892,31 +935,34 @@ export function App() {
     let cancelled = false;
     let retryTimer: number | null = null;
 
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        retryTimer = window.setTimeout(() => {
+          retryTimer = null;
+          resolve();
+        }, ms);
+      });
+
     const checkSpace = async () => {
-      try {
-        const res = await hubFetch('/api/space');
-        if (cancelled) return;
-        if (!res.ok) return;
-        const data = (await res.json()) as SpaceStatusResponse;
-        if (cancelled || !data.ok) return;
-        if (data.spaceDir) setHubWorkspaceDir(data.spaceDir);
-        if (!data.initialized) {
-          setOnboardingDefaultDir(data.defaultSpaceDir || data.spaceDir);
-          if (!embedMode) {
-            setOsOnboardingOpen(true);
-            try {
-              localStorage.removeItem('hi0.onboarding.v1.done');
-            } catch {
-              // Ignore storage errors
-            }
+      const data = await fetchSpaceWithRetry<SpaceStatusResponse>({
+        fetchSpace: () => hubFetch('/api/space'),
+        sleep,
+        isCancelled: () => cancelled,
+      });
+      if (cancelled || !data?.ok) return;
+      if (data.spaceDir) setHubWorkspaceDir(data.spaceDir);
+      if (!data.initialized) {
+        setOnboardingDefaultDir(data.defaultSpaceDir || data.spaceDir);
+        if (!embedMode) {
+          setOsOnboardingOpen(true);
+          try {
+            localStorage.removeItem('hi0.onboarding.v1.done');
+          } catch {
+            // Ignore storage errors
           }
-        } else {
-          setOnboardingDefaultDir(null);
         }
-      } catch {
-        if (!cancelled) {
-          retryTimer = window.setTimeout(() => void checkSpace(), 1500);
-        }
+      } else {
+        setOnboardingDefaultDir(null);
       }
     };
 
@@ -993,10 +1039,24 @@ export function App() {
                 triggerBuildReloadIfVisible();
               }
             }
+            const incomingDeadline =
+              msg.state === 'AWAITING_HUMAN' && msg.takeover && 'deadlineAt' in msg.takeover
+                ? typeof msg.takeover.deadlineAt === 'number' &&
+                  Number.isFinite(msg.takeover.deadlineAt)
+                  ? msg.takeover.deadlineAt
+                  : null
+                : undefined;
             setHubControlPatch({
               controlState: msg.state,
               controlLocked: Boolean(msg.locked),
-              ...(msg.state !== 'AWAITING_HUMAN' ? { waitingExternalTakeover: false } : {}),
+              ...(msg.state !== 'AWAITING_HUMAN'
+                ? { waitingExternalTakeover: false, externalTakeoverDeadlineAt: null }
+                : incomingDeadline !== undefined
+                  ? {
+                      waitingExternalTakeover: incomingDeadline !== null,
+                      externalTakeoverDeadlineAt: incomingDeadline,
+                    }
+                  : {}),
             });
             if (msg.state !== 'AWAITING_HUMAN') {
               setTakeoverReason(null);
@@ -3171,6 +3231,7 @@ export function App() {
         floatingObstacleRect={orbObstacleRect}
         highlightedSourceUrl={hoveredStageUrl}
         spatialTaskWindow={spatialTaskWindowData}
+        onFilesUploaded={handleSpaceFilesUploaded}
         onWindowsChange={(list) => {
           setWindows((prev) => (shallowEqualWindows(prev, list) ? prev : list));
           if (list.length < prevWindowCountRef.current) {
@@ -3204,6 +3265,7 @@ export function App() {
                 takeoverReason={takeoverReason}
                 externalClient={recentExternalClient}
                 externalWaiting={waitingExternalTakeover}
+                deadlineAt={externalTakeoverDeadlineAt}
                 onResumed={(mode) => {
                   setTakeoverReason(null);
                   if (mode === 'external_ready') {
@@ -3219,6 +3281,10 @@ export function App() {
                       createdAt: new Date().toISOString(),
                     });
                   }
+                  void refreshStatus();
+                }}
+                onCancelled={() => {
+                  setTakeoverReason(null);
                   void refreshStatus();
                 }}
               />
@@ -3325,6 +3391,7 @@ export function App() {
             onNeedsYouCountChange={setIslandNeedsYouCount}
             takeoverReason={takeoverReason}
             blockedNotice={blockedNotice}
+            onOpenNetworkSettings={() => openSettingsAt('network')}
             onDismissBlocked={() => setBlockedNotice(null)}
             onHandback={handleHandback}
             onLockHuman={handleLockHuman}
@@ -3419,6 +3486,7 @@ export function App() {
         heartbeat={managedAgent.stageHeartbeat}
         sidecarStream={managedAgent.stageSidecar}
         requestedStage={orbRequestedStage}
+        autoStartVoiceSeq={autoStartVoiceSeq}
         onObstacleRectChange={handleOrbObstacleRectChange}
         onDismissSidecar={(queryId) => managedAgent.dismissSidecar(queryId)}
         lastError={managedAgent.lastError}
@@ -3818,6 +3886,7 @@ export function App() {
           openQuickLook(relPath, siblings, originRect)
         }
         onOpenHostFileManager={() => void handleOpenSpaceFinder()}
+        onFilesUploaded={handleSpaceFilesUploaded}
         onOpenMcpSettings={() => openSettingsAt('mcp')}
         onOpenAgentSettings={() => openSettingsAt('agent')}
       />
@@ -3863,6 +3932,7 @@ export function App() {
             resetting={resetting}
             onResetVm={() => void handleResetVm()}
             workspaceDir={workspaceDir}
+            egressMode={hubStatus.egressMode}
             vmResources={vmResources}
             vmGpu={vmGpu}
             onAgentChanged={() => {
@@ -3952,6 +4022,21 @@ export function App() {
               void refreshMcpClients();
               void refreshStatus();
               void managedAgent.refreshStatus();
+            }}
+            onStartVoiceSession={() => {
+              try {
+                localStorage.setItem('hi0.onboarding.v1.done', 'true');
+              } catch {
+                // Ignore
+              }
+              setDesktopRevealing(true);
+              window.setTimeout(() => setDesktopRevealing(false), 640);
+              setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
+              setOsOnboardingOpen(false);
+              void refreshMcpClients();
+              void refreshStatus();
+              void managedAgent.refreshStatus();
+              setAutoStartVoiceSeq((prev) => prev + 1);
             }}
             onClose={() => {
               setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));

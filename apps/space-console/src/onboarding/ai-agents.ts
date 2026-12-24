@@ -26,13 +26,46 @@ export interface HostMcpClientStatus {
   userId: string;
   transport: 'http' | 'stdio';
   detected: boolean;
+  /** True when the local client config file has a valid hi0 MCP entry matching this Hub. */
+  configured?: boolean;
+  /** Backward-compatible alias for `configured` (local config file installed). */
   connected: boolean;
+  /** True when the Hub has recorded a live MCP handshake (`lastSeenAt` present). */
+  liveHandshake?: boolean;
+  /** Epoch ms timestamp of the last live MCP request from this client, or null. */
+  lastSeenAt?: number | null;
   needsUpgrade?: boolean;
   configuredHubUrl?: string;
   serverName: string;
   configPath: string;
   endpoint: string;
   manualCommand: string;
+}
+
+export type AgentConnectionState = 'not_connected' | 'awaiting_handshake' | 'connected';
+
+export function isBuiltinClientConfigured(
+  client: Pick<HostMcpClientStatus, 'configured' | 'connected'>,
+): boolean {
+  return Boolean(client.configured ?? client.connected);
+}
+
+export function isBuiltinClientLiveConnected(
+  client: Pick<HostMcpClientStatus, 'liveHandshake' | 'lastSeenAt'>,
+  userLastSeenAt?: number | null,
+): boolean {
+  if (typeof client.liveHandshake === 'boolean') return client.liveHandshake;
+  const seen = client.lastSeenAt ?? userLastSeenAt ?? null;
+  return Boolean(seen);
+}
+
+export function resolveBuiltinClientState(
+  client: Pick<HostMcpClientStatus, 'configured' | 'connected' | 'liveHandshake' | 'lastSeenAt'>,
+  userLastSeenAt?: number | null,
+): AgentConnectionState {
+  if (isBuiltinClientLiveConnected(client, userLastSeenAt)) return 'connected';
+  if (isBuiltinClientConfigured(client)) return 'awaiting_handshake';
+  return 'not_connected';
 }
 
 export interface BuiltinAgentMeta {
@@ -68,7 +101,7 @@ export const BUILTIN_AGENT_META: Record<BuiltinClientId, BuiltinAgentMeta> = {
     connectHintKey: 'onboarding.agents.connectHint.restart',
   },
   cursor: {
-    name: 'Grok Build',
+    name: 'Cursor',
     avClass: 'hi0-ob-av-dark',
     iconUrl: cursorIconUrl,
     invertIcon: true,

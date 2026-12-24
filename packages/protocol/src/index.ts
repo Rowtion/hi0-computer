@@ -99,6 +99,7 @@ export type HubServerEvent =
         windowId: string;
         kind: TakeoverKind;
         reason: string;
+        deadlineAt?: number | null;
       };
     }
   | {

@@ -28,6 +28,7 @@ export interface HubStatusPayload {
     locked?: boolean;
   };
   waitingExternalTakeover?: boolean;
+  externalTakeoverDeadlineAt?: number | null;
   vm?: {
     runtime?: string;
     vmName?: string;
@@ -61,6 +62,7 @@ export interface HubStatusSnapshot {
   controlState: ControlState;
   controlLocked: boolean;
   waitingExternalTakeover: boolean;
+  externalTakeoverDeadlineAt: number | null;
   vmRunning: boolean;
   waylandReady: boolean;
   bootstrapPhase: string | null;
@@ -108,6 +110,7 @@ let snapshot: HubStatusSnapshot = {
   controlState: 'AGENT_CONTROL',
   controlLocked: false,
   waitingExternalTakeover: false,
+  externalTakeoverDeadlineAt: null,
   vmRunning: false,
   waylandReady: false,
   bootstrapPhase: null,
@@ -211,6 +214,7 @@ function shallowEqualBootstrapIssue(
   return (
     a.phase === b.phase &&
     a.runtimeEngine === b.runtimeEngine &&
+    Boolean(a.needsReboot) === Boolean(b.needsReboot) &&
     a.error === b.error &&
     a.errorCode === b.errorCode &&
     a.containerDownloadUrl === b.containerDownloadUrl
@@ -270,14 +274,20 @@ export function setHubControlPatch(patch: {
   controlState?: ControlState;
   controlLocked?: boolean;
   waitingExternalTakeover?: boolean;
+  externalTakeoverDeadlineAt?: number | null;
 }): void {
   const nextState = patch.controlState ?? snapshot.controlState;
   const nextLocked = patch.controlLocked ?? snapshot.controlLocked;
   const nextWaiting = patch.waitingExternalTakeover ?? snapshot.waitingExternalTakeover;
+  const nextDeadlineAt =
+    patch.externalTakeoverDeadlineAt !== undefined
+      ? patch.externalTakeoverDeadlineAt
+      : snapshot.externalTakeoverDeadlineAt;
   if (
     snapshot.controlState === nextState &&
     snapshot.controlLocked === nextLocked &&
-    snapshot.waitingExternalTakeover === nextWaiting
+    snapshot.waitingExternalTakeover === nextWaiting &&
+    snapshot.externalTakeoverDeadlineAt === nextDeadlineAt
   ) {
     return;
   }
@@ -286,11 +296,12 @@ export function setHubControlPatch(patch: {
     controlState: nextState,
     controlLocked: nextLocked,
     waitingExternalTakeover: nextWaiting,
+    externalTakeoverDeadlineAt: nextDeadlineAt,
   };
   emit();
 }
 
-function applyHubStatusPayload(data: HubStatusPayload): void {
+export function applyHubStatusPayload(data: HubStatusPayload): void {
   if (data.ok === false) return;
   const vm = data.vm;
   const nextControlState = data.control?.state ?? snapshot.controlState;
@@ -300,6 +311,13 @@ function applyHubStatusPayload(data: HubStatusPayload): void {
     data.waitingExternalTakeover !== undefined
       ? Boolean(data.waitingExternalTakeover)
       : snapshot.waitingExternalTakeover;
+  const nextExternalTakeoverDeadlineAt =
+    data.externalTakeoverDeadlineAt !== undefined
+      ? typeof data.externalTakeoverDeadlineAt === 'number' &&
+        Number.isFinite(data.externalTakeoverDeadlineAt)
+        ? data.externalTakeoverDeadlineAt
+        : null
+      : snapshot.externalTakeoverDeadlineAt;
   const nextVmRunning = vm?.vmRunning !== undefined ? Boolean(vm.vmRunning) : snapshot.vmRunning;
   const nextWaylandReady =
     vm?.waylandReady !== undefined ? Boolean(vm.waylandReady) : snapshot.waylandReady;
@@ -344,6 +362,7 @@ function applyHubStatusPayload(data: HubStatusPayload): void {
       ? {
           phase: data.bootstrap.phase,
           runtimeEngine: data.bootstrap.runtimeEngine,
+          needsReboot: Boolean(data.bootstrap.needsReboot),
           error: data.bootstrap.error ?? null,
           errorCode: data.bootstrap.errorCode ?? null,
           containerDownloadUrl: data.bootstrap.containerDownloadUrl,
@@ -372,6 +391,7 @@ function applyHubStatusPayload(data: HubStatusPayload): void {
     snapshot.controlState !== nextControlState ||
     snapshot.controlLocked !== nextControlLocked ||
     snapshot.waitingExternalTakeover !== nextWaitingExternal ||
+    snapshot.externalTakeoverDeadlineAt !== nextExternalTakeoverDeadlineAt ||
     snapshot.vmRunning !== nextVmRunning ||
     snapshot.waylandReady !== nextWaylandReady ||
     snapshot.bootstrapPhase !== nextBootstrapPhase ||
@@ -393,6 +413,7 @@ function applyHubStatusPayload(data: HubStatusPayload): void {
     controlState: nextControlState,
     controlLocked: nextControlLocked,
     waitingExternalTakeover: nextWaitingExternal,
+    externalTakeoverDeadlineAt: nextExternalTakeoverDeadlineAt,
     vmRunning: nextVmRunning,
     waylandReady: nextWaylandReady,
     bootstrapPhase: nextBootstrapPhase,
@@ -489,7 +510,7 @@ function subscribe(listener: () => void): () => void {
   };
 }
 
-function getHubStatusSnapshot(): HubStatusSnapshot {
+export function getHubStatusSnapshot(): HubStatusSnapshot {
   return snapshot;
 }
 

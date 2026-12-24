@@ -91,6 +91,20 @@ const DATA_EXTS = new Set([
   '.db',
   '.feather',
 ]);
+export const BINARY_OFFICE_EXTS = new Set([
+  '.pdf',
+  '.docx',
+  '.doc',
+  '.pptx',
+  '.ppt',
+  '.odt',
+  '.xlsx',
+  '.xls',
+  '.ods',
+  '.parquet',
+  '.sqlite',
+  '.db',
+]);
 
 const PREVIEW_EXTS = new Set<string>([
   ...IMAGE_EXTS,

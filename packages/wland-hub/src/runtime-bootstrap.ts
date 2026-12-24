@@ -180,6 +180,28 @@ function sanitizeFileStem(value: string): string {
   return value.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'hi0-runtime';
 }
 
+function formatErrorMessage(err: unknown): string {
+  if (err instanceof Error) {
+    return err.message || err.name || '未知错误';
+  }
+  if (typeof err === 'string') {
+    return err.trim() || '未知错误';
+  }
+  if (err === null || err === undefined) {
+    return '未知错误';
+  }
+  if (
+    typeof err === 'object' &&
+    'message' in err &&
+    typeof (err as { message?: unknown }).message === 'string'
+  ) {
+    const msg = (err as { message: string }).message.trim();
+    if (msg) return msg;
+  }
+  const str = String(err);
+  return str && str !== '[object Object]' ? str : '未知错误';
+}
+
 export function computeRuntimeDiskPreflightBytes(params: {
   sizeBytes: number;
   isGzip: boolean;
@@ -330,7 +352,12 @@ export class RuntimeBootstrapManager {
 
     const hostPlatform = getHostPlatform();
     const runtimeEngine: VmRuntimeKind =
-      this.driver.runtime ?? (hostPlatform === 'win32' ? 'wsl2' : 'apple-container');
+      this.driver.runtime ??
+      (hostPlatform === 'win32'
+        ? 'wsl2'
+        : hostPlatform === 'darwin'
+          ? 'apple-container'
+          : 'docker');
     const runtimeImageFormat: 'oci' | 'wsl-rootfs' =
       this.driver.imageFormat ?? (runtimeEngine === 'wsl2' ? 'wsl-rootfs' : 'oci');
     const guestArch: GuestArch = this.driver.guestArch ?? getDefaultGuestArch();
@@ -545,58 +572,94 @@ export class RuntimeBootstrapManager {
     gen: number,
   ): Promise<RuntimeBootstrapSnapshot> {
     const isStale = () => signal.aborted || gen !== this.runGeneration;
-    if (this.state.phase !== 'need_container_cli') {
-      this.patch({
-        phase: 'checking',
-        ready: false,
-        downloadedBytes: 0,
-        totalBytes: 0,
-        percent: 0,
-        error: null,
-        errorCode: null,
-        canRetry: false,
-        speedBps: 0,
-        etaSec: null,
-      });
-    }
-
-    // 1. Check container/VM engine availability
-    const diag: EngineDiagnostics = this.driver.getEngineDiagnostics
-      ? await this.driver.getEngineDiagnostics()
-      : { available: await this.driver.checkContainerCli() };
-    const hasCli = diag.available;
-    if (isStale()) return this.getSnapshot();
-    const engineLabel = engineDisplayName(this.state.runtimeEngine);
-    this.patch({ containerCliInstalled: hasCli, needsReboot: Boolean(diag.needsReboot) });
-    if (!hasCli) {
-      this.patch({
-        phase: 'need_container_cli',
-        error: diag.message || `未检测到 ${engineLabel} 隔离引擎，请先安装后再继续。`,
-        errorCode: 'CONTAINER_CLI_MISSING',
-        canRetry: true,
-      });
-      return this.getSnapshot();
-    }
-
-    // 2. Ensure container/VM engine is started & initialized
-    this.patch({ phase: 'starting_engine' });
     try {
-      await this.driver.ensureSystemStarted();
-    } catch (err) {
-      this.patch({
-        phase: 'error',
-        error: `启动 ${engineLabel} 引擎失败：${(err as Error).message}`,
-        errorCode: 'ENGINE_START_FAILED',
-        canRetry: true,
-      });
-      return this.getSnapshot();
-    }
-    if (isStale()) return this.getSnapshot();
+      if (this.state.phase !== 'need_container_cli') {
+        this.patch({
+          phase: 'checking',
+          ready: false,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          percent: 0,
+          error: null,
+          errorCode: null,
+          canRetry: false,
+          speedBps: 0,
+          etaSec: null,
+        });
+      }
 
-    // 3. Check local image presence & offline-safe remote manifest freshness
-    const imageExists = await this.driver.hasImage(this.driver.image);
-    if (isStale()) return this.getSnapshot();
-    this.patch({ imagePresent: imageExists });
+      const engineLabel = engineDisplayName(this.state.runtimeEngine);
+
+      // 1. Check container/VM engine availability
+      let diag: EngineDiagnostics;
+      try {
+        diag = this.driver.getEngineDiagnostics
+          ? await this.driver.getEngineDiagnostics()
+          : { available: await this.driver.checkContainerCli() };
+      } catch (err) {
+        if (isStale()) return this.getSnapshot();
+        this.patch({
+          phase: 'error',
+          ready: false,
+          error: `检测 ${engineLabel} 引擎失败：${formatErrorMessage(err)}`,
+          errorCode: 'ENGINE_START_FAILED',
+          canRetry: true,
+          speedBps: 0,
+          etaSec: null,
+        });
+        return this.getSnapshot();
+      }
+      const hasCli = diag.available;
+      if (isStale()) return this.getSnapshot();
+      this.patch({ containerCliInstalled: hasCli, needsReboot: Boolean(diag.needsReboot) });
+      if (!hasCli) {
+        this.patch({
+          phase: 'need_container_cli',
+          error: diag.message || `未检测到 ${engineLabel} 隔离引擎，请先安装后再继续。`,
+          errorCode: 'CONTAINER_CLI_MISSING',
+          canRetry: true,
+        });
+        return this.getSnapshot();
+      }
+
+      // 2. Ensure container/VM engine is started & initialized
+      this.patch({ phase: 'starting_engine' });
+      try {
+        await this.driver.ensureSystemStarted();
+      } catch (err) {
+        if (isStale()) return this.getSnapshot();
+        this.patch({
+          phase: 'error',
+          ready: false,
+          error: `启动 ${engineLabel} 引擎失败：${formatErrorMessage(err)}`,
+          errorCode: 'ENGINE_START_FAILED',
+          canRetry: true,
+          speedBps: 0,
+          etaSec: null,
+        });
+        return this.getSnapshot();
+      }
+      if (isStale()) return this.getSnapshot();
+
+      // 3. Check local image presence & offline-safe remote manifest freshness
+      let imageExists: boolean;
+      try {
+        imageExists = await this.driver.hasImage(this.driver.image);
+      } catch (err) {
+        if (isStale()) return this.getSnapshot();
+        this.patch({
+          phase: 'error',
+          ready: false,
+          error: `检查本地运行环境镜像失败：${formatErrorMessage(err)}`,
+          errorCode: 'ENGINE_START_FAILED',
+          canRetry: true,
+          speedBps: 0,
+          etaSec: null,
+        });
+        return this.getSnapshot();
+      }
+      if (isStale()) return this.getSnapshot();
+      this.patch({ imagePresent: imageExists });
 
     let preFetchedManifest: RuntimeImageManifest | null = null;
     let needsImageImport = !imageExists;
@@ -644,9 +707,12 @@ export class RuntimeBootstrapManager {
           if (isStale()) return this.getSnapshot();
           this.patch({
             phase: 'error',
-            error: `无法获取运行环境清单：${(err as Error).message}`,
+            ready: false,
+            error: `无法获取运行环境清单：${formatErrorMessage(err)}`,
             errorCode: 'MANIFEST_FETCH_FAILED',
             canRetry: true,
+            speedBps: 0,
+            etaSec: null,
           });
           return this.getSnapshot();
         }
@@ -669,7 +735,21 @@ export class RuntimeBootstrapManager {
         return this.getSnapshot();
       }
 
-      mkdirSync(this.cacheDir, { recursive: true });
+      try {
+        mkdirSync(this.cacheDir, { recursive: true });
+      } catch (err) {
+        if (isStale()) return this.getSnapshot();
+        this.patch({
+          phase: 'error',
+          ready: false,
+          error: `无法创建镜像缓存目录：${formatErrorMessage(err)}`,
+          errorCode: 'DOWNLOAD_FAILED',
+          canRetry: true,
+          speedBps: 0,
+          etaSec: null,
+        });
+        return this.getSnapshot();
+      }
       const stem = sanitizeFileStem(`${manifest.image || this.driver.image}-${manifest.arch || 'arm64'}`);
       const isGzip =
         manifest.compression === 'gzip' ||
@@ -827,7 +907,25 @@ export class RuntimeBootstrapManager {
       // 5. Verify SHA-256 checksum
       if (expectedSha && !verifiedCachedPart) {
         this.patch({ phase: 'verifying', speedBps: 0, etaSec: null });
-        const actualSha = (await computeFileSha256(partPath)).toLowerCase();
+        let actualSha: string;
+        try {
+          actualSha = (await computeFileSha256(partPath)).toLowerCase();
+        } catch (err) {
+          if (isStale()) return this.getSnapshot();
+          this.patch({
+            phase: 'error',
+            ready: false,
+            downloadedBytes: 0,
+            percent: 0,
+            error: `镜像完整性校验失败：${formatErrorMessage(err)}`,
+            errorCode: 'CHECKSUM_MISMATCH',
+            canRetry: true,
+            speedBps: 0,
+            etaSec: null,
+          });
+          return this.getSnapshot();
+        }
+        if (isStale()) return this.getSnapshot();
         if (actualSha !== expectedSha) {
           try {
             rmSync(partPath, { force: true });
@@ -867,11 +965,15 @@ export class RuntimeBootstrapManager {
           installedImageSha256: persisted.sha256,
         });
       } catch (err) {
+        if (isStale()) return this.getSnapshot();
         this.patch({
           phase: 'error',
-          error: `导入隔离桌面镜像失败：${(err as Error).message}`,
+          ready: false,
+          error: `导入隔离桌面镜像失败：${formatErrorMessage(err)}`,
           errorCode: 'IMPORT_FAILED',
           canRetry: true,
+          speedBps: 0,
+          etaSec: null,
         });
         return this.getSnapshot();
       } finally {
@@ -920,11 +1022,38 @@ export class RuntimeBootstrapManager {
       });
       return this.getSnapshot();
     } catch (err) {
+      if (isStale()) return this.getSnapshot();
       this.patch({
         phase: 'error',
-        error: `启动隔离桌面失败：${(err as Error).message}`,
+        ready: false,
+        error: `启动隔离桌面失败：${formatErrorMessage(err)}`,
         errorCode: 'VM_START_FAILED',
         canRetry: true,
+        speedBps: 0,
+        etaSec: null,
+      });
+      return this.getSnapshot();
+    }
+    } catch (err) {
+      if (isStale()) return this.getSnapshot();
+      const fallbackErrorCode: RuntimeBootstrapErrorCode =
+        this.state.phase === 'downloading'
+          ? 'DOWNLOAD_FAILED'
+          : this.state.phase === 'verifying'
+            ? 'CHECKSUM_MISMATCH'
+            : this.state.phase === 'importing'
+              ? 'IMPORT_FAILED'
+              : this.state.phase === 'starting_vm'
+                ? 'VM_START_FAILED'
+                : 'ENGINE_START_FAILED';
+      this.patch({
+        phase: 'error',
+        ready: false,
+        error: `初始化运行环境时发生意外错误：${formatErrorMessage(err)}`,
+        errorCode: fallbackErrorCode,
+        canRetry: true,
+        speedBps: 0,
+        etaSec: null,
       });
       return this.getSnapshot();
     }

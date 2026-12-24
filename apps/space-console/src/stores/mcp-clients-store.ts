@@ -2,7 +2,10 @@ import { useEffect, useSyncExternalStore } from 'react';
 import { hubFetch } from '../lib/hub-auth';
 import {
   filterTier1Clients,
+  isBuiltinClientConfigured,
   isBuiltinClientId,
+  isBuiltinClientLiveConnected,
+  resolveBuiltinClientState,
   type HostMcpClientStatus,
 } from '../onboarding/ai-agents';
 
@@ -36,6 +39,7 @@ export interface McpClientsSnapshot {
   users: McpOsUser[];
   customUsers: CustomAgentSummary[];
   connectedCount: number;
+  awaitingHandshakeCount: number;
   loaded: boolean;
   loading: boolean;
 }
@@ -48,9 +52,36 @@ let snapshot: McpClientsSnapshot = {
   users: [],
   customUsers: [],
   connectedCount: 0,
+  awaitingHandshakeCount: 0,
   loaded: false,
   loading: false,
 };
+
+// Strictly in-memory session cache for unverified custom agent bearer tokens.
+// Never persisted to localStorage or sessionStorage; purged automatically once
+// the agent records a live `lastSeenAt` handshake or is deleted.
+const pendingCustomTokens = new Map<string, string>();
+
+export function cachePendingCustomToken(userId: string, token: string): void {
+  const id = userId.trim();
+  const raw = token.trim();
+  if (!id || !raw) return;
+  if (pendingCustomTokens.get(id) === raw) return;
+  pendingCustomTokens.set(id, raw);
+  snapshot = { ...snapshot };
+  emit();
+}
+
+export function getPendingCustomToken(userId: string | null | undefined): string | null {
+  if (!userId) return null;
+  return pendingCustomTokens.get(userId) ?? null;
+}
+
+export function clearPendingCustomToken(userId: string): void {
+  if (!pendingCustomTokens.delete(userId)) return;
+  snapshot = { ...snapshot };
+  emit();
+}
 
 let lastDigest = '';
 let inflight: Promise<void> | null = null;
@@ -70,10 +101,56 @@ function emit(): void {
   }
 }
 
+function enrichBuiltinClients(
+  clients: HostMcpClientStatus[],
+  users: McpOsUser[],
+): HostMcpClientStatus[] {
+  const userById = new Map<string, McpOsUser>();
+  for (const u of users) {
+    userById.set(u.id, u);
+  }
+  return clients.map((c) => {
+    const matchedUser = userById.get(c.userId || c.id);
+    const configured = isBuiltinClientConfigured(c);
+    const lastSeenAt =
+      c.lastSeenAt !== undefined
+        ? c.lastSeenAt
+        : matchedUser
+          ? matchedUser.lastSeenAt
+          : null;
+    const liveHandshake =
+      typeof c.liveHandshake === 'boolean' ? c.liveHandshake : Boolean(lastSeenAt);
+    return {
+      ...c,
+      configured,
+      lastSeenAt,
+      liveHandshake,
+    };
+  });
+}
+
+function prunePendingCustomTokens(users: McpOsUser[]): void {
+  if (pendingCustomTokens.size === 0) return;
+  const userById = new Map<string, McpOsUser>();
+  for (const u of users) {
+    userById.set(u.id, u);
+  }
+  for (const userId of [...pendingCustomTokens.keys()]) {
+    const u = userById.get(userId);
+    if (!u || !u.enabled || Boolean(u.lastSeenAt)) {
+      pendingCustomTokens.delete(userId);
+    }
+  }
+}
+
 function computeDerived(
   clients: HostMcpClientStatus[],
   users: McpOsUser[],
-): { customUsers: CustomAgentSummary[]; connectedCount: number } {
+): {
+  customUsers: CustomAgentSummary[];
+  connectedCount: number;
+  awaitingHandshakeCount: number;
+} {
   const builtinUserIds = new Set(clients.map((c) => c.userId));
   const customUsers: CustomAgentSummary[] = users
     .filter(
@@ -94,18 +171,36 @@ function computeDerived(
     }));
 
   const connectedIds = new Set<string>();
+  const awaitingIds = new Set<string>();
   for (const c of clients) {
-    if (c.connected) connectedIds.add(c.userId || c.id);
+    const id = c.userId || c.id;
+    const state = resolveBuiltinClientState(c);
+    if (state === 'connected') {
+      connectedIds.add(id);
+    } else if (state === 'awaiting_handshake') {
+      awaitingIds.add(id);
+    }
   }
   for (const u of customUsers) {
-    if (u.connected) connectedIds.add(u.id);
+    if (u.connected) {
+      connectedIds.add(u.id);
+    } else {
+      awaitingIds.add(u.id);
+    }
   }
-  return { customUsers, connectedCount: connectedIds.size };
+  return {
+    customUsers,
+    connectedCount: connectedIds.size,
+    awaitingHandshakeCount: awaitingIds.size,
+  };
 }
 
 function computeDigest(clients: HostMcpClientStatus[], users: McpOsUser[]): string {
   const cPart = clients
-    .map((c) => `${c.id}:${c.detected ? 1 : 0}:${c.connected ? 1 : 0}:${c.transport}`)
+    .map(
+      (c) =>
+        `${c.id}:${c.detected ? 1 : 0}:${isBuiltinClientConfigured(c) ? 1 : 0}:${isBuiltinClientLiveConnected(c) ? 1 : 0}:${c.lastSeenAt ?? 0}:${c.needsUpgrade ? 1 : 0}:${c.transport}`,
+    )
     .join('|');
   const uPart = users
     .map((u) => `${u.id}:${u.displayName}:${u.enabled ? 1 : 0}:${u.lastSeenAt ?? 0}:${u.actionCount}:${u.tokenPreview}`)
@@ -117,10 +212,14 @@ export function applyMcpClientsPayload(payload: {
   clients?: readonly { id: string }[];
   users?: readonly McpOsUser[];
 }): void {
-  const nextClients = Array.isArray(payload.clients)
+  const rawClients = Array.isArray(payload.clients)
     ? filterTier1Clients(payload.clients)
     : snapshot.clients;
   const nextUsers = Array.isArray(payload.users) ? [...payload.users] : snapshot.users;
+  if (Array.isArray(payload.users)) {
+    prunePendingCustomTokens(nextUsers);
+  }
+  const nextClients = enrichBuiltinClients(rawClients, nextUsers);
   const digest = computeDigest(nextClients, nextUsers);
   if (snapshot.loaded && digest === lastDigest) {
     if (snapshot.loading) {
@@ -130,12 +229,16 @@ export function applyMcpClientsPayload(payload: {
     return;
   }
   lastDigest = digest;
-  const { customUsers, connectedCount } = computeDerived(nextClients, nextUsers);
+  const { customUsers, connectedCount, awaitingHandshakeCount } = computeDerived(
+    nextClients,
+    nextUsers,
+  );
   snapshot = {
     clients: nextClients,
     users: nextUsers,
     customUsers,
     connectedCount,
+    awaitingHandshakeCount,
     loaded: true,
     loading: false,
   };
