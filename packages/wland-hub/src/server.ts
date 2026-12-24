@@ -2185,6 +2185,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     hostMemoryGb,
     appUpdater,
     checkForUpdate: options.checkForUpdate,
+    getDoctorDeps: () => ({
+      hubUrl: `http://${host}:${actualPort ?? port}`,
+      homeDir: options.hostHomeDir,
+    }),
     egressProxy,
     spaceConfig,
     bootstrap: options.bootstrap,

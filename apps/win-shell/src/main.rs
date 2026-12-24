@@ -255,6 +255,8 @@ enum IpcMessage {
     QuitForUpdate,
     #[serde(rename = "requestAttention")]
     RequestAttention,
+    #[serde(rename = "openLogsFolder")]
+    OpenLogsFolder,
     #[serde(rename = "log")]
     Log { message: String },
 }
@@ -313,7 +315,8 @@ const NATIVE_BRIDGE_INIT_SCRIPT: &str = r#"
       }
     },
     quitForUpdate: function() { post({ type: 'quitForUpdate' }); },
-    requestAttention: function() { post({ type: 'requestAttention' }); }
+    requestAttention: function() { post({ type: 'requestAttention' }); },
+    openLogsFolder: function() { post({ type: 'openLogsFolder' }); }
   };
   try {
     var sysDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
@@ -1799,6 +1802,9 @@ fn main() {
                         {
                             request_window_attention(window.hwnd());
                         }
+                    }
+                    IpcMessage::OpenLogsFolder => {
+                        open_logs_folder();
                     }
                     IpcMessage::Retry => {
                         hide_unload.cancel();

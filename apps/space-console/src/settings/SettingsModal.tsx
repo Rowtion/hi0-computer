@@ -3,6 +3,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  ExternalLink,
   Info,
   Link2,
   Moon,
@@ -31,6 +32,8 @@ import { useI18n, type LocaleId, type MessageKey } from '../i18n';
 import type { OnboardingSetupStep, ThemePreference } from '../onboarding/Hi0Onboarding';
 import { AgentModelsSettingsSection } from './AgentModelsSettingsSection';
 import { ConnectorsSettingsSection } from './ConnectorsSettingsSection';
+import { DiagnosticsSettingsSection } from './DiagnosticsSettingsSection';
+import { HI0_DOCS_URL, HI0_ISSUES_URL } from './diagnostics-helpers';
 import { ExternalAgentAccessRow } from './ExternalAgentAccessRow';
 import { ResourcesSettingsSection } from './ResourcesSettingsSection';
 import { WallpaperSettingsSection } from './WallpaperSettingsSection';
@@ -51,6 +54,7 @@ export type SettingsCategoryId =
 export type SettingsRouteId =
   | 'general'
   | 'general/about'
+  | 'general/diagnostics'
   | 'general/licenses'
   | 'general/language'
   | 'appearance'
@@ -140,6 +144,7 @@ const NAV_CATEGORIES: readonly NavCategoryItem[] = [
 const ROUTE_TITLE_KEYS: Record<Exclude<SettingsRouteId, 'resources'>, MessageKey> = {
   general: 'settings.route.general',
   'general/about': 'settings.route.generalAbout',
+  'general/diagnostics': 'settings.route.generalDiagnostics',
   'general/licenses': 'settings.route.generalLicenses',
   'general/language': 'settings.route.generalLanguage',
   appearance: 'settings.route.appearance',
@@ -703,6 +708,24 @@ export function SettingsModal({
                       <button
                         type="button"
                         className="hi0-macset__row hi0-macset__row--drill"
+                        onClick={() => setRoute('general/diagnostics')}
+                      >
+                        <span className="hi0-macset__row-text">
+                          <span className="hi0-macset__row-title">
+                            {t('settings.general.diagnostics')}
+                          </span>
+                          <span className="hi0-macset__row-sub">
+                            {t('settings.general.diagnosticsDesc')}
+                          </span>
+                        </span>
+                        <span className="hi0-macset__row-right">
+                          <ChevronRight size={14} aria-hidden="true" />
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="hi0-macset__row hi0-macset__row--drill"
                         onClick={() => setRoute('general/licenses')}
                       >
                         <span className="hi0-macset__row-text">
@@ -927,6 +950,13 @@ export function SettingsModal({
                   </>
                 ) : null}
 
+                {/* General -> Diagnostics & Support */}
+                {currentRoute === 'general/diagnostics' ? (
+                  <DiagnosticsSettingsSection
+                    active={open && currentRoute === 'general/diagnostics'}
+                  />
+                ) : null}
+
                 {/* General -> About */}
                 {currentRoute === 'general/about' ? (
                   <>
@@ -951,6 +981,30 @@ export function SettingsModal({
                         </span>
                         <span className="hi0-macset__row-right">
                           <ChevronRight size={14} aria-hidden="true" />
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="hi0-macset__row hi0-macset__row--drill"
+                        onClick={() => void openUpdateExternalUrl(HI0_DOCS_URL)}
+                      >
+                        <span className="hi0-macset__row-title">
+                          {t('settings.support.documentation')}
+                        </span>
+                        <span className="hi0-macset__row-right">
+                          <ExternalLink size={14} aria-hidden="true" />
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="hi0-macset__row hi0-macset__row--drill"
+                        onClick={() => void openUpdateExternalUrl(HI0_ISSUES_URL)}
+                      >
+                        <span className="hi0-macset__row-title">
+                          {t('settings.support.reportIssue')}
+                        </span>
+                        <span className="hi0-macset__row-right">
+                          <ExternalLink size={14} aria-hidden="true" />
                         </span>
                       </button>
                     </div>
