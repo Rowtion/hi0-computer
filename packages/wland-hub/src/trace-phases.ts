@@ -1,38 +1,12 @@
 import { basename } from 'node:path';
-import type { ActivityEntry, ActivityToolName } from './activity.js';
+import type {
+  ActivityEntry,
+  McpToolName,
+  VisualTracePhase,
+  VisualTracePhaseKind,
+} from '@hi0/protocol';
 
-export type VisualTracePhaseKind =
-  | 'read'
-  | 'search'
-  | 'edit'
-  | 'run'
-  | 'test'
-  | 'gui'
-  | 'browse'
-  | 'inspect'
-  | 'wait'
-  | 'takeover'
-  | 'custom';
-
-export interface VisualTracePhase {
-  id: string;
-  index: number;
-  kind: VisualTracePhaseKind;
-  title: string;
-  groupKey: string;
-  source: 'declared' | 'coalesced';
-  status: 'running' | 'ok' | 'error' | 'blocked';
-  startedAt: number;
-  finishedAt: number;
-  elapsedMs: number;
-  stepCount: number;
-  stepSeqs: number[];
-  targets: string[];
-  outputs: string[];
-  coverFrameFile?: string;
-  userId?: string;
-  client?: string;
-}
+export type { VisualTracePhase, VisualTracePhaseKind };
 
 export interface StepPhaseClassification {
   kind: VisualTracePhaseKind;
@@ -147,7 +121,7 @@ export function classifyStepForPhase(
   input?: Record<string, unknown>,
   extra?: { activeApp?: string; resultTitle?: string; resultUrl?: string },
 ): StepPhaseClassification {
-  const tool: ActivityToolName = entry.tool;
+  const tool: McpToolName = entry.tool;
   const action = typeof input?.action === 'string' ? input.action.trim().toLowerCase() : '';
   const pathArg = typeof input?.path === 'string' ? input.path.trim() : '';
   const appArg = typeof input?.app === 'string' ? input.app.trim() : '';
