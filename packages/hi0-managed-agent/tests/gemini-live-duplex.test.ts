@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
 import { after, describe, it } from 'node:test';
@@ -45,6 +46,7 @@ import {
   type Hi0SystemControlPatch,
   type LiveSubtitleStylePatch,
   type LiveVisualOutputPayload,
+  type LiveWebSocketLike,
   type ManagedDuplexAudioEvent,
   type ManagedLiveExecutionSnapshot,
 } from '../src/index.js';
@@ -2461,6 +2463,559 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     transport.handleExternalUpstreamEvent({ event_type: 'interaction.connected' });
     assert.equal(sentDcPayloads.length, 1);
     assert.equal(sentDcPayloads[0]?.event_type, 'input');
+    await transport.detach();
+  });
+
+  it('automatically reconnects with exponential backoff on unexpected onClose without emitting audio.closed and resumes audio', async () => {
+    let connectCount = 0;
+    const connectTimestamps: number[] = [];
+    const peers: MockWsPeer[] = [];
+
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      connectCount += 1;
+      connectTimestamps.push(Date.now());
+      const attemptNum = connectCount;
+      peers.push(peer);
+
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          if (attemptNum === 2) {
+            // Fail first reconnect attempt transiently
+            peer.close(1011, 'Transient upstream failure');
+            return;
+          }
+          peer.sendJson({
+            event_type: 'interaction.created',
+            interaction_id: `int_rec_${attemptNum}`,
+          });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      allowBidiFallback: false,
+      maxReconnectAttempts: 4,
+      reconnectBaseDelayMs: 25,
+      reconnectMaxDelayMs: 120,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyReconnectBackoffKey',
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.attach(
+      { sessionId: 'msess_rec_close' },
+      () => ({ sessionId: 'msess_rec_close', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(transport.connected, true);
+    assert.equal(connectCount, 1);
+
+    // Trigger unexpected close (1006 / 1011) on established connection
+    peers[0]!.close(1011, 'Unexpected server drop');
+
+    await waitForCondition(
+      () => connectCount === 3 && transport.connected,
+      2_000,
+      'automatic reconnect after transient failure',
+    );
+
+    assert.equal(
+      events.filter((e) => e.type === 'audio.closed').length,
+      0,
+      'audio.closed must be withheld during recoverable reconnect attempts',
+    );
+    // Verify backoff delay grew between attempt 1 (index 1) and attempt 2 (index 2)
+    const gap1 = connectTimestamps[1]! - connectTimestamps[0]!;
+    const gap2 = connectTimestamps[2]! - connectTimestamps[1]!;
+    assert.ok(gap1 >= 15, `expected first backoff delay >= 15ms, got ${gap1}ms`);
+    assert.ok(gap2 >= 35, `expected second backoff delay >= 35ms, got ${gap2}ms`);
+
+    // Verify audio resumes on recovered socket
+    peers[2]!.sendJson({
+      event_type: 'output.audio.start',
+      stream_id: 'out_rec',
+      mime_type: 'audio/pcm;rate=24000',
+    });
+    peers[2]!.sendJson({
+      event_type: 'output.audio.append',
+      stream_id: 'out_rec',
+      data: Buffer.alloc(640).toString('base64'),
+    });
+    await waitForCondition(
+      () => events.some((e) => e.type === 'audio.output'),
+      1_000,
+      'audio output after reconnect',
+    );
+
+    await transport.detach();
+    assert.equal(events.filter((e) => e.type === 'audio.closed').length, 1);
+  });
+
+  it('retries interaction.requires_reconnection and goAway with bounded backoff and emits audio.closed only when retries are exhausted', async () => {
+    let connectCount = 0;
+    let shouldFailReconnects = false;
+    const peers: MockWsPeer[] = [];
+
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      connectCount += 1;
+      const attemptNum = connectCount;
+      peers.push(peer);
+
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          if (shouldFailReconnects) {
+            peer.sendJson({
+              event_type: 'error',
+              error: { message: 'Upstream overloaded AIzaSySecretExhaustedKey' },
+            });
+            peer.close(1011, 'Overloaded');
+            return;
+          }
+          peer.sendJson({
+            event_type: 'interaction.created',
+            interaction_id: `int_goaway_${attemptNum}`,
+          });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      allowBidiFallback: false,
+      maxReconnectAttempts: 3,
+      reconnectBaseDelayMs: 20,
+      reconnectMaxDelayMs: 80,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSySecretExhaustedKey',
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.attach(
+      { sessionId: 'msess_goaway' },
+      () => ({ sessionId: 'msess_goaway', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(connectCount, 1);
+
+    // 1. Recover cleanly from goAway
+    peers[0]!.sendJson({ goAway: { timeLeft: '1s' } });
+    await waitForCondition(
+      () => connectCount === 2 && transport.connected,
+      1_500,
+      'goAway reconnect',
+    );
+    assert.equal(events.filter((e) => e.type === 'audio.closed').length, 0);
+
+    // 2. Exhaust retry budget on interaction.requires_reconnection
+    shouldFailReconnects = true;
+    peers[1]!.sendJson({ event_type: 'interaction.requires_reconnection' });
+
+    await waitForCondition(
+      () => events.some((e) => e.type === 'audio.closed'),
+      2_000,
+      'audio.closed after retry exhaustion',
+    );
+
+    // Initial (1) + goAway recovery (1) + 3 failed retry attempts = 5 total connections
+    assert.equal(connectCount, 5);
+    const closedEvents = events.filter((e) => e.type === 'audio.closed');
+    assert.equal(closedEvents.length, 1);
+    const errorEvents = events.filter((e) => e.type === 'audio.error');
+    assert.ok(errorEvents.length >= 1);
+    for (const ev of [...closedEvents, ...errorEvents]) {
+      assert.equal(
+        JSON.stringify(ev).includes('AIzaSySecretExhaustedKey'),
+        false,
+        'API key must be scrubbed from reconnect exhaustion events',
+      );
+    }
+
+    await transport.detach();
+  });
+
+  it('emits audio.closed immediately without reconnecting on permanent WebSocket close code (1008)', async () => {
+    let connectCount = 0;
+    const peers: MockWsPeer[] = [];
+
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      connectCount += 1;
+      peers.push(peer);
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          peer.sendJson({
+            event_type: 'interaction.created',
+            interaction_id: `int_perm_${connectCount}`,
+          });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      allowBidiFallback: false,
+      maxReconnectAttempts: 3,
+      reconnectBaseDelayMs: 20,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyPermanentCloseKey',
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.attach(
+      { sessionId: 'msess_perm_close' },
+      () => ({ sessionId: 'msess_perm_close', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(connectCount, 1);
+
+    peers[0]!.close(1008, 'Policy violation');
+    await waitForCondition(
+      () => events.some((e) => e.type === 'audio.closed'),
+      1_000,
+      'immediate audio.closed on permanent close code',
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(connectCount, 1, 'Permanent close code 1008 must not trigger reconnect');
+
+    await transport.detach();
+  });
+
+  it('unbinds all four Node ws.on listeners on reconnect and detach while guarding post-unbind error events', async () => {
+    class MockNodeWs extends EventEmitter implements LiveWebSocketLike {
+      readyState = 1;
+      binaryType = 'arraybuffer';
+      readonly addedListeners: Array<{ type: string; fn: (...args: unknown[]) => void }> = [];
+      readonly removedListeners: Array<{ type: string; fn: (...args: unknown[]) => void }> = [];
+      closed = false;
+
+      override on(
+        type: 'open' | 'message' | 'close' | 'error',
+        listener: (...args: unknown[]) => void,
+      ): this {
+        this.addedListeners.push({ type, fn: listener });
+        return super.on(type, listener);
+      }
+
+      override off(
+        type: 'open' | 'message' | 'close' | 'error',
+        listener: (...args: unknown[]) => void,
+      ): this {
+        this.removedListeners.push({ type, fn: listener });
+        return super.off(type, listener);
+      }
+
+      send(data: string | Uint8Array | ArrayBuffer): void {
+        const text = typeof data === 'string' ? data : Buffer.from(data as Uint8Array).toString('utf8');
+        const parsed = JSON.parse(text) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          queueMicrotask(() => {
+            this.emit(
+              'message',
+              JSON.stringify({
+                event_type: 'interaction.created',
+                interaction_id: 'int_node_ws',
+              }),
+            );
+          });
+        }
+      }
+
+      close(): void {
+        this.closed = true;
+        this.readyState = 3;
+      }
+    }
+
+    const createdSockets: MockNodeWs[] = [];
+    const events: ManagedDuplexAudioEvent[] = [];
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      allowBidiFallback: false,
+      maxReconnectAttempts: 2,
+      reconnectBaseDelayMs: 10,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyNodeWsCleanupKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      createWebSocket: () => {
+        const sock = new MockNodeWs();
+        createdSockets.push(sock);
+        queueMicrotask(() => sock.emit('open'));
+        return sock;
+      },
+    });
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.attach(
+      { sessionId: 'msess_node_ws' },
+      () => ({ sessionId: 'msess_node_ws', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(createdSockets.length, 1);
+    const firstSock = createdSockets[0]!;
+    assert.equal(firstSock.listenerCount('open'), 1);
+    assert.equal(firstSock.listenerCount('message'), 1);
+    assert.equal(firstSock.listenerCount('close'), 1);
+    assert.equal(firstSock.listenerCount('error'), 1);
+
+    // Trigger reconnect via interaction.requires_reconnection
+    firstSock.emit('message', JSON.stringify({ event_type: 'interaction.requires_reconnection' }));
+    await waitForCondition(
+      () => createdSockets.length === 2 && transport.connected,
+      1_500,
+      'Node ws reconnect',
+    );
+
+    // Verify all 4 original listeners were removed from firstSock
+    assert.equal(firstSock.listenerCount('open'), 0);
+    assert.equal(firstSock.listenerCount('message'), 0);
+    assert.equal(firstSock.listenerCount('close'), 0);
+    assert.deepEqual(
+      firstSock.removedListeners.map((r) => r.type).sort(),
+      ['close', 'error', 'message', 'open'],
+    );
+    // Post-unbind async error must not throw unhandled EventEmitter exception and must not emit audio.error
+    const errorCountBefore = events.filter((e) => e.type === 'audio.error').length;
+    assert.doesNotThrow(() => firstSock.emit('error', new Error('late async close error')));
+    assert.equal(events.filter((e) => e.type === 'audio.error').length, errorCountBefore);
+
+    // Now detach and verify secondSock listeners are also unbound
+    const secondSock = createdSockets[1]!;
+    await transport.detach();
+    assert.equal(secondSock.listenerCount('open'), 0);
+    assert.equal(secondSock.listenerCount('message'), 0);
+    assert.equal(secondSock.listenerCount('close'), 0);
+    assert.deepEqual(
+      secondSock.removedListeners.map((r) => r.type).sort(),
+      ['close', 'error', 'message', 'open'],
+    );
+    assert.doesNotThrow(() => secondSock.emit('error', new Error('post-detach async error')));
+  });
+
+  it('clears ws and unbindWs via cleanupSocketOnly on handshake timeout', async () => {
+    class HangingMockWs extends EventEmitter implements LiveWebSocketLike {
+      readyState = 0;
+      binaryType = 'arraybuffer';
+      closed = false;
+      readonly removedTypes: string[] = [];
+
+      override removeListener(
+        type: 'open' | 'message' | 'close' | 'error',
+        listener: (...args: unknown[]) => void,
+      ): this {
+        this.removedTypes.push(type);
+        return super.removeListener(type, listener);
+      }
+
+      send(): void {
+        // Never reply to handshake
+      }
+
+      close(): void {
+        this.closed = true;
+        this.readyState = 3;
+      }
+    }
+
+    let createdWs: HangingMockWs | null = null;
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      allowBidiFallback: false,
+      handshakeTimeoutMs: 500,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyTimeoutCleanupKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      createWebSocket: () => {
+        createdWs = new HangingMockWs();
+        return createdWs;
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        transport.attach(
+          { sessionId: 'msess_timeout' },
+          () => ({ sessionId: 'msess_timeout', isRunning: false, recentMessages: [] }),
+        ),
+      /Live handshake timed out/,
+    );
+
+    assert.ok(createdWs);
+    assert.equal((createdWs as HangingMockWs).closed, true);
+    assert.equal((createdWs as HangingMockWs).listenerCount('open'), 0);
+    assert.equal((createdWs as HangingMockWs).listenerCount('message'), 0);
+    assert.equal((createdWs as HangingMockWs).listenerCount('close'), 0);
+    const internals = transport as unknown as { ws: unknown; unbindWs: unknown };
+    assert.equal(internals.ws, null, 'this.ws must be cleared on handshake timeout');
+    assert.equal(internals.unbindWs, null, 'this.unbindWs must be cleared on handshake timeout');
+  });
+
+  it('detach clears pendingAnnounceFallbackTimer and cancels pending reconnect backoff timers without late callbacks', async () => {
+    // Part A: detach cancels pending reconnect backoff timer (no zombie reconnect)
+    let connectCount = 0;
+    const peers: MockWsPeer[] = [];
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      connectCount += 1;
+      peers.push(peer);
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          peer.sendJson({
+            event_type: 'interaction.created',
+            interaction_id: `int_cancel_${connectCount}`,
+          });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      allowBidiFallback: false,
+      maxReconnectAttempts: 5,
+      reconnectBaseDelayMs: 80,
+      reconnectMaxDelayMs: 200,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyCancelTimerKey',
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+
+    await transport.attach(
+      { sessionId: 'msess_cancel_reconnect' },
+      () => ({ sessionId: 'msess_cancel_reconnect', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(connectCount, 1);
+
+    // Drop connection to schedule reconnect timer, then detach before timer fires
+    peers[0]!.close(1011, 'Drop before detach');
+    await waitForCondition(
+      () => (transport as unknown as { reconnectTimer: unknown }).reconnectTimer !== null,
+      1_000,
+      'reconnect timer scheduled',
+    );
+    await transport.detach();
+    assert.equal((transport as unknown as { reconnectTimer: unknown }).reconnectTimer, null);
+
+    // Wait past the backoff window to confirm no zombie reconnect occurs
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(connectCount, 1, 'No zombie reconnect may fire after detach()');
+
+    // Part B: detach clears pendingAnnounceFallbackTimer
+    const sentDcPayloads: Array<Record<string, unknown>> = [];
+    const webrtcTransport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ id: 'int_webrtc_timer', status: 'idle' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyAnnounceTimerKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    await webrtcTransport.prepareWebRtcInteraction(
+      { sessionId: 'msess_announce_timer', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_announce_timer', isRunning: false, recentMessages: [] }),
+    );
+    webrtcTransport.attachWebRtcDataChannelBridge((p) => {
+      sentDcPayloads.push(p);
+      return true;
+    });
+
+    assert.equal(webrtcTransport.queueWebRtcAnnouncePrompt('Hello from new voice'), true);
+    const webrtcInternals = webrtcTransport as unknown as {
+      pendingAnnounceFallbackTimer: unknown;
+      pendingWebRtcAnnouncePrompt: string | null;
+    };
+    assert.ok(webrtcInternals.pendingAnnounceFallbackTimer !== null);
+
+    await webrtcTransport.detach();
+    assert.equal(
+      webrtcInternals.pendingAnnounceFallbackTimer,
+      null,
+      'detach() must clear pendingAnnounceFallbackTimer',
+    );
+    assert.equal(
+      webrtcInternals.pendingWebRtcAnnouncePrompt,
+      null,
+      'detach() must clear pendingWebRtcAnnouncePrompt',
+    );
+    assert.equal(sentDcPayloads.length, 1); // only interaction.complete from detach
+    assert.equal(sentDcPayloads[0]?.event_type, 'interaction.complete');
+  });
+
+  it('emits a scrubbed audio.error event instead of silently swallowing handleUpstreamEvent exceptions', async () => {
+    const peers: MockWsPeer[] = [];
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      peers.push(peer);
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          peer.sendJson({
+            event_type: 'interaction.created',
+            interaction_id: 'int_msg_err',
+          });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const secretKey = 'AIzaSySecretUpstreamHandlerKey_777';
+    const events: ManagedDuplexAudioEvent[] = [];
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      allowBidiFallback: false,
+      resolveCredentials: () => ({
+        apiKey: secretKey,
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.attach(
+      { sessionId: 'msess_msg_err' },
+      () => ({ sessionId: 'msess_msg_err', isRunning: false, recentMessages: [] }),
+    );
+
+    // Inject an exception inside handleUpstreamEvent containing the raw API key
+    const internal = transport as unknown as {
+      handleUpstreamEvent: (msg: Record<string, unknown>) => void;
+    };
+    const origHandle = internal.handleUpstreamEvent.bind(transport);
+    internal.handleUpstreamEvent = (msg: Record<string, unknown>) => {
+      if (msg.event_type === 'trigger.boom') {
+        throw new Error(`Unexpected handler crash with key=${secretKey}`);
+      }
+      origHandle(msg);
+    };
+
+    peers[0]!.sendJson({ event_type: 'trigger.boom' });
+
+    await waitForCondition(
+      () => events.some((e) => e.type === 'audio.error'),
+      1_000,
+      'scrubbed audio.error on handleUpstreamEvent exception',
+    );
+
+    const errEv = events.find((e) => e.type === 'audio.error');
+    assert.ok(errEv && errEv.type === 'audio.error');
+    assert.ok(errEv.error.includes('Unexpected handler crash'));
+    assert.equal(
+      errEv.error.includes(secretKey),
+      false,
+      'API key must be scrubbed from audio.error emitted by onMessage catch handler',
+    );
+    assert.ok(errEv.error.includes('[REDACTED_KEY]'));
+
     await transport.detach();
   });
 });
